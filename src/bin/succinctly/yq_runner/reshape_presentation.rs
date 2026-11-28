@@ -242,15 +242,22 @@ fn array_operands(inner: &Expr) -> Vec<&Expr> {
     }
 }
 
-/// The member a key rename names (#6089): a path of fields, indexes and iterations. The tree is
-/// read off what the write changed, not off this path, so it may fan out where a write's own target
-/// may not.
+/// The member a key rename names (#6089): a path of fields, indexes, literal brackets and
+/// iterations. The tree is read off what the write changed, not off this path, so it may fan out
+/// where a write's own target may not.
 fn rename_target(expr: &Expr) -> bool {
+    /// A bracket key that is a literal: a spelled integer (#7999), or `true`, `null`, a float
+    /// (#8070), all of which name a member of a mapping by their text.
+    fn literal_key(key: &Expr) -> bool {
+        match key {
+            Expr::Paren(inner) => literal_key(inner),
+            Expr::Literal(_) => true,
+            _ => false,
+        }
+    }
     match expr {
         Expr::Identity | Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => true,
-        Expr::IndexExpr { .. } => expr
-            .spelled_int_bracket()
-            .is_some_and(|(target, ..)| rename_target(target)),
+        Expr::IndexExpr { target, key } => literal_key(key) && rename_target(target),
         Expr::Pipe(parts) => parts.iter().all(rename_target),
         Expr::Paren(inner) => rename_target(inner),
         _ => false,

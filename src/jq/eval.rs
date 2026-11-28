@@ -18577,7 +18577,7 @@ fn owned_scalar_spelled_the_same(value: &OwnedValue) -> bool {
 
 /// Whether `text` is exactly how `n` is written in decimal: no `+`, no leading zero, no `-0`.
 /// Allocation-free, since it runs for every integer literal a fold step reads.
-fn is_canonical_int_text(n: i64, text: &str) -> bool {
+pub(crate) fn is_canonical_int_text(n: i64, text: &str) -> bool {
     let digits = text.strip_prefix('-').unwrap_or(text);
     !digits.is_empty()
         && digits.bytes().all(|b| b.is_ascii_digit())
@@ -44910,6 +44910,69 @@ fn member_name(path: &Expr) -> Option<String> {
     }
 }
 
+/// The components of a `path()` output with every number that stands on a mapping of `doc` replaced
+/// by the key text yq names it by ([`yq_scalar_text`], as [`yq_mapping_index_steps`] does for a
+/// write), before [`static_path_expr`] folds an integral float into an index and loses its text
+/// (#8070). yq renames the member `.m[1]` reads (`(.m[1] | key) = "q"` over `'1': six` is
+/// `'q': six` in yq v4.53.3), and `.m[1.0]` names the key `1.0`, never `1:`; [`member_name`] and
+/// [`rename_members`] take only a `Field` step for a member.
+fn yq_mapping_numbers_as_keys<S: EvalSemantics>(
+    parts: &[OwnedValue],
+    doc: &OwnedValue,
+) -> Option<Vec<OwnedValue>> {
+    let mut at = Some(doc);
+    let mut out = vec_with_capacity(parts.len());
+    for part in parts {
+        let part = match (at, part) {
+            (
+                Some(OwnedValue::Object(_)),
+                OwnedValue::Int(_) | OwnedValue::Float(_) | OwnedValue::NumberLiteral(..),
+            ) => OwnedValue::String(yq_scalar_text::<S>(part)?.into_owned().into()),
+            _ => part.clone(),
+        };
+        at = match (at, &part) {
+            (Some(OwnedValue::Object(map)), OwnedValue::String(name)) => map.get(name.as_str()),
+            (
+                Some(OwnedValue::Array(items)),
+                OwnedValue::Int(idx) | OwnedValue::NumberLiteral(NumberRepr::Int(idx), _),
+            ) => array_slot(items.len(), *idx).and_then(|at| items.get(at)),
+            _ => None, // patchcov: coverage tolerate-line reason="defensive: a path() output over the vivified document steps a mapping by a name and a sequence by an integer; a slice path is resolved before this (#8070)"
+        };
+        out.push(part);
+    }
+    Some(out)
+}
+
+/// [`concrete_update_paths`] for a key rename (#8070): each path's numbers on a mapping are the key
+/// text they name ([`yq_mapping_numbers_as_keys`]).
+fn concrete_rename_paths<S: EvalSemantics>(
+    path_expr: &Expr,
+    doc: &OwnedValue,
+) -> Option<Vec<Expr>> {
+    let paths = eval_owned_multi::<S>(
+        &Expr::Builtin(Builtin::Path(Box::new(path_expr.clone()))),
+        doc,
+    )
+    .ok()?;
+    paths
+        .iter()
+        .map(|path| {
+            let OwnedValue::Array(parts) = path else {
+                return None; // patchcov: coverage tolerate-line reason="unreachable: a path() output is always an array (#3188)"
+            };
+            // A path with a slice descriptor keeps the steps it had before #8070.
+            if parts.iter().any(|p| matches!(p, OwnedValue::Object(_))) {
+                return static_path_expr(&OwnedValue::array_from(resolve_slice_components(
+                    parts, doc,
+                )?));
+            }
+            static_path_expr(&OwnedValue::array_from(yq_mapping_numbers_as_keys::<S>(
+                parts, doc,
+            )?))
+        })
+        .collect()
+}
+
 /// The mapping the concrete components `parents` lead to from `root`, or `None` where they lead to
 /// anything else or nowhere (#6089).
 fn mapping_at_mut<'v>(
@@ -44975,6 +45038,15 @@ fn rename_members(root: &mut OwnedValue, renames: &[(Expr, String)]) -> Result<(
         if wanted.iter().all(|(old_key, new_key)| old_key == new_key) {
             continue;
         }
+        // A key that repeats (`1: int` / `"1": str` are one key `1` here) cannot be renamed
+        // without losing or retyping an entry: the map below holds one entry per key, and a route
+        // that prints from the value alone would quote a kept `1:` as `"1"`. yq renames the last
+        // entry and keeps the others; refusing keeps every entry where a rename would not (#8070).
+        if map.has_shadows() {
+            return Err(EvalError::new(
+                "a key rename is not supported on a mapping that repeats a key (#8070)",
+            ));
+        }
         let mut renamed: FieldMap<OwnedValue> = FieldMap::new();
         for (key, value) in map.iter() {
             let name = wanted.get(key.as_str()).copied().unwrap_or(key.as_str());
@@ -45032,7 +45104,7 @@ fn eval_key_rename<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         doc: mut pristine, ..
     } = yq_targets;
     // Each target as the concrete path it names in the vivified document (`.a[]` as `.a.x`, `.a.y`).
-    let Some(mut paths) = concrete_update_paths::<S>(&prefix, &pristine) else {
+    let Some(mut paths) = concrete_rename_paths::<S>(&prefix, &pristine) else {
         return QueryResult::Error(EvalError::new(
             "(PATH | key) names members that cannot be resolved to paths (#6089)",
         ));

@@ -5,7 +5,7 @@ use alloc::boxed::Box;
 #[cfg(not(test))]
 use alloc::rc::{Rc, Weak};
 #[cfg(not(test))]
-use alloc::string::{String, ToString};
+use alloc::string::String;
 #[cfg(not(test))]
 use alloc::vec;
 #[cfg(not(test))]
@@ -4789,7 +4789,7 @@ impl Expr {
         match key {
             Self::Paren(inner) => Self::spelled_int_key(inner),
             Self::Literal(Literal::NumberLiteral(NumberRepr::Int(i), text))
-                if text.as_str() != i.to_string() =>
+                if !crate::jq::eval::is_canonical_int_text(*i, text) =>
             {
                 Some((*i, text.as_str()))
             }

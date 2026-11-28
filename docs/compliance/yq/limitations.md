@@ -1570,6 +1570,7 @@ Any other body is still read once per node, which differs from yq wherever the b
 `succinctly yq` records them where it materializes a document (the owned input of `-s`/`--eval-all`, the value a `[...]`, a binding, `..`, a write or a comma holds) and every writer prints all of them.
 `succinctly jq` never records one (a JSON document with a repeated key is the last value to jq), so jq mode is unchanged.
 Navigation, `.[]`, `map_values` and every write through a path act on the last entry, as yq does; `del` removes every entry; `+` overwrites the first; `to_entries`, `with_entries`, `from_entries`, `omit` and the writers see all of them.
+A key rename of a member of a mapping that repeats a key is refused since #8070 (`(.m[1] | key) = "q"` over `1: int` / `"1": str`), where yq renames the last entry and keeps the earlier ones; it used to drop the earlier entries, or rename nothing through an integer bracket. The #6089 section below has the detail.
 The 68 oracle rows in `tests/yq_cli/i1344.rs` pin it against yq v4.53.3, on a plain run and under `--eval-all`.
 What is still different, each a place that has not been taught the entries (an earlier entry survives until something copies the map through a raw `IndexMap` borrow, which keeps only the last):
 
@@ -2614,13 +2615,15 @@ double-quoted scalars are a different lexer (YAML, see above) and are unchanged.
 the regex dialect (read as Go's since [#5388](https://github.com/rust-works/succinctly/issues/5388), see "Regex patterns are read as Go's `regexp` reads them" below)
 and a string-literal `@format` (`@base64 "x\q"`, where both refuse with different wording).
 
-### Renaming a key with `(PATH | key) = ...` — the rename matches; seven shapes still differ ([#6089](https://github.com/rust-works/succinctly/issues/6089))
+### Renaming a key with `(PATH | key) = ...` — the rename matches; eight shapes still differ ([#6089](https://github.com/rust-works/succinctly/issues/6089))
 
 `(.a.x | key) = "meow"` and `(.a.x | key) |= "m_" + .` rename the key of the member the path names, in place, as yq does.
 The new name keeps the key's quoting, anchor and comments, and the value under it is untouched.
 `=` evaluates its right side against the document and every target takes its last output; `|=` binds `.` to each key's text and takes the first.
 A target that is a sequence item or the document root renames nothing, as in yq.
 A target that does not exist is created as `null` and renamed (`(.a.zz | key) = "q"` adds `q: null`), as in yq.
+An integer bracket on a mapping names the member its read takes, so `(.m[1] | key) = "q"` renames the key `'1'` or `1`, and `(.m[0x1] | key) = "q"` the key `"0x1"`, as in yq (#8070).
+A rename of a member reached by navigating into a slice result renames it here, where yq leaves it: `(.s[0:1][0].a | key) = "q"` renames `a` (#8070 left this as it was).
 
 Not reproduced:
 
@@ -2628,6 +2631,9 @@ Not reproduced:
   yq keeps both entries (`(.a | key) = "b"` over `a: 1` / `b: 2` prints `b: 1` and `b: 2`).
   A mapping here cannot hold a repeated key, and overwriting one would lose a value, so the rename is refused with `cannot rename key 'a' to 'b': the mapping already has that key`.
   `(.a[] | key) = "k"` over two members is the same refusal.
+- **A rename on a mapping that repeats a key is refused** (#8070): `a key rename is not supported on a mapping that repeats a key`.
+  yq renames the last entry and keeps the earlier ones (`(.m[1] | key) = "q"` over `1: int` / `"1": str` prints `1: int` / `"q": str`).
+  A mapping here holds one entry per key, so a rebuilt mapping would drop the earlier entries (as `.m["1"]` did before), and the route that prints a mapping from its value alone would quote a kept `1:` as the string `"1"`; a mapping beside it is renamed as usual.
 - **A key is text.**
   `(.a.x | key) = 7` prints `7:` as yq does, but a later stage reads the key back as the string `"7"` where yq reads the number (`| .a | keys` is `- "7"` here and `- 7` in yq).
 - **A name that is a mapping, a sequence or a text with a line break is refused**, where yq writes a complex `? ` key or a `? |-` block key.
@@ -2642,6 +2648,7 @@ Not reproduced:
   Without `--jq-extensions`, `//=` is refused earlier still, as an operator yq lacks (#6981), and the key-target refusal is the one with the flag.
   They used to be a silent no-op, which discarded the write (ADR-0018 rule 4(b)); a refusal keeps the write from vanishing.
 - **A rename through an alias** (`a: &r {x: 1}` / `b: *r`, `(.b.x | key) = "z"`) renames only the copy under `b`, and prints it as a mapping, where yq renames the anchor's node (`a: &r {z: 1}` / `b: *r`).
+  A rename through a `<<` merge key is the same: `(.c[1] | key) = "q"` over `c: {<<: *b}` renames the copy under `c`, where yq renames the member of the anchor's mapping.
 
 ### `|=` over a descent writes deepest first; a comma of nested paths keeps its named order (#6087)
 
@@ -6305,6 +6312,9 @@ its text (`numeric_display_string`, so `==` and `tostring` agree about a compute
   A hex literal past `i64` is refused with yq's `strconv.ParseInt: parsing "FFFFFFFFFFFFFFFF": value out of range`, behind the `parse error at position N:` prefix every parse error has here.
   A spelled integer is still an index by value for `has` on a sequence, from a document or a literal: `[1,2] | has(0x1)` is `true` here, and in yq the error `strconv.ParseInt: parsing "0x1": invalid syntax`.
   A spelled bracket key indexes a mapping by its text since #7999, as in yq: `.m[0x1] = 9` and `del(.m[01])` reach the keys `0x1` and `01`, not `1`, and a sequence is still indexed by the value (`.s[0x1]` is its second element).
+  `key` and `path` after it name that key since #8070 (`.m[0x1] | key` is `"0x1"`, its path `["m","0x1"]`, and a typed `0x1:` key prints `0x1` with the path `["m",1]`), as in yq.
+  On a mapping that lacks the key, `path` is the value as in yq (`.m[0x2] | path` is `["m",2]`), but `key` prints the value too (`2`), where yq prints the bracket as written (`0x2`).
+  A decimal integer literal past `i64` in a bracket (`.m[99999999999999999999]`) names the key of its text here, for a read, `path`, a write, `del` and a key rename alike, where yq refuses the literal (`strconv.ParseInt: parsing "99999999999999999999": value out of range`); `1e20`, `1.5e300` and a computed float name the key of their own text in both.
   An underscored integer (`1_000`) is a string here, the recorded input-spec divergence.
 - **`split`'s separator literals** ([#4374](https://github.com/rust-works/succinctly/issues/4374)):
   the `{}` literal splits on the text `{}` as in yq (`"a{}b" | split({})` is `["a","b"]`), recognised
