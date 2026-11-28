@@ -17733,12 +17733,12 @@ fn eval_single_pipe_stages<S: EvalSemantics, V: DocumentValue>(
     //
     // #4696: a top-level `line`/`column` after a stage that keeps the node's position is the other
     // reader the route answers (a kept value's own node), so it admits the pipe too.
-    let reads_position = !needs_path && reads_any_node_metadata(exprs);
+    let reads_position = reads_node_position(exprs, || needs_path);
     debug_assert!(
-        needs_path || reads_position || !owned_identity_pipe_applies(exprs),
+        reads_position || !owned_identity_pipe_applies(exprs),
         "owned_identity_pipe_applies is true for a pipe with no path-context stage (#3822)"
     );
-    if (needs_path || reads_position) && owned_identity_pipe_applies(exprs) {
+    if reads_position && owned_identity_pipe_applies(exprs) {
         return collect_each_generic::<S, V>(whole.get(exprs), value, optional, cursor);
     }
 
@@ -25254,7 +25254,7 @@ fn collect_yq_context<S: EvalSemantics, V: DocumentValue>(
 /// Which stage of a flat pipe the context-list walk owns, and under which of
 /// yq's rules.
 #[derive(Clone, Copy)]
-enum YqListStage {
+enum YqListStage<'a> {
     /// A union (`,`): #2451 rule 1, branch-major over the whole list.
     Union,
     /// `[E]` over inputs that *all* carry `EvaluateTogether`: real yq's
@@ -25299,10 +25299,11 @@ enum YqListStage {
     /// context, so both sides are read over the **whole** list and every left output is paired with
     /// every right output, with a short circuit on the left (#7184).
     Boolean,
-    /// A `with_dtf(LAYOUT; E)` scope ([`yq_scope_stage`], #8076): real yq's `withDateTimeFormat`
-    /// evaluates `E` over the **whole** context list under the layout, so `E`'s stages run through
-    /// the walk as the pipe's own would, with or without `EvaluateTogether`.
-    Scope,
+    /// A `with_dtf(LAYOUT; E)` scope ([`yq_scope_stage`], #8076), with its layout and body: real
+    /// yq's `withDateTimeFormat` evaluates `E` over the **whole** context list under the layout,
+    /// so `E`'s stages run through the walk as the pipe's own would, with or without
+    /// `EvaluateTogether`.
+    Scope(&'a Expr, &'a Expr),
 }
 
 /// Whether the walk takes an assignment's right side over the list (#7137): there is a slot to hand
@@ -25358,9 +25359,9 @@ fn assign_rhs_ignores_the_list(value: &Expr) -> bool {
 /// are otherwise single-position: `head_can_yield_absent` is already `false`
 /// for `.a[]`/`.d[]` (iterating an absent node yields nothing) and for an
 /// empty prefix, which is every multi-element shape the sweep exercises.
-fn yq_list_stage(stages: &[Expr], together: bool) -> Option<(usize, YqListStage)> {
+fn yq_list_stage(stages: &[Expr], together: bool) -> Option<(usize, YqListStage<'_>)> {
     let mut together = together;
-    let mut found: Option<(usize, YqListStage)> = None;
+    let mut found: Option<(usize, YqListStage<'_>)> = None;
     for (i, stage) in stages.iter().enumerate() {
         if matches!(stage, Expr::Comma(_)) {
             found = Some((i, YqListStage::Union));
@@ -25375,12 +25376,14 @@ fn yq_list_stage(stages: &[Expr], together: bool) -> Option<(usize, YqListStage)
             found = Some((i, YqListStage::BuiltOnce));
             break;
         }
-        // A `with_dtf` scope (#8076) at any index, for the same reason, unless a later stage reads
-        // where a node stands: the scope hands on the values its body made, where the per-node
-        // call keeps its input's position for them.
-        if yq_scope_stage(stage, together).is_some() && !yq_reads_node_position(&stages[i + 1..]) {
-            found = Some((i, YqListStage::Scope));
-            break;
+        // A `with_dtf` scope (#8076) at any index, for the same reason, unless a stage after it
+        // reads where a node stands, in this pipe or after the walk stage that holds it
+        // ([`ScopesDeclined`]): the scope hands on the values its body made, with no position.
+        if let Some((layout, body)) = yq_scope_stage(stage, together) {
+            if !scopes_declined() && !yq_reads_node_position(&stages[i + 1..]) {
+                found = Some((i, YqListStage::Scope(layout, body)));
+                break;
+            }
         }
         if together {
             match stage {
@@ -25530,6 +25533,10 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
         return reemit_over_empty_context_list::<S, V>(stages, inputs, optional, cur, sink);
     };
 
+    let rest = &stages[at + 1..];
+    // #8076: a stage after this one that reads where a node stands declines every scope the
+    // stages up to this one hold, as one after the scope itself does in `yq_list_stage`.
+    let declined = ScopesDeclined::raise(yq_reads_node_position(rest));
     let context = if at == 0 {
         inputs.to_vec()
     } else {
@@ -25538,7 +25545,6 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             Err(control) => return Flow::Escaped(control),
         }
     };
-    let rest = &stages[at + 1..];
 
     let produced = match kind {
         YqListStage::Union => {
@@ -25597,11 +25603,14 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             Ok(items) => items,
             Err(flow) => return flow,
         },
-        YqListStage::Scope => match scope_over_list::<S, V>(&stages[at], &context, optional, cur) {
-            Ok(items) => items,
-            Err(flow) => return flow,
-        },
+        YqListStage::Scope(layout, body) => {
+            match scope_over_list::<S, V>(layout, body, &context, optional, cur) {
+                Ok(items) => items,
+                Err(flow) => return flow,
+            }
+        }
     };
+    drop(declined);
 
     eval_yq_context_pipe::<S, V>(rest, &produced, optional, cur, sink)
 }
@@ -25651,13 +25660,62 @@ fn built_once<S: EvalSemantics, V: DocumentValue>(
     }
 }
 
-/// Whether a stage of `stages` reads where a node stands: path context (`path`, `key`, `parent`)
-/// or node metadata (`line`, `column`, `style`, a comment, an anchor). A [`YqListStage::Scope`]
-/// declines before one (#8076): it collects what its body made, which leaves an owned value with
-/// no position, where the same stages spliced into the pipe would hand the position on
-/// (`.x[0] | with_dtf("2006"; ., . + 1) | path` is `["x",0]` twice in yq).
+/// [`reads_node_position`] for a stage list whose path-context answer is not at hand. A
+/// [`YqListStage::Scope`] declines before such a stage (#8076): it collects what its body made,
+/// which leaves an owned value with no position, where the same stages spliced into the pipe would
+/// hand the position on (`.x[0] | with_dtf("2006"; ., . + 1) | path` is `["x",0]` twice in yq).
 fn yq_reads_node_position(stages: &[Expr]) -> bool {
-    reads_any_node_metadata(stages) || stages.iter().any(needs_path_context)
+    reads_node_position(stages, || stages.iter().any(needs_path_context))
+}
+
+#[cfg(feature = "std")]
+thread_local! {
+    /// Set while the walk evaluates the stages up to one it owns whose later stages read where a
+    /// node stands (#8076, [`ScopesDeclined`]).
+    static SCOPES_DECLINED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Whether [`yq_list_stage`] takes no `with_dtf` scope here. Always `false` without `std`, which
+/// takes none anyway ([`yq_scope_stage`]).
+fn scopes_declined() -> bool {
+    #[cfg(feature = "std")]
+    {
+        SCOPES_DECLINED.with(core::cell::Cell::get)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        false
+    }
+}
+
+/// Declines every `with_dtf` scope ([`YqListStage::Scope`]) for the run it lives across, and puts
+/// the previous answer back however that run ends (#8076). The walk raises it over the stages up
+/// to a stage it owns, when a stage after that one reads where a node stands: a scope among them,
+/// in the prefix (`.x[0] | with_dtf(L; ., . + 1) | (., 7) | path`) or in a branch
+/// (`(with_dtf(L; ., . + 1), 5) | path`), would hand that stage values with no position, so it
+/// keeps the per-node call there.
+struct ScopesDeclined {
+    #[cfg(feature = "std")]
+    previous: bool,
+}
+
+impl ScopesDeclined {
+    fn raise(on: bool) -> Option<Self> {
+        #[cfg(feature = "std")]
+        if on {
+            let previous = SCOPES_DECLINED.with(|flag| flag.replace(true));
+            return Some(Self { previous });
+        }
+        let _ = on;
+        None
+    }
+}
+
+impl Drop for ScopesDeclined {
+    fn drop(&mut self) {
+        #[cfg(feature = "std")]
+        SCOPES_DECLINED.with(|flag| flag.set(self.previous));
+    }
 }
 
 /// A [`YqListStage::Scope`] over a context list (#8076): the layout read once, over a stand-in (it
@@ -25667,17 +25725,12 @@ fn yq_reads_node_position(stages: &[Expr]) -> bool {
 /// the tags the body's stages leave them. An error in the layout is `could not get date time
 /// format: ...`, as the per-node call reports it.
 fn scope_over_list<S: EvalSemantics, V: DocumentValue>(
-    stage: &Expr,
+    layout: &Expr,
+    body: &Expr,
     context: &[YqContextItem<V>],
     optional: bool,
     cur: &core::cell::Cell<YqContextTag>,
 ) -> Result<Vec<YqContextItem<V>>, Flow> {
-    let Expr::Builtin(Builtin::WithDtf(layout, body)) = unwrap_paren(stage) else {
-        // `yq_list_stage` matched exactly this to pick `at`.
-        // patchcov: coverage tolerate reason="unreachable: yq_list_stage routes only a with_dtf scope here (#8076)"
-        unreachable!("yq_list_stage selects only a with_dtf scope as a scope stage")
-        // patchcov: coverage end
-    };
     let date_time_format = |e: EvalError| {
         Flow::Escaped(Control::Error(EvalError::new(format!(
             "could not get date time format: {e}"
@@ -25688,7 +25741,7 @@ fn scope_over_list<S: EvalSemantics, V: DocumentValue>(
         YqContextTag::default(),
     )];
     let layouts = match collect_yq_context::<S, V>(
-        core::slice::from_ref(&**layout),
+        core::slice::from_ref(layout),
         &stand_in,
         optional,
         &core::cell::Cell::new(YqContextTag::default()),
@@ -25709,7 +25762,7 @@ fn scope_over_list<S: EvalSemantics, V: DocumentValue>(
         .map(Cow::into_owned)
         .unwrap_or_default();
     let mut flat: Vec<Expr> = Vec::new();
-    yq_flatten_pipe_stages(core::slice::from_ref(&**body), &mut flat);
+    yq_flatten_pipe_stages(core::slice::from_ref(body), &mut flat);
     #[cfg(feature = "std")]
     {
         super::yq_datetime::with_layout(layout, || {
@@ -48260,6 +48313,16 @@ fn reads_any_node_metadata(stages: &[Expr]) -> bool {
         Expr::Builtin(builtin) => node_getter_meta_bit(builtin) != 0,
         _ => false,
     })
+}
+
+/// The one definition of "a stage of `stages` reads where a node stands": path context (`path`,
+/// `key`, `parent`, ...; `needs_path` answers it, so a caller that remembers that answer passes it
+/// on) or a top-level node-metadata getter ([`reads_any_node_metadata`]: `line`, `column`, `style`,
+/// a comment, an anchor). The owned identity route (#2416, #4696) and the `with_dtf` scope's
+/// decline (#8076, [`yq_reads_node_position`]) both ask it. A getter nested in an operand is not
+/// seen, and `document_index`, `tag` and `kind` are not readers of a position here.
+fn reads_node_position(stages: &[Expr], needs_path: impl FnOnce() -> bool) -> bool {
+    reads_any_node_metadata(stages) || needs_path()
 }
 
 /// Whether a pipe that leaves the cursor domain at `stage` and reads, afterwards, node metadata
@@ -72436,7 +72499,8 @@ mod tests {
             out
         }
         for src in ["tostring", "length", "[.[]]", ".a"] {
-            let picked = yq_list_stage(&stages_of(src), true);
+            let stages = stages_of(src);
+            let picked = yq_list_stage(&stages, true);
             assert!(
                 !matches!(picked, Some((_, YqListStage::Binary))),
                 "binary stage selected for `{src}`"
@@ -72445,7 +72509,8 @@ mod tests {
         // ... and does pick it for the two it admits, so the above is not
         // vacuous.
         for src in [".a == 1", ".a + 1"] {
-            let picked = yq_list_stage(&stages_of(src), true);
+            let stages = stages_of(src);
+            let picked = yq_list_stage(&stages, true);
             assert!(
                 matches!(picked, Some((_, YqListStage::Binary))),
                 "binary stage not selected for `{src}`"
