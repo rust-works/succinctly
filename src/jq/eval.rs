@@ -129109,11 +129109,19 @@ mod tests {
     /// level asked the cheap test of its stages and then walked the chosen one again.
     #[test]
     fn test_reemit_key_test_is_linear_8075() {
-        let mut src = String::from("1");
+        // Built, not parsed: the parser's own frames are not what this pins.
+        let string = |s: &str| Expr::Literal(Literal::String(s.into()));
+        let mut expr = Expr::Literal(Literal::Int(1));
         for _ in 0..30 {
-            src = format!("{{(.a | ({src}, \"k\", \"j\")): 1}}");
+            let key = Expr::pipe(vec![
+                Expr::Field("a".into()),
+                Expr::comma(vec![expr, string("k"), string("j")]),
+            ]);
+            expr = Expr::Object(vec![ObjectEntry {
+                key: ObjectKey::Expr(Box::new(key)),
+                value: Expr::Literal(Literal::Int(1)),
+            }]);
         }
-        let expr = crate::jq::parse_with_mode(&src, ParserMode::Yq).unwrap();
         assert!(yq_stage_can_reemit(&expr));
     }
 
