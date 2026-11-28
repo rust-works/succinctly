@@ -1469,7 +1469,6 @@ Six things still differ, each in yq v4.53.3 against `succinctly yq`:
   `.x | map(. + 1) | [.[] | {}]` is `[{}]` in yq and `[{},{},{}]` here, and so is `.x | map(. + 1) | map({})`.
   `.x |= map({})` and `.x = [.x[] | {}]` write `[{}]` in yq and three `{}` here.
   The owned-value evaluator never enters the context-list walk for a collect, where the document route does.
-  `.x | map({})` over a flow sequence prints `[{}]` in YAML in yq (the result keeps its source's flow style) and `- {}` here ([#6801](https://github.com/rust-works/succinctly/issues/6801)).
 - **`{} as $z | $z` under `--eval-all`.**
   `yq ea '{} as $z | $z' f1 f2` prints one `{}`, the one-`{}` rule of a pipe over the reader's documents, and prints one per document here: the `as` binding does not consult that rule ([#6801](https://github.com/rust-works/succinctly/issues/6801)).
 - **A constant over an empty context.**
@@ -4159,7 +4158,6 @@ Since [#8075](https://github.com/rust-works/succinctly/issues/8075) `now`, `env(
 A `with_dtf(L; E)` counts when its layout and its body do (`select(false) | with_dtf("2006"; "x")` is `"x"`).
 A computed object key counts only as `now` or `strenv(NAME)`, which are strings: `select(false) | {(strenv(X)): 1}` is `{"hi": 1}` in both, and `select(false) | {(env(M)): 1}` prints nothing here, where yq keys the value by its text (`{"x": 1}` with `M=x`) and a container by `""` (`{"": 1}` with `M='{a: 1}'`).
 A stage before the re-emitting one that raises over the empty context is passed over here, as before a literal: `select(false) | {"t": (error(.q) | 1)}` raises `aborted` in yq and is `{"t": 1}` here, and so is `{"t": (error(.q) | strenv(X))}` with `"hi"`.
-A `map` whose body re-emits through such a stage is answered through the list walk, as one over a literal is, so the sequence it builds over a flow sequence is printed in block style here: `.x | map(select(. > 1) | (strenv(X) + "a"))` over `x: [1, 2, 3]` is `[hia, hia]` in yq and `- hia` / `- hia` here, as `.x | map(select(. > 1) | "x")` is `- x` / `- x`, a difference the list walk's `map` has whatever its body ([#8100](https://github.com/rust-works/succinctly/issues/8100)).
 An object or a collection emitted after an empty stage is printed with a `---` between the documents here, where yq prints none: `.x[] | select(false) | {"t": 1}` over `x: [1]` / `---` / `x: [2]` is `t: 1` twice without one in yq, which predates #8075 and holds for `{"t": strenv(X)}` and `with_dtf("2006"; {"a": 1})` too.
 So does a once-built stage behind `//` or as a fold's INIT, over a context with nodes too: `.x[0] | (now // .)` and `.x[0] | (.[] as $i ireduce (now; .))` print a `---` between the documents here and none in yq.
 `now` is a string here, not yq's `!!timestamp` ([#2802](https://github.com/rust-works/succinctly/issues/2802)), so the date arithmetic and comparisons yq refuses on it answer here after an empty stage as they do over a node: `select(false) | (now + "x")` raises `unable to parse duration` in yq and is a string here, as `.x[0] | (now + "x")` is.

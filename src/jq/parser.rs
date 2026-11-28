@@ -15062,6 +15062,72 @@ mod tests {
     }
     use super::*;
 
+    /// #8100: [`is_yq_map_over_the_list`] reads back exactly the shape the list-walk rewrite of a
+    /// `map` builds, and no plain `map`.
+    #[test]
+    fn a_map_over_the_list_is_read_back_8100() {
+        let read_back = |src: &str| {
+            let expr = parse_with_mode(src, ParserMode::Yq).expect(src);
+            let Expr::Pipe(stages) = expr else {
+                return false;
+            };
+            stages
+                .windows(2)
+                .any(|pair| is_yq_map_over_the_list(&pair[0], &pair[1]))
+        };
+        for src in [
+            "map(1, 2)",
+            "map(env(X))",
+            "map({})",
+            "map(select(. > 1) | \"x\")",
+            "map(select(. > 1) | (strenv(X) + \"a\"))",
+        ] {
+            assert!(read_back(src), "{src}");
+        }
+        for src in [
+            "map(.)",
+            "map(. + 1)",
+            "map(select(. > 1))",
+            "[.[] | (1, 2)] | map(.)",
+        ] {
+            assert!(!read_back(src), "{src}");
+        }
+        // The `if` alone, or one whose condition or branches differ, is not it.
+        let rewritten = parse_with_mode("map(1, 2)", ParserMode::Yq).unwrap();
+        let Expr::Pipe(stages) = rewritten else {
+            panic!("a pipe");
+        };
+        let (head, last) = (&stages[0], &stages[1]);
+        assert!(!is_yq_map_over_the_list(head, head));
+        assert!(!is_yq_map_over_the_list(last, last));
+        let Expr::If {
+            cond, then_branch, ..
+        } = head.clone()
+        else {
+            panic!("an if");
+        };
+        let other_else = Expr::If {
+            cond: cond.clone(),
+            then_branch: then_branch.clone(),
+            else_branch: Box::new(Expr::Literal(Literal::Null)),
+        };
+        assert!(!is_yq_map_over_the_list(&other_else, last));
+        let other_then = Expr::If {
+            cond: cond.clone(),
+            then_branch: Box::new(Expr::Identity),
+            else_branch: Box::new(Expr::Identity),
+        };
+        assert!(!is_yq_map_over_the_list(&other_then, last));
+        let other_cond = Expr::If {
+            cond: Box::new(Expr::Literal(Literal::Bool(true))),
+            then_branch,
+            else_branch: Box::new(Expr::Identity),
+        };
+        assert!(!is_yq_map_over_the_list(&other_cond, last));
+        let other_map = Expr::Builtin(Builtin::Map(Box::new(Expr::Literal(Literal::Null))));
+        assert!(!is_yq_map_over_the_list(head, &other_map));
+    }
+
     /// #8028: the cut a `with_dtf` body takes at its once-stage. The predicate every pipe asks
     /// (`yq_once_wrapper_splits`) and the cut itself (`yq_once_wrapper_split`) must agree, or the
     /// rewrite finds a stage it then cannot cut; and each half is what the doc says. Parsed in jq
