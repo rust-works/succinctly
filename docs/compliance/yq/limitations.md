@@ -6326,6 +6326,9 @@ its text (`numeric_display_string`, so `==` and `tostring` agree about a compute
   On a mapping that lacks the key, `path` is the value as in yq (`.m[0x2] | path` is `["m",2]`), but `key` prints the value too (`2`), where yq prints the bracket as written (`0x2`).
   A decimal integer literal past `i64` in a bracket (`.m[99999999999999999999]`) names the key of its text here, for a read, `path`, a write, `del` and a key rename alike, where yq refuses the literal (`strconv.ParseInt: parsing "99999999999999999999": value out of range`); `1e20`, `1.5e300` and a computed float name the key of their own text in both.
   An underscored integer (`1_000`) is a string here, the recorded input-spec divergence.
+  A `~` bracket key names the key spelled `~` since #8107, as in yq, where it used to read as `null` and reach a `null:` or `"null":` key: `.m[~] = 5` over `"null": c` adds `~: 5`, and `del(.m[~])`, `key`, `path` and a key rename through it reach the `~:` or `"~":` key alone.
+  On a mapping that lacks the key, `.m[~] | key` is the string `"~"` here (`!!str`, `"~"` under `-o json`), where yq answers the bracket's own null node (`!!null`, `null` under `-o json`); YAML output prints `~` in both.
+  Only a bracket whose whole key is `~` keeps the spelling: `.m[~, "x"]`, `~ as $k | .m[$k]` and `has(~)` still read the key `null` here, where yq reads `~`.
 - **`split`'s separator literals** ([#4374](https://github.com/rust-works/succinctly/issues/4374)):
   the `{}` literal splits on the text `{}` as in yq (`"a{}b" | split({})` is `["a","b"]`), recognised
   syntactically, so a form that merely *evaluates* to it (`{} | .`, `{}?`, `first({})`, `{} // 1`)
