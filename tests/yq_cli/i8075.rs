@@ -26,6 +26,8 @@ fn run_tool(tool: &str, args: &[&str], filter: &str, stdin: &str) -> Result<(Str
         .env("TZ", "UTC")
         .env("X", "hi")
         .env_remove("NOPE")
+        .env("M", "{a: 1}")
+        .env("S", "x")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -326,6 +328,86 @@ fn several_documents_answer_once_each_8075() -> Result<()> {
         &[
             (".x[] | select(false) | (strenv(X) + \"a\")", "hia\nhia\n"),
             (".x[] | select(false) | with_dtf(\"2006\"; \"x\")", "x\nx\n"),
+        ],
+    )
+}
+
+/// Recorded in limitations.md: a key from `env(NAME)` is not answered after an empty stage (yq keys a
+/// container by `""`, a null by `~`), where `strenv(NAME)` is; a stage before the re-emitting one
+/// that raises over the empty context is skipped (yq raises `aborted`), as it is before a literal;
+/// and a `map` body answered through the list walk is printed in block style (#6801).
+const RECORDED_ROWS: &[(&[&str], &str, &str)] = &[
+    (JSON, "[.x[] | select(false) | {(env(M)): 1}]", "[]\n"),
+    (JSON, "[.x[] | select(false) | {(env(S)): 1}]", "[]\n"),
+    (
+        JSON,
+        "[.x[] | select(false) | {(strenv(M)): 1}]",
+        "[{\"{a: 1}\":1}]\n",
+    ),
+    (
+        JSON,
+        "[.x[] | select(false) | {\"t\": (error(.q) | 1)}]",
+        "[{\"t\":1}]\n",
+    ),
+    (
+        JSON,
+        "[.x[] | select(false) | {\"t\": (error(.q) | strenv(X))}]",
+        "[{\"t\":\"hi\"}]\n",
+    ),
+    (&[], ".x | map(select(. > 1) | \"x\")", "- x\n- x\n"),
+    (
+        &[],
+        ".x | map(select(. > 1) | (strenv(X) + \"a\"))",
+        "- hia\n- hia\n",
+    ),
+];
+
+#[test]
+fn recorded_differences_hold_8075() -> Result<()> {
+    for (args, filter, want) in RECORDED_ROWS {
+        let got = run_tool("yq", args, filter, XS)?;
+        assert_eq!(
+            (got.0.as_str(), got.1.as_str(), got.2),
+            (*want, "", 0),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
+
+/// What raises over the empty context raises, as in yq.
+#[test]
+fn a_raising_once_stage_raises_8075() -> Result<()> {
+    for (args, filter, want) in [
+        (
+            JSON,
+            "[.x[] | select(false) | error(strenv(X) | select(false))]",
+            "Error: aborted\n",
+        ),
+        (
+            &["--security-disable-env-ops", "-o=json", "-I0"][..],
+            "[select(false) | (strenv(X) + \"a\")]",
+            "Error: env operations have been disabled\n",
+        ),
+    ] {
+        let got = run_tool("yq", args, filter, XS)?;
+        assert_eq!(
+            (got.0.as_str(), got.1.as_str(), got.2),
+            ("", want, 1),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn eval_all_answers_once_over_all_documents_8075() -> Result<()> {
+    assert_rows(
+        &["ea"],
+        "x: [1]\n---\nx: [2]\n",
+        &[
+            ("[.x[] | select(false) | (now + \"1h\")] | length", "2\n"),
+            ("select(false) | (strenv(X) + \"a\")", "hia\n"),
         ],
     )
 }
