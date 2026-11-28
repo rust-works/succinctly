@@ -7787,19 +7787,22 @@ fn resolve_metadata_write_targets_in<W: AsRef<[u64]> + Clone>(
     match expr {
         Expr::Array(body) => resolve_metadata_write_targets_in(cursor, body, defs)
             .map(|body| Expr::Array(Box::new(body))),
-        Expr::Pipe(stages) => match &stages[..] {
-            [Expr::Identity, rest @ ..] if !rest.is_empty() => {
-                resolve_metadata_write_targets_in(cursor, &Expr::pipe(rest.to_vec()), defs)
-                    .map(|rest| Expr::Pipe(vec![Expr::Identity, rest].into()))
+        Expr::Pipe(stages) => {
+            if let [Expr::Identity, rest @ ..] = &stages[..] {
+                if !rest.is_empty() {
+                    return resolve_metadata_write_targets_in(
+                        cursor,
+                        &Expr::pipe(rest.to_vec()),
+                        defs,
+                    )
+                    .map(|rest| Expr::Pipe(vec![Expr::Identity, rest].into()));
+                }
             }
-            [first, ..] => {
-                let first = resolve_metadata_write_targets_in(cursor, first, defs)?;
-                let mut stages: Vec<Expr> = stages.iter().cloned().collect();
-                stages[0] = first;
-                Some(Expr::Pipe(stages.into()))
-            }
-            [] => None,
-        },
+            let first = resolve_metadata_write_targets_in(cursor, stages.first()?, defs)?;
+            let mut stages: Vec<Expr> = stages.iter().cloned().collect();
+            stages[0] = first;
+            Some(Expr::Pipe(stages.into()))
+        }
         write => retarget_write(write, &mut |target| {
             cursor_metadata_target(cursor, target, defs)
         }),
@@ -7978,17 +7981,14 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
         return refusal("a target that selects by node metadata must navigate and filter only");
     }
     let query = Expr::Pipe(vec![navigation_expr.clone(), Expr::Builtin(Builtin::PathNoArg)].into());
-    let query = defs.iter().rev().fold(query, |query, def| match def {
-        Expr::FuncDef {
-            name, params, body, ..
-        } => Expr::FuncDef {
-            name: name.clone(),
-            params: params.clone(),
-            body: body.clone(),
-            then: Box::new(query),
-            bound: succinctly::jq::FuncDefBound::default(),
-        },
-        _ => query, // patchcov: coverage tolerate-line reason="unreachable: resolve_metadata_write_targets_in pushes only FuncDef nodes"
+    // Inside the definitions the write is below, each a copy of its `def` around the query.
+    let query = defs.iter().rev().fold(query, |query, def| {
+        let mut def = (*def).clone();
+        if let Expr::FuncDef { then, bound, .. } = &mut def {
+            *then = Box::new(query);
+            *bound = succinctly::jq::FuncDefBound::default();
+        }
+        def
     });
     let mut scratch = ErrorSink::default();
     let results = evaluate_yaml_cursor_core(
@@ -8089,8 +8089,8 @@ fn eval_all_metadata_write_per_document(expr: &Expr) -> bool {
     // A condition with an effect, or one the cursor also reads as the owned value does on some
     // documents (`length` over an alias, `== true` over `True`), which the cursor resolution then
     // refuses (#8020), stays on the owned route.
-    navigates_and_filters_only(target)
-        && jq::yq_target_selects_by_node_metadata(target, true)
+    jq::yq_target_selects_by_node_metadata(target, true)
+        && navigates_and_filters_only(target)
         && !jq::walk::any_subexpr(target, &mut |e| match e {
             Expr::Builtin(Builtin::Select(cond)) | Expr::If { cond, .. } => {
                 let needs = jq::yq_condition_shape_needs(cond);

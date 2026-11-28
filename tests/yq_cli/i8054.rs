@@ -88,6 +88,26 @@ const ROWS: &[(&[&str], &str, &str, &str)] = &[
         QUOTED,
         "a: \"x\"\n",
     ),
+    // Not rerouted: a target that starts at a literal, or whose key is computed (`.b*`, yq's
+    // wildcard), answers as yq does on the owned value.
+    (
+        &["ea", "-o=json", "-I0"],
+        "del(\"x\" | select(style == \"\"))",
+        QUOTED,
+        "{\"a\":\"x\",\"b\":1}\n",
+    ),
+    (
+        &["ea", "-o=json", "-I0"],
+        "del(.b* | select(style == \"\"))",
+        QUOTED,
+        "{\"a\":\"x\"}\n",
+    ),
+    (
+        &["ea"],
+        "(.[] | select(style == \"\")) |= \"Z\"",
+        QUOTED,
+        "a: \"x\"\nb: Z\n",
+    ),
     // A top-level `def` keeps the write the document's.
     (
         &["--jq-extensions"],
@@ -130,6 +150,12 @@ const ROWS: &[(&[&str], &str, &str, &str)] = &[
     (
         &[],
         "(.x[] | select(style == \"\")) = \"Z\"",
+        QUOTED,
+        "a: \"x\"\nb: 1\nx: []\n",
+    ),
+    (
+        &["--jq-extensions"],
+        "def f: style == \"flow\"; (.x[] | select(f)) = \"Z\"",
         QUOTED,
         "a: \"x\"\nb: 1\nx: []\n",
     ),
