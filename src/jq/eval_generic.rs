@@ -37335,7 +37335,7 @@ fn path_context_step_computed_index<S: EvalSemantics, V: DocumentValue>(
             {
                 match stepped {
                     Ok(()) => continue,
-                    Err(control) => return walk_error.stop(control),
+                    Err(control) => return walk_error.stop(control), // patchcov: coverage tolerate-line reason="defensive: the Field step on a member the lookup just found raises only for a malformed member or the walk-depth guard, which no test document reaches through a spelled bracket (#8070)"
                 }
             }
             match path_component_step_expr(&component) {

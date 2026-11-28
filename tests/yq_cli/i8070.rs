@@ -292,6 +292,34 @@ fn test_computed_and_nested_integer_brackets_8070() -> Result<()> {
     ])
 }
 
+/// The spelled step on every kind of target: an absent node and a sequence take the value, a
+/// mapping the query built takes the text, and a `?` bracket takes the same member.
+#[test]
+fn test_spelled_key_on_built_absent_and_optional_targets_8070() -> Result<()> {
+    check(&[
+        (".zz[0x1] | path", SPELLED, JSON, "[\"zz\",1]\n"),
+        (".zz[0x1] | key", SPELLED, JSON, "1\n"),
+        (
+            "{\"0x1\": 5, \"1\": 6} | .[0x1] | key",
+            SPELLED,
+            JSON,
+            "\"0x1\"\n",
+        ),
+        (
+            "{\"0x1\": 5, \"1\": 6} | .[0x1] | path",
+            SPELLED,
+            JSON,
+            "[\"0x1\"]\n",
+        ),
+        ("{\"1\": 6} | .[0x1] | path", SPELLED, JSON, "[1]\n"),
+        ("[1, 2] | .[0x1] | key", SPELLED, JSON, "1\n"),
+        ("[1, 2] | .[0x1] | path", SPELLED, JSON, "[1]\n"),
+        (".m[0x1]? | key", SPELLED, JSON, "\"0x1\"\n"),
+        (".m[0x1]? | path", SPELLED, JSON, "[\"m\",\"0x1\"]\n"),
+        (".m[0x2]? | path", SPELLED, JSON, "[\"m\",2]\n"),
+    ])
+}
+
 /// The rename over several documents with `eval-all`, each document renaming its own member and
 /// creating the one it lacks. (`eval-all` loses a quoted key's quoting in any rename, `.m["1"]`
 /// too, so the documents here quote nothing.)
