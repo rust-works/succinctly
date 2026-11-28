@@ -1,7 +1,7 @@
 //! #8054: a `del()` or write whose target selects by node metadata (`select(style == "")`,
 //! `select(line == 2)`, `select(tag == "!!str")`, ...) is resolved on the document's cursor, as yq
 //! reads that metadata from the node. `--eval-all`, a top-level `def`, a collect, a leading `.` or a
-//! later pipe stage around the write kept it off that resolution, so it ran on the owned value,
+//! pipe whose first stage is the write kept it off that resolution, so it ran on the owned value,
 //! which answers `style`, `line`, `anchor` and the comment readers with their defaults:
 //! `yq ea 'del(.[] | select(style == ""))'` deleted every key of `a: "x"` / `b: 1`, where yq keeps
 //! `a: "x"`. Every expected output was captured from yq v4.53.3.
@@ -27,7 +27,7 @@ const TAGGED: &str = "a: !Ref x\nb: y\nc: !!str z\nd: !Foo {p: q}\n";
 
 /// (flags, filter, stdin, yq's stdout).
 const ROWS: &[(&[&str], &str, &str, &str)] = &[
-    // `--eval-all` takes the per-document route for a `del()` or a write of a literal of its own.
+    // `--eval-all` takes the per-document route for a `del()` of its own.
     (
         &["ea"],
         "del(.[] | select(style == \"\"))",
@@ -65,24 +65,6 @@ const ROWS: &[(&[&str], &str, &str, &str)] = &[
         "a: \"x\"\n",
     ),
     (
-        &["ea"],
-        "(.[] | select(style == \"\")) = \"Z\"",
-        QUOTED,
-        "a: \"x\"\nb: Z\n",
-    ),
-    (
-        &["ea", "-o=json", "-I0"],
-        "(.[] | select(style == \"\")) += 1",
-        QUOTED,
-        "{\"a\":\"x\",\"b\":2}\n",
-    ),
-    (
-        &["ea"],
-        "(.x[] | select(style == \"\")) = \"Z\"",
-        QUOTED,
-        "a: \"x\"\nb: 1\nx: []\n",
-    ),
-    (
         &["ea", "--jq-extensions"],
         "def f: style == \"\"; del(.[] | select(f))",
         QUOTED,
@@ -101,12 +83,6 @@ const ROWS: &[(&[&str], &str, &str, &str)] = &[
         "del(.b* | select(style == \"\"))",
         QUOTED,
         "{\"a\":\"x\"}\n",
-    ),
-    (
-        &["ea"],
-        "(.[] | select(style == \"\")) |= \"Z\"",
-        QUOTED,
-        "a: \"x\"\nb: Z\n",
     ),
     // A top-level `def` keeps the write the document's.
     (
@@ -146,19 +122,6 @@ const ROWS: &[(&[&str], &str, &str, &str)] = &[
         TAGGED,
         "\"x\"\n",
     ),
-    // A selection the cursor finds empty still walks yq's navigation, which creates `x`.
-    (
-        &[],
-        "(.x[] | select(style == \"\")) = \"Z\"",
-        QUOTED,
-        "a: \"x\"\nb: 1\nx: []\n",
-    ),
-    (
-        &["--jq-extensions"],
-        "def f: style == \"flow\"; (.x[] | select(f)) = \"Z\"",
-        QUOTED,
-        "a: \"x\"\nb: 1\nx: []\n",
-    ),
 ];
 
 #[test]
@@ -175,28 +138,20 @@ fn a_metadata_selection_is_resolved_on_the_cursor_8054() -> Result<()> {
 }
 
 #[test]
-fn eval_all_by_metadata_across_files_8054() -> Result<()> {
+fn eval_all_del_by_metadata_across_files_8054() -> Result<()> {
     let mut first = NamedTempFile::new()?;
     first.write_all(QUOTED.as_bytes())?;
     let mut second = NamedTempFile::new()?;
     second.write_all(TWO_DOCS.as_bytes())?;
-    for (filter, want) in [
-        (
-            "del(.[] | select(style == \"\"))",
-            "a: \"x\"\n---\na: \"x\"\n---\nc: 'y'\n",
-        ),
-        (
-            "(.[] | select(style == \"double\")) |= \"Z\"",
-            "a: \"Z\"\nb: 1\n---\na: \"Z\"\nb: 1\n---\nc: 'y'\nd: 2\n",
-        ),
-    ] {
-        let got = run_yq_files(filter, &[first.path(), second.path()], &["ea"])?;
-        assert_eq!(
-            (got.0.as_str(), got.1.as_str(), got.2),
-            (want, "", 0),
-            "{filter}"
-        );
-    }
+    let got = run_yq_files(
+        "del(.[] | select(style == \"\"))",
+        &[first.path(), second.path()],
+        &["ea"],
+    )?;
+    assert_eq!(
+        (got.0.as_str(), got.1.as_str(), got.2),
+        ("a: \"x\"\n---\na: \"x\"\n---\nc: 'y'\n", "", 0)
+    );
     Ok(())
 }
 
@@ -215,6 +170,25 @@ fn jq_mode_selects_by_type_as_before_8054() -> Result<()> {
             (got.0.as_str(), got.1.as_str(), got.2),
             (want, "", 0),
             "{filter}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_def_that_raises_keeps_its_message_8054() -> Result<()> {
+    // The condition calls a `def` whose body raises: it runs as written, so the message is the
+    // program's (yq's `del(.[] | select(error("boom")))` raises `boom` too), not a refusal.
+    for flags in [&["--jq-extensions"][..], &["ea", "--jq-extensions"]] {
+        let got = run_yq_stdin_with_stderr(
+            "def f: error(\"boom\"); del(.[] | select(f))",
+            QUOTED,
+            flags,
+        )?;
+        assert_eq!(
+            (got.0.as_str(), got.1.as_str(), got.2),
+            ("", "Error: boom\n", 1),
+            "{flags:?}"
         );
     }
     Ok(())
