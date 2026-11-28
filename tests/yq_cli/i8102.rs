@@ -154,3 +154,33 @@ fn an_interpolation_after_an_empty_stage_under_eval_all_8102() -> Result<()> {
     }
     Ok(())
 }
+
+/// A key that is a union of strings, an interpolation among them, is one object per key after an
+/// empty stage, as over a node (yq v4.53.3, `-o json -I0`).
+#[test]
+fn a_union_key_after_an_empty_stage_is_one_object_per_key_8102() -> Result<()> {
+    for (filter, expected) in [
+        (
+            "select(false) | {((\"k\", \"a\\(.)\")): 1}",
+            "{\"k\":1}\n{\"a\":1}\n",
+        ),
+        (
+            "select(false) | {(\"a\\(.)\", \"k\"): 1}",
+            "{\"a\":1}\n{\"k\":1}\n",
+        ),
+        (
+            "select(false) | {((\"k\", \"j\")): 1, ((\"x\", \"y\")): 2}",
+            "{\"k\":1,\"x\":2}\n{\"k\":1,\"y\":2}\n{\"j\":1,\"x\":2}\n{\"j\":1,\"y\":2}\n",
+        ),
+        ("select(false) | {((\"k\", .b)): 1}", "{\"k\":1}\n"),
+    ] {
+        let (stdout, stderr, code) =
+            run_yq_stdin_with_stderr(filter, "a: 1\n", &["-o", "json", "-I0"])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (expected, "", 0),
+            "{filter}"
+        );
+    }
+    Ok(())
+}

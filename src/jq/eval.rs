@@ -5633,6 +5633,11 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
                             // #8102: an interpolated string is a string too
                             // (`select(false) | {("a\(.)"): 1}` is `{"a": 1}` in yq).
                             text @ Expr::StringInterpolation(_) => ObjectKey::Expr(Box::new(text)),
+                            // A union of such strings is one object per key, as over a node:
+                            // `select(false) | {(("k", "a\(.)")): 1}` is `{"k": 1}`, `{"a": 1}`.
+                            keys @ Expr::Comma(_) if reemit_key_union(&keys) => {
+                                ObjectKey::Expr(Box::new(keys))
+                            }
                             _ => return None,
                         }
                     }
@@ -5885,6 +5890,23 @@ fn key_can_reemit(key: &Expr, arrays: bool, vars: bool) -> bool {
         Expr::Reduce { init, .. } => key_can_reemit(init, arrays, vars),
         _ => false,
     }
+}
+
+/// Whether a rewritten computed key is a union whose every branch is a string the object
+/// constructor keys by as written: a string literal, a variable, an interpolation or a stage yq
+/// builds once ([`reemit_key_built_once`]). The constructor fans such a key out into one object
+/// per branch, as it does over a node (#8102).
+fn reemit_key_union(keys: &Expr) -> bool {
+    let Expr::Comma(branches) = keys else {
+        return false;
+    };
+    branches.iter().all(|branch| {
+        matches!(
+            branch,
+            Expr::Literal(Literal::String(_)) | Expr::Var(_) | Expr::StringInterpolation(_)
+        ) || reemit_key_built_once(branch)
+            || reemit_key_union(branch)
+    })
 }
 
 /// The stages yq builds once that are a computed object key after an empty stage (#8075): `now`
@@ -129388,11 +129410,7 @@ mod tests {
             assert!(!yq_stage_can_reemit(&expr), "`{src}`");
         }
         // Through a pipe, a comma, a binding or a fold the key test over-accepts, the safe direction.
-        for src in [
-            "{((1, 2)): 3}",
-            "{(1 | \"k\"): 1}",
-            "{((\"k\", \"a\\(.)\")): 1}",
-        ] {
+        for src in ["{((1, 2)): 3}", "{(1 | \"k\"): 1}"] {
             let expr = crate::jq::parse_with_mode(src, ParserMode::Yq).unwrap();
             assert_eq!(yq_empty_context_reemit(&expr), None, "`{src}`");
             assert!(yq_stage_can_reemit(&expr), "`{src}`");
@@ -129403,6 +129421,10 @@ mod tests {
             "{((\"k\", .a)): 2}",
             "{(. as $t | \"k\"): 1}",
             "{(now): 1}",
+            // #8102: a union of strings is one object per key.
+            "{((\"k\", \"j\")): 1}",
+            "{((\"k\", \"a\\(.)\")): 1}",
+            "{((\"k\", (\"j\", \"a\\(.)\"))): 1}",
         ] {
             let expr = crate::jq::parse_with_mode(src, ParserMode::Yq).unwrap();
             assert!(yq_empty_context_reemit(&expr).is_some(), "`{src}`");
@@ -129422,8 +129444,7 @@ mod tests {
         assert!(yq_empty_input_reemit(&fold_key).is_some());
         // An interpolation the rewrite builds no key around declines in both.
         let downcased =
-            crate::jq::parse_with_mode("{(\"a\\(.)\" | downcase): 1}", ParserMode::Yq)
-                .unwrap();
+            crate::jq::parse_with_mode("{(\"a\\(.)\" | downcase): 1}", ParserMode::Yq).unwrap();
         assert_eq!(yq_empty_context_reemit(&downcased), None);
         assert!(!yq_stage_can_reemit(&downcased));
         // The two stages the no-array form leaves out: a collection and an interpolation (#8102),
