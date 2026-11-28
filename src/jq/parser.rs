@@ -2864,7 +2864,7 @@ fn has_flat_union(expr: &Expr) -> bool {
 /// list (#6943, [`yq_stage_can_reemit`](super::eval::yq_stage_can_reemit)): `select(c) | "x"` is `"x"`
 /// when `c` holds for no member, where each member's own run of it would answer nothing. Looks
 /// through parentheses and nested pipes as [`has_flat_union`] does.
-fn has_flat_reemit_stage(expr: &Expr) -> bool {
+pub(super) fn has_flat_reemit_stage(expr: &Expr) -> bool {
     match expr {
         Expr::Paren(inner) => has_flat_reemit_stage(inner),
         Expr::Pipe(stages) => stages.iter().enumerate().any(|(at, stage)| {

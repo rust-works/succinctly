@@ -25042,6 +25042,39 @@ fn yq_layout_reads_no_node(layout: &Expr) -> bool {
     )
 }
 
+/// The one definition of a `with_dtf(LAYOUT; E)` the walk runs as a **scope** (#8076): its layout
+/// and its body when the call is one. yq's `withDateTimeFormat` (`operator_datetime.go`, v4.53.3)
+/// sets the layout and returns `d.GetMatchingNodes(context, E)`, so `E` runs over the whole context
+/// list as if its stages stood in the pipe, under the layout: over `x: [1, 2, 3]`,
+/// `[.x[] | with_dtf("2006"; ., 0)]` is `[1,2,3,0,0,0]`, branch-major as `[.x[] | (., 0)]` is,
+/// `[.x[] | with_dtf("2006"; now, now)] | length` is `2`, and
+/// `[.x[] | with_dtf("2006"; select(. > 5) | (strenv(X) + "a"))]` is one `"hia"` (the body's
+/// `select` leaves an empty list, which the operand answers once over).
+///
+/// Only a body the walk would own over a list counts: one with a stage of its own the walk takes
+/// ([`yq_pipe_has_list_stage`], or [`yq_list_stage`] under `together`, the `EvaluateTogether` flag
+/// of the call's inputs), or a stage after its first that answers over an empty list
+/// (`has_flat_reemit_stage`, #6943). Any other body answers the same once per node, and keeps the
+/// per-node route it had. A call [`yq_stage_built_once`] answers is that stage, not a scope, and the
+/// layout must read no node ([`yq_once_wrapper_body`]'s rule): the scope reads it once, over a
+/// stand-in.
+fn yq_scope_stage(stage: &Expr, together: bool) -> Option<(&Expr, &Expr)> {
+    let Expr::Builtin(Builtin::WithDtf(layout, body)) = unwrap_paren(stage) else {
+        return None;
+    };
+    if !cfg!(feature = "std") || !yq_layout_reads_no_node(layout) {
+        return None;
+    }
+    let owned = if together {
+        let mut flat: Vec<Expr> = Vec::new();
+        yq_flatten_pipe_stages(core::slice::from_ref(&**body), &mut flat);
+        yq_list_stage(&flat, true).is_some()
+    } else {
+        yq_pipe_has_list_stage(core::slice::from_ref(&**body), true)
+    };
+    (owned || super::parser::has_flat_reemit_stage(body)).then_some((&**layout, &**body))
+}
+
 /// Whether `expr` is, or is a stage of, a stage yq builds once however many nodes reach it
 /// ([`yq_stage_built_once`]). Looks through parentheses and nested pipes, and stops at an `as`
 /// body: `. as $v | {}` is one `{}` per node in yq, and `map(. as $v | env(X))` one `env(X)` per
@@ -25063,6 +25096,7 @@ fn yq_pipe_has_list_stage(stages: &[Expr], seen: bool) -> bool {
         match unwrap_paren(stage) {
             Expr::Comma(_) => return true,
             other if seen && yq_stage_built_once(other) => return true,
+            other if seen && yq_scope_stage(other, false).is_some() => return true,
             Expr::Pipe(inner) if yq_pipe_has_list_stage(inner, seen) => return true,
             _ => {}
         }
@@ -25265,6 +25299,10 @@ enum YqListStage {
     /// context, so both sides are read over the **whole** list and every left output is paired with
     /// every right output, with a short circuit on the left (#7184).
     Boolean,
+    /// A `with_dtf(LAYOUT; E)` scope ([`yq_scope_stage`], #8076): real yq's `withDateTimeFormat`
+    /// evaluates `E` over the **whole** context list under the layout, so `E`'s stages run through
+    /// the walk as the pipe's own would, with or without `EvaluateTogether`.
+    Scope,
 }
 
 /// Whether the walk takes an assignment's right side over the list (#7137): there is a slot to hand
@@ -25335,6 +25373,11 @@ fn yq_list_stage(stages: &[Expr], together: bool) -> Option<(usize, YqListStage)
         // union branch, whose inputs are the list the stage before it left.
         if yq_stage_built_once(stage) {
             found = Some((i, YqListStage::BuiltOnce));
+            break;
+        }
+        // A `with_dtf` scope (#8076) at any index, for the same reason.
+        if yq_scope_stage(stage, together).is_some() {
+            found = Some((i, YqListStage::Scope));
             break;
         }
         if together {
@@ -25552,6 +25595,10 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             Ok(items) => items,
             Err(flow) => return flow,
         },
+        YqListStage::Scope => match scope_over_list::<S, V>(&stages[at], &context, optional, cur) {
+            Ok(items) => items,
+            Err(flow) => return flow,
+        },
     };
 
     eval_yq_context_pipe::<S, V>(rest, &produced, optional, cur, sink)
@@ -25599,6 +25646,73 @@ fn built_once<S: EvalSemantics, V: DocumentValue>(
     match (stray, flow) {
         (Some(control), _) | (None, Flow::Escaped(control)) => Err(Flow::Escaped(control)),
         (None, Flow::Exhausted | Flow::Stopped { .. }) => Ok(out),
+    }
+}
+
+/// A [`YqListStage::Scope`] over a context list (#8076): the layout read once, over a stand-in (it
+/// reads no node, [`yq_scope_stage`]), and its first answer's text set as the layout while the
+/// body's stages run through the walk over the whole list, as `withDateTimeFormat` runs them. The
+/// outputs are collected inside the scope, so every one is made under the layout, and they keep
+/// the tags the body's stages leave them. An error in the layout is `could not get date time
+/// format: ...`, as the per-node call reports it.
+fn scope_over_list<S: EvalSemantics, V: DocumentValue>(
+    stage: &Expr,
+    context: &[YqContextItem<V>],
+    optional: bool,
+    cur: &core::cell::Cell<YqContextTag>,
+) -> Result<Vec<YqContextItem<V>>, Flow> {
+    let Expr::Builtin(Builtin::WithDtf(layout, body)) = unwrap_paren(stage) else {
+        // `yq_list_stage` matched exactly this to pick `at`.
+        // patchcov: coverage tolerate reason="unreachable: yq_list_stage routes only a with_dtf scope here (#8076)"
+        unreachable!("yq_list_stage selects only a with_dtf scope as a scope stage")
+        // patchcov: coverage end
+    };
+    let date_time_format = |e: EvalError| {
+        Flow::Escaped(Control::Error(EvalError::new(format!(
+            "could not get date time format: {e}"
+        ))))
+    };
+    let stand_in = [YqContextItem::new(
+        YqContextNode::Owned(OwnedValue::Null),
+        YqContextTag::default(),
+    )];
+    let layouts = match collect_yq_context::<S, V>(
+        core::slice::from_ref(&**layout),
+        &stand_in,
+        optional,
+        &core::cell::Cell::new(YqContextTag::default()),
+    ) {
+        Ok(layouts) => layouts,
+        Err(Control::Error(e)) => return Err(date_time_format(e)),
+        Err(control) => return Err(Flow::Escaped(control)),
+    };
+    let Some(first) = layouts.into_iter().next() else {
+        // patchcov: coverage tolerate reason="unreachable: a layout that reads no node answers one value (#8076)"
+        return Err(date_time_format(EvalError::new(
+            "could not find layout for format_time",
+        )));
+        // patchcov: coverage end
+    };
+    let first = generic_item_into_owned::<V, S>(first.to_generic_item()).map_err(Flow::Escaped)?;
+    let layout = yq_scalar_text::<S>(&first)
+        .map(Cow::into_owned)
+        .unwrap_or_default();
+    let mut flat: Vec<Expr> = Vec::new();
+    yq_flatten_pipe_stages(core::slice::from_ref(&**body), &mut flat);
+    #[cfg(feature = "std")]
+    {
+        super::yq_datetime::with_layout(layout, || {
+            collect_yq_context::<S, V>(&flat, context, optional, cur)
+        })
+        .map_err(Flow::Escaped)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        // `yq_scope_stage` answers no call without `std`.
+        let _ = (layout, flat, context, cur);
+        Err(Flow::Escaped(Control::Error(EvalError::new(
+            "with_dtf requires the std feature",
+        ))))
     }
 }
 
