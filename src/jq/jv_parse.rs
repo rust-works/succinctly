@@ -24,7 +24,9 @@
 //!
 //! It is `no_std` with `alloc`, so that `fromjson`, `--argjson` and the CLI's reader model can share
 //! it (ADR-0033 decision 4). Since step 5 the CLI's reader model runs it on the materializing route
-//! of `read_inputs`, and since step 6 on the default route, entered on each route's triggers.
+//! of `read_inputs`, since step 6 on the default route, since step 7 on the windowed and lazy
+//! routes, and since step 8 in its `--seq` mode on the windowed `--seq` routes, entered on each
+//! route's triggers.
 
 use alloc::format;
 use alloc::string::String;

@@ -37,8 +37,11 @@
 //! stretch before the trigger with [`ReaderState::skip_plain`], then reads the rest of the input
 //! with [`ReaderState::read_to_end`]. Since step 6 the default route enters it on its triggers too
 //! and hands back to the semi-index at the next sync point, carrying the [`ReaderState`] there
-//! (`jq_runner/model_default.rs`). [`enabled`] is the switch that keeps the deciders the model
-//! replaces selectable until step 10.
+//! (`jq_runner/model_default.rs`). Since step 8 the windowed `--seq` routes enter it in its `--seq`
+//! mode, from a line start after plain records ([`ReaderState::at_seq_line_start`]) or where it
+//! last stopped, and hand back at the next line start that opens a plain record
+//! (`jq_runner/model_seq.rs`). [`enabled`] is the switch that keeps the deciders the model replaces
+//! selectable until step 10.
 
 use crate::cli::jq_reader_profile::{ReaderProfile, JQ_READER};
 use crate::cli::jq_seq_reader::find_byte;
@@ -246,7 +249,8 @@ pub(crate) struct PlainRun {
 /// starting with the file the reader stands in when it has one open that it has not read to its
 /// end. Every run but the last reaches its file's end. The stretch ends between top-level values
 /// (after white space, `]`, `}` or `"`, or at the end of the input) and at the end of a read: after
-/// a newline, a whole number of reads after the last one, or at the end of its file.
+/// a newline, a whole number of reads after the last one, or at the end of its file. Under `--seq`
+/// it is records of RFC 7464's own framing and ends at a line start ([`ReaderState::skip_plain`]).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PlainStretch<'r> {
     pub runs: &'r [PlainRun],
@@ -596,7 +600,7 @@ impl ReaderState {
     /// any input, plain or not, that has them (`tests.rs` holds the two to each other). It is how a
     /// route that holds a window of its input, and so not the bytes before it, enters the model at
     /// the last sync point before a trigger: the window's line and offset counters are the facts.
-    /// Outside `--seq` only, whose parser waits for a record separator (step 8).
+    /// Outside `--seq` only: [`at_seq_line_start`](Self::at_seq_line_start) is its counterpart there.
     pub(crate) const fn at_line_start(
         file: usize,
         offset: usize,
@@ -613,6 +617,60 @@ impl ReaderState {
                 bom: BOM_DONE,
                 ..ParserSync::start(false)
             },
+        }
+    }
+
+    /// [`at_line_start`](Self::at_line_start) under `--seq` (#7987, step 8): the reader at the byte
+    /// after a newline of file `file`'s own bytes where the parser holds nothing (no token, no
+    /// container, no value it has not returned), with the mark decided whole or absent, and
+    /// `waiting` when no record separator has reached the parser yet.
+    ///
+    /// It holds past faults, which `at_line_start` does not: under `--seq` jq's parser keeps the
+    /// rest of a read after a fault (`jv_parser_next` throws the buffer away only outside it), so its
+    /// line is the stream's newlines plus one wherever it stands. The rest is what jq 1.7.1's `--seq`
+    /// parser is at such a point, as captured from its own C source (the vendored 1.7.1
+    /// `jv_parse.c` with the oracle's sync-point patch, resumed at each of 72,606 sync points of
+    /// 9,000 generated `--seq` streams, every one exact): a read that ends at the newline, line and
+    /// column, `JV_PARSER_WAITING_FOR_RS` exactly while no RS has reached the parser, and
+    /// `last_ch_was_ws` set by the newline it scanned (left unset by one it skipped while waiting).
+    /// The whitespace flag is dead at a sync point (flipping it there changed no resumed run), but it
+    /// is carried as the parser has it, so the state is the one [`step`](Self::step) stops at.
+    pub(crate) const fn at_seq_line_start(
+        file: usize,
+        offset: usize,
+        file_lines: usize,
+        stream_lines: usize,
+        waiting: bool,
+    ) -> Self {
+        Self {
+            next_file: file + 1,
+            input: Some(OpenFile { offset, eof: false }),
+            current_line: file_lines,
+            parser: ParserSync {
+                line: stream_lines + 1,
+                column: 0,
+                bom: BOM_DONE,
+                waiting_for_rs: waiting,
+                last_ch_was_ws: !waiting,
+                eof: false,
+            },
+        }
+    }
+
+    /// The reader just after `fgets` opened file `file`, with `parser` as the files before it left
+    /// it (#7987, step 8): what a route that reads one file of a `--seq` list carries in from the
+    /// one before. jq's parser is one for the whole run and never told where a file ends, so it is
+    /// all that crosses the seam; `current_line` starts again at the file. The parser must be at a
+    /// sync point there, as the read that met the end of the file before ended with it.
+    pub(crate) const fn at_file_front(file: usize, parser: ParserSync) -> Self {
+        Self {
+            next_file: file + 1,
+            input: Some(OpenFile {
+                offset: 0,
+                eof: false,
+            }),
+            current_line: 0,
+            parser,
         }
     }
 
@@ -651,8 +709,17 @@ impl ReaderState {
     /// The state [`step`](Self::step) reaches over `stretch`, from its facts alone: the sync point
     /// right after the read that takes the stretch's last byte, or, when the stretch reaches the
     /// end of the last file, the state after the call that reports the end of input. `None` when
-    /// the closed form does not apply: under `--seq` (step 8), after the end of input, with the mark
-    /// not decided whole, or for runs that break the rules [`PlainStretch`] lists.
+    /// the closed form does not apply: after the end of input, with the mark not decided whole, or
+    /// for runs that break the rules [`PlainStretch`] lists.
+    ///
+    /// Under `--seq` (#7987, step 8) a plain stretch is RFC 7464's own framing: records that are each
+    /// an RS, one JSON text and a newline (`RS value LF`, the records `PlainRecords` certifies, maybe
+    /// cut across files, a whole mark before the first), and it ends at a line start (its last run
+    /// with bytes ends at a newline), as every record does. Over such bytes `--seq`'s parser counts
+    /// lines, columns and the mark as it does outside `--seq` (a record separator is a byte of the
+    /// line, which `scan` counts before it reads it as one), leaves its wait for an RS at the first
+    /// one, and ends on the newline it scanned, so its whitespace flag is set: the closed form is the
+    /// plain one and those two facts.
     pub(crate) fn skip_plain(
         &self,
         stretch: &PlainStretch<'_>,
@@ -660,15 +727,32 @@ impl ReaderState {
         mode: ReadMode,
     ) -> Option<Self> {
         let mut state = *self;
-        if mode.seq
-            || state.parser.eof
-            || state.parser.waiting_for_rs
+        if state.parser.eof
+            || (state.parser.waiting_for_rs && !mode.seq)
             || !matches!(state.parser.bom, 0 | BOM_DONE)
         {
             return None;
         }
         let reads = LineReads::of(profile);
         let (last, _) = stretch.runs.split_last()?;
+        if mode.seq {
+            // The last run with bytes past a mark ends at a newline: the stretch ends at a line start.
+            let scanned = |run: &PlainRun| run.len > if run.bom { 3 } else { 0 };
+            if stretch
+                .runs
+                .iter()
+                .rev()
+                .find(|run| scanned(run))
+                .is_some_and(|run| run.tail != 0)
+            {
+                return None;
+            }
+            if stretch.runs.iter().any(scanned) {
+                // The first byte the parser scans is the record separator a record opens with.
+                state.parser.waiting_for_rs = false;
+                state.parser.last_ch_was_ws = true;
+            }
+        }
         for (i, run) in stretch.runs.iter().enumerate() {
             let consistent = run.tail <= run.len
                 && (run.newlines > 0 || run.tail == run.len)
