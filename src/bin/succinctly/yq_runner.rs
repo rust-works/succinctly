@@ -7742,25 +7742,68 @@ fn navigation_for(path: &OwnedValue) -> Option<Expr> {
 /// Only a write the document is the input of: the whole expression, or the first stage of a
 /// pipe. A later stage reads the document the stages before it left, which has no cursor.
 ///
+/// A `def` in front of the program keeps the write below it the document's: it is resolved with
+/// the definitions in scope of the cursor's query (#8054), so `def f: style == ""; del(.[] |
+/// select(f))` (`--jq-extensions`) keeps the quoted scalars, as `del(.[] | select(style == ""))`
+/// does in yq.
+///
 /// `None` when that write's left side selects by no metadata or its paths cannot be resolved (an
 /// error, or a key that is not a string or an integer), in which case the write runs as written.
 fn resolve_metadata_write_targets<W: AsRef<[u64]> + Clone>(
     cursor: YamlCursor<'_, W>,
     expr: &Expr,
 ) -> Option<Expr> {
-    let (write, pipe) = match expr {
-        Expr::Pipe(pipe) => (pipe.first()?, Some(pipe)),
-        other => (other, None),
-    };
-    let rewritten = retarget_write(write, &mut |target| cursor_metadata_target(cursor, target))?;
-    Some(match pipe {
-        None => rewritten,
-        Some(pipe) => {
-            let mut stages: Vec<Expr> = pipe.iter().cloned().collect();
-            stages[0] = rewritten;
-            Expr::Pipe(stages.into())
-        }
-    })
+    resolve_metadata_write_targets_in(cursor, expr, &[])
+}
+
+/// [`resolve_metadata_write_targets`] below the definitions `defs`, outermost first.
+fn resolve_metadata_write_targets_in<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    expr: &Expr,
+    defs: &[&Expr],
+) -> Option<Expr> {
+    if let Expr::FuncDef {
+        name,
+        params,
+        body,
+        then,
+        ..
+    } = expr
+    {
+        let mut scope = defs.to_vec();
+        scope.push(expr);
+        let then = resolve_metadata_write_targets_in(cursor, then, &scope)?;
+        return Some(Expr::FuncDef {
+            name: name.clone(),
+            params: params.clone(),
+            body: body.clone(),
+            then: Box::new(then),
+            bound: succinctly::jq::FuncDefBound::default(),
+        });
+    }
+    // A collect hands its body the document (`[del(.[] | select(style == ""))]`), and so does a
+    // `.` in front of the write (`. | del(...)`); the first stage of a pipe is resolved the same
+    // way (`[(.. | select(tag == "!!str")) |= upcase] | length`).
+    match expr {
+        Expr::Array(body) => resolve_metadata_write_targets_in(cursor, body, defs)
+            .map(|body| Expr::Array(Box::new(body))),
+        Expr::Pipe(stages) => match &stages[..] {
+            [Expr::Identity, rest @ ..] if !rest.is_empty() => {
+                resolve_metadata_write_targets_in(cursor, &Expr::pipe(rest.to_vec()), defs)
+                    .map(|rest| Expr::Pipe(vec![Expr::Identity, rest].into()))
+            }
+            [first, ..] => {
+                let first = resolve_metadata_write_targets_in(cursor, first, defs)?;
+                let mut stages: Vec<Expr> = stages.iter().cloned().collect();
+                stages[0] = first;
+                Some(Expr::Pipe(stages.into()))
+            }
+            [] => None,
+        },
+        write => retarget_write(write, &mut |target| {
+            cursor_metadata_target(cursor, target, defs)
+        }),
+    }
 }
 
 /// One write target that selects nodes by node metadata, resolved on the cursor (#5479, #8020,
@@ -7784,9 +7827,12 @@ fn resolve_metadata_write_targets<W: AsRef<[u64]> + Clone>(
 ///
 /// A target whose paths cannot be resolved (an error, or a key that is not a string or an
 /// integer) refuses too: run as written, its selection would keep nodes yq leaves.
+///
+/// `defs` are the definitions the write is below, outermost first: the query runs inside them.
 fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
     cursor: YamlCursor<'_, W>,
     target: &Expr,
+    defs: &[&Expr],
 ) -> Option<Expr> {
     fn flatten<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
         match strip_parens(expr) {
@@ -7802,7 +7848,7 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
         let members = members
             .iter()
             .map(|member| {
-                let resolved = cursor_metadata_target(cursor, member);
+                let resolved = cursor_metadata_target(cursor, member, defs);
                 changed |= resolved.is_some();
                 resolved.unwrap_or_else(|| member.clone())
             })
@@ -7864,17 +7910,7 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
         }
         let beyond_values = jq::walk::any_subexpr(stage, &mut |e| match e {
             Expr::Builtin(Builtin::Select(cond)) | Expr::If { cond, .. } => {
-                effectful |= jq::walk::uses_input_builtins(cond)
-                    || jq::walk::can_halt(cond)
-                    || jq::walk::contains_builtin(cond, |b| {
-                        matches!(
-                            b,
-                            Builtin::Debug
-                                | Builtin::DebugMsg(_)
-                                | Builtin::Stderr
-                                | Builtin::System(..)
-                        )
-                    });
+                effectful |= condition_has_effect(cond);
                 // Beyond the direct metadata reads (`selects_by_node_metadata`, and `tag`/`type`
                 // by `selects_by_tag`'s rule, #6895), a condition can read metadata the owned value
                 // does not hold through `eval(..)` or a call of a `def`; `eval` runs detached from
@@ -7941,7 +7977,19 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
     if !navigates_and_filters_only(&navigation_expr) {
         return refusal("a target that selects by node metadata must navigate and filter only");
     }
-    let query = Expr::Pipe(vec![navigation_expr, Expr::Builtin(Builtin::PathNoArg)].into());
+    let query = Expr::Pipe(vec![navigation_expr.clone(), Expr::Builtin(Builtin::PathNoArg)].into());
+    let query = defs.iter().rev().fold(query, |query, def| match def {
+        Expr::FuncDef {
+            name, params, body, ..
+        } => Expr::FuncDef {
+            name: name.clone(),
+            params: params.clone(),
+            body: body.clone(),
+            then: Box::new(query),
+            bound: succinctly::jq::FuncDefBound::default(),
+        },
+        _ => query, // patchcov: coverage tolerate-line reason="unreachable: resolve_metadata_write_targets_in pushes only FuncDef nodes"
+    });
     let mut scratch = ErrorSink::default();
     let results = evaluate_yaml_cursor_core(
         cursor,
@@ -7985,15 +8033,103 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
         matched.push(Expr::pipe(member));
     }
     Some(match matched.len() {
-        // Nothing selected: `empty` with the tail kept, so a key rename stays spelled `PATH | key`.
+        // Nothing selected: the navigation with each condition that selected by metadata answering
+        // `false`, and the tail kept, so a key rename stays spelled `PATH | key`. Its navigation is
+        // then the one yq walks, and a write through a missing key creates it as in yq
+        // (`(.x[] | select(style == "")) = 1` gives `x: []`, #8054).
         0 => Expr::pipe(
-            core::iter::once(Expr::Builtin(Builtin::Empty))
+            core::iter::once(without_metadata_conditions(&navigation_expr))
                 .chain(tail.iter().map(|stage| (*stage).clone()))
                 .collect(),
         ),
         1 => matched.remove(0),
         _ => Expr::Paren(Box::new(Expr::Comma(matched))),
     })
+}
+
+/// Whether a selection's condition has an effect of its own (`input`, `debug`, `stderr`, `halt`,
+/// `system`), which running it a second time would repeat (#8020, #8054).
+fn condition_has_effect(cond: &Expr) -> bool {
+    jq::walk::uses_input_builtins(cond)
+        || jq::walk::can_halt(cond)
+        || jq::walk::contains_builtin(cond, |b| {
+            matches!(
+                b,
+                Builtin::Debug | Builtin::DebugMsg(_) | Builtin::Stderr | Builtin::System(..)
+            )
+        })
+}
+
+/// Whether `--eval-all` answers `expr` as it would answer each document on its own because it is a
+/// write of its own that selects by node metadata (#8054): `ea 'del(.[] | select(style == ""))'`
+/// deleted every key, as the owned value answers every node's style `""`.
+///
+/// The shapes are [`eval_all_matches_per_document`]'s writes (a `del()`, or a write of a literal),
+/// below any top-level `def`, with a target that navigates and filters only
+/// ([`navigates_and_filters_only`]) and selects by node metadata, or calls a `def` that may
+/// (`jq::yq_target_selects_by_node_metadata`). yq's writes resolve their target over every document
+/// of the context, and a `select` tests each node on its own, so each document's answer is its own;
+/// the per-document route resolves the selection on each document's cursor
+/// (`resolve_metadata_write_targets`). A condition with an effect of its own stays on the owned
+/// route, as the gate's dry run would repeat the effect, and so does one the cursor resolution may
+/// refuse on some document ([`jq::yq_condition_shape_needs`]).
+fn eval_all_metadata_write_per_document(expr: &Expr) -> bool {
+    let target = match strip_parens(expr) {
+        Expr::FuncDef { then, .. } => return eval_all_metadata_write_per_document(then),
+        Expr::Builtin(Builtin::Del(target)) => target,
+        Expr::Assign { path, value }
+        | Expr::AlternativeAssign { path, value }
+        | Expr::CompoundAssign { path, value, .. }
+        | Expr::Update {
+            path,
+            filter: value,
+        } if matches!(**value, Expr::Literal(_)) => path,
+        _ => return false,
+    };
+    // A condition with an effect, or one the cursor also reads as the owned value does on some
+    // documents (`length` over an alias, `== true` over `True`), which the cursor resolution then
+    // refuses (#8020), stays on the owned route.
+    navigates_and_filters_only(target)
+        && jq::yq_target_selects_by_node_metadata(target, true)
+        && !jq::walk::any_subexpr(target, &mut |e| match e {
+            Expr::Builtin(Builtin::Select(cond)) | Expr::If { cond, .. } => {
+                let needs = jq::yq_condition_shape_needs(cond);
+                condition_has_effect(cond)
+                    || needs.aliases_or_merge_keys
+                    || needs.spelled_bools
+                    || needs.spelled_nulls
+            }
+            _ => false,
+        })
+}
+
+/// `navigation` with every `select` whose condition reads more than values (node metadata, `eval`,
+/// a call of a `def`) answering `false` (#8054): what the owned value runs for a metadata selection
+/// the cursor found selects nothing.
+fn without_metadata_conditions(navigation: &Expr) -> Expr {
+    match navigation {
+        Expr::Builtin(Builtin::Select(cond))
+            if jq::walk::any_subexpr(cond, &mut |e| match e {
+                Expr::Builtin(b) => {
+                    is_node_metadata_slot(b)
+                        || matches!(
+                            b,
+                            Builtin::Tag
+                                | Builtin::Type
+                                | Builtin::EvalExpr(..)
+                                | Builtin::Load(..)
+                        )
+                }
+                Expr::FuncCall { .. } | Expr::DefCall { .. } => true,
+                _ => false,
+            }) =>
+        {
+            Expr::Builtin(Builtin::Select(Box::new(Expr::Literal(Literal::Bool(
+                false,
+            )))))
+        }
+        other => jq::walk::map_subexprs(other, &mut |child| without_metadata_conditions(child)),
+    }
 }
 
 /// Whether `stage` only answers nodes, without choosing among them by a condition: navigation,
@@ -14354,7 +14490,10 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         && !args.inplace
         && !args.null_input
         && resolve_run_input_format(args.input_format, &input_files) == InputFormat::Yaml
-        && eval_all_matches_per_document(&program.expr)
+        // #8054: or a write of its own that selects by node metadata, which the owned value
+        // answers with defaults and the per-document route resolves on each document's cursor.
+        && (eval_all_matches_per_document(&program.expr)
+            || eval_all_metadata_write_per_document(&program.expr))
     {
         let gathered = gather_input_sources(
             &input_files,

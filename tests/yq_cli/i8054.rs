@@ -1,0 +1,195 @@
+//! #8054: a `del()` or write whose target selects by node metadata (`select(style == "")`,
+//! `select(line == 2)`, `select(tag == "!!str")`, ...) is resolved on the document's cursor, as yq
+//! reads that metadata from the node. `--eval-all`, a top-level `def`, a collect, a leading `.` or a
+//! later pipe stage around the write kept it off that resolution, so it ran on the owned value,
+//! which answers `style`, `line`, `anchor` and the comment readers with their defaults:
+//! `yq ea 'del(.[] | select(style == ""))'` deleted every key of `a: "x"` / `b: 1`, where yq keeps
+//! `a: "x"`. Every expected output was captured from yq v4.53.3.
+
+use std::io::Write;
+
+use anyhow::Result;
+use tempfile::NamedTempFile;
+
+use crate::{run_jq_stdin_with_stderr, run_yq_files, run_yq_stdin_with_stderr};
+
+/// A double-quoted scalar beside a plain one.
+const QUOTED: &str = "a: \"x\"\nb: 1\n";
+
+/// The same, then a single-quoted scalar beside a plain one.
+const TWO_DOCS: &str = "a: \"x\"\nb: 1\n---\nc: 'y'\nd: 2\n";
+
+/// A flow mapping holding a double-quoted scalar: the issue's comment's document.
+const FLOW: &str = "x: {a: \"q\", b: 1, c: 2}\n";
+
+/// Custom tags on scalars and a mapping.
+const TAGGED: &str = "a: !Ref x\nb: y\nc: !!str z\nd: !Foo {p: q}\n";
+
+/// (flags, filter, stdin, yq's stdout).
+const ROWS: &[(&[&str], &str, &str, &str)] = &[
+    // `--eval-all` takes the per-document route for a `del()` or a write of a literal of its own.
+    (
+        &["ea"],
+        "del(.[] | select(style == \"\"))",
+        QUOTED,
+        "a: \"x\"\n",
+    ),
+    (
+        &["ea"],
+        "del(.[] | select(style == \"double\"))",
+        QUOTED,
+        "b: 1\n",
+    ),
+    (
+        &["ea"],
+        "del(.[] | select(style == \"\"))",
+        TWO_DOCS,
+        "a: \"x\"\n---\nc: 'y'\n",
+    ),
+    (
+        &["ea", "-o=json", "-I0"],
+        "del(.[] | select(style == \"\"))",
+        QUOTED,
+        "{\"a\":\"x\"}\n",
+    ),
+    (
+        &["ea"],
+        "del(.x[] | select(style == \"\"))",
+        FLOW,
+        "x: {a: \"q\"}\n",
+    ),
+    (
+        &["ea"],
+        "del(.[] | select(line == 2))",
+        QUOTED,
+        "a: \"x\"\n",
+    ),
+    (
+        &["ea"],
+        "(.[] | select(style == \"\")) = \"Z\"",
+        QUOTED,
+        "a: \"x\"\nb: Z\n",
+    ),
+    (
+        &["ea", "-o=json", "-I0"],
+        "(.[] | select(style == \"\")) += 1",
+        QUOTED,
+        "{\"a\":\"x\",\"b\":2}\n",
+    ),
+    (
+        &["ea"],
+        "(.x[] | select(style == \"\")) = \"Z\"",
+        QUOTED,
+        "a: \"x\"\nb: 1\nx: []\n",
+    ),
+    (
+        &["ea", "--jq-extensions"],
+        "def f: style == \"\"; del(.[] | select(f))",
+        QUOTED,
+        "a: \"x\"\n",
+    ),
+    // A top-level `def` keeps the write the document's.
+    (
+        &["--jq-extensions"],
+        "def f: style == \"\"; del(.x[] | select(f))",
+        FLOW,
+        "x: {a: \"q\"}\n",
+    ),
+    (
+        &["--jq-extensions"],
+        "def f: style == \"\"; (.x[] | select(f)) = \"Z\"",
+        FLOW,
+        "x: {a: \"q\", b: Z, c: Z}\n",
+    ),
+    // A collect, a leading `.` and a pipe's first stage hand the write the document.
+    (
+        &["-o=json", "-I0"],
+        "[del(.x[] | select(style == \"\"))]",
+        FLOW,
+        "[{\"x\":{\"a\":\"q\"}}]\n",
+    ),
+    (
+        &["-o=json", "-I0"],
+        ". | del(.x[] | select(style == \"\"))",
+        FLOW,
+        "{\"x\":{\"a\":\"q\"}}\n",
+    ),
+    (
+        &["-o=json", "-I0"],
+        "[(.[] | select(tag == \"!!str\")) |= \"S\"] | .[0].b",
+        TAGGED,
+        "\"S\"\n",
+    ),
+    (
+        &["-o=json", "-I0"],
+        "[(.[] | select(tag == \"!!str\")) |= \"S\"] | .[0].a",
+        TAGGED,
+        "\"x\"\n",
+    ),
+    // A selection the cursor finds empty still walks yq's navigation, which creates `x`.
+    (
+        &[],
+        "(.x[] | select(style == \"\")) = \"Z\"",
+        QUOTED,
+        "a: \"x\"\nb: 1\nx: []\n",
+    ),
+];
+
+#[test]
+fn a_metadata_selection_is_resolved_on_the_cursor_8054() -> Result<()> {
+    for (flags, filter, stdin, want) in ROWS {
+        let got = run_yq_stdin_with_stderr(filter, stdin, flags)?;
+        assert_eq!(
+            (got.0.as_str(), got.1.as_str(), got.2),
+            (*want, "", 0),
+            "{flags:?} {filter} over {stdin:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn eval_all_by_metadata_across_files_8054() -> Result<()> {
+    let mut first = NamedTempFile::new()?;
+    first.write_all(QUOTED.as_bytes())?;
+    let mut second = NamedTempFile::new()?;
+    second.write_all(TWO_DOCS.as_bytes())?;
+    for (filter, want) in [
+        (
+            "del(.[] | select(style == \"\"))",
+            "a: \"x\"\n---\na: \"x\"\n---\nc: 'y'\n",
+        ),
+        (
+            "(.[] | select(style == \"double\")) |= \"Z\"",
+            "a: \"Z\"\nb: 1\n---\na: \"Z\"\nb: 1\n---\nc: 'y'\nd: 2\n",
+        ),
+    ] {
+        let got = run_yq_files(filter, &[first.path(), second.path()], &["ea"])?;
+        assert_eq!(
+            (got.0.as_str(), got.1.as_str(), got.2),
+            (want, "", 0),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn jq_mode_selects_by_type_as_before_8054() -> Result<()> {
+    // `type` is a JSON type in jq, not a tag.
+    for (filter, want) in [
+        ("del(.[] | select(type == \"string\"))", "{\"b\":1}\n"),
+        (
+            "[del(.[] | select(type == \"number\"))]",
+            "[{\"a\":\"x\"}]\n",
+        ),
+    ] {
+        let got = run_jq_stdin_with_stderr(filter, "{\"a\":\"x\",\"b\":1}", &["-c"])?;
+        assert_eq!(
+            (got.0.as_str(), got.1.as_str(), got.2),
+            (want, "", 0),
+            "{filter}"
+        );
+    }
+    Ok(())
+}

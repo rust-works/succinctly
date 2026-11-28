@@ -84593,6 +84593,67 @@ pub fn yq_condition_shape_needs(cond: &Expr) -> OwnedDocumentShape {
     needs
 }
 
+/// Whether a write or `del()` target chooses its nodes by node metadata (#8054): a `select` or `if`
+/// condition in it reads `line`, `column`, `style`, `anchor`, `alias`, a comment reader, `kind`,
+/// `tag` or `type` (yq's tag), or, with `with_calls`, calls a `def` (whose body a parsed program
+/// does not hold yet). `document_index`, `file_index` and `filename` do not count: the owned value
+/// answers them as the document does. A reader stage of its own answers a node rather than
+/// choosing one, and a target that starts at a fresh node (a literal, a constructor, a reader's
+/// answer) chooses among nodes whose metadata the owned value answers as yq does.
+#[doc(hidden)]
+pub fn yq_target_selects_by_node_metadata(target: &Expr, with_calls: bool) -> bool {
+    fn first_stage(expr: &Expr) -> &Expr {
+        match expr {
+            Expr::Paren(inner) | Expr::Optional(inner) => first_stage(inner),
+            Expr::Pipe(stages) => stages.first().map_or(expr, first_stage),
+            other => other,
+        }
+    }
+    let start = first_stage(target);
+    if matches!(start, Expr::Literal(_) | Expr::Array(_) | Expr::Object(_))
+        || is_yq_metadata_reader(start)
+    {
+        return false;
+    }
+    let mut any = false;
+    yq_for_each_selection_condition(target, &mut |cond| {
+        any |= any_subexpr(cond, &mut |e| match e {
+            Expr::Builtin(b) => {
+                matches!(b, Builtin::Type)
+                    || (is_yq_metadata_reader_builtin(b)
+                        && !matches!(
+                            b,
+                            Builtin::PathNoArg
+                                | Builtin::DocumentIndex
+                                | Builtin::FileIndex
+                                | Builtin::Filename
+                        ))
+            }
+            Expr::FuncCall { .. } => with_calls,
+            _ => false,
+        });
+    });
+    any
+}
+
+/// Hands `found` each `select` or `if` condition in `target` that chooses among nodes (#8054): not
+/// one inside the key expression of an index, which computes a key (yq's wildcard key `.ab*` is a
+/// `select` over the mapping's key strings).
+fn yq_for_each_selection_condition(target: &Expr, found: &mut dyn FnMut(&Expr)) {
+    use crate::jq::walk::{search_subexpr, Visit};
+    search_subexpr(target, &mut |e| match e {
+        Expr::IndexExpr { target, .. } => {
+            yq_for_each_selection_condition(target, found);
+            Visit::Skip
+        }
+        Expr::Builtin(Builtin::Select(cond)) | Expr::If { cond, .. } => {
+            found(cond);
+            Visit::Descend
+        }
+        _ => Visit::Descend,
+    });
+}
+
 /// Whether a `del()` navigation stage reaches on the owned value exactly the nodes yq reaches on the
 /// document (#8020): an allowlist. Keys, indexes, slices, `.[]` and `..` pass (the caller guards
 /// `..` on a document with aliases), and so does a `select` over a condition of values alone
