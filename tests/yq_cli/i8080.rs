@@ -243,3 +243,57 @@ fn the_owned_identity_error_arm_8080() -> Result<()> {
     );
     Ok(())
 }
+
+/// The re-emit decline asks the `needs_path_context_outside_errors` walk of every stage after the
+/// candidate, whatever its shape: an interpolation, a definition's body, a shared argument. Each
+/// answer is main's, unchanged by #8080. A read outside an `error` message declines the re-emit,
+/// so the target keeps its value (yq answers `b: k=` for the interpolation, the recorded gap of
+/// the empty-stage section of `docs/compliance/yq/limitations.md`); one inside a message does not.
+#[test]
+fn the_reemit_decline_reads_every_later_stage_8080() -> Result<()> {
+    for (filter, args, stdout_expected, stderr_expected, code_expected) in [
+        (
+            ".b |= (select(false) | 1 | \"k=\\(key)\")",
+            &[][..],
+            "a: 1\nb: 5\n",
+            "",
+            0,
+        ),
+        (
+            "def f: key; .b |= (select(false) | 1 | f)",
+            &["--jq-extensions"][..],
+            "a: 1\nb: 5\n",
+            "",
+            0,
+        ),
+        (
+            "def g(x): x; .b |= (select(false) | 1 | g(key))",
+            &["--jq-extensions"][..],
+            "a: 1\nb: 5\n",
+            "",
+            0,
+        ),
+        (
+            "def f: error(key); .b |= (select(false) | 1 | f)",
+            &["--jq-extensions"][..],
+            "",
+            "Error: aborted",
+            1,
+        ),
+        (
+            ".b |= (select(false) | 1 | error(\"k=\\(key)\"))",
+            &[][..],
+            "",
+            "Error: k=",
+            1,
+        ),
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, INPUT, args)?;
+        assert_eq!(
+            (stdout.as_str(), stderr.trim_end(), code),
+            (stdout_expected, stderr_expected, code_expected),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
