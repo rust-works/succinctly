@@ -2623,7 +2623,7 @@ The new name keeps the key's quoting, anchor and comments, and the value under i
 A target that is a sequence item or the document root renames nothing, as in yq.
 A target that does not exist is created as `null` and renamed (`(.a.zz | key) = "q"` adds `q: null`), as in yq.
 An integer bracket on a mapping names the member its read takes, so `(.m[1] | key) = "q"` renames the key `'1'` or `1`, and `(.m[0x1] | key) = "q"` the key `"0x1"`, as in yq (#8070).
-A target through a slice renames nothing, as in yq, since the slice is a new sequence: `(.s[0:1][0].a | key) = "q"` leaves `a` as it is (#8070).
+A rename of a member reached by navigating into a slice result renames it here, where yq leaves it: `(.s[0:1][0].a | key) = "q"` renames `a` (#8070 left this as it was).
 
 Not reproduced:
 

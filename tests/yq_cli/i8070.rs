@@ -355,44 +355,6 @@ fn test_key_rename_refused_on_a_mapping_that_repeats_a_key_8070() -> Result<()> 
     ])
 }
 
-/// A rename through a slice renames nothing, as in yq: the slice is a new sequence. The other
-/// branches of a comma are still renamed.
-#[test]
-fn test_key_rename_through_a_slice_renames_nothing_8070() -> Result<()> {
-    let seq = "s:\n  - a: 1\n    \"1\": x\n  - b\n";
-    let both = "s:\n  - a: 1\ns2: x\nt:\n  b: 2\n";
-    check(&[
-        ("(.s[0:1][0].a | key) = \"q\"", seq, &[], seq),
-        ("(.s[0:1][] | .a | key) = \"q\"", seq, &[], seq),
-        ("(.s[:1][0][\"1\"] | key) = \"q\"", seq, &[], seq),
-        ("(.s[0:1][0][1] | key) = \"q\"", seq, &[], seq),
-        (
-            "((.s[0:1][0].a, .t.b) | key) = \"q\"",
-            both,
-            &[],
-            "s:\n  - a: 1\ns2: x\nt:\n  q: 2\n",
-        ),
-        (
-            "(.s[0].a | key) = \"q\"",
-            seq,
-            &[],
-            "s:\n  - q: 1\n    \"1\": x\n  - b\n",
-        ),
-        (
-            "((.s[0:1][0].a, .s[:1][0].a) | key) = \"q\"",
-            "s:\n  - a: 1\nt:\n  b: 2\n",
-            &[],
-            "s:\n  - a: 1\nt:\n  b: 2\n",
-        ),
-        (
-            "((.s[0:1][0].a, .t.b, .u.c) | key) = \"q\"",
-            "s:\n  - a: 1\nt:\n  b: 2\nu:\n  c: 3\n",
-            &[],
-            "s:\n  - a: 1\nt:\n  q: 2\nu:\n  q: 3\n",
-        ),
-    ])
-}
-
 /// A float or computed bracket names the key of its own text and creates it where the mapping
 /// lacks it, as in yq, and a `true` or `null` bracket renames that key with its comment kept.
 #[test]

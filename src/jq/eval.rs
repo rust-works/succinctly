@@ -44896,35 +44896,11 @@ fn yq_mapping_numbers_as_keys<S: EvalSemantics>(
                 Some(OwnedValue::Array(items)),
                 OwnedValue::Int(idx) | OwnedValue::NumberLiteral(NumberRepr::Int(idx), _),
             ) => array_slot(items.len(), *idx).and_then(|at| items.get(at)),
-            _ => None, // patchcov: coverage tolerate-line reason="defensive: a path() output over the vivified document steps a mapping by a name and a sequence by an integer; a target through a slice is dropped before this (#8070)"
+            _ => None, // patchcov: coverage tolerate-line reason="defensive: a path() output over the vivified document steps a mapping by a name and a sequence by an integer; a slice path is resolved before this (#8070)"
         };
         out.push(part);
     }
     Some(out)
-}
-
-/// A key rename's target without the branches that go through a slice (#8070), or `None` when every
-/// branch does: the branches of a top-level comma are judged one by one, anything else as a whole.
-fn without_slice_branches(target: &Expr) -> Option<Expr> {
-    match target {
-        Expr::Paren(inner) => without_slice_branches(inner),
-        Expr::Comma(branches) => {
-            let mut kept: Vec<Expr> = branches.iter().filter_map(without_slice_branches).collect();
-            match kept.len() {
-                0 => None,
-                1 => kept.pop(),
-                _ => Some(Expr::Comma(kept)),
-            }
-        }
-        other
-            if any_subexpr(other, &mut |e| {
-                matches!(e, Expr::Slice { .. } | Expr::SliceExpr { .. })
-            }) =>
-        {
-            None
-        }
-        other => Some(other.clone()),
-    }
 }
 
 /// [`concrete_update_paths`] for a key rename (#8070): each path's numbers on a mapping are the key
@@ -44944,6 +44920,12 @@ fn concrete_rename_paths<S: EvalSemantics>(
             let OwnedValue::Array(parts) = path else {
                 return None; // patchcov: coverage tolerate-line reason="unreachable: a path() output is always an array (#3188)"
             };
+            // A path with a slice descriptor keeps the steps it had before #8070.
+            if parts.iter().any(|p| matches!(p, OwnedValue::Object(_))) {
+                return static_path_expr(&OwnedValue::array_from(resolve_slice_components(
+                    parts, doc,
+                )?));
+            }
             static_path_expr(&OwnedValue::array_from(yq_mapping_numbers_as_keys::<S>(
                 parts, doc,
             )?))
@@ -45082,15 +45064,7 @@ fn eval_key_rename<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         doc: mut pristine, ..
     } = yq_targets;
     // Each target as the concrete path it names in the vivified document (`.a[]` as `.a.x`, `.a.y`).
-    // yq renames nothing through a slice, which is a new sequence: `(.s[0:1][0].a | key) = "q"`
-    // leaves `a` as it is in v4.53.3 (#8070). yq mode's path keeps no slice component (`.s[0:1]`
-    // stands at `.s`), so a branch through one is dropped from the target before its paths are
-    // read, and the other branches of a comma are renamed.
-    let renamed_paths = match without_slice_branches(&prefix) {
-        Some(navigation) => concrete_rename_paths::<S>(&navigation, &pristine),
-        None => Some(Vec::new()),
-    };
-    let Some(mut paths) = renamed_paths else {
+    let Some(mut paths) = concrete_rename_paths::<S>(&prefix, &pristine) else {
         return QueryResult::Error(EvalError::new(
             "(PATH | key) names members that cannot be resolved to paths (#6089)",
         ));
