@@ -8275,6 +8275,12 @@ fn read_inputs(
         if tail_source {
             tags.push(Some(files.len()));
         }
+        // #8114: `--seq` reads with the streaming parser in its record-sequence mode. A fault is
+        // raised to the program's `input` as under `--stream`, and the main loop warns of one it
+        // pops and reads on (`seq_stream_warns`); under `--stream-errors` it is an event.
+        if args.seq {
+            window::note_route("seq-stream");
+        }
         LAZY_STREAM_INPUTS.with(|slot| {
             *slot.borrow_mut() = Some(LazyStreamInputs {
                 last_source: u32::try_from(
@@ -8282,10 +8288,13 @@ fn read_inputs(
                 )
                 .unwrap_or(u32::MAX),
                 files: tags,
-                reader: crate::cli::jq_stream_errors::Reader::from_source(Box::new(
-                    crate::cli::jq_stream_errors::ChunkedSources::new(readers)
-                        .with_tail(unopened_tail, tail_is_source),
-                )),
+                reader: crate::cli::jq_stream_errors::Reader::from_source_in(
+                    Box::new(
+                        crate::cli::jq_stream_errors::ChunkedSources::new(readers)
+                            .with_tail(unopened_tail, tail_is_source),
+                    ),
+                    reader_model::ReadMode { seq: args.seq },
+                ),
                 raise_errors: !args.stream_errors,
             });
         });
@@ -12282,14 +12291,23 @@ fn source_is_past_open_failure(source: Option<u32>) -> bool {
 /// Whether the `--stream` events are read a chunk at a time (#5498): the reader serves them to the
 /// program as it asks (`-n` with `input`/`inputs`, or a plain walk the driver loop pops), so it
 /// need not hold the files. `--validate` reads the bytes whole, and `-s` holds every event anyway.
+/// #8114: so is `--seq --stream` (and `--seq --stream-errors`), whose every run without `-s` reads
+/// through the queue ([`seq_faults_by_queue`]): it read the stream whole and held every event of it
+/// before the program ran ([`jq_stream_errors::read_seq`](crate::cli::jq_stream_errors::read_seq)),
+/// 258 MiB for a 10 MB stream where jq 1.7.1 holds 2.4 MiB. `SUCCINCTLY_READER_MODEL=0` keeps that
+/// whole read, until step 10 of #7987 removes the switch.
 fn stream_read_in_chunks(args: &JqCommand, track_eof: bool) -> bool {
-    let json_input_mode = args.input_dsv.is_none() && !args.raw_input && !args.seq;
+    let json_input_mode = args.input_dsv.is_none() && !args.raw_input;
     json_input_mode
         && !args.validate
         && !args.slurp
         && track_eof
         && (args.stream || args.stream_errors)
-        && (args.null_input || walk_by_stream_reader(args))
+        && if args.seq {
+            reader_model::enabled()
+        } else {
+            args.null_input || walk_by_stream_reader(args)
+        }
 }
 
 /// The input files that opened, how to open each again for the reader, and what the reader says
@@ -28851,24 +28869,37 @@ mod tests {
         // A plain `--stream` walk without `-n` is read by the stream reader too (#5498): the driver
         // loop pops its events, so nothing is queued up front, and the reader takes exactly the
         // runs `stream_walk_by_reader` names.
-        for (argv, by_reader) in [
-            (vec!["jq", "--stream", "inputs", &clean], true),
-            (vec!["jq", "--stream", "-c", "inputs", &clean], true),
-            (vec!["jq", "--stream", "-s", "inputs", &clean], false),
-            (vec!["jq", "--stream", "--seq", "inputs", &clean], false),
-            (vec!["jq", "--stream", "-R", "inputs", &clean], false),
+        // #8114: so is `--seq --stream`, which is no plain walk (its faults are the main loop's
+        // warnings) but reads through the queue whatever the program: the third column.
+        for (argv, by_reader, seq_reader) in [
+            (vec!["jq", "--stream", "inputs", &clean], true, false),
+            (vec!["jq", "--stream", "-c", "inputs", &clean], true, false),
+            (vec!["jq", "--stream", "-s", "inputs", &clean], false, false),
+            (vec!["jq", "--stream", "--seq", "inputs", &clean], false, true),
+            (vec!["jq", "--stream", "-R", "inputs", &clean], false, false),
             (
                 vec!["jq", "--stream", "--input-dsv", ",", "inputs", &clean],
                 false,
+                false,
             ),
             // #7571: a plain `--stream-errors` walk is read by the reader too.
-            (vec!["jq", "--stream-errors", "inputs", &clean], true),
-            (vec!["jq", "--stream-errors", "-s", "inputs", &clean], false),
+            (vec!["jq", "--stream-errors", "inputs", &clean], true, false),
+            (
+                vec!["jq", "--stream-errors", "-s", "inputs", &clean],
+                false,
+                false,
+            ),
             (
                 vec!["jq", "--stream-errors", "--seq", "inputs", &clean],
                 false,
+                true,
             ),
-            (vec!["jq", "inputs", &clean], false),
+            (
+                vec!["jq", "--stream", "--seq", "-s", "inputs", &clean],
+                false,
+                false,
+            ),
+            (vec!["jq", "inputs", &clean], false, false),
         ] {
             let cmd = JqCommand::try_parse_from(argv.iter().copied()).unwrap();
             assert_eq!(walk_by_stream_reader(&cmd), by_reader, "{argv:?}");
@@ -28881,10 +28912,10 @@ mod tests {
             let stream = LAZY_STREAM_INPUTS.with(|slot| slot.borrow_mut().take());
             assert_eq!(
                 stream.is_some(),
-                by_reader,
-                "{argv:?}: the reader serves a plain walk, and only that"
+                by_reader || seq_reader,
+                "{argv:?}: the reader serves a plain walk and `--seq`, and only those"
             );
-            if by_reader {
+            if by_reader || seq_reader {
                 assert!(inputs.is_empty() && lazy.is_none(), "{argv:?}");
             }
         }
