@@ -8085,17 +8085,10 @@ fn is_del(write: &Expr) -> bool {
     matches!(strip_parens(write), Expr::Builtin(Builtin::Del(_)))
 }
 
-/// Whether a selection's condition has an effect of its own (`input`, `debug`, `stderr`, `halt`,
-/// `system`), which running it a second time would repeat (#8020, #8054).
+/// Whether a selection's condition has an effect of its own, which running it a second time would
+/// repeat (#8020, #8054): `jq::yq_condition_has_effect`.
 fn condition_has_effect(cond: &Expr) -> bool {
-    jq::walk::uses_input_builtins(cond)
-        || jq::walk::can_halt(cond)
-        || jq::walk::contains_builtin(cond, |b| {
-            matches!(
-                b,
-                Builtin::Debug | Builtin::DebugMsg(_) | Builtin::Stderr | Builtin::System(..)
-            )
-        })
+    jq::yq_condition_has_effect(cond)
 }
 
 /// Whether `cond` calls a `def` (a body a parsed program does not hold at the call).

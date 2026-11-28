@@ -181,11 +181,11 @@ pub use eval::{
     yq_condition_reads_differently_on_owned, yq_condition_shape_needs, yq_owned_document,
     OwnedDocumentShape,
 };
-// #8054: whether a yq write target selects by node metadata; #8105: whether a `del()` target can
-// answer the document it starts at; #4380: whether a `select` tests only a document's origin.
+// #8054: whether a yq write target selects by node metadata, and whether a `select` condition has an
+// effect of its own; #8105: whether a `del()` target can answer the document it starts at.
 #[doc(hidden)]
 pub use eval::{
-    yq_is_origin_select, yq_target_may_yield_its_input, yq_target_selects_by_node_metadata,
+    yq_condition_has_effect, yq_target_may_yield_its_input, yq_target_selects_by_node_metadata,
 };
 #[doc(hidden)]
 pub use glob::yq_match_key;

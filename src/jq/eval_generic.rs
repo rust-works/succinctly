@@ -26047,9 +26047,9 @@ enum YqDelMember {
 /// context list (#8105).
 ///
 /// Each branch of the target's outer union is split into chains of stages that each answer per
-/// node (`.`, keys, indexes, `.[]`, `..`, a `select` that tests the document's origin or values the
-/// owned value reads as yq's document does, [`yq_owned_navigation_is_exact`](super::eval::yq_owned_navigation_is_exact)):
-/// a union inside is branch-major over the list its input stages left, so
+/// node (`.`, keys, indexes, `.[]`, `..`, a `select` whose condition has no effect of its own and
+/// reads no node metadata, [`yq_target_selects_by_node_metadata`](super::eval::yq_target_selects_by_node_metadata),
+/// which also counts a `def` call): a union inside is branch-major over the list its input stages left, so
 /// `(A, B) | C` is the chains `A | C` then `B | C`, and `X | (A, B)` is `X | A` then `X | B`. A
 /// branch that is a literal is a member of its own; any other branch, or one that would split into
 /// too many chains, is opaque. A slice is one: it answers a node with no parent (yq's
@@ -26070,11 +26070,12 @@ fn yq_del_members(target: &Expr) -> Vec<YqDelMember> {
                 .map(|(target, _)| target)
                 .or_else(|| stage.spelled_int_bracket().map(|(target, ..)| target))
                 .is_some_and(per_node),
-            // A condition the owned value answers as yq's document does: an origin test, or one of
-            // values alone the owned value reads alike (#8020), so the roots it keeps are yq's.
-            Expr::Builtin(Builtin::Select(_)) => {
-                super::eval::yq_is_origin_select(stage)
-                    || super::eval::yq_owned_navigation_is_exact(stage)
+            // Not a condition that reads node metadata, which the owned value answers with its
+            // defaults, nor one with an effect the walk's extra reads would repeat. A condition of
+            // values is read on the owned value, as the per-document answer reads it.
+            Expr::Builtin(Builtin::Select(cond)) => {
+                !super::eval::yq_condition_has_effect(cond)
+                    && !super::eval::yq_target_selects_by_node_metadata(stage, true)
             }
             _ => false,
         }

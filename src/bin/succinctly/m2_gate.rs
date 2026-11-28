@@ -327,10 +327,31 @@ pub fn eval_all_matches_per_document(expr: &Expr) -> bool {
     }
 }
 
-/// `select(T)` where `T` tests only the origin of the document (#4380): the one definition is
-/// `jq::yq_is_origin_select`, which the `--eval-all` delete walk also asks (#8105).
+/// `select(T)` where `T` tests only the origin of the document (`fi`, `di`, `filename`) against a
+/// literal, alone or under `and` and `or` (#4380).
 fn is_origin_select(stage: &Expr) -> bool {
-    succinctly::jq::yq_is_origin_select(stage)
+    fn origin(expr: &Expr) -> bool {
+        matches!(
+            expr,
+            Expr::Builtin(Builtin::FileIndex | Builtin::DocumentIndex | Builtin::Filename)
+        )
+    }
+    fn test(expr: &Expr) -> bool {
+        match expr {
+            Expr::Paren(inner) => test(inner),
+            Expr::And(l, r) | Expr::Or(l, r) => test(l) && test(r),
+            Expr::Compare { left, right, .. } => {
+                (origin(left) && matches!(**right, Expr::Literal(_)))
+                    || (origin(right) && matches!(**left, Expr::Literal(_)))
+            }
+            _ => false,
+        }
+    }
+    match stage {
+        Expr::Paren(inner) => is_origin_select(inner),
+        Expr::Builtin(Builtin::Select(cond)) => test(cond),
+        _ => false,
+    }
 }
 
 /// `.`, fields, indexes, slices, `.[]` and `..`, however they are chained.
