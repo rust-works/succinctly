@@ -59,8 +59,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
+use succinctly::jq::jv_parse::ParserSync;
 use succinctly::jq::utf8_document::{original_offset, SubstitutionEdit};
 
+use super::model_seq::{RegionStop, SeqRegion, MAX_REGION_FAULTS};
+use super::model_window::HeldBytes;
+use super::reader_model::ReaderState;
 use super::{
     advance_position, count_newlines, open_tail_after_split_reading, split_json_values, Seam,
     SeamStitcher,
@@ -228,10 +232,14 @@ const _: () = assert!(SEQ_UNOPENED_BLOCK_BYTES < WINDOW_BYTES);
 /// [`SEQ_UNOPENED_BLOCK_BYTES`] when the stream does not open with an RS, which the gate hands on at
 /// its first byte (#7312). Only the size of the reads differs, never the answers: the windows of a
 /// stream that is handed on at once are empty. A file that cannot be read at `start` gets the full
-/// block.
+/// block. Under the reader model the gate hands nothing on, so every stream gets the full block
+/// (#7987, step 8).
 #[cfg(unix)]
 pub(super) fn seq_block_bytes(file: &File, start: u64) -> usize {
     use std::os::unix::fs::FileExt;
+    if super::reader_model::enabled() {
+        return window_bytes();
+    }
     let mut first = [0u8; 1];
     match file.read_at(&mut first, start) {
         Ok(read) if read == 0 || first[0] != RS => SEQ_UNOPENED_BLOCK_BYTES,
@@ -1267,7 +1275,12 @@ impl WindowedFile {
                     .seq_gate
                     .as_mut()
                     .expect("checked: the stream has a gate");
-                match gate.advance(&self.buf, self.eof) {
+                // #7987 step 8: a reading the model has open goes on before any record is judged.
+                let step = match &gate.model {
+                    Some(model) if model.region.is_some() => GateStep::Model(gate.checked),
+                    _ => gate.advance(&self.buf, self.eof),
+                };
+                match step {
                     // #7277: a window of a pipe's probe ends at the last record the gate passed
                     // within a block, as the plain pipe's ends at a line break (#7266); a record
                     // longer than that is the gate's end.
@@ -1291,6 +1304,17 @@ impl WindowedFile {
                             break self.hand_on_seq_tail(from);
                         }
                     }
+                    GateStep::Model(at) => match self.read_seq_by_model(at) {
+                        SeqModelStep::Back => {}
+                        SeqModelStep::Wait(end) => {
+                            // #7341: warnings wait for a window with a value, or for this many.
+                            if self.notes.len() >= MAX_QUEUED_NOTES {
+                                self.gate_cut = true;
+                            }
+                            break end;
+                        }
+                        SeqModelStep::Decline(at) => break self.hand_on_seq_tail(at),
+                    },
                 }
                 // #7341: the warnings wait for the window that ends the text they were met in, and a
                 // stretch can warn once a byte: once enough are waiting, the window ends where the gate
@@ -1819,6 +1843,10 @@ struct SeqFilesCheck {
     /// #7341: the file being read by a gate of its own, with the line breaks of the stream before it,
     /// and where its gate leaves what it hands on.
     gated: Option<(usize, SeqTailSlot)>,
+    /// #7987 step 8: under the reader model, jq's parser as the files judged so far left it, where a
+    /// gate of a file's own reads them; `None` after a plain file, which ends at a line start past
+    /// an RS ([`ReaderState::at_seq_line_start`]).
+    front: Option<ParserSync>,
 }
 
 /// The certification of a `--seq` pipe's records (#7164), which decides what of the stream is read a window
@@ -1856,6 +1884,50 @@ struct SeqGate {
     /// lines it warns at over the whole stream.
     lines_base: usize,
     slot: SeqTailSlot,
+    /// #7987 step 8: the gate reads what is not plain records through jq's reader model, and hands
+    /// nothing on ([`SeqModel`]); `None` under `SUCCINCTLY_READER_MODEL=0`, which keeps the stretch
+    /// reader and the hand-on above.
+    model: Option<SeqModel>,
+}
+
+/// A `--seq` gate under ADR-0033's reader model (#7987, step 8, [`super::model_seq`]): the records
+/// that are `RS value LF` are certified as before, and from the first that is not (or the bytes before
+/// the stream's first RS) the model reads the stream, from that record's RS, one `fgets` read at a time
+/// over the bytes as read, and hands its values and warnings out at each sync point at a line start,
+/// so the windows go on through whatever the stream holds. It hands back to the records at the first
+/// such point that opens a plain one.
+struct SeqModel {
+    /// The file the gate reads, among the run's `files`.
+    file: usize,
+    files: usize,
+    /// jq's reader at `checked` where the model (or the stream's front, or the file before) left it
+    /// there; `None` after a plain record, where it is the closed form of the window's counters
+    /// ([`ReaderState::at_seq_line_start`]).
+    at_checked: Option<ReaderState>,
+    /// The model's reading in progress: a value or a read open past `checked`.
+    region: Option<SeqRegion>,
+}
+
+impl SeqModel {
+    /// The model's gate for file `file` of `files`, with jq's reader standing at its front so.
+    fn at_front(file: usize, files: usize, front: ReaderState) -> Option<Self> {
+        super::reader_model::enabled().then_some(Self {
+            file,
+            files,
+            at_checked: Some(front),
+            region: None,
+        })
+    }
+}
+
+/// What [`WindowedFile::read_seq_by_model`] did.
+enum SeqModelStep {
+    /// The model handed back at `checked`, which opens a plain record.
+    Back,
+    /// The text is certified to this end, and the model needs more of the stream.
+    Wait(usize),
+    /// The model declined from this offset, which the stream is handed on from as before.
+    Decline(usize),
 }
 
 /// What [`SeqGate::advance`] found: how far the stream is certified, where its first record that is not
@@ -1879,6 +1951,9 @@ enum GateStep {
         from: usize,
         to: usize,
     },
+    /// #7987 step 8: the record at this offset (an RS at a line start, or the stream's front) is not
+    /// plain, and the reader model reads the stream from there ([`SeqModel`]).
+    Model(usize),
 }
 
 /// The longest stretch that is not plain records a `--seq` gate carries on after (#7322), and how far
@@ -1919,21 +1994,33 @@ impl SeqGate {
             stretch_cut: None,
             lines_base: 0,
             slot,
+            model: SeqModel::at_front(0, 1, ReaderState::start(super::model_seq::SEQ)),
         }
     }
 
-    /// A gate for a file of a `--seq` list (#7341): `lines_base` line breaks of the stream come before
-    /// it and left `token_byte` in jq's token buffer, and the stream stands at a line start there.
-    fn for_file_after(slot: SeqTailSlot, lines_base: usize, token_byte: Option<u8>) -> Self {
+    /// A gate for file `file` of the `files` of a `--seq` list (#7341): `lines_base` line breaks of the
+    /// stream come before it and left `token_byte` in jq's token buffer, and the stream stands at a
+    /// line start there. Under the reader model jq's parser stands at the file's front as `front`
+    /// says, whether or not at a line start (#7987, step 8).
+    fn for_file_after(
+        slot: SeqTailSlot,
+        lines_base: usize,
+        token_byte: Option<u8>,
+        (file, files, front): (usize, usize, ParserSync),
+    ) -> Self {
         Self {
             token_byte,
             lines_base,
+            model: SeqModel::at_front(file, files, ReaderState::at_file_front(file, front)),
             ..Self::new(slot)
         }
     }
 
     /// Checks the records of `buf` that are complete (the stream's last one too at `eof`).
     fn advance(&mut self, buf: &[u8], eof: bool) -> GateStep {
+        if self.model.is_some() {
+            return self.judge_by_model(buf, eof);
+        }
         if !self.opened {
             match buf.first() {
                 None if !eof => return GateStep::Clean(0), // patchcov: coverage tolerate-line reason="unreachable: the window reads before it asks the gate, so the buffer is empty only at the end of the stream"
@@ -2018,6 +2105,46 @@ impl SeqGate {
             }
         } else {
             GateStep::Clean(self.checked)
+        }
+    }
+
+    /// [`Self::judge`] under the reader model (#7987, step 8): the records from `checked` on that are
+    /// `RS value LF` are certified, each once the RS after it (or the stream's end) is read, and the
+    /// first that is not, or a stream that does not open with an RS, is the model's
+    /// ([`GateStep::Model`]). A record still open past [`MAX_PENDING_RECORD`] is the model's too: it
+    /// reads it as it is read, where the plain check would read it again whole.
+    fn judge_by_model(&mut self, buf: &[u8], eof: bool) -> GateStep {
+        use crate::cli::jq_seq_reader::{find_byte, PlainGuards, PlainRecords};
+        loop {
+            if self.checked >= buf.len() {
+                return GateStep::Clean(self.checked);
+            }
+            if buf[self.checked] != RS {
+                return GateStep::Model(self.checked);
+            }
+            let from = self.search_from.max(self.checked + 1);
+            let end = match find_byte(RS, &buf[from..]) {
+                Some(at) => from + at,
+                None if eof => buf.len(),
+                None => {
+                    self.search_from = buf.len();
+                    return if buf.len() - self.checked <= MAX_PENDING_RECORD {
+                        GateStep::Clean(self.checked)
+                    } else {
+                        GateStep::Model(self.checked)
+                    };
+                }
+            };
+            if !PlainRecords::record_ok(&buf[self.checked + 1..end], PlainGuards::ALL) {
+                return GateStep::Model(self.checked);
+            }
+            self.opened = true;
+            self.checked = end;
+            self.cand = end;
+            self.search_from = end + 1;
+            if let Some(model) = self.model.as_mut() {
+                model.at_checked = None;
+            }
         }
     }
 
@@ -2192,6 +2319,206 @@ impl WindowedFile {
             None => gate.resume_at_cut(to, walk.token_byte),
         }
         true
+    }
+
+    /// #7987 step 8: jq's parser at the end of a file a `--seq` gate under the reader model read to its
+    /// end, for the gate of the next file of the list: where the model stopped, or after the plain
+    /// records the file ended in, at the line start past them.
+    fn seq_model_end(&self) -> Option<ParserSync> {
+        let model = self.seq_gate.as_ref()?.model.as_ref()?;
+        let state = model
+            .region
+            .as_ref()
+            .map_or(model.at_checked, SeqRegion::state);
+        Some(match state {
+            Some(state) => state.parser,
+            None => ReaderState::at_seq_line_start(0, 0, 0, self.end_origin.0 - 1, false).parser,
+        })
+    }
+
+    /// Where the byte at `at` of `buf`, at or past `validated` (so not substituted), is in the file,
+    /// as read.
+    fn as_read(&self, at: usize) -> usize {
+        let delta = self.edits.last().map_or(self.edits_delta_dropped, |edit| {
+            edit.raw.end as i64 - edit.text.end as i64
+        });
+        usize::try_from((self.offset + at) as i64 + delta - self.carry_raw_len as i64).unwrap_or(0)
+    }
+
+    /// #7987 step 8: the gate's stream read by jq's reader model in its `--seq` mode
+    /// ([`super::model_seq`]) from `at`, the gate's `checked`: a record that is not plain, the stream's
+    /// front, or where the model stopped before. It is entered with the reader's state there (where
+    /// the model or the file before left it, else the closed form of the window's counters after a
+    /// plain record) and fed the bytes as read past `validated`, one `fgets` read at a time.
+    ///
+    /// At each sync point at a line start its values and warnings up to there are handed out: the
+    /// text there is the values with white space between them (every other byte read as a space but
+    /// a line break) and the warnings go with the window, so `checked` moves there, and a window can
+    /// end there. A long line that warns [`MAX_REGION_FAULTS`] times is handed out at the next sync
+    /// point inside it, so its warnings do not pile up. It hands back to the records at the first
+    /// line start that opens a plain record, once the mark is decided whole or absent, and waits for
+    /// more of the stream at one the bytes read so far do not decide, or inside a value or a read
+    /// still open. Nothing is held but the window: the reading is a [`SeqRegion`] the gate keeps
+    /// between reads.
+    ///
+    /// It declines (the stream is handed on from where it last handed out, as before) when the
+    /// semi-index does not find the model's values in the text (a check), or when a value or a read
+    /// runs on past the end of a file of a list into the next.
+    #[cold]
+    #[inline(never)]
+    fn read_seq_by_model(&mut self, at: usize) -> SeqModelStep {
+        let base = self.as_read(self.validated);
+        let to_buf = |off: usize, validated: usize| validated + (off - base);
+        let gate = self
+            .seq_gate
+            .as_mut()
+            .expect("only a --seq stream's gate reads by the model");
+        let stream_lines = gate.lines_base + self.lines_before + gate.lines_to(&self.buf, at);
+        let model = gate
+            .model
+            .as_mut()
+            .expect("only a gate under the reader model reads by it");
+        let (file, files) = (model.file, model.files);
+        let mut region = match model.region.take() {
+            Some(region) => region,
+            None => {
+                let from = base + (at - self.validated);
+                let state = model.at_checked.take().unwrap_or_else(|| {
+                    ReaderState::at_seq_line_start(
+                        file,
+                        from,
+                        stream_lines - gate.lines_base,
+                        stream_lines,
+                        false,
+                    )
+                });
+                let front = HeldBytes {
+                    bytes: &[],
+                    file,
+                    base,
+                    to_end: false,
+                    files,
+                };
+                SeqRegion::enter(state, from, &front)
+            }
+        };
+        // What follows a hand-out.
+        enum Then {
+            Back,
+            GoOn,
+            Wait(usize),
+        }
+        // The last sync point at a line start the reading passed and has not handed out up to.
+        let mut line_sync: Option<(usize, Option<ReaderState>)> = None;
+        loop {
+            let stop = region.step(&mut HeldBytes {
+                bytes: &self.buf[self.validated..],
+                file,
+                base,
+                to_end: self.eof,
+                files,
+            });
+            let start = to_buf(region.from(), self.validated);
+            // How far to hand out, and the reader's state there; then what to do after.
+            let (end, state, next) = match stop {
+                // Within the file: the next read waits for more of it, after what is decided.
+                RegionStop::Short if region.stands().0 == file || !self.eof => {
+                    match line_sync.take() {
+                        Some((end, state)) => (end, state, Then::Wait(end)),
+                        None => {
+                            model.region = Some(region);
+                            return SeqModelStep::Wait(gate.checked);
+                        }
+                    }
+                }
+                // The file is read to its end: the reader goes on in the next file, which carries
+                // its state on, unless a value or a read is open across the seam.
+                RegionStop::Short => match region.state() {
+                    None => return SeqModelStep::Decline(start),
+                    state => (self.buf.len(), state, Then::Wait(self.buf.len())),
+                },
+                RegionStop::End => (self.buf.len(), None, Then::Wait(self.buf.len())),
+                RegionStop::Synced(off) => {
+                    let h = to_buf(off, self.validated);
+                    if h == start {
+                        continue;
+                    }
+                    let state = region.state();
+                    if self.buf[h - 1] != b'\n' {
+                        // Inside a long line: handed out here only once its faults pile up, and only
+                        // in a lone source, which no seam can make the gate decline in, so every
+                        // point a file of a list hands out at is one the stream can be handed on from.
+                        if region.faults() < MAX_REGION_FAULTS || files > 1 {
+                            continue;
+                        }
+                        (h, state, Then::GoOn)
+                    } else if h == self.buf.len() {
+                        line_sync = Some((h, state));
+                        continue;
+                    } else {
+                        line_sync = Some((h, state));
+                        // A record opens here, once the mark is decided whole or absent (a malformed
+                        // one resets the parser at every call, so no record is plain after it):
+                        // plain, and the gate judges it; not plain, and the model reads on.
+                        let decided = state.is_some_and(|state| {
+                            state.parser.bom == succinctly::jq::jv_parse::BOM_DONE
+                        });
+                        if self.buf[h] != RS || !decided {
+                            continue;
+                        }
+                        let record = h + 1;
+                        let close =
+                            match crate::cli::jq_seq_reader::find_byte(RS, &self.buf[record..]) {
+                                Some(next) => record + next,
+                                None if self.eof => self.buf.len(),
+                                // Not read to its end yet: the gate waits for it.
+                                None => continue,
+                            };
+                        if !crate::cli::jq_seq_reader::PlainRecords::record_ok(
+                            &self.buf[record..close],
+                            crate::cli::jq_seq_reader::PlainGuards::ALL,
+                        ) {
+                            continue;
+                        }
+                        line_sync = None;
+                        (h, state, Then::Back)
+                    }
+                }
+            };
+            let to = base + (end - self.validated);
+            // The semi-index finds each of the model's values as one, as jq's parser reads it (a
+            // check, made before the text is changed, so a decline hands on the bytes as read).
+            if region.values_before(to).any(|(value_start, value_end)| {
+                let value = to_buf(value_start, self.validated)..to_buf(value_end, self.validated);
+                let len = value.len();
+                split_json_values(&self.buf[value]) != (vec![(0, len)], None)
+            }) {
+                return SeqModelStep::Decline(start); // patchcov: coverage tolerate-line reason="defensive: the splitter reads the model's values as jq's parser does; kept so a disagreement leaves the stream to the reader that reads it whole"
+            }
+            let out = region.hand_out(&mut self.buf[start..end], to);
+            debug_assert_eq!(
+                split_json_values(&self.buf[start..end]),
+                (out.values.clone(), None)
+            );
+            self.notes
+                .extend(out.notes.into_iter().map(|(at, line)| (start + at, line)));
+            gate.checked = end;
+            gate.cand = end;
+            gate.search_from = end + 1;
+            model.at_checked = state;
+            match next {
+                // Handed back at a plain record: the gate judges from here, with the reader's state.
+                Then::Back => return SeqModelStep::Back,
+                // Inside a long line, where the faults piled up: the reading goes on.
+                Then::GoOn => {}
+                Then::Wait(end) => {
+                    if stop != RegionStop::End {
+                        model.region = Some(region);
+                    }
+                    return SeqModelStep::Wait(end);
+                }
+            }
+        }
     }
 
     /// Ends the text at `at`, where the gate found the first record that is not plain, reads the rest of
@@ -3126,6 +3453,7 @@ impl WindowedFiles {
             token_byte: None,
             stop_at: None,
             gated: None,
+            front: Some(ParserSync::start(true)),
         });
         self
     }
@@ -3141,6 +3469,7 @@ impl WindowedFiles {
             token_byte: None,
             stop_at: Some(stop_at),
             gated: None,
+            front: Some(ParserSync::start(true)),
         });
         self
     }
@@ -3202,6 +3531,7 @@ impl WindowedFiles {
                         current.index,
                         current.seq_gate.as_ref().map(|g| g.token_byte),
                     );
+                    let gate_front = current.seq_model_end();
                     self.current = None;
                     // #7341: a file a gate of its own read either handed the rest of itself on, which
                     // ends the stream here, or was read to its end, and the records after it are read
@@ -3222,6 +3552,7 @@ impl WindowedFiles {
                                 return Ok(false);
                             }
                             check.token_byte = gate_token.flatten();
+                            check.front = gate_front;
                         }
                     }
                     if let Some(error) = error {
@@ -3282,11 +3613,30 @@ impl WindowedFiles {
                     let carry = self.stitcher.take_carry(&mut seam);
                     // #7341: a file a gate of its own reads stands at a line start with nothing open
                     // before it, and hands on no open tail: the gate certifies whole records.
+                    let count = self.count;
                     let gate = self.seq_files.as_ref().and_then(|check| {
                         check.gated.as_ref().map(|(lines, slot)| {
-                            SeqGate::for_file_after(Rc::clone(slot), *lines, check.token_byte)
+                            // #7987 step 8: after a plain file jq's parser stands at a line start
+                            // past an RS.
+                            let front = match check.front {
+                                Some(front) => front,
+                                None => {
+                                    ReaderState::at_seq_line_start(index, 0, 0, *lines, false)
+                                        .parser
+                                }
+                            };
+                            SeqGate::for_file_after(
+                                Rc::clone(slot),
+                                *lines,
+                                check.token_byte,
+                                (index, count, front),
+                            )
                         })
                     });
+                    // #7987 step 8: the model reads a mark at the stream's front itself.
+                    // (No closure: this function is in the link order, #7260.)
+                    let strip_bom =
+                        self.only_empty && !matches!(&gate, Some(gate) if gate.model.is_some());
                     let carry_validated =
                         std::mem::take(&mut self.stitcher.carry_validated) && !carry.is_empty();
                     let place = Place {
@@ -3294,7 +3644,7 @@ impl WindowedFiles {
                         carry,
                         seam,
                         hold_tail: gate.is_none() && index + 1 < self.count,
-                        strip_bom: self.only_empty,
+                        strip_bom,
                         origin: self.end_origin,
                         substituted: self.substituted,
                         carry_validated,
@@ -3335,9 +3685,20 @@ impl WindowedFiles {
         match verdict {
             SeqFileVerdict::Plain(byte) => {
                 check.token_byte = byte.or(check.token_byte);
+                check.front = None;
                 true
             }
-            SeqFileVerdict::Other if opens_with_rs(file) => {
+            // #7987 step 8: under the reader model a gate reads any file jq's parser reaches between
+            // records (past an RS, with the mark decided), from the state the files before left it
+            // in: a stretch it declines past a seam is handed on as above, which resumes that state.
+            SeqFileVerdict::Other
+                if opens_with_rs(file)
+                    || (super::reader_model::enabled()
+                        && check.front.map_or(true, |parser| {
+                            !parser.waiting_for_rs
+                                && parser.bom == succinctly::jq::jv_parse::BOM_DONE
+                        })) =>
+            {
                 check.gated = Some((lines, SeqTailSlot::default()));
                 true
             }
@@ -4367,6 +4728,23 @@ mod tests {
     use super::*;
     use std::io::{Seek, Write};
 
+    /// #7987 step 8: the old `--seq` gate (its stretch reader and its hand-on), which
+    /// `SUCCINCTLY_READER_MODEL=0` keeps until step 10, for the tests that pin it, while this is held.
+    pub(super) struct OldSeqGate;
+
+    impl OldSeqGate {
+        pub(super) fn on() -> Self {
+            super::super::reader_model::MODEL_ON.with(|model| model.set(Some(false)));
+            Self
+        }
+    }
+
+    impl Drop for OldSeqGate {
+        fn drop(&mut self) {
+            super::super::reader_model::MODEL_ON.with(|model| model.set(None));
+        }
+    }
+
     /// What the whole-file route holds of a text: its documents (absolute), the fault, and each
     /// document's line.
     struct Whole {
@@ -4467,6 +4845,7 @@ mod tests {
 
     #[test]
     fn seq_block_is_a_page_unless_the_stream_opens_with_an_rs_7312() {
+        let _old = OldSeqGate::on();
         let file_of = |bytes: &[u8]| {
             let mut file = tempfile::tempfile().expect("a temp file");
             file.write_all(bytes).expect("written");
@@ -4969,6 +5348,7 @@ mod tests {
     /// (the stream's first record among them) and whatever the reads' size.
     #[test]
     fn a_seq_stream_carries_on_after_a_stretch_that_is_not_plain_7322() {
+        let _old = OldSeqGate::on();
         let stretches: [&[u8]; 14] = [
             b"\x1e{\"id\":-1,\"name\":\"cut\n",
             b"\x1en\n",
@@ -5008,6 +5388,150 @@ mod tests {
             }
         }
         assert!(resumed_streams > 40, "{resumed_streams}");
+    }
+
+    /// jq's reader walking `stream` whole, as a run shows it: each warning before the first value
+    /// that starts after it, and each value with the line jq names for it.
+    fn walked_shown(stream: &[u8]) -> Vec<String> {
+        let sources = vec![(None, stream.to_vec())];
+        let mut events: Vec<(usize, String)> = Vec::new();
+        let walk = crate::cli::jq_seq_reader::walk_stream_collecting_at(
+            &sources,
+            false,
+            false,
+            crate::cli::jq_seq_reader::Tail::Opened,
+            &mut |warning, at| events.push((at, warning.to_string())),
+        );
+        let mut events = events.into_iter().peekable();
+        let mut shown = Vec::new();
+        for (&(start, end), &(_, line)) in walk.values.iter().zip(&walk.locations) {
+            while let Some((_, warning)) = events.next_if(|&(at, _)| at < start) {
+                shown.push(warning);
+            }
+            let text = String::from_utf8_lossy(&stream[start..end]);
+            shown.push(format!("{text} at {line}"));
+        }
+        shown.extend(events.map(|(_, warning)| warning));
+        shown
+    }
+
+    /// The windows of `stream` read as a `--seq` pipe is, with a probe of its first `probe` bytes
+    /// (in blocks of their own with `split`) and reads of `block`, as a run shows them, and whether
+    /// the gate handed anything on.
+    fn gated_shown(stream: &[u8], block: usize, probe: usize, split: bool) -> (Vec<String>, bool) {
+        let mut file = tempfile::tempfile().expect("a temp file");
+        file.write_all(&stream[probe..]).expect("written");
+        file.rewind().expect("rewound");
+        let slot = SeqTailSlot::default();
+        let mut read: std::collections::VecDeque<Vec<u8>> = if split {
+            stream[..probe]
+                .chunks(block.max(1))
+                .map(<[u8]>::to_vec)
+                .collect()
+        } else {
+            std::collections::VecDeque::from([stream[..probe].to_vec()])
+        };
+        let front = read.pop_front().unwrap_or_default();
+        let mut reader = WindowedFile::from_seq_pipe(Rc::new(file), front, block, Rc::clone(&slot))
+            .then_reads(read);
+        let mut shown = Vec::new();
+        while let Some(window) = reader.next_window().expect("reads") {
+            let mut counter = LineCounter::new(window.raw);
+            counter.set_lines_before(window.lines_before);
+            let mut met = window.notes.iter().peekable();
+            for &(start, end) in &window.values {
+                while let Some((_, line)) = met.next_if(|&&(at, _)| at < start) {
+                    shown.push(line.clone());
+                }
+                let text = String::from_utf8_lossy(&window.raw[start..end]);
+                shown.push(format!("{text} at {}", counter.read_end_line(end)));
+            }
+            shown.extend(met.map(|(_, line)| line.clone()));
+            assert_eq!(window.split_error, None);
+        }
+        let handed = slot.borrow_mut().take().is_some();
+        (shown, handed)
+    }
+
+    /// #7987 step 8: under the reader model a `--seq` gate hands nothing on. Whatever the stream holds
+    /// (records that are not plain anywhere in it, bytes before its first RS, a mark, no RS at all, a
+    /// NUL, invalid UTF-8, an RS inside a string, a truncated last record, long lines of warnings),
+    /// its windows are the stream as jq's reader reads it whole, whatever the reads' size and
+    /// wherever a pipe's probe ends: the same values, each on the line jq names for it, and the same
+    /// warnings among them in the same order.
+    #[test]
+    fn a_seq_gate_reads_what_is_not_plain_through_the_model_7987() {
+        let edges: [&[u8]; 24] = [
+            b"\x1e{\"id\":-1,\"name\":\"cut\n",
+            b"\x1en\n",
+            b"\x1e1 2\n",
+            b"\x1e} 5\n\x1e[1,]\n",
+            b"\x1e12.5\x1e\"x\"\n",
+            b"\x1e\x1e\x1e\n",
+            b"\x1e\"a\" [1,\n2] {\"k\":null}\n",
+            b"\x1enan\n",
+            b"\x1e\"tab\there\"\n",
+            b"\x1e\"\xff\"\n",
+            b"\x1e1\"bu\"\n\x1en\n",
+            b"\x1e[1,2]",
+            b"\x1e\n\n\x1etrue false\n",
+            b"\x1e{\"a\":[1,{\"b\":2}]}}\n",
+            b"garbage line\n",
+            b"\x1e\x00\n",
+            b"\x1e[1,\x002]\n",
+            b"\x1e\"a\x1eb\"\n",
+            b"\x1e\xff\xfe\n",
+            b"\x1e\xef\xbb\xbf1\n",
+            b"\x1e12",
+            b"\x1e\"open",
+            b"\x1e[1,\n2,\n3]\n",
+            b"\n\n",
+        ];
+        let long_warnings = [b"\x1e".as_slice(), &[b'}'; 3000], b"\n"].concat();
+        let long_value = [b"\x1e[\"".as_slice(), &[b'x'; 9000], b"\"]\n"].concat();
+        let mut streams: Vec<Vec<u8>> = Vec::new();
+        for (n, edge) in edges.iter().enumerate() {
+            let next = edges[(n + 7) % edges.len()];
+            streams.push([*edge, seq_stream(7, b"").as_slice()].concat());
+            streams.push(seq_stream(
+                3,
+                &[*edge, seq_stream(4, next).as_slice()].concat(),
+            ));
+            streams.push(seq_stream(5, edge));
+        }
+        for front in [b"x\n".as_slice(), b"\xef\xbb\xbf", b"\xef\xbb", b"\n", b" "] {
+            streams.push([front, seq_stream(9, b"").as_slice()].concat());
+        }
+        streams.push(b"[1,2]\n".repeat(400));
+        streams.push(b"\"a\x1e1\n".repeat(100));
+        streams.push(seq_stream(
+            4,
+            &[long_warnings.as_slice(), &seq_stream(4, b"")].concat(),
+        ));
+        streams.push(seq_stream(
+            4,
+            &[long_value.as_slice(), b"\x1e}\n", &seq_stream(4, b"")].concat(),
+        ));
+        streams.push(b"\x1e\"\xff\"\n\x1e1\n".repeat(500));
+        let mut checked = 0;
+        for stream in &streams {
+            let want = walked_shown(stream);
+            for block in [1usize, 7, 64, 4096] {
+                for (probe, split) in [(0, false), (stream.len() / 2, true), (stream.len(), false)]
+                {
+                    let (shown, handed) = gated_shown(stream, block, probe, split);
+                    let case = format!(
+                        "{:?} ({} bytes), block {block}, probe {probe}",
+                        String::from_utf8_lossy(&stream[..stream.len().min(200)]),
+                        stream.len()
+                    );
+                    assert!(!handed, "{case}");
+                    assert_eq!(shown, want, "{case}");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 800, "{checked}");
     }
 
     /// #7341: stretches that warn a lot end their window once [`MAX_QUEUED_NOTES`] warnings wait, at
@@ -5067,6 +5591,7 @@ mod tests {
     /// the stretch's last RS that starts a line.
     #[test]
     fn a_long_stretch_is_read_in_pieces_as_jq_reads_it_whole_7341() {
+        let _old = OldSeqGate::on();
         let bad: [&[u8]; 6] = [
             b"\x1e[1,]\n",
             b"\x1enan\n",
@@ -5100,6 +5625,7 @@ mod tests {
     /// substituted once a window, with every position after each substitution moved.
     #[test]
     fn warning_lines_and_invalid_utf8_stretches_are_read_as_jq_reads_them_7341() {
+        let _old = OldSeqGate::on();
         let records = seq_stream(5, b"");
         let warn_line = [b"\x1e".as_slice(), &[b'}'; 1000], b"\n"].concat();
         let lines = |n: usize| warn_line.repeat(n);
@@ -5145,6 +5671,7 @@ mod tests {
     /// on with the rest of the stream.
     #[test]
     fn a_long_stretch_is_cut_at_a_line_start_and_a_long_line_handed_on_7341() {
+        let _old = OldSeqGate::on();
         let gate = |stream: &[u8]| {
             let mut gate = SeqGate::new(SeqTailSlot::default());
             gate.advance(stream, false)
@@ -5223,6 +5750,7 @@ mod tests {
     /// wherever the probe's front ends, the windows are those of the plain records read whole.
     #[test]
     fn a_seq_pipe_runs_its_plain_records_and_hands_on_the_rest_7164() {
+        let _old = OldSeqGate::on();
         let record = |i: usize| -> String {
             match i % 5 {
                 0 => format!("\x1e{{\"id\":{i},\"s\":\"bus\"}}\n"),
@@ -6048,6 +6576,7 @@ mod stream_tests {
         bare_token_lost_to_fault, first_with_bytes_is_a_cut_bom, parse_error_line_after,
         stitch_json_file_seams, strip_leading_json_bom, utf8_lossy_document, LineCounter,
     };
+    use super::tests::OldSeqGate;
     use super::*;
     use std::io::{Seek, Write};
 
@@ -6766,6 +7295,93 @@ mod stream_tests {
         (docs, tail)
     }
 
+    /// #7987 step 8: under the reader model every file of a `--seq` list that is not plain records,
+    /// and that jq's parser reaches past an RS with the mark decided (or that opens with one), is read
+    /// by a gate of its own, whatever its first byte, from the state the files before left the parser
+    /// in, and the stream goes on past it: the run shows every value (with its file) and every warning
+    /// as jq's reader reads the files, unless the stream is handed on as before (at a file the parser
+    /// reaches still waiting for its first RS, or where a value or a read runs on across a seam out
+    /// of such a file), and then up to there.
+    #[cfg(unix)]
+    #[test]
+    fn a_seq_list_reads_every_file_through_the_model_7987() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let kinds: [&[u8]; 12] = [
+            b"\x1e1\n\x1e\"ab\"\n",
+            b"\x1e[]\n\x1e{\n}\n",
+            b"\x1enan\n\x1e} 6\n\x1e7\n",
+            b"garbage\n\x1e2\n",
+            b"",
+            b"\x1e\"cd\"",
+            b"\x1e3\n\x1e4",
+            b"\xef\xbb\xbf\x1e5\n",
+            b"\x1e\x00\n\x1e\"\xff\"\n",
+            b"\n\n",
+            b"\x1e[1,\n",
+            b"\x1e\"a\x1e\"\n\x1e8\n",
+        ];
+        let (mut compared, mut handed_on) = (0, 0);
+        for seed in 0..400usize {
+            let count = 2 + seed % 3;
+            let files: Vec<Vec<u8>> = (0..count)
+                .map(|i| kinds[(seed * 7 + i * (seed / 3 + 1)) % kinds.len()].to_vec())
+                .collect();
+            let named = named_files(dir.path(), &files);
+            let slot = SeqFilesTailSlot::default();
+            let mut reader = WindowedFiles::named(&named, 4096)
+                .blanking_rs()
+                .certifying_seq_files(Rc::clone(&slot));
+            let mut shown = Vec::new();
+            while let Some((index, window)) =
+                reader.next_window_noting(&mut |_, _| {}).expect("reads")
+            {
+                let mut met = window.notes.iter().peekable();
+                for &(start, end) in &window.values {
+                    while let Some((_, line)) = met.next_if(|&&(at, _)| at < start) {
+                        shown.push(line.clone());
+                    }
+                    let text = String::from_utf8_lossy(&window.raw[start..end]);
+                    shown.push(format!("{text} in {index}"));
+                }
+                shown.extend(met.map(|(_, line)| line.clone()));
+            }
+            let sources: Vec<(Option<usize>, Vec<u8>)> = files
+                .iter()
+                .enumerate()
+                .map(|(i, bytes)| (Some(i), bytes.clone()))
+                .collect();
+            let stream = files.concat();
+            let mut events: Vec<(usize, String)> = Vec::new();
+            let walk = crate::cli::jq_seq_reader::walk_stream_collecting_at(
+                &sources,
+                false,
+                false,
+                crate::cli::jq_seq_reader::Tail::Opened,
+                &mut |warning, at| events.push((at, warning.to_string())),
+            );
+            let mut events = events.into_iter().peekable();
+            let mut want = Vec::new();
+            for (&(start, end), &(source, _)) in walk.values.iter().zip(&walk.locations) {
+                while let Some((_, warning)) = events.next_if(|&(at, _)| at < start) {
+                    want.push(warning);
+                }
+                let text = String::from_utf8_lossy(&stream[start..end]);
+                want.push(format!("{text} in {source}"));
+            }
+            want.extend(events.map(|(_, warning)| warning));
+            let case = format!("{files:?}");
+            if slot.borrow_mut().take().is_some() {
+                // Handed on from a seam a value or a read runs on across: what came before it.
+                handed_on += 1;
+                assert_eq!(shown, want[..shown.len()], "{case}");
+            } else {
+                compared += 1;
+                assert_eq!(shown, want, "{case}");
+            }
+        }
+        assert!(compared > 150 && handed_on > 0, "{compared} {handed_on}");
+    }
+
     /// #7221: a `--seq` list of files opened by path is judged a file at a time, on the handle the run
     /// opened when it reached each: the records of the plain files before the first that is not are read,
     /// and the stream ends before that file, which is handed on with the line breaks before it and the
@@ -6773,6 +7389,7 @@ mod stream_tests {
     #[cfg(unix)]
     #[test]
     fn seq_files_opened_by_path_stop_at_the_first_that_is_not_plain_7221() {
+        let _old = OldSeqGate::on();
         let dir = tempfile::tempdir().expect("a temp dir");
         let doc = |text: &str| text.as_bytes().to_vec();
         let plain = [
