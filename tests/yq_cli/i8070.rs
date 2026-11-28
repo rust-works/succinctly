@@ -378,6 +378,18 @@ fn test_key_rename_through_a_slice_renames_nothing_8070() -> Result<()> {
             &[],
             "s:\n  - q: 1\n    \"1\": x\n  - b\n",
         ),
+        (
+            "((.s[0:1][0].a, .s[:1][0].a) | key) = \"q\"",
+            "s:\n  - a: 1\nt:\n  b: 2\n",
+            &[],
+            "s:\n  - a: 1\nt:\n  b: 2\n",
+        ),
+        (
+            "((.s[0:1][0].a, .t.b, .u.c) | key) = \"q\"",
+            "s:\n  - a: 1\nt:\n  b: 2\nu:\n  c: 3\n",
+            &[],
+            "s:\n  - a: 1\nt:\n  q: 2\nu:\n  q: 3\n",
+        ),
     ])
 }
 
