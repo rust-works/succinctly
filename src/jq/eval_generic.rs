@@ -41506,10 +41506,18 @@ fn try_path_context_absent_walk<S: EvalSemantics, V: DocumentValue>(
     })?;
     let control = match flow {
         Flow::Exhausted | Flow::Stopped { pending: None } => {
+            // #8080: one collect over the walked node (`.items | map(.m // error(key))`, run as
+            // `[.[] | f]` on the cursor) is one lazy sequence of the node's own cursors, which the
+            // sink route hands its consumer as it is. Converting it to an owned array here
+            // re-rendered every member on this route only (a flow mapping as a block one, its
+            // comment gone).
+            if items.len() == 1 && matches!(items[0], GenericItem::LazySeq(_)) {
+                return items.pop().map(generic_item_to_result);
+            }
             return Some(match items_to_generic_result::<_, S>(items) {
                 Ok(result) => result,
                 Err((prefix, control)) => partial_generic(prefix, control),
-            })
+            });
         }
         Flow::Stopped {
             pending: Some(control),
@@ -41816,6 +41824,22 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
         {
             let collected =
                 Expr::array(Expr::pipe(vec![Expr::Iterate, Expr::Builtin(Builtin::Key)]));
+            return eval_single::<S, V>(&collected, value, optional, cursor);
+        }
+        // #8080: a yq `map(f)` whose only position reads are an `error` message's is `[.[] | f]`
+        // on the cursor, as above: the message reads each member's own cursor when it fires
+        // (`eval_single`'s `Expr::Error` arm), and an `f` that answers without it keeps the member
+        // as written. The positioned route below answers with owned copies, which re-rendered
+        // every member: `.items | map(.m // error(key))` printed `- {p: 1} # flow` as `- p: 1`.
+        if S::TAG == EvalTag::Yq
+            && matches!(family, MapFamily::Map)
+            && cursor.is_some()
+            && needs_path_context(f)
+            && !crate::jq::eval::needs_path_context_outside_errors(f)
+            && (value.as_object().is_some_and(|m| !m.is_empty())
+                || value.as_array().is_some_and(|a| a.uncons().is_some()))
+        {
+            let collected = Expr::array(Expr::pipe(vec![Expr::Iterate, f.clone()]));
             return eval_single::<S, V>(&collected, value, optional, cursor);
         }
     }
