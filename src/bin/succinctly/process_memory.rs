@@ -5,9 +5,11 @@
 //! **What is read.** On Linux the resident set, the second field of `/proc/self/statm` times the
 //! page size, read with `pread` on a descriptor opened once. On macOS the physical footprint
 //! (`proc_pid_rusage`'s `ri_phys_footprint`), the figure the kernel's memory-pressure limits act
-//! on: unlike the resident size it keeps pages the system has compressed, so a run that has
-//! pushed its own memory into the compressor is not read as having shrunk. Elsewhere nothing is
-//! read, so no probe is installed and the machine keeps the shipped output bound.
+//! on, or the resident size where that is more: the footprint keeps pages the system has
+//! compressed, so a run that has pushed its own memory into the compressor is not read as having
+//! shrunk, and the resident size keeps reused pages the footprint does not count again
+//! ([`apple::footprint`]). Elsewhere nothing is read, so no probe is installed and the machine
+//! keeps the shipped output bound.
 //!
 //! **The limit**, computed once per process ([`limit`]): the least of half the physical memory,
 //! half the cgroup's limit (v2: the least `memory.max` of the process's cgroup and its ancestors,
@@ -356,7 +358,12 @@ mod linux {
 
 #[cfg(target_vendor = "apple")]
 mod apple {
-    /// The physical footprint: `proc_pid_rusage`'s `ri_phys_footprint`, one system call.
+    /// The physical footprint (`proc_pid_rusage`'s `ri_phys_footprint`), or the resident size
+    /// where that is more, one system call. The footprint keeps compressed pages; the resident
+    /// size keeps the pages of blocks the allocator freed, marked reusable and then reused, which
+    /// the footprint was seen not to count again: a document after one refused at the limit grew
+    /// to 458 MiB resident while every footprint it read stayed under a 256 MiB limit (#8064's
+    /// third review). The blocks a refused document left are the credit's to answer for.
     pub(super) fn footprint() -> Option<usize> {
         // SAFETY: `rusage_info_v2` is plain integers, for which all zeros is a value.
         let mut info: libc::rusage_info_v2 = unsafe { core::mem::zeroed() };
@@ -371,7 +378,7 @@ mod apple {
         if read != 0 {
             return None;
         }
-        usize::try_from(info.ri_phys_footprint).ok()
+        usize::try_from(info.ri_phys_footprint.max(info.ri_resident_size)).ok()
     }
 
     /// The malloc zones' live bytes: `malloc_zone_statistics` over every zone, `size_in_use`.
