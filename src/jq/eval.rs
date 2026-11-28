@@ -45016,6 +45016,15 @@ fn rename_members(root: &mut OwnedValue, renames: &[(Expr, String)]) -> Result<(
         if wanted.iter().all(|(old_key, new_key)| old_key == new_key) {
             continue;
         }
+        // A key that repeats (`1: int` / `"1": str` are one key `1` here) cannot be renamed
+        // without losing or retyping an entry: the map below holds one entry per key, and a route
+        // that prints from the value alone would quote a kept `1:` as `"1"`. yq renames the last
+        // entry and keeps the others; refusing keeps every entry where a rename would not (#8070).
+        if map.has_shadows() {
+            return Err(EvalError::new(
+                "a key rename is not supported on a mapping that repeats a key (#8070)",
+            ));
+        }
         let mut renamed: FieldMap<OwnedValue> = FieldMap::new();
         for (key, value) in map.iter() {
             let name = wanted.get(key.as_str()).copied().unwrap_or(key.as_str());
@@ -45029,22 +45038,7 @@ fn rename_members(root: &mut OwnedValue, renames: &[(Expr, String)]) -> Result<(
                 )));
             }
         }
-        if !map.has_shadows() {
-            *map = renamed.into();
-            continue;
-        }
-        // A key that repeats (`1: int` / `"1": str` reads as one key `1`) keeps its earlier
-        // entries: yq renames only the entry a read reaches, the last (`(.m[1] | key) = "q"` is
-        // `1: int` / `"q": str` in yq v4.53.3), where the collapsed view above has lost them.
-        let mut rebuilt = super::value::ObjectMap::new();
-        for (key, value, live) in map.occurrences().flagged() {
-            let name = match wanted.get(key.as_str()) {
-                Some(new_key) if live => *new_key,
-                _ => key.as_str(),
-            };
-            rebuilt.push_occurrence(name.to_string(), value.clone());
-        }
-        *map = rebuilt;
+        *map = renamed.into();
     }
     Ok(())
 }

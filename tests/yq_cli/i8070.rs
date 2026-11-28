@@ -8,7 +8,7 @@ use std::io::Write;
 use anyhow::Result;
 use tempfile::NamedTempFile;
 
-use crate::{run_jq_stdin, run_yq_file, run_yq_stdin};
+use crate::{run_jq_stdin, run_yq_file, run_yq_stdin, run_yq_stdin_with_stderr};
 
 /// String keys spelled like integers, each a different spelling of 1.
 const SPELLED: &str = "m:\n  \"0x1\": five\n  \"1\": six\n  \"01\": seven\n";
@@ -289,8 +289,6 @@ fn test_computed_and_nested_integer_brackets_8070() -> Result<()> {
             "m:\n  '1':\n    x: 1\ns:\n  - 'q': a\n  - b\n",
         ),
         ("(.s[0] | key) = \"q\"", nest, &[], nest),
-        // yq renames nothing through a slice, which is a new sequence.
-        ("(.s[0:1][0][1] | key) = \"q\"", nest, &[], nest),
         ("(.s[0:1] | .[0] | .[1] | key) = \"q\"", nest, &[], nest),
     ])
 }
@@ -317,65 +315,104 @@ fn test_spelled_key_on_absent_owned_and_optional_targets_8070() -> Result<()> {
     ])
 }
 
-/// A key that repeats (`1: int` / `"1": str` are one key `1` to a read) keeps its earlier entries
-/// through a rename: yq renames the entry the read reaches, the last, and keeps the others. JSON
-/// pins the entries; the YAML quoting and comments of an earlier entry are the recorded #1344 gap.
+/// A key that repeats (`1: int` / `"1": str` are one key `1` to a read) is refused by a rename
+/// of any member of its mapping: yq renames the last entry and keeps the others, which the map here
+/// cannot hold, and the plain route would print a kept `1:` as `"1"`. Before #8070 an integer
+/// bracket renamed nothing and a name dropped the earlier entries; the refusal loses neither.
 #[test]
-fn test_key_rename_keeps_the_earlier_entries_of_a_repeated_key_8070() -> Result<()> {
+fn test_key_rename_refused_on_a_mapping_that_repeats_a_key_8070() -> Result<()> {
+    let one = "m:\n  1: int\n  \"1\": str\n";
+    let three = "m:\n  a: 1\n  b: 2\n  a: 3\n";
+    for (filter, input) in [
+        ("(.m[\"1\"] | key) = \"q\"", one),
+        ("(.m[1] | key) = \"q\"", one),
+        ("(.m[1] | key) |= \"q\"", one),
+        ("(.m[1.0] | key) = \"q\"", one),
+        ("(.m[] | key) = \"q\"", one),
+        ("(.m[\"a\"] | key) = \"q\"", three),
+        ("(.m.b | key) = \"q\"", three),
+    ] {
+        for args in [JSON, &[][..]] {
+            let (out, err, code) = run_yq_stdin_with_stderr(filter, input, args)?;
+            assert_eq!((out.as_str(), code != 0), ("", true), "{filter} {args:?}");
+            assert!(err.contains("repeats a key"), "{filter}: {err}");
+        }
+    }
+    // A mapping beside one that repeats a key is renamed, and the repeated key keeps every entry.
     check(&[
         (
-            "(.m[1] | key) = \"q\"",
-            "m:\n  1: int\n  \"1\": str\n",
-            JSON,
-            "{\"m\":{\"1\":\"int\",\"q\":\"str\"}}\n",
+            "(.n.x | key) = \"q\"",
+            "m:\n  a: 1\n  a: 2\nn:\n  x: 1\n",
+            &[],
+            "m:\n  a: 1\n  a: 2\nn:\n  q: 1\n",
         ),
         (
-            "(.m[\"1\"] | key) = \"q\"",
-            "m:\n  1: int\n  \"1\": str\n",
+            "(.n.x | key) = \"q\"",
+            "m:\n  a: 1\n  a: 2\nn:\n  x: 1\n",
             JSON,
-            "{\"m\":{\"1\":\"int\",\"q\":\"str\"}}\n",
+            "{\"m\":{\"a\":1,\"a\":2},\"n\":{\"q\":1}}\n",
+        ),
+    ])
+}
+
+/// A rename through a slice renames nothing, as in yq: the slice is a new sequence. The other
+/// branches of a comma are still renamed.
+#[test]
+fn test_key_rename_through_a_slice_renames_nothing_8070() -> Result<()> {
+    let seq = "s:\n  - a: 1\n    \"1\": x\n  - b\n";
+    let both = "s:\n  - a: 1\ns2: x\nt:\n  b: 2\n";
+    check(&[
+        ("(.s[0:1][0].a | key) = \"q\"", seq, &[], seq),
+        ("(.s[0:1][] | .a | key) = \"q\"", seq, &[], seq),
+        ("(.s[:1][0][\"1\"] | key) = \"q\"", seq, &[], seq),
+        ("(.s[0:1][0][1] | key) = \"q\"", seq, &[], seq),
+        (
+            "((.s[0:1][0].a, .t.b) | key) = \"q\"",
+            both,
+            &[],
+            "s:\n  - a: 1\ns2: x\nt:\n  q: 2\n",
         ),
         (
-            "(.m[1] | key) |= \"q\"",
-            "m:\n  1: int\n  \"1\": str\n",
-            JSON,
-            "{\"m\":{\"1\":\"int\",\"q\":\"str\"}}\n",
+            "(.s[0].a | key) = \"q\"",
+            seq,
+            &[],
+            "s:\n  - q: 1\n    \"1\": x\n  - b\n",
+        ),
+    ])
+}
+
+/// A float or computed bracket names the key of its own text and creates it where the mapping
+/// lacks it, as in yq, and a `true` or `null` bracket renames that key with its comment kept.
+#[test]
+fn test_key_rename_through_floats_and_other_literals_8070() -> Result<()> {
+    let plain = "m:\n  a: 1\n";
+    let created = "{\"m\":{\"a\":1,\"q\":null}}\n";
+    let lit = "m:\n  true: t # c\n  null: n\n  \"x\": 1\n";
+    check(&[
+        ("(.m[1e20] | key) = \"q\"", plain, JSON, created),
+        ("(.m[1.5e300] | key) = \"q\"", plain, JSON, created),
+        ("(.m[9007199254740993] | key) = \"q\"", plain, JSON, created),
+        ("(.m[(0.5 * 2)] | key) = \"q\"", plain, JSON, created),
+        ("(.m[(3 / 2)] | key) = \"q\"", plain, JSON, created),
+        ("(.m[(0.1 + 0.2)] | key) = \"q\"", plain, JSON, created),
+        ("(.m[(1e10 * 1e10)] | key) = \"q\"", plain, JSON, created),
+        (
+            "(.m[true] | key) = \"q\"",
+            lit,
+            &[],
+            "m:\n  q: t # c\n  null: n\n  \"x\": 1\n",
         ),
         (
-            "(.m[1.0] | key) = \"q\"",
-            "m:\n  1: int\n  \"1\": str\n",
-            JSON,
-            "{\"m\":{\"1\":\"int\",\"1\":\"str\",\"q\":null}}\n",
+            "(.m[null] | key) = \"q\"",
+            lit,
+            &[],
+            "m:\n  true: t # c\n  q: n\n  \"x\": 1\n",
         ),
         (
-            "(.m[0x1] | key) = \"q\"",
-            "m:\n  0x1: int\n  \"0x1\": str\n",
-            JSON,
-            "{\"m\":{\"0x1\":\"int\",\"q\":\"str\"}}\n",
-        ),
-        (
-            "(.m[1.0] | key) = \"q\"",
-            "m:\n  1.0: f\n  \"1.0\": str\n",
-            JSON,
-            "{\"m\":{\"1.0\":\"f\",\"q\":\"str\"}}\n",
-        ),
-        (
-            "(.m[-0] | key) = \"q\"",
-            "m:\n  -0: z\n  \"-0\": str\n",
-            JSON,
-            "{\"m\":{\"-0\":\"z\",\"q\":\"str\"}}\n",
-        ),
-        (
-            "(.m[\"a\"] | key) = \"q\"",
-            "m:\n  a: 1\n  a: 2\n  b: 3\n",
-            JSON,
-            "{\"m\":{\"a\":1,\"q\":2,\"b\":3}}\n",
-        ),
-        (
-            "(.m[1] | key) = \"q\"",
-            "m: {1: int, \"1\": str, z: 9}\n",
-            JSON,
-            "{\"m\":{\"1\":\"int\",\"q\":\"str\",\"z\":9}}\n",
+            "(.m[(true)] | key) = \"q\"",
+            lit,
+            &[],
+            "m:\n  q: t # c\n  null: n\n  \"x\": 1\n",
         ),
     ])
 }

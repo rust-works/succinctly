@@ -1570,7 +1570,7 @@ Any other body is still read once per node, which differs from yq wherever the b
 `succinctly yq` records them where it materializes a document (the owned input of `-s`/`--eval-all`, the value a `[...]`, a binding, `..`, a write or a comma holds) and every writer prints all of them.
 `succinctly jq` never records one (a JSON document with a repeated key is the last value to jq), so jq mode is unchanged.
 Navigation, `.[]`, `map_values` and every write through a path act on the last entry, as yq does; `del` removes every entry; `+` overwrites the first; `to_entries`, `with_entries`, `from_entries`, `omit` and the writers see all of them.
-A key rename (`(.m[1] | key) = "q"` over `1: int` / `"1": str`) renames the last entry and keeps the earlier ones, as yq does, since #8070; it used to keep only the renamed entry.
+A key rename of a member of a mapping that repeats a key is refused since #8070 (`(.m[1] | key) = "q"` over `1: int` / `"1": str`), where yq renames the last entry and keeps the earlier ones; it used to drop the earlier entries, or rename nothing through an integer bracket. The #6089 section below has the detail.
 The 68 oracle rows in `tests/yq_cli/i1344.rs` pin it against yq v4.53.3, on a plain run and under `--eval-all`.
 What is still different, each a place that has not been taught the entries (an earlier entry survives until something copies the map through a raw `IndexMap` borrow, which keeps only the last):
 
@@ -2615,7 +2615,7 @@ double-quoted scalars are a different lexer (YAML, see above) and are unchanged.
 the regex dialect (read as Go's since [#5388](https://github.com/rust-works/succinctly/issues/5388), see "Regex patterns are read as Go's `regexp` reads them" below)
 and a string-literal `@format` (`@base64 "x\q"`, where both refuse with different wording).
 
-### Renaming a key with `(PATH | key) = ...` — the rename matches; seven shapes still differ ([#6089](https://github.com/rust-works/succinctly/issues/6089))
+### Renaming a key with `(PATH | key) = ...` — the rename matches; eight shapes still differ ([#6089](https://github.com/rust-works/succinctly/issues/6089))
 
 `(.a.x | key) = "meow"` and `(.a.x | key) |= "m_" + .` rename the key of the member the path names, in place, as yq does.
 The new name keeps the key's quoting, anchor and comments, and the value under it is untouched.
@@ -2631,6 +2631,9 @@ Not reproduced:
   yq keeps both entries (`(.a | key) = "b"` over `a: 1` / `b: 2` prints `b: 1` and `b: 2`).
   A mapping here cannot hold a repeated key, and overwriting one would lose a value, so the rename is refused with `cannot rename key 'a' to 'b': the mapping already has that key`.
   `(.a[] | key) = "k"` over two members is the same refusal.
+- **A rename on a mapping that repeats a key is refused** (#8070): `a key rename is not supported on a mapping that repeats a key`.
+  yq renames the last entry and keeps the earlier ones (`(.m[1] | key) = "q"` over `1: int` / `"1": str` prints `1: int` / `"q": str`).
+  A mapping here holds one entry per key, so a rebuilt mapping would drop the earlier entries (as `.m["1"]` did before), and the route that prints a mapping from its value alone would quote a kept `1:` as the string `"1"`; a mapping beside it is renamed as usual.
 - **A key is text.**
   `(.a.x | key) = 7` prints `7:` as yq does, but a later stage reads the key back as the string `"7"` where yq reads the number (`| .a | keys` is `- "7"` here and `- 7` in yq).
 - **A name that is a mapping, a sequence or a text with a line break is refused**, where yq writes a complex `? ` key or a `? |-` block key.
