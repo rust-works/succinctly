@@ -7753,14 +7753,19 @@ fn resolve_metadata_write_targets<W: AsRef<[u64]> + Clone>(
     cursor: YamlCursor<'_, W>,
     expr: &Expr,
 ) -> Option<Expr> {
-    resolve_metadata_write_targets_in(cursor, expr, &[])
+    resolve_metadata_write_targets_in(cursor, expr, &[], false)
 }
 
-/// [`resolve_metadata_write_targets`] below the definitions `defs`, outermost first.
+/// [`resolve_metadata_write_targets`] below the definitions `defs`, outermost first. `wrapped` is
+/// whether a `def`, a collect, a leading `.` or an outer pipe stands around the write (#8054): a
+/// write there that the cursor finds selects nothing runs as written, as before, since resolving it
+/// to `empty` would no longer create a missing key its navigation names (`(.x[] | select(style ==
+/// "")) = 1` gives `x: []` in yq).
 fn resolve_metadata_write_targets_in<W: AsRef<[u64]> + Clone>(
     cursor: YamlCursor<'_, W>,
     expr: &Expr,
     defs: &[&Expr],
+    wrapped: bool,
 ) -> Option<Expr> {
     if let Expr::FuncDef {
         name,
@@ -7772,7 +7777,7 @@ fn resolve_metadata_write_targets_in<W: AsRef<[u64]> + Clone>(
     {
         let mut scope = defs.to_vec();
         scope.push(expr);
-        let then = resolve_metadata_write_targets_in(cursor, then, &scope)?;
+        let then = resolve_metadata_write_targets_in(cursor, then, &scope, true)?;
         return Some(Expr::FuncDef {
             name: name.clone(),
             params: params.clone(),
@@ -7785,23 +7790,29 @@ fn resolve_metadata_write_targets_in<W: AsRef<[u64]> + Clone>(
     // `.` in front of the write (`. | del(...)`); the first stage of a pipe is resolved the same
     // way (`[(.. | select(tag == "!!str")) |= upcase] | length`).
     match expr {
-        Expr::Array(body) => resolve_metadata_write_targets_in(cursor, body, defs)
+        Expr::Array(body) => resolve_metadata_write_targets_in(cursor, body, defs, true)
             .map(|body| Expr::Array(Box::new(body))),
         Expr::Pipe(stages) => match &stages[..] {
             [Expr::Identity, rest @ ..] if !rest.is_empty() => {
-                resolve_metadata_write_targets_in(cursor, &Expr::pipe(rest.to_vec()), defs)
+                resolve_metadata_write_targets_in(cursor, &Expr::pipe(rest.to_vec()), defs, true)
                     .map(|rest| Expr::Pipe(vec![Expr::Identity, rest].into()))
             }
             _ => {
-                let first = resolve_metadata_write_targets_in(cursor, stages.first()?, defs)?;
+                let first = stages.first()?;
+                let around =
+                    wrapped || retarget_write(first, &mut |_| Some(Expr::Identity)).is_none();
+                let first = resolve_metadata_write_targets_in(cursor, first, defs, around)?;
                 let mut stages: Vec<Expr> = stages.iter().cloned().collect();
                 stages[0] = first;
                 Some(Expr::Pipe(stages.into()))
             }
         },
-        write => retarget_write(write, &mut |target| {
-            cursor_metadata_target(cursor, target, defs)
-        }),
+        write => {
+            let decline_empty = wrapped && !is_del(write);
+            retarget_write(write, &mut |target| {
+                cursor_metadata_target(cursor, target, defs, decline_empty)
+            })
+        }
     }
 }
 
@@ -7832,6 +7843,7 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
     cursor: YamlCursor<'_, W>,
     target: &Expr,
     defs: &[&Expr],
+    decline_empty: bool,
 ) -> Option<Expr> {
     fn flatten<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
         match strip_parens(expr) {
@@ -7847,7 +7859,7 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
         let members = members
             .iter()
             .map(|member| {
-                let resolved = cursor_metadata_target(cursor, member, defs);
+                let resolved = cursor_metadata_target(cursor, member, defs, decline_empty);
                 changed |= resolved.is_some();
                 resolved.unwrap_or_else(|| member.clone())
             })
@@ -8029,6 +8041,9 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
         member.extend(tail.iter().map(|stage| (*stage).clone()));
         matched.push(Expr::pipe(member));
     }
+    if matched.is_empty() && decline_empty {
+        return None;
+    }
     Some(match matched.len() {
         // Nothing selected: `empty` with the tail kept, so a key rename stays spelled `PATH | key`.
         0 => Expr::pipe(
@@ -8039,6 +8054,11 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
         1 => matched.remove(0),
         _ => Expr::Paren(Box::new(Expr::Comma(matched))),
     })
+}
+
+/// Whether `write` is a `del()`.
+fn is_del(write: &Expr) -> bool {
+    matches!(strip_parens(write), Expr::Builtin(Builtin::Del(_)))
 }
 
 /// Whether a selection's condition has an effect of its own (`input`, `debug`, `stderr`, `halt`,
