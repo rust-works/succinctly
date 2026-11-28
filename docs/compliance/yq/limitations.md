@@ -6329,8 +6329,8 @@ its text (`numeric_display_string`, so `==` and `tostring` agree about a compute
   A `~` bracket key names the key spelled `~` since #8107, as in yq, where it used to read as `null` and reach a `null:` or `"null":` key: `.m[~] = 5` over `"null": c` adds `~: 5`, and `del(.m[~])`, `key`, `path` and a key rename through it reach the `~:` or `"~":` key alone.
   On a mapping that lacks the key, `.m[~] | key` is the string `"~"` here (`!!str`, `"~"` under `-o json`), where yq answers the bracket's own null node (`!!null`, `null` under `-o json`); YAML output prints `~` in both.
   Only a bracket whose whole key is `~` keeps the spelling: `.m[~, "x"]`, `.m[~, ~]`, `.m[~ | .]`, `.m[(~ | .)] = 5`, `~ as $k | .m[$k]` and `has(~)` still read the key `null` here, where yq reads `~`.
-  The brackets `[~]` and `["~"]` are one bracket here, while yq tags the key each writes: `.m["~"] = 5` over `m: {x: 1}` writes the string key `"~": 5` in yq and a plain `~: 5` here, which reads back as a null key (`keys` is `["x",null]` in both tools), where yq's reads back as the string `"~"`.
-  The other way, `.m[~] = 5` | `.m | keys` is `["x",null]` in yq and `["x","~"]` here, and `key | tag` after either write is `!!str` here, where yq answers `!!null` after `[~]`.
+  The brackets `[~]` and `["~"]` are one bracket here, while yq tags the key each one writes: `.m["~"] = 5` over `m: {x: 1}` writes the string key `"~": 5` in yq and a plain `~: 5` here, which yq reads back as a null key (`keys` is `["x",null]`).
+  The key either bracket writes is the string `"~"` here, so after `.m[~] = 5` the filter's own `.m | keys` is `["x","~"]` and `.m[~] | key | tag` is `!!str`, where yq answers `["x",null]` and `!!null`; after `.m["~"] = 5` both tools answer `["x","~"]` and `!!str`.
 - **`split`'s separator literals** ([#4374](https://github.com/rust-works/succinctly/issues/4374)):
   the `{}` literal splits on the text `{}` as in yq (`"a{}b" | split({})` is `["a","b"]`), recognised
   syntactically, so a form that merely *evaluates* to it (`{} | .`, `{}?`, `first({})`, `{} // 1`)
