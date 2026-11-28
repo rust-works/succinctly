@@ -8114,6 +8114,7 @@ fn may_yield_its_input(target: &Expr) -> bool {
 /// the per-document route resolves the selection on each document's cursor
 /// (`resolve_metadata_write_targets`). It stays on the owned route when:
 ///
+/// - the target holds a slice, whose answer has no parent in yq either;
 /// - the target can answer a document itself ([`may_yield_its_input`]): yq's delete walks the
 ///   matches of every document together, back to front, and stops at the first one with no
 ///   parent, so it removes the last matched document and keeps the matches before it, which no
@@ -8140,6 +8141,10 @@ fn eval_all_metadata_write_per_document(expr: &Expr) -> bool {
         && navigates_and_filters_only(target)
         && !may_yield_its_input(target)
         && !jq::walk::any_subexpr(target, &mut |e| match e {
+            // A slice answers a fresh array with no parent in yq (`CreateReplacement`), which stops
+            // the delete's walk over every document, and the cursor's path of a node below one
+            // holds a slice step the resolution cannot write back.
+            Expr::Slice { .. } | Expr::SliceExpr { .. } => true,
             Expr::Builtin(Builtin::Select(cond)) | Expr::If { cond, .. } => {
                 let needs = jq::yq_condition_shape_needs(cond);
                 condition_has_effect(cond)

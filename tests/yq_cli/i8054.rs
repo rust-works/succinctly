@@ -92,6 +92,19 @@ const ROWS: &[(&[&str], &str, &str, &str)] = &[
         QUOTED,
         "{\"a\":\"x\"}\n",
     ),
+    // Not rerouted: a target with a slice, whose answer has no parent in yq.
+    (
+        &["ea", "-o=json", "-I0"],
+        "del((.[] | select(style == \"double\")), (select(.[0] == 1) | .[0:0]))",
+        "[\"a\", b]\n---\n[1, \"d\"]\n",
+        "[\"a\",\"b\"]\n[1,\"d\"]\n",
+    ),
+    (
+        &["ea", "-o=json", "-I0"],
+        "del(.[0:2][] | select(style == \"double\"))",
+        "[\"a\", b, \"c\"]\n",
+        "[\"a\",\"b\",\"c\"]\n",
+    ),
     // Not rerouted: a target that starts at a literal, or whose key is computed (`.b*`, yq's
     // wildcard), answers as yq does on the owned value.
     (
