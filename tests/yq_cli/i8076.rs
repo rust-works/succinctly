@@ -125,6 +125,12 @@ const ROWS: &[(&str, &str)] = &[
         "[.x[] | with_dtf(\"2006\"; ., 0) | document_index]",
         "[0,0,0,0,0,0]\n",
     ),
+    // A reader after the call keeps the per-node call, also where the empty-context rule asks
+    // the stages before a re-emitting one again: `7` answers once over the empty list.
+    (
+        "[.x[] | with_dtf(\"2006\"; select(. > 5) | \"a\") | 7 | path]",
+        "[[]]\n",
+    ),
     // Every layout that reads no node: a literal, a `$name`, `strenv(NAME)`.
     (
         "\"2006\" as $f | [.x[] | with_dtf($f; ., 0)]",
@@ -260,7 +266,7 @@ fn eval_all_and_documents_8076() -> Result<()> {
 /// Recorded in `docs/compliance/yq/limitations.md`, each row with what it prints here:
 /// - a call followed by a stage that reads where a node stands, after the call or after the walk
 ///   stage that holds it, keeps the per-node call (yq: `[["x",0],["x",0],[],[]]`,
-///   `[["x",0],["x",0],[]]`, `[["x",0],["x",1],["x",2],[],[],[]]` and `0 1 2`);
+///   `[["x",0],["x",0],[]]`, `[[],[]]`, `[["x",0],["x",1],["x",2],[],[],[]]` and `0 1 2`);
 /// - a `map` body and a write's right side read the call per member, as they read a bare union
 ///   (#8100, #8023), and so does a call on the owned-value route, here the document root's (yq:
 ///   `[1,2,3,0,0,0]` for all three).
@@ -274,6 +280,10 @@ fn recorded_differences_hold_8076() -> Result<()> {
         (
             "[.x[0] | (with_dtf(\"2006\"; ., . + 1), 5) | path]",
             "[[],[],[]]\n",
+        ),
+        (
+            "[.x[] | with_dtf(\"2006\"; select(. > 5) | \"a\") | (., 7) | path]",
+            "[[]]\n",
         ),
         (
             "[.x[] | with_dtf(\"2006\"; ., 0) | path]",
