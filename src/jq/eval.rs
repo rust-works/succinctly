@@ -5630,6 +5630,9 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
                             // #8075: and so is a string yq builds once ([`reemit_key_built_once`]);
                             // [`key_can_reemit`] is the cheap test's half of this match.
                             once if reemit_key_built_once(&once) => ObjectKey::Expr(Box::new(once)),
+                            // #8102: an interpolated string is a string too
+                            // (`select(false) | {("a\(.)"): 1}` is `{"a": 1}` in yq).
+                            text @ Expr::StringInterpolation(_) => ObjectKey::Expr(Box::new(text)),
                             _ => return None,
                         }
                     }
@@ -5655,12 +5658,34 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
         // #5261: `errorOperator` raises whatever its context holds, so
         // `select(false) | error("x")` and `.a.zz | error("x")` raise in yq. The
         // message is itself an operand evaluated against the empty context
-        // (`error("x" + "y")` is `xy`), so it has to re-emit too; a message that
-        // reads its input (`error(.q)`, yq's "aborted") and the bare `error`
-        // decline and stay empty.
+        // (`error("x" + "y")` is `xy`), and yq raises its first answer there.
+        // #8096: a message that answers nothing there raises `aborted`, as it does over a context
+        // with nodes (`errorOperator`, v4.53.3, never loops over its context): `.a.x | error(key)`
+        // over `a: 1` and `select(false) | error(.q)` raise `aborted` in yq, which `error(empty)`
+        // raises in yq mode. The bare `error` is a parse error in yq and stays empty.
         Expr::Error(Some(message)) => Some(Expr::Error(Some(Box::new(
-            yq_empty_context_reemit_in(message, scope.nest())?,
+            yq_empty_context_reemit_in(message, scope.nest())
+                .unwrap_or(Expr::Builtin(Builtin::Empty)),
         )))),
+        // #8102: yq builds an interpolated string once over an empty context, as it does a literal,
+        // and a part that answers nothing there reads as `""`, as it does over a node:
+        // `select(false) | "a\(1)"` is `"a1"` and `select(false) | "a\(.)"` is `"a"` in yq. Each
+        // part is an operand evaluated over that empty context, so `"a\(error(.q))"` raises.
+        Expr::StringInterpolation(parts) => {
+            let scope = scope.nest();
+            Some(Expr::StringInterpolation(
+                parts
+                    .iter()
+                    .map(|part| match part {
+                        StringPart::Literal(text) => StringPart::Literal(text.clone()),
+                        StringPart::Expr(part) => match yq_empty_context_reemit_in(part, scope) {
+                            Some(part) => StringPart::Expr(Box::new(part)),
+                            None => StringPart::Literal(String::new()),
+                        },
+                    })
+                    .collect(),
+            ))
+        }
         // An operator needs every operand to re-emit, see `reemit_operands`.
         Expr::Arithmetic {
             op, left, right, ..
@@ -5805,7 +5830,11 @@ fn stage_can_reemit_in(expr: &Expr, arrays: bool, vars: bool, nested: bool) -> b
             .iter()
             .any(|branch| stage_can_reemit_in(branch, arrays, vars, nested)),
         Expr::Negate(operand) => inner(operand),
-        Expr::Error(Some(message)) => inner(message),
+        // #8096: whatever its message (`error(.q)` raises `aborted`).
+        Expr::Error(Some(_)) => true,
+        // #8102: whatever its parts. Like a collection it is a stage pipes have after their head
+        // (`.users[] | "\(.name)"`), so it counts only where a collection does.
+        Expr::StringInterpolation(_) => arrays,
         Expr::Arithmetic { left, right, .. } | Expr::Compare { left, right, .. } => {
             inner(left) && inner(right)
         }
@@ -5843,6 +5872,7 @@ fn key_can_reemit(key: &Expr, vars: bool) -> bool {
         Expr::Literal(_) => true,
         Expr::Var(_) => vars,
         once if reemit_key_built_once(once) => true,
+        Expr::StringInterpolation(_) => true,
         Expr::Pipe(stages) => stages
             .last()
             .is_some_and(|stage| key_can_reemit(stage, vars)),
@@ -6076,7 +6106,7 @@ pub(crate) fn eval_each_owned_reemitting<S: EvalSemantics>(
 fn reemit_always_answers(expr: &Expr) -> bool {
     match expr {
         // A variable is one only where an `as` of the rewrite binds it (#8044).
-        Expr::Literal(_) | Expr::Array(_) | Expr::Var(_) => true,
+        Expr::Literal(_) | Expr::Array(_) | Expr::Var(_) | Expr::StringInterpolation(_) => true,
         Expr::Error(message) => message.as_deref().map_or(true, reemit_always_answers),
         Expr::As { expr, body, .. } => reemit_always_answers(expr) && reemit_always_answers(body),
         Expr::Object(entries) => entries
@@ -129320,6 +129350,15 @@ mod tests {
             "{((1, 2)): 3}",
             "{(. as $t | \"k\"): 1}",
             "{(now): 1}",
+            // #8096: `error` whatever its message; #8102: an interpolation whatever its parts.
+            "error(key)",
+            "error(.b // \"d\")",
+            "{\"t\": error(.q)}",
+            "\"a\\(1)\"",
+            "\"a\\(.)\"",
+            "{\"k\": \"a\\(.)\"}",
+            "{(\"a\\(.)\"): 1}",
+            "\"a\\(.)\" as $v | $v",
         ];
         for src in corpus {
             let expr = crate::jq::parse_with_mode(src, ParserMode::Yq).unwrap();
@@ -129371,10 +129410,56 @@ mod tests {
             crate::jq::parse_with_mode("{((.[] as $x ireduce (\"k\"; .))): 1}", ParserMode::Yq)
                 .unwrap();
         assert!(yq_empty_input_reemit(&fold_key).is_some());
-        // The one stage the no-array form leaves out.
-        let array = crate::jq::parse_with_mode("[.[]]", ParserMode::Yq).unwrap();
-        assert!(yq_stage_can_reemit(&array));
-        assert!(!yq_stage_can_reemit_in(&array, false));
+        // The two stages the no-array form leaves out: a collection and an interpolation (#8102).
+        for src in ["[.[]]", "\"a\\(.)\"", "{\"k\": \"a\\(.)\"}"] {
+            let expr = crate::jq::parse_with_mode(src, ParserMode::Yq).unwrap();
+            assert!(yq_stage_can_reemit(&expr), "`{src}`");
+            assert!(!yq_stage_can_reemit_in(&expr, false), "`{src}`");
+        }
+    }
+
+    /// #8096: `error(m)` over an empty context raises the first answer of `m`'s rewrite, or yq's
+    /// `aborted` (`error(empty)`) when `m` has none. #8102: an interpolation is built once there,
+    /// each part rewritten or read as `""`.
+    #[test]
+    fn test_yq_reemit_error_and_interpolation_8096_8102() {
+        let yq = |src: &str| crate::jq::parse_with_mode(src, ParserMode::Yq).unwrap();
+        let aborted = Some(Expr::Error(Some(Box::new(Expr::Builtin(Builtin::Empty)))));
+        for src in [
+            "error(.q)",
+            "error(key)",
+            "error(.b // \"d\")",
+            "error(\"a\" + .b)",
+        ] {
+            assert_eq!(yq_empty_context_reemit(&yq(src)), aborted, "`{src}`");
+            assert_eq!(yq_empty_input_reemit(&yq(src)), aborted, "`{src}`");
+        }
+        assert_eq!(
+            yq_empty_context_reemit(&yq("error((1, .b))")),
+            Some(yq("error(1)"))
+        );
+        let text = |s: &str| StringPart::Literal(s.into());
+        assert_eq!(
+            yq_empty_context_reemit(&yq("\"a\\(.)b\\(1)\\(.x | 2)\"")),
+            Some(Expr::StringInterpolation(vec![
+                text("a"),
+                text(""),
+                text("b"),
+                StringPart::Expr(Box::new(Expr::Literal(Literal::Int(1)))),
+                StringPart::Expr(Box::new(Expr::Literal(Literal::Int(2)))),
+            ]))
+        );
+        // An interpolated key is a string, so the object is built around it.
+        assert!(yq_empty_context_reemit(&yq("{(\"a\\(.)\"): 1}")).is_some());
+        // An interpolation always answers, so a binding over it binds directly.
+        assert_eq!(
+            yq_empty_context_reemit(&yq("\"a\\(.)\" as $v | $v")),
+            Some(Expr::As {
+                expr: Box::new(Expr::StringInterpolation(vec![text("a"), text("")])),
+                var: "v".into(),
+                body: Box::new(Expr::Var("v".into())),
+            })
+        );
     }
 
     /// #1755 (now against `collect_rhs_outputs`, #1778's replacement for

@@ -1,0 +1,140 @@
+//! #8102: yq builds an interpolated string once over an empty context, as it does a literal
+//! (#6943), and a `\(E)` part that answers nothing there reads as `""`, as it does over a node:
+//! `select(false) | "a\(1)"` is `"a1"` and `select(false) | "a\(.)"` is `"a"`. It used to answer
+//! nothing. Every row is captured from yq v4.53.3 with `-o json -I0`.
+
+use anyhow::Result;
+
+use crate::{run_jq_stdin, run_yq_stdin_with_stderr};
+
+/// `(filter, output)` over `x: [1, 2, 3]`.
+const ROWS: &[(&str, &str)] = &[
+    // The issue's table.
+    ("[.x[] | select(false) | \"a\\(1)\"]", "[\"a1\"]"),
+    ("[.x[] | select(false) | \"a\\(.)\"]", "[\"a\"]"),
+    ("[.x[] | select(false) | \"lit\"]", "[\"lit\"]"),
+    ("[.x[] | \"a\\(.)\"]", "[\"a1\",\"a2\",\"a3\"]"),
+    // Each part over the empty context: re-emitted, or `""`.
+    ("[select(false) | \"a\\(.x)\"]", "[\"a\"]"),
+    ("[select(false) | \"a\\(.x[0])b\"]", "[\"ab\"]"),
+    ("[select(false) | \"\\(1)\\(.)\\(2)\"]", "[\"12\"]"),
+    ("[select(false) | \"\\(.)\"]", "[\"\"]"),
+    ("[select(false) | \"a\\(1, 2)\"]", "[\"a1\"]"),
+    ("[select(false) | \"a\\([1])\"]", "[\"a[]\"]"),
+    ("[select(false) | \"a\\(1 + 1)\"]", "[\"a2\"]"),
+    ("[select(false) | \"a\\(. // 5)\"]", "[\"a\"]"),
+    ("[select(false) | \"\\(key)\"]", "[\"\"]"),
+    ("[select(false) | \"a\\(1 | select(false))\"]", "[\"a\"]"),
+    ("[select(false) | \"a\\(. as $v | 3)\"]", "[\"a3\"]"),
+    ("[select(false) | \"a\\(1 as $v | $v)\"]", "[\"a1\"]"),
+    // Around an interpolation: a later stage, an operator, an object value and key, `//`, a
+    // union, a collection, a binding, a fold's INIT and `with_dtf`.
+    ("[select(false) | \"a\\(1)\" | length]", "[2]"),
+    ("[select(false) | (\"a\\(1)\" + \"b\")]", "[\"a1b\"]"),
+    ("[select(false) | {\"k\": \"a\\(1)\"}]", "[{\"k\":\"a1\"}]"),
+    ("[select(false) | {\"k\": \"a\\(.)\"}]", "[{\"k\":\"a\"}]"),
+    ("[select(false) | {(\"a\\(1)\"): 1}]", "[{\"a1\":1}]"),
+    (
+        "[select(false) | {(\"a\\(.)\"): \"b\\(.)\"}]",
+        "[{\"a\":\"b\"}]",
+    ),
+    ("[select(false) | (\"a\\(.)\" // 1)]", "[\"a\"]"),
+    ("[select(false) | (\"a\\(.)\" == \"a\")]", "[true]"),
+    ("[select(false) | (\"a\\(.)\", 2)]", "[\"a\",2]"),
+    ("[select(false) | [\"a\\(.)\"]]", "[[]]"),
+    ("[select(false) | (\"a\\(.)\" as $v | $v)]", "[\"a\"]"),
+    (
+        "[select(false) | (.[] as $x ireduce (\"a\\(.)\"; .))]",
+        "[\"a\"]",
+    ),
+    (
+        "[select(false) | with_dtf(\"2006\"; \"a\\(.)\")]",
+        "[\"a\"]",
+    ),
+    // A later empty stage re-emits in its turn, and an absent key's iteration is empty too.
+    (
+        "[.x[] | select(false) | \"a\\(.)\" | select(false) | \"b\\(.)\"]",
+        "[\"b\"]",
+    ),
+    ("[.zz[] | \"a\\(.)\"]", "[\"a\"]"),
+    ("[.x[] | select(. > 1) | \"a\\(.)\"]", "[\"a2\",\"a3\"]"),
+    // A write's right side.
+    (".x = (.zz | \"a\\(.)\")", "{\"x\":\"a\"}"),
+    (".x |= (select(false) | \"a\\(.)\")", "{\"x\":\"a\"}"),
+];
+
+#[test]
+fn an_interpolation_after_an_empty_stage_answers_once_8102() -> Result<()> {
+    for (filter, expected) in ROWS {
+        let (stdout, stderr, code) =
+            run_yq_stdin_with_stderr(filter, "x: [1, 2, 3]\n", &["-o", "json", "-I0"])?;
+        assert_eq!(
+            (stdout.trim_end(), stderr.as_str(), code),
+            (*expected, "", 0),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
+
+/// A part that raises over the empty context raises (yq v4.53.3: `Error: aborted`).
+#[test]
+fn an_interpolation_part_that_raises_after_an_empty_stage_8102() -> Result<()> {
+    for filter in [
+        "[select(false) | \"a\\(error(.q))\"]",
+        "[select(false) | \"a\\(.x | error(.q))b\"]",
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, "x: [1, 2, 3]\n", &[])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.trim_end(), code),
+            ("", "Error: aborted", 1),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
+
+/// jq mode is unchanged (jq 1.7.1, captured from `/usr/bin/jq`): its pipe loops zero times over an
+/// empty stage.
+#[test]
+fn jq_interpolation_after_an_empty_stage_is_unchanged_8102() -> Result<()> {
+    for (filter, expected) in [
+        ("[.x[] | select(false) | \"a\\(1)\"]", "[]"),
+        ("[.x[] | select(false) | \"a\\(.)\"]", "[]"),
+        ("[.x[] | \"a\\(.)\"]", "[\"a1\",\"a2\",\"a3\"]"),
+    ] {
+        let (stdout, code) = run_jq_stdin(filter, "{\"x\":[1,2,3]}\n", &["-c"])?;
+        assert_eq!((stdout.trim_end(), code), (expected, 0), "{filter}");
+    }
+    Ok(())
+}
+
+/// The recorded divergences (`docs/compliance/yq/limitations.md`, "A pipe's empty context list"):
+/// a `map` whose body ends in an interpolation is answered through the list walk, which prints a
+/// flow sequence in block style (#8100), and an `--eval-all` gap that predates #8102. yq v4.53.3's
+/// answer is in each row's comment.
+#[test]
+fn an_interpolation_after_an_empty_stage_divergences_8102() -> Result<()> {
+    for (filter, args, expected) in [
+        // yq: `[a2, a3]`.
+        (
+            ".x | map(select(. > 1) | \"a\\(.)\")",
+            &[][..],
+            "- a2\n- a3\n",
+        ),
+        // yq: nothing (`select(false) | (.b // 1)` is `1` here).
+        (
+            "select(false) | (.b // \"x\\(1)\")",
+            &["--eval-all"][..],
+            "x1\n",
+        ),
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, "x: [1, 2, 3]\n", args)?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (expected, "", 0),
+            "{filter} {args:?}"
+        );
+    }
+    Ok(())
+}
