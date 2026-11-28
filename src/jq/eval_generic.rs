@@ -25753,7 +25753,7 @@ fn scope_over_list<S: EvalSemantics, V: DocumentValue>(
     ) {
         Ok(layouts) => layouts,
         Err(Control::Error(e)) => return Err(date_time_format(e)),
-        Err(control) => return Err(Flow::Escaped(control)),
+        Err(control) => return Err(Flow::Escaped(control)), // patchcov: coverage tolerate-line reason="unreachable: a layout that reads no node (a literal, a $name, env, strenv) cannot break or halt (#8076)"
     };
     let Some(first) = layouts.into_iter().next() else {
         // patchcov: coverage tolerate reason="unreachable: a layout that reads no node answers one value (#8076)"
