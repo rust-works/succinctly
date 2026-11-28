@@ -2219,7 +2219,6 @@ fn past_the_memory_limit_a_run_is_refused_8064() {
         let error = answer.error.unwrap_or_default();
         assert!(
             [
-                "f/0: memory limit exceeded",
                 "memory limit exceeded",
                 "f/0 exceeded maximum recursion depth",
                 "exceeded maximum recursion depth",
@@ -2275,19 +2274,25 @@ fn a_probe_lifts_the_output_bound_8064() {
     );
 }
 
-/// The probe is asked rarely while memory stands still, so a run far from the limit pays nearly
-/// nothing (200,000 rounds in constant memory sample a handful of times), and a run is refused at
+/// The probe is asked rarely while memory stands still: at most once a millisecond, so a run
+/// far from the limit pays for a few system calls a millisecond at most; and a run is refused at
 /// the first sample that reads past the limit.
 #[test]
-fn the_memory_is_sampled_rarely_while_it_stands_still_8064() {
+fn the_memory_is_sampled_at_most_once_a_millisecond_while_it_stands_still_8064() {
     let filter = "def f: if . < 200000 then . + 1 | f else . end; 0 | f";
+    let started = std::time::Instant::now();
     assert_eq!(
         machine_within(probed(SHIPPED, 1 << 30, 1 << 20, 0), filter),
         ok(&["200000"])
     );
-    assert!(samples() < 20, "{} samples", samples());
-    // From 1 MiB, 16 MiB more at each sample (a check point's or a growth's), towards 64 MiB:
-    // the fifth reads 65 MiB, or a growth's sample before it finds no room for the old block.
+    let millis = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+    assert!(
+        samples() <= millis.saturating_add(2),
+        "{} samples in {millis} ms",
+        samples()
+    );
+    // From 1 MiB, 16 MiB more at each sample (the clock's or a growth's), towards 64 MiB: the
+    // fifth reads 65 MiB, or a growth's sample before it finds no room for the old block.
     let answer = machine_within(
         probed(SHIPPED, 64 << 20, 1 << 20, 16 << 20),
         "[def f: ., (. + 1 | f); 0 | f] | length",
@@ -2302,25 +2307,70 @@ fn the_memory_is_sampled_rarely_while_it_stands_still_8064() {
     assert!(samples() <= 5, "{} samples", samples());
 }
 
-/// The interval to the next sample: the least at the first reading, the most while nothing grows,
-/// and otherwise the check points that, at the growth per check point since the last sample,
-/// spend half the room left, within the least and the most.
+/// A value built counts towards the next sample by its size, estimated in O(1) (a string's
+/// bytes, a container's entries at a slot each): a string that doubles is sampled as soon as what
+/// it built could have spent half the room, and is refused at a doubling past the limit, never
+/// reaching its 1 GiB answer (#8064).
 #[test]
-fn the_next_sample_comes_when_half_the_room_could_be_spent_8064() {
-    assert_eq!(Sampler::next_interval(0, 100, 16, 1000), MIN_INTERVAL);
-    assert_eq!(Sampler::next_interval(100, 100, 16, 1000), MAX_INTERVAL);
-    assert_eq!(Sampler::next_interval(100, 50, 16, 1000), MAX_INTERVAL);
-    // 1,600 bytes over 16 check points is 100 a check point; 4,000 room, half is 20 check points.
-    assert_eq!(Sampler::next_interval(1000, 2600, 16, 6600), 20);
-    assert_eq!(Sampler::next_interval(1000, 2600, 16, 2700), MIN_INTERVAL);
-    assert_eq!(
-        Sampler::next_interval(1000, 1016, 16, usize::MAX),
-        MAX_INTERVAL
-    );
-    // Past the limit there is no room.
-    assert_eq!(Sampler::next_interval(1000, 3000, 16, 2000), MIN_INTERVAL);
+fn what_a_run_builds_brings_the_next_sample_forward_8064() {
+    assert_eq!(estimate(&OwnedValue::Int(1)), 0);
+    assert_eq!(estimate(&OwnedValue::String("abcd".into())), 4);
+    let filter =
+        "def g($s): if ($s | length) >= 1073741824 then ($s | length) else g($s + $s) end; \
+                  g(\"x\")";
+    // The fake reads a constant 2 MiB; the estimate alone has to bring the sample forward before
+    // the strings pass the 1 MiB limit by much. A sample past the limit refuses.
+    let answer = machine_within(probed(SHIPPED, 1 << 20, 2 << 20, 0), filter);
+    assert_eq!(answer.error.as_deref(), Some("memory limit exceeded"));
 }
 
+/// A document refused at the limit leaves the sampler ready for the next one: the next document
+/// answers, sampled as usual, and nothing underflows (a debug build panicked here, #8064's
+/// review).
+#[test]
+fn a_document_refused_at_the_limit_leaves_the_next_one_sampled_8064() {
+    let machine = decide(&program(
+        "def h($a; $n): if $n == 0 then ($a | length) else h($a + [[range(1000)]]; $n - 1) end; \
+         h([]; .)",
+    ))
+    .expect("takes");
+    let over = probed(SHIPPED, 1 << 20, 2 << 20, 0);
+    let answer = kept_run(over, &machine, "200", None);
+    assert_eq!(answer.error.as_deref(), Some("memory limit exceeded"));
+    // Room again for the next document, as when an earlier document's memory was given back.
+    let under = probed(SHIPPED, 1 << 30, 1 << 20, 0);
+    assert_eq!(kept_run(under, &machine, "300", None), ok(&["300"]));
+    assert!(samples() >= 1, "the next document was sampled");
+    // And one past the limit again is refused again.
+    let over = probed(SHIPPED, 1 << 20, 2 << 20, 0);
+    assert_eq!(
+        kept_run(over, &machine, "200", None).error.as_deref(),
+        Some("memory limit exceeded")
+    );
+}
+
+/// A probe whose reads start failing is given up after a few in a row, and the shipped output
+/// bound applies again, rather than the run going on unbounded (#8064).
+#[test]
+fn a_probe_that_stops_reading_gives_the_output_bound_back_8064() {
+    fn failing() -> Option<usize> {
+        None
+    }
+    let limits = Limits {
+        memory: Some(MemoryProbe {
+            sample: failing,
+            limit: 1 << 30,
+        }),
+        ..small(BUDGET, 1000, 100)
+    };
+    assert_eq!(
+        machine_within(
+            limits,
+            "[def f: if . < 900 then ., (. + 1 | f) else empty end; 0 | f] | length"
+        ),
+        refused(0, "f/0: maximum outputs exceeded")
+    );
+}
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 

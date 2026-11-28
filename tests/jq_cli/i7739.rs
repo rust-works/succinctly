@@ -1468,7 +1468,7 @@ fn test_operator_calls_recorded_divergences_7739() -> Result<()> {
         // With `SUCCINCTLY_CALL_MACHINE=1` a recursion that builds a value a level (`format`'s
         // strings) can meet the machine's memory limit before its control-state budget (#8064),
         // and is refused as that, with that wording; the shipped route never gives it.
-        let memory = format!("jq: error (at <unknown>): {name}: memory limit exceeded\n");
+        let memory = "jq: error (at <unknown>): memory limit exceeded\n";
         let err = if err == memory {
             format!("jq: error (at <unknown>): {name} exceeded maximum recursion depth\n")
         } else {

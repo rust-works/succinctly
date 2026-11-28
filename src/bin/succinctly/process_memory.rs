@@ -10,8 +10,10 @@
 //! read, so no probe is installed and the machine keeps the shipped output bound.
 //!
 //! **The limit**, computed once per process ([`limit`]): the least of half the physical memory,
-//! half the cgroup's `memory.max` (v2, or v1's `memory.limit_in_bytes`), a quarter of the address
-//! space a `ulimit -v` cap leaves when the process starts. There is no fixed term: ADR-0018 lets
+//! half the cgroup's limit (v2: the least `memory.max` of the process's cgroup and its ancestors,
+//! each of which the kernel enforces; v1: `memory.stat`'s `hierarchical_memory_limit` of its
+//! memory cgroup), and, under a `ulimit -v` cap, what the process holds when it starts plus a
+//! quarter of the address space the cap leaves then. There is no fixed term: ADR-0018 lets
 //! the machine refuse only to keep the host up, and a fixed ceiling would refuse programs jq
 //! answers on a machine with the memory for them, counting the input document too (the process's
 //! memory is what is read).
@@ -20,7 +22,11 @@
 //!   refusal and whatever else runs on the machine or in the cgroup.
 //! - A quarter under an address-space cap, because the cap counts address space, not memory: a
 //!   vector's reserved but untouched capacity, the evaluation thread's stack and the mapped input
-//!   count against it and not against the resident set.
+//!   count against it and not against the resident set. The quarter is added to what the process
+//!   holds at the start, since the limit is compared with what it holds in all; the stack the
+//!   evaluation thread reserved (a quarter of the cap, `spawn_eval_thread`) is already out of the
+//!   room by then, so under a cap of C with little else mapped the limit comes to about 3/16 of C
+//!   over the resident set at the start.
 
 #![allow(unsafe_code)] // `sysconf`, `sysctlbyname` and `proc_pid_rusage`, each writing only into a local
 
@@ -45,30 +51,25 @@ pub fn resident() -> Option<usize> {
 pub fn limit() -> Option<usize> {
     static LIMIT: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
-        resident()?;
-        limit_from(
-            physical(),
-            cgroup(),
-            crate::cli::address_space::cap().map(|cap| cap.saturating_sub(mapped().unwrap_or(0))),
-        )
+        let start = resident()?;
+        let capped = crate::cli::address_space::cap()
+            .map(|cap| start.saturating_add(cap.saturating_sub(mapped().unwrap_or(0)) / 4));
+        limit_from(physical(), cgroup(), capped)
     })
 }
 
-/// [`limit`] from the physical memory, the cgroup's limit and the address space a cap leaves:
-/// `None` when none of them is known, and then no probe is installed.
+/// [`limit`] from the physical memory, the cgroup's limit and the term an address-space cap
+/// sets (already the resident set at the start plus a quarter of the room): `None` when none of
+/// them is known, and then no probe is installed.
 fn limit_from(
     physical: Option<usize>,
     cgroup: Option<usize>,
-    room: Option<usize>,
+    capped: Option<usize>,
 ) -> Option<usize> {
-    [
-        physical.map(|b| b / 2),
-        cgroup.map(|b| b / 2),
-        room.map(|b| b / 4),
-    ]
-    .into_iter()
-    .flatten()
-    .min()
+    [physical.map(|b| b / 2), cgroup.map(|b| b / 2), capped]
+        .into_iter()
+        .flatten()
+        .min()
 }
 
 /// The physical memory of the machine.
@@ -106,27 +107,72 @@ fn physical() -> Option<usize> {
     }
 }
 
-/// The memory limit of the process's cgroup: v2's `memory.max`, else v1's
-/// `memory.limit_in_bytes`; `None` when it has none or is not in one.
+/// The memory limit of the process's cgroup, which the kernel enforces at each level: on v2 the
+/// least `memory.max` of its cgroup and every ancestor; on v1 its memory cgroup's
+/// `hierarchical_memory_limit` (`memory.stat`, which already folds its ancestors in), else that
+/// cgroup's `memory.limit_in_bytes`. `None` when it has none or is not in one.
 fn cgroup() -> Option<usize> {
     #[cfg(target_os = "linux")]
     {
         let groups = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
-        let v2 = cgroup_v2_path(&groups)
-            .and_then(|path| {
-                std::fs::read_to_string(format!("/sys/fs/cgroup{path}/memory.max")).ok()
+        if let Some(path) = cgroup_v2_path(&groups) {
+            let least = cgroup_ancestors(path)
+                .filter_map(|dir| {
+                    std::fs::read_to_string(format!("/sys/fs/cgroup{dir}/memory.max")).ok()
+                })
+                .filter_map(|max| cgroup_bytes(&max))
+                .min();
+            if least.is_some() {
+                return least;
+            }
+        }
+        let dir = format!(
+            "/sys/fs/cgroup/memory{}",
+            cgroup_v1_memory_path(&groups).unwrap_or("")
+        );
+        std::fs::read_to_string(format!("{dir}/memory.stat"))
+            .ok()
+            .and_then(|stat| hierarchical_limit(&stat))
+            .or_else(|| {
+                std::fs::read_to_string(format!("{dir}/memory.limit_in_bytes"))
+                    .ok()
+                    .and_then(|max| cgroup_bytes(&max))
             })
-            .and_then(|max| cgroup_bytes(&max));
-        v2.or_else(|| {
-            std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes")
-                .ok()
-                .and_then(|max| cgroup_bytes(&max))
-        })
     }
     #[cfg(not(target_os = "linux"))]
     {
         None
     }
+}
+
+/// `path`, a cgroup path such as `/a/b/c`, and each ancestor up to the root: `/a/b/c`, `/a/b`,
+/// `/a`, and the root itself as the empty string.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn cgroup_ancestors(path: &str) -> impl Iterator<Item = &str> {
+    let path = path.trim_end_matches('/');
+    core::iter::successors(Some(path), |dir| dir.rfind('/').map(|at| &dir[..at]))
+}
+
+/// The v1 memory cgroup's path in a `/proc/self/cgroup` text: the `N:...:/path` line whose
+/// controllers include `memory`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn cgroup_v1_memory_path(groups: &str) -> Option<&str> {
+    groups.lines().find_map(|line| {
+        let mut parts = line.splitn(3, ':');
+        let (_, controllers, path) = (parts.next()?, parts.next()?, parts.next()?);
+        controllers
+            .split(',')
+            .any(|c| c == "memory")
+            .then_some(path.trim())
+    })
+}
+
+/// `hierarchical_memory_limit` from a v1 `memory.stat` text, as [`cgroup_bytes`] reads a limit.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn hierarchical_limit(stat: &str) -> Option<usize> {
+    stat.lines()
+        .find_map(|line| line.strip_prefix("hierarchical_memory_limit "))
+        .and_then(cgroup_bytes)
 }
 
 /// The v2 cgroup path in a `/proc/self/cgroup` text: its `0::` line.
@@ -236,11 +282,11 @@ mod tests {
             Some(512 << 20)
         );
         assert_eq!(
-            limit_from(Some(64 << 30), None, Some(1 << 30)),
+            limit_from(Some(64 << 30), None, Some(256 << 20)),
             Some(256 << 20)
         );
         assert_eq!(
-            limit_from(None, Some(4 << 30), Some(1 << 30)),
+            limit_from(None, Some(4 << 30), Some(256 << 20)),
             Some(256 << 20)
         );
     }
@@ -257,6 +303,26 @@ mod tests {
         assert_eq!(cgroup_bytes("max\n"), None);
         assert_eq!(cgroup_bytes("1073741824\n"), Some(1 << 30));
         assert_eq!(cgroup_bytes("9223372036854771712\n"), None);
+        assert_eq!(
+            cgroup_ancestors("/user.slice/u.slice/x.scope").collect::<Vec<_>>(),
+            [
+                "/user.slice/u.slice/x.scope",
+                "/user.slice/u.slice",
+                "/user.slice",
+                ""
+            ]
+        );
+        assert_eq!(cgroup_ancestors("/").collect::<Vec<_>>(), [""]);
+        assert_eq!(cgroup_ancestors("/a/").collect::<Vec<_>>(), ["/a", ""]);
+        let v1 = "12:pids:/x\n11:cpu,cpuacct:/y\n10:memory,blkio:/docker/abc\n0::/\n";
+        assert_eq!(cgroup_v1_memory_path(v1), Some("/docker/abc"));
+        assert_eq!(cgroup_v1_memory_path("0::/a\n"), None);
+        let stat = "cache 0\nhierarchical_memory_limit 2147483648\nhierarchical_memsw_limit 1\n";
+        assert_eq!(hierarchical_limit(stat), Some(2 << 30));
+        assert_eq!(
+            hierarchical_limit("hierarchical_memory_limit 9223372036854771712\n"),
+            None
+        );
         let status = "Name:\tsuccinctly\nVmSize:\t   12345 kB\nVmRSS:\t 100 kB\n";
         assert_eq!(vm_size(status), Some(12345 * 1024));
         assert_eq!(vm_size("Name:\tx\n"), None);

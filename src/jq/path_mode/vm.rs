@@ -151,50 +151,69 @@ fn memory_probe() -> Option<MemoryProbe> {
     }
 }
 
-/// The fewest and the most check points between two samples of the process's memory.
-const MIN_INTERVAL: u32 = 16;
-const MAX_INTERVAL: u32 = 1 << 16;
+/// Check points between two reads of the clock (#8064). A value a check point sees built counts
+/// as one more for every 4 KiB its size is estimated at ([`estimate`]), so a run that builds much
+/// at each reaches the clock sooner.
+const CLOCK_EVERY: u32 = 16;
 
-/// When a run next samples the process's memory (#8064): every `interval` check points (a call,
-/// an append, a store, a leaf, an operator that builds a container or a string), the
-/// interval set at each sample so that, at the growth per check point seen since the last one,
-/// the next sample comes when at most half the room left is spent. A fast-growing run is so
-/// sampled more often as it nears the limit, and a run far from it rarely. Kept between the
-/// documents of a run ([`Spare`]), as the process's memory is one figure across them.
+/// The longest a run goes between two samples of the process's memory, read off the clock at
+/// every [`CLOCK_EVERY`] check points: a millisecond, so a run's growth between two samples is
+/// what it can allocate in one, whatever it did before (a flat phase, a fall, another document).
+#[cfg(feature = "std")]
+const SAMPLE_PERIOD: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// Consecutive failed reads of the probe after which a run gives it up: the probe is dropped for
+/// the rest of the process, and the shipped output bound applies again.
+const PROBE_FAILURES: u8 = 3;
+
+/// When a run next samples the process's memory (#8064). Kept between the documents of a run
+/// ([`Spare`]), as the process's memory is one figure across them.
+///
+/// Every check point (a call, an append, a store, a leaf, an operator that builds a container or
+/// a string) counts down to a read of the clock, and a value one sees built counts as more the
+/// larger it is ([`estimate`], O(1): a string's length, a container's entries times their slot).
+/// At the clock the memory is sampled when a millisecond has passed since the last sample, or
+/// when the bytes estimated built since then pass half the room the last sample left: a burst
+/// after a flat phase, or growth that compounds, is sampled within a millisecond or as soon as
+/// the values it builds could have spent half the room, whichever comes first.
 #[derive(Clone, Copy)]
 struct Sampler {
-    /// Check points left before the next sample.
+    /// Check points, weighted, left before the clock is read.
     left: u32,
-    /// Check points between the last sample and the next.
-    interval: u32,
+    /// The bytes estimated built since the last sample.
+    built: usize,
     /// The bytes the last sample read, 0 before the first.
     last: usize,
+    /// When the last sample was read.
+    #[cfg(feature = "std")]
+    at: Option<std::time::Instant>,
+    /// Failed reads of the probe in a row.
+    failures: u8,
 }
 
 impl Default for Sampler {
     fn default() -> Self {
         Self {
-            left: MIN_INTERVAL,
-            interval: MIN_INTERVAL,
+            left: CLOCK_EVERY,
+            built: 0,
             last: 0,
+            #[cfg(feature = "std")]
+            at: None,
+            failures: 0,
         }
     }
 }
 
-impl Sampler {
-    /// The check points until the next sample after reading `now` bytes against `limit`, with
-    /// `interval` check points since the reading `last` (0: none).
-    fn next_interval(last: usize, now: usize, interval: u32, limit: usize) -> u32 {
-        let room = limit.saturating_sub(now);
-        if last == 0 {
-            return MIN_INTERVAL;
-        }
-        let per_check = now.saturating_sub(last) / interval.max(1) as usize;
-        if per_check == 0 {
-            return MAX_INTERVAL;
-        }
-        let checks = room / 2 / per_check;
-        checks.clamp(MIN_INTERVAL as usize, MAX_INTERVAL as usize) as u32
+/// An O(1) estimate of the heap `v` holds of its own, for [`Sampler`]: a string's bytes, or a
+/// container's entries at a slot each. Never a walk: what its entries hold is theirs, counted when
+/// they were built, or shared.
+#[inline(always)]
+fn estimate(v: &OwnedValue) -> usize {
+    match v {
+        OwnedValue::String(s) => s.len(),
+        OwnedValue::Array(items) => items.len() * core::mem::size_of::<OwnedValue>(),
+        OwnedValue::Object(map) => map.len() * 2 * core::mem::size_of::<OwnedValue>(),
+        _ => 0,
     }
 }
 
@@ -591,12 +610,11 @@ fn refusal(name: &str, arity: usize) -> Raise {
 }
 
 /// The refusal of a run whose process holds more than its memory limit (#8064): its own wording,
-/// naming the definition (`f/0: memory limit exceeded`), as nothing need recurse to reach it.
-fn memory_refusal(name: &str, arity: usize) -> Raise {
-    let name = name.strip_prefix("_sp_").unwrap_or(name);
-    Raise::Fatal(EvalError::resource_limit(format!(
-        "{}/{arity}: memory limit exceeded",
-        super::super::resolve::ModuleRun::display_name(name),
+/// as nothing need recurse to reach it, and naming no definition, since which one is running when
+/// a sample reads past the limit depends on where the sample lands.
+fn memory_refusal() -> Raise {
+    Raise::Fatal(EvalError::resource_limit(String::from(
+        "memory limit exceeded",
     )))
 }
 
@@ -783,6 +801,11 @@ impl<'c, 'e> Vm<'c, 'e> {
     /// A machine for one document, over the empty vectors `spare` (kept from an earlier
     /// document, or new).
     fn with_spare(it: &'c Interp<'e>, code: &'e Code, limits: Limits, spare: Spare) -> Self {
+        let mut limits = limits;
+        if spare.sampler.failures >= PROBE_FAILURES {
+            // An earlier document gave the probe up; so does this one.
+            limits.memory = None;
+        }
         Self {
             it,
             code,
@@ -816,72 +839,87 @@ impl<'c, 'e> Vm<'c, 'e> {
         }
     }
 
-    /// A check point of the memory bound (#8064): one in every [`Sampler::interval`] samples the
-    /// process's memory against [`Limits::memory`]'s limit. Asked at every call (a tail jump
-    /// included), append and store, after every leaf, and after an operator or `setpath` that
-    /// builds a container or a string: wherever the run can come to hold more.
+    /// A check point of the memory bound (#8064), counting down to a read of the clock
+    /// ([`Sampler`]). Asked at every call (a tail jump included), append and store, after every
+    /// leaf, and after an operator or `setpath` that builds a container or a string: wherever the
+    /// run can come to hold more. Cannot underflow: the count is reset before it reaches zero.
     #[inline(always)]
     fn check_memory(&mut self) -> Result<(), Raise> {
-        self.sampler.left -= 1;
-        if self.sampler.left == 0 {
-            return self.sample_memory();
+        if self.sampler.left <= 1 {
+            return self.tick();
         }
+        self.sampler.left -= 1;
         Ok(())
     }
 
-    /// [`Vm::check_memory`] for `v`, a value just built, when it can hold heap of its own.
+    /// [`Vm::check_memory`] for `v`, a value just built: it counts as one check point more for
+    /// every 4 KiB it is estimated to hold, and its estimate adds to the bytes built since the
+    /// last sample.
     #[inline(always)]
     fn check_built(&mut self, v: &OwnedValue) -> Result<(), Raise> {
-        match v {
-            OwnedValue::Array(_) | OwnedValue::Object(_) | OwnedValue::String(_) => {
-                self.check_memory()
-            }
-            _ => Ok(()),
+        let bytes = estimate(v);
+        if bytes == 0 {
+            return self.check_memory();
         }
+        self.sampler.built = self.sampler.built.saturating_add(bytes);
+        let weight = u32::try_from(bytes >> 12)
+            .unwrap_or(u32::MAX)
+            .saturating_add(1);
+        if self.sampler.left <= weight {
+            return self.tick();
+        }
+        self.sampler.left -= weight;
+        Ok(())
     }
 
-    /// Read the process's memory, refuse past the limit, and set when to read it next. Without
-    /// a probe no check point samples at all: the count is set as far off as it goes.
+    /// The clock's turn: sample the process's memory if there was no sample yet, if a
+    /// [`SAMPLE_PERIOD`] has passed since the last one, or if what was built since may have spent
+    /// half the room it left. Without a probe no check point does anything more: the count is
+    /// set as far off as it goes.
     #[cold]
     #[inline(never)]
-    fn sample_memory(&mut self) -> Result<(), Raise> {
+    fn tick(&mut self) -> Result<(), Raise> {
         let Some(probe) = self.limits.memory else {
             self.sampler.left = u32::MAX;
             return Ok(());
         };
-        let Some(now) = (probe.sample)() else {
-            self.sampler.left = MAX_INTERVAL;
+        self.sampler.left = CLOCK_EVERY;
+        let s = &self.sampler;
+        let due = s.last == 0 || s.built >= probe.limit.saturating_sub(s.last) / 2;
+        #[cfg(feature = "std")]
+        let due = due || s.at.map_or(true, |at| at.elapsed() >= SAMPLE_PERIOD);
+        if !due {
             return Ok(());
-        };
-        if now > probe.limit {
-            return Err(self.memory_refusal());
         }
-        let s = &mut self.sampler;
-        let next = Sampler::next_interval(s.last, now, s.interval, probe.limit);
-        *s = Sampler {
-            left: next,
-            interval: next,
-            last: now,
-        };
-        Ok(())
+        match self.read_memory() {
+            Some(now) if now > probe.limit => Err(memory_refusal()),
+            _ => Ok(()),
+        }
     }
 
-    /// [`memory_refusal`] naming the innermost user definition on the call chain, or none.
+    /// Read the process's memory and restart the sampler from the reading. A failed read is
+    /// counted, and after [`PROBE_FAILURES`] in a row the probe is given up, so the run falls back
+    /// to the shipped output bound rather than running on unbounded.
     #[cold]
     #[inline(never)]
-    fn memory_refusal(&self) -> Raise {
-        let mut f = self.frames.index;
-        while f >= 0 {
-            let fr = self.frames.data[f as usize].value;
-            let func = &self.code.funcs[fr.func as usize];
-            if !func.name.is_empty() && !func.prelude {
-                return memory_refusal(&func.name, func.arity);
+    fn read_memory(&mut self) -> Option<usize> {
+        let probe = self.limits.memory?;
+        let Some(now) = (probe.sample)() else {
+            self.sampler.failures = self.sampler.failures.saturating_add(1);
+            if self.sampler.failures >= PROBE_FAILURES {
+                self.limits.memory = None;
+                self.sampler.left = u32::MAX;
             }
-            f = self.frames.data[f as usize].next as isize;
+            return None;
+        };
+        self.sampler.failures = 0;
+        self.sampler.built = 0;
+        self.sampler.last = now;
+        #[cfg(feature = "std")]
+        {
+            self.sampler.at = Some(std::time::Instant::now());
         }
-        Raise::Fatal(EvalError::resource_limit(String::from(
-            "memory limit exceeded",
-        )))
+        Some(now)
     }
 
     /// The bytes the control state holds, for [`BUDGET`]: the stacks, slots and fork points by
@@ -1010,7 +1048,7 @@ impl<'c, 'e> Vm<'c, 'e> {
         let Some(probe) = self.limits.memory else {
             return true;
         };
-        let Some(now) = (probe.sample)() else {
+        let Some(now) = self.read_memory() else {
             return true;
         };
         if now.saturating_add(old) <= probe.limit {
@@ -1084,7 +1122,7 @@ impl<'c, 'e> Vm<'c, 'e> {
     #[inline(never)]
     fn current_def(&self) -> Raise {
         if self.memory_over {
-            return self.memory_refusal();
+            return memory_refusal();
         }
         let mut f = self.frames.index;
         while f >= 0 {
@@ -1634,7 +1672,7 @@ impl<'c, 'e> Vm<'c, 'e> {
             };
         };
         // What the leaf built is held from here on.
-        self.check_memory()?;
+        self.check_built(&v)?;
         if !rest.is_empty() || end.is_err() {
             self.fork(Kind::Values {
                 vals: rest.into_iter(),
@@ -1926,7 +1964,7 @@ impl<'c, 'e> Vm<'c, 'e> {
     #[inline(never)]
     fn call_refusal(&self, func: u32) -> Raise {
         if self.memory_over {
-            return self.memory_refusal();
+            return memory_refusal();
         }
         let f = &self.code.funcs[func as usize];
         if f.name.is_empty() || f.prelude {
