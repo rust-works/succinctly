@@ -7985,7 +7985,7 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
     let query = defs.iter().rev().fold(query, |query, def| {
         let mut def = (*def).clone();
         if let Expr::FuncDef { then, bound, .. } = &mut def {
-            *then = Box::new(query);
+            **then = query;
             *bound = succinctly::jq::FuncDefBound::default();
         }
         def
