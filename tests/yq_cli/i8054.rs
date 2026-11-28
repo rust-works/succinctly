@@ -25,6 +25,10 @@ const FLOW: &str = "x: {a: \"q\", b: 1, c: 2}\n";
 /// Custom tags on scalars and a mapping.
 const TAGGED: &str = "a: !Ref x\nb: y\nc: !!str z\nd: !Foo {p: q}\n";
 
+/// An alias, and a mapping with no member: a reader after `..` there is resolved on the cursor, and
+/// resolves to nothing.
+const ALIASED: &str = "a: &x 1\nb: *x\nc: 5\ne: {}\n";
+
 /// (flags, filter, stdin, yq's stdout).
 const ROWS: &[(&[&str], &str, &str, &str)] = &[
     // `--eval-all` takes the per-document route for a `del()` of its own.
@@ -96,6 +100,19 @@ const ROWS: &[(&[&str], &str, &str, &str)] = &[
         "def f: style == \"\"; (.x[] | select(f)) = \"Z\"",
         FLOW,
         "x: {a: \"q\", b: Z, c: Z}\n",
+    ),
+    // A selection the cursor finds empty is `empty`, which resolves no further.
+    (
+        &["-o=json", "-I0"],
+        "del(.e[] | .. | line)",
+        ALIASED,
+        "{\"a\":1,\"b\":1,\"c\":5,\"e\":{}}\n",
+    ),
+    (
+        &["-o=json", "-I0"],
+        "[del(.e[] | .. | line)]",
+        ALIASED,
+        "[{\"a\":1,\"b\":1,\"c\":5,\"e\":{}}]\n",
     ),
     // A collect, a leading `.` and a pipe's first stage hand the write the document.
     (
