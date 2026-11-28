@@ -25493,6 +25493,14 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             Err(control) => return Flow::Escaped(control),
         }
     };
+    // An empty context list is not a together context (`collectOperator`'s fold, above): the stage
+    // sees no node, so it is the ordinary empty-list rule's, which answers a stage that builds a
+    // node of its own once and anything else with nothing, as yq does with or without
+    // `--eval-all` (`select(false) | (.b // 1)` is nothing, `select(false) | (1 + 1)` is `2`).
+    // A union and a once-built stage have their own rule for an empty list.
+    if context.is_empty() && !matches!(kind, YqListStage::Union | YqListStage::BuiltOnce) {
+        return eval_yq_context_pipe::<S, V>(&stages[at..], &[], optional, cur, sink);
+    }
     let rest = &stages[at + 1..];
 
     let produced = match kind {
@@ -25801,13 +25809,18 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
     }
     // A right side that fails is not raised here: yq never evaluates it for a document whose target
     // is a no-op (`5 | .a = error("x")` is `5`), so the documents run their own right side, and
-    // the ones with a target raise.
-    let outputs: Option<Vec<OwnedValue>> = {
+    // the ones with a target raise. What they raise is the list's error (#8096): yq evaluated the
+    // right side once over the list, so a document whose own run raises, as an `error` after a
+    // stage that matched nothing in that document does (`aborted`), raises what the list raised
+    // (`.r = (.b | error(.))` over `a: 1` / `b: 2` raises `2`).
+    let (outputs, list_error): (Option<Vec<OwnedValue>>, Option<Control>) = {
         // `assignUpdateOperator` evaluates its right side through `ReadOnlyClone` (#2470).
         let _read_only = yq_read_only_context::enter();
         let mut flat: Vec<Expr> = Vec::new();
         yq_flatten_pipe_stages(core::slice::from_ref(value), &mut flat);
-        collect_yq_context::<S, V>(&flat, &targets_created, optional, cur)
+        let over_list = collect_yq_context::<S, V>(&flat, &targets_created, optional, cur);
+        let list_error = over_list.as_ref().err().cloned();
+        let outputs = over_list
             .ok()
             .and_then(|items| {
                 items
@@ -25819,7 +25832,8 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
                     .collect::<Result<Vec<_>, _>>()
                     .ok()
             })
-            .map(|mut all| all.pop().into_iter().collect())
+            .map(|mut all| all.pop().into_iter().collect());
+        (outputs, list_error)
     };
     let mut written: Vec<YqContextItem<V>> = vec_with_capacity(context.len());
     for item in context {
@@ -25838,7 +25852,7 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
             optional,
             cur,
         )
-        .map_err(Flow::Escaped)?;
+        .map_err(|own| Flow::Escaped(list_error.clone().unwrap_or(own)))?;
         written.extend(
             results
                 .into_iter()

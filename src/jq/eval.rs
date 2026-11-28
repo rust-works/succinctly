@@ -5821,7 +5821,7 @@ fn stage_can_reemit_in(expr: &Expr, arrays: bool, vars: bool, nested: bool) -> b
         Expr::Object(entries) => entries.iter().all(|entry| {
             !matches!(entry.key, ObjectKey::Bare)
                 && match &entry.key {
-                    ObjectKey::Expr(key) => key_can_reemit(key, vars),
+                    ObjectKey::Expr(key) => key_can_reemit(key, arrays, vars),
                     _ => true,
                 }
                 && inner(&entry.value)
@@ -5859,26 +5859,30 @@ fn stage_can_reemit_in(expr: &Expr, arrays: bool, vars: bool, nested: bool) -> b
 
 /// Whether a computed object key may be one the rewrite builds the object around once it is
 /// rewritten ([`yq_empty_context_reemit`]'s `Object` arm): a literal, a variable an `as` of the
-/// rewrite binds, or a string yq builds once ([`reemit_key_built_once`]). The cheap test's half of
-/// that arm (#8075), so a key the rewrite always declines (`env(NAME)`, `{}`, `[1]`, `"a" + "b"`, a
+/// rewrite binds, a string yq builds once ([`reemit_key_built_once`]) or, where `arrays` says a
+/// collection counts, an interpolation (#8102). The cheap test's half of that arm (#8075), so a key the rewrite always declines (`env(NAME)`, `{}`, `[1]`, `"a" + "b"`, a
 /// `with_dtf`) declines the whole object here too, and a `map` over such an object keeps its route.
 ///
 /// Through a pipe, a comma, a binding or a fold it only follows the part the rewrite can end in (the
 /// last stage, any branch, the body, INIT), never asking the cheap test of the rest: a `true` for
 /// a key the rewrite then declines (`(1, 2)`, `1 | "k"`) costs one count, and one walk of the key
 /// keeps the test linear in it.
-fn key_can_reemit(key: &Expr, vars: bool) -> bool {
+fn key_can_reemit(key: &Expr, arrays: bool, vars: bool) -> bool {
     match super::eval_generic::strip_parens(key) {
         Expr::Literal(_) => true,
         Expr::Var(_) => vars,
         once if reemit_key_built_once(once) => true,
-        Expr::StringInterpolation(_) => true,
+        // #8102: only where a collection counts, as an interpolated stage does
+        // (`.users[] | {("\(.name)"): 1}` keeps the lazy routes).
+        Expr::StringInterpolation(_) => arrays,
         Expr::Pipe(stages) => stages
             .last()
-            .is_some_and(|stage| key_can_reemit(stage, vars)),
-        Expr::Comma(branches) => branches.iter().any(|branch| key_can_reemit(branch, vars)),
-        Expr::As { body, .. } => key_can_reemit(body, vars),
-        Expr::Reduce { init, .. } => key_can_reemit(init, vars),
+            .is_some_and(|stage| key_can_reemit(stage, arrays, vars)),
+        Expr::Comma(branches) => branches
+            .iter()
+            .any(|branch| key_can_reemit(branch, arrays, vars)),
+        Expr::As { body, .. } => key_can_reemit(body, arrays, vars),
+        Expr::Reduce { init, .. } => key_can_reemit(init, arrays, vars),
         _ => false,
     }
 }
@@ -129359,6 +129363,8 @@ mod tests {
             "{\"k\": \"a\\(.)\"}",
             "{(\"a\\(.)\"): 1}",
             "\"a\\(.)\" as $v | $v",
+            "{(\"a\\(.)\" | downcase): 1}",
+            "{((\"k\", \"a\\(.)\")): 1}",
         ];
         for src in corpus {
             let expr = crate::jq::parse_with_mode(src, ParserMode::Yq).unwrap();
@@ -129382,7 +129388,11 @@ mod tests {
             assert!(!yq_stage_can_reemit(&expr), "`{src}`");
         }
         // Through a pipe, a comma, a binding or a fold the key test over-accepts, the safe direction.
-        for src in ["{((1, 2)): 3}", "{(1 | \"k\"): 1}"] {
+        for src in [
+            "{((1, 2)): 3}",
+            "{(1 | \"k\"): 1}",
+            "{((\"k\", \"a\\(.)\")): 1}",
+        ] {
             let expr = crate::jq::parse_with_mode(src, ParserMode::Yq).unwrap();
             assert_eq!(yq_empty_context_reemit(&expr), None, "`{src}`");
             assert!(yq_stage_can_reemit(&expr), "`{src}`");
@@ -129410,8 +129420,20 @@ mod tests {
             crate::jq::parse_with_mode("{((.[] as $x ireduce (\"k\"; .))): 1}", ParserMode::Yq)
                 .unwrap();
         assert!(yq_empty_input_reemit(&fold_key).is_some());
-        // The two stages the no-array form leaves out: a collection and an interpolation (#8102).
-        for src in ["[.[]]", "\"a\\(.)\"", "{\"k\": \"a\\(.)\"}"] {
+        // An interpolation the rewrite builds no key around declines in both.
+        let downcased =
+            crate::jq::parse_with_mode("{(\"a\\(.)\" | downcase): 1}", ParserMode::Yq)
+                .unwrap();
+        assert_eq!(yq_empty_context_reemit(&downcased), None);
+        assert!(!yq_stage_can_reemit(&downcased));
+        // The two stages the no-array form leaves out: a collection and an interpolation (#8102),
+        // as a value or as a key.
+        for src in [
+            "[.[]]",
+            "\"a\\(.)\"",
+            "{\"k\": \"a\\(.)\"}",
+            "{(\"a\\(.)\"): 1}",
+        ] {
             let expr = crate::jq::parse_with_mode(src, ParserMode::Yq).unwrap();
             assert!(yq_stage_can_reemit(&expr), "`{src}`");
             assert!(!yq_stage_can_reemit_in(&expr, false), "`{src}`");
