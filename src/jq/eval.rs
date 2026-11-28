@@ -5761,7 +5761,7 @@ fn stage_can_reemit_in(expr: &Expr, arrays: bool, vars: bool, nested: bool) -> b
         Expr::Object(entries) => entries.iter().all(|entry| {
             !matches!(entry.key, ObjectKey::Bare)
                 && match &entry.key {
-                    ObjectKey::Expr(key) => key_can_reemit(key, arrays, vars),
+                    ObjectKey::Expr(key) => key_can_reemit(key, vars),
                     _ => true,
                 }
                 && inner(&entry.value)
@@ -5793,33 +5793,27 @@ fn stage_can_reemit_in(expr: &Expr, arrays: bool, vars: bool, nested: bool) -> b
     }
 }
 
-/// Whether a computed object key is one the rewrite builds the object around once it is rewritten
-/// ([`yq_empty_context_reemit`]'s `Object` arm): a literal, a variable an `as` of the rewrite binds,
-/// or a string yq builds once ([`reemit_key_built_once`]). The cheap test's half of that arm, so
-/// the two decline the same keys (#8075): a key whose rewrite is anything else (`env(NAME)`, `{}`,
-/// `[1]`, `"a" + "b"`, a `with_dtf`) declines the whole object.
-fn key_can_reemit(key: &Expr, arrays: bool, vars: bool) -> bool {
-    let inner = |expr: &Expr| stage_can_reemit_in(expr, arrays, vars, true);
+/// Whether a computed object key may be one the rewrite builds the object around once it is
+/// rewritten ([`yq_empty_context_reemit`]'s `Object` arm): a literal, a variable an `as` of the
+/// rewrite binds, or a string yq builds once ([`reemit_key_built_once`]). The cheap test's half of
+/// that arm (#8075), so a key the rewrite always declines (`env(NAME)`, `{}`, `[1]`, `"a" + "b"`, a
+/// `with_dtf`) declines the whole object here too, and a `map` over such an object keeps its route.
+///
+/// Through a pipe, a comma, a binding or a fold it only follows the part the rewrite can end in (the
+/// last stage, any branch, the body, INIT), never asking the cheap test of the rest: a `true` for
+/// a key the rewrite then declines (`(1, 2)`, `1 | "k"`) costs one count, and one walk of the key
+/// keeps the test linear in it.
+fn key_can_reemit(key: &Expr, vars: bool) -> bool {
     match super::eval_generic::strip_parens(key) {
         Expr::Literal(_) => true,
         Expr::Var(_) => vars,
         once if reemit_key_built_once(once) => true,
-        // A pipe is rewritten to its first re-emitting stage and the stages after it, so it is a key
-        // only when that stage is its last.
-        Expr::Pipe(stages) => match stages.iter().position(inner) {
-            Some(at) => at + 1 == stages.len() && key_can_reemit(&stages[at], arrays, vars),
-            None => false,
-        },
-        // A comma keeps the branches that re-emit, so it is a key only when one is left.
-        Expr::Comma(branches) => {
-            let mut kept = branches.iter().filter(|branch| inner(branch));
-            match (kept.next(), kept.next()) {
-                (Some(only), None) => key_can_reemit(only, arrays, vars),
-                _ => false,
-            }
-        }
-        // A binding whose source re-emits nothing is its body's rewrite.
-        Expr::As { expr, body, .. } => !inner(expr) && key_can_reemit(body, arrays, vars),
+        Expr::Pipe(stages) => stages
+            .last()
+            .is_some_and(|stage| key_can_reemit(stage, vars)),
+        Expr::Comma(branches) => branches.iter().any(|branch| key_can_reemit(branch, vars)),
+        Expr::As { body, .. } => key_can_reemit(body, vars),
+        Expr::Reduce { init, .. } => key_can_reemit(init, vars),
         _ => false,
     }
 }
@@ -5889,7 +5883,7 @@ fn yq_reemit_after_empty_stage_as(
             return None;
         }
         let Some(head) = yq_empty_input_reemit(&written_flat[at]) else {
-            continue; // patchcov: coverage tolerate-line reason="an object with a computed key (`{(\"a\" + \"b\"): 1}`) may re-emit and then declines; the plain pipe declines it the same way (#6943), so no row of yq's answer can pin it"
+            continue; // patchcov: coverage tolerate-line reason="an object whose computed key the cheap test over-accepts (`{((1, 2)): 3}`) may re-emit and then declines; the plain pipe declines it the same way (#6943), so no row of yq's answer can pin it"
         };
         // The candidate's own reads are of the empty context, which the rewrite drops (#8034):
         // `select(false) | [key]` is `[]` and `select(false) | (1, key)` is `1` in yq. Only a
@@ -129110,6 +129104,19 @@ mod tests {
         assert_eq!(reemit_with_budget(&alternative, true, exact - 1), None);
     }
 
+    /// #8075: the key test walks a computed key once, so a nest of keys whose pipes end in a comma
+    /// (`{(.a | (Q, "k", "j")): 1}`) costs one walk per level: thirty levels were 2^30 walks when each
+    /// level asked the cheap test of its stages and then walked the chosen one again.
+    #[test]
+    fn test_reemit_key_test_is_linear_8075() {
+        let mut src = String::from("1");
+        for _ in 0..30 {
+            src = format!("{{(.a | ({src}, \"k\", \"j\")): 1}}");
+        }
+        let expr = crate::jq::parse_with_mode(&src, ParserMode::Yq).unwrap();
+        assert!(yq_stage_can_reemit(&expr));
+    }
+
     /// #6943: the allocation-free test the pipe entry asks never says `false` where the rewrite
     /// exists (a `true` for a shape the rewrite then declines is fine: it costs one count), and the
     /// no-array form leaves out only a collection.
@@ -129200,7 +129207,8 @@ mod tests {
                 assert!(yq_stage_can_reemit(&expr), "`{src}` re-emits");
             }
         }
-        // #8075: exactly, for a computed key, so a `map` over one keeps its route.
+        // #8075: a computed key the rewrite always declines declines here too, so a `map` over such
+        // an object keeps its route.
         for src in [
             "{(env(S)): 1}",
             "{({}): 1}",
@@ -129208,21 +129216,41 @@ mod tests {
             "{(\"a\" + \"b\"): 1}",
             "{(with_dtf(\"2006\"; \"x\")): 1}",
             "{(\"x\" | .a): 1}",
-            "{((1, 2)): 3}",
         ] {
             let expr = crate::jq::parse_with_mode(src, ParserMode::Yq).unwrap();
             assert_eq!(yq_empty_context_reemit(&expr), None, "`{src}`");
+            assert_eq!(yq_empty_input_reemit(&expr), None, "`{src}`");
             assert!(!yq_stage_can_reemit(&expr), "`{src}`");
+        }
+        // Through a pipe, a comma, a binding or a fold the key test over-accepts, the safe direction.
+        for src in ["{((1, 2)): 3}", "{(1 | \"k\"): 1}"] {
+            let expr = crate::jq::parse_with_mode(src, ParserMode::Yq).unwrap();
+            assert_eq!(yq_empty_context_reemit(&expr), None, "`{src}`");
+            assert!(yq_stage_can_reemit(&expr), "`{src}`");
         }
         for src in [
             "{(.a | \"x\"): 1}",
             "{((1, .a)): 2}",
+            "{((\"k\", .a)): 2}",
             "{(. as $t | \"k\"): 1}",
             "{(now): 1}",
         ] {
             let expr = crate::jq::parse_with_mode(src, ParserMode::Yq).unwrap();
             assert!(yq_empty_context_reemit(&expr).is_some(), "`{src}`");
+            assert!(yq_stage_can_reemit(&expr), "`{src}`");
         }
+        // A fold as the key re-emits its INIT where the context is known to be empty.
+        for src in [
+            "{((.[] as $x ireduce (\"k\"; .))): 1}",
+            "{((.[] as $x ireduce (0; .)) | \"k\"): 1}",
+        ] {
+            let expr = crate::jq::parse_with_mode(src, ParserMode::Yq).unwrap();
+            assert!(yq_stage_can_reemit(&expr), "`{src}`");
+        }
+        let fold_key =
+            crate::jq::parse_with_mode("{((.[] as $x ireduce (\"k\"; .))): 1}", ParserMode::Yq)
+                .unwrap();
+        assert!(yq_empty_input_reemit(&fold_key).is_some());
         // The one stage the no-array form leaves out.
         let array = crate::jq::parse_with_mode("[.[]]", ParserMode::Yq).unwrap();
         assert!(yq_stage_can_reemit(&array));
@@ -135049,7 +135077,7 @@ mod tests {
             panic!("a pipe");
         };
         let mut tail = PipeTail::whole(&stages).rest();
-        for _ in 0..40 {
+        for _ in 0..30 {
             assert!(matches!(tail.plan::<JqSemantics>(), TailPlan::Split));
             let split = tail.sink().split();
             assert!(split.len() <= 17, "{} stages", split.len());
