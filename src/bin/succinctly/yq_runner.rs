@@ -7787,22 +7787,18 @@ fn resolve_metadata_write_targets_in<W: AsRef<[u64]> + Clone>(
     match expr {
         Expr::Array(body) => resolve_metadata_write_targets_in(cursor, body, defs)
             .map(|body| Expr::Array(Box::new(body))),
-        Expr::Pipe(stages) => {
-            if let [Expr::Identity, rest @ ..] = &stages[..] {
-                if !rest.is_empty() {
-                    return resolve_metadata_write_targets_in(
-                        cursor,
-                        &Expr::pipe(rest.to_vec()),
-                        defs,
-                    )
-                    .map(|rest| Expr::Pipe(vec![Expr::Identity, rest].into()));
-                }
+        Expr::Pipe(stages) => match &stages[..] {
+            [Expr::Identity, rest @ ..] if !rest.is_empty() => {
+                resolve_metadata_write_targets_in(cursor, &Expr::pipe(rest.to_vec()), defs)
+                    .map(|rest| Expr::Pipe(vec![Expr::Identity, rest].into()))
             }
-            let first = resolve_metadata_write_targets_in(cursor, stages.first()?, defs)?;
-            let mut stages: Vec<Expr> = stages.iter().cloned().collect();
-            stages[0] = first;
-            Some(Expr::Pipe(stages.into()))
-        }
+            _ => {
+                let first = resolve_metadata_write_targets_in(cursor, stages.first()?, defs)?;
+                let mut stages: Vec<Expr> = stages.iter().cloned().collect();
+                stages[0] = first;
+                Some(Expr::Pipe(stages.into()))
+            }
+        },
         write => retarget_write(write, &mut |target| {
             cursor_metadata_target(cursor, target, defs)
         }),
@@ -7987,7 +7983,7 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
         if let Expr::FuncDef { then, bound, .. } = &mut def {
             **then = query;
             *bound = succinctly::jq::FuncDefBound::default();
-        }
+        } // patchcov: coverage tolerate-line reason="unreachable: resolve_metadata_write_targets_in pushes only FuncDef nodes into defs"
         def
     });
     let mut scratch = ErrorSink::default();
