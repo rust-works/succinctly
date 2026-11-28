@@ -5,7 +5,7 @@ use alloc::boxed::Box;
 #[cfg(not(test))]
 use alloc::rc::{Rc, Weak};
 #[cfg(not(test))]
-use alloc::string::{String, ToString};
+use alloc::string::String;
 #[cfg(not(test))]
 use alloc::vec;
 #[cfg(not(test))]
