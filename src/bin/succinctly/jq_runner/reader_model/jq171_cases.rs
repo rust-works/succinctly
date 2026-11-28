@@ -3,6 +3,7 @@ const CASES: &[Case] = &[
     Case {
         name: "split_number",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"1")], &[Lit(b"2\n")]],
         jq171: "[[12,1,\"f1\"],[\"break\",1,\"f1\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -10,6 +11,7 @@ const CASES: &[Case] = &[
     Case {
         name: "split_string",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"\"ab")], &[Lit(b"cd\"\n")]],
         jq171: "[[\"abcd\",1,\"f1\"],[\"break\",1,\"f1\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -17,6 +19,7 @@ const CASES: &[Case] = &[
     Case {
         name: "split_array",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"[1,")], &[Lit(b"2]")]],
         jq171: "[[[1,2],0,\"f1\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -24,6 +27,7 @@ const CASES: &[Case] = &[
     Case {
         name: "split_literal",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"tr")], &[Lit(b"ue\n")]],
         jq171: "[[true,1,\"f1\"],[\"break\",1,\"f1\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -31,6 +35,7 @@ const CASES: &[Case] = &[
     Case {
         name: "split_key",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"{\"a")], &[Lit(b"b\":1}\n")]],
         jq171: "[[{\"ab\":1},1,\"f1\"],[\"break\",1,\"f1\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -38,6 +43,7 @@ const CASES: &[Case] = &[
     Case {
         name: "split_number_over_empty_file",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"12")], &[Lit(b"")], &[Lit(b"3\n")]],
         jq171: "[[123,1,\"f2\"],[\"break\",1,\"f2\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -45,6 +51,7 @@ const CASES: &[Case] = &[
     Case {
         name: "values_on_one_line_no_newline_two_files",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"1 2")], &[Lit(b" 3 4")]],
         jq171: "[[1,0,\"f0\"],[2,0,\"f1\"],[3,0,\"f1\"],[4,0,\"f1\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -52,6 +59,7 @@ const CASES: &[Case] = &[
     Case {
         name: "empty_file",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"")]],
         jq171: "[[\"break\",0,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -59,6 +67,7 @@ const CASES: &[Case] = &[
     Case {
         name: "two_empty_files",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"")], &[Lit(b"")]],
         jq171: "[[\"break\",0,\"f1\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -66,6 +75,7 @@ const CASES: &[Case] = &[
     Case {
         name: "only_newline",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"\n")]],
         jq171: "[[\"break\",1,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -73,6 +83,7 @@ const CASES: &[Case] = &[
     Case {
         name: "value_then_empty_file",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"1")], &[Lit(b"")]],
         jq171: "[[1,0,\"f1\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -80,6 +91,7 @@ const CASES: &[Case] = &[
     Case {
         name: "value_then_newline_file",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"1")], &[Lit(b"\n")]],
         jq171: "[[1,1,\"f1\"],[\"break\",1,\"f1\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -87,6 +99,7 @@ const CASES: &[Case] = &[
     Case {
         name: "no_trailing_newline",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"1\n2\n3")]],
         jq171: "[[1,1,\"f0\"],[2,2,\"f0\"],[3,2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -94,6 +107,7 @@ const CASES: &[Case] = &[
     Case {
         name: "trailing_newline",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"1\n2\n3\n")]],
         jq171: "[[1,1,\"f0\"],[2,2,\"f0\"],[3,3,\"f0\"],[\"break\",3,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -101,6 +115,7 @@ const CASES: &[Case] = &[
     Case {
         name: "trailing_space",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"1 2 3 ")]],
         jq171: "[[1,0,\"f0\"],[2,0,\"f0\"],[3,0,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -108,6 +123,7 @@ const CASES: &[Case] = &[
     Case {
         name: "blank_line_at_end",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"3\n\n")]],
         jq171: "[[3,1,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -115,6 +131,7 @@ const CASES: &[Case] = &[
     Case {
         name: "two_clean_files",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"1\n2\n")], &[Lit(b"3\n")]],
         jq171: "[[1,1,\"f0\"],[2,2,\"f0\"],[3,1,\"f1\"],[\"break\",1,\"f1\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -122,6 +139,7 @@ const CASES: &[Case] = &[
     Case {
         name: "crlf",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"1\r\n2\r\n")]],
         jq171: "[[1,1,\"f0\"],[2,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -129,6 +147,7 @@ const CASES: &[Case] = &[
     Case {
         name: "nested_object",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"{\"a\":[1,{\"b\":null}],\"c\":\"d\"}\n")]],
         jq171: "[[{\"a\":[1,{\"b\":null}],\"c\":\"d\"},1,\"f0\"],[\"break\",1,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -136,6 +155,7 @@ const CASES: &[Case] = &[
     Case {
         name: "adjacent_strings_and_arrays",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"\"a\"\"b\"1[2]{\"c\":3}\n")]],
         jq171: "[[\"a\",1,\"f0\"],[\"b\",1,\"f0\"],[1,1,\"f0\"],[[2],1,\"f0\"],[{\"c\":3},1,\"f0\"],[\"break\",1,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -143,6 +163,7 @@ const CASES: &[Case] = &[
     Case {
         name: "one_then_4093_spaces",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"1"), Run(0x20, 4093)]],
         jq171: "[[1,0,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -150,6 +171,7 @@ const CASES: &[Case] = &[
     Case {
         name: "one_then_4094_spaces",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"1"), Run(0x20, 4094)]],
         jq171: "[[1,0,\"f0\"],[\"break\",0,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -157,6 +179,7 @@ const CASES: &[Case] = &[
     Case {
         name: "4094_spaces_then_one",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Run(0x20, 4094), Lit(b"1")]],
         jq171: "[[1,0,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -164,6 +187,7 @@ const CASES: &[Case] = &[
     Case {
         name: "line_of_4095_with_its_newline",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"1"), Run(0x20, 4093), Lit(b"\n2\n")]],
         jq171: "[[1,1,\"f0\"],[2,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -171,6 +195,7 @@ const CASES: &[Case] = &[
     Case {
         name: "line_of_4095_then_newline",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"1"), Run(0x20, 4094), Lit(b"\n2\n")]],
         jq171: "[[1,0,\"f0\"],[2,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -178,6 +203,7 @@ const CASES: &[Case] = &[
     Case {
         name: "line_of_4096_then_newline",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"1"), Run(0x20, 4095), Lit(b"\n2\n")]],
         jq171: "[[1,0,\"f0\"],[2,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -185,6 +211,7 @@ const CASES: &[Case] = &[
     Case {
         name: "token_cut_by_the_read",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Run(0x20, 4094), Lit(b"12 3\n")]],
         jq171: "[[12,1,\"f0\"],[3,1,\"f0\"],[\"break\",1,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -192,6 +219,7 @@ const CASES: &[Case] = &[
     Case {
         name: "string_cut_by_the_read",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Run(0x20, 4093), Lit(b"\"abcd\"\n")]],
         jq171: "[[\"abcd\",1,\"f0\"],[\"break\",1,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -199,6 +227,7 @@ const CASES: &[Case] = &[
     Case {
         name: "value_after_two_reads",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Run(0x20, 8189), Lit(b"7\n")]],
         jq171: "[[7,1,\"f0\"],[\"break\",1,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -206,6 +235,7 @@ const CASES: &[Case] = &[
     Case {
         name: "full_read_ends_the_file",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Run(0x20, 4094), Lit(b"\n")], &[Lit(b"5")]],
         jq171: "[[5,0,\"f1\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -213,6 +243,7 @@ const CASES: &[Case] = &[
     Case {
         name: "whole_read_at_end_of_input",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"1"), Run(0x20, 4094)]],
         jq171: "[[1,0,\"f0\"],[\"break\",0,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -220,6 +251,7 @@ const CASES: &[Case] = &[
     Case {
         name: "token_fills_the_last_read",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Run(0x20, 4090), Lit(b"12345")]],
         jq171: "[[12345,0,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -227,6 +259,7 @@ const CASES: &[Case] = &[
     Case {
         name: "long_line_values_across_reads",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"1"), Run(0x20, 8001), Lit(b"2\n")]],
         jq171: "[[1,0,\"f0\"],[2,1,\"f0\"],[\"break\",1,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -234,6 +267,7 @@ const CASES: &[Case] = &[
     Case {
         name: "fault_then_resume_next_line",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"1 x 2\n3\n")]],
         jq171: "[[1,1,\"f0\"],[\"Invalid numeric literal at line 1, column 4\",1,\"f0\"],[3,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -241,6 +275,7 @@ const CASES: &[Case] = &[
     Case {
         name: "fault_in_full_read_resumes_at_4095",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"x"), Run(0x20, 4090), Lit(b"5 7\n")]],
         jq171: "[[\"Invalid numeric literal at line 1, column 2\",1,\"f0\"],[\"break\",1,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -248,6 +283,7 @@ const CASES: &[Case] = &[
     Case {
         name: "fault_in_full_read_then_line",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"x"), Run(0x20, 4094), Lit(b"8\n")]],
         jq171: "[[\"Invalid numeric literal at line 1, column 2\",0,\"f0\"],[8,1,\"f0\"],[\"break\",1,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -255,6 +291,7 @@ const CASES: &[Case] = &[
     Case {
         name: "fault_on_a_long_line_resumes_at_8190",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"1"), Run(0x20, 4999), Lit(b"}"), Run(0x20, 3500), Lit(b"2 3\n4\n")]],
         jq171: "[[1,0,\"f0\"],[\"Unmatched '}' at line 1, column 5001\",0,\"f0\"],[2,1,\"f0\"],[3,1,\"f0\"],[4,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -262,6 +299,7 @@ const CASES: &[Case] = &[
     Case {
         name: "fault_at_eof_on_a_long_line",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Run(0x20, 5000), Lit(b"tru")]],
         jq171: "[[\"Invalid literal at EOF at line 1, column 5003\",0,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -269,6 +307,7 @@ const CASES: &[Case] = &[
     Case {
         name: "fault_across_files",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"[1,")], &[Lit(b"x]\n2\n")]],
         jq171: "[[\"Invalid numeric literal at line 1, column 5\",1,\"f1\"],[2,2,\"f1\"],[\"break\",2,\"f1\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -276,6 +315,7 @@ const CASES: &[Case] = &[
     Case {
         name: "fault_at_eof_number",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"1 x")]],
         jq171: "[[1,0,\"f0\"],[\"Invalid numeric literal at EOF at line 1, column 3\",0,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -283,6 +323,7 @@ const CASES: &[Case] = &[
     Case {
         name: "close_brace_after_number",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"1}")]],
         jq171: "[[\"Unmatched '}' at line 1, column 2\",0,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -290,6 +331,7 @@ const CASES: &[Case] = &[
     Case {
         name: "close_brace_after_space",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"1 }")]],
         jq171: "[[1,0,\"f0\"],[\"Unmatched '}' at line 1, column 3\",0,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -297,6 +339,7 @@ const CASES: &[Case] = &[
     Case {
         name: "close_brace_then_long_line",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"1 } 2"), Run(0x20, 6000), Lit(b"3\n4\n")]],
         jq171: "[[1,0,\"f0\"],[\"Unmatched '}' at line 1, column 3\",0,\"f0\"],[3,1,\"f0\"],[4,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -304,6 +347,7 @@ const CASES: &[Case] = &[
     Case {
         name: "unfinished_string_at_eof",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"\"abc")]],
         jq171: "[[\"Unfinished string at EOF at line 1, column 4\",0,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -311,6 +355,7 @@ const CASES: &[Case] = &[
     Case {
         name: "unfinished_array_at_eof",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"[1,2")]],
         jq171: "[[\"Unfinished JSON term at EOF at line 1, column 4\",0,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -318,6 +363,7 @@ const CASES: &[Case] = &[
     Case {
         name: "unfinished_object_at_eof",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"{\"a\":")]],
         jq171: "[[\"Unfinished JSON term at EOF at line 1, column 5\",0,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -325,6 +371,7 @@ const CASES: &[Case] = &[
     Case {
         name: "bad_literals",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"tru\n1\nnul\n2\n")]],
         jq171: "[[\"Invalid literal at line 2, column 0\",1,\"f0\"],[1,2,\"f0\"],[\"Invalid literal at line 4, column 0\",3,\"f0\"],[2,4,\"f0\"],[\"break\",4,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -332,6 +379,7 @@ const CASES: &[Case] = &[
     Case {
         name: "invalid_escape",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"\"a\\x\"\n1\n")]],
         jq171: "[[\"Invalid escape at line 1, column 5\",1,\"f0\"],[1,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -339,6 +387,7 @@ const CASES: &[Case] = &[
     Case {
         name: "lone_high_surrogate",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"\"\\ud800\"\n2\n")]],
         jq171: "[[\"Invalid \\\\uXXXX\\\\uXXXX surrogate pair escape at line 1, column 8\",1,\"f0\"],[2,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -346,6 +395,7 @@ const CASES: &[Case] = &[
     Case {
         name: "control_in_string",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"\"a\tb\"\n3\n")]],
         jq171: "[[\"Invalid string: control characters from U+0000 through U+001F must be escaped at line 1, column 5\",1,\"f0\"],[3,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -353,6 +403,7 @@ const CASES: &[Case] = &[
     Case {
         name: "string_over_newline",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"\"a\n")], &[Lit(b"b\"\n4\n")]],
         jq171: "[[\"Invalid string: control characters from U+0000 through U+001F must be escaped at line 2, column 2\",1,\"f1\"],[4,2,\"f1\"],[\"break\",2,\"f1\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -360,6 +411,7 @@ const CASES: &[Case] = &[
     Case {
         name: "no_separator_in_array",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"[1 2]\n3\n")]],
         jq171: "[[\"Expected separator between values at line 1, column 5\",1,\"f0\"],[3,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -367,6 +419,7 @@ const CASES: &[Case] = &[
     Case {
         name: "key_without_colon",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"{\"a\" 1}\n4\n")]],
         jq171: "[[\"Expected separator between values at line 1, column 7\",1,\"f0\"],[4,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -374,6 +427,7 @@ const CASES: &[Case] = &[
     Case {
         name: "trailing_comma_array",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"[1,]\n5\n")]],
         jq171: "[[\"Expected another array element at line 1, column 4\",1,\"f0\"],[5,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -381,6 +435,7 @@ const CASES: &[Case] = &[
     Case {
         name: "trailing_comma_object",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"{\"a\":1,}\n6\n")]],
         jq171: "[[\"Expected another key-value pair at line 1, column 8\",1,\"f0\"],[6,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -388,6 +443,7 @@ const CASES: &[Case] = &[
     Case {
         name: "unmatched_bracket",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"]\n1\n")]],
         jq171: "[[\"Unmatched ']' at line 1, column 1\",1,\"f0\"],[1,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -395,6 +451,7 @@ const CASES: &[Case] = &[
     Case {
         name: "lone_comma",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b",\n1\n")]],
         jq171: "[[\"Expected value before ',' at line 1, column 1\",1,\"f0\"],[1,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -402,6 +459,7 @@ const CASES: &[Case] = &[
     Case {
         name: "lone_colon",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b":\n1\n")]],
         jq171: "[[\"Expected string key before ':' at line 1, column 1\",1,\"f0\"],[1,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -409,6 +467,7 @@ const CASES: &[Case] = &[
     Case {
         name: "number_key",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"{1:2}\n7\n")]],
         jq171: "[[\"Object keys must be strings at line 1, column 3\",1,\"f0\"],[7,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -416,6 +475,7 @@ const CASES: &[Case] = &[
     Case {
         name: "object_of_strings",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"{\"a\",\"b\"}\n8\n")]],
         jq171: "[[\"Objects must consist of key:value pairs at line 1, column 5\",1,\"f0\"],[8,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -423,6 +483,7 @@ const CASES: &[Case] = &[
     Case {
         name: "colon_in_array",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"[\"a\":1]\n9\n")]],
         jq171: "[[\"':' not as part of an object at line 1, column 5\",1,\"f0\"],[9,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -430,6 +491,7 @@ const CASES: &[Case] = &[
     Case {
         name: "adjacent_values",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"1\"a\"tru\n")]],
         jq171: "[[1,1,\"f0\"],[\"a\",1,\"f0\"],[\"Invalid literal at line 2, column 0\",1,\"f0\"],[\"break\",1,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -437,6 +499,7 @@ const CASES: &[Case] = &[
     Case {
         name: "single_quote",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"'a'\n1\n")]],
         jq171: "[[\"Invalid numeric literal at line 2, column 0\",1,\"f0\"],[1,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -444,6 +507,7 @@ const CASES: &[Case] = &[
     Case {
         name: "bom_whole",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"\xef\xbb\xbf1\n")]],
         jq171: "[[1,1,\"f0\"],[\"break\",1,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -451,6 +515,7 @@ const CASES: &[Case] = &[
     Case {
         name: "bom_then_fault",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"\xef\xbb\xbf}\n1\n")]],
         jq171: "[[\"Unmatched '}' at line 1, column 1\",1,\"f0\"],[1,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -458,6 +523,7 @@ const CASES: &[Case] = &[
     Case {
         name: "bom_across_files",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"\xef")], &[Lit(b"\xbb\xbf1\n")]],
         jq171: "[[1,1,\"f1\"],[\"break\",1,\"f1\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -465,6 +531,7 @@ const CASES: &[Case] = &[
     Case {
         name: "bom_across_three_files",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"\xef")], &[Lit(b"\xbb")], &[Lit(b"\xbf7\n8\n")]],
         jq171: "[[7,1,\"f2\"],[8,2,\"f2\"],[\"break\",2,\"f2\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -472,6 +539,7 @@ const CASES: &[Case] = &[
     Case {
         name: "bom_partial_two_at_end",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"\xef\xbb")]],
         jq171: "[[\"break\",0,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -479,6 +547,7 @@ const CASES: &[Case] = &[
     Case {
         name: "bom_partial_one_at_end",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"\xef")]],
         jq171: "[[\"break\",0,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -486,6 +555,7 @@ const CASES: &[Case] = &[
     Case {
         name: "bom_malformed_after_one",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"\xef1\n2\n")]],
         jq171: "[[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"]]",
         departs: None,
@@ -493,6 +563,7 @@ const CASES: &[Case] = &[
     Case {
         name: "bom_malformed_after_two",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"\xef\xbb1\n")]],
         jq171: "[[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"]]",
         departs: None,
@@ -500,6 +571,7 @@ const CASES: &[Case] = &[
     Case {
         name: "bom_malformed_across_files",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"\xef")], &[Lit(b"1\n")]],
         jq171: "[[\"Malformed BOM\",1,\"f1\"],[\"Malformed BOM\",1,\"f1\"],[\"Malformed BOM\",1,\"f1\"],[\"Malformed BOM\",1,\"f1\"],[\"Malformed BOM\",1,\"f1\"],[\"Malformed BOM\",1,\"f1\"],[\"Malformed BOM\",1,\"f1\"],[\"Malformed BOM\",1,\"f1\"],[\"Malformed BOM\",1,\"f1\"],[\"Malformed BOM\",1,\"f1\"],[\"Malformed BOM\",1,\"f1\"],[\"Malformed BOM\",1,\"f1\"]]",
         departs: None,
@@ -507,6 +579,7 @@ const CASES: &[Case] = &[
     Case {
         name: "bom_after_empty_file",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"")], &[Lit(b"\xef\xbb\xbf5\n")]],
         jq171: "[[5,1,\"f1\"],[\"break\",1,\"f1\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -514,6 +587,7 @@ const CASES: &[Case] = &[
     Case {
         name: "bom_in_second_file",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"1\n")], &[Lit(b"\xef\xbb\xbf2\n")]],
         jq171: "[[1,1,\"f0\"],[\"Invalid numeric literal at line 3, column 0\",1,\"f1\"],[\"break\",1,\"f1\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -521,6 +595,7 @@ const CASES: &[Case] = &[
     Case {
         name: "bom_only",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"\xef\xbb\xbf")]],
         jq171: "[[\"break\",0,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -528,6 +603,7 @@ const CASES: &[Case] = &[
     Case {
         name: "bom_twice",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"\xef\xbb\xbf\xef\xbb\xbf1\n")]],
         jq171: "[[\"Invalid numeric literal at line 2, column 0\",1,\"f0\"],[\"break\",1,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -535,6 +611,7 @@ const CASES: &[Case] = &[
     Case {
         name: "depth_256_objects",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":1"), Run(0x7d, 128), Lit(b"\n2\n")]],
         jq171: "[[{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":1}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}},1,\"f0\"],[2,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -542,6 +619,7 @@ const CASES: &[Case] = &[
     Case {
         name: "depth_256_arrays_and_objects",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Run(0x5b, 200), Lit(b"{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":1}}}}}}}}}}}}}}}}}}}}}}}}}}}}"), Run(0x5d, 200), Lit(b"\n2\n")]],
         jq171: "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":1}}}}}}}}}}}}}}}}}}}}}}}}}}}}]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]],1,\"f0\"],[2,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -549,6 +627,7 @@ const CASES: &[Case] = &[
     Case {
         name: "depth_257_arrays",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Run(0x5b, 257), Run(0x5d, 257), Lit(b"\n1\n")]],
         jq171: "[[\"Exceeds depth limit for parsing at line 1, column 257\",1,\"f0\"],[1,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -556,6 +635,7 @@ const CASES: &[Case] = &[
     Case {
         name: "depth_257_objects",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":1"), Run(0x7d, 129), Lit(b"\n2\n")]],
         jq171: "[[\"Exceeds depth limit for parsing at line 1, column 641\",1,\"f0\"],[2,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -563,6 +643,7 @@ const CASES: &[Case] = &[
     Case {
         name: "nul_in_string",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"\"a\x00b\"\n1\n")]],
         jq171: "[[\"Invalid string: control characters from U+0000 through U+001F must be escaped at line 1, column 5\",1,\"f0\"],[1,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -570,6 +651,7 @@ const CASES: &[Case] = &[
     Case {
         name: "nul_in_string_without_newline",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"\"a\x00b\" 3")]],
         jq171: "[[\"Unfinished string at EOF at line 1, column 2\",0,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: Some(("E2, #7966: a newline-less read is not cut at its first NUL (`strlen`, CVE-2026-33948)", "[[\"Invalid string: control characters from U+0000 through U+001F must be escaped at line 1, column 5\",0,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]")),
@@ -577,6 +659,7 @@ const CASES: &[Case] = &[
     Case {
         name: "nul_between_values",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"1 \x00 2\n3\n")]],
         jq171: "[[1,1,\"f0\"],[\"Invalid numeric literal at line 1, column 4\",1,\"f0\"],[3,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: Some(("E2, #7966: a NUL outside a string is `Invalid character` at its own column", "[[1,1,\"f0\"],[\"Invalid character at line 1, column 3\",1,\"f0\"],[3,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]")),
@@ -584,6 +667,7 @@ const CASES: &[Case] = &[
     Case {
         name: "nul_glued_to_number",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"12\x003\n4\n")]],
         jq171: "[[12,1,\"f0\"],[4,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: Some(("E2, #7966: a NUL outside a string is `Invalid character` at its own column", "[[\"Invalid character at line 1, column 3\",1,\"f0\"],[4,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]")),
@@ -591,6 +675,7 @@ const CASES: &[Case] = &[
     Case {
         name: "nul_at_the_start",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"\x00\n5\n")]],
         jq171: "[[\"Invalid numeric literal at line 2, column 0\",1,\"f0\"],[5,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: Some(("E2, #7966: a NUL outside a string is `Invalid character` at its own column", "[[\"Invalid character at line 1, column 1\",1,\"f0\"],[5,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]")),
@@ -598,6 +683,7 @@ const CASES: &[Case] = &[
     Case {
         name: "nul_in_array",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"[1\x00x,2]\n7\n")]],
         jq171: "[[[1,2],1,\"f0\"],[7,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: Some(("E2, #7966: a NUL outside a string is `Invalid character` at its own column", "[[\"Invalid character at line 1, column 3\",1,\"f0\"],[7,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]")),
@@ -605,6 +691,7 @@ const CASES: &[Case] = &[
     Case {
         name: "nul_after_true",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"true\x00\n1\n")]],
         jq171: "[[\"Invalid literal at line 2, column 0\",1,\"f0\"],[1,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: Some(("E2, #7966: a NUL outside a string is `Invalid character` at its own column", "[[\"Invalid character at line 1, column 5\",1,\"f0\"],[1,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]")),
@@ -612,6 +699,7 @@ const CASES: &[Case] = &[
     Case {
         name: "nul_in_a_newline_less_read",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"1 \x002")]],
         jq171: "[[1,0,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: Some(("E2, #7966: a NUL outside a string is `Invalid character` at its own column", "[[1,0,\"f0\"],[\"Invalid character at line 1, column 3\",0,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]")),
@@ -619,6 +707,7 @@ const CASES: &[Case] = &[
     Case {
         name: "nul_after_a_long_line",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"1"), Run(0x20, 5000), Lit(b"\x00 2\n3\n")]],
         jq171: "[[1,0,\"f0\"],[\"Invalid numeric literal at line 1, column 5003\",1,\"f0\"],[3,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: Some(("E2, #7966: a NUL outside a string is `Invalid character` at its own column", "[[1,0,\"f0\"],[\"Invalid character at line 1, column 5002\",1,\"f0\"],[3,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]")),
@@ -626,6 +715,7 @@ const CASES: &[Case] = &[
     Case {
         name: "bare_n_after_a_u",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"\"au\" n\n1\n")]],
         jq171: "[[\"au\",1,\"f0\"],[\"Invalid literal at line 2, column 0\",1,\"f0\"],[1,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: Some(("#7525: a bare `n` is `Invalid numeric literal` whatever an earlier token left", "[[\"au\",1,\"f0\"],[\"Invalid numeric literal at line 2, column 0\",1,\"f0\"],[1,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]")),
@@ -633,6 +723,7 @@ const CASES: &[Case] = &[
     Case {
         name: "bare_n_after_null",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"null n\n1\n")]],
         jq171: "[[null,1,\"f0\"],[\"Invalid literal at line 2, column 0\",1,\"f0\"],[1,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: Some(("#7525: a bare `n` is `Invalid numeric literal` whatever an earlier token left", "[[null,1,\"f0\"],[\"Invalid numeric literal at line 2, column 0\",1,\"f0\"],[1,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]")),
@@ -640,6 +731,7 @@ const CASES: &[Case] = &[
     Case {
         name: "bare_n_after_a_number",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"\"au\" 1 n\n2\n")]],
         jq171: "[[\"au\",1,\"f0\"],[1,1,\"f0\"],[\"Invalid numeric literal at line 2, column 0\",1,\"f0\"],[2,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -647,6 +739,7 @@ const CASES: &[Case] = &[
     Case {
         name: "nan_payload",
         seq: false,
+        stream: Stream::Off,
         files: &[&[Lit(b"NaN5\n1\n")]],
         jq171: "[[null,1,\"f0\"],[1,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: Some(("#7522: a NaN with a payload is refused, as in jq 1.8", "[[\"Invalid numeric literal at line 2, column 0\",1,\"f0\"],[1,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]")),
@@ -654,6 +747,7 @@ const CASES: &[Case] = &[
     Case {
         name: "seq_records",
         seq: true,
+        stream: Stream::Off,
         files: &[&[Lit(b"\x1e1\n\x1e[2]\n")]],
         jq171: "[[1,1,\"f0\"],[[2],2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -661,6 +755,7 @@ const CASES: &[Case] = &[
     Case {
         name: "seq_garbage_before_the_first_rs",
         seq: true,
+        stream: Stream::Off,
         files: &[&[Lit(b"x y\x1e3\n")]],
         jq171: "[[3,1,\"f0\"],[\"break\",1,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -668,6 +763,7 @@ const CASES: &[Case] = &[
     Case {
         name: "seq_fault_resyncs_and_reads_on",
         seq: true,
+        stream: Stream::Off,
         files: &[&[Lit(b"\x1e} 5\n\x1e6\n")]],
         jq171: "[[\"Unmatched '}' at line 1, column 2 (need RS to resync)\",1,\"f0\"],[5,1,\"f0\"],[6,2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -675,6 +771,7 @@ const CASES: &[Case] = &[
     Case {
         name: "seq_truncated_number",
         seq: true,
+        stream: Stream::Off,
         files: &[&[Lit(b"\x1e12\x1e3\n")]],
         jq171: "[[\"Potentially truncated top-level numeric value at line 1, column 4\",1,\"f0\"],[3,1,\"f0\"],[\"break\",1,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -682,6 +779,7 @@ const CASES: &[Case] = &[
     Case {
         name: "seq_truncated_value",
         seq: true,
+        stream: Stream::Off,
         files: &[&[Lit(b"\x1e[1\x1e2\n")]],
         jq171: "[[\"Truncated value at line 1, column 4\",1,\"f0\"],[2,1,\"f0\"],[\"break\",1,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -689,6 +787,7 @@ const CASES: &[Case] = &[
     Case {
         name: "seq_number_at_eof",
         seq: true,
+        stream: Stream::Off,
         files: &[&[Lit(b"\x1e12")]],
         jq171: "[[\"Potentially truncated top-level numeric value at EOF at line 1, column 3\",0,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -696,6 +795,7 @@ const CASES: &[Case] = &[
     Case {
         name: "seq_abandoned_text_at_eof",
         seq: true,
+        stream: Stream::Off,
         files: &[&[Lit(b"ab")]],
         jq171: "[[\"Unfinished abandoned text at EOF at line 1, column 2\",0,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: None,
@@ -703,8 +803,273 @@ const CASES: &[Case] = &[
     Case {
         name: "seq_empty_record_in_the_last_buffer",
         seq: true,
+        stream: Stream::Off,
         files: &[&[Lit(b"\x1e1\n\x1etrue")]],
         jq171: "[[1,1,\"f0\"],[\"break\",1,\"f0\"],[true,1,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
         departs: Some(("#7718: `--seq` reads every record, as jq 1.8.2 does", "[[1,1,\"f0\"],[true,1,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]")),
+    },
+    Case {
+        name: "stream_values",
+        seq: false,
+        stream: Stream::Events,
+        files: &[&[Lit(b"[1,[2,3]] {\"a\":1}\n\"s\" true\n")]],
+        jq171: "[[[[0],1],1,\"f0\"],[[[1,0],2],1,\"f0\"],[[[1,1],3],1,\"f0\"],[[[1,1]],1,\"f0\"],[[[1]],1,\"f0\"],[[[\"a\"],1],1,\"f0\"],[[[\"a\"]],1,\"f0\"],[[[],\"s\"],2,\"f0\"],[[[],true],2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
+        departs: None,
+    },
+    Case {
+        name: "stream_empty_containers",
+        seq: false,
+        stream: Stream::Events,
+        files: &[&[Lit(b"[]\n{}\n[[]]\n{\"a\":{}}\n[{},[]]\n")]],
+        jq171: "[[[[],[]],1,\"f0\"],[[[],{}],2,\"f0\"],[[[0],[]],3,\"f0\"],[[[0]],3,\"f0\"],[[[\"a\"],{}],4,\"f0\"],[[[\"a\"]],4,\"f0\"],[[[0],{}],5,\"f0\"],[[[1],[]],5,\"f0\"],[[[1]],5,\"f0\"],[\"break\",5,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
+        departs: None,
+    },
+    Case {
+        name: "stream_nested",
+        seq: false,
+        stream: Stream::Events,
+        files: &[&[Lit(b"{\"a\":[1,{\"b\":null}],\"c\":\"d\"}\n")]],
+        jq171: "[[[[\"a\",0],1],1,\"f0\"],[[[\"a\",1,\"b\"],null],1,\"f0\"],[[[\"a\",1,\"b\"]],1,\"f0\"],[[[\"a\",1]],1,\"f0\"],[[[\"c\"],\"d\"],1,\"f0\"],[[[\"c\"]],1,\"f0\"],[\"break\",1,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
+        departs: None,
+    },
+    Case {
+        name: "stream_keys_with_escapes",
+        seq: false,
+        stream: Stream::Events,
+        files: &[&[Lit(b"{\"a\\\"b\":1,\"\\u0041\\/\":[2]}\n")]],
+        jq171: "[[[[\"a\\\"b\"],1],1,\"f0\"],[[[\"A/\",0],2],1,\"f0\"],[[[\"A/\",0]],1,\"f0\"],[[[\"A/\"]],1,\"f0\"],[\"break\",1,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
+        departs: None,
+    },
+    Case {
+        name: "stream_close_at_end_of_file",
+        seq: false,
+        stream: Stream::Events,
+        files: &[&[Lit(b"[1]")], &[Lit(b"2\n")]],
+        jq171: "[[[[0],1],0,\"f0\"],[[[0]],1,\"f1\"],[[[],2],1,\"f1\"],[\"break\",1,\"f1\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
+        departs: None,
+    },
+    Case {
+        name: "stream_close_at_end_of_input",
+        seq: false,
+        stream: Stream::Events,
+        files: &[&[Lit(b"{\"a\":1}")]],
+        jq171: "[[[[\"a\"],1],0,\"f0\"],[[[\"a\"]],0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
+        departs: None,
+    },
+    Case {
+        name: "stream_close_at_a_read_edge",
+        seq: false,
+        stream: Stream::Events,
+        files: &[&[Run(0x20, 4092), Lit(b"[1]   \n2\n")]],
+        jq171: "[[[[0],1],0,\"f0\"],[[[0]],1,\"f0\"],[[[],2],2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
+        departs: None,
+    },
+    Case {
+        name: "stream_close_in_a_full_read",
+        seq: false,
+        stream: Stream::Events,
+        files: &[&[Run(0x20, 4091), Lit(b"[1,2]\n")]],
+        jq171: "[[[[0],1],0,\"f0\"],[[[1],2],1,\"f0\"],[[[1]],1,\"f0\"],[\"break\",1,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
+        departs: None,
+    },
+    Case {
+        name: "stream_empty_array_at_a_read_edge",
+        seq: false,
+        stream: Stream::Events,
+        files: &[&[Run(0x20, 4093), Lit(b"[]\n3\n")]],
+        jq171: "[[[[],[]],0,\"f0\"],[[[],3],2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
+        departs: None,
+    },
+    Case {
+        name: "stream_container_over_reads",
+        seq: false,
+        stream: Stream::Events,
+        files: &[&[Lit(b"["), Run(0x20, 5000), Lit(b"1,{\"k\":"), Run(0x20, 4000), Lit(b"2}]\n")]],
+        jq171: "[[[[0],1],0,\"f0\"],[[[1,\"k\"],2],1,\"f0\"],[[[1,\"k\"]],1,\"f0\"],[[[1]],1,\"f0\"],[\"break\",1,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
+        departs: None,
+    },
+    Case {
+        name: "stream_split_container",
+        seq: false,
+        stream: Stream::Events,
+        files: &[&[Lit(b"[1")], &[Lit(b"2,")], &[Lit(b"{\"a")], &[Lit(b"b\":3}]\n")]],
+        jq171: "[[[[0],12],0,\"f1\"],[[[1,\"ab\"],3],1,\"f3\"],[[[1,\"ab\"]],1,\"f3\"],[[[1]],1,\"f3\"],[\"break\",1,\"f3\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
+        departs: None,
+    },
+    Case {
+        name: "stream_deep_past_the_depth_limit",
+        seq: false,
+        stream: Stream::Events,
+        files: &[&[Run(0x5b, 300), Run(0x5d, 300), Lit(b"\n1\n")]],
+        jq171: "[[[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[]],1,\"f0\"],[[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]],1,\"f0\"],[[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]],1,\"f0\"],[[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]],1,\"f0\"],[[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]],1,\"f0\"],[[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]],1,\"f0\"],[[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]],1,\"f0\"],[[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]],1,\"f0\"],[[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]],1,\"f0\"],[[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]],1,\"f0\"],[[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]],1,\"f0\"],[[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]],1,\"f0\"],[[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]],1,\"f0\"],[[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]],1,\"f0\"],[[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]],1,\"f0\"],[[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]],1,\"f0\"],[[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]],1,\"f0\"],[[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]],1,\"f0\"],[[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]],1,\"f0\"],[[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]],1,\"f0\"],[[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]],1,\"f0\"],[[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]],1,\"f0\"],[[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]],1,\"f0\"],[[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]],1,\"f0\"]]",
+        departs: None,
+    },
+    Case {
+        name: "stream_fault_then_resume",
+        seq: false,
+        stream: Stream::Events,
+        files: &[&[Lit(b"[1,{\"a\":2,\"b\":}\n3\n")]],
+        jq171: "[[[[0],1],1,\"f0\"],[[[1,\"a\"],2],1,\"f0\"],[\"Missing value in key:value pair at line 1, column 15\",1,\"f0\"],[[[],3],2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
+        departs: None,
+    },
+    Case {
+        name: "stream_fault_kinds",
+        seq: false,
+        stream: Stream::Events,
+        files: &[&[Lit(b"[1 2]\n{,}\n[,]\n{1:2}\n{[\n{\"a\":1,[\n[1}\n{]\n")]],
+        jq171: "[[\"Expected separator between values at line 1, column 5\",1,\"f0\"],[\"Expected value before ',' at line 1, column 7\",2,\"f0\"],[\"Expected value before ',' at line 1, column 9\",3,\"f0\"],[\"Object keys must be strings at line 1, column 12\",4,\"f0\"],[\"Expected string key after '{', not '[' at line 1, column 14\",5,\"f0\"],[[[\"a\"],1],6,\"f0\"],[\"Expected string key after ',' in object, not '[' at line 1, column 22\",6,\"f0\"],[\"Unmatched '}' in the middle of an array at line 1, column 25\",7,\"f0\"],[\"Unmatched ']' in the middle of an object at line 1, column 27\",8,\"f0\"],[\"break\",8,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
+        departs: None,
+    },
+    Case {
+        name: "stream_fault_kinds_2",
+        seq: false,
+        stream: Stream::Events,
+        files: &[&[Lit(b"{\"a\" 1}\n]\n}\n[1,]\n{\"a\":1,}\n{\"a\":\"b\":1}\n")]],
+        jq171: "[[\"Expected separator between values at line 1, column 7\",1,\"f0\"],[\"Unmatched ']' at the top-level at line 1, column 8\",2,\"f0\"],[\"Unmatched '}' at the top-level at line 1, column 9\",3,\"f0\"],[[[0],1],4,\"f0\"],[\"Expected another array element at line 1, column 13\",4,\"f0\"],[[[\"a\"],1],5,\"f0\"],[\"Expected another key:value pair at line 1, column 21\",5,\"f0\"],[[[\"b\"],1],6,\"f0\"],[[[\"b\"]],6,\"f0\"],[\"break\",6,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
+        departs: None,
+    },
+    Case {
+        name: "stream_separator_faults",
+        seq: false,
+        stream: Stream::Events,
+        files: &[&[Lit(b"[[1][2]]\n[1]2\n[1 {}]\n")]],
+        jq171: "[[[[0,0],1],1,\"f0\"],[[[0,0]],1,\"f0\"],[[[0,0],2],1,\"f0\"],[[[0,0]],1,\"f0\"],[[[0]],1,\"f0\"],[[[0],1],2,\"f0\"],[[[0]],2,\"f0\"],[[[],2],2,\"f0\"],[\"Expected a separator between values at line 3, column 4\",3,\"f0\"],[\"break\",3,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
+        departs: None,
+    },
+    Case {
+        name: "stream_value_lost_to_the_fault",
+        seq: false,
+        stream: Stream::Events,
+        files: &[&[Lit(b"[1}\n1}\n[2]\n")]],
+        jq171: "[[\"Unmatched '}' in the middle of an array at line 1, column 3\",1,\"f0\"],[\"Unmatched '}' at the top-level at line 1, column 5\",2,\"f0\"],[[[0],2],3,\"f0\"],[[[0]],3,\"f0\"],[\"break\",3,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
+        departs: None,
+    },
+    Case {
+        name: "stream_eof_unfinished_term",
+        seq: false,
+        stream: Stream::Events,
+        files: &[&[Lit(b"[1,2")]],
+        jq171: "[[[[0],1],0,\"f0\"],[\"Unfinished JSON term at EOF at line 1, column 4\",0,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
+        departs: None,
+    },
+    Case {
+        name: "stream_eof_unfinished_key",
+        seq: false,
+        stream: Stream::Events,
+        files: &[&[Lit(b"{\"a\":")]],
+        jq171: "[[\"Unfinished JSON term at EOF at line 1, column 5\",0,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
+        departs: None,
+    },
+    Case {
+        name: "stream_eof_unfinished_string",
+        seq: false,
+        stream: Stream::Events,
+        files: &[&[Lit(b"[\"abc")]],
+        jq171: "[[\"Unfinished string at EOF at line 1, column 5\",0,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
+        departs: None,
+    },
+    Case {
+        name: "stream_eof_literal",
+        seq: false,
+        stream: Stream::Events,
+        files: &[&[Lit(b"[1] tru")]],
+        jq171: "[[[[0],1],0,\"f0\"],[[[0]],0,\"f0\"],[\"Invalid literal at EOF at line 1, column 7\",0,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
+        departs: None,
+    },
+    Case {
+        name: "stream_bom_whole",
+        seq: false,
+        stream: Stream::Events,
+        files: &[&[Lit(b"\xef\xbb\xbf[1]\n")]],
+        jq171: "[[[[0],1],1,\"f0\"],[[[0]],1,\"f0\"],[\"break\",1,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
+        departs: None,
+    },
+    Case {
+        name: "stream_bom_malformed",
+        seq: false,
+        stream: Stream::Events,
+        files: &[&[Lit(b"\xef1\n[2]\n")]],
+        jq171: "[[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"]]",
+        departs: None,
+    },
+    Case {
+        name: "stream_long_line_fault",
+        seq: false,
+        stream: Stream::Events,
+        files: &[&[Lit(b"[1,"), Run(0x20, 5000), Lit(b"}"), Run(0x20, 3500), Lit(b"2 3\n4\n")]],
+        jq171: "[[[[0],1],0,\"f0\"],[\"Expected another key:value pair at line 1, column 5004\",0,\"f0\"],[[[],2],1,\"f0\"],[[[],3],1,\"f0\"],[[[],4],2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
+        departs: None,
+    },
+    Case {
+        name: "stream_nul_in_array",
+        seq: false,
+        stream: Stream::Events,
+        files: &[&[Lit(b"[1,\x002]\n[3]\n")]],
+        jq171: "[[[[0],1],1,\"f0\"],[\"Invalid numeric literal at line 1, column 6\",1,\"f0\"],[[[0],3],2,\"f0\"],[[[0]],2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
+        departs: Some(("E2, #7966: a NUL outside a string is `Invalid character` at its own column", "[[[[0],1],1,\"f0\"],[\"Invalid character at line 1, column 4\",1,\"f0\"],[[[0],3],2,\"f0\"],[[[0]],2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]")),
+    },
+    Case {
+        name: "stream_nul_in_string",
+        seq: false,
+        stream: Stream::Events,
+        files: &[&[Lit(b"[\"a\x00b\"]\n[1]\n")]],
+        jq171: "[[\"Invalid string: control characters from U+0000 through U+001F must be escaped at line 1, column 6\",1,\"f0\"],[[[0],1],2,\"f0\"],[[[0]],2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
+        departs: None,
+    },
+    Case {
+        name: "stream_errors_paths",
+        seq: false,
+        stream: Stream::Errors,
+        files: &[&[Lit(b"[1,{\"a\":2,\"b\":}\n[3,[4 5]]\n{\"x\",}\n6\n")]],
+        jq171: "[[[[0],1],1,\"f0\"],[[[1,\"a\"],2],1,\"f0\"],[[\"Missing value in key:value pair at line 1, column 15\",[1,\"b\"]],1,\"f0\"],[[[0],3],2,\"f0\"],[[\"Expected separator between values at line 1, column 23\",[1,0]],2,\"f0\"],[[\"Objects must consist of key:value pairs at line 1, column 28\",[null]],3,\"f0\"],[[[],6],4,\"f0\"],[\"break\",4,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
+        departs: None,
+    },
+    Case {
+        name: "stream_errors_at_eof",
+        seq: false,
+        stream: Stream::Errors,
+        files: &[&[Lit(b"{\"a\":[1,")]],
+        jq171: "[[[[\"a\",0],1],0,\"f0\"],[[\"Unfinished JSON term at EOF at line 1, column 8\",[\"a\",1]],0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
+        departs: None,
+    },
+    Case {
+        name: "stream_errors_bom_malformed",
+        seq: false,
+        stream: Stream::Errors,
+        files: &[&[Lit(b"\xef\xbb1\n")]],
+        jq171: "[[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"],[\"Malformed BOM\",1,\"f0\"]]",
+        departs: None,
+    },
+    Case {
+        name: "stream_errors_fault_across_files",
+        seq: false,
+        stream: Stream::Errors,
+        files: &[&[Lit(b"[1,")], &[Lit(b"x]\n[2]\n")]],
+        jq171: "[[[[0],1],0,\"f0\"],[[\"Invalid numeric literal at line 1, column 5\",[1]],1,\"f1\"],[[[0],2],2,\"f1\"],[[[0]],2,\"f1\"],[\"break\",2,\"f1\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
+        departs: None,
+    },
+    Case {
+        name: "seq_stream_records",
+        seq: true,
+        stream: Stream::Events,
+        files: &[&[Lit(b"\x1e[1,2]\n\x1e{\"a\":[3]}\n")]],
+        jq171: "[[[[0],1],1,\"f0\"],[[[1],2],1,\"f0\"],[[[1]],1,\"f0\"],[[[\"a\",0],3],2,\"f0\"],[[[\"a\",0]],2,\"f0\"],[[[\"a\"]],2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
+        departs: None,
+    },
+    Case {
+        name: "seq_stream_truncated",
+        seq: true,
+        stream: Stream::Events,
+        files: &[&[Lit(b"\x1e[1\x1e\"a\"\n\x1e2\x1e3\n")]],
+        jq171: "[[\"Truncated value at line 1, column 4\",1,\"f0\"],[[[],\"a\"],1,\"f0\"],[[[],2],2,\"f0\"],[[[],3],2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
+        departs: None,
+    },
+    Case {
+        name: "seq_stream_fault_resyncs",
+        seq: true,
+        stream: Stream::Errors,
+        files: &[&[Lit(b"\x1e[1}\n\x1e[2]\n")]],
+        jq171: "[[[\"Unmatched '}' in the middle of an array at line 1, column 4 (need RS to resync)\",[0]],1,\"f0\"],[[[0],2],2,\"f0\"],[[[0]],2,\"f0\"],[\"break\",2,\"f0\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]",
+        departs: None,
     },
 ];

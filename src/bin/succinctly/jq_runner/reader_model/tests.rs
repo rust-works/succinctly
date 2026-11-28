@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::cli::jq_reader_profile::JQ_READER;
+use succinctly::jq::jv_parse::{Event, Leaf, Step};
 
 const NON_SEQ: ReadMode = ReadMode { seq: false };
 
@@ -19,6 +20,8 @@ struct Case {
     name: &'static str,
     /// The row was read under `--seq`.
     seq: bool,
+    /// The row was read by jq's streaming parser (#7987, step 9).
+    stream: Stream,
     files: &'static [&'static [Piece]],
     /// `/usr/bin/jq -nc '[limit(12; repeat(try [input, input_line_number, input_filename] catch
     /// [., input_line_number, input_filename]))]' f0 f1 ...`.
@@ -26,6 +29,17 @@ struct Case {
     /// A recorded rule the model follows where jq 1.7.1 does not, and the answer under it, which
     /// is `succinctly jq`'s (the rule is implemented on every route).
     departs: Option<(&'static str, &'static str)>,
+}
+
+/// Which parser a row was read with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stream {
+    /// The plain parser.
+    Off,
+    /// `--stream`: each fault is raised.
+    Events,
+    /// `--stream-errors`: each fault is the value `[message, path]`.
+    Errors,
 }
 
 include!("jq171_cases.rs");
@@ -101,15 +115,95 @@ fn render(files: &[&[u8]], mode: ReadMode) -> String {
     format!("[{}]", rendered.join(","))
 }
 
+/// The value jq's streaming parser builds for an event (`[path, leaf]` or `[path]`), or under
+/// `--stream-errors` for a fault (`[message, path]`), from the parser that returned it: its leaf
+/// and keys decoded by the crate's own value reader, as `jq_stream_errors` decodes them.
+pub(super) fn event_value(
+    stream: &[u8],
+    item: Item<Event>,
+    parser: &JvParser<'_, Events>,
+) -> Option<succinctly::jq::OwnedValue> {
+    use crate::cli::jq_stream_errors::materialize;
+    use succinctly::jq::OwnedValue;
+    let path: Vec<OwnedValue> = parser
+        .event_path()
+        .map(|step| match step {
+            Step::Index(index) => materialize(index.to_string().as_bytes()),
+            Step::Key(raw) => materialize(&[&b"\""[..], raw, b"\""].concat()),
+            Step::Null => OwnedValue::Null,
+        })
+        .collect();
+    let path = OwnedValue::Array(path.into_iter().collect());
+    let mut parts = Vec::new();
+    match item {
+        Item::Value(event) => {
+            parts.push(path);
+            match event.leaf {
+                Some(Leaf::Scalar(span)) => {
+                    assert_eq!(parser.leaf_text(), &stream[span.start..span.end]);
+                    parts.push(materialize(&stream[span.start..span.end]));
+                }
+                Some(Leaf::String(span)) => {
+                    assert_eq!(parser.leaf_text(), &stream[span.start + 1..span.end - 1]);
+                    parts.push(materialize(&stream[span.start..span.end]));
+                }
+                Some(Leaf::EmptyArray) => parts.push(materialize(b"[]")),
+                Some(Leaf::EmptyObject) => parts.push(materialize(b"{}")),
+                None => {}
+            }
+        }
+        Item::Fault(fault) => {
+            parts.push(OwnedValue::String(fault.message().into()));
+            parts.push(path);
+        }
+        Item::End => return None,
+    }
+    Some(OwnedValue::Array(parts.into_iter().collect()))
+}
+
+/// The first `calls` answers of `input` over `files` as the streaming model reads them, rendered
+/// as the row's program prints them: an event (and under `--stream-errors` a fault) is a value; a
+/// fault under `--stream`, and `Malformed BOM` under both, is raised.
+fn render_stream(files: &[&[u8]], mode: ReadMode, errors: bool, calls: usize) -> String {
+    let stream: Vec<u8> = files.concat();
+    let mut state = ReaderState::start(mode);
+    let mut rendered = Vec::new();
+    while rendered.len() < calls {
+        state.step_events(files, &JQ_READER, mode, &mut |read, parser| {
+            let first = match read.item {
+                Item::Fault(fault) if !errors || fault.place == FaultPlace::Bom => {
+                    json_string(&fault.message())
+                }
+                Item::End => json_string("break"),
+                item => event_value(&stream, item, parser)
+                    .expect("an event or a fault")
+                    .to_json(),
+            };
+            let name = read
+                .at
+                .file
+                .map_or_else(|| String::from("null"), |file| format!("\"f{file}\""));
+            rendered.push(format!("[{first},{},{name}]", read.at.line));
+        });
+    }
+    rendered.truncate(calls);
+    format!("[{}]", rendered.join(","))
+}
+
 /// ADR-0033 step 3: the model, unused, answers every row of the differential table as jq 1.7.1
-/// does, except where a recorded rule departs from it, where it answers by the rule.
+/// does, except where a recorded rule departs from it, where it answers by the rule. Step 9: so
+/// does its streaming parser, on the rows read with `--stream` and `--stream-errors`.
 #[test]
 fn the_model_reads_every_row_as_jq_1_7_1_7987() {
     let mut failed = Vec::new();
     for case in CASES {
         let files = build(case.files);
         let files: Vec<&[u8]> = files.iter().map(Vec::as_slice).collect();
-        let got = render(&files, ReadMode { seq: case.seq });
+        let mode = ReadMode { seq: case.seq };
+        let got = match case.stream {
+            Stream::Off => render(&files, mode),
+            stream => render_stream(&files, mode, stream == Stream::Errors, 24),
+        };
         let want = case.departs.map_or(case.jq171, |(_, expected)| expected);
         if got != want {
             failed.push(format!("{}:\n  model: {got}\n  want:  {want}", case.name));
@@ -130,6 +224,14 @@ fn the_model_reads_every_row_as_jq_1_7_1_7987() {
 #[test]
 fn the_differential_table_covers_the_reader_edges_7987() {
     assert!(CASES.len() >= 90, "{} rows", CASES.len());
+    assert!(
+        CASES
+            .iter()
+            .filter(|case| case.stream != Stream::Off)
+            .count()
+            >= 30,
+        "the streaming rows"
+    );
     for needed in [
         "line_of_4095_then_newline",
         "token_cut_by_the_read",
@@ -143,6 +245,11 @@ fn the_differential_table_covers_the_reader_edges_7987() {
         "depth_257_objects",
         "nul_between_values",
         "nul_in_string",
+        "stream_close_at_end_of_file",
+        "stream_close_at_a_read_edge",
+        "stream_deep_past_the_depth_limit",
+        "stream_errors_paths",
+        "seq_stream_truncated",
     ] {
         assert!(CASES.iter().any(|case| case.name == needed), "{needed}");
     }
@@ -474,7 +581,13 @@ fn runs_between(files: &[&[u8]], from: &ReaderState, file: usize, offset: usize)
 /// Whether a value completes in the buffer jq marks as its last, derived from the stream's layout
 /// and not from the model: the last file's last read when it is short (it met the end of the
 /// file), else the empty read after it; the end of input completes a bare token there.
-fn value_in_final_buffer(gen: &Generated, read_len: usize) -> bool {
+///
+/// Under `--stream` (#7987, step 9) an event completes there exactly when a value's last event
+/// does: a container's events all come before its close, and its close always hands one back. One
+/// more: the close event of a top-level container whose last element is a scalar is handed back by
+/// the call after the read that ends on its bracket, so a container whose bracket ends the read before
+/// the final buffer hands an event back in that buffer too.
+fn value_in_final_buffer_of(gen: &Generated, read_len: usize, stream: bool) -> bool {
     let total: usize = gen.files.iter().map(Vec::len).sum();
     let last = gen.files.last().expect("a file");
     let tail = last
@@ -487,10 +600,42 @@ fn value_in_final_buffer(gen: &Generated, read_len: usize) -> bool {
     } else {
         total
     };
+    let stream_bytes: Vec<u8> = gen.files.concat();
     gen.values.iter().any(|&(span, bare)| {
         let completes = if bare { span.end } else { span.end - 1 };
-        (bare && span.end == total) || (completes >= final_start && completes < total)
+        // The close of a container whose last element is a scalar: its `[path, leaf]` event and
+        // its close come from one `]` or `}`, the close a call later.
+        let text = &stream_bytes[span.start..span.end];
+        let last_element_scalar = matches!(text[0], b'[' | b'{')
+            && text[..text.len() - 1]
+                .iter()
+                .rev()
+                .find(|b| !b.is_ascii_whitespace())
+                .is_some_and(|&b| !matches!(b, b'[' | b'{' | b']' | b'}'));
+        let pending_close = stream
+            && last_element_scalar
+            && span.end == final_start
+            && (final_start < total || reads_after_the_last_byte(gen, read_len) == 1);
+        (bare && span.end == total)
+            || (completes >= final_start && completes < total)
+            || pending_close
     })
+}
+
+/// How many reads `fgets` makes after the one that takes the stream's last byte: an empty one for
+/// each file after the file that holds it (they are empty), and one more when that read filled its
+/// buffer or ended on a newline (the file is not at its end yet).
+fn reads_after_the_last_byte(gen: &Generated, read_len: usize) -> usize {
+    let Some(holder) = gen.files.iter().rposition(|file| !file.is_empty()) else {
+        return 0;
+    };
+    let file = &gen.files[holder];
+    let tail = file
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(file.len(), |at| file.len() - at - 1);
+    let open_after = tail == 0 || tail % read_len == 0;
+    gen.files.len() - 1 - holder + usize::from(open_after)
 }
 
 /// Where a state stands in the inputs: the open file and its read position, or the front of the
@@ -510,6 +655,12 @@ fn check_case(seed: u64, read_len: usize) {
 }
 
 fn check_case_in(mode: ReadMode, seed: u64, read_len: usize) {
+    check_case_of(mode, false, seed, read_len);
+}
+
+/// [`check_case_in`], read by jq's streaming parser when `stream` (#7987, step 9): `step` is
+/// [`ReaderState::step_events`], which stops only at the streaming parser's sync points.
+fn check_case_of(mode: ReadMode, streaming: bool, seed: u64, read_len: usize) {
     let mut rng = Rng(seed);
     let gen = if mode.seq {
         generate_seq(&mut rng, read_len)
@@ -526,34 +677,48 @@ fn check_case_in(mode: ReadMode, seed: u64, read_len: usize) {
     // Every sync point `step` stops at before the end, and the state after the end.
     let mut stops = vec![state];
     let mut reads = Vec::new();
+    let mut ended = false;
     let end = loop {
-        assert_eq!(
-            state.step(&files, &profile, mode, &mut reads),
-            Stop::Synced,
-            "{seed}"
-        );
-        if reads.last().is_some_and(|read| read.item == Item::End) {
+        let stop = if streaming {
+            state.step_events(&files, &profile, mode, &mut |read, _| {
+                assert!(
+                    !matches!(read.item, Item::Fault(_)),
+                    "{seed}: a plain stream"
+                );
+                ended |= read.item == Item::End;
+            })
+        } else {
+            let stop = state.step(&files, &profile, mode, &mut reads);
+            ended = reads.last().is_some_and(|read| read.item == Item::End);
+            stop
+        };
+        assert_eq!(stop, Stop::Synced, "{seed}");
+        if ended {
             break state;
         }
         stops.push(state);
         assert!(stops.len() < 100_000, "{seed}: no end");
     };
-    // A plain stream reads as its values and then the end.
-    let spans: Vec<Item> = gen
-        .values
-        .iter()
-        .map(|&(span, _)| Item::Value(span))
-        .collect();
-    let items: Vec<Item> = reads.iter().map(|read| read.item).collect();
-    assert_eq!(items[..items.len() - 1], spans[..], "{seed}");
-    assert_eq!(items.last(), Some(&Item::End), "{seed}");
+    if !streaming {
+        // A plain stream reads as its values and then the end.
+        let spans: Vec<Item> = gen
+            .values
+            .iter()
+            .map(|&(span, _)| Item::Value(span))
+            .collect();
+        let items: Vec<Item> = reads.iter().map(|read| read.item).collect();
+        assert_eq!(items[..items.len() - 1], spans[..], "{seed}");
+        assert_eq!(items.last(), Some(&Item::End), "{seed}");
+    }
 
     // The sync points `skip_plain` can name: the first at each place in the inputs, short of the
     // end of the last file (a stretch that reaches it goes on to the end of input).
     let mut points = vec![stops[0]];
     for pair in stops.windows(2) {
         let (file, offset) = stands(&pair[1]);
-        let at_end = file + 1 == nfiles && offset == files[file].len();
+        // Under `--stream` the close event of a container that ends the last file can be handed
+        // back by the call that closes it: a sync point past the last file, before the end.
+        let at_end = file >= nfiles || (file + 1 == nfiles && offset == files[file].len());
         if stands(&pair[1]) != stands(&pair[0]) && !at_end && !pair[1].parser.eof {
             points.push(pair[1]);
         }
@@ -566,16 +731,41 @@ fn check_case_in(mode: ReadMode, seed: u64, read_len: usize) {
         let at = before + offset;
         !mode.seq || (at > 0 && stream[at - 1] == b'\n')
     };
+    // Under `--stream` a stretch does not end on the bracket of a top-level container whose last
+    // element is a scalar: its closing event is pending there, and the sync point step stops at
+    // is after the next read, which a stretch's facts do not name (`PlainStretch`).
+    let after_pending_close = |state: &ReaderState| {
+        let (file, offset) = stands(state);
+        let at = files[..file.min(nfiles)]
+            .iter()
+            .map(|f| f.len())
+            .sum::<usize>()
+            + offset;
+        streaming
+            && gen.values.iter().any(|&(span, _)| {
+                let text = &stream[span.start..span.end];
+                span.end == at
+                    && matches!(text[0], b'[' | b'{')
+                    && text[..text.len() - 1]
+                        .iter()
+                        .rev()
+                        .find(|b| !b.is_ascii_whitespace())
+                        .is_some_and(|&b| !matches!(b, b'[' | b'{' | b']' | b'}'))
+            })
+    };
     let stretch_of = |runs: &[PlainRun], to_end: bool| {
         (
             runs.to_vec(),
-            to_end && value_in_final_buffer(&gen, read_len),
+            to_end && value_in_final_buffer_of(&gen, read_len, streaming),
         )
     };
     for (j, from) in points.iter().enumerate() {
         // To every later point, from the start and from a few others.
         if j == 0 || rng.below(4) == 0 {
-            for to in points[j + 1..].iter().filter(|to| line_start(to)) {
+            for to in points[j + 1..]
+                .iter()
+                .filter(|to| line_start(to) && !after_pending_close(to))
+            {
                 let (file, offset) = stands(to);
                 let (runs, flag) = stretch_of(&runs_between(&files, from, file, offset), false);
                 let stretch = PlainStretch {
@@ -643,6 +833,33 @@ fn skip_plain_is_step_over_every_plain_seq_stretch_7987() {
             check_case_in(
                 SEQ,
                 seed.wrapping_mul(0xD1B5_4A32_D192_ED03) ^ read_len as u64 ^ 0x5e9,
+                read_len,
+            );
+        }
+    }
+}
+
+/// ADR-0033 step 9 (#7987): the same property under `--stream`, where `step` is jq's streaming
+/// parser and stops only at its sync points (not after a read that ends on the close of a top-level
+/// container with an element in it, whose closing event is still pending). `skip_plain` is the
+/// plain closed form: the streaming parser counts lines, columns, reads and the mark as the plain
+/// one does, and holds the same state at a sync point.
+#[test]
+fn skip_plain_is_step_over_every_plain_stretch_under_stream_7987() {
+    for seed in 1..=400u64 {
+        check_case_of(
+            NON_SEQ,
+            true,
+            seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x57e,
+            JQ_READER.read_len,
+        );
+    }
+    for read_len in [3, 4, 7, 16] {
+        for seed in 1..=400u64 {
+            check_case_of(
+                NON_SEQ,
+                true,
+                seed.wrapping_mul(0xD1B5_4A32_D192_ED03) ^ read_len as u64 ^ 0x57e,
                 read_len,
             );
         }
@@ -748,7 +965,7 @@ fn line_reads_are_the_reads_step_takes_7987() {
             let files = line_files(&mut rng, read_len);
             let sources: Vec<&[u8]> = files.iter().map(Vec::as_slice).collect();
             let mut whole = Whole::new(&sources);
-            let mut reader =
+            let mut reader: Session =
                 Session::resume(ReaderState::start(NON_SEQ), &whole, &profile, NON_SEQ);
             // Per file: where its last line starts, the reads of that line so far, and where the
             // read that met its end started.
@@ -1007,6 +1224,19 @@ fn a_session_fed_windows_reads_as_over_the_whole_files_7987() {
 /// invalid UTF-8 and faults after the point.
 #[test]
 fn at_line_start_is_the_state_step_stops_at_after_a_newline_7987() {
+    at_line_start_holds(false);
+}
+
+/// ADR-0033 step 9 (#7987): [`ReaderState::at_line_start`] is the state jq's streaming parser
+/// stops at there too ([`ReaderState::step_events`]): a newline after the close of a top-level
+/// container is scanned after its pending closing event, in the same read, so the byte after it
+/// is a sync point of the streaming parser, with the plain one's state.
+#[test]
+fn at_line_start_is_the_state_the_streaming_step_stops_at_7987() {
+    at_line_start_holds(true);
+}
+
+fn at_line_start_holds(streaming: bool) {
     let mut checked = 0;
     for read_len in [3, 7, 16, JQ_READER.read_len] {
         let profile = ReaderProfile {
@@ -1023,14 +1253,21 @@ fn at_line_start_is_the_state_step_stops_at_after_a_newline_7987() {
             let sources: Vec<&[u8]> = files.iter().map(Vec::as_slice).collect();
             let mut state = ReaderState::start(NON_SEQ);
             let mut reads = Vec::new();
+            let mut over = false;
             loop {
                 let was = stands(&state);
-                let stop = state.step(&sources, &profile, NON_SEQ, &mut reads);
-                if stop == Stop::Stuck
-                    || reads
+                let stop = if streaming {
+                    state.step_events(&sources, &profile, NON_SEQ, &mut |read, _| {
+                        over |= matches!(read.item, Item::Fault(_) | Item::End);
+                    })
+                } else {
+                    let stop = state.step(&sources, &profile, NON_SEQ, &mut reads);
+                    over = reads
                         .iter()
-                        .any(|read| matches!(read.item, Item::Fault(_) | Item::End))
-                {
+                        .any(|read| matches!(read.item, Item::Fault(_) | Item::End));
+                    stop
+                };
+                if stop == Stop::Stuck || over {
                     break;
                 }
                 let (file, offset) = stands(&state);
@@ -1238,4 +1475,150 @@ fn at_seq_line_start_is_skip_plain_from_the_files_front_7987() {
             "file {file} of {files}, {before} lines before, {lines} lines to {offset}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The streaming parser against jq 1.7.1's own C parser (#7987, step 9).
+// ---------------------------------------------------------------------------------------------
+
+/// The streaming model against the vendored jq 1.7.1 C reader over generated streams, from a case
+/// file the oracle's machinery wrote (`STREAM_ORACLE=cases.jsonl`, `STREAM_ORACLE_SEQ=1` for
+/// `--seq`, `STREAM_ORACLE_ERRORS=1` for `--stream-errors`): one JSON line per case, its files in
+/// hex and every answer jq's `jq_util_input_next_input` gave, `["V"|"E", text, filename, line]`.
+/// The scratch tool that writes it applies the oracle's sync-point patch to the vendored
+/// `jv_parse.c` and drives it with the oracle's `PortReader` (the PR for #7987 step 9 has the
+/// counts). It prints a census of the cases that differ and fails on any outside E2's NUL.
+#[test]
+#[ignore = "reads a case file written by the vendored C reader; set STREAM_ORACLE"]
+fn the_streaming_parser_reads_as_jq_1_7_1s_own_7987() {
+    let Some(path) = std::env::var_os("STREAM_ORACLE") else {
+        return;
+    };
+    let mode = ReadMode {
+        seq: std::env::var_os("STREAM_ORACLE_SEQ").is_some(),
+    };
+    let errors = std::env::var_os("STREAM_ORACLE_ERRORS").is_some();
+    // `STREAM_ORACLE_PURE=1`: jq 1.7.1 without the profile's `--seq` exception (#7718), which jq
+    // 1.7.1's `--seq` streams then show whole.
+    let profile = ReaderProfile {
+        seq_reads_every_record: std::env::var_os("STREAM_ORACLE_PURE").is_none(),
+        ..JQ_READER
+    };
+    let text = std::fs::read_to_string(path).expect("the case file");
+    let (mut same, mut differ, mut nul, mut items) = (0usize, 0usize, 0usize, 0usize);
+    let (mut payload, mut nul_prefix) = (0usize, 0usize);
+    // An answer that is a fault: raised, or a `--stream-errors` value `["message", path]`.
+    let is_fault = |item: &String| item.starts_with("E ") || item.starts_with("V [\"");
+    let mut shown = 0;
+    for line in text.lines() {
+        let case: serde_json::Value = serde_json::from_str(line).expect("a case");
+        let files: Vec<Vec<u8>> = case["files"]
+            .as_array()
+            .expect("files")
+            .iter()
+            .map(|hex| {
+                let hex = hex.as_str().expect("hex").as_bytes();
+                hex.chunks(2)
+                    .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                    .collect()
+            })
+            .collect();
+        let want: Vec<String> = case["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|item| {
+                let item = item.as_array().expect("an item");
+                let file = item[2]
+                    .as_str()
+                    .map_or_else(|| "null".to_string(), str::to_string);
+                format!(
+                    "{} {} {} {}",
+                    item[0].as_str().unwrap(),
+                    item[1].as_str().unwrap(),
+                    file,
+                    item[3]
+                )
+            })
+            .collect();
+        let sources: Vec<&[u8]> = files.iter().map(Vec::as_slice).collect();
+        let stream: Vec<u8> = files.concat();
+        let mut state = ReaderState::start(mode);
+        let mut got: Vec<String> = Vec::new();
+        let mut ended = false;
+        while !ended && got.len() < 3000 {
+            state.step_events(&sources, &profile, mode, &mut |read, parser| {
+                if ended || got.len() >= 3000 {
+                    return;
+                }
+                let (kind, text) = match read.item {
+                    Item::End => {
+                        ended = true;
+                        return;
+                    }
+                    Item::Fault(fault) if !errors || fault.place == FaultPlace::Bom => {
+                        ("E", fault.message())
+                    }
+                    item => (
+                        "V",
+                        event_value(&stream, item, parser)
+                            .expect("an event or a fault")
+                            .to_json(),
+                    ),
+                };
+                let file = read
+                    .at
+                    .file
+                    .map_or_else(|| String::from("null"), |file| format!("f{file}"));
+                got.push(format!("{kind} {text} {file} {}", read.at.line));
+            });
+        }
+        items += want.len();
+        if got == want {
+            same += 1;
+        } else if stream.contains(&0) {
+            // E2: the NUL is jq master's `Invalid character` where 1.7.1 reads it into a token
+            // (or cuts a newline-less read at it); the answers before the first fault agree.
+            nul += 1;
+            let first = |items: &[String]| items.iter().position(is_fault).unwrap_or(items.len());
+            let before = first(&got).min(first(&want));
+            if got[..before.min(got.len())] == want[..before.min(want.len())] {
+                nul_prefix += 1;
+            } else if std::env::var_os("STREAM_ORACLE_SHOW").is_some() {
+                let at = got.iter().zip(&want).take_while(|(a, b)| a == b).count();
+                eprintln!(
+                    "NUL case {:?}: model {:?} / jq {:?}",
+                    String::from_utf8_lossy(&stream),
+                    got.get(at),
+                    want.get(at)
+                );
+            }
+        } else if stream
+            .windows(4)
+            .any(|w| w[..3] == *b"nan" && w[3].is_ascii_digit())
+        {
+            // #7522: a NaN with a payload (`nan1`) is refused, as in jq 1.8.
+            payload += 1;
+        } else {
+            differ += 1;
+            if shown < 5 {
+                shown += 1;
+                let at = got.iter().zip(&want).take_while(|(a, b)| a == b).count();
+                eprintln!(
+                    "case {:?}\n  first difference at {at}: model {:?} / jq {:?}",
+                    files
+                        .iter()
+                        .map(|f| String::from_utf8_lossy(f).into_owned())
+                        .collect::<Vec<_>>(),
+                    got.get(at),
+                    want.get(at)
+                );
+            }
+        }
+    }
+    eprintln!(
+        "same {same}, differ {differ}, differ with a NUL (E2) {nul} (equal before the first \
+         fault: {nul_prefix}), with a NaN payload (#7522) {payload}, jq items {items}"
+    );
+    assert_eq!(differ, 0);
 }
