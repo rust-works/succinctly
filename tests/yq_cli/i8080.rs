@@ -142,3 +142,97 @@ fn jq_error_messages_are_unchanged_8080() -> Result<()> {
     }
     Ok(())
 }
+
+/// A user definition named like a position builtin is a call, not the builtin, so its message
+/// reads nothing (jq 1.7.1 answers each row, captured from `/usr/bin/jq`).
+#[test]
+fn jq_definitions_shadow_the_position_builtins_8080() -> Result<()> {
+    for (filter, expected) in [
+        ("def key: \"k\"; try error(key) catch .", "\"k\""),
+        ("def path: \"p\"; try error(path) catch .", "\"p\""),
+        ("def line: 7; try error(line) catch .", "7"),
+    ] {
+        let (stdout, stderr, code) = run_jq_stdin_with_stderr(filter, "{\"a\":1}\n", &["-c"])?;
+        assert_eq!(
+            (stdout.trim_end(), stderr.as_str(), code),
+            (expected, "", 0),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
+
+/// Review of #8080, F1: an `error` that never fires, on the right of a `//` whose left side
+/// answers, keeps the pipe on the cursor route, so the node prints as written -- its flow style
+/// and its comment -- as yq v4.53.3 prints it.
+#[test]
+fn an_unfired_positioned_error_keeps_the_node_as_written_8080() -> Result<()> {
+    let one = "x:\n  a: {b: 1} # c\n";
+    let items = "items:\n  - name: \"Alice\" # first\n    v: 1.50\n    m: {p: 1} # flow\n  - name: 'Bob'\n    v: 0x10\n    m: {p: 2}\n";
+    for (filter, input, expected) in [
+        ("(.x // error(key)) | .a", one, "{b: 1} # c\n"),
+        (".x | (.a // error(key))", one, "{b: 1} # c\n"),
+        ("[.x | (.a // error(key))]", one, "- {b: 1} # c\n"),
+        (
+            ".items | map(.m // error(key))",
+            items,
+            "- {p: 1} # flow\n- {p: 2}\n",
+        ),
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, input, &[])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (expected, "", 0),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
+
+/// Review of #8080, F2: an `error` after a stage that re-emits over an empty context reads the
+/// re-emitted node, which has no position, so yq v4.53.3 raises `aborted` (or the message with an
+/// empty key) where the write's right side matched nothing.
+#[test]
+fn an_error_after_an_empty_stage_reads_the_reemitted_node_8080() -> Result<()> {
+    for (filter, message) in [
+        (".b |= (select(false) | 1 | error(key))", "aborted"),
+        (".b |= (select(false) | \"s\" | error(\"k\" + key))", "k"),
+        ("map_values(select(false) | 1 | error(key))", "aborted"),
+        ("with(.b; . |= (select(false) | 1 | error(key)))", "aborted"),
+        (".b |= (.zz | 1 | error(key))", "aborted"),
+        (".x = (.b | select(false) | 1 | error(key))", "aborted"),
+        (".[] |= (select(. > 3) | 1 | error(key))", "aborted"),
+        (".b |= (select(false) | 1 | error(line))", "0"),
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, INPUT, &[])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.trim_end(), code),
+            ("", format!("Error: {message}").as_str(), 1),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
+
+/// The owned identity pipe's own `error` arm (`.a | . as $v | error(...)` runs there), through
+/// succinctly's jq-mode `key`/`parent` extensions, which jq 1.7.1 rejects: a message with no
+/// output raises nothing in jq mode (#3488), and a `parent(n)` whose count is not a number raises
+/// while the message is resolved.
+#[test]
+fn the_owned_identity_error_arm_8080() -> Result<()> {
+    let input = "{\"a\":{\"x\":1},\"b\":5}\n";
+    let (stdout, stderr, code) =
+        run_jq_stdin_with_stderr("[.a | . as $v | error(key | empty)]", input, &["-c"])?;
+    assert_eq!((stdout.trim_end(), stderr.as_str(), code), ("[]", "", 0));
+    let (stdout, stderr, code) =
+        run_jq_stdin_with_stderr(".a | . as $v | error(parent(\"s\"))", input, &["-c"])?;
+    assert_eq!(
+        (stdout.as_str(), stderr.trim_end(), code),
+        (
+            "",
+            "jq: error (at <stdin>:1): expected number, got string",
+            5
+        )
+    );
+    Ok(())
+}
