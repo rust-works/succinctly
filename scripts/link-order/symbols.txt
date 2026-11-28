@@ -954,7 +954,7 @@ succinctly::cli::jq_seq_reader::decode_string_in_place
 <succinctly::jq::value::OwnedValue>::from_json_number::<succinctly::jq::eval::JqSemantics>
 succinctly::json::validate::decode_spelling
 succinctly::jq::eval_generic::eval_compare_generic::<succinctly::jq::eval::JqSemantics, succinctly::json::light::StandardJson>
-succinctly::cli::jq_seq_reader::number_is_valid
+succinctly::jq::parse_message::is_number_token
 succinctly::cli::jq_runner::slurp_documents
 succinctly::jq::eval_generic::eval_each_owned_input_in::{closure#0}
 <succinctly::jq::eval_generic::binary_fanout_each_generic_with<succinctly::json::light::StandardJson, succinctly::jq::eval::JqSemantics, succinctly::jq::eval_generic::eval_compare_generic<succinctly::jq::eval::JqSemantics, succinctly::json::light::StandardJson>::{closure#0}, succinctly::jq::eval_generic::eval_compare_generic<succinctly::jq::eval::JqSemantics, succinctly::json::light::StandardJson>::{closure#1}>::{closure#0} as succinctly::jq::eval_generic::Sink<succinctly::json::light::StandardJson>>::push
@@ -1245,12 +1245,12 @@ onig_number_of_captures
 onigenc_always_true_is_allowed_reverse_match
 onig_st_init_callout_name_table_with_size
 core::ptr::drop_glue::<<succinctly::cli::jq_runner::LazySeqInputs>::into_producer::{closure#0}>
-<succinctly::cli::jq_stream_errors::Parser>::feed_from
+<succinctly::jq::jv_parse::JvParser<succinctly::jq::jv_parse::Events<succinctly::cli::jq_stream_errors::OwnedPath>>>::next
 succinctly::jq::eval::builtin_ascii_upcase::<alloc::vec::Vec<u64>>
 succinctly::cli::jq_runner::seq_plain_json_inputs
 succinctly::jq::eval::each_assign::<alloc::vec::Vec<u64>, succinctly::jq::eval::JqSemantics>::{closure#0}
 succinctly::jq::document::effective_value_cursors_checked::<succinctly::json::light::JsonFields>
-<succinctly::cli::jq_stream_errors::Parser>::check_done
+<succinctly::jq::jv_parse::Events<succinctly::cli::jq_stream_errors::OwnedPath> as succinctly::jq::jv_parse::Tokens>::check_done
 succinctly::jq::eval_generic::map_values_of_fields::<succinctly::jq::eval::JqSemantics, succinctly::json::light::StandardJson>
 succinctly::jq::eval::update_path_with_deletes::<succinctly::jq::eval::JqSemantics>
 succinctly::jq::eval_generic::extremum_streaming_generic::<succinctly::jq::eval::JqSemantics, succinctly::json::light::StandardJson>
@@ -1269,9 +1269,9 @@ succinctly::jq::eval::entries_to_object::<succinctly::jq::eval::JqSemantics, suc
 core::slice::sort::unstable::quicksort::quicksort::<(succinctly::jq::value::NumberRepr, u32), <[(succinctly::jq::value::NumberRepr, u32)]>::sort_unstable_by<succinctly::jq::eval_generic::sort_document_numbers<succinctly::jq::eval::JqSemantics, succinctly::json::light::StandardJson>::{closure#3}>::{closure#0}>
 succinctly::jq::eval::eval_owned_multi_first_as::<succinctly::jq::eval::JqSemantics>
 succinctly::cli::jq_runner::stream_reader_producer::{closure#0}
-<succinctly::cli::jq_stream_errors::Parser>::check_literal
+<succinctly::jq::jv_parse::JvParser<succinctly::jq::jv_parse::Events<succinctly::cli::jq_stream_errors::OwnedPath>>>::check_literal
 succinctly::jq::eval_generic::sort_document_numbers::<succinctly::jq::eval::JqSemantics, succinctly::json::light::StandardJson>::{closure#2}
-<succinctly::cli::jq_stream_errors::ChunkedSources as succinctly::cli::jq_stream_errors::RefillSource>::next_refill
+<succinctly::cli::jq_stream_errors::ChunkedSources as succinctly::cli::jq_runner::reader_model::Source>::held
 <succinctly::jq::value::array_block::Block<succinctly::jq::value::OwnedValue>>::from_slice
 succinctly::jq::eval::collect_assign::<alloc::vec::Vec<u64>, succinctly::jq::eval::JqSemantics>
 succinctly::jq::eval_generic::read_only_operand_strategy_generic::<succinctly::json::light::StandardJson, succinctly::jq::eval_generic::eval_each_generic<succinctly::jq::eval::JqSemantics, succinctly::json::light::StandardJson>::{closure#2}>::{closure#0}
@@ -1305,7 +1305,7 @@ core::slice::sort::shared::pivot::median3_rec::<(succinctly::jq::value::NumberRe
 succinctly::jq::document::key_only_value_delimiter_ok::<succinctly::json::light::JsonFields>
 succinctly::jq::eval_generic::eval_has_generic::<succinctly::jq::eval::JqSemantics, succinctly::json::light::StandardJson>
 succinctly::jq::eval::tonumber_from_str
-<succinctly::cli::jq_stream_errors::Reader<alloc::boxed::Box<dyn succinctly::cli::jq_stream_errors::RefillSource>>>::after_feed
+succinctly::cli::jq_stream_errors::event_value
 succinctly::jq::eval_generic::drive_pipe_elements_generic::<succinctly::jq::eval::JqSemantics, succinctly::json::light::StandardJson, core::iter::adapters::chain::Chain<core::iter::adapters::map::Map<alloc::vec::into_iter::IntoIter<succinctly::jq::eval_generic::LazyElem<succinctly::json::light::StandardJson>>, succinctly::jq::eval_generic::each_lazy_seq_iterate_sink<succinctly::jq::eval::JqSemantics, succinctly::json::light::StandardJson>::{closure#2}>, core::iter::adapters::map::Map<succinctly::jq::eval_generic::LazySeq<succinctly::json::light::StandardJson>, succinctly::jq::eval_generic::each_lazy_seq_iterate_sink<succinctly::jq::eval::JqSemantics, succinctly::json::light::StandardJson>::{closure#3}>>>
 succinctly::jq::eval::flatten_owned_at_depth::<succinctly::jq::eval::JqSemantics>
 succinctly::jq::eval::builtin_flatten::<alloc::vec::Vec<u64>, succinctly::jq::eval::JqSemantics>
@@ -1419,7 +1419,7 @@ succinctly::jq::eval_generic::map_values_of_document_object::<succinctly::jq::ev
 succinctly::jq::eval::take_at_index::<alloc::vec::Vec<u64>, succinctly::jq::eval::JqSemantics>
 succinctly::jq::eval::take_at_index::<alloc::vec::Vec<u64>, succinctly::jq::eval::JqSemantics>::{closure#0}
 core::ptr::drop_glue::<[succinctly::jq::expr::ObjectEntry]>
-core::ptr::drop_glue::<succinctly::cli::jq_stream_errors::Parser>
+core::ptr::drop_glue::<succinctly::jq::jv_parse::JvParser<succinctly::jq::jv_parse::Events<succinctly::cli::jq_stream_errors::OwnedPath>>>
 succinctly::cli::jq_seq_reader::walk_stretch::{closure#0}
 succinctly::jq::eval_generic::eval_single::<succinctly::jq::eval::JqSemantics, succinctly::json::light::StandardJson>::{closure#12}
 <succinctly::jq::parser::Parser>::parse_shadowable_special_form::<<succinctly::jq::parser::Parser>::parse_limit_expr>
@@ -1428,7 +1428,7 @@ succinctly::cli::front_matter::stream_bom_cuts::<core::iter::adapters::map::Map<
 succinctly::jq::tail_call::may_hold_call_in_wrapper
 <clap_builder::builder::value_parser::MapValueParser<clap_builder::builder::value_parser::OsStringValueParser, succinctly::cli::jq_text::{closure#0}> as clap_builder::builder::value_parser::AnyValueParser>::type_id
 succinctly::jq::eval::trailing_identity_optional
-core::ptr::drop_glue::<succinctly::cli::jq_stream_errors::Reader<alloc::boxed::Box<dyn succinctly::cli::jq_stream_errors::RefillSource>>>
+core::ptr::drop_glue::<succinctly::cli::jq_stream_errors::Reader<alloc::boxed::Box<dyn succinctly::cli::jq_stream_errors::StreamSource>>>
 <succinctly::jq::eval_generic::WithBudget<succinctly::jq::eval_generic::each_take_first_generic<succinctly::jq::eval::JqSemantics, succinctly::json::light::StandardJson>::{closure#0}> as succinctly::jq::eval_generic::Sink<succinctly::json::light::StandardJson>>::push
 succinctly::jq::eval::write_index
 succinctly::jq::eval::owned_del_run::<succinctly::jq::eval::JqSemantics>
@@ -1451,7 +1451,7 @@ core::ptr::drop_glue::<succinctly::cli::jq_seq_reader::Reader>
 core::ptr::drop_glue::<<alloc::collections::vec_deque::drain::Drain<_, _> as core::ops::drop::Drop>::drop::DropGuard<alloc::vec::Vec<u8>, alloc::alloc::Global>>
 succinctly::jq::eval_generic::eval_single::<succinctly::jq::eval::JqSemantics, succinctly::json::light::StandardJson>::{closure#11}
 <succinctly::jq::value::ArrayOf<succinctly::jq::value::OwnedValue> as core::ops::deref::DerefMut>::deref_mut
-<succinctly::cli::jq_stream_errors::Parser>::finish
+<succinctly::jq::jv_parse::Events<succinctly::cli::jq_stream_errors::OwnedPath> as succinctly::jq::jv_parse::Tokens>::value
 succinctly::jq::document::effective_len_checked::<succinctly::json::light::JsonFields>
 succinctly::jq::document::effective_fields_checked_iter::<succinctly::json::light::JsonFields>
 succinctly::jq::eval::remaining_inputs::note_fault
@@ -1490,7 +1490,7 @@ core::ptr::drop_glue::<succinctly::cli::jq_runner::stream_reader_producer::{clos
 core::slice::sort::shared::smallsort::small_sort_general::<alloc::string::String, <alloc::string::String as core::cmp::PartialOrd>::lt>
 succinctly::cli::jq_runner::install_open_failure_hook
 core::ptr::drop_glue::<[succinctly::jq::expr::StringPart]>
-succinctly::cli::jq_runner::read_inputs::{closure#50}
+succinctly::cli::jq_runner::read_inputs::{closure#49}
 alloc::slice::stable_sort::<&alloc::string::String, <&alloc::string::String as core::cmp::PartialOrd>::lt>
 succinctly::jq::eval::owned_grows_in_place
 core::ptr::drop_glue::<core::option::Option<succinctly::cli::jq_runner::TrailingParseError>>
@@ -1507,6 +1507,6 @@ succinctly::jq::eval::generator_runs_depth_first::<succinctly::jq::eval::JqSeman
 <succinctly::jq::parser::Parser>::parse_object_value
 <succinctly::jq::eval_generic::WithBudget<succinctly::jq::eval_generic::each_take_first_generic<succinctly::jq::eval::JqSemantics, succinctly::json::light::StandardJson>::{closure#0}> as succinctly::jq::eval_generic::Sink<succinctly::json::light::StandardJson>>::budget
 <succinctly::jq::eval_generic::WithBudget<succinctly::jq::eval_generic::limit_with_n_generic<succinctly::jq::eval::JqSemantics, succinctly::json::light::StandardJson>::{closure#0}> as succinctly::jq::eval_generic::Sink<succinctly::json::light::StandardJson>>::budget
-<succinctly::cli::jq_stream_errors::ChunkedSources as succinctly::cli::jq_stream_errors::RefillSource>::take_error
+<succinctly::cli::jq_stream_errors::ChunkedSources as succinctly::cli::jq_stream_errors::StreamSource>::take_error
 core::ptr::drop_glue::<core::io::util::Chain<core::io::cursor::Cursor<alloc::vec::Vec<u8>>, succinctly::cli::stdin_offset::Stdin>>
 <succinctly::jq::parser::Parser>::parse_assignment_operand

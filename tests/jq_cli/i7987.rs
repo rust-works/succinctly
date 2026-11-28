@@ -693,3 +693,83 @@ fn a_seq_list_reads_its_files_through_the_model_7987() -> Result<()> {
     }
     Ok(())
 }
+
+/// `-n` with the program that reads every input with its position, as the rows below capture it.
+const TRACE4: &str = "[limit(4; repeat(try [input, input_line_number, input_filename] catch [., \
+                      input_line_number, input_filename]))]";
+
+/// #7987 step 9b: every `--stream` route reads through the reader model's streaming session. A
+/// fault in the read that met the end of the input under `-n -s --stream` ends its call, and the
+/// next call's read closes the input before the slurp loop returns its array, so the array is read
+/// with no file named, as jq 1.7.1 names it (jq 1.8.2 names the file, which it keeps after a
+/// close); the old reader named the file. Captured from jq 1.7.1, whose order these rows share.
+#[test]
+fn a_slurped_stream_is_returned_where_jq_1_7_1_returns_it_7987() -> Result<()> {
+    let rows: &[(&[u8], &str)] = &[
+        (
+            b"[1]}",
+            "[[\"Unmatched '}' at the top-level at line 1, column 4\",0,\"f.json\"],\
+             [[[[0],1],[[0]]],0,null],[\"break\",0,null],[\"break\",0,null]]\n",
+        ),
+        (
+            b"1 }",
+            "[[\"Unmatched '}' at the top-level at line 1, column 3\",0,\"f.json\"],\
+             [[[[],1]],0,null],[\"break\",0,null],[\"break\",0,null]]\n",
+        ),
+        (
+            b"[1,2",
+            "[[\"Unfinished JSON term at EOF at line 1, column 4\",0,\"f.json\"],\
+             [[[[0],1]],0,null],[\"break\",0,null],[\"break\",0,null]]\n",
+        ),
+        (
+            b"\"a\"\n}",
+            "[[\"Unmatched '}' at the top-level at line 2, column 1\",1,\"f.json\"],\
+             [[[[],\"a\"]],0,null],[\"break\",0,null],[\"break\",0,null]]\n",
+        ),
+        // The listed exception (`--stream --slurp keeps 1.8.2's order and its fault`, #7807): jq
+        // 1.7.1 returns `[[[0],1]]` and then raises the fault, jq 1.8.2 raises the fault first and
+        // names `f.json` for both. Each keeps the position jq 1.7.1 reads it at: the array where
+        // jq 1.7.1's loop returned it, the fault after the read that closed the input.
+        (
+            b"[1,",
+            "[[\"Unfinished JSON term at EOF at line 1, column 3\",0,null],\
+             [[[[0],1]],0,\"f.json\"],[\"break\",0,null],[\"break\",0,null]]\n",
+        ),
+    ];
+    for &(text, want) in rows {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("f.json"), text)?;
+        let got = run(
+            dir.path(),
+            &["--stream", "-c", "-n", "-s", TRACE4, "f.json"],
+            b"",
+            &[],
+        )?;
+        assert_eq!(got, (want.to_string(), String::new(), 0), "{text:?}");
+    }
+    Ok(())
+}
+
+/// #7987 step 9b: under `--seq --stream` the call after the one that returned the last value reads
+/// again and closes the input, so the end of input names no file, as jq 1.7.1 says and as
+/// `--seq` without `--stream` says; the old reader named the file there once. Captured from jq
+/// 1.7.1 (jq 1.8.2 names the file, which it keeps after a close).
+#[test]
+fn the_end_of_a_seq_stream_names_no_file_7987() -> Result<()> {
+    for text in [&b"\x1e1 "[..], b"\x1e\"a\"", b"\x1e1\r"] {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("s.json"), text)?;
+        let got = run(
+            dir.path(),
+            &["--seq", "--stream", "-c", "-n", TRACE4, "s.json"],
+            b"",
+            &[],
+        )?;
+        let value = if text.contains(&b'"') { "\"a\"" } else { "1" };
+        let want = format!(
+            "\x1e[[[[],{value}],0,\"s.json\"],[\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]\n"
+        );
+        assert_eq!(got, (want, String::new(), 0), "{text:?}");
+    }
+    Ok(())
+}

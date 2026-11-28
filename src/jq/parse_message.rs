@@ -89,6 +89,10 @@ struct Parser {
 /// refuses a payload, #7522). The reader model's parser ([`super::jv_parse`]) reads its numbers by
 /// this one definition too.
 pub(super) fn is_number_token(token: &[u8]) -> bool {
+    // A run of digits, the commonest token, is a number and no special word.
+    if !token.is_empty() && token.iter().all(u8::is_ascii_digit) {
+        return true;
+    }
     // The word grammar is one definition (#2877, #7522): the readers and this message must agree.
     if crate::json::validate::jq_special_number(token).is_some() {
         return true;
@@ -97,9 +101,8 @@ pub(super) fn is_number_token(token: &[u8]) -> bool {
         Some(b'+' | b'-') => &token[1..],
         _ => token,
     };
-    let lower: Vec<u8> = body.iter().map(u8::to_ascii_lowercase).collect();
     let digits = |from: usize| {
-        lower[from..]
+        body[from..]
             .iter()
             .take_while(|b| b.is_ascii_digit())
             .count()
@@ -108,7 +111,7 @@ pub(super) fn is_number_token(token: &[u8]) -> bool {
     let whole = digits(at);
     at += whole;
     let mut fraction = 0;
-    if lower.get(at) == Some(&b'.') {
+    if body.get(at) == Some(&b'.') {
         at += 1;
         fraction = digits(at);
         at += fraction;
@@ -116,9 +119,10 @@ pub(super) fn is_number_token(token: &[u8]) -> bool {
     if whole == 0 && fraction == 0 {
         return false;
     }
-    if matches!(lower.get(at), Some(b'e')) {
+    // The exponent's letter in either case, as decNumber reads it.
+    if matches!(body.get(at), Some(b'e' | b'E')) {
         at += 1;
-        if matches!(lower.get(at), Some(b'+' | b'-')) {
+        if matches!(body.get(at), Some(b'+' | b'-')) {
             at += 1;
         }
         let exponent = digits(at);
@@ -127,7 +131,7 @@ pub(super) fn is_number_token(token: &[u8]) -> bool {
         }
         at += exponent;
     }
-    at == lower.len()
+    at == body.len()
 }
 
 /// `check_literal`'s refusal of a finished bare token, or the pending kind it yields.
@@ -166,7 +170,11 @@ pub(super) fn string_token_fault(token: &[u8]) -> Option<&'static str> {
 
 /// `found_string`'s checks on a finished string token (escapes, surrogate pairs, controls).
 fn check_string(token: &[u8]) -> Result<(), Stop> {
-    let mut at = 0;
+    // The bytes before the first backslash or control byte pass: found at once, as most strings
+    // have neither (#7987: the streaming reader checks every string it reads here).
+    let Some(mut at) = token.iter().position(|&byte| byte == b'\\' || byte < 0x20) else {
+        return Ok(());
+    };
     while at < token.len() {
         let byte = token[at];
         at += 1;

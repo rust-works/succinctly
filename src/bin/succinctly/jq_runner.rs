@@ -8257,11 +8257,10 @@ fn read_inputs(
     // #5498: a program that asks for the `--stream` events as it goes reads them from the files a
     // chunk at a time, as jq does, and not from their bytes read whole first.
     if stream_read_in_chunks(args, track_eof) {
-        let (files, readers, unopened_tail, tail_is_source, bom_cuts) =
-            match open_chunked_inputs(&files) {
-                Ok(opened_inputs) => opened_inputs,
-                Err(e) => return Ok(Err(e)),
-            };
+        let (files, readers, unopened_tail, tail_is_source) = match open_chunked_inputs(&files) {
+            Ok(opened_inputs) => opened_inputs,
+            Err(e) => return Ok(Err(e)),
+        };
         opened.clone_from(&files);
         let locations =
             InputLocations::new(files.iter().map(|p| Some(input_display_name(p))).collect());
@@ -8285,8 +8284,7 @@ fn read_inputs(
                 files: tags,
                 reader: crate::cli::jq_stream_errors::Reader::from_source(Box::new(
                     crate::cli::jq_stream_errors::ChunkedSources::new(readers)
-                        .with_tail(unopened_tail, tail_is_source)
-                        .with_bom_cuts(bom_cuts),
+                        .with_tail(unopened_tail, tail_is_source),
                 )),
                 raise_errors: !args.stream_errors,
             });
@@ -8802,7 +8800,10 @@ fn read_inputs(
     // What the model needs of the sources as read, should the loop below meet a trigger.
     let model_sources = model_read::SourcesAsRead::of(model_route, &raw_bytes);
     // `--seq` keeps the mark: its reader removes it as jq's does, and reacts to one that breaks off.
-    let bom_cuts = if json_input_mode {
+    // So does the stream reader (#7987, step 9b): the reader model matches the mark itself, its
+    // share of the first read included.
+    let stream_reader_reads = json_input_mode && (args.stream_errors || stream_by_reader);
+    let bom_cuts = if json_input_mode && !stream_reader_reads {
         // #5291: jq skips a BOM at the start of its input.
         strip_leading_json_bom(raw_bytes.iter_mut().map(|(_, raw)| raw))
     } else {
@@ -8820,9 +8821,6 @@ fn read_inputs(
         let broken = raw_bytes.iter().any(|(_, raw)| mark.breaks_in(raw));
         BROKEN_MARK_STREAM.with(|flag| flag.set(broken));
     }
-    // #7569: the stream reader's chunks of these sources held the cut bytes.
-    crate::cli::jq_stream_errors::STREAM_BOM_LEADS
-        .with(|leads| leads.borrow_mut().clone_from(&bom_cuts));
     // #4305: jq reads every input file as one byte stream, so a token still open at the end of
     // a file continues in the next one.
     // `--validate` is strict per file (an empty file is rejected too), so it reads the files as
@@ -9242,9 +9240,15 @@ fn read_inputs(
     // can produce what the program reads.
     if (args.stream_errors || stream_by_reader) && json_input_mode {
         if args.validate {
-            for (file_idx, raw) in &raw_bytes {
+            // The text past the mark jq skips at the front of the stream (#5291), which the reader
+            // reads with it.
+            let cuts = crate::cli::front_matter::stream_bom_cuts(
+                raw_bytes.iter().map(|(_, raw)| raw.as_slice()),
+            );
+            for (at, (file_idx, raw)) in raw_bytes.iter().enumerate() {
                 let filename = file_idx.map(|idx| input_display_name(&files[idx]));
-                validate_json_input(raw, filename.as_deref())?;
+                let text = &raw[crate::cli::front_matter::bom_cut_at(&cuts, at)..];
+                validate_json_input(text, filename.as_deref())?;
             }
         }
         let mut locations =
@@ -9428,7 +9432,7 @@ fn read_inputs(
         let mut values = read.values;
         let mut value_locations = read.locations;
         // `--slurp` closes its array at the call that reads jq 1.8.2's closing refill
-        // ([`jq_stream_errors::slurp_sources`], #7523, #7807), so what that call left behind comes out
+        // ([`jq_stream_errors::slurp`], #7523, #7807), so what that call left behind comes out
         // after the array as inputs of their own.
         let inside = read.inside;
         let after_array = args.slurp.then(|| {
@@ -10111,7 +10115,7 @@ fn read_inputs(
                 // #7807: that includes a bare number or literal straight before the stream's last
                 // byte, an opener (`1[`), which jq 1.7.1 put in the array before the error (#6004):
                 // jq 1.8.2 reads the closing refill before it closes the array, and meets the fault
-                // there ([`jq_stream_errors::slurp_sources`]).
+                // there ([`jq_stream_errors::slurp`]).
                 if args.slurp {
                     if let Some(error) = &parse_error {
                         let malformed = MalformedJsonError::new(error.clone());
@@ -12295,7 +12299,6 @@ type ChunkedInputs = (
     Vec<crate::cli::jq_stream_errors::Opener>,
     crate::cli::jq_stream_errors::Tail,
     bool,
-    Vec<usize>,
 );
 
 /// Wraps `open` so that the reader, on reaching the source, first says what jq says of the files
@@ -12328,24 +12331,20 @@ fn report_lazy_open_failures(failures: &[InputFileOpenError]) {
 /// open is reported and left out, as [`read_input_files`] does (#5472).
 ///
 /// Each file is probed with a read of its first bytes and closed, so a file that opens but cannot
-/// be read (a directory) fails here with the message `std::fs::read` gave, and the BOM jq skips at
-/// the front of its input (#5291) is found on the first source that has bytes. The reader opens
+/// be read (a directory) fails here with the message `std::fs::read` gave. The reader opens
 /// each file when it gets to it and drops it when it is read, so a run over many files holds one.
 /// A pipe or socket named by path is the exception (#7295), and since #7737 a device (a terminal named
 /// as `/dev/pts/N` or `/dev/stdin`): it cannot be opened again or seeked, so the probe's handle is kept
 /// (until the reader gets to it) and read on from the probe.
 /// Stdin is read for its first bytes and kept.
 ///
-/// Each opener reads its source from its first byte, a BOM included: the last element is how many
-/// of each opener's first bytes are the mark, which the reader skips once it has read them in its
-/// first `fgets` chunk of the source, as jq's parser skips them (#7569). The mark may be cut across
-/// the first sources with bytes (#7566), and a stream that ends inside it is empty input (#7454).
+/// Each opener reads its source from its first byte, a BOM included: the reader model matches the
+/// mark as jq's parser does, in the first `fgets` read of the source (#7569), across the first
+/// sources with bytes (#7566), and a stream that ends inside it is empty input (#7454).
 fn open_chunked_inputs(files: &[PathBuf]) -> Result<ChunkedInputs> {
     let mut opened = Vec::with_capacity(files.len());
     let mut openers: Vec<crate::cli::jq_stream_errors::Opener> =
         Vec::with_capacity(files.len().max(1));
-    // Each opener's first bytes, for the cuts.
-    let mut fronts: Vec<Vec<u8>> = Vec::new();
     if files.is_empty() {
         let pushed_back = STDIN_PUSHBACK.with(|slot| slot.borrow_mut().take());
         let mut stdin =
@@ -12360,12 +12359,11 @@ fn open_chunked_inputs(files: &[PathBuf]) -> Result<ChunkedInputs> {
                 Vec::new()
             })
         };
-        let cuts = crate::cli::front_matter::stream_bom_cuts([head.as_slice()]);
         openers.push(Box::new(move || {
             let rest = std::io::Cursor::new(head).chain(stdin);
             Ok(Box::new(std::io::BufReader::with_capacity(64 * 1024, rest)))
         }));
-        return Ok((opened, openers, Vec::new(), false, cuts));
+        return Ok((opened, openers, Vec::new(), false));
     }
     // The files that would not open since the last one that did: said when the reader reaches
     // the next source, or its end (#6485).
@@ -12380,7 +12378,6 @@ fn open_chunked_inputs(files: &[PathBuf]) -> Result<ChunkedInputs> {
             } else {
                 (Vec::new(), false)
             };
-            fronts.push(bytes[..bytes.len().min(3)].to_vec());
             opened.push(path.clone());
             openers.push(report_unopened_before(
                 std::mem::take(&mut unopened),
@@ -12418,7 +12415,6 @@ fn open_chunked_inputs(files: &[PathBuf]) -> Result<ChunkedInputs> {
             .map_err(|e| InputFileOpenError::from_io(path, &e, at + 1 == files.len()));
         match probed {
             Ok((head, kept)) => {
-                fronts.push(head.clone());
                 let path = path.clone();
                 opened.push(path.clone());
                 openers.push(report_unopened_before(
@@ -12447,9 +12443,6 @@ fn open_chunked_inputs(files: &[PathBuf]) -> Result<ChunkedInputs> {
                 // it stops at.
                 note_open_failure_at(opened.len());
                 opened.push(path.clone());
-                // A source with no bytes, which the mark goes on past (#7842: the cuts are taken
-                // by opener, so every opener has a front).
-                fronts.push(Vec::new());
                 // jq counts the failure when its read of the directory fails, and says so on the
                 // read after it: the run fails once the reader gets here, whether or not it goes on.
                 openers.push(report_unopened_before(
@@ -12468,7 +12461,6 @@ fn open_chunked_inputs(files: &[PathBuf]) -> Result<ChunkedInputs> {
             Err(e) if at + 1 < files.len() => {
                 note_open_failure_at(opened.len());
                 opened.push(path.clone());
-                fronts.push(Vec::new());
                 openers.push(report_unopened_before(
                     std::mem::take(&mut unopened),
                     Box::new(move || {
@@ -12489,9 +12481,6 @@ fn open_chunked_inputs(files: &[PathBuf]) -> Result<ChunkedInputs> {
     let tail_is_source = unopened
         .last()
         .is_some_and(|failure| !failure.is_directory());
-    // The reader takes source `n`'s cut by its opener's index (#7842).
-    debug_assert_eq!(fronts.len(), openers.len());
-    let cuts = crate::cli::front_matter::stream_bom_cuts(fronts.iter().map(Vec::as_slice));
     // #6531: and `input_filename` names it from there on, once `get_inputs` hands it to the
     // locations.
     if let Some(failure) = unopened.last().filter(|_| tail_is_source) {
@@ -12515,7 +12504,7 @@ fn open_chunked_inputs(files: &[PathBuf]) -> Result<ChunkedInputs> {
         });
         Vec::new()
     };
-    Ok((opened, openers, tail, tail_is_source, cuts))
+    Ok((opened, openers, tail, tail_is_source))
 }
 
 /// Whether the probe's handle on a source is the one the reader reads on: a source that gives its
@@ -19179,7 +19168,7 @@ impl WalkedSeqInputs {
 /// the sources' bytes, and what its source indices mean.
 struct LazyStreamInputs {
     reader:
-        crate::cli::jq_stream_errors::Reader<Box<dyn crate::cli::jq_stream_errors::RefillSource>>,
+        crate::cli::jq_stream_errors::Reader<Box<dyn crate::cli::jq_stream_errors::StreamSource>>,
     /// The file each source was read from, as `get_inputs` tags its values.
     files: Vec<Option<usize>>,
     /// The tag of the last source, which the end of the stream names.
@@ -19221,8 +19210,8 @@ fn stream_reader_producer(lazy: LazyStreamInputs) -> jq::InputProducer {
 }
 
 /// One read of [`stream_reader_producer`]'s queue.
-fn stream_reader_produce<R: crate::cli::jq_stream_errors::RefillSource>(
-    reader: &mut crate::cli::jq_stream_errors::Reader<R>,
+fn stream_reader_produce<S: crate::cli::jq_stream_errors::StreamSource>(
+    reader: &mut crate::cli::jq_stream_errors::Reader<S>,
     files: &[Option<usize>],
     last_source: u32,
     raise_errors: bool,
@@ -20340,7 +20329,7 @@ fn slurp_documents(
             }
             // #7807: a bare token straight before the stream's last byte, an opener (`1[`), is no
             // exception: jq 1.7.1 put it in the array before the error (#6004), and jq 1.8.2 meets
-            // the fault before it closes the array ([`jq_stream_errors::slurp_sources`]).
+            // the fault before it closes the array ([`jq_stream_errors::slurp`]).
             return Err(SlurpFailure::Unsplittable(slurp_fault(
                 files, idx, read, origin,
             )));
