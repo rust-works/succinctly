@@ -2370,6 +2370,7 @@ fn fake_live() -> Option<usize> {
 /// holds over the allocator's live bytes (#8064's third review). A first document earns no
 /// credit, as what a run frees itself and the allocator keeps is memory the process holds.
 #[test]
+#[cfg(feature = "std")] // the credit is kept for the thread, which needs `std`
 fn memory_the_allocator_kept_does_not_refuse_the_next_document_8064() {
     let filter = "def h($a; $n): if $n == 0 then ($a | length) else \
                   h($a + [[range(1000)]]; $n - 1) end; h([]; .)";
