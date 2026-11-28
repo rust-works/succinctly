@@ -4196,6 +4196,8 @@ A message that reads its position therefore answers what `msg as $m | error($m)`
 - `with(..; f)` runs `f` at a descendant before the root here, where yq starts at the root (`with(..; . |= error(.))` over `a: 1` / `b: 5` is `Error: 1` here and the root's empty message in yq), so `with(..; error(key))` is `Error: aborted` in yq, whose root has no key, and `Error: a` here;
 - an update over several targets raises at its first target here and at its last in yq (`.[] |= error(.)` is `Error: 1` here and `Error: 5` in yq), so `.[] |= error(key)` is `Error: a` here and `Error: b` in yq.
 A message that is an array or a mapping is printed as its JSON text here and as an empty message in yq (`.b | error(path)` is `Error: ["b"]` here and `Error: ` in yq), as for any such message (`error([1])`).
+A collect that reads the position under a head that may be absent keeps its members as written when the head lands on one node (`.x | [.[] | select(key != "q")]` prints `- {s: 1} # keep`, as yq does), and re-renders them when it lands on several, as it did before #8080: `.[] | .x | [.[] | select(key != "q")]` over two items, each `x: {q: ..., r: {s: 1} # keep}`, prints `- s: 1` here and `- {s: 1} # keep` in yq.
+`map_values(f)` and `with_entries(f)` whose body reads its position only inside an `error` still run at each member's position over owned copies, so a body that answers re-renders the members, as on main (`.m | map_values(. // error(key))` over `m: {a: {p: 1} # c1}` prints `a` as the block mapping `p: 1`, where yq prints `a: {p: 1} # c1`).
 Pinned by `tests/yq_cli/i8080.rs`.
 
 ### An operand's evaluation context — a context-free stage re-emits against an empty context (#2540, #2588)
