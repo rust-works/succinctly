@@ -39950,15 +39950,15 @@ fn path_context_single_native(expr: &Expr) -> bool {
         }
         // #8080: `eval_single`'s and `eval_each_generic`'s `Expr::Error` arms
         // evaluate a message that reads the position with the cursor, so the
-        // call is native when its message is. Without this arm the `_` below
-        // called every such call non-native once `needs_path_context` counted
-        // the message's reads, and a `//` whose right side is `error(key)`
-        // left the cursor route (`alternative_stays_cursor_native`) even when
-        // the error never fires: `(.x // error(key)) | .a` re-rendered
-        // `{b: 1} # c` as `b: 1`.
-        Expr::Error(Some(message)) => {
-            !needs_path_context(message) || path_context_single_native(message)
-        }
+        // call is native whatever its message holds -- the answer this
+        // function gave before `needs_path_context` counted a message's reads,
+        // when the `_` below always called it native. Asking the message
+        // instead sent a `//` whose right side is `error(...)` off the cursor
+        // route (`alternative_stays_cursor_native`) even when the error never
+        // fires: `(.x // error(key)) | .a`, and `(.x // error(getpath([key])))
+        // | .a` for a message built from a construct this list does not name,
+        // re-rendered `{b: 1} # c` as `b: 1`.
+        Expr::Error(Some(_)) => true,
         // spine 2416 (identity pass): anything that reads no path context at
         // all is native enough -- the cursor it may drop on the way through
         // `eval_on_owned` is one nothing inside it asks for, and where its

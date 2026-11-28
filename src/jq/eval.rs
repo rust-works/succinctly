@@ -4089,9 +4089,11 @@ pub(crate) fn needs_path_context_outside_errors(expr: &Expr) -> bool {
 }
 
 /// [`needs_path_context`], and with `in_errors == false` [`needs_path_context_outside_errors`]:
-/// one definition, so the two answers cannot drift apart. Only the routing answer is remembered on
-/// pipes, definitions and shared arguments (#3455, #3886); the other is walked, and is asked only
-/// where the routing answer is `true`.
+/// one definition, so the two answers cannot drift apart. Both are remembered on definitions and
+/// shared arguments, which a call graph reaches from every call site (#3455): unremembered, a
+/// graph of definitions that each call the one before twice cost two to the depth per ask. Only the
+/// routing answer is remembered on pipes (#3886); the other walks a pipe's stages, which a tree
+/// holds once, and is asked only where the routing answer is `true`.
 fn path_context_reads(expr: &Expr, in_errors: bool) -> bool {
     let reads = |e: &Expr| path_context_reads(e, in_errors);
     match expr {
@@ -4328,7 +4330,9 @@ fn path_context_reads(expr: &Expr, in_errors: bool) -> bool {
             (if in_errors {
                 def.needs_path_context_or_init(needs_path_context)
             } else {
-                reads(&def.body)
+                def.needs_path_context_outside_errors_or_init(|body| {
+                    path_context_reads(body, false)
+                })
             }) || args.iter().any(reads)
         }
         // Transparent: a `Shared` is its inner expression as far as
@@ -4336,7 +4340,9 @@ fn path_context_reads(expr: &Expr, in_errors: bool) -> bool {
         // the argument, so a chain is walked once rather than per link
         // (#3287).
         Expr::Shared(inner) if in_errors => inner.needs_path_context_or_init(needs_path_context),
-        Expr::Shared(inner) => reads(inner),
+        Expr::Shared(inner) => {
+            inner.needs_path_context_outside_errors_or_init(|arg| path_context_reads(arg, false))
+        }
         // `EXPR as $v | body` (#1663): neither `expr` nor `body` navigate
         // away from the caller's own position -- `eval_as` evaluates both
         // against the same `value` -- so a `key`/`parent`/`file_index`
@@ -182335,6 +182341,57 @@ mod touched_edge_cases_2999 {
             }
             assert_eq!(levels, m, "every level was reached through its caller");
         }
+    }
+
+    /// #8080: `needs_path_context_outside_errors` remembers its answer on every definition as
+    /// the routing answer does. In a graph of definitions that each call the one below twice
+    /// (`if . == null then f0 else f0 end`) with every read inside an `error`, nothing cuts the
+    /// walk short, so an unremembered one costs two to the depth: 2^24 bodies per ask here.
+    #[test]
+    fn needs_path_context_outside_errors_remembers_a_doubled_def_graph_8080() {
+        let m = 25;
+        let names: Vec<String> = (0..m).map(|i| format!("f{i}")).collect();
+        let bodies: Vec<String> = (0..m)
+            .map(|i| {
+                if i == 0 {
+                    ". // error(key)".to_string()
+                } else {
+                    format!("if . == null then f{p} else f{p} end", p = i - 1)
+                }
+            })
+            .collect();
+        let defs: Vec<(&str, &str)> = names
+            .iter()
+            .zip(&bodies)
+            .map(|(n, b)| (n.as_str(), b.as_str()))
+            .collect();
+        let bound = bind_through_spine(&spine_node(&defs, parse(&format!("f{}", m - 1)).unwrap()));
+
+        let started = std::time::Instant::now();
+        assert!(needs_path_context(&bound));
+        assert!(!needs_path_context_outside_errors(&bound));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
+
+        // Every level answers from its own memo; each body above the leaf is an `if` of calls.
+        let mut call = &*bound;
+        let mut levels = 0;
+        while let Expr::DefCall { def, .. } = call {
+            assert!(
+                !def.needs_path_context_outside_errors_or_init(|_| unreachable!(
+                    "answered from the memo"
+                ))
+            );
+            levels += 1;
+            let Expr::If { then_branch, .. } = &def.body else {
+                break;
+            };
+            call = then_branch;
+        }
+        assert_eq!(levels, m, "every level was reached through its caller");
     }
 
     /// #3455: only a definition's *body* is remembered. The arguments of a
