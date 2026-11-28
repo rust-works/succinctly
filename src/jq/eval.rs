@@ -44887,9 +44887,7 @@ fn yq_mapping_numbers_as_keys<S: EvalSemantics>(
             (
                 Some(OwnedValue::Object(_)),
                 OwnedValue::Int(_) | OwnedValue::Float(_) | OwnedValue::NumberLiteral(..),
-            ) if !is_out_of_range_integer_literal(part) => {
-                OwnedValue::String(yq_scalar_text::<S>(part)?.into_owned().into())
-            }
+            ) => OwnedValue::String(yq_scalar_text::<S>(part)?.into_owned().into()),
             _ => part.clone(),
         };
         at = match (at, &part) {
@@ -44903,22 +44901,6 @@ fn yq_mapping_numbers_as_keys<S: EvalSemantics>(
         out.push(part);
     }
     Some(out)
-}
-
-/// Whether `part` is a decimal integer written past `i64` (`99999999999999999999`, `-9999...`),
-/// which the parser keeps as a float of that text. yq refuses the literal (`strconv.ParseInt:
-/// parsing "99999999999999999999": value out of range`), so a rename through it keeps the number,
-/// which [`static_path_expr`] declines past 2^53, and refuses as before #8070 rather than renaming
-/// the key of that text. A float spelled as one (`1e20`) is not this. A document's number of that
-/// spelling is the same value here, so `.m[.k]` over `k: 99999999999999999999` refuses too, where
-/// yq renames.
-fn is_out_of_range_integer_literal(part: &OwnedValue) -> bool {
-    let OwnedValue::NumberLiteral(NumberRepr::Float(_), text) = part else {
-        return false;
-    };
-    // A hex literal past `i64` is refused by the parser already, with yq's own sentence.
-    let digits = text.strip_prefix('-').unwrap_or(text);
-    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// A key rename's target without the branches that go through a slice (#8070), or `None` when every

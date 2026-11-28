@@ -6298,8 +6298,7 @@ its text (`numeric_display_string`, so `==` and `tostring` agree about a compute
   A spelled bracket key indexes a mapping by its text since #7999, as in yq: `.m[0x1] = 9` and `del(.m[01])` reach the keys `0x1` and `01`, not `1`, and a sequence is still indexed by the value (`.s[0x1]` is its second element).
   `key` and `path` after it name that key since #8070 (`.m[0x1] | key` is `"0x1"`, its path `["m","0x1"]`, and a typed `0x1:` key prints `0x1` with the path `["m",1]`), as in yq.
   On a mapping that lacks the key, `path` is the value as in yq (`.m[0x2] | path` is `["m",2]`), but `key` prints the value too (`2`), where yq prints the bracket as written (`0x2`).
-  A float bracket reads by its value, not its text: `.m[1.0] | [key, ., path]` over `1: one` / `1.0: onef` stands on `1:` here, where yq reads the key `1.0` (`[1.0,"onef",["m","1.0"]]`); a rename through it names the key `1.0`, as yq does, so the read and the rename disagree here.
-  A rename through a document number that is a decimal integer past `i64` (`(.m[.k] | key) = "q"` over `k: 99999999999999999999`) is refused, as the literal `.m[99999999999999999999]` is in yq, where yq renames the key of that text.
+  A decimal integer literal past `i64` in a bracket (`.m[99999999999999999999]`) names the key of its text here, for a read, `path`, a write, `del` and a key rename alike, where yq refuses the literal (`strconv.ParseInt: parsing "99999999999999999999": value out of range`); `1e20`, `1.5e300` and a computed float name the key of their own text in both.
   An underscored integer (`1_000`) is a string here, the recorded input-spec divergence.
 - **`split`'s separator literals** ([#4374](https://github.com/rust-works/succinctly/issues/4374)):
   the `{}` literal splits on the text `{}` as in yq (`"a{}b" | split({})` is `["a","b"]`), recognised
