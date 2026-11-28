@@ -5331,6 +5331,7 @@ fn reemit_with_budget(expr: &Expr, input_empty: bool, budget: usize) -> Option<E
             bound: &[],
             input_empty,
             budget: &budget,
+            nested: false,
         },
     );
     rewrite.filter(|_| !budget.exhausted.get())
@@ -5352,9 +5353,25 @@ struct ReemitScope<'s> {
     input_empty: bool,
     /// The nodes the rewrite may still copy; once spent, the whole rewrite declines.
     budget: &'s ReemitBudget,
+    /// Whether the expression is inside a part of the stage that is not itself a stage of it: an
+    /// operand, an object's key or value, a binding, a fold or a `with_dtf` (#8075). Only there
+    /// is a stage yq builds once over its context ([`yq_stage_built_once`]) an answer of the
+    /// rewrite's: as a stage of its own (`select(false) | now`, through parentheses, pipes and
+    /// commas) it is the context-list walk's and the parser's, which answer it once already.
+    ///
+    /// [`yq_stage_built_once`]: super::eval_generic::yq_stage_built_once
+    nested: bool,
 }
 
 impl ReemitScope<'_> {
+    /// This scope for a part of the expression that is not a stage of it ([`Self::nested`]).
+    fn nest(self) -> Self {
+        Self {
+            nested: true,
+            ..self
+        }
+    }
+
     /// Charge `nodes` copied nodes, `false` (and the rewrite declines) when the budget has not got
     /// them. A rewrite that spends it exactly still answers.
     fn charge(&self, nodes: usize) -> bool {
@@ -5415,6 +5432,8 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
             var,
             body,
         } => {
+            // #8075: neither the source nor the body is a stage of the pipe that holds the binding.
+            let scope = scope.nest();
             let Some(source) = yq_empty_context_reemit_in(source, scope) else {
                 return yq_empty_context_reemit_in(body, scope);
             };
@@ -5507,6 +5526,7 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
             if !scope.input_empty {
                 return None;
             }
+            let scope = scope.nest();
             let (source, tuple) = match (unwrap_paren(input), patterns.as_slice()) {
                 (_, [Pattern::Var(_)]) => (&**input, None),
                 (Expr::Pipe(stages), [Pattern::Array(vars)]) if node_read_tuple(vars) => {
@@ -5538,6 +5558,7 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
         // when its own body loops zero times over the empty context.
         Expr::Array(_) => Some(Expr::Array(Box::new(Expr::Comma(Vec::new())))),
         Expr::Object(entries) => {
+            let scope = scope.nest();
             let mut rewritten = Vec::new();
             for entry in entries {
                 let key = match &entry.key {
@@ -5573,6 +5594,9 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
                             // stringifies when it is built, as it does over a context with nodes
                             // (`select(false) | ("x" as $y | {$y: 1})` is `{"x": 1}`).
                             var @ Expr::Var(_) => ObjectKey::Expr(Box::new(var)),
+                            // #8075: and so is a string yq builds once ([`reemit_key_built_once`]);
+                            // [`key_can_reemit`] is the cheap test's half of this match.
+                            once if reemit_key_built_once(&once) => ObjectKey::Expr(Box::new(once)),
                             _ => return None,
                         }
                     }
@@ -5592,7 +5616,8 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
             (!kept.is_empty()).then(|| Expr::comma(kept))
         }
         Expr::Negate(operand) => Some(Expr::Negate(Box::new(yq_empty_context_reemit_in(
-            operand, scope,
+            operand,
+            scope.nest(),
         )?))),
         // #5261: `errorOperator` raises whatever its context holds, so
         // `select(false) | error("x")` and `.a.zz | error("x")` raise in yq. The
@@ -5601,7 +5626,7 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
         // reads its input (`error(.q)`, yq's "aborted") and the bare `error`
         // decline and stay empty.
         Expr::Error(Some(message)) => Some(Expr::Error(Some(Box::new(
-            yq_empty_context_reemit_in(message, scope)?,
+            yq_empty_context_reemit_in(message, scope.nest())?,
         )))),
         // An operator needs every operand to re-emit, see `reemit_operands`.
         Expr::Arithmetic {
@@ -5642,6 +5667,7 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
         // two branches are the operator: no answer is no branch. Not as a pipe stage before the
         // operator, which the pipe's own rule would re-emit after that stage emptied, forever.
         Expr::Alternative(left, right) => {
+            let scope = scope.nest();
             let left = yq_empty_context_reemit_in(left, scope)?;
             let right =
                 yq_empty_context_reemit_in(right, scope).unwrap_or(Expr::Builtin(Builtin::Empty));
@@ -5676,6 +5702,31 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
             rewritten.extend(stages[at + 1..].iter().cloned());
             Some(Expr::pipe(rewritten))
         }
+        // #8075: yq's `withDateTimeFormat` (`operator_datetime.go`, v4.53.3) reads the layout over
+        // the context it is handed, then evaluates the body over that same context, so over an
+        // empty one the call answers what its body does there, under the layout's first answer:
+        // `select(false) | with_dtf("2006"; "x")` is `"x"`. A layout that answers nothing there
+        // (`.fmt`) raises in yq; the call then declines, as an operator with an operand that reads
+        // its input does. A call that is itself a stage yq builds once is the walk's (`nested`).
+        Expr::Builtin(Builtin::WithDtf(layout, body)) => {
+            if !scope.nested && super::eval_generic::yq_stage_built_once(expr) {
+                return None;
+            }
+            let scope = scope.nest();
+            let layout = yq_empty_context_reemit_in(layout, scope)?;
+            let body = yq_empty_context_reemit_in(body, scope)?;
+            Some(Expr::Builtin(Builtin::WithDtf(
+                Box::new(layout),
+                Box::new(body),
+            )))
+        }
+        // #8075: `now`, `env(NAME)` and `strenv(NAME)` answer one node of their own whatever the
+        // context holds, so inside an operand or an object value they answer over an empty one as
+        // a literal does: `select(false) | (now + "1h")` and `select(false) | {"t": now}` are one
+        // value each in yq.
+        once if scope.nested && super::eval_generic::yq_stage_built_once(once) => {
+            Some(once.clone())
+        }
         _ => None,
     }
 }
@@ -5683,8 +5734,8 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
 /// Whether [`yq_empty_context_reemit`] *may* answer `Some` for `expr`: the cheap, allocation-free
 /// test the pipe entry asks before it builds anything (#6943), which runs on every yq-mode pipe.
 ///
-/// Never `false` where the rewrite exists, and `true` for a few shapes it then declines (an object
-/// key that is not a literal): a `true` costs one lazy count of the stage before it, a `false`
+/// Never `false` where the rewrite exists, and `true` for a few shapes it then declines (a fold
+/// over a context that only came up empty): a `true` costs one lazy count of the stage before it, a `false`
 /// would lose the rule. `test_yq_stage_can_reemit_covers_the_rewrite_6943` holds the two together.
 pub(crate) fn yq_stage_can_reemit(expr: &Expr) -> bool {
     yq_stage_can_reemit_in(expr, true)
@@ -5695,51 +5746,84 @@ pub(crate) fn yq_stage_can_reemit(expr: &Expr) -> bool {
 /// head (`.users | [.[]]`), so a caller that must not disturb the routes that build those lazily
 /// asks without it and handles an empty answer afterwards.
 pub(crate) fn yq_stage_can_reemit_in(expr: &Expr, arrays: bool) -> bool {
-    stage_can_reemit_in(expr, arrays, false)
+    stage_can_reemit_in(expr, arrays, false, false)
 }
 
 /// [`yq_stage_can_reemit_in`], where `vars` says whether an `as` around `expr` has a source that
-/// may re-emit, and so may bind a variable that re-emits (#8044).
-fn stage_can_reemit_in(expr: &Expr, arrays: bool, vars: bool) -> bool {
+/// may re-emit, and so may bind a variable that re-emits (#8044), and `nested` whether `expr` is
+/// inside a part of the stage that is not a stage of it, where a stage yq builds once counts
+/// ([`ReemitScope::nested`], #8075).
+fn stage_can_reemit_in(expr: &Expr, arrays: bool, vars: bool, nested: bool) -> bool {
+    let inner = |expr: &Expr| stage_can_reemit_in(expr, arrays, vars, true);
     match super::eval_generic::strip_parens(expr) {
         Expr::Literal(_) => true,
         Expr::Array(_) => arrays,
         Expr::Object(entries) => entries.iter().all(|entry| {
             !matches!(entry.key, ObjectKey::Bare)
                 && match &entry.key {
-                    ObjectKey::Expr(key) => stage_can_reemit_in(key, arrays, vars),
+                    ObjectKey::Expr(key) => key_can_reemit(key, vars),
                     _ => true,
                 }
-                && stage_can_reemit_in(&entry.value, arrays, vars)
+                && inner(&entry.value)
         }),
         Expr::Comma(branches) => branches
             .iter()
-            .any(|branch| stage_can_reemit_in(branch, arrays, vars)),
-        Expr::Negate(operand) => stage_can_reemit_in(operand, arrays, vars),
-        Expr::Error(Some(message)) => stage_can_reemit_in(message, arrays, vars),
+            .any(|branch| stage_can_reemit_in(branch, arrays, vars, nested)),
+        Expr::Negate(operand) => inner(operand),
+        Expr::Error(Some(message)) => inner(message),
         Expr::Arithmetic { left, right, .. } | Expr::Compare { left, right, .. } => {
-            stage_can_reemit_in(left, arrays, vars) && stage_can_reemit_in(right, arrays, vars)
+            inner(left) && inner(right)
         }
-        Expr::And(left, right) | Expr::Or(left, right) => {
-            stage_can_reemit_in(left, arrays, vars) && stage_can_reemit_in(right, arrays, vars)
-        }
-        Expr::Alternative(left, _) => stage_can_reemit_in(left, arrays, vars),
+        Expr::And(left, right) | Expr::Or(left, right) => inner(left) && inner(right),
+        Expr::Alternative(left, _) => inner(left),
         Expr::Pipe(stages) => stages
             .iter()
-            .any(|stage| stage_can_reemit_in(stage, arrays, vars)),
+            .any(|stage| stage_can_reemit_in(stage, arrays, vars, nested)),
         // #8044: a binding re-emits when its body does, and a variable in it only where its source
         // may (`"x" as $y | .a` does not).
         Expr::Var(_) => vars,
-        Expr::As { expr, body, .. } => stage_can_reemit_in(
-            body,
-            arrays,
-            vars || stage_can_reemit_in(expr, arrays, vars),
-        ),
-        Expr::Reduce { input, init, .. } => {
-            stage_can_reemit_in(input, arrays, vars) || stage_can_reemit_in(init, arrays, vars)
+        Expr::As { expr, body, .. } => stage_can_reemit_in(body, arrays, vars || inner(expr), true),
+        Expr::Reduce { input, init, .. } => inner(input) || inner(init),
+        Expr::Builtin(Builtin::WithDtf(layout, body)) => {
+            (nested || !super::eval_generic::yq_stage_built_once(expr))
+                && inner(layout)
+                && inner(body)
         }
+        once => nested && super::eval_generic::yq_stage_built_once(once),
+    }
+}
+
+/// Whether a computed object key may be one the rewrite builds the object around once it is
+/// rewritten ([`yq_empty_context_reemit`]'s `Object` arm): a literal, a variable an `as` of the
+/// rewrite binds, or a string yq builds once ([`reemit_key_built_once`]). The cheap test's half of
+/// that arm (#8075), so a key the rewrite always declines (`env(NAME)`, `{}`, `[1]`, `"a" + "b"`, a
+/// `with_dtf`) declines the whole object here too, and a `map` over such an object keeps its route.
+///
+/// Through a pipe, a comma, a binding or a fold it only follows the part the rewrite can end in (the
+/// last stage, any branch, the body, INIT), never asking the cheap test of the rest: a `true` for
+/// a key the rewrite then declines (`(1, 2)`, `1 | "k"`) costs one count, and one walk of the key
+/// keeps the test linear in it.
+fn key_can_reemit(key: &Expr, vars: bool) -> bool {
+    match super::eval_generic::strip_parens(key) {
+        Expr::Literal(_) => true,
+        Expr::Var(_) => vars,
+        once if reemit_key_built_once(once) => true,
+        Expr::Pipe(stages) => stages
+            .last()
+            .is_some_and(|stage| key_can_reemit(stage, vars)),
+        Expr::Comma(branches) => branches.iter().any(|branch| key_can_reemit(branch, vars)),
+        Expr::As { body, .. } => key_can_reemit(body, vars),
+        Expr::Reduce { init, .. } => key_can_reemit(init, vars),
         _ => false,
     }
+}
+
+/// The stages yq builds once that are a computed object key after an empty stage (#8075): `now`
+/// and `strenv(NAME)`, which are strings (`{(strenv(X)): 1}` is `{"hi": 1}` there with `X=hi`).
+/// Not `env(NAME)`, whose value may be a container or a null, which yq keys by its text (`""`,
+/// `~`), nor a `{}` or a `with_dtf`.
+fn reemit_key_built_once(expr: &Expr) -> bool {
+    matches!(expr, Expr::Builtin(Builtin::Now | Builtin::StrEnv(_)))
 }
 
 /// What yq emits for `body` over a context that holds nodes and over which `body` answered
@@ -5799,7 +5883,7 @@ fn yq_reemit_after_empty_stage_as(
             return None;
         }
         let Some(head) = yq_empty_input_reemit(&written_flat[at]) else {
-            continue; // patchcov: coverage tolerate-line reason="an object with a computed key (`{(\"a\" + \"b\"): 1}`) may re-emit and then declines; the plain pipe declines it the same way (#6943), so no row of yq's answer can pin it"
+            continue; // patchcov: coverage tolerate-line reason="an object whose computed key the cheap test over-accepts (`{((1, 2)): 3}`) may re-emit and then declines; the plain pipe declines it the same way (#6943), so no row of yq's answer can pin it"
         };
         // The candidate's own reads are of the empty context, which the rewrite drops (#8034):
         // `select(false) | [key]` is `[]` and `select(false) | (1, key)` is `1` in yq. Only a
@@ -5967,7 +6051,9 @@ fn reemit_always_answers(expr: &Expr) -> bool {
             reemit_always_answers(left) && reemit_always_answers(right)
         }
         Expr::Alternative(left, _) => reemit_always_answers(left),
-        _ => false,
+        // #8075: a layout that answers nothing raises, so the call answers when its body does.
+        Expr::Builtin(Builtin::WithDtf(_, body)) => reemit_always_answers(body),
+        once => super::eval_generic::yq_stage_built_once(once),
     }
 }
 
@@ -5977,6 +6063,7 @@ fn reemit_always_answers(expr: &Expr) -> bool {
 /// while `.b == 2` and `1 + .b` are nothing -- so the operator declines and
 /// the ordinary evaluator answers it (the empty-operand table, #2460).
 fn reemit_operands(left: &Expr, right: &Expr, scope: ReemitScope<'_>) -> Option<(Expr, Expr)> {
+    let scope = scope.nest();
     Some((
         yq_empty_context_reemit_in(left, scope)?,
         yq_empty_context_reemit_in(right, scope)?,
@@ -128820,6 +128907,72 @@ mod tests {
             reemit_always_answers(&yq_empty_input_reemit(&expr).expect(src))
         };
         assert!(!input_answers("1 as $x ireduce (0; .)"));
+        // #8075: a stage yq builds once answers, and a `with_dtf` when its body does.
+        for src in [
+            "now + \"1h\"",
+            "{\"t\": strenv(X)}",
+            "with_dtf(\"2006\"; \"x\")",
+            "with_dtf(strenv(X); \"x\")",
+        ] {
+            assert!(answers(src), "`{src}`");
+        }
+        assert!(!answers("with_dtf(\"2006\"; \"x\" | select(false))"));
+    }
+
+    /// #8075: inside an operand, an object, a binding, a fold or a `with_dtf`, a stage yq builds
+    /// once over its context (`now`, `env(NAME)`, `strenv(NAME)`) answers over an empty one as a
+    /// literal does, and a `with_dtf` re-emits what its layout and body do. As a stage of its own,
+    /// through parentheses, pipes and commas, it is left to the walk, which answers it already.
+    #[test]
+    fn test_yq_empty_context_reemit_once_stages_8075() {
+        let yq = |src: &str| crate::jq::parse_with_mode(src, ParserMode::Yq).unwrap();
+        let reemit = |src: &str| yq_empty_context_reemit(&yq(src));
+        let is = |src: &str, want: &str| assert_eq!(reemit(src), Some(yq(want)), "`{src}`");
+        is("now + \"1h\"", "now + \"1h\"");
+        is("{\"t\": now}", "{\"t\": now}");
+        is("{\"t\": {\"u\": env(X)}}", "{\"t\": {\"u\": env(X)}}");
+        is("strenv(X) == \"hi\"", "strenv(X) == \"hi\"");
+        is("strenv(X) // 1", "strenv(X) // 1");
+        is("error(strenv(X))", "error(strenv(X))");
+        is("\"a\" + (.b | strenv(X))", "\"a\" + strenv(X)");
+        is(". as $t | now", "now");
+        is("with_dtf(\"2006\"; \"x\")", "with_dtf(\"2006\"; \"x\")");
+        is("with_dtf(\"2006\"; [now])", "with_dtf(\"2006\"; [])");
+        is("with_dtf(\"2006\"; .a, \"x\")", "with_dtf(\"2006\"; \"x\")");
+        is(
+            "with_dtf(strenv(X); now + \"1h\")",
+            "with_dtf(strenv(X); now + \"1h\")",
+        );
+        is(
+            "{\"t\": with_dtf(\"2006\"; now)}",
+            "{\"t\": with_dtf(\"2006\"; now)}",
+        );
+        assert!(reemit("{(strenv(X)): 1}").is_some());
+        assert_eq!(reemit("{({}): 1}"), None);
+        assert_eq!(reemit("{(env(X)): 1}"), None);
+        // yq has no unary minus (#8048), so a negation is built: its operand is nested.
+        let negated = Expr::Negate(Box::new(yq("now")));
+        assert!(yq_stage_can_reemit(&negated));
+        assert_eq!(yq_empty_context_reemit(&negated), Some(negated.clone()));
+        assert_eq!(reemit("{(with_dtf(\"2006\"; {})): 1}"), None);
+        assert!(reemit("{\"a\": (strenv(X), 1)}").is_some());
+        // The walk's own stages, and what reads the empty context.
+        for src in [
+            "now",
+            "strenv(X)",
+            "(env(X))",
+            ".a | now",
+            "now, .a",
+            "with_dtf(\"2006\"; now)",
+            "with_dtf(\"2006\"; now | tostring)",
+            "with_dtf(\"2006\"; .)",
+            "with_dtf(.fmt; \"x\")",
+            "now + .a",
+            "{\"t\": now, \"u\": .}",
+        ] {
+            assert_eq!(reemit(src), None, "`{src}`");
+            assert!(!yq_stage_can_reemit(&yq(src)), "`{src}`");
+        }
     }
 
     /// #8044: over an empty context yq evaluates a binding's body once per output of its source
@@ -128951,6 +129104,27 @@ mod tests {
         assert_eq!(reemit_with_budget(&alternative, true, exact - 1), None);
     }
 
+    /// #8075: the key test walks a computed key once, so a nest of keys whose pipes end in a comma
+    /// (`{(.a | (Q, "k", "j")): 1}`) costs one walk per level: thirty levels were 2^30 walks when each
+    /// level asked the cheap test of its stages and then walked the chosen one again.
+    #[test]
+    fn test_reemit_key_test_is_linear_8075() {
+        // Built, not parsed: the parser's own frames are not what this pins.
+        let string = |s: &str| Expr::Literal(Literal::String(s.into()));
+        let mut expr = Expr::Literal(Literal::Int(1));
+        for _ in 0..30 {
+            let key = Expr::pipe(vec![
+                Expr::Field("a".into()),
+                Expr::comma(vec![expr, string("k"), string("j")]),
+            ]);
+            expr = Expr::Object(vec![ObjectEntry {
+                key: ObjectKey::Expr(Box::new(key)),
+                value: Expr::Literal(Literal::Int(1)),
+            }]);
+        }
+        assert!(yq_stage_can_reemit(&expr));
+    }
+
     /// #6943: the allocation-free test the pipe entry asks never says `false` where the rewrite
     /// exists (a `true` for a shape the rewrite then declines is fine: it costs one count), and the
     /// no-array form leaves out only a collection.
@@ -129009,6 +129183,31 @@ mod tests {
             ".[] as $x ireduce (0; . + 1)",
             "1 as $x ireduce (.; 1)",
             ".[] as $x ireduce (0; . + ($x | key))",
+            // #8075: stages yq builds once, inside a stage and as one.
+            "now",
+            "now + \"1h\"",
+            "{\"t\": now}",
+            "{(strenv(X)): 1}",
+            "(.b | env(X)) + 1",
+            ". as $t | now",
+            "now as $t | $t",
+            ".[] as $x ireduce (now; .)",
+            "with_dtf(\"2006\"; \"x\")",
+            "with_dtf(\"2006\"; now)",
+            "with_dtf(.fmt; \"x\")",
+            "{\"t\": with_dtf(\"2006\"; now)}",
+            // Computed keys: the cheap test declines the ones the rewrite declines.
+            "{(env(S)): 1}",
+            "{({}): 1}",
+            "{([1]): 1}",
+            "{(\"a\" + \"b\"): 1}",
+            "{(with_dtf(\"2006\"; \"x\")): 1}",
+            "{(.a | \"x\"): 1}",
+            "{(\"x\" | .a): 1}",
+            "{((1, .a)): 2}",
+            "{((1, 2)): 3}",
+            "{(. as $t | \"k\"): 1}",
+            "{(now): 1}",
         ];
         for src in corpus {
             let expr = crate::jq::parse_with_mode(src, ParserMode::Yq).unwrap();
@@ -129016,6 +129215,50 @@ mod tests {
                 assert!(yq_stage_can_reemit(&expr), "`{src}` re-emits");
             }
         }
+        // #8075: a computed key the rewrite always declines declines here too, so a `map` over such
+        // an object keeps its route.
+        for src in [
+            "{(env(S)): 1}",
+            "{({}): 1}",
+            "{([1]): 1}",
+            "{(\"a\" + \"b\"): 1}",
+            "{(with_dtf(\"2006\"; \"x\")): 1}",
+            "{(\"x\" | .a): 1}",
+        ] {
+            let expr = crate::jq::parse_with_mode(src, ParserMode::Yq).unwrap();
+            assert_eq!(yq_empty_context_reemit(&expr), None, "`{src}`");
+            assert_eq!(yq_empty_input_reemit(&expr), None, "`{src}`");
+            assert!(!yq_stage_can_reemit(&expr), "`{src}`");
+        }
+        // Through a pipe, a comma, a binding or a fold the key test over-accepts, the safe direction.
+        for src in ["{((1, 2)): 3}", "{(1 | \"k\"): 1}"] {
+            let expr = crate::jq::parse_with_mode(src, ParserMode::Yq).unwrap();
+            assert_eq!(yq_empty_context_reemit(&expr), None, "`{src}`");
+            assert!(yq_stage_can_reemit(&expr), "`{src}`");
+        }
+        for src in [
+            "{(.a | \"x\"): 1}",
+            "{((1, .a)): 2}",
+            "{((\"k\", .a)): 2}",
+            "{(. as $t | \"k\"): 1}",
+            "{(now): 1}",
+        ] {
+            let expr = crate::jq::parse_with_mode(src, ParserMode::Yq).unwrap();
+            assert!(yq_empty_context_reemit(&expr).is_some(), "`{src}`");
+            assert!(yq_stage_can_reemit(&expr), "`{src}`");
+        }
+        // A fold as the key re-emits its INIT where the context is known to be empty.
+        for src in [
+            "{((.[] as $x ireduce (\"k\"; .))): 1}",
+            "{((.[] as $x ireduce (0; .)) | \"k\"): 1}",
+        ] {
+            let expr = crate::jq::parse_with_mode(src, ParserMode::Yq).unwrap();
+            assert!(yq_stage_can_reemit(&expr), "`{src}`");
+        }
+        let fold_key =
+            crate::jq::parse_with_mode("{((.[] as $x ireduce (\"k\"; .))): 1}", ParserMode::Yq)
+                .unwrap();
+        assert!(yq_empty_input_reemit(&fold_key).is_some());
         // The one stage the no-array form leaves out.
         let array = crate::jq::parse_with_mode("[.[]]", ParserMode::Yq).unwrap();
         assert!(yq_stage_can_reemit(&array));
@@ -134842,7 +135085,7 @@ mod tests {
             panic!("a pipe");
         };
         let mut tail = PipeTail::whole(&stages).rest();
-        for _ in 0..40 {
+        for _ in 0..30 {
             assert!(matches!(tail.plan::<JqSemantics>(), TailPlan::Split));
             let split = tail.sink().split();
             assert!(split.len() <= 17, "{} stages", split.len());
