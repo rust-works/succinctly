@@ -5594,13 +5594,9 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
                             // stringifies when it is built, as it does over a context with nodes
                             // (`select(false) | ("x" as $y | {$y: 1})` is `{"x": 1}`).
                             var @ Expr::Var(_) => ObjectKey::Expr(Box::new(var)),
-                            // #8075: and so is a string yq builds once (`{(strenv(X)): 1}` is
-                            // `{"hi": 1}` there with `X=hi`). Not `env(NAME)`, whose value may be a
-                            // container or a null, which yq keys by its text (`""`, `~`), nor a
-                            // `{}` or a `with_dtf` around one.
-                            once @ Expr::Builtin(Builtin::Now | Builtin::StrEnv(_)) => {
-                                ObjectKey::Expr(Box::new(once))
-                            }
+                            // #8075: and so is a string yq builds once ([`reemit_key_built_once`]);
+                            // [`key_can_reemit`] is the cheap test's half of this match.
+                            once if reemit_key_built_once(&once) => ObjectKey::Expr(Box::new(once)),
                             _ => return None,
                         }
                     }
@@ -5738,8 +5734,8 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
 /// Whether [`yq_empty_context_reemit`] *may* answer `Some` for `expr`: the cheap, allocation-free
 /// test the pipe entry asks before it builds anything (#6943), which runs on every yq-mode pipe.
 ///
-/// Never `false` where the rewrite exists, and `true` for a few shapes it then declines (an object
-/// key that is not a literal): a `true` costs one lazy count of the stage before it, a `false`
+/// Never `false` where the rewrite exists, and `true` for a few shapes it then declines (a fold
+/// over a context that only came up empty): a `true` costs one lazy count of the stage before it, a `false`
 /// would lose the rule. `test_yq_stage_can_reemit_covers_the_rewrite_6943` holds the two together.
 pub(crate) fn yq_stage_can_reemit(expr: &Expr) -> bool {
     yq_stage_can_reemit_in(expr, true)
@@ -5765,7 +5761,7 @@ fn stage_can_reemit_in(expr: &Expr, arrays: bool, vars: bool, nested: bool) -> b
         Expr::Object(entries) => entries.iter().all(|entry| {
             !matches!(entry.key, ObjectKey::Bare)
                 && match &entry.key {
-                    ObjectKey::Expr(key) => inner(key),
+                    ObjectKey::Expr(key) => key_can_reemit(key, arrays, vars),
                     _ => true,
                 }
                 && inner(&entry.value)
@@ -5795,6 +5791,45 @@ fn stage_can_reemit_in(expr: &Expr, arrays: bool, vars: bool, nested: bool) -> b
         }
         once => nested && super::eval_generic::yq_stage_built_once(once),
     }
+}
+
+/// Whether a computed object key is one the rewrite builds the object around once it is rewritten
+/// ([`yq_empty_context_reemit`]'s `Object` arm): a literal, a variable an `as` of the rewrite binds,
+/// or a string yq builds once ([`reemit_key_built_once`]). The cheap test's half of that arm, so
+/// the two decline the same keys (#8075): a key whose rewrite is anything else (`env(NAME)`, `{}`,
+/// `[1]`, `"a" + "b"`, a `with_dtf`) declines the whole object.
+fn key_can_reemit(key: &Expr, arrays: bool, vars: bool) -> bool {
+    let inner = |expr: &Expr| stage_can_reemit_in(expr, arrays, vars, true);
+    match super::eval_generic::strip_parens(key) {
+        Expr::Literal(_) => true,
+        Expr::Var(_) => vars,
+        once if reemit_key_built_once(once) => true,
+        // A pipe is rewritten to its first re-emitting stage and the stages after it, so it is a key
+        // only when that stage is its last.
+        Expr::Pipe(stages) => match stages.iter().position(inner) {
+            Some(at) => at + 1 == stages.len() && key_can_reemit(&stages[at], arrays, vars),
+            None => false,
+        },
+        // A comma keeps the branches that re-emit, so it is a key only when one is left.
+        Expr::Comma(branches) => {
+            let mut kept = branches.iter().filter(|branch| inner(branch));
+            match (kept.next(), kept.next()) {
+                (Some(only), None) => key_can_reemit(only, arrays, vars),
+                _ => false,
+            }
+        }
+        // A binding whose source re-emits nothing is its body's rewrite.
+        Expr::As { expr, body, .. } => !inner(expr) && key_can_reemit(body, arrays, vars),
+        _ => false,
+    }
+}
+
+/// The stages yq builds once that are a computed object key after an empty stage (#8075): `now`
+/// and `strenv(NAME)`, which are strings (`{(strenv(X)): 1}` is `{"hi": 1}` there with `X=hi`).
+/// Not `env(NAME)`, whose value may be a container or a null, which yq keys by its text (`""`,
+/// `~`), nor a `{}` or a `with_dtf`.
+fn reemit_key_built_once(expr: &Expr) -> bool {
+    matches!(expr, Expr::Builtin(Builtin::Now | Builtin::StrEnv(_)))
 }
 
 /// What yq emits for `body` over a context that holds nodes and over which `body` answered
@@ -129146,12 +129181,47 @@ mod tests {
             "with_dtf(\"2006\"; now)",
             "with_dtf(.fmt; \"x\")",
             "{\"t\": with_dtf(\"2006\"; now)}",
+            // Computed keys: the cheap test declines the ones the rewrite declines.
+            "{(env(S)): 1}",
+            "{({}): 1}",
+            "{([1]): 1}",
+            "{(\"a\" + \"b\"): 1}",
+            "{(with_dtf(\"2006\"; \"x\")): 1}",
+            "{(.a | \"x\"): 1}",
+            "{(\"x\" | .a): 1}",
+            "{((1, .a)): 2}",
+            "{((1, 2)): 3}",
+            "{(. as $t | \"k\"): 1}",
+            "{(now): 1}",
         ];
         for src in corpus {
             let expr = crate::jq::parse_with_mode(src, ParserMode::Yq).unwrap();
             if yq_empty_context_reemit(&expr).is_some() || yq_empty_input_reemit(&expr).is_some() {
                 assert!(yq_stage_can_reemit(&expr), "`{src}` re-emits");
             }
+        }
+        // #8075: exactly, for a computed key, so a `map` over one keeps its route.
+        for src in [
+            "{(env(S)): 1}",
+            "{({}): 1}",
+            "{([1]): 1}",
+            "{(\"a\" + \"b\"): 1}",
+            "{(with_dtf(\"2006\"; \"x\")): 1}",
+            "{(\"x\" | .a): 1}",
+            "{((1, 2)): 3}",
+        ] {
+            let expr = crate::jq::parse_with_mode(src, ParserMode::Yq).unwrap();
+            assert_eq!(yq_empty_context_reemit(&expr), None, "`{src}`");
+            assert!(!yq_stage_can_reemit(&expr), "`{src}`");
+        }
+        for src in [
+            "{(.a | \"x\"): 1}",
+            "{((1, .a)): 2}",
+            "{(. as $t | \"k\"): 1}",
+            "{(now): 1}",
+        ] {
+            let expr = crate::jq::parse_with_mode(src, ParserMode::Yq).unwrap();
+            assert!(yq_empty_context_reemit(&expr).is_some(), "`{src}`");
         }
         // The one stage the no-array form leaves out.
         let array = crate::jq::parse_with_mode("[.[]]", ParserMode::Yq).unwrap();

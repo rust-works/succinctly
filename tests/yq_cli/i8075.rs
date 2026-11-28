@@ -275,7 +275,7 @@ const BODY_ROWS: &[(&str, &str)] = &[
 ];
 
 /// A `map` body, printed as JSON: yq keeps the input's flow style on the sequence `map` builds,
-/// which is #6801's recorded difference.
+/// which the list walk's `map` does not (a recorded difference).
 const MAP_ROWS: &[(&str, &str)] = &[
     (
         ".x | map(select(false) | (strenv(X) + \"a\"))",
@@ -335,7 +335,7 @@ fn several_documents_answer_once_each_8075() -> Result<()> {
 /// Recorded in limitations.md: a key from `env(NAME)` is not answered after an empty stage (yq keys a
 /// container by `""`, a null by `~`), where `strenv(NAME)` is; a stage before the re-emitting one
 /// that raises over the empty context is skipped (yq raises `aborted`), as it is before a literal;
-/// and a `map` body answered through the list walk is printed in block style (#6801).
+/// and a `map` body answered through the list walk is printed in block style.
 const RECORDED_ROWS: &[(&[&str], &str, &str)] = &[
     (JSON, "[.x[] | select(false) | {(env(M)): 1}]", "[]\n"),
     (JSON, "[.x[] | select(false) | {(env(S)): 1}]", "[]\n"),
