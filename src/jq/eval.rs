@@ -4071,6 +4071,31 @@ pub(crate) fn json_truthiness<W>(value: &StandardJson<'_, W>) -> Result<bool, Ev
 
 /// Check if an expression contains PathNoArg, Parent, or Key builtins that need path context.
 pub(crate) fn needs_path_context(expr: &Expr) -> bool {
+    path_context_reads(expr, true)
+}
+
+/// [`needs_path_context`] without the reads inside an `error` message (#8080).
+///
+/// `error(msg)` evaluates `msg` at the stage's own input, so its reads need the position as much
+/// as any operand's do, and every route asks [`needs_path_context`], which counts them. A question
+/// that is about the *values* a stage reads rather than about routing asks this instead, and keeps
+/// the answer it had before #8080 made a message's reads count: the empty-stage re-emit
+/// ([`yq_reemit_after_empty_stage_as`]) declines after a stage that reads its position, because the
+/// node it re-emits has none, and a later `error(key)` reads that node and raises `aborted` in yq.
+/// The two differ only for an expression holding such a message, so the memoised answer decides
+/// first and the walk below is paid only where it can differ.
+pub(crate) fn needs_path_context_outside_errors(expr: &Expr) -> bool {
+    needs_path_context(expr) && path_context_reads(expr, false)
+}
+
+/// [`needs_path_context`], and with `in_errors == false` [`needs_path_context_outside_errors`]:
+/// one definition, so the two answers cannot drift apart. Both are remembered on definitions and
+/// shared arguments, which a call graph reaches from every call site (#3455): unremembered, a
+/// graph of definitions that each call the one before twice cost two to the depth per ask. Only the
+/// routing answer is remembered on pipes (#3886); the other walks a pipe's stages, which a tree
+/// holds once, and is asked only where the routing answer is `true`.
+fn path_context_reads(expr: &Expr, in_errors: bool) -> bool {
+    let reads = |e: &Expr| path_context_reads(e, in_errors);
     match expr {
         Expr::Builtin(Builtin::PathNoArg) => true,
         Expr::Builtin(Builtin::Parent) => true,
@@ -4089,22 +4114,18 @@ pub(crate) fn needs_path_context(expr: &Expr) -> bool {
         // pipe through path-context evaluation instead of losing it (#715;
         // this closes a pre-existing gap for `key`/`document_index` too,
         // e.g. `.[] | select(key >= 1)` previously produced no output).
-        Expr::Compare { left, right, .. } => needs_path_context(left) || needs_path_context(right),
+        Expr::Compare { left, right, .. } => reads(left) || reads(right),
         // `*`-merge (`select(file_index==0) * select(file_index==1)`) is the
         // other headline `--eval-all` idiom (#715) -- both operands need the
         // same recursion as `Compare` above.
-        Expr::Arithmetic { left, right, .. } => {
-            needs_path_context(left) || needs_path_context(right)
-        }
+        Expr::Arithmetic { left, right, .. } => reads(left) || reads(right),
         // Same reasoning as `Compare`/`Arithmetic` above (#1405): a
         // `key`/`parent`/`file_index` can hide inside either operand of
         // `and`/`or` too, e.g. `key == "a" and true`. Confirmed live this
         // gap was previously reachable: `.a | (key == "a" and true)` gave
         // `false` instead of `true` (`key` alone, outside the `and`,
         // resolved correctly, isolating the gap to this arm being missing).
-        Expr::And(left, right) | Expr::Or(left, right) => {
-            needs_path_context(left) || needs_path_context(right)
-        }
+        Expr::And(left, right) | Expr::Or(left, right) => reads(left) || reads(right),
         // `//` (#2782, #2665 item 1): the same reasoning as `and`/`or` just
         // above -- a `key`/`parent`/`file_index` can sit in either operand,
         // and without this arm a pipe whose only read is inside a `//` was
@@ -4116,14 +4137,14 @@ pub(crate) fn needs_path_context(expr: &Expr) -> bool {
         // detached literal and truncated a multi-output left side to its
         // first output -- so it lands together with that arm's rewrite
         // (`eval_generic::eval_owned_identity_alternative`).
-        Expr::Alternative(left, right) => needs_path_context(left) || needs_path_context(right),
+        Expr::Alternative(left, right) => reads(left) || reads(right),
         // Same reasoning as `Arithmetic` above: a `key`/`file_index` can
         // hide inside unary minus's single operand too, e.g.
         // `-(file_index)` (#1100). Without this arm the whole pipe reports
         // `needs_path_context == false` and silently falls back to
         // `eval_single`'s 0-stub `file_index` instead of erroring or
         // resolving correctly.
-        Expr::Negate(inner) => needs_path_context(inner),
+        Expr::Negate(inner) => reads(inner),
         // #2698: a `range` bound reads position exactly as a `Negate` operand
         // does, and `eval_single` now evaluates all three bounds natively
         // from the cursor (`each_range_generic`). Without this arm a `key`
@@ -4135,16 +4156,14 @@ pub(crate) fn needs_path_context(expr: &Expr) -> bool {
         // own `each_range` still stub, because *that* function's bounds
         // carry no position frame -- tracked as #2803.
         Expr::Range { from, to, step } => {
-            needs_path_context(from)
-                || to.as_deref().is_some_and(needs_path_context)
-                || step.as_deref().is_some_and(needs_path_context)
+            reads(from) || to.as_deref().is_some_and(reads) || step.as_deref().is_some_and(reads)
         }
-        Expr::Builtin(Builtin::Select(cond)) => needs_path_context(cond),
+        Expr::Builtin(Builtin::Select(cond)) => reads(cond),
         // `map(f)` needs the same recursion as `Select` above -- e.g.
         // `map(select(file_index == 0))`, previously silently stubbed to 0
         // for every element instead of resolving or erroring (#715
         // follow-up).
-        Expr::Builtin(Builtin::Map(f)) => needs_path_context(f),
+        Expr::Builtin(Builtin::Map(f)) => reads(f),
         // `map_values(f)`/`with_entries(f)` (#2471, gate reason 1 of spine
         // 2416): the same recursion as `Builtin::Map` above, and the same
         // omission it had before #715 -- `.a | map_values(key)` was never
@@ -4157,7 +4176,7 @@ pub(crate) fn needs_path_context(expr: &Expr) -> bool {
         // to the container's key. `map_family_body`/
         // `eval_map_family_positioned` (`eval_generic.rs`) are what answer
         // these instead.
-        Expr::Builtin(Builtin::MapValues(f) | Builtin::WithEntries(f)) => needs_path_context(f),
+        Expr::Builtin(Builtin::MapValues(f) | Builtin::WithEntries(f)) => reads(f),
         // `.b = key` (#2471, gate reason 1 of spine 2416): an assignment's
         // right-hand side is evaluated against the assignment's own input --
         // `eval_assign` hands it the same `value` the whole stage received --
@@ -4175,7 +4194,7 @@ pub(crate) fn needs_path_context(expr: &Expr) -> bool {
         // therefore left where it was -- unrouted, and answered exactly as
         // before -- rather than routed to a resolver that would refuse it.
         //
-        Expr::Assign { value, .. } => needs_path_context(value),
+        Expr::Assign { value, .. } => reads(value),
         // `.b |= key` (#2522). `|=` is the one operator whose right side
         // stands *at the target*, not at the stage's input (yq v4.53.3:
         // `.a | .b |= key` is `{"b":"b","e":2}`, where `.a | .b = key` is
@@ -4185,7 +4204,7 @@ pub(crate) fn needs_path_context(expr: &Expr) -> bool {
         // where the assignment's input itself sits -- reaches it, via
         // the deleted eager path-context evaluator's own arm. Without it,
         // `.a | .b |= path` answers `["b"]` instead of `["a","b"]`.
-        Expr::Update { filter, .. } => needs_path_context(filter),
+        Expr::Update { filter, .. } => reads(filter),
         // `.b += key` (#2522). A compound assignment evaluates its right side
         // *once, against the assignment's input* -- `eval_compound_assign`
         // splices the resulting value into the `. op v` filter it builds --
@@ -4195,26 +4214,35 @@ pub(crate) fn needs_path_context(expr: &Expr) -> bool {
         // `{"b":0,"e":2}`). `//=` is not real yq syntax at all, and is
         // admitted for internal consistency with the `|=` it desugars to,
         // the same judgement `eval_alternative_assign` already records.
-        Expr::CompoundAssign { value, .. } | Expr::AlternativeAssign { value, .. } => {
-            needs_path_context(value)
-        }
+        Expr::CompoundAssign { value, .. } | Expr::AlternativeAssign { value, .. } => reads(value),
+        // `error(msg)` (#8080): the message is evaluated against the stage's
+        // own input, so a `key`/`path`/`parent` inside it reads that input's
+        // position, exactly as `key as $k | error($k)` does. Without this arm
+        // a pipe whose only read is inside the message was never routed with
+        // position: `.b | error(key)` raised `aborted` (the message produced
+        // nothing) and `.b | error(path | join("."))` raised `""`, where yq
+        // v4.53.3 raises `b` for both. The routes already had `Expr::Error`
+        // arms (`path_context_resolvable`, the rewriter, the walk step, the
+        // owned identity pipe); none was ever asked.
+        Expr::Error(Some(message)) if in_errors => reads(message),
         // Remembered on the pipe (#3886): a pipe nested in another stage is
         // walked once, not on every ask of the stage holding it.
-        Expr::Pipe(exprs) => pipe_needs_path_context(exprs),
-        Expr::Paren(inner) => needs_path_context(inner),
-        Expr::Optional(inner) => needs_path_context(inner),
+        Expr::Pipe(exprs) if in_errors => pipe_needs_path_context(exprs),
+        Expr::Pipe(exprs) => exprs.iter().any(reads),
+        Expr::Paren(inner) => reads(inner),
+        Expr::Optional(inner) => reads(inner),
         // `first(expr)`/`last(expr)` (#2074): same reasoning as `Limit`
         // above -- whatever the wrapped expression needs, the wrapper
         // needs too. Paired with matching arms in
         // the deleted eager path-context evaluator, the same pairing
         // `Label` (#715) and `FuncDef` (#1306) each required.
-        Expr::FirstExpr(inner) | Expr::LastExpr(inner) => needs_path_context(inner),
-        Expr::Comma(exprs) => exprs.iter().any(needs_path_context),
+        Expr::FirstExpr(inner) | Expr::LastExpr(inner) => reads(inner),
+        Expr::Comma(exprs) => exprs.iter().any(reads),
         // `[key]`/`[parent]`/`[file_index]` (#1302): an array literal is
         // still just "collect this inner expression's outputs", the same
         // reasoning as `Comma` above -- whatever the wrapped expression
         // needs, the `[...]` wrapper needs too.
-        Expr::Array(inner) => needs_path_context(inner),
+        Expr::Array(inner) => reads(inner),
         // `{"x": key}` / `{(key): 1}` (#1332's other half, closed by #2473 --
         // gate reason 3 of spine 2416): object construction is the same
         // "evaluate these expressions at my own position" shape as `Array`
@@ -4233,10 +4261,10 @@ pub(crate) fn needs_path_context(expr: &Expr) -> bool {
         // (`eval_generic.rs`) gained matching arms in the same change, so the
         // absent and owned-identity routes accept what this now sends them.
         Expr::Object(entries) => entries.iter().any(|entry| {
-            needs_path_context(&entry.value)
+            reads(&entry.value)
                 || match &entry.key {
                     ObjectKey::Literal(_) | ObjectKey::Bare => false,
-                    ObjectKey::Expr(key) => needs_path_context(key),
+                    ObjectKey::Expr(key) => reads(key),
                 }
         }),
         // `getpath([key])` (#2253): same reasoning as `IndexExpr`'s `key`
@@ -4244,36 +4272,35 @@ pub(crate) fn needs_path_context(expr: &Expr) -> bool {
         // only through `getpath`'s own path argument (not downstream of it)
         // would route the whole pipe through the plain evaluator, missing
         // path context entirely rather than just reporting a stale position.
-        Expr::Builtin(Builtin::GetPath(path_expr)) => needs_path_context(path_expr),
-        Expr::IndexExpr { target, key } => needs_path_context(target) || needs_path_context(key),
+        Expr::Builtin(Builtin::GetPath(path_expr)) => reads(path_expr),
+        Expr::IndexExpr { target, key } => reads(target) || reads(key),
         Expr::SliceExpr { target, start, end } => {
-            needs_path_context(target)
-                || start.as_deref().is_some_and(needs_path_context)
-                || end.as_deref().is_some_and(needs_path_context)
+            reads(target)
+                || start.as_deref().is_some_and(reads)
+                || end.as_deref().is_some_and(reads)
         }
         Expr::If {
             cond,
             then_branch,
             else_branch,
-        } => {
-            needs_path_context(cond)
-                || needs_path_context(then_branch)
-                || needs_path_context(else_branch)
-        }
-        Expr::Try { expr, catch } => {
-            needs_path_context(expr) || catch.as_ref().is_some_and(|c| needs_path_context(c))
-        }
+        } => reads(cond) || reads(then_branch) || reads(else_branch),
+        Expr::Try { expr, catch } => reads(expr) || catch.as_ref().is_some_and(|c| reads(c)),
         // `label $x | ...` is otherwise inert wrt path context, but a
         // `key`/`document_index`/`file_index` inside its body still needs
         // the same recursion as `If`/`Try` above -- without it,
         // `label $out | file_index` silently dropped path context (#715
         // follow-up).
-        Expr::Label { body, .. } => needs_path_context(body),
+        Expr::Label { body, .. } => reads(body),
         // `"...\(key)..."` (#1334): the same reasoning as `Array` above --
         // a string interpolation slot is still just "evaluate this
         // expression", so whatever it needs, the surrounding string needs
         // too. Literal parts obviously never need it.
-        Expr::StringInterpolation(parts) => string_interpolation_needs_path_context(parts),
+        Expr::StringInterpolation(parts) if in_errors => {
+            string_interpolation_needs_path_context(parts)
+        }
+        Expr::StringInterpolation(parts) => parts
+            .iter()
+            .any(|part| matches!(part, StringPart::Expr(inner) if reads(inner))),
         // `def name(params): body; then` (#1306): the def itself doesn't
         // need path context, but `then` might reference `key`/`parent`/...
         // directly (`def f: 5; f, key`), and so might `body` if `then`
@@ -4285,7 +4312,7 @@ pub(crate) fn needs_path_context(expr: &Expr) -> bool {
         // substitution to see. Not covered by #1306's own repros, so left
         // as a known gap rather than paying for a full
         // `expand_func_calls` just to answer this routing question.
-        Expr::FuncDef { body, then, .. } => needs_path_context(body) || needs_path_context(then),
+        Expr::FuncDef { body, then, .. } => reads(body) || reads(then),
         // #1371: same reasoning as `FuncDef` above, one step further along.
         // By the time a call has been bound, the definition is reachable from
         // the node itself, so the "does `then` ever call `name`" guess that
@@ -4300,21 +4327,29 @@ pub(crate) fn needs_path_context(expr: &Expr) -> bool {
         // per level beneath each ask. Only the body is: `args` belong to this
         // call site.
         Expr::DefCall { def, args, .. } => {
-            def.needs_path_context_or_init(needs_path_context)
-                || args.iter().any(needs_path_context)
+            (if in_errors {
+                def.needs_path_context_or_init(needs_path_context)
+            } else {
+                def.needs_path_context_outside_errors_or_init(|body| {
+                    path_context_reads(body, false)
+                })
+            }) || args.iter().any(reads)
         }
         // Transparent: a `Shared` is its inner expression as far as
         // evaluation -- and therefore routing -- is concerned. Remembered on
         // the argument, so a chain is walked once rather than per link
         // (#3287).
-        Expr::Shared(inner) => inner.needs_path_context_or_init(needs_path_context),
+        Expr::Shared(inner) if in_errors => inner.needs_path_context_or_init(needs_path_context),
+        Expr::Shared(inner) => {
+            inner.needs_path_context_outside_errors_or_init(|arg| path_context_reads(arg, false))
+        }
         // `EXPR as $v | body` (#1663): neither `expr` nor `body` navigate
         // away from the caller's own position -- `eval_as` evaluates both
         // against the same `value` -- so a `key`/`parent`/`file_index`
         // inside either one needs the same ambient context the caller has.
         // This is the single most common trigger for this whole bug class:
         // `.a.b | . as $x | parent(1)` previously silently stubbed to `{}`.
-        Expr::As { expr, body, .. } => needs_path_context(expr) || needs_path_context(body),
+        Expr::As { expr, body, .. } => reads(expr) || reads(body),
         // `. as PATTERN | body` (#1765): same reasoning as `Expr::As` above,
         // for destructuring `as` -- but gated to the single-pattern case,
         // matching the dedicated evaluation arm below exactly (code review:
@@ -4333,7 +4368,7 @@ pub(crate) fn needs_path_context(expr: &Expr) -> bool {
             expr,
             patterns,
             body,
-        } => patterns.len() == 1 && (needs_path_context(expr) || needs_path_context(body)),
+        } => patterns.len() == 1 && (reads(expr) || reads(body)),
         // `limit(n; expr)` (#1765, item 2 of #1663's own remaining-gaps
         // list): `expr` doesn't navigate away from the caller's own
         // position (`eval_limit` evaluates it against the same `value`
@@ -4357,7 +4392,7 @@ pub(crate) fn needs_path_context(expr: &Expr) -> bool {
         // legitimately `null`/root-equivalent either way), and any real
         // navigation before `limit` already creates the enclosing `Pipe`
         // this arm needs.
-        Expr::Limit { expr, .. } => needs_path_context(expr),
+        Expr::Limit { expr, .. } => reads(expr),
         // `reduce EXPR as PATTERN (INIT; UPDATE)` / `foreach EXPR as
         // PATTERN (INIT; UPDATE[; EXTRACT])` (#1765, item 3 of #1663's own
         // remaining-gaps list): `input`/`INIT` both evaluate against the
@@ -4380,20 +4415,20 @@ pub(crate) fn needs_path_context(expr: &Expr) -> bool {
         // still reaches `eval_generic.rs`'s own generic-fallback dispatch
         // directly. Left unaddressed for the identical reason `Limit`'s
         // own arm gives: no observably-wrong repro exists for that case.
-        Expr::Reduce { input, init, .. } => needs_path_context(input) || needs_path_context(init),
-        Expr::Foreach { input, init, .. } => needs_path_context(input) || needs_path_context(init),
+        Expr::Reduce { input, init, .. } => reads(input) || reads(init),
+        Expr::Foreach { input, init, .. } => reads(input) || reads(init),
         // #2968: the short-circuiting consumers have native, cursor-threaded
         // arms on both generic routes now, so a read inside their arguments
         // is a read this pipe has to route with position. `cond` is
         // rebound to each `gen` output (`walk::reads_ambient_value`'s own
         // arm), but a read there still needs *a* position, so it counts.
-        Expr::Builtin(Builtin::IsEmpty(f) | Builtin::UpperIn(f)) => needs_path_context(f),
+        Expr::Builtin(Builtin::IsEmpty(f) | Builtin::UpperIn(f)) => reads(f),
         Expr::Builtin(
             Builtin::AnyCond(a, b)
             | Builtin::AllCond(a, b)
             | Builtin::UpperInSrc(a, b)
             | Builtin::Skip(a, b),
-        ) => needs_path_context(a) || needs_path_context(b),
+        ) => reads(a) || reads(b),
         // #2658: the same for the five constructs that joined them --
         // `any(cond)`/`all(cond)`'s `cond` stands at each element, `isvalid`'s
         // `f` at the stage's own input, and a loop's `cond`/`update` at the
@@ -4405,10 +4440,8 @@ pub(crate) fn needs_path_context(expr: &Expr) -> bool {
             | Builtin::AnyC(f, _)
             | Builtin::AllC(f, _)
             | Builtin::IsValid(f),
-        ) => needs_path_context(f),
-        Expr::Until { cond, update } | Expr::While { cond, update } => {
-            needs_path_context(cond) || needs_path_context(update)
-        }
+        ) => reads(f),
+        Expr::Until { cond, update } | Expr::While { cond, update } => reads(cond) || reads(update),
         _ => false,
     }
 }
@@ -5695,7 +5728,9 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
             // a candidate that reads path context declines when a navigation follows it
             // (`select(false) | (. as $y | [key][0])` is nothing in yq), as
             // [`yq_reemit_after_empty_stage_as`] declines it among a body's own stages.
-            if needs_path_context(&stages[at]) && stages[at + 1..].iter().any(yq_stage_navigates) {
+            if needs_path_context_outside_errors(&stages[at])
+                && stages[at + 1..].iter().any(yq_stage_navigates)
+            {
                 return None;
             }
             let mut rewritten = vec![head];
@@ -5879,7 +5914,12 @@ fn yq_reemit_after_empty_stage_as(
         if !yq_stage_can_reemit(&written_flat[at]) {
             continue;
         }
-        if written_flat[at + 1..].iter().any(needs_path_context) {
+        // Outside an `error` message (#8080): a later `error(key)` reads the re-emitted node, which
+        // has no position, and raises `aborted` in yq (`.b |= (select(false) | 1 | error(key))`).
+        if written_flat[at + 1..]
+            .iter()
+            .any(needs_path_context_outside_errors)
+        {
             return None;
         }
         let Some(head) = yq_empty_input_reemit(&written_flat[at]) else {
@@ -5888,14 +5928,14 @@ fn yq_reemit_after_empty_stage_as(
         // The candidate's own reads are of the empty context, which the rewrite drops (#8034):
         // `select(false) | [key]` is `[]` and `select(false) | (1, key)` is `1` in yq. Only a
         // read the rewrite keeps would stand at the target's position.
-        if needs_path_context(&head) {
+        if needs_path_context_outside_errors(&head) {
             return None;
         }
         // A postfix index is part of the term in yq, so `select(false) | [key][0]` is nothing there
         // and not `[] | .[0]`; the parser spells it as a pipe stage, so a candidate that reads path
         // context declines when a navigation follows it, as it did before #8034 (an explicit
         // `[key] | .[0]`, which yq answers `null`, declines with it: the two parse alike).
-        if needs_path_context(&written_flat[at])
+        if needs_path_context_outside_errors(&written_flat[at])
             && written_flat[at + 1..].iter().any(yq_stage_navigates)
         {
             return None;
@@ -182301,6 +182341,73 @@ mod touched_edge_cases_2999 {
             }
             assert_eq!(levels, m, "every level was reached through its caller");
         }
+    }
+
+    /// #8080: `needs_path_context_outside_errors` remembers its answer on every definition as
+    /// the routing answer does. In a graph of definitions that each call the one below twice
+    /// (`if . == null then f0 else f0 end`) with every read inside an `error`, nothing cuts the
+    /// walk short, so an unremembered one costs two to the depth: 2^24 bodies per ask here.
+    #[test]
+    fn needs_path_context_outside_errors_remembers_a_doubled_def_graph_8080() {
+        let m = 25;
+        let names: Vec<String> = (0..m).map(|i| format!("f{i}")).collect();
+        let bodies: Vec<String> = (0..m)
+            .map(|i| {
+                if i == 0 {
+                    ". // error(key)".to_string()
+                } else {
+                    format!("if . == null then f{p} else f{p} end", p = i - 1)
+                }
+            })
+            .collect();
+        let defs: Vec<(&str, &str)> = names
+            .iter()
+            .zip(&bodies)
+            .map(|(n, b)| (n.as_str(), b.as_str()))
+            .collect();
+        let bound = bind_through_spine(&spine_node(&defs, parse(&format!("f{}", m - 1)).unwrap()));
+
+        let started = std::time::Instant::now();
+        assert!(needs_path_context(&bound));
+        assert!(!needs_path_context_outside_errors(&bound));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
+
+        // Every level answers from its own memo; each body above the leaf is an `if` of calls.
+        let mut call = &*bound;
+        let mut levels = 0;
+        while let Expr::DefCall { def, .. } = call {
+            assert!(
+                !def.needs_path_context_outside_errors_or_init(|_| unreachable!(
+                    "answered from the memo"
+                ))
+            );
+            levels += 1;
+            let Expr::If { then_branch, .. } = &def.body else {
+                break;
+            };
+            call = then_branch;
+        }
+        assert_eq!(levels, m, "every level was reached through its caller");
+    }
+
+    /// #8080: a shared argument remembers `needs_path_context_outside_errors` too, so an argument
+    /// passed down a recursion is walked once. A read inside an `error` message does not count.
+    #[test]
+    fn needs_path_context_outside_errors_remembers_a_shared_argument_8080() {
+        let reads = Expr::shared(Expr::Builtin(Builtin::Key));
+        let in_error = Expr::shared(Expr::Error(Some(Box::new(Expr::Builtin(Builtin::Key)))));
+        assert!(needs_path_context_outside_errors(&reads));
+        assert!(needs_path_context(&in_error));
+        assert!(!needs_path_context_outside_errors(&in_error));
+        // Answered from the memo: a fresh walk through this classifier would say `true`.
+        assert!(matches!(
+            &in_error,
+            Expr::Shared(arg) if !arg.needs_path_context_outside_errors_or_init(|_| true)
+        ));
     }
 
     /// #3455: only a definition's *body* is remembered. The arguments of a

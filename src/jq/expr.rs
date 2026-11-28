@@ -1548,6 +1548,8 @@ pub struct SharedArg {
     /// For a pure argument that is not eager, how it is read (#7870).
     pure_route: core::cell::Cell<Option<PureArgRoute>>,
     needs_path_context: core::cell::Cell<Option<bool>>,
+    /// `eval::needs_path_context_outside_errors` of the contents (#8080).
+    needs_path_context_outside_errors: core::cell::Cell<Option<bool>>,
     retrying_bind: core::cell::Cell<Option<bool>>,
     /// Whether this argument answers at most once (`tail_call::settles`, #7787), remembered so a
     /// closure passed down a recursion is asked once, not at every level.
@@ -1570,6 +1572,7 @@ impl SharedArg {
             eager_width: core::cell::Cell::new(1),
             pure_route: core::cell::Cell::new(None),
             needs_path_context: core::cell::Cell::new(None),
+            needs_path_context_outside_errors: core::cell::Cell::new(None),
             retrying_bind: core::cell::Cell::new(None),
             settles: core::cell::Cell::new(None),
             run: false,
@@ -1611,6 +1614,7 @@ impl SharedArg {
         self.eager.set(None);
         self.pure_route.set(None);
         self.needs_path_context.set(None);
+        self.needs_path_context_outside_errors.set(None);
         self.retrying_bind.set(None);
         self.settles.set(None);
         &mut self.expr
@@ -1648,6 +1652,18 @@ impl SharedArg {
     /// on the first call.
     pub fn needs_path_context_or_init(&self, classify: impl FnOnce(&Expr) -> bool) -> bool {
         memo(&self.needs_path_context, || classify(&self.expr))
+    }
+
+    /// Whether this argument reads path context outside an `error` message
+    /// (`eval::needs_path_context_outside_errors`, #8080), computing it with `classify` on the
+    /// first call, for the reason [`Self::needs_path_context_or_init`] remembers its answer.
+    pub fn needs_path_context_outside_errors_or_init(
+        &self,
+        classify: impl FnOnce(&Expr) -> bool,
+    ) -> bool {
+        memo(&self.needs_path_context_outside_errors, || {
+            classify(&self.expr)
+        })
     }
 
     /// Whether this argument holds a `?//` bind, computing it with
@@ -1841,6 +1857,18 @@ impl FuncDefData {
         memo(&self.needs_path_context.0, || classify(&self.body))
     }
 
+    /// Whether this definition's body reads path context outside an `error` message
+    /// (`eval::needs_path_context_outside_errors`, #8080), computing it with `classify` on the
+    /// first call. Remembered for the reason the routing answer is (#3455): a definition is
+    /// reached from every call to it, so an unremembered walk of a graph of definitions that each
+    /// call the one before twice costs two to the depth per ask.
+    pub fn needs_path_context_outside_errors_or_init(
+        &self,
+        classify: impl FnOnce(&Expr) -> bool,
+    ) -> bool {
+        memo(&self.needs_path_context.1, || classify(&self.body))
+    }
+
     /// Whether a tail-call loop could pass through `body` to a call at its end,
     /// computing it with `classify` on the first call, for jq (`jq`) or yq mode
     /// (#5379). Asked on every call of every `def`, so it is a read of a cell.
@@ -1913,7 +1941,11 @@ impl core::fmt::Debug for FuncDefData {
 /// starts empty rather than inheriting the answer, so a body rewritten after
 /// the copy is never read through an answer computed for the original.
 #[derive(Default)]
-struct PathContextMemo(core::cell::Cell<Option<bool>>);
+struct PathContextMemo(
+    core::cell::Cell<Option<bool>>,
+    /// `eval::needs_path_context_outside_errors` of the body (#8080).
+    core::cell::Cell<Option<bool>>,
+);
 
 /// A [`FuncDefData`]'s remembered answers about its body for the tail-call loop
 /// (#5379): whether the loop can reach a call at the end of it (in jq and in yq
