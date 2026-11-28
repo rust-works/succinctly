@@ -109,31 +109,47 @@ fn jq_interpolation_after_an_empty_stage_is_unchanged_8102() -> Result<()> {
     Ok(())
 }
 
-/// The recorded divergences (`docs/compliance/yq/limitations.md`, "A pipe's empty context list"):
+/// The recorded divergence (`docs/compliance/yq/limitations.md`, "A pipe's empty context list"):
 /// a `map` whose body ends in an interpolation is answered through the list walk, which prints a
-/// flow sequence in block style (#8100), and an `--eval-all` gap that predates #8102. yq v4.53.3's
-/// answer is in each row's comment.
+/// flow sequence in block style (#8100). yq v4.53.3 prints `[a2, a3]`.
 #[test]
 fn an_interpolation_after_an_empty_stage_divergences_8102() -> Result<()> {
-    for (filter, args, expected) in [
-        // yq: `[a2, a3]`.
+    let (stdout, stderr, code) = run_yq_stdin_with_stderr(
+        ".x | map(select(. > 1) | \"a\\(.)\")",
+        "x: [1, 2, 3]\n",
+        &[],
+    )?;
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("- a2\n- a3\n", "", 0)
+    );
+    Ok(())
+}
+
+/// Under `--eval-all`, as without it (yq v4.53.3): `//` after an empty stage answers nothing when its
+/// left side does, and an assignment's right side is the whole list's, which writes the same
+/// string to every document.
+#[test]
+fn an_interpolation_after_an_empty_stage_under_eval_all_8102() -> Result<()> {
+    for (filter, input, expected) in [
+        ("select(false) | (.b // \"x\\(1)\")", "a: 1\n", ""),
         (
-            ".x | map(select(. > 1) | \"a\\(.)\")",
-            &[][..],
-            "- a2\n- a3\n",
+            ".r = (.b | \"x\\(.)\")",
+            "a: 1\n---\nb: 2\n",
+            "{\"a\":1,\"r\":\"x2\"}\n{\"b\":2,\"r\":\"x2\"}\n",
         ),
-        // yq: nothing (`select(false) | (.b // 1)` is `1` here).
         (
-            "select(false) | (.b // \"x\\(1)\")",
-            &["--eval-all"][..],
-            "x1\n",
+            ".r = (.b | \"x\\(.)\")",
+            "a: 1\n---\nc: 3\n",
+            "{\"a\":1,\"r\":\"x\"}\n{\"c\":3,\"r\":\"x\"}\n",
         ),
     ] {
-        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, "x: [1, 2, 3]\n", args)?;
+        let (stdout, stderr, code) =
+            run_yq_stdin_with_stderr(filter, input, &["--eval-all", "-o", "json", "-I0"])?;
         assert_eq!(
             (stdout.as_str(), stderr.as_str(), code),
             (expected, "", 0),
-            "{filter} {args:?}"
+            "{filter} {input:?}"
         );
     }
     Ok(())

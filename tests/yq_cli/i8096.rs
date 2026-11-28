@@ -138,29 +138,61 @@ fn jq_error_after_an_empty_stage_is_unchanged_8096() -> Result<()> {
     Ok(())
 }
 
-/// The recorded divergences (`docs/compliance/yq/limitations.md`, "A pipe's empty context list"):
-/// two `--eval-all` gaps that predate #8096 and that an `error` now reaches. yq v4.53.3's answer is
-/// in each row's comment.
+/// Under `--eval-all` the stage after one that left the list empty sees no node, so it is the
+/// ordinary empty-list rule's, not the together rule's: yq v4.53.3 answers each row the same with
+/// and without `--eval-all`. `select(false) | (.b // 1)` used to answer `1` here.
 #[test]
-fn an_error_after_an_empty_stage_under_eval_all_divergences_8096() -> Result<()> {
-    // yq: nothing. The operator after a head that selects nothing is evaluated over empty
-    // operands here (`select(false) | (.b // 1)` is `1`).
-    let (stdout, stderr, code) = run_yq_stdin_with_stderr(
-        "select(false) | (.b // error(.q))",
-        "a: 1\n",
-        &["--eval-all"],
-    )?;
-    assert_eq!(
-        (stdout.as_str(), stderr.trim_end(), code),
-        ("", "Error: aborted", 1)
-    );
-    // yq: `2`. The right side asks the rule of each document here, and the first one's `.b`
-    // matched nothing.
-    let (stdout, stderr, code) =
-        run_yq_stdin_with_stderr(".r = (.b | error(.))", "a: 1\n---\nb: 2\n", &["--eval-all"])?;
-    assert_eq!(
-        (stdout.as_str(), stderr.trim_end(), code),
-        ("", "Error: aborted", 1)
-    );
+fn an_operator_after_an_empty_stage_under_eval_all_8096() -> Result<()> {
+    for (filter, expected) in [
+        ("select(false) | (.b // 1)", ""),
+        ("select(false) | (.b + 1)", ""),
+        ("select(false) | (.b and true)", ""),
+        ("select(false) | .r = 1", ""),
+        ("select(false) | (.b // error(.q))", ""),
+        ("select(false) | (1 + 1)", "2\n"),
+        ("select(false) | [.]", "[]\n"),
+        ("select(false) | (.[] as $x ireduce (0; . + 1))", "0\n"),
+        ("select(false) | (true and true)", "true\n"),
+    ] {
+        for args in [&[][..], &["--eval-all"][..]] {
+            let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, "a: 1\n", args)?;
+            assert_eq!(
+                (stdout.as_str(), stderr.as_str(), code),
+                (expected, "", 0),
+                "{filter} {args:?}"
+            );
+        }
+    }
+    for args in [&[][..], &["--eval-all"][..]] {
+        let (stdout, stderr, code) =
+            run_yq_stdin_with_stderr("select(false) | (error(.q) // 1)", "a: 1\n", args)?;
+        assert_eq!(
+            (stdout.as_str(), stderr.trim_end(), code),
+            ("", "Error: aborted", 1),
+            "{args:?}"
+        );
+    }
+    Ok(())
+}
+
+/// An `--eval-all` assignment evaluates its right side once over the list of documents in yq, so
+/// a document whose own run raises (an `error` after its stage matched nothing: `aborted`) raises
+/// what the list raised (yq v4.53.3).
+#[test]
+fn an_eval_all_assignment_raises_its_lists_error_8096() -> Result<()> {
+    for (input, message) in [
+        ("a: 1\n---\nb: 2\n", "2"),
+        ("b: 2\n---\na: 1\n", "2"),
+        ("5\n---\nb: 2\n", "2"),
+        ("a: 1\n---\nc: 3\n", "aborted"),
+    ] {
+        let (stdout, stderr, code) =
+            run_yq_stdin_with_stderr(".r = (.b | error(.))", input, &["--eval-all"])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.trim_end(), code),
+            ("", format!("Error: {message}").as_str(), 1),
+            "{input:?}"
+        );
+    }
     Ok(())
 }
