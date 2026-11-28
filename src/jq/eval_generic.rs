@@ -25265,6 +25265,12 @@ enum YqListStage {
     /// context, so both sides are read over the **whole** list and every left output is paired with
     /// every right output, with a short circuit on the left (#7184).
     Boolean,
+    /// `del(T)` over inputs that all carry `EvaluateTogether`, where `T` can answer a document
+    /// itself ([`yq_target_may_yield_its_input`](super::eval::yq_target_may_yield_its_input)): real
+    /// yq's `deleteChildOperator` (`operator_delete.go`, v4.53.3) resolves `T` over the **whole**
+    /// list, walks the matches back to front, and stops at the first one with no parent, removing it
+    /// from the context, so `yq ea 'del(.)'` removes the last document and keeps the others (#8105).
+    Delete,
 }
 
 /// Whether the walk takes an assignment's right side over the list (#7137): there is a slot to hand
@@ -25357,6 +25363,12 @@ fn yq_list_stage(stages: &[Expr], together: bool) -> Option<(usize, YqListStage)
                 }
                 _ if matches!(unwrap_paren(stage), Expr::And(..) | Expr::Or(..)) => {
                     found = Some((i, YqListStage::Boolean));
+                    break;
+                }
+                Expr::Builtin(Builtin::Del(target))
+                    if super::eval::yq_target_may_yield_its_input(target) =>
+                {
+                    found = Some((i, YqListStage::Delete));
                     break;
                 }
                 Expr::Assign { path, value } | Expr::CompoundAssign { path, value, .. }
@@ -25552,6 +25564,12 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             Ok(items) => items,
             Err(flow) => return flow,
         },
+        YqListStage::Delete => {
+            match delete_together::<S, V>(&stages[at], &context, optional, cur) {
+                Ok(items) => items,
+                Err(flow) => return flow,
+            }
+        }
     };
 
     eval_yq_context_pipe::<S, V>(rest, &produced, optional, cur, sink)
@@ -25846,6 +25864,245 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
         );
     }
     Ok(written)
+}
+
+/// `del(T)` over a context list whose entries all carry `EvaluateTogether`, where `T` can answer a
+/// document itself (#8105).
+///
+/// yq's `deleteChildOperator` resolves `T` over the whole list, walks the matches back to front,
+/// deletes each from its parent, and at the first match with no parent removes that node from the
+/// context and stops: the matches before it are kept. A document root is such a match, so
+/// `yq ea 'del(.)'` over three documents keeps the first two, and `del(., .a)` deletes every `.a`
+/// before it removes the last document. Captured against yq v4.53.3.
+///
+/// `T` is split into members ([`yq_del_members`]) in the order yq's walk meets their matches: a
+/// union is branch-major over the list, so every match of a later member comes after every match
+/// of an earlier one, and a member's matches come document by document. The walk therefore stops
+/// at the last document whose root the last root-matching member answers: that document is
+/// removed, the documents after it lose that member's matches, and every document loses the
+/// matches of the members after it. A target with no root match is deleted document by document,
+/// as before.
+///
+/// A target that does not split, or a member that fails on some document, takes the
+/// per-document answer, unless that removes a document of several, which deletes more than yq
+/// may: that is refused rather than guessed.
+fn delete_together<S: EvalSemantics, V: DocumentValue>(
+    stage: &Expr,
+    context: &[YqContextItem<V>],
+    optional: bool,
+    cur: &core::cell::Cell<YqContextTag>,
+) -> Result<Vec<YqContextItem<V>>, Flow> {
+    let Expr::Builtin(Builtin::Del(target)) = unwrap_paren(stage) else {
+        // `yq_list_stage` matched exactly this pattern to pick `at`.
+        // patchcov: coverage tolerate reason="unreachable: yq_list_stage routes only Del here (#8105)"
+        unreachable!("yq_list_stage selects only Del as a delete stage")
+        // patchcov: coverage end
+    };
+    // One document on its own, without the flag, so the stage run on it is not this one again.
+    let alone = |item: &YqContextItem<V>| {
+        YqContextItem::new(
+            item.node.clone(),
+            YqContextTag {
+                together: false,
+                origin: item.tag.origin,
+            },
+        )
+    };
+    let run_alone = |stage: &Expr, item: &YqContextItem<V>| {
+        collect_yq_context::<S, V>(
+            core::slice::from_ref(stage),
+            core::slice::from_ref(&alone(item)),
+            optional,
+            cur,
+        )
+    };
+    let delete = |target: &Expr, item: &YqContextItem<V>| {
+        let del = Expr::Builtin(Builtin::Del(Box::new(target.clone())));
+        run_alone(&del, item)
+            .map(|out| {
+                out.into_iter()
+                    .map(|result| YqContextItem::new(result.node, item.tag))
+                    .collect::<Vec<_>>()
+            })
+            .map_err(Flow::Escaped)
+    };
+    // The answer of each document on its own; refused when it removes one of several.
+    let per_document = || -> Result<Vec<YqContextItem<V>>, Flow> {
+        let mut out = Vec::new();
+        for item in context {
+            let deleted = delete(target, item)?;
+            if deleted.is_empty() && context.len() > 1 {
+                return Err(Flow::Escaped(Control::Error(EvalError::new(String::from(
+                    "del() of a document under --eval-all is not supported for this target (#8105)",
+                )))));
+            }
+            out.extend(deleted);
+        }
+        Ok(out)
+    };
+    let Some(members) = yq_del_members(target) else {
+        return per_document();
+    };
+    // Whether each member answers each document's root, read before anything is deleted, as yq
+    // resolves every match first; `None` for a literal, whose node has no parent wherever it is.
+    let mut answers_root: Vec<Option<Vec<bool>>> = vec_with_capacity(members.len());
+    for member in &members {
+        let Some(member) = member else {
+            answers_root.push(None);
+            continue;
+        };
+        let path = Expr::Builtin(Builtin::Path(Box::new(member.clone())));
+        let mut row = vec_with_capacity(context.len());
+        for item in context {
+            let Ok(paths) = run_alone(&path, item) else {
+                return per_document();
+            };
+            let mut root = false;
+            for found in paths {
+                match generic_item_into_owned::<_, S>(found.to_generic_item()) {
+                    Ok(OwnedValue::Array(steps)) => root |= steps.is_empty(),
+                    // patchcov: coverage tolerate reason="unreachable: path() of a navigation and select chain answers arrays only (#8105)"
+                    _ => return per_document(),
+                    // patchcov: coverage end
+                }
+            }
+            row.push(root);
+        }
+        answers_root.push(Some(row));
+    }
+    // Where the walk stops: the last member with a parentless match, and the document it removes
+    // (`None` for a literal, which is no document of the list).
+    let Some((stop_member, removed)) =
+        answers_root
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(m, row)| match row {
+                None => Some((m, None)),
+                Some(row) => row
+                    .iter()
+                    .rposition(|&root| root)
+                    .map(|document| (m, Some(document))),
+            })
+    else {
+        return per_document();
+    };
+    let mut out = Vec::new();
+    for (document, item) in context.iter().enumerate() {
+        if removed == Some(document) {
+            continue;
+        }
+        // The documents after the removed one also lose the stopping member's matches.
+        let first = match removed {
+            Some(removed) if document > removed => stop_member,
+            _ => stop_member + 1,
+        };
+        // None of these is a literal or answers this document's root, so the delete keeps the
+        // document.
+        let after: Vec<Expr> = members[first..].iter().flatten().cloned().collect();
+        if after.is_empty() {
+            out.push(item.clone());
+            continue;
+        }
+        out.extend(delete(&Expr::comma(after), item)?);
+    }
+    Ok(out)
+}
+
+/// The members of a `del()` target in the order yq's delete walk meets their matches over a
+/// context list (#8105), or `None` for a target this does not split.
+///
+/// A member is a chain of stages that each answer per node, in document order (`.`, keys, indexes,
+/// `.[]`, `..`, a `select` whose condition has no effect of its own and calls no `def`), so its
+/// matches over the list are each document's in turn. A union is branch-major over the list its
+/// input stages left, so `(A, B) | C` is the members `A | C` then `B | C`, and `X | (A, B)` is
+/// `X | A` then `X | B`. A literal that is a whole branch of the outer union is a member of its own
+/// (`None`): its node has no parent, so the walk stops there and removes no document. A slice also
+/// answers a node with no parent (yq's `CreateReplacement`), but where the walk meets it depends on
+/// the node it slices: it does not split.
+fn yq_del_members(target: &Expr) -> Option<Vec<Option<Expr>>> {
+    const MAX_MEMBERS: usize = 64;
+    fn per_node(stage: &Expr) -> bool {
+        match unwrap_paren(stage) {
+            Expr::Identity
+            | Expr::Field(_)
+            | Expr::Index { .. }
+            | Expr::Iterate
+            | Expr::RecursiveDescent => true,
+            Expr::Optional(inner) => per_node(inner),
+            Expr::Pipe(stages) => stages.iter().all(per_node),
+            Expr::IndexExpr { .. } => stage
+                .literal_bracket_key()
+                .map(|(target, _)| target)
+                .or_else(|| stage.spelled_int_bracket().map(|(target, ..)| target))
+                .is_some_and(per_node),
+            Expr::Builtin(Builtin::Select(cond)) => {
+                !crate::jq::walk::uses_input_builtins(cond)
+                    && !crate::jq::walk::can_halt(cond)
+                    && !crate::jq::walk::contains_builtin(cond, |b| {
+                        matches!(
+                            b,
+                            Builtin::Debug
+                                | Builtin::DebugMsg(_)
+                                | Builtin::Stderr
+                                | Builtin::System(..)
+                        )
+                    })
+                    && !crate::jq::walk::any_subexpr(cond, &mut |e| {
+                        matches!(e, Expr::FuncCall { .. })
+                    })
+            }
+            _ => false,
+        }
+    }
+    fn split(expr: &Expr) -> Option<Vec<Vec<Expr>>> {
+        let mut flat: Vec<Expr> = Vec::new();
+        yq_flatten_pipe_stages(core::slice::from_ref(expr), &mut flat);
+        let mut members: Vec<Vec<Expr>> = vec![Vec::new()];
+        for stage in flat {
+            if let Expr::Comma(branches) = &stage {
+                let mut united = Vec::new();
+                for branch in branches.iter() {
+                    for member in split(branch)? {
+                        for prefix in &members {
+                            let mut joined = prefix.clone();
+                            joined.extend(member.iter().cloned());
+                            united.push(joined);
+                        }
+                    }
+                    if united.len() > MAX_MEMBERS {
+                        return None;
+                    }
+                }
+                members = united;
+            } else if per_node(&stage) {
+                for member in &mut members {
+                    member.push(stage.clone());
+                }
+            } else {
+                return None;
+            }
+        }
+        Some(members)
+    }
+    // A literal is a member of its own only as a whole branch of the target's outer union: after a
+    // stage it answers once per input, which may be none.
+    fn outer(expr: &Expr, members: &mut Vec<Option<Expr>>) -> Option<()> {
+        match unwrap_paren(expr) {
+            Expr::Comma(branches) => branches.iter().try_for_each(|b| outer(b, members)),
+            Expr::Literal(_) => {
+                members.push(None);
+                Some(())
+            }
+            other => {
+                members.extend(split(other)?.into_iter().map(|m| Some(Expr::pipe(m))));
+                Some(())
+            }
+        }
+    }
+    let mut members = Vec::new();
+    outer(target, &mut members)?;
+    (members.len() <= MAX_MEMBERS).then_some(members)
 }
 
 /// A pipe over a context list that answered nothing: the first stage that builds a node of its own

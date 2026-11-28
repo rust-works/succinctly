@@ -84636,6 +84636,23 @@ pub fn yq_target_selects_by_node_metadata(target: &Expr, with_calls: bool) -> bo
     any
 }
 
+/// Whether a `del()` target can answer its own input, the document it starts at (#8054, #8105):
+/// `.`, `..` and `select` pass it on, a step down (`.a`, `.[0]`, `.[]`, a slice) does not, a comma
+/// can when a member can, and anything else (`first(..)`, whose yq answer differs from jq's) is taken
+/// to. yq's delete walks the matches of its whole context back to front and stops at the first one
+/// with no parent, so under `--eval-all` such a target removes the last matched document and keeps
+/// the matches before it, which no document answers on its own.
+#[doc(hidden)]
+pub fn yq_target_may_yield_its_input(target: &Expr) -> bool {
+    match unwrap_paren(target) {
+        Expr::Field(_) | Expr::Index { .. } | Expr::Iterate | Expr::Slice { .. } => false,
+        Expr::Optional(inner) => yq_target_may_yield_its_input(inner),
+        Expr::Pipe(stages) => stages.iter().all(yq_target_may_yield_its_input),
+        Expr::Comma(members) => members.iter().any(yq_target_may_yield_its_input),
+        _ => true,
+    }
+}
+
 /// Hands `found` each `select` or `if` condition in `target` that chooses among nodes (#8054): not
 /// one inside the key expression of an index, which computes a key (yq's wildcard key `.ab*` is a
 /// `select` over the mapping's key strings).
