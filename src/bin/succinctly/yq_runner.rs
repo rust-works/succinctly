@@ -8092,13 +8092,11 @@ fn defs_have_effect(defs: &[&Expr]) -> bool {
 
 /// Whether `target` can answer its own input, the document it starts at: `.`, `..` and `select`
 /// pass it on, a step down (`.a`, `.[0]`, `.[]`, a slice) does not, a comma can when a member can,
-/// and anything else is taken to (#8054).
+/// and anything else (`first(..)`, whose yq answer differs from jq's) is taken to (#8054).
 fn may_yield_its_input(target: &Expr) -> bool {
     match strip_parens(target) {
         Expr::Field(_) | Expr::Index { .. } | Expr::Iterate | Expr::Slice { .. } => false,
-        Expr::Optional(inner) | Expr::FirstExpr(inner) | Expr::LastExpr(inner) => {
-            may_yield_its_input(inner)
-        }
+        Expr::Optional(inner) => may_yield_its_input(inner),
         Expr::Pipe(stages) => stages.iter().all(may_yield_its_input),
         Expr::Comma(members) => members.iter().any(may_yield_its_input),
         _ => true,

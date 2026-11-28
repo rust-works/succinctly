@@ -74,6 +74,24 @@ const ROWS: &[(&[&str], &str, &str, &str)] = &[
         QUOTED,
         "a: \"x\"\n",
     ),
+    (
+        &["ea", "-o=json", "-I0"],
+        "del(.[]? | select(style == \"\"))",
+        QUOTED,
+        "{\"a\":\"x\"}\n",
+    ),
+    (
+        &["ea", "-o=json", "-I0"],
+        "del(.c, (.[] | select(style == \"\")))",
+        QUOTED,
+        "{\"a\":\"x\"}\n",
+    ),
+    (
+        &["ea", "-o=json", "-I0"],
+        "del(select(di == 0) | .[] | select(style == \"\"))",
+        QUOTED,
+        "{\"a\":\"x\"}\n",
+    ),
     // Not rerouted: a target that starts at a literal, or whose key is computed (`.b*`, yq's
     // wildcard), answers as yq does on the owned value.
     (
@@ -113,6 +131,13 @@ const ROWS: &[(&[&str], &str, &str, &str)] = &[
         "[del(.e[] | .. | line)]",
         ALIASED,
         "[{\"a\":1,\"b\":1,\"c\":5,\"e\":{}}]\n",
+    ),
+    // A write in a collect the cursor finds empty runs as written, so it still creates `x`.
+    (
+        &["-o=json", "-I0"],
+        "[(.x[] | select(style == \"\")) = \"Z\"]",
+        QUOTED,
+        "[{\"a\":\"x\",\"b\":1,\"x\":[]}]\n",
     ),
     // A collect, a leading `.` and a pipe's first stage hand the write the document.
     (
