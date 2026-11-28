@@ -1550,10 +1550,19 @@ So a `with_dtf` whose `f` holds a stage yq answers once for its whole context, u
 `succinctly yq` follows that through the walk and the parser rewrite above, which look through `with_dtf` to its body (`yq_once_wrapper_body`).
 Stages of the body before its once-stage still run over every node, as in yq: the rewrite cuts `with_dtf(L; P | now)` into `with_dtf(L; P)`, run over each node for its errors, and `with_dtf(L; now)`, answered once, so `[.s[] | with_dtf("2006"; test("A") | now)]` is one value and `[.x[] | with_dtf("2006"; split("x") | now)]` over integers raises `cannot split` in both.
 The three differences recorded for `env(NAME)` hold for such a call too: `limit(1; repeat(1) | with_dtf("2006"; now))` under `--jq-extensions` runs `repeat` to its limit, and `with_dtf("2006"; now) | document_index` over three documents is `0 1 2` here and `0 0 0` in yq.
-Any other body is still read once per node, which differs from yq wherever the body's answer depends on the whole list.
-- **A union in the body** ([#8076](https://github.com/rust-works/succinctly/issues/8076)).
-  `[.x[] | with_dtf("2006"; ., 0)]` over `x: [1, 2, 3]` is `[1,2,3,0,0,0]` in yq, branch-major over the list, and `[1,0,2,0,3,0]` here.
-  `[.x[] | with_dtf("2006"; now, now)]` holds two values in yq and six here.
+Since [#8076](https://github.com/rust-works/succinctly/issues/8076) a body the walk owns over a list runs over the whole context list too, under the layout (`yq_scope_stage`): a union in it, a once-stage after another of its stages, a stage after its first that answers over an empty list, and under `--eval-all` a stage the `EvaluateTogether` flag decides.
+So `[.x[] | with_dtf("2006"; ., 0)]` over `x: [1, 2, 3]` is `[1,2,3,0,0,0]`, branch-major as `[.x[] | (., 0)]` is, `[.x[] | with_dtf("2006"; now, now)] | length` is `2`, and `[.x[] | with_dtf("2006"; select(. > 5) | (strenv(X) + "a"))]` is `["hia"]`, as in yq.
+The body's stages then differ from yq where the same stages written in the pipe do: a `$name` branch is read per node (`"q" as $v | [.x[] | with_dtf("2006"; $v, .)]` holds three `"q"`, one in yq), and over two documents `.x[] | with_dtf("2006"; ., 0)` prints `1 2 0 0 --- 3 0`, as `.x[] | (., 0)` does, where yq writes a second `---` before the last `0`.
+Any other body is still read once per node, which answers the same.
+- **A `map` body** ([#8076](https://github.com/rust-works/succinctly/issues/8076)).
+  `.x | map(with_dtf("2006"; ., 0))` is `[1,2,3,0,0,0]` in yq and `[1,0,2,0,3,0]` here.
+  The parser sends a `map` through the walk only for a body whose own stages the walk takes, and sending this one too would print the result in block style over a flow sequence, as a union body already does ([#8100](https://github.com/rust-works/succinctly/issues/8100)).
+- **A stage after the call that reads where a node stands** ([#8076](https://github.com/rust-works/succinctly/issues/8076)).
+  The walk collects what the body made, which leaves a value it computed with no position, so a call followed by `path`, `key`, `parent` or a metadata getter (`line`, `style`, ...) keeps the per-node route.
+  `[.x[] | with_dtf("2006"; ., 0) | path]` is `[["x",0],["x",1],["x",2],[],[],[]]` in yq and `[["x",0],["x",0],["x",1],["x",1],["x",2],["x",2]]` here.
+- **A write's right side, and a call on the owned-value route.**
+  `.y = [.x[] | with_dtf("2006"; ., 0)]` writes `[1,0,2,0,3,0]` here, as `.y = [.x[] | (., 0)]` does ([#8023](https://github.com/rust-works/succinctly/issues/8023)).
+  A call evaluated over an owned value or at the root, where no pipe hands it a list, runs its body on the owned-value route, which has no list walk: `[with_dtf("2006"; .x[] | (., 0))]` is `[1,0,2,0,3,0]` here, as `[1, 2, 3] | [.[] | (., 0)]` is, and `[1,2,3,0,0,0]` in yq.
 - **A layout that answers nothing over an empty context.**
   Since [#8075](https://github.com/rust-works/succinctly/issues/8075) a call over an empty context answers what its body answers there, under its layout's first answer, as in yq: `[.x[] | select(false) | with_dtf("2006"; "x")]` is `["x"]` and `with_dtf("2006"; [now])` there is `[[]]` in both.
   yq reads the layout over that empty context too, so a layout that reads the node raises `could not get date time format: could not find layout for format_time` there, whatever the body: `select(false) | with_dtf(.fmt; "x")` and `select(false) | with_dtf(.fmt; .)` raise in yq and print nothing here.
