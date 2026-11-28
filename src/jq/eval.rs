@@ -44896,7 +44896,7 @@ fn yq_mapping_numbers_as_keys<S: EvalSemantics>(
                 Some(OwnedValue::Array(items)),
                 OwnedValue::Int(idx) | OwnedValue::NumberLiteral(NumberRepr::Int(idx), _),
             ) => array_slot(items.len(), *idx).and_then(|at| items.get(at)),
-            _ => None,
+            _ => None, // patchcov: coverage tolerate-line reason="defensive: a path() output over the vivified document steps a mapping by a name and a sequence by an integer; a slice path is resolved before this (#8070)"
         };
         out.push(part);
     }
@@ -44920,13 +44920,16 @@ fn concrete_rename_paths<S: EvalSemantics>(
             let OwnedValue::Array(parts) = path else {
                 return None; // patchcov: coverage tolerate-line reason="unreachable: a path() output is always an array (#3188)"
             };
-            let parts = if parts.iter().any(|p| matches!(p, OwnedValue::Object(_))) {
-                resolve_slice_components(parts, doc)?
-            } else {
-                parts.to_vec()
-            };
+            // yq renames nothing through a slice (`(.s[0:1][0][1] | key) = "q"` leaves `s` as it
+            // is in v4.53.3), so a slice path keeps its index steps, which rename nothing on a
+            // mapping, as before #8070.
+            if parts.iter().any(|p| matches!(p, OwnedValue::Object(_))) {
+                return static_path_expr(&OwnedValue::array_from(resolve_slice_components(
+                    parts, doc,
+                )?));
+            }
             static_path_expr(&OwnedValue::array_from(yq_mapping_numbers_as_keys::<S>(
-                &parts, doc,
+                parts, doc,
             )?))
         })
         .collect()

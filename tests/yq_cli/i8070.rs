@@ -289,6 +289,9 @@ fn test_computed_and_nested_integer_brackets_8070() -> Result<()> {
             "m:\n  '1':\n    x: 1\ns:\n  - 'q': a\n  - b\n",
         ),
         ("(.s[0] | key) = \"q\"", nest, &[], nest),
+        // yq renames nothing through a slice, which is a new sequence.
+        ("(.s[0:1][0][1] | key) = \"q\"", nest, &[], nest),
+        ("(.s[0:1] | .[0] | .[1] | key) = \"q\"", nest, &[], nest),
     ])
 }
 

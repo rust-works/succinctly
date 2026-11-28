@@ -37526,11 +37526,9 @@ fn path_context_step_spelled_key<S: EvalSemantics, V: DocumentValue>(
                 Ok(None)
             )
         }
-        PathNode::Owned(v) => match &**v {
-            OwnedValue::Object(map) => map.contains_key(text),
-            _ => return None,
-        },
-        PathNode::Absent => return None,
+        // An owned node is a value the query built, which steps through `path_step_owned`'s own
+        // owned evaluation of the bracket; an absent one has no member to name.
+        PathNode::Owned(_) | PathNode::Absent => return None,
     };
     if !present {
         out.push(PathContextPos {
