@@ -45013,7 +45013,22 @@ fn rename_members(root: &mut OwnedValue, renames: &[(Expr, String)]) -> Result<(
                 )));
             }
         }
-        *map = renamed.into();
+        if !map.has_shadows() {
+            *map = renamed.into();
+            continue;
+        }
+        // A key that repeats (`1: int` / `"1": str` reads as one key `1`) keeps its earlier
+        // entries: yq renames only the entry a read reaches, the last (`(.m[1] | key) = "q"` is
+        // `1: int` / `"q": str` in yq v4.53.3), where the collapsed view above has lost them.
+        let mut rebuilt = super::value::ObjectMap::new();
+        for (key, value, live) in map.occurrences().flagged() {
+            let name = match wanted.get(key.as_str()) {
+                Some(new_key) if live => *new_key,
+                _ => key.as_str(),
+            };
+            rebuilt.push_occurrence(name.to_string(), value.clone());
+        }
+        *map = rebuilt;
     }
     Ok(())
 }
