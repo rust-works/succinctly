@@ -178,6 +178,13 @@ fn an_unfired_positioned_error_keeps_the_node_as_written_8080() -> Result<()> {
             items,
             "- {p: 1} # flow\n- {p: 2}\n",
         ),
+        // A collect that reads position under a head that may be absent keeps its members too.
+        (".x | [.[] | select(key != \"q\")]", one, "- {b: 1} # c\n"),
+        (
+            ".items | [.[] | .m // key]",
+            items,
+            "- {p: 1} # flow\n- {p: 2}\n",
+        ),
     ] {
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, input, &[])?;
         assert_eq!(
