@@ -84653,6 +84653,35 @@ pub fn yq_target_may_yield_its_input(target: &Expr) -> bool {
     }
 }
 
+/// `select(T)` where `T` tests only the origin of the document (`fi`, `di`, `filename`) against a
+/// literal, alone or under `and` and `or` (#4380). Each document answers it as yq's does, the owned
+/// value under `--eval-all` included, so the `--eval-all` delete walk reads it there too (#8105).
+#[doc(hidden)]
+pub fn yq_is_origin_select(stage: &Expr) -> bool {
+    fn origin(expr: &Expr) -> bool {
+        matches!(
+            expr,
+            Expr::Builtin(Builtin::FileIndex | Builtin::DocumentIndex | Builtin::Filename)
+        )
+    }
+    fn test(expr: &Expr) -> bool {
+        match expr {
+            Expr::Paren(inner) => test(inner),
+            Expr::And(l, r) | Expr::Or(l, r) => test(l) && test(r),
+            Expr::Compare { left, right, .. } => {
+                (origin(left) && matches!(**right, Expr::Literal(_)))
+                    || (origin(right) && matches!(**left, Expr::Literal(_)))
+            }
+            _ => false,
+        }
+    }
+    match stage {
+        Expr::Paren(inner) => yq_is_origin_select(inner),
+        Expr::Builtin(Builtin::Select(cond)) => test(cond),
+        _ => false,
+    }
+}
+
 /// Hands `found` each `select` or `if` condition in `target` that chooses among nodes (#8054): not
 /// one inside the key expression of an index, which computes a key (yq's wildcard key `.ab*` is a
 /// `select` over the mapping's key strings).
@@ -84676,7 +84705,7 @@ fn yq_for_each_selection_condition(target: &Expr, found: &mut dyn FnMut(&Expr)) 
 /// `..` on a document with aliases), and so does a `select` over a condition of values alone
 /// ([`yq_condition_is_value_only`]) unless it reads one of the values the owned value holds
 /// differently ([`yq_condition_reads_differently_on_owned`]).
-fn yq_owned_navigation_is_exact(stage: &Expr) -> bool {
+pub(crate) fn yq_owned_navigation_is_exact(stage: &Expr) -> bool {
     match stage {
         Expr::Identity
         | Expr::Field(_)

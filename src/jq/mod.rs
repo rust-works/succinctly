@@ -182,9 +182,11 @@ pub use eval::{
     OwnedDocumentShape,
 };
 // #8054: whether a yq write target selects by node metadata; #8105: whether a `del()` target can
-// answer the document it starts at.
+// answer the document it starts at; #4380: whether a `select` tests only a document's origin.
 #[doc(hidden)]
-pub use eval::{yq_target_may_yield_its_input, yq_target_selects_by_node_metadata};
+pub use eval::{
+    yq_is_origin_select, yq_target_may_yield_its_input, yq_target_selects_by_node_metadata,
+};
 #[doc(hidden)]
 pub use glob::yq_match_key;
 // #6560: the CLI's switch for reading `$ENV` once; `std` only, like the `thread_local!` behind it.

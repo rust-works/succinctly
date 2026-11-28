@@ -1383,6 +1383,16 @@ Still different:
 - `pick`, `omit` and `explode` do not return their input in yq: their arguments are evaluated over the list and cross it (`pick(["k"])` prints `{"k":10,"k":10,"k":10,"k":10}`), a separate rule.
 - `del(.k) | .a // 7` and `del(.k) | . as $d | [$d]` follow the `//` rule of [#7173](https://github.com/rust-works/succinctly/issues/7173) and the variable rule of [#2427](https://github.com/rust-works/succinctly/issues/2427); `del(.k) | .z = [.]` writes the list into each document, where yq's array holds the live nodes (see #7137 above).
 
+### A `del()` that matches a document root under `--eval-all` removes only the last one ([#8105](https://github.com/rust-works/succinctly/issues/8105))
+
+yq's `deleteChildOperator` resolves its target over the whole document list, walks the matches back to front, deletes each from its parent, and stops at the first match with no parent, which it removes from the list.
+A document root is such a match, so `yq ea 'del(.)'` and `yq ea 'del(..)'` over `{a: 1}` / `{b: 2}` (one file or two) print `{a: 1}`, and `ea -i` writes that to the first file; `succinctly yq` deleted every document.
+A union is branch-major over the list, so `del(., .a)` deletes every `.a` and then removes the last document, `del(.a, .)` removes the last document and keeps every `.a`, and `del(.. | select(tag == "!!map"))` removes the last document whose root is a mapping and deletes the mappings of the documents after it.
+A literal member is a parentless match too: `del(1, .a)` deletes every `.a`, `del(.a, 1)` deletes nothing.
+The evaluator's context-list walk answers these (`delete_together`), for a target whose members are chains of `.`, keys, indexes, `.[]`, `..` and `select` (a condition with no effect of its own and no `def` call), joined by commas and pipes; such a `del()` also leaves the per-document route of #4380, so the kept documents print through the owned-value route.
+A root-matching target outside that set (`first(..)`, `.a // .`, `parent`, a `def` call) is answered document by document, as before, and refused (`del() of a document under --eval-all is not supported for this target (#8105)`) when that removes a document of several, which deletes more than yq may.
+The rows are pinned against yq v4.53.3 in `tests/yq_cli/i8105.rs`.
+
 ### `!=` reads its operands read-only under `--eval-all` ([#7179](https://github.com/rust-works/succinctly/issues/7179))
 
 yq's `notEqualsOperator` evaluates both operands through `ReadOnlyClone`, where a key that finds nothing yields no node.

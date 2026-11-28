@@ -160,13 +160,21 @@ fn an_eval_all_inplace_delete_writes_the_kept_documents_8105() -> Result<()> {
     Ok(())
 }
 
-/// A target whose matches the delete cannot place in yq's walk (`$x` is a copy of the document in
-/// yq, so yq deletes nothing) is refused rather than answered by deleting every document.
+/// A root-matching target whose matches the delete cannot place in yq's walk (`.a // .` reads the
+/// whole list in yq, which then keeps every document but the first's `a`) is refused where answering
+/// it document by document would remove several documents. One that removes none keeps the
+/// per-document answer (`$x` is a copy of the document in yq, which keeps it).
 #[test]
 fn an_eval_all_delete_it_cannot_place_is_refused_8105() -> Result<()> {
-    let (out, err, code) = run_yq_stdin_with_stderr("del(. as $x | $x)", FOUR, &["ea"])?;
-    assert_eq!((out.as_str(), code), ("", 1), "{err}");
-    assert!(err.contains("#8105"), "{err}");
+    for filter in ["del(.a // .)", "del(first(..))"] {
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, FOUR, &["ea"])?;
+        assert_eq!((out.as_str(), code), ("", 1), "{filter}: {err}");
+        assert!(err.contains("#8105"), "{filter}: {err}");
+    }
+    for filter in ["del(. as $x | $x)", "del(.a, . as $x | $x)"] {
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, FOUR, &["ea"])?;
+        assert_eq!((out.as_str(), code), (FOUR, 0), "{filter}: {err}");
+    }
     Ok(())
 }
 
