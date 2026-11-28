@@ -167,6 +167,128 @@ fn test_key_rename_through_an_integer_bracket_on_a_mapping_8070() -> Result<()> 
     ])
 }
 
+/// A float index names the key of its own text, never the integer it equals: `.m[1.0]` is the key
+/// `1.0`, created as `null` and renamed where the mapping lacks it, so `1:` and `'1':` keep their
+/// names; `-0` is the key `-0`. A computed key keeps its spelling too (`.m[.k]` over `k: 1.0`).
+#[test]
+fn test_key_rename_through_a_float_index_on_a_mapping_8070() -> Result<()> {
+    let one = "m:\n  1: one\n";
+    let keys = "m:\n  '1': six\n  2: two\n  '-0': mz\n  '1.0': onef\n";
+    check(&[
+        (
+            "(.m[1.0] | key) = \"q\"",
+            one,
+            &[],
+            "m:\n  1: one\n  q: null\n",
+        ),
+        (
+            "(.m[1.0] | key) |= \"q\"",
+            one,
+            &[],
+            "m:\n  1: one\n  q: null\n",
+        ),
+        (
+            "(.m[(1.0)] | key) = \"q\"",
+            one,
+            &[],
+            "m:\n  1: one\n  q: null\n",
+        ),
+        (
+            "(.m[1e0] | key) = \"q\"",
+            one,
+            &[],
+            "m:\n  1: one\n  q: null\n",
+        ),
+        (
+            "(.m[1.0] | key) = \"q\"",
+            one,
+            JSON,
+            "{\"m\":{\"1\":\"one\",\"q\":null}}\n",
+        ),
+        (
+            "(.m[.k] | key) = \"q\"",
+            "k: 1.0\nm:\n  1: one\n",
+            &[],
+            "k: 1.0\nm:\n  1: one\n  q: null\n",
+        ),
+        (
+            "(.m[1.0] | key) = \"q\"",
+            keys,
+            &[],
+            "m:\n  '1': six\n  2: two\n  '-0': mz\n  'q': onef\n",
+        ),
+        (
+            "(.m[2.0] | key) = \"q\"",
+            keys,
+            &[],
+            "m:\n  '1': six\n  2: two\n  '-0': mz\n  '1.0': onef\n  q: null\n",
+        ),
+        (
+            "(.m[1.5] | key) = \"q\"",
+            keys,
+            &[],
+            "m:\n  '1': six\n  2: two\n  '-0': mz\n  '1.0': onef\n  q: null\n",
+        ),
+        (
+            "(.m[-0] | key) = \"q\"",
+            keys,
+            &[],
+            "m:\n  '1': six\n  2: two\n  'q': mz\n  '1.0': onef\n",
+        ),
+        (
+            "(.m[1]? | key) = \"q\"",
+            keys,
+            &[],
+            "m:\n  'q': six\n  2: two\n  '-0': mz\n  '1.0': onef\n",
+        ),
+    ])
+}
+
+/// A computed key keeps the spelling it was read or converted with (`k: 0x1`, `"0x1" | tonumber`),
+/// and an index under a sequence or below a member renames the member it reaches.
+#[test]
+fn test_computed_and_nested_integer_brackets_8070() -> Result<()> {
+    let doc = "k: 0x1\nj: 01\nm:\n  \"0x1\": five\n  \"1\": six\n  \"01\": seven\n";
+    let nest = "m:\n  '1':\n    x: 1\ns:\n  - '1': a\n  - b\n";
+    check(&[
+        (".m[(\"0x1\" | tonumber)] | key", doc, JSON, "\"0x1\"\n"),
+        (".m[.k] | key", doc, JSON, "\"0x1\"\n"),
+        (".m[.j] | key", doc, JSON, "\"01\"\n"),
+        (".m[.k] | path", doc, JSON, "[\"m\",\"0x1\"]\n"),
+        (
+            "(.m[.k] | key) = \"q\"",
+            doc,
+            &[],
+            "k: 0x1\nj: 01\nm:\n  \"q\": five\n  \"1\": six\n  \"01\": seven\n",
+        ),
+        (
+            "(.m[1].x | key) = \"q\"",
+            nest,
+            &[],
+            "m:\n  '1':\n    q: 1\ns:\n  - '1': a\n  - b\n",
+        ),
+        (
+            "(.s[0][1] | key) = \"q\"",
+            nest,
+            &[],
+            "m:\n  '1':\n    x: 1\ns:\n  - 'q': a\n  - b\n",
+        ),
+        (
+            "(.s[-2][1] | key) = \"q\"",
+            nest,
+            &[],
+            "m:\n  '1':\n    x: 1\ns:\n  - 'q': a\n  - b\n",
+        ),
+        (
+            "(.s[] | .[1] | key) = \"q\"",
+            nest,
+            &[],
+            "m:\n  '1':\n    x: 1\ns:\n  - 'q': a\n  - b\n",
+        ),
+        ("(.s[0] | key) = \"q\"", nest, &[], nest),
+    ])
+}
+
 /// The rename over several documents with `eval-all`, each document renaming its own member and
 /// creating the one it lacks. (`eval-all` loses a quoted key's quoting in any rename, `.m["1"]`
 /// too, so the documents here quote nothing.)
