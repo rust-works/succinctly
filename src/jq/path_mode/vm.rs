@@ -192,11 +192,13 @@ const PROBE_FAILURES: u8 = 3;
 ///
 /// Every check point (a call, an append, a store, a leaf, an operator that builds a container or
 /// a string) counts down to a read of the clock, and a value one sees built counts as more the
-/// larger it is ([`estimate`], O(1): a string's length, a container's entries times their slot).
-/// At the clock the memory is sampled when a millisecond has passed since the last sample, or
-/// when the bytes estimated built since then pass half the room the last sample left: a burst
-/// after a flat phase, or growth that compounds, is sampled within a millisecond or as soon as
-/// the values it builds could have spent half the room, whichever comes first.
+/// larger it is ([`estimate`], O(1): a string's length, a container's entries times their slot);
+/// the end of every leaf also reads the clock ([`Vm::check_clock`]). At the clock the memory is
+/// sampled when a millisecond has passed since the last sample, or when the bytes estimated
+/// built since then pass half the room the last sample left: a burst after a flat phase, growth
+/// that compounds, or a run of leaves building what the estimate does not see, is sampled
+/// within a millisecond or as soon as the values it builds could have spent half the room,
+/// whichever comes first.
 #[derive(Clone, Copy)]
 struct Sampler {
     /// Check points, weighted, left before the clock is read.
