@@ -1565,6 +1565,37 @@ fn renamed_tree(
         return None;
     }
     match (old, new) {
+        // A key that repeats (#1344): the tree describes each key's last entry, and an earlier
+        // entry is written plain. A rename renames a last entry only (#8070), so an earlier
+        // entry keeps its name and value and stays without a tree of its own, even where the
+        // rename leaves it the key's only entry (`1: int` beside `"1": str` renamed to `q`).
+        (OwnedValue::Object(before), OwnedValue::Object(after))
+            if before.has_shadows() || after.has_shadows() =>
+        {
+            if before.occurrence_len() != after.occurrence_len() {
+                return None;
+            }
+            let mut fields = IndexMap::new();
+            let mut keys = IndexMap::new();
+            for ((old_key, old_value, live), (new_key, new_value)) in
+                before.occurrences().flagged().zip(after.occurrences())
+            {
+                if !live {
+                    if old_key != new_key || old_value != new_value {
+                        return None;
+                    }
+                    continue;
+                }
+                let (child, meta) = renamed_member(
+                    old_key, old_value, new_key, new_value, tree, is_string, depth,
+                )?;
+                fields.insert(new_key.clone(), child);
+                if let Some(meta) = meta {
+                    keys.insert(new_key.clone(), meta);
+                }
+            }
+            Some(CommentTree::object(tree.meta().clone(), fields, keys))
+        }
         (OwnedValue::Object(before), OwnedValue::Object(after)) => {
             if before.len() != after.len() {
                 return None;
@@ -1572,35 +1603,10 @@ fn renamed_tree(
             let mut fields = IndexMap::new();
             let mut keys = IndexMap::new();
             for ((old_key, old_value), (new_key, new_value)) in before.iter().zip(after.iter()) {
-                let child = renamed_tree(
-                    old_value,
-                    new_value,
-                    tree.field(old_key),
-                    is_string,
-                    depth + 1,
+                let (child, meta) = renamed_member(
+                    old_key, old_value, new_key, new_value, tree, is_string, depth,
                 )?;
                 fields.insert(new_key.clone(), child);
-                let meta = if old_key == new_key {
-                    tree.key_meta(old_key).cloned()
-                } else {
-                    // A quoted key stays quoted; a plain one is a string key when it was given a
-                    // string, so that it is quoted if it reads as another type.
-                    let style = if !is_string(old_key)? {
-                        ""
-                    } else if tree.key_meta(old_key).is_some_and(KeyMeta::is_quoted) {
-                        tree.key_style(old_key)
-                    } else {
-                        KEY_STYLE_STRING
-                    };
-                    KeyMeta::with_alias(
-                        tree.key_comment(old_key).map(str::to_string),
-                        false,
-                        style,
-                        tree.key_anchor(old_key).map(str::to_string),
-                        tree.key_tag(old_key).map(str::to_string),
-                        tree.key_alias(old_key).map(str::to_string),
-                    )
-                };
                 if let Some(meta) = meta {
                     keys.insert(new_key.clone(), meta);
                 }
@@ -1625,6 +1631,49 @@ fn renamed_tree(
         }
         (old, new) => (old == new).then(|| tree.clone()),
     }
+}
+
+/// One member of [`renamed_tree`]'s mapping: the member's tree under its new name, and the key
+/// entry it carries there (the old one, or for a renamed member a key of the same comment, anchor,
+/// tag and alias whose style keeps a quoted key quoted).
+fn renamed_member(
+    old_key: &str,
+    old_value: &OwnedValue,
+    new_key: &str,
+    new_value: &OwnedValue,
+    tree: &CommentTree,
+    is_string: &dyn Fn(&str) -> Option<bool>,
+    depth: usize,
+) -> Option<(CommentTree, Option<KeyMeta>)> {
+    let child = renamed_tree(
+        old_value,
+        new_value,
+        tree.field(old_key),
+        is_string,
+        depth + 1,
+    )?;
+    let meta = if old_key == new_key {
+        tree.key_meta(old_key).cloned()
+    } else {
+        // A quoted key stays quoted; a plain one is a string key when it was given a
+        // string, so that it is quoted if it reads as another type.
+        let style = if !is_string(old_key)? {
+            ""
+        } else if tree.key_meta(old_key).is_some_and(KeyMeta::is_quoted) {
+            tree.key_style(old_key)
+        } else {
+            KEY_STYLE_STRING
+        };
+        KeyMeta::with_alias(
+            tree.key_comment(old_key).map(str::to_string),
+            false,
+            style,
+            tree.key_anchor(old_key).map(str::to_string),
+            tree.key_tag(old_key).map(str::to_string),
+            tree.key_alias(old_key).map(str::to_string),
+        )
+    };
+    Some((child, meta))
 }
 
 /// The elements `flatten` keeps, with their trees, in order: those of the nested sequences' own

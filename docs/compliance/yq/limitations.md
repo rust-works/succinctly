@@ -2623,6 +2623,7 @@ The new name keeps the key's quoting, anchor and comments, and the value under i
 A target that is a sequence item or the document root renames nothing, as in yq.
 A target that does not exist is created as `null` and renamed (`(.a.zz | key) = "q"` adds `q: null`), as in yq.
 An integer bracket on a mapping names the member its read takes, so `(.m[1] | key) = "q"` renames the key `'1'` or `1`, and `(.m[0x1] | key) = "q"` the key `"0x1"`, as in yq (#8070).
+A target through a slice renames nothing, as in yq, since the slice is a new sequence: `(.s[0:1][0].a | key) = "q"` leaves `a` as it is (#8070).
 
 Not reproduced:
 
@@ -2644,6 +2645,7 @@ Not reproduced:
   Without `--jq-extensions`, `//=` is refused earlier still, as an operator yq lacks (#6981), and the key-target refusal is the one with the flag.
   They used to be a silent no-op, which discarded the write (ADR-0018 rule 4(b)); a refusal keeps the write from vanishing.
 - **A rename through an alias** (`a: &r {x: 1}` / `b: *r`, `(.b.x | key) = "z"`) renames only the copy under `b`, and prints it as a mapping, where yq renames the anchor's node (`a: &r {z: 1}` / `b: *r`).
+  A rename through a `<<` merge key is the same: `(.c[1] | key) = "q"` over `c: {<<: *b}` renames the copy under `c`, where yq renames the member of the anchor's mapping.
 
 ### `|=` over a descent writes deepest first; a comma of nested paths keeps its named order (#6087)
 
@@ -6296,6 +6298,8 @@ its text (`numeric_display_string`, so `==` and `tostring` agree about a compute
   A spelled bracket key indexes a mapping by its text since #7999, as in yq: `.m[0x1] = 9` and `del(.m[01])` reach the keys `0x1` and `01`, not `1`, and a sequence is still indexed by the value (`.s[0x1]` is its second element).
   `key` and `path` after it name that key since #8070 (`.m[0x1] | key` is `"0x1"`, its path `["m","0x1"]`, and a typed `0x1:` key prints `0x1` with the path `["m",1]`), as in yq.
   On a mapping that lacks the key, `path` is the value as in yq (`.m[0x2] | path` is `["m",2]`), but `key` prints the value too (`2`), where yq prints the bracket as written (`0x2`).
+  A float bracket reads by its value, not its text: `.m[1.0] | [key, ., path]` over `1: one` / `1.0: onef` stands on `1:` here, where yq reads the key `1.0` (`[1.0,"onef",["m","1.0"]]`); a rename through it names the key `1.0`, as yq does, so the read and the rename disagree here.
+  A rename through a document number that is a decimal integer past `i64` (`(.m[.k] | key) = "q"` over `k: 99999999999999999999`) is refused, as the literal `.m[99999999999999999999]` is in yq, where yq renames the key of that text.
   An underscored integer (`1_000`) is a string here, the recorded input-spec divergence.
 - **`split`'s separator literals** ([#4374](https://github.com/rust-works/succinctly/issues/4374)):
   the `{}` literal splits on the text `{}` as in yq (`"a{}b" | split({})` is `["a","b"]`), recognised
