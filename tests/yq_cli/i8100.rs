@@ -129,3 +129,20 @@ fn a_map_over_the_list_per_document_8100() -> Result<()> {
     let want = "[1, 1, 2, 2]\n---\n- 1\n- 1\n- 2\n- 2\n---\n[1, 2]\n";
     assert_rows(&[], docs, &[(".x | map(1, 2)", want)])
 }
+
+/// Recorded in limitations.md: the list walk builds new nodes, so a member the body passes through
+/// loses its quoting and the comments inside the flow node, which yq keeps (`["a", 'b', c, 0, 0, 0]`
+/// and `[1, # one` / `2, 3, 0, 0, 0]` there). The flow style is yq's.
+#[test]
+fn a_passed_through_member_loses_quoting_and_comments_8100() -> Result<()> {
+    assert_rows(
+        &[],
+        "s: [\"a\", 'b', c]\n",
+        &[(".s | map(., 0)", "[a, b, c, 0, 0, 0]\n")],
+    )?;
+    assert_rows(
+        &[],
+        "x: [1, # one\n  2, 3]\n",
+        &[(".x | map(., 0)", "[1, 2, 3, 0, 0, 0]\n")],
+    )
+}
