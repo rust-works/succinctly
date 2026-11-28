@@ -297,3 +297,66 @@ fn the_reemit_decline_reads_every_later_stage_8080() -> Result<()> {
     }
     Ok(())
 }
+
+/// Review of #8080, round 2: a `map` whose body raises a positioned `error` raises at the member
+/// that fails, whatever consumes the result, and one whose body answers keeps every member as
+/// written, an anchor and an alias included. Every row is captured from yq v4.53.3 (which also
+/// writes a merge-anchor warning before `Error: k`).
+#[test]
+fn a_map_with_a_positioned_error_8080() -> Result<()> {
+    let m = "items:\n  - {p: 1} # flow\n  - &y {m: 2}\n  - *y\n";
+    let mk = "base: &b {k: 1, j: 2}\no:\n  <<: *b\n  z: 3 # zc\n";
+    for (filter, input, message) in [
+        (".items | map(.m // error(key))", m, "0"),
+        (
+            ".items | map(.m // error(path | join(\".\")))",
+            m,
+            "items.0",
+        ),
+        (".items | map(.p // error(key))", m, "1"),
+        (".items | map(.p // error(key)) | .[0]", m, "1"),
+        (".items | map(.p // error(key)) | length", m, "1"),
+        (".items | map(.p // error(key)), 1", m, "1"),
+        (".items | map(.p // error(key)) | . + 1", m, "1"),
+        (".o | map(select(. == 9) // error(key))", mk, "k"),
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, input, &[])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.trim_end(), code),
+            ("", format!("Error: {message}").as_str(), 1),
+            "{filter}"
+        );
+    }
+    let (stdout, stderr, code) = run_yq_stdin_with_stderr(".items | map(. // error(key))", m, &[])?;
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("- {p: 1} # flow\n- &y {m: 2}\n- *y\n", "", 0)
+    );
+    Ok(())
+}
+
+/// Review of #8080, round 2: an unfired `error` on the right of a `//` keeps the cursor route
+/// whatever its message is built from -- the answer before #8080, when no message counted -- so
+/// the node prints as written. Under `--jq-extensions`, for the constructs yq's lexer rejects.
+#[test]
+fn an_unfired_error_keeps_the_cursor_route_whatever_its_message_8080() -> Result<()> {
+    let one = "x:\n  a: {b: 1} # c\n";
+    for message in [
+        "getpath([key])",
+        ". as $v | $v | key",
+        "getpath([\"a\"]) | key",
+        ".. | key",
+        "any_c(key == \"a\")",
+        "with_entries(.value = key)",
+        "limit(1; key)",
+    ] {
+        let filter = format!("(.x // error({message})) | .a");
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(&filter, one, &["--jq-extensions"])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            ("{b: 1} # c\n", "", 0),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
