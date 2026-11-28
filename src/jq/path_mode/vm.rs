@@ -173,10 +173,11 @@ const CLOCK_EVERY: u32 = 256;
 #[cfg(feature = "std")]
 const SAMPLE_PERIOD: std::time::Duration = std::time::Duration::from_millis(1);
 
-/// How long a confirmation by the allocator's live bytes ([`MemoryProbe::live`]) stands while
-/// the process's figure stays past the limit: the allocator's count walks its zones (25 to
-/// 260 us on macOS), so it is asked again only when the reading less what the allocator kept
-/// passes the limit, or after this long, in which blocks it kept could have been reused.
+/// How long a credit for blocks an earlier document left with the allocator
+/// ([`Sampler::slack`]) stands before the allocator's live bytes ([`MemoryProbe::live`]) are
+/// asked again: its count walks its zones (25 to 260 us on macOS), so it is asked again only
+/// after this long, in which the run could have reused some of those blocks, or when the reading
+/// less the credit passes the limit.
 #[cfg(feature = "std")]
 const CONFIRM_PERIOD: std::time::Duration = std::time::Duration::from_millis(10);
 
@@ -207,10 +208,15 @@ struct Sampler {
     /// When the last sample was read.
     #[cfg(feature = "std")]
     at: Option<std::time::Instant>,
-    /// What the process's figure held over the allocator's live bytes at the last confirmation
-    /// ([`MemoryProbe::live`]): blocks a document freed that the allocator kept. 0 while the
-    /// figure is within the limit.
+    /// The credit for blocks an earlier document freed and the allocator kept: what the
+    /// process's figure held over the allocator's live bytes ([`MemoryProbe::live`]) at the first
+    /// reading of a run that follows one which read past the limit, and only ever lowered after
+    /// it, as later runs reuse those blocks. Blocks the run itself frees and the allocator keeps (the old block of
+    /// a vector that grew) earn no credit: they are memory the process holds.
     slack: usize,
+    /// Whether the run has not read the probe yet and follows a run that read past the limit
+    /// ([`Vm::with_spare`]): its first reading is the one that can earn [`Sampler::slack`].
+    fresh: bool,
     /// When the allocator last confirmed a reading past the limit.
     #[cfg(feature = "std")]
     confirmed: Option<std::time::Instant>,
@@ -233,6 +239,7 @@ impl Default for Sampler {
             #[cfg(feature = "std")]
             at: None,
             slack: 0,
+            fresh: false,
             #[cfg(feature = "std")]
             confirmed: None,
             #[cfg(feature = "std")]
@@ -890,7 +897,14 @@ impl<'c, 'e> Vm<'c, 'e> {
             forks_cap: 0,
             scratch: spare.scratch,
             limits,
-            sampler: spare.sampler,
+            sampler: Sampler {
+                // Only a run after one that read past the limit can earn a credit: a nested run,
+                // or the first document, holds no blocks an earlier document left.
+                fresh: limits
+                    .memory
+                    .map_or(false, |probe| spare.sampler.last > probe.limit),
+                ..spare.sampler
+            },
             memory_over: false,
             #[cfg(test)]
             steps: 0,
@@ -1053,13 +1067,15 @@ impl<'c, 'e> Vm<'c, 'e> {
     /// Read the process's memory, as what it holds with `extra` bytes more is to be compared with
     /// the limit, and restart the byte count from the reading.
     ///
-    /// Past the limit the reading is confirmed by the allocator's live bytes where the probe has
-    /// them ([`MemoryProbe::live`]): an allocator keeps blocks a document freed (macOS's
-    /// footprint keeps freed blocks of about 100 KB and more), and without the confirmation every
-    /// later document of a run would be refused once one had reached the limit. What the figure
-    /// holds over the live bytes then is kept as [`Sampler::slack`] and taken off the readings
-    /// that follow, and the allocator is asked again when that reading passes the limit or a
-    /// [`CONFIRM_PERIOD`] has passed, so a run that reuses the kept blocks is caught within one.
+    /// An allocator keeps blocks a document freed (macOS's footprint keeps freed blocks of about
+    /// 100 KB and more), so once one document has reached the limit the process's figure stays
+    /// past it, and every later document would be refused. Where the probe has the allocator's
+    /// live bytes ([`MemoryProbe::live`]), a run after one that read past the limit is credited,
+    /// at its first reading, with what the figure then holds over them ([`Sampler::slack`]),
+    /// which is taken off its readings and those of the runs after it. The credit is only ever lowered: the allocator is asked again a
+    /// [`CONFIRM_PERIOD`] later, or when the reading less the credit passes the limit, and the
+    /// credit drops to what it then holds over them, as the run reuses the blocks. What the run
+    /// itself frees and the allocator keeps is not credited.
     ///
     /// A failed read is counted, and after [`PROBE_FAILURES`] in a row the probe is given up, so
     /// the run falls back to the shipped output bound rather than running on unbounded. The clock
@@ -1079,11 +1095,12 @@ impl<'c, 'e> Vm<'c, 'e> {
         };
         self.sampler.failures = 0;
         self.sampler.built = 0;
-        let mut now = raw;
-        if raw.saturating_add(extra) <= probe.limit {
+        let fresh = core::mem::replace(&mut self.sampler.fresh, false);
+        if fresh || probe.live.is_none() {
             self.sampler.slack = 0;
-        } else if let Some(live) = probe.live {
-            now = raw.saturating_sub(self.sampler.slack);
+        }
+        let past = |slack: usize| raw.saturating_sub(slack).saturating_add(extra) > probe.limit;
+        if let Some(live) = probe.live.filter(|_| fresh || self.sampler.slack > 0) {
             #[cfg(feature = "std")]
             let stale = self
                 .sampler
@@ -1091,23 +1108,20 @@ impl<'c, 'e> Vm<'c, 'e> {
                 .map_or(true, |at| at.elapsed() >= CONFIRM_PERIOD);
             #[cfg(not(feature = "std"))]
             let stale = true;
-            if stale || now.saturating_add(extra) > probe.limit {
-                match live() {
-                    Some(held) => {
-                        now = held.min(raw);
-                        self.sampler.slack = raw - now;
-                    }
-                    None => {
-                        now = raw;
-                        self.sampler.slack = 0;
-                    }
-                }
+            if (fresh && past(0)) || (!fresh && (stale || past(self.sampler.slack))) {
+                let over = live().map_or(0, |held| raw.saturating_sub(held));
+                self.sampler.slack = if fresh {
+                    over
+                } else {
+                    self.sampler.slack.min(over)
+                };
                 #[cfg(feature = "std")]
                 {
                     self.sampler.confirmed = Some(std::time::Instant::now());
                 }
             }
         }
+        let now = raw.saturating_sub(self.sampler.slack);
         self.sampler.last = now;
         Some(now)
     }

@@ -2366,15 +2366,14 @@ fn fake_live() -> Option<usize> {
 
 /// A process whose figure stays past the limit only because the allocator kept what an earlier
 /// document freed (macOS's footprint keeps freed blocks of about 100 KB and up) does not refuse
-/// the next document: a reading past the limit is confirmed by the allocator's live bytes, and
-/// refused only when they pass it too (#8064's third review).
+/// the next document: a run after one that read past the limit is credited with what the figure
+/// holds over the allocator's live bytes (#8064's third review). A first document earns no
+/// credit, as what a run frees itself and the allocator keeps is memory the process holds.
 #[test]
 fn memory_the_allocator_kept_does_not_refuse_the_next_document_8064() {
-    let machine = decide(&program(
-        "def h($a; $n): if $n == 0 then ($a | length) else h($a + [[range(1000)]]; $n - 1) end; \
-         h([]; .)",
-    ))
-    .expect("takes");
+    let filter = "def h($a; $n): if $n == 0 then ($a | length) else \
+                  h($a + [[range(1000)]]; $n - 1) end; h([]; .)";
+    let machine = decide(&program(filter)).expect("takes");
     let kept = |live: usize| {
         FAKE_LIVE.with(|cell| cell.set((live, 0)));
         let limits = probed(SHIPPED, 1 << 20, 2 << 20, 0);
@@ -2386,7 +2385,16 @@ fn memory_the_allocator_kept_does_not_refuse_the_next_document_8064() {
             ..limits
         }
     };
-    // The figure reads 2 MiB against a 1 MiB limit, but only 512 KiB of it is live.
+    let alone = || probed(SHIPPED, 1 << 20, 2 << 20, 0);
+    let refused = Some("memory limit exceeded");
+    // A first document past the limit is refused whatever the allocator says.
+    assert_eq!(
+        kept_run(kept(512 << 10), &machine, "300", None)
+            .error
+            .as_deref(),
+        refused
+    );
+    // After it the figure reads 2 MiB against a 1 MiB limit, but only 512 KiB of it is live.
     assert_eq!(
         kept_run(kept(512 << 10), &machine, "300", None),
         ok(&["300"])
@@ -2395,18 +2403,25 @@ fn memory_the_allocator_kept_does_not_refuse_the_next_document_8064() {
         FAKE_LIVE.with(|cell| cell.get().1) >= 1,
         "the allocator was asked"
     );
-    // Live past the limit too: refused.
+    // After another refusal, live past the limit too: refused.
+    assert_eq!(
+        kept_run(alone(), &machine, "300", None).error.as_deref(),
+        refused
+    );
     assert_eq!(
         kept_run(kept(3 << 20), &machine, "300", None)
             .error
             .as_deref(),
-        Some("memory limit exceeded")
+        refused
     );
     // Without the allocator's count the figure alone decides.
-    let alone = probed(SHIPPED, 1 << 20, 2 << 20, 0);
     assert_eq!(
-        kept_run(alone, &machine, "300", None).error.as_deref(),
-        Some("memory limit exceeded")
+        kept_run(alone(), &machine, "300", None).error.as_deref(),
+        refused
+    );
+    assert_eq!(
+        kept_run(alone(), &machine, "300", None).error.as_deref(),
+        refused
     );
 }
 
