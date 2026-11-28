@@ -382,6 +382,67 @@ fn generate(rng: &mut Rng, read_len: usize) -> Generated {
     Generated { files, values }
 }
 
+/// A plain `--seq` stream (#7987, step 8): records of RFC 7464's own framing, each an RS, white space
+/// (newlines among it) around one value, and a newline, maybe a whole mark at the front; cut into one
+/// to five files at random bytes (inside records and tokens too), empty files among them.
+fn generate_seq(rng: &mut Rng, read_len: usize) -> Generated {
+    const VALUES: &[(&[u8], bool)] = &[
+        (b"1", true),
+        (b"-4.5e1", true),
+        (b"true", true),
+        (b"null", true),
+        (b"\"ab\"", false),
+        (b"\"\"", false),
+        (b"[1,2]", false),
+        (b"{\"k\":[3,{}]}", false),
+        (b"[\"a b\",\n4]", false),
+    ];
+    let mut stream = Vec::new();
+    if rng.below(4) == 0 {
+        stream.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    }
+    let mut values = Vec::new();
+    for _ in 0..=rng.below(10) {
+        stream.push(0x1e);
+        if rng.below(3) == 0 {
+            stream.extend(white_space(rng, read_len));
+        }
+        let &(text, bare) = rng.pick(VALUES);
+        let start = stream.len();
+        stream.extend_from_slice(text);
+        values.push((
+            Span {
+                start,
+                end: stream.len(),
+            },
+            bare,
+        ));
+        if rng.below(3) == 0 {
+            stream.extend(white_space(rng, read_len));
+        }
+        stream.push(b'\n');
+    }
+    let mut cuts: Vec<usize> = (0..rng.below(5))
+        .map(|_| rng.below(stream.len() + 1))
+        .collect();
+    cuts.sort_unstable();
+    // Never inside the mark (a mark cut across files is a trigger, not plain).
+    let bom = if stream.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        3
+    } else {
+        0
+    };
+    let mut files = Vec::new();
+    let mut from = 0;
+    for cut in cuts {
+        let cut = if cut > 0 && cut < bom { bom } else { cut };
+        files.push(stream[from..cut].to_vec());
+        from = cut;
+    }
+    files.push(stream[from..].to_vec());
+    Generated { files, values }
+}
+
 /// The facts a route holds about the bytes from where `from` stands to `(file, offset)`.
 fn runs_between(files: &[&[u8]], from: &ReaderState, file: usize, offset: usize) -> Vec<PlainRun> {
     let (first, mut start) = match from.input {
@@ -442,23 +503,32 @@ fn stands(state: &ReaderState) -> (usize, usize) {
 }
 
 /// One generated case: `step` from the start to the end of the input, then `skip_plain` from
-/// each sync point `step` stopped at to each later one, and to the end.
+/// each sync point `step` stopped at to each later one, and to the end. Under `--seq` the stream is
+/// [`generate_seq`]'s records, and a stretch ends at a line start, as `skip_plain` asks there.
 fn check_case(seed: u64, read_len: usize) {
+    check_case_in(NON_SEQ, seed, read_len);
+}
+
+fn check_case_in(mode: ReadMode, seed: u64, read_len: usize) {
     let mut rng = Rng(seed);
-    let gen = generate(&mut rng, read_len);
+    let gen = if mode.seq {
+        generate_seq(&mut rng, read_len)
+    } else {
+        generate(&mut rng, read_len)
+    };
     let profile = ReaderProfile {
         read_len,
         ..JQ_READER
     };
     let files: Vec<&[u8]> = gen.files.iter().map(Vec::as_slice).collect();
     let nfiles = files.len();
-    let mut state = ReaderState::start(NON_SEQ);
+    let mut state = ReaderState::start(mode);
     // Every sync point `step` stops at before the end, and the state after the end.
     let mut stops = vec![state];
     let mut reads = Vec::new();
     let end = loop {
         assert_eq!(
-            state.step(&files, &profile, NON_SEQ, &mut reads),
+            state.step(&files, &profile, mode, &mut reads),
             Stop::Synced,
             "{seed}"
         );
@@ -488,6 +558,14 @@ fn check_case(seed: u64, read_len: usize) {
             points.push(pair[1]);
         }
     }
+    // Under `--seq` a stretch ends at a line start: the stream's byte before the point is a newline.
+    let stream: Vec<u8> = files.concat();
+    let line_start = |state: &ReaderState| {
+        let (file, offset) = stands(state);
+        let before: usize = files[..file.min(nfiles)].iter().map(|f| f.len()).sum();
+        let at = before + offset;
+        !mode.seq || (at > 0 && stream[at - 1] == b'\n')
+    };
     let stretch_of = |runs: &[PlainRun], to_end: bool| {
         (
             runs.to_vec(),
@@ -497,7 +575,7 @@ fn check_case(seed: u64, read_len: usize) {
     for (j, from) in points.iter().enumerate() {
         // To every later point, from the start and from a few others.
         if j == 0 || rng.below(4) == 0 {
-            for to in &points[j + 1..] {
+            for to in points[j + 1..].iter().filter(|to| line_start(to)) {
                 let (file, offset) = stands(to);
                 let (runs, flag) = stretch_of(&runs_between(&files, from, file, offset), false);
                 let stretch = PlainStretch {
@@ -506,7 +584,7 @@ fn check_case(seed: u64, read_len: usize) {
                     value_in_final_buffer: flag,
                 };
                 assert_eq!(
-                    from.skip_plain(&stretch, &profile, NON_SEQ),
+                    from.skip_plain(&stretch, &profile, mode),
                     Some(*to),
                     "seed {seed}, read_len {read_len}: {from:?} -> {to:?} over {runs:?}"
                 );
@@ -521,7 +599,7 @@ fn check_case(seed: u64, read_len: usize) {
             value_in_final_buffer: flag,
         };
         assert_eq!(
-            from.skip_plain(&stretch, &profile, NON_SEQ),
+            from.skip_plain(&stretch, &profile, mode),
             Some(end),
             "seed {seed}, read_len {read_len}: {from:?} -> the end over {runs:?} ({flag})"
         );
@@ -547,7 +625,32 @@ fn skip_plain_is_step_over_every_plain_stretch_7987() {
     }
 }
 
-/// `skip_plain` refuses what it cannot answer: `--seq`, a run that does not end at a read edge, a
+/// ADR-0033 step 8: the same property under `--seq`, over plain record streams: from every sync
+/// point `step` stops at (one waiting for the first RS among them, and ones inside a record at a read
+/// edge or a file seam) to every later line start, and to the end of the input.
+#[test]
+fn skip_plain_is_step_over_every_plain_seq_stretch_7987() {
+    const SEQ: ReadMode = ReadMode { seq: true };
+    for seed in 1..=400u64 {
+        check_case_in(
+            SEQ,
+            seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5e9,
+            JQ_READER.read_len,
+        );
+    }
+    for read_len in [3, 4, 7, 16] {
+        for seed in 1..=400u64 {
+            check_case_in(
+                SEQ,
+                seed.wrapping_mul(0xD1B5_4A32_D192_ED03) ^ read_len as u64 ^ 0x5e9,
+                read_len,
+            );
+        }
+    }
+}
+
+/// `skip_plain` refuses what it cannot answer: a `--seq` stretch that ends inside a line, a parser
+/// waiting for an RS outside `--seq`, a run that does not end at a read edge, a
 /// file skipped, and a stretch that does not reach the end of a file it leaves.
 #[test]
 fn skip_plain_refuses_what_is_not_its_closed_form_7987() {
@@ -573,7 +676,14 @@ fn skip_plain_refuses_what_is_not_its_closed_form_7987() {
     };
     let good = [run(0, 10, 1, 0, false)];
     assert!(skip(&start, &good, NON_SEQ).is_some());
-    assert_eq!(skip(&start, &good, ReadMode { seq: true }), None);
+    // Under `--seq` a stretch ends at a line start, and outside it no parser waits for an RS.
+    let seq = ReadMode { seq: true };
+    assert!(skip(&ReaderState::start(seq), &good, seq).is_some());
+    assert_eq!(
+        skip(&ReaderState::start(seq), &[run(0, 10, 1, 3, false)], seq),
+        None
+    );
+    assert_eq!(skip(&ReaderState::start(seq), &good, NON_SEQ), None);
     assert_eq!(skip(&start, &[run(0, 10, 1, 3, false)], NON_SEQ), None);
     assert_eq!(skip(&start, &[run(1, 10, 1, 0, false)], NON_SEQ), None);
     assert_eq!(
@@ -949,4 +1059,183 @@ fn at_line_start_is_the_state_step_stops_at_after_a_newline_7987() {
         }
     }
     assert!(checked > 1_000, "{checked}");
+}
+
+/// A `--seq` stream of records, record separators where no record starts (inside strings, after a
+/// number), faults, NULs, invalid UTF-8, bytes before the first RS and marks, cut into one to three
+/// files: the inputs the `--seq` routes meet (#7987, step 8).
+fn seq_edge_stream(rng: &mut Rng, read_len: usize) -> Vec<Vec<u8>> {
+    const PIECES: &[&[u8]] = &[
+        b"\x1e1\n",
+        b"\x1e[1,2]\n",
+        b"\x1e{\"a\":\"b\"}\n",
+        b"\x1e\"str\"\n",
+        b"\x1etrue\n",
+        b"\x1e",
+        b"\n",
+        b"1",
+        b"\"\x1e\"",
+        b"\x1e\"\xff\"\n",
+        b"}",
+        b"[1 2]",
+        b"tru",
+        b"\"abc",
+        b"\x00",
+        b"[1,\x002]",
+        b"\xef\xbb\xbf",
+        b"\xef",
+        b"garbage",
+    ];
+    let mut stream = Vec::new();
+    if rng.below(5) == 0 {
+        stream.extend_from_slice(rng.pick(&[&b"\xef\xbb\xbf"[..], b"\xef", b"x\n", b"\n"]));
+    }
+    for _ in 0..=rng.below(14) {
+        // Mostly records, so an edge is often late.
+        if rng.below(3) == 0 {
+            stream.extend_from_slice(rng.pick(PIECES));
+        } else {
+            stream.extend_from_slice(rng.pick(&PIECES[..5]));
+        }
+        if rng.below(3) == 0 {
+            stream.extend(white_space(rng, read_len));
+        }
+    }
+    let mut files = Vec::new();
+    let mut from = 0;
+    for _ in 0..rng.below(3) {
+        let cut = from + rng.below(stream.len() - from + 1);
+        files.push(stream[from..cut].to_vec());
+        from = cut;
+    }
+    files.push(stream[from..].to_vec());
+    files
+}
+
+/// ADR-0033 step 8: under `--seq`, at the byte after a newline of a file's own bytes where `step`
+/// stops at a sync point with the mark decided, [`ReaderState::at_seq_line_start`] of the file, the
+/// offset, the two newline counts and whether no RS came before is the state `step` stops at, after
+/// faults too (a `--seq` parser keeps the rest of a read after one).
+#[test]
+fn at_seq_line_start_is_the_state_step_stops_at_after_a_newline_7987() {
+    const SEQ: ReadMode = ReadMode { seq: true };
+    let (mut checked, mut waiting, mut after_fault) = (0, 0, 0);
+    for read_len in [3, 7, 16, JQ_READER.read_len] {
+        let profile = ReaderProfile {
+            read_len,
+            ..JQ_READER
+        };
+        for seed in 1..=500u64 {
+            let mut rng = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) ^ read_len as u64 ^ 0x5e9);
+            let files = if seed % 3 == 0 {
+                generate_seq(&mut rng, read_len).files
+            } else {
+                seq_edge_stream(&mut rng, read_len)
+            };
+            let sources: Vec<&[u8]> = files.iter().map(Vec::as_slice).collect();
+            let stream = files.concat();
+            let mut state = ReaderState::start(SEQ);
+            let mut reads = Vec::new();
+            for _ in 0..100_000 {
+                let was = stands(&state);
+                assert_eq!(
+                    state.step(&sources, &profile, SEQ, &mut reads),
+                    Stop::Synced
+                );
+                if reads.iter().any(|read| read.item == Item::End) {
+                    break;
+                }
+                let (file, offset) = stands(&state);
+                let Some(bytes) = sources.get(file) else {
+                    break;
+                };
+                if (file, offset) == was
+                    || offset == 0
+                    || bytes[offset - 1] != b'\n'
+                    || state.input.is_none()
+                    || state.parser.bom != BOM_DONE
+                    || state.parser.eof
+                {
+                    continue;
+                }
+                let count = |bytes: &[u8]| bytes.iter().filter(|&&b| b == b'\n').count();
+                let before: usize = sources[..file].iter().map(|f| count(f)).sum();
+                let at: usize = sources[..file].iter().map(|f| f.len()).sum::<usize>() + offset;
+                let file_lines = count(&bytes[..offset]);
+                let no_rs = !stream[..at].contains(&0x1e);
+                assert_eq!(
+                    ReaderState::at_seq_line_start(
+                        file,
+                        offset,
+                        file_lines,
+                        before + file_lines,
+                        no_rs
+                    ),
+                    state,
+                    "seed {seed}, read_len {read_len}, file {file} at {offset}: {files:?}"
+                );
+                checked += 1;
+                waiting += usize::from(no_rs);
+                after_fault +=
+                    usize::from(reads.iter().any(|read| matches!(read.item, Item::Fault(_))));
+            }
+        }
+    }
+    assert!(
+        checked > 5_000 && waiting > 100 && after_fault > 1_000,
+        "{checked} {waiting} {after_fault}"
+    );
+}
+
+/// ADR-0033 step 8: [`ReaderState::at_seq_line_start`], which the windowed `--seq` routes enter the
+/// model with after plain records, is `skip_plain`'s closed form from the file's front over the
+/// file's plain records before the point, whatever the counts: the routes' entry and the property
+/// test above are one rule.
+#[test]
+fn at_seq_line_start_is_skip_plain_from_the_files_front_7987() {
+    const SEQ: ReadMode = ReadMode { seq: true };
+    let mut rng = Rng(0x5e9_7987);
+    for _ in 0..2_000 {
+        let file = rng.below(4);
+        let files = file + 1 + rng.below(3);
+        let before = rng.below(50);
+        let lines = 1 + rng.below(1_000);
+        // A record is at least `RS`, a byte and a newline.
+        let offset = 3 * lines + rng.below(100_000);
+        let front = ParserSync {
+            line: before + 1,
+            last_ch_was_ws: true,
+            waiting_for_rs: before == 0,
+            bom: if before == 0 && file == 0 {
+                0
+            } else {
+                BOM_DONE
+            },
+            ..ParserSync::start(true)
+        };
+        let run = PlainRun {
+            file,
+            len: offset,
+            newlines: lines,
+            tail: 0,
+            to_end: false,
+            bom: false,
+        };
+        let stretch = PlainStretch {
+            runs: &[run],
+            files,
+            value_in_final_buffer: false,
+        };
+        assert_eq!(
+            ReaderState::at_file_front(file, front).skip_plain(&stretch, &JQ_READER, SEQ),
+            Some(ReaderState::at_seq_line_start(
+                file,
+                offset,
+                lines,
+                before + lines,
+                false
+            )),
+            "file {file} of {files}, {before} lines before, {lines} lines to {offset}"
+        );
+    }
 }

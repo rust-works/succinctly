@@ -45,11 +45,13 @@ mod eof_location;
 // ADR-0033's reader model (#7987): the routes' read arithmetic is its `Fgets` and `LineReads`
 // (step 4), the materializing route of `read_inputs` enters its `ReaderState` on a trigger
 // (step 5, `model_read`), and the default route enters it and hands back at the next sync point
-// (step 6, `model_default`), and the routes that read a window at a time feed it the windows they
-// hold (step 7, `model_window`).
+// (step 6, `model_default`), the routes that read a window at a time feed it the windows they
+// hold (step 7, `model_window`), and the windowed `--seq` routes enter it in its `--seq` mode
+// (step 8, `model_seq`).
 mod model_default;
 mod model_lazy;
 mod model_read;
+mod model_seq;
 mod model_window;
 pub(crate) mod reader_model;
 mod window;
@@ -26552,6 +26554,9 @@ mod tests {
     #[test]
     fn a_lone_seq_file_with_a_bad_record_is_windowed_up_to_it_7262() {
         use clap::Parser;
+        // The hand-on this pins is the old gate's, which `SUCCINCTLY_READER_MODEL=0` keeps (#7987, step
+        // 8): under the model the windows read on through the record, as the last loop below says.
+        reader_model::MODEL_ON.with(|model| model.set(Some(false)));
         let dir = tempfile::tempdir().expect("tempdir");
         let mut records = Vec::new();
         let mut count = 0;
@@ -26613,6 +26618,36 @@ mod tests {
             assert!(failures.is_empty(), "{name}");
             assert_eq!(raws[0].as_ptr() as usize, in_place.0, "{name}: not copied");
         }
+        // #7987 step 8: under the reader model nothing is handed on, and the windows give every value
+        // jq's reader yields: each record's, and none of the bad one's.
+        reader_model::MODEL_ON.with(|model| model.set(Some(true)));
+        for (name, at, bad) in [
+            ("last", records.len(), cut),
+            ("middle", records.len() / 2, warns.as_slice()),
+        ] {
+            let at = records[at..]
+                .iter()
+                .position(|&b| b == 0x1e)
+                .map_or(records.len(), |i| at + i);
+            let stream = [&records[..at], bad, &records[at..]].concat();
+            let path = dir.path().join(format!("{name}.seq"));
+            std::fs::write(&path, &stream).expect("written");
+            let path = path.to_string_lossy().into_owned();
+            let cmd = JqCommand::try_parse_from(["jq", "--seq", ".n", path.as_str()]).unwrap();
+            let (_, mut reader, _) = windowed_seq_file(&cmd).expect("windowed");
+            let (mut values, mut notes) = (0, 0);
+            while let Some((_, window)) = reader.next_window().expect("reads") {
+                values += window.values.len();
+                notes += window.notes.len();
+            }
+            assert_eq!(values, count, "{name}");
+            assert_eq!(notes, if name == "last" { 1 } else { 70_000 }, "{name}");
+            let handed = SEQ_PIPE_TAIL
+                .with(|slot| slot.borrow().clone())
+                .and_then(|slot| slot.borrow_mut().take());
+            assert!(handed.is_none(), "{name}: nothing is handed on");
+        }
+        reader_model::MODEL_ON.with(|model| model.set(None));
     }
 
     /// #7322: a lone `--seq` file with a record that is not plain, the first one or one in the middle, and
@@ -26737,6 +26772,8 @@ mod tests {
     #[test]
     fn windowed_seq_file_takes_only_framed_streams_7082() {
         use clap::Parser;
+        // The hand-on of a list's first file that is not plain is the old gate's (#7987, step 8).
+        reader_model::MODEL_ON.with(|model| model.set(Some(false)));
         let dir = tempfile::tempdir().expect("tempdir");
         let mut records = Vec::new();
         let mut n = 0;
@@ -26887,6 +26924,7 @@ mod tests {
         // The plain route does not take a `--seq` stream, nor this one a plain stream's gate.
         let plain = JqCommand::try_parse_from(["jq", "--seq", ".", good.as_str()]).unwrap();
         assert!(windowed_plain_file(&plain).is_none());
+        reader_model::MODEL_ON.with(|model| model.set(None));
     }
 
     /// #7024: the producer of `-R`'s lines over several files read a window at a time gives what it

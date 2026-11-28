@@ -16,7 +16,7 @@ use super::window::ModelFacts;
 use succinctly::jq::jv_parse::{BOM_DONE, UTF8_BOM};
 use succinctly::jq::utf8_document::{original_offset, substituted_offset, SubstitutionEdit};
 
-/// The windowed routes this module reads are plain JSON, never `--seq` (step 8).
+/// The windowed routes this module reads are plain JSON, never `--seq` (`super::model_seq`'s).
 const NON_SEQ: ReadMode = ReadMode { seq: false };
 
 /// One file's bytes as read from `base` on, the part of its input a route holds: the bytes of a
