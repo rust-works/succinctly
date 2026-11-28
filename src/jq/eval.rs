@@ -5892,10 +5892,10 @@ fn key_can_reemit(key: &Expr, arrays: bool, vars: bool) -> bool {
     }
 }
 
-/// Whether a rewritten computed key is a union whose every branch is a string the object
-/// constructor keys by as written: a string literal, a variable, an interpolation or a stage yq
-/// builds once ([`reemit_key_built_once`]). The constructor fans such a key out into one object
-/// per branch, as it does over a node (#8102).
+/// Whether a rewritten computed key is a union whose every branch is one the object constructor
+/// keys by as written: a literal (stringified there, as `{(1): 2}` is `{"1": 2}`), a variable, an
+/// interpolation or a stage yq builds once ([`reemit_key_built_once`]). The constructor fans such
+/// a key out into one object per branch, as it does over a node (#8102).
 fn reemit_key_union(keys: &Expr) -> bool {
     let Expr::Comma(branches) = keys else {
         return false;
@@ -5903,7 +5903,7 @@ fn reemit_key_union(keys: &Expr) -> bool {
     branches.iter().all(|branch| {
         matches!(
             branch,
-            Expr::Literal(Literal::String(_)) | Expr::Var(_) | Expr::StringInterpolation(_)
+            Expr::Literal(_) | Expr::Var(_) | Expr::StringInterpolation(_)
         ) || reemit_key_built_once(branch)
             || reemit_key_union(branch)
     })
@@ -5979,7 +5979,7 @@ fn yq_reemit_after_empty_stage_as(
             return None;
         }
         let Some(head) = yq_empty_input_reemit(&written_flat[at]) else {
-            continue; // patchcov: coverage tolerate-line reason="an object whose computed key the cheap test over-accepts (`{((1, 2)): 3}`) may re-emit and then declines; the plain pipe declines it the same way (#6943), so no row of yq's answer can pin it"
+            continue; // patchcov: coverage tolerate-line reason="an object whose computed key the cheap test over-accepts (`{(1 | "k"): 1}`) may re-emit and then declines; the plain pipe declines it the same way (#6943), so no row of yq's answer can pin it"
         };
         // The candidate's own reads are of the empty context, which the rewrite drops (#8034):
         // `select(false) | [key]` is `[]` and `select(false) | (1, key)` is `1` in yq. Only a
@@ -129410,7 +129410,7 @@ mod tests {
             assert!(!yq_stage_can_reemit(&expr), "`{src}`");
         }
         // Through a pipe, a comma, a binding or a fold the key test over-accepts, the safe direction.
-        for src in ["{((1, 2)): 3}", "{(1 | \"k\"): 1}"] {
+        for src in ["{(1 | \"k\"): 1}", "{((\"k\", [1])): 1}"] {
             let expr = crate::jq::parse_with_mode(src, ParserMode::Yq).unwrap();
             assert_eq!(yq_empty_context_reemit(&expr), None, "`{src}`");
             assert!(yq_stage_can_reemit(&expr), "`{src}`");
@@ -129425,6 +129425,8 @@ mod tests {
             "{((\"k\", \"j\")): 1}",
             "{((\"k\", \"a\\(.)\")): 1}",
             "{((\"k\", (\"j\", \"a\\(.)\"))): 1}",
+            "{((1, 2)): 3}",
+            "{((\"k\", 1)): 1}",
         ] {
             let expr = crate::jq::parse_with_mode(src, ParserMode::Yq).unwrap();
             assert!(yq_empty_context_reemit(&expr).is_some(), "`{src}`");

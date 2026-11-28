@@ -25794,25 +25794,35 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
         filter: Box::new(Expr::Identity),
     };
     let mut targets_created: Vec<YqContextItem<V>> = vec_with_capacity(context.len());
+    // Which documents' left sides the creation walk took: only those can stand for the list's
+    // right side below.
+    let mut created: Vec<bool> = vec_with_capacity(context.len());
     for item in context {
-        let created = collect_yq_context::<S, V>(
+        let walked = collect_yq_context::<S, V>(
             core::slice::from_ref(&creating),
             core::slice::from_ref(item),
             optional,
             cur,
         );
-        targets_created.push(match created {
+        let (target, took) = match walked {
             // A left side the creation walk cannot take is the assignment's own to report.
-            Ok(mut out) if out.len() == 1 => YqContextItem::new(out.remove(0).node, item.tag),
-            _ => item.clone(),
-        });
+            Ok(mut out) if out.len() == 1 => {
+                (YqContextItem::new(out.remove(0).node, item.tag), true)
+            }
+            _ => (item.clone(), false),
+        };
+        targets_created.push(target);
+        created.push(took);
     }
     // A right side that fails is not raised here: yq never evaluates it for a document whose target
     // is a no-op (`5 | .a = error("x")` is `5`), so the documents run their own right side, and
     // the ones with a target raise. What they raise is the list's error (#8096): yq evaluated the
     // right side once over the list, so a document whose own run raises, as an `error` after a
     // stage that matched nothing in that document does (`aborted`), raises what the list raised
-    // (`.r = (.b | error(.))` over `a: 1` / `b: 2` raises `2`).
+    // (`.r = (.b | error(.))` over `a: 1` / `b: 2` raises `2`). Not a document whose left side
+    // the creation walk could not take: its own run raises its left side's error, which yq
+    // raises before it evaluates the right side (`.r.x = (.b | error(.))` over `r: [1]` / `b: 2`
+    // raises `cannot index array with 'x'`).
     let (outputs, list_error): (Option<Vec<OwnedValue>>, Option<Control>) = {
         // `assignUpdateOperator` evaluates its right side through `ReadOnlyClone` (#2470).
         let _read_only = yq_read_only_context::enter();
@@ -25836,7 +25846,7 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
         (outputs, list_error)
     };
     let mut written: Vec<YqContextItem<V>> = vec_with_capacity(context.len());
-    for item in context {
+    for (item, took) in context.iter().zip(created) {
         // Without the flag the entry cannot be picked as this stage again.
         let alone = YqContextItem::new(
             item.node.clone(),
@@ -25852,7 +25862,12 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
             optional,
             cur,
         )
-        .map_err(|own| Flow::Escaped(list_error.clone().unwrap_or(own)))?;
+        .map_err(|own| {
+            Flow::Escaped(match (&list_error, took) {
+                (Some(list_error), true) => list_error.clone(),
+                _ => own,
+            })
+        })?;
         written.extend(
             results
                 .into_iter()
