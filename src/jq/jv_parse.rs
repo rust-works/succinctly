@@ -40,7 +40,11 @@
 //! it (ADR-0033 decision 4). Since step 5 the CLI's reader model runs it on the materializing route
 //! of `read_inputs`, since step 6 on the default route, since step 7 on the windowed and lazy
 //! routes, and since step 8 in its `--seq` mode on the windowed `--seq` routes, entered on each
-//! route's triggers.
+//! route's triggers. Since step 9b its streaming parser is the one reader of every `--stream` and
+//! `--stream-errors` route, with the CLI's [`PathSink`] building the events the program reads; so
+//! that it reads every byte of a clean stream no slower than the reader it replaced, it reads a run
+//! of a string's plain bytes, of white space and of a token's literal bytes at once, as `scan`
+//! would one at a time.
 
 use alloc::format;
 use alloc::string::String;
@@ -210,6 +214,35 @@ enum Scanned<D> {
     Done(Option<D>),
 }
 
+/// Whether [`JvParser::next`] reads runs of bytes at once: always, but in the test that holds the
+/// runs to `scan`'s byte-at-a-time reading.
+#[inline(always)]
+fn runs_on() -> bool {
+    #[cfg(test)]
+    {
+        !tests::RUNS_OFF.with(core::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
+/// White space to `scan` (`classify`'s `WHITESPACE`).
+#[inline(always)]
+fn is_white(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+/// A byte `scan` adds to a bare token (`classify`'s `LITERAL`): not white space, a structural byte, a
+/// quote, a NUL (E2: `INVALID`) or, under `--seq`, the record separator `scan` reads first.
+#[inline(always)]
+fn is_literal(b: u8, seq: bool) -> bool {
+    !(is_white(b)
+        || matches!(b, b'[' | b',' | b']' | b'{' | b':' | b'}' | b'"' | 0)
+        || (seq && b == ASCII_RS))
+}
+
 /// The token function of a [`JvParser`] and the state it keeps: what `jv_parse.c`'s `token`,
 /// `check_done`, `check_truncation` and `is_top_num` macros switch on `JV_PARSE_STREAMING`.
 pub(crate) trait Tokens: Default {
@@ -223,6 +256,8 @@ pub(crate) trait Tokens: Default {
     /// `check_done`: what the byte just scanned completed. `value` is the span of the top-level
     /// value in progress (the non-streaming parser's).
     fn check_done(&mut self, value: Span) -> Option<Self::Done>;
+    /// Whether `check_done` would hand back nothing now.
+    fn quiet(&self) -> bool;
     /// What `jv_parser_next` hands back before it reads a byte: the streaming parser's pending
     /// output.
     fn pending(&mut self) -> Option<Self::Done>;
@@ -364,6 +399,11 @@ impl Tokens for Values {
         None
     }
 
+    #[inline]
+    fn quiet(&self) -> bool {
+        !(self.stack.is_empty() && self.next.is_some())
+    }
+
     fn is_empty(&self) -> bool {
         self.stack.is_empty()
     }
@@ -403,7 +443,53 @@ enum LastSeen {
     Value,
 }
 
-/// An entry of the streaming parser's `p->path`.
+/// The kind of the last element of the streaming parser's `p->path`, which is all `stream_token`
+/// reads of it: `jv_get_kind` of `jv_array_get(p->path, p->stacklen - 1)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Top {
+    /// An array index (`JV_KIND_NUMBER`).
+    Index,
+    /// An object key (`JV_KIND_STRING`).
+    Key,
+    /// An object key not read yet (`JV_KIND_NULL`).
+    Null,
+}
+
+/// Where the streaming parser keeps `p->path`, the scalar in `p->next` and the copy of the path an
+/// event or a fault takes (#7987, step 9b). [`Events`] decides every step (`stream_token`,
+/// `stream_check_done`, the faults); a sink only stores what each step says, as values of its own
+/// kind: [`SegPath`] as offsets and bytes ([`JvParser::event_path`]), the CLI's `--stream` reader as
+/// the values it hands the program, so that it builds each event once and the edges of the stream
+/// have one decider.
+pub(crate) trait PathSink: Default {
+    /// `p->stacklen == 0`.
+    fn is_empty(&self) -> bool;
+    /// The kind of the path's last element.
+    fn top(&self) -> Option<Top>;
+    /// `[`: index 0 pushed.
+    fn push_index(&mut self);
+    /// `{`: a `null` key pushed, since it is not known yet.
+    fn push_null(&mut self);
+    /// `:`: the string in `p->next` becomes the last element, and `p->next` is emptied.
+    fn set_key(&mut self);
+    /// `,` in an array: the last index plus one.
+    fn next_index(&mut self);
+    /// `,` in an object: `null` again until the next key.
+    fn set_null(&mut self);
+    /// `]` or `}`: the last element dropped.
+    fn pop(&mut self);
+    /// `parser_reset`'s share: the path and `p->next` emptied. The last copy is kept: a fault's is
+    /// read after the reset.
+    fn clear(&mut self);
+    /// `value`: the scalar of kind `kind` whose token is `raw` (for a string, the bytes between its
+    /// quotes, escapes not decoded) goes in `p->next`.
+    fn value(&mut self, kind: Kind, raw: &[u8]);
+    /// `jv_copy(p->path)` into the event or fault being built, with `p->next` moved into the event
+    /// as its leaf when `leaf`.
+    fn snapshot(&mut self, leaf: bool);
+}
+
+/// An entry of [`SegPath`]'s `p->path`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Seg {
     /// An array index (`jv_number`).
@@ -424,6 +510,96 @@ pub(crate) enum Step<'p> {
     Key(&'p [u8]),
     /// `null`: the key of an object the parser has not read yet (a `--stream-errors` path).
     Null,
+}
+
+/// The default [`PathSink`]: the path as indices and key bytes, which [`JvParser::event_path`] reads,
+/// and the token of the scalar in `p->next`, which [`JvParser::leaf_text`] reads.
+#[derive(Default)]
+pub(crate) struct SegPath {
+    /// `p->path`, with the bytes of its keys.
+    path: Vec<Seg>,
+    keys: Vec<u8>,
+    /// The token of `p->next` (for a string, the bytes between its quotes, which `:` makes a key).
+    next_raw: Vec<u8>,
+    /// The path of the last event or fault handed back (`jv_copy(p->path)` when it was built).
+    out_path: Vec<Seg>,
+    out_keys: Vec<u8>,
+}
+
+impl SegPath {
+    /// `jv_array_set(p->path, p->stacklen - 1, seg)`.
+    fn set_top(&mut self, seg: Seg) {
+        if let Some(Seg::Key { start, .. }) = self.path.last() {
+            self.keys.truncate(*start);
+        }
+        if let Some(top) = self.path.last_mut() {
+            *top = seg;
+        }
+    }
+}
+
+impl PathSink for SegPath {
+    fn is_empty(&self) -> bool {
+        self.path.is_empty()
+    }
+
+    fn top(&self) -> Option<Top> {
+        self.path.last().map(|seg| match seg {
+            Seg::Index(_) => Top::Index,
+            Seg::Key { .. } => Top::Key,
+            Seg::Null => Top::Null,
+        })
+    }
+
+    fn push_index(&mut self) {
+        self.path.push(Seg::Index(0));
+    }
+
+    fn push_null(&mut self) {
+        self.path.push(Seg::Null);
+    }
+
+    fn set_key(&mut self) {
+        self.set_top(Seg::Null);
+        let start = self.keys.len();
+        self.keys.extend_from_slice(&self.next_raw);
+        let end = self.keys.len();
+        self.set_top(Seg::Key { start, end });
+    }
+
+    fn next_index(&mut self) {
+        if let Some(Seg::Index(idx)) = self.path.last_mut() {
+            *idx += 1;
+        }
+    }
+
+    fn set_null(&mut self) {
+        self.set_top(Seg::Null);
+    }
+
+    /// `jv_array_slice(p->path, 0, --(p->stacklen))`.
+    fn pop(&mut self) {
+        if let Some(Seg::Key { start, .. }) = self.path.pop() {
+            self.keys.truncate(start);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.path.clear();
+        self.keys.clear();
+    }
+
+    fn value(&mut self, _kind: Kind, raw: &[u8]) {
+        self.next_raw.clear();
+        self.next_raw.extend_from_slice(raw);
+    }
+
+    fn snapshot(&mut self, _leaf: bool) {
+        self.out_path.clear();
+        self.out_path.extend_from_slice(&self.path);
+        self.out_keys.clear();
+        self.out_keys.extend_from_slice(&self.keys);
+    }
 }
 
 /// The leaf of a streaming event: `[path, leaf]`. A scalar's text is also the parser's
@@ -456,58 +632,42 @@ struct Output {
     close: bool,
 }
 
-/// The streaming token function (`JV_PARSE_STREAMING`): `stream_token`, `p->path`,
-/// `p->last_seen`, `p->output` and `stream_check_done`. It has no depth limit, as in jq: only
-/// `parse_token` checks `MAX_PARSING_DEPTH`.
-pub(crate) struct Events {
-    /// `p->path` (its length is `p->stacklen`), with the bytes of its keys.
-    path: Vec<Seg>,
-    keys: Vec<u8>,
+/// The streaming token function (`JV_PARSE_STREAMING`): `stream_token`, `p->last_seen`,
+/// `p->output` and `stream_check_done`, with `p->path` and `p->next`'s value kept by the sink `P`
+/// ([`PathSink`]). It has no depth limit, as in jq: only `parse_token` checks `MAX_PARSING_DEPTH`.
+pub(crate) struct Events<P: PathSink = SegPath> {
+    /// `p->path` and the value in `p->next`.
+    sink: P,
     last_seen: LastSeen,
-    /// `p->next`: its kind, its text, and its bytes (for a string those between its quotes, which
-    /// `:` makes a key).
+    /// `p->next`: its kind and its text.
     next: Option<Kind>,
     next_span: Span,
-    next_raw: Vec<u8>,
     output: Option<Output>,
-    /// The path of the last event or fault handed back (`jv_copy(p->path)` when it was built).
-    out_path: Vec<Seg>,
-    out_keys: Vec<u8>,
 }
 
-impl Default for Events {
+impl<P: PathSink> Default for Events<P> {
     fn default() -> Self {
         Self {
-            path: Vec::new(),
-            keys: Vec::new(),
+            sink: P::default(),
             last_seen: LastSeen::None,
             next: None,
             next_span: Span { start: 0, end: 0 },
-            next_raw: Vec::new(),
             output: None,
-            out_path: Vec::new(),
-            out_keys: Vec::new(),
         }
     }
 }
 
-impl Events {
-    /// `jv_copy(p->path)` into the event (or fault) being built.
-    fn snapshot(&mut self) {
-        self.out_path.clear();
-        self.out_path.extend_from_slice(&self.path);
-        self.out_keys.clear();
-        self.out_keys.extend_from_slice(&self.keys);
-    }
-
-    /// `p->output = ...` with the path as it stands.
+impl<P: PathSink> Events<P> {
+    /// `p->output = ...` with the path as it stands, the value in `p->next` moved into it when
+    /// `leaf` holds it.
     fn output(&mut self, leaf: Option<Leaf>, close: bool) {
         debug_assert!(self.output.is_none(), "an output is never overwritten");
-        self.snapshot();
+        self.sink
+            .snapshot(matches!(leaf, Some(Leaf::String(_) | Leaf::Scalar(_))));
         self.output = Some(Output { leaf, close });
     }
 
-    /// The scalar in `p->next`, moved out as a leaf.
+    /// The scalar in `p->next`, moved out as a leaf (the sink moves its value with the snapshot).
     fn take_next(&mut self) -> Option<Leaf> {
         self.next.take().map(|kind| match kind {
             Kind::String => Leaf::String(self.next_span),
@@ -515,26 +675,9 @@ impl Events {
         })
     }
 
-    /// `jv_array_set(p->path, p->stacklen - 1, seg)`.
-    fn set_top(&mut self, seg: Seg) {
-        if let Some(Seg::Key { start, .. }) = self.path.last() {
-            self.keys.truncate(*start);
-        }
-        if let Some(top) = self.path.last_mut() {
-            *top = seg;
-        }
-    }
-
-    /// `jv_array_slice(p->path, 0, --(p->stacklen))`.
-    fn pop(&mut self) {
-        if let Some(Seg::Key { start, .. }) = self.path.pop() {
-            self.keys.truncate(start);
-        }
-    }
-
     /// `p->last_seen` once a value or a container's close is done with.
     fn after_value(&mut self) {
-        self.last_seen = if self.path.is_empty() {
+        self.last_seen = if self.sink.is_empty() {
             LastSeen::None
         } else {
             LastSeen::Value
@@ -542,7 +685,7 @@ impl Events {
     }
 }
 
-impl Tokens for Events {
+impl<P: PathSink> Tokens for Events<P> {
     type Done = Event;
 
     /// `value`, streaming: a value right after another (`p->last_seen == JV_LAST_VALUE`) is
@@ -554,14 +697,13 @@ impl Tokens for Events {
         self.after_value();
         self.next = Some(kind);
         self.next_span = span;
-        self.next_raw.clear();
-        self.next_raw.extend_from_slice(raw);
+        self.sink.value(kind, raw);
         Ok(())
     }
 
     /// `stream_token`.
     fn token(&mut self, ch: u8, _max_depth: usize) -> Result<(), &'static str> {
-        let top = self.path.last().copied();
+        let top = self.sink.top();
         match ch {
             b'[' => {
                 if self.next.is_some() {
@@ -571,11 +713,11 @@ impl Tokens for Events {
                     // Looks like {["foo"]}
                     return Err("Expected string key after '{', not '['");
                 }
-                if self.last_seen == LastSeen::Comma && !matches!(top, Some(Seg::Index(_))) {
+                if self.last_seen == LastSeen::Comma && top != Some(Top::Index) {
                     // Looks like {"x":"y",["foo"]}
                     return Err("Expected string key after ',' in object, not '['");
                 }
-                self.path.push(Seg::Index(0));
+                self.sink.push_index();
                 self.last_seen = LastSeen::OpenArray;
             }
             b'{' => {
@@ -586,16 +728,16 @@ impl Tokens for Events {
                     // Looks like {{"foo":"bar"}}
                     return Err("Expected string key after '{', not '{'");
                 }
-                if self.last_seen == LastSeen::Comma && !matches!(top, Some(Seg::Index(_))) {
+                if self.last_seen == LastSeen::Comma && top != Some(Top::Index) {
                     // Looks like {"x":"y",{"foo":"bar"}}
                     return Err("Expected string key after ',' in object, not '{'");
                 }
                 // Push object key: null, since we don't know it yet
-                self.path.push(Seg::Null);
+                self.sink.push_null();
                 self.last_seen = LastSeen::OpenObject;
             }
             b':' => {
-                if matches!(top, None | Some(Seg::Index(_))) {
+                if matches!(top, None | Some(Top::Index)) {
                     return Err("':' not as part of an object");
                 }
                 if self.next.is_none() || self.last_seen == LastSeen::None {
@@ -608,11 +750,7 @@ impl Tokens for Events {
                     return Err("':' should follow a key");
                 }
                 self.last_seen = LastSeen::Colon;
-                self.set_top(Seg::Null);
-                let start = self.keys.len();
-                self.keys.extend_from_slice(&self.next_raw);
-                let end = self.keys.len();
-                self.set_top(Seg::Key { start, end });
+                self.sink.set_key();
                 self.next = None;
             }
             b',' => {
@@ -622,28 +760,30 @@ impl Tokens for Events {
                 let Some(top) = top else {
                     return Err("',' not as part of an object or array");
                 };
-                let next = match top {
-                    Seg::Index(idx) => Seg::Index(idx + 1),
-                    // ready for another key:value pair
-                    Seg::Key { .. } => Seg::Null,
+                if top == Top::Null {
                     // this case hits on input like {,}
                     // make sure to handle input like {"a", "b"} and {"a":, ...}
-                    Seg::Null => return Err("Objects must consist of key:value pairs"),
-                };
+                    return Err("Objects must consist of key:value pairs");
+                }
                 if let Some(leaf) = self.take_next() {
                     self.output(Some(leaf), false);
                 }
-                self.set_top(next);
+                if top == Top::Index {
+                    self.sink.next_index();
+                } else {
+                    // ready for another key:value pair
+                    self.sink.set_null();
+                }
                 self.last_seen = LastSeen::Comma;
             }
             b']' => {
-                if self.path.is_empty() {
+                if top.is_none() {
                     return Err("Unmatched ']' at the top-level");
                 }
                 if self.last_seen == LastSeen::Comma {
                     return Err("Expected another array element");
                 }
-                if !matches!(top, Some(Seg::Index(_))) {
+                if top != Some(Top::Index) {
                     return Err("Unmatched ']' in the middle of an object");
                 }
                 let opened = self.last_seen == LastSeen::OpenArray;
@@ -652,7 +792,7 @@ impl Tokens for Events {
                 } else if !opened {
                     self.output(None, false);
                 }
-                self.pop();
+                self.sink.pop();
                 self.next = None;
                 if opened {
                     // Empty arrays are leaves
@@ -662,18 +802,18 @@ impl Tokens for Events {
             }
             _ => {
                 // `}`
-                if self.path.is_empty() {
+                if top.is_none() {
                     return Err("Unmatched '}' at the top-level");
                 }
                 if self.last_seen == LastSeen::Comma {
                     return Err("Expected another key:value pair");
                 }
-                if matches!(top, Some(Seg::Index(_))) {
+                if top == Some(Top::Index) {
                     return Err("Unmatched '}' in the middle of an array");
                 }
                 let opened = self.last_seen == LastSeen::OpenObject;
                 if self.next.is_some() {
-                    if !matches!(top, Some(Seg::Key { .. })) {
+                    if top != Some(Top::Key) {
                         return Err("Objects must consist of key:value pairs");
                     }
                     let leaf = self.take_next();
@@ -695,7 +835,7 @@ impl Tokens for Events {
                         self.output(None, false);
                     }
                 }
-                self.pop();
+                self.sink.pop();
                 self.next = None;
                 if opened {
                     self.output(Some(Leaf::EmptyObject), false);
@@ -707,10 +847,11 @@ impl Tokens for Events {
     }
 
     /// `stream_check_done`.
+    #[inline]
     fn check_done(&mut self, _value: Span) -> Option<Event> {
-        if self.path.is_empty() && self.next.is_some() {
+        if self.next.is_some() && self.sink.is_empty() {
             debug_assert!(self.output.is_none());
-            self.snapshot();
+            self.sink.snapshot(true);
             return Some(Event {
                 leaf: self.take_next(),
             });
@@ -727,31 +868,36 @@ impl Tokens for Events {
         Some(Event { leaf: output.leaf })
     }
 
+    #[inline]
     fn pending(&mut self) -> Option<Event> {
         self.check_done(Span { start: 0, end: 0 })
     }
 
+    #[inline]
+    fn quiet(&self) -> bool {
+        self.output.is_none() && !(self.next.is_some() && self.sink.is_empty())
+    }
+
     fn is_empty(&self) -> bool {
-        self.path.is_empty()
+        self.sink.is_empty()
     }
 
     fn holds_nothing(&self) -> bool {
-        self.path.is_empty() && self.next.is_none() && self.output.is_none()
+        self.sink.is_empty() && self.next.is_none() && self.output.is_none()
     }
 
     /// `stream_seq_check_truncation`: it reads neither the whitespace flag nor the token.
     fn truncated(&self, _last_ch_was_ws: bool, _token_open: bool) -> bool {
-        !self.path.is_empty() || matches!(self.next, Some(Kind::Number | Kind::Literal))
+        !self.sink.is_empty() || matches!(self.next, Some(Kind::Number | Kind::Literal))
     }
 
     /// `stream_is_top_num`.
     fn is_top_num(&self) -> bool {
-        self.path.is_empty() && self.next == Some(Kind::Number)
+        self.sink.is_empty() && self.next == Some(Kind::Number)
     }
 
     fn reset(&mut self) {
-        self.path.clear();
-        self.keys.clear();
+        self.sink.clear();
         self.last_seen = LastSeen::None;
         self.output = None;
         self.next = None;
@@ -760,7 +906,7 @@ impl Tokens for Events {
     fn take_final(&mut self, _value: Span) -> Option<(Event, bool)> {
         self.next.is_some().then(|| {
             // except in streaming mode we've got to make it [path,value]
-            self.snapshot();
+            self.sink.snapshot(true);
             (
                 Event {
                     leaf: self.take_next(),
@@ -771,10 +917,9 @@ impl Tokens for Events {
     }
 
     fn note_fault(&mut self) {
-        self.snapshot();
+        self.sink.snapshot(false);
     }
 }
-
 /// `struct jv_parser`, with the token function `T`: [`Values`] (the default) or, under
 /// `JV_PARSE_STREAMING`, [`Events`].
 pub(crate) struct JvParser<'a, T: Tokens = Values> {
@@ -1138,6 +1283,74 @@ impl<'a, T: Tokens> JvParser<'a, T> {
         let mut at = 0usize;
         let mut msg: Option<Result<Option<T::Done>, &'static str>> = None;
         while msg.is_none() && self.pos < buf.len() {
+            if self.st == St::Normal && runs_on() && self.t.quiet() {
+                // What `scan` does to a run of white space with no token open, or of a token's
+                // literal bytes, when `check_done` has nothing to hand back (it never has here: a
+                // byte that left it something ended the loop): white space counts its columns and
+                // lines and, under `--seq`, sets `last_ch_was_ws`; a literal byte counts a column,
+                // goes in the token and clears the flag. Done for the run at once, so that only
+                // the bytes `scan` treats apart (structure, quotes, the byte that ends a token, a
+                // NUL, `--seq`'s RS) are scanned one at a time.
+                let rest = &buf[self.pos..];
+                let seq = self.seq;
+                let first = rest[0];
+                if is_white(first) && self.token.is_empty() {
+                    let run = rest
+                        .iter()
+                        .position(|&b| !is_white(b))
+                        .unwrap_or(rest.len());
+                    let lines = &rest[..run];
+                    match lines.iter().rposition(|&b| b == b'\n') {
+                        Some(last) => {
+                            self.line += lines.iter().filter(|&&b| b == b'\n').count();
+                            self.column = run - last - 1;
+                        }
+                        None => self.column += run,
+                    }
+                    self.pos += run;
+                    if seq {
+                        self.last_ch_was_ws = true;
+                    }
+                    continue;
+                }
+                if is_literal(first, seq) {
+                    let run = rest
+                        .iter()
+                        .position(|&b| !is_literal(b, seq))
+                        .unwrap_or(rest.len());
+                    let at = self.buf_base + self.pos;
+                    self.begin_value(at);
+                    self.token.extend_from_slice(&rest[..run]);
+                    self.column += run;
+                    self.pos += run;
+                    self.token_end = at + run;
+                    if seq {
+                        self.last_ch_was_ws = false;
+                    }
+                    continue;
+                }
+            }
+            if self.st == St::String && runs_on() {
+                // What `scan` does to each byte of a run inside a string that holds no quote,
+                // backslash, newline or (`--seq`) RS, the bytes it treats apart: a column each,
+                // the byte added to the token, the state left `JV_PARSER_STRING`. Done for the run
+                // at once, as `jq_stream_errors` did since #7260.
+                let rest = &buf[self.pos..];
+                let seq = self.seq;
+                let run = rest
+                    .iter()
+                    .position(|&b| matches!(b, b'"' | b'\\' | b'\n') || (seq && b == ASCII_RS))
+                    .unwrap_or(rest.len());
+                if run > 0 {
+                    self.column += run;
+                    self.token.extend_from_slice(&rest[..run]);
+                    self.pos += run;
+                    if seq {
+                        self.last_ch_was_ws = false;
+                    }
+                    continue;
+                }
+            }
             ch = buf[self.pos];
             at = self.buf_base + self.pos;
             self.pos += 1;
@@ -1227,17 +1440,32 @@ impl JvParser<'_, Events> {
     /// The text of the scalar leaf of the event [`next`](Self::next) last handed back: a
     /// number's or a literal's token, or the bytes between a string's quotes, escapes not decoded.
     pub(crate) fn leaf_text(&self) -> &[u8] {
-        &self.t.next_raw
+        &self.t.sink.next_raw
     }
 
     /// The path of the event or fault [`next`](Self::next) last handed back: `[path, leaf]`'s
     /// path, or under `--stream-errors` the path a fault was raised at.
     pub(crate) fn event_path(&self) -> impl Iterator<Item = Step<'_>> + '_ {
-        self.t.out_path.iter().map(move |seg| match *seg {
+        let sink = &self.t.sink;
+        sink.out_path.iter().map(move |seg| match *seg {
             Seg::Index(idx) => Step::Index(idx),
-            Seg::Key { start, end } => Step::Key(&self.t.out_keys[start..end]),
+            Seg::Key { start, end } => Step::Key(&sink.out_keys[start..end]),
             Seg::Null => Step::Null,
         })
+    }
+}
+
+impl<P: PathSink> JvParser<'_, Events<P>> {
+    /// The streaming parser's [`PathSink`]: what the event or fault [`next`](Self::next) last
+    /// handed back holds, for its reader to take.
+    pub(crate) fn sink_mut(&mut self) -> &mut P {
+        &mut self.t.sink
+    }
+
+    /// Whether the close of a container is still pending after the event [`next`](Self::next)
+    /// last handed back: it is the next call's, and its path is that event's.
+    pub(crate) fn close_pending(&self) -> bool {
+        self.t.output.is_some()
     }
 }
 
@@ -1261,6 +1489,10 @@ pub(crate) fn jv_parse_sized_message(text: &[u8], max_depth: usize) -> Option<St
 }
 #[cfg(test)]
 mod tests {
+    std::thread_local! {
+        /// [`super::runs_on`]'s answer is `false` on this thread while set.
+        pub(super) static RUNS_OFF: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    }
     use super::*;
     use crate::jq::parse_message::jq_parse_message;
     use crate::jq::{jq_stream_fault, jq_stream_fault_offset, JQ_MAX_PARSING_DEPTH};
@@ -1694,5 +1926,134 @@ mod tests {
             events(&[b"[1}"]),
             ["Unmatched '}' in the middle of an array at line 1, column 3@[0]"]
         );
+    }
+
+    /// Every answer of a parser of either token function, under `--seq` or not, over `pieces` (each
+    /// a buffer, the last one final): values with their spans or events with their paths, faults with
+    /// their positions, and the parser's state when it is read through.
+    fn transcript<T: Tokens>(
+        pieces: &[&[u8]],
+        seq: bool,
+        path: impl Fn(&JvParser<'_, T>) -> String,
+    ) -> Vec<String>
+    where
+        T::Done: core::fmt::Debug,
+    {
+        let mut parser: JvParser<'_, T> = JvParser::new(seq, JQ_MAX_PARSING_DEPTH);
+        let mut out = Vec::new();
+        for (i, piece) in pieces.iter().enumerate() {
+            parser.set_buf(piece, i + 1 < pieces.len());
+            loop {
+                match parser.next() {
+                    Next::Value(done) => out.push(format!("{done:?} {}", path(&parser))),
+                    Next::Fault(fault) if fault.place == FaultPlace::Bom && !seq => {
+                        out.push(fault.message());
+                        return out;
+                    }
+                    Next::Fault(fault) => {
+                        out.push(format!("{fault:?} {} {}", fault.message(), path(&parser)));
+                    }
+                    Next::None if parser.remaining() == 0 => break,
+                    // `--seq`: an RS that ended an empty record, with bytes left.
+                    Next::None => out.push(String::from("none")),
+                }
+                if out.len() > 2000 {
+                    return out;
+                }
+            }
+            out.push(format!("@{} {:?}", parser.remaining(), parser.sync()));
+        }
+        out
+    }
+
+    /// #7987 step 9b: the runs `next` reads at once (a string's plain bytes, white space, a token's
+    /// literal bytes) give what `scan` gives one byte at a time, for both token functions, with and
+    /// without `--seq`, whatever the buffers: every answer, its span, its path, its position, and
+    /// the parser's state at the end of each buffer.
+    #[test]
+    fn the_runs_read_at_once_are_what_scan_reads_7987() {
+        const PIECES: &[&[u8]] = &[
+            b" ",
+            b"   ",
+            b"\n",
+            b"\t\r\n  ",
+            b"1",
+            b"-2.5e3",
+            b"12345",
+            b"true",
+            b"nul",
+            b"null",
+            b"tru",
+            b"\"",
+            b"\"abc\"",
+            b"\"a\\\"b\"",
+            b"\"\\u00e9x\"",
+            b"\"line\nbreak\"",
+            b"\"\x1e\"",
+            b"\x1e",
+            b"\0",
+            b"\"a\0b\"",
+            b"[",
+            b"]",
+            b"{",
+            b"}",
+            b":",
+            b",",
+            b"\"k\":",
+            b"[1,2]",
+            b"{\"a\":1}",
+            b"\xef\xbb\xbf",
+            b"\xef",
+            b"\xff",
+            b"nan",
+            b"1e",
+            b"x",
+            b"\"\xc3(\"",
+            b"[[]]",
+            b"{}",
+            b"[]",
+        ];
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let event_path = |parser: &JvParser<'_, Events>| -> String {
+            format!(
+                "{:?} {:?}",
+                parser.event_path().collect::<Vec<_>>(),
+                parser.leaf_text()
+            )
+        };
+        let mut compared = 0;
+        for _ in 0..1500 {
+            let mut text = Vec::new();
+            for _ in 0..=next(14) {
+                text.extend_from_slice(PIECES[next(PIECES.len())]);
+            }
+            let cuts: Vec<Vec<&[u8]>> = vec![
+                vec![&text[..]],
+                text.chunks(1).collect(),
+                text.chunks(next(7) + 2).collect(),
+            ];
+            for seq in [false, true] {
+                let values =
+                    |pieces: &[&[u8]]| transcript::<Values>(pieces, seq, |_| String::new());
+                let events = |pieces: &[&[u8]]| transcript::<Events>(pieces, seq, event_path);
+                for pieces in &cuts {
+                    let (runs_v, runs_e) = (values(pieces), events(pieces));
+                    RUNS_OFF.with(|off| off.set(true));
+                    let (bytes_v, bytes_e) = (values(pieces), events(pieces));
+                    RUNS_OFF.with(|off| off.set(false));
+                    let shown = String::from_utf8_lossy(&text);
+                    assert_eq!(runs_v, bytes_v, "{shown:?} seq={seq} values");
+                    assert_eq!(runs_e, bytes_e, "{shown:?} seq={seq} events");
+                    compared += 1;
+                }
+            }
+        }
+        assert_eq!(compared, 1500 * 2 * 3);
     }
 }

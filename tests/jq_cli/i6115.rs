@@ -88,9 +88,11 @@ const BOM_ROWS: &[(&[u8], &[&str], &str, &str)] = &[
     (b"\xef\xbb\xbf\x1e[1]\n", &["-c", "--seq", "--stream", "."], "\u{1e}[[0],1]\n\u{1e}[[0]]\n", ""),
     (b"\xef\xbb\x1e[1]\n", &["-c", "--seq", "--stream", "."], "\u{1e}[[0],1]\n", ""),
     (b"\xef\x1e[1]\n\x1e[2]\n", &["-c", "--seq", "--stream", "."], "\u{1e}[[0],1]\n\u{1e}[[0],2]\n", ""),
-    // jq 1.8.2's empty last call wipes the `2` still waiting for the byte after it (#7718); jq 1.7.1
-    // gave it out.
-    (b"\xef\xbb1 2", &["-c", "--seq", "--stream", "."], "\u{1e}[[],1]\n", ""),
+    // jq 1.7.1 gives the `2` out at the end of the input; jq 1.8.2's empty last call wipes it, still
+    // waiting for the byte after it. The listed exception that `--seq` reads every record (#7718)
+    // is not that call, and since the reader model's streaming session reads `--seq --stream`
+    // (#7987, step 9b) this follows jq 1.7.1, the pin (captured from `/usr/bin/jq`).
+    (b"\xef\xbb1 2", &["-c", "--seq", "--stream", "."], "\u{1e}[[],1]\n\u{1e}[[],2]\n", ""),
     (b"\xef\xbb\x1e[1]\n\x1e[2]\n", &["-c", "--seq", "--stream-errors", "-s", "."], "\u{1e}[[[0],1],[[0],2]]\n", ""),
     (b"\xef\xbb1.5r[]]:\xef\xbbtrx][][ \n", &["-c", "--seq", "--stream", "-s", "length"], "\u{1e}1\n", "jq: ignoring parse error: Invalid numeric literal at line 1, column 5 (need RS to resync)\njq: ignoring parse error: Unmatched ']' at the top-level at line 1, column 6 (need RS to resync)\njq: ignoring parse error: Unmatched ']' at the top-level at line 1, column 7 (need RS to resync)\njq: ignoring parse error: ':' not as part of an object at line 1, column 8 (need RS to resync)\njq: ignoring parse error: Invalid numeric literal at line 1, column 14 (need RS to resync)\n"),
 ];
