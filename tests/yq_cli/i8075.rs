@@ -334,7 +334,7 @@ fn several_documents_answer_once_each_8075() -> Result<()> {
 
 /// Recorded in limitations.md: a key from `env(NAME)` is not answered after an empty stage (yq keys a
 /// container by `""`, a null by `~`), where `strenv(NAME)` is; a stage before the re-emitting one
-/// that raises over the empty context is skipped (yq raises `aborted`), as it is before a literal;
+/// that raises over the empty context is skipped (yq raises), as it is before a literal;
 /// and a `map` body answered through the list walk is printed in block style (#8100).
 const RECORDED_ROWS: &[(&[&str], &str, &str)] = &[
     (JSON, "[.x[] | select(false) | {(env(M)): 1}]", "[]\n"),
@@ -344,15 +344,12 @@ const RECORDED_ROWS: &[(&[&str], &str, &str)] = &[
         "[.x[] | select(false) | {(strenv(M)): 1}]",
         "[{\"{a: 1}\":1}]\n",
     ),
+    // yq raises `could not get date time format`. (An `error` stage there raises `aborted` in both
+    // since #8096.)
     (
         JSON,
-        "[.x[] | select(false) | {\"t\": (error(.q) | 1)}]",
+        "[.x[] | select(false) | {\"t\": (with_dtf(.fmt; \"x\") | 1)}]",
         "[{\"t\":1}]\n",
-    ),
-    (
-        JSON,
-        "[.x[] | select(false) | {\"t\": (error(.q) | strenv(X))}]",
-        "[{\"t\":\"hi\"}]\n",
     ),
     (&[], ".x | map(select(. > 1) | \"x\")", "- x\n- x\n"),
     // A key the rewrite declines keeps the `map` on its own route, and so its flow style, as in yq.

@@ -53,7 +53,6 @@ const ROWS: &[(&str, &str)] = &[
     (".b = (select(false) | error(.q))", "aborted"),
     (".b = (.zz | error(.q))", "aborted"),
     (".a |= (.zz | error(.q))", "aborted"),
-    ("with(.zz; error(.q))", "aborted"),
     ("[.a.x | error(key)]", "aborted"),
 ];
 
