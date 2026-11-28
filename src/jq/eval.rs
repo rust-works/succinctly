@@ -182394,6 +182394,22 @@ mod touched_edge_cases_2999 {
         assert_eq!(levels, m, "every level was reached through its caller");
     }
 
+    /// #8080: a shared argument remembers `needs_path_context_outside_errors` too, so an argument
+    /// passed down a recursion is walked once. A read inside an `error` message does not count.
+    #[test]
+    fn needs_path_context_outside_errors_remembers_a_shared_argument_8080() {
+        let reads = Expr::shared(Expr::Builtin(Builtin::Key));
+        let in_error = Expr::shared(Expr::Error(Some(Box::new(Expr::Builtin(Builtin::Key)))));
+        assert!(needs_path_context_outside_errors(&reads));
+        assert!(needs_path_context(&in_error));
+        assert!(!needs_path_context_outside_errors(&in_error));
+        // Answered from the memo: a fresh walk through this classifier would say `true`.
+        assert!(matches!(
+            &in_error,
+            Expr::Shared(arg) if !arg.needs_path_context_outside_errors_or_init(|_| true)
+        ));
+    }
+
     /// #3455: only a definition's *body* is remembered. The arguments of a
     /// call are the caller's own code (`.a | f(key)`), so the same definition
     /// called with and without a path-context argument answers differently
