@@ -2614,7 +2614,7 @@ double-quoted scalars are a different lexer (YAML, see above) and are unchanged.
 the regex dialect (read as Go's since [#5388](https://github.com/rust-works/succinctly/issues/5388), see "Regex patterns are read as Go's `regexp` reads them" below)
 and a string-literal `@format` (`@base64 "x\q"`, where both refuse with different wording).
 
-### Renaming a key with `(PATH | key) = ...` — the rename matches; seven shapes still differ ([#6089](https://github.com/rust-works/succinctly/issues/6089))
+### Renaming a key with `(PATH | key) = ...` — the rename matches; eight shapes still differ ([#6089](https://github.com/rust-works/succinctly/issues/6089))
 
 `(.a.x | key) = "meow"` and `(.a.x | key) |= "m_" + .` rename the key of the member the path names, in place, as yq does.
 The new name keeps the key's quoting, anchor and comments, and the value under it is untouched.
@@ -2629,6 +2629,9 @@ Not reproduced:
   yq keeps both entries (`(.a | key) = "b"` over `a: 1` / `b: 2` prints `b: 1` and `b: 2`).
   A mapping here cannot hold a repeated key, and overwriting one would lose a value, so the rename is refused with `cannot rename key 'a' to 'b': the mapping already has that key`.
   `(.a[] | key) = "k"` over two members is the same refusal.
+- **A mapping with a repeated key keeps only the last of them when a rename rebuilds it.**
+  `(.m["1"] | key) = "q"` over `1: int` / `"1": str` prints `"q": str` here, where yq keeps `1: int` beside it, since a mapping here holds one member per key text.
+  The same holds for a rename through an integer bracket (#8070) and for one that creates a missing member (`(.m[2] | key) = "q"`).
 - **A key is text.**
   `(.a.x | key) = 7` prints `7:` as yq does, but a later stage reads the key back as the string `"7"` where yq reads the number (`| .a | keys` is `- "7"` here and `- 7` in yq).
 - **A name that is a mapping, a sequence or a text with a line break is refused**, where yq writes a complex `? ` key or a `? |-` block key.
