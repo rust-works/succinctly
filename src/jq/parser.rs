@@ -3267,11 +3267,13 @@ fn yq_map_has_members() -> Expr {
     }
 }
 
-/// Whether `head | last`, two adjacent stages of a pipe, are the `(if has-members then [.[] | f]
-/// else . end) | map(.)` that a yq-mode `map(f)` is parsed as when its body is answered over the
-/// list of members (a union, a stage built once): the CLI gives that result the style of the node
-/// it maps, as it gives a plain `map`'s, which yq's `map` copies from its input (#8100). `if` is not
-/// part of yq's syntax, so outside `--jq-extensions` only that rewrite builds this shape.
+/// Whether `head | last`, two adjacent stages of a pipe, are a yq-mode `map(f)` answered over the
+/// list of members (#8100).
+///
+/// That `map` is parsed as `(if has-members then [.[] | f] else . end) | map(.)` when its body is
+/// a union or a stage built once. The CLI gives its result the style of the node it maps, as it
+/// gives a plain `map`'s, which yq's `map` copies from its input. `if` is not part of yq's syntax,
+/// so outside `--jq-extensions` only that rewrite builds this shape.
 pub fn is_yq_map_over_the_list(head: &Expr, last: &Expr) -> bool {
     let Expr::Builtin(Builtin::Map(map_body)) = last else {
         return false;
