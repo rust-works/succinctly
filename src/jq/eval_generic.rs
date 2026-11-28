@@ -25375,8 +25375,10 @@ fn yq_list_stage(stages: &[Expr], together: bool) -> Option<(usize, YqListStage)
             found = Some((i, YqListStage::BuiltOnce));
             break;
         }
-        // A `with_dtf` scope (#8076) at any index, for the same reason.
-        if yq_scope_stage(stage, together).is_some() {
+        // A `with_dtf` scope (#8076) at any index, for the same reason, unless a later stage reads
+        // where a node stands: the scope hands on the values its body made, where the per-node
+        // call keeps its input's position for them.
+        if yq_scope_stage(stage, together).is_some() && !yq_reads_node_position(&stages[i + 1..]) {
             found = Some((i, YqListStage::Scope));
             break;
         }
@@ -25647,6 +25649,15 @@ fn built_once<S: EvalSemantics, V: DocumentValue>(
         (Some(control), _) | (None, Flow::Escaped(control)) => Err(Flow::Escaped(control)),
         (None, Flow::Exhausted | Flow::Stopped { .. }) => Ok(out),
     }
+}
+
+/// Whether a stage of `stages` reads where a node stands: path context (`path`, `key`, `parent`)
+/// or node metadata (`line`, `column`, `style`, a comment, an anchor). A [`YqListStage::Scope`]
+/// declines before one (#8076): it collects what its body made, which leaves an owned value with
+/// no position, where the same stages spliced into the pipe would hand the position on
+/// (`.x[0] | with_dtf("2006"; ., . + 1) | path` is `["x",0]` twice in yq).
+fn yq_reads_node_position(stages: &[Expr]) -> bool {
+    reads_any_node_metadata(stages) || stages.iter().any(needs_path_context)
 }
 
 /// A [`YqListStage::Scope`] over a context list (#8076): the layout read once, over a stand-in (it
