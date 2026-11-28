@@ -259,14 +259,17 @@ fn a_run_of_leaves_the_estimate_cannot_see_is_refused_8064() -> Result<()> {
     Ok(())
 }
 
-/// One document refused at the limit does not refuse the documents after it (#8064's third
-/// review): the allocator keeps the blocks the refused document freed (macOS's footprint keeps
-/// freed blocks of about 100 KB and up), so the process's figure stays past the limit, and a
-/// reading past it is confirmed by the allocator's live bytes before a run is refused.
+/// A document refused at the limit does not end the run (#8064): every later document is still
+/// run, and each either answers as alone or is refused with the memory wording. Which, depends on
+/// the platform and the allocator: the limit is the process's memory as the system reports it,
+/// and an allocator keeps blocks a document freed (macOS's footprint and resident size count
+/// them), so a document after one that came close to the limit can be refused at its start
+/// (`docs/compliance/jq/limitations.md`). This pins what Linux and macOS share.
 #[test]
-fn documents_after_one_refused_at_the_limit_answer_8064() -> Result<()> {
+fn a_document_refused_at_the_limit_does_not_end_the_run_8064() -> Result<()> {
     let filter = "def h($a; $n): if $n == 0 then ($a|length) else \
                   h($a + [(\"x\" * 1000000) + ($n|tostring)]; $n-1) end; h([]; .)";
+    let docs = ["400", "3", "80", "3"];
     let (output, exit) = spawn_with_signal_retry(
         || {
             let mut command = Command::new(succinctly_bin());
@@ -277,17 +280,38 @@ fn documents_after_one_refused_at_the_limit_answer_8064() -> Result<()> {
         },
         Some(b"400\n3\n80\n3\n"),
     )?;
+    let stdout = String::from_utf8(output.stdout)?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert_eq!(exit, 5, "{stdout}{stderr}");
+    let refused: Vec<&str> = stderr.lines().collect();
     assert_eq!(
-        (
-            String::from_utf8(output.stdout)?,
-            String::from_utf8(output.stderr)?,
-            exit
-        ),
-        (
-            String::from("3\n80\n3\n"),
-            String::from("jq: error (at <stdin>:1): memory limit exceeded\n"),
-            5
-        )
+        refused.first().copied(),
+        Some("jq: error (at <stdin>:1): memory limit exceeded"),
+        "{stderr}"
+    );
+    // Every document is accounted for once, in order: an answer on stdout, or a refusal on stderr
+    // naming its line.
+    let mut answers = stdout.lines();
+    let mut next_answer = answers.next();
+    for (line, doc) in docs.iter().enumerate().skip(1) {
+        let refusal = format!("jq: error (at <stdin>:{}): memory limit exceeded", line + 1);
+        if refused.contains(&refusal.as_str()) {
+            continue;
+        }
+        assert_eq!(
+            next_answer,
+            Some(*doc),
+            "document {}: {stdout}{stderr}",
+            line + 1
+        );
+        next_answer = answers.next();
+    }
+    assert_eq!(next_answer, None, "{stdout}");
+    assert!(
+        refused
+            .iter()
+            .all(|line| line.ends_with(": memory limit exceeded")),
+        "{stderr}"
     );
     Ok(())
 }

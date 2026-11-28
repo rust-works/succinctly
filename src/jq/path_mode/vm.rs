@@ -127,11 +127,6 @@ const SHIPPED: Limits = Limits {
 pub(super) struct MemoryProbe {
     /// The bytes the process holds now, `None` when they cannot be read.
     pub(super) sample: fn() -> Option<usize>,
-    /// The bytes the process's allocations hold live, where the allocator can say: asked only
-    /// when [`MemoryProbe::sample`] reads past the limit, since an allocator keeps blocks a
-    /// document freed and the process's figure still counts them ([`Vm::reading`]). `None`: the
-    /// sample alone decides.
-    pub(super) live: Option<fn() -> Option<usize>>,
     /// The most it may hold before a run is refused.
     pub(super) limit: usize,
 }
@@ -173,27 +168,10 @@ const CLOCK_EVERY: u32 = 256;
 #[cfg(feature = "std")]
 const SAMPLE_PERIOD: std::time::Duration = std::time::Duration::from_millis(1);
 
-/// How long a credit for blocks an earlier document left with the allocator
-/// ([`CREDIT`]) stands before the allocator's live bytes ([`MemoryProbe::live`]) are
-/// asked again: its count walks its zones (25 to 260 us on macOS), so it is asked again only
-/// after this long, in which the run could have reused some of those blocks, or when the reading
-/// less the credit passes the limit.
+/// Leaves after which one asks `Instant` whatever the CPU's counter says ([`Vm::check_clock`]):
+/// a counter that stalls, or runs far slower than assumed, cannot leave a run of leaves unsampled.
 #[cfg(feature = "std")]
-const CONFIRM_PERIOD: std::time::Duration = std::time::Duration::from_millis(10);
-
-#[cfg(feature = "std")]
-std::thread_local! {
-    /// The credit for blocks an earlier document freed and the allocator kept, and when the
-    /// allocator last answered for it ([`Vm::reading`]): what the process's figure held over the
-    /// allocator's live bytes ([`MemoryProbe::live`]) at the first reading of a run that follows
-    /// one which read past the limit, only ever lowered after it, as later runs reuse those
-    /// blocks. Blocks a run itself frees and the allocator keeps (the old block of a vector that
-    /// grew) earn none: they are memory the process holds. Kept for the thread rather than the
-    /// program, since what the allocator keeps is the process's, so a nested run, or another
-    /// program, reads with the same credit.
-    static CREDIT: core::cell::Cell<(usize, Option<std::time::Instant>)> =
-        const { core::cell::Cell::new((0, None)) };
-}
+const LEAF_BACKSTOP: u8 = 64;
 
 /// Consecutive failed reads of the probe after which a run gives it up: the probe is dropped for
 /// the rest of that run and the later documents of the same compiled program ([`Spare`]), and
@@ -219,20 +197,21 @@ struct Sampler {
     left: u32,
     /// The bytes estimated built since the last sample.
     built: usize,
-    /// The bytes the last sample read, less the credit ([`CREDIT`]), 0 before the first.
+    /// The bytes the last sample read, 0 before the first.
     last: usize,
     /// When the last sample was read.
     #[cfg(feature = "std")]
     at: Option<std::time::Instant>,
-    /// Whether the run has not read the probe yet and follows a run that read past the limit
-    /// ([`Vm::with_spare`]): its first reading is the one that can earn the credit ([`CREDIT`]).
-    fresh: bool,
     /// The CPU's counter when a leaf last asked the clock ([`Vm::check_clock`]).
     #[cfg(feature = "std")]
     ticked: u64,
-    /// The counter's ticks in about a millisecond ([`ticks::per_millisecond`]).
+    /// The counter's ticks in about a millisecond ([`ticks::per_millisecond`]), read by the first
+    /// leaf of a run with a probe ([`Vm::leaf_clock`]); `u64::MAX` until then.
     #[cfg(feature = "std")]
     per_ms: u64,
+    /// Leaves left before one asks `Instant` whatever the counter says ([`LEAF_BACKSTOP`]).
+    #[cfg(feature = "std")]
+    leaves: u8,
     /// Failed reads of the probe in a row.
     failures: u8,
 }
@@ -245,11 +224,12 @@ impl Default for Sampler {
             last: 0,
             #[cfg(feature = "std")]
             at: None,
-            fresh: false,
             #[cfg(feature = "std")]
             ticked: 0,
             #[cfg(feature = "std")]
-            per_ms: ticks::per_millisecond(),
+            per_ms: u64::MAX,
+            #[cfg(feature = "std")]
+            leaves: 1,
             failures: 0,
         }
     }
@@ -901,14 +881,7 @@ impl<'c, 'e> Vm<'c, 'e> {
             forks_cap: 0,
             scratch: spare.scratch,
             limits,
-            sampler: Sampler {
-                // Only a run after one that read past the limit can earn a credit: a nested run,
-                // or the first document, holds no blocks an earlier document left.
-                fresh: limits
-                    .memory
-                    .is_some_and(|probe| spare.sampler.last > probe.limit),
-                ..spare.sampler
-            },
+            sampler: spare.sampler,
             memory_over: false,
             #[cfg(test)]
             steps: 0,
@@ -996,24 +969,32 @@ impl<'c, 'e> Vm<'c, 'e> {
     /// is left unseen is what one leaf builds within its own evaluation and a millisecond's growth.
     ///
     /// The CPU's counter ([`ticks`]) is read first, an instruction, and `Instant` only once it has
-    /// advanced by about a millisecond.
+    /// advanced by about a millisecond, or every [`LEAF_BACKSTOP`] leaves whatever it says.
     #[inline(always)]
     fn check_clock(&mut self) -> Result<(), Raise> {
         #[cfg(feature = "std")]
-        if self.limits.memory.is_some()
-            && ticks::now().wrapping_sub(self.sampler.ticked) >= self.sampler.per_ms
-        {
-            return self.leaf_clock();
+        if self.limits.memory.is_some() {
+            let leaves = self.sampler.leaves.wrapping_sub(1);
+            self.sampler.leaves = leaves;
+            if leaves == 0 || ticks::now().wrapping_sub(self.sampler.ticked) >= self.sampler.per_ms
+            {
+                return self.leaf_clock();
+            }
         }
         Ok(())
     }
 
-    /// [`Vm::check_clock`] once the counter has advanced by about a millisecond: sample if a
-    /// [`SAMPLE_PERIOD`] has passed by `Instant`.
+    /// [`Vm::check_clock`] once the counter has advanced by about a millisecond, or at the
+    /// backstop: sample if a [`SAMPLE_PERIOD`] has passed by `Instant`. The first leaf of a run
+    /// with a probe reads the counter's frequency here, so a process without a probe never does.
     #[cfg(feature = "std")]
     #[cold]
     #[inline(never)]
     fn leaf_clock(&mut self) -> Result<(), Raise> {
+        if self.sampler.per_ms == u64::MAX {
+            self.sampler.per_ms = ticks::per_millisecond();
+        }
+        self.sampler.leaves = LEAF_BACKSTOP;
         self.sampler.ticked = ticks::now();
         let clock = std::time::Instant::now();
         if self
@@ -1062,35 +1043,22 @@ impl<'c, 'e> Vm<'c, 'e> {
     #[cold]
     #[inline(never)]
     fn sample(&mut self) -> Result<(), Raise> {
-        match (self.reading(0), self.limits.memory) {
+        match (self.reading(), self.limits.memory) {
             (Some(now), Some(probe)) if now > probe.limit => Err(memory_refusal()),
             _ => Ok(()),
         }
     }
 
-    /// Read the process's memory, as what it holds with `extra` bytes more is to be compared with
-    /// the limit, and restart the byte count from the reading.
-    ///
-    /// An allocator keeps blocks a document freed (macOS's footprint keeps freed blocks of about
-    /// 100 KB and more), so once one document has reached the limit the process's figure stays
-    /// past it, and every later document would be refused. Where the probe has the allocator's
-    /// live bytes ([`MemoryProbe::live`]), a run after one that read past the limit is credited,
-    /// at its first reading, with what the figure then holds over them ([`CREDIT`]), which is
-    /// taken off its readings and those of the runs after it, nested ones included. The credit
-    /// is only ever lowered: the allocator is asked again a [`CONFIRM_PERIOD`] later, or when the
-    /// reading less the credit passes the limit, and the credit drops to what the figure then
-    /// holds over them, as the run reuses the blocks. What the run itself frees and the allocator
-    /// keeps is not credited.
-    ///
-    /// A failed read is counted, and after [`PROBE_FAILURES`] in a row the probe is given up, so
-    /// the run falls back to the shipped output bound rather than running on unbounded. The clock
-    /// is the caller's: [`Vm::tick`] restarts it, a growth's read leaves it, so a loop that grows
-    /// a small accumulator at every round pays for no clock read.
+    /// Read the process's memory and restart the byte count from the reading. A failed read is
+    /// counted, and after [`PROBE_FAILURES`] in a row the probe is given up, so the run falls back
+    /// to the shipped output bound rather than running on unbounded. The clock is the caller's:
+    /// [`Vm::tick`] and [`Vm::leaf_clock`] restart it, a growth's read leaves it, so a loop that
+    /// grows a small accumulator at every round pays for no clock read.
     #[cold]
     #[inline(never)]
-    fn reading(&mut self, extra: usize) -> Option<usize> {
+    fn reading(&mut self) -> Option<usize> {
         let probe = self.limits.memory?;
-        let Some(raw) = (probe.sample)() else {
+        let Some(now) = (probe.sample)() else {
             self.sampler.failures = self.sampler.failures.saturating_add(1);
             if self.sampler.failures >= PROBE_FAILURES {
                 self.limits.memory = None;
@@ -1100,30 +1068,6 @@ impl<'c, 'e> Vm<'c, 'e> {
         };
         self.sampler.failures = 0;
         self.sampler.built = 0;
-        let fresh = core::mem::replace(&mut self.sampler.fresh, false);
-        #[cfg(feature = "std")]
-        let now = {
-            let (mut slack, mut confirmed) = CREDIT.with(core::cell::Cell::get);
-            if fresh || probe.live.is_none() {
-                slack = 0;
-            }
-            let past = |slack: usize| raw.saturating_sub(slack).saturating_add(extra) > probe.limit;
-            if let Some(live) = probe.live.filter(|_| fresh || slack > 0) {
-                let stale = confirmed.map_or(true, |at| at.elapsed() >= CONFIRM_PERIOD);
-                if (fresh && past(0)) || (!fresh && (stale || past(slack))) {
-                    let over = live().map_or(0, |held| raw.saturating_sub(held));
-                    slack = if fresh { over } else { slack.min(over) };
-                    confirmed = Some(std::time::Instant::now());
-                }
-            }
-            CREDIT.with(|cell| cell.set((slack, confirmed)));
-            raw.saturating_sub(slack)
-        };
-        #[cfg(not(feature = "std"))]
-        let now = {
-            let _ = (fresh, extra);
-            raw
-        };
         self.sampler.last = now;
         Some(now)
     }
@@ -1254,7 +1198,7 @@ impl<'c, 'e> Vm<'c, 'e> {
         let Some(probe) = self.limits.memory else {
             return true;
         };
-        let Some(now) = self.reading(old) else {
+        let Some(now) = self.reading() else {
             return true;
         };
         if now.saturating_add(old) <= probe.limit {

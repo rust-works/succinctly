@@ -58,10 +58,7 @@ fn install_memory_bound() {
     let Some(limit) = memory_limit(std::env::var_os(MEMORY_LIMIT_ENV).as_deref()) else {
         return;
     };
-    // What the process holds now, at the start, which the allocator's live bytes are counted
-    // with when a later reading past the limit is credited.
-    let _ = process_memory::mark_start();
-    path_mode::set_call_machine_memory(process_memory::resident, Some(process_memory::live), limit);
+    path_mode::set_call_machine_memory(process_memory::resident, limit);
 }
 
 /// The limit [`install_memory_bound`] installs, given [`MEMORY_LIMIT_ENV`]'s value: a number of

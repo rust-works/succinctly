@@ -30,7 +30,7 @@
 //!   room by then, so under a cap of C with little else mapped the limit comes to about 3/16 of C
 //!   over the resident set at the start.
 
-#![allow(unsafe_code)] // `sysconf`, `sysctlbyname`, `proc_pid_rusage`, `malloc_zone_statistics` and `mallinfo2` (found by `dlsym`), each writing only into a local
+#![allow(unsafe_code)] // `sysconf`, `sysctlbyname` and `proc_pid_rusage`, each writing only into a local
 
 /// The bytes the process holds now, or `None` where they cannot be read.
 pub fn resident() -> Option<usize> {
@@ -43,41 +43,6 @@ pub fn resident() -> Option<usize> {
         apple::footprint()
     }
     #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
-    {
-        None
-    }
-}
-
-/// The bytes the process's allocations hold live, plus what the process held when it started
-/// ([`mark_start`]), which bounds what it holds outside them (the binary's pages, the stacks, the
-/// allocator's own tables) from above, or `None` where the allocator cannot say: macOS's `malloc_zone_statistics` (`size_in_use`, every zone) and
-/// glibc's `mallinfo2` (`uordblks` plus `hblkhd`, looked up at run time, as glibc before 2.33 has
-/// none). The call machine asks it only of a [`resident`] reading past the limit, as an allocator
-/// keeps blocks a document freed and the process's figure still counts them: macOS's footprint
-/// keeps freed blocks of about 100 KB and more, and glibc keeps what its arenas freed. Each ask
-/// walks the allocator's zones (25 to 260 us on macOS).
-pub fn live() -> Option<usize> {
-    allocated().map(|held| held.saturating_add(mark_start()))
-}
-
-/// What the process holds when first asked ([`resident`]), kept for [`live`]: a system call,
-/// where the allocator's count would walk its zones at every start.
-pub fn mark_start() -> usize {
-    static START: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *START.get_or_init(|| resident().unwrap_or(0))
-}
-
-/// The bytes the allocator holds live for the process, where it can say.
-fn allocated() -> Option<usize> {
-    #[cfg(target_vendor = "apple")]
-    {
-        apple::in_use()
-    }
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    {
-        linux::in_use()
-    }
-    #[cfg(not(any(target_vendor = "apple", all(target_os = "linux", target_env = "gnu"))))]
     {
         None
     }
@@ -196,6 +161,34 @@ fn cgroup() -> Option<usize> {
     }
 }
 
+/// A `/proc/self/mountinfo` path field as the path it names: the kernel writes a space, tab,
+/// newline or backslash in one as a three-digit octal escape (`\040`), and a mount whose
+/// directory was deleted with ` (deleted)` after it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn mountinfo_field(field: &str) -> String {
+    let field = field.strip_suffix("\\040(deleted)").unwrap_or(field);
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let octal = bytes
+            .get(i + 1..i + 4)
+            .filter(|digits| bytes[i] == b'\\' && digits.iter().all(|d| (b'0'..=b'7').contains(d)));
+        match octal {
+            Some(digits) => {
+                let value = digits.iter().fold(0u32, |n, d| n * 8 + u32::from(d - b'0'));
+                out.push(u8::try_from(value).unwrap_or(b'?'));
+                i += 4;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Where a cgroup `path` (`/proc/self/cgroup`'s) lives, from a `/proc/self/mountinfo` text: the
 /// mount point of the v2 hierarchy (`cgroup2`) when `v2`, else of the v1 hierarchy whose super
 /// options name the `memory` controller, and the rest of `path` below that mount's root. A mount
@@ -206,8 +199,9 @@ fn cgroup_mount(mountinfo: &str, path: &str, v2: bool) -> Option<(String, String
     mountinfo.lines().find_map(|line| {
         let (fields, tail) = line.split_once(" - ")?;
         let mut fields = fields.split(' ');
-        let root = fields.nth(3)?;
-        let mount = fields.next()?;
+        let root = mountinfo_field(fields.nth(3)?);
+        let mount = mountinfo_field(fields.next()?);
+        let (root, mount) = (root.as_str(), mount.as_str());
         let mut tail = tail.split(' ');
         let fstype = tail.next()?;
         let options = tail.nth(1).unwrap_or("");
@@ -335,25 +329,6 @@ mod linux {
         let n = file.read_at(&mut buf, 0).ok()?;
         super::statm_resident_pages(&buf[..n])?.checked_mul(page_size()?)
     }
-
-    /// glibc's live bytes: `mallinfo2`'s `uordblks` (in its arenas) plus `hblkhd` (mapped
-    /// blocks), `mallinfo2` looked up once at run time, so a glibc older than 2.33 (none) leaves
-    /// the resident set alone to decide.
-    #[cfg(target_env = "gnu")]
-    pub(super) fn in_use() -> Option<usize> {
-        type Mallinfo2 = unsafe extern "C" fn() -> libc::mallinfo2;
-        static FOUND: OnceLock<Option<Mallinfo2>> = OnceLock::new();
-        let found = *FOUND.get_or_init(|| {
-            // SAFETY: `dlsym` reads the NUL-terminated name; a null answer is no symbol.
-            let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, b"mallinfo2\0".as_ptr().cast()) };
-            // SAFETY: glibc's `mallinfo2` has this signature wherever it is defined.
-            (!symbol.is_null())
-                .then(|| unsafe { core::mem::transmute::<*mut libc::c_void, Mallinfo2>(symbol) })
-        });
-        // SAFETY: `mallinfo2` takes nothing and answers a plain struct.
-        let info = unsafe { found?() };
-        info.uordblks.checked_add(info.hblkhd)
-    }
 }
 
 #[cfg(target_vendor = "apple")]
@@ -363,7 +338,9 @@ mod apple {
     /// size keeps the pages of blocks the allocator freed, marked reusable and then reused, which
     /// the footprint was seen not to count again: a document after one refused at the limit grew
     /// to 458 MiB resident while every footprint it read stayed under a 256 MiB limit (#8064's
-    /// third review). The blocks a refused document left are the credit's to answer for.
+    /// third review). It also counts the blocks a document freed and the allocator kept, so a
+    /// document after one that came close to the limit can be refused at its start (#8064's
+    /// fourth review, `docs/compliance/jq/limitations.md`).
     pub(super) fn footprint() -> Option<usize> {
         // SAFETY: `rusage_info_v2` is plain integers, for which all zeros is a value.
         let mut info: libc::rusage_info_v2 = unsafe { core::mem::zeroed() };
@@ -379,15 +356,6 @@ mod apple {
             return None;
         }
         usize::try_from(info.ri_phys_footprint.max(info.ri_resident_size)).ok()
-    }
-
-    /// The malloc zones' live bytes: `malloc_zone_statistics` over every zone, `size_in_use`.
-    pub(super) fn in_use() -> Option<usize> {
-        // SAFETY: `malloc_statistics_t` is plain integers, for which all zeros is a value.
-        let mut stats: libc::malloc_statistics_t = unsafe { core::mem::zeroed() };
-        // SAFETY: a null zone asks for every zone's statistics, written into `stats`.
-        unsafe { libc::malloc_zone_statistics(core::ptr::null_mut(), &mut stats) };
-        Some(stats.size_in_use)
     }
 }
 
@@ -515,6 +483,33 @@ mod tests {
             Some((String::from("/sys/fs/cgroup"), String::new()))
         );
         assert_eq!(cgroup_mount("", "/x", true), None);
+    }
+
+    /// A mountinfo path field is unescaped (`\040` is a space) and loses the ` (deleted)` the
+    /// kernel appends to a mount whose directory is gone, before it is matched (#8064's fourth
+    /// review).
+    #[test]
+    fn mountinfo_fields_are_unescaped_8064() {
+        assert_eq!(mountinfo_field("/sys/fs/cgroup"), "/sys/fs/cgroup");
+        assert_eq!(mountinfo_field("/a\\040b"), "/a b");
+        assert_eq!(mountinfo_field("/t\\011ab\\012nl\\134bs"), "/t\tab\nnl\\bs");
+        assert_eq!(mountinfo_field("/x\\040(deleted)"), "/x");
+        assert_eq!(mountinfo_field("/odd\\9"), "/odd\\9");
+        assert_eq!(mountinfo_field("/end\\04"), "/end\\04");
+        let spaced = "\
+41 25 0:41 /docker/a\\040b /sys/fs/cgroup/my\\040memory rw - cgroup cgroup rw,memory
+";
+        assert_eq!(
+            cgroup_mount(spaced, "/docker/a b/c", false),
+            Some((String::from("/sys/fs/cgroup/my memory"), String::from("/c")))
+        );
+        let deleted = "\
+42 25 0:42 / /sys/fs/cgroup\\040(deleted) rw - cgroup2 cgroup2 rw
+";
+        assert_eq!(
+            cgroup_mount(deleted, "/x", true),
+            Some((String::from("/sys/fs/cgroup"), String::from("/x")))
+        );
     }
 
     /// Where a probe exists, it reads the process: some MiB at least, no more than the machine
