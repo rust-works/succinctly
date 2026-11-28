@@ -882,25 +882,40 @@ impl<'c, 'e> Vm<'c, 'e> {
         Ok(())
     }
 
-    /// The check point at the end of a leaf: [`Vm::check_built`] for what it built, or a plain
-    /// check point when that holds no heap.
+    /// The check point at the end of a leaf: [`Vm::check_heap`] for what it built, or a plain
+    /// check point when that is a number, a boolean or `null`.
     #[inline(always)]
     fn check_leaf(&mut self, v: &OwnedValue) -> Result<(), Raise> {
-        if estimate(v) == 0 {
-            return self.check_memory();
+        match v {
+            OwnedValue::Array(_) | OwnedValue::Object(_) | OwnedValue::String(_) => {
+                self.check_heap(v)
+            }
+            _ => self.check_memory(),
         }
-        self.check_built(v)
     }
 
-    /// A check point for `v`, a value just built, when it holds heap of its own: it counts as one
-    /// check point and one more for every 4 KiB it is estimated to hold, and its estimate adds to
-    /// the bytes built since the last sample. A value that holds none (a number, `null`) is no
-    /// check point, so arithmetic in a loop costs nothing more.
+    /// The check point for `v`, a value an operator or `setpath` just built: [`Vm::check_heap`]
+    /// when it can hold heap of its own. A number, a boolean or `null` is no check point, so
+    /// arithmetic in a loop costs nothing more.
     #[inline(always)]
     fn check_built(&mut self, v: &OwnedValue) -> Result<(), Raise> {
+        match v {
+            OwnedValue::Array(_) | OwnedValue::Object(_) | OwnedValue::String(_) => {
+                self.check_heap(v)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// A check point for `v`, a container or a string just built: it counts as one check point
+    /// and one more for every 4 KiB it is estimated to hold, and its estimate adds to the bytes
+    /// built since the last sample. Out of line, so the estimate does not weigh on the
+    /// interpreter loop's registers.
+    #[inline(never)]
+    fn check_heap(&mut self, v: &OwnedValue) -> Result<(), Raise> {
         let bytes = estimate(v);
         if bytes == 0 {
-            return Ok(());
+            return self.check_memory();
         }
         self.sampler.built = self.sampler.built.saturating_add(bytes);
         let weight = u32::try_from(bytes >> 12)
@@ -928,19 +943,30 @@ impl<'c, 'e> Vm<'c, 'e> {
         let s = &self.sampler;
         let due = s.last == 0 || s.built >= probe.limit.saturating_sub(s.last) / 2;
         #[cfg(feature = "std")]
-        let due = due || s.at.map_or(true, |at| at.elapsed() >= SAMPLE_PERIOD);
+        let clock = std::time::Instant::now();
+        #[cfg(feature = "std")]
+        let due = due
+            || s.at
+                .map_or(true, |at| clock.duration_since(at) >= SAMPLE_PERIOD);
         if !due {
             return Ok(());
         }
-        match self.read_memory() {
+        let now = self.read_memory();
+        #[cfg(feature = "std")]
+        {
+            self.sampler.at = Some(clock);
+        }
+        match now {
             Some(now) if now > probe.limit => Err(memory_refusal()),
             _ => Ok(()),
         }
     }
 
-    /// Read the process's memory and restart the sampler from the reading. A failed read is
+    /// Read the process's memory and restart the byte count from the reading. A failed read is
     /// counted, and after [`PROBE_FAILURES`] in a row the probe is given up, so the run falls back
-    /// to the shipped output bound rather than running on unbounded.
+    /// to the shipped output bound rather than running on unbounded. The clock is the caller's:
+    /// [`Vm::tick`] restarts it, a growth's read leaves it, so a loop that grows a small
+    /// accumulator at every round pays for no clock read.
     #[cold]
     #[inline(never)]
     fn read_memory(&mut self) -> Option<usize> {
@@ -956,10 +982,6 @@ impl<'c, 'e> Vm<'c, 'e> {
         self.sampler.failures = 0;
         self.sampler.built = 0;
         self.sampler.last = now;
-        #[cfg(feature = "std")]
-        {
-            self.sampler.at = Some(std::time::Instant::now());
-        }
         Some(now)
     }
 
