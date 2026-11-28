@@ -3106,21 +3106,45 @@ fn split_reorder_read(expr: &Expr) -> Option<(Option<Expr>, &Expr)> {
 
 /// `expr` as `NAV | map(f)` for a static navigation `NAV` (none for the document itself): the
 /// navigation (`None` at the root) and the `map`; `None` for any other shape (#6986).
+///
+/// A `map` whose body the parser answers over the list of members is parsed as
+/// `(if has-members then [.[] | f] else . end) | map(.)` ([`jq::is_yq_map_over_the_list`]); that
+/// `if` stage is the `map`'s own, not part of `NAV`, so its result takes the mapped node's style as
+/// a plain `map`'s does (#8100).
 fn split_map_read(expr: &Expr) -> Option<(Option<Expr>, &Expr)> {
-    split_static_nav_then(expr, |last| matches!(last, Expr::Builtin(Builtin::Map(_))))
+    let (mut nav, last) = split_last_stage(expr)?;
+    if !matches!(last, Expr::Builtin(Builtin::Map(_))) {
+        return None;
+    }
+    if nav
+        .last()
+        .is_some_and(|head| jq::is_yq_map_over_the_list(head, last))
+    {
+        nav.pop();
+    }
+    static_nav_in_front(nav, last)
 }
 
 /// `expr` as `NAV | LAST` for a static navigation `NAV` (none for the document itself) and a last
 /// stage `is_last` accepts: the navigation (`None` at the root) and that stage; `None` for any
-/// other shape. The one parse [`split_reorder_read`] (#6877) and [`split_map_read`] (#6986) share.
+/// other shape: [`split_reorder_read`]'s parse (#6877).
 fn split_static_nav_then(
     expr: &Expr,
     is_last: impl Fn(&Expr) -> bool,
 ) -> Option<(Option<Expr>, &Expr)> {
-    let (mut nav, last) = split_last_stage(expr)?;
+    let (nav, last) = split_last_stage(expr)?;
     if !is_last(last) {
         return None;
     }
+    static_nav_in_front(nav, last)
+}
+
+/// `nav | last` as the navigation (`None` at the root) and `last`, when every stage of `nav` is a
+/// static navigation; `None` otherwise. The tail of [`split_static_nav_then`] and [`split_map_read`].
+fn static_nav_in_front<'e>(
+    mut nav: Vec<&'e Expr>,
+    last: &'e Expr,
+) -> Option<(Option<Expr>, &'e Expr)> {
     // `. | sort` is `sort`: an identity stage in front of the navigation moves nothing.
     nav.retain(|stage| !matches!(stage, Expr::Identity));
     if nav.is_empty() {
