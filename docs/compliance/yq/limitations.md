@@ -1557,7 +1557,7 @@ The stages before the call run to the end before the body is read, as before a o
 Any other body is still read once per node, which answers the same.
 - **A `map` body** ([#8076](https://github.com/rust-works/succinctly/issues/8076)).
   `.x | map(with_dtf("2006"; ., 0))` is `[1,2,3,0,0,0]` in yq and `[1,0,2,0,3,0]` here.
-  The parser sends a `map` through the walk only for a body whose own stages the walk takes, and sending this one too would print the result in block style over a flow sequence, as a union body already does ([#8100](https://github.com/rust-works/succinctly/issues/8100)).
+  The parser sends a `map` through the walk only for a body whose own stages the walk takes (`yq_map_union_body_over_the_list`), and it does not look into a `with_dtf`, so the call runs once per member.
 - **A stage after the call that reads where a node stands** ([#8076](https://github.com/rust-works/succinctly/issues/8076)).
   The walk collects what the body made, which leaves a value it computed with no position, so a call followed by `path`, `key`, `parent` or a metadata getter (`line`, `style`, ...) keeps the per-node route.
   That holds for a reader anywhere after the call, also after a later walk stage or after the union that holds the call as a branch, and where the empty-context rule runs the stages before a re-emitting one again (`ScopesDeclined`), so `[.x[] | with_dtf("2006"; select(. > 5) | "a") | (., 7) | path]` is `[[]]` here, as on main, and `[[],[]]` in yq.

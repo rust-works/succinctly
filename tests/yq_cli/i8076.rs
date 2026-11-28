@@ -267,9 +267,10 @@ fn eval_all_and_documents_8076() -> Result<()> {
 /// - a call followed by a stage that reads where a node stands, after the call or after the walk
 ///   stage that holds it, keeps the per-node call (yq: `[["x",0],["x",0],[],[]]`,
 ///   `[["x",0],["x",0],[]]`, `[[],[]]`, `[["x",0],["x",1],["x",2],[],[],[]]` and `0 1 2`);
-/// - a `map` body and a write's right side read the call per member, as they read a bare union
-///   (#8100, #8023), and so does a call on the owned-value route, here the document root's (yq:
-///   `[1,2,3,0,0,0]` for all three).
+/// - a `map` body reads the call per member (the parser's `map` rewrite does not look into a
+///   `with_dtf`), a write's right side reads it per node as it reads a bare union (#8023), and so
+///   does a call on the owned-value route, here the document root's (yq: `[1,2,3,0,0,0]` for all
+///   three).
 #[test]
 fn recorded_differences_hold_8076() -> Result<()> {
     for (filter, here) in [
