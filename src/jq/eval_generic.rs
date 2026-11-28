@@ -24553,9 +24553,11 @@ fn eval_yq_empty_context_pipe<S: EvalSemantics, V: DocumentValue>(
         let Some(head) = yq_empty_input_reemit(&exprs[at]) else {
             continue;
         };
-        // Did the context reaching stage `at` hold anything?
+        // Did the context reaching stage `at` hold anything? Asked of the stages before it alone,
+        // so a `with_dtf` scope among them is declined as it is in the whole pipe (#8076).
         let mut context_seen = false;
         let before = {
+            let _declined = ScopesDeclined::raise(yq_reads_node_position(&exprs[at..]));
             let mut seen = |_item: GenericItem<V>| -> Demand {
                 context_seen = true;
                 Demand::Stop
@@ -25689,11 +25691,14 @@ fn scopes_declined() -> bool {
 }
 
 /// Declines every `with_dtf` scope ([`YqListStage::Scope`]) for the run it lives across, and puts
-/// the previous answer back however that run ends (#8076). The walk raises it over the stages up
-/// to a stage it owns, when a stage after that one reads where a node stands: a scope among them,
-/// in the prefix (`.x[0] | with_dtf(L; ., . + 1) | (., 7) | path`) or in a branch
-/// (`(with_dtf(L; ., . + 1), 5) | path`), would hand that stage values with no position, so it
-/// keeps the per-node call there.
+/// the previous answer back however that run ends (#8076). Raised over stages evaluated apart
+/// from the rest of their pipe when a stage of that rest reads where a node stands: the stages up
+/// to one the walk owns, a scope among them in the prefix
+/// (`.x[0] | with_dtf(L; ., . + 1) | (., 7) | path`) or in a branch
+/// (`(with_dtf(L; ., . + 1), 5) | path`), which would hand that stage values with no position, and
+/// the stages before a re-emitting one that the empty-context rule runs again to see whether they
+/// were empty, which must answer as they did inside the whole pipe. A scope there keeps the
+/// per-node call.
 struct ScopesDeclined {
     #[cfg(feature = "std")]
     previous: bool,
@@ -26049,6 +26054,8 @@ fn reemit_over_empty_context_list<S: EvalSemantics, V: DocumentValue>(
         let empty = if at == 0 {
             inputs.is_empty()
         } else {
+            // A `with_dtf` scope among the stages before it is declined as in the whole pipe (#8076).
+            let _declined = ScopesDeclined::raise(yq_reads_node_position(&stages[at..]));
             match collect_yq_context::<S, V>(&stages[..at], inputs, optional, cur) {
                 Ok(context) => context.is_empty(),
                 Err(control) => return Flow::Escaped(control),
