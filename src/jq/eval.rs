@@ -5741,26 +5741,59 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
 /// key that is not a literal): a `true` costs one lazy count of the stage before it, a `false`
 /// would lose the rule. `test_yq_stage_can_reemit_covers_the_rewrite_6943` holds the two together.
 pub(crate) fn yq_stage_can_reemit(expr: &Expr) -> bool {
-    yq_stage_can_reemit_in(expr, true)
+    yq_stage_can_reemit_in(expr, true, true)
 }
 
-/// [`yq_stage_can_reemit`], where `arrays` says whether a collection `[...]` counts. It always
-/// re-emits (`[]`, whatever its body), and it is the most common stage a pipe has after its
-/// head (`.users | [.[]]`), so a caller that must not disturb the routes that build those lazily
-/// asks without it and handles an empty answer afterwards.
-pub(crate) fn yq_stage_can_reemit_in(expr: &Expr, arrays: bool) -> bool {
-    stage_can_reemit_in(expr, arrays, false, false)
+/// [`yq_stage_can_reemit`], where `arrays` says whether a collection `[...]` counts and
+/// `built_once` whether a stage yq builds once inside the stage does (#8075: `now + "1h"`,
+/// `{"t": strenv(X)}`, `with_dtf(L; E)`). A collection always re-emits (`[]`, whatever its body),
+/// and it is the most common stage a pipe has after its head (`.users | [.[]]`), so a caller that
+/// must not disturb the routes that build those lazily asks without it and handles an empty answer
+/// afterwards. The same callers ask without the once-built stages, so a pipe or a `map` whose stage
+/// re-emits only through one keeps the route it takes over a list with members.
+pub(crate) fn yq_stage_can_reemit_in(expr: &Expr, arrays: bool, built_once: bool) -> bool {
+    stage_can_reemit_in(
+        expr,
+        ReemitTest {
+            arrays,
+            vars: false,
+            nested: false,
+            built_once,
+        },
+    )
 }
 
-/// [`yq_stage_can_reemit_in`], where `vars` says whether an `as` around `expr` has a source that
-/// may re-emit, and so may bind a variable that re-emits (#8044), and `nested` whether `expr` is
-/// inside a part of the stage that is not a stage of it, where a stage yq builds once counts
-/// ([`ReemitScope::nested`], #8075).
-fn stage_can_reemit_in(expr: &Expr, arrays: bool, vars: bool, nested: bool) -> bool {
-    let inner = |expr: &Expr| stage_can_reemit_in(expr, arrays, vars, true);
+/// What [`stage_can_reemit_in`] asks of an expression.
+#[derive(Clone, Copy)]
+struct ReemitTest {
+    /// Whether a collection `[...]` counts ([`yq_stage_can_reemit_in`]).
+    arrays: bool,
+    /// Whether an `as` around the expression has a source that may re-emit, and so may bind a
+    /// variable that re-emits (#8044).
+    vars: bool,
+    /// Whether the expression is inside a part of the stage that is not a stage of it, where a
+    /// stage yq builds once counts ([`ReemitScope::nested`], #8075).
+    nested: bool,
+    /// Whether such a stage and a `with_dtf` count at all
+    /// ([`yq_stage_can_reemit_in`]).
+    built_once: bool,
+}
+
+/// [`yq_stage_can_reemit_in`] under `test`.
+fn stage_can_reemit_in(expr: &Expr, test: ReemitTest) -> bool {
+    let inner = |expr: &Expr| {
+        stage_can_reemit_in(
+            expr,
+            ReemitTest {
+                nested: true,
+                ..test
+            },
+        )
+    };
+    let same = |expr: &Expr| stage_can_reemit_in(expr, test);
     match super::eval_generic::strip_parens(expr) {
         Expr::Literal(_) => true,
-        Expr::Array(_) => arrays,
+        Expr::Array(_) => test.arrays,
         Expr::Object(entries) => entries.iter().all(|entry| {
             !matches!(entry.key, ObjectKey::Bare)
                 && match &entry.key {
@@ -5769,9 +5802,7 @@ fn stage_can_reemit_in(expr: &Expr, arrays: bool, vars: bool, nested: bool) -> b
                 }
                 && inner(&entry.value)
         }),
-        Expr::Comma(branches) => branches
-            .iter()
-            .any(|branch| stage_can_reemit_in(branch, arrays, vars, nested)),
+        Expr::Comma(branches) => branches.iter().any(same),
         Expr::Negate(operand) => inner(operand),
         Expr::Error(Some(message)) => inner(message),
         Expr::Arithmetic { left, right, .. } | Expr::Compare { left, right, .. } => {
@@ -5779,20 +5810,26 @@ fn stage_can_reemit_in(expr: &Expr, arrays: bool, vars: bool, nested: bool) -> b
         }
         Expr::And(left, right) | Expr::Or(left, right) => inner(left) && inner(right),
         Expr::Alternative(left, _) => inner(left),
-        Expr::Pipe(stages) => stages
-            .iter()
-            .any(|stage| stage_can_reemit_in(stage, arrays, vars, nested)),
+        Expr::Pipe(stages) => stages.iter().any(same),
         // #8044: a binding re-emits when its body does, and a variable in it only where its source
         // may (`"x" as $y | .a` does not).
-        Expr::Var(_) => vars,
-        Expr::As { expr, body, .. } => stage_can_reemit_in(body, arrays, vars || inner(expr), true),
+        Expr::Var(_) => test.vars,
+        Expr::As { expr, body, .. } => stage_can_reemit_in(
+            body,
+            ReemitTest {
+                vars: test.vars || inner(expr),
+                nested: true,
+                ..test
+            },
+        ),
         Expr::Reduce { input, init, .. } => inner(input) || inner(init),
         Expr::Builtin(Builtin::WithDtf(layout, body)) => {
-            (nested || !super::eval_generic::yq_stage_built_once(expr))
+            test.built_once
+                && (test.nested || !super::eval_generic::yq_stage_built_once(expr))
                 && inner(layout)
                 && inner(body)
         }
-        once => nested && super::eval_generic::yq_stage_built_once(once),
+        once => test.built_once && test.nested && super::eval_generic::yq_stage_built_once(once),
     }
 }
 
@@ -128921,6 +128958,20 @@ mod tests {
         assert_eq!(reemit("{({}): 1}"), None);
         assert_eq!(reemit("{(with_dtf(\"2006\"; {})): 1}"), None);
         assert!(reemit("{\"a\": (strenv(X), 1)}").is_some());
+        // The routes that must not change over a list with members ask without them.
+        for src in [
+            "now + \"1h\"",
+            "{\"t\": strenv(X)}",
+            "with_dtf(\"2006\"; \"x\")",
+        ] {
+            assert!(yq_stage_can_reemit(&yq(src)), "`{src}`");
+            assert!(!yq_stage_can_reemit_in(&yq(src), true, false), "`{src}`");
+        }
+        assert!(yq_stage_can_reemit_in(&yq("\"a\" + \"b\""), true, false));
+        // yq has no unary minus (#8048), so a negation is built: its operand is nested.
+        let negated = Expr::Negate(Box::new(yq("now")));
+        assert!(yq_stage_can_reemit(&negated));
+        assert_eq!(yq_empty_context_reemit(&negated), Some(negated.clone()));
         // The walk's own stages, and what reads the empty context.
         for src in [
             "now",
@@ -129150,7 +129201,7 @@ mod tests {
         // The one stage the no-array form leaves out.
         let array = crate::jq::parse_with_mode("[.[]]", ParserMode::Yq).unwrap();
         assert!(yq_stage_can_reemit(&array));
-        assert!(!yq_stage_can_reemit_in(&array, false));
+        assert!(!yq_stage_can_reemit_in(&array, false, true));
     }
 
     /// #1755 (now against `collect_rhs_outputs`, #1778's replacement for

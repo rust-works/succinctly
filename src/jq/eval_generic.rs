@@ -17584,12 +17584,14 @@ fn eval_single_pipe<S: EvalSemantics, V: DocumentValue>(
     // #6943: a pipe with a stage that yq answers once over an empty context list is the sink
     // route's (it counts), as the union walk is. A collection `[...]` is the stage most pipes
     // have and the routes below build it lazily, so for that one the answer is asked for only when
-    // it came back empty. Both only for the pipe as written: a sub-slice is one cursor element's.
+    // it came back empty, as it is for a stage that re-emits only through a stage yq builds once
+    // inside it (#8075: `select(c) | (now + "1h")`), which keeps a pipe with outputs on its route.
+    // Both only for the pipe as written: a sub-slice is one cursor element's.
     if whole.is_whole(exprs) {
         if yq_reemit_stage::<S>(exprs).is_some_and(|at| {
             exprs[at..]
                 .iter()
-                .any(|stage| yq_stage_can_reemit_in(stage, false))
+                .any(|stage| yq_stage_can_reemit_in(stage, false, false))
         }) {
             return collect_each_generic::<S, V>(whole.get(exprs), value, optional, cursor);
         }
