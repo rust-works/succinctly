@@ -2863,15 +2863,12 @@ fn has_flat_union(expr: &Expr) -> bool {
 /// Whether a pipe in `expr` has a stage after its first that yq answers once over an empty context
 /// list (#6943, [`yq_stage_can_reemit`](super::eval::yq_stage_can_reemit)): `select(c) | "x"` is `"x"`
 /// when `c` holds for no member, where each member's own run of it would answer nothing. Looks
-/// through parentheses and nested pipes as [`has_flat_union`] does. A stage that re-emits only
-/// through a stage yq builds once inside it (#8075: `select(c) | (now + "1h")`) does not count,
-/// so its `map` keeps the per-member route and the sequence style it has over members.
+/// through parentheses and nested pipes as [`has_flat_union`] does.
 fn has_flat_reemit_stage(expr: &Expr) -> bool {
     match expr {
         Expr::Paren(inner) => has_flat_reemit_stage(inner),
         Expr::Pipe(stages) => stages.iter().enumerate().any(|(at, stage)| {
-            (at > 0 && super::eval::yq_stage_can_reemit_in(stage, true, false))
-                || has_flat_reemit_stage(stage)
+            (at > 0 && super::eval::yq_stage_can_reemit(stage)) || has_flat_reemit_stage(stage)
         }),
         _ => false,
     }

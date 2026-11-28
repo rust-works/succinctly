@@ -5749,8 +5749,8 @@ pub(crate) fn yq_stage_can_reemit(expr: &Expr) -> bool {
 /// `{"t": strenv(X)}`, `with_dtf(L; E)`). A collection always re-emits (`[]`, whatever its body),
 /// and it is the most common stage a pipe has after its head (`.users | [.[]]`), so a caller that
 /// must not disturb the routes that build those lazily asks without it and handles an empty answer
-/// afterwards. The same callers ask without the once-built stages, so a pipe or a `map` whose stage
-/// re-emits only through one keeps the route it takes over a list with members.
+/// afterwards. The pipe entry asks without the once-built stages too, so a pipe whose stage
+/// re-emits only through one keeps the route it takes when it has outputs.
 pub(crate) fn yq_stage_can_reemit_in(expr: &Expr, arrays: bool, built_once: bool) -> bool {
     stage_can_reemit_in(
         expr,
