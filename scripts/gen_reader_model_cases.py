@@ -7,7 +7,8 @@ Every row is a set of input files and what jq 1.7.1 (`/usr/bin/jq`, the pinned r
                               catch [., input_line_number, input_filename]))]' f0 f1 ...
 
 run in a directory holding the files `f0`, `f1`, ..., with `--seq` added for a `seq` row (less the RS it
-writes before the output). Each `input`
+writes before the output), and `--stream` or `--stream-errors` for a `stream` row (#7987 step 9), which
+reads 24 inputs instead of 12: jq's streaming parser hands back an event at a time. Each `input`
 is one `jq_util_input_next_input` call, so the output names every value, fault and end of input
 (`break`) the reader returns, with the position after it, and goes on past the end to show where the
 position falls after it. `tests.rs` replays the rows through the model.
@@ -29,14 +30,22 @@ import tempfile
 
 JQ = "/usr/bin/jq"
 PROGRAM = (
-    "[limit(12; repeat(try [input, input_line_number, input_filename] "
+    "[limit({calls}; repeat(try [input, input_line_number, input_filename] "
     "catch [., input_line_number, input_filename]))]"
 )
+# How many inputs a row reads: more under `--stream`, where a value is several events.
+CALLS = 12
+STREAM_CALLS = 24
 SP = b" "
 
 
-def row(name, *files, seq=False, rule=None):
-    return {"name": name, "files": list(files), "seq": seq, "rule": rule}
+def row(name, *files, seq=False, rule=None, stream=None):
+    return {"name": name, "files": list(files), "seq": seq, "rule": rule, "stream": stream}
+
+
+def srow(name, *files, seq=False, rule=None, errors=False):
+    """A row read by jq's streaming parser: `--stream`, or `--stream-errors` when `errors`."""
+    return row(name, *files, seq=seq, rule=rule, stream="errors" if errors else "events")
 
 
 E2 = "E2, #7966: a NUL outside a string is `Invalid character` at its own column"
@@ -162,14 +171,53 @@ ROWS = [
     row("seq_number_at_eof", b"\x1e12", seq=True),
     row("seq_abandoned_text_at_eof", b"ab", seq=True),
     row("seq_empty_record_in_the_last_buffer", b"\x1e1\n\x1etrue", seq=True, rule=SEQ_EVERY),
+    # `--stream` (#7987 step 9): jq's streaming parser, `stream_token`, over the same reader.
+    srow("stream_values", b'[1,[2,3]] {"a":1}\n"s" true\n'),
+    srow("stream_empty_containers", b'[]\n{}\n[[]]\n{"a":{}}\n[{},[]]\n'),
+    srow("stream_nested", b'{"a":[1,{"b":null}],"c":"d"}\n'),
+    srow("stream_keys_with_escapes", b'{"a\\"b":1,"\\u0041\\/":[2]}\n'),
+    srow("stream_close_at_end_of_file", b"[1]", b"2\n"),
+    srow("stream_close_at_end_of_input", b'{"a":1}'),
+    srow("stream_close_at_a_read_edge", SP * 4092 + b"[1]" + SP * 3 + b"\n2\n"),
+    srow("stream_close_in_a_full_read", SP * 4091 + b"[1,2]" + b"\n"),
+    srow("stream_empty_array_at_a_read_edge", SP * 4093 + b"[]" + b"\n3\n"),
+    srow("stream_container_over_reads", b"[" + SP * 5000 + b'1,{"k":' + SP * 4000 + b"2}]\n"),
+    srow("stream_split_container", b"[1", b"2,", b'{"a', b'b":3}]\n'),
+    srow("stream_deep_past_the_depth_limit", b"[" * 300 + b"]" * 300 + b"\n1\n"),
+    srow("stream_fault_then_resume", b"[1,{\"a\":2,\"b\":}\n3\n"),
+    srow("stream_fault_kinds", b"[1 2]\n{,}\n[,]\n{1:2}\n{[\n{\"a\":1,[\n[1}\n{]\n"),
+    srow("stream_fault_kinds_2", b'{"a" 1}\n]\n}\n[1,]\n{"a":1,}\n{"a":"b":1}\n'),
+    srow("stream_separator_faults", b"[[1][2]]\n[1]2\n[1 {}]\n"),
+    srow("stream_value_lost_to_the_fault", b"[1}\n1}\n[2]\n"),
+    srow("stream_eof_unfinished_term", b"[1,2"),
+    srow("stream_eof_unfinished_key", b'{"a":'),
+    srow("stream_eof_unfinished_string", b'["abc'),
+    srow("stream_eof_literal", b"[1] tru"),
+    srow("stream_bom_whole", b"\xef\xbb\xbf[1]\n"),
+    srow("stream_bom_malformed", b"\xef1\n[2]\n"),
+    srow("stream_long_line_fault", b"[1," + SP * 5000 + b"}" + SP * 3500 + b"2 3\n4\n"),
+    srow("stream_nul_in_array", b"[1,\x002]\n[3]\n", rule=E2),
+    srow("stream_nul_in_string", b'["a\x00b"]\n[1]\n'),
+    srow("stream_errors_paths", b"[1,{\"a\":2,\"b\":}\n[3,[4 5]]\n{\"x\",}\n6\n", errors=True),
+    srow("stream_errors_at_eof", b'{"a":[1,', errors=True),
+    srow("stream_errors_bom_malformed", b"\xef\xbb1\n", errors=True),
+    srow("stream_errors_fault_across_files", b"[1,", b"x]\n[2]\n", errors=True),
+    srow("seq_stream_records", b'\x1e[1,2]\n\x1e{"a":[3]}\n', seq=True),
+    srow("seq_stream_truncated", b'\x1e[1\x1e"a"\n\x1e2\x1e3\n', seq=True),
+    srow("seq_stream_fault_resyncs", b"\x1e[1}\n\x1e[2]\n", seq=True, errors=True),
 ]
 
 
-def run(argv, files, seq, cwd):
+def run(argv, files, seq, cwd, stream=None):
     flags = ["--seq"] if seq else []
+    flags += {None: [], "events": ["--stream"], "errors": ["--stream-errors"]}[stream]
+    calls = CALLS if stream is None else STREAM_CALLS
     names = [f"f{i}" for i in range(len(files))]
     out = subprocess.run(
-        [*argv, *flags, "-nc", PROGRAM, *names], cwd=cwd, capture_output=True, check=False
+        [*argv, *flags, "-nc", PROGRAM.format(calls=calls), *names],
+        cwd=cwd,
+        capture_output=True,
+        check=False,
     )
     if out.returncode != 0:
         sys.exit(f"{argv} exited {out.returncode}: {out.stderr.decode(errors='replace')}")
@@ -183,12 +231,12 @@ def capture(case, succinctly):
         for i, data in enumerate(case["files"]):
             with open(os.path.join(tmp, f"f{i}"), "wb") as f:
                 f.write(data)
-        jq171 = run([JQ], case["files"], case["seq"], tmp)
+        jq171 = run([JQ], case["files"], case["seq"], tmp, case["stream"])
         expect = None
         if case["rule"] is not None:
             if succinctly is None:
                 sys.exit(f"{case['name']}: a departure needs --succinctly")
-            expect = run([succinctly, "jq"], case["files"], case["seq"], tmp)
+            expect = run([succinctly, "jq"], case["files"], case["seq"], tmp, case["stream"])
             if expect == jq171:
                 sys.exit(f"{case['name']}: listed as a departure, but succinctly jq agrees with jq 1.7.1")
     return jq171, expect
@@ -262,6 +310,8 @@ def main():
         print("    Case {")
         print(f"        name: {rust_str(case['name'])},")
         print(f"        seq: {'true' if case['seq'] else 'false'},")
+        stream = {None: "Off", "events": "Events", "errors": "Errors"}[case["stream"]]
+        print(f"        stream: Stream::{stream},")
         print(f"        files: &[{files}],")
         print(f"        jq171: {rust_str(jq171)},")
         if expect is None:

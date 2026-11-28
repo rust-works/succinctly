@@ -20,8 +20,31 @@
 //!
 //! Every reader fact comes from a [`ReaderProfile`]: the read length, the parser's depth limit and
 //! `--seq`'s read of every record (#7718). The profile's other two exceptions do not arise here:
-//! `--stream --slurp` (#7523, #7807) has no streaming parser in this model (step 9), and `-R`
-//! (#5476) reads through no parser at all.
+//! `--stream --slurp` (#7523, #7807) is a rule of `--slurp`'s loop, which the model does not run,
+//! and `-R` (#5476) reads through no parser at all.
+//!
+//! **`--stream` (#7987, step 9).** jq's streaming parser is the same reader with the parser's
+//! second token function (`stream_token`, `jv_parse`'s [`Events`]): a [`Session`] over [`Events`]
+//! ([`StreamSession`], [`ReaderState::step_events`]) hands back jq's `tostream` events, each with
+//! its path, and under `--stream-errors` each fault with the path it was raised at. Its sync point,
+//! as captured from jq 1.7.1's own parser (the vendored `jv_parse.c` with the oracle's sync-point
+//! patch widened to report the parser's whole state at every read boundary, over 3 × 3,000
+//! generated streams under each of `--stream`, `--stream-errors`, `--seq --stream` and `--seq
+//! --stream-errors`, about 43,000 sync points a run, each resumed by a fresh streaming parser
+//! seeded with its state and each giving the rest of the run exactly), is a read boundary short of
+//! the end of input where the parser has no path (`p->stacklen == 0`, and `p->last_seen` is then
+//! always `JV_LAST_NONE`), no token, no value in `p->next` and no event in `p->output`, in
+//! `NORMAL` or waiting for an RS. Its state is the plain parser's: line, column, the mark's
+//! progress, the RS wait (live under `--seq`) and the whitespace flag (dead: flipping it changed
+//! no run's rest). One thing differs from the plain parser: a read that ends on the bracket that
+//! closes a top-level container whose last element is a scalar is no sync point, since the
+//! container's closing event (`[[k]]`) is still in `p->output` and comes out of the next call,
+//! after the next read (175 to 203 such boundaries a run; a fresh parser resumed at one lost
+//! that event every time outside `--seq`, where an RS reset hides it a few times in 200). So at a
+//! line start [`ReaderState::at_line_start`] holds for the streaming parser too, and
+//! [`ReaderState::skip_plain`] is its closed form over a plain stretch that does not end on such
+//! a bracket (`tests.rs` holds both to `step_events`). The `--stream` routes read through
+//! `jq_stream_errors` until they are wired to it.
 //!
 //! Departures from jq 1.7.1's source, each a recorded rule: a newline-less read is not cut at its
 //! first NUL (`strlen`), since a NUL outside a string is a parse fault of its own (E2, #7966), and
@@ -45,7 +68,9 @@
 
 use crate::cli::jq_reader_profile::{ReaderProfile, JQ_READER};
 use crate::cli::jq_seq_reader::find_byte;
-use succinctly::jq::jv_parse::{Fault, FaultPlace, JvParser, Next, ParserSync, Span, BOM_DONE};
+use succinctly::jq::jv_parse::{
+    Events, Fault, FaultPlace, JvParser, Next, ParserSync, Span, Tokens, Values, BOM_DONE,
+};
 
 /// One `fgets` call of `jq_util_input_read_more` (`src/util.c`): the bytes it returns from the
 /// front of what is left of the file. They end just after the first newline or after `room` bytes,
@@ -193,11 +218,12 @@ pub(crate) struct Position {
     pub line: usize,
 }
 
-/// What one `jq_util_input_next_input` call returns.
+/// What one `jq_util_input_next_input` call returns: `D` is a value's [`Span`], or under
+/// `--stream` an [`Event`](succinctly::jq::jv_parse::Event) (#7987, step 9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Item {
-    /// A value, as its span in the inputs read as one stream.
-    Value(Span),
+pub(crate) enum Item<D = Span> {
+    /// A value, as its span in the inputs read as one stream; or a streaming event.
+    Value(D),
     /// A parse error.
     Fault(Fault),
     /// No more input (a plain `jv_invalid()`).
@@ -206,8 +232,8 @@ pub(crate) enum Item {
 
 /// One call's answer and the position right after it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Read {
-    pub item: Item,
+pub(crate) struct Read<D = Span> {
+    pub item: Item<D>,
     pub at: Position,
 }
 
@@ -251,6 +277,9 @@ pub(crate) struct PlainRun {
 /// (after white space, `]`, `}` or `"`, or at the end of the input) and at the end of a read: after
 /// a newline, a whole number of reads after the last one, or at the end of its file. Under `--seq`
 /// it is records of RFC 7464's own framing and ends at a line start ([`ReaderState::skip_plain`]).
+/// Read by jq's streaming parser (#7987, step 9) it does not end on the `]` or `}` that closes a
+/// top-level container whose last element is a scalar, short of the end of the input: the closing
+/// event is pending there, and the sync point is after the next read.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PlainStretch<'r> {
     pub runs: &'r [PlainRun],
@@ -259,7 +288,9 @@ pub(crate) struct PlainStretch<'r> {
     /// Read when the stretch reaches the end of the input: whether a top-level value completes in
     /// the buffer jq passes as the last one (the read that met the end of the last file, or the
     /// empty read after it). A bare token the end of input ends completes there, and so does any
-    /// value whose last byte, or the delimiter after it, is in that read.
+    /// value whose last byte, or the delimiter after it, is in that read. Read by the streaming
+    /// parser, it is whether an event is handed back in that buffer: the same, and also the pending
+    /// close of a container whose last element is a scalar and whose bracket ends the read before it.
     pub value_in_final_buffer: bool,
 }
 
@@ -331,14 +362,18 @@ impl Source for Whole<'_, '_> {
 /// a [`Source`] one `fgets` read at a time and keeps its place between reads, a value in progress
 /// included, so the bytes of each read can come from a different window: a route that holds only
 /// some of its input runs the model over what it holds, and goes on with it when it holds more.
-pub(crate) struct Session {
+///
+/// `T` is the parser's token function: [`Values`], or under `--stream` [`Events`], jq's streaming
+/// parser (#7987, step 9; [`StreamSession`]). The reader half is the same for both: jq's
+/// `jq_util_input_next_input` does not look at the parser's flags.
+pub(crate) struct Session<T: Tokens = Values> {
     profile: ReaderProfile,
     mode: ReadMode,
     next_file: usize,
     input: Option<OpenFile>,
     current_line: usize,
     /// Between reads it holds no buffer ([`JvParser::rebind`]), so it outlives each one.
-    parser: Option<JvParser<'static>>,
+    parser: Option<JvParser<'static, T>>,
     /// The reads since the session last stopped at a sync point.
     reads: usize,
 }
@@ -346,7 +381,13 @@ pub(crate) struct Session {
 /// The read a [`Source`] did not hold the bytes of: the session is where it was before it.
 struct Short;
 
-impl Session {
+/// jq's reader under `--stream` (`JV_PARSE_STREAMING`), from a sync point on: a [`Session`] whose
+/// parser hands back `tostream` events ([`Session::step_with`]). Read by no route yet: the
+/// `--stream` routes read through `jq_stream_errors`'s reader until they are wired to it.
+#[allow(dead_code)]
+pub(crate) type StreamSession = Session<Events>;
+
+impl<T: Tokens> Session<T> {
     /// The reader of `state`, reading `source`.
     pub(crate) fn resume(
         state: ReaderState,
@@ -453,23 +494,31 @@ impl Session {
 
     /// `jq_util_input_next_input`'s loop (parser mode, without `--slurp`), from where the session
     /// stands to the next sync point, at least one read on: what each `input` call returned on the
-    /// way is appended to `out`, with the position it was returned at. Outside `--seq` a `Malformed
+    /// way, with the position it was returned at. Outside `--seq` a `Malformed
     /// BOM` stops it on the fault ([`Stop::Stuck`]), and a call from that state answers the fault
     /// again without reading. [`Stop::Short`] is a read `source` does not hold the bytes of: the
     /// session stays where it was before that read, and a later call with more bytes goes on.
-    pub(crate) fn step(&mut self, source: &mut impl Source, out: &mut Vec<Read>) -> Stop {
+    ///
+    /// Each answer goes to `on` as it is returned, with the parser that returned it: under
+    /// `--stream` an event's path, and a fault's (`--stream-errors`), are the parser's
+    /// [`JvParser::event_path`] then.
+    pub(crate) fn step_with(
+        &mut self,
+        source: &mut impl Source,
+        on: &mut impl FnMut(Read<T::Done>, &JvParser<'_, T>),
+    ) -> Stop {
         let mut parser = self.parser.take().expect("a session holds its parser");
         if !self.mode.seq && parser.malformed_bom() {
             // The bytes after the broken mark are still in jq's buffer, so it reads nothing more.
             // A parser rebuilt in the stuck state has no buffer; any will do, as it consumes nothing.
-            let mut stuck: JvParser<'_> = parser.rebind();
+            let mut stuck: JvParser<'_, T> = parser.rebind();
             stuck.set_buf(&[], true);
             let fault = match stuck.next() {
                 Next::Fault(fault) => fault,
                 _ => unreachable!("a malformed mark is a fault outside --seq"),
             };
+            on(self.read(Item::Fault(fault)), &stuck);
             self.parser = Some(stuck.rebind());
-            self.emit(Item::Fault(fault), out);
             return Stop::Stuck;
         }
         loop {
@@ -486,7 +535,7 @@ impl Session {
             // `is_last` is local to one call: a call that returns starts the next one afresh.
             let mut is_last = last;
             self.reads += 1;
-            let mut reading: JvParser<'_> = parser.rebind();
+            let mut reading: JvParser<'_, T> = parser.rebind();
             reading.set_buf(chunk, !is_last);
             loop {
                 let next = reading.next();
@@ -496,12 +545,12 @@ impl Session {
                     && self.profile.seq_reads_every_record
                     && reading.remaining() != 0;
                 match next {
-                    Next::Value(span) => {
-                        self.emit(Item::Value(span), out);
+                    Next::Value(done) => {
+                        on(self.read(Item::Value(done)), &reading);
                         is_last = false;
                     }
                     Next::Fault(fault) => {
-                        self.emit(Item::Fault(fault), out);
+                        on(self.read(Item::Fault(fault)), &reading);
                         is_last = false;
                         if fault.place == FaultPlace::Bom {
                             self.parser = Some(reading.rebind());
@@ -510,7 +559,7 @@ impl Session {
                     }
                     Next::None => {
                         if is_last && !has_more {
-                            self.emit(Item::End, out);
+                            on(self.read(Item::End), &reading);
                             is_last = false;
                         }
                     }
@@ -523,11 +572,19 @@ impl Session {
         }
     }
 
-    fn emit(&self, item: Item, out: &mut Vec<Read>) {
-        out.push(Read {
+    /// An answer, at the position it is returned at.
+    fn read(&self, item: Item<T::Done>) -> Read<T::Done> {
+        Read {
             item,
             at: self.position(),
-        });
+        }
+    }
+}
+
+impl Session {
+    /// [`step_with`](Self::step_with), with what each `input` call returned appended to `out`.
+    pub(crate) fn step(&mut self, source: &mut impl Source, out: &mut Vec<Read>) -> Stop {
+        self.step_with(source, &mut |read, _| out.push(read))
     }
 }
 
@@ -586,6 +643,30 @@ impl ReaderState {
         let mut whole = Whole::new(sources);
         let mut session = Session::resume(*self, &whole, profile, mode);
         let stop = session.step(&mut whole, out);
+        *self = session
+            .state()
+            .expect("over whole sources the reader stops at a sync point");
+        stop
+    }
+
+    /// [`step`](Self::step) under `--stream` (#7987, step 9): jq's streaming parser from this sync
+    /// point to the next, each answer handed to `on` with the parser, whose
+    /// [`JvParser::event_path`] is the event's path (or a fault's, for `--stream-errors`). A sync
+    /// point of the streaming parser holds the same state as the plain one's; it is not one after
+    /// a read that ends on the close of a top-level container with an element in it, whose closing
+    /// event (`[[k]]`) is still pending there, so `step` reads on past such a read. Read by no
+    /// route yet, as [`StreamSession`].
+    #[allow(dead_code)]
+    pub(crate) fn step_events(
+        &mut self,
+        sources: &[&[u8]],
+        profile: &ReaderProfile,
+        mode: ReadMode,
+        on: &mut impl FnMut(Read<succinctly::jq::jv_parse::Event>, &JvParser<'_, Events>),
+    ) -> Stop {
+        let mut whole = Whole::new(sources);
+        let mut session = StreamSession::resume(*self, &whole, profile, mode);
+        let stop = session.step_with(&mut whole, on);
         *self = session
             .state()
             .expect("over whole sources the reader stops at a sync point");

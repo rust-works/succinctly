@@ -1,5 +1,5 @@
-//! jq 1.7.1's JSON text parser, the non-streaming path of `jv_parse.c`, driven a byte at a time:
-//! the parser half of ADR-0033's reader model (#7987, step 3; decision 4).
+//! jq 1.7.1's JSON text parser, `jv_parse.c`, driven a byte at a time: the parser half of
+//! ADR-0033's reader model (#7987, step 3; decision 4).
 //!
 //! It is a port of `parser_init`, `parser_reset`, `jv_parser_set_buf` (the byte-order-mark
 //! matcher), `scan`, `parse_token`, `check_literal`, `found_string`, `parse_check_done`,
@@ -8,6 +8,19 @@
 //! (`JV_PARSE_SEQ`). It builds no values. It hands back the span of each top-level value's text in
 //! the stream it was fed, for the crate's own value reader to decode, and each fault as jq words and
 //! places it.
+//!
+//! **The streaming parser (#7987, step 9).** `JV_PARSE_STREAMING` is the same `jv_parser` with a
+//! second token function: `jv_parse.c` switches `token`, `check_done`, `check_truncation` and
+//! `is_top_num` between `parse_token` and `stream_token` (and their helpers) by its flags. Here the
+//! switch is the parser's [`Tokens`] type: [`Values`] is the non-streaming path (`parse_token`,
+//! its container stack, `parse_check_done`), [`Events`] the streaming one (`stream_token`, its path,
+//! `last_seen` and pending `output`, `stream_check_done`, `stream_seq_check_truncation`,
+//! `stream_is_top_num`). Everything else, `scan`, the mark, strings, literals, the fault path and
+//! the end-of-input checks, is the one definition both share, as in C. An [`Events`] parser hands
+//! back each `tostream` event jq's streaming parser returns (`[path, leaf]` or `[path]`), the path
+//! read with [`JvParser::event_path`] and the leaf as the span of its text, and each fault with the
+//! path it was raised at (what `--stream-errors` reports). jq 1.8.2's `stream_token` and
+//! `stream_check_done` are the same code.
 //!
 //! Where it departs from that source, each departure is a recorded rule of ADR-0018's:
 //!
@@ -20,7 +33,8 @@
 //! - **A bare `n` never reads a stale `tokenbuf[1]` (#7525).** jq 1.7.1's `check_literal` reads
 //!   `tokenbuf[1]` whatever `tokenpos` is; the check here is jq 1.8.2's `tokenpos > 1`.
 //! - **`last_ch_was_ws` is kept under `--seq` only**, the only mode that reads it
-//!   (`seq_check_truncation` and the end-of-input check are both behind `JV_PARSE_SEQ`).
+//!   (`seq_check_truncation` and the end-of-input check are both behind `JV_PARSE_SEQ`; the
+//!   streaming parser reads it nowhere).
 //!
 //! It is `no_std` with `alloc`, so that `fromjson`, `--argjson` and the CLI's reader model can share
 //! it (ADR-0033 decision 4). Since step 5 the CLI's reader model runs it on the materializing route
@@ -58,12 +72,16 @@ enum Frame {
     Key,
 }
 
-/// The kind of the value in `p->next`, as far as the parser reads it: `:` asks for a string, and
-/// `--seq`'s truncation checks for a number.
+/// The kind of the value in `p->next`, as far as the parser reads it: `:` asks for a string,
+/// `--seq`'s truncation checks for a number, and the streaming parser's for `true`, `false` and
+/// `null` too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     String,
     Number,
+    /// `true`, `false` or `null`.
+    Literal,
+    /// A container (the non-streaming parser's `]` and `}`).
     Other,
 }
 
@@ -78,8 +96,10 @@ enum St {
 }
 
 /// What `jv_parser_next` leaves of the parser at a sync point: between top-level values, with no
-/// token, no container stack and no pending value (ADR-0033, "Sync points and state"). There a
-/// parser is these few numbers, and [`JvParser::resume`] rebuilds it from them.
+/// token, no container stack (or, streaming, no path) and no pending value or output (ADR-0033,
+/// "Sync points and state"). There a parser is these few numbers, and [`JvParser::resume`] rebuilds
+/// it from them, for either token function: the streaming parser's sync point holds the same
+/// state, as captured from jq 1.7.1's own parser (#7987, step 9; `reader_model.rs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ParserSync {
     /// `p->line`, 1-based.
@@ -131,7 +151,8 @@ pub(crate) enum FaultPlace {
     Resync,
     /// `%s at EOF at line %d, column %d`.
     Eof,
-    /// `Malformed BOM`, with no position.
+    /// `Malformed BOM`, with no position. It is never a `--stream-errors` value: jq raises it as
+    /// `jv_invalid_with_msg`, not through `make_error`.
     Bom,
 }
 
@@ -168,12 +189,14 @@ impl Fault {
     }
 }
 
-/// What one `jv_parser_next` call returns.
+/// What one `jv_parser_next` call returns: `D` is a top-level value's [`Span`] for [`Values`], an
+/// [`Event`] for [`Events`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Next {
-    /// A top-level value.
-    Value(Span),
-    /// A parse error (`jv_invalid_with_msg`).
+pub(crate) enum Next<D = Span> {
+    /// A top-level value, or a streaming event.
+    Value(D),
+    /// A parse error (`jv_invalid_with_msg`, or under `--stream-errors` the `[message, path]`
+    /// value `make_error` builds, the path read with [`JvParser::event_path`]).
     Fault(Fault),
     /// A plain `jv_invalid()`: the buffer is read and more is needed, the input is over, or
     /// (`--seq`) an RS ended an empty record with bytes still in the buffer.
@@ -182,184 +205,58 @@ pub(crate) enum Next {
 
 /// What `scan` returns when it raises nothing: go on, or hand back (`OK`), with or without a
 /// value.
-enum Scanned {
+enum Scanned<D> {
     More,
-    Done(Option<Span>),
+    Done(Option<D>),
 }
 
-/// `struct jv_parser`, without `JV_PARSE_STREAMING`.
-pub(crate) struct JvParser<'a> {
-    /// `JV_PARSE_SEQ`.
-    seq: bool,
-    /// `MAX_PARSING_DEPTH`, from the caller: the reader model reads it from its profile.
-    max_depth: usize,
-    /// `curr_buf` (`None` is the C `0`), `curr_buf_pos` and `curr_buf_is_partial`.
-    buf: Option<&'a [u8]>,
-    pos: usize,
-    partial: bool,
-    /// The stream offset of `buf[0]`.
-    buf_base: usize,
-    /// The stream offset just past the last buffer given to [`set_buf`](Self::set_buf).
-    fed: usize,
-    eof: bool,
-    bom: u8,
+/// The token function of a [`JvParser`] and the state it keeps: what `jv_parse.c`'s `token`,
+/// `check_done`, `check_truncation` and `is_top_num` macros switch on `JV_PARSE_STREAMING`.
+pub(crate) trait Tokens: Default {
+    /// What `check_done` hands back.
+    type Done: Copy;
+    /// `value`: the scalar of kind `kind` whose text is `span` goes in `p->next`; `raw` is its
+    /// token (for a string, the bytes between its quotes).
+    fn value(&mut self, kind: Kind, span: Span, raw: &[u8]) -> Result<(), &'static str>;
+    /// `token`: a structural byte.
+    fn token(&mut self, ch: u8, max_depth: usize) -> Result<(), &'static str>;
+    /// `check_done`: what the byte just scanned completed. `value` is the span of the top-level
+    /// value in progress (the non-streaming parser's).
+    fn check_done(&mut self, value: Span) -> Option<Self::Done>;
+    /// What `jv_parser_next` hands back before it reads a byte: the streaming parser's pending
+    /// output.
+    fn pending(&mut self) -> Option<Self::Done>;
+    /// Whether no container is open: `p->stackpos == 0`, or streaming `p->stacklen == 0`.
+    fn is_empty(&self) -> bool;
+    /// Whether the parser holds nothing between top-level values: no container, no pending value
+    /// and, streaming, no pending output.
+    fn holds_nothing(&self) -> bool;
+    /// `check_truncation` (`--seq`'s RS), given `p->last_ch_was_ws` and whether a token is open.
+    fn truncated(&self, last_ch_was_ws: bool, token_open: bool) -> bool;
+    /// `is_top_num`.
+    fn is_top_num(&self) -> bool;
+    /// `parser_reset`'s share of the token function's state.
+    fn reset(&mut self);
+    /// The end-of-input branch's value: `p->next` (streaming, `[path, next]`), and whether it is a
+    /// number (`--seq` checks a top-level number for truncation; a streaming value is an array).
+    fn take_final(&mut self, value: Span) -> Option<(Self::Done, bool)>;
+    /// `make_error` is about to report a fault: the streaming parser keeps the path it stands at,
+    /// which `--stream-errors` reports with the message.
+    fn note_fault(&mut self) {}
+}
+
+/// The non-streaming token function: `parse_token`, `p->stack` and `parse_check_done`.
+#[derive(Default)]
+pub(crate) struct Values {
     stack: Vec<Frame>,
     next: Option<Kind>,
-    /// `tokenbuf[..tokenpos]`.
-    token: Vec<u8>,
-    line: usize,
-    column: usize,
-    st: St,
-    last_ch_was_ws: bool,
-    /// The stream offset of the first byte of the top-level value in progress.
-    value_start: usize,
-    /// The stream offset just past the last byte that belonged to a token.
-    token_end: usize,
 }
 
-impl<'a> JvParser<'a> {
-    /// `jv_parser_new`, at the front of a stream.
-    pub(crate) fn new(seq: bool, max_depth: usize) -> Self {
-        Self::resume(ParserSync::start(seq), seq, max_depth, 0)
-    }
-
-    /// A parser at a sync point: what `sync` saved, with the stream offset of the next byte it
-    /// will be fed.
-    pub(crate) fn resume(sync: ParserSync, seq: bool, max_depth: usize, offset: usize) -> Self {
-        let ParserSync {
-            line,
-            column,
-            bom,
-            waiting_for_rs,
-            last_ch_was_ws,
-            eof,
-        } = sync;
-        Self {
-            seq,
-            max_depth,
-            buf: None,
-            pos: 0,
-            partial: false,
-            buf_base: offset,
-            fed: offset,
-            eof,
-            bom,
-            stack: Vec::new(),
-            next: None,
-            token: Vec::new(),
-            line,
-            column,
-            st: if waiting_for_rs {
-                St::WaitingForRs
-            } else {
-                St::Normal
-            },
-            last_ch_was_ws,
-            value_start: offset,
-            token_end: offset,
-        }
-    }
-
-    /// The parser as [`ParserSync`], when it is between top-level values (no token, no stack, no
-    /// pending value, outside a string); `None` otherwise. Whether its buffer is read through is
-    /// the caller's to check ([`remaining`](Self::remaining)).
-    pub(crate) fn sync(&self) -> Option<ParserSync> {
-        let between = self.stack.is_empty()
-            && self.token.is_empty()
-            && self.next.is_none()
-            && matches!(self.st, St::Normal | St::WaitingForRs);
-        between.then_some(ParserSync {
-            line: self.line,
-            column: self.column,
-            bom: self.bom,
-            waiting_for_rs: self.st == St::WaitingForRs,
-            last_ch_was_ws: self.last_ch_was_ws,
-            eof: self.eof,
-        })
-    }
-
-    /// `jv_parser_remaining`.
-    pub(crate) fn remaining(&self) -> usize {
-        self.buf.map_or(0, |buf| buf.len() - self.pos)
-    }
-
-    /// Whether the mark matcher is in its `Malformed BOM` state, which it never leaves.
-    pub(crate) fn malformed_bom(&self) -> bool {
-        self.bom == BOM_MALFORMED
-    }
-
-    /// The parser with its buffer let go, once it is read through: between two buffers it holds
-    /// none of them, so the next can come from a source the last did not (#7987, step 7: a reader
-    /// fed the windows a route holds, one read at a time, where its whole input is not in memory).
-    /// Everything else, a value in progress included, goes on as it was. In C the buffer is the
-    /// caller's too, and `jv_parser_set_buf` only ever replaces it once it is read through. A
-    /// parser stuck on `Malformed BOM` reads nothing more of its buffer, so it lets go of it too.
-    pub(crate) fn rebind<'b>(self) -> JvParser<'b> {
-        debug_assert!(
-            self.remaining() == 0 || self.malformed_bom(),
-            "the buffer is read through"
-        );
-        JvParser {
-            seq: self.seq,
-            max_depth: self.max_depth,
-            buf: None,
-            pos: 0,
-            partial: self.partial,
-            buf_base: self.buf_base,
-            fed: self.fed,
-            eof: self.eof,
-            bom: self.bom,
-            stack: self.stack,
-            next: self.next,
-            token: self.token,
-            line: self.line,
-            column: self.column,
-            st: self.st,
-            last_ch_was_ws: self.last_ch_was_ws,
-            value_start: self.value_start,
-            token_end: self.token_end,
-        }
-    }
-
-    /// `jv_parser_set_buf`: the next buffer of the stream. While the mark is not decided its bytes
-    /// are matched one at a time across buffers, and a matched byte is skipped without being
-    /// counted in `column`.
-    pub(crate) fn set_buf(&mut self, buf: &'a [u8], is_partial: bool) {
-        debug_assert!(self.remaining() == 0, "previous buffer not exhausted");
-        let base = self.fed;
-        self.fed += buf.len();
-        let mut buf = buf;
-        while !buf.is_empty() && usize::from(self.bom) < UTF8_BOM.len() {
-            if buf[0] == UTF8_BOM[usize::from(self.bom)] {
-                // matched a BOM character
-                buf = &buf[1..];
-                self.bom += 1;
-            } else if self.bom == 0 {
-                // no BOM in this document
-                self.bom = BOM_DONE;
-            } else {
-                // malformed BOM (prefix present, rest missing)
-                self.bom = BOM_MALFORMED;
-            }
-        }
-        self.buf_base = self.fed - buf.len();
-        debug_assert!(self.buf_base >= base);
-        self.buf = Some(buf);
-        self.pos = 0;
-        self.partial = is_partial;
-    }
-
-    /// `parser_reset`: `line`, `column`, the buffer, `eof`, the mark and `last_ch_was_ws` are
-    /// untouched.
-    fn reset(&mut self) {
-        self.next = None;
-        self.stack.clear();
-        self.token.clear();
-        self.st = St::Normal;
-    }
+impl Tokens for Values {
+    type Done = Span;
 
     /// `value`: a finished value goes in `p->next`, which must be empty.
-    fn value(&mut self, kind: Kind) -> Result<(), &'static str> {
+    fn value(&mut self, kind: Kind, _span: Span, _raw: &[u8]) -> Result<(), &'static str> {
         if self.next.is_some() {
             return Err("Expected separator between values");
         }
@@ -368,10 +265,10 @@ impl<'a> JvParser<'a> {
     }
 
     /// `parse_token`.
-    fn parse_token(&mut self, ch: u8) -> Result<(), &'static str> {
+    fn token(&mut self, ch: u8, max_depth: usize) -> Result<(), &'static str> {
         match ch {
             b'[' | b'{' => {
-                if self.stack.len() >= self.max_depth {
+                if self.stack.len() >= max_depth {
                     return Err("Exceeds depth limit for parsing");
                 }
                 if self.next.is_some() {
@@ -454,13 +351,622 @@ impl<'a> JvParser<'a> {
         Ok(())
     }
 
+    /// `parse_check_done`: the finished top-level value, moved out of `p->next`.
+    fn check_done(&mut self, value: Span) -> Option<Span> {
+        if !self.stack.is_empty() || self.next.is_none() {
+            return None;
+        }
+        self.next = None;
+        Some(value)
+    }
+
+    fn pending(&mut self) -> Option<Span> {
+        None
+    }
+
+    fn is_empty(&self) -> bool {
+        self.stack.is_empty()
+    }
+
+    fn holds_nothing(&self) -> bool {
+        self.stack.is_empty() && self.next.is_none()
+    }
+
+    /// `seq_check_truncation`.
+    fn truncated(&self, last_ch_was_ws: bool, token_open: bool) -> bool {
+        !last_ch_was_ws && (!self.stack.is_empty() || token_open || self.next == Some(Kind::Number))
+    }
+
+    /// `parse_is_top_num`.
+    fn is_top_num(&self) -> bool {
+        self.stack.is_empty() && self.next == Some(Kind::Number)
+    }
+
+    fn reset(&mut self) {
+        self.next = None;
+        self.stack.clear();
+    }
+
+    fn take_final(&mut self, value: Span) -> Option<(Span, bool)> {
+        self.next.take().map(|kind| (value, kind == Kind::Number))
+    }
+}
+
+/// `p->last_seen`, the streaming parser's memory of the last structural step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LastSeen {
+    None,
+    OpenArray,
+    OpenObject,
+    Colon,
+    Comma,
+    Value,
+}
+
+/// An entry of the streaming parser's `p->path`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Seg {
+    /// An array index (`jv_number`).
+    Index(usize),
+    /// An object key, as the bytes between its quotes, at `start..end` of the path's key bytes.
+    Key { start: usize, end: usize },
+    /// An object key not read yet (`jv_null()`).
+    Null,
+}
+
+/// One step of an event's path, as [`JvParser::event_path`] reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step<'p> {
+    /// An array index.
+    Index(usize),
+    /// An object key: the bytes between its quotes, escapes not decoded (the string jq checked
+    /// with `found_string`).
+    Key(&'p [u8]),
+    /// `null`: the key of an object the parser has not read yet (a `--stream-errors` path).
+    Null,
+}
+
+/// The leaf of a streaming event: `[path, leaf]`. A scalar's text is also the parser's
+/// [`JvParser::leaf_text`] when the event is handed back, for a route that no longer holds the
+/// bytes its span names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Leaf {
+    /// A string, as the span of its text in the stream, quotes included.
+    String(Span),
+    /// A number, `true`, `false` or `null`, as the span of its text in the stream.
+    Scalar(Span),
+    /// `[]`: an empty array is a leaf.
+    EmptyArray,
+    /// `{}`.
+    EmptyObject,
+}
+
+/// One event of `jq --stream`: `[path, leaf]`, or `[path]` (the close of a container, after its
+/// last element) when `leaf` is `None`. The path is the parser's [`JvParser::event_path`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Event {
+    pub leaf: Option<Leaf>,
+}
+
+/// `p->output` while it holds an event: its leaf, and whether the close of the container comes
+/// after it (`jv_array_length(p->output) > 2`, the `[path, value, true]` of a last element).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Output {
+    leaf: Option<Leaf>,
+    close: bool,
+}
+
+/// The streaming token function (`JV_PARSE_STREAMING`): `stream_token`, `p->path`,
+/// `p->last_seen`, `p->output` and `stream_check_done`. It has no depth limit, as in jq: only
+/// `parse_token` checks `MAX_PARSING_DEPTH`.
+pub(crate) struct Events {
+    /// `p->path` (its length is `p->stacklen`), with the bytes of its keys.
+    path: Vec<Seg>,
+    keys: Vec<u8>,
+    last_seen: LastSeen,
+    /// `p->next`: its kind, its text, and its bytes (for a string those between its quotes, which
+    /// `:` makes a key).
+    next: Option<Kind>,
+    next_span: Span,
+    next_raw: Vec<u8>,
+    output: Option<Output>,
+    /// The path of the last event or fault handed back (`jv_copy(p->path)` when it was built).
+    out_path: Vec<Seg>,
+    out_keys: Vec<u8>,
+}
+
+impl Default for Events {
+    fn default() -> Self {
+        Self {
+            path: Vec::new(),
+            keys: Vec::new(),
+            last_seen: LastSeen::None,
+            next: None,
+            next_span: Span { start: 0, end: 0 },
+            next_raw: Vec::new(),
+            output: None,
+            out_path: Vec::new(),
+            out_keys: Vec::new(),
+        }
+    }
+}
+
+impl Events {
+    /// `jv_copy(p->path)` into the event (or fault) being built.
+    fn snapshot(&mut self) {
+        self.out_path.clear();
+        self.out_path.extend_from_slice(&self.path);
+        self.out_keys.clear();
+        self.out_keys.extend_from_slice(&self.keys);
+    }
+
+    /// `p->output = ...` with the path as it stands.
+    fn output(&mut self, leaf: Option<Leaf>, close: bool) {
+        debug_assert!(self.output.is_none(), "an output is never overwritten");
+        self.snapshot();
+        self.output = Some(Output { leaf, close });
+    }
+
+    /// The scalar in `p->next`, moved out as a leaf.
+    fn take_next(&mut self) -> Option<Leaf> {
+        self.next.take().map(|kind| match kind {
+            Kind::String => Leaf::String(self.next_span),
+            _ => Leaf::Scalar(self.next_span),
+        })
+    }
+
+    /// `jv_array_set(p->path, p->stacklen - 1, seg)`.
+    fn set_top(&mut self, seg: Seg) {
+        if let Some(Seg::Key { start, .. }) = self.path.last() {
+            self.keys.truncate(*start);
+        }
+        if let Some(top) = self.path.last_mut() {
+            *top = seg;
+        }
+    }
+
+    /// `jv_array_slice(p->path, 0, --(p->stacklen))`.
+    fn pop(&mut self) {
+        if let Some(Seg::Key { start, .. }) = self.path.pop() {
+            self.keys.truncate(start);
+        }
+    }
+
+    /// `p->last_seen` once a value or a container's close is done with.
+    fn after_value(&mut self) {
+        self.last_seen = if self.path.is_empty() {
+            LastSeen::None
+        } else {
+            LastSeen::Value
+        };
+    }
+}
+
+impl Tokens for Events {
+    type Done = Event;
+
+    /// `value`, streaming: a value right after another (`p->last_seen == JV_LAST_VALUE`) is
+    /// refused too.
+    fn value(&mut self, kind: Kind, span: Span, raw: &[u8]) -> Result<(), &'static str> {
+        if self.next.is_some() || self.last_seen == LastSeen::Value {
+            return Err("Expected separator between values");
+        }
+        self.after_value();
+        self.next = Some(kind);
+        self.next_span = span;
+        self.next_raw.clear();
+        self.next_raw.extend_from_slice(raw);
+        Ok(())
+    }
+
+    /// `stream_token`.
+    fn token(&mut self, ch: u8, _max_depth: usize) -> Result<(), &'static str> {
+        let top = self.path.last().copied();
+        match ch {
+            b'[' => {
+                if self.next.is_some() {
+                    return Err("Expected a separator between values");
+                }
+                if self.last_seen == LastSeen::OpenObject {
+                    // Looks like {["foo"]}
+                    return Err("Expected string key after '{', not '['");
+                }
+                if self.last_seen == LastSeen::Comma && !matches!(top, Some(Seg::Index(_))) {
+                    // Looks like {"x":"y",["foo"]}
+                    return Err("Expected string key after ',' in object, not '['");
+                }
+                self.path.push(Seg::Index(0));
+                self.last_seen = LastSeen::OpenArray;
+            }
+            b'{' => {
+                if self.last_seen == LastSeen::Value {
+                    return Err("Expected a separator between values");
+                }
+                if self.last_seen == LastSeen::OpenObject {
+                    // Looks like {{"foo":"bar"}}
+                    return Err("Expected string key after '{', not '{'");
+                }
+                if self.last_seen == LastSeen::Comma && !matches!(top, Some(Seg::Index(_))) {
+                    // Looks like {"x":"y",{"foo":"bar"}}
+                    return Err("Expected string key after ',' in object, not '{'");
+                }
+                // Push object key: null, since we don't know it yet
+                self.path.push(Seg::Null);
+                self.last_seen = LastSeen::OpenObject;
+            }
+            b':' => {
+                if matches!(top, None | Some(Seg::Index(_))) {
+                    return Err("':' not as part of an object");
+                }
+                if self.next.is_none() || self.last_seen == LastSeen::None {
+                    return Err("Expected string key before ':'");
+                }
+                if self.next != Some(Kind::String) {
+                    return Err("Object keys must be strings");
+                }
+                if self.last_seen != LastSeen::Value {
+                    return Err("':' should follow a key");
+                }
+                self.last_seen = LastSeen::Colon;
+                self.set_top(Seg::Null);
+                let start = self.keys.len();
+                self.keys.extend_from_slice(&self.next_raw);
+                let end = self.keys.len();
+                self.set_top(Seg::Key { start, end });
+                self.next = None;
+            }
+            b',' => {
+                if self.last_seen != LastSeen::Value {
+                    return Err("Expected value before ','");
+                }
+                let Some(top) = top else {
+                    return Err("',' not as part of an object or array");
+                };
+                let next = match top {
+                    Seg::Index(idx) => Seg::Index(idx + 1),
+                    // ready for another key:value pair
+                    Seg::Key { .. } => Seg::Null,
+                    // this case hits on input like {,}
+                    // make sure to handle input like {"a", "b"} and {"a":, ...}
+                    Seg::Null => return Err("Objects must consist of key:value pairs"),
+                };
+                if let Some(leaf) = self.take_next() {
+                    self.output(Some(leaf), false);
+                }
+                self.set_top(next);
+                self.last_seen = LastSeen::Comma;
+            }
+            b']' => {
+                if self.path.is_empty() {
+                    return Err("Unmatched ']' at the top-level");
+                }
+                if self.last_seen == LastSeen::Comma {
+                    return Err("Expected another array element");
+                }
+                if !matches!(top, Some(Seg::Index(_))) {
+                    return Err("Unmatched ']' in the middle of an object");
+                }
+                let opened = self.last_seen == LastSeen::OpenArray;
+                if let Some(leaf) = self.take_next() {
+                    self.output(Some(leaf), true);
+                } else if !opened {
+                    self.output(None, false);
+                }
+                self.pop();
+                self.next = None;
+                if opened {
+                    // Empty arrays are leaves
+                    self.output(Some(Leaf::EmptyArray), false);
+                }
+                self.after_value();
+            }
+            _ => {
+                // `}`
+                if self.path.is_empty() {
+                    return Err("Unmatched '}' at the top-level");
+                }
+                if self.last_seen == LastSeen::Comma {
+                    return Err("Expected another key:value pair");
+                }
+                if matches!(top, Some(Seg::Index(_))) {
+                    return Err("Unmatched '}' in the middle of an array");
+                }
+                let opened = self.last_seen == LastSeen::OpenObject;
+                if self.next.is_some() {
+                    if !matches!(top, Some(Seg::Key { .. })) {
+                        return Err("Objects must consist of key:value pairs");
+                    }
+                    let leaf = self.take_next();
+                    self.output(leaf, true);
+                } else {
+                    // Perhaps {"a":[]}
+                    match self.last_seen {
+                        // Looks like {"a":}
+                        LastSeen::Colon => return Err("Missing value in key:value pair"),
+                        // Looks like {"a":0,}
+                        LastSeen::Comma => return Err("Expected another key-value pair"),
+                        LastSeen::OpenArray => {
+                            return Err("Unmatched '}' in the middle of an array");
+                        }
+                        LastSeen::Value | LastSeen::OpenObject => {}
+                        LastSeen::None => return Err("Unmatched '}'"),
+                    }
+                    if !opened {
+                        self.output(None, false);
+                    }
+                }
+                self.pop();
+                self.next = None;
+                if opened {
+                    self.output(Some(Leaf::EmptyObject), false);
+                }
+                self.after_value();
+            }
+        }
+        Ok(())
+    }
+
+    /// `stream_check_done`.
+    fn check_done(&mut self, _value: Span) -> Option<Event> {
+        if self.path.is_empty() && self.next.is_some() {
+            debug_assert!(self.output.is_none());
+            self.snapshot();
+            return Some(Event {
+                leaf: self.take_next(),
+            });
+        }
+        let output = self.output.take()?;
+        if output.close {
+            // At end of an array or object, necessitating one more output by which to indicate
+            // this
+            self.output = Some(Output {
+                leaf: None,
+                close: false,
+            });
+        }
+        Some(Event { leaf: output.leaf })
+    }
+
+    fn pending(&mut self) -> Option<Event> {
+        self.check_done(Span { start: 0, end: 0 })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.path.is_empty()
+    }
+
+    fn holds_nothing(&self) -> bool {
+        self.path.is_empty() && self.next.is_none() && self.output.is_none()
+    }
+
+    /// `stream_seq_check_truncation`: it reads neither the whitespace flag nor the token.
+    fn truncated(&self, _last_ch_was_ws: bool, _token_open: bool) -> bool {
+        !self.path.is_empty() || matches!(self.next, Some(Kind::Number | Kind::Literal))
+    }
+
+    /// `stream_is_top_num`.
+    fn is_top_num(&self) -> bool {
+        self.path.is_empty() && self.next == Some(Kind::Number)
+    }
+
+    fn reset(&mut self) {
+        self.path.clear();
+        self.keys.clear();
+        self.last_seen = LastSeen::None;
+        self.output = None;
+        self.next = None;
+    }
+
+    fn take_final(&mut self, _value: Span) -> Option<(Event, bool)> {
+        self.next.is_some().then(|| {
+            // except in streaming mode we've got to make it [path,value]
+            self.snapshot();
+            (
+                Event {
+                    leaf: self.take_next(),
+                },
+                false,
+            )
+        })
+    }
+
+    fn note_fault(&mut self) {
+        self.snapshot();
+    }
+}
+
+/// `struct jv_parser`, with the token function `T`: [`Values`] (the default) or, under
+/// `JV_PARSE_STREAMING`, [`Events`].
+pub(crate) struct JvParser<'a, T: Tokens = Values> {
+    /// `JV_PARSE_SEQ`.
+    seq: bool,
+    /// `MAX_PARSING_DEPTH`, from the caller: the reader model reads it from its profile.
+    max_depth: usize,
+    /// `curr_buf` (`None` is the C `0`), `curr_buf_pos` and `curr_buf_is_partial`.
+    buf: Option<&'a [u8]>,
+    pos: usize,
+    partial: bool,
+    /// The stream offset of `buf[0]`.
+    buf_base: usize,
+    /// The stream offset just past the last buffer given to [`set_buf`](Self::set_buf).
+    fed: usize,
+    eof: bool,
+    bom: u8,
+    /// The token function and its state.
+    t: T,
+    /// `tokenbuf[..tokenpos]`.
+    token: Vec<u8>,
+    line: usize,
+    column: usize,
+    st: St,
+    last_ch_was_ws: bool,
+    /// The stream offset of the first byte of the top-level value in progress.
+    value_start: usize,
+    /// The stream offset of the first byte of the scalar in progress (the streaming parser's leaf).
+    scalar_start: usize,
+    /// The stream offset just past the last byte that belonged to a token.
+    token_end: usize,
+}
+
+impl<'a, T: Tokens> JvParser<'a, T> {
+    /// `jv_parser_new`, at the front of a stream.
+    pub(crate) fn new(seq: bool, max_depth: usize) -> Self {
+        Self::resume(ParserSync::start(seq), seq, max_depth, 0)
+    }
+
+    /// A parser at a sync point: what `sync` saved, with the stream offset of the next byte it
+    /// will be fed.
+    pub(crate) fn resume(sync: ParserSync, seq: bool, max_depth: usize, offset: usize) -> Self {
+        let ParserSync {
+            line,
+            column,
+            bom,
+            waiting_for_rs,
+            last_ch_was_ws,
+            eof,
+        } = sync;
+        Self {
+            seq,
+            max_depth,
+            buf: None,
+            pos: 0,
+            partial: false,
+            buf_base: offset,
+            fed: offset,
+            eof,
+            bom,
+            t: T::default(),
+            token: Vec::new(),
+            line,
+            column,
+            st: if waiting_for_rs {
+                St::WaitingForRs
+            } else {
+                St::Normal
+            },
+            last_ch_was_ws,
+            value_start: offset,
+            scalar_start: offset,
+            token_end: offset,
+        }
+    }
+
+    /// The parser as [`ParserSync`], when it is between top-level values (no token, no stack or
+    /// path, no pending value or output, outside a string); `None` otherwise. Whether its buffer
+    /// is read through is the caller's to check ([`remaining`](Self::remaining)).
+    pub(crate) fn sync(&self) -> Option<ParserSync> {
+        let between = self.t.holds_nothing()
+            && self.token.is_empty()
+            && matches!(self.st, St::Normal | St::WaitingForRs);
+        between.then_some(ParserSync {
+            line: self.line,
+            column: self.column,
+            bom: self.bom,
+            waiting_for_rs: self.st == St::WaitingForRs,
+            last_ch_was_ws: self.last_ch_was_ws,
+            eof: self.eof,
+        })
+    }
+
+    /// `jv_parser_remaining`.
+    pub(crate) fn remaining(&self) -> usize {
+        self.buf.map_or(0, |buf| buf.len() - self.pos)
+    }
+
+    /// Whether the mark matcher is in its `Malformed BOM` state, which it never leaves.
+    pub(crate) fn malformed_bom(&self) -> bool {
+        self.bom == BOM_MALFORMED
+    }
+
+    /// The parser with its buffer let go, once it is read through: between two buffers it holds
+    /// none of them, so the next can come from a source the last did not (#7987, step 7: a reader
+    /// fed the windows a route holds, one read at a time, where its whole input is not in memory).
+    /// Everything else, a value in progress included, goes on as it was. In C the buffer is the
+    /// caller's too, and `jv_parser_set_buf` only ever replaces it once it is read through. A
+    /// parser stuck on `Malformed BOM` reads nothing more of its buffer, so it lets go of it too.
+    pub(crate) fn rebind<'b>(self) -> JvParser<'b, T> {
+        debug_assert!(
+            self.remaining() == 0 || self.malformed_bom(),
+            "the buffer is read through"
+        );
+        JvParser {
+            seq: self.seq,
+            max_depth: self.max_depth,
+            buf: None,
+            pos: 0,
+            partial: self.partial,
+            buf_base: self.buf_base,
+            fed: self.fed,
+            eof: self.eof,
+            bom: self.bom,
+            t: self.t,
+            token: self.token,
+            line: self.line,
+            column: self.column,
+            st: self.st,
+            last_ch_was_ws: self.last_ch_was_ws,
+            value_start: self.value_start,
+            scalar_start: self.scalar_start,
+            token_end: self.token_end,
+        }
+    }
+
+    /// `jv_parser_set_buf`: the next buffer of the stream. While the mark is not decided its bytes
+    /// are matched one at a time across buffers, and a matched byte is skipped without being
+    /// counted in `column`.
+    pub(crate) fn set_buf(&mut self, buf: &'a [u8], is_partial: bool) {
+        debug_assert!(self.remaining() == 0, "previous buffer not exhausted");
+        let base = self.fed;
+        self.fed += buf.len();
+        let mut buf = buf;
+        while !buf.is_empty() && usize::from(self.bom) < UTF8_BOM.len() {
+            if buf[0] == UTF8_BOM[usize::from(self.bom)] {
+                // matched a BOM character
+                buf = &buf[1..];
+                self.bom += 1;
+            } else if self.bom == 0 {
+                // no BOM in this document
+                self.bom = BOM_DONE;
+            } else {
+                // malformed BOM (prefix present, rest missing)
+                self.bom = BOM_MALFORMED;
+            }
+        }
+        self.buf_base = self.fed - buf.len();
+        debug_assert!(self.buf_base >= base);
+        self.buf = Some(buf);
+        self.pos = 0;
+        self.partial = is_partial;
+    }
+
+    /// `parser_reset`: `line`, `column`, the buffer, `eof`, the mark and `last_ch_was_ws` are
+    /// untouched.
+    fn reset(&mut self) {
+        self.t.reset();
+        self.token.clear();
+        self.st = St::Normal;
+    }
+
+    /// The span of the top-level value in progress (the non-streaming parser's value).
+    fn value_span(&self) -> Span {
+        Span {
+            start: self.value_start,
+            end: self.token_end,
+        }
+    }
+
     /// `found_string`: the finished string token's escapes and control bytes, by the crate's one
-    /// definition of them ([`string_token_fault`]), then `value`.
-    fn found_string(&mut self) -> Result<(), &'static str> {
+    /// definition of them ([`string_token_fault`]), then `value`. `end` is just past its closing
+    /// quote.
+    fn found_string(&mut self, end: usize) -> Result<(), &'static str> {
         if let Some(fault) = string_token_fault(&self.token) {
             return Err(fault);
         }
-        self.value(Kind::String)?;
+        let span = Span {
+            start: self.scalar_start,
+            end,
+        };
+        self.t.value(Kind::String, span, &self.token)?;
         self.token.clear();
         Ok(())
     }
@@ -481,60 +987,49 @@ impl<'a> JvParser<'a> {
         };
         let kind = match pattern {
             Some(pattern) if self.token != pattern => return Err("Invalid literal"),
-            Some(_) => Kind::Other,
+            Some(_) => Kind::Literal,
             None if is_number_token(&self.token) => Kind::Number,
             None => return Err("Invalid numeric literal"),
         };
-        self.value(kind)?;
+        let span = Span {
+            start: self.scalar_start,
+            end: self.token_end,
+        };
+        self.t.value(kind, span, &self.token)?;
         self.token.clear();
         Ok(())
     }
 
-    /// `parse_check_done`: the finished top-level value, moved out of `p->next`.
-    fn check_done(&mut self) -> Option<Span> {
-        if !self.stack.is_empty() || self.next.is_none() {
-            return None;
-        }
-        self.next = None;
-        Some(Span {
-            start: self.value_start,
-            end: self.token_end,
-        })
-    }
-
-    /// `seq_check_truncation`.
-    fn check_truncation(&self) -> bool {
-        !self.last_ch_was_ws
-            && (!self.stack.is_empty() || !self.token.is_empty() || self.next == Some(Kind::Number))
-    }
-
-    /// Marks the first byte of a top-level value.
+    /// Marks the first byte of a top-level value, and of a scalar.
     fn begin_value(&mut self, at: usize) {
-        if self.stack.is_empty() && self.token.is_empty() {
-            self.value_start = at;
+        if self.token.is_empty() {
+            self.scalar_start = at;
+            if self.t.is_empty() {
+                self.value_start = at;
+            }
         }
     }
 
     /// `scan`: one byte, at stream offset `at`.
-    fn scan(&mut self, ch: u8, at: usize) -> Result<Scanned, &'static str> {
+    fn scan(&mut self, ch: u8, at: usize) -> Result<Scanned<T::Done>, &'static str> {
         self.column += 1;
         if ch == b'\n' {
             self.line += 1;
             self.column = 0;
         }
         if self.seq && ch == ASCII_RS {
-            if self.check_truncation() {
-                if self.check_literal().is_ok()
-                    && self.stack.is_empty()
-                    && self.next == Some(Kind::Number)
-                {
+            if self
+                .t
+                .truncated(self.last_ch_was_ws, !self.token.is_empty())
+            {
+                if self.check_literal().is_ok() && self.t.is_top_num() {
                     return Err("Potentially truncated top-level numeric value");
                 }
                 return Err("Truncated value");
             }
             self.check_literal()?;
             if self.st == St::Normal {
-                if let Some(done) = self.check_done() {
+                if let Some(done) = self.t.check_done(self.value_span()) {
                     return Ok(Scanned::Done(Some(done)));
                 }
             }
@@ -559,7 +1054,7 @@ impl<'a> JvParser<'a> {
                 self.check_literal()?;
                 // A value moved out here is lost if the token below raises: `1}` is only the
                 // fault, `1 }` is `1` and then the fault.
-                if let Some(done) = self.check_done() {
+                if let Some(done) = self.t.check_done(self.value_span()) {
                     answer = Some(done);
                 }
             }
@@ -567,10 +1062,10 @@ impl<'a> JvParser<'a> {
                 return Err(super::parse_message::INVALID_CHARACTER);
             }
             if structure {
-                if matches!(ch, b'[' | b'{') {
-                    self.begin_value(at);
+                if matches!(ch, b'[' | b'{') && self.t.is_empty() && self.token.is_empty() {
+                    self.value_start = at;
                 }
-                self.parse_token(ch)?;
+                self.t.token(ch, self.max_depth)?;
                 self.token_end = at + 1;
             } else if quote {
                 self.begin_value(at);
@@ -582,14 +1077,14 @@ impl<'a> JvParser<'a> {
                 self.token.push(ch);
                 self.token_end = at + 1;
             }
-            if let Some(done) = self.check_done() {
+            if let Some(done) = self.t.check_done(self.value_span()) {
                 answer = Some(done);
             }
         } else if ch == b'"' && self.st == St::String {
-            self.found_string()?;
+            self.found_string(at + 1)?;
             self.st = St::Normal;
             self.token_end = at + 1;
-            if let Some(done) = self.check_done() {
+            if let Some(done) = self.t.check_done(self.value_span()) {
                 answer = Some(done);
             }
         } else {
@@ -603,8 +1098,12 @@ impl<'a> JvParser<'a> {
         Ok(answer.map_or(Scanned::More, |done| Scanned::Done(Some(done))))
     }
 
-    /// A fault raised at the parser's position now.
-    fn fault(&self, what: &'static str, place: FaultPlace, offset: usize) -> Fault {
+    /// A fault raised at the parser's position now (`make_error`, which under `--stream-errors`
+    /// copies the path it stands at).
+    fn fault(&mut self, what: &'static str, place: FaultPlace, offset: usize) -> Fault {
+        if place != FaultPlace::Bom {
+            self.t.note_fault();
+        }
         Fault {
             what,
             place,
@@ -615,7 +1114,7 @@ impl<'a> JvParser<'a> {
     }
 
     /// `jv_parser_next`.
-    pub(crate) fn next(&mut self) -> Next {
+    pub(crate) fn next(&mut self) -> Next<T::Done> {
         if self.eof {
             return Next::None;
         }
@@ -632,9 +1131,12 @@ impl<'a> JvParser<'a> {
             // `parser_reset` writes `JV_PARSER_NORMAL` straight back over the wait.
             self.reset();
         }
+        if let Some(done) = self.t.pending() {
+            return Next::Value(done);
+        }
         let mut ch = 0u8;
         let mut at = 0usize;
-        let mut msg: Option<Result<Option<Span>, &'static str>> = None;
+        let mut msg: Option<Result<Option<T::Done>, &'static str>> = None;
         while msg.is_none() && self.pos < buf.len() {
             ch = buf[self.pos];
             at = self.buf_base + self.pos;
@@ -683,10 +1185,10 @@ impl<'a> JvParser<'a> {
     }
 
     /// `jv_parser_next`'s end-of-input branch.
-    fn at_eof(&mut self) -> Next {
+    fn at_eof(&mut self) -> Next<T::Done> {
         self.eof = true;
         let end = self.fed;
-        let fault = |parser: &Self, what| Next::Fault(parser.fault(what, FaultPlace::Eof, end));
+        let fault = |parser: &mut Self, what| Next::Fault(parser.fault(what, FaultPlace::Eof, end));
         if self.st == St::WaitingForRs {
             return fault(self, "Unfinished abandoned text");
         }
@@ -702,7 +1204,7 @@ impl<'a> JvParser<'a> {
             self.st = St::WaitingForRs;
             return answer;
         }
-        if !self.stack.is_empty() {
+        if !self.t.is_empty() {
             let answer = fault(self, "Unfinished JSON term");
             self.reset();
             self.st = St::WaitingForRs;
@@ -710,15 +1212,31 @@ impl<'a> JvParser<'a> {
         }
         // p->next is either invalid (nothing here, but no syntax error)
         // or valid (this is the value). either way it's the thing to return
-        let kind = self.next.take();
-        if self.seq && !self.last_ch_was_ws && kind == Some(Kind::Number) {
-            return fault(self, "Potentially truncated top-level numeric value");
+        let value = self.value_span();
+        match self.t.take_final(value) {
+            Some((_, true)) if self.seq && !self.last_ch_was_ws => {
+                fault(self, "Potentially truncated top-level numeric value")
+            }
+            Some((done, _)) => Next::Value(done),
+            None => Next::None,
         }
-        kind.map_or(Next::None, |_| {
-            Next::Value(Span {
-                start: self.value_start,
-                end: self.token_end,
-            })
+    }
+}
+
+impl JvParser<'_, Events> {
+    /// The text of the scalar leaf of the event [`next`](Self::next) last handed back: a
+    /// number's or a literal's token, or the bytes between a string's quotes, escapes not decoded.
+    pub(crate) fn leaf_text(&self) -> &[u8] {
+        &self.t.next_raw
+    }
+
+    /// The path of the event or fault [`next`](Self::next) last handed back: `[path, leaf]`'s
+    /// path, or under `--stream-errors` the path a fault was raised at.
+    pub(crate) fn event_path(&self) -> impl Iterator<Item = Step<'_>> + '_ {
+        self.t.out_path.iter().map(move |seg| match *seg {
+            Seg::Index(idx) => Step::Index(idx),
+            Seg::Key { start, end } => Step::Key(&self.t.out_keys[start..end]),
+            Seg::Null => Step::Null,
         })
     }
 }
@@ -726,7 +1244,7 @@ impl<'a> JvParser<'a> {
 /// `jv_parse_sized`'s verdict on `text` as one JSON text (`fromjson`'s): `None` when it is exactly
 /// one value, else jq's message without the `(while parsing '...')` it appends.
 pub(crate) fn jv_parse_sized_message(text: &[u8], max_depth: usize) -> Option<String> {
-    let mut parser = JvParser::new(false, max_depth);
+    let mut parser: JvParser<'_> = JvParser::new(false, max_depth);
     parser.set_buf(text, false);
     match parser.next() {
         Next::Value(_) => match parser.next() {
@@ -741,7 +1259,6 @@ pub(crate) fn jv_parse_sized_message(text: &[u8], max_depth: usize) -> Option<St
         Next::None => Some(String::from("Expected JSON value")),
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -757,7 +1274,7 @@ mod tests {
             bom: BOM_DONE,
             ..ParserSync::start(false)
         };
-        let mut parser = JvParser::resume(sync, false, JQ_MAX_PARSING_DEPTH, 0);
+        let mut parser: JvParser<'_> = JvParser::resume(sync, false, JQ_MAX_PARSING_DEPTH, 0);
         let pieces: Vec<&[u8]> = if text.is_empty() {
             vec![text]
         } else {
@@ -928,7 +1445,7 @@ mod tests {
             assert_eq!(texts, want, "{size}");
         }
         // A whole mark is skipped and counted in the offsets, not in the column.
-        let mut parser = JvParser::new(false, JQ_MAX_PARSING_DEPTH);
+        let mut parser: JvParser<'_> = JvParser::new(false, JQ_MAX_PARSING_DEPTH);
         parser.set_buf(b"\xEF\xBB\xBF[7] x", false);
         assert_eq!(parser.next(), Next::Value(Span { start: 3, end: 6 }));
         let Next::Fault(fault) = parser.next() else {
@@ -947,7 +1464,7 @@ mod tests {
     /// `Malformed BOM` on every call, and under `--seq` a reset on every call instead.
     #[test]
     fn the_mark_is_matched_across_buffers_7987() {
-        let mut parser = JvParser::new(false, JQ_MAX_PARSING_DEPTH);
+        let mut parser: JvParser<'_> = JvParser::new(false, JQ_MAX_PARSING_DEPTH);
         for piece in [&b"\xEF"[..], b"\xBB", b"\xBF1 "] {
             parser.set_buf(piece, true);
             if piece.len() == 1 {
@@ -955,7 +1472,7 @@ mod tests {
             }
         }
         assert_eq!(parser.next(), Next::Value(Span { start: 3, end: 4 }));
-        let mut parser = JvParser::new(false, JQ_MAX_PARSING_DEPTH);
+        let mut parser: JvParser<'_> = JvParser::new(false, JQ_MAX_PARSING_DEPTH);
         parser.set_buf(b"\xEF\xBB", true);
         assert_eq!(parser.next(), Next::None);
         parser.set_buf(b"1\n", false);
@@ -972,7 +1489,7 @@ mod tests {
         assert!(parser.malformed_bom());
         // `--seq`: the malformed mark resets the parser on every call and reading goes on; the RS
         // after the reset ends an empty record.
-        let mut parser = JvParser::new(true, JQ_MAX_PARSING_DEPTH);
+        let mut parser: JvParser<'_> = JvParser::new(true, JQ_MAX_PARSING_DEPTH);
         parser.set_buf(b"\xEF\xBB\x1e1 ", false);
         assert_eq!(parser.next(), Next::None);
         assert_eq!(parser.remaining(), 2);
@@ -984,7 +1501,7 @@ mod tests {
     #[test]
     fn seq_reads_records_by_jv_parse_c_7987() {
         let read = |text: &[u8]| {
-            let mut parser = JvParser::new(true, JQ_MAX_PARSING_DEPTH);
+            let mut parser: JvParser<'_> = JvParser::new(true, JQ_MAX_PARSING_DEPTH);
             parser.set_buf(text, false);
             let mut out = Vec::new();
             loop {
@@ -1028,6 +1545,154 @@ mod tests {
         assert_eq!(
             read(b"ab"),
             ["Unfinished abandoned text at EOF at line 1, column 2"]
+        );
+    }
+
+    /// An [`Events`] parser's answers over `pieces` (each a buffer, the last one final), each
+    /// event as `path=leaf` (`path` alone for a close) and each fault as its message `@path`.
+    fn events(pieces: &[&[u8]]) -> Vec<String> {
+        let stream: Vec<u8> = pieces.concat();
+        let mut parser: JvParser<'_, Events> = JvParser::new(false, JQ_MAX_PARSING_DEPTH);
+        let mut out = Vec::new();
+        for (i, piece) in pieces.iter().enumerate() {
+            parser.set_buf(piece, i + 1 < pieces.len());
+            loop {
+                let next = parser.next();
+                let path: Vec<String> = parser
+                    .event_path()
+                    .map(|step| match step {
+                        Step::Index(index) => format!("{index}"),
+                        Step::Key(key) => format!("{:?}", String::from_utf8_lossy(key)),
+                        Step::Null => String::from("null"),
+                    })
+                    .collect();
+                let path = format!("[{}]", path.join(","));
+                match next {
+                    Next::Value(Event { leaf: None }) => out.push(path),
+                    Next::Value(Event { leaf: Some(leaf) }) => {
+                        let text = match leaf {
+                            Leaf::String(span) | Leaf::Scalar(span) => {
+                                String::from_utf8_lossy(&stream[span.start..span.end]).into_owned()
+                            }
+                            Leaf::EmptyArray => String::from("[]"),
+                            Leaf::EmptyObject => String::from("{}"),
+                        };
+                        out.push(format!("{path}={text}"));
+                    }
+                    Next::Fault(fault) if fault.place == FaultPlace::Bom => {
+                        out.push(fault.message());
+                        return out;
+                    }
+                    Next::Fault(fault) => out.push(format!("{}@{path}", fault.message())),
+                    Next::None => break,
+                }
+            }
+        }
+        out
+    }
+
+    /// #7987 step 9: `stream_token` hands back jq's `tostream` events, a leaf with its path and
+    /// each container's close after its last element, with the leaf as its text in the stream.
+    #[test]
+    fn the_streaming_parser_hands_back_tostream_events_7987() {
+        assert_eq!(
+            events(&[b"[1,[2,3]] {\"a\":1}\n\"s\" [] {\"b\":{}}"]),
+            [
+                "[0]=1",
+                "[1,0]=2",
+                "[1,1]=3",
+                "[1,1]",
+                "[1]",
+                "[\"a\"]=1",
+                "[\"a\"]",
+                "[]=\"s\"",
+                "[]=[]",
+                "[\"b\"]={}",
+                "[\"b\"]",
+            ]
+        );
+        // Keys keep their bytes as written; the caller decodes them.
+        assert_eq!(
+            events(&[b"{\"a\\\"b\":[true],\"c\":null}"]),
+            [
+                "[\"a\\\\\\\"b\",0]=true",
+                "[\"a\\\\\\\"b\",0]",
+                "[\"c\"]=null",
+                "[\"c\"]"
+            ]
+        );
+        // The same events whatever the buffers, a token or a key cut across them included.
+        let text = b"{\"key\":[10,\"xy\",{\"k\":-2.5}],\"z\":[]} 7 \"s\"";
+        let whole = events(&[text]);
+        for size in 1..=text.len() {
+            let pieces: Vec<&[u8]> = text.chunks(size).collect();
+            assert_eq!(events(&pieces), whole, "{size}");
+        }
+    }
+
+    /// The close of a container whose last element is a scalar comes a call later (`p->output`
+    /// keeps `[path]`): the parser holds it, so it is not at a sync point until it is handed back.
+    #[test]
+    fn a_closing_event_is_pending_until_the_next_call_7987() {
+        let mut parser: JvParser<'_, Events> = JvParser::new(false, JQ_MAX_PARSING_DEPTH);
+        parser.set_buf(b"[1]", true);
+        assert!(matches!(
+            parser.next(),
+            Next::Value(Event { leaf: Some(_) })
+        ));
+        assert_eq!(parser.remaining(), 0);
+        assert_eq!(parser.sync(), None, "the close is pending");
+        parser.set_buf(b"\n", false);
+        assert_eq!(parser.next(), Next::Value(Event { leaf: None }));
+        assert!(parser.event_path().eq([Step::Index(0)]));
+        assert_eq!(parser.next(), Next::None);
+        assert!(parser.sync().is_some());
+        // An empty container and a container closed after a container leave nothing pending.
+        for text in [&b"[]"[..], b"[[1]]", b"{\"a\":{}}"] {
+            let mut parser: JvParser<'_, Events> = JvParser::new(false, JQ_MAX_PARSING_DEPTH);
+            parser.set_buf(text, true);
+            while !matches!(parser.next(), Next::None) {}
+            assert!(parser.sync().is_some(), "{text:?}");
+        }
+    }
+
+    /// A fault keeps the path it was raised at (what `--stream-errors` reports), with `null` for
+    /// a key not read yet, and the rest of the buffer is thrown away; `stream_token` has no depth
+    /// limit and its own words for the faults `parse_token` words otherwise.
+    #[test]
+    fn a_streaming_fault_names_its_path_7987() {
+        assert_eq!(
+            events(&[
+                b"[1,{\"a\":2,\"b\":}\n",
+                b"[3,[4 5]]\n",
+                b"{\"x\",}\n",
+                b"]"
+            ]),
+            [
+                "[0]=1",
+                "[1,\"a\"]=2",
+                // Captured from jq 1.7.1 (`--stream-errors`): the newline of a line whose rest
+                // is thrown away is never counted, so the line stays 1.
+                "Missing value in key:value pair at line 1, column 15@[1,\"b\"]",
+                "[0]=3",
+                "Expected separator between values at line 1, column 23@[1,0]",
+                "Objects must consist of key:value pairs at line 1, column 28@[null]",
+                "Unmatched ']' at the top-level at line 1, column 29@[]",
+            ]
+        );
+        let deep = [&b"["[..]].repeat(300).concat();
+        let closes = [&b"]"[..]].repeat(300).concat();
+        let got = events(&[&deep, &closes]);
+        assert_eq!(got.len(), 300, "an empty array leaf and a close per level");
+        assert!(got[0].ends_with("=[]"));
+        assert_eq!(
+            events(&[b"\xef1"]),
+            ["Malformed BOM"],
+            "the mark breaks off as in the plain parser"
+        );
+        assert_eq!(
+            events(&[b"[1}"]),
+            ["Unmatched '}' in the middle of an array at line 1, column 3@[0]"]
         );
     }
 }

@@ -2154,7 +2154,7 @@ fn fast_number(token: &[u8]) -> OwnedValue {
 /// The value a token spells, built by the checked document parser so that it reads exactly as the
 /// same text would in a document: a number keeps its literal, a string its escapes decoded, and an
 /// invalid byte becomes U+FFFD the way jq's `jv_string_sized` makes it.
-fn materialize(token: &[u8]) -> OwnedValue {
+pub(crate) fn materialize(token: &[u8]) -> OwnedValue {
     let substituted;
     let bytes = if succinctly::text::utf8::validate_utf8(token).is_ok() {
         token
