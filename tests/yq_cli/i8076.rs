@@ -102,6 +102,29 @@ const ROWS: &[(&str, &str)] = &[
         "[.x[] | with_dtf(\"2006\"; (\"2001\", \"2002\") | format_datetime(\"Jan 2006\"))]",
         "[\"Jan 2001\",\"Jan 2001\",\"Jan 2001\",\"Jan 2002\",\"Jan 2002\",\"Jan 2002\"]\n",
     ),
+    // The layout holds inside the scope and not after it: under `2006`, `"2001"` is a timestamp
+    // and `+ "1h"` adds an hour; outside, it is a string and `+` appends.
+    (
+        "[.x[] | with_dtf(\"2006\"; (\"2001\", \"2002\") | . + \"1h\")]",
+        "[\"2001\",\"2001\",\"2001\",\"2002\",\"2002\",\"2002\"]\n",
+    ),
+    (
+        "[.x[] | with_dtf(\"2006\"; \"2001\", \"2002\") | . + \"1h\"]",
+        "[\"20011h\",\"20011h\",\"20011h\",\"20021h\",\"20021h\",\"20021h\"]\n",
+    ),
+    // A later stage that reads no position leaves the scope taken.
+    (
+        "[.x[] | with_dtf(\"2006\"; ., 0) | (., 7)]",
+        "[1,2,3,0,0,0,7,7,7,7,7,7]\n",
+    ),
+    (
+        "[.x[] | (with_dtf(\"2006\"; ., 0), 5)]",
+        "[1,2,3,0,0,0,5,5,5]\n",
+    ),
+    (
+        "[.x[] | with_dtf(\"2006\"; ., 0) | document_index]",
+        "[0,0,0,0,0,0]\n",
+    ),
     // Every layout that reads no node: a literal, a `$name`, `strenv(NAME)`.
     (
         "\"2006\" as $f | [.x[] | with_dtf($f; ., 0)]",
@@ -140,6 +163,36 @@ fn a_with_dtf_body_runs_over_the_whole_list_8076() -> Result<()> {
             "{filter}"
         );
     }
+    Ok(())
+}
+
+/// The body reads its nodes where they stand: `key` inside it is the member's key.
+#[test]
+fn the_body_reads_the_nodes_positions_8076() -> Result<()> {
+    let got = run(
+        &["-o", "json", "-I0"],
+        "[.a.x | with_dtf(\"2006\"; key, 0)]",
+        "a: {x: 5}\n",
+    )?;
+    assert_eq!(
+        (got.0.as_str(), got.1.as_str(), got.2),
+        ("[\"x\",0]\n", "", 0)
+    );
+    Ok(())
+}
+
+/// An error in a branch ends the call and prints nothing of what came before, as in yq.
+#[test]
+fn an_error_in_the_body_discards_the_list_8076() -> Result<()> {
+    let got = run(
+        &["-o", "json", "-I0"],
+        ".x[0] | with_dtf(\"2006\"; ., error(\"e\"))",
+        XS,
+    )?;
+    assert_eq!(
+        (got.0.as_str(), got.1.as_str(), got.2),
+        ("", "Error: e\n", 1)
+    );
     Ok(())
 }
 
@@ -204,14 +257,24 @@ fn eval_all_and_documents_8076() -> Result<()> {
     Ok(())
 }
 
-/// Recorded in `docs/compliance/yq/limitations.md`: a `map` body and a write's right side still
-/// read the call per member, as they read a bare union there (#8023, #8100), and so does a call
-/// whose body runs on the owned-value route (the document root's, here), and a call followed by
-/// a stage that reads where a node stands. yq's answer is `[1,2,3,0,0,0]` for the first three,
-/// `[["x",0],["x",1],["x",2],[],[],[]]` and `0 1 2` for the last two.
+/// Recorded in `docs/compliance/yq/limitations.md`, each row with what it prints here:
+/// - a call followed by a stage that reads where a node stands, after the call or after the walk
+///   stage that holds it, keeps the per-node call (yq: `[["x",0],["x",0],[],[]]`,
+///   `[["x",0],["x",0],[]]`, `[["x",0],["x",1],["x",2],[],[],[]]` and `0 1 2`);
+/// - a `map` body and a write's right side read the call per member, as they read a bare union
+///   (#8100, #8023), and so does a call on the owned-value route, here the document root's (yq:
+///   `[1,2,3,0,0,0]` for all three).
 #[test]
 fn recorded_differences_hold_8076() -> Result<()> {
     for (filter, here) in [
+        (
+            "[.x[0] | with_dtf(\"2006\"; ., . + 1) | (., 7) | path]",
+            "[[\"x\",0],[],[\"x\",0],[]]\n",
+        ),
+        (
+            "[.x[0] | (with_dtf(\"2006\"; ., . + 1), 5) | path]",
+            "[[],[],[]]\n",
+        ),
         (
             "[.x[] | with_dtf(\"2006\"; ., 0) | path]",
             "[[\"x\",0],[\"x\",0],[\"x\",1],[\"x\",1],[\"x\",2],[\"x\",2]]\n",
