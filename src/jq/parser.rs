@@ -5259,11 +5259,21 @@ impl<'a> Parser<'a> {
         // Parse the bracket contents as a full expression. `:` can never be
         // consumed by an expression here — object construction needs `{`, and a
         // namespaced call needs `::` — so it reliably marks a slice.
+        let key_start = self.pos;
         let key = self.parse_expr()?;
         self.skip_ws();
 
         match self.peek() {
             Some(']') => {
+                // #8107: yq names a mapping's member by the key's text, and `~` spells the key `~`,
+                // not the `null` the literal resolves to, so `.m[~]` is the bracket `.m["~"]`.
+                let key = if self.mode == ParserMode::Yq
+                    && Self::is_tilde_key(&key, &self.input[key_start..self.pos])
+                {
+                    Expr::Literal(Literal::String("~".into()))
+                } else {
+                    key
+                };
                 self.next();
                 // #7999: yq indexes a mapping by a number key's text, so `.m[0x1]` and `.m[01]`
                 // name the keys `0x1` and `01`. Folded to `Expr::Index`, the key would be `1`;
@@ -5716,6 +5726,21 @@ impl<'a> Parser<'a> {
     /// and the value name the same key. Only the yq parser keeps such a spelling.
     fn is_spelled_int_key(key: &Expr) -> bool {
         Expr::spelled_int_key(key).is_some()
+    }
+
+    /// Whether a bracket key is yq's null literal written `~` (#8107), seen through parens:
+    /// `source` is the key's text, which tells `~` from `null` once both parse to
+    /// [`Literal::Null`].
+    fn is_tilde_key(key: &Expr, source: &str) -> bool {
+        let mut key = key;
+        while let Expr::Paren(inner) = key {
+            key = inner;
+        }
+        matches!(key, Expr::Literal(Literal::Null))
+            && source
+                .chars()
+                .filter(|c| !c.is_whitespace() && !matches!(c, '(' | ')'))
+                .eq(['~'])
     }
 
     /// Fold a slice bound to the `i64` every navigation step uses, seeing
