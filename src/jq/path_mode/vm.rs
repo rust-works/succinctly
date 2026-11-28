@@ -153,8 +153,10 @@ fn memory_probe() -> Option<MemoryProbe> {
 
 /// Check points between two reads of the clock (#8064). A value a check point sees built counts
 /// as one more for every 4 KiB its size is estimated at ([`estimate`]), so a run that builds much
-/// at each reaches the clock sooner.
-const CLOCK_EVERY: u32 = 16;
+/// at each reaches the clock sooner, and what small values build between two reads is at most
+/// about 1 MiB. 256 check points run in microseconds, far inside [`SAMPLE_PERIOD`]; a read every
+/// 16 cost a tail loop 1.8% more instructions.
+const CLOCK_EVERY: u32 = 256;
 
 /// The longest a run goes between two samples of the process's memory, read off the clock at
 /// every [`CLOCK_EVERY`] check points: a millisecond, so a run's growth between two samples is
@@ -880,14 +882,25 @@ impl<'c, 'e> Vm<'c, 'e> {
         Ok(())
     }
 
-    /// [`Vm::check_memory`] for `v`, a value just built: it counts as one check point more for
-    /// every 4 KiB it is estimated to hold, and its estimate adds to the bytes built since the
-    /// last sample.
+    /// The check point at the end of a leaf: [`Vm::check_built`] for what it built, or a plain
+    /// check point when that holds no heap.
+    #[inline(always)]
+    fn check_leaf(&mut self, v: &OwnedValue) -> Result<(), Raise> {
+        if estimate(v) == 0 {
+            return self.check_memory();
+        }
+        self.check_built(v)
+    }
+
+    /// A check point for `v`, a value just built, when it holds heap of its own: it counts as one
+    /// check point and one more for every 4 KiB it is estimated to hold, and its estimate adds to
+    /// the bytes built since the last sample. A value that holds none (a number, `null`) is no
+    /// check point, so arithmetic in a loop costs nothing more.
     #[inline(always)]
     fn check_built(&mut self, v: &OwnedValue) -> Result<(), Raise> {
         let bytes = estimate(v);
         if bytes == 0 {
-            return self.check_memory();
+            return Ok(());
         }
         self.sampler.built = self.sampler.built.saturating_add(bytes);
         let weight = u32::try_from(bytes >> 12)
@@ -1700,7 +1713,7 @@ impl<'c, 'e> Vm<'c, 'e> {
             };
         };
         // What the leaf built is held from here on.
-        self.check_built(&v)?;
+        self.check_leaf(&v)?;
         if !rest.is_empty() || end.is_err() {
             self.fork(Kind::Values {
                 vals: rest.into_iter(),
