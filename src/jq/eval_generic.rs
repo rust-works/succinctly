@@ -27658,8 +27658,12 @@ fn each_range_generic<S: EvalSemantics, V: DocumentValue>(
 /// `file_index`, ...) or a cursor metadata read (`line`, `column`, `anchor`,
 /// ...). Only such a message takes [`error_at_position`]; every other one
 /// keeps the bridge it always took.
+///
+/// A literal message, the common case, is answered without a walk; any other is walked once per
+/// raise, which is a walk of the message alone.
 fn error_message_reads_position(message: &Expr) -> bool {
-    needs_path_context(message) || crate::jq::walk::uses_cursor_metadata_builtins(message)
+    !matches!(message, Expr::Literal(_))
+        && (needs_path_context(message) || crate::jq::walk::uses_cursor_metadata_builtins(message))
 }
 
 /// `error(msg)` as `(msg as $m | error($m)), error(empty)` (#8080), for a
@@ -39943,6 +39947,17 @@ fn path_context_single_native(expr: &Expr) -> bool {
         // [`map_family_positioned`]).
         Expr::Builtin(Builtin::Map(_) | Builtin::MapValues(_) | Builtin::WithEntries(_)) => {
             map_family_positioned(expr).is_some()
+        }
+        // #8080: `eval_single`'s and `eval_each_generic`'s `Expr::Error` arms
+        // evaluate a message that reads the position with the cursor, so the
+        // call is native when its message is. Without this arm the `_` below
+        // called every such call non-native once `needs_path_context` counted
+        // the message's reads, and a `//` whose right side is `error(key)`
+        // left the cursor route (`alternative_stays_cursor_native`) even when
+        // the error never fires: `(.x // error(key)) | .a` re-rendered
+        // `{b: 1} # c` as `b: 1`.
+        Expr::Error(Some(message)) => {
+            !needs_path_context(message) || path_context_single_native(message)
         }
         // spine 2416 (identity pass): anything that reads no path context at
         // all is native enough -- the cursor it may drop on the way through
