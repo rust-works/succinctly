@@ -355,6 +355,12 @@ const RECORDED_ROWS: &[(&[&str], &str, &str)] = &[
         "[{\"t\":\"hi\"}]\n",
     ),
     (&[], ".x | map(select(. > 1) | \"x\")", "- x\n- x\n"),
+    // A key the rewrite declines keeps the `map` on its own route, and so its flow style, as in yq.
+    (
+        &[],
+        ".x | map(select(. > 1) | {(env(S)): 1})",
+        "[{x: 1}, {x: 1}]\n",
+    ),
     (
         &[],
         ".x | map(select(. > 1) | (strenv(X) + \"a\"))",
