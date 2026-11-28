@@ -317,6 +317,69 @@ fn test_spelled_key_on_absent_owned_and_optional_targets_8070() -> Result<()> {
     ])
 }
 
+/// A key that repeats (`1: int` / `"1": str` are one key `1` to a read) keeps its earlier entries
+/// through a rename: yq renames the entry the read reaches, the last, and keeps the others. JSON
+/// pins the entries; the YAML quoting and comments of an earlier entry are the recorded #1344 gap.
+#[test]
+fn test_key_rename_keeps_the_earlier_entries_of_a_repeated_key_8070() -> Result<()> {
+    check(&[
+        (
+            "(.m[1] | key) = \"q\"",
+            "m:\n  1: int\n  \"1\": str\n",
+            JSON,
+            "{\"m\":{\"1\":\"int\",\"q\":\"str\"}}\n",
+        ),
+        (
+            "(.m[\"1\"] | key) = \"q\"",
+            "m:\n  1: int\n  \"1\": str\n",
+            JSON,
+            "{\"m\":{\"1\":\"int\",\"q\":\"str\"}}\n",
+        ),
+        (
+            "(.m[1] | key) |= \"q\"",
+            "m:\n  1: int\n  \"1\": str\n",
+            JSON,
+            "{\"m\":{\"1\":\"int\",\"q\":\"str\"}}\n",
+        ),
+        (
+            "(.m[1.0] | key) = \"q\"",
+            "m:\n  1: int\n  \"1\": str\n",
+            JSON,
+            "{\"m\":{\"1\":\"int\",\"1\":\"str\",\"q\":null}}\n",
+        ),
+        (
+            "(.m[0x1] | key) = \"q\"",
+            "m:\n  0x1: int\n  \"0x1\": str\n",
+            JSON,
+            "{\"m\":{\"0x1\":\"int\",\"q\":\"str\"}}\n",
+        ),
+        (
+            "(.m[1.0] | key) = \"q\"",
+            "m:\n  1.0: f\n  \"1.0\": str\n",
+            JSON,
+            "{\"m\":{\"1.0\":\"f\",\"q\":\"str\"}}\n",
+        ),
+        (
+            "(.m[-0] | key) = \"q\"",
+            "m:\n  -0: z\n  \"-0\": str\n",
+            JSON,
+            "{\"m\":{\"-0\":\"z\",\"q\":\"str\"}}\n",
+        ),
+        (
+            "(.m[\"a\"] | key) = \"q\"",
+            "m:\n  a: 1\n  a: 2\n  b: 3\n",
+            JSON,
+            "{\"m\":{\"a\":1,\"q\":2,\"b\":3}}\n",
+        ),
+        (
+            "(.m[1] | key) = \"q\"",
+            "m: {1: int, \"1\": str, z: 9}\n",
+            JSON,
+            "{\"m\":{\"1\":\"int\",\"q\":\"str\",\"z\":9}}\n",
+        ),
+    ])
+}
+
 /// The rename over several documents with `eval-all`, each document renaming its own member and
 /// creating the one it lacks. (`eval-all` loses a quoted key's quoting in any rename, `.m["1"]`
 /// too, so the documents here quote nothing.)
