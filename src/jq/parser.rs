@@ -3211,7 +3211,8 @@ fn yq_var_stage_once(stages: Vec<Expr>, env_args_pseudo: bool) -> Expr {
 /// own with no path, as `map`'s is (`del(.a | map(., 0))` deletes nothing in yq, where the bare
 /// collection is `.a`'s own position), and it answers a scalar (itself, `f` never runs), `null` (`[]`)
 /// and an empty mapping (itself, #5918) exactly as the arm did, whatever `f` is. `f` appears once,
-/// so a nest of such maps stays linear.
+/// so a nest of such maps stays linear. The CLI reads the shape back ([`is_yq_map_over_the_list`])
+/// to print the result in the style of the node it maps, as a plain `map`'s is (#8100).
 fn yq_map_union_body_over_the_list(
     call: Expr,
     var_stage_once: bool,
@@ -3227,19 +3228,7 @@ fn yq_map_union_body_over_the_list(
     if !owned_by_the_list {
         return call;
     }
-    // Whether the node has members to walk: a sequence or a mapping with entries. A scalar, `null`,
-    // an empty sequence and an empty mapping (or one whose only entry is a `<<` of an empty anchor)
-    // have none, and `map(.)` below answers each as the arm always did. This reads no node property
-    // (`kind`, `tag`), which would make a write target that holds the call resolve through the
-    // node's own position.
-    let container = Expr::Compare {
-        op: CompareOp::Gt,
-        left: Box::new(Expr::pipe(vec![
-            Expr::array(Expr::Iterate),
-            Expr::Builtin(Builtin::Length),
-        ])),
-        right: Box::new(Expr::Literal(Literal::Int(0))),
-    };
+    let container = yq_map_has_members();
     // A body that is a pipe is spliced flat: the stages of `[.[] | (a | b)]` and `[.[] | a | b]` are
     // one evaluation in yq, and the walk and the empty-list rule (#6943) read the flat stages.
     let mut stages = vec![Expr::Iterate];
@@ -3260,6 +3249,47 @@ fn yq_map_union_body_over_the_list(
         },
         Expr::Builtin(Builtin::Map(Box::new(Expr::Identity))),
     ])
+}
+
+/// The condition of [`yq_map_union_body_over_the_list`]'s rewrite: whether the node has members to
+/// walk, a sequence or a mapping with entries. A scalar, `null`, an empty sequence and an empty
+/// mapping (or one whose only entry is a `<<` of an empty anchor) have none, and the trailing
+/// `map(.)` answers each as the arm always did. This reads no node property (`kind`, `tag`), which
+/// would make a write target that holds the call resolve through the node's own position.
+fn yq_map_has_members() -> Expr {
+    Expr::Compare {
+        op: CompareOp::Gt,
+        left: Box::new(Expr::pipe(vec![
+            Expr::array(Expr::Iterate),
+            Expr::Builtin(Builtin::Length),
+        ])),
+        right: Box::new(Expr::Literal(Literal::Int(0))),
+    }
+}
+
+/// Whether `head | last`, two adjacent stages of a pipe, are a yq-mode `map(f)` answered over the
+/// list of members (#8100).
+///
+/// That `map` is parsed as `(if has-members then [.[] | f] else . end) | map(.)` when its body is
+/// a union or a stage built once. The CLI gives its result the style of the node it maps, as it
+/// gives a plain `map`'s, which yq's `map` copies from its input. `if` is not part of yq's syntax,
+/// so outside `--jq-extensions` only that rewrite builds this shape.
+pub fn is_yq_map_over_the_list(head: &Expr, last: &Expr) -> bool {
+    let Expr::Builtin(Builtin::Map(map_body)) = last else {
+        return false;
+    };
+    let Expr::If {
+        cond,
+        then_branch,
+        else_branch,
+    } = head
+    else {
+        return false;
+    };
+    matches!(**map_body, Expr::Identity)
+        && matches!(**else_branch, Expr::Identity)
+        && matches!(**then_branch, Expr::Array(_))
+        && **cond == yq_map_has_members()
 }
 
 /// The variable that holds the stage's input while a rebound write's right side is evaluated
@@ -15033,6 +15063,72 @@ mod tests {
         }
     }
     use super::*;
+
+    /// #8100: [`is_yq_map_over_the_list`] reads back exactly the shape the list-walk rewrite of a
+    /// `map` builds, and no plain `map`.
+    #[test]
+    fn a_map_over_the_list_is_read_back_8100() {
+        let read_back = |src: &str| {
+            let expr = parse_with_mode(src, ParserMode::Yq).expect(src);
+            let Expr::Pipe(stages) = expr else {
+                return false;
+            };
+            stages
+                .windows(2)
+                .any(|pair| is_yq_map_over_the_list(&pair[0], &pair[1]))
+        };
+        for src in [
+            "map(1, 2)",
+            "map(env(X))",
+            "map({})",
+            "map(select(. > 1) | \"x\")",
+            "map(select(. > 1) | (strenv(X) + \"a\"))",
+        ] {
+            assert!(read_back(src), "{src}");
+        }
+        for src in [
+            "map(.)",
+            "map(. + 1)",
+            "map(select(. > 1))",
+            "[.[] | (1, 2)] | map(.)",
+        ] {
+            assert!(!read_back(src), "{src}");
+        }
+        // The `if` alone, or one whose condition or branches differ, is not it.
+        let rewritten = parse_with_mode("map(1, 2)", ParserMode::Yq).unwrap();
+        let Expr::Pipe(stages) = rewritten else {
+            panic!("a pipe");
+        };
+        let (head, last) = (&stages[0], &stages[1]);
+        assert!(!is_yq_map_over_the_list(head, head));
+        assert!(!is_yq_map_over_the_list(last, last));
+        let Expr::If {
+            cond, then_branch, ..
+        } = head.clone()
+        else {
+            panic!("an if");
+        };
+        let other_else = Expr::If {
+            cond: cond.clone(),
+            then_branch: then_branch.clone(),
+            else_branch: Box::new(Expr::Literal(Literal::Null)),
+        };
+        assert!(!is_yq_map_over_the_list(&other_else, last));
+        let other_then = Expr::If {
+            cond: cond.clone(),
+            then_branch: Box::new(Expr::Identity),
+            else_branch: Box::new(Expr::Identity),
+        };
+        assert!(!is_yq_map_over_the_list(&other_then, last));
+        let other_cond = Expr::If {
+            cond: Box::new(Expr::Literal(Literal::Bool(true))),
+            then_branch,
+            else_branch: Box::new(Expr::Identity),
+        };
+        assert!(!is_yq_map_over_the_list(&other_cond, last));
+        let other_map = Expr::Builtin(Builtin::Map(Box::new(Expr::Literal(Literal::Null))));
+        assert!(!is_yq_map_over_the_list(head, &other_map));
+    }
 
     /// #8028: the cut a `with_dtf` body takes at its once-stage. The predicate every pipe asks
     /// (`yq_once_wrapper_splits`) and the cut itself (`yq_once_wrapper_split`) must agree, or the

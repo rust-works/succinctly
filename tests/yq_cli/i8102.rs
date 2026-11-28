@@ -109,20 +109,33 @@ fn jq_interpolation_after_an_empty_stage_is_unchanged_8102() -> Result<()> {
     Ok(())
 }
 
-/// The recorded divergence (`docs/compliance/yq/limitations.md`, "A pipe's empty context list"):
-/// a `map` whose body ends in an interpolation is answered through the list walk, which prints a
-/// flow sequence in block style (#8100). yq v4.53.3 prints `[a2, a3]`.
+/// A `map` whose body ends in an interpolation is answered through the list walk, which keeps the
+/// flow style of the sequence it maps (#8100), as yq does (v4.53.3, over `x: [1, 2, 3]`).
 #[test]
-fn an_interpolation_after_an_empty_stage_divergences_8102() -> Result<()> {
-    let (stdout, stderr, code) = run_yq_stdin_with_stderr(
-        ".x | map(select(. > 1) | \"a\\(.)\")",
-        "x: [1, 2, 3]\n",
-        &[],
-    )?;
-    assert_eq!(
-        (stdout.as_str(), stderr.as_str(), code),
-        ("- a2\n- a3\n", "", 0)
-    );
+fn a_map_over_an_interpolation_keeps_the_flow_style_8102() -> Result<()> {
+    for (filter, expected) in [
+        (".x | map(select(. > 1) | \"a\\(.)\")", "[a2, a3]\n"),
+        (".x | map(select(. > 1) | \"\\(.)\")", "[\"2\", \"3\"]\n"),
+        (".x | map(select(. > 1) | \"a\\(1)\")", "[a1, a1]\n"),
+        (".x | map(select(. > 1) | \"k=\\(key)\")", "[k=1, k=2]\n"),
+        (
+            ".x | map(select(. > 1) | {\"k\": \"a\\(.)\"})",
+            "[{k: a2}, {k: a3}]\n",
+        ),
+        (
+            ".x | map(select(. > 1) | {(\"a\\(.)\"): \"b\\(.)\"})",
+            "[{a2: b2}, {a3: b3}]\n",
+        ),
+        (".x | map(select(. > 1) | (\"a\\(.)\" // 1))", "[a2, a3]\n"),
+        (".x | map(select(false) | \"a\\(.)\")", "[a]\n"),
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, "x: [1, 2, 3]\n", &[])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (expected, "", 0),
+            "{filter}"
+        );
+    }
     Ok(())
 }
 

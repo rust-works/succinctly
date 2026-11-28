@@ -334,8 +334,9 @@ fn several_documents_answer_once_each_8075() -> Result<()> {
 
 /// Recorded in limitations.md: a key from `env(NAME)` is not answered after an empty stage (yq keys a
 /// container by `""`, a null by `~`), where `strenv(NAME)` is; a stage before the re-emitting one
-/// that raises over the empty context is skipped (yq raises), as it is before a literal;
-/// and a `map` body answered through the list walk is printed in block style (#8100).
+/// that raises over the empty context is skipped (yq raises), as it is before a literal.
+/// The `map` rows are yq's own answers: a `map` answered through the list walk keeps the flow style
+/// of the sequence it maps since #8100, as one that is not does.
 const RECORDED_ROWS: &[(&[&str], &str, &str)] = &[
     (JSON, "[.x[] | select(false) | {(env(M)): 1}]", "[]\n"),
     (JSON, "[.x[] | select(false) | {(env(S)): 1}]", "[]\n"),
@@ -351,7 +352,7 @@ const RECORDED_ROWS: &[(&[&str], &str, &str)] = &[
         "[.x[] | select(false) | {\"t\": (with_dtf(.fmt; \"x\") | 1)}]",
         "[{\"t\":1}]\n",
     ),
-    (&[], ".x | map(select(. > 1) | \"x\")", "- x\n- x\n"),
+    (&[], ".x | map(select(. > 1) | \"x\")", "[x, x]\n"),
     // A key the rewrite declines keeps the `map` on its own route, and so its flow style, as in yq.
     (
         &[],
@@ -361,7 +362,7 @@ const RECORDED_ROWS: &[(&[&str], &str, &str)] = &[
     (
         &[],
         ".x | map(select(. > 1) | (strenv(X) + \"a\"))",
-        "- hia\n- hia\n",
+        "[hia, hia]\n",
     ),
 ];
 

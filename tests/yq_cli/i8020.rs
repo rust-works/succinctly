@@ -806,19 +806,20 @@ fn a_selection_beyond_values_is_resolved_on_the_cursor_8020() -> Result<()> {
     Ok(())
 }
 
-/// A `def` (`--jq-extensions`; yq has none) whose body reads metadata: the owned value cannot run
-/// it, so the reader stays parentless and nothing is deleted, never more than the inline
-/// `select(style == "")` deletes (`a: "x"` stays either way).
+/// A `def` (`--jq-extensions`; yq has none) whose body reads metadata: since #8054 a top-level
+/// `def` no longer keeps the write from the cursor resolution, so it deletes what the inline
+/// `del(.[] | select(style == "") | line)` deletes in yq v4.53.3 (`a: "x"` stays); it used to delete
+/// nothing.
 #[test]
-fn a_def_that_reads_metadata_deletes_nothing_through_a_reader_8020() -> Result<()> {
+fn a_def_that_reads_metadata_deletes_what_yq_deletes_through_a_reader_8020() -> Result<()> {
     let filter = "def f: style == \"\"; del(.[] | select(f) | line)";
-    assert_row(&["--jq-extensions", filter], STYLED, STYLED)?;
+    assert_row(&["--jq-extensions", filter], STYLED, "a: \"x\"\n")?;
     let file = tempfile::NamedTempFile::new()?;
     std::fs::write(file.path(), STYLED)?;
     let path = file.path().to_str().expect("utf-8 temp path");
     let got = run(&["--jq-extensions", "-i", filter, path], "")?;
     assert_eq!((got.0.as_str(), got.1.as_str(), got.2), ("", "", 0));
-    assert_eq!(std::fs::read_to_string(file.path())?, STYLED);
+    assert_eq!(std::fs::read_to_string(file.path())?, "a: \"x\"\n");
     Ok(())
 }
 

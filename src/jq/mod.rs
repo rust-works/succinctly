@@ -181,6 +181,9 @@ pub use eval::{
     yq_condition_reads_differently_on_owned, yq_condition_shape_needs, yq_owned_document,
     OwnedDocumentShape,
 };
+// #8054: whether a yq write target selects by node metadata.
+#[doc(hidden)]
+pub use eval::yq_target_selects_by_node_metadata;
 #[doc(hidden)]
 pub use glob::yq_match_key;
 // #6560: the CLI's switch for reading `$ENV` once; `std` only, like the `thread_local!` behind it.
@@ -233,8 +236,8 @@ pub use parse_message::{
     JQ_MAX_PARSING_DEPTH,
 };
 pub use parser::{
-    collect_break_sites, collect_call_sites, collect_def_sites, collect_var_sites, parse,
-    parse_program, parse_program_with_extra_shadowable_defs,
+    collect_break_sites, collect_call_sites, collect_def_sites, collect_var_sites,
+    is_yq_map_over_the_list, parse, parse_program, parse_program_with_extra_shadowable_defs,
     parse_program_with_extra_shadowable_defs_all, parse_program_with_mode,
     parse_program_with_mode_and_extensions, parse_with_mode, parse_with_mode_and_extensions,
     set_yq_string_interpolation, BreakSite, CallSite, DefSite, ParseError, ParserMode, VarSite,
