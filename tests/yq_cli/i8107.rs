@@ -63,6 +63,19 @@ fn test_tilde_bracket_leaves_a_null_key_alone_8107() -> Result<()> {
             "m:\n  \"null\": c # c3\n  x: 1\n  q: null\n",
         ),
         ("del(.m[~])", QUOTED_NULL, &[], QUOTED_NULL),
+        // A comment inside the bracket is still the key `~`.
+        (
+            ".m[~ # hi\n] = 5",
+            QUOTED_NULL,
+            &[],
+            "m:\n  \"null\": c # c3\n  x: 1\n  ~: 5\n",
+        ),
+        (
+            ".m[ # hi\n~] = 5",
+            QUOTED_NULL,
+            &[],
+            "m:\n  \"null\": c # c3\n  x: 1\n  ~: 5\n",
+        ),
         (
             ".m[~] = 5",
             QUOTED_NULL,
@@ -100,6 +113,7 @@ fn test_tilde_bracket_names_the_tilde_key_8107() -> Result<()> {
         (".m[~]", TILDE, &[], "v\n"),
         (".m[(~)]", TILDE, &[], "v\n"),
         (".m[ ~ ]", TILDE, &[], "v\n"),
+        (".m[~ # a comment\n]", TILDE, &[], "v\n"),
         (".m[~]", QUOTED_TILDE, &[], "v\n"),
         (".m[~] = 5", TILDE, &[], "m:\n  ~: 5 # c\n  x: 1\n"),
         (
