@@ -196,3 +196,29 @@ fn an_eval_all_assignment_raises_its_lists_error_8096() -> Result<()> {
     }
     Ok(())
 }
+
+/// A document whose left side cannot be taken raises its own left side's error, not the list's
+/// right side's: yq resolves the left side over the whole list first and raises `cannot index array
+/// with 'x'` for both orders. With the left side first it is the same error here (in succinctly's
+/// wording); the other way round it raises `2`, as before #8096 (recorded in
+/// `docs/compliance/yq/limitations.md`).
+#[test]
+fn an_eval_all_assignment_keeps_a_left_side_error_8096() -> Result<()> {
+    for (input, message) in [
+        (
+            "r: [1]\n---\nb: 2\n",
+            "Cannot index array with string \"x\"",
+        ),
+        ("b: 2\n---\nr: [1]\n", "2"),
+    ] {
+        for filter in [".r.x = (.b | error(.))", ".r.x += (.b | error(.))"] {
+            let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, input, &["--eval-all"])?;
+            assert_eq!(
+                (stdout.as_str(), stderr.trim_end(), code),
+                ("", format!("Error: {message}").as_str(), 1),
+                "{filter} {input:?}"
+            );
+        }
+    }
+    Ok(())
+}
