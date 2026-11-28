@@ -4757,7 +4757,7 @@ impl Expr {
         match key {
             Self::Paren(inner) => Self::spelled_int_key(inner),
             Self::Literal(Literal::NumberLiteral(NumberRepr::Int(i), text))
-                if text.as_str() != i.to_string() =>
+                if !crate::jq::eval::is_canonical_int_text(*i, text) =>
             {
                 Some((*i, text.as_str()))
             }

@@ -18537,7 +18537,7 @@ fn owned_scalar_spelled_the_same(value: &OwnedValue) -> bool {
 
 /// Whether `text` is exactly how `n` is written in decimal: no `+`, no leading zero, no `-0`.
 /// Allocation-free, since it runs for every integer literal a fold step reads.
-fn is_canonical_int_text(n: i64, text: &str) -> bool {
+pub(crate) fn is_canonical_int_text(n: i64, text: &str) -> bool {
     let digits = text.strip_prefix('-').unwrap_or(text);
     !digits.is_empty()
         && digits.bytes().all(|b| b.is_ascii_digit())
@@ -44870,30 +44870,66 @@ fn member_name(path: &Expr) -> Option<String> {
     }
 }
 
-/// The concrete path `path` with every integer index that stands on a mapping of `doc` spelled as
-/// the member it names (#8070): in yq mode `.m[1]` reads the member keyed `1` (#4079), and a
-/// rename renames that member's key (`(.m[1] | key) = "q"` over `'1': six` is `'q': six` in yq
-/// v4.53.3), where [`member_name`] and [`rename_members`] take only a `Field` step for a member.
-fn mapping_indexes_as_fields(path: &Expr, doc: &OwnedValue) -> Expr {
-    let mut steps = Vec::new();
-    push_path_components(&mut steps, path);
+/// The components of a `path()` output with every number that stands on a mapping of `doc` replaced
+/// by the key text yq names it by ([`yq_scalar_text`], as [`yq_mapping_index_steps`] does for a
+/// write), before [`static_path_expr`] folds an integral float into an index and loses its text
+/// (#8070). yq renames the member `.m[1]` reads (`(.m[1] | key) = "q"` over `'1': six` is
+/// `'q': six` in yq v4.53.3), and `.m[1.0]` names the key `1.0`, never `1:`; [`member_name`] and
+/// [`rename_members`] take only a `Field` step for a member.
+fn yq_mapping_numbers_as_keys<S: EvalSemantics>(
+    parts: &[OwnedValue],
+    doc: &OwnedValue,
+) -> Option<Vec<OwnedValue>> {
     let mut at = Some(doc);
-    for step in &mut steps {
-        let Some(value) = at else {
-            break;
+    let mut out = vec_with_capacity(parts.len());
+    for part in parts {
+        let part = match (at, part) {
+            (
+                Some(OwnedValue::Object(_)),
+                OwnedValue::Int(_) | OwnedValue::Float(_) | OwnedValue::NumberLiteral(..),
+            ) => OwnedValue::String(yq_scalar_text::<S>(part)?.into_owned().into()),
+            _ => part.clone(),
         };
-        if let (Expr::Index { idx, key: None }, OwnedValue::Object(_)) = (&*step, value) {
-            *step = Expr::Field(idx.to_string());
-        }
-        at = match (unwrap_path_component(step).0, value) {
-            (Expr::Field(name), OwnedValue::Object(map)) => map.get(name.as_str()),
-            (Expr::Index { idx, .. }, OwnedValue::Array(items)) => {
-                array_slot(items.len(), *idx).and_then(|at| items.get(at))
-            }
+        at = match (at, &part) {
+            (Some(OwnedValue::Object(map)), OwnedValue::String(name)) => map.get(name.as_str()),
+            (
+                Some(OwnedValue::Array(items)),
+                OwnedValue::Int(idx) | OwnedValue::NumberLiteral(NumberRepr::Int(idx), _),
+            ) => array_slot(items.len(), *idx).and_then(|at| items.get(at)),
             _ => None,
         };
+        out.push(part);
     }
-    flatten_components(steps)
+    Some(out)
+}
+
+/// [`concrete_update_paths`] for a key rename (#8070): each path's numbers on a mapping are the key
+/// text they name ([`yq_mapping_numbers_as_keys`]).
+fn concrete_rename_paths<S: EvalSemantics>(
+    path_expr: &Expr,
+    doc: &OwnedValue,
+) -> Option<Vec<Expr>> {
+    let paths = eval_owned_multi::<S>(
+        &Expr::Builtin(Builtin::Path(Box::new(path_expr.clone()))),
+        doc,
+    )
+    .ok()?;
+    paths
+        .iter()
+        .map(|path| {
+            let OwnedValue::Array(parts) = path else {
+                return None; // patchcov: coverage tolerate-line reason="unreachable: a path() output is always an array (#3188)"
+            };
+            let parts = if parts.iter().any(|p| matches!(p, OwnedValue::Object(_))) {
+                resolve_slice_components(parts, doc)?
+            } else {
+                parts.to_vec()
+            };
+            static_path_expr(&OwnedValue::array_from(yq_mapping_numbers_as_keys::<S>(
+                &parts, doc,
+            )?))
+        })
+        .collect()
 }
 
 /// The mapping the concrete components `parents` lead to from `root`, or `None` where they lead to
@@ -45018,14 +45054,11 @@ fn eval_key_rename<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         doc: mut pristine, ..
     } = yq_targets;
     // Each target as the concrete path it names in the vivified document (`.a[]` as `.a.x`, `.a.y`).
-    let Some(mut paths) = concrete_update_paths::<S>(&prefix, &pristine) else {
+    let Some(mut paths) = concrete_rename_paths::<S>(&prefix, &pristine) else {
         return QueryResult::Error(EvalError::new(
             "(PATH | key) names members that cannot be resolved to paths (#6089)",
         ));
     };
-    for path in &mut paths {
-        *path = mapping_indexes_as_fields(path, &pristine);
-    }
     paths.sort_by_cached_key(|path| {
         let mut components = Vec::new();
         push_path_components(&mut components, path);
