@@ -204,11 +204,39 @@ impl Default for Sampler {
     }
 }
 
-/// An O(1) estimate of the heap `v` holds of its own, for [`Sampler`]: a string's bytes, or a
-/// container's entries at a slot each. Never a walk: what its entries hold is theirs, counted when
-/// they were built, or shared.
+/// An O(1) estimate of the heap `v` holds, for [`Sampler`]: a string's bytes, a container's
+/// entries at a slot each, and the same of its first and last entries one level down, where a
+/// value built from an earlier one most often keeps what it added (`$a + [[range(n)]]`,
+/// `[$x, .]`, `. + {k: v}`). Never a walk: the entries' own entries are theirs, counted when they
+/// were built, or shared.
 #[inline(always)]
 fn estimate(v: &OwnedValue) -> usize {
+    match v {
+        OwnedValue::Array(items) => {
+            let ends = match (items.first(), items.last()) {
+                (Some(first), Some(last)) if items.len() > 1 => {
+                    shallow(first).saturating_add(shallow(last))
+                }
+                (Some(only), _) => shallow(only),
+                _ => 0,
+            };
+            shallow(v).saturating_add(ends)
+        }
+        OwnedValue::Object(map) => {
+            let last = map
+                .iter_stored()
+                .as_slice()
+                .last()
+                .map_or(0, |(_, value)| shallow(value));
+            shallow(v).saturating_add(last)
+        }
+        _ => shallow(v),
+    }
+}
+
+/// The heap `v` holds at its own level: a string's bytes, or a container's entries at a slot each.
+#[inline(always)]
+fn shallow(v: &OwnedValue) -> usize {
     match v {
         OwnedValue::String(s) => s.len(),
         OwnedValue::Array(items) => items.len() * core::mem::size_of::<OwnedValue>(),
