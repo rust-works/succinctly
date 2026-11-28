@@ -3211,7 +3211,8 @@ fn yq_var_stage_once(stages: Vec<Expr>, env_args_pseudo: bool) -> Expr {
 /// own with no path, as `map`'s is (`del(.a | map(., 0))` deletes nothing in yq, where the bare
 /// collection is `.a`'s own position), and it answers a scalar (itself, `f` never runs), `null` (`[]`)
 /// and an empty mapping (itself, #5918) exactly as the arm did, whatever `f` is. `f` appears once,
-/// so a nest of such maps stays linear.
+/// so a nest of such maps stays linear. The CLI reads the shape back ([`is_yq_map_over_the_list`])
+/// to print the result in the style of the node it maps, as a plain `map`'s is (#8100).
 fn yq_map_union_body_over_the_list(
     call: Expr,
     var_stage_once: bool,
@@ -3227,19 +3228,7 @@ fn yq_map_union_body_over_the_list(
     if !owned_by_the_list {
         return call;
     }
-    // Whether the node has members to walk: a sequence or a mapping with entries. A scalar, `null`,
-    // an empty sequence and an empty mapping (or one whose only entry is a `<<` of an empty anchor)
-    // have none, and `map(.)` below answers each as the arm always did. This reads no node property
-    // (`kind`, `tag`), which would make a write target that holds the call resolve through the
-    // node's own position.
-    let container = Expr::Compare {
-        op: CompareOp::Gt,
-        left: Box::new(Expr::pipe(vec![
-            Expr::array(Expr::Iterate),
-            Expr::Builtin(Builtin::Length),
-        ])),
-        right: Box::new(Expr::Literal(Literal::Int(0))),
-    };
+    let container = yq_map_has_members();
     // A body that is a pipe is spliced flat: the stages of `[.[] | (a | b)]` and `[.[] | a | b]` are
     // one evaluation in yq, and the walk and the empty-list rule (#6943) read the flat stages.
     let mut stages = vec![Expr::Iterate];
@@ -3260,6 +3249,45 @@ fn yq_map_union_body_over_the_list(
         },
         Expr::Builtin(Builtin::Map(Box::new(Expr::Identity))),
     ])
+}
+
+/// The condition of [`yq_map_union_body_over_the_list`]'s rewrite: whether the node has members to
+/// walk, a sequence or a mapping with entries. A scalar, `null`, an empty sequence and an empty
+/// mapping (or one whose only entry is a `<<` of an empty anchor) have none, and the trailing
+/// `map(.)` answers each as the arm always did. This reads no node property (`kind`, `tag`), which
+/// would make a write target that holds the call resolve through the node's own position.
+fn yq_map_has_members() -> Expr {
+    Expr::Compare {
+        op: CompareOp::Gt,
+        left: Box::new(Expr::pipe(vec![
+            Expr::array(Expr::Iterate),
+            Expr::Builtin(Builtin::Length),
+        ])),
+        right: Box::new(Expr::Literal(Literal::Int(0))),
+    }
+}
+
+/// Whether `head | last`, two adjacent stages of a pipe, are the `(if has-members then [.[] | f]
+/// else . end) | map(.)` that a yq-mode `map(f)` is parsed as when its body is answered over the
+/// list of members (a union, a stage built once): the CLI gives that result the style of the node
+/// it maps, as it gives a plain `map`'s, which yq's `map` copies from its input (#8100). `if` is not
+/// part of yq's syntax, so outside `--jq-extensions` only that rewrite builds this shape.
+pub fn is_yq_map_over_the_list(head: &Expr, last: &Expr) -> bool {
+    let Expr::Builtin(Builtin::Map(map_body)) = last else {
+        return false;
+    };
+    let Expr::If {
+        cond,
+        then_branch,
+        else_branch,
+    } = head
+    else {
+        return false;
+    };
+    matches!(**map_body, Expr::Identity)
+        && matches!(**else_branch, Expr::Identity)
+        && matches!(**then_branch, Expr::Array(_))
+        && **cond == yq_map_has_members()
 }
 
 /// The variable that holds the stage's input while a rebound write's right side is evaluated
