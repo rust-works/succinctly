@@ -129445,8 +129445,9 @@ mod tests {
                 text("a"),
                 text(""),
                 text("b"),
-                StringPart::Expr(Box::new(Expr::Literal(Literal::Int(1)))),
-                StringPart::Expr(Box::new(Expr::Literal(Literal::Int(2)))),
+                // yq's parser makes each slot `E | to_string`.
+                StringPart::Expr(Box::new(yq("1 | tostring"))),
+                StringPart::Expr(Box::new(yq("2 | tostring"))),
             ]))
         );
         // An interpolated key is a string, so the object is built around it.
