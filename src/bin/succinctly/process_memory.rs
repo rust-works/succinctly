@@ -46,26 +46,23 @@ pub fn resident() -> Option<usize> {
     }
 }
 
-/// The bytes the process's allocations hold live, plus what it held outside them when the limit
-/// was computed (the binary's pages, the stacks, the allocator's own tables), or `None` where the
-/// allocator cannot say: macOS's `malloc_zone_statistics` (`size_in_use`, every zone) and
+/// The bytes the process's allocations hold live, plus what the process held when it started
+/// ([`mark_start`]), which bounds what it holds outside them (the binary's pages, the stacks, the
+/// allocator's own tables) from above, or `None` where the allocator cannot say: macOS's `malloc_zone_statistics` (`size_in_use`, every zone) and
 /// glibc's `mallinfo2` (`uordblks` plus `hblkhd`, looked up at run time, as glibc before 2.33 has
 /// none). The call machine asks it only of a [`resident`] reading past the limit, as an allocator
 /// keeps blocks a document freed and the process's figure still counts them: macOS's footprint
 /// keeps freed blocks of about 100 KB and more, and glibc keeps what its arenas freed. Each ask
 /// walks the allocator's zones (25 to 260 us on macOS).
 pub fn live() -> Option<usize> {
-    allocated().map(|held| held.saturating_add(outside()))
+    allocated().map(|held| held.saturating_add(mark_start()))
 }
 
-/// What the process held outside its allocations when first asked: [`resident`] less
-/// [`allocated`], once.
-fn outside() -> usize {
-    static OUTSIDE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *OUTSIDE.get_or_init(|| match (resident(), allocated()) {
-        (Some(resident), Some(held)) => resident.saturating_sub(held),
-        _ => 0,
-    })
+/// What the process holds when first asked ([`resident`]), kept for [`live`]: a system call,
+/// where the allocator's count would walk its zones at every start.
+pub fn mark_start() -> usize {
+    static START: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *START.get_or_init(|| resident().unwrap_or(0))
 }
 
 /// The bytes the allocator holds live for the process, where it can say.
@@ -90,7 +87,6 @@ pub fn limit() -> Option<usize> {
     static LIMIT: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
         let start = resident()?;
-        let _ = outside();
         let capped = crate::cli::address_space::cap()
             .map(|cap| start.saturating_add(cap.saturating_sub(mapped().unwrap_or(0)) / 4));
         limit_from(physical(), cgroup(), capped)
