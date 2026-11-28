@@ -292,31 +292,25 @@ fn test_computed_and_nested_integer_brackets_8070() -> Result<()> {
     ])
 }
 
-/// The spelled step on every kind of target: an absent node and a sequence take the value, a
-/// mapping the query built takes the text, and a `?` bracket takes the same member.
+/// The spelled step on every kind of target: an absent node and a sequence take the value, the
+/// owned document `eval-all` reads takes the text, and a `?` bracket takes the same member.
 #[test]
-fn test_spelled_key_on_built_absent_and_optional_targets_8070() -> Result<()> {
+fn test_spelled_key_on_absent_owned_and_optional_targets_8070() -> Result<()> {
+    let owned = "m:\n  \"0x1\": five\n  \"1\": six\ns: [a, b]\n";
+    let ea_json: &[&str] = &["ea", "-o", "json", "-I0"];
     check(&[
         (".zz[0x1] | path", SPELLED, JSON, "[\"zz\",1]\n"),
         (".zz[0x1] | key", SPELLED, JSON, "1\n"),
-        (
-            "{\"0x1\": 5, \"1\": 6} | .[0x1] | key",
-            SPELLED,
-            JSON,
-            "\"0x1\"\n",
-        ),
-        (
-            "{\"0x1\": 5, \"1\": 6} | .[0x1] | path",
-            SPELLED,
-            JSON,
-            "[\"0x1\"]\n",
-        ),
-        ("{\"1\": 6} | .[0x1] | path", SPELLED, JSON, "[1]\n"),
         ("[1, 2] | .[0x1] | key", SPELLED, JSON, "1\n"),
         ("[1, 2] | .[0x1] | path", SPELLED, JSON, "[1]\n"),
         (".m[0x1]? | key", SPELLED, JSON, "\"0x1\"\n"),
         (".m[0x1]? | path", SPELLED, JSON, "[\"m\",\"0x1\"]\n"),
         (".m[0x2]? | path", SPELLED, JSON, "[\"m\",2]\n"),
+        (".m[0x1] | key", owned, ea_json, "\"0x1\"\n"),
+        (".m[0x1] | path", owned, ea_json, "[\"m\",\"0x1\"]\n"),
+        (".m[0x2] | path", owned, ea_json, "[\"m\",2]\n"),
+        (".s[0x1] | path", owned, ea_json, "[\"s\",1]\n"),
+        (".m[0x1]? | key", owned, ea_json, "\"0x1\"\n"),
     ])
 }
 
