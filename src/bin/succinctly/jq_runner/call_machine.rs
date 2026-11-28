@@ -58,20 +58,34 @@ fn install_memory_bound() {
     let Some(limit) = memory_limit(std::env::var_os(MEMORY_LIMIT_ENV).as_deref()) else {
         return;
     };
-    path_mode::set_call_machine_memory(process_memory::resident, limit);
+    // Fixes what the process holds outside its allocations now, at the start, which a later
+    // confirmation of a reading past the limit adds to the allocator's live bytes.
+    let _ = process_memory::live();
+    path_mode::set_call_machine_memory(process_memory::resident, Some(process_memory::live), limit);
 }
 
 /// The limit [`install_memory_bound`] installs, given [`MEMORY_LIMIT_ENV`]'s value: a number of
-/// bytes there, else the computed one; `None` where the process's memory cannot be read.
+/// bytes there, else the computed one; `None` where the process's memory cannot be read. A value
+/// that is not a number of bytes is ignored with a warning on stderr.
 fn memory_limit(value: Option<&OsStr>) -> Option<usize> {
     process_memory::resident()?;
-    match value
-        .and_then(OsStr::to_str)
-        .and_then(|v| v.trim().parse().ok())
-    {
-        Some(bytes) => Some(bytes),
+    match value.map(override_bytes) {
+        Some(Some(bytes)) => Some(bytes),
+        Some(None) => {
+            eprintln!(
+                "succinctly: warning: {MEMORY_LIMIT_ENV}={} is not a number of bytes; \
+                 the computed memory limit applies",
+                value.unwrap_or_default().to_string_lossy()
+            );
+            process_memory::limit()
+        }
         None => process_memory::limit(),
     }
+}
+
+/// [`MEMORY_LIMIT_ENV`]'s value as a number of bytes, if it is one.
+fn override_bytes(value: &OsStr) -> Option<usize> {
+    value.to_str()?.trim().parse().ok()
 }
 
 /// The line [`DECISION_LOG`] records `event` as.
@@ -100,6 +114,14 @@ fn note_decision(event: CallMachineEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_memory_limit_override_is_a_number_of_bytes_8064() {
+        assert_eq!(override_bytes(OsStr::new("268435456")), Some(268435456));
+        assert_eq!(override_bytes(OsStr::new(" 1024 ")), Some(1024));
+        assert_eq!(override_bytes(OsStr::new("256MiB")), None);
+        assert_eq!(override_bytes(OsStr::new("")), None);
+    }
 
     #[test]
     fn the_switch_is_on_only_for_a_value_but_0_7977() {

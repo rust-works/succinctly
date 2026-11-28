@@ -28,7 +28,7 @@
 //!   room by then, so under a cap of C with little else mapped the limit comes to about 3/16 of C
 //!   over the resident set at the start.
 
-#![allow(unsafe_code)] // `sysconf`, `sysctlbyname` and `proc_pid_rusage`, each writing only into a local
+#![allow(unsafe_code)] // `sysconf`, `sysctlbyname`, `proc_pid_rusage`, `malloc_zone_statistics` and `mallinfo2` (found by `dlsym`), each writing only into a local
 
 /// The bytes the process holds now, or `None` where they cannot be read.
 pub fn resident() -> Option<usize> {
@@ -46,12 +46,51 @@ pub fn resident() -> Option<usize> {
     }
 }
 
+/// The bytes the process's allocations hold live, plus what it held outside them when the limit
+/// was computed (the binary's pages, the stacks, the allocator's own tables), or `None` where the
+/// allocator cannot say: macOS's `malloc_zone_statistics` (`size_in_use`, every zone) and
+/// glibc's `mallinfo2` (`uordblks` plus `hblkhd`, looked up at run time, as glibc before 2.33 has
+/// none). The call machine asks it only of a [`resident`] reading past the limit, as an allocator
+/// keeps blocks a document freed and the process's figure still counts them: macOS's footprint
+/// keeps freed blocks of about 100 KB and more, and glibc keeps what its arenas freed. Each ask
+/// walks the allocator's zones (25 to 260 us on macOS).
+pub fn live() -> Option<usize> {
+    allocated().map(|held| held.saturating_add(outside()))
+}
+
+/// What the process held outside its allocations when first asked: [`resident`] less
+/// [`allocated`], once.
+fn outside() -> usize {
+    static OUTSIDE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *OUTSIDE.get_or_init(|| match (resident(), allocated()) {
+        (Some(resident), Some(held)) => resident.saturating_sub(held),
+        _ => 0,
+    })
+}
+
+/// The bytes the allocator holds live for the process, where it can say.
+fn allocated() -> Option<usize> {
+    #[cfg(target_vendor = "apple")]
+    {
+        apple::in_use()
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        linux::in_use()
+    }
+    #[cfg(not(any(target_vendor = "apple", all(target_os = "linux", target_env = "gnu"))))]
+    {
+        None
+    }
+}
+
 /// The most the process may hold while the call machine runs, computed once per process, or
 /// `None` where [`resident`] cannot be read.
 pub fn limit() -> Option<usize> {
     static LIMIT: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
         let start = resident()?;
+        let _ = outside();
         let capped = crate::cli::address_space::cap()
             .map(|cap| start.saturating_add(cap.saturating_sub(mapped().unwrap_or(0)) / 4));
         limit_from(physical(), cgroup(), capped)
@@ -108,28 +147,42 @@ fn physical() -> Option<usize> {
 }
 
 /// The memory limit of the process's cgroup, which the kernel enforces at each level: on v2 the
-/// least `memory.max` of its cgroup and every ancestor; on v1 its memory cgroup's
-/// `hierarchical_memory_limit` (`memory.stat`, which already folds its ancestors in), else that
-/// cgroup's `memory.limit_in_bytes`. `None` when it has none or is not in one.
+/// least `memory.max` of its cgroup and every ancestor the process can see; on v1 its memory
+/// cgroup's `hierarchical_memory_limit` (`memory.stat`, which already folds its ancestors in),
+/// else that cgroup's `memory.limit_in_bytes`. `None` when it has none or is not in one.
+///
+/// The cgroup's directory is found through `/proc/self/mountinfo` ([`cgroup_mount`]), not by
+/// joining `/proc/self/cgroup`'s path to `/sys/fs/cgroup`: a Docker or Kubernetes container on v1
+/// has no cgroup namespace, so its path reads `/docker/<id>` while the mount in the container is
+/// that cgroup itself, and the joined directory does not exist there. A directory that still
+/// does not exist falls back to the mount's root.
 fn cgroup() -> Option<usize> {
     #[cfg(target_os = "linux")]
     {
+        use std::path::Path;
         let groups = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+        let mounts = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
         if let Some(path) = cgroup_v2_path(&groups) {
-            let least = cgroup_ancestors(path)
-                .filter_map(|dir| {
-                    std::fs::read_to_string(format!("/sys/fs/cgroup{dir}/memory.max")).ok()
-                })
+            let (mount, mut rest) = cgroup_mount(&mounts, path, true)
+                .unwrap_or_else(|| (String::from("/sys/fs/cgroup"), String::from(path)));
+            if !Path::new(&format!("{mount}{rest}")).is_dir() {
+                rest.clear();
+            }
+            let least = cgroup_ancestors(&rest)
+                .filter_map(|dir| std::fs::read_to_string(format!("{mount}{dir}/memory.max")).ok())
                 .filter_map(|max| cgroup_bytes(&max))
                 .min();
             if least.is_some() {
                 return least;
             }
         }
-        let dir = format!(
-            "/sys/fs/cgroup/memory{}",
-            cgroup_v1_memory_path(&groups).unwrap_or("")
-        );
+        let path = cgroup_v1_memory_path(&groups).unwrap_or("/");
+        let (mount, rest) = cgroup_mount(&mounts, path, false)
+            .unwrap_or_else(|| (String::from("/sys/fs/cgroup/memory"), String::from(path)));
+        let mut dir = format!("{mount}{rest}");
+        if !Path::new(&dir).is_dir() {
+            dir = mount;
+        }
         std::fs::read_to_string(format!("{dir}/memory.stat"))
             .ok()
             .and_then(|stat| hierarchical_limit(&stat))
@@ -143,6 +196,45 @@ fn cgroup() -> Option<usize> {
     {
         None
     }
+}
+
+/// Where a cgroup `path` (`/proc/self/cgroup`'s) lives, from a `/proc/self/mountinfo` text: the
+/// mount point of the v2 hierarchy (`cgroup2`) when `v2`, else of the v1 hierarchy whose super
+/// options name the `memory` controller, and the rest of `path` below that mount's root. A mount
+/// whose root is not `path` or an ancestor of it (a container without a cgroup namespace, whose
+/// mount is its own cgroup) leaves no rest: the mount point is the cgroup.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn cgroup_mount(mountinfo: &str, path: &str, v2: bool) -> Option<(String, String)> {
+    mountinfo.lines().find_map(|line| {
+        let (fields, tail) = line.split_once(" - ")?;
+        let mut fields = fields.split(' ');
+        let root = fields.nth(3)?;
+        let mount = fields.next()?;
+        let mut tail = tail.split(' ');
+        let fstype = tail.next()?;
+        let options = tail.nth(1).unwrap_or("");
+        let wanted = if v2 {
+            fstype == "cgroup2"
+        } else {
+            fstype == "cgroup" && options.split(',').any(|option| option == "memory")
+        };
+        if !wanted {
+            return None;
+        }
+        let path = path.trim_end_matches('/');
+        let rest = if root == "/" {
+            path
+        } else {
+            match path.strip_prefix(root.trim_end_matches('/')) {
+                Some(rest) if rest.is_empty() || rest.starts_with('/') => rest,
+                _ => "",
+            }
+        };
+        Some((
+            String::from(mount.trim_end_matches('/')),
+            String::from(rest),
+        ))
+    })
 }
 
 /// `path`, a cgroup path such as `/a/b/c`, and each ancestor up to the root: `/a/b/c`, `/a/b`,
@@ -245,6 +337,25 @@ mod linux {
         let n = file.read_at(&mut buf, 0).ok()?;
         super::statm_resident_pages(&buf[..n])?.checked_mul(page_size()?)
     }
+
+    /// glibc's live bytes: `mallinfo2`'s `uordblks` (in its arenas) plus `hblkhd` (mapped
+    /// blocks), `mallinfo2` looked up once at run time, so a glibc older than 2.33 (none) leaves
+    /// the resident set alone to decide.
+    #[cfg(target_env = "gnu")]
+    pub(super) fn in_use() -> Option<usize> {
+        type Mallinfo2 = unsafe extern "C" fn() -> libc::mallinfo2;
+        static FOUND: OnceLock<Option<Mallinfo2>> = OnceLock::new();
+        let found = *FOUND.get_or_init(|| {
+            // SAFETY: `dlsym` reads the NUL-terminated name; a null answer is no symbol.
+            let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, b"mallinfo2\0".as_ptr().cast()) };
+            // SAFETY: glibc's `mallinfo2` has this signature wherever it is defined.
+            (!symbol.is_null())
+                .then(|| unsafe { core::mem::transmute::<*mut libc::c_void, Mallinfo2>(symbol) })
+        });
+        // SAFETY: `mallinfo2` takes nothing and answers a plain struct.
+        let info = unsafe { found?() };
+        info.uordblks.checked_add(info.hblkhd)
+    }
 }
 
 #[cfg(target_vendor = "apple")]
@@ -265,6 +376,15 @@ mod apple {
             return None;
         }
         usize::try_from(info.ri_phys_footprint).ok()
+    }
+
+    /// The malloc zones' live bytes: `malloc_zone_statistics` over every zone, `size_in_use`.
+    pub(super) fn in_use() -> Option<usize> {
+        // SAFETY: `malloc_statistics_t` is plain integers, for which all zeros is a value.
+        let mut stats: libc::malloc_statistics_t = unsafe { core::mem::zeroed() };
+        // SAFETY: a null zone asks for every zone's statistics, written into `stats`.
+        unsafe { libc::malloc_zone_statistics(core::ptr::null_mut(), &mut stats) };
+        Some(stats.size_in_use)
     }
 }
 
@@ -326,6 +446,72 @@ mod tests {
         let status = "Name:\tsuccinctly\nVmSize:\t   12345 kB\nVmRSS:\t 100 kB\n";
         assert_eq!(vm_size(status), Some(12345 * 1024));
         assert_eq!(vm_size("Name:\tx\n"), None);
+    }
+
+    /// A cgroup's directory comes from `/proc/self/mountinfo`, so a container on v1 without a
+    /// cgroup namespace (path `/docker/<id>`, its own cgroup mounted at the mount root) finds its
+    /// limit instead of half the host's memory (#8064's third review).
+    #[test]
+    fn a_cgroup_is_found_where_it_is_mounted_8064() {
+        let host = "\
+25 1 0:22 / /sys/fs/cgroup rw,nosuid shared:9 - cgroup2 cgroup2 rw,nsdelegate
+30 25 0:26 / /proc rw - proc proc rw
+";
+        assert_eq!(
+            cgroup_mount(host, "/user.slice/x.scope", true),
+            Some((
+                String::from("/sys/fs/cgroup"),
+                String::from("/user.slice/x.scope")
+            ))
+        );
+        assert_eq!(
+            cgroup_mount(host, "/", true),
+            Some((String::from("/sys/fs/cgroup"), String::new()))
+        );
+        assert_eq!(cgroup_mount(host, "/x", false), None);
+        // Docker on v1, no cgroup namespace: the memory mount's root is the container's cgroup.
+        let docker_v1 = "\
+700 690 0:30 / /sys/fs/cgroup ro,nosuid - tmpfs tmpfs ro,mode=755
+712 700 0:35 /docker/abc /sys/fs/cgroup/memory ro,nosuid master:16 - cgroup cgroup rw,memory
+713 700 0:36 /docker/abc /sys/fs/cgroup/cpu,cpuacct ro,nosuid - cgroup cgroup rw,cpu,cpuacct
+";
+        assert_eq!(
+            cgroup_mount(docker_v1, "/docker/abc", false),
+            Some((String::from("/sys/fs/cgroup/memory"), String::new()))
+        );
+        assert_eq!(
+            cgroup_mount(docker_v1, "/docker/abc/inner", false),
+            Some((
+                String::from("/sys/fs/cgroup/memory"),
+                String::from("/inner")
+            ))
+        );
+        // A path the mount's root does not lead to: the mount is the cgroup.
+        assert_eq!(
+            cgroup_mount(docker_v1, "/kubepods/pod1/abc", false),
+            Some((String::from("/sys/fs/cgroup/memory"), String::new()))
+        );
+        // A host on v1, the memory controller sharing a mount with another.
+        let host_v1 = "\
+40 25 0:40 / /sys/fs/cgroup/memory,blkio rw - cgroup cgroup rw,blkio,memory
+";
+        assert_eq!(
+            cgroup_mount(host_v1, "/user.slice", false),
+            Some((
+                String::from("/sys/fs/cgroup/memory,blkio"),
+                String::from("/user.slice")
+            ))
+        );
+        // A v2 namespace whose root is the container's cgroup, mounted at the usual place.
+        let ns_v2 = "\
+800 790 0:40 /../../system.slice /sys/fs/cgroup ro - cgroup2 cgroup2 rw
+801 790 0:41 / /sys/fs/cgroup2 rw - cgroup2 cgroup2 rw
+";
+        assert_eq!(
+            cgroup_mount(ns_v2, "/", true),
+            Some((String::from("/sys/fs/cgroup"), String::new()))
+        );
+        assert_eq!(cgroup_mount("", "/x", true), None);
     }
 
     /// Where a probe exists, it reads the process: some MiB at least, no more than the machine

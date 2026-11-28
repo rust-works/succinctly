@@ -2189,6 +2189,7 @@ fn probed(limits: Limits, limit: usize, bytes: usize, step: usize) -> Limits {
     Limits {
         memory: Some(MemoryProbe {
             sample: fake_memory,
+            live: None,
             limit,
         }),
         ..limits
@@ -2349,6 +2350,66 @@ fn a_document_refused_at_the_limit_leaves_the_next_one_sampled_8064() {
     );
 }
 
+std::thread_local! {
+    /// What [`fake_live`] answers on this thread, and how many times it was asked.
+    static FAKE_LIVE: core::cell::Cell<(usize, u32)> = const { core::cell::Cell::new((0, 0)) };
+}
+
+/// The allocator's live bytes for the tests (#8064): the bytes set for this thread.
+fn fake_live() -> Option<usize> {
+    FAKE_LIVE.with(|cell| {
+        let (bytes, asked) = cell.get();
+        cell.set((bytes, asked + 1));
+        Some(bytes)
+    })
+}
+
+/// A process whose figure stays past the limit only because the allocator kept what an earlier
+/// document freed (macOS's footprint keeps freed blocks of about 100 KB and up) does not refuse
+/// the next document: a reading past the limit is confirmed by the allocator's live bytes, and
+/// refused only when they pass it too (#8064's third review).
+#[test]
+fn memory_the_allocator_kept_does_not_refuse_the_next_document_8064() {
+    let machine = decide(&program(
+        "def h($a; $n): if $n == 0 then ($a | length) else h($a + [[range(1000)]]; $n - 1) end; \
+         h([]; .)",
+    ))
+    .expect("takes");
+    let kept = |live: usize| {
+        FAKE_LIVE.with(|cell| cell.set((live, 0)));
+        let limits = probed(SHIPPED, 1 << 20, 2 << 20, 0);
+        Limits {
+            memory: limits.memory.map(|probe| MemoryProbe {
+                live: Some(fake_live),
+                ..probe
+            }),
+            ..limits
+        }
+    };
+    // The figure reads 2 MiB against a 1 MiB limit, but only 512 KiB of it is live.
+    assert_eq!(
+        kept_run(kept(512 << 10), &machine, "300", None),
+        ok(&["300"])
+    );
+    assert!(
+        FAKE_LIVE.with(|cell| cell.get().1) >= 1,
+        "the allocator was asked"
+    );
+    // Live past the limit too: refused.
+    assert_eq!(
+        kept_run(kept(3 << 20), &machine, "300", None)
+            .error
+            .as_deref(),
+        Some("memory limit exceeded")
+    );
+    // Without the allocator's count the figure alone decides.
+    let alone = probed(SHIPPED, 1 << 20, 2 << 20, 0);
+    assert_eq!(
+        kept_run(alone, &machine, "300", None).error.as_deref(),
+        Some("memory limit exceeded")
+    );
+}
+
 /// A probe whose reads start failing is given up after a few in a row, and the shipped output
 /// bound applies again, rather than the run going on unbounded (#8064).
 #[test]
@@ -2359,6 +2420,7 @@ fn a_probe_that_stops_reading_gives_the_output_bound_back_8064() {
     let limits = Limits {
         memory: Some(MemoryProbe {
             sample: failing,
+            live: None,
             limit: 1 << 30,
         }),
         ..small(BUDGET, 1000, 100)

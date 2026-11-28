@@ -231,3 +231,63 @@ fn a_document_past_one_and_a_half_gib_loaded_answers_8064() -> Result<()> {
     assert_eq!(answers[0], answers[1]);
     Ok(())
 }
+
+/// A recursion whose every leaf builds a few MB the size estimate cannot see (a middle entry, a
+/// value two levels down, a large key) is still refused at the limit (#8064's third review): the
+/// clock is read at the end of every leaf, so a run of leaves is sampled every millisecond
+/// whatever they build. Before, 60 of these leaves ran between two reads of the clock and the
+/// first answered `3` at 556 MiB against a 256 MiB limit, never sampled.
+#[test]
+fn a_run_of_leaves_the_estimate_cannot_see_is_refused_8064() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for filter in [
+        "def h($a; $n): if $n == 0 then ($a|length) else h([$a, [range(300000)], 0]; $n-1) end; \
+         h(null; 60)",
+        "def h($a; $n): if $n == 0 then ($a|length) else h([$a, [[range(300000)]]]; $n-1) end; \
+         h(null; 60)",
+        "def h($o; $n): if $n == 0 then ($o|length) else \
+         h({a: $o, b: [range(300000)], c: 0}; $n-1) end; h(null; 60)",
+    ] {
+        let (stdout, stderr, exit, taken) = run(filter, true, Some(LOW), dir.path())?;
+        assert!(taken, "{filter}");
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), exit),
+            ("", "jq: error (at <unknown>): memory limit exceeded\n", 5),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
+
+/// One document refused at the limit does not refuse the documents after it (#8064's third
+/// review): the allocator keeps the blocks the refused document freed (macOS's footprint keeps
+/// freed blocks of about 100 KB and up), so the process's figure stays past the limit, and a
+/// reading past it is confirmed by the allocator's live bytes before a run is refused.
+#[test]
+fn documents_after_one_refused_at_the_limit_answer_8064() -> Result<()> {
+    let filter = "def h($a; $n): if $n == 0 then ($a|length) else \
+                  h($a + [(\"x\" * 1000000) + ($n|tostring)]; $n-1) end; h([]; .)";
+    let (output, exit) = spawn_with_signal_retry(
+        || {
+            let mut command = Command::new(succinctly_bin());
+            command.args(["jq", "-c", filter]);
+            command.env(MEMORY, LOW);
+            command.env(SWITCH, "1");
+            command
+        },
+        Some(b"400\n3\n80\n3\n"),
+    )?;
+    assert_eq!(
+        (
+            String::from_utf8(output.stdout)?,
+            String::from_utf8(output.stderr)?,
+            exit
+        ),
+        (
+            String::from("3\n80\n3\n"),
+            String::from("jq: error (at <stdin>:1): memory limit exceeded\n"),
+            5
+        )
+    );
+    Ok(())
+}
