@@ -8823,3 +8823,18 @@ Inside a slot every `(` is an open (a nested `\(` too: `"\(z\(1)"` is unclosed),
   yq compiles the slots in order and refuses the first that is not an expression before it reaches the unclosed one; this decides that the string is unclosed first and reads it as written.
   A sweep of 28,663 strings over `\(`, `(`, `)`, `\)`, `\\`, `1` and ` + ` (up to five tokens, alone and after a `\(`) left 591 that differ from yq, all of this shape; before #7105 it was 2,176, and 1,585 were this issue's.
 - **With `--jq-extensions` a string with an unclosed `\(` is still a parse error**, because a slot may hold a string literal there and the end of the text is not known up front.
+
+## `-i -e` writes nothing when no result is a match, as yq does ([#8171](https://github.com/rust-works/succinctly/issues/8171)), with these differences
+
+yq replaces the file only when the run succeeded, and under `-e` a run that printed nothing but `null` and `false`, or nothing at all, ends with `Error: no matches found`.
+`tests/yq_cli/i8171.rs` pins the rows captured from yq v4.53.3.
+These still differ:
+
+- **Some results yq counts as a match are no match here.**
+  yq reads the node it prints, so `False`, `FALSE`, `!!bool no`, `false` or `~` under a custom tag, and an alias to `false` or `null` are matches to it.
+  `-e` here reads the value, so `yq -i -e .a` over `a: False` reports no match and leaves the file, where yq exits 0 and writes `False` over it.
+- **Some results that are a match here are none to yq**, and `-i -e` writes them: `.a | not` over an alias or a custom tag over `~`, and `-p xml` reads of an empty element (`.a` over `<a/>`) or of an unclosed one (`select(true)` over `<a>`).
+- **Without `ea`, a run with a match writes each file back to itself**, where yq writes every result into the first file.
+  So a file that matched nothing is rewritten, or emptied, once another file matches, where yq leaves every file after the first as it was.
+  A file read before the first match is written when the match comes, and not at all if none does.
+  A file written before a later one fails stays written, where yq writes nothing from a run that failed.
