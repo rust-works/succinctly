@@ -11,24 +11,25 @@
 //! ([`apple::footprint`]). Elsewhere nothing is read, so no probe is installed and the machine
 //! keeps the shipped output bound.
 //!
-//! **The limit**, computed once per process ([`limit`]): the least of half the physical memory,
-//! half the cgroup's limit (v2: the least `memory.max` of the process's cgroup and its ancestors,
-//! each of which the kernel enforces; v1: `memory.stat`'s `hierarchical_memory_limit` of its
-//! memory cgroup), and, under a `ulimit -v` cap, what the process holds when it starts plus a
-//! quarter of the address space the cap leaves then. There is no fixed term: ADR-0018 lets
-//! the machine refuse only to keep the host up, and a fixed ceiling would refuse programs jq
-//! answers on a machine with the memory for them, counting the input document too (the process's
-//! memory is what is read).
+//! **The limit**, computed once per process ([`limit`]), when a run of the machine first samples
+//! (`jq_runner::call_machine` installs it lazily), so a run that ends sooner reads none of this:
+//! the least of half the physical memory, half the cgroup's limit (v2: the least `memory.max` of
+//! the process's cgroup and its ancestors, each of which the kernel enforces; v1: `memory.stat`'s
+//! `hierarchical_memory_limit` of its memory cgroup), and, under a `ulimit -v` cap, what the
+//! process holds then plus a quarter of the address space the cap leaves then. There is no fixed
+//! term: ADR-0018 lets the machine refuse only to keep the host up, and a fixed ceiling would
+//! refuse programs jq answers on a machine with the memory for them, counting the input document
+//! too (the process's memory is what is read).
 //! - Half, because the bound is sampled: a run can pass the limit between two samples, and a leaf
 //!   can grow inside one evaluation, which no check point sees. What is left also holds the
 //!   refusal and whatever else runs on the machine or in the cgroup.
 //! - A quarter under an address-space cap, because the cap counts address space, not memory: a
 //!   vector's reserved but untouched capacity, the evaluation thread's stack and the mapped input
 //!   count against it and not against the resident set. The quarter is added to what the process
-//!   holds at the start, since the limit is compared with what it holds in all; the stack the
-//!   evaluation thread reserved (a quarter of the cap, `spawn_eval_thread`) is already out of the
-//!   room by then, so under a cap of C with little else mapped the limit comes to about 3/16 of C
-//!   over the resident set at the start.
+//!   holds when the limit is computed, since the limit is compared with what it holds in all; the
+//!   stack the evaluation thread reserved (a quarter of the cap, `spawn_eval_thread`) is already
+//!   out of the room by then, so under a cap of C with little else mapped the limit comes to about
+//!   3/16 of C over the resident set then.
 
 #![allow(unsafe_code)] // `sysconf`, `sysctlbyname` and `proc_pid_rusage`, each writing only into a local
 
@@ -61,7 +62,7 @@ pub fn limit() -> Option<usize> {
 }
 
 /// [`limit`] from the physical memory, the cgroup's limit and the term an address-space cap
-/// sets (already the resident set at the start plus a quarter of the room): `None` when none of
+/// sets (already the resident set when the limit is computed plus a quarter of the room): `None` when none of
 /// them is known, and then no probe is installed.
 fn limit_from(
     physical: Option<usize>,

@@ -1066,6 +1066,7 @@ fn small(bytes: usize, rounds: u32, outputs: u32) -> Limits {
         outputs,
         range: MAX_RANGE_TOTAL,
         memory: None,
+        lazy: None,
     }
 }
 
@@ -2385,6 +2386,64 @@ fn a_stalled_counter_still_asks_the_clock_every_64_leaves_8064() {
         (200..=202).contains(&asked_more),
         "{asked_more} over 12,800"
     );
+}
+
+std::thread_local! {
+    /// How many times [`lazy_over`] or [`lazy_none`] made a probe on this thread.
+    static MADE: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+}
+
+/// A lazily made probe whose process is past its 1 MiB limit (2 MiB, [`fake_memory`]).
+fn lazy_over() -> Option<MemoryProbe> {
+    MADE.with(|made| made.set(made.get() + 1));
+    FAKE_MEMORY.with(|cell| cell.set((2 << 20, 0, 0)));
+    Some(MemoryProbe {
+        sample: fake_memory,
+        limit: 1 << 20,
+    })
+}
+
+/// A lazy source that can make no probe (a process whose memory cannot be read).
+fn lazy_none() -> Option<MemoryProbe> {
+    MADE.with(|made| made.set(made.get() + 1));
+    None
+}
+
+/// The probe of `succinctly jq` is made only when a run first needs a sample (the box timing of
+/// PR #8083: reading the limit's files at every start cost a short run 0.2 ms under WSL2). A run
+/// too short to sample never makes it; a long one makes it once and is bounded by it; and until
+/// it is made the output bound stands, so a source that can make none leaves the run as without
+/// a probe.
+#[test]
+#[cfg(feature = "std")]
+fn the_probe_is_made_only_when_a_run_first_samples_8064() {
+    let lazily = |make: fn() -> Option<MemoryProbe>| {
+        MADE.with(|made| made.set(0));
+        Limits {
+            lazy: Some(make),
+            ..small(BUDGET, 1 << 24, 1000)
+        }
+    };
+    let made = || MADE.with(core::cell::Cell::get);
+    // Short: answered without the probe ever being made.
+    assert_eq!(
+        machine_within(lazily(lazy_over), "def f: .; 1 | f"),
+        ok(&["1"])
+    );
+    assert_eq!(made(), 0);
+    // Long: made once, at the first sample, and the run is refused at it.
+    let answer = machine_within(lazily(lazy_over), "[def f: ., (. + 1 | f); 0 | f] | length");
+    assert_eq!(answer.error.as_deref(), Some("memory limit exceeded"));
+    assert_eq!(made(), 1);
+    // No probe can be made: the output bound applies, as without one.
+    assert_eq!(
+        machine_within(
+            lazily(lazy_none),
+            "[def f: if . < 5000 then ., (. + 1 | f) else empty end; 0 | f] | length"
+        ),
+        refused(0, "f/0: maximum outputs exceeded")
+    );
+    assert_eq!(made(), 1);
 }
 
 /// A probe whose reads start failing is given up after a few in a row, and the shipped output

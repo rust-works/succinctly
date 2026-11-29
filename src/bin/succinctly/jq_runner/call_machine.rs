@@ -52,13 +52,19 @@ pub(super) fn configure() {
 const MEMORY_LIMIT_ENV: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_MEMORY_LIMIT";
 
 /// Bound the machine by the memory the process holds (#8064), where it can be read: against
-/// [`MEMORY_LIMIT_ENV`] when it is set, else against [`process_memory::limit`]. Where it cannot be
-/// read nothing is installed, and the machine keeps the shipped bound on a loop's outputs.
+/// [`MEMORY_LIMIT_ENV`] when it is set, else against [`process_memory::limit`]. Installed as a
+/// source the machine calls when a run first needs a sample ([`memory_source`]), so a short run
+/// reads no file and makes no system call for it. Where the memory cannot be read nothing is
+/// made, and the machine keeps the shipped bound on a loop's outputs.
 fn install_memory_bound() {
-    let Some(limit) = memory_limit(std::env::var_os(MEMORY_LIMIT_ENV).as_deref()) else {
-        return;
-    };
-    path_mode::set_call_machine_memory(process_memory::resident, limit);
+    path_mode::set_call_machine_memory_lazily(memory_source);
+}
+
+/// The machine's probe, made when a run first needs a sample: the process's memory and the limit
+/// [`memory_limit`] computes, `None` where the memory cannot be read.
+fn memory_source() -> Option<(fn() -> Option<usize>, usize)> {
+    let limit = memory_limit(std::env::var_os(MEMORY_LIMIT_ENV).as_deref())?;
+    Some((process_memory::resident as fn() -> Option<usize>, limit))
 }
 
 /// The limit [`install_memory_bound`] installs, given [`MEMORY_LIMIT_ENV`]'s value: a number of

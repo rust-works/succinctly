@@ -107,6 +107,10 @@ struct Limits {
     /// process holds more than the limit, and no loop is refused for its outputs; without one,
     /// the output bound above stands, so a run is never unbounded.
     memory: Option<MemoryProbe>,
+    /// What makes the probe when the run first needs a sample, while it is not made yet
+    /// ([`super::set_call_machine_memory_lazily`], [`make_probe`]): until it is, the run has no
+    /// probe, so the output bound stands ([`Vm::resolve_probe`]).
+    lazy: Option<fn() -> Option<MemoryProbe>>,
 }
 
 /// The bounds of every run, the shipped evaluators' own.
@@ -116,6 +120,7 @@ const SHIPPED: Limits = Limits {
     outputs: MAX_LOOP_OUTPUTS as u32,
     range: MAX_RANGE_TOTAL,
     memory: None,
+    lazy: None,
 };
 
 /// How a run reads the memory the process holds, and the most it may (#8064).
@@ -131,27 +136,79 @@ pub(super) struct MemoryProbe {
     pub(super) limit: usize,
 }
 
-/// The probe installed for the process ([`set_memory_probe`]).
+/// The probe of the process, once made: installed as it is ([`set_memory_probe`]), or made by
+/// the source installed for it ([`set_memory_probe_source`]) when a run first needs a sample, and
+/// `None` if the source could make none.
 #[cfg(feature = "std")]
-static PROBE: std::sync::OnceLock<MemoryProbe> = std::sync::OnceLock::new();
+static PROBE: std::sync::OnceLock<Option<MemoryProbe>> = std::sync::OnceLock::new();
+
+/// What makes the probe of the process, for a run to call when it first needs a sample: the
+/// process then reads no figure of itself, and opens no file for it, unless a run of the machine
+/// lasts long enough to sample (#8064, the box timing of PR #8083).
+#[cfg(feature = "std")]
+static PROBE_SOURCE: std::sync::OnceLock<ProbeSource> = std::sync::OnceLock::new();
+
+/// What makes a probe: its sample and its limit, or `None` where the process's memory cannot be
+/// read.
+pub(super) type ProbeSource = fn() -> Option<(fn() -> Option<usize>, usize)>;
 
 /// Install `probe` for every later run of the process (the first one installed stays).
 #[cfg(feature = "std")]
 pub(super) fn set_memory_probe(probe: MemoryProbe) {
-    let _ = PROBE.set(probe);
+    let _ = PROBE.set(Some(probe));
 }
 
-/// The probe installed for the process, if any.
+/// Install `source` to make the process's probe when a run first needs a sample (the first one
+/// installed stays; a probe installed as it is takes precedence).
+#[cfg(feature = "std")]
+pub(super) fn set_memory_probe_source(source: ProbeSource) {
+    let _ = PROBE_SOURCE.set(source);
+}
+
+/// The probe of the process, if made.
 fn memory_probe() -> Option<MemoryProbe> {
     #[cfg(feature = "std")]
     {
-        PROBE.get().copied()
+        PROBE.get().copied().flatten()
     }
     #[cfg(not(feature = "std"))]
     {
         None
     }
 }
+
+/// Whether a source was installed and the probe is not made yet ([`Limits::lazy`]).
+fn probe_pending() -> bool {
+    #[cfg(feature = "std")]
+    {
+        PROBE.get().is_none() && PROBE_SOURCE.get().is_some()
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        false
+    }
+}
+
+/// Make the process's probe, once for the process, from the installed source.
+fn make_probe() -> Option<MemoryProbe> {
+    #[cfg(feature = "std")]
+    {
+        *PROBE.get_or_init(|| {
+            PROBE_SOURCE
+                .get()
+                .and_then(|source| source())
+                .map(|(sample, limit)| MemoryProbe { sample, limit })
+        })
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        None
+    }
+}
+
+/// What a run builds, by [`estimate`], before a pending probe is made whatever the clock says
+/// ([`Vm::tick`]): a program that builds this much is no short one.
+const PENDING_BUILT: usize = 1 << 20;
 
 /// Check points between two reads of the clock away from a leaf (#8064). The clock is also read
 /// at the end of every leaf ([`Vm::check_clock`]), whose one evaluation can run for as long as
@@ -809,6 +866,7 @@ pub(super) fn run<'e>(
 ) -> R {
     let limits = Limits {
         memory: memory_probe(),
+        lazy: probe_pending().then_some(make_probe as fn() -> Option<MemoryProbe>),
         ..SHIPPED
     };
     run_within(limits, it, program, input, on_value)
@@ -874,6 +932,7 @@ impl<'c, 'e> Vm<'c, 'e> {
         if spare.sampler.failures >= PROBE_FAILURES {
             // An earlier document gave the probe up; so does this one.
             limits.memory = None;
+            limits.lazy = None;
         }
         Self {
             it,
@@ -909,9 +968,11 @@ impl<'c, 'e> Vm<'c, 'e> {
     }
 
     /// A check point of the memory bound (#8064), counting down to a read of the clock
-    /// ([`Sampler`]). Asked at every call (a tail jump included), append and store, after every
-    /// leaf, and after an operator or `setpath` that builds a container or a string: wherever the
-    /// run can come to hold more. Cannot underflow: the count is reset before it reaches zero.
+    /// ([`Sampler`]). Asked at every append and store, after every leaf, and after an operator or
+    /// `setpath` that builds a container or a string: wherever the run can come to hold more. A
+    /// call is none: it holds nothing new but its frame and slots, whose stacks are read at each
+    /// growth ([`Vm::growth_fits`]), and a loop of calls that builds nothing pays for no check
+    /// point. Cannot underflow: the count is reset before it reaches zero.
     #[inline(always)]
     fn check_memory(&mut self) -> Result<(), Raise> {
         if self.sampler.left <= 1 {
@@ -978,7 +1039,7 @@ impl<'c, 'e> Vm<'c, 'e> {
     #[inline(always)]
     fn check_clock(&mut self) -> Result<(), Raise> {
         #[cfg(feature = "std")]
-        if self.limits.memory.is_some() {
+        if self.limits.memory.is_some() || self.limits.lazy.is_some() {
             let leaves = self.sampler.leaves.wrapping_sub(1);
             self.sampler.leaves = leaves;
             if leaves == 0 || ticks::now().wrapping_sub(self.sampler.ticked) >= self.sampler.per_ms
@@ -1006,44 +1067,82 @@ impl<'c, 'e> Vm<'c, 'e> {
             self.sampler.leaf_clocks += 1;
         }
         let clock = std::time::Instant::now();
-        if self
-            .sampler
-            .at
-            .map_or(true, |at| clock.duration_since(at) >= SAMPLE_PERIOD)
-        {
-            self.sampler.at = Some(clock);
-            self.sampler.left = CLOCK_EVERY;
-            return self.sample();
+        match self.sampler.at {
+            // The clock starts at the run's first read of it, and the first sample comes a
+            // period later, so a run shorter than that samples nothing.
+            None => self.sampler.at = Some(clock),
+            Some(at) if clock.duration_since(at) >= SAMPLE_PERIOD => {
+                self.sampler.at = Some(clock);
+                self.sampler.left = CLOCK_EVERY;
+                return self.sample_due();
+            }
+            Some(_) => {}
         }
         Ok(())
     }
 
-    /// The clock's turn: sample the process's memory if there was no sample yet, if a
-    /// [`SAMPLE_PERIOD`] has passed since the last one, or if what was built since may have spent
-    /// half the room it left. Without a probe no check point does anything more: the count is
-    /// set as far off as it goes.
+    /// The clock's turn: sample the process's memory if a [`SAMPLE_PERIOD`] has passed since the
+    /// last sample (or, at the run's first read of the clock, since then), or if what was built
+    /// since may have spent half the room it left, or, while the probe is not made yet, more than
+    /// [`PENDING_BUILT`]. Without a probe no check point does anything more: the count is set as
+    /// far off as it goes.
     #[cold]
     #[inline(never)]
     fn tick(&mut self) -> Result<(), Raise> {
-        let Some(probe) = self.limits.memory else {
+        if self.limits.memory.is_none() && self.limits.lazy.is_none() {
             self.sampler.left = u32::MAX;
             return Ok(());
-        };
+        }
         self.sampler.left = CLOCK_EVERY;
-        let s = &self.sampler;
-        let due = s.last == 0 || s.built >= probe.limit.saturating_sub(s.last) / 2;
+        let built = self.sampler.built;
+        let due = match self.limits.memory {
+            Some(probe) => built >= probe.limit.saturating_sub(self.sampler.last) / 2,
+            None => built >= PENDING_BUILT,
+        };
         #[cfg(feature = "std")]
-        let clock = std::time::Instant::now();
-        #[cfg(feature = "std")]
-        let due = due
-            || s.at
-                .map_or(true, |at| clock.duration_since(at) >= SAMPLE_PERIOD);
+        let due = {
+            let clock = std::time::Instant::now();
+            let due = match self.sampler.at {
+                None => {
+                    self.sampler.at = Some(clock);
+                    due
+                }
+                Some(at) => due || clock.duration_since(at) >= SAMPLE_PERIOD,
+            };
+            if due {
+                self.sampler.at = Some(clock);
+            }
+            due
+        };
         if !due {
             return Ok(());
         }
-        #[cfg(feature = "std")]
+        self.sample_due()
+    }
+
+    /// Make the probe if it is pending ([`Limits::lazy`]): `true` when the run then has one. A
+    /// source that makes none leaves the run without, and the output bound stands.
+    #[cold]
+    #[inline(never)]
+    fn resolve_probe(&mut self) -> bool {
+        if let Some(make) = self
+            .limits
+            .lazy
+            .take()
+            .filter(|_| self.limits.memory.is_none())
         {
-            self.sampler.at = Some(clock);
+            self.limits.memory = make();
+            if self.limits.memory.is_none() {
+                self.sampler.left = u32::MAX;
+            }
+        }
+        self.limits.memory.is_some()
+    }
+
+    /// A sample that is due: made after the probe, if that is pending.
+    fn sample_due(&mut self) -> Result<(), Raise> {
+        if !self.resolve_probe() {
+            return Ok(());
         }
         self.sample()
     }
@@ -1071,6 +1170,7 @@ impl<'c, 'e> Vm<'c, 'e> {
             self.sampler.failures = self.sampler.failures.saturating_add(1);
             if self.sampler.failures >= PROBE_FAILURES {
                 self.limits.memory = None;
+                self.limits.lazy = None;
                 self.sampler.left = u32::MAX;
             }
             return None;
@@ -1079,6 +1179,18 @@ impl<'c, 'e> Vm<'c, 'e> {
         self.sampler.built = 0;
         self.sampler.last = now;
         Some(now)
+    }
+
+    /// The bytes the control stacks' blocks hold past what the run has filled: what they can come
+    /// to hold without a growth, and so without a reading ([`Vm::growth_fits`]).
+    fn unfilled(&self) -> usize {
+        fn room<T>(v: &Vec<T>) -> usize {
+            (v.capacity() - v.len()).saturating_mul(core::mem::size_of::<T>())
+        }
+        room(&self.data.data)
+            .saturating_add(room(&self.frames.data))
+            .saturating_add(room(&self.slots))
+            .saturating_add(room(&self.forks))
     }
 
     /// The bytes the control state holds, for [`BUDGET`]: the stacks, slots and fork points by
@@ -1204,13 +1316,28 @@ impl<'c, 'e> Vm<'c, 'e> {
     #[cold]
     #[inline(never)]
     fn growth_fits(&mut self, old: usize, memory: bool) -> bool {
+        if self.limits.memory.is_none() && (self.limits.lazy.is_none() || old < PENDING_BUILT) {
+            return true;
+        }
+        if !self.resolve_probe() {
+            return true;
+        }
         let Some(probe) = self.limits.memory else {
             return true;
         };
         let Some(now) = self.reading() else {
             return true;
         };
-        if now.saturating_add(old) <= probe.limit {
+        // A control stack's new block is filled as the run deepens, with no check point between
+        // (a call is none), and so are the room the other stacks have left: a stack's growth is
+        // let through only while the whole new block, twice the old, and that room fit. An
+        // accumulator's is filled by appends, each a check point.
+        let held = if memory {
+            old
+        } else {
+            old.saturating_mul(2).saturating_add(self.unfilled())
+        };
+        if now.saturating_add(held) <= probe.limit {
             return true;
         }
         // A stack's growth is a deep recursion's only when its own old block is what does not
@@ -1755,6 +1882,10 @@ impl<'c, 'e> Vm<'c, 'e> {
     #[inline(never)]
     fn charge_output(&mut self, owner: usize) -> Result<(), Raise> {
         let limit = self.limits.outputs;
+        if self.frames.data[owner].value.counts.emitted > limit {
+            // A probe still to be made is made here: past the output bound it decides.
+            self.resolve_probe();
+        }
         let counts = &mut self.frames.data[owner].value.counts;
         if counts.rounds == UNCOUNTED {
             counts.emitted |= HEARD;
@@ -1879,7 +2010,6 @@ impl<'c, 'e> Vm<'c, 'e> {
         if !self.room_for_call(f.nslots as usize) {
             return Err(self.call_refusal(func));
         }
-        self.check_memory()?;
         let caller = self.frames.data[cur as usize].value;
         let counts = if tail == Tail::No && f.loop_name.is_none() {
             Counts::fresh(func)
@@ -1982,7 +2112,6 @@ impl<'c, 'e> Vm<'c, 'e> {
         if !self.room_for_call(nslots) {
             return Err(self.call_refusal(func));
         }
-        self.check_memory()?;
         let top = self.frames.index as usize;
         let fr = self.frames.data[top].value;
         debug_assert_eq!(

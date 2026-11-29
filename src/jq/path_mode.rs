@@ -1617,6 +1617,17 @@ pub fn set_call_machine_memory(sample: fn() -> Option<usize>, limit: usize) {
     vm::set_memory_probe(vm::MemoryProbe { sample, limit });
 }
 
+/// [`set_call_machine_memory`], made only when a run of the machine first needs a sample: `source`
+/// answers the probe's `sample` and `limit` (`None` when the process's memory cannot be read),
+/// and is called at most once for the process. Until then the process reads no figure of itself
+/// for the machine, and a run keeps the output bound, as without a probe; a run too short to
+/// sample never calls it. `succinctly jq` installs its probe this way (#8064).
+#[doc(hidden)]
+#[cfg(feature = "std")]
+pub fn set_call_machine_memory_lazily(source: fn() -> Option<(fn() -> Option<usize>, usize)>) {
+    vm::set_memory_probe_source(source);
+}
+
 /// What [`observe_call_machine`]'s observer is told of (#7977).
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
