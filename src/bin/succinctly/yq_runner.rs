@@ -1388,7 +1388,9 @@ fn build_yq_source(
     bytes: &[u8],
     had_bom: bool,
 ) -> Result<YamlIndex<Vec<u64>>, succinctly::yaml::YamlError> {
-    let mut index = if had_bom {
+    // #8162: yq's `null` from an empty XML input has no header either (`-o=xml` writes nothing for
+    // it, where it writes `<!--` / `-->` for the header of an empty YAML input).
+    let mut index = if had_bom || is_xml_null_document(bytes) {
         YamlIndex::build_yq_after_bom(bytes)
     } else {
         YamlIndex::build_yq(bytes)
@@ -1397,6 +1399,11 @@ fn build_yq_source(
     // properties nodes have none.
     if transcoded_input() == Some(TranscodedInput::Props) {
         index.mark_style_less();
+    }
+    // #8162: yq's `null` from an empty XML input has no line or column, and a write over it prints
+    // no blank line, as over the empty document.
+    if is_xml_null_document(bytes) {
+        index.mark_synthesized_empty();
     }
     Ok(index)
 }
@@ -1700,6 +1707,17 @@ fn yq_text_decoder(codec: jq::TextCodec, bytes: &[u8]) -> std::result::Result<Ve
 /// only when the run read that one (#7212).
 static XML_INPUTS_READ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// The text a `-p xml` input reads as when its document has none: yq's XML decoder reads one
+/// document from every input, a `null` from one that is empty, blank or only comments, and prints
+/// that as an empty line (#8162). It is a document like any other, with its own file name and
+/// place on the command line, where an empty YAML input among several is none.
+const XML_NULL_DOCUMENT: &[u8] = b"\n";
+
+/// Whether `bytes`, read from an input of the run, are [`XML_NULL_DOCUMENT`] (#8162).
+fn is_xml_null_document(bytes: &[u8]) -> bool {
+    transcoded_input() == Some(TranscodedInput::Xml) && bytes == XML_NULL_DOCUMENT
+}
+
 /// A file read with `-p xml`: its YAML text, and its decoder comments registered for the XML encoder.
 fn decode_xml_input(
     raw: &[u8],
@@ -1718,6 +1736,9 @@ fn decode_xml_input(
         .map_err(|message| anyhow::anyhow!("bad file '{name}': {message}"))?;
     let first = XML_INPUTS_READ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
     jq::set_xml_decoder_comments(first.then_some(comments));
+    if text.is_empty() {
+        return Ok(XML_NULL_DOCUMENT.to_vec());
+    }
     Ok(text)
 }
 
@@ -16336,7 +16357,14 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             };
             let output = writer.take_buffered()?;
             if sink.halted().is_none() && sink.report_count() == reports_before_eval_all {
-                if resolve_run_input_format(args.input_format, &input_files) != InputFormat::Json {
+                // #8162: an XML first file with a `null` document holds no YAML to walk.
+                let xml_null_first = input_sources
+                    .first()
+                    .is_some_and(|(bytes, .., at)| *at == 0 && is_xml_null_document(bytes));
+                if !xml_null_first
+                    && resolve_run_input_format(args.input_format, &input_files)
+                        != InputFormat::Json
+                {
                     let original = std::fs::read(first)
                         .with_context(|| format!("failed to read file: {first}"))?;
                     let after_bom = original.starts_with(b"\xEF\xBB\xBF");
@@ -16863,6 +16891,12 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             // #5721: entered once the file is read, which is when the run learns whether
             // its document is the synthesized empty one (that has no file to name).
             let _file_index_scope = file_index_scope_for(file_index);
+            // #8162: over several files an empty XML one is left as it was. yq writes every result
+            // into the first file and leaves the others alone, where this loop writes each file its
+            // own results, which would write a later file that yq does not.
+            if input_files.len() > 1 && is_xml_null_document(&raw_bytes) {
+                continue;
+            }
             let (input_bytes, format, front_matter_body) =
                 apply_front_matter(raw_bytes, resolved_format, args.front_matter, file_path)?;
             // #1616: `-i` rewrites the file with the substitution only when
