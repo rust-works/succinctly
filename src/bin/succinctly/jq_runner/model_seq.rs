@@ -181,32 +181,43 @@ fn blank_between_values(bytes: &mut [u8]) {
 
 /// The whole-stream `--seq` read through the model (#7987, step 10a): what
 /// [`walk_stream_collecting_at`](crate::cli::jq_seq_reader::walk_stream_collecting_at) answers for a
-/// non-slurped stream read whole (a file under the windowed route's 16 KiB, a pipe that ends within
-/// its first 512 KiB, several files under 1 MiB in all, and a `-n` main loop over any of them), from
-/// jq 1.7.1's reader in its `--seq` mode over the sources as read, a mark included. Every value with
+/// stream read whole (a file under the windowed route's 16 KiB, a pipe that ends within its first
+/// 512 KiB, several files under 1 MiB in all, `-s`, and a `-n` main loop over any of them), from jq
+/// 1.7.1's reader in its `--seq` mode over the sources as read, a mark included. Every value with
 /// the place it was returned at, every fault with how many values came before it and where it was
 /// met (`emit` has the line jq prints and the offset of the byte, or
 /// [`AT_EOF`](crate::cli::jq_seq_reader::AT_EOF) for the end of input), and `collect_faults` keeps
 /// the faults for `input` to raise. A last file that did not open is one more source, an empty one,
 /// as jq's reader asks it for more before it is at its end (`unopened_tail`).
 ///
+/// Under `-s` (`slurp`) the session runs jq 1.7.1's `--slurp` loop: the values are the array's, the
+/// faults before it are said as they are met, the array's position is where the loop returned it,
+/// and what the reader meets after it (the end-of-input check of a value the last byte completed,
+/// #3003) is [`SeqStreamWalk::after_array`], not said here.
+///
 /// It holds the values' spans and one read's answers: the warnings go out as they are read.
-// `reads` is drained, not consumed: the buffer is the next step's.
-#[allow(clippy::iter_with_drain)]
 pub(super) fn walk_whole(
     raw_bytes: &[(Option<usize>, Vec<u8>)],
+    slurp: bool,
     collect_faults: bool,
     unopened_tail: bool,
     emit: &mut dyn FnMut(&str, usize),
 ) -> crate::cli::jq_seq_reader::SeqStreamWalk {
+    use super::reader_model::{Answer, Slurp};
     use crate::cli::jq_seq_reader::{seeded_line_base, SeqFault, SeqStreamWalk, AT_EOF};
-    use succinctly::jq::jv_parse::FaultPlace;
+    use succinctly::jq::jv_parse::{FaultPlace, Span};
     let mut sources: Vec<&[u8]> = raw_bytes.iter().map(|(_, raw)| raw.as_slice()).collect();
     if unopened_tail {
         sources.push(&[]);
     }
     let mut whole = super::reader_model::Whole::new(&sources);
-    let mut session = Session::resume(ReaderState::start(SEQ), &whole, &JQ_READER, SEQ);
+    let mut session: Session = Session::resume(ReaderState::start(SEQ), &whole, &JQ_READER, SEQ);
+    if slurp {
+        session = session.with_slurp(Slurp {
+            faults_are_values: false,
+            reads_to_close: false,
+        });
+    }
     // #7260: a resumed stream stands that many line breaks into the stream it resumes (the old gate's
     // hand-on, which the model's routes never make: 0 here).
     let base = seeded_line_base();
@@ -220,42 +231,66 @@ pub(super) fn walk_whole(
     let mut values = Vec::new();
     let mut locations = Vec::new();
     let mut faults = Vec::new();
-    let mut reads = Vec::new();
-    loop {
-        let stop = session.step(&mut whole, &mut reads);
-        for read in reads.drain(..) {
+    let mut after_array = Vec::new();
+    // Under `-s`, where the loop returned the array, once it has.
+    let mut slurped: Option<bool> = None;
+    let mut ended = false;
+    while !ended {
+        let stop = session.step_read(&mut whole, &mut |answer: Answer<Span>, _| {
+            let read = match answer {
+                Answer::Read(read) => read,
+                Answer::Slurped(at) => {
+                    slurped = Some(at.file.is_none());
+                    return;
+                }
+            };
             match read.item {
                 Item::Value(span) => {
+                    // After the array a `--seq` stream holds no value: the loop returns it at the
+                    // end of the input.
+                    debug_assert!(slurped.is_none(), "no value after the slurped array");
                     values.push((span.start, span.end));
-                    locations.push(place(read.at));
+                    if !slurp {
+                        locations.push(place(read.at));
+                    }
                 }
                 Item::Fault(fault) => {
                     let body = fault.message();
+                    let (source, line) = place(read.at);
+                    let recorded = SeqFault {
+                        body,
+                        values_before: values.len(),
+                        source,
+                        line,
+                        position_lost: read.at.file.is_none(),
+                    };
+                    if slurped.is_some() {
+                        after_array.push(recorded);
+                        return;
+                    }
                     let at = if fault.place == FaultPlace::Eof {
                         AT_EOF
                     } else {
                         fault.offset
                     };
-                    emit(&ignored_parse_error(&body), at);
+                    emit(&ignored_parse_error(&recorded.body), at);
                     if collect_faults {
-                        let (source, line) = place(read.at);
-                        faults.push(SeqFault {
-                            body,
-                            values_before: values.len(),
-                            source,
-                            line,
-                            position_lost: read.at.file.is_none(),
-                        });
+                        faults.push(recorded);
                     }
                 }
-                Item::End => return SeqStreamWalk::placed(values, locations, faults),
+                Item::End => ended = true,
             }
+        });
+        // Over whole sources every read is held; under `--seq` a broken mark resets the parser on
+        // every call, so it is never stuck.
+        debug_assert!(stop.is_none());
+        if stop.is_some() {
+            break;
         }
-        // Over whole sources the reader stops at a sync point; under `--seq` a broken mark resets
-        // the parser on every call, so it is never stuck.
-        debug_assert_eq!(stop, Stop::Synced);
-        if stop != Stop::Synced {
-            return SeqStreamWalk::placed(values, locations, faults);
-        }
+    }
+    if slurp {
+        SeqStreamWalk::slurped(values, faults, slurped.unwrap_or(true), after_array)
+    } else {
+        SeqStreamWalk::placed(values, locations, faults)
     }
 }

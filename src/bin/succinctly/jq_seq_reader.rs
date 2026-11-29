@@ -1161,6 +1161,7 @@ fn walk_stream_placing(
         locations,
         unplaced,
         values: reader.values,
+        after_array: Vec::new(),
     }
 }
 
@@ -1835,6 +1836,25 @@ impl SeqStreamWalk {
             slurp_position_lost: false,
             values,
             locations,
+            after_array: Vec::new(),
+        }
+    }
+
+    /// [`placed`](Self::placed) under `-s`: the values in the array, the faults met before it was
+    /// returned, whether its position was lost, and the faults met after it.
+    pub(crate) fn slurped(
+        values: Vec<(usize, usize)>,
+        faults: Vec<SeqFault>,
+        slurp_position_lost: bool,
+        after_array: Vec<SeqFault>,
+    ) -> Self {
+        Self {
+            unplaced: Vec::new(),
+            faults,
+            slurp_position_lost,
+            values,
+            locations: Vec::new(),
+            after_array,
         }
     }
 
@@ -2020,6 +2040,10 @@ pub(crate) struct SeqStreamWalk {
     /// the newlines of every `fgets` chunk read by then, the whole chunk
     /// holding it included ([`value_locations`]).
     pub(crate) locations: Vec<(usize, usize)>,
+    /// Under `-s`, the faults met after the array was returned, which jq 1.7.1 raises in a call after
+    /// the one that returned it (#3201, #3003): the reader model's walk (#7987, step 10a). Empty for
+    /// the old walk, which reads them before the array as jq 1.8.2 does (#7718).
+    pub(crate) after_array: Vec<SeqFault>,
 }
 
 /// [`SeqStreamWalk::slurp_position_lost`] on its own: literally

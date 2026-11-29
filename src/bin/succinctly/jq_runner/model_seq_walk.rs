@@ -434,7 +434,7 @@ mod tests {
                 .enumerate()
                 .map(|(i, s)| (Some(i), s))
                 .collect();
-            let expect = walk_whole(&raw, true, false, &mut |_, _| {});
+            let expect = walk_whole(&raw, false, true, false, &mut |_, _| {});
             let slices: Vec<&[u8]> = sources.iter().map(Vec::as_slice).collect();
             let mut session = {
                 let whole = Whole::new(&slices);

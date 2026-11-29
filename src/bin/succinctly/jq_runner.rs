@@ -8905,6 +8905,9 @@ fn read_inputs(
     // The walk's diagnostics, kept only where `input`/`inputs` raise them ([`seq_faults_queued`]):
     // each comes out in order with the values, where a plain run prints it as a warning.
     let mut seq_fault_errors: Vec<(usize, TrailingParseError)> = Vec::new();
+    // #7987 step 10a: under `-s` the reader model's walk returns the array where jq 1.7.1's slurp loop
+    // does, so what it meets after the array (#3201, #3003) is raised by the reads after it.
+    let mut seq_after_array: Vec<(usize, TrailingParseError)> = Vec::new();
     // #6584: a last file that did not open is one more source to jq's `--seq` readers, an empty one
     // they stand at, line 0. The walk's own `Tail` (#6588) places jq 1.7.1's final buffer there for
     // the positions; this source is where what is read past it is placed: the fault at
@@ -8988,6 +8991,7 @@ fn read_inputs(
                 } else if by_model {
                     model_seq::walk_whole(
                         &raw_bytes,
+                        args.slurp,
                         queue_faults,
                         unopened_tail && !seq_tail_pushed(&raw_bytes, files.len()),
                         &mut |warning, at| {
@@ -9040,6 +9044,7 @@ fn read_inputs(
                 seq_values = walk.values;
                 seq_value_locations = walk.locations;
                 seq_fault_errors = seq_fault_errors_of(walk.faults, &raw_bytes, args.slurp);
+                seq_after_array = seq_fault_errors_of(walk.after_array, &raw_bytes, false);
                 walk.slurp_position_lost
             }
         };
@@ -9052,6 +9057,7 @@ fn read_inputs(
         let walk = if seq_whole_by_model(args) {
             model_seq::walk_whole(
                 &raw_bytes,
+                args.slurp,
                 true,
                 unopened_tail && !seq_tail_pushed(&raw_bytes, files.len()),
                 &mut |_, _| {},
@@ -9069,6 +9075,7 @@ fn read_inputs(
         seq_value_locations = walk.locations;
         // `input`/`inputs` raise what a plain run only warns about (#5640).
         seq_fault_errors = seq_fault_errors_of(walk.faults, &raw_bytes, args.slurp);
+        seq_after_array = seq_fault_errors_of(walk.after_array, &raw_bytes, false);
         seq_slurp_position_lost = walk.slurp_position_lost;
     }
 
@@ -9741,6 +9748,21 @@ fn read_inputs(
     // #6019: whether `-n -s` read a stream with a fault the resuming way (below).
     let mut resume_slurp_done = false;
     let mut trailing_error: Option<TrailingParseError> = None;
+    // #7987 step 10a: a fault the reader model's `--seq -s` walk met after the array. Under `-n` the
+    // program's `input` raises it after the array; otherwise jq's main loop says it once the program
+    // has run on the array, by when its position is lost (#3201), and only the first can come.
+    for (_, fault) in seq_after_array {
+        if args.null_input {
+            resumed_errors.push((1, fault));
+        } else if trailing_error.is_none() {
+            trailing_error = Some(TrailingParseError {
+                source: NO_SOURCE,
+                line: UNKNOWN_LINE,
+                seq_warning: true,
+                ..fault
+            });
+        }
+    }
 
     // `--seq` (RFC 7464, #1571) and raw-input (`-R`, #1809): both can
     // genuinely join content across a file boundary -- real jq's own
@@ -10479,10 +10501,10 @@ fn stream_location(
 }
 
 /// Whether a `--seq` stream read whole as JSON texts is read by the reader model in its `--seq` mode
-/// ([`model_seq::walk_whole`], #7987 step 10a): without `-s`, whose array and its position are still
-/// the old reader's, and not with `SUCCINCTLY_READER_MODEL=0`.
-fn seq_whole_by_model(args: &JqCommand) -> bool {
-    !args.slurp && reader_model::enabled()
+/// ([`model_seq::walk_whole`], #7987 step 10a): not with `SUCCINCTLY_READER_MODEL=0`, which keeps
+/// the old reader until step 10b removes the switch.
+fn seq_whole_by_model(_args: &JqCommand) -> bool {
+    reader_model::enabled()
 }
 
 /// Whether `raw_bytes` already ends in the empty source of a last file that did not open (#6584),
