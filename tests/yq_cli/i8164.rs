@@ -18,9 +18,8 @@ const TWO_BS: &str = "b: 2\n---\nb: 3\n";
 
 /// `(filter, message)`: raises over the empty list, with and without `--eval-all`.
 const RAISES: &[(&str, &str)] = &[
-    // The issue's rows.
+    // The issue's row without `--eval-all`.
     ("select(.z) | .b line_comment = error(\"x\")", "x"),
-    (".z[] | .b line_comment = error(\"x\")", "x"),
     ("select(.z) | .b head_comment = error(\"x\")", "x"),
     ("select(.z) | .b foot_comment = error(\"x\")", "x"),
     ("select(.z) | .b comments = error(\"x\")", "x"),
@@ -60,12 +59,14 @@ fn a_metadata_write_over_an_empty_list_raises_its_right_side_error_8164() -> Res
     Ok(())
 }
 
-/// Without `--eval-all` (where `tag =` is refused, #2796), and through an iteration that keeps
-/// nodes (`--eval-all` only: the per-document route refuses a write behind `.[]`, #2679).
+/// `tag =` without `--eval-all` (it is refused under it, #2796), and a write behind an iteration
+/// under `--eval-all` only (without it a write behind `.z[]` is refused, #2679).
 #[test]
 fn a_metadata_write_over_an_empty_list_raises_on_the_other_shapes_8164() -> Result<()> {
     for (filter, args) in [
         ("select(.z) | .b tag = error(\"x\")", &[][..]),
+        // The issue's `--eval-all` row.
+        (".z[] | .b line_comment = error(\"x\")", &["--eval-all"][..]),
         (".z[] | .b style = error(\"x\")", &["--eval-all"][..]),
         (
             ".[] | select(.z) | .b line_comment = error(\"x\")",
