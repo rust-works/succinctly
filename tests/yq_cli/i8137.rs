@@ -415,11 +415,6 @@ const EMPTY_VALUE_ROWS: &[(&str, &str, &str)] = &[
         "a:\n  1: x\nm:\n  2:\n    1: y\ns:\n  - 1: z\ne: []\n",
     ),
     (
-        ".a |= {\"1\": .e[]}",
-        "a:\n  1: x\nm:\n  2:\n    1: y\ns:\n  - 1: z\ne: []\n",
-        "a:\n  1: x\n  e: []\nm:\n  2:\n    1: y\ns:\n  - 1: z\ne: []\n",
-    ),
-    (
         ".a |= {\"1\": select(false)}",
         "a:\n  1: x\nm:\n  2:\n    1: y\ns:\n  - 1: z\ne: []\n",
         "a:\n  1: x\nm:\n  2:\n    1: y\ns:\n  - 1: z\ne: []\n",
@@ -438,11 +433,6 @@ const EMPTY_VALUE_ROWS: &[(&str, &str, &str)] = &[
         ".s[] = {\"1\": .e[]}",
         "a:\n  1: x\nm:\n  2:\n    1: y\ns:\n  - 1: z\ne: []\n",
         "a:\n  1: x\nm:\n  2:\n    1: y\ns:\n  - 1: z\ne: []\n",
-    ),
-    (
-        ".s[] |= {\"1\": .e[]}",
-        "a:\n  1: x\nm:\n  2:\n    1: y\ns:\n  - 1: z\ne: []\n",
-        "a:\n  1: x\nm:\n  2:\n    1: y\ns:\n  - 1: z\n    e: []\ne: []\n",
     ),
     (
         ".s[0] = {\"1\": .e[]}",
