@@ -162,7 +162,8 @@ fn an_in_place_metadata_write_over_an_empty_list_keeps_the_file_8164() -> Result
 /// `(filter, stdout without --eval-all, stdout with it)`: still answered here where yq raises `x`,
 /// as before #8164 (recorded in `docs/compliance/yq/limitations.md`): a write inside a collect, a
 /// stage after the write without `--eval-all` (that route keeps no comments, so its writes are not
-/// resolved), and a right side the empty-list rule does not build (`error("x") + .b`).
+/// resolved), a right side the empty-list rule does not build (`error("x") + .b`), and a union
+/// branch over the empty list.
 const STILL_ANSWERS: &[(&str, &str, &str)] = &[
     (
         "[select(.z) | .b line_comment = error(\"x\")]",
@@ -175,6 +176,11 @@ const STILL_ANSWERS: &[(&str, &str, &str)] = &[
         "Error: x",
     ),
     ("select(.z) | .b line_comment = error(\"x\") + .b", "", ""),
+    (
+        "select(false) | (.b line_comment = error(\"x\"), 1)",
+        "1\n---\n1\n",
+        "1\n",
+    ),
 ];
 
 #[test]
