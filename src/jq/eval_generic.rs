@@ -129,6 +129,7 @@ use super::value::{
     jq_literal_int_to_f64, owned_value_eq, subarray_indices, NumberRepr, ObjectMapOf, OwnedValue,
     SharableString, Teardown,
 };
+use super::walk::{any_subexpr, search_subexpr, Visit};
 
 /// Recursion-depth ceiling for [`to_owned`]/[`to_owned_cursor`]/
 /// [`to_owned_with_comments`] (#998).
@@ -11892,6 +11893,116 @@ pub(crate) fn enter_every_document_read() -> EveryDocumentReadGuard {
 /// The RAII guard [`enter_every_document_read`] returns.
 pub(crate) type EveryDocumentReadGuard = every_document_read::Guard;
 
+/// yq's `with_entries` over an unexploded alias node is `has no keys` (#8174): whether the run's
+/// program may raise it. `std` only, like [`file_names`]; the CLI driver sets it, and without it
+/// `with_entries` reads the anchored value.
+#[cfg(any(feature = "std", test))]
+mod alias_refusal {
+    use std::cell::Cell;
+
+    thread_local! {
+        static CURRENT: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) fn get() -> bool {
+        CURRENT.with(Cell::get)
+    }
+
+    /// Restores the previous setting when dropped.
+    pub struct Guard(bool);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            CURRENT.with(|c| c.set(self.0));
+        }
+    }
+
+    pub(crate) fn enter(allowed: bool) -> Guard {
+        Guard(CURRENT.with(|c| c.replace(allowed)))
+    }
+}
+
+#[cfg(not(any(feature = "std", test)))]
+mod alias_refusal {
+    pub(crate) fn get() -> bool {
+        false
+    }
+
+    pub struct Guard;
+
+    pub(crate) fn enter(_allowed: bool) -> Guard {
+        Guard
+    }
+}
+
+/// Decide for `program` whether `with_entries` over an alias node raises, until the returned guard
+/// is dropped (#8174).
+pub(crate) fn enter_alias_refusal(program: &Expr) -> AliasRefusalGuard {
+    alias_refusal::enter(alias_nodes_stay_as_read(program))
+}
+
+/// The RAII guard [`enter_alias_refusal`] returns.
+pub(crate) type AliasRefusalGuard = alias_refusal::Guard;
+
+/// Whether an alias node this evaluator reads from the document is still an alias node to yq,
+/// wherever `program` reads it (#8174). Raising is only safe then, so anything in doubt is `false`.
+///
+/// yq changes nodes in place, so `explode(.) as $x | .y` and `(.y = {}) as $x | .y` read a node
+/// that is no longer an alias, where the cursor here still reads the input: any write (`explode` is
+/// one) is `false`. So is `parent`, which names the anchor's node after a step through an alias,
+/// where a variable bound to it resolves to the alias here, and `eval`, whose program is not seen.
+///
+/// A write inside a `with_entries` body (`.y | with_entries(.value = 2)`) changes the entries it
+/// builds, and in yq the nodes they hold, so it counts only where something can read such a node
+/// afterwards: a second `with_entries`, a comma or a `..`.
+fn alias_nodes_stay_as_read(program: &Expr) -> bool {
+    let writes = |e: &Expr| {
+        is_assignment_expr(e)
+            || matches!(
+                e,
+                Expr::Builtin(
+                    Builtin::Del(_)
+                        | Builtin::SetPath(..)
+                        | Builtin::DelPaths(_)
+                        | Builtin::SortKeys(_)
+                        | Builtin::SortKeysOneLevel
+                )
+            )
+    };
+    let unseen = |e: &Expr| {
+        matches!(
+            e,
+            Expr::Builtin(Builtin::Parent | Builtin::ParentN(_) | Builtin::EvalExpr(..))
+        )
+    };
+    let (mut calls, mut body_writes, mut rereads) = (0usize, false, false);
+    let in_doubt = search_subexpr(program, &mut |e| {
+        if writes(e) || unseen(e) {
+            return Visit::Found;
+        }
+        match e {
+            Expr::Builtin(Builtin::WithEntries(body)) => {
+                calls += 1;
+                if any_subexpr(body, &mut |e| {
+                    unseen(e) || matches!(e, Expr::MetaAssign { .. })
+                }) {
+                    return Visit::Found;
+                }
+                body_writes |= any_subexpr(body, &mut |e| writes(e));
+                // A `with_entries` inside the body reads the entries, which are not alias nodes
+                // here.
+                Visit::Skip
+            }
+            Expr::Comma(_) | Expr::RecursiveDescent | Expr::RecursiveDescentWithKeys => {
+                rereads = true;
+                Visit::Descend
+            }
+            _ => Visit::Descend,
+        }
+    });
+    !in_doubt && !(body_writes && (calls > 1 || rereads))
+}
+
 /// yq's `--security-disable-env-ops` and `--security-disable-file-ops` (#7025): the run's refusal
 /// of the operators that read the environment (`env`, `strenv`, `envsubst`) or a file (`load`,
 /// `load_str`, `load_base64`). `std` only, like [`file_names`]: there is no thread-local without it,
@@ -17995,6 +18106,18 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
         // downstream of a no-op navigation step (`. | line`) still resolves
         // a real position instead of falling to the `One`->`None` default.
         Expr::Identity => cursor.map_or(GenericResult::One(value), GenericResult::OneCursor),
+
+        // #8174 (yq mode): `with_entries` takes the alias node too, which has no keys, whatever
+        // its anchor holds. yq's message names the node's tag, and an alias has none.
+        Expr::Builtin(Builtin::WithEntries(_))
+            if S::TAG == EvalTag::Yq
+                && cursor
+                    .as_ref()
+                    .is_some_and(|c| c.document_has_aliases() && c.is_alias())
+                && alias_refusal::get() =>
+        {
+            GenericResult::Error(EvalError::new(" has no keys"))
+        }
 
         // #7111 (yq mode): `length`, a slice and `keys` read an unexploded alias node's own kind and
         // content, which is empty, where indexing, iteration and a field read through it to the
