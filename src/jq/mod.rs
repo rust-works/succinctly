@@ -217,6 +217,8 @@ pub use encoder_comments::{
 };
 pub use eval::{output_encoder_saw_truthy, reset_output_encoder_truthy};
 pub use eval::{set_yq_encoder_prefs, set_yq_text_decoder, YqEncoderPrefs, YqTextDecoder};
+// #8125: whether a container used as an object key is `""`.
+pub use eval::set_yq_container_keys;
 // #3046: the CLI facts `input_filename`/`get_search_list`/`get_jq_origin`/
 // `get_prog_origin` read.
 pub use eval::cli_context;
@@ -238,10 +240,11 @@ pub use parse_message::{
 };
 pub use parser::{
     collect_break_sites, collect_call_sites, collect_def_sites, collect_var_sites,
-    is_yq_map_over_the_list, parse, parse_program, parse_program_with_extra_shadowable_defs,
-    parse_program_with_extra_shadowable_defs_all, parse_program_with_mode,
-    parse_program_with_mode_and_extensions, parse_with_mode, parse_with_mode_and_extensions,
-    set_yq_string_interpolation, BreakSite, CallSite, DefSite, ParseError, ParserMode, VarSite,
+    is_yq_map_over_the_list, parse, parse_program, parse_program_spelling_yq_tilde_keys,
+    parse_program_with_extra_shadowable_defs, parse_program_with_extra_shadowable_defs_all,
+    parse_program_with_mode, parse_program_with_mode_and_extensions, parse_with_mode,
+    parse_with_mode_and_extensions, set_yq_string_interpolation, BreakSite, CallSite, DefSite,
+    ParseError, ParserMode, VarSite,
 };
 pub use resolve::{
     call_arity, resolve_all, resolve_all_jq, resolve_func_calls, resolve_func_calls_all, ModuleDef,

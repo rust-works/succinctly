@@ -14865,6 +14865,24 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         args.jq_extensions,
     )
     .map_err(|e| anyhow::anyhow!("parse error: {e}"))?;
+    // #8125: yq's `~` and container keys are nodes a string key only prints like, so they are
+    // read as keys only where nothing but the printer sees them. `--split-exp` reads each result.
+    let keys_reach_output =
+        args.split_exp.is_none() && jq::walk::yq_computed_keys_reach_output(&program.expr);
+    // A container key prints as `""` in JSON only: yq's YAML holds the container itself.
+    jq::set_yq_container_keys(
+        keys_reach_output
+            && args.output_format == OutputFormat::Json
+            && jq::walk::yq_container_keys_print_empty(&program.expr),
+    );
+    // Parsed once already, so this second reading of the same text cannot fail.
+    if keys_reach_output && filter_str.contains('~') {
+        if let Ok(spelled) =
+            jq::parse_program_spelling_yq_tilde_keys(&filter_str, args.jq_extensions)
+        {
+            program = spelled;
+        }
+    }
 
     // #8162: whether an empty XML input is a document in this run, decided before any is read.
     let xml_null_is_document = string_format == Some(TranscodedInput::Xml)

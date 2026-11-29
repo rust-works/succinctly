@@ -1604,6 +1604,82 @@ pub(crate) fn count_subexpr(expr: &Expr, pred: &mut dyn FnMut(&Expr) -> bool, ca
     go(expr, pred, cap, &mut Memo::new())
 }
 
+/// Whether every object `expr` builds with a computed key goes to the output as built (#8125).
+///
+/// Such an object is the filter's own answer, possibly through parentheses, unions, a collection,
+/// an object value, a binding's body, a later pipe stage, or the right side of `=` or `|=`.
+///
+/// yq's `~` and container keys are nodes of their own, which a string key only prints like: a later
+/// stage (`| keys`, `| .null`, `+`) can tell the two apart, the printer cannot. Anything not named
+/// above answers `false` when it holds such an object.
+pub fn yq_computed_keys_reach_output(expr: &Expr) -> bool {
+    match expr {
+        // A bare entry (#2783) collects its entries' objects into one, which merges them.
+        Expr::Object(entries) if !entries.iter().any(|e| matches!(e.key, ObjectKey::Bare)) => {
+            entries.iter().all(|entry| {
+                let key_builds_none = match &entry.key {
+                    ObjectKey::Expr(key) => !builds_computed_key(key),
+                    ObjectKey::Literal(_) | ObjectKey::Bare => true,
+                };
+                key_builds_none && yq_computed_keys_reach_output(&entry.value)
+            })
+        }
+        Expr::Paren(inner) | Expr::Array(inner) => yq_computed_keys_reach_output(inner),
+        Expr::Comma(branches) => branches.iter().all(yq_computed_keys_reach_output),
+        Expr::Pipe(stages) => match stages.split_last() {
+            Some((last, before)) => {
+                !before.iter().any(builds_computed_key) && yq_computed_keys_reach_output(last)
+            }
+            None => true, // patchcov: coverage tolerate-line reason="unreachable: the parser builds no empty pipe"
+        },
+        // A write as the binding's source is a filter yq refuses to parse (`.x = 1 as $y | ...`).
+        Expr::As { expr, body, .. } => {
+            !builds_computed_key(expr) && !writes(expr) && yq_computed_keys_reach_output(body)
+        }
+        Expr::Assign { path, value } => {
+            !builds_computed_key(path) && yq_computed_keys_reach_output(value)
+        }
+        Expr::Update { path, filter } => {
+            !builds_computed_key(path) && yq_computed_keys_reach_output(filter)
+        }
+        other => !builds_computed_key(other),
+    }
+}
+
+/// Whether `expr` holds an assignment anywhere.
+fn writes(expr: &Expr) -> bool {
+    any_subexpr(expr, &mut |node| {
+        matches!(
+            node,
+            Expr::Assign { .. }
+                | Expr::Update { .. }
+                | Expr::CompoundAssign { .. }
+                | Expr::AlternativeAssign { .. }
+        )
+    })
+}
+
+/// Whether `expr` holds an object construction with a computed key anywhere.
+fn builds_computed_key(expr: &Expr) -> bool {
+    any_subexpr(expr, &mut |node| {
+        matches!(node, Expr::Object(entries)
+            if entries.iter().any(|e| matches!(e.key, ObjectKey::Expr(_))))
+    })
+}
+
+/// Whether yq prints every container `expr` can use as an object key as `""` in JSON (#8125).
+///
+/// One it does not: a mapping that grew from a `{}` literal keeps `{}` as its text there
+/// (`{} as $m | {($m): 1}` is `{"{}": 1}`), through merges and writes, which the value does not
+/// record. So a filter with a `{}` literal, or one that can read more filter text (`eval`), answers
+/// `false`.
+pub fn yq_container_keys_print_empty(expr: &Expr) -> bool {
+    !any_subexpr(expr, &mut |node| {
+        matches!(node, Expr::Object(entries) if entries.is_empty())
+            || matches!(node, Expr::Builtin(Builtin::EvalExpr(..)))
+    })
+}
+
 /// Whether `expr` mentions a given builtin anywhere in the tree.
 ///
 /// The common case of [`any_subexpr`]: `contains_builtin(e, |b| matches!(b,

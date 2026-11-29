@@ -56495,9 +56495,8 @@ fn test_owned_identity_pipe_carries_control_and_prefix_2495() -> Result<()> {
 /// $ succinctly yq -n '{(0): 1}'  Error: Cannot use number (0) as object key  (was, exit 1)
 /// ```
 ///
-/// Array/object keys are a separate, much odder quirk (any non-empty
-/// array/object key collapses to `""`, confirmed live) and are deliberately
-/// left raising -- not part of this issue's scope. jq 1.7.1 raises
+/// Array/object keys are a separate quirk (yq prints one as `""` in JSON, which #8125 follows,
+/// and `{({}): 1}` as `{"{}":1}`, which still raises). jq 1.7.1 raises
 /// unconditionally for every scalar row above, so jq mode is untouched.
 ///
 /// Fixed as `eval::yq_object_key_stringify`, consulted by
@@ -56519,8 +56518,10 @@ fn test_yq_object_construction_scalar_key_stringify_2508() -> Result<()> {
         assert_eq!(output.trim(), expected, "`{filter}`");
     }
 
-    // Array/object keys are out of this issue's scope -- still raise.
-    for filter in ["{([1,2]): 1}", "{({}): 1}"] {
+    // A container key printed as JSON (#8125); as YAML, and for a `{}` literal, it still raises.
+    let (output, code) = run_yq_stdin("{([1,2]): 1}", "", args)?;
+    assert_eq!((output.trim(), code), (r#"{"":1}"#, 0));
+    for (filter, args) in [("{([1,2]): 1}", &["-n"][..]), ("{({}): 1}", &args[..])] {
         let (_out, stderr, code) = run_yq_stdin_with_stderr(filter, "", args)?;
         assert_ne!(code, 0, "`{filter}` should still error");
         assert!(
