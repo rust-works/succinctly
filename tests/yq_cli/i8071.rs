@@ -23,6 +23,7 @@ const FOLD: &str =
 const AL: &str = "m: {a: \"z\" # ma\n}\ns:\n  - &t first # t0\nr: *t # rc\n";
 const NUL: &str = "a: &x 5 # ax\nb: \"q\" # bc\nr: *x\nc: old # cc\nn: ~ # nc\n";
 const MULTI: &str = "a: \"1\" # a1\nb: x # b1\n---\na: 2 # a2\nb: \"y\" # b2\n";
+const MAP_OVER_SEQ: &str = "a: &x 5\nm: [p, q]\no: {\"1\": *x}\n";
 const STYLES: &str =
     "c: 'old' # cc\ns:\n  - first # t0\n  - \"second\" # t1\nf: {a: 1} # fc\ng: [1, 2]\n";
 
@@ -114,14 +115,18 @@ fn test_index_on_a_mapping_names_its_key_8071() -> Result<()> {
     ])
 }
 
-/// A comma with a literal in it is still a comma of targets: an absent source writes nothing there
-/// in yq, so the target keeps the alias it holds, as `(.c, .d) = .nope` does.
+/// A comma with a literal in it leaves alias marks to the alias pass as before #8071: an absent
+/// source writes nothing in yq, so the target keeps the alias it holds, and a present source that is
+/// no alias replaces it.
 #[test]
 fn test_literal_comma_target_keeps_a_stale_alias_8071() -> Result<()> {
     check(&[
         ("(.c, 1) = .nope", STALE, "a: &x 5\nc: *x # cc\n"),
         ("(.c, .d) = .nope", STALE, "a: &x 5\nc: *x # cc\nd: null\n"),
         ("(1, .c) = .nope", STALE, "a: &x 5\nc: *x # cc\n"),
+        ("(.c, 1) = .a", STALE, "a: &x 5\nc: 5 # cc\n"),
+        ("(.c, 1) = 5", STALE, "a: &x 5\nc: 5 # cc\n"),
+        ("(.c, 1) = .a + 0", STALE, "a: &x 5\nc: 5 # cc\n"),
     ])
 }
 
@@ -196,4 +201,16 @@ fn test_comma_on_the_right_side_over_several_documents_8071() -> Result<()> {
         ("a: \"1\"\nb: x\nc: y\n---\na: 2\nb: y\nc: y\n", 0)
     );
     Ok(())
+}
+
+/// An index on a mapping names its key for the comment copy only: the alias pass reads the target
+/// against the finished document as before #8071, so a write that turns `m` into a mapping keeps
+/// the alias the copied mapping holds.
+#[test]
+fn test_index_on_a_mapping_leaves_alias_marks_as_they_were_8071() -> Result<()> {
+    check(&[(
+        "(.m, .m[1]) = .o",
+        MAP_OVER_SEQ,
+        "a: &x 5\nm: {\"1\": *x}\no: {\"1\": *x}\n",
+    )])
 }
