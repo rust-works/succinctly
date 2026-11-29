@@ -129113,7 +129113,7 @@ mod tests {
         is("\"a\" + (.b | strenv(X))", "\"a\" + strenv(X)");
         is(". as $t | now", "now");
         is("with_dtf(strenv(X); \"x\")", "with_dtf(strenv(X); \"x\")");
-        is("with_dtf(\"2006\"; [now])", "with_dtf(\"2006\"; [])");
+        is("with_dtf(strenv(X); [now])", "with_dtf(strenv(X); [])");
         is(
             "with_dtf(strenv(X); .a, \"x\")",
             "with_dtf(strenv(X); \"x\")",
