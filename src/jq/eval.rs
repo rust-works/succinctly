@@ -73383,7 +73383,10 @@ fn apply_pattern_bindings(expr: &Expr, bindings: &[PatternBinding]) -> Expr {
 /// with no origin -- the safe direction (a refusal, never a fabrication);
 /// the shapes that costs are listed with the refuse-only rows in
 /// `docs/compliance/jq/limitations.md`.
-fn is_pure_navigation(source: &Expr) -> bool {
+///
+/// The yq parser asks it too (#8078): a `with_dtf` body of this grammar reads no layout, so the
+/// call is the parenthesis it stands for (`yq_with_dtf_that_only_navigates`).
+pub(crate) fn is_pure_navigation(source: &Expr) -> bool {
     !any_subexpr(source, &mut |e| !is_pure_navigation_node(e))
 }
 
