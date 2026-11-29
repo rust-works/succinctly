@@ -8519,6 +8519,13 @@ These rows differ:
   A comment-only file's comment is lost (`.a = 1` prints `a: 1`, where yq prints `# c` above it, and `head_comment` is empty where yq's is `c`).
   `-o toml`, `-o csv` and `-o tsv` print it as `null` where yq prints an empty line, as over any empty input.
   Under `--eval-all`, a filter beyond a bare navigation (`ea 'select(. == null)'`), and `-o props`, `-o ini` and `-o shell`, print it as `null` too, and `line` and `column` answer `1` or `2` over it, where yq answers `0`.
+- **Some filters in a run that only prints answer further from yq than they did before that `null` was read** ([#8162](https://github.com/rust-works/succinctly/issues/8162)).
+  In the rows below `a.xml` is `<a>1</a>`, `b.xml` is `<b><c>2</c></b>`, and `e.xml` and `e2.xml` are empty.
+  A filter that parses the `null` now fails: `from_xml e.xml a.xml` exits 1 with `invalid XML: Encountered chardata [null] outside of XML node`, where yq prints nothing.
+  `ea 'del(.a | parent) | del(.)' a.xml b.xml` prints `<a>1</a>`, where yq prints nothing: `ea 'del(.a | parent)'` removes no document here, where yq removes `a.xml`'s, and deleting every document at the next `del(.)` hid that.
+  A value made from the `null` prints as `null`, or once for each document: `to_string e.xml a.xml` prints `null` ahead of the text of `a.xml`, `alias e.xml a.xml` prints `null`, `-o=yaml first e.xml e2.xml` prints two, `del(.) // "d"` over `e.xml e2.xml` prints `dd`, `@csv` over them prints `nullnull`, and `ea -o=yaml 'null | del((.))' e.xml a.xml` prints two where yq prints one.
+  For the same reason `from_json` prints `null` ahead of the `EOF` error yq raises with no output, `ea -o=yaml 'split_doc | [del(.)]' a.xml e.xml` prints `[]` twice, and `ea '[.] | .[-1] | first' a.xml e.xml` exits 0 where yq exits 1.
+  A write form that is refused here is refused over the `null` too: `-o=csv '. head_comment="h"' e.xml e2.xml` exits 1, and so does `. tag="!!str", .,.` over them.
 - `--front-matter` with an explicit `-p xml` is refused (`--front-matter and --input-format xml are incompatible`), where yq decodes the front matter as XML.
 - yq's warning that `-o auto` defaults to YAML when `-p xml` is explicit is not written.
 

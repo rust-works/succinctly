@@ -276,6 +276,47 @@ fn a_wrapped_del_of_the_root_prints_no_null_document_8162() -> Result<()> {
     Ok(())
 }
 
+/// Rows where a run that only prints answers further from yq than before the `null` document was
+/// read (limitations.md), one of each kind: these are not yq's.
+#[test]
+fn printing_runs_that_answer_further_from_yq_8162() -> Result<()> {
+    const BC: &str = "<b><c>2</c></b>\n";
+    // yq prints nothing and exits 0: its `from_xml` has no `null` text to parse.
+    let (dir, names) = write_files("xml", &["", A])?;
+    let (out, err, code) = run(&dir, &[], "from_xml", &names, "")?;
+    assert_eq!((out.as_str(), code), ("", Some(1)), "{err}");
+    assert!(
+        err.contains("invalid XML: Encountered chardata [null] outside of XML node"),
+        "{err}"
+    );
+    // yq prints nothing: its `del(.a | parent)` removes the first document, ours none.
+    expect(&["ea"], "del(.a | parent) | del(.)", &[A, BC], A)?;
+    expect(
+        &["ea"],
+        "del(.a | parent)",
+        &[A, BC],
+        "<a>1</a>\n<b>\n  <c>2</c>\n</b>\n",
+    )?;
+    // yq prints the text of `a` alone.
+    expect(&[], "to_string", &["", A], "nulla: &#34;1&#34;")?;
+    // yq prints two empty lines.
+    let (dir, names) = write_files("xml", &["", ""])?;
+    let (out, err, code) = run(&dir, &["-o=csv"], ". head_comment=\"h\"", &names, "")?;
+    assert_eq!((out.as_str(), code), ("", Some(1)), "{err}");
+    Ok(())
+}
+
+/// Over non-empty files too, a `del()` after a write removes the last document alone, as in yq.
+#[test]
+fn eval_all_del_after_a_write_removes_the_last_document_8162() -> Result<()> {
+    expect(
+        &["ea"],
+        "(.x = 1) | del(.)",
+        &[A, "<b><c>2</c></b>\n"],
+        "<a>1</a>\n<x>1</x>\n",
+    )
+}
+
 /// Runs a writing command and returns its exit status and what each file holds afterwards.
 fn writes(flags: &[&str], filter: &str, files: &[&str]) -> Result<(Option<i32>, Vec<String>)> {
     let (dir, names) = write_files("xml", files)?;
