@@ -33,9 +33,6 @@ const RAISES: &[(&str, &str)] = &[
         "x",
     ),
     ("select(.z) | (.b line_comment = error(\"x\"))", "x"),
-    ("[select(.z) | .b line_comment = error(\"x\")]", "x"),
-    // A stage after the write never runs.
-    ("select(.z) | .b line_comment = error(\"x\") | 1", "x"),
     // A second write after one whose right side answers nothing, and a union branch.
     (
         "select(.z) | .b line_comment = .c | .d line_comment = error(\"x\")",
@@ -161,5 +158,102 @@ fn an_in_place_metadata_write_over_an_empty_list_keeps_the_file_8164() -> Result
         ),
         ("", "Error: x", 1, "b: 2\n", "b: 3\n")
     );
+    Ok(())
+}
+
+/// `(filter, stdout without --eval-all, stdout with it)`: still answered here where yq raises `x`,
+/// as before #8164 (recorded in `docs/compliance/yq/limitations.md`): a write inside a collect, a
+/// stage after the write without `--eval-all` (that route keeps no comments, so its writes are not
+/// resolved), and a right side the empty-list rule does not build (`error("x") + .b`).
+const STILL_ANSWERS: &[(&str, &str, &str)] = &[
+    (
+        "[select(.z) | .b line_comment = error(\"x\")]",
+        "[]\n[]\n",
+        "[]\n",
+    ),
+    (
+        "select(.z) | .b line_comment = error(\"x\") | 1",
+        "1\n1\n",
+        "Error: x",
+    ),
+    ("select(.z) | .b line_comment = error(\"x\") + .b", "", ""),
+];
+
+#[test]
+fn the_shapes_8164_leaves_answer_as_before_8164() -> Result<()> {
+    for (filter, each, together) in STILL_ANSWERS {
+        for (args, expected) in [(&[][..], each), (&["--eval-all"][..], together)] {
+            let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, TWO_BS, args)?;
+            let got = if code == 0 {
+                (stdout.as_str(), stderr.as_str(), code)
+            } else {
+                ("", stderr.trim_end(), code)
+            };
+            let want = match expected.strip_prefix("Error: ") {
+                Some(_) => ("", *expected, 1),
+                None => (*expected, "", 0),
+            };
+            assert_eq!(got, want, "{filter} {args:?}");
+        }
+    }
+    Ok(())
+}
+
+/// A pipe with a metadata write and a parenthesised stage before a `key`, which the #8169 review
+/// found aborting with a stack overflow in an earlier version of this change: it answers nothing,
+/// as yq and main do, and `-i` empties the file as they do.
+#[test]
+fn a_metadata_write_before_a_parenthesised_stage_and_key_answers_nothing_8164() -> Result<()> {
+    let filter = "1 | map(.) | (.) | .c style = \"\" | key";
+    for args in [&[][..], &["--eval-all"][..]] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, "b: 2\n", args)?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            ("", "", 0),
+            "{args:?}"
+        );
+    }
+    let first = file("b: 2\n")?;
+    let (stdout, stderr, code) = run_yq_files(filter, &[first.path()], &["-i"])?;
+    assert_eq!(
+        (
+            stdout.as_str(),
+            stderr.as_str(),
+            code,
+            std::fs::read_to_string(first.path())?.as_str()
+        ),
+        ("", "", 0, "")
+    );
+    Ok(())
+}
+
+/// Thirty metadata writes over an empty list, each with a right side that answers: each is asked
+/// once (an earlier version of this change asked each one again per later write, 2^n), and an
+/// `error` in a write after them is still raised, as yq raises it.
+#[test]
+fn a_chain_of_metadata_writes_over_an_empty_list_is_asked_once_each_8164() -> Result<()> {
+    let chain: String = (0..30)
+        .map(|_| " | .b line_comment = (1 // error(\"x\"))")
+        .collect();
+    for (head, args) in [
+        (".z[]", &["--eval-all"][..]),
+        ("select(false)", &["--eval-all"][..]),
+        ("select(false)", &[][..]),
+    ] {
+        let answers = format!("{head}{chain}");
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(&answers, TWO_BS, args)?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            ("", "", 0),
+            "{head} {args:?}"
+        );
+        let raises = format!("{answers} | .d line_comment = error(\"x\")");
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(&raises, TWO_BS, args)?;
+        assert_eq!(
+            (stdout.as_str(), stderr.trim_end(), code),
+            ("", "Error: x", 1),
+            "{head} {args:?}"
+        );
+    }
     Ok(())
 }
