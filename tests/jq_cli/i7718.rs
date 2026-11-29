@@ -121,13 +121,13 @@ fn every_record_is_read_as_jq_1_8_2_reads_it_7718() -> Result<()> {
 }
 
 /// A byte-order mark that breaks off (`EF BB`, not UTF-8, so through a file). jq 1.8.2's empty last
-/// call's `parser_reset` wipes what the EOF branch would report; the reader model makes no such call
-/// (#7987 step 10a, #7971), so the report stands, as in jq 1.7.1: the first row is jq 1.7.1's
-/// (`/usr/bin/jq`; jq 1.8.2 prints `1` alone). jq 1.7.1 ended the second and third at the RS after
-/// the newline (#2998), printing `1` alone, which the profile's exception reads past, so the second
-/// is jq 1.8.2's and the third `succinctly jq`'s own: every record read, and the report kept (the
-/// windowed `--seq` routes have answered so since step 8). A last line that ends in a newline reads
-/// alike in both releases.
+/// call's `parser_reset` wipes what the EOF branch would report. With no RS in the stream jq 1.7.1
+/// reads the `2` itself and warns, and since #7987's step 10a the whole-stream routes follow it (the
+/// first row, `/usr/bin/jq`'s; jq 1.8.2 prints `1` alone). jq 1.7.1 ends the second and third at the
+/// RS after the newline (#2998), printing `1` alone; the profile reads past it as jq 1.8.2 does
+/// (#7718), wipe included (#8123), so the second, whose record completes, is jq 1.8.2's (`1`, `2`),
+/// and the third, whose record the wipe drops, is both releases' (`1`). A last line that ends in a
+/// newline reads alike in both releases.
 #[test]
 fn a_mark_that_breaks_off_keeps_the_eof_report_7718() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -138,11 +138,7 @@ fn a_mark_that_breaks_off_keeps_the_eof_report_7718() -> Result<()> {
             "jq: ignoring parse error: Potentially truncated top-level numeric value at EOF at line 1, column 3\n",
         ),
         (b"\xef\xbb\x1e1\n\x1e2 ", "\x1e1\n\x1e2\n", ""),
-        (
-            b"\xef\xbb\x1e1\n\x1e\"a",
-            "\x1e1\n",
-            "jq: ignoring parse error: Unfinished string at EOF at line 2, column 3\n",
-        ),
+        (b"\xef\xbb\x1e1\n\x1e\"a", "\x1e1\n", ""),
         (b"\xef\xbb1 2\n", "\x1e1\n\x1e2\n", ""),
     ] {
         let path = dir.path().join("m.seq");
