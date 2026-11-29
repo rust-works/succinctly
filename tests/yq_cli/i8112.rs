@@ -23,6 +23,7 @@ const ROWS: &[(&str, &str)] = &[
     (".a as $v | select(false) | {\"k\": $v}", "{\"k\":1}"),
     (".a as $v | select(false) | ($v + 1)", "2"),
     (".l as $v | select(false) | {\"k\": $v}", "{\"k\":[1,2]}"),
+    (". as $v | select(false) | {\"k\": $v.a}", "{\"k\":1}"),
     (
         "[.a, 2] as $v | select(false) | {\"k\": $v}",
         "{\"k\":[1,2]}",

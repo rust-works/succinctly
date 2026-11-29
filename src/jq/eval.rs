@@ -5977,13 +5977,14 @@ fn reemit_key_union(keys: &Expr) -> bool {
 /// value substitution put in its place (`substitute_bound_var_from`), which yq's
 /// `getVariableOperator` reads whatever the context holds, so over an empty context it is a value
 /// as a literal is: `.a as $v | select(false) | error($v)` raises `1` and `[1, 2] as $v |
-/// select(false) | {"k": $v}` is `{"k": [1, 2]}` in yq. That is a value bound from a node or a
-/// container, which substitution keeps as an [`Origin::Untracked`] frozen value; a scalar from any
-/// other source is already a literal. Not a snapshot of a position read (#7154's `fi` and `path`
-/// in a write's right side, [`Origin::Snapshot`]), which reads the node and so answers nothing
-/// there, nor a binding of `.` itself, which is one such snapshot too.
+/// select(false) | {"k": $v}` is `{"k": [1, 2]}` in yq. Such a value records where it was bound
+/// ([`Tracked::node`]): a node of the document, or no position for a container that stands at
+/// none; a scalar from no node is already a literal. A frozen value with no node is not a variable:
+/// a `file_index`, `filename` or `path` read in a write's right side resolves to one (#7154), and
+/// it reads the node, so it answers nothing over an empty context (`.k = (select(fi == 0) | fi)`
+/// writes `k: null` to the other files in yq).
 fn reemit_outer_value(expr: &Expr) -> bool {
-    matches!(expr, Expr::TrackedVar(tracked) if matches!(tracked.origin, Origin::Untracked))
+    matches!(expr, Expr::TrackedVar(tracked) if tracked.node.is_some())
 }
 
 /// The stages yq builds once that are a computed object key after an empty stage (#8075): `now`
@@ -86609,6 +86610,16 @@ pub(crate) fn substitute_bound_var_from<S: EvalSemantics>(
 ) -> Expr {
     #[cfg(test)]
     BOUND_BODY_COPIES.with(|n| n.set(n.get() + 1));
+    // #8112: in yq mode a container bound from no node is kept as the value it is, standing at no
+    // position (the owned identity pipe's `unplaced`, #8039), not rebuilt as a constructor: yq reads
+    // a variable as its value whatever the context holds, and after an empty stage a rebuilt
+    // `[1, 2]` would be a collect over that empty context (`[]`), where `[1, 2] as $v |
+    // select(false) | {"k": $v}` is `{"k": [1, 2]}` in yq. The node is what tells the rewrite the
+    // value is a variable's ([`reemit_outer_value`]).
+    let node = node.or_else(|| {
+        (S::TAG == EvalTag::Yq && matches!(bound, OwnedValue::Array(_) | OwnedValue::Object(_)))
+            .then(super::eval_generic::unplaced_bind_origin)
+    });
     substitute_bound_var_at(
         bind_expr,
         body,
@@ -86618,11 +86629,7 @@ pub(crate) fn substitute_bound_var_from<S: EvalSemantics>(
         None,
         node,
         S::TAG == EvalTag::Jq,
-        // #8112: in yq mode a container is kept as the value it is too, not rebuilt as a
-        // constructor, because yq reads a variable as its value whatever the context holds: after
-        // an empty stage a rebuilt `[1, 2]` would be a collect over that empty context (`[]`), where
-        // `[1, 2] as $v | select(false) | {"k": $v}` is `{"k": [1, 2]}` in yq.
-        S::EQUALITY_SHORT_CIRCUITS_ON_IDENTITY || S::TAG == EvalTag::Yq,
+        S::EQUALITY_SHORT_CIRCUITS_ON_IDENTITY,
     )
 }
 

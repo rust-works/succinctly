@@ -44723,6 +44723,21 @@ fn owned_child_token(parent: u64, component: &OwnedValue) -> u64 {
 /// A fresh [`OwnedIdentity::root`] token -- a process-wide counter, the
 /// same shape `Frame`'s `NEXT_INVOCATION` uses (`eval.rs`), so it works
 /// under `no_std` too.
+/// Where a value bound from no node stands: nowhere, as a value an owned identity rule detached
+/// ([`OwnedIdentity::unplaced`], #8039). `substitute_bound_var_from` gives a yq-mode container
+/// bound from no node this origin (#8112).
+pub(crate) fn unplaced_bind_origin() -> BindOrigin {
+    BindOrigin::Owned {
+        base: None,
+        chain: Vec::new(),
+        key_node: false,
+        exact: false,
+        root: fresh_owned_root(),
+        navigated: false,
+        unplaced: true,
+    }
+}
+
 fn fresh_owned_root() -> u64 {
     // `AtomicUsize` rather than `AtomicU64` so targets without 64-bit
     // atomics still build (#2042 review) -- the same rule `NEXT_INVOCATION`
