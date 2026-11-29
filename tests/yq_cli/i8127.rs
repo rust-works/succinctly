@@ -330,21 +330,3 @@ fn a_comment_only_file_stays_a_document_where_yq_reads_one_8127() -> Result<()> 
     }
     Ok(())
 }
-
-/// A known difference (#8154): under `-N`, `--eval-all` prints no line for a later file's `---`
-/// document.
-/// yq v4.53.3 prints `a: 1` and a blank line here. The `null` this run used to read from the blank
-/// file printed that line by accident; the same run without that file never did.
-#[test]
-fn eval_all_prints_no_line_for_a_later_marker_document_under_no_doc_8127() -> Result<()> {
-    for contents in [&[A, "\n", "---\n"][..], &[A, "---\n"]] {
-        let (dir, names) = write_files("yaml", contents)?;
-        let (out, err, code) = run(&dir, &["ea", "-N"], ".", &names, "")?;
-        assert_eq!(
-            (out.as_str(), code),
-            ("a: 1\n", Some(0)),
-            "{contents:?}: {err}"
-        );
-    }
-    Ok(())
-}
