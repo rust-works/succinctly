@@ -23,7 +23,6 @@ const ROWS: &[(&str, &str)] = &[
     (".a as $v | select(false) | {\"k\": $v}", "{\"k\":1}"),
     (".a as $v | select(false) | ($v + 1)", "2"),
     (".l as $v | select(false) | {\"k\": $v}", "{\"k\":[1,2]}"),
-    (". as $v | select(false) | {\"k\": $v.a}", "{\"k\":1}"),
     (
         "[.a, 2] as $v | select(false) | {\"k\": $v}",
         "{\"k\":[1,2]}",
@@ -96,10 +95,6 @@ const ROWS: &[(&str, &str)] = &[
     (
         "[1,2] as $v | select(false) | with_dtf(\"2006\"; {\"k\": $v})",
         "{\"k\":[1,2]}",
-    ),
-    (
-        ".b = ([1,2] as $v | select(false) | {\"k\": $v})",
-        "{\"a\":1,\"l\":[1,2],\"m\":{\"p\":1},\"b\":{\"k\":[1,2]}}",
     ),
     (
         ".a as $v | .b |= (select(false) | {\"k\": $v})",

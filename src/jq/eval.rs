@@ -5498,11 +5498,9 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
         return None;
     }
     match super::eval_generic::strip_parens(expr) {
-        // #8112: a variable bound outside the expression reaches it as the value it was bound to
-        // (`substitute_bound_var_from`), which yq reads whatever the context holds, as a literal:
-        // `.a as $v | select(false) | error($v)` raises `1` and `[1, 2] as $v | select(false) |
-        // {"k": $v}` is `{"k": [1, 2]}` in yq.
-        lit @ (Expr::Literal(_) | Expr::TrackedVar(_)) => Some(lit.clone()),
+        lit @ Expr::Literal(_) => Some(lit.clone()),
+        // #8112: a variable bound outside the expression is a value, as a literal is.
+        outer @ Expr::TrackedVar(_) if reemit_outer_value(outer) => Some(outer.clone()),
         Expr::Var(name) if scope.bound.contains(&name.as_str()) => Some(Expr::Var(name.clone())),
         // #8044: yq's `variableLoopSingleChild` (`operator_variables.go`, v4.53.3) evaluates the
         // source over the context, then the body over that same context once per source output
@@ -5680,9 +5678,8 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
                             // stringifies when it is built, as it does over a context with nodes
                             // (`select(false) | ("x" as $y | {$y: 1})` is `{"x": 1}`).
                             // #8112: and so is one bound outside the expression.
-                            var @ (Expr::Var(_) | Expr::TrackedVar(_)) => {
-                                ObjectKey::Expr(Box::new(var))
-                            }
+                            var @ Expr::Var(_) => ObjectKey::Expr(Box::new(var)),
+                            outer if reemit_outer_value(&outer) => ObjectKey::Expr(Box::new(outer)),
                             // #8075: and so is a string yq builds once ([`reemit_key_built_once`]);
                             // [`key_can_reemit`] is the cheap test's half of this match.
                             once if reemit_key_built_once(&once) => ObjectKey::Expr(Box::new(once)),
@@ -5886,7 +5883,7 @@ fn stage_can_reemit_in(expr: &Expr, arrays: bool, vars: bool, nested: bool) -> b
         // #8112: a variable bound outside the stage is its value, as a literal is. Like a
         // collection it is a stage pipes have after their head (`.a as $v | .users[] | $v`), so
         // it counts only where a collection does.
-        Expr::TrackedVar(_) => arrays,
+        outer @ Expr::TrackedVar(_) => arrays && reemit_outer_value(outer),
         Expr::Object(entries) => entries.iter().all(|entry| {
             !matches!(entry.key, ObjectKey::Bare)
                 && match &entry.key {
@@ -5941,7 +5938,7 @@ fn key_can_reemit(key: &Expr, arrays: bool, vars: bool) -> bool {
         Expr::Literal(_) => true,
         Expr::Var(_) => vars,
         // #8112: one bound outside the stage, only where a collection counts, as an interpolation.
-        Expr::TrackedVar(_) => arrays,
+        outer @ Expr::TrackedVar(_) => arrays && reemit_outer_value(outer),
         once if reemit_key_built_once(once) => true,
         // #8102: only where a collection counts, as an interpolated stage does
         // (`.users[] | {("\(.name)"): 1}` keeps the lazy routes).
@@ -5969,10 +5966,24 @@ fn reemit_key_union(keys: &Expr) -> bool {
     branches.iter().all(|branch| {
         matches!(
             branch,
-            Expr::Literal(_) | Expr::Var(_) | Expr::TrackedVar(_) | Expr::StringInterpolation(_)
-        ) || reemit_key_built_once(branch)
+            Expr::Literal(_) | Expr::Var(_) | Expr::StringInterpolation(_)
+        ) || reemit_outer_value(branch)
+            || reemit_key_built_once(branch)
             || reemit_key_union(branch)
     })
+}
+
+/// Whether `expr` is a variable bound outside the expression the rewrite answers (#8112): the
+/// value substitution put in its place (`substitute_bound_var_from`), which yq's
+/// `getVariableOperator` reads whatever the context holds, so over an empty context it is a value
+/// as a literal is: `.a as $v | select(false) | error($v)` raises `1` and `[1, 2] as $v |
+/// select(false) | {"k": $v}` is `{"k": [1, 2]}` in yq. That is a value bound from a node or a
+/// container, which substitution keeps as an [`Origin::Untracked`] frozen value; a scalar from any
+/// other source is already a literal. Not a snapshot of a position read (#7154's `fi` and `path`
+/// in a write's right side, [`Origin::Snapshot`]), which reads the node and so answers nothing
+/// there, nor a binding of `.` itself, which is one such snapshot too.
+fn reemit_outer_value(expr: &Expr) -> bool {
+    matches!(expr, Expr::TrackedVar(tracked) if matches!(tracked.origin, Origin::Untracked))
 }
 
 /// The stages yq builds once that are a computed object key after an empty stage (#8075): `now`
@@ -6198,11 +6209,8 @@ pub(crate) fn eval_each_owned_reemitting<S: EvalSemantics>(
 fn reemit_always_answers(expr: &Expr) -> bool {
     match expr {
         // A variable is one only where an `as` of the rewrite binds it (#8044).
-        Expr::Literal(_)
-        | Expr::Array(_)
-        | Expr::Var(_)
-        | Expr::TrackedVar(_)
-        | Expr::StringInterpolation(_) => true,
+        Expr::Literal(_) | Expr::Array(_) | Expr::Var(_) | Expr::StringInterpolation(_) => true,
+        outer @ Expr::TrackedVar(_) if reemit_outer_value(outer) => true,
         Expr::Error(message) => message.as_deref().map_or(true, reemit_always_answers),
         Expr::As { expr, body, .. } => reemit_always_answers(expr) && reemit_always_answers(body),
         Expr::Object(entries) => entries
@@ -129752,6 +129760,11 @@ mod tests {
                 "`{src}`"
             );
         }
+        // A position read resolved to a snapshot (#7154, `fi` in a write's right side) reads the
+        // node, so it answers nothing over the empty context, as before.
+        let read = Expr::tracked_value(OwnedValue::Int(1));
+        assert_eq!(yq_empty_context_reemit(&read), None);
+        assert!(!yq_stage_can_reemit(&read));
         // A scalar is still a literal, and jq mode keeps a container as a value as before.
         assert!(matches!(bound("$v", &OwnedValue::Int(1)), Expr::Literal(_)));
         let jq =
