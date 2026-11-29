@@ -127,10 +127,16 @@ fn an_eval_all_delete_across_files_keeps_the_first_8105() -> Result<()> {
 /// reads it as a `null` document, and the delete keeps the per-document answer there.
 #[test]
 fn an_eval_all_delete_before_a_comment_only_file_removes_the_document_8105() -> Result<()> {
-    let inputs = files(&["a: 1\n", "# c\n"])?;
-    let paths: Vec<_> = inputs.iter().map(NamedTempFile::path).collect();
-    let (out, err, code) = run_yq_files("del(.)", &paths, &["ea"])?;
-    assert_eq!((out.as_str(), code), ("", 0), "{err}");
+    for (contents, filter) in [
+        (&["a: 1\n", "# c\n"][..], "del(.)"),
+        (&["a: 1\n", "# c\n"][..], ".a = 1 | del(.)"),
+        (&["# c\n", "# c\n"][..], ".a = 1 | del(.)"),
+    ] {
+        let inputs = files(contents)?;
+        let paths: Vec<_> = inputs.iter().map(NamedTempFile::path).collect();
+        let (out, err, code) = run_yq_files(filter, &paths, &["ea"])?;
+        assert_eq!((out.as_str(), code), ("", 0), "{filter}: {err}");
+    }
     Ok(())
 }
 

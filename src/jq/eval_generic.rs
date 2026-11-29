@@ -25880,11 +25880,12 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
 /// (yq's `removeFromContext` drops each entry that is that node): `(., select(di == 0)) | del(.)`
 /// over `a: 1` / `b: 2` / `c: 3` prints `b: 2` and `c: 3` in yq.
 ///
-/// A list whose last entry has no origin, or is a `null` first document of a file after the first,
-/// keeps the per-document answer of the stage. succinctly reads such a document where yq may not:
-/// a comment-only file after the first is a `null` document here and no document in yq, so
-/// `yq ea 'del(.)'` over `a: 1` and a file holding only `# c` deletes `a: 1`, which removing the
-/// last entry would keep.
+/// A list whose last entry has no origin keeps the per-document answer of the stage, and so does
+/// one whose last entry is the first document of a file after the first, unless that entry is
+/// still the file's own non-`null` node. succinctly reads a comment-only file as a `null`
+/// document, where yq reads no document from it after the first file, so `yq ea 'del(.)'` over
+/// `a: 1` and a file holding only `# c` deletes `a: 1`, which removing the last entry would keep;
+/// after a write (`.a = 1 | del(.)`) the entry no longer tells.
 fn delete_together<S: EvalSemantics, V: DocumentValue>(
     stage: &Expr,
     context: &[YqContextItem<V>],
@@ -25906,7 +25907,11 @@ fn delete_together<S: EvalSemantics, V: DocumentValue>(
     let removed = context.last().and_then(|item| {
         let origin = item.tag.origin?;
         let opens_a_later_file = origin.file > 0 && origin.document == Some(0);
-        (!(opens_a_later_file && yq_context_node_is_null(&item.node))).then_some(origin)
+        let read_as_yq_reads = match &item.node {
+            YqContextNode::Cursor(c) => !cursor_is_null(&c.value(), Some(c)),
+            YqContextNode::Value(_) | YqContextNode::Owned(_) => false,
+        };
+        (!opens_a_later_file || read_as_yq_reads).then_some(origin)
     });
     let Some(removed) = removed else {
         // Each entry on its own, without the flag, so the stage run on it is not this one again.
@@ -25939,15 +25944,6 @@ fn delete_together<S: EvalSemantics, V: DocumentValue>(
         .filter(|item| item.tag.origin != Some(removed))
         .cloned()
         .collect())
-}
-
-/// Whether a context entry's node is `null` (#8105).
-fn yq_context_node_is_null<V: DocumentValue>(node: &YqContextNode<V>) -> bool {
-    match node {
-        YqContextNode::Cursor(c) => cursor_is_null(&c.value(), Some(c)),
-        YqContextNode::Value(v) => v.is_null(),
-        YqContextNode::Owned(o) => matches!(o, OwnedValue::Null),
-    }
 }
 
 /// A pipe over a context list that answered nothing: the first stage that builds a node of its own
