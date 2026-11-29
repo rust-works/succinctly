@@ -11842,6 +11842,56 @@ pub(crate) fn filename_of_file(file: i64) -> String {
         .unwrap_or_default()
 }
 
+/// Whether the caller's `--eval-all` list holds only documents real yq reads (#8162): see
+/// [`enter_every_document_read_scope`](super::eval::enter_every_document_read_scope). `std` only,
+/// like [`file_names`]; without it the setting cannot be entered, and is unset.
+#[cfg(any(feature = "std", test))]
+mod every_document_read {
+    use std::cell::Cell;
+
+    thread_local! {
+        static CURRENT: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) fn get() -> bool {
+        CURRENT.with(Cell::get)
+    }
+
+    /// Restores the previous setting when dropped.
+    pub struct Guard(bool);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            CURRENT.with(|c| c.set(self.0));
+        }
+    }
+
+    pub(crate) fn enter() -> Guard {
+        Guard(CURRENT.with(|c| c.replace(true)))
+    }
+}
+
+#[cfg(not(any(feature = "std", test)))]
+mod every_document_read {
+    pub(crate) fn get() -> bool {
+        false
+    }
+
+    pub struct Guard;
+
+    pub(crate) fn enter() -> Guard {
+        Guard
+    }
+}
+
+/// Mark every document of the list as one yq reads until the returned guard is dropped (#8162).
+pub(crate) fn enter_every_document_read() -> EveryDocumentReadGuard {
+    every_document_read::enter()
+}
+
+/// The RAII guard [`enter_every_document_read`] returns.
+pub(crate) type EveryDocumentReadGuard = every_document_read::Guard;
+
 /// yq's `--security-disable-env-ops` and `--security-disable-file-ops` (#7025): the run's refusal
 /// of the operators that read the environment (`env`, `strenv`, `envsubst`) or a file (`load`,
 /// `load_str`, `load_base64`). `std` only, like [`file_names`]: there is no thread-local without it,
@@ -26653,6 +26703,8 @@ fn left_side_has_a_path<S: EvalSemantics, V: DocumentValue>(
 /// as in yq (#8127), but a few inputs yq reads nothing from are still a `null` document (a
 /// comment-only text mixing a tab with a Unicode line break, say), and removing that one would
 /// keep the document yq deletes; after a write (`.a = 1 | del(.)`) the entry no longer tells.
+/// A caller whose list holds only documents yq reads says so (#8162,
+/// [`enter_every_document_read`]), and its last entry is removed whatever it holds.
 fn delete_together<S: EvalSemantics, V: DocumentValue>(
     stage: &Expr,
     context: &[YqContextItem<V>],
@@ -26678,7 +26730,7 @@ fn delete_together<S: EvalSemantics, V: DocumentValue>(
             YqContextNode::Cursor(c) => !cursor_is_null(&c.value(), Some(c)),
             YqContextNode::Value(_) | YqContextNode::Owned(_) => false,
         };
-        (!opens_a_later_file || read_as_yq_reads).then_some(origin)
+        (!opens_a_later_file || read_as_yq_reads || every_document_read::get()).then_some(origin)
     });
     // Which entries are the removed node: every entry of the last entry's document when each is
     // still that document's own node (a cursor), or the last entry alone when it has the document
