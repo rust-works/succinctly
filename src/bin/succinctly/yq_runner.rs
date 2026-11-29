@@ -17242,6 +17242,8 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             // #5721: entered once the file is read, which is when the run learns whether
             // its document is the synthesized empty one (that has no file to name).
             let _file_index_scope = file_index_scope_for(file_index);
+            // #8172: where this file's documents start in `--doc`'s run-wide count.
+            let first_doc_of_file = global_doc_index;
             let (input_bytes, format, front_matter_body) =
                 apply_front_matter(raw_bytes, resolved_format, args.front_matter, file_path)?;
             // #1616: `-i` rewrites the file with the substitution only when
@@ -17343,6 +17345,9 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                                 let should_process = args
                                     .document
                                     .map_or(true, |target| global_doc_index == target);
+                                // Counted before the breaks below, so a halted document is this
+                                // file's for the `--doc` check at the write-back (#8172).
+                                global_doc_index += 1;
                                 if should_process {
                                     stream_cursor!(
                                         cursor,
@@ -17376,7 +17381,6 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                                         break;
                                     }
                                 }
-                                global_doc_index += 1;
                                 docs = rest;
                             }
                         }
@@ -17714,8 +17718,13 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             // considered choice to err toward preserving user data whenever
             // a halt is involved.
             // #1615 adds the `report_count` term; see `reports_before_file`.
+            // #8172: a file holding no document `--doc` selects keeps its bytes.
+            let holds_selected_doc = args.document.map_or(true, |target| {
+                (first_doc_of_file..global_doc_index).contains(&target)
+            });
             if (any_real_output || sink.halted().is_none())
                 && sink.report_count() == reports_before_file
+                && holds_selected_doc
             {
                 if found_no_match(args.exit_status, any_truthy) {
                     held_back.insert(same_file_key(path), (path.to_path_buf(), output_buffer));
