@@ -52,6 +52,7 @@ mod model_default;
 mod model_lazy;
 mod model_read;
 mod model_seq;
+mod model_seq_walk;
 mod model_window;
 pub(crate) mod reader_model;
 mod window;
@@ -8904,6 +8905,9 @@ fn read_inputs(
     // The walk's diagnostics, kept only where `input`/`inputs` raise them ([`seq_faults_queued`]):
     // each comes out in order with the values, where a plain run prints it as a warning.
     let mut seq_fault_errors: Vec<(usize, TrailingParseError)> = Vec::new();
+    // #7987 step 10a: under `-s` the reader model's walk returns the array where jq 1.7.1's slurp loop
+    // does, so what it meets after the array (#3201, #3003) is raised by the reads after it.
+    let mut seq_after_array: Vec<(usize, TrailingParseError)> = Vec::new();
     // #6584: a last file that did not open is one more source to jq's `--seq` readers, an empty one
     // they stand at, line 0. The walk's own `Tail` (#6588) places jq 1.7.1's final buffer there for
     // the positions; this source is where what is read past it is placed: the fault at
@@ -8976,15 +8980,20 @@ fn read_inputs(
                         && !unopened_tail
                         && matches!(raw_bytes.as_slice(), [(_, only)] if only.len() == handed.len)
                 });
+                // ADR-0033 step 10a (#7987): a stream read whole is read by the reader model in its
+                // `--seq` mode, as the windowed routes read what is not plain (step 8); the clean
+                // check's walk handed on is the model's too ([`seq_stream_walked_as_plain_json_with`]).
+                // (No closure is added to this function for the model: the link order names
+                // them by number.)
                 let walk = if let Some(HandedWalk { mut walk, .. }) = handed_walk {
                     walk.place_values(&raw_bytes);
                     *walk
                 } else {
-                    crate::cli::jq_seq_reader::walk_stream_collecting_at(
+                    seq_whole_walk(
                         &raw_bytes,
-                        args.slurp,
+                        args,
                         queue_faults,
-                        crate::cli::jq_seq_reader::Tail::of(unopened_tail),
+                        (unopened_tail, files.len()),
                         &mut |warning, at| {
                             // #6589: jq's main loop reads no further after a warning once a file has
                             // failed to open.
@@ -9011,6 +9020,7 @@ fn read_inputs(
                 seq_values = walk.values;
                 seq_value_locations = walk.locations;
                 seq_fault_errors = seq_fault_errors_of(walk.faults, &raw_bytes, args.slurp);
+                seq_after_array = seq_fault_errors_of(walk.after_array, &raw_bytes, false);
                 walk.slurp_position_lost
             }
         };
@@ -9020,17 +9030,18 @@ fn read_inputs(
         // `-R` are excluded from both gates identically. That combination
         // skips the warnings but still needs the values and `-s`'s
         // location, so it runs the walk here with a no-op sink.
-        let walk = crate::cli::jq_seq_reader::walk_stream_collecting(
+        let walk = seq_whole_walk(
             &raw_bytes,
-            args.slurp,
+            args,
             true,
-            crate::cli::jq_seq_reader::Tail::of(unopened_tail),
-            &mut |_| {},
+            (unopened_tail, files.len()),
+            &mut |_, _| {},
         );
         seq_values = walk.values;
         seq_value_locations = walk.locations;
         // `input`/`inputs` raise what a plain run only warns about (#5640).
         seq_fault_errors = seq_fault_errors_of(walk.faults, &raw_bytes, args.slurp);
+        seq_after_array = seq_fault_errors_of(walk.after_array, &raw_bytes, false);
         seq_slurp_position_lost = walk.slurp_position_lost;
     }
 
@@ -9703,6 +9714,21 @@ fn read_inputs(
     // #6019: whether `-n -s` read a stream with a fault the resuming way (below).
     let mut resume_slurp_done = false;
     let mut trailing_error: Option<TrailingParseError> = None;
+    // #7987 step 10a: a fault the reader model's `--seq -s` walk met after the array. Under `-n` the
+    // program's `input` raises it after the array; otherwise jq's main loop says it once the program
+    // has run on the array, by when its position is lost (#3201), and only the first can come.
+    for (_, fault) in seq_after_array {
+        if args.null_input {
+            resumed_errors.push((1, fault));
+        } else if trailing_error.is_none() {
+            trailing_error = Some(TrailingParseError {
+                source: NO_SOURCE,
+                line: UNKNOWN_LINE,
+                seq_warning: true,
+                ..fault
+            });
+        }
+    }
 
     // `--seq` (RFC 7464, #1571) and raw-input (`-R`, #1809): both can
     // genuinely join content across a file boundary -- real jq's own
@@ -10438,6 +10464,52 @@ fn stream_location(
         // (`--stream -s` over only a missing file is `[]`, #6006).
         (sources.get(source).and_then(|raw| raw.0).unwrap_or(0), line)
     }
+}
+
+/// Whether a `--seq` stream read whole as JSON texts is read by the reader model in its `--seq` mode
+/// ([`model_seq::walk_whole`], #7987 step 10a): not with `SUCCINCTLY_READER_MODEL=0`, which keeps
+/// the old reader until step 10b removes the switch.
+fn seq_whole_by_model(_args: &JqCommand) -> bool {
+    reader_model::enabled()
+}
+
+/// The walk of a `--seq` stream read whole: the reader model's ([`model_seq::walk_whole`], #7987 step
+/// 10a), or with the switch off the old reader's ([`walk_stream_collecting_at`]). `tail` is whether a
+/// last file did not open, and how many opened.
+///
+/// [`walk_stream_collecting_at`]: crate::cli::jq_seq_reader::walk_stream_collecting_at
+fn seq_whole_walk(
+    raw_bytes: &[(Option<usize>, Vec<u8>)],
+    args: &JqCommand,
+    collect_faults: bool,
+    (unopened_tail, opened): (bool, usize),
+    emit: &mut dyn FnMut(&str, usize),
+) -> crate::cli::jq_seq_reader::SeqStreamWalk {
+    if seq_whole_by_model(args) {
+        model_seq::walk_whole(
+            raw_bytes,
+            args.slurp,
+            collect_faults,
+            unopened_tail && !seq_tail_pushed(raw_bytes, opened),
+            emit,
+        )
+    } else {
+        crate::cli::jq_seq_reader::walk_stream_collecting_at(
+            raw_bytes,
+            args.slurp,
+            collect_faults,
+            crate::cli::jq_seq_reader::Tail::of(unopened_tail),
+            emit,
+        )
+    }
+}
+
+/// Whether `raw_bytes` already ends in the empty source of a last file that did not open (#6584),
+/// which the `--seq` readers read as one more source: the model's walk is not given a second.
+fn seq_tail_pushed(raw_bytes: &[(Option<usize>, Vec<u8>)], opened: usize) -> bool {
+    raw_bytes
+        .last()
+        .is_some_and(|(tag, raw)| raw.is_empty() && *tag == Some(opened))
 }
 
 /// Whether `--seq` is read by the streaming parser in its record-sequence mode (#6115): with
@@ -19005,7 +19077,7 @@ fn halting_seq_stdin(args: &JqCommand) -> bool {
 /// each record is taken out of the walk as it is handed on, so what is held is what jq's reader
 /// holds, however long the stream.
 struct WalkedSeqInputs {
-    walk: crate::cli::jq_seq_reader::SeqStreamWalker,
+    walk: SeqWalk,
     /// The sources not yet read to their end, the one being read first.
     sources: std::collections::VecDeque<(Option<usize>, WalkedSeqSource)>,
     /// The front source once it is open, with whether a read of it never waits.
@@ -19019,8 +19091,15 @@ struct WalkedSeqInputs {
 
 impl WalkedSeqInputs {
     fn new(sources: Vec<(Option<usize>, WalkedSeqSource)>) -> Self {
+        // ADR-0033 step 10a (#7987): the reader model reads the stream as it arrives; the old walk
+        // with `SUCCINCTLY_READER_MODEL=0`.
+        let walk = if reader_model::enabled() {
+            SeqWalk::Model(Box::new(model_seq_walk::ModelSeqWalk::new(sources.len())))
+        } else {
+            SeqWalk::Old(Box::default())
+        };
         Self {
-            walk: crate::cli::jq_seq_reader::SeqStreamWalker::new(),
+            walk,
             sources: sources.into(),
             reading: None,
             want: 1 << 16,
@@ -19157,16 +19236,24 @@ impl WalkedSeqInputs {
     /// Where an `input` past the end of the stream stands (#6146, [`seq_eof_tail`]): the last
     /// source's newlines, or no position when the read that reached the end completed the last value.
     fn exhausted(&self) -> Option<(u32, u64)> {
-        let sources = self.walk.sources();
+        let walk = match &self.walk {
+            SeqWalk::Old(walk) => walk,
+            // The model's end of input, where it was returned (#7987, step 10a).
+            SeqWalk::Model(walk) => {
+                return walk
+                    .exhausted()
+                    .map(|(source, line)| (self.tag_of(source), line as u64))
+            }
+        };
+        let sources = walk.sources();
         let Some(&(tag, last_start)) = sources.last() else {
             return Some((0, 0));
         };
-        let (newlines, line_start) = self.walk.last_source_lines();
+        let (newlines, line_start) = walk.last_source_lines();
         // [`EofTail::final_read_start`] of the last source, from where its last line starts.
-        let total = self.walk.total();
+        let total = walk.total();
         let final_read_start = JQ_LINE_READS.start_before(line_start, total);
-        let unknown = self
-            .walk
+        let unknown = walk
             .last_value()
             .is_some_and(|(first, end)| EofTail::completes_at_byte(first, end) >= final_read_start);
         debug_assert!(final_read_start >= last_start);
@@ -19185,6 +19272,70 @@ impl WalkedSeqInputs {
             self.next()
                 .unwrap_or_else(|| jq::ProducedInput::End(self.exhausted()))
         })
+    }
+}
+
+/// The walk a [`WalkedSeqInputs`] reads its stream through: the reader model's (#7987, step 10a), or
+/// with `SUCCINCTLY_READER_MODEL=0` the old reader's.
+enum SeqWalk {
+    Old(Box<crate::cli::jq_seq_reader::SeqStreamWalker>),
+    Model(Box<model_seq_walk::ModelSeqWalk>),
+}
+
+/// Each of [`SeqWalk`]'s methods the queue asks, of whichever walk it is.
+macro_rules! seq_walk {
+    ($walk:expr, $w:ident => $e:expr) => {
+        match $walk {
+            SeqWalk::Old($w) => $e,
+            SeqWalk::Model($w) => $e,
+        }
+    };
+}
+
+impl SeqWalk {
+    fn start_source(&mut self, tag: Option<usize>) {
+        seq_walk!(self, w => w.start_source(tag));
+    }
+    fn read_from(
+        &mut self,
+        reader: &mut dyn Read,
+        want: usize,
+        regular: bool,
+    ) -> std::io::Result<usize> {
+        seq_walk!(self, w => w.read_from(reader, want, regular))
+    }
+    fn end_source(&mut self) {
+        seq_walk!(self, w => w.end_source());
+    }
+    fn end(&mut self) {
+        seq_walk!(self, w => w.end());
+    }
+    fn advance(&mut self) {
+        seq_walk!(self, w => w.advance());
+    }
+    fn peek_fault(&self) -> Option<&crate::cli::jq_seq_reader::SeqFault> {
+        seq_walk!(self, w => w.peek_fault())
+    }
+    fn pop_fault(&mut self) -> Option<crate::cli::jq_seq_reader::SeqFault> {
+        seq_walk!(self, w => w.pop_fault())
+    }
+    fn pop_value(&mut self) -> Option<((usize, usize), (usize, usize))> {
+        seq_walk!(self, w => w.pop_value())
+    }
+    fn has_value(&self) -> bool {
+        seq_walk!(self, w => w.has_value())
+    }
+    fn taken(&self) -> usize {
+        seq_walk!(self, w => w.taken())
+    }
+    fn window(&self) -> (&[u8], usize) {
+        seq_walk!(self, w => w.window())
+    }
+    fn utf8_up_to(&self) -> usize {
+        seq_walk!(self, w => w.utf8_up_to())
+    }
+    fn sources(&self) -> &[(Option<usize>, usize)] {
+        seq_walk!(self, w => w.sources())
     }
 }
 
@@ -19578,13 +19729,26 @@ fn seq_stream_walked_as_plain_json_with(
     let mut sources = vec![(None, raw)];
     let mut warned = false;
     let kept = keep_walk.is_some() && !slurp;
-    let walk = match keep_walk {
-        Some(collect_faults) if !slurp => {
-            crate::cli::jq_seq_reader::walk_stream_keeping(&sources, collect_faults, &mut |_| {
+    // #7987 step 10a: the verdict is the reader model's walk, the one the route that reads the
+    // stream whole makes (`model_seq::walk_whole`), so the walk handed on is that route's.
+    let walk = if reader_model::enabled() {
+        let collect_faults = keep_walk.unwrap_or(false) && !slurp;
+        model_seq::walk_whole(&sources, slurp, collect_faults, false, &mut |_, _| {
+            warned = true;
+        })
+    } else {
+        match keep_walk {
+            Some(collect_faults) if !slurp => crate::cli::jq_seq_reader::walk_stream_keeping(
+                &sources,
+                collect_faults,
+                &mut |_| {
+                    warned = true;
+                },
+            ),
+            _ => crate::cli::jq_seq_reader::walk_stream_values(&sources, slurp, &mut |_| {
                 warned = true;
-            })
+            }),
         }
-        _ => crate::cli::jq_seq_reader::walk_stream_values(&sources, slurp, &mut |_| warned = true),
     };
     // What is handed on is this whole walk, which is the one the reading route makes.
     let position_lost = walk.slurp_position_lost;
@@ -33896,7 +34060,7 @@ mod tests {
             argv.push(".name");
             argv.push(path.to_str().unwrap());
             let cmd = JqCommand::try_parse_from(argv).unwrap();
-            let before = crate::cli::jq_seq_reader::walks::made();
+            let before = crate::cli::jq_seq_reader::walks::made() + model_seq::whole_walks_made();
             let (mut open_failed, mut opened) = (false, Vec::new());
             assert!(
                 seq_plain_json_inputs(&cmd).expect("reads").is_none(),
@@ -33908,7 +34072,7 @@ mod tests {
             // What the run holds for the program's reads is not left for the next run on this thread.
             LAZY_SEQ_INPUTS.with(|slot| slot.borrow_mut().take());
             SEQ_PREREAD.with(|slot| slot.borrow_mut().take());
-            crate::cli::jq_seq_reader::walks::made() - before
+            (crate::cli::jq_seq_reader::walks::made() + model_seq::whole_walks_made()) - before
         };
         let faulty: &[u8] = b"\x1e{\"name\":1}\n\x1e{\"name\":\n\x1e{\"name\":3}\n";
         assert_eq!(walks_made(faulty, &[]), 1, "the walk is handed on");
@@ -33916,7 +34080,7 @@ mod tests {
         // Stdin's bytes come back through the pushback, and the walk goes with them.
         let cmd = JqCommand::try_parse_from(["jq", "--seq", ".name"]).unwrap();
         STDIN_PUSHBACK.with(|slot| *slot.borrow_mut() = Some(faulty.to_vec()));
-        let before = crate::cli::jq_seq_reader::walks::made();
+        let before = crate::cli::jq_seq_reader::walks::made() + model_seq::whole_walks_made();
         let (mut open_failed, mut opened) = (false, Vec::new());
         assert!(seq_plain_json_inputs(&cmd).expect("reads").is_none());
         get_inputs(&cmd, true, true, &mut open_failed, &mut opened)
@@ -33924,7 +34088,7 @@ mod tests {
             .expect("reads");
         LAZY_SEQ_INPUTS.with(|slot| slot.borrow_mut().take());
         assert_eq!(
-            crate::cli::jq_seq_reader::walks::made() - before,
+            (crate::cli::jq_seq_reader::walks::made() + model_seq::whole_walks_made()) - before,
             1,
             "stdin"
         );
@@ -34020,13 +34184,18 @@ mod tests {
                     kept += 1;
                     // The walk the reading route makes over the same bytes.
                     let sources = [(None, raw.clone())];
-                    let mut fresh = crate::cli::jq_seq_reader::walk_stream_collecting_at(
-                        &sources,
-                        false,
-                        true,
-                        crate::cli::jq_seq_reader::Tail::Opened,
-                        &mut |_, _| {},
-                    );
+                    // #7987 step 10a: the reader model's, with the model on.
+                    let mut fresh = if reader_model::enabled() {
+                        model_seq::walk_whole(&sources, false, true, false, &mut |_, _| {})
+                    } else {
+                        crate::cli::jq_seq_reader::walk_stream_collecting_at(
+                            &sources,
+                            false,
+                            true,
+                            crate::cli::jq_seq_reader::Tail::Opened,
+                            &mut |_, _| {},
+                        )
+                    };
                     walk.place_values(&sources);
                     assert_eq!(walk.values, fresh.values, "{raw:?}");
                     assert_eq!(walk.locations, fresh.locations, "{raw:?}");

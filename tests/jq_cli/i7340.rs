@@ -229,11 +229,22 @@ fn rows() -> Vec<Row> {
             "a NUL after a partial BOM",
             vec![b"\xef\xbb\x00x".to_vec()],
             {
-                let w = "Invalid character at line 1, column 1 (need RS to resync)";
+                // #7987 step 10a: the whole-stream `--seq` routes read through the reader model,
+                // which does not make jq 1.8.2's empty last call (whose `parser_reset` wiped the
+                // token): the `x` after the NUL is a token the end of input faults, as the windowed
+                // routes read it since step 8. `succinctly jq`'s own answer (E2).
+                let ws = [
+                    "Invalid character at line 1, column 1 (need RS to resync)",
+                    "Invalid numeric literal at EOF at line 1, column 2",
+                ];
+                let stderr: String = ws.iter().map(|w| warn(w)).collect();
                 [
-                    (String::new(), warn(w)),
-                    (format!("{RS}[]\n"), warn(w)),
-                    (format!("{RS}[\"{w}\"{}]\n", breaks(7)), String::new()),
+                    (String::new(), stderr.clone()),
+                    (format!("{RS}[]\n"), stderr),
+                    (
+                        format!("{RS}[\"{}\",\"{}\"{}]\n", ws[0], ws[1], breaks(6)),
+                        String::new(),
+                    ),
                 ]
             },
         ),
@@ -241,11 +252,22 @@ fn rows() -> Vec<Row> {
             "a NUL after a partial BOM, in the next file",
             vec![b"\xef".to_vec(), b"\x00x".to_vec()],
             {
-                let w = "Invalid character at line 1, column 1 (need RS to resync)";
+                // #7987 step 10a: the whole-stream `--seq` routes read through the reader model,
+                // which does not make jq 1.8.2's empty last call (whose `parser_reset` wiped the
+                // token): the `x` after the NUL is a token the end of input faults, as the windowed
+                // routes read it since step 8. `succinctly jq`'s own answer (E2).
+                let ws = [
+                    "Invalid character at line 1, column 1 (need RS to resync)",
+                    "Invalid numeric literal at EOF at line 1, column 2",
+                ];
+                let stderr: String = ws.iter().map(|w| warn(w)).collect();
                 [
-                    (String::new(), warn(w)),
-                    (format!("{RS}[]\n"), warn(w)),
-                    (format!("{RS}[\"{w}\"{}]\n", breaks(7)), String::new()),
+                    (String::new(), stderr.clone()),
+                    (format!("{RS}[]\n"), stderr),
+                    (
+                        format!("{RS}[\"{}\",\"{}\"{}]\n", ws[0], ws[1], breaks(6)),
+                        String::new(),
+                    ),
                 ]
             },
         ),

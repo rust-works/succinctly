@@ -65,8 +65,11 @@
 //! (`jq_runner/model_default.rs`). Since step 8 the windowed `--seq` routes enter it in its `--seq`
 //! mode, from a line start after plain records ([`ReaderState::at_seq_line_start`]) or where it
 //! last stopped, and hand back at the next line start that opens a plain record
-//! (`jq_runner/model_seq.rs`). [`enabled`] is the switch that keeps the deciders the model replaces
-//! selectable until step 10.
+//! (`jq_runner/model_seq.rs`). Since step 10a the `--seq` routes that read a stream whole, `-s`
+//! included (`model_seq::walk_whole`, with jq 1.7.1's slurp loop, [`Session::with_slurp`]), and the
+//! walk the `input` queue reads a `--seq` stream through as it arrives (`model_seq_walk.rs`) read
+//! through it too, as does `--seq --stream`, one read at a time (#8114). [`enabled`] is the switch
+//! that keeps the deciders the model replaces selectable until step 10b.
 
 use crate::cli::jq_reader_profile::{ReaderProfile, JQ_READER};
 use crate::cli::jq_seq_reader::find_byte;

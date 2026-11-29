@@ -4,9 +4,10 @@
 //! has failed: the array is then lost, and nothing after that warning is read or reported. A
 //! warning before every failure keeps the array. jq 1.7.1 also kept it when the only warning was
 //! the EOF report it deferred past the array; jq 1.8.2 reports that warning while it reads, so the
-//! array is lost there too, and `succinctly jq` follows 1.8.2 since #7718 (the two `gone`, `defer`
-//! rows are 1.8.2's). `-s` with a program that reads `input` tripped a debug assertion over a lost
-//! array. Every other row was captured from jq 1.7.1, which jq 1.8.2 agrees with.
+//! array is lost there too. `succinctly jq` followed 1.8.2 from #7718 until #7987's step 10a read
+//! `--seq -s` through the reader model, whose slurp loop is jq 1.7.1's. `-s` with a program that
+//! reads `input` tripped a debug assertion over a lost array. Every row was captured from jq 1.7.1;
+//! jq 1.8.2 agrees but for the two `gone`, `defer` rows.
 
 use anyhow::Result;
 
@@ -38,8 +39,12 @@ fn a_seq_slurp_reports_an_unopened_file_where_its_reader_reaches_it_6589() -> Re
         ("input_filename", &["bad", "gone"][..], "\u{1e}\"@DIR@/gone.json\"\n", "jq: ignoring parse error: Truncated value at line 3, column 1\njq: error: Could not open file @DIR@/gone.json: No such file or directory\n", 2),
         ("input", &["gone", "bad"][..], "", "jq: error: Could not open file @DIR@/gone.json: No such file or directory\njq: ignoring parse error: Truncated value at line 3, column 1\n", 2),
         (".", &["defer", "gone"][..], "", "jq: error: Could not open file @DIR@/gone.json: No such file or directory\njq: ignoring parse error: Unfinished JSON term at EOF at line 1, column 3\n", 2),
-        (".", &["gone", "defer"][..], "", "jq: error: Could not open file @DIR@/gone.json: No such file or directory\njq: ignoring parse error: Unfinished JSON term at EOF at line 1, column 3\n", 2),
-        ("input", &["gone", "defer"][..], "", "jq: error: Could not open file @DIR@/gone.json: No such file or directory\njq: ignoring parse error: Unfinished JSON term at EOF at line 1, column 3\n", 2),
+        // #7987 step 10a: the reader model's slurp loop returns the array before the end-of-input
+        // check of the value the last byte completed, as jq 1.7.1's does, so the loop prints it and
+        // stops (the failure is counted) before it would read the warning, and the program's `input`
+        // raises it with the position lost. jq 1.8.2 meets the warning first and loses the array.
+        (".", &["gone", "defer"][..], "\u{1e}[1]\n", "jq: error: Could not open file @DIR@/gone.json: No such file or directory\n", 2),
+        ("input", &["gone", "defer"][..], "", "jq: error: Could not open file @DIR@/gone.json: No such file or directory\njq: error (at <unknown>): Unfinished JSON term at EOF at line 1, column 3\n", 2),
         // A fault met at the first byte of the file after the missing one comes after its failure,
         // and one met at the last byte of the file before it comes first.
         (".", &["trunc", "gone", "s2"][..], "", "jq: error: Could not open file @DIR@/gone.json: No such file or directory\njq: ignoring parse error: Truncated value at line 2, column 1\n", 2),

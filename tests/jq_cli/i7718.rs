@@ -1,13 +1,17 @@
 //! #7718: under `--seq`, jq 1.7.1 ended the stream silently at an empty record that was the first
 //! thing its last `fgets` buffer held (#2998): `printf '\x1e1\n\x1etrue' | jq --seq -c .` printed
 //! `1` alone, exit 0. jq 1.8.2 reports the end only once the last file is closed, one refill later
-//! (jqlang/jq#3279, commit 4e3088f), so it reads every record, and `succinctly jq` follows it. The
-//! same refill makes a byte-order mark that breaks off wipe the EOF branch's report, and makes `-s`
-//! report that branch's warning before the program runs (#3201 deferred it). What is named as the
-//! position after the last input stays jq 1.7.1's (#7607).
+//! (jqlang/jq#3279, commit 4e3088f), so it reads every record, and `succinctly jq` follows it: the
+//! profile's listed exception (#7718). The same refill makes a byte-order mark that breaks off wipe
+//! the EOF branch's report, and makes `-s` report that branch's warning before the program runs
+//! (#3201 deferred it); `succinctly jq` followed those too until #7987's step 10a read the `--seq`
+//! routes that read a stream whole through the reader model, which reads every record but makes no
+//! extra refill, so they are jq 1.7.1's again (#7971). What is named as the position after the last
+//! input stays jq 1.7.1's (#7607).
 //!
-//! The literal rows were captured from jq 1.8.2 (`/opt/homebrew/bin/jq`); jq 1.7.1's answers are in
-//! the comments. The route rows hold every `--seq` reader to one answer over the same bytes: a pipe
+//! The literal rows were captured from jq 1.8.2 (`/opt/homebrew/bin/jq`), with jq 1.7.1's answers in
+//! the comments, but for the `-s` rows, which were captured from jq 1.7.1 (`/usr/bin/jq`), with jq
+//! 1.8.2's in the comments. The route rows hold every `--seq` reader to one answer over the same bytes: a pipe
 //! read in windows, standard input read whole (`-`), a regular file, the file read whole
 //! (`SUCCINCTLY_DEBUG_JQ_WHOLE_FILE`), and the stream split across two files.
 
@@ -21,7 +25,7 @@ use anyhow::Result;
 
 use crate::{run_jq_full, small_window};
 
-/// (program arguments, stdin, stdout, stderr, exit status), all jq 1.8.2's.
+/// (program arguments, stdin, stdout, stderr, exit status): jq 1.8.2's, but for the `-s` rows.
 const ROWS: &[(&[&str], &str, &str, &str, i32)] = &[
     // jq 1.7.1: `"a"` alone.
     (&["--seq", "-c", "."], "\x1e\"a\"\n\x1e\"b\"", "\x1e\"a\"\n\x1e\"b\"\n", "", 0),
@@ -58,28 +62,30 @@ const ROWS: &[(&[&str], &str, &str, &str, i32)] = &[
         0,
     ),
     (&["--seq", "-n", "-c", "input"], "\x1e1\n\x1etrue", "\x1e1\n", "", 0),
-    // `-s`: the EOF warning before the program's error. jq 1.7.1 printed them the other way round.
+    // `-s` (jq 1.7.1's, since #7987's step 10a): the program's error before the EOF warning, which
+    // the slurp loop meets in the call after the array. jq 1.8.2 prints the warning first.
     (
         &["--seq", "-s", "-c", "error(\"x\")"],
         "\x1e1{",
         "",
-        "jq: ignoring parse error: Unfinished JSON term at EOF at line 1, column 3\njq: error (at <stdin>:0): x\n",
+        "jq: error (at <stdin>:0): x\njq: ignoring parse error: Unfinished JSON term at EOF at line 1, column 3\n",
         5,
     ),
-    // jq 1.7.1: `[[1],"Unfinished JSON term at EOF at line 1, column 3"]`.
+    // jq 1.8.2: `[[1],"break"]`, after the warning.
     (
         &["--seq", "-s", "-c", "[., (try input catch .)]"],
         "\x1e1{",
-        "\x1e[[1],\"break\"]\n",
-        "jq: ignoring parse error: Unfinished JSON term at EOF at line 1, column 3\n",
+        "\x1e[[1],\"Unfinished JSON term at EOF at line 1, column 3\"]\n",
+        "",
         0,
     ),
-    // jq 1.7.1 named `<unknown>`: it raised the report in the call after the array.
+    // jq 1.7.1 raises the report in the call after the array, whose position is lost; jq 1.8.2
+    // names `<stdin>:0`.
     (
         &["--seq", "-n", "-s", "-c", "[inputs]"],
         "\x1etrue\"",
         "",
-        "jq: error (at <stdin>:0): Unfinished string at EOF at line 1, column 6\n",
+        "jq: error (at <unknown>): Unfinished string at EOF at line 1, column 6\n",
         5,
     ),
     // `--seq --stream`: every record's events, and under `-s` every event in the array.
@@ -114,16 +120,23 @@ fn every_record_is_read_as_jq_1_8_2_reads_it_7718() -> Result<()> {
     Ok(())
 }
 
-/// A byte-order mark that breaks off (`EF BB`, not UTF-8, so through a file): the empty last call's
-/// `parser_reset` wipes what the EOF branch would report and a number still waiting for the byte
-/// after it. jq 1.7.1 printed `1` and warned `Potentially truncated top-level numeric value at EOF at
-/// line 1, column 3` for the first row, and ended the second and third at the RS after the newline
-/// (#2998), printing `1` alone; a last line that ends in a newline reads alike in both.
+/// A byte-order mark that breaks off (`EF BB`, not UTF-8, so through a file). jq 1.8.2's empty last
+/// call's `parser_reset` wipes what the EOF branch would report. With no RS in the stream jq 1.7.1
+/// reads the `2` itself and warns, and since #7987's step 10a the whole-stream routes follow it (the
+/// first row, `/usr/bin/jq`'s; jq 1.8.2 prints `1` alone). jq 1.7.1 ends the second and third at the
+/// RS after the newline (#2998), printing `1` alone; the profile reads past it as jq 1.8.2 does
+/// (#7718), wipe included (#8123), so the second, whose record completes, is jq 1.8.2's (`1`, `2`),
+/// and the third, whose record the wipe drops, is both releases' (`1`). A last line that ends in a
+/// newline reads alike in both releases.
 #[test]
-fn a_mark_that_breaks_off_wipes_the_eof_report_7718() -> Result<()> {
+fn a_mark_that_breaks_off_keeps_the_eof_report_7718() -> Result<()> {
     let dir = tempfile::tempdir()?;
     for (bytes, stdout, stderr) in [
-        (&b"\xef\xbb1 2"[..], "\x1e1\n", ""),
+        (
+            &b"\xef\xbb1 2"[..],
+            "\x1e1\n",
+            "jq: ignoring parse error: Potentially truncated top-level numeric value at EOF at line 1, column 3\n",
+        ),
         (b"\xef\xbb\x1e1\n\x1e2 ", "\x1e1\n\x1e2\n", ""),
         (b"\xef\xbb\x1e1\n\x1e\"a", "\x1e1\n", ""),
         (b"\xef\xbb1 2\n", "\x1e1\n\x1e2\n", ""),

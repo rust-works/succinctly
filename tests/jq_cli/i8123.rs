@@ -10,8 +10,10 @@
 //! their answer; where the #7718 exception applies (no mark, `b`, or a mark and a last record that
 //! completes, `g`), jq 1.8.2's; where jq 1.7.1 reads the record itself (no RS, `c`), jq 1.7.1's. Each
 //! stream is read as a file and through a pipe, as it is and behind 3,000 (file) or 40,000 (pipe)
-//! records, so that the windowed `--seq` routes read it too. The rows the routes that read a `--seq`
-//! stream whole still answer with jq 1.8.2's wipe (`c` under `-c` and `-n`) are #7987 step 10a's.
+//! records, so that the windowed `--seq` routes read it too. Since #7987's step 10a the routes that
+//! read a `--seq` stream whole, `-s` and `-n -s` included, read through the model too, so the rows
+//! where jq 1.7.1 reads the record itself (`c` under `-c` and `-n`, and every stream under `-s`,
+//! whose loop reads on past an empty record in jq 1.7.1 as well) are jq 1.7.1's.
 
 use anyhow::Result;
 
@@ -75,6 +77,14 @@ static ROWS: &[Row] = &[
     ("a", 0, false, &["--seq", "--stream-errors", "-c", "select((.[0] | type) == \"string\" or .[0][0] != \"id\")"], "\u{1e}[[],1]\n", "", 0),
     // releases agree
     ("a", 0, true, &["--seq", "--stream-errors", "-c", "select((.[0] | type) == \"string\" or .[0][0] != \"id\")"], "\u{1e}[[],1]\n", "", 0),
+    // jq 1.7.1; jq 1.8.2 differs
+    ("a", 0, false, &["--seq", "-s", "-c", "[length, .[-2:]]"], "\u{1e}[1,[1]]\n", "jq: ignoring parse error: Potentially truncated top-level numeric value at EOF at line 2, column 2\n", 0),
+    // jq 1.7.1; jq 1.8.2 differs
+    ("a", 0, true, &["--seq", "-s", "-c", "[length, .[-2:]]"], "\u{1e}[1,[1]]\n", "jq: ignoring parse error: Potentially truncated top-level numeric value at EOF at line 2, column 2\n", 0),
+    // jq 1.7.1; jq 1.8.2 differs
+    ("a", 0, false, &["--seq", "-n", "-s", "-c", "[inputs] | [length, .[0][-2:]]"], "", "jq: error (at m.seq:1): Potentially truncated top-level numeric value at EOF at line 2, column 2\n", 5),
+    // jq 1.7.1; jq 1.8.2 differs
+    ("a", 0, true, &["--seq", "-n", "-s", "-c", "[inputs] | [length, .[0][-2:]]"], "", "jq: error (at <stdin>:1): Potentially truncated top-level numeric value at EOF at line 2, column 2\n", 5),
     // releases agree
     ("a", 3000, false, &["--seq", "-c", "select(type != \"object\")"], "\u{1e}1\n", "", 0),
     // releases agree
@@ -85,6 +95,10 @@ static ROWS: &[Row] = &[
     ("a", 3000, false, &["--seq", "--stream", "-n", "-c", "[inputs] | [length, .[-2:]]"], "\u{1e}[3001,[[[\"id\"],2999],[[],1]]]\n", "", 0),
     // releases agree
     ("a", 3000, false, &["--seq", "--stream-errors", "-c", "select((.[0] | type) == \"string\" or .[0][0] != \"id\")"], "\u{1e}[[],1]\n", "", 0),
+    // jq 1.7.1; jq 1.8.2 differs
+    ("a", 3000, false, &["--seq", "-s", "-c", "[length, .[-2:]]"], "\u{1e}[3001,[{\"id\":2999},1]]\n", "jq: ignoring parse error: Potentially truncated top-level numeric value at EOF at line 3002, column 2\n", 0),
+    // jq 1.7.1; jq 1.8.2 differs
+    ("a", 3000, false, &["--seq", "-n", "-s", "-c", "[inputs] | [length, .[0][-2:]]"], "", "jq: error (at m.seq:3001): Potentially truncated top-level numeric value at EOF at line 3002, column 2\n", 5),
     // releases agree
     ("a", 40000, true, &["--seq", "-c", "select(type != \"object\")"], "\u{1e}1\n", "", 0),
     // releases agree
@@ -95,6 +109,10 @@ static ROWS: &[Row] = &[
     ("a", 40000, true, &["--seq", "--stream", "-n", "-c", "[inputs] | [length, .[-2:]]"], "\u{1e}[40001,[[[\"id\"],39999],[[],1]]]\n", "", 0),
     // releases agree
     ("a", 40000, true, &["--seq", "--stream-errors", "-c", "select((.[0] | type) == \"string\" or .[0][0] != \"id\")"], "\u{1e}[[],1]\n", "", 0),
+    // jq 1.7.1; jq 1.8.2 differs
+    ("a", 40000, true, &["--seq", "-s", "-c", "[length, .[-2:]]"], "\u{1e}[40001,[{\"id\":39999},1]]\n", "jq: ignoring parse error: Potentially truncated top-level numeric value at EOF at line 40002, column 2\n", 0),
+    // jq 1.7.1; jq 1.8.2 differs
+    ("a", 40000, true, &["--seq", "-n", "-s", "-c", "[inputs] | [length, .[0][-2:]]"], "", "jq: error (at <stdin>:40001): Potentially truncated top-level numeric value at EOF at line 40002, column 2\n", 5),
     // jq 1.8.2 (#7718)
     ("b", 0, false, &["--seq", "-c", "select(type != \"object\")"], "\u{1e}1\n", "jq: ignoring parse error: Potentially truncated top-level numeric value at EOF at line 2, column 2\n", 0),
     // jq 1.8.2 (#7718)
@@ -115,6 +133,14 @@ static ROWS: &[Row] = &[
     ("b", 0, false, &["--seq", "--stream-errors", "-c", "select((.[0] | type) == \"string\" or .[0][0] != \"id\")"], "\u{1e}[[],1]\n\u{1e}[[],2]\n", "", 0),
     // jq 1.8.2 (#7718)
     ("b", 0, true, &["--seq", "--stream-errors", "-c", "select((.[0] | type) == \"string\" or .[0][0] != \"id\")"], "\u{1e}[[],1]\n\u{1e}[[],2]\n", "", 0),
+    // releases agree
+    ("b", 0, false, &["--seq", "-s", "-c", "[length, .[-2:]]"], "\u{1e}[1,[1]]\n", "jq: ignoring parse error: Potentially truncated top-level numeric value at EOF at line 2, column 2\n", 0),
+    // releases agree
+    ("b", 0, true, &["--seq", "-s", "-c", "[length, .[-2:]]"], "\u{1e}[1,[1]]\n", "jq: ignoring parse error: Potentially truncated top-level numeric value at EOF at line 2, column 2\n", 0),
+    // releases agree
+    ("b", 0, false, &["--seq", "-n", "-s", "-c", "[inputs] | [length, .[0][-2:]]"], "", "jq: error (at m.seq:1): Potentially truncated top-level numeric value at EOF at line 2, column 2\n", 5),
+    // releases agree
+    ("b", 0, true, &["--seq", "-n", "-s", "-c", "[inputs] | [length, .[0][-2:]]"], "", "jq: error (at <stdin>:1): Potentially truncated top-level numeric value at EOF at line 2, column 2\n", 5),
     // jq 1.8.2 (#7718)
     ("b", 3000, false, &["--seq", "-c", "select(type != \"object\")"], "\u{1e}1\n", "jq: ignoring parse error: Potentially truncated top-level numeric value at EOF at line 3002, column 2\n", 0),
     // jq 1.8.2 (#7718)
@@ -125,6 +151,10 @@ static ROWS: &[Row] = &[
     ("b", 3000, false, &["--seq", "--stream", "-n", "-c", "[inputs] | [length, .[-2:]]"], "\u{1e}[6002,[[[],1],[[],2]]]\n", "", 0),
     // jq 1.8.2 (#7718)
     ("b", 3000, false, &["--seq", "--stream-errors", "-c", "select((.[0] | type) == \"string\" or .[0][0] != \"id\")"], "\u{1e}[[],1]\n\u{1e}[[],2]\n", "", 0),
+    // releases agree
+    ("b", 3000, false, &["--seq", "-s", "-c", "[length, .[-2:]]"], "\u{1e}[3001,[{\"id\":2999},1]]\n", "jq: ignoring parse error: Potentially truncated top-level numeric value at EOF at line 3002, column 2\n", 0),
+    // releases agree
+    ("b", 3000, false, &["--seq", "-n", "-s", "-c", "[inputs] | [length, .[0][-2:]]"], "", "jq: error (at m.seq:3001): Potentially truncated top-level numeric value at EOF at line 3002, column 2\n", 5),
     // jq 1.8.2 (#7718)
     ("b", 40000, true, &["--seq", "-c", "select(type != \"object\")"], "\u{1e}1\n", "jq: ignoring parse error: Potentially truncated top-level numeric value at EOF at line 40002, column 2\n", 0),
     // jq 1.8.2 (#7718)
@@ -135,10 +165,22 @@ static ROWS: &[Row] = &[
     ("b", 40000, true, &["--seq", "--stream", "-n", "-c", "[inputs] | [length, .[-2:]]"], "\u{1e}[80002,[[[],1],[[],2]]]\n", "", 0),
     // jq 1.8.2 (#7718)
     ("b", 40000, true, &["--seq", "--stream-errors", "-c", "select((.[0] | type) == \"string\" or .[0][0] != \"id\")"], "\u{1e}[[],1]\n\u{1e}[[],2]\n", "", 0),
+    // releases agree
+    ("b", 40000, true, &["--seq", "-s", "-c", "[length, .[-2:]]"], "\u{1e}[40001,[{\"id\":39999},1]]\n", "jq: ignoring parse error: Potentially truncated top-level numeric value at EOF at line 40002, column 2\n", 0),
+    // releases agree
+    ("b", 40000, true, &["--seq", "-n", "-s", "-c", "[inputs] | [length, .[0][-2:]]"], "", "jq: error (at <stdin>:40001): Potentially truncated top-level numeric value at EOF at line 40002, column 2\n", 5),
+    // jq 1.7.1; jq 1.8.2 differs
+    ("c", 0, false, &["--seq", "-c", "select(type != \"object\")"], "\u{1e}1\n", "jq: ignoring parse error: Potentially truncated top-level numeric value at EOF at line 1, column 3\n", 0),
+    // jq 1.7.1; jq 1.8.2 differs
+    ("c", 0, true, &["--seq", "-c", "select(type != \"object\")"], "\u{1e}1\n", "jq: ignoring parse error: Potentially truncated top-level numeric value at EOF at line 1, column 3\n", 0),
     // jq 1.7.1; jq 1.8.2 differs
     ("c", 0, false, &["--seq", "--stream", "-c", "select(.[0][0] != \"id\")"], "\u{1e}[[],1]\n\u{1e}[[],2]\n", "", 0),
     // jq 1.7.1; jq 1.8.2 differs
     ("c", 0, true, &["--seq", "--stream", "-c", "select(.[0][0] != \"id\")"], "\u{1e}[[],1]\n\u{1e}[[],2]\n", "", 0),
+    // jq 1.7.1; jq 1.8.2 differs
+    ("c", 0, false, &["--seq", "-n", "-c", "[inputs] | [length, .[-2:]]"], "", "jq: error (at m.seq:0): Potentially truncated top-level numeric value at EOF at line 1, column 3\n", 5),
+    // jq 1.7.1; jq 1.8.2 differs
+    ("c", 0, true, &["--seq", "-n", "-c", "[inputs] | [length, .[-2:]]"], "", "jq: error (at <stdin>:0): Potentially truncated top-level numeric value at EOF at line 1, column 3\n", 5),
     // jq 1.7.1; jq 1.8.2 differs
     ("c", 0, false, &["--seq", "--stream", "-n", "-c", "[inputs] | [length, .[-2:]]"], "\u{1e}[2,[[[],1],[[],2]]]\n", "", 0),
     // jq 1.7.1; jq 1.8.2 differs
@@ -148,21 +190,41 @@ static ROWS: &[Row] = &[
     // jq 1.7.1; jq 1.8.2 differs
     ("c", 0, true, &["--seq", "--stream-errors", "-c", "select((.[0] | type) == \"string\" or .[0][0] != \"id\")"], "\u{1e}[[],1]\n\u{1e}[[],2]\n", "", 0),
     // jq 1.7.1; jq 1.8.2 differs
+    ("c", 0, false, &["--seq", "-s", "-c", "[length, .[-2:]]"], "\u{1e}[1,[1]]\n", "jq: ignoring parse error: Potentially truncated top-level numeric value at EOF at line 1, column 3\n", 0),
+    // jq 1.7.1; jq 1.8.2 differs
+    ("c", 0, true, &["--seq", "-s", "-c", "[length, .[-2:]]"], "\u{1e}[1,[1]]\n", "jq: ignoring parse error: Potentially truncated top-level numeric value at EOF at line 1, column 3\n", 0),
+    // jq 1.7.1; jq 1.8.2 differs
+    ("c", 0, false, &["--seq", "-n", "-s", "-c", "[inputs] | [length, .[0][-2:]]"], "", "jq: error (at m.seq:0): Potentially truncated top-level numeric value at EOF at line 1, column 3\n", 5),
+    // jq 1.7.1; jq 1.8.2 differs
+    ("c", 0, true, &["--seq", "-n", "-s", "-c", "[inputs] | [length, .[0][-2:]]"], "", "jq: error (at <stdin>:0): Potentially truncated top-level numeric value at EOF at line 1, column 3\n", 5),
+    // jq 1.7.1; jq 1.8.2 differs
     ("c", 3000, false, &["--seq", "-c", "select(type != \"object\")"], "\u{1e}1\n", "jq: ignoring parse error: Potentially truncated top-level numeric value at EOF at line 3001, column 3\n", 0),
     // jq 1.7.1; jq 1.8.2 differs
     ("c", 3000, false, &["--seq", "--stream", "-c", "select(.[0][0] != \"id\")"], "\u{1e}[[],1]\n\u{1e}[[],2]\n", "", 0),
+    // jq 1.7.1; jq 1.8.2 differs
+    ("c", 3000, false, &["--seq", "-n", "-c", "[inputs] | [length, .[-2:]]"], "", "jq: error (at m.seq:3000): Potentially truncated top-level numeric value at EOF at line 3001, column 3\n", 5),
     // jq 1.7.1; jq 1.8.2 differs
     ("c", 3000, false, &["--seq", "--stream", "-n", "-c", "[inputs] | [length, .[-2:]]"], "\u{1e}[3002,[[[],1],[[],2]]]\n", "", 0),
     // jq 1.7.1; jq 1.8.2 differs
     ("c", 3000, false, &["--seq", "--stream-errors", "-c", "select((.[0] | type) == \"string\" or .[0][0] != \"id\")"], "\u{1e}[[],1]\n\u{1e}[[],2]\n", "", 0),
     // jq 1.7.1; jq 1.8.2 differs
+    ("c", 3000, false, &["--seq", "-s", "-c", "[length, .[-2:]]"], "\u{1e}[3001,[{\"id\":2999},1]]\n", "jq: ignoring parse error: Potentially truncated top-level numeric value at EOF at line 3001, column 3\n", 0),
+    // jq 1.7.1; jq 1.8.2 differs
+    ("c", 3000, false, &["--seq", "-n", "-s", "-c", "[inputs] | [length, .[0][-2:]]"], "", "jq: error (at m.seq:3000): Potentially truncated top-level numeric value at EOF at line 3001, column 3\n", 5),
+    // jq 1.7.1; jq 1.8.2 differs
     ("c", 40000, true, &["--seq", "-c", "select(type != \"object\")"], "\u{1e}1\n", "jq: ignoring parse error: Potentially truncated top-level numeric value at EOF at line 40001, column 3\n", 0),
     // jq 1.7.1; jq 1.8.2 differs
     ("c", 40000, true, &["--seq", "--stream", "-c", "select(.[0][0] != \"id\")"], "\u{1e}[[],1]\n\u{1e}[[],2]\n", "", 0),
     // jq 1.7.1; jq 1.8.2 differs
+    ("c", 40000, true, &["--seq", "-n", "-c", "[inputs] | [length, .[-2:]]"], "", "jq: error (at <stdin>:40000): Potentially truncated top-level numeric value at EOF at line 40001, column 3\n", 5),
+    // jq 1.7.1; jq 1.8.2 differs
     ("c", 40000, true, &["--seq", "--stream", "-n", "-c", "[inputs] | [length, .[-2:]]"], "\u{1e}[40002,[[[],1],[[],2]]]\n", "", 0),
     // jq 1.7.1; jq 1.8.2 differs
     ("c", 40000, true, &["--seq", "--stream-errors", "-c", "select((.[0] | type) == \"string\" or .[0][0] != \"id\")"], "\u{1e}[[],1]\n\u{1e}[[],2]\n", "", 0),
+    // jq 1.7.1; jq 1.8.2 differs
+    ("c", 40000, true, &["--seq", "-s", "-c", "[length, .[-2:]]"], "\u{1e}[40001,[{\"id\":39999},1]]\n", "jq: ignoring parse error: Potentially truncated top-level numeric value at EOF at line 40001, column 3\n", 0),
+    // jq 1.7.1; jq 1.8.2 differs
+    ("c", 40000, true, &["--seq", "-n", "-s", "-c", "[inputs] | [length, .[0][-2:]]"], "", "jq: error (at <stdin>:40000): Potentially truncated top-level numeric value at EOF at line 40001, column 3\n", 5),
     // releases agree
     ("d", 0, false, &["--seq", "-c", "select(type != \"object\")"], "\u{1e}[1]\n", "", 0),
     // releases agree
@@ -183,6 +245,14 @@ static ROWS: &[Row] = &[
     ("d", 0, false, &["--seq", "--stream-errors", "-c", "select((.[0] | type) == \"string\" or .[0][0] != \"id\")"], "\u{1e}[[0],1]\n", "", 0),
     // releases agree
     ("d", 0, true, &["--seq", "--stream-errors", "-c", "select((.[0] | type) == \"string\" or .[0][0] != \"id\")"], "\u{1e}[[0],1]\n", "", 0),
+    // jq 1.7.1; jq 1.8.2 differs
+    ("d", 0, false, &["--seq", "-s", "-c", "[length, .[-2:]]"], "\u{1e}[1,[[1]]]\n", "jq: ignoring parse error: Unfinished JSON term at EOF at line 2, column 6\n", 0),
+    // jq 1.7.1; jq 1.8.2 differs
+    ("d", 0, true, &["--seq", "-s", "-c", "[length, .[-2:]]"], "\u{1e}[1,[[1]]]\n", "jq: ignoring parse error: Unfinished JSON term at EOF at line 2, column 6\n", 0),
+    // jq 1.7.1; jq 1.8.2 differs
+    ("d", 0, false, &["--seq", "-n", "-s", "-c", "[inputs] | [length, .[0][-2:]]"], "", "jq: error (at m.seq:1): Unfinished JSON term at EOF at line 2, column 6\n", 5),
+    // jq 1.7.1; jq 1.8.2 differs
+    ("d", 0, true, &["--seq", "-n", "-s", "-c", "[inputs] | [length, .[0][-2:]]"], "", "jq: error (at <stdin>:1): Unfinished JSON term at EOF at line 2, column 6\n", 5),
     // releases agree
     ("d", 3000, false, &["--seq", "-c", "select(type != \"object\")"], "\u{1e}[1]\n", "", 0),
     // releases agree
@@ -193,6 +263,10 @@ static ROWS: &[Row] = &[
     ("d", 3000, false, &["--seq", "--stream", "-n", "-c", "[inputs] | [length, .[-2:]]"], "\u{1e}[3001,[[[\"id\"],2999],[[0],1]]]\n", "", 0),
     // releases agree
     ("d", 3000, false, &["--seq", "--stream-errors", "-c", "select((.[0] | type) == \"string\" or .[0][0] != \"id\")"], "\u{1e}[[0],1]\n", "", 0),
+    // jq 1.7.1; jq 1.8.2 differs
+    ("d", 3000, false, &["--seq", "-s", "-c", "[length, .[-2:]]"], "\u{1e}[3001,[{\"id\":2999},[1]]]\n", "jq: ignoring parse error: Unfinished JSON term at EOF at line 3002, column 6\n", 0),
+    // jq 1.7.1; jq 1.8.2 differs
+    ("d", 3000, false, &["--seq", "-n", "-s", "-c", "[inputs] | [length, .[0][-2:]]"], "", "jq: error (at m.seq:3001): Unfinished JSON term at EOF at line 3002, column 6\n", 5),
     // releases agree
     ("d", 40000, true, &["--seq", "-c", "select(type != \"object\")"], "\u{1e}[1]\n", "", 0),
     // releases agree
@@ -203,6 +277,10 @@ static ROWS: &[Row] = &[
     ("d", 40000, true, &["--seq", "--stream", "-n", "-c", "[inputs] | [length, .[-2:]]"], "\u{1e}[40001,[[[\"id\"],39999],[[0],1]]]\n", "", 0),
     // releases agree
     ("d", 40000, true, &["--seq", "--stream-errors", "-c", "select((.[0] | type) == \"string\" or .[0][0] != \"id\")"], "\u{1e}[[0],1]\n", "", 0),
+    // jq 1.7.1; jq 1.8.2 differs
+    ("d", 40000, true, &["--seq", "-s", "-c", "[length, .[-2:]]"], "\u{1e}[40001,[{\"id\":39999},[1]]]\n", "jq: ignoring parse error: Unfinished JSON term at EOF at line 40002, column 6\n", 0),
+    // jq 1.7.1; jq 1.8.2 differs
+    ("d", 40000, true, &["--seq", "-n", "-s", "-c", "[inputs] | [length, .[0][-2:]]"], "", "jq: error (at <stdin>:40001): Unfinished JSON term at EOF at line 40002, column 6\n", 5),
     // releases agree
     ("e", 0, false, &["--seq", "-c", "select(type != \"object\")"], "\u{1e}1\n\u{1e}2\n", "", 0),
     // releases agree
@@ -224,6 +302,14 @@ static ROWS: &[Row] = &[
     // releases agree
     ("e", 0, true, &["--seq", "--stream-errors", "-c", "select((.[0] | type) == \"string\" or .[0][0] != \"id\")"], "\u{1e}[[],1]\n\u{1e}[[],2]\n", "", 0),
     // releases agree
+    ("e", 0, false, &["--seq", "-s", "-c", "[length, .[-2:]]"], "\u{1e}[2,[1,2]]\n", "", 0),
+    // releases agree
+    ("e", 0, true, &["--seq", "-s", "-c", "[length, .[-2:]]"], "\u{1e}[2,[1,2]]\n", "", 0),
+    // releases agree
+    ("e", 0, false, &["--seq", "-n", "-s", "-c", "[inputs] | [length, .[0][-2:]]"], "\u{1e}[1,[1,2]]\n", "", 0),
+    // releases agree
+    ("e", 0, true, &["--seq", "-n", "-s", "-c", "[inputs] | [length, .[0][-2:]]"], "\u{1e}[1,[1,2]]\n", "", 0),
+    // releases agree
     ("e", 3000, false, &["--seq", "-c", "select(type != \"object\")"], "\u{1e}1\n\u{1e}2\n", "", 0),
     // releases agree
     ("e", 3000, false, &["--seq", "--stream", "-c", "select(.[0][0] != \"id\")"], "\u{1e}[[],1]\n\u{1e}[[],2]\n", "", 0),
@@ -234,6 +320,10 @@ static ROWS: &[Row] = &[
     // releases agree
     ("e", 3000, false, &["--seq", "--stream-errors", "-c", "select((.[0] | type) == \"string\" or .[0][0] != \"id\")"], "\u{1e}[[],1]\n\u{1e}[[],2]\n", "", 0),
     // releases agree
+    ("e", 3000, false, &["--seq", "-s", "-c", "[length, .[-2:]]"], "\u{1e}[3002,[1,2]]\n", "", 0),
+    // releases agree
+    ("e", 3000, false, &["--seq", "-n", "-s", "-c", "[inputs] | [length, .[0][-2:]]"], "\u{1e}[1,[1,2]]\n", "", 0),
+    // releases agree
     ("e", 40000, true, &["--seq", "-c", "select(type != \"object\")"], "\u{1e}1\n\u{1e}2\n", "", 0),
     // releases agree
     ("e", 40000, true, &["--seq", "--stream", "-c", "select(.[0][0] != \"id\")"], "\u{1e}[[],1]\n\u{1e}[[],2]\n", "", 0),
@@ -243,6 +333,10 @@ static ROWS: &[Row] = &[
     ("e", 40000, true, &["--seq", "--stream", "-n", "-c", "[inputs] | [length, .[-2:]]"], "\u{1e}[40002,[[[],1],[[],2]]]\n", "", 0),
     // releases agree
     ("e", 40000, true, &["--seq", "--stream-errors", "-c", "select((.[0] | type) == \"string\" or .[0][0] != \"id\")"], "\u{1e}[[],1]\n\u{1e}[[],2]\n", "", 0),
+    // releases agree
+    ("e", 40000, true, &["--seq", "-s", "-c", "[length, .[-2:]]"], "\u{1e}[40002,[1,2]]\n", "", 0),
+    // releases agree
+    ("e", 40000, true, &["--seq", "-n", "-s", "-c", "[inputs] | [length, .[0][-2:]]"], "\u{1e}[1,[1,2]]\n", "", 0),
     // releases agree
     ("f", 0, false, &["--seq", "-c", "select(type != \"object\")"], "\u{1e}[1]\n", "", 0),
     // releases agree
@@ -263,6 +357,14 @@ static ROWS: &[Row] = &[
     ("f", 0, false, &["--seq", "--stream-errors", "-c", "select((.[0] | type) == \"string\" or .[0][0] != \"id\")"], "\u{1e}[[0],1]\n", "", 0),
     // releases agree
     ("f", 0, true, &["--seq", "--stream-errors", "-c", "select((.[0] | type) == \"string\" or .[0][0] != \"id\")"], "\u{1e}[[0],1]\n", "", 0),
+    // jq 1.7.1; jq 1.8.2 differs
+    ("f", 0, false, &["--seq", "-s", "-c", "[length, .[-2:]]"], "\u{1e}[1,[[1]]]\n", "jq: ignoring parse error: Unfinished string at EOF at line 2, column 4\n", 0),
+    // jq 1.7.1; jq 1.8.2 differs
+    ("f", 0, true, &["--seq", "-s", "-c", "[length, .[-2:]]"], "\u{1e}[1,[[1]]]\n", "jq: ignoring parse error: Unfinished string at EOF at line 2, column 4\n", 0),
+    // jq 1.7.1; jq 1.8.2 differs
+    ("f", 0, false, &["--seq", "-n", "-s", "-c", "[inputs] | [length, .[0][-2:]]"], "", "jq: error (at m.seq:1): Unfinished string at EOF at line 2, column 4\n", 5),
+    // jq 1.7.1; jq 1.8.2 differs
+    ("f", 0, true, &["--seq", "-n", "-s", "-c", "[inputs] | [length, .[0][-2:]]"], "", "jq: error (at <stdin>:1): Unfinished string at EOF at line 2, column 4\n", 5),
     // releases agree
     ("f", 3000, false, &["--seq", "-c", "select(type != \"object\")"], "\u{1e}[1]\n", "", 0),
     // releases agree
@@ -273,6 +375,10 @@ static ROWS: &[Row] = &[
     ("f", 3000, false, &["--seq", "--stream", "-n", "-c", "[inputs] | [length, .[-2:]]"], "\u{1e}[3001,[[[\"id\"],2999],[[0],1]]]\n", "", 0),
     // releases agree
     ("f", 3000, false, &["--seq", "--stream-errors", "-c", "select((.[0] | type) == \"string\" or .[0][0] != \"id\")"], "\u{1e}[[0],1]\n", "", 0),
+    // jq 1.7.1; jq 1.8.2 differs
+    ("f", 3000, false, &["--seq", "-s", "-c", "[length, .[-2:]]"], "\u{1e}[3001,[{\"id\":2999},[1]]]\n", "jq: ignoring parse error: Unfinished string at EOF at line 3002, column 4\n", 0),
+    // jq 1.7.1; jq 1.8.2 differs
+    ("f", 3000, false, &["--seq", "-n", "-s", "-c", "[inputs] | [length, .[0][-2:]]"], "", "jq: error (at m.seq:3001): Unfinished string at EOF at line 3002, column 4\n", 5),
     // releases agree
     ("f", 40000, true, &["--seq", "-c", "select(type != \"object\")"], "\u{1e}[1]\n", "", 0),
     // releases agree
@@ -283,6 +389,10 @@ static ROWS: &[Row] = &[
     ("f", 40000, true, &["--seq", "--stream", "-n", "-c", "[inputs] | [length, .[-2:]]"], "\u{1e}[40001,[[[\"id\"],39999],[[0],1]]]\n", "", 0),
     // releases agree
     ("f", 40000, true, &["--seq", "--stream-errors", "-c", "select((.[0] | type) == \"string\" or .[0][0] != \"id\")"], "\u{1e}[[0],1]\n", "", 0),
+    // jq 1.7.1; jq 1.8.2 differs
+    ("f", 40000, true, &["--seq", "-s", "-c", "[length, .[-2:]]"], "\u{1e}[40001,[{\"id\":39999},[1]]]\n", "jq: ignoring parse error: Unfinished string at EOF at line 40002, column 4\n", 0),
+    // jq 1.7.1; jq 1.8.2 differs
+    ("f", 40000, true, &["--seq", "-n", "-s", "-c", "[inputs] | [length, .[0][-2:]]"], "", "jq: error (at <stdin>:40001): Unfinished string at EOF at line 40002, column 4\n", 5),
     // jq 1.8.2 (#7718)
     ("g", 0, false, &["--seq", "-c", "select(type != \"object\")"], "\u{1e}1\n\u{1e}[1,2]\n", "", 0),
     // jq 1.8.2 (#7718)
@@ -303,6 +413,14 @@ static ROWS: &[Row] = &[
     ("g", 0, false, &["--seq", "--stream-errors", "-c", "select((.[0] | type) == \"string\" or .[0][0] != \"id\")"], "\u{1e}[[],1]\n\u{1e}[[0],1]\n\u{1e}[\"Unmatched ']' at the top-level at line 2, column 6 (need RS to resync)\",[]]\n", "", 0),
     // jq 1.8.2 (#7718)
     ("g", 0, true, &["--seq", "--stream-errors", "-c", "select((.[0] | type) == \"string\" or .[0][0] != \"id\")"], "\u{1e}[[],1]\n\u{1e}[[0],1]\n\u{1e}[\"Unmatched ']' at the top-level at line 2, column 6 (need RS to resync)\",[]]\n", "", 0),
+    // releases agree
+    ("g", 0, false, &["--seq", "-s", "-c", "[length, .[-2:]]"], "\u{1e}[2,[1,[1,2]]]\n", "", 0),
+    // releases agree
+    ("g", 0, true, &["--seq", "-s", "-c", "[length, .[-2:]]"], "\u{1e}[2,[1,[1,2]]]\n", "", 0),
+    // releases agree
+    ("g", 0, false, &["--seq", "-n", "-s", "-c", "[inputs] | [length, .[0][-2:]]"], "\u{1e}[1,[1,[1,2]]]\n", "", 0),
+    // releases agree
+    ("g", 0, true, &["--seq", "-n", "-s", "-c", "[inputs] | [length, .[0][-2:]]"], "\u{1e}[1,[1,[1,2]]]\n", "", 0),
     // jq 1.8.2 (#7718)
     ("g", 3000, false, &["--seq", "-c", "select(type != \"object\")"], "\u{1e}1\n\u{1e}[1,2]\n", "", 0),
     // jq 1.8.2 (#7718)
@@ -313,6 +431,10 @@ static ROWS: &[Row] = &[
     ("g", 3000, false, &["--seq", "--stream", "-n", "-c", "[inputs] | [length, .[-2:]]"], "", "jq: error (at m.seq:3001): Unmatched ']' at the top-level at line 3002, column 6 (need RS to resync)\n", 5),
     // jq 1.8.2 (#7718)
     ("g", 3000, false, &["--seq", "--stream-errors", "-c", "select((.[0] | type) == \"string\" or .[0][0] != \"id\")"], "\u{1e}[[],1]\n\u{1e}[[0],1]\n\u{1e}[\"Unmatched ']' at the top-level at line 3002, column 6 (need RS to resync)\",[]]\n", "", 0),
+    // releases agree
+    ("g", 3000, false, &["--seq", "-s", "-c", "[length, .[-2:]]"], "\u{1e}[3002,[1,[1,2]]]\n", "", 0),
+    // releases agree
+    ("g", 3000, false, &["--seq", "-n", "-s", "-c", "[inputs] | [length, .[0][-2:]]"], "\u{1e}[1,[1,[1,2]]]\n", "", 0),
     // jq 1.8.2 (#7718)
     ("g", 40000, true, &["--seq", "-c", "select(type != \"object\")"], "\u{1e}1\n\u{1e}[1,2]\n", "", 0),
     // jq 1.8.2 (#7718)
@@ -323,6 +445,10 @@ static ROWS: &[Row] = &[
     ("g", 40000, true, &["--seq", "--stream", "-n", "-c", "[inputs] | [length, .[-2:]]"], "", "jq: error (at <stdin>:40001): Unmatched ']' at the top-level at line 40002, column 6 (need RS to resync)\n", 5),
     // jq 1.8.2 (#7718)
     ("g", 40000, true, &["--seq", "--stream-errors", "-c", "select((.[0] | type) == \"string\" or .[0][0] != \"id\")"], "\u{1e}[[],1]\n\u{1e}[[0],1]\n\u{1e}[\"Unmatched ']' at the top-level at line 40002, column 6 (need RS to resync)\",[]]\n", "", 0),
+    // releases agree
+    ("g", 40000, true, &["--seq", "-s", "-c", "[length, .[-2:]]"], "\u{1e}[40002,[1,[1,2]]]\n", "", 0),
+    // releases agree
+    ("g", 40000, true, &["--seq", "-n", "-s", "-c", "[inputs] | [length, .[0][-2:]]"], "\u{1e}[1,[1,[1,2]]]\n", "", 0),
 ];
 
 #[test]
