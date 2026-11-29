@@ -50,6 +50,8 @@
 use super::*;
 
 mod compile;
+#[cfg(feature = "std")]
+mod ticks;
 
 use compile::{ArgSpec, Callee, Code, Insn, Tail, NO_LEVEL};
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -62,7 +64,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 /// recorded in `docs/compliance/jq/limitations.md`. It bounds the machine's own state, not
 /// memory: what the values hold is not counted, nor are `[...]` accumulators and buffered leaf
 /// outputs, which hold values the program builds (they grow fallibly, so a failed allocation is
-/// a refusal too).
+/// a refusal too). What a run holds in all is bounded by the memory limit ([`Limits::memory`],
+/// #8064) where a caller installed a probe.
 const BUDGET: usize = 1 << 30;
 
 /// A frame's `rounds` in a `repeat` loop a consumer can stop (`limit`, `first`), which the
@@ -99,6 +102,15 @@ struct Limits {
     outputs: u32,
     /// The numbers one `range` may produce: the shipped `MAX_RANGE_TOTAL` (#5292).
     range: usize,
+    /// The process's memory and its limit, when a caller installed a probe
+    /// ([`super::set_call_machine_memory`], #8064). With one, the run is refused once the
+    /// process holds more than the limit, and no loop is refused for its outputs; without one,
+    /// the output bound above stands, so a run is never unbounded.
+    memory: Option<MemoryProbe>,
+    /// What makes the probe when the run first needs a sample, while it is not made yet
+    /// ([`super::set_call_machine_memory_lazily`], [`make_probe`]): until it is, the run has no
+    /// probe, so the output bound stands ([`Vm::resolve_probe`]).
+    lazy: Option<fn() -> Option<MemoryProbe>>,
 }
 
 /// The bounds of every run, the shipped evaluators' own.
@@ -107,7 +119,230 @@ const SHIPPED: Limits = Limits {
     rounds: MAX_LOOP_ROUNDS as u32,
     outputs: MAX_LOOP_OUTPUTS as u32,
     range: MAX_RANGE_TOTAL,
+    memory: None,
+    lazy: None,
 };
+
+/// How a run reads the memory the process holds, and the most it may (#8064).
+///
+/// The library reads no figure of the process itself: the CLI installs one, sampling its resident
+/// memory (`/proc/self/statm` on Linux, the larger of the physical footprint and the resident
+/// size on macOS) against a limit it computes once per process from the memory available to it.
+#[derive(Clone, Copy)]
+pub(super) struct MemoryProbe {
+    /// The bytes the process holds now, `None` when they cannot be read.
+    pub(super) sample: fn() -> Option<usize>,
+    /// The most it may hold before a run is refused.
+    pub(super) limit: usize,
+}
+
+/// The probe of the process, once made: installed as it is ([`set_memory_probe`]), or made by
+/// the source installed for it ([`set_memory_probe_source`]) when a run first needs a sample, and
+/// `None` if the source could make none.
+#[cfg(feature = "std")]
+static PROBE: std::sync::OnceLock<Option<MemoryProbe>> = std::sync::OnceLock::new();
+
+/// What makes the probe of the process, for a run to call when it first needs a sample: the
+/// process then reads no figure of itself, and opens no file for it, unless a run of the machine
+/// lasts long enough to sample (#8064, the box timing of PR #8083).
+#[cfg(feature = "std")]
+static PROBE_SOURCE: std::sync::OnceLock<ProbeSource> = std::sync::OnceLock::new();
+
+/// What makes a probe: its sample and its limit, or `None` where the process's memory cannot be
+/// read.
+#[cfg(feature = "std")]
+pub(super) type ProbeSource = fn() -> Option<super::CallMachineProbe>;
+
+/// Install `probe` for every later run of the process (the first one installed stays).
+#[cfg(feature = "std")]
+pub(super) fn set_memory_probe(probe: MemoryProbe) {
+    let _ = PROBE.set(Some(probe));
+}
+
+/// Install `source` to make the process's probe when a run first needs a sample (the first one
+/// installed stays; a probe installed as it is takes precedence).
+#[cfg(feature = "std")]
+pub(super) fn set_memory_probe_source(source: ProbeSource) {
+    let _ = PROBE_SOURCE.set(source);
+}
+
+/// The probe of the process, if made.
+fn memory_probe() -> Option<MemoryProbe> {
+    #[cfg(feature = "std")]
+    {
+        PROBE.get().copied().flatten()
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        None
+    }
+}
+
+/// Whether a source was installed and the probe is not made yet ([`Limits::lazy`]).
+fn probe_pending() -> bool {
+    #[cfg(feature = "std")]
+    {
+        PROBE.get().is_none() && PROBE_SOURCE.get().is_some()
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        false
+    }
+}
+
+/// Make the process's probe, once for the process, from the installed source.
+fn make_probe() -> Option<MemoryProbe> {
+    #[cfg(feature = "std")]
+    {
+        *PROBE.get_or_init(|| {
+            PROBE_SOURCE
+                .get()
+                .and_then(|source| source())
+                .map(|(sample, limit)| MemoryProbe { sample, limit })
+        })
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        None
+    }
+}
+
+/// What a run builds, by [`estimate`], before a pending probe is made whatever the clock says
+/// ([`Vm::tick`]): a program that builds this much is no short one.
+const PENDING_BUILT: usize = 1 << 20;
+
+/// Check points between two reads of the clock away from a leaf (#8064). The clock is also read
+/// at the end of every leaf ([`Vm::check_clock`]), whose one evaluation can run for as long as
+/// its program does; between two leaves the machine's own instructions do a bounded amount of
+/// work each, so 256 of them pass quickly, and a value a check point sees built counts as one
+/// more for every 4 KiB its size is estimated at ([`estimate`]), so a run that builds large
+/// values reaches the clock sooner. A read at every check point cost a tail loop 1.8% more
+/// instructions at 16.
+const CLOCK_EVERY: u32 = 256;
+
+/// The longest a run goes between two samples of the process's memory while the clock is read:
+/// a millisecond, so a run's growth between two samples is what it can allocate in one, whatever
+/// it did before (a flat phase, a fall, another document).
+#[cfg(feature = "std")]
+const SAMPLE_PERIOD: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// Leaves after which one asks `Instant` whatever the CPU's counter says ([`Vm::check_clock`]):
+/// a counter that stalls, or runs far slower than assumed, cannot leave a run of leaves unsampled.
+#[cfg(feature = "std")]
+const LEAF_BACKSTOP: u8 = 64;
+
+/// Consecutive failed reads of the probe after which a run gives it up: the probe is dropped for
+/// the rest of that run and the later documents of the same compiled program ([`Spare`]), and
+/// the shipped output bound applies there again; a nested run or another program asks the probe
+/// afresh.
+const PROBE_FAILURES: u8 = 3;
+
+/// When a run next samples the process's memory (#8064). Kept between the documents of a run
+/// ([`Spare`]), as the process's memory is one figure across them.
+///
+/// Every check point (a call, an append, a store, a leaf, an operator that builds a container or
+/// a string) counts down to a read of the clock, and a value one sees built counts as more the
+/// larger it is ([`estimate`], O(1): a string's length, a container's entries times their slot);
+/// the end of every leaf also reads the clock ([`Vm::check_clock`]). At the clock the memory is
+/// sampled when a millisecond has passed since the last sample, or when the bytes estimated
+/// built since then pass half the room the last sample left: a burst after a flat phase, growth
+/// that compounds, or a run of leaves building what the estimate does not see, is sampled
+/// within a millisecond or as soon as the values it builds could have spent half the room,
+/// whichever comes first.
+#[derive(Clone, Copy)]
+struct Sampler {
+    /// Check points, weighted, left before the clock is read.
+    left: u32,
+    /// The bytes estimated built since the last sample.
+    built: usize,
+    /// The bytes the last sample read, 0 before the first.
+    last: usize,
+    /// When the last sample was read.
+    #[cfg(feature = "std")]
+    at: Option<std::time::Instant>,
+    /// The CPU's counter when a leaf last asked the clock ([`Vm::check_clock`]).
+    #[cfg(feature = "std")]
+    ticked: u64,
+    /// The counter's ticks in about a millisecond ([`ticks::per_millisecond`]), read by the first
+    /// leaf of a run with a probe ([`Vm::leaf_clock`]); `u64::MAX` until then.
+    #[cfg(feature = "std")]
+    per_ms: u64,
+    /// Leaves left before one asks `Instant` whatever the counter says ([`LEAF_BACKSTOP`]).
+    #[cfg(feature = "std")]
+    leaves: u8,
+    /// How many times a leaf asked the clock ([`Vm::leaf_clock`]), for the test of the backstop.
+    #[cfg(all(test, feature = "std"))]
+    leaf_clocks: u32,
+    /// Failed reads of the probe in a row.
+    failures: u8,
+}
+
+impl Default for Sampler {
+    fn default() -> Self {
+        Self {
+            left: CLOCK_EVERY,
+            built: 0,
+            last: 0,
+            #[cfg(feature = "std")]
+            at: None,
+            #[cfg(feature = "std")]
+            ticked: 0,
+            #[cfg(feature = "std")]
+            per_ms: u64::MAX,
+            #[cfg(feature = "std")]
+            leaves: 1,
+            #[cfg(all(test, feature = "std"))]
+            leaf_clocks: 0,
+            failures: 0,
+        }
+    }
+}
+
+/// An O(1) estimate of the heap `v` holds, for [`Sampler`]: a string's bytes, a container's
+/// entries at a slot each, and the same of its first and last entries one level down (with an
+/// object's first and last keys), where a value built from an earlier one most often keeps what
+/// it added (`$a + [[range(n)]]`, `[$x, .]`, `. + {k: v}`). Never a walk: the entries' own
+/// entries are theirs, counted when they were built, or shared; what it does not see (a middle
+/// entry, anything two levels down) is the clock's to catch ([`Vm::check_clock`]).
+#[inline(always)]
+fn estimate(v: &OwnedValue) -> usize {
+    match v {
+        OwnedValue::Array(items) => {
+            let ends = match (items.first(), items.last()) {
+                (Some(first), Some(last)) if items.len() > 1 => {
+                    shallow(first).saturating_add(shallow(last))
+                }
+                (Some(only), _) => shallow(only),
+                _ => 0,
+            };
+            shallow(v).saturating_add(ends)
+        }
+        OwnedValue::Object(map) => {
+            let entries = map.iter_stored().as_slice();
+            let first = entries
+                .first()
+                .map_or(0, |(key, value)| key.len().saturating_add(shallow(value)));
+            let last = match entries {
+                [_, .., (key, value)] => key.len().saturating_add(shallow(value)),
+                _ => 0,
+            };
+            let ends = first.saturating_add(last);
+            shallow(v).saturating_add(ends)
+        }
+        _ => shallow(v),
+    }
+}
+
+/// The heap `v` holds at its own level: a string's bytes, or a container's entries at a slot each.
+#[inline(always)]
+fn shallow(v: &OwnedValue) -> usize {
+    match v {
+        OwnedValue::String(s) => s.len(),
+        OwnedValue::Array(items) => items.len() * core::mem::size_of::<OwnedValue>(),
+        OwnedValue::Object(map) => map.len() * 2 * core::mem::size_of::<OwnedValue>(),
+        _ => 0,
+    }
+}
 
 /// No return address: the main program's frame, whose `RET` is an output.
 const NO_RET: u32 = u32::MAX;
@@ -417,6 +652,15 @@ struct Vm<'c, 'e> {
     /// A call's arguments on their way into the callee's slots, kept between calls.
     scratch: Vec<Slot>,
     limits: Limits,
+    /// When the run next samples the process's memory ([`Limits::memory`]).
+    sampler: Sampler,
+    /// Whether a growth was refused for want of memory ([`Vm::growth_fits`]): the refusal is then
+    /// the memory bound's, not the budget's.
+    memory_over: bool,
+    /// The CPU's counter when this machine was made ([`ticks::now`]), so that the run's first
+    /// read of the clock can tell a first leaf that ran a period from a short run.
+    #[cfg(feature = "std")]
+    made: u64,
     /// The instructions run, for the tests that pin how work scales.
     #[cfg(test)]
     steps: u64,
@@ -443,11 +687,16 @@ fn grow<T>(v: &mut Vec<T>, cap: &mut usize, used: usize, budget: usize) -> Resul
         return Err(());
     }
     if v.capacity() < want {
-        v.try_reserve_exact(want - v.len()).map_err(|_| ())?;
+        move_to_capacity(v, want)?;
     }
     let grew = (want - *cap) * size;
     *cap = want;
     Ok(grew)
+}
+
+/// The bytes `v`'s allocation holds.
+fn bytes_of<T>(v: &Vec<T>) -> usize {
+    v.capacity().saturating_mul(core::mem::size_of::<T>())
 }
 
 /// Make room for one more value in an accumulator, fallibly: values the program builds are not
@@ -455,7 +704,31 @@ fn grow<T>(v: &mut Vec<T>, cap: &mut usize, used: usize, budget: usize) -> Resul
 #[cold]
 #[inline(never)]
 fn reserve<T>(items: &mut Vec<T>) -> Result<(), ()> {
-    items.try_reserve(1).map_err(|_| ())
+    let want = items.capacity().saturating_mul(2).max(4);
+    move_to_capacity(items, want)
+}
+
+/// Give `v` room for `want` elements, fallibly.
+///
+/// On macOS not by `realloc`: a large `realloc` there maps the old pages into the new block
+/// lazily, and the process's footprint does not count them until they are next read, so the
+/// memory bound read too little while the machine's own stacks and accumulators grew, and the run
+/// passed its limit by up to a fifth when the refusal's unwinding read them (#8064). Moving the
+/// elements into a new block writes them, so the footprint counts what the vector holds as soon as
+/// it holds it; the copy costs a page fault per page the old block held, once per doubling. On
+/// Linux a large `realloc` moves the pages (`mremap`), and the resident set counts them as it
+/// moves them, so the vector is grown in place.
+fn move_to_capacity<T>(v: &mut Vec<T>, want: usize) -> Result<(), ()> {
+    if cfg!(target_vendor = "apple") {
+        let mut grown = Vec::new();
+        grown.try_reserve_exact(want).map_err(|_| ())?;
+        grown.append(v);
+        *v = grown;
+        Ok(())
+    } else {
+        v.try_reserve_exact(want.saturating_sub(v.len()))
+            .map_err(|_| ())
+    }
 }
 
 /// The refusal past [`BUDGET`] or [`Limits::rounds`]: succinctly's own recursion-limit wording
@@ -465,6 +738,15 @@ fn refusal(name: &str, arity: usize) -> Raise {
         name.strip_prefix("_sp_").unwrap_or(name),
         arity,
     ))
+}
+
+/// The refusal of a run whose process holds more than its memory limit (#8064): its own wording,
+/// as nothing need recurse to reach it, and naming no definition, since which one is running when
+/// a sample reads past the limit depends on where the sample lands.
+fn memory_refusal() -> Raise {
+    Raise::Fatal(EvalError::resource_limit(String::from(
+        "memory limit exceeded",
+    )))
 }
 
 /// The refusal of a zero-argument `def`'s tail loop past [`Limits::outputs`]: the shipped tail
@@ -587,7 +869,12 @@ pub(super) fn run<'e>(
     input: OwnedValue,
     on_value: &mut dyn FnMut(OwnedValue) -> bool,
 ) -> R {
-    run_within(SHIPPED, it, program, input, on_value)
+    let limits = Limits {
+        memory: memory_probe(),
+        lazy: probe_pending().then_some(make_probe as fn() -> Option<MemoryProbe>),
+        ..SHIPPED
+    };
+    run_within(limits, it, program, input, on_value)
 }
 
 /// [`run`] within `limits`.
@@ -619,6 +906,8 @@ pub(super) struct Spare {
     slots: Vec<Slot>,
     forks: Vec<Fork>,
     scratch: Vec<Slot>,
+    /// When the next document's run samples the process's memory.
+    sampler: Sampler,
 }
 
 /// The most a kept vector holds on to between documents, so that a document that grew its
@@ -644,6 +933,12 @@ impl<'c, 'e> Vm<'c, 'e> {
     /// A machine for one document, over the empty vectors `spare` (kept from an earlier
     /// document, or new).
     fn with_spare(it: &'c Interp<'e>, code: &'e Code, limits: Limits, spare: Spare) -> Self {
+        let mut limits = limits;
+        if spare.sampler.failures >= PROBE_FAILURES {
+            // An earlier document gave the probe up; so does this one.
+            limits.memory = None;
+            limits.lazy = None;
+        }
         Self {
             it,
             code,
@@ -655,6 +950,10 @@ impl<'c, 'e> Vm<'c, 'e> {
             forks_cap: 0,
             scratch: spare.scratch,
             limits,
+            sampler: spare.sampler,
+            memory_over: false,
+            #[cfg(feature = "std")]
+            made: ticks::now(),
             #[cfg(test)]
             steps: 0,
             #[cfg(test)]
@@ -671,7 +970,252 @@ impl<'c, 'e> Vm<'c, 'e> {
             slots: keep(self.slots),
             forks: keep(self.forks),
             scratch: keep(self.scratch),
+            sampler: self.sampler,
         }
+    }
+
+    /// A check point of the memory bound (#8064), counting down to a read of the clock
+    /// ([`Sampler`]). Asked at every append and store, after every leaf, and after an operator or
+    /// `setpath` that builds a container or a string: wherever the run can come to hold more. A
+    /// call is none: it holds nothing new but its frame and slots, whose stacks are read at each
+    /// growth ([`Vm::growth_fits`]), and a loop of calls that builds nothing pays for no check
+    /// point. Cannot underflow: the count is reset before it reaches zero.
+    #[inline(always)]
+    fn check_memory(&mut self) -> Result<(), Raise> {
+        if self.sampler.left <= 1 {
+            return self.tick();
+        }
+        self.sampler.left -= 1;
+        Ok(())
+    }
+
+    /// The check point at the end of a leaf: [`Vm::check_heap`] for what it built, or a plain
+    /// check point when that is a number, a boolean or `null`.
+    #[inline(always)]
+    fn check_leaf(&mut self, v: &OwnedValue) -> Result<(), Raise> {
+        match v {
+            OwnedValue::Array(_) | OwnedValue::Object(_) | OwnedValue::String(_) => {
+                self.check_heap(v)
+            }
+            _ => self.check_memory(),
+        }
+    }
+
+    /// The check point for `v`, a value an operator or `setpath` just built: [`Vm::check_heap`]
+    /// when it can hold heap of its own. A number, a boolean or `null` is no check point, so
+    /// arithmetic in a loop costs nothing more.
+    #[inline(always)]
+    fn check_built(&mut self, v: &OwnedValue) -> Result<(), Raise> {
+        match v {
+            OwnedValue::Array(_) | OwnedValue::Object(_) | OwnedValue::String(_) => {
+                self.check_heap(v)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// A check point for `v`, a container or a string just built: it counts as one check point
+    /// and one more for every 4 KiB it is estimated to hold, and its estimate adds to the bytes
+    /// built since the last sample. Out of line, so the estimate does not weigh on the
+    /// interpreter loop's registers.
+    #[inline(never)]
+    fn check_heap(&mut self, v: &OwnedValue) -> Result<(), Raise> {
+        let bytes = estimate(v);
+        if bytes == 0 {
+            return self.check_memory();
+        }
+        self.sampler.built = self.sampler.built.saturating_add(bytes);
+        let weight = u32::try_from(bytes >> 12)
+            .unwrap_or(u32::MAX)
+            .saturating_add(1);
+        if self.sampler.left <= weight {
+            return self.tick();
+        }
+        self.sampler.left -= weight;
+        Ok(())
+    }
+
+    /// The clock at the end of a leaf (#8064): sample the process's memory if a
+    /// [`SAMPLE_PERIOD`] has passed since the last sample. A leaf is one evaluation of the shipped
+    /// evaluator, which can build any amount the estimate cannot see (a middle entry, a value two
+    /// levels down), so a run of leaves is sampled every millisecond whatever they build, and what
+    /// is left unseen is what one leaf builds within its own evaluation and a millisecond's growth.
+    ///
+    /// The CPU's counter ([`ticks`]) is read first, an instruction, and `Instant` only once it has
+    /// advanced by about a millisecond, or every [`LEAF_BACKSTOP`] leaves whatever it says.
+    #[inline(always)]
+    fn check_clock(&mut self) -> Result<(), Raise> {
+        #[cfg(feature = "std")]
+        if self.limits.memory.is_some() || self.limits.lazy.is_some() {
+            let leaves = self.sampler.leaves.wrapping_sub(1);
+            self.sampler.leaves = leaves;
+            if leaves == 0 || ticks::now().wrapping_sub(self.sampler.ticked) >= self.sampler.per_ms
+            {
+                return self.leaf_clock();
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Vm::check_clock`] once the counter has advanced by about a millisecond, or at the
+    /// backstop: sample if a [`SAMPLE_PERIOD`] has passed by `Instant`. The first leaf of a run
+    /// with a probe reads the counter's frequency here, so a process without a probe never does.
+    #[cfg(feature = "std")]
+    #[cold]
+    #[inline(never)]
+    fn leaf_clock(&mut self) -> Result<(), Raise> {
+        if self.sampler.per_ms == u64::MAX {
+            self.sampler.per_ms = ticks::per_millisecond();
+        }
+        self.sampler.leaves = LEAF_BACKSTOP;
+        self.sampler.ticked = ticks::now();
+        #[cfg(test)]
+        {
+            self.sampler.leaf_clocks += 1;
+        }
+        let clock = std::time::Instant::now();
+        let first = self.sampler.at.is_none() && self.since_made();
+        match self.sampler.at {
+            // The first read of the clock samples if the run has lasted a period since its
+            // machine was made (a first leaf that built much), and otherwise starts the clock, so
+            // a run shorter than that samples nothing.
+            None if first => {
+                self.sampler.at = Some(clock);
+                self.sampler.left = CLOCK_EVERY;
+                return self.sample_due();
+            }
+            None => self.sampler.at = Some(clock),
+            Some(at) if clock.duration_since(at) >= SAMPLE_PERIOD => {
+                self.sampler.at = Some(clock);
+                self.sampler.left = CLOCK_EVERY;
+                return self.sample_due();
+            }
+            Some(_) => {}
+        }
+        Ok(())
+    }
+
+    /// The clock's turn: sample the process's memory if a [`SAMPLE_PERIOD`] has passed since the
+    /// last sample (at the run's first read of the clock, since its machine was made), or if what
+    /// was built since may have spent half the room it left, or, while the probe is not made yet,
+    /// more than [`PENDING_BUILT`]. Without a probe no check point does anything more: the count is
+    /// set as far off as it goes.
+    #[cold]
+    #[inline(never)]
+    fn tick(&mut self) -> Result<(), Raise> {
+        if self.limits.memory.is_none() && self.limits.lazy.is_none() {
+            self.sampler.left = u32::MAX;
+            return Ok(());
+        }
+        self.sampler.left = CLOCK_EVERY;
+        let built = self.sampler.built;
+        let due = match self.limits.memory {
+            Some(probe) => built >= probe.limit.saturating_sub(self.sampler.last) / 2,
+            None => built >= PENDING_BUILT,
+        };
+        #[cfg(feature = "std")]
+        let due = {
+            let clock = std::time::Instant::now();
+            let due = match self.sampler.at {
+                None => {
+                    self.sampler.at = Some(clock);
+                    due || self.since_made()
+                }
+                Some(at) => due || clock.duration_since(at) >= SAMPLE_PERIOD,
+            };
+            if due {
+                self.sampler.at = Some(clock);
+            }
+            due
+        };
+        if !due {
+            return Ok(());
+        }
+        self.sample_due()
+    }
+
+    /// Whether the CPU's counter has advanced by about a [`SAMPLE_PERIOD`] since the machine was
+    /// made ([`Vm::made`]): the first read of the clock is then due a sample. Reads the counter's
+    /// frequency if no leaf has yet.
+    #[cfg(feature = "std")]
+    fn since_made(&mut self) -> bool {
+        if self.sampler.per_ms == u64::MAX {
+            self.sampler.per_ms = ticks::per_millisecond();
+        }
+        ticks::now().wrapping_sub(self.made) >= self.sampler.per_ms
+    }
+
+    /// Make the probe if it is pending ([`Limits::lazy`]): `true` when the run then has one. A
+    /// source that makes none leaves the run without, and the output bound stands.
+    #[cold]
+    #[inline(never)]
+    fn resolve_probe(&mut self) -> bool {
+        if let Some(make) = self
+            .limits
+            .lazy
+            .take()
+            .filter(|_| self.limits.memory.is_none())
+        {
+            self.limits.memory = make();
+            if self.limits.memory.is_none() {
+                self.sampler.left = u32::MAX;
+            }
+        }
+        self.limits.memory.is_some()
+    }
+
+    /// A sample that is due: made after the probe, if that is pending.
+    fn sample_due(&mut self) -> Result<(), Raise> {
+        if !self.resolve_probe() {
+            return Ok(());
+        }
+        self.sample()
+    }
+
+    /// Sample the process's memory ([`Vm::reading`]) and refuse the run past the limit.
+    #[cold]
+    #[inline(never)]
+    fn sample(&mut self) -> Result<(), Raise> {
+        match (self.reading(), self.limits.memory) {
+            (Some(now), Some(probe)) if now > probe.limit => Err(memory_refusal()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Read the process's memory and restart the byte count from the reading. A failed read is
+    /// counted, and after [`PROBE_FAILURES`] in a row the probe is given up, so the run falls back
+    /// to the shipped output bound rather than running on unbounded. The clock is the caller's:
+    /// [`Vm::tick`] and [`Vm::leaf_clock`] restart it, a growth's read leaves it, so a loop that
+    /// grows a small accumulator at every round pays for no clock read.
+    #[cold]
+    #[inline(never)]
+    fn reading(&mut self) -> Option<usize> {
+        let probe = self.limits.memory?;
+        let Some(now) = (probe.sample)() else {
+            self.sampler.failures = self.sampler.failures.saturating_add(1);
+            if self.sampler.failures >= PROBE_FAILURES {
+                self.limits.memory = None;
+                self.limits.lazy = None;
+                self.sampler.left = u32::MAX;
+            }
+            return None;
+        };
+        self.sampler.failures = 0;
+        self.sampler.built = 0;
+        self.sampler.last = now;
+        Some(now)
+    }
+
+    /// The bytes the control stacks' blocks hold past what the run has filled: what they can come
+    /// to hold without a growth, and so without a reading ([`Vm::growth_fits`]).
+    fn unfilled(&self) -> usize {
+        fn room<T>(v: &Vec<T>) -> usize {
+            (v.capacity() - v.len()).saturating_mul(core::mem::size_of::<T>())
+        }
+        room(&self.data.data)
+            .saturating_add(room(&self.frames.data))
+            .saturating_add(room(&self.slots))
+            .saturating_add(room(&self.forks))
     }
 
     /// The bytes the control state holds, for [`BUDGET`]: the stacks, slots and fork points by
@@ -696,6 +1240,9 @@ impl<'c, 'e> Vm<'c, 'e> {
     #[cold]
     #[inline(never)]
     fn grow_data(&mut self) -> Result<(), Raise> {
+        if !self.growth_fits(bytes_of(&self.data.data), false) {
+            return Err(self.current_def());
+        }
         let used = self.bytes();
         grow(
             &mut self.data.data,
@@ -710,6 +1257,9 @@ impl<'c, 'e> Vm<'c, 'e> {
     #[cold]
     #[inline(never)]
     fn grow_frames(&mut self) -> Result<(), ()> {
+        if !self.growth_fits(bytes_of(&self.frames.data), false) {
+            return Err(());
+        }
         let used = self.bytes();
         grow(
             &mut self.frames.data,
@@ -724,6 +1274,9 @@ impl<'c, 'e> Vm<'c, 'e> {
     #[inline(never)]
     fn grow_slots(&mut self, room: usize) -> Result<(), ()> {
         while self.slots_cap - self.slots.len() < room {
+            if !self.growth_fits(bytes_of(&self.slots), false) {
+                return Err(());
+            }
             let used = self.bytes();
             grow(
                 &mut self.slots,
@@ -756,6 +1309,7 @@ impl<'c, 'e> Vm<'c, 'e> {
     /// `APPEND` into the accumulator in slot `at`, growing it fallibly.
     #[inline(always)]
     fn append(&mut self, at: usize, value: OwnedValue) -> Result<(), Raise> {
+        self.check_memory()?;
         let Slot::Acc(items) = &mut self.slots[at] else {
             return Ok(());
         };
@@ -763,6 +1317,13 @@ impl<'c, 'e> Vm<'c, 'e> {
             items.push(value);
             return Ok(());
         }
+        let old = bytes_of(items);
+        if !self.growth_fits(old, true) {
+            return Err(self.current_def());
+        }
+        let Slot::Acc(items) = &mut self.slots[at] else {
+            return Ok(());
+        };
         if reserve(items).is_err() {
             return Err(self.current_def());
         }
@@ -770,9 +1331,52 @@ impl<'c, 'e> Vm<'c, 'e> {
         Ok(())
     }
 
+    /// Whether the process has room, under [`Limits::memory`]'s limit, for a vector of `old`
+    /// bytes to grow: its elements are moved into the new block while the old one is still held,
+    /// so for that moment the process holds `old` bytes more (#8064). Asked of every growth of a
+    /// stack or an accumulator, which is rare and moves the process's memory by more than any one
+    /// check point does. An accumulator's refusal is the memory bound's (`memory`), with its
+    /// wording; a control stack's is a deep recursion's, with the recursion wording, as past the
+    /// control-state budget, unless the process was past the limit before the stack grew.
+    #[cold]
+    #[inline(never)]
+    fn growth_fits(&mut self, old: usize, memory: bool) -> bool {
+        if self.limits.memory.is_none() && (self.limits.lazy.is_none() || old < PENDING_BUILT) {
+            return true;
+        }
+        if !self.resolve_probe() {
+            return true;
+        }
+        let Some(probe) = self.limits.memory else {
+            return true;
+        };
+        let Some(now) = self.reading() else {
+            return true;
+        };
+        // A control stack's new block is filled as the run deepens, with no check point between
+        // (a call is none), and so are the room the other stacks have left: a stack's growth is
+        // let through only while the whole new block, twice the old, and that room fit. An
+        // accumulator's is filled by appends, each a check point.
+        let held = if memory {
+            old
+        } else {
+            old.saturating_mul(2).saturating_add(self.unfilled())
+        };
+        if now.saturating_add(held) <= probe.limit {
+            return true;
+        }
+        // A stack's growth is a deep recursion's only when its own old block is what does not
+        // fit; a process already past the limit (a large input, say) is the memory bound's.
+        self.memory_over = memory || now > probe.limit;
+        false
+    }
+
     #[cold]
     #[inline(never)]
     fn grow_forks(&mut self) -> Result<(), Raise> {
+        if !self.growth_fits(bytes_of(&self.forks), false) {
+            return Err(self.current_def());
+        }
         let used = self.bytes();
         grow(
             &mut self.forks,
@@ -828,6 +1432,9 @@ impl<'c, 'e> Vm<'c, 'e> {
     #[cold]
     #[inline(never)]
     fn current_def(&self) -> Raise {
+        if self.memory_over {
+            return memory_refusal();
+        }
         let mut f = self.frames.index;
         while f >= 0 {
             let fr = self.frames.data[f as usize].value;
@@ -1116,6 +1723,8 @@ impl<'c, 'e> Vm<'c, 'e> {
             Insn::Store(s) => {
                 let v = self.data.pop();
                 *self.slot(0, *s) = Slot::Val(v);
+                // A binding, or a `reduce`'s or `foreach`'s state, is held from here on.
+                self.check_memory()?;
             }
             Insn::Load(level, idx) => {
                 self.data.pop();
@@ -1168,7 +1777,9 @@ impl<'c, 'e> Vm<'c, 'e> {
             Insn::Bin(op) => {
                 let l = self.data.pop();
                 let r = self.data.pop();
-                self.push(combine(*op, &l, &r).map_err(raise_eval)?)?;
+                let v = combine(*op, &l, &r).map_err(raise_eval)?;
+                self.check_built(&v)?;
+                self.push(v)?;
             }
             Insn::Cmp(op) => {
                 let l = self.data.pop();
@@ -1180,7 +1791,9 @@ impl<'c, 'e> Vm<'c, 'e> {
             Insn::BinK(op, k) => {
                 let l = self.data.pop();
                 let r = &code.consts[*k as usize];
-                self.push(combine(*op, &l, r).map_err(raise_eval)?)?;
+                let v = combine(*op, &l, r).map_err(raise_eval)?;
+                self.check_built(&v)?;
+                self.push(v)?;
             }
             Insn::CmpK(op, k) => {
                 let l = self.data.pop();
@@ -1247,6 +1860,7 @@ impl<'c, 'e> Vm<'c, 'e> {
                         out.ok_or_else(|| unsupported("setpath answered nothing"))?
                     }
                 };
+                self.check_built(&written)?;
                 self.push(written)?;
             }
             Insn::Call { callee, args, tail } => return self.call(pc, *callee, args, *tail),
@@ -1293,13 +1907,14 @@ impl<'c, 'e> Vm<'c, 'e> {
     #[inline(never)]
     fn charge_output(&mut self, owner: usize) -> Result<(), Raise> {
         let limit = self.limits.outputs;
+        let code = self.code;
         let counts = &mut self.frames.data[owner].value.counts;
         if counts.rounds == UNCOUNTED {
             counts.emitted |= HEARD;
             return Ok(());
         }
         if counts.emitted > limit {
-            let entry = &self.code.funcs[counts.entry() as usize];
+            let entry = &code.funcs[counts.entry() as usize];
             if entry.loop_name == Some("range") {
                 // `range/3`'s numbers: the round that would output the one past
                 // `MAX_RANGE_TOTAL` is refused, as the shipped `range` counts what it emits.
@@ -1310,6 +1925,27 @@ impl<'c, 'e> Vm<'c, 'e> {
             }
             if entry.loop_name == Some("repeat") {
                 return Err(Raise::Fatal(iterations_refusal("repeat")));
+            }
+            if self.limits.memory.is_none() && self.limits.lazy.is_some() {
+                // A probe still to be made is made here, past the output bound, where it decides
+                // whether the loop goes on; an uncounted `repeat` (above) never gets here.
+                if self.resolve_probe() {
+                    self.frames.data[owner].value.counts.emitted = 0;
+                    return Ok(());
+                }
+                let counts = &mut self.frames.data[owner].value.counts;
+                if counts.taken() >= OUTPUT_BUDGET_AFTER_ROUNDS as u32 && entry.bounds_outputs() {
+                    return Err(loop_outputs_refusal(&entry.name));
+                }
+                counts.emitted = counts.emitted.saturating_add(1);
+                return Ok(());
+            }
+            if self.limits.memory.is_some() {
+                // With a memory probe no loop is refused for its outputs (#8064): what a
+                // collector holds is the memory bound's. The count starts again, so this path is
+                // taken once per `Limits::outputs` outputs.
+                counts.emitted = 0;
+                return Ok(());
             }
             if counts.taken() >= OUTPUT_BUDGET_AFTER_ROUNDS as u32 && entry.bounds_outputs() {
                 return Err(loop_outputs_refusal(&entry.name));
@@ -1355,12 +1991,15 @@ impl<'c, 'e> Vm<'c, 'e> {
         if full {
             return Err(self.current_def());
         }
+        self.check_clock()?;
         let Some(v) = first else {
             return match end {
                 Ok(()) => Ok(Flow::Back),
                 Err(raise) => Err(raise),
             };
         };
+        // What the leaf built is held from here on.
+        self.check_leaf(&v)?;
         if !rest.is_empty() || end.is_err() {
             self.fork(Kind::Values {
                 vals: rest.into_iter(),
@@ -1649,6 +2288,9 @@ impl<'c, 'e> Vm<'c, 'e> {
     #[cold]
     #[inline(never)]
     fn call_refusal(&self, func: u32) -> Raise {
+        if self.memory_over {
+            return memory_refusal();
+        }
         let f = &self.code.funcs[func as usize];
         if f.name.is_empty() || f.prelude {
             self.current_def()

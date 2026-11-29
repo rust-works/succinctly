@@ -14,6 +14,8 @@ use std::sync::OnceLock;
 
 use succinctly::jq::path_mode::{self, CallMachineEvent};
 
+use crate::cli::process_memory;
+
 /// Turns the machine on for any non-empty value but `0`, as the `SUCCINCTLY_DEBUG_JQ_*` switches
 /// read theirs ([`super::window::WHOLE_FILE_ENV`]).
 const SWITCH_ENV: &str = "SUCCINCTLY_CALL_MACHINE";
@@ -36,10 +38,60 @@ fn switch_value_on(value: Option<&OsStr>) -> bool {
 pub(super) fn configure() {
     let on = switch_value_on(std::env::var_os(SWITCH_ENV).as_deref());
     path_mode::set_call_machine(on);
+    if on {
+        install_memory_bound();
+    }
     if let Some(path) = std::env::var_os(DECISION_LOG_ENV).filter(|_| on) {
         let _ = DECISION_LOG.set(PathBuf::from(path));
         path_mode::observe_call_machine(Some(note_decision));
     }
+}
+
+/// Overrides the memory limit the machine's bound computes ([`process_memory::limit`]), in
+/// bytes, for the tests that drive the bound without filling the machine's memory.
+const MEMORY_LIMIT_ENV: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_MEMORY_LIMIT";
+
+/// Bound the machine by the memory the process holds (#8064), where it can be read: against
+/// [`MEMORY_LIMIT_ENV`] when it is set, else against [`process_memory::limit`]. Installed as a
+/// source the machine calls when a run first needs a sample ([`memory_source`]), so a short run
+/// reads no file and makes no system call for it. Where the memory cannot be read nothing is
+/// made, and the machine keeps the shipped bound on a loop's outputs. [`MEMORY_LIMIT_ENV`] is
+/// parsed here, at the start, which needs no system call, so a value that is not a number of
+/// bytes is warned about before any output rather than partway through it.
+fn install_memory_bound() {
+    let value = std::env::var_os(MEMORY_LIMIT_ENV);
+    let bytes = value.as_deref().and_then(override_bytes);
+    if let (Some(value), None) = (&value, bytes) {
+        eprintln!(
+            "succinctly: warning: {MEMORY_LIMIT_ENV}={} is not a number of bytes; \
+             the computed memory limit applies",
+            value.to_string_lossy()
+        );
+    }
+    let _ = OVERRIDE.set(bytes);
+    path_mode::set_call_machine_memory_lazily(memory_source);
+}
+
+/// [`MEMORY_LIMIT_ENV`]'s bytes, parsed by [`install_memory_bound`].
+static OVERRIDE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+
+/// The machine's probe, made when a run first needs a sample: the process's memory and the limit
+/// [`memory_limit`] computes, `None` where the memory cannot be read.
+fn memory_source() -> Option<path_mode::CallMachineProbe> {
+    let limit = memory_limit(OVERRIDE.get().copied().flatten())?;
+    Some((process_memory::resident as fn() -> Option<usize>, limit))
+}
+
+/// The limit [`install_memory_bound`] installs, given [`MEMORY_LIMIT_ENV`]'s bytes: those, else
+/// the computed one; `None` where the process's memory cannot be read.
+fn memory_limit(bytes: Option<usize>) -> Option<usize> {
+    process_memory::resident()?;
+    bytes.or_else(process_memory::limit)
+}
+
+/// [`MEMORY_LIMIT_ENV`]'s value as a number of bytes, if it is one.
+fn override_bytes(value: &OsStr) -> Option<usize> {
+    value.to_str()?.trim().parse().ok()
 }
 
 /// The line [`DECISION_LOG`] records `event` as.
@@ -68,6 +120,14 @@ fn note_decision(event: CallMachineEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_memory_limit_override_is_a_number_of_bytes_8064() {
+        assert_eq!(override_bytes(OsStr::new("268435456")), Some(268435456));
+        assert_eq!(override_bytes(OsStr::new(" 1024 ")), Some(1024));
+        assert_eq!(override_bytes(OsStr::new("256MiB")), None);
+        assert_eq!(override_bytes(OsStr::new("")), None);
+    }
 
     #[test]
     fn the_switch_is_on_only_for_a_value_but_0_7977() {

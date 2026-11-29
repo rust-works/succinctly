@@ -1065,6 +1065,8 @@ fn small(bytes: usize, rounds: u32, outputs: u32) -> Limits {
         rounds,
         outputs,
         range: MAX_RANGE_TOTAL,
+        memory: None,
+        lazy: None,
     }
 }
 
@@ -2166,6 +2168,306 @@ fn leaf_program() -> impl Strategy<Value = String> {
         })
 }
 
+std::thread_local! {
+    /// What [`fake_memory`] answers on this thread, and how many times it was asked.
+    static FAKE_MEMORY: core::cell::Cell<(usize, usize, u32)> = const { core::cell::Cell::new((0, 0, 0)) };
+}
+
+/// A memory probe for the tests (#8064): answers the bytes set for this thread, growing by the
+/// step set with them at each sample, and counts how often it is asked.
+fn fake_memory() -> Option<usize> {
+    FAKE_MEMORY.with(|cell| {
+        let (bytes, step, asked) = cell.get();
+        cell.set((bytes + step, step, asked + 1));
+        Some(bytes)
+    })
+}
+
+/// `limits` with [`fake_memory`] as the probe against `limit`, starting at `bytes` and growing
+/// by `step` a sample.
+fn probed(limits: Limits, limit: usize, bytes: usize, step: usize) -> Limits {
+    FAKE_MEMORY.with(|cell| cell.set((bytes, step, 0)));
+    Limits {
+        memory: Some(MemoryProbe {
+            sample: fake_memory,
+            limit,
+        }),
+        ..limits
+    }
+}
+
+/// How many times [`fake_memory`] was asked since [`probed`].
+fn samples() -> u32 {
+    FAKE_MEMORY.with(|cell| cell.get().2)
+}
+
+/// A run whose process holds more than the limit is refused, uncatchably, whatever the program
+/// does: a collector, a fold's state, a recursion that collects nothing (#8064). It is refused
+/// with the memory bound's own wording at a check point or an accumulator's growth, and with the
+/// recursion wording at a control stack's growth, which can come first: a run that cannot grow
+/// its stacks is too deep for its memory. A run too short to reach a sample (fewer check points
+/// than the first interval) holds too little to matter and is not sampled.
+#[test]
+fn past_the_memory_limit_a_run_is_refused_8064() {
+    for filter in [
+        "[def f: ., (. + 1 | f); 0 | f] | length",
+        "reduce (def f: ., (. + 1 | f); 0 | f) as $x (null; [$x, .]) | length",
+        "def f: [range(10)] as $a | f, ($a | length); f | empty",
+        r#"[try (def f: ., (. + 1 | f); 0 | f) catch "caught"]"#,
+    ] {
+        let answer = machine_within(probed(SHIPPED, 1 << 20, 2 << 20, 0), filter);
+        assert!(answer.outputs.is_empty(), "{filter}: {answer:?}");
+        let error = answer.error.unwrap_or_default();
+        assert!(
+            [
+                "memory limit exceeded",
+                "f/0 exceeded maximum recursion depth",
+                "exceeded maximum recursion depth",
+            ]
+            .contains(&error.as_str()),
+            "{filter}: {error}"
+        );
+    }
+    // A collector whose stacks need not grow is refused at a check point, with the memory
+    // wording: one round's frames fit in the stacks a first call grows to.
+    let answer = machine_within(
+        probed(SHIPPED, 1 << 20, 2 << 20, 0),
+        "def f($n): if $n < 100 then [range(20)] as $a | f($n + 1) else $n end; f(0)",
+    );
+    assert!(
+        answer
+            .error
+            .as_deref()
+            .is_some_and(|e| e.ends_with("memory limit exceeded")),
+        "{answer:?}"
+    );
+}
+
+/// With a probe no loop is refused for its outputs: past the shipped output bound a loop answers
+/// as jq 1.7.1 answers it, and one that never ends meets its rounds; without one (a library
+/// caller that installs none), the shipped bound stands, so no run is unbounded (#8064).
+#[test]
+fn a_probe_lifts_the_output_bound_8064() {
+    let limits = small(BUDGET, 1000, 100);
+    let filter = "[def f: if . < 900 then ., (. + 1 | f) else empty end; 0 | f] | length";
+    assert_eq!(
+        machine_within(probed(limits, usize::MAX, 1 << 20, 0), filter),
+        ok(&["900"])
+    );
+    assert_eq!(
+        machine_within(limits, filter),
+        refused(0, "f/0: maximum outputs exceeded")
+    );
+    assert_eq!(
+        machine_within(
+            probed(limits, usize::MAX, 1 << 20, 0),
+            "def f: ., (. + 1 | f); 0 | f"
+        ),
+        refused(1001, "f/0 exceeded maximum recursion depth")
+    );
+    assert_eq!(
+        machine_within(
+            probed(small(BUDGET, 1 << 24, 1 << 20), usize::MAX, 1 << 20, 0),
+            "def h($m): if $m < 16132 then $m, h($m + 1) else empty end; \
+             def f: if . < 65 then h(0), (. + 1 | f) else empty end; [0 | f] | length"
+        ),
+        ok(&["1048580"])
+    );
+}
+
+/// The probe is asked rarely while memory stands still: at most once a millisecond, so a run
+/// far from the limit pays for a few system calls a millisecond at most; and a run is refused at
+/// the first sample that reads past the limit.
+#[test]
+fn the_memory_is_sampled_at_most_once_a_millisecond_while_it_stands_still_8064() {
+    let filter = "def f: if . < 200000 then . + 1 | f else . end; 0 | f";
+    let started = std::time::Instant::now();
+    assert_eq!(
+        machine_within(probed(SHIPPED, 1 << 30, 1 << 20, 0), filter),
+        ok(&["200000"])
+    );
+    let millis = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+    assert!(
+        samples() <= millis.saturating_add(2),
+        "{} samples in {millis} ms",
+        samples()
+    );
+    // From 1 MiB, 16 MiB more at each sample (the clock's or a growth's), towards 64 MiB: the
+    // fifth reads 65 MiB, or a growth's sample before it finds no room for the old block.
+    let answer = machine_within(
+        probed(SHIPPED, 64 << 20, 1 << 20, 16 << 20),
+        "[def f: ., (. + 1 | f); 0 | f] | length",
+    );
+    assert!(
+        answer
+            .error
+            .as_deref()
+            .is_some_and(|e| e.ends_with("memory limit exceeded")),
+        "{answer:?}"
+    );
+    assert!(samples() <= 5, "{} samples", samples());
+}
+
+/// A value built counts towards the next sample by its size, estimated in O(1) (a string's
+/// bytes, a container's entries at a slot each): a string that doubles is sampled as soon as what
+/// it built could have spent half the room, and is refused at a doubling past the limit, never
+/// reaching its 1 GiB answer (#8064).
+#[test]
+fn what_a_run_builds_brings_the_next_sample_forward_8064() {
+    assert_eq!(estimate(&OwnedValue::Int(1)), 0);
+    assert_eq!(estimate(&OwnedValue::String("abcd".into())), 4);
+    let filter =
+        "def g($s): if ($s | length) >= 1073741824 then ($s | length) else g($s + $s) end; \
+                  g(\"x\")";
+    // The fake reads a constant 2 MiB; the estimate alone has to bring the sample forward before
+    // the strings pass the 1 MiB limit by much. A sample past the limit refuses.
+    let answer = machine_within(probed(SHIPPED, 1 << 20, 2 << 20, 0), filter);
+    assert_eq!(answer.error.as_deref(), Some("memory limit exceeded"));
+}
+
+/// A document refused at the limit leaves the sampler ready for the next one: the next document
+/// answers, sampled as usual, and nothing underflows (a debug build panicked here, #8064's
+/// review).
+#[test]
+fn a_document_refused_at_the_limit_leaves_the_next_one_sampled_8064() {
+    let machine = decide(&program(
+        "def h($a; $n): if $n == 0 then ($a | length) else h($a + [[range(1000)]]; $n - 1) end; \
+         h([]; .)",
+    ))
+    .expect("takes");
+    let over = probed(SHIPPED, 1 << 20, 2 << 20, 0);
+    let answer = kept_run(over, &machine, "200", None);
+    assert_eq!(answer.error.as_deref(), Some("memory limit exceeded"));
+    // Room again for the next document, as when an earlier document's memory was given back.
+    let under = probed(SHIPPED, 1 << 30, 1 << 20, 0);
+    assert_eq!(kept_run(under, &machine, "300", None), ok(&["300"]));
+    assert!(samples() >= 1, "the next document was sampled");
+    // And one past the limit again is refused again.
+    let over = probed(SHIPPED, 1 << 20, 2 << 20, 0);
+    assert_eq!(
+        kept_run(over, &machine, "200", None).error.as_deref(),
+        Some("memory limit exceeded")
+    );
+}
+
+/// A run of leaves asks the clock every [`LEAF_BACKSTOP`] leaves even when the CPU's counter
+/// never advances far enough to ask it (#8064's fifth review): a stalled counter, stood in for by
+/// a period no counter reaches, cannot leave a leaf chain unsampled.
+#[test]
+#[cfg(feature = "std")]
+fn a_stalled_counter_still_asks_the_clock_every_64_leaves_8064() {
+    let filter = "def h($a; $n): if $n == 0 then ($a | length) else \
+                  h([$a, [range(3)], 0]; $n - 1) end; h(null; .)";
+    let machine = decide(&program(filter)).expect("takes");
+    let clocks = |per_ms: u64, leaves: &str| {
+        let mut spare = machine.spare.take();
+        spare.sampler = Sampler {
+            per_ms,
+            ..Sampler::default()
+        };
+        machine.spare.set(spare);
+        let limits = probed(SHIPPED, 1 << 40, 1 << 20, 0);
+        assert_eq!(kept_run(limits, &machine, leaves, None), ok(&["3"]));
+        let spare = machine.spare.take();
+        let clocks = spare.sampler.leaf_clocks;
+        machine.spare.set(spare);
+        clocks
+    };
+    let stalled = u64::MAX - 1;
+    // The first leaf asks, then every 64th: about 6,400 / 64.
+    let asked = clocks(stalled, "6400");
+    assert!(
+        (100..=102).contains(&asked),
+        "{asked} clock reads over 6,400 leaves"
+    );
+    // And it scales with the leaves, not with time.
+    let asked_more = clocks(stalled, "12800");
+    assert!(
+        (200..=202).contains(&asked_more),
+        "{asked_more} over 12,800"
+    );
+}
+
+std::thread_local! {
+    /// How many times [`lazy_over`] or [`lazy_none`] made a probe on this thread.
+    static MADE: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+}
+
+/// A lazily made probe whose process is past its 1 MiB limit (2 MiB, [`fake_memory`]).
+fn lazy_over() -> Option<MemoryProbe> {
+    MADE.with(|made| made.set(made.get() + 1));
+    FAKE_MEMORY.with(|cell| cell.set((2 << 20, 0, 0)));
+    Some(MemoryProbe {
+        sample: fake_memory,
+        limit: 1 << 20,
+    })
+}
+
+/// A lazy source that can make no probe (a process whose memory cannot be read).
+fn lazy_none() -> Option<MemoryProbe> {
+    MADE.with(|made| made.set(made.get() + 1));
+    None
+}
+
+/// The probe of `succinctly jq` is made only when a run first needs a sample (the box timing of
+/// PR #8083: reading the limit's files at every start cost a short run 0.2 ms under WSL2). A run
+/// too short to sample never makes it; a long one makes it once and is bounded by it; and until
+/// it is made the output bound stands, so a source that can make none leaves the run as without
+/// a probe.
+#[test]
+#[cfg(feature = "std")]
+fn the_probe_is_made_only_when_a_run_first_samples_8064() {
+    let lazily = |make: fn() -> Option<MemoryProbe>| {
+        MADE.with(|made| made.set(0));
+        Limits {
+            lazy: Some(make),
+            ..small(BUDGET, 1 << 24, 1000)
+        }
+    };
+    let made = || MADE.with(core::cell::Cell::get);
+    // Short: answered without the probe ever being made.
+    assert_eq!(
+        machine_within(lazily(lazy_over), "def f: .; 1 | f"),
+        ok(&["1"])
+    );
+    assert_eq!(made(), 0);
+    // Long: made once, at the first sample, and the run is refused at it.
+    let answer = machine_within(lazily(lazy_over), "[def f: ., (. + 1 | f); 0 | f] | length");
+    assert_eq!(answer.error.as_deref(), Some("memory limit exceeded"));
+    assert_eq!(made(), 1);
+    // No probe can be made: the output bound applies, as without one.
+    assert_eq!(
+        machine_within(
+            lazily(lazy_none),
+            "[def f: if . < 5000 then ., (. + 1 | f) else empty end; 0 | f] | length"
+        ),
+        refused(0, "f/0: maximum outputs exceeded")
+    );
+    assert_eq!(made(), 1);
+}
+
+/// A probe whose reads start failing is given up after a few in a row, and the shipped output
+/// bound applies again, rather than the run going on unbounded (#8064).
+#[test]
+fn a_probe_that_stops_reading_gives_the_output_bound_back_8064() {
+    fn failing() -> Option<usize> {
+        None
+    }
+    let limits = Limits {
+        memory: Some(MemoryProbe {
+            sample: failing,
+            limit: 1 << 30,
+        }),
+        ..small(BUDGET, 1000, 100)
+    };
+    assert_eq!(
+        machine_within(
+            limits,
+            "[def f: if . < 900 then ., (. + 1 | f) else empty end; 0 | f] | length"
+        ),
+        refused(0, "f/0: maximum outputs exceeded")
+    );
+}
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
