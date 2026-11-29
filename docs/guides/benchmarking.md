@@ -1426,7 +1426,8 @@ link-order wrapper takes the seed (`scripts/link-order/link.py`, "Measurement bu
   branch's `scripts/link-order/cc`, when the trees being compared predate these variables.
 - `scripts/layout-ab.py` runs every binary once per repetition, in a shuffled order, behind the
   output and exit gate. It reports the plain A/B of the unseeded links, each side's spread over
-  its seeds, and the paired `B.sK / A.sK - 1` with a 95% t interval.
+  its seeds, the paired `B.sK / A.sK - 1` with a 95% t interval, and each side's seeds against its
+  own unseeded link, flagging a pair whose sides disagree there by more than `--max-gap`.
 
 ```bash
 # each side: one release build that keeps its link
@@ -1467,6 +1468,19 @@ seeded copies of each. Set the switch in both arms at equal length, never presen
 the environment's size moves the initial stack. On the reader prototype, that difference alone read
 -2.00% on one row of one binary, and `=1` against `=0` brought it to +0.61%. The harness warns when
 two compared arms differ that way.
+
+**When the two readings disagree beyond placement (#8087).** The harness also reports each arm's
+seeded links against its own unseeded link, and the gap between the two arms, which is about paired
+minus plain. A gap of a few percent is placement the seeds remove: that is the table above, where B's
+own link read 5% slow. Past `--max-gap` (10% by default, above the 4.5-6.4% placement alone moved one
+binary in #7960) the row is reported `UNRESOLVED`, and neither reading is a result. On terminus,
+`re_match_g` at 100 MB once read plain -9.29% and paired +12.84%: B's four pad seeds all sat 23.6%
+over B, A's within 1% of A, while the same pair's 10 MB cell (plain and paired) and its M4 Pro
+cells put the change at -5% to -9%. Rebuilt twice, the commit showed it once at 10 MB instead and
+once not at all, so it belongs to one build or run, not to a seed; its cause is open. Across 192 cells of the ADR-0031
+runs, the arms' gap exceeded 10% in that cell only. A row whose two arms' seeds sit together far
+from their own links (both +23% in another run of the same row) is not flagged, since the pairing
+cancels it.
 
 **What it does not cover.** Padding and shuffling are two ways of moving code, not every way a
 change moves it: a change that moves the hot block itself, or its alignment against large pages,
