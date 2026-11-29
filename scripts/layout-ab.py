@@ -28,7 +28,15 @@ Reported for each compared pair of groups, B against A by default (`--pair G/BAS
 - the plain B/A from the two unseeded links, which is what an ordinary A/B would have said;
 - each group's layout spread: the range and standard deviation of its seeded medians;
 - the paired B/A: the mean of `B.sK / A.sK - 1` over the seeds both have, with a 95% t interval,
-  and whether that interval excludes 0.
+  and whether that interval excludes 0;
+- each arm's seeded links against its own unseeded link (the median of its `G.sK` medians over
+  `G`'s), and the gap between the two arms. The gap is about paired minus plain. Up to a few
+  percent it is placement the seeds remove, which is the method working (#7933 read +4-6% plain
+  and ~0 paired). Past `--max-gap` (10% by default, above the 4.5-6.4% placement alone moved one
+  binary in #7960), the row is reported UNRESOLVED: one arm's seeded links sit apart from its own
+  link in a way the other's do not, and neither reading can be trusted. On terminus one build's
+  four pad seeds all read 24% over its own link while the other arm's agreed, so the paired B/A
+  said +12.8% where plain said -9.3%, and the pair's other cells put it at -5 to -9% (#8087).
 
 `--env GROUP:KEY=VALUE` sets a variable for one group's binaries, for a runtime switch measured as
 one binary against itself. Set the switch in every compared group, at equal length (`=1` against
@@ -164,8 +172,17 @@ def run(binary, flags, filt, inp, env=None):
     return time.perf_counter_ns() - t, r
 
 
-def summarize(times, pairs):
-    """The report lines for `times` ({label: [ns, ...]}) and the compared `pairs`."""
+def self_ratio(by_seed):
+    """The median of a group's seeded medians over its unseeded link's, minus 1, or None."""
+    seeded = [m for s, m in by_seed.items() if s is not None]
+    if None not in by_seed or not seeded:
+        return None
+    return statistics.median(seeded) / by_seed[None] - 1
+
+
+def summarize(times, pairs, max_gap=10.0):
+    """The report lines for `times` ({label: [ns, ...]}) and the compared `pairs`; a pair whose
+    arms' seeded-over-own-link ratios differ by more than `max_gap` percent is UNRESOLVED."""
     med = {label: statistics.median(v) for label, v in times.items()}
     by = {}
     for label, m in med.items():
@@ -191,6 +208,14 @@ def summarize(times, pairs):
             verdict = "excludes 0" if abs(m) > h else "includes 0"
             out.append(f"paired {g}/{b} over {len(diffs)} seeds: {m:+.2f}% +/- {h:.2f}% (95% CI, {verdict}); "
                        f"per seed {', '.join(f'{d:+.1f}' for d in diffs)}")
+        rg, rb = self_ratio(mg), self_ratio(mb)
+        if rg is not None and rb is not None:
+            gap = 100 * (rg - rb)
+            out.append(f"seeds over own link {g}/{b}: {g} {100 * rg:+.2f}%, {b} {100 * rb:+.2f}%, gap {gap:+.2f}%")
+            if abs(gap) > max_gap:
+                out.append(f"UNRESOLVED {g}/{b}: the arms' seeded links sit {abs(gap):.1f}% apart against their own "
+                           f"links (more than --max-gap {max_gap:g}%), so the paired and plain B/A disagree for a "
+                           f"reason placement does not explain; trust neither (#8087)")
     return out
 
 
@@ -213,6 +238,8 @@ def main(argv=None, runner=run):
     p.add_argument("--pair", action="append", default=[], metavar="G/BASE",
                    help="a comparison to report (default: every group against the first)")
     p.add_argument("--no-gate", action="store_true", help="time binaries whose outputs differ")
+    p.add_argument("--max-gap", type=float, default=10.0, metavar="PCT",
+                   help="report a pair UNRESOLVED when its arms' seeded-over-own-link ratios differ by more (#8087)")
     a = p.parse_args(argv)
     if a.reps < 2:
         p.error("--reps must be at least 2")
@@ -266,7 +293,7 @@ def main(argv=None, runner=run):
             w.writerows(rows)
     gate = "output identical" if same else "outputs differ (--no-gate)"
     print(f"{a.row} on {os.path.basename(a.input)}: {len(bins)} binaries x {a.reps} reps, {gate}")
-    for line in summarize(times, pairs):
+    for line in summarize(times, pairs, a.max_gap):
         print(line)
     return 0
 

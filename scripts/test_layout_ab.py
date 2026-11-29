@@ -133,6 +133,51 @@ class Summary(unittest.TestCase):
         self.assertIn("over 2 seeds: +1.00%", paired)
 
 
+class ArmConsistency(unittest.TestCase):
+    """The arms' seeded links against their own unseeded links (#8087). Medians in ms, from the
+    `re_match_g` 100 MB cells of the ADR-0031 runs on terminus (Ryzen 9 7950X)."""
+
+    @staticmethod
+    def times(medians):
+        return {label: [ms * 1e6] for label, ms in medians.items()}
+
+    def lines(self, medians, **kw):
+        return layout_ab.summarize(self.times(medians), [("B", "A")], **kw)
+
+    def test_one_arms_seeds_apart_from_its_own_link_is_unresolved(self):
+        # rg6: B's four pad seeds read 24% over B, A's agreed with A; paired said +12.8%, plain -9.3%.
+        lines = self.lines({"A": 4738.7, "A.s1": 4698.1, "A.s2": 4691.4, "A.s3": 4710.1, "A.s4": 4721.6,
+                            "B": 4298.5, "B.s1": 5305.4, "B.s2": 5289.7, "B.s3": 5325.7, "B.s4": 5317.4})
+        self.assertIn("plain B/A (unseeded links): -9.29%", lines)
+        own = [line for line in lines if line.startswith("seeds over own link")][0]
+        self.assertEqual(own, "seeds over own link B/A: B +23.56%, A -0.73%, gap +24.29%")
+        self.assertTrue(any(line.startswith("UNRESOLVED B/A: the arms' seeded links sit 24.3% apart") for line in lines),
+                        lines)
+
+    def test_an_offset_both_arms_share_is_not_flagged(self):
+        # rg7: both arms' seeds read 23% over their own links; the paired B/A cancels it.
+        lines = self.lines({"A": 4282.8, "A.s1": 5276.8, "A.s2": 5324.1, "A.s3": 5280.8, "A.s4": 5288.1,
+                            "B": 4281.1, "B.s1": 5298.3, "B.s2": 5329.4, "B.s3": 5335.9, "B.s4": 5302.1})
+        own = [line for line in lines if line.startswith("seeds over own link")][0]
+        self.assertIn("B +24.17%, A +23.39%, gap +0.78%", own)
+        self.assertFalse(any(line.startswith("UNRESOLVED") for line in lines), lines)
+
+    def test_placement_the_seeds_remove_is_not_flagged(self):
+        # #7933's shape: B's own link placed 5% badly, its seeds level with A's. A gap of this size is
+        # the method removing placement from the plain reading, not a fault.
+        lines = self.lines({"A": 100, "A.s1": 100, "A.s2": 101, "A.s3": 99,
+                            "B": 105, "B.s1": 100, "B.s2": 101, "B.s3": 99})
+        self.assertIn("plain B/A (unseeded links): +5.00%", lines)
+        self.assertFalse(any(line.startswith("UNRESOLVED") for line in lines), lines)
+
+    def test_the_threshold_is_the_max_gap_and_needs_both_unseeded_links(self):
+        medians = {"A": 100, "A.s1": 100, "A.s2": 100, "B": 100, "B.s1": 107, "B.s2": 107}
+        self.assertFalse(any(line.startswith("UNRESOLVED") for line in self.lines(medians)))
+        self.assertTrue(any(line.startswith("UNRESOLVED") for line in self.lines(medians, max_gap=5)))
+        del medians["A"]
+        self.assertFalse(any(line.startswith("seeds over own link") for line in self.lines(medians, max_gap=5)))
+
+
 class EndToEnd(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
