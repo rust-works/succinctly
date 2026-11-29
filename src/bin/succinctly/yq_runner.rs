@@ -14869,10 +14869,14 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     // read as keys only where nothing but the printer sees them. `--split-exp` reads each result.
     let keys_reach_output =
         args.split_exp.is_none() && jq::walk::yq_computed_keys_reach_output(&program.expr);
-    // A container key prints as `""` in JSON only: yq's YAML holds the container itself.
+    // A container key prints as `""` in JSON only: yq's YAML holds the container itself. Not
+    // under `ea`, which binds over all documents at once in yq, nor under `-i` over several files,
+    // where yq writes every result to the first.
     jq::set_yq_container_keys(
         keys_reach_output
             && args.output_format == OutputFormat::Json
+            && !args.eval_all
+            && !(args.inplace && get_input_files(&args).len() > 1)
             && jq::walk::yq_container_keys_print_empty(&program.expr),
     );
     // Parsed once already, so this second reading of the same text cannot fail.

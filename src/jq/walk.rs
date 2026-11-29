@@ -1667,16 +1667,56 @@ fn builds_computed_key(expr: &Expr) -> bool {
     })
 }
 
-/// Whether yq prints every container `expr` can use as an object key as `""` in JSON (#8125).
+/// Whether yq prints every container `expr` can use as an object key as `""` in JSON (#8125),
+/// with the same members around it.
 ///
-/// One it does not: a mapping that grew from a `{}` literal keeps `{}` as its text there
-/// (`{} as $m | {($m): 1}` is `{"{}": 1}`), through merges and writes, which the value does not
-/// record. So a filter with a `{}` literal, or one that can read more filter text (`eval`), answers
-/// `false`.
+/// Only a filter that reads and builds answers `true`: `.`, field, index and `.[]` steps,
+/// literals, variables, bindings, pipes, unions, parentheses, arrays and objects, with at most one
+/// `path = {..}` or `path |= {..}` that is the whole filter. Everything else answers `false`, so the
+/// key keeps raising, since any of it can leave succinctly printing something yq does not:
+///
+/// - A write can grow a collection from a null, which keeps the null's text there
+///   (`.z.a = 1 | {(.z): 1}` is `{"null": 1}`).
+/// - A builtin or an operator can run where yq refuses (`with_entries` over an alias), or build a
+///   collection where yq keeps the scalar (`.z | map(.)` over `z: null`).
+/// - A `{}` literal: a mapping that grew from one keeps `{}` as its text there
+///   (`{} as $m | {($m): 1}` is `{"{}": 1}`).
+/// - An object with a computed key and a second entry: yq tells keys apart by their node, so two
+///   `""` keys can be two members there (aliases), and one can replace a member spelled otherwise.
 pub fn yq_container_keys_print_empty(expr: &Expr) -> bool {
-    !any_subexpr(expr, &mut |node| {
-        matches!(node, Expr::Object(entries) if entries.is_empty())
-            || matches!(node, Expr::Builtin(Builtin::EvalExpr(..)))
+    match super::eval::unwrap_paren(expr) {
+        Expr::Assign { path, value }
+        | Expr::Update {
+            path,
+            filter: value,
+        } if matches!(super::eval::unwrap_paren(value), Expr::Object(_)) => {
+            only_reads_and_builds(path) && only_reads_and_builds(value)
+        }
+        other => only_reads_and_builds(other),
+    }
+}
+
+/// Whether every node of `expr` is one [`yq_container_keys_print_empty`] allows.
+fn only_reads_and_builds(expr: &Expr) -> bool {
+    !any_subexpr(expr, &mut |node| match node {
+        Expr::Identity
+        | Expr::Field(_)
+        | Expr::Index { .. }
+        | Expr::Iterate
+        | Expr::Literal(_)
+        | Expr::Var(_)
+        | Expr::As { .. }
+        | Expr::Pipe(_)
+        | Expr::Comma(_)
+        | Expr::Paren(_)
+        | Expr::Array(_) => false,
+        Expr::Object(entries) => {
+            entries.is_empty()
+                || entries.iter().any(|e| matches!(e.key, ObjectKey::Bare))
+                || (entries.len() > 1
+                    && entries.iter().any(|e| matches!(e.key, ObjectKey::Expr(_))))
+        }
+        _ => true,
     })
 }
 

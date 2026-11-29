@@ -6020,6 +6020,8 @@ impl<'a> Parser<'a> {
         self.skip_ws();
 
         let mut entries = Vec::new();
+        // #8125: for each yq entry that took a `~`, its index and how many it took.
+        let mut tilde_entries: Vec<(usize, usize)> = Vec::new();
         // #5323: the interpolated shorthand keys that may yield several values, as `(index of
         // the entry, the variable its key output is bound to, the key string)`.
         let mut multi_valued_keys: Vec<(usize, String, Expr)> = Vec::new();
@@ -6085,9 +6087,17 @@ impl<'a> Parser<'a> {
                 None
             };
             if let Some(group) = pair_group {
-                entries.extend(group);
+                for (entry, tildes) in group {
+                    if tildes > 0 {
+                        tilde_entries.push((entries.len(), tildes));
+                    }
+                    entries.push(entry);
+                }
             } else if yq_entry {
-                let entry = self.parse_yq_object_entry_after(after_comma)?;
+                let (entry, tildes) = self.parse_yq_object_entry_after(after_comma)?;
+                if tildes > 0 {
+                    tilde_entries.push((entries.len(), tildes));
+                }
                 entries.push(entry);
             } else {
                 // #7716: a syntax error in the entry is one jq's parser may recover from at
@@ -6281,6 +6291,9 @@ impl<'a> Parser<'a> {
             }
         }
 
+        if self.spell_tilde_keys {
+            Self::spell_tilde_entries(&mut entries, &tilde_entries);
+        }
         if multi_valued_keys.is_empty() {
             return Ok(Expr::Object(entries));
         }
@@ -6500,7 +6513,7 @@ impl<'a> Parser<'a> {
     /// parenthesised expression it always was, which is also where its error is reported.
     /// A pair outside an object (`("a": 2)` alone) stays a parse error: yq answers a
     /// one-element sequence nested in a sequence there, a shape with no `Expr`.
-    fn try_parse_yq_pair_group(&mut self, top: bool) -> Option<Vec<ObjectEntry>> {
+    fn try_parse_yq_pair_group(&mut self, top: bool) -> Option<Vec<(ObjectEntry, usize)>> {
         if !self.paren_group_may_hold_pair() || self.pair_group_budget == 0 {
             return None;
         }
@@ -6581,7 +6594,7 @@ impl<'a> Parser<'a> {
     }
 
     /// The body of [`Self::try_parse_yq_pair_group`]; a `None` makes the caller rewind.
-    fn parse_yq_pair_group_body(&mut self) -> Option<Vec<ObjectEntry>> {
+    fn parse_yq_pair_group_body(&mut self) -> Option<Vec<(ObjectEntry, usize)>> {
         self.next(); // (
         self.skip_ws();
         let mut group = Vec::new();
@@ -6598,7 +6611,7 @@ impl<'a> Parser<'a> {
                 group.extend(nested);
             } else {
                 let entry = self.parse_yq_object_entry().ok()?;
-                if matches!(entry.key, ObjectKey::Bare) {
+                if matches!(entry.0.key, ObjectKey::Bare) {
                     return None;
                 }
                 group.push(entry);
@@ -6626,7 +6639,7 @@ impl<'a> Parser<'a> {
     fn parse_yq_object_entry_after(
         &mut self,
         after_comma: bool,
-    ) -> Result<ObjectEntry, ParseError> {
+    ) -> Result<(ObjectEntry, usize), ParseError> {
         let claimed = after_comma && self.claim_yq_minus_owner(YqMinusOwner::Named(","));
         let entry = self.parse_yq_object_entry();
         self.release_yq_minus_owner(claimed);
@@ -6640,16 +6653,19 @@ impl<'a> Parser<'a> {
     /// binary operator that pairs it with the value. A string literal with no
     /// interpolation is folded back to [`ObjectKey::Literal`] so the common
     /// `{"a": 1}` keeps the shape the evaluators' fast path expects.
-    fn parse_yq_object_entry(&mut self) -> Result<ObjectEntry, ParseError> {
+    ///
+    /// Also answers how many `~` tokens the key took (#8125).
+    fn parse_yq_object_entry(&mut self) -> Result<(ObjectEntry, usize), ParseError> {
         let tildes_before = self.tilde_tokens;
         let first = self.parse_pipe_no_comma_with_booleans()?;
         let tildes = self.tilde_tokens - tildes_before;
         self.skip_ws();
         if self.peek() != Some(':') {
-            return Ok(ObjectEntry {
+            let entry = ObjectEntry {
                 key: ObjectKey::Bare,
                 value: first,
-            });
+            };
+            return Ok((entry, 0));
         }
         self.next();
         self.skip_yq_space();
@@ -6660,17 +6676,31 @@ impl<'a> Parser<'a> {
         let value = value?;
         let key = match first {
             Expr::Literal(Literal::String(s)) => ObjectKey::Literal(s.into_string()),
-            mut other => {
-                if self.spell_tilde_keys
-                    && tildes > 0
-                    && Self::null_literal_count(&other) == Some(tildes)
-                {
-                    Self::spell_null_literals_as_tilde(&mut other);
-                }
-                ObjectKey::Expr(Box::new(other))
-            }
+            other => ObjectKey::Expr(Box::new(other)),
         };
-        Ok(ObjectEntry { key, value })
+        Ok((ObjectEntry { key, value }, tildes))
+    }
+
+    /// Spell the `~` keys of one object's `entries` (#8125), given for each entry that took a `~`
+    /// its index and how many it took. Only in an object every computed key of which is nothing
+    /// but literals: beside a key read at run time, whose null still spells `null`, a key `~` can
+    /// make two members where yq has one.
+    fn spell_tilde_entries(entries: &mut [ObjectEntry], tilde_entries: &[(usize, usize)]) {
+        let literal_keys = entries.iter().all(|entry| match &entry.key {
+            ObjectKey::Literal(_) => true,
+            ObjectKey::Expr(key) => Self::null_literal_count(key).is_some(),
+            ObjectKey::Bare => false,
+        });
+        if !literal_keys {
+            return;
+        }
+        for &(index, tildes) in tilde_entries {
+            if let ObjectKey::Expr(key) = &mut entries[index].key {
+                if Self::null_literal_count(key) == Some(tildes) {
+                    Self::spell_null_literals_as_tilde(key);
+                }
+            }
+        }
     }
 
     /// How many `null` literals `key` holds, when it is nothing but literals, in parentheses and
