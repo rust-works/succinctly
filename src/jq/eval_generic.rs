@@ -25564,12 +25564,7 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             Ok(items) => items,
             Err(flow) => return flow,
         },
-        YqListStage::Delete => {
-            match delete_together::<S, V>(&stages[at], &context, optional, cur) {
-                Ok(items) => items,
-                Err(flow) => return flow,
-            }
-        }
+        YqListStage::Delete => delete_together(&stages[at], &context),
     };
 
     eval_yq_context_pipe::<S, V>(rest, &produced, optional, cur, sink)
@@ -25876,14 +25871,13 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
 /// document of the list: `yq ea 'del(.)'` over three documents keeps the first two, and
 /// `del(., 1)` keeps all three. Captured against yq v4.53.3.
 ///
-/// The walk holds only while the list is one entry per document. A list with a document twice
-/// (`(., .) | del(.)`) or an entry with no origin takes the per-document answer of the stage.
-fn delete_together<S: EvalSemantics, V: DocumentValue>(
+/// Every entry that carries the flag is a document of its own: a union keeps one entry per node, as
+/// yq's does (`(., .) | [.]` over three documents is three entries), so the last entry is the last
+/// document.
+fn delete_together<V: DocumentValue>(
     stage: &Expr,
     context: &[YqContextItem<V>],
-    optional: bool,
-    cur: &core::cell::Cell<YqContextTag>,
-) -> Result<Vec<YqContextItem<V>>, Flow> {
+) -> Vec<YqContextItem<V>> {
     let Some(removes_last) = (match unwrap_paren(stage) {
         Expr::Builtin(Builtin::Del(target)) => super::eval::yq_del_walk_removes_last(target),
         _ => None,
@@ -25893,45 +25887,12 @@ fn delete_together<S: EvalSemantics, V: DocumentValue>(
         unreachable!("yq_list_stage selects only a placed del() as a delete stage")
         // patchcov: coverage end
     };
-    let mut documents = alloc::collections::BTreeSet::new();
-    let one_per_document = context.iter().all(|item| {
-        item.tag
-            .origin
-            .and_then(|origin| Some((origin.file, origin.document.or(origin.document_fallback)?)))
-            .is_some_and(|document| documents.insert(document))
-    });
-    if !one_per_document {
-        // Each entry on its own, without the flag, so the stage run on it is not this one again.
-        let mut out = Vec::new();
-        for item in context {
-            let alone = YqContextItem::new(
-                item.node.clone(),
-                YqContextTag {
-                    together: false,
-                    origin: item.tag.origin,
-                },
-            );
-            let deleted = collect_yq_context::<S, V>(
-                core::slice::from_ref(stage),
-                core::slice::from_ref(&alone),
-                optional,
-                cur,
-            )
-            .map_err(Flow::Escaped)?;
-            out.extend(
-                deleted
-                    .into_iter()
-                    .map(|result| YqContextItem::new(result.node, item.tag)),
-            );
-        }
-        return Ok(out);
-    }
     let kept = if removes_last {
         context.len().saturating_sub(1)
     } else {
         context.len()
     };
-    Ok(context[..kept].to_vec())
+    context[..kept].to_vec()
 }
 
 /// A pipe over a context list that answered nothing: the first stage that builds a node of its own

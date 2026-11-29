@@ -22,18 +22,43 @@ const ROWS: &[(&[&str], &str, &str, &str)] = &[
     // The issue's rows: the last document goes, the ones before it stay.
     (&["ea"], "del(.)", FOUR, "a: 1\n---\nb: 2\n---\nc: 3\n"),
     (&["ea"], "del(..)", FOUR, "a: 1\n---\nb: 2\n---\nc: 3\n"),
-    (&["ea"], "del(.)", MIXED, "a:\n  x: 1\nk: 2\n---\n- 1\n- b: 2\n"),
-    (&["ea"], "del(..)", MIXED, "a:\n  x: 1\nk: 2\n---\n- 1\n- b: 2\n"),
-    (&["ea"], "del(select(di == 0))", FOUR, "b: 2\n---\nc: 3\n---\nd: 4\n"),
+    (
+        &["ea"],
+        "del(.)",
+        MIXED,
+        "a:\n  x: 1\nk: 2\n---\n- 1\n- b: 2\n",
+    ),
+    (
+        &["ea"],
+        "del(..)",
+        MIXED,
+        "a:\n  x: 1\nk: 2\n---\n- 1\n- b: 2\n",
+    ),
+    (
+        &["ea"],
+        "del(select(di == 0))",
+        FOUR,
+        "b: 2\n---\nc: 3\n---\nd: 4\n",
+    ),
     // A union is branch-major over the list, so the walk meets its last branch's matches first.
     (&["ea"], "del(., ..)", FOUR, "a: 1\n---\nb: 2\n---\nc: 3\n"),
     (&["ea"], "del(1, .)", FOUR, "a: 1\n---\nb: 2\n---\nc: 3\n"),
-    (&["ea"], "del(null, .)", FOUR, "a: 1\n---\nb: 2\n---\nc: 3\n"),
+    (
+        &["ea"],
+        "del(null, .)",
+        FOUR,
+        "a: 1\n---\nb: 2\n---\nc: 3\n",
+    ),
     // A literal has no parent either: the walk stops at it and removes no document.
     (&["ea"], "del(., 1)", FOUR, FOUR),
     (&["ea"], "del(\"x\")", FOUR, FOUR),
     // A trailing `---` is an empty document of its own, and the one that goes.
-    (&["ea"], "del(.)", "k: 1\n---\nj: 2\n---\n", "k: 1\n---\nj: 2\n"),
+    (
+        &["ea"],
+        "del(.)",
+        "k: 1\n---\nj: 2\n---\n",
+        "k: 1\n---\nj: 2\n",
+    ),
     // The delete hands the rest of the pipe the documents it kept, still the whole list.
     (&["ea"], "del(.) | [.]", FOUR, "- a: 1\n- b: 2\n- c: 3\n"),
     (&["ea"], "del(.) | del(.)", FOUR, "a: 1\n---\nb: 2\n"),
