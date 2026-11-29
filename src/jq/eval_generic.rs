@@ -17738,6 +17738,30 @@ fn eval_single_pipe<S: EvalSemantics, V: DocumentValue>(
     eval_single_pipe_stages::<S, V>(exprs, whole, value, optional, cursor)
 }
 
+/// The owned door [`eval_each_pipe_generic_stages`] takes for a value with no cursor: `exprs` as
+/// [`eval_single_pipe`] runs the pipe as written, without its two routes that hand a pipe with a
+/// re-emitting stage to the sink route (#8173). The sink route asked for this pipe, and answers
+/// the re-emit itself or was told not to, so handing the pipe back reached this door again with a
+/// fresh copy, without end (`1 | map(.) | (. | .) | .c style = "" | 1 | key`). Declined instead,
+/// as a nested pipe's re-emit is (#8101).
+fn eval_bridged_pipe<S: EvalSemantics, V: DocumentValue>(
+    exprs: &[Expr],
+    value: V,
+    optional: bool,
+) -> GenericResult<V> {
+    let pipe = Expr::Pipe(exprs.to_vec().into());
+    let Expr::Pipe(stages) = &pipe else {
+        unreachable!("built as a pipe above")
+    };
+    let nested = yq_reemit_stage::<S>(stages).is_some_and(|at| {
+        stages[at..]
+            .iter()
+            .any(|stage| yq_nested_pipe_may_reemit::<S>(stage))
+    });
+    let _declined = ReemitDeclined::raise(nested, stages);
+    eval_single_pipe_stages::<S, V>(stages, &PipeWhole::given(&pipe), value, optional, None)
+}
+
 /// Whether `result` holds no value and no failure.
 fn generic_result_is_empty<V: DocumentValue>(result: &GenericResult<V>) -> bool {
     // Exhaustive, as `produces_output` is: the next variant that can be empty has to be placed.
@@ -24927,10 +24951,7 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
         // here too, exactly as it does from `eval_single`'s `Expr::Pipe`
         // arm.
         if cursor.is_none() {
-            return drain_result_generic(
-                eval_single::<S, _>(&Expr::Pipe(exprs.to_vec().into()), value, optional, cursor),
-                sink,
-            );
+            return drain_result_generic(eval_bridged_pipe::<S, V>(exprs, value, optional), sink);
         }
     }
 
