@@ -129848,7 +129848,6 @@ mod tests {
             "1 + {(error(\"m\")): 1}",
             "{(error(\"m\")): 1} == 1",
             "1 and {(error(\"m\")): 1}",
-            "false // {(error(\"m\")): 1}",
             "{(error(\"m\")): 1} // 1",
             "{(error(\"m\")): 1} | .",
             "{\"o\": {(error(\"m\")): 1}}",
@@ -129857,6 +129856,14 @@ mod tests {
         ] {
             assert_eq!(yq_empty_context_reemit(&yq(src)), None, "`{src}`");
         }
+        // `//` keeps its left side where its right one declines.
+        assert_eq!(
+            yq_empty_context_reemit(&yq("false // {(error(\"m\")): 1}")),
+            Some(Expr::Alternative(
+                Box::new(yq("false")),
+                Box::new(Expr::Builtin(Builtin::Empty))
+            ))
+        );
         // A union with a branch that is no object admits none, and keeps its other branch.
         assert_eq!(
             yq_empty_context_reemit(&yq("(1, {(error(\"m\")): 1})")),
