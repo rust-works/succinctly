@@ -25559,6 +25559,16 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             Err(control) => return Flow::Escaped(control),
         }
     };
+    // An empty context list is not a together context (`collectOperator`'s fold, above): the stage
+    // sees no node, so it is the ordinary empty-list rule's, which answers a stage that builds a
+    // node of its own once and anything else with nothing, as yq does with or without
+    // `--eval-all` (`select(false) | (.b // 1)` is nothing, `select(false) | (1 + 1)` is `2`).
+    // The stage is asked again over the empty list itself, where only a stage that has a rule of
+    // its own for one is picked (a union, a once-built stage, a `with_dtf`), so a stage that already
+    // sees the list it was given (`at == 0`) is that rule's and is not asked again.
+    if context.is_empty() && at > 0 {
+        return eval_yq_context_pipe::<S, V>(&stages[at..], &[], optional, cur, sink);
+    }
 
     let produced = match kind {
         YqListStage::Union => {
@@ -25987,28 +25997,44 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
         filter: Box::new(Expr::Identity),
     };
     let mut targets_created: Vec<YqContextItem<V>> = vec_with_capacity(context.len());
+    // Which documents' left sides the creation walk took: only those can stand for the list's
+    // right side below.
+    let mut created: Vec<bool> = vec_with_capacity(context.len());
     for item in context {
-        let created = collect_yq_context::<S, V>(
+        let walked = collect_yq_context::<S, V>(
             core::slice::from_ref(&creating),
             core::slice::from_ref(item),
             optional,
             cur,
         );
-        targets_created.push(match created {
+        let (target, took) = match walked {
             // A left side the creation walk cannot take is the assignment's own to report.
-            Ok(mut out) if out.len() == 1 => YqContextItem::new(out.remove(0).node, item.tag),
-            _ => item.clone(),
-        });
+            Ok(mut out) if out.len() == 1 => {
+                (YqContextItem::new(out.remove(0).node, item.tag), true)
+            }
+            _ => (item.clone(), false),
+        };
+        targets_created.push(target);
+        created.push(took);
     }
     // A right side that fails is not raised here: yq never evaluates it for a document whose target
     // is a no-op (`5 | .a = error("x")` is `5`), so the documents run their own right side, and
-    // the ones with a target raise.
-    let outputs: Option<Vec<OwnedValue>> = {
+    // the ones with a target raise. What they raise is the list's error (#8096): yq evaluated the
+    // right side once over the list, so a document whose own run raises, as an `error` after a
+    // stage that matched nothing in that document does (`aborted`), raises what the list raised
+    // (`.r = (.b | error(.))` over `a: 1` / `b: 2` raises `2`). Not a document whose left side
+    // the creation walk could not take: its own run raises its left side's error, which yq
+    // raises before it evaluates the right side (`.r.x = (.b | error(.))` over `r: [1]` / `b: 2`
+    // raises `cannot index array with 'x'`).
+    let (outputs, list_error): (Option<Vec<OwnedValue>>, Option<Control>) = {
         // `assignUpdateOperator` evaluates its right side through `ReadOnlyClone` (#2470).
         let _read_only = yq_read_only_context::enter();
+        let _write_rhs = super::eval::yq_write_rhs::enter();
         let mut flat: Vec<Expr> = Vec::new();
         yq_flatten_pipe_stages(core::slice::from_ref(value), &mut flat);
-        collect_yq_context::<S, V>(&flat, &targets_created, optional, cur)
+        let over_list = collect_yq_context::<S, V>(&flat, &targets_created, optional, cur);
+        let list_error = over_list.as_ref().err().cloned();
+        let outputs = over_list
             .ok()
             .and_then(|items| {
                 items
@@ -26020,10 +26046,11 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
                     .collect::<Result<Vec<_>, _>>()
                     .ok()
             })
-            .map(|mut all| all.pop().into_iter().collect())
+            .map(|mut all| all.pop().into_iter().collect());
+        (outputs, list_error)
     };
     let mut written: Vec<YqContextItem<V>> = vec_with_capacity(context.len());
-    for item in context {
+    for (item, took) in context.iter().zip(created) {
         // Without the flag the entry cannot be picked as this stage again.
         let alone = YqContextItem::new(
             item.node.clone(),
@@ -26039,7 +26066,12 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
             optional,
             cur,
         )
-        .map_err(Flow::Escaped)?;
+        .map_err(|own| {
+            Flow::Escaped(match (&list_error, took) {
+                (Some(list_error), true) => list_error.clone(),
+                _ => own,
+            })
+        })?;
         written.extend(
             results
                 .into_iter()
@@ -26294,17 +26326,10 @@ fn fold_together<S: EvalSemantics, V: DocumentValue>(
         unreachable!("the stage yq_list_stage selected as a fold is an Expr::Reduce")
         // patchcov: coverage tolerate-line reason="unreachable: yq_list_stage matched this exact pattern to pick the stage (#2427)"
     };
+    // The context is never empty here: an empty list takes the ordinary empty-list rule before the
+    // stage is picked ([`eval_yq_context_pipe`], #8096), which builds the one `{}` of
+    // `select(false) | . as $i ireduce ({}; ...)` as yq does.
     let over_context = |operand: &Expr| {
-        // yq builds its one `{}` even from an empty context (`select(false) | . as $i
-        // ireduce ({}; ...)` is `{}`), which a walk over no entries cannot see.
-        if context.is_empty()
-            && matches!(unwrap_paren(operand), Expr::Object(entries) if entries.is_empty())
-        {
-            return Ok(vec![YqContextItem::new(
-                YqContextNode::Owned(OwnedValue::object_from([])),
-                YqContextTag::default(),
-            )]);
-        }
         let mut flat: Vec<Expr> = Vec::new();
         yq_flatten_pipe_stages(core::slice::from_ref(operand), &mut flat);
         collect_yq_context::<S, V>(&flat, context, optional, cur)
@@ -47617,6 +47642,8 @@ fn eval_map_family_positioned<S: EvalSemantics, V: DocumentValue>(
     let reemits = S::TAG == EvalTag::Yq
         && matches!(family, MapFamily::MapValues | MapFamily::WithEntries)
         && yq_pipe_may_reemit(f);
+    // yq's `map_values(f)` is `.[] |= f`, so `f` is a write's right side (#8096); not `with_entries`.
+    let write_rhs = matches!(family, MapFamily::MapValues).then(super::eval::yq_write_rhs::enter);
     for (component, member) in members {
         let member_id = id.child(&parent, component.clone());
         // #6129: yq's `map_values(f)` is `.[] |= f`, which leaves a member `f` has no output for.
@@ -47687,6 +47714,7 @@ fn eval_map_family_positioned<S: EvalSemantics, V: DocumentValue>(
             }
         }
     }
+    drop(write_rhs);
     let result = match family {
         // #5918: yq's `map(f)` over an empty mapping is that mapping, as the unpositioned sites
         // answer (`eval.rs`'s `builtin_map` and `eval_builtin_in`'s `Builtin::Map` arm).
@@ -49190,13 +49218,18 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 };
                 let _read_only = (S::READ_ONLY_ABSENT_KEY_IS_EMPTY && assign.is_some())
                     .then(yq_read_only_context::enter);
-                resolved = match owned_identity_resolve_at::<S, V>(
-                    stage,
-                    rhs_document.as_ref().unwrap_or(&value),
-                    &id,
-                    optional,
-                    &escaped,
-                ) {
+                // A prefetch of an assignment's right side is a write's right side (#8096).
+                let resolving = {
+                    let _write_rhs = assign.is_some().then(super::eval::yq_write_rhs::enter);
+                    owned_identity_resolve_at::<S, V>(
+                        stage,
+                        rhs_document.as_ref().unwrap_or(&value),
+                        &id,
+                        optional,
+                        &escaped,
+                    )
+                };
+                resolved = match resolving {
                     Ok(e) => e,
                     Err(e) => return Flow::Escaped(Control::Error(e)),
                 };

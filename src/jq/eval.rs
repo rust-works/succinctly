@@ -1255,6 +1255,55 @@ pub(crate) mod yq_read_only_context {
     }
 }
 
+/// Set while a write's right side is evaluated: an assignment's (`=`, `+=` and the other compound
+/// operators, `//=`) and an update's filter (`|=`), in every mode (#8096). There an `error` after a
+/// stage that matched nothing, whose message answers nothing, declines as it did before #8096
+/// ([`yq_empty_context_reemit`]'s `Error` arm) instead of raising `aborted`: succinctly evaluates
+/// a right side where yq never reads it (a target that is a no-op, `.r.x = (.b | error(key))` over
+/// `r: 5`), and runs an `--eval-all` update document by document where yq raises at its last
+/// target, so the raise would come where yq raises nothing or something else.
+#[cfg(feature = "std")]
+pub(crate) mod yq_write_rhs {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Whether a write's right side is being evaluated.
+    pub(crate) fn active() -> bool {
+        ACTIVE.with(Cell::get)
+    }
+
+    /// Restores the previous state on drop, however the evaluation ends.
+    #[must_use]
+    pub(crate) struct Guard(bool);
+
+    /// Marks the caller's scope as a write's right side.
+    pub(crate) fn enter() -> Guard {
+        Guard(ACTIVE.with(|c| c.replace(true)))
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTIVE.with(|c| c.set(self.0));
+        }
+    }
+}
+
+#[cfg(not(feature = "std"))]
+pub(crate) mod yq_write_rhs {
+    pub(crate) fn active() -> bool {
+        false
+    }
+
+    pub(crate) struct Guard;
+
+    pub(crate) fn enter() -> Guard {
+        Guard
+    }
+}
+
 /// The right side of a yq assignment, already evaluated over the whole `--eval-all` document list
 /// (#7137).
 ///
@@ -5630,6 +5679,14 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
                             // #8075: and so is a string yq builds once ([`reemit_key_built_once`]);
                             // [`key_can_reemit`] is the cheap test's half of this match.
                             once if reemit_key_built_once(&once) => ObjectKey::Expr(Box::new(once)),
+                            // #8102: an interpolated string is a string too
+                            // (`select(false) | {("a\(.)"): 1}` is `{"a": 1}` in yq).
+                            text @ Expr::StringInterpolation(_) => ObjectKey::Expr(Box::new(text)),
+                            // A union of such strings is one object per key, as over a node:
+                            // `select(false) | {(("k", "a\(.)")): 1}` is `{"k": 1}`, `{"a": 1}`.
+                            keys @ Expr::Comma(_) if reemit_key_union(&keys) => {
+                                ObjectKey::Expr(Box::new(keys))
+                            }
                             _ => return None,
                         }
                     }
@@ -5655,12 +5712,38 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
         // #5261: `errorOperator` raises whatever its context holds, so
         // `select(false) | error("x")` and `.a.zz | error("x")` raise in yq. The
         // message is itself an operand evaluated against the empty context
-        // (`error("x" + "y")` is `xy`), so it has to re-emit too; a message that
-        // reads its input (`error(.q)`, yq's "aborted") and the bare `error`
-        // decline and stay empty.
+        // (`error("x" + "y")` is `xy`), and yq raises its first answer there.
+        // #8096: a message that answers nothing there raises `aborted`, as it does over a context
+        // with nodes (`errorOperator`, v4.53.3, never loops over its context): `.a.x | error(key)`
+        // over `a: 1` and `select(false) | error(.q)` raise `aborted` in yq, which `error(empty)`
+        // raises in yq mode. The bare `error` is a parse error in yq and stays empty.
+        // Not in a write's right side ([`yq_write_rhs`]), where it declines as before #8096.
         Expr::Error(Some(message)) => Some(Expr::Error(Some(Box::new(
-            yq_empty_context_reemit_in(message, scope.nest())?,
+            match yq_empty_context_reemit_in(message, scope.nest()) {
+                Some(message) => message,
+                None if !yq_write_rhs::active() => Expr::Builtin(Builtin::Empty),
+                None => return None,
+            },
         )))),
+        // #8102: yq builds an interpolated string once over an empty context, as it does a literal,
+        // and a part that answers nothing there reads as `""`, as it does over a node:
+        // `select(false) | "a\(1)"` is `"a1"` and `select(false) | "a\(.)"` is `"a"` in yq. Each
+        // part is an operand evaluated over that empty context, so `"a\(error(.q))"` raises.
+        Expr::StringInterpolation(parts) => {
+            let scope = scope.nest();
+            Some(Expr::StringInterpolation(
+                parts
+                    .iter()
+                    .map(|part| match part {
+                        StringPart::Literal(text) => StringPart::Literal(text.clone()),
+                        StringPart::Expr(part) => match yq_empty_context_reemit_in(part, scope) {
+                            Some(part) => StringPart::Expr(Box::new(part)),
+                            None => StringPart::Literal(String::new()),
+                        },
+                    })
+                    .collect(),
+            ))
+        }
         // An operator needs every operand to re-emit, see `reemit_operands`.
         Expr::Arithmetic {
             op, left, right, ..
@@ -5796,7 +5879,7 @@ fn stage_can_reemit_in(expr: &Expr, arrays: bool, vars: bool, nested: bool) -> b
         Expr::Object(entries) => entries.iter().all(|entry| {
             !matches!(entry.key, ObjectKey::Bare)
                 && match &entry.key {
-                    ObjectKey::Expr(key) => key_can_reemit(key, vars),
+                    ObjectKey::Expr(key) => key_can_reemit(key, arrays, vars),
                     _ => true,
                 }
                 && inner(&entry.value)
@@ -5805,7 +5888,11 @@ fn stage_can_reemit_in(expr: &Expr, arrays: bool, vars: bool, nested: bool) -> b
             .iter()
             .any(|branch| stage_can_reemit_in(branch, arrays, vars, nested)),
         Expr::Negate(operand) => inner(operand),
-        Expr::Error(Some(message)) => inner(message),
+        // #8096: whatever its message (`error(.q)` raises `aborted`).
+        Expr::Error(Some(_)) => true,
+        // #8102: whatever its parts. Like a collection it is a stage pipes have after their head
+        // (`.users[] | "\(.name)"`), so it counts only where a collection does.
+        Expr::StringInterpolation(_) => arrays,
         Expr::Arithmetic { left, right, .. } | Expr::Compare { left, right, .. } => {
             inner(left) && inner(right)
         }
@@ -5830,27 +5917,49 @@ fn stage_can_reemit_in(expr: &Expr, arrays: bool, vars: bool, nested: bool) -> b
 
 /// Whether a computed object key may be one the rewrite builds the object around once it is
 /// rewritten ([`yq_empty_context_reemit`]'s `Object` arm): a literal, a variable an `as` of the
-/// rewrite binds, or a string yq builds once ([`reemit_key_built_once`]). The cheap test's half of
-/// that arm (#8075), so a key the rewrite always declines (`env(NAME)`, `{}`, `[1]`, `"a" + "b"`, a
+/// rewrite binds, a string yq builds once ([`reemit_key_built_once`]) or, where `arrays` says a
+/// collection counts, an interpolation (#8102). The cheap test's half of that arm (#8075), so a key the rewrite always declines (`env(NAME)`, `{}`, `[1]`, `"a" + "b"`, a
 /// `with_dtf`) declines the whole object here too, and a `map` over such an object keeps its route.
 ///
 /// Through a pipe, a comma, a binding or a fold it only follows the part the rewrite can end in (the
 /// last stage, any branch, the body, INIT), never asking the cheap test of the rest: a `true` for
 /// a key the rewrite then declines (`(1, 2)`, `1 | "k"`) costs one count, and one walk of the key
 /// keeps the test linear in it.
-fn key_can_reemit(key: &Expr, vars: bool) -> bool {
+fn key_can_reemit(key: &Expr, arrays: bool, vars: bool) -> bool {
     match super::eval_generic::strip_parens(key) {
         Expr::Literal(_) => true,
         Expr::Var(_) => vars,
         once if reemit_key_built_once(once) => true,
+        // #8102: only where a collection counts, as an interpolated stage does
+        // (`.users[] | {("\(.name)"): 1}` keeps the lazy routes).
+        Expr::StringInterpolation(_) => arrays,
         Expr::Pipe(stages) => stages
             .last()
-            .is_some_and(|stage| key_can_reemit(stage, vars)),
-        Expr::Comma(branches) => branches.iter().any(|branch| key_can_reemit(branch, vars)),
-        Expr::As { body, .. } => key_can_reemit(body, vars),
-        Expr::Reduce { init, .. } => key_can_reemit(init, vars),
+            .is_some_and(|stage| key_can_reemit(stage, arrays, vars)),
+        Expr::Comma(branches) => branches
+            .iter()
+            .any(|branch| key_can_reemit(branch, arrays, vars)),
+        Expr::As { body, .. } => key_can_reemit(body, arrays, vars),
+        Expr::Reduce { init, .. } => key_can_reemit(init, arrays, vars),
         _ => false,
     }
+}
+
+/// Whether a rewritten computed key is a union whose every branch is one the object constructor
+/// keys by as written: a literal (stringified there, as `{(1): 2}` is `{"1": 2}`), a variable, an
+/// interpolation or a stage yq builds once ([`reemit_key_built_once`]). The constructor fans such
+/// a key out into one object per branch, as it does over a node (#8102).
+fn reemit_key_union(keys: &Expr) -> bool {
+    let Expr::Comma(branches) = keys else {
+        return false;
+    };
+    branches.iter().all(|branch| {
+        matches!(
+            branch,
+            Expr::Literal(_) | Expr::Var(_) | Expr::StringInterpolation(_)
+        ) || reemit_key_built_once(branch)
+            || reemit_key_union(branch)
+    })
 }
 
 /// The stages yq builds once that are a computed object key after an empty stage (#8075): `now`
@@ -5923,7 +6032,7 @@ fn yq_reemit_after_empty_stage_as(
             return None;
         }
         let Some(head) = yq_empty_input_reemit(&written_flat[at]) else {
-            continue; // patchcov: coverage tolerate-line reason="an object whose computed key the cheap test over-accepts (`{((1, 2)): 3}`) may re-emit and then declines; the plain pipe declines it the same way (#6943), so no row of yq's answer can pin it"
+            continue; // patchcov: coverage tolerate-line reason="an object whose computed key the cheap test over-accepts (`{(1 | "k"): 1}`) may re-emit and then declines; the plain pipe declines it the same way (#6943), so no row of yq's answer can pin it"
         };
         // The candidate's own reads are of the empty context, which the rewrite drops (#8034):
         // `select(false) | [key]` is `[]` and `select(false) | (1, key)` is `1` in yq. Only a
@@ -6076,7 +6185,7 @@ pub(crate) fn eval_each_owned_reemitting<S: EvalSemantics>(
 fn reemit_always_answers(expr: &Expr) -> bool {
     match expr {
         // A variable is one only where an `as` of the rewrite binds it (#8044).
-        Expr::Literal(_) | Expr::Array(_) | Expr::Var(_) => true,
+        Expr::Literal(_) | Expr::Array(_) | Expr::Var(_) | Expr::StringInterpolation(_) => true,
         Expr::Error(message) => message.as_deref().map_or(true, reemit_always_answers),
         Expr::As { expr, body, .. } => reemit_always_answers(expr) && reemit_always_answers(body),
         Expr::Object(entries) => entries
@@ -24011,6 +24120,8 @@ fn builtin_map_values<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     {
         return eval_update::<W, S>(&Expr::Iterate, f, value, optional, false);
     }
+    // yq's `map_values(f)` is `.[] |= f`, so `f` is a write's right side (#8096).
+    let _write_rhs = yq_write_rhs::enter();
     let take_first = generator_runs_depth_first::<S>(f);
     match value {
         StandardJson::Object(fields) => {
@@ -43266,6 +43377,7 @@ fn collect_rhs_outputs<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         }
     }
     let _scope = S::READ_ONLY_ABSENT_KEY_IS_EMPTY.then(yq_read_only_context::enter);
+    let _write_rhs = yq_write_rhs::enter();
     // #2481: `eval_owned_input` round-trips the working copy through a
     // throwaway document, so a node's own *position* (`line`/`column`/
     // `style`) is not preserved across it -- which is why `rhs_document`
@@ -47293,6 +47405,8 @@ fn update_root_with_filter<S: EvalSemantics>(
     reentry: Reentry,
     mut deletes: Option<&mut DeferredUpdateDeletes>,
 ) -> Result<bool, EvalEscape> {
+    // An update's filter at the root is a write's right side too (#8096).
+    let _write_rhs = yq_write_rhs::enter();
     let positioned = position_update_filter::<S>(filter_expr, pos)?;
     let as_written = positioned.is_some().then_some(filter_expr);
     let filter_expr = positioned.as_ref().unwrap_or(filter_expr);
@@ -47527,6 +47641,8 @@ fn update_path_with_deletes<S: EvalSemantics>(
     pos: Option<&UpdatePos<'_>>,
     mut deletes: Option<&mut DeferredUpdateDeletes>,
 ) -> Result<bool, EvalEscape> {
+    // An update's filter is a write's right side (#8096).
+    let _write_rhs = yq_write_rhs::enter();
     // #4079: an `Index` step on a mapping is the `Field` of its text in yq.
     if let Some(rewritten) = yq_mapping_index_steps::<S>(root, path_expr) {
         return update_path_with_deletes::<S>(
@@ -129434,6 +129550,17 @@ mod tests {
             "{((1, 2)): 3}",
             "{(. as $t | \"k\"): 1}",
             "{(now): 1}",
+            // #8096: `error` whatever its message; #8102: an interpolation whatever its parts.
+            "error(key)",
+            "error(.b // \"d\")",
+            "{\"t\": error(.q)}",
+            "\"a\\(1)\"",
+            "\"a\\(.)\"",
+            "{\"k\": \"a\\(.)\"}",
+            "{(\"a\\(.)\"): 1}",
+            "\"a\\(.)\" as $v | $v",
+            "{(\"a\\(.)\" | downcase): 1}",
+            "{((\"k\", \"a\\(.)\")): 1}",
         ];
         for src in corpus {
             let expr = crate::jq::parse_with_mode(src, ParserMode::Yq).unwrap();
@@ -129457,7 +129584,7 @@ mod tests {
             assert!(!yq_stage_can_reemit(&expr), "`{src}`");
         }
         // Through a pipe, a comma, a binding or a fold the key test over-accepts, the safe direction.
-        for src in ["{((1, 2)): 3}", "{(1 | \"k\"): 1}"] {
+        for src in ["{(1 | \"k\"): 1}", "{((\"k\", [1])): 1}"] {
             let expr = crate::jq::parse_with_mode(src, ParserMode::Yq).unwrap();
             assert_eq!(yq_empty_context_reemit(&expr), None, "`{src}`");
             assert!(yq_stage_can_reemit(&expr), "`{src}`");
@@ -129468,6 +129595,12 @@ mod tests {
             "{((\"k\", .a)): 2}",
             "{(. as $t | \"k\"): 1}",
             "{(now): 1}",
+            // #8102: a union of strings is one object per key.
+            "{((\"k\", \"j\")): 1}",
+            "{((\"k\", \"a\\(.)\")): 1}",
+            "{((\"k\", (\"j\", \"a\\(.)\"))): 1}",
+            "{((1, 2)): 3}",
+            "{((\"k\", 1)): 1}",
         ] {
             let expr = crate::jq::parse_with_mode(src, ParserMode::Yq).unwrap();
             assert!(yq_empty_context_reemit(&expr).is_some(), "`{src}`");
@@ -129485,10 +129618,68 @@ mod tests {
             crate::jq::parse_with_mode("{((.[] as $x ireduce (\"k\"; .))): 1}", ParserMode::Yq)
                 .unwrap();
         assert!(yq_empty_input_reemit(&fold_key).is_some());
-        // The one stage the no-array form leaves out.
-        let array = crate::jq::parse_with_mode("[.[]]", ParserMode::Yq).unwrap();
-        assert!(yq_stage_can_reemit(&array));
-        assert!(!yq_stage_can_reemit_in(&array, false));
+        // An interpolation the rewrite builds no key around declines in both.
+        let downcased =
+            crate::jq::parse_with_mode("{(\"a\\(.)\" | downcase): 1}", ParserMode::Yq).unwrap();
+        assert_eq!(yq_empty_context_reemit(&downcased), None);
+        assert!(!yq_stage_can_reemit(&downcased));
+        // The two stages the no-array form leaves out: a collection and an interpolation (#8102),
+        // as a value or as a key.
+        for src in [
+            "[.[]]",
+            "\"a\\(.)\"",
+            "{\"k\": \"a\\(.)\"}",
+            "{(\"a\\(.)\"): 1}",
+        ] {
+            let expr = crate::jq::parse_with_mode(src, ParserMode::Yq).unwrap();
+            assert!(yq_stage_can_reemit(&expr), "`{src}`");
+            assert!(!yq_stage_can_reemit_in(&expr, false), "`{src}`");
+        }
+    }
+
+    /// #8096: `error(m)` over an empty context raises the first answer of `m`'s rewrite, or yq's
+    /// `aborted` (`error(empty)`) when `m` has none. #8102: an interpolation is built once there,
+    /// each part rewritten or read as `""`.
+    #[test]
+    fn test_yq_reemit_error_and_interpolation_8096_8102() {
+        let yq = |src: &str| crate::jq::parse_with_mode(src, ParserMode::Yq).unwrap();
+        let aborted = Some(Expr::Error(Some(Box::new(Expr::Builtin(Builtin::Empty)))));
+        for src in [
+            "error(.q)",
+            "error(key)",
+            "error(.b // \"d\")",
+            "error(\"a\" + .b)",
+        ] {
+            assert_eq!(yq_empty_context_reemit(&yq(src)), aborted, "`{src}`");
+            assert_eq!(yq_empty_input_reemit(&yq(src)), aborted, "`{src}`");
+        }
+        assert_eq!(
+            yq_empty_context_reemit(&yq("error((1, .b))")),
+            Some(yq("error(1)"))
+        );
+        let text = |s: &str| StringPart::Literal(s.into());
+        assert_eq!(
+            yq_empty_context_reemit(&yq("\"a\\(.)b\\(1)\\(.x | 2)\"")),
+            Some(Expr::StringInterpolation(vec![
+                text("a"),
+                text(""),
+                text("b"),
+                // yq's parser makes each slot `E | to_string`.
+                StringPart::Expr(Box::new(yq("1 | tostring"))),
+                StringPart::Expr(Box::new(yq("2 | tostring"))),
+            ]))
+        );
+        // An interpolated key is a string, so the object is built around it.
+        assert!(yq_empty_context_reemit(&yq("{(\"a\\(.)\"): 1}")).is_some());
+        // An interpolation always answers, so a binding over it binds directly.
+        assert_eq!(
+            yq_empty_context_reemit(&yq("\"a\\(.)\" as $v | $v")),
+            Some(Expr::As {
+                expr: Box::new(Expr::StringInterpolation(vec![text("a"), text("")])),
+                var: "v".into(),
+                body: Box::new(Expr::Var("v".into())),
+            })
+        );
     }
 
     /// #1755 (now against `collect_rhs_outputs`, #1778's replacement for

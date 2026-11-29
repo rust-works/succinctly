@@ -86,10 +86,8 @@ fn an_error_message_reads_the_position_on_every_route_8080() -> Result<()> {
 fn an_error_message_answers_as_its_binding_spelling_does_8080() -> Result<()> {
     let two_docs = "a: 1\n---\nb: 2\n";
     for (filter, input, args, message) in [
-        // yq: `aborted`, raised for the first document, whose `.a.x` matched nothing.
-        (".a.x | error(key)", two_docs, &[][..], "x"),
-        (".a.x | (key as $k | error($k))", two_docs, &[][..], "x"),
-        // yq: `aborted`.
+        // yq: `aborted`, raised for the first document, whose `.b` matched nothing (#8096 restored
+        // the row without `--eval-all`, and `[.b | error(.)]` under it).
         ("[.b | error(key)]", two_docs, &["--eval-all"][..], "b"),
         // yq: `aborted`, at the root, which has no key.
         ("with(..; error(key))", INPUT, &[][..], "a"),
