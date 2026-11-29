@@ -49,24 +49,28 @@ name the measured binary.
 `cli` already turns on `regex` and `serde`, so the measured build and the release build differ in two features:
 
 - **`simd`** gates explicit popcount and balanced-parentheses intrinsics (`src/bits/popcount.rs`, `src/trees/bp.rs`)
-  and nothing else; the release build calls `count_ones()` there. Nothing is known to differ, because no row has been
-  measured on both builds.
-- **`bench-runner`** adds the harness and the benchmark runners, with `ctrlc`, `serde_yaml`, `toml`, `sha2` and what
-  they depend on (24 more crates in an arm64 macOS build).
+  and nothing else; the release build calls `count_ones()` there. Measured on 16 rows at `534c2d02b`, it moved none
+  on an Apple M4 Pro or an AMD Ryzen 9 7950X (#7385).
+- **`bench-runner`** adds the harness and the benchmark runners, with `serde_yaml`, `toml`, `sha2` and what they
+  depend on, and `ctrlc` on Windows only (#7385).
 
 What differs between the harness build and the `cli` build, as far as it has been measured:
 
 - **Size.** An arm64 macOS build of `cd718f9a6` is 16.3 MB stripped (19.0 MB as built) with `cli`, and 17.6 MB
   (20.6 MB) with `cli,simd,regex,serde,bench-runner`. Section H of a report sizes the measured binary, so the harness
   build unless `--subject` was given.
-- **Linked libraries on macOS.** The same `cli` build links `libSystem` and `libiconv`; the harness build links
-  `libobjc` and `Foundation.framework` as well, which come in through `ctrlc` (the committed macOS report lists them in
-  section H). The Linux builds were not compared.
+- **Linked libraries on macOS.** The `cli` build links `libSystem` and `libiconv`. Until #7385 the harness build
+  linked `libobjc` and `Foundation.framework` as well, which came in through `ctrlc` (reports committed before then
+  list them in section H); it now links the same two as the `cli` build. The Linux builds were not compared.
 - **Start-up memory.** A harness process on macOS loads those two libraries, so every small-input memory row of the
   macOS report carries whatever they cost. The two builds have not been measured at one commit on macOS. On an AMD
   Ryzen 9 7950X at `e43c3f9c4`, the harness build's peak RSS was a median 0.13 MB above that of a build with
   `cli,simd,regex,serde` (so `bench-runner` alone) on the rows under 60 MB.
-- **Speed.** Not measured.
+- **Speed.** Measured at `534c2d02b` (#7385), paired over 4 layout seeds on 16 rows. On an Apple M4 Pro the harness
+  build was slower than the same build without `bench-runner` by 0.8-1.2 ms on every row: 25.6% at start-up, 8-20%
+  on the 1 MB rows and 1.6-9% on the 10 MB rows. That was the cost of loading Foundation, which the harness no longer
+  links. `wide_map_values` (10 MB) was 4.2% slower besides, which is not that cost. On an AMD Ryzen 9 7950X, no
+  readable row differed. `simd` moved no row on either machine.
 
 To measure another build, build it apart from the harness and pass it as the subject with the features it was built
 with (a binary does not record them):
