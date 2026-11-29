@@ -28875,7 +28875,11 @@ mod tests {
             (vec!["jq", "--stream", "inputs", &clean], true, false),
             (vec!["jq", "--stream", "-c", "inputs", &clean], true, false),
             (vec!["jq", "--stream", "-s", "inputs", &clean], false, false),
-            (vec!["jq", "--stream", "--seq", "inputs", &clean], false, true),
+            (
+                vec!["jq", "--stream", "--seq", "inputs", &clean],
+                false,
+                true,
+            ),
             (vec!["jq", "--stream", "-R", "inputs", &clean], false, false),
             (
                 vec!["jq", "--stream", "--input-dsv", ",", "inputs", &clean],

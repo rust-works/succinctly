@@ -15262,7 +15262,8 @@ Two differences remain:
   An empty record in the last read does not end the stream, as over documents: jq 1.8.2 reads past it, and `succinctly jq` follows it since #7718, so `printf '\x1e[1]\n\x1e[2]' | jq --seq --stream -c .` prints every event of both records.
   jq 1.7.1 ended the stream there (#2998), and from [#6141](https://github.com/rust-works/succinctly/issues/6141) to #7718 a program that read inputs found a barrier there, which `input` raised as `break` and `inputs` ended at.
   `tests/jq_cli/i6141.rs` pins jq 1.8.2's reading of its rows now.
-  The events of a `--seq --stream` run are read whole before the program starts, so memory grows with the input; the chunked reader that plain `--stream` uses (#5498) does not serve `--seq`.
+  Since [#8114](https://github.com/rust-works/succinctly/issues/8114) a `--seq --stream` or `--seq --stream-errors` run without `-s` reads its events one read at a time, as plain `--stream` does (#5498), through the reader model's streaming session in its `--seq` mode, so its memory no longer grows with the input (`-c .` over 100 MB of RS-framed NDJSON peaks at 8 MiB, where it held every event, 2.4 GB).
+  `--seq --stream -s` holds every event in its array, as `--stream -s` does, and `SUCCINCTLY_READER_MODEL=0` keeps the whole read until step 10 of #7987 removes the switch.
 - **A file that does not open** and is named before one that does makes jq's `--stream` stop after the first event of the later file (`jq -c --stream . missing.json a.json` prints `[[0],1]` and the open error, exit 2), where succinctly prints every event.
   Both `-n` with `inputs` and a non-stream run agree with jq there, so the quirk is in jq's streaming parser's state after the failed open, not in what the program reads.
 
