@@ -2721,7 +2721,8 @@ Every other `=` and `op=` writes its paths in turn, as before, and differs from 
 
 Within the shape, still different:
 - a write that leaves the node's value equal to what it was is not taken to replace it, so what stands under it is still written, where yq replaces the node even for an equal value read from elsewhere (`(.a, .a.b) = .c` over `a: {b: 0}` / `c: {b: 0}` is `a: {b: 0}` in yq and `a: {b: {b: 0}}` here, as before);
-- a path that writes the node it reads (`(.d, .d.b.x) = .d`) is yq's self-reference, which yq answers with a copy of the node holding an empty copy of itself (`d: {b: {x: {b: {x: {}}}}}`); the write here lands under the new value, as before.
+- a path that writes the node it reads (`(.d, .d.b.x) = .d`) is yq's self-reference, which yq answers with a copy of the node holding an empty copy of itself (`d: {b: {x: {b: {x: {}}}}}`); the write here lands under the new value, as before;
+- a target named both before and after the one it stands under loses its last write, while the outer one is written with the right side as it was first read: `(.m, ., .m) = (. + {})` over `m: null` is `m: null` here and `m: {m: null}` in yq, which reads the right side again for each target (writing the paths in turn, as before #8142, also answered `m: {m: null}`).
 
 `|=` is not on this route: it writes its targets in the order they are named, as before, where yq updates them last to first and drops a write under a node it replaced.
 `(.d, .d.b) |= .b` over `d: {b: {x: 1}}` is `d: {x: 1, b: null}` here and `d: null` in yq, and `(.d, .d[]) |= {"z": 1}` is `d: {z: {z: 1}}` here and `d: {z: 1}` in yq.

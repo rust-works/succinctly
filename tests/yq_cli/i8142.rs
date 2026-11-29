@@ -309,6 +309,15 @@ fn an_unchanged_value_keeps_the_write_below_it_8142() -> Result<()> {
     Ok(())
 }
 
+/// Known gap, pinned so a change is deliberate: a target named both before and after the one it
+/// stands under loses its last write, and the outer one is written with the right side as it was
+/// first read. yq reads it again for each target and answers `{"m":{"m":null}}`, which writing
+/// the paths in turn also did.
+#[test]
+fn a_target_repeated_around_its_outer_loses_its_last_write_gap_8142() -> Result<()> {
+    assert_json("(.m, ., .m) = (. + {})", "m: null\n", &[], "{\"m\":null}\n")
+}
+
 #[test]
 fn every_document_and_eval_all_8142() -> Result<()> {
     let multi = "m: [p, q]\no: {\"1\": 5}\n---\nm: {k: v}\no: [1]\n";
