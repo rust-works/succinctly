@@ -672,7 +672,7 @@ succinctly dev bench jq  --data-dir data/bench/corpus/json
 succinctly dev bench dsv --data-dir data/bench/corpus/dsv
 ```
 
-The `dev bench` commands write their partial results on Ctrl+C only in a `--features bench-runner` build; in a plain `cli` build (which no longer links `ctrlc`, #5551) Ctrl+C ends the run at once.
+The `dev bench` commands write their partial results on Ctrl+C. On Unix every build handles it with a `SIGINT` handler over `libc` (#5551); on Windows only a `--features bench-runner` build does, through `ctrlc`, and a plain `cli` build ends the run at once.
 
 ### Shape-statistics lookup
 

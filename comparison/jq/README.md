@@ -89,7 +89,7 @@ core, and licence / `no_std` / CI-runner facts read from the repository. `--buil
 ./target/release/succinctly dev compare jq --quick --write-docs
 ```
 
-The harness needs `bench-runner`, which the shipped CLI does not carry (`bench-runner` pulls in `ctrlc`, which links Foundation on macOS, #5551).
+The harness needs `bench-runner`, which the shipped CLI does not carry. On Unix it no longer pulls in `ctrlc`, which linked Foundation on macOS and cost every timed process about 1 ms on an Apple M4 Pro (#5551, #7385).
 By default the harness measures itself, so the committed reports are of a `cli,simd,regex,serde` build plus `bench-runner`, where the release archives are built with `cli` alone (#7385).
 To measure a build without the harness instead, build it separately and pass it in; the report records that the timed binary is not the harness:
 
