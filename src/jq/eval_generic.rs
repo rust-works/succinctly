@@ -17502,6 +17502,8 @@ struct PipeWhole<'a> {
     rebuilt: core::cell::OnceCell<Expr>,
     needs_path_context: core::cell::OnceCell<bool>,
     effect_before_last: core::cell::OnceCell<bool>,
+    /// The declines carried onto the nested pipes of [`Self::rebuilt`]'s copy (#8101).
+    carried: core::cell::OnceCell<Option<ReemitDeclined>>,
 }
 
 impl<'a> PipeWhole<'a> {
@@ -17511,6 +17513,7 @@ impl<'a> PipeWhole<'a> {
             rebuilt: core::cell::OnceCell::new(),
             needs_path_context: core::cell::OnceCell::new(),
             effect_before_last: core::cell::OnceCell::new(),
+            carried: core::cell::OnceCell::new(),
         }
     }
 
@@ -17520,6 +17523,7 @@ impl<'a> PipeWhole<'a> {
             rebuilt: core::cell::OnceCell::new(),
             needs_path_context: core::cell::OnceCell::new(),
             effect_before_last: core::cell::OnceCell::new(),
+            carried: core::cell::OnceCell::new(),
         }
     }
 
@@ -17560,8 +17564,17 @@ impl<'a> PipeWhole<'a> {
     /// The pipe over `exprs`, which must be the stages this was made for.
     fn get(&self, exprs: &[Expr]) -> &Expr {
         self.given.unwrap_or_else(|| {
-            self.rebuilt
-                .get_or_init(|| Expr::Pipe(exprs.to_vec().into()))
+            self.rebuilt.get_or_init(|| {
+                let copy = Expr::Pipe(exprs.to_vec().into());
+                // The copy is the rest of a pipe for one node of a stage before it, so it does
+                // not answer the list's emptiness, which that pipe asks (#8101), for as long as
+                // the copy lives: its stages live on the heap, so the move into the cell keeps
+                // their address.
+                if let Expr::Pipe(copied) = &copy {
+                    let _ = self.carried.set(ReemitDeclined::carry(copied));
+                }
+                copy
+            })
         })
     }
 }
@@ -17585,16 +17598,30 @@ fn eval_single_pipe<S: EvalSemantics, V: DocumentValue>(
     // route's (it counts), as the union walk is. A collection `[...]` is the stage most pipes
     // have and the routes below build it lazily, so for that one the answer is asked for only when
     // it came back empty. Both only for the pipe as written: a sub-slice is one cursor element's.
+    // A pipe nested as a stage that would re-emit on its own (#8101) is run by the routes below
+    // once per node of the stage before it, and yq's answer is the flat pipe's, once over the list:
+    // such a pipe is told not to re-emit while this one runs ([`ReemitDeclined`]), and this pipe,
+    // if it came back empty, asks the sink route, which flattens it. Without `std` there is no
+    // hand-off, so such a pipe takes the sink route at once.
     if whole.is_whole(exprs) {
-        if yq_reemit_stage::<S>(exprs).is_some_and(|at| {
+        let at = yq_reemit_stage::<S>(exprs);
+        let nested = at.is_some_and(|at| {
+            exprs[at..]
+                .iter()
+                .any(|stage| yq_nested_pipe_may_reemit::<S>(stage))
+        });
+        if at.is_some_and(|at| {
             exprs[at..]
                 .iter()
                 .any(|stage| yq_stage_can_reemit_in(stage, false))
-        }) {
+        }) || (nested && !REEMIT_DECLINE_HANDS_OFF)
+        {
             return collect_each_generic::<S, V>(whole.get(exprs), value, optional, cursor);
         }
+        let declined = ReemitDeclined::raise(nested, exprs);
         let result = eval_single_pipe_stages::<S, V>(exprs, whole, value.clone(), optional, cursor);
-        if yq_reemit_stage::<S>(exprs).is_some() && generic_result_is_empty(&result) {
+        drop(declined);
+        if at.is_some() && generic_result_is_empty(&result) && !reemit_declined(exprs) {
             return collect_each_generic::<S, V>(whole.get(exprs), value, optional, cursor);
         }
         return result;
@@ -24415,6 +24442,30 @@ fn eval_each_pipe_generic<S: EvalSemantics, V: DocumentValue>(
     // earlier stage: the emptiness is the whole context list's.
     if tail.is_whole() && !take_reemit_suppression() {
         if let Some(at) = yq_reemit_stage::<S>(tail.stages()) {
+            // A pipe nested as a stage of one that runs it per node, or such a pipe's rest for one
+            // node (#8101): that pipe answers the emptiness of its whole list, for this pipe and
+            // any pipe nested in it, so this runs flat and asks nothing.
+            if reemit_declined(tail.stages()) {
+                if tail
+                    .stages()
+                    .iter()
+                    .any(|stage| matches!(unwrap_paren(stage), Expr::Pipe(_)))
+                {
+                    let mut flat: Vec<Expr> = Vec::new();
+                    yq_flatten_pipe_stages(tail.stages(), &mut flat);
+                    return eval_each_pipe_generic_stages::<S, V>(
+                        RestTail::unowned(&flat),
+                        None,
+                        value,
+                        optional,
+                        cursor,
+                        sink,
+                    );
+                }
+                return eval_each_pipe_generic_stages::<S, V>(
+                    tail, needs_path, value, optional, cursor, sink,
+                );
+            }
             // A pipe nested as a stage (`.[] | (select(c) | 1)`) is the same evaluation as the
             // flat one in yq (its `|` only hands a node list on), so the emptiness is asked of the
             // flat stages, not of the inner pipe once per node.
@@ -24461,6 +24512,96 @@ thread_local! {
     static REEMIT_SUPPRESSED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
+#[cfg(feature = "std")]
+thread_local! {
+    /// The stage slices of the pipes nested as stages (through parentheses, at any depth) in the
+    /// pipes [`eval_single_pipe`] is running by its per-node routes (#8101), by address and length: each such
+    /// pipe runs once per node of the stage before it, so it must not re-emit over its own empty
+    /// result. The pipe that raised them asks the flat pipe once its own result is empty.
+    static REEMIT_DECLINED: core::cell::RefCell<Vec<(usize, usize)>> =
+        const { core::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether [`ReemitDeclined`] reaches the nested pipes; without `std` there is no `thread_local!`.
+const REEMIT_DECLINE_HANDS_OFF: bool = cfg!(feature = "std");
+
+/// Whether `stages` are those of a pipe a running pipe declined the re-emit for
+/// ([`REEMIT_DECLINED`]). Asked only of a pipe that may re-emit.
+fn reemit_declined(stages: &[Expr]) -> bool {
+    #[cfg(feature = "std")]
+    {
+        let at = (stages.as_ptr() as usize, stages.len());
+        REEMIT_DECLINED.with(|declined| declined.borrow().contains(&at))
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        let _ = stages;
+        false
+    }
+}
+
+/// Declines the re-emit of every pipe nested as a stage after the head of `stages`
+/// ([`REEMIT_DECLINED`]) for as long as it lives, and withdraws it however the run ends.
+struct ReemitDeclined {
+    #[cfg(feature = "std")]
+    len: usize,
+}
+
+impl ReemitDeclined {
+    fn raise(on: bool, stages: &[Expr]) -> Option<Self> {
+        #[cfg(feature = "std")]
+        if on {
+            fn mark(stage: &Expr, out: &mut Vec<(usize, usize)>) {
+                if let Expr::Pipe(inner) = unwrap_paren(stage) {
+                    out.push((inner.as_ptr() as usize, inner.len()));
+                    for stage in inner {
+                        mark(stage, out);
+                    }
+                }
+            }
+            return REEMIT_DECLINED.with(|declined| {
+                let mut declined = declined.borrow_mut();
+                let len = declined.len();
+                for stage in stages.iter().skip(1) {
+                    mark(stage, &mut declined);
+                }
+                Some(Self { len })
+            });
+        }
+        let _ = (on, stages);
+        None
+    }
+}
+
+impl ReemitDeclined {
+    /// Declines `copy`, the rest of a pipe [`PipeWhole::get`] rebuilt for one node of a stage
+    /// before it (#8101). A pipe nested in it is declined by the route that runs it: the sink
+    /// route flattens a declined pipe, and [`eval_single_pipe`] raises its own.
+    fn carry(copy: &[Expr]) -> Option<Self> {
+        #[cfg(feature = "std")]
+        {
+            REEMIT_DECLINED.with(|declined| {
+                let mut declined = declined.borrow_mut();
+                let len = declined.len();
+                declined.push((copy.as_ptr() as usize, copy.len()));
+                Some(Self { len })
+            })
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let _ = copy;
+            None
+        }
+    }
+}
+
+impl Drop for ReemitDeclined {
+    fn drop(&mut self) {
+        #[cfg(feature = "std")]
+        REEMIT_DECLINED.with(|declined| declined.borrow_mut().truncate(self.len));
+    }
+}
+
 /// Asks the walk's hand-off ([`REEMIT_SUPPRESSED`]), and clears it: the first pipe entry that sees
 /// it is the walk's rest. Always `false` without `std`, which has no `thread_local!`.
 fn take_reemit_suppression() -> bool {
@@ -24504,6 +24645,19 @@ fn yq_reemit_stage<S: EvalSemantics>(stages: &[Expr]) -> Option<usize> {
         return None;
     }
     (1..stages.len()).find(|&i| yq_stage_can_reemit(&stages[i]))
+}
+
+/// Whether `stage` is a pipe nested as a stage (through parentheses) that may re-emit as the pipe as
+/// written ([`yq_reemit_stage`]), or whose head is one (#8101): the empty-result check of
+/// [`eval_single_pipe`] would answer it again for each node a route hands it. Allocation-free.
+fn yq_nested_pipe_may_reemit<S: EvalSemantics>(stage: &Expr) -> bool {
+    match unwrap_paren(stage) {
+        Expr::Pipe(inner) => {
+            yq_reemit_stage::<S>(inner).is_some()
+                || inner.first().is_some_and(yq_nested_pipe_may_reemit::<S>)
+        }
+        _ => false,
+    }
 }
 
 /// [`eval_each_pipe_generic`] for a pipe whose stage `first_at` (and later ones) may re-emit over
