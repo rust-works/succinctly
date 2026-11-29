@@ -4,8 +4,10 @@
 //!
 //! yq's key is still a null or a container node, which a string key only prints like, so both are
 //! narrow: the object has to go to the output as it was built; a `~` key is spelled only beside
-//! literal keys; and a container key only in a filter that reads and builds. Every yq answer here was captured from
-//! yq v4.53.3.
+//! literal keys; and a container key only in a filter that reads and builds. Every yq answer here
+//! was captured from yq v4.53.3.
+
+use std::process::Command;
 
 use anyhow::Result;
 use tempfile::NamedTempFile;
@@ -682,8 +684,11 @@ fn an_in_place_run_with_a_refused_key_leaves_the_files_8125() -> Result<()> {
     }
     let path = first.path().to_str().expect("a UTF-8 temporary path");
     let other = second.path().to_str().expect("a UTF-8 temporary path");
-    let (stdout, code) = run_yq_file("{(.m): 1}", path, &["-i", "-o=json", other])?;
-    assert_eq!((stdout.as_str(), code), ("", 1));
+    let output = Command::new(env!("CARGO_BIN_EXE_succinctly"))
+        .args(["yq", "-i", "-o=json", "{(.m): 1}", path, other])
+        .output()?;
+    assert_eq!((output.stdout.len(), output.status.code()), (0, Some(1)));
+    assert!(String::from_utf8(output.stderr)?.contains("as object key"));
     for file in [&first, &second] {
         assert_eq!(std::fs::read_to_string(file.path())?, input);
     }
