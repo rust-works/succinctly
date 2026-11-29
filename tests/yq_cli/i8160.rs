@@ -31,7 +31,11 @@ const RAISES: &[(&str, &str, &str)] = &[
         "select(false) | . line_comment = error(\"x\")",
         "x",
     ),
-    (TWO_BS, ".z[] | ... line_comment = error(\"x\")", "x"),
+    (
+        TWO_BS,
+        "select(false) | ... line_comment = error(\"x\")",
+        "x",
+    ),
     // A right side whose error follows a stage with no answer, or an answer.
     (
         TWO_BS,
