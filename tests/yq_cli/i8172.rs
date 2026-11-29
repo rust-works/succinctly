@@ -107,9 +107,10 @@ fn exit_status_follows_the_selected_document_8172() -> Result<()> {
     let (code, _, after) = run(&["--doc", "2", "-i", "-e", ".c"], &[M, N, O])?;
     assert_eq!(code, Some(0));
     assert_eq!(after, [M.1, "3\n", O.1]);
+    // No match: the selected file is kept too (#8171).
     let (code, _, after) = run(&["--doc", "2", "-i", "-e", ".x"], &[M, N, O])?;
     assert_eq!(code, Some(1));
-    assert_eq!(after, [M.1, "null\n", O.1]);
+    assert_eq!(after, [M.1, N.1, O.1]);
     Ok(())
 }
 
