@@ -42644,8 +42644,6 @@ fn eval_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Err(early_return) => return early_return,
     };
 
-    // #8142: whether an `--eval-all` walk already read the right side over every document.
-    let together = yq_together_rhs::installed();
     // Evaluate the RHS once, keeping every output instead of collapsing to
     // the first (#392) -- shared with `eval_compound_assign`/
     // `eval_alternative_assign` (#1778/#1844).
@@ -42740,7 +42738,7 @@ fn eval_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         rhs_values,
         terminal,
         optional,
-        yq_assign_detach(value_expr, together, &reread),
+        yq_assign_detach(value_expr, &reread),
         |value| value,
         |result, path, value, is_last_path| {
             let value = if is_last_path {
@@ -44555,19 +44553,17 @@ fn yq_reread_rhs<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
 }
 
-/// The [`Detach`] mode of a yq `=`/`op=` over `value_expr`: a literal right side, and one an
-/// `--eval-all` walk read over every document (`together`), are not read again.
+/// The [`Detach`] mode of a yq `=`/`op=` over `value_expr`: a literal right side is not read
+/// again. Under `--eval-all`, where yq reads the right side over every document, it is read again
+/// over the document being written, where the writes before it have changed what it reads.
 fn yq_assign_detach<'r>(
     value_expr: &Expr,
-    together: bool,
     reread: &'r dyn Fn(&OwnedValue) -> Result<Option<OwnedValue>, EvalEscape>,
 ) -> Detach<'r> {
-    if together
-        || matches!(
-            super::eval_generic::strip_parens(value_expr),
-            Expr::Literal(_)
-        )
-    {
+    if matches!(
+        super::eval_generic::strip_parens(value_expr),
+        Expr::Literal(_)
+    ) {
         Detach::On
     } else {
         Detach::Reread(reread)
@@ -44801,7 +44797,6 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Err(early_return) => return early_return,
     };
 
-    let together = yq_together_rhs::installed();
     let (rhs_values, terminal) = match collect_rhs_outputs::<W, S>(
         value_expr,
         &input,
@@ -44824,7 +44819,7 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         rhs_values,
         terminal,
         yq_targets,
-        yq_assign_detach(value_expr, together, &reread),
+        yq_assign_detach(value_expr, &reread),
         move |rhs_value| Expr::Arithmetic {
             op: arith_op,
             left: Box::new(Expr::Identity),
@@ -44873,7 +44868,6 @@ fn eval_alternative_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Err(early_return) => return early_return,
     };
 
-    let together = yq_together_rhs::installed();
     let (rhs_values, terminal) = match collect_rhs_outputs::<W, S>(
         value_expr,
         &input,
@@ -44903,7 +44897,7 @@ fn eval_alternative_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         rhs_values,
         terminal,
         yq_targets,
-        yq_assign_detach(value_expr, together, &reread),
+        yq_assign_detach(value_expr, &reread),
         |rhs_value| {
             Expr::Alternative(
                 Box::new(Expr::Identity),

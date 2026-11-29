@@ -85,6 +85,7 @@ fn an_update_runs_its_targets_last_to_first_8142() -> Result<()> {
     }
     // Targets that are missing are still created in the order they are named.
     assert_json("(.p, .p.q, .r) |= 1", "{}", &[], "{\"p\":1,\"r\":1}\n")?;
+    assert_json("(.p.q, .r, .p) |= 1", "{}", &[], "{\"p\":1,\"r\":1}\n")?;
     Ok(())
 }
 
@@ -95,6 +96,25 @@ fn a_lost_write_still_raises_8142() -> Result<()> {
         run_yq_stdin_with_stderr("(.d, .d.b.x) += {\"c\": 1}", MIX, &["-o", "json", "-I0"])?;
     assert_eq!((out.as_str(), code), ("", 1));
     assert!(err.contains("cannot be added to a !!int"), "{err}");
+    // yq reads `=`'s right side again for each target, over the document the writes before it
+    // left: once the root is the array, `.m` cannot be read.
+    for args in [
+        &["-o", "json", "-I0"][..],
+        &["--eval-all", "-o", "json", "-I0"],
+    ] {
+        for filter in ["(., .m) = .m", "(., .m) = .o"] {
+            let (out, err, code) = run_yq_stdin_with_stderr(filter, "m: [p, q]\no: [1]\n", args)?;
+            assert_eq!((out.as_str(), code), ("", 1), "{filter} {args:?}");
+            assert!(err.contains("Cannot index array"), "{filter}: {err}");
+        }
+    }
+    // A right side that still reads: the root's write stands.
+    assert_json(
+        "(., .m) = .o",
+        "m: [p, q]\no: {\"1\": 5}\n",
+        &[],
+        "{\"1\":5}\n",
+    )?;
     Ok(())
 }
 
@@ -107,6 +127,14 @@ fn an_unchanged_value_keeps_the_write_below_it_8142() -> Result<()> {
         "a: {b: 0}\n",
         &[],
         "{\"a\":{\"b\":5}}\n",
+    )?;
+    // Known gap, pinned so a change is deliberate: yq replaces `a` with the equal value read from
+    // `c`, a node of its own, and answers `{"a":{"b":0},"c":{"b":0}}`.
+    assert_json(
+        "(.a, .a.b) = .c",
+        "a: {b: 0}\nc: {b: 0}\n",
+        &[],
+        "{\"a\":{\"b\":{\"b\":0}},\"c\":{\"b\":0}}\n",
     )?;
     Ok(())
 }
