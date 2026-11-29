@@ -1330,6 +1330,52 @@ pub(crate) mod yq_write_rhs {
 ///
 /// `std` only, as [`yq_read_only_context`]: without a thread-local the walk installs nothing and
 /// the right side is evaluated per document, as before.
+/// Whether an `--eval-all` run is evaluating its documents together, for the current thread
+/// (#8142): yq's `|=` over such a run updates a nested target once per document, which no write
+/// loop here reproduces, so the detached-target route ([`yq_detach_safe`]) stays off there.
+#[cfg(feature = "std")]
+pub(crate) mod yq_eval_all {
+    use std::cell::Cell;
+
+    thread_local! {
+        static DEPTH: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Leaves the run when dropped.
+    #[must_use]
+    pub(crate) struct Guard;
+
+    /// Mark the caller's scope as an `--eval-all` run.
+    pub(crate) fn enter() -> Guard {
+        DEPTH.with(|d| d.set(d.get() + 1));
+        Guard
+    }
+
+    /// Whether an `--eval-all` run is in progress.
+    pub(crate) fn active() -> bool {
+        DEPTH.with(|d| d.get() > 0)
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            DEPTH.with(|d| d.set(d.get() - 1));
+        }
+    }
+}
+
+#[cfg(not(feature = "std"))]
+pub(crate) mod yq_eval_all {
+    pub(crate) struct Guard;
+
+    pub(crate) fn enter() -> Guard {
+        Guard
+    }
+
+    pub(crate) fn active() -> bool {
+        false
+    }
+}
+
 #[cfg(feature = "std")]
 pub(crate) mod yq_together_rhs {
     use super::{Control, OwnedValue};
@@ -42170,7 +42216,10 @@ pub fn eval_documents_together<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         })
         .collect();
 
-    let result = super::eval_generic::eval_yq_documents_together::<S, _>(expr, &inputs);
+    let result = {
+        let _all = yq_eval_all::enter();
+        super::eval_generic::eval_yq_documents_together::<S, _>(expr, &inputs)
+    };
     let result = detach_from_temp_document::<_, S>(generic_to_query_result::<_, S>(result));
     // The throwaway documents are dropped on return, and a later one could be allocated where
     // one stood (#4646).
@@ -44586,7 +44635,8 @@ fn yq_reread_rhs<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 /// ([`detached_targets::DetachedTargets::new`]): no alias table (a node yq replaces can stay
 /// reachable through an alias), no `select` or descent in the path, and a body that reads
 /// neither its position (`path`, `parent`, `key`, `document_index`, ...) nor a node's metadata
-/// (`line`, `tag`, `style`, comments, ...), which a detached copy does not carry. Anything else
+/// (`line`, `tag`, `style`, comments, ...), which a detached copy does not carry, outside an
+/// `--eval-all` run ([`yq_eval_all`]). Anything else
 /// keeps the write loop it had.
 fn yq_detach_safe(path_expr: &Expr, body: Option<&Expr>) -> bool {
     !alias_identity::active()
@@ -44603,7 +44653,8 @@ fn yq_detach_safe(path_expr: &Expr, body: Option<&Expr>) -> bool {
             )
         })
         && body.map_or(true, |body| {
-            !needs_path_context(body)
+            !yq_eval_all::active()
+                && !needs_path_context(body)
                 && !any_subexpr(body, &mut |e| {
                     matches!(
                         e,
