@@ -249,6 +249,53 @@ fn eval_all_reads_no_document_from_a_csv_file_with_no_record_8127() -> Result<()
     Ok(())
 }
 
+/// The record-less rule is CSV's and TSV's own: a later INI, base64 or URI file that is empty, and
+/// a later properties file of only comments, keep the document their decoder gives.
+#[test]
+fn eval_all_keeps_a_later_document_of_the_other_decoded_formats_8127() -> Result<()> {
+    for (ext, contents, want) in [
+        ("ini", ["a=1\n", ""], r#"[[0,0,{"a":"1"}],[1,0,{}]]"#),
+        ("base64", ["aGk=", ""], r#"[[0,0,"hi"],[1,0,""]]"#),
+        ("uri", ["a%20b", ""], r#"[[0,0,"a b"],[1,0,""]]"#),
+        (
+            "properties",
+            ["a = 1\n", "# c\n"],
+            r#"[[0,0,{"a":"1"}],[1,0,{}]]"#,
+        ),
+    ] {
+        let (dir, names) = write_files(ext, &contents)?;
+        let (out, err, code) = run(&dir, JSON, LIST, &names, "")?;
+        assert_eq!(
+            (out, code),
+            (format!("{want}\n"), Some(0)),
+            "{ext} {contents:?}: {err}"
+        );
+    }
+    Ok(())
+}
+
+/// An empty properties or TOML file is no document: when the first file is one, the run looks at
+/// the others to tell whether it read any document at all.
+#[test]
+fn eval_all_reads_no_document_from_an_empty_first_props_or_toml_file_8127() -> Result<()> {
+    for ext in ["properties", "toml"] {
+        let one = if ext == "toml" { "1" } else { "\"1\"" };
+        for (contents, want) in [
+            (["", "a = 1\n"], format!(r#"[[1,0,{{"a":{one}}}]]"#)),
+            (["", ""], String::from("[[0,0,null]]")),
+        ] {
+            let (dir, names) = write_files(ext, &contents)?;
+            let (out, err, code) = run(&dir, JSON, LIST, &names, "")?;
+            assert_eq!(
+                (out, code),
+                (format!("{want}\n"), Some(0)),
+                "{ext} {contents:?}: {err}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Under `--header-preprocess=false` yq makes a document of every file that holds a byte, and
 /// without `--eval-all` every file has its header set aside: both keep the `null` document.
 #[test]
