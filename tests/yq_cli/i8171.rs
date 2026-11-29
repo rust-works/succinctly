@@ -191,8 +191,6 @@ fn a_run_with_a_match_still_writes_8171() -> Result<()> {
         for (filter, want) in [
             ("true", "true\n"),
             (".a", "1\n"),
-            (".a, false", "1\nfalse\n"),
-            ("false, .a", "false\n1\n"),
             ("[]", "[]\n"),
             ("0", "0\n"),
             (".a = false", "a: false\n"),
@@ -203,6 +201,10 @@ fn a_run_with_a_match_still_writes_8171() -> Result<()> {
         let docs = [("f.yaml", "a: false\n---\na: 1\n")];
         expect_written(mode, &["-i", "-e", ".a"], &docs, &["false\n---\n1\n"])?;
     }
+    // One matching result among several is enough too. `ea` puts a `---` between the two, so only
+    // the per-file route is pinned.
+    expect_written(&[], &["-i", "-e", ".a, false"], &one, &["1\nfalse\n"])?;
+    expect_written(&[], &["-i", "-e", "false, .a"], &one, &["false\n1\n"])?;
     Ok(())
 }
 
@@ -255,22 +257,20 @@ fn a_later_match_writes_the_files_that_came_before_it_8171() -> Result<()> {
 }
 
 /// A file named twice is read the second time as the run would have written it, so its bytes after a
-/// match are the ones written before #8171.
+/// match are the ones written before #8171. yq reads it as it was both times.
 #[test]
 fn a_file_named_twice_is_read_back_as_written_8171() -> Result<()> {
-    let got = run_naming(
-        &[],
-        &[
-            "-i",
-            "-e",
-            "(select(fi == 0) | false), (select(fi == 1) | . == false)",
-        ],
-        &[("f.yaml", "a:   1\n")],
-        &["f.yaml", "./f.yaml"],
-    )?;
-    assert_eq!((got.stderr.as_str(), got.code), ("", Some(0)));
-    assert_eq!(got.read("f.yaml")?, "true\n");
-    expect_untouched(&["-i", "-e", ".z"], &[("f.yaml", "a:   1\n")])?;
+    // `false` for the first reading; `true` for the second only if it reads that `false` back.
+    for second in ["f.yaml", "./f.yaml"] {
+        let got = run_naming(
+            &[],
+            &["-i", "-e", "(fi == 1) and (. == false)"],
+            &[("f.yaml", "a:   1\n")],
+            &["f.yaml", second],
+        )?;
+        assert_eq!((got.stderr.as_str(), got.code), ("", Some(0)), "{second}");
+        assert_eq!(got.read("f.yaml")?, "true\n", "{second}");
+    }
     let got = run_naming(
         &[],
         &["-i", "-e", ".z"],
