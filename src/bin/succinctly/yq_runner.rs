@@ -8812,7 +8812,7 @@ fn resolve_meta_assign_writes(
         return None;
     }
     let mut out = Vec::new();
-    resolve_pipeline_writes(&stages, root_value, sink, &mut out).then_some(out)
+    resolve_pipeline_writes(&stages, root_value, true, sink, &mut out).then_some(out)
 }
 
 /// Whether `expr` asks which document or file it is on.
@@ -8867,6 +8867,8 @@ fn reachable_meta_assigns(stages: &[&Expr]) -> usize {
 fn resolve_pipeline_writes(
     stages: &[&Expr],
     current: &OwnedValue,
+    // Whether `current` is the only node of the context list the first stage sees (#8164).
+    mut exact: bool,
     sink: &mut ErrorSink,
     out: &mut Vec<ResolvedMetaWrite>,
 ) -> bool {
@@ -8896,7 +8898,7 @@ fn resolve_pipeline_writes(
                     let body = jq::substitute_vars(body, [(var.as_str(), value)]);
                     let mut inner = Vec::new();
                     flatten_pipe_stages(&body, &mut inner);
-                    if !resolve_pipeline_writes(&inner, &current, sink, out) {
+                    if !resolve_pipeline_writes(&inner, &current, exact, sink, out) {
                         return false;
                     }
                 }
@@ -8907,13 +8909,68 @@ fn resolve_pipeline_writes(
             break;
         }
         if !is_value_identity_stage(stage) {
-            match evaluate_input_quiet(&current, stage).and_then(|vs| vs.into_iter().next()) {
-                Some(next) => current = std::borrow::Cow::Owned(next),
+            match evaluate_input_quiet(&current, stage) {
+                // #8164: the stage left the document's context list empty (`current` is the one
+                // node of that list while each stage before answered once). yq still evaluates a
+                // metadata write's right side over the empty list and raises its error, so the
+                // writes right after this stage raise an `error(...)` there.
+                Some(next) if next.is_empty() => {
+                    if exact {
+                        return !raise_meta_writes_over_empty_list(&stages[i + 1..], sink);
+                    }
+                    break;
+                }
+                Some(mut next) => {
+                    exact &= next.len() == 1;
+                    current = std::borrow::Cow::Owned(next.swap_remove(0));
+                }
                 None => break,
             }
         }
     }
     true
+}
+
+/// The metadata writes at the head of `stages`, which see an empty context list (#8164): each
+/// `=` whose right side holds an `error(...)` has that right side evaluated over the empty list
+/// (as the stage after an empty one: `empty | RHS`), and the first `error(...)` it raises is
+/// reported. Only an `error(...)`: a builtin's own refusal there may be one yq does not make. Stops
+/// at the first stage that is not such a write, since a stage over an empty list may build a node
+/// of its own (`select(false) | 1`). `true` when it reported.
+fn raise_meta_writes_over_empty_list(stages: &[&Expr], sink: &mut ErrorSink) -> bool {
+    for stage in stages {
+        let Expr::MetaAssign {
+            slot,
+            value,
+            is_update: false,
+            ..
+        } = stage
+        else {
+            return false;
+        };
+        if *slot == MetaSlot::KeyName {
+            return false;
+        }
+        if !jq::walk::any_subexpr(value, &mut |e| matches!(e, Expr::Error(Some(_)))) {
+            continue;
+        }
+        let over_empty = Expr::Pipe(vec![Expr::Builtin(Builtin::Empty), (**value).clone()].into());
+        let Ok(doc) = OwnedValue::Null
+            .reindexed_without_provenance::<jq::JqSemantics>()
+            .map(std::rc::Rc::new)
+        else {
+            return false; // patchcov: coverage tolerate-line reason="unreachable: `null` always reindexes"
+        };
+        if let QueryResult::Error(e) | QueryResult::Partial(_, jq::Control::Error(e)) =
+            jq::eval_reindexed_document::<YqSemantics>(&over_empty, &doc)
+        {
+            if matches!(e.value, jq::EvalErrorPayload::Value(_)) {
+                sink.report(DiagStyle::Yq, &e, &no_location());
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The text a metadata write takes from its right-hand side, evaluated against `input`: the first
