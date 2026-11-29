@@ -753,6 +753,18 @@ impl<T: Tokens> Session<T> {
                             if is_last && !has_more {
                                 on(Answer::Read(self.read(Item::End)), &mut reading);
                                 is_last = false;
+                            } else if is_last && has_more && reading.malformed_bom() {
+                                // #8123: jq 1.7.1 ends here, at an empty record first in its last
+                                // buffer (#2998), and the profile reads on as jq 1.8.2 does
+                                // (#7718). jq 1.8.2 reads on because that buffer is not its last:
+                                // its last is the empty read after it, whose `jv_parser_next`
+                                // begins, after a mark that broke off, with `parser_reset`, so
+                                // the record the rest of the buffer leaves open is wiped and the
+                                // end of input reports nothing. The exception is that reading,
+                                // wipe included: the rest of the buffer is read as not the last,
+                                // and the empty read after it (the file is at its end) is.
+                                reading.read_rest_as_partial();
+                                is_last = false;
                             }
                         }
                     }
