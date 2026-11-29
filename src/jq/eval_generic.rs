@@ -25551,8 +25551,10 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
     // sees no node, so it is the ordinary empty-list rule's, which answers a stage that builds a
     // node of its own once and anything else with nothing, as yq does with or without
     // `--eval-all` (`select(false) | (.b // 1)` is nothing, `select(false) | (1 + 1)` is `2`).
-    // A union and a once-built stage have their own rule for an empty list.
-    if context.is_empty() && !matches!(kind, YqListStage::Union | YqListStage::BuiltOnce) {
+    // The stage is asked again over the empty list itself, where only a stage that has a rule of
+    // its own for one is picked (a union, a once-built stage, a `with_dtf`), so a stage that already
+    // sees the list it was given (`at == 0`) is that rule's and is not asked again.
+    if context.is_empty() && at > 0 {
         return eval_yq_context_pipe::<S, V>(&stages[at..], &[], optional, cur, sink);
     }
 
