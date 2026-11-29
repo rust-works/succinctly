@@ -61,13 +61,13 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> Result<()> {
     // belongs in this real entry point (invoked once per process) rather
     // than in `run_orchestrate_with` — tests call that directly, in-process,
     // multiple times, injecting their own cancellation flag instead.
+    // `interrupt` installs a `SIGINT` handler over `libc` on Unix, so the binary does not link
+    // `ctrlc`, which on Apple targets brings in Foundation (#7385).
     let cancelled = Arc::new(AtomicBool::new(false));
-    let handler_flag = Arc::clone(&cancelled);
-    ctrlc::set_handler(move || {
-        handler_flag.store(true, Ordering::SeqCst);
-        eprintln!("\nInterrupted! Finishing in-flight benchmarks, then stopping...");
-    })
-    .context("Failed to set Ctrl+C handler")?;
+    crate::cli::interrupt::on_interrupt(
+        &cancelled,
+        "Interrupted! Finishing in-flight benchmarks, then stopping...",
+    )?;
 
     run_orchestrate_with(
         args,
