@@ -6554,13 +6554,16 @@ fn construction_alias_slots<'t, 'e>(
 }
 
 /// [`static_nav_steps`] for an assignment's target, which may also be a comma of such paths
-/// (`(.c, .d) = .b`, #2505): every branch names a node the write sets.
+/// (`(.c, .d) = .b`, #2505): every branch names a node the write sets. A literal branch names no
+/// path, and yq's write passes over it (`(.c, 1) = .b` sets `.c` alone, #8071).
 fn static_nav_targets(expr: &Expr) -> Option<Vec<Vec<TreeStep<'_>>>> {
     match expr {
         Expr::Comma(items) => {
             let mut targets = Vec::with_capacity(items.len());
             for item in items {
-                targets.extend(static_nav_targets(item)?);
+                if !matches!(item, Expr::Literal(_)) {
+                    targets.extend(static_nav_targets(item)?);
+                }
             }
             Some(targets)
         }
@@ -6752,11 +6755,9 @@ fn propagate_assign_copied_presentation(
         return;
     }
     // A plain assign chain always collects.
-    for (stage, (path_expr, value_expr)) in collect_assign_chain(expr)
-        .unwrap_or_default()
-        .into_iter()
-        .enumerate()
-    {
+    let stages = collect_assign_chain(expr).unwrap_or_default();
+    let lone = stages.len() == 1;
+    for (stage, (path_expr, value_expr)) in stages.into_iter().enumerate() {
         // A negative index (`.a[-1] = .a[0]`) names the node counted from the end of the array
         // as the write found it, which only the first stage's pristine document says; a later
         // stage may have changed the length (#5407).
@@ -6768,12 +6769,27 @@ fn propagate_assign_copied_presentation(
             .flatten();
         let path_expr = resolved_path.as_ref().unwrap_or(path_expr);
         let value_expr = resolved_value.as_ref().unwrap_or(value_expr);
-        let (Some(targets), Some(value_steps)) =
-            (static_nav_targets(path_expr), static_nav_steps(value_expr))
-        else {
+        let Some(targets) = static_nav_targets(path_expr) else {
             continue;
         };
-        let Some(read) = owned_value_at(value, &meta_path_of(&value_steps)) else {
+        let Some(reads) = copied_reads(value_expr, lone, &targets) else {
+            continue;
+        };
+        // Each read in turn, skipping one the document lacks, as yq writes each result of the
+        // right side over the last (`.c = (.a, .nope)` is `.a`'s node).
+        // Read before any target is written, as `(.c, .d) = .c` must copy what `.c` held going in.
+        // A read the tree has no node for leaves the copy unknown.
+        let sources: Option<Vec<(CommentTree, &OwnedValue)>> = reads
+            .iter()
+            .filter_map(|steps| {
+                let read = owned_value_at(value, &meta_path_of(steps))?;
+                Some(comment_tree_at_path_mut(tree, steps).map(|node| (node.clone(), read)))
+            })
+            .collect();
+        let Some(sources) = sources else {
+            continue;
+        };
+        let Some(&(_, read)) = sources.last() else {
             continue;
         };
         // Only the targets that still hold what was read take a copy, so a stage that copies
@@ -6782,48 +6798,88 @@ fn propagate_assign_copied_presentation(
             .into_iter()
             .filter(|steps| owned_value_at(value, &meta_path_of(steps)) == Some(read))
             .collect();
-        // Read before any target is written, as `(.c, .d) = .c` must copy what `.c` held going in.
-        let Some(source) = comment_tree_at_path_mut(tree, &value_steps).map(|node| node.clone())
-        else {
-            continue;
-        };
         for path_steps in targets {
             if let Some(target) = comment_tree_at_path_or_create_mut(tree, &path_steps) {
-                let mut copy = source.clone();
-                strip_anchor_marks(&mut copy);
-                let mut meta = target.meta().clone();
-                if source.meta().comment.is_some() {
-                    meta.comment.clone_from(&source.meta().comment);
-                }
                 // What the target was before the write decides it, not the tree, which the write
                 // has already grown to the new value's shape. An alias target is no container of
                 // its own kind: the write turns it into one.
                 let old = comment_tree_at_path(pristine, &path_steps)
                     .zip(owned_value_at(pristine_value, &meta_path_of(&path_steps)));
-                if matches!(copy, CommentTree::Leaf(_)) {
-                    meta = copied_scalar_presentation(meta, &source, read, old);
-                } else {
-                    if copied_container_takes_style(&copy, &source, old.map(|(tree, _)| tree)) {
-                        meta.style = source.meta().style;
-                        meta = copied_container_tag(meta, &source, old);
-                    }
-                    // The target's own same-line comment stays beside a copy written on that
-                    // line, as it does beside a scalar (`c: [1] # tc`), unless the source brings
-                    // its own.
-                    if meta.comment.is_none() && meta.style == "flow" {
-                        meta.comment = old
-                            .map(|(tree, _)| tree)
-                            .filter(|tree| {
-                                matches!(tree, CommentTree::Leaf(_)) || tree.style() == "flow"
-                            })
-                            .and_then(|tree| tree.meta().comment.clone());
-                    }
+                let mut copied: Option<(CommentTree, &OwnedValue)> = None;
+                for (source, read) in &sources {
+                    let (meta, old) = match &copied {
+                        None => (target.meta().clone(), old),
+                        Some((node, held)) => (node.meta().clone(), Some((node, *held))),
+                    };
+                    copied = Some((copied_node(meta, source, read, old), *read));
                 }
-                *copy.meta_mut() = meta;
-                *target = copy;
+                if let Some((copy, _)) = copied {
+                    *target = copy;
+                }
             } // patchcov: coverage tolerate-line reason="unreachable: the value at the target exists (checked above), and the tree stops short of it only at a leaf, which the lookup grows (#5249)"
         }
     }
+}
+
+/// The reads a plain assignment's right side copies into its targets, in the order yq writes
+/// them: the one static read, or, in a lone assignment, a comma of them (`.c = (.a, .b)`, #8071)
+/// that reads no node a target writes, so every read is the node as the document had it.
+fn copied_reads<'e>(
+    value_expr: &'e Expr,
+    lone: bool,
+    targets: &[Vec<TreeStep<'_>>],
+) -> Option<Vec<Vec<TreeStep<'e>>>> {
+    if let Some(steps) = static_nav_steps(value_expr) {
+        return Some(vec![steps]);
+    }
+    if !lone || jq::walk::any_subexpr(value_expr, &mut |e| matches!(e, Expr::Literal(_))) {
+        return None;
+    }
+    let reads = static_nav_targets(value_expr)?;
+    let overlaps = |a: &[MetaPathStep], b: &[MetaPathStep]| a.starts_with(b) || b.starts_with(a);
+    let written: Vec<_> = targets.iter().map(|steps| meta_path_of(steps)).collect();
+    reads
+        .iter()
+        .all(|read| {
+            let read = meta_path_of(read);
+            written.iter().all(|target| !overlaps(&read, target))
+        })
+        .then_some(reads)
+}
+
+/// The node a plain assignment leaves at a target from a copy of `source`, the node that reads as
+/// `read` (#5249, #5257): `meta` is the target's own as the write found it, and `old` the target's
+/// node and value before the write, if it had one.
+fn copied_node(
+    target_meta: NodeMeta,
+    source: &CommentTree,
+    read: &OwnedValue,
+    old: Option<(&CommentTree, &OwnedValue)>,
+) -> CommentTree {
+    let mut copy = source.clone();
+    strip_anchor_marks(&mut copy);
+    let mut meta = target_meta;
+    if source.meta().comment.is_some() {
+        meta.comment.clone_from(&source.meta().comment);
+    }
+    if matches!(copy, CommentTree::Leaf(_)) {
+        meta = copied_scalar_presentation(meta, source, read, old);
+    } else {
+        if copied_container_takes_style(&copy, source, old.map(|(tree, _)| tree)) {
+            meta.style = source.meta().style;
+            meta = copied_container_tag(meta, source, old);
+        }
+        // The target's own same-line comment stays beside a copy written on that line, as it
+        // does beside a scalar (`c: [1] # tc`), unless the source brings its own.
+        if meta.comment.is_none() && meta.style == "flow" {
+            meta.comment = old
+                .map(|(tree, _)| tree)
+                .filter(|tree| matches!(tree, CommentTree::Leaf(_)) || tree.style() == "flow")
+                .and_then(|tree| tree.meta().comment.clone());
+        }
+    }
+    *copy.meta_mut() = meta;
+    copy
 }
 
 /// `expr` with the steps of its static navigation that only `root` can name resolved: each spelled
@@ -6837,7 +6893,8 @@ fn resolve_static_steps(expr: &Expr, root: &OwnedValue) -> Option<Expr> {
 
 /// `expr` with each spelled integer key of its static navigation (`.m[0x1]`, `.s[01]`, #7999)
 /// replaced by the step it names in `root`, as the evaluator reads it: the field of its text on a
-/// mapping, the index of its value anywhere else. `None` when it holds none, or one is reached
+/// mapping, the index of its value anywhere else. A plain index on a mapping (`.m[1]`) names the
+/// field of its text the same way (#8071). `None` when it holds none, or one is reached
 /// through a step this walk does not follow (only fields, indexes and pipes, parentheses and a
 /// comma of them are), which [`static_nav_steps`] then reads as the index of its value.
 fn resolve_spelled_brackets(expr: &Expr, root: &OwnedValue) -> Option<Expr> {
@@ -6855,6 +6912,14 @@ fn resolve_spelled_brackets(expr: &Expr, root: &OwnedValue) -> Option<Expr> {
         };
         match expr {
             Expr::Identity => Some((Expr::Identity, node)),
+            // An index on a mapping is the key of its text, as a spelled key is (`.m[1]`, #8071).
+            Expr::Index { idx, key: None }
+                if *idx >= 0 && matches!(node, Some(OwnedValue::Object(_))) =>
+            {
+                let step = Expr::Field(idx.to_string());
+                let next = child(&step, node);
+                Some((step, next))
+            }
             Expr::Field(_) | Expr::Index { .. } => Some((expr.clone(), child(expr, node))),
             Expr::Paren(inner) => walk(inner, node).map(|(e, at)| (Expr::paren(e), at)),
             Expr::Pipe(stages) => {
@@ -6885,8 +6950,10 @@ fn resolve_spelled_brackets(expr: &Expr, root: &OwnedValue) -> Option<Expr> {
             _ => None,
         }
     }
-    /// `expr` resolved when it is a comma of navigation, parenthesized or not: a comma has no one
-    /// node to continue from, so it is only taken whole, at the top (`(.m[0x1], .m[01]) = ...`).
+    /// `expr` resolved when it is a comma of navigation, parenthesized or not and nested or not: a
+    /// comma has no one node to continue from, so it is only taken whole, at the top
+    /// (`(.m[0x1], (.m[01], .m[1])) = ...`). A branch with no spelled key is kept as it is written
+    /// (`(.m[0x1], 1) = ...`, #8071): what it names is judged where it is read.
     fn top(expr: &Expr, root: &OwnedValue) -> Option<Expr> {
         match expr {
             Expr::Paren(inner) if matches!(**inner, Expr::Comma(_) | Expr::Paren(_)) => {
@@ -6895,14 +6962,26 @@ fn resolve_spelled_brackets(expr: &Expr, root: &OwnedValue) -> Option<Expr> {
             Expr::Comma(items) => {
                 let resolved = items
                     .iter()
-                    .map(|item| walk(item, Some(root)).map(|(e, _)| e))
+                    .map(|item| {
+                        if has_spelled(item) {
+                            top(item, root)
+                        } else {
+                            Some(item.clone())
+                        }
+                    })
                     .collect::<Option<Vec<_>>>()?;
                 Some(Expr::Comma(resolved))
             }
             _ => walk(expr, Some(root)).map(|(e, _)| e),
         }
     }
-    if !jq::walk::any_subexpr(expr, &mut |e| e.spelled_int_bracket().is_some()) {
+    fn has_spelled(expr: &Expr) -> bool {
+        jq::walk::any_subexpr(expr, &mut |e| {
+            e.spelled_int_bracket().is_some()
+                || matches!(e, Expr::Index { idx, key: None } if *idx >= 0)
+        })
+    }
+    if !has_spelled(expr) {
         return None;
     }
     top(expr, root)
