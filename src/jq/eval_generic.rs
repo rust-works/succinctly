@@ -17585,11 +17585,14 @@ fn eval_single_pipe<S: EvalSemantics, V: DocumentValue>(
     // route's (it counts), as the union walk is. A collection `[...]` is the stage most pipes
     // have and the routes below build it lazily, so for that one the answer is asked for only when
     // it came back empty. Both only for the pipe as written: a sub-slice is one cursor element's.
+    // A pipe nested as a stage that would re-emit on its own is the sink route's too, collection
+    // or not (#8101): the routes below run it once per node of the stage before it, each run would
+    // re-emit, and yq's answer is the flat pipe's, once over the list.
     if whole.is_whole(exprs) {
         if yq_reemit_stage::<S>(exprs).is_some_and(|at| {
-            exprs[at..]
-                .iter()
-                .any(|stage| yq_stage_can_reemit_in(stage, false))
+            exprs[at..].iter().any(|stage| {
+                yq_stage_can_reemit_in(stage, false) || yq_nested_pipe_may_reemit::<S>(stage)
+            })
         }) {
             return collect_each_generic::<S, V>(whole.get(exprs), value, optional, cursor);
         }
@@ -24504,6 +24507,19 @@ fn yq_reemit_stage<S: EvalSemantics>(stages: &[Expr]) -> Option<usize> {
         return None;
     }
     (1..stages.len()).find(|&i| yq_stage_can_reemit(&stages[i]))
+}
+
+/// Whether `stage` is a pipe nested as a stage (through parentheses) that may re-emit as the pipe as
+/// written ([`yq_reemit_stage`]), or whose head is one (#8101): the empty-result check of
+/// [`eval_single_pipe`] would answer it again for each node a route hands it. Allocation-free.
+fn yq_nested_pipe_may_reemit<S: EvalSemantics>(stage: &Expr) -> bool {
+    match unwrap_paren(stage) {
+        Expr::Pipe(inner) => {
+            yq_reemit_stage::<S>(inner).is_some()
+                || inner.first().is_some_and(yq_nested_pipe_may_reemit::<S>)
+        }
+        _ => false,
+    }
 }
 
 /// [`eval_each_pipe_generic`] for a pipe whose stage `first_at` (and later ones) may re-emit over
