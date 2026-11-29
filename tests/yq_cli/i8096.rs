@@ -355,3 +355,25 @@ fn an_optional_integer_name_indexes_a_sequence_8096() -> Result<()> {
     assert_eq!((stdout.as_str(), stderr.trim_end(), code), ("", "Error: m", 1));
     Ok(())
 }
+
+/// A write through a name that spells an integer over a sequence, or an index of a mapping, steps
+/// in as yq writes it, so a target there that is a no-op or only creates what it walks never reads
+/// the right side either (yq v4.53.3, `-o=json -I0`).
+#[test]
+fn an_index_step_of_a_no_op_write_reads_no_right_side_8096() -> Result<()> {
+    for (filter, input, expected) in [
+        (".r[\"0\"].x = error(\"m\")", "r: [1]\n", "{\"r\":[1]}\n"),
+        (".r[\"0\"]?.b = (.b | error(key))", "r: [1]\n", "{\"r\":[1]}\n"),
+        (".r[2][] = error(\"m\")", "r: {a: 1}\n", "{\"r\":{\"a\":1,\"2\":[]}}\n"),
+        (".r[2].x = error(\"m\")", "r: {a: 1, \"2\": 5}\n", "{\"r\":{\"a\":1,\"2\":5}}\n"),
+        (".r[2].x = 1", "r: {a: 1}\n", "{\"r\":{\"a\":1,\"2\":{\"x\":1}}}\n"),
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, input, &["-o=json", "-I0"])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (expected, "", 0),
+            "{filter} {input:?}"
+        );
+    }
+    Ok(())
+}
