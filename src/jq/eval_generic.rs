@@ -24753,6 +24753,20 @@ fn yq_meta_write_raises_over_empty_list<S: EvalSemantics, V: DocumentValue>(
     collect_yq_context::<S, V>(&flat, &[], optional, cur).err()
 }
 
+/// Whether `control` is what an `error(m)` raised (its payload, or `aborted` for a message with
+/// no answer): the only errors the per-value routes raise for a metadata write over an empty list
+/// (#8164). A builtin's own refusal of the node the empty-list rule builds may be one yq does not
+/// make there (`.b line_comment = ([] | from_yaml)` raises `EOF` here, where yq writes nothing).
+fn raised_by_error_builtin(control: &Control) -> bool {
+    matches!(
+        control,
+        Control::Error(EvalError {
+            value: crate::jq::EvalErrorPayload::Value(_),
+            ..
+        })
+    )
+}
+
 /// Whether `stage` is a pipe nested as a stage (through parentheses) that may re-emit as the pipe as
 /// written ([`yq_reemit_stage`]), or whose head is one (#8101): the empty-result check of
 /// [`eval_single_pipe`] would answer it again for each node a route hands it. Allocation-free.
@@ -24851,7 +24865,8 @@ fn eval_yq_empty_context_pipe<S: EvalSemantics, V: DocumentValue>(
         let Some(head) = head else {
             let cur = core::cell::Cell::new(YqContextTag::default());
             let raised = meta_rhs
-                .and_then(|rhs| yq_meta_write_raises_over_empty_list::<S, V>(rhs, optional, &cur));
+                .and_then(|rhs| yq_meta_write_raises_over_empty_list::<S, V>(rhs, optional, &cur))
+                .filter(raised_by_error_builtin);
             if let Some(control) = raised {
                 return Flow::Escaped(control);
             }
@@ -26820,7 +26835,8 @@ fn reemit_over_empty_context_list<S: EvalSemantics, V: DocumentValue>(
         // `None` only for a metadata write.
         let Some(head) = head else {
             let raised = meta_rhs
-                .and_then(|rhs| yq_meta_write_raises_over_empty_list::<S, V>(rhs, optional, cur));
+                .and_then(|rhs| yq_meta_write_raises_over_empty_list::<S, V>(rhs, optional, cur))
+                .filter(raised_by_error_builtin);
             if let Some(control) = raised {
                 return Flow::Escaped(control);
             }
