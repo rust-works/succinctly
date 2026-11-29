@@ -3887,16 +3887,15 @@ fn key_reads_as_non_string(key: &str) -> bool {
     go_yaml_resolved_tag(key) != "!!str"
 }
 
-/// The keys a construction in the filter spells as string literals (#8137), with the shape of the
-/// value under each: `{"1": {"2": 5}}` gives `1` and, under it, `2`. A key spelled any other way
-/// (`{1: 5}`, which yq types as an integer, or a computed `{(.k): 5}`) is not listed, and nothing
-/// is known about the keys of a value that is not a construction.
+/// The keys a mapping construction in the filter spells as string literals (#8137), with the shape
+/// of the value under each: `{"1": {"2": 5}}` gives `1` and, under it, `2`. Only a mapping
+/// construction every key of which is a distinct string literal says anything; nothing is known
+/// about any other value, a sequence construction included, whose elements a generator or `empty`
+/// puts out of step with the values it makes (`[.l[], {"1": 5}]`).
 #[derive(Clone, Debug)]
 enum KeyShape {
     /// A mapping construction: each key it spells as a string literal, with its value's shape.
     Object(Vec<(String, Self)>),
-    /// A sequence construction, one shape per element.
-    Array(Vec<Self>),
     /// Anything else.
     Opaque,
 }
@@ -3911,22 +3910,22 @@ impl KeyShape {
                 Self::Opaque
             }
             // A key spelled any other way can have the same text as a literal one (`{"1": 5, 1: 6}`,
-            // `{"1": 5, (1): 6}`, where yq keeps the integer key), so a construction with one says
+            // `{"1": 5, (1): 6}`, where yq keeps the integer key), and a literal key written twice
+            // takes its last value (`{"a": {"1": 5}, "a": .x}`), so a construction with either says
             // nothing about its keys.
-            Expr::Object(entries) => entries
-                .iter()
-                .map(|entry| match &entry.key {
-                    ObjectKey::Literal(key) => Some((key.clone(), Self::of(&entry.value))),
-                    ObjectKey::Expr(_) | ObjectKey::Bare => None,
-                })
-                .collect::<Option<Vec<_>>>()
-                .map_or(Self::Opaque, Self::Object),
-            Expr::Array(inner) => Self::Array(
-                array_literal_items(inner)
-                    .into_iter()
-                    .map(Self::of)
-                    .collect(),
-            ),
+            Expr::Object(entries) => {
+                let mut seen = std::collections::HashSet::new();
+                entries
+                    .iter()
+                    .map(|entry| match &entry.key {
+                        ObjectKey::Literal(key) if seen.insert(key.as_str()) => {
+                            Some((key.clone(), Self::of(&entry.value)))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .map_or(Self::Opaque, Self::Object)
+            }
             _ => Self::Opaque,
         }
     }
@@ -3937,7 +3936,6 @@ impl KeyShape {
             Self::Object(entries) => entries
                 .iter()
                 .any(|(key, value)| key_reads_as_non_string(key) || value.needs_marks()),
-            Self::Array(items) => items.iter().any(Self::needs_marks),
             Self::Opaque => false,
         }
     }
@@ -3945,43 +3943,27 @@ impl KeyShape {
     /// Mark in `tree` every key of `value` the shape spells as a string literal and `pristine`
     /// (the node the construction was merged into, `None` for one it replaced) did not hold.
     fn mark(&self, value: &OwnedValue, tree: &mut CommentTree, pristine: Option<&OwnedValue>) {
-        match (self, value) {
-            (Self::Object(entries), OwnedValue::Object(members)) => {
-                let held = match pristine {
-                    Some(OwnedValue::Object(held)) => Some(held),
-                    _ => None,
+        if let (Self::Object(entries), OwnedValue::Object(members)) = (self, value) {
+            let held = match pristine {
+                Some(OwnedValue::Object(held)) => Some(held),
+                _ => None,
+            };
+            for (key, shape) in entries {
+                let Some(member) = members.get(key) else {
+                    continue;
                 };
-                for (key, shape) in entries {
-                    let Some(member) = members.get(key) else {
-                        continue;
-                    };
-                    if held.is_some_and(|held| held.contains_key(key)) {
-                        continue;
-                    }
-                    if key_reads_as_non_string(key) {
-                        tree.mark_key_as_string(key);
-                    }
-                    if shape.needs_marks() {
-                        if let Some(child) = tree.field_mut_or_insert(key) {
-                            shape.mark(member, child, None);
-                        }
+                if held.is_some_and(|held| held.contains_key(key)) {
+                    continue;
+                }
+                if key_reads_as_non_string(key) {
+                    tree.mark_key_as_string(key);
+                }
+                if shape.needs_marks() {
+                    if let Some(child) = tree.field_mut_or_insert(key) {
+                        shape.mark(member, child, None);
                     }
                 }
             }
-            // An element that is a generator or `empty` puts the others out of step: only a
-            // sequence with one value per element is matched up.
-            (Self::Array(shapes), OwnedValue::Array(items))
-                if pristine.is_none() && shapes.len() == items.len() =>
-            {
-                for (i, (shape, item)) in shapes.iter().zip(items).enumerate() {
-                    if shape.needs_marks() {
-                        if let Some(child) = tree.item_mut_or_fill(i, items.len()) {
-                            shape.mark(item, child, None);
-                        }
-                    }
-                }
-            }
-            _ => {}
         }
     }
 }
