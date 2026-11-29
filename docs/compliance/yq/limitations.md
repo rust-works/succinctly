@@ -5879,7 +5879,7 @@ $ yq -n '[{"key":false,"value":1}] | from_entries'  # {"false":1} -- a falsy key
 `yq_entry_key_and_value`; the `'key'` is checked first, and the position is the entry's index).
 `succinctly jq` keeps jq's own alias chain and truthy fallback (`ENTRY_KEY_ALIASES`),
 unchanged. Four things remain: a `key` that is a non-empty array or mapping (yq: `{"":2}`; here
-still `Cannot use array ... as object key`, see `yq_object_key_stringify`); duplicate `key`
+still `Cannot use array ... as object key`, see `yq_object_key_stringify`; an object construction differs, see Non-scalar keys, #8125); duplicate `key`
 entries in one source mapping, which collapse before the count (yq reports `found 2`);
 duplicate *output* keys (`[{"key":"a","value":1},{"key":"a","value":2}] | from_entries` is
 `{"a":1,"a":2}` in yq and `{"a":2}` here, as `OwnedValue` holds each key once); and a YAML
@@ -7179,6 +7179,27 @@ Residual divergences remain, all in cases yq itself reaches through its node mod
   mapping in yq; `OwnedValue` object keys are strings, so `succinctly yq` raises its usual
   `Cannot use array as object key` error instead (rule 4(a): there is nothing to write the key
   into that we could read back).
+  Since [#8125](https://github.com/rust-works/succinctly/issues/8125) `succinctly yq` keys one `""`, as yq prints it, but only in the narrow case below (`{"a":1} as $y | {($y): 1}` under `-o json` is `{"": 1}`); everywhere else it still raises.
+  All of this has to hold: `-o json` output, YAML or JSON input (by `-p`, or by every file's extension), no `ea` and no `-i`, an object that goes to the output as it was built (below), a filter that only reads and builds (below), no `{}` literal, and in every object with a computed key that one entry.
+  A filter only reads and builds when it is made of `.`, field, index and `.[]` steps, literals, variables, bindings, pipes, unions, parentheses, arrays and objects: no write (so `.x = {(.s): 1}` raises), no builtin and no operator.
+  Each of the rest can print something yq does not.
+  A write grows a collection from a null, which keeps the null's text in yq (`.z.a = 1 | {(.z): 1}` is `{"null": 1}`), and adds members of its own.
+  A builtin can run where yq refuses (`.y | to_entries, {(.m): 1}` over an alias `y`) or build a collection where yq keeps the scalar (`{(.z | map(.)): 1}` over `z: null` is `{"null": 1}` in yq).
+  A collection read by another decoder (TOML, properties) can carry the text `null` as yq's key.
+  A mapping that grew from a `{}` literal keeps `{}` as its text in yq (`{({}): 1}` is `{"{}": 1}`).
+  yq tells keys apart by their node, so an object with a second entry can hold two `""` keys (`{(.m): 1, (.s): 2}` over `m: *x` is `{"": 1, "": 2}`) or drop one spelled otherwise (`{(.y): 1, "x": 2}` with `y: *x` is `{"x": 2}`).
+  A container built from an empty context differs: over `[]`, `.[] | [.] as $k | {($k): 2}` is `{"": 2}` here where yq prints `{"[]": 2}`, and `.[] | {([.]): 1}` answers nothing where yq answers `{"[]": 1}`.
+- **A `~` key** ([#8125](https://github.com/rust-works/succinctly/issues/8125)). A key written `~` (also in parentheses or a union of literals) is the key `~`, as in yq, where it was `null`, only in a filter that only reads and builds (above): `{(~): 1}` is `{"~": 1}`.
+  The object also has to go to the output as it was built, and its computed keys all have to be literals; `--split-exp` turns this off.
+  Unlike a container key, it applies under `ea` and `-i` too.
+  It is all of an object's `~` keys or none: one whose key also holds a `null` written `null`, as in `{(~, null): .a, ~: .b}`, leaves every key of that object `null`.
+  "Goes to the output" means the filter's answer, also through parentheses, a union, a collection, an object value, a binding's body or a later pipe stage.
+  yq's key is a null node and this one a string, so everywhere else the key stays `null`: `{(~): 1} | keys` is `["null"]` (yq `[null]`), `.x = {(~): 1}` writes a `null` key, and so does any filter holding a write, a builtin or an operator.
+  A null that does not stand in the key as written keys `null` still, where yq keeps its spelling: `~ as $y | {($y): 1}`, `{((.m, ~)): 1}`, `[{"key": ~, "value": 1}] | from_entries`, and a document's `~`, `Null` or empty value (`{(.a): 1}` over `a: ~`, [#2802](https://github.com/rust-works/succinctly/issues/2802)).
+  An object that also has a key read at run time keeps `null` for its `~` too: `{(~): 1, (.a): 2}` over `a: ~` is `{"null": 2}` (yq `{"~": 2}`).
+  A `"~"` string key written after it takes the value but not the quotes (`{(~): 1, "~": 2}` is `~: 2`, yq `"~": 2`), and `-p json -o yaml` quotes the key (`"~": 1`, yq `~: 1`).
+- **What reading grows** ([#8125](https://github.com/rust-works/succinctly/issues/8125)). yq turns a null it reads a field from into a mapping holding that field, so a later read of the same node sees more than here: `{(.m): .[]}` over an empty document answers once more in yq, and `{(.m): 1}, .` prints `{"m": null}` second.
+  A mapping under a `!!null` tag (`n: !!null {a: 1}`) is read here as the mapping, where yq reads a null, so `.n` prints it and a `.[]` over it answers once more here.
 - **Several inputs.** After a fan-out (`.[] | {.k}`), yq runs `COLLECT_OBJECT` once over every
   matching node, so `N` is the node count and the size check spans all of them;
   `succinctly yq` builds each input's object on its own. `.[] | {.k}` over elements whose `k`

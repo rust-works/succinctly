@@ -685,15 +685,9 @@ pub(crate) fn yq_empty_operand_output(
 /// rather than a fresh `format!`: a `NumberLiteral`'s exact source spelling
 /// survives here too.
 ///
-/// **Deliberately excludes `Array`/`Object` keys.** Real yq's own
-/// stringification there is a much deeper, likely-unintentional Go-internal
-/// quirk, not a principled "stringify the value" rule: confirmed live that
-/// *any* non-empty array or non-empty object key collapses to the empty
-/// string (`{([1,2,3]): 1}` and `{({"a":1}): 1}` are both `{"":1}`), while
-/// an empty object key is the one exception (`{({}): 1}` is `{"{}":1}`) --
-/// not `owned_to_string`'s own JSON-shaped answer for either case. That is
-/// a separate, much odder divergence than these two issues' scope, so it is
-/// left raising rather than guessed at.
+/// **Excludes `Array`/`Object` keys.** yq's key there is the container node
+/// itself, which no string key is: an object construction takes
+/// [`yq_construction_key`] (#8125), and `from_entries` keeps raising.
 ///
 /// jq 1.7.1 raises unconditionally for every row above, so jq mode is
 /// untouched. One definition consulted by [`build_object_entries`] (this
@@ -714,6 +708,42 @@ pub(crate) fn yq_object_key_stringify<S: EvalSemantics>(key: &OwnedValue) -> Opt
             Some(owned_to_string::<S>(key))
         }
         OwnedValue::String(_) | OwnedValue::Array(_) | OwnedValue::Object(_) => None,
+    }
+}
+
+/// Whether a container used as a computed object key is the key `""` (#8125), set by
+/// [`set_yq_container_keys`]. A process-wide cell, not a `thread_local!`: the evaluator may run on
+/// a worker thread with a larger native stack (ADR-0025).
+static YQ_CONTAINER_KEYS: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Make an array or mapping used as a computed object key the key `""` in every later yq-mode
+/// object construction (#8125), as yq prints it in JSON.
+///
+/// yq's key is still the container, which `""` only prints like: it prints `? [1, 2]` in YAML, and
+/// `keys` hands the container back. The CLI therefore turns this on only for a run that prints
+/// JSON from YAML or JSON input, through a filter that only reads and builds and hands such
+/// objects straight to the output
+/// ([`yq_only_reads_and_builds`](super::walk::yq_only_reads_and_builds),
+/// [`yq_computed_keys_reach_output`](super::walk::yq_computed_keys_reach_output),
+/// [`yq_container_keys_print_empty`](super::walk::yq_container_keys_print_empty)). Off, the key
+/// raises `Cannot use <type> as object key`.
+pub fn set_yq_container_keys(enabled: bool) {
+    YQ_CONTAINER_KEYS.store(enabled, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// The string a computed key of an object construction that is no string stands for in yq mode:
+/// [`yq_object_key_stringify`]'s for a scalar, and `""` for a container under
+/// [`set_yq_container_keys`]. `None` raises. `from_entries` keeps the scalar rule alone.
+pub(crate) fn yq_construction_key<S: EvalSemantics>(key: &OwnedValue) -> Option<String> {
+    match key {
+        OwnedValue::Array(_) | OwnedValue::Object(_)
+            if S::TAG == EvalTag::Yq
+                && YQ_CONTAINER_KEYS.load(core::sync::atomic::Ordering::Relaxed) =>
+        {
+            Some(String::new())
+        }
+        _ => yq_object_key_stringify::<S>(key),
     }
 }
 
@@ -6787,13 +6817,13 @@ fn build_object_entries<S: EvalSemantics>(
         for val in vals {
             // #2508 (yq mode): a non-string *scalar* key (number/boolean/
             // null) stringifies instead of raising -- see
-            // `yq_object_key_stringify`'s own doc comment for the full
-            // captured matrix and why array/object keys are deliberately
-            // excluded. `None` here covers jq mode and those excluded key
-            // kinds alike, both of which keep the original error.
+            // `yq_object_key_stringify`'s own doc comment for the captured
+            // matrix, and `yq_construction_key` for array/object keys
+            // (#8125). `None` here covers jq mode and a container key it
+            // does not stringify, both of which keep the original error.
             let key_str = match &key {
                 OwnedValue::String(s) => String::clone(s),
-                _ => match yq_object_key_stringify::<S>(&key) {
+                _ => match yq_construction_key::<S>(&key) {
                     Some(s) => s,
                     None => {
                         // A single non-string key is jq's `Cannot use <t>
@@ -12234,7 +12264,7 @@ fn each_object_entries<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 // and raised by `each_object_value` once the entry's value yields one.
                 let key_str = match &key_owned {
                     OwnedValue::String(s) => Ok(String::clone(s)),
-                    _ => yq_object_key_stringify::<S>(&key_owned).ok_or(key_owned),
+                    _ => yq_construction_key::<S>(&key_owned).ok_or(key_owned),
                 };
                 match each_object_value::<W, S>(
                     key_str,

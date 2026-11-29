@@ -2541,6 +2541,9 @@ struct Parser<'a> {
     /// How many yq `~` tokens the primary parser has taken (#8107): a bracket key that is the null
     /// literal and took any is spelled `~`, not `null`.
     tilde_tokens: usize,
+    /// Whether a computed object key spelled `~` names the key `~` (#8125), which only
+    /// [`parse_program_spelling_yq_tilde_keys`] asks for.
+    spell_tilde_keys: bool,
     /// How many `path(f)` arguments enclose the position being parsed. A `$name` stage there is
     /// resolved as a path, where #6821's once-over-the-list rewrite has no oracle (yq's `path` is
     /// nullary), so it is left as it was written.
@@ -4064,6 +4067,7 @@ impl<'a> Parser<'a> {
             last_primary_is_term: true,
             expd_operand: false,
             tilde_tokens: 0,
+            spell_tilde_keys: false,
             in_path_arg: 0,
             last_primary_ended_generic_optional: false,
             yq_minus_owner: None,
@@ -6016,6 +6020,8 @@ impl<'a> Parser<'a> {
         self.skip_ws();
 
         let mut entries = Vec::new();
+        // #8125: for each yq entry that took a `~`, its index and how many it took.
+        let mut tilde_entries: Vec<(usize, usize)> = Vec::new();
         // #5323: the interpolated shorthand keys that may yield several values, as `(index of
         // the entry, the variable its key output is bound to, the key string)`.
         let mut multi_valued_keys: Vec<(usize, String, Expr)> = Vec::new();
@@ -6081,9 +6087,17 @@ impl<'a> Parser<'a> {
                 None
             };
             if let Some(group) = pair_group {
-                entries.extend(group);
+                for (entry, tildes) in group {
+                    if tildes > 0 {
+                        tilde_entries.push((entries.len(), tildes));
+                    }
+                    entries.push(entry);
+                }
             } else if yq_entry {
-                let entry = self.parse_yq_object_entry_after(after_comma)?;
+                let (entry, tildes) = self.parse_yq_object_entry_after(after_comma)?;
+                if tildes > 0 {
+                    tilde_entries.push((entries.len(), tildes));
+                }
                 entries.push(entry);
             } else {
                 // #7716: a syntax error in the entry is one jq's parser may recover from at
@@ -6277,6 +6291,9 @@ impl<'a> Parser<'a> {
             }
         }
 
+        if self.spell_tilde_keys {
+            Self::spell_tilde_entries(&mut entries, &tilde_entries);
+        }
         if multi_valued_keys.is_empty() {
             return Ok(Expr::Object(entries));
         }
@@ -6496,7 +6513,7 @@ impl<'a> Parser<'a> {
     /// parenthesised expression it always was, which is also where its error is reported.
     /// A pair outside an object (`("a": 2)` alone) stays a parse error: yq answers a
     /// one-element sequence nested in a sequence there, a shape with no `Expr`.
-    fn try_parse_yq_pair_group(&mut self, top: bool) -> Option<Vec<ObjectEntry>> {
+    fn try_parse_yq_pair_group(&mut self, top: bool) -> Option<Vec<(ObjectEntry, usize)>> {
         if !self.paren_group_may_hold_pair() || self.pair_group_budget == 0 {
             return None;
         }
@@ -6577,7 +6594,7 @@ impl<'a> Parser<'a> {
     }
 
     /// The body of [`Self::try_parse_yq_pair_group`]; a `None` makes the caller rewind.
-    fn parse_yq_pair_group_body(&mut self) -> Option<Vec<ObjectEntry>> {
+    fn parse_yq_pair_group_body(&mut self) -> Option<Vec<(ObjectEntry, usize)>> {
         self.next(); // (
         self.skip_ws();
         let mut group = Vec::new();
@@ -6594,7 +6611,7 @@ impl<'a> Parser<'a> {
                 group.extend(nested);
             } else {
                 let entry = self.parse_yq_object_entry().ok()?;
-                if matches!(entry.key, ObjectKey::Bare) {
+                if matches!(entry.0.key, ObjectKey::Bare) {
                     return None;
                 }
                 group.push(entry);
@@ -6622,7 +6639,7 @@ impl<'a> Parser<'a> {
     fn parse_yq_object_entry_after(
         &mut self,
         after_comma: bool,
-    ) -> Result<ObjectEntry, ParseError> {
+    ) -> Result<(ObjectEntry, usize), ParseError> {
         let claimed = after_comma && self.claim_yq_minus_owner(YqMinusOwner::Named(","));
         let entry = self.parse_yq_object_entry();
         self.release_yq_minus_owner(claimed);
@@ -6636,14 +6653,19 @@ impl<'a> Parser<'a> {
     /// binary operator that pairs it with the value. A string literal with no
     /// interpolation is folded back to [`ObjectKey::Literal`] so the common
     /// `{"a": 1}` keeps the shape the evaluators' fast path expects.
-    fn parse_yq_object_entry(&mut self) -> Result<ObjectEntry, ParseError> {
+    ///
+    /// Also answers how many `~` tokens the key took (#8125).
+    fn parse_yq_object_entry(&mut self) -> Result<(ObjectEntry, usize), ParseError> {
+        let tildes_before = self.tilde_tokens;
         let first = self.parse_pipe_no_comma_with_booleans()?;
+        let tildes = self.tilde_tokens - tildes_before;
         self.skip_ws();
         if self.peek() != Some(':') {
-            return Ok(ObjectEntry {
+            let entry = ObjectEntry {
                 key: ObjectKey::Bare,
                 value: first,
-            });
+            };
+            return Ok((entry, 0));
         }
         self.next();
         self.skip_yq_space();
@@ -6656,7 +6678,61 @@ impl<'a> Parser<'a> {
             Expr::Literal(Literal::String(s)) => ObjectKey::Literal(s.into_string()),
             other => ObjectKey::Expr(Box::new(other)),
         };
-        Ok(ObjectEntry { key, value })
+        Ok((ObjectEntry { key, value }, tildes))
+    }
+
+    /// Spell the `~` keys of one object's `entries` (#8125), given for each entry that took a `~`
+    /// its index and how many it took. All of them or none, and only in an object every computed
+    /// key of which is nothing but literals: beside a key whose null still spells `null` (one read
+    /// at run time, or a `null` in a key with a `~`, `(~, null)`), a key `~` can make two members
+    /// where one was before and yq has one.
+    fn spell_tilde_entries(entries: &mut [ObjectEntry], tilde_entries: &[(usize, usize)]) {
+        let literal_keys = entries.iter().all(|entry| match &entry.key {
+            ObjectKey::Literal(_) => true,
+            ObjectKey::Expr(key) => Self::null_literal_count(key).is_some(),
+            ObjectKey::Bare => false,
+        });
+        // Whether every `null` of each key that took a `~` was written so.
+        let all_tildes = tilde_entries
+            .iter()
+            .all(|&(index, tildes)| match &entries[index].key {
+                ObjectKey::Expr(key) => Self::null_literal_count(key) == Some(tildes),
+                ObjectKey::Literal(_) | ObjectKey::Bare => false,
+            });
+        if !literal_keys || !all_tildes {
+            return;
+        }
+        for &(index, _) in tilde_entries {
+            if let ObjectKey::Expr(key) = &mut entries[index].key {
+                Self::spell_null_literals_as_tilde(key);
+            }
+        }
+    }
+
+    /// How many `null` literals `key` holds, when it is nothing but literals, in parentheses and
+    /// unions (#8125); `None` for any other expression.
+    fn null_literal_count(key: &Expr) -> Option<usize> {
+        match key {
+            Expr::Literal(Literal::Null) => Some(1),
+            Expr::Literal(_) => Some(0),
+            Expr::Paren(inner) => Self::null_literal_count(inner),
+            Expr::Comma(branches) => branches.iter().map(Self::null_literal_count).sum(),
+            _ => None,
+        }
+    }
+
+    /// Replace every `null` literal of a key [`Self::null_literal_count`] accepts with the string
+    /// `~` (#8125). Only for a key whose every `null` was written `~`. The key stays
+    /// [`ObjectKey::Expr`], so it is not taken for a key the filter spells as a string (#8137).
+    fn spell_null_literals_as_tilde(key: &mut Expr) {
+        match key {
+            Expr::Literal(lit @ Literal::Null) => *lit = Literal::String("~".into()),
+            Expr::Paren(inner) => Self::spell_null_literals_as_tilde(inner),
+            Expr::Comma(branches) => branches
+                .iter_mut()
+                .for_each(Self::spell_null_literals_as_tilde),
+            _ => {}
+        }
     }
 
     /// Whether the string literal at the cursor holds an interpolation (`\(`), without consuming it.
@@ -15099,7 +15175,32 @@ pub fn parse_program_with_extra_shadowable_defs_all(
     jq_extensions: bool,
     extra: &BTreeSet<String>,
 ) -> Result<Program, Vec<ParseError>> {
-    let mut parser = Parser::with_mode_extensions_and_extra_defs(input, mode, jq_extensions, extra);
+    let parser = Parser::with_mode_extensions_and_extra_defs(input, mode, jq_extensions, extra);
+    finish_program(parser)
+}
+
+/// [`parse_program_with_mode_and_extensions`] in yq mode, reading an object key written `~` as the
+/// key `~` rather than the `null` the literal is (#8125): `{(~): 1}` is `{"~": 1}`, as in yq.
+///
+/// For a filter that [only reads and builds](crate::jq::walk::yq_only_reads_and_builds) and whose
+/// computed keys [go straight to the output](crate::jq::walk::yq_computed_keys_reach_output), and
+/// no other: yq's key is still a null, which anything else can tell from the string `~` held here.
+pub fn parse_program_spelling_yq_tilde_keys(
+    input: &str,
+    jq_extensions: bool,
+) -> Result<Program, ParseError> {
+    let mut parser = Parser::with_mode_extensions_and_extra_defs(
+        input,
+        ParserMode::Yq,
+        jq_extensions,
+        &BTreeSet::new(),
+    );
+    parser.spell_tilde_keys = true;
+    finish_program(parser).map_err(first_error)
+}
+
+/// Parse the whole of `parser`'s input as one program.
+fn finish_program(mut parser: Parser<'_>) -> Result<Program, Vec<ParseError>> {
     let result = parser.parse_program().and_then(|program| {
         // Ensure we consumed all input
         parser.skip_ws();

@@ -1604,6 +1604,96 @@ pub(crate) fn count_subexpr(expr: &Expr, pred: &mut dyn FnMut(&Expr) -> bool, ca
     go(expr, pred, cap, &mut Memo::new())
 }
 
+/// Whether every object `expr` builds with a computed key goes to the output as built (#8125).
+///
+/// Such an object is the filter's own answer, possibly through parentheses, unions, a collection,
+/// an object value, a binding's body or a later pipe stage.
+///
+/// yq's `~` and container keys are nodes of their own, which a string key only prints like: a later
+/// stage (`| keys`, `| .null`) can tell the two apart, the printer cannot. Anything not named above
+/// answers `false` when it holds such an object.
+pub fn yq_computed_keys_reach_output(expr: &Expr) -> bool {
+    match expr {
+        // A bare entry (#2783) collects its entries' objects into one, which merges them.
+        Expr::Object(entries) if !entries.iter().any(|e| matches!(e.key, ObjectKey::Bare)) => {
+            entries.iter().all(|entry| {
+                let key_builds_none = match &entry.key {
+                    ObjectKey::Expr(key) => !builds_computed_key(key),
+                    ObjectKey::Literal(_) | ObjectKey::Bare => true,
+                };
+                key_builds_none && yq_computed_keys_reach_output(&entry.value)
+            })
+        }
+        Expr::Paren(inner) | Expr::Array(inner) => yq_computed_keys_reach_output(inner),
+        Expr::Comma(branches) => branches.iter().all(yq_computed_keys_reach_output),
+        Expr::Pipe(stages) => match stages.split_last() {
+            Some((last, before)) => {
+                !before.iter().any(builds_computed_key) && yq_computed_keys_reach_output(last)
+            }
+            None => true, // patchcov: coverage tolerate-line reason="unreachable: the parser builds no empty pipe"
+        },
+        Expr::As { expr, body, .. } => {
+            !builds_computed_key(expr) && yq_computed_keys_reach_output(body)
+        }
+        other => !builds_computed_key(other),
+    }
+}
+
+/// Whether `expr` holds an object construction with a computed key anywhere.
+fn builds_computed_key(expr: &Expr) -> bool {
+    any_subexpr(expr, &mut |node| {
+        matches!(node, Expr::Object(entries)
+            if entries.iter().any(|e| matches!(e.key, ObjectKey::Expr(_))))
+    })
+}
+
+/// Whether `expr` only reads its input and builds from it (#8125): `.`, field, index and `.[]`
+/// steps, literals, variables, bindings, pipes, unions, parentheses, arrays and objects.
+///
+/// An allow-list, so it answers `false` for every write, builtin and operator. Any of them can
+/// leave succinctly printing something yq does not around a `~` or container key: a write grows a
+/// collection from a null, which keeps the null's text (`.z.a = 1 | {(.z): 1}` is `{"null": 1}`),
+/// and adds members of its own; a builtin runs where yq refuses (`with_entries` over an alias), or
+/// builds a collection where yq keeps the scalar (`.z | map(.)` over `z: null`).
+pub fn yq_only_reads_and_builds(expr: &Expr) -> bool {
+    !any_subexpr(expr, &mut |node| {
+        !matches!(
+            node,
+            Expr::Identity
+                | Expr::Field(_)
+                | Expr::Index { .. }
+                | Expr::Iterate
+                | Expr::Literal(_)
+                | Expr::Var(_)
+                | Expr::As { .. }
+                | Expr::Pipe(_)
+                | Expr::Comma(_)
+                | Expr::Paren(_)
+                | Expr::Array(_)
+                | Expr::Object(_)
+        )
+    })
+}
+
+/// Whether yq prints the containers a filter that [only reads and builds](yq_only_reads_and_builds)
+/// uses as object keys as `""` in JSON (#8125), with the same members around them. `false` for a
+/// filter holding one of these:
+///
+/// - A `{}` literal: a mapping that grew from one keeps `{}` as its text there
+///   (`{} as $m | {($m): 1}` is `{"{}": 1}`).
+/// - An object with a computed key and a second entry: yq tells keys apart by their node, so two
+///   `""` keys can be two members there (aliases), and one can replace a member spelled otherwise.
+/// - A bare entry (`{.a}`), which merges objects.
+pub fn yq_container_keys_print_empty(expr: &Expr) -> bool {
+    !any_subexpr(expr, &mut |node| {
+        matches!(node, Expr::Object(entries)
+            if entries.is_empty()
+                || entries.iter().any(|e| matches!(e.key, ObjectKey::Bare))
+                || (entries.len() > 1
+                    && entries.iter().any(|e| matches!(e.key, ObjectKey::Expr(_)))))
+    })
+}
+
 /// Whether `expr` mentions a given builtin anywhere in the tree.
 ///
 /// The common case of [`any_subexpr`]: `contains_builtin(e, |b| matches!(b,
