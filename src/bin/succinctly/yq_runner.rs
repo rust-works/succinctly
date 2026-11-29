@@ -3707,6 +3707,12 @@ struct WriteTarget {
     /// The write appends one string literal to the sequence at the path (`+= "z"`, `|= . + "z"`,
     /// `= PATH + "z"`, #7070): yq copies the quote style of the sequence's first element onto it.
     appends: bool,
+    /// #8137: the keys the written value spells as string literals (`= {"1": 5}`), when one of
+    /// them reads as another type once plain; see [`mark_string_keys`].
+    literal_keys: Option<Box<LiteralKeys>>,
+    /// #8137: the positions in `path` of a [`PathStep::Key`] resolved from an integer the filter
+    /// spells (`.m[0x1]`, [`resolve_spelled_steps`]), which yq makes an integer key, not a string.
+    spelled_keys: Vec<usize>,
 }
 
 /// Collect the [`PathStep`]s of a *static* navigation chain, returning
@@ -3871,6 +3877,268 @@ fn is_closed_literal(expr: &Expr) -> bool {
     }
 }
 
+/// Whether a key spelled `key` would read back as another type than a string if it were written
+/// plain: what go-yaml's encoder quotes a string for (#8137).
+fn key_reads_as_non_string(key: &str) -> bool {
+    go_yaml_resolved_tag(key) != "!!str"
+}
+
+/// The keys a construction in the filter spells as string literals (#8137), with the shape of the
+/// value under each: `{"1": {"2": 5}}` gives `1` and, under it, `2`. A key spelled any other way
+/// (`{1: 5}`, which yq types as an integer, or a computed `{(.k): 5}`) is not listed, and nothing
+/// is known about the keys of a value that is not a construction.
+#[derive(Clone, Debug)]
+enum KeyShape {
+    /// A mapping construction: each key it spells as a string literal, with its value's shape.
+    Object(Vec<(String, Self)>),
+    /// A sequence construction, one shape per element.
+    Array(Vec<Self>),
+    /// Anything else.
+    Opaque,
+}
+
+impl KeyShape {
+    fn of(expr: &Expr) -> Self {
+        match expr {
+            Expr::Paren(inner) => Self::of(inner),
+            Expr::Object(entries) => Self::Object(
+                entries
+                    .iter()
+                    .filter_map(|entry| match &entry.key {
+                        ObjectKey::Literal(key) => Some((key.clone(), Self::of(&entry.value))),
+                        ObjectKey::Expr(_) | ObjectKey::Bare => None,
+                    })
+                    .collect(),
+            ),
+            Expr::Array(inner) => Self::Array(
+                array_literal_items(inner)
+                    .into_iter()
+                    .map(Self::of)
+                    .collect(),
+            ),
+            _ => Self::Opaque,
+        }
+    }
+
+    /// Whether some key of the shape reads as another type once plain, so has to be marked.
+    fn needs_marks(&self) -> bool {
+        match self {
+            Self::Object(entries) => entries
+                .iter()
+                .any(|(key, value)| key_reads_as_non_string(key) || value.needs_marks()),
+            Self::Array(items) => items.iter().any(Self::needs_marks),
+            Self::Opaque => false,
+        }
+    }
+
+    /// Mark in `tree` every key of `value` the shape spells as a string literal and `pristine`
+    /// (the node the construction was merged into, `None` for one it replaced) did not hold.
+    fn mark(&self, value: &OwnedValue, tree: &mut CommentTree, pristine: Option<&OwnedValue>) {
+        match (self, value) {
+            (Self::Object(entries), OwnedValue::Object(members)) => {
+                let held = match pristine {
+                    Some(OwnedValue::Object(held)) => Some(held),
+                    _ => None,
+                };
+                for (key, shape) in entries {
+                    let Some(member) = members.get(key) else {
+                        continue;
+                    };
+                    if held.is_some_and(|held| held.contains_key(key)) {
+                        continue;
+                    }
+                    if key_reads_as_non_string(key) {
+                        tree.mark_key_as_string(key);
+                    }
+                    if shape.needs_marks() {
+                        if let Some(child) = tree.field_mut_or_insert(key) {
+                            shape.mark(member, child, None);
+                        }
+                    }
+                }
+            }
+            // An element that is a generator or `empty` puts the others out of step: only a
+            // sequence with one value per element is matched up.
+            (Self::Array(shapes), OwnedValue::Array(items))
+                if pristine.is_none() && shapes.len() == items.len() =>
+            {
+                for (i, (shape, item)) in shapes.iter().zip(items).enumerate() {
+                    if shape.needs_marks() {
+                        if let Some(child) = tree.item_mut_or_fill(i, items.len()) {
+                            shape.mark(item, child, None);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The keys a write's value spells as string literals ([`KeyShape`], #8137), and whether the value
+/// replaces the node at the path (`=`, `|=`, `setpath`) or is merged into it (`+=`, `*=`), where a
+/// key the node already held keeps its own.
+#[derive(Clone, Debug)]
+struct LiteralKeys {
+    shape: KeyShape,
+    replaces: bool,
+}
+
+impl LiteralKeys {
+    /// `None` when no key of `value` needs marking, which is every write but a rare one.
+    fn of(value: &Expr, replaces: bool) -> Option<Box<Self>> {
+        let shape = KeyShape::of(value);
+        shape
+            .needs_marks()
+            .then(|| Box::new(Self { shape, replaces }))
+    }
+}
+
+/// Give each of `targets` the string-literal keys of `value` ([`LiteralKeys::of`]). Always `true`,
+/// to chain after the push it follows.
+fn attach_literal_keys(targets: &mut [WriteTarget], value: &Expr, replaces: bool) -> bool {
+    if let Some(keys) = LiteralKeys::of(value, replaces) {
+        for target in targets {
+            target.literal_keys = Some(keys.clone());
+        }
+    }
+    true
+}
+
+/// Whether a path step naming `key` names it as a string [`mark_string_keys`] has to mark. Not `~`:
+/// the parser folds yq's `.m[~]`, the key `~` that yq types as a null (#8107), into the same step as
+/// `.m["~"]`, so the step cannot say which it was, and `~` stays as it was written before.
+fn path_key_needs_mark(key: &str) -> bool {
+    key != "~" && key_reads_as_non_string(key)
+}
+
+impl WriteTarget {
+    /// Whether this write can create a key [`mark_string_keys`] has to mark.
+    fn may_create_string_key(&self) -> bool {
+        self.kind == WriteKind::Set
+            && (self.literal_keys.is_some()
+                || self.path.iter().enumerate().any(|(i, step)| {
+                    matches!(step, PathStep::Key(key) if path_key_needs_mark(key))
+                        && !self.spelled_keys.contains(&i)
+                }))
+    }
+}
+
+/// #8137: mark in `tree` each key the write created from a string the filter spells: a key its
+/// path names (`.m["1"] = 5`, `.m."1" |= 5`, `setpath(["m", "1"]; 5)`, and every key a path
+/// creates on its way down), and one a construction it writes spells (`.n = {"1": 5}`,
+/// `.m += {"true": 1}`). yq writes such a key as a string, quoted when its plain spelling would
+/// read as another type (`"1": 5`); the DOM holds a key as its text only, which on its own reads as
+/// a plain key of the document (`1: a`, an integer), so the mark ([`CommentTree::mark_key_as_string`])
+/// is what tells the writer it is a string. A key the node already held is the node's own and is
+/// not marked (`.m["1"] = 5` over `1: a` keeps the integer key), and nor is one an integer spells
+/// (`.m[1] = 5`, `.m[0x1] = 5`), which yq makes an integer key.
+fn mark_string_keys(
+    pristine: &OwnedValue,
+    result: &OwnedValue,
+    tree: &mut CommentTree,
+    targets: &[WriteTarget],
+) {
+    if !targets.iter().any(WriteTarget::may_create_string_key) {
+        return;
+    }
+    let relative: Vec<(&[PathStep], &WriteTarget)> =
+        targets.iter().map(|t| (t.path.as_slice(), t)).collect();
+    mark_written_keys(Some(pristine), result, tree, &relative);
+}
+
+/// [`mark_string_keys`] at one node: `pristine` is the node before the write (`None` for one the
+/// write created or replaced), `targets` the writes still to descend, each with the steps left.
+fn mark_written_keys(
+    pristine: Option<&OwnedValue>,
+    result: &OwnedValue,
+    tree: &mut CommentTree,
+    targets: &[(&[PathStep], &WriteTarget)],
+) {
+    let here = || {
+        targets
+            .iter()
+            .filter(|(steps, t)| steps.is_empty() && t.kind == WriteKind::Set)
+    };
+    // A node another node of the document was copied onto (`= .j`) holds that node's keys, which
+    // nothing here describes.
+    if here().any(|(_, t)| t.copies && t.literal_keys.is_none()) {
+        return;
+    }
+    let replaced =
+        here().any(|(_, t)| t.fresh || t.literal_keys.as_ref().is_some_and(|keys| keys.replaces));
+    let pristine = pristine.filter(|_| !replaced);
+    for (_, target) in here() {
+        if let Some(keys) = &target.literal_keys {
+            keys.shape
+                .mark(result, tree, pristine.filter(|_| !keys.replaces));
+        }
+    }
+    let below = |matches: &dyn Fn(&PathStep) -> bool| -> Vec<(&[PathStep], &WriteTarget)> {
+        targets
+            .iter()
+            .filter_map(|(steps, t)| match steps.split_first() {
+                Some((step, rest)) if matches(step) => Some((rest, *t)),
+                _ => None,
+            })
+            .collect()
+    };
+    match result {
+        OwnedValue::Object(members) => {
+            let held = match pristine {
+                Some(OwnedValue::Object(held)) => Some(held),
+                _ => None,
+            };
+            for (key, member) in members {
+                let child = below(&|step| match step {
+                    PathStep::Key(k) => k == key,
+                    PathStep::Each => true,
+                    _ => false,
+                });
+                if !child.iter().any(|(_, t)| t.may_create_string_key()) {
+                    continue;
+                }
+                // A key the document held is its own, even one a `del` earlier in the pipe
+                // removed: yq writes `del(.m["1"]) | .m["1"] = 5` over `1: a` as `1: 5`.
+                let new = !held.is_some_and(|held| held.contains_key(key));
+                let named = targets.iter().any(|(steps, t)| {
+                    t.kind == WriteKind::Set
+                        && matches!(steps.first(), Some(PathStep::Key(k)) if k == key)
+                        && !t.spelled_keys.contains(&(t.path.len() - steps.len()))
+                });
+                if new && named && path_key_needs_mark(key) {
+                    tree.mark_key_as_string(key);
+                }
+                let pristine_member = held.filter(|_| !new).and_then(|held| held.get(key));
+                if let Some(child_tree) = tree.field_mut_or_insert(key) {
+                    mark_written_keys(pristine_member, member, child_tree, &child);
+                }
+            }
+        }
+        OwnedValue::Array(items) => {
+            let held = match pristine {
+                Some(OwnedValue::Array(held)) => Some(held),
+                _ => None,
+            };
+            for (i, item) in items.iter().enumerate() {
+                let child = below(&|step| match step {
+                    PathStep::Index(n) => resolve_index(*n, items.len()) == Some(i),
+                    PathStep::Each => true,
+                    _ => false,
+                });
+                if !child.iter().any(|(_, t)| t.may_create_string_key()) {
+                    continue;
+                }
+                let pristine_item = held.and_then(|held| held.get(i));
+                if let Some(child_tree) = tree.item_mut_or_fill(i, items.len()) {
+                    mark_written_keys(pristine_item, item, child_tree, &child);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Resolve which paths `expr` writes to, or `None` when any write stage's
 /// left-hand side is not a static navigation chain (#870).
 ///
@@ -3948,6 +4216,8 @@ fn collect_write_targets(expr: &Expr, doc: Option<&OwnedValue>) -> Option<Vec<Wr
                     copies,
                     stage,
                     appends,
+                    literal_keys: None,
+                    spelled_keys: Vec::new(),
                 });
                 true
             }
@@ -3972,7 +4242,9 @@ fn collect_write_targets(expr: &Expr, doc: Option<&OwnedValue>) -> Option<Vec<Wr
                     Expr::Arithmetic { op: ArithOp::Add, left, right, .. }
                         if strip_parens(left) == strip_parens(path) && is_string_literal(right)
                 );
+                let before = out.len();
                 push_appending(path, WriteKind::Set, (closed, !closed), appends, out)
+                    && attach_literal_keys(&mut out[before..], value, true)
             }
             Expr::Update { path, filter } => {
                 // `.a |= . + "z"`.
@@ -3981,18 +4253,21 @@ fn collect_write_targets(expr: &Expr, doc: Option<&OwnedValue>) -> Option<Vec<Wr
                     Expr::Arithmetic { op: ArithOp::Add, left, right, .. }
                         if matches!(strip_parens(left), Expr::Identity) && is_string_literal(right)
                 );
+                let before = out.len();
                 push_appending(
                     path,
                     WriteKind::Set,
                     (is_closed_literal(filter), false),
                     appends,
                     out,
-                )
+                ) && attach_literal_keys(&mut out[before..], filter, true)
             }
             Expr::CompoundAssign { path, op, value } => {
                 // `.a += "z"`.
                 let appends = matches!(op, AssignOp::Add) && is_string_literal(value);
+                let before = out.len();
                 push_appending(path, WriteKind::Set, (false, false), appends, out)
+                    && attach_literal_keys(&mut out[before..], value, false)
             }
             Expr::AlternativeAssign { path, .. } => push(path, WriteKind::Set, (false, false), out),
             Expr::Builtin(Builtin::Del(inner)) => push(inner, WriteKind::Del, (false, false), out),
@@ -4024,6 +4299,8 @@ fn collect_write_targets(expr: &Expr, doc: Option<&OwnedValue>) -> Option<Vec<Wr
                     copies: !is_closed_literal(value),
                     stage: next_stage(out),
                     appends: false,
+                    literal_keys: LiteralKeys::of(value, true),
+                    spelled_keys: Vec::new(),
                 });
                 true
             }
@@ -4051,6 +4328,8 @@ fn collect_write_targets(expr: &Expr, doc: Option<&OwnedValue>) -> Option<Vec<Wr
                     copies: false,
                     stage: next_stage(out),
                     appends: false,
+                    literal_keys: None,
+                    spelled_keys: Vec::new(),
                 });
                 true
             }
@@ -4146,7 +4425,10 @@ fn resolve_spelled_steps(targets: &mut [WriteTarget], doc: Option<&OwnedValue>) 
             });
             let known = doc.filter(|_| !moved && !container.contains(&PathStep::Each));
             let step = match known.and_then(|doc| read_owned_at(doc, container)) {
-                Some(OwnedValue::Object(_)) => PathStep::Key(text),
+                Some(OwnedValue::Object(_)) => {
+                    targets[i].spelled_keys.push(p);
+                    PathStep::Key(text)
+                }
                 _ => PathStep::Index(idx),
             };
             targets[i].path[p] = step;
@@ -4831,6 +5113,8 @@ fn reconcile_presentation_by_stage(
                     copies: false,
                     stage: 0,
                     appends: false,
+                    literal_keys: None,
+                    spelled_keys: Vec::new(),
                 };
                 (vec![target], None)
             }
@@ -10628,8 +10912,14 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         .filter(|_| !has_aliases)
         .and_then(|_| chained_write_stages(expr, &write_targets));
     let staged = std::cell::Cell::new(false);
+    // #8137: a value the filter constructs outright (`{"1": 5}`) has string keys, which a key
+    // spelled like another type shows by being quoted. Only worked out when some key needs it.
+    let constructed_keys = presentation_sync_ctx
+        .is_none()
+        .then(|| KeyShape::of(expr))
+        .filter(KeyShape::needs_marks);
     let no_comments = |v: OwnedValue| {
-        let comments =
+        let mut comments =
             presentation_sync_ctx
                 .as_ref()
                 .map_or_else(CommentTree::empty, |(pristine, tree)| {
@@ -10641,6 +10931,9 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                         reconcile_presentation(pristine, tree, &v, &write_targets)
                     })
                 });
+        if let Some((pristine, _)) = &presentation_sync_ctx {
+            mark_string_keys(pristine, &v, &mut comments, &write_targets);
+        }
         let comments = if presentation_sync_ctx.is_some() {
             without_scalar_root_head_after_bom(&cursor, &v, comments)
         } else {
@@ -10936,6 +11229,13 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 // #7081: the document's own tree, for what yq prints before it, is the one just read.
                 document_tree = input.map(|(_, tree)| tree);
             }
+        }
+    }
+
+    // #8137: after the replays above, which give a construction of reads its tree.
+    if let (Some(shape), Ok(results)) = (&constructed_keys, &mut docs) {
+        for (value, tree) in results.iter_mut() {
+            shape.mark(value, tree, None);
         }
     }
 

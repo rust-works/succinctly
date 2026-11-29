@@ -1,0 +1,401 @@
+//! #8137: a key a write or a construction creates from a string the filter spells is a string, so
+//! one spelled like a number, a bool, a null or a timestamp (`"1"`, `"01"`, `"0x1"`, `"true"`,
+//! `"2021-01-01"`, `""`) is quoted, as yq quotes it, and reads back as a string key. It
+//! used to print bare (`.m["1"] = 5` over `m: {a: 1}` was `m: {a: 1, 1: 5}`), an integer key once
+//! read back. A key the mapping already held keeps its own spelling, and an integer index makes
+//! an integer key. Every row was captured from yq v4.53.3.
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+use anyhow::Result;
+use tempfile::NamedTempFile;
+
+use crate::{run_jq_stdin, run_yq_stdin};
+
+/// `(filter, input, yq's output)`: a write that creates the key.
+const CREATED_ROWS: &[(&str, &str, &str)] = &[
+    (".m[\"1\"] = 5", "m: {a: 1}\n", "m: {a: 1, \"1\": 5}\n"),
+    (".m[\"1\"] = 5", "m:\n  a: 1\n", "m:\n  a: 1\n  \"1\": 5\n"),
+    (".m[\"01\"] = 5", "m: {a: 1}\n", "m: {a: 1, \"01\": 5}\n"),
+    (
+        ".m[\"01\"] = 5",
+        "m:\n  a: 1\n",
+        "m:\n  a: 1\n  \"01\": 5\n",
+    ),
+    (".m[\"0x1\"] = 5", "m: {a: 1}\n", "m: {a: 1, \"0x1\": 5}\n"),
+    (
+        ".m[\"0x1\"] = 5",
+        "m:\n  a: 1\n",
+        "m:\n  a: 1\n  \"0x1\": 5\n",
+    ),
+    (
+        ".m[\"true\"] = 5",
+        "m: {a: 1}\n",
+        "m: {a: 1, \"true\": 5}\n",
+    ),
+    (
+        ".m[\"true\"] = 5",
+        "m:\n  a: 1\n",
+        "m:\n  a: 1\n  \"true\": 5\n",
+    ),
+    (
+        ".m[\"null\"] = 5",
+        "m: {a: 1}\n",
+        "m: {a: 1, \"null\": 5}\n",
+    ),
+    (
+        ".m[\"null\"] = 5",
+        "m:\n  a: 1\n",
+        "m:\n  a: 1\n  \"null\": 5\n",
+    ),
+    (
+        ".m[\"2021-01-01\"] = 5",
+        "m: {a: 1}\n",
+        "m: {a: 1, \"2021-01-01\": 5}\n",
+    ),
+    (
+        ".m[\"2021-01-01\"] = 5",
+        "m:\n  a: 1\n",
+        "m:\n  a: 1\n  \"2021-01-01\": 5\n",
+    ),
+    (".m[\"\"] = 5", "m: {a: 1}\n", "m: {a: 1, \"\": 5}\n"),
+    (".m[\"\"] = 5", "m:\n  a: 1\n", "m:\n  a: 1\n  \"\": 5\n"),
+    (".m[\"-1\"] = 5", "m: {a: 1}\n", "m: {a: 1, \"-1\": 5}\n"),
+    (
+        ".m[\"-1\"] = 5",
+        "m:\n  a: 1\n",
+        "m:\n  a: 1\n  \"-1\": 5\n",
+    ),
+    (".m[\"1e3\"] = 5", "m: {a: 1}\n", "m: {a: 1, \"1e3\": 5}\n"),
+    (
+        ".m[\"1e3\"] = 5",
+        "m:\n  a: 1\n",
+        "m:\n  a: 1\n  \"1e3\": 5\n",
+    ),
+    (
+        ".m[\".inf\"] = 5",
+        "m: {a: 1}\n",
+        "m: {a: 1, \".inf\": 5}\n",
+    ),
+    (
+        ".m[\".inf\"] = 5",
+        "m:\n  a: 1\n",
+        "m:\n  a: 1\n  \".inf\": 5\n",
+    ),
+    (
+        ".m[\"True\"] = 5",
+        "m: {a: 1}\n",
+        "m: {a: 1, \"True\": 5}\n",
+    ),
+    (
+        ".m[\"True\"] = 5",
+        "m:\n  a: 1\n",
+        "m:\n  a: 1\n  \"True\": 5\n",
+    ),
+    (".m[\"0o7\"] = 5", "m: {a: 1}\n", "m: {a: 1, \"0o7\": 5}\n"),
+    (
+        ".m[\"0o7\"] = 5",
+        "m:\n  a: 1\n",
+        "m:\n  a: 1\n  \"0o7\": 5\n",
+    ),
+    (
+        ".m[\"1_000\"] = 5",
+        "m: {a: 1}\n",
+        "m: {a: 1, \"1_000\": 5}\n",
+    ),
+    (
+        ".m[\"1_000\"] = 5",
+        "m:\n  a: 1\n",
+        "m:\n  a: 1\n  \"1_000\": 5\n",
+    ),
+    (".m[\"<<\"] = 5", "m: {a: 1}\n", "m: {a: 1, \"<<\": 5}\n"),
+    (
+        ".m[\"<<\"] = 5",
+        "m:\n  a: 1\n",
+        "m:\n  a: 1\n  \"<<\": 5\n",
+    ),
+    (".m[\"1\"] |= 5", "m: {a: 1}\n", "m: {a: 1, \"1\": 5}\n"),
+    (".m[\"1\"] += 5", "m: {a: 1}\n", "m: {a: 1, \"1\": 5}\n"),
+    (".m.\"1\" = 5", "m: {a: 1}\n", "m: {a: 1, \"1\": 5}\n"),
+    (
+        "setpath([\"m\", \"1\"]; 5)",
+        "m: {a: 1}\n",
+        "m: {a: 1, \"1\": 5}\n",
+    ),
+    (
+        ".m[\"1\"][\"1\"] = 5",
+        "m: {a: 1}\n",
+        "m: {a: 1, \"1\": {\"1\": 5}}\n",
+    ),
+    (".[\"1\"] = 5", "m: {a: 1}\n", "m: {a: 1}\n\"1\": 5\n"),
+    (
+        ".n = {\"1\": 5}",
+        "m: {a: 1}\n",
+        "m: {a: 1}\nn:\n  \"1\": 5\n",
+    ),
+    (
+        ".n = {\"1\": {\"1\": [{\"1\": 1}]}}",
+        "m: {a: 1}\n",
+        "m: {a: 1}\nn:\n  \"1\":\n    \"1\":\n      - \"1\": 1\n",
+    ),
+    (".m += {\"1\": 9}", "m: {a: 1}\n", "m: {a: 1, \"1\": 9}\n"),
+    (".m *= {\"1\": 9}", "m: {a: 1}\n", "m: {a: 1, \"1\": 9}\n"),
+    (".m = {\"1\": .m.a}", "m: {a: 1}\n", "m: {\"1\": 1}\n"),
+    (".m |= {\"1\": 1}", "m: {a: 1}\n", "m: {\"1\": 1}\n"),
+    (".m[] = {\"1\": 1}", "m: {a: 1}\n", "m: {a: {\"1\": 1}}\n"),
+    (
+        ".m[\"1\"] = 5 | .m.z = 1",
+        "m: {a: 1}\n",
+        "m: {a: 1, \"1\": 5, z: 1}\n",
+    ),
+    (
+        ".m[\"1\"].x[\"1\"] = 5",
+        "m:\n  a: 1\n",
+        "m:\n  a: 1\n  \"1\":\n    x:\n      \"1\": 5\n",
+    ),
+    (
+        ".m[\"true\"] |= 5",
+        "m: {a: 1}\n",
+        "m: {a: 1, \"true\": 5}\n",
+    ),
+    (
+        ".m[\"true\"] += 5",
+        "m: {a: 1}\n",
+        "m: {a: 1, \"true\": 5}\n",
+    ),
+    (".m.\"true\" = 5", "m: {a: 1}\n", "m: {a: 1, \"true\": 5}\n"),
+    (
+        "setpath([\"m\", \"true\"]; 5)",
+        "m: {a: 1}\n",
+        "m: {a: 1, \"true\": 5}\n",
+    ),
+    (
+        ".m[\"true\"][\"true\"] = 5",
+        "m: {a: 1}\n",
+        "m: {a: 1, \"true\": {\"true\": 5}}\n",
+    ),
+    (".[\"true\"] = 5", "m: {a: 1}\n", "m: {a: 1}\n\"true\": 5\n"),
+    (
+        ".n = {\"true\": 5}",
+        "m: {a: 1}\n",
+        "m: {a: 1}\nn:\n  \"true\": 5\n",
+    ),
+    (
+        ".n = {\"true\": {\"true\": [{\"true\": 1}]}}",
+        "m: {a: 1}\n",
+        "m: {a: 1}\nn:\n  \"true\":\n    \"true\":\n      - \"true\": 1\n",
+    ),
+    (
+        ".m += {\"true\": 9}",
+        "m: {a: 1}\n",
+        "m: {a: 1, \"true\": 9}\n",
+    ),
+    (
+        ".m *= {\"true\": 9}",
+        "m: {a: 1}\n",
+        "m: {a: 1, \"true\": 9}\n",
+    ),
+    (".m = {\"true\": .m.a}", "m: {a: 1}\n", "m: {\"true\": 1}\n"),
+    (".m |= {\"true\": 1}", "m: {a: 1}\n", "m: {\"true\": 1}\n"),
+    (
+        ".m[] = {\"true\": 1}",
+        "m: {a: 1}\n",
+        "m: {a: {\"true\": 1}}\n",
+    ),
+    (
+        ".m[\"true\"] = 5 | .m.z = 1",
+        "m: {a: 1}\n",
+        "m: {a: 1, \"true\": 5, z: 1}\n",
+    ),
+    (
+        ".m[\"true\"].x[\"true\"] = 5",
+        "m:\n  a: 1\n",
+        "m:\n  a: 1\n  \"true\":\n    x:\n      \"true\": 5\n",
+    ),
+    (".m[\"0x1\"] |= 5", "m: {a: 1}\n", "m: {a: 1, \"0x1\": 5}\n"),
+    (".m[\"0x1\"] += 5", "m: {a: 1}\n", "m: {a: 1, \"0x1\": 5}\n"),
+    (".m.\"0x1\" = 5", "m: {a: 1}\n", "m: {a: 1, \"0x1\": 5}\n"),
+    (
+        "setpath([\"m\", \"0x1\"]; 5)",
+        "m: {a: 1}\n",
+        "m: {a: 1, \"0x1\": 5}\n",
+    ),
+    (
+        ".m[\"0x1\"][\"0x1\"] = 5",
+        "m: {a: 1}\n",
+        "m: {a: 1, \"0x1\": {\"0x1\": 5}}\n",
+    ),
+    (".[\"0x1\"] = 5", "m: {a: 1}\n", "m: {a: 1}\n\"0x1\": 5\n"),
+    (
+        ".n = {\"0x1\": 5}",
+        "m: {a: 1}\n",
+        "m: {a: 1}\nn:\n  \"0x1\": 5\n",
+    ),
+    (
+        ".n = {\"0x1\": {\"0x1\": [{\"0x1\": 1}]}}",
+        "m: {a: 1}\n",
+        "m: {a: 1}\nn:\n  \"0x1\":\n    \"0x1\":\n      - \"0x1\": 1\n",
+    ),
+    (
+        ".m += {\"0x1\": 9}",
+        "m: {a: 1}\n",
+        "m: {a: 1, \"0x1\": 9}\n",
+    ),
+    (
+        ".m *= {\"0x1\": 9}",
+        "m: {a: 1}\n",
+        "m: {a: 1, \"0x1\": 9}\n",
+    ),
+    (".m = {\"0x1\": .m.a}", "m: {a: 1}\n", "m: {\"0x1\": 1}\n"),
+    (".m |= {\"0x1\": 1}", "m: {a: 1}\n", "m: {\"0x1\": 1}\n"),
+    (
+        ".m[] = {\"0x1\": 1}",
+        "m: {a: 1}\n",
+        "m: {a: {\"0x1\": 1}}\n",
+    ),
+    (
+        ".m[\"0x1\"] = 5 | .m.z = 1",
+        "m: {a: 1}\n",
+        "m: {a: 1, \"0x1\": 5, z: 1}\n",
+    ),
+    (
+        ".m[\"0x1\"].x[\"0x1\"] = 5",
+        "m:\n  a: 1\n",
+        "m:\n  a: 1\n  \"0x1\":\n    x:\n      \"0x1\": 5\n",
+    ),
+    (".m[~] = 5", "m: {a: 1}\n", "m: {a: 1, ~: 5}\n"),
+    (
+        ".n = {\"~\": 5}",
+        "m: {a: 1}\n",
+        "m: {a: 1}\nn:\n  \"~\": 5\n",
+    ),
+];
+
+/// `(filter, input, yq's output)` over a mapping whose keys are typed or quoted in the source: a key
+/// it already held, an integer index and a write elsewhere leave every key as it was.
+const HELD_ROWS: &[(&str, &str, &str)] = &[
+    (".m[\"1\"] = 5", "m: {1: a, true: b, \"2\": c, '0x1': d, 2021-01-01: e}\n", "m: {1: 5, true: b, \"2\": c, '0x1': d, 2021-01-01: e}\n"),
+    (".m[\"true\"] = 5", "m: {1: a, true: b, \"2\": c, '0x1': d, 2021-01-01: e}\n", "m: {1: a, true: 5, \"2\": c, '0x1': d, 2021-01-01: e}\n"),
+    (".m[\"2\"] = 5", "m: {1: a, true: b, \"2\": c, '0x1': d, 2021-01-01: e}\n", "m: {1: a, true: b, \"2\": 5, '0x1': d, 2021-01-01: e}\n"),
+    (".m[\"0x1\"] = 5", "m: {1: a, true: b, \"2\": c, '0x1': d, 2021-01-01: e}\n", "m: {1: a, true: b, \"2\": c, '0x1': 5, 2021-01-01: e}\n"),
+    (".m[1] = 5", "m: {1: a, true: b, \"2\": c, '0x1': d, 2021-01-01: e}\n", "m: {1: 5, true: b, \"2\": c, '0x1': d, 2021-01-01: e}\n"),
+    (".m[0x1] = 5", "m: {1: a, true: b, \"2\": c, '0x1': d, 2021-01-01: e}\n", "m: {1: a, true: b, \"2\": c, '0x1': 5, 2021-01-01: e}\n"),
+    (".x = 1", "m: {1: a, true: b, \"2\": c, '0x1': d, 2021-01-01: e}\n", "m: {1: a, true: b, \"2\": c, '0x1': d, 2021-01-01: e}\nx: 1\n"),
+    (".m |= with_entries(.value = 0)", "m: {1: a, true: b, \"2\": c, '0x1': d, 2021-01-01: e}\n", "m: {1: 0, true: 0, \"2\": 0, '0x1': 0, 2021-01-01: 0}\n"),
+    (".m[\"9\"] = 5", "m: {1: a, true: b, \"2\": c, '0x1': d, 2021-01-01: e}\n", "m: {1: a, true: b, \"2\": c, '0x1': d, 2021-01-01: e, \"9\": 5}\n"),
+    (".n = .m", "m: {1: a, true: b, \"2\": c, '0x1': d, 2021-01-01: e}\n", "m: {1: a, true: b, \"2\": c, '0x1': d, 2021-01-01: e}\nn: {1: a, true: b, \"2\": c, '0x1': d, 2021-01-01: e}\n"),
+];
+
+/// `(filter, yq's output)` on `a: 1`: a construction's string-literal keys, and `{1: 5}`, whose
+/// key yq types as an integer.
+const CONSTRUCTED_ROWS: &[(&str, &str)] = &[
+    ("{\"1\": 5}", "\"1\": 5\n"),
+    ("[{\"1\": 5}]", "- \"1\": 5\n"),
+    ("{\"a\": {\"true\": 2}}", "a:\n  \"true\": 2\n"),
+    ("{\"1\": .a}", "\"1\": 1\n"),
+    (
+        "{\"0x1\": .a, \"b\": [{\"~\": .a}]}",
+        "\"0x1\": 1\nb:\n  - \"~\": 1\n",
+    ),
+    ("{1: 5}", "1: 5\n"),
+    ("{\"\": 5}", "\"\": 5\n"),
+];
+
+fn assert_rows(rows: &[(&str, &str, &str)]) -> Result<()> {
+    for (filter, input, expected) in rows {
+        let (stdout, code) = run_yq_stdin(filter, input, &[])?;
+        assert_eq!(
+            (stdout.as_str(), code),
+            (*expected, 0),
+            "{filter} over {input:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_key_a_write_creates_is_a_string_8137() -> Result<()> {
+    assert_rows(CREATED_ROWS)
+}
+
+#[test]
+fn a_key_the_mapping_held_keeps_its_spelling_8137() -> Result<()> {
+    assert_rows(HELD_ROWS)
+}
+
+#[test]
+fn a_constructed_key_is_a_string_8137() -> Result<()> {
+    for (filter, expected) in CONSTRUCTED_ROWS {
+        let (stdout, code) = run_yq_stdin(filter, "a: 1\n", &[])?;
+        assert_eq!((stdout.as_str(), code), (*expected, 0), "{filter}");
+    }
+    let (stdout, code) = run_yq_stdin(r#"{"1": 5, "true": [{"null": 1}]}"#, "", &["-n"])?;
+    assert_eq!(
+        (stdout.as_str(), code),
+        ("\"1\": 5\n\"true\":\n  - \"null\": 1\n", 0),
+        "-n"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_other_routes_quote_a_created_key_8137() -> Result<()> {
+    let (stdout, code) = run_yq_stdin(r#".m["1"] = 5"#, "m: {a: 1}\n", &["ea"])?;
+    assert_eq!((stdout.as_str(), code), ("m: {a: 1, \"1\": 5}\n", 0), "ea");
+    let (stdout, code) = run_yq_stdin(r#".m["1"] = 5"#, "m: {a: 1, \"2\": 2}\n", &["-P"])?;
+    assert_eq!(
+        (stdout.as_str(), code),
+        ("m:\n  a: 1\n  \"2\": 2\n  \"1\": 5\n", 0),
+        "-P"
+    );
+    let (stdout, code) = run_yq_stdin(
+        r#".m["1"] = 5 | .n = {"true": 1}"#,
+        r#"{"m": {"a": 1}}"#,
+        &["-p", "json", "-o", "yaml"],
+    )?;
+    assert_eq!(
+        (stdout.as_str(), code),
+        ("m:\n  a: 1\n  \"1\": 5\nn:\n  \"true\": 1\n", 0),
+        "-p json"
+    );
+    let mut file = NamedTempFile::new()?;
+    write!(file, "m:\n  a: 1\n")?;
+    let output = Command::new(env!("CARGO_BIN_EXE_succinctly"))
+        .args(["yq", "-i", r#".m["1"] = 5"#])
+        .arg(file.path())
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(output.status.success(), "-i");
+    assert_eq!(
+        std::fs::read_to_string(file.path())?,
+        "m:\n  a: 1\n  \"1\": 5\n",
+        "-i"
+    );
+    Ok(())
+}
+
+/// The output reads back with the key's type: a string where the filter wrote one, the source's
+/// integer and bool keys where it did not (yq: `- '!!str'` for `"1"`, `- '!!int'` for `1`).
+#[test]
+fn the_output_reads_back_with_string_keys_8137() -> Result<()> {
+    for (filter, expected) in [
+        (r#".m["1"] = 5"#, "- '!!str'\n- '!!str'\n"),
+        (r#".m["true"] = 5"#, "- '!!str'\n- '!!str'\n"),
+        (".m[1] = 5", "- '!!str'\n- '!!int'\n"),
+    ] {
+        let (written, code) = run_yq_stdin(filter, "m: {a: 1}\n", &[])?;
+        assert_eq!(code, 0, "{filter}");
+        let (types, code) = run_yq_stdin(".m | keys | map(type)", &written, &[])?;
+        assert_eq!((types.as_str(), code), (expected, 0), "{filter}: {written}");
+    }
+    Ok(())
+}
+
+/// `succinctly jq` is unchanged: its keys are always strings, and JSON prints them quoted.
+#[test]
+fn jq_is_unchanged_8137() -> Result<()> {
+    let (stdout, code) = run_jq_stdin(r#".m["1"] = 5"#, r#"{"m": {"a": 1}}"#, &["-c"])?;
+    assert_eq!((stdout.as_str(), code), ("{\"m\":{\"a\":1,\"1\":5}}\n", 0));
+    Ok(())
+}

@@ -1150,6 +1150,12 @@ and is quoted. A JSON key or value is always a string and takes the encoder's ch
 of a YAML document keeps its old `''`. Pinned by the `json_string_style_dom_*_3588` and
 `json_string_style_flow_*_3588` goldens and the `yaml_typed_{keys,values}_dom_*_3588` ones.
 
+A key a filter creates from a string it spells ([#8137](https://github.com/rust-works/succinctly/issues/8137)) is closed for the shapes the write analysis sees.
+A key a static write path creates (`.m["1"] = 5`, `|=`, `+=`, `.m."1"`, `setpath(["m", "1"]; v)`, `-i`, `ea`, and each key a deeper path creates on its way down) is marked as a string in the tree, as `-P` marks a quoted key it strips, so it is quoted as yq quotes it (`"1": 5`, `"true": 5`, `"": 5`).
+So is a string-literal key of a construction a write stores or merges (`.n = {"1": 5}`, `.m += {"1": 9}`, `.m *= {"1": 9}`, `.m[] = {"1": 1}`) or a filter outputs (`{"1": 5}`, `{"1": .a}`, `[{"1": 5}]`, `-n`).
+A key the mapping already held keeps its own spelling (`.m["1"] = 5` over `1: a` keeps the integer key), and an integer index or a `{1: 5}` key is an integer key, as in yq.
+Still bare where yq quotes: a key `~` a path names (`.m["~"] = 5`, yq `"~": 5`), since the parser folds it into the same step as yq's null key `.m[~]` (#8107), which yq writes bare; a key a reshaping filter computes (`with_entries(.key = "1")`, `from_entries`, `.m + {"1": 9}` as a read), a write whose right side is itself a write (`.m |= setpath(["1"]; 5)`), a key written under a node a copy filled (`.n = .m | .n["7"] = 1`), which the tree has no record of, and an `ea` filter that is not answered a document at a time (`ea '.m["1"] = 5 | .m.z = 1'`, `ea '.m["1"] = {"2": 5}'`), whose owned-value route keeps no tree at all.
+
 A YAML key's quote style on the DOM route ([#3601](https://github.com/rust-works/succinctly/issues/3601))
 is closed. The DOM held a key only as its display text, so any write turned `"a": 1` into `a: 1` and
 `"1": 3` into the integer key `1: 3`. A key the source quoted now records `single` or `double` in the
