@@ -297,7 +297,12 @@ fn inplace_runs_write_what_they_wrote_before_8162() -> Result<()> {
         writes(&["ea", "-i"], "del(.)", &[A, B, C, ""])?,
         (
             Some(0),
-            vec!["<a>1</a>\n<b>2</b>\n".into(), B.into(), C.into(), "".into()]
+            vec![
+                "<a>1</a>\n<b>2</b>\n".into(),
+                B.into(),
+                C.into(),
+                String::new()
+            ]
         )
     );
     // yq writes the comment above `<a>1</a>`; the file is refused here and kept.
@@ -308,13 +313,13 @@ fn inplace_runs_write_what_they_wrote_before_8162() -> Result<()> {
     }
     assert_eq!(
         writes(&["ea", "-i"], ".a = 1", &["", A])?,
-        (Some(1), vec!["".into(), A.into()])
+        (Some(1), vec![String::new(), A.into()])
     );
     // yq writes both results into the first file; without `ea` each file is written its own, and
     // an empty one among several is passed over.
     assert_eq!(
         writes(&["-i"], ".a = 1", &["", A])?,
-        (Some(0), vec!["".into(), A.into()])
+        (Some(0), vec![String::new(), A.into()])
     );
     assert_eq!(
         writes(&["-i"], ".a = 1", &[A, COMMENT])?,
