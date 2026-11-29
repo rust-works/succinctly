@@ -7167,6 +7167,7 @@ Residual divergences remain, all in cases yq itself reaches through its node mod
   into that we could read back).
   Under `-o json`, where yq prints such a key as `""`, so does `succinctly yq` since [#8125](https://github.com/rust-works/succinctly/issues/8125) (`{"a":1} as $y | {($y): 1}` is `{"": 1}`), in the narrow case below.
   The object has to go to the output as it was built (below), and the whole filter has to read and build: `.`, field, index and `.[]` steps, literals, variables, bindings, pipes, unions, parentheses, arrays and objects, with at most one `path = {..}` or `path |= {..}` that is the whole filter.
+  That path names its targets without a `,`, and under `=` without `.[]` either, since yq's later targets, and the right side read for them, see what the earlier writes made: `(.z.a, .z) |= {(.): 1}` over `z: null` leaves `z: {"null": 1}` in yq.
   Any other filter keeps raising, as does every other output format, since each of these can print something yq does not.
   A write can grow a collection from a null, which keeps the null's text in yq (`.z.a = 1 | {(.z): 1}` is `{"null": 1}`).
   A builtin or an operator can run where yq refuses (`.y | to_entries, {(.m): 1}` over an alias `y`) or build a collection where yq keeps the scalar (`{(.z | map(.)): 1}` over `z: null` is `{"null": 1}` in yq).

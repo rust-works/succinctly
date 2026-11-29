@@ -1672,8 +1672,10 @@ fn builds_computed_key(expr: &Expr) -> bool {
 ///
 /// Only a filter that reads and builds answers `true`: `.`, field, index and `.[]` steps,
 /// literals, variables, bindings, pipes, unions, parentheses, arrays and objects, with at most one
-/// `path = {..}` or `path |= {..}` that is the whole filter. Everything else answers `false`, so the
-/// key keeps raising, since any of it can leave succinctly printing something yq does not:
+/// `path = {..}` or `path |= {..}` that is the whole filter. Such a path names its targets without
+/// a `,`, and under `=` without `.[]` either: one write can change what the next target, or the
+/// right side read again for it, sees. Everything else answers `false`, so the key keeps raising,
+/// since any of it can leave succinctly printing something yq does not:
 ///
 /// - A write can grow a collection from a null, which keeps the null's text there
 ///   (`.z.a = 1 | {(.z): 1}` is `{"null": 1}`).
@@ -1684,16 +1686,20 @@ fn builds_computed_key(expr: &Expr) -> bool {
 /// - An object with a computed key and a second entry: yq tells keys apart by their node, so two
 ///   `""` keys can be two members there (aliases), and one can replace a member spelled otherwise.
 pub fn yq_container_keys_print_empty(expr: &Expr) -> bool {
-    match super::eval::unwrap_paren(expr) {
-        Expr::Assign { path, value }
-        | Expr::Update {
-            path,
-            filter: value,
-        } if matches!(super::eval::unwrap_paren(value), Expr::Object(_)) => {
-            only_reads_and_builds(path) && only_reads_and_builds(value)
-        }
-        other => only_reads_and_builds(other),
-    }
+    let (path, value, iterates) = match super::eval::unwrap_paren(expr) {
+        Expr::Assign { path, value } => (path, value, false),
+        Expr::Update { path, filter } => (path, filter, true),
+        other => return only_reads_and_builds(other),
+    };
+    let forks = any_subexpr(path, &mut |node| match node {
+        Expr::Comma(_) => true,
+        Expr::Iterate => !iterates,
+        _ => false,
+    });
+    !forks
+        && matches!(super::eval::unwrap_paren(value), Expr::Object(_))
+        && only_reads_and_builds(path)
+        && only_reads_and_builds(value)
 }
 
 /// Whether every node of `expr` is one [`yq_container_keys_print_empty`] allows.
