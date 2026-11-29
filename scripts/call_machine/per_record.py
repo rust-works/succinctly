@@ -29,6 +29,11 @@ shuffled order. Before timing, one untimed run of each pair reads the decision l
 with `SUCCINCTLY_CALL_MACHINE` on whose runs the machine did not take stops the script, since its
 times would be the shipped route's. A binary's two outputs must be equal to each other and to the first binary's, or
 the script stops: a timing of a wrong answer means nothing.
+
+Give every `--bin` the switch explicitly (`@SUCCINCTLY_CALL_MACHINE=1` or `=0`), as #7961's rule
+asks: an arm without it is read as on, as `succinctly jq` reads it since #7977's step 6, and a
+binary built before step 6 runs with the machine off when the variable is unset, so the check
+above would stop the script on it.
 """
 import argparse
 import json

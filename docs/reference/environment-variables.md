@@ -236,9 +236,14 @@ more time than in jq. Both routes give jq's answers within their limits; the dif
 bounds"). The switch exists to measure the two routes against each other with one binary (#7961), and as a way
 back while the machine is new.
 
-`succinctly yq` never runs the machine, and a jq program with no recursive `def`, or one using a form the machine
-does not run yet (`?//`, `last`, `input`, `inputs`, `input_line_number`, the path forms such as `path`, `getpath`,
-`del` and `tostream`, assignments and updates), runs on the shipped evaluators whatever the variable says.
+`succinctly yq` never runs the machine, and a jq program with no recursive `def`, or one the machine does not run
+yet, runs on the shipped evaluators whatever the variable says. The machine declines a program using a form it does
+not run, among them `?//`, `last(f)`, `input`, `inputs` and `input_line_number`, the path forms (`path`, `paths`,
+`getpath`, `del`, `pick`, `tostream`) and assignments, the regex builtins (`test`, `match`, `capture`, `sub`,
+`gsub`, `scan`, `splits`), some other builtins, such as `sort_by`, `group_by`, `unique`, `min_by`,
+`walk`, `with_entries` and `INDEX`, and a call to a `def` inside a form the machine leaves to the shipped evaluator,
+such as an object constructor, a string interpolation or an index (`.[f]`). The list is not exhaustive:
+`src/jq/path_mode/vm/compile.rs` decides (`declined_anywhere`, `Compiler::leaf`).
 
 ```bash
 succinctly jq -n 'def f($n): if $n == 0 then 0 else 1 + f($n - 1) end; f(1000000)'   # 1000000
