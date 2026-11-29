@@ -48889,6 +48889,14 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                     } => Some((path, rhs, matches!(op, AssignOp::Add))),
                     _ => None,
                 };
+                // #8096: yq never reads the right side of an assignment whose every target is a
+                // no-op, so neither does a prefetch of it (`.r.x = (.b | error(key))` over `r: 5`
+                // is `r: 5`, where the read-only `.b` matches nothing and `error` would raise).
+                if assign.is_some_and(|(path, _, _)| {
+                    super::eval::yq_assign_leaves_input::<S>(path, &value)
+                }) {
+                    return eval_owned_identity_stages::<S, V>(rest, value, id, optional, tail);
+                }
                 let rhs_document = match assign {
                     Some((path, rhs, scalar_slice_noop)) => {
                         match yq_assign_rhs_document::<S>(path, rhs, &value, scalar_slice_noop) {

@@ -271,3 +271,51 @@ fn an_error_message_reads_its_position_inside_a_collection_8096() -> Result<()> 
     }
     Ok(())
 }
+
+/// yq never reads the right side of an assignment whose every target is a no-op, so an `error`
+/// there is never raised, whatever its message (yq v4.53.3): a field or index of a scalar, and a
+/// `.x?` over a sequence, which matches nothing. The read-only `.b` of the right side matches
+/// nothing, so evaluating it would raise `aborted` since #8096.
+#[test]
+fn an_error_in_a_no_op_assignment_is_never_raised_8096() -> Result<()> {
+    for (filter, input) in [
+        (".r.x = (.b | error(key))", "r: 5\n"),
+        (".r.x += (.b | error(key))", "r: 5\n"),
+        (".r[0] = (.b | error(key))", "r: 5\n"),
+        (".r[] = (.b | error(key))", "r: 5\n"),
+        (".r.x? = (.b | error(key))", "r: [1]\n"),
+        (".r.x? = (.b | error(.))", "r: [1]\n"),
+        (".r.x? = error(\"m\")", "r: [1]\n"),
+        (".r.x?.y = error(\"m\")", "r: [1]\n"),
+        (".r.x? += error(\"m\")", "r: [1]\n"),
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, input, &[])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (input, "", 0),
+            "{filter}"
+        );
+    }
+    // The next document still raises its own right side's error.
+    let (stdout, stderr, code) =
+        run_yq_stdin_with_stderr(".r.x? = (.b | error(.))", "r: [1]\n---\nb: 2\n", &[])?;
+    assert_eq!(
+        (stdout.as_str(), stderr.trim_end(), code),
+        ("r: [1]\n", "Error: 2", 1)
+    );
+    Ok(())
+}
+
+/// Recorded in limitations.md: under `--eval-all` an update raises at its first target here, and
+/// yq at its last one, the document order reversed (`.r |= (.b | error(.))` over `r: 5` / `b: 2`
+/// raises `null` in yq, the second document's). Before #8096 the first document raised nothing.
+#[test]
+fn an_eval_all_update_raises_at_its_first_target_8096() -> Result<()> {
+    let (stdout, stderr, code) =
+        run_yq_stdin_with_stderr(".r |= (.b | error(.))", "r: 5\n---\nb: 2\n", &["--eval-all"])?;
+    assert_eq!(
+        (stdout.as_str(), stderr.trim_end(), code),
+        ("", "Error: aborted", 1)
+    );
+    Ok(())
+}

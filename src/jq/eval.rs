@@ -40577,7 +40577,7 @@ fn yq_assign_classify(path: &Expr, root: &OwnedValue) -> PathAssignOutcome {
     ) {
         return PathAssignOutcome::NeedsRhs;
     }
-    classify_yq_assign_prefix(root, prefix, unwrap_path_component(last).0)
+    classify_yq_assign_prefix(root, prefix, last)
 }
 
 /// Whether writing through `steps` (a `yq_assign_classify` prefix -- its
@@ -40623,7 +40623,7 @@ fn classify_yq_assign_prefix(
         None => return classify_yq_assign_terminal(current, terminal),
         Some(pair) => pair,
     };
-    let (step, _optional) = unwrap_path_component(step);
+    let (step, optional) = unwrap_path_component(step);
     match step {
         Expr::Field(name) => {
             // A missing key and an explicit `Null` value autovivify
@@ -40650,6 +40650,11 @@ fn classify_yq_assign_prefix(
                 // against an `Array`), or a real scalar -- not `Null`,
                 // which is always routed through the `child` match above.
                 None if is_yq_field_index_noop_scalar(current) => PathAssignOutcome::TotalNoop,
+                // #8096: `.x?` over a sequence matches nothing, so yq never reads the right side
+                // (`.r.x? = error("m")` over `r: [1]` is `r: [1]`).
+                None if optional && matches!(current, OwnedValue::Array(_)) => {
+                    PathAssignOutcome::TotalNoop
+                }
                 None => PathAssignOutcome::NeedsRhs,
             }
         }
@@ -40660,8 +40665,8 @@ fn classify_yq_assign_prefix(
             // `.a[3][] = error("boom")` on `a: []` is `{"a":[null,null,null,[]]}` with the RHS
             // never run. A negative index past the start raises instead (#1922) and still needs
             // the RHS.
-            let steps_into_null =
-                *idx >= 0 && (!rest.is_empty() || matches!(terminal, Expr::Iterate));
+            let steps_into_null = *idx >= 0
+                && (!rest.is_empty() || matches!(unwrap_path_component(terminal).0, Expr::Iterate));
             match current {
                 OwnedValue::Array(arr) => {
                     match resolve_read_index(&OwnedValue::Int(*idx), arr.len()) {
@@ -40718,6 +40723,7 @@ fn classify_yq_assign_prefix(
 /// v4.53.3: `.a[] = error("boom")` is `{"a":[]}` on `a: []` and `a: null`, `{"a":{}}` on `a: {}`,
 /// and `boom` on a non-empty target.
 fn classify_yq_assign_terminal(current: &OwnedValue, terminal: &Expr) -> PathAssignOutcome {
+    let (terminal, optional) = unwrap_path_component(terminal);
     if matches!(terminal, Expr::Iterate) {
         return match current {
             OwnedValue::Array(arr) if arr.is_empty() => PathAssignOutcome::TotalNoop,
@@ -40727,7 +40733,10 @@ fn classify_yq_assign_terminal(current: &OwnedValue, terminal: &Expr) -> PathAss
             _ => PathAssignOutcome::TotalNoop,
         };
     }
-    if is_yq_field_index_noop_scalar(current) {
+    // #8096: as in [`classify_yq_assign_prefix`], `.x?` over a sequence matches nothing.
+    let optional_miss =
+        optional && matches!(terminal, Expr::Field(_)) && matches!(current, OwnedValue::Array(_));
+    if is_yq_field_index_noop_scalar(current) || optional_miss {
         PathAssignOutcome::TotalNoop
     } else {
         PathAssignOutcome::NeedsRhs
@@ -43641,6 +43650,25 @@ pub(crate) fn yq_assign_rhs_document<S: EvalSemantics>(
         ScalarNoop::from(scalar_slice_noop),
     )?;
     Ok(targets.rhs_document().cloned())
+}
+
+/// Whether yq leaves `input` as it is without reading the right side of an assignment to the
+/// static `path_expr`: every target is a no-op ([`yq_assign_classify`]), the rule
+/// [`yq_assign_noop_check`] applies for `eval_assign`. The owned identity pipe asks it before it
+/// evaluates a right side at its position, which yq never does there (#8096):
+/// `.r.x = (.b | error(key))` over `r: 5` is `r: 5`.
+pub(crate) fn yq_assign_leaves_input<S: EvalSemantics>(
+    path_expr: &Expr,
+    input: &OwnedValue,
+) -> bool {
+    if S::TAG != EvalTag::Yq || needs_path_prepass(path_expr) {
+        return false;
+    }
+    let mut paths = vec![path_expr.clone()];
+    alias_identity::redirect_paths(&mut paths, input, alias_identity::Redirect::THROUGH);
+    paths
+        .iter()
+        .all(|path| yq_assign_classify(path, input).is_total_noop())
 }
 
 /// Can resolving `expr` as an assignment's path produce a *second* path?
