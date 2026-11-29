@@ -1475,9 +1475,10 @@ fn eval_all_names_scope() -> Option<jq::FileNamesScope> {
 /// those (`--eval-all` settles that once everything is read, [`gather_input_sources`]).
 ///
 /// The last two elements are whether the document is that synthesized empty one (the input held
-/// none), not one the input spelled, and whether a UTF-8 byte-order mark was dropped from the
-/// front of a YAML input that still holds a document (#5357), which yq reads as an input with no
-/// header (see [`YamlIndex::build_yq_after_bom`]).
+/// none), not one the input spelled, and whether the YAML input still holds a document that yq
+/// reads with no header (see [`YamlIndex::build_yq_after_bom`]): a UTF-8 byte-order mark was
+/// dropped from its front (#5357), `--header-preprocess=false` was given (#7025), or it is the
+/// lone `---` document of a later `--eval-all` file (#8154).
 fn empty_input_reads_as(
     mut bytes: Vec<u8>,
     format: InputFormat,
@@ -2395,8 +2396,8 @@ fn apply_front_matter(
 }
 
 /// One gathered input source: its bytes, resolved format, (only under
-/// `--front-matter=process`) the untouched body carried alongside it, whether a UTF-8
-/// byte-order mark was dropped from its front, which leaves yq no header to set aside (#6762),
+/// `--front-matter=process`) the untouched body carried alongside it, whether yq reads it with
+/// no header to set aside, as after a byte-order mark (#6762, see [`empty_input_reads_as`]),
 /// and its position among the file arguments (`0` for stdin with none). A file that holds no
 /// document has no source, and yq numbers the files after it by their position on the command
 /// line (`yq file_index f1 - - f3` is `0`, `1`, `3`, #4367).
