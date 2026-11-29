@@ -222,6 +222,86 @@ fn an_in_place_write_through_the_call_8078() -> Result<()> {
     Ok(())
 }
 
+/// A call the parser keeps (a layout that is not a literal, or a body that does more than navigate)
+/// still names its body's paths in path position, so a write through it lands where yq's does. The
+/// right side of `|=` runs after the scope has closed, under the default layout, as in yq: the hour
+/// is added to the RFC 3339 timestamp although `L` is `2006`. `L` is `2006` in [`run_tool`].
+#[test]
+fn a_kept_call_in_path_position_8078() -> Result<()> {
+    let t = |new: &str| TS.replace("2026-01-02T03:04:05Z", new);
+    for (filter, want) in [
+        ("with_dtf(strenv(L); .t) = 5", t("5")),
+        (
+            "with_dtf(strenv(L); .t) |= . + \"1h\"",
+            t("2026-01-02T04:04:05Z"),
+        ),
+        (
+            "with_dtf(strenv(L); .t) += \"1h\"",
+            t("2026-01-02T04:04:05Z"),
+        ),
+        (
+            "with_dtf(strenv(L); .t) |= format_datetime(\"2006\")",
+            t("2026"),
+        ),
+        (
+            "with_dtf(strenv(L); .x[]) |= . + 1",
+            TS.replace("[1, 2, 3]", "[2, 3, 4]"),
+        ),
+        (
+            "del(with_dtf(strenv(L); .a))",
+            TS.replace("a: {b: {c: 4}} # deep\n", ""),
+        ),
+        (
+            "del(with_dtf(strenv(L); .a.b))",
+            TS.replace("{b: {c: 4}}", "{}"),
+        ),
+        (
+            "with(with_dtf(strenv(L); .a); .z = 1)",
+            TS.replace("{b: {c: 4}}", "{b: {c: 4}, z: 1}"),
+        ),
+        ("with_dtf(strenv(L); .nope) = 1", format!("{TS}nope: 1\n")),
+        // A layout read from the document, or bound to a variable.
+        ("with_dtf(.fmt; .t) = 5", t("5")),
+        (
+            ".fmt as $f | with_dtf($f; .t) |= . + \"1h\"",
+            t("2026-01-02T04:04:05Z"),
+        ),
+        // The first of several layouts.
+        ("with_dtf(.x[]; .a.b.c) = 9", TS.replace("{c: 4}", "{c: 9}")),
+        // A literal layout over a body that does more than navigate.
+        ("with_dtf(\"2006\"; .t | select(true)) = 5", t("5")),
+        (
+            "with_dtf(\"2006\"; .t | select(true)) |= . + \"1h\"",
+            t("2026-01-02T04:04:05Z"),
+        ),
+    ] {
+        let got = run_yq(&[], filter, TS)?;
+        assert_eq!(
+            (got.0.as_str(), got.1.as_str(), got.2),
+            (want.as_str(), "", 0),
+            "{filter}"
+        );
+    }
+    // A layout that answers nothing raises before any path is named.
+    for filter in [
+        "with_dtf(.nope[]; .a) = 1",
+        "with_dtf(.nope[]; .a) |= 1",
+        "del(with_dtf(.nope[]; .a))",
+    ] {
+        let got = run_yq(&[], filter, TS)?;
+        assert_eq!(
+            (got.0.as_str(), got.1.as_str(), got.2),
+            (
+                "",
+                "Error: could not get date time format: could not find layout for format_time\n",
+                1
+            ),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
+
 /// `succinctly jq` is unchanged: its parser takes no part in the rewrite.
 #[test]
 fn jq_mode_is_unchanged_8078() -> Result<()> {
@@ -246,6 +326,7 @@ fn run_tool(tool: &str, args: &[&str], filter: &str, stdin: &str) -> Result<(Str
         .args(args)
         .arg(filter)
         .env("TZ", "UTC")
+        .env("L", "2006")
         .env_remove("NOPE")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
