@@ -308,7 +308,12 @@ pub fn eval_all_matches_per_document(expr: &Expr) -> bool {
         }
     }
     match expr {
-        Expr::Builtin(Builtin::Del(path)) => navigates_only(path),
+        // #8105: not a `del()` that yq's delete walk answers over the whole list (`.`, `..`): it
+        // stops at the last document root and keeps the documents before it, which no document
+        // answers on its own.
+        Expr::Builtin(Builtin::Del(path)) => {
+            navigates_only(path) && !succinctly::jq::yq_del_walks_together(path)
+        }
         Expr::Assign { path, value } | Expr::AlternativeAssign { path, value } => {
             navigates_only(path) && matches!(**value, Expr::Literal(_))
         }
@@ -665,6 +670,9 @@ mod tests {
             "del(.a)",
             "del(.a.b)",
             "del(.[0])",
+            // #8105: a step down first, so no match is a document root.
+            "del(.a | ..)",
+            "del(.?)",
             // #4380: a test of the document's origin in front of the same stages.
             "select(fi == 1)",
             "select(fi == 0) | select(di == 0)",
@@ -698,6 +706,10 @@ mod tests {
             ".a + 1",
             "del(.a, .b)",
             "del(.a | length)",
+            // #8105: a delete that matches a document root.
+            "del(.)",
+            "del(..)",
+            "select(fi == 1) | del(.)",
             ".a style = \"flow\"",
             // #4380: a test that reads the document, or a stage that is not per document, after one.
             "select(fi == .a)",

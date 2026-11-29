@@ -1383,6 +1383,23 @@ Still different:
 - `pick`, `omit` and `explode` do not return their input in yq: their arguments are evaluated over the list and cross it (`pick(["k"])` prints `{"k":10,"k":10,"k":10,"k":10}`), a separate rule.
 - `del(.k) | .a // 7` and `del(.k) | . as $d | [$d]` follow the `//` rule of [#7173](https://github.com/rust-works/succinctly/issues/7173) and the variable rule of [#2427](https://github.com/rust-works/succinctly/issues/2427); `del(.k) | .z = [.]` writes the list into each document, where yq's array holds the live nodes (see #7137 above).
 
+### A `del()` that matches a document root under `--eval-all` removes only the last one ([#8105](https://github.com/rust-works/succinctly/issues/8105))
+
+yq's `deleteChildOperator` resolves its target over the whole document list, walks the matches back to front, deletes each from its parent, and stops at the first match with no parent, which it removes from the list.
+A document root is such a match, so `yq ea 'del(.)'` and `yq ea 'del(..)'` over `a: 1` / `b: 2` (one file or two) print `a: 1`, and `ea -i` writes that to the first file.
+A union is branch-major over the list, so the walk meets its last branch's matches first: `del(1, .)` removes the last document, and `del(., 1)` stops at the literal, which has no parent either, and keeps every document.
+`succinctly yq` answers this walk (`delete_together`) only for a target whose union branches are all literals or chains of `.` and `..` (`yq_del_walk_removes_last`).
+The walk removes every entry of the last document, as yq's `removeFromContext` does, so `(., select(di == 0)) | del(.)` over `a: 1` / `b: 2` / `c: 3` prints `b: 2` and `c: 3`.
+It does so only while every entry of that document is still the document's own node; a list where one was written or rebuilt beside another keeps the per-document answer, because yq's `sort` makes a new node and its writes do not: `yq ea '(., sort) | del(.)'` over `[2, 1]` / `[4, 3]` prints `[2, 1]`, `[4, 3]` and `[1, 2]`, and `succinctly yq` prints nothing, as on main.
+It keeps the per-document answer when the last entry is the first document of a file after the first and not that file's own non-`null` node, because succinctly reads a comment-only file as a `null` document where yq reads none after the first file: `yq ea 'del(.)'` over `a: 1` and `# c` prints nothing, and so does `succinctly yq`.
+The same per-document answer, which deletes every document, stays where yq reads a real document there: `yq ea 'del(.)'` over `a: 1` and a file holding `~`, `null`, only `---` or `# c` / `---` prints `a: 1`, and so does `yq ea '.x = 1 | del(.)'` over `a: 1` and `b: 2` (`a: 1` / `x: 1`), where `succinctly yq` prints nothing.
+A comment-only file between two others stays a `null` document: `yq ea 'del(.)'` over `a: 1`, `# c` and `b: 2` prints `a: 1`, and `succinctly yq` prints `a: 1` / `---` / `null` (and `ea -i` writes that to the first file), the read-time difference of [#8127](https://github.com/rust-works/succinctly/issues/8127).
+A kept document that is empty or holds only a comment prints as `null` (`yq ea 'del(.)'` over `# c` and `a: 1` prints `# c`, and `ea -i` writes `null` to the first file where yq keeps `# c`).
+The kept documents go through the `--eval-all` owned-value route, which writes no comment, anchor or flow style (#4380), and `ea -i` writes them to disk that way: `yq ea -i 'del(.)'` over `# lead` / `x: &a {p: 1}  # tail` / `y: *a` / `---` / `q: 1` writes `# lead`, `x: &a {p: 1} # tail` and `y: *a`, while `succinctly yq` writes `x:` / `  p: 1` / `y:` / `  p: 1`, with the anchor expanded and the comments gone.
+Still different: any other root-matching target keeps the per-document answer and deletes every document, so `yq ea 'del(select(true))'`, `del(., .a)`, `del(.c.x, .)` and `del(.. | .a, .)` keep documents that `succinctly yq` deletes.
+`yq ea -i 'del(.)'` over an empty first file and `a: 1` / `b: 2` in two more writes `a: 1` to the empty file, where `succinctly yq` stops on the empty input.
+The rows are pinned against yq v4.53.3 in `tests/yq_cli/i8105.rs`.
+
 ### `!=` reads its operands read-only under `--eval-all` ([#7179](https://github.com/rust-works/succinctly/issues/7179))
 
 yq's `notEqualsOperator` evaluates both operands through `ReadOnlyClone`, where a key that finds nothing yields no node.

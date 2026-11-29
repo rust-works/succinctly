@@ -25301,6 +25301,12 @@ enum YqListStage<'a> {
     /// context, so both sides are read over the **whole** list and every left output is paired with
     /// every right output, with a short circuit on the left (#7184).
     Boolean,
+    /// `del(T)` over inputs that all carry `EvaluateTogether`, where every branch of `T` is a literal
+    /// or a chain of `.` and `..` ([`yq_del_walks_together`](super::eval::yq_del_walks_together)): real yq's
+    /// `deleteChildOperator` (`operator_delete.go`, v4.53.3) walks the matches back to front and stops
+    /// at the first one with no parent, removing it from the context, so `yq ea 'del(.)'` removes the
+    /// last document and keeps the others (#8105).
+    Delete,
     /// A `with_dtf(LAYOUT; E)` scope ([`yq_scope_stage`], #8076), with its layout and body: real
     /// yq's `withDateTimeFormat` evaluates `E` over the **whole** context list under the layout,
     /// so `E`'s stages run through the walk as the pipe's own would, with or without
@@ -25407,6 +25413,12 @@ fn yq_list_stage(stages: &[Expr], together: bool) -> Option<(usize, YqListStage<
                 }
                 _ if matches!(unwrap_paren(stage), Expr::And(..) | Expr::Or(..)) => {
                     found = Some((i, YqListStage::Boolean));
+                    break;
+                }
+                Expr::Builtin(Builtin::Del(target))
+                    if super::eval::yq_del_walks_together(target) =>
+                {
+                    found = Some((i, YqListStage::Delete));
                     break;
                 }
                 Expr::Assign { path, value } | Expr::CompoundAssign { path, value, .. }
@@ -25605,6 +25617,12 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             Ok(items) => items,
             Err(flow) => return flow,
         },
+        YqListStage::Delete => {
+            match delete_together::<S, V>(&stages[at], &context, optional, cur) {
+                Ok(items) => items,
+                Err(flow) => return flow, // patchcov: coverage tolerate-line reason="unreachable: delete_together fails only when its per-entry del() fails, and a del() of literals and . / .. chains resolves every branch without error (#8105)"
+            }
+        }
         YqListStage::Scope(layout, body) => {
             match scope_over_list::<S, V>(layout, body, &context, optional, cur) {
                 Ok(items) => items,
@@ -26029,6 +26047,98 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
         );
     }
     Ok(written)
+}
+
+/// `del(T)` over a context list whose entries all carry `EvaluateTogether`, where every branch of
+/// `T` is a literal or a chain of `.` and `..` ([`yq_del_walk_removes_last`](super::eval::yq_del_walk_removes_last),
+/// #8105).
+///
+/// yq's `deleteChildOperator` resolves `T` over the whole list, walks the matches back to front,
+/// and stops at the first match with no parent, removing that node from the context. Such a `T`'s
+/// first match in the walk is the last document's root, which goes, or a literal, which is no
+/// document of the list: `yq ea 'del(.)'` over three documents keeps the first two, and
+/// `del(., 1)` keeps all three. Captured against yq v4.53.3.
+///
+/// The walk removes the last entry's document, and every other entry of the same document with it
+/// (yq's `removeFromContext` drops each entry that is that node): `(., select(di == 0)) | del(.)`
+/// over `a: 1` / `b: 2` / `c: 3` prints `b: 2` and `c: 3` in yq.
+///
+/// A list whose last entry has no origin keeps the per-document answer of the stage, and so does
+/// one whose last entry is the first document of a file after the first, unless that entry is
+/// still the file's own non-`null` node. succinctly reads a comment-only file as a `null`
+/// document, where yq reads no document from it after the first file, so `yq ea 'del(.)'` over
+/// `a: 1` and a file holding only `# c` deletes `a: 1`, which removing the last entry would keep;
+/// after a write (`.a = 1 | del(.)`) the entry no longer tells.
+fn delete_together<S: EvalSemantics, V: DocumentValue>(
+    stage: &Expr,
+    context: &[YqContextItem<V>],
+    optional: bool,
+    cur: &core::cell::Cell<YqContextTag>,
+) -> Result<Vec<YqContextItem<V>>, Flow> {
+    let Some(removes_last) = (match unwrap_paren(stage) {
+        Expr::Builtin(Builtin::Del(target)) => super::eval::yq_del_walk_removes_last(target),
+        _ => None,
+    }) else {
+        // `yq_list_stage` matched exactly this pattern to pick `at`.
+        // patchcov: coverage tolerate reason="unreachable: yq_list_stage routes only a del() that yq_del_walks_together places here (#8105)"
+        unreachable!("yq_list_stage selects only a placed del() as a delete stage")
+        // patchcov: coverage end
+    };
+    if !removes_last {
+        return Ok(context.to_vec());
+    }
+    let removed = context.last().and_then(|item| {
+        let origin = item.tag.origin?;
+        let opens_a_later_file = origin.file > 0 && origin.document == Some(0);
+        let read_as_yq_reads = match &item.node {
+            YqContextNode::Cursor(c) => !cursor_is_null(&c.value(), Some(c)),
+            YqContextNode::Value(_) | YqContextNode::Owned(_) => false,
+        };
+        (!opens_a_later_file || read_as_yq_reads).then_some(origin)
+    });
+    // Which entries are the removed node: every entry of the last entry's document when each is
+    // still that document's own node (a cursor), or the last entry alone when it has the document
+    // to itself. A written or rebuilt entry beside another of the same document may or may not be
+    // the same node in yq (`(., . = [7])` writes the one node; `(., sort)` makes a new one), so that
+    // list keeps the per-document answer.
+    let removed = removed.filter(|origin| {
+        let mut of_document = context
+            .iter()
+            .filter(|item| item.tag.origin == Some(*origin));
+        of_document.clone().count() == 1
+            || of_document.all(|item| matches!(item.node, YqContextNode::Cursor(_)))
+    });
+    let Some(removed) = removed else {
+        // Each entry on its own, without the flag, so the stage run on it is not this one again.
+        let mut out = Vec::new();
+        for item in context {
+            let alone = YqContextItem::new(
+                item.node.clone(),
+                YqContextTag {
+                    together: false,
+                    origin: item.tag.origin,
+                },
+            );
+            let deleted = collect_yq_context::<S, V>(
+                core::slice::from_ref(stage),
+                core::slice::from_ref(&alone),
+                optional,
+                cur,
+            )
+            .map_err(Flow::Escaped)?;
+            out.extend(
+                deleted
+                    .into_iter()
+                    .map(|result| YqContextItem::new(result.node, item.tag)), // patchcov: coverage tolerate-line reason="unreachable: a placed del() target's last branch names the entry's root, so the per-entry del() removes the entry and returns nothing to map (#8105)"
+            );
+        }
+        return Ok(out);
+    };
+    Ok(context
+        .iter()
+        .filter(|item| item.tag.origin != Some(removed))
+        .cloned()
+        .collect())
 }
 
 /// A pipe over a context list that answered nothing: the first stage that builds a node of its own

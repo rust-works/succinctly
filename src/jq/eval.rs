@@ -84639,6 +84639,51 @@ pub fn yq_target_selects_by_node_metadata(target: &Expr, with_calls: bool) -> bo
     any
 }
 
+/// Where yq's delete walk over an `--eval-all` context list of documents stops for a `del()` of
+/// `target`, when every branch of its top-level union is a literal or a chain of only `.` and `..`
+/// (#8105): `Some(true)` when the last branch is such a chain, which removes the last document,
+/// `Some(false)` when it is a literal, which removes none, and `None` for any other target.
+///
+/// yq's `deleteChildOperator` (`operator_delete.go`, v4.53.3) resolves the target over the whole
+/// list, walks the matches back to front, deletes each from its parent, and at the first match with
+/// no parent removes that node from the context and stops. A union is branch-major over the list, so
+/// the walk meets the last branch's matches first. A chain of `.` and `..` answers every document's
+/// root, which has no parent, the last document's last of all; a literal has no parent and is no
+/// document of the list. Either way the walk stops at the first match it meets and deletes nothing
+/// before it: `yq ea 'del(.)'` over `a: 1` / `b: 2` prints `a: 1`, and `del(., 1)` prints both.
+/// A branch that steps down (`.a`), `.?` (whose match yq does not remove: `yq ea 'del(.?)'` keeps
+/// every document), a slice or anything else is not placed, so the target keeps the per-document
+/// answer.
+pub(crate) fn yq_del_walk_removes_last(target: &Expr) -> Option<bool> {
+    fn root(expr: &Expr) -> bool {
+        match expr {
+            Expr::Identity | Expr::RecursiveDescent => true,
+            Expr::Paren(inner) => root(inner),
+            Expr::Pipe(stages) => stages.iter().all(root),
+            _ => false,
+        }
+    }
+    match unwrap_paren(target) {
+        Expr::Comma(branches) => {
+            let mut last = None;
+            for branch in branches {
+                last = Some(yq_del_walk_removes_last(branch)?);
+            }
+            last
+        }
+        Expr::Literal(_) => Some(false),
+        chain if root(chain) => Some(true),
+        _ => None,
+    }
+}
+
+/// Whether an `--eval-all` `del()` of `target` is answered by yq's delete walk over the whole list
+/// rather than document by document ([`yq_del_walk_removes_last`], #8105).
+#[doc(hidden)]
+pub fn yq_del_walks_together(target: &Expr) -> bool {
+    yq_del_walk_removes_last(target).is_some()
+}
+
 /// Hands `found` each `select` or `if` condition in `target` that chooses among nodes (#8054): not
 /// one inside the key expression of an index, which computes a key (yq's wildcard key `.ab*` is a
 /// `select` over the mapping's key strings).
