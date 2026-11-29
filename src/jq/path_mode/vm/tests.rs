@@ -693,15 +693,44 @@ fn an_in_place_add_answers_as_the_generic_add_8085() {
             "1 | s | . + {}",
             err(r#"string ("1") and object ({}) cannot be added"#),
         ),
+        // A left operand a variable or a closure parameter still holds is left as it was.
+        (
+            "1 | a | . as $s | [. + [1], $s, . + [2], $s]",
+            ok(&["[[1,1],[1],[1,2],[1]]"]),
+        ),
+        (
+            "def p(f): [(f | . + [1]), f]; 1 | a | p(r)",
+            ok(&["[[1,1],[1]]"]),
+        ),
+        (
+            "def q($v): [$v + [1], $v]; 1 | a | q(.)",
+            ok(&["[[1,1],[1]]"]),
+        ),
+        (
+            "1 | o | . as $s | [. + {a: 9}, $s]",
+            ok(&[r#"[{"a":9},{"a":1}]"#]),
+        ),
+        (
+            r#""ab" | s | . as $s | [. + "c", $s]"#,
+            ok(&[r#"["abc","ab"]"#]),
+        ),
     ] {
         assert_eq!(machine(&format!("{defs}{filter}")), want, "{filter}");
     }
     // The last output is the input added to in place. The one before it is `combine`'s, which
     // copies its left operand and the right one it consumes: 2 copies, where both outputs were
     // `combine`'s before, 4.
-    let (answer, copies) = copies(&format!("{defs}[1 | a | . + ([2], [3])]"));
+    let (answer, forked) = copies(&format!("{defs}[1 | a | . + ([2], [3])]"));
     assert_eq!(answer, ok(&["[[1,2],[1,3]]"]));
-    assert_eq!(copies, 2);
+    assert_eq!(forked, 2);
+    // A left operand a slot still holds goes to `combine`, which copies it and the constant right
+    // operand it consumes; the same `+` at the variable's last read, where no fork point can read
+    // the slot again, moves it out and adds to it in place.
+    let (answer, held) = copies(&format!("{defs}1 | a | . as $s | [$s + [1], $s]"));
+    assert_eq!(answer, ok(&["[[1,1],[1]]"]));
+    let (answer, last) = copies(&format!("{defs}1 | a | . as $s | $s + [1]"));
+    assert_eq!(answer, ok(&["[1,1]"]));
+    assert_eq!((held, last), (2, 0));
 }
 
 #[test]
