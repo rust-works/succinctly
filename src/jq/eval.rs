@@ -5439,6 +5439,51 @@ const REEMIT_MAX_COPIED_NODES: usize = 1_000_000;
 /// outputs to, collected (#8044). Its `\u{1}` keeps it out of any name a program can spell.
 const REEMIT_SOURCE_VAR: &str = "\u{1}reemit-source";
 
+#[cfg(feature = "std")]
+std::thread_local! {
+    /// Set while an `--eval-all` walk runs an update for one document of several
+    /// ([`YqUpdateOverDocuments`]).
+    static YQ_UPDATE_OVER_DOCUMENTS: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Marks a run of an `--eval-all` update (`|=`) for one document of several (#8096). yq raises an
+/// update's error at its last target across the documents (`.r |= (.b | error(.))` over `r: 5` /
+/// `b: 2` raises the second document's `null`), where the walk here runs each document in turn,
+/// so an `error` whose message answers nothing after an empty stage declines there, as it did
+/// before #8096, instead of raising the first document's `aborted`. Without `std` there is no
+/// `thread_local!` and the mark is never set.
+pub(crate) struct YqUpdateOverDocuments(());
+
+impl YqUpdateOverDocuments {
+    pub(crate) fn enter(on: bool) -> Option<Self> {
+        #[cfg(feature = "std")]
+        if on {
+            let was = YQ_UPDATE_OVER_DOCUMENTS.with(|flag| flag.replace(true));
+            return (!was).then_some(Self(()));
+        }
+        let _ = on;
+        None
+    }
+
+    fn active() -> bool {
+        #[cfg(feature = "std")]
+        {
+            YQ_UPDATE_OVER_DOCUMENTS.with(core::cell::Cell::get)
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            false
+        }
+    }
+}
+
+impl Drop for YqUpdateOverDocuments {
+    fn drop(&mut self) {
+        #[cfg(feature = "std")]
+        YQ_UPDATE_OVER_DOCUMENTS.with(|flag| flag.set(false));
+    }
+}
+
 /// [`yq_empty_context_reemit`] of `expr` inside the bindings `bound` names: the variables an `as`
 /// of the rewrite binds around it, because that binding's source re-emits (#8044). A reference to
 /// one is a value whatever the context holds (yq's `getVariableOperator` reads the variable, not
@@ -5668,9 +5713,14 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
         // with nodes (`errorOperator`, v4.53.3, never loops over its context): `.a.x | error(key)`
         // over `a: 1` and `select(false) | error(.q)` raise `aborted` in yq, which `error(empty)`
         // raises in yq mode. The bare `error` is a parse error in yq and stays empty.
+        // Except inside an `--eval-all` update over several documents ([`YqUpdateOverDocuments`]),
+        // where it declines as before #8096.
         Expr::Error(Some(message)) => Some(Expr::Error(Some(Box::new(
-            yq_empty_context_reemit_in(message, scope.nest())
-                .unwrap_or(Expr::Builtin(Builtin::Empty)),
+            match yq_empty_context_reemit_in(message, scope.nest()) {
+                Some(message) => message,
+                None if !YqUpdateOverDocuments::active() => Expr::Builtin(Builtin::Empty),
+                None => return None,
+            },
         )))),
         // #8102: yq builds an interpolated string once over an empty context, as it does a literal,
         // and a part that answers nothing there reads as `""`, as it does over a node:
@@ -40651,8 +40701,12 @@ fn classify_yq_assign_prefix(
                 // which is always routed through the `child` match above.
                 None if is_yq_field_index_noop_scalar(current) => PathAssignOutcome::TotalNoop,
                 // #8096: `.x?` over a sequence matches nothing, so yq never reads the right side
-                // (`.r.x? = error("m")` over `r: [1]` is `r: [1]`).
-                None if optional && matches!(current, OwnedValue::Array(_)) => {
+                // (`.r.x? = error("m")` over `r: [1]` is `r: [1]`); a name that spells an integer
+                // indexes it instead (`.r["0"]? = 9` over `r: [1]` is `r: [9]`).
+                None if optional
+                    && matches!(current, OwnedValue::Array(_))
+                    && yq_field_name_as_index::<YqSemantics>(name).is_none() =>
+                {
                     PathAssignOutcome::TotalNoop
                 }
                 None => PathAssignOutcome::NeedsRhs,
@@ -40734,8 +40788,10 @@ fn classify_yq_assign_terminal(current: &OwnedValue, terminal: &Expr) -> PathAss
         };
     }
     // #8096: as in [`classify_yq_assign_prefix`], `.x?` over a sequence matches nothing.
-    let optional_miss =
-        optional && matches!(terminal, Expr::Field(_)) && matches!(current, OwnedValue::Array(_));
+    // A name that spells an integer indexes the sequence (`.r["0"]? = 9` over `r: [1]` is `[9]`).
+    let optional_miss = optional
+        && matches!(terminal, Expr::Field(name) if yq_field_name_as_index::<YqSemantics>(name).is_none())
+        && matches!(current, OwnedValue::Array(_));
     if is_yq_field_index_noop_scalar(current) || optional_miss {
         PathAssignOutcome::TotalNoop
     } else {

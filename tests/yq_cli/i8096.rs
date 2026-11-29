@@ -311,16 +311,47 @@ fn an_error_in_a_no_op_assignment_is_never_raised_8096() -> Result<()> {
     Ok(())
 }
 
-/// Recorded in limitations.md: under `--eval-all` an update raises at its first target here, and
-/// yq at its last one, the document order reversed (`.r |= (.b | error(.))` over `r: 5` / `b: 2`
-/// raises `null` in yq, the second document's). Before #8096 the first document raised nothing.
+/// Under `--eval-all` yq runs an update over every document and raises at its last target, so an
+/// `error` whose message answers nothing after an empty stage keeps its pre-#8096 answer there,
+/// where each document runs in turn: `.r |= (.b | error(.))` over `r: 5` / `b: 2` raises the second
+/// document's `null`, not the first's `aborted` (yq v4.53.3). Alone, the first document raises
+/// `aborted` in both.
 #[test]
-fn an_eval_all_update_raises_at_its_first_target_8096() -> Result<()> {
-    let (stdout, stderr, code) =
-        run_yq_stdin_with_stderr(".r |= (.b | error(.))", "r: 5\n---\nb: 2\n", &["--eval-all"])?;
-    assert_eq!(
-        (stdout.as_str(), stderr.trim_end(), code),
-        ("", "Error: aborted", 1)
-    );
+fn an_eval_all_update_keeps_the_later_documents_error_8096() -> Result<()> {
+    for (filter, input, message) in [
+        (".r |= (.b | error(.))", "r: 5\n---\nb: 2\n", "null"),
+        (".r |= (.b | error(key))", "r: 5\n---\nb: 2\n", "b"),
+        (".r[0] |= (.b | error(.))", "r: [1]\n---\nb: 2\n", "null"),
+        (".r |= (.b | error(.))", "r: 5\n", "aborted"),
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, input, &["--eval-all"])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.trim_end(), code),
+            ("", format!("Error: {message}").as_str(), 1),
+            "{filter} {input:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A `.x?` whose name spells an integer indexes a sequence in yq, so it is a target, not a miss
+/// (yq v4.53.3).
+#[test]
+fn an_optional_integer_name_indexes_a_sequence_8096() -> Result<()> {
+    for (filter, input, expected) in [
+        (".r[\"0\"]? = 9", "r: [1]\n", "r: [9]\n"),
+        (".r[\"1\"]? += 9", "r: [1, 2]\n", "r: [1, 11]\n"),
+        (".r[\"-1\"]? += 9", "r: [1]\n", "r: [10]\n"),
+        (".r[\"0\"]? = (.r | key)", "r: [1]\n", "r: [r]\n"),
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, input, &[])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (expected, "", 0),
+            "{filter}"
+        );
+    }
+    let (stdout, stderr, code) = run_yq_stdin_with_stderr(".r[\"0\"]? = error(\"m\")", "r: [1]\n", &[])?;
+    assert_eq!((stdout.as_str(), stderr.trim_end(), code), ("", "Error: m", 1));
     Ok(())
 }

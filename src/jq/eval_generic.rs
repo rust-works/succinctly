@@ -25464,6 +25464,15 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             Some(owner) => RestTail::whole(owner),
             None => RestTail::unowned(stages),
         });
+        // #8096: an update run here document by document is one yq runs over all of them, raising
+        // at its last target, so an `error` re-emitted in one document would raise first.
+        let _update_over_documents = super::eval::YqUpdateOverDocuments::enter(
+            together
+                && inputs.len() > 1
+                && stages
+                    .iter()
+                    .any(|stage| matches!(strip_parens(stage), Expr::Update { .. })),
+        );
         for item in inputs {
             cur.set(YqContextTag {
                 together: item.tag.together && preserves,
