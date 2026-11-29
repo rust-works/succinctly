@@ -25,7 +25,7 @@ use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::{vec_with_capacity, Expr, OwnedValue};
+use super::{Expr, OwnedValue};
 
 /// One static step of a target path, spelled as the document resolves it: a member key, or an
 /// array position counted from the front.
@@ -177,9 +177,10 @@ fn relation(spelled: &[Spelled<'_>], backwards: bool) -> (Vec<Option<usize>>, Ve
     let mut first: BTreeMap<&[Step<'_>], usize> = BTreeMap::new();
     let mut key = vec![None; n];
     for pos in 0..n {
-        let s = &spelled[at(pos)];
+        let i = at(pos);
+        let s = &spelled[i];
         if s.complete {
-            key[at(pos)] = Some(*first.entry(s.steps.as_slice()).or_insert(at(pos)));
+            key[i] = Some(*first.entry(s.steps.as_slice()).or_insert(i));
         }
     }
     let mut under = vec![Vec::new(); n];
