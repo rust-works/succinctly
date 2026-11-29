@@ -19746,7 +19746,7 @@ fn seq_stream_walked_as_plain_json_with(
                 },
             ),
             _ => crate::cli::jq_seq_reader::walk_stream_values(&sources, slurp, &mut |_| {
-                warned = true
+                warned = true;
             }),
         }
     };
