@@ -8980,44 +8980,25 @@ fn read_inputs(
                         && !unopened_tail
                         && matches!(raw_bytes.as_slice(), [(_, only)] if only.len() == handed.len)
                 });
-                // ADR-0033 step 10a (#7987): a stream read whole without `-s` is read by the
-                // reader model in its `--seq` mode, as the windowed routes read what is not plain
-                // (step 8); the walk the clean check made is the old reader's, and is not handed on.
-                let by_model = seq_whole_by_model(args);
-                let handed_walk = handed_walk.filter(|_| !by_model);
+                // ADR-0033 step 10a (#7987): a stream read whole is read by the reader model in its
+                // `--seq` mode, as the windowed routes read what is not plain (step 8); the walk the
+                // clean check made is the old reader's, and is not handed on.
+                // (No closure is added to this function for the model: the link order names
+                // them by number.)
+                let handed_walk = if seq_whole_by_model(args) {
+                    None
+                } else {
+                    handed_walk
+                };
                 let walk = if let Some(HandedWalk { mut walk, .. }) = handed_walk {
                     walk.place_values(&raw_bytes);
                     *walk
-                } else if by_model {
-                    model_seq::walk_whole(
-                        &raw_bytes,
-                        args.slurp,
-                        queue_faults,
-                        unopened_tail && !seq_tail_pushed(&raw_bytes, files.len()),
-                        &mut |warning, at| {
-                            if queue_faults || seq_slurp_stopped {
-                                return;
-                            }
-                            let source = if at == crate::cli::jq_seq_reader::AT_EOF {
-                                usize::MAX
-                            } else {
-                                ends.partition_point(|&end| end <= at)
-                            };
-                            seq_slurp_stopped = report_held_open_failures(
-                                &mut held_open_failures,
-                                source,
-                                open_failed,
-                            );
-                            seq_warned = true;
-                            eprintln!("{warning}");
-                        },
-                    )
                 } else {
-                    crate::cli::jq_seq_reader::walk_stream_collecting_at(
+                    seq_whole_walk(
                         &raw_bytes,
-                        args.slurp,
+                        args,
                         queue_faults,
-                        crate::cli::jq_seq_reader::Tail::of(unopened_tail),
+                        (unopened_tail, files.len()),
                         &mut |warning, at| {
                             // #6589: jq's main loop reads no further after a warning once a file has
                             // failed to open.
@@ -9054,23 +9035,13 @@ fn read_inputs(
         // `-R` are excluded from both gates identically. That combination
         // skips the warnings but still needs the values and `-s`'s
         // location, so it runs the walk here with a no-op sink.
-        let walk = if seq_whole_by_model(args) {
-            model_seq::walk_whole(
-                &raw_bytes,
-                args.slurp,
-                true,
-                unopened_tail && !seq_tail_pushed(&raw_bytes, files.len()),
-                &mut |_, _| {},
-            )
-        } else {
-            crate::cli::jq_seq_reader::walk_stream_collecting(
-                &raw_bytes,
-                args.slurp,
-                true,
-                crate::cli::jq_seq_reader::Tail::of(unopened_tail),
-                &mut |_| {},
-            )
-        };
+        let walk = seq_whole_walk(
+            &raw_bytes,
+            args,
+            true,
+            (unopened_tail, files.len()),
+            &mut |_, _| {},
+        );
         seq_values = walk.values;
         seq_value_locations = walk.locations;
         // `input`/`inputs` raise what a plain run only warns about (#5640).
@@ -10505,6 +10476,37 @@ fn stream_location(
 /// the old reader until step 10b removes the switch.
 fn seq_whole_by_model(_args: &JqCommand) -> bool {
     reader_model::enabled()
+}
+
+/// The walk of a `--seq` stream read whole: the reader model's ([`model_seq::walk_whole`], #7987 step
+/// 10a), or with the switch off the old reader's ([`walk_stream_collecting_at`]). `tail` is whether a
+/// last file did not open, and how many opened.
+///
+/// [`walk_stream_collecting_at`]: crate::cli::jq_seq_reader::walk_stream_collecting_at
+fn seq_whole_walk(
+    raw_bytes: &[(Option<usize>, Vec<u8>)],
+    args: &JqCommand,
+    collect_faults: bool,
+    (unopened_tail, opened): (bool, usize),
+    emit: &mut dyn FnMut(&str, usize),
+) -> crate::cli::jq_seq_reader::SeqStreamWalk {
+    if seq_whole_by_model(args) {
+        model_seq::walk_whole(
+            raw_bytes,
+            args.slurp,
+            collect_faults,
+            unopened_tail && !seq_tail_pushed(raw_bytes, opened),
+            emit,
+        )
+    } else {
+        crate::cli::jq_seq_reader::walk_stream_collecting_at(
+            raw_bytes,
+            args.slurp,
+            collect_faults,
+            crate::cli::jq_seq_reader::Tail::of(unopened_tail),
+            emit,
+        )
+    }
 }
 
 /// Whether `raw_bytes` already ends in the empty source of a last file that did not open (#6584),
