@@ -52,6 +52,7 @@ mod model_default;
 mod model_lazy;
 mod model_read;
 mod model_seq;
+mod model_seq_walk;
 mod model_window;
 pub(crate) mod reader_model;
 mod window;
@@ -19057,7 +19058,7 @@ fn halting_seq_stdin(args: &JqCommand) -> bool {
 /// each record is taken out of the walk as it is handed on, so what is held is what jq's reader
 /// holds, however long the stream.
 struct WalkedSeqInputs {
-    walk: crate::cli::jq_seq_reader::SeqStreamWalker,
+    walk: SeqWalk,
     /// The sources not yet read to their end, the one being read first.
     sources: std::collections::VecDeque<(Option<usize>, WalkedSeqSource)>,
     /// The front source once it is open, with whether a read of it never waits.
@@ -19071,8 +19072,15 @@ struct WalkedSeqInputs {
 
 impl WalkedSeqInputs {
     fn new(sources: Vec<(Option<usize>, WalkedSeqSource)>) -> Self {
+        // ADR-0033 step 10a (#7987): the reader model reads the stream as it arrives; the old walk
+        // with `SUCCINCTLY_READER_MODEL=0`.
+        let walk = if reader_model::enabled() {
+            SeqWalk::Model(Box::new(model_seq_walk::ModelSeqWalk::new(sources.len())))
+        } else {
+            SeqWalk::Old(Box::default())
+        };
         Self {
-            walk: crate::cli::jq_seq_reader::SeqStreamWalker::new(),
+            walk,
             sources: sources.into(),
             reading: None,
             want: 1 << 16,
@@ -19209,16 +19217,24 @@ impl WalkedSeqInputs {
     /// Where an `input` past the end of the stream stands (#6146, [`seq_eof_tail`]): the last
     /// source's newlines, or no position when the read that reached the end completed the last value.
     fn exhausted(&self) -> Option<(u32, u64)> {
-        let sources = self.walk.sources();
+        let walk = match &self.walk {
+            SeqWalk::Old(walk) => walk,
+            // The model's end of input, where it was returned (#7987, step 10a).
+            SeqWalk::Model(walk) => {
+                return walk
+                    .exhausted()
+                    .map(|(source, line)| (self.tag_of(source), line as u64))
+            }
+        };
+        let sources = walk.sources();
         let Some(&(tag, last_start)) = sources.last() else {
             return Some((0, 0));
         };
-        let (newlines, line_start) = self.walk.last_source_lines();
+        let (newlines, line_start) = walk.last_source_lines();
         // [`EofTail::final_read_start`] of the last source, from where its last line starts.
-        let total = self.walk.total();
+        let total = walk.total();
         let final_read_start = JQ_LINE_READS.start_before(line_start, total);
-        let unknown = self
-            .walk
+        let unknown = walk
             .last_value()
             .is_some_and(|(first, end)| EofTail::completes_at_byte(first, end) >= final_read_start);
         debug_assert!(final_read_start >= last_start);
@@ -19237,6 +19253,70 @@ impl WalkedSeqInputs {
             self.next()
                 .unwrap_or_else(|| jq::ProducedInput::End(self.exhausted()))
         })
+    }
+}
+
+/// The walk a [`WalkedSeqInputs`] reads its stream through: the reader model's (#7987, step 10a), or
+/// with `SUCCINCTLY_READER_MODEL=0` the old reader's.
+enum SeqWalk {
+    Old(Box<crate::cli::jq_seq_reader::SeqStreamWalker>),
+    Model(Box<model_seq_walk::ModelSeqWalk>),
+}
+
+/// Each of [`SeqWalk`]'s methods the queue asks, of whichever walk it is.
+macro_rules! seq_walk {
+    ($walk:expr, $w:ident => $e:expr) => {
+        match $walk {
+            SeqWalk::Old($w) => $e,
+            SeqWalk::Model($w) => $e,
+        }
+    };
+}
+
+impl SeqWalk {
+    fn start_source(&mut self, tag: Option<usize>) {
+        seq_walk!(self, w => w.start_source(tag));
+    }
+    fn read_from(
+        &mut self,
+        reader: &mut dyn Read,
+        want: usize,
+        regular: bool,
+    ) -> std::io::Result<usize> {
+        seq_walk!(self, w => w.read_from(reader, want, regular))
+    }
+    fn end_source(&mut self) {
+        seq_walk!(self, w => w.end_source());
+    }
+    fn end(&mut self) {
+        seq_walk!(self, w => w.end());
+    }
+    fn advance(&mut self) {
+        seq_walk!(self, w => w.advance());
+    }
+    fn peek_fault(&self) -> Option<&crate::cli::jq_seq_reader::SeqFault> {
+        seq_walk!(self, w => w.peek_fault())
+    }
+    fn pop_fault(&mut self) -> Option<crate::cli::jq_seq_reader::SeqFault> {
+        seq_walk!(self, w => w.pop_fault())
+    }
+    fn pop_value(&mut self) -> Option<((usize, usize), (usize, usize))> {
+        seq_walk!(self, w => w.pop_value())
+    }
+    fn has_value(&self) -> bool {
+        seq_walk!(self, w => w.has_value())
+    }
+    fn taken(&self) -> usize {
+        seq_walk!(self, w => w.taken())
+    }
+    fn window(&self) -> (&[u8], usize) {
+        seq_walk!(self, w => w.window())
+    }
+    fn utf8_up_to(&self) -> usize {
+        seq_walk!(self, w => w.utf8_up_to())
+    }
+    fn sources(&self) -> &[(Option<usize>, usize)] {
+        seq_walk!(self, w => w.sources())
     }
 }
 
