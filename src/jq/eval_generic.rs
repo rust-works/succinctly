@@ -25810,6 +25810,25 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
     // its own for one is picked (a union, a once-built stage, a `with_dtf`), so a stage that already
     // sees the list it was given (`at == 0`) is that rule's and is not asked again.
     if context.is_empty() && at > 0 {
+        // #8160: a metadata write's right side is still evaluated over the empty list, and its
+        // error raised, as yq does (`select(.z) | .b line_comment = error("x")` raises `x`); an
+        // answer writes nothing, so the rule below keeps it. A key rename's (and `=`'s) right side
+        // is not: yq resolves the left side first and finds no target (#8148).
+        if let (
+            YqListStage::Assign,
+            Expr::MetaAssign {
+                slot, value: rhs, ..
+            },
+        ) = (kind, &stages[at])
+        {
+            if !matches!(slot, MetaSlot::KeyName) {
+                let mut flat: Vec<Expr> = Vec::new();
+                yq_flatten_pipe_stages(core::slice::from_ref(&**rhs), &mut flat);
+                if let Err(control) = collect_yq_context::<S, V>(&flat, &[], optional, cur) {
+                    return Flow::Escaped(control);
+                }
+            }
+        }
         return eval_yq_context_pipe::<S, V>(&stages[at..], &[], optional, cur, sink);
     }
 
