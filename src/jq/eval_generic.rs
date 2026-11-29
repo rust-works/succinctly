@@ -25662,15 +25662,17 @@ fn assign_rhs_ignores_the_list(value: &Expr) -> bool {
 /// for `.a[]`/`.d[]` (iterating an absent node yields nothing) and for an
 /// empty prefix, which is every multi-element shape the sweep exercises.
 fn yq_list_stage(stages: &[Expr], together: bool) -> Option<(usize, YqListStage<'_>)> {
-    yq_list_stage_over(stages, together, true)
+    yq_list_stage_over(stages, together, true, false)
 }
 
 /// [`yq_list_stage`] over a list that may be empty: `errors` is whether the list holds a node, the
-/// one list an [`YqListStage::Error`] is picked over.
+/// one list an [`YqListStage::Error`] is picked over, and `documents` whether it holds a document
+/// `--eval-all` read, the one list a [`YqListStage::MetaEmpty`] is picked over.
 fn yq_list_stage_over(
     stages: &[Expr],
     together: bool,
     errors: bool,
+    documents: bool,
 ) -> Option<(usize, YqListStage<'_>)> {
     let mut together = together;
     let mut found: Option<(usize, YqListStage<'_>)> = None;
@@ -25708,9 +25710,18 @@ fn yq_list_stage_over(
             found = Some((i, YqListStage::Error));
             break;
         }
-        // #8164: a metadata write whose right side may raise, past the head (or at it over an
-        // empty list), where the list lost `EvaluateTogether` (the flag's own rule is #8148's).
-        if !together && (i > 0 || !errors) && yq_meta_write_may_raise(stage) {
+        // #8164: a metadata write whose right side may raise, past the head of a pipe over
+        // `--eval-all`'s documents, where the list lost `EvaluateTogether` (the flag's own rule is
+        // #8148's), and only behind stages that hand on the nodes they reach and with no stage
+        // that reads where a node stands: the walk's list is then the nodes the per-node pipe
+        // would hand the write, one for one.
+        if documents
+            && !together
+            && i > 0
+            && yq_meta_write_may_raise(stage)
+            && stages[..i].iter().all(yq_stage_keeps_position)
+            && !stages.iter().any(needs_path_context)
+        {
             found = Some((i, YqListStage::MetaEmpty));
             break;
         }
@@ -25829,7 +25840,10 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
     // (`operator_collect.go:33-38`): every node must carry the flag, and an
     // empty context list is not a together context at all.
     let together = !inputs.is_empty() && inputs.iter().all(|item| item.tag.together);
-    let Some((at, kind)) = yq_list_stage_over(stages, together, !inputs.is_empty()) else {
+    // #8164: `--eval-all`'s documents carry where they were read from; nothing else here does.
+    let documents = inputs.iter().any(|item| item.tag.origin.is_some());
+    let Some((at, kind)) = yq_list_stage_over(stages, together, !inputs.is_empty(), documents)
+    else {
         // No stage left for the walk -- or one it declines (see
         // [`yq_list_stage`]) -- so back to the ordinary per-value pipe, which
         // is both lazy and identical to yq for every other operator: they all
@@ -25912,41 +25926,38 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
     // The stage is asked again over the empty list itself, where only a stage that has a rule of
     // its own for one is picked (a union, a once-built stage, a `with_dtf`), so a stage that already
     // sees the list it was given (`at == 0`) is that rule's and is not asked again.
-    if context.is_empty() && (at > 0 || matches!(kind, YqListStage::MetaEmpty)) {
+    if context.is_empty() && at > 0 {
         // #8160: a metadata write's right side is still evaluated over the empty list, and its
         // error raised, as yq does (`select(.z) | .b line_comment = error("x")` raises `x`); an
         // answer writes nothing, so the rule below keeps it. A key rename's (and `=`'s) right side
         // is not: yq resolves the left side first and finds no target (#8148).
-        if let (
-            YqListStage::Assign,
-            Expr::MetaAssign {
-                slot, value: rhs, ..
-            },
-        ) = (kind, &stages[at])
-        {
-            if !matches!(slot, MetaSlot::KeyName) {
+        let together_write = matches!(kind, YqListStage::Assign)
+            && matches!(&stages[at], Expr::MetaAssign { slot, .. } if !matches!(slot, MetaSlot::KeyName));
+        // #8164: the same over a list of nodes that lost `EvaluateTogether`, and for the writes
+        // right after either, which see the same empty list: each raises an `error(...)`'s error,
+        // which yq raises there too, and writes nothing otherwise.
+        if together_write || matches!(kind, YqListStage::MetaEmpty) {
+            let mut next = at;
+            while let Some(Expr::MetaAssign { value: rhs, .. }) = stages.get(next).map(unwrap_paren)
+            {
+                let first = next == at;
+                // A write with no `error` in its right side (or a `|=`, or a rename) writes
+                // nothing over the empty list and raises nothing here.
+                if !first && !yq_meta_write_may_raise(&stages[next]) {
+                    next += 1;
+                    continue;
+                }
                 let mut flat: Vec<Expr> = Vec::new();
                 yq_flatten_pipe_stages(core::slice::from_ref(&**rhs), &mut flat);
                 if let Err(control) = collect_yq_context::<S, V>(&flat, &[], optional, cur) {
-                    return Flow::Escaped(control);
+                    if (first && together_write) || raised_by_error_builtin(&control) {
+                        return Flow::Escaped(control);
+                    }
                 }
-                // The write writes nothing over the empty list: the stages after it see that list.
-                return eval_yq_context_pipe::<S, V>(&stages[at + 1..], &[], optional, cur, sink);
+                next += 1;
             }
-        }
-        // #8164: the same for a list without `EvaluateTogether`, raising only an `error(...)`'s
-        // error, which yq raises there too; anything else is the empty-list rule's, as before.
-        if let (YqListStage::MetaEmpty, Expr::MetaAssign { value: rhs, .. }) =
-            (kind, unwrap_paren(&stages[at]))
-        {
-            let mut flat: Vec<Expr> = Vec::new();
-            yq_flatten_pipe_stages(core::slice::from_ref(&**rhs), &mut flat);
-            if let Err(control) = collect_yq_context::<S, V>(&flat, &[], optional, cur) {
-                if raised_by_error_builtin(&control) {
-                    return Flow::Escaped(control);
-                }
-            }
-            return eval_yq_context_pipe::<S, V>(&stages[at + 1..], &[], optional, cur, sink);
+            // The writes write nothing over the empty list: the stages after them see that list.
+            return eval_yq_context_pipe::<S, V>(&stages[next..], &[], optional, cur, sink);
         }
         return eval_yq_context_pipe::<S, V>(&stages[at..], &[], optional, cur, sink);
     }
