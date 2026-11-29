@@ -1288,6 +1288,28 @@ fn holds_no_content(text: &[u8]) -> bool {
     true
 }
 
+/// Whether `text` is one document that a `---` line makes and nothing else (#8154): that one
+/// marker, alone on its line or with a comment, and every other line blank or a comment. A tab
+/// outside the marker line is not blank here, nor is a marker that is indented, so those keep the
+/// route they had, as does a second marker (yq reads two documents there).
+fn holds_one_bare_marker_document(text: &[u8]) -> bool {
+    let mut markers = 0;
+    for line in text.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let (rest, marker) = match line.strip_prefix(b"---") {
+            Some(rest) if matches!(rest.first(), None | Some(b' ' | b'\t')) => (rest, true),
+            _ => (line, false),
+        };
+        let blank = |b: &u8| *b == b' ' || (marker && *b == b'\t');
+        let at = rest.iter().position(|b| !blank(b)).unwrap_or(rest.len());
+        if rest.get(at).is_some_and(|&b| b != b'#') {
+            return false;
+        }
+        markers += usize::from(marker);
+    }
+    markers == 1
+}
+
 /// Whether `text` is only blank lines and comments, with no `---` or `...` line (#7025): under
 /// `--header-preprocess=false` yq prints such an input back as it was, where one with a marker in
 /// it is the empty document, as after a byte-order mark.
@@ -1469,6 +1491,8 @@ fn empty_input_reads_as(
     // reading a byte-order mark gives (see below): no leading text is slurped, and no break
     // after a leading `--- text` line is lost.
     let header_off = !HEADER_PREPROCESS.load(std::sync::atomic::Ordering::Relaxed);
+    // #8154: yq slurps no header from a file after the first of an `--eval-all` run.
+    let later_eval_all_file = !glue_leading_marker && !header_off;
     let glue_leading_marker = glue_leading_marker && !header_off;
     // #5356: yq reads past a UTF-8 byte-order mark at the front of a YAML stream, each file
     // being a stream of its own; it was becoming part of the first key. A JSON document with
@@ -1499,8 +1523,17 @@ fn empty_input_reads_as(
     if !holds_no_document(&bytes, format) || front_matter {
         // Under `--front-matter` the extraction reads the input first, and a BOM there was not
         // captured: it keeps the header model it had.
-        let no_header =
-            had_bom || (header_off && format == InputFormat::Yaml && !is_header_only(&bytes));
+        // #8154: such a file's lone `---` document goes to yq's decoder, which prints it as the
+        // empty line of any document with no content, under `-N` too, and without the comments
+        // around the marker. `--unwrapScalar=false` prints some of those comments, which the
+        // header route comes closer to, so a file with a `#` keeps that route there.
+        let later_marker_document = later_eval_all_file
+            && matches!(format, InputFormat::Yaml | InputFormat::Kyaml)
+            && holds_one_bare_marker_document(&bytes)
+            && !(WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst) && bytes.contains(&b'#'));
+        let no_header = had_bom
+            || later_marker_document
+            || (header_off && format == InputFormat::Yaml && !is_header_only(&bytes));
         return Some((bytes, format, false, no_header && !front_matter));
     }
     // `at == 0` first: it settles every input but the first without opening a file.
@@ -17957,6 +17990,51 @@ mod tests {
             "\u{feff}a: 1\n",
         ] {
             assert!(!yaml_reads_no_document(other.as_bytes()), "{other:?}");
+        }
+    }
+
+    /// #8154: the later `ea` files yq v4.53.3 prints as the empty line of a document with no
+    /// content, and texts that keep the header route.
+    #[test]
+    fn test_holds_one_bare_marker_document_8154() {
+        for one in [
+            "---",
+            "---\n",
+            "--- \t",
+            "---\r\n",
+            "--- # c\n",
+            "---\t#c",
+            "\n  \n---\n\n",
+            "# c\n---\n  # d\n",
+            "# c\r\n--- # d\r\n",
+        ] {
+            assert!(holds_one_bare_marker_document(one.as_bytes()), "{one:?}");
+        }
+        for other in [
+            "",
+            "\n",
+            "# c\n",
+            "---\n---\n",
+            "---\na: 1\n",
+            "--- a\n",
+            "--- &a\n",
+            "--- !!str\n",
+            "--- ~\n",
+            "--- |\n",
+            "---#c\n",
+            "----\n",
+            " ---\n",
+            "\t---\n",
+            "---\n\t\n",
+            "---\n...\n",
+            "...\n",
+            "%YAML 1.2\n---\n",
+            "---\r---\r",
+        ] {
+            assert!(
+                !holds_one_bare_marker_document(other.as_bytes()),
+                "{other:?}"
+            );
         }
     }
 
