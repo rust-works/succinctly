@@ -45048,7 +45048,7 @@ fn yq_mapping_numbers_as_keys<S: EvalSemantics>(
                 Some(OwnedValue::Array(items)),
                 OwnedValue::Int(idx) | OwnedValue::NumberLiteral(NumberRepr::Int(idx), _),
             ) => array_slot(items.len(), *idx).and_then(|at| items.get(at)),
-            _ => None, // patchcov: coverage tolerate-line reason="defensive: a path() output over the vivified document steps a mapping by a name and a sequence by an integer; a slice path is resolved before this (#8070)"
+            _ => None, // patchcov: coverage tolerate-line reason="defensive: a path() output over the vivified document steps a mapping by a name and a sequence by an integer; a slice path is left out before this (#8106)"
         };
         out.push(part);
     }
@@ -45057,6 +45057,13 @@ fn yq_mapping_numbers_as_keys<S: EvalSemantics>(
 
 /// [`concrete_update_paths`] for a key rename (#8070): each path's numbers on a mapping are the key
 /// text they name ([`yq_mapping_numbers_as_keys`]).
+///
+/// A path that steps on past a slice descriptor, by an index or a key, names a member of the
+/// slice's result, which yq builds as a copy (`sliceArrayOperator`'s `CreateReplacement`), so a
+/// rename through it changes nothing in the document: `(.s[0:1][0].a | key) = "q"` leaves `a` in
+/// yq v4.53.3 (#8106). Such a path is left out, renaming nothing. A path that ends at a slice, or
+/// at a slice of a slice, has no member to name here and declines, as before (yq renames `s` for
+/// `(.s[0:1] | key) = "q"` and `(.s[0:1][0:1] | key) = "q"`).
 fn concrete_rename_paths<S: EvalSemantics>(
     path_expr: &Expr,
     doc: &OwnedValue,
@@ -45066,23 +45073,28 @@ fn concrete_rename_paths<S: EvalSemantics>(
         doc,
     )
     .ok()?;
-    paths
-        .iter()
-        .map(|path| {
-            let OwnedValue::Array(parts) = path else {
-                return None; // patchcov: coverage tolerate-line reason="unreachable: a path() output is always an array (#3188)"
-            };
-            // A path with a slice descriptor keeps the steps it had before #8070.
-            if parts.iter().any(|p| matches!(p, OwnedValue::Object(_))) {
-                return static_path_expr(&OwnedValue::array_from(resolve_slice_components(
-                    parts, doc,
-                )?));
+    let mut out = vec_with_capacity(paths.len());
+    for path in &paths {
+        let OwnedValue::Array(parts) = path else {
+            return None; // patchcov: coverage tolerate-line reason="unreachable: a path() output is always an array (#3188)"
+        };
+        if let Some(at) = parts
+            .iter()
+            .position(|p| matches!(p, OwnedValue::Object(_)))
+        {
+            if parts[at..]
+                .iter()
+                .any(|p| !matches!(p, OwnedValue::Object(_)))
+            {
+                continue;
             }
-            static_path_expr(&OwnedValue::array_from(yq_mapping_numbers_as_keys::<S>(
-                parts, doc,
-            )?))
-        })
-        .collect()
+            return None;
+        }
+        out.push(static_path_expr(&OwnedValue::array_from(
+            yq_mapping_numbers_as_keys::<S>(parts, doc)?,
+        ))?); // patchcov: coverage tolerate-line reason="unreachable: a slice descriptor is handled above, yq-mode null and boolean keys are path strings, a number on a mapping is its key text, and a huge or non-finite index on a sequence fails the vivification first (#8106)"
+    }
+    Some(out)
 }
 
 /// The mapping the concrete components `parents` lead to from `root`, or `None` where they lead to
