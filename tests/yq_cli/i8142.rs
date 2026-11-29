@@ -68,8 +68,9 @@ fn a_write_under_a_replaced_node_is_lost_8142() -> Result<()> {
 
 /// Recorded gaps (#8142's second review), pinned at main's answer so a change is deliberate: the
 /// detached-target route takes only `=` and `op=`, with one level of nesting between plain fields
-/// and non-negative indexes the input resolves, the outer target in the input, no alias table and
-/// no `select` or descent in the path. Each row is followed by yq v4.53.3's answer.
+/// and non-negative indexes the input resolves, the outer target in the input, each target named
+/// once, no alias table and no `select` or descent in the path. Each row is followed by yq
+/// v4.53.3's answer.
 #[test]
 fn nestings_outside_the_route_keep_mains_answer_gap_8142() -> Result<()> {
     let d = "d: {b: {x: 1}}\n";
@@ -309,13 +310,39 @@ fn an_unchanged_value_keeps_the_write_below_it_8142() -> Result<()> {
     Ok(())
 }
 
-/// Known gap, pinned so a change is deliberate: a target named both before and after the one it
-/// stands under loses its last write, and the outer one is written with the right side as it was
-/// first read. yq reads it again for each target and answers `{"m":{"m":null}}`, which writing
-/// the paths in turn also did.
+/// A target named twice keeps the write loop as it was (#8142's third review): taking the route,
+/// `(.m, ., .m) = (. + {})` dropped the last `.m` after writing `.` with the right side as it was
+/// first read, where yq reads it once per target. Pinned at main's answer; each row is followed
+/// by yq v4.53.3's answer.
 #[test]
-fn a_target_repeated_around_its_outer_loses_its_last_write_gap_8142() -> Result<()> {
-    assert_json("(.m, ., .m) = (. + {})", "m: null\n", &[], "{\"m\":null}\n")
+fn a_target_named_twice_keeps_mains_answer_8142() -> Result<()> {
+    for (filter, input, expected) in [
+        // yq agrees.
+        (
+            "(.m, ., .m) = (. + {})",
+            "m: null\n",
+            "{\"m\":{\"m\":null}}\n",
+        ),
+        // Gap, yq: {"m":{"m":{}}}.
+        ("(.m, ., .m) = .", "m: 1\n", "{\"m\":{\"m\":1}}\n"),
+        // Gap, yq: {"m":1}.
+        ("(.m, ., .m) = {\"m\": 1}", "m: 1\n", "{\"m\":{\"m\":1}}\n"),
+        // Gap, yq: {"m":{"x":1}}.
+        (
+            "(.m.x, .m, .m.x) = {\"x\": 1}",
+            "m: {x: 1}\n",
+            "{\"m\":{\"x\":{\"x\":1}}}\n",
+        ),
+        // Gap, yq: {"m":[1,2]}.
+        (
+            "(.m[1], .m, .m[1]) = [1, 2]",
+            "m: [1, 2]\n",
+            "{\"m\":[1,[1,2]]}\n",
+        ),
+    ] {
+        assert_json(filter, input, &[], expected)?;
+    }
+    Ok(())
 }
 
 #[test]

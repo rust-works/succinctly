@@ -17,11 +17,11 @@
 //! leaves the value as it was keeps the write below it landing as it did before. Only the `=` and
 //! `op=` write loops take this route, and only for the nestings [`nests_safely`] accepts (one
 //! level, plain fields and non-negative indexes the input resolves, the outer path present in the
-//! input); the caller adds the conditions on the path expression (`yq_detach_safe`). Every other
-//! set of paths, and every `|=`, keeps the write loop as it was.
+//! input, each target named once); the caller adds the conditions on the path expression
+//! (`yq_detach_safe`). Every other set of paths, and every `|=`, keeps the write loop as it was.
 
 use alloc::borrow::Cow;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -196,8 +196,8 @@ fn relation(spelled: &[Spelled<'_>], backwards: bool) -> (Vec<Option<usize>>, Ve
 /// one this module is sure to answer as yq does (#8142's second review narrowed it to these): both
 /// paths are plain fields and indexes ([`Spelled::plain`]: no negative index, none the document
 /// does not resolve), the outer one names a value `doc` holds, no path stands under two different
-/// paths, and none both stands under one and has one under it. Any other set keeps the write
-/// loop as it was.
+/// paths, none both stands under one and has one under it, and no path is spelled twice. Any
+/// other set keeps the write loop as it was.
 fn nests_safely(spelled: &[Spelled<'_>], doc: &OwnedValue) -> bool {
     let mut nested = false;
     // Per path: the steps of the one path it stands under.
@@ -218,8 +218,15 @@ fn nests_safely(spelled: &[Spelled<'_>], doc: &OwnedValue) -> bool {
             }
         }
     }
+    // No target spelled twice: one named again after the one it stands under would be dropped,
+    // while the one between holds the right side as first read, where yq reads it once per target.
+    let mut seen = BTreeSet::new();
+    let distinct = spelled
+        .iter()
+        .all(|s| !s.complete || seen.insert(s.steps.as_slice()));
     // One level only: a path that stands under another has nothing under it.
     nested
+        && distinct
         && spelled.iter().enumerate().all(|(i, s)| {
             over_of[i].is_none()
                 || !over_of
