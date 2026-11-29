@@ -107,6 +107,52 @@ fn an_update_body_that_writes_in_place_keeps_what_is_under_it_8142() -> Result<(
     Ok(())
 }
 
+/// A write through an alias reaches the anchor's node (#1351), which no earlier write replaced; a
+/// negative index names the element it resolves to; under `--eval-all` each document's targets
+/// are its own.
+#[test]
+fn aliases_negative_indexes_and_eval_all_8142() -> Result<()> {
+    for (filter, input, args, expected) in [
+        (
+            "(.a, .a.b) = 5",
+            "x: &a {b: 1}\na: *a\n",
+            &[][..],
+            "{\"x\":{\"b\":5},\"a\":5}\n",
+        ),
+        (
+            "(.a, .a.b) = 5",
+            "base: &b {b: 1}\na:\n  <<: *b\n  c: 2\n",
+            &[],
+            "{\"base\":{\"b\":5},\"a\":5}\n",
+        ),
+        (
+            "(.m[-1], .m[1][0]) = 5",
+            "m: [p, [a]]\n",
+            &[],
+            "{\"m\":[\"p\",5]}\n",
+        ),
+        (
+            "(select(di == 0).a, select(di == 1).a.b) = 5",
+            "a: {b: 1}\n---\na: {b: 2}\n",
+            &["--eval-all"],
+            "{\"a\":5}\n{\"a\":{\"b\":5}}\n",
+        ),
+        (
+            "(.a, .a.b) = {\"q\": 1}",
+            "a: {b: 1}\n---\na: {b: 2}\n",
+            &["--eval-all"],
+            "{\"a\":{\"q\":1}}\n{\"a\":{\"q\":1}}\n",
+        ),
+    ] {
+        assert_json(filter, input, args, expected)?;
+    }
+    let (out, err, code) =
+        run_yq_stdin_with_stderr("(.a, .a[-1]) += [9]", "a: [1, 2]\n", &["-o", "json", "-I0"])?;
+    assert_eq!((out.as_str(), code), ("", 1));
+    assert!(err.contains("cannot be added to a !!int"), "{err}");
+    Ok(())
+}
+
 /// The write to the detached node still runs, so its error is still raised.
 #[test]
 fn a_lost_write_still_raises_8142() -> Result<()> {
