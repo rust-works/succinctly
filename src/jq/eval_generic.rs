@@ -25564,7 +25564,12 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             Ok(items) => items,
             Err(flow) => return flow,
         },
-        YqListStage::Delete => delete_together(&stages[at], &context),
+        YqListStage::Delete => {
+            match delete_together::<S, V>(&stages[at], &context, optional, cur) {
+                Ok(items) => items,
+                Err(flow) => return flow,
+            }
+        }
     };
 
     eval_yq_context_pipe::<S, V>(rest, &produced, optional, cur, sink)
@@ -25871,13 +25876,21 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
 /// document of the list: `yq ea 'del(.)'` over three documents keeps the first two, and
 /// `del(., 1)` keeps all three. Captured against yq v4.53.3.
 ///
-/// Every entry that carries the flag is a document of its own: a union keeps one entry per node, as
-/// yq's does (`(., .) | [.]` over three documents is three entries), so the last entry is the last
-/// document.
-fn delete_together<V: DocumentValue>(
+/// The walk removes the last entry's document, and every other entry of the same document with it
+/// (yq's `removeFromContext` drops each entry that is that node): `(., select(di == 0)) | del(.)`
+/// over `a: 1` / `b: 2` / `c: 3` prints `b: 2` and `c: 3` in yq.
+///
+/// A list whose last entry has no origin, or is a `null` first document of a file after the first,
+/// keeps the per-document answer of the stage. succinctly reads such a document where yq may not:
+/// a comment-only file after the first is a `null` document here and no document in yq, so
+/// `yq ea 'del(.)'` over `a: 1` and a file holding only `# c` deletes `a: 1`, which removing the
+/// last entry would keep.
+fn delete_together<S: EvalSemantics, V: DocumentValue>(
     stage: &Expr,
     context: &[YqContextItem<V>],
-) -> Vec<YqContextItem<V>> {
+    optional: bool,
+    cur: &core::cell::Cell<YqContextTag>,
+) -> Result<Vec<YqContextItem<V>>, Flow> {
     let Some(removes_last) = (match unwrap_paren(stage) {
         Expr::Builtin(Builtin::Del(target)) => super::eval::yq_del_walk_removes_last(target),
         _ => None,
@@ -25887,12 +25900,54 @@ fn delete_together<V: DocumentValue>(
         unreachable!("yq_list_stage selects only a placed del() as a delete stage")
         // patchcov: coverage end
     };
-    let kept = if removes_last {
-        context.len().saturating_sub(1)
-    } else {
-        context.len()
+    if !removes_last {
+        return Ok(context.to_vec());
+    }
+    let removed = context.last().and_then(|item| {
+        let origin = item.tag.origin?;
+        let opens_a_later_file = origin.file > 0 && origin.document == Some(0);
+        (!(opens_a_later_file && yq_context_node_is_null(&item.node))).then_some(origin)
+    });
+    let Some(removed) = removed else {
+        // Each entry on its own, without the flag, so the stage run on it is not this one again.
+        let mut out = Vec::new();
+        for item in context {
+            let alone = YqContextItem::new(
+                item.node.clone(),
+                YqContextTag {
+                    together: false,
+                    origin: item.tag.origin,
+                },
+            );
+            let deleted = collect_yq_context::<S, V>(
+                core::slice::from_ref(stage),
+                core::slice::from_ref(&alone),
+                optional,
+                cur,
+            )
+            .map_err(Flow::Escaped)?;
+            out.extend(
+                deleted
+                    .into_iter()
+                    .map(|result| YqContextItem::new(result.node, item.tag)),
+            );
+        }
+        return Ok(out);
     };
-    context[..kept].to_vec()
+    Ok(context
+        .iter()
+        .filter(|item| item.tag.origin != Some(removed))
+        .cloned()
+        .collect())
+}
+
+/// Whether a context entry's node is `null` (#8105).
+fn yq_context_node_is_null<V: DocumentValue>(node: &YqContextNode<V>) -> bool {
+    match node {
+        YqContextNode::Cursor(c) => cursor_is_null(&c.value(), Some(c)),
+        YqContextNode::Value(v) => v.is_null(),
+        YqContextNode::Owned(o) => matches!(o, OwnedValue::Null),
+    }
 }
 
 /// A pipe over a context list that answered nothing: the first stage that builds a node of its own

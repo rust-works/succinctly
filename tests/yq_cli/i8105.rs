@@ -59,6 +59,19 @@ const ROWS: &[(&[&str], &str, &str, &str)] = &[
         "k: 1\n---\nj: 2\n---\n",
         "k: 1\n---\nj: 2\n",
     ),
+    // The walk removes every entry of the last document: a union can hold one twice.
+    (
+        &["ea"],
+        "(., select(di == 0)) | del(.)",
+        "a: 1\n---\nb: 2\n---\nc: 3\n",
+        "b: 2\n---\nc: 3\n",
+    ),
+    (
+        &["ea"],
+        "(., ., .) | del(.)",
+        "a: 1\n---\nb: 2\n---\nc: 3\n",
+        "a: 1\n---\nb: 2\n---\na: 1\n---\nb: 2\n",
+    ),
     // The delete hands the rest of the pipe the documents it kept, still the whole list.
     (&["ea"], "del(.) | [.]", FOUR, "- a: 1\n- b: 2\n- c: 3\n"),
     (&["ea"], "del(.) | del(.)", FOUR, "a: 1\n---\nb: 2\n"),
@@ -107,6 +120,17 @@ fn an_eval_all_delete_across_files_keeps_the_first_8105() -> Result<()> {
         let (out, err, code) = run_yq_files(filter, &paths, &["ea"])?;
         assert_eq!((out.as_str(), code), ("a: 1\n", 0), "{filter}: {err}");
     }
+    Ok(())
+}
+
+/// A comment-only file after the first is no document in yq, so `del(.)` removes `a: 1`; succinctly
+/// reads it as a `null` document, and the delete keeps the per-document answer there.
+#[test]
+fn an_eval_all_delete_before_a_comment_only_file_removes_the_document_8105() -> Result<()> {
+    let inputs = files(&["a: 1\n", "# c\n"])?;
+    let paths: Vec<_> = inputs.iter().map(NamedTempFile::path).collect();
+    let (out, err, code) = run_yq_files("del(.)", &paths, &["ea"])?;
+    assert_eq!((out.as_str(), code), ("", 0), "{err}");
     Ok(())
 }
 
