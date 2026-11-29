@@ -38,8 +38,16 @@ const ROWS: &[(&str, &str)] = &[
     ("[.x[] | (select(false) | [now])] | length", "1\n"),
     ("[.x[] | ((select(false) | [1]), 2)] | length", "4\n"),
     (".x | map((select(false) | [1]))", "[[]]\n"),
-    // Members that pass keep their own collections.
+    // Members that pass keep their own collections, and the ones that do not add none: the list
+    // was not empty (`[[],[2],[]]` before).
     ("[.x[] | (select(. > 1) | [1])] | length", "2\n"),
+    ("[.x[] | (select(. == 2) | [.])]", "[[2]]\n"),
+    (".x | map(. | (.a | [1]))", "[[]]\n"),
+    // A pipe in an object value is not a stage, and is asked once per member.
+    (
+        "[.x[] | (. | {\"k\": (select(false) | [1])})]",
+        "[{\"k\":[]},{\"k\":[]},{\"k\":[]}]\n",
+    ),
     // A binding's source runs once per member in yq (`variableLoopSingleChild`), so it re-emits
     // for each.
     (
@@ -54,6 +62,15 @@ fn a_nested_pipe_re_emits_a_collection_once_over_the_list_8101() -> Result<()> {
         let (stdout, code) = run_yq_stdin(filter, XS, JSON)?;
         assert_eq!((stdout.as_str(), code), (*expected, 0), "{filter}");
     }
+    Ok(())
+}
+
+/// A nested pipe that answers for some members only answers for those (`[[1],[],[],[2]]` before).
+#[test]
+fn members_a_nested_pipe_drops_add_nothing_8101() -> Result<()> {
+    let items = "items: [{n: 1}, {n: null}, {n: false}, {n: 2}]\n";
+    let (stdout, code) = run_yq_stdin("[.items[] | (.n | select(.) | [.])]", items, JSON)?;
+    assert_eq!((stdout.as_str(), code), ("[[1],[2]]\n", 0));
     Ok(())
 }
 
