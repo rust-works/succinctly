@@ -1820,6 +1820,24 @@ fn count_byte(needle: u8, bytes: &[u8]) -> usize {
 }
 
 impl SeqStreamWalk {
+    /// A non-slurped walk of the whole stream that another reader made (#7987, step 10a: the reader
+    /// model's, `jq_runner::model_seq::walk_whole`): its values with where each was yielded, and
+    /// the faults it recorded.
+    pub(crate) fn placed(
+        values: Vec<(usize, usize)>,
+        locations: Vec<(usize, usize)>,
+        faults: Vec<SeqFault>,
+    ) -> Self {
+        debug_assert_eq!(values.len(), locations.len(), "one location per value");
+        Self {
+            unplaced: Vec::new(),
+            faults,
+            slurp_position_lost: false,
+            values,
+            locations,
+        }
+    }
+
     /// The locations a walk made with `place_values` off would have returned (#6620): the walk is
     /// not repeated, only the pass over the stream's `fgets` chunks that places each value. A no-op
     /// on a walk that placed them, or that is slurped (which names no location per value).

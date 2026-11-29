@@ -8976,9 +8976,37 @@ fn read_inputs(
                         && !unopened_tail
                         && matches!(raw_bytes.as_slice(), [(_, only)] if only.len() == handed.len)
                 });
+                // ADR-0033 step 10a (#7987): a stream read whole without `-s` is read by the
+                // reader model in its `--seq` mode, as the windowed routes read what is not plain
+                // (step 8); the walk the clean check made is the old reader's, and is not handed on.
+                let by_model = seq_whole_by_model(args);
+                let handed_walk = handed_walk.filter(|_| !by_model);
                 let walk = if let Some(HandedWalk { mut walk, .. }) = handed_walk {
                     walk.place_values(&raw_bytes);
                     *walk
+                } else if by_model {
+                    model_seq::walk_whole(
+                        &raw_bytes,
+                        queue_faults,
+                        unopened_tail && !seq_tail_pushed(&raw_bytes, files.len()),
+                        &mut |warning, at| {
+                            if queue_faults || seq_slurp_stopped {
+                                return;
+                            }
+                            let source = if at == crate::cli::jq_seq_reader::AT_EOF {
+                                usize::MAX
+                            } else {
+                                ends.partition_point(|&end| end <= at)
+                            };
+                            seq_slurp_stopped = report_held_open_failures(
+                                &mut held_open_failures,
+                                source,
+                                open_failed,
+                            );
+                            seq_warned = true;
+                            eprintln!("{warning}");
+                        },
+                    )
                 } else {
                     crate::cli::jq_seq_reader::walk_stream_collecting_at(
                         &raw_bytes,
@@ -9020,13 +9048,22 @@ fn read_inputs(
         // `-R` are excluded from both gates identically. That combination
         // skips the warnings but still needs the values and `-s`'s
         // location, so it runs the walk here with a no-op sink.
-        let walk = crate::cli::jq_seq_reader::walk_stream_collecting(
-            &raw_bytes,
-            args.slurp,
-            true,
-            crate::cli::jq_seq_reader::Tail::of(unopened_tail),
-            &mut |_| {},
-        );
+        let walk = if seq_whole_by_model(args) {
+            model_seq::walk_whole(
+                &raw_bytes,
+                true,
+                unopened_tail && !seq_tail_pushed(&raw_bytes, files.len()),
+                &mut |_, _| {},
+            )
+        } else {
+            crate::cli::jq_seq_reader::walk_stream_collecting(
+                &raw_bytes,
+                args.slurp,
+                true,
+                crate::cli::jq_seq_reader::Tail::of(unopened_tail),
+                &mut |_| {},
+            )
+        };
         seq_values = walk.values;
         seq_value_locations = walk.locations;
         // `input`/`inputs` raise what a plain run only warns about (#5640).
@@ -10438,6 +10475,21 @@ fn stream_location(
         // (`--stream -s` over only a missing file is `[]`, #6006).
         (sources.get(source).and_then(|raw| raw.0).unwrap_or(0), line)
     }
+}
+
+/// Whether a `--seq` stream read whole as JSON texts is read by the reader model in its `--seq` mode
+/// ([`model_seq::walk_whole`], #7987 step 10a): without `-s`, whose array and its position are still
+/// the old reader's, and not with `SUCCINCTLY_READER_MODEL=0`.
+fn seq_whole_by_model(args: &JqCommand) -> bool {
+    !args.slurp && reader_model::enabled()
+}
+
+/// Whether `raw_bytes` already ends in the empty source of a last file that did not open (#6584),
+/// which the `--seq` readers read as one more source: the model's walk is not given a second.
+fn seq_tail_pushed(raw_bytes: &[(Option<usize>, Vec<u8>)], opened: usize) -> bool {
+    raw_bytes
+        .last()
+        .is_some_and(|(tag, raw)| raw.is_empty() && *tag == Some(opened))
 }
 
 /// Whether `--seq` is read by the streaming parser in its record-sequence mode (#6115): with

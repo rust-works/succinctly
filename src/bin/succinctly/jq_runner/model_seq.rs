@@ -178,3 +178,84 @@ fn blank_between_values(bytes: &mut [u8]) {
         }
     }
 }
+
+/// The whole-stream `--seq` read through the model (#7987, step 10a): what
+/// [`walk_stream_collecting_at`](crate::cli::jq_seq_reader::walk_stream_collecting_at) answers for a
+/// non-slurped stream read whole (a file under the windowed route's 16 KiB, a pipe that ends within
+/// its first 512 KiB, several files under 1 MiB in all, and a `-n` main loop over any of them), from
+/// jq 1.7.1's reader in its `--seq` mode over the sources as read, a mark included. Every value with
+/// the place it was returned at, every fault with how many values came before it and where it was
+/// met (`emit` has the line jq prints and the offset of the byte, or
+/// [`AT_EOF`](crate::cli::jq_seq_reader::AT_EOF) for the end of input), and `collect_faults` keeps
+/// the faults for `input` to raise. A last file that did not open is one more source, an empty one,
+/// as jq's reader asks it for more before it is at its end (`unopened_tail`).
+///
+/// It holds the values' spans and one read's answers: the warnings go out as they are read.
+// `reads` is drained, not consumed: the buffer is the next step's.
+#[allow(clippy::iter_with_drain)]
+pub(super) fn walk_whole(
+    raw_bytes: &[(Option<usize>, Vec<u8>)],
+    collect_faults: bool,
+    unopened_tail: bool,
+    emit: &mut dyn FnMut(&str, usize),
+) -> crate::cli::jq_seq_reader::SeqStreamWalk {
+    use crate::cli::jq_seq_reader::{seeded_line_base, SeqFault, SeqStreamWalk, AT_EOF};
+    use succinctly::jq::jv_parse::FaultPlace;
+    let mut sources: Vec<&[u8]> = raw_bytes.iter().map(|(_, raw)| raw.as_slice()).collect();
+    if unopened_tail {
+        sources.push(&[]);
+    }
+    let mut whole = super::reader_model::Whole::new(&sources);
+    let mut session = Session::resume(ReaderState::start(SEQ), &whole, &JQ_READER, SEQ);
+    // #7260: a resumed stream stands that many line breaks into the stream it resumes (the old gate's
+    // hand-on, which the model's routes never make: 0 here).
+    let base = seeded_line_base();
+    // A place past the sources that opened (the empty source of a last file that did not open) is
+    // the last of them, at the line it ended on, as the old walk placed it.
+    let last = raw_bytes.len().saturating_sub(1);
+    let place = |at: super::reader_model::Position| match at.file {
+        Some(file) if file < raw_bytes.len() => (file, base + at.line),
+        _ => (last, base + at.line),
+    };
+    let mut values = Vec::new();
+    let mut locations = Vec::new();
+    let mut faults = Vec::new();
+    let mut reads = Vec::new();
+    loop {
+        let stop = session.step(&mut whole, &mut reads);
+        for read in reads.drain(..) {
+            match read.item {
+                Item::Value(span) => {
+                    values.push((span.start, span.end));
+                    locations.push(place(read.at));
+                }
+                Item::Fault(fault) => {
+                    let body = fault.message();
+                    let at = if fault.place == FaultPlace::Eof {
+                        AT_EOF
+                    } else {
+                        fault.offset
+                    };
+                    emit(&ignored_parse_error(&body), at);
+                    if collect_faults {
+                        let (source, line) = place(read.at);
+                        faults.push(SeqFault {
+                            body,
+                            values_before: values.len(),
+                            source,
+                            line,
+                            position_lost: read.at.file.is_none(),
+                        });
+                    }
+                }
+                Item::End => return SeqStreamWalk::placed(values, locations, faults),
+            }
+        }
+        // Over whole sources the reader stops at a sync point; under `--seq` a broken mark resets
+        // the parser on every call, so it is never stuck.
+        debug_assert_eq!(stop, Stop::Synced);
+        if stop != Stop::Synced {
+            return SeqStreamWalk::placed(values, locations, faults);
+        }
+    }
+}
