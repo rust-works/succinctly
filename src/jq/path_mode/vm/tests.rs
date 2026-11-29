@@ -2349,6 +2349,44 @@ fn a_document_refused_at_the_limit_leaves_the_next_one_sampled_8064() {
     );
 }
 
+/// A run of leaves asks the clock every [`LEAF_BACKSTOP`] leaves even when the CPU's counter
+/// never advances far enough to ask it (#8064's fifth review): a stalled counter, stood in for by
+/// a period no counter reaches, cannot leave a leaf chain unsampled.
+#[test]
+#[cfg(feature = "std")]
+fn a_stalled_counter_still_asks_the_clock_every_64_leaves_8064() {
+    let filter = "def h($a; $n): if $n == 0 then ($a | length) else \
+                  h([$a, [range(3)], 0]; $n - 1) end; h(null; .)";
+    let machine = decide(&program(filter)).expect("takes");
+    let clocks = |per_ms: u64, leaves: &str| {
+        let mut spare = machine.spare.take();
+        spare.sampler = Sampler {
+            per_ms,
+            ..Sampler::default()
+        };
+        machine.spare.set(spare);
+        let limits = probed(SHIPPED, 1 << 40, 1 << 20, 0);
+        assert_eq!(kept_run(limits, &machine, leaves, None), ok(&["3"]));
+        let spare = machine.spare.take();
+        let clocks = spare.sampler.leaf_clocks;
+        machine.spare.set(spare);
+        clocks
+    };
+    let stalled = u64::MAX - 1;
+    // The first leaf asks, then every 64th: about 6,400 / 64.
+    let asked = clocks(stalled, "6400");
+    assert!(
+        (100..=102).contains(&asked),
+        "{asked} clock reads over 6,400 leaves"
+    );
+    // And it scales with the leaves, not with time.
+    let asked_more = clocks(stalled, "12800");
+    assert!(
+        (200..=202).contains(&asked_more),
+        "{asked_more} over 12,800"
+    );
+}
+
 /// A probe whose reads start failing is given up after a few in a row, and the shipped output
 /// bound applies again, rather than the run going on unbounded (#8064).
 #[test]

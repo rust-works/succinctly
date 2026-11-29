@@ -4,8 +4,9 @@
 //! The shipped evaluators refuse a zero-argument `def`'s tail loop after 2^20 outputs
 //! (`f/0: maximum outputs exceeded`, #5379), to keep a collector from exhausting memory; jq 1.7.1
 //! has no such bound. `succinctly jq` gives the machine a probe of the process's resident memory
-//! (`/proc/self/statm` on Linux, the physical footprint on macOS) and a limit computed from the
-//! memory available to it, and the machine samples it as it runs, refusing past the limit with
+//! (`/proc/self/statm` on Linux, the larger of the physical footprint and the resident size on
+//! macOS) and a limit computed from the memory available to it, and the machine samples it as it
+//! runs, refusing past the limit with
 //! `memory limit exceeded`. So it answers as jq does where the shipped evaluators refuse a loop's
 //! outputs, and refuses in bounded memory where jq grows until its allocation fails. These rows
 //! run the probe for real; `SUCCINCTLY_DEBUG_CALL_MACHINE_MEMORY_LIMIT` lowers the limit so they

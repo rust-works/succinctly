@@ -121,8 +121,8 @@ const SHIPPED: Limits = Limits {
 /// How a run reads the memory the process holds, and the most it may (#8064).
 ///
 /// The library reads no figure of the process itself: the CLI installs one, sampling its resident
-/// memory (`/proc/self/statm` on Linux, the physical footprint on macOS) against a limit it
-/// computes once per process from the memory available to it.
+/// memory (`/proc/self/statm` on Linux, the larger of the physical footprint and the resident
+/// size on macOS) against a limit it computes once per process from the memory available to it.
 #[derive(Clone, Copy)]
 pub(super) struct MemoryProbe {
     /// The bytes the process holds now, `None` when they cannot be read.
@@ -212,6 +212,9 @@ struct Sampler {
     /// Leaves left before one asks `Instant` whatever the counter says ([`LEAF_BACKSTOP`]).
     #[cfg(feature = "std")]
     leaves: u8,
+    /// How many times a leaf asked the clock ([`Vm::leaf_clock`]), for the test of the backstop.
+    #[cfg(all(test, feature = "std"))]
+    leaf_clocks: u32,
     /// Failed reads of the probe in a row.
     failures: u8,
 }
@@ -230,6 +233,8 @@ impl Default for Sampler {
             per_ms: u64::MAX,
             #[cfg(feature = "std")]
             leaves: 1,
+            #[cfg(all(test, feature = "std"))]
+            leaf_clocks: 0,
             failures: 0,
         }
     }
@@ -996,6 +1001,10 @@ impl<'c, 'e> Vm<'c, 'e> {
         }
         self.sampler.leaves = LEAF_BACKSTOP;
         self.sampler.ticked = ticks::now();
+        #[cfg(test)]
+        {
+            self.sampler.leaf_clocks += 1;
+        }
         let clock = std::time::Instant::now();
         if self
             .sampler

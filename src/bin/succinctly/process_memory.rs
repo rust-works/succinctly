@@ -162,8 +162,10 @@ fn cgroup() -> Option<usize> {
 }
 
 /// A `/proc/self/mountinfo` path field as the path it names: the kernel writes a space, tab,
-/// newline or backslash in one as a three-digit octal escape (`\040`), and a mount whose
-/// directory was deleted with ` (deleted)` after it.
+/// newline or backslash in one as a three-digit octal escape (`\040`). A trailing `\040(deleted)`
+/// is also dropped, defensively: the ` (deleted)` suffix is `d_path`'s, which `/proc/mounts`
+/// uses, and mountinfo's `seq_path_root` is not known to append it, while its root field marks an
+/// unlinked dentry with `//deleted`, which this does not handle (#8064's fifth review).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn mountinfo_field(field: &str) -> String {
     let field = field.strip_suffix("\\040(deleted)").unwrap_or(field);
@@ -485,9 +487,8 @@ mod tests {
         assert_eq!(cgroup_mount("", "/x", true), None);
     }
 
-    /// A mountinfo path field is unescaped (`\040` is a space) and loses the ` (deleted)` the
-    /// kernel appends to a mount whose directory is gone, before it is matched (#8064's fourth
-    /// review).
+    /// A mountinfo path field is unescaped (`\040` is a space), and a trailing `\040(deleted)`
+    /// is dropped, before it is matched (#8064's fourth review).
     #[test]
     fn mountinfo_fields_are_unescaped_8064() {
         assert_eq!(mountinfo_field("/sys/fs/cgroup"), "/sys/fs/cgroup");
