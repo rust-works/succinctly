@@ -286,6 +286,78 @@ const HELD_ROWS: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// `(filter, input, output here)`: a document with an alias or a merge key, where a key of the
+/// mapping can be one the document does not write there: an alias used as a key reads as its
+/// anchor's text, and a merge key's members read as the mapping's own. yq matches neither, and
+/// leaves the integer keys below them bare, so nothing #8161 added is marked in such a document.
+const ALIAS_ROWS: &[(&str, &str, &str)] = &[
+    (
+        ".m *= {\"1\": {\"1\": 9}}",
+        "a: &k 1\nm: {*k : {1: z}}\n",
+        "a: &k 1\nm: {*k: {1: 9}}\n",
+    ),
+    (
+        ".m[1] *= {\"1\": 9}",
+        "a: &k 1\nm: {*k : {1: z}}\n",
+        "a: &k 1\nm: {*k: {1: 9}}\n",
+    ),
+    (
+        ".m[1] = {\"1\": 5}",
+        "a: &k 1\nm: {*k : {1: z}}\n",
+        "a: &k 1\nm: {*k: {1: 5}}\n",
+    ),
+    (
+        ".m[\"1\"] *= {\"1\": 9}",
+        "a: &k 1\nm: {*k : {1: z}}\n",
+        "a: &k 1\nm: {*k: {1: 9}}\n",
+    ),
+    (
+        ".m *=? {\"1\": {\"1\": 9}}",
+        "a: &k 1\nm: {*k : {1: z}}\n",
+        "a: &k 1\nm: {*k: {1: 9}}\n",
+    ),
+    (
+        ".m *=d {\"1\": {\"1\": 9}}",
+        "a: &k 1\nm: {*k : {1: z}}\n",
+        "a: &k 1\nm: {*k: {1: 9}}\n",
+    ),
+    (
+        ".m *=+ {\"1\": {\"1\": 9}}",
+        "a: &k 1\nm: {*k : {1: z}}\n",
+        "a: &k 1\nm: {*k: {1: 9}}\n",
+    ),
+    (
+        ".m *=c {\"1\": {\"1\": 9}}",
+        "a: &k 1\nm: {*k : {1: z}}\n",
+        "a: &k 1\nm: {*k: {1: 9}}\n",
+    ),
+    (
+        ".m *= {\"b\": {\"1\": 9}}",
+        "a: &k b\nm: {*k : {1: z}}\n",
+        "a: &k b\nm: {*k: {1: 9}}\n",
+    ),
+    (
+        ".m *=? {\"1\": {}}",
+        "x: &x {1: a}\nm: {<<: *x, 3: c}\n",
+        "x: &x {1: a}\nm: {1: {}, 3: c}\n",
+    ),
+    (
+        ".m *= {\"1\": {\"1\": 9}}",
+        "m: {<<: {1: {1: a}}, 3: c}\n",
+        "m: {1: {1: 9}, 3: c}\n",
+    ),
+    (
+        ".m *=? {\"1\": {\"1\": 9}}",
+        "m: {<<: {1: {1: a}}, 3: c}\n",
+        "m: {1: {1: 9}, 3: c}\n",
+    ),
+    (
+        ".m *= {\"1\": {\"1\": 9}}",
+        "m: {<<: [{1: {1: a}}], 3: c}\n",
+        "m: {1: {1: 9}, 3: c}\n",
+    ),
+];
+
 /// `(filter, input, output here)`: rows still left as before, where yq differs (the gap
 /// `limitations.md` records): a key beside which yq adds a second one of the same text, an anchored,
 /// tagged held key (an anchor is also kept, where only the new key is at issue), a document that writes a key twice, a key `*=?` creates (yq
@@ -369,6 +441,11 @@ fn a_key_in_a_slot_a_text_step_names_is_a_string_8161() -> Result<()> {
 #[test]
 fn a_key_yq_prints_bare_stays_bare_8161() -> Result<()> {
     assert_rows(HELD_ROWS)
+}
+
+#[test]
+fn an_alias_or_merge_key_document_is_marked_as_before_8161() -> Result<()> {
+    assert_rows(ALIAS_ROWS)
 }
 
 #[test]

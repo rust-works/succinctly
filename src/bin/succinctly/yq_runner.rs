@@ -4172,16 +4172,17 @@ impl LiteralKeys {
     /// [`KeyShape::mark`] on the node at the write's path. `+=` on a sequence appends the value as
     /// one new element (`.m += {"1": 5}` over `m: [1]`), whose keys are all the value's own
     /// (#8161); an appended sequence is [`KeyShape::Opaque`] and marks nothing. In a document
-    /// that writes a key twice (`repeats`), a held key is left alone whatever the write.
+    /// [`mark_string_keys`] marks as before #8161 (`as_before`), a held key is left alone
+    /// whatever the write.
     fn mark(
         &self,
         result: &OwnedValue,
         tree: &mut CommentTree,
         pristine: Option<&OwnedValue>,
-        repeats: bool,
+        as_before: bool,
     ) {
         let how = match self.how {
-            KeyWrite::Add | KeyWrite::Merge { .. } if repeats => KeyWrite::Other,
+            KeyWrite::Add | KeyWrite::Merge { .. } if as_before => KeyWrite::Other,
             how => how,
         };
         match (result, pristine) {
@@ -4281,26 +4282,32 @@ fn mark_string_keys(
     result: &OwnedValue,
     tree: &mut CommentTree,
     targets: &[WriteTarget],
+    expands_keys: impl FnOnce() -> bool,
 ) {
     if !targets.iter().any(WriteTarget::may_create_string_key) {
         return;
     }
     let relative: Vec<(&[PathStep], &WriteTarget)> =
         targets.iter().map(|t| (t.path.as_slice(), t)).collect();
-    let repeats = writes_a_key_twice(pristine);
-    mark_written_keys(Some(pristine), result, tree, &relative, repeats);
+    // #8161: a key is marked over or under a held one only where its text names the node yq
+    // matches it with. It does not where `pristine` holds a key the document does not: the text
+    // of an alias used as a key (`*k : v`), which yq does not match, or a member a merge key
+    // brings in (`<<: {1: a}`). Nor under a key written twice, whose entries share one tree. A
+    // document with any alias, merge key or repeated key keeps the earlier behaviour.
+    let as_before = expands_keys() || writes_a_key_twice(pristine);
+    mark_written_keys(Some(pristine), result, tree, &relative, as_before);
 }
 
 /// [`mark_string_keys`] at one node: `pristine` is the node before the write (`None` for one the
 /// write created or replaced), `targets` the writes still to descend, each with the steps left.
-/// `repeats` says the document writes some key twice ([`writes_a_key_twice`]), where only the
-/// steps that name a node by its own kind are followed.
+/// `as_before` says the document has an alias, a merge key or a key written twice (see
+/// [`mark_string_keys`]), where only the steps that name a node by its own kind are followed.
 fn mark_written_keys(
     pristine: Option<&OwnedValue>,
     result: &OwnedValue,
     tree: &mut CommentTree,
     targets: &[(&[PathStep], &WriteTarget)],
-    repeats: bool,
+    as_before: bool,
 ) {
     let here = || {
         targets
@@ -4317,7 +4324,12 @@ fn mark_written_keys(
     let pristine = pristine.filter(|_| !replaced);
     for (_, target) in here() {
         if let Some(keys) = &target.literal_keys {
-            keys.mark(result, tree, pristine.filter(|_| !keys.replaces()), repeats);
+            keys.mark(
+                result,
+                tree,
+                pristine.filter(|_| !keys.replaces()),
+                as_before,
+            );
         }
     }
     let below = |matches: &dyn Fn(&PathStep) -> bool| -> Vec<(&[PathStep], &WriteTarget)> {
@@ -4341,7 +4353,7 @@ fn mark_written_keys(
                 // `named` below does not count it.
                 let child = below(&|step| match step {
                     PathStep::Key(k) => k == key,
-                    PathStep::Index(n) => !repeats && n.to_string() == *key,
+                    PathStep::Index(n) => !as_before && n.to_string() == *key,
                     PathStep::Each => true,
                     _ => false,
                 });
@@ -4361,7 +4373,7 @@ fn mark_written_keys(
                 }
                 let pristine_member = held.filter(|_| !new).and_then(|held| held.get(key));
                 if let Some(child_tree) = tree.field_mut_or_insert(key) {
-                    mark_written_keys(pristine_member, member, child_tree, &child, repeats);
+                    mark_written_keys(pristine_member, member, child_tree, &child, as_before);
                 } // patchcov: coverage tolerate-line reason="unreachable: an object value never has an array tree, so the child is always there (#8137)"
             }
         }
@@ -4376,7 +4388,7 @@ fn mark_written_keys(
                 let child = below(&|step| match step {
                     PathStep::Index(n) => resolve_index(*n, items.len()) == Some(i),
                     PathStep::Key(k) => {
-                        !repeats
+                        !as_before
                             && held.is_some()
                             && plain_index(k).and_then(|n| resolve_index(n, items.len())) == Some(i)
                     }
@@ -4388,7 +4400,7 @@ fn mark_written_keys(
                 }
                 let pristine_item = held.and_then(|held| held.get(i));
                 if let Some(child_tree) = tree.item_mut_or_fill(i, items.len()) {
-                    mark_written_keys(pristine_item, item, child_tree, &child, repeats);
+                    mark_written_keys(pristine_item, item, child_tree, &child, as_before);
                 } // patchcov: coverage tolerate-line reason="unreachable: an array value has an array tree of its length, a silent one or a leaf, so the slot is always there (#8137)"
             }
         }
@@ -11192,7 +11204,9 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                     })
                 });
         if let Some((pristine, _)) = presentation_sync_ctx.as_ref().filter(|_| lone_write) {
-            mark_string_keys(pristine, &v, &mut comments, &write_targets);
+            mark_string_keys(pristine, &v, &mut comments, &write_targets, || {
+                has_aliases || succinctly::yaml::may_hold_merge_keys(cursor)
+            });
         }
         let comments = if presentation_sync_ctx.is_some() {
             without_scalar_root_head_after_bom(&cursor, &v, comments)
