@@ -310,6 +310,13 @@ pub(crate) trait Source {
     /// The bytes of file `file` the source holds from `offset` on: at least `want` of them where
     /// the file has that many and the source can hold them, and whether they run to the file's end.
     fn held(&mut self, file: usize, offset: usize, want: usize) -> Held<'_>;
+    /// Whether file `file` fails to open as the reader reaches it, asked once, then (#8114): jq's
+    /// `fopen` returned NULL, so `current_filename` names the file from there on, `current_input`
+    /// is NULL, and no byte of it is read nor is it ever closed. The source says what jq says of
+    /// the file now. No source but the files read as they are reached knows of one.
+    fn open_fails(&mut self, _file: usize) -> bool {
+        false
+    }
 }
 
 /// What a [`Source`] holds of a file from where the reader stands.
@@ -387,6 +394,9 @@ pub(crate) struct Session<T: Tokens = Values> {
     /// makes: at the call that read the last byte of the buffer that met the end and returned a
     /// value there.
     ended_171: Option<Position>,
+    /// The last file `fgets` reached did not open ([`Source::open_fails`]): it is named, with line
+    /// 0, though no file is open, until the next file opens.
+    failed_open: bool,
 }
 
 /// How jq's `--slurp` loop reads ([`Session::with_slurp`], #7987, step 9b).
@@ -455,6 +465,7 @@ impl<T: Tokens> Session<T> {
             slurp: None,
             closing: false,
             ended_171: None,
+            failed_open: false,
         }
     }
 
@@ -471,8 +482,9 @@ impl<T: Tokens> Session<T> {
 
     /// What `input_filename` and `input_line_number` answer here.
     pub(crate) fn position(&self) -> Position {
+        let named = self.input.is_some() || self.failed_open;
         Position {
-            file: self.input.map(|_| self.next_file - 1),
+            file: named.then(|| self.next_file - 1),
             line: self.current_line,
         }
     }
@@ -497,7 +509,10 @@ impl<T: Tokens> Session<T> {
             }
             if self.next_file < files {
                 self.next_file += 1;
-                self.input = Some(OpenFile {
+                // `fopen` failed (#8114): the file is named from here, with no input to read, so the
+                // buffer is empty and, at the last file, the last.
+                self.failed_open = source.open_fails(self.next_file - 1);
+                self.input = (!self.failed_open).then_some(OpenFile {
                     offset: 0,
                     eof: false,
                 });

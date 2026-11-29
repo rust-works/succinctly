@@ -96,6 +96,10 @@ impl Source for Box<dyn StreamSource> {
     fn held(&mut self, file: usize, offset: usize, want: usize) -> Held<'_> {
         (**self).held(file, offset, want)
     }
+
+    fn open_fails(&mut self, file: usize) -> bool {
+        (**self).open_fails(file)
+    }
 }
 
 impl StreamSource for Box<dyn StreamSource> {
@@ -229,12 +233,23 @@ impl Source for ChunkedSources {
         0
     }
 
+    /// The tail's last failure, when it is a source of its own: the file named last, which did
+    /// not open (#6004). jq names it from its failed open on, at line 0, and never closes it, so
+    /// what the reader returns at the end of the stream (the fault a token left open across the
+    /// files ends in, the end of input) is placed there (#8114). Files that failed before the last
+    /// are no sources here: they are said as the next source opens.
+    fn open_fails(&mut self, file: usize) -> bool {
+        let fails = self.tail_is_source && file == self.openers.len();
+        if fails {
+            self.report_tail();
+        }
+        fails
+    }
+
     fn held(&mut self, file: usize, offset: usize, want: usize) -> Held<'_> {
         if file >= self.openers.len() {
-            // What a missing last file says is said on the read that reaches it.
-            for report in self.tail.drain(..) {
-                report();
-            }
+            // Not asked for a last file that did not open ([`Self::open_fails`]); read as empty.
+            self.report_tail();
             return Held {
                 bytes: &[],
                 to_end: true,
@@ -296,6 +311,15 @@ impl Source for ChunkedSources {
         Held {
             bytes: &self.buf[from..],
             to_end,
+        }
+    }
+}
+
+impl ChunkedSources {
+    /// What a missing last file says, said when the reader reaches it.
+    fn report_tail(&mut self) {
+        for report in self.tail.drain(..) {
+            report();
         }
     }
 }
