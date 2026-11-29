@@ -17680,12 +17680,7 @@ fn eval_single_pipe<S: EvalSemantics, V: DocumentValue>(
         let declined = ReemitDeclined::raise(nested, exprs);
         let result = eval_single_pipe_stages::<S, V>(exprs, whole, value.clone(), optional, cursor);
         drop(declined);
-        // #8164: a metadata write's `=` is the sink route's rule too, asked only once the pipe
-        // came back empty, so a pipe with outputs pays nothing for it.
-        if generic_result_is_empty(&result)
-            && (at.is_some() || yq_empty_list_stage::<S>(exprs).is_some())
-            && !reemit_declined(exprs)
-        {
+        if at.is_some() && generic_result_is_empty(&result) && !reemit_declined(exprs) {
             return collect_each_generic::<S, V>(whole.get(exprs), value, optional, cursor);
         }
         return result;
@@ -24505,7 +24500,7 @@ fn eval_each_pipe_generic<S: EvalSemantics, V: DocumentValue>(
     // nothing. Only the pipe as written is asked, not a rest a driver derived for one value of an
     // earlier stage: the emptiness is the whole context list's.
     if tail.is_whole() && !take_reemit_suppression() {
-        if let Some(at) = yq_empty_list_stage::<S>(tail.stages()) {
+        if let Some(at) = yq_reemit_stage::<S>(tail.stages()) {
             // A pipe nested as a stage of one that runs it per node, or such a pipe's rest for one
             // node (#8101): that pipe answers the emptiness of its whole list, for this pipe and
             // any pipe nested in it, so this runs flat and asks nothing.
@@ -24540,7 +24535,7 @@ fn eval_each_pipe_generic<S: EvalSemantics, V: DocumentValue>(
             {
                 let mut flat: Vec<Expr> = Vec::new();
                 yq_flatten_pipe_stages(tail.stages(), &mut flat);
-                return match yq_empty_list_stage::<S>(&flat) {
+                return match yq_reemit_stage::<S>(&flat) {
                     Some(at) => eval_yq_empty_context_pipe::<S, V>(
                         RestTail::unowned(&flat),
                         None,
@@ -24711,62 +24706,6 @@ fn yq_reemit_stage<S: EvalSemantics>(stages: &[Expr]) -> Option<usize> {
     (1..stages.len()).find(|&i| yq_stage_can_reemit(&stages[i]))
 }
 
-/// [`yq_reemit_stage`], or the first metadata write's `=` after the head ([`yq_meta_write_rhs`],
-/// #8164), whichever comes first: the stages the empty-list rule of the generic pipe asks about
-/// ([`eval_yq_empty_context_pipe`]). Allocation-free: it runs on every yq pipe.
-fn yq_empty_list_stage<S: EvalSemantics>(stages: &[Expr]) -> Option<usize> {
-    if S::TAG != EvalTag::Yq {
-        return None;
-    }
-    (1..stages.len())
-        .find(|&i| yq_stage_can_reemit(&stages[i]) || yq_meta_write_rhs(&stages[i]).is_some())
-}
-
-/// The right side of a metadata write's `=` (`PATH line_comment = E`, `style`, `anchor`, `alias`,
-/// `tag`, ...; not a key rename, not `|=`), which yq evaluates over the stage's whole context list
-/// before it looks at the left side, so over an empty list too (#8160, #8164): yq's
-/// `assignCommentsOperator`, `assignStyleOperator` and their siblings read the right side over
-/// the context and raise its error, and only then find no target. A key rename is `=` on the
-/// key nodes, whose right side yq evaluates once per target, so over none never.
-fn yq_meta_write_rhs(stage: &Expr) -> Option<&Expr> {
-    match unwrap_paren(stage) {
-        Expr::MetaAssign {
-            slot,
-            value,
-            is_update: false,
-            ..
-        } if !matches!(slot, MetaSlot::KeyName) => Some(value),
-        _ => None,
-    }
-}
-
-/// The error a metadata write's right side ([`yq_meta_write_rhs`]) raises over an empty context
-/// list, as yq raises it (#8160, #8164), or `None` when it answers (the write then writes nothing,
-/// and the stages after it see the empty list).
-fn yq_meta_write_raises_over_empty_list<S: EvalSemantics, V: DocumentValue>(
-    rhs: &Expr,
-    optional: bool,
-    cur: &core::cell::Cell<YqContextTag>,
-) -> Option<Control> {
-    let mut flat: Vec<Expr> = Vec::new();
-    yq_flatten_pipe_stages(core::slice::from_ref(rhs), &mut flat);
-    collect_yq_context::<S, V>(&flat, &[], optional, cur).err()
-}
-
-/// Whether `control` is what an `error(m)` raised (its payload, or `aborted` for a message with
-/// no answer): the only errors the per-value routes raise for a metadata write over an empty list
-/// (#8164). A builtin's own refusal of the node the empty-list rule builds may be one yq does not
-/// make there (`.b line_comment = ([] | from_yaml)` raises `EOF` here, where yq writes nothing).
-fn raised_by_error_builtin(control: &Control) -> bool {
-    matches!(
-        control,
-        Control::Error(EvalError {
-            value: crate::jq::EvalErrorPayload::Value(_),
-            ..
-        })
-    )
-}
-
 /// Whether `stage` is a pipe nested as a stage (through parentheses) that may re-emit as the pipe as
 /// written ([`yq_reemit_stage`]), or whose head is one (#8101): the empty-result check of
 /// [`eval_single_pipe`] would answer it again for each node a route hands it. Allocation-free.
@@ -24821,17 +24760,11 @@ fn eval_yq_empty_context_pipe<S: EvalSemantics, V: DocumentValue>(
         return flow;
     }
     for at in first_at..exprs.len() {
-        // #8164: a metadata write's `=` over an empty list raises its right side's error there,
-        // as yq does (`select(.z) | .b line_comment = error("x")` raises `x`), and otherwise
-        // writes nothing, so the stages after it are asked in turn.
-        let meta_rhs = yq_meta_write_rhs(&exprs[at]);
-        let head = match meta_rhs {
-            Some(_) => None,
-            None if !yq_stage_can_reemit(&exprs[at]) => continue,
-            None => match yq_empty_input_reemit(&exprs[at]) {
-                Some(head) => Some(head),
-                None => continue,
-            },
+        if !yq_stage_can_reemit(&exprs[at]) {
+            continue;
+        }
+        let Some(head) = yq_empty_input_reemit(&exprs[at]) else {
+            continue;
         };
         // Did the context reaching stage `at` hold anything? Asked of the stages before it alone,
         // so a `with_dtf` scope among them is declined as it is in the whole pipe (#8076).
@@ -24861,17 +24794,6 @@ fn eval_yq_empty_context_pipe<S: EvalSemantics, V: DocumentValue>(
         if context_seen {
             continue;
         }
-        // `None` only for a metadata write.
-        let Some(head) = head else {
-            let cur = core::cell::Cell::new(YqContextTag::default());
-            let raised = meta_rhs
-                .and_then(|rhs| yq_meta_write_raises_over_empty_list::<S, V>(rhs, optional, &cur))
-                .filter(raised_by_error_builtin);
-            if let Some(control) = raised {
-                return Flow::Escaped(control);
-            }
-            continue;
-        };
         let mut stages = vec_with_capacity(exprs.len() - at);
         stages.push(head);
         stages.extend(exprs[at + 1..].iter().cloned());
@@ -25646,6 +25568,44 @@ enum YqListStage<'a> {
     /// evaluates `m` once over the whole context and raises its first answer, or `aborted` when it
     /// gives none. Over an empty list the stage is the empty-list rule's (#8096), as before.
     Error,
+    /// A metadata write's `=` whose right side may raise ([`yq_meta_write_may_raise`]), over a list
+    /// without `EvaluateTogether` (#8164): real yq's `assignCommentsOperator`, `assignStyleOperator`
+    /// and their siblings evaluate the right side over the whole context list before they look at
+    /// the left side, so over an empty list too, and raise its error (`ea '.z[] | .b line_comment =
+    /// error("x")'` raises `x`). The walk owns it only to see that list: over one with nodes the
+    /// stage runs per node as before.
+    MetaEmpty,
+}
+
+/// Whether `stage` is a metadata write's `=` ([`YqListStage::MetaEmpty`]; not a key rename, not
+/// `|=`) whose right side holds an `error(...)`, the one error raised over an empty list (#8164).
+/// Allocation-free, and a walk of the right side only for a metadata write.
+fn yq_meta_write_may_raise(stage: &Expr) -> bool {
+    match unwrap_paren(stage) {
+        Expr::MetaAssign {
+            slot,
+            value,
+            is_update: false,
+            ..
+        } if !matches!(slot, MetaSlot::KeyName) => {
+            crate::jq::walk::any_subexpr(value, &mut |e| matches!(e, Expr::Error(Some(_))))
+        }
+        _ => false,
+    }
+}
+
+/// Whether `control` is what an `error(m)` raised (its payload, or `aborted` for a message with
+/// no answer): the only errors a [`YqListStage::MetaEmpty`] stage raises over an empty list
+/// (#8164). A builtin's own refusal of the node the empty-list rule builds may be one yq does not
+/// make there (`.b line_comment = ([] | from_yaml)` raises `EOF` here, where yq writes nothing).
+fn raised_by_error_builtin(control: &Control) -> bool {
+    matches!(
+        control,
+        Control::Error(EvalError {
+            value: crate::jq::EvalErrorPayload::Value(_),
+            ..
+        })
+    )
 }
 
 /// Whether the walk takes an assignment's right side over the list (#7137): there is a slot to hand
@@ -25746,6 +25706,12 @@ fn yq_list_stage_over(
             && (!yq_error_reads_position(stage) || stages[..i].iter().all(yq_stage_keeps_position))
         {
             found = Some((i, YqListStage::Error));
+            break;
+        }
+        // #8164: a metadata write whose right side may raise, past the head (or at it over an
+        // empty list), where the list lost `EvaluateTogether` (the flag's own rule is #8148's).
+        if !together && (i > 0 || !errors) && yq_meta_write_may_raise(stage) {
+            found = Some((i, YqListStage::MetaEmpty));
             break;
         }
         if together {
@@ -25946,16 +25912,41 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
     // The stage is asked again over the empty list itself, where only a stage that has a rule of
     // its own for one is picked (a union, a once-built stage, a `with_dtf`), so a stage that already
     // sees the list it was given (`at == 0`) is that rule's and is not asked again.
-    if context.is_empty() && at > 0 {
+    if context.is_empty() && (at > 0 || matches!(kind, YqListStage::MetaEmpty)) {
         // #8160: a metadata write's right side is still evaluated over the empty list, and its
         // error raised, as yq does (`select(.z) | .b line_comment = error("x")` raises `x`); an
         // answer writes nothing, so the rule below keeps it. A key rename's (and `=`'s) right side
         // is not: yq resolves the left side first and finds no target (#8148).
-        if let (YqListStage::Assign, Some(rhs)) = (kind, yq_meta_write_rhs(&stages[at])) {
-            if let Some(control) = yq_meta_write_raises_over_empty_list::<S, V>(rhs, optional, cur)
-            {
-                return Flow::Escaped(control);
+        if let (
+            YqListStage::Assign,
+            Expr::MetaAssign {
+                slot, value: rhs, ..
+            },
+        ) = (kind, &stages[at])
+        {
+            if !matches!(slot, MetaSlot::KeyName) {
+                let mut flat: Vec<Expr> = Vec::new();
+                yq_flatten_pipe_stages(core::slice::from_ref(&**rhs), &mut flat);
+                if let Err(control) = collect_yq_context::<S, V>(&flat, &[], optional, cur) {
+                    return Flow::Escaped(control);
+                }
+                // The write writes nothing over the empty list: the stages after it see that list.
+                return eval_yq_context_pipe::<S, V>(&stages[at + 1..], &[], optional, cur, sink);
             }
+        }
+        // #8164: the same for a list without `EvaluateTogether`, raising only an `error(...)`'s
+        // error, which yq raises there too; anything else is the empty-list rule's, as before.
+        if let (YqListStage::MetaEmpty, Expr::MetaAssign { value: rhs, .. }) =
+            (kind, unwrap_paren(&stages[at]))
+        {
+            let mut flat: Vec<Expr> = Vec::new();
+            yq_flatten_pipe_stages(core::slice::from_ref(&**rhs), &mut flat);
+            if let Err(control) = collect_yq_context::<S, V>(&flat, &[], optional, cur) {
+                if raised_by_error_builtin(&control) {
+                    return Flow::Escaped(control);
+                }
+            }
+            return eval_yq_context_pipe::<S, V>(&stages[at + 1..], &[], optional, cur, sink);
         }
         return eval_yq_context_pipe::<S, V>(&stages[at..], &[], optional, cur, sink);
     }
@@ -26031,6 +26022,10 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
         }
         YqListStage::Error => {
             return error_over_list::<S, V>(&stages[at], &context, optional, cur, sink);
+        }
+        // #8164: a list with nodes runs the write per node, as it did before the walk saw it.
+        YqListStage::MetaEmpty => {
+            return eval_yq_context_pipe::<S, V>(&stages[at..], &context, optional, cur, sink);
         }
     };
     drop(declined);
@@ -26808,16 +26803,11 @@ fn reemit_over_empty_context_list<S: EvalSemantics, V: DocumentValue>(
     sink: &mut dyn Sink<V>,
 ) -> Flow {
     for at in 0..stages.len() {
-        // #8164: a metadata write's `=` raises its right side's error over the empty list, as in
-        // the generic pipe's rule ([`eval_yq_empty_context_pipe`]), and otherwise writes nothing.
-        let meta_rhs = yq_meta_write_rhs(&stages[at]);
-        let head = match meta_rhs {
-            Some(_) => None,
-            None if !yq_stage_can_reemit(&stages[at]) => continue,
-            None => match yq_empty_input_reemit(&stages[at]) {
-                Some(head) => Some(head),
-                None => continue,
-            },
+        if !yq_stage_can_reemit(&stages[at]) {
+            continue;
+        }
+        let Some(head) = yq_empty_input_reemit(&stages[at]) else {
+            continue;
         };
         let empty = if at == 0 {
             inputs.is_empty()
@@ -26832,16 +26822,6 @@ fn reemit_over_empty_context_list<S: EvalSemantics, V: DocumentValue>(
         if !empty {
             continue;
         }
-        // `None` only for a metadata write.
-        let Some(head) = head else {
-            let raised = meta_rhs
-                .and_then(|rhs| yq_meta_write_raises_over_empty_list::<S, V>(rhs, optional, cur))
-                .filter(raised_by_error_builtin);
-            if let Some(control) = raised {
-                return Flow::Escaped(control);
-            }
-            continue;
-        };
         let mut reemitted: Vec<Expr> = vec_with_capacity(stages.len() - at);
         reemitted.push(head);
         reemitted.extend(stages[at + 1..].iter().cloned());
