@@ -55687,7 +55687,8 @@ mod issue_1349_inplace_presentation {
     /// newly-added lines with no coverage of their own, and because a JSON
     /// `-i` file is exactly what must *not* drift onto the YAML route.
     ///
-    /// All three answers are byte-identical to the pre-#1349 binary.
+    /// All three answers were byte-identical to the pre-#1349 binary; #8172
+    /// keeps the file the `--doc 1` row used to truncate.
     #[test]
     fn test_yq_inplace_json_arm_keeps_doc_filter_and_halt_1349() -> Result<()> {
         let json = "{\"a\":1,\"b\":2}";
@@ -55706,8 +55707,8 @@ mod issue_1349_inplace_presentation {
         assert_eq!(std::fs::read_to_string(file.path())?, "a: 9\nb: 2\n");
 
         // `--doc 1` selects nothing -- `parse_input` yields exactly one
-        // document for JSON -- so the filter's `continue` fires and the file
-        // is truncated, the same way any legitimately-empty `-i` output is.
+        // document for JSON -- so the file holds no selected document and
+        // keeps its bytes (#8172; it was truncated before).
         let mut file = NamedTempFile::new()?;
         write!(file, "{json}")?;
         let out = Command::new(env!("CARGO_BIN_EXE_succinctly"))
@@ -55718,7 +55719,7 @@ mod issue_1349_inplace_presentation {
             .stdin(Stdio::null())
             .output()?;
         assert!(out.status.success());
-        assert_eq!(std::fs::read_to_string(file.path())?, "");
+        assert_eq!(std::fs::read_to_string(file.path())?, json);
 
         // A halt leaves the file byte-identical (#791), unlike an ordinary
         // empty result above.
