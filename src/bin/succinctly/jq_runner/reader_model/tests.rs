@@ -1622,3 +1622,51 @@ fn the_streaming_parser_reads_as_jq_1_7_1s_own_7987() {
     );
     assert_eq!(differ, 0);
 }
+
+/// #8123: after a mark that breaks off, the profile's reading of every `--seq` record (#7718) is jq
+/// 1.8.2's, wipe included: the last buffer's record is read as not the last, and the empty read
+/// after it, whose call begins with `parser_reset`, wipes what it leaves open. Without the mark the
+/// reading is the plain exception, and with no RS jq 1.7.1 reads the record itself (its own
+/// answer, the warning). Each row is what both releases, or the one the profile follows, print
+/// (`--seq -c .`, captured from `/usr/bin/jq` 1.7.1 and `/opt/homebrew/bin/jq` 1.8.2).
+#[test]
+fn a_broken_marks_last_record_is_read_as_jq_1_8_2_reads_it_8123() {
+    const SEQ: ReadMode = ReadMode { seq: true };
+    let answers = |text: &[u8]| -> Vec<String> {
+        let mut reads = Vec::new();
+        ReaderState::start(SEQ).read_to_end(&[text], &JQ_READER, SEQ, |read| reads.push(read));
+        reads
+            .iter()
+            .map(|read| match read.item {
+                Item::Value(span) => {
+                    String::from_utf8_lossy(&text[span.start..span.end]).into_owned()
+                }
+                Item::Fault(fault) => fault.message(),
+                Item::End => String::from("end"),
+            })
+            .collect()
+    };
+    // Both releases: `1` alone.
+    assert_eq!(answers(b"\xef\xbb\x1e1\n\x1e2"), ["1", "end"]);
+    assert_eq!(answers(b"\xef\xbb\x1e[1]\n\x1e{\"a\":"), ["[1]", "end"]);
+    assert_eq!(answers(b"\xef\xbb\x1e[1]\n\x1e\"ab"), ["[1]", "end"]);
+    // The exception without a mark (jq 1.8.2), and with one when the record completes.
+    assert_eq!(
+        answers(b"\x1e1\n\x1e2"),
+        [
+            "1",
+            "Potentially truncated top-level numeric value at EOF at line 2, column 2",
+            "end"
+        ]
+    );
+    assert_eq!(answers(b"\xef\x1e1\n\x1e[1,2]"), ["1", "[1,2]", "end"]);
+    // No RS: jq 1.7.1's own reading (jq 1.8.2's extra call wipes the `2`).
+    assert_eq!(
+        answers(b"\xef\xbb1 2"),
+        [
+            "1",
+            "Potentially truncated top-level numeric value at EOF at line 1, column 3",
+            "end"
+        ]
+    );
+}

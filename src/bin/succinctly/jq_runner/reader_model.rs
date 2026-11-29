@@ -310,6 +310,13 @@ pub(crate) trait Source {
     /// The bytes of file `file` the source holds from `offset` on: at least `want` of them where
     /// the file has that many and the source can hold them, and whether they run to the file's end.
     fn held(&mut self, file: usize, offset: usize, want: usize) -> Held<'_>;
+    /// Whether file `file` fails to open as the reader reaches it, asked once, then (#8114): jq's
+    /// `fopen` returned NULL, so `current_filename` names the file from there on, `current_input`
+    /// is NULL, and no byte of it is read nor is it ever closed. The source says what jq says of
+    /// the file now. No source but the files read as they are reached knows of one.
+    fn open_fails(&mut self, _file: usize) -> bool {
+        false
+    }
 }
 
 /// What a [`Source`] holds of a file from where the reader stands.
@@ -380,13 +387,16 @@ pub(crate) struct Session<T: Tokens = Values> {
     reads: usize,
     /// jq's `--slurp` loop, until it returns its array ([`Session::with_slurp`]).
     slurp: Option<Slurp>,
-    /// The empty read jq 1.8.2's slurp loop makes after the last file met its end is this call's
-    /// next read ([`Slurp::reads_to_close`]).
+    /// The empty read jq 1.8.2 makes after the last file met its end is the next read: its slurp
+    /// loop's ([`Slurp::reads_to_close`]), or under `--seq` after a mark that broke off (#8123).
     closing: bool,
     /// Where jq 1.7.1's slurp loop returned its array, when it ended before the empty read jq 1.8.2's
     /// makes: at the call that read the last byte of the buffer that met the end and returned a
     /// value there.
     ended_171: Option<Position>,
+    /// The last file `fgets` reached did not open ([`Source::open_fails`]): it is named, with line
+    /// 0, though no file is open, until the next file opens.
+    failed_open: bool,
 }
 
 /// How jq's `--slurp` loop reads ([`Session::with_slurp`], #7987, step 9b).
@@ -455,6 +465,7 @@ impl<T: Tokens> Session<T> {
             slurp: None,
             closing: false,
             ended_171: None,
+            failed_open: false,
         }
     }
 
@@ -471,8 +482,9 @@ impl<T: Tokens> Session<T> {
 
     /// What `input_filename` and `input_line_number` answer here.
     pub(crate) fn position(&self) -> Position {
+        let named = self.input.is_some() || self.failed_open;
         Position {
-            file: self.input.map(|_| self.next_file - 1),
+            file: named.then(|| self.next_file - 1),
             line: self.current_line,
         }
     }
@@ -497,7 +509,10 @@ impl<T: Tokens> Session<T> {
             }
             if self.next_file < files {
                 self.next_file += 1;
-                self.input = Some(OpenFile {
+                // `fopen` failed (#8114): the file is named from here, with no input to read, so the
+                // buffer is empty and, at the last file, the last.
+                self.failed_open = source.open_fails(self.next_file - 1);
+                self.input = (!self.failed_open).then_some(OpenFile {
                     offset: 0,
                     eof: false,
                 });
@@ -737,6 +752,22 @@ impl<T: Tokens> Session<T> {
                         Next::None => {
                             if is_last && !has_more {
                                 on(Answer::Read(self.read(Item::End)), &mut reading);
+                                is_last = false;
+                            } else if is_last && has_more && reading.malformed_bom() {
+                                // #8123: jq 1.7.1 ends here, at an empty record first in its last
+                                // buffer (#2998), and the profile reads on as jq 1.8.2 does
+                                // (#7718). jq 1.8.2 reads on because that buffer is not its last:
+                                // its last is the empty read after it, whose `jv_parser_next`
+                                // begins, after a mark that broke off, with `parser_reset`, so
+                                // the record the rest of the buffer leaves open is wiped and the
+                                // end of input reports nothing. The exception is that reading,
+                                // wipe included: the rest of the buffer is read as not the last,
+                                // and the empty read after it is. That read closes nothing jq
+                                // 1.7.1 names, whose stream ended here with the file open, and
+                                // jq 1.8.2 keeps a closed file's name: the end of input is placed
+                                // in the file (#7607), as both name it.
+                                reading.read_rest_as_partial();
+                                self.closing = true;
                                 is_last = false;
                             }
                         }

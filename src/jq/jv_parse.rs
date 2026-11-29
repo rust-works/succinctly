@@ -1084,6 +1084,14 @@ impl<'a, T: Tokens> JvParser<'a, T> {
         self.partial = is_partial;
     }
 
+    /// The rest of the buffer is not the last one (`curr_buf_is_partial`): what it leaves open
+    /// waits for the next buffer instead of meeting the end of input. The reader model's
+    /// `--seq` exception reads a last buffer on this way after a mark that breaks off (#8123),
+    /// as jq 1.8.2, whose last buffer is the empty read after it, reads it.
+    pub(crate) fn read_rest_as_partial(&mut self) {
+        self.partial = true;
+    }
+
     /// `parser_reset`: `line`, `column`, the buffer, `eof`, the mark and `last_ch_was_ws` are
     /// untouched.
     fn reset(&mut self) {

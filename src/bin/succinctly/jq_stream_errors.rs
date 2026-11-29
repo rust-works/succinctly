@@ -96,6 +96,10 @@ impl Source for Box<dyn StreamSource> {
     fn held(&mut self, file: usize, offset: usize, want: usize) -> Held<'_> {
         (**self).held(file, offset, want)
     }
+
+    fn open_fails(&mut self, file: usize) -> bool {
+        (**self).open_fails(file)
+    }
 }
 
 impl StreamSource for Box<dyn StreamSource> {
@@ -229,12 +233,23 @@ impl Source for ChunkedSources {
         0
     }
 
+    /// The tail's last failure, when it is a source of its own: the file named last, which did
+    /// not open (#6004). jq names it from its failed open on, at line 0, and never closes it, so
+    /// what the reader returns at the end of the stream (the fault a token left open across the
+    /// files ends in, the end of input) is placed there (#8114). Files that failed before the last
+    /// are no sources here: they are said as the next source opens.
+    fn open_fails(&mut self, file: usize) -> bool {
+        let fails = self.tail_is_source && file == self.openers.len();
+        if fails {
+            self.report_tail();
+        }
+        fails
+    }
+
     fn held(&mut self, file: usize, offset: usize, want: usize) -> Held<'_> {
         if file >= self.openers.len() {
-            // What a missing last file says is said on the read that reaches it.
-            for report in self.tail.drain(..) {
-                report();
-            }
+            // Not asked for a last file that did not open ([`Self::open_fails`]); read as empty.
+            self.report_tail();
             return Held {
                 bytes: &[],
                 to_end: true,
@@ -296,6 +311,15 @@ impl Source for ChunkedSources {
         Held {
             bytes: &self.buf[from..],
             to_end,
+        }
+    }
+}
+
+impl ChunkedSources {
+    /// What a missing last file says, said when the reader reaches it.
+    fn report_tail(&mut self) {
+        for report in self.tail.drain(..) {
+            report();
         }
     }
 }
@@ -370,7 +394,14 @@ impl<S: AsRef<[(Option<usize>, Vec<u8>)]>> Reader<MemorySources<S>> {
 impl<S: StreamSource> Reader<S> {
     /// The plain reader over `source`: `--stream`, or `--stream-errors`.
     pub(crate) fn from_source(source: S) -> Self {
-        Self::reading(source, ReadMode { seq: false }, None)
+        Self::from_source_in(source, ReadMode { seq: false })
+    }
+
+    /// The reader over `source` in `mode`: [`from_source`](Self::from_source), or under `--seq`
+    /// the streaming parser in its record-sequence mode (#8114), read one read at a time as the
+    /// plain reader is.
+    pub(crate) fn from_source_in(source: S, mode: ReadMode) -> Self {
+        Self::reading(source, mode, None)
     }
 
     /// The reader over `source` in `mode`, running jq's `--slurp` loop first when `slurp` is given.
@@ -2144,10 +2175,11 @@ mod tests {
     /// #7987 step 9b: this reader, the routes' own, against the vendored jq 1.7.1 C reader over
     /// generated streams, from the case file `reader_model`'s
     /// `the_streaming_parser_reads_as_jq_1_7_1s_own_7987` reads (`STREAM_ORACLE=cases.jsonl`,
-    /// `STREAM_ORACLE_SEQ=1` for `--seq`, `STREAM_ORACLE_ERRORS=1` for `--stream-errors`): every
-    /// input with its `input_filename` and `input_line_number`, as the materializer builds it. It
-    /// prints a census and fails on a case that differs outside E2's NUL, #7522's NaN payload and,
-    /// under `--seq`, #7718's reading of every record.
+    /// `STREAM_ORACLE_SEQ=1` for `--seq`, `STREAM_ORACLE_ERRORS=1` for `--stream-errors`,
+    /// `STREAM_ORACLE_CHUNKED=1` for files read as they are reached, #8114): every input with its
+    /// `input_filename` and `input_line_number`, as the materializer builds it. It prints a census
+    /// and fails on a case that differs outside E2's NUL, #7522's NaN payload and, under `--seq`,
+    /// #7718's reading of every record.
     #[test]
     #[ignore = "reads a case file written by the vendored C reader; set STREAM_ORACLE"]
     fn the_reader_reads_as_jq_1_7_1s_own_7987() {
@@ -2156,6 +2188,7 @@ mod tests {
         };
         let seq = std::env::var_os("STREAM_ORACLE_SEQ").is_some();
         let errors = std::env::var_os("STREAM_ORACLE_ERRORS").is_some();
+        let chunked = std::env::var_os("STREAM_ORACLE_CHUNKED").is_some();
         let text = std::fs::read_to_string(path).expect("the case file");
         let (mut same, mut differ, mut nul, mut payload, mut seq_rs) = (0, 0, 0, 0, 0);
         let mut items = 0;
@@ -2199,8 +2232,23 @@ mod tests {
                 .enumerate()
                 .map(|(i, f)| (Some(i), f))
                 .collect();
-            let mut reader =
-                Reader::reading(MemorySources::new(&sources[..]), ReadMode { seq }, None);
+            // #8114: `STREAM_ORACLE_CHUNKED=1` reads the files as the routes that read one read at a
+            // time do (`--seq --stream` among them), through `ChunkedSources`.
+            let source: Box<dyn StreamSource> = if chunked {
+                let openers: Vec<Opener> = files
+                    .iter()
+                    .cloned()
+                    .map(|file| -> Opener {
+                        Box::new(move || {
+                            Ok(Box::new(std::io::Cursor::new(file)) as Box<dyn std::io::BufRead>)
+                        })
+                    })
+                    .collect();
+                Box::new(ChunkedSources::new(openers))
+            } else {
+                Box::new(MemorySources::new(sources.clone()))
+            };
+            let mut reader = Reader::from_source_in(source, ReadMode { seq });
             let mut got: Vec<String> = Vec::new();
             while got.len() < 3000 {
                 let Some(input) = reader.next_yielded() else {
