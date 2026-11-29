@@ -12415,8 +12415,10 @@ fn open_chunked_inputs(files: &[PathBuf]) -> Result<ChunkedInputs> {
                 // #8114: the first source is the one the reader opens first, so its probed handle
                 // is read on from where the probe stopped, which saves the reopen (an `lseek`, a
                 // `close` and an `open`: about 190,000 instructions, 0.6% of a `--seq --stream` run
-                // at startup).
-                let keep = at == 0 || probe_keeps_handle(&file);
+                // at startup). Only in a one-file run: with more files, the held descriptor would
+                // stay open while the probe opens the rest, and a run with one free descriptor
+                // could no longer open its second file (#7477).
+                let keep = (at == 0 && files.len() == 1) || probe_keeps_handle(&file);
                 if !keep {
                     // A path naming a held descriptor (`/dev/stdin`, `/dev/fd/7`) opens as that
                     // descriptor on macOS, sharing its offset, which the probe moved: back to where

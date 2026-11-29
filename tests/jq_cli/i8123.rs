@@ -31,10 +31,8 @@ fn stream(name: &str, records: usize) -> Vec<u8> {
     };
     let cut = if base.starts_with(b"\xef\xbb") {
         2
-    } else if base.starts_with(b"\xef") {
-        1
     } else {
-        0
+        usize::from(base.starts_with(b"\xef"))
     };
     let mut out = base[..cut].to_vec();
     for i in 0..records {
