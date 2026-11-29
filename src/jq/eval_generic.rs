@@ -26630,10 +26630,10 @@ fn left_side_has_a_path<S: EvalSemantics, V: DocumentValue>(
 ///
 /// A list whose last entry has no origin keeps the per-document answer of the stage, and so does
 /// one whose last entry is the first document of a file after the first, unless that entry is
-/// still the file's own non-`null` node. succinctly reads a comment-only file as a `null`
-/// document, where yq reads no document from it after the first file, so `yq ea 'del(.)'` over
-/// `a: 1` and a file holding only `# c` deletes `a: 1`, which removing the last entry would keep;
-/// after a write (`.a = 1 | del(.)`) the entry no longer tells.
+/// still the file's own non-`null` node. A comment-only file after the first is no document here
+/// as in yq (#8127), but a few inputs yq reads nothing from are still a `null` document (a
+/// comment-only text mixing a tab with a Unicode line break, say), and removing that one would
+/// keep the document yq deletes; after a write (`.a = 1 | del(.)`) the entry no longer tells.
 fn delete_together<S: EvalSemantics, V: DocumentValue>(
     stage: &Expr,
     context: &[YqContextItem<V>],

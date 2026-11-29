@@ -1411,9 +1411,8 @@ A union is branch-major over the list, so the walk meets its last branch's match
 `succinctly yq` answers this walk (`delete_together`) only for a target whose union branches are all literals or chains of `.` and `..` (`yq_del_walk_removes_last`).
 The walk removes every entry of the last document, as yq's `removeFromContext` does, so `(., select(di == 0)) | del(.)` over `a: 1` / `b: 2` / `c: 3` prints `b: 2` and `c: 3`.
 It does so only while every entry of that document is still the document's own node; a list where one was written or rebuilt beside another keeps the per-document answer, because yq's `sort` makes a new node and its writes do not: `yq ea '(., sort) | del(.)'` over `[2, 1]` / `[4, 3]` prints `[2, 1]`, `[4, 3]` and `[1, 2]`, and `succinctly yq` prints nothing, as on main.
-It keeps the per-document answer when the last entry is the first document of a file after the first and not that file's own non-`null` node, because succinctly reads a comment-only file as a `null` document where yq reads none after the first file: `yq ea 'del(.)'` over `a: 1` and `# c` prints nothing, and so does `succinctly yq`.
-The same per-document answer, which deletes every document, stays where yq reads a real document there: `yq ea 'del(.)'` over `a: 1` and a file holding `~`, `null`, only `---` or `# c` / `---` prints `a: 1`, and so does `yq ea '.x = 1 | del(.)'` over `a: 1` and `b: 2` (`a: 1` / `x: 1`), where `succinctly yq` prints nothing.
-A comment-only file between two others stays a `null` document: `yq ea 'del(.)'` over `a: 1`, `# c` and `b: 2` prints `a: 1`, and `succinctly yq` prints `a: 1` / `---` / `null` (and `ea -i` writes that to the first file), the read-time difference of [#8127](https://github.com/rust-works/succinctly/issues/8127).
+It keeps the per-document answer when the last entry is the first document of a file after the first and not that file's own non-`null` node, because a few inputs yq reads no document from are still a `null` document here (see "[`--eval-all` reads no document from a later comment-only file](#--eval-all-reads-no-document-from-a-later-comment-only-file-8127)").
+That per-document answer, which deletes every document, therefore stays where yq reads a real document there: `yq ea 'del(.)'` over `a: 1` and a file holding `~`, `null`, only `---` or `# c` / `---` prints `a: 1`, and so does `yq ea '.x = 1 | del(.)'` over `a: 1` and `b: 2` (`a: 1` / `x: 1`), where `succinctly yq` prints nothing.
 A kept document that is empty or holds only a comment prints as `null` (`yq ea 'del(.)'` over `# c` and `a: 1` prints `# c`, and `ea -i` writes `null` to the first file where yq keeps `# c`).
 The kept documents go through the `--eval-all` owned-value route, which writes no comment, anchor or flow style (#4380), and `ea -i` writes them to disk that way: `yq ea -i 'del(.)'` over `# lead` / `x: &a {p: 1}  # tail` / `y: *a` / `---` / `q: 1` writes `# lead`, `x: &a {p: 1} # tail` and `y: *a`, while `succinctly yq` writes `x:` / `  p: 1` / `y:` / `  p: 1`, with the anchor expanded and the comments gone.
 Still different: any other root-matching target keeps the per-document answer and deletes every document, so `yq ea 'del(select(true))'`, `del(., .a)`, `del(.c.x, .)` and `del(.. | .a, .)` keep documents that `succinctly yq` deletes.
@@ -7758,10 +7757,11 @@ does, and differs where one does not: `. as $x | [$x]` prints `- null` where yq 
 A result that is a document with no content (`# c`, an empty input) is written once, with no blank line after it, by `select`, `(.)` and `..` as by `.`.
 Under `-0` the NUL replaces the line break the header ends in (`# c<NUL>`, and a lone NUL over an empty input), as in yq; with `--colors` a comment's span keeps its break, as yq's does.
 `--eval-all` over an empty input still differs: `select(true)` prints `null` for a blank line, and `.a, filename` writes a `---` between its results.
-Not covered: `-` cannot be known to be empty before it is read, so an
+Not covered: without `--eval-all`, `-` cannot be known to be empty before it is read, so an
 empty stdin mixed with empty files reads nothing at all; and `-i` over several files edits the file each
 document came from, where yq writes the result into the first file. A file holding only comments, `---` or a line
-break is a document and is read as one. A write to a comment-only file prints the write without the comment,
+break is a document and is read as one, except where `--eval-all` reads none
+([#8127](#--eval-all-reads-no-document-from-a-later-comment-only-file-8127)). A write to a comment-only file prints the write without the comment,
 where yq keeps it above (`# c` / `a: 1`).
 
 An empty or whitespace-only JSON input is the same document ([#5478](https://github.com/rust-works/succinctly/issues/5478)), not a JSON `null`.
@@ -7773,6 +7773,24 @@ A NUL byte ends a JSON input: what precedes it is read and what follows is not, 
 An explicit `-p=json` makes `-o auto` YAML, as in yq, where `-o auto` over a `.json` file without `-p` is JSON.
 Not matched: `--eval-all` over such an input prints `null` where yq prints a blank line, and `- null` where yq prints `-` for `[.]`.
 The owned-value route it takes for a JSON input has no spelling for an empty node, as over an empty YAML input with a filter beyond a bare navigation (`ea '[.]'`).
+
+### `--eval-all` reads no document from a later comment-only file ([#8127](https://github.com/rust-works/succinctly/issues/8127))
+
+Under `--eval-all` yq sets the leading comments of the first file aside as a header and makes a document of them, and gives every later file to its YAML decoder as it is, which reads no document from one that holds only comments or blank lines: `yq ea '[.] | length'` over `a: 1` and `# c` is `1`.
+A first file that starts with a byte-order mark is read the same way, a CSV or TSV file with no record is no document wherever it stands, and a run that read none evaluates once against one empty document.
+`---`, `~` and `null` are documents, and under `--header-preprocess=false` yq makes a document of every file that holds a byte.
+`succinctly yq` follows those rules (`eval_all_reads_no_document`), pinned against yq v4.53.3 in `tests/yq_cli/i8127.rs`.
+
+Still different:
+- Under `-N`, a later file's `---` document prints no line, where yq prints a blank one ([#8154](https://github.com/rust-works/succinctly/issues/8154)): `yq ea -N .` over `a: 1` and `---` prints `a: 1` and a blank line, and `succinctly yq` prints `a: 1`.
+  With a blank or byte-order-mark comment file also in the list, the `null` once read from that file printed the line by accident, so `yq ea -N .` over `a: 1`, a blank file and `---` now prints `a: 1` alone.
+- A later file's `---` / `---` is one document, where yq reads two.
+- A later file whose content follows a comment and a Unicode line break (`# c`, U+2028, `b: 2`) is a `null` document, where yq reads the mapping after the break.
+- A few texts yq reads nothing from are still a `null` document: ones that mix a tab with a Unicode line break (U+0085, U+2028, U+2029), and some that start with two byte-order marks.
+  A comment-only text with a tab or a control character that yq fails to read is read as a `null` document too.
+- Without `--eval-all`, a file that is a byte-order mark followed by comments or blank lines, and a CSV or TSV file with no record, are each a `null` document, where yq reads none among other files.
+- Under `--header-preprocess=false`, a later file of only a byte-order mark is no document, where yq reads one.
+- `ea -i` with an empty first file stops with `YAML parse error: empty input`, where yq writes the result into it.
 
 ### A write that changes the kind of a document root keeps its comments ([#4997](https://github.com/rust-works/succinctly/issues/4997))
 
@@ -8429,6 +8447,7 @@ A comment becomes a head, line or foot comment by where it sits relative to the 
 A declared `encoding` is opened as `golang.org/x/net/html/charset` opens it: the UTF-8 labels (an invalid byte is U+FFFD) and every single-byte encoding (`iso-8859-1` and `us-ascii` are Windows-1252, `windows-1251`, `koi8-r`, `iso-8859-15`, `ibm866`, ...), with its tables generated by `scripts/gen_yq_xml_tables.py`.
 The errors are Go's behind `bad file '<name>': ` (`XML syntax error on line 1: unexpected EOF`, `invalid XML: Encountered chardata [x] outside of XML node`, `xml: unsupported version "1.1"; only version 1.0 is supported`).
 An empty input is `null`.
+With more than one input file an empty, blank or comment-only XML file reads as no document here, where yq reads `null` from it, with and without `ea` ([#8162](https://github.com/rust-works/succinctly/issues/8162)).
 Under `-p auto` a first input file named `*.xml` or `*.x` (any case) reads and, with `-o auto`, prints as XML, and `-i` writes it back; in `-o xml` a `null` read from XML is the empty element it was (`<c/>` is `<c></c>`, where it is `<c>null</c>` for any other input).
 `--xml-keep-namespace`, `--xml-raw-token`, `--xml-skip-directives`, `--xml-skip-proc-inst` and `--xml-strict-mode` are read, and the prefix and name flags of `-o xml` are read here too.
 These agree with yq v4.53.3 on random documents and their mutations under `-o json` and the flag sets above (`scripts/yq-xml-input-sweep.py`; `tests/yq_cli/i6925_xml.rs` pins a sample).
