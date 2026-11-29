@@ -44558,17 +44558,16 @@ fn yq_reread_rhs<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
 }
 
-/// The [`Detach`] mode of a yq `=`/`op=` over `value_expr`: a literal right side is not read
-/// again. Under `--eval-all`, where yq reads the right side over every document, it is read again
-/// over the document being written, where the writes before it have changed what it reads.
+/// The [`Detach`] mode of a yq `=`/`op=` over `value_expr`: a right side that reads nothing of
+/// the document and has no effect ([`input_free_operand`]: `5`, `{"z": 0}`) reads the same again,
+/// so it is not read again. Under `--eval-all`, where yq reads the right side over every
+/// document, it is read again over the document being written, where the writes before it have
+/// changed what it reads.
 fn yq_assign_detach<'r>(
     value_expr: &Expr,
     reread: &'r dyn Fn(&OwnedValue) -> Result<Option<OwnedValue>, EvalEscape>,
 ) -> Detach<'r> {
-    if matches!(
-        super::eval_generic::strip_parens(value_expr),
-        Expr::Literal(_)
-    ) {
+    if input_free_operand(value_expr) {
         Detach::On
     } else {
         Detach::Reread(reread)
@@ -44627,6 +44626,9 @@ fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
         if let Some(plan) = detached.as_mut() {
             plan.reset();
         }
+        // The right side read again over the document as it stands, kept until a write changes
+        // the document: a write to a detached copy does not, so a run of them reads it once.
+        let mut reread_value: Option<Option<OwnedValue>> = None;
         for (i, path) in paths.iter().enumerate() {
             let is_last = i == last_path;
             let written = match detached.as_mut() {
@@ -44634,13 +44636,26 @@ fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
                 Some(plan) => match (plan.detached_copy(i), &detach) {
                     // yq reads the right side again for this target, over the document as the
                     // writes before it left it: what it raises there is raised.
-                    (Some((copy, rest)), Detach::Reread(reread)) => match reread(&result) {
-                        Ok(Some(value)) => write_one(copy, &rest, &mut prepare(value), true),
-                        Ok(None) => Ok(()),
-                        Err(escape) => Err(escape),
-                    },
+                    (Some((copy, rest)), Detach::Reread(reread)) => {
+                        let value = match reread_value.take() {
+                            Some(value) => Ok(value),
+                            None => reread(&result),
+                        };
+                        match value {
+                            Ok(Some(value)) => {
+                                reread_value = Some(Some(value.clone()));
+                                write_one(copy, &rest, &mut prepare(value), true)
+                            }
+                            Ok(None) => {
+                                reread_value = Some(None);
+                                Ok(())
+                            }
+                            Err(escape) => Err(escape),
+                        }
+                    }
                     (Some((copy, rest)), _) => write_one(copy, &rest, &mut state, is_last),
                     (None, _) => {
+                        reread_value = None;
                         let before = plan.before_write(i, &result);
                         let written = write_one(&mut result, path, &mut state, is_last);
                         if written.is_ok() {
