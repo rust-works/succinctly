@@ -119,6 +119,12 @@ HEAVY_TESTS=(
   # off (seconds, M5 Max, unoptimised, one at a time).
   per_issue::i7977_budget::a_loop_that_never_deepens_is_refused_as_the_shipped_evaluators_refuse_it_7977 # 148
   per_issue::i7977_budget::the_machine_answers_what_the_shipped_evaluators_answer_7977 # 141
+  # #8060: the call machine's round and segment caps, each row a loop of 2^24 rounds or more on
+  # the machine (seconds, M5 Max, unoptimised, one at a time).
+  per_issue::i8060::a_plain_tail_loop_keeps_the_round_cap_8060 # 27
+  per_issue::i8060::a_loop_that_crosses_at_every_round_meets_the_segment_cap_8060 # 25
+  per_issue::i8060::a_stage_past_the_shipped_loops_budget_starts_a_segment_8060 # 21
+  per_issue::i8060::a_loop_that_nests_on_the_shipped_route_answers_on_the_machine_8060 # 11
 )
 
 # What the `deep-recursion` leg runs, and every other leg skips.

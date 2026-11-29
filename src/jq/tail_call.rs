@@ -114,8 +114,9 @@ pub(crate) fn bind_next(
 
 /// The visits one question to [`stage_settles`] or [`tail_reachable`] may make
 /// before it answers no (the shipped evaluator's `SETTLE_ANALYSIS_BUDGET`, for the
-/// same kind of question).
-const SETTLE_BUDGET: u32 = 1024;
+/// same kind of question). The call machine's compiler keeps a stage this cannot
+/// read whole off its tail spine (`vm::compile`, #8060).
+pub(crate) const SETTLE_BUDGET: u32 = 1024;
 
 /// What a question to [`settles`] knows beyond the expression: the mode, and the names
 /// of the defs declared in the body being walked, whose calls are still calls by name

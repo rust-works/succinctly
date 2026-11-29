@@ -945,6 +945,20 @@ impl<'e> Compiler<'_, 'e> {
     /// shipped loop settles, which a property test checks. The prelude's own loops (`until`,
     /// `while`, `repeat`, `range/3`) keep their caps whole, so nothing in a prelude body
     /// crosses.
+    /// Leave the spine after `e`, a condition, a pipe stage before the last or a bound source,
+    /// when it holds more than [`SPINE_STAGE_NODES`] nodes (#8060): the shipped tail loop asks
+    /// each of those whether it settles, and its question gives up past
+    /// `tail_call::SETTLE_BUDGET` visits and nests there, however simple the code.
+    fn settle_bounded(&mut self, e: &Expr) {
+        if self.flat {
+            let mut nodes = 0usize;
+            self.flat = !any_subexpr(e, &mut |_| {
+                nodes += 1;
+                nodes > SPINE_STAGE_NODES
+            });
+        }
+    }
+
     fn crossing(&self, args: usize) -> bool {
         !self.code.funcs[self.cur as usize].prelude && (!self.flat || args > 0)
     }
@@ -1158,8 +1172,12 @@ impl<'e> Compiler<'_, 'e> {
             Expr::Identity => {}
             Expr::Paren(inner) => self.expr(inner)?,
             Expr::Pipe(stages) => {
-                for s in stages {
+                let last = stages.len().saturating_sub(1);
+                for (i, s) in stages.iter().enumerate() {
                     self.expr(s)?;
+                    if i < last {
+                        self.settle_bounded(s);
+                    }
                 }
             }
             Expr::Comma(items) => match items.split_last() {
@@ -1247,6 +1265,7 @@ impl<'e> Compiler<'_, 'e> {
             } => {
                 self.emit(Insn::Dup);
                 self.expr(cond)?;
+                self.settle_bounded(cond);
                 let f = self.emit(Insn::JumpF(0));
                 // Each branch starts where the condition left the spine (#8060).
                 let settled = self.flat;
@@ -1431,6 +1450,7 @@ impl<'e> Compiler<'_, 'e> {
             } if !is_bound_inside(var, body) => {
                 self.emit(Insn::Dup);
                 self.expr(source)?;
+                self.settle_bounded(source);
                 // A source that kept the spine has one value, which the shipped tail loop binds
                 // and goes on in the body (#8060): the body is on the spine the source left.
                 let settled = self.flat;
@@ -1627,6 +1647,12 @@ impl<'e> Compiler<'_, 'e> {
         }
     }
 }
+
+/// The most nodes a condition, a pipe stage or a bound source may hold and keep the tail spine
+/// ([`Compiler::settle_bounded`], #8060): a quarter of the visits the shipped loop's question
+/// may make. That question visits a node at most once, a called definition's body and a
+/// captured argument on budgets of their own, so a stage this size is always read whole.
+const SPINE_STAGE_NODES: usize = crate::jq::tail_call::SETTLE_BUDGET as usize / 4;
 
 /// Whether a constant site keeps the tail spine (#8060): a literal number, string, boolean or
 /// `null` does. A constant the compiler folds from more (`[1, 2]`, `{"a": 1}`, `$__loc__`, `1 + 2`)

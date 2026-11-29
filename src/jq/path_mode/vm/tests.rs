@@ -2898,3 +2898,65 @@ proptest! {
         }
     }
 }
+
+/// The shipped loop's question gives up past `tail_call::SETTLE_BUDGET` visits and nests at a
+/// stage it cannot read whole, however simple (#8060 review): a condition, a pipe stage or a
+/// bound source larger than [`compile`]'s bound crosses, so the machine starts a segment there
+/// too, and one the compiler keeps on the spine is still one the shipped loop settles.
+#[test]
+fn a_stage_past_the_settle_budget_crosses_8060() {
+    // A balanced sum of `2^k` reads of `.`: about `3 * 2^k` nodes, nested only `2k` deep, so it
+    // parses under the library's nesting limit.
+    fn sum(k: u32) -> String {
+        if k == 0 {
+            String::from(".")
+        } else {
+            let half = sum(k - 1);
+            format!("({half} + {half})")
+        }
+    }
+    let mut kept = 0;
+    for k in 0..=10 {
+        let stage = sum(k);
+        for (def, question) in [
+            (
+                format!("def f: if . >= 10 then . else {stage} | . + 1 | f end"),
+                stage.clone(),
+            ),
+            (
+                format!("def f: if . >= 10 then . else {stage} as $x | $x + 1 | f end"),
+                stage.clone(),
+            ),
+            (
+                format!("def f: if {stage} >= 10 then . else . + 1 | f end"),
+                format!("{stage} >= 10"),
+            ),
+        ] {
+            let flags = tail_crossings(&format!("{def}; 0 | f"), "f");
+            assert_eq!(flags.len(), 1, "{k}");
+            let read = stage_settles(&crate::jq::parse(&question).expect("parses"), true);
+            if !flags[0] {
+                kept += 1;
+                assert!(
+                    read,
+                    "{k}: kept on the spine, but the shipped loop nests: {def}"
+                );
+            }
+            if k >= 9 {
+                assert!(flags[0], "{k}: past the budget: {def}");
+                assert!(!read, "{k}: the shipped loop should give up: {def}");
+            }
+        }
+    }
+    assert!(kept >= 15, "{kept}");
+    // The review's repro, scaled to a cap of 1,000 rounds: with a stage past the budget the
+    // shipped route nests at the crossing, so the loop answers on the machine too.
+    let filter = format!(
+        "def f: if . >= 1400 then . elif . == 500 then {} | . + 1 | f else . + 1 | f end; 0 | f",
+        sum(9).replace('.', "(. / 512)")
+    );
+    assert_eq!(
+        machine_within(small(BUDGET, 1000, 1 << 20), &filter),
+        ok(&["1400"])
+    );
+}
