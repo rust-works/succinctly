@@ -16402,14 +16402,17 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         }
         // #7042: `-i` with `--eval-all` writes the results of the one evaluation to the first file and
         // leaves the others as they are, as yq does. A halt or a reported error keeps the file as it
-        // was (#1615), and so does a YAML file with a complex mapping key (#3463) that would be
-        // written back without it.
+        // was (#1615), as does an `-e` run that found no match (#8171), and so does a YAML file with a
+        // complex mapping key (#3463) that would be written back without it.
         if args.inplace && !args.null_input {
             let Some(first) = input_files.first() else {
                 anyhow::bail!("--inplace requires at least one file argument");
             };
             let output = writer.take_buffered()?;
-            if sink.halted().is_none() && sink.report_count() == reports_before_eval_all {
+            if sink.halted().is_none()
+                && sink.report_count() == reports_before_eval_all
+                && !found_no_match(args.exit_status, any_truthy)
+            {
                 if resolve_run_input_format(args.input_format, &input_files) != InputFormat::Json {
                     let original = std::fs::read(first)
                         .with_context(|| format!("failed to read file: {first}"))?;
@@ -16910,6 +16913,11 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
 
         let mut global_doc_index: usize = 0;
         let run_input_format = resolve_run_input_format(args.input_format, &input_files);
+        // #8171: under `-e` yq writes nothing when no result of the whole run is a match, so a
+        // file's output waits here until one is. Keyed by the file itself, so that a file named
+        // twice is read the second time as the run would have written it.
+        let mut held_back: IndexMap<std::path::PathBuf, (std::path::PathBuf, Vec<u8>)> =
+            IndexMap::new();
         'inplace_files: for (file_index, file_path) in input_files.iter().enumerate() {
             // #2427: `file_index` is a per-file constant on this path -- each
             // file is evaluated independently, so there is no combined
@@ -16924,8 +16932,17 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             }
             // #4394: the first file's extension decides for all of them.
             let resolved_format = run_input_format;
+            let held = (!held_back.is_empty())
+                .then(|| held_back.get(&same_file_key(path)))
+                .flatten();
+            let file_bytes = match held {
+                Some((_, bytes)) => {
+                    decode_transcoded_input(bytes.clone(), &path.display().to_string())?
+                }
+                None => read_file(path)?,
+            };
             let Some((raw_bytes, resolved_format, had_bom)) = read_input_noting_empty_document(
-                read_file(path)?,
+                file_bytes,
                 resolved_format,
                 &input_files,
                 file_index,
@@ -17412,8 +17429,14 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             if (any_real_output || sink.halted().is_none())
                 && sink.report_count() == reports_before_file
             {
-                std::fs::write(path, &output_buffer)
-                    .with_context(|| format!("failed to write to file: {}", path.display()))?;
+                if found_no_match(args.exit_status, any_truthy) {
+                    held_back.insert(same_file_key(path), (path.to_path_buf(), output_buffer));
+                } else {
+                    for (_, (earlier, bytes)) in held_back.drain(..) {
+                        write_in_place(&earlier, &bytes)?;
+                    }
+                    write_in_place(path, &output_buffer)?;
+                }
             }
 
             // halt/halt_error (#791) outranks editing any further files.
@@ -17705,18 +17728,34 @@ fn run_exit_code(sink: &ErrorSink, exit_status: bool, any_truthy: bool) -> i32 {
         return DiagStyle::Yq.error_exit_code();
     }
 
-    // #6923: under an `-o=<format>` encoder every result is text, so `-e` reads the value the
-    // encoder was handed instead.
-    let any_truthy = jq::output_encoder_saw_truthy().unwrap_or(any_truthy);
-
     // yq compat: empty output and all-falsy output are the same failure,
     // reported on stderr with a fixed message and exit 1.
-    if exit_status && !any_truthy {
+    if found_no_match(exit_status, any_truthy) {
         eprintln!("Error: no matches found");
         return exit_codes::FALSE_OR_NULL;
     }
 
     exit_codes::SUCCESS
+}
+
+/// Whether `-e` is on and nothing the run has printed so far is a match: the run then fails with
+/// `no matches found`, and `-i` writes no file (#8171).
+fn found_no_match(exit_status: bool, any_truthy: bool) -> bool {
+    // #6923: under an `-o=<format>` encoder every result is text, so `-e` reads the value the
+    // encoder was handed instead.
+    exit_status && !jq::output_encoder_saw_truthy().unwrap_or(any_truthy)
+}
+
+/// What tells two `-i` file arguments apart: the file each one names, or the argument as written
+/// for one that cannot be resolved.
+fn same_file_key(path: &Path) -> std::path::PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Replace the contents of an `-i` file.
+fn write_in_place(path: &Path, bytes: &[u8]) -> Result<()> {
+    std::fs::write(path, bytes)
+        .with_context(|| format!("failed to write to file: {}", path.display()))
 }
 
 #[cfg(test)]
