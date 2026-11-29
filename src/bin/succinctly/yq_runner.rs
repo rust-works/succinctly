@@ -8085,10 +8085,17 @@ fn is_del(write: &Expr) -> bool {
     matches!(strip_parens(write), Expr::Builtin(Builtin::Del(_)))
 }
 
-/// Whether a selection's condition has an effect of its own, which running it a second time would
-/// repeat (#8020, #8054): `jq::yq_condition_has_effect`.
+/// Whether a selection's condition has an effect of its own (`input`, `debug`, `stderr`, `halt`,
+/// `system`), which running it a second time would repeat (#8020, #8054).
 fn condition_has_effect(cond: &Expr) -> bool {
-    jq::yq_condition_has_effect(cond)
+    jq::walk::uses_input_builtins(cond)
+        || jq::walk::can_halt(cond)
+        || jq::walk::contains_builtin(cond, |b| {
+            matches!(
+                b,
+                Builtin::Debug | Builtin::DebugMsg(_) | Builtin::Stderr | Builtin::System(..)
+            )
+        })
 }
 
 /// Whether `cond` calls a `def` (a body a parsed program does not hold at the call).
@@ -8107,6 +8114,19 @@ fn defs_have_effect(defs: &[&Expr]) -> bool {
     })
 }
 
+/// Whether `target` can answer its own input, the document it starts at: `.`, `..` and `select`
+/// pass it on, a step down (`.a`, `.[0]`, `.[]`, a slice) does not, a comma can when a member can,
+/// and anything else (`first(..)`, whose yq answer differs from jq's) is taken to (#8054).
+fn may_yield_its_input(target: &Expr) -> bool {
+    match strip_parens(target) {
+        Expr::Field(_) | Expr::Index { .. } | Expr::Iterate | Expr::Slice { .. } => false,
+        Expr::Optional(inner) => may_yield_its_input(inner),
+        Expr::Pipe(stages) => stages.iter().all(may_yield_its_input),
+        Expr::Comma(members) => members.iter().any(may_yield_its_input),
+        _ => true,
+    }
+}
+
 /// Whether `--eval-all` answers `expr` as it would answer each document on its own because it is a
 /// `del()` of its own that selects by node metadata (#8054): `ea 'del(.[] | select(style == ""))'`
 /// deleted every key, as the owned value answers every node's style `""`.
@@ -8119,7 +8139,7 @@ fn defs_have_effect(defs: &[&Expr]) -> bool {
 /// (`resolve_metadata_write_targets`). It stays on the owned route when:
 ///
 /// - the target holds a slice, whose answer has no parent in yq either;
-/// - the target can answer a document itself (`jq::yq_target_may_yield_its_input`): yq's delete walks the
+/// - the target can answer a document itself ([`may_yield_its_input`]): yq's delete walks the
 ///   matches of every document together, back to front, and stops at the first one with no
 ///   parent, so it removes the last matched document and keeps the matches before it, which no
 ///   document answers on its own;
@@ -8143,7 +8163,7 @@ fn eval_all_metadata_write_per_document(expr: &Expr) -> bool {
     };
     jq::yq_target_selects_by_node_metadata(target, true)
         && navigates_and_filters_only(target)
-        && !jq::yq_target_may_yield_its_input(target)
+        && !may_yield_its_input(target)
         && !jq::walk::any_subexpr(target, &mut |e| match e {
             // A slice answers a fresh array with no parent in yq (`CreateReplacement`), which stops
             // the delete's walk over every document, and the cursor's path of a node below one

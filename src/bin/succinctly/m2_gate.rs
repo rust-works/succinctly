@@ -308,11 +308,11 @@ pub fn eval_all_matches_per_document(expr: &Expr) -> bool {
         }
     }
     match expr {
-        // #8105: not a `del()` whose target can answer a document itself (`.`, `..`): yq's delete
-        // stops at the last document it matches and keeps the matches before it, which the
-        // evaluator's context-list walk answers and no document answers on its own.
+        // #8105: not a `del()` that yq's delete walk answers over the whole list (`.`, `..`): it
+        // stops at the last document root it matches and keeps the documents before it, which no
+        // document answers on its own.
         Expr::Builtin(Builtin::Del(path)) => {
-            navigates_only(path) && !succinctly::jq::yq_target_may_yield_its_input(path)
+            navigates_only(path) && !succinctly::jq::yq_del_walks_together(path)
         }
         Expr::Assign { path, value } | Expr::AlternativeAssign { path, value } => {
             navigates_only(path) && matches!(**value, Expr::Literal(_))
@@ -356,24 +356,7 @@ fn is_origin_select(stage: &Expr) -> bool {
 
 /// `.`, fields, indexes, slices, `.[]` and `..`, however they are chained.
 fn navigates_only(expr: &Expr) -> bool {
-    match expr {
-        Expr::Identity
-        | Expr::Field(_)
-        | Expr::Index { .. }
-        | Expr::Slice { .. }
-        | Expr::Iterate
-        | Expr::RecursiveDescent => true,
-        Expr::Optional(inner) | Expr::Paren(inner) => navigates_only(inner),
-        Expr::Pipe(stages) => stages.iter().all(navigates_only),
-        // #2126: a `del()` argument keeps `.["a"]` as a bracket on its target: navigation too. So
-        // is a spelled integer key (`.s[0x1]`, `.m[01]`, #7999), a field or an index by the node.
-        Expr::IndexExpr { .. } => expr
-            .literal_bracket_key()
-            .map(|(target, _)| target)
-            .or_else(|| expr.spelled_int_bracket().map(|(target, ..)| target))
-            .is_some_and(navigates_only),
-        _ => false,
-    }
+    succinctly::jq::yq_navigates_only(expr, true)
 }
 
 #[cfg(test)]
