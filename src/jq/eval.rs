@@ -5510,6 +5510,8 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
     }
     match super::eval_generic::strip_parens(expr) {
         lit @ Expr::Literal(_) => Some(lit.clone()),
+        // #8112: a variable bound outside the expression is a value, as a literal is.
+        outer @ Expr::TrackedVar(_) if reemit_outer_value(outer) => Some(outer.clone()),
         Expr::Var(name) if scope.bound.contains(&name.as_str()) => Some(Expr::Var(name.clone())),
         // #8044: yq's `variableLoopSingleChild` (`operator_variables.go`, v4.53.3) evaluates the
         // source over the context, then the body over that same context once per source output
@@ -5686,7 +5688,9 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
                             // #8044: a variable an `as` of the rewrite binds is a key the object
                             // stringifies when it is built, as it does over a context with nodes
                             // (`select(false) | ("x" as $y | {$y: 1})` is `{"x": 1}`).
+                            // #8112: and so is one bound outside the expression.
                             var @ Expr::Var(_) => ObjectKey::Expr(Box::new(var)),
+                            outer if reemit_outer_value(&outer) => ObjectKey::Expr(Box::new(outer)),
                             // #8075: and so is a string yq builds once ([`reemit_key_built_once`]);
                             // [`key_can_reemit`] is the cheap test's half of this match.
                             once if reemit_key_built_once(&once) => ObjectKey::Expr(Box::new(once)),
@@ -5887,6 +5891,10 @@ fn stage_can_reemit_in(expr: &Expr, arrays: bool, vars: bool, nested: bool) -> b
     match super::eval_generic::strip_parens(expr) {
         Expr::Literal(_) => true,
         Expr::Array(_) => arrays,
+        // #8112: a variable bound outside the stage is its value, as a literal is. Like a
+        // collection it is a stage pipes have after their head (`.a as $v | .users[] | $v`), so
+        // it counts only where a collection does.
+        outer @ Expr::TrackedVar(_) => arrays && reemit_outer_value(outer),
         Expr::Object(entries) => entries.iter().all(|entry| {
             !matches!(entry.key, ObjectKey::Bare)
                 && match &entry.key {
@@ -5940,6 +5948,8 @@ fn key_can_reemit(key: &Expr, arrays: bool, vars: bool) -> bool {
     match super::eval_generic::strip_parens(key) {
         Expr::Literal(_) => true,
         Expr::Var(_) => vars,
+        // #8112: one bound outside the stage, only where a collection counts, as an interpolation.
+        outer @ Expr::TrackedVar(_) => arrays && reemit_outer_value(outer),
         once if reemit_key_built_once(once) => true,
         // #8102: only where a collection counts, as an interpolated stage does
         // (`.users[] | {("\(.name)"): 1}` keeps the lazy routes).
@@ -5968,9 +5978,24 @@ fn reemit_key_union(keys: &Expr) -> bool {
         matches!(
             branch,
             Expr::Literal(_) | Expr::Var(_) | Expr::StringInterpolation(_)
-        ) || reemit_key_built_once(branch)
+        ) || reemit_outer_value(branch)
+            || reemit_key_built_once(branch)
             || reemit_key_union(branch)
     })
+}
+
+/// Whether `expr` is a variable bound outside the expression the rewrite answers (#8112): the
+/// value substitution put in its place (`substitute_bound_var_from`), which yq's
+/// `getVariableOperator` reads whatever the context holds, so over an empty context it is a value
+/// as a literal is: `.a as $v | select(false) | error($v)` raises `1` and `[1, 2] as $v |
+/// select(false) | {"k": $v}` is `{"k": [1, 2]}` in yq. Such a value records where it was bound
+/// ([`Tracked::node`]): a node of the document, or no position for a container that stands at
+/// none; a scalar from no node is already a literal. A frozen value with no node is not a variable:
+/// a `file_index`, `filename` or `path` read in a write's right side resolves to one (#7154), and
+/// it reads the node, so it answers nothing over an empty context (`.k = (select(fi == 0) | fi)`
+/// writes `k: null` to the other files in yq).
+fn reemit_outer_value(expr: &Expr) -> bool {
+    matches!(expr, Expr::TrackedVar(tracked) if tracked.node.is_some())
 }
 
 /// The stages yq builds once that are a computed object key after an empty stage (#8075): `now`
@@ -6197,6 +6222,7 @@ fn reemit_always_answers(expr: &Expr) -> bool {
     match expr {
         // A variable is one only where an `as` of the rewrite binds it (#8044).
         Expr::Literal(_) | Expr::Array(_) | Expr::Var(_) | Expr::StringInterpolation(_) => true,
+        outer @ Expr::TrackedVar(_) if reemit_outer_value(outer) => true,
         Expr::Error(message) => message.as_deref().map_or(true, reemit_always_answers),
         Expr::As { expr, body, .. } => reemit_always_answers(expr) && reemit_always_answers(body),
         Expr::Object(entries) => entries
@@ -17398,9 +17424,13 @@ fn closed_pipe_to_owned<S: EvalSemantics>(
     let mut value: Option<OwnedValue> = None;
     let mut borrowed: Option<&OwnedValue> = None;
     match head {
-        Expr::TrackedVar(marker) if S::TAG == EvalTag::Jq && !rest.is_empty() => {
+        Expr::TrackedVar(marker)
+            if (S::TAG == EvalTag::Jq || marker_is_unplaced_value::<S>(marker))
+                && !rest.is_empty() =>
+        {
             // The marker arm's rule, and `closed_expr_to_owned_at_depth`'s reset for a scalar.
             if !marker.fold_share
+                && !marker_is_unplaced_value::<S>(marker)
                 && matches!(marker.value, OwnedValue::Array(_) | OwnedValue::Object(_))
             {
                 *escaped = true;
@@ -17497,6 +17527,21 @@ fn string_length_stage<S: EvalSemantics>(stage: &Expr, input: &OwnedValue) -> Op
         .then(|| OwnedValue::Int(string_length::<S>(text)))
 }
 
+/// Whether `marker` is a container yq mode bound from no node (#8112): `substitute_bound_var_from`
+/// keeps one as a frozen value standing at no position (`unplaced_bind_origin`) rather than as the
+/// constructor literals it used to rebuild, so the empty-stage rewrite can tell it is a variable's.
+/// It names no document node and no owned position, so nothing of a binding's identity rides it,
+/// and the closed walk reads it by value as it read those literals: a fold step that stores or
+/// appends it (`. + $z`, `. + $z.a`) keeps the owned route it had. yq mode only: a jq-mode marker
+/// with this origin (the owned identity pipe's) keeps jq's identity rules.
+fn marker_is_unplaced_value<S: EvalSemantics>(marker: &Tracked) -> bool {
+    S::TAG == EvalTag::Yq
+        && matches!(
+            &marker.node,
+            Some(BindOrigin::Owned { base: None, chain, unplaced: true, .. }) if chain.is_empty()
+        )
+}
+
 fn closed_expr_to_owned_node<S: EvalSemantics>(
     expr: &Expr,
     depth: usize,
@@ -17518,6 +17563,11 @@ fn closed_expr_to_owned_node<S: EvalSemantics>(
             if !marker.fold_share {
                 *escaped = true;
             }
+            Some(marker.value.clone())
+        }
+        // #8112: a yq-mode container bound from no node, read by value as the constructor it
+        // replaced was ([`marker_is_unplaced_value`]).
+        Expr::TrackedVar(marker) if marker_is_unplaced_value::<S>(marker) => {
             Some(marker.value.clone())
         }
         Expr::Paren(inner) => closed_expr_to_owned_at_depth::<S>(inner, depth + 1, escaped),
@@ -86598,6 +86648,16 @@ pub(crate) fn substitute_bound_var_from<S: EvalSemantics>(
 ) -> Expr {
     #[cfg(test)]
     BOUND_BODY_COPIES.with(|n| n.set(n.get() + 1));
+    // #8112: in yq mode a container bound from no node is kept as the value it is, standing at no
+    // position (the owned identity pipe's `unplaced`, #8039), not rebuilt as a constructor: yq reads
+    // a variable as its value whatever the context holds, and after an empty stage a rebuilt
+    // `[1, 2]` would be a collect over that empty context (`[]`), where `[1, 2] as $v |
+    // select(false) | {"k": $v}` is `{"k": [1, 2]}` in yq. The node is what tells the rewrite the
+    // value is a variable's ([`reemit_outer_value`]).
+    let node = node.or_else(|| {
+        (S::TAG == EvalTag::Yq && matches!(bound, OwnedValue::Array(_) | OwnedValue::Object(_)))
+            .then(super::eval_generic::unplaced_bind_origin)
+    });
     substitute_bound_var_at(
         bind_expr,
         body,
@@ -129706,6 +129766,66 @@ mod tests {
                 body: Box::new(Expr::Var("v".into())),
             })
         );
+    }
+
+    /// #8112: a variable bound outside the stage reaches the rewrite as the frozen value it was
+    /// bound to, a container included, and is kept as it is wherever a literal would be: as a
+    /// value, a key, an `error` message and an interpolated part, never collected to `[]`. The
+    /// cheap test counts it only where a collection does.
+    #[test]
+    fn test_yq_reemit_keeps_an_outer_variable_8112() {
+        let yq = |src: &str| crate::jq::parse_with_mode(src, ParserMode::Yq).unwrap();
+        let pair = OwnedValue::array_from(vec![OwnedValue::Int(1), OwnedValue::Int(2)]);
+        let bound = |src: &str, value: &OwnedValue| {
+            substitute_bound_var_from::<YqSemantics>(&yq("[1, 2]"), &yq(src), "v", value, None)
+        };
+        // The substitution keeps the container as a value: a constructor would be a collect.
+        assert!(matches!(bound("$v", &pair), Expr::TrackedVar(_)));
+        for src in [
+            "$v",
+            "{\"k\": $v}",
+            "error($v)",
+            "\"a\\($v)\"",
+            "($v | length)",
+            "($v, 3)",
+            "($v // 3)",
+        ] {
+            let expr = bound(src, &pair);
+            let kept = Some(unwrap_paren(&expr).clone());
+            assert_eq!(yq_empty_context_reemit(&expr), kept, "`{src}`");
+            assert!(yq_stage_can_reemit(&expr), "`{src}`");
+        }
+        // A key the object is built around, stringified when it is built.
+        let keyed = bound("{($v): 1}", &pair);
+        assert!(yq_empty_context_reemit(&keyed).is_some());
+        assert!(yq_stage_can_reemit(&keyed));
+        for src in ["$v", "{\"k\": $v}", "{($v): 1}"] {
+            assert!(
+                !yq_stage_can_reemit_in(&bound(src, &pair), false),
+                "`{src}`"
+            );
+        }
+        // The closed walk reads it by value, as it read the constructor it replaced, so a fold step
+        // that stores or appends it keeps the owned route (`. + $z`, `. + $z.a`).
+        assert_eq!(
+            closed_expr_to_owned::<YqSemantics>(&bound("$v", &pair)),
+            Some(pair.clone())
+        );
+        let keyed_pair = OwnedValue::object_from([("a".to_string(), pair.clone())]);
+        assert_eq!(
+            closed_expr_to_owned::<YqSemantics>(&bound("$v.a", &keyed_pair)),
+            Some(pair.clone())
+        );
+        // A position read resolved to a snapshot (#7154, `fi` in a write's right side) reads the
+        // node, so it answers nothing over the empty context, as before.
+        let read = Expr::tracked_value(OwnedValue::Int(1));
+        assert_eq!(yq_empty_context_reemit(&read), None);
+        assert!(!yq_stage_can_reemit(&read));
+        // A scalar is still a literal, and jq mode keeps a container as a value as before.
+        assert!(matches!(bound("$v", &OwnedValue::Int(1)), Expr::Literal(_)));
+        let jq =
+            substitute_bound_var_from::<JqSemantics>(&yq("[1, 2]"), &yq("$v"), "v", &pair, None);
+        assert!(matches!(jq, Expr::TrackedVar(_)));
     }
 
     /// #1755 (now against `collect_rhs_outputs`, #1778's replacement for
