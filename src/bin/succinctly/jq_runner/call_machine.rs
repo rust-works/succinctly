@@ -55,35 +55,38 @@ const MEMORY_LIMIT_ENV: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_MEMORY_LIMIT";
 /// [`MEMORY_LIMIT_ENV`] when it is set, else against [`process_memory::limit`]. Installed as a
 /// source the machine calls when a run first needs a sample ([`memory_source`]), so a short run
 /// reads no file and makes no system call for it. Where the memory cannot be read nothing is
-/// made, and the machine keeps the shipped bound on a loop's outputs.
+/// made, and the machine keeps the shipped bound on a loop's outputs. [`MEMORY_LIMIT_ENV`] is
+/// parsed here, at the start, which needs no system call, so a value that is not a number of
+/// bytes is warned about before any output rather than partway through it.
 fn install_memory_bound() {
+    let value = std::env::var_os(MEMORY_LIMIT_ENV);
+    let bytes = value.as_deref().and_then(override_bytes);
+    if let (Some(value), None) = (&value, bytes) {
+        eprintln!(
+            "succinctly: warning: {MEMORY_LIMIT_ENV}={} is not a number of bytes; \
+             the computed memory limit applies",
+            value.to_string_lossy()
+        );
+    }
+    let _ = OVERRIDE.set(bytes);
     path_mode::set_call_machine_memory_lazily(memory_source);
 }
+
+/// [`MEMORY_LIMIT_ENV`]'s bytes, parsed by [`install_memory_bound`].
+static OVERRIDE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
 
 /// The machine's probe, made when a run first needs a sample: the process's memory and the limit
 /// [`memory_limit`] computes, `None` where the memory cannot be read.
 fn memory_source() -> Option<path_mode::CallMachineProbe> {
-    let limit = memory_limit(std::env::var_os(MEMORY_LIMIT_ENV).as_deref())?;
+    let limit = memory_limit(OVERRIDE.get().copied().flatten())?;
     Some((process_memory::resident as fn() -> Option<usize>, limit))
 }
 
-/// The limit [`install_memory_bound`] installs, given [`MEMORY_LIMIT_ENV`]'s value: a number of
-/// bytes there, else the computed one; `None` where the process's memory cannot be read. A value
-/// that is not a number of bytes is ignored with a warning on stderr.
-fn memory_limit(value: Option<&OsStr>) -> Option<usize> {
+/// The limit [`install_memory_bound`] installs, given [`MEMORY_LIMIT_ENV`]'s bytes: those, else
+/// the computed one; `None` where the process's memory cannot be read.
+fn memory_limit(bytes: Option<usize>) -> Option<usize> {
     process_memory::resident()?;
-    match value.map(override_bytes) {
-        Some(Some(bytes)) => Some(bytes),
-        Some(None) => {
-            eprintln!(
-                "succinctly: warning: {MEMORY_LIMIT_ENV}={} is not a number of bytes; \
-                 the computed memory limit applies",
-                value.unwrap_or_default().to_string_lossy()
-            );
-            process_memory::limit()
-        }
-        None => process_memory::limit(),
-    }
+    bytes.or_else(process_memory::limit)
 }
 
 /// [`MEMORY_LIMIT_ENV`]'s value as a number of bytes, if it is one.

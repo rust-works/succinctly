@@ -657,6 +657,10 @@ struct Vm<'c, 'e> {
     /// Whether a growth was refused for want of memory ([`Vm::growth_fits`]): the refusal is then
     /// the memory bound's, not the budget's.
     memory_over: bool,
+    /// The CPU's counter when this machine was made ([`ticks::now`]), so that the run's first
+    /// read of the clock can tell a first leaf that ran a period from a short run.
+    #[cfg(feature = "std")]
+    made: u64,
     /// The instructions run, for the tests that pin how work scales.
     #[cfg(test)]
     steps: u64,
@@ -948,6 +952,8 @@ impl<'c, 'e> Vm<'c, 'e> {
             limits,
             sampler: spare.sampler,
             memory_over: false,
+            #[cfg(feature = "std")]
+            made: ticks::now(),
             #[cfg(test)]
             steps: 0,
             #[cfg(test)]
@@ -1068,9 +1074,16 @@ impl<'c, 'e> Vm<'c, 'e> {
             self.sampler.leaf_clocks += 1;
         }
         let clock = std::time::Instant::now();
+        let first = self.sampler.at.is_none() && self.since_made();
         match self.sampler.at {
-            // The clock starts at the run's first read of it, and the first sample comes a
-            // period later, so a run shorter than that samples nothing.
+            // The first read of the clock samples if the run has lasted a period since its
+            // machine was made (a first leaf that built much), and otherwise starts the clock, so
+            // a run shorter than that samples nothing.
+            None if first => {
+                self.sampler.at = Some(clock);
+                self.sampler.left = CLOCK_EVERY;
+                return self.sample_due();
+            }
             None => self.sampler.at = Some(clock),
             Some(at) if clock.duration_since(at) >= SAMPLE_PERIOD => {
                 self.sampler.at = Some(clock);
@@ -1083,10 +1096,10 @@ impl<'c, 'e> Vm<'c, 'e> {
     }
 
     /// The clock's turn: sample the process's memory if a [`SAMPLE_PERIOD`] has passed since the
-    /// last sample (or, at the run's first read of the clock, since then), or if what was built
-    /// since may have spent half the room it left, or, while the probe is not made yet, more than
-    /// [`PENDING_BUILT`]. Without a probe no check point does anything more: the count is set as
-    /// far off as it goes.
+    /// last sample (at the run's first read of the clock, since its machine was made), or if what
+    /// was built since may have spent half the room it left, or, while the probe is not made yet,
+    /// more than [`PENDING_BUILT`]. Without a probe no check point does anything more: the count is
+    /// set as far off as it goes.
     #[cold]
     #[inline(never)]
     fn tick(&mut self) -> Result<(), Raise> {
@@ -1106,7 +1119,7 @@ impl<'c, 'e> Vm<'c, 'e> {
             let due = match self.sampler.at {
                 None => {
                     self.sampler.at = Some(clock);
-                    due
+                    due || self.since_made()
                 }
                 Some(at) => due || clock.duration_since(at) >= SAMPLE_PERIOD,
             };
@@ -1119,6 +1132,17 @@ impl<'c, 'e> Vm<'c, 'e> {
             return Ok(());
         }
         self.sample_due()
+    }
+
+    /// Whether the CPU's counter has advanced by about a [`SAMPLE_PERIOD`] since the machine was
+    /// made ([`Vm::made`]): the first read of the clock is then due a sample. Reads the counter's
+    /// frequency if no leaf has yet.
+    #[cfg(feature = "std")]
+    fn since_made(&mut self) -> bool {
+        if self.sampler.per_ms == u64::MAX {
+            self.sampler.per_ms = ticks::per_millisecond();
+        }
+        ticks::now().wrapping_sub(self.made) >= self.sampler.per_ms
     }
 
     /// Make the probe if it is pending ([`Limits::lazy`]): `true` when the run then has one. A
@@ -1883,17 +1907,14 @@ impl<'c, 'e> Vm<'c, 'e> {
     #[inline(never)]
     fn charge_output(&mut self, owner: usize) -> Result<(), Raise> {
         let limit = self.limits.outputs;
-        if self.frames.data[owner].value.counts.emitted > limit {
-            // A probe still to be made is made here: past the output bound it decides.
-            self.resolve_probe();
-        }
+        let code = self.code;
         let counts = &mut self.frames.data[owner].value.counts;
         if counts.rounds == UNCOUNTED {
             counts.emitted |= HEARD;
             return Ok(());
         }
         if counts.emitted > limit {
-            let entry = &self.code.funcs[counts.entry() as usize];
+            let entry = &code.funcs[counts.entry() as usize];
             if entry.loop_name == Some("range") {
                 // `range/3`'s numbers: the round that would output the one past
                 // `MAX_RANGE_TOTAL` is refused, as the shipped `range` counts what it emits.
@@ -1904,6 +1925,20 @@ impl<'c, 'e> Vm<'c, 'e> {
             }
             if entry.loop_name == Some("repeat") {
                 return Err(Raise::Fatal(iterations_refusal("repeat")));
+            }
+            if self.limits.memory.is_none() && self.limits.lazy.is_some() {
+                // A probe still to be made is made here, past the output bound, where it decides
+                // whether the loop goes on; an uncounted `repeat` (above) never gets here.
+                if self.resolve_probe() {
+                    self.frames.data[owner].value.counts.emitted = 0;
+                    return Ok(());
+                }
+                let counts = &mut self.frames.data[owner].value.counts;
+                if counts.taken() >= OUTPUT_BUDGET_AFTER_ROUNDS as u32 && entry.bounds_outputs() {
+                    return Err(loop_outputs_refusal(&entry.name));
+                }
+                counts.emitted = counts.emitted.saturating_add(1);
+                return Ok(());
             }
             if self.limits.memory.is_some() {
                 // With a memory probe no loop is refused for its outputs (#8064): what a

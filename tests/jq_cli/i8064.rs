@@ -316,3 +316,32 @@ fn a_document_refused_at_the_limit_does_not_end_the_run_8064() -> Result<()> {
     );
     Ok(())
 }
+
+/// A run's first leaf is sampled when it ends if it ran for a period, so one that builds much
+/// is refused before a second leaf runs (#8064, the review of 96345225b): the first read of the
+/// clock had only started it, and a second leaf ran first. Here the first leaf parses a
+/// 1-million-number document from a string, about 70 MB, against a 64 MiB limit; the `debug`
+/// after it must not run.
+#[test]
+fn a_long_first_leaf_is_sampled_when_it_ends_8064() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let doc = dir.path().join("s1m.json");
+    let numbers = vec!["1"; 1_000_000].join(",");
+    std::fs::write(
+        &doc,
+        format!("\"{{\\\"a\\\":1,\\\"m\\\":[{numbers}],\\\"z\\\":1}}\""),
+    )?;
+    let filter = ". as $s | def f($n): if $n == 0 then 0 else ($s | fromjson) as $x | \
+                  ($x | debug(\"after\")) as $y | f($n-1) + ($y|length) end; f(3)";
+    let output = Command::new(succinctly_bin())
+        .args(["jq", "-c", filter])
+        .arg(&doc)
+        .env(SWITCH, "1")
+        .env(MEMORY, "67108864")
+        .output()?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert_eq!(output.status.code(), Some(5), "{stderr}");
+    assert!(!stderr.contains("DEBUG"), "{stderr}");
+    assert!(stderr.ends_with("memory limit exceeded\n"), "{stderr}");
+    Ok(())
+}
