@@ -55,9 +55,19 @@ fn run(
             }
             // These rows pin the round cap and the control-state budget, so the memory limit
             // (#8064, `i8064.rs`), which a collector can meet first on one platform and not on
-            // another, is lifted out of their way; under a shell cap it is the computed one.
-            if limit.is_none() {
-                command.env(MEMORY, "1099511627776");
+            // another, is lifted out of their way. Under an address-space cap it is the computed
+            // one, a quarter of the room the cap leaves. A thread limit (`ulimit -u`) caps no
+            // memory, so the computed limit would be half the machine's memory, about 15 GiB on a
+            // 30 GiB host, which the runaway collectors below would fill before they are refused.
+            // It is held to 1 GiB instead.
+            match limit {
+                None => {
+                    command.env(MEMORY, "1099511627776");
+                }
+                Some(limit) if !limit.contains("ulimit -v") => {
+                    command.env(MEMORY, "1073741824");
+                }
+                Some(_) => {}
             }
             command
         },
