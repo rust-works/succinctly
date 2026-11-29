@@ -8981,15 +8981,10 @@ fn read_inputs(
                         && matches!(raw_bytes.as_slice(), [(_, only)] if only.len() == handed.len)
                 });
                 // ADR-0033 step 10a (#7987): a stream read whole is read by the reader model in its
-                // `--seq` mode, as the windowed routes read what is not plain (step 8); the walk the
-                // clean check made is the old reader's, and is not handed on.
+                // `--seq` mode, as the windowed routes read what is not plain (step 8); the clean
+                // check's walk handed on is the model's too ([`seq_stream_walked_as_plain_json_with`]).
                 // (No closure is added to this function for the model: the link order names
                 // them by number.)
-                let handed_walk = if seq_whole_by_model(args) {
-                    None
-                } else {
-                    handed_walk
-                };
                 let walk = if let Some(HandedWalk { mut walk, .. }) = handed_walk {
                     walk.place_values(&raw_bytes);
                     *walk
@@ -19734,13 +19729,26 @@ fn seq_stream_walked_as_plain_json_with(
     let mut sources = vec![(None, raw)];
     let mut warned = false;
     let kept = keep_walk.is_some() && !slurp;
-    let walk = match keep_walk {
-        Some(collect_faults) if !slurp => {
-            crate::cli::jq_seq_reader::walk_stream_keeping(&sources, collect_faults, &mut |_| {
-                warned = true;
-            })
+    // #7987 step 10a: the verdict is the reader model's walk, the one the route that reads the
+    // stream whole makes (`model_seq::walk_whole`), so the walk handed on is that route's.
+    let walk = if reader_model::enabled() {
+        let collect_faults = keep_walk.unwrap_or(false) && !slurp;
+        model_seq::walk_whole(&sources, slurp, collect_faults, false, &mut |_, _| {
+            warned = true;
+        })
+    } else {
+        match keep_walk {
+            Some(collect_faults) if !slurp => crate::cli::jq_seq_reader::walk_stream_keeping(
+                &sources,
+                collect_faults,
+                &mut |_| {
+                    warned = true;
+                },
+            ),
+            _ => crate::cli::jq_seq_reader::walk_stream_values(&sources, slurp, &mut |_| {
+                warned = true
+            }),
         }
-        _ => crate::cli::jq_seq_reader::walk_stream_values(&sources, slurp, &mut |_| warned = true),
     };
     // What is handed on is this whole walk, which is the one the reading route makes.
     let position_lost = walk.slurp_position_lost;
