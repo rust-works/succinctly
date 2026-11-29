@@ -17413,9 +17413,12 @@ fn closed_pipe_to_owned<S: EvalSemantics>(
     let mut value: Option<OwnedValue> = None;
     let mut borrowed: Option<&OwnedValue> = None;
     match head {
-        Expr::TrackedVar(marker) if S::TAG == EvalTag::Jq && !rest.is_empty() => {
+        Expr::TrackedVar(marker)
+            if (S::TAG == EvalTag::Jq || marker_is_unplaced_value(marker)) && !rest.is_empty() =>
+        {
             // The marker arm's rule, and `closed_expr_to_owned_at_depth`'s reset for a scalar.
             if !marker.fold_share
+                && !marker_is_unplaced_value(marker)
                 && matches!(marker.value, OwnedValue::Array(_) | OwnedValue::Object(_))
             {
                 *escaped = true;
@@ -17512,6 +17515,19 @@ fn string_length_stage<S: EvalSemantics>(stage: &Expr, input: &OwnedValue) -> Op
         .then(|| OwnedValue::Int(string_length::<S>(text)))
 }
 
+/// Whether `marker` is a container yq mode bound from no node (#8112): `substitute_bound_var_from`
+/// keeps one as a frozen value standing at no position (`unplaced_bind_origin`) rather than as the
+/// constructor literals it used to rebuild, so the empty-stage rewrite can tell it is a variable's.
+/// It names no document node and no owned position, so nothing of a binding's identity rides it,
+/// and the closed walk reads it by value as it read those literals: a fold step that stores or
+/// appends it (`. + $z`, `. + $z.a`) keeps the owned route it had.
+fn marker_is_unplaced_value(marker: &Tracked) -> bool {
+    matches!(
+        &marker.node,
+        Some(BindOrigin::Owned { base: None, chain, unplaced: true, .. }) if chain.is_empty()
+    )
+}
+
 fn closed_expr_to_owned_node<S: EvalSemantics>(
     expr: &Expr,
     depth: usize,
@@ -17535,6 +17551,9 @@ fn closed_expr_to_owned_node<S: EvalSemantics>(
             }
             Some(marker.value.clone())
         }
+        // #8112: a yq-mode container bound from no node, read by value as the constructor it
+        // replaced was ([`marker_is_unplaced_value`]).
+        Expr::TrackedVar(marker) if marker_is_unplaced_value(marker) => Some(marker.value.clone()),
         Expr::Paren(inner) => closed_expr_to_owned_at_depth::<S>(inner, depth + 1, escaped),
         Expr::Pipe(stages) => closed_pipe_to_owned::<S>(stages, depth, escaped),
         // #5774: `$d[0].users[$i]`, a key that is itself closed (the loop variable): the target and
@@ -129767,6 +129786,17 @@ mod tests {
                 "`{src}`"
             );
         }
+        // The closed walk reads it by value, as it read the constructor it replaced, so a fold step
+        // that stores or appends it keeps the owned route (`. + $z`, `. + $z.a`).
+        assert_eq!(
+            closed_expr_to_owned::<YqSemantics>(&bound("$v", &pair)),
+            Some(pair.clone())
+        );
+        let keyed_pair = OwnedValue::object_from([("a".to_string(), pair.clone())]);
+        assert_eq!(
+            closed_expr_to_owned::<YqSemantics>(&bound("$v.a", &keyed_pair)),
+            Some(pair.clone())
+        );
         // A position read resolved to a snapshot (#7154, `fi` in a write's right side) reads the
         // node, so it answers nothing over the empty context, as before.
         let read = Expr::tracked_value(OwnedValue::Int(1));
