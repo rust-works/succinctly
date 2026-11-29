@@ -17414,11 +17414,12 @@ fn closed_pipe_to_owned<S: EvalSemantics>(
     let mut borrowed: Option<&OwnedValue> = None;
     match head {
         Expr::TrackedVar(marker)
-            if (S::TAG == EvalTag::Jq || marker_is_unplaced_value(marker)) && !rest.is_empty() =>
+            if (S::TAG == EvalTag::Jq || marker_is_unplaced_value::<S>(marker))
+                && !rest.is_empty() =>
         {
             // The marker arm's rule, and `closed_expr_to_owned_at_depth`'s reset for a scalar.
             if !marker.fold_share
-                && !marker_is_unplaced_value(marker)
+                && !marker_is_unplaced_value::<S>(marker)
                 && matches!(marker.value, OwnedValue::Array(_) | OwnedValue::Object(_))
             {
                 *escaped = true;
@@ -17520,12 +17521,14 @@ fn string_length_stage<S: EvalSemantics>(stage: &Expr, input: &OwnedValue) -> Op
 /// constructor literals it used to rebuild, so the empty-stage rewrite can tell it is a variable's.
 /// It names no document node and no owned position, so nothing of a binding's identity rides it,
 /// and the closed walk reads it by value as it read those literals: a fold step that stores or
-/// appends it (`. + $z`, `. + $z.a`) keeps the owned route it had.
-fn marker_is_unplaced_value(marker: &Tracked) -> bool {
-    matches!(
-        &marker.node,
-        Some(BindOrigin::Owned { base: None, chain, unplaced: true, .. }) if chain.is_empty()
-    )
+/// appends it (`. + $z`, `. + $z.a`) keeps the owned route it had. yq mode only: a jq-mode marker
+/// with this origin (the owned identity pipe's) keeps jq's identity rules.
+fn marker_is_unplaced_value<S: EvalSemantics>(marker: &Tracked) -> bool {
+    S::TAG == EvalTag::Yq
+        && matches!(
+            &marker.node,
+            Some(BindOrigin::Owned { base: None, chain, unplaced: true, .. }) if chain.is_empty()
+        )
 }
 
 fn closed_expr_to_owned_node<S: EvalSemantics>(
@@ -17553,7 +17556,9 @@ fn closed_expr_to_owned_node<S: EvalSemantics>(
         }
         // #8112: a yq-mode container bound from no node, read by value as the constructor it
         // replaced was ([`marker_is_unplaced_value`]).
-        Expr::TrackedVar(marker) if marker_is_unplaced_value(marker) => Some(marker.value.clone()),
+        Expr::TrackedVar(marker) if marker_is_unplaced_value::<S>(marker) => {
+            Some(marker.value.clone())
+        }
         Expr::Paren(inner) => closed_expr_to_owned_at_depth::<S>(inner, depth + 1, escaped),
         Expr::Pipe(stages) => closed_pipe_to_owned::<S>(stages, depth, escaped),
         // #5774: `$d[0].users[$i]`, a key that is itself closed (the loop variable): the target and
