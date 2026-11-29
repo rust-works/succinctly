@@ -34060,7 +34060,7 @@ mod tests {
             argv.push(".name");
             argv.push(path.to_str().unwrap());
             let cmd = JqCommand::try_parse_from(argv).unwrap();
-            let before = crate::cli::jq_seq_reader::walks::made();
+            let before = crate::cli::jq_seq_reader::walks::made() + model_seq::whole_walks_made();
             let (mut open_failed, mut opened) = (false, Vec::new());
             assert!(
                 seq_plain_json_inputs(&cmd).expect("reads").is_none(),
@@ -34072,7 +34072,7 @@ mod tests {
             // What the run holds for the program's reads is not left for the next run on this thread.
             LAZY_SEQ_INPUTS.with(|slot| slot.borrow_mut().take());
             SEQ_PREREAD.with(|slot| slot.borrow_mut().take());
-            crate::cli::jq_seq_reader::walks::made() - before
+            (crate::cli::jq_seq_reader::walks::made() + model_seq::whole_walks_made()) - before
         };
         let faulty: &[u8] = b"\x1e{\"name\":1}\n\x1e{\"name\":\n\x1e{\"name\":3}\n";
         assert_eq!(walks_made(faulty, &[]), 1, "the walk is handed on");
@@ -34080,7 +34080,7 @@ mod tests {
         // Stdin's bytes come back through the pushback, and the walk goes with them.
         let cmd = JqCommand::try_parse_from(["jq", "--seq", ".name"]).unwrap();
         STDIN_PUSHBACK.with(|slot| *slot.borrow_mut() = Some(faulty.to_vec()));
-        let before = crate::cli::jq_seq_reader::walks::made();
+        let before = crate::cli::jq_seq_reader::walks::made() + model_seq::whole_walks_made();
         let (mut open_failed, mut opened) = (false, Vec::new());
         assert!(seq_plain_json_inputs(&cmd).expect("reads").is_none());
         get_inputs(&cmd, true, true, &mut open_failed, &mut opened)
@@ -34088,7 +34088,7 @@ mod tests {
             .expect("reads");
         LAZY_SEQ_INPUTS.with(|slot| slot.borrow_mut().take());
         assert_eq!(
-            crate::cli::jq_seq_reader::walks::made() - before,
+            (crate::cli::jq_seq_reader::walks::made() + model_seq::whole_walks_made()) - before,
             1,
             "stdin"
         );
@@ -34184,13 +34184,18 @@ mod tests {
                     kept += 1;
                     // The walk the reading route makes over the same bytes.
                     let sources = [(None, raw.clone())];
-                    let mut fresh = crate::cli::jq_seq_reader::walk_stream_collecting_at(
-                        &sources,
-                        false,
-                        true,
-                        crate::cli::jq_seq_reader::Tail::Opened,
-                        &mut |_, _| {},
-                    );
+                    // #7987 step 10a: the reader model's, with the model on.
+                    let mut fresh = if reader_model::enabled() {
+                        model_seq::walk_whole(&sources, false, true, false, &mut |_, _| {})
+                    } else {
+                        crate::cli::jq_seq_reader::walk_stream_collecting_at(
+                            &sources,
+                            false,
+                            true,
+                            crate::cli::jq_seq_reader::Tail::Opened,
+                            &mut |_, _| {},
+                        )
+                    };
                     walk.place_values(&sources);
                     assert_eq!(walk.values, fresh.values, "{raw:?}");
                     assert_eq!(walk.locations, fresh.locations, "{raw:?}");

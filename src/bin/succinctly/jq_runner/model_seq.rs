@@ -206,6 +206,8 @@ pub(super) fn walk_whole(
     use super::reader_model::{Answer, Slurp};
     use crate::cli::jq_seq_reader::{seeded_line_base, SeqFault, SeqStreamWalk, AT_EOF};
     use succinctly::jq::jv_parse::{FaultPlace, Span};
+    #[cfg(test)]
+    WHOLE_WALKS.with(|n| n.set(n.get() + 1));
     let mut sources: Vec<&[u8]> = raw_bytes.iter().map(|(_, raw)| raw.as_slice()).collect();
     if unopened_tail {
         sources.push(&[]);
@@ -293,4 +295,17 @@ pub(super) fn walk_whole(
     } else {
         SeqStreamWalk::placed(values, locations, faults)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: the [`walk_whole`]s made on this thread, as `jq_seq_reader::walks` counts the old
+    /// reader's (#6620: a stream is walked once).
+    static WHOLE_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Test-only: how many [`walk_whole`]s this thread has made.
+#[cfg(test)]
+pub(super) fn whole_walks_made() -> usize {
+    WHOLE_WALKS.with(std::cell::Cell::get)
 }
