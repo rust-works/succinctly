@@ -172,18 +172,36 @@ fn a_with_dtf_body_runs_over_the_whole_list_8076() -> Result<()> {
     Ok(())
 }
 
-/// The body reads its nodes where they stand: `key` inside it is the member's key.
+/// The body reads its nodes where they stand: `key` and `path` inside it are the member's, as in
+/// yq. Over a missing key (`a: {}`) the body reads no position, recorded in
+/// `docs/compliance/yq/limitations.md`, on main as well (yq: `["x",0]` and `[["a","x"],0]`).
 #[test]
 fn the_body_reads_the_nodes_positions_8076() -> Result<()> {
-    let got = run(
-        &["-o", "json", "-I0"],
-        "[.a.x | with_dtf(\"2006\"; key, 0)]",
-        "a: {x: 5}\n",
-    )?;
-    assert_eq!(
-        (got.0.as_str(), got.1.as_str(), got.2),
-        ("[\"x\",0]\n", "", 0)
-    );
+    for (filter, stdin, want) in [
+        (
+            "[.a.x | with_dtf(\"2006\"; key, 0)]",
+            "a: {x: 5}\n",
+            "[\"x\",0]\n",
+        ),
+        (
+            "[.a.x | with_dtf(\"2006\"; path, 0)]",
+            "a: {x: 5}\n",
+            "[[\"a\",\"x\"],0]\n",
+        ),
+        ("[.a.x | with_dtf(\"2006\"; key, 0)]", "a: {}\n", "[0]\n"),
+        (
+            "[.a.x | with_dtf(\"2006\"; path, 0)]",
+            "a: {}\n",
+            "[[],0]\n",
+        ),
+    ] {
+        let got = run(&["-o", "json", "-I0"], filter, stdin)?;
+        assert_eq!(
+            (got.0.as_str(), got.1.as_str(), got.2),
+            (want, "", 0),
+            "{filter} over {stdin:?}"
+        );
+    }
     Ok(())
 }
 
@@ -271,8 +289,28 @@ fn eval_all_and_documents_8076() -> Result<()> {
 ///   `with_dtf`), a write's right side reads it per node as it reads a bare union (#8023), and so
 ///   does a call on the owned-value route, here the document root's (yq: `[1,2,3,0,0,0]` for all
 ///   three).
+/// - a call that the reader's decline covers but whose answers the reader never sees, here inside
+///   a collect in a union branch, keeps the per-node call too (yq: `[[1,2,3,0,0,0],5]`, as the
+///   bare-union control below answers in both).
 #[test]
 fn recorded_differences_hold_8076() -> Result<()> {
+    for (filter, here) in [
+        (
+            "[.x[] | ([.[] | with_dtf(\"2006\"; ., 0)], 5) | select(path | length >= 0)]",
+            "[[1,0,2,0,3,0],5]\n",
+        ),
+        (
+            "[.x[] | ([.[] | (., 0)], 5) | select(path | length >= 0)]",
+            "[[1,2,3,0,0,0],5]\n",
+        ),
+    ] {
+        let got = run(&["-o", "json", "-I0"], filter, "x: [[1, 2, 3]]\n")?;
+        assert_eq!(
+            (got.0.as_str(), got.1.as_str(), got.2),
+            (here, "", 0),
+            "{filter}"
+        );
+    }
     for (filter, here) in [
         (
             "[.x[0] | with_dtf(\"2006\"; ., . + 1) | (., 7) | path]",
