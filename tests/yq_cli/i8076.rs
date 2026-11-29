@@ -287,8 +287,8 @@ fn eval_all_and_documents_8076() -> Result<()> {
 ///   `[["x",0],["x",0],[]]`, `[[],[]]`, `[["x",0],["x",1],["x",2],[],[],[]]` and `0 1 2`);
 /// - a `map` body reads the call per member (the parser's `map` rewrite does not look into a
 ///   `with_dtf`), a write's right side reads it per node as it reads a bare union (#8023), and so
-///   does a call on the owned-value route, here the document root's (yq: `[1,2,3,0,0,0]` for all
-///   three).
+///   does a call on the owned-value route, here the document root's (yq: `[2,3,4,0,0,0]` for the
+///   map and the root's call, `[1,2,3,0,0,0]` for the write).
 /// - a call that the reader's decline covers but whose answers the reader never sees, here inside
 ///   a collect in a union branch, keeps the per-node call too (yq: `[[2,3,4,0,0,0],5]`, as the
 ///   bare-union control below answers in both). A body that only navigates (`., 0`) is the
@@ -330,24 +330,42 @@ fn recorded_differences_hold_8076() -> Result<()> {
             "[[]]\n",
         ),
         (
-            "[.x[] | with_dtf(\"2006\"; ., 0) | path]",
+            "[.x[] | with_dtf(\"2006\"; . + 1, 0) | path]",
             "[[\"x\",0],[\"x\",0],[\"x\",1],[\"x\",1],[\"x\",2],[\"x\",2]]\n",
         ),
         (
-            ".x[] | with_dtf(\"2006\"; ., 0) | key",
+            ".x[] | with_dtf(\"2006\"; . + 1, 0) | key",
             "0\n0\n1\n1\n2\n2\n",
         ),
-        (".x | map(with_dtf(\"2006\"; ., 0))", "[1,0,2,0,3,0]\n"),
+        (".x | map(with_dtf(\"2006\"; . + 1, 0))", "[2,0,3,0,4,0]\n"),
         (
             ".y = [.x[] | with_dtf(\"2006\"; ., 0)] | .y",
             "[1,0,2,0,3,0]\n",
         ),
-        ("[with_dtf(\"2006\"; .x[] | (., 0))]", "[1,0,2,0,3,0]\n"),
+        ("[with_dtf(\"2006\"; .x[] | (. + 1, 0))]", "[2,0,3,0,4,0]\n"),
     ] {
         let got = run(&["-o", "json", "-I0"], filter, XS)?;
         assert_eq!(
             (got.0.as_str(), got.1.as_str(), got.2),
             (here, "", 0),
+            "{filter}"
+        );
+    }
+    // #8078: under a literal layout a body that only navigates (`., 0`) is the parenthesis of it,
+    // which answers these as yq v4.53.3 does.
+    for (filter, yq) in [
+        (
+            "[.x[] | with_dtf(\"2006\"; ., 0) | path]",
+            "[[\"x\",0],[\"x\",1],[\"x\",2],[],[],[]]\n",
+        ),
+        (".x[] | with_dtf(\"2006\"; ., 0) | key", "0\n1\n2\n"),
+        (".x | map(with_dtf(\"2006\"; ., 0))", "[1,2,3,0,0,0]\n"),
+        ("[with_dtf(\"2006\"; .x[] | (., 0))]", "[1,2,3,0,0,0]\n"),
+    ] {
+        let got = run(&["-o", "json", "-I0"], filter, XS)?;
+        assert_eq!(
+            (got.0.as_str(), got.1.as_str(), got.2),
+            (yq, "", 0),
             "{filter}"
         );
     }
