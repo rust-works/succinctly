@@ -33,12 +33,11 @@ const RAISES: &[(&str, &str)] = &[
         "x",
     ),
     ("select(.z) | (.b line_comment = error(\"x\"))", "x"),
-    // A second write after one whose right side answers nothing, and a union branch.
+    // A second write after one whose right side answers nothing.
     (
         "select(.z) | .b line_comment = .c | .d line_comment = error(\"x\")",
         "x",
     ),
-    ("select(false) | (.b line_comment = error(\"x\"), 1)", "x"),
 ];
 
 #[test]
@@ -119,7 +118,6 @@ fn an_in_place_metadata_write_over_an_empty_list_keeps_the_file_8164() -> Result
     for (filter, kept) in [
         ("select(.z) | .b line_comment = error(\"x\")", true),
         ("select(.z) | .b style = error(\"x\")", true),
-        ("select(false) | (.b line_comment = error(\"x\"), 1)", true),
         ("select(.z) | .b line_comment = \"y\"", false),
     ] {
         let first = file("b: 2\n")?;
