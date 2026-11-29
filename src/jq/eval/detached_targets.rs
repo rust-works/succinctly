@@ -42,6 +42,8 @@ enum Step<'p> {
 struct Spelled<'p> {
     steps: Vec<Step<'p>>,
     complete: bool,
+    /// The whole path is fields and indexes that are not negative and that the document resolves.
+    plain: bool,
 }
 
 /// The static steps `path` begins with, resolved against `doc` as far as it reaches. Mirrors
@@ -69,6 +71,7 @@ fn spell<'p>(path: &'p Expr, doc: &OwnedValue) -> Spelled<'p> {
     }
     let mut raw = Vec::new();
     let complete = walk(path, &mut raw);
+    let mut plain = complete;
     let mut at = Some(doc);
     let steps = raw
         .into_iter()
@@ -85,7 +88,7 @@ fn spell<'p>(path: &'p Expr, doc: &OwnedValue) -> Spelled<'p> {
                     let next = map.get(name.as_str());
                     (Step::Key(Cow::Owned(name)), next)
                 }
-                (Expr::Index { idx, .. }, Some(OwnedValue::Array(items))) => {
+                (Expr::Index { idx, .. }, Some(OwnedValue::Array(items))) if *idx >= 0 => {
                     match super::resolve_read_index(&OwnedValue::Int(*idx), items.len()) {
                         Some(slot) => (Step::At(slot), items.get(slot)),
                         None => (Step::Raw(*idx), None),
@@ -94,11 +97,16 @@ fn spell<'p>(path: &'p Expr, doc: &OwnedValue) -> Spelled<'p> {
                 (Expr::Index { idx, .. }, _) => (Step::Raw(*idx), None),
                 _ => unreachable!("`walk` keeps only fields and indexes"), // patchcov: coverage tolerate-line reason="unreachable: walk pushes only Field and Index steps"
             };
+            plain &= !matches!(step, Step::Raw(_));
             at = next;
             step
         })
         .collect();
-    Spelled { steps, complete }
+    Spelled {
+        steps,
+        complete,
+        plain,
+    }
 }
 
 /// The value `steps` names in `doc`, when it names one.
@@ -140,28 +148,10 @@ pub(super) struct DetachedTargets<'p> {
     detached: Vec<Option<OwnedValue>>,
 }
 
-/// Whether one of `paths` stands under another, in either order: the only shape in which the
-/// order of `|=`'s writes, or a node an earlier write detached, can show.
-pub(super) fn nested(paths: &[Expr], doc: &OwnedValue) -> bool {
-    let Some(spelled) = spell_all(paths, doc) else {
-        return false;
-    };
-    [false, true].into_iter().any(|backwards| {
-        relation(&spelled, backwards)
-            .1
-            .iter()
-            .any(|over_me| !over_me.is_empty())
-    })
-}
-
 /// Every path of `paths` spelled over `doc`, or `None` without spelling anything when no path
 /// can stand under another: one path, or paths that are all as long as each other.
 fn spell_all<'p>(paths: &'p [Expr], doc: &OwnedValue) -> Option<Vec<Spelled<'p>>> {
-    let first_count = component_count(paths.get(1)?);
-    if paths
-        .iter()
-        .all(|path| component_count(path) == first_count)
-    {
+    if !may_nest(paths) {
         return None;
     }
     Some(paths.iter().map(|path| spell(path, doc)).collect())
@@ -201,21 +191,58 @@ fn relation(spelled: &[Spelled<'_>], backwards: bool) -> (Vec<Option<usize>>, Ve
     (key, under)
 }
 
+/// Whether some path of `spelled` stands under another, in either order, and every such nesting is
+/// one this module is sure to answer as yq does (#8142's second review narrowed it to these): both
+/// paths are plain fields and indexes ([`Spelled::plain`]: no negative index, none the document
+/// does not resolve), the outer one names a value `doc` holds, no path stands under two different
+/// paths, and none both stands under one and has one under it. Any other set keeps the write
+/// loop as it was.
+fn nests_safely(spelled: &[Spelled<'_>], doc: &OwnedValue) -> bool {
+    let mut nested = false;
+    // Per path: the steps of the one path it stands under.
+    let mut over_of: Vec<Option<&[Step<'_>]>> = vec![None; spelled.len()];
+    for backwards in [false, true] {
+        let (_, under) = relation(spelled, backwards);
+        for (i, over_me) in under.iter().enumerate() {
+            for &j in over_me {
+                nested = true;
+                let (inner, outer) = (&spelled[i], &spelled[j]);
+                if !inner.plain || !outer.plain || value_at(doc, &outer.steps).is_none() {
+                    return false;
+                }
+                match over_of[i] {
+                    Some(seen) if seen != outer.steps.as_slice() => return false,
+                    _ => over_of[i] = Some(outer.steps.as_slice()),
+                }
+            }
+        }
+    }
+    // One level only: a path that stands under another has nothing under it.
+    nested
+        && spelled.iter().enumerate().all(|(i, s)| {
+            over_of[i].is_none()
+                || !over_of
+                    .iter()
+                    .flatten()
+                    .any(|outer| *outer == s.steps.as_slice())
+        })
+}
+
 impl<'p> DetachedTargets<'p> {
-    /// The plan for writing `paths` over `doc` (the document every target was resolved in), in
-    /// order or (`backwards`) last to first, or `None` when no path stands under one written
-    /// before it, which leaves the loop as it was.
+    /// The plan for writing `paths` over `doc` (the input, before any target was created), in
+    /// order or (`backwards`) last to first, or `None` when no path stands under another or the
+    /// nesting is not one [`nests_safely`] accepts, which leaves the loop as it was.
     pub(super) fn new(paths: &'p [Expr], doc: &OwnedValue, backwards: bool) -> Option<Self> {
         let spelled = spell_all(paths, doc)?;
+        if !nests_safely(&spelled, doc) {
+            return None;
+        }
         let (key, under) = relation(&spelled, backwards);
         let mut over = vec![false; paths.len()];
         for over_me in &under {
             for &j in over_me {
                 over[j] = true;
             }
-        }
-        if !over.iter().any(|&o| o) {
-            return None;
         }
         Some(DetachedTargets {
             paths,
@@ -283,4 +310,14 @@ impl<'p> DetachedTargets<'p> {
             self.detached[key] = Some(before);
         }
     }
+}
+
+/// Whether `paths` may stand one under another at all: more than one path, not all spelling the
+/// same number of components. Counted without allocating, so a caller can ask before it keeps a
+/// copy of the input for [`DetachedTargets::new`].
+pub(super) fn may_nest(paths: &[Expr]) -> bool {
+    paths.get(1).is_some_and(|second| {
+        let count = component_count(second);
+        paths.iter().any(|path| component_count(path) != count)
+    })
 }
