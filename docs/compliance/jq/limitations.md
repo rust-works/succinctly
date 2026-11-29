@@ -9475,7 +9475,7 @@ The second runs more than 2^24 rounds in all and crosses, now and then, a stage 
 `def f: if . >= 20000000 then . elif . % 1000 == 0 then [. + 1] | .[0] | f else . + 1 | f end; 0 | f` is `20000000` on the machine and in jq 1.7.1, and `f/0 exceeded maximum recursion depth` with the switch off, as on the machine before #8060.
 
 A loop that crosses a stage only now and then runs a whole round count between two crossings, so one that never ends is refused later than before: after about k × 2^24 rounds if it crosses once in k, where it met the round cap after 2^24 rounds before #8060.
-`def f: if . % 1000 == 0 then (. + 1)? | f else . + 1 | f end; 0 | f` runs about 1.7 × 10^10 rounds, some 25 minutes on an Apple M5 Max, before it is refused, where jq never ends and the shipped route refuses it at its frame limit.
+`def f: if . % 1000 == 0 then (. + 1)? | f else . + 1 | f end; 0 | f` runs about 1.7 × 10^10 rounds, 37 minutes on an Apple M5 Max (with other work running), before it is refused, where jq never ends and the shipped route refuses it at its frame limit.
 
 The machine still refuses a loop of more than 2^24 rounds that the shipped route answers, where most of the rounds cross a stage the shipped route settles and it nests now and then: `def f: if . >= 20000000 then . elif . == 10000000 then (.?) as $x | ($x + 1 | f) else . + 1 | tostring | tonumber | f end; 0 | f` is `20000000` with the switch off and in jq 1.7.1 and `f/0 exceeded maximum recursion depth` on the machine, as before #8060.
 It counts more than 2^24 segments, and the machine cannot tell the stage the shipped route nests at from the one it settles without reading that route's rules.
