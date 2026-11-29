@@ -233,7 +233,7 @@ const LAST_USE_ROWS: &[(&str, &[&str])] = &[
 ];
 
 /// What a run printed: each output compactly, then the uncaught error's message, if any.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Answer {
     outputs: Vec<String>,
     error: Option<String>,
@@ -1198,11 +1198,13 @@ fn the_move_programs_reach_loadlast_and_kill_7977() {
     );
 }
 
-/// Limits small enough for a unit test: `rounds` rounds, `outputs` outputs and `bytes` bytes.
+/// Limits small enough for a unit test: `rounds` rounds, `outputs` outputs and `bytes` bytes, and
+/// as many segments as rounds, as the shipped bounds have (#8060).
 fn small(bytes: usize, rounds: u32, outputs: u32) -> Limits {
     Limits {
         bytes,
         rounds,
+        segments: rounds,
         outputs,
         range: MAX_RANGE_TOTAL,
         memory: None,
@@ -1447,7 +1449,7 @@ fn a_call_or_a_fork_point_past_the_budget_is_refused_7977() {
             if vm.data.index < 0 {
                 vm.push(OwnedValue::Null).expect("fits");
             }
-            vm.call(0, callee, args, Tail::No).err()
+            vm.call(0, callee, args, Tail::No, false).err()
         };
         // `f` has no slots, so its frame fits.
         assert!(call(&mut vm, f, &[]).is_none());
@@ -2623,4 +2625,338 @@ proptest! {
         // The wide rule declines nothing step 1's took.
         prop_assert!(narrow.is_err() || wide.is_ok(), "{}", filter);
     }
+}
+
+/// The crossing flag of every tail call in the functions named `name`: a [`Insn::TailJump`], or a
+/// [`Insn::Call`] in tail position (#8060).
+fn tail_crossings(filter: &str, name: &str) -> Vec<bool> {
+    let program = program(filter);
+    with_prelude(|prelude| {
+        let it = Interp::new(prelude);
+        let code = compile::compile(&it, &program).unwrap_or_else(|e| panic!("{filter}: {e}"));
+        let mut entries: Vec<usize> = code.funcs.iter().map(|f| f.entry).collect();
+        entries.sort_unstable();
+        let mut flags = Vec::new();
+        for func in code.funcs.iter().filter(|f| &*f.name == name) {
+            let end = entries
+                .iter()
+                .copied()
+                .find(|&e| e > func.entry)
+                .unwrap_or(code.insns.len());
+            for insn in &code.insns[func.entry..end] {
+                match insn {
+                    Insn::TailJump { crossing, .. } => flags.push(*crossing),
+                    Insn::Call { tail, crossing, .. } if *tail != Tail::No => flags.push(*crossing),
+                    _ => {}
+                }
+            }
+        }
+        flags
+    })
+}
+
+#[test]
+fn the_machine_keeps_the_round_cap_as_its_segment_cap_8060() {
+    assert_eq!(SHIPPED.segments as usize, MAX_LOOP_SEGMENTS);
+    assert_eq!(MAX_LOOP_SEGMENTS, MAX_LOOP_ROUNDS);
+}
+
+/// #8060: a round whose call crosses a stage on its way from the function's entry starts the
+/// loop's round count again, as the shipped tail loop nests there and its nested call starts a
+/// count of its own. The stages: `try`, `?`, a label, `reduce`, `foreach`, `//`, a collector, a
+/// leaf, another call, a binding of any of them, a comma's branch before its last, and the
+/// call's own arguments. What the shipped loop follows (an `if`, a pipe stage and a binding over
+/// operators, variables and literals, a comma's last branch, a `def`) does not cross.
+#[test]
+fn a_round_that_crosses_a_stage_starts_a_segment_8060() {
+    let crossing = [
+        "(.?) as $x | $x + 1",
+        ". as [$x] | $x + 1",
+        "(. + 1)?",
+        "try (. + 1) catch 0",
+        "(label $l | . + 1)",
+        "reduce empty as $i (. + 1; .)",
+        "first(foreach 1 as $i (.; . + 1))",
+        "((. + 1) // 0)",
+        "[. + 1] | .[0]",
+        ". + 1 | tostring | tonumber",
+        "first(. + 1)",
+        "(def g: . + 1; g)",
+        "(1, empty) as $one | . + $one",
+        "(. + 1, empty)",
+    ];
+    for stage in crossing {
+        let filter = format!("def f: if . >= 10 then . else {stage} | f end; 0 | f");
+        assert_eq!(tail_crossings(&filter, "f"), [true], "{filter}");
+    }
+    for filter in [
+        "def f($n): if $n >= 10 then $n else f($n + 1) end; f(0)",
+        "def f(g): if . >= 10 then . else . + 1 | f(g) end; 0 | f(.)",
+        // A branch of a comma before its last runs with the comma's fork point live.
+        "def f: if . >= 10 then . else (. + 1 | f), 2 end; 0 | f",
+    ] {
+        assert!(tail_crossings(filter, "f").iter().all(|&c| c), "{filter}");
+    }
+    for filter in [
+        "def f: if . >= 10 then . else . + 1 | f end; 0 | f",
+        "def f: if . >= 10 then . else . * 2 + 1 | f end; 1 | f",
+        "def f: if . >= 10 and . != 11 then . elif . < 0 then . + 2 | f else . + 1 | f end; 0 | f",
+        "def f: if . >= 10 then . else ., (. + 1 | f) end; [0 | f]",
+        "def f: if . >= 10 then . else (def g: 1; . + 1) | f end; 0 | f",
+        "3 as $k | def f: if . >= 10 then . else . + $k | f end; 0 | f",
+        "def f: if . >= 10 then . else (. - 1) as $n | $n + 2 | f end; 0 | f",
+        "def f: if . >= 10 then . else . as $x | $x + 1 | f end; 0 | f",
+        "def f: if (. >= 10 | not) then . + 1 | f else . end; 0 | f",
+    ] {
+        assert!(
+            tail_crossings(filter, "f").iter().all(|&c| !c),
+            "{filter}: {:?}",
+            tail_crossings(filter, "f")
+        );
+    }
+    // The prelude's loops keep their caps whole: nothing in a prelude body crosses.
+    assert!(
+        tail_crossings("def f: f; [0 | until(. >= 3; (. + 1)?)]", "_sp_until")
+            .iter()
+            .all(|&c| !c)
+    );
+}
+
+/// #8060's repro, scaled to a cap of 1,000 rounds: the shipped route nests at `(.?) as $x` and
+/// runs the rest of the loop with a count of its own, so 1,399 rounds in all answer, and so does
+/// the machine now, which refused them. Each segment keeps the whole cap, and a loop of more
+/// segments than the cap is refused with the round cap's own wording, whether it ends or not.
+#[test]
+fn a_loop_runs_its_round_cap_per_segment_and_its_segment_cap_8060() {
+    let limits = Limits {
+        segments: 50,
+        ..small(BUDGET, 1000, 1 << 20)
+    };
+    let refusal = refused(0, "f/0 exceeded maximum recursion depth");
+    let repro = |end: u32, at: u32| {
+        format!(
+            "def f: if . >= {end} then . elif . == {at} then (.?) as $x | ($x + 1 | f) \
+             else . + 1 | f end; 0 | f"
+        )
+    };
+    assert_eq!(machine_within(limits, &repro(1400, 500)), ok(&["1400"]));
+    assert_eq!(
+        machine_within(small(BUDGET, 1000, 1 << 20), &repro(1400, 500)),
+        ok(&["1400"])
+    );
+    // Each segment is a loop of the cap's rounds: the first, and the one the crossing starts.
+    assert_eq!(machine_within(limits, &repro(1600, 1000)), ok(&["1600"]));
+    assert_eq!(machine_within(limits, &repro(1600, 1001)), refusal);
+    assert_eq!(machine_within(limits, &repro(2001, 1000)), ok(&["2001"]));
+    assert_eq!(machine_within(limits, &repro(2002, 1000)), refusal);
+    // A loop that crosses no stage keeps the round cap, whatever the segment cap.
+    for (n, want) in [(1000, ok(&["1000"])), (1001, refusal.clone())] {
+        assert_eq!(
+            machine_within(
+                limits,
+                &format!("def f: if . >= {n} then . else . + 1 | f end; 0 | f")
+            ),
+            want
+        );
+    }
+    // One that crosses at every round meets the segment cap; with as many segments as rounds,
+    // as the shipped bounds have, at the round it met before #8060.
+    let every =
+        |n: u32| format!("def f: if . >= {n} then . else (.?) as $x | $x + 1 | f end; 0 | f");
+    assert_eq!(machine_within(limits, &every(50)), ok(&["50"]));
+    assert_eq!(machine_within(limits, &every(51)), refusal);
+    let shipped = small(BUDGET, 1000, 1 << 20);
+    assert_eq!(machine_within(shipped, &every(1000)), ok(&["1000"]));
+    assert_eq!(machine_within(shipped, &every(1001)), refusal);
+    for n in [999, 1000, 1001] {
+        let args = format!("def f($n): if $n >= {n} then $n else f($n + 1) end; f(0)");
+        let want = if n <= 1000 {
+            ok(&[&n.to_string()])
+        } else {
+            refused(0, "f/1 exceeded maximum recursion depth")
+        };
+        assert_eq!(machine_within(shipped, &args), want, "{args}");
+    }
+    // A loop that never ends, through a stage, is refused at the segment cap; a tail jump and a
+    // call count it alike.
+    for filter in [
+        "def f: (.?) as $x | f; f",
+        "def f: try . catch . | f; f",
+        "def f: (label $l | .) | f; f",
+        "def f: reduce empty as $i (.; .) | f; f",
+        "def f: first(.) | f; f",
+        "def f: [.] | .[0] | f; f",
+    ] {
+        assert_eq!(machine_within(limits, filter), refusal, "{filter}");
+        assert_eq!(
+            machine_built(
+                limits,
+                filter,
+                Build {
+                    jumps: false,
+                    ..Build::SHIPPED
+                }
+            ),
+            Ok(refusal.clone()),
+            "{filter}"
+        );
+    }
+    // A loop through a definition that declares one is charged `BOUND_ROUND_WEIGHT` a segment,
+    // as it is a round.
+    let bound = |n: u32| {
+        format!("def f: def g: .; if . >= {n} then . else (.?) as $x | $x + 1 | f end; 0 | f")
+    };
+    let most = 50 / BOUND_ROUND_WEIGHT as u32;
+    assert_eq!(
+        machine_within(limits, &bound(most)),
+        ok(&[&most.to_string()])
+    );
+    assert_eq!(machine_within(limits, &bound(most + 1)), refusal);
+}
+
+/// What the machine compiles without a crossing is what the shipped tail loop follows (#8060):
+/// for a round `if C then (S | f) else . end` or `if C then ((S) as $v | $v | f) else . end`, a
+/// tail call the compiler marks as crossing no stage has a condition, and a pipe stage or a bound
+/// source, that the shipped loop settles, so it runs in the loop the shipped route keeps
+/// counting, and the machine never counts a round on where the shipped route nests. (The other
+/// way, a crossing where the shipped loop goes on, is allowed.)
+fn spine_part() -> impl Strategy<Value = String> {
+    let leaf = prop_oneof![
+        Just(String::from(".")),
+        Just(String::from("1")),
+        Just(String::from("\"s\"")),
+        Just(String::from("null")),
+        Just(String::from("$k")),
+        Just(String::from("[1, 2]")),
+        Just(String::from("{\"a\": 1}")),
+        Just(String::from("$__loc__")),
+        Just(String::from("not")),
+        Just(String::from(".a")),
+        Just(String::from("length")),
+        Just(String::from(".[]")),
+        Just(String::from("empty")),
+        Just(String::from("(1, 2)")),
+        Just(String::from("(. as $y | $y)")),
+        Just(String::from("(.?)")),
+        Just(String::from("g")),
+    ];
+    leaf.prop_recursive(3, 24, 3, |inner| {
+        prop_oneof![
+            (inner.clone(), inner.clone()).prop_map(|(a, b)| format!("({a} + {b})")),
+            (inner.clone(), inner.clone()).prop_map(|(a, b)| format!("({a} < {b})")),
+            (inner.clone(), inner.clone()).prop_map(|(a, b)| format!("({a} and {b})")),
+            (inner.clone(), inner.clone()).prop_map(|(a, b)| format!("({a} or {b})")),
+            (inner.clone(), inner.clone()).prop_map(|(a, b)| format!("({a} | {b})")),
+            inner.clone().prop_map(|a| format!("(-({a}))")),
+            (inner.clone(), inner.clone(), inner.clone())
+                .prop_map(|(c, a, b)| format!("(if {c} then {a} else {b} end)")),
+            inner.clone().prop_map(|a| format!("(def h: 1; {a})")),
+            (inner.clone(), inner).prop_map(|(a, b)| format!("({a} // {b})")),
+        ]
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(1024))]
+
+    #[test]
+    fn a_round_the_machine_counts_on_is_one_the_shipped_loop_follows_8060(
+        cond in spine_part(),
+        stage in spine_part(),
+        bind in any::<bool>(),
+    ) {
+        let def = if bind {
+            format!("def f: if {cond} then (({stage}) as $v | $v | f) else . end")
+        } else {
+            format!("def f: if {cond} then ({stage} | f) else . end")
+        };
+        let filter = format!("def g: 1; 3 as $k | {def}; 0 | f");
+        let flags = tail_crossings(&filter, "f");
+        prop_assert_eq!(flags.len(), 1, "{}", filter);
+        if !flags[0] {
+            let parsed = crate::jq::parse(&format!("{def}; f")).expect("parses");
+            let Expr::FuncDef { body, .. } = parsed else {
+                panic!("{def}: not a def");
+            };
+            let Expr::If { cond, then_branch, .. } = *body else {
+                panic!("{def}: not an if");
+            };
+            prop_assert!(stage_settles(&cond, true), "{}: the condition", def);
+            let mut then_branch = &*then_branch;
+            while let Expr::Paren(inner) = then_branch {
+                then_branch = inner;
+            }
+            if let Expr::As { expr: source, .. } = then_branch {
+                prop_assert!(stage_settles(source, true), "{}: the bound source", def);
+            } else if let Expr::Pipe(stages) = then_branch {
+                prop_assert!(
+                    crate::jq::tail_call::pipe_settles_before_last(stages, true),
+                    "{}: the stage",
+                    def
+                );
+            }
+        }
+    }
+}
+
+/// The shipped loop's question gives up past `tail_call::SETTLE_BUDGET` visits and nests at a
+/// stage it cannot read whole, however simple (#8060 review): a condition, a pipe stage or a
+/// bound source larger than [`compile`]'s bound crosses, so the machine starts a segment there
+/// too, and one the compiler keeps on the spine is still one the shipped loop settles.
+#[test]
+fn a_stage_past_the_settle_budget_crosses_8060() {
+    // A balanced sum of `2^k` reads of `.`: about `3 * 2^k` nodes, nested only `2k` deep, so it
+    // parses under the library's nesting limit.
+    fn sum(k: u32) -> String {
+        if k == 0 {
+            String::from(".")
+        } else {
+            let half = sum(k - 1);
+            format!("({half} + {half})")
+        }
+    }
+    let mut kept = 0;
+    for k in 0..=10 {
+        let stage = sum(k);
+        for (def, question) in [
+            (
+                format!("def f: if . >= 10 then . else {stage} | . + 1 | f end"),
+                stage.clone(),
+            ),
+            (
+                format!("def f: if . >= 10 then . else {stage} as $x | $x + 1 | f end"),
+                stage.clone(),
+            ),
+            (
+                format!("def f: if {stage} >= 10 then . else . + 1 | f end"),
+                format!("{stage} >= 10"),
+            ),
+        ] {
+            let flags = tail_crossings(&format!("{def}; 0 | f"), "f");
+            assert_eq!(flags.len(), 1, "{k}");
+            let read = stage_settles(&crate::jq::parse(&question).expect("parses"), true);
+            if !flags[0] {
+                kept += 1;
+                assert!(
+                    read,
+                    "{k}: kept on the spine, but the shipped loop nests: {def}"
+                );
+            }
+            if k >= 9 {
+                assert!(flags[0], "{k}: past the budget: {def}");
+                assert!(!read, "{k}: the shipped loop should give up: {def}");
+            }
+        }
+    }
+    assert!(kept >= 15, "{kept}");
+    // The review's repro, scaled to a cap of 1,000 rounds: with a stage past the budget the
+    // shipped route nests at the crossing, so the loop answers on the machine too.
+    let filter = format!(
+        "def f: if . >= 1400 then . elif . == 500 then {} | . + 1 | f else . + 1 | f end; 0 | f",
+        sum(9).replace('.', "(. / 512)")
+    );
+    assert_eq!(
+        machine_within(small(BUDGET, 1000, 1 << 20), &filter),
+        ok(&["1400"])
+    );
 }

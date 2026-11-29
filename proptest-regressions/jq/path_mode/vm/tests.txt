@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 70da920be7de37c8d885803a844b3fe9bb35042e8c67be16ce65ec6c1c1dc823 # shrinks to filter = "def r: if false then r else . end; [1,2] as $a | [([first($a), 0] as [$a, $b] | ($a, $a))]"
+cc d223a309f91a7686515c0887aef43df81b571262e172340c6c472517e2d0df10 # shrinks to cond = "((. + .) | .)", stage = "((. < .) + {\"a\": 1})"

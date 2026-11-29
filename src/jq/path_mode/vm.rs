@@ -84,8 +84,25 @@ const HEARD: u32 = 1 << 30;
 /// counted although it is not yet a round.
 const COUNTED: i32 = -2;
 
+/// The segments a tail loop may run (#8060): the rounds that cross a stage on their way to the
+/// call ([`compile::Insn::Call`]'s `crossing`). Such a round starts the loop's round count again,
+/// where the shipped tail loop nests and its nested call starts a loop of its own, and is charged
+/// a segment instead.
+///
+/// It is the round cap. The shipped route nests at most [`MAX_EVAL_FRAMES`] (40,000) deep, so any
+/// cap from there up refuses no loop the shipped route answers by nesting. But a crossing is also
+/// counted where the shipped route goes on in the same loop (a stage it settles that the machine
+/// runs as a leaf or a collector, `[. + 1] | .[0] | f`), and there that route refuses only past
+/// `MAX_LOOP_ROUNDS` rounds: a lower cap would refuse such a loop of 100,000 rounds, which it, jq
+/// and the machine before #8060 answer. So a loop that crosses a stage at every round is refused
+/// at the same round as before, and one that crosses less often runs a full count between two
+/// crossings.
+const MAX_LOOP_SEGMENTS: usize = MAX_LOOP_ROUNDS;
+
 // A frame counts its loop's rounds and outputs in `u32`s, below `UNCOUNTED` and `HEARD`.
 const _: () = assert!(MAX_LOOP_ROUNDS < u32::MAX as usize - BOUND_ROUND_WEIGHT);
+const _: () = assert!(MAX_LOOP_SEGMENTS < u32::MAX as usize - BOUND_ROUND_WEIGHT);
+const _: () = assert!(MAX_EVAL_FRAMES as usize <= MAX_LOOP_SEGMENTS);
 const _: () = assert!(MAX_LOOP_OUTPUTS < HEARD as usize);
 const _: () = assert!(MAX_REPEAT_ROUNDS < MAX_LOOP_ROUNDS);
 const _: () = assert!(REPEAT_WIDTH_BUDGET < MAX_LOOP_OUTPUTS);
@@ -97,6 +114,9 @@ struct Limits {
     bytes: usize,
     /// The rounds a tail loop may run: the shipped `MAX_LOOP_ROUNDS` (#5379, #5292).
     rounds: u32,
+    /// The segments a tail loop may run, each of up to `rounds` rounds ([`MAX_LOOP_SEGMENTS`],
+    /// #8060).
+    segments: u32,
     /// The outputs a zero-argument `def`'s tail loop may emit once it has run
     /// `OUTPUT_BUDGET_AFTER_ROUNDS` rounds: the shipped `MAX_LOOP_OUTPUTS` (#5379).
     outputs: u32,
@@ -117,6 +137,7 @@ struct Limits {
 const SHIPPED: Limits = Limits {
     bytes: BUDGET,
     rounds: MAX_LOOP_ROUNDS as u32,
+    segments: MAX_LOOP_SEGMENTS as u32,
     outputs: MAX_LOOP_OUTPUTS as u32,
     range: MAX_RANGE_TOTAL,
     memory: None,
@@ -354,9 +375,10 @@ struct Block<T> {
     next: i32,
 }
 
-// A frame block is as small as step 1's (#7977): 36 bytes of frame and a 4-byte link.
-const _: () = assert!(core::mem::size_of::<FrameRec>() == 36);
-const _: () = assert!(core::mem::size_of::<Block<FrameRec>>() == 40);
+// A frame block is step 1's (#7977), 36 bytes of frame and a 4-byte link, and the loop's segment
+// count (#8060): 40 bytes of frame.
+const _: () = assert!(core::mem::size_of::<FrameRec>() == 40);
+const _: () = assert!(core::mem::size_of::<Block<FrameRec>>() == 44);
 
 /// gojq's `stack` (`stack.go`): a forest of blocks in one `Vec`, with a protection watermark.
 ///
@@ -499,9 +521,12 @@ struct FrameRec {
 #[derive(Clone, Copy)]
 struct Counts {
     /// The rounds of the loop: the tail calls to its definitions since the ordinary call that
-    /// started it, charged against [`Limits::rounds`] ([`UNCOUNTED`] in a `repeat` a consumer
-    /// can stop).
+    /// started it, or since the last one that crossed a stage, charged against
+    /// [`Limits::rounds`] ([`UNCOUNTED`] in a `repeat` a consumer can stop).
     rounds: u32,
+    /// The loop's tail calls that crossed a stage (#8060), each of which started `rounds` again,
+    /// charged against [`Limits::segments`].
+    segments: u32,
     /// The outputs (`RET`s) the loop has made so far, charged against [`Limits::outputs`]
     /// ([`QUIET`] in an uncounted `repeat`).
     emitted: u32,
@@ -531,6 +556,7 @@ impl Counts {
     const fn fresh(func: u32) -> Self {
         Self {
             rounds: 0,
+            segments: 0,
             emitted: 0,
             owner: -1,
             entry: func,
@@ -560,6 +586,17 @@ impl Counts {
             rounds,
             entry: self.entry() | (taken << ENTRY_BITS),
             ..self
+        }
+    }
+
+    /// The counts of the loop's next round when that round crossed a stage (#8060): its segments
+    /// now `segments`, and its round count started again, as the shipped tail loop's nested call
+    /// starts a loop of its own, whose entering call is not one of its rounds.
+    #[inline(always)]
+    fn next_segment(self, segments: u32) -> Self {
+        Self {
+            segments,
+            ..self.next_round(0)
         }
     }
 }
@@ -1962,14 +1999,24 @@ impl<'c, 'e> Vm<'c, 'e> {
                 self.check_built(&written)?;
                 self.push(written)?;
             }
-            Insn::Call { callee, args, tail } => return self.call(pc, *callee, args, *tail),
-            Insn::TailJump { func, level } => return self.tail_jump(pc, *func, *level),
+            Insn::Call {
+                callee,
+                args,
+                tail,
+                crossing,
+            } => return self.call(pc, *callee, args, *tail, *crossing),
+            Insn::TailJump {
+                func,
+                level,
+                crossing,
+            } => return self.tail_jump(pc, *func, *level, *crossing),
             Insn::Ret => {
                 // Outputs are counted in a loop's frames (and charged to an owner's), where a
                 // bound can apply; a frame of an ordinary call that is not yet a loop counts none.
+                // A loop's round count starts again at a segment (#8060), its segments do not.
                 let top = self.frames.index as usize;
                 let counts = self.frames.data[top].value.counts;
-                if counts.rounds != 0 || counts.owner != -1 {
+                if (counts.rounds | counts.segments) != 0 || counts.owner != -1 {
                     self.count_output(top, counts.owner)?;
                 }
                 let fr = self.pop_frame();
@@ -2123,6 +2170,7 @@ impl<'c, 'e> Vm<'c, 'e> {
         callee: Callee,
         args: &[ArgSpec],
         tail: Tail,
+        crossing: bool,
     ) -> Result<Flow, Raise> {
         let code = self.code;
         let input = self.data.pop();
@@ -2152,13 +2200,22 @@ impl<'c, 'e> Vm<'c, 'e> {
             && caller.func == func
             && caller.counts.rounds != UNCOUNTED
             && !f.binds
-            && caller.counts.rounds < self.limits.rounds
+            && if crossing {
+                caller.counts.segments < self.limits.segments
+            } else {
+                caller.counts.rounds < self.limits.rounds
+            }
         {
-            // A self tail call: the next round of the loop, charged one.
-            caller.counts.next_round(caller.counts.rounds + 1)
+            // A self tail call: the next round of the loop, charged one, or, when it crossed a
+            // stage, the next segment (#8060).
+            if crossing {
+                caller.counts.next_segment(caller.counts.segments + 1)
+            } else {
+                caller.counts.next_round(caller.counts.rounds + 1)
+            }
         } else {
             let declared = matches!(callee, Callee::Def { level: 0, .. });
-            match self.loop_counts(func, tail, declared)? {
+            match self.loop_counts(func, tail, declared, crossing)? {
                 Some(counts) => counts,
                 // An uncounted `repeat` past its empty rounds: its stream ends, as on the
                 // shipped routes.
@@ -2236,10 +2293,18 @@ impl<'c, 'e> Vm<'c, 'e> {
     /// its successor in the same place (the same function, static link, return address, `exit`
     /// and slot base, the loop's counts a round on, the slots fresh, the input on top), without
     /// building it. Anything else is `call`'s `Tail::Pop` call, which keeps the frame a fork
-    /// point protects, and counts or refuses a round past the cap.
+    /// point protects, and counts or refuses a round past the cap. A jump that `crossing` a stage
+    /// is a segment of the loop rather than a round, as `call` counts it (#8060).
     #[inline(always)]
-    fn tail_jump(&mut self, pc: usize, func: u32, level: u16) -> Result<Flow, Raise> {
-        let call = |vm: &mut Self| vm.call(pc, Callee::Def { func, level }, &[], Tail::Pop);
+    fn tail_jump(
+        &mut self,
+        pc: usize,
+        func: u32,
+        level: u16,
+        crossing: bool,
+    ) -> Result<Flow, Raise> {
+        let call =
+            |vm: &mut Self| vm.call(pc, Callee::Def { func, level }, &[], Tail::Pop, crossing);
         let code = self.code;
         let f = &code.funcs[func as usize];
         let nslots = f.nslots as usize;
@@ -2254,7 +2319,13 @@ impl<'c, 'e> Vm<'c, 'e> {
             "a tail jump runs in its own function's frame"
         );
         let rounds = fr.counts.rounds;
-        if rounds == UNCOUNTED || rounds >= self.limits.rounds {
+        if rounds == UNCOUNTED
+            || if crossing {
+                fr.counts.segments >= self.limits.segments
+            } else {
+                rounds >= self.limits.rounds
+            }
+        {
             return call(self);
         }
         if !self.frames.top_free() {
@@ -2272,7 +2343,11 @@ impl<'c, 'e> Vm<'c, 'e> {
             return call(self);
         }
         self.frames.data.truncate(top + 1);
-        self.frames.data[top].value.counts = fr.counts.next_round(rounds + 1);
+        self.frames.data[top].value.counts = if crossing {
+            fr.counts.next_segment(fr.counts.segments + 1)
+        } else {
+            fr.counts.next_round(rounds + 1)
+        };
         self.slots.truncate(fr.base as usize);
         for _ in 0..nslots {
             self.slots.push(Slot::Val(OwnedValue::Null));
@@ -2425,7 +2500,18 @@ impl<'c, 'e> Vm<'c, 'e> {
     /// the caller's loop, as the shipped loop counts a helper's outputs in a comma in front of
     /// its call. A loop never runs through a closure (a closure argument makes its call an
     /// ordinary one). An ordinary call starts a loop of its own ([`Vm::loop_start`]).
-    fn loop_counts(&self, func: u32, tail: Tail, declared: bool) -> Result<Option<Counts>, Raise> {
+    ///
+    /// A round whose call is `crossing` a stage (#8060) is charged as a segment instead, against
+    /// `MAX_LOOP_SEGMENTS`, with the same weight and the same refusal, and starts the loop's
+    /// round count again: the shipped tail loop nests at such a stage, and the nested call runs
+    /// a loop with a count of its own.
+    fn loop_counts(
+        &self,
+        func: u32,
+        tail: Tail,
+        declared: bool,
+        crossing: bool,
+    ) -> Result<Option<Counts>, Raise> {
         let funcs = &self.code.funcs;
         let f = &funcs[func as usize];
         if tail == Tail::No || (tail == Tail::Keep && f.loop_name.is_some()) {
@@ -2472,6 +2558,13 @@ impl<'c, 'e> Vm<'c, 'e> {
             } else {
                 1
             };
+            if crossing {
+                let segments = c.segments + weight;
+                if segments > self.limits.segments {
+                    return Err(self.loop_refusal(c.entry()));
+                }
+                return Ok(Some(c.next_segment(segments)));
+            }
             let rounds = c.rounds + weight;
             if rounds > self.limits.rounds {
                 return Err(self.loop_refusal(c.entry()));
