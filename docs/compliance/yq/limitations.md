@@ -4272,6 +4272,17 @@ A collect that reads the position under a head that may be absent keeps its memb
 `map_values(f)` and `with_entries(f)` whose body reads its position only inside an `error` still run at each member's position over owned copies, so a body that answers re-renders the members, as on main (`.m | map_values(. // error(key))` over `m: {a: {p: 1} # c1}` prints `a` as the block mapping `p: 1`, where yq prints `a: {p: 1} # c1`).
 Pinned by `tests/yq_cli/i8080.rs`.
 
+### An `error` message over the stage's whole context (#8097)
+
+yq's `errorOperator` evaluates its message once over every node the stage receives and raises its first answer, so over `a: 1` / `b: 5`, `.. | error(key)` raises `a` and `.[] | error(select(. == 5))` raises `5` in both, where succinctly raised `aborted` at the first node before [#8097](https://github.com/rust-works/succinctly/issues/8097).
+Under `--eval-all` the context is every document (`ea '.[] | error(select(. == 7))'` over `a: 1` / `b: 5` / `---` / `c: 3` / `d: 7` raises `7`); without it each document is its own context and the first raises `aborted`.
+A literal message reads nothing of the list and keeps the per-node route, with the same answer.
+A write's right side keeps the per-node message: `.c = (.[] | error(select(. == 5)))` raises `5` in yq and `aborted` here, because succinctly evaluates right sides per target and where yq never reads them ([#8135](https://github.com/rust-works/succinctly/issues/8135), [#8136](https://github.com/rust-works/succinctly/issues/8136)).
+An update's and `with(..; f)`'s order of targets is unchanged (above, and #8136): `.[] |= error(.)` raises `1` here and `5` in yq.
+A message that reads its position (`key`, `path`, `parent`, a metadata getter) after a stage that builds the nodes it stands on keeps the per-node route, whose positions are the new value's (`[.[]] | .[] | error(key)` is `0` in both): the list's entries would carry the position of the document node each came from.
+A missing key in the message answers `null` here and nothing in yq, which reads the message's nodes without creating any: `error(.a)` over `b: 1` raises `aborted` in yq and `null` here, as on main, and `ea 'error(.a)'` over `b: 1` / `---` / `a: 2` raises `2` in yq and `null` here.
+Pinned by `tests/yq_cli/i8097.rs`.
+
 ### An operand's evaluation context — a context-free stage re-emits against an empty context (#2540, #2588)
 
 A literal or constructor is not really "empty" against a read-only, zero-node context in

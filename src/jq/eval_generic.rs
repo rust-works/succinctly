@@ -24999,6 +24999,41 @@ pub(super) fn yq_stage_built_once(stage: &Expr) -> bool {
         || yq_once_wrapper_body(unwrap_paren(stage)).is_some_and(yq_head_built_once)
 }
 
+/// The one definition of an `error(m)` stage the walk raises over its whole context list (#8097):
+/// yq's `errorOperator` (`operator_error.go`, v4.53.3) evaluates `m` once over every node the stage
+/// receives and raises its first answer, so over `a: 1` / `b: 5`, `.[] | error(select(. == 5))`
+/// raises `5` and `.. | error(key)` raises `a`, where a per-node evaluation raises `aborted` at the
+/// first node. A message that reads nothing of the list ([`assign_rhs_ignores_the_list`]: a literal,
+/// or a mapping of literals) answers the same per node, and keeps the per-node route. In a write's
+/// right side ([`yq_write_rhs`](super::eval::yq_write_rhs)) the stage stays per node, as it was
+/// before #8097: succinctly evaluates right sides per target, and in places yq never reads them
+/// (#8135, #8136).
+///
+/// A message that reads its position is taken only over entries that stand in a document (the walk
+/// declines it otherwise, [`PositionErrorsDeclined`]).
+fn yq_error_reads_the_list(stage: &Expr) -> bool {
+    let Expr::Error(Some(message)) = unwrap_paren(stage) else {
+        return false;
+    };
+    if assign_rhs_ignores_the_list(message) || super::eval::yq_write_rhs::active() {
+        return false;
+    }
+    !error_message_reads_position(message) || !position_errors_declined()
+}
+
+/// Whether an [`yq_error_reads_the_list`] stage's message reads its node's position
+/// ([`error_message_reads_position`], #8080).
+fn yq_error_reads_position(stage: &Expr) -> bool {
+    matches!(unwrap_paren(stage), Expr::Error(Some(message)) if error_message_reads_position(message))
+}
+
+/// Whether the nodes `stage` hands on stand where the walk's entries say they do: navigation
+/// ([`path_context_is_navigational`]) or a `select`, which hands its own node back.
+fn yq_stage_keeps_position(stage: &Expr) -> bool {
+    let stage = unwrap_paren(stage);
+    path_context_is_navigational(stage) || matches!(stage, Expr::Builtin(Builtin::Select(_)))
+}
+
 /// Whether `expr` is a stage [`yq_stage_built_once`] answers, or a parenthesis or pipe whose first
 /// stage is one.
 fn yq_head_built_once(expr: &Expr) -> bool {
@@ -25089,8 +25124,10 @@ pub(super) fn yq_has_flat_built_once_stage(expr: &Expr) -> bool {
     }
 }
 
-/// [`yq_pipe_has_union`] with the second kind of stage the walk owns in any context: a stage yq
-/// builds once however many nodes reach it ([`yq_stage_built_once`]), after another stage.
+/// [`yq_pipe_has_union`] with the other kinds of stage the walk owns in any context, after another
+/// stage: a stage yq builds once however many nodes reach it ([`yq_stage_built_once`]), a
+/// `with_dtf` scope ([`yq_scope_stage`]), and an `error` whose message reads the list
+/// ([`yq_error_reads_the_list`], #8097).
 /// `seen` is whether a stage already stands before `stages`, in the pipe that holds them.
 fn yq_pipe_has_list_stage(stages: &[Expr], seen: bool) -> bool {
     let mut seen = seen;
@@ -25099,6 +25136,7 @@ fn yq_pipe_has_list_stage(stages: &[Expr], seen: bool) -> bool {
             Expr::Comma(_) => return true,
             other if seen && yq_stage_built_once(other) => return true,
             other if seen && yq_scope_stage(other, false).is_some() => return true,
+            other if seen && yq_error_reads_the_list(other) => return true,
             Expr::Pipe(inner) if yq_pipe_has_list_stage(inner, seen) => return true,
             _ => {}
         }
@@ -25312,6 +25350,11 @@ enum YqListStage<'a> {
     /// so `E`'s stages run through the walk as the pipe's own would, with or without
     /// `EvaluateTogether`.
     Scope(&'a Expr, &'a Expr),
+    /// An `error(m)` whose message reads the list ([`yq_error_reads_the_list`], #8097), over a
+    /// list that is not empty, with or without `EvaluateTogether`: real yq's `errorOperator`
+    /// evaluates `m` once over the whole context and raises its first answer, or `aborted` when it
+    /// gives none. Over an empty list the stage is the empty-list rule's (#8096), as before.
+    Error,
 }
 
 /// Whether the walk takes an assignment's right side over the list (#7137): there is a slot to hand
@@ -25368,6 +25411,16 @@ fn assign_rhs_ignores_the_list(value: &Expr) -> bool {
 /// for `.a[]`/`.d[]` (iterating an absent node yields nothing) and for an
 /// empty prefix, which is every multi-element shape the sweep exercises.
 fn yq_list_stage(stages: &[Expr], together: bool) -> Option<(usize, YqListStage<'_>)> {
+    yq_list_stage_over(stages, together, true)
+}
+
+/// [`yq_list_stage`] over a list that may be empty: `errors` is whether the list holds a node, the
+/// one list an [`YqListStage::Error`] is picked over.
+fn yq_list_stage_over(
+    stages: &[Expr],
+    together: bool,
+    errors: bool,
+) -> Option<(usize, YqListStage<'_>)> {
     let mut together = together;
     let mut found: Option<(usize, YqListStage<'_>)> = None;
     for (i, stage) in stages.iter().enumerate() {
@@ -25392,6 +25445,17 @@ fn yq_list_stage(stages: &[Expr], together: bool) -> Option<(usize, YqListStage<
                 found = Some((i, YqListStage::Scope(layout, body)));
                 break;
             }
+        }
+        // An `error` at any index too (#8097), for the same reason as a once-built stage, unless
+        // its message reads where a node stands and a stage before it in this pipe builds the
+        // nodes it stands on: the walk's entries keep the position of the document node they came
+        // from, not one inside the new value (`[.[]] | .[] | error(key)` is `0` in yq).
+        if errors
+            && yq_error_reads_the_list(stage)
+            && (!yq_error_reads_position(stage) || stages[..i].iter().all(yq_stage_keeps_position))
+        {
+            found = Some((i, YqListStage::Error));
+            break;
         }
         if together {
             match stage {
@@ -25497,7 +25561,7 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
     // (`operator_collect.go:33-38`): every node must carry the flag, and an
     // empty context list is not a together context at all.
     let together = !inputs.is_empty() && inputs.iter().all(|item| item.tag.together);
-    let Some((at, kind)) = yq_list_stage(stages, together) else {
+    let Some((at, kind)) = yq_list_stage_over(stages, together, !inputs.is_empty()) else {
         // No stage left for the walk -- or one it declines (see
         // [`yq_list_stage`]) -- so back to the ordinary per-value pipe, which
         // is both lazy and identical to yq for every other operator: they all
@@ -25546,6 +25610,20 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
         }
         return reemit_over_empty_context_list::<S, V>(stages, inputs, optional, cur, sink);
     };
+
+    // #8097: a message that reads its position over entries that are not document nodes (the
+    // members of a collect, `ea '[.a] | .[] | error("k" + key)'` raises `k0`) is answered per node,
+    // where the path-context routes give each member its place in the new value: the walk's entries
+    // would carry none.
+    if matches!(kind, YqListStage::Error)
+        && yq_error_reads_position(&stages[at])
+        && !inputs
+            .iter()
+            .all(|item| matches!(item.node, YqContextNode::Cursor(_)))
+    {
+        let _declined = PositionErrorsDeclined::raise();
+        return eval_yq_context_pipe::<S, V>(stages, inputs, optional, cur, sink);
+    }
 
     let rest = &stages[at + 1..];
     // #8076: a stage after this one that reads where a node stands declines every scope the
@@ -25639,10 +25717,44 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                 Err(flow) => return flow,
             }
         }
+        YqListStage::Error => {
+            return error_over_list::<S, V>(&stages[at], &context, optional, cur, sink);
+        }
     };
     drop(declined);
 
     eval_yq_context_pipe::<S, V>(rest, &produced, optional, cur, sink)
+}
+
+/// A [`YqListStage::Error`] stage over its context list (#8097), which is not empty: the message is
+/// evaluated once over the whole list, in full as yq does (an error in it raises, even after an
+/// answer: `.[] | error(select(. == 1), (select(. == 5) | error("late")))` raises `late`), and
+/// `error(.)` raises its first answer, or `error(empty)` (yq mode's `aborted`) the first node when it
+/// gives none. Both run through the per-value pipe over one entry, which keeps every other rule of
+/// `error` (the message's conversion, an ambient `?`) where it is.
+fn error_over_list<S: EvalSemantics, V: DocumentValue>(
+    stage: &Expr,
+    context: &[YqContextItem<V>],
+    optional: bool,
+    cur: &core::cell::Cell<YqContextTag>,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    let Expr::Error(Some(message)) = unwrap_paren(stage) else {
+        unreachable!("yq_list_stage selects only an Expr::Error with a message as an error stage")
+    };
+    let mut flat: Vec<Expr> = Vec::new();
+    yq_flatten_pipe_stages(core::slice::from_ref(&**message), &mut flat);
+    let answers = match collect_yq_context::<S, V>(&flat, context, optional, cur) {
+        Ok(answers) => answers,
+        Err(control) => return Flow::Escaped(control),
+    };
+    let (raise, over) = match answers.first() {
+        Some(answer) => (Expr::Identity, answer),
+        None => (Expr::Builtin(Builtin::Empty), &context[0]),
+    };
+    let raise = Expr::Error(Some(Box::new(raise)));
+    let mut rest = RestPipe::of_tail(RestTail::unowned(core::slice::from_ref(&raise)));
+    run_yq_stages_over_item::<S, V>(&mut rest, over, optional, sink)
 }
 
 /// The node a [`YqListStage::BuiltOnce`] stage builds, once for the whole context list: a node real
@@ -25748,6 +25860,53 @@ impl Drop for ScopesDeclined {
     fn drop(&mut self) {
         #[cfg(feature = "std")]
         SCOPES_DECLINED.with(|flag| flag.set(self.previous));
+    }
+}
+
+#[cfg(feature = "std")]
+thread_local! {
+    /// Set while the walk runs a pipe whose `error` message reads its position over entries that
+    /// are not document nodes (#8097, [`PositionErrorsDeclined`]).
+    static POSITION_ERRORS_DECLINED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Whether [`yq_error_reads_the_list`] declines a message that reads its position. Always `true`
+/// without `std`, where there is no flag to hand the decline to the per-value route the walk falls
+/// back to, so such a message is never the walk's there.
+fn position_errors_declined() -> bool {
+    #[cfg(feature = "std")]
+    {
+        POSITION_ERRORS_DECLINED.with(core::cell::Cell::get)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        true
+    }
+}
+
+/// Declines every `error` whose message reads its position ([`yq_error_reads_the_list`]) for the
+/// run it lives across, and puts the previous answer back however that run ends (#8097). Raised
+/// when the walk picks such a stage over entries that are not document nodes: the walk runs the
+/// pipe again without it, and the per-value route it falls back to (whose entry gate asks the same
+/// predicate) answers the position, as it did before #8097.
+struct PositionErrorsDeclined {
+    #[cfg(feature = "std")]
+    previous: bool,
+}
+
+impl PositionErrorsDeclined {
+    fn raise() -> Self {
+        Self {
+            #[cfg(feature = "std")]
+            previous: POSITION_ERRORS_DECLINED.with(|flag| flag.replace(true)),
+        }
+    }
+}
+
+impl Drop for PositionErrorsDeclined {
+    fn drop(&mut self) {
+        #[cfg(feature = "std")]
+        POSITION_ERRORS_DECLINED.with(|flag| flag.set(self.previous));
     }
 }
 
