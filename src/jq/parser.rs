@@ -2538,6 +2538,9 @@ struct Parser<'a> {
     /// so `{a: -1 * 2}` is a syntax error in jq (#3397). Cleared inside every
     /// nested [`Parser::parse_expr`], where `-1 * 2` is `-(1 * 2)` as usual.
     expd_operand: bool,
+    /// How many yq `~` tokens the primary parser has taken (#8107): a bracket key that is the null
+    /// literal and took any is spelled `~`, not `null`.
+    tilde_tokens: usize,
     /// How many `path(f)` arguments enclose the position being parsed. A `$name` stage there is
     /// resolved as a path, where #6821's once-over-the-list rewrite has no oracle (yq's `path` is
     /// nullary), so it is left as it was written.
@@ -4022,6 +4025,7 @@ impl<'a> Parser<'a> {
             wrong_arity_call: None,
             last_primary_is_term: true,
             expd_operand: false,
+            tilde_tokens: 0,
             in_path_arg: 0,
             last_primary_ended_generic_optional: false,
             yq_minus_owner: None,
@@ -5259,11 +5263,21 @@ impl<'a> Parser<'a> {
         // Parse the bracket contents as a full expression. `:` can never be
         // consumed by an expression here — object construction needs `{`, and a
         // namespaced call needs `::` — so it reliably marks a slice.
+        let tildes_before = self.tilde_tokens;
         let key = self.parse_expr()?;
         self.skip_ws();
 
         match self.peek() {
             Some(']') => {
+                // #8107: yq names a mapping's member by the key's text, and `~` spells the key `~`,
+                // not the `null` the literal resolves to, so `.m[~]` is the bracket `.m["~"]`.
+                let key = if self.mode == ParserMode::Yq
+                    && Self::is_tilde_key(&key, self.tilde_tokens - tildes_before)
+                {
+                    Expr::Literal(Literal::String("~".into()))
+                } else {
+                    key
+                };
                 self.next();
                 // #7999: yq indexes a mapping by a number key's text, so `.m[0x1]` and `.m[01]`
                 // name the keys `0x1` and `01`. Folded to `Expr::Index`, the key would be `1`;
@@ -5716,6 +5730,17 @@ impl<'a> Parser<'a> {
     /// and the value name the same key. Only the yq parser keeps such a spelling.
     fn is_spelled_int_key(key: &Expr) -> bool {
         Expr::spelled_int_key(key).is_some()
+    }
+
+    /// Whether a bracket key is yq's null literal written `~` (#8107), seen through parens:
+    /// `tildes` is how many `~` tokens the key took, which tells `~` from `null` once both parse
+    /// to [`Literal::Null`]: a key that is that lone literal took a `~` only if it is spelled so.
+    fn is_tilde_key(key: &Expr, tildes: usize) -> bool {
+        let mut key = key;
+        while let Expr::Paren(inner) = key {
+            key = inner;
+        }
+        tildes > 0 && matches!(key, Expr::Literal(Literal::Null))
     }
 
     /// Fold a slice bound to the `i64` every navigation step uses, seeing
@@ -7305,6 +7330,7 @@ impl<'a> Parser<'a> {
             // It takes no postfix: yq answers `bad expression` for `~[0]` and `~.a`.
             Some('~') if self.mode == ParserMode::Yq => {
                 self.next();
+                self.tilde_tokens += 1;
                 self.last_primary_is_term = true; // #3038: leaf Term
                 Ok(Expr::Literal(Literal::Null))
             }
