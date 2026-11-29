@@ -688,6 +688,41 @@ const UNCHANGED_ROWS: &[(&[&str], &str, &str, &str)] = &[
         "m: {a: 1}\ne: {}\ns: [1, 2]\n",
         "{\"null\":1}\n",
     ),
+    // yq: "{\"~\":2}\n{\"null\":1,\"~\":2}\n"
+    (
+        &["-o=json", "-I0"],
+        "{(~, null): .a, ~: .b}",
+        "a: 1\nb: 2\n",
+        "{\"null\":2}\n{\"null\":2}\n",
+    ),
+    // yq: "{\"~\":2}\n{\"null\":1,\"~\":2}\n"
+    (
+        &["-o=json", "-I0"],
+        "{((~, null)): 1, ~: 2}",
+        "a: 1\nb: 2\n",
+        "{\"null\":2}\n{\"null\":2}\n",
+    ),
+    // yq: "{\"~\":1,\"null\":2}\n{\"~\":2}\n"
+    (
+        &["-o=json", "-I0"],
+        "{~: 1, (null, ~): 2}",
+        "a: 1\nb: 2\n",
+        "{\"null\":2}\n{\"null\":2}\n",
+    ),
+    // yq: "{\"~\":2}\n{\"null\":1,\"~\":2}\n"
+    (
+        &["-o=json", "-I0"],
+        "{(~, null): 1, (~): 2}",
+        "a: 1\nb: 2\n",
+        "{\"null\":2}\n{\"null\":2}\n",
+    ),
+    // yq: "~: 2\nnull: 1\n~: 2\n"
+    (
+        &[],
+        "{(~, null): .a, ~: .b}",
+        "a: 1\nb: 2\n",
+        "null: 2\nnull: 2\n",
+    ),
     // yq: "{\"~\":2}\n"
     (
         &["-o=json", "-I0"],
@@ -782,7 +817,12 @@ fn recorded_differences_8125() -> Result<()> {
 /// as on main.
 #[test]
 fn an_in_place_run_spells_the_tilde_key_8125() -> Result<()> {
-    for (filter, expected) in [("{~: 1}", "~: 1\n"), (".m = {~: 1}", "m: {null: 1}\n")] {
+    for (filter, expected) in [
+        ("{~: 1}", "~: 1\n"),
+        (".m = {~: 1}", "m: {null: 1}\n"),
+        // yq answers `~: 2`, then `null: 1` and `~: 2`: a `null` beside a `~` keeps them all `null`.
+        ("{(~, null): 1, ~: 2}", "null: 2\nnull: 2\n"),
+    ] {
         let file = NamedTempFile::new()?;
         std::fs::write(file.path(), "m: {a: 1}\n")?;
         let path = file.path().to_str().expect("a UTF-8 temporary path");
