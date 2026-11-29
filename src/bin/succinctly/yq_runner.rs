@@ -4024,6 +4024,24 @@ impl WriteTarget {
     }
 }
 
+/// Whether `expr` is a single write and nothing else (#8137): one `=`, `|=`, compound assignment,
+/// `//=` or `setpath`, with no stage before or after it. Only then is a key absent from the document
+/// one the write itself created, and the key the result holds the one the write left: an earlier
+/// stage can reorder a sequence the pristine document is matched against by position, rename or
+/// fill a node, and a later one can replace the node or write the key again as an integer
+/// (`.m["1"] = 5 | .m = {1: 6}`), so [`mark_string_keys`] marks nothing for any other filter,
+/// leaving the key bare as before.
+fn is_lone_write(expr: &Expr) -> bool {
+    matches!(
+        strip_parens(expr),
+        Expr::Assign { .. }
+            | Expr::Update { .. }
+            | Expr::CompoundAssign { .. }
+            | Expr::AlternativeAssign { .. }
+            | Expr::Builtin(Builtin::SetPath(..))
+    )
+}
+
 /// #8137: mark in `tree` each key the write created from a string the filter spells: a key its
 /// path names (`.m["1"] = 5`, `.m."1" |= 5`, `setpath(["m", "1"]; 5)`, and every key a path
 /// creates on its way down), and one a construction it writes spells (`.n = {"1": 5}`,
@@ -10918,6 +10936,9 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         .is_none()
         .then(|| KeyShape::of(expr))
         .filter(KeyShape::needs_marks);
+    // #8137: only a filter that is one write and nothing else, so that the pristine node a key is
+    // checked against is the node the write saw and nothing after it replaces or re-creates the key.
+    let lone_write = is_lone_write(expr);
     let no_comments = |v: OwnedValue| {
         let mut comments =
             presentation_sync_ctx
@@ -10931,7 +10952,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                         reconcile_presentation(pristine, tree, &v, &write_targets)
                     })
                 });
-        if let Some((pristine, _)) = &presentation_sync_ctx {
+        if let Some((pristine, _)) = presentation_sync_ctx.as_ref().filter(|_| lone_write) {
             mark_string_keys(pristine, &v, &mut comments, &write_targets);
         }
         let comments = if presentation_sync_ctx.is_some() {
