@@ -129,7 +129,7 @@ use super::value::{
     jq_literal_int_to_f64, owned_value_eq, subarray_indices, NumberRepr, ObjectMapOf, OwnedValue,
     SharableString, Teardown,
 };
-use super::walk::{any_subexpr, search_subexpr, Visit};
+use super::walk::any_subexpr;
 
 /// Recursion-depth ceiling for [`to_owned`]/[`to_owned_cursor`]/
 /// [`to_owned_with_comments`] (#998).
@@ -11947,60 +11947,73 @@ pub(crate) type AliasRefusalGuard = alias_refusal::Guard;
 /// Whether an alias node this evaluator reads from the document is still an alias node to yq,
 /// wherever `program` reads it (#8174). Raising is only safe then, so anything in doubt is `false`.
 ///
-/// yq changes nodes in place, so `explode(.) as $x | .y` and `(.y = {}) as $x | .y` read a node
-/// that is no longer an alias, where the cursor here still reads the input: any write (`explode` is
-/// one) is `false`. So is `parent`, which names the anchor's node after a step through an alias,
-/// where a variable bound to it resolves to the alias here, and `eval`, whose program is not seen.
+/// Only a program made of navigation and pass-through stages qualifies: `.`, a field, an index,
+/// `.[]` (with or without `?`), a pipe, a comma, parentheses, a literal, a variable and an `as`
+/// binding of such, an array collected from such, and `with_entries` itself. Anything else can
+/// change what yq reads: yq writes in place (`explode`, an assignment), its encoders (`tojson`,
+/// `@csv`, ...) explode the alias they encode, `parent` names the anchor's node, a predicate or
+/// comparison reads the alias node's own empty content where the cursor here reads the anchor's
+/// (`select(has("p"))`, a `null` alias that is truthy to yq), and `eval` runs a program this does
+/// not see.
 ///
-/// A write inside a `with_entries` body (`.y | with_entries(.value = 2)`) changes the entries it
-/// builds, and in yq the nodes they hold, so it counts only where something can read such a node
-/// afterwards: a second `with_entries`, a comma or a `..`.
+/// A `with_entries` body may hold anything but a metadata write, `parent` or `eval`. One that
+/// writes changes the entries, which yq's nodes hold, so it counts only where nothing can read a
+/// node after it: a second `with_entries` or a comma turns it off.
 fn alias_nodes_stay_as_read(program: &Expr) -> bool {
-    let writes = |e: &Expr| {
-        is_assignment_expr(e)
-            || matches!(
-                e,
-                Expr::Builtin(
-                    Builtin::Del(_)
-                        | Builtin::SetPath(..)
-                        | Builtin::DelPaths(_)
-                        | Builtin::SortKeys(_)
-                        | Builtin::SortKeysOneLevel
-                )
-            )
-    };
-    let unseen = |e: &Expr| {
-        matches!(
-            e,
-            Expr::Builtin(Builtin::Parent | Builtin::ParentN(_) | Builtin::EvalExpr(..))
-        )
-    };
-    let (mut calls, mut body_writes, mut rereads) = (0usize, false, false);
-    let in_doubt = search_subexpr(program, &mut |e| {
-        if writes(e) || unseen(e) {
-            return Visit::Found;
-        }
+    fn navigation(e: &Expr, calls: &mut usize, body_writes: &mut bool, commas: &mut bool) -> bool {
         match e {
+            Expr::Identity
+            | Expr::Field(_)
+            | Expr::Index { .. }
+            | Expr::Iterate
+            | Expr::Literal(_)
+            | Expr::Var(_) => true,
+            Expr::Paren(inner) | Expr::Optional(inner) | Expr::Array(inner) => {
+                navigation(inner, calls, body_writes, commas)
+            }
+            Expr::Pipe(stages) => stages
+                .iter()
+                .all(|stage| navigation(stage, calls, body_writes, commas)),
+            Expr::Comma(items) => {
+                *commas = true;
+                items
+                    .iter()
+                    .all(|item| navigation(item, calls, body_writes, commas))
+            }
+            Expr::As { expr, body, .. } => {
+                navigation(expr, calls, body_writes, commas)
+                    && navigation(body, calls, body_writes, commas)
+            }
             Expr::Builtin(Builtin::WithEntries(body)) => {
-                calls += 1;
-                if any_subexpr(body, &mut |e| {
-                    unseen(e) || matches!(e, Expr::MetaAssign { .. })
-                }) {
-                    return Visit::Found;
-                }
-                body_writes |= any_subexpr(body, &mut |e| writes(e));
-                // A `with_entries` inside the body reads the entries, which are not alias nodes
-                // here.
-                Visit::Skip
+                *calls += 1;
+                *body_writes |= any_subexpr(body, &mut |e| {
+                    is_assignment_expr(e)
+                        || matches!(
+                            e,
+                            Expr::Builtin(
+                                Builtin::Del(_)
+                                    | Builtin::SetPath(..)
+                                    | Builtin::DelPaths(_)
+                                    | Builtin::SortKeys(_)
+                            )
+                        )
+                });
+                !any_subexpr(body, &mut |e| {
+                    matches!(
+                        e,
+                        Expr::MetaAssign { .. }
+                            | Expr::Builtin(
+                                Builtin::Parent | Builtin::ParentN(_) | Builtin::EvalExpr(..)
+                            )
+                    )
+                })
             }
-            Expr::Comma(_) | Expr::RecursiveDescent | Expr::RecursiveDescentWithKeys => {
-                rereads = true;
-                Visit::Descend
-            }
-            _ => Visit::Descend,
+            _ => false,
         }
-    });
-    !in_doubt && !(body_writes && (calls > 1 || rereads))
+    }
+    let (mut calls, mut body_writes, mut commas) = (0usize, false, false);
+    navigation(program, &mut calls, &mut body_writes, &mut commas)
+        && !(body_writes && (calls > 1 || commas))
 }
 
 /// yq's `--security-disable-env-ops` and `--security-disable-file-ops` (#7025): the run's refusal

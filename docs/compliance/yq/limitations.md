@@ -8057,20 +8057,21 @@ These still read the anchored value here, where yq reads the alias node:
 - every other operator that reads the alias node's own content, which yq refuses or answers from the anchor's name: `first`, `sort`, `reverse`, `unique`, `flatten`, `to_entries`, `any`, `all`, `join`, `contains`, `pick` and `has` on an alias to a collection, and on an alias to a scalar `upcase`, `downcase`, `trim`, `test`, `split` and `sub` (`.t | upcase` is `"Z"` in yq when `t: *z` and `z: &z hello`: the anchor's name, not its value).
 `with_entries` is refused since #8174, within the limits of the next section.
 
-## `with_entries` of an alias is refused where the alias is read from the document ([#8174](https://github.com/rust-works/succinctly/issues/8174))
+## `with_entries` of an alias is refused in a program of navigation ([#8174](https://github.com/rust-works/succinctly/issues/8174))
 
 yq's `with_entries` takes an alias node as it is, and an alias has no keys: `.y | with_entries(.value = 2)` over `a: &x {p: 1}` / `y: *x` fails with `has no keys` whatever the anchor holds, and `-i` leaves the file alone.
-`succinctly yq` raises the same error where the alias is still read from the document: through a path, a pipe stage, `.[]`, a comma, a variable, an array built from it that is read back, `select` and `map`.
+`succinctly yq` raises the same error when every stage of the program is navigation or passes its input on: `.`, a field, an index, `.[]` (with or without `?`), a pipe, a comma, parentheses, a literal, a variable and an `as` binding of such, an array collected from such, and `with_entries` itself.
 It used to print the anchored value's entries, so `-i` wrote them over the file.
-`tests/yq_cli/i8174.rs` pins the refusals, the file `-i` leaves, and the rows below.
-These still answer here, where yq raises:
-- a copy of the alias that the filter makes (`{"k": .y} | .k | with_entries(.)`, `.y | map_values(.) | with_entries(.)`, `(.y + {}) | with_entries(.)`, `to_entries | .[] | .value | with_entries(.)`, `.y | key as $k | with_entries(.)`);
-- `--eval-all` / `ea` and `--slurp`, which evaluate on owned values;
-- any program that writes outside a `with_entries` body, `explode` included, wherever the write stands (`.y |= with_entries(.)`, `.z = (.y | with_entries(.))`, `with(.y; with_entries(.))`, `.a.p = 9 | .y | with_entries(.)`): yq changes nodes in place, so `explode(.) as $e | .y | with_entries(.)` and `(.y = {}) as $e | .y | with_entries(.)` answer in yq, and the alias read here is still the input's;
-- any program that reads `parent` or calls `eval`: `(.y.p | parent) | with_entries(.)` names the anchor's node in yq, which answers, where the parent resolves to the alias here;
-- a `with_entries` body that writes, in a program with a second `with_entries`, a comma or a `..` (`(.a, .y) | with_entries(.value = 2)`), since the nodes the entries hold are the document's in yq; and a body with a metadata write, `parent` or `eval`;
-- a library caller that does not open `jq::enter_alias_refusal_scope`, which the CLI does;
-- `to_entries`, which yq refuses with the same words (`.y | to_entries` still lists the anchored mapping).
+`tests/yq_cli/i8174.rs` pins the refusals, the file `-i` leaves, the rows where yq answers, and the rows below.
+Any other stage anywhere in the program keeps the old answer, because so many of them can leave yq a node that is no alias, or read the alias node's own empty content, while the cursor here reads the anchor's:
+- yq writes in place, so `explode(.) as $e | .y | with_entries(.)` and `(.y = {}) as $e | .y | with_entries(.)` answer in yq;
+- yq's encoders explode the alias they encode, so `(.y | tojson) as $j | .y | with_entries(.)` answers `p: 1` in yq (`@json`, `to_props`, `to_xml`, `@csv` and the other encoders too);
+- `parent` names the anchor's node in yq, so `(.y.p | parent) | with_entries(.)` answers;
+- a predicate reads the alias node's own content: `.y | select(has("p")) | with_entries(.)` and `.y | select(length > 0) | with_entries(.)` select nothing in yq, and a `null` alias is truthy and not `null` there (`.m | select(not)` and `select(. == null)` over `n: &n` / `m: *n` select nothing);
+- `eval` runs a program the check does not see.
+That leaves these answering here where yq raises: `select`, `//`, `map`, `..`, an object built around the alias, a write anywhere (`.y |= with_entries(.)`, `with(.y; with_entries(.))`), a copy the filter makes (`.y | map_values(.) | with_entries(.)`), `--eval-all` / `ea` and `--slurp` (owned values), and a library caller that does not open `jq::enter_alias_refusal_scope`.
+A `with_entries` body may hold any stage but a metadata write, `parent` or `eval`; one that writes the entries turns the refusal off where a second `with_entries` or a comma could read a node after it.
+`to_entries` is refused with the same words in yq and still lists the anchored mapping here, since `array_to_map` and `...` read through it where yq answers.
 
 ## `@yaml` of a container the filter builds, a multi-line string, or a root computed float ([#1183](https://github.com/rust-works/succinctly/issues/1183))
 

@@ -2,10 +2,12 @@
 //! `has no keys` whatever the anchor holds, and `-i` leaves the file alone. `succinctly yq` read
 //! the anchored value, so it printed the entries and `-i` wrote them over the file.
 //!
-//! It raises where the alias is still read from the document and yq's node is still an alias.
-//! A program that writes (`explode` is a write), reads `parent` or calls `eval` can leave yq a
-//! node that is no alias while the cursor here still reads one, so it keeps the old answer, as do
-//! the routes that copy the node first (`limitations.md`).
+//! It raises only in a program of navigation and pass-through stages (paths, `.[]`, pipes, commas,
+//! parentheses, literals, variables, arrays) around `with_entries`. Anything else can leave yq a
+//! node that is no alias, or read the alias node's own empty content, while the cursor here reads
+//! the anchor's: a write (`explode` is one), an encoder (`tojson` explodes what it encodes),
+//! `parent`, a predicate or comparison (`select(has("p"))`, a `null` alias that yq takes for
+//! truthy), `eval`. Such a program keeps the old answer, as `limitations.md` records.
 //!
 //! Every refused row was captured from yq v4.53.3, which writes `Error:  has no keys` (two
 //! spaces: the tag it names is empty) and exits 1.
@@ -26,6 +28,7 @@ const NESTED: &str = "b: &w {p: &x {p: 1}, z: *x}\ny: *w\n";
 const MERGE: &str = "a: &x {p: 1}\ny: {<<: *x, r: 3}\nl: [{<<: *x}, *x]\n";
 const KEY: &str = "k: &x a\ny: {*x : 1}\n";
 const ROOTSEQ: &str = "- &x {p: 1}\n- *x\n";
+const ALIAS_OF_EMPTY: &str = "n: &n\nm: *n\n";
 
 /// `(document, filter)`: refused by yq and here.
 const REFUSED: &[(&str, &str)] = &[
@@ -46,27 +49,17 @@ const REFUSED: &[(&str, &str)] = &[
     (MAP, ".y | . | with_entries(.)"),
     (MAP, ".l[0] | with_entries(.)"),
     (MAP, ".l[] | with_entries(.)"),
-    (MAP, ".l | map(with_entries(.))"),
     (MAP, "(.a, .y) | with_entries(.)"),
     (MAP, "(.y, .a) | with_entries(.)"),
     (MAP, ".a, (.y | with_entries(.))"),
     (MAP, ".y as $v | $v | with_entries(.)"),
     (MAP, ". as $r | $r.y | with_entries(.)"),
     (MAP, "[.y] | .[0] | with_entries(.)"),
-    (MAP, "[.y] | map(with_entries(.))"),
     (MAP, "[.y | with_entries(.)]"),
-    (MAP, "{\"o\": (.y | with_entries(.))}"),
-    (MAP, ".y | select(true) | with_entries(.)"),
-    (MAP, ".[] | select(key == \"y\") | with_entries(.)"),
-    (MAP, "select(.y | with_entries(.))"),
-    (MAP, ".y // \"d\" | with_entries(.)"),
-    (MAP, ".y | with_entries(.) // \"d\""),
-    (MAP, "(.zz // .y) | with_entries(.)"),
     (MAP, ".y | with_entries(.) | .p"),
     (MAP, ".y | with_entries(.) | with_entries(.)"),
-    (MAP, ".y | split_doc | with_entries(.)"),
-    (MAP, ".. | select(kind == \"alias\") | with_entries(.)"),
-    (MAP, "length as $n | .y | with_entries(.)"),
+    (MAP, "[.y][] | with_entries(.)"),
+    (MAP, "(.y, 1) | with_entries(.)"),
     // The body is never run: it neither answers nor raises.
     (MAP, ".y | with_entries(select(false))"),
     (MAP, ".y | with_entries(error(\"boom\"))"),
@@ -177,25 +170,37 @@ fn a_node_that_is_no_alias_keeps_its_entries_8174() -> Result<()> {
 }
 
 /// yq answers each of these: it has changed the node, or named the anchor's, by the time
-/// `with_entries` reads it. Raising would be new here, so each keeps an answer. The output is not
-/// pinned: where a write sits in a binding it still reads the input, as before.
-const YQ_ANSWERS: &[&str] = &[
-    "explode(.) as $e | .y | with_entries(.)",
-    ".y | explode(.) as $e | with_entries(.)",
-    "(explode(.) | .a), (.y | with_entries(.))",
-    "(.y = {\"n\": 1}) as $x | .y | with_entries(.)",
-    "(.y = .a.q) as $x | .y | with_entries(.)",
-    "eval(\"explode(.)\") as $e | .y | with_entries(.)",
-    "(.y.p | parent) | with_entries(.)",
-    "(.y.p | parent) as $m | $m | with_entries(.)",
-    ".y.p | parent | with_entries(.)",
-    ".y.q.r | parent(2) as $m | $m | with_entries(.)",
+/// `with_entries` reads it, or a predicate before it selected nothing. Raising would be new here, so
+/// each keeps an answer, as on main. The output is not pinned: where a write sits in a binding it
+/// still reads the input, as before.
+const YQ_ANSWERS: &[(&str, &str)] = &[
+    (MAP, "explode(.) as $e | .y | with_entries(.)"),
+    (MAP, ".y | explode(.) as $e | with_entries(.)"),
+    (MAP, "(explode(.) | .a), (.y | with_entries(.))"),
+    (MAP, "(.y = {\"n\": 1}) as $x | .y | with_entries(.)"),
+    (MAP, "(.y = .a.q) as $x | .y | with_entries(.)"),
+    (MAP, "eval(\"explode(.)\") as $e | .y | with_entries(.)"),
+    (MAP, "(.y.p | parent) | with_entries(.)"),
+    (MAP, "(.y.p | parent) as $m | $m | with_entries(.)"),
+    (MAP, ".y.p | parent | with_entries(.)"),
+    (MAP, ".y.q.r | parent(2) as $m | $m | with_entries(.)"),
+    // An encoder explodes the alias it encodes, in place.
+    (MAP, "(.y | tojson) as $j | .y | with_entries(.)"),
+    (MAP, "(.y | @json) as $j | .y | with_entries(.)"),
+    (MAP, "(. | to_props) as $j | .y | with_entries(.)"),
+    (MAP, ".y | select(tojson != \"\") | with_entries(.)"),
+    // A `null` alias is truthy and not `null` to yq, so these select nothing.
+    (ALIAS_OF_EMPTY, ".m | select(not) | with_entries(.)"),
+    (ALIAS_OF_EMPTY, ".m | select(. == null) | with_entries(.)"),
+    // A predicate reads the alias node's own empty content.
+    (MAP, ".y | select(has(\"p\")) | with_entries(.value = 2)"),
+    (MAP, ".y | select(length > 0) | with_entries(.)"),
 ];
 
 #[test]
 fn where_yq_answers_nothing_new_is_raised_8174() -> Result<()> {
-    for filter in YQ_ANSWERS {
-        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, MAP, &[])?;
+    for &(doc, filter) in YQ_ANSWERS {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
         assert_eq!((stderr.as_str(), code), ("", 0), "{filter}: {stdout}");
     }
     Ok(())
@@ -219,6 +224,13 @@ const LEFT: &[&str] = &[
     ".y | with_entries(.value = parent)",
     ".y | with_entries(.value = eval(\"1\"))",
     ".y | with_entries(.value style=\"flow\")",
+    // Any stage other than navigation, even where yq reads the alias as it is.
+    ".y | select(true) | with_entries(.)",
+    ".y // \"d\" | with_entries(.)",
+    ".l | map(with_entries(.))",
+    "{\"o\": (.y | with_entries(.))}",
+    ".. | select(kind == \"alias\") | with_entries(.)",
+    "length as $n | .y | with_entries(.)",
     // The node is copied before `with_entries` reads it.
     ".y | map_values(.) | with_entries(.)",
     "(.y + {}) | with_entries(.)",
