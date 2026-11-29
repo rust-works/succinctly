@@ -13,13 +13,12 @@
 //! detached node (`(.d, .d.b.x) += {"c": 1}` raises for the integer `x`), but nothing it writes
 //! reaches the result.
 //!
-//! An earlier write detaches what is under it only when it changed the value: yq's `UpdateFrom`
-//! returns at once when the new value is the node itself (`(.a, .a.b) |= .`), and a value equal
-//! to the old one keeps the write below it landing as it did before. Only the nestings
-//! [`nests_safely`] accepts take this route (one level, plain fields and non-negative indexes the
-//! input resolves, the outer path present in the input); the callers add the conditions on the
-//! path expression and the update body (`yq_detach_safe`). Every other set of paths keeps the
-//! write loop as it was.
+//! Here an earlier write detaches what is under it only when it changed the value: a write that
+//! leaves the value as it was keeps the write below it landing as it did before. Only the `=` and
+//! `op=` write loops take this route, and only for the nestings [`nests_safely`] accepts (one
+//! level, plain fields and non-negative indexes the input resolves, the outer path present in the
+//! input); the caller adds the conditions on the path expression (`yq_detach_safe`). Every other
+//! set of paths, and every `|=`, keeps the write loop as it was.
 
 use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
@@ -231,15 +230,15 @@ fn nests_safely(spelled: &[Spelled<'_>], doc: &OwnedValue) -> bool {
 }
 
 impl<'p> DetachedTargets<'p> {
-    /// The plan for writing `paths` over `doc` (the input, before any target was created), in
-    /// order or (`backwards`) last to first, or `None` when no path stands under another or the
-    /// nesting is not one [`nests_safely`] accepts, which leaves the loop as it was.
-    pub(super) fn new(paths: &'p [Expr], doc: &OwnedValue, backwards: bool) -> Option<Self> {
+    /// The plan for writing `paths` in order over `doc` (the input, before any target was
+    /// created), or `None` when no path stands under another or the nesting is not one
+    /// [`nests_safely`] accepts, which leaves the loop as it was.
+    pub(super) fn new(paths: &'p [Expr], doc: &OwnedValue) -> Option<Self> {
         let spelled = spell_all(paths, doc)?;
         if !nests_safely(&spelled, doc) {
             return None;
         }
-        let (key, under) = relation(&spelled, backwards);
+        let (key, under) = relation(&spelled, false);
         let mut over = vec![false; paths.len()];
         for over_me in &under {
             for &j in over_me {

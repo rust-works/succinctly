@@ -537,8 +537,8 @@ use super::value::{
 // #7483: a call, a pipe a call leads and an `if` over an owned value, run on the tree.
 mod owned_call;
 
-// #8142: yq's assignment targets are nodes resolved before any write; a write under a node an
-// earlier write replaced lands in the detached copy.
+// #8142: the targets of a yq `=` or `op=` are nodes resolved before any write; a write under a node
+// an earlier write replaced lands in the detached copy.
 mod detached_targets;
 
 /// Which binary operator an operand that produced *zero outputs* is being
@@ -1330,52 +1330,6 @@ pub(crate) mod yq_write_rhs {
 ///
 /// `std` only, as [`yq_read_only_context`]: without a thread-local the walk installs nothing and
 /// the right side is evaluated per document, as before.
-/// Whether an `--eval-all` run is evaluating its documents together, for the current thread
-/// (#8142): yq's `|=` over such a run updates a nested target once per document, which no write
-/// loop here reproduces, so the detached-target route ([`yq_detach_safe`]) stays off there.
-#[cfg(feature = "std")]
-pub(crate) mod yq_eval_all {
-    use std::cell::Cell;
-
-    thread_local! {
-        static DEPTH: Cell<usize> = const { Cell::new(0) };
-    }
-
-    /// Leaves the run when dropped.
-    #[must_use]
-    pub(crate) struct Guard;
-
-    /// Mark the caller's scope as an `--eval-all` run.
-    pub(crate) fn enter() -> Guard {
-        DEPTH.with(|d| d.set(d.get() + 1));
-        Guard
-    }
-
-    /// Whether an `--eval-all` run is in progress.
-    pub(crate) fn active() -> bool {
-        DEPTH.with(|d| d.get() > 0)
-    }
-
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            DEPTH.with(|d| d.set(d.get() - 1));
-        }
-    }
-}
-
-#[cfg(not(feature = "std"))]
-pub(crate) mod yq_eval_all {
-    pub(crate) struct Guard;
-
-    pub(crate) fn enter() -> Guard {
-        Guard
-    }
-
-    pub(crate) fn active() -> bool {
-        false
-    }
-}
-
 #[cfg(feature = "std")]
 pub(crate) mod yq_together_rhs {
     use super::{Control, OwnedValue};
@@ -42216,10 +42170,7 @@ pub fn eval_documents_together<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         })
         .collect();
 
-    let result = {
-        let _all = yq_eval_all::enter();
-        super::eval_generic::eval_yq_documents_together::<S, _>(expr, &inputs)
-    };
+    let result = super::eval_generic::eval_yq_documents_together::<S, _>(expr, &inputs);
     let result = detach_from_temp_document::<_, S>(generic_to_query_result::<_, S>(result));
     // The throwaway documents are dropped on return, and a later one could be allocated where
     // one stood (#4646).
@@ -43296,9 +43247,9 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // level. These writes address nodes by path, and an outer rename invalidates the path an inner
     // update was recorded under (it then wrote `b: null` at the old name), so the deepest are written
     // first, which leaves a parent's paths intact. Equal depths keep their order, and a path
-    // expression with no descent in it is ordered below (#8142, `(.a, .a.b) |= f`). A descent
+    // expression with no descent in it keeps the order it was named in (`(.a, .a.b) |= f`). A descent
     // reached through a user `def` or another builtin is not recognised here.
-    let descent_sorted = S::TAG == EvalTag::Yq
+    if S::TAG == EvalTag::Yq
         && paths.len() > 1
         && any_subexpr(path_expr, &mut |e| {
             matches!(
@@ -43306,8 +43257,8 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 Expr::RecursiveDescent
                     | Expr::Builtin(Builtin::Recurse | Builtin::RecurseDown | Builtin::RecurseF(_))
             )
-        });
-    if descent_sorted {
+        })
+    {
         // Cached: the key spells out a path's components, once per path and not once per comparison.
         paths.sort_by_cached_key(|path| {
             let mut steps = Vec::new();
@@ -43378,59 +43329,15 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // `delpaths` state here; the streaming route cannot know its count ahead
     // of time and therefore always collects.
     let defer_deletes = S::TAG == EvalTag::Jq && paths.len() > 1;
-    // #8142: yq's `|=` resolves every target node first (creating what is missing, in the order
-    // the targets are named) and then updates them last to first (`assignUpdateOperator` walks
-    // its matches from the back). Only where one target stands under another can that order
-    // show, so only there are the targets created up front and the writes reversed; the deepest-
-    // first order of a descent above already puts every target before the ones over it, and
-    // `sort_keys(f)` creates nothing. A body that writes below its node (`.b.p = 9`) or passes it
-    // on (`select(..)`) answers the node itself, which yq's update leaves in place, children and
-    // all, so such an update keeps the route it had.
-    // Only a nesting [`detached_targets::DetachedTargets::new`] accepts, under a path and a body
-    // [`yq_detach_safe`] admits, takes this route; a target under one an earlier update replaced
-    // is then updated in the detached copy.
-    let mut detached = (S::TAG == EvalTag::Yq
-        && paths.len() > 1
-        && !descent_sorted
-        && !skip_absent_paths
-        && (!is_alias_sensitive_assign(filter_expr) || assigns_to_its_own_target(filter_expr))
-        && yq_detach_safe(path_expr, Some(filter_expr)))
-    .then(|| detached_targets::DetachedTargets::new(&paths, &result, true))
-    .flatten();
-    let backwards = detached.is_some();
-    if backwards {
-        for path in &paths {
-            // A path that cannot be walked raises from its own write below.
-            let _ = update_path::<S>(&mut result, path, &Expr::Identity, false, scalar_noop, None);
-        }
-    }
     let mut deletes = DeferredUpdateDeletes::default();
     let mut untouched = true;
-    let count = paths.len();
-    for k in 0..count {
-        let i = if backwards { count - 1 - k } else { k };
-        let path = &paths[i];
+    for path in &paths {
         let pos = positioned.then(|| UpdatePos {
             path: base.clone(),
             base_len: base.len(),
             pre: pre_update.as_ref(),
             shares_pre,
         });
-        if let Some((copy, rest)) = detached.as_mut().and_then(|plan| plan.detached_copy(i)) {
-            let _body = pre.is_some().then(alias_identity::enter_update_body);
-            match update_path::<S>(copy, &rest, filter_expr, false, scalar_noop, pos.as_ref()) {
-                Ok(_) => continue,
-                Err(escape) => {
-                    return match escape {
-                        EvalEscape::Error(_) if optional => QueryResult::None,
-                        other => other.into(),
-                    };
-                }
-            }
-        }
-        let before = detached
-            .as_ref()
-            .and_then(|plan| plan.before_write(i, &result));
         // #3036: a root path before any successful write still updates the
         // original document. A pending deletion leaves it untouched (#3030),
         // so a later root filter still sees `$x`'s own node.
@@ -43463,9 +43370,6 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             Ok(wrote) => {
                 if wrote {
                     untouched = false;
-                }
-                if let Some(plan) = detached.as_mut() {
-                    plan.after_write(i, before, &result);
                 }
             }
             // #3663: see the streaming route above.
@@ -43786,7 +43690,7 @@ fn yq_prepare_assign_targets<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             (pristine, paths)
         }
     };
-    let keep_original = yq_detach_safe(path_expr, None);
+    let keep_original = yq_detach_safe(path_expr);
     match yq_assign_targets_from::<S>(
         pristine,
         paths,
@@ -44630,15 +44534,11 @@ fn yq_reread_rhs<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
 }
 
-/// Whether a yq write over `path_expr` (and, for `|=`, with `body`) may take #8142's
-/// detached-target route, before the targets themselves are looked at
-/// ([`detached_targets::DetachedTargets::new`]): no alias table (a node yq replaces can stay
-/// reachable through an alias), no `select` or descent in the path, and a body that reads
-/// neither its position (`path`, `parent`, `key`, `document_index`, ...) nor a node's metadata
-/// (`line`, `tag`, `style`, comments, ...), which a detached copy does not carry, outside an
-/// `--eval-all` run ([`yq_eval_all`]). Anything else
-/// keeps the write loop it had.
-fn yq_detach_safe(path_expr: &Expr, body: Option<&Expr>) -> bool {
+/// Whether a yq `=` or `op=` over `path_expr` may take #8142's detached-target route, before the
+/// targets themselves are looked at ([`detached_targets::DetachedTargets::new`]): no alias table
+/// (a node yq replaces can stay reachable through an alias) and no `select` or descent in the
+/// path. Anything else keeps the write loop it had, and `|=` always does ([`eval_update_impl`]).
+fn yq_detach_safe(path_expr: &Expr) -> bool {
     !alias_identity::active()
         && !any_subexpr(path_expr, &mut |e| {
             matches!(
@@ -44651,33 +44551,6 @@ fn yq_detach_safe(path_expr: &Expr, body: Option<&Expr>) -> bool {
                             | Builtin::RecurseF(_)
                     )
             )
-        })
-        && body.map_or(true, |body| {
-            !yq_eval_all::active()
-                && !needs_path_context(body)
-                && !any_subexpr(body, &mut |e| {
-                    matches!(
-                        e,
-                        Expr::Builtin(
-                            Builtin::PathNoArg
-                                | Builtin::Path(_)
-                                | Builtin::Paths
-                                | Builtin::PathsFilter(_)
-                                | Builtin::GetPath(_)
-                                | Builtin::Tag
-                                | Builtin::Anchor
-                                | Builtin::Alias
-                                | Builtin::Style
-                                | Builtin::Kind
-                                | Builtin::Line
-                                | Builtin::Column
-                                | Builtin::DocumentIndex
-                                | Builtin::LineComment
-                                | Builtin::HeadComment
-                                | Builtin::FootComment
-                        ) | Expr::MetaAssign { .. }
-                    )
-                })
         })
 }
 
@@ -44740,7 +44613,7 @@ fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
     // The plan is spelled over the input, before any target was created (`original`).
     let mut detached = original
         .filter(|_| !matches!(detach, Detach::Off))
-        .and_then(|original| detached_targets::DetachedTargets::new(paths, original, false));
+        .and_then(|original| detached_targets::DetachedTargets::new(paths, original));
     for (j, rhs_value) in rhs_values.into_iter().enumerate() {
         let mut result = if j == rhs_last {
             core::mem::replace(&mut pristine, OwnedValue::Null)
@@ -45630,7 +45503,7 @@ fn eval_key_rename<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Ok(v) => v,
         Err(early_return) => return early_return,
     };
-    // `false`: the renames are collected and applied once, deepest first.
+    // No detached targets: the renames are collected and applied once, deepest first.
     fork_rhs_over_paths::<W, _>(
         pristine,
         &paths,

@@ -2,8 +2,9 @@
 //! an update replaces a node's children with copies, so a later write to a node that stood under
 //! an updated one lands in the detached subtree and is lost. `(.m, .m[1]) = .o` over `m: [p, q]` /
 //! `o: {"1": 5}` writes `m: {"1": 5}` in yq v4.53.3; writing the paths in turn resolved `.m[1]`
-//! against the new mapping and wrote `m: {"1": {"1": 5}}`. yq's `|=` updates its targets last to
-//! first. Every row is captured from yq v4.53.3 (`-o json -I0`).
+//! against the new mapping and wrote `m: {"1": {"1": 5}}`. `=` and `op=` follow yq for one narrow
+//! shape of nesting; `|=` writes its targets in turn as before, which is a recorded gap. yq's
+//! answers are captured from yq v4.53.3 (`-o json -I0`).
 
 use anyhow::Result;
 
@@ -66,10 +67,9 @@ fn a_write_under_a_replaced_node_is_lost_8142() -> Result<()> {
 }
 
 /// Recorded gaps (#8142's second review), pinned at main's answer so a change is deliberate: the
-/// detached-target route takes only one level of nesting between plain fields and non-negative
-/// indexes the input resolves, with the outer target in the input, no alias table, no `select` or
-/// descent in the path, no `--eval-all` `|=`, and an update body that reads no position or
-/// metadata. Each row is followed by yq v4.53.3's answer.
+/// detached-target route takes only `=` and `op=`, with one level of nesting between plain fields
+/// and non-negative indexes the input resolves, the outer target in the input, no alias table and
+/// no `select` or descent in the path. Each row is followed by yq v4.53.3's answer.
 #[test]
 fn nestings_outside_the_route_keep_mains_answer_gap_8142() -> Result<()> {
     let d = "d: {b: {x: 1}}\n";
@@ -89,12 +89,8 @@ fn nestings_outside_the_route_keep_mains_answer_gap_8142() -> Result<()> {
         ),
         // yq: d {"x":2}.
         ("(.d.b, .d, .d.b.x) = {\"x\": 2}", MIX, mix(M, "{\"x\":2,\"b\":{\"x\":{\"x\":2}}}", "null", S)),
-        // yq: d {"z":1}.
-        ("(.d, .d[]) |= {\"z\": 1}", MIX, mix(M, "{\"z\":{\"z\":1}}", "null", S)),
         // yq: {"a":1,"zz":{"k":null,"c":1}}.
         ("(.zz, .zz.k) += {\"c\": 1}", "a: 1\n", "{\"a\":1,\"zz\":{\"k\":{\"c\":1},\"c\":1}}\n".to_string()),
-        // yq: {"d":0}.
-        ("(.d.b.x, .d) |= (parent | path | length)", d, "{\"d\":{\"b\":{\"x\":1}}}\n".to_string()),
         // yq: {"m":5,"r":{"v":5}}.
         ("(.m, .m.a.v) = 5", "m: {a: &x {v: 1}}\nr: *x\n", "{\"m\":5,\"r\":{\"v\":1}}\n".to_string()),
     ] {
@@ -111,40 +107,106 @@ fn nestings_outside_the_route_keep_mains_answer_gap_8142() -> Result<()> {
     Ok(())
 }
 
-/// yq's `|=` updates its targets last to first, so a target named after the one it stands under
-/// is updated first and the outer update reads it.
+/// Recorded gap (#8142's third review): `|=` writes its targets in the order they are named, as
+/// before, where yq updates them last to first and drops a write under a node it replaced. Pinned
+/// at main's answer so a change is deliberate; each row is followed by yq v4.53.3's answer.
 #[test]
-fn an_update_runs_its_targets_last_to_first_8142() -> Result<()> {
+fn an_update_keeps_its_in_order_writes_gap_8142() -> Result<()> {
     for (filter, d) in [
-        ("(.d, .d.b.x) |= {\"x\": 3}", "{\"x\":3}"),
-        ("(.d, .d.b) |= .b", "null"),
-        ("(.d.b, .d) |= .b", "{\"x\":1}"),
+        // yq: d {"x":3}.
+        (
+            "(.d, .d.b.x) |= {\"x\": 3}",
+            "{\"x\":3,\"b\":{\"x\":{\"x\":3}}}",
+        ),
+        // yq: d null.
+        ("(.d, .d.b) |= .b", "{\"x\":1,\"b\":null}"),
+        // yq: d {"x":1}.
+        ("(.d.b, .d) |= .b", "null"),
+        // yq: d {"q":{"b":{"q":{"x":1}}}}.
         (
             "(.d, .d.b) |= {\"q\": .}",
-            "{\"q\":{\"b\":{\"q\":{\"x\":1}}}}",
+            "{\"q\":{\"b\":{\"x\":1}},\"b\":{\"q\":null}}",
         ),
-        ("(.d, .d.b) |= .", D),
+        // yq: d {"z":1}.
+        ("(.d, .d[]) |= {\"z\": 1}", "{\"z\":{\"z\":1}}"),
     ] {
         assert_json(filter, MIX, &[], &mix(M, d, "null", S))?;
     }
-    // Targets that are missing are still created in the order they are named.
-    assert_json("(.p, .p.q, .r) |= 1", "{}", &[], "{\"p\":1,\"r\":1}\n")?;
-    assert_json("(.p.q, .r, .p) |= 1", "{}", &[], "{\"p\":1,\"r\":1}\n")?;
+    let d = "d: {b: {x: 1}}\n";
+    // yq: {"d":0}.
+    assert_json(
+        "(.d.b.x, .d) |= (parent | path | length)",
+        d,
+        &[],
+        "{\"d\":{\"b\":{\"x\":1}}}\n",
+    )?;
+    // yq: {"d":{"n":1}}.
+    assert_json(
+        "(.d, .d.b) |= (. = {\"n\": 1})",
+        "d: {b: {x: 0}}\n",
+        &[],
+        "{\"d\":{\"n\":1,\"b\":{\"n\":1}}}\n",
+    )?;
     Ok(())
 }
 
-/// A body that writes below its node answers the node itself, which yq's update leaves in place, so
-/// a target under it is still there; one that replaces the node (`. = X`) detaches it.
+/// A later `|=` that writes the node over a target under it drops that write, in yq too: a value
+/// equal to the old one included (`(.m.x, .m) |= {"x": 1}`). Updating last to first without yq's
+/// node identity kept the write under the equal value (#8142's third review).
 #[test]
-fn an_update_body_that_writes_in_place_keeps_what_is_under_it_8142() -> Result<()> {
-    let input = "d: {b: {x: 0}}\n";
-    for (filter, expected) in [
+fn an_update_writing_an_equal_value_over_a_target_matches_yq_8142() -> Result<()> {
+    for (filter, input, expected) in [
+        (
+            "(.m.x, .m) |= {\"x\": 1}",
+            "m: {x: 1}\n",
+            "{\"m\":{\"x\":1}}\n",
+        ),
+        (
+            "(.cfg.port, .cfg) |= {\"port\": 8080}",
+            "cfg: {port: 8080}\n",
+            "{\"cfg\":{\"port\":8080}}\n",
+        ),
+        ("(.m[0], .m) |= [1, 2]", "m: [1, 2]\n", "{\"m\":[1,2]}\n"),
+        (
+            "(.m.x.y, .m.x) |= {\"y\": 1}",
+            "m: {x: {y: 1}}\n",
+            "{\"m\":{\"x\":{\"y\":1}}}\n",
+        ),
+        (
+            "(.m.k, .m) |= {\"k\": null}",
+            "m: {}\n",
+            "{\"m\":{\"k\":null}}\n",
+        ),
+        ("(.m, .) |= {\"m\": 1}", "m: 1\n", "{\"m\":1}\n"),
+    ] {
+        assert_json(filter, input, &[], expected)?;
+    }
+    Ok(())
+}
+
+/// `|=` rows over nested targets where the in-order writes already give yq's answer.
+#[test]
+fn an_update_over_nested_targets_that_matches_yq_8142() -> Result<()> {
+    assert_json("(.d, .d.b) |= .", MIX, &[], &mix(M, D, "null", S))?;
+    // Missing targets are created in the order they are named.
+    assert_json("(.p, .p.q, .r) |= 1", "{}", &[], "{\"p\":1,\"r\":1}\n")?;
+    assert_json("(.p.q, .r, .p) |= 1", "{}", &[], "{\"p\":1,\"r\":1}\n")?;
+    for (filter, input, expected) in [
         (
             "(.d, .d.b) |= (.x = 1)",
+            "d: {b: {x: 0}}\n",
             "{\"d\":{\"b\":{\"x\":1},\"x\":1}}\n",
         ),
-        ("(.d, .d.b) |= (. = {\"n\": 1})", "{\"d\":{\"n\":1}}\n"),
-        ("(.d.b, .d) |= (. = {\"n\": 1})", "{\"d\":{\"n\":1}}\n"),
+        (
+            "(.d.b, .d) |= (. = {\"n\": 1})",
+            "d: {b: {x: 0}}\n",
+            "{\"d\":{\"n\":1}}\n",
+        ),
+        (
+            "(.a.b, .a) |= (select(tag == \"!!map\") // 5)",
+            "a: {b: 0}\n",
+            "{\"a\":{\"b\":5}}\n",
+        ),
     ] {
         assert_json(filter, input, &[], expected)?;
     }
@@ -236,13 +298,6 @@ fn a_lost_write_still_raises_8142() -> Result<()> {
 /// A write that leaves the node's value as it was does not detach what stands under it.
 #[test]
 fn an_unchanged_value_keeps_the_write_below_it_8142() -> Result<()> {
-    assert_json("(.d, .d.b) |= .", MIX, &[], &mix(M, D, "null", S))?;
-    assert_json(
-        "(.a.b, .a) |= (select(tag == \"!!map\") // 5)",
-        "a: {b: 0}\n",
-        &[],
-        "{\"a\":{\"b\":5}}\n",
-    )?;
     // Known gap, pinned so a change is deliberate: yq replaces `a` with the equal value read from
     // `c`, a node of its own, and answers `{"a":{"b":0},"c":{"b":0}}`.
     assert_json(
