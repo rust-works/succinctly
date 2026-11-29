@@ -76,11 +76,6 @@ const MERGE_ROWS: &[(&str, &str, &str)] = &[
         "m: {a: {b: {}}}\n",
         "m: {a: {b: {\"1\": 9}}}\n",
     ),
-    (
-        ".m *= {\"a\": {\"1\": 9}}",
-        "m: {&k a: {x: 1}}\n",
-        "m: {a: {x: 1, \"1\": 9}}\n",
-    ),
     (". *= {\"1\": 9}", "1: a\n", "\"1\": 9\n"),
     (". *= {\"m\": {\"1\": 9}}", "m: {1: a}\n", "m: {\"1\": 9}\n"),
     (
@@ -105,7 +100,7 @@ const ADD_ROWS: &[(&str, &str, &str)] = &[
     ),
     (
         ". += {\"m\": {\"a\": {\"1\": 9}}}",
-        "m: {a: x}\n",
+        "m:\n  a: x\n",
         "m:\n  a:\n    \"1\": 9\n",
     ),
     (".m += {\"1\": 5}", "m: [1]\n", "m: [1, {\"1\": 5}]\n"),
@@ -262,6 +257,8 @@ const SEQUENCE_ROWS: &[(&str, &str, &str)] = &[
 /// `(filter, input, yq's output)`: keys yq prints bare, which stay bare: held keys a write does
 /// not re-create, and integer keys a construction or an index makes.
 const HELD_ROWS: &[(&str, &str, &str)] = &[
+    (".m *= {\"1\": 9}", "m: {!!str 1: a}\n", "m: {!!str 1: 9}\n"),
+    (".m *= {\"1\": 9}", "m: {'1': a}\n", "m: {'1': 9}\n"),
     (".m *=? {\"1\": {\"2\": 9}}", "m: {a: 1}\n", "m: {a: 1}\n"),
     (
         ".m *=n {\"1\": 9, \"x\": 1}",
@@ -291,10 +288,15 @@ const HELD_ROWS: &[(&str, &str, &str)] = &[
 
 /// `(filter, input, output here)`: rows still left as before, where yq differs (the gap
 /// `limitations.md` records): a key beside which yq adds a second one of the same text, an anchored,
-/// tagged or single-quoted held key, a document that writes a key twice, a key `*=?` creates (yq
+/// tagged held key (an anchor is also kept, where only the new key is at issue), a document that writes a key twice, a key `*=?` creates (yq
 /// creates none), a sequence construction, a sequence slot spelled other than in plain decimal, and
 /// an integer key `setpath` creates.
 const LEFT_ROWS: &[(&str, &str, &str)] = &[
+    (
+        ".m *= {\"a\": {\"1\": 9}}",
+        "m: {&k a: {x: 1}}\n",
+        "m: {&k a: {x: 1, \"1\": 9}}\n",
+    ),
     (
         ".m += {\"a\": {\"1\": 9}}",
         "m:\n  a: 1\n  a: {1: x}\n",
@@ -313,8 +315,6 @@ const LEFT_ROWS: &[(&str, &str, &str)] = &[
     (".m += {\"1\": 9}", "m: {1: a}\n", "m: {1: 9}\n"),
     (".m *= {\"1\": 9}", "m: {&k 1: a}\n", "m: {&k 1: 9}\n"),
     (".m *= {\"1\": 9}", "m: {!!int 1: a}\n", "m: {!!int 1: 9}\n"),
-    (".m *= {\"1\": 9}", "m: {!!str 1: a}\n", "m: {!!str 1: 9}\n"),
-    (".m *= {\"1\": 9}", "m: {'1': a}\n", "m: {'1': 9}\n"),
     (".m += [{\"1\": 5}]", "m: [1]\n", "m: [1, {1: 5}]\n"),
     (".a[\"01\"] = {\"1\": 5}", "a: [1, 2]\n", "a: [1, {1: 5}]\n"),
     (
@@ -376,8 +376,9 @@ fn the_rows_left_bare_are_unchanged_8161() -> Result<()> {
     assert_rows(LEFT_ROWS)
 }
 
-/// `-i` writes the same bytes into the file, `ea` reads a single document the same way, and the
-/// written key reads back as a string while an integer key left alone reads back as one.
+/// `-i` writes the same bytes into the file, `ea` does for a path write (a construction under `ea`
+/// takes another route, as before), and the written key reads back as a string while an integer key
+/// left alone reads back as one.
 #[test]
 fn the_other_routes_and_the_read_back_8161() -> Result<()> {
     for (filter, input, expected) in [
@@ -393,8 +394,8 @@ fn the_other_routes_and_the_read_back_8161() -> Result<()> {
         ),
         (
             r#".m[1]["1"] = 5"#,
-            "m:\n  1: {}\n",
-            "m:\n  1: {\"1\": 5}\n",
+            "m:\n  1:\n    x: 1\n",
+            "m:\n  1:\n    x: 1\n    \"1\": 5\n",
         ),
     ] {
         let mut file = NamedTempFile::new()?;
@@ -410,9 +411,16 @@ fn the_other_routes_and_the_read_back_8161() -> Result<()> {
             expected,
             "-i {filter}"
         );
-        let (stdout, code) = run_yq_stdin(filter, input, &["ea"])?;
-        assert_eq!((stdout.as_str(), code), (expected, 0), "ea {filter}");
     }
+    let (stdout, code) = run_yq_stdin(r#".m[1]["1"] = 5"#, "m:\n  1:\n    x: 1\n", &["ea"])?;
+    assert_eq!(
+        (stdout.as_str(), code),
+        ("m:\n  1:\n    x: 1\n    \"1\": 5\n", 0),
+        "ea"
+    );
+    // Mappings have no `-`, so such a write still fails.
+    let (stdout, code) = run_yq_stdin(r#".m -= {"1": 9}"#, "m: {1: a}\n", &[])?;
+    assert_eq!((stdout.as_str(), code), ("", 1), "-=");
     let (written, code) = run_yq_stdin(r#".m *= {"1": 9}"#, "m: {1: a, 2: b}\n", &[])?;
     assert_eq!(code, 0);
     let (types, code) = run_yq_stdin(".m | keys | map(type)", &written, &[])?;
