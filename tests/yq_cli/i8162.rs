@@ -205,70 +205,138 @@ fn null_input_still_has_no_file_8162() -> Result<()> {
     Ok(())
 }
 
-/// Runs `-i` and returns what each file holds afterwards.
-fn inplace(flags: &[&str], filter: &str, files: &[&str]) -> Result<Vec<String>> {
+const C: &str = "<c>3</c>\n";
+
+#[test]
+fn eval_all_del_removes_only_the_null_document_at_the_end_8162() -> Result<()> {
+    const Y: &[&str] = &["ea"];
+    const ABC: &str = "<a>1</a>\n<b>2</b>\n<c>3</c>\n";
+    for del in [
+        "del(.)",
+        "del((.))",
+        "del(..)",
+        "del(.,.)",
+        "select(fi != 99) | del(.)",
+    ] {
+        expect(Y, del, &[A, B, C, ""], ABC)?;
+    }
+    for &last in NULLS {
+        expect(Y, "del(.)", &[A, B, C, last], ABC)?;
+    }
+    expect(
+        &["ea", "--xml-skip-proc-inst"],
+        "del(.)",
+        &[A, B, "<?xml version=\"1.0\"?>\n"],
+        "<a>1</a>\n<b>2</b>\n",
+    )?;
+    expect(Y, "del(.)", &[A, "", B, ""], "<a>1</a>\n<b>2</b>\n")?;
+    // A written entry is still the document yq removes.
+    expect(
+        Y,
+        "(.x = 1) | del(.)",
+        &[A, B, ""],
+        "<a>1</a>\n<x>1</x>\n<b>2</b>\n<x>1</x>\n",
+    )?;
+    // yq cannot write three mappings as CSV; the list is not emptied first.
+    let (dir, names) = write_files("xml", &[A, B, C, ""])?;
+    let (out, err, code) = run(&dir, &["ea", "-o=csv"], "del(.)", &names, "")?;
+    assert_eq!((out.as_str(), code), ("", Some(1)), "{err}");
+    Ok(())
+}
+
+#[test]
+fn exit_status_finds_no_match_in_a_null_document_8162() -> Result<()> {
+    let rows: &[(&[&str], &str, &[&str], &str)] = &[
+        (&["-e"], "select(fi==1)", &[A, ""], ""),
+        (&["-e"], ".", &["", ""], ""),
+        (&["-e"], "select(true)", &["", ""], ""),
+        (&["ea", "-e"], "select(fi==1)", &[A, ""], ""),
+        (&["-e", "-o=yaml"], ".", &["", ""], "\n---\n\n"),
+        (&["-e", "-o=json"], "select(fi==1)", &[A, ""], "null\n"),
+    ];
+    for &(flags, filter, files, want) in rows {
+        let (dir, names) = write_files("xml", files)?;
+        let (out, err, code) = run(&dir, flags, filter, &names, "")?;
+        assert_eq!(
+            (out.as_str(), code),
+            (want, Some(1)),
+            "{flags:?} {filter} {files:?}: {err}"
+        );
+    }
+    expect(&["-e"], ".", &["", A], A)
+}
+
+#[test]
+fn a_wrapped_del_of_the_root_prints_no_null_document_8162() -> Result<()> {
+    for flags in [&["-o=yaml"][..], &["-p=xml"]] {
+        for filter in ["del((.))", "del(.|.)"] {
+            expect(flags, filter, &["", ""], "")?;
+        }
+    }
+    Ok(())
+}
+
+/// Runs a writing command and returns its exit status and what each file holds afterwards.
+fn writes(flags: &[&str], filter: &str, files: &[&str]) -> Result<(Option<i32>, Vec<String>)> {
     let (dir, names) = write_files("xml", files)?;
-    let (_, err, code) = run(&dir, flags, filter, &names, "")?;
-    assert_eq!(code, Some(0), "{flags:?} {filter} {files:?}: {err}");
-    names
+    let (_, _, code) = run(&dir, flags, filter, &names, "")?;
+    let after = names
         .iter()
         .map(|name| Ok(std::fs::read_to_string(dir.path().join(name))?))
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    Ok((code, after))
 }
 
+/// A run that writes files reads an empty XML one as it did before (limitations.md): these rows
+/// are not yq's, and are what `succinctly yq` wrote before #8162.
 #[test]
-fn inplace_over_one_empty_file_writes_it_as_yq_does_8162() -> Result<()> {
-    const I: &[&str] = &["-i", "-p=xml"];
-    for null in ["", "  \n", "<!--c-->\n"] {
-        assert_eq!(inplace(I, ".", &[null])?, ["\n"], "{null:?}");
-        assert_eq!(inplace(I, "del(.)", &[null])?, [""], "{null:?}");
-        assert_eq!(inplace(I, "filename", &[null])?, ["f0.xml\n"], "{null:?}");
+fn inplace_runs_write_what_they_wrote_before_8162() -> Result<()> {
+    const COMMENT: &str = "<!-- note: keep: this -->\n";
+    // yq writes `a`, `b` and `c` back; the `null` is not a document here, so `c` goes too.
+    assert_eq!(
+        writes(&["ea", "-i"], "del(.)", &[A, B, C, ""])?,
+        (
+            Some(0),
+            vec!["<a>1</a>\n<b>2</b>\n".into(), B.into(), C.into(), "".into()]
+        )
+    );
+    // yq writes the comment above `<a>1</a>`; the file is refused here and kept.
+    for files in [&[COMMENT][..], &[COMMENT, A]] {
+        let (code, after) = writes(&["ea", "-i"], ".a = 1", files)?;
+        assert_eq!(code, Some(1), "{files:?}");
+        assert_eq!(after, files, "{files:?}");
     }
-    // yq keeps a comment-only file's comment above the write (limitations.md).
-    for null in ["", "  \n"] {
-        assert_eq!(inplace(I, ".a = 1", &[null])?, ["a: 1\n"], "{null:?}");
-    }
+    assert_eq!(
+        writes(&["ea", "-i"], ".a = 1", &["", A])?,
+        (Some(1), vec!["".into(), A.into()])
+    );
+    // yq writes both results into the first file; without `ea` each file is written its own, and
+    // an empty one among several is passed over.
+    assert_eq!(
+        writes(&["-i"], ".a = 1", &["", A])?,
+        (Some(0), vec!["".into(), A.into()])
+    );
+    assert_eq!(
+        writes(&["-i"], ".a = 1", &[A, COMMENT])?,
+        (Some(0), vec![A.into(), COMMENT.into()])
+    );
     Ok(())
 }
 
 #[test]
-fn eval_all_inplace_writes_every_result_to_an_empty_first_file_8162() -> Result<()> {
-    const I: &[&str] = &["ea", "-i", "-p=xml"];
-    for null in ["", "  \n"] {
-        assert_eq!(
-            inplace(I, ".a = 1", &[null, A])?,
-            ["a: 1\n---\na: 1\n", A],
-            "{null:?}"
-        );
-    }
-    for null in ["", "  \n", "<!--c-->\n"] {
-        assert_eq!(inplace(I, ". = 1", &[null])?, ["1\n"], "{null:?}");
-        assert_eq!(inplace(I, "del(.)", &[null])?, [""], "{null:?}");
-    }
-    // By extension the file is written back as XML.
-    assert_eq!(inplace(&["ea", "-i"], ".", &["", A])?, ["<a>1</a>\n", A]);
+fn split_exp_writes_no_file_over_an_empty_input_8162() -> Result<()> {
+    // yq names the file after the input and keeps the comment; the input is left alone here.
+    let (code, after) = writes(&["--split-exp", "filename"], ".a = 1", &["<!-- c -->\n"])?;
+    assert_eq!((code, after), (Some(0), vec!["<!-- c -->\n".to_string()]));
     Ok(())
 }
 
 #[test]
-fn inplace_over_several_files_leaves_an_empty_one_as_it_was_8162() -> Result<()> {
-    // Not yq's bytes for the non-empty file, or for an empty first one (recorded in
-    // limitations.md): yq writes every result into the first file and leaves the others alone,
-    // where without `ea` succinctly writes each file its own results, so an empty one is passed
-    // over.
-    const I: &[&str] = &["-i", "-p=xml"];
-    for null in ["", "<!--c-->\n"] {
-        assert_eq!(
-            inplace(I, ".a = 1", &[A, null])?,
-            ["a: 1\n", null],
-            "{null:?}"
-        );
-        assert_eq!(
-            inplace(I, ".a = 1", &[null, A])?,
-            [null, "a: 1\n"],
-            "{null:?}"
-        );
-    }
+fn doc_selects_the_same_documents_with_and_without_inplace_8162() -> Result<()> {
+    const WANT: &str = "<b>2</b>\n<x>1</x>\n";
+    expect(&["--doc", "1"], ".x = 1", &[A, "", B], WANT)?;
+    let (code, after) = writes(&["--doc", "1", "-i"], ".x = 1", &[A, "", B])?;
+    assert_eq!((code, after[2].as_str()), (Some(0), WANT));
     Ok(())
 }
 

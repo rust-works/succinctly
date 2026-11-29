@@ -42107,6 +42107,23 @@ pub fn enter_file_names_scope(names: Vec<String>) -> FileNamesScope {
 /// The scope [`enter_file_names_scope`] opens; dropping it closes the scope.
 pub struct FileNamesScope(#[allow(dead_code)] super::eval_generic::FileNamesGuard);
 
+/// Tell `--eval-all` that every document of the list is one real yq reads, until the returned
+/// guard is dropped (#8162).
+///
+/// A caller whose reader makes a `null` document of an input yq reads nothing from leaves this
+/// unset, and a `del()` of the list's root then keeps the answer it gives each document on its own
+/// where the one to remove is such a `null` (#8105). yq's XML decoder reads a `null` document from
+/// every empty input, so a `-p xml` run sets it.
+///
+/// The setting belongs to the calling thread, as the file-names table does.
+#[must_use = "the scope ends when the guard is dropped"]
+pub fn enter_every_document_read_scope() -> EveryDocumentReadScope {
+    EveryDocumentReadScope(super::eval_generic::enter_every_document_read())
+}
+
+/// The scope [`enter_every_document_read_scope`] opens; dropping it closes the scope.
+pub struct EveryDocumentReadScope(#[allow(dead_code)] super::eval_generic::EveryDocumentReadGuard);
+
 /// Refuse the environment and file operators until the returned guard is dropped (#7025).
 ///
 /// `disable_env_ops` refuses `env(..)`, `strenv(..)` and `envsubst`, and `disable_file_ops` refuses
