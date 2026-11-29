@@ -103,7 +103,7 @@ fn a_cursorless_path_context_pipe_with_a_re_emitting_stage_answers_8173() -> Res
         );
         assert_eq!(
             in_place(filter, input)?,
-            (expected.to_string(), 0),
+            ((*expected).to_string(), 0),
             "-i {filter} over {input:?}"
         );
     }
