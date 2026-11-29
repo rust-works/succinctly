@@ -95,7 +95,7 @@ fn files(contents: &[&str]) -> Result<Vec<NamedTempFile>> {
 #[test]
 fn an_eval_all_delete_across_files_keeps_the_first_8105() -> Result<()> {
     let inputs = files(&["a: 1\n", "b: 2\n"])?;
-    let paths: Vec<_> = inputs.iter().map(|f| f.path()).collect();
+    let paths: Vec<_> = inputs.iter().map(NamedTempFile::path).collect();
     for filter in ["del(.)", "del(..)"] {
         let (out, err, code) = run_yq_files(filter, &paths, &["ea"])?;
         assert_eq!((out.as_str(), code), ("a: 1\n", 0), "{filter}: {err}");
@@ -113,7 +113,7 @@ fn an_eval_all_inplace_delete_writes_the_kept_documents_8105() -> Result<()> {
         ("del(.b, .)", "a: 1\n---\nb: 2\na: 3\n---\nc: 3\n"),
     ] {
         let inputs = files(&["a: 1\n", "b: 2\na: 3\n", "c: 3\n---\na: 4\n"])?;
-        let paths: Vec<_> = inputs.iter().map(|f| f.path()).collect();
+        let paths: Vec<_> = inputs.iter().map(NamedTempFile::path).collect();
         let (out, err, code) = run_yq_files(filter, &paths, &["ea", "-i"])?;
         assert_eq!((out.as_str(), code), ("", 0), "{filter}: {err}");
         let written: Vec<String> = paths
