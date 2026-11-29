@@ -5425,7 +5425,7 @@ fn reemit_with_budget(expr: &Expr, input_empty: bool, budget: usize) -> Option<E
             input_empty,
             budget: &budget,
             nested: false,
-            error_keys: true,
+            error_keys: reemit_stage_is_objects(expr),
         },
     );
     rewrite.filter(|_| !budget.exhausted.get())
@@ -5455,24 +5455,12 @@ struct ReemitScope<'s> {
     ///
     /// [`yq_stage_built_once`]: super::eval_generic::yq_stage_built_once
     nested: bool,
-    /// Whether an `error` may be a computed object key here (#8124, [`reemit_key_error`]). Not
-    /// where the rewrite may run an expression yq does not, or has a fallback for one it declines,
-    /// which an admitted key would change: the right side of an operator or of `//` whose left side
-    /// may answer nothing, the right side of `and` and `or`, a fold's source and INIT, and an
-    /// `error` message. There the object declines as before.
+    /// Whether an object here may have an `error` as a computed key (#8124): only the objects that
+    /// are the expression's own answer ([`reemit_stage_is_objects`]), never one inside another.
     error_keys: bool,
 }
 
 impl ReemitScope<'_> {
-    /// This scope admitting an `error` object key only where it does already and `allowed`
-    /// ([`Self::error_keys`]).
-    fn error_keys_if(self, allowed: bool) -> Self {
-        Self {
-            error_keys: self.error_keys && allowed,
-            ..self
-        }
-    }
-
     /// This scope for a part of the expression that is not a stage of it ([`Self::nested`]).
     fn nest(self) -> Self {
         Self {
@@ -5637,8 +5625,7 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
             if !scope.input_empty {
                 return None;
             }
-            // #8124: a source that declines leaves INIT as the fold's answer ([`ReemitScope::error_keys`]).
-            let scope = scope.nest().error_keys_if(false);
+            let scope = scope.nest();
             let (source, tuple) = match (unwrap_paren(input), patterns.as_slice()) {
                 (_, [Pattern::Var(_)]) => (&**input, None),
                 (Expr::Pipe(stages), [Pattern::Array(vars)]) if node_read_tuple(vars) => {
@@ -5670,7 +5657,12 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
         // when its own body loops zero times over the empty context.
         Expr::Array(_) => Some(Expr::Array(Box::new(Expr::Comma(Vec::new())))),
         Expr::Object(entries) => {
-            let scope = scope.nest();
+            // #8124: this object's keys may hold an `error`; nothing inside them or its values.
+            let error_keys = scope.error_keys;
+            let scope = ReemitScope {
+                error_keys: false,
+                ..scope.nest()
+            };
             let mut rewritten = Vec::new();
             for entry in entries {
                 let key = match &entry.key {
@@ -5716,12 +5708,12 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
                             text @ Expr::StringInterpolation(_) => ObjectKey::Expr(Box::new(text)),
                             // #8124: an `error` key raises when the object is built, as in yq
                             // ([`reemit_key_error`]).
-                            error if scope.error_keys && reemit_key_error(&error) => {
+                            error if error_keys && reemit_key_error(&error) => {
                                 ObjectKey::Expr(Box::new(error))
                             }
                             // A union of such keys is one object per key, as over a node:
                             // `select(false) | {(("k", "a\(.)")): 1}` is `{"k": 1}`, `{"a": 1}`.
-                            keys @ Expr::Comma(_) if reemit_key_union(&keys, scope.error_keys) => {
+                            keys @ Expr::Comma(_) if reemit_key_union(&keys, error_keys) => {
                                 ObjectKey::Expr(Box::new(keys))
                             }
                             _ => return None,
@@ -5756,8 +5748,7 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
         // raises in yq mode. The bare `error` is a parse error in yq and stays empty.
         // Not in a write's right side ([`yq_write_rhs`]), where it declines as before #8096.
         Expr::Error(Some(message)) => Some(Expr::Error(Some(Box::new(
-            // #8124: no `error` key in a message, whose fallback is `aborted`.
-            match yq_empty_context_reemit_in(message, scope.nest().error_keys_if(false)) {
+            match yq_empty_context_reemit_in(message, scope.nest()) {
                 Some(message) => message,
                 None if !yq_write_rhs::active() => Expr::Builtin(Builtin::Empty),
                 None => return None,
@@ -5786,7 +5777,7 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
         Expr::Arithmetic {
             op, left, right, ..
         } => {
-            let (left, right) = reemit_operands(left, right, scope, true)?;
+            let (left, right) = reemit_operands(left, right, scope)?;
             Some(Expr::Arithmetic {
                 op: *op,
                 left: Box::new(left),
@@ -5795,20 +5786,19 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
             })
         }
         Expr::Compare { op, left, right } => {
-            let (left, right) = reemit_operands(left, right, scope, true)?;
+            let (left, right) = reemit_operands(left, right, scope)?;
             Some(Expr::Compare {
                 op: *op,
                 left: Box::new(left),
                 right: Box::new(right),
             })
         }
-        // #8124: `and` and `or` may skip their right side, so no `error` key there.
         Expr::And(left, right) => {
-            let (left, right) = reemit_operands(left, right, scope, false)?;
+            let (left, right) = reemit_operands(left, right, scope)?;
             Some(Expr::And(Box::new(left), Box::new(right)))
         }
         Expr::Or(left, right) => {
-            let (left, right) = reemit_operands(left, right, scope, false)?;
+            let (left, right) = reemit_operands(left, right, scope)?;
             Some(Expr::Or(Box::new(left), Box::new(right)))
         }
         // Only the left operand has to re-emit: `1 // .b` is `1` (the right
@@ -5824,11 +5814,9 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
         Expr::Alternative(left, right) => {
             let scope = scope.nest();
             let left = yq_empty_context_reemit_in(left, scope)?;
-            let answers = reemit_always_answers(&left);
-            // #8124: as in an operator's right operand ([`reemit_operands`]).
-            let right = yq_empty_context_reemit_in(right, scope.error_keys_if(answers))
-                .unwrap_or(Expr::Builtin(Builtin::Empty));
-            if answers {
+            let right =
+                yq_empty_context_reemit_in(right, scope).unwrap_or(Expr::Builtin(Builtin::Empty));
+            if reemit_always_answers(&left) {
                 return Some(Expr::Alternative(Box::new(left), Box::new(right)));
             }
             // The left side is written three times and the right side twice, which a nest of `//`
@@ -5997,8 +5985,8 @@ fn key_can_reemit(key: &Expr, arrays: bool, vars: bool) -> bool {
 
 /// Whether a rewritten computed key is a union whose every branch is one the object constructor
 /// takes as written: a literal (stringified there, as `{(1): 2}` is `{"1": 2}`), a variable, an
-/// interpolation, a stage yq builds once ([`reemit_key_built_once`]) or an `error`, which raises
-/// ([`reemit_key_error`], only where `errors` admits one). The constructor fans such a key out into
+/// interpolation, a stage yq builds once ([`reemit_key_built_once`]) or, where `errors` admits
+/// one, an `error`, which raises ([`reemit_key_error`]). The constructor fans such a key out into
 /// one object per branch, as it does over a node (#8102).
 fn reemit_key_union(keys: &Expr, errors: bool) -> bool {
     let Expr::Comma(branches) = keys else {
@@ -6029,13 +6017,27 @@ fn reemit_outer_value(expr: &Expr) -> bool {
     matches!(expr, Expr::TrackedVar(tracked) if tracked.node.is_some())
 }
 
+/// Whether `expr` is an object, or a union of such (through parentheses and commas): the shapes
+/// whose objects may have an `error` as a computed key (#8124, [`ReemitScope::error_keys`]).
+/// Anywhere else (an operand, a pipe, a binding, a fold, an `error` message, a collection, a call)
+/// such an object declines as before, since the evaluator may run or order it where yq does not.
+fn reemit_stage_is_objects(expr: &Expr) -> bool {
+    match super::eval_generic::strip_parens(expr) {
+        Expr::Object(_) => true,
+        Expr::Comma(branches) => branches.iter().all(reemit_stage_is_objects),
+        _ => false,
+    }
+}
+
 /// Whether `expr` is an `error(m)` that may be a computed object key after an empty stage (#8124),
 /// alone or as a union branch: the constructor raises it, as yq does (`.a.x | {(error(.q)): 1}`
 /// over `a: 1` is `Error: aborted`). Not in a write's right side ([`yq_write_rhs`]), where the
-/// object declines as before, nor where the caller's scope admits none
-/// ([`ReemitScope::error_keys`]).
+/// object declines as before, nor while an operand or a binding's source is being read
+/// ([`yq_read_only_context`]), where a pipe re-emits a stage of its own that yq may never run.
 fn reemit_key_error(expr: &Expr) -> bool {
-    matches!(expr, Expr::Error(Some(_))) && !yq_write_rhs::active()
+    matches!(expr, Expr::Error(Some(_)))
+        && !yq_write_rhs::active()
+        && !yq_read_only_context::active()
 }
 
 /// The stages yq builds once that are a computed object key after an empty stage (#8075): `now`
@@ -6288,22 +6290,12 @@ fn reemit_always_answers(expr: &Expr) -> bool {
 /// context, but what yq then does is not one rule -- `1 == .b` is `false`
 /// while `.b == 2` and `1 + .b` are nothing -- so the operator declines and
 /// the ordinary evaluator answers it (the empty-operand table, #2460).
-fn reemit_operands(
-    left: &Expr,
-    right: &Expr,
-    scope: ReemitScope<'_>,
-    right_always_runs: bool,
-) -> Option<(Expr, Expr)> {
+fn reemit_operands(left: &Expr, right: &Expr, scope: ReemitScope<'_>) -> Option<(Expr, Expr)> {
     let scope = scope.nest();
-    let left = yq_empty_context_reemit_in(left, scope)?;
-    // #8124: yq runs the right operand only for a left output, and the evaluator here runs it
-    // first. Under a left operand that may answer nothing, an `error` key in it would raise where
-    // yq does not (`.a.x | (1 | select(false)) + {(error("m")): 1} | 3` is `3`), and so would one
-    // in a side an `and` or `or` skips, so it is not admitted there and the right operand declines
-    // as it did before.
-    let right_scope = scope.error_keys_if(right_always_runs && reemit_always_answers(&left));
-    let right = yq_empty_context_reemit_in(right, right_scope)?;
-    Some((left, right))
+    Some((
+        yq_empty_context_reemit_in(left, scope)?,
+        yq_empty_context_reemit_in(right, scope)?,
+    ))
 }
 
 /// Whether a fold's array pattern is the tuple `bind_ireduce_node_reads` builds for an UPDATE that
@@ -129831,8 +129823,8 @@ mod tests {
         );
     }
 
-    /// #8124: an `error` key is rewritten as its stage is, alone or as a union branch, so the
-    /// constructor raises it. In a write's right side the object declines as before.
+    /// #8124: an `error` key is rewritten only in an object that is the stage's own answer, alone
+    /// or in a union of objects, and not in a write's right side or an operand's read.
     #[test]
     fn test_yq_reemit_error_key_8124() {
         let yq = |src: &str| crate::jq::parse_with_mode(src, ParserMode::Yq).unwrap();
@@ -129841,42 +129833,52 @@ mod tests {
             panic!("an object");
         };
         assert_eq!(entries[0].key, ObjectKey::Expr(Box::new(aborted)));
-        let union = "{((\"k\", error(\"m\"))): 1}";
-        assert!(yq_empty_context_reemit(&yq(union)).is_some());
         let single = "{(error(\"m\")): 1}";
-        assert!(yq_stage_can_reemit_in(&yq(single), false));
-        let _write_rhs = yq_write_rhs::enter();
-        for src in [single, union, "{(error(.q)): 1}"] {
-            assert_eq!(yq_empty_context_reemit(&yq(src)), None, "`{src}`");
-        }
-        assert!(!yq_stage_can_reemit(&yq(single)));
-        drop(_write_rhs);
-        // Where an admitted key could run, or change a fallback, the key is not admitted.
+        let union = "{((\"k\", error(\"m\"))): 1}";
         for src in [
-            "(1 | select(false)) + {(error(\"m\")): 1}",
-            "(1 | select(false)) == {((\"k\", error(\"m\"))): 1}",
-            "(1 | select(false)) + (1 + {(error(\"m\")): 1})",
-            "1 or {(error(\"m\")): 1}",
+            single,
+            union,
+            "(({(error(\"m\")): 1}))",
+            "({(error(\"m\")): 1}, ({\"a\": 1}, {((\"k\", error(.q))): 1}))",
+        ] {
+            assert!(yq_empty_context_reemit(&yq(src)).is_some(), "`{src}`");
+        }
+        for src in [
+            "{(error(\"m\")): 1} + 1",
+            "1 + {(error(\"m\")): 1}",
+            "{(error(\"m\")): 1} == 1",
             "1 and {(error(\"m\")): 1}",
+            "false // {(error(\"m\")): 1}",
+            "{(error(\"m\")): 1} // 1",
+            "{(error(\"m\")): 1} | .",
+            "{\"o\": {(error(\"m\")): 1}}",
+            "{((\"k\", {(error(\"m\")): 1})): 1}",
+            "with_dtf(\"2006\"; {(error(\"m\")): 1})",
         ] {
             assert_eq!(yq_empty_context_reemit(&yq(src)), None, "`{src}`");
         }
-        let fold = yq_empty_input_reemit(&yq("1 as $x ireduce ({(error(\"m\")): 1}; .)"));
-        let Some(Expr::Reduce { init, .. }) = fold else {
-            panic!("a fold");
-        };
-        assert_eq!(*init, Expr::Builtin(Builtin::Empty));
+        // A union with a branch that is no object admits none, and keeps its other branch.
+        assert_eq!(
+            yq_empty_context_reemit(&yq("(1, {(error(\"m\")): 1})")),
+            Some(yq("1"))
+        );
         assert_eq!(
             yq_empty_context_reemit(&yq("error({(error(\"m\")): 1})")),
             Some(Expr::Error(Some(Box::new(Expr::Builtin(Builtin::Empty)))))
         );
-        for src in [
-            "{(error(\"m\")): 1} + (1 | select(false))",
-            "1 + {(error(\"m\")): 1}",
-            "false // {(error(\"m\")): 1}",
-        ] {
-            assert!(yq_empty_context_reemit(&yq(src)).is_some(), "`{src}`");
+        assert!(yq_stage_can_reemit_in(&yq(single), false));
+        {
+            let _write_rhs = yq_write_rhs::enter();
+            for src in [single, union] {
+                assert_eq!(yq_empty_context_reemit(&yq(src)), None, "`{src}`");
+            }
+            assert!(!yq_stage_can_reemit(&yq(single)));
         }
+        let _read_only = yq_read_only_context::enter();
+        for src in [single, union] {
+            assert_eq!(yq_empty_context_reemit(&yq(src)), None, "`{src}`");
+        }
+        assert!(!yq_stage_can_reemit(&yq(single)));
     }
 
     /// #8112: a variable bound outside the stage reaches the rewrite as the frozen value it was
