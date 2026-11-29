@@ -387,8 +387,8 @@ pub(crate) struct Session<T: Tokens = Values> {
     reads: usize,
     /// jq's `--slurp` loop, until it returns its array ([`Session::with_slurp`]).
     slurp: Option<Slurp>,
-    /// The empty read jq 1.8.2's slurp loop makes after the last file met its end is this call's
-    /// next read ([`Slurp::reads_to_close`]).
+    /// The empty read jq 1.8.2 makes after the last file met its end is the next read: its slurp
+    /// loop's ([`Slurp::reads_to_close`]), or under `--seq` after a mark that broke off (#8123).
     closing: bool,
     /// Where jq 1.7.1's slurp loop returned its array, when it ended before the empty read jq 1.8.2's
     /// makes: at the call that read the last byte of the buffer that met the end and returned a
@@ -762,8 +762,12 @@ impl<T: Tokens> Session<T> {
                                 // the record the rest of the buffer leaves open is wiped and the
                                 // end of input reports nothing. The exception is that reading,
                                 // wipe included: the rest of the buffer is read as not the last,
-                                // and the empty read after it (the file is at its end) is.
+                                // and the empty read after it is. That read closes nothing jq
+                                // 1.7.1 names, whose stream ended here with the file open, and
+                                // jq 1.8.2 keeps a closed file's name: the end of input is placed
+                                // in the file (#7607), as both name it.
                                 reading.read_rest_as_partial();
+                                self.closing = true;
                                 is_last = false;
                             }
                         }
