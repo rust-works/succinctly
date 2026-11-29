@@ -43333,7 +43333,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // all, so such an update keeps the route it had.
     let node_replaced = S::TAG == EvalTag::Yq
         && paths.len() > 1
-        && !(is_alias_sensitive_assign(filter_expr) && !assigns_to_its_own_target(filter_expr));
+        && (!is_alias_sensitive_assign(filter_expr) || assigns_to_its_own_target(filter_expr));
     if node_replaced
         && !descent_sorted
         && !skip_absent_paths
