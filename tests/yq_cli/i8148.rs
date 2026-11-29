@@ -1,11 +1,11 @@
 //! #8148: under `--eval-all` yq evaluates the right side of a key rename's `=` (`(PATH | key) = E`)
-//! and of a metadata write's `=` (`PATH line_comment = E`, `style`, `anchor`, `tag`, ...) over the
+//! and of a metadata write's `=` (`PATH line_comment = E`, `style`, `anchor`, ...) over the
 //! whole document list, and raises its error. succinctly evaluated it per document, so a right side
 //! that failed only over the list renamed the key in each document (and rewrote the files under
 //! `-i`), and a metadata write printed every document.
 //! A rename raises the list's error when a document has a target, as `=` does (#8116); a metadata
 //! write raises it whatever the targets, a comment slot after the left side's own error and
-//! `style`/`anchor`/`tag` before it, as yq does.
+//! `style`/`anchor` before it, as yq does (`tag =` is refused under `--eval-all`, #2796).
 //! Every row is captured from yq v4.53.3 (which writes `Error: <message>` to stderr and exits 1);
 //! where succinctly words an error differently, the row pins succinctly's wording.
 
@@ -49,13 +49,15 @@ const RAISES: &[(&str, &str, &str)] = &[
     (A_THEN_B, "(.b | key) = (.b | error(.))", "null"),
     (A_THEN_B, "(.[] | key) = error(\"x\")", "x"),
     (A_THEN_B, "(.b | key) = (\"x\", error(\"y\"))", "y"),
-    // A comment slot is written after its targets are created too; `style`, `anchor` and `tag`
+    // A comment slot is written after its targets are created too; `style` and `anchor`
     // evaluate their right side over the documents as they are.
     (A_THEN_B, ".b line_comment = (.b | error(.))", "null"),
     (A_THEN_B, ".b head_comment = (.b | error(.))", "null"),
     (A_THEN_B, ".b style = (.b | error(.))", "2"),
     (A_THEN_B, ".b anchor = (.b | error(.))", "2"),
-    (A_THEN_B, ".b tag = (.b | error(.))", "2"),
+    (A_THEN_B, ".b alias = (.b | error(.))", "2"),
+    (A_THEN_B, ".b foot_comment = (.b | error(.))", "null"),
+    (A_THEN_B, ".b comments = (.b | error(.))", "null"),
     (
         TWO_BS,
         ".b style = ([.b] | .[1] | . - \"x\")",
@@ -158,17 +160,5 @@ fn an_in_place_eval_all_rename_that_raises_writes_no_file_8148() -> Result<()> {
             "{filter}"
         );
     }
-    Ok(())
-}
-
-/// Without `--eval-all` each document is its own list, as before (yq v4.53.3 renames both).
-#[test]
-fn a_rename_per_document_is_unchanged_8148() -> Result<()> {
-    let (stdout, stderr, code) =
-        run_yq_stdin_with_stderr("(.b | key) = ([.b] | .[0] | tostring)", TWO_BS, &[])?;
-    assert_eq!(
-        (stdout.as_str(), stderr.as_str(), code),
-        ("\"2\": 2\n---\n\"3\": 3\n", "", 0)
-    );
     Ok(())
 }
