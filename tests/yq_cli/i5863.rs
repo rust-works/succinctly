@@ -34,6 +34,8 @@ const ROWS: &[(&str, &str, &str, &str, i32)] = &[
     ("UTC", ".t | format_datetime(\"2006\")", "2026\n", "", 0),
     ("UTC", ".t | tz(\"UTC\")", "\"2026-01-01T00:00:00Z\"\n", "", 0),
     ("UTC", "with_dtf(\"2006\"; .t)", "\"2026-01-01T00:00:00Z\"\n", "", 0),
+    // #8078: a body that only navigates is the parenthesis of it, with its positions.
+    ("UTC", "with_dtf(\"2006\"; .a) | path", "[\"a\"]\n", "", 0),
     ("UTC", ".t + \"3h\"", "\"2026-01-01T03:00:00Z\"\n", "", 0),
     ("UTC", ".d + \"25h\"", "\"2026-01-02T01:00:00Z\"\n", "", 0),
     ("UTC", ".n + \"1h\"", "\"2026-01-01T11:20:30+05:30\"\n", "", 0),
@@ -133,8 +135,6 @@ const DIVERGENT: &[(&str, &str, &str, &str, i32)] = &[
     ("UTC", "now | type", "\"!!str\"\n", "", 0),
     // yq: "2026-01-01T00:00:00Z3h" (a quoted string is `!!str` in yq, and concatenates)
     ("UTC", ".q + \"3h\"", "\"2026-01-01T03:00:00Z\"\n", "", 0),
-    // yq: ["a"] (a stage after `with_dtf` reads its input's position)
-    ("UTC", "with_dtf(\"2006\"; .a) | path", "[]\n", "", 0),
     // yq: Error: could not parse datetime of [e]: parsing time ".a" as "2006-01-02": cannot parse ".a" as "2006"
     ("UTC", ".e | format_datetime(\"2006\")", "", "Error: could not parse datetime of []: parsing time \".a\" as \"2006-01-02\": cannot parse \".a\" as \"2006\"", 1),
     // yq: "2026-01-01T00:00:00Z1h"

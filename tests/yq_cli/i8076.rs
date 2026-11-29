@@ -290,17 +290,22 @@ fn eval_all_and_documents_8076() -> Result<()> {
 ///   does a call on the owned-value route, here the document root's (yq: `[1,2,3,0,0,0]` for all
 ///   three).
 /// - a call that the reader's decline covers but whose answers the reader never sees, here inside
-///   a collect in a union branch, keeps the per-node call too (yq: `[[1,2,3,0,0,0],5]`, as the
-///   bare-union control below answers in both).
+///   a collect in a union branch, keeps the per-node call too (yq: `[[2,3,4,0,0,0],5]`, as the
+///   bare-union control below answers in both). A body that only navigates (`., 0`) is the
+///   parenthesis of it since #8078, and answers as that control does.
 #[test]
 fn recorded_differences_hold_8076() -> Result<()> {
     for (filter, here) in [
         (
-            "[.x[] | ([.[] | with_dtf(\"2006\"; ., 0)], 5) | select(path | length >= 0)]",
-            "[[1,0,2,0,3,0],5]\n",
+            "[.x[] | ([.[] | with_dtf(\"2006\"; . + 1, 0)], 5) | select(path | length >= 0)]",
+            "[[2,0,3,0,4,0],5]\n",
         ),
         (
-            "[.x[] | ([.[] | (., 0)], 5) | select(path | length >= 0)]",
+            "[.x[] | ([.[] | (. + 1, 0)], 5) | select(path | length >= 0)]",
+            "[[2,3,4,0,0,0],5]\n",
+        ),
+        (
+            "[.x[] | ([.[] | with_dtf(\"2006\"; ., 0)], 5) | select(path | length >= 0)]",
             "[[1,2,3,0,0,0],5]\n",
         ),
     ] {

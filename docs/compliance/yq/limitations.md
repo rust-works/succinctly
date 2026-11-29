@@ -1556,19 +1556,20 @@ The body's stages then differ from yq where the same stages written in the pipe 
 The stages before the call run to the end before the body is read, as before a once-stage: `limit(1; repeat(1) | with_dtf("2006"; ., 0))` under `--jq-extensions` runs `repeat` to its limit, as `limit(1; repeat(1) | (., 0))` does, where the per-node call printed `1`.
 Any other body is still read once per node, which answers the same.
 - **A `map` body** ([#8076](https://github.com/rust-works/succinctly/issues/8076)).
-  `.x | map(with_dtf("2006"; ., 0))` is `[1,2,3,0,0,0]` in yq and `[1,0,2,0,3,0]` here.
+  `.x | map(with_dtf("2006"; . + 1, 0))` is `[2,3,4,0,0,0]` in yq and `[2,0,3,0,4,0]` here.
+  A body that only navigates under a literal layout (`map(with_dtf("2006"; ., 0))`) is the parenthesis of it since [#8078](https://github.com/rust-works/succinctly/issues/8078), and is `[1,2,3,0,0,0]` in both.
   The parser sends a `map` through the walk only for a body whose own stages the walk takes (`yq_map_union_body_over_the_list`), and it does not look into a `with_dtf`, so the call runs once per member.
 - **A stage after the call that reads where a node stands** ([#8076](https://github.com/rust-works/succinctly/issues/8076)).
   The walk collects what the body made, which leaves a value it computed with no position, so a call followed by `path`, `key`, `parent` or a metadata getter (`line`, `style`, ...) keeps the per-node route.
   That holds for a reader anywhere after the call, also after a later walk stage or after the union that holds the call as a branch, and where the empty-context rule runs the stages before a re-emitting one again (`ScopesDeclined`), so `[.x[] | with_dtf("2006"; select(. > 5) | "a") | (., 7) | path]` is `[[]]` here, as on main, and `[[],[]]` in yq.
-  The decline covers every call those stages evaluate, also one whose answers the reader never sees, such as a call inside a collect in a union branch: `[.x[] | ([.[] | with_dtf("2006"; ., 0)], 5) | select(path | length >= 0)]` over `x: [[1, 2, 3]]` is `[[1,0,2,0,3,0],5]` here, as on main, and `[[1,2,3,0,0,0],5]` in yq, as `[.x[] | ([.[] | (., 0)], 5) | select(path | length >= 0)]` is in both.
-  `[.x[] | with_dtf("2006"; ., 0) | path]` is `[["x",0],["x",1],["x",2],[],[],[]]` in yq and `[["x",0],["x",0],["x",1],["x",1],["x",2],["x",2]]` here, and `[.x[0] | (with_dtf("2006"; ., . + 1), 5) | path]` is `[["x",0],["x",0],[]]` in yq and `[[],[],[]]` here.
+  The decline covers every call those stages evaluate, also one whose answers the reader never sees, such as a call inside a collect in a union branch: `[.x[] | ([.[] | with_dtf("2006"; . + 1, 0)], 5) | select(path | length >= 0)]` over `x: [[1, 2, 3]]` is `[[2,0,3,0,4,0],5]` here, as on main, and `[[2,3,4,0,0,0],5]` in yq, as `[.x[] | ([.[] | (. + 1, 0)], 5) | select(path | length >= 0)]` is in both.
+  `[.x[] | with_dtf("2006"; . + 1, 0) | path]` is `[["x",0],["x",1],["x",2],[],[],[]]` in yq and `[["x",0],["x",0],["x",1],["x",1],["x",2],["x",2]]` here (a body that only navigates, `., 0`, answers as in yq since #8078), and `[.x[0] | (with_dtf("2006"; ., . + 1), 5) | path]` is `[["x",0],["x",0],[]]` in yq and `[[],[],[]]` here.
   The reader is the one the owned identity route asks about (`reads_node_position`): a metadata getter counts only as a stage of its own, not inside an operand, and `document_index`, `tag` and `kind` do not count, as the call keeps each node's origin and tag either way.
   A `key` or `path` inside the body is not seen from outside the call, as path context does not look into a `with_dtf`: `[.a.x | with_dtf("2006"; key)]` over `a: {x: 5}` is `["x"]` in yq and `[]` here, on main as well (a body the walk takes reads its nodes, so `with_dtf("2006"; key, 0)` there is `["x",0]` in both).
   Over a missing key such a body still reads no position, on main as well: over `a: {}`, `[.a.x | with_dtf("2006"; key, 0)]` is `["x",0]` in yq and `[0]` here, and `[.a.x | with_dtf("2006"; path, 0)]` is `[["a","x"],0]` in yq and `[[],0]` here.
 - **A write's right side, and a call on the owned-value route.**
   `.y = [.x[] | with_dtf("2006"; ., 0)]` writes `[1,0,2,0,3,0]` here, as `.y = [.x[] | (., 0)]` does ([#8023](https://github.com/rust-works/succinctly/issues/8023)).
-  A call evaluated over an owned value or at the root, where no pipe hands it a list, runs its body on the owned-value route, which has no list walk: `[with_dtf("2006"; .x[] | (., 0))]` is `[1,0,2,0,3,0]` here, as `[1, 2, 3] | [.[] | (., 0)]` is, and `[1,2,3,0,0,0]` in yq.
+  A call evaluated over an owned value or at the root, where no pipe hands it a list, runs its body on the owned-value route, which has no list walk: `[with_dtf("2006"; .x[] | (. + 1, 0))]` is `[2,0,3,0,4,0]` here, as `[1, 2, 3] | [.[] | (. + 1, 0)]` is, and `[2,3,4,0,0,0]` in yq.
 - **A layout that answers nothing over an empty context.**
   Since [#8075](https://github.com/rust-works/succinctly/issues/8075) a call over an empty context answers what its body answers there, under its layout's first answer, as in yq: `[.x[] | select(false) | with_dtf("2006"; "x")]` is `["x"]` and `with_dtf("2006"; [now])` there is `[[]]` in both.
   yq reads the layout over that empty context too, so a layout that reads the node raises `could not get date time format: could not find layout for format_time` there, whatever the body: `select(false) | with_dtf(.fmt; "x")` and `select(false) | with_dtf(.fmt; .)` raise in yq and print nothing here.
@@ -4645,7 +4646,7 @@ Its datetime operators read that text with Go's `time.Parse` under the current l
 - The ordering comparisons read both sides under the `with_dtf` layout.
 
 The local zone is `TZ` or the system zone, as Go's `time.Local` is.
-Every row of the issue is pinned against yq v4.53.3 in `tests/yq_cli/i5863.rs`, among 104 rows captured under `TZ=UTC` and `TZ=Australia/Sydney`; the 10 that differ are the ones listed below.
+Every row of the issue is pinned against yq v4.53.3 in `tests/yq_cli/i5863.rs`, among 104 rows captured under `TZ=UTC` and `TZ=Australia/Sydney`; the 9 that differ are the ones listed below.
 
 **Not reproduced:**
 
