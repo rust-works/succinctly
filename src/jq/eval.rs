@@ -129878,18 +129878,22 @@ mod tests {
             Some(Expr::Error(Some(Box::new(Expr::Builtin(Builtin::Empty)))))
         );
         assert!(yq_stage_can_reemit_in(&yq(single), false));
+        // Both marks are thread-locals, so without std neither is ever on (as for #8096's).
+        #[cfg(feature = "std")]
         {
-            let _write_rhs = yq_write_rhs::enter();
+            {
+                let _write_rhs = yq_write_rhs::enter();
+                for src in [single, union] {
+                    assert_eq!(yq_empty_context_reemit(&yq(src)), None, "`{src}`");
+                }
+                assert!(!yq_stage_can_reemit(&yq(single)));
+            }
+            let _read_only = yq_read_only_context::enter();
             for src in [single, union] {
                 assert_eq!(yq_empty_context_reemit(&yq(src)), None, "`{src}`");
             }
             assert!(!yq_stage_can_reemit(&yq(single)));
         }
-        let _read_only = yq_read_only_context::enter();
-        for src in [single, union] {
-            assert_eq!(yq_empty_context_reemit(&yq(src)), None, "`{src}`");
-        }
-        assert!(!yq_stage_can_reemit(&yq(single)));
     }
 
     /// #8112: a variable bound outside the stage reaches the rewrite as the frozen value it was
