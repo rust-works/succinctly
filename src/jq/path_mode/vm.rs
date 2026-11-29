@@ -815,7 +815,7 @@ fn element(container: &OwnedValue, i: usize) -> OwnedValue {
 }
 
 /// Whether `base` is an array, an object or a string that no other value shares, which `+` then
-/// adds to in place ([`operate`], #8085).
+/// adds to in place ([`add_owned`], #8085).
 ///
 /// The machine compiles `l + r` as jq's `gen_binop` does (`DUP`, `r`, `SWAP`, `l`, the operator),
 /// so once `r` has run, a left operand that `LOADVN` moved out of a fold's state, or that a call
@@ -875,18 +875,32 @@ fn add_in_place(base: &mut OwnedValue, operand: &OwnedValue) {
     }
 }
 
-/// `l op r` for [`Insn::Bin`] and [`Insn::BinK`], which own their left operand: `+` adds to an
-/// `l` no other value shares in place ([`adds_in_place`]), as jq's `f_plus` does once it has
-/// freed its input, so `reduce f as $x ([]; . + [$x])` is linear (#8085); anything else is
-/// `combine`'s answer. A left operand a live fork point still reaches is popped as a copy
-/// ([`Stack::pop`]), so it is shared and taken by `combine`, which leaves it as it was.
+/// Whether [`Insn::Bin`] or [`Insn::BinK`] hands `l op r` to [`add_owned`]: a `+` whose left
+/// operand is an array, an object or a string. Asked before the operand is moved, so a numeric
+/// `+` (and every other operator) takes `combine` exactly as before, with nothing moved or
+/// dropped on its way (#8085).
 #[inline(always)]
-fn operate(op: ArithOp, mut l: OwnedValue, r: &OwnedValue) -> Result<OwnedValue, EvalError> {
-    if matches!(op, ArithOp::Add) && adds_in_place(&l) && adds(&l, r) {
+fn adds_owned(op: ArithOp, l: &OwnedValue) -> bool {
+    matches!(op, ArithOp::Add)
+        && matches!(
+            l,
+            OwnedValue::Array(_) | OwnedValue::Object(_) | OwnedValue::String(_)
+        )
+}
+
+/// `l + r` for an operator instruction that owns its left operand ([`adds_owned`]): added to in
+/// place when no other value holds `l` ([`adds_in_place`]), as jq's `f_plus` does once it has
+/// freed its input, so `reduce f as $x ([]; . + [$x])` is linear (#8085); `combine`'s answer
+/// otherwise. A left operand a live fork point still reaches is popped as a copy
+/// ([`Stack::pop`]), so it is shared and taken by `combine`, which leaves it as it was. Out of
+/// line, so the dispatch loop's numeric `+` does not carry it.
+#[inline(never)]
+fn add_owned(mut l: OwnedValue, r: &OwnedValue) -> Result<OwnedValue, EvalError> {
+    if adds_in_place(&l) && adds(&l, r) {
         add_in_place(&mut l, r);
         return Ok(l);
     }
-    combine(op, &l, r)
+    combine(ArithOp::Add, &l, r)
 }
 
 /// The slots a leaf reads its free variables from, borrowed for the leaf's run (#7977 step 3):
@@ -1852,7 +1866,12 @@ impl<'c, 'e> Vm<'c, 'e> {
             Insn::Bin(op) => {
                 let l = self.data.pop();
                 let r = self.data.pop();
-                let v = operate(*op, l, &r).map_err(raise_eval)?;
+                let v = if adds_owned(*op, &l) {
+                    add_owned(l, &r)
+                } else {
+                    combine(*op, &l, &r)
+                }
+                .map_err(raise_eval)?;
                 self.check_built(&v)?;
                 self.push(v)?;
             }
@@ -1866,7 +1885,12 @@ impl<'c, 'e> Vm<'c, 'e> {
             Insn::BinK(op, k) => {
                 let l = self.data.pop();
                 let r = &code.consts[*k as usize];
-                let v = operate(*op, l, r).map_err(raise_eval)?;
+                let v = if adds_owned(*op, &l) {
+                    add_owned(l, r)
+                } else {
+                    combine(*op, &l, r)
+                }
+                .map_err(raise_eval)?;
                 self.check_built(&v)?;
                 self.push(v)?;
             }
