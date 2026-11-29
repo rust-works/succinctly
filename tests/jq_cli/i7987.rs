@@ -773,3 +773,126 @@ fn the_end_of_a_seq_stream_names_no_file_7987() -> Result<()> {
     }
     Ok(())
 }
+
+/// Step 10a: the `--seq` routes that read a stream whole (a file under 16 KiB, a short pipe, `-s`),
+/// and the walk the `input` queue reads one through, read through the reader model in its `--seq`
+/// mode. These rows moved from jq 1.8.2's answer to jq 1.7.1's (#7971): every expected output was
+/// captured from `/usr/bin/jq` 1.7.1, and each row says what `/opt/homebrew/bin/jq` 1.8.2 prints.
+static WHOLE_SEQ_ROWS: &[Row] = &[
+    // A mark that breaks off keeps the number its last read leaves waiting, and its warning (jq
+    // 1.8.2's empty last call wiped both: `1` alone).
+    (
+        &[],
+        &["--seq", "-c", "."],
+        b"\xef\xbb1 2",
+        (
+            "\u{1e}1\n",
+            "jq: ignoring parse error: Potentially truncated top-level numeric value at EOF at line 1, column 3\n",
+            0,
+        ),
+    ),
+    // `-s` returns the array before the end-of-input check of the value its last byte completed, so
+    // the program runs first and the warning comes after it (jq 1.8.2: the warning first).
+    (
+        &[],
+        &["--seq", "-s", "-c", "error(\"x\")"],
+        b"\x1e1{",
+        (
+            "",
+            "jq: error (at <stdin>:0): x\n\
+             jq: ignoring parse error: Unfinished JSON term at EOF at line 1, column 3\n",
+            5,
+        ),
+    ),
+    // ... and the program's `input` after the array reads that warning (jq 1.8.2: `break`).
+    (
+        &[],
+        &["--seq", "-s", "-c", "[., (try input catch .)]"],
+        b"\x1e1{",
+        (
+            "\u{1e}[[1],\"Unfinished JSON term at EOF at line 1, column 3\"]\n",
+            "",
+            0,
+        ),
+    ),
+    // ... and under `-n` the array comes before it (jq 1.8.2: the fault first).
+    (
+        &[],
+        &[
+            "--seq",
+            "-n",
+            "-s",
+            "-c",
+            "[limit(3; repeat(try [input, input_line_number] catch [., input_line_number]))]",
+        ],
+        b"\x1e1{",
+        (
+            "\u{1e}[[[1],0],[\"Unfinished JSON term at EOF at line 1, column 3\",0],[\"break\",0]]\n",
+            "",
+            0,
+        ),
+    ),
+    // A fault in the read that met the end loses the array's position (both releases agree).
+    (
+        &[],
+        &["--seq", "-s", "-c", "error(\"y\")"],
+        b"\x1e[0,]",
+        (
+            "",
+            "jq: ignoring parse error: Expected another array element at line 1, column 5 (need RS to resync)\n\
+             jq: error (at <unknown>): y\n",
+            5,
+        ),
+    ),
+    // After the end of input the reader has closed the file (jq 1.8.2 keeps naming it).
+    (
+        &[("n.json", b"1 2\n")],
+        &[
+            "--seq",
+            "-n",
+            "-c",
+            "[limit(4; repeat(try [input, input_line_number, input_filename] catch [., input_line_number, input_filename]))]",
+        ],
+        b"",
+        (
+            "\u{1e}[[\"Unfinished abandoned text at EOF at line 2, column 0\",1,\"n.json\"],\
+             [\"break\",0,null],[\"break\",0,null],[\"break\",0,null]]\n",
+            "",
+            0,
+        ),
+    ),
+];
+
+#[test]
+fn the_whole_seq_routes_read_through_the_reader_model_7987() -> Result<()> {
+    for (files, args, stdin, (out, err, code)) in WHOLE_SEQ_ROWS {
+        let dir = tempfile::tempdir()?;
+        for (name, bytes) in *files {
+            std::fs::write(dir.path().join(name), bytes)?;
+        }
+        let mut argv: Vec<&str> = args.to_vec();
+        argv.extend(files.iter().map(|(name, _)| *name));
+        let got = run(dir.path(), &argv, stdin, &[])?;
+        assert_eq!(
+            got,
+            (out.to_string(), err.to_string(), *code),
+            "{argv:?} {stdin:?}"
+        );
+    }
+    Ok(())
+}
+
+/// `SUCCINCTLY_READER_MODEL=0` keeps the old `--seq` reader on these routes until step 10b: the mark
+/// row gives its jq 1.8.2 answer again.
+#[test]
+fn the_switch_selects_the_old_reader_on_the_whole_seq_routes_7987() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let got = run(
+        dir.path(),
+        &["--seq", "-c", "."],
+        b"\xef\xbb1 2",
+        &[("SUCCINCTLY_READER_MODEL", "0")],
+    )?;
+    assert_eq!(got, ("\u{1e}1\n".to_string(), String::new(), 0));
+    Ok(())
+}
