@@ -1,10 +1,14 @@
 //! #8076: yq's `with_dtf(LAYOUT; E)` evaluates `E` once over the **whole** context it is handed
 //! (`withDateTimeFormat`, `operator_datetime.go`, v4.53.3: it sets the layout and returns
 //! `d.GetMatchingNodes(context, E)`), so `E`'s stages run over the list as if they stood in the
-//! pipe: a union in `E` is branch-major over the list (`[.x[] | with_dtf("2006"; ., 0)]` is
-//! `[1,2,3,0,0,0]`, as `[.x[] | (., 0)]` is), and a stage after an empty `select` in `E` answers
-//! once over the empty list. #8028 covered a body that starts with a once-stage; this covers the
-//! rest of the bodies the context-list walk owns.
+//! pipe: a union in `E` is branch-major over the list (`[.x[] | with_dtf("2006"; . + 0, 0)]` is
+//! `[1,2,3,0,0,0]`, as `[.x[] | (. + 0, 0)]` is), and a stage after an empty `select` in `E`
+//! answers once over the empty list. #8028 covered a body that starts with a once-stage; this
+//! covers the rest of the bodies the context-list walk owns.
+//!
+//! Since #8078 a body that only navigates under a literal layout (`., 0`, `"x"`, `[.]`) is the
+//! parenthesis of it and never reaches the call, so the rows here use a body that keeps the call
+//! (`. + 0`, `tostring`, `[.] + []`); one row pins the parenthesis.
 //!
 //! Every row was captured from yq v4.53.3 under `TZ=UTC X=hi`, over `x: [1, 2, 3]`.
 
@@ -18,7 +22,7 @@ const XS: &str = "x: [1, 2, 3]\n";
 const ROWS: &[(&str, &str)] = &[
     // The issue's rows.
     ("[.x[] | with_dtf(\"2006\"; now, now)] | length", "2\n"),
-    ("[.x[] | with_dtf(\"2006\"; ., 0)]", "[1,2,3,0,0,0]\n"),
+    ("[.x[] | with_dtf(\"2006\"; . + 0, 0)]", "[1,2,3,0,0,0]\n"),
     (
         "[.x[] | with_dtf(\"2006\"; select(. > 5) | (strenv(X) + \"a\"))]",
         "[\"hia\"]\n",
@@ -29,7 +33,7 @@ const ROWS: &[(&str, &str)] = &[
     ),
     // More unions in the body, and stages before and after it.
     (
-        "[.x[] | with_dtf(\"2006\"; \"x\", \"y\")]",
+        "[.x[] | with_dtf(\"2006\"; (\"x\" | tostring), \"y\")]",
         "[\"x\",\"x\",\"x\",\"y\",\"y\",\"y\"]\n",
     ),
     ("[.x[] | with_dtf(\"2006\"; . + 1, 0)]", "[2,3,4,0,0,0]\n"),
@@ -38,7 +42,7 @@ const ROWS: &[(&str, &str)] = &[
         "[2,3,4,1,1,1]\n",
     ),
     (
-        "[.x[] | with_dtf(\"2006\"; (1, 2) | (., 10))]",
+        "[.x[] | with_dtf(\"2006\"; (1, 2) | (. + 0, 10))]",
         "[1,1,1,2,2,2,10,10,10,10,10,10]\n",
     ),
     (
@@ -50,7 +54,7 @@ const ROWS: &[(&str, &str)] = &[
         "[1,2,3,0,0,0]\n",
     ),
     (
-        "[.x[] | with_dtf(\"2006\"; (., 0)) | (., 5)]",
+        "[.x[] | with_dtf(\"2006\"; (. + 0, 0)) | (., 5)]",
         "[1,2,3,0,0,0,5,5,5,5,5,5]\n",
     ),
     (
@@ -59,15 +63,15 @@ const ROWS: &[(&str, &str)] = &[
     ),
     // Nested scopes, and one scope after another.
     (
-        "[.x[] | with_dtf(\"2006\"; with_dtf(\"2006\"; ., 0))]",
+        "[.x[] | with_dtf(\"2006\"; with_dtf(\"2006\"; . + 0, 0))]",
         "[1,2,3,0,0,0]\n",
     ),
     (
-        "[.x[] | with_dtf(\"2006\"; (., 0) | with_dtf(\"2006\"; ., 9))]",
+        "[.x[] | with_dtf(\"2006\"; (. + 0, 0) | with_dtf(\"2006\"; . + 0, 9))]",
         "[1,2,3,0,0,0,9,9,9,9,9,9]\n",
     ),
     (
-        "[.x[] | with_dtf(\"2006\"; ., 0) | with_dtf(\"2006\"; ., 9)]",
+        "[.x[] | with_dtf(\"2006\"; . + 0, 0) | with_dtf(\"2006\"; . + 0, 9)]",
         "[1,2,3,0,0,0,9,9,9,9,9,9]\n",
     ),
     // A once-stage in a branch is built once over the list.
@@ -114,15 +118,15 @@ const ROWS: &[(&str, &str)] = &[
     ),
     // A later stage that reads no position leaves the scope taken.
     (
-        "[.x[] | with_dtf(\"2006\"; ., 0) | (., 7)]",
+        "[.x[] | with_dtf(\"2006\"; . + 0, 0) | (., 7)]",
         "[1,2,3,0,0,0,7,7,7,7,7,7]\n",
     ),
     (
-        "[.x[] | (with_dtf(\"2006\"; ., 0), 5)]",
+        "[.x[] | (with_dtf(\"2006\"; . + 0, 0), 5)]",
         "[1,2,3,0,0,0,5,5,5]\n",
     ),
     (
-        "[.x[] | with_dtf(\"2006\"; ., 0) | document_index]",
+        "[.x[] | with_dtf(\"2006\"; . + 0, 0) | document_index]",
         "[0,0,0,0,0,0]\n",
     ),
     // A reader after the call keeps the per-node call, also where the empty-context rule asks
@@ -138,17 +142,25 @@ const ROWS: &[(&str, &str)] = &[
     ),
     ("[.x[] | with_dtf(strenv(NOPE); ., 0)]", "[1,2,3,0,0,0]\n"),
     // Over an empty context, as since #8075.
-    ("[.x[] | select(false) | with_dtf(\"2006\"; ., 0)]", "[0]\n"),
     (
-        "[.x[] | select(false) | with_dtf(\"2006\"; \"x\", \"y\")]",
+        "[.x[] | select(false) | with_dtf(\"2006\"; . + 0, 0)]",
+        "[0]\n",
+    ),
+    (
+        "[.x[] | select(false) | with_dtf(\"2006\"; (\"x\" | tostring), \"y\")]",
         "[\"x\",\"y\"]\n",
     ),
+    // A body that only navigates is the parenthesis of it (#8078), the issue's own row.
+    ("[.x[] | with_dtf(\"2006\"; ., 0)]", "[1,2,3,0,0,0]\n"),
     // A body that reads no list answers the same per node (unchanged).
-    ("[.x[] | with_dtf(\"2006\"; .)]", "[1,2,3]\n"),
-    ("[.x[] | with_dtf(\"2006\"; . + 1)]", "[2,3,4]\n"),
-    ("[.x[] | with_dtf(\"2006\"; [.])]", "[[1],[2],[3]]\n"),
     (
-        "[.x[] | with_dtf(\"2006\"; [., 0])]",
+        "[.x[] | with_dtf(\"2006\"; tostring)]",
+        "[\"1\",\"2\",\"3\"]\n",
+    ),
+    ("[.x[] | with_dtf(\"2006\"; . + 1)]", "[2,3,4]\n"),
+    ("[.x[] | with_dtf(\"2006\"; [. + 0])]", "[[1],[2],[3]]\n"),
+    (
+        "[.x[] | with_dtf(\"2006\"; [. + 0, 0])]",
         "[[1,0],[2,0],[3,0]]\n",
     ),
     (
@@ -156,7 +168,7 @@ const ROWS: &[(&str, &str)] = &[
         "[{\"a\":1},{\"a\":0},{\"a\":2},{\"a\":0},{\"a\":3},{\"a\":0}]\n",
     ),
     // An update runs its right side per node in yq too.
-    (".x[] |= with_dtf(\"2006\"; ., 0)", "{\"x\":[1,2,3]}\n"),
+    (".x[] |= with_dtf(\"2006\"; . + 0, 0)", "{\"x\":[1,2,3]}\n"),
 ];
 
 #[test]
@@ -210,7 +222,7 @@ fn the_body_reads_the_nodes_positions_8076() -> Result<()> {
 fn an_error_in_the_body_discards_the_list_8076() -> Result<()> {
     let got = run(
         &["-o", "json", "-I0"],
-        ".x[0] | with_dtf(\"2006\"; ., error(\"e\"))",
+        ".x[0] | with_dtf(\"2006\"; . + 0, error(\"e\"))",
         XS,
     )?;
     assert_eq!(
@@ -248,7 +260,7 @@ const TWO_DOCS: &str = "x: [1, 2]\nn: a\n---\nx: [3]\nn: b\n";
 const LIST_ROWS: &[(&[&str], &str, &str)] = &[
     (
         &["ea", "-o", "json", "-I0"],
-        "[.x[] | with_dtf(\"2006\"; ., 0)]",
+        "[.x[] | with_dtf(\"2006\"; . + 0, 0)]",
         "[1,2,0,0,3,0]\n",
     ),
     (
@@ -258,12 +270,12 @@ const LIST_ROWS: &[(&[&str], &str, &str)] = &[
     ),
     (
         &["ea", "-o", "json", "-I0"],
-        "with_dtf(\"2006\"; [.])",
+        "with_dtf(\"2006\"; [.] + [])",
         "[{\"x\":[1,2],\"n\":\"a\"},{\"x\":[3],\"n\":\"b\"}]\n",
     ),
     (
         &["-o", "json", "-I0"],
-        "[.x[] | with_dtf(\"2006\"; ., 0)]",
+        "[.x[] | with_dtf(\"2006\"; . + 0, 0)]",
         "[1,2,0,0]\n[3,0]\n",
     ),
 ];
@@ -287,20 +299,24 @@ fn eval_all_and_documents_8076() -> Result<()> {
 ///   `[["x",0],["x",0],[]]`, `[[],[]]`, `[["x",0],["x",1],["x",2],[],[],[]]` and `0 1 2`);
 /// - a `map` body reads the call per member (the parser's `map` rewrite does not look into a
 ///   `with_dtf`), a write's right side reads it per node as it reads a bare union (#8023), and so
-///   does a call on the owned-value route, here the document root's (yq: `[1,2,3,0,0,0]` for all
-///   three).
+///   does a call on the owned-value route, here the document root's (yq: `[2,3,4,0,0,0]` for each).
 /// - a call that the reader's decline covers but whose answers the reader never sees, here inside
-///   a collect in a union branch, keeps the per-node call too (yq: `[[1,2,3,0,0,0],5]`, as the
-///   bare-union control below answers in both).
+///   a collect in a union branch, keeps the per-node call too (yq: `[[2,3,4,0,0,0],5]`, as the
+///   bare-union control below answers in both). A body that only navigates (`., 0`) is the
+///   parenthesis of it since #8078, and answers as that control does.
 #[test]
 fn recorded_differences_hold_8076() -> Result<()> {
     for (filter, here) in [
         (
-            "[.x[] | ([.[] | with_dtf(\"2006\"; ., 0)], 5) | select(path | length >= 0)]",
-            "[[1,0,2,0,3,0],5]\n",
+            "[.x[] | ([.[] | with_dtf(\"2006\"; . + 1, 0)], 5) | select(path | length >= 0)]",
+            "[[2,0,3,0,4,0],5]\n",
         ),
         (
-            "[.x[] | ([.[] | (., 0)], 5) | select(path | length >= 0)]",
+            "[.x[] | ([.[] | (. + 1, 0)], 5) | select(path | length >= 0)]",
+            "[[2,3,4,0,0,0],5]\n",
+        ),
+        (
+            "[.x[] | ([.[] | with_dtf(\"2006\"; ., 0)], 5) | select(path | length >= 0)]",
             "[[1,2,3,0,0,0],5]\n",
         ),
     ] {
@@ -325,24 +341,42 @@ fn recorded_differences_hold_8076() -> Result<()> {
             "[[]]\n",
         ),
         (
-            "[.x[] | with_dtf(\"2006\"; ., 0) | path]",
+            "[.x[] | with_dtf(\"2006\"; . + 1, 0) | path]",
             "[[\"x\",0],[\"x\",0],[\"x\",1],[\"x\",1],[\"x\",2],[\"x\",2]]\n",
         ),
         (
-            ".x[] | with_dtf(\"2006\"; ., 0) | key",
+            ".x[] | with_dtf(\"2006\"; . + 1, 0) | key",
             "0\n0\n1\n1\n2\n2\n",
         ),
-        (".x | map(with_dtf(\"2006\"; ., 0))", "[1,0,2,0,3,0]\n"),
+        (".x | map(with_dtf(\"2006\"; . + 1, 0))", "[2,0,3,0,4,0]\n"),
         (
-            ".y = [.x[] | with_dtf(\"2006\"; ., 0)] | .y",
-            "[1,0,2,0,3,0]\n",
+            ".y = [.x[] | with_dtf(\"2006\"; . + 1, 0)] | .y",
+            "[2,0,3,0,4,0]\n",
         ),
-        ("[with_dtf(\"2006\"; .x[] | (., 0))]", "[1,0,2,0,3,0]\n"),
+        ("[with_dtf(\"2006\"; .x[] | (. + 1, 0))]", "[2,0,3,0,4,0]\n"),
     ] {
         let got = run(&["-o", "json", "-I0"], filter, XS)?;
         assert_eq!(
             (got.0.as_str(), got.1.as_str(), got.2),
             (here, "", 0),
+            "{filter}"
+        );
+    }
+    // #8078: under a literal layout a body that only navigates (`., 0`) is the parenthesis of it,
+    // which answers these as yq v4.53.3 does.
+    for (filter, yq) in [
+        (
+            "[.x[] | with_dtf(\"2006\"; ., 0) | path]",
+            "[[\"x\",0],[\"x\",1],[\"x\",2],[],[],[]]\n",
+        ),
+        (".x[] | with_dtf(\"2006\"; ., 0) | key", "0\n1\n2\n"),
+        (".x | map(with_dtf(\"2006\"; ., 0))", "[1,2,3,0,0,0]\n"),
+        ("[with_dtf(\"2006\"; .x[] | (., 0))]", "[1,2,3,0,0,0]\n"),
+    ] {
+        let got = run(&["-o", "json", "-I0"], filter, XS)?;
+        assert_eq!(
+            (got.0.as_str(), got.1.as_str(), got.2),
+            (yq, "", 0),
             "{filter}"
         );
     }

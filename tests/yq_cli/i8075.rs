@@ -286,7 +286,7 @@ const MAP_ROWS: &[(&str, &str)] = &[
         "[{\"t\":\"hi\"}]\n",
     ),
     (
-        ".x | map(select(false) | with_dtf(\"2006\"; \"x\"))",
+        ".x | map(select(false) | with_dtf(\"2006\"; \"x\" | tostring))",
         "[\"x\"]\n",
     ),
 ];
@@ -302,7 +302,7 @@ const NONEMPTY_ROWS: &[(&str, &str)] = &[
     ("[.x[] | (now + \"1h\")] | length", "3\n"),
     ("[.x[] | {\"t\": now}] | length", "3\n"),
     (
-        "[.x[] | with_dtf(\"2006\"; \"x\")]",
+        "[.x[] | with_dtf(\"2006\"; \"x\" | tostring)]",
         "[\"x\",\"x\",\"x\"]\n",
     ),
     (

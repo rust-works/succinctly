@@ -34,7 +34,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::eval::{
-    apply_compare_op, arith_combine, contains_retrying_pattern_bind,
+    apply_compare_op, arith_combine, contains_retrying_pattern_bind, is_pure_navigation,
     pattern_alternatives_var_names, try_compare_op, yields_at_most_one_value, EvalError,
     EvalSemantics, JqSemantics, YqSemantics,
 };
@@ -3010,6 +3010,44 @@ fn yq_once_wrapper_split(stage: &Expr, env_args_pseudo: bool) -> Option<(Expr, E
         ))
     };
     Some((half(before), half(after)))
+}
+
+/// #8078: `with_dtf(LAYOUT; E)` as the parenthesis `(E)` when `LAYOUT` is a literal and `E` only
+/// navigates ([`is_pure_navigation`]), and the call itself otherwise (`Err`). yq's
+/// `withDateTimeFormat` (`operator_datetime.go`, v4.53.3) reads the layout over the context and
+/// returns `GetMatchingNodes(context, E)`, which is what a parenthesis returns: navigation reads no
+/// layout, and a literal layout cannot raise, so the two are one program, and every route takes it
+/// as the parenthesis (the document's own nodes, with their comments, anchors and alias marks, and
+/// their paths for a write). Over `# head` / `a: &x 1 # c` / `b: *x`, `with_dtf("2006"; .b)` is
+/// `*x` and `with_dtf("2006"; .)` the document as read. A layout that may raise (`$name`, `env(X)`,
+/// `.fmt`, `error(m)`) keeps the call, as does a body that reads one (`format_datetime`, `now`, a
+/// comparison).
+fn yq_with_dtf_that_only_navigates(builtin: Builtin) -> Result<Expr, Builtin> {
+    match builtin {
+        Builtin::WithDtf(layout, body)
+            if matches!(super::eval::unwrap_paren(&layout), Expr::Literal(_))
+                && is_pure_navigation(&body) =>
+        {
+            Ok(Expr::Paren(body))
+        }
+        other => Err(other),
+    }
+}
+
+/// A yq-mode builtin call as the parser keeps it: the parenthesis a navigating `with_dtf` stands
+/// for ([`yq_with_dtf_that_only_navigates`]), else the call with its retrying value argument bound
+/// ([`bind_retrying_value_arg`]) and a union body mapped over the list
+/// ([`yq_map_union_body_over_the_list`]).
+#[inline(never)] // out of line, so its `Result<Expr, Builtin>` temporary does not grow the recursive primary-parse frame (#8078; the #2091 def-nesting canary)
+fn yq_builtin_call(builtin: Builtin, var_stage_once: bool, env_args_pseudo: bool) -> Expr {
+    match yq_with_dtf_that_only_navigates(builtin) {
+        Ok(paren) => paren,
+        Err(builtin) => yq_map_union_body_over_the_list(
+            bind_retrying_value_arg(builtin),
+            var_stage_once,
+            env_args_pseudo,
+        ),
+    }
 }
 
 /// Whether `expr` is, or holds as a stage of its pipes, a stage [`yq_stage_head_once`] answers (a
@@ -7636,8 +7674,8 @@ impl<'a> Parser<'a> {
                                 if shadow_candidate {
                                     Expr::Builtin(builtin)
                                 } else if self.mode == ParserMode::Yq {
-                                    yq_map_union_body_over_the_list(
-                                        bind_retrying_value_arg(builtin),
+                                    yq_builtin_call(
+                                        builtin,
                                         self.in_path_arg == 0,
                                         self.jq_extensions,
                                     )
