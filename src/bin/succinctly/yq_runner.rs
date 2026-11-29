@@ -3877,6 +3877,10 @@ fn is_closed_literal(expr: &Expr) -> bool {
     }
 }
 
+/// Whether the filter was parsed with `--jq-extensions`, whose `{name: v}` spells a key as a bare
+/// identifier the AST keeps as a literal key (#8137): [`KeyShape::of`] then knows nothing.
+static JQ_EXTENSION_KEYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Whether a key spelled `key` would read back as another type than a string if it were written
 /// plain: what go-yaml's encoder quotes a string for (#8137).
 fn key_reads_as_non_string(key: &str) -> bool {
@@ -3901,15 +3905,22 @@ impl KeyShape {
     fn of(expr: &Expr) -> Self {
         match expr {
             Expr::Paren(inner) => Self::of(inner),
-            Expr::Object(entries) => Self::Object(
-                entries
-                    .iter()
-                    .filter_map(|entry| match &entry.key {
-                        ObjectKey::Literal(key) => Some((key.clone(), Self::of(&entry.value))),
-                        ObjectKey::Expr(_) | ObjectKey::Bare => None,
-                    })
-                    .collect(),
-            ),
+            // Under `--jq-extensions` a bare identifier (`{true: 5}`) is a literal key too, which yq
+            // reads as the bool it spells, and the tree cannot tell it from `"true"`.
+            Expr::Object(_) if JQ_EXTENSION_KEYS.load(std::sync::atomic::Ordering::Relaxed) => {
+                Self::Opaque
+            }
+            // A key spelled any other way can have the same text as a literal one (`{"1": 5, 1: 6}`,
+            // `{"1": 5, (1): 6}`, where yq keeps the integer key), so a construction with one says
+            // nothing about its keys.
+            Expr::Object(entries) => entries
+                .iter()
+                .map(|entry| match &entry.key {
+                    ObjectKey::Literal(key) => Some((key.clone(), Self::of(&entry.value))),
+                    ObjectKey::Expr(_) | ObjectKey::Bare => None,
+                })
+                .collect::<Option<Vec<_>>>()
+                .map_or(Self::Opaque, Self::Object),
             Expr::Array(inner) => Self::Array(
                 array_literal_items(inner)
                     .into_iter()
@@ -4031,15 +4042,20 @@ impl WriteTarget {
 /// fill a node, and a later one can replace the node or write the key again as an integer
 /// (`.m["1"] = 5 | .m = {1: 6}`), so [`mark_string_keys`] marks nothing for any other filter,
 /// leaving the key bare as before.
+///
+/// A left side with a `,` in it writes several paths, which can name one key twice, once as an
+/// integer and once as a string (`(.m[1], .m["1"]) += "z"`, where yq keeps the integer key), so
+/// it is not one write either.
 fn is_lone_write(expr: &Expr) -> bool {
-    matches!(
-        strip_parens(expr),
-        Expr::Assign { .. }
-            | Expr::Update { .. }
-            | Expr::CompoundAssign { .. }
-            | Expr::AlternativeAssign { .. }
-            | Expr::Builtin(Builtin::SetPath(..))
-    )
+    let path = match strip_parens(expr) {
+        Expr::Assign { path, .. }
+        | Expr::Update { path, .. }
+        | Expr::CompoundAssign { path, .. }
+        | Expr::AlternativeAssign { path, .. } => path,
+        Expr::Builtin(Builtin::SetPath(..)) => return true,
+        _ => return false,
+    };
+    !jq::walk::any_subexpr(path, &mut |e| matches!(e, Expr::Comma(_)))
 }
 
 /// #8137: mark in `tree` each key the write created from a string the filter spells: a key its
@@ -14744,6 +14760,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         );
     }
 
+    JQ_EXTENSION_KEYS.store(args.jq_extensions, std::sync::atomic::Ordering::Relaxed);
     // Parse the jq program (use Yq mode for extended identifier syntax like kebab-case)
     let mut program = jq::parse_program_with_mode_and_extensions(
         &filter_str,

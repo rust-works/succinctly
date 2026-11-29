@@ -337,6 +337,40 @@ const MULTI_STAGE_ROWS: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// `(filter, input, yq's output)`: one key spelled two ways, by a `,` of paths or by a construction
+/// with a literal and a computed or integer key of the same text, where yq keeps the integer key.
+/// Such a write or construction marks nothing.
+const SAME_TEXT_ROWS: &[(&str, &str, &str)] = &[
+    ("(.m[1], .m[\"1\"]) += \"z\"", "m: {}\n", "m:\n  1: zz\n"),
+    (
+        "(.m[1], .m[\"1\"]) |= . + \"z\"",
+        "m: {}\n",
+        "m:\n  1: zz\n",
+    ),
+    (".m | (.[1], .[\"1\"]) += \"z\"", "m: {}\n", "1: zz\n"),
+    (".m = {\"1\": 5, 1: 6}", "m: {}\n", "m:\n  1: 6\n"),
+    (".m = {\"1\": 5, (1): 6}", "m: {}\n", "m:\n  1: 6\n"),
+    ("{\"1\": 5, 1: 6}", "m: {}\n", "1: 6\n"),
+    ("{\"1\": 5, (1): 6}", "m: {}\n", "1: 6\n"),
+    (".m = {\"true\": 5, true: 6}", "m: {}\n", "m:\n  true: 6\n"),
+    (
+        ".m = {\"1\": 5, \"2\": 6}",
+        "m: {}\n",
+        "m:\n  \"1\": 5\n  \"2\": 6\n",
+    ),
+    ("{\"1\": 5, \"a\": .m}", "m: {}\n", "\"1\": 5\na: {}\n"),
+    (
+        ".m[\"1\"] = 5",
+        "x: &x {1: a}\nm: *x\n",
+        "x: &x {1: 5}\nm: *x\n",
+    ),
+    (
+        ".m[\"1\"] = 5",
+        "m: {}\n---\nm: {1: a}\n",
+        "m:\n  \"1\": 5\n---\nm: {1: 5}\n",
+    ),
+];
+
 /// `(filter, yq's output)` on `a: 1`: a construction's string-literal keys, and `{1: 5}`, whose
 /// key yq types as an integer.
 const CONSTRUCTED_ROWS: &[(&str, &str)] = &[
@@ -377,6 +411,26 @@ fn a_key_the_mapping_held_keeps_its_spelling_8137() -> Result<()> {
 #[test]
 fn a_pipe_of_writes_leaves_an_integer_key_bare_8137() -> Result<()> {
     assert_rows(MULTI_STAGE_ROWS)
+}
+
+#[test]
+fn one_key_spelled_two_ways_is_left_as_yq_writes_it_8137() -> Result<()> {
+    assert_rows(SAME_TEXT_ROWS)?;
+    let (stdout, code) = run_yq_stdin(r#".m["1"] = 5"#, "m: {}\n---\nm: {1: a}\n", &["ea"])?;
+    assert_eq!(
+        (stdout.as_str(), code),
+        ("m:\n  \"1\": 5\n---\nm: {1: 5}\n", 0),
+        "ea"
+    );
+    // `--jq-extensions` spells a key as a bare identifier, which yq (`{true: 5}`, no flag) reads as
+    // the bool it names; the construction marks nothing.
+    let (stdout, code) = run_yq_stdin(".m = {true: 5}", "m: {}\n", &["--jq-extensions"])?;
+    assert_eq!(
+        (stdout.as_str(), code),
+        ("m:\n  true: 5\n", 0),
+        "--jq-extensions"
+    );
+    Ok(())
 }
 
 #[test]
