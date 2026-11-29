@@ -16707,8 +16707,19 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                     let after_bom = original.starts_with(b"\xEF\xBB\xBF");
                     refuse_yaml_complex_keys_for_inplace(&original, first, after_bom)?;
                 }
-                std::fs::write(first, &output)
-                    .with_context(|| format!("failed to write to file: {first}"))?;
+                // #8172: a first file holding no document `--doc` selects keeps its bytes.
+                let first_holds_selected_doc = args.document.is_none()
+                    || match input_sources.first() {
+                        Some(source) if source.4 == 0 => {
+                            !eval_all_documents(std::slice::from_ref(source), args.document)?
+                                .is_empty()
+                        }
+                        _ => false,
+                    };
+                if first_holds_selected_doc {
+                    std::fs::write(first, &output)
+                        .with_context(|| format!("failed to write to file: {first}"))?;
+                }
             }
         }
     } else if let Some(split_expr) = split_expr.as_ref() {
