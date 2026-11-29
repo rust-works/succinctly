@@ -4269,6 +4269,65 @@ impl CommentTree {
         }
     }
 
+    /// This node as the dense `Object` tree it stands for, so that a key or a child can be
+    /// written into it: a silent mapping is materialized, and a `Leaf` (what a node a write
+    /// created has) becomes an `Object` with the same metadata and no members, which reads the
+    /// same (#8137). A node that is already an `Array` is left as it is.
+    fn as_object_tree(&mut self) {
+        match self {
+            Self::Silent(SilentKind::Object) => self.materialize(),
+            Self::Leaf(meta) => {
+                *self = Self::Object(core::mem::take(meta), Box::default(), KeyMap::default());
+            }
+            _ => {}
+        }
+    }
+
+    /// Record that object field `key`'s key is a string a filter wrote (#8137), the same fact
+    /// [`KEY_STYLE_STRING`] records for a quoted key `-P` stripped, so a key spelled like
+    /// another type (`"1"`, `"true"`) is quoted and reads back as a string. A key that already
+    /// has a quoting, a tag or an alias keeps it.
+    pub fn mark_key_as_string(&mut self, key: &str) {
+        self.as_object_tree();
+        if let Self::Object(_, _, keys) = self {
+            let meta = keys.entry_or_default(key.to_string());
+            if meta.style.is_empty() && meta.tag.is_none() && meta.alias.is_none() {
+                meta.style = KEY_STYLE_STRING;
+            } // patchcov: coverage tolerate-line reason="unreachable from the yq runner: it marks only a key the node did not hold, and the tree has no quoting, tag or alias for one (#8137)"
+        } // patchcov: coverage tolerate-line reason="unreachable from the yq runner: it marks only where the value is an object, whose tree `as_object_tree` made an `Object` (#8137)"
+    }
+
+    /// The subtree for object key `key`, mutably, adding an empty one when the node has none
+    /// (#8137): see [`Self::mark_key_as_string`]. `None` for a node that is an `Array`.
+    pub fn field_mut_or_insert(&mut self, key: &str) -> Option<&mut Self> {
+        self.as_object_tree();
+        match self {
+            Self::Object(_, fields, _) => {
+                Some(fields.entry(key.to_string()).or_insert_with(Self::empty))
+            }
+            _ => None, // patchcov: coverage tolerate-line reason="unreachable from the yq runner: it asks only where the value is an object, whose tree is never an array (#8137)"
+        }
+    }
+
+    /// The subtree for slot `i` of an array of `len` elements, mutably, filling a node that has
+    /// no subtree per element with empty ones first (#8137). `None` for a node that is an
+    /// `Object`, or an `Array` whose subtrees do not number `len`.
+    pub fn item_mut_or_fill(&mut self, i: usize, len: usize) -> Option<&mut Self> {
+        match self {
+            Self::Silent(SilentKind::Array) => {
+                *self = Self::Array(MetaBox::empty(), vec![Self::empty(); len]);
+            }
+            Self::Leaf(meta) => {
+                *self = Self::Array(core::mem::take(meta), vec![Self::empty(); len]);
+            }
+            _ => {}
+        }
+        match self {
+            Self::Array(_, items) if items.len() == len => items.get_mut(i),
+            _ => None, // patchcov: coverage tolerate-line reason="unreachable from the yq runner: an array value never has an object tree, nor an array one of another length (#8137)"
+        }
+    }
+
     /// Everything the tree holds about object field `key`'s *key* (its quoting, anchor, tag and
     /// own-line comment), or `None` if this isn't an `Object` or the key has no entry (#5003).
     pub fn key_meta(&self, key: &str) -> Option<&KeyMeta> {
