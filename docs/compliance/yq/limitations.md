@@ -1387,10 +1387,11 @@ Still different:
 
 yq's `deleteChildOperator` resolves its target over the whole document list, walks the matches back to front, deletes each from its parent, and stops at the first match with no parent, which it removes from the list.
 A document root is such a match, so `yq ea 'del(.)'` and `yq ea 'del(..)'` over `a: 1` / `b: 2` (one file or two) print `a: 1`, and `ea -i` writes that to the first file.
-A union is branch-major over the list, so `del(., .a)` deletes `.a` of every kept document and removes the last one, while `del(.a, .)` removes the last document and keeps every `.a`.
-A literal has no parent either: `del(1, .a)` deletes every `.a`, and `del(.a, 1)` deletes nothing.
-`succinctly yq` answers this walk (`delete_together`) for a target whose union branches are literals or chains of `.`, keys, indexes, `.[]` and `..` without a slice (`yq_del_walks_together`), and the kept documents print through the `--eval-all` owned-value route, which drops their comments, anchors and flow style (#4380): `yq ea 'del(.)'` over `{a: 1}` / `{b: 2}` prints `{a: 1}`, `succinctly yq` prints `a: 1`.
-Still different: a root-matching target outside that set (a `select`, a slice, a union inside a pipe, `first(..)`, `.a // .`, `parent`) is answered as before, document by document, so `yq ea 'del(select(true))'` keeps all but the last document where `succinctly yq` deletes all of them.
+A union is branch-major over the list, so the walk meets its last branch's matches first: `del(1, .)` removes the last document, and `del(., 1)` stops at the literal, which has no parent either, and keeps every document.
+`succinctly yq` answers this walk (`delete_together`) only for a target whose union branches are all literals or chains of `.` and `..` (`yq_del_walk_removes_last`), over a list of distinct documents.
+The kept documents go through the `--eval-all` owned-value route, which writes no comment, anchor or flow style (#4380), and `ea -i` writes them to disk that way: `yq ea -i 'del(.)'` over `# lead` / `x: &a {p: 1}  # tail` / `y: *a` / `---` / `q: 1` writes `# lead`, `x: &a {p: 1} # tail` and `y: *a`, while `succinctly yq` writes `x:` / `  p: 1` / `y:` / `  p: 1`, with the anchor expanded and the comments gone.
+Still different: any other root-matching target keeps the per-document answer and deletes every document, so `yq ea 'del(select(true))'`, `del(., .a)`, `del(.c.x, .)` and `del(.. | .a, .)` keep documents that `succinctly yq` deletes.
+`yq ea -i 'del(.)'` over an empty first file and `a: 1` / `b: 2` in two more writes `a: 1` to the empty file, where `succinctly yq` stops on the empty input.
 The rows are pinned against yq v4.53.3 in `tests/yq_cli/i8105.rs`.
 
 ### `!=` reads its operands read-only under `--eval-all` ([#7179](https://github.com/rust-works/succinctly/issues/7179))

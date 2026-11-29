@@ -84636,88 +84636,49 @@ pub fn yq_target_selects_by_node_metadata(target: &Expr, with_calls: bool) -> bo
     any
 }
 
-/// Whether `expr` only navigates its input (#4380, #8105): `.`, keys, indexes (also a bracket key
-/// `.["a"]` and a spelled integer key `.s[0x1]`, #2126, #7999), `.[]`, `..`, and a slice when
-/// `slices` holds, joined by pipes. The `--eval-all` gate's `navigates_only` with `slices`.
-#[doc(hidden)]
-pub fn yq_navigates_only(expr: &Expr, slices: bool) -> bool {
-    match expr {
-        Expr::Identity
-        | Expr::Field(_)
-        | Expr::Index { .. }
-        | Expr::Iterate
-        | Expr::RecursiveDescent => true,
-        Expr::Slice { .. } => slices,
-        Expr::Optional(inner) | Expr::Paren(inner) => yq_navigates_only(inner, slices),
-        Expr::Pipe(stages) => stages.iter().all(|stage| yq_navigates_only(stage, slices)),
-        Expr::IndexExpr { .. } => expr
-            .literal_bracket_key()
-            .map(|(target, _)| target)
-            .or_else(|| expr.spelled_int_bracket().map(|(target, ..)| target))
-            .is_some_and(|target| yq_navigates_only(target, slices)),
-        _ => false,
-    }
-}
-
-/// A member of a `del()` target that [`yq_del_walk_members`] places in yq's delete walk (#8105).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum YqDelMember {
-    /// A literal: its node has no parent, so the walk stops at it and removes no document.
-    Literal,
-    /// A chain of `.` and `..` only: its first match in every document is the document's root.
-    Root,
-    /// A chain that steps down at least once: every match has a parent.
-    Step,
-}
-
-/// The members of a `del()` target, its top-level union's branches in order with their kind, when
-/// yq's delete walk over an `--eval-all` context list can be placed for each of them, else `None`
-/// (#8105).
+/// Where yq's delete walk over an `--eval-all` context list of documents stops for a `del()` of
+/// `target`, when every branch of its top-level union is a literal or a chain of only `.` and `..`
+/// (#8105): `Some(true)` when the last branch is such a chain, which removes the last document,
+/// `Some(false)` when it is a literal, which removes none, and `None` for any other target.
 ///
 /// yq's `deleteChildOperator` (`operator_delete.go`, v4.53.3) resolves the target over the whole
 /// list, walks the matches back to front, deletes each from its parent, and at the first match with
-/// no parent removes that node from the context and stops. A union is branch-major over the list,
-/// so the walk meets every match of a later branch before any of an earlier one. A branch is placed
-/// when it is a literal or a chain that only navigates ([`yq_navigates_only`]) without a slice: a
-/// slice answers a fresh node with no parent (`CreateReplacement`), so `yq ea 'del(., .[0:1])'`
-/// keeps every document. Anything else (a `select`, a slice, a union inside a pipe, `first(..)`,
-/// `.a // .`) is not placed.
-pub(crate) fn yq_del_walk_members(target: &Expr) -> Option<Vec<(YqDelMember, &Expr)>> {
+/// no parent removes that node from the context and stops. A union is branch-major over the list, so
+/// the walk meets the last branch's matches first. A chain of `.` and `..` answers every document's
+/// root, which has no parent, the last document's last of all; a literal has no parent and is no
+/// document of the list. Either way the walk stops at the first match it meets and deletes nothing
+/// before it: `yq ea 'del(.)'` over `a: 1` / `b: 2` prints `a: 1`, and `del(., 1)` prints both.
+/// A branch that steps down (`.a`), `.?` (whose match yq does not remove: `yq ea 'del(.?)'` keeps
+/// every document), a slice or anything else is not placed, so the target keeps the per-document
+/// answer.
+pub(crate) fn yq_del_walk_removes_last(target: &Expr) -> Option<bool> {
     fn root(expr: &Expr) -> bool {
         match expr {
             Expr::Identity | Expr::RecursiveDescent => true,
-            Expr::Optional(inner) | Expr::Paren(inner) => root(inner),
+            Expr::Paren(inner) => root(inner),
             Expr::Pipe(stages) => stages.iter().all(root),
             _ => false,
         }
     }
-    fn push<'e>(expr: &'e Expr, members: &mut Vec<(YqDelMember, &'e Expr)>) -> Option<()> {
-        let member = match unwrap_paren(expr) {
-            Expr::Comma(branches) => return branches.iter().try_for_each(|b| push(b, members)),
-            Expr::Literal(_) => YqDelMember::Literal,
-            chain if yq_navigates_only(chain, false) && root(chain) => YqDelMember::Root,
-            chain if yq_navigates_only(chain, false) => YqDelMember::Step,
-            _ => return None,
-        };
-        members.push((member, unwrap_paren(expr)));
-        Some(())
+    match unwrap_paren(target) {
+        Expr::Comma(branches) => {
+            let mut last = None;
+            for branch in branches.iter() {
+                last = Some(yq_del_walk_removes_last(branch)?);
+            }
+            last
+        }
+        Expr::Literal(_) => Some(false),
+        chain if root(chain) => Some(true),
+        _ => None,
     }
-    let mut members = Vec::new();
-    push(target, &mut members)?;
-    Some(members)
 }
 
 /// Whether an `--eval-all` `del()` of `target` is answered by yq's delete walk over the whole list
-/// rather than document by document (#8105): its members are placed ([`yq_del_walk_members`]) and
-/// one of them stops the walk, a literal or a chain that answers a document root. `yq ea 'del(.)'`
-/// over `{a: 1}` / `{b: 2}` removes only the last document and prints `{a: 1}`.
+/// rather than document by document ([`yq_del_walk_removes_last`], #8105).
 #[doc(hidden)]
 pub fn yq_del_walks_together(target: &Expr) -> bool {
-    yq_del_walk_members(target).is_some_and(|members| {
-        members
-            .iter()
-            .any(|(member, _)| *member != YqDelMember::Step)
-    })
+    yq_del_walk_removes_last(target).is_some()
 }
 
 /// Hands `found` each `select` or `if` condition in `target` that chooses among nodes (#8054): not

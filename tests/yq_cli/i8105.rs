@@ -25,35 +25,28 @@ const ROWS: &[(&[&str], &str, &str, &str)] = &[
     (&["ea"], "del(.)", MIXED, "a:\n  x: 1\nk: 2\n---\n- 1\n- b: 2\n"),
     (&["ea"], "del(..)", MIXED, "a:\n  x: 1\nk: 2\n---\n- 1\n- b: 2\n"),
     (&["ea"], "del(select(di == 0))", FOUR, "b: 2\n---\nc: 3\n---\nd: 4\n"),
-    // A union is branch-major over the list: the matches of the members after the root are
-    // deleted first, and the ones before it are kept.
-    (&["ea"], "del(.a, .)", FOUR, "a: 1\n---\nb: 2\n---\nc: 3\n"),
-    (&["ea"], "del(., .a)", FOUR, "{}\n---\nb: 2\n---\nc: 3\n"),
-    (&["ea"], "del(.c, ., .a)", FOUR, "{}\n---\nb: 2\n---\nc: 3\n"),
-    (&["ea"], "del(.a, ., .b)", FOUR, "a: 1\n---\n{}\n---\nc: 3\n"),
-    (&["ea"], "del(.zz, .)", FOUR, "a: 1\n---\nb: 2\n---\nc: 3\n"),
-    (&["ea"], "del(., .[\"a\"])", FOUR, "{}\n---\nb: 2\n---\nc: 3\n"),
-    (&["ea"], "del(., .[])", FOUR, "{}\n---\n{}\n---\n{}\n"),
-    (&["ea"], "del(., .[])", MIXED, "{}\n---\n[]\n"),
-    (&["ea"], "del(.[], .)", FOUR, "a: 1\n---\nb: 2\n---\nc: 3\n"),
-    (&["ea"], "del(.. | .., .a?)", MIXED, "k: 2\n---\n- 1\n- b: 2\n"),
+    // A union is branch-major over the list, so the walk meets its last branch's matches first.
+    (&["ea"], "del(., ..)", FOUR, "a: 1\n---\nb: 2\n---\nc: 3\n"),
+    (&["ea"], "del(1, .)", FOUR, "a: 1\n---\nb: 2\n---\nc: 3\n"),
+    (&["ea"], "del(null, .)", FOUR, "a: 1\n---\nb: 2\n---\nc: 3\n"),
     // A literal has no parent either: the walk stops at it and removes no document.
-    (&["ea"], "del(1)", FOUR, FOUR),
-    (&["ea"], "del(.a, 1)", FOUR, FOUR),
-    (&["ea"], "del(1, .a)", FOUR, "{}\n---\nb: 2\n---\nc: 3\n---\nd: 4\n"),
-    (
-        &["ea"],
-        "del(null, .b, .c)",
-        FOUR,
-        "a: 1\n---\n{}\n---\n{}\n---\nd: 4\n",
-    ),
+    (&["ea"], "del(., 1)", FOUR, FOUR),
+    (&["ea"], "del(\"x\")", FOUR, FOUR),
+    // A trailing `---` is an empty document of its own, and the one that goes.
+    (&["ea"], "del(.)", "k: 1\n---\nj: 2\n---\n", "k: 1\n---\nj: 2\n"),
     // The delete hands the rest of the pipe the documents it kept, still the whole list.
     (&["ea"], "del(.) | [.]", FOUR, "- a: 1\n- b: 2\n- c: 3\n"),
+    (&["ea"], "del(.) | del(.)", FOUR, "a: 1\n---\nb: 2\n"),
     (&["ea"], "select(di < 2) | del(.)", FOUR, "a: 1\n"),
+    (
+        &["ea"],
+        ".a = 1 | del(.)",
+        FOUR,
+        "a: 1\n---\nb: 2\na: 1\n---\nc: 3\na: 1\n",
+    ),
     // Without `--eval-all` each document is a context of its own, and goes.
     (&[], "del(.)", FOUR, ""),
     (&[], "del(..)", FOUR, ""),
-    (&[], "del(., .a)", FOUR, ""),
 ];
 
 #[test]
@@ -65,17 +58,6 @@ fn an_eval_all_delete_removes_only_the_last_matched_document_8105() -> Result<()
             (*want, 0),
             "{flags:?} {filter:?} over {stdin:?}: {err}"
         );
-    }
-    Ok(())
-}
-
-/// yq resolves every member before it deletes: a key on a sequence fails the delete, also when the
-/// walk stops before it meets that member's matches.
-#[test]
-fn an_eval_all_delete_fails_when_a_member_fails_8105() -> Result<()> {
-    for filter in ["del(.a, .)", "del(., .a)", "del(.a, 1)"] {
-        let (out, err, code) = run_yq_stdin_with_stderr(filter, MIXED, &["ea"])?;
-        assert_eq!((out.as_str(), code), ("", 1), "{filter}: {err}");
     }
     Ok(())
 }
@@ -107,11 +89,7 @@ fn an_eval_all_delete_across_files_keeps_the_first_8105() -> Result<()> {
 /// yq does.
 #[test]
 fn an_eval_all_inplace_delete_writes_the_kept_documents_8105() -> Result<()> {
-    for (filter, want) in [
-        ("del(.)", "a: 1\n---\nb: 2\na: 3\n---\nc: 3\n"),
-        ("del(., .a)", "{}\n---\nb: 2\n---\nc: 3\n"),
-        ("del(.b, .)", "a: 1\n---\nb: 2\na: 3\n---\nc: 3\n"),
-    ] {
+    for filter in ["del(.)", "del(1, .)"] {
         let inputs = files(&["a: 1\n", "b: 2\na: 3\n", "c: 3\n---\na: 4\n"])?;
         let paths: Vec<_> = inputs.iter().map(NamedTempFile::path).collect();
         let (out, err, code) = run_yq_files(filter, &paths, &["ea", "-i"])?;
@@ -122,9 +100,46 @@ fn an_eval_all_inplace_delete_writes_the_kept_documents_8105() -> Result<()> {
             .collect::<std::io::Result<_>>()?;
         assert_eq!(
             written,
-            [want, "b: 2\na: 3\n", "c: 3\n---\na: 4\n"],
+            [
+                "a: 1\n---\nb: 2\na: 3\n---\nc: 3\n",
+                "b: 2\na: 3\n",
+                "c: 3\n---\na: 4\n"
+            ],
             "{filter}"
         );
+    }
+    Ok(())
+}
+
+/// A known limitation: the kept documents go through the `--eval-all` owned-value route (#4380),
+/// which writes no comment, anchor or flow style. yq v4.53.3 writes
+/// `# lead\nx: &a {p: 1} # tail\ny: *a\nz: [1, 2]\n` here; the values are the same.
+#[test]
+fn an_eval_all_inplace_delete_drops_the_kept_presentation_8105() -> Result<()> {
+    let inputs = files(&["# lead\nx: &a {p: 1}  # tail\ny: *a\nz: [1, 2]\n---\nq: 1\n"])?;
+    let paths: Vec<_> = inputs.iter().map(NamedTempFile::path).collect();
+    let (out, err, code) = run_yq_files("del(.)", &paths, &["ea", "-i"])?;
+    assert_eq!((out.as_str(), code), ("", 0), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(paths[0])?,
+        "x:\n  p: 1\ny:\n  p: 1\nz:\n  - 1\n  - 2\n"
+    );
+    Ok(())
+}
+
+/// A target with a branch that steps down keeps the per-document answer. yq resolves `.[-1]` on
+/// the `~` document and fails, so `ea -i` writes nothing; so does succinctly.
+#[test]
+fn an_eval_all_delete_that_steps_down_keeps_the_per_document_answer_8105() -> Result<()> {
+    for (text, filter) in [
+        ("k: 1\n---\n~\n", "del(., .[-1])"),
+        ("~\n---\nk: 1\n", "del(.[-1], .)"),
+    ] {
+        let inputs = files(&[text])?;
+        let paths: Vec<_> = inputs.iter().map(NamedTempFile::path).collect();
+        let (_, err, code) = run_yq_files(filter, &paths, &["ea", "-i"])?;
+        assert_eq!(code, 1, "{filter}: {err}");
+        assert_eq!(std::fs::read_to_string(paths[0])?, text, "{filter}");
     }
     Ok(())
 }

@@ -309,8 +309,8 @@ pub fn eval_all_matches_per_document(expr: &Expr) -> bool {
     }
     match expr {
         // #8105: not a `del()` that yq's delete walk answers over the whole list (`.`, `..`): it
-        // stops at the last document root it matches and keeps the documents before it, which no
-        // document answers on its own.
+        // stops at the last document root and keeps the documents before it, which no document
+        // answers on its own.
         Expr::Builtin(Builtin::Del(path)) => {
             navigates_only(path) && !succinctly::jq::yq_del_walks_together(path)
         }
@@ -356,7 +356,24 @@ fn is_origin_select(stage: &Expr) -> bool {
 
 /// `.`, fields, indexes, slices, `.[]` and `..`, however they are chained.
 fn navigates_only(expr: &Expr) -> bool {
-    succinctly::jq::yq_navigates_only(expr, true)
+    match expr {
+        Expr::Identity
+        | Expr::Field(_)
+        | Expr::Index { .. }
+        | Expr::Slice { .. }
+        | Expr::Iterate
+        | Expr::RecursiveDescent => true,
+        Expr::Optional(inner) | Expr::Paren(inner) => navigates_only(inner),
+        Expr::Pipe(stages) => stages.iter().all(navigates_only),
+        // #2126: a `del()` argument keeps `.["a"]` as a bracket on its target: navigation too. So
+        // is a spelled integer key (`.s[0x1]`, `.m[01]`, #7999), a field or an index by the node.
+        Expr::IndexExpr { .. } => expr
+            .literal_bracket_key()
+            .map(|(target, _)| target)
+            .or_else(|| expr.spelled_int_bracket().map(|(target, ..)| target))
+            .is_some_and(navigates_only),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -655,6 +672,7 @@ mod tests {
             "del(.[0])",
             // #8105: a step down first, so no match is a document root.
             "del(.a | ..)",
+            "del(.?)",
             // #4380: a test of the document's origin in front of the same stages.
             "select(fi == 1)",
             "select(fi == 0) | select(di == 0)",
@@ -688,7 +706,7 @@ mod tests {
             ".a + 1",
             "del(.a, .b)",
             "del(.a | length)",
-            // #8105: a delete that can match a document root.
+            // #8105: a delete that matches a document root.
             "del(.)",
             "del(..)",
             "select(fi == 1) | del(.)",

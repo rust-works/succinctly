@@ -181,10 +181,10 @@ pub use eval::{
     yq_condition_reads_differently_on_owned, yq_condition_shape_needs, yq_owned_document,
     OwnedDocumentShape,
 };
-// #8054: whether a yq write target selects by node metadata; #4380, #8105: whether an expression only
-// navigates, and whether an `--eval-all` `del()` is answered over the whole list.
+// #8054: whether a yq write target selects by node metadata; #8105: whether an `--eval-all` `del()` is
+// answered over the whole list.
 #[doc(hidden)]
-pub use eval::{yq_del_walks_together, yq_navigates_only, yq_target_selects_by_node_metadata};
+pub use eval::{yq_del_walks_together, yq_target_selects_by_node_metadata};
 #[doc(hidden)]
 pub use glob::yq_match_key;
 // #6560: the CLI's switch for reading `$ENV` once; `std` only, like the `thread_local!` behind it.
