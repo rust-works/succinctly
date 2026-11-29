@@ -80,6 +80,16 @@ const RAISES: &[(&str, &str, &str)] = &[
         ".r.x += (.b | error(.))",
         "Cannot index array with string \"x\"",
     ),
+    // The list's error is raised, not the one a document raises on its own run. The right side
+    // reads path context, so succinctly evaluates it for the `5` before the write: that run fails
+    // on its own empty list (`index [-1] out of range`).
+    (
+        "5\n---\nb: 2\n---\nb: 3\n",
+        ".r = ([.b] | error(.[-1]) | key)",
+        "3",
+    ),
+    // The document `select` skips raises `2` when succinctly runs it again by itself.
+    (TWO_BS, "select(.b == 3).r = ([.b] | error(.[-1]))", "3"),
 ];
 
 #[test]
@@ -133,6 +143,32 @@ fn an_eval_all_assignment_without_a_target_raises_nothing_8116() -> Result<()> {
         assert_eq!(
             (stdout.as_str(), stderr.as_str(), code),
             (*output, "", 0),
+            "{filter} {input:?}"
+        );
+    }
+    Ok(())
+}
+
+/// `(input, filter, message)`: a known gap, recorded in `docs/compliance/yq/limitations.md` and
+/// tracked by #8149. No document has a target, so yq v4.53.3 exits 0 with every document unchanged
+/// (but for a `zz: []` the left side `.zz[]` creates); succinctly raises the right side's error, as
+/// it did before #8116. A fix for #8149 moves these rows to `WRITES`.
+const RAISES_WITHOUT_A_TARGET_8149: &[(&str, &str, &str)] = &[
+    // A left side that selects nothing.
+    (TWO_BS, "select(.b == 9).r = error(\"x\")", "x"),
+    (TWO_BS, "(.. | select(. == 9)) = error(\"x\")", "x"),
+    // A right side that reads path context (`key`), over an empty iteration and over scalars.
+    (TWO_BS, ".zz[] = (.b | key | error(.))", "b"),
+    ("5\n---\n6\n", ".r = ([.] | error(.[-1]) | key)", "6"),
+];
+
+#[test]
+fn an_eval_all_assignment_without_a_target_can_still_raise_8149() -> Result<()> {
+    for (input, filter, message) in RAISES_WITHOUT_A_TARGET_8149 {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, input, &["--eval-all"])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.trim_end(), code),
+            ("", format!("Error: {message}").as_str(), 1),
             "{filter} {input:?}"
         );
     }

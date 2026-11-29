@@ -26068,7 +26068,7 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
         let _installed = match (&outputs, &list_error) {
             (Some(outputs), _) => Some(yq_together_rhs::enter(outputs.clone())),
             (None, Some(list_error)) => Some(yq_together_rhs::enter_error(list_error.clone())),
-            (None, None) => None,
+            (None, None) => None, // patchcov: coverage tolerate-line reason="unreachable from input: it needs the list's right side to answer with an output that cannot be converted, and --eval-all decodes and depth-checks every document before this walk (#8116)"
         };
         let walked = collect_yq_context::<S, V>(
             core::slice::from_ref(stage),
