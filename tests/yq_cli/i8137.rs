@@ -3,7 +3,7 @@
 //! `"2021-01-01"`, `""`) is quoted, as yq quotes it, and reads back as a string key. It
 //! used to print bare (`.m["1"] = 5` over `m: {a: 1}` was `m: {a: 1, 1: 5}`), an integer key once
 //! read back. A key the mapping already held keeps its own spelling, and an integer index makes
-//! an integer key. Every row was captured from yq v4.53.3.
+//! an integer key. Every row was captured from yq v4.53.3; `APPENDED_ROWS` alone pins a gap.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -441,6 +441,84 @@ const EMPTY_VALUE_ROWS: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// `(filter, input, yq's output)`: the walk over the written document. A merge keeps a held key and
+/// writes no key it was told to skip (`*=?`), a copy keeps the copied node's own keys, a step the
+/// writer cannot follow (an integer over a mapping, `0x0` over a sequence) leaves what is below it
+/// as it was, and a sequence the write creates, or one with nothing to carry, is marked by slot.
+const WALK_ROWS: &[(&str, &str, &str)] = &[
+    (".m *=? {\"1\": 5, \"a\": 2}", "m: {a: 1}\n", "m: {a: 2}\n"),
+    (".m *=? {\"1\": 5}", "m: ~\n", "m: {}\n"),
+    (".m *= {\"1\": 9}", "m: {\"1\": a}\n", "m: {\"1\": 9}\n"),
+    (".m *= {\"1\": 9}", "m: {'1': a}\n", "m: {'1': 9}\n"),
+    (
+        ".m *= {\"1\": 9, \"2\": 3}",
+        "m:\n  \"1\": a\n",
+        "m:\n  \"1\": 9\n  \"2\": 3\n",
+    ),
+    (
+        ".m *=n {\"1\": 9, \"2\": 3}",
+        "m: {\"1\": a}\n",
+        "m: {\"1\": a, \"2\": 3}\n",
+    ),
+    (".m[\"1\"] = .m.a", "m: {a: 1}\n", "m: {a: 1, \"1\": 1}\n"),
+    (
+        ".m[\"1\"] = .j",
+        "m:\n  a: 1\nj:\n  true: x\n",
+        "m:\n  a: 1\n  \"1\":\n    true: x\nj:\n  true: x\n",
+    ),
+    (".m[1][\"1\"] = 5", "m: {1: {1: x}}\n", "m: {1: {1: 5}}\n"),
+    (
+        ".m[1][\"1\"] = 5",
+        "m:\n  1:\n    \"1\": x\n",
+        "m:\n  1:\n    \"1\": 5\n",
+    ),
+    (".a[0x0][\"1\"] = 5", "a: [{1: x}]\n", "a: [{1: 5}]\n"),
+    (
+        ".m.x[0][\"1\"] = 5",
+        "m: {a: 1}\n",
+        "m: {a: 1, x: [{\"1\": 5}]}\n",
+    ),
+    (
+        ".m.x[0][\"1\"] = 5",
+        "m:\n  a: 1\n",
+        "m:\n  a: 1\n  x:\n    - \"1\": 5\n",
+    ),
+    (
+        ".a[0][\"1\"] = 5",
+        "a:\n  - x: 1\n",
+        "a:\n  - x: 1\n    \"1\": 5\n",
+    ),
+    (
+        ".a[][\"1\"] = 5",
+        "a:\n  - x: 1\n  - 1: y\n",
+        "a:\n  - x: 1\n    \"1\": 5\n  - 1: 5\n",
+    ),
+    (".[0][\"1\"] = 5", "- x: 1\n", "- x: 1\n  \"1\": 5\n"),
+    (
+        ".[][\"1\"] = 5",
+        "- x: 1\n- 1: y\n",
+        "- x: 1\n  \"1\": 5\n- 1: 5\n",
+    ),
+    (
+        ".a[0][\"1\"] = 5",
+        "m: 1 # c\na:\n  - x: 1\n",
+        "m: 1 # c\na:\n  - x: 1\n    \"1\": 5\n",
+    ),
+    (".a[\"0\"][\"1\"] = 5", "a: [{1: x}]\n", "a: [{1: 5}]\n"),
+    (
+        ".a[\"0\"][\"1\"] = 5",
+        "a:\n  - \"1\": x\n",
+        "a:\n  - \"1\": 5\n",
+    ),
+];
+
+/// `(filter, input, output here)`: `+=` appending a construction to a sequence marks nothing, so the
+/// appended key stays bare, where yq prints `"1":` (the gap `limitations.md` records).
+const APPENDED_ROWS: &[(&str, &str, &str)] = &[
+    (".m += {\"1\": 5}", "m: [1]\n", "m: [1, {1: 5}]\n"),
+    (".m += {\"1\": 5}", "m:\n  - 1\n", "m:\n  - 1\n  - 1: 5\n"),
+];
+
 /// `(filter, yq's output)` on `a: 1`: a construction's string-literal keys, and `{1: 5}`, whose
 /// key yq types as an integer.
 const CONSTRUCTED_ROWS: &[(&str, &str)] = &[
@@ -505,6 +583,16 @@ fn a_repeated_key_or_a_sequence_construction_marks_nothing_8137() -> Result<()> 
 #[test]
 fn a_construction_that_can_yield_nothing_marks_nothing_8137() -> Result<()> {
     assert_rows(EMPTY_VALUE_ROWS)
+}
+
+#[test]
+fn the_walk_marks_only_the_keys_the_write_created_8137() -> Result<()> {
+    assert_rows(WALK_ROWS)
+}
+
+#[test]
+fn a_construction_appended_to_a_sequence_marks_nothing_8137() -> Result<()> {
+    assert_rows(APPENDED_ROWS)
 }
 
 #[test]
