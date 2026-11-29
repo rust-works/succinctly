@@ -363,6 +363,44 @@ fn every_document_and_eval_all_8142() -> Result<()> {
     Ok(())
 }
 
+/// Spellings and right sides that take other branches of the same route: `?` and parentheses on a
+/// path, two dropped writes in a row, an index step on the outer path, paths of equal length, an
+/// `op=` whose right side is read again, and a right side that raises only when read again.
+#[test]
+fn other_spellings_and_reread_right_sides_8142() -> Result<()> {
+    let o = "{\"1\":5}";
+    for (filter, expected) in [
+        ("(.m?, .m[1]?) = .o", mix(o, D, "null", S)),
+        ("(.m, (.m[1])) = .o", mix(o, D, "null", S)),
+        ("(.m, .m[0], .m[1]) = .o", mix(o, D, "null", S)),
+        (
+            "(.m, .o) = 1",
+            "{\"m\":1,\"o\":1,\"d\":{\"b\":{\"x\":1}},\"n\":null,\"s\":\"str\"}\n".to_string(),
+        ),
+        (
+            "(.d, .d.b) += .o",
+            mix(M, "{\"b\":{\"x\":1},\"1\":5}", "null", S),
+        ),
+    ] {
+        assert_json(filter, MIX, &[], &expected)?;
+    }
+    assert_json(
+        "(.m[0], .m[0].k) = .o",
+        "{\"m\":[{\"k\":1},\"q\"],\"o\":{\"1\":5}}\n",
+        &[],
+        "{\"m\":[{\"1\":5},\"q\"],\"o\":{\"1\":5}}\n",
+    )?;
+    // yq: "cannot get keys of !!str".
+    let (out, err, code) = run_yq_stdin_with_stderr(
+        "(.m, .m[1]) = (.m[0] | keys)",
+        "{\"m\":[{\"a\":1},\"q\"]}\n",
+        &["-o", "json", "-I0"],
+    )?;
+    assert_eq!((out.as_str(), code), ("", 1), "{err}");
+    assert!(err.contains("has no keys"), "{err}");
+    Ok(())
+}
+
 /// jq's `=`, `|=` and `op=` write each path in turn over the document the earlier ones wrote, so
 /// `succinctly jq` keeps jq 1.7.1's answers (captured from jq 1.7.1).
 #[test]
