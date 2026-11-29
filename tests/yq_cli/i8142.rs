@@ -35,33 +35,78 @@ fn a_write_under_a_replaced_node_is_lost_8142() -> Result<()> {
         // The issue's row, and its mirror (already right).
         ("(.m, .m[1]) = .o", mix(o, D, "null", S)),
         ("(.m[1], .m) = .o", mix(o, D, "null", S)),
-        // Through `.[]`, `select`, a negative index and an index past the end.
-        ("(.m, .m[]) = .o", mix(o, D, "null", S)),
-        ("(.m, (.m[] | select(. == \"q\"))) = .o", mix(o, D, "null", S)),
+        // An index the input resolves.
         ("(.m, .m[0]) = [\"a\"]", mix("[\"a\"]", D, "null", S)),
-        ("(.m, .m[-1]) = [\"a\",\"b\"]", mix("[\"a\",\"b\"]", D, "null", S)),
-        ("(.m, .m[5]) = .o", mix(o, D, "null", S)),
-        // A null, a scalar and an absent container the first write replaces.
+        // A null and a scalar the first write replaces.
         ("(.n, .n.k) = .o", mix(M, D, o, S)),
         ("(.s, .s.k) = .o", mix(M, D, "null", o)),
         (
-            "(.zz, .zz.k) = .o",
-            "{\"m\":[\"p\",\"q\"],\"o\":{\"1\":5},\"d\":{\"b\":{\"x\":1}},\"n\":null,\"s\":\"str\",\"zz\":{\"1\":5}}\n"
+            "(.o, .o[\"1\"]) = [1]",
+            "{\"m\":[\"p\",\"q\"],\"o\":[1],\"d\":{\"b\":{\"x\":1}},\"n\":null,\"s\":\"str\"}\n"
                 .to_string(),
         ),
-        ("(.o, .o[\"1\"]) = [1]", "{\"m\":[\"p\",\"q\"],\"o\":[1],\"d\":{\"b\":{\"x\":1}},\"n\":null,\"s\":\"str\"}\n".to_string()),
         // The root.
         ("(., .m) = 1", "1\n".to_string()),
         ("(.m, .) = 1", "1\n".to_string()),
-        // Three levels, in either order.
+        // Three levels where the outer write wins anyway.
         ("(.d, .d.b, .d.b.x) = 3", mix(M, "3", "null", S)),
-        ("(.d.b, .d, .d.b.x) = {\"x\": 2}", mix(M, "{\"x\":2}", "null", S)),
         // `op=` writes in order: a write under the replaced node is lost, one before it lands.
-        ("(.d, .d.b) += {\"c\": 1}", mix(M, "{\"b\":{\"x\":1},\"c\":1}", "null", S)),
-        ("(.d.b, .d) += {\"c\": 1}", mix(M, "{\"b\":{\"x\":1,\"c\":1},\"c\":1}", "null", S)),
-        ("(.d, .d[]) += {\"z\": 1}", mix(M, "{\"b\":{\"x\":1},\"z\":1}", "null", S)),
+        (
+            "(.d, .d.b) += {\"c\": 1}",
+            mix(M, "{\"b\":{\"x\":1},\"c\":1}", "null", S),
+        ),
+        (
+            "(.d.b, .d) += {\"c\": 1}",
+            mix(M, "{\"b\":{\"x\":1,\"c\":1},\"c\":1}", "null", S),
+        ),
     ] {
         assert_json(filter, MIX, &[], &expected)?;
+    }
+    Ok(())
+}
+
+/// Recorded gaps (#8142's second review), pinned at main's answer so a change is deliberate: the
+/// detached-target route takes only one level of nesting between plain fields and non-negative
+/// indexes the input resolves, with the outer target in the input, no alias table, no `select` or
+/// descent in the path, no `--eval-all` `|=`, and an update body that reads no position or
+/// metadata. Each row is followed by yq v4.53.3's answer.
+#[test]
+fn nestings_outside_the_route_keep_mains_answer_gap_8142() -> Result<()> {
+    let d = "d: {b: {x: 1}}\n";
+    for (filter, input, expected) in [
+        // yq: m {"1":5}.
+        ("(.m, .m[]) = .o", MIX, mix("{\"1\":{\"1\":5}}", D, "null", S)),
+        ("(.m, (.m[] | select(. == \"q\"))) = .o", MIX, mix("{\"1\":{\"1\":5}}", D, "null", S)),
+        // yq: m ["a","b"].
+        ("(.m, .m[-1]) = [\"a\",\"b\"]", MIX, mix("[\"a\",[\"a\",\"b\"]]", D, "null", S)),
+        // yq: m {"1":5}.
+        ("(.m, .m[5]) = .o", MIX, mix("{\"1\":5,\"5\":{\"1\":5}}", D, "null", S)),
+        // yq: zz {"1":5}.
+        (
+            "(.zz, .zz.k) = .o",
+            MIX,
+            "{\"m\":[\"p\",\"q\"],\"o\":{\"1\":5},\"d\":{\"b\":{\"x\":1}},\"n\":null,\"s\":\"str\",\"zz\":{\"1\":5,\"k\":{\"1\":5}}}\n".to_string(),
+        ),
+        // yq: d {"x":2}.
+        ("(.d.b, .d, .d.b.x) = {\"x\": 2}", MIX, mix(M, "{\"x\":2,\"b\":{\"x\":{\"x\":2}}}", "null", S)),
+        // yq: d {"z":1}.
+        ("(.d, .d[]) |= {\"z\": 1}", MIX, mix(M, "{\"z\":{\"z\":1}}", "null", S)),
+        // yq: {"a":1,"zz":{"k":null,"c":1}}.
+        ("(.zz, .zz.k) += {\"c\": 1}", "a: 1\n", "{\"a\":1,\"zz\":{\"k\":{\"c\":1},\"c\":1}}\n".to_string()),
+        // yq: {"d":0}.
+        ("(.d.b.x, .d) |= (parent | path | length)", d, "{\"d\":{\"b\":{\"x\":1}}}\n".to_string()),
+        // yq: {"m":5,"r":{"v":5}}.
+        ("(.m, .m.a.v) = 5", "m: {a: &x {v: 1}}\nr: *x\n", "{\"m\":5,\"r\":{\"v\":1}}\n".to_string()),
+    ] {
+        assert_json(filter, input, &[], &expected)?;
+    }
+    // yq: {"b":{"x":1},"z":1} and {"d":[1]}; main raises.
+    for (filter, input) in [
+        ("(.d, .d[]) += {\"z\": 1}", MIX),
+        ("(.d, .d.b, .d.b.x) = [1]", d),
+    ] {
+        let (_, _, code) = run_yq_stdin_with_stderr(filter, input, &["-o", "json", "-I0"])?;
+        assert_eq!(code, 1, "{filter}");
     }
     Ok(())
 }
@@ -78,7 +123,6 @@ fn an_update_runs_its_targets_last_to_first_8142() -> Result<()> {
             "(.d, .d.b) |= {\"q\": .}",
             "{\"q\":{\"b\":{\"q\":{\"x\":1}}}}",
         ),
-        ("(.d, .d[]) |= {\"z\": 1}", "{\"z\":1}"),
         ("(.d, .d.b) |= .", D),
     ] {
         assert_json(filter, MIX, &[], &mix(M, d, "null", S))?;

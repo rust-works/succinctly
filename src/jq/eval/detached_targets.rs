@@ -8,16 +8,18 @@
 //! turn instead resolved `.m[1]` against the new mapping and wrote `m: {"1": {"1": 5}}`.
 //!
 //! succinctly writes by path, so this module tells a write loop which of its paths stand under
-//! a path written before them, and keeps the detached copy such a write goes to: the document as
-//! it stood just before the earlier write replaced the node. The write still runs there, since
-//! yq runs it on the detached node (`(.d, .d.b.x) += {"c": 1}` raises for the integer `x`), but
-//! nothing it writes reaches the result.
+//! a path written before them, and keeps the detached copy such a write goes to: the replaced
+//! node's value just before the earlier write. The write still runs there, since yq runs it on the
+//! detached node (`(.d, .d.b.x) += {"c": 1}` raises for the integer `x`), but nothing it writes
+//! reaches the result.
 //!
 //! An earlier write detaches what is under it only when it changed the value: yq's `UpdateFrom`
 //! returns at once when the new value is the node itself (`(.a, .a.b) |= .`), and a value equal
-//! to the old one keeps the write below it landing as it did before. Only a path of plain fields
-//! and indexes can stand over another; one through `.[]`, a slice or anything else is left to
-//! the write loop as it was.
+//! to the old one keeps the write below it landing as it did before. Only the nestings
+//! [`nests_safely`] accepts take this route (one level, plain fields and non-negative indexes the
+//! input resolves, the outer path present in the input); the callers add the conditions on the
+//! path expression and the update body (`yq_detach_safe`). Every other set of paths keeps the
+//! write loop as it was.
 
 use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;

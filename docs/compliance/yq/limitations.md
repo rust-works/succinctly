@@ -2711,15 +2711,19 @@ A comma of nested paths, which is not a descent, follows yq's own order since #8
 
 yq collects the target nodes of `=`, `|=` and `op=` first and then updates each node in place, replacing its children with copies of the new value's.
 A write to a node that stood under one an earlier write replaced lands in the detached old subtree and is lost: `(.m, .m[1]) = .o` over `m: [p, q]` / `o: {"1": 5}` writes `m: {"1": 5}`.
-`succinctly yq` writes by path, so it now finds the paths that stand under an earlier one of plain fields and indexes, and runs their writes on a copy of the document as it stood before that write, which raises what yq raises there (`(.d, .d.b.x) += {"c": 1}` over `d: {b: {x: 1}}` adds a map to the integer `x`) and is then dropped.
-`=` and `op=` write in the order the targets are named and `|=` last to first, as yq does, so `(.d, .d.b) |= .b` over `d: {b: {x: 1}}` is `d: null`.
-Where the nesting can show, `|=` creates its missing targets in the named order first, so the keys keep yq's order.
+`succinctly yq` writes by path, so for one narrow shape it now runs such a write on a copy of the replaced node's old value, which raises what yq raises there (`(.d, .d.b.x) += {"c": 1}` over `d: {b: {x: 1}}` adds a map to the integer `x`) and is then dropped.
+The shape: one level of nesting between paths of plain fields and non-negative indexes that the input resolves, the outer path present in the input, no anchors or aliases in the document, no `select` or descent in the path, and for `|=` a body that reads no position or metadata (`path`, `parent`, `key`, `line`, `tag`, ...) outside an `--eval-all` run.
+In that shape `=` and `op=` write in the order the targets are named and `|=` last to first, as yq does, so `(.d, .d.b) |= .b` over `d: {b: {x: 1}}` is `d: null`, and `|=` creates its missing targets in the named order first.
 An update whose body writes below its node or passes it on (`.b.p = 9`, `select(..)`) answers the node itself, which yq leaves in place with its children, so such an update writes its targets as before.
-Still different:
+Every other assignment writes its paths in turn, as before, and differs from yq where the nesting shows (each pinned in `tests/yq_cli/i8142.rs`):
+- a nested path through `.[]`, `select` or a descent, a negative index, or an index past the end (`(.m, .m[]) = .o` and `(.m, .m[5]) = .o` over `m: [p, q]` write `m: {"1": {"1": 5}}` and `m: {"1": 5, "5": {"1": 5}}`, where yq writes `m: {"1": 5}`);
+- an outer path the input lacks (`(.zz, .zz.k) += {"c": 1}` over `a: 1` writes `zz: {k: {c: 1}, c: 1}`, where yq writes `zz: {k: null, c: 1}`);
+- two levels of nesting (`(.d, .d.b, .d.b.x) = [1]` over `d: {b: {x: 1}}` raises, where yq writes `d: [1]`);
+- a document with an alias into the replaced node (`(.m, .m.a.v) = 5` over `m: {a: &x {v: 1}}` / `r: *x` leaves `r: {v: 1}`, where yq writes `r: {v: 5}`);
+- an update body that reads its position (`(.d.b.x, .d) |= (parent | path | length)` is `d: {b: {x: 1}}`, where yq answers `d: 0`), and an `--eval-all` `|=`, which yq applies to a nested target once per document.
+Within the shape, still different:
 - a write that leaves the node's value equal to what it was is not taken to replace it, so what stands under it is still written: yq keeps the node only when the new value is the node itself (`(.d, .d.b) |= .`), and replaces it for an equal value read from elsewhere (`(.a, .a.b) = .c` over `a: {b: 0}` / `c: {b: 0}` is `a: {b: 0}` in yq and `a: {b: {b: 0}}` here, as before);
-- a path that writes the node it reads (`(.d, .d.b.x) = .d`) is yq's self-reference, which yq answers with a copy of the node holding an empty copy of itself (`d: {b: {x: {b: {x: {}}}}}`); the write here lands under the new value, as before;
-- a path through `.[]` or a slice, or with an index the document does not resolve, is not recognised as standing over another, and its writes keep the order they had (a negative index is resolved first, so `.m[-1]` stands over `.m[1][0]` for a two-element `m`);
-- a write under a node replaced inside the detached copy itself sees that copy as the write before it left it, where yq sees the node before that write.
+- a path that writes the node it reads (`(.d, .d.b.x) = .d`) is yq's self-reference, which yq answers with a copy of the node holding an empty copy of itself (`d: {b: {x: {b: {x: {}}}}}`); the write here lands under the new value, as before.
 
 ### String interpolation with a multi-valued `\(...)` slot — yq takes the first value only
 
