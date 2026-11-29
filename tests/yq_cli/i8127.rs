@@ -284,7 +284,8 @@ fn a_comment_only_file_stays_a_document_where_yq_reads_one_8127() -> Result<()> 
     Ok(())
 }
 
-/// A known difference: under `-N`, `--eval-all` prints no line for a later file's `---` document.
+/// A known difference (#8154): under `-N`, `--eval-all` prints no line for a later file's `---`
+/// document.
 /// yq v4.53.3 prints `a: 1` and a blank line here. The `null` this run used to read from the blank
 /// file printed that line by accident; the same run without that file never did.
 #[test]

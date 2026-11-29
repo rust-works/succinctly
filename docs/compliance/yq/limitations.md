@@ -7765,7 +7765,7 @@ A first file that starts with a byte-order mark is read the same way, a CSV or T
 `succinctly yq` follows those rules (`eval_all_reads_no_document`), pinned against yq v4.53.3 in `tests/yq_cli/i8127.rs`.
 
 Still different:
-- Under `-N`, a later file's `---` document prints no line, where yq prints a blank one: `yq ea -N .` over `a: 1` and `---` prints `a: 1` and a blank line, and `succinctly yq` prints `a: 1`.
+- Under `-N`, a later file's `---` document prints no line, where yq prints a blank one ([#8154](https://github.com/rust-works/succinctly/issues/8154)): `yq ea -N .` over `a: 1` and `---` prints `a: 1` and a blank line, and `succinctly yq` prints `a: 1`.
   With a blank or byte-order-mark comment file also in the list, the `null` once read from that file printed the line by accident, so `yq ea -N .` over `a: 1`, a blank file and `---` now prints `a: 1` alone.
 - A later file's `---` / `---` is one document, where yq reads two.
 - A later file whose content follows a comment and a Unicode line break (`# c`, U+2028, `b: 2`) is a `null` document, where yq reads the mapping after the break.
