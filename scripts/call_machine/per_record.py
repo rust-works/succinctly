@@ -63,9 +63,9 @@ SWITCH = "SUCCINCTLY_CALL_MACHINE"
 
 
 def switched_on(env):
-    """Whether `env` (None: this process's) turns the machine on, as `succinctly jq` reads it."""
-    value = (env if env is not None else os.environ).get(SWITCH, "")
-    return value not in ("", "0")
+    """Whether `env` (None: this process's) turns the machine on, as `succinctly jq` reads it: on
+    unless the variable is `0` (#7977 step 6 made it the default)."""
+    return (env if env is not None else os.environ).get(SWITCH) != "0"
 
 
 def run(path, env, args, log=None):

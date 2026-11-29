@@ -40,8 +40,8 @@
 //! `[range(1e6)]` is built in one pass and `first(.[])` still stops after one element.
 //!
 //! The machine runs only once a caller turns it on ([`super::set_call_machine`]; the CLI does so
-//! for `SUCCINCTLY_CALL_MACHINE`, #7961). Off, the default, [`decide`] is never asked and nothing
-//! here runs.
+//! unless `SUCCINCTLY_CALL_MACHINE=0`, #7977 step 6, #7961). Off, the library's default, [`decide`]
+//! is never asked and nothing here runs.
 //!
 //! A program is compiled once, by [`decide`], and the [`Compiled`] code it answers is what [`run`]
 //! runs. The code owns what it holds and nothing in it changes as it runs, so a run whose route is
@@ -2769,8 +2769,8 @@ fn self_recursive(program: &Expr) -> bool {
 }
 
 /// Whether the machine is on for this process ([`set_switched_on`]); off until a caller turns it
-/// on. The library reads no environment: the CLI turns it on from `SUCCINCTLY_CALL_MACHINE`
-/// (`jq_runner/call_machine.rs`, #7961).
+/// on. The library reads no environment: the CLI turns it on unless `SUCCINCTLY_CALL_MACHINE=0`
+/// (`jq_runner/call_machine.rs`, #7961, #7977 step 6).
 static ON: AtomicBool = AtomicBool::new(false);
 
 /// Whether the machine is on. Everything that could hand a program to the machine asks this

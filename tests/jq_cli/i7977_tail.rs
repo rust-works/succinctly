@@ -29,7 +29,7 @@ fn run(filter: &str, on: bool, dir: &Path) -> Result<(String, String, i32, Strin
             if on {
                 command.env(SWITCH, "1");
             } else {
-                command.env_remove(SWITCH);
+                command.env(SWITCH, "0");
             }
             command
         },

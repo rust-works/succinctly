@@ -11,6 +11,7 @@ Every environment variable succinctly reads, what it accepts, and what it change
 | [`SUCCINCTLY_SIMD`](#succinctly_simd)                     | Library (YAML, JSON indexing, x86_64) | `scalar`/`sse2`/`sse4.2`/`avx2` | Best detected level           |
 | [`SUCCINCTLY_SVE2`](#succinctly_sve2)                     | Library (JSON indexing, ARM)          | Exactly `1`                     | NEON kernels                  |
 | [`SUCCINCTLY_PRESERVE_INPUT`](#succinctly_preserve_input) | `succinctly jq`                       | `1` or `true`                   | jq-compatible formatting      |
+| [`SUCCINCTLY_CALL_MACHINE`](#succinctly_call_machine)     | `succinctly jq`                       | `0` turns it off                | Call machine on               |
 | [`NO_COLOR`](#no_color)                                   | `succinctly jq`, `succinctly yq`      | Any non-empty value             | Color if stdout is a terminal |
 | [`JQ_COLORS`](#jq_colors)                                 | `succinctly jq`                       | Eight `:`-separated SGR fields  | Built-in color scheme         |
 | [`JQ_LIBRARY_PATH`](#jq_library_path)                     | `succinctly jq`                       | `:`-separated directories       | `-L` paths, else defaults     |
@@ -220,6 +221,30 @@ SUCCINCTLY_PRESERVE_INPUT=1 succinctly jq . input.json
 ```
 
 See [CLI Guide → Output Formatting](../guides/cli.md#output-formatting) for what changes.
+
+### `SUCCINCTLY_CALL_MACHINE`
+
+`succinctly jq` runs a program that holds a recursive `def` on a call machine (ADR-0032, #7977), which keeps its
+calls and backtracking points on stacks of its own on the heap, as jq 1.7.1 does, instead of on the native stack.
+It is on by default; `SUCCINCTLY_CALL_MACHINE=0` turns it off for the run, and any other value, empty included,
+leaves it on. It is read once, when the run starts.
+
+With it off, such a program runs on the shipped evaluators, which recurse natively: a recursion past a few
+thousand levels is refused with `exceeded maximum recursion depth` where jq answers, and some recursive shapes cost
+more time than in jq. Both routes give jq's answers within their limits; the differences are recorded in
+[docs/compliance/jq/limitations.md](../compliance/jq/limitations.md) ("Recursive `def`s" and "The call machine's
+bounds"). The switch exists to measure the two routes against each other with one binary (#7961), and as a way
+back while the machine is new.
+
+`succinctly yq` never runs the machine, and a jq program with no recursive `def`, or one using a form the machine
+does not run yet (`?//`, `last`, `input`, `inputs`, `input_line_number`, the path forms such as `path`, `getpath`,
+`del` and `tostream`, assignments and updates), runs on the shipped evaluators whatever the variable says.
+
+```bash
+succinctly jq -n 'def f($n): if $n == 0 then 0 else 1 + f($n - 1) end; f(1000000)'   # 1000000
+SUCCINCTLY_CALL_MACHINE=0 succinctly jq -n \
+  'def f($n): if $n == 0 then 0 else 1 + f($n - 1) end; f(1000000)'                 # exceeded maximum recursion depth
+```
 
 ### `NO_COLOR`
 

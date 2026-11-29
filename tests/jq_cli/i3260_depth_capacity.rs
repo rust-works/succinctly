@@ -50,6 +50,11 @@
 //! and by no CI leg. A coverage build (`cfg(coverage)`) measures and prints without holding the
 //! numbers to a floor: its frames are instrumented, and it is neither build kind.
 //!
+//! The gauge measures the shipped evaluators, so every probe runs with the call machine off
+//! (`SUCCINCTLY_CALL_MACHINE=0`). Since #7977's step 6 the machine takes these shapes by default
+//! and keeps their calls off the native stack, so it has no such depth; the shipped evaluators'
+//! frames still bound yq mode, `=0` and the jq programs the machine declines.
+//!
 //! A raised floor is fine when a change shrinks a frame for good. A lowered one needs the
 //! capacities re-measured on every build kind in the table, and the reason in the commit.
 
@@ -57,7 +62,7 @@ use std::io::Write;
 
 use anyhow::Result;
 
-use crate::run_jq_full;
+use crate::run_jq_shipped;
 
 /// One recursion shape: its program at a depth, what that answers, and its floors.
 struct Shape {
@@ -121,7 +126,7 @@ const SHAPES: [Shape; 4] = [
 /// above all, fails the test where it stands.
 fn answers(shape: &Shape, depth: u32) -> Result<bool> {
     let program = shape.template.replace("DEPTH", &depth.to_string());
-    let (out, err, code) = run_jq_full(&["-nc", &program], None)?;
+    let (out, err, code) = run_jq_shipped(&["-nc", &program], None)?;
     if code == 5 && out.is_empty() && err.ends_with("exceeded maximum recursion depth\n") {
         return Ok(false);
     }

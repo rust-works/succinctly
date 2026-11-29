@@ -658,6 +658,22 @@ fn run_jq_full(args: &[&str], input: Option<&str>) -> Result<(String, String, i3
     Ok((stdout, stderr, exit_code))
 }
 
+/// [`run_jq_full`] on the shipped evaluators, with the call machine off
+/// (`SUCCINCTLY_CALL_MACHINE=0`): for a test that pins what they answer, or
+/// how they refuse, for a program with a recursive `def` the machine would
+/// take by default since #7977's step 6.
+fn run_jq_shipped(args: &[&str], input: Option<&str>) -> Result<(String, String, i32)> {
+    let (output, exit_code) = spawn_jq_with_env(
+        args,
+        "SUCCINCTLY_CALL_MACHINE",
+        "0",
+        input.map(str::as_bytes),
+    )?;
+    let stdout = String::from_utf8(output.stdout)?;
+    let stderr = String::from_utf8(output.stderr)?;
+    Ok((stdout, stderr, exit_code))
+}
+
 /// Spawns `succinctly jq <args>`, writing `stdin_input` when `Some` -- the
 /// one place every direct-binary jq invocation in this file builds its
 /// `Command`, so a future change to how the subcommand is invoked (a new
@@ -26348,6 +26364,10 @@ fn test_self_call_nested_in_sibling_calls_args_is_installed_1371() -> Result<()>
 /// stack-overflow abort -- confirmed this exact shape aborts without the
 /// fix (`d1` and `d2` each individually complete at n=11000, only the
 /// composed call errors).
+///
+/// The shipped evaluators' guard, so it runs with the call machine off
+/// (`run_jq_shipped`): since #7977's step 6 the machine takes this program by
+/// default and answers it as jq 1.7.1 does (`tests/jq_cli/i7977_step6.rs`).
 #[test]
 #[cfg_attr(
     coverage,
@@ -26356,7 +26376,7 @@ fn test_self_call_nested_in_sibling_calls_args_is_installed_1371() -> Result<()>
               scripts/deep-recursion-tests.sh runs it in the deep-recursion CI leg"
 )]
 fn test_composed_recursion_across_two_defs_errors_not_aborts_1371() -> Result<()> {
-    let (stdout, stderr, code) = run_jq_full(
+    let (stdout, stderr, code) = run_jq_shipped(
         &[
             "-c",
             "def d2(n): if n == 0 then 0 else 1 + d2(n-1) end; \
@@ -26907,6 +26927,10 @@ fn test_thickly_wrapped_self_recursive_def_prints_without_aborting_1371() -> Res
 /// would let this succeed at any depth (nothing about call *count* alone
 /// exceeds a few thousand here), where the real structural-frame guard
 /// correctly refuses it.
+///
+/// The shipped evaluators' guard, so it runs with the call machine off
+/// (`run_jq_shipped`): since #7977's step 6 the machine takes this program by
+/// default and answers it as jq 1.7.1 does (`tests/jq_cli/i7977_step6.rs`).
 #[test]
 fn test_deeply_nested_conditional_wrapping_hits_frame_guard_without_growing_value_2093(
 ) -> Result<()> {
@@ -26919,7 +26943,7 @@ fn test_deeply_nested_conditional_wrapping_hits_frame_guard_without_growing_valu
     let query = format!(
         "def deep(m): if m == 0 then . else ({wrap_open}deep(m-1){wrap_close}) end; deep(300)"
     );
-    let (stdout, stderr, code) = run_jq_full(&["-c", &query], Some("null"))?;
+    let (stdout, stderr, code) = run_jq_shipped(&["-c", &query], Some("null"))?;
     assert_eq!(code, 0, "stdout: {stdout:?} stderr: {stderr:?}");
     assert_eq!(stdout.trim_end(), "null");
 
@@ -26929,7 +26953,7 @@ fn test_deeply_nested_conditional_wrapping_hits_frame_guard_without_growing_valu
     let query = format!(
         "def deep(m): if m == 0 then . else ({wrap_open}deep(m-1){wrap_close}) end; deep(1500)"
     );
-    let (stdout, stderr, code) = run_jq_full(&["-c", &query], Some("null"))?;
+    let (stdout, stderr, code) = run_jq_shipped(&["-c", &query], Some("null"))?;
     assert_eq!(code, 5, "stdout: {stdout:?} stderr: {stderr:?}");
     assert!(
         stderr.contains("exceeded maximum recursion depth"),
@@ -26953,13 +26977,17 @@ fn test_deeply_nested_conditional_wrapping_hits_frame_guard_without_growing_valu
 /// sibling near the end of a wide pipe the same as an equally-deep nested
 /// wrapping, so `MAX_EVAL_FRAMES` fires here as a clean, catchable error
 /// well before the native stack would.
+///
+/// The shipped evaluators' guard, so it runs with the call machine off
+/// (`run_jq_shipped`): since #7977's step 6 the machine takes this program by
+/// default and answers it as jq 1.7.1 does (`tests/jq_cli/i7977_step6.rs`).
 #[test]
 fn test_wide_recursive_pipe_reports_cleanly_not_stack_overflow_2135() -> Result<()> {
     let chain = std::iter::repeat_n(".", 200)
         .collect::<Vec<_>>()
         .join(" | ");
     let query = format!("def deep(m): if m == 0 then . else ({chain} | deep(m-1)) end; deep(1500)");
-    let (stdout, stderr, code) = run_jq_full(&["-c", &query], Some("null"))?;
+    let (stdout, stderr, code) = run_jq_shipped(&["-c", &query], Some("null"))?;
     assert_eq!(code, 5, "stdout: {stdout:?} stderr: {stderr:?}");
     assert!(
         stderr.contains("exceeded maximum recursion depth"),
@@ -32559,9 +32587,13 @@ fn test_dollar_param_binds_each_value_of_a_generator_argument_3149() -> Result<(
 /// still admitted them; charged, the guard refuses cleanly first. jq itself
 /// answers `0` here -- the refusal is the recorded depth divergence, a
 /// catchable error rather than a process abort.
+///
+/// The shipped evaluators' guard, so it runs with the call machine off
+/// (`run_jq_shipped`): since #7977's step 6 the machine takes this program by
+/// default and answers it as jq 1.7.1 does (`tests/jq_cli/i7977_step6.rs`).
 #[test]
 fn test_dollar_param_as_wrappers_are_charged_so_deep_recursion_refuses_3149() -> Result<()> {
-    let (stdout, stderr, code) = run_jq_full(
+    let (stdout, stderr, code) = run_jq_shipped(
         &[
             "-nc",
             "def d($n;$m;$k): if $n == 0 then 0 else d($n-1;$m;$k) end; d(19999;1;2)",
@@ -32587,7 +32619,7 @@ fn test_dollar_param_as_wrappers_are_charged_so_deep_recursion_refuses_3149() ->
     );
 
     // The same body under the guard: 5 frames a level, so 7,999 levels.
-    let (stdout, stderr, code) = run_jq_full(
+    let (stdout, stderr, code) = run_jq_shipped(
         &[
             "-nc",
             "def d($n;$m;$k): if $n == 0 then $m + $k else d($n-1;$m;$k) end; d(7999;1;2)",
