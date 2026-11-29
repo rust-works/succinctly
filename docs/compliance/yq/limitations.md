@@ -7768,6 +7768,7 @@ Still different:
 - Under `-N`, a later file's `---` document prints no line, where yq prints a blank one: `yq ea -N .` over `a: 1` and `---` prints `a: 1` and a blank line, and `succinctly yq` prints `a: 1`.
   With a blank or byte-order-mark comment file also in the list, the `null` once read from that file printed the line by accident, so `yq ea -N .` over `a: 1`, a blank file and `---` now prints `a: 1` alone.
 - A later file's `---` / `---` is one document, where yq reads two.
+- A later file whose content follows a comment and a Unicode line break (`# c`, U+2028, `b: 2`) is a `null` document, where yq reads the mapping after the break.
 - A few texts yq reads nothing from are still a `null` document: ones that mix a tab with a Unicode line break (U+0085, U+2028, U+2029), and some that start with two byte-order marks.
   A comment-only text with a tab or a control character that yq fails to read is read as a `null` document too.
 - Without `--eval-all`, a file that is a byte-order mark followed by comments or blank lines, and a CSV or TSV file with no record, are each a `null` document, where yq reads none among other files.

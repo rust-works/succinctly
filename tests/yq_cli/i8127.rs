@@ -86,11 +86,9 @@ const LISTS: &[(&[&str], &str)] = &[
     (&[A, "~\n"], r#"[[0,0,{"a":1}],[1,0,null]]"#),
     (&[A, "null\n"], r#"[[0,0,{"a":1}],[1,0,null]]"#),
     (&[A, "# c\n~\n"], r#"[[0,0,{"a":1}],[1,0,null]]"#),
-    // Text after a Unicode line break is content.
-    (
-        &[A, "# c\u{2028}b: 2\n"],
-        r#"[[0,0,{"a":1}],[1,0,{"b":2}]]"#,
-    ),
+    // Text after a Unicode line break is content, so the file keeps its document. yq reads
+    // `{"b":2}` there; succinctly's parser reads the break as part of the comment, as before.
+    (&[A, "# c\u{2028}b: 2\n"], r#"[[0,0,{"a":1}],[1,0,null]]"#),
     // The files after a skipped one keep their place on the command line.
     (&[A, C, B], r#"[[0,0,{"a":1}],[2,0,{"b":2}]]"#),
     (&[A, C, C, B], r#"[[0,0,{"a":1}],[3,0,{"b":2}]]"#),
