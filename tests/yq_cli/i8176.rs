@@ -136,6 +136,25 @@ fn other_shapes_keep_the_answer_they_had_8176() -> Result<()> {
     Ok(())
 }
 
+/// The kept documents are written as the `--eval-all` owned-value route writes any document, which
+/// is not always yq's text for them; this pins this implementation's own bytes, recorded in
+/// `docs/compliance/yq/limitations.md`.
+#[test]
+fn kept_documents_are_written_as_the_owned_route_writes_them_8176() -> Result<()> {
+    // yq keeps the comment: `a: 1 # c` / `x: 1`.
+    let got = run(&["-i"], ".x = 1 | del(.)", "yaml", &["a: 1 # c\n", "b: 2\n"])?;
+    assert_eq!(got.files, ["a: 1\nx: 1\n", "b: 2\n"]);
+    // yq writes the `null` as text: `<c>3</c>` / `<a>null</a>`.
+    let got = run(
+        &["-i"],
+        ".a = null | del(.)",
+        "xml",
+        &["<c>3</c>\n", "<b><c>2</c></b>\n"],
+    )?;
+    assert_eq!(got.files, ["<c>3</c>\n<a></a>\n", "<b><c>2</c></b>\n"]);
+    Ok(())
+}
+
 #[test]
 fn jq_is_unchanged_8176() -> Result<()> {
     let output = Command::new(env!("CARGO_BIN_EXE_succinctly"))
