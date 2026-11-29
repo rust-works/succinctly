@@ -152,6 +152,8 @@ fn an_operator_after_an_empty_stage_under_eval_all_8096() -> Result<()> {
         ("select(false) | (1 + 1)", "2\n"),
         ("select(false) | [.]", "[]\n"),
         ("select(false) | (.[] as $x ireduce (0; . + 1))", "0\n"),
+        // A fold's `{}` INIT is built once there too.
+        ("select(false) | (. as $i ireduce ({}; . * $i))", "{}\n"),
         ("select(false) | (true and true)", "true\n"),
     ] {
         for args in [&[][..], &["--eval-all"][..]] {
@@ -219,6 +221,53 @@ fn an_eval_all_assignment_keeps_a_left_side_error_8096() -> Result<()> {
                 "{filter} {input:?}"
             );
         }
+    }
+    Ok(())
+}
+
+/// The row #8096 took out of #8075's recorded rows: the `error` stage raises `aborted` before the
+/// `strenv` it pipes into is reached (yq v4.53.3, `yq -o=json -I0` under `X=hi`).
+#[test]
+fn an_error_before_a_once_built_stage_raises_8096() -> Result<()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_succinctly"))
+        .args(["yq", "-o=json", "-I0"])
+        .arg("[.x[] | select(false) | {\"t\": (error(.q) | strenv(X))}]")
+        .env("X", "hi")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(b"x: [1, 2, 3]\n")?;
+    let output = child.wait_with_output()?;
+    assert_eq!(
+        (
+            String::from_utf8(output.stdout)?.as_str(),
+            String::from_utf8(output.stderr)?.trim_end(),
+            output.status.code()
+        ),
+        ("", "Error: aborted", Some(1))
+    );
+    Ok(())
+}
+
+/// A message that reads its position inside a collection: since #8096 a pipe that ends in `error`
+/// takes the re-emitting route, and a collection still reaches the single-output `error` arm
+/// (#8080). yq v4.53.3 over `a: 1` / `b: 5`.
+#[test]
+fn an_error_message_reads_its_position_inside_a_collection_8096() -> Result<()> {
+    for (filter, message) in [(".b | [error(line)]", "2"), ("[error(line)]", "1")] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, "a: 1\nb: 5\n", &[])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.trim_end(), code),
+            ("", format!("Error: {message}").as_str(), 1),
+            "{filter}"
+        );
     }
     Ok(())
 }
