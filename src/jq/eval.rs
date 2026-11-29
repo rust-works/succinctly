@@ -129851,7 +129851,6 @@ mod tests {
             "{(error(\"m\")): 1} // 1",
             "{(error(\"m\")): 1} | .",
             "{\"o\": {(error(\"m\")): 1}}",
-            "{((\"k\", {(error(\"m\")): 1})): 1}",
             "with_dtf(\"2006\"; {(error(\"m\")): 1})",
         ] {
             assert_eq!(yq_empty_context_reemit(&yq(src)), None, "`{src}`");
@@ -129863,6 +129862,11 @@ mod tests {
                 Box::new(yq("false")),
                 Box::new(Expr::Builtin(Builtin::Empty))
             ))
+        );
+        // An object inside a key is not the stage's own, so its union branch drops out.
+        assert_eq!(
+            yq_empty_context_reemit(&yq("{((\"k\", {(error(\"m\")): 1})): 1}")),
+            yq_empty_context_reemit(&yq("{\"k\": 1}"))
         );
         // A union with a branch that is no object admits none, and keeps its other branch.
         assert_eq!(
