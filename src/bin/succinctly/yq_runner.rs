@@ -4114,9 +4114,17 @@ impl KeyShape {
         }
     }
 
-    /// Mark in `tree` every key of `value` the shape spells as a string literal and `pristine`
-    /// (the node the construction was merged into, `None` for one it replaced) did not hold.
-    fn mark(&self, value: &OwnedValue, tree: &mut CommentTree, pristine: Option<&OwnedValue>) {
+    /// Mark in `tree` each key of `value` the shape spells as a string literal and the write
+    /// leaves a string: every one `pristine` (the node the construction was written into, `None`
+    /// for one it replaced) did not hold, and the held ones `how` says yq re-creates
+    /// ([`KeyWrite`], #8161).
+    fn mark(
+        &self,
+        value: &OwnedValue,
+        tree: &mut CommentTree,
+        pristine: Option<&OwnedValue>,
+        how: KeyWrite,
+    ) {
         if let (Self::Object(entries), OwnedValue::Object(members)) = (self, value) {
             let held = match pristine {
                 Some(OwnedValue::Object(held)) => Some(held),
@@ -4126,15 +4134,47 @@ impl KeyShape {
                 let Some(member) = members.get(key) else {
                     continue;
                 };
-                if held.is_some_and(|held| held.contains_key(key)) {
+                // `Some(below)`: mark the key and go on under it, comparing with `below`.
+                let step = match (held.and_then(|held| held.get(key)), how) {
+                    // yq's `*?` creates no key, so one in the result is not its string.
+                    (
+                        None,
+                        KeyWrite::Merge {
+                            only_existing: true,
+                            ..
+                        },
+                    ) => None,
+                    (None, _) => Some((true, None)),
+                    // yq's `+` takes the new value whole under a key that is the same string.
+                    // One spelled like another type may be the document's integer, beside which
+                    // yq adds the string key, and the DOM holds only one of the two.
+                    (Some(_), KeyWrite::Add) => {
+                        (!key_reads_as_non_string(key)).then_some((false, None))
+                    }
+                    // yq's `*n` writes only what the document lacks, under a held key too.
+                    (Some(below), KeyWrite::Merge { only_new: true, .. }) => {
+                        Some((false, Some(below)))
+                    }
+                    // yq's `*` writes the construction's key node over the held one, so the held
+                    // key is the construction's string. It drops the key's anchor, which the
+                    // tree keeps, so an anchored key stays as it was.
+                    (
+                        Some(below),
+                        KeyWrite::Merge {
+                            only_new: false, ..
+                        },
+                    ) => Some((tree.key_anchor(key).is_none(), Some(below))),
+                    (Some(_), KeyWrite::Replace | KeyWrite::Other) => None,
+                };
+                let Some((mark, below)) = step else {
                     continue;
-                }
-                if key_reads_as_non_string(key) {
+                };
+                if mark && key_reads_as_non_string(key) {
                     tree.mark_key_as_string(key);
                 }
                 if shape.needs_marks() {
                     if let Some(child) = tree.field_mut_or_insert(key) {
-                        shape.mark(member, child, None);
+                        shape.mark(member, child, below, how);
                     } // patchcov: coverage tolerate-line reason="unreachable: an object value never has an array tree, so the child is always there (#8137)"
                 }
             }
@@ -4142,34 +4182,107 @@ impl KeyShape {
     }
 }
 
-/// The keys a write's value spells as string literals ([`KeyShape`], #8137), and whether the value
-/// replaces the node at the path (`=`, `|=`, `setpath`) or is merged into it (`+=`, `*=`), where a
-/// key the node already held keeps its own.
+/// What a write does with a key of the node at its path that its value spells too (#8161).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyWrite {
+    /// `=`, `|=`, `setpath`: the value replaces the node, so every key of it is the value's own.
+    Replace,
+    /// `+=`: a shallow add, which appends to a sequence and adds to a mapping.
+    Add,
+    /// `*=`: a deep merge. With `only_new` (`*=n`) it leaves what is there, and with
+    /// `only_existing` (`*=?`) it creates no key.
+    Merge { only_new: bool, only_existing: bool },
+    /// Any other compound assignment: a held key is left alone.
+    Other,
+}
+
+impl KeyWrite {
+    fn of_compound(op: &AssignOp) -> Self {
+        match op {
+            AssignOp::Add => Self::Add,
+            AssignOp::Mul(flags) => Self::Merge {
+                only_new: flags.only_new,
+                only_existing: flags.only_existing,
+            },
+            AssignOp::Sub | AssignOp::Div | AssignOp::Mod => Self::Other,
+        }
+    }
+}
+
+/// The keys a write's value spells as string literals ([`KeyShape`], #8137), and what the write
+/// does with a key the node already held ([`KeyWrite`]).
 #[derive(Clone, Debug)]
 struct LiteralKeys {
     shape: KeyShape,
-    replaces: bool,
+    how: KeyWrite,
 }
 
 impl LiteralKeys {
     /// `None` when no key of `value` needs marking, which is every write but a rare one.
-    fn of(value: &Expr, replaces: bool) -> Option<Box<Self>> {
+    fn of(value: &Expr, how: KeyWrite) -> Option<Box<Self>> {
         let shape = KeyShape::of(value);
-        shape
-            .needs_marks()
-            .then(|| Box::new(Self { shape, replaces }))
+        shape.needs_marks().then(|| Box::new(Self { shape, how }))
+    }
+
+    fn replaces(&self) -> bool {
+        self.how == KeyWrite::Replace
+    }
+
+    /// [`KeyShape::mark`] on the node at the write's path. `+=` on a sequence appends the value as
+    /// one new element (`.m += {"1": 5}` over `m: [1]`), whose keys are all the value's own
+    /// (#8161); an appended sequence is [`KeyShape::Opaque`] and marks nothing. In a document
+    /// [`mark_string_keys`] marks as before #8161 (`as_before`), a held key is left alone
+    /// whatever the write.
+    fn mark(
+        &self,
+        result: &OwnedValue,
+        tree: &mut CommentTree,
+        pristine: Option<&OwnedValue>,
+        as_before: bool,
+    ) {
+        let how = match self.how {
+            KeyWrite::Add | KeyWrite::Merge { .. } if as_before => KeyWrite::Other,
+            how => how,
+        };
+        match (result, pristine) {
+            (OwnedValue::Array(items), Some(OwnedValue::Array(held))) if how == KeyWrite::Add => {
+                if let Some(last) = items.last().filter(|_| items.len() == held.len() + 1) {
+                    if let Some(child) = tree.item_mut_or_fill(held.len(), items.len()) {
+                        self.shape.mark(last, child, None, KeyWrite::Replace);
+                    } // patchcov: coverage tolerate-line reason="unreachable: an array value has an array tree of its length, a silent one or a leaf, so the slot is always there (#8161)"
+                }
+            }
+            _ => self.shape.mark(result, tree, pristine, how),
+        }
+    }
+}
+
+/// Whether some mapping of `value` writes a key twice. The tree holds one entry per key's text for
+/// all of them, so a mark meant for one would quote the key of another (#8161).
+fn writes_a_key_twice(value: &OwnedValue) -> bool {
+    match value {
+        OwnedValue::Object(members) => {
+            members.has_shadows() || members.values().any(writes_a_key_twice)
+        }
+        OwnedValue::Array(items) => items.iter().any(writes_a_key_twice),
+        _ => false,
     }
 }
 
 /// Give each of `targets` the string-literal keys of `value` ([`LiteralKeys::of`]). Always `true`,
 /// to chain after the push it follows.
-fn attach_literal_keys(targets: &mut [WriteTarget], value: &Expr, replaces: bool) -> bool {
-    if let Some(keys) = LiteralKeys::of(value, replaces) {
+fn attach_literal_keys(targets: &mut [WriteTarget], value: &Expr, how: KeyWrite) -> bool {
+    if let Some(keys) = LiteralKeys::of(value, how) {
         for target in targets {
             target.literal_keys = Some(keys.clone());
         }
     }
     true
+}
+
+/// The integer `text` spells in plain decimal (`0`, `-1`), `None` for any other spelling.
+fn plain_index(text: &str) -> Option<i64> {
+    text.parse::<i64>().ok().filter(|n| n.to_string() == text)
 }
 
 /// Whether a path step naming `key` names it as a string [`mark_string_keys`] has to mark. Not `~`:
@@ -4228,22 +4341,32 @@ fn mark_string_keys(
     result: &OwnedValue,
     tree: &mut CommentTree,
     targets: &[WriteTarget],
+    expands_keys: impl FnOnce() -> bool,
 ) {
     if !targets.iter().any(WriteTarget::may_create_string_key) {
         return;
     }
     let relative: Vec<(&[PathStep], &WriteTarget)> =
         targets.iter().map(|t| (t.path.as_slice(), t)).collect();
-    mark_written_keys(Some(pristine), result, tree, &relative);
+    // #8161: a key is marked over or under a held one only where its text names the node yq
+    // matches it with. It does not where `pristine` holds a key the document does not: the text
+    // of an alias used as a key (`*k : v`), which yq does not match, or a member a merge key
+    // brings in (`<<: {1: a}`). Nor under a key written twice, whose entries share one tree. A
+    // document with any alias, merge key or repeated key keeps the earlier behaviour.
+    let as_before = expands_keys() || writes_a_key_twice(pristine);
+    mark_written_keys(Some(pristine), result, tree, &relative, as_before);
 }
 
 /// [`mark_string_keys`] at one node: `pristine` is the node before the write (`None` for one the
 /// write created or replaced), `targets` the writes still to descend, each with the steps left.
+/// `as_before` says the document has an alias, a merge key or a key written twice (see
+/// [`mark_string_keys`]), where only the steps that name a node by its own kind are followed.
 fn mark_written_keys(
     pristine: Option<&OwnedValue>,
     result: &OwnedValue,
     tree: &mut CommentTree,
     targets: &[(&[PathStep], &WriteTarget)],
+    as_before: bool,
 ) {
     let here = || {
         targets
@@ -4256,12 +4379,16 @@ fn mark_written_keys(
         return;
     }
     let replaced =
-        here().any(|(_, t)| t.fresh || t.literal_keys.as_ref().is_some_and(|keys| keys.replaces));
+        here().any(|(_, t)| t.fresh || t.literal_keys.as_ref().is_some_and(|keys| keys.replaces()));
     let pristine = pristine.filter(|_| !replaced);
     for (_, target) in here() {
         if let Some(keys) = &target.literal_keys {
-            keys.shape
-                .mark(result, tree, pristine.filter(|_| !keys.replaces));
+            keys.mark(
+                result,
+                tree,
+                pristine.filter(|_| !keys.replaces()),
+                as_before,
+            );
         }
     }
     let below = |matches: &dyn Fn(&PathStep) -> bool| -> Vec<(&[PathStep], &WriteTarget)> {
@@ -4280,8 +4407,12 @@ fn mark_written_keys(
                 _ => None,
             };
             for (key, member) in members {
+                // An integer index names the key of its text in a mapping (`.m[1]["1"] = 5`,
+                // #8161). It is passed through only: the key it creates is yq's integer, so
+                // `named` below does not count it.
                 let child = below(&|step| match step {
                     PathStep::Key(k) => k == key,
+                    PathStep::Index(n) => !as_before && n.to_string() == *key,
                     PathStep::Each => true,
                     _ => false,
                 });
@@ -4301,7 +4432,7 @@ fn mark_written_keys(
                 }
                 let pristine_member = held.filter(|_| !new).and_then(|held| held.get(key));
                 if let Some(child_tree) = tree.field_mut_or_insert(key) {
-                    mark_written_keys(pristine_member, member, child_tree, &child);
+                    mark_written_keys(pristine_member, member, child_tree, &child, as_before);
                 } // patchcov: coverage tolerate-line reason="unreachable: an object value never has an array tree, so the child is always there (#8137)"
             }
         }
@@ -4311,8 +4442,15 @@ fn mark_written_keys(
                 _ => None,
             };
             for (i, item) in items.iter().enumerate() {
+                // Text that spells an integer names a slot of a sequence the document holds
+                // (`.a["0"] = {"1": 5}`, #8161).
                 let child = below(&|step| match step {
                     PathStep::Index(n) => resolve_index(*n, items.len()) == Some(i),
+                    PathStep::Key(k) => {
+                        !as_before
+                            && held.is_some()
+                            && plain_index(k).and_then(|n| resolve_index(n, items.len())) == Some(i)
+                    }
                     PathStep::Each => true,
                     _ => false,
                 });
@@ -4321,7 +4459,7 @@ fn mark_written_keys(
                 }
                 let pristine_item = held.and_then(|held| held.get(i));
                 if let Some(child_tree) = tree.item_mut_or_fill(i, items.len()) {
-                    mark_written_keys(pristine_item, item, child_tree, &child);
+                    mark_written_keys(pristine_item, item, child_tree, &child, as_before);
                 } // patchcov: coverage tolerate-line reason="unreachable: an array value has an array tree of its length, a silent one or a leaf, so the slot is always there (#8137)"
             }
         }
@@ -4434,7 +4572,7 @@ fn collect_write_targets(expr: &Expr, doc: Option<&OwnedValue>) -> Option<Vec<Wr
                 );
                 let before = out.len();
                 push_appending(path, WriteKind::Set, (closed, !closed), appends, out)
-                    && attach_literal_keys(&mut out[before..], value, true)
+                    && attach_literal_keys(&mut out[before..], value, KeyWrite::Replace)
             }
             Expr::Update { path, filter } => {
                 // `.a |= . + "z"`.
@@ -4450,14 +4588,14 @@ fn collect_write_targets(expr: &Expr, doc: Option<&OwnedValue>) -> Option<Vec<Wr
                     (is_closed_literal(filter), false),
                     appends,
                     out,
-                ) && attach_literal_keys(&mut out[before..], filter, true)
+                ) && attach_literal_keys(&mut out[before..], filter, KeyWrite::Replace)
             }
             Expr::CompoundAssign { path, op, value } => {
                 // `.a += "z"`.
                 let appends = matches!(op, AssignOp::Add) && is_string_literal(value);
                 let before = out.len();
                 push_appending(path, WriteKind::Set, (false, false), appends, out)
-                    && attach_literal_keys(&mut out[before..], value, false)
+                    && attach_literal_keys(&mut out[before..], value, KeyWrite::of_compound(op))
             }
             Expr::AlternativeAssign { path, .. } => push(path, WriteKind::Set, (false, false), out),
             Expr::Builtin(Builtin::Del(inner)) => push(inner, WriteKind::Del, (false, false), out),
@@ -4489,7 +4627,7 @@ fn collect_write_targets(expr: &Expr, doc: Option<&OwnedValue>) -> Option<Vec<Wr
                     copies: !is_closed_literal(value),
                     stage: next_stage(out),
                     appends: false,
-                    literal_keys: LiteralKeys::of(value, true),
+                    literal_keys: LiteralKeys::of(value, KeyWrite::Replace),
                     spelled_keys: Vec::new(),
                 });
                 true
@@ -11125,7 +11263,9 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                     })
                 });
         if let Some((pristine, _)) = presentation_sync_ctx.as_ref().filter(|_| lone_write) {
-            mark_string_keys(pristine, &v, &mut comments, &write_targets);
+            mark_string_keys(pristine, &v, &mut comments, &write_targets, || {
+                has_aliases || succinctly::yaml::may_hold_merge_keys(cursor)
+            });
         }
         let comments = if presentation_sync_ctx.is_some() {
             without_scalar_root_head_after_bom(&cursor, &v, comments)
@@ -11428,7 +11568,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // #8137: after the replays above, which give a construction of reads its tree.
     if let (Some(shape), Ok(results)) = (&constructed_keys, &mut docs) {
         for (value, tree) in results.iter_mut() {
-            shape.mark(value, tree, None);
+            shape.mark(value, tree, None, KeyWrite::Replace);
         }
     }
 
