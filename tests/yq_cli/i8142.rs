@@ -7,7 +7,7 @@
 
 use anyhow::Result;
 
-use crate::{run_jq_stdin, run_yq_stdin, run_yq_stdin_with_stderr};
+use crate::{run_jq_stdin, run_jq_stdin_with_stderr, run_yq_stdin, run_yq_stdin_with_stderr};
 
 const MIX: &str = "m: [p, q]\no: {\"1\": 5}\nd: {b: {x: 1}}\nn: null\ns: str\n";
 
@@ -157,17 +157,35 @@ fn every_document_and_eval_all_8142() -> Result<()> {
     Ok(())
 }
 
-/// jq's `=` writes each path in turn over the document the earlier ones wrote, as before.
+/// jq's `=`, `|=` and `op=` write each path in turn over the document the earlier ones wrote, so
+/// `succinctly jq` keeps jq 1.7.1's answers (captured from jq 1.7.1).
 #[test]
 fn jq_mode_is_unchanged_8142() -> Result<()> {
+    let input = "{\"m\":[\"p\",\"q\"],\"o\":{\"1\":5},\"d\":{\"b\":{\"x\":1}}}";
+    for (filter, message) in [
+        ("(.m, .m[1]) = .o", "Cannot index object with number"),
+        ("(.m, .m[1]) |= 3", "Cannot index number with number"),
+        ("(., .m) = .m", "Cannot index array with string \"m\""),
+    ] {
+        let (out, err, code) = run_jq_stdin_with_stderr(filter, input, &["-c"])?;
+        assert_eq!((out.as_str(), code), ("", 5), "{filter}");
+        assert!(err.contains(message), "{filter}: {err}");
+    }
     for (filter, expected) in [
         (
-            "(.m, .m[1]) = .o",
-            "{\"m\":[\"p\",{\"1\":5}],\"o\":{\"1\":5}}\n",
+            "(.m[1], .m) = .o",
+            "{\"m\":{\"1\":5},\"o\":{\"1\":5},\"d\":{\"b\":{\"x\":1}}}\n",
         ),
-        ("(.m, .m[1]) |= 3", "{\"m\":3,\"o\":{\"1\":5}}\n"),
+        (
+            "(.d, .d.b) |= .b",
+            "{\"m\":[\"p\",\"q\"],\"o\":{\"1\":5},\"d\":{\"x\":1,\"b\":null}}\n",
+        ),
+        (
+            "(.d, .d.b) += {\"c\":1}",
+            "{\"m\":[\"p\",\"q\"],\"o\":{\"1\":5},\"d\":{\"b\":{\"x\":1,\"c\":1},\"c\":1}}\n",
+        ),
     ] {
-        let (out, code) = run_jq_stdin(filter, "{\"m\":[\"p\",\"q\"],\"o\":{\"1\":5}}", &["-c"])?;
+        let (out, code) = run_jq_stdin(filter, input, &["-c"])?;
         assert_eq!((out.as_str(), code), (expected, 0), "{filter}");
     }
     Ok(())
