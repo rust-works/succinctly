@@ -62,7 +62,7 @@ fn install_memory_bound() {
 
 /// The machine's probe, made when a run first needs a sample: the process's memory and the limit
 /// [`memory_limit`] computes, `None` where the memory cannot be read.
-fn memory_source() -> Option<(fn() -> Option<usize>, usize)> {
+fn memory_source() -> Option<path_mode::CallMachineProbe> {
     let limit = memory_limit(std::env::var_os(MEMORY_LIMIT_ENV).as_deref())?;
     Some((process_memory::resident as fn() -> Option<usize>, limit))
 }

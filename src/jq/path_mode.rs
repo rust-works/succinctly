@@ -1624,9 +1624,14 @@ pub fn set_call_machine_memory(sample: fn() -> Option<usize>, limit: usize) {
 /// sample never calls it. `succinctly jq` installs its probe this way (#8064).
 #[doc(hidden)]
 #[cfg(feature = "std")]
-pub fn set_call_machine_memory_lazily(source: fn() -> Option<(fn() -> Option<usize>, usize)>) {
+pub fn set_call_machine_memory_lazily(source: fn() -> Option<CallMachineProbe>) {
     vm::set_memory_probe_source(source);
 }
+
+/// A memory probe of the call machine ([`set_call_machine_memory_lazily`]): what reads the bytes
+/// the process holds now (`None` when they cannot be read), and the most it may hold.
+#[doc(hidden)]
+pub type CallMachineProbe = (fn() -> Option<usize>, usize);
 
 /// What [`observe_call_machine`]'s observer is told of (#7977).
 #[doc(hidden)]
