@@ -129114,7 +129114,10 @@ mod tests {
         is(". as $t | now", "now");
         is("with_dtf(strenv(X); \"x\")", "with_dtf(strenv(X); \"x\")");
         is("with_dtf(\"2006\"; [now])", "with_dtf(\"2006\"; [])");
-        is("with_dtf(strenv(X); .a, \"x\")", "with_dtf(strenv(X); \"x\")");
+        is(
+            "with_dtf(strenv(X); .a, \"x\")",
+            "with_dtf(strenv(X); \"x\")",
+        );
         // #8078: a literal layout over a body that only navigates is the parenthesis of the body.
         is("with_dtf(\"2006\"; \"x\")", "\"x\"");
         is(
