@@ -1607,11 +1607,11 @@ pub(crate) fn count_subexpr(expr: &Expr, pred: &mut dyn FnMut(&Expr) -> bool, ca
 /// Whether every object `expr` builds with a computed key goes to the output as built (#8125).
 ///
 /// Such an object is the filter's own answer, possibly through parentheses, unions, a collection,
-/// an object value, a binding's body, a later pipe stage, or the right side of `=` or `|=`.
+/// an object value, a binding's body or a later pipe stage.
 ///
 /// yq's `~` and container keys are nodes of their own, which a string key only prints like: a later
-/// stage (`| keys`, `| .null`, `+`) can tell the two apart, the printer cannot. Anything not named
-/// above answers `false` when it holds such an object.
+/// stage (`| keys`, `| .null`) can tell the two apart, the printer cannot. Anything not named above
+/// answers `false` when it holds such an object.
 pub fn yq_computed_keys_reach_output(expr: &Expr) -> bool {
     match expr {
         // A bare entry (#2783) collects its entries' objects into one, which merges them.
@@ -1632,31 +1632,11 @@ pub fn yq_computed_keys_reach_output(expr: &Expr) -> bool {
             }
             None => true, // patchcov: coverage tolerate-line reason="unreachable: the parser builds no empty pipe"
         },
-        // A write as the binding's source is a filter yq refuses to parse (`.x = 1 as $y | ...`).
         Expr::As { expr, body, .. } => {
-            !builds_computed_key(expr) && !writes(expr) && yq_computed_keys_reach_output(body)
-        }
-        Expr::Assign { path, value } => {
-            !builds_computed_key(path) && yq_computed_keys_reach_output(value)
-        }
-        Expr::Update { path, filter } => {
-            !builds_computed_key(path) && yq_computed_keys_reach_output(filter)
+            !builds_computed_key(expr) && yq_computed_keys_reach_output(body)
         }
         other => !builds_computed_key(other),
     }
-}
-
-/// Whether `expr` holds an assignment anywhere.
-fn writes(expr: &Expr) -> bool {
-    any_subexpr(expr, &mut |node| {
-        matches!(
-            node,
-            Expr::Assign { .. }
-                | Expr::Update { .. }
-                | Expr::CompoundAssign { .. }
-                | Expr::AlternativeAssign { .. }
-        )
-    })
 }
 
 /// Whether `expr` holds an object construction with a computed key anywhere.
@@ -1667,62 +1647,50 @@ fn builds_computed_key(expr: &Expr) -> bool {
     })
 }
 
-/// Whether yq prints every container `expr` can use as an object key as `""` in JSON (#8125),
-/// with the same members around it.
+/// Whether `expr` only reads its input and builds from it (#8125): `.`, field, index and `.[]`
+/// steps, literals, variables, bindings, pipes, unions, parentheses, arrays and objects.
 ///
-/// Only a filter that reads and builds answers `true`: `.`, field, index and `.[]` steps,
-/// literals, variables, bindings, pipes, unions, parentheses, arrays and objects, with at most one
-/// `path = {..}` or `path |= {..}` that is the whole filter. Such a path names its targets without
-/// a `,`, and under `=` without `.[]` either: one write can change what the next target, or the
-/// right side read again for it, sees. Everything else answers `false`, so the key keeps raising,
-/// since any of it can leave succinctly printing something yq does not:
+/// An allow-list, so it answers `false` for every write, builtin and operator. Any of them can
+/// leave succinctly printing something yq does not around a `~` or container key: a write grows a
+/// collection from a null, which keeps the null's text (`.z.a = 1 | {(.z): 1}` is `{"null": 1}`),
+/// and adds members of its own; a builtin runs where yq refuses (`with_entries` over an alias), or
+/// builds a collection where yq keeps the scalar (`.z | map(.)` over `z: null`).
+pub fn yq_only_reads_and_builds(expr: &Expr) -> bool {
+    !any_subexpr(expr, &mut |node| {
+        !matches!(
+            node,
+            Expr::Identity
+                | Expr::Field(_)
+                | Expr::Index { .. }
+                | Expr::Iterate
+                | Expr::Literal(_)
+                | Expr::Var(_)
+                | Expr::As { .. }
+                | Expr::Pipe(_)
+                | Expr::Comma(_)
+                | Expr::Paren(_)
+                | Expr::Array(_)
+                | Expr::Object(_)
+        )
+    })
+}
+
+/// Whether yq prints the containers a filter that [only reads and builds](yq_only_reads_and_builds)
+/// uses as object keys as `""` in JSON (#8125), with the same members around them. `false` for a
+/// filter holding one of these:
 ///
-/// - A write can grow a collection from a null, which keeps the null's text there
-///   (`.z.a = 1 | {(.z): 1}` is `{"null": 1}`).
-/// - A builtin or an operator can run where yq refuses (`with_entries` over an alias), or build a
-///   collection where yq keeps the scalar (`.z | map(.)` over `z: null`).
 /// - A `{}` literal: a mapping that grew from one keeps `{}` as its text there
 ///   (`{} as $m | {($m): 1}` is `{"{}": 1}`).
 /// - An object with a computed key and a second entry: yq tells keys apart by their node, so two
 ///   `""` keys can be two members there (aliases), and one can replace a member spelled otherwise.
+/// - A bare entry (`{.a}`), which merges objects.
 pub fn yq_container_keys_print_empty(expr: &Expr) -> bool {
-    let (path, value, iterates) = match super::eval::unwrap_paren(expr) {
-        Expr::Assign { path, value } => (path, value, false),
-        Expr::Update { path, filter } => (path, filter, true),
-        other => return only_reads_and_builds(other),
-    };
-    let forks = any_subexpr(path, &mut |node| match node {
-        Expr::Comma(_) => true,
-        Expr::Iterate => !iterates,
-        _ => false,
-    });
-    !forks
-        && matches!(super::eval::unwrap_paren(value), Expr::Object(_))
-        && only_reads_and_builds(path)
-        && only_reads_and_builds(value)
-}
-
-/// Whether every node of `expr` is one [`yq_container_keys_print_empty`] allows.
-fn only_reads_and_builds(expr: &Expr) -> bool {
-    !any_subexpr(expr, &mut |node| match node {
-        Expr::Identity
-        | Expr::Field(_)
-        | Expr::Index { .. }
-        | Expr::Iterate
-        | Expr::Literal(_)
-        | Expr::Var(_)
-        | Expr::As { .. }
-        | Expr::Pipe(_)
-        | Expr::Comma(_)
-        | Expr::Paren(_)
-        | Expr::Array(_) => false,
-        Expr::Object(entries) => {
-            entries.is_empty()
+    !any_subexpr(expr, &mut |node| {
+        matches!(node, Expr::Object(entries)
+            if entries.is_empty()
                 || entries.iter().any(|e| matches!(e.key, ObjectKey::Bare))
                 || (entries.len() > 1
-                    && entries.iter().any(|e| matches!(e.key, ObjectKey::Expr(_))))
-        }
-        _ => true,
+                    && entries.iter().any(|e| matches!(e.key, ObjectKey::Expr(_)))))
     })
 }
 

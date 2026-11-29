@@ -15176,9 +15176,9 @@ pub fn parse_program_with_extra_shadowable_defs_all(
 /// [`parse_program_with_mode_and_extensions`] in yq mode, reading an object key written `~` as the
 /// key `~` rather than the `null` the literal is (#8125): `{(~): 1}` is `{"~": 1}`, as in yq.
 ///
-/// For a filter whose computed keys go straight to the output
-/// ([`yq_computed_keys_reach_output`](crate::jq::walk::yq_computed_keys_reach_output)) and no other:
-/// yq's key is still a null, which a later stage can tell from the string `~` this one holds.
+/// For a filter that [only reads and builds](crate::jq::walk::yq_only_reads_and_builds) and whose
+/// computed keys [go straight to the output](crate::jq::walk::yq_computed_keys_reach_output), and
+/// no other: yq's key is still a null, which anything else can tell from the string `~` held here.
 pub fn parse_program_spelling_yq_tilde_keys(
     input: &str,
     jq_extensions: bool,

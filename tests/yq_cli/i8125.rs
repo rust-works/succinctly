@@ -3,9 +3,10 @@
 //! it so, in JSON (`{"a":1} as $y | {($y): 1}` raised `Cannot use object as object key`).
 //!
 //! yq's key is still a null or a container node, which a string key only prints like, so both are
-//! narrow: the object has to go to the output as it was built; a `~` key is spelled only beside
-//! literal keys; and a container key only in a filter that reads and builds. Every yq answer here
-//! was captured from yq v4.53.3.
+//! narrow: the filter has to only read its input and build from it, and hand the object to the
+//! output as built; a `~` key is spelled only beside literal keys; and a container key only under
+//! `-o json`, from YAML or JSON input, not under `ea` or `-i`, in an object whose computed key is
+//! its one entry. Every yq answer here was captured from yq v4.53.3.
 
 use std::process::Command;
 
@@ -38,20 +39,6 @@ const TILDE_ROWS: &[(&[&str], &str, &str, &str)] = &[
         "{\"o\":{\"~\":1}}\n",
     ),
     (&[], "{\"o\": {~: 1}}", "a: 1\n", "o:\n  ~: 1\n"),
-    (
-        &["-o=json", "-I0"],
-        ".x = {(~): 1}",
-        "a: 1\n",
-        "{\"a\":1,\"x\":{\"~\":1}}\n",
-    ),
-    (&[], ".x = {(~): 1}", "a: 1\n", "a: 1\nx:\n  ~: 1\n"),
-    (
-        &["-o=json", "-I0"],
-        ".x |= {(~): 1}",
-        "a: 1\n",
-        "{\"a\":1,\"x\":{\"~\":1}}\n",
-    ),
-    (&[], ".x |= {(~): 1}", "a: 1\n", "a: 1\nx:\n  ~: 1\n"),
     (
         &["-o=json", "-I0"],
         "{(~): 1, (null): 2}",
@@ -129,11 +116,12 @@ const TILDE_ROWS: &[(&[&str], &str, &str, &str)] = &[
         "{\"~\":1}\n{\"~\":1}\n",
     ),
     (&[], "{((~, ~)): 1}", "a: 1\n", "~: 1\n~: 1\n"),
+    (&["-o=json", "-I0"], "{~: 1}, {.a}", "a: 1\n", "{\"~\":1}\n"),
+    (&[], "{~: 1}, {.a}", "a: 1\n", "~: 1\n"),
     (&["-o=props"], "{(~): 1}", "a: 1\n", "~ = 1\n"),
     (&["-P"], "{(~): 1}", "a: 1\n", "~: 1\n"),
     (&["ea"], ".a.x | {(~): 1}", "a: 1\n---\nb: 2\n", "~: 1\n"),
     (&[], "{(~): 1}", "a: 1\n---\nb: 2\n", "~: 1\n---\n~: 1\n"),
-    (&["-o=json", "-I0"], "{~: 1}, {.a}", "a: 1\n", "{\"~\":1}\n"),
 ];
 
 /// `(args, filter, input, yq's output)`: a container key printed as JSON.
@@ -224,12 +212,6 @@ const CONTAINER_ROWS: &[(&[&str], &str, &str, &str)] = &[
     ),
     (
         &["-o=json", "-I0"],
-        ".x = {(.s): 1}",
-        "m: {a: 1}\ne: {}\ns: [1, 2]\n",
-        "{\"m\":{\"a\":1},\"e\":{},\"s\":[1,2],\"x\":{\"\":1}}\n",
-    ),
-    (
-        &["-o=json", "-I0"],
         "[{(.m): 1}, {(.s): 2}]",
         "m: {a: 1}\ne: {}\ns: [1, 2]\n",
         "[{\"\":1},{\"\":2}]\n",
@@ -239,12 +221,6 @@ const CONTAINER_ROWS: &[(&[&str], &str, &str, &str)] = &[
         "{\"o\": {(.s): 1}, \"k\": 2}",
         "m: {a: 1}\ne: {}\ns: [1, 2]\n",
         "{\"o\":{\"\":1},\"k\":2}\n",
-    ),
-    (
-        &["-o=json", "-I0"],
-        ".x |= {(.s): 1}",
-        "m: {a: 1}\ne: {}\ns: [1, 2]\n",
-        "{\"m\":{\"a\":1},\"e\":{},\"s\":[1,2],\"x\":{\"null\":1}}\n",
     ),
     (
         &["-o=json", "-I0"],
@@ -259,6 +235,18 @@ const CONTAINER_ROWS: &[(&[&str], &str, &str, &str)] = &[
         "{\"\":1}\n{\"\":1}\n",
     ),
     (
+        &["-o=json", "-I0"],
+        ".[] | {(.): 1}",
+        "m: {a: 1}\ne: {}\ns: [1, 2]\n",
+        "{\"\":1}\n{\"\":1}\n{\"\":1}\n",
+    ),
+    (
+        &["-o=json", "-I0"],
+        "{(.s[0]): .m}",
+        "m: {a: 1}\ne: {}\ns: [1, 2]\n",
+        "{\"1\":{\"a\":1}}\n",
+    ),
+    (
         &["-o=json"],
         "{(.m): 1}",
         "m: {a: 1}\ne: {}\ns: [1, 2]\n",
@@ -269,6 +257,12 @@ const CONTAINER_ROWS: &[(&[&str], &str, &str, &str)] = &[
         "{(.s): 1}",
         "m: {a: 1}\ns: [1, 2]\n---\ns: {b: 3}\n",
         "{\"\":1}\n{\"\":1}\n",
+    ),
+    (
+        &["-p=json", "-o=json", "-I0"],
+        "{(.m): 1}",
+        "{\"m\": {\"a\": 1}}\n",
+        "{\"\":1}\n",
     ),
 ];
 
@@ -287,12 +281,19 @@ const KEPT_ROWS: &[(&[&str], &str, &str, &str)] = &[
         "t: ~\nm: {a: 1}\n",
         "{\"t\":null,\"m\":{\"a\":1},\"q\":null}\n",
     ),
+    // yq: "{\"m\":{\"a\":1},\"e\":{},\"s\":[1,2],\"x\":{\"null\":1}}\n"
+    (
+        &["-o=json", "-I0"],
+        ".x |= {(.s): 1}",
+        "m: {a: 1}\ne: {}\ns: [1, 2]\n",
+        "{\"m\":{\"a\":1},\"e\":{},\"s\":[1,2],\"x\":{\"null\":1}}\n",
+    ),
 ];
 
 /// `(args, filter, input)`: a container key that is still refused (recorded in limitations.md):
-/// where `""` is not what yq prints (YAML, a `{}` literal, a collection grown from a null, a
-/// second entry in the object), where yq refuses the filter, or where something other than a read
-/// or a construction could make either so.
+/// where `""` is not what yq prints (YAML output, another input format, a `{}` literal, a
+/// collection grown from a null, a second entry in the object), where yq refuses the filter, or
+/// where anything but a read or a construction could make either so.
 const RAISE_ROWS: &[(&[&str], &str, &str)] = &[
     // yq: "? [1, 2]\n: 1\n"
     (&[], "{(.s): 1}", "m: {a: 1}\ne: {}\ns: [1, 2]\n"),
@@ -500,6 +501,94 @@ const RAISE_ROWS: &[(&[&str], &str, &str)] = &[
         "{(.m): 1}",
         "x: &x {p: 1}\ny: *x\nm: {a: 1}\n",
     ),
+    // yq: "{\"zz\":{\"null\":1},\"m\":{\"a\":1}}\n"
+    (
+        &["-o=json", "-I0"],
+        "(.zz.a, .zz) |= {(.): 1}",
+        "zz: null\nm: {a: 1}\n",
+    ),
+    // yq: "{\"zz\":{\"null\":1},\"m\":{\"a\":1}}\n"
+    (
+        &["-o=json", "-I0"],
+        "(.zz.a, .zz) = {(.zz): 1}",
+        "zz: null\nm: {a: 1}\n",
+    ),
+    // yq: "{\"zz\":{\"a\":{\"\":1}},\"m\":{\"\":1}}\n"
+    (
+        &["-o=json", "-I0"],
+        "(.zz.a, .m) = {(.m): 1}",
+        "zz: null\nm: {a: 1}\n",
+    ),
+    // yq: "{\"zz\":{\"\":{\"a\":1}},\"m\":{\"\":{\"a\":1}}}\n"
+    (
+        &["-o=json", "-I0"],
+        ".[] = {(.m): .m}",
+        "zz: null\nm: {a: 1}\n",
+    ),
+    // yq: "{\"zz\":{\"null\":1},\"m\":{\"\":1}}\n"
+    (
+        &["-o=json", "-I0"],
+        "(.m, .zz) |= {(.): 1}",
+        "zz: null\nm: {a: 1}\n",
+    ),
+    // yq: "{\"m\":{\"a\":1},\"e\":{},\"s\":[1,2],\"x\":{\"\":1}}\n"
+    (
+        &["-o=json", "-I0"],
+        ".x = {(.s): 1}",
+        "m: {a: 1}\ne: {}\ns: [1, 2]\n",
+    ),
+    // yq: "{\"m\":{\"a\":1,\"q\":{\"\":1}},\"e\":{},\"s\":[1,2]}\n"
+    (
+        &["-o=json", "-I0"],
+        ".m.q = {(.m): 1}",
+        "m: {a: 1}\ne: {}\ns: [1, 2]\n",
+    ),
+    // yq: "{\"m\":{\"\":1},\"e\":{\"\":1},\"s\":{\"\":1}}\n"
+    (
+        &["-o=json", "-I0"],
+        ".[] |= {(.): 1}",
+        "m: {a: 1}\ne: {}\ns: [1, 2]\n",
+    ),
+    // yq: "{\"k\":1,\"a\":{\"b\":{\"n\":\"x\",\"m\":{\"\":null,\"null\":\"v\"}}}}\n"
+    (
+        &["-o=json", "-I0"],
+        ".a.b = {\"n\": \"x\", \"m\": {(.a): \"v\"}}",
+        "k: 1\n",
+    ),
+    // yq: "{\"k\":1,\"a\":{\"b\":{\"null\":1}}}\n"
+    (&["-o=json", "-I0"], ".a.b = {(.a): 1}", "k: 1\n"),
+    // yq: "{\"m\":{\"a\":1}}\n"
+    (
+        &["-o=json", "-I0"],
+        "(. as $r | $r.m) |= {(.): 1}",
+        "m: {a: 1}\n",
+    ),
+    // yq: "{\"p\":{\"a\":{\"q\":1},\"0\":{\"\":{\"null\":null}}},\"r\":{\"a\":{\"q\":1},\"0\":{\"\":{\"null\":null}}},\"s\":[{\"\":{\"a\":{\"q\":1},\"0\":{\"\":{\"null\":null}}}}]}\n"
+    (
+        &["-o=json", "-I0"],
+        ".[].[0] |= {(.): .}",
+        "p: &x {a: {q: 1}}\nr: *x\ns: [*x]\n",
+    ),
+    // yq: "{\"x\":1,\"y\":{\"\":null,\"null\":2}}\n"
+    (
+        &["-p=toml", "-o=json", "-I0"],
+        "{\"x\": 1, \"y\": {(.o): 2}}",
+        "[o.p]\nq = 1\n",
+    ),
+    // yq: "{\"null\":1}\n"
+    (
+        &["-p=toml", "-o=json", "-I0"],
+        "{(.o): 1}",
+        "[o.p]\nq = 1\n",
+    ),
+    // yq: "{\"x\":1,\"y\":{\"\":null,\"null\":2}}\n"
+    (
+        &["-p=props", "-o=json", "-I0"],
+        "{\"x\": 1, \"y\": {(.q): 2}}",
+        "q.z = 1\n",
+    ),
+    // yq: "{\"\":1}\n"
+    (&["-p=xml", "-o=json", "-I0"], "{(.): 1}", "<a>1</a>\n"),
 ];
 
 /// `(args, filter, input, output)`: recorded differences from yq that predate #8125.
@@ -557,6 +646,48 @@ const UNCHANGED_ROWS: &[(&[&str], &str, &str, &str)] = &[
     (&[], "{(.a): 1}", "a: ~\n", "null: 1\n"),
     // yq: "{\"~\":1}\n"
     (&["-o=json", "-I0"], "{(.a): 1}", "a: ~\n", "{\"null\":1}\n"),
+    // yq: "{\"m\":{\"a\":1},\"e\":{},\"s\":[1,2],\"x\":{\"~\":1}}\n"
+    (
+        &["-o=json", "-I0"],
+        ".x = {(~): 1}",
+        "m: {a: 1}\ne: {}\ns: [1, 2]\n",
+        "{\"m\":{\"a\":1},\"e\":{},\"s\":[1,2],\"x\":{\"null\":1}}\n",
+    ),
+    // yq: "{\"m\":{\"a\":1},\"e\":{},\"s\":[1,2],\"x\":{\"~\":1}}\n"
+    (
+        &["-o=json", "-I0"],
+        ".x |= {(~): 1}",
+        "m: {a: 1}\ne: {}\ns: [1, 2]\n",
+        "{\"m\":{\"a\":1},\"e\":{},\"s\":[1,2],\"x\":{\"null\":1}}\n",
+    ),
+    // yq: "{\"m\":{\"~\":1},\"e\":{},\"s\":[1,2]}\n"
+    (
+        &["-o=json", "-I0"],
+        ".m = {~: 1}",
+        "m: {a: 1}\ne: {}\ns: [1, 2]\n",
+        "{\"m\":{\"null\":1},\"e\":{},\"s\":[1,2]}\n",
+    ),
+    // yq: "{\"m\":1,\"a\":{\"~\":1}}\n"
+    (
+        &["-o=json", "-I0"],
+        "(.a, .a.null) |= {(~): 1}",
+        "m: 1\n",
+        "{\"m\":1,\"a\":{\"null\":{\"null\":1}}}\n",
+    ),
+    // yq: "m: 1\na:\n  ~: 1\n"
+    (
+        &["-o=yaml"],
+        "(.a, .a.null) |= {(~): 1}",
+        "m: 1\n",
+        "m: 1\na:\n  null:\n    null: 1\n",
+    ),
+    // yq: "{\"~\":1}\n"
+    (
+        &["-o=json", "-I0"],
+        "del(.m) | {(~): 1}",
+        "m: {a: 1}\ne: {}\ns: [1, 2]\n",
+        "{\"null\":1}\n",
+    ),
     // yq: "{\"~\":2}\n"
     (
         &["-o=json", "-I0"],
@@ -647,24 +778,28 @@ fn recorded_differences_8125() -> Result<()> {
     assert_prints(RECORDED_ROWS)
 }
 
-/// `-i` writes the keys yq writes.
+/// `-i` writes a `~` key a read-only filter builds, as yq does; under a write the key is `null`,
+/// as on main.
 #[test]
-fn an_in_place_write_spells_the_tilde_key_8125() -> Result<()> {
-    let file = NamedTempFile::new()?;
-    std::fs::write(file.path(), "m: {a: 1}\n")?;
-    let path = file.path().to_str().expect("a UTF-8 temporary path");
-    let (stdout, code) = run_yq_file(".m = {~: 1}", path, &["-i"])?;
-    assert_eq!((stdout.as_str(), code), ("", 0));
-    assert_eq!(std::fs::read_to_string(file.path())?, "m: {~: 1}\n");
+fn an_in_place_run_spells_the_tilde_key_8125() -> Result<()> {
+    for (filter, expected) in [("{~: 1}", "~: 1\n"), (".m = {~: 1}", "m: {null: 1}\n")] {
+        let file = NamedTempFile::new()?;
+        std::fs::write(file.path(), "m: {a: 1}\n")?;
+        let path = file.path().to_str().expect("a UTF-8 temporary path");
+        let (stdout, code) = run_yq_file(filter, path, &["-i"])?;
+        assert_eq!((stdout.as_str(), code), ("", 0), "{filter}");
+        assert_eq!(std::fs::read_to_string(file.path())?, expected, "{filter}");
+    }
     Ok(())
 }
 
-/// `-i` leaves a file as it was where the key is refused: yq keeps both entries of the first and
-/// refuses the second, and writes every result of several files to the first.
+/// A container key is refused under `-i`, which leaves the file as it was.
 #[test]
-fn an_in_place_run_with_a_refused_key_leaves_the_files_8125() -> Result<()> {
+fn an_in_place_run_with_a_container_key_leaves_the_file_8125() -> Result<()> {
     let input = "x: &x {p: 1}\ny: *x\nm: {a: 1}\n";
     for filter in [
+        "{(.m): 1}",
+        ".q = {(.m): 1}",
         "{(.y): 1, (.m): 2}",
         "{(.y): 1, \"x\": 2}",
         ".zz.a = 1 | {(.zz): 1}",
@@ -677,36 +812,47 @@ fn an_in_place_run_with_a_refused_key_leaves_the_files_8125() -> Result<()> {
         assert_eq!((stdout.as_str(), code), ("", 1), "{filter}");
         assert_eq!(std::fs::read_to_string(file.path())?, input, "{filter}");
     }
-    let first = NamedTempFile::new()?;
-    let second = NamedTempFile::new()?;
-    for file in [&first, &second] {
-        std::fs::write(file.path(), input)?;
-    }
-    let path = first.path().to_str().expect("a UTF-8 temporary path");
-    let other = second.path().to_str().expect("a UTF-8 temporary path");
-    let output = Command::new(env!("CARGO_BIN_EXE_succinctly"))
-        .args(["yq", "-i", "-o=json", "{(.m): 1}", path, other])
-        .output()?;
-    assert_eq!((output.stdout.len(), output.status.code()), (0, Some(1)));
-    assert!(String::from_utf8(output.stderr)?.contains("as object key"));
-    for file in [&first, &second] {
-        assert_eq!(std::fs::read_to_string(file.path())?, input);
-    }
     Ok(())
 }
 
-/// One file under `-i` writes the key, as yq does.
+/// Every file has to be YAML or JSON by its extension, or `-p` has to say so: another decoder's
+/// collections can carry the text `null` as yq's keys.
 #[test]
-fn an_in_place_write_keys_a_container_in_json_8125() -> Result<()> {
-    let file = NamedTempFile::new()?;
-    std::fs::write(file.path(), "m: {a: 1}\n")?;
-    let path = file.path().to_str().expect("a UTF-8 temporary path");
-    let (stdout, code) = run_yq_file(".q = {(.m): 1}", path, &["-i", "-o=json", "-I0"])?;
-    assert_eq!((stdout.as_str(), code), ("", 0));
-    assert_eq!(
-        std::fs::read_to_string(file.path())?,
-        "{\"m\":{\"a\":1},\"q\":{\"\":1}}\n"
-    );
+fn a_container_key_needs_yaml_or_json_input_8125() -> Result<()> {
+    let dir = tempfile::TempDir::new()?;
+    for (name, text) in [
+        ("a.yaml", "m: {a: 1}\n"),
+        ("b.json", "{\"m\": {\"a\": 1}}\n"),
+        ("c.toml", "[m]\na = 1\n"),
+        ("d.properties", "m.a = 1\n"),
+    ] {
+        std::fs::write(dir.path().join(name), text)?;
+    }
+    let run = |files: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_succinctly"))
+            .args(["yq", "-o=json", "-I0", "{(.m): 1}"])
+            .args(files)
+            .current_dir(dir.path())
+            .output()
+    };
+    for files in [&["a.yaml"][..], &["b.json"], &["a.yaml", "a.yaml"]] {
+        let output = run(files)?;
+        assert_eq!(output.status.code(), Some(0), "{files:?}");
+        assert!(output.stdout.starts_with(b"{\"\":1}\n"), "{files:?}");
+    }
+    for files in [
+        &["c.toml"][..],
+        &["d.properties"],
+        &["a.yaml", "c.toml"],
+        &["a.yaml", "d.properties"],
+    ] {
+        let output = run(files)?;
+        assert_eq!(output.status.code(), Some(1), "{files:?}");
+        assert!(
+            String::from_utf8(output.stderr)?.contains("as object key"),
+            "{files:?}"
+        );
+    }
     Ok(())
 }
 

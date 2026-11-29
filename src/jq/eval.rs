@@ -722,8 +722,10 @@ static YQ_CONTAINER_KEYS: core::sync::atomic::AtomicBool =
 ///
 /// yq's key is still the container, which `""` only prints like: it prints `? [1, 2]` in YAML, and
 /// `keys` hands the container back. The CLI therefore turns this on only for a run that prints
-/// JSON from a filter that hands such objects straight to the output
-/// ([`yq_computed_keys_reach_output`](super::walk::yq_computed_keys_reach_output),
+/// JSON from YAML or JSON input, through a filter that only reads and builds and hands such
+/// objects straight to the output
+/// ([`yq_only_reads_and_builds`](super::walk::yq_only_reads_and_builds),
+/// [`yq_computed_keys_reach_output`](super::walk::yq_computed_keys_reach_output),
 /// [`yq_container_keys_print_empty`](super::walk::yq_container_keys_print_empty)). Off, the key
 /// raises `Cannot use <type> as object key`.
 pub fn set_yq_container_keys(enabled: bool) {
