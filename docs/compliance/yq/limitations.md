@@ -7174,8 +7174,11 @@ Residual divergences remain, all in cases yq itself reaches through its node mod
   A collection read by another decoder (TOML, properties) can carry the text `null` as yq's key.
   A mapping that grew from a `{}` literal keeps `{}` as its text in yq (`{({}): 1}` is `{"{}": 1}`).
   yq tells keys apart by their node, so an object with a second entry can hold two `""` keys (`{(.m): 1, (.s): 2}` over `m: *x` is `{"": 1, "": 2}`) or drop one spelled otherwise (`{(.y): 1, "x": 2}` with `y: *x` is `{"x": 2}`).
+  A container built from an empty context differs: over `[]`, `.[] | [.] as $k | {($k): 2}` is `{"": 2}` here where yq prints `{"[]": 2}`, and `.[] | {([.]): 1}` answers nothing where yq answers `{"[]": 1}`.
 - **A `~` key** ([#8125](https://github.com/rust-works/succinctly/issues/8125)). A key written `~` (also in parentheses or a union of literals) is the key `~`, as in yq, where it was `null`, only in a filter that only reads and builds (above): `{(~): 1}` is `{"~": 1}`.
   The object also has to go to the output as it was built, and its computed keys all have to be literals; `--split-exp` turns this off.
+  Unlike a container key, it applies under `ea` and `-i` too.
+  It is all of an object's `~` keys or none: one whose key also holds a `null` written `null`, as in `{(~, null): .a, ~: .b}`, leaves every key of that object `null`.
   "Goes to the output" means the filter's answer, also through parentheses, a union, a collection, an object value, a binding's body or a later pipe stage.
   yq's key is a null node and this one a string, so everywhere else the key stays `null`: `{(~): 1} | keys` is `["null"]` (yq `[null]`), `.x = {(~): 1}` writes a `null` key, and so does any filter holding a write, a builtin or an operator.
   A null that does not stand in the key as written keys `null` still, where yq keeps its spelling: `~ as $y | {($y): 1}`, `{((.m, ~)): 1}`, `[{"key": ~, "value": 1}] | from_entries`, and a document's `~`, `Null` or empty value (`{(.a): 1}` over `a: ~`, [#2802](https://github.com/rust-works/succinctly/issues/2802)).

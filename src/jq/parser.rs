@@ -6682,23 +6682,29 @@ impl<'a> Parser<'a> {
     }
 
     /// Spell the `~` keys of one object's `entries` (#8125), given for each entry that took a `~`
-    /// its index and how many it took. Only in an object every computed key of which is nothing
-    /// but literals: beside a key read at run time, whose null still spells `null`, a key `~` can
-    /// make two members where yq has one.
+    /// its index and how many it took. All of them or none, and only in an object every computed
+    /// key of which is nothing but literals: beside a key whose null still spells `null` (one read
+    /// at run time, or a `null` in a key with a `~`, `(~, null)`), a key `~` can make two members
+    /// where one was before and yq has one.
     fn spell_tilde_entries(entries: &mut [ObjectEntry], tilde_entries: &[(usize, usize)]) {
         let literal_keys = entries.iter().all(|entry| match &entry.key {
             ObjectKey::Literal(_) => true,
             ObjectKey::Expr(key) => Self::null_literal_count(key).is_some(),
             ObjectKey::Bare => false,
         });
-        if !literal_keys {
+        // Whether every `null` of each key that took a `~` was written so.
+        let all_tildes = tilde_entries
+            .iter()
+            .all(|&(index, tildes)| match &entries[index].key {
+                ObjectKey::Expr(key) => Self::null_literal_count(key) == Some(tildes),
+                ObjectKey::Literal(_) | ObjectKey::Bare => false,
+            });
+        if !literal_keys || !all_tildes {
             return;
         }
-        for &(index, tildes) in tilde_entries {
+        for &(index, _) in tilde_entries {
             if let ObjectKey::Expr(key) = &mut entries[index].key {
-                if Self::null_literal_count(key) == Some(tildes) {
-                    Self::spell_null_literals_as_tilde(key);
-                }
+                Self::spell_null_literals_as_tilde(key);
             }
         }
     }
