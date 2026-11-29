@@ -15,6 +15,14 @@ use crate::{run_yq_file, run_yq_stdin};
 
 const COMMA_COPY: &str = "m:\n  \"0x1\": five # f\n  \"01\": &a seven # z\n  \"1\": six # s\ns:\n  - &t first # t0\n  - \"second\" # t1\nr: *a\nq: *t\n";
 const PLAIN: &str = "m:\n  \"0x1\": five # f\n  \"01\": seven # z\n  \"1\": six # s\ns:\n  - first # t0\n  - \"second\" # t1\n";
+const STALE: &str = "a: &x 5\nc: *x # cc\n";
+const CHAIN: &str = "a: &x 5\nr: *x\nm: [p, q]\no: {\"1\": 5}\n";
+const DUP: &str = "m:\n  1: int # i\n  \"1\": str # s\n  01: oct # o\ns:\n  - &t first # t0\n  - \"second\" # t1\nr: *t\n";
+const FOLD: &str =
+    "f: !foo a # fc\np: b # pc\ni: !!str 5\nn: 7\nq: \"w\"\nfl: [1] # fl\nbl:\n  - 2\n";
+const AL: &str = "m: {a: \"z\" # ma\n}\ns:\n  - &t first # t0\nr: *t # rc\n";
+const NUL: &str = "a: &x 5 # ax\nb: \"q\" # bc\nr: *x\nc: old # cc\nn: ~ # nc\n";
+const MULTI: &str = "a: \"1\" # a1\nb: x # b1\n---\na: 2 # a2\nb: \"y\" # b2\n";
 const STYLES: &str =
     "c: 'old' # cc\ns:\n  - first # t0\n  - \"second\" # t1\nf: {a: 1} # fc\ng: [1, 2]\n";
 
@@ -104,4 +112,88 @@ fn test_index_on_a_mapping_names_its_key_8071() -> Result<()> {
         ("(.m[1], .m[\"0x1\"]) = .s[1]", COMMA_COPY, "m:\n  \"0x1\": \"second\" # t1\n  \"01\": &a seven # z\n  \"1\": \"second\" # t1\ns:\n  - &t first # t0\n  - \"second\" # t1\nr: *a\nq: *t\n"),
         (".m[1] = .m[01]", COMMA_COPY, "m:\n  \"0x1\": five # f\n  \"01\": &a seven # z\n  \"1\": seven # z\ns:\n  - &t first # t0\n  - \"second\" # t1\nr: *a\nq: *t\n"),
     ])
+}
+
+/// A comma with a literal in it is still a comma of targets: an absent source writes nothing there
+/// in yq, so the target keeps the alias it holds, as `(.c, .d) = .nope` does.
+#[test]
+fn test_literal_comma_target_keeps_a_stale_alias_8071() -> Result<()> {
+    check(&[
+        ("(.c, 1) = .nope", STALE, "a: &x 5\nc: *x # cc\n"),
+        ("(.c, .d) = .nope", STALE, "a: &x 5\nc: *x # cc\nd: null\n"),
+        ("(1, .c) = .nope", STALE, "a: &x 5\nc: *x # cc\n"),
+    ])
+}
+
+/// An index on a mapping in an earlier stage of a chain names no node to the alias pass, which reads
+/// the finished document, where a later stage may have put a mapping in place of a sequence.
+#[test]
+fn test_index_in_an_earlier_stage_names_no_key_to_the_alias_pass_8071() -> Result<()> {
+    check(&[(
+        ".m[1] = .r | .m = .o",
+        CHAIN,
+        "a: &x 5\nr: *x\nm: {\"1\": 5}\no: {\"1\": 5}\n",
+    )])
+}
+
+/// The right side's fold carries tags, flow style, aliases and anchors as each write in turn leaves
+/// them: a custom tag stays once written (`c: !foo b # pc`), a core tag goes with a change of type
+/// (`c: 7`), a flow target keeps its flow and its comment under a block read, and an alias read
+/// last is an alias (`c: *t # rc`) while an anchored target keeps its anchor.
+#[test]
+fn test_comma_on_the_right_side_folds_tags_flow_and_aliases_8071() -> Result<()> {
+    check(&[
+        (".c = (.f, .p)", FOLD, "f: !foo a # fc\np: b # pc\ni: !!str 5\nn: 7\nq: \"w\"\nfl: [1] # fl\nbl:\n  - 2\nc: !foo b # pc\n"),
+        (".c = (.p, .f)", FOLD, "f: !foo a # fc\np: b # pc\ni: !!str 5\nn: 7\nq: \"w\"\nfl: [1] # fl\nbl:\n  - 2\nc: !foo a # fc\n"),
+        (".c = (.i, .n)", FOLD, "f: !foo a # fc\np: b # pc\ni: !!str 5\nn: 7\nq: \"w\"\nfl: [1] # fl\nbl:\n  - 2\nc: 7\n"),
+        (".c = (.n, .i)", FOLD, "f: !foo a # fc\np: b # pc\ni: !!str 5\nn: 7\nq: \"w\"\nfl: [1] # fl\nbl:\n  - 2\nc: !!str 5\n"),
+        (".c = (.q, .n)", FOLD, "f: !foo a # fc\np: b # pc\ni: !!str 5\nn: 7\nq: \"w\"\nfl: [1] # fl\nbl:\n  - 2\nc: 7\n"),
+        (".c = (.fl, .bl)", FOLD, "f: !foo a # fc\np: b # pc\ni: !!str 5\nn: 7\nq: \"w\"\nfl: [1] # fl\nbl:\n  - 2\nc: [2] # fl\n"),
+        (".c = (.bl, .fl)", FOLD, "f: !foo a # fc\np: b # pc\ni: !!str 5\nn: 7\nq: \"w\"\nfl: [1] # fl\nbl:\n  - 2\nc: [1] # fl\n"),
+        (".c = (.fl, .p)", FOLD, "f: !foo a # fc\np: b # pc\ni: !!str 5\nn: 7\nq: \"w\"\nfl: [1] # fl\nbl:\n  - 2\nc: b # pc\n"),
+        (".c = (.m.a, .r)", AL, "m: {a: \"z\", # ma\n}\ns:\n  - &t first # t0\nr: *t # rc\nc: *t # rc\n"),
+        (".c = (.r, .m.a)", AL, "m: {a: \"z\", # ma\n}\ns:\n  - &t first # t0\nr: *t # rc\nc: \"z\" # ma\n"),
+        (".s[0] = (.r, .m.a)", AL, "m: {a: \"z\", # ma\n}\ns:\n  - &t \"z\" # ma\nr: *t # rc\n"),
+        (".c = (.b, .r)", NUL, "a: &x 5 # ax\nb: \"q\" # bc\nr: *x\nc: *x # bc\nn: ~ # nc\n"),
+        (".c = (.b, .a)", NUL, "a: &x 5 # ax\nb: \"q\" # bc\nr: *x\nc: 5 # ax\nn: ~ # nc\n"),
+    ])
+}
+
+/// With a mapping that has both an integer key `1` and a string key `"1"`, `.m[1]` names the string
+/// key, as in yq: the write lands on `"1"` alone and the read copies `"1"`'s node. The comment of
+/// the integer key's value is a separate loss, on main too, so the rows check the lines the copy
+/// owns.
+#[test]
+fn test_index_on_a_mapping_with_an_integer_key_8071() -> Result<()> {
+    let (out, code) = run_yq_stdin(".m[1] = .s[0]", DUP, &[])?;
+    assert_eq!(code, 0);
+    assert!(out.contains("\n  1: int"), "{out}");
+    assert!(out.contains("\n  \"1\": first # t0\n"), "{out}");
+    assert!(out.contains("\n  01: oct # o\n"), "{out}");
+    let (out, code) = run_yq_stdin(".c = .m[1]", DUP, &[])?;
+    assert_eq!(code, 0);
+    assert!(out.contains("\n  \"1\": str # s\n"), "{out}");
+    assert!(out.ends_with("\nc: str # s\n"), "{out}");
+    Ok(())
+}
+
+/// Over several documents `-e` folds each document's own reads. `ea` gives the values yq gives
+/// (yq reads the last document's `b` into both), on the owned-value route, which keeps no comment
+/// or quoting (#8132).
+#[test]
+fn test_comma_on_the_right_side_over_several_documents_8071() -> Result<()> {
+    let mut file = NamedTempFile::new()?;
+    file.write_all(MULTI.as_bytes())?;
+    let path = file.path().to_str().expect("utf-8 temp path");
+    let (out, code) = run_yq_file(".c = (.a, .b)", path, &["e"])?;
+    assert_eq!(
+        (out.as_str(), code),
+        ("a: \"1\" # a1\nb: x # b1\nc: \"x\" # b1\n---\na: 2 # a2\nb: \"y\" # b2\nc: \"y\" # b2\n", 0)
+    );
+    let (out, code) = run_yq_file(".c = (.a, .b)", path, &["ea"])?;
+    assert_eq!(
+        (out.as_str(), code),
+        ("a: \"1\"\nb: x\nc: y\n---\na: 2\nb: y\nc: y\n", 0)
+    );
+    Ok(())
 }

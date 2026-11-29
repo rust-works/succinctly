@@ -6253,7 +6253,7 @@ fn propagate_assign_alias_marks(
         let resolved = if resolve {
             resolve_static_steps(path_expr, value)
         } else {
-            resolve_spelled_brackets(path_expr, value)
+            resolve_spelled_brackets(path_expr, value, false)
         };
         let path_expr = resolved.as_ref().unwrap_or(path_expr);
         let Some(targets) = static_nav_targets(path_expr) else {
@@ -6302,7 +6302,7 @@ fn propagate_assign_alias_marks(
             }
             continue;
         }
-        let targets_len = targets.len();
+        let lone_target = targets.len() == 1 && !is_comma_of_targets(path_expr);
         for path_steps in targets {
             match &source {
                 // The source node is an alias itself: the target becomes one too, created if
@@ -6323,8 +6323,9 @@ fn propagate_assign_alias_marks(
                 // A stale mark on the target goes when the write replaced its value. Only for
                 // a lone target: a source that is absent writes nothing in yq, so a comma's
                 // branches would lose a mark yq keeps (`(.c, .d) = .z` on `c: *x`), the flaw
-                // the lone target already has and this pass does not widen.
-                None if targets_len == 1 => {
+                // the lone target already has and this pass does not widen. A comma that names
+                // one node beside a literal (`(.c, 1) = .z`) is still a comma (#8071).
+                None if lone_target => {
                     if let Some(node) = comment_tree_at_path_mut(tree, &path_steps) {
                         if matches!(node.anchor_mark(), Some(AnchorMark::Aliases(_))) {
                             node.meta_mut().anchor = None;
@@ -6362,14 +6363,17 @@ fn propagate_compound_alias_mark(
     tree: &mut CommentTree,
 ) {
     // A spelled key (#7999) is the field or the slot the document has there.
-    let resolved_path = resolve_spelled_brackets(path_expr, pristine_value);
+    let resolved_path = resolve_spelled_brackets(path_expr, pristine_value, true);
     let path_expr = resolved_path.as_ref().unwrap_or(path_expr);
-    let resolved_value = resolve_spelled_brackets(value_expr, pristine_value);
+    let resolved_value = resolve_spelled_brackets(value_expr, pristine_value, true);
     let value_expr = resolved_value.as_ref().unwrap_or(value_expr);
     let Some(mut targets) = static_nav_targets(path_expr) else {
         return;
     };
-    let (Some(target), None) = (targets.pop(), targets.pop()) else {
+    // A comma that names one node beside a literal (`(.c, 1) += .b`) is not a lone target (#8071).
+    let (Some(target), None, false) =
+        (targets.pop(), targets.pop(), is_comma_of_targets(path_expr))
+    else {
         return;
     };
     let Some(source) = nav_node(pristine, value_expr).filter(|node| node.alias_name().is_some())
@@ -6569,6 +6573,16 @@ fn static_nav_targets(expr: &Expr) -> Option<Vec<Vec<TreeStep<'_>>>> {
         }
         Expr::Paren(inner) => static_nav_targets(inner),
         _ => static_nav_steps(expr).map(|steps| vec![steps]),
+    }
+}
+
+/// Whether an assignment's target is a comma, parenthesised or not, which it stays when every
+/// branch but one is a literal [`static_nav_targets`] passes over (`(.c, 1)`, #8071).
+fn is_comma_of_targets(expr: &Expr) -> bool {
+    match expr {
+        Expr::Paren(inner) => is_comma_of_targets(inner),
+        Expr::Comma(_) => true,
+        _ => false,
     }
 }
 
@@ -6886,7 +6900,7 @@ fn copied_node(
 /// integer key ([`resolve_spelled_brackets`], #7999) and then each negative array index
 /// ([`resolve_negative_indices`], #5407). `None` when it names neither.
 fn resolve_static_steps(expr: &Expr, root: &OwnedValue) -> Option<Expr> {
-    let spelled = resolve_spelled_brackets(expr, root);
+    let spelled = resolve_spelled_brackets(expr, root, true);
     let named = spelled.as_ref().unwrap_or(expr);
     resolve_negative_indices(named, root).or(spelled)
 }
@@ -6894,14 +6908,17 @@ fn resolve_static_steps(expr: &Expr, root: &OwnedValue) -> Option<Expr> {
 /// `expr` with each spelled integer key of its static navigation (`.m[0x1]`, `.s[01]`, #7999)
 /// replaced by the step it names in `root`, as the evaluator reads it: the field of its text on a
 /// mapping, the index of its value anywhere else. A plain index on a mapping (`.m[1]`) names the
-/// field of its text the same way (#8071). `None` when it holds none, or one is reached
+/// field of its text the same way when `index_keys` is set (#8071); a later stage of a chain reads
+/// it as main did, as no node, since the stage that names it may not see the mapping the finished
+/// document has there (`.m[1] = .r | .m = .o`). `None` when it holds none, or one is reached
 /// through a step this walk does not follow (only fields, indexes and pipes, parentheses and a
 /// comma of them are), which [`static_nav_steps`] then reads as the index of its value.
-fn resolve_spelled_brackets(expr: &Expr, root: &OwnedValue) -> Option<Expr> {
+fn resolve_spelled_brackets(expr: &Expr, root: &OwnedValue, index_keys: bool) -> Option<Expr> {
     /// `expr` rewritten, and the node it lands on (`None` past the document).
     fn walk<'v>(
         expr: &Expr,
         node: Option<&'v OwnedValue>,
+        index_keys: bool,
     ) -> Option<(Expr, Option<&'v OwnedValue>)> {
         let child = |step: &Expr, node: Option<&'v OwnedValue>| match (step, node) {
             (Expr::Field(name), Some(OwnedValue::Object(fields))) => fields.get(name.as_str()),
@@ -6914,19 +6931,19 @@ fn resolve_spelled_brackets(expr: &Expr, root: &OwnedValue) -> Option<Expr> {
             Expr::Identity => Some((Expr::Identity, node)),
             // An index on a mapping is the key of its text, as a spelled key is (`.m[1]`, #8071).
             Expr::Index { idx, key: None }
-                if *idx >= 0 && matches!(node, Some(OwnedValue::Object(_))) =>
+                if index_keys && *idx >= 0 && matches!(node, Some(OwnedValue::Object(_))) =>
             {
                 let step = Expr::Field(idx.to_string());
                 let next = child(&step, node);
                 Some((step, next))
             }
             Expr::Field(_) | Expr::Index { .. } => Some((expr.clone(), child(expr, node))),
-            Expr::Paren(inner) => walk(inner, node).map(|(e, at)| (Expr::paren(e), at)),
+            Expr::Paren(inner) => walk(inner, node, index_keys).map(|(e, at)| (Expr::paren(e), at)),
             Expr::Pipe(stages) => {
                 let mut out = Vec::with_capacity(stages.len());
                 let mut at = node;
                 for stage in stages {
-                    let (e, next) = walk(stage, at)?;
+                    let (e, next) = walk(stage, at, index_keys)?;
                     out.push(e);
                     at = next;
                 }
@@ -6934,7 +6951,7 @@ fn resolve_spelled_brackets(expr: &Expr, root: &OwnedValue) -> Option<Expr> {
             }
             Expr::IndexExpr { .. } => {
                 let (target, idx, text) = expr.spelled_int_bracket()?;
-                let (target, at) = walk(target, node)?;
+                let (target, at) = walk(target, node, index_keys)?;
                 let step = match at {
                     Some(OwnedValue::Object(_)) => Expr::Field(text.to_string()),
                     _ => Expr::index(idx),
@@ -6954,17 +6971,17 @@ fn resolve_spelled_brackets(expr: &Expr, root: &OwnedValue) -> Option<Expr> {
     /// comma has no one node to continue from, so it is only taken whole, at the top
     /// (`(.m[0x1], (.m[01], .m[1])) = ...`). A branch with no spelled key is kept as it is written
     /// (`(.m[0x1], 1) = ...`, #8071): what it names is judged where it is read.
-    fn top(expr: &Expr, root: &OwnedValue) -> Option<Expr> {
+    fn top(expr: &Expr, root: &OwnedValue, index_keys: bool) -> Option<Expr> {
         match expr {
             Expr::Paren(inner) if matches!(**inner, Expr::Comma(_) | Expr::Paren(_)) => {
-                top(inner, root).map(Expr::paren)
+                top(inner, root, index_keys).map(Expr::paren)
             }
             Expr::Comma(items) => {
                 let resolved = items
                     .iter()
                     .map(|item| {
-                        if has_spelled(item) {
-                            top(item, root)
+                        if has_spelled(item, index_keys) {
+                            top(item, root, index_keys)
                         } else {
                             Some(item.clone())
                         }
@@ -6972,19 +6989,19 @@ fn resolve_spelled_brackets(expr: &Expr, root: &OwnedValue) -> Option<Expr> {
                     .collect::<Option<Vec<_>>>()?;
                 Some(Expr::Comma(resolved))
             }
-            _ => walk(expr, Some(root)).map(|(e, _)| e),
+            _ => walk(expr, Some(root), index_keys).map(|(e, _)| e),
         }
     }
-    fn has_spelled(expr: &Expr) -> bool {
+    fn has_spelled(expr: &Expr, index_keys: bool) -> bool {
         jq::walk::any_subexpr(expr, &mut |e| {
             e.spelled_int_bracket().is_some()
-                || matches!(e, Expr::Index { idx, key: None } if *idx >= 0)
+                || (index_keys && matches!(e, Expr::Index { idx, key: None } if *idx >= 0))
         })
     }
-    if !has_spelled(expr) {
+    if !has_spelled(expr, index_keys) {
         return None;
     }
-    top(expr, root)
+    top(expr, root, index_keys)
 }
 
 /// `expr` with each negative array index of its static navigation counted from the end of the
