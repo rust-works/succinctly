@@ -26028,17 +26028,10 @@ fn fold_together<S: EvalSemantics, V: DocumentValue>(
         unreachable!("the stage yq_list_stage selected as a fold is an Expr::Reduce")
         // patchcov: coverage tolerate-line reason="unreachable: yq_list_stage matched this exact pattern to pick the stage (#2427)"
     };
+    // The context is never empty here: an empty list takes the ordinary empty-list rule before the
+    // stage is picked ([`eval_yq_context_pipe`], #8096), which builds the one `{}` of
+    // `select(false) | . as $i ireduce ({}; ...)` as yq does.
     let over_context = |operand: &Expr| {
-        // yq builds its one `{}` even from an empty context (`select(false) | . as $i
-        // ireduce ({}; ...)` is `{}`), which a walk over no entries cannot see.
-        if context.is_empty()
-            && matches!(unwrap_paren(operand), Expr::Object(entries) if entries.is_empty())
-        {
-            return Ok(vec![YqContextItem::new(
-                YqContextNode::Owned(OwnedValue::object_from([])),
-                YqContextTag::default(),
-            )]);
-        }
         let mut flat: Vec<Expr> = Vec::new();
         yq_flatten_pipe_stages(core::slice::from_ref(operand), &mut flat);
         collect_yq_context::<S, V>(&flat, context, optional, cur)
