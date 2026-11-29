@@ -1292,22 +1292,53 @@ fn holds_no_content(text: &[u8]) -> bool {
 /// marker, alone on its line or with a comment, and every other line blank or a comment. A tab
 /// outside the marker line is not blank here, nor is a marker that is indented, so those keep the
 /// route they had, as does a second marker (yq reads two documents there).
+///
+/// Lines end in `\n` or `\r\n` here, so a text that ends one any other way keeps its route: what
+/// follows a lone `\r` or a Unicode line break after a `#` is not part of the comment. So does a
+/// text that is not UTF-8 or holds a character yq's reader refuses.
 fn holds_one_bare_marker_document(text: &[u8]) -> bool {
+    let Ok(text) = core::str::from_utf8(text) else {
+        return false;
+    };
+    if text
+        .chars()
+        .any(|c| yaml_reader_refuses(c) || is_unicode_line_break(c))
+    {
+        return false;
+    }
     let mut markers = 0;
-    for line in text.split(|&b| b == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        let (rest, marker) = match line.strip_prefix(b"---") {
-            Some(rest) if matches!(rest.first(), None | Some(b' ' | b'\t')) => (rest, true),
+    for line in text.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.contains('\r') {
+            return false;
+        }
+        let (rest, marker) = match line.strip_prefix("---") {
+            Some(rest) if rest.is_empty() || rest.starts_with([' ', '\t']) => (rest, true),
             _ => (line, false),
         };
-        let blank = |b: &u8| *b == b' ' || (marker && *b == b'\t');
-        let at = rest.iter().position(|b| !blank(b)).unwrap_or(rest.len());
-        if rest.get(at).is_some_and(|&b| b != b'#') {
+        let blank: &[char] = if marker { &[' ', '\t'] } else { &[' '] };
+        let content = rest.trim_start_matches(blank);
+        if !content.is_empty() && !content.starts_with('#') {
             return false;
         }
         markers += usize::from(marker);
     }
     markers == 1
+}
+
+/// A character yq's YAML reader fails on: a control character other than a tab or a line break, and
+/// the two non-characters U+FFFE and U+FFFF.
+fn yaml_reader_refuses(c: char) -> bool {
+    match c {
+        '\t' | '\n' | '\r' => false,
+        '\u{fffe}' | '\u{ffff}' => true,
+        c => c < ' ',
+    }
+}
+
+/// A line break to YAML 1.1 that is not an ASCII one: NEL, and the line and paragraph separators.
+fn is_unicode_line_break(c: char) -> bool {
+    matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}')
 }
 
 /// Whether `text` is only blank lines and comments, with no `---` or `...` line (#7025): under
@@ -1336,16 +1367,10 @@ fn yaml_reads_no_document(text: &[u8]) -> bool {
     let Ok(text) = core::str::from_utf8(text) else {
         return false;
     };
-    let refused = |c: char| match c {
-        '\t' | '\n' | '\r' => false,
-        '\u{fffe}' | '\u{ffff}' => true,
-        c => c < ' ',
-    };
-    if text.chars().any(refused) {
+    if text.chars().any(yaml_reader_refuses) {
         return false;
     }
-    let unicode_break = |c: char| matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}');
-    let tabs_after_a_comment = !text.contains(unicode_break);
+    let tabs_after_a_comment = !text.contains(is_unicode_line_break);
     let text = match text.strip_prefix('\u{feff}') {
         Some(rest)
             if tabs_after_a_comment
@@ -1357,7 +1382,7 @@ fn yaml_reads_no_document(text: &[u8]) -> bool {
         None => text,
     };
     let (mut commented, mut open_tab) = (false, false);
-    for line in text.split(|c: char| matches!(c, '\n' | '\r') || unicode_break(c)) {
+    for line in text.split(|c: char| matches!(c, '\n' | '\r') || is_unicode_line_break(c)) {
         let rest = line.trim_start_matches([' ', '\t']);
         let tabbed = line[..line.len() - rest.len()].contains('\t');
         if tabbed && !(commented && tabs_after_a_comment) {
@@ -18008,6 +18033,9 @@ mod tests {
             "\n  \n---\n\n",
             "# c\n---\n  # d\n",
             "# c\r\n--- # d\r\n",
+            "--- #c\r",
+            "---\r\n# c\t\r\n",
+            "--- # \u{7f}\u{90}\u{a0}\u{1f600}\n",
         ] {
             assert!(holds_one_bare_marker_document(one.as_bytes()), "{one:?}");
         }
@@ -18031,12 +18059,33 @@ mod tests {
             "...\n",
             "%YAML 1.2\n---\n",
             "---\r---\r",
+            "---\r\r\n",
+            "--- #c\r---\ra: 1\n",
+            "---\n# c\r---\n",
+            "---\n# c\ra: 1\n",
+            "--- # c\ra: 1",
+            "# c\ra: 1\n---\n",
+            "---\r# c\n",
+            "---\n# c\u{85}a: 1\n",
+            "---\n# c\u{2028}b: 2\n",
+            "--- # c\u{2029}b: 2\n",
+            "# c\u{2028}a: 1\n---\n",
+            "---\n# c\u{2028}\n",
+            "---\n# \0\n",
+            "---\n# \u{1}\n",
+            "# \u{7}\n---\n",
+            "--- #\u{c}\n",
+            "---\n# \u{fffe}\n",
+            "---\n# \u{ffff}\n",
         ] {
             assert!(
                 !holds_one_bare_marker_document(other.as_bytes()),
                 "{other:?}"
             );
         }
+        // Not UTF-8.
+        assert!(!holds_one_bare_marker_document(b"---\n# \xff\n"));
+        assert!(!holds_one_bare_marker_document(b"--- # \xc3\n"));
     }
 
     /// #5357: the reader reports a dropped mark for YAML that still holds a document, and only then.

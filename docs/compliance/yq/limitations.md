@@ -7824,6 +7824,9 @@ A later file that holds one `---` document and nothing but blank lines and comme
 Still different:
 - A later file's `---` / `---` is one document, where yq reads two, so `yq ea -N .` over `a: 1` and that file prints `a: 1` and two blank lines, and `succinctly yq` prints `a: 1`.
 - A later file with content under a leading blank line, comment or marker is printed as a first file's header would be: `yq ea -N .` over `a: 1` and a blank line and `b: 2` prints no blank line, where `succinctly yq` keeps it; `--- # c` above `b: 2` loses `# c`; and `# c` / `---` / `b: 2` without `-N` keeps its `---` line.
+- A later file's `---` document is not read this way when the file ends a line in a lone `\r` or a Unicode line break (U+0085, U+2028, U+2029), or holds a character yq's reader refuses: such a file is read as a first file would be, where yq reads what follows the break or fails.
+- The line a later `---` document now prints can leave a run one line short of yq where another file already prints one fewer, which the lines once printed around the marker made up for: `yq ea -N --unwrapScalar=false .` over `---` and a blank line, `---`, blank line prints two blank lines, and `succinctly yq` prints one.
+  So does `yq ea -N 'select(di == 0)'` over `a: 1`, a file of `---` / `---`, and that blank-lined file, in either order of the last two.
 - A later file's `---` document that carries a comment loses it where yq keeps it: `--unwrapScalar=false` prints `# c` under the blank line for `--- # c`, `foot_comment` answers `c`, and `.a = 2` writes it under the new map, where `succinctly yq` drops it or writes it above (`--unwrapScalar=false` keeps the header route for a file with a comment).
 - `line` over a later file's `---` document is `1`, where yq answers the line after the marker.
 - A later file's `---` document that the filter builds or selects (`select(true)`, `[.]`, `ea -i`) is spelled `null`, where yq prints it empty.
