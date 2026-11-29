@@ -3902,13 +3902,24 @@ enum KeyShape {
 
 impl KeyShape {
     fn of(expr: &Expr) -> Self {
+        Self::single(expr).unwrap_or(Self::Opaque)
+    }
+
+    /// The shape of `expr` when it is certain to yield exactly one value: a literal scalar
+    /// ([`Self::Opaque`], no keys of its own) or a mapping construction every value of which is one
+    /// such in turn. `None` for anything else. A value that can yield nothing (`.e[]`,
+    /// `select(false)`) leaves the document as it was, keys and all, and one that reads the
+    /// document (`.a`) can yield nothing or several, so a construction with one says nothing.
+    fn single(expr: &Expr) -> Option<Self> {
         match expr {
-            Expr::Paren(inner) => Self::of(inner),
+            Expr::Paren(inner) => Self::single(inner),
+            Expr::Literal(_) => Some(Self::Opaque),
+            Expr::Negate(inner) if matches!(strip_parens(inner), Expr::Literal(_)) => {
+                Some(Self::Opaque)
+            }
             // Under `--jq-extensions` a bare identifier (`{true: 5}`) is a literal key too, which yq
             // reads as the bool it spells, and the tree cannot tell it from `"true"`.
-            Expr::Object(_) if JQ_EXTENSION_KEYS.load(std::sync::atomic::Ordering::Relaxed) => {
-                Self::Opaque
-            }
+            Expr::Object(_) if JQ_EXTENSION_KEYS.load(std::sync::atomic::Ordering::Relaxed) => None,
             // A key spelled any other way can have the same text as a literal one (`{"1": 5, 1: 6}`,
             // `{"1": 5, (1): 6}`, where yq keeps the integer key), and a literal key written twice
             // takes its last value (`{"a": {"1": 5}, "a": .x}`), so a construction with either says
@@ -3919,14 +3930,14 @@ impl KeyShape {
                     .iter()
                     .map(|entry| match &entry.key {
                         ObjectKey::Literal(key) if seen.insert(key.as_str()) => {
-                            Some((key.clone(), Self::of(&entry.value)))
+                            Some((key.clone(), Self::single(&entry.value)?))
                         }
                         _ => None,
                     })
                     .collect::<Option<Vec<_>>>()
-                    .map_or(Self::Opaque, Self::Object)
+                    .map(Self::Object)
             }
-            _ => Self::Opaque,
+            _ => None,
         }
     }
 

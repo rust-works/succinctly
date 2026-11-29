@@ -136,7 +136,6 @@ const CREATED_ROWS: &[(&str, &str, &str)] = &[
     ),
     (".m += {\"1\": 9}", "m: {a: 1}\n", "m: {a: 1, \"1\": 9}\n"),
     (".m *= {\"1\": 9}", "m: {a: 1}\n", "m: {a: 1, \"1\": 9}\n"),
-    (".m = {\"1\": .m.a}", "m: {a: 1}\n", "m: {\"1\": 1}\n"),
     (".m |= {\"1\": 1}", "m: {a: 1}\n", "m: {\"1\": 1}\n"),
     (".m[] = {\"1\": 1}", "m: {a: 1}\n", "m: {a: {\"1\": 1}}\n"),
     (
@@ -181,7 +180,6 @@ const CREATED_ROWS: &[(&str, &str, &str)] = &[
         "m: {a: 1}\n",
         "m: {a: 1, \"true\": 9}\n",
     ),
-    (".m = {\"true\": .m.a}", "m: {a: 1}\n", "m: {\"true\": 1}\n"),
     (".m |= {\"true\": 1}", "m: {a: 1}\n", "m: {\"true\": 1}\n"),
     (
         ".m[] = {\"true\": 1}",
@@ -222,7 +220,6 @@ const CREATED_ROWS: &[(&str, &str, &str)] = &[
         "m: {a: 1}\n",
         "m: {a: 1, \"0x1\": 9}\n",
     ),
-    (".m = {\"0x1\": .m.a}", "m: {a: 1}\n", "m: {\"0x1\": 1}\n"),
     (".m |= {\"0x1\": 1}", "m: {a: 1}\n", "m: {\"0x1\": 1}\n"),
     (
         ".m[] = {\"0x1\": 1}",
@@ -343,7 +340,6 @@ const SAME_TEXT_ROWS: &[(&str, &str, &str)] = &[
         "m: {}\n",
         "m:\n  \"1\": 5\n  \"2\": 6\n",
     ),
-    ("{\"1\": 5, \"a\": .m}", "m: {}\n", "\"1\": 5\na: {}\n"),
     (
         ".m[\"1\"] = 5",
         "x: &x {1: a}\nm: *x\n",
@@ -391,10 +387,67 @@ const REPEATED_ROWS: &[(&str, &str, &str)] = &[
         "l:\n  - 1: a\n  - 1: b\n",
         "- 1: a\n- 1: b\n",
     ),
+];
+
+/// `(filter, input, yq's output)`: a construction whose value can yield nothing (`.e[]`,
+/// `select(false)`) leaves the document as it was, keys and all. A construction marks its keys only
+/// when every value is a literal scalar or such a construction in turn, so a value that reads the
+/// document leaves the keys bare (`{"1": .a}`, the gap `limitations.md` records).
+const EMPTY_VALUE_ROWS: &[(&str, &str, &str)] = &[
     (
-        "{\"0x1\": .x, \"b\": {\"~\": .x}}",
-        "x: {1: a}\n",
-        "\"0x1\": {1: a}\nb:\n  \"~\":\n    1: a\n",
+        ".a = {\"1\": .e[]}",
+        "a:\n  1: x\nm:\n  2:\n    1: y\ns:\n  - 1: z\ne: []\n",
+        "a:\n  1: x\nm:\n  2:\n    1: y\ns:\n  - 1: z\ne: []\n",
+    ),
+    (
+        ".a = {\"1\": select(false)}",
+        "a:\n  1: x\nm:\n  2:\n    1: y\ns:\n  - 1: z\ne: []\n",
+        "a:\n  1: x\nm:\n  2:\n    1: y\ns:\n  - 1: z\ne: []\n",
+    ),
+    (
+        ".a = {\"1\": 5, \"b\": .e[]}",
+        "a:\n  1: x\nm:\n  2:\n    1: y\ns:\n  - 1: z\ne: []\n",
+        "a:\n  1: x\nm:\n  2:\n    1: y\ns:\n  - 1: z\ne: []\n",
+    ),
+    (
+        ".a = {\"1\": (.a | select(false))}",
+        "a:\n  1: x\nm:\n  2:\n    1: y\ns:\n  - 1: z\ne: []\n",
+        "a:\n  1: x\nm:\n  2:\n    1: y\ns:\n  - 1: z\ne: []\n",
+    ),
+    (
+        ".a |= {\"1\": .e[]}",
+        "a:\n  1: x\nm:\n  2:\n    1: y\ns:\n  - 1: z\ne: []\n",
+        "a:\n  1: x\n  e: []\nm:\n  2:\n    1: y\ns:\n  - 1: z\ne: []\n",
+    ),
+    (
+        ".a |= {\"1\": select(false)}",
+        "a:\n  1: x\nm:\n  2:\n    1: y\ns:\n  - 1: z\ne: []\n",
+        "a:\n  1: x\nm:\n  2:\n    1: y\ns:\n  - 1: z\ne: []\n",
+    ),
+    (
+        ".m = {\"2\": {\"1\": .e[]}}",
+        "a:\n  1: x\nm:\n  2:\n    1: y\ns:\n  - 1: z\ne: []\n",
+        "a:\n  1: x\nm:\n  2:\n    1: y\ns:\n  - 1: z\ne: []\n",
+    ),
+    (
+        ". = {\"a\": {\"1\": .e[]}}",
+        "a:\n  1: x\nm:\n  2:\n    1: y\ns:\n  - 1: z\ne: []\n",
+        "a:\n  1: x\nm:\n  2:\n    1: y\ns:\n  - 1: z\ne: []\n",
+    ),
+    (
+        ".s[] = {\"1\": .e[]}",
+        "a:\n  1: x\nm:\n  2:\n    1: y\ns:\n  - 1: z\ne: []\n",
+        "a:\n  1: x\nm:\n  2:\n    1: y\ns:\n  - 1: z\ne: []\n",
+    ),
+    (
+        ".s[] |= {\"1\": .e[]}",
+        "a:\n  1: x\nm:\n  2:\n    1: y\ns:\n  - 1: z\ne: []\n",
+        "a:\n  1: x\nm:\n  2:\n    1: y\ns:\n  - 1: z\n    e: []\ne: []\n",
+    ),
+    (
+        ".s[0] = {\"1\": .e[]}",
+        "a:\n  1: x\nm:\n  2:\n    1: y\ns:\n  - 1: z\ne: []\n",
+        "a:\n  1: x\nm:\n  2:\n    1: y\ns:\n  - 1: z\ne: []\n",
     ),
 ];
 
@@ -403,7 +456,6 @@ const REPEATED_ROWS: &[(&str, &str, &str)] = &[
 const CONSTRUCTED_ROWS: &[(&str, &str)] = &[
     ("{\"1\": 5}", "\"1\": 5\n"),
     ("{\"a\": {\"true\": 2}}", "a:\n  \"true\": 2\n"),
-    ("{\"1\": .a}", "\"1\": 1\n"),
     ("{1: 5}", "1: 5\n"),
     ("{\"\": 5}", "\"\": 5\n"),
 ];
@@ -458,6 +510,11 @@ fn one_key_spelled_two_ways_is_left_as_yq_writes_it_8137() -> Result<()> {
 #[test]
 fn a_repeated_key_or_a_sequence_construction_marks_nothing_8137() -> Result<()> {
     assert_rows(REPEATED_ROWS)
+}
+
+#[test]
+fn a_construction_that_can_yield_nothing_marks_nothing_8137() -> Result<()> {
+    assert_rows(EMPTY_VALUE_ROWS)
 }
 
 #[test]
