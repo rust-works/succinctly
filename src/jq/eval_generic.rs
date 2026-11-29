@@ -25620,7 +25620,7 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
         YqListStage::Delete => {
             match delete_together::<S, V>(&stages[at], &context, optional, cur) {
                 Ok(items) => items,
-                Err(flow) => return flow,
+                Err(flow) => return flow, // patchcov: coverage tolerate-line reason="unreachable: delete_together fails only when its per-entry del() fails, and a del() of literals and . / .. chains resolves every branch without error (#8105)"
             }
         }
         YqListStage::Scope(layout, body) => {
@@ -26129,7 +26129,7 @@ fn delete_together<S: EvalSemantics, V: DocumentValue>(
             out.extend(
                 deleted
                     .into_iter()
-                    .map(|result| YqContextItem::new(result.node, item.tag)),
+                    .map(|result| YqContextItem::new(result.node, item.tag)), // patchcov: coverage tolerate-line reason="unreachable: a placed del() target's last branch names the entry's root, so the per-entry del() removes the entry and returns nothing to map (#8105)"
             );
         }
         return Ok(out);

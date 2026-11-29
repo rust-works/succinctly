@@ -22,6 +22,20 @@ const ROWS: &[(&[&str], &str, &str, &str)] = &[
     // The issue's rows: the last document goes, the ones before it stay.
     (&["ea"], "del(.)", FOUR, "a: 1\n---\nb: 2\n---\nc: 3\n"),
     (&["ea"], "del(..)", FOUR, "a: 1\n---\nb: 2\n---\nc: 3\n"),
+    // A group inside a chain is the same chain.
+    (
+        &["ea"],
+        "del(. | (.))",
+        FOUR,
+        "a: 1\n---\nb: 2\n---\nc: 3\n",
+    ),
+    (
+        &["ea"],
+        "del((.) | ..)",
+        FOUR,
+        "a: 1\n---\nb: 2\n---\nc: 3\n",
+    ),
+    (&["ea"], "del(((.)))", FOUR, "a: 1\n---\nb: 2\n---\nc: 3\n"),
     (
         &["ea"],
         "del(.)",
