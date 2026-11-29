@@ -1255,6 +1255,55 @@ pub(crate) mod yq_read_only_context {
     }
 }
 
+/// Set while a write's right side is evaluated: an assignment's (`=`, `+=` and the other compound
+/// operators, `//=`) and an update's filter (`|=`), in every mode (#8096). There an `error` after a
+/// stage that matched nothing, whose message answers nothing, declines as it did before #8096
+/// ([`yq_empty_context_reemit`]'s `Error` arm) instead of raising `aborted`: succinctly evaluates
+/// a right side where yq never reads it (a target that is a no-op, `.r.x = (.b | error(key))` over
+/// `r: 5`), and runs an `--eval-all` update document by document where yq raises at its last
+/// target, so the raise would come where yq raises nothing or something else.
+#[cfg(feature = "std")]
+pub(crate) mod yq_write_rhs {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Whether a write's right side is being evaluated.
+    pub(crate) fn active() -> bool {
+        ACTIVE.with(Cell::get)
+    }
+
+    /// Restores the previous state on drop, however the evaluation ends.
+    #[must_use]
+    pub(crate) struct Guard(bool);
+
+    /// Marks the caller's scope as a write's right side.
+    pub(crate) fn enter() -> Guard {
+        Guard(ACTIVE.with(|c| c.replace(true)))
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTIVE.with(|c| c.set(self.0));
+        }
+    }
+}
+
+#[cfg(not(feature = "std"))]
+pub(crate) mod yq_write_rhs {
+    pub(crate) fn active() -> bool {
+        false
+    }
+
+    pub(crate) struct Guard;
+
+    pub(crate) fn enter() -> Guard {
+        Guard
+    }
+}
+
 /// The right side of a yq assignment, already evaluated over the whole `--eval-all` document list
 /// (#7137).
 ///
@@ -5668,9 +5717,13 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
         // with nodes (`errorOperator`, v4.53.3, never loops over its context): `.a.x | error(key)`
         // over `a: 1` and `select(false) | error(.q)` raise `aborted` in yq, which `error(empty)`
         // raises in yq mode. The bare `error` is a parse error in yq and stays empty.
+        // Not in a write's right side ([`yq_write_rhs`]), where it declines as before #8096.
         Expr::Error(Some(message)) => Some(Expr::Error(Some(Box::new(
-            yq_empty_context_reemit_in(message, scope.nest())
-                .unwrap_or(Expr::Builtin(Builtin::Empty)),
+            match yq_empty_context_reemit_in(message, scope.nest()) {
+                Some(message) => message,
+                None if !yq_write_rhs::active() => Expr::Builtin(Builtin::Empty),
+                None => return None,
+            },
         )))),
         // #8102: yq builds an interpolated string once over an empty context, as it does a literal,
         // and a part that answers nothing there reads as `""`, as it does over a node:
@@ -43322,6 +43375,7 @@ fn collect_rhs_outputs<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         }
     }
     let _scope = S::READ_ONLY_ABSENT_KEY_IS_EMPTY.then(yq_read_only_context::enter);
+    let _write_rhs = yq_write_rhs::enter();
     // #2481: `eval_owned_input` round-trips the working copy through a
     // throwaway document, so a node's own *position* (`line`/`column`/
     // `style`) is not preserved across it -- which is why `rhs_document`
@@ -47583,6 +47637,8 @@ fn update_path_with_deletes<S: EvalSemantics>(
     pos: Option<&UpdatePos<'_>>,
     mut deletes: Option<&mut DeferredUpdateDeletes>,
 ) -> Result<bool, EvalEscape> {
+    // An update's filter is a write's right side (#8096).
+    let _write_rhs = yq_write_rhs::enter();
     // #4079: an `Index` step on a mapping is the `Field` of its text in yq.
     if let Some(rewritten) = yq_mapping_index_steps::<S>(root, path_expr) {
         return update_path_with_deletes::<S>(

@@ -25826,6 +25826,7 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
     let (outputs, list_error): (Option<Vec<OwnedValue>>, Option<Control>) = {
         // `assignUpdateOperator` evaluates its right side through `ReadOnlyClone` (#2470).
         let _read_only = yq_read_only_context::enter();
+        let _write_rhs = super::eval::yq_write_rhs::enter();
         let mut flat: Vec<Expr> = Vec::new();
         yq_flatten_pipe_stages(core::slice::from_ref(value), &mut flat);
         let over_list = collect_yq_context::<S, V>(&flat, &targets_created, optional, cur);
@@ -48907,13 +48908,18 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 };
                 let _read_only = (S::READ_ONLY_ABSENT_KEY_IS_EMPTY && assign.is_some())
                     .then(yq_read_only_context::enter);
-                resolved = match owned_identity_resolve_at::<S, V>(
-                    stage,
-                    rhs_document.as_ref().unwrap_or(&value),
-                    &id,
-                    optional,
-                    &escaped,
-                ) {
+                // A prefetch of an assignment's right side is a write's right side (#8096).
+                let resolving = {
+                    let _write_rhs = assign.is_some().then(super::eval::yq_write_rhs::enter);
+                    owned_identity_resolve_at::<S, V>(
+                        stage,
+                        rhs_document.as_ref().unwrap_or(&value),
+                        &id,
+                        optional,
+                        &escaped,
+                    )
+                };
+                resolved = match resolving {
                     Ok(e) => e,
                     Err(e) => return Flow::Escaped(Control::Error(e)),
                 };
