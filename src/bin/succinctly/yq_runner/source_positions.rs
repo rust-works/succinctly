@@ -20,7 +20,7 @@ use succinctly::jq::eval_generic::{SourcePath, SourcePathStep};
 use succinctly::jq::{self, Expr};
 use succinctly::yaml::{YamlCursor, YamlIndex, YamlValue};
 
-use super::{gathered_file_indices, resolve_run_input_format, GatheredSource};
+use super::GatheredSource;
 use crate::cli::InputFormat;
 
 type Cursor<'a> = YamlCursor<'a, Vec<u64>>;
@@ -30,22 +30,15 @@ type Cursor<'a> = YamlCursor<'a, Vec<u64>>;
 pub(super) fn enter(
     expr: &Expr,
     input_sources: &[GatheredSource],
-    input_files: &[String],
-    input_format: InputFormat,
 ) -> Option<jq::SourcePositionsScope> {
     if !jq::walk::uses_position_builtins(expr) {
         return None;
     }
-    let file_indices = gathered_file_indices(
-        input_files,
-        resolve_run_input_format(input_format, input_files),
-    );
     let sources: Vec<Source> = input_sources
         .iter()
-        .enumerate()
-        .filter(|(_, (_, format, _, _))| *format != InputFormat::Json)
-        .map(|(source_idx, (bytes, _, _, after_bom))| Source {
-            file: file_indices.get(source_idx).copied().unwrap_or(source_idx),
+        .filter(|(_, format, ..)| *format != InputFormat::Json)
+        .map(|(bytes, _, _, after_bom, file)| Source {
+            file: *file,
             bytes: bytes.clone(),
             after_bom: *after_bom,
             loaded: OnceCell::new(),

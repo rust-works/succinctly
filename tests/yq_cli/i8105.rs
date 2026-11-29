@@ -137,8 +137,7 @@ fn an_eval_all_delete_across_files_keeps_the_first_8105() -> Result<()> {
     Ok(())
 }
 
-/// A comment-only file after the first is no document in yq, so `del(.)` removes `a: 1`; succinctly
-/// reads it as a `null` document, and the delete keeps the per-document answer there.
+/// A comment-only file after the first is no document (#8127), so `del(.)` removes `a: 1`.
 #[test]
 fn an_eval_all_delete_before_a_comment_only_file_removes_the_document_8105() -> Result<()> {
     for (contents, filter) in [
@@ -154,15 +153,14 @@ fn an_eval_all_delete_before_a_comment_only_file_removes_the_document_8105() -> 
     Ok(())
 }
 
-/// A known limitation (#8127): a comment-only file between two others is a `null` document here and
-/// no document in yq, which prints only `a: 1`; the walk removes the last file's document and keeps
-/// that `null`.
+/// A comment-only file between two others is no document (#8127): the walk removes the last
+/// file's document and leaves the first.
 #[test]
-fn an_eval_all_delete_keeps_a_comment_only_file_between_two_8105() -> Result<()> {
+fn an_eval_all_delete_skips_a_comment_only_file_between_two_8105() -> Result<()> {
     let inputs = files(&["a: 1\n", "# c\n", "b: 2\n"])?;
     let paths: Vec<_> = inputs.iter().map(NamedTempFile::path).collect();
     let (out, err, code) = run_yq_files("del(.)", &paths, &["ea"])?;
-    assert_eq!((out.as_str(), code), ("a: 1\n---\nnull\n", 0), "{err}");
+    assert_eq!((out.as_str(), code), ("a: 1\n", 0), "{err}");
     Ok(())
 }
 

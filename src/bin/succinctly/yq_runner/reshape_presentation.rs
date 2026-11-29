@@ -940,8 +940,15 @@ fn eval_all_pair(expr: &Expr, docs: &[EaDocument], depth: usize) -> Option<Resul
                 return None;
             }
             let mut acc = (evaluated(init, &OwnedValue::Null)?, CommentTree::empty());
+            // A `null` document gives the merge none of its comments (#8127: the first file's
+            // header over one is gone in yq's result).
+            let null = (OwnedValue::Null, CommentTree::empty());
             for doc in docs {
-                acc = merge_pair(op, acc, &doc.pair)?;
+                let pair = match doc.pair.0 {
+                    OwnedValue::Null => &null,
+                    _ => &doc.pair,
+                };
+                acc = merge_pair(op, acc, pair)?;
             }
             Some(acc)
         }

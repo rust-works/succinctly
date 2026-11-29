@@ -1234,50 +1234,16 @@ fn glue_leading_marker_for(eval_all: bool, at: usize) -> bool {
     !(eval_all && at > 0)
 }
 
-/// How an input with no document in it is read (#4099): yq reads no document from it, except that a
-/// run which read no document at all evaluates once against one empty document (`printf '' | yq
-/// '.a'` is `null`, `.a = 1` is `a: 1`, and so is `yq '.a' empty.yaml`). `None` is "skip this input".
-///
-/// The empty document is the one an input holding a line break is: YAML's, whatever format the
-/// input was read as (#5478). yq reads an empty or whitespace-only `-p=json` input as the same
-/// document, not as a JSON `null`: it prints as a blank line, `[.]` is `-`, and only a JSON
-/// output spells it `null`. The format that comes back is therefore `Yaml` for a JSON input that
-/// held no document, and `format` otherwise. An input that is not empty is returned as read; so
-/// is an empty one under `--front-matter`, whose own error stands. `at` is the input's place
-/// among `input_files` (0 for stdin with none). An empty input that is not the run's first
-/// counts as the empty document only when every input is a file holding no document; `-` cannot
-/// be known to be empty before it is read, so a run mixing it with empty files reads nothing from
-/// those.
-fn empty_input_reads_as(
-    bytes: Vec<u8>,
-    format: InputFormat,
-    input_files: &[String],
-    at: usize,
-    front_matter: bool,
-    glue_leading_marker: bool,
-) -> Option<(Vec<u8>, InputFormat)> {
-    empty_input_reads_as_flagged(
-        bytes,
-        format,
-        input_files,
-        at,
-        front_matter,
-        glue_leading_marker,
-    )
-    .map(|(bytes, format, _synthesized, _had_bom)| (bytes, format))
-}
-
 thread_local! {
     /// Whether this run's only document is the empty one [`empty_input_reads_as`] synthesizes
     /// (#5721). That document has no file behind it: `filename` is empty, where a file that
-    /// merely holds a line break is named. Set by [`read_input_noting_empty_document`], cleared
-    /// when a run starts, and read by [`file_index_scope_for`].
+    /// merely holds a line break is named. Set by [`read_input_noting_empty_document`] and by
+    /// [`gather_input_sources`], cleared when a run starts, and read by [`file_index_scope_for`].
     static EMPTY_DOCUMENT_RUN: Cell<bool> = const { Cell::new(false) };
 }
 
 /// [`empty_input_reads_as`] for the code that reads an input to evaluate it: it records that the
-/// run reads the synthesized empty document, which the probe call in `gathered_file_indices` must
-/// not (#5721).
+/// run reads the synthesized empty document (#5721).
 fn read_input_noting_empty_document(
     bytes: Vec<u8>,
     format: InputFormat,
@@ -1286,7 +1252,7 @@ fn read_input_noting_empty_document(
     front_matter: bool,
     glue_leading_marker: bool,
 ) -> Option<(Vec<u8>, InputFormat, bool)> {
-    empty_input_reads_as_flagged(
+    empty_input_reads_as(
         bytes,
         format,
         input_files,
@@ -1332,6 +1298,87 @@ fn is_header_only(text: &[u8]) -> bool {
         let indent = line.iter().position(|&b| b != b' ').unwrap_or(line.len());
         line.get(indent).map_or(true, |&b| b == b'#')
     })
+}
+
+/// Whether yq's YAML decoder reads no document from `text` when no header was set aside from it
+/// (#8127): nothing but spaces, line breaks and `#` comments, with no marker line. Such a text is
+/// no document in an `--eval-all` run, unlike the `null` it is where the header is set aside.
+///
+/// Captured against yq v4.53.3. A tab outside a comment is accepted only on a line after the first
+/// comment and ahead of another one, and not at all in a text with a Unicode line break; yq fails
+/// to read the others, which `false` leaves to the route they had, as it does a control character.
+/// A second byte-order mark (the reader drops the first) is read past only where a comment follows
+/// it at once or none follows at all, in a text with no Unicode line break; elsewhere yq makes a
+/// document of it.
+fn yaml_reads_no_document(text: &[u8]) -> bool {
+    let Ok(text) = core::str::from_utf8(text) else {
+        return false;
+    };
+    let refused = |c: char| match c {
+        '\t' | '\n' | '\r' => false,
+        '\u{fffe}' | '\u{ffff}' => true,
+        c => c < ' ',
+    };
+    if text.chars().any(refused) {
+        return false;
+    }
+    let unicode_break = |c: char| matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}');
+    let tabs_after_a_comment = !text.contains(unicode_break);
+    let text = match text.strip_prefix('\u{feff}') {
+        Some(rest)
+            if tabs_after_a_comment
+                && (rest.trim_start_matches(' ').starts_with('#') || !rest.contains('#')) =>
+        {
+            rest
+        }
+        Some(_) => return false,
+        None => text,
+    };
+    let (mut commented, mut open_tab) = (false, false);
+    for line in text.split(|c: char| matches!(c, '\n' | '\r') || unicode_break(c)) {
+        let rest = line.trim_start_matches([' ', '\t']);
+        let tabbed = line[..line.len() - rest.len()].contains('\t');
+        if tabbed && !(commented && tabs_after_a_comment) {
+            return false;
+        }
+        if rest.starts_with('#') {
+            (commented, open_tab) = (true, false);
+        } else if rest.is_empty() {
+            open_tab |= tabbed;
+        } else {
+            return false;
+        }
+    }
+    !open_tab
+}
+
+/// Whether `--eval-all` reads no document from input number `at` of a run, `bytes` being what is
+/// left of it after a byte-order mark (`after_bom`) was dropped (#8127).
+///
+/// For YAML: yq sets the leading comments of the first file aside as a header and makes a document
+/// of them ([`glue_leading_marker_for`]); every later file, and a first one that starts with a
+/// byte-order mark, goes to its YAML decoder as it is, which finds no document in a file of only
+/// comments. Under `--header-preprocess=false` yq makes a document of any file that holds a byte.
+///
+/// For CSV and TSV, whose `bytes` are the YAML text of the decoded input: yq's decoder reads no
+/// document from a file with no record, first or not, which is the one input the transcode writes
+/// `null` for (a header alone is `[]`).
+fn eval_all_reads_no_document(
+    bytes: &[u8],
+    format: InputFormat,
+    at: usize,
+    after_bom: bool,
+) -> bool {
+    match transcoded_input() {
+        Some(TranscodedInput::Csv | TranscodedInput::Tsv) => bytes == b"null\n",
+        Some(_) => false,
+        None => {
+            (!glue_leading_marker_for(true, at) || after_bom)
+                && matches!(format, InputFormat::Yaml | InputFormat::Kyaml)
+                && HEADER_PREPROCESS.load(std::sync::atomic::Ordering::Relaxed)
+                && yaml_reads_no_document(bytes)
+        }
+    }
 }
 
 /// The index of a YAML source `succinctly yq` reads (#5357): `had_bom` is whether a byte-order mark
@@ -1390,11 +1437,26 @@ fn eval_all_names_scope() -> Option<jq::FileNamesScope> {
         .then(|| jq::enter_file_names_scope(Vec::new()))
 }
 
-/// [`empty_input_reads_as`] with two more elements: whether the document is the synthesized empty
-/// one (the input held none), not one the input spelled, and whether a UTF-8 byte-order mark was
-/// dropped from the front of a YAML input that still holds a document (#5357), which yq reads as
-/// an input with no header (see [`YamlIndex::build_yq_after_bom`]).
-fn empty_input_reads_as_flagged(
+/// How an input with no document in it is read (#4099): yq reads no document from it, except that a
+/// run which read no document at all evaluates once against one empty document (`printf '' | yq
+/// '.a'` is `null`, `.a = 1` is `a: 1`, and so is `yq '.a' empty.yaml`). `None` is "skip this input".
+///
+/// The empty document is the one an input holding a line break is: YAML's, whatever format the
+/// input was read as (#5478). yq reads an empty or whitespace-only `-p=json` input as the same
+/// document, not as a JSON `null`: it prints as a blank line, `[.]` is `-`, and only a JSON
+/// output spells it `null`. The format that comes back is therefore `Yaml` for a JSON input that
+/// held no document, and `format` otherwise. An input that is not empty is returned as read; so
+/// is an empty one under `--front-matter`, whose own error stands. `at` is the input's place
+/// among `input_files` (0 for stdin with none). An empty input that is not the run's first
+/// counts as the empty document only when every input is a file holding no document; `-` cannot
+/// be known to be empty before it is read, so a run mixing it with empty files reads nothing from
+/// those (`--eval-all` settles that once everything is read, [`gather_input_sources`]).
+///
+/// The last two elements are whether the document is that synthesized empty one (the input held
+/// none), not one the input spelled, and whether a UTF-8 byte-order mark was dropped from the
+/// front of a YAML input that still holds a document (#5357), which yq reads as an input with no
+/// header (see [`YamlIndex::build_yq_after_bom`]).
+fn empty_input_reads_as(
     mut bytes: Vec<u8>,
     format: InputFormat,
     input_files: &[String],
@@ -1447,10 +1509,20 @@ fn empty_input_reads_as_flagged(
             || input_files
                 .iter()
                 .all(|file| input_file_holds_no_document_bytes(file, format))))
-    .then(|| match format {
-        InputFormat::Json => (b"\n".to_vec(), InputFormat::Yaml, true, false),
-        _ => (b"\n".to_vec(), format, true, false),
+    .then(|| {
+        let (bytes, format) = synthesized_empty_document(format);
+        (bytes, format, true, false)
     })
+}
+
+/// The empty document a run that reads none evaluates against, in a run reading `format` (#4099):
+/// the one an input holding a line break is, and YAML's for a JSON run (#5478).
+fn synthesized_empty_document(format: InputFormat) -> (Vec<u8>, InputFormat) {
+    let format = match format {
+        InputFormat::Json => InputFormat::Yaml,
+        other => other,
+    };
+    (b"\n".to_vec(), format)
 }
 
 /// Whether `byte` is whitespace to yq's JSON reader (#5478): a space, tab, line feed or carriage
@@ -1717,34 +1789,6 @@ fn is_drained_stdin_file_argument(path: &Path) -> bool {
     is_stdin_file_argument(path)
         && !empty_input_is_transcoded_document()
         && STDIN_FILE_ARGUMENT_READ.load(std::sync::atomic::Ordering::SeqCst)
-}
-
-/// The position in `input_files` of each gathered source (#4367): a repeated `-` is skipped by
-/// [`gather_input_sources`], and yq numbers the files that follow it by their position on the
-/// command line (`yq file_index f1 - - f3` is `0`, `1`, `3`), which the M2 loop already does by
-/// walking `input_files`. The routes that walk the gathered sources map back through this.
-fn gathered_file_indices(input_files: &[String], format: InputFormat) -> Vec<usize> {
-    if input_files.is_empty() {
-        return vec![0];
-    }
-    let mut seen_stdin = false;
-    let mut indices = Vec::with_capacity(input_files.len());
-    for (index, file) in input_files.iter().enumerate() {
-        if is_stdin_file_argument(Path::new(file)) {
-            if seen_stdin && !empty_input_is_transcoded_document() {
-                continue;
-            }
-            seen_stdin = true;
-        }
-        // An empty file among others reads no document, so it has no source (#4099).
-        if empty_input_reads_as(Vec::new(), format, input_files, index, false, false).is_none()
-            && input_file_holds_no_document_bytes(file, format)
-        {
-            continue;
-        }
-        indices.push(index);
-    }
-    indices
 }
 
 /// Read stdin as the contents of a `-` file argument (#4367). Stdin is read once: yq reads the
@@ -2164,21 +2208,11 @@ fn resolve_run_input_format(format: InputFormat, files: &[String]) -> InputForma
 /// is `--doc`'s global document index.
 fn eval_all_documents(
     input_sources: &[GatheredSource],
-    input_files: &[String],
-    input_format: InputFormat,
     document: Option<usize>,
 ) -> Result<Vec<(OwnedValue, usize, usize, bool)>> {
     let mut all_docs: Vec<(OwnedValue, usize, usize, bool)> = Vec::new();
     let mut global_doc_index: usize = 0;
-    let source_file_indices = gathered_file_indices(
-        input_files,
-        resolve_run_input_format(input_format, input_files),
-    );
-    for (source_idx, (bytes, format, _, after_bom)) in input_sources.iter().enumerate() {
-        let file_idx = source_file_indices
-            .get(source_idx)
-            .copied()
-            .unwrap_or(source_idx);
+    for (bytes, format, _, after_bom, file_idx) in input_sources {
         // #2282: `to_owned_canonicalizing_numbers_at_depth` (reached via
         // plain `parse_input` for JSON-sourced input) now reports its
         // own nesting-depth violations as a catchable error rather than
@@ -2187,7 +2221,7 @@ fn eval_all_documents(
         for (doc_idx, input) in inputs.into_iter().enumerate() {
             let should_include = document.map_or(true, |target| target == global_doc_index);
             if should_include {
-                all_docs.push((input, file_idx, doc_idx, *format == InputFormat::Json));
+                all_docs.push((input, *file_idx, doc_idx, *format == InputFormat::Json));
             }
             global_doc_index += 1;
         }
@@ -2248,22 +2282,13 @@ fn header_is_detached(bytes: &[u8]) -> bool {
 /// [`eval_all_documents`] lists them (#4380), or `None` when a source is not YAML or does not read.
 fn eval_all_documents_with_trees(
     input_sources: &[GatheredSource],
-    input_files: &[String],
-    input_format: InputFormat,
 ) -> Option<Vec<reshape_presentation::EaDocument>> {
-    let source_file_indices = gathered_file_indices(
-        input_files,
-        resolve_run_input_format(input_format, input_files),
-    );
     let mut out = Vec::new();
-    for (source_idx, (bytes, format, _, after_bom)) in input_sources.iter().enumerate() {
+    for (bytes, format, _, after_bom, file) in input_sources {
         if *format != InputFormat::Yaml {
             return None;
         }
-        let file = source_file_indices
-            .get(source_idx)
-            .copied()
-            .unwrap_or(source_idx);
+        let later_file = !glue_leading_marker_for(true, *file);
         // An anchor or an alias is not followed through a merge here (a byte scan: an `&` or `*` in a
         // string or a comment also keeps the old output).
         if bytes.contains(&b'&') || bytes.contains(&b'*') {
@@ -2272,10 +2297,10 @@ fn eval_all_documents_with_trees(
         // yq sets the comments above the first node aside as a header for the first file only: in a later
         // one they are that node's head comment, as after a byte-order mark. A later file's header that
         // a blank line detaches is its document's head comment, which is not modelled.
-        if source_idx > 0 && header_is_detached(bytes) {
+        if later_file && header_is_detached(bytes) {
             return None;
         }
-        let mut index = build_yq_source(bytes, *after_bom || source_idx > 0).ok()?;
+        let mut index = build_yq_source(bytes, *after_bom || later_file).ok()?;
         index.render_merges_through_aliases_only();
         note_synthesized_empty(&mut index);
         let root = index.root(bytes);
@@ -2291,10 +2316,10 @@ fn eval_all_documents_with_trees(
             first_in_source = false;
             let mut pair =
                 to_owned_with_comments::<_, YqSemantics>(&cursor.value(), Some(&cursor)).ok()?;
-            if source_idx > 0 {
+            if later_file {
                 pair.1 = reshape_presentation::header_to_first_key(&pair.0, pair.1)?;
             }
-            out.push(reshape_presentation::EaDocument { file, pair });
+            out.push(reshape_presentation::EaDocument { file: *file, pair });
             docs = rest;
         }
     }
@@ -2337,9 +2362,12 @@ fn apply_front_matter(
 }
 
 /// One gathered input source: its bytes, resolved format, (only under
-/// `--front-matter=process`) the untouched body carried alongside it, and whether a UTF-8
-/// byte-order mark was dropped from its front, which leaves yq no header to set aside (#6762).
-type GatheredSource = (Vec<u8>, InputFormat, Option<Vec<u8>>, bool);
+/// `--front-matter=process`) the untouched body carried alongside it, whether a UTF-8
+/// byte-order mark was dropped from its front, which leaves yq no header to set aside (#6762),
+/// and its position among the file arguments (`0` for stdin with none). A file that holds no
+/// document has no source, and yq numbers the files after it by their position on the command
+/// line (`yq file_index f1 - - f3` is `0`, `1`, `3`, #4367).
+type GatheredSource = (Vec<u8>, InputFormat, Option<Vec<u8>>, bool, usize);
 
 /// Reads each input source -- stdin if `input_files` is empty, else each
 /// file in listed order -- applying `--front-matter` (a no-op unless the
@@ -2385,7 +2413,9 @@ fn gather_input_sources(
         if let Some(code) = yaml_validate_guard(&input_bytes, format, validate, None) {
             return Ok((sources, Some(code)));
         }
-        sources.push((input_bytes, format, body, had_bom));
+        if !(eval_all && eval_all_reads_no_document(&input_bytes, format, 0, had_bom)) {
+            sources.push((input_bytes, format, body, had_bom, 0));
+        }
     } else {
         for (at, file_path) in input_files.iter().enumerate() {
             let path = Path::new(file_path);
@@ -2409,8 +2439,18 @@ fn gather_input_sources(
             {
                 return Ok((sources, Some(code)));
             }
-            sources.push((input_bytes, format, body, had_bom));
+            if eval_all && eval_all_reads_no_document(&input_bytes, format, at, had_bom) {
+                continue;
+            }
+            sources.push((input_bytes, format, body, had_bom, at));
         }
+    }
+    // #8127: `--eval-all` evaluates once over the documents of every file, and against one empty
+    // document when they held none between them.
+    if eval_all && sources.is_empty() {
+        EMPTY_DOCUMENT_RUN.with(|run| run.set(true));
+        let (bytes, format) = synthesized_empty_document(resolved_format);
+        sources.push((bytes, format, None, false, 0));
     }
     Ok((sources, None))
 }
@@ -14635,15 +14675,9 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             args.eval_all,
         )?;
         if gathered.1.is_none() {
-            let all_docs =
-                eval_all_documents(&gathered.0, &input_files, args.input_format, args.document)?;
+            let all_docs = eval_all_documents(&gathered.0, args.document)?;
             let reported = sink.report_count();
-            let _positions = source_positions::enter(
-                &program.expr,
-                &gathered.0,
-                &input_files,
-                args.input_format,
-            );
+            let _positions = source_positions::enter(&program.expr, &gathered.0);
             let _names = eval_all_names_scope();
             let query_result: QueryResult<'_, Vec<u64>> =
                 jq::eval_documents_together::<Vec<u64>, YqSemantics>(&program.expr, &all_docs);
@@ -15871,7 +15905,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         // rationale on the mixed-format case).
         let mut source_formats = input_sources
             .iter()
-            .map(|(_, format, _, _)| output_basis_format(&args, &input_files, *format));
+            .map(|(_, format, ..)| output_basis_format(&args, &input_files, *format));
         let uniform_format = match source_formats.next() {
             Some(first) if source_formats.all(|f| f == first) => first,
             _ => InputFormat::Yaml,
@@ -15891,18 +15925,8 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         let results = match eval_all_results.take() {
             Some(results) => results,
             None => {
-                let all_docs = eval_all_documents(
-                    &input_sources,
-                    &input_files,
-                    args.input_format,
-                    args.document,
-                )?;
-                let _positions = source_positions::enter(
-                    &program.expr,
-                    &input_sources,
-                    &input_files,
-                    args.input_format,
-                );
+                let all_docs = eval_all_documents(&input_sources, args.document)?;
+                let _positions = source_positions::enter(&program.expr, &input_sources);
                 let _names = eval_all_names_scope();
                 let query_result: QueryResult<'_, Vec<u64>> =
                     jq::eval_documents_together::<Vec<u64>, YqSemantics>(&program.expr, &all_docs);
@@ -15915,9 +15939,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         let merged_tree = (results.len() == 1 && args.document.is_none() && !args.null_input)
             .then_some(())
             .filter(|()| reshape_presentation::merge_idiom(&program.expr))
-            .and_then(|()| {
-                eval_all_documents_with_trees(&input_sources, &input_files, args.input_format)
-            })
+            .and_then(|()| eval_all_documents_with_trees(&input_sources))
             .and_then(|docs| reshape_presentation::trace_eval_all_merge(&program.expr, &docs))
             .filter(|(value, _)| *value == results[0])
             // The comments only: a merge keeps the left node's style and takes the right's in places that
@@ -16064,21 +16086,11 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             deferred_validate_exit_code = validate_exit_code;
 
             let mut global_doc_index: usize = 0;
-            let source_file_indices = gathered_file_indices(
-                &input_files,
-                resolve_run_input_format(args.input_format, &input_files),
-            );
-            'files: for (source_idx, (bytes, format, _, after_bom)) in
-                input_sources.iter().enumerate()
-            {
+            'files: for (bytes, format, _, after_bom, file_index) in &input_sources {
                 // #2839: see the `'m2_files` loop.
                 if json_stream_tail_error_pending() {
                     break;
                 }
-                let file_index = source_file_indices
-                    .get(source_idx)
-                    .copied()
-                    .unwrap_or(source_idx);
                 // #2427: `file_index` is a per-file constant on this path -- each
                 // file is evaluated independently, so there is no combined
                 // array whose top-level index could stand in for it. Real yq
@@ -16086,7 +16098,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 // (`pkg/yqlib/utils.go:60-89`); this scope is succinctly's
                 // equivalent, and `yq 'file_index' f1 f2` prints `0` then `1`
                 // on both binaries because of it.
-                let _file_index_scope = file_index_scope_for(file_index);
+                let _file_index_scope = file_index_scope_for(*file_index);
 
                 // Yaml/Auto and Json both go through the same cursor-native
                 // evaluator now (#1398) -- JSON is a YAML subset, and
@@ -16304,7 +16316,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             // `Vec` unless their backing bytes/index all outlive that `Vec`.
             let mut parsed_sources: Vec<(Vec<u8>, YamlIndex<Vec<u64>>)> =
                 Vec::with_capacity(input_sources.len());
-            for (bytes, _format, _, after_bom) in input_sources {
+            for (bytes, _format, _, after_bom, _) in input_sources {
                 // #2276: no `mark_json_sourced()` call here anymore --
                 // `can_slurp_fast_path` now requires `!any_input_is_json`
                 // (see its own doc comment), so every source reaching this
@@ -16431,7 +16443,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             // in the test suite).
             let mut source_formats = input_sources
                 .iter()
-                .map(|(_, format, _, _)| output_basis_format(&args, &input_files, *format));
+                .map(|(_, format, ..)| output_basis_format(&args, &input_files, *format));
             let uniform_format = match source_formats.next() {
                 Some(first) if source_formats.all(|f| f == first) => first,
                 _ => InputFormat::Yaml,
@@ -16442,7 +16454,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
 
             // Parse all inputs and collect documents
             let mut global_doc_index: usize = 0;
-            for (bytes, format, _, after_bom) in &input_sources {
+            for (bytes, format, _, after_bom, _) in &input_sources {
                 // #2276: `parse_input_m2_parity`, not plain `parse_input` --
                 // this is `--slurp`'s own DOM fallback, reached exactly
                 // when its M2 fast path declines JSON-sourced input.
@@ -17051,17 +17063,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         // gate below.
         let mut all_results: Vec<Vec<Vec<ResultWithComments>>> = Vec::new();
         let mut global_doc_index: usize = 0;
-        let source_file_indices = gathered_file_indices(
-            &input_files,
-            resolve_run_input_format(args.input_format, &input_files),
-        );
-        'collect: for (source_idx, (bytes, format, _, after_bom)) in
-            input_sources.iter().enumerate()
-        {
-            let file_index = source_file_indices
-                .get(source_idx)
-                .copied()
-                .unwrap_or(source_idx);
+        'collect: for (bytes, format, _, after_bom, file_index) in &input_sources {
             // #2427: `file_index` is a per-file constant on this path -- each
             // file is evaluated independently, so there is no combined
             // array whose top-level index could stand in for it. Real yq
@@ -17069,7 +17071,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             // (`pkg/yqlib/utils.go:60-89`); this scope is succinctly's
             // equivalent, and `yq 'file_index' f1 f2` prints `0` then `1`
             // on both binaries because of it.
-            let _file_index_scope = file_index_scope_for(file_index);
+            let _file_index_scope = file_index_scope_for(*file_index);
 
             // Yaml/Auto and Json both go through the same cursor-native
             // evaluator now (#1398) -- see the matching comment on the
@@ -17135,7 +17137,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         for (file_idx, doc_results) in all_results.into_iter().enumerate() {
             let front_matter_body = input_sources
                 .get(file_idx)
-                .and_then(|(_, _, body, _)| body.as_ref());
+                .and_then(|(_, _, body, ..)| body.as_ref());
             // Per-file `OutputConfig` (#978/#1398's `json_sourced_floats`,
             // #1493's `Auto` resolution) -- both need this specific
             // source's own `InputFormat`, not the invocation-wide default,
@@ -17143,7 +17145,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             // one invocation.
             let source_format = input_sources
                 .get(file_idx)
-                .map_or(InputFormat::Yaml, |(_, format, _, _)| *format);
+                .map_or(InputFormat::Yaml, |(_, format, ..)| *format);
             let file_output_config = output_config.for_source(
                 &args,
                 output_basis_format(&args, &input_files, source_format),
@@ -17571,11 +17573,70 @@ mod tests {
         assert_eq!(settle_bom_source(Vec::new(), true), (Vec::new(), true));
     }
 
+    /// #8127: the texts yq's YAML decoder reads no document from when no header is set aside, and
+    /// the ones it reads one from or fails on (captured from yq v4.53.3 as a later `ea` file).
+    #[test]
+    fn test_yaml_reads_no_document_8127() {
+        for none in [
+            "",
+            "\n\n",
+            "   ",
+            "\r\n\r\n",
+            "#",
+            "# c",
+            "  # c\n\n# d\n",
+            "#a\r#b\r",
+            "# c\t\n",
+            "# c\n\t# d\n",
+            "# c\n \t\n# d",
+            "\u{85}",
+            "# c\u{2028}  \n# d",
+            "# \u{7f}\u{90}\u{feff}\u{1f600}\n",
+        ] {
+            assert!(yaml_reads_no_document(none.as_bytes()), "{none:?}");
+        }
+        for other in [
+            "---\n",
+            "# c\n---\n",
+            "~\n",
+            "null",
+            "...\n",
+            "%YAML 1.1\n",
+            "a: 1\n",
+            "\u{a0}# c\n",
+            "# c\u{2028}b: 1\n",
+            "\t\n",
+            "\t# c\n",
+            "\n\t# c\n",
+            "# c\n\t\n",
+            "# c\n\t\n \n",
+            "# c\u{2029}\t# d",
+            "# \u{1}\n",
+            "# c\n\u{c}\n",
+            "# \u{ffff}\n",
+        ] {
+            assert!(!yaml_reads_no_document(other.as_bytes()), "{other:?}");
+        }
+        assert!(!yaml_reads_no_document(b"# \xff\n"));
+        // A second byte-order mark, the reader having dropped the first.
+        for none in ["\u{feff}", "\u{feff}# c\n", "\u{feff}  # c", "\u{feff}\n\n"] {
+            assert!(yaml_reads_no_document(none.as_bytes()), "{none:?}");
+        }
+        for other in [
+            "\u{feff}\n# c\n",
+            "\u{feff}# c\u{2028}",
+            "\u{feff}\u{feff}",
+            "\u{feff}a: 1\n",
+        ] {
+            assert!(!yaml_reads_no_document(other.as_bytes()), "{other:?}");
+        }
+    }
+
     /// #5357: the reader reports a dropped mark for YAML that still holds a document, and only then.
     #[test]
     fn test_the_reader_reports_a_dropped_bom_5357() {
         let read = |bytes: &[u8], format: InputFormat, front_matter: bool| {
-            empty_input_reads_as_flagged(bytes.to_vec(), format, &[], 0, front_matter, true)
+            empty_input_reads_as(bytes.to_vec(), format, &[], 0, front_matter, true)
                 .map(|(bytes, _format, synthesized, had_bom)| (bytes, synthesized, had_bom))
         };
         let bom = "\u{feff}---\na: 1\n".as_bytes();
