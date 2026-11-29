@@ -103,8 +103,9 @@ const ROWS: &[(&[&str], &str, &str, &str)] = &[
         "del(with_dtf(\"2006\"; .b.c))",
         "# head comment\n\n# above a\na: 1 # line a\n# above b\nb:\n  d: [1, 2] # flow\n# foot\n",
     ),
-    // A body that reads the layout keeps the call.
+    // A body that only navigates is the parenthesis of it: the timestamp as read.
     (&[], TS, "with_dtf(\"2006\"; .t)", "2026-01-02T03:04:05Z\n"),
+    // A body that reads the layout keeps the call.
     (
         &[],
         TS,

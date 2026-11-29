@@ -1553,7 +1553,7 @@ The three differences recorded for `env(NAME)` hold for such a call too: `limit(
 Since [#8076](https://github.com/rust-works/succinctly/issues/8076) a body the walk owns over a list runs over the whole context list too, under the layout (`yq_scope_stage`): a union in it, a once-stage after another of its stages, a stage after its first that answers over an empty list, and under `--eval-all` a stage the `EvaluateTogether` flag decides.
 So `[.x[] | with_dtf("2006"; ., 0)]` over `x: [1, 2, 3]` is `[1,2,3,0,0,0]`, branch-major as `[.x[] | (., 0)]` is, `[.x[] | with_dtf("2006"; now, now)] | length` is `2`, and `[.x[] | with_dtf("2006"; select(. > 5) | (strenv(X) + "a"))]` is `["hia"]`, as in yq.
 The body's stages then differ from yq where the same stages written in the pipe do: a `$name` branch is read per node (`"q" as $v | [.x[] | with_dtf("2006"; $v, .)]` holds three `"q"`, one in yq), and over two documents `.x[] | with_dtf("2006"; ., 0)` prints `1 2 0 0 --- 3 0`, as `.x[] | (., 0)` does, where yq writes a second `---` before the last `0`.
-The stages before the call run to the end before the body is read, as before a once-stage: `limit(1; repeat(1) | with_dtf("2006"; ., 0))` under `--jq-extensions` runs `repeat` to its limit, as `limit(1; repeat(1) | (., 0))` does, where the per-node call printed `1`.
+The stages before the call run to the end before the body is read, as before a once-stage: `limit(1; repeat(1) | with_dtf("2006"; . + 0, 0))` under `--jq-extensions` runs `repeat` to its limit, as `limit(1; repeat(1) | (. + 0, 0))` does, where the per-node call printed `1`.
 Any other body is still read once per node, which answers the same.
 - **A `map` body** ([#8076](https://github.com/rust-works/succinctly/issues/8076)).
   `.x | map(with_dtf("2006"; . + 1, 0))` is `[2,3,4,0,0,0]` in yq and `[2,0,3,0,4,0]` here.
@@ -1568,7 +1568,7 @@ Any other body is still read once per node, which answers the same.
   A `key` or `path` inside the body is not seen from outside the call, as path context does not look into a `with_dtf`: `[.a.x | with_dtf("2006"; key)]` over `a: {x: 5}` is `["x"]` in yq and `[]` here, on main as well (a body the walk takes reads its nodes, so `with_dtf("2006"; key, 0)` there is `["x",0]` in both).
   Over a missing key such a body still reads no position, on main as well: over `a: {}`, `[.a.x | with_dtf("2006"; key, 0)]` is `["x",0]` in yq and `[0]` here, and `[.a.x | with_dtf("2006"; path, 0)]` is `[["a","x"],0]` in yq and `[[],0]` here.
 - **A write's right side, and a call on the owned-value route.**
-  `.y = [.x[] | with_dtf("2006"; ., 0)]` writes `[1,0,2,0,3,0]` here, as `.y = [.x[] | (., 0)]` does ([#8023](https://github.com/rust-works/succinctly/issues/8023)).
+  `.y = [.x[] | with_dtf("2006"; . + 1, 0)]` writes `[2,0,3,0,4,0]` here, as `.y = [.x[] | (. + 1, 0)]` does ([#8023](https://github.com/rust-works/succinctly/issues/8023)), and `[2,3,4,0,0,0]` in yq.
   A call evaluated over an owned value or at the root, where no pipe hands it a list, runs its body on the owned-value route, which has no list walk: `[with_dtf("2006"; .x[] | (. + 1, 0))]` is `[2,0,3,0,4,0]` here, as `[1, 2, 3] | [.[] | (. + 1, 0)]` is, and `[2,3,4,0,0,0]` in yq.
 - **A layout that answers nothing over an empty context.**
   Since [#8075](https://github.com/rust-works/succinctly/issues/8075) a call over an empty context answers what its body answers there, under its layout's first answer, as in yq: `[.x[] | select(false) | with_dtf("2006"; "x")]` is `["x"]` and `with_dtf("2006"; [now])` there is `[[]]` in both.

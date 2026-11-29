@@ -126,7 +126,12 @@ const ROWS: &[(&[&str], &str, &str, &str)] = &[
     (&[], "map(with_dtf(\"2006\"; now), 1) | length", SEQ, "4\n"),
     (&[], ".[] | with_dtf(\"2006\"; now) | length", SEQ, "20\n"),
     // No once-stage in the body: one answer per node, as before.
-    (&[], "[.[] | with_dtf(\"2006\"; .)] | length", SEQ, "3\n"),
+    (
+        &[],
+        "[.[] | with_dtf(\"2006\"; tostring)] | length",
+        SEQ,
+        "3\n",
+    ),
     (
         &[],
         "[.[] | with_dtf(\"2006\"; [now])] | length",
@@ -174,17 +179,22 @@ const ROWS: &[(&[&str], &str, &str, &str)] = &[
         SEQ2,
         "20\n20\n",
     ),
-    // The separator follows the body's node: a literal has no document, `.` keeps its own.
-    (&[], ".[] | with_dtf(\"2006\"; \"a\")", SEQ2, "a\na\na\na\n"),
+    // The separator follows the body's node: a literal has no document, `. + 0` keeps its node's.
     (
         &[],
-        ".[] | with_dtf(\"2006\"; .)",
+        ".[] | with_dtf(\"2006\"; \"a\" | tostring)",
+        SEQ2,
+        "a\na\na\na\n",
+    ),
+    (
+        &[],
+        ".[] | with_dtf(\"2006\"; . + 0)",
         SEQ2,
         "1\n2\n---\n3\n4\n",
     ),
     (
         &[],
-        ".[] | with_dtf(\"2006\"; .) | \"a\"",
+        ".[] | with_dtf(\"2006\"; . + 0) | \"a\"",
         SEQ2,
         "a\na\na\na\n",
     ),
@@ -223,7 +233,7 @@ const WRITE_ROWS: &[(&str, &str)] = &[
         "{\"x\":1}\n",
     ),
     (
-        ".y = [.x[] | with_dtf(\"2006\"; .)]",
+        ".y = [.x[] | with_dtf(\"2006\"; . + 0)]",
         "{\"x\":[1,2,3],\"y\":[1,2,3]}\n",
     ),
     (
