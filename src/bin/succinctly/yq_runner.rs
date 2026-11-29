@@ -9076,7 +9076,7 @@ fn resolve_meta_assign_writes(
         return None;
     }
     let mut out = Vec::new();
-    resolve_pipeline_writes(&stages, root_value, sink, &mut out).then_some(out)
+    resolve_pipeline_writes(&stages, root_value, true, sink, &mut out).then_some(out)
 }
 
 /// Whether `expr` asks which document or file it is on.
@@ -9131,6 +9131,8 @@ fn reachable_meta_assigns(stages: &[&Expr]) -> usize {
 fn resolve_pipeline_writes(
     stages: &[&Expr],
     current: &OwnedValue,
+    // Whether `current` is the only node of the context list the first stage sees (#8164).
+    mut exact: bool,
     sink: &mut ErrorSink,
     out: &mut Vec<ResolvedMetaWrite>,
 ) -> bool {
@@ -9160,7 +9162,7 @@ fn resolve_pipeline_writes(
                     let body = jq::substitute_vars(body, [(var.as_str(), value)]);
                     let mut inner = Vec::new();
                     flatten_pipe_stages(&body, &mut inner);
-                    if !resolve_pipeline_writes(&inner, &current, sink, out) {
+                    if !resolve_pipeline_writes(&inner, &current, exact, sink, out) {
                         return false;
                     }
                 }
@@ -9171,13 +9173,69 @@ fn resolve_pipeline_writes(
             break;
         }
         if !is_value_identity_stage(stage) {
-            match evaluate_input_quiet(&current, stage).and_then(|vs| vs.into_iter().next()) {
-                Some(next) => current = std::borrow::Cow::Owned(next),
+            match evaluate_input_quiet(&current, stage) {
+                // #8164: the stage left the document's context list empty (`current` is the one
+                // node of that list while each stage before answered once). yq still evaluates a
+                // metadata write's right side over the empty list and raises its error, so the
+                // writes right after this stage raise an `error(...)` there.
+                Some(next) if next.is_empty() => {
+                    if exact {
+                        return !raise_meta_writes_over_empty_list(&stages[i + 1..], sink);
+                    }
+                    break;
+                }
+                Some(mut next) => {
+                    exact &= next.len() == 1;
+                    current = std::borrow::Cow::Owned(next.swap_remove(0));
+                }
                 None => break,
             }
         }
     }
     true
+}
+
+/// The metadata write right after a stage that left the context list empty (#8164), when its right
+/// side is a bare `error(<literal>)` (in parentheses or not): yq evaluates a metadata write's right
+/// side over its whole context list, an empty one included, and that call raises whatever the list
+/// holds, so the error is reported here as yq raises it. Nothing else is evaluated: the stages
+/// before were run by this pass without the document's metadata, its variables or its side
+/// effects, so any other right side could answer differently here than in the real evaluation
+/// (`($x // error("x"))`, `error(.v)`). `true` when it reported.
+fn raise_meta_writes_over_empty_list(stages: &[&Expr], sink: &mut ErrorSink) -> bool {
+    let Some(Expr::MetaAssign {
+        slot,
+        value,
+        is_update: false,
+        ..
+    }) = stages.first()
+    else {
+        return false;
+    };
+    if *slot == MetaSlot::KeyName {
+        return false;
+    }
+    let raise = strip_parens(value);
+    let Expr::Error(Some(message)) = raise else {
+        return false;
+    };
+    if !matches!(strip_parens(message), Expr::Literal(_)) {
+        return false;
+    }
+    let Ok(doc) = OwnedValue::Null
+        .reindexed_without_provenance::<jq::JqSemantics>()
+        .map(std::rc::Rc::new)
+    else {
+        return false; // patchcov: coverage tolerate-line reason="unreachable: `null` always reindexes"
+    };
+    match jq::eval_reindexed_document::<YqSemantics>(raise, &doc) {
+        QueryResult::Error(e) => {
+            sink.report(DiagStyle::Yq, &e, &no_location());
+            true
+        }
+        // patchcov: coverage tolerate-line reason="unreachable: `error(<literal>)` always raises"
+        _ => false,
+    }
 }
 
 /// The text a metadata write takes from its right-hand side, evaluated against `input`: the first
