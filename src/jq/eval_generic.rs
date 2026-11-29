@@ -26018,14 +26018,12 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
         created.push(took);
     }
     // A right side that fails is not raised here: yq never evaluates it for a document whose target
-    // is a no-op (`5 | .a = error("x")` is `5`), so the documents run their own right side, and
-    // the ones with a target raise. What they raise is the list's error (#8096): yq evaluated the
-    // right side once over the list, so a document whose own run raises, as an `error` after a
-    // stage that matched nothing in that document does (`aborted`), raises what the list raised
-    // (`.r = (.b | error(.))` over `a: 1` / `b: 2` raises `2`). Not a document whose left side
-    // the creation walk could not take: its own run raises its left side's error, which yq
-    // raises before it evaluates the right side (`.r.x = (.b | error(.))` over `r: [1]` / `b: 2`
-    // raises `cannot index array with 'x'`).
+    // is a no-op (`5 | .a = error("x")` is `5`), so each document's write decides (below), and
+    // the ones with a target raise the list's error (#8096, #8116): yq evaluated the right side
+    // once over the list (`.r = (.b | error(.))` over `a: 1` / `b: 2` raises `2`). Not a document
+    // whose left side the creation walk could not take: its own run raises its left side's error,
+    // which yq raises before it evaluates the right side (`.r.x = (.b | error(.))` over `r: [1]` /
+    // `b: 2` raises `cannot index array with 'x'`).
     let (outputs, list_error): (Option<Vec<OwnedValue>>, Option<Control>) = {
         // `assignUpdateOperator` evaluates its right side through `ReadOnlyClone` (#2470).
         let _read_only = yq_read_only_context::enter();
@@ -26049,6 +26047,14 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
             .map(|mut all| all.pop().into_iter().collect());
         (outputs, list_error)
     };
+    // #8116: a right side that raised over the list is installed as that error, so a document
+    // whose write reads its right side (one with a target) raises it, and one whose write is a
+    // no-op never does (`.r = error("x")` over `5` / `6` is both documents unchanged). yq resolves
+    // every document's left side before it evaluates the right side, so the first left-side error
+    // wins wherever its document stands (`.r.x = (.b | error(.))` over `b: 2` / `r: [1]` raises
+    // `cannot index array with 'x'`), and the list's error is raised only after every document
+    // has been tried: no document is written when it is.
+    let mut list_raises = false;
     let mut written: Vec<YqContextItem<V>> = vec_with_capacity(context.len());
     for (item, took) in context.iter().zip(created) {
         // Without the flag the entry cannot be picked as this stage again.
@@ -26059,26 +26065,86 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
                 origin: item.tag.origin,
             },
         );
-        let _installed = outputs.clone().map(yq_together_rhs::enter);
-        let results = collect_yq_context::<S, V>(
+        let _installed = match (&outputs, &list_error) {
+            (Some(outputs), _) => Some(yq_together_rhs::enter(outputs.clone())),
+            (None, Some(list_error)) => Some(yq_together_rhs::enter_error(list_error.clone())),
+            (None, None) => None,
+        };
+        let walked = collect_yq_context::<S, V>(
             core::slice::from_ref(stage),
             core::slice::from_ref(&alone),
             optional,
             cur,
-        )
-        .map_err(|own| {
-            Flow::Escaped(match (&list_error, took) {
-                (Some(list_error), true) => list_error.clone(),
-                _ => own,
-            })
-        })?;
+        );
+        let walked = match (&outputs, &list_error) {
+            (None, Some(_)) => {
+                // Whether the write read the installed error (the slot is empty once it is taken).
+                let read_the_list = !yq_together_rhs::installed();
+                drop(_installed);
+                if !read_the_list {
+                    match walked {
+                        // A left side the creation walk could not take raised its own error.
+                        Err(own) if !took => return Err(Flow::Escaped(own)),
+                        // Raised from where succinctly evaluates the right side itself, which
+                        // raises the list's error, as before #8116.
+                        Err(_) => {
+                            list_raises = true;
+                            continue;
+                        }
+                        Ok(results) => Ok(results),
+                    }
+                } else if left_side_has_a_path::<S, V>(path, &alone, cur) {
+                    list_raises = true;
+                    continue;
+                } else {
+                    // succinctly reads a right side for some left sides that select no target
+                    // (`select(.b == 9).r`), where yq reads none: the document's own run, as
+                    // before #8116.
+                    match collect_yq_context::<S, V>(
+                        core::slice::from_ref(stage),
+                        core::slice::from_ref(&alone),
+                        optional,
+                        cur,
+                    ) {
+                        Err(_) if took => {
+                            list_raises = true;
+                            continue;
+                        }
+                        other => other,
+                    }
+                }
+            }
+            _ => walked,
+        };
+        let results = walked.map_err(Flow::Escaped)?;
         written.extend(
             results
                 .into_iter()
                 .map(|result| YqContextItem::new(result.node, item.tag)),
         );
     }
-    Ok(written)
+    match list_error {
+        Some(list_error) if list_raises => Err(Flow::Escaped(list_error)),
+        _ => Ok(written),
+    }
+}
+
+/// Whether `path`, an assignment's left side, names at least one path in `item` (#8116): yq runs
+/// the right side only for a left side with a target. A left side `path(..)` cannot follow, or one
+/// that raises, answers `false`, which keeps the document's own run.
+fn left_side_has_a_path<S: EvalSemantics, V: DocumentValue>(
+    path: &Expr,
+    item: &YqContextItem<V>,
+    cur: &core::cell::Cell<YqContextTag>,
+) -> bool {
+    let paths = Expr::Builtin(Builtin::Path(Box::new(path.clone())));
+    collect_yq_context::<S, V>(
+        core::slice::from_ref(&paths),
+        core::slice::from_ref(item),
+        false,
+        cur,
+    )
+    .is_ok_and(|found| !found.is_empty())
 }
 
 /// `del(T)` over a context list whose entries all carry `EvaluateTogether`, where every branch of

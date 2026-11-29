@@ -1328,25 +1328,32 @@ pub(crate) mod yq_write_rhs {
 /// the right side is evaluated per document, as before.
 #[cfg(feature = "std")]
 pub(crate) mod yq_together_rhs {
-    use super::OwnedValue;
+    use super::{Control, OwnedValue};
     use std::cell::RefCell;
 
     thread_local! {
-        static SLOT: RefCell<Option<Vec<OwnedValue>>> = const { RefCell::new(None) };
+        static SLOT: RefCell<Option<Result<Vec<OwnedValue>, Control>>> = const { RefCell::new(None) };
     }
 
     /// Puts the previous slot back on drop, so a call that has returned never leaks its outputs
     /// into a sibling evaluation.
     #[must_use]
-    pub(crate) struct Guard(Option<Vec<OwnedValue>>);
+    pub(crate) struct Guard(Option<Result<Vec<OwnedValue>, Control>>);
 
     /// Install `outputs` as what the next assignment's right side yields, for the caller's scope.
     pub(crate) fn enter(outputs: Vec<OwnedValue>) -> Guard {
-        Guard(SLOT.with(|slot| slot.borrow_mut().replace(outputs)))
+        Guard(SLOT.with(|slot| slot.borrow_mut().replace(Ok(outputs))))
     }
 
-    /// The installed outputs; taking them empties the slot.
-    pub(crate) fn take() -> Option<Vec<OwnedValue>> {
+    /// Install `raised` as what the next assignment's right side raises, for the caller's scope:
+    /// the right side failed over the whole list, and a document whose write reads it raises that
+    /// (#8116).
+    pub(crate) fn enter_error(raised: Control) -> Guard {
+        Guard(SLOT.with(|slot| slot.borrow_mut().replace(Err(raised))))
+    }
+
+    /// The installed outputs, or the installed error; taking them empties the slot.
+    pub(crate) fn take() -> Option<Result<Vec<OwnedValue>, Control>> {
         SLOT.with(|slot| slot.borrow_mut().take())
     }
 
@@ -1373,7 +1380,11 @@ pub(crate) mod yq_together_rhs {
         Guard
     }
 
-    pub(crate) fn take() -> Option<Vec<OwnedValue>> {
+    pub(crate) fn enter_error(_raised: super::Control) -> Guard {
+        Guard
+    }
+
+    pub(crate) fn take() -> Option<Result<Vec<OwnedValue>, super::Control>> {
         None
     }
 
@@ -43372,8 +43383,11 @@ fn collect_rhs_outputs<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // #7137: under `--eval-all` the list walk has already evaluated this right side over every
     // document, which is what yq's `=` reads.
     if S::TAG == EvalTag::Yq {
-        if let Some(outputs) = yq_together_rhs::take() {
-            return Ok((outputs, None));
+        match yq_together_rhs::take() {
+            Some(Ok(outputs)) => return Ok((outputs, None)),
+            // #8116: the right side raised over the list; this write reads it, so it raises that.
+            Some(Err(raised)) => return Ok((Vec::new(), Some(raised))),
+            None => {}
         }
     }
     let _scope = S::READ_ONLY_ABSENT_KEY_IS_EMPTY.then(yq_read_only_context::enter);
