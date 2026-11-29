@@ -257,6 +257,12 @@ const SEQUENCE_ROWS: &[(&str, &str, &str)] = &[
 /// `(filter, input, yq's output)`: keys yq prints bare, which stay bare: held keys a write does
 /// not re-create, and integer keys a construction or an index makes.
 const HELD_ROWS: &[(&str, &str, &str)] = &[
+    // `*=?` creates no key under a held null, so there is none to quote (#8183).
+    (
+        ".m *=? {\"a\": {\"1\": 9}}",
+        "m: {a: null}\n",
+        "m: {a: {}}\n",
+    ),
     (".m *= {\"1\": 9}", "m: {!!str 1: a}\n", "m: {!!str 1: 9}\n"),
     (".m *= {\"1\": 9}", "m: {'1': a}\n", "m: {'1': 9}\n"),
     (".m *=? {\"1\": {\"2\": 9}}", "m: {a: 1}\n", "m: {a: 1}\n"),
@@ -360,9 +366,9 @@ const ALIAS_ROWS: &[(&str, &str, &str)] = &[
 
 /// `(filter, input, output here)`: rows still left as before, where yq differs (the gap
 /// `limitations.md` records): a key beside which yq adds a second one of the same text, an anchored,
-/// tagged held key (an anchor is also kept, where only the new key is at issue), a document that writes a key twice, a key `*=?` creates (yq
-/// creates none), a sequence construction, a sequence slot spelled other than in plain decimal, and
-/// an integer key `setpath` creates.
+/// tagged held key (an anchor is also kept, where only the new key is at issue), a document that
+/// writes a key twice, a sequence construction, a sequence slot spelled other than in plain
+/// decimal, and an integer key `setpath` creates.
 const LEFT_ROWS: &[(&str, &str, &str)] = &[
     (
         ".m *= {\"a\": {\"1\": 9}}",
@@ -378,11 +384,6 @@ const LEFT_ROWS: &[(&str, &str, &str)] = &[
         ".m *= {\"1\": 9}",
         "m:\n  1: a\n  1: b\n",
         "m:\n  1: a\n  1: 9\n",
-    ),
-    (
-        ".m *=? {\"a\": {\"1\": 9}}",
-        "m: {a: null}\n",
-        "m: {a: {1: 9}}\n",
     ),
     (".m += {\"1\": 9}", "m: {1: a}\n", "m: {1: 9}\n"),
     (".m *= {\"1\": 9}", "m: {&k 1: a}\n", "m: {&k 1: 9}\n"),
