@@ -537,6 +537,10 @@ use super::value::{
 // #7483: a call, a pipe a call leads and an `if` over an owned value, run on the tree.
 mod owned_call;
 
+// #8142: yq's assignment targets are nodes resolved before any write; a write under a node an
+// earlier write replaced lands in the detached copy.
+mod detached_targets;
+
 /// Which binary operator an operand that produced *zero outputs* is being
 /// combined under, for [`yq_empty_operand_output`].
 ///
@@ -42640,6 +42644,8 @@ fn eval_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Err(early_return) => return early_return,
     };
 
+    // #8142: whether an `--eval-all` walk already read the right side over every document.
+    let together = yq_together_rhs::installed();
     // Evaluate the RHS once, keeping every output instead of collapsing to
     // the first (#392) -- shared with `eval_compound_assign`/
     // `eval_alternative_assign` (#1778/#1844).
@@ -42727,12 +42733,14 @@ fn eval_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // container no-op flags are simply `S::TAG == EvalTag::Yq` here, unlike
     // `eval_update`'s operator-gated `scalar_noop`).
     let yq_noop = S::TAG == EvalTag::Yq;
+    let reread = |doc: &OwnedValue| yq_reread_rhs::<W, S>(value_expr, &input, doc, optional);
     fork_rhs_over_paths::<W, _>(
         pristine,
         &paths,
         rhs_values,
         terminal,
         optional,
+        yq_assign_detach(value_expr, together, &reread),
         |value| value,
         |result, path, value, is_last_path| {
             let value = if is_last_path {
@@ -43235,9 +43243,9 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // level. These writes address nodes by path, and an outer rename invalidates the path an inner
     // update was recorded under (it then wrote `b: null` at the old name), so the deepest are written
     // first, which leaves a parent's paths intact. Equal depths keep their order, and a path
-    // expression with no descent in it keeps the order it was named in (`(.a, .a.b) |= f`). A descent
+    // expression with no descent in it is ordered below (#8142, `(.a, .a.b) |= f`). A descent
     // reached through a user `def` or another builtin is not recognised here.
-    if S::TAG == EvalTag::Yq
+    let descent_sorted = S::TAG == EvalTag::Yq
         && paths.len() > 1
         && any_subexpr(path_expr, &mut |e| {
             matches!(
@@ -43245,8 +43253,8 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 Expr::RecursiveDescent
                     | Expr::Builtin(Builtin::Recurse | Builtin::RecurseDown | Builtin::RecurseF(_))
             )
-        })
-    {
+        });
+    if descent_sorted {
         // Cached: the key spells out a path's components, once per path and not once per comparison.
         paths.sort_by_cached_key(|path| {
             let mut steps = Vec::new();
@@ -43317,15 +43325,52 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // `delpaths` state here; the streaming route cannot know its count ahead
     // of time and therefore always collects.
     let defer_deletes = S::TAG == EvalTag::Jq && paths.len() > 1;
+    // #8142: yq's `|=` resolves every target node first (creating what is missing, in the order
+    // the targets are named) and then updates them last to first (`assignUpdateOperator` walks
+    // its matches from the back). Only where one target stands under another can that order
+    // show, so only there are the targets created up front and the writes reversed; the deepest-
+    // first order of a descent above already puts every target before the ones over it, and
+    // `sort_keys(f)` creates nothing.
+    if S::TAG == EvalTag::Yq
+        && !descent_sorted
+        && !skip_absent_paths
+        && detached_targets::nested(&paths, &result)
+    {
+        for path in &paths {
+            // A path that cannot be walked raises from its own write below.
+            let _ = update_path::<S>(&mut result, path, &Expr::Identity, false, scalar_noop, None);
+        }
+        paths.reverse();
+    }
+    // A target under one an earlier update replaced is updated in the detached copy.
+    let mut detached = (S::TAG == EvalTag::Yq)
+        .then(|| detached_targets::DetachedTargets::plan(&paths, &result))
+        .flatten();
     let mut deletes = DeferredUpdateDeletes::default();
     let mut untouched = true;
-    for path in &paths {
+    for (i, path) in paths.iter().enumerate() {
         let pos = positioned.then(|| UpdatePos {
             path: base.clone(),
             base_len: base.len(),
             pre: pre_update.as_ref(),
             shares_pre,
         });
+        if let Some(copy) = detached.as_mut().and_then(|plan| plan.detached_copy(i)) {
+            let _body =
+                (pre.is_some() && !is_root_path(path)).then(alias_identity::enter_update_body);
+            match update_path::<S>(copy, path, filter_expr, false, scalar_noop, pos.as_ref()) {
+                Ok(_) => continue,
+                Err(escape) => {
+                    return match escape {
+                        EvalEscape::Error(_) if optional => QueryResult::None,
+                        other => other.into(),
+                    };
+                }
+            }
+        }
+        let before = detached
+            .as_ref()
+            .and_then(|plan| plan.before_write(i, &result));
         // #3036: a root path before any successful write still updates the
         // original document. A pending deletion leaves it untouched (#3030),
         // so a later root filter still sees `$x`'s own node.
@@ -43358,6 +43403,9 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             Ok(wrote) => {
                 if wrote {
                     untouched = false;
+                }
+                if let Some(plan) = detached.as_mut() {
+                    plan.after_write(i, before, &result);
                 }
             }
             // #3663: see the streaming route above.
@@ -44478,6 +44526,54 @@ fn stream_path_writes<S: EvalSemantics>(
     }
 }
 
+/// How [`fork_rhs_over_paths`] treats a target under one an earlier write replaced (#8142).
+enum Detach<'r> {
+    /// Every target writes the document: jq mode, and a write loop that only collects.
+    Off,
+    /// Such a target writes the detached copy, with the right side's value as it was read.
+    On,
+    /// As `On`, with the right side read again over the document as it stands (yq reads it once
+    /// per target), for a right side that reads the document.
+    Reread(&'r dyn Fn(&OwnedValue) -> Result<Option<OwnedValue>, EvalEscape>),
+}
+
+/// The right side of a yq `=` or `op=` read again over `doc` (#8142): its last output, `None`
+/// for none, or what it raises. Only for a target an earlier write detached, whose write is
+/// dropped, so what matters is whether the read raises.
+fn yq_reread_rhs<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    value_expr: &Expr,
+    input: &StandardJson<'_, W>,
+    doc: &OwnedValue,
+    optional: bool,
+) -> Result<Option<OwnedValue>, EvalEscape> {
+    match collect_rhs_outputs::<W, S>(value_expr, input, Some(doc), optional) {
+        Ok((mut values, None)) => Ok(values.pop()),
+        Ok((_, Some(control))) => Err(control.into()),
+        Err(QueryResult::Error(e)) => Err(e.into()),
+        // An error an outer `?` swallowed: the whole assignment answers nothing.
+        Err(_) => Err(EvalError::new("assignment right side failed").into()),
+    }
+}
+
+/// The [`Detach`] mode of a yq `=`/`op=` over `value_expr`: a literal right side, and one an
+/// `--eval-all` walk read over every document (`together`), are not read again.
+fn yq_assign_detach<'r>(
+    value_expr: &Expr,
+    together: bool,
+    reread: &'r dyn Fn(&OwnedValue) -> Result<Option<OwnedValue>, EvalEscape>,
+) -> Detach<'r> {
+    if together
+        || matches!(
+            super::eval_generic::strip_parens(value_expr),
+            Expr::Literal(_)
+        )
+    {
+        Detach::On
+    } else {
+        Detach::Reread(reread)
+    }
+}
+
 /// Shared RHS-fork loop for `eval_assign`/`eval_compound_assign`/
 /// `eval_alternative_assign` (#1844): forks a whole document per RHS
 /// output (`rhs_values` and `terminal` already normalized by
@@ -44497,12 +44593,14 @@ fn stream_path_writes<S: EvalSemantics>(
 /// `eval_alternative_assign` pass `build_filter`, since `update_path` only
 /// ever borrows the filter it builds once per RHS output and applies
 /// unchanged to every path (`is_last_path` is unused there).
+#[allow(clippy::too_many_arguments)]
 fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
     mut pristine: OwnedValue,
     paths: &[Expr],
     rhs_values: Vec<OwnedValue>,
     terminal: Option<Control>,
     optional: bool,
+    detach: Detach<'_>,
     mut prepare: impl FnMut(OwnedValue) -> State,
     mut write_one: impl FnMut(&mut OwnedValue, &Expr, &mut State, bool) -> Result<(), EvalEscape>,
 ) -> QueryResult<'a, W> {
@@ -44513,6 +44611,11 @@ fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
     // installed, so each forked result can re-copy a written anchor into the
     // alias slots that were still untouched copies of it.
     let pre = alias_identity::active().then(|| pristine.clone());
+    // #8142: yq resolved every target before writing any; a path under one an earlier write
+    // replaced writes the detached copy instead of the document.
+    let mut detached = (!matches!(detach, Detach::Off))
+        .then(|| detached_targets::DetachedTargets::plan(paths, &pristine))
+        .flatten();
     for (j, rhs_value) in rhs_values.into_iter().enumerate() {
         let mut result = if j == rhs_last {
             core::mem::replace(&mut pristine, OwnedValue::Null)
@@ -44520,8 +44623,33 @@ fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
             pristine.clone()
         };
         let mut state = prepare(rhs_value);
+        if let Some(plan) = detached.as_mut() {
+            plan.reset();
+        }
         for (i, path) in paths.iter().enumerate() {
-            if let Err(escape) = write_one(&mut result, path, &mut state, i == last_path) {
+            let is_last = i == last_path;
+            let written = match detached.as_mut() {
+                None => write_one(&mut result, path, &mut state, is_last),
+                Some(plan) => match (plan.detached_copy(i), &detach) {
+                    // yq reads the right side again for this target, over the document as the
+                    // writes before it left it: what it raises there is raised.
+                    (Some(copy), Detach::Reread(reread)) => match reread(&result) {
+                        Ok(Some(value)) => write_one(copy, path, &mut prepare(value), true),
+                        Ok(None) => Ok(()),
+                        Err(escape) => Err(escape),
+                    },
+                    (Some(copy), _) => write_one(copy, path, &mut state, is_last),
+                    (None, _) => {
+                        let before = plan.before_write(i, &result);
+                        let written = write_one(&mut result, path, &mut state, is_last);
+                        if written.is_ok() {
+                            plan.after_write(i, before, &result);
+                        }
+                        written
+                    }
+                },
+            };
+            if let Err(escape) = written {
                 // Atomic per RHS output: this output's own path list
                 // contributes nothing, and the whole fan-out terminates
                 // here -- `docs` (only the strictly earlier,
@@ -44571,6 +44699,7 @@ fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     rhs_values: Vec<OwnedValue>,
     terminal: Option<Control>,
     yq_targets: Option<YqAssignTargets>,
+    detach: Detach<'_>,
     build_filter: impl FnMut(OwnedValue) -> Expr,
 ) -> QueryResult<'a, W> {
     let (rhs_values, terminal) = match normalize_rhs_values_for_fork::<W, S>(
@@ -44605,6 +44734,7 @@ fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         rhs_values,
         terminal,
         optional,
+        detach,
         build_filter,
         move |result, path, filter, _is_last_path| {
             // `None`: `filter` here is always `. op <value>` (or `. //
@@ -44671,6 +44801,7 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Err(early_return) => return early_return,
     };
 
+    let together = yq_together_rhs::installed();
     let (rhs_values, terminal) = match collect_rhs_outputs::<W, S>(
         value_expr,
         &input,
@@ -44680,6 +44811,7 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Ok(v) => v,
         Err(early_return) => return early_return,
     };
+    let reread = |doc: &OwnedValue| yq_reread_rhs::<W, S>(value_expr, &input, doc, optional);
 
     // #1101's whole no-op (slice, field and index step on a scalar) applies to `Add` only; every
     // other operator gets the slice half on an absent (`null`) target (#1390), where real yq's
@@ -44692,6 +44824,7 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         rhs_values,
         terminal,
         yq_targets,
+        yq_assign_detach(value_expr, together, &reread),
         move |rhs_value| Expr::Arithmetic {
             op: arith_op,
             left: Box::new(Expr::Identity),
@@ -44740,6 +44873,7 @@ fn eval_alternative_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Err(early_return) => return early_return,
     };
 
+    let together = yq_together_rhs::installed();
     let (rhs_values, terminal) = match collect_rhs_outputs::<W, S>(
         value_expr,
         &input,
@@ -44749,6 +44883,7 @@ fn eval_alternative_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Ok(v) => v,
         Err(early_return) => return early_return,
     };
+    let reread = |doc: &OwnedValue| yq_reread_rhs::<W, S>(value_expr, &input, doc, optional);
 
     // `true`: real yq has no `//=` syntax at all (`'//' expects 2 args but
     // there is 1`, confirmed live), so there's no external oracle for this
@@ -44768,6 +44903,7 @@ fn eval_alternative_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         rhs_values,
         terminal,
         yq_targets,
+        yq_assign_detach(value_expr, together, &reread),
         |rhs_value| {
             Expr::Alternative(
                 Box::new(Expr::Identity),
@@ -45349,12 +45485,14 @@ fn eval_key_rename<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Ok(v) => v,
         Err(early_return) => return early_return,
     };
+    // `false`: the renames are collected and applied once, deepest first.
     fork_rhs_over_paths::<W, _>(
         pristine,
         &paths,
         rhs_values,
         terminal,
         optional,
+        Detach::Off,
         |value| (value, Vec::<(Expr, String)>::new()),
         |result, path, (value, pending), is_last_path| {
             let (text, _) = rename_key_text::<S>(value)?;

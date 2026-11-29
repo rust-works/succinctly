@@ -1,0 +1,146 @@
+//! #8142: yq resolves every target of an assignment to a node before it writes any of them, and
+//! an update replaces a node's children with copies, so a later write to a node that stood under
+//! an updated one lands in the detached subtree and is lost. `(.m, .m[1]) = .o` over `m: [p, q]` /
+//! `o: {"1": 5}` writes `m: {"1": 5}` in yq v4.53.3; writing the paths in turn resolved `.m[1]`
+//! against the new mapping and wrote `m: {"1": {"1": 5}}`. yq's `|=` updates its targets last to
+//! first. Every row is captured from yq v4.53.3 (`-o json -I0`).
+
+use anyhow::Result;
+
+use crate::{run_jq_stdin, run_yq_stdin, run_yq_stdin_with_stderr};
+
+const MIX: &str = "m: [p, q]\no: {\"1\": 5}\nd: {b: {x: 1}}\nn: null\ns: str\n";
+
+/// `MIX` with `m`, `d`, `n` and `s` as given (JSON text).
+fn mix(m: &str, d: &str, n: &str, s: &str) -> String {
+    format!("{{\"m\":{m},\"o\":{{\"1\":5}},\"d\":{d},\"n\":{n},\"s\":{s}}}\n")
+}
+
+const M: &str = "[\"p\",\"q\"]";
+const D: &str = "{\"b\":{\"x\":1}}";
+const S: &str = "\"str\"";
+
+fn assert_json(filter: &str, input: &str, args: &[&str], expected: &str) -> Result<()> {
+    let mut all = vec!["-o", "json", "-I0"];
+    all.extend_from_slice(args);
+    let (out, code) = run_yq_stdin(filter, input, &all)?;
+    assert_eq!((out.as_str(), code), (expected, 0), "{filter} {args:?}");
+    Ok(())
+}
+
+#[test]
+fn a_write_under_a_replaced_node_is_lost_8142() -> Result<()> {
+    let o = "{\"1\":5}";
+    for (filter, expected) in [
+        // The issue's row, and its mirror (already right).
+        ("(.m, .m[1]) = .o", mix(o, D, "null", S)),
+        ("(.m[1], .m) = .o", mix(o, D, "null", S)),
+        // Through `.[]`, `select`, a negative index and an index past the end.
+        ("(.m, .m[]) = .o", mix(o, D, "null", S)),
+        ("(.m, (.m[] | select(. == \"q\"))) = .o", mix(o, D, "null", S)),
+        ("(.m, .m[0]) = [\"a\"]", mix("[\"a\"]", D, "null", S)),
+        ("(.m, .m[-1]) = [\"a\",\"b\"]", mix("[\"a\",\"b\"]", D, "null", S)),
+        ("(.m, .m[5]) = .o", mix(o, D, "null", S)),
+        // A null, a scalar and an absent container the first write replaces.
+        ("(.n, .n.k) = .o", mix(M, D, o, S)),
+        ("(.s, .s.k) = .o", mix(M, D, "null", o)),
+        (
+            "(.zz, .zz.k) = .o",
+            "{\"m\":[\"p\",\"q\"],\"o\":{\"1\":5},\"d\":{\"b\":{\"x\":1}},\"n\":null,\"s\":\"str\",\"zz\":{\"1\":5}}\n"
+                .to_string(),
+        ),
+        ("(.o, .o[\"1\"]) = [1]", "{\"m\":[\"p\",\"q\"],\"o\":[1],\"d\":{\"b\":{\"x\":1}},\"n\":null,\"s\":\"str\"}\n".to_string()),
+        // The root.
+        ("(., .m) = 1", "1\n".to_string()),
+        ("(.m, .) = 1", "1\n".to_string()),
+        // Three levels, in either order.
+        ("(.d, .d.b, .d.b.x) = 3", mix(M, "3", "null", S)),
+        ("(.d.b, .d, .d.b.x) = {\"x\": 2}", mix(M, "{\"x\":2}", "null", S)),
+        // `op=` writes in order: a write under the replaced node is lost, one before it lands.
+        ("(.d, .d.b) += {\"c\": 1}", mix(M, "{\"b\":{\"x\":1},\"c\":1}", "null", S)),
+        ("(.d.b, .d) += {\"c\": 1}", mix(M, "{\"b\":{\"x\":1,\"c\":1},\"c\":1}", "null", S)),
+        ("(.d, .d[]) += {\"z\": 1}", mix(M, "{\"b\":{\"x\":1},\"z\":1}", "null", S)),
+    ] {
+        assert_json(filter, MIX, &[], &expected)?;
+    }
+    Ok(())
+}
+
+/// yq's `|=` updates its targets last to first, so a target named after the one it stands under
+/// is updated first and the outer update reads it.
+#[test]
+fn an_update_runs_its_targets_last_to_first_8142() -> Result<()> {
+    for (filter, d) in [
+        ("(.d, .d.b.x) |= {\"x\": 3}", "{\"x\":3}"),
+        ("(.d, .d.b) |= .b", "null"),
+        ("(.d.b, .d) |= .b", "{\"x\":1}"),
+        (
+            "(.d, .d.b) |= {\"q\": .}",
+            "{\"q\":{\"b\":{\"q\":{\"x\":1}}}}",
+        ),
+        ("(.d, .d[]) |= {\"z\": 1}", "{\"z\":1}"),
+        ("(.d, .d.b) |= .", D),
+    ] {
+        assert_json(filter, MIX, &[], &mix(M, d, "null", S))?;
+    }
+    // Targets that are missing are still created in the order they are named.
+    assert_json("(.p, .p.q, .r) |= 1", "{}", &[], "{\"p\":1,\"r\":1}\n")?;
+    Ok(())
+}
+
+/// The write to the detached node still runs, so its error is still raised.
+#[test]
+fn a_lost_write_still_raises_8142() -> Result<()> {
+    let (out, err, code) =
+        run_yq_stdin_with_stderr("(.d, .d.b.x) += {\"c\": 1}", MIX, &["-o", "json", "-I0"])?;
+    assert_eq!((out.as_str(), code), ("", 1));
+    assert!(err.contains("cannot be added to a !!int"), "{err}");
+    Ok(())
+}
+
+/// A write that leaves the node's value as it was does not detach what stands under it.
+#[test]
+fn an_unchanged_value_keeps_the_write_below_it_8142() -> Result<()> {
+    assert_json("(.d, .d.b) |= .", MIX, &[], &mix(M, D, "null", S))?;
+    assert_json(
+        "(.a.b, .a) |= (select(tag == \"!!map\") // 5)",
+        "a: {b: 0}\n",
+        &[],
+        "{\"a\":{\"b\":5}}\n",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn every_document_and_eval_all_8142() -> Result<()> {
+    let multi = "m: [p, q]\no: {\"1\": 5}\n---\nm: {k: v}\no: [1]\n";
+    assert_json(
+        "(.m, .m[1]) = .o",
+        multi,
+        &[],
+        "{\"m\":{\"1\":5},\"o\":{\"1\":5}}\n{\"m\":[1],\"o\":[1]}\n",
+    )?;
+    assert_json(
+        "(.m, .m[1]) = .o",
+        multi,
+        &["--eval-all"],
+        "{\"m\":[1],\"o\":{\"1\":5}}\n{\"m\":[1],\"o\":[1]}\n",
+    )?;
+    Ok(())
+}
+
+/// jq's `=` writes each path in turn over the document the earlier ones wrote, as before.
+#[test]
+fn jq_mode_is_unchanged_8142() -> Result<()> {
+    for (filter, expected) in [
+        (
+            "(.m, .m[1]) = .o",
+            "{\"m\":[\"p\",{\"1\":5}],\"o\":{\"1\":5}}\n",
+        ),
+        ("(.m, .m[1]) |= 3", "{\"m\":3,\"o\":{\"1\":5}}\n"),
+    ] {
+        let (out, code) = run_jq_stdin(filter, "{\"m\":[\"p\",\"q\"],\"o\":{\"1\":5}}", &["-c"])?;
+        assert_eq!((out.as_str(), code), (expected, 0), "{filter}");
+    }
+    Ok(())
+}
