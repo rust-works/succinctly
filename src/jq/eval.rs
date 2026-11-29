@@ -43331,37 +43331,37 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // `sort_keys(f)` creates nothing. A body that writes below its node (`.b.p = 9`) or passes it
     // on (`select(..)`) answers the node itself, which yq's update leaves in place, children and
     // all, so such an update keeps the route it had.
-    let node_replaced = S::TAG == EvalTag::Yq
+    let backwards = S::TAG == EvalTag::Yq
         && paths.len() > 1
-        && (!is_alias_sensitive_assign(filter_expr) || assigns_to_its_own_target(filter_expr));
-    if node_replaced
         && !descent_sorted
         && !skip_absent_paths
-        && detached_targets::nested(&paths, &result)
-    {
+        && (!is_alias_sensitive_assign(filter_expr) || assigns_to_its_own_target(filter_expr))
+        && detached_targets::nested(&paths, &result);
+    if backwards {
         for path in &paths {
             // A path that cannot be walked raises from its own write below.
             let _ = update_path::<S>(&mut result, path, &Expr::Identity, false, scalar_noop, None);
         }
-        paths.reverse();
     }
     // A target under one an earlier update replaced is updated in the detached copy.
-    let mut detached = node_replaced
-        .then(|| detached_targets::DetachedTargets::plan(&paths, &result))
+    let mut detached = backwards
+        .then(|| detached_targets::DetachedTargets::new(&paths, &result, true))
         .flatten();
     let mut deletes = DeferredUpdateDeletes::default();
     let mut untouched = true;
-    for (i, path) in paths.iter().enumerate() {
+    let count = paths.len();
+    for k in 0..count {
+        let i = if backwards { count - 1 - k } else { k };
+        let path = &paths[i];
         let pos = positioned.then(|| UpdatePos {
             path: base.clone(),
             base_len: base.len(),
             pre: pre_update.as_ref(),
             shares_pre,
         });
-        if let Some(copy) = detached.as_mut().and_then(|plan| plan.detached_copy(i)) {
-            let _body =
-                (pre.is_some() && !is_root_path(path)).then(alias_identity::enter_update_body);
-            match update_path::<S>(copy, path, filter_expr, false, scalar_noop, pos.as_ref()) {
+        if let Some((copy, rest)) = detached.as_mut().and_then(|plan| plan.detached_copy(i)) {
+            let _body = pre.is_some().then(alias_identity::enter_update_body);
+            match update_path::<S>(copy, &rest, filter_expr, false, scalar_noop, pos.as_ref()) {
                 Ok(_) => continue,
                 Err(escape) => {
                     return match escape {
@@ -44615,7 +44615,7 @@ fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
     // #8142: yq resolved every target before writing any; a path under one an earlier write
     // replaced writes the detached copy instead of the document.
     let mut detached = (!matches!(detach, Detach::Off))
-        .then(|| detached_targets::DetachedTargets::plan(paths, &pristine))
+        .then(|| detached_targets::DetachedTargets::new(paths, &pristine, false))
         .flatten();
     for (j, rhs_value) in rhs_values.into_iter().enumerate() {
         let mut result = if j == rhs_last {
@@ -44634,12 +44634,12 @@ fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
                 Some(plan) => match (plan.detached_copy(i), &detach) {
                     // yq reads the right side again for this target, over the document as the
                     // writes before it left it: what it raises there is raised.
-                    (Some(copy), Detach::Reread(reread)) => match reread(&result) {
-                        Ok(Some(value)) => write_one(copy, path, &mut prepare(value), true),
+                    (Some((copy, rest)), Detach::Reread(reread)) => match reread(&result) {
+                        Ok(Some(value)) => write_one(copy, &rest, &mut prepare(value), true),
                         Ok(None) => Ok(()),
                         Err(escape) => Err(escape),
                     },
-                    (Some(copy), _) => write_one(copy, path, &mut state, is_last),
+                    (Some((copy, rest)), _) => write_one(copy, &rest, &mut state, is_last),
                     (None, _) => {
                         let before = plan.before_write(i, &result);
                         let written = write_one(&mut result, path, &mut state, is_last);

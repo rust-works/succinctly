@@ -2718,7 +2718,7 @@ An update whose body writes below its node or passes it on (`.b.p = 9`, `select(
 Still different:
 - a write that leaves the node's value equal to what it was is not taken to replace it, so what stands under it is still written: yq keeps the node only when the new value is the node itself (`(.d, .d.b) |= .`), and replaces it for an equal value read from elsewhere (`(.a, .a.b) = .c` over `a: {b: 0}` / `c: {b: 0}` is `a: {b: 0}` in yq and `a: {b: {b: 0}}` here, as before);
 - a path that writes the node it reads (`(.d, .d.b.x) = .d`) is yq's self-reference, which yq answers with a copy of the node holding an empty copy of itself (`d: {b: {x: {b: {x: {}}}}}`); the write here lands under the new value, as before;
-- a path through `.[]` or a slice, an index the document does not resolve, or one spelled through a different index (`.m[-1]` against `.m[1]`) is not recognised as standing over another, and its writes keep the order they had;
+- a path through `.[]` or a slice, or with an index the document does not resolve, is not recognised as standing over another, and its writes keep the order they had (a negative index is resolved first, so `.m[-1]` stands over `.m[1][0]` for a two-element `m`);
 - a write under a node replaced inside the detached copy itself sees that copy as the write before it left it, where yq sees the node before that write.
 
 ### String interpolation with a multi-valued `\(...)` slot — yq takes the first value only

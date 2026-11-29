@@ -110,15 +110,23 @@ fn value_at<'d>(doc: &'d OwnedValue, steps: &[Step<'_>]) -> Option<&'d OwnedValu
     })
 }
 
-/// Whether one of `paths` stands under another, in either order: the only shape in which the
-/// order of the writes, or a node an earlier write detached, can show. Cheap to answer no for
-/// the common shapes: one path, or paths that are all as long as each other.
-pub(super) fn nested(paths: &[Expr], doc: &OwnedValue) -> bool {
-    Plan::build(paths, doc).is_some_and(|plan| plan.nested)
+/// How many navigation components `path` spells (a pipe's stages summed, parentheses and `?`
+/// looked through), counted without allocating. Two paths of the same count cannot stand one
+/// under the other: a path under a wholly static one spells all of its steps and more.
+fn component_count(path: &Expr) -> usize {
+    match path {
+        Expr::Identity => 0,
+        Expr::Pipe(stages) => stages.iter().map(component_count).sum(),
+        Expr::Paren(inner) | Expr::Optional(inner) => component_count(inner),
+        _ => 1,
+    }
 }
 
 /// Which write of a loop over `paths` lands in a detached copy, and that copy (#8142).
 pub(super) struct DetachedTargets<'p> {
+    paths: &'p [Expr],
+    /// Per path: its static steps, spelled against the document the targets were resolved in.
+    spelled: Vec<Spelled<'p>>,
     /// Per path: its identity when it is wholly static (the first path spelled the same way).
     key: Vec<Option<usize>>,
     /// Per path: the static paths written before it that stand over it, outermost first.
@@ -127,101 +135,95 @@ pub(super) struct DetachedTargets<'p> {
     over: Vec<bool>,
     /// Per identity: the index of the first write that changed its value.
     changed_at: Vec<Option<usize>>,
-    /// Per identity: the document just before that write, where what stood under it now lives.
+    /// Per identity: its value just before that write, the detached node what stood under it
+    /// now lives in.
     detached: Vec<Option<OwnedValue>>,
-    /// Per path: its static steps, for comparing the value before and after its write.
-    spelled: Vec<Spelled<'p>>,
 }
 
-struct Plan<'p> {
-    spelled: Vec<Spelled<'p>>,
-    key: Vec<Option<usize>>,
-    under: Vec<Vec<usize>>,
-    /// A path stands under another one, written before or after it.
-    nested: bool,
-    /// A path stands under one written before it.
-    under_earlier: bool,
+/// Whether one of `paths` stands under another, in either order: the only shape in which the
+/// order of `|=`'s writes, or a node an earlier write detached, can show.
+pub(super) fn nested(paths: &[Expr], doc: &OwnedValue) -> bool {
+    let Some(spelled) = spell_all(paths, doc) else {
+        return false;
+    };
+    [false, true].into_iter().any(|backwards| {
+        relation(&spelled, backwards)
+            .1
+            .iter()
+            .any(|over_me| !over_me.is_empty())
+    })
 }
 
-impl<'p> Plan<'p> {
-    fn build(paths: &'p [Expr], doc: &OwnedValue) -> Option<Self> {
-        if paths.len() < 2 {
-            return None;
+/// Every path of `paths` spelled over `doc`, or `None` without spelling anything when no path
+/// can stand under another: one path, or paths that are all as long as each other.
+fn spell_all<'p>(paths: &'p [Expr], doc: &OwnedValue) -> Option<Vec<Spelled<'p>>> {
+    let first_count = component_count(paths.get(1)?);
+    if paths
+        .iter()
+        .all(|path| component_count(path) == first_count)
+    {
+        return None;
+    }
+    Some(paths.iter().map(|path| spell(path, doc)).collect())
+}
+
+/// For writes over `spelled` in order (`backwards`: last to first; indexes are always counted
+/// from the front): each path's identity when it is wholly static (the first path written that is
+/// spelled the same way), and the static paths written before it that stand over it, outermost
+/// first.
+fn relation(spelled: &[Spelled<'_>], backwards: bool) -> (Vec<Option<usize>>, Vec<Vec<usize>>) {
+    let n = spelled.len();
+    let at = |pos: usize| if backwards { n - 1 - pos } else { pos };
+    let mut first: BTreeMap<&[Step<'_>], usize> = BTreeMap::new();
+    let mut key = vec![None; n];
+    for pos in 0..n {
+        let s = &spelled[at(pos)];
+        if s.complete {
+            key[at(pos)] = Some(*first.entry(s.steps.as_slice()).or_insert(at(pos)));
         }
-        let spelled: Vec<Spelled<'p>> = paths.iter().map(|path| spell(path, doc)).collect();
-        // A path stands under a wholly static one only if it is longer than it, or as long and
-        // followed by more than plain steps.
-        let shortest = spelled
-            .iter()
-            .filter(|s| s.complete)
-            .map(|s| s.steps.len())
-            .min()?;
-        let longest = spelled
-            .iter()
-            .map(|s| s.steps.len() + usize::from(!s.complete))
-            .max()?;
-        if longest <= shortest {
-            return None;
-        }
-        // The first path spelled each wholly static way.
-        let mut first: BTreeMap<&[Step<'p>], usize> = BTreeMap::new();
-        let mut key = vec_with_capacity(paths.len());
-        for (i, s) in spelled.iter().enumerate() {
-            key.push(
-                s.complete
-                    .then(|| *first.entry(s.steps.as_slice()).or_insert(i)),
-            );
-        }
-        let mut under = vec_with_capacity(paths.len());
-        let mut nested = false;
-        let mut under_earlier = false;
-        for (i, s) in spelled.iter().enumerate() {
-            // Every proper prefix of the static steps, and the steps themselves when more
-            // follows them.
-            let mut over_me = Vec::new();
-            for len in 0..s.steps.len() + usize::from(!s.complete) {
-                if let Some(&j) = first.get(&s.steps[..len]) {
-                    nested = true;
-                    if j < i {
-                        under_earlier = true;
-                        over_me.push(j);
-                    }
+    }
+    let mut under = vec![Vec::new(); n];
+    for pos in 0..n {
+        let i = at(pos);
+        let s = &spelled[i];
+        // Every proper prefix of the static steps, and the steps themselves when more follows.
+        for len in 0..s.steps.len() + usize::from(!s.complete) {
+            if let Some(&j) = first.get(&s.steps[..len]) {
+                // `j` is the identity's first write; it is before `i` when its position is.
+                let j_pos = if backwards { n - 1 - j } else { j };
+                if j_pos < pos {
+                    under[i].push(j);
                 }
             }
-            under.push(over_me);
         }
-        Some(Plan {
-            spelled,
-            key,
-            under,
-            nested,
-            under_earlier,
-        })
     }
+    (key, under)
 }
 
 impl<'p> DetachedTargets<'p> {
-    /// The plan for writing `paths` in order over `doc` (the document every target was resolved
-    /// in), or `None` when no path stands under one written before it, which leaves the loop as
-    /// it was.
-    pub(super) fn plan(paths: &'p [Expr], doc: &OwnedValue) -> Option<Self> {
-        let plan = Plan::build(paths, doc)?;
-        if !plan.under_earlier {
-            return None;
-        }
+    /// The plan for writing `paths` over `doc` (the document every target was resolved in), in
+    /// order or (`backwards`) last to first, or `None` when no path stands under one written
+    /// before it, which leaves the loop as it was.
+    pub(super) fn new(paths: &'p [Expr], doc: &OwnedValue, backwards: bool) -> Option<Self> {
+        let spelled = spell_all(paths, doc)?;
+        let (key, under) = relation(&spelled, backwards);
         let mut over = vec![false; paths.len()];
-        for over_me in &plan.under {
+        for over_me in &under {
             for &j in over_me {
                 over[j] = true;
             }
         }
+        if !over.iter().any(|&o| o) {
+            return None;
+        }
         Some(DetachedTargets {
-            key: plan.key,
-            under: plan.under,
+            paths,
+            spelled,
+            key,
+            under,
             over,
             changed_at: vec![None; paths.len()],
             detached: vec![None; paths.len()],
-            spelled: plan.spelled,
         })
     }
 
@@ -231,23 +233,42 @@ impl<'p> DetachedTargets<'p> {
         self.detached.iter_mut().for_each(|d| *d = None);
     }
 
-    /// The detached copy path `i`'s write goes to, when a write before it replaced the value of
-    /// a node above it (the first such write, which is the one that took it out of the
-    /// document). `None`: it writes the document.
-    pub(super) fn detached_copy(&mut self, i: usize) -> Option<&mut OwnedValue> {
+    /// Where path `i`'s write goes when a write before it replaced the value of a node above it
+    /// (the first such write, which is the one that took it out of the document): that node's
+    /// old value, and the rest of the path below it. `None`: it writes the document.
+    pub(super) fn detached_copy(&mut self, i: usize) -> Option<(&mut OwnedValue, Expr)> {
         let j = self.under[i]
             .iter()
             .filter_map(|&j| self.changed_at[j].map(|at| (at, j)))
             .min()?
             .1;
-        self.detached[j].as_mut()
+        let depth = self.spelled[j].steps.len();
+        let mut components = Vec::new();
+        super::push_path_components(&mut components, &self.paths[i]);
+        // The steps over the node are the path's own leading fields and indexes.
+        if components.len() <= depth
+            || !components[..depth].iter().all(|c| {
+                matches!(
+                    super::unwrap_path_component(c).0,
+                    Expr::Field(_) | Expr::Index { .. }
+                )
+            })
+        {
+            return None; // patchcov: coverage tolerate-line reason="unreachable for the resolved paths a write loop holds: spell walks the same leading fields and indexes push_path_components flattens"
+        }
+        let rest = super::flatten_components(components.split_off(depth));
+        Some((self.detached[j].as_mut()?, rest))
     }
 
-    /// The document as it stands before path `i` writes it, kept only when a later path stands
-    /// under `i` and nothing has replaced `i`'s value yet.
+    /// Path `i`'s value as it stands before the path writes it, kept only when a later path
+    /// stands under `i` and nothing has replaced `i`'s value yet. A refcounted copy of that one
+    /// value, not of the document.
     pub(super) fn before_write(&self, i: usize, doc: &OwnedValue) -> Option<OwnedValue> {
         let key = self.key[i]?;
-        (self.over[key] && self.changed_at[key].is_none()).then(|| doc.clone())
+        if !self.over[key] || self.changed_at[key].is_some() {
+            return None;
+        }
+        value_at(doc, &self.spelled[i].steps).cloned()
     }
 
     /// Record path `i`'s write into `doc`, given [`before_write`](Self::before_write)'s copy: a
@@ -256,8 +277,7 @@ impl<'p> DetachedTargets<'p> {
         let (Some(before), Some(key)) = (before, self.key[i]) else {
             return;
         };
-        let steps = &self.spelled[i].steps;
-        if value_at(&before, steps) != value_at(doc, steps) {
+        if value_at(doc, &self.spelled[i].steps) != Some(&before) {
             self.changed_at[key] = Some(i);
             self.detached[key] = Some(before);
         }
