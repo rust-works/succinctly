@@ -8391,15 +8391,15 @@ fn test_seq_warning_columns_count_raw_bytes_1723() -> Result<()> {
 /// printed too (#3199): this test used to pin empty stdout.
 #[test]
 fn test_seq_malformed_bom_with_no_rs_byte_warns_1723() -> Result<()> {
-    // jq 1.7.1 also warned `Potentially truncated top-level numeric value at EOF
-    // at line 1, column 3` for the `2`; jq 1.8.2's empty last call resets first,
-    // wiping both (#7718), and these rows are 1.8.2's.
+    // jq 1.7.1 warns for the `2` its last read leaves waiting; jq 1.8.2's empty last call
+    // resets first and wipes it (#7718). `succinctly jq` followed 1.8.2 from #7718 until #7987's
+    // step 10a read the stream through the reader model, which makes no such call (#7971).
     for input in [&b"\xef\xbb1 2"[..], b"\xef1 2"] {
         let (output, code) = spawn_jq(&["--seq", "-c", "."], Some(input))?;
         assert_eq!(code, 0);
         assert_eq!(
             String::from_utf8_lossy(&output.stderr),
-            "",
+            "jq: ignoring parse error: Potentially truncated top-level numeric value at EOF at line 1, column 3\n",
             "input {input:?}"
         );
         assert_eq!(output.stdout, b"\x1e1\n", "input {input:?}");
@@ -8457,44 +8457,41 @@ fn test_seq_bom_verdict_comes_from_raw_bytes_3195_3199() -> Result<()> {
 /// `input` received it as an error at `(at <unknown>)`. jq 1.8.2 reads the empty
 /// buffer after the last bytes before it hands the array on, so the report is the
 /// reading call's, printed before the filter runs, and `input` finds the end of
-/// the stream (`break`); `succinctly jq` follows it since #7718. Every row is jq
-/// 1.8.2's (`/opt/homebrew/bin/jq`), except the position after the last input,
-/// which is jq 1.7.1's (#7607: 1.8.2 names `<stdin>:0` and `"<stdin>"`).
+/// the stream (`break`). `succinctly jq` followed 1.8.2 from #7718 until #7987's
+/// step 10a read `--seq -s` through the reader model, whose slurp loop is jq
+/// 1.7.1's (#7971). Every row was captured from jq 1.7.1 (`/usr/bin/jq`).
 #[test]
 fn test_seq_slurp_eof_warning_comes_before_the_filter_3201() -> Result<()> {
     const WARNING: &str =
         "jq: ignoring parse error: Unfinished JSON term at EOF at line 1, column 3\n";
+    const RAISED: &str =
+        "jq: error (at <unknown>): Unfinished JSON term at EOF at line 1, column 3\n";
     for (filter, stdout, stderr, exit) in [
         (".", "\x1e[1]\n".to_string(), WARNING.to_string(), 0),
-        ("halt", String::new(), WARNING.to_string(), 0),
+        ("halt", String::new(), String::new(), 0),
         (
             "error(\"x\")",
             String::new(),
-            format!("{WARNING}jq: error (at <stdin>:0): x\n"),
+            format!("jq: error (at <stdin>:0): x\n{WARNING}"),
             5,
         ),
-        (
-            ".,  input",
-            "\x1e[1]\n".to_string(),
-            format!("{WARNING}jq: error (at <unknown>): break\n"),
-            5,
-        ),
+        (".,  input", "\x1e[1]\n".to_string(), RAISED.to_string(), 5),
         (
             "., (try input catch .)",
-            "\x1e[1]\n\x1e\"break\"\n".to_string(),
-            WARNING.to_string(),
+            "\x1e[1]\n\x1e\"Unfinished JSON term at EOF at line 1, column 3\"\n".to_string(),
+            String::new(),
             0,
         ),
         (
             "., ([inputs] | length)",
-            "\x1e[1]\n\x1e0\n".to_string(),
-            WARNING.to_string(),
-            0,
+            "\x1e[1]\n".to_string(),
+            RAISED.to_string(),
+            5,
         ),
         (
             "(try input catch .), input_filename",
-            "\x1e\"break\"\n\x1enull\n".to_string(),
-            WARNING.to_string(),
+            "\x1e\"Unfinished JSON term at EOF at line 1, column 3\"\n\x1enull\n".to_string(),
+            String::new(),
             0,
         ),
     ] {
@@ -8503,16 +8500,20 @@ fn test_seq_slurp_eof_warning_comes_before_the_filter_3201() -> Result<()> {
         assert_eq!(String::from_utf8_lossy(&output.stderr), stderr, "{filter}");
         assert_eq!(code, exit, "{filter}");
     }
-    // `-n`'s forced read raises it where it reads it: before the array.
-    for filter in ["input, (try input catch .), input_filename", "[inputs]"] {
+    // `-n`'s reads take the array first, and then the report, at the position lost.
+    for (filter, stdout, stderr, exit) in [
+        (
+            "input, (try input catch .), input_filename",
+            "\x1e[1]\n\x1e\"Unfinished JSON term at EOF at line 1, column 3\"\n\x1enull\n",
+            "",
+            0,
+        ),
+        ("[inputs]", "", RAISED, 5),
+    ] {
         let (output, code) = spawn_jq(&["--seq", "-s", "-n", "-c", filter], Some(b"\x1e1{"))?;
-        assert_eq!(String::from_utf8_lossy(&output.stdout), "", "{filter}");
-        assert_eq!(
-            String::from_utf8_lossy(&output.stderr),
-            "jq: error (at <stdin>:0): Unfinished JSON term at EOF at line 1, column 3\n",
-            "{filter}"
-        );
-        assert_eq!(code, 5, "{filter}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), stdout, "{filter}");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), stderr, "{filter}");
+        assert_eq!(code, exit, "{filter}");
     }
 
     // Control: a warning jq 1.7.1 reported in the reading call too, which `halt`
@@ -8576,7 +8577,7 @@ fn test_seq_value_location_is_where_the_value_was_yielded_3250() -> Result<()> {
 /// #3200: under a malformed BOM jq resets at every `fgets` refill, including
 /// the one after a full 4095-byte chunk with no newline, and at an empty final
 /// buffer. The issue's three rows, with their stderr and `(at ...)` location,
-/// captured from `/usr/bin/jq` 1.7.1 (stdin), the third from jq 1.8.2 (#7718).
+/// captured from `/usr/bin/jq` 1.7.1 (stdin).
 #[test]
 fn test_seq_malformed_bom_resets_at_fgets_size_limit_refill_3200() -> Result<()> {
     let padded = |head: &[u8], pad: usize, tail: &[u8]| -> Vec<u8> {
@@ -8597,12 +8598,13 @@ fn test_seq_malformed_bom_resets_at_fgets_size_limit_refill_3200() -> Result<()>
             "jq: error (at <stdin>:0): x\n",
         ),
         // The refill drops the open string; the trailing `"` opens another,
-        // which jq 1.7.1's EOF branch reported (`Unfinished string at EOF at
-        // line 1, column 4094`, location lost). jq 1.8.2 reads one more, empty,
-        // buffer, whose reset wipes it (#7718): this row is 1.8.2's.
+        // which jq 1.7.1's EOF branch reports, with the location lost. jq 1.8.2
+        // reads one more, empty, buffer, whose reset wipes it; `succinctly jq`
+        // followed it from #7718 until #7987's step 10a (#7971).
         (
             padded(b"\xef\xbb\"a", 4091, b"\""),
-            "jq: error (at <stdin>:0): x\n",
+            "jq: ignoring parse error: Unfinished string at EOF at line 1, column 4094\n\
+             jq: error (at <unknown>): x\n",
         ),
     ] {
         let (output, code) = spawn_jq(&["--seq", "-s", "-c", "error(\"x\")"], Some(&input))?;
@@ -41378,10 +41380,13 @@ fn test_jq_input_filename_after_input_builtin_loses_seq_slurp_position_3202() ->
     )?;
     assert_eq!(code, 0, "stdout: {stdout:?} stderr: {stderr:?}");
     // `--seq` RS-prefixes output too (RFC 7464), not just input. jq 1.7.1's
-    // `input` read the deferred EOF warning here; jq 1.8.2 reports it while it
-    // reads the slurp (#7718), so `input` meets the end (`break`), and the
-    // `null` is jq 1.7.1's position after the last input (#7607).
-    assert_eq!(stdout, "\x1e\"break\"\n\x1enull\n", "stderr: {stderr:?}");
+    // `input` reads the deferred EOF warning here (jq 1.8.2 reports it while it
+    // reads the slurp, so its `input` meets the end, `break`); since #7987's
+    // step 10a `succinctly jq` reads `--seq -s` with jq 1.7.1's slurp loop.
+    assert_eq!(
+        stdout, "\x1e\"Unfinished JSON term at EOF at line 1, column 3\"\n\x1enull\n",
+        "stderr: {stderr:?}"
+    );
 
     Ok(())
 }
