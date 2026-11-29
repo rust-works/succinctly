@@ -38815,14 +38815,12 @@ fn test_yq_assign_all_noop_mismatched_element_type_1432() -> Result<()> {
 
     // `Index` mid-prefix hits a real `Object`: since #4079 yq's rule applies, the index is the
     // key `0` (created, as `[]` is not iterable there), and the write has no targets. yq does not
-    // evaluate the right side then, and since #8096 neither does succinctly (`{"a":{"0":[]}}`).
-    let (out, err, code) = run_yq_stdin_with_stderr(
-        ".a[0][].b = error(\"boom\")",
-        "a: {}\n",
-        &["-o=json", "-I=0"],
-    )?;
-    assert_eq!(code, 0, "err={err}");
-    assert_eq!(out.trim(), r#"{"a":{"0":[]}}"#);
+    // evaluate the right side then (`{"a":{"0":[]}}`); succinctly still does, so the `error` is
+    // raised (the recorded evaluate-the-RHS-with-no-targets difference).
+    let (_out, err, code) =
+        run_yq_stdin_with_stderr(".a[0][].b = error(\"boom\")", "a: {}\n", &["-o", "json"])?;
+    assert_ne!(code, 0);
+    assert!(err.contains("boom"), "err={err}");
 
     // Same shape, harmless RHS: yq's answer.
     let (out, err, code) =

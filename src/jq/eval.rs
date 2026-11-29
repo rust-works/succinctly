@@ -5439,51 +5439,6 @@ const REEMIT_MAX_COPIED_NODES: usize = 1_000_000;
 /// outputs to, collected (#8044). Its `\u{1}` keeps it out of any name a program can spell.
 const REEMIT_SOURCE_VAR: &str = "\u{1}reemit-source";
 
-#[cfg(feature = "std")]
-std::thread_local! {
-    /// Set while an `--eval-all` walk runs an update for one document of several
-    /// ([`YqUpdateOverDocuments`]).
-    static YQ_UPDATE_OVER_DOCUMENTS: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
-}
-
-/// Marks a run of an `--eval-all` update (`|=`) for one document of several (#8096). yq raises an
-/// update's error at its last target across the documents (`.r |= (.b | error(.))` over `r: 5` /
-/// `b: 2` raises the second document's `null`), where the walk here runs each document in turn,
-/// so an `error` whose message answers nothing after an empty stage declines there, as it did
-/// before #8096, instead of raising the first document's `aborted`. Without `std` there is no
-/// `thread_local!` and the mark is never set.
-pub(crate) struct YqUpdateOverDocuments(());
-
-impl YqUpdateOverDocuments {
-    pub(crate) fn enter(on: bool) -> Option<Self> {
-        #[cfg(feature = "std")]
-        if on {
-            let was = YQ_UPDATE_OVER_DOCUMENTS.with(|flag| flag.replace(true));
-            return (!was).then_some(Self(()));
-        }
-        let _ = on;
-        None
-    }
-
-    fn active() -> bool {
-        #[cfg(feature = "std")]
-        {
-            YQ_UPDATE_OVER_DOCUMENTS.with(core::cell::Cell::get)
-        }
-        #[cfg(not(feature = "std"))]
-        {
-            false
-        }
-    }
-}
-
-impl Drop for YqUpdateOverDocuments {
-    fn drop(&mut self) {
-        #[cfg(feature = "std")]
-        YQ_UPDATE_OVER_DOCUMENTS.with(|flag| flag.set(false));
-    }
-}
-
 /// [`yq_empty_context_reemit`] of `expr` inside the bindings `bound` names: the variables an `as`
 /// of the rewrite binds around it, because that binding's source re-emits (#8044). A reference to
 /// one is a value whatever the context holds (yq's `getVariableOperator` reads the variable, not
@@ -5713,14 +5668,9 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
         // with nodes (`errorOperator`, v4.53.3, never loops over its context): `.a.x | error(key)`
         // over `a: 1` and `select(false) | error(.q)` raise `aborted` in yq, which `error(empty)`
         // raises in yq mode. The bare `error` is a parse error in yq and stays empty.
-        // Except inside an `--eval-all` update over several documents ([`YqUpdateOverDocuments`]),
-        // where it declines as before #8096.
         Expr::Error(Some(message)) => Some(Expr::Error(Some(Box::new(
-            match yq_empty_context_reemit_in(message, scope.nest()) {
-                Some(message) => message,
-                None if !YqUpdateOverDocuments::active() => Expr::Builtin(Builtin::Empty),
-                None => return None,
-            },
+            yq_empty_context_reemit_in(message, scope.nest())
+                .unwrap_or(Expr::Builtin(Builtin::Empty)),
         )))),
         // #8102: yq builds an interpolated string once over an empty context, as it does a literal,
         // and a part that answers nothing there reads as `""`, as it does over a node:
@@ -40627,7 +40577,7 @@ fn yq_assign_classify(path: &Expr, root: &OwnedValue) -> PathAssignOutcome {
     ) {
         return PathAssignOutcome::NeedsRhs;
     }
-    classify_yq_assign_prefix(root, prefix, last)
+    classify_yq_assign_prefix(root, prefix, unwrap_path_component(last).0)
 }
 
 /// Whether writing through `steps` (a `yq_assign_classify` prefix -- its
@@ -40673,17 +40623,8 @@ fn classify_yq_assign_prefix(
         None => return classify_yq_assign_terminal(current, terminal),
         Some(pair) => pair,
     };
-    let (step, optional) = unwrap_path_component(step);
+    let (step, _optional) = unwrap_path_component(step);
     match step {
-        // #8096: a name that spells an integer indexes a sequence, as yq writes it
-        // (`.r["0"].x = error("m")` over `r: [1]` is `r: [1]`, never reading the right side).
-        Expr::Field(name) if matches!(current, OwnedValue::Array(_)) => {
-            match yq_field_name_as_index::<YqSemantics>(name) {
-                Some(idx) => classify_yq_assign_index(current, idx, rest, terminal),
-                None if optional => PathAssignOutcome::TotalNoop,
-                None => PathAssignOutcome::NeedsRhs,
-            }
-        }
         Expr::Field(name) => {
             // A missing key and an explicit `Null` value autovivify
             // identically (real yq's `.a.b[].z = v` on `a: {}` and on
@@ -40712,7 +40653,32 @@ fn classify_yq_assign_prefix(
                 None => PathAssignOutcome::NeedsRhs,
             }
         }
-        Expr::Index { idx, .. } => classify_yq_assign_index(current, *idx, rest, terminal),
+        Expr::Index { idx, .. } => {
+            // Past the end of an array, or into `null`, yq pads / autovivifies and steps into the
+            // new `null` slot, as it does for an absent key -- so something after the index (or
+            // a terminal `Iterate`) still gets its "nothing to write into" answer (#1921):
+            // `.a[3][] = error("boom")` on `a: []` is `{"a":[null,null,null,[]]}` with the RHS
+            // never run. A negative index past the start raises instead (#1922) and still needs
+            // the RHS.
+            let steps_into_null =
+                *idx >= 0 && (!rest.is_empty() || matches!(terminal, Expr::Iterate));
+            match current {
+                OwnedValue::Array(arr) => {
+                    match resolve_read_index(&OwnedValue::Int(*idx), arr.len()) {
+                        Some(i) => classify_yq_assign_prefix(&arr[i], rest, terminal),
+                        None if steps_into_null => {
+                            classify_yq_assign_prefix(NULL_VALUE, rest, terminal)
+                        }
+                        None => PathAssignOutcome::NeedsRhs,
+                    }
+                }
+                OwnedValue::Null if steps_into_null => {
+                    classify_yq_assign_prefix(NULL_VALUE, rest, terminal)
+                }
+                _ if is_yq_field_index_noop_scalar(current) => PathAssignOutcome::TotalNoop,
+                _ => PathAssignOutcome::NeedsRhs,
+            }
+        }
         Expr::Iterate => match current {
             OwnedValue::Array(arr) => classify_yq_assign_fanout(arr.iter(), rest, terminal),
             OwnedValue::Object(map) => classify_yq_assign_fanout(map.values(), rest, terminal),
@@ -40740,42 +40706,6 @@ fn classify_yq_assign_prefix(
     }
 }
 
-/// [`classify_yq_assign_prefix`]'s step through the index `idx` of `current`: an `Expr::Index`
-/// step, or a name that spells an integer over a sequence (#8096).
-fn classify_yq_assign_index(
-    current: &OwnedValue,
-    idx: i64,
-    rest: &[Expr],
-    terminal: &Expr,
-) -> PathAssignOutcome {
-    // Past the end of an array, or into `null`, yq pads / autovivifies and steps into the
-    // new `null` slot, as it does for an absent key -- so something after the index (or
-    // a terminal `Iterate`) still gets its "nothing to write into" answer (#1921):
-    // `.a[3][] = error("boom")` on `a: []` is `{"a":[null,null,null,[]]}` with the RHS
-    // never run. A negative index past the start raises instead (#1922) and still needs
-    // the RHS.
-    let steps_into_null = idx >= 0
-        && (!rest.is_empty() || matches!(unwrap_path_component(terminal).0, Expr::Iterate));
-    match current {
-        OwnedValue::Array(arr) => match resolve_read_index(&OwnedValue::Int(idx), arr.len()) {
-            Some(i) => classify_yq_assign_prefix(&arr[i], rest, terminal),
-            None if steps_into_null => classify_yq_assign_prefix(NULL_VALUE, rest, terminal),
-            None => PathAssignOutcome::NeedsRhs,
-        },
-        // #8096: an index of a mapping is the key it spells, as yq writes it (`.r[2][] =
-        // error("m")` over `r: {a: 1}` is `{a: 1, 2: []}`, never reading the right side).
-        OwnedValue::Object(map) => {
-            let key = idx.to_string();
-            classify_yq_assign_prefix(map.get(key.as_str()).unwrap_or(NULL_VALUE), rest, terminal)
-        }
-        OwnedValue::Null if steps_into_null => {
-            classify_yq_assign_prefix(NULL_VALUE, rest, terminal)
-        }
-        _ if is_yq_field_index_noop_scalar(current) => PathAssignOutcome::TotalNoop,
-        _ => PathAssignOutcome::NeedsRhs,
-    }
-}
-
 /// The base case of [`classify_yq_assign_prefix`]: `current` is the terminal component's
 /// parent, and `terminal` is that component (#1921).
 ///
@@ -40788,7 +40718,6 @@ fn classify_yq_assign_index(
 /// v4.53.3: `.a[] = error("boom")` is `{"a":[]}` on `a: []` and `a: null`, `{"a":{}}` on `a: {}`,
 /// and `boom` on a non-empty target.
 fn classify_yq_assign_terminal(current: &OwnedValue, terminal: &Expr) -> PathAssignOutcome {
-    let (terminal, optional) = unwrap_path_component(terminal);
     if matches!(terminal, Expr::Iterate) {
         return match current {
             OwnedValue::Array(arr) if arr.is_empty() => PathAssignOutcome::TotalNoop,
@@ -40798,12 +40727,7 @@ fn classify_yq_assign_terminal(current: &OwnedValue, terminal: &Expr) -> PathAss
             _ => PathAssignOutcome::TotalNoop,
         };
     }
-    // #8096: as in [`classify_yq_assign_prefix`], `.x?` over a sequence matches nothing.
-    // A name that spells an integer indexes the sequence (`.r["0"]? = 9` over `r: [1]` is `[9]`).
-    let optional_miss = optional
-        && matches!(terminal, Expr::Field(name) if yq_field_name_as_index::<YqSemantics>(name).is_none())
-        && matches!(current, OwnedValue::Array(_));
-    if is_yq_field_index_noop_scalar(current) || optional_miss {
+    if is_yq_field_index_noop_scalar(current) {
         PathAssignOutcome::TotalNoop
     } else {
         PathAssignOutcome::NeedsRhs
@@ -43717,23 +43641,6 @@ pub(crate) fn yq_assign_rhs_document<S: EvalSemantics>(
         ScalarNoop::from(scalar_slice_noop),
     )?;
     Ok(targets.rhs_document().cloned())
-}
-
-/// Whether yq never reads the right side of an assignment to the static `path_expr` over `input`:
-/// every target is a no-op or only creates what it walks ([`yq_assign_classify`]), the rule
-/// [`yq_assign_noop_check`] applies for `eval_assign`. The owned identity pipe asks it before it
-/// evaluates a right side at its position, which yq never does there (#8096):
-/// `.r.x = (.b | error(key))` over `r: 5` is `r: 5`, and `.r[] = (.b | error(key))` over `r: null`
-/// is `r: []`.
-pub(crate) fn yq_assign_rhs_unused<S: EvalSemantics>(path_expr: &Expr, input: &OwnedValue) -> bool {
-    if S::TAG != EvalTag::Yq || needs_path_prepass(path_expr) {
-        return false;
-    }
-    let mut paths = vec![path_expr.clone()];
-    alias_identity::redirect_paths(&mut paths, input, alias_identity::Redirect::THROUGH);
-    paths
-        .iter()
-        .all(|path| yq_assign_classify(path, input).rhs_unused())
 }
 
 /// Can resolving `expr` as an assignment's path produce a *second* path?

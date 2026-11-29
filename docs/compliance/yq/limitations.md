@@ -3412,9 +3412,14 @@ RHS-discard predicate tweak like its siblings above):
   [#4079](https://github.com/rust-works/succinctly/issues/4079): yq finds a mapping's member by the
   *text* of a numeric, boolean or `null` index (`.[1]` is the `1:` member, an absent one is created
   as the key `1`), and the write walkers now do the same, so `.a[0][].b = 9` on `a: {}` is
-  `{"a":{"0":[]}}` as in yq. Since [#8096](https://github.com/rust-works/succinctly/issues/8096)
-  the no-op rule steps that index as its key too, so the right side is no longer evaluated when the
-  write has no targets: `.a[0][].b = error("boom")` on `a: {}` is `{"a":{"0":[]}}` in both.
+  `{"a":{"0":[]}}` as in yq. What is left of the example is the right side, which succinctly still
+  evaluates when the write has no targets:
+  ```bash
+  $ printf 'a: {}\n' | yq            -o=json -I=0 '.a[0][].b = error("boom")'
+  {"a":{"0":[]}}
+  $ printf 'a: {}\n' | succinctly yq -o=json -I=0 '.a[0][].b = error("boom")'
+  Error: boom
+  ```
 
 Pinned as known-divergent by `test_yq_assign_all_noop_mismatched_element_type_1432`
 (`tests/yq_cli_tests.rs`), which also confirms the one sibling shape that *does* already
@@ -4170,8 +4175,6 @@ A plain `map(.)` keeps both, and main printed these the same way in block style.
 Under `--eval-all` a stage after one that left the list of documents empty sees no node, so it is answered by this rule and not by `--eval-all`'s rule for an operator over the whole list, as in yq: `select(false) | (.b // 1)` and `select(false) | (.b + 1)` print nothing in both, where they printed `1` here before #8096, and `select(false) | (1 + 1)` is `2`.
 An `--eval-all` assignment whose right side raises over the whole list raises that error for a document whose own run raises, as yq evaluates the right side once: `.r = (.b | error(.))` over `a: 1` / `---` / `b: 2` raises `2` in both, where the first document would raise `aborted`.
 A document whose left side cannot be taken raises its own left side's error instead, which yq raises before it evaluates the right side: `.r.x = (.b | error(.))` over `r: [1]` / `---` / `b: 2` raises `Cannot index array with string "x"` here and `cannot index array with 'x'` in yq; with the documents the other way round it raises `2` here, as it did before #8096, where yq still raises the left side's error.
-A right side is never evaluated for an assignment whose targets are no-ops or only create what they walk, as in yq, which since #8096 includes a `.x?` over a sequence: `.r.x = (.b | error(key))` over `r: 5` and `.r.x? = error("m")` over `r: [1]` leave the document as it is in both, and `.r[] = (.b | error(key))` over `r: null` is `r: []` (a name that spells an integer indexes the sequence instead: `.r["0"]? = 9` over `r: [1]` is `r: [9]`, and an index of a mapping is its key: `.r[2][] = error("m")` over `r: {a: 1}` is `{a: 1, 2: []}`).
-Under `--eval-all` an update over several documents, which yq runs over all of them and raises at its last target, keeps an `error` whose message answers nothing after an empty stage as before #8096: `.r |= (.b | error(.))` over `r: 5` / `---` / `b: 2` raises the second document's `null` in both.
 A right side that raises over the whole list where no document's own run raises is not raised here, a gap that predates #8096: `.r = ([.b] | .[1] | to_entries)` over `b: 2` / `---` / `b: 3` under `--eval-all` raises `!!int has no keys` in yq, which collects one list of both `b`s, and writes `r: null` to each document here, and `.r = ([.b] | .[1] | . - "x")` writes `r: x` where yq raises `!!int cannot be added to !!str`.
 An object or a collection emitted after an empty stage is printed with a `---` between the documents here, where yq prints none: `.x[] | select(false) | {"t": 1}` over `x: [1]` / `---` / `x: [2]` is `t: 1` twice without one in yq, which predates #8075 and holds for `{"t": strenv(X)}` and `with_dtf("2006"; {"a": 1})` too.
 So does a once-built stage behind `//` or as a fold's INIT, over a context with nodes too: `.x[0] | (now // .)` and `.x[0] | (.[] as $i ireduce (now; .))` print a `---` between the documents here and none in yq.
