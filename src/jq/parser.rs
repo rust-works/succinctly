@@ -3034,6 +3034,22 @@ fn yq_with_dtf_that_only_navigates(builtin: Builtin) -> Result<Expr, Builtin> {
     }
 }
 
+/// A yq-mode builtin call as the parser keeps it: the parenthesis a navigating `with_dtf` stands
+/// for ([`yq_with_dtf_that_only_navigates`]), else the call with its retrying value argument bound
+/// ([`bind_retrying_value_arg`]) and a union body mapped over the list
+/// ([`yq_map_union_body_over_the_list`]).
+#[inline(never)] // out of line, so its `Result<Expr, Builtin>` temporary does not grow the recursive primary-parse frame (#8078; the #2091 def-nesting canary)
+fn yq_builtin_call(builtin: Builtin, var_stage_once: bool, env_args_pseudo: bool) -> Expr {
+    match yq_with_dtf_that_only_navigates(builtin) {
+        Ok(paren) => paren,
+        Err(builtin) => yq_map_union_body_over_the_list(
+            bind_retrying_value_arg(builtin),
+            var_stage_once,
+            env_args_pseudo,
+        ),
+    }
+}
+
 /// Whether `expr` is, or holds as a stage of its pipes, a stage [`yq_stage_head_once`] answers (a
 /// bare `$name` (#6821), `env(NAME)`, `strenv(NAME)`, `now` or a `with_dtf` that starts with one),
 /// or a `with_dtf` [`yq_once_wrapper_splits`] cuts. Looks through parentheses and nested pipes as
@@ -7658,14 +7674,11 @@ impl<'a> Parser<'a> {
                                 if shadow_candidate {
                                     Expr::Builtin(builtin)
                                 } else if self.mode == ParserMode::Yq {
-                                    match yq_with_dtf_that_only_navigates(builtin) {
-                                        Ok(paren) => paren,
-                                        Err(builtin) => yq_map_union_body_over_the_list(
-                                            bind_retrying_value_arg(builtin),
-                                            self.in_path_arg == 0,
-                                            self.jq_extensions,
-                                        ),
-                                    }
+                                    yq_builtin_call(
+                                        builtin,
+                                        self.in_path_arg == 0,
+                                        self.jq_extensions,
+                                    )
                                 } else {
                                     bind_value_args(builtin)
                                 },
