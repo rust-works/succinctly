@@ -44980,7 +44980,7 @@ fn concrete_rename_paths<S: EvalSemantics>(
         }
         out.push(static_path_expr(&OwnedValue::array_from(
             yq_mapping_numbers_as_keys::<S>(parts, doc)?,
-        ))?);
+        ))?); // patchcov: coverage tolerate-line reason="unreachable: a slice descriptor is handled above, yq-mode null and boolean keys are path strings, a number on a mapping is its key text, and a huge or non-finite index on a sequence fails the vivification first (#8106)"
     }
     Some(out)
 }
