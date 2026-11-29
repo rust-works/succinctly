@@ -152,7 +152,7 @@ fn row_dir(files: &[(&str, &[u8])]) -> Result<tempfile::TempDir> {
 /// The rows, on the reader that reads one read at a time, which the route log names.
 #[test]
 fn seq_stream_reads_one_read_at_a_time_8114() -> Result<()> {
-    for (files, args, stdin, (out, err, code)) in ROWS {
+    for &(files, args, stdin, (out, err, code)) in ROWS {
         let dir = row_dir(files)?;
         let log = dir.path().join("route.log");
         let log_path = log.to_str().expect("a UTF-8 path").to_string();
@@ -166,7 +166,7 @@ fn seq_stream_reads_one_read_at_a_time_8114() -> Result<()> {
         )?;
         assert_eq!(
             got,
-            (out.to_string(), err.to_string(), *code),
+            (out.to_string(), err.to_string(), code),
             "{argv:?} {stdin:?}"
         );
         let routes = std::fs::read_to_string(&log).unwrap_or_default();
@@ -182,7 +182,7 @@ fn seq_stream_reads_one_read_at_a_time_8114() -> Result<()> {
 /// same answers, off the route.
 #[test]
 fn the_switch_keeps_the_whole_read_of_seq_stream_8114() -> Result<()> {
-    for (files, args, stdin, (out, err, code)) in ROWS {
+    for &(files, args, stdin, (out, err, code)) in ROWS {
         let dir = row_dir(files)?;
         let log = dir.path().join("route.log");
         let log_path = log.to_str().expect("a UTF-8 path").to_string();
@@ -199,7 +199,7 @@ fn the_switch_keeps_the_whole_read_of_seq_stream_8114() -> Result<()> {
         )?;
         assert_eq!(
             got,
-            (out.to_string(), err.to_string(), *code),
+            (out.to_string(), err.to_string(), code),
             "{argv:?} {stdin:?}"
         );
         let routes = std::fs::read_to_string(&log).unwrap_or_default();
