@@ -84663,7 +84663,7 @@ pub(crate) fn yq_del_walk_removes_last(target: &Expr) -> Option<bool> {
     match unwrap_paren(target) {
         Expr::Comma(branches) => {
             let mut last = None;
-            for branch in branches.iter() {
+            for branch in branches {
                 last = Some(yq_del_walk_removes_last(branch)?);
             }
             last
