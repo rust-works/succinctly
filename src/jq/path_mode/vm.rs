@@ -814,6 +814,81 @@ fn element(container: &OwnedValue, i: usize) -> OwnedValue {
     }
 }
 
+/// Whether `base` is an array, an object or a string that no other value shares, which `+` then
+/// adds to in place ([`operate`], #8085).
+///
+/// The machine compiles `l + r` as jq's `gen_binop` does (`DUP`, `r`, `SWAP`, `l`, the operator),
+/// so once `r` has run, a left operand that `LOADVN` moved out of a fold's state, or that a call
+/// handed back, is held by the operator alone. jq's `f_plus` frees its input before
+/// `jv_array_concat` (or `jv_object_merge`, `jv_string_concat`), which then appends to that
+/// only reference: `reduce f as $x ([]; . + [$x])` is linear in jq. `combine` borrows both
+/// operands, so it copied the whole left operand at every step instead, and a fold the machine
+/// runs (one whose source makes a call) was quadratic in its state. The shipped `reduce` adds in
+/// place ([`Interp::append_step`], [`Interp::grow_step`]).
+#[inline(always)]
+fn adds_in_place(base: &OwnedValue) -> bool {
+    match base {
+        OwnedValue::Array(items) => !items.is_shared(),
+        OwnedValue::Object(map) => !map.is_shared(),
+        OwnedValue::String(s) => !s.is_aliased(),
+        _ => false,
+    }
+}
+
+/// Whether `base + operand` raises no error, for `base` an array, an object or a string: the
+/// operand is `null` or of `base`'s own kind. Anything else is `combine`'s type error.
+fn adds(base: &OwnedValue, operand: &OwnedValue) -> bool {
+    matches!(
+        (base, operand),
+        (_, OwnedValue::Null)
+            | (OwnedValue::Array(_), OwnedValue::Array(_))
+            | (OwnedValue::Object(_), OwnedValue::Object(_))
+            | (OwnedValue::String(_), OwnedValue::String(_))
+    )
+}
+
+/// `base + operand`, written into `base` ([`adds_in_place`], [`adds`]): the value `combine`
+/// answers, with what is added promoted as [`Interp::append_step`] and [`Interp::grow_step`]
+/// promote it. `null`, `[]` and `{}` add nothing, which keeps `base` itself (`binop_keeps`).
+fn add_in_place(base: &mut OwnedValue, operand: &OwnedValue) {
+    match (base, operand) {
+        (OwnedValue::Array(items), OwnedValue::Array(more)) if !more.is_empty() => {
+            let mut vec = items.make_vec();
+            let at = vec.len();
+            vec.extend(more.iter().cloned());
+            vec[at..].iter_mut().for_each(promote_built);
+        }
+        (OwnedValue::Object(map), OwnedValue::Object(more)) => {
+            for (k, v) in more.iter_stored() {
+                let mut key = k.clone();
+                key.promote();
+                let mut value = v.clone();
+                promote_built(&mut value);
+                map.insert_shared(key, value);
+            }
+        }
+        (OwnedValue::String(s), OwnedValue::String(more)) => {
+            s.push_str(more);
+            s.promote();
+        }
+        _ => {}
+    }
+}
+
+/// `l op r` for [`Insn::Bin`] and [`Insn::BinK`], which own their left operand: `+` adds to an
+/// `l` no other value shares in place ([`adds_in_place`]), as jq's `f_plus` does once it has
+/// freed its input, so `reduce f as $x ([]; . + [$x])` is linear (#8085); anything else is
+/// `combine`'s answer. A left operand a live fork point still reaches is popped as a copy
+/// ([`Stack::pop`]), so it is shared and taken by `combine`, which leaves it as it was.
+#[inline(always)]
+fn operate(op: ArithOp, mut l: OwnedValue, r: &OwnedValue) -> Result<OwnedValue, EvalError> {
+    if matches!(op, ArithOp::Add) && adds_in_place(&l) && adds(&l, r) {
+        add_in_place(&mut l, r);
+        return Ok(l);
+    }
+    combine(op, &l, r)
+}
+
 /// The slots a leaf reads its free variables from, borrowed for the leaf's run (#7977 step 3):
 /// the leaf's variables, by name and `(level, index)` from the frame it runs in.
 pub(super) struct LeafView<'v> {
@@ -1777,7 +1852,7 @@ impl<'c, 'e> Vm<'c, 'e> {
             Insn::Bin(op) => {
                 let l = self.data.pop();
                 let r = self.data.pop();
-                let v = combine(*op, &l, &r).map_err(raise_eval)?;
+                let v = operate(*op, l, &r).map_err(raise_eval)?;
                 self.check_built(&v)?;
                 self.push(v)?;
             }
@@ -1791,7 +1866,7 @@ impl<'c, 'e> Vm<'c, 'e> {
             Insn::BinK(op, k) => {
                 let l = self.data.pop();
                 let r = &code.consts[*k as usize];
-                let v = combine(*op, &l, r).map_err(raise_eval)?;
+                let v = operate(*op, l, r).map_err(raise_eval)?;
                 self.check_built(&v)?;
                 self.push(v)?;
             }

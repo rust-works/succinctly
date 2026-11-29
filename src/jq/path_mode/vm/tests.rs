@@ -593,6 +593,117 @@ fn the_7803_memo_copies_its_array_at_most_twice_7977() {
     );
 }
 
+/// The copy-on-write points `filter` forces on the machine, in all.
+fn copies(filter: &str) -> (Answer, u64) {
+    let (answer, recorded) = crate::jq::share_stats::measure(|| machine(filter));
+    (answer, recorded.iter().map(|(_, n)| n).sum())
+}
+
+/// #8085: a fold over a generator the machine runs (here a recursive `def`) adds to its state in
+/// place, as jq's `f_plus` does once `LOADVN` has left the state the only reference, and so does
+/// a recursion that hands its state down. Before, the operator borrowed its left operand
+/// (`combine`), so every step copied the whole state, 1,000 copies here and a quadratic run.
+#[test]
+fn a_fold_over_a_machine_generator_adds_to_its_state_in_place_8085() {
+    let defs = "def f: if . < 1000 then ., (. + 1 | f) else empty end; def g: if false then g else . end; ";
+    for (fold, want) in [
+        ("reduce (0 | f) as $x ([]; . + [$x]) | length", "1000"),
+        (
+            "reduce (0 | f) as $x ([]; if $x % 2 == 0 then . + [$x] else . end) | length",
+            "500",
+        ),
+        (
+            "reduce (0 | f) as $x ({}; . + {($x | tostring): $x}) | length",
+            "1000",
+        ),
+        (r#"reduce (0 | f) as $x (""; . + "ab") | length"#, "2000"),
+        ("reduce (0 | f) as $x ([]; . + [$x | g]) | length", "1000"),
+        (
+            "reduce (0 | f) as $x ([]; . + [$x | g] + [$x]) | length",
+            "2000",
+        ),
+        (
+            "[foreach (0 | f) as $x ([]; . + [$x]; length)] | length",
+            "1000",
+        ),
+        (
+            "def b($n): if $n < 1000 then . + [$n] | b($n + 1) else . end; [] | b(0) | length",
+            "1000",
+        ),
+    ] {
+        let filter = format!("{defs}{fold}");
+        let (answer, copies) = copies(&filter);
+        assert_eq!(answer, ok(&[want]), "{fold}");
+        assert!(copies <= 2, "{fold}: {copies} forced copies");
+    }
+    // Not vacuous: a state another value still holds is copied at every step, as in jq. Here `[...]`
+    // collects every `foreach` output, each of which is the state.
+    let filter = format!("{defs}[foreach (0 | f) as $x ([]; . + [$x])] | length");
+    let (answer, copies) = copies(&filter);
+    assert_eq!(answer, ok(&["1000"]));
+    assert!(copies >= 999, "{copies} forced copies");
+}
+
+/// #8085: a `+` that adds to its left operand in place answers as `combine` does: every output of
+/// a generator operand in order, the earlier ones copies (a fork point still reaches the left
+/// operand), an operand of another kind raising `combine`'s error after the outputs before it,
+/// and an error the operand raises after its outputs (jq 1.7.1's answers, captured from
+/// `/usr/bin/jq` with `jq -nc`). Each input is one a call built, so that no other value shares it.
+#[test]
+fn an_in_place_add_answers_as_the_generic_add_8085() {
+    fn err(error: &str) -> Answer {
+        Answer {
+            outputs: Vec::new(),
+            error: Some(error.to_string()),
+        }
+    }
+    let defs = "def r: if false then r else . end; def a: if false then a else [.] end; \
+                def o: if false then o else {a: .} end; def s: if false then s else tostring end; ";
+    for (filter, want) in [
+        (
+            "[1 | a | . + ([2], [3], null, [])]",
+            ok(&["[[1,2],[1,3],[1],[1]]"]),
+        ),
+        (
+            r#"[1 | a | try (. + ([2], [3], error("e")) | r) catch .]"#,
+            ok(&[r#"[[1,2],[1,3],"e"]"#]),
+        ),
+        (
+            "[1 | a | try (. + ([2], 3, [4]) | r) catch .]",
+            ok(&[r#"[[1,2],"array ([1]) and number (3) cannot be added"]"#]),
+        ),
+        (
+            "[1 | o | . + ({b: 2}, {a: 3}, {})]",
+            ok(&[r#"[{"a":1,"b":2},{"a":3},{"a":1}]"#]),
+        ),
+        (
+            r#"[1 | s | . + ("y", null, "z")]"#,
+            ok(&[r#"["1y","1","1z"]"#]),
+        ),
+        (
+            r#"[1 | a | if (true, false) then . + [2] else . + ["n"] end]"#,
+            ok(&[r#"[[1,2],[1,"n"]]"#]),
+        ),
+        ("1 | a | [., (. + [2] | r)]", ok(&["[[1],[1,2]]"])),
+        (
+            "1 | o | . + [1]",
+            err(r#"object ({"a":1}) and array ([1]) cannot be added"#),
+        ),
+        (
+            "1 | s | . + {}",
+            err(r#"string ("1") and object ({}) cannot be added"#),
+        ),
+    ] {
+        assert_eq!(machine(&format!("{defs}{filter}")), want, "{filter}");
+    }
+    // The last output is the input added to in place. The one before it is `combine`'s, which
+    // copies its left operand and the right one it consumes: 2 copies, where both outputs were
+    // `combine`'s before, 4.
+    let (answer, copies) = copies(&format!("{defs}[1 | a | . + ([2], [3])]"));
+    assert_eq!(answer, ok(&["[[1,2],[1,3]]"]));
+    assert_eq!(copies, 2);
+}
+
 #[test]
 fn the_router_takes_recursive_programs_and_declines_the_rest_7977() {
     for filter in [
