@@ -286,15 +286,108 @@ fn an_error_in_a_writes_right_side_declines_8096() -> Result<()> {
             "{filter}"
         );
     }
+    // An update at the root over documents: yq raises `aborted` for the first document, whose
+    // `select` matched nothing; here that document is written as it is and the second raises.
+    let (stdout, stderr, code) = run_yq_stdin_with_stderr(
+        ". |= (select(has(\"b\")) | error(.b))",
+        "a: 1\n---\nb: 2\n",
+        &[],
+    )?;
+    assert_eq!(
+        (stdout.as_str(), stderr.trim_end(), code),
+        ("a: 1\n", "Error: 2", 1)
+    );
     // A no-op target, where yq never reads the right side either, and an `--eval-all` update,
     // where yq raises the second document's `null`: both as in yq.
-    let (stdout, stderr, code) = run_yq_stdin_with_stderr(".r.x = (.b | error(key))", "r: 5\n", &[])?;
-    assert_eq!((stdout.as_str(), stderr.as_str(), code), ("r: 5\n", "", 0));
     let (stdout, stderr, code) =
-        run_yq_stdin_with_stderr(".r |= (.b | error(.))", "r: 5\n---\nb: 2\n", &["--eval-all"])?;
+        run_yq_stdin_with_stderr(".r.x = (.b | error(key))", "r: 5\n", &[])?;
+    assert_eq!((stdout.as_str(), stderr.as_str(), code), ("r: 5\n", "", 0));
+    let (stdout, stderr, code) = run_yq_stdin_with_stderr(
+        ".r |= (.b | error(.))",
+        "r: 5\n---\nb: 2\n",
+        &["--eval-all"],
+    )?;
     assert_eq!(
         (stdout.as_str(), stderr.trim_end(), code),
         ("", "Error: null", 1)
     );
+    Ok(())
+}
+
+/// Every write's right side keeps the old answer, so the error each one raises over a node is
+/// unchanged: `map_values(f)` is `.[] |= f`, and an update at the root runs its filter there too
+/// (yq v4.53.3 over `a: 1` / `b: 5`). `with_entries` is not a write in yq, so an `error` after its
+/// empty stage raises `aborted` as anywhere else, and so does a metadata write's right side.
+#[test]
+fn a_writes_right_side_raises_as_on_main_8096() -> Result<()> {
+    for (filter, args, input, message) in [
+        (
+            "map_values(select(. == 5) | error(.))",
+            &[][..],
+            "a: 1\nb: 5\n",
+            "5",
+        ),
+        (
+            "map_values(select(key == \"b\") | error(key))",
+            &[][..],
+            "a: 1\nb: 5\n",
+            "b",
+        ),
+        (
+            "(., .a) |= (select(tag == \"!!int\") | error(.))",
+            &[][..],
+            "a: 1\nb: 5\n",
+            "1",
+        ),
+        (
+            ".[] |= (select(. == 5) | error(.))",
+            &[][..],
+            "a: 1\nb: 5\n",
+            "5",
+        ),
+        (
+            ". |= (select(has(\"b\")) | error(.b))",
+            &[][..],
+            "a: 1\nb: 5\n",
+            "5",
+        ),
+        (
+            ". |= (select(has(\"b\")) | error(.b))",
+            &["--eval-all"][..],
+            "a: 1\n---\nb: 2\n",
+            "2",
+        ),
+        (
+            "with_entries(select(.key == \"b\") | error(.key))",
+            &[][..],
+            "a: 1\nb: 5\n",
+            "aborted",
+        ),
+        (
+            ".a line_comment = (select(false) | error(.q))",
+            &[][..],
+            "a: 1\nb: 5\n",
+            "aborted",
+        ),
+        (
+            ".a style = (select(false) | error(.q))",
+            &[][..],
+            "a: 1\nb: 5\n",
+            "aborted",
+        ),
+        (
+            ".[] line_comment |= (select(. == 5) | error(.))",
+            &[][..],
+            "a: 1\nb: 5\n",
+            "aborted",
+        ),
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, input, args)?;
+        assert_eq!(
+            (stdout.as_str(), stderr.trim_end(), code),
+            ("", format!("Error: {message}").as_str(), 1),
+            "{filter} {args:?}"
+        );
+    }
     Ok(())
 }

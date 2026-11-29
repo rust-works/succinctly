@@ -47532,6 +47532,8 @@ fn eval_map_family_positioned<S: EvalSemantics, V: DocumentValue>(
     let reemits = S::TAG == EvalTag::Yq
         && matches!(family, MapFamily::MapValues | MapFamily::WithEntries)
         && yq_pipe_may_reemit(f);
+    // yq's `map_values(f)` is `.[] |= f`, so `f` is a write's right side (#8096); not `with_entries`.
+    let write_rhs = matches!(family, MapFamily::MapValues).then(super::eval::yq_write_rhs::enter);
     for (component, member) in members {
         let member_id = id.child(&parent, component.clone());
         // #6129: yq's `map_values(f)` is `.[] |= f`, which leaves a member `f` has no output for.
@@ -47602,6 +47604,7 @@ fn eval_map_family_positioned<S: EvalSemantics, V: DocumentValue>(
             }
         }
     }
+    drop(write_rhs);
     let result = match family {
         // #5918: yq's `map(f)` over an empty mapping is that mapping, as the unpositioned sites
         // answer (`eval.rs`'s `builtin_map` and `eval_builtin_in`'s `Builtin::Map` arm).

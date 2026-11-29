@@ -24120,6 +24120,8 @@ fn builtin_map_values<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     {
         return eval_update::<W, S>(&Expr::Iterate, f, value, optional, false);
     }
+    // yq's `map_values(f)` is `.[] |= f`, so `f` is a write's right side (#8096).
+    let _write_rhs = yq_write_rhs::enter();
     let take_first = generator_runs_depth_first::<S>(f);
     match value {
         StandardJson::Object(fields) => {
@@ -47403,6 +47405,8 @@ fn update_root_with_filter<S: EvalSemantics>(
     reentry: Reentry,
     mut deletes: Option<&mut DeferredUpdateDeletes>,
 ) -> Result<bool, EvalEscape> {
+    // An update's filter at the root is a write's right side too (#8096).
+    let _write_rhs = yq_write_rhs::enter();
     let positioned = position_update_filter::<S>(filter_expr, pos)?;
     let as_written = positioned.is_some().then_some(filter_expr);
     let filter_expr = positioned.as_ref().unwrap_or(filter_expr);
