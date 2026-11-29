@@ -43328,8 +43328,13 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // its matches from the back). Only where one target stands under another can that order
     // show, so only there are the targets created up front and the writes reversed; the deepest-
     // first order of a descent above already puts every target before the ones over it, and
-    // `sort_keys(f)` creates nothing.
-    if S::TAG == EvalTag::Yq
+    // `sort_keys(f)` creates nothing. A body that writes below its node (`.b.p = 9`) or passes it
+    // on (`select(..)`) answers the node itself, which yq's update leaves in place, children and
+    // all, so such an update keeps the route it had.
+    let node_replaced = S::TAG == EvalTag::Yq
+        && paths.len() > 1
+        && !(is_alias_sensitive_assign(filter_expr) && !assigns_to_its_own_target(filter_expr));
+    if node_replaced
         && !descent_sorted
         && !skip_absent_paths
         && detached_targets::nested(&paths, &result)
@@ -43341,7 +43346,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         paths.reverse();
     }
     // A target under one an earlier update replaced is updated in the detached copy.
-    let mut detached = (S::TAG == EvalTag::Yq)
+    let mut detached = node_replaced
         .then(|| detached_targets::DetachedTargets::plan(&paths, &result))
         .flatten();
     let mut deletes = DeferredUpdateDeletes::default();

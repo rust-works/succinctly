@@ -2714,6 +2714,7 @@ A write to a node that stood under one an earlier write replaced lands in the de
 `succinctly yq` writes by path, so it now finds the paths that stand under an earlier one of plain fields and indexes, and runs their writes on a copy of the document as it stood before that write, which raises what yq raises there (`(.d, .d.b.x) += {"c": 1}` over `d: {b: {x: 1}}` adds a map to the integer `x`) and is then dropped.
 `=` and `op=` write in the order the targets are named and `|=` last to first, as yq does, so `(.d, .d.b) |= .b` over `d: {b: {x: 1}}` is `d: null`.
 Where the nesting can show, `|=` creates its missing targets in the named order first, so the keys keep yq's order.
+An update whose body writes below its node or passes it on (`.b.p = 9`, `select(..)`) answers the node itself, which yq leaves in place with its children, so such an update writes its targets as before.
 Still different:
 - a write that leaves the node's value equal to what it was is not taken to replace it, so what stands under it is still written: yq keeps the node only when the new value is the node itself (`(.d, .d.b) |= .`), and replaces it for an equal value read from elsewhere (`(.a, .a.b) = .c` over `a: {b: 0}` / `c: {b: 0}` is `a: {b: 0}` in yq and `a: {b: {b: 0}}` here, as before);
 - a path that writes the node it reads (`(.d, .d.b.x) = .d`) is yq's self-reference, which yq answers with a copy of the node holding an empty copy of itself (`d: {b: {x: {b: {x: {}}}}}`); the write here lands under the new value, as before;

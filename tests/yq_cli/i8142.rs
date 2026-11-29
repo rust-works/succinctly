@@ -89,6 +89,24 @@ fn an_update_runs_its_targets_last_to_first_8142() -> Result<()> {
     Ok(())
 }
 
+/// A body that writes below its node answers the node itself, which yq's update leaves in place, so
+/// a target under it is still there; one that replaces the node (`. = X`) detaches it.
+#[test]
+fn an_update_body_that_writes_in_place_keeps_what_is_under_it_8142() -> Result<()> {
+    let input = "d: {b: {x: 0}}\n";
+    for (filter, expected) in [
+        (
+            "(.d, .d.b) |= (.x = 1)",
+            "{\"d\":{\"b\":{\"x\":1},\"x\":1}}\n",
+        ),
+        ("(.d, .d.b) |= (. = {\"n\": 1})", "{\"d\":{\"n\":1}}\n"),
+        ("(.d.b, .d) |= (. = {\"n\": 1})", "{\"d\":{\"n\":1}}\n"),
+    ] {
+        assert_json(filter, input, &[], expected)?;
+    }
+    Ok(())
+}
+
 /// The write to the detached node still runs, so its error is still raised.
 #[test]
 fn a_lost_write_still_raises_8142() -> Result<()> {
@@ -102,12 +120,19 @@ fn a_lost_write_still_raises_8142() -> Result<()> {
         &["-o", "json", "-I0"][..],
         &["--eval-all", "-o", "json", "-I0"],
     ] {
-        for filter in ["(., .m) = .m", "(., .m) = .o"] {
+        for filter in ["(., .m) = .m", "(., .m) = .o", "(., .m) = (.o, .m)"] {
             let (out, err, code) = run_yq_stdin_with_stderr(filter, "m: [p, q]\no: [1]\n", args)?;
             assert_eq!((out.as_str(), code), ("", 1), "{filter} {args:?}");
             assert!(err.contains("Cannot index array"), "{filter}: {err}");
         }
     }
+    // Under the `--jq-extensions` `?`, that error is swallowed with the rest of the assignment.
+    let (out, code) = run_yq_stdin(
+        "((., .m) = .m)?",
+        "m: [p, q]\n",
+        &["--jq-extensions", "-o", "json", "-I0"],
+    )?;
+    assert_eq!((out.as_str(), code), ("", 0));
     // A right side that still reads: the root's write stands.
     assert_json(
         "(., .m) = .o",
