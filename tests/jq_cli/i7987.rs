@@ -865,9 +865,9 @@ static WHOLE_SEQ_ROWS: &[Row] = &[
 
 #[test]
 fn the_whole_seq_routes_read_through_the_reader_model_7987() -> Result<()> {
-    for (files, args, stdin, (out, err, code)) in WHOLE_SEQ_ROWS {
+    for &(files, args, stdin, (out, err, code)) in WHOLE_SEQ_ROWS {
         let dir = tempfile::tempdir()?;
-        for (name, bytes) in *files {
+        for (name, bytes) in files {
             std::fs::write(dir.path().join(name), bytes)?;
         }
         let mut argv: Vec<&str> = args.to_vec();
@@ -875,7 +875,7 @@ fn the_whole_seq_routes_read_through_the_reader_model_7987() -> Result<()> {
         let got = run(dir.path(), &argv, stdin, &[])?;
         assert_eq!(
             got,
-            (out.to_string(), err.to_string(), *code),
+            (out.to_string(), err.to_string(), code),
             "{argv:?} {stdin:?}"
         );
     }
