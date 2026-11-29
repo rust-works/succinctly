@@ -1550,12 +1550,28 @@ So a `with_dtf` whose `f` holds a stage yq answers once for its whole context, u
 `succinctly yq` follows that through the walk and the parser rewrite above, which look through `with_dtf` to its body (`yq_once_wrapper_body`).
 Stages of the body before its once-stage still run over every node, as in yq: the rewrite cuts `with_dtf(L; P | now)` into `with_dtf(L; P)`, run over each node for its errors, and `with_dtf(L; now)`, answered once, so `[.s[] | with_dtf("2006"; test("A") | now)]` is one value and `[.x[] | with_dtf("2006"; split("x") | now)]` over integers raises `cannot split` in both.
 The three differences recorded for `env(NAME)` hold for such a call too: `limit(1; repeat(1) | with_dtf("2006"; now))` under `--jq-extensions` runs `repeat` to its limit, and `with_dtf("2006"; now) | document_index` over three documents is `0 1 2` here and `0 0 0` in yq.
-Any other body is still read once per node, which differs from yq wherever the body's answer depends on the whole list.
-- **A union in the body** ([#8076](https://github.com/rust-works/succinctly/issues/8076)).
-  `[.x[] | with_dtf("2006"; ., 0)]` over `x: [1, 2, 3]` is `[1,2,3,0,0,0]` in yq, branch-major over the list, and `[1,0,2,0,3,0]` here.
-  `[.x[] | with_dtf("2006"; now, now)]` holds two values in yq and six here.
+Since [#8076](https://github.com/rust-works/succinctly/issues/8076) a body the walk owns over a list runs over the whole context list too, under the layout (`yq_scope_stage`): a union in it, a once-stage after another of its stages, a stage after its first that answers over an empty list, and under `--eval-all` a stage the `EvaluateTogether` flag decides.
+So `[.x[] | with_dtf("2006"; . + 0, 0)]` over `x: [1, 2, 3]` is `[1,2,3,0,0,0]`, branch-major as `[.x[] | (. + 0, 0)]` is, `[.x[] | with_dtf("2006"; now, now)] | length` is `2`, and `[.x[] | with_dtf("2006"; select(. > 5) | (strenv(X) + "a"))]` is `["hia"]`, as in yq.
+The body's stages then differ from yq where the same stages written in the pipe do: a `$name` branch is read per node (`"q" as $v | [.x[] | with_dtf("2006"; $v, . + 0)]` holds three `"q"`, one in yq), and over two documents `.x[] | with_dtf("2006"; . + 0, 0)` prints `1 2 0 0 --- 3 0`, as `.x[] | (. + 0, 0)` does, where yq writes a second `---` before the last `0`.
+The stages before the call run to the end before the body is read, as before a once-stage: `limit(1; repeat(1) | with_dtf("2006"; . + 0, 0))` under `--jq-extensions` runs `repeat` to its limit, as `limit(1; repeat(1) | (. + 0, 0))` does, where the per-node call printed `1`.
+Any other body is still read once per node, which answers the same.
+- **A `map` body** ([#8076](https://github.com/rust-works/succinctly/issues/8076)).
+  `.x | map(with_dtf("2006"; . + 1, 0))` is `[2,3,4,0,0,0]` in yq and `[2,0,3,0,4,0]` here.
+  A body that only navigates under a literal layout (`map(with_dtf("2006"; ., 0))`) is the parenthesis of it since [#8078](https://github.com/rust-works/succinctly/issues/8078), and is `[1,2,3,0,0,0]` in both.
+  The parser sends a `map` through the walk only for a body whose own stages the walk takes (`yq_map_union_body_over_the_list`), and it does not look into a `with_dtf`, so the call runs once per member.
+- **A stage after the call that reads where a node stands** ([#8076](https://github.com/rust-works/succinctly/issues/8076)).
+  The walk collects what the body made, which leaves a value it computed with no position, so a call followed by `path`, `key`, `parent` or a metadata getter (`line`, `style`, ...) keeps the per-node route.
+  That holds for a reader anywhere after the call, also after a later walk stage or after the union that holds the call as a branch, and where the empty-context rule runs the stages before a re-emitting one again (`ScopesDeclined`), so `[.x[] | with_dtf("2006"; select(. > 5) | "a") | (., 7) | path]` is `[[]]` here, as on main, and `[[],[]]` in yq.
+  The decline covers every call those stages evaluate, also one whose answers the reader never sees, such as a call inside a collect in a union branch: `[.x[] | ([.[] | with_dtf("2006"; . + 1, 0)], 5) | select(path | length >= 0)]` over `x: [[1, 2, 3]]` is `[[2,0,3,0,4,0],5]` here, as on main, and `[[2,3,4,0,0,0],5]` in yq, as `[.x[] | ([.[] | (. + 1, 0)], 5) | select(path | length >= 0)]` is in both.
+  `[.x[] | with_dtf("2006"; . + 1, 0) | path]` is `[["x",0],["x",1],["x",2],[],[],[]]` in yq and `[["x",0],["x",0],["x",1],["x",1],["x",2],["x",2]]` here (a body that only navigates, `., 0`, answers as in yq since #8078), and `[.x[0] | (with_dtf("2006"; ., . + 1), 5) | path]` is `[["x",0],["x",0],[]]` in yq and `[[],[],[]]` here.
+  The reader is the one the owned identity route asks about (`reads_node_position`): a metadata getter counts only as a stage of its own, not inside an operand, and `document_index`, `tag` and `kind` do not count, as the call keeps each node's origin and tag either way.
+  A `key` or `path` inside the body is not seen from outside the call, as path context does not look into a `with_dtf`: `[.a.x | with_dtf("2006"; key)]` over `a: {x: 5}` is `["x"]` in yq and `[]` here, on main as well (a body the walk takes reads its nodes, so `with_dtf("2006"; key, 0)` there is `["x",0]` in both).
+  Over a missing key such a body still reads no position, on main as well: over `a: {}`, `[.a.x | with_dtf("2006"; key, 0)]` is `["x",0]` in yq and `[0]` here, and `[.a.x | with_dtf("2006"; path, 0)]` is `[["a","x"],0]` in yq and `[[],0]` here.
+- **A write's right side, and a call on the owned-value route.**
+  `.y = [.x[] | with_dtf("2006"; . + 1, 0)]` writes `[2,0,3,0,4,0]` here, as `.y = [.x[] | (. + 1, 0)]` does ([#8023](https://github.com/rust-works/succinctly/issues/8023)), and `[2,3,4,0,0,0]` in yq.
+  A call evaluated over an owned value or at the root, where no pipe hands it a list, runs its body on the owned-value route, which has no list walk: `[with_dtf("2006"; .x[] | (. + 1, 0))]` is `[2,0,3,0,4,0]` here, as `[1, 2, 3] | [.[] | (. + 1, 0)]` is, and `[2,3,4,0,0,0]` in yq.
 - **A layout that answers nothing over an empty context.**
-  Since [#8075](https://github.com/rust-works/succinctly/issues/8075) a call over an empty context answers what its body answers there, under its layout's first answer, as in yq: `[.x[] | select(false) | with_dtf("2006"; "x")]` is `["x"]` and `with_dtf("2006"; [now])` there is `[[]]` in both.
+  Since [#8075](https://github.com/rust-works/succinctly/issues/8075) a call over an empty context answers what its body answers there, under its layout's first answer, as in yq: `[.x[] | select(false) | with_dtf("2006"; "x" | tostring)]` is `["x"]` and `with_dtf("2006"; [now])` there is `[[]]` in both.
   yq reads the layout over that empty context too, so a layout that reads the node raises `could not get date time format: could not find layout for format_time` there, whatever the body: `select(false) | with_dtf(.fmt; "x")` and `select(false) | with_dtf(.fmt; .)` raise in yq and print nothing here.
   A layout from a variable bound outside the empty stage is answered there in yq, as a bare `$f` is in both: `"2006" as $f | [.x[] | select(false) | with_dtf($f; "x")]` is `["x"]` in yq and `[]` here.
 - **A layout that reads the node.**
@@ -4164,7 +4180,7 @@ It is the list that is empty, not a node: `.d[] | select(false) | 1` is one `1` 
 The first such stage whose input list is empty is the one that emits, and the stages after it run on what it emitted, so a later stage that follows another empty one emits in its turn (`.d[] | select(false) | 1 | select(false) | 2` is `2`).
 A union is evaluated over the empty list branch by branch (`.a[] | (1, 2)` is `1`, `2`), and `map(f)` is `[.[] | f]` to the rule, so `map(select(false) | 1)` is `[1]`.
 Since [#8075](https://github.com/rust-works/succinctly/issues/8075) `now`, `env(NAME)` and `strenv(NAME)`, which yq builds once whatever the context holds, count as literals inside an operator, an object, a binding, a fold or an `error`: `select(false) | (now + "1h")`, `select(false) | {"t": strenv(X)}` and `select(false) | (. as $t | now)` are one value each in both.
-A `with_dtf(L; E)` counts when its layout and its body do (`select(false) | with_dtf("2006"; "x")` is `"x"`).
+A `with_dtf(L; E)` counts when its layout and its body do (`select(false) | with_dtf("2006"; "x" | tostring)` is `"x"`).
 Since [#8096](https://github.com/rust-works/succinctly/issues/8096) `error(m)` counts whatever `m` is, as yq's `errorOperator` never loops over its context: it raises the first answer `m` gives over the empty context, or `aborted` when `m` gives none, so `.a.x | error(key)` over `a: 1` and `select(false) | error(.q)` raise `aborted` in both, and `select(false) | error((1, .b))` raises `1`.
 Not in a write's right side (`=`, `|=`, `+=` and the other compound operators), where a message that answers nothing still raises nothing here: `.b |= (select(false) | error(key))` and `.b = (.zz | error(.q))` over `a: 1` / `b: 5` raise `aborted` in yq and leave the document as it is here, as before #8096.
 succinctly evaluates a right side yq never reads (`.r.x = (.b | error(key))` over `r: 5` is `r: 5` in both because of this) and runs an `--eval-all` update document by document where yq raises at its last target (`.r |= (.b | error(.))` over `r: 5` / `---` / `b: 2` raises `null` in both), so raising there would raise where yq does not.
@@ -4638,7 +4654,7 @@ Its datetime operators read that text with Go's `time.Parse` under the current l
 - The ordering comparisons read both sides under the `with_dtf` layout.
 
 The local zone is `TZ` or the system zone, as Go's `time.Local` is.
-Every row of the issue is pinned against yq v4.53.3 in `tests/yq_cli/i5863.rs`, among 104 rows captured under `TZ=UTC` and `TZ=Australia/Sydney`; the 10 that differ are the ones listed below.
+Every row of the issue is pinned against yq v4.53.3 in `tests/yq_cli/i5863.rs`, among 104 rows captured under `TZ=UTC` and `TZ=Australia/Sydney`; the 9 that differ are the ones listed below.
 
 **Not reproduced:**
 
@@ -4655,9 +4671,10 @@ Every row of the issue is pinned against yq v4.53.3 in `tests/yq_cli/i5863.rs`, 
   A value here carries no path, so the brackets are always empty, as yq writes them for a computed value.
 - A missing key as the layout, format or zone argument (`with_dtf(.nope; f)`, `format_datetime(.nope)`) reads as `null` here, so it is the layout `null`; yq navigates it read-only, finds no node and raises `could not find layout for format_time`.
   An empty layout, or a container's, is RFC 3339 in both tools.
-- A stage after `with_dtf` that reads path context (`with_dtf(f; .a) | path`) reads the position of `with_dtf`'s input (`[]` where yq has `["a"]`).
-- `with_dtf`'s result is a value with no comments, anchors, aliases or style: over `# head` / `a: &x 1 # line` / `b: *x`, `with_dtf("2006"; .)` prints `a: 1` / `b: 1`, where yq prints the document as it was read, as `.` does in both ([#8078](https://github.com/rust-works/succinctly/issues/8078)).
-  A write through it (`with_dtf(f; .a) = 5`, `|=`, `del`) lands where yq's does.
+- A `with_dtf` with a literal layout and a body that only navigates is read as the parenthesis of its body, which is what yq's `withDateTimeFormat` returns, so it keeps the document's comments, anchors, style and positions as `(E)` does ([#8078](https://github.com/rust-works/succinctly/issues/8078)).
+  Any other `with_dtf` (a layout that may raise, such as `$name`, `env(X)` or `.fmt`, or a body that reads the layout, such as `format_datetime`, `now` or a comparison) answers with a value that has no comments, anchors, aliases or style: over `# head` / `a: &x 1 # line` / `b: *x`, `with_dtf(.fmt; .)` prints `a: 1` / `b: 1`, where yq raises for the missing layout, and `with_dtf("2006"; . as $v | $v)` prints `a: 1` / `b: 1` where yq prints the document as it was read.
+  A stage after such a call that reads path context (`with_dtf("2006"; .a | tostring) | path`) reads the position of the call's input (`[]` where yq has `["a"]`).
+  A write through any `with_dtf` (`with_dtf(f; .a) = 5`, `|=`, `del`) lands where yq's does.
 - `tz` with an IANA name needs the `local-zone` feature (on in `cli`, not on Windows); without it only `UTC`, the empty name and `Local` load, and every other name is `unknown time zone`.
 - A `no_std` build has no thread-local layout, so `with_dtf` raises `with_dtf requires the std feature` there.
 - `with_dtf(layout, f)` with a comma between its two arguments (yq's `withDateTimeFormat` accepts a union as well as a block) is a parse error here; only the `;` form is read.
@@ -6334,6 +6351,11 @@ its text (`numeric_display_string`, so `==` and `tostring` agree about a compute
   On a mapping that lacks the key, `path` is the value as in yq (`.m[0x2] | path` is `["m",2]`), but `key` prints the value too (`2`), where yq prints the bracket as written (`0x2`).
   A decimal integer literal past `i64` in a bracket (`.m[99999999999999999999]`) names the key of its text here, for a read, `path`, a write, `del` and a key rename alike, where yq refuses the literal (`strconv.ParseInt: parsing "99999999999999999999": value out of range`); `1e20`, `1.5e300` and a computed float name the key of their own text in both.
   An underscored integer (`1_000`) is a string here, the recorded input-spec divergence.
+  A `~` bracket key names the key spelled `~` since #8107, as in yq, where it used to read as `null` and reach a `null:` or `"null":` key: `.m[~] = 5` over `"null": c` adds `~: 5`, and `del(.m[~])`, `key`, `path` and a key rename through it reach the `~:` or `"~":` key alone.
+  On a mapping that lacks the key, `.m[~] | key` is the string `"~"` here (`!!str`, `"~"` under `-o json`), where yq answers the bracket's own null node (`!!null`, `null` under `-o json`); YAML output prints `~` in both.
+  Only a bracket whose whole key is `~` keeps the spelling: `.m[~, "x"]`, `.m[~, ~]`, `.m[~ | .]`, `.m[(~ | .)] = 5`, `~ as $k | .m[$k]` and `has(~)` still read the key `null` here, where yq reads `~`.
+  The brackets `[~]` and `["~"]` are one bracket here, while yq tags the key each one writes: `.m["~"] = 5` over `m: {x: 1}` writes the string key `"~": 5` in yq and a plain `~: 5` here, which yq reads back as a null key (`keys` is `["x",null]`).
+  The key either bracket writes is the string `"~"` here, so after `.m[~] = 5` the filter's own `.m | keys` is `["x","~"]` and `.m[~] | key | tag` is `!!str`, where yq answers `["x",null]` and `!!null`; after `.m["~"] = 5` both tools answer `["x","~"]` and `!!str`.
 - **`split`'s separator literals** ([#4374](https://github.com/rust-works/succinctly/issues/4374)):
   the `{}` literal splits on the text `{}` as in yq (`"a{}b" | split({})` is `["a","b"]`), recognised
   syntactically, so a form that merely *evaluates* to it (`{} | .`, `{}?`, `first({})`, `{} // 1`)

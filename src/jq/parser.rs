@@ -34,7 +34,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::eval::{
-    apply_compare_op, arith_combine, contains_retrying_pattern_bind,
+    apply_compare_op, arith_combine, contains_retrying_pattern_bind, is_pure_navigation,
     pattern_alternatives_var_names, try_compare_op, yields_at_most_one_value, EvalError,
     EvalSemantics, JqSemantics, YqSemantics,
 };
@@ -2538,6 +2538,9 @@ struct Parser<'a> {
     /// so `{a: -1 * 2}` is a syntax error in jq (#3397). Cleared inside every
     /// nested [`Parser::parse_expr`], where `-1 * 2` is `-(1 * 2)` as usual.
     expd_operand: bool,
+    /// How many yq `~` tokens the primary parser has taken (#8107): a bracket key that is the null
+    /// literal and took any is spelled `~`, not `null`.
+    tilde_tokens: usize,
     /// How many `path(f)` arguments enclose the position being parsed. A `$name` stage there is
     /// resolved as a path, where #6821's once-over-the-list rewrite has no oracle (yq's `path` is
     /// nullary), so it is left as it was written.
@@ -2864,7 +2867,7 @@ fn has_flat_union(expr: &Expr) -> bool {
 /// list (#6943, [`yq_stage_can_reemit`](super::eval::yq_stage_can_reemit)): `select(c) | "x"` is `"x"`
 /// when `c` holds for no member, where each member's own run of it would answer nothing. Looks
 /// through parentheses and nested pipes as [`has_flat_union`] does.
-fn has_flat_reemit_stage(expr: &Expr) -> bool {
+pub(super) fn has_flat_reemit_stage(expr: &Expr) -> bool {
     match expr {
         Expr::Paren(inner) => has_flat_reemit_stage(inner),
         Expr::Pipe(stages) => stages.iter().enumerate().any(|(at, stage)| {
@@ -3007,6 +3010,44 @@ fn yq_once_wrapper_split(stage: &Expr, env_args_pseudo: bool) -> Option<(Expr, E
         ))
     };
     Some((half(before), half(after)))
+}
+
+/// #8078: `with_dtf(LAYOUT; E)` as the parenthesis `(E)` when `LAYOUT` is a literal and `E` only
+/// navigates ([`is_pure_navigation`]), and the call itself otherwise (`Err`). yq's
+/// `withDateTimeFormat` (`operator_datetime.go`, v4.53.3) reads the layout over the context and
+/// returns `GetMatchingNodes(context, E)`, which is what a parenthesis returns: navigation reads no
+/// layout, and a literal layout cannot raise, so the two are one program, and every route takes it
+/// as the parenthesis (the document's own nodes, with their comments, anchors and alias marks, and
+/// their paths for a write). Over `# head` / `a: &x 1 # c` / `b: *x`, `with_dtf("2006"; .b)` is
+/// `*x` and `with_dtf("2006"; .)` the document as read. A layout that may raise (`$name`, `env(X)`,
+/// `.fmt`, `error(m)`) keeps the call, as does a body that reads one (`format_datetime`, `now`, a
+/// comparison).
+fn yq_with_dtf_that_only_navigates(builtin: Builtin) -> Result<Expr, Builtin> {
+    match builtin {
+        Builtin::WithDtf(layout, body)
+            if matches!(super::eval::unwrap_paren(&layout), Expr::Literal(_))
+                && is_pure_navigation(&body) =>
+        {
+            Ok(Expr::Paren(body))
+        }
+        other => Err(other),
+    }
+}
+
+/// A yq-mode builtin call as the parser keeps it: the parenthesis a navigating `with_dtf` stands
+/// for ([`yq_with_dtf_that_only_navigates`]), else the call with its retrying value argument bound
+/// ([`bind_retrying_value_arg`]) and a union body mapped over the list
+/// ([`yq_map_union_body_over_the_list`]).
+#[inline(never)] // out of line, so its `Result<Expr, Builtin>` temporary does not grow the recursive primary-parse frame (#8078; the #2091 def-nesting canary)
+fn yq_builtin_call(builtin: Builtin, var_stage_once: bool, env_args_pseudo: bool) -> Expr {
+    match yq_with_dtf_that_only_navigates(builtin) {
+        Ok(paren) => paren,
+        Err(builtin) => yq_map_union_body_over_the_list(
+            bind_retrying_value_arg(builtin),
+            var_stage_once,
+            env_args_pseudo,
+        ),
+    }
 }
 
 /// Whether `expr` is, or holds as a stage of its pipes, a stage [`yq_stage_head_once`] answers (a
@@ -4022,6 +4063,7 @@ impl<'a> Parser<'a> {
             wrong_arity_call: None,
             last_primary_is_term: true,
             expd_operand: false,
+            tilde_tokens: 0,
             in_path_arg: 0,
             last_primary_ended_generic_optional: false,
             yq_minus_owner: None,
@@ -5259,11 +5301,21 @@ impl<'a> Parser<'a> {
         // Parse the bracket contents as a full expression. `:` can never be
         // consumed by an expression here — object construction needs `{`, and a
         // namespaced call needs `::` — so it reliably marks a slice.
+        let tildes_before = self.tilde_tokens;
         let key = self.parse_expr()?;
         self.skip_ws();
 
         match self.peek() {
             Some(']') => {
+                // #8107: yq names a mapping's member by the key's text, and `~` spells the key `~`,
+                // not the `null` the literal resolves to, so `.m[~]` is the bracket `.m["~"]`.
+                let key = if self.mode == ParserMode::Yq
+                    && Self::is_tilde_key(&key, self.tilde_tokens - tildes_before)
+                {
+                    Expr::Literal(Literal::String("~".into()))
+                } else {
+                    key
+                };
                 self.next();
                 // #7999: yq indexes a mapping by a number key's text, so `.m[0x1]` and `.m[01]`
                 // name the keys `0x1` and `01`. Folded to `Expr::Index`, the key would be `1`;
@@ -5716,6 +5768,17 @@ impl<'a> Parser<'a> {
     /// and the value name the same key. Only the yq parser keeps such a spelling.
     fn is_spelled_int_key(key: &Expr) -> bool {
         Expr::spelled_int_key(key).is_some()
+    }
+
+    /// Whether a bracket key is yq's null literal written `~` (#8107), seen through parens:
+    /// `tildes` is how many `~` tokens the key took, which tells `~` from `null` once both parse
+    /// to [`Literal::Null`]: a key that is that lone literal took a `~` only if it is spelled so.
+    fn is_tilde_key(key: &Expr, tildes: usize) -> bool {
+        let mut key = key;
+        while let Expr::Paren(inner) = key {
+            key = inner;
+        }
+        tildes > 0 && matches!(key, Expr::Literal(Literal::Null))
     }
 
     /// Fold a slice bound to the `i64` every navigation step uses, seeing
@@ -7305,6 +7368,7 @@ impl<'a> Parser<'a> {
             // It takes no postfix: yq answers `bad expression` for `~[0]` and `~.a`.
             Some('~') if self.mode == ParserMode::Yq => {
                 self.next();
+                self.tilde_tokens += 1;
                 self.last_primary_is_term = true; // #3038: leaf Term
                 Ok(Expr::Literal(Literal::Null))
             }
@@ -7610,8 +7674,8 @@ impl<'a> Parser<'a> {
                                 if shadow_candidate {
                                     Expr::Builtin(builtin)
                                 } else if self.mode == ParserMode::Yq {
-                                    yq_map_union_body_over_the_list(
-                                        bind_retrying_value_arg(builtin),
+                                    yq_builtin_call(
+                                        builtin,
                                         self.in_path_arg == 0,
                                         self.jq_extensions,
                                     )

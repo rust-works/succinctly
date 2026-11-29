@@ -43,8 +43,10 @@
 //! that event every time outside `--seq`, where an RS reset hides it a few times in 200). So at a
 //! line start [`ReaderState::at_line_start`] holds for the streaming parser too, and
 //! [`ReaderState::skip_plain`] is its closed form over a plain stretch that does not end on such
-//! a bracket (`tests.rs` holds both to `step_events`). The `--stream` routes read through
-//! `jq_stream_errors` until they are wired to it.
+//! a bracket (`tests.rs` holds both to `step_events`). Since step 9b every `--stream` and
+//! `--stream-errors` route reads through a [`StreamSession`] (`jq_stream_errors.rs`), one read at a
+//! time ([`Session::step_read`]), its `--slurp` loop included ([`Session::with_slurp`]): there is no
+//! other streaming reader.
 //!
 //! Departures from jq 1.7.1's source, each a recorded rule: a newline-less read is not cut at its
 //! first NUL (`strlen`), since a NUL outside a string is a parse fault of its own (E2, #7966), and
@@ -69,7 +71,7 @@
 use crate::cli::jq_reader_profile::{ReaderProfile, JQ_READER};
 use crate::cli::jq_seq_reader::find_byte;
 use succinctly::jq::jv_parse::{
-    Events, Fault, FaultPlace, JvParser, Next, ParserSync, Span, Tokens, Values, BOM_DONE,
+    Events, Fault, FaultPlace, JvParser, Next, ParserSync, SegPath, Span, Tokens, Values, BOM_DONE,
 };
 
 /// One `fgets` call of `jq_util_input_read_more` (`src/util.c`): the bytes it returns from the
@@ -376,16 +378,54 @@ pub(crate) struct Session<T: Tokens = Values> {
     parser: Option<JvParser<'static, T>>,
     /// The reads since the session last stopped at a sync point.
     reads: usize,
+    /// jq's `--slurp` loop, until it returns its array ([`Session::with_slurp`]).
+    slurp: Option<Slurp>,
+    /// The empty read jq 1.8.2's slurp loop makes after the last file met its end is this call's
+    /// next read ([`Slurp::reads_to_close`]).
+    closing: bool,
+    /// Where jq 1.7.1's slurp loop returned its array, when it ended before the empty read jq 1.8.2's
+    /// makes: at the call that read the last byte of the buffer that met the end and returned a
+    /// value there.
+    ended_171: Option<Position>,
+}
+
+/// How jq's `--slurp` loop reads ([`Session::with_slurp`], #7987, step 9b).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Slurp {
+    /// A fault is a value of the stream, which goes in the array (`--stream-errors`'s `[message,
+    /// path]`, a valid `jv`), and not a `jv_invalid_with_msg` the loop returns, ending its call.
+    pub faults_are_values: bool,
+    /// The profile's listed exception (`--stream --slurp keeps 1.8.2's order and its fault`, #7523,
+    /// #7807, [`ReaderProfile::stream_slurp_reads_to_close`]): the loop ends at the empty read jq
+    /// 1.8.2 makes once the last file is closed, so what that read's call hands back (the close of
+    /// a container the last byte ended, the end-of-input checks' value or fault) is in the array or
+    /// met before it. Off for a list that ends in a file that failed, whose empty read is the last
+    /// in both releases.
+    pub reads_to_close: bool,
+}
+
+/// What [`Session::step_read`] hands its callback: a call's answer, or the array a `--slurp` loop
+/// returns, at the position it is returned at.
+pub(crate) enum Answer<D> {
+    Read(Read<D>),
+    Slurped(Position),
+}
+
+/// How [`Session::drive`] stopped.
+enum Drove {
+    Stop(Stop),
+    /// After the read of a [`Session::step_read`].
+    Read,
 }
 
 /// The read a [`Source`] did not hold the bytes of: the session is where it was before it.
 struct Short;
 
 /// jq's reader under `--stream` (`JV_PARSE_STREAMING`), from a sync point on: a [`Session`] whose
-/// parser hands back `tostream` events ([`Session::step_with`]). Read by no route yet: the
-/// `--stream` routes read through `jq_stream_errors`'s reader until they are wired to it.
-#[allow(dead_code)]
-pub(crate) type StreamSession = Session<Events>;
+/// parser hands back `tostream` events, keeping their paths and values in the sink `P`
+/// ([`PathSink`](succinctly::jq::jv_parse::PathSink)): `jq_stream_errors`'s `OwnedPath` on the routes (#7987, step 9b), [`SegPath`] in
+/// the model's own tests.
+pub(crate) type StreamSession<P = SegPath> = Session<Events<P>>;
 
 impl<T: Tokens> Session<T> {
     /// The reader of `state`, reading `source`.
@@ -412,6 +452,9 @@ impl<T: Tokens> Session<T> {
                 offset,
             )),
             reads: 0,
+            slurp: None,
+            closing: false,
+            ended_171: None,
         }
     }
 
@@ -507,6 +550,51 @@ impl<T: Tokens> Session<T> {
         source: &mut impl Source,
         on: &mut impl FnMut(Read<T::Done>, &JvParser<'_, T>),
     ) -> Stop {
+        debug_assert!(self.slurp.is_none(), "a slurp is read a read at a time");
+        let drove = self.drive(source, false, &mut |answer, parser| match answer {
+            Answer::Read(read) => on(read, parser),
+            Answer::Slurped(_) => unreachable!("no slurp loop runs"),
+        });
+        match drove {
+            Drove::Stop(stop) => stop,
+            Drove::Read => unreachable!("only a step of one read stops after it"),
+        }
+    }
+
+    /// [`step_with`](Self::step_with) for one read (#7987, step 9b): the answers of the calls that
+    /// read the next buffer, to its end, wherever the parser then stands. `None` once that read
+    /// is through; the stops are [`step_with`](Self::step_with)'s, but for [`Stop::Synced`], which
+    /// it never returns (a sync point is not looked for). It is how a route that hands the program
+    /// one answer at a time (`--stream`'s reader) keeps no more than one read's answers, and the
+    /// only step that runs a `--slurp` loop ([`with_slurp`](Self::with_slurp)): its end is an
+    /// [`Answer::Slurped`] among them.
+    pub(crate) fn step_read(
+        &mut self,
+        source: &mut impl Source,
+        on: &mut impl FnMut(Answer<T::Done>, &mut JvParser<'_, T>),
+    ) -> Option<Stop> {
+        match self.drive(source, true, on) {
+            Drove::Stop(stop) => Some(stop),
+            Drove::Read => None,
+        }
+    }
+
+    /// The session from here on reads as jq's `--slurp` loop does (#7987, step 9b), until the
+    /// loop returns its array ([`Answer::Slurped`]), and as a plain run after that, as
+    /// `jq_util_input_next_input` does once `state->slurped` is spent.
+    pub(crate) fn with_slurp(mut self, slurp: Slurp) -> Self {
+        self.slurp = Some(slurp);
+        self
+    }
+
+    /// The read loop of [`step_with`](Self::step_with) and [`step_read`](Self::step_read):
+    /// `jq_util_input_next_input`, its `--slurp` loop included, one `jv_parser_next` at a time.
+    fn drive(
+        &mut self,
+        source: &mut impl Source,
+        once: bool,
+        on: &mut impl FnMut(Answer<T::Done>, &mut JvParser<'_, T>),
+    ) -> Drove {
         let mut parser = self.parser.take().expect("a session holds its parser");
         if !self.mode.seq && parser.malformed_bom() {
             // The bytes after the broken mark are still in jq's buffer, so it reads nothing more.
@@ -517,54 +605,144 @@ impl<T: Tokens> Session<T> {
                 Next::Fault(fault) => fault,
                 _ => unreachable!("a malformed mark is a fault outside --seq"),
             };
-            on(self.read(Item::Fault(fault)), &stuck);
+            on(Answer::Read(self.read(Item::Fault(fault))), &mut stuck);
             self.parser = Some(stuck.rebind());
-            return Stop::Stuck;
+            return Drove::Stop(Stop::Stuck);
         }
+        let mut first = true;
         loop {
             // Between reads, the parser's buffer is read through.
-            if self.reads > 0 && parser.sync().is_some() {
+            if !once && self.reads > 0 && parser.sync().is_some() {
                 self.reads = 0;
                 self.parser = Some(parser);
-                return Stop::Synced;
+                return Drove::Stop(Stop::Synced);
             }
-            let Ok((chunk, last)) = self.read_more(source) else {
+            if once && !first {
                 self.parser = Some(parser);
-                return Stop::Short;
+                return Drove::Read;
+            }
+            first = false;
+            let closing = std::mem::take(&mut self.closing);
+            let (chunk, last) = if closing {
+                // The empty read jq 1.8.2 makes once the last file is at its end (see below).
+                (&[][..], true)
+            } else {
+                let Ok(read) = self.read_more(source) else {
+                    self.parser = Some(parser);
+                    return Drove::Stop(Stop::Short);
+                };
+                read
             };
             // `is_last` is local to one call: a call that returns starts the next one afresh.
             let mut is_last = last;
+            if let Some(slurp) = self.slurp {
+                if slurp.reads_to_close && last && !closing && self.input.is_some() {
+                    // #7523, #7807: jq 1.8.2's `read_more` says the last buffer only once the last
+                    // file is closed, one read after the one that met its end, which jq 1.7.1 took
+                    // for the last: its slurp loop reads that empty read too before it returns the
+                    // array. The read is the same call's, and closes nothing jq 1.7.1 names: the
+                    // file is still the one named, as in jq 1.7.1, whose loop ended here (and as
+                    // in jq 1.8.2, which keeps a file's name once it is closed). A call that ends
+                    // first does not make it: the next call's read is jq 1.7.1's too.
+                    is_last = false;
+                    self.closing = true;
+                }
+            }
+            // Where each answer is read, and the array returned: jq 1.7.1's. Its loop ended at the
+            // `jv_parser_next` that emptied the buffer that met the end when that call returned a
+            // value at the last byte (`ended_171`), so the array is named there, and what the empty
+            // read hands back comes, in jq 1.7.1, from a later call whose read closed the input.
+            let closed_171 = closing && self.ended_171.is_some();
             self.reads += 1;
             let mut reading: JvParser<'_, T> = parser.rebind();
             reading.set_buf(chunk, !is_last);
             loop {
                 let next = reading.next();
-                // jq 1.7.1 reads on past an empty record only while slurping (`has_more`); the
-                // profile reads every record under `--seq`, as jq 1.8.2 does (#7718).
-                let has_more = self.mode.seq
-                    && self.profile.seq_reads_every_record
-                    && reading.remaining() != 0;
-                match next {
-                    Next::Value(done) => {
-                        on(self.read(Item::Value(done)), &reading);
-                        is_last = false;
-                    }
-                    Next::Fault(fault) => {
-                        on(self.read(Item::Fault(fault)), &reading);
-                        is_last = false;
-                        if fault.place == FaultPlace::Bom {
-                            self.parser = Some(reading.rebind());
-                            return Stop::Stuck;
+                let remaining = reading.remaining();
+                if let Some(slurp) = self.slurp {
+                    // jq 1.7.1 reads on past the last buffer while it holds bytes (`has_more`);
+                    // reading to the close, the last buffer is the empty one.
+                    let has_more = !slurp.reads_to_close && remaining != 0;
+                    let mut returned = false;
+                    let slurped_value = match next {
+                        Next::Value(_) => true,
+                        Next::Fault(fault) => {
+                            slurp.faults_are_values && fault.place != FaultPlace::Bom
                         }
+                        Next::None => false,
+                    };
+                    if self.closing && remaining == 0 && slurped_value {
+                        self.ended_171 = Some(self.position());
                     }
-                    Next::None => {
-                        if is_last && !has_more {
-                            on(self.read(Item::End), &reading);
+                    let read = |item| {
+                        if closed_171 {
+                            Read {
+                                item,
+                                at: Position {
+                                    file: None,
+                                    line: 0,
+                                },
+                            }
+                        } else {
+                            self.read(item)
+                        }
+                    };
+                    match next {
+                        Next::Value(done) => {
+                            on(Answer::Read(read(Item::Value(done))), &mut reading);
+                        }
+                        Next::Fault(fault) => {
+                            on(Answer::Read(read(Item::Fault(fault))), &mut reading);
+                            if fault.place == FaultPlace::Bom {
+                                self.parser = Some(reading.rebind());
+                                return Drove::Stop(Stop::Stuck);
+                            }
+                            // Not slurped parsed input: returned, ending the call. A
+                            // `--stream-errors` fault is a value, and goes in the array.
+                            if !slurp.faults_are_values {
+                                returned = true;
+                                is_last = false;
+                                self.closing = false;
+                            }
+                        }
+                        Next::None => {}
+                    }
+                    if !returned && is_last && !has_more {
+                        // `state->slurped` is returned, and spent: the session reads on as a
+                        // plain run.
+                        let at = self.ended_171.take().unwrap_or_else(|| self.position());
+                        on(Answer::Slurped(at), &mut reading);
+                        self.slurp = None;
+                        self.closing = false;
+                        is_last = false;
+                    }
+                } else {
+                    // jq 1.7.1 reads on past an empty record only while slurping (`has_more`); the
+                    // profile reads every record under `--seq`, as jq 1.8.2 does (#7718).
+                    let has_more =
+                        self.mode.seq && self.profile.seq_reads_every_record && remaining != 0;
+                    match next {
+                        Next::Value(done) => {
+                            on(Answer::Read(self.read(Item::Value(done))), &mut reading);
                             is_last = false;
+                        }
+                        Next::Fault(fault) => {
+                            on(Answer::Read(self.read(Item::Fault(fault))), &mut reading);
+                            is_last = false;
+                            if fault.place == FaultPlace::Bom {
+                                self.parser = Some(reading.rebind());
+                                return Drove::Stop(Stop::Stuck);
+                            }
+                        }
+                        Next::None => {
+                            if is_last && !has_more {
+                                on(Answer::Read(self.read(Item::End)), &mut reading);
+                                is_last = false;
+                            }
                         }
                     }
                 }
-                if reading.remaining() == 0 {
+                if remaining == 0 {
                     break;
                 }
             }
@@ -591,6 +769,8 @@ impl Session {
 /// Whether the routes enter the model on their triggers. `SUCCINCTLY_READER_MODEL=0` turns it off,
 /// so a run reads with the deciders the model replaces: ADR-0033's two readers coexist until step
 /// 10, and the switch is how the old one is selected for an A/B or a bisection. On by default.
+/// The `--stream` routes do not ask it: since step 9b their one reader is the model's
+/// ([`StreamSession`]), and the separate streaming parser the switch would have selected is gone.
 pub(crate) fn enabled() -> bool {
     #[cfg(test)]
     if let Some(on) = MODEL_ON.with(std::cell::Cell::get) {
@@ -654,9 +834,9 @@ impl ReaderState {
     /// [`JvParser::event_path`] is the event's path (or a fault's, for `--stream-errors`). A sync
     /// point of the streaming parser holds the same state as the plain one's; it is not one after
     /// a read that ends on the close of a top-level container with an element in it, whose closing
-    /// event (`[[k]]`) is still pending there, so `step` reads on past such a read. Read by no
-    /// route yet, as [`StreamSession`].
-    #[allow(dead_code)]
+    /// event (`[[k]]`) is still pending there, so `step` reads on past such a read. The routes read
+    /// one read at a time instead ([`Session::step_read`]); this is the model's tests' entry.
+    #[cfg(test)]
     pub(crate) fn step_events(
         &mut self,
         sources: &[&[u8]],
