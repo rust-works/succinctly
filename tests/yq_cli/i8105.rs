@@ -140,6 +140,31 @@ fn an_eval_all_delete_before_a_comment_only_file_removes_the_document_8105() -> 
     Ok(())
 }
 
+/// A known limitation (#8127): a comment-only file between two others is a `null` document here and
+/// no document in yq, which prints only `a: 1`; the walk removes the last file's document and keeps
+/// that `null`.
+#[test]
+fn an_eval_all_delete_keeps_a_comment_only_file_between_two_8105() -> Result<()> {
+    let inputs = files(&["a: 1\n", "# c\n", "b: 2\n"])?;
+    let paths: Vec<_> = inputs.iter().map(NamedTempFile::path).collect();
+    let (out, err, code) = run_yq_files("del(.)", &paths, &["ea"])?;
+    assert_eq!((out.as_str(), code), ("a: 1\n---\nnull\n", 0), "{err}");
+    Ok(())
+}
+
+/// A rebuilt entry beside the document's own (`sort` makes a new node in yq) keeps the
+/// per-document answer rather than guess which entries are the removed node: yq v4.53.3 prints
+/// `[2, 1]`, `[4, 3]` and `[1, 2]`; main and this route print nothing. Removing every entry of the
+/// last document here would drop `[4, 3]` and keep the rest.
+#[test]
+fn an_eval_all_delete_beside_a_rebuilt_entry_keeps_the_per_document_answer_8105() -> Result<()> {
+    for filter in ["(., sort) | del(.)", "(sort, .) | del(.)"] {
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, "[2, 1]\n---\n[4, 3]\n", &["ea"])?;
+        assert_eq!((out.as_str(), code), ("", 0), "{filter}: {err}");
+    }
+    Ok(())
+}
+
 /// `ea -i` writes the one evaluation's documents to the first file and leaves the others alone, as
 /// yq does.
 #[test]

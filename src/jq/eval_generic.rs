@@ -26096,6 +26096,18 @@ fn delete_together<S: EvalSemantics, V: DocumentValue>(
         };
         (!opens_a_later_file || read_as_yq_reads).then_some(origin)
     });
+    // Which entries are the removed node: every entry of the last entry's document when each is
+    // still that document's own node (a cursor), or the last entry alone when it has the document
+    // to itself. A written or rebuilt entry beside another of the same document may or may not be
+    // the same node in yq (`(., . = [7])` writes the one node; `(., sort)` makes a new one), so that
+    // list keeps the per-document answer.
+    let removed = removed.filter(|origin| {
+        let mut of_document = context
+            .iter()
+            .filter(|item| item.tag.origin == Some(*origin));
+        of_document.clone().count() == 1
+            || of_document.all(|item| matches!(item.node, YqContextNode::Cursor(_)))
+    });
     let Some(removed) = removed else {
         // Each entry on its own, without the flag, so the stage run on it is not this one again.
         let mut out = Vec::new();
