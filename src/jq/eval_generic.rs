@@ -17502,6 +17502,8 @@ struct PipeWhole<'a> {
     rebuilt: core::cell::OnceCell<Expr>,
     needs_path_context: core::cell::OnceCell<bool>,
     effect_before_last: core::cell::OnceCell<bool>,
+    /// The declines carried onto the nested pipes of [`Self::rebuilt`]'s copy (#8101).
+    carried: core::cell::OnceCell<Option<ReemitDeclined>>,
 }
 
 impl<'a> PipeWhole<'a> {
@@ -17511,6 +17513,7 @@ impl<'a> PipeWhole<'a> {
             rebuilt: core::cell::OnceCell::new(),
             needs_path_context: core::cell::OnceCell::new(),
             effect_before_last: core::cell::OnceCell::new(),
+            carried: core::cell::OnceCell::new(),
         }
     }
 
@@ -17520,6 +17523,7 @@ impl<'a> PipeWhole<'a> {
             rebuilt: core::cell::OnceCell::new(),
             needs_path_context: core::cell::OnceCell::new(),
             effect_before_last: core::cell::OnceCell::new(),
+            carried: core::cell::OnceCell::new(),
         }
     }
 
@@ -17560,8 +17564,17 @@ impl<'a> PipeWhole<'a> {
     /// The pipe over `exprs`, which must be the stages this was made for.
     fn get(&self, exprs: &[Expr]) -> &Expr {
         self.given.unwrap_or_else(|| {
-            self.rebuilt
-                .get_or_init(|| Expr::Pipe(exprs.to_vec().into()))
+            self.rebuilt.get_or_init(|| {
+                let copy = Expr::Pipe(exprs.to_vec().into());
+                // The copy is the rest of a pipe for one node of a stage before it, so it does
+                // not answer the list's emptiness, which that pipe asks (#8101), for as long as
+                // the copy lives: its stages live on the heap, so the move into the cell keeps
+                // their address.
+                if let Expr::Pipe(copied) = &copy {
+                    let _ = self.carried.set(ReemitDeclined::carry(copied));
+                }
+                copy
+            })
         })
     }
 }
@@ -24429,10 +24442,26 @@ fn eval_each_pipe_generic<S: EvalSemantics, V: DocumentValue>(
     // earlier stage: the emptiness is the whole context list's.
     if tail.is_whole() && !take_reemit_suppression() {
         if let Some(at) = yq_reemit_stage::<S>(tail.stages()) {
-            // A pipe nested as a stage of one that runs it per node (#8101): that pipe answers the
-            // emptiness of its whole list, and so does any pipe nested in this one.
+            // A pipe nested as a stage of one that runs it per node, or such a pipe's rest for one
+            // node (#8101): that pipe answers the emptiness of its whole list, for this pipe and
+            // any pipe nested in it, so this runs flat and asks nothing.
             if reemit_declined(tail.stages()) {
-                let _declined = ReemitDeclined::raise(true, tail.stages());
+                if tail
+                    .stages()
+                    .iter()
+                    .any(|stage| matches!(unwrap_paren(stage), Expr::Pipe(_)))
+                {
+                    let mut flat: Vec<Expr> = Vec::new();
+                    yq_flatten_pipe_stages(tail.stages(), &mut flat);
+                    return eval_each_pipe_generic_stages::<S, V>(
+                        RestTail::unowned(&flat),
+                        None,
+                        value,
+                        optional,
+                        cursor,
+                        sink,
+                    );
+                }
                 return eval_each_pipe_generic_stages::<S, V>(
                     tail, needs_path, value, optional, cursor, sink,
                 );
@@ -24541,6 +24570,28 @@ impl ReemitDeclined {
         }
         let _ = (on, stages);
         None
+    }
+}
+
+impl ReemitDeclined {
+    /// Declines `copy`, the rest of a pipe [`PipeWhole::get`] rebuilt for one node of a stage
+    /// before it (#8101). A pipe nested in it is declined by the route that runs it: the sink
+    /// route flattens a declined pipe, and [`eval_single_pipe`] raises its own.
+    fn carry(copy: &[Expr]) -> Option<Self> {
+        #[cfg(feature = "std")]
+        {
+            REEMIT_DECLINED.with(|declined| {
+                let mut declined = declined.borrow_mut();
+                let len = declined.len();
+                declined.push((copy.as_ptr() as usize, copy.len()));
+                Some(Self { len })
+            })
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let _ = copy;
+            None
+        }
     }
 }
 

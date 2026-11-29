@@ -43,6 +43,18 @@ const ROWS: &[(&str, &str)] = &[
     ("[.x[] | (select(. > 1) | [1])] | length", "2\n"),
     ("[.x[] | (select(. == 2) | [.])]", "[[2]]\n"),
     (".x | map(. | (.a | [1]))", "[[]]\n"),
+    // After a descent, whose route runs the rest of the pipe once per node it reaches, flat or
+    // nested (`3`, `[[],[2],[]]` and `[null,null,null]` before).
+    ("[.x[] | .. | (select(false) | [1])] | length", "1\n"),
+    ("[.x[] | .. | select(false) | [1]] | length", "1\n"),
+    ("[.x[] | .. | (select(. == 2) | [.])]", "[[2]]\n"),
+    ("[.x[] | .. | (select(. == 9) | [1])]", "[[]]\n"),
+    (".x | map(.. | (select(false) | [1]))", "[[]]\n"),
+    ("[.x[] | (select(false) | [1]) | .[0]]", "[null]\n"),
+    (
+        "[.x[] | ((select(. == 9) | [.]) | (select(true) | [5]))]",
+        "[[5]]\n",
+    ),
     // A pipe in an object value is not a stage, and is asked once per member.
     (
         "[.x[] | (. | {\"k\": (select(false) | [1])})]",
