@@ -272,28 +272,33 @@ fn an_error_message_reads_its_position_inside_a_collection_8096() -> Result<()> 
     Ok(())
 }
 
-/// yq never reads the right side of an assignment whose every target is a no-op, so an `error`
-/// there is never raised, whatever its message (yq v4.53.3): a field or index of a scalar, and a
-/// `.x?` over a sequence, which matches nothing. The read-only `.b` of the right side matches
-/// nothing, so evaluating it would raise `aborted` since #8096.
+/// yq never reads the right side of an assignment whose targets are no-ops or only create what
+/// they walk, so an `error` there is never raised, whatever its message (yq v4.53.3): a field or
+/// index of a scalar, a `.x?` over a sequence, which matches nothing, and an iteration of a
+/// `null`, which becomes `[]`. The read-only `.b` of the right side matches nothing, so
+/// evaluating it would raise `aborted` since #8096.
 #[test]
 fn an_error_in_a_no_op_assignment_is_never_raised_8096() -> Result<()> {
-    for (filter, input) in [
-        (".r.x = (.b | error(key))", "r: 5\n"),
-        (".r.x += (.b | error(key))", "r: 5\n"),
-        (".r[0] = (.b | error(key))", "r: 5\n"),
-        (".r[] = (.b | error(key))", "r: 5\n"),
-        (".r.x? = (.b | error(key))", "r: [1]\n"),
-        (".r.x? = (.b | error(.))", "r: [1]\n"),
-        (".r.x? = error(\"m\")", "r: [1]\n"),
-        (".r.x?.y = error(\"m\")", "r: [1]\n"),
-        (".r.x? += error(\"m\")", "r: [1]\n"),
+    for (filter, input, expected) in [
+        (".r.x = (.b | error(key))", "r: 5\n", "r: 5\n"),
+        (".r.x += (.b | error(key))", "r: 5\n", "r: 5\n"),
+        (".r[0] = (.b | error(key))", "r: 5\n", "r: 5\n"),
+        (".r[] = (.b | error(key))", "r: 5\n", "r: 5\n"),
+        (".r.x? = (.b | error(key))", "r: [1]\n", "r: [1]\n"),
+        (".r.x? = (.b | error(.))", "r: [1]\n", "r: [1]\n"),
+        (".r.x? = error(\"m\")", "r: [1]\n", "r: [1]\n"),
+        (".r.x?.y = error(\"m\")", "r: [1]\n", "r: [1]\n"),
+        (".r.x? += error(\"m\")", "r: [1]\n", "r: [1]\n"),
+        (".r[] = (.b | error(key))", "r: null\n", "r: []\n"),
+        (".r[] += (.b | error(key))", "a: 1\n", "a: 1\nr: []\n"),
+        (".r[]?.x = (.b | error(key))", "a: 1\n", "a: 1\nr: []\n"),
+        (".r[] = (.b | error(key))", "a: 1\n---\nb: 2\n", "a: 1\nr: []\n---\nb: 2\nr: []\n"),
     ] {
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, input, &[])?;
         assert_eq!(
             (stdout.as_str(), stderr.as_str(), code),
-            (input, "", 0),
-            "{filter}"
+            (expected, "", 0),
+            "{filter} {input:?}"
         );
     }
     // The next document still raises its own right side's error.

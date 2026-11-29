@@ -43652,15 +43652,13 @@ pub(crate) fn yq_assign_rhs_document<S: EvalSemantics>(
     Ok(targets.rhs_document().cloned())
 }
 
-/// Whether yq leaves `input` as it is without reading the right side of an assignment to the
-/// static `path_expr`: every target is a no-op ([`yq_assign_classify`]), the rule
+/// Whether yq never reads the right side of an assignment to the static `path_expr` over `input`:
+/// every target is a no-op or only creates what it walks ([`yq_assign_classify`]), the rule
 /// [`yq_assign_noop_check`] applies for `eval_assign`. The owned identity pipe asks it before it
 /// evaluates a right side at its position, which yq never does there (#8096):
-/// `.r.x = (.b | error(key))` over `r: 5` is `r: 5`.
-pub(crate) fn yq_assign_leaves_input<S: EvalSemantics>(
-    path_expr: &Expr,
-    input: &OwnedValue,
-) -> bool {
+/// `.r.x = (.b | error(key))` over `r: 5` is `r: 5`, and `.r[] = (.b | error(key))` over `r: null`
+/// is `r: []`.
+pub(crate) fn yq_assign_rhs_unused<S: EvalSemantics>(path_expr: &Expr, input: &OwnedValue) -> bool {
     if S::TAG != EvalTag::Yq || needs_path_prepass(path_expr) {
         return false;
     }
@@ -43668,7 +43666,7 @@ pub(crate) fn yq_assign_leaves_input<S: EvalSemantics>(
     alias_identity::redirect_paths(&mut paths, input, alias_identity::Redirect::THROUGH);
     paths
         .iter()
-        .all(|path| yq_assign_classify(path, input).is_total_noop())
+        .all(|path| yq_assign_classify(path, input).rhs_unused())
 }
 
 /// Can resolving `expr` as an assignment's path produce a *second* path?
