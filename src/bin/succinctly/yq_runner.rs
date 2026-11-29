@@ -3914,9 +3914,6 @@ impl KeyShape {
         match expr {
             Expr::Paren(inner) => Self::single(inner),
             Expr::Literal(_) => Some(Self::Opaque),
-            Expr::Negate(inner) if matches!(strip_parens(inner), Expr::Literal(_)) => {
-                Some(Self::Opaque)
-            }
             // Under `--jq-extensions` a bare identifier (`{true: 5}`) is a literal key too, which yq
             // reads as the bool it spells, and the tree cannot tell it from `"true"`.
             Expr::Object(_) if JQ_EXTENSION_KEYS.load(std::sync::atomic::Ordering::Relaxed) => None,
@@ -3972,7 +3969,7 @@ impl KeyShape {
                 if shape.needs_marks() {
                     if let Some(child) = tree.field_mut_or_insert(key) {
                         shape.mark(member, child, None);
-                    }
+                    } // patchcov: coverage tolerate-line reason="unreachable: an object value never has an array tree, so the child is always there (#8137)"
                 }
             }
         }
@@ -4139,7 +4136,7 @@ fn mark_written_keys(
                 let pristine_member = held.filter(|_| !new).and_then(|held| held.get(key));
                 if let Some(child_tree) = tree.field_mut_or_insert(key) {
                     mark_written_keys(pristine_member, member, child_tree, &child);
-                }
+                } // patchcov: coverage tolerate-line reason="unreachable: an object value never has an array tree, so the child is always there (#8137)"
             }
         }
         OwnedValue::Array(items) => {
@@ -4159,7 +4156,7 @@ fn mark_written_keys(
                 let pristine_item = held.and_then(|held| held.get(i));
                 if let Some(child_tree) = tree.item_mut_or_fill(i, items.len()) {
                     mark_written_keys(pristine_item, item, child_tree, &child);
-                }
+                } // patchcov: coverage tolerate-line reason="unreachable: an array value has an array tree of its length, a silent one or a leaf, so the slot is always there (#8137)"
             }
         }
         _ => {}

@@ -4293,8 +4293,8 @@ impl CommentTree {
             let meta = keys.entry_or_default(key.to_string());
             if meta.style.is_empty() && meta.tag.is_none() && meta.alias.is_none() {
                 meta.style = KEY_STYLE_STRING;
-            }
-        }
+            } // patchcov: coverage tolerate-line reason="unreachable from the yq runner: it marks only a key the node did not hold, and the tree has no quoting, tag or alias for one (#8137)"
+        } // patchcov: coverage tolerate-line reason="unreachable from the yq runner: it marks only where the value is an object, whose tree `as_object_tree` made an `Object` (#8137)"
     }
 
     /// The subtree for object key `key`, mutably, adding an empty one when the node has none
@@ -4305,7 +4305,7 @@ impl CommentTree {
             Self::Object(_, fields, _) => {
                 Some(fields.entry(key.to_string()).or_insert_with(Self::empty))
             }
-            _ => None,
+            _ => None, // patchcov: coverage tolerate-line reason="unreachable from the yq runner: it asks only where the value is an object, whose tree is never an array (#8137)"
         }
     }
 
@@ -4324,7 +4324,7 @@ impl CommentTree {
         }
         match self {
             Self::Array(_, items) if items.len() == len => items.get_mut(i),
-            _ => None,
+            _ => None, // patchcov: coverage tolerate-line reason="unreachable from the yq runner: an array value never has an object tree, nor an array one of another length (#8137)"
         }
     }
 
