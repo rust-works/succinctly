@@ -146,11 +146,13 @@ pub(super) enum Insn {
     /// `CALL_BUILTIN` of `setpath`: `[value, path, in] -> [in']`, the input moved in, so a
     /// uniquely held container is written in place.
     SetPath,
-    /// `CALL_JQ` / `TAIL_CALL_JQ`: `[v1 .. vn, in] -> [out]`.
+    /// `CALL_JQ` / `TAIL_CALL_JQ`: `[v1 .. vn, in] -> [out]`. `crossing`: whether the call
+    /// crosses a stage on its way from its function's entry ([`Compiler::crossing`], #8060).
     Call {
         callee: Callee,
         args: Box<[ArgSpec]>,
         tail: Tail,
+        crossing: bool,
     },
     /// A self tail call of a zero-argument definition that makes no closure over its frame
     /// (gojq's `opjump` case of `optimizeTailRec`, #7977 step 4): `[in] -> [out]`. It is the
@@ -160,9 +162,62 @@ pub(super) enum Insn {
     TailJump {
         func: u32,
         level: u16,
+        crossing: bool,
     },
     /// `RET`.
     Ret,
+}
+
+impl Insn {
+    /// Whether the code after this instruction is on the same tail spine as the code before it
+    /// (#8060): it pushes no fork point, binds nothing, calls nothing and runs no leaf, so a
+    /// loop round whose path holds only these crosses no stage ([`Compiler::flat`]). Listed
+    /// without a wildcard, so a new instruction is a compile error here rather than a round
+    /// that does not start a new segment.
+    fn keeps_spine(&self) -> bool {
+        match self {
+            Self::Dup
+            | Self::Swap
+            | Self::Const(_)
+            | Self::Load(..)
+            | Self::LoadLast(..)
+            | Self::Bin(_)
+            | Self::Cmp(_)
+            | Self::BinK(..)
+            | Self::CmpK(..)
+            | Self::ToBool
+            | Self::Not
+            | Self::Negate
+            | Self::Jump(_)
+            | Self::JumpF(_)
+            | Self::Kill(_) => true,
+            Self::DupN
+            | Self::Pop
+            | Self::Leaf(_)
+            | Self::Each(_)
+            | Self::Range
+            | Self::Fork(_)
+            | Self::JumpIfSet(..)
+            | Self::SetSlot(..)
+            | Self::Backtrack
+            | Self::TryBegin(_)
+            | Self::TryEnd
+            | Self::Label(..)
+            | Self::Break(..)
+            | Self::Store(_)
+            | Self::LoadMove(..)
+            | Self::NewAcc(_)
+            | Self::Append(_)
+            | Self::LoadAcc(_)
+            | Self::Index
+            | Self::IndexK(_)
+            | Self::Raise
+            | Self::SetPath
+            | Self::Call { .. }
+            | Self::TailJump { .. }
+            | Self::Ret => false,
+        }
+    }
 }
 
 /// Every instruction's name, by an exhaustive match: a new variant does not compile until it is
@@ -342,6 +397,10 @@ struct Compiler<'c, 'e> {
     /// Whether a leaf may hold the generators it collects ([`blocked_in_leaf`]); off only in a
     /// test.
     wide: bool,
+    /// Whether every path from the current function's entry to the code emitted next runs only
+    /// instructions that keep the tail spine ([`Insn::keeps_spine`]), #8060: a call emitted while
+    /// it is not crosses a stage ([`Compiler::crossing`]).
+    flat: bool,
 }
 
 /// Compile `program`, or say why the machine declines it.
@@ -400,6 +459,7 @@ fn compile_moving<'e>(
         self_calls: Vec::new(),
         jumps,
         wide: leaves,
+        flat: true,
     };
     let main = c.new_func("", 0, 0, Vec::new());
     c.pending.push((main, Body::Main(program), Vec::new()));
@@ -671,6 +731,7 @@ impl<'e> Compiler<'_, 'e> {
     }
 
     fn emit(&mut self, insn: Insn) -> usize {
+        self.flat &= insn.keeps_spine();
         self.code.insns.push(insn);
         self.code.insns.len() - 1
     }
@@ -721,6 +782,7 @@ impl<'e> Compiler<'_, 'e> {
         self.cur = f;
         self.scope = scope;
         self.nslots = 0;
+        self.flat = true;
         self.code.funcs[f as usize].entry = self.here();
         match body {
             Body::Main(e) | Body::Lambda(e) => self.expr(e)?,
@@ -762,6 +824,7 @@ impl<'e> Compiler<'_, 'e> {
                         callee: Callee::Param { level: 0, idx: i },
                         args: Box::new([]),
                         tail: Tail::No,
+                        crossing: true,
                     });
                     self.emit(Insn::Store(s));
                     self.scope.push(Entry::Var(n, f, s));
@@ -859,12 +922,31 @@ impl<'e> Compiler<'_, 'e> {
                 specs.push(ArgSpec::Lambda(l));
             }
         }
+        let crossing = self.crossing(specs.len());
         self.emit(Insn::Call {
             callee,
             args: specs.into_boxed_slice(),
             tail: Tail::No,
+            crossing,
         });
         Ok(())
+    }
+
+    /// Whether a call with `args` arguments emitted now crosses a stage on its way from its
+    /// function's entry (#8060): a `try` or `?`, a label, a `reduce` or `foreach`, a collector,
+    /// `//`, a generator, a leaf, another call, a destructuring or a binding of anything else,
+    /// or any instruction that does not keep the tail spine ([`Insn::keeps_spine`]) on some
+    /// path to it, or arguments of its own. Such a round starts its loop's round count again, as
+    /// the shipped tail loop nests at it: that loop follows a round only through what this
+    /// leaves out (an `if`, a pipe stage, a binding, each over code that keeps the spine, a
+    /// comma's last branch, a `def`), and nests at a call with arguments
+    /// (`tail_call::tail_def`). The machine may count a crossing where the shipped loop goes on
+    /// (`.a | f`, which it settles), never the other way: code that keeps the spine is code the
+    /// shipped loop settles, which a property test checks. The prelude's own loops (`until`,
+    /// `while`, `repeat`, `range/3`) keep their caps whole, so nothing in a prelude body
+    /// crosses.
+    fn crossing(&self, args: usize) -> bool {
+        !self.code.funcs[self.cur as usize].prelude && (!self.flat || args > 0)
     }
 
     /// Per parameter, whether it is passed by value: a `$` parameter, unless the body calls
@@ -1053,6 +1135,7 @@ impl<'e> Compiler<'_, 'e> {
             };
             self.expr(left)?;
             self.emit(fused);
+            self.flat &= scalar_literal(right);
             return Ok(());
         }
         self.emit(Insn::Dup);
@@ -1068,6 +1151,7 @@ impl<'e> Compiler<'_, 'e> {
         if let Some(value) = self.it.constant(e) {
             let k = self.konst(value);
             self.emit(Insn::Const(k));
+            self.flat &= scalar_literal(e);
             return Ok(());
         }
         match e {
@@ -1083,6 +1167,7 @@ impl<'e> Compiler<'_, 'e> {
                     self.emit(Insn::Backtrack);
                 }
                 Some((last, init)) => {
+                    let before = self.flat;
                     let mut ends = Vec::new();
                     for item in init {
                         let f = self.emit(Insn::Fork(0));
@@ -1090,7 +1175,14 @@ impl<'e> Compiler<'_, 'e> {
                         ends.push(self.emit(Insn::Jump(0)));
                         self.patch(f);
                     }
+                    // The last branch runs once every branch before it has ended, their fork
+                    // points spent, so it starts on the spine the comma started on (#8060), as
+                    // the shipped tail loop runs the branches before it and goes on in it. What
+                    // follows the comma is also reached from the earlier branches, with their
+                    // fork points live.
+                    self.flat = before;
                     self.expr(last)?;
+                    self.flat &= init.is_empty();
                     for j in ends {
                         self.patch(j);
                     }
@@ -1156,10 +1248,15 @@ impl<'e> Compiler<'_, 'e> {
                 self.emit(Insn::Dup);
                 self.expr(cond)?;
                 let f = self.emit(Insn::JumpF(0));
+                // Each branch starts where the condition left the spine (#8060).
+                let settled = self.flat;
                 self.expr(then_branch)?;
                 let j = self.emit(Insn::Jump(0));
+                let then_flat = self.flat;
                 self.patch(f);
+                self.flat = settled;
                 self.expr(else_branch)?;
+                self.flat &= then_flat;
                 self.patch(j);
             }
             Expr::Try { expr: body, catch } => self.try_(body, catch.as_deref())?,
@@ -1301,10 +1398,12 @@ impl<'e> Compiler<'_, 'e> {
                 }
                 Some(Entry::Param(_, f, idx)) => {
                     let level = self.level(f);
+                    let crossing = self.crossing(0);
                     self.emit(Insn::Call {
                         callee: Callee::Param { level, idx },
                         args: Box::new([]),
                         tail: Tail::No,
+                        crossing,
                     });
                 }
                 _ => match builtin_fallback {
@@ -1332,8 +1431,12 @@ impl<'e> Compiler<'_, 'e> {
             } if !is_bound_inside(var, body) => {
                 self.emit(Insn::Dup);
                 self.expr(source)?;
+                // A source that kept the spine has one value, which the shipped tail loop binds
+                // and goes on in the body (#8060): the body is on the spine the source left.
+                let settled = self.flat;
                 let s = self.slot()?;
                 self.emit(Insn::Store(s));
+                self.flat = settled;
                 self.scope.push(Entry::Var(var, self.cur, s));
                 self.last_uses(var, s, body);
                 self.expr(body)?;
@@ -1502,10 +1605,15 @@ impl<'e> Compiler<'_, 'e> {
             let jump = match self.code.insns[pc] {
                 Insn::Call {
                     callee: Callee::Def { func, level },
+                    crossing,
                     ..
                 } if self.jumps && !closes_here && self.self_calls.binary_search(&pc).is_ok() => {
                     let f = &self.code.funcs[func as usize];
-                    (!f.binds && !f.lends).then_some(Insn::TailJump { func, level })
+                    (!f.binds && !f.lends).then_some(Insn::TailJump {
+                        func,
+                        level,
+                        crossing,
+                    })
                 }
                 _ => None,
             };
@@ -1517,6 +1625,17 @@ impl<'e> Compiler<'_, 'e> {
                 (None, _) => {}
             }
         }
+    }
+}
+
+/// Whether a constant site keeps the tail spine (#8060): a literal number, string, boolean or
+/// `null` does. A constant the compiler folds from more (`[1, 2]`, `{"a": 1}`, `$__loc__`, `1 + 2`)
+/// is read as a stage, as the shipped tail loop does not settle every such form.
+fn scalar_literal(e: &Expr) -> bool {
+    match e {
+        Expr::Paren(inner) => scalar_literal(inner),
+        Expr::Literal(_) => true,
+        _ => false,
     }
 }
 
