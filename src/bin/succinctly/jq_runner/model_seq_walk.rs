@@ -1,8 +1,8 @@
 //! The `--seq` stream the `input` queue walks as it is read (#7775), through ADR-0033's reader model
 //! (#7987, step 10a).
 //!
-//! [`ModelSeqWalk`] is [`SeqStreamWalker`](crate::cli::jq_seq_reader::SeqStreamWalker)'s role on the
-//! model: the bytes of each source are read a block at a time, and jq 1.7.1's reader in its `--seq`
+//! [`ModelSeqWalk`] took the role of `jq_seq_reader`'s old byte-at-a-time walker (deleted in step
+//! 10b) on the model: the bytes of each source are read a block at a time, and jq 1.7.1's reader in its `--seq`
 //! mode ([`Session`]) reads them one `fgets` read at a time as they arrive, so a program that reads
 //! its first records reads only the bytes they are in, as jq does. Every value, fault and place is
 //! the model's, the end of the stream included, so the walk and the route that reads a stream whole

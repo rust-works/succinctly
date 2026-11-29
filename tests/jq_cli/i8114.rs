@@ -178,39 +178,6 @@ fn seq_stream_reads_one_read_at_a_time_8114() -> Result<()> {
     Ok(())
 }
 
-/// `SUCCINCTLY_READER_MODEL=0` keeps the whole read until step 10 of #7987 removes the switch: the
-/// same answers, off the route.
-#[test]
-fn the_switch_keeps_the_whole_read_of_seq_stream_8114() -> Result<()> {
-    for &(files, args, stdin, (out, err, code)) in ROWS {
-        let dir = row_dir(files)?;
-        let log = dir.path().join("route.log");
-        let log_path = log.to_str().expect("a UTF-8 path").to_string();
-        let mut argv: Vec<&str> = args.to_vec();
-        argv.extend(files.iter().map(|(name, _)| *name));
-        let got = run(
-            dir.path(),
-            &argv,
-            stdin,
-            &[
-                ("SUCCINCTLY_DEBUG_JQ_ROUTE_LOG", &log_path),
-                ("SUCCINCTLY_READER_MODEL", "0"),
-            ],
-        )?;
-        assert_eq!(
-            got,
-            (out.to_string(), err.to_string(), code),
-            "{argv:?} {stdin:?}"
-        );
-        let routes = std::fs::read_to_string(&log).unwrap_or_default();
-        assert!(
-            !routes.lines().any(|route| route == "seq-stream"),
-            "{argv:?}: {routes:?}"
-        );
-    }
-    Ok(())
-}
-
 /// A last file that did not open is named from its failed open on, at line 0, and never closed, so
 /// what jq's reader returns at the end of the stream is placed there: the fault a token left open
 /// across the files ends in, and every `input` after it. Plain `--stream` gave the fault no file

@@ -68,8 +68,8 @@
 //! (`jq_runner/model_seq.rs`). Since step 10a the `--seq` routes that read a stream whole, `-s`
 //! included (`model_seq::walk_whole`, with jq 1.7.1's slurp loop, [`Session::with_slurp`]), and the
 //! walk the `input` queue reads a `--seq` stream through as it arrives (`model_seq_walk.rs`) read
-//! through it too, as does `--seq --stream`, one read at a time (#8114). [`enabled`] is the switch
-//! that keeps the deciders the model replaces selectable until step 10b.
+//! through it too, as does `--seq --stream`, one read at a time (#8114). Since step 10b the model is
+//! the only decider on these routes: the switch that selected the deciders it replaces is gone.
 
 use crate::cli::jq_reader_profile::{ReaderProfile, JQ_READER};
 use crate::cli::jq_seq_reader::find_byte;
@@ -798,28 +798,6 @@ impl Session {
     pub(crate) fn step(&mut self, source: &mut impl Source, out: &mut Vec<Read>) -> Stop {
         self.step_with(source, &mut |read, _| out.push(read))
     }
-}
-
-/// Whether the routes enter the model on their triggers. `SUCCINCTLY_READER_MODEL=0` turns it off,
-/// so a run reads with the deciders the model replaces: ADR-0033's two readers coexist until step
-/// 10, and the switch is how the old one is selected for an A/B or a bisection. On by default.
-/// The `--stream` routes do not ask it: since step 9b their one reader is the model's
-/// ([`StreamSession`]), and the separate streaming parser the switch would have selected is gone.
-pub(crate) fn enabled() -> bool {
-    #[cfg(test)]
-    if let Some(on) = MODEL_ON.with(std::cell::Cell::get) {
-        return on;
-    }
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var_os("SUCCINCTLY_READER_MODEL").map_or(true, |value| value != "0")
-    })
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Test-only: [`enabled`]'s answer on this thread, in place of the environment's.
-    pub(crate) static MODEL_ON: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 impl ReaderState {
