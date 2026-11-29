@@ -256,9 +256,10 @@ fn a_marker_file_yq_refuses_keeps_its_route_8154() -> Result<()> {
     Ok(())
 }
 
-/// Known differences, where this run matched yq before #8154 by chance: another file of the list
-/// prints one line fewer than in yq (a first file's marker under `--unwrapScalar=false`, a later
-/// file of two markers), and the lines once printed around a later marker made up for it.
+/// Known differences, where a run matched yq before #8154 by chance. Here it is now one line
+/// short: another file of the list prints one line fewer than in yq (a first file's marker or a
+/// commented later one under `--unwrapScalar=false`, a later file of two markers), and the lines
+/// once printed around a later marker made up for it.
 #[test]
 fn a_line_another_file_leaves_out_is_not_made_up_8154() -> Result<()> {
     // yq v4.53.3 prints two empty lines.
@@ -275,5 +276,27 @@ fn a_line_another_file_leaves_out_is_not_made_up_8154() -> Result<()> {
     ] {
         check(&["ea", "-N"], "select(di == 0)", &files, "a: 1\n\n")?;
     }
-    Ok(())
+    // yq v4.53.3 prints `- 1`, two empty lines and `# d`.
+    check(
+        &["ea", "-N", "--unwrapScalar=false"],
+        ".",
+        &["- 1\n", "\n---\n\n", "---\n# d\n"],
+        "- 1\n\n# d\n",
+    )
+}
+
+/// Known differences, where a run matched yq before #8154 by chance. Here it is now one line long:
+/// a later file with content under a blank line keeps that line, which yq drops, and nothing is
+/// missing any more to cancel it.
+#[test]
+fn a_line_a_content_file_adds_is_no_longer_cancelled_8154() -> Result<()> {
+    // yq v4.53.3 prints `a: 1`, one empty line and `b: 2`.
+    check(
+        &["ea", "-N"],
+        ".",
+        &[A, "---\n", "\nb: 2\n"],
+        "a: 1\n\n\nb: 2\n",
+    )?;
+    // The extra line is the content file's own, with no marker file in the run: yq prints none.
+    check(&["ea", "-N"], ".", &[A, "\nb: 2\n"], "a: 1\n\nb: 2\n")
 }
