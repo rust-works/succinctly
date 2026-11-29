@@ -150,6 +150,7 @@ static PROBE_SOURCE: std::sync::OnceLock<ProbeSource> = std::sync::OnceLock::new
 
 /// What makes a probe: its sample and its limit, or `None` where the process's memory cannot be
 /// read.
+#[cfg(feature = "std")]
 pub(super) type ProbeSource = fn() -> Option<(fn() -> Option<usize>, usize)>;
 
 /// Install `probe` for every later run of the process (the first one installed stays).
