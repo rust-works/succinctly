@@ -8931,46 +8931,47 @@ fn resolve_pipeline_writes(
     true
 }
 
-/// The metadata writes at the head of `stages`, which see an empty context list (#8164): each
-/// `=` whose right side holds an `error(...)` has that right side evaluated over the empty list
-/// (as the stage after an empty one: `empty | RHS`), and the first `error(...)` it raises is
-/// reported. Only an `error(...)`: a builtin's own refusal there may be one yq does not make. Stops
-/// at the first stage that is not such a write, since a stage over an empty list may build a node
-/// of its own (`select(false) | 1`). `true` when it reported.
+/// The metadata write right after a stage that left the context list empty (#8164), when its right
+/// side is a bare `error(<literal>)` (in parentheses or not): yq evaluates a metadata write's right
+/// side over its whole context list, an empty one included, and that call raises whatever the list
+/// holds, so the error is reported here as yq raises it. Nothing else is evaluated: the stages
+/// before were run by this pass without the document's metadata, its variables or its side
+/// effects, so any other right side could answer differently here than in the real evaluation
+/// (`($x // error("x"))`, `error(.v)`). `true` when it reported.
 fn raise_meta_writes_over_empty_list(stages: &[&Expr], sink: &mut ErrorSink) -> bool {
-    for stage in stages {
-        let Expr::MetaAssign {
-            slot,
-            value,
-            is_update: false,
-            ..
-        } = stage
-        else {
-            return false;
-        };
-        if *slot == MetaSlot::KeyName {
-            return false;
-        }
-        if !jq::walk::any_subexpr(value, &mut |e| matches!(e, Expr::Error(Some(_)))) {
-            continue;
-        }
-        let over_empty = Expr::Pipe(vec![Expr::Builtin(Builtin::Empty), (**value).clone()].into());
-        let Ok(doc) = OwnedValue::Null
-            .reindexed_without_provenance::<jq::JqSemantics>()
-            .map(std::rc::Rc::new)
-        else {
-            return false; // patchcov: coverage tolerate-line reason="unreachable: `null` always reindexes"
-        };
-        if let QueryResult::Error(e) | QueryResult::Partial(_, jq::Control::Error(e)) =
-            jq::eval_reindexed_document::<YqSemantics>(&over_empty, &doc)
-        {
-            if matches!(e.value, jq::EvalErrorPayload::Value(_)) {
-                sink.report(DiagStyle::Yq, &e, &no_location());
-                return true;
-            }
-        }
+    let Some(Expr::MetaAssign {
+        slot,
+        value,
+        is_update: false,
+        ..
+    }) = stages.first()
+    else {
+        return false;
+    };
+    if *slot == MetaSlot::KeyName {
+        return false;
     }
-    false
+    let raise = strip_parens(value);
+    let Expr::Error(Some(message)) = raise else {
+        return false;
+    };
+    if !matches!(strip_parens(message), Expr::Literal(_)) {
+        return false;
+    }
+    let Ok(doc) = OwnedValue::Null
+        .reindexed_without_provenance::<jq::JqSemantics>()
+        .map(std::rc::Rc::new)
+    else {
+        return false; // patchcov: coverage tolerate-line reason="unreachable: `null` always reindexes"
+    };
+    match jq::eval_reindexed_document::<YqSemantics>(raise, &doc) {
+        QueryResult::Error(e) => {
+            sink.report(DiagStyle::Yq, &e, &no_location());
+            true
+        }
+        // patchcov: coverage tolerate-line reason="unreachable: `error(<literal>)` always raises"
+        _ => false,
+    }
 }
 
 /// The text a metadata write takes from its right-hand side, evaluated against `input`: the first
