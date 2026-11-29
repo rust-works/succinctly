@@ -113,8 +113,8 @@ use super::expr::TomlCommentSource;
 use super::expr::YqOutputEncoder;
 use super::expr::{
     ArithOp, ArithSettleMemo, AssignOp, BindOrigin, BoundBody, Builtin, CompareOp, Expr,
-    FormatType, FuncDefData, Literal, NumberKey, ObjectEntry, ObjectKey, Pattern, PipeStages,
-    PureArgRoute, SharedArg, StringPart,
+    FormatType, FuncDefData, Literal, MetaSlot, NumberKey, ObjectEntry, ObjectKey, Pattern,
+    PipeStages, PureArgRoute, SharedArg, StringPart,
 };
 use super::path_mode::Route;
 use super::slice::{
@@ -25645,6 +25645,17 @@ fn yq_list_stage_over(
                     found = Some((i, YqListStage::Assign));
                     break;
                 }
+                // #8148: a key rename's and a metadata write's `=` read their right side over the
+                // list too, and raise its error ([`assign_together`]).
+                Expr::MetaAssign {
+                    target,
+                    value,
+                    is_update: false,
+                    ..
+                } if assign_reads_the_list(target, value) => {
+                    found = Some((i, YqListStage::Assign));
+                    break;
+                }
                 _ => {}
             }
             together = yq_stage_preserves_node(stage);
@@ -26289,31 +26300,80 @@ fn alternative_together<S: EvalSemantics, V: DocumentValue>(
 /// right side ([`yq_together_rhs`]): zero outputs, the collapse to the last one and every error
 /// stay the ordinary assignment's own rules. The nodes come back with the flag and origin they had,
 /// because the operator returns the nodes it was given (`.k = 1 | [.]` is one array).
+///
+/// A key rename's and a metadata write's `=` (#8148) take only the list's error from here: yq
+/// evaluates their right side over the whole list too, but what it writes on an answer is not the
+/// list's last output (a rename evaluates it again for each target, a metadata write takes the first
+/// output), so an answer leaves each document to its own run, as before.
+/// A rename raises the list's error as `=` does, when a document has a target.
+/// A metadata write raises it whatever the targets (`.b line_comment = error("x")` raises over `5`
+/// / `6`): a comment slot after the left side's targets are created, and so after a left side's
+/// own error, and `style`, `anchor`, `alias` and `tag` over the documents as they are, before it.
 fn assign_together<S: EvalSemantics, V: DocumentValue>(
     stage: &Expr,
     context: &[YqContextItem<V>],
     optional: bool,
     cur: &core::cell::Cell<YqContextTag>,
 ) -> Result<Vec<YqContextItem<V>>, Flow> {
-    let (path, value) = match stage {
+    let (path, value, write): (Cow<'_, Expr>, &Expr, ListWrite) = match stage {
         Expr::Assign { path, value } | Expr::CompoundAssign { path, value, .. } => {
-            (&**path, &**value)
+            (Cow::Borrowed(&**path), &**value, ListWrite::Value)
         }
-        // `yq_list_stage` matched exactly these two to pick `at`.
-        // patchcov: coverage tolerate reason="unreachable: yq_list_stage routes only Assign and CompoundAssign here (#7137)"
-        _ => unreachable!("yq_list_stage selects only Assign/CompoundAssign as an assign stage"),
+        Expr::MetaAssign {
+            target,
+            slot: MetaSlot::KeyName,
+            value,
+            ..
+        } => (
+            super::eval::meta_write_value_target(target),
+            &**value,
+            ListWrite::Rename,
+        ),
+        Expr::MetaAssign {
+            target,
+            slot,
+            value,
+            ..
+        } => (
+            super::eval::meta_write_value_target(target),
+            &**value,
+            ListWrite::Meta {
+                creates_first: matches!(
+                    slot,
+                    MetaSlot::LineComment
+                        | MetaSlot::HeadComment
+                        | MetaSlot::FootComment
+                        | MetaSlot::Comments
+                ),
+            },
+        ),
+        // `yq_list_stage` matched exactly these to pick `at`.
+        // patchcov: coverage tolerate reason="unreachable: yq_list_stage routes only Assign, CompoundAssign and MetaAssign here (#7137, #8148)"
+        _ => unreachable!("yq_list_stage selects only assignments as an assign stage"),
         // patchcov: coverage end
     };
+    let path = &*path;
     // The documents as the right side sees them: each with the left side's targets created.
     let creating = Expr::Update {
         path: Box::new(path.clone()),
         filter: Box::new(Expr::Identity),
     };
+    let creates = !matches!(
+        write,
+        ListWrite::Meta {
+            creates_first: false
+        }
+    );
     let mut targets_created: Vec<YqContextItem<V>> = vec_with_capacity(context.len());
     // Which documents' left sides the creation walk took: only those can stand for the list's
     // right side below.
     let mut created: Vec<bool> = vec_with_capacity(context.len());
     for item in context {
+        if !creates {
+            targets_created.push(item.clone());
+            created.push(true);
+            continue;
+        }
         let walked = collect_yq_context::<S, V>(
             core::slice::from_ref(&creating),
             core::slice::from_ref(item),
@@ -26360,6 +26420,35 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
             .map(|mut all| all.pop().into_iter().collect());
         (outputs, list_error)
     };
+    // Without the flag an entry cannot be picked as this stage again.
+    let alone_of = |item: &YqContextItem<V>| {
+        YqContextItem::new(
+            item.node.clone(),
+            YqContextTag {
+                together: false,
+                origin: item.tag.origin,
+            },
+        )
+    };
+    // #8148: only an ordinary assignment applies the list's answer.
+    let outputs = outputs.filter(|_| write == ListWrite::Value);
+    if let ListWrite::Meta { .. } = write {
+        if let Some(list_error) = list_error {
+            // A left side the creation walk could not take raises its own error first.
+            for (item, took) in context.iter().zip(&created) {
+                if !took {
+                    collect_yq_context::<S, V>(
+                        core::slice::from_ref(stage),
+                        core::slice::from_ref(&alone_of(item)),
+                        optional,
+                        cur,
+                    )
+                    .map_err(Flow::Escaped)?;
+                }
+            }
+            return Err(Flow::Escaped(list_error));
+        }
+    }
     // #8116: a right side that raised over the list is installed as that error, so a document
     // whose write reads its right side (one with a target) raises it, and one whose write is a
     // no-op never does (`.r = error("x")` over `5` / `6` is both documents unchanged). yq resolves
@@ -26370,18 +26459,12 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
     let mut list_raises = false;
     let mut written: Vec<YqContextItem<V>> = vec_with_capacity(context.len());
     for (item, took) in context.iter().zip(created) {
-        // Without the flag the entry cannot be picked as this stage again.
-        let alone = YqContextItem::new(
-            item.node.clone(),
-            YqContextTag {
-                together: false,
-                origin: item.tag.origin,
-            },
-        );
+        let alone = alone_of(item);
         let _installed = match (&outputs, &list_error) {
             (Some(outputs), _) => Some(yq_together_rhs::enter(outputs.clone())),
             (None, Some(list_error)) => Some(yq_together_rhs::enter_error(list_error.clone())),
-            (None, None) => None, // patchcov: coverage tolerate-line reason="unreachable from input: it needs the list's right side to answer with an output that cannot be converted, and --eval-all decodes and depth-checks every document before this walk (#8116)"
+            // A key rename or a metadata write whose right side answered over the list (#8148).
+            (None, None) => None,
         };
         let walked = collect_yq_context::<S, V>(
             core::slice::from_ref(stage),
@@ -26440,6 +26523,18 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
         Some(list_error) if list_raises => Err(Flow::Escaped(list_error)),
         _ => Ok(written),
     }
+}
+
+/// Which write [`assign_together`] runs over the list (#8148).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListWrite {
+    /// `=` or a compound assignment: every document with a target writes the list's answer.
+    Value,
+    /// A key rename's `=`: the list's error only, for a document with a target.
+    Rename,
+    /// A metadata write's `=`: the list's error only, for every document; `creates_first` is
+    /// whether yq creates the left side's targets before it evaluates the right side.
+    Meta { creates_first: bool },
 }
 
 /// Whether `path`, an assignment's left side, names at least one path in `item` (#8116): yq runs
