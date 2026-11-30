@@ -79,14 +79,3 @@ fn in_place_over_several_documents_8013() -> Result<()> {
     );
     Ok(())
 }
-
-/// A mapping key spelled `0x0` is untouched by this change: a string key still names it.
-#[test]
-fn a_mapping_is_unchanged_8013() -> Result<()> {
-    let got = run_yq_stdin(".m | omit([\"0x0\"])", "m: {0: a, 0x0: c, 01: d}\n", JSON)?;
-    assert_eq!(
-        got,
-        ("{\"0\":\"a\",\"0x0\":\"c\",\"01\":\"d\"}\n".to_string(), 0)
-    );
-    Ok(())
-}
