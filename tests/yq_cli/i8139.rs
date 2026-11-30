@@ -233,3 +233,21 @@ fn test_writes_yq_does_not_carry_to_the_anchor_change_nothing_8139() -> Result<(
         (".s += [] | .s[1:][0].a = 5", D7, &[], D7),
     ])
 }
+
+/// A slice whose target is not a sequence (a mapping, a scalar, a missing member), or whose path
+/// reaches it through a field of a scalar, writes nothing through the slice, as in yq, in a
+/// document with an alias.
+#[test]
+fn test_slice_of_a_non_sequence_writes_nothing_through_it_8139() -> Result<()> {
+    const COV: &str = "x: &x {a: 1}\ns: [*x]\np: {a: 1}\nstr: hello\n";
+    check(&[
+        (".p[0:1][0].a = 5", COV, &[], COV),
+        (".str[0:1][0].a = 5", COV, &[], COV),
+        (".p.a[0:1][0].b = 5", COV, &[], COV),
+        // yq creates the missing member as `null`.
+        (".zz[0:1][0].a = 5", COV, &[], &format!("{COV}zz: null\n")),
+        // A field step over a scalar before the slice.
+        (".p.a.q[0:1][0].b = 5", COV, &[], COV),
+        (".str.q[0:1][0].b = 5", COV, &[], COV),
+    ])
+}
