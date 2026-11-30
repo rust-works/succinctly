@@ -9154,10 +9154,13 @@ fn resolve_pipeline_writes(
                 value,
                 is_update,
             } => {
-                // #8141: a `|=` carries a text to the next target where the targets are the
-                // document's own nodes, not copies of an aliased or merged one.
-                let update = is_update.then_some(!shares_nodes);
-                if !resolve_one_meta_assign(target, *slot, value, update, &current, sink, out) {
+                // #8141: whether the targets are the document's own nodes, not copies of an
+                // aliased or merged one.
+                let form = MetaWriteForm {
+                    update: *is_update,
+                    own_nodes: !shares_nodes,
+                };
+                if !resolve_one_meta_assign(target, *slot, value, form, &current, sink, out) {
                     return false;
                 }
             }
@@ -9429,6 +9432,16 @@ fn union_branches(expr: &Expr) -> Vec<&Expr> {
     }
 }
 
+/// How a metadata write is spelled, and what its document holds (#8141).
+#[derive(Clone, Copy)]
+struct MetaWriteForm {
+    /// `|=` rather than `=`.
+    update: bool,
+    /// The document holds no alias or merge key, so the value this pass evaluates over holds its
+    /// nodes as they are.
+    own_nodes: bool,
+}
+
 /// Resolve one `Expr::MetaAssign` stage against `current`, the document it
 /// runs on, pushing one [`ResolvedMetaWrite`] per candidate onto `out`.
 /// Returns `false` (after reporting via `sink`) only on a genuine
@@ -9438,14 +9451,12 @@ fn resolve_one_meta_assign(
     target: &Expr,
     slot: MetaSlot,
     value: &Expr,
-    // `None` for `=`; for `|=`, whether a target may carry the text the target before it set
-    // (#8141).
-    update: Option<bool>,
+    form: MetaWriteForm,
     current: &OwnedValue,
     sink: &mut ErrorSink,
     out: &mut Vec<ResolvedMetaWrite>,
 ) -> bool {
-    let is_update = update.is_some();
+    let is_update = form.update;
     let Some(slot) = WritableSlot::of(slot) else {
         return true;
     };
@@ -9545,6 +9556,24 @@ fn resolve_one_meta_assign(
     // `unknown style 5`, `.a style = true` => `unknown style true`, `.a
     // style = {}` => `unknown style {}` -- always coerced, then checked) -- see
     // `meta_rhs_text` for the right-hand sides that produce no text.
+    // #8141: a value target of a slot that takes any text it took once (not a head, foot or
+    // `comments` write, whose placement may refuse one, nor a key's line comment), in a document
+    // whose nodes this value holds as they are (no alias or merge key, whose alias node yq reads
+    // a `tag` of `""` from).
+    let plain_value_slot = form.own_nodes
+        && !key_target
+        && !with_keys
+        && matches!(
+            slot,
+            WritableSlot::LineComment
+                | WritableSlot::Style
+                | WritableSlot::Tag
+                | WritableSlot::Anchor
+                | WritableSlot::Alias
+        );
+    // There `tag` reads an integer of the value as `!!int`, as yq does; elsewhere as before, where
+    // the text it gives could not be placed as yq places it.
+    let _int_tag = plain_value_slot.then(jq::computed_int_tag::enter);
     let reports_before = sink.report_count();
     let mut texts = Vec::with_capacity(paths.len());
     if is_update {
@@ -9556,23 +9585,10 @@ fn resolve_one_meta_assign(
         // #8141: a target the right side gives no node at all keeps yq's text as the target
         // before it set it, `""` before the first, in every slot: `.[] line_comment |= select(.
         // == 5)` over `a: 1` / `b: 5` / `c: 1` writes no comment on `a` and `# 5` on `b` and `c`.
-        // Only where that text is placed as any other: value targets, named in yq's order, of a
-        // document whose nodes this value holds as they are (no alias or merge key), a
-        // slot whose write takes any text it took once (not a head, foot or `comments` write,
-        // whose placement may refuse one), and a right side that reads the target's value alone
+        // Only where that text is placed as any other (`plain_value_slot`, whose targets are
+        // named in yq's order), and for a right side that reads the target's value alone
         // ([`meta_rhs_reads_the_value_only`]), whose text before it is yq's.
-        let carries = update == Some(true)
-            && !key_target
-            && !with_keys
-            && matches!(
-                slot,
-                WritableSlot::LineComment
-                    | WritableSlot::Style
-                    | WritableSlot::Tag
-                    | WritableSlot::Anchor
-                    | WritableSlot::Alias
-            )
-            && meta_rhs_reads_the_value_only(value);
+        let carries = plain_value_slot && meta_rhs_reads_the_value_only(value);
         let mut last = String::new();
         for (path, on_key) in paths {
             // A key node's own value is its text (`|=` binds `.` to it).

@@ -2,6 +2,8 @@
 //! - `tag` of an integer read `!!float` there (the value is reindexed with each integer spelled as
 //!   the bridge's computed-integer token), so `.[] line_comment |= (select(tag == "!!int") |
 //!   error(.))` raised `aborted` where yq raises `1`, and `.[] tag |= tag` wrote `!!float 1`.
+//!   It reads `!!int` now for a value target of `line_comment`, `style`, `tag`, `anchor` or
+//!   `alias` in a document without an alias or a merge key, and as before elsewhere.
 //! - An `=` whose target names no node (`.r.x` over `r: 5`, `.zz[]`, `select(false)`) evaluated
 //!   nothing, where yq evaluates the right side once and raises its error, or `unknown style`;
 //!   only a right side that reads no input and has no effect is evaluated so.
@@ -253,20 +255,71 @@ fn an_update_that_carries_no_text_is_left_8141() -> Result<()> {
     )
 }
 
-/// Behaviour change against main: where the integer's `tag` now gives a head or foot text that this
-/// pass cannot place yet (#2796), it is refused as any such text is, where main wrote nothing,
-/// having read `!!float`; yq writes `# 1` and `# 5` below the entries.
+/// Left as they were: `tag` reads an integer as `!!float` as before where the text it gives could
+/// not be placed as yq places it: a head, foot or `comments` write (#2796), and a document with an
+/// alias, where yq reads the alias node's `tag` as `""`. yq writes the comments in each of these.
 #[test]
-fn a_foot_text_from_an_integer_tag_is_refused_where_it_cannot_be_placed_8141() -> Result<()> {
-    let (stdout, stderr, code) = run_yq_stdin_with_stderr(
-        ".[] foot_comment |= (select(tag == \"!!int\") | .)",
-        "# h\na: 1 # old\n# f\nb: 5\n",
-        &[],
-    )?;
-    assert_eq!((stdout.as_str(), code), ("", 1));
-    assert!(
-        stderr.contains("is not yet supported here: the next entry already has head or foot"),
-        "{stderr}"
-    );
+fn an_integer_tag_is_read_as_before_where_its_text_cannot_be_placed_8141() -> Result<()> {
+    let commented = "# h\na: 1 # old\n# f\nb: 5\n";
+    let aliased = "a: &p 1\nb: 5\nc: *p\n";
+    for (filter, input, expected) in [
+        (
+            ".[] foot_comment |= (select(tag == \"!!int\") | .)",
+            commented,
+            commented,
+        ),
+        (
+            ".. foot_comment |= select(tag == \"!!int\")",
+            commented,
+            commented,
+        ),
+        (
+            ".. head_comment |= select(tag == \"!!int\")",
+            commented,
+            "a: 1 # old\n# f\nb: 5\n",
+        ),
+        (
+            ".a[] foot_comment |= select(tag == \"!!int\")",
+            "a: [1, 5, 1]\n",
+            "a: [1, 5, 1]\n",
+        ),
+        (
+            "(.b, .a) head_comment |= select(tag == \"!!int\")",
+            "a: x\nb: 2\n",
+            "a: x\nb: 2\n",
+        ),
+        (
+            ".. line_comment |= (select(. == 5) | tag)",
+            aliased,
+            "a: &p 1\nb: 5 # !!float\nc: *p\n",
+        ),
+    ] {
+        assert_prints(filter, input, expected)?;
+    }
+    for (filter, text, kept) in [
+        (
+            "(.a, .b) comments |= (select(tag == \"!!int\") | .)",
+            "a: 1\nb: 5\n---\na: 7\n",
+            "a: 1\nb: 5\n---\na: 7\nb: null\n",
+        ),
+        (
+            "(.a, .b, .c) line_comment |= select(tag == \"!!int\")",
+            aliased,
+            aliased,
+        ),
+    ] {
+        let target = file(text)?;
+        let (stdout, stderr, code) = run_yq_files(filter, &[target.path()], &["-i"])?;
+        assert_eq!(
+            (
+                stdout.as_str(),
+                stderr.as_str(),
+                code,
+                std::fs::read_to_string(target.path())?.as_str()
+            ),
+            ("", "", 0, kept),
+            "{filter}"
+        );
+    }
     Ok(())
 }
