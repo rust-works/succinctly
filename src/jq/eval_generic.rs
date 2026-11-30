@@ -25845,10 +25845,10 @@ enum YqListStage<'a> {
     /// error("x")'` raises `x`). The walk owns it only to see that list: over one with nodes the
     /// stage runs per node as before.
     MetaEmpty,
-    /// An update `L |= R` over a list of several entries that all carry `EvaluateTogether`
-    /// ([`update_together`], #8136): real yq's `assignUpdateOperator` resolves `L` over the whole
-    /// list, then runs `R` at each target from the last to the first and raises the first error it
-    /// meets, the last target's.
+    /// An update `L |= R` over a list of several entries that all carry `EvaluateTogether`, where
+    /// `L` has at most one target per entry ([`update_together`], #8136): real yq's
+    /// `assignUpdateOperator` resolves `L` over the whole list, then runs `R` at each target from
+    /// the last to the first and raises the first error it meets, the last target's.
     Update,
 }
 
@@ -26047,10 +26047,16 @@ fn yq_list_stage_over(
                     found = Some((i, YqListStage::Assign));
                     break;
                 }
-                // #8136: an update with no effect in it, whose targets are run in yq's order only
-                // to pick the error it raises; one entry has no other order.
+                // #8136: an update with at most one target per entry and no effect in it, whose
+                // entries are run in yq's order only to pick the error it raises; one entry has no
+                // other order. A left side with several targets in an entry keeps the per-document
+                // route: within an entry the targets still run first to last, so the last entry's
+                // first target would raise where yq raises its last one.
                 Expr::Update { path, filter }
-                    if several && !has_an_effect(path) && !has_an_effect(filter) =>
+                    if several
+                        && super::eval::yields_at_most_one_value(path)
+                        && !has_an_effect(path)
+                        && !has_an_effect(filter) =>
                 {
                     found = Some((i, YqListStage::Update));
                     break;
@@ -27057,7 +27063,7 @@ fn has_an_effect(path: &Expr) -> bool {
 ///
 /// Each entry still runs the update on its own, once, as the per-document pipe ran it, but from the
 /// last entry to the first, stopping at the first that raises; the outputs keep the entries' order.
-/// Within one entry the targets keep their own order (`.[] |= error(.)` raises the entry's first).
+/// `L` has at most one target in an entry ([`yq_list_stage`]), so that order is yq's.
 /// Since yq resolves every left side before it runs a right side, an error of `L` in an entry
 /// before the one that raised wins: on that path alone each earlier entry runs `L |= .`, whose
 /// right side cannot raise (`.r.x |= error("rhs")` over `r: {x: 1}` / `r: [1]` / `r: {x: 2}`
