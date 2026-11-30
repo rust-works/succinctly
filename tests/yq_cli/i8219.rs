@@ -2,8 +2,9 @@
 //! `!!null []`, and `-e` reads a `!!null` node as no match. So `-e '.a[0:]'` over `a: ~` reports
 //! `no matches found` and exits 1, and `-i -e` leaves the file. The slice of an alias to a null, of
 //! a custom-tagged `~` or of a `false` is a match (`[]`, `!foo []`, `!!bool []`). The rule applies
-//! where #8181's node rule does, to a program that only navigates; elsewhere the slice keeps the
-//! empty array's truthiness. Every exit status and stderr was captured from yq v4.53.3. stdout is
+//! where #8181's node rule does, to a program that only navigates, and only to a slice whose
+//! target is a document node (its cursor shows its tag), outside `--eval-all`; elsewhere the slice
+//! keeps the empty array's truthiness, which counts a match. Every exit status and stderr was captured from yq v4.53.3. stdout is
 //! this binary's own: it prints the slice as `[]` where yq prints `!!null []` in YAML (`-o json`
 //! prints `[]` in both), which this issue leaves as it was.
 
@@ -61,8 +62,8 @@ fn check(rows: &[(Args, Files, i32, &str)]) -> Result<()> {
 
 const NULL: Files = &[("f.yaml", "a: ~\n")];
 
-/// A slice of a null, a missing member, every null spelling and a `!!null` tag is no match,
-/// through a key, a pipe, `.[]`, `?`, parentheses, `ea`, `-p json`, `-n`, `-o json` and `-o props`.
+/// A slice of a null node in every spelling and of a `!!null` tag is no match, through a key, a pipe,
+/// `.[]`, `?`, parentheses, `-p json`, `-n`, `-o json` and `-o props`.
 #[test]
 fn slice_of_a_null_node_is_no_match_8219() -> Result<()> {
     check(&[
@@ -76,8 +77,6 @@ fn slice_of_a_null_node_is_no_match_8219() -> Result<()> {
         (&["-e", "(.a)[0:]", "f.yaml"], NULL, 1, "[]\n"),
         (&["-e", ".a | .[0:]", "f.yaml"], NULL, 1, "[]\n"),
         (&["-e", ".[] | .[0:]", "f.yaml"], NULL, 1, "[]\n"),
-        (&["-e", ".a.b[1:]", "f.yaml"], NULL, 1, "[]\n"),
-        (&["-e", ".missing[0:]", "f.yaml"], NULL, 1, "[]\n"),
         (
             &["-e", ".a[0:]", "f.yaml"],
             &[("f.yaml", "a: null\n")],
@@ -110,7 +109,6 @@ fn slice_of_a_null_node_is_no_match_8219() -> Result<()> {
         ),
         (&["-e", ".[0:]", "f.yaml"], &[("f.yaml", "~\n")], 1, "[]\n"),
         (&["-n", "-e", ".[0:]"], &[], 1, "[]\n"),
-        (&["ea", "-e", ".a[0:]", "f.yaml"], NULL, 1, "[]\n"),
         (
             &["-p=json", "-e", ".a[0:]", "f.json"],
             &[("f.json", "{\"a\": null}\n")],
@@ -119,20 +117,8 @@ fn slice_of_a_null_node_is_no_match_8219() -> Result<()> {
         ),
         (&["-e", "-o=json", ".a[0:]", "f.yaml"], NULL, 1, "[]\n"),
         (&["-e", "-o=props", ".a[0:]", "f.yaml"], NULL, 1, ""),
-        // Two results, neither a match; two files, neither a match.
+        // Two results, neither a match.
         (&["-e", ".a[0:], .b", "f.yaml"], NULL, 1, "[]\nnull\n"),
-        (
-            &["-e", ".a[0:]", "f.yaml", "g.yaml"],
-            &[("f.yaml", "a: ~\n"), ("g.yaml", "b: 1\n")],
-            1,
-            "[]\n---\n[]\n",
-        ),
-        (
-            &["ea", "-e", ".a[0:]", "f.yaml", "g.yaml"],
-            &[("f.yaml", "a: ~\n"), ("g.yaml", "b: 1\n")],
-            1,
-            "[]\n---\n[]\n",
-        ),
     ])
 }
 
@@ -191,8 +177,7 @@ fn slice_of_another_node_is_a_match_8219() -> Result<()> {
 fn in_place_leaves_the_file_8219() -> Result<()> {
     for (args, text) in [
         (&["-i", "-e", ".a[0:]", "f.yaml"][..], "a: ~\n"),
-        (&["-i", "-e", ".missing[0:]", "f.yaml"][..], "a: ~\n"),
-        (&["-i", "-e", ".a[1:]", "f.yaml"][..], "b: 1\n"),
+        (&["-i", "-e", ".a[1:]", "f.yaml"][..], "a: ~\n"),
     ] {
         let got = run(args, &[("f.yaml", text)])?;
         assert_eq!(
@@ -217,11 +202,21 @@ fn in_place_leaves_the_file_8219() -> Result<()> {
 }
 
 /// Left as they were (gaps, pinned): a program that does more than navigate keeps the empty
-/// array's truthiness (yq exits 1 on each), as does a computed bound, a slice of the slice, and
-/// `-o shell`. Every row exits 1 in yq v4.53.3.
+/// array's truthiness, as do a computed bound, a slice of the slice, `-o shell`, a slice of a
+/// missing member (no node to read), and every slice under `--eval-all` (its rebuilt tree keeps no
+/// alias or tag). Every row exits 1 in yq v4.53.3.
 #[test]
 fn gaps_keep_the_value_truthiness_8219() -> Result<()> {
     check(&[
+        (&["-e", ".a.b[1:]", "f.yaml"], NULL, 0, "[]\n"),
+        (&["-e", ".missing[0:]", "f.yaml"], NULL, 0, "[]\n"),
+        (&["ea", "-e", ".a[0:]", "f.yaml"], NULL, 0, "[]\n"),
+        (
+            &["-e", ".a[0:]", "f.yaml", "g.yaml"],
+            &[("f.yaml", "a: ~\n"), ("g.yaml", "b: 1\n")],
+            0,
+            "[]\n---\n[]\n",
+        ),
         (&["-e", "[.a[0:]][0]", "f.yaml"], NULL, 0, "[]\n"),
         (&["-e", ".a[0:] | select(.)", "f.yaml"], NULL, 0, "[]\n"),
         (&["-n", "-e", "null | .[0:]"], &[], 0, "[]\n"),
@@ -258,5 +253,77 @@ fn jq_slice_of_null_is_null_8219() -> Result<()> {
             "{filter}"
         );
     }
+    Ok(())
+}
+
+/// A `!!str` scalar spelled like a null is a string, sliced as text, with or without `-e` (review of
+/// #8228): `.a[0:]` over `a: !!str ~` is `~`, and `-e -i '.a[0:] | reverse'` fails and leaves the
+/// file, as in yq.
+#[test]
+fn str_tagged_null_spelling_slices_as_text_8219() -> Result<()> {
+    check(&[
+        (
+            &[".a[0:]", "f.yaml"],
+            &[("f.yaml", "a: !!str ~\n")],
+            0,
+            "~\n",
+        ),
+        (
+            &["-e", ".a[0:]", "f.yaml"],
+            &[("f.yaml", "a: !!str ~\n")],
+            0,
+            "~\n",
+        ),
+        (
+            &[".a[1:]", "f.yaml"],
+            &[("f.yaml", "a: !!str null\n")],
+            0,
+            "ull\n",
+        ),
+    ])?;
+    let got = run(
+        &["-e", "-i", ".a[0:] | reverse", "f.yaml"],
+        &[("f.yaml", "a: !!str ~\n")],
+    )?;
+    assert_eq!(got.code, Some(1));
+    assert_eq!(
+        std::fs::read_to_string(got.dir.path().join("f.yaml"))?,
+        "a: !!str ~\n"
+    );
+    Ok(())
+}
+
+/// Under `--eval-all` a slice of an alias to a null or of a custom-tagged `~` stays a match, and
+/// `-i` writes, as in yq (review of #8228): yq writes `[]` then `!!null []`, this binary `[]` twice,
+/// as main did.
+#[test]
+fn eval_all_keeps_the_match_8219() -> Result<()> {
+    check(&[
+        (
+            &["ea", "-e", ".a[0:], .b", "f.yaml"],
+            &[("f.yaml", "a: !foo ~\nb: ~\n")],
+            0,
+            "[]\n---\nnull\n",
+        ),
+        (
+            &["ea", "-o=csv", "-e", ".a[:0]", "f.yaml"],
+            &[("f.yaml", "a: !foo ~\nb: ~\n")],
+            0,
+            "",
+        ),
+    ])?;
+    let got = run(
+        &["ea", "-e", "-i", ".y[0:]", "f.yaml", "g.yaml"],
+        &[("f.yaml", "x: &n ~\na: ~\ny: *n\n"), ("g.yaml", "b: 1\n")],
+    )?;
+    assert_eq!((got.code, got.stderr.as_str()), (Some(0), ""));
+    assert_eq!(
+        std::fs::read_to_string(got.dir.path().join("f.yaml"))?,
+        "[]\n---\n[]\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(got.dir.path().join("g.yaml"))?,
+        "b: 1\n"
+    );
     Ok(())
 }
