@@ -193,3 +193,65 @@ fn test_mixed_comma_in_place_8140() -> Result<()> {
     }
     Ok(())
 }
+
+/// A split comma target inside a larger filter keeps the earlier answer: the presentation replay
+/// may not follow the filter there, and the renamed key would lose a comment yq keeps. A file
+/// rewritten in place gets the earlier bytes.
+#[test]
+fn test_mixed_comma_inside_a_larger_filter_keeps_the_earlier_bytes_8140() -> Result<()> {
+    for (filter, input, want) in [
+        (
+            ".m | (.s[0].a | key, .str | key) = \"q\" | .",
+            "a: \"x\"\nt: |\n  block\nm: {x: 'y'}\n",
+            "x: y\n",
+        ),
+        (
+            "[(.x.a, .m | key) = true]",
+            "a: \"x\"\nt: |\n  block\nm: {x: 'y'}\n",
+            "- a: x\n  t: |\n    block\n  m:\n    x: y\n  x:\n    a: true\n",
+        ),
+        (
+            ".m | (.x.a, .str | key) |= \"q z\"",
+            "a: \"x\"\nt: |\n  block\nm: {x: 'y'}\n",
+            "x: y\n",
+        ),
+        (
+            ".m | (.m.c, .t | key, (.t | key)) = \"q z\"",
+            "a: \"x\"\nt: |\n  block\nm: {x: 'y'}\n",
+            "x: y\nm:\n  c: q z\n",
+        ),
+        (
+            ".m | (.base.a | key, .zz) |= \"q z\"",
+            "a: \"x\"\nt: |\n  block\nm: {x: 'y'}\n",
+            "x: y\nzz: q z\n",
+        ),
+        (
+            "(.a, .t | key) = \"q\" , .",
+            "# head\na: 1 # ca\n# above t\nt: 2 # ct\n# above u\nu: 3\n# foot\n",
+            "a: q\nt: 2\nu: 3\n# head\na: 1 # ca\n# above t\nt: 2 # ct\n# above u\nu: 3\n# foot\n",
+        ),
+        (
+            "(.a, .t | key) = \"q\" , .",
+            "x: &x {a: 1}\nr: *x\nt: 2\na: 0\n",
+            "x:\n  a: 1\nr:\n  a: 1\nt: 2\na: q\nx: &x {a: 1}\nr: *x\nt: 2\na: 0\n",
+        ),
+        (
+            "(.a, .t | key) = \"q\" , .",
+            "a: \"x\"\nt: |\n  block\nm: {x: 'y'}\n",
+            "a: q\nt: |\n  block\nm:\n  x: y\na: \"x\"\nt: |\n  block\nm: {x: 'y'}\n",
+        ),
+        (
+            ".m | (.key | key, .zz) = \"t\"",
+            "a: \"x\"\nt: |\n  block\nm: {x: 'y'}\n",
+            "x: y\nzz: t\n",
+        ),
+    ] {
+        let mut file = NamedTempFile::new()?;
+        file.write_all(input.as_bytes())?;
+        let path = file.path().to_str().expect("utf-8 temp path");
+        let (_, code) = run_yq_file(filter, path, &["-i"])?;
+        assert_eq!(code, 0, "{filter}");
+        assert_eq!(std::fs::read_to_string(path)?, want, "{filter}");
+    }
+    Ok(())
+}
