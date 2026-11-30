@@ -1800,6 +1800,8 @@ pub mod alias_identity {
 
     thread_local! {
         static TABLE: RefCell<Option<Rc<AliasTable>>> = const { RefCell::new(None) };
+        /// Set while [`without_slice_collapse`] runs.
+        static NO_SLICE_COLLAPSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// How many update bodies are running with a path of their own (see [`enter_update_body`]).
         static BODY_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
@@ -1855,6 +1857,22 @@ pub mod alias_identity {
             let previous = self.0.take();
             TABLE.with(|t| *t.borrow_mut() = previous);
         }
+    }
+
+    /// Runs `f` with [`collapse_slice_member`] off, so a path through a slice is redirected as it
+    /// was before #8139. A key rename resolves its target through the assignment machinery, which
+    /// would otherwise create a missing member through an alias of a slice
+    /// (`(.s[0:1][0].z | key) = "q"` adding `z: null` to the anchor) that the rename itself then
+    /// leaves unrenamed, since it still renames nothing through a slice (#8106).
+    pub(crate) fn without_slice_collapse<R>(f: impl FnOnce() -> R) -> R {
+        struct Reset(bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                NO_SLICE_COLLAPSE.with(|flag| flag.set(self.0));
+            }
+        }
+        let _reset = Reset(NO_SLICE_COLLAPSE.with(|flag| flag.replace(true)));
+        f()
     }
 
     /// Installs `table` for the caller's scope.
@@ -2201,6 +2219,9 @@ pub mod alias_identity {
         table: &AliasTable,
         opts: Redirect,
     ) -> Option<Vec<Vec<Expr>>> {
+        if NO_SLICE_COLLAPSE.with(std::cell::Cell::get) {
+            return None;
+        }
         let mut node = Some(doc);
         for step in prefix {
             node = child(node, step);
@@ -2673,6 +2694,11 @@ pub mod alias_identity {
     }
 
     pub(crate) fn mirror_after_write(_pre: &OwnedValue, _post: &mut OwnedValue) {}
+
+    /// Nothing to collapse without a table.
+    pub(crate) fn without_slice_collapse<R>(f: impl FnOnce() -> R) -> R {
+        f()
+    }
 
     /// Nothing to gate without a table.
     pub(crate) struct BodyGuard;
@@ -45727,13 +45753,12 @@ fn eval_key_rename<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         ));
         // patchcov: coverage end
     };
-    let yq_targets = match yq_resolve_assign_targets::<W, S>(
-        &prefix,
-        value_expr,
-        &input,
-        optional,
-        ScalarNoop::On,
-    ) {
+    // A rename still renames nothing through a slice (#8106), so its target is not created
+    // through one either (#8139).
+    let resolved = alias_identity::without_slice_collapse(|| {
+        yq_resolve_assign_targets::<W, S>(&prefix, value_expr, &input, optional, ScalarNoop::On)
+    });
+    let yq_targets = match resolved {
         Ok(Some(targets)) => targets,
         Ok(None) => return QueryResult::Error(EvalError::new("(PATH | key) is a yq write")), // patchcov: coverage tolerate-line reason="unreachable: the parser builds a KeyName write in yq mode only (#6089)"
         Err(early_return) => return early_return,
