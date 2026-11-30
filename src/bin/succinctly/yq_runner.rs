@@ -9428,6 +9428,8 @@ fn raise_meta_writes_over_empty_list(
     sink: &mut ErrorSink,
 ) -> bool {
     let mut found = None;
+    // Whether a stage between the empty one and the write was passed over.
+    let mut passed_over = false;
     for stage in stages {
         let stage = strip_parens(stage);
         if let Expr::MetaAssign {
@@ -9449,12 +9451,13 @@ fn raise_meta_writes_over_empty_list(
         if !faithful || !jq::yq_keeps_empty_list(stage) {
             return false;
         }
+        passed_over = true;
     }
     let Some((raise, message)) = found else {
         return false;
     };
     let aborts;
-    let raise = if is_literal_message(message) {
+    let raise = if !passed_over && is_literal_message(message) {
         // #8164: raised whatever the list holds, right after the empty stage only.
         raise
     } else if faithful && is_constant_message(message) {

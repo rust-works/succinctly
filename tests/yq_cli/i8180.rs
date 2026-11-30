@@ -134,6 +134,13 @@ const STILL_ANSWERS: &[(&str, &str, &[&str], &str)] = &[
     ),
     // yq raises `2`: a quotient renders as `2.0` here, so it is not raised by the write pass.
     ("select(.z) | .b line_comment = error(4 / 2)", TWO, &[], ""),
+    // yq raises `-0`: behind a stage passed over, a literal is raised only if it renders as yq's.
+    (
+        "select(.z) | .b = 1 | .d line_comment = error(-0)",
+        TWO,
+        &[],
+        "",
+    ),
     // yq raises `x` here and in the rows below.
     (
         "select(.z) | (.b | key) = error(\"r\") | .c line_comment = error(\"x\")",
