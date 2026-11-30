@@ -102,11 +102,14 @@ fn a_tree_recursion_through_a_regex_builtin_answers_at_depth_16_7977() -> Result
             "{program}"
         );
         assert_eq!(decisions, "taken\n", "{program}");
+        // Which definition the shipped floor names depends on where the native stack runs out,
+        // which differs by platform (CI's x86_64 runner named `t/1` where the Mac names none), so
+        // any of the three refusals passes; `off_err` is the one captured on macOS arm64.
         let (out, err, code, _) = run(&program, true, dir.path())?;
-        assert_eq!(
-            (out.as_str(), err.as_str(), code),
-            ("", off_err, 5),
-            "off: {program}"
+        assert_eq!((out.as_str(), code), ("", 5), "off: {program}");
+        assert!(
+            [T, K, ANY].contains(&err.as_str()),
+            "off: {program}: expected a refusal like {off_err:?}, got {err:?}"
         );
     }
     Ok(())
