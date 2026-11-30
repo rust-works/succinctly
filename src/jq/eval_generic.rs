@@ -26490,7 +26490,7 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                 let first = next == at;
                 // A write with no `error` in its right side (or a `|=`, or a rename) writes
                 // nothing over the empty list and raises nothing here.
-                if !(first && together_write) && !yq_meta_write_may_raise(stage) {
+                if !(yq_meta_write_may_raise(stage) || (first && together_write)) {
                     next += 1;
                     continue;
                 }
