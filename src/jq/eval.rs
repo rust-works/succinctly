@@ -30258,7 +30258,9 @@ pub(crate) fn yq_cursor_no_match<C: DocumentCursor>(
     match YQ_NODE_MATCH_RULE.load(core::sync::atomic::Ordering::Relaxed) {
         YQ_NODE_RULE_UNUSED | YQ_NODE_RULE_OFF => falsy,
         YQ_NODE_RULE_IN_PLACE if aliases_kept && cursor.is_alias() => falsy,
-        _ => cursor.is_yq_no_match(aliases_kept),
+        // Every node yq reads as no match (`!!null`, a `!!bool` spelled `false`, an alias to one
+        // of them) is falsy too, so a truthy value needs no second look at its node.
+        _ => falsy && cursor.is_yq_no_match(aliases_kept),
     }
 }
 
