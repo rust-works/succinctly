@@ -2,7 +2,8 @@
 //! side names a target, so a right side that raises is not raised when no document has one. An
 //! assignment whose left side selects nothing used to raise that error here (`select(.b == 9).r =
 //! error("x")` over `b: 2` / `---` / `b: 3`), as did one whose right side reads path context
-//! (`.zz[] = (.b | key | error(.))`). Every row is captured from yq v4.53.3.
+//! (`.zz[] = (.b | key | error(.))`). Every row is captured from yq v4.53.3. The inputs carry no
+//! comment or flow style, which `--eval-all` drops here (#4380).
 
 use anyhow::Result;
 use std::io::Write;
@@ -21,9 +22,9 @@ const WRITES: &[(&str, &str, &str)] = &[
     (TWO_BS, "select(.b == 9).r += error(\"x\")", TWO_BS),
     (TWO_BS, "(.. | select(. == 9)) = error(\"x\")", TWO_BS),
     (
-        "[1, 2]\n---\n{}\n",
+        "- 1\n- 2\n---\n{}\n",
         "(.[] | select(. == 9)) = error(\"x\")",
-        "[1, 2]\n---\n{}\n",
+        "- 1\n- 2\n---\n{}\n",
     ),
     (
         "a: []\n---\na: {}\n",
@@ -49,6 +50,17 @@ const WRITES: &[(&str, &str, &str)] = &[
         "b: 2\nzz: []\n---\nb: 3\nzz: []\n",
     ),
     ("5\n---\n6\n", ".r = ([.] | error(.[-1]) | key)", "5\n---\n6\n"),
+    // A left side that creates a key and then selects nothing still creates it.
+    (
+        TWO_BS,
+        "(.c | select(.)) = (.b | key | error(.))",
+        "b: 2\nc: null\n---\nb: 3\nc: null\n",
+    ),
+    (
+        TWO_BS,
+        "(.c | select(.)) += ([.] | error(.[-1]) | key)",
+        "b: 2\nc: null\n---\nb: 3\nc: null\n",
+    ),
     // A key rename without a target.
     (TWO_BS, "(select(.b == 9).r | key) = error(\"x\")", TWO_BS),
     (
@@ -99,9 +111,9 @@ fn an_eval_all_assignment_with_a_target_still_raises_8149() -> Result<()> {
 const IN_PLACE: &[(&str, &str, &str, &str, i32)] = &[
     (
         "select(.b == 9).r = error(\"x\")",
-        "b: 2 # c\n",
+        "b: 2\n",
         "b: 3\n",
-        "b: 2 # c\n---\nb: 3\n",
+        "b: 2\n---\nb: 3\n",
         0,
     ),
     (

@@ -26740,12 +26740,25 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
     // has been tried: no document is written when it is.
     let mut list_raises = false;
     let mut written: Vec<YqContextItem<V>> = vec_with_capacity(context.len());
-    for ((item, took), target) in context.iter().zip(created).zip(&targets_created) {
+    // #8149: the assignment with `.` for its right side, for a document whose left side names no
+    // path (and did not raise doing so). yq evaluates no right side for it, so the list's error is
+    // not this document's to raise; it is the document as its left side leaves it (`.zz[]`
+    // creates `zz: []`, `(.c | select(.))` creates `c: null`), which this run answers.
+    let untargeted = list_error.as_ref().map(|_| assignment_of_identity(stage));
+    for (item, took) in context.iter().zip(created) {
         let alone = alone_of(item);
-        // #8149: a document whose left side names no path, and did not raise doing so, is the
-        // document with the left side's targets created (`.zz[]` creates `zz: []`): yq evaluates
-        // no right side for it, so the list's error is not this document's to raise.
-        let no_target = || took && left_side_paths::<S, V>(path, &alone, cur) == Some(false);
+        let without_target = |paths: Option<bool>| {
+            let untargeted = untargeted
+                .as_ref()
+                .filter(|_| took && paths == Some(false))?;
+            collect_yq_context::<S, V>(
+                core::slice::from_ref(untargeted),
+                core::slice::from_ref(&alone),
+                optional,
+                cur,
+            )
+            .ok()
+        };
         let _installed = match (&outputs, &list_error) {
             (Some(outputs), _) => Some(yq_together_rhs::enter(outputs.clone())),
             (None, Some(list_error)) => Some(yq_together_rhs::enter_error(list_error.clone())),
@@ -26770,12 +26783,13 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
                         // Raised from where succinctly evaluates the right side itself, which
                         // raises the list's error, as before #8116, when a target reads it.
                         Err(_) => {
-                            if no_target() {
-                                written.push(YqContextItem::new(target.node.clone(), item.tag));
-                            } else {
-                                list_raises = true;
+                            match without_target(left_side_paths::<S, V>(path, &alone, cur)) {
+                                Some(kept) => Ok(kept),
+                                None => {
+                                    list_raises = true;
+                                    continue;
+                                }
                             }
-                            continue;
                         }
                         Ok(results) => Ok(results),
                     }
@@ -26785,23 +26799,23 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
                         list_raises = true;
                         continue;
                     }
-                    if paths == Some(false) && took {
-                        written.push(YqContextItem::new(target.node.clone(), item.tag));
-                        continue;
-                    }
-                    // A left side whose paths raised, or one the creation walk could not take:
-                    // the document's own run, as before #8116.
-                    match collect_yq_context::<S, V>(
-                        core::slice::from_ref(stage),
-                        core::slice::from_ref(&alone),
-                        optional,
-                        cur,
-                    ) {
-                        Err(_) if took => {
-                            list_raises = true;
-                            continue;
+                    if let Some(kept) = without_target(paths) {
+                        Ok(kept)
+                    } else {
+                        // A left side whose paths raised, or one the creation walk could not
+                        // take: the document's own run, as before #8116.
+                        match collect_yq_context::<S, V>(
+                            core::slice::from_ref(stage),
+                            core::slice::from_ref(&alone),
+                            optional,
+                            cur,
+                        ) {
+                            Err(_) if took => {
+                                list_raises = true;
+                                continue;
+                            }
+                            other => other,
                         }
-                        other => other,
                     }
                 }
             }
@@ -26818,6 +26832,20 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
         Some(list_error) if list_raises => Err(Flow::Escaped(list_error)),
         _ => Ok(written),
     }
+}
+
+/// `stage`, an assignment [`assign_together`] runs, with `.` for its right side (#8149).
+fn assignment_of_identity(stage: &Expr) -> Expr {
+    let mut stage = stage.clone();
+    match &mut stage {
+        Expr::Assign { value, .. }
+        | Expr::CompoundAssign { value, .. }
+        | Expr::MetaAssign { value, .. } => **value = Expr::Identity,
+        // patchcov: coverage tolerate reason="unreachable: assign_together takes only assignments (#8149)"
+        _ => unreachable!("assign_together takes only assignments"),
+        // patchcov: coverage end
+    }
+    stage
 }
 
 /// Which write [`assign_together`] runs over the list (#8148).
