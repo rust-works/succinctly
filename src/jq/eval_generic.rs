@@ -25937,20 +25937,21 @@ fn assign_rhs_ignores_the_list(value: &Expr) -> bool {
 /// for `.a[]`/`.d[]` (iterating an absent node yields nothing) and for an
 /// empty prefix, which is every multi-element shape the sweep exercises.
 fn yq_list_stage(stages: &[Expr], together: bool) -> Option<(usize, YqListStage<'_>)> {
-    yq_list_stage_over(stages, together, true, false, false)
+    yq_list_stage_over(stages, together, 1, false)
 }
 
-/// [`yq_list_stage`] over a list that may be empty: `errors` is whether the list holds a node, the
-/// one list an [`YqListStage::Error`] is picked over, `documents` whether it holds a document
-/// `--eval-all` read, the one list a [`YqListStage::MetaEmpty`] is picked over, and `several`
-/// whether it holds more than one entry, the one list a [`YqListStage::Update`] is picked over.
+/// [`yq_list_stage`] over a list that may be empty: `entries` is how many entries the list holds (a
+/// list that holds a node is the one an [`YqListStage::Error`] is picked over, and one that holds
+/// several the one an [`YqListStage::Update`] is), and `documents` whether it holds a document
+/// `--eval-all` read, the one list a [`YqListStage::MetaEmpty`] is picked over.
 fn yq_list_stage_over(
     stages: &[Expr],
     together: bool,
-    errors: bool,
+    entries: usize,
     documents: bool,
-    several: bool,
 ) -> Option<(usize, YqListStage<'_>)> {
+    let errors = entries > 0;
+    let several = entries > 1;
     let mut together = together;
     let mut found: Option<(usize, YqListStage<'_>)> = None;
     for (i, stage) in stages.iter().enumerate() {
@@ -26133,10 +26134,7 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
     let together = !inputs.is_empty() && inputs.iter().all(|item| item.tag.together);
     // #8164: `--eval-all`'s documents carry where they were read from; nothing else here does.
     let documents = inputs.iter().any(|item| item.tag.origin.is_some());
-    let several = inputs.len() > 1;
-    let Some((at, kind)) =
-        yq_list_stage_over(stages, together, !inputs.is_empty(), documents, several)
-    else {
+    let Some((at, kind)) = yq_list_stage_over(stages, together, inputs.len(), documents) else {
         // No stage left for the walk -- or one it declines (see
         // [`yq_list_stage`]) -- so back to the ordinary per-value pipe, which
         // is both lazy and identical to yq for every other operator: they all
