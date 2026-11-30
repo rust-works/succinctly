@@ -118,6 +118,20 @@ const RAISES: &[(&str, &str, &str)] = &[
         "(.zz[] | parent) = error(\"x\")",
         "x",
     ),
+    // A right side that reads path context, which each document's write evaluates itself, over
+    // documents with a target: the list's error.
+    (TWO_BS, ".r = (.b | key | error(.))", "b"),
+    (TWO_BS, ".r += (.b | key | error(.))", "b"),
+    (TWO_BS, "select(.b == 3).r = (.b | key | error(.))", "b"),
+    // A left side whose paths raise here, whose own run answers for the document whose right side
+    // selects nothing and raises for the other.
+    (TWO_BS, "(.b | tag) = (select(.b == 3) | error(\"x\"))", "x"),
+    (TWO_BS, "(.b | tag) = (select(.b == 2) | error(\"x\"))", "x"),
+    (
+        TWO_BS,
+        "(.b | to_string) = (select(.b == 3) | error(\"x\"))",
+        "x",
+    ),
 ];
 
 #[test]
@@ -176,6 +190,20 @@ const IN_PLACE: &[(&str, &str, &str, &str, i32)] = &[
         "b: 2 # c\n",
         "b: 3\n",
         "b: 2 # c\n",
+        1,
+    ),
+    (
+        ".r = (.b | key | error(.))",
+        "b: 2\n",
+        "b: 3\n",
+        "b: 2\n",
+        1,
+    ),
+    (
+        "(.b | tag) = (select(.b == 3) | error(\"x\"))",
+        "b: 2\n",
+        "b: 3\n",
+        "b: 2\n",
         1,
     ),
 ];
