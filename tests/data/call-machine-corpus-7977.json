@@ -169,6 +169,58 @@
   "exit": 0
  },
  {
+  "id": "as_alt_pat",
+  "args": [
+   "-c",
+   "-n"
+  ],
+  "filter": "def w($k): if $k <= 0 then [[1], 2, {a: 3}] | [.[] as [$x] ?// {a: $x} ?// $x | $x] else w($k - 1) end; null | w(2)",
+  "route": "take",
+  "stdin": null,
+  "stdout": "[1,2,3]\n",
+  "stderr": "",
+  "exit": 0
+ },
+ {
+  "id": "as_alt_retried",
+  "args": [
+   "-c",
+   "-n"
+  ],
+  "filter": "def w($k): if $k <= 0 then first([1] as [$a] ?// $a | $a) | if . == 1 then error(\"e\") else . end else w($k - 1) end; null | w(2)",
+  "route": "take",
+  "stdin": null,
+  "stdout": "[1]\n",
+  "stderr": "",
+  "exit": 0
+ },
+ {
+  "id": "reduce_alt_pat",
+  "args": [
+   "-c",
+   "-n"
+  ],
+  "filter": "def w($k): if $k <= 0 then reduce ([1], [[2]]) as [$a] ?// $a (0; if $a == 1 then error(\"x\") else [., $a] end) else w($k - 1) end; null | w(2)",
+  "route": "take",
+  "stdin": null,
+  "stdout": "[[null,[1]],[2]]\n",
+  "stderr": "",
+  "exit": 0
+ },
+ {
+  "id": "alt_pattern",
+  "args": [
+   "-c",
+   "-n"
+  ],
+  "filter": "def f($n): if $n == 0 then [1] as [$x] ?// $x | $x else f($n - 1) end; f(2)",
+  "route": "take",
+  "stdin": null,
+  "stdout": "1\n",
+  "stderr": "",
+  "exit": 0
+ },
+ {
   "id": "collect",
   "args": [
    "-c",
@@ -1374,19 +1426,6 @@
   "route": "decline",
   "stdin": null,
   "stdout": "[2,4]\n",
-  "stderr": "",
-  "exit": 0
- },
- {
-  "id": "decl_alt_pattern",
-  "args": [
-   "-c",
-   "-n"
-  ],
-  "filter": "def f($n): if $n == 0 then [1] as [$x] ?// $x | $x else f($n - 1) end; f(2)",
-  "route": "decline",
-  "stdin": null,
-  "stdout": "1\n",
   "stderr": "",
   "exit": 0
  },

@@ -10,7 +10,7 @@ use alloc::collections::BTreeSet;
 use proptest::prelude::*;
 
 /// Every instruction, by [`compile::insn_name`].
-const INSTRUCTIONS: [&str; 40] = [
+const INSTRUCTIONS: [&str; 42] = [
     "Dup",
     "DupN",
     "Pop",
@@ -30,6 +30,8 @@ const INSTRUCTIONS: [&str; 40] = [
     "Label",
     "Break",
     "Store",
+    "StoreN",
+    "DestructureAlt",
     "Load",
     "LoadMove",
     "LoadLast",
@@ -110,6 +112,10 @@ const INSTRUCTION_ROWS: &[(&str, &[&str])] = &[
     (
         "def f: if . < 3 then . + 1 | f else . end; [0 | f] | [.[0] + .[0], .[0] < .[0]]",
         &["[6,false]"],
+    ),
+    (
+        "def r($n): if $n <= 0 then . else r($n - 1) end; [[1], [[2]]] | [.[] | r(1) as [[$a]] ?// [$b] | [$a, $b]]",
+        &["[[null,1],[2,null]]"],
     ),
 ];
 
@@ -522,6 +528,178 @@ fn a_pattern_key_sees_only_the_scope_outside_the_pattern_7977() {
     );
 }
 
+/// `?//` is jq's `DESTRUCTURE_ALT` (#7977 step 7): an error raised after an alternative binds,
+/// in its pattern, the body or downstream of it, retries the next one; a `break`, the one
+/// `first` and `limit` end with included, and one a `try` wrapped; the last alternative's error
+/// propagates. Every variable of every alternative is one slot, `null` first and set back to
+/// `null` as a backtrack passes an earlier alternative's store (`STOREVN`): a name stored twice
+/// is its last store, a key sees the shared slot, and a fold's state written before
+/// the error stays written. With jq 1.7.1's outputs, on every build of the machine.
+#[test]
+fn an_error_after_a_destructure_alternative_retries_the_next_7977() {
+    const R: &str = "def r: if false then r else . end; ";
+    fn err(outputs: &[&str], error: &str) -> Answer {
+        Answer {
+            error: Some(error.to_string()),
+            ..ok(outputs)
+        }
+    }
+    let rows: &[(&str, Answer)] = &[
+        ("first([1] as [$a] ?// $a | $a)", ok(&["1", "[1]"])),
+        ("limit(1; [1] as [$a] ?// $a | $a)", ok(&["1", "[1]"])),
+        (
+            "label $f | [1] as [$a] ?// $a | $a, break $f",
+            ok(&["1", "[1]"]),
+        ),
+        (
+            r#"(try ([1] as [$a] ?// $a | $a) catch "c") | if . == 1 then error("e") else . end"#,
+            ok(&["[1]"]),
+        ),
+        (
+            r#"def f: [1] as [$a] ?// $a | $a; [f | if . == 1 then error("e") else . end]"#,
+            ok(&["[[1]]"]),
+        ),
+        (
+            r#"[[3]] | .[] as [$a] ?// $b | if $a != null then error("err: \($a)") else {$a,$b} end"#,
+            ok(&[r#"{"a":null,"b":[3]}"#]),
+        ),
+        (
+            r#"[[1,2]] | .[] as [$a,$b] ?// [$c] | [$a,$b,$c] | if .[2]==null then error("x") else . end"#,
+            ok(&["[null,null,1]"]),
+        ),
+        (
+            "[[1,2],[3]] | .[] as [$a,$b] ?// [$c] | [$a,$b,$c]",
+            ok(&["[1,2,null]", "[3,null,null]"]),
+        ),
+        (
+            r#"[[1] as [$a] ?// [$b] ?// $c | [$a,$b,$c] | if .[0] != null or .[1] != null then error("r") else . end]"#,
+            ok(&["[[null,null,[1]]]"]),
+        ),
+        (r#"[1] as [$a] ?// $a | $a | error("z")"#, err(&[], "z")),
+        (
+            "2 as [$a] ?// {$a} | $a",
+            err(&[], r#"Cannot index number with string "a""#),
+        ),
+        ("[1] as [$a] ?// $a | ($a, $a)", ok(&["1", "1"])),
+        (
+            "[[1] as [$a] ?// $a | $a | if . == 1 then empty else . end]",
+            ok(&["[]"]),
+        ),
+        (
+            r#"[1] as [$a] ?// $a | try error("in") catch $a"#,
+            ok(&["1"]),
+        ),
+        (
+            r#"[1] as [$a] ?// $a | ([2] as [$b] ?// $b | [$a,$b]) | if .[1] == 2 then error("i") elif .[0] == 1 then error("o") else . end"#,
+            ok(&["[[1],[2]]"]),
+        ),
+        // The shared slots, which a key reads rather than the outer binding of its name (the
+        // front end refuses a key naming the pattern's own variable with no outer one, where jq
+        // reads the slot).
+        (
+            r#""o" as $x | {"a":"b","b":2} as {a: $x, ($x): $y} ?// $x | [$x,$y]"#,
+            ok(&[r#"["b",2]"#]),
+        ),
+        ("[1,2] as [$a,$a] ?// $a | $a", ok(&["1"])),
+        (r#"{"a":1,"b":2} as {a: $x, b: $x} ?// $x | $x"#, ok(&["2"])),
+        (
+            r#""z" as $x | {"a":"b","b":2,"z":3} as {($x): $y, a: $x} ?// $x | [$x,$y]"#,
+            ok(&[r#"[{"a":"b","b":2,"z":3},null]"#]),
+        ),
+        (
+            r#"{"a":1} as {("a","b"): $x} ?// $x | [$x] | if .[0]==null then error("q") else . end"#,
+            ok(&["[1]", r#"[{"a":1}]"#]),
+        ),
+        // An earlier alternative's stores are set back to `null` as a backtrack passes them, so a
+        // key generator resumed reads `null`; the last alternative's are not.
+        (
+            r#""o" as $y | {"a":1,"b":2} as {(("a","b") | if $y == null then . else "zz" end): $x, b: $y} ?// $x | [$x,$y]"#,
+            ok(&["[1,2]", "[2,2]"]),
+        ),
+        (
+            r#""o" as $y | {"a":1,"b":2} as [$q] ?// {(("a","b") | if $y == null then . else "zz" end): $x, b: $y} | [$x,$y]"#,
+            ok(&["[1,2]", "[null,2]"]),
+        ),
+        // A last read in the body copies while an alternative can still run it again.
+        (
+            "[[1,2] as [$a] ?// $a | ($a | setpath([0]; 9)), $a]",
+            ok(&["[[9,2],[1,2]]"]),
+        ),
+        // `reduce` and `foreach`: the state is a slot, which `LOADVN` empties and the update's
+        // `STOREV` writes, and a retry restores neither.
+        (
+            "reduce ([1],[[2]]) as [$a] ?// $a (0; . + ($a|if type==\"number\" then . else 100 end))",
+            ok(&["101"]),
+        ),
+        (
+            r#"reduce (1,[2]) as [$a] ?// $a (0; if $a == null then error("n") else . + 1 end)"#,
+            ok(&["2"]),
+        ),
+        (
+            r#"reduce ([1]) as [$a] ?// $a (0; if $a == 1 then error("x") else . end)"#,
+            ok(&["null"]),
+        ),
+        (
+            r#"reduce ([1],[3]) as [$a] ?// $a (5; .+1, .+10 | if $a == 1 and . > 10 then error("x") else . end)"#,
+            ok(&["26"]),
+        ),
+        (
+            "[foreach (1,[2]) as [$a] ?// $a (0; . + 1; [$a, .])]",
+            ok(&["[[1,1],[2,2]]"]),
+        ),
+        (
+            r#"[foreach ([1],[3]) as [$a] ?// $a (5; if $a == 1 then error("x") else [.,$a] end; .)]"#,
+            ok(&["[[null,[1]],[[null,[1]],3]]"]),
+        ),
+        (
+            r#"[foreach ([1],[3]) as [$a] ?// $a (5; .+1, .+10; if $a == 1 then error("x") else [.,$a] end)]"#,
+            ok(&["[[7,[1]],[16,[1]],[17,3],[26,3]]"]),
+        ),
+    ];
+    for (filter, want) in rows {
+        let filter = format!("{R}{filter}");
+        assert_eq!(&machine(&filter), want, "{filter}");
+        for build in [
+            Build::NARROW,
+            Build {
+                moves: false,
+                ..Build::SHIPPED
+            },
+            Build {
+                drops: false,
+                ..Build::SHIPPED
+            },
+        ] {
+            assert_eq!(
+                machine_built(SHIPPED, &filter, build).as_ref(),
+                Ok(want),
+                "{filter} ({build:?})"
+            );
+        }
+    }
+}
+
+/// The router takes a recursive program holding a `?//`, in a binding, a `reduce` or a
+/// `foreach` (#7977 step 7), and a leaf never holds one: an error raised after the leaf's output
+/// could not retry it there.
+#[test]
+fn the_router_takes_a_destructure_alternative_7977() {
+    for filter in [
+        "def f($n): if $n == 0 then [1] as [$x] ?// $x | $x else f($n - 1) end; f(2)",
+        "def f($n): if $n == 0 then reduce ([1], 2) as [$x] ?// $x (0; . + $x) else f($n - 1) end; f(2)",
+        "def f($n): if $n == 0 then [foreach ([1], 2) as [$x] ?// $x (0; . + $x)] else f($n - 1) end; f(2)",
+        "def f: first([1] as [$a] ?// $a | $a); def g($n): if $n == 0 then f else g($n - 1) end; g(3)",
+    ] {
+        assert!(!declines(filter), "declines {filter}");
+        assert!(decide(&program(filter)).is_some(), "takes {filter}");
+        let insns = own_instructions(filter);
+        assert!(
+            insns.contains("DestructureAlt") && insns.contains("StoreN"),
+            "{filter}: {insns:?}"
+        );
+    }
+}
+
 /// `range`'s first output has the shipped route's representation, so `range(0; 1) | -.` is `-0`
 /// as in jq (#7977 review).
 #[test]
@@ -748,8 +926,7 @@ fn the_router_takes_recursive_programs_and_declines_the_rest_7977() {
         // No recursive def.
         "def k(f): f * 2; [1, 2] | map(k(.))",
         "[range(10)] | add",
-        // `?//`, an input builtin, a path form.
-        "def f($n): if $n == 0 then [1] as [$x] ?// $x | $x else f($n - 1) end; f(2)",
+        // An input builtin, a path form.
         "def f($n): if $n == 0 then input else f($n - 1) end; f(2)",
         "def d($n): if $n == 0 then .a else d($n - 1) end; {a: 1} | path(d(3))",
         "def f($n): if $n == 0 then . else f($n - 1) end; {a: 1} | .a |= f(2)",
