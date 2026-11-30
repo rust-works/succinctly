@@ -1699,6 +1699,11 @@ pub mod alias_identity {
         merged_by_member: std::collections::HashMap<Vec<u8>, usize>,
         /// Every proper prefix of a member's position.
         merged_prefixes: std::collections::HashSet<Vec<u8>>,
+        /// The document as read (#8139).
+        pristine: Option<OwnedValue>,
+        /// Whether a write of the filter has run ([`mirror_after_write`]): a slice is collapsed
+        /// only in the first (#8139).
+        wrote: core::cell::Cell<bool>,
     }
 
     impl AliasTable {
@@ -1740,7 +1745,16 @@ pub mod alias_identity {
                 merged: Vec::new(),
                 merged_by_member: std::collections::HashMap::new(),
                 merged_prefixes: std::collections::HashSet::new(),
+                pristine: None,
+                wrote: core::cell::Cell::new(false),
             }
+        }
+
+        /// Records the document as read (#8139): a slice is collapsed only in a write over it.
+        #[must_use]
+        pub fn with_pristine(mut self, pristine: OwnedValue) -> Self {
+            self.pristine = Some(pristine);
+            self
         }
 
         /// Adds the merged members of the document (#6785): a write through one lands on the
@@ -1800,6 +1814,8 @@ pub mod alias_identity {
 
     thread_local! {
         static TABLE: RefCell<Option<Rc<AliasTable>>> = const { RefCell::new(None) };
+        /// Set while [`without_slice_collapse`] runs.
+        static NO_SLICE_COLLAPSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// How many update bodies are running with a path of their own (see [`enter_update_body`]).
         static BODY_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
@@ -1855,6 +1871,22 @@ pub mod alias_identity {
             let previous = self.0.take();
             TABLE.with(|t| *t.borrow_mut() = previous);
         }
+    }
+
+    /// Runs `f` with [`collapse_slice_member`] off, so a path through a slice is redirected as it
+    /// was before #8139. A key rename resolves its target through the assignment machinery, which
+    /// would otherwise create a missing member through an alias of a slice
+    /// (`(.s[0:1][0].z | key) = "q"` adding `z: null` to the anchor) that the rename itself then
+    /// leaves unrenamed, since it still renames nothing through a slice (#8106).
+    pub(crate) fn without_slice_collapse<R>(f: impl FnOnce() -> R) -> R {
+        struct Reset(bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                NO_SLICE_COLLAPSE.with(|flag| flag.set(self.0));
+            }
+        }
+        let _reset = Reset(NO_SLICE_COLLAPSE.with(|flag| flag.replace(true)));
+        f()
     }
 
     /// Installs `table` for the caller's scope.
@@ -2045,6 +2077,11 @@ pub mod alias_identity {
         /// `del()`, whose single-path walker must not receive several
         /// paths and whose effect does not accumulate anyway.
         pub fan_out_iterate: bool,
+        /// Collapse a slice whose member the path leaves through an alias
+        /// ([`collapse_slice_member`], #8139). Off for `|=` with a body that
+        /// itself writes, whose nested write yq does not carry to the anchor
+        /// (`.s[0:1][0] |= select(. == 1) |= 8` over `s: [*x]` leaves `x`).
+        pub collapse_slices: bool,
     }
 
     impl Redirect {
@@ -2053,12 +2090,14 @@ pub mod alias_identity {
         pub(crate) const THROUGH: Self = Self {
             through_terminal: false,
             fan_out_iterate: true,
+            collapse_slices: true,
         };
         /// `del()`, `setpath`, `delpaths`: through-writes only, one path in,
         /// one path out.
         pub(crate) const SINGLE: Self = Self {
             through_terminal: false,
             fan_out_iterate: false,
+            collapse_slices: true,
         };
     }
 
@@ -2127,6 +2166,19 @@ pub mod alias_identity {
                     }
                     break;
                 }
+                Expr::Slice { .. } => {
+                    // #8139: a member of a slice's result is a copy, but a path that goes on
+                    // through an alias or a merged member inside it reaches the anchored node.
+                    if let Some(collapsed) =
+                        collapse_slice_member(&components, i, &prefix, doc, table, opts, hops)
+                    {
+                        for path in collapsed {
+                            redirect_components(path, doc, table, opts, hops, out);
+                        }
+                        return;
+                    }
+                    break;
+                }
                 _ => break,
             }
             i += 1;
@@ -2161,6 +2213,165 @@ pub mod alias_identity {
             }
         }
         out.push(rebuild(components));
+    }
+
+    /// `components` with the run of slices at `at` and the index after it collapsed into the
+    /// document position of the member they name, when the rest of the path leaves that member
+    /// through an alias or a merged member (#8139). yq builds a slice's result as a copy
+    /// (`sliceArrayOperator`'s `CreateReplacement`), but the copy of an alias still points at its
+    /// anchored node, and a merged member is still the merge source's node, so over `x: &x {a: 1}`
+    /// / `s: [*x]` yq writes `x.a` for `.s[0:1][0].a = 5` (and for `.s[0:1][0:1][0].a = 5`, a copy
+    /// of the copy). A write that stays in the copy (`.s[0:1][0] = 5`, `.s[0:1][1].b = 7` over a
+    /// plain member) changes nothing in yq, and `None` keeps the slice for it, which writes
+    /// nothing here either.
+    ///
+    /// The collapsed path is the member's own position, so [`redirect_components`] then sends it
+    /// to the anchor exactly as it does a path that never went through a slice. An iteration in
+    /// place of the index collapses only where every member of the slice reaches an anchored node
+    /// (and only where `opts` fans an iteration out): a member that stays in the copy can still
+    /// raise in yq, or run an update body, which a path left out would not. Only fields and
+    /// indexes the document resolves are walked between the member and the alias; any other step
+    /// keeps the slice.
+    fn collapse_slice_member(
+        components: &[Expr],
+        at: usize,
+        prefix: &[OwnedValue],
+        doc: &OwnedValue,
+        table: &AliasTable,
+        opts: Redirect,
+        hops: usize,
+    ) -> Option<Vec<Vec<Expr>>> {
+        // yq writes nothing through a slice taken through an alias (`.v[0:1][0].a = 5` over
+        // `r: &r [*x]` / `v: *r`), nor in a document an earlier stage wrote to, whose nodes it may
+        // have rebuilt (`.s += [] | .s[1:][0].a = 5`), so only the filter's first write, over the
+        // document as read, collapses a slice (#8139). An earlier redirect may already have
+        // rewritten the path onto the anchor (`.v` as `.r`), so a slice at or below any anchor that
+        // has an alias, or below an alias position, is not collapsed either.
+        if hops > 0
+            || table.groups.iter().any(|(def, _)| prefix.starts_with(def))
+            || (0..=prefix.len()).any(|depth| table.anchor_for(&prefix[..depth]).is_some())
+            || !opts.collapse_slices
+            || NO_SLICE_COLLAPSE.with(std::cell::Cell::get)
+            || table.wrote.get()
+            || table.pristine.as_ref() != Some(doc)
+        {
+            return None;
+        }
+        let mut node = Some(doc);
+        for step in prefix {
+            node = child(node, step);
+        }
+        let Some(OwnedValue::Array(items)) = node else {
+            return None;
+        };
+        // Each slice of the run slices the one before it, so its bounds read against that
+        // result's length, and its start is an offset into it.
+        let (mut offset, mut len, mut next) = (0, items.len(), at);
+        while let (Expr::Slice { start, end, .. }, _) = unwrap_path_component(components.get(next)?)
+        {
+            let range = crate::jq::slice::literal_slice_range(*start, *end, len);
+            offset += range.start;
+            len = range.len();
+            next += 1;
+        }
+        let len = i64::try_from(len).ok()?;
+        let offset = i64::try_from(offset).ok()?;
+        let (step, optional) = unwrap_path_component(&components[next]);
+        let members: Vec<i64> = match step {
+            Expr::Index { idx, .. } => {
+                let rel = if *idx < 0 { *idx + len } else { *idx };
+                if !(0..len).contains(&rel) {
+                    return None;
+                }
+                vec![offset + rel]
+            }
+            Expr::Iterate if opts.fan_out_iterate && len > 0 => (offset..offset + len).collect(),
+            _ => return None,
+        };
+        let rest = &components[next + 1..];
+        let mut out = vec_with_capacity(members.len());
+        for member in members {
+            let mut position = prefix.to_vec();
+            position.push(OwnedValue::Int(member));
+            if !leaves_copy(
+                child(node, &OwnedValue::Int(member)),
+                position,
+                rest,
+                doc,
+                table,
+            ) {
+                return None;
+            }
+            let index = Expr::Index {
+                idx: member,
+                key: None,
+            };
+            let mut collapsed = components[..at].to_vec();
+            collapsed.push(if optional {
+                Expr::Optional(Box::new(index))
+            } else {
+                index
+            });
+            collapsed.extend(rest.iter().cloned());
+            out.push(collapsed);
+        }
+        Some(out)
+    }
+
+    /// The child `step` names under `value`, borrowed.
+    fn child<'v>(value: Option<&'v OwnedValue>, step: &OwnedValue) -> Option<&'v OwnedValue> {
+        match (value?, step) {
+            (OwnedValue::Object(map), OwnedValue::String(name)) => map.get(&**name),
+            (OwnedValue::Array(items), OwnedValue::Int(idx)) => {
+                items.get(usize::try_from(*idx).ok()?)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `rest`, walked from the slice member `node` at `position`, passes through an alias
+    /// position before its last step or
+    /// reaches a merged member: the point where yq's walk leaves the slice's copy for the
+    /// document's own node, as [`redirect_components`] decides for a path with no slice.
+    fn leaves_copy(
+        mut node: Option<&OwnedValue>,
+        mut position: Vec<OwnedValue>,
+        rest: &[Expr],
+        doc: &OwnedValue,
+        table: &AliasTable,
+    ) -> bool {
+        for i in 0..=rest.len() {
+            if i > 0 {
+                let step = match unwrap_path_component(&rest[i - 1]).0 {
+                    Expr::Field(name) => OwnedValue::String(name.clone().into()),
+                    Expr::Index { idx, .. } => {
+                        let Some(OwnedValue::Array(items)) = node else {
+                            return false;
+                        };
+                        let len = items.len() as i64;
+                        let norm = if *idx < 0 { *idx + len } else { *idx };
+                        if !(0..len).contains(&norm) {
+                            return false;
+                        }
+                        OwnedValue::Int(norm)
+                    }
+                    _ => return false,
+                };
+                node = child(node, &step);
+                position.push(step);
+                if table.merged_at(doc, &position).is_some() {
+                    return true;
+                }
+            }
+            if i < rest.len()
+                && table
+                    .anchor_for(&position)
+                    .is_some_and(|def| same_node(doc, &position, def))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Redirect one concrete (`String`/`Int`) path, the form `setpath`/
@@ -2213,6 +2424,7 @@ pub mod alias_identity {
         with_table(|table| {
             propagate_merged_members(pre, post, &table.merged);
             propagate_anchor_writes(pre, post, &table.groups);
+            table.wrote.set(true);
         });
     }
 
@@ -2490,16 +2702,19 @@ pub mod alias_identity {
     pub(crate) struct Redirect {
         pub through_terminal: bool,
         pub fan_out_iterate: bool,
+        pub collapse_slices: bool,
     }
 
     impl Redirect {
         pub(crate) const THROUGH: Self = Self {
             through_terminal: false,
             fan_out_iterate: true,
+            collapse_slices: true,
         };
         pub(crate) const SINGLE: Self = Self {
             through_terminal: false,
             fan_out_iterate: false,
+            collapse_slices: true,
         };
     }
 
@@ -2516,6 +2731,11 @@ pub mod alias_identity {
     }
 
     pub(crate) fn mirror_after_write(_pre: &OwnedValue, _post: &mut OwnedValue) {}
+
+    /// Nothing to collapse without a table.
+    pub(crate) fn without_slice_collapse<R>(f: impl FnOnce() -> R) -> R {
+        f()
+    }
 
     /// Nothing to gate without a table.
     pub(crate) struct BodyGuard;
@@ -43405,6 +43625,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             through_terminal: is_alias_sensitive_assign(filter_expr)
                 && !assigns_to_its_own_target(filter_expr),
             fan_out_iterate: true,
+            collapse_slices: !is_alias_sensitive_assign(filter_expr),
         },
     );
     let pre = alias_identity::active().then(|| result.clone());
@@ -45596,13 +45817,12 @@ fn eval_key_rename<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         ));
         // patchcov: coverage end
     };
-    let yq_targets = match yq_resolve_assign_targets::<W, S>(
-        &prefix,
-        value_expr,
-        &input,
-        optional,
-        ScalarNoop::On,
-    ) {
+    // A rename still renames nothing through a slice (#8106), so its target is not created
+    // through one either (#8139).
+    let resolved = alias_identity::without_slice_collapse(|| {
+        yq_resolve_assign_targets::<W, S>(&prefix, value_expr, &input, optional, ScalarNoop::On)
+    });
+    let yq_targets = match resolved {
         Ok(Some(targets)) => targets,
         Ok(None) => return QueryResult::Error(EvalError::new("(PATH | key) is a yq write")), // patchcov: coverage tolerate-line reason="unreachable: the parser builds a KeyName write in yq mode only (#6089)"
         Err(early_return) => return early_return,
@@ -180265,6 +180485,7 @@ mod tests {
             let terminal = alias_identity::Redirect {
                 through_terminal: true,
                 fan_out_iterate: true,
+                collapse_slices: false,
             };
             assert_eq!(redirected(".b", &doc, terminal), vec![vec!["a"]]);
             // Paths off the alias positions are untouched.
