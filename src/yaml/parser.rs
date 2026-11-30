@@ -1157,7 +1157,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// lines and then content follow, with no blank line: across a blank line, or in a document with
     /// no content, yq keeps the comment on the document where one under the marker goes to the
     /// document before. A marker line that ends in `\r` keeps its comment out, as before: go-yaml
-    /// reads a blank line after a comment there.
+    /// reads a blank line after a comment there. So does one whose content is a sequence item with a
+    /// comment after its `-` (`- # d`), whose comment is printed above the ones over the sequence.
     fn record_marker_comment(&mut self) {
         if self.peek() != Some(b'#') {
             return;
@@ -1169,12 +1170,15 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         if ends_in_cr {
             return;
         }
+        let lead = self.marker_comment_lead();
+        let item_with_a_comment =
+            matches!(lead, Some((_, Some(line))) if Self::is_item_with_a_comment(line));
         let counts = if self.documents_started == 1 {
             self.yq_no_head
         } else {
-            self.yq_mode && self.content_follows_marker_comment()
+            self.yq_mode && matches!(lead, Some((false, Some(_))))
         };
-        if !counts {
+        if !counts || item_with_a_comment {
             return;
         }
         self.first_marker_comment |= self.documents_started == 1;
@@ -1183,16 +1187,19 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         self.record_comment_line(start, self.pos, 0, Some(false));
     }
 
-    /// Whether the lines after the one the cursor is on are comment lines and then a line of content
-    /// that is not a marker, a directive or a tab-led line, with no blank line (see
-    /// [`Self::record_marker_comment`]).
-    fn content_follows_marker_comment(&self) -> bool {
+    /// What follows the line the cursor is on, up to the document's content (see
+    /// [`Self::record_marker_comment`]): whether a blank line comes first, and the first line of
+    /// content, `None` for a document with none (a marker, a directive or the end of the text). `None`
+    /// for a line it does not read: a tab-led one, and a comment line that ends in `\r`, which go-yaml
+    /// reads a blank line after (#5053).
+    fn marker_comment_lead(&self) -> Option<(bool, Option<&[u8]>)> {
         let input = self.input;
         let mut at = self.pos;
+        let mut blank = false;
         loop {
             // To the start of the next line; a lone `\r` is not a line end here.
             let Some(nl) = input[at..].iter().position(|&b| b == b'\n') else {
-                return false;
+                return Some((blank, None));
             };
             at += nl + 1;
             let line_end = input[at..]
@@ -1203,17 +1210,30 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             let line = raw.strip_suffix(b"\r").unwrap_or(raw);
             let rest = &line[line.iter().take_while(|&&b| b == b' ').count()..];
             match rest.first() {
-                None | Some(b'\t' | b'\r') => return false,
-                // A comment line ending in `\r` is followed by a blank line to go-yaml (#5053).
-                Some(b'#') if raw.contains(&b'\r') => return false,
+                None => blank = true,
+                Some(b'\t' | b'\r') => return None,
+                Some(b'#') if raw.contains(&b'\r') => return None,
                 Some(b'#') => {}
                 Some(_) => {
-                    return !(Self::marker_prefix(line, b"---")
+                    let none = Self::marker_prefix(line, b"---")
                         || Self::marker_prefix(line, b"...")
-                        || line.starts_with(b"%"));
+                        || line.starts_with(b"%");
+                    return Some((blank, (!none).then_some(rest)));
                 }
             }
         }
+    }
+
+    /// Whether `line` is a sequence item whose `-` a comment follows: `- # d`.
+    fn is_item_with_a_comment(line: &[u8]) -> bool {
+        line.strip_prefix(b"-")
+            .filter(|after| matches!(after.first(), Some(b' ' | b'\t')))
+            .is_some_and(|after| {
+                after
+                    .iter()
+                    .find(|&&b| !matches!(b, b' ' | b'\t'))
+                    .is_some_and(|&b| b == b'#')
+            })
     }
 
     /// [`Self::record_standalone_comment`] for a line at `column`; `blank_before`, when given, is
