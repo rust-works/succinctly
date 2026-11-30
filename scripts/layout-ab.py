@@ -241,7 +241,7 @@ def main(argv=None, runner=run):
     p.add_argument("--heartbeat", help="a file touched after every repetition")
     p.add_argument("--order-seed", type=int, default=1, help="seed of the per-repetition run order")
     p.add_argument("--env", action="append", default=[], metavar="GROUP:KEY=VALUE",
-                   help="set KEY=VALUE for every binary of GROUP (e.g. P0:SUCCINCTLY_READER_MODEL=0)")
+                   help="set KEY=VALUE for every binary of GROUP (e.g. P0:SUCCINCTLY_DEBUG_JQ_WHOLE_FILE=1)")
     p.add_argument("--pair", action="append", default=[], metavar="G/BASE",
                    help="a comparison to report (default: every group against the first)")
     p.add_argument("--no-gate", action="store_true", help="time binaries whose outputs differ")

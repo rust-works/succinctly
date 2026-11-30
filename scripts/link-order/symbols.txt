@@ -1342,7 +1342,6 @@ succinctly::jq::eval::each_string_parts::<alloc::vec::Vec<u64>, succinctly::jq::
 succinctly::cli::jq_seq_reader::walk_stream_placing
 core::ptr::drop_glue::<alloc::vec::into_iter::IntoIter<(alloc::string::String, succinctly::jq::value::OwnedValue)>>
 <alloc::raw_vec::RawVec<indexmap::Bucket<alloc::string::String, succinctly::jq::eval_generic::CommentTree>>>::grow_one
-<succinctly::cli::jq_runner::window::WindowedFile>::resume_after_stretch
 succinctly::jq::eval::each_string_parts::<alloc::vec::Vec<u64>, succinctly::jq::eval::JqSemantics>::{closure#0}
 succinctly::jq::eval::index_object_by_name::<alloc::vec::Vec<u64>, succinctly::jq::eval::JqSemantics>
 succinctly::jq::eval_generic::eval_on_many_owned::<succinctly::jq::eval::JqSemantics, succinctly::json::light::StandardJson>
@@ -1420,7 +1419,6 @@ succinctly::jq::eval::take_at_index::<alloc::vec::Vec<u64>, succinctly::jq::eval
 succinctly::jq::eval::take_at_index::<alloc::vec::Vec<u64>, succinctly::jq::eval::JqSemantics>::{closure#0}
 core::ptr::drop_glue::<[succinctly::jq::expr::ObjectEntry]>
 core::ptr::drop_glue::<succinctly::jq::jv_parse::JvParser<succinctly::jq::jv_parse::Events<succinctly::cli::jq_stream_errors::OwnedPath>>>
-succinctly::cli::jq_seq_reader::walk_stretch::{closure#0}
 succinctly::jq::eval_generic::eval_single::<succinctly::jq::eval::JqSemantics, succinctly::json::light::StandardJson>::{closure#12}
 <succinctly::jq::parser::Parser>::parse_shadowable_special_form::<<succinctly::jq::parser::Parser>::parse_limit_expr>
 <succinctly::cli::jq_runner::InputLocations>::resolve

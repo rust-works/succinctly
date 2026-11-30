@@ -159,28 +159,6 @@ fn the_semi_index_reads_on_after_the_hand_back_7987() -> Result<()> {
     Ok(())
 }
 
-/// `SUCCINCTLY_READER_MODEL=0` selects the deciders the model replaces (ADR-0033: two readers until
-/// step 10), so the route words the broken mark as it did before (#5804).
-#[test]
-fn the_switch_selects_the_old_reader_on_the_default_route_7987() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let got = run(
-        dir.path(),
-        &["."],
-        b"\xef\xbf\xbd1",
-        &[("SUCCINCTLY_READER_MODEL", "0")],
-    )?;
-    assert_eq!(
-        got,
-        (
-            String::new(),
-            "jq: parse error: Invalid numeric literal at EOF at line 1, column 4\n".into(),
-            5
-        )
-    );
-    Ok(())
-}
-
 /// Step 7's fixture: `lines` records `{"id":N,"name":"userN"}` from `start`, one a line.
 fn records(start: usize, lines: usize) -> Vec<u8> {
     (start..start + lines)
@@ -346,37 +324,6 @@ fn a_value_before_a_document_the_next_window_reads_is_read_once_7987() -> Result
     Ok(())
 }
 
-/// `SUCCINCTLY_READER_MODEL=0` keeps the old deciders on the windowed routes too: the broken mark is
-/// worded as the numeric literal the splitter met (#5804), and the substituted line is printed past
-/// unread, as before step 7.
-#[test]
-fn the_switch_selects_the_old_reader_on_the_windowed_routes_7987() -> Result<()> {
-    let off = [("SUCCINCTLY_READER_MODEL", "0")];
-    let mark = [&b"\xef\xbf\xbd1\n"[..], &records(0, 2 * SIDE)].concat();
-    for stdin in [false, true] {
-        let got = run_windowed(&mark, &["-c", "."], stdin, &off)?;
-        assert_eq!(
-            (got.1.as_str(), got.2, got.3.as_str()),
-            (
-                "jq: parse error: Invalid numeric literal at line 2, column 0\n",
-                5,
-                "plain\n"
-            ),
-            "stdin {stdin}"
-        );
-    }
-    let line = [
-        records(0, SIDE),
-        b"[\"\xff\",]\n".to_vec(),
-        records(SIDE, SIDE),
-    ]
-    .concat();
-    let got = run_windowed(&line, &["-c", ".a?"], false, &off)?;
-    assert_eq!((got.1.as_str(), got.2), ("", 0));
-    assert_eq!(got.0.lines().count(), 2 * SIDE);
-    Ok(())
-}
-
 /// Step 7b's sweep: every `input` to the end, each fault caught with where the reader stood.
 const SWEEP: &str = "[label $s | foreach range(1; 1e6) as $i (null; try [input, input_line_number, \
                      input_filename] catch (if . == \"No more inputs\" or . == \"break\" then break $s \
@@ -475,23 +422,13 @@ fn several_files_carry_the_reader_across_their_faults_7987() -> Result<()> {
             "the several files' lazy route"
         );
     }
-    // `SUCCINCTLY_READER_MODEL=0` keeps the eager reader that took the rest of the stream at the
-    // first fault, which counted the line breaks jq's parser never reads.
-    env.push(("SUCCINCTLY_READER_MODEL", "0"));
-    let got = run(dir.path(), &args, b"", &env)?;
-    assert!(
-        got.0.contains("at line 12012, column 3@6012@b.json"),
-        "{}",
-        got.0
-    );
     Ok(())
 }
 
-/// `SUCCINCTLY_READER_MODEL=0` keeps the old reader on a lone source's lazy route too: the eager
-/// reader takes the rest of the stream at the first fault and places the later ones by the line
-/// breaks in the text, the dropped ones included. With the model on, jq 1.7.1's line (1.8.2 agrees).
+/// A lone source's lazy route reads a fault past its front through the model, and places the later
+/// one on jq 1.7.1's line (1.8.2 agrees), not by the line breaks in the text the fault dropped.
 #[test]
-fn the_switch_selects_the_old_reader_past_a_lone_sources_fault_7987() -> Result<()> {
+fn a_lone_sources_lazy_route_places_a_later_fault_on_jqs_line_7987() -> Result<()> {
     let input = [
         records(0, 2 * SIDE),
         b"}\n".to_vec(),
@@ -500,13 +437,6 @@ fn the_switch_selects_the_old_reader_past_a_lone_sources_fault_7987() -> Result<
         records(2 * SIDE + 10, 10),
     ]
     .concat();
-    let off = [("SUCCINCTLY_READER_MODEL", "0")];
-    let got = run_windowed(&input, &["-c", "-n", SWEEP], false, &off)?;
-    assert!(
-        got.0.contains("at line 12012, column 3@12012@in.json"),
-        "{}",
-        got.0
-    );
     let got = run_windowed(&input, &["-c", "-n", SWEEP], false, &[])?;
     assert!(
         got.0.contains("at line 12011, column 3@12012@in.json"),
@@ -590,15 +520,6 @@ fn the_windowed_seq_routes_read_what_is_not_plain_through_the_model_7987() -> Re
                 "{name}, stdin {stdin}"
             );
             assert_eq!(got.3, "seq\n", "{name}, stdin {stdin}: the windowed route");
-            // The old gate, which hands the stream on at the first record it cannot carry on after,
-            // gives the same answers (`SUCCINCTLY_READER_MODEL=0`, kept until step 10).
-            let off = [("SUCCINCTLY_READER_MODEL", "0")];
-            let old = run_windowed(&input, &["--seq", "-c", SEQ_PICK], stdin, &off)?;
-            assert_eq!(
-                (old.0, old.1, old.2),
-                (got.0, got.1, got.2),
-                "{name}, stdin {stdin}"
-            );
         }
     }
     Ok(())
@@ -879,21 +800,6 @@ fn the_whole_seq_routes_read_through_the_reader_model_7987() -> Result<()> {
             "{argv:?} {stdin:?}"
         );
     }
-    Ok(())
-}
-
-/// `SUCCINCTLY_READER_MODEL=0` keeps the old `--seq` reader on these routes until step 10b: the mark
-/// row gives its jq 1.8.2 answer again.
-#[test]
-fn the_switch_selects_the_old_reader_on_the_whole_seq_routes_7987() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let got = run(
-        dir.path(),
-        &["--seq", "-c", "."],
-        b"\xef\xbb1 2",
-        &[("SUCCINCTLY_READER_MODEL", "0")],
-    )?;
-    assert_eq!(got, ("\u{1e}1\n".to_string(), String::new(), 0));
     Ok(())
 }
 
