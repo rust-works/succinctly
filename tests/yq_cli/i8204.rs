@@ -22,7 +22,7 @@ fn run_inplace(flags: &[&str], filter: &str, texts: &[&str]) -> Result<(String, 
     for (path, text) in paths.iter().zip(texts) {
         std::fs::write(path, text)?;
     }
-    let refs: Vec<&std::path::Path> = paths.iter().map(|p| p.as_path()).collect();
+    let refs: Vec<&std::path::Path> = paths.iter().map(std::path::PathBuf::as_path).collect();
     let (stdout, stderr, code) = run_yq_files(filter, &refs, flags)?;
     assert_eq!(stdout, "", "{filter}");
     let after = paths
