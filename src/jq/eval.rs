@@ -32908,10 +32908,11 @@ fn decode_yaml_text<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let mut bytes: &[u8] = glued.as_deref().unwrap_or(text.as_bytes());
     let built = match crate::yaml::YamlIndex::build_yq(bytes) {
         // yq decodes the first document alone, so text that a later document refuses is never
-        // reached (`"a\n--- |\nfoo" | from_yaml` is `"a"`, #8239): read what comes before it.
-        Err(crate::yaml::YamlError::UnexpectedCharacter {
-            offset, context, ..
-        }) if context == crate::yaml::DOCUMENT_START_BELOW_MARKER_BLOCK_SCALAR => {
+        // reached (`"a\n--- |\nfoo" | from_yaml` is `"a"`, #8239): read what comes before it. go-yaml's
+        // scanner still reads the first token of that text, so only one that surely scans is passed.
+        Err(crate::yaml::YamlError::DocumentStartBelowBlockScalar { offset, .. })
+            if first_token_surely_scans(&bytes[offset..]) =>
+        {
             bytes = &bytes[..offset];
             crate::yaml::YamlIndex::build_yq(bytes)
         }
@@ -32939,6 +32940,35 @@ fn decode_yaml_text<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Ok(v) => QueryResult::Owned(v),
         Err(e) => suppress_or_raise(e, optional),
     }
+}
+
+/// Whether go-yaml's scanner surely reads the token at the start of `rest`, a line at column 0 (#8239):
+/// a plain scalar that starts with a letter, a digit or a character no indicator takes, a flow
+/// bracket or comma, or a `-`, `?` or `:`. A quote, a property, an alias, a block scalar header, a
+/// directive, `@`, a backtick, a backslash and any non-ASCII byte are left out: some of those fail to
+/// scan, and yq's `from_yaml` fails with them.
+fn first_token_surely_scans(rest: &[u8]) -> bool {
+    rest.first().is_some_and(|&b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'?'
+                    | b':'
+                    | b'['
+                    | b']'
+                    | b'{'
+                    | b'}'
+                    | b','
+                    | b'_'
+                    | b'.'
+                    | b'/'
+                    | b'~'
+                    | b'('
+                    | b'='
+                    | b'+'
+                    | b'$'
+            )
+    })
 }
 
 /// Builtin: fromjson - parse JSON string to value

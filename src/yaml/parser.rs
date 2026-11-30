@@ -296,12 +296,6 @@ pub struct SemiIndex {
 /// cap must stay above that.
 const MAX_NESTING_DEPTH: usize = 128;
 
-/// The refusal of column-0 text below an empty block scalar on a later document's `---` line
-/// (`Parser::refuse_column0_text_below_marker_header`, #8239), told apart by `from_yaml`, which reads
-/// the first document alone as yq does and never reaches it.
-pub(crate) const DOCUMENT_START_BELOW_MARKER_BLOCK_SCALAR: &str =
-    "did not find expected <document start> (below an empty block scalar)";
-
 /// The markers `Parser::previous_line_key` walks past before the key a line opens with.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LineMarkers {
@@ -9688,7 +9682,10 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 && !Self::marker_prefix(&self.input[at..], b"---")
                 && !Self::marker_prefix(&self.input[at..], b"...")
             {
-                return Err(self.err_unexpected_char(at, DOCUMENT_START_BELOW_MARKER_BLOCK_SCALAR));
+                return Err(YamlError::DocumentStartBelowBlockScalar {
+                    offset: at,
+                    char: text::utf8::decode_char_at(self.input, at),
+                });
             } else {
                 return Ok(());
             }
