@@ -352,15 +352,24 @@ fn a_metadata_assignment_in_a_with_body_works_as_a_stage_among_others_7069() -> 
 }
 
 /// Behind a navigation that is not a path to one node the write is refused (#2679), where the build
-/// before the rewrite printed the input with an extra `0: null` entry for the same filters.
+/// before the rewrite printed the input with an extra `0: null` entry for the same filters. Behind
+/// `.[]` it runs on each node, as in yq (#8244).
 #[test]
 fn a_metadata_assignment_in_a_with_body_behind_a_navigation_is_refused_7069() -> Result<()> {
-    for (doc, filter) in [
-        ("- a: x\n- a: y\n", ".[] | with(.[0]; .a style=\"double\")"),
-        ("- a: x\n- a: y\n", ".. | .[0] |= (.a style=\"double\")"),
-    ] {
-        let (out, code) = run_yq_stdin(filter, doc, &[])?;
-        assert_eq!((out.as_str(), code), ("", 1), "{filter}");
-    }
+    let (out, code) = run_yq_stdin(
+        ".. | .[0] |= (.a style=\"double\")",
+        "- a: x\n- a: y\n",
+        &[],
+    )?;
+    assert_eq!((out.as_str(), code), ("", 1));
+    let (out, code) = run_yq_stdin(
+        ".[] | with(.[0]; .a style=\"double\")",
+        "- a: x\n- a: y\n",
+        &[],
+    )?;
+    assert_eq!(
+        (out.as_str(), code),
+        ("a: x\n0:\n  a: \"null\"\na: y\n0:\n  a: \"null\"\n", 0)
+    );
     Ok(())
 }
