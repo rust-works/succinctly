@@ -32992,7 +32992,10 @@ fn first_token_scans(rest: &[u8]) -> bool {
             !line[1..=header].contains(&b'0')
                 && (after.is_empty()
                     || (after.first().is_some_and(blank)
-                        && after.iter().find(|b| !blank(b)).is_none_or(|&b| b == b'#')))
+                        && after
+                            .iter()
+                            .find(|b| !blank(b))
+                            .map_or(true, |&b| b == b'#')))
         }
         Some(b'#' | b'%' | b'@' | b'`') => false,
         Some(&b) => b.is_ascii_graphic(),
