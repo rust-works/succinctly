@@ -36,10 +36,11 @@ fn run_inplace(flags: &[&str], filter: &str, texts: &[&str]) -> Result<(String, 
 fn assert_once(filter: &str, texts: &[&str], message: &str) -> Result<()> {
     let (stderr, code, after) = run_inplace(&["-i"], filter, texts)?;
     assert_eq!(
-        (stderr.as_str(), code, after.as_slice()),
-        (format!("Error: {message}\n").as_str(), 1, texts),
+        (stderr.as_str(), code),
+        (format!("Error: {message}\n").as_str(), 1),
         "{filter} over {texts:?}"
     );
+    assert_eq!(after, texts, "{filter}");
     Ok(())
 }
 
@@ -103,15 +104,14 @@ fn on_error_modes_8204() -> Result<()> {
     let (stderr, code, after) =
         run_inplace(&["-i", "--on-error=continue"], "error(.a|tostring)", &texts)?;
     assert_eq!(
-        (stderr.as_str(), code, after.as_slice()),
-        ("Error: 1\nError: 2\nError: 3\n", 1, texts.as_slice())
+        (stderr.as_str(), code),
+        ("Error: 1\nError: 2\nError: 3\n", 1)
     );
+    assert_eq!(after, texts);
     let (stderr, code, after) =
         run_inplace(&["-i", "--on-error=stop"], "error(.a|tostring)", &texts)?;
-    assert_eq!(
-        (stderr.as_str(), code, after.as_slice()),
-        ("Error: 1\n", 1, texts.as_slice())
-    );
+    assert_eq!((stderr.as_str(), code), ("Error: 1\n", 1));
+    assert_eq!(after, texts);
     Ok(())
 }
 
