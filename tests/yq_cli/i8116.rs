@@ -136,14 +136,26 @@ const WRITES: &[(&str, &str, &str)] = &[
     ),
     // #8149: a left side that selects nothing, and a right side that reads path context, over an
     // empty iteration and over scalars.
-    (TWO_BS, "select(.b == 9).r = error(\"x\")", "b: 2\n---\nb: 3\n"),
-    (TWO_BS, "(.. | select(. == 9)) = error(\"x\")", "b: 2\n---\nb: 3\n"),
+    (
+        TWO_BS,
+        "select(.b == 9).r = error(\"x\")",
+        "b: 2\n---\nb: 3\n",
+    ),
+    (
+        TWO_BS,
+        "(.. | select(. == 9)) = error(\"x\")",
+        "b: 2\n---\nb: 3\n",
+    ),
     (
         TWO_BS,
         ".zz[] = (.b | key | error(.))",
         "b: 2\nzz: []\n---\nb: 3\nzz: []\n",
     ),
-    ("5\n---\n6\n", ".r = ([.] | error(.[-1]) | key)", "5\n---\n6\n"),
+    (
+        "5\n---\n6\n",
+        ".r = ([.] | error(.[-1]) | key)",
+        "5\n---\n6\n",
+    ),
 ];
 
 #[test]

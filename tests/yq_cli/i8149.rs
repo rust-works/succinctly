@@ -18,7 +18,11 @@ const TWO_BS: &str = "b: 2\n---\nb: 3\n";
 const WRITES: &[(&str, &str, &str)] = &[
     // A left side that selects nothing.
     (TWO_BS, "select(.b == 9).r = error(\"x\")", TWO_BS),
-    ("5\n---\n6\n", "select(.b == 9).r = error(\"x\")", "5\n---\n6\n"),
+    (
+        "5\n---\n6\n",
+        "select(.b == 9).r = error(\"x\")",
+        "5\n---\n6\n",
+    ),
     (TWO_BS, "select(.b == 9).r += error(\"x\")", TWO_BS),
     (TWO_BS, "(.. | select(. == 9)) = error(\"x\")", TWO_BS),
     (
@@ -49,7 +53,11 @@ const WRITES: &[(&str, &str, &str)] = &[
         ".zz[] *= (.b | key | error(.))",
         "b: 2\nzz: []\n---\nb: 3\nzz: []\n",
     ),
-    ("5\n---\n6\n", ".r = ([.] | error(.[-1]) | key)", "5\n---\n6\n"),
+    (
+        "5\n---\n6\n",
+        ".r = ([.] | error(.[-1]) | key)",
+        "5\n---\n6\n",
+    ),
     // A left side that creates a key and then selects nothing still creates it.
     (
         TWO_BS,
@@ -149,9 +157,27 @@ const IN_PLACE: &[(&str, &str, &str, &str, i32)] = &[
         "a: 1\n---\nb: 2\n",
         0,
     ),
-    ("select(.b == 2).r = error(\"x\")", "b: 2\n", "b: 3\n", "b: 2\n", 1),
-    ("(.b | tag) = error(\"x\")", "b: 2 # c\n", "b: 3\n", "b: 2 # c\n", 1),
-    ("(.a | parent) = error(\"x\")", "b: 2 # c\n", "b: 3\n", "b: 2 # c\n", 1),
+    (
+        "select(.b == 2).r = error(\"x\")",
+        "b: 2\n",
+        "b: 3\n",
+        "b: 2\n",
+        1,
+    ),
+    (
+        "(.b | tag) = error(\"x\")",
+        "b: 2 # c\n",
+        "b: 3\n",
+        "b: 2 # c\n",
+        1,
+    ),
+    (
+        "(.a | parent) = error(\"x\")",
+        "b: 2 # c\n",
+        "b: 3\n",
+        "b: 2 # c\n",
+        1,
+    ),
 ];
 
 #[test]
@@ -161,8 +187,11 @@ fn an_in_place_eval_all_assignment_without_a_target_writes_the_documents_8149() 
         write!(first, "{first_text}")?;
         let mut second = NamedTempFile::new()?;
         write!(second, "{second_text}")?;
-        let (stdout, _stderr, code) =
-            run_yq_files(filter, &[first.path(), second.path()], &["--eval-all", "-i"])?;
+        let (stdout, _stderr, code) = run_yq_files(
+            filter,
+            &[first.path(), second.path()],
+            &["--eval-all", "-i"],
+        )?;
         assert_eq!((stdout.as_str(), code), ("", *exit), "{filter}");
         assert_eq!(std::fs::read_to_string(first.path())?, *after, "{filter}");
         assert_eq!(
