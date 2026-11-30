@@ -221,7 +221,7 @@ fn what_still_differs_from_yq_8199() -> Result<()> {
 fn jq_still_raises_the_right_side_8199() -> Result<()> {
     let (stdout, stderr, code) = run_jq_stdin_with_stderr(
         "(.zz[]? | select(. == 1)) = error(\"x\")",
-        "{\"b\":2}",
+        "{\"b\":2}\n",
         &["-c"],
     )?;
     assert_eq!(
