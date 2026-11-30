@@ -15592,6 +15592,9 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                         || output_encoder.is_some())),
             args.inplace,
         );
+        // #8219: `--eval-all` reads its documents through a rebuilt tree that keeps no alias and no
+        // custom tag, so a slice there cannot tell a `!!null` node from an alias to one.
+        jq::set_yq_slice_reads_node_tags(!args.eval_all);
     }
     // #7019: read before the #5450 fold below, which moves a navigation inside an array, and before
     // the `-o` encoder is piped on.
@@ -17103,7 +17106,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                     no_doc: output_config.no_doc,
                 })
             };
-            any_truthy |= !matches!(result, OwnedValue::Null | OwnedValue::Bool(false));
+            any_truthy |= !jq::yq_owned_no_match(result);
             let renamed = rename_trees
                 .as_ref()
                 .and_then(|trees| trees.get(i)?.as_ref());
@@ -17177,7 +17180,8 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             // matching `Self::for_source`'s own "nothing to match" arm.
             let null_input_output_config = output_config.for_source(&args, InputFormat::Yaml);
             for (at, result) in results.iter().enumerate() {
-                any_truthy |= !matches!(result, OwnedValue::Null | OwnedValue::Bool(false));
+                any_truthy |= !jq::yq_owned_no_match(result); // patchcov: coverage tolerate-line reason="unreachable: run_yq_inner clears args.null_input before this branch (#7052: -n runs as an empty stdin), so this --null-input route has no caller"
+
                 // #7053: the results of a null input are one document's.
                 write_split_result(
                     result,
@@ -17281,7 +17285,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                     // loop early (#791).
                     let halted_before_batch = sink.halted().is_some();
                     for (at, (result, comments)) in results.iter().enumerate() {
-                        any_truthy |= !matches!(result, OwnedValue::Null | OwnedValue::Bool(false));
+                        any_truthy |= !jq::yq_owned_no_match(result);
                         write_split_result(
                             result,
                             comments,
@@ -17338,7 +17342,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         .map(|(_, tree)| tree);
         for result in results {
             let split_separator = split_doc_state.write_separator(&mut writer, &output_config)?;
-            any_truthy |= !matches!(&result, OwnedValue::Null | OwnedValue::Bool(false));
+            any_truthy |= !jq::yq_owned_no_match(&result); // patchcov: coverage tolerate-line reason="unreachable: run_yq_inner clears args.null_input before this branch (#7052: -n runs as an empty stdin), so this --null-input route has no caller"
             output_value(
                 &mut writer,
                 &result,
@@ -17380,7 +17384,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             for result in results {
                 let split_separator =
                     split_doc_state.write_separator(&mut writer, &output_config)?;
-                any_truthy |= !matches!(&result, OwnedValue::Null | OwnedValue::Bool(false));
+                any_truthy |= !jq::yq_owned_no_match(&result);
                 output_value(
                     &mut writer,
                     &result,
@@ -17397,7 +17401,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 for result in results {
                     let split_separator =
                         split_doc_state.write_separator(&mut writer, &output_config)?;
-                    any_truthy |= !matches!(&result, OwnedValue::Null | OwnedValue::Bool(false));
+                    any_truthy |= !jq::yq_owned_no_match(&result);
                     output_value(
                         &mut writer,
                         &result,
@@ -17613,7 +17617,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             for result in results {
                 let split_separator =
                     split_doc_state.write_separator(&mut writer, &output_config)?;
-                any_truthy |= !matches!(&result, OwnedValue::Null | OwnedValue::Bool(false));
+                any_truthy |= !jq::yq_owned_no_match(&result);
                 output_value(
                     &mut writer,
                     &result,
