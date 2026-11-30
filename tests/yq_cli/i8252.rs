@@ -293,3 +293,114 @@ fn a_run_of_several_files_keeps_modes_and_links_8252() -> Result<()> {
     );
     Ok(())
 }
+
+/// main's answer, kept: a hard link to a file named before it is the same file, so its reading
+/// sees what the run wrote for the first name (`x: 3`, the program applied twice), as a file named
+/// twice does. yq reads both from the disk and writes both results into the first.
+#[cfg(unix)]
+#[test]
+fn a_hard_link_is_read_back_as_written_8252() -> Result<()> {
+    let dir = TempDir::new()?;
+    std::fs::write(dir.path().join("a.yml"), "x: 1\n")?;
+    std::fs::hard_link(dir.path().join("a.yml"), dir.path().join("b.yml"))?;
+    let output = Command::new(env!("CARGO_BIN_EXE_succinctly"))
+        .args(["yq", "-i", ".x += 1", "a.yml", "b.yml"])
+        .current_dir(dir.path())
+        .output()?;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(std::fs::read_to_string(dir.path().join("a.yml"))?, "x: 3\n");
+    assert_eq!(std::fs::read_to_string(dir.path().join("b.yml"))?, "x: 3\n");
+    Ok(())
+}
+
+/// A file named twice is written once, under the spelling it was first named by, so a write that
+/// fails names that spelling.
+#[cfg(unix)]
+#[test]
+fn a_failed_write_names_the_first_spelling_8252() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new()?;
+    let a = dir.path().join("a.yml");
+    std::fs::write(&a, "x: 1\n")?;
+    std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o444))?;
+    // A user who can write it anyway (root) has no failure to look at.
+    if std::fs::OpenOptions::new().append(true).open(&a).is_ok() {
+        return Ok(());
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_succinctly"))
+        .args(["yq", "-i", ".x += 1", "a.yml", "./a.yml"])
+        .current_dir(dir.path())
+        .output()?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.starts_with("Error: failed to write to file: a.yml\n"),
+        "{stderr}"
+    );
+    assert_eq!(std::fs::read_to_string(&a)?, "x: 1\n");
+    Ok(())
+}
+
+/// succinctly's own (`halt` is a jq extension yq does not have): `halt` still ends the run with its
+/// own exit status, 0, after an earlier file raised; the run writes no file now, where the files
+/// between the two used to be written.
+#[test]
+fn halt_after_an_error_writes_no_file_8252() -> Result<()> {
+    let files = [
+        ("a.yml", "err: true\n"),
+        ("b.yml", "x: 1\n"),
+        ("c.yml", "h: 1\n"),
+    ];
+    let got = run(
+        &[],
+        &[
+            "--jq-extensions",
+            "-i",
+            "with(select(.err); error(\"boom\")) | (if .h == 1 then halt else . end) | .y = 1",
+        ],
+        &files,
+        &["a.yml", "b.yml", "c.yml"],
+    )?;
+    assert_eq!((got.stderr.as_str(), got.code), ("Error: boom\n", Some(0)));
+    for (name, text) in files {
+        assert_eq!(got.read(name)?, text, "{name}");
+    }
+    Ok(())
+}
+
+/// succinctly's own: with nothing written, a file that cannot be written is never reached, so a
+/// run with an error and a later `halt` exits with the halt's 0 where the failed write made it 1.
+#[cfg(unix)]
+#[test]
+fn halt_after_an_error_does_not_reach_a_read_only_file_8252() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new()?;
+    let a = dir.path().join("a.yml");
+    std::fs::write(&a, "x: 0\n")?;
+    std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o444))?;
+    std::fs::write(dir.path().join("b.yml"), "x: {a: 1}\n")?;
+    std::fs::write(dir.path().join("c.yml"), "h: 1\n")?;
+    let output = Command::new(env!("CARGO_BIN_EXE_succinctly"))
+        .args([
+            "yq",
+            "--jq-extensions",
+            "-i",
+            ".t = (.x + 1) | (if .h == 1 then halt else . end)",
+            "a.yml",
+            "b.yml",
+            "c.yml",
+        ])
+        .current_dir(dir.path())
+        .output()?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert_eq!(
+        (stderr.as_str(), output.status.code()),
+        ("Error: !!int () cannot be added to a !!map ()\n", Some(0))
+    );
+    assert_eq!(std::fs::read_to_string(&a)?, "x: 0\n");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("b.yml"))?,
+        "x: {a: 1}\n"
+    );
+    Ok(())
+}

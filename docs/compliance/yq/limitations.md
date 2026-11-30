@@ -2968,6 +2968,9 @@ A failure to decode a value (`a: "bad \q escape"`) and an evaluator resource cap
 `--inplace` keeps going past an error as before (#1615).
 It prints only the first error the program raises, as yq does, since [#8204](https://github.com/rust-works/succinctly/issues/8204); the documents and files after it are still evaluated.
 Since [#8252](https://github.com/rust-works/succinctly/issues/8252) it writes no file from a run with an error anywhere in it, as yq does: every file's output waits until the run is over (`tests/yq_cli/i8252.rs`).
+`halt` and `halt_error` (`--jq-extensions`, which yq does not have) still end such a run with their own exit status, so a run where one file raised and a later one halts exits 0 for `halt` and writes no file, where the files between the two were written before #8252.
+A file the run cannot write is then never reached either, so with an error and a later `halt` such a run exits 0 where the failed write made it exit 1.
+A write that fails part-way (a read-only file among several) leaves the files written before it, as before; a file named more than once is written once, at its first place, with its last reading's output.
 `--on-error=continue|stop` is a succinctly extension (ADR-0018 rule 5, [#5507](https://github.com/rust-works/succinctly/issues/5507)), the flag `succinctly jq` has had since #5471.
 Without it nothing changes, and `stop` spells that default out.
 `continue` switches the stop-at-the-first-error rule off, since yq has no reference behaviour for carrying on: every document and file is evaluated on every route above and in `--split-exp`, every error is reported, and the exit code is 1 if any failed.
