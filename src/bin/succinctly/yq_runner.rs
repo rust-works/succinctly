@@ -9245,13 +9245,24 @@ fn raise_meta_writes_over_empty_list(stages: &[&Expr], sink: &mut ErrorSink) -> 
 /// where a write that did nothing would leave it. `None` when evaluating it failed, after
 /// reporting.
 fn meta_rhs_text(input: &OwnedValue, value: &Expr, sink: &mut ErrorSink) -> Option<String> {
+    meta_rhs_answer(input, value, sink).map(Option::unwrap_or_default)
+}
+
+/// [`meta_rhs_text`], telling a right side that gives no node at all (`Some(None)`: no output, or
+/// absent paths only) from one whose text is `""` (a container, an empty string), as a `|=`
+/// needs to (#8141).
+fn meta_rhs_answer(
+    input: &OwnedValue,
+    value: &Expr,
+    sink: &mut ErrorSink,
+) -> Option<Option<String>> {
     let reports_before = sink.report_count();
-    let nodes = meta_rhs_nodes(input, value, sink);
+    let (nodes, answered) = meta_rhs_nodes(input, value, sink);
     if sink.report_count() != reports_before {
         return None;
     }
     let Some(node) = nodes.into_iter().next() else {
-        return Some(String::new());
+        return Some(answered.then(String::new));
     };
     let results =
         evaluate_input(&node, &Expr::Builtin(Builtin::ToString), sink).unwrap_or_default();
@@ -9259,9 +9270,46 @@ fn meta_rhs_text(input: &OwnedValue, value: &Expr, sink: &mut ErrorSink) -> Opti
         return None;
     }
     match results.into_iter().next() {
-        Some(OwnedValue::String(s)) => Some(s.to_string()),
-        _ => Some(String::new()),
+        Some(OwnedValue::String(s)) => Some(Some(s.to_string())),
+        _ => Some(Some(String::new())),
     }
+}
+
+/// Whether a metadata `|=`'s right side reads its target's value and nothing else (#8141): no
+/// navigation, whose absent key yq reads as no node where this evaluation reads `null`, and no
+/// read of the node's position or metadata, which the value this pass evaluates it over does not
+/// carry. Literals, operators, `if`, interpolation, `error`, `select`, `tag`, `type`, `tostring`,
+/// `tonumber` and `length` over `.`, through pipes and unions.
+fn meta_rhs_reads_the_value_only(value: &Expr) -> bool {
+    !jq::walk::any_subexpr(value, &mut |e| {
+        !matches!(
+            e,
+            Expr::Identity
+                | Expr::Literal(_)
+                | Expr::Paren(_)
+                | Expr::Pipe(_)
+                | Expr::Comma(_)
+                | Expr::Arithmetic { .. }
+                | Expr::Negate(_)
+                | Expr::Compare { .. }
+                | Expr::And(..)
+                | Expr::Or(..)
+                | Expr::Not
+                | Expr::Alternative(..)
+                | Expr::If { .. }
+                | Expr::StringInterpolation(_)
+                | Expr::Error(_)
+                | Expr::Builtin(
+                    Builtin::Select(_)
+                        | Builtin::Tag
+                        | Builtin::Type
+                        | Builtin::ToString
+                        | Builtin::ToNumber
+                        | Builtin::Length
+                        | Builtin::NullLit
+                )
+        )
+    })
 }
 
 /// The outputs of a metadata write's right-hand side that yq reads as a node to take a text
@@ -9274,7 +9322,13 @@ fn meta_rhs_text(input: &OwnedValue, value: &Expr, sink: &mut ErrorSink) -> Opti
 /// that path is then looked up in `current`. Any other member (a literal, an arithmetic result)
 /// is always a node. Absentness does not survive a stage after the path (`.zz | tostring`), which
 /// reads as the text `null` here where yq writes nothing.
-fn meta_rhs_nodes(current: &OwnedValue, value: &Expr, sink: &mut ErrorSink) -> Vec<OwnedValue> {
+///
+/// The flag says whether any output was present, a container included (#8141).
+fn meta_rhs_nodes(
+    current: &OwnedValue,
+    value: &Expr,
+    sink: &mut ErrorSink,
+) -> (Vec<OwnedValue>, bool) {
     fn members<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
         match expr {
             Expr::Paren(inner) => members(inner, out),
@@ -9285,6 +9339,7 @@ fn meta_rhs_nodes(current: &OwnedValue, value: &Expr, sink: &mut ErrorSink) -> V
     let mut parts = Vec::new();
     members(value, &mut parts);
     let mut nodes = Vec::new();
+    let mut answered = false;
     for member in parts {
         let outputs = evaluate_input(current, member, sink).unwrap_or_default();
         let paths = evaluate_input_quiet(
@@ -9302,12 +9357,13 @@ fn meta_rhs_nodes(current: &OwnedValue, value: &Expr, sink: &mut ErrorSink) -> V
             let built_empty_mapping =
                 paths.is_none() && matches!(&output, OwnedValue::Object(map) if map.is_empty());
             let container = matches!(output, OwnedValue::Object(_) | OwnedValue::Array(_));
+            answered |= present;
             if present && (!container || built_empty_mapping) {
                 nodes.push(output);
             }
         }
     }
-    nodes
+    (nodes, answered)
 }
 
 /// A metadata write's `=` whose target names no node (`.r.x` over `r: 5`, `.zz[]`), when its right
@@ -9471,6 +9527,26 @@ fn resolve_one_meta_assign(
         // slot's old text (`a: 5 # x` + `.a line_comment |= . + "-suffix"`
         // => `# 5-suffix`, live-verified); a candidate the real evaluation
         // is about to create reads as `null` here, as it does there.
+        //
+        // #8141: a target the right side gives no node at all keeps yq's text as the target
+        // before it set it, `""` before the first, in every slot: `.[] line_comment |= select(.
+        // == 5)` over `a: 1` / `b: 5` / `c: 1` writes no comment on `a` and `# 5` on `b` and `c`.
+        // Only where that text is placed as any other: value targets, named in yq's order, a
+        // slot whose write takes any text it took once (not a head, foot or `comments` write,
+        // whose placement may refuse one), and a right side that reads the target's value alone
+        // ([`meta_rhs_reads_the_value_only`]), whose text before it is yq's.
+        let carries = !key_target
+            && !with_keys
+            && matches!(
+                slot,
+                WritableSlot::LineComment
+                    | WritableSlot::Style
+                    | WritableSlot::Tag
+                    | WritableSlot::Anchor
+                    | WritableSlot::Alias
+            )
+            && meta_rhs_reads_the_value_only(value);
+        let mut last = String::new();
         for (path, on_key) in paths {
             // A key node's own value is its text (`|=` binds `.` to it).
             let candidate = match (on_key, path.last()) {
@@ -9479,12 +9555,21 @@ fn resolve_one_meta_assign(
                     .cloned()
                     .unwrap_or(OwnedValue::Null),
             };
-            let Some(s) = meta_rhs_text(&candidate, value, sink) else {
+            let Some(answer) = meta_rhs_answer(&candidate, value, sink) else {
                 return false;
             };
             if sink.report_count() != reports_before {
                 return false;
             }
+            let s = match answer {
+                Some(s) if carries => {
+                    last.clone_from(&s);
+                    s
+                }
+                Some(s) => s,
+                None if carries => last.clone(),
+                None => String::new(),
+            };
             texts.push((path, on_key, s));
         }
     } else {
