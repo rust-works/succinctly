@@ -43436,8 +43436,8 @@ fn yq_assign_checked_first(path_expr: &Expr) -> bool {
 }
 
 /// Whether `path_expr` is tracked navigation whose last step before its first `select` is `..`,
-/// with no other `..` and no effect (#8199): `(.zz | .. | select(. == 1))`. yq creates the steps it walked
-/// before `..` (`zz: null`) when nothing passes the `select`.
+/// with no other `..` and no effect (#8199): `(.zz | .. | select(. == 1))`. yq creates the steps
+/// it walked before `..` (`zz: null`) when nothing passes the `select`.
 fn recurses_then_selects(path_expr: &Expr) -> bool {
     let mut stages = Vec::new();
     write_path_stages(path_expr, &mut stages);
