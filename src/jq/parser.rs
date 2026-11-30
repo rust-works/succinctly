@@ -3317,7 +3317,7 @@ fn unsplit_mixed_key_assign(stage: &Expr) -> Option<Expr> {
     for write in writes {
         match write {
             Expr::Assign { path, .. } | Expr::Update { path, .. } => {
-                branches.push((**path).clone())
+                branches.push((**path).clone());
             }
             _ => return None, // patchcov: coverage tolerate-line reason="unreachable: the split's writes are plain `=` or `|=` writes of chains (#8140)"
         }
