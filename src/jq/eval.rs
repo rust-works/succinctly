@@ -1602,7 +1602,7 @@ fn resolve_write_target<S: EvalSemantics>(
     let retried = resolve_dynamic_indexes::<S>(path_expr, doc, false);
     drop(guard);
     if matches!(&retried, Ok(paths) if paths.is_empty()) {
-        if let Some(created) = yq_filtered_target_creation::<S>(path_expr, doc) {
+        if let Some(created) = yq_filtered_target_creation::<S>(path_expr, doc, false) {
             return (retried, Some(created));
         }
     }
@@ -43262,9 +43262,12 @@ enum FilteredCreation {
 /// table in play (the write redirects through aliases first, [`alias_identity::redirect_paths`]), an
 /// iteration over a missing, `null` or scalar step (yq turns a missing step into `[]`, which the creation
 /// walk does not reproduce), or a failed walk.
+/// With `through_recurse` `NAV` may end in `..` ([`recurses_then_selects`], #8199), which creates
+/// nothing: the steps before it are created as without it.
 fn yq_filtered_target_creation<S: EvalSemantics>(
     path_expr: &Expr,
     pristine: &OwnedValue,
+    through_recurse: bool,
 ) -> Option<FilteredCreation> {
     // Where a walk of one navigation stage stands on one value.
     enum Slot<'v> {
@@ -43275,24 +43278,22 @@ fn yq_filtered_target_creation<S: EvalSemantics>(
         // Under a scalar: yq creates nothing there.
         Dead,
     }
-    // The stages of a pipe, flattened through the nested pipes and parentheses the parser builds
-    // for a postfix chain (`.a[]` is a pipe inside the pipe).
-    fn flatten<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
-        match e {
-            Expr::Paren(inner) => flatten(inner, out),
-            Expr::Pipe(stages) => stages.iter().for_each(|stage| flatten(stage, out)),
-            other => out.push(other),
-        }
-    }
     if alias_identity::active() {
         return None;
     }
     let mut stages = Vec::new();
-    flatten(path_expr, &mut stages);
+    flatten_pipe_stages(path_expr, &mut stages);
     let split = stages
         .iter()
         .position(|stage| matches!(**stage, Expr::Builtin(Builtin::Select(_))))?;
     let (nav, filters) = stages.split_at(split);
+    // #8199: a trailing `..` visits the slot it stands on and what is under it, creating nothing.
+    let nav = match nav.split_last() {
+        Some((last, before)) if through_recurse && matches!(**last, Expr::RecursiveDescent) => {
+            before
+        }
+        _ => nav,
+    };
     // #6902: what follows the first `select` is never walked, since nothing passed it, so a field,
     // an index or an iteration there (`(NAV | select(..)).x`) is as good as another `select`.
     if nav.is_empty()
@@ -43418,11 +43419,65 @@ fn yq_assign_noop_check<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 ) -> Result<YqAssignNoopCheck, EvalError> {
     // A dynamic path is only resolved ahead of the right side when yq tracks
     // every step of it; anything else keeps the caller's own route.
-    let resolvable_first = !needs_path_prepass(path_expr) || yq_assign_path_is_tracked(path_expr);
-    if S::TAG != EvalTag::Yq || !resolvable_first {
+    if S::TAG != EvalTag::Yq || !yq_assign_checked_first(path_expr) {
         return Ok(YqAssignNoopCheck::NotChecked);
     }
     let pristine = to_owned::<S, _>(input)?;
+    yq_assign_noop_check_owned::<S>(path_expr, pristine)
+}
+
+/// Whether [`yq_assign_noop_check`] resolves `path_expr` ahead of the right side: a static path, a
+/// dynamic one yq tracks every step of, or (#8199) navigation that ends in `..` before a `select`,
+/// which is answered there only when it resolves to no path.
+fn yq_assign_checked_first(path_expr: &Expr) -> bool {
+    !needs_path_prepass(path_expr)
+        || yq_assign_path_is_tracked(path_expr)
+        || recurses_then_selects(path_expr)
+}
+
+/// Whether `path_expr` is tracked navigation whose last step before its first `select` is `..`,
+/// with no other `..` and no effect (#8199): `(.zz | .. | select(. == 1))`. yq creates the steps it walked
+/// before `..` (`zz: null`) when nothing passes the `select`.
+fn recurses_then_selects(path_expr: &Expr) -> bool {
+    let mut stages = Vec::new();
+    flatten_pipe_stages(path_expr, &mut stages);
+    let Some(split) = stages
+        .iter()
+        .position(|stage| matches!(**stage, Expr::Builtin(Builtin::Select(_))))
+    else {
+        return false;
+    };
+    split >= 2
+        && matches!(stages[split - 1], Expr::RecursiveDescent)
+        && !super::eval_generic::has_an_effect(path_expr)
+        && stages.iter().enumerate().all(|(at, stage)| {
+            at == split - 1
+                || (!matches!(stage, Expr::RecursiveDescent) && yq_assign_path_is_tracked(stage))
+        })
+}
+
+/// The stages of a pipe, flattened through the nested pipes and parentheses the parser builds for
+/// a postfix chain (`.a[]` is a pipe inside the pipe).
+fn flatten_pipe_stages<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+    match e {
+        Expr::Paren(inner) => flatten_pipe_stages(inner, out),
+        Expr::Pipe(stages) => stages
+            .iter()
+            .for_each(|stage| flatten_pipe_stages(stage, out)),
+        other => out.push(other),
+    }
+}
+
+/// [`yq_assign_noop_check`] over an owned input, once it applies (#8199: the owned identity pipe
+/// asks it through [`yq_assign_rhs_skipped`]).
+fn yq_assign_noop_check_owned<S: EvalSemantics>(
+    path_expr: &Expr,
+    pristine: OwnedValue,
+) -> Result<YqAssignNoopCheck, EvalError> {
+    // #8199: `NAV | .. | select(..)` is answered here only when it resolves to no path.
+    let through_recurse = needs_path_prepass(path_expr)
+        && !yq_assign_path_is_tracked(path_expr)
+        && recurses_then_selects(path_expr);
     // A static path never actually evaluates `path_expr` --
     // `resolve_dynamic_indexes`'s own fast path is an unconditional
     // `Ok(vec![path_expr.clone()])` -- so it cannot fail; falling back to
@@ -43438,6 +43493,10 @@ fn yq_assign_noop_check<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         }));
     }
     let mut paths = match resolved {
+        // #8199: a path through `..` writes as the caller resolves it, only these paths reused.
+        Ok(paths) if through_recurse && !paths.is_empty() => {
+            return Ok(YqAssignNoopCheck::Continue { pristine, paths })
+        }
         Ok(paths) => paths,
         Err((_, escape)) if needs_path_prepass(path_expr) => {
             return Ok(YqAssignNoopCheck::Failed(escape))
@@ -43469,7 +43528,9 @@ fn yq_assign_noop_check<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // #4593: a path that navigates and then filters (`(.a[] | select(. > 5)) = v`) matched
         // nothing, so yq never reads the right side; it still created the steps it walked, which
         // the same creation walk the write uses reproduces.
-        if let Some(created) = yq_filtered_target_creation::<S>(path_expr, &pristine) {
+        if let Some(created) =
+            yq_filtered_target_creation::<S>(path_expr, &pristine, through_recurse)
+        {
             return Ok(YqAssignNoopCheck::Skip(match created {
                 FilteredCreation::Unchanged => pristine,
                 FilteredCreation::Created(doc) => doc,
@@ -44942,6 +45003,27 @@ pub(crate) fn yq_assign_rhs_unused<S: EvalSemantics>(path_expr: &Expr, input: &O
     paths
         .iter()
         .all(|path| yq_assign_classify(path, input).rhs_unused())
+}
+
+/// Whether yq never reads the right side of an assignment to the dynamic `path_expr` over `input`
+/// (#8199): [`yq_assign_noop_check`] answers it without one, as it does for `eval_assign`, since
+/// nothing passes a `select` (`(.zz[] | select(. == 1)) = (.b | key | error(.))` over `b: 2` is
+/// `b: 2` / `zz: []`). The owned identity pipe asks it, with [`yq_assign_rhs_unused`], before it
+/// evaluates a right side at its position. A left side that reads its own position or has an
+/// effect keeps the pipe's route.
+pub(crate) fn yq_assign_rhs_skipped<S: EvalSemantics>(
+    path_expr: &Expr,
+    input: &OwnedValue,
+) -> bool {
+    S::TAG == EvalTag::Yq
+        && needs_path_prepass(path_expr)
+        && yq_assign_checked_first(path_expr)
+        && !needs_path_context(path_expr)
+        && !super::eval_generic::has_an_effect(path_expr)
+        && matches!(
+            yq_assign_noop_check_owned::<S>(path_expr, input.clone()),
+            Ok(YqAssignNoopCheck::Skip(_))
+        )
 }
 
 /// Can resolving `expr` as an assignment's path produce a *second* path?

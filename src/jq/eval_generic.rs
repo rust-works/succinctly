@@ -27179,7 +27179,7 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
 /// clock (#8149): [`assign_together`] runs such a left side only as it did before. A pipe with one
 /// in any stage takes no [`YqListStage::Update`] (#8136, [`update_order_is_seen`]): that walk runs
 /// the targets in another order, and its left side again for an error.
-fn has_an_effect(path: &Expr) -> bool {
+pub(crate) fn has_an_effect(path: &Expr) -> bool {
     crate::jq::walk::any_subexpr(path, &mut |e| {
         matches!(
             e,
@@ -50665,8 +50665,11 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 // or only create what they walk, so neither does a prefetch of it: the write runs
                 // with a `null` it never reads (`.r[] = (.b | error(key))` over `r: null` is
                 // `r: []`, where `error` would raise).
+                // #8199: nor of one whose left side selects nothing, as `eval_assign` answers it
+                // (`(.zz[] | select(. == 1)) = (.b | key | error(.))` over `b: 2` is `zz: []`).
                 if assign.is_some_and(|(path, _, _)| {
                     super::eval::yq_assign_rhs_unused::<S>(path, &value)
+                        || super::eval::yq_assign_rhs_skipped::<S>(path, &value)
                 }) {
                     let mut unread = strip_parens(stage).clone();
                     if let Expr::Assign { value: rhs, .. }
