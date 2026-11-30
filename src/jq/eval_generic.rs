@@ -49760,7 +49760,9 @@ fn eval_map_family_positioned<S: EvalSemantics, V: DocumentValue>(
                     && matches!(family, MapFamily::MapValues)
                     && super::eval::yq_map_values_runs_later_members(
                         f,
-                        write_rhs.as_ref().is_some_and(|rhs| rhs.was_active()),
+                        write_rhs
+                            .as_ref()
+                            .is_some_and(super::eval::yq_write_rhs::Guard::was_active),
                     ) =>
             {
                 let later =
