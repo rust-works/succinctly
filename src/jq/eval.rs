@@ -43016,9 +43016,11 @@ pub fn enter_every_document_read_scope() -> EveryDocumentReadScope {
 /// The scope [`enter_every_document_read_scope`] opens; dropping it closes the scope.
 pub struct EveryDocumentReadScope(#[allow(dead_code)] super::eval_generic::EveryDocumentReadGuard);
 
-/// Tell yq's `map_values(f)` whether the document it runs over, or one of the `--eval-all` list,
-/// has an alias or may hold a merge key, until the returned guard is dropped (#8233). yq reads
-/// such a node as it is written, so `map_values` then keeps its first failing member's error.
+/// Tell yq's `map_values(f)` whether its documents have an alias or may hold a merge key (#8233).
+///
+/// Holds until the returned guard is dropped, for the document a run reads or the `--eval-all`
+/// list. yq reads such a node as it is written, so `map_values` then keeps its first failing
+/// member's error.
 ///
 /// The setting belongs to the calling thread, as the file-names table does.
 #[must_use = "the scope ends when the guard is dropped"]
