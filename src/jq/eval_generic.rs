@@ -3241,16 +3241,14 @@ fn yq_slices_to_empty_sequence<C: DocumentCursor, V: DocumentValue>(cursor: &C, 
 /// slice, printed `!!null []`, as no match. An explicit core tag decides alone (`!!null ''` is
 /// `!!null`, `!foo ~` is not); an alias node has no tag of its own, so it is not.
 fn yq_node_is_null_tagged<C: DocumentCursor, V: DocumentValue>(cursor: &C, value: &V) -> bool {
-    if cursor.is_alias() {
-        return false;
-    }
-    match cursor
-        .explicit_tag()
-        .filter(|tag| !crate::yaml::is_non_specific_tag(tag))
-    {
-        Some(tag) => crate::yaml::yq_tagged_no_match("", tag) == Some(true),
-        None => value.is_null(),
-    }
+    !cursor.is_alias()
+        && match cursor
+            .explicit_tag()
+            .filter(|tag| !crate::yaml::is_non_specific_tag(tag))
+        {
+            Some(tag) => crate::yaml::yq_tagged_no_match("", tag) == Some(true),
+            None => value.is_null(),
+        }
 }
 
 /// Whether `cursor` is a plain scalar go-yaml resolves to `!!timestamp` (`2001-12-14`,

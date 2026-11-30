@@ -17158,7 +17158,8 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             // matching `Self::for_source`'s own "nothing to match" arm.
             let null_input_output_config = output_config.for_source(&args, InputFormat::Yaml);
             for (at, result) in results.iter().enumerate() {
-                any_truthy |= !jq::yq_owned_no_match(result);
+                any_truthy |= !jq::yq_owned_no_match(result); // patchcov: coverage tolerate-line reason="unreachable: run_yq_inner clears args.null_input before this branch (#7052: -n runs as an empty stdin), so this --null-input route has no caller"
+
                 // #7053: the results of a null input are one document's.
                 write_split_result(
                     result,
@@ -17319,7 +17320,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         .map(|(_, tree)| tree);
         for result in results {
             let split_separator = split_doc_state.write_separator(&mut writer, &output_config)?;
-            any_truthy |= !jq::yq_owned_no_match(&result);
+            any_truthy |= !jq::yq_owned_no_match(&result); // patchcov: coverage tolerate-line reason="unreachable: run_yq_inner clears args.null_input before this branch (#7052: -n runs as an empty stdin), so this --null-input route has no caller"
             output_value(
                 &mut writer,
                 &result,

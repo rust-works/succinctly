@@ -30825,15 +30825,16 @@ mod yq_null_slice {
 
 /// What yq mode's read slice of a `!!null` node answers (#1065, #8219).
 ///
-/// An empty array, under the node rule the one [`yq_null_slice`] keeps. Only a route that holds the node's cursor asks, since
-/// only the cursor tells a `!!null` node from an alias to one or a custom-tagged `~` (both matches in
-/// yq); a slice of a null read from an owned value is a fresh empty array, as before.
+/// An empty array, under the node rule the one [`yq_null_slice`] keeps. Only a route that holds
+/// the node's cursor asks, since only the cursor tells a `!!null` node from an alias to one or a
+/// custom-tagged `~` (both matches in yq); a slice of a null read from an owned value is a fresh
+/// empty array, as before.
 pub(crate) fn yq_slice_of_null() -> OwnedValue {
     #[cfg(feature = "std")]
-    if yq_slice_marks_null() {
-        return yq_null_slice::ARRAY.with(OwnedValue::clone);
-    }
-    OwnedValue::array()
+    let marked = yq_slice_marks_null().then(|| yq_null_slice::ARRAY.with(OwnedValue::clone));
+    #[cfg(not(feature = "std"))]
+    let marked = None;
+    marked.unwrap_or_else(OwnedValue::array)
 }
 
 /// Whether `value` is still the slice of a `!!null` node, which yq's `-e` reads as no match while
