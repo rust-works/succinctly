@@ -4480,16 +4480,31 @@ impl<'a> Parser<'a> {
         Ok((items[0].clone(), replacement))
     }
 
-    /// The word at the cursor when it is yq's null literal in a case other than `null` (`Null`,
-    /// `NULL`, `nUlL`): yq's lexer reads the literal case-insensitively (#8182). Yq mode only:
-    /// `succinctly jq 'Null'` stays an undefined function.
-    fn yq_spelled_null(&self) -> Option<&'a str> {
-        let word = self.input.get(self.pos..self.pos + 4)?;
-        (self.mode == ParserMode::Yq
-            && word != "null"
-            && word.eq_ignore_ascii_case("null")
-            && self.matches_spelling(word))
-        .then_some(word)
+    /// Take yq's null literal at the cursor, whose first character is `c`, when it is spelled
+    /// other than `null`, recording the spelling in [`Self::spelled_nulls`]: `~` (#5456), or
+    /// `null` in another case (`Null`, `NULL`, `nUlL`), which yq's lexer reads
+    /// case-insensitively (#8182). Yq mode only, the caller's guard: `succinctly jq 'Null'` stays
+    /// an undefined function. Out of line, so the recursive primary-parse frame stays as it was.
+    #[inline(never)]
+    fn take_yq_spelled_null(&mut self, c: char) -> bool {
+        let len = if c == '~' {
+            1
+        } else {
+            match self.input.get(self.pos..self.pos + 4) {
+                Some(word)
+                    if word != "null"
+                        && word.eq_ignore_ascii_case("null")
+                        && self.matches_spelling(word) =>
+                {
+                    4
+                }
+                _ => return false,
+            }
+        };
+        self.spelled_nulls
+            .push(&self.input[self.pos..self.pos + len]);
+        self.pos += len;
+        true
     }
 
     /// Check if current position matches a keyword (followed by non-ident char).
@@ -6903,10 +6918,9 @@ impl<'a> Parser<'a> {
         spelled: &mut impl Iterator<Item = &'s str>,
     ) {
         match key {
+            // The caller checked the key holds as many nulls as `spelled` has spellings.
             Expr::Literal(lit @ Literal::Null) => {
-                if let Some(spelling) = spelled.next() {
-                    *lit = Literal::String(spelling.into());
-                }
+                *lit = Literal::String(spelled.next().unwrap_or_default().into());
             }
             Expr::Paren(inner) => Self::spell_null_literals_as_tilde(inner, spelled),
             Expr::Comma(branches) => {
@@ -7623,11 +7637,11 @@ impl<'a> Parser<'a> {
                 self.parse_postfix(expr)
             }
 
-            // #5456: yq's `~` is the null literal.
-            // It takes no postfix: yq answers `bad expression` for `~[0]` and `~.a`.
-            Some('~') if self.mode == ParserMode::Yq => {
-                self.spelled_nulls.push("~");
-                self.next();
+            // #5456: yq's `~` is the null literal, and so is `null` in another case, such as `Null`
+            // or `NULL` (#8182). It takes no postfix: yq answers `bad expression` for `~[0]`,
+            // `~.a` and `Null.a`. One arm for both, so the recursive frame holds no second
+            // literal (#2091's def-nesting canary).
+            Some(c) if self.mode == ParserMode::Yq && self.take_yq_spelled_null(c) => {
                 self.last_primary_is_term = true; // #3038: leaf Term
                 Ok(Expr::Literal(Literal::Null))
             }
@@ -7662,15 +7676,7 @@ impl<'a> Parser<'a> {
             // has the full history).
             Some(c) if is_ident_start_char(c) => {
                 let keyword_start = self.pos;
-                if let Some(spelling) = self.yq_spelled_null() {
-                    // #8182: yq's lexer reads `null` in any case, so `Null` and `NULL` are the
-                    // null literal too, which keeps the text it was written with. Like `~`, it
-                    // takes no postfix: yq answers `bad expression` for `Null.a` and `NULL[0]`.
-                    self.spelled_nulls.push(spelling);
-                    self.pos += spelling.len();
-                    self.last_primary_is_term = true; // #3038: leaf Term
-                    return Ok(Expr::Literal(Literal::Null));
-                } else if self.matches_keyword("null") {
+                if self.matches_keyword("null") {
                     self.consume_keyword("null");
                     // #2036: `null`/`true`/`false` are literal tokens in
                     // jq's own grammar, not shadowable identifier calls --
