@@ -25899,6 +25899,11 @@ enum YqListStage<'a> {
     /// error("x")'` raises `x`). The walk owns it only to see that list: over one with nodes the
     /// stage runs per node as before.
     MetaEmpty,
+    /// An update `L |= R` over a list of several entries that all carry `EvaluateTogether`, where
+    /// `L` has at most one target per entry ([`update_together`], #8136): real yq's
+    /// `assignUpdateOperator` resolves `L` over the whole list, then runs `R` at each target from
+    /// the last to the first and raises the first error it meets, the last target's.
+    Update,
 }
 
 /// Whether `stage` is a metadata write's `=` ([`YqListStage::MetaEmpty`]; not a key rename, not
@@ -25986,18 +25991,21 @@ fn assign_rhs_ignores_the_list(value: &Expr) -> bool {
 /// for `.a[]`/`.d[]` (iterating an absent node yields nothing) and for an
 /// empty prefix, which is every multi-element shape the sweep exercises.
 fn yq_list_stage(stages: &[Expr], together: bool) -> Option<(usize, YqListStage<'_>)> {
-    yq_list_stage_over(stages, together, true, false)
+    yq_list_stage_over(stages, together, 1, false)
 }
 
-/// [`yq_list_stage`] over a list that may be empty: `errors` is whether the list holds a node, the
-/// one list an [`YqListStage::Error`] is picked over, and `documents` whether it holds a document
+/// [`yq_list_stage`] over a list that may be empty: `entries` is how many entries the list holds (a
+/// list that holds a node is the one an [`YqListStage::Error`] is picked over, and one that holds
+/// several the one an [`YqListStage::Update`] is), and `documents` whether it holds a document
 /// `--eval-all` read, the one list a [`YqListStage::MetaEmpty`] is picked over.
 fn yq_list_stage_over(
     stages: &[Expr],
     together: bool,
-    errors: bool,
+    entries: usize,
     documents: bool,
 ) -> Option<(usize, YqListStage<'_>)> {
+    let errors = entries > 0;
+    let several = entries > 1;
     let mut together = together;
     let mut found: Option<(usize, YqListStage<'_>)> = None;
     for (i, stage) in stages.iter().enumerate() {
@@ -26094,6 +26102,26 @@ fn yq_list_stage_over(
                     found = Some((i, YqListStage::Assign));
                     break;
                 }
+                // #8136: an update with at most one target per entry and no effect in it, whose
+                // entries are run in yq's order only to pick the error it raises; one entry has no
+                // other order. A left side with several targets in an entry keeps the per-document
+                // route: within an entry the targets still run first to last, so the last entry's
+                // first target would raise where yq raises its last one. Nor before a `del()` the
+                // walk places, which reads the writes before it over the documents themselves
+                // ([`written_in_place`]), nor in a pipe any stage of which may have an effect
+                // ([`update_order_is_seen`]): a later `halt` would end the run before the error.
+                Expr::Update { path, .. }
+                    if several
+                        && super::eval::yields_at_most_one_value(path)
+                        && !stages.iter().any(update_order_is_seen)
+                        && !stages[i + 1..].iter().any(|later| {
+                            matches!(later, Expr::Builtin(Builtin::Del(target))
+                                if super::eval::yq_del_walks_together(target))
+                        }) =>
+                {
+                    found = Some((i, YqListStage::Update));
+                    break;
+                }
                 _ => {}
             }
             together = yq_stage_preserves_node(stage);
@@ -26166,8 +26194,7 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
     let together = !inputs.is_empty() && inputs.iter().all(|item| item.tag.together);
     // #8164: `--eval-all`'s documents carry where they were read from; nothing else here does.
     let documents = inputs.iter().any(|item| item.tag.origin.is_some());
-    let Some((at, kind)) = yq_list_stage_over(stages, together, !inputs.is_empty(), documents)
-    else {
+    let Some((at, kind)) = yq_list_stage_over(stages, together, inputs.len(), documents) else {
         // No stage left for the walk -- or one it declines (see
         // [`yq_list_stage`]) -- so back to the ordinary per-value pipe, which
         // is both lazy and identical to yq for every other operator: they all
@@ -26335,6 +26362,12 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
         }
         YqListStage::Assign => {
             match assign_together::<S, V>(&stages[at], &context, optional, cur) {
+                Ok(items) => items,
+                Err(flow) => return flow,
+            }
+        }
+        YqListStage::Update => {
+            match update_together::<S, V>(&stages[at], &context, optional, cur) {
                 Ok(items) => items,
                 Err(flow) => return flow,
             }
@@ -26967,7 +27000,7 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
     // could select differently when run again: both keep the route they had.
     let untargeted = list_error
         .as_ref()
-        .filter(|_| !left_side_has_an_effect(path))
+        .filter(|_| !has_an_effect(path))
         .map(|_| assignment_of_identity(stage));
     for (item, took) in context.iter().zip(created) {
         let alone = alone_of(item);
@@ -27069,8 +27102,10 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
 }
 
 /// Whether `path`, an assignment's left side, holds an effect or reads the input state or the
-/// clock (#8149): [`assign_together`] runs such a left side only as it did before.
-fn left_side_has_an_effect(path: &Expr) -> bool {
+/// clock (#8149): [`assign_together`] runs such a left side only as it did before. A pipe with one
+/// in any stage takes no [`YqListStage::Update`] (#8136, [`update_order_is_seen`]): that walk runs
+/// the targets in another order, and its left side again for an error.
+fn has_an_effect(path: &Expr) -> bool {
     crate::jq::walk::any_subexpr(path, &mut |e| {
         matches!(
             e,
@@ -27090,6 +27125,93 @@ fn left_side_has_an_effect(path: &Expr) -> bool {
             ) | Expr::NamespacedCall { .. }
         )
     })
+}
+
+/// Whether `stage`, in a pipe holding an update, may show the order the walk runs the update's
+/// entries in (#8136): it has an effect ([`has_an_effect`]: `halt` after the update would answer
+/// before the error, `debug` before it would print for documents main never reached), or it calls a
+/// function of the program's own, whose body may.
+fn update_order_is_seen(stage: &Expr) -> bool {
+    has_an_effect(stage)
+        || crate::jq::walk::any_subexpr(stage, &mut |e| {
+            matches!(e, Expr::FuncCall { .. } | Expr::DefCall { .. })
+        })
+}
+
+/// `L |= R` over a context list of several entries that all carry `EvaluateTogether` (#8136).
+///
+/// Real yq's `assignUpdateOperator` resolves `L` over the whole list first, then walks its targets
+/// from the last to the first, runs `R` at each and returns the first error it meets, so the last
+/// failing target's error wins over the documents' order (`yq ea '.r |= (.b | error(.))'` over
+/// `r: {b: 3}` / `r: {b: 4}` / `r: {b: 5}` raises `5`), and a later stage never runs (`.r |= (. +
+/// 1) | error("later")` raises the add's error). Captured against yq v4.53.3.
+///
+/// Each entry still runs the update on its own, once, as the per-document pipe ran it, but from the
+/// last entry to the first, stopping at the first that raises; the outputs keep the entries' order.
+/// `L` has at most one target in an entry ([`yq_list_stage`]), so that order is yq's.
+/// Since yq resolves `L` over every entry before it runs a right side, a stage at a time, an error
+/// of `L` wins: on that path alone, for each stage of `L` in turn, each entry up to the one that
+/// raised runs `L`'s stages so far `|= .`, whose right side cannot raise, and the first error is
+/// the answer (`.r.x |= error("rhs")` over `r: {x: 1}` / `r: [1]` / `r: {x: 2}` raises `cannot index
+/// array with 'x'`, and `.r.x |= error(.)` over `r: [1]` / `[1]` raises at `.r` over the second).
+fn update_together<S: EvalSemantics, V: DocumentValue>(
+    stage: &Expr,
+    context: &[YqContextItem<V>],
+    optional: bool,
+    cur: &core::cell::Cell<YqContextTag>,
+) -> Result<Vec<YqContextItem<V>>, Flow> {
+    // Through the per-value pipe, as the entries ran before: the split would find this very stage
+    // at its head again (`built_once`).
+    let run = |stage: &Expr, item: &YqContextItem<V>| -> Result<Vec<YqContextItem<V>>, Control> {
+        cur.set(item.tag);
+        let mut rest = RestPipe::of_tail(RestTail::unowned(core::slice::from_ref(stage)));
+        let mut out: Vec<YqContextItem<V>> = Vec::new();
+        let mut stray: Option<Control> = None;
+        let flow = run_yq_stages_over_item::<S, V>(&mut rest, item, optional, &mut |result| {
+            match yq_context_item::<_, S>(result, item.tag) {
+                Ok(entry) => {
+                    out.push(entry);
+                    Demand::Continue
+                }
+                Err(control) => stop_with_escape(&mut stray, control),
+            }
+        });
+        match (stray, flow) {
+            (Some(control), _) | (None, Flow::Escaped(control)) => Err(control),
+            (None, Flow::Exhausted | Flow::Stopped { .. }) => Ok(out),
+        }
+    };
+    let mut written: Vec<Vec<YqContextItem<V>>> = vec_with_capacity(context.len());
+    for (at, item) in context.iter().enumerate().rev() {
+        match run(stage, item) {
+            Ok(results) => written.push(results),
+            Err(raised) => {
+                let Expr::Update { path, .. } = stage else {
+                    // patchcov: coverage tolerate reason="unreachable: yq_list_stage selects only an Expr::Update as an update stage (#8136)"
+                    unreachable!("yq_list_stage selects only an update as an update stage")
+                    // patchcov: coverage end
+                };
+                // Each step of `L` in turn over the entries up to this one (the later ones ran in
+                // full), as yq resolves a pipe a stage at a time.
+                let mut steps: Vec<Expr> = Vec::new();
+                yq_flatten_pipe_stages(core::slice::from_ref(&**path), &mut steps);
+                for upto in 1..=steps.len() {
+                    let left_side = Expr::Update {
+                        path: Box::new(match upto {
+                            1 => steps[0].clone(),
+                            _ => Expr::Pipe(steps[..upto].to_vec().into()),
+                        }),
+                        filter: Box::new(Expr::Identity),
+                    };
+                    for earlier in &context[..=at] {
+                        run(&left_side, earlier).map_err(Flow::Escaped)?;
+                    }
+                }
+                return Err(Flow::Escaped(raised));
+            }
+        }
+    }
+    Ok(written.into_iter().rev().flatten().collect())
 }
 
 /// `stage`, an assignment [`assign_together`] runs, with `.` for its right side (#8149).
