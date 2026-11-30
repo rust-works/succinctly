@@ -27224,11 +27224,21 @@ fn update_together<S: EvalSemantics, V: DocumentValue>(
                 // `2`, the first entry's `b`, before the last entry's `a`.
                 let mut branches: Vec<&Expr> = Vec::new();
                 union_branches(path, &mut branches);
-                // Not over documents with an alias, whose targets may be one node yq writes once (the
-                // per-document replay declines them too).
+                // Not over a document whose targets may stand under one aliased node
+                // ([`yq_targets_may_share_a_node`](super::eval::yq_targets_may_share_a_node)), as
+                // the per-document replay declines them too.
                 if branches.len() > 1
                     && matches!(raised, Control::Error(_))
-                    && !super::eval::alias_identity::active()
+                    && !context.iter().any(|item| match &item.node {
+                        YqContextNode::Cursor(c) => to_owned_cursor::<S, _>(c)
+                            .map_or(true, |doc| {
+                                super::eval::yq_targets_may_share_a_node::<S>(path, &doc)
+                            }),
+                        YqContextNode::Owned(doc) => {
+                            super::eval::yq_targets_may_share_a_node::<S>(path, doc)
+                        }
+                        YqContextNode::Value(_) => true,
+                    })
                 {
                     let mut states = context.to_vec();
                     for branch in branches.into_iter().rev() {

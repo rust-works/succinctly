@@ -267,6 +267,13 @@ fn recorded_updates_keep_the_first_target_8209() -> Result<()> {
     assert_raises(".y[(\"p\", \"q\")] |= error(.)", NESTED, &[], "7")?;
     // A right side that reads `parent` (yq `true`, `q` already written).
     assert_raises(".y[] |= ((. == 8) // error(parent.q))", NESTED, &[], "8")?;
+    // Targets under two equal containers, which may be one aliased node (yq `1.x`).
+    assert_raises(
+        "(.[0].x, .[1].x) |= error(path | join(\".\"))",
+        "[{x: 1}, {x: 1}]\n",
+        &[],
+        "0.x",
+    )?;
     // A document with an alias (yq `x`, the alias's name).
     assert_raises("(.a, .b) |= error(.)", "a: &x 1\nb: *x\n", &[], "1")?;
     // A right side that is a write, which `with(p; f)` may have been parsed into (yq `5`, and `4`

@@ -43926,7 +43926,10 @@ fn yq_last_failing_target<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             |step| matches!(unwrap_path_component(step).0, Expr::Index { idx, .. } if *idx < 0),
         )
     };
-    if targets.len() < 2 || targets.iter().any(counts_from_the_end) {
+    if targets.len() < 2
+        || targets.iter().any(counts_from_the_end)
+        || yq_concrete_targets_may_share_a_node(&targets, &doc)
+    {
         return None;
     }
     let mut untouched = true;
@@ -43957,6 +43960,65 @@ fn yq_last_failing_target<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         }
     }
     None
+}
+
+/// Whether two of `L`'s targets in `doc` may stand under one node of the YAML text (#8209): an
+/// alias makes the anchored node a member of two parents, and yq writes and names it as the
+/// anchor's (`(.a.x, .b.x) |= error(path | join("."))` over `a: &m {x: 1}` / `b: *m` raises
+/// `a.x`), where the value here holds two copies. The anchor is not seen here, so two non-empty
+/// containers on the targets' ways down at different paths with equal values count as one; a
+/// replay keeps the forward error for them, as for an `L` whose paths cannot be named
+/// ([`concrete_update_paths`]). More than 256 containers count as shared too.
+pub(crate) fn yq_targets_may_share_a_node<S: EvalSemantics>(
+    path_expr: &Expr,
+    doc: &OwnedValue,
+) -> bool {
+    match concrete_update_paths::<S>(path_expr, doc) {
+        Some(targets) => yq_concrete_targets_may_share_a_node(&targets, doc),
+        None => true,
+    }
+}
+
+fn yq_concrete_targets_may_share_a_node(targets: &[Expr], doc: &OwnedValue) -> bool {
+    let mut seen: Vec<(Vec<Expr>, &OwnedValue)> = Vec::new();
+    for target in targets {
+        let mut steps = Vec::new();
+        push_path_components(&mut steps, target);
+        let mut at = doc;
+        for (depth, step) in steps.iter().enumerate().take(steps.len().saturating_sub(1)) {
+            let next = match (unwrap_path_component(step).0, at) {
+                (Expr::Field(name), OwnedValue::Object(map)) => map.get(name.as_str()),
+                (Expr::Index { idx, .. }, OwnedValue::Array(items)) => {
+                    usize::try_from(*idx).ok().and_then(|at| items.get(at))
+                }
+                _ => None,
+            };
+            let Some(next) = next else { break };
+            at = next;
+            let container = match at {
+                OwnedValue::Object(map) => !map.is_empty(),
+                OwnedValue::Array(items) => !items.is_empty(),
+                _ => false,
+            };
+            if !container {
+                continue;
+            }
+            let prefix = &steps[..=depth];
+            if seen
+                .iter()
+                .any(|(other, value)| other.as_slice() != prefix && *value == at)
+            {
+                return true;
+            }
+            if seen.len() >= 256 {
+                return true;
+            }
+            if !seen.iter().any(|(other, _)| other.as_slice() == prefix) {
+                seen.push((prefix.to_vec(), at));
+            }
+        }
+    }
+    false
 }
 
 /// Evaluate `value_expr` once, keeping every output instead of collapsing
