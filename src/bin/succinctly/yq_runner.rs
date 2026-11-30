@@ -3255,6 +3255,18 @@ fn evaluate_yaml_direct_filtered(
             let mut doc_results = Vec::new();
             let mut local_idx = 0;
             let errors_before = sink.program_error_count();
+            // #8244: the documents this run evaluates, for whether each takes the node-by-node route.
+            let _route = close_filtering_nav_route_unless_all(
+                expr,
+                need_comments,
+                std::iter::successors(docs.uncons_cursor(), |(_, rest)| rest.uncons_cursor())
+                    .enumerate()
+                    .filter(|(i, _)| match doc_filter {
+                        Some((target_doc, global_offset)) => global_offset + i == target_doc,
+                        None => true,
+                    })
+                    .map(|(_, (cursor, _))| cursor),
+            );
             while let Some((cursor, rest)) = docs.uncons_cursor() {
                 // Check if this document should be evaluated
                 let should_eval = match doc_filter {
@@ -11409,29 +11421,11 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
         }
         // #8244: the same for a navigation that answers nodes by iterating or selecting
         // (`.[] | .x = 1`, `..|select(tag == "!!seq") | .[0] = 9`): the rest runs on each node it
-        // answers, as the document that node is ([`navigated_nodes`] says which answers qualify).
-        // A run that reports anything (`.x = 1` on a sequence) is dropped for the route below,
-        // which reports it as it always has: yq prints none of the outputs before the failure.
-        //
-        // Not a `style` write on a document with an explicit tag: yq stops printing a `!!seq` or
-        // `!!map` it sets a style on, which a write anywhere here does not follow, so it stays
-        // refused as before.
-        let restyles_a_tag = |rest: &Expr| {
-            cursor.index().has_explicit_tags()
-                && jq::walk::any_subexpr(rest, &mut |e| {
-                    matches!(
-                        e,
-                        Expr::MetaAssign {
-                            slot: MetaSlot::Style,
-                            ..
-                        }
-                    )
-                })
-        };
-        if let Some((nav, rest)) =
-            split_leading_filtering_nav(expr).filter(|(_, rest)| !restyles_a_tag(rest))
-        {
-            if let Some(navigated) = navigated_nodes(&nav, cursor) {
+        // answers, as the document that node is ([`filtering_nav_route`] says when). A run that
+        // reports anything (`.x = 1` on a sequence) is dropped for the route below, which reports
+        // it as it always has: yq prints none of the outputs before the failure.
+        if FILTERING_NAV_ROUTE_OPEN.with(Cell::get) {
+            if let Some((rest, navigated)) = filtering_nav_route(cursor, expr) {
                 let mut scratch = ErrorSink::silent();
                 let mut out = Vec::with_capacity(navigated.len());
                 for node in navigated {
@@ -11531,6 +11525,87 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
         }
     }
     Ok(out)
+}
+
+thread_local! {
+    /// Whether the node-by-node route of #8244 may answer the documents of the current run: one
+    /// run takes it for every document or for none ([`close_filtering_nav_route_unless_all`]).
+    static FILTERING_NAV_ROUTE_OPEN: Cell<bool> = const { Cell::new(true) };
+}
+
+/// Keeps [`FILTERING_NAV_ROUTE_OPEN`] as one run of documents set it, and opens it again when the
+/// run ends.
+struct FilteringNavRouteScope;
+
+impl Drop for FilteringNavRouteScope {
+    fn drop(&mut self) {
+        FILTERING_NAV_ROUTE_OPEN.with(|open| open.set(true));
+    }
+}
+
+/// Close the node-by-node route of #8244 for this run of documents unless it answers each of them
+/// (`documents`, the ones the run evaluates): a run that mixed it with the whole-document route
+/// would print some documents as yq does and the others as before, which `-i` would write. Only a
+/// program of that shape pays for the check.
+fn close_filtering_nav_route_unless_all<'a, W: AsRef<[u64]> + Clone + 'a>(
+    expr: &Expr,
+    need_comments: bool,
+    documents: impl IntoIterator<Item = YamlCursor<'a, W>>,
+) -> FilteringNavRouteScope {
+    let open = !(need_comments || writes_tag(expr))
+        || split_leading_filtering_nav(expr).is_none()
+        || documents
+            .into_iter()
+            .all(|document| filtering_nav_route(document, expr).is_some());
+    FILTERING_NAV_ROUTE_OPEN.with(|cell| cell.set(open));
+    FilteringNavRouteScope
+}
+
+/// The rest of `expr` after its iterating or selecting navigation, and the nodes that navigation
+/// answers on `cursor`, when the node-by-node route of #8244 answers this document: the shape
+/// [`split_leading_filtering_nav`] takes, on a document with no alias, with every node
+/// [`navigated_nodes`] accepts, and with no right side that reads the node it writes into
+/// ([`writes_only_closed_values`]). Not a `style` write on a document with an explicit tag: yq
+/// stops printing a `!!seq` or `!!map` it sets a style on, which no route here follows, so it stays
+/// refused as before.
+fn filtering_nav_route<'a, W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'a, W>,
+    expr: &Expr,
+) -> Option<(Expr, Vec<YamlCursor<'a, W>>)> {
+    if cursor.index().has_aliases() {
+        return None;
+    }
+    let (nav, rest) = split_leading_filtering_nav(expr)?;
+    let restyles = || {
+        jq::walk::any_subexpr(&rest, &mut |e| {
+            matches!(
+                e,
+                Expr::MetaAssign {
+                    slot: MetaSlot::Style,
+                    ..
+                }
+            )
+        })
+    };
+    if !writes_only_closed_values(&rest) || (cursor.index().has_explicit_tags() && restyles()) {
+        return None;
+    }
+    let nodes = navigated_nodes(&nav, cursor)?;
+    Some((rest, nodes))
+}
+
+/// Whether every value `rest` assigns is a closed literal (`.x = 1`, `.y += 2`, `.c line_comment =
+/// "n"`): a right side such as `.` reads the node the write goes into, which yq has already
+/// changed in place when it reads it (`.w = .` nests the written node in itself), so it is left to
+/// the whole-document route. An update's filter reads its own target, which is the same here.
+fn writes_only_closed_values(rest: &Expr) -> bool {
+    !jq::walk::any_subexpr(rest, &mut |e| match e {
+        Expr::Assign { value, .. }
+        | Expr::CompoundAssign { value, .. }
+        | Expr::AlternativeAssign { value, .. }
+        | Expr::MetaAssign { value, .. } => !is_closed_literal(value),
+        _ => false,
+    })
 }
 
 /// The nodes `nav` answers on `cursor`, each a node of the document that carries its own

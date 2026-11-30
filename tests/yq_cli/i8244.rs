@@ -168,12 +168,25 @@ fn an_effect_is_not_repeated_8244() -> Result<()> {
 /// The shapes this route leaves alone keep their earlier output: a navigation that answers a
 /// computed value (an absent key's `null`), the same node twice, or nodes inside one another (yq
 /// writes them in place, so the outer one shows the inner writes), and a sequence item with a
-/// comment after its `-`. A restyle of a node with a core tag (`!!seq`) stays refused, since yq
+/// comment after its `-`. So do a right side that reads the node it writes into (`.w = .`), and
+/// every document of a run where one document is such a shape: a run never mixes the two routes,
+/// so `-i` writes either yq's output or the earlier one. A restyle of a node with a core tag
+/// (`!!seq`) stays refused, since yq
 /// stops printing the tag it sets a style on.
 #[test]
 fn the_shapes_left_on_the_old_route_8244() -> Result<()> {
     let unchanged: &[(&str, &str, &str)] = &[
         ("(.a, .zz) | .x = 1", "a: {b: 1}\n", "b: 1\nx: 1\nx: 1\n"),
+        (
+            "first(.[]) | .w = .",
+            "[{a: 1}, [1, 2], 3]\n",
+            "a: 1\nw:\n  a: 1\n  w: null\n",
+        ),
+        (
+            "..|select(tag==\"!!seq\") | .x? = 9",
+            "a: [1]\n---\na: {b: 1}\n---\n- [1]\n- {c: 2}\n",
+            "- 1\n---\n- - 1\n- c: 2\n- 1\n",
+        ),
         (
             "(.a, .a) | .x |= 1",
             "a: {b: 1}\n",
@@ -198,9 +211,16 @@ fn the_shapes_left_on_the_old_route_8244() -> Result<()> {
             "{filter} over {input:?}"
         );
     }
-    let (stdout, stderr, code) =
-        run_yq_stdin_with_stderr(".[] | . style = \"flow\"", "s: !!seq [1, 2]\n", &[])?;
-    assert_eq!((stdout.as_str(), code), ("", 1));
-    assert!(stderr.contains("metadata assignment"), "{stderr}");
+    for (filter, input) in [
+        (".[] | . style = \"flow\"", "s: !!seq [1, 2]\n"),
+        (
+            "..|select(tag==\"!!map\") | .x line_comment = \"c\"",
+            "a: [1]\n---\na: {b: 1}\n---\n- [1]\n- {c: 2}\n",
+        ),
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, input, &[])?;
+        assert_eq!((stdout.as_str(), code), ("", 1), "{filter}");
+        assert!(stderr.contains("metadata assignment"), "{filter}: {stderr}");
+    }
     Ok(())
 }
