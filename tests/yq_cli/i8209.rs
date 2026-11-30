@@ -107,6 +107,30 @@ fn a_right_side_that_raises_nowhere_on_the_way_back_keeps_its_error_8209() -> Re
     )
 }
 
+/// yq's `with(p; f)` runs its targets from the first to the last, with or without `--eval-all`;
+/// succinctly parses it into `p |= f`, so the first target still raises there.
+#[test]
+fn with_keeps_the_first_target_8209() -> Result<()> {
+    for filter in [
+        "with(.[]; error(.))",
+        "with(.[]; . |= error(.))",
+        "with(.[]; (. == 4) // error(.))",
+        "with(.[]; . as $v | error($v))",
+        "with(.[]; error(.) | .c = 1)",
+    ] {
+        assert_raises(filter, AB, &[], "1")?;
+        assert_raises(filter, TWO, &["--eval-all"], "1")?;
+    }
+    Ok(())
+}
+
+/// A binding in the right side that is not a write runs at the last target first too.
+#[test]
+fn a_binding_body_raises_its_last_failing_target_8209() -> Result<()> {
+    assert_raises(".[] |= (. as $v | error($v))", AB, &[], "5")?;
+    assert_raises(".[] |= (. as $v | error($v))", TWO, &["--eval-all"], "4")
+}
+
 /// `(input, filter, args, output)`: an update that raises nowhere answers as before.
 const WRITES: &[(&str, &str, &[&str], &str)] = &[
     (
@@ -211,6 +235,10 @@ fn recorded_updates_keep_the_first_target_8209() -> Result<()> {
     assert_raises(".y[] |= ((. == 8) // error(parent.q))", NESTED, &[], "8")?;
     // A document with an alias (yq `x`, the alias's name).
     assert_raises("(.a, .b) |= error(.)", "a: &x 1\nb: *x\n", &[], "1")?;
+    // A right side that is a write, which `with(p; f)` may have been parsed into (yq `5`, and `4`
+    // under `--eval-all`).
+    assert_raises(".[] |= (. |= error(.))", AB, &[], "1")?;
+    assert_raises("(.a, .b) |= (. = error(.))", TWO, &["--eval-all"], "1")?;
     Ok(())
 }
 
