@@ -15167,7 +15167,19 @@ fn parse_error_detection(bytes: &[u8], start: usize, stream: bool) -> usize {
                 Kind::UnexpectedCharacter {
                     expected: "string key",
                     ..
-                } => non_string_key_fault(bytes, at, stream),
+                } => {
+                    // #7987: a container in key position was read again from its own bracket, by
+                    // the validator, whose depth limit is not jq's and counted none of the
+                    // containers around it: `{` then 256 `[` is refused by jq at the last `[`, and
+                    // `{` then 255 `[` closed by 255 `]` and `}` at the `}`. jq's parser reads the
+                    // value from its first byte; the end of the input when it meets no fault.
+                    if stream {
+                        non_string_key_fault(bytes, at, stream)
+                    } else {
+                        jq::jq_stream_fault_offset(&bytes[start..])
+                            .map_or(bytes.len(), |offset| start + offset)
+                    }
+                }
                 Kind::ControlCharacter { .. }
                 | Kind::InvalidEscape { .. }
                 | Kind::InvalidUnicodeEscape { .. }
@@ -31687,6 +31699,30 @@ mod tests {
         ] {
             assert_eq!(parse_error_detection(bytes, 0, false), plain, "{bytes:?}");
             assert_eq!(parse_error_detection(bytes, 0, true), stream, "{bytes:?}");
+        }
+    }
+
+    /// #7987: a container in key position is read by jq's parser from the value's first byte, where
+    /// the validator, read again from the inner bracket, stopped at its own depth limit: `{` then 256
+    /// `[` is refused at the last `[` (jq 1.7.1's `line 1, column 257`), and `{"a":{` then 255 `[` at
+    /// its last (`column 260`). `--stream`'s parser refuses the bracket where it opens.
+    #[test]
+    fn parse_error_detection_counts_the_depth_around_a_container_key_7987() {
+        let deep = |front: &[u8], brackets: usize| [front, &vec![b'['; brackets]].concat();
+        for (bytes, plain, stream) in [
+            (deep(b"{", 256), 256, 1),
+            (deep(b"{\"a\":{", 255), 259, 6),
+            // A bracket short of the limit runs to the end of input (jq: `at EOF`), or is closed and
+            // refused at the `}` (`Objects must consist of key:value pairs at line 1, column 512`).
+            (deep(b"{", 255), 256, 1),
+            (
+                [deep(b"{", 255), vec![b']'; 255], b"}\n3".to_vec()].concat(),
+                511,
+                1,
+            ),
+        ] {
+            assert_eq!(parse_error_detection(&bytes, 0, false), plain);
+            assert_eq!(parse_error_detection(&bytes, 0, true), stream);
         }
     }
 
