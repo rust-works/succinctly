@@ -318,3 +318,32 @@ fn test_mixed_comma_with_a_missing_key_parent_keeps_the_earlier_answer_8140() ->
     assert_eq!(std::fs::read_to_string(path)?, "a: 1\nm:\n  x: q\n");
     Ok(())
 }
+
+/// Shapes that reach the less common steps of the split (#8140), over a commented document, both
+/// printed and rewritten in place: a parenthesised step in a key branch, a key branch under an index
+/// the sequence lacks (the earlier answer: yq pads the sequence and creates `q: null`), a slice write
+/// followed by a parenthesised pipe (no split), a value branch through a slice that creates its
+/// parenthesised prefix, and negative number names. Every row but the second is yq's answer.
+#[test]
+fn test_mixed_comma_less_common_steps_8140() -> Result<()> {
+    let doc = "# head\na: 1 # ca\nt: 2 # ct\nm:\n  x: 1 # cx\ns:\n  - a: 1 # sa\n  - a: 3\n";
+    for (filter, printed, in_place) in [
+        ("(.a, (.m) | .x | key) = \"q\"", "# head\na: q # ca\nt: 2 # ct\nm:\n  q: 1 # cx\ns:\n  - a: 1 # sa\n  - a: 3\n", "# head\na: q # ca\nt: 2 # ct\nm:\n  q: 1 # cx\ns:\n  - a: 1 # sa\n  - a: 3\n"),
+        ("(.a, .s[5].a | key) = \"q\"", "# head\na: q # ca\nt: 2 # ct\nm:\n  x: 1 # cx\ns:\n  - a: 1 # sa\n  - a: 3\n", "# head\na: q # ca\nt: 2 # ct\nm:\n  x: 1 # cx\ns:\n  - a: 1 # sa\n  - a: 3\n"),
+        (".s[0:1][0].a = 1 | (.m | .x)", "1\n", "1\n"),
+        ("((.n) | .s[0:1][0].a, .t | key) = \"q\"", "# head\na: 1 # ca\nq: 2 # ct\nm:\n  x: 1 # cx\ns:\n  - a: 1 # sa\n  - a: 3\nn:\n  s: null\n", "# head\na: 1 # ca\nq: 2 # ct\nm:\n  x: 1 # cx\ns:\n  - a: 1 # sa\n  - a: 3\nn:\n  s: null\n"),
+        ("(.a, .t | key) = -1", "# head\na: -1 # ca\n-1: 2 # ct\nm:\n  x: 1 # cx\ns:\n  - a: 1 # sa\n  - a: 3\n", "# head\na: -1 # ca\n-1: 2 # ct\nm:\n  x: 1 # cx\ns:\n  - a: 1 # sa\n  - a: 3\n"),
+        ("(.a, .t | key) = -01", "# head\na: -01 # ca\n-01: 2 # ct\nm:\n  x: 1 # cx\ns:\n  - a: 1 # sa\n  - a: 3\n", "# head\na: -01 # ca\n-01: 2 # ct\nm:\n  x: 1 # cx\ns:\n  - a: 1 # sa\n  - a: 3\n"),
+        ("(.a, .t | key) |= -1", "# head\na: -1 # ca\n-1: 2 # ct\nm:\n  x: 1 # cx\ns:\n  - a: 1 # sa\n  - a: 3\n", "# head\na: -1 # ca\n-1: 2 # ct\nm:\n  x: 1 # cx\ns:\n  - a: 1 # sa\n  - a: 3\n"),
+    ] {
+        let mut file = NamedTempFile::new()?;
+        file.write_all(doc.as_bytes())?;
+        let path = file.path().to_str().expect("utf-8 temp path");
+        let (out, code) = run_yq_file(filter, path, &[])?;
+        assert_eq!((out.as_str(), code), (printed, 0), "{filter}");
+        let (out, code) = run_yq_file(filter, path, &["-i"])?;
+        assert_eq!((out.as_str(), code), ("", 0), "{filter} -i");
+        assert_eq!(std::fs::read_to_string(path)?, in_place, "{filter} -i");
+    }
+    Ok(())
+}
