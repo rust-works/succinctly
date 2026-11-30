@@ -1202,6 +1202,53 @@ fn is_plain_literal(expr: &Expr) -> bool {
     }
 }
 
+/// The value branches and the `(PATH | key)` branches' paths of an assignment target that is a
+/// comma mixing the two, as yq reads `(.a, .t | key) = "q"` (a pipe binds tighter than `,`):
+/// `.a` and `(.t | key)` (#8140). yq writes the value to each value branch and renames the key
+/// of each key branch's member. `None` keeps the ordinary reading: a target that is not a comma,
+/// a comma with no key branch, a value branch that is not plain navigation (fields, indexes,
+/// slices and iterations), or a right side that is not a single scalar literal.
+///
+/// The literal is what makes the split exact: yq evaluates the right side once per target,
+/// against the document as the earlier targets left it, so a right side that reads the document
+/// (`(.t | key, .u) = .t`) sees a renamed member where a split would not; and a literal scalar
+/// written over a value branch leaves no mapping under it for a key branch below it to rename,
+/// as yq's write detaches that key node.
+fn yq_mixed_key_comma(target: &Expr, value: &Expr) -> Option<(Vec<Expr>, Vec<Expr>)> {
+    fn branches<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
+        match expr {
+            Expr::Paren(inner) => branches(inner, out),
+            Expr::Comma(items) => items.iter().for_each(|item| branches(item, out)),
+            other => out.push(other),
+        }
+    }
+    fn navigation(expr: &Expr) -> bool {
+        match expr {
+            Expr::Field(_) | Expr::Index { .. } | Expr::Slice { .. } | Expr::Iterate => true,
+            Expr::Paren(inner) => navigation(inner),
+            Expr::Pipe(stages) => stages.iter().all(navigation),
+            _ => false,
+        }
+    }
+    if !matches!(super::eval::unwrap_paren(value), Expr::Literal(_)) {
+        return None;
+    }
+    let mut all = Vec::new();
+    branches(target, &mut all);
+    if all.len() < 2 {
+        return None;
+    }
+    let (mut values, mut keys) = (Vec::new(), Vec::new());
+    for branch in all {
+        match branch.key_node_prefix() {
+            Some(prefix) => keys.push(prefix),
+            None if navigation(branch) => values.push(branch.clone()),
+            None => return None,
+        }
+    }
+    (!keys.is_empty()).then_some((values, keys))
+}
+
 /// yq's `with(PATH; BODY)` and `PATH |= (BODY)` whose body assigns metadata, as the pipe-stage
 /// form that already works (#7069): every stage of the body with `PATH` put in front of its target,
 /// in the same order. `with(.a.b; . = "new" | . style="double")` is `.a.b = "new" | .a.b
@@ -13734,6 +13781,11 @@ impl<'a> Parser<'a> {
     /// assignment parser keeps one `Expr`-sized local.
     fn assign_or_rename_key(&self, left: Expr, value: Expr, is_update: bool) -> Expr {
         let target = Self::fold_sum_or_merge_key(left);
+        if self.mode == ParserMode::Yq {
+            if let Some((values, keys)) = yq_mixed_key_comma(&target, &value) {
+                return self.split_mixed_key_assign(values, keys, value, is_update);
+            }
+        }
         if self.mode == ParserMode::Yq && target.key_node_prefix().is_some() {
             return Expr::MetaAssign {
                 target: Box::new(target),
@@ -13762,6 +13814,39 @@ impl<'a> Parser<'a> {
             Some((writes, target)) => Expr::pipe(vec![writes, build(target, value)]),
             None => build(target, value),
         }
+    }
+
+    /// `(V1, V2, (K1 | key), ...) = LITERAL` (or `|=`), a comma target that mixes value branches with
+    /// key branches ([`yq_mixed_key_comma`]), as the value write followed by the key rename:
+    /// `(V1, V2) = LITERAL | ((K1, ...) | key) = LITERAL` (#8140). yq writes and renames nodes it
+    /// found before any write, so a value written to a member and its key renamed both land (`(.t,
+    /// .t | key) = "q"` is `q: q`), and a key renamed above a written value keeps that value (`(.m |
+    /// key, .m.x) = "q"` is `q: {x: q}`): writing first and renaming by path after gives the same.
+    /// Each half is the ordinary write of its own target, slices included: a branch through a slice
+    /// result writes or renames nothing, as yq's copy of that result takes it (#8106).
+    #[inline(never)]
+    fn split_mixed_key_assign(
+        &self,
+        values: Vec<Expr>,
+        keys: Vec<Expr>,
+        value: Expr,
+        is_update: bool,
+    ) -> Expr {
+        let rename = Expr::MetaAssign {
+            target: Box::new(Expr::pipe(vec![
+                Expr::Paren(Box::new(Expr::comma(keys))),
+                Expr::Builtin(Builtin::Key),
+            ])),
+            slot: MetaSlot::KeyName,
+            value: Box::new(value.clone()),
+            is_update,
+        };
+        if values.is_empty() {
+            return rename;
+        }
+        let write =
+            self.assign_or_rename_key(Expr::Paren(Box::new(Expr::comma(values))), value, is_update);
+        Expr::pipe(vec![write, rename])
     }
 
     /// An `op=` update of `left` (`+=`, `*=`, ...), with yq's update-or-create idiom read as yq does
