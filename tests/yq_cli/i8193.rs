@@ -158,6 +158,63 @@ fn write_in_place(filter: &str, input: &str) -> Result<String> {
     Ok(std::fs::read_to_string(file.path())?)
 }
 
+/// The edges of where the alias table is read (#8193).
+#[test]
+fn the_edges_of_the_alias_rule_8193() -> Result<()> {
+    for (filter, input, expected) in [
+        // A sequence merged over an alias under `d` takes the shell of each item.
+        (
+            r#".m *=?d {"a": [{"z": 1}]}"#,
+            ISSUE,
+            "x: &x\n  b: 9\nm:\n  a:\n    - {}\n  k: 1\n",
+        ),
+        // A key the mapping lacks is not created, beside one that takes the shell.
+        (
+            r#".m *=? {"zz": 1, "a": {"b": 2}}"#,
+            ISSUE,
+            "x: &x\n  b: 9\nm:\n  a: {}\n  k: 1\n",
+        ),
+        // A target the merge creates: the document is no longer the one read, as yq writes too.
+        (
+            r#".zz *=? {"a": {"b": 1}}"#,
+            ISSUE,
+            "x: &x\n  b: 9\nm:\n  a: *x\n  k: 1\nzz: {}\n",
+        ),
+        // `+` with a sequence in the right side keeps the earlier answer; yq writes `a: {}`.
+        (
+            r#".m *=?+ {"a": {"b": 1}, "q": [5]}"#,
+            ISSUE,
+            "x: &x\n  b: 9\nm:\n  a:\n    b: 1\n  k: 1\n",
+        ),
+        // A target that is itself an alias keeps the earlier answer; yq raises
+        // `cannot multiply  with !!map`.
+        (
+            r#".m.a *=? {"b": {"c": 2}}"#,
+            ISSUE,
+            "x: &x\n  b: 9\nm:\n  a:\n    b: {}\n  k: 1\n",
+        ),
+    ] {
+        let (stdout, code) = run_yq_stdin(filter, input, &[])?;
+        assert_eq!(
+            (stdout.as_str(), code),
+            (expected, 0),
+            "{filter} over {input:?}"
+        );
+    }
+    // A merged member inside a sequence item under `d` is not created either (read as JSON, the
+    // merge being printed expanded here).
+    let (stdout, code) = run_yq_stdin(
+        r#".m *=?d {"l": [{"b": 5, "c": 2}]}"#,
+        "x: &x\n  b: 9\nm:\n  l:\n    - <<: *x\n      c: 1\n",
+        &["-o", "json", "-I", "0"],
+    )?;
+    assert_eq!(
+        (stdout.as_str(), code),
+        ("{\"x\":{\"b\":9},\"m\":{\"l\":[{\"b\":9,\"c\":2}]}}\n", 0)
+    );
+    Ok(())
+}
+
 #[test]
 fn an_alias_takes_the_shell_of_an_existing_keys_merge_8193() -> Result<()> {
     for (filter, input, expected) in ROWS {
