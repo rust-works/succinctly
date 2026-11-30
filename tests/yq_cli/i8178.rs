@@ -83,7 +83,7 @@ fn a_later_file_prints_no_header_8178() -> Result<()> {
         ("\nb: 2\n", "a: 1\nb: 2\n", "a: 1\n---\nb: 2\n"),
         ("\n\nb: 2\n", "a: 1\nb: 2\n", "a: 1\n---\nb: 2\n"),
         (
-            "--- # c\nb: 2\n",
+            "---\n# c\nb: 2\n",
             "a: 1\n# c\nb: 2\n",
             "a: 1\n---\n# c\nb: 2\n",
         ),
@@ -156,7 +156,7 @@ fn inplace_writes_a_later_file_with_no_header_8178() -> Result<()> {
     check_inplace(
         &["ea", "-i", "-N"],
         ".",
-        &[A, "--- # c\nb: 2\n"],
+        &[A, "# c\n---\nb: 2\n"],
         "a: 1\n# c\nb: 2\n",
     )
 }
@@ -174,18 +174,18 @@ fn unwrap_scalar_false_prints_a_scalar_roots_head_comment_8178() -> Result<()> {
     check(&["-N"], ". = 6", &[bom], "6\n")
 }
 
-/// The flags that read every file with no header, or none, are unchanged.
+/// `--header-preprocess=false`, which reads every file with no header, and runs without `--eval-all`
+/// are unchanged.
 #[test]
 fn flags_that_set_the_header_rule_are_unchanged_8178() -> Result<()> {
-    for flag in ["--header-preprocess=false", "--front-matter=process"] {
-        check(
-            &["ea", "-N", flag],
-            ".",
-            &[A, "# c\nb: 2\n"],
-            "a: 1\n# c\nb: 2\n",
-        )?;
-    }
-    Ok(())
+    check(
+        &["ea", "-N", "--header-preprocess=false"],
+        ".",
+        &[A, "# c\nb: 2\n"],
+        "a: 1\n# c\nb: 2\n",
+    )?;
+    // Without `--eval-all` every file has its header set aside, as in yq.
+    check(&["-N"], ".", &[A, "# c\n\nb: 2\n"], "a: 1\n# c\n\nb: 2\n")
 }
 
 /// Shapes that keep the route they had, each answered as before #8178. A second marker ahead of
@@ -220,6 +220,13 @@ fn shapes_that_keep_their_route_8178() -> Result<()> {
     check(wrap, ".", &["# h\n", "\nb: 2\n"], "# h\n\nb: 2\n")?;
     // yq prints `a: 1` and `b: 2`.
     check(wrap, ".", &[A, "\nb: 2\n"], "a: 1\n\nb: 2\n")?;
+    // yq prints `# d` above `b: 2`: a comment beside a later file's marker is lost, as before.
+    check(
+        &["ea", "-N"],
+        ".",
+        &[A, "# c\n--- # d\nb: 2\n"],
+        "a: 1\n# c\nb: 2\n",
+    )?;
     // yq writes `--- | t` for the second document.
     check_inplace(
         &["ea", "-i", "-N"],
