@@ -5596,7 +5596,7 @@ fn eval_single<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     // as `eval_pipe`'s own `to_owned` does (#1755).
                     Item::Borrowed(v) => match to_owned::<S, _>(&v) {
                         Ok(v) => out.push(v),
-                        Err(e) => return stop_with_escape(&mut stray, Control::Error(e)),
+                        Err(e) => return stop_with_escape(&mut stray, Control::Error(e)), // patchcov: coverage tolerate-line reason="untestable: eval.rs runs a yq pipe over its re-indexed copy of a value already decoded, so the node decodes"
                     },
                     Item::Owned(v) => out.push(v),
                 }
@@ -15568,16 +15568,6 @@ pub(crate) fn eval_each_owned_front_doors<S: EvalSemantics>(
     optional: bool,
     sink: &mut dyn FnMut(OwnedValue) -> Demand,
 ) -> Option<Flow> {
-    // #8111: before any door that would run the pipe once per value.
-    if S::TAG == EvalTag::Yq {
-        if let Expr::Pipe(stages) = unwrap_paren(expr) {
-            if super::eval_generic::yq_owned_pipe_walks::<S>(stages) {
-                return Some(super::eval_generic::eval_yq_walked_owned_pipe::<S>(
-                    stages, input, optional, sink,
-                ));
-            }
-        }
-    }
     if let Some(flow) = eval_each_owned_fast_path::<S>(expr, input, optional, sink) {
         return Some(flow);
     }
