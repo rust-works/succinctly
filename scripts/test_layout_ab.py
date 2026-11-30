@@ -15,6 +15,7 @@ import importlib.util
 import io
 import os
 import pathlib
+import re
 import stat
 import sys
 import tempfile
@@ -153,6 +154,18 @@ class ArmConsistency(unittest.TestCase):
         self.assertEqual(own, "seeds over own link B/A: B +23.56%, A -0.73%, gap +24.29%")
         self.assertTrue(any(line.startswith("UNRESOLVED B/A: the arms' seeded links sit 24.3% apart") for line in lines),
                         lines)
+        unresolved = [line for line in lines if line.startswith("UNRESOLVED")][0]
+        self.assertTrue(unresolved.endswith("keep these binaries and follow " + layout_ab.RUNBOOK), unresolved)
+
+    def test_the_runbook_the_flag_names_exists(self):
+        # The UNRESOLVED line is the only pointer to what to do next (#8087 was closed on it), so a
+        # renamed heading must fail here rather than leave the flag pointing nowhere.
+        path, anchor = layout_ab.RUNBOOK.split("#")
+        root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+        with open(os.path.join(root, path)) as f:
+            headings = [line.lstrip("#").strip() for line in f if line.startswith("#")]
+        slugs = {re.sub(r"[^a-z0-9 -]", "", h.lower()).replace(" ", "-") for h in headings}
+        self.assertIn(anchor, slugs)
 
     def test_an_offset_both_arms_share_is_not_flagged(self):
         # rg7: both arms' seeds read 23% over their own links; the paired B/A cancels it.

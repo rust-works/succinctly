@@ -1477,15 +1477,76 @@ binary in #7960) the row is reported `UNRESOLVED`, and neither reading is a resu
 `re_match_g` at 100 MB once read plain -9.29% and paired +12.84%: B's four pad seeds all sat 23.6%
 over B, A's within 1% of A, while the same pair's 10 MB cell (plain and paired) and its M4 Pro
 cells put the change at -5% to -9%. Rebuilt twice, the commit showed it once at 10 MB instead and
-once not at all, so it belongs to one build or run, not to a seed; its cause is open. Across 192 cells of the ADR-0031
-runs, the arms' gap exceeded 10% in that cell only. A row whose two arms' seeds sit together far
-from their own links (both +23% in another run of the same row) is not flagged, since the pairing
-cancels it.
+once not at all, so it belongs to one build or run, not to a seed; its cause is unknown, and
+[the next section](#when-layout-abpy-reports-unresolved-8087) is what to do when the flag fires
+again. Across 192 cells of the ADR-0031 runs, the arms' gap exceeded 10% in that cell only. A row
+whose two arms' seeds sit together far from their own links (both +23% in another run of the same
+row) is not flagged, since the pairing cancels it.
 
 **What it does not cover.** Padding and shuffling are two ways of moving code, not every way a
 change moves it: a change that moves the hot block itself, or its alignment against large pages,
 may fall outside both. The result is the change's effect averaged over layouts, not its effect in
 the one layout that ships.
+
+#### When `layout-ab.py` reports UNRESOLVED (#8087)
+
+The one case so far was never explained: by the time it was studied its binaries had been deleted,
+and two later builds of the same commit, in other directories, did not show it. #8087 was closed
+on this section, so the next time the flag fires, the binaries in hand are the reproducer. Work
+through these steps before cleaning up.
+
+1. **Report neither reading for the row.** List it as unresolved with its plain figure, its paired
+   figure and the gap. The run's other rows stand.
+2. **Keep the binaries.** Copy every binary of the cell, and the saved links
+   (`SUCCINCTLY_LINK_SAVE_DIR`), somewhere no cleanup step removes, and say where in the issue
+   (step 8). In #8087, rebuilding the same commit lost the effect twice.
+3. **Re-run the cell with the same binaries** and another `--order-seed`. On Linux, also check
+   with `cmp` that the slow arm's unseeded link is byte-identical to
+   `scripts/link-order/relink.py <save-dir> <out>` with no seed, as the method expects.
+   - If the flag clears, it came from the run, not the files. Record the box's state (other jobs,
+     load, uptime) in the issue and stop.
+   - If it holds, the files carry it. Go on.
+4. **Find the odd binary.** The arm whose seeds-over-own-link figure is far from 0 is the one that
+   moved. Within it, either its unseeded link is the outlier and its seeds agree with each other
+   (#8087's case), or one seed is. From here on, time that binary against one normal binary of
+   the same arm, interleaved, and nothing else.
+5. **Copy test.** `cp` the slow binary to a new file and time the copy against the original.
+   The bytes are the same but the file's pages are new in the page cache. If the copy is fast, the
+   cause is where the file's pages landed, not its code. This was one of #8087's two open suspects,
+   and it takes a minute.
+6. **Instruction counts.** Count both binaries with `valgrind --tool=cachegrind` (or
+   `scripts/perf-ab.py`). If `Ir` is equal, the difference is microarchitectural, as rule 9 reads
+   it. If `Ir` differs, the binaries do not run the same code, which a relink should never cause.
+   Compare their sections (`readelf -SW`) and symbols (`nm -n`).
+7. **Counters and placement.**
+   - Linux: `perf stat -r 5 -e cycles,instructions,branch-misses,L1-icache-load-misses,iTLB-load-misses`
+     on both. terminus is a WSL2 VM (`uname -r` ends in `microsoft-standard-WSL2`) with no `perf`
+     installed; installing it changes a shared box, so ask its owner, and WSL2 may not expose the
+     hardware counters at all. `valgrind --tool=cachegrind --cache-sim=yes` runs there. It simulates
+     I1, D1 and LL misses at each binary's real addresses, but not the op cache or the branch
+     predictor.
+   - macOS: `xcrun xctrace record --template "CPU Counters" --launch -- <binary> jq ...`.
+   - Placement: take the hottest symbols from a profile and compare their addresses modulo 32, 64
+     and 4096 between the slow and the normal binary (`nm -n`). For a regex row, include
+     Oniguruma's tables (`OnigEncAsciiCtypeTable`, `EncLen_UTF8`, `CR_Word`). In #8087 those were
+     32-byte aligned in every binary.
+8. **File an issue** that names #8087. Give the cell (row, input size, box, mode), each arm's
+   seeds-over-own-link figure, where the binaries are kept, and what steps 3 to 7 found.
+
+Already ruled out in #8087, so not worth re-checking on the same evidence:
+
+| Candidate                                       | Evidence                                                                                    |
+|-------------------------------------------------|---------------------------------------------------------------------------------------------|
+| The relink is not cargo's binary                | The unseeded relink was byte-identical to cargo's link                                      |
+| Paging, RSS or THP                              | Peak RSS, minor and major faults and context switches were equal across all six binaries    |
+| Padding undoes the link-order packing           | lld keeps the order and pads about 1.5 KB across the 1,512 ordered functions                |
+| Hot Oniguruma tables straddle a line or a page  | All 32-byte aligned; one relink of the eight put one table across a page                    |
+| One seed, or pad mode itself                    | Four seeds were slow by the same 24-26%, and the same seeds were normal in the next build   |
+
+Two suspects remained open. One is the page-cache placement of a freshly written binary, which
+step 5 tests. The other is the build directory, which changes symbol hashes and the embedded path
+bytes, so a rebuild elsewhere is a different binary. To test it, build the commit twice in one path
+and once in another, check with `cmp` which outputs are identical, and time them.
 
 ### Building both halves on a remote box
 
