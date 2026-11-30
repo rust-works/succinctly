@@ -2127,6 +2127,19 @@ pub mod alias_identity {
                     }
                     break;
                 }
+                Expr::Slice { .. } => {
+                    // #8139: a member of a slice's result is a copy, but a path that goes on
+                    // through an alias or a merged member inside it reaches the anchored node.
+                    if let Some(collapsed) =
+                        collapse_slice_member(&components, i, &prefix, doc, table, opts)
+                    {
+                        for path in collapsed {
+                            redirect_components(path, doc, table, opts, hops, out);
+                        }
+                        return;
+                    }
+                    break;
+                }
                 _ => break,
             }
             i += 1;
@@ -2161,6 +2174,150 @@ pub mod alias_identity {
             }
         }
         out.push(rebuild(components));
+    }
+
+    /// `components` with the run of slices at `at` and the index after it collapsed into the
+    /// document position of the member they name, when the rest of the path leaves that member
+    /// through an alias or a merged member (#8139). yq builds a slice's result as a copy
+    /// (`sliceArrayOperator`'s `CreateReplacement`), but the copy of an alias still points at its
+    /// anchored node, and a merged member is still the merge source's node, so over `x: &x {a: 1}`
+    /// / `s: [*x]` yq writes `x.a` for `.s[0:1][0].a = 5` (and for `.s[0:1][0:1][0].a = 5`, a copy
+    /// of the copy). A write that stays in the copy (`.s[0:1][0] = 5`, `.s[0:1][1].b = 7` over a
+    /// plain member) changes nothing in yq, and `None` keeps the slice for it, which writes
+    /// nothing here either.
+    ///
+    /// The collapsed path is the member's own position, so [`redirect_components`] then sends it
+    /// to the anchor exactly as it does a path that never went through a slice. An iteration in
+    /// place of the index collapses only where every member of the slice reaches an anchored node
+    /// (and only where `opts` fans an iteration out): a member that stays in the copy can still
+    /// raise in yq, or run an update body, which a path left out would not. Only fields and
+    /// indexes the document resolves are walked between the member and the alias; any other step
+    /// keeps the slice.
+    fn collapse_slice_member(
+        components: &[Expr],
+        at: usize,
+        prefix: &[OwnedValue],
+        doc: &OwnedValue,
+        table: &AliasTable,
+        opts: Redirect,
+    ) -> Option<Vec<Vec<Expr>>> {
+        let mut node = Some(doc);
+        for step in prefix {
+            node = child(node, step);
+        }
+        let Some(OwnedValue::Array(items)) = node else {
+            return None;
+        };
+        // Each slice of the run slices the one before it, so its bounds read against that
+        // result's length, and its start is an offset into it.
+        let (mut offset, mut len, mut next) = (0, items.len(), at);
+        while let (Expr::Slice { start, end, .. }, _) = unwrap_path_component(components.get(next)?)
+        {
+            let range = crate::jq::slice::literal_slice_range(*start, *end, len);
+            offset += range.start;
+            len = range.len();
+            next += 1;
+        }
+        let len = i64::try_from(len).ok()?;
+        let offset = i64::try_from(offset).ok()?;
+        let (step, optional) = unwrap_path_component(&components[next]);
+        let members: Vec<i64> = match step {
+            Expr::Index { idx, .. } => {
+                let rel = if *idx < 0 { *idx + len } else { *idx };
+                if !(0..len).contains(&rel) {
+                    return None;
+                }
+                vec![offset + rel]
+            }
+            Expr::Iterate if opts.fan_out_iterate && len > 0 => (offset..offset + len).collect(),
+            _ => return None,
+        };
+        let rest = &components[next + 1..];
+        let mut out = vec_with_capacity(members.len());
+        for member in members {
+            let mut position = prefix.to_vec();
+            position.push(OwnedValue::Int(member));
+            if !leaves_copy(
+                child(node, &OwnedValue::Int(member)),
+                position,
+                rest,
+                doc,
+                table,
+                opts,
+            ) {
+                return None;
+            }
+            let index = Expr::Index {
+                idx: member,
+                key: None,
+            };
+            let mut collapsed = components[..at].to_vec();
+            collapsed.push(if optional {
+                Expr::Optional(Box::new(index))
+            } else {
+                index
+            });
+            collapsed.extend(rest.iter().cloned());
+            out.push(collapsed);
+        }
+        Some(out)
+    }
+
+    /// The child `step` names under `value`, borrowed.
+    fn child<'v>(value: Option<&'v OwnedValue>, step: &OwnedValue) -> Option<&'v OwnedValue> {
+        match (value?, step) {
+            (OwnedValue::Object(map), OwnedValue::String(name)) => map.get(&**name),
+            (OwnedValue::Array(items), OwnedValue::Int(idx)) => {
+                items.get(usize::try_from(*idx).ok()?)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `rest`, walked from the slice member `node` at `position`, passes through an alias
+    /// position (before its last step, or at it where `opts` redirects a terminal alias) or
+    /// reaches a merged member: the point where yq's walk leaves the slice's copy for the
+    /// document's own node, as [`redirect_components`] decides for a path with no slice.
+    fn leaves_copy(
+        mut node: Option<&OwnedValue>,
+        mut position: Vec<OwnedValue>,
+        rest: &[Expr],
+        doc: &OwnedValue,
+        table: &AliasTable,
+        opts: Redirect,
+    ) -> bool {
+        for i in 0..=rest.len() {
+            if i > 0 {
+                let step = match unwrap_path_component(&rest[i - 1]).0 {
+                    Expr::Field(name) => OwnedValue::String(name.clone().into()),
+                    Expr::Index { idx, .. } => {
+                        let Some(OwnedValue::Array(items)) = node else {
+                            return false;
+                        };
+                        let len = items.len() as i64;
+                        let norm = if *idx < 0 { *idx + len } else { *idx };
+                        if !(0..len).contains(&norm) {
+                            return false;
+                        }
+                        OwnedValue::Int(norm)
+                    }
+                    _ => return false,
+                };
+                node = child(node, &step);
+                position.push(step);
+                if table.merged_at(doc, &position).is_some() {
+                    return true;
+                }
+            }
+            if (i < rest.len() || opts.through_terminal)
+                && table
+                    .anchor_for(&position)
+                    .is_some_and(|def| same_node(doc, &position, def))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Redirect one concrete (`String`/`Int`) path, the form `setpath`/
