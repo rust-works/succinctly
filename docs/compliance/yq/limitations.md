@@ -4398,6 +4398,8 @@ Some updates keep the first failing target's error, because their targets cannot
 - a right side that reads `parent`, whose snapshot is the document before any write: `.y[] |= ((. == 8) // error(parent.q))` over `y: {p: 7, q: 8}` raises `8` here and `true` in yq, which wrote `q` first;
 - a document with an anchor and an alias (`(.a, .b) |= error(.)` over `a: &x 1` / `b: *x` raises `1` here and the alias's name `x` in yq);
 - a left or right side with an effect or a call of a function of the program's own, and `map_values(f)` (`map_values(error(.))` over `a: 1` / `b: 5` raises `1` here and `5` in yq).
+- a left side with an index from the end of an array (`(.c[0], .c[-1]) |= f`), which yq resolves against the array as it pads it;
+- a right side that holds a write (`.[] |= (.x | (.[] |= error(.)))`), and an update inside another write's right side, which keep the first failing target's error at both levels where yq raises at the last of each (`.[] |= (.[]? |= error(.))` over `x: [1, 2, 3]` / `y: {p: 7, q: 8}` raises `1` here and `8` in yq);
 - a right side that is a write, a delete or `.`, or starts with one (`.[] |= (. |= error(.))` over `a: 1` / `b: 5` raises `1` here and `5` in yq): `with(p; f)`, whose targets yq runs from the first to the last (`with(.[]; error(.))` raises `1` in both), is parsed into such an update here.
 Pinned by `tests/yq_cli/i8209.rs`.
 Its last document now raises first, so a missing key in the message answers `null` there (above): `.r |= error(.b)` over `r: str` / `r: {b: 4}` / `r: null` raises `null` here and `aborted` in yq, which main also raised, at the first document.

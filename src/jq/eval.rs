@@ -43775,11 +43775,13 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             Err(EvalEscape::Error(_)) if optional => return QueryResult::None,
             // #8209: yq runs the filter at the targets from the last to the first, so the error it
             // raises is the last failing target's. Only on this error path, and only where the
-            // targets can be named again in yq's order with nothing to observe the second run.
+            // targets can be named again in yq's order with nothing to observe the second run, and
+            // not inside another write's right side, whose own targets run first to last here.
             Err(EvalEscape::Error(first))
                 if S::TAG == EvalTag::Yq
                     && !skip_absent_paths
                     && pre.is_none()
+                    && !yq_write_rhs::active()
                     && yq_update_runs_targets_last_first(path_expr, filter_expr) =>
             {
                 let base = positioned.then_some(base.as_slice());
@@ -43818,12 +43820,23 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 
 /// Whether a yq `L |= R` that raised may be asked again for the error real yq raises (#8209):
 /// `L`'s paths come in yq's order of targets ([`yq_targets_in_path_order`]), `R` reads no `parent`
-/// (whose snapshot is the document before any write), and neither has an effect or calls a
-/// function of the program's own ([`update_order_is_seen`](super::eval_generic::update_order_is_seen)),
+/// (whose snapshot is the document before any write) and holds no write of its own (a nested
+/// update would run its own targets in the other order from this one's), and neither has an
+/// effect or calls a function of the program's own ([`update_order_is_seen`](super::eval_generic::update_order_is_seen)),
 /// so running them a second time shows nothing but the error. Allocation-free.
 pub(crate) fn yq_update_runs_targets_last_first(path_expr: &Expr, filter_expr: &Expr) -> bool {
     yq_targets_in_path_order(path_expr)
         && !may_be_a_with_body(filter_expr)
+        && !any_subexpr(filter_expr, &mut |e| {
+            matches!(
+                e,
+                Expr::Assign { .. }
+                    | Expr::Update { .. }
+                    | Expr::CompoundAssign { .. }
+                    | Expr::AlternativeAssign { .. }
+                    | Expr::MetaAssign { .. }
+            )
+        })
         && !reads_parent(filter_expr)
         && !super::eval_generic::update_order_is_seen(path_expr)
         && !super::eval_generic::update_order_is_seen(filter_expr)

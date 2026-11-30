@@ -62,6 +62,28 @@ const RAISES: &[(&str, &str, &str)] = &[
     (AB, "(.b, .a) |= ((. == 1) // error(.))", "5"),
     // One target has no other order.
     (AB, ".a |= error(.)", "1"),
+    // yq resolves `L` first, padding an array for an index past its end, so `.c[]` sees the
+    // padded member.
+    ("c: [5]\n", "(.c[1], .c[]) |= error(key)", "1"),
+    ("a: 1\n", "(.c[3], .a) |= error(key)", "a"),
+    ("a: 1\n", "(.c[2], .a) |= error(.)", "1"),
+    // An error of `L` wins over every error of `R`.
+    (
+        "c: []\na: 1\n",
+        "(.c[-1], .a) |= error(.)",
+        "index [-1] out of range, array size is 0",
+    ),
+    // An index from the end keeps the forward order, as yq answers it there.
+    ("a: 1\n", "(.c[0], .c[-1]) |= error(key)", "0"),
+    ("c: []\n", "(.c[0], .c[-1]) |= error(key)", "0"),
+    ("c: []\n", "(.c[0], .c[-1]) |= error(.)", "null"),
+    // A right side with an update of its own keeps the forward order for both, which answers as
+    // yq does here.
+    (
+        "a: {x: 1, y: 2}\nb: [2, 3]\n",
+        "(.b, .a) |= (.[] |= error(.))",
+        "2",
+    ),
 ];
 
 #[test]
@@ -92,7 +114,19 @@ fn an_eval_all_update_raises_its_last_failing_target_8209() -> Result<()> {
     for (input, filter, message) in RAISES_TOGETHER {
         assert_raises(filter, input, &["--eval-all"], message)?;
     }
-    Ok(())
+    // Over documents with an alias a union keeps the documents' order, which yq answers here.
+    assert_raises(
+        "(.a.x, .b.x) |= error(path | join(\".\"))",
+        "a: &m {x: 1}\nb: *m\n",
+        &["--eval-all"],
+        "a.x",
+    )?;
+    assert_raises(
+        "(.b, .a) |= (.[] |= error(.))",
+        "a: {x: 1, y: 2}\nb: [2, 3]\n",
+        &["--eval-all"],
+        "2",
+    )
 }
 
 /// A right side that raises at a target only before a later target's write: on the way back the
