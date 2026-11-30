@@ -369,6 +369,71 @@ fn match_rule_reads_the_printed_node_8181() -> Result<()> {
     Ok(())
 }
 
+/// #8181 routes the rows above do not take: one that prints a value with its presentation tree
+/// (`-P`, `--unwrapScalar=false`, `ea`), with no tag, a custom tag and an unknown `!!` tag, and an
+/// encoder over a node with an unknown `!!` tag. As yq.
+#[test]
+fn match_rule_on_the_tree_routes_8181() -> Result<()> {
+    let rows: &[(Args, Files, i32, &str)] = &[
+        (
+            &["-e", "-P", ".a", "f.yaml"],
+            &[("f.yaml", "a: 1\n")],
+            0,
+            "1\n",
+        ),
+        (
+            &["ea", "-e", ".a", "f.yaml"],
+            &[("f.yaml", "a: 1\n")],
+            0,
+            "1\n",
+        ),
+        (
+            &["-e", "--unwrapScalar=false", ".a", "f.yaml"],
+            &[("f.yaml", "a: !foo false\n")],
+            0,
+            "!foo false\n",
+        ),
+        (
+            &["-e", "--unwrapScalar=false", ".a", "f.yaml"],
+            &[("f.yaml", "a: !!foo false\n")],
+            0,
+            "!!foo false\n",
+        ),
+        (
+            &["-e", "-o", "props", ".a", "f.yaml"],
+            &[("f.yaml", "a: !!foo false\n")],
+            0,
+            "false\n",
+        ),
+    ];
+    for (args, files, code, stdout) in rows {
+        let run = run(args, files)?;
+        assert_eq!(run.code, Some(*code), "{args:?} {files:?}: {}", run.stderr);
+        assert_eq!(run.stdout, *stdout, "{args:?} {files:?}");
+        assert_eq!(run.stderr, expected_stderr(*code), "{args:?} {files:?}");
+    }
+    // A `!!null` node is no match on the tree route too; yq prints its text (`x`), this `null`.
+    let run = run(
+        &["-e", "--unwrapScalar=false", ".a", "f.yaml"],
+        &[("f.yaml", "a: !!null x\n")],
+    )?;
+    assert_eq!((run.code, run.stderr.as_str()), (Some(1), NO_MATCH));
+    // A quoted scalar with an invalid escape handed to an encoder: an error and exit 1, as yq (whose
+    // wording differs: it refuses the file as it reads it), and never a match.
+    let run = run(
+        &["-e", "-o", "props", ".a", "f.yaml"],
+        &[("f.yaml", "a: \"x\\qy\"\n")],
+    )?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert_eq!(run.stdout, "");
+    assert!(
+        !run.stderr.is_empty() && run.stderr != NO_MATCH,
+        "{}",
+        run.stderr
+    );
+    Ok(())
+}
+
 /// The exit status yq gives where the text printed differs for another reason: an alias prints as its
 /// target here and as `*name` in yq, and `--eval-all` drops a document's `---`.
 #[test]

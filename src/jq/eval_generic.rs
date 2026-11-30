@@ -6688,7 +6688,7 @@ fn owned_for_format<V: DocumentValue, S: EvalSemantics>(
         // YAML's prints an alias's target.
         if S::TAG == EvalTag::Yq {
             set_output_encoder_node(node);
-        }
+        } // patchcov: coverage tolerate-line reason="llvm-cov line-attribution artifact, not unreachable: the call above is credited (every `-e -o props` row of tests/yq_cli/i8181.rs runs it in yq mode); this closing brace is the jq instantiation's, whose `S::TAG == EvalTag::Yq` is constant false, so it is never itself credited a hit"
         if yq_encoder_reads_spelling(encoder) {
             let mut owned = to_owned_cursor::<S, _>(node)?;
             respell_by_cursor(&mut owned, node, 0);

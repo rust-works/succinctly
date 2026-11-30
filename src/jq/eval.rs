@@ -30284,7 +30284,7 @@ pub fn yq_result_no_match(
         meta.anchor,
         Some(super::eval_generic::AnchorMark::Aliases(_))
     ) {
-        return !aliases_kept && value_no_match;
+        return !aliases_kept && value_no_match; // patchcov: coverage tolerate-line reason="unreachable while the rule is on: it is on only for a program that only navigates, and navigation resolves an alias to its anchor's node, so no such result carries an alias mark (over 1,200 probe rows through -P, --unwrapScalar=false, -N, ea, front matter and split, none reached it); kept for a route that one day keeps the mark"
     }
     let text = match (meta.spelling(), value) {
         (Some(spelling), _) => spelling,

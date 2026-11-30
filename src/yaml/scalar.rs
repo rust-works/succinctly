@@ -1925,4 +1925,34 @@ mod tests {
             Some(format!("{long}.0"))
         );
     }
+
+    /// #8181: yq's `-e` tag rule, in the `!!` and the verbatim spelling of the core tags.
+    #[test]
+    fn yq_tagged_no_match_reads_the_core_null_and_bool_tags_8181() {
+        assert_eq!(yq_tagged_no_match("x", "!!null"), Some(true));
+        assert_eq!(
+            yq_tagged_no_match("", "!<tag:yaml.org,2002:null>"),
+            Some(true)
+        );
+        assert_eq!(yq_tagged_no_match("false", "!!bool"), Some(true));
+        assert_eq!(
+            yq_tagged_no_match("false", "!<tag:yaml.org,2002:bool>"),
+            Some(true)
+        );
+        assert_eq!(yq_tagged_no_match("False", "!!bool"), Some(false));
+        assert_eq!(
+            yq_tagged_no_match("no", "!<tag:yaml.org,2002:bool>"),
+            Some(false)
+        );
+        assert_eq!(yq_tagged_no_match("false", "!!str"), None);
+        assert_eq!(
+            yq_tagged_no_match("false", "!<tag:yaml.org,2002:str>"),
+            None
+        );
+        assert_eq!(yq_tagged_no_match("false", "!foo"), None);
+        assert_eq!(
+            yq_tagged_no_match("false", "!<tag:yaml.org,2002:bool"),
+            None
+        );
+    }
 }
