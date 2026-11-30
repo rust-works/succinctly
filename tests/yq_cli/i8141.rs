@@ -3,14 +3,16 @@
 //!   the bridge's computed-integer token), so `.[] line_comment |= (select(tag == "!!int") |
 //!   error(.))` raised `aborted` where yq raises `1`, and `.[] tag |= tag` wrote `!!float 1`.
 //!   It reads `!!int` now for a value target of `line_comment`, `style`, `tag`, `anchor` or
-//!   `alias` in a document without an alias or a merge key, and as before elsewhere.
+//!   `alias` in a document without an alias, an explicit tag or a merge key (for a `|=`, when no
+//!   target is a string), and as before elsewhere.
 //! - An `=` whose target names no node (`.r.x` over `r: 5`, `.zz[]`, `select(false)`) evaluated
 //!   nothing, where yq evaluates the right side once and raises its error, or `unknown style`;
 //!   only a right side that reads no input and has no effect is evaluated so.
 //! - A `|=` target the right side gives no node keeps the text the target before it set, `""`
 //!   before the first, as in yq, where it was cleared; only for value targets, the `line_comment`,
-//!   `style`, `tag`, `anchor` and `alias` slots, a right side that reads the target's value alone,
-//!   and a document without an alias or a merge key.
+//!   `style`, `tag`, `anchor` and `alias` slots, a right side that reads the target's value alone
+//!   (and its `tag` only over targets that are no string), and a document without an alias, an
+//!   explicit tag or a merge key.
 //!
 //! Every row is captured from yq v4.53.3 (which writes `Error: <message>` to stderr and exits 1),
 //! except those marked as left as they were, which record what succinctly still does.
@@ -219,9 +221,9 @@ fn an_update_target_with_no_node_keeps_the_text_before_it_8141() -> Result<()> {
         assert_prints(filter, three, expected)?;
     }
     assert_prints(
-        ".[] style |= select(type == \"!!str\")",
+        ".[] style |= select(. == \"double\")",
         "a: double\nb: 1\nc: single\n",
-        "a: \"double\"\nb: \"1\"\nc: 'single'\n",
+        "a: \"double\"\nb: \"1\"\nc: \"single\"\n",
     )?;
     assert_prints(
         "(.a, .b, .c) line_comment |= select(tag == \"!!int\")",
@@ -320,6 +322,55 @@ fn an_integer_tag_is_read_as_before_where_its_text_cannot_be_placed_8141() -> Re
             ("", "", 0, kept),
             "{filter}"
         );
+    }
+    Ok(())
+}
+
+/// Left as they were (the #8198 review's rows): a document with an explicit tag, whose value here
+/// no longer carries it (yq reads `!foo 5`'s `tag` as `!foo`), and a `|=` that reads a tag over a
+/// string target, whose `tag` the value reads otherwise than yq where it is a quoted date or a
+/// `1_000`, read `tag` as before and carry no text. yq's answers differ in each of these.
+#[test]
+fn a_tag_read_over_a_tagged_document_or_a_string_is_left_8141() -> Result<()> {
+    for (filter, input, expected) in [
+        // yq prints `a: !foo bar`.
+        (
+            ".[] line_comment |= select(tag == \"!!str\")",
+            "a: !foo bar\nb: 1\n",
+            "a: !foo bar # bar\nb: 1\n",
+        ),
+        // yq prints `b: 1 # 1`.
+        (
+            ".[] line_comment |= select(tag == \"!!int\")",
+            "a: !foo 5\nb: 1\n",
+            "a: !foo 5\nb: 1\n",
+        ),
+        // yq prints `b: 1 # true`.
+        (
+            ".[] line_comment |= (tag | test(\"int\"))",
+            "a: !foo 5\nb: 1\n",
+            "a: !foo 5 # false\nb: 1 # false\n",
+        ),
+        // yq prints `a: !!binary aGk=`.
+        (
+            ".[] line_comment |= select(tag == \"!!str\")",
+            "a: !!binary aGk=\nb: 1\n",
+            "a: !!binary aGk= # aGk=\nb: 1\n",
+        ),
+        // yq prints `# 1`, `# 1` and `# 5`.
+        (
+            ".[] line_comment |= select(tag == \"!!int\")",
+            "a: 1\nb: x\nc: 5\n",
+            "a: 1\nb: x\nc: 5\n",
+        ),
+        // yq prints `b: "1"`.
+        (
+            ".[] style |= select(type == \"!!str\")",
+            "a: double\nb: 1\nc: single\n",
+            "a: \"double\"\nb: 1\nc: 'single'\n",
+        ),
+    ] {
+        assert_prints(filter, input, expected)?;
     }
     Ok(())
 }
