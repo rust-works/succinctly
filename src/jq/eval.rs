@@ -32913,6 +32913,14 @@ fn decode_yaml_text<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Err(crate::yaml::YamlError::DocumentStartBelowBlockScalar { offset, .. })
             if first_token_scans(&bytes[offset..]) =>
         {
+            // In the first document the refusal is #8253's, which `from_yaml` keeps out of: the
+            // text is read on as before, as the documents after it, and their error is the answer
+            // (`"--- | #\n#c\n---x\nx: 1\n" | from_yaml` fails in yq).
+            if holds_one_document(&bytes[..offset]) {
+                if let Err(e) = crate::yaml::YamlIndex::build_yq(&bytes[offset..]) {
+                    return suppress_or_raise(EvalError::new(format!("yaml: {e}")), optional);
+                }
+            }
             bytes = &bytes[..offset];
             crate::yaml::YamlIndex::build_yq(bytes)
         }
@@ -32939,6 +32947,20 @@ fn decode_yaml_text<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     match super::eval_generic::to_owned_yaml_cursor::<S, _>(&first) {
         Ok(v) => QueryResult::Owned(v),
         Err(e) => suppress_or_raise(e, optional),
+    }
+}
+
+/// Whether `text` reads as one YAML document in yq mode (#8253): the text in front of a refusal that
+/// [`crate::yaml::YamlError::DocumentStartBelowBlockScalar`] made in the first document.
+fn holds_one_document(text: &[u8]) -> bool {
+    let Ok(index) = crate::yaml::YamlIndex::build_yq(text) else {
+        return false; // patchcov: coverage tolerate-line reason="unreachable: the text in front of the refusal parsed when the refusal was made (#8253)"
+    };
+    match index.root(text).value() {
+        crate::yaml::YamlValue::Sequence(docs) => docs
+            .uncons_cursor()
+            .is_some_and(|(_, rest)| rest.uncons_cursor().is_none()),
+        _ => true, // patchcov: coverage tolerate-line reason="unreachable: a yq stream's root is its sequence of documents (#8253)"
     }
 }
 

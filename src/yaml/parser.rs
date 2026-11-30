@@ -9685,7 +9685,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     ///
     /// The first document too (#8253): yq joins the line after a leading `--- |` onto the header line
     /// (#6276), so `--- | # c` / `x` is a comment there, but every route that does so, `--front-matter`
-    /// included, joins the text before this sees it, and what is left is what go-yaml refuses.
+    /// included, joins the text before this sees it, and what is left is what go-yaml refuses. The
+    /// join also drops the blanks in front of the marker, so an indented first marker is one no join
+    /// reached, which yq reads as text when it has no header to slurp, and is left alone.
     fn refuse_column0_text_below_marker_header(&self) -> Result<(), YamlError> {
         if !self.yq_mode
             || self.type_stack.len() > 1
@@ -9695,6 +9697,15 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             )
         {
             return Ok(());
+        }
+        if self.documents_started <= 1 {
+            let line_start = self.input[..self.block_header_pos]
+                .iter()
+                .rposition(|&b| matches!(b, b'\n' | b'\r'))
+                .map_or(0, |at| at + 1);
+            if self.input.get(line_start) != Some(&b'-') {
+                return Ok(());
+            }
         }
         let mut at = self.pos;
         loop {
