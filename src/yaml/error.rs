@@ -33,6 +33,17 @@ pub enum YamlError {
         context: &'static str,
     },
 
+    /// Text at column 0 below an empty block scalar on a later document's `---` line, which no
+    /// `---` starts (#8239). Printed as [`Self::UnexpectedCharacter`] with go-yaml's `did not find
+    /// expected <document start>`, and told apart from it by `from_yaml`, which reads the first
+    /// document alone as yq does.
+    DocumentStartBelowBlockScalar {
+        /// Byte offset of the text in input
+        offset: usize,
+        /// The text's first character
+        char: char,
+    },
+
     /// Unclosed quote in a string.
     UnclosedQuote {
         /// Byte offset where the quote started
@@ -181,6 +192,12 @@ impl fmt::Display for YamlError {
                     "unexpected character '{char}' at offset {offset}: {context}"
                 )
             }
+            Self::DocumentStartBelowBlockScalar { offset, char } => {
+                write!(
+                    f,
+                    "unexpected character '{char}' at offset {offset}: did not find expected <document start>"
+                )
+            }
             Self::UnclosedQuote {
                 start_offset,
                 quote_type,
@@ -313,6 +330,18 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "unexpected character '@' at offset 12: in mapping value"
+        );
+    }
+
+    #[test]
+    fn test_document_start_below_block_scalar_display_8239() {
+        let err = YamlError::DocumentStartBelowBlockScalar {
+            offset: 8,
+            char: 'f',
+        };
+        assert_eq!(
+            err.to_string(),
+            "unexpected character 'f' at offset 8: did not find expected <document start>"
         );
     }
 

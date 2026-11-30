@@ -9641,6 +9641,57 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         }
     }
 
+    /// In yq mode, refuse the text at column 0 that ends an empty block scalar whose header is on a
+    /// `---` line (#8239). The cursor is at the start of the line below the header. go-yaml gives a
+    /// block scalar an indent of at least 1, so `--- |` / `foo` is the empty scalar and then a node
+    /// that no `---` starts (`did not find expected <document start>`, as after `--- "x"`). Blank
+    /// lines and `#` comments at column 0 may come first; a marker, a directive, a tab or an indented
+    /// line is left to the readers it had.
+    ///
+    /// Not in the first document: yq joins the line after a leading `--- |` onto the header line
+    /// (#6276), which the input routes do before this sees the text but `--front-matter` does not,
+    /// so there `--- | # c` / `x` is a comment in yq.
+    fn refuse_column0_text_below_marker_header(&self) -> Result<(), YamlError> {
+        if !self.yq_mode
+            || self.documents_started <= 1
+            || self.type_stack.len() > 1
+            || !crate::yaml::light::YamlString::is_document_start_line(
+                self.input,
+                self.block_header_pos,
+            )
+        {
+            return Ok(());
+        }
+        let mut at = self.pos;
+        loop {
+            let indent = self.input[at..].iter().take_while(|&&b| b == b' ').count();
+            at += indent;
+            let Some(&first) = self.input.get(at) else {
+                return Ok(());
+            };
+            let blank = block_unicode::any_break_len(self.input, at);
+            if blank > 0 {
+                at += blank;
+            } else if indent == 0 && first == b'#' {
+                while at < self.input.len() && block_unicode::any_break_len(self.input, at) == 0 {
+                    at += 1;
+                }
+            } else if indent == 0
+                && matches!(first, b'!'..=b'~')
+                && !matches!(first, b'#' | b'%')
+                && !Self::marker_prefix(&self.input[at..], b"---")
+                && !Self::marker_prefix(&self.input[at..], b"...")
+            {
+                return Err(YamlError::DocumentStartBelowBlockScalar {
+                    offset: at,
+                    char: text::utf8::decode_char_at(self.input, at),
+                });
+            } else {
+                return Ok(());
+            }
+        }
+    }
+
     /// Parse a block scalar (| or >) including all content lines.
     fn parse_block_scalar(&mut self, base_indent: usize) -> Result<(), YamlError> {
         self.block_header_pos = self.pos;
@@ -9678,6 +9729,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 // An explicit indent with nothing indented that far below the header is an empty
                 // scalar, as with an auto-detected one: `|2` / `---` is not a scalar that swallows
                 // the marker (#5067). `find_block_scalar_end` never looks at the first line.
+                self.refuse_column0_text_below_marker_header()?;
                 self.set_bp_text_end_position(self.pos);
                 self.write_bp_close();
                 self.skip_unicode_empty_lines();
@@ -9694,6 +9746,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     // so a `#` there belongs to a following comment/sibling
                     // line, not this scalar — use the no-capture variant
                     // (#710, see `set_bp_text_end_position`'s doc comment).
+                    self.refuse_column0_text_below_marker_header()?;
                     self.set_bp_text_end_position(self.pos);
                     self.write_bp_close();
                     self.skip_unicode_empty_lines();

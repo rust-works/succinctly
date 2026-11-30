@@ -706,6 +706,7 @@ Still different:
 - a filter that fails: yq prints nothing, and the closing line and the body are still written here;
 - a write over an empty input (`.a = "N"` over nothing): a blank line before `a: N`;
 - a front matter that is not one YAML document (`---` / `a: 1` / `...` / `body`): yq prints the first document and then fails, this fails at once.
+- an opening line with text after the marker (`--- x` / `y`, `--- | # c` / `x`): yq loses the line break after it as it does at the top of any input (#6276), so `--- x` / `y` is `"xy"` and `--- |` / `#c` / `  y` is `"y\n"` there, and this reads the lines apart.
 
 ### YAML 1.1 legacy numeric forms
 
@@ -1104,7 +1105,8 @@ The parser walks the header line to the first break of any of the five spellings
 Also still different ([#6820](https://github.com/rust-works/succinctly/issues/6820)): a comment on a dedent line that begins with one of the three runs to the next `\n` where yq's ends at the break (an invalid document such as that is accepted), and a last content line of the form `x:` followed by a dedented `- z` drops the item without an error.
 A document-root `--- |<break>  x` (or `>`, or `|+`) whose text ends in a single `\n` is `"x"` in yq, the final break lost, and `"x\n"` here, as it is for the same scalar after `a:` or without the `---` ([#6820](https://github.com/rust-works/succinctly/issues/6820)): the cause in yq is not traced, and no row pins it.
 A document-root block scalar with a comment at column 0 straight after its header and deeper text after that (`|` / `#x` / `  y`, `&r |` / `#x` / `  y`, and the same under a second document's `--- |`) is refused by yq and read as an empty scalar here ([#6843](https://github.com/rust-works/succinctly/issues/6843)).
-Only a first document's own `--- |` line reads past the comment in yq (`--- |` / `#x` / `  y` is `"y\n"`), as it does here, and `--- |` / `#x` / `#z` / `  y` and `--- |` / `#x` / `y` are refused there where this reads a scalar.
+Only a first document's own `--- |` line reads past the comment in yq (`--- |` / `#x` / `  y` is `"y\n"`), as it does here, and `--- |` / `#x` / `#z` / `  y` is refused there where this reads a scalar.
+Below a later document's `--- |` a column-0 comment ends the scalar, which is `""`, and column-0 text after it is refused, in both since [#8239](https://github.com/rust-works/succinctly/issues/8239); in the first document such text is read as a document of its own here where yq refuses it, because `--front-matter` does not join the line after the marker onto it as yq does (see below).
 A compact mapping after `? ` or `: ` whose key has node properties before it (`? &a k:` or `? !!str k:`, then a zero-indented `- 1`) is still refused here (`a sequence cannot follow a completed mapping entry`) where yq reads it ([#6847](https://github.com/rust-works/succinctly/issues/6847)).
 A block sequence item whose header is followed by a break of the three and a key on the same physical line (`- |<LS>b: 1`, `- |<LS>  x: 1`) is read as a mapping entry whose key is empty, where yq reads a scalar or refuses the document: `looks_like_mapping_entry` looks for `: ` to the next `\n`, as a plain scalar spanning a break does above.
 A scalar that holds one of the three is read about twice as slowly as one that does not: a 10 MB document of 14,240 block scalars that each hold an LS indexed in 28.0 ms against 14.6 ms before, on an AMD Ryzen 9 7950X, where yq's answer for all of them was previously wrong.
