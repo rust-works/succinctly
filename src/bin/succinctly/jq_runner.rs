@@ -16329,6 +16329,9 @@ thread_local! {
     static SEVERAL_WINDOWED_STARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Test-only: how many times [`hand_off_later_sources`] gave the rest of a stream to the eager reader.
     static HAND_OFFS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Test-only: how many faults in a source with no file after it jq's reader model declined, leaving
+    /// them to the eager reader ([`lazy_scan_on`]; a lone stream's are not counted).
+    static LAST_SOURCE_DECLINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// How much of a file [`check_file_text`] reads at a time.
@@ -17676,7 +17679,11 @@ fn lazy_scan_on(
                 return false;
             }
             Some(false) => return false,
-            None if !stream_fault => read_lazy_rest(lazy, &mut more),
+            None if !stream_fault => {
+                #[cfg(test)]
+                LAST_SOURCE_DECLINES.with(|n| n.set(n.get() + 1));
+                read_lazy_rest(lazy, &mut more);
+            }
             None => {}
         }
     }
@@ -25367,6 +25374,86 @@ mod tests {
         seen
     }
 
+    /// Run `read`, a lazy route's read of several files, and say whether the eager reader read a fault
+    /// of it: the rest of the stream handed over ([`hand_off_later_sources`]), or a fault in the last
+    /// file that jq's reader model declined.
+    fn noting_hand_off<T>(read: impl FnOnce() -> T) -> (T, bool) {
+        let count = || {
+            HAND_OFFS.with(std::cell::Cell::get) + LAST_SOURCE_DECLINES.with(std::cell::Cell::get)
+        };
+        let before = count();
+        let seen = read();
+        (seen, count() > before)
+    }
+
+    /// Hold a lazy route's transcript to the eager route's, row for row. Where the lazy route left a
+    /// fault to the eager reader ([`noting_hand_off`]), the line and column of a parse error after the first are best
+    /// effort (E1; limitations.md, a fault whose region needs the next file's bytes, or that has no
+    /// sync point), so those two numbers alone are not compared there: every document, every message and every `(at ...)`
+    /// location still is, and so is everything through the first error.
+    #[track_caller]
+    fn assert_reads_as_eager(
+        lazy: &[String],
+        eager: &[String],
+        handed_off: bool,
+        context: std::fmt::Arguments<'_>,
+    ) {
+        if handed_off {
+            assert_eq!(
+                without_later_positions(lazy),
+                without_later_positions(eager),
+                "{context} (handed off)"
+            );
+        } else {
+            assert_eq!(lazy, eager, "{context}");
+        }
+    }
+
+    /// `rows` with `line N, column M` blanked in every parse error after the first.
+    fn without_later_positions(rows: &[String]) -> Vec<String> {
+        let mut errors = 0;
+        rows.iter()
+            .map(|row| {
+                if !row.starts_with("error ") {
+                    return row.clone();
+                }
+                errors += 1;
+                if errors == 1 {
+                    return row.clone();
+                }
+                blank_position(row).unwrap_or_else(|| row.clone())
+            })
+            .collect()
+    }
+
+    /// `row` with the numbers of its `at line N, column M` replaced by `_`, if it has them.
+    fn blank_position(row: &str) -> Option<String> {
+        let (message, rest) = row.rsplit_once(" at line ")?;
+        let (line, rest) = rest.split_once(", column ")?;
+        let (column, location) = rest.split_once(" at ")?;
+        let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        (number(line) && number(column))
+            .then(|| format!("{message} at line _, column _ at {location}"))
+    }
+
+    /// The mask [`assert_reads_as_eager`] reads through blanks a later error's two numbers and
+    /// nothing else.
+    #[test]
+    fn only_a_later_errors_position_is_blanked_7987() {
+        let rows: Vec<String> = [
+            "doc a at Some((0, 1))",
+            "error Unmatched '}' at line 2, column 1 at Some((0, 2))",
+            "error Unmatched ']' at line 5, column 4 at Some((1, 2))",
+            "error break at Some((1, 3))",
+            "end at None",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let mut expected = rows.clone();
+        expected[2] = "error Unmatched ']' at line _, column _ at Some((1, 2))".to_owned();
+        assert_eq!(without_later_positions(&rows), expected);
+    }
+
     /// One read of [`observe_inputs_with`].
     fn observe_inputs_once(
         dir: &std::path::Path,
@@ -25791,13 +25878,11 @@ mod tests {
     fn a_line_a_fault_dropped_the_rest_of_runs_on_into_the_next_file_7987() {
         let dir = tempfile::tempdir().expect("tempdir");
         let observe = |files: &[&[u8]], window: Option<usize>| {
-            reader_model::MODEL_ON.with(|model| model.set(Some(true)));
             LAZY_RAW_MIN_OVERRIDE.with(|c| c.set(Some(0)));
             LAZY_WINDOW_OVERRIDE.with(|c| c.set(window));
             let seen = observe_inputs_once(dir.path(), files, &[], false, Some(8)).0;
             LAZY_WINDOW_OVERRIDE.with(|c| c.set(None));
             LAZY_RAW_MIN_OVERRIDE.with(|c| c.set(None));
-            reader_model::MODEL_ON.with(|model| model.set(None));
             seen
         };
         let errors = |rows: &[String]| -> Vec<String> {
@@ -26075,14 +26160,18 @@ mod tests {
         let mut check = |files: &[&[u8]]| {
             let whole = observe(files, false, None);
             for window in [1, 40] {
-                assert_eq!(
-                    observe(files, true, Some(window)),
-                    whole,
-                    "window {window} of {:?}",
-                    files
-                        .iter()
-                        .map(|file| String::from_utf8_lossy(file))
-                        .collect::<Vec<_>>()
+                let (seen, handed_off) = noting_hand_off(|| observe(files, true, Some(window)));
+                assert_reads_as_eager(
+                    &seen,
+                    &whole,
+                    handed_off,
+                    format_args!(
+                        "window {window} of {:?}",
+                        files
+                            .iter()
+                            .map(|file| String::from_utf8_lossy(file))
+                            .collect::<Vec<_>>()
+                    ),
                 );
             }
             // A cut through a character leaves files that are not UTF-8 on their own, which the gate
@@ -26300,7 +26389,12 @@ mod tests {
         let seen = observe_inputs(dir.path(), &files, false, None).0;
         LAZY_RAW_MIN_OVERRIDE.with(|c| c.set(None));
         LAZY_WINDOW_OVERRIDE.with(|c| c.set(None));
-        assert_eq!(seen, whole);
+        assert_reads_as_eager(
+            &seen,
+            &whole,
+            true,
+            format_args!("a fault in the cut document"),
+        );
         assert_eq!(HAND_OFFS.with(std::cell::Cell::get), handed + 1);
         assert!(
             seen.iter().any(|item| item.starts_with("error")),
@@ -26987,35 +27081,34 @@ mod tests {
         let cut = write("cut.seq", &records[..records.len() - 1]);
         assert!(!takes(&["jq", "--seq", ".", &good, &cut]));
         assert!(!takes(&["jq", "--seq", ".", &cut, &good]));
-        // #7279: the files before the first that is not are read a window at a time. #7341: that one,
-        // which opens with an RS, is read by a gate of its own up to its last record (cut short), and the
-        // rest of it, with the files after it, is the whole-file route's ([`hand_on_seq_files_tail`]);
-        // a list whose first file is the one is read so from its start.
-        let stops_at = |argv: &[&str]| {
+        // #7279, #7341: a list with a file that is not plain is read a window at a time all the way
+        // through: the gate reads what is not plain through jq's reader model, and nothing is handed
+        // to the route that reads the files whole. A last record without its line break is read
+        // (jq 1.8.2's answer, which #7718 follows where jq 1.7.1 drops it at the end of the input).
+        let reads_through = |argv: &[&str]| {
             let cmd = JqCommand::try_parse_from(argv.iter().copied()).unwrap();
             let (_, mut reader, _) = windowed_seq_file(&cmd)?;
             let mut values = 0;
             while let Some((_, window)) = reader.next_window().expect("reads") {
                 values += window.values.len();
             }
-            let tail = SEQ_FILES_TAIL
+            let handed_on = SEQ_FILES_TAIL
                 .with(|slot| slot.borrow_mut().take())
                 .and_then(|slot| slot.borrow_mut().take())
-                .expect("stopped at a file");
-            Some((values, tail.index, tail.lines))
+                .is_some();
+            Some((values, handed_on))
         };
-        let lines = records.iter().filter(|&&b| b == b'\n').count();
         assert_eq!(
-            stops_at(&["jq", "--seq", ".", &good, &cut]),
-            Some((2 * n - 1, 1, lines))
+            reads_through(&["jq", "--seq", ".", &good, &cut]),
+            Some((2 * n, false))
         );
         assert_eq!(
-            stops_at(&["jq", "--seq", ".", &good, &good, &cut, &good]),
-            Some((3 * n - 1, 2, 2 * lines))
+            reads_through(&["jq", "--seq", ".", &good, &good, &cut, &good]),
+            Some((4 * n, false))
         );
         assert_eq!(
-            stops_at(&["jq", "--seq", ".", &cut, &good]),
-            Some((n - 1, 0, 0))
+            reads_through(&["jq", "--seq", ".", &cut, &good]),
+            Some((2 * n, false))
         );
         // ... and not read as a pipe is either: a lone source only.
         assert!(!gates(&["jq", "--seq", ".", &good, &cut]));
@@ -27793,8 +27886,14 @@ mod tests {
         let mut compare = |files: &[&[u8]]| {
             let (eager, eager_lazy) = observe_inputs(dir.path(), files, true, None);
             assert_eq!(eager_lazy, 0, "the reference route is eager");
-            let (lazy, lazy_documents) = observe_inputs(dir.path(), files, false, None);
-            assert_eq!(lazy, eager, "{files:?} (lazy documents {lazy_documents})");
+            let ((lazy, lazy_documents), handed_off) =
+                noting_hand_off(|| observe_inputs(dir.path(), files, false, None));
+            assert_reads_as_eager(
+                &lazy,
+                &eager,
+                handed_off,
+                format_args!("{files:?} (lazy documents {lazy_documents})"),
+            );
             checked += 1;
             lazy_streams += usize::from(lazy_documents > 0);
         };
@@ -27848,8 +27947,14 @@ mod tests {
         let mut checked = 0usize;
         let mut compare = |files: &[&[u8]], chunk: usize| {
             let (eager, _) = observe_inputs(dir.path(), files, true, None);
-            let (lazy, _) = observe_inputs(dir.path(), files, false, Some(chunk));
-            assert_eq!(lazy, eager, "{files:?} in chunks of {chunk}");
+            let ((lazy, _), handed_off) =
+                noting_hand_off(|| observe_inputs(dir.path(), files, false, Some(chunk)));
+            assert_reads_as_eager(
+                &lazy,
+                &eager,
+                handed_off,
+                format_args!("{files:?} in chunks of {chunk}"),
+            );
             checked += 1;
         };
         for base in bases {
@@ -27920,8 +28025,14 @@ mod tests {
         let mut checked = 0usize;
         let mut compare = |files: &[&[u8]], chunk: Option<usize>| {
             let (eager, _) = observe_inputs(dir.path(), files, true, None);
-            let (lazy, _) = observe_inputs(dir.path(), files, false, chunk);
-            assert_eq!(lazy, eager, "{files:?} in chunks of {chunk:?}");
+            let ((lazy, _), handed_off) =
+                noting_hand_off(|| observe_inputs(dir.path(), files, false, chunk));
+            assert_reads_as_eager(
+                &lazy,
+                &eager,
+                handed_off,
+                format_args!("{files:?} in chunks of {chunk:?}"),
+            );
             checked += 1;
         };
         for base in bases {
