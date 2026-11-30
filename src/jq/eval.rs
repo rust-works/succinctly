@@ -43788,7 +43788,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                         path_expr,
                         filter_expr,
                         &input,
-                        scalar_noop,
+                        scalar_slice_noop,
                         base,
                     )
                     .unwrap_or(first),
@@ -43878,19 +43878,42 @@ fn yq_targets_in_path_order(path_expr: &Expr) -> bool {
 /// the first, each over the document the later targets have already written, and returns the
 /// first error it meets: `(.a, .b) |= error(.)` over `a: 1` / `b: 2` raises `2`, and
 /// `.y[] |= ((. == 8) // error(parent.q))` over `y: {p: 7, q: 8}` sees `q` already written.
-/// Captured against yq v4.53.3. This replays that walk over a fresh copy of `input`, one concrete
-/// path at a time; `None` (the forward error stands) when `L` has fewer than two targets, its
-/// paths cannot be spelled out, or no target raises on the way back.
+/// Captured against yq v4.53.3. This replays that walk, one concrete path at a time, over a copy
+/// of `input` with every target of `L` already created, as yq's resolving `L` creates them (it pads
+/// an array for an index past its end): `L |= .` over the input. That `L |= .` raising is an error
+/// of `L`, which yq raises before any `R`, so the forward error stands (`(.c[-1], .a) |= error(.)`
+/// over `c: []` raises the index error); so it does when `L` has fewer than two targets, its paths
+/// cannot be spelled out, one of them counts from the end of an array (which yq resolves against
+/// the array as it pads it), or no target raises on the way back.
 fn yq_last_failing_target<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     path_expr: &Expr,
     filter_expr: &Expr,
     input: &StandardJson<'_, W>,
-    scalar_noop: ScalarNoop,
+    scalar_slice_noop: bool,
     base: Option<&[OwnedValue]>,
 ) -> Option<EvalError> {
-    let mut doc = to_owned::<S, _>(input).ok()?;
+    let scalar_noop = ScalarNoop::from(scalar_slice_noop).for_mode::<S>();
+    let created = eval_update_impl::<W, S>(
+        path_expr,
+        &Expr::Identity,
+        input.clone(),
+        false,
+        scalar_slice_noop,
+        false,
+    );
+    let mut doc = match created {
+        QueryResult::Owned(doc) => doc,
+        _ => return None,
+    };
     let targets = concrete_update_paths::<S>(path_expr, &doc)?;
-    if targets.len() < 2 {
+    let counts_from_the_end = |path: &Expr| {
+        let mut steps = Vec::new();
+        push_path_components(&mut steps, path);
+        steps.iter().any(
+            |step| matches!(unwrap_path_component(step).0, Expr::Index { idx, .. } if *idx < 0),
+        )
+    };
+    if targets.len() < 2 || targets.iter().any(counts_from_the_end) {
         return None;
     }
     let mut untouched = true;

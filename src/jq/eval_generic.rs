@@ -27224,7 +27224,12 @@ fn update_together<S: EvalSemantics, V: DocumentValue>(
                 // `2`, the first entry's `b`, before the last entry's `a`.
                 let mut branches: Vec<&Expr> = Vec::new();
                 union_branches(path, &mut branches);
-                if branches.len() > 1 && matches!(raised, Control::Error(_)) {
+                // Not over documents with an alias, whose targets may be one node yq writes once (the
+                // per-document replay declines them too).
+                if branches.len() > 1
+                    && matches!(raised, Control::Error(_))
+                    && !super::eval::alias_identity::active()
+                {
                     let mut states = context.to_vec();
                     for branch in branches.into_iter().rev() {
                         let update = Expr::Update {
