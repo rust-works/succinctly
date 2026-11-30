@@ -1927,22 +1927,20 @@ fn xml_null_is_document() -> bool {
 }
 
 /// Whether a `-p xml` run reads an input with no document as [`XML_NULL_DOCUMENT`] (#8162): a run
-/// that writes only to stdout and takes every document. The others read it as the empty text it
-/// decodes to, as before, where the `null` would answer further from yq:
+/// that writes only to stdout and takes every document. `-e` counts the `null` as no match, under
+/// an `-o=<format>` encoder too (#8177). The others read it as the empty text it decodes to, as
+/// before, where the `null` would answer further from yq:
 ///
 /// - `-i` and `--split-exp` write files, and a write over the `null` is not yq's bytes (it loses a
-///   comment-only file's comment, among others), so a file could be written where yq leaves it
-///   alone;
+///   comment-only file's comment, `-o=xml` writes nothing for it where yq writes `null`, among
+///   others), so a file could be written where yq leaves it alone;
 /// - `--doc` picks among the documents of both, so it counts the same ones either way;
-/// - `-e` over an `-o=<format>` encoder (`encoded`) would take the `null` as a match: the encoder is
-///   handed the empty string such a node is spelled as;
 /// - a `del()` of the root spelled with parentheses or a pipe (`del((.))`) prints the document it
 ///   deletes as `null` here, without `--eval-all`.
-fn reads_xml_null_document(args: &YqCommand, encoded: bool, expr: &Expr) -> bool {
+fn reads_xml_null_document(args: &YqCommand, expr: &Expr) -> bool {
     !args.inplace
         && args.split_exp.is_none()
         && args.document.is_none()
-        && !(args.exit_status && encoded)
         && (args.eval_all
             || !jq::walk::any_subexpr(expr, &mut |e| {
                 matches!(e, Expr::Builtin(Builtin::Del(target))
@@ -15504,7 +15502,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
 
     // #8162: whether an empty XML input is a document in this run, decided before any is read.
     let xml_null_is_document = string_format == Some(TranscodedInput::Xml)
-        && reads_xml_null_document(&args, output_encoder.is_some(), &program.expr);
+        && reads_xml_null_document(&args, &program.expr);
     XML_NULL_IS_DOCUMENT.store(xml_null_is_document, std::sync::atomic::Ordering::SeqCst);
     // Every document of such a run's `--eval-all` list is one yq reads, a `null` one included.
     let _documents_read = xml_null_is_document.then(jq::enter_every_document_read_scope);

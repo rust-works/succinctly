@@ -8630,10 +8630,12 @@ These rows differ:
   Every other comment of a run that read one XML file is on the node yq's decoder gave it as well, entry by entry, matched by key ([#7212](https://github.com/rust-works/succinctly/issues/7212)), so a comment after a closing tag stays after it.
   A run that read several XML files, an entry a write added or renamed, a result that is not the whole document (`.r`, `{"r": .r.y}`) and a sequence a write reordered or resized have those comments attributed by the YAML reader, as the first bullet above says.
 - **Some runs read no document from an empty, blank or comment-only file among several** ([#8162](https://github.com/rust-works/succinctly/issues/8162)), and read a single one as the empty document of a run that read none (`filename` is empty over it, and `-o=xml` writes `<!--` / `-->` without `--eval-all`).
-  These are `-i`, with and without `--eval-all`; `--split-exp`; `--doc`; `-e` under an `-o=<format>` encoder, which `-o auto` over a `.xml` file is; and, without `--eval-all`, a `del()` of the root spelled with parentheses or a pipe (`del((.))`, `del(.|.)`).
+  These are `-i`, with and without `--eval-all`; `--split-exp`; `--doc`; and, without `--eval-all`, a `del()` of the root spelled with parentheses or a pipe (`del((.))`, `del(.|.)`).
+  `-e` under an `-o=<format>` encoder reads it, and counts it as no match, as yq does ([#8177](https://github.com/rust-works/succinctly/issues/8177)).
   So `ea -i 'del(.)'` over three files and an empty fourth writes the first two to the first file, where yq writes three, and over one file and an empty one empties it, where yq keeps it.
   `ea -i` with an empty first file stops with `YAML parse error: empty input`, and so does one whose first file is a comment that is not YAML text (`<!-- a: b: c -->`), where yq writes the results into it.
   `-i` without `--eval-all` leaves an empty file among several as it was, where yq writes every result into the first file, and `--split-exp` names no file after it.
+  Reading the `null` there would write files yq does not write: a comment-only file's comment is lost (yq writes `# c` above `a: 1` for `.a = 1`), `-o=xml` writes nothing for it where yq writes `null`, and `--split-exp '.a // "n"'` writes an empty line where yq writes `a: null`.
 - **The `null` of an empty, blank or comment-only file** ([#8162](https://github.com/rust-works/succinctly/issues/8162)) is not yq's node everywhere.
   A comment-only file's comment is lost (`.a = 1` prints `a: 1`, where yq prints `# c` above it, and `head_comment` is empty where yq's is `c`).
   `-o toml`, `-o csv` and `-o tsv` print it as `null` where yq prints an empty line, as over any empty input.
