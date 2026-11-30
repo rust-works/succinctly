@@ -26052,12 +26052,18 @@ fn yq_list_stage_over(
                 // entries are run in yq's order only to pick the error it raises; one entry has no
                 // other order. A left side with several targets in an entry keeps the per-document
                 // route: within an entry the targets still run first to last, so the last entry's
-                // first target would raise where yq raises its last one.
+                // first target would raise where yq raises its last one. Nor before a `del()` the
+                // walk places, which reads the writes before it over the documents themselves
+                // ([`written_in_place`]).
                 Expr::Update { path, filter }
                     if several
                         && super::eval::yields_at_most_one_value(path)
                         && !has_an_effect(path)
-                        && !has_an_effect(filter) =>
+                        && !has_an_effect(filter)
+                        && !stages[i + 1..].iter().any(|later| {
+                            matches!(later, Expr::Builtin(Builtin::Del(target))
+                                if super::eval::yq_del_walks_together(target))
+                        }) =>
                 {
                     found = Some((i, YqListStage::Update));
                     break;
