@@ -15,7 +15,7 @@
 use succinctly::jq::eval_generic::{
     path_context_pipe_streams_cursors, recurse_cond_streams_cursors,
 };
-use succinctly::jq::{Builtin, Expr, Literal};
+use succinctly::jq::{Builtin, Expr, Literal, MetaSlot};
 
 /// Check if an expression can use the M2 streaming path.
 ///
@@ -337,16 +337,20 @@ pub fn eval_all_matches_per_document(expr: &Expr) -> bool {
 /// documents: an empty list keeps the owned-value route, and so do `-i` and a source with an
 /// anchor or an alias.
 pub fn eval_all_key_rename_per_document(expr: &Expr) -> bool {
-    let (path, value) = match strip(expr) {
-        Expr::Assign { path, value } => (path, value),
-        Expr::Update { path, filter } => (path, filter),
-        _ => return false,
+    let Expr::MetaAssign {
+        target,
+        slot: MetaSlot::KeyName,
+        value,
+        ..
+    } = strip(expr)
+    else {
+        return false;
     };
     if !matches!(**value, Expr::Literal(Literal::String(_))) {
         return false;
     }
     let mut stages = Vec::new();
-    flatten_pipe(path, &mut stages);
+    flatten_pipe(target, &mut stages);
     let Some((last, steps)) = stages.split_last() else {
         return false;
     };
@@ -780,6 +784,54 @@ mod tests {
             ".a | select(fi == 0)",
         ] {
             assert!(!eval_all_matches_per_document(&parse(f)), "{f}");
+        }
+    }
+
+    /// #8132: a lone key rename to a string literal below a step down answers each document on its
+    /// own; anything else keeps the owned-value route.
+    #[test]
+    fn eval_all_key_rename_gate_8132() {
+        let parse = |f: &str| {
+            succinctly::jq::parse_program_with_mode_and_extensions(
+                f,
+                succinctly::jq::ParserMode::Yq,
+                true,
+            )
+            .expect("parses")
+            .expr
+        };
+        for f in [
+            "(.m.a | key) = \"q\"",
+            "(.m[\"0x1\"] | key) = \"q\"",
+            "(.m[0x1] | key) = \"q\"",
+            "(.m[] | key) |= \"q\"",
+            "(.[] | key) = \"q\"",
+            "(.[\"a\"] | key) = \"q\"",
+            "(.m[0] | key) = \"q\"",
+            "(.m.a? | key) = \"q\"",
+            "((.m | .a) | (key)) = \"q\"",
+        ] {
+            assert!(
+                eval_all_key_rename_per_document(&parse(f)),
+                "{f}: {:?}",
+                parse(f)
+            );
+        }
+        for f in [
+            "(.m.a | key) = 1",
+            "(.m.a | key) = .b",
+            "(.m.a | key) += \"q\"",
+            "(. | key) = \"q\"",
+            "(key) = \"q\"",
+            "(.. | key) = \"q\"",
+            "(.m[1:] | key) = \"q\"",
+            "(.m | select(.a) | key) = \"q\"",
+            "(.m.a | key | .) = \"q\"",
+            "(.m[.k] | key) = \"q\"",
+            ".m.a = \"q\"",
+            "(.m.a | key)",
+        ] {
+            assert!(!eval_all_key_rename_per_document(&parse(f)), "{f}");
         }
     }
 }

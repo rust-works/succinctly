@@ -15878,7 +15878,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         && resolve_run_input_format(args.input_format, &input_files) == InputFormat::Yaml
         // #8054: or a `del()` of its own that selects by node metadata, which the owned value
         // answers with defaults and the per-document route resolves on each document's cursor.
-        && (per_document_by_shape || is_lone_write(&program.expr))
+        && (per_document_by_shape || key_rename || is_lone_write(&program.expr))
     {
         let gathered = gather_input_sources(
             &input_files,
