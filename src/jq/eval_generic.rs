@@ -6698,6 +6698,20 @@ fn owned_for_format<V: DocumentValue, S: EvalSemantics>(
     to_owned_with_cursor::<_, S>(value, cursor)
 }
 
+/// Whether a streamed cursor result counts toward yq's `-e` (#8181): yq's rule in yq mode, and in
+/// jq mode simply not `falsy` (jq reads `last_was_falsy` and never this), at no extra cost.
+fn cursor_is_match<S: EvalSemantics, C: DocumentCursor>(
+    cursor: &C,
+    aliases_kept: bool,
+    falsy: bool,
+) -> bool {
+    if S::TAG == EvalTag::Yq {
+        !yq_cursor_no_match(cursor, aliases_kept, falsy)
+    } else {
+        !falsy
+    }
+}
+
 /// [`collect_encoder_comments`] for a result the DOM route holds (a write, a built value): the comments of
 /// `tree`, the presentation tree that goes with `value`, in the shape of the value (#7156). A mapping
 /// entry's head and foot lines are its key's, its trailing comment the value's and the comment on a
@@ -11003,7 +11017,7 @@ impl<V: DocumentValue> GenericResult<V> {
                 stats.count = 1;
                 stats.last_was_falsy = c.is_falsy();
                 // yq's `-e` reads the node it prints (#8181).
-                stats.any_truthy = !yq_cursor_no_match(c, false);
+                stats.any_truthy = cursor_is_match::<S, _>(c, false, stats.last_was_falsy);
             }
             Self::Many(vs) => {
                 for (i, v) in vs.iter().enumerate() {
@@ -11158,7 +11172,7 @@ impl<V: DocumentValue> GenericResult<V> {
                     on_value(out)?;
                     stats.last_was_falsy = c.is_falsy();
                     // yq's `-e` reads the node it prints (#8181).
-                    stats.any_truthy |= !yq_cursor_no_match(c, false);
+                    stats.any_truthy |= cursor_is_match::<S, _>(c, false, stats.last_was_falsy);
                 }
                 stats.count = cs.len();
             }
@@ -11302,7 +11316,7 @@ impl<V: DocumentValue> GenericResult<V> {
                 stats.count = 1;
                 stats.last_was_falsy = c.is_falsy();
                 // yq's `-e` reads the node it prints (#8181).
-                stats.any_truthy = !yq_cursor_no_match(c, true);
+                stats.any_truthy = cursor_is_match::<S, _>(c, true, stats.last_was_falsy);
             }
             Self::Many(vs) => {
                 for (i, v) in vs.iter().enumerate() {
@@ -11338,7 +11352,7 @@ impl<V: DocumentValue> GenericResult<V> {
                     }
                     stats.last_was_falsy = c.is_falsy();
                     // yq's `-e` reads the node it prints (#8181).
-                    stats.any_truthy |= !yq_cursor_no_match(c, true);
+                    stats.any_truthy |= cursor_is_match::<S, _>(c, true, stats.last_was_falsy);
                 }
                 stats.count = cs.len();
             }

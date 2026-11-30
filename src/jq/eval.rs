@@ -30214,15 +30214,17 @@ static ENCODER_NODE_VERDICT: core::sync::atomic::AtomicU8 = core::sync::atomic::
 /// How `-e` reads a printed node (#8181): one of the `YQ_NODE_RULE_*` states, set by
 /// [`set_yq_node_match_rule`] and read by [`yq_cursor_no_match`].
 static YQ_NODE_MATCH_RULE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+/// No `-e`: nothing reads a node, so nothing pays for one.
+const YQ_NODE_RULE_UNUSED: u8 = 0;
 /// The value's truthiness.
-const YQ_NODE_RULE_OFF: u8 = 0;
+const YQ_NODE_RULE_OFF: u8 = 3;
 /// yq's rule, [`DocumentCursor::is_yq_no_match`].
 const YQ_NODE_RULE_ON: u8 = 1;
 /// yq's rule under `-i`, on a cursor that is no alias printed as YAML.
 const YQ_NODE_RULE_IN_PLACE: u8 = 2;
 
 /// Whether this run's `-e` reads each printed node by yq's rule
-/// ([`DocumentCursor::is_yq_no_match`]), set by the yq CLI before it evaluates (#8181).
+/// ([`DocumentCursor::is_yq_no_match`]), set by the yq CLI before it evaluates, under `-e` (#8181).
 ///
 /// Only for a program that navigates and does nothing else (`on`): there every node it prints is
 /// one yq prints too. A program that compares or tests a value can keep a node yq drops where the
@@ -30245,13 +30247,17 @@ pub fn set_yq_node_match_rule(on: bool, in_place: bool) {
 
 /// Whether `-e` reads the printed node `cursor` as no match (#8181).
 ///
-/// yq's rule when [`set_yq_node_match_rule`] turned it on, else the value's truthiness.
-/// `aliases_kept` is whether the output prints an alias node as itself (YAML) rather than its
-/// target.
-pub(crate) fn yq_cursor_no_match<C: DocumentCursor>(cursor: &C, aliases_kept: bool) -> bool {
+/// yq's rule when [`set_yq_node_match_rule`] turned it on, else `falsy`, the value's truthiness the
+/// caller already read. `aliases_kept` is whether the output prints an alias node as itself (YAML)
+/// rather than its target. Only yq mode asks: jq's `-e` reads the last value alone.
+pub(crate) fn yq_cursor_no_match<C: DocumentCursor>(
+    cursor: &C,
+    aliases_kept: bool,
+    falsy: bool,
+) -> bool {
     match YQ_NODE_MATCH_RULE.load(core::sync::atomic::Ordering::Relaxed) {
-        YQ_NODE_RULE_OFF => cursor.is_falsy(),
-        YQ_NODE_RULE_IN_PLACE if aliases_kept && cursor.is_alias() => cursor.is_falsy(),
+        YQ_NODE_RULE_UNUSED | YQ_NODE_RULE_OFF => falsy,
+        YQ_NODE_RULE_IN_PLACE if aliases_kept && cursor.is_alias() => falsy,
         _ => cursor.is_yq_no_match(aliases_kept),
     }
 }
@@ -30301,11 +30307,15 @@ pub fn yq_result_no_match(
 /// an alias's target. Under [`set_yq_node_match_rule`] the node decides; otherwise the result is a
 /// match only when both the value and the node say so, so the node can only take a match away.
 pub(crate) fn set_output_encoder_node<C: DocumentCursor>(node: &C) {
+    let rule = YQ_NODE_MATCH_RULE.load(core::sync::atomic::Ordering::Relaxed);
+    if rule == YQ_NODE_RULE_UNUSED {
+        return;
+    }
     let mut state = ENCODER_NODE_SET;
     if node.is_yq_no_match(false) {
         state |= ENCODER_NODE_NO_MATCH;
     }
-    if YQ_NODE_MATCH_RULE.load(core::sync::atomic::Ordering::Relaxed) != YQ_NODE_RULE_OFF {
+    if rule != YQ_NODE_RULE_OFF {
         state |= ENCODER_NODE_DECIDES;
     }
     ENCODER_NODE_VERDICT.store(state, core::sync::atomic::Ordering::Relaxed);
