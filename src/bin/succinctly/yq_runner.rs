@@ -1706,7 +1706,7 @@ fn empty_input_reads_as(
                     && !may_repeat_a_root_key(&bytes)
                     // Under `--unwrapScalar=false` the head comment of a scalar on its `---` line
                     // is printed from the header (`without_scalar_root_head_after_bom`).
-                    && !(wrap_scalars && starts_with_content_on_a_marker(&bytes))))
+                    && (!wrap_scalars || !starts_with_content_on_a_marker(&bytes))))
             && !(wrap_scalars && bytes.contains(&b'#') && holds_one_bare_marker_document(&bytes));
         let no_header = had_bom
             || later_document
@@ -5346,8 +5346,8 @@ fn without_scalar_root_head_after_bom<W: AsRef<[u64]> + Clone>(
 ) -> CommentTree {
     let scalar = !matches!(value, OwnedValue::Object(_) | OwnedValue::Array(_));
     if scalar
-        && !(WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst)
-            && !starts_with_content_on_a_marker(cursor.text()))
+        && (!WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst)
+            || starts_with_content_on_a_marker(cursor.text()))
         && cursor.is_first_document_content()
         && cursor.follows_byte_order_mark()
     {
