@@ -1175,10 +1175,6 @@ fn is_ident_continue_char(c: char) -> bool {
 /// `parse_with_expr`, which sits in the grammar's recursion, as it was.
 #[inline(never)]
 fn finish_with(path: Expr, update: &Expr) -> Expr {
-    // #8140: `with` keeps the effect of each assignment in its update, which a comma target split
-    // into a rename and writes no longer is as a whole: it keeps the target it had before.
-    let joined = unsplit_mixed_key_assigns(update);
-    let update = joined.as_ref().unwrap_or(update);
     if let Some(stages) = with_meta_stages(&path, update) {
         return stages;
     }
@@ -3247,7 +3243,7 @@ fn yq_assignment_over_list(stage: &Expr, retarget: impl FnOnce(&Expr) -> Expr) -
 /// still read from the document as it was, so a node that the update moves (`|= reverse` over a
 /// sequence's items) is printed where it was, as yq prints the node it holds. Only that shape
 /// qualifies: one `..`, navigation before it, `select`s after it.
-fn yq_assign_after_descent(mut stages: Vec<Expr>) -> Vec<Expr> {
+fn yq_assign_after_descent(stages: Vec<Expr>) -> Vec<Expr> {
     // `A | .. | B`: the index of the one `..`, with navigation before it and `select`s after it.
     fn descent_prefix(prefix: &[Expr]) -> Option<usize> {
         let at = prefix
@@ -3258,15 +3254,6 @@ fn yq_assign_after_descent(mut stages: Vec<Expr>) -> Vec<Expr> {
                 matches!(stage, Expr::Builtin(Builtin::Select(cond)) if reads_only_the_value(cond))
             });
         shaped.then_some(at)
-    }
-    // #8140: a comma target split into a rename and writes is one assignment over the list here,
-    // as it was before the split: the rewrite below needs the whole target.
-    for i in 1..stages.len() {
-        if descent_prefix(&stages[..i]).is_some() {
-            if let Some(joined) = unsplit_mixed_key_assign(&stages[i]) {
-                stages[i] = joined;
-            }
-        }
     }
     let Some((at, descent)) = (1..stages.len()).find_map(|i| {
         let descent = descent_prefix(&stages[..i])?;
@@ -3287,113 +3274,58 @@ fn yq_assign_after_descent(mut stages: Vec<Expr>) -> Vec<Expr> {
     out
 }
 
-/// The assignment a comma target split by `split_mixed_key_assign` was before the split (#8140):
-/// the rename `((K1, ...) | key) = V` and the writes `P = V` after it are `(P, ..., (K1 | key),
-/// ...) = V` again, the value branches first, which is the order the writes take. `None` for any
-/// other stage.
-fn unsplit_mixed_key_assign(stage: &Expr) -> Option<Expr> {
-    let Expr::Pipe(parts) = super::eval::unwrap_paren(stage) else {
-        return None;
+/// A yq program whose whole filter is an `=` or `|=` over a comma target that mixes value branches
+/// with key branches ([`yq_mixed_key_comma`]), as the key rename followed by the value writes:
+/// `(V1, V2, (K1 | key), ...) = LITERAL` is `((K1, ...) | key) = LITERAL | V1 = LITERAL | V2 =
+/// LITERAL` (#8140). Any other program is returned as it is.
+///
+/// yq resolves every target before it writes any; renaming first, against the document as it was
+/// read, is the same where no key branch's path begins a value branch's, which
+/// [`yq_mixed_key_comma`] checks. Each part is the ordinary write of its own target, slices
+/// included: a branch through a slice result writes or renames nothing, as yq's copy of that result
+/// takes it (#8106). A rename that is not exactly yq's keeps the document as it was
+/// ([`Expr::is_split_key_rename`]), so the program answers what the unsplit target answers.
+///
+/// Only the whole filter is split: there the presentation replay follows the rename and the writes,
+/// so the renamed key keeps its comments as in yq. Inside anything else (`. as $d | ...`, `..., .`,
+/// `.m | ... | .`, `with`, after `.. | select(..)`, a `def` before it) the replay may not follow the
+/// filter, and the renamed key would lose a comment that yq and the unsplit target both keep.
+fn yq_split_whole_program(expr: Expr) -> Expr {
+    let (path, value, is_update) = match &expr {
+        Expr::Assign { path, value } => (path, value, false),
+        Expr::Update { path, filter } => (path, filter, true),
+        _ => return expr,
     };
-    let (
-        Expr::MetaAssign {
-            target,
-            slot: MetaSlot::KeyName,
-            value,
-            is_update,
-        },
-        writes,
-    ) = parts.split_first()?
-    else {
-        return None;
-    };
-    let Some(Expr::Comma(keys)) = target
-        .is_split_key_rename()
-        .then(|| target.key_node_prefix())?
-    else {
-        return None; // patchcov: coverage tolerate-line reason="unreachable: a split rename's target is a bare comma piped into `key` (#8140)"
-    };
-    let mut branches = Vec::with_capacity(writes.len() + keys.len());
-    for write in writes {
-        match write {
-            Expr::Assign { path, .. } | Expr::Update { path, .. } => {
-                branches.push((**path).clone());
-            }
-            _ => return None, // patchcov: coverage tolerate-line reason="unreachable: the split's writes are plain `=` or `|=` writes of chains (#8140)"
-        }
-    }
-    branches.extend(keys.iter().map(|key| {
-        Expr::Paren(Box::new(Expr::pipe(vec![
-            key.clone(),
-            Expr::Builtin(Builtin::Key),
-        ])))
-    }));
-    let path = Box::new(Expr::Paren(Box::new(Expr::Comma(branches))));
-    Some(if *is_update {
-        Expr::Update {
-            path,
-            filter: value.clone(),
-        }
-    } else {
-        Expr::Assign {
-            path,
-            value: value.clone(),
-        }
-    })
-}
-
-/// Whether `stage` is a comma target split by `split_mixed_key_assign` (#8140).
-fn is_split_mixed_key_assign(stage: &Expr) -> bool {
-    matches!(
-        super::eval::unwrap_paren(stage),
-        Expr::Pipe(parts) if matches!(
-            parts.first(),
-            Some(Expr::MetaAssign { target, slot: MetaSlot::KeyName, .. })
-                if target.is_split_key_rename()
-        )
-    )
-}
-
-/// A yq program with a split comma target kept only where the target is the whole program
-/// (#8140): there the presentation replay follows the rename and the writes, so the renamed key
-/// keeps its comments as in yq. Anywhere else (`. as $d | ...`, `..., .`, `.m | ... | .`, a `def`
-/// before it) the replay may not follow the filter, and the renamed key would lose a comment yq and
-/// the unsplit target both keep, so the target is the assignment it was before the split.
-fn yq_split_only_whole_program(expr: Expr) -> Expr {
-    fn unsplit(expr: &Expr) -> Expr {
-        unsplit_mixed_key_assign(expr)
-            .unwrap_or_else(|| super::walk::map_subexprs(expr, &mut |e: &Expr| unsplit(e)))
-    }
-    if is_split_mixed_key_assign(&expr)
-        || !super::walk::any_subexpr(&expr, &mut |e| is_split_mixed_key_assign(e))
-    {
+    let Some((values, keys)) = yq_mixed_key_comma(path, value) else {
         return expr;
-    }
-    unsplit(&expr)
-}
-
-/// `expr` with every split comma target in its pipes, commas and parentheses made the assignment
-/// it was before the split ([`unsplit_mixed_key_assign`]), or `None` where it holds none (#8140).
-fn unsplit_mixed_key_assigns(expr: &Expr) -> Option<Expr> {
-    if let Some(joined) = unsplit_mixed_key_assign(expr) {
-        return Some(joined);
-    }
-    let rebuilt = |parts: &[Expr]| -> Option<Vec<Expr>> {
-        let joined: Vec<Option<Expr>> = parts.iter().map(unsplit_mixed_key_assigns).collect();
-        joined.iter().any(Option::is_some).then(|| {
-            joined
-                .into_iter()
-                .zip(parts)
-                .map(|(joined, part)| joined.unwrap_or_else(|| part.clone()))
-                .collect()
-        })
     };
-    match expr {
-        Expr::Paren(inner) => unsplit_mixed_key_assigns(inner).map(|e| Expr::Paren(Box::new(e))),
-        Expr::Pipe(parts) => rebuilt(parts).map(|parts| Expr::Pipe(parts.into())),
-        Expr::Comma(parts) => rebuilt(parts).map(Expr::Comma),
-        _ => None,
-    }
+    let value = (**value).clone();
+    // A bare comma, even of one branch, marks the rename as this split's
+    // (`Expr::is_split_key_rename`): one the document does not allow leaves the document as it
+    // was, and the value writes then answer what the target answered before the split.
+    let mut stages = vec![Expr::MetaAssign {
+        target: Box::new(Expr::Pipe(
+            vec![Expr::Comma(keys), Expr::Builtin(Builtin::Key)].into(),
+        )),
+        slot: MetaSlot::KeyName,
+        value: Box::new(value.clone()),
+        is_update,
+    }];
+    stages.extend(values.into_iter().map(|branch| {
+        let path = Box::new(branch);
+        if is_update {
+            Expr::Update {
+                path,
+                filter: Box::new(value.clone()),
+            }
+        } else {
+            Expr::Assign {
+                path,
+                value: Box::new(value.clone()),
+            }
+        }
+    }));
+    Expr::pipe(stages)
 }
 
 /// #6821: a pipe in yq mode whose stage after the first is a bare `$name`. yq's `GET_VARIABLE`
@@ -13951,11 +13883,6 @@ impl<'a> Parser<'a> {
     /// assignment parser keeps one `Expr`-sized local.
     fn assign_or_rename_key(&self, left: Expr, value: Expr, is_update: bool) -> Expr {
         let target = Self::fold_sum_or_merge_key(left);
-        if self.mode == ParserMode::Yq {
-            if let Some((values, keys)) = yq_mixed_key_comma(&target, &value) {
-                return self.split_mixed_key_assign(values, keys, value, is_update);
-            }
-        }
         if self.mode == ParserMode::Yq && target.key_node_prefix().is_some() {
             return Expr::MetaAssign {
                 target: Box::new(target),
@@ -13984,43 +13911,6 @@ impl<'a> Parser<'a> {
             Some((writes, target)) => Expr::pipe(vec![writes, build(target, value)]),
             None => build(target, value),
         }
-    }
-
-    /// `(V1, V2, (K1 | key), ...) = LITERAL` (or `|=`), a comma target that mixes value branches with
-    /// key branches ([`yq_mixed_key_comma`]), as the key rename followed by the value writes:
-    /// `((K1, ...) | key) = LITERAL | V1 = LITERAL | V2 = LITERAL` (#8140). yq resolves every target
-    /// before it writes any; renaming first, against the document as it was read, is the same where
-    /// no key branch's path begins a value branch's, which [`yq_mixed_key_comma`] checks. Each part
-    /// is the ordinary write of its own target, slices included: a branch through a slice result
-    /// writes or renames nothing, as yq's copy of that result takes it (#8106). A rename that is not
-    /// exactly yq's keeps the document as it was ([`Expr::is_split_key_rename`]), so the target
-    /// answers what it answered before the split.
-    #[inline(never)]
-    fn split_mixed_key_assign(
-        &self,
-        values: Vec<Expr>,
-        keys: Vec<Expr>,
-        value: Expr,
-        is_update: bool,
-    ) -> Expr {
-        // A bare comma, even of one branch, marks the rename as this split's
-        // (`Expr::is_split_key_rename`): one the document does not allow leaves the document as
-        // it was, and the value writes then answer what the target answered before the split.
-        let rename = Expr::MetaAssign {
-            target: Box::new(Expr::Pipe(
-                vec![Expr::Comma(keys), Expr::Builtin(Builtin::Key)].into(),
-            )),
-            slot: MetaSlot::KeyName,
-            value: Box::new(value.clone()),
-            is_update,
-        };
-        let mut stages = vec![rename];
-        stages.extend(
-            values
-                .into_iter()
-                .map(|branch| self.assign_or_rename_key(branch, value.clone(), is_update)),
-        );
-        Expr::pipe(stages)
     }
 
     /// An `op=` update of `left` (`+=`, `*=`, ...), with yq's update-or-create idiom read as yq does
@@ -15303,7 +15193,7 @@ pub fn parse_with_mode_and_extensions(
         parser.skip_ws();
         if parser.is_eof() {
             Ok(if parser.mode == ParserMode::Yq {
-                yq_split_only_whole_program(expr)
+                yq_split_whole_program(expr)
             } else {
                 expr
             })
@@ -15469,7 +15359,7 @@ fn finish_program(mut parser: Parser<'_>) -> Result<Program, Vec<ParseError>> {
         parser.skip_ws();
         if parser.is_eof() {
             if parser.mode == ParserMode::Yq {
-                program.expr = yq_split_only_whole_program(program.expr);
+                program.expr = yq_split_whole_program(program.expr);
             }
             Ok(program)
         } else {
