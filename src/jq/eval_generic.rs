@@ -26159,6 +26159,112 @@ fn yq_meta_write_may_raise(stage: &Expr) -> bool {
     }
 }
 
+/// Whether `stages` starts with a write ([`yq_keeps_empty_list`]) and reaches a metadata write's
+/// `=` whose right side may raise ([`yq_meta_write_may_raise`]) through stages that each keep an
+/// empty list empty (#8180): over an empty list yq runs each of them and raises that write's
+/// error (`ea '.z[] | .b |= 1 | .c line_comment = error("x")'` raises `x`).
+fn yq_meta_chain_may_raise(stages: &[Expr]) -> bool {
+    // `stages` is never empty here: the callers pass the rest of a pipe from a stage it holds.
+    if !matches!(
+        stages.first().map(unwrap_paren),
+        Some(
+            Expr::MetaAssign { .. }
+                | Expr::Assign { .. }
+                | Expr::Update { .. }
+                | Expr::CompoundAssign { .. }
+        )
+    ) {
+        return false;
+    }
+    for stage in stages {
+        if yq_meta_write_may_raise(stage) {
+            return true;
+        }
+        if !yq_keeps_empty_list(stage) {
+            return false;
+        }
+    }
+    false
+}
+
+/// Whether a pipe stage leaves an empty context list empty in yq and runs nothing that could fail
+/// to end or act outside the value, reading only the values of the nodes it is given (#8180):
+/// navigation, `select`, and a write (`=`, `|=`, an arithmetic update or a metadata
+/// write, a key rename of a navigated key included) to a navigated target of a `yq_inert` value,
+/// which yq answers with its context list.
+///
+/// Not a supported entry point.
+#[doc(hidden)]
+#[must_use]
+pub fn yq_keeps_empty_list(stage: &Expr) -> bool {
+    match unwrap_paren(stage) {
+        Expr::Builtin(Builtin::Select(cond)) => yq_inert(cond),
+        Expr::Pipe(stages) => stages.iter().all(yq_keeps_empty_list),
+        Expr::MetaAssign {
+            target,
+            slot,
+            value,
+            ..
+        } => {
+            // A key rename's target is the path to the key, then `key` (the parser's own split).
+            let target = match slot {
+                MetaSlot::KeyName => target
+                    .key_node_prefix()
+                    .is_some_and(|path| yq_navigates_only(&path)),
+                _ => yq_navigates_only(target),
+            };
+            target && yq_inert(value)
+        }
+        Expr::Assign { path, value } | Expr::CompoundAssign { path, value, .. } => {
+            yq_navigates_only(path) && yq_inert(value)
+        }
+        Expr::Update { path, filter } => yq_navigates_only(path) && yq_inert(filter),
+        other => yq_navigates_only(other),
+    }
+}
+
+/// Whether `expr` ends, acts on nothing outside its value and reads only the values of its input
+/// (no metadata, position or variable): navigation, scalar literals, and comparisons, booleans and
+/// arithmetic of these, through pipes, commas, `select`, `?` and parentheses (#8180).
+fn yq_inert(expr: &Expr) -> bool {
+    match unwrap_paren(expr) {
+        Expr::Literal(_) | Expr::Not | Expr::Builtin(Builtin::Empty) => true,
+        Expr::Builtin(Builtin::Select(inner)) | Expr::Optional(inner) | Expr::Negate(inner) => {
+            yq_inert(inner)
+        }
+        Expr::Pipe(stages) => stages.iter().all(yq_inert),
+        Expr::Comma(items) => items.iter().all(yq_inert),
+        Expr::Compare { left, right, .. } | Expr::Arithmetic { left, right, .. } => {
+            yq_inert(left) && yq_inert(right)
+        }
+        Expr::And(left, right) | Expr::Or(left, right) => yq_inert(left) && yq_inert(right),
+        other => yq_navigates_only(other),
+    }
+}
+
+/// Whether `expr` only navigates, without a condition: `.`, keys, indexes, slices, `.[]`, `..`,
+/// through pipes, commas, `?` and parentheses (#8180).
+///
+/// Not a supported entry point.
+#[doc(hidden)]
+#[must_use]
+pub fn yq_navigates_only(expr: &Expr) -> bool {
+    match unwrap_paren(expr) {
+        Expr::Identity
+        | Expr::Field(_)
+        | Expr::Index { .. }
+        | Expr::Slice { .. }
+        | Expr::ArrayKey(_)
+        | Expr::Iterate
+        | Expr::RecursiveDescent
+        | Expr::RecursiveDescentWithKeys => true,
+        Expr::Optional(inner) => yq_navigates_only(inner),
+        Expr::Pipe(stages) => stages.iter().all(yq_navigates_only),
+        Expr::Comma(items) => items.iter().all(yq_navigates_only),
+        _ => false,
+    }
+}
+
 /// Whether `control` is what an `error(m)` raised (its payload, or `aborted` for a message with
 /// no answer): the only errors a [`YqListStage::MetaEmpty`] stage raises over an empty list
 /// (#8164). A builtin's own refusal of the node the empty-list rule builds may be one yq does not
@@ -26286,7 +26392,7 @@ fn yq_list_stage_over(
         if documents
             && !together
             && i > 0
-            && yq_meta_write_may_raise(stage)
+            && (yq_meta_write_may_raise(stage) || yq_meta_chain_may_raise(&stages[i..]))
             && stages[..i].iter().all(yq_stage_keeps_position)
             && !stages.iter().any(needs_path_context)
         {
@@ -26526,14 +26632,26 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
         // #8164: the same over a list of nodes that lost `EvaluateTogether`, and for the writes
         // right after either, which see the same empty list: each raises an `error(...)`'s error,
         // which yq raises there too, and writes nothing otherwise.
-        if together_write || matches!(kind, YqListStage::MetaEmpty) {
+        // #8180: and behind writes that keep the empty list empty (`.b |= 1`, a key rename), which
+        // yq runs over it before the metadata write.
+        if together_write
+            || matches!(kind, YqListStage::MetaEmpty)
+            || yq_meta_chain_may_raise(&stages[at..])
+        {
             let mut next = at;
-            while let Some(Expr::MetaAssign { value: rhs, .. }) = stages.get(next).map(unwrap_paren)
-            {
+            while let Some(stage) = stages.get(next).map(unwrap_paren) {
+                let Expr::MetaAssign { value: rhs, .. } = stage else {
+                    // #8180: a stage that keeps the empty list empty is run over it for nothing.
+                    if yq_keeps_empty_list(stage) {
+                        next += 1;
+                        continue;
+                    }
+                    break;
+                };
                 let first = next == at;
                 // A write with no `error` in its right side (or a `|=`, or a rename) writes
                 // nothing over the empty list and raises nothing here.
-                if !first && !yq_meta_write_may_raise(&stages[next]) {
+                if !(yq_meta_write_may_raise(stage) || (first && together_write)) {
                     next += 1;
                     continue;
                 }
