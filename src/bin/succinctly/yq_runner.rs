@@ -9020,8 +9020,8 @@ fn resolve_meta_assign_writes(
     expr: &Expr,
     root_value: &OwnedValue,
     // Whether the document holds an alias or a merge key, whose nodes `root_value` holds as
-    // copies (#8141).
-    shares_nodes: bool,
+    // copies (#8141); asked only when `expr` holds a metadata write.
+    shares_nodes: impl FnOnce() -> bool,
     sink: &mut ErrorSink,
 ) -> Option<Vec<ResolvedMetaWrite>> {
     let total = count_meta_assigns(expr);
@@ -9079,6 +9079,7 @@ fn resolve_meta_assign_writes(
         return None;
     }
     let mut out = Vec::new();
+    let shares_nodes = shares_nodes();
     resolve_pipeline_writes(&stages, root_value, true, shares_nodes, sink, &mut out).then_some(out)
 }
 
@@ -11356,7 +11357,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         Some((pristine, _)) => match resolve_meta_assign_writes(
             expr,
             pristine,
-            has_aliases || succinctly::yaml::may_hold_merge_keys(cursor),
+            || has_aliases || succinctly::yaml::may_hold_merge_keys(cursor),
             sink,
         ) {
             Some(writes) => writes,
@@ -21410,7 +21411,7 @@ mod tests {
             let mut sink = ErrorSink::default();
             let root = OwnedValue::Null;
             assert!(
-                resolve_meta_assign_writes(&expr, &root, false, &mut sink).is_none(),
+                resolve_meta_assign_writes(&expr, &root, || false, &mut sink).is_none(),
                 "{filter}"
             );
             assert_eq!(sink.report_count(), 1, "{filter}");
@@ -21425,7 +21426,7 @@ mod tests {
                 resolve_meta_assign_writes(
                     &expr,
                     &OwnedValue::Null,
-                    false,
+                    || false,
                     &mut ErrorSink::default()
                 )
                 .is_some(),
@@ -21536,7 +21537,7 @@ mod tests {
         assert!(resolve_meta_assign_writes(
             &expr,
             &OwnedValue::Null,
-            false,
+            || false,
             &mut ErrorSink::default()
         )
         .is_some());
