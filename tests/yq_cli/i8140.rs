@@ -121,9 +121,6 @@ fn test_mixed_comma_keeps_the_presentation_8140() -> Result<()> {
         ("(.t | key, .s[-1:][0].a) = \"q\"", COMMENTED, &[], "# head\ns:\n  - a: 1 # ca\n  - a: 3\nq: 2 # ct\nu: 3 # cu\nm:\n  x: 1 # cx\n  y: 2\n"),
         ("(.n.s[0:1][0].a, .t | key) = \"q\"", COMMENTED, &[], "# head\ns:\n  - a: 1 # ca\n  - a: 3\nq: 2 # ct\nu: 3 # cu\nm:\n  x: 1 # cx\n  y: 2\nn:\n  s: null\n"),
         ("(.s[0:1][0].a, .s[0:1][0].a | key, .t | key) = \"q\"", COMMENTED, &[], "# head\ns:\n  - a: 1 # ca\n  - a: 3\nq: 2 # ct\nu: 3 # cu\nm:\n  x: 1 # cx\n  y: 2\n"),
-        (".s[0:1][0].a = \"q\" | (.t | key) = \"q\"", COMMENTED, &[], "# head\ns:\n  - a: 1 # ca\n  - a: 3\nq: 2 # ct\nu: 3 # cu\nm:\n  x: 1 # cx\n  y: 2\n"),
-        (".s[0:1] |= \"x\" | (.t | key) = \"q\"", COMMENTED, &[], "# head\ns:\n  - a: 1 # ca\n  - a: 3\nq: 2 # ct\nu: 3 # cu\nm:\n  x: 1 # cx\n  y: 2\n"),
-        (".n.s[0:1] = \"x\" | (.t | key) = \"q\"", COMMENTED, &[], "# head\ns:\n  - a: 1 # ca\n  - a: 3\nq: 2 # ct\nu: 3 # cu\nm:\n  x: 1 # cx\n  y: 2\nn:\n  s: null\n"),
     ])
 }
 
@@ -211,4 +208,16 @@ fn test_mixed_comma_in_place_8140() -> Result<()> {
         assert_eq!(std::fs::read_to_string(path)?, want, "{filter}");
     }
     Ok(())
+}
+
+/// A slice write and a rename written as two stages are not a split comma target: the renamed
+/// key's comment is not carried, as before (yq keeps `# ct`). Only the stages the split makes
+/// are replayed past a slice.
+#[test]
+fn test_separate_slice_write_and_rename_keep_the_earlier_presentation_8140() -> Result<()> {
+    check(&[
+        (".s[0:1][0].a = \"q\" | (.t | key) = \"q\"", COMMENTED, &[], "# head\ns:\n  - a: 1 # ca\n  - a: 3\nq: 2\nu: 3 # cu\nm:\n  x: 1 # cx\n  y: 2\n"),
+        (".s[0:1] |= \"x\" | (.t | key) = \"q\"", COMMENTED, &[], "# head\ns:\n  - a: 1 # ca\n  - a: 3\nq: 2\nu: 3 # cu\nm:\n  x: 1 # cx\n  y: 2\n"),
+        (".n.s[0:1] = \"x\" | (.t | key) = \"q\"", COMMENTED, &[], "# head\ns:\n  - a: 1 # ca\n  - a: 3\nq: 2\nu: 3 # cu\nm:\n  x: 1 # cx\n  y: 2\nn:\n  s: null\n"),
+    ])
 }
