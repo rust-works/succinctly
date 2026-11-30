@@ -11424,7 +11424,7 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
         // answers, as the document that node is ([`filtering_nav_route`] says when). A run that
         // reports anything (`.x = 1` on a sequence) is dropped for the route below, which reports
         // it as it always has: yq prints none of the outputs before the failure.
-        if FILTERING_NAV_ROUTE_OPEN.with(Cell::get) {
+        if FILTERING_NAV_ROUTE_OPEN.with(Cell::get) && FILTERING_NAV_ROUTE_ALLOWED.with(Cell::get) {
             if let Some((rest, navigated)) = filtering_nav_route(cursor, expr) {
                 let mut scratch = ErrorSink::silent();
                 let mut out = Vec::with_capacity(navigated.len());
@@ -11531,6 +11531,9 @@ thread_local! {
     /// Whether the node-by-node route of #8244 may answer the documents of the current run: one
     /// run takes it for every document or for none ([`close_filtering_nav_route_unless_all`]).
     static FILTERING_NAV_ROUTE_OPEN: Cell<bool> = const { Cell::new(true) };
+    /// Whether this program may take that route at all: not `-i` over several files, which yq
+    /// edits as one run (a file it leaves when another fails is one the route would write).
+    static FILTERING_NAV_ROUTE_ALLOWED: Cell<bool> = const { Cell::new(true) };
 }
 
 /// Keeps [`FILTERING_NAV_ROUTE_OPEN`] as one run of documents set it, and opens it again when the
@@ -11552,13 +11555,38 @@ fn close_filtering_nav_route_unless_all<'a, W: AsRef<[u64]> + Clone + 'a>(
     need_comments: bool,
     documents: impl IntoIterator<Item = YamlCursor<'a, W>>,
 ) -> FilteringNavRouteScope {
-    let open = !(need_comments || writes_tag(expr))
-        || split_leading_filtering_nav(expr).is_none()
-        || documents
-            .into_iter()
-            .all(|document| filtering_nav_route(document, expr).is_some());
+    let open = FILTERING_NAV_ROUTE_ALLOWED.with(Cell::get)
+        && (split_leading_filtering_nav(expr).is_none()
+            || documents.into_iter().all(|document| {
+                let program = program_for_document(document, expr, need_comments);
+                (need_comments || writes_tag(&program))
+                    && filtering_nav_route(document, &program).is_some()
+            }));
     FILTERING_NAV_ROUTE_OPEN.with(|cell| cell.set(open));
     FilteringNavRouteScope
+}
+
+/// `expr` as [`evaluate_yaml_cursor_in_document`] runs it on `document`, after the rewrites it makes
+/// first (a write target resolved on the cursor, a reorder answered as a write), so the run's
+/// check sees the program each document's check sees.
+fn program_for_document<W: AsRef<[u64]> + Clone>(
+    document: YamlCursor<'_, W>,
+    expr: &Expr,
+    need_comments: bool,
+) -> Expr {
+    let mut program = expr.clone();
+    loop {
+        if let Some(resolved) = resolve_metadata_write_targets(document, &program) {
+            program = resolved;
+        } else if let Some(written) = need_comments
+            .then(|| reorder_read_as_write(document, &program))
+            .flatten()
+        {
+            program = written;
+        } else {
+            return program;
+        }
+    }
 }
 
 /// The rest of `expr` after its iterating or selecting navigation, and the nodes that navigation
@@ -11598,14 +11626,46 @@ fn filtering_nav_route<'a, W: AsRef<[u64]> + Clone>(
 /// "n"`): a right side such as `.` reads the node the write goes into, which yq has already
 /// changed in place when it reads it (`.w = .` nests the written node in itself), so it is left to
 /// the whole-document route. An update's filter reads its own target, which is the same here.
+///
+/// Nor a write that the whole-document route answers differently from a write on the node alone:
+/// one that replaces the node itself (`. = 5`, `. |= ...`, `del(.)`), whose new node would keep
+/// the comments above the old one; an `alias` write; a `head_comment`, `foot_comment` or
+/// `comments` write; and a `tag` write beside a value write (`.x = "1" | .x tag = "!!int"`), which
+/// yq applies to the value written. Those keep their earlier answer or refusal.
 fn writes_only_closed_values(rest: &Expr) -> bool {
-    !jq::walk::any_subexpr(rest, &mut |e| match e {
-        Expr::Assign { value, .. }
-        | Expr::CompoundAssign { value, .. }
-        | Expr::AlternativeAssign { value, .. }
-        | Expr::MetaAssign { value, .. } => !is_closed_literal(value),
+    let mut value_writes = false;
+    let declined = jq::walk::any_subexpr(rest, &mut |e| match e {
+        Expr::Assign { path, value }
+        | Expr::CompoundAssign { path, value, .. }
+        | Expr::AlternativeAssign { path, value } => {
+            value_writes = true;
+            !is_closed_literal(value) || is_the_node(path)
+        }
+        Expr::Update { path, .. } => {
+            value_writes = true;
+            is_the_node(path)
+        }
+        Expr::Builtin(Builtin::Del(path)) => {
+            value_writes = true;
+            is_the_node(path)
+        }
+        Expr::Builtin(Builtin::SetPath(..) | Builtin::DelPaths(_)) => true,
+        Expr::MetaAssign { value, .. } => !is_closed_literal(value),
         _ => false,
-    })
+    });
+    !declined
+        && !writes_alias(rest)
+        && !writes_head_foot_or_comments(rest)
+        && !(value_writes && writes_tag(rest))
+}
+
+/// Whether a write's target is the node it runs on (`.`, `(.)`, `.?`).
+fn is_the_node(path: &Expr) -> bool {
+    match strip_parens(path) {
+        Expr::Identity => true,
+        Expr::Optional(inner) => is_the_node(inner),
+        _ => false,
+    }
 }
 
 /// The nodes `nav` answers on `cursor`, each a node of the document that carries its own
@@ -18013,6 +18073,11 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         // twice is read the second time as the run would have written it.
         let mut held_back: IndexMap<std::path::PathBuf, (std::path::PathBuf, Vec<u8>)> =
             IndexMap::new();
+        // #8244: the node-by-node write route is one file's answer, which yq does not give a run
+        // over several files.
+        if input_files.len() > 1 {
+            FILTERING_NAV_ROUTE_ALLOWED.with(|allowed| allowed.set(false));
+        }
         'inplace_files: for (file_index, file_path) in input_files.iter().enumerate() {
             // #2427: `file_index` is a per-file constant on this path -- each
             // file is evaluated independently, so there is no combined
