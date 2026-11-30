@@ -7265,6 +7265,10 @@ Residual divergences remain, all in cases yq itself reaches through its node mod
   Everywhere that rule does not reach, the key is `null`, as a `~` key's is, so `{(Null): 1, (null): 2} | length` is `1` (yq `2`) and `{(Null): 1} | keys` is `["null"]` (yq `[null]`).
   yq prints a key in another case under a tag (`!!null nULL: 1`), which `succinctly yq` leaves out (`nULL: 1`); JSON output agrees.
   A bracket key is named by its text, as `.m[~]` is: `.m[Null]` is `.m["Null"]`.
+  Only a lone literal is: `.m[Null, NULL]` answers `null` twice over `m: {Null: 1, NULL: 3}` (yq `1` and `3`).
+  A key such a bracket writes is quoted (`-n '.m[Null] = 7'` prints `m:` / `"Null": 7`, yq `Null: 7`).
+  A `"Null"` string key written after it takes the value but not the quotes (`{(Null): 1, "Null": 2}` is `Null: 2`, yq `"Null": 2`); JSON output agrees.
+  Like `~`, it takes no postfix: `Null.a`, `NULL[0]` and `nULL[]` are parse errors, as in yq.
 - **What reading grows** ([#8125](https://github.com/rust-works/succinctly/issues/8125)). yq turns a null it reads a field from into a mapping holding that field, so a later read of the same node sees more than here: `{(.m): .[]}` over an empty document answers once more in yq, and `{(.m): 1}, .` prints `{"m": null}` second.
   A mapping under a `!!null` tag (`n: !!null {a: 1}`) is read here as the mapping, where yq reads a null, so `.n` prints it and a `.[]` over it answers once more here.
 - **Several inputs.** After a fan-out (`.[] | {.k}`), yq runs `COLLECT_OBJECT` once over every
@@ -7595,7 +7599,7 @@ The root metadata write (`. style = "flow"`, #798) and the terminators after a g
 
 yq's `~` null literal, its `toyaml`/`fromyaml` spellings and `SRC as $v ireduce (INIT; UPDATE)` (`reduce SRC as $v (INIT; UPDATE)`) are yq syntax and parse without the flag ([#5456](https://github.com/rust-works/succinctly/issues/5456)).
 A `~` written into a document prints as `null` in YAML output where yq keeps `~` (`.a = ~` is `a: ~` in yq), the null-spelling loss tracked on [#2802](https://github.com/rust-works/succinctly/issues/2802); `-o=json` agrees.
-`Null` and `NULL` (any case of `null`) are the same literal ([#8182](https://github.com/rust-works/succinctly/issues/8182)), and print as `null` in YAML output in the same way where yq keeps their text (`Null`, `[NULL]`, `Null | tostring`).
+`Null` and `NULL` (any case of `null`) are the same literal ([#8182](https://github.com/rust-works/succinctly/issues/8182)), and print as `null` in YAML output in the same way where yq keeps their text (`Null`, `[NULL]`, `Null | tostring`, and `"\(Null)"`, which is `null` here and `Null` in yq).
 
 `array_to_map` ([#5458](https://github.com/rust-works/succinctly/issues/5458)) is a parser-level desugar over `to_entries`/`from_entries`, so it keeps `from_entries`'s string keys where yq's are ints (`.b | array_to_map | keys` is `["0","1","2"]`, yq `[0,1,2]`) and prints a nested container in block style where yq prints flow style; values and `-o=json` output agree.
 

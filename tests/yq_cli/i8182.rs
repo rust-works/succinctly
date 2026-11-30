@@ -6,7 +6,7 @@
 
 use anyhow::Result;
 
-use crate::{run_jq_stdin_with_stderr, run_yq_stdin};
+use crate::{run_jq_stdin_with_stderr, run_yq_stdin, run_yq_stdin_with_stderr};
 
 /// `(args, filter, input, yq's output)`.
 const ROWS: &[(&[&str], &str, &str, &str)] = &[
@@ -123,6 +123,7 @@ const ROWS: &[(&[&str], &str, &str, &str)] = &[
         "x: 1\n",
         "{\"x\":1,\"a\":null}\n",
     ),
+    (&[], "Null | .a", "a: 1\n", "null\n"),
 ];
 
 /// `(args, filter, input, succinctly's output)` where yq answers otherwise: the value prints as
@@ -144,6 +145,19 @@ const RECORDED_ROWS: &[(&[&str], &str, &str, &str)] = &[
     (&[], "{(Null): 1, (null): 2} | length", "a: 1\n", "1\n"),
     // yq: "!!null nULL: 1\n"
     (&[], "{(nULL): 1}", "a: 1\n", "nULL: 1\n"),
+    // yq: "Null\n"
+    (&[], "\"\\(Null)\"", "a: 1\n", "null\n"),
+    // yq: "1\n3\n"
+    (
+        &[],
+        ".m[Null, NULL]",
+        "m:\n  Null: 1\n  NULL: 3\n",
+        "null\nnull\n",
+    ),
+    // yq: "m:\n  Null: 7\n"
+    (&["-n"], ".m[Null] = 7", "", "m:\n  \"Null\": 7\n"),
+    // yq: "\"Null\": 2\n"
+    (&[], "{(Null): 1, \"Null\": 2}", "a: 1\n", "Null: 2\n"),
 ];
 
 fn assert_prints(rows: &[(&[&str], &str, &str, &str)]) -> Result<()> {
@@ -175,6 +189,24 @@ fn jq_mode_is_unchanged_8182() -> Result<()> {
         let (stdout, stderr, code) = run_jq_stdin_with_stderr(filter, "null", &["-c"])?;
         assert_eq!((stdout.as_str(), code), ("", 3), "{filter}");
         assert!(stderr.contains("/0 is not defined"), "{filter}: {stderr}");
+    }
+    Ok(())
+}
+
+/// Like `~`, a spelled null takes no postfix and no arguments: yq answers `bad expression` for
+/// `Null.a`, `NULL[0]`, `nULL[]` and `Null(1)`, and its lexer refuses `Null?`.
+#[test]
+fn a_spelled_null_takes_no_postfix_8182() -> Result<()> {
+    for (args, filter) in [
+        (&[][..], "Null.a"),
+        (&[], "NULL[0]"),
+        (&[], "nULL[]"),
+        (&[], "Null(1)"),
+        (&[], "Null?"),
+        (&["-n"], "NuLl.a"),
+    ] {
+        let (stdout, _, code) = run_yq_stdin_with_stderr(filter, "a: 1\n", args)?;
+        assert_eq!((stdout.as_str(), code), ("", 1), "{args:?} {filter}");
     }
     Ok(())
 }
