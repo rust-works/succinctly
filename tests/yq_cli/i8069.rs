@@ -60,7 +60,7 @@ fn walked_bodies_and_later_stages_8069() -> Result<()> {
             ("map(.a | . as $x | ($x, 1))", MAPPINGS, "[1,1,2,1]\n"),
             ("map(.a | . as $x | [$x]) | map(.)", SCALARS, "[[]]\n"),
             ("map(.a | . as $x | [$x]) | map(.)", MAPPINGS, "[[1],[2]]\n"),
-            // An enclosing binding keeps the bridge (the embed table is live there).
+            // Under an enclosing binding.
             (". as $r | map(.a | . as $x | [$x])", SCALARS, "[[]]\n"),
             (". as $r | map(.a | . as $x | [$x])", MIXED, "[[1]]\n"),
             (
