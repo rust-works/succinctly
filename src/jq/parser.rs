@@ -1204,22 +1204,24 @@ fn is_plain_literal(expr: &Expr) -> bool {
 
 /// The value branches and the `(PATH | key)` branches' paths of an assignment target that is a
 /// comma mixing the two, as yq reads `(.a, .t | key) = "q"` (a pipe binds tighter than `,`):
-/// `.a` and `(.t | key)` (#8140). yq writes the value to each value branch and renames the key
-/// of each key branch's member.
+/// `.a` and `(.t | key)` (#8140). yq resolves every target first, then writes the value to each
+/// value branch and renames the key of each key branch's member.
 ///
 /// `None` keeps the ordinary reading, which writes the value branches and drops the key branches:
 ///
 /// - a target that is not a comma, or a comma with no key branch;
-/// - a right side that is not a scalar literal. yq evaluates the right side once per target,
-///   against the document as the earlier targets left it, so one that reads the document (`(.t |
-///   key, .u) = .t`) sees a renamed member where a split would not;
-/// - a value branch that is not a chain of fields, indexes that are not negative, and slices
-///   (an iteration, a `select`, a negative index), or one whose steps before any slice begin
-///   another's. The value branches are written one at a time, each a write the presentation
-///   replay can follow, which is the comma's write only where no branch stands under another.
-///
-/// A literal scalar written over a value branch leaves no mapping under it for a key branch below
-/// it to rename, as yq's write detaches that key node.
+/// - a right side that is not a string, number or boolean literal. yq evaluates the right side once
+///   per target, against the document as the earlier targets left it, so one that reads the
+///   document (`(.t | key, .u) = .t`) sees a renamed member where a split would not; a `null` (or
+///   `~`) name is spelled `~:` or `null:` by yq after the literal's spelling, which a key here
+///   does not keep;
+/// - a branch, value or key, that is not a chain of fields, indexes that are not negative, and
+///   slices (an iteration, a `select`, a `..`, a negative index): such a branch resolves to
+///   different nodes once an earlier write has changed the document;
+/// - a key branch whose path begins, or is, a value branch's path (`(.t, .t | key)`, `(.m | key,
+///   .m.x)`), or a value branch under the renamed member's new name (`(.q, .t | key) = "q"`).
+///   The split renames first and then writes, each by path, which is yq's answer only where
+///   neither moves what the other's path names.
 fn yq_mixed_key_comma(target: &Expr, value: &Expr) -> Option<(Vec<Expr>, Vec<Expr>)> {
     fn branches<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
         match expr {
@@ -1228,62 +1230,71 @@ fn yq_mixed_key_comma(target: &Expr, value: &Expr) -> Option<(Vec<Expr>, Vec<Exp
             other => out.push(other),
         }
     }
-    // The steps of a value branch in order, or `false` for a branch that is not such a chain.
-    fn chain<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) -> bool {
+    // The names a chain steps by before its first slice, or `None` for a branch that is not such a
+    // chain. A step past a slice lands on yq's copy of the slice, so it names nothing here.
+    fn chain(expr: &Expr, out: &mut Vec<String>, sliced: &mut bool) -> bool {
         match expr {
-            Expr::Field(_) | Expr::Slice { .. } => {
-                out.push(expr);
+            Expr::Field(name) => {
+                if !*sliced {
+                    out.push(name.clone());
+                }
                 true
             }
             Expr::Index { idx, .. } if *idx >= 0 => {
-                out.push(expr);
+                if !*sliced {
+                    out.push(idx.to_string());
+                }
                 true
             }
-            Expr::Paren(inner) => chain(inner, out),
-            Expr::Pipe(stages) => stages.iter().all(|stage| chain(stage, out)),
+            Expr::Slice { .. } => {
+                *sliced = true;
+                true
+            }
+            Expr::Paren(inner) => chain(inner, out, sliced),
+            Expr::Pipe(stages) => stages.iter().all(|stage| chain(stage, out, sliced)),
             _ => false,
         }
     }
-    // The names a branch steps by before its first slice: a write past a slice lands on yq's copy
-    // of the slice, so only those steps can create anything.
-    fn names(steps: &[&Expr]) -> Vec<String> {
-        steps
-            .iter()
-            .map_while(|step| match step {
-                Expr::Field(name) => Some(name.as_str().to_string()),
-                Expr::Index { idx, .. } => Some(idx.to_string()),
-                _ => None,
-            })
-            .collect()
-    }
-    if !matches!(super::eval::unwrap_paren(value), Expr::Literal(_)) {
-        return None;
-    }
+    let name = match super::eval::unwrap_paren(value) {
+        Expr::Literal(Literal::String(text)) => text.to_string(),
+        Expr::Literal(Literal::NumberLiteral(_, text)) => text.clone(),
+        Expr::Literal(Literal::Int(n)) => n.to_string(),
+        Expr::Literal(Literal::Bool(b)) => b.to_string(),
+        _ => return None,
+    };
     let mut all = Vec::new();
     branches(target, &mut all);
     if all.len() < 2 {
         return None;
     }
-    let (mut values, mut keys, mut written) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut values, mut keys) = (Vec::new(), Vec::new());
+    let (mut written, mut renamed) = (Vec::new(), Vec::new());
     for branch in all {
-        if let Some(prefix) = branch.key_node_prefix() {
-            keys.push(prefix);
-            continue;
-        }
-        let mut steps = Vec::new();
-        if !chain(branch, &mut steps) {
+        let (path, is_key) = match branch.key_node_prefix() {
+            Some(prefix) => (prefix, true),
+            None => (branch.clone(), false),
+        };
+        let (mut names, mut sliced) = (Vec::new(), false);
+        if !chain(&path, &mut names, &mut sliced) {
             return None;
         }
-        values.push(branch.clone());
-        written.push(names(&steps));
+        if is_key {
+            keys.push(path);
+            renamed.push(names);
+        } else {
+            values.push(path);
+            written.push(names);
+        }
     }
-    let nested = written.iter().enumerate().any(|(i, a)| {
+    let crossed = renamed.iter().any(|key| {
+        let mut new_member = key.clone();
+        new_member.pop();
+        new_member.push(name.clone());
         written
             .iter()
-            .enumerate()
-            .any(|(j, b)| i != j && a.len() < b.len() && b.starts_with(a))
+            .any(|path| path.starts_with(key) || path.starts_with(&new_member))
     });
-    (!keys.is_empty() && !nested).then_some((values, keys))
+    (!keys.is_empty() && !crossed).then_some((values, keys))
 }
 
 /// yq's `with(PATH; BODY)` and `PATH |= (BODY)` whose body assigns metadata, as the pipe-stage
@@ -3232,7 +3243,7 @@ fn yq_assignment_over_list(stage: &Expr, retarget: impl FnOnce(&Expr) -> Expr) -
 /// still read from the document as it was, so a node that the update moves (`|= reverse` over a
 /// sequence's items) is printed where it was, as yq prints the node it holds. Only that shape
 /// qualifies: one `..`, navigation before it, `select`s after it.
-fn yq_assign_after_descent(stages: Vec<Expr>) -> Vec<Expr> {
+fn yq_assign_after_descent(mut stages: Vec<Expr>) -> Vec<Expr> {
     // `A | .. | B`: the index of the one `..`, with navigation before it and `select`s after it.
     fn descent_prefix(prefix: &[Expr]) -> Option<usize> {
         let at = prefix
@@ -3243,6 +3254,15 @@ fn yq_assign_after_descent(stages: Vec<Expr>) -> Vec<Expr> {
                 matches!(stage, Expr::Builtin(Builtin::Select(cond)) if reads_only_the_value(cond))
             });
         shaped.then_some(at)
+    }
+    // #8140: a comma target split into a rename and writes is one assignment over the list here,
+    // as it was before the split: the rewrite below needs the whole target.
+    for i in 1..stages.len() {
+        if descent_prefix(&stages[..i]).is_some() {
+            if let Some(joined) = unsplit_mixed_key_assign(&stages[i]) {
+                stages[i] = joined;
+            }
+        }
     }
     let Some((at, descent)) = (1..stages.len()).find_map(|i| {
         let descent = descent_prefix(&stages[..i])?;
@@ -3261,6 +3281,61 @@ fn yq_assign_after_descent(stages: Vec<Expr>) -> Vec<Expr> {
     out.push(update);
     out.extend_from_slice(&stages[at + 1..]);
     out
+}
+
+/// The assignment a comma target split by `split_mixed_key_assign` was before the split (#8140):
+/// the rename `((K1, ...) | key) = V` and the writes `P = V` after it are `(P, ..., (K1 | key),
+/// ...) = V` again, the value branches first, which is the order the writes take. `None` for any
+/// other stage.
+fn unsplit_mixed_key_assign(stage: &Expr) -> Option<Expr> {
+    let Expr::Pipe(parts) = super::eval::unwrap_paren(stage) else {
+        return None;
+    };
+    let (
+        Expr::MetaAssign {
+            target,
+            slot: MetaSlot::KeyName,
+            value,
+            is_update,
+        },
+        writes,
+    ) = parts.split_first()?
+    else {
+        return None;
+    };
+    let Some(Expr::Comma(keys)) = target
+        .is_split_key_rename()
+        .then(|| target.key_node_prefix())?
+    else {
+        return None; // patchcov: coverage tolerate-line reason="unreachable: a split rename's target is a bare comma piped into `key` (#8140)"
+    };
+    let mut branches = Vec::with_capacity(writes.len() + keys.len());
+    for write in writes {
+        match write {
+            Expr::Assign { path, .. } | Expr::Update { path, .. } => {
+                branches.push((**path).clone())
+            }
+            _ => return None, // patchcov: coverage tolerate-line reason="unreachable: the split's writes are plain `=` or `|=` writes of chains (#8140)"
+        }
+    }
+    branches.extend(keys.iter().map(|key| {
+        Expr::Paren(Box::new(Expr::pipe(vec![
+            key.clone(),
+            Expr::Builtin(Builtin::Key),
+        ])))
+    }));
+    let path = Box::new(Expr::Paren(Box::new(Expr::Comma(branches))));
+    Some(if *is_update {
+        Expr::Update {
+            path,
+            filter: value.clone(),
+        }
+    } else {
+        Expr::Assign {
+            path,
+            value: value.clone(),
+        }
+    })
 }
 
 /// #6821: a pipe in yq mode whose stage after the first is a bare `$name`. yq's `GET_VARIABLE`
@@ -13854,14 +13929,14 @@ impl<'a> Parser<'a> {
     }
 
     /// `(V1, V2, (K1 | key), ...) = LITERAL` (or `|=`), a comma target that mixes value branches with
-    /// key branches ([`yq_mixed_key_comma`]), as the value writes followed by the key rename:
-    /// `V1 = LITERAL | V2 = LITERAL | ((K1, ...) | key) = LITERAL` (#8140). yq writes and renames nodes it
-    /// found before any write, so a value written to a member and its key renamed both land (`(.t,
-    /// .t | key) = "q"` is `q: q`), and a key renamed above a written value keeps that value (`(.m |
-    /// key, .m.x) = "q"` is `q: {x: q}`): writing first and renaming by path after gives the same.
-    /// Each half is the ordinary write of its own target, slices included: a branch through a slice
-    /// result writes or renames nothing, as yq's copy of that result takes it (#8106). A rename the
-    /// split cannot make exactly keeps the value write's answer ([`Expr::is_split_key_rename`]).
+    /// key branches ([`yq_mixed_key_comma`]), as the key rename followed by the value writes:
+    /// `((K1, ...) | key) = LITERAL | V1 = LITERAL | V2 = LITERAL` (#8140). yq resolves every target
+    /// before it writes any; renaming first, against the document as it was read, is the same where
+    /// no key branch's path begins a value branch's, which [`yq_mixed_key_comma`] checks. Each part
+    /// is the ordinary write of its own target, slices included: a branch through a slice result
+    /// writes or renames nothing, as yq's copy of that result takes it (#8106). A rename that is not
+    /// exactly yq's keeps the document as it was ([`Expr::is_split_key_rename`]), so the target
+    /// answers what it answered before the split.
     #[inline(never)]
     fn split_mixed_key_assign(
         &self,
@@ -13871,8 +13946,8 @@ impl<'a> Parser<'a> {
         is_update: bool,
     ) -> Expr {
         // A bare comma, even of one branch, marks the rename as this split's
-        // (`Expr::is_split_key_rename`): one the document does not allow keeps the value write's
-        // answer, which was the target's answer before the split.
+        // (`Expr::is_split_key_rename`): one the document does not allow leaves the document as
+        // it was, and the value writes then answer what the target answered before the split.
         let rename = Expr::MetaAssign {
             target: Box::new(Expr::Pipe(
                 vec![Expr::Comma(keys), Expr::Builtin(Builtin::Key)].into(),
@@ -13881,11 +13956,12 @@ impl<'a> Parser<'a> {
             value: Box::new(value.clone()),
             is_update,
         };
-        let mut stages: Vec<Expr> = values
-            .into_iter()
-            .map(|branch| self.assign_or_rename_key(branch, value.clone(), is_update))
-            .collect();
-        stages.push(rename);
+        let mut stages = vec![rename];
+        stages.extend(
+            values
+                .into_iter()
+                .map(|branch| self.assign_or_rename_key(branch, value.clone(), is_update)),
+        );
         Expr::pipe(stages)
     }
 

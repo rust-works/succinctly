@@ -45497,18 +45497,20 @@ fn rename_members(root: &mut OwnedValue, renames: &[(Expr, String)]) -> Result<(
 }
 
 /// The rename half of a comma target that mixes value branches with key branches (#8140), which
-/// the parser splits into the value write and this rename ([`Expr::is_split_key_rename`]). It
-/// renames as [`eval_key_rename`] does where that is exactly yq's answer, and otherwise answers its
-/// input, the document with the value branches written, which is the answer the target had before
-/// the split:
+/// the parser splits into this rename and the value writes after it ([`Expr::is_split_key_rename`]).
+/// It renames as [`eval_key_rename`] does where that is exactly yq's answer. Where it is not, it
+/// answers its input unchanged, decided before anything is renamed, and the value writes then
+/// answer what the target answered before the split:
 ///
-/// - a key branch that names a member the document lacks: yq creates it (`q: null`) where the
-///   comma reaches it, before or after the value branches' own creations, and that order is lost;
-/// - a rename that fails: a name another member already has (yq keeps both entries), a mapping
-///   that repeats a key, or a slice's own key (`(.t, .s[0:1] | key) = "q"`), each refused by a
-///   plain rename;
 /// - a document with an alias, whose member a rename here reaches through a copy of the anchor
-///   (`r: *x` is rewritten as a mapping of its own), where yq renames the anchor's member.
+///   (`r: *x` is rewritten as a mapping of its own), where yq renames the anchor's member;
+/// - a key branch that names a member the document lacks: yq creates it (`q: null`) where the
+///   comma reaches it, among the value branches' own creations, and that order is lost;
+/// - a slice's own key (`(.t, .s[0:1] | key) = "q"`), which yq renames and a plain rename refuses;
+/// - a name another member of the mapping already has (yq keeps both entries), or a mapping that
+///   repeats a key, both refused by a plain rename.
+///
+/// Any other error is the target's own and is raised, as it was before the split.
 #[inline(never)]
 fn eval_split_key_rename<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     target: &Expr,
@@ -45519,25 +45521,56 @@ fn eval_split_key_rename<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 ) -> QueryResult<'a, W> {
     let unchanged = match to_owned::<S, _>(&input) {
         Ok(doc) => doc,
-        Err(e) => return suppress_or_raise(e, optional), // patchcov: coverage tolerate-line reason="unreachable: the input is the document the value write just answered, already owned and within the nesting limit (#8140)"
+        Err(e) => return suppress_or_raise(e, optional), // patchcov: coverage tolerate-line reason="unreachable: a document past the nesting limit is refused when it is read, before any filter runs (#8140)"
     };
-    // An alias is renamed here through a copy of its anchor, where yq renames the anchor's member.
     if alias_identity::active() {
         return QueryResult::Owned(unchanged);
     }
-    let creates = !target.key_node_prefix().is_some_and(|prefix| {
-        matches!(
-            yq_resolve_assign_targets::<W, S>(&prefix, value_expr, &input, optional, ScalarNoop::On),
-            Ok(Some(targets)) if targets.doc == unchanged
-        )
-    });
-    if creates {
-        return QueryResult::Owned(unchanged);
+    match split_rename_is_refused::<W, S>(target, value_expr, &input, optional, &unchanged) {
+        Ok(true) => return QueryResult::Owned(unchanged),
+        Ok(false) => {}
+        Err(answer) => return answer,
     }
-    match eval_key_rename_resolved::<W, S>(target, value_expr, is_update, input, optional) {
-        QueryResult::Error(_) | QueryResult::None => QueryResult::Owned(unchanged),
-        renamed => renamed,
+    eval_key_rename_resolved::<W, S>(target, value_expr, is_update, input, optional)
+}
+
+/// Whether [`eval_split_key_rename`] keeps its input: a key branch's member is missing, a slice's
+/// own key is named, or the new name collides. `Err` is the answer resolving the targets gave
+/// instead (an error, or a no-op's unchanged document), which the rename answers as it would.
+fn split_rename_is_refused<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    target: &Expr,
+    value_expr: &Expr,
+    input: &StandardJson<'a, W>,
+    optional: bool,
+    unchanged: &OwnedValue,
+) -> Result<bool, QueryResult<'a, W>> {
+    let (Some(prefix), Expr::Literal(literal)) =
+        (target.key_node_prefix(), unwrap_paren(value_expr))
+    else {
+        return Ok(true); // patchcov: coverage tolerate-line reason="unreachable: the parser splits off a `(PATH | key)` target with a literal right side only (#8140)"
+    };
+    let resolved = match yq_resolve_assign_targets::<W, S>(
+        &prefix,
+        value_expr,
+        input,
+        optional,
+        ScalarNoop::On,
+    )? {
+        Some(targets) => targets.doc,
+        None => return Ok(true), // patchcov: coverage tolerate-line reason="unreachable: the parser splits a target in yq mode only (#8140)"
+    };
+    if resolved != *unchanged {
+        return Ok(true);
     }
+    let Some(paths) = concrete_rename_paths::<S>(&prefix, &resolved) else {
+        return Ok(true);
+    };
+    let Ok((name, _)) = rename_key_text::<S>(&literal_to_owned(literal)) else {
+        return Ok(true); // patchcov: coverage tolerate-line reason="unreachable: the parser splits off a string, number or boolean name only, each a key's text (#8140)"
+    };
+    let renames: Vec<(Expr, String)> = paths.into_iter().map(|path| (path, name.clone())).collect();
+    let mut probe = resolved;
+    Ok(rename_members(&mut probe, &renames).is_err())
 }
 
 /// `(PATH | key) = value` and `(PATH | key) |= filter` (yq mode, #6089): rename the key of the
