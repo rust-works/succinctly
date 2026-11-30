@@ -43423,6 +43423,15 @@ fn yq_assign_noop_check<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         return Ok(YqAssignNoopCheck::NotChecked);
     }
     let pristine = to_owned::<S, _>(input)?;
+    yq_assign_noop_check_owned::<S>(path_expr, pristine)
+}
+
+/// [`yq_assign_noop_check`] over an owned input, once it applies (#8199: the owned identity pipe
+/// asks it through [`yq_assign_rhs_skipped`]).
+fn yq_assign_noop_check_owned<S: EvalSemantics>(
+    path_expr: &Expr,
+    pristine: OwnedValue,
+) -> Result<YqAssignNoopCheck, EvalError> {
     // A static path never actually evaluates `path_expr` --
     // `resolve_dynamic_indexes`'s own fast path is an unconditional
     // `Ok(vec![path_expr.clone()])` -- so it cannot fail; falling back to
@@ -44942,6 +44951,86 @@ pub(crate) fn yq_assign_rhs_unused<S: EvalSemantics>(path_expr: &Expr, input: &O
     paths
         .iter()
         .all(|path| yq_assign_classify(path, input).rhs_unused())
+}
+
+/// Whether #8199's route is on: only while `assign_together` (`eval_generic`) runs each
+/// document of an `--eval-all` assignment ([`enter_unread_rhs_scope`]). A process-wide cell, not a
+/// `thread_local!`: the evaluator may run on a worker thread with a larger native stack (ADR-0025).
+static YQ_UNREAD_RHS_ROUTE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Restores the route's previous state when dropped.
+pub(crate) struct UnreadRhsScope(bool);
+
+impl Drop for UnreadRhsScope {
+    fn drop(&mut self) {
+        YQ_UNREAD_RHS_ROUTE.store(self.0, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Turn #8199's route on until the guard drops. Only `--eval-all`'s assignment over the whole list
+/// takes it: there a document with a target raises the list's error, so a document answered
+/// through it never hides another document's raise. Without `--eval-all` a later document's right
+/// side can answer here where yq raises (`.zz.a = (.b | error(.))` over `zz: {a: 1}` raises
+/// `aborted` in yq), and inside a collect or a binding yq creates nothing (`[(.zz[] | select(. ==
+/// 1)) = 5] | .[0]` is `b: 2` under `--eval-all`), so both keep main's route.
+pub(crate) fn enter_unread_rhs_scope() -> UnreadRhsScope {
+    UnreadRhsScope(YQ_UNREAD_RHS_ROUTE.swap(true, core::sync::atomic::Ordering::Relaxed))
+}
+
+/// Whether yq never reads the right side of an assignment to the dynamic `path_expr` over `input`
+/// (#8199): [`yq_assign_noop_check`] answers it without one, as it does for `eval_assign`, since
+/// nothing passes a `select` (`(.zz[] | select(. == 1)) = (.b | key | error(.))` over `b: 2` is
+/// `b: 2` / `zz: []`). The owned identity pipe asks it, with [`yq_assign_rhs_unused`], before it
+/// evaluates a right side at its position. A left side that reads a position anywhere (a `select`
+/// on `parent`, `path` or `line` included) or has an effect keeps the pipe's route.
+pub(crate) fn yq_assign_rhs_skipped<S: EvalSemantics>(
+    path_expr: &Expr,
+    input: &OwnedValue,
+) -> bool {
+    S::TAG == EvalTag::Yq
+        && YQ_UNREAD_RHS_ROUTE.load(core::sync::atomic::Ordering::Relaxed)
+        && needs_path_prepass(path_expr)
+        && yq_assign_path_is_tracked(path_expr)
+        && !needs_path_context(path_expr)
+        && !super::eval_generic::has_an_effect(path_expr)
+        && selects_on_values_only(path_expr)
+        && matches!(
+            yq_assign_noop_check_owned::<S>(path_expr, input.clone()),
+            Ok(YqAssignNoopCheck::Skip(_))
+        )
+}
+
+/// Whether every `select` in `path_expr` tests the value alone, with no binding (#8199): its
+/// condition is built from `.`, fields, indexes, literals, comparisons, arithmetic, `and`, `or` and
+/// `not`. A node's metadata (`tag`, `line`, ...) or position is not kept by the owned input the
+/// no-op check reads, so a `select` on one could pass nothing there where yq passes a node.
+fn selects_on_values_only(path_expr: &Expr) -> bool {
+    fn plain(cond: &Expr) -> bool {
+        !any_subexpr(cond, &mut |e| {
+            !matches!(
+                e,
+                Expr::Identity
+                    | Expr::Field(_)
+                    | Expr::Index { .. }
+                    | Expr::Literal(_)
+                    | Expr::Paren(_)
+                    | Expr::Pipe(_)
+                    | Expr::Optional(_)
+                    | Expr::Arithmetic { .. }
+                    | Expr::Negate(_)
+                    | Expr::Compare { .. }
+                    | Expr::And(..)
+                    | Expr::Or(..)
+                    | Expr::Not
+            )
+        })
+    }
+    !any_subexpr(path_expr, &mut |e| match e {
+        Expr::Builtin(Builtin::Select(cond)) => !plain(cond),
+        Expr::As { .. } => true,
+        _ => false,
+    })
 }
 
 /// The write `PATH = null` that `expr`, a lone `=`, `|=`, compound assignment or `//=` to the

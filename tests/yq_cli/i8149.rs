@@ -243,21 +243,3 @@ fn an_in_place_eval_all_assignment_without_a_target_writes_the_documents_8149() 
     }
     Ok(())
 }
-
-/// Where succinctly differs from yq v4.53.3: a left side that iterates an absent key and then
-/// selects nothing, under a right side that reads path context, raises the right side's error here.
-/// yq exits 0 and prints `b: 2` / `zz: []` / `---` / `b: 3` / `zz: []`, as it does for `.zz[]`
-/// alone (a row of `WRITES`).
-#[test]
-fn an_eval_all_iterating_left_side_that_selects_nothing_still_raises_here_8149() -> Result<()> {
-    let (stdout, stderr, code) = run_yq_stdin_with_stderr(
-        "(.zz[] | select(. == 1)) = (.b | key | error(.))",
-        TWO_BS,
-        &["--eval-all"],
-    )?;
-    assert_eq!(
-        (stdout.as_str(), stderr.trim_end(), code),
-        ("", "Error: b", 1)
-    );
-    Ok(())
-}
