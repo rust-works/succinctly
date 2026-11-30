@@ -5584,6 +5584,41 @@ fn eval_single<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // which then wrongly kept going instead of stopping (#693).
         Expr::Optional(inner) => eval_try::<W, S>(inner, None, value, optional),
 
+        // #8111: see `eval_each`'s arm.
+        Expr::Pipe(exprs)
+            if S::TAG == EvalTag::Yq && super::eval_generic::yq_owned_pipe_walks::<S>(exprs) =>
+        {
+            let mut out: Vec<OwnedValue> = Vec::new();
+            let mut stray: Option<Control> = None;
+            let flow = eval_each_walked_pipe::<W, S>(exprs, value, optional, &mut |item| {
+                match item {
+                    // STYLE-0012: a node that cannot be decoded raises whatever `?` surrounds it,
+                    // as `eval_pipe`'s own `to_owned` does (#1755).
+                    Item::Borrowed(v) => match to_owned::<S, _>(&v) {
+                        Ok(v) => out.push(v),
+                        Err(e) => return stop_with_escape(&mut stray, Control::Error(e)), // patchcov: coverage tolerate-line reason="untestable: eval.rs runs a yq pipe over its re-indexed copy of a value already decoded, so the node decodes"
+                    },
+                    Item::Owned(v) => out.push(v),
+                }
+                Demand::Continue
+            });
+            match (stray, flow) {
+                (Some(control), _)
+                | (
+                    None,
+                    Flow::Stopped {
+                        pending: Some(control),
+                    }
+                    | Flow::Escaped(control),
+                ) => partial(out, control),
+                (None, Flow::Exhausted | Flow::Stopped { pending: None }) => collapse_vec(
+                    out,
+                    || QueryResult::None,
+                    QueryResult::Owned,
+                    QueryResult::ManyOwned,
+                ),
+            }
+        }
         Expr::Pipe(exprs) => {
             let effect_before_last = S::PIPE_EFFECTS_RUN_DEPTH_FIRST
                 && exprs.len() > 1
@@ -9930,6 +9965,13 @@ fn eval_each<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             }
             Flow::Exhausted
         }
+        // #8111: a yq pipe with a union after a stage with several outputs, branch-major as on the
+        // document route.
+        Expr::Pipe(exprs)
+            if S::TAG == EvalTag::Yq && super::eval_generic::yq_owned_pipe_walks::<S>(exprs) =>
+        {
+            eval_each_walked_pipe::<W, S>(exprs, value, optional, sink)
+        }
         Expr::Pipe(exprs) => eval_each_pipe::<W, S>(
             RestTail::whole(exprs),
             Some(pipe_needs_path_context(exprs)),
@@ -13057,6 +13099,24 @@ fn each_range<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 ///
 /// `needs_path` is the pipe's own remembered answer (#3886) when the caller
 /// holds the `Expr::Pipe`, or `None` for a sub-slice, which is walked.
+/// A pipe [`super::eval_generic::yq_owned_pipe_walks`] admits, through the context-list walk
+/// (#8111).
+#[inline(never)]
+fn eval_each_walked_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    exprs: &[Expr],
+    value: StandardJson<'a, W>,
+    optional: bool,
+    sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
+) -> Flow {
+    use super::eval_generic::WalkedItem;
+    super::eval_generic::eval_yq_walked_pipe::<W, S>(exprs, value, optional, &mut |item| {
+        sink(match item {
+            WalkedItem::Borrowed(v) => Item::Borrowed(v),
+            WalkedItem::Owned(v) => Item::Owned(v),
+        })
+    })
+}
+
 fn eval_each_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     tail: RestTail<'_>,
     needs_path: Option<bool>,
