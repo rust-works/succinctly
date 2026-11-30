@@ -4368,6 +4368,7 @@ A write's right side keeps the per-node message: `.c = (.[] | error(select(. == 
 An update's and `with(..; f)`'s order of targets is unchanged (above, and #8136): `.[] |= error(.)` raises `1` here and `5` in yq.
 Under `--eval-all` an update whose left side has at most one target per document raises the last failing document's error, as yq does, and an error of its left side first ([#8136](https://github.com/rust-works/succinctly/issues/8136)): `.r |= error(.)` over `r: 1` / `r: 2` raises `2` in both.
 A left side with several targets in a document keeps the per-document order: `(.a, .b) |= error(.)` over `a: 1` / `b: 2` / `---` / `a: 3` / `b: 4` raises `1` here and `4` in yq.
+Its last document now raises first, so a missing key in the message answers `null` there (above): `.r |= error(.b)` over `r: str` / `r: {b: 4}` / `r: null` raises `null` here and `aborted` in yq, which main also raised, at the first document.
 A message that reads its position (`key`, `path`, `parent`, a metadata getter) after a stage that builds the nodes it stands on keeps the per-node route, whose positions are the new value's (`[.[]] | .[] | error(key)` is `0` in both): the list's entries would carry the position of the document node each came from.
 A missing key in the message answers `null` here and nothing in yq, which reads the message's nodes without creating any: `error(.a)` over `b: 1` raises `aborted` in yq and `null` here, as on main, and `ea 'error(.a)'` over `b: 1` / `---` / `a: 2` raises `2` in yq and `null` here.
 Pinned by `tests/yq_cli/i8097.rs`.

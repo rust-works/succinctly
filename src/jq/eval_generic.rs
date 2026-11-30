@@ -26054,12 +26054,12 @@ fn yq_list_stage_over(
                 // route: within an entry the targets still run first to last, so the last entry's
                 // first target would raise where yq raises its last one. Nor before a `del()` the
                 // walk places, which reads the writes before it over the documents themselves
-                // ([`written_in_place`]).
-                Expr::Update { path, filter }
+                // ([`written_in_place`]), nor in a pipe any stage of which may have an effect
+                // ([`update_order_is_seen`]): a later `halt` would end the run before the error.
+                Expr::Update { path, .. }
                     if several
                         && super::eval::yields_at_most_one_value(path)
-                        && !has_an_effect(path)
-                        && !has_an_effect(filter)
+                        && !stages.iter().any(update_order_is_seen)
                         && !stages[i + 1..].iter().any(|later| {
                             matches!(later, Expr::Builtin(Builtin::Del(target))
                                 if super::eval::yq_del_walks_together(target))
@@ -27032,9 +27032,9 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
 }
 
 /// Whether `path`, an assignment's left side, holds an effect or reads the input state or the
-/// clock (#8149): [`assign_together`] runs such a left side only as it did before. An update with
-/// one on either side is not a [`YqListStage::Update`] (#8136): that walk runs the targets in
-/// another order, and its left side again for an error.
+/// clock (#8149): [`assign_together`] runs such a left side only as it did before. A pipe with one
+/// in any stage takes no [`YqListStage::Update`] (#8136, [`update_order_is_seen`]): that walk runs
+/// the targets in another order, and its left side again for an error.
 fn has_an_effect(path: &Expr) -> bool {
     crate::jq::walk::any_subexpr(path, &mut |e| {
         matches!(
@@ -27055,6 +27055,17 @@ fn has_an_effect(path: &Expr) -> bool {
             ) | Expr::NamespacedCall { .. }
         )
     })
+}
+
+/// Whether `stage`, in a pipe holding an update, may show the order the walk runs the update's
+/// entries in (#8136): it has an effect ([`has_an_effect`]: `halt` after the update would answer
+/// before the error, `debug` before it would print for documents main never reached), or it calls a
+/// function of the program's own, whose body may.
+fn update_order_is_seen(stage: &Expr) -> bool {
+    has_an_effect(stage)
+        || crate::jq::walk::any_subexpr(stage, &mut |e| {
+            matches!(e, Expr::FuncCall { .. } | Expr::DefCall { .. })
+        })
 }
 
 /// `L |= R` over a context list of several entries that all carry `EvaluateTogether` (#8136).

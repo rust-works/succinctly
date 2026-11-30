@@ -190,3 +190,37 @@ fn an_eval_all_update_with_several_targets_a_document_still_raises_the_first_813
     );
     Ok(())
 }
+
+/// Where succinctly differs from yq v4.53.3: a missing key in an `error` message answers `null`
+/// here and nothing in yq (#8097), which the last document now reaches first. yq raises `Error:
+/// aborted` for both rows (its last document's `r: null` reads no `.b`), as main did by stopping at
+/// the first document.
+#[test]
+fn an_eval_all_update_whose_message_reads_a_missing_key_raises_null_here_8136() -> Result<()> {
+    for filter in [".r |= error(.b)", ".r.b |= error(.b)"] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(
+            filter,
+            "r: str\n---\nr: {b: 4}\n---\nr: null\n",
+            &["--eval-all"],
+        )?;
+        assert_eq!(
+            (stdout.as_str(), stderr.trim_end(), code),
+            ("", "Error: null", 1),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
+
+/// A pipe with an effect keeps the per-document route, so a `halt` after the update ends the run
+/// at the first document as before, exiting 0 (an extension yq does not have; main's answer).
+#[test]
+fn an_eval_all_update_before_halt_keeps_the_document_order_8136() -> Result<()> {
+    let (stdout, stderr, code) = run_yq_stdin_with_stderr(
+        ".r |= (.b | if . == 4 then error(\"x\") else . end) | halt",
+        THREE_BS,
+        &["--eval-all", "--jq-extensions"],
+    )?;
+    assert_eq!((stdout.as_str(), stderr.as_str(), code), ("", "", 0));
+    Ok(())
+}
