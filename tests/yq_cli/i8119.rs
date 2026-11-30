@@ -115,6 +115,12 @@ fn reader_of_the_scope_still_declines_8119() -> Result<()> {
             "[.x[] | (({\"k\": (1, 2)} | with_dtf(\"2006\"; .k + 1, 0)), 5) | path]",
             "[[],[],[],[],[]]\n",
         ),
+        // The object's outputs reach the call in the same branch, which the decline still covers
+        // (yq: `[2,3,0,0,5]`).
+        (
+            "[.x[] | (({\"k\": (1, 2)} | with_dtf(\"2006\"; .k + 1, 0)), 5) | select(path | length >= 0)]",
+            "[2,0,3,0,5]\n",
+        ),
         // yq: `[["x",0,0],[],[]]`.
         (
             "[.x[] | (([.[]] | with_dtf(\"2006\"; .[0] + 1, 0)), 5) | path]",
