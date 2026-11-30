@@ -541,6 +541,32 @@ fn navigation_records_jqs_own_components_5223() {
     });
 }
 
+/// `range/3` is `def range($init; $upto; $by): ... $init | while(...)`, so its first output is
+/// `$init` itself: a start that navigated keeps its identity, and the path answers for it
+/// (#7977 step 8: the call machine had made it a computed number). Each row is jq 1.7.1's.
+#[test]
+fn range3_hands_out_its_start_itself_7977() {
+    on_big_stack(|| {
+        check(&[
+            (
+                r#"{"b":1}"#,
+                "first(.b | range(.; 9; 2)) |= 5",
+                ok(&[r#"{"b":5}"#]),
+            ),
+            (
+                r#"{"b":0}"#,
+                "[path(.b | range(.; 3; 1))]",
+                err(&[], "Invalid path expression with result 1"),
+            ),
+            (
+                r#"{"a":3,"b":0}"#,
+                "del(first(.b | range(.;3;1)))",
+                ok(&[r#"{"a":3}"#]),
+            ),
+        ]);
+    });
+}
+
 /// The write doors run `builtin.jq`'s `_modify`/`_assign`/`del` over the
 /// interpreter's own `path()`.
 #[test]

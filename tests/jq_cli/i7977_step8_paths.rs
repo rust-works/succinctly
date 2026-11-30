@@ -222,3 +222,90 @@ fn the_assignments_run_through_calls_as_jq_does_7977() -> Result<()> {
     }
     Ok(())
 }
+
+/// `range/3`'s first output is its `$from` itself (`$init | while(...)`), so a start that
+/// navigated to an integer keeps its identity while a path is tracked: the machine had made it a
+/// computed number, as the shipped `range` emits it outside a path, and `PATH_END` then refused
+/// it (`first(.b | range(.; 9; 2)) |= 5` raised `Invalid path expression with result 1`). Each row
+/// answers as jq 1.7.1 and the shipped evaluators do.
+#[test]
+fn range3_hands_out_its_start_itself_in_a_path_7977() -> Result<()> {
+    const R: &str = "def r: if false then r else . end; ";
+    let dir = tempfile::tempdir()?;
+    let rows: &[(&str, &str, &str, i32)] = &[
+        (
+            r#"{"b":1} | first(.b | range(.; 9; 2)) |= 5"#,
+            "{\"b\":5}\n",
+            "",
+            0,
+        ),
+        (
+            r#"{"b":0} | [path(.b | range(.; 3; 1))]"#,
+            "",
+            "jq: error (at <unknown>): Invalid path expression with result 1\n",
+            5,
+        ),
+        (
+            r#"{"a":3,"b":0} | del(first(.b | range(.;3;1)))"#,
+            "{\"a\":3}\n",
+            "",
+            0,
+        ),
+        (
+            r#"{"b":2} | [path(.b | r | range(.; 9; 3) | select(. == 2))], [limit(1; path(.b | range(.; 5; 2)))]"#,
+            "[[\"b\"]]\n[[\"b\"]]\n",
+            "",
+            0,
+        ),
+    ];
+    for (program, want_out, want_err, want_code) in rows {
+        let program = format!("{R}{program}");
+        let want = (*want_out, *want_err, *want_code);
+        let (out, err, code, decisions) = run(&program, false, dir.path())?;
+        assert_eq!((out.as_str(), err.as_str(), code), want, "{program}");
+        assert_eq!(decisions, "taken\n", "{program}");
+        let (out, err, code, _) = run(&program, true, dir.path())?;
+        assert_eq!((out.as_str(), err.as_str(), code), want, "off: {program}");
+    }
+    Ok(())
+}
+
+/// A path expression with no end under a collector is refused at the machine's memory limit
+/// (#8064), which `SUCCINCTLY_DEBUG_CALL_MACHINE_MEMORY_LIMIT` lowers to 512 MiB here: its paths
+/// grow by a key per level, so the collector the byte budget does not count reaches the limit
+/// before the machine's control state reaches its budget. The shipped evaluators refuse the same
+/// walks at their `recurse` node cap; jq 1.7.1 runs until its allocation fails. Recorded in
+/// `docs/compliance/jq/limitations.md` ("The call machine's bounds").
+#[test]
+fn a_path_walk_with_no_end_is_refused_at_the_memory_limit_7977() -> Result<()> {
+    const R: &str = "def r: if false then r else . end; ";
+    for program in [
+        r#"[path(recurse(.["x"]))] | length"#,
+        "[path(recurse(.[1:]))] | length",
+        "def g(f): f; [path(g(recurse(.b)))] | length",
+    ] {
+        let program = format!("{R}{program}");
+        let (output, exit) = spawn_with_signal_retry(
+            || {
+                let mut command = Command::new(succinctly_bin());
+                command
+                    .args(["jq", "-nc", &program])
+                    .env("LC_ALL", "C")
+                    .env_remove(SWITCH)
+                    .env("SUCCINCTLY_DEBUG_CALL_MACHINE_MEMORY_LIMIT", "536870912");
+                command
+            },
+            None,
+        )?;
+        assert_eq!(
+            (
+                String::from_utf8(output.stdout)?.as_str(),
+                String::from_utf8(output.stderr)?.as_str(),
+                exit
+            ),
+            ("", "jq: error (at <unknown>): memory limit exceeded\n", 5),
+            "{program}"
+        );
+    }
+    Ok(())
+}

@@ -2623,6 +2623,32 @@
   "exit": 0
  },
  {
+  "id": "path_range3_start",
+  "args": [
+   "-c",
+   "-n"
+  ],
+  "filter": "def r: if false then r else . end; {\"b\":1} | (first(.b | range(.; 9; 2)) |= 5), del(first(.b | range(.;3;1))), [limit(1; path(.b | range(.; 5; 2)))]",
+  "route": "take",
+  "stdin": null,
+  "stdout": "{\"b\":5}\n{}\n[[\"b\"]]\n",
+  "stderr": "",
+  "exit": 0
+ },
+ {
+  "id": "path_range3_end",
+  "args": [
+   "-c",
+   "-n"
+  ],
+  "filter": "def r: if false then r else . end; {\"b\":0} | [path(.b | range(.; 3; 1))]",
+  "route": "take",
+  "stdin": null,
+  "stdout": "",
+  "stderr": "jq: error (at <unknown>): Invalid path expression with result 1\n",
+  "exit": 5
+ },
+ {
   "id": "path_input_intact",
   "args": [
    "-c"

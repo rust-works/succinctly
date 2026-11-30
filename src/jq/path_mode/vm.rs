@@ -2604,9 +2604,14 @@ impl<'c, 'e> Vm<'c, 'e> {
         // The arguments, last first: values come off the data stack.
         let mut scratch = core::mem::take(&mut self.scratch);
         scratch.clear();
+        // `range/3` hands out `$from` itself first: while a path is tracked it stays the value the
+        // caller computed, so a start that navigated to a number keeps its identity, as
+        // `RANGE`'s does (#7977 step 8).
+        let tracking = self.reg.tracking();
         for spec in args.iter().rev() {
             scratch.push(match *spec {
                 ArgSpec::Value => Slot::Val(self.data.pop()),
+                ArgSpec::RangeStart if tracking => Slot::Val(self.data.pop()),
                 ArgSpec::RangeStart => Slot::Val(range_by_start(self.data.pop())),
                 ArgSpec::Lambda(l) => Slot::Clo(Closure {
                     func: l,

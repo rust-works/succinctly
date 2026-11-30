@@ -279,6 +279,9 @@ raw("assign_in_path", D + '{"a":{"b":1}} | (try path(.a |= d(0)) catch .), (try 
 raw("assign_errors", D + '{"a":"x"} | (try (.a |= d(0) + 1) catch .), (try ((.a | tojson) |= d(0)) catch .), (try (.a.b = d(0)) catch .)')
 raw("assign_tree_16", 'def t($n): if $n <= 0 then ((.a[] |= . + 1) | .a[] | select(. == 2)) else t($n-1) + t($n-1) end; {"a":[1]} | t(16)',
     off_known="the shipped evaluators refuse it at their native-stack floor")
+# `range/3`'s first output is `$from` itself, so a start that navigated keeps its identity in a path
+raw("path_range3_start", 'def r: if false then r else . end; {"b":1} | (first(.b | range(.; 9; 2)) |= 5), del(first(.b | range(.;3;1))), [limit(1; path(.b | range(.; 5; 2)))]')
+raw("path_range3_end", 'def r: if false then r else . end; {"b":0} | [path(.b | range(.; 3; 1))]')
 
 # --- step 8 with step 7's input builtins: `input` is a C builtin, so a path expression ending in
 # what it read fails `path_intact`, and a read in a subexpression or an update moves no path ---
