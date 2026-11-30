@@ -851,9 +851,10 @@ pub fn is_non_specific_tag(tag: &str) -> bool {
     matches!(tag, "!" | "!<!>")
 }
 
-/// Whether yq's `-e` reads a node with this text and explicit tag, printed, as no match (#8181): yq
-/// v4.53.3 counts every printed node but a `!!null` one and a `!!bool` one whose text is `false`.
-/// `None` when `tag` is no core `null` or `bool` tag, in the `!!` or the verbatim
+/// Whether yq's `-e` reads a printed node with this text and explicit tag as no match (#8181).
+///
+/// yq v4.53.3 counts every printed node but a `!!null` one and a `!!bool` one whose text is
+/// `false`. `None` when `tag` is no core `null` or `bool` tag, in the `!!` or the verbatim
 /// `!<tag:yaml.org,2002:...>` spelling: a custom tag (`!foo false`) is a match whatever its text.
 #[must_use]
 pub fn yq_tagged_no_match(text: &str, tag: &str) -> Option<bool> {

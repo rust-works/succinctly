@@ -30243,9 +30243,11 @@ pub fn set_yq_node_match_rule(on: bool, in_place: bool) {
     YQ_NODE_MATCH_RULE.store(state, core::sync::atomic::Ordering::Relaxed);
 }
 
-/// Whether `-e` reads the printed node `cursor` as no match: yq's rule when
-/// [`set_yq_node_match_rule`] turned it on, else the value's truthiness (#8181). `aliases_kept` is
-/// whether the output prints an alias node as itself (YAML) rather than its target.
+/// Whether `-e` reads the printed node `cursor` as no match (#8181).
+///
+/// yq's rule when [`set_yq_node_match_rule`] turned it on, else the value's truthiness.
+/// `aliases_kept` is whether the output prints an alias node as itself (YAML) rather than its
+/// target.
 pub(crate) fn yq_cursor_no_match<C: DocumentCursor>(cursor: &C, aliases_kept: bool) -> bool {
     match YQ_NODE_MATCH_RULE.load(core::sync::atomic::Ordering::Relaxed) {
         YQ_NODE_RULE_OFF => cursor.is_falsy(),
@@ -30254,11 +30256,12 @@ pub(crate) fn yq_cursor_no_match<C: DocumentCursor>(cursor: &C, aliases_kept: bo
     }
 }
 
-/// [`yq_cursor_no_match`] for a result held as a value with the presentation of the node it came
-/// from (#8181), on a route that prints values and their trees (`--eval-all`, a write): its tag, its
-/// source spelling, and whether it is an alias. An alias printed as its target (`aliases_kept`
-/// false) keeps the value's truthiness: the tree does not hold the target's tag or spelling. So
-/// does every result under `-i` ([`set_yq_node_match_rule`]).
+/// [`yq_cursor_no_match`] for a result held as a value with the presentation tree of its node (#8181).
+///
+/// For a route that prints values and their trees (`--eval-all`, a write): the tree holds the
+/// node's tag, its source spelling, and whether it is an alias. An alias printed as its target
+/// (`aliases_kept` false) keeps the value's truthiness: the tree does not hold the target's tag or
+/// spelling. So does every result under `-i` ([`set_yq_node_match_rule`]).
 pub fn yq_result_no_match(
     value: &OwnedValue,
     meta: &super::eval_generic::NodeMeta,
@@ -30291,7 +30294,8 @@ pub fn yq_result_no_match(
     }
 }
 
-/// Hand the next [`note_output_encoder_result`] the node the value it records was read from (#8181):
+/// Hand the next [`note_output_encoder_result`] the node its value was read from (#8181).
+///
 /// yq reads the node's tag and text, which the value may no longer hold (`False` is `false`, `!foo ~`
 /// is `null`, and an encoder that prints a node's own text has `~` as a string). An encoder prints
 /// an alias's target. Under [`set_yq_node_match_rule`] the node decides; otherwise the result is a
