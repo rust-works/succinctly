@@ -15639,8 +15639,14 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             && reads_yaml_or_json
             && jq::walk::yq_container_keys_print_empty(&program.expr),
     );
-    // Parsed once already, so this second reading of the same text cannot fail.
-    if keys_print_as_yq && filter_str.contains('~') {
+    // Parsed once already, so this second reading of the same text cannot fail. A key spelled
+    // `Null` or `NULL` (#8182) is read the same way as one spelled `~`.
+    let spells_a_null = filter_str.contains('~')
+        || filter_str
+            .as_bytes()
+            .windows(4)
+            .any(|word| word != b"null" && word.eq_ignore_ascii_case(b"null"));
+    if keys_print_as_yq && spells_a_null {
         if let Ok(spelled) =
             jq::parse_program_spelling_yq_tilde_keys(&filter_str, args.jq_extensions)
         {
