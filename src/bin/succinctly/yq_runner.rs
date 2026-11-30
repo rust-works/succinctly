@@ -1240,12 +1240,13 @@ thread_local! {
     /// merely holds a line break is named. Set by [`read_input_noting_empty_document`] and by
     /// [`gather_input_sources`], cleared when a run starts, and read by [`file_index_scope_for`].
     static EMPTY_DOCUMENT_RUN: Cell<bool> = const { Cell::new(false) };
-    /// Whether the file whose documents are being printed is a later file of an `--eval-all` run
-    /// ([`glue_leading_marker_for`]), set for each file the per-file routes print and cleared when
-    /// a run starts (#8201). Such a file's document with no content took the header route only to
-    /// print its comments (#8154), and under `--unwrapScalar=false` it prints no empty line of its
-    /// own.
-    static LATER_EVAL_ALL_FILE: Cell<bool> = const { Cell::new(false) };
+    /// Whether a document with no content of the file being printed prints no empty line of its own
+    /// under `--unwrapScalar=false` (#8201), cleared when a run starts: a later file of an
+    /// `--eval-all` run ([`glue_leading_marker_for`]), whose such document took the header route
+    /// only to print its comments (#8154), and an `-i` file after the first, which yq does not write
+    /// (its `-i` over several files writes every result to the first), so its bytes stay as main
+    /// wrote them.
+    static NO_WRAPPED_EMPTY_LINE: Cell<bool> = const { Cell::new(false) };
 }
 
 /// [`empty_input_reads_as`] for the code that reads an input to evaluate it: it records that the
@@ -13047,13 +13048,13 @@ fn output_value<W: Write>(
         // top would be a blank line yq never writes (#2875). The twin of the streaming route's
         // `is_header_only_document` skip. Under `-0` the NUL replaces that break instead (#5721).
         // `--unwrapScalar=false` prints the empty scalar after the header as a node, which ends a
-        // line of its own, as yq's encoder does (#8201): `# c` is `# c`, an empty line. Not a later
-        // `--eval-all` file's (see `LATER_EVAL_ALL_FILE`).
+        // line of its own, as yq's encoder does (#8201): `# c` is `# c`, an empty line (see
+        // `NO_WRAPPED_EMPTY_LINE`).
         let header_only = matches!(value, OwnedValue::Null)
             && comments.meta().spelling() == Some("")
             && (!comments.meta().head_comment().is_empty() || comments.meta().preamble().is_some())
             && (!WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst)
-                || LATER_EVAL_ALL_FILE.with(Cell::get));
+                || NO_WRAPPED_EMPTY_LINE.with(Cell::get));
         let mut leading = leading;
         if header_only && config.nul_output && body.is_empty() && trailing.is_empty() {
             if let Some(without_break) = leading.strip_suffix('\n') {
@@ -15360,7 +15361,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     // `-n` reads nothing, so it has no file to name. Held for the whole run:
     // each per-file loop below picks its own entry.
     EMPTY_DOCUMENT_RUN.with(|run| run.set(false));
-    LATER_EVAL_ALL_FILE.with(|later| later.set(false));
+    NO_WRAPPED_EMPTY_LINE.with(|later| later.set(false));
     let _file_names_scope = jq::enter_file_names_scope(if args.null_input {
         Vec::new()
     } else if input_files.is_empty() {
@@ -16181,10 +16182,10 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                     // directly to `$writer` below, after the colorizer has
                     // closed its last span (#1708).
                     // #8201: under `--unwrapScalar=false` the empty scalar after the header is
-                    // printed as a node, which ends a line of its own. (`--eval-all` never takes
-                    // this route, so no file here is a later one, see `LATER_EVAL_ALL_FILE`.)
+                    // printed as a node, which ends a line of its own (see `NO_WRAPPED_EMPTY_LINE`).
                     let header_only = $cursor.is_header_only_document()
-                        && !WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst);
+                        && (!WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst)
+                            || NO_WRAPPED_EMPTY_LINE.with(Cell::get));
                     let rendered = stream_maybe_colored(
                         $writer,
                         $use_color,
@@ -17687,6 +17688,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             // #5721: entered once the file is read, which is when the run learns whether
             // its document is the synthesized empty one (that has no file to name).
             let _file_index_scope = file_index_scope_for(file_index);
+            NO_WRAPPED_EMPTY_LINE.with(|cell| cell.set(file_index > 0));
             // #8172: where this file's documents start in `--doc`'s run-wide count.
             let first_doc_of_file = global_doc_index;
             let (input_bytes, format, front_matter_body) =
@@ -18312,7 +18314,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             let later = input_sources
                 .get(file_idx)
                 .is_some_and(|source| !glue_leading_marker_for(args.eval_all, source.4));
-            LATER_EVAL_ALL_FILE.with(|cell| cell.set(later));
+            NO_WRAPPED_EMPTY_LINE.with(|cell| cell.set(later));
             // Per-file `OutputConfig` (#978/#1398's `json_sourced_floats`,
             // #1493's `Auto` resolution) -- both need this specific
             // source's own `InputFormat`, not the invocation-wide default,

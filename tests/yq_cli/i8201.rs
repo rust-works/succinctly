@@ -120,6 +120,36 @@ fn a_later_files_blank_line_is_not_printed_under_unwrap_scalar_false_8201() -> R
     )
 }
 
+/// `-i` writes the line into the file as yq does; a file after the first, which yq's `-i` over several
+/// files leaves as it was (it writes every result to the first), keeps the bytes it had.
+#[test]
+fn inplace_writes_an_empty_documents_line_8201() -> Result<()> {
+    let ran = run(&["-i", WRAP], ".", &["# h\n"])?;
+    assert_eq!(
+        (ran.code, ran.after[0].as_str()),
+        (Some(0), "# h\n\n"),
+        "{}",
+        ran.err
+    );
+    let ran = run(&["-i", "-N", WRAP], ".", &["---\n"])?;
+    assert_eq!(
+        (ran.code, ran.after[0].as_str()),
+        (Some(0), "\n"),
+        "{}",
+        ran.err
+    );
+    for later in ["# h\n---\n", "---\n---\n", "---\n# h\n"] {
+        let ran = run(&["-i", WRAP], ".", &[A, later])?;
+        assert_eq!(
+            (ran.code, ran.after[1].as_str()),
+            (Some(0), later),
+            "{}",
+            ran.err
+        );
+    }
+    Ok(())
+}
+
 /// A later file's `---` document with a comment keeps the header route (#8154), whose lines print
 /// as written with no empty line of the document's own: yq's answer where the marker has a blank
 /// line under it.
