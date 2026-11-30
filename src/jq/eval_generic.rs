@@ -26452,8 +26452,9 @@ impl ScopesDeclined {
         None
     }
 
-    /// Lifts a raised decline over the body of a yq collect (`[...]`), which builds a new node
-    /// whose members stand at their own indices whatever route made them, so a scope inside it
+    /// Lifts a raised decline over the body of a yq collect (`[...]`) or the entries of an object
+    /// construction, which build a new node whose members stand at their own index or key
+    /// whatever route made them (`{"a": .x[0]} | .a | path` is `["a"]` in yq), so a scope inside
     /// hands the reader that raised the decline no value of its own and is taken as anywhere else
     /// (#8119: `[.x[] | ([.[] | with_dtf(L; . + 1, 0)], 5) | path]`). A reader inside the body
     /// still declines a scope there, through its own stage list and the walk's own raise. It
@@ -39221,11 +39222,11 @@ fn path_context_walk_generic<S: EvalSemantics, V: DocumentValue>(
         // collected in full and an error anywhere inside it is the array's
         // error, with nothing emitted.
         Expr::Array(inner) => {
-            // #8119: as in `eval_single`.
-            let _scopes = ScopesDeclined::lift::<S>();
             let mut items = Vec::new();
             let mut failure = None;
             let mut shared = SharedAncestors::default();
+            // #8119: as in `eval_single`, over the walk of the body only.
+            let scopes = ScopesDeclined::lift::<S>();
             let walked = path_context_walk_generic::<S, V>(inner, pos, &mut |item| {
                 match path_context_item_to_owned_shared::<_, S>(
                     item,
@@ -39240,6 +39241,7 @@ fn path_context_walk_generic<S: EvalSemantics, V: DocumentValue>(
                     Err(e) => stop_with_error(&mut failure, e),
                 }
             });
+            drop(scopes);
             if let Some(e) = failure {
                 return Err(Control::Error(e));
             }
@@ -39696,6 +39698,9 @@ fn object_construction_generic<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
     cursor: Option<V::Cursor>,
 ) -> GenericResult<V> {
+    // #8119: a `with_dtf` scope in an entry is not declined by a reader outside the object, as
+    // in a collect ([`ScopesDeclined::lift`]).
+    let _scopes = ScopesDeclined::lift::<S>();
     let route = super::eval::yq_object_route::<S>(entries);
     if route == super::eval::ObjectRoute::Union {
         return collect_object_generic::<S, V>(entries, &value, optional, cursor);
@@ -39739,6 +39744,16 @@ fn object_construction_sink_generic<S: EvalSemantics, V: DocumentValue>(
     cursor: Option<V::Cursor>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
+    // #8119: as in `object_construction_generic`. The sink runs the stages after the object, which
+    // the decline still covers, so it is put back for each push.
+    let lifted = ScopesDeclined::lift::<S>();
+    let mut restored;
+    let sink: &mut dyn Sink<V> = if lifted.is_some() {
+        restored = ScopesRestoredSink { inner: sink };
+        &mut restored
+    } else {
+        sink
+    };
     let route = super::eval::yq_object_route::<S>(entries);
     if route == super::eval::ObjectRoute::Union {
         let collected = collect_object_generic::<S, V>(entries, &value, optional, cursor);
@@ -39781,6 +39796,24 @@ struct EmittedSink<'a, V: DocumentValue> {
 impl<V: DocumentValue> Sink<V> for EmittedSink<'_, V> {
     fn push(&mut self, item: GenericItem<V>) -> Demand {
         self.emitted = true;
+        self.inner.push(item)
+    }
+
+    fn budget(&self) -> Budget {
+        self.inner.budget()
+    }
+}
+
+/// The sink of a construction that streams what it builds under a lifted [`ScopesDeclined`]
+/// (#8119): the stages it feeds stand outside the construction, so each push runs with the
+/// decline raised again, and the lift is back when the push returns.
+struct ScopesRestoredSink<'a, V: DocumentValue> {
+    inner: &'a mut dyn Sink<V>,
+}
+
+impl<V: DocumentValue> Sink<V> for ScopesRestoredSink<'_, V> {
+    fn push(&mut self, item: GenericItem<V>) -> Demand {
+        let _declined = ScopesDeclined::raise(true);
         self.inner.push(item)
     }
 
