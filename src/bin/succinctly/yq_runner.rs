@@ -1242,8 +1242,9 @@ thread_local! {
     static EMPTY_DOCUMENT_RUN: Cell<bool> = const { Cell::new(false) };
     /// Whether the file whose documents are being printed is a later file of an `--eval-all` run
     /// ([`glue_leading_marker_for`]), set for each file the per-file routes print and cleared when
-    /// a run starts (#8201). Such a file's document with no content took the header route only to print its
-    /// comments (#8154), and under `--unwrapScalar=false` it prints no empty line of its own.
+    /// a run starts (#8201). Such a file's document with no content took the header route only to
+    /// print its comments (#8154), and under `--unwrapScalar=false` it prints no empty line of its
+    /// own.
     static LATER_EVAL_ALL_FILE: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -18925,6 +18926,31 @@ mod tests {
                 );
             }
         }
+        // #8201: more than one marker ahead of the content.
+        for markers in [
+            "---\n---\nb: 2\n",
+            "---\n\n---\nb: 2\n",
+            "--- # c\n--- d\n",
+            "# x\n---\n# y\n---\nb: 2\n",
+        ] {
+            assert!(
+                reads_alike_with_no_header(markers.as_bytes(), true),
+                "{markers:?}"
+            );
+        }
+        assert!(reads_alike_with_no_header(b"---\n\n---\nb: 2\n", false));
+        assert!(!reads_alike_with_no_header(b"# x\n---\n---\nb: 2\n", false));
+        assert!(!reads_alike_with_no_header(b"--- # c\n--- d\n", false));
+        assert!(!reads_alike_with_no_header(
+            b"---\n# y\n\n---\nb: 2\n",
+            true
+        ));
+        assert!(!reads_alike_with_no_header(
+            b"---\n%YAML 1.1\n---\nb: 2\n",
+            true
+        ));
+        // One marker keeps its directive.
+        assert!(reads_alike_with_no_header(b"%YAML 1.1\n---\nb: 2\n", true));
         for other in [
             "",
             "# c\n",
