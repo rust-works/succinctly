@@ -1703,7 +1703,10 @@ fn empty_input_reads_as(
                     // document's head comment, so a file with content that may hold one keeps its
                     // route, as does one that may repeat a root key.
                     && !bytes.windows(2).any(|pair| pair == b"<<")
-                    && !may_repeat_a_root_key(&bytes)))
+                    && !may_repeat_a_root_key(&bytes)
+                    // Under `--unwrapScalar=false` the head comment of a scalar on its `---` line
+                    // is printed from the header (`without_scalar_root_head_after_bom`).
+                    && !(wrap_scalars && starts_with_content_on_a_marker(&bytes))))
             && !(wrap_scalars && bytes.contains(&b'#') && holds_one_bare_marker_document(&bytes));
         let no_header = had_bom
             || later_document

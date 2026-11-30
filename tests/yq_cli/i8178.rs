@@ -281,5 +281,12 @@ fn a_scalar_on_its_marker_line_is_unchanged_8178() -> Result<()> {
         ".",
         &[A, "--- |\n# c\n"],
         "a: 1\n\"\"\n# c\n",
+    )?;
+    // A later file's comment above such a scalar is the header's, which is printed.
+    check(
+        &["ea", "--unwrapScalar=false"],
+        ".",
+        &[A, "# c\n--- c\n"],
+        "a: 1\n---\n# c\nc\n",
     )
 }
