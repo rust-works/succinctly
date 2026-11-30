@@ -104,3 +104,22 @@ fn eval_all_key_rename_over_an_alias_keeps_the_list_route_8132() -> Result<()> {
     );
     Ok(())
 }
+
+/// A tagged key keeps its tag on the document route, its new name quoted where yq writes it plain
+/// (`!foo 7: 3`): yq reads both back as the `!foo` key `7`. `ea -i` keeps the owned-value route and
+/// its earlier output, which drops the tag (#8212).
+#[test]
+fn eval_all_key_rename_of_a_tagged_key_8132() -> Result<()> {
+    let filter = r#"(.u | key) = "7""#;
+    let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, "!foo u: 3\n", &["ea"])?;
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("!foo \"7\": 3\n", "", 0)
+    );
+    let mut file = NamedTempFile::new()?;
+    writeln!(file, "!foo u: 3")?;
+    let (stdout, stderr, code) = run_yq_files(filter, &[file.path()], &["ea", "-i"])?;
+    assert_eq!((stdout.as_str(), stderr.as_str(), code), ("", "", 0));
+    assert_eq!(std::fs::read_to_string(file.path())?, "7: 3\n");
+    Ok(())
+}
