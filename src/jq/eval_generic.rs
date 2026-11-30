@@ -49681,57 +49681,85 @@ fn eval_map_family_positioned<S: EvalSemantics, V: DocumentValue>(
         && yq_pipe_may_reemit(f);
     // yq's `map_values(f)` is `.[] |= f`, so `f` is a write's right side (#8096); not `with_entries`.
     let write_rhs = matches!(family, MapFamily::MapValues).then(super::eval::yq_write_rhs::enter);
-    for (component, member) in members {
-        let member_id = id.child(&parent, component.clone());
+    // `f` over one member: its outputs, or the control it escaped with.
+    let run_member =
+        |component: &OwnedValue, member: OwnedValue| -> Result<Vec<OwnedValue>, Control> {
+            let member_id = id.child(&parent, component.clone());
+            let kept = reemits.then(|| member.clone());
+            let mut outputs: Vec<OwnedValue> = Vec::new();
+            let flow = eval_owned_identity_stages::<S, V>(
+                stages,
+                Cow::Owned(member),
+                member_id,
+                optional,
+                OwnedIdentityTail::Pairs(&mut |v, _| {
+                    outputs.push(v.into_owned());
+                    // #5791: jq's `map_values(f)` is `.[] |= f`, which reads one output of `f` and
+                    // leaves, so a control `f` raises after it is never reached. yq runs on.
+                    if reads_first_output_only {
+                        Flow::Stopped { pending: None }
+                    } else {
+                        Flow::Exhausted
+                    }
+                }),
+            );
+            if let Flow::Escaped(control) = flow {
+                return Err(control);
+            }
+            if let Some(kept) = kept.filter(|_| outputs.is_empty()) {
+                let reemitted = super::eval::yq_reemit_after_empty_stage(f, &mut |prefix| {
+                    yq_positioned_prefix_yields::<S, V>(
+                        prefix,
+                        &kept,
+                        id.child(&parent, component.clone()),
+                        optional,
+                    )
+                });
+                if let Some(reemitted) = reemitted {
+                    let flow = eval_each_owned::<S>(
+                        &reemitted,
+                        &OwnedValue::Null,
+                        optional,
+                        Reentry::REBUILT,
+                        &mut |v| {
+                            outputs.push(v);
+                            Demand::Continue
+                        },
+                    );
+                    if let Flow::Escaped(control) = flow {
+                        return Err(control);
+                    }
+                }
+            }
+            Ok(outputs)
+        };
+    let mut members_left = members.into_iter();
+    while let Some((component, member)) = members_left.next() {
         // #6129: yq's `map_values(f)` is `.[] |= f`, which leaves a member `f` has no output for.
         let original = (S::TAG == EvalTag::Yq && matches!(family, MapFamily::MapValues))
             .then(|| member.clone());
-        let kept = reemits.then(|| member.clone());
-        let mut outputs: Vec<OwnedValue> = Vec::new();
-        let flow = eval_owned_identity_stages::<S, V>(
-            stages,
-            Cow::Owned(member),
-            member_id,
-            optional,
-            OwnedIdentityTail::Pairs(&mut |v, _| {
-                outputs.push(v.into_owned());
-                // #5791: jq's `map_values(f)` is `.[] |= f`, which reads one output of `f` and
-                // leaves, so a control `f` raises after it is never reached. yq runs on.
-                if reads_first_output_only {
-                    Flow::Stopped { pending: None }
-                } else {
-                    Flow::Exhausted
-                }
-            }),
-        );
-        if let Flow::Escaped(control) = flow {
-            return Some(Flow::Escaped(control));
-        }
-        if let Some(kept) = kept.filter(|_| outputs.is_empty()) {
-            let reemitted = super::eval::yq_reemit_after_empty_stage(f, &mut |prefix| {
-                yq_positioned_prefix_yields::<S, V>(
-                    prefix,
-                    &kept,
-                    id.child(&parent, component.clone()),
-                    optional,
-                )
-            });
-            if let Some(reemitted) = reemitted {
-                let flow = eval_each_owned::<S>(
-                    &reemitted,
-                    &OwnedValue::Null,
-                    optional,
-                    Reentry::REBUILT,
-                    &mut |v| {
-                        outputs.push(v);
-                        Demand::Continue
-                    },
-                );
-                if let Flow::Escaped(control) = flow {
-                    return Some(Flow::Escaped(control));
-                }
+        let outputs = match run_member(&component, member) {
+            Ok(outputs) => outputs,
+            // #8233: yq raises at the last member of `map_values(f)` that raises.
+            Err(Control::Error(first))
+                if S::TAG == EvalTag::Yq
+                    && matches!(family, MapFamily::MapValues)
+                    && super::eval::yq_map_values_runs_later_members(
+                        f,
+                        write_rhs.as_ref().is_some_and(|rhs| rhs.was_active()),
+                    ) =>
+            {
+                let later =
+                    members_left.map(|(component, member)| match run_member(&component, member) {
+                        Ok(_) => Ok(()),
+                        Err(Control::Error(e)) => Err(Some(e)),
+                        Err(_) => Err(None),
+                    });
+                let raised = super::eval::yq_last_failing_member(first, later);
+                return Some(Flow::Escaped(Control::Error(raised)));
             }
-        }
+            Err(control) => return Some(Flow::Escaped(control)),
+        };
         match family {
             MapFamily::Map | MapFamily::WithEntries => array.extend(outputs),
             MapFamily::MapValues => {

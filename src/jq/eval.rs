@@ -1318,6 +1318,13 @@ pub(crate) mod yq_write_rhs {
         Guard(ACTIVE.with(|c| c.replace(true)))
     }
 
+    impl Guard {
+        /// Whether the scope this guard was entered in was already a write's right side.
+        pub(crate) fn was_active(&self) -> bool {
+            self.0
+        }
+    }
+
     impl Drop for Guard {
         fn drop(&mut self) {
             ACTIVE.with(|c| c.set(self.0));
@@ -1380,6 +1387,12 @@ pub(crate) mod yq_write_rhs {
 
     pub(crate) fn enter() -> Guard {
         Guard
+    }
+
+    impl Guard {
+        pub(crate) fn was_active(&self) -> bool {
+            false
+        }
     }
 }
 
@@ -24774,6 +24787,34 @@ fn map_values_member<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     eval_single::<W, S>(f, member, optional).materialize_cursor()
 }
 
+/// `f` over one member of yq's `map_values(f)` after a member raised (#8233), for
+/// [`yq_last_failing_member`]: `builtin_map_values`' own outcome for the member, its value
+/// dropped.
+fn yq_map_values_member_outcome<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    f: &Expr,
+    member: StandardJson<'_, W>,
+    optional: bool,
+    take_first: bool,
+) -> Result<(), Option<EvalError>> {
+    let owned = |value: &StandardJson<'_, W>| match to_owned::<S, _>(value) {
+        Ok(_) => Ok(()),
+        Err(e) => match suppress_or_raise::<W>(e, optional) {
+            QueryResult::Error(e) => Err(Some(e)),
+            _ => Err(None),
+        },
+    };
+    let original = member.clone();
+    match first_output_only::<W, S>(map_values_member::<W, S>(f, member, optional, take_first)) {
+        QueryResult::One(v) => owned(&v),
+        QueryResult::Many(vs) => vs.first().map_or_else(|| owned(&original), owned),
+        QueryResult::Owned(_) => Ok(()),
+        QueryResult::ManyOwned(vs) if !vs.is_empty() => Ok(()),
+        QueryResult::None | QueryResult::ManyOwned(_) => owned(&original),
+        QueryResult::Error(e) | QueryResult::Partial(_, Control::Error(e)) => Err(Some(e)),
+        _ => Err(None),
+    }
+}
+
 fn builtin_map_values<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     f: &Expr,
     value: StandardJson<'a, W>,
@@ -24791,7 +24832,7 @@ fn builtin_map_values<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         return eval_update::<W, S>(&Expr::Iterate, f, value, optional, false);
     }
     // yq's `map_values(f)` is `.[] |= f`, so `f` is a write's right side (#8096).
-    let _write_rhs = yq_write_rhs::enter();
+    let write_rhs = yq_write_rhs::enter();
     let take_first = generator_runs_depth_first::<S>(f);
     match value {
         StandardJson::Object(fields) => {
@@ -24925,7 +24966,8 @@ fn builtin_map_values<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 Live(Option<OwnedValue>),
             }
             let mut rewritten: Vec<Rewritten> = vec_with_capacity(checked.len());
-            for (i, field) in checked.into_iter().enumerate() {
+            let mut fields_left = checked.into_iter().enumerate();
+            while let Some((i, field)) = fields_left.next() {
                 if !is_live(i) {
                     match to_owned::<S, _>(&field.value) {
                         Ok(owned) => rewritten.push(Rewritten::Earlier(owned)),
@@ -24935,6 +24977,21 @@ fn builtin_map_values<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 }
                 let value_to_insert = match rewrite(field.value) {
                     Ok(v) => v,
+                    // #8233: yq raises at the last member that raises.
+                    Err(QueryResult::Error(first))
+                        if S::TAG == EvalTag::Yq
+                            && yq_map_values_runs_later_members(f, write_rhs.was_active()) =>
+                    {
+                        let later =
+                            fields_left.filter(|(i, _)| is_live(*i)).map(
+                                |(_, field)| match rewrite(field.value) {
+                                    Ok(_) => Ok(()),
+                                    Err(QueryResult::Error(e)) => Err(Some(e)),
+                                    Err(_) => Err(None),
+                                },
+                            );
+                        return QueryResult::Error(yq_last_failing_member(first, later));
+                    }
                     Err(result) => return result,
                 };
                 rewritten.push(Rewritten::Live(value_to_insert));
@@ -24977,7 +25034,8 @@ fn builtin_map_values<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 Err(e) => return suppress_or_raise(e, optional),
             };
             let mut results: Vec<OwnedValue> = vec_with_capacity(cursors.len());
-            for cursor in cursors {
+            let mut cursors_left = cursors.into_iter();
+            while let Some(cursor) = cursors_left.next() {
                 let before = results.len();
                 // `cursor.value()` re-resolves `text_position()` a second
                 // time here -- the same known, documented, not-fixed-here
@@ -25011,6 +25069,21 @@ fn builtin_map_values<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                         }
                     }
                     QueryResult::None => {}
+                    // #8233: yq raises at the last member that raises.
+                    QueryResult::Error(first) | QueryResult::Partial(_, Control::Error(first))
+                        if S::TAG == EvalTag::Yq
+                            && yq_map_values_runs_later_members(f, write_rhs.was_active()) =>
+                    {
+                        let later = cursors_left.map(|cursor| {
+                            yq_map_values_member_outcome::<W, S>(
+                                f,
+                                cursor.value(),
+                                optional,
+                                take_first,
+                            )
+                        });
+                        return QueryResult::Error(yq_last_failing_member(first, later));
+                    }
                     QueryResult::Error(e) => return QueryResult::Error(e),
                     QueryResult::Break(label) => return QueryResult::Break(label),
                     QueryResult::Halt(code) => return QueryResult::Halt(code),
@@ -44374,7 +44447,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     && pre.is_none()
                     && !yq_write_rhs::active()
                     && !yq_update_replay_off::active()
-                    && yq_update_runs_targets_last_first(path_expr, filter_expr) =>
+                    && yq_document_update_runs_targets_last_first(path_expr, filter_expr) =>
             {
                 let base = positioned.then_some(base.as_slice());
                 return QueryResult::Error(
@@ -44417,11 +44490,27 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 /// effect or calls a function of the program's own ([`update_order_is_seen`](super::eval_generic::update_order_is_seen)),
 /// so running them a second time shows nothing but the error. Allocation-free.
 pub(crate) fn yq_update_runs_targets_last_first(path_expr: &Expr, filter_expr: &Expr) -> bool {
+    // An index from the end, which yq resolves against the array as it pads it. One document's own
+    // update takes it ([`yq_document_update_runs_targets_last_first`], #8233).
+    !counts_from_the_end(path_expr)
+        && yq_document_update_runs_targets_last_first(path_expr, filter_expr)
+}
+
+/// Whether `path_expr` spells an index from the end of an array (`.c[-1]`). Allocation-free.
+fn counts_from_the_end(path_expr: &Expr) -> bool {
+    any_subexpr(
+        path_expr,
+        &mut |e| matches!(e, Expr::Index { idx, .. } if *idx < 0),
+    )
+}
+
+/// [`yq_update_runs_targets_last_first`] for one document's own update, which also takes an index
+/// from the end of an array: [`yq_last_failing_target`] replays it only where no array it counts in
+/// grows while `L` is resolved (#8233). Allocation-free.
+fn yq_document_update_runs_targets_last_first(path_expr: &Expr, filter_expr: &Expr) -> bool {
     yq_targets_in_path_order(path_expr)
-        // An index from the end or a slice, which yq resolves against the array as it pads it.
-        && !any_subexpr(path_expr, &mut |e| {
-            matches!(e, Expr::Index { idx, .. } if *idx < 0) || matches!(e, Expr::Slice { .. })
-        })
+        // A slice, which yq resolves against the array as it pads it.
+        && !any_subexpr(path_expr, &mut |e| matches!(e, Expr::Slice { .. }))
         && !may_be_a_with_body(filter_expr)
         && !any_subexpr(filter_expr, &mut |e| {
             matches!(
@@ -44436,6 +44525,41 @@ pub(crate) fn yq_update_runs_targets_last_first(path_expr: &Expr, filter_expr: &
         && !reads_parent(filter_expr)
         && !super::eval_generic::update_order_is_seen(path_expr)
         && !super::eval_generic::update_order_is_seen(filter_expr)
+}
+
+/// Whether yq's `map_values(f)`, which raised at a member, may run `f` over the members after it
+/// for the error real yq raises (#8233). yq's `map_values(f)` is `.[] |= f`, which runs `f` at
+/// the members from the last to the first and raises the first error it meets, the last failing
+/// member's (`map_values(error(.))` over `a: 1` / `b: 5` raises `5`). Where `.[] |= f` may be
+/// replayed ([`yq_update_runs_targets_last_first`]: no `parent`, no write, no effect, no function
+/// of the program's own), `f` at a member reads that member alone, so the last member that raises
+/// here is the one yq meets first. Not inside another write's right side (`in_write_rhs`), whose
+/// own targets run from the first to the last here, nor where a document has an alias or a merge.
+/// Asked only once `f` has raised.
+pub(crate) fn yq_map_values_runs_later_members(f: &Expr, in_write_rhs: bool) -> bool {
+    !in_write_rhs
+        && !yq_update_replay_off::active()
+        && !alias_identity::active()
+        && yq_update_runs_targets_last_first(&Expr::Iterate, f)
+}
+
+/// The error yq's `map_values(f)` raises once `f` raised `first` at a member (#8233): the last
+/// error among `later`, `f` over each member after it in order (`Err(None)` for an escape that is
+/// not an error), or `first` where none raises or one escapes otherwise (a `break`, whose order
+/// would then be seen).
+pub(crate) fn yq_last_failing_member(
+    first: EvalError,
+    later: impl Iterator<Item = Result<(), Option<EvalError>>>,
+) -> EvalError {
+    let mut last = None;
+    for outcome in later {
+        match outcome {
+            Ok(()) => {}
+            Err(Some(e)) if !e.is_update_collapse() => last = Some(e),
+            Err(_) => return first,
+        }
+    }
+    last.unwrap_or(first)
 }
 
 /// Whether `filter_expr` may be the body yq's `with(p; f)` is parsed into (`p |= body`, the
@@ -44492,8 +44616,8 @@ fn yq_targets_in_path_order(path_expr: &Expr) -> bool {
 /// an array for an index past its end): `L |= .` over the input. That `L |= .` raising is an error
 /// of `L`, which yq raises before any `R`, so the forward error stands (`(.c[-1], .a) |= error(.)`
 /// over `c: []` raises the index error); so it does when `L` has fewer than two targets, its paths
-/// cannot be spelled out, one of them counts from the end of an array (which yq resolves against
-/// the array as it pads it), or no target raises on the way back.
+/// cannot be spelled out, an index from the end counts in an array `L` pads (which yq resolves
+/// against the array as it pads it, #8233), or no target raises on the way back.
 fn yq_last_failing_target<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     path_expr: &Expr,
     filter_expr: &Expr,
@@ -44515,13 +44639,18 @@ fn yq_last_failing_target<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         _ => return None,
     };
     let targets = concrete_update_paths::<S>(path_expr, &doc)?;
+    let original = to_owned::<S, _>(input).ok()?;
+    let named_before = concrete_update_paths::<S>(path_expr, &original)?;
     // Equal containers are looked for before the targets are created too: creating a member in one
     // copy of an aliased node makes the copies differ here, where yq's one node has it.
     if targets.len() < 2
         || yq_concrete_replay_declined(&targets, &doc)
-        || to_owned::<S, _>(input).map_or(true, |original| {
-            yq_replay_declined::<S>(path_expr, &original)
-        })
+        || yq_concrete_replay_declined(&named_before, &original)
+        // #8233: `path()` counts an index from the end against the array as it stands, and yq's
+        // `L` against the array as it pads it; the two agree where `L` names the same targets
+        // before it creates any (`(.c[0], .c[-1])` over `c: [1, 2]`), and the replay is declined
+        // where they differ (`(.c[-1], .c[3])` over `c: [1, 2]`, which pads `c`).
+        || (counts_from_the_end(path_expr) && named_before != targets)
     {
         return None;
     }
