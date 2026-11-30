@@ -1560,12 +1560,14 @@ fn empty_input_reads_as(
         // empty line of any document with no content, under `-N` too, and without the comments
         // around the marker. `--unwrapScalar=false` prints some of those comments, which the
         // header route comes closer to, so a file with a `#` keeps that route there.
-        let later_marker_document = later_eval_all_file
+        // #8178: so is every later file's content, with no header set aside ahead of it.
+        let later_document = later_eval_all_file
             && matches!(format, InputFormat::Yaml | InputFormat::Kyaml)
-            && holds_one_bare_marker_document(&bytes)
-            && !(WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst) && bytes.contains(&b'#'));
+            && !(WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst)
+                && bytes.contains(&b'#')
+                && holds_one_bare_marker_document(&bytes));
         let no_header = had_bom
-            || later_marker_document
+            || later_document
             || (header_off && format == InputFormat::Yaml && !is_header_only(&bytes));
         return Some((bytes, format, false, no_header && !front_matter));
     }
