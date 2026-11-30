@@ -17840,11 +17840,12 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         // #8204: the documents and files after a failed one are still edited (#1615), but yq
         // stops at that first error, so it is the only one printed.
         sink.print_through_first_program_error();
-        // #8171: under `-e` yq writes nothing when no result of the whole run is a match, so a
-        // file's output waits here until one is. Keyed by the file itself, so that a file named
-        // twice is read the second time as the run would have written it.
-        let mut held_back: IndexMap<std::path::PathBuf, (std::path::PathBuf, Vec<u8>)> =
-            IndexMap::new();
+        // #8252: yq runs `-i` over several files as one run and writes no file when any of them
+        // fails, so every file's output waits here until the run is over. Under `-e` yq also
+        // writes nothing when no result of the whole run is a match (#8171). Keyed by the file
+        // itself, so that a file named twice is read the second time as the run would have
+        // written it. A single file holds the one buffer it always did; several hold one each.
+        let mut held_back: IndexMap<SameFileKey, (std::path::PathBuf, Vec<u8>)> = IndexMap::new();
         'inplace_files: for (file_index, file_path) in input_files.iter().enumerate() {
             // #2427: `file_index` is a per-file constant on this path -- each
             // file is evaluated independently, so there is no combined
@@ -18375,13 +18376,13 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 && sink.report_count() == reports_before_file
                 && holds_selected_doc
             {
-                if found_no_match(args.exit_status, any_truthy) {
-                    held_back.insert(same_file_key(path), (path.to_path_buf(), output_buffer));
-                } else {
-                    for (_, (earlier, bytes)) in held_back.drain(..) {
-                        write_in_place(&earlier, &bytes)?;
+                // A file named again keeps the spelling it was first named by, which a failed
+                // write reports; only its bytes move on.
+                match held_back.entry(same_file_key(path)) {
+                    indexmap::map::Entry::Occupied(mut held) => held.get_mut().1 = output_buffer,
+                    indexmap::map::Entry::Vacant(slot) => {
+                        slot.insert((path.to_path_buf(), output_buffer));
                     }
-                    write_in_place(path, &output_buffer)?;
                 }
             }
 
@@ -18389,13 +18390,21 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             if sink.halted().is_some() {
                 break 'inplace_files;
             }
-            // `--on-error=stop` (#5507): the file whose program raised is left untouched above,
-            // and no later file is edited. Without the flag `--inplace` carries on (#1615); a
-            // decode failure or a resource cap does not stop it either, as on every other route.
+            // `--on-error=stop` (#5507): no later file is evaluated. Without the flag `--inplace`
+            // carries on (#1615), though the run then writes no file (#8252); a decode failure or
+            // a resource cap does not stop it either, as on every other route.
             if args.on_error == Some(OnError::Stop)
                 && sink.ends_run_since(program_errors_before_file)
             {
                 break 'inplace_files;
+            }
+        }
+        // #8252: an error anywhere in the run, or `-e` finding no match, writes no file. A run
+        // that stopped on an error before this point (a file that cannot be read or parsed, an
+        // output it cannot encode) never gets here, so it writes none either.
+        if !sink.hit() && !found_no_match(args.exit_status, any_truthy) {
+            for (_, (file, bytes)) in held_back.drain(..) {
+                write_in_place(&file, &bytes)?;
             }
         }
     } else {
@@ -18700,10 +18709,23 @@ fn found_no_match(exit_status: bool, any_truthy: bool) -> bool {
     exit_status && !jq::output_encoder_saw_truthy().unwrap_or(any_truthy)
 }
 
-/// What tells two `-i` file arguments apart: the file each one names, or the argument as written
-/// for one that cannot be resolved.
-fn same_file_key(path: &Path) -> std::path::PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+/// What tells two `-i` file arguments apart: the file each one names (its device and inode on Unix,
+/// so a hard link is the same file as the name it links, #8252), or the canonical path, or the
+/// argument as written for one that cannot be resolved.
+#[derive(PartialEq, Eq, Hash)]
+enum SameFileKey {
+    #[cfg(unix)]
+    Inode(u64, u64),
+    Path(std::path::PathBuf),
+}
+
+fn same_file_key(path: &Path) -> SameFileKey {
+    #[cfg(unix)]
+    if let Ok(metadata) = std::fs::metadata(path) {
+        use std::os::unix::fs::MetadataExt;
+        return SameFileKey::Inode(metadata.dev(), metadata.ino());
+    }
+    SameFileKey::Path(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
 }
 
 /// Replace the contents of an `-i` file.

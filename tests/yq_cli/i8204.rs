@@ -1,7 +1,7 @@
 //! #8204: `succinctly yq -i` over several documents or files printed an error the program raised
 //! once per document it was raised in, where yq v4.53.3 stops at the first and prints that one.
-//! `-i` still carries on past a failed file (#1615), so the exit status and every file's bytes
-//! are as before; only the reports after the first are no longer printed.
+//! `-i` still carries on past a failed file (#1615), so the exit status is as before; only the
+//! reports after the first are no longer printed. Since #8252 such a run writes no file.
 //! `--on-error=continue` (#5507) still prints every error.
 //!
 //! Rows marked yq are captured from yq v4.53.3, which writes `Error: <message>` to stderr, exits 1
@@ -78,12 +78,11 @@ fn the_first_of_several_different_errors_8204() -> Result<()> {
     )
 }
 
-/// Not yq's bytes: `-i` still edits the files that do not fail (#1615), yq none. The errors of
-/// the files after the first failed one go unprinted all the same. (yq words this error
-/// `cannot convert node value [x] at path a of tag !!str to number`; the wording is a separate
-/// difference, unchanged here.)
+/// The errors of the files after the first failed one go unprinted, and since #8252 the run
+/// writes no file, as yq does. (yq words this error `cannot convert node value [x] at path a of
+/// tag !!str to number`; the wording is a separate difference, unchanged here.)
 #[test]
-fn later_files_are_still_edited_8204() -> Result<()> {
+fn later_files_errors_go_unprinted_8204() -> Result<()> {
     let (stderr, code, after) = run_inplace(
         &["-i"],
         ".a |= (tonumber + 1)",
@@ -93,7 +92,7 @@ fn later_files_are_still_edited_8204() -> Result<()> {
         (stderr.as_str(), code),
         ("Error: string (\"x\") cannot be parsed as a number\n", 1)
     );
-    assert_eq!(after, ["a: 2\n", "a: x\n", "a: 3\n", "a: y\n"]);
+    assert_eq!(after, ["a: 1\n", "a: x\n", "a: 2\n", "a: y\n"]);
     Ok(())
 }
 

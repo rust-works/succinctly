@@ -491,7 +491,7 @@ makes this explicit, or switches it off:
 | Mode                  | Behaviour                                                                |
 |-----------------------|--------------------------------------------------------------------------|
 | *(not given)*         | yq's: stop at the first error, exit 1 (`--inplace` carries on)           |
-| `--on-error=stop`     | The same, and `--inplace` too edits no file after a failed one           |
+| `--on-error=stop`     | The same, and `--inplace` too evaluates no file after a failed one       |
 | `--on-error=continue` | Every document and file is still evaluated, every error reported; exit 1 |
 
 ```bash
@@ -500,8 +500,9 @@ printf 'a: 1\n---\na: x\n---\na: 2\n' | succinctly yq --on-error=continue '.a | 
 ```
 
 The exit code is 1 in every mode (yq's is 1 for an error and for `-e`'s falsy
-result alike). `--inplace` carries on past a failed file and leaves it
-untouched unless `--on-error=stop` is given.
+result alike). `--inplace` carries on past a failed file unless
+`--on-error=stop` is given, but in every mode a run with an error writes no
+file, as yq's does.
 
 ### Examples
 
