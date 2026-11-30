@@ -28537,12 +28537,12 @@ pub(crate) fn eval_yq_walked_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>
     let root = YqContextItem::new(YqContextNode::Value(value), YqContextTag::default());
     let cur = core::cell::Cell::new(YqContextTag::default());
     let mut stray: Option<Control> = None;
-    let flow = eval_yq_context_pipe::<S, _>(
+    let flow = eval_yq_context_pipe::<S, crate::json::light::StandardJson<'a, W>>(
         &flat,
         core::slice::from_ref(&root),
         optional,
         &cur,
-        &mut |item: GenericItem<_>| match item {
+        &mut |item: GenericItem<crate::json::light::StandardJson<'a, W>>| match item {
             GenericItem::OneCursor(c) => sink(WalkedItem::Borrowed(c.value())),
             other => match generic_item_into_owned::<_, S>(other) {
                 Ok(o) => sink(WalkedItem::Owned(o)),
