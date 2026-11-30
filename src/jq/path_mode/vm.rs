@@ -1018,6 +1018,49 @@ fn add_owned(mut l: OwnedValue, r: &OwnedValue) -> Result<OwnedValue, EvalError>
     combine(ArithOp::Add, &l, r)
 }
 
+/// Whether `v` holds a string, number literal or (with `keys`) object key with no storage of its
+/// own ([`promote_native`]).
+fn unpromoted(v: &OwnedValue, keys: bool) -> bool {
+    match v {
+        OwnedValue::String(s) => !s.is_shared(),
+        OwnedValue::NumberLiteral(_, spelling) | OwnedValue::SpelledScalar(_, spelling) => {
+            !spelling.is_shared()
+        }
+        OwnedValue::Array(items) => items.iter().any(|item| unpromoted(item, keys)),
+        OwnedValue::Object(map) => map
+            .iter_stored()
+            .any(|(key, value)| (keys && !key.is_shared()) || unpromoted(value, keys)),
+        OwnedValue::Null | OwnedValue::Bool(_) | OwnedValue::Int(_) | OwnedValue::Float(_) => false,
+    }
+}
+
+/// Give every string, number literal and key of a native leaf's output storage of its own
+/// (#8248), as `promote_built` gives a C builtin's, but through shared containers too: the
+/// existing evaluator can answer one container twice (`[paths(., .)]` repeats each path), and
+/// a container it shares with the leaf's input holds nothing unpromoted, so only one it built
+/// is copied and promoted, and the input's own storage is left as it is. Keys only where the run
+/// hands keys out (`keys`, `Interp::key_ids`), as the document's own are.
+fn promote_native(v: &mut OwnedValue, keys: bool) {
+    if !unpromoted(v, keys) {
+        return;
+    }
+    match v {
+        OwnedValue::String(s) => s.promote(),
+        OwnedValue::NumberLiteral(_, spelling) | OwnedValue::SpelledScalar(_, spelling) => {
+            spelling.promote();
+        }
+        OwnedValue::Array(items) => items.iter_mut().for_each(|item| promote_native(item, keys)),
+        OwnedValue::Object(map) => {
+            if keys {
+                map.promote_keys();
+            }
+            map.values_mut()
+                .for_each(|value| promote_native(value, keys));
+        }
+        OwnedValue::Null | OwnedValue::Bool(_) | OwnedValue::Int(_) | OwnedValue::Float(_) => {}
+    }
+}
+
 /// The slots a leaf reads its free variables from, borrowed for the leaf's run (#7977 step 3):
 /// the leaf's variables, by name and `(level, index)` from the frame it runs in.
 pub(super) struct LeafView<'v> {
@@ -1058,6 +1101,11 @@ impl Compiled {
     /// Whether the program can hand a key out ([`hands_out_keys`]), decided with the code.
     pub(super) fn hands_out_keys(&self) -> bool {
         self.keys
+    }
+
+    /// Whether a run of the code can ask a value's identity ([`Code::identities`]).
+    pub(super) fn identities(&self) -> bool {
+        self.code.identities
     }
 }
 
@@ -2289,6 +2337,19 @@ impl<'c, 'e> Vm<'c, 'e> {
                 self.check_built(&written)?;
                 self.push(written)?;
             }
+            // Only `Compiler::modify` emits it, where no path is tracked.
+            Insn::GetPath => {
+                let input = self.data.pop();
+                let path = self.data.pop();
+                let OwnedValue::Array(keys) = &path else {
+                    return Err(raise_msg(EvalError::path_must_be_array()));
+                };
+                let mut value = input;
+                for key in &**keys {
+                    value = self.it.jv_get(&value, key)?;
+                }
+                self.push(value)?;
+            }
             Insn::MatchImpl => {
                 let input = self.data.pop();
                 let re = self.data.pop();
@@ -2555,13 +2616,15 @@ impl<'c, 'e> Vm<'c, 'e> {
     /// register, and each output carries the register it left, which the machine takes up with
     /// it. A register that does not track goes through a leaf unchanged (`Interp` moves only one
     /// that tracks), so a leaf run without one starts from `Reg::top()` and leaves the register
-    /// as it was. Code that tracks has no native leaf ([`compile::LeafCode::native`]).
+    /// as it was. A native leaf ([`compile::LeafCode::native`]) runs here on `Interp::eval` too,
+    /// whose answer carries the register: only a static path target holds one, and there only
+    /// in a subexpression, which tracks nothing (`compile::asks_identity`), so this is a
+    /// backstop (#8248).
     #[cold]
     #[inline(never)]
     fn tracked_leaf(&mut self, k: u32, pc: usize) -> Result<Flow, Raise> {
         let code = self.code;
         let leaf = &code.leaves[k as usize];
-        debug_assert!(!leaf.native, "code that tracks paths has no native leaf");
         let input = self.data.pop();
         let view = LeafView {
             vars: &leaf.vars,
@@ -2609,9 +2672,16 @@ impl<'c, 'e> Vm<'c, 'e> {
         Ok(Flow::Next(pc + 1))
     }
 
-    /// A native leaf ([`compile::LeafCode::native`]): `expr`, a regex builtin, which the existing
-    /// evaluator runs on `input` with the leaf's free variables `vars` bound around it, its outputs
-    /// and its trailing error then answered as [`Self::leaf`] answers an `Interp::eval` leaf's.
+    /// A native leaf ([`compile::LeafCode::native`]): `expr`, a regex or path builtin, which the
+    /// existing evaluator runs on `input` with the leaf's free variables `vars` bound around it,
+    /// its outputs and its trailing error then answered as [`Self::leaf`] answers an
+    /// `Interp::eval` leaf's.
+    ///
+    /// In code that can ask a value's identity ([`Code::identities`]) each output's strings,
+    /// number literals and keys get storage of their own first ([`promote_native`]): a static
+    /// path target navigating into one asks the identity of what it navigated to, which an
+    /// unpromoted scalar never has (#8248). Elsewhere no identity is ever asked, and promoting
+    /// every string of a `[splits(",")]` would cost a fifth of its run.
     #[inline(never)]
     fn native_leaf(
         &mut self,
@@ -2620,7 +2690,13 @@ impl<'c, 'e> Vm<'c, 'e> {
         input: OwnedValue,
         pc: usize,
     ) -> Result<Flow, Raise> {
-        let (outputs, end) = delegate_bound(expr, vars, &input);
+        let (mut outputs, end) = delegate_bound(expr, vars, &input);
+        if self.code.identities {
+            let keys = self.it.key_ids.get();
+            for v in &mut outputs {
+                promote_native(v, keys);
+            }
+        }
         self.check_clock()?;
         let mut outputs = outputs.into_iter();
         let Some(v) = outputs.next() else {

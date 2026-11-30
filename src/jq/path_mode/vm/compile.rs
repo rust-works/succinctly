@@ -166,6 +166,9 @@ pub(super) enum Insn {
     /// `CALL_BUILTIN` of `setpath`: `[value, path, in] -> [in']`, the input moved in, so a
     /// uniquely held container is written in place.
     SetPath,
+    /// `CALL_BUILTIN` of `getpath` outside a tracked path: `[path, in] -> [in's value at path]`,
+    /// `null` where the path runs out of the value (#8248, [`Compiler::modify`]).
+    GetPath,
     /// `CALL_BUILTIN` of `_match_impl`, the C function the prelude's regex builtins call:
     /// `[test, mode, re, in] -> [out]`, `test(re; mode)`'s boolean when `test` is true, the array
     /// of every match otherwise (`f_match`, #7977 step 7).
@@ -260,6 +263,7 @@ impl Insn {
             | Self::Insert
             | Self::Raise
             | Self::SetPath
+            | Self::GetPath
             | Self::MatchImpl
             | Self::Call { .. }
             | Self::TailJump { .. }
@@ -321,6 +325,7 @@ pub(super) fn insn_name(insn: &Insn) -> &'static str {
         Insn::Insert => "Insert",
         Insn::Raise => "Raise",
         Insn::SetPath => "SetPath",
+        Insn::GetPath => "GetPath",
         Insn::MatchImpl => "MatchImpl",
         Insn::Call { .. } => "Call",
         Insn::TailJump { .. } => "TailJump",
@@ -391,8 +396,8 @@ pub(super) struct LeafCode {
     pub expr: Expr,
     /// The free variables the leaf reads: name and `(level, index)`.
     pub vars: Vec<(Box<str>, u16, u16)>,
-    /// A regex builtin the existing evaluator runs whole, its free variables bound around it
-    /// ([`native_regex`]), rather than `Interp::eval`.
+    /// A regex or path builtin the existing evaluator runs whole, its free variables bound
+    /// around it ([`native_regex`], [`native_path`]), rather than `Interp::eval`.
     pub native: bool,
 }
 
@@ -415,6 +420,10 @@ pub(super) struct Code {
     /// Whether the code can track a path (#7977 step 8): it holds a [`Insn::PathBegin`], so its
     /// subexpressions are marked ([`Insn::SubexpBegin`]) and its fork points save the register.
     pub tracks: bool,
+    /// Whether a run of the code can ask a value's identity (`jv_identical`): it tracks paths,
+    /// or a leaf runs a path form on `Interp::eval`, which tracks inside the leaf. A document
+    /// is promoted for code that can (#8248).
+    pub identities: bool,
 }
 
 /// A name in scope at compile time, with the function that owns its slot.
@@ -488,12 +497,17 @@ struct Compiler<'c, 'e> {
     /// Whether this pass marks subexpressions and keeps the register in fork points
     /// ([`Code::tracks`]).
     tracks: bool,
-    /// Whether this pass runs no regex builtin as a native leaf ([`native_regex`]): the program
-    /// reaches a path form, which can ask the identity of a value, and a native leaf's outputs
-    /// do not have jq's.
+    /// Whether this pass runs no builtin as a native leaf ([`native_regex`], [`native_path`]):
+    /// the program holds a path expression that can ask the identity of a value it did not
+    /// navigate to ([`asks_identity`]), and a native leaf's outputs do not have jq's.
     paths: bool,
-    /// Whether a function compiled so far holds a path form ([`is_path_form`]).
+    /// Whether the program holds such a path expression ([`asks_identity`]).
     saw_paths: bool,
+    /// Whether the program holds a `?//` (`DESTRUCTURE_ALT`): an error or a `break` raised after
+    /// one of its alternatives has output runs the next alternative again, and with it whatever
+    /// follows it, so a `|=` whose update reaches one runs `_sp_modify`'s body, whose
+    /// `$__lvn_` moves that rerun reads ([`Compiler::modify`]).
+    alternatives: bool,
     /// Whether this pass emitted a [`Insn::PathBegin`].
     saw_tracking: bool,
 }
@@ -530,10 +544,11 @@ fn compile_moving<'e>(
         return Err(String::from("a form the machine does not run"));
     }
     // A first pass compiles as if no path were tracked, which is all a program without a path
-    // form needs (#7977 step 8). One that reaches a path form, in its own text or in a prelude
-    // body it calls, compiles again knowing it: without native regex leaves, and, when it emits
-    // a `PATH_BEGIN`, with every subexpression marked, since any of its code can run inside the
-    // path expression. A pass that changes nothing more is the last.
+    // form needs (#7977 step 8). One that emits a `PATH_BEGIN` compiles again with every
+    // subexpression marked, since any of its code can run inside the path expression; one whose
+    // own text holds a path expression that can ask the identity of a value it did not navigate
+    // to ([`asks_identity`]) compiles again without native leaves (#8248). A pass that changes
+    // nothing more is the last.
     let (mut tracks, mut paths) = (false, false);
     loop {
         let (code, saw_paths, saw_tracking) =
@@ -570,6 +585,7 @@ fn compile_pass<'e>(
             prelude_funcs: Vec::new(),
             collects: Vec::new(),
             tracks,
+            identities: tracks,
         },
         pending: Vec::new(),
         prelude: BTreeMap::new(),
@@ -586,6 +602,15 @@ fn compile_pass<'e>(
         tracks,
         paths,
         saw_paths: false,
+        alternatives: any_subexpr(program, &mut |e| {
+            matches!(
+                e,
+                Expr::AsPattern { patterns, .. }
+                    | Expr::Reduce { patterns, .. }
+                    | Expr::Foreach { patterns, .. }
+                    if patterns.len() > 1
+            )
+        }),
         saw_tracking: false,
     };
     let main = c.new_func("", 0, 0, Vec::new());
@@ -603,6 +628,11 @@ fn compile_pass<'e>(
     }
     c.mark_tails();
     c.code.main = main;
+    c.code.identities |= c
+        .code
+        .leaves
+        .iter()
+        .any(|leaf| !leaf.native && any_subexpr(&leaf.expr, &mut is_path_form));
     Ok((c.code, c.saw_paths, c.saw_tracking))
 }
 
@@ -645,8 +675,8 @@ struct Rule {
 
 /// The path forms (#7977 step 8): `path(f)` and the builtins jq defines over it (`paths`,
 /// `leaf_paths`, `del`, `pick`, `tostream`), `getpath`, and the assignments, whose bodies are
-/// `path(f)` folds. A program that reaches one can ask a value's identity (`jv_identical`), so
-/// the machine runs it with jq's identities throughout ([`Compiler::paths`]).
+/// `path(f)` folds. A leaf holding one asks the identities of the values it tracks
+/// ([`Code::identities`]).
 fn is_path_form(e: &Expr) -> bool {
     use Builtin as B;
     match e {
@@ -667,6 +697,21 @@ fn is_path_form(e: &Expr) -> bool {
         ),
         _ => false,
     }
+}
+
+/// Whether `e` is a path expression that can ask the identity (`jv_identical`) of a value it did
+/// not navigate to (#8248): a path target that is not static (`is_dynamic_path_target`). jq asks
+/// a value's identity only while it tracks a path, at `INDEX`/`EACH`, `getpath` and `PATH_END`,
+/// and a static target only navigates: each value it asks about is the one the register stored
+/// when it navigated there, from the expression's own input, whatever made that input. So a
+/// program whose own path targets are all static never asks about a value a native leaf built,
+/// and the machine may run its builtins natively ([`Compiler::paths`]), their outputs given
+/// identities of their own in code that tracks ([`super::Vm::native_leaf`]). The prelude's own
+/// path expressions are static, or take their target from the call (`path`, `del`, `pick` and
+/// the assignments), which this judges in the program's text; `paths(f)`'s `f` is a `select`
+/// condition, a subexpression, which tracks nothing.
+fn asks_identity(e: &Expr) -> bool {
+    is_dynamic_path_target(e)
 }
 
 /// What a leaf may not hold: a call (jq-defined builtins included), the control the machine runs
@@ -761,14 +806,65 @@ fn needs_the_machine(e: &Expr) -> bool {
     }
 }
 
-/// Whether `inner`, the operand of a `[...]`, is a regex builtin that runs as one native leaf
-/// ([`native_regex`]), so that `[splits(",")]` is collected by the existing evaluator.
-fn collects_native_regex(inner: &Expr) -> bool {
+/// Whether `inner`, the operand of a `[...]`, is a builtin that runs as one native leaf
+/// ([`native_regex`], [`native_path`] with its generators), so that `[splits(",")]` and
+/// `[paths]` are collected by the existing evaluator.
+fn collects_native(inner: &Expr) -> bool {
     match inner {
-        Expr::Paren(inner) => collects_native_regex(inner),
-        Expr::Builtin(b) => native_regex(b),
+        Expr::Paren(inner) => collects_native(inner),
+        Expr::Builtin(b) => native_regex(b) || native_path(b, true),
         _ => false,
     }
+}
+
+/// The path builtins jq defines over `path(f)`, `_modify` and `to_entries` (#8248), which the
+/// machine otherwise runs as their prelude bodies, a fold of interpreted steps per element where
+/// the existing evaluator has native code: `Some(true)` for a generator, which can answer once
+/// per node of its input.
+fn path_builtin(b: &Builtin) -> Option<bool> {
+    use Builtin as B;
+    match b {
+        B::Walk(_)
+        | B::MapValues(_)
+        | B::ToEntries
+        | B::FromEntries
+        | B::WithEntries(_)
+        | B::Pick(_)
+        | B::Del(_) => Some(false),
+        B::Paths | B::PathsFilter(_) | B::LeafPaths | B::ToStream => Some(true),
+        _ => None,
+    }
+}
+
+/// Whether the path builtin `b` ([`path_builtin`]) runs as one native leaf, on the existing
+/// evaluator's own implementation, as `SUCCINCTLY_CALL_MACHINE=0` runs it in a program whose
+/// path targets are all static (#8248): when no argument holds what only the machine can run
+/// ([`needs_the_machine_in_path`]) and its own target, if it takes one, is static. A generator
+/// does only where every output is taken (`collected`: under a `[...]` or as a `reduce`'s
+/// source), since a leaf runs to its end before its first output is used, and `first(paths)`
+/// stops jq's after one path. Its outputs are what jq's definition answers.
+fn native_path(b: &Builtin, collected: bool) -> bool {
+    path_builtin(b).is_some_and(|generator| collected || !generator)
+        && !matches!(b, Builtin::Del(t) | Builtin::Pick(t) if !is_static_target(t))
+        && builtin_args(b)
+            .into_iter()
+            .all(|arg| !any_subexpr(arg, &mut needs_the_machine_in_path))
+}
+
+/// What a path builtin's argument may not hold to run as one native leaf ([`native_path`]):
+/// what a regex builtin's may not ([`needs_the_machine`]), a `label` (a program that can observe
+/// jq's label values runs off the shipped evaluator), a read of the input queue, which the
+/// machine makes at the point jq makes it, where a closure run inside the leaf would read
+/// before the consumer of an earlier output had run, and a path target that is not static,
+/// which only `path(f)`'s register answers.
+fn needs_the_machine_in_path(e: &Expr) -> bool {
+    needs_the_machine(e)
+        || is_dynamic_path_target(e)
+        || matches!(
+            e,
+            Expr::Label { .. }
+                | Expr::Builtin(Builtin::Input | Builtin::Inputs | Builtin::InputLineNumber)
+        )
 }
 
 /// Whether `e` runs as one [`Insn::Leaf`]. A leaf runs to its end before its first output is
@@ -963,6 +1059,37 @@ fn operand_var(i: usize) -> String {
     format!("%operand{i}")
 }
 
+/// Whether the path target `p` of a `|=` can raise only before its first path (#8248): constant
+/// field and index steps, then at most one `.[]` or `.[]?` at the end. Its paths can then all be
+/// taken before the fold starts ([`Compiler::modify`]), since `.[]` raises nothing once it has
+/// answered: every error and every write comes in the order the lazy fold has.
+fn raises_before_its_first_path(p: &Expr) -> bool {
+    fn single(e: &Expr) -> bool {
+        match e {
+            Expr::Identity | Expr::Field(_) | Expr::Index { .. } => true,
+            Expr::Paren(inner) => single(inner),
+            Expr::Pipe(stages) => stages.iter().all(single),
+            _ => false,
+        }
+    }
+    fn last(e: &Expr) -> bool {
+        match e {
+            Expr::Iterate => true,
+            Expr::Optional(inner) => matches!(**inner, Expr::Iterate),
+            Expr::Paren(inner) => last(inner),
+            e => single(e),
+        }
+    }
+    match p {
+        Expr::Paren(inner) => raises_before_its_first_path(inner),
+        Expr::Pipe(stages) => match stages.split_last() {
+            Some((end, init)) => init.iter().all(single) && last(end),
+            None => false,
+        },
+        e => last(e),
+    }
+}
+
 /// Names a leaf binds inside itself, and the names it reads.
 fn leaf_names(e: &Expr) -> (Vec<String>, Vec<String>) {
     let mut inside: Vec<String> = Vec::new();
@@ -1104,7 +1231,7 @@ impl<'e> Compiler<'_, 'e> {
         self.code.funcs[f as usize].entry = self.here();
         match body {
             Body::Main(e) => {
-                self.saw_paths |= any_subexpr(e, &mut is_path_form);
+                self.saw_paths |= any_subexpr(e, &mut asks_identity);
                 self.expr(e)?;
             }
             // A closure argument is part of a body already looked at.
@@ -1113,7 +1240,6 @@ impl<'e> Compiler<'_, 'e> {
                 if any_subexpr(body, &mut declined_anywhere) {
                     return Err(String::from("a prelude body holding a declined form"));
                 }
-                self.saw_paths |= any_subexpr(body, &mut is_path_form);
                 self.code.funcs[f as usize].binds =
                     any_subexpr(body, &mut |e| matches!(e, Expr::FuncDef { .. }));
                 self.nslots = u16::try_from(params.len()).map_err(|_| "too many parameters")?;
@@ -1918,8 +2044,9 @@ impl<'e> Compiler<'_, 'e> {
                 self.leaf(e)?;
             }
             // `[R]` of a native regex builtin is one native leaf too, as the shipped evaluator
-            // collects it, rather than a fork point and a backtrack per match (#7977 step 7).
-            Expr::Array(inner) if self.wide && !self.paths && collects_native_regex(inner) => {
+            // collects it, rather than a fork point and a backtrack per match (#7977 step 7), and
+            // so is `[G]` of a path generator (`[paths]`, `[tostream]`, #8248).
+            Expr::Array(inner) if self.wide && !self.paths && collects_native(inner) => {
                 self.leaf_code(e, true)?;
             }
             Expr::Error(Some(msg)) => {
@@ -1943,7 +2070,13 @@ impl<'e> Compiler<'_, 'e> {
                 self.emit(Insn::Store(acc));
                 let f = self.emit(Insn::Fork(0));
                 self.emit(Insn::DupN);
-                self.expr(source)?;
+                // A `reduce` takes every output of its source, so a path generator there is one
+                // native leaf, as under a `[...]` (#8248).
+                if self.wide && !self.paths && collects_native(source) {
+                    self.leaf_code(source, true)?;
+                } else {
+                    self.expr(source)?;
+                }
                 self.bind_patterns(patterns)?;
                 self.emit(Insn::LoadMove(0, acc));
                 self.expr(update)?;
@@ -2217,7 +2350,9 @@ impl<'e> Compiler<'_, 'e> {
             Expr::Builtin(Builtin::InputLineNumber) => {
                 self.emit(Insn::InputLineNumber);
             }
-            Expr::Builtin(b) if !self.paths && native_regex(b) => self.leaf_code(e, true)?,
+            Expr::Builtin(b) if !self.paths && (native_regex(b) || native_path(b, false)) => {
+                self.leaf_code(e, true)?;
+            }
             Expr::Builtin(b) => match prelude_call(b) {
                 Some((name, args)) => self.prelude_call(name, &args)?,
                 None if constructs(e, self.tracks) => self.c_call(b)?,
@@ -2240,6 +2375,15 @@ impl<'e> Compiler<'_, 'e> {
             // one that can be a leaf is one.
             Expr::Assign { path, value } if !is_leaf(e, self.rule()) => {
                 self.prelude_call("_sp_assign", &[path, value])?;
+            }
+            // In a program that holds no path target but static ones, no `|=` runs while the
+            // register tracks a path ([`asks_identity`]), so its fold is compiled in place
+            // (#8248), unless a `?//` could rerun part of it; elsewhere it is the prelude's
+            // `_modify`, register traffic and all.
+            Expr::Update { path, filter }
+                if !is_leaf(e, self.rule()) && !self.paths && !self.alternatives =>
+            {
+                self.modify(path, filter)?;
             }
             Expr::Update { path, filter } if !is_leaf(e, self.rule()) => {
                 self.prelude_call("_sp_modify", &[path, filter])?;
@@ -2339,6 +2483,89 @@ impl<'e> Compiler<'_, 'e> {
             tail: Tail::No,
             crossing,
         });
+        Ok(())
+    }
+
+    /// `path |= filter` as the prelude's `_sp_modify` answers it, compiled in place where no
+    /// `|=` runs while the register tracks (#8248). `_sp_modify` folds over `path(path)` a pair
+    /// `[value, deletions]`: for each path it reads the value there, runs `filter` on it under a
+    /// label, writes the first output back (`setpath`) and breaks the label, or, when `filter`
+    /// answers nothing, records the path; at the end it deletes what it recorded (`delpaths`).
+    /// Here the value and the deletions are two slots, so a path costs about a dozen
+    /// instructions where the prelude's body, which builds `[0] + $p`, indexes its pair and marks
+    /// every subexpression, cost about fifty-five. The order of what runs, and so every output,
+    /// error and label number, is the body's: the paths are generated from the input as `filter`
+    /// runs, `getpath` raises before the label, and an error or a `break` out of `filter` leaves
+    /// the fold. `[in] -> [out]`.
+    fn modify(&mut self, path: &'e Expr, filter: &'e Expr) -> C {
+        const DELETED: &str = "%modify_deleted";
+        let value = self.slot()?;
+        let deleted = self.slot()?;
+        let at = self.slot()?;
+        let label = self.slot()?;
+        let reg = self.slot()?;
+        let dels = self.slot()?;
+        self.emit(Insn::Dup);
+        self.emit(Insn::Store(value));
+        self.emit(Insn::NewAcc(deleted));
+        let done = if raises_before_its_first_path(path) {
+            // Every path at once, in one leaf, which takes the input with it, so the value is
+            // the only holder of its container when the first write comes. `Interp` tracks them
+            // inside the leaf, so the code tracks nothing itself.
+            let paths = Expr::Array(Box::new(Expr::Builtin(Builtin::Path(Box::new(
+                path.clone(),
+            )))));
+            self.leaf_code_over(paths, &[], false)?;
+            let done = self.emit(Insn::Fork(0));
+            self.emit(Insn::Each(false));
+            self.emit(Insn::Dup);
+            self.emit(Insn::Store(at));
+            done
+        } else {
+            let done = self.emit(Insn::Fork(0));
+            // `reduce path(path) as $p (...)`: the paths, generated from the input one at a time.
+            self.emit(Insn::DupN);
+            self.emit(Insn::PathBegin(reg));
+            self.saw_tracking = true;
+            self.expr(path)?;
+            self.emit(Insn::PathEnd(reg));
+            self.emit(Insn::Store(at));
+            self.emit(Insn::Load(0, at));
+            done
+        };
+        // `getpath($p)` of the value so far, then `label $out | (filter | ., break $out), ...`.
+        self.emit(Insn::Dup);
+        self.emit(Insn::Load(0, value));
+        self.emit(Insn::GetPath);
+        // A prelude label, as `_sp_modify`'s is: it can stop a `repeat` in `filter`.
+        self.emit(Insn::Label(label, true));
+        let none = self.emit(Insn::Fork(0));
+        self.expr(filter)?;
+        // `setpath($p; $v)` on the value, moved out of its slot so a write reuses its storage.
+        self.emit(Insn::Dup);
+        self.emit(Insn::Load(0, at));
+        self.emit(Insn::Dup);
+        self.emit(Insn::LoadMove(0, value));
+        self.emit(Insn::SetPath);
+        self.emit(Insn::Store(value));
+        self.emit(Insn::Break(0, label));
+        // `filter` answered nothing: the path is deleted at the end.
+        self.patch(none);
+        self.emit(Insn::Load(0, at));
+        self.emit(Insn::Append(deleted));
+        self.emit(Insn::Backtrack);
+        // `delpaths` of what was recorded, in the order it was.
+        self.patch(done);
+        self.emit(Insn::Dup);
+        self.emit(Insn::LoadAcc(deleted));
+        self.emit(Insn::Store(dels));
+        self.emit(Insn::LoadMove(0, value));
+        let delete = Expr::Builtin(Builtin::DelPaths(Box::new(Expr::Var(String::from(
+            DELETED,
+        )))));
+        self.leaf_code_over(delete, &[(String::from(DELETED), dels)], false)?;
+        self.emit(Insn::Kill(at));
+        self.emit(Insn::Kill(dels));
         Ok(())
     }
 

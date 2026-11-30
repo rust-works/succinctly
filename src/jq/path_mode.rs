@@ -2283,9 +2283,16 @@ fn run_program_seeing(
         interp.next_label.set(LabelNumbers::resume(program));
         let mut input = input;
         // The call machine's code knows the answer of `prepare`'s walk of the program, so a
-        // document of a routed run does not walk it again (#7977 step 5).
+        // document of a routed run does not walk it again (#7977 step 5). Code that never asks
+        // a value's identity (it tracks no path, and none of its leaves does) leaves its
+        // document with the storage it was read with (#8248): promoting it costs an allocation
+        // per string, and per key where keys are handed out, which on `walk` was a large part
+        // of the run.
         match &machine {
-            Some(machine) => interp.prepare_keys(machine.hands_out_keys(), &mut input),
+            Some(machine) if machine.identities() => {
+                interp.prepare_keys(machine.hands_out_keys(), &mut input);
+            }
+            Some(machine) => interp.key_ids.set(machine.hands_out_keys()),
             None => interp.prepare(program, &mut input),
         }
         see(&input);
@@ -5976,13 +5983,15 @@ fn match_impl_over(
     emit_delegated(&call, input, &[re, mode], reg, sink)
 }
 
-/// A regex builtin the call machine runs whole on the existing evaluator, as
-/// `SUCCINCTLY_CALL_MACHINE=0` runs it (#7977 step 7): `expr` on `input`, each
-/// of `vars` bound around it as `$name` (the outermost first), its outputs,
-/// and the error that ended it. The outputs are not made [`fresh`]: the
-/// machine runs no path form, so no `jv_identical` ever asks about them, and
-/// promoting every string of a `[splits(",")]` of 100,000 pieces cost about
-/// a fifth of its run (Apple M5 Max, release build).
+/// A regex or path builtin the call machine runs whole on the existing
+/// evaluator, as `SUCCINCTLY_CALL_MACHINE=0` runs it (#7977 step 7, #8248):
+/// `expr` on `input`, each of `vars` bound around it as `$name` (the outermost
+/// first), its outputs, and the error that ended it. The outputs are not made
+/// [`fresh`]: the machine runs such a leaf only in a program that never asks
+/// a value's identity of a value it did not navigate to, and promotes them
+/// only where it tracks a path at all, since promoting every string of a
+/// `[splits(",")]` of 100,000 pieces cost about a fifth of its run (Apple M5
+/// Max, release build).
 fn delegate_bound(
     expr: &Expr,
     vars: Vec<(&str, OwnedValue)>,

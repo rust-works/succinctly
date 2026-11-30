@@ -10,7 +10,7 @@ use alloc::collections::BTreeSet;
 use proptest::prelude::*;
 
 /// Every instruction, by [`compile::insn_name`].
-const INSTRUCTIONS: [&str; 52] = [
+const INSTRUCTIONS: [&str; 53] = [
     "Dup",
     "DupN",
     "Pop",
@@ -54,6 +54,7 @@ const INSTRUCTIONS: [&str; 52] = [
     "Insert",
     "Raise",
     "SetPath",
+    "GetPath",
     "MatchImpl",
     "Call",
     "TailJump",
@@ -68,6 +69,11 @@ const INSTRUCTIONS: [&str; 52] = [
 
 /// Programs that between them compile to every instruction, with jq's outputs.
 const INSTRUCTION_ROWS: &[(&str, &[&str])] = &[
+    // `|=` compiled in place (#8248): `GetPath` reads each path's value.
+    (
+        r#"def r($n): if $n <= 0 then . else r($n - 1) end; {"a":[1,2]} | .a[] |= r(1) + 1"#,
+        &[r#"{"a":[2,3]}"#],
+    ),
     (
         r#"def r($n): if $n <= 0 then . else r($n - 1) end; [1, [2, 3]] as [$a, [$b, $c]] | {k: 4, j: 5} as {k: $k, ("j"): $j} | r(2) | [$a, $b, $c, $k, $j]"#,
         &["[1,2,3,4,5]"],
@@ -3959,4 +3965,260 @@ fn a_stage_past_the_settle_budget_crosses_8060() {
         machine_within(small(BUDGET, 1000, 1 << 20), &filter),
         ok(&["1400"])
     );
+}
+
+/// The prelude bodies of the path builtins and of `|=` (#8248).
+const PATH_BODIES: [&str; 10] = [
+    "_sp_walk",
+    "_sp_map_values",
+    "_sp_to_entries",
+    "_sp_from_entries",
+    "_sp_with_entries",
+    "_sp_pick",
+    "_sp_del",
+    "_sp_paths",
+    "_sp_tostream",
+    "_sp_modify",
+];
+
+/// What `filter` compiles to, for #8248's tests: whether its code holds a native leaf, the
+/// prelude bodies of [`PATH_BODIES`] it compiles, and whether a run can ask a value's identity
+/// ([`compile::Code::identities`]).
+fn path_code(filter: &str) -> (bool, Vec<&'static str>, bool) {
+    with_prelude(|prelude| {
+        let it = Interp::new(prelude);
+        let code = compile::compile(&it, &program(filter)).expect("compiles");
+        let bodies = PATH_BODIES
+            .into_iter()
+            .filter(|name| code.funcs.iter().any(|f| &*f.name == *name))
+            .collect();
+        (
+            code.leaves.iter().any(|leaf| leaf.native),
+            bodies,
+            code.identities,
+        )
+    })
+}
+
+/// #8248: a path builtin whose arguments a leaf may hold is one native leaf, which the existing
+/// evaluator runs as `SUCCINCTLY_CALL_MACHINE=0` does (`compile::native_path`), instead of its
+/// prelude body: a fold of interpreted steps per element, 2-6x slower than the shipped route on
+/// `walk`, `[tostream]`, `[paths]` and `map_values`. One with an argument that calls a `def`
+/// (`{r}` as ` | r`) runs the prelude body, as before. Both answer as jq 1.7.1 does. A program
+/// whose path targets are all static never asks the identity of a value a leaf built, so these
+/// leaves are native in a program that writes too (`del`, `pick`, the `+=` in `with_entries`).
+#[test]
+fn the_path_builtins_run_as_native_leaves_8248() {
+    const R: &str = "def r: if false then r else . end; ";
+    for (filter, want) in [
+        (
+            r#"{"a":[1,{"b":2}],"c":"x"} | walk(if type == "number" then . + 1{r} else . end)"#,
+            &[r#"{"a":[2,{"b":3}],"c":"x"}"#][..],
+        ),
+        (
+            r#"{"a":[1,{"b":2}],"c":"x"} | [paths(type == "number"{r})], [tostream]"#,
+            &[
+                r#"[["a",0],["a",1,"b"]]"#,
+                r#"[[["a",0],1],[["a",1,"b"],2],[["a",1,"b"]],[["a",1]],[["c"],"x"],[["c"]]]"#,
+            ],
+        ),
+        (
+            r#"{"a":[1,{"b":2}],"c":"x"} | reduce paths(type == "number"{r}) as $p (.; setpath($p; 0))"#,
+            &[r#"{"a":[0,{"b":0}],"c":"x"}"#],
+        ),
+        (
+            r#"{"a":1,"b":2} | map_values(. * 10{r}), map_values(empty{r}), to_entries, with_entries(.value += 1{r})"#,
+            &[
+                r#"{"a":10,"b":20}"#,
+                "{}",
+                r#"[{"key":"a","value":1},{"key":"b","value":2}]"#,
+                r#"{"a":2,"b":3}"#,
+            ],
+        ),
+        (
+            r#"[{"key":"a","value":1},{"name":"b","value":2}] | from_entries, ([[1]] | [paths(true{r})])"#,
+            &[r#"{"a":1,"b":2}"#, "[[0],[0,0]]"],
+        ),
+        (
+            r#"{"a":[1,{"b":2}],"c":"x"} | pick(.a[1].b), del(.a[0], .c{r})"#,
+            &[r#"{"a":[null,{"b":2}]}"#, r#"{"a":[{"b":2}]}"#],
+        ),
+    ] {
+        for (call, native) in [("", true), (" | r", false)] {
+            let filter = format!("{R}{}", filter.replace("{r}", call));
+            assert!(decide(&program(&filter)).is_some(), "takes {filter}");
+            assert_eq!(machine(&filter), ok(want), "{filter}");
+            let (leaf, bodies, _) = path_code(&filter);
+            if native {
+                assert!(leaf && bodies.is_empty(), "{filter}: {bodies:?}");
+            } else {
+                assert!(!bodies.is_empty(), "{filter}");
+            }
+        }
+    }
+}
+
+/// A path generator is one native leaf only where every output is taken, under a `[...]` or as a
+/// `reduce`'s source (#8248): a leaf runs to its end before its first output is used, so
+/// `first(paths)` would build every path where jq builds one.
+#[test]
+fn a_path_generator_is_a_native_leaf_only_where_collected_8248() {
+    const R: &str = "def r: if false then r else . end; ";
+    for (filter, want, native) in [
+        (
+            "[[1,2],[3]] | [first(paths)], [paths | length]",
+            &["[[0]]", "[1,2,2,1,2]"][..],
+            false,
+        ),
+        ("[1,[2]] | reduce paths as $p (0; . + 1)", &["3"], true),
+        (
+            r#"{"a":[1,{"b":2}],"c":"x"} | first(paths), [limit(2; tostream)]"#,
+            &[r#"["a"]"#, r#"[[["a",0],1],[["a",1,"b"],2]]"#],
+            false,
+        ),
+    ] {
+        let filter = format!("{R}{filter}");
+        assert_eq!(machine(&filter), ok(want), "{filter}");
+        let (leaf, bodies, _) = path_code(&filter);
+        assert_eq!(leaf, native, "{filter}");
+        assert_eq!(bodies.is_empty(), native, "{filter}: {bodies:?}");
+    }
+}
+
+/// A program with a path target that is not static can ask the identity of a value it did not
+/// navigate to (`path(1)` raises for a `1` jq never navigated to), so it runs no native leaf,
+/// and its `|=` is the prelude's `_modify` (#8248).
+#[test]
+fn a_dynamic_path_target_runs_no_native_leaf_8248() {
+    const R: &str = "def r: if false then r else . end; ";
+    for (filter, want) in [
+        (
+            r#"{"a":1} | [paths], (try path(1) catch .)"#,
+            &[r#"[["a"]]"#, r#""Invalid path expression with result 1""#][..],
+        ),
+        (
+            r#"{"a":[1,2]} | (if .a then .a[] else .b end) |= . + 1 | .a[] |= r"#,
+            &[r#"{"a":[2,3]}"#],
+        ),
+    ] {
+        let filter = format!("{R}{filter}");
+        assert_eq!(machine(&filter), ok(want), "{filter}");
+        let (leaf, bodies, _) = path_code(&filter);
+        assert!(!leaf && !bodies.is_empty(), "{filter}: {bodies:?}");
+    }
+}
+
+/// `p |= f` in a program whose path targets are all static is compiled in place (#8248): the
+/// fold of `_sp_modify` over two slots, with `f` inline, rather than the prelude body. Every
+/// row answers as jq 1.7.1 does: a deletion (`empty`), an update that answers twice, nested and
+/// chained updates, an error out of `f`, a `break` out of it, and `getpath`'s error. A program
+/// with a `?//` keeps the prelude body, whose `$__lvn_` moves an alternative's rerun reads.
+#[test]
+fn an_update_compiles_in_place_8248() {
+    const R: &str = "def r: if false then r else . end; ";
+    for (filter, want, in_place) in [
+        (
+            "[1,2,3,4] | .[] |= (if . % 2 == 0 then empty else . * 10 end | r)",
+            &["[10,30]"][..],
+            true,
+        ),
+        (
+            r#"{"a":1,"b":2,"c":3} | .[] |= ((., 100) | r)"#,
+            &[r#"{"a":1,"b":2,"c":3}"#],
+            true,
+        ),
+        ("[[1],[2]] | .[][] |= (. + 1 | r)", &["[[2],[3]]"], true),
+        (
+            r#"{"a":[1,2]} | .a |= (.[] |= (. + 1 | r)) | .a[0] |= (tostring | r)"#,
+            &[r#"{"a":["2",3]}"#],
+            true,
+        ),
+        (
+            r#"{"a":{"b":1}} | try (.a.b |= (r | error("no"))) catch ."#,
+            &[r#""no""#],
+            true,
+        ),
+        (
+            "1 | try (.a |= r) catch .",
+            &[r#""Cannot index number with string \"a\"""#],
+            true,
+        ),
+        (
+            "[1,2] | [label $out | .[] |= ((., break $out) | r)]",
+            &["[[1,2]]"],
+            true,
+        ),
+        (
+            r#"{"a":{"b":"x"}} | .a.b |= (sub("x"; "y") | r)"#,
+            &[r#"{"a":{"b":"y"}}"#],
+            true,
+        ),
+        (
+            r#"{"a":[1,2]} | .a as [$x] ?// $x | .a |= ($x | tostring | r)"#,
+            &[r#"{"a":"1"}"#],
+            false,
+        ),
+    ] {
+        let filter = format!("{R}{filter}");
+        // Without the `regex` feature every regex builtin raises.
+        if cfg!(feature = "regex") || !filter.contains("sub(") {
+            assert_eq!(machine(&filter), ok(want), "{filter}");
+        }
+        let (_, bodies, _) = path_code(&filter);
+        assert_eq!(
+            !bodies.contains(&"_sp_modify"),
+            in_place,
+            "{filter}: {bodies:?}"
+        );
+    }
+    // In place, a path costs about a dozen instructions besides `f`'s, where the body cost about
+    // fifty-five.
+    let per_element = |filter: &str| {
+        let at = |n: u32| steps(&format!("{R}[range({n})] | {filter} | length"));
+        (at(200) - at(100)) / 100
+    };
+    let (update, map) = (per_element(".[] |= r"), per_element("map(r)"));
+    assert!(update <= map + 16, "{update} steps against map's {map}");
+}
+
+/// A run asks a value's identity only where its code tracks a path, or one of its leaves runs a
+/// path form on `Interp::eval` (#8248): elsewhere the document is not promoted, and a native
+/// leaf's outputs are not either. Where it does, a native leaf's outputs are, so a static path
+/// target over them finds each value it navigated to.
+#[test]
+fn a_run_asks_identities_only_where_a_path_is_tracked_8248() {
+    const R: &str = "def r: if false then r else . end; ";
+    for (filter, want, identities) in [
+        (
+            r#"{"a":[1,2]} | [paths] | r"#,
+            &[r#"[["a"],["a",0],["a",1]]"#][..],
+            false,
+        ),
+        (
+            r#"{"a":"x"} | walk(.) | .a |= . + "y" | r"#,
+            &[r#"{"a":"xy"}"#],
+            true,
+        ),
+        (
+            "[3,1,2] | to_entries | .[] |= .value | .[0] |= . * 2 | r",
+            &["[6,1,2]"],
+            true,
+        ),
+        (
+            r#"{"a":"x"} | walk(.) | .a |= r + "y""#,
+            &[r#"{"a":"xy"}"#],
+            true,
+        ),
+        // The existing evaluator answers each path of `paths((., .))` twice, as one array: its
+        // strings are promoted all the same, so `paths(f)`'s `path(..)` finds them.
+        (
+            r#"{"a":{"b":1}} | [paths((., .))] | [paths(r | true)]"#,
+            &["[[0],[0,0],[1],[1,0],[2],[2,0],[2,1],[3],[3,0],[3,1]]"],
+            true,
+        ),
+    ] {
+        let filter = format!("{R}{filter}");
+        assert_eq!(machine(&filter), ok(want), "{filter}");
+        assert_eq!(path_code(&filter).2, identities, "{filter}");
+    }
 }
