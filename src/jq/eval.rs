@@ -43823,9 +43823,36 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 /// so running them a second time shows nothing but the error. Allocation-free.
 pub(crate) fn yq_update_runs_targets_last_first(path_expr: &Expr, filter_expr: &Expr) -> bool {
     yq_targets_in_path_order(path_expr)
+        && !may_be_a_with_body(filter_expr)
         && !reads_parent(filter_expr)
         && !super::eval_generic::update_order_is_seen(path_expr)
         && !super::eval_generic::update_order_is_seen(filter_expr)
+}
+
+/// Whether `filter_expr` may be the body yq's `with(p; f)` is parsed into (`p |= body`, the
+/// parser's `with_update_effect`): a write, a delete or `.`, a discarded stage (`reduce f as $_ (.;
+/// .)`), a binding's fold, or a pipe, a `select` or a binding that starts with one. yq's
+/// `withOperator` runs its targets from the first to the last (`with(.[]; error(.))` over `a: 1` /
+/// `b: 5` raises `1`), and `.[] |= (.c = 1)` cannot be told from `with(.[]; .c = 1)`, so both keep
+/// the forward order (#8209). Allocation-free.
+fn may_be_a_with_body(filter_expr: &Expr) -> bool {
+    match unwrap_paren(filter_expr) {
+        Expr::Identity
+        | Expr::Assign { .. }
+        | Expr::Update { .. }
+        | Expr::CompoundAssign { .. }
+        | Expr::AlternativeAssign { .. }
+        | Expr::MetaAssign { .. }
+        | Expr::Builtin(Builtin::Del(_) | Builtin::DelPaths(_)) => true,
+        Expr::Reduce { patterns, .. } => matches!(
+            patterns.as_slice(),
+            [Pattern::Var(name)] if name == "_" || name == super::parser::WITH_BINDING_BOX
+        ),
+        Expr::Pipe(stages) => stages.first().is_some_and(may_be_a_with_body),
+        Expr::If { then_branch, .. } => may_be_a_with_body(then_branch),
+        Expr::As { body, .. } => may_be_a_with_body(body),
+        _ => false,
+    }
 }
 
 /// Whether `path()` names `path_expr`'s targets in the order real yq resolves them (#8209). yq

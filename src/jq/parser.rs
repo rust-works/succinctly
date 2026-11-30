@@ -1329,7 +1329,7 @@ fn with_update_effect(update: &Expr) -> Expr {
 
 /// The variable [`with_binding_effect`] folds over. Its name cannot be written in a filter, so it
 /// shadows nothing a user wrote.
-const WITH_BINDING_BOX: &str = "// with binding box";
+pub(crate) const WITH_BINDING_BOX: &str = "// with binding box";
 
 /// Whether a binding's source names at most one node by fixed steps (`.`, `.a.b`, `.l[3]`, `$x`, a
 /// literal): [`with_binding_effect`] keeps such a binding as written, so its value keeps the node it
