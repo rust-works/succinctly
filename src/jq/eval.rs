@@ -41436,12 +41436,19 @@ fn classify_yq_assign_prefix(
     };
     let (step, optional) = unwrap_path_component(step);
     match step {
-        // #8135: a name that spells an integer indexes a sequence, as yq writes it
+        // #8135: over a sequence a name that spells an integer is an index, as yq writes it
         // (`.r["0"].x = error("m")` over `r: [1]` is `r: [1]`, never reading the right side), and
-        // any other `.x?` over a sequence matches nothing (`.r.x?.y = error("m")` is `r: [1]`).
+        // any other `.x?` matches nothing (`.r.x?.y = error("m")` is `r: [1]`). A name past the
+        // end, which yq pads to, keeps the right side: the write here does not pad through a name.
         Expr::Field(name) if matches!(current, OwnedValue::Array(_)) => {
+            let OwnedValue::Array(arr) = current else {
+                unreachable!("guarded by the arm's pattern")
+            };
             match yq_field_name_as_index::<YqSemantics>(name) {
-                Some(idx) => classify_yq_assign_index(current, idx, rest, terminal),
+                Some(idx) => match resolve_read_index(&OwnedValue::Int(idx), arr.len()) {
+                    Some(i) => classify_yq_assign_prefix(&arr[i], rest, terminal),
+                    None => PathAssignOutcome::NeedsRhs,
+                },
                 None if optional => PathAssignOutcome::TotalNoop,
                 None => PathAssignOutcome::NeedsRhs,
             }
@@ -41474,7 +41481,40 @@ fn classify_yq_assign_prefix(
                 None => PathAssignOutcome::NeedsRhs,
             }
         }
-        Expr::Index { idx, .. } => classify_yq_assign_index(current, *idx, rest, terminal),
+        Expr::Index { idx, .. } => {
+            // Past the end of an array, or into `null`, yq pads / autovivifies and steps into the
+            // new `null` slot, as it does for an absent key -- so something after the index (or
+            // a terminal `Iterate`) still gets its "nothing to write into" answer (#1921):
+            // `.a[3][] = error("boom")` on `a: []` is `{"a":[null,null,null,[]]}` with the RHS
+            // never run. A negative index past the start raises instead (#1922) and still needs
+            // the RHS.
+            let steps_into_null = *idx >= 0
+                && (!rest.is_empty() || matches!(unwrap_path_component(terminal).0, Expr::Iterate));
+            match current {
+                OwnedValue::Array(arr) => {
+                    match resolve_read_index(&OwnedValue::Int(*idx), arr.len()) {
+                        Some(i) => classify_yq_assign_prefix(&arr[i], rest, terminal),
+                        None if steps_into_null => {
+                            classify_yq_assign_prefix(NULL_VALUE, rest, terminal)
+                        }
+                        None => PathAssignOutcome::NeedsRhs,
+                    }
+                }
+                // #8135: an index of a mapping is the key it spells, as yq writes it (`.r[2][] =
+                // error("m")` over `r: {a: 1}` is `{a: 1, 2: []}`, never reading the right side).
+                // Not behind a `?`, which the write here does not create through.
+                OwnedValue::Object(map) if !optional => classify_yq_assign_prefix(
+                    map.get(idx.to_string().as_str()).unwrap_or(NULL_VALUE),
+                    rest,
+                    terminal,
+                ),
+                OwnedValue::Null if steps_into_null => {
+                    classify_yq_assign_prefix(NULL_VALUE, rest, terminal)
+                }
+                _ if is_yq_field_index_noop_scalar(current) => PathAssignOutcome::TotalNoop,
+                _ => PathAssignOutcome::NeedsRhs,
+            }
+        }
         Expr::Iterate => match current {
             OwnedValue::Array(arr) => classify_yq_assign_fanout(arr.iter(), rest, terminal),
             OwnedValue::Object(map) => classify_yq_assign_fanout(map.values(), rest, terminal),
@@ -41498,42 +41538,6 @@ fn classify_yq_assign_prefix(
         // fires). Kept for the same reason: the one thing standing between
         // a future new static-classified `Expr` variant and this function
         // silently mishandling it instead of falling to a safe default.
-        _ => PathAssignOutcome::NeedsRhs,
-    }
-}
-
-/// [`classify_yq_assign_prefix`]'s step through the index `idx` of `current`: an `Expr::Index`
-/// step, or a name that spells an integer over a sequence (#8135).
-fn classify_yq_assign_index(
-    current: &OwnedValue,
-    idx: i64,
-    rest: &[Expr],
-    terminal: &Expr,
-) -> PathAssignOutcome {
-    // Past the end of an array, or into `null`, yq pads / autovivifies and steps into the
-    // new `null` slot, as it does for an absent key -- so something after the index (or
-    // a terminal `Iterate`) still gets its "nothing to write into" answer (#1921):
-    // `.a[3][] = error("boom")` on `a: []` is `{"a":[null,null,null,[]]}` with the RHS
-    // never run. A negative index past the start raises instead (#1922) and still needs
-    // the RHS.
-    let steps_into_null = idx >= 0
-        && (!rest.is_empty() || matches!(unwrap_path_component(terminal).0, Expr::Iterate));
-    match current {
-        OwnedValue::Array(arr) => match resolve_read_index(&OwnedValue::Int(idx), arr.len()) {
-            Some(i) => classify_yq_assign_prefix(&arr[i], rest, terminal),
-            None if steps_into_null => classify_yq_assign_prefix(NULL_VALUE, rest, terminal),
-            None => PathAssignOutcome::NeedsRhs,
-        },
-        // #8135: an index of a mapping is the key it spells, as yq writes it (`.r[2][] =
-        // error("m")` over `r: {a: 1}` is `{a: 1, 2: []}`, never reading the right side).
-        OwnedValue::Object(map) => {
-            let key = idx.to_string();
-            classify_yq_assign_prefix(map.get(key.as_str()).unwrap_or(NULL_VALUE), rest, terminal)
-        }
-        OwnedValue::Null if steps_into_null => {
-            classify_yq_assign_prefix(NULL_VALUE, rest, terminal)
-        }
-        _ if is_yq_field_index_noop_scalar(current) => PathAssignOutcome::TotalNoop,
         _ => PathAssignOutcome::NeedsRhs,
     }
 }
