@@ -1819,6 +1819,7 @@ fn small(bytes: usize, rounds: u32, outputs: u32) -> Limits {
         segments: rounds,
         outputs,
         range: MAX_RANGE_TOTAL,
+        collected: COLLECTED_ENTRIES,
         memory: None,
         lazy: None,
     }
@@ -3029,6 +3030,121 @@ fn past_the_memory_limit_a_run_is_refused_8064() {
             .as_deref()
             .is_some_and(|e| e.ends_with("memory limit exceeded")),
         "{answer:?}"
+    );
+}
+
+/// [`COLLECTED_ENTRIES`] is what the shipped `recurse` can deliver: its node cap at a node per
+/// [`FREE_ENTRIES`] units (#8241, #5378).
+#[test]
+fn the_collected_bound_is_the_shipped_recurse_cap_8241() {
+    use crate::jq::eval::{RECURSE_MAX_ITEMS, RECURSE_SIZE_PER_NODE};
+    assert_eq!(FREE_ENTRIES, RECURSE_SIZE_PER_NODE);
+    assert_eq!(COLLECTED_ENTRIES, RECURSE_MAX_ITEMS * RECURSE_SIZE_PER_NODE);
+    assert_eq!(SHIPPED.collected, COLLECTED_ENTRIES);
+}
+
+/// A 200-level chain of `{x: ...}` and the walk down it: 200 paths, of 0 to 199 keys.
+const CHAIN: &str = "reduce range(200) as $i (null; {x: .})";
+const WALK: &str = "path(recurse(.x; . != null))";
+
+/// The entries a collector of the first `n` paths of [`WALK`] is charged: those past the 64th of
+/// each path.
+fn walk_charge(n: usize) -> usize {
+    (0..n).map(|keys| keys.saturating_sub(FREE_ENTRIES)).sum()
+}
+
+/// A path walk with no end under a collector is refused once the collector holds more path keys
+/// past the 64th of each path than [`Limits::collected`] allows (#8241), with the memory bound's
+/// wording and uncatchably, whether the walk is the prelude's `recurse`, a slice or a `def` of
+/// its own: each path is a key longer than the last, so the collector holds O(n²) keys after n
+/// outputs while the control state grows by O(n). The shipped evaluators refuse the `recurse`
+/// walks at their node cap (`recurse: maximum nodes exceeded`) and run the `def` until memory runs
+/// out; jq 1.7.1 runs each until its allocation fails.
+#[test]
+fn a_collected_path_walk_with_no_end_is_refused_8241() {
+    let limits = Limits {
+        collected: 10_000,
+        ..SHIPPED
+    };
+    for filter in [
+        r#"[path(recurse(.["x"]))]"#,
+        "[path(recurse(.[1:]))]",
+        "def g(f): f; [path(g(recurse(.b)))]",
+        "def r: ., (.x | r); [path(r)]",
+        "def r: ., (.x | r); [path(r) | select(length > 0)]",
+        r#"[try [path(recurse(.x))] catch "caught"]"#,
+    ] {
+        assert_eq!(
+            machine_within(limits, filter),
+            refused(0, "memory limit exceeded"),
+            "{filter}"
+        );
+    }
+}
+
+/// The bound falls where the charge says: a collector of [`WALK`]'s 200 paths answers within a
+/// bound of exactly their charge and is refused within one entry less. Paths of 64 keys or fewer
+/// are charged nothing, so `[paths]` of a real document is never refused for its number of paths,
+/// and a collector's charge is given back when it is handed on, so collecting again and again is
+/// bounded by what one collector holds, not by what the run has collected in all (#8241).
+#[test]
+fn the_collected_bound_charges_the_entries_past_the_64th_8241() {
+    let charge = walk_charge(200);
+    assert_eq!(charge, 135 * 136 / 2);
+    let at = |collected| Limits {
+        collected,
+        ..SHIPPED
+    };
+    let filter = format!("{CHAIN} | [{WALK}] | length");
+    assert_eq!(machine_within(at(charge), &filter), ok(&["200"]));
+    assert_eq!(
+        machine_within(at(charge - 1), &filter),
+        refused(0, "memory limit exceeded")
+    );
+    // A path of 64 keys is free, so the walk of a chain 65 levels deep is, and `[paths]` of a
+    // chain 64 deep (its null leaf is 64 keys down); a key more is charged.
+    let walk =
+        |levels| format!("reduce range({levels}) as $i (null; {{x: .}}) | [{WALK}] | length");
+    assert_eq!(machine_within(at(0), &walk(65)), ok(&["65"]));
+    assert_eq!(
+        machine_within(at(0), &walk(66)),
+        refused(0, "memory limit exceeded")
+    );
+    let filter = "reduce range(64) as $i (null; {x: .}) | [paths] | length";
+    assert_eq!(machine_within(at(0), filter), ok(&["64"]));
+    // Ten collectors in a row, each within the bound: each gives its charge back.
+    let filter = format!("{CHAIN} | [range(10) as $i | [{WALK}] | length] | add");
+    assert_eq!(machine_within(at(charge), &filter), ok(&["2000"]));
+    // Nested, the inner collector's charge is given back before the outer one is charged its
+    // array of 200 paths, 136 entries past the 64th.
+    let filter = format!("{CHAIN} | [[{WALK}]] | .[0] | length");
+    assert_eq!(machine_within(at(charge), &filter), ok(&["200"]));
+}
+
+/// What the bound does not charge (#8241): an array another value shares, which holds nothing new
+/// however often it is collected, and any array in code that tracks no path.
+#[test]
+fn the_collected_bound_charges_only_new_arrays_in_path_code_8241() {
+    let limits = Limits {
+        collected: 0,
+        ..SHIPPED
+    };
+    // Step 1's leaves, so that the machine's own `APPEND` collects each of these.
+    let narrow = |filter| machine_built(limits, filter, Build::NARROW).expect(filter);
+    assert_eq!(
+        narrow(
+            "[range(100)] as $a | [path(recurse(.x; false))] as $p | [range(1000) | $a] | length"
+        ),
+        ok(&["1000"])
+    );
+    assert_eq!(
+        narrow("def r: if false then r else . end; [range(1000) | [range(100)]] | length"),
+        ok(&["1000"])
+    );
+    // A new array of 65 entries in code that tracks a path is charged, path or not.
+    assert_eq!(
+        narrow("[path(recurse(.x; false))] as $p | [range(1000) | [range(65)]] | length"),
+        refused(0, "memory limit exceeded")
     );
 }
 

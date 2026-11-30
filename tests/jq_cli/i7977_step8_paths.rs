@@ -276,9 +276,10 @@ fn range3_hands_out_its_start_itself_in_a_path_7977() -> Result<()> {
 /// A path expression with no end under a collector is refused at the machine's memory limit
 /// (#8064), which `SUCCINCTLY_DEBUG_CALL_MACHINE_MEMORY_LIMIT` lowers to 512 MiB here: its paths
 /// grow by a key per level, so the collector the byte budget does not count reaches the limit
-/// before the machine's control state reaches its budget. The shipped evaluators refuse the same
-/// walks at their `recurse` node cap; jq 1.7.1 runs until its allocation fails. Recorded in
-/// `docs/compliance/jq/limitations.md` ("The call machine's bounds").
+/// before the machine's control state reaches its budget, and before the bound on what a
+/// path-tracking program collects (#8241, about 2.2 GB; `i8241.rs`). The shipped evaluators
+/// refuse the same walks at their `recurse` node cap; jq 1.7.1 runs until its allocation fails.
+/// Recorded in `docs/compliance/jq/limitations.md` ("The call machine's bounds").
 #[test]
 fn a_path_walk_with_no_end_is_refused_at_the_memory_limit_7977() -> Result<()> {
     const R: &str = "def r: if false then r else . end; ";

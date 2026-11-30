@@ -1689,6 +1689,16 @@ pub fn set_call_machine_memory_lazily(source: fn() -> Option<CallMachineProbe>) 
     vm::set_memory_probe_source(source);
 }
 
+/// Set the call machine's bound on what the collectors of a path-tracking program hold (#8241):
+/// the entries past the 64th of each array a `[...]` collects, of which a run may hold 2^26 in all
+/// unless this sets another number, before it is refused as past its memory limit. For the tests
+/// that drive the bound without filling gigabytes; `succinctly jq` sets it from
+/// `SUCCINCTLY_DEBUG_CALL_MACHINE_COLLECTED_ENTRIES`.
+#[doc(hidden)]
+pub fn set_call_machine_collected_entries(entries: usize) {
+    vm::set_collected_entries(entries);
+}
+
 /// A memory probe of the call machine ([`set_call_machine_memory_lazily`]): what reads the bytes
 /// the process holds now (`None` when they cannot be read), and the most it may hold.
 #[doc(hidden)]
