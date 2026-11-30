@@ -27224,23 +27224,35 @@ fn update_together<S: EvalSemantics, V: DocumentValue>(
                 // `2`, the first entry's `b`, before the last entry's `a`.
                 let mut branches: Vec<&Expr> = Vec::new();
                 union_branches(path, &mut branches);
-                // Not over a document whose targets may stand under one aliased node
-                // ([`yq_targets_may_share_a_node`](super::eval::yq_targets_may_share_a_node)), as
-                // the per-document replay declines them too.
+                // Not over a document whose targets the per-document replay declines
+                // ([`yq_replay_declined`](super::eval::yq_replay_declined)): an index from the end,
+                // a child before its parent, or targets that may share an aliased node.
                 if branches.len() > 1
                     && matches!(raised, Control::Error(_))
                     && !context.iter().any(|item| match &item.node {
                         YqContextNode::Cursor(c) => to_owned_cursor::<S, _>(c)
-                            .map_or(true, |doc| {
-                                super::eval::yq_targets_may_share_a_node::<S>(path, &doc)
-                            }),
+                            .map_or(true, |doc| super::eval::yq_replay_declined::<S>(path, &doc)),
                         YqContextNode::Owned(doc) => {
-                            super::eval::yq_targets_may_share_a_node::<S>(path, doc)
+                            super::eval::yq_replay_declined::<S>(path, doc)
                         }
                         YqContextNode::Value(_) => true,
                     })
                 {
-                    let mut states = context.to_vec();
+                    // Every entry with `L`'s targets created first, as yq's resolving `L` creates
+                    // them (it pads an array for an index past its end). `L` raised nowhere above.
+                    let created = Expr::Update {
+                        path: path.clone(),
+                        filter: Box::new(Expr::Identity),
+                    };
+                    let mut states = vec_with_capacity(context.len());
+                    for item in context {
+                        match run(&created, item) {
+                            Ok(mut out) if out.len() == 1 => states.push(out.swap_remove(0)),
+                            // patchcov: coverage tolerate reason="unreachable: `L` raised for no entry above, and `L |= .` answers one document per entry (#8209)"
+                            _ => return Err(Flow::Escaped(raised)),
+                            // patchcov: coverage end
+                        }
+                    }
                     for branch in branches.into_iter().rev() {
                         let update = Expr::Update {
                             path: Box::new(branch.clone()),

@@ -43919,17 +43919,7 @@ fn yq_last_failing_target<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         _ => return None,
     };
     let targets = concrete_update_paths::<S>(path_expr, &doc)?;
-    let counts_from_the_end = |path: &Expr| {
-        let mut steps = Vec::new();
-        push_path_components(&mut steps, path);
-        steps.iter().any(
-            |step| matches!(unwrap_path_component(step).0, Expr::Index { idx, .. } if *idx < 0),
-        )
-    };
-    if targets.len() < 2
-        || targets.iter().any(counts_from_the_end)
-        || yq_concrete_targets_may_share_a_node(&targets, &doc)
-    {
+    if targets.len() < 2 || yq_concrete_replay_declined(&targets, &doc) {
         return None;
     }
     let mut untouched = true;
@@ -43962,21 +43952,41 @@ fn yq_last_failing_target<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     None
 }
 
-/// Whether two of `L`'s targets in `doc` may stand under one node of the YAML text (#8209): an
-/// alias makes the anchored node a member of two parents, and yq writes and names it as the
-/// anchor's (`(.a.x, .b.x) |= error(path | join("."))` over `a: &m {x: 1}` / `b: *m` raises
-/// `a.x`), where the value here holds two copies. The anchor is not seen here, so two non-empty
-/// containers on the targets' ways down at different paths with equal values count as one; a
-/// replay keeps the forward error for them, as for an `L` whose paths cannot be named
-/// ([`concrete_update_paths`]). More than 256 containers count as shared too.
-pub(crate) fn yq_targets_may_share_a_node<S: EvalSemantics>(
-    path_expr: &Expr,
-    doc: &OwnedValue,
-) -> bool {
+/// Whether a replay of `L |= R` in yq's order (#8209) is declined over `doc`, keeping the forward
+/// error: `L`'s paths cannot be named ([`concrete_update_paths`]), or [`yq_concrete_replay_declined`]
+/// declines them.
+pub(crate) fn yq_replay_declined<S: EvalSemantics>(path_expr: &Expr, doc: &OwnedValue) -> bool {
     match concrete_update_paths::<S>(path_expr, doc) {
-        Some(targets) => yq_concrete_targets_may_share_a_node(&targets, doc),
+        Some(targets) => yq_concrete_replay_declined(&targets, doc),
         None => true,
     }
+}
+
+/// Whether the targets `L` names in `doc` keep the forward error (#8209), where yq's own walk is
+/// not the replay's:
+/// - one counts from the end of an array, which yq resolves against the array as it pads it;
+/// - a target comes before one of its own parents in `L` (`(.c[0], .c) |= f`): yq writes the
+///   parent first and the child's node then stands in the value it replaced;
+/// - two non-empty containers on the targets' ways down at different paths are equal, and may be
+///   one aliased node that yq writes and names as the anchor's (`(.a.x, .b.x) |= error(path |
+///   join("."))` over `a: &m {x: 1}` / `b: *m` raises `a.x`), where the value here holds two copies;
+///   more than 256 containers count as shared too.
+fn yq_concrete_replay_declined(targets: &[Expr], doc: &OwnedValue) -> bool {
+    let mut parents: alloc::collections::BTreeSet<String> = alloc::collections::BTreeSet::new();
+    for target in targets {
+        let mut steps = Vec::new();
+        push_path_components(&mut steps, target);
+        if steps.iter().any(
+            |step| matches!(unwrap_path_component(step).0, Expr::Index { idx, .. } if *idx < 0),
+        ) || parents.contains(&format!("{steps:?}"))
+        {
+            return true;
+        }
+        for upto in 0..steps.len() {
+            parents.insert(format!("{:?}", &steps[..upto]));
+        }
+    }
+    yq_concrete_targets_may_share_a_node(targets, doc)
 }
 
 fn yq_concrete_targets_may_share_a_node(targets: &[Expr], doc: &OwnedValue) -> bool {
