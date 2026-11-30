@@ -2034,6 +2034,21 @@ impl<'c, 'e> Vm<'c, 'e> {
                 self.check_built(&written)?;
                 self.push(written)?;
             }
+            Insn::MatchImpl => {
+                let input = self.data.pop();
+                let re = self.data.pop();
+                let mode = self.data.pop();
+                let test = self.data.pop();
+                let mut out = None;
+                match_impl_over(&input, &re, &mode, &test, &Reg::top(), &mut |v, _| {
+                    out.get_or_insert(v);
+                    Ok(())
+                })?;
+                // patchcov: coverage tolerate-line reason="unreachable: test/2 and [match/2] answer once or raise"
+                let v = out.ok_or_else(|| unsupported("_match_impl answered nothing"))?;
+                self.check_built(&v)?;
+                self.push(v)?;
+            }
             Insn::Call {
                 callee,
                 args,
@@ -2150,6 +2165,14 @@ impl<'c, 'e> Vm<'c, 'e> {
             frames: &self.frames,
             slots: &self.slots,
         };
+        if leaf.native {
+            let vars = leaf
+                .vars
+                .iter()
+                .map(|(name, ..)| (&**name, view.var(name).unwrap_or(OwnedValue::Null)))
+                .collect();
+            return self.native_leaf(&leaf.expr, vars, input, pc);
+        }
         let env = Env::over_slots(&view);
         let mut first = None;
         let mut rest = Vec::new();
@@ -2185,6 +2208,35 @@ impl<'c, 'e> Vm<'c, 'e> {
             self.fork(Kind::Values {
                 vals: rest.into_iter(),
                 end: end.err(),
+                resume: pc + 1,
+            })?;
+        }
+        self.push(v)?;
+        Ok(Flow::Next(pc + 1))
+    }
+
+    /// A native leaf ([`compile::LeafCode::native`]): `expr`, a regex builtin, which the existing
+    /// evaluator runs on `input` with the leaf's free variables `vars` bound around it, its outputs
+    /// and its trailing error then answered as [`Self::leaf`] answers an `Interp::eval` leaf's.
+    #[inline(never)]
+    fn native_leaf(
+        &mut self,
+        expr: &Expr,
+        vars: Vec<(&str, OwnedValue)>,
+        input: OwnedValue,
+        pc: usize,
+    ) -> Result<Flow, Raise> {
+        let (outputs, end) = delegate_bound(expr, vars, &input);
+        self.check_clock()?;
+        let mut outputs = outputs.into_iter();
+        let Some(v) = outputs.next() else {
+            return end.map_or(Ok(Flow::Back), Err);
+        };
+        self.check_leaf(&v)?;
+        if outputs.len() > 0 || end.is_some() {
+            self.fork(Kind::Values {
+                vals: outputs,
+                end,
                 resume: pc + 1,
             })?;
         }

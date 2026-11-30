@@ -1325,6 +1325,51 @@ pub(crate) mod yq_write_rhs {
     }
 }
 
+/// Set while an `--eval-all` update is run again in the documents' own order for the error main
+/// raised, because yq's order cannot be replayed for one of them (#8209,
+/// `eval_generic::update_together`): each update then keeps its first failing target's error.
+#[cfg(feature = "std")]
+pub(crate) mod yq_update_replay_off {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Whether replays are off.
+    pub(crate) fn active() -> bool {
+        ACTIVE.with(Cell::get)
+    }
+
+    /// Restores the previous state on drop, however the evaluation ends.
+    #[must_use]
+    pub(crate) struct Guard(bool);
+
+    /// Turns replays off for the caller's scope.
+    pub(crate) fn enter() -> Guard {
+        Guard(ACTIVE.with(|c| c.replace(true)))
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTIVE.with(|c| c.set(self.0));
+        }
+    }
+}
+
+#[cfg(not(feature = "std"))]
+pub(crate) mod yq_update_replay_off {
+    pub(crate) fn active() -> bool {
+        false
+    }
+
+    pub(crate) struct Guard;
+
+    pub(crate) fn enter() -> Guard {
+        Guard
+    }
+}
+
 #[cfg(not(feature = "std"))]
 pub(crate) mod yq_write_rhs {
     pub(crate) fn active() -> bool {
@@ -44106,12 +44151,32 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 result = OwnedValue::Null;
                 untouched = false;
             }
-            Err(escape) => {
-                return match escape {
-                    EvalEscape::Error(_) if optional => QueryResult::None,
-                    other => other.into(),
-                };
+            Err(EvalEscape::Error(_)) if optional => return QueryResult::None,
+            // #8209: yq runs the filter at the targets from the last to the first, so the error it
+            // raises is the last failing target's. Only on this error path, and only where the
+            // targets can be named again in yq's order with nothing to observe the second run, and
+            // not inside another write's right side, whose own targets run first to last here.
+            Err(EvalEscape::Error(first))
+                if S::TAG == EvalTag::Yq
+                    && !skip_absent_paths
+                    && pre.is_none()
+                    && !yq_write_rhs::active()
+                    && !yq_update_replay_off::active()
+                    && yq_update_runs_targets_last_first(path_expr, filter_expr) =>
+            {
+                let base = positioned.then_some(base.as_slice());
+                return QueryResult::Error(
+                    yq_last_failing_target::<W, S>(
+                        path_expr,
+                        filter_expr,
+                        &input,
+                        scalar_slice_noop,
+                        base,
+                    )
+                    .unwrap_or(first),
+                );
             }
+            Err(escape) => return escape.into(),
         }
     }
     if let Some(pre) = &pre {
@@ -44131,6 +44196,227 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
 
     QueryResult::Owned(result)
+}
+
+/// Whether a yq `L |= R` that raised may be asked again for the error real yq raises (#8209):
+/// `L`'s paths come in yq's order of targets ([`yq_targets_in_path_order`]), `R` reads no `parent`
+/// (whose snapshot is the document before any write) and holds no write of its own (a nested
+/// update would run its own targets in the other order from this one's), and neither has an
+/// effect or calls a function of the program's own ([`update_order_is_seen`](super::eval_generic::update_order_is_seen)),
+/// so running them a second time shows nothing but the error. Allocation-free.
+pub(crate) fn yq_update_runs_targets_last_first(path_expr: &Expr, filter_expr: &Expr) -> bool {
+    yq_targets_in_path_order(path_expr)
+        // An index from the end or a slice, which yq resolves against the array as it pads it.
+        && !any_subexpr(path_expr, &mut |e| {
+            matches!(e, Expr::Index { idx, .. } if *idx < 0) || matches!(e, Expr::Slice { .. })
+        })
+        && !may_be_a_with_body(filter_expr)
+        && !any_subexpr(filter_expr, &mut |e| {
+            matches!(
+                e,
+                Expr::Assign { .. }
+                    | Expr::Update { .. }
+                    | Expr::CompoundAssign { .. }
+                    | Expr::AlternativeAssign { .. }
+                    | Expr::MetaAssign { .. }
+            )
+        })
+        && !reads_parent(filter_expr)
+        && !super::eval_generic::update_order_is_seen(path_expr)
+        && !super::eval_generic::update_order_is_seen(filter_expr)
+}
+
+/// Whether `filter_expr` may be the body yq's `with(p; f)` is parsed into (`p |= body`, the
+/// parser's `with_update_effect`): a write, a delete or `.`, a discarded stage (`reduce f as $_ (.;
+/// .)`), a binding's fold, or a pipe, a `select` or a binding that starts with one. yq's
+/// `withOperator` runs its targets from the first to the last (`with(.[]; error(.))` over `a: 1` /
+/// `b: 5` raises `1`), and `.[] |= (.c = 1)` cannot be told from `with(.[]; .c = 1)`, so both keep
+/// the forward order (#8209). Allocation-free.
+fn may_be_a_with_body(filter_expr: &Expr) -> bool {
+    match unwrap_paren(filter_expr) {
+        Expr::Identity
+        | Expr::Assign { .. }
+        | Expr::Update { .. }
+        | Expr::CompoundAssign { .. }
+        | Expr::AlternativeAssign { .. }
+        | Expr::MetaAssign { .. }
+        | Expr::Builtin(Builtin::Del(_) | Builtin::DelPaths(_)) => true,
+        Expr::Reduce { patterns, .. } => matches!(
+            patterns.as_slice(),
+            [Pattern::Var(name)] if name == "_" || name == super::parser::WITH_BINDING_BOX
+        ),
+        Expr::Pipe(stages) => stages.first().is_some_and(may_be_a_with_body),
+        Expr::If { then_branch, .. } => may_be_a_with_body(then_branch),
+        Expr::As { body, .. } => may_be_a_with_body(body),
+        _ => false,
+    }
+}
+
+/// Whether `path()` names `path_expr`'s targets in the order real yq resolves them (#8209). yq
+/// runs a union branch by branch over the whole list its left side hands it, so `.[] | (.x, .y)`
+/// is every `.x` before any `.y`, where `path()` interleaves them; a union is in order only where
+/// every stage before it gives at most one value. Allocation-free.
+fn yq_targets_in_path_order(path_expr: &Expr) -> bool {
+    let has_union = |expr: &Expr| any_subexpr(expr, &mut |e| matches!(e, Expr::Comma(_)));
+    match unwrap_paren(path_expr) {
+        Expr::Comma(branches) => branches.iter().all(yq_targets_in_path_order),
+        Expr::Pipe(stages) => stages.iter().enumerate().all(|(at, stage)| {
+            yq_targets_in_path_order(stage)
+                && (!has_union(stage) || stages[..at].iter().all(yields_at_most_one_value))
+        }),
+        Expr::Optional(inner) => yq_targets_in_path_order(inner),
+        other => !has_union(other),
+    }
+}
+
+/// The error real yq raises for `L |= R` over `input` once the forward write has raised (#8209).
+///
+/// yq's `assignUpdateOperator` resolves `L` first, then runs `R` at each target from the last to
+/// the first, each over the document the later targets have already written, and returns the
+/// first error it meets: `(.a, .b) |= error(.)` over `a: 1` / `b: 2` raises `2`, and
+/// `.y[] |= ((. == 8) // error(parent.q))` over `y: {p: 7, q: 8}` sees `q` already written.
+/// Captured against yq v4.53.3. This replays that walk, one concrete path at a time, over a copy
+/// of `input` with every target of `L` already created, as yq's resolving `L` creates them (it pads
+/// an array for an index past its end): `L |= .` over the input. That `L |= .` raising is an error
+/// of `L`, which yq raises before any `R`, so the forward error stands (`(.c[-1], .a) |= error(.)`
+/// over `c: []` raises the index error); so it does when `L` has fewer than two targets, its paths
+/// cannot be spelled out, one of them counts from the end of an array (which yq resolves against
+/// the array as it pads it), or no target raises on the way back.
+fn yq_last_failing_target<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    path_expr: &Expr,
+    filter_expr: &Expr,
+    input: &StandardJson<'_, W>,
+    scalar_slice_noop: bool,
+    base: Option<&[OwnedValue]>,
+) -> Option<EvalError> {
+    let scalar_noop = ScalarNoop::from(scalar_slice_noop).for_mode::<S>();
+    let created = eval_update_impl::<W, S>(
+        path_expr,
+        &Expr::Identity,
+        input.clone(),
+        false,
+        scalar_slice_noop,
+        false,
+    );
+    let mut doc = match created {
+        QueryResult::Owned(doc) => doc,
+        _ => return None,
+    };
+    let targets = concrete_update_paths::<S>(path_expr, &doc)?;
+    // Equal containers are looked for before the targets are created too: creating a member in one
+    // copy of an aliased node makes the copies differ here, where yq's one node has it.
+    if targets.len() < 2
+        || yq_concrete_replay_declined(&targets, &doc)
+        || to_owned::<S, _>(input).map_or(true, |original| {
+            yq_replay_declined::<S>(path_expr, &original)
+        })
+    {
+        return None;
+    }
+    for path in targets.iter().rev() {
+        let pos = base.map(|base| UpdatePos {
+            path: base.to_vec(),
+            base_len: base.len(),
+            pre: None,
+            shares_pre: false,
+        });
+        // The root, a parent of every other target, is never named after another here
+        // ([`yq_concrete_replay_declined`]), so it is written last, as a sub-path is.
+        match update_path_with_deletes::<S>(
+            &mut doc,
+            path,
+            filter_expr,
+            false,
+            scalar_noop,
+            pos.as_ref(),
+            None,
+        ) {
+            Ok(_) => {}
+            Err(EvalEscape::Error(e)) if !e.is_update_collapse() => return Some(e),
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Whether a replay of `L |= R` in yq's order (#8209) is declined over `doc`, keeping the forward
+/// error: `L`'s paths cannot be named ([`concrete_update_paths`]), or [`yq_concrete_replay_declined`]
+/// declines them.
+pub(crate) fn yq_replay_declined<S: EvalSemantics>(path_expr: &Expr, doc: &OwnedValue) -> bool {
+    match concrete_update_paths::<S>(path_expr, doc) {
+        Some(targets) => yq_concrete_replay_declined(&targets, doc),
+        None => true,
+    }
+}
+
+/// Whether the targets `L` names in `doc` keep the forward error (#8209), where yq's own walk is
+/// not the replay's:
+/// - one counts from the end of an array, which yq resolves against the array as it pads it (a
+///   left side that spells one is declined before, [`yq_update_runs_targets_last_first`]);
+/// - a target comes before one of its own parents in `L` (`(.c[0], .c) |= f`): yq writes the
+///   parent first and the child's node then stands in the value it replaced;
+/// - two non-empty containers on the targets' ways down at different paths are equal, and may be
+///   one aliased node that yq writes and names as the anchor's (`(.a.x, .b.x) |= error(path |
+///   join("."))` over `a: &m {x: 1}` / `b: *m` raises `a.x`), where the value here holds two copies;
+///   more than 256 containers count as shared too.
+fn yq_concrete_replay_declined(targets: &[Expr], doc: &OwnedValue) -> bool {
+    let mut parents: alloc::collections::BTreeSet<String> = alloc::collections::BTreeSet::new();
+    for target in targets {
+        let mut steps = Vec::new();
+        push_path_components(&mut steps, target);
+        if steps.iter().any(
+            |step| matches!(unwrap_path_component(step).0, Expr::Index { idx, .. } if *idx < 0),
+        ) || parents.contains(&format!("{steps:?}"))
+        {
+            return true;
+        }
+        for upto in 0..steps.len() {
+            parents.insert(format!("{:?}", &steps[..upto]));
+        }
+    }
+    yq_concrete_targets_may_share_a_node(targets, doc)
+}
+
+fn yq_concrete_targets_may_share_a_node(targets: &[Expr], doc: &OwnedValue) -> bool {
+    let mut seen: Vec<(Vec<Expr>, &OwnedValue)> = Vec::new();
+    for target in targets {
+        let mut steps = Vec::new();
+        push_path_components(&mut steps, target);
+        let mut at = doc;
+        for (depth, step) in steps.iter().enumerate().take(steps.len().saturating_sub(1)) {
+            let next = match (unwrap_path_component(step).0, at) {
+                (Expr::Field(name), OwnedValue::Object(map)) => map.get(name.as_str()),
+                (Expr::Index { idx, .. }, OwnedValue::Array(items)) => {
+                    usize::try_from(*idx).ok().and_then(|at| items.get(at))
+                }
+                _ => None,
+            };
+            let Some(next) = next else { break };
+            at = next;
+            let container = match at {
+                OwnedValue::Object(map) => !map.is_empty(),
+                OwnedValue::Array(items) => !items.is_empty(),
+                _ => false,
+            };
+            if !container {
+                continue;
+            }
+            let prefix = &steps[..=depth];
+            if seen
+                .iter()
+                .any(|(other, value)| other.as_slice() != prefix && *value == at)
+            {
+                return true;
+            }
+            if seen.len() >= 256 {
+                return true;
+            }
+            if !seen.iter().any(|(other, _)| other.as_slice() == prefix) {
+                seen.push((prefix.to_vec(), at));
+            }
+        }
+    }
+    false
 }
 
 /// Evaluate `value_expr` once, keeping every output instead of collapsing
