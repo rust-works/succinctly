@@ -11621,15 +11621,6 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         None => Vec::new(),
     };
 
-    // Which paths this write actually touches (#870), resolved from the
-    // AST alone. Computed only when there is a pristine tree to reconcile
-    // against at all, so a plain read pays nothing; `None` (a non-static
-    // path) reconciles exactly as it did before #870.
-    let write_targets = presentation_sync_ctx
-        .as_ref()
-        .and_then(|(pristine, _)| collect_write_targets(expr, Some(pristine)))
-        .unwrap_or_default();
-
     // #1351: for the duration of the write, let the evaluator's write entry
     // points see which positions share a node, so a path descending *through*
     // an alias (`.b.p = 9` on `b: *x`) lands on the anchor's node and every
@@ -11642,6 +11633,23 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 .with_pristine(pristine.clone()),
         )
     });
+    // Which paths this write actually touches (#870), resolved from the
+    // AST alone. Computed only when there is a pristine tree to reconcile
+    // against at all, so a plain read pays nothing; `None` (a non-static
+    // path) reconciles exactly as it did before #870.
+    // #8234: a write whose right side yq never reads leaves the document as `PATH = null` does, so
+    // where its own targets cannot be told (a right side that is no literal, past a `[]`), the
+    // nodes it creates are those of that write (`.r["0"][] = error("m")` creates the string key
+    // `"0"`). Asked under the alias table above, as the evaluator asks it.
+    let write_targets = presentation_sync_ctx
+        .as_ref()
+        .and_then(|(pristine, _)| {
+            collect_write_targets(expr, Some(pristine)).or_else(|| {
+                let placeholder = jq::yq_unread_rhs_write(expr, pristine)?;
+                collect_write_targets(&placeholder, Some(pristine))
+            })
+        })
+        .unwrap_or_default();
     // #4856: a query that is itself a `,` is answered branch by branch (see
     // `top_level_comma_branches`), so a node among computed values keeps its presentation.
     let comma_branches = top_level_comma_branches(expr);
