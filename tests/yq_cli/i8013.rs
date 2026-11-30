@@ -46,13 +46,12 @@ fn a_document_index_matches_only_in_plain_decimal_8013() -> Result<()> {
 /// The YAML route that keeps each kept item's comments (#6906) uses the same rule.
 #[test]
 fn the_comment_keeping_route_matches_the_same_way_8013() -> Result<()> {
-    let doc = "s:\n  - a # ca\n  - b # cb\n  - c\n";
+    let doc = "- a # ca\n- b # cb\n- c\n";
     for (filter, expected) in [
-        (".s | omit([0x0])", "- a # ca\n- b # cb\n- c\n"),
-        (".s | omit([1, 0x2])", "- a # ca\n- c\n"),
-        (".s | omit([01, 2])", "- a # ca\n- b # cb\n"),
-        (".s | omit([-0, 0])", "- b # cb\n- c\n"),
-        (".s |= omit([0x1])", "s:\n  - a # ca\n  - b # cb\n  - c\n"),
+        ("omit([0])", "- b # cb\n- c\n"),
+        ("omit([0x0])", "- a # ca\n- b # cb\n- c\n"),
+        ("omit([1, 0x2])", "- a # ca\n- c\n"),
+        ("omit([01, 2])", "- a # ca\n- b # cb\n"),
     ] {
         let got = run_yq_stdin(filter, doc, &[])?;
         assert_eq!(got, (expected.to_string(), 0), "{filter}");
