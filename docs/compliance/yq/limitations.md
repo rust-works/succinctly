@@ -2941,6 +2941,8 @@ It now stops at the first error the program raises, in every route that prints t
 A failure to decode a value (`a: "bad \q escape"`) and an evaluator resource cap are not such errors: yq has no counterpart for either, so the run still reaches the documents after one (#355, #1615, #1817).
 `--split-exp` stops the same way and keeps the files of the results before the error, as yq does.
 `--inplace` keeps going past an error as before, and leaves a file that failed untouched (#1615).
+It prints only the first error the program raises, as yq does, since [#8204](https://github.com/rust-works/succinctly/issues/8204); the documents and files after it are still evaluated, and a later file that fails is still left untouched.
+Where yq writes no file at all, `--inplace` still writes the files before the first failed one and the ones after it that do not fail.
 `--on-error=continue|stop` is a succinctly extension (ADR-0018 rule 5, [#5507](https://github.com/rust-works/succinctly/issues/5507)), the flag `succinctly jq` has had since #5471.
 Without it nothing changes, and `stop` spells that default out.
 `continue` switches the stop-at-the-first-error rule off, since yq has no reference behaviour for carrying on: every document and file is evaluated on every route above and in `--split-exp`, every error is reported, and the exit code is 1 if any failed.

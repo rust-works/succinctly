@@ -17558,6 +17558,9 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
 
         let mut global_doc_index: usize = 0;
         let run_input_format = resolve_run_input_format(args.input_format, &input_files);
+        // #8204: the documents and files after a failed one are still edited (#1615), but yq
+        // stops at that first error, so it is the only one printed.
+        sink.print_through_first_program_error();
         // #8171: under `-e` yq writes nothing when no result of the whole run is a match, so a
         // file's output waits here until one is. Keyed by the file itself, so that a file named
         // twice is read the second time as the run would have written it.
