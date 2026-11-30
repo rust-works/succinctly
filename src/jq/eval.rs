@@ -5377,9 +5377,9 @@ fn eval_single<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // there is a silent no-op, not this rule (#1101) -- see
             // `is_yq_slice_empty_container_scalar`'s doc comment, which this
             // arm mirrors.
-            StandardJson::Null | StandardJson::Number(_) | StandardJson::Bool(_)
-                if S::TAG == EvalTag::Yq =>
-            {
+            // A null's slice is the `!!null []` node the node rule reads as no match (#8219).
+            StandardJson::Null if S::TAG == EvalTag::Yq => QueryResult::Owned(yq_slice_of_null()),
+            StandardJson::Number(_) | StandardJson::Bool(_) if S::TAG == EvalTag::Yq => {
                 QueryResult::Owned(OwnedValue::array())
             }
             // jq returns null for slice on null
@@ -30724,7 +30724,7 @@ pub fn yq_result_no_match(
     meta: &super::eval_generic::NodeMeta,
     aliases_kept: bool,
 ) -> bool {
-    let value_no_match = matches!(value, OwnedValue::Null | OwnedValue::Bool(false));
+    let value_no_match = yq_owned_no_match(value);
     let state = YQ_NODE_MATCH_RULE.load(core::sync::atomic::Ordering::Relaxed);
     if state != YQ_NODE_RULE_ON {
         return value_no_match;
@@ -30776,11 +30776,67 @@ const ENCODER_NODE_NO_MATCH: u8 = 1;
 const ENCODER_NODE_DECIDES: u8 = 2;
 const ENCODER_NODE_SET: u8 = 4;
 
+/// Whether [`set_yq_node_match_rule`] turned yq's node rule on for this run (#8219).
+fn yq_node_rule_on() -> bool {
+    matches!(
+        YQ_NODE_MATCH_RULE.load(core::sync::atomic::Ordering::Relaxed),
+        YQ_NODE_RULE_ON | YQ_NODE_RULE_IN_PLACE
+    )
+}
+
+/// The one empty array a slice of a `!!null` node answers with while yq's node rule is on (#8219).
+///
+/// yq's slice is a new sequence node that keeps its target's tag, so the slice of a null is printed
+/// `!!null []`, and `-e` reads that tag as no match. Here the slice is the empty array main answers,
+/// so the value, its text and every reader of it stay as they are; the node rule tells it from any
+/// other empty array by its storage. A slice of it is a view of the same storage (and yq's slice of
+/// it keeps `!!null` too), and a write through it copies first, so only a result that is still the
+/// slice of a null is this array. A handle on another thread is another array, which reads as a
+/// match, as on main.
+#[cfg(feature = "std")]
+mod yq_null_slice {
+    use super::OwnedValue;
+
+    thread_local! {
+        pub(super) static ARRAY: OwnedValue = OwnedValue::array();
+    }
+}
+
+/// What yq mode's read slice of a null target answers (#1065, #8219): an empty array, under the
+/// node rule the one [`yq_null_slice`] keeps.
+pub(crate) fn yq_slice_of_null() -> OwnedValue {
+    #[cfg(feature = "std")]
+    if yq_node_rule_on() {
+        return yq_null_slice::ARRAY.with(OwnedValue::clone);
+    }
+    OwnedValue::array()
+}
+
+/// Whether `value` is still the slice of a `!!null` node, which yq's `-e` reads as no match while
+/// its node rule is on (#8219).
+pub(crate) fn is_yq_null_slice(value: &OwnedValue) -> bool {
+    #[cfg(feature = "std")]
+    if let OwnedValue::Array(items) = value {
+        return yq_node_rule_on()
+            && yq_null_slice::ARRAY.with(
+                |marker| matches!(marker, OwnedValue::Array(marker) if marker.ptr_eq(items)),
+            );
+    }
+    let _ = value;
+    false
+}
+
+/// Whether yq's `-e` reads a result held as a value alone as no match: `null`, `false`, or the
+/// slice of a `!!null` node (#8219).
+pub fn yq_owned_no_match(value: &OwnedValue) -> bool {
+    matches!(value, OwnedValue::Null | OwnedValue::Bool(false)) || is_yq_null_slice(value)
+}
+
 /// Record that an encoder encoded `value` (#6923), read from the node [`set_output_encoder_node`]
 /// gave, if any (#8181).
 fn note_output_encoder_result(value: &OwnedValue) {
     let node = ENCODER_NODE_VERDICT.swap(0, core::sync::atomic::Ordering::Relaxed);
-    let value_no_match = matches!(value, OwnedValue::Null | OwnedValue::Bool(false));
+    let value_no_match = yq_owned_no_match(value);
     let node_no_match = node & ENCODER_NODE_NO_MATCH != 0;
     let no_match = if node & ENCODER_NODE_SET == 0 {
         value_no_match
@@ -42082,6 +42138,9 @@ pub(crate) fn slice_owned_value_read<S: EvalSemantics>(
     end: Option<i64>,
     optional: bool,
 ) -> Result<Option<OwnedValue>, EvalError> {
+    if S::TAG == EvalTag::Yq && target.is_null() {
+        return Ok(Some(yq_slice_of_null())); // #8219
+    }
     if S::TAG == EvalTag::Yq && is_yq_slice_empty_container_scalar(target) {
         return Ok(Some(OwnedValue::array()));
     }
