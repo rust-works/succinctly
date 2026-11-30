@@ -9381,8 +9381,9 @@ fn resolve_pipeline_writes(
                     if exact {
                         // #8180: whether the stages up to this one answer here as they do with
                         // the document's own nodes, metadata and variables.
-                        let faithful =
-                            top && !shares_nodes && stages[..=i].iter().all(|s| keeps_empty(s));
+                        let faithful = top
+                            && !shares_nodes
+                            && stages[..=i].iter().copied().all(jq::yq_keeps_empty_list);
                         return !raise_meta_writes_over_empty_list(
                             &stages[i + 1..],
                             faithful,
@@ -9410,9 +9411,10 @@ fn resolve_pipeline_writes(
 /// differently here than in the real evaluation (`($x // error("x"))`). `true` when it reported.
 ///
 /// #8180 widens what is asked, each piece the same whatever the list holds:
-/// - stages between the empty one and the write that end and run nothing ([`keeps_empty`]:
-///   navigation, `select`, and writes of a value that reads nothing but the document's values;
-///   or [`inert`] values such as `1`), which yq runs over the empty list before the write
+/// - stages between the empty one and the write that end and run nothing
+///   ([`jq::yq_keeps_empty_list`]: navigation, `select`, and writes of a value that reads nothing
+///   but the document's values; or [`jq::yq_inert`] values such as `1`), which yq runs over the
+///   empty list before the write
 ///   (`select(.z) | .b line_comment = .c | .d line_comment = error("x")`);
 /// - a message built of literals and arithmetic (`error("x" + "y")`), which is the same over any
 ///   list, so it is raised whatever the stages before answer in the real evaluation;
@@ -9444,11 +9446,11 @@ fn raise_meta_writes_over_empty_list(
                 break;
             }
         }
-        if keeps_empty(stage) {
+        if jq::yq_keeps_empty_list(stage) {
             continue;
         }
         // A stage that may make the list hold a node (`1`) still hands the write a list.
-        if !inert(stage) {
+        if !jq::yq_inert(stage) {
             return false;
         }
         kept_empty = false;
@@ -9459,7 +9461,7 @@ fn raise_meta_writes_over_empty_list(
     let aborts;
     let raise = if is_constant_message(message) {
         raise
-    } else if faithful && kept_empty && is_pure_navigation(message) {
+    } else if faithful && kept_empty && jq::yq_navigates_only(message) {
         // yq's `errorOperator` raises `aborted` for a message that answers nothing, as the
         // evaluator's `error(empty)` does under yq semantics.
         aborts = Expr::Error(Some(Box::new(Expr::Builtin(Builtin::Empty))));
@@ -9493,45 +9495,6 @@ fn is_constant_message(message: &Expr) -> bool {
             is_constant_message(left) && is_constant_message(right)
         }
         _ => false,
-    }
-}
-
-/// Whether a pipe stage leaves an empty context list empty in yq and runs nothing that could
-/// fail to end or act outside the value, reading only the values of the nodes it is given
-/// (#8180): navigation, `select` and `empty`, and a write (`=`, `|=`, an arithmetic update or a
-/// metadata write, a key rename included) to a navigated target of an [`inert`] value, which yq
-/// answers with its context list.
-fn keeps_empty(stage: &Expr) -> bool {
-    match strip_parens(stage) {
-        Expr::Builtin(Builtin::Empty) => true,
-        Expr::Builtin(Builtin::Select(cond)) => inert(cond),
-        Expr::Optional(inner) => keeps_empty(inner),
-        Expr::Pipe(stages) => stages.iter().all(keeps_empty),
-        Expr::MetaAssign { target, value, .. } => is_pure_navigation(target) && inert(value),
-        Expr::Assign { path, value } | Expr::CompoundAssign { path, value, .. } => {
-            is_pure_navigation(path) && inert(value)
-        }
-        Expr::Update { path, filter } => is_pure_navigation(path) && inert(filter),
-        other => is_pure_navigation(other),
-    }
-}
-
-/// Whether `expr` ends, acts on nothing outside its value and reads only the values of its input
-/// (no metadata, position or variable): navigation, literals, and comparisons, booleans and
-/// arithmetic of these, through pipes, commas, `select`, `?` and parentheses (#8180).
-fn inert(expr: &Expr) -> bool {
-    match strip_parens(expr) {
-        Expr::Literal(_) | Expr::Not | Expr::Builtin(Builtin::Empty) => true,
-        Expr::Builtin(Builtin::Select(inner)) | Expr::Optional(inner) | Expr::Negate(inner) => {
-            inert(inner)
-        }
-        Expr::Pipe(stages) => stages.iter().all(inert),
-        Expr::Comma(items) => items.iter().all(inert),
-        Expr::Compare { left, right, .. } | Expr::Arithmetic { left, right, .. } => {
-            inert(left) && inert(right)
-        }
-        Expr::And(left, right) | Expr::Or(left, right) => inert(left) && inert(right),
-        other => is_pure_navigation(other),
     }
 }
 
