@@ -43426,6 +43426,26 @@ fn yq_assign_noop_check<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     yq_assign_noop_check_owned::<S>(path_expr, pristine)
 }
 
+/// Whether #8199's two routes are on, set by [`set_yq_unread_rhs_routes`]. A process-wide cell, not
+/// a `thread_local!`: the evaluator may run on a worker thread with a larger native stack (ADR-0025).
+static YQ_UNREAD_RHS_ROUTES: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(true);
+
+/// Turn #8199's two routes on or off for every later yq-mode assignment: the owned identity pipe's
+/// skip of a right side whose left side selects nothing ([`yq_assign_rhs_skipped`]), and a `..`
+/// before the first `select` ([`recurses_then_selects`]). On by default.
+///
+/// The CLI turns them off for `-i` over several files without `--eval-all`: there each file is
+/// written back on its own even after another file raised, where yq writes no file, so a document
+/// that answers through them would write a file yq leaves.
+pub fn set_yq_unread_rhs_routes(enabled: bool) {
+    YQ_UNREAD_RHS_ROUTES.store(enabled, core::sync::atomic::Ordering::Relaxed);
+}
+
+fn yq_unread_rhs_routes() -> bool {
+    YQ_UNREAD_RHS_ROUTES.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether [`yq_assign_noop_check`] resolves `path_expr` ahead of the right side: a static path, a
 /// dynamic one yq tracks every step of, or (#8199) navigation that ends in `..` before a `select`,
 /// which is answered there only when it resolves to no path.
@@ -43448,6 +43468,7 @@ fn recurses_then_selects(path_expr: &Expr) -> bool {
         return false;
     };
     split >= 2
+        && yq_unread_rhs_routes()
         && matches!(stages[split - 1], Expr::RecursiveDescent)
         && !super::eval_generic::has_an_effect(path_expr)
         && stages.iter().enumerate().all(|(at, stage)| {
@@ -45016,6 +45037,7 @@ pub(crate) fn yq_assign_rhs_skipped<S: EvalSemantics>(
     input: &OwnedValue,
 ) -> bool {
     S::TAG == EvalTag::Yq
+        && yq_unread_rhs_routes()
         && needs_path_prepass(path_expr)
         && yq_assign_checked_first(path_expr)
         && !needs_path_context(path_expr)

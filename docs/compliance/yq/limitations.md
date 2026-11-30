@@ -7897,7 +7897,7 @@ document came from, where yq writes the result into the first file. A file holdi
 break is a document and is read as one, except where `--eval-all` reads none
 ([#8127](#--eval-all-reads-no-document-from-a-later-comment-only-file-8127)). A write to a comment-only file prints the write without the comment,
 where yq keeps it above (`# c` / `a: 1`).
-A raise in one file does not stop that write to another file whose documents answered, where yq writes no file: `-i '(.zz.q | .. | select(.)) = 5'` over `zz: [1]` and `b: 3` raises in both, and writes `zz: {q: null}` into the second file here (since #8199; that file was written unchanged before).
+Since [#8199](https://github.com/rust-works/succinctly/issues/8199) an assignment whose left side selects nothing reads no right side, but not under `-i` over several files without `--eval-all`, where a file that answers would be written even after another file raised: there it raises as before (`-i '(.zz[] | select(. == 1)) = (.b | key | error(.))'` over `b: 2` and `b: 3` raises `b`, where yq writes both documents into the first file).
 
 An empty or whitespace-only JSON input is the same document ([#5478](https://github.com/rust-works/succinctly/issues/5478)), not a JSON `null`.
 Space, tab, line feed and carriage return are whitespace to yq's JSON reader, so `printf '  \n' | yq -p=json .` prints a blank line and `[.]` prints `-`.

@@ -192,26 +192,58 @@ fn what_still_differs_from_yq_8199() -> Result<()> {
             "{filter}"
         );
     }
-    // Without `--eval-all`, `-i` over several files writes each file whose documents answer, even
-    // when another file's raise: yq writes none (and writes every document to the first file).
-    let mut first = NamedTempFile::new()?;
-    writeln!(first, "zz:\n  - 1")?;
-    let mut second = NamedTempFile::new()?;
-    writeln!(second, "b: 3")?;
-    let (_stdout, stderr, code) = run_yq_files(
-        "(.zz.q | .. | select(.)) = 5",
-        &[first.path(), second.path()],
-        &["-i"],
-    )?;
-    assert_eq!(
-        (stderr.trim_end(), code),
-        ("Error: Cannot index array with string \"q\"", 1)
-    );
-    assert_eq!(std::fs::read_to_string(first.path())?, "zz:\n  - 1\n");
-    assert_eq!(
-        std::fs::read_to_string(second.path())?,
-        "b: 3\nzz:\n  q: null\n"
-    );
+    Ok(())
+}
+
+/// `(filter, first file, second file, message)`: without `--eval-all`, `-i` over several files
+/// keeps main's route, as each file is written back on its own even after another file raised,
+/// where yq writes no file. These raise as main did and leave both files as main left them (yq
+/// raises the last and leaves both; it writes both documents of the first two into the first file).
+const SEVERAL_FILES_IN_PLACE: &[(&str, &str, &str, &str)] = &[
+    (
+        "(.zz[] | select(. == 1)) = (.b | key | error(.))",
+        "b: 2\n",
+        "b: 3\n",
+        "b",
+    ),
+    (
+        "(.zz | .. | select(. == 1)) = error(\"x\")",
+        "b: 2\n",
+        "b: 3\n",
+        "x",
+    ),
+    (
+        "(.zz | .. | select(. == 1) | select(true)) = (.b | parent | error(.))",
+        "zz:\n  y: 1\n",
+        "b: 2\n",
+        "{\"b\":2}",
+    ),
+];
+
+#[test]
+fn several_files_in_place_without_eval_all_are_unchanged_from_main_8199() -> Result<()> {
+    for (filter, first_text, second_text, message) in SEVERAL_FILES_IN_PLACE {
+        let mut first = NamedTempFile::new()?;
+        write!(first, "{first_text}")?;
+        let mut second = NamedTempFile::new()?;
+        write!(second, "{second_text}")?;
+        let (stdout, stderr, code) = run_yq_files(filter, &[first.path(), second.path()], &["-i"])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.trim_end(), code),
+            ("", format!("Error: {message}").as_str(), 1),
+            "{filter}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(first.path())?,
+            *first_text,
+            "{filter}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(second.path())?,
+            *second_text,
+            "{filter}"
+        );
+    }
     Ok(())
 }
 
