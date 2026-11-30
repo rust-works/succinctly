@@ -238,11 +238,11 @@ back while the machine is new.
 
 `succinctly yq` never runs the machine, and a jq program with no recursive `def`, or one the machine does not run
 yet, runs on the shipped evaluators whatever the variable says. The machine declines a program using a form it does
-not run, among them `?//`, `last(f)`, `input`, `inputs` and `input_line_number`, the path forms (`path`, `paths`,
-`getpath`, `del`, `pick`, `tostream`) and assignments, the regex builtins (`test`, `match`, `capture`, `sub`,
-`gsub`, `scan`, `splits`), some other builtins, such as `sort_by`, `group_by`, `unique`, `min_by`,
-`walk`, `with_entries` and `INDEX`, and a call to a `def` inside a form the machine leaves to the shipped evaluator,
-such as an object constructor, a string interpolation or an index (`.[f]`). The list is not exhaustive:
+not run, among them the path forms (`path`, `paths`, `getpath`, `del`, `pick`, `tostream`) and assignments, and
+some builtins, such as `sort_by`, `group_by`, `unique`, `min_by`, `walk`, `with_entries` and `INDEX`. Since #7977's
+step 7 the machine also runs `?//`, `last(f)`, the regex builtins (`test`, `match`, `capture`, `scan`, `splits`,
+`split/2`, `sub`, `gsub`), `input`, `inputs`, `input_line_number`, and a call to a `def` inside an object
+constructor, a string interpolation, an index (`.[f]`) or a C builtin's argument. The list is not exhaustive:
 `src/jq/path_mode/vm/compile.rs` decides (`declined_anywhere`, `Compiler::leaf`).
 
 ```bash

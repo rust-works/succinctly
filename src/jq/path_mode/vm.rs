@@ -649,6 +649,9 @@ enum Kind {
         made: usize,
         resume: usize,
     },
+    /// `inputs` (#7977 step 7): the next document of the input queue, read when resumed, and
+    /// the address to resume at with it.
+    Inputs(usize),
     /// A leaf's outputs past its first, then the error it ended with, if any.
     Values {
         vals: alloc::vec::IntoIter<OwnedValue>,
@@ -1819,6 +1822,22 @@ impl<'c, 'e> Vm<'c, 'e> {
                 }
                 self.push(range_start(start, &max))?;
             }
+            // The input builtins (#7977 step 7) read the queue the CLI seeded through the reads
+            // the shipped evaluators make, so the machine reads what they would, in jq's order.
+            Insn::Input => {
+                self.data.pop();
+                let doc = super::super::eval::read_input().map_err(raise_eval)?;
+                let doc = self.read_document(doc)?;
+                self.push(doc)?;
+            }
+            Insn::Inputs => {
+                self.data.pop();
+                return self.next_input(pc + 1);
+            }
+            Insn::InputLineNumber => {
+                self.data.pop();
+                self.push(OwnedValue::Int(super::super::eval::input_line_number()))?;
+            }
             Insn::Fork(t) => self.fork(Kind::Branch(*t))?,
             Insn::Jump(t) => return Ok(Flow::Next(*t)),
             Insn::JumpF(t) => {
@@ -2244,6 +2263,31 @@ impl<'c, 'e> Vm<'c, 'e> {
         Ok(Flow::Next(pc + 1))
     }
 
+    /// One output of `inputs` (#7977 step 7), resuming at `resume`: the next document, read now
+    /// and not before, with a fork point that reads the one after it when it is resumed, so a
+    /// consumer that stops (`first(inputs)`, `limit`, a `break`) leaves the rest of the queue to
+    /// later reads and the CLI's own loop, as jq's `inputs` (`try repeat(input) catch ...`) and the
+    /// shipped `each_inputs` do. The end of the queue backtracks, and a parse error is raised here,
+    /// as `inputs` re-raises it (#2961).
+    fn next_input(&mut self, resume: usize) -> Result<Flow, Raise> {
+        let Some(doc) = super::super::eval::read_next_input().map_err(raise_eval)? else {
+            return Ok(Flow::Back);
+        };
+        let doc = self.read_document(doc)?;
+        self.fork(Kind::Inputs(resume))?;
+        self.push(doc)?;
+        Ok(Flow::Next(resume))
+    }
+
+    /// A document `input` or `inputs` read, as the shipped `input` hands one to a leaf
+    /// (`emit_c_builtin`): its keys get storage of their own as the run's input's do
+    /// (`promote_identities`, #7401, #7489), and it is held from here on, as what a leaf built.
+    fn read_document(&mut self, mut doc: OwnedValue) -> Result<OwnedValue, Raise> {
+        doc.promote_identities(self.it.key_ids.get());
+        self.check_leaf(&doc)?;
+        Ok(doc)
+    }
+
     /// `CALL_JQ` / `TAIL_CALL_JQ`: bind the arguments into a new frame and jump to the
     /// callee's entry. A tail call pops the caller's frame first (it holds nothing the callee
     /// refers to, [`compile`]'s `mark_tails`), so a tail loop runs in constant frames. A tail call
@@ -2510,7 +2554,10 @@ impl<'c, 'e> Vm<'c, 'e> {
                     },
                     _ => break,
                 },
-                (Kind::Each { .. } | Kind::Range { .. } | Kind::Values { .. }, None) => break,
+                (
+                    Kind::Each { .. } | Kind::Range { .. } | Kind::Inputs(_) | Kind::Values { .. },
+                    None,
+                ) => break,
                 (_, None) => {}
                 (Kind::TryEnd, Some((id, n))) => raised = Some((id, n + 1)),
                 (Kind::Try(_), Some((id, n))) if n > 0 => raised = Some((id, n - 1)),
@@ -2827,6 +2874,15 @@ impl<'c, 'e> Vm<'c, 'e> {
                         }
                         self.push(number_owned(cur))?;
                         return Ok(Some(resume));
+                    }
+                }
+                Kind::Inputs(resume) => {
+                    if err.is_none() {
+                        match self.next_input(resume) {
+                            Ok(Flow::Next(at)) => return Ok(Some(at)),
+                            Ok(_) => {}
+                            Err(raise) => err = Some(raise),
+                        }
                     }
                 }
                 Kind::Values {

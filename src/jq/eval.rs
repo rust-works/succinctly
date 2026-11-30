@@ -107126,20 +107126,53 @@ fn builtin_input<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>() -> QueryResult
     if let Some(e) = input_builtins_unsupported_in_yq_mode::<S>("input") {
         return QueryResult::Error(e);
     }
+    match read_input() {
+        Ok(doc) => owned_vec_to_result(vec![doc]),
+        Err(error) => QueryResult::Error(error),
+    }
+}
+
+/// One read of `input` (#723), the one both the shipped evaluators' `input` and the call
+/// machine's `INPUT` make (#7977 step 7): the next document; the parse error the stream holds
+/// there, an ordinary catchable error as in jq (#2961); or, once the stream is exhausted, jq's own
+/// `break` error.
+pub(crate) fn read_input() -> Result<OwnedValue, EvalError> {
     #[cfg(feature = "std")]
     {
         match remaining_inputs::pop_input() {
-            InputPop::Document(doc) => owned_vec_to_result(vec![doc]),
-            // An ordinary catchable error, as in jq (#2961).
-            InputPop::ParseError(error) => QueryResult::Error(error),
-            InputPop::Exhausted => QueryResult::Error(EvalError::new("break")),
+            InputPop::Document(doc) => Ok(doc),
+            InputPop::ParseError(error) => Err(error),
+            InputPop::Exhausted => Err(EvalError::new("break")),
         }
     }
     #[cfg(not(feature = "std"))]
     {
-        QueryResult::Error(EvalError::new(
+        Err(EvalError::new(
             "input is not supported in a no_std embedding",
         ))
+    }
+}
+
+/// One read of `inputs` (#723), the one both the shipped evaluators' [`each_inputs`] and the call
+/// machine's `INPUTS` make for each output (#7977 step 7): `Some` document, `None` once the
+/// stream is exhausted, which ends `inputs` cleanly, or a parse error, which `inputs` re-raises
+/// (#2961). jq defines `inputs` as `try repeat(input) catch if . == "break" then empty else error
+/// end`. `no_std` has no queue, so its `inputs` is empty.
+pub(crate) fn read_next_input() -> Result<Option<OwnedValue>, EvalError> {
+    #[cfg(feature = "std")]
+    {
+        match remaining_inputs::pop_input() {
+            InputPop::Document(doc) => Ok(Some(doc)),
+            // jq's `inputs` re-raises anything but `break` (#2961). (No reader queues a
+            // `break` since #7718: jq 1.7.1's `--seq` driver raised one at an empty record in
+            // its last buffer, #5662, and jq 1.8.2's does not.)
+            InputPop::ParseError(error) => Err(error),
+            InputPop::Exhausted => Ok(None),
+        }
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        Ok(None)
     }
 }
 
@@ -107171,30 +107204,20 @@ fn each_inputs<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     if let Some(e) = input_builtins_unsupported_in_yq_mode::<S>("inputs") {
         return Flow::Escaped(Control::Error(e));
     }
-    #[cfg(feature = "std")]
-    {
-        loop {
-            match remaining_inputs::pop_input() {
-                InputPop::Document(doc) => {
-                    if sink(Item::Owned(doc)) == Demand::Stop {
-                        // Nothing was raised before the stop, so there is no
-                        // unreached control to carry forward -- and a trailing
-                        // parse error stays unread, as it does in jq, where
-                        // `first(inputs)` never reaches it (#2961).
-                        return Flow::Stopped { pending: None };
-                    }
+    loop {
+        match read_next_input() {
+            Ok(Some(doc)) => {
+                if sink(Item::Owned(doc)) == Demand::Stop {
+                    // Nothing was raised before the stop, so there is no
+                    // unreached control to carry forward -- and a trailing
+                    // parse error stays unread, as it does in jq, where
+                    // `first(inputs)` never reaches it (#2961).
+                    return Flow::Stopped { pending: None };
                 }
-                // jq's `inputs` re-raises anything but `break` (#2961). (No reader queues a
-                // `break` since #7718: jq 1.7.1's `--seq` driver raised one at an empty record in
-                // its last buffer, #5662, and jq 1.8.2's does not.)
-                InputPop::ParseError(error) => return Flow::Escaped(Control::Error(error)),
-                InputPop::Exhausted => return Flow::Exhausted,
             }
+            Err(error) => return Flow::Escaped(Control::Error(error)),
+            Ok(None) => return Flow::Exhausted,
         }
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        Flow::Exhausted
     }
 }
 
@@ -107227,6 +107250,13 @@ fn builtin_input_line_number<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>() ->
     if let Some(e) = input_builtins_unsupported_in_yq_mode::<S>("input_line_number") {
         return QueryResult::Error(e);
     }
+    QueryResult::Owned(OwnedValue::Int(input_line_number()))
+}
+
+/// What `input_line_number` answers now (#723), for the shipped evaluators' builtin and the call
+/// machine's `INPUT_LINE_NUMBER` alike (#7977 step 7): the line of the most recently read input
+/// document, `0` before anything has been read, and `0` under `no_std`, which has no queue.
+pub(crate) fn input_line_number() -> i64 {
     #[cfg(feature = "std")]
     {
         // #1549: the most recently popped document can carry no real EOF
@@ -107235,12 +107265,11 @@ fn builtin_input_line_number<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>() ->
         // answer for "no line known yet" (`0`, the same value this builtin
         // already reports before anything has been read) instead of the
         // raw sentinel it used to leak.
-        let reported = remaining_inputs::last_line().unwrap_or(0);
-        QueryResult::Owned(OwnedValue::Int(reported as i64))
+        remaining_inputs::last_line().unwrap_or(0) as i64
     }
     #[cfg(not(feature = "std"))]
     {
-        QueryResult::Owned(OwnedValue::Int(0))
+        0
     }
 }
 

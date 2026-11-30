@@ -148,13 +148,24 @@ raw("label_through_def", "def f($n): if $n == 0 then 1, 2, 3 else f($n - 1) end;
 raw("break_out_of_recursion", "def nat: ., (. + 1 | nat); [label $q | 0 | nat | if . > 3 then break $q else . end]")
 raw("last_over_recursion", "def f($n): if $n == 0 then 1, 2 else f($n - 1) end; last(f(3))")
 raw("reduce_over_recursion", "def nat($m): if . < $m then ., (. + 1 | nat($m)) else empty end; reduce (0 | nat(100)) as $x (0; . + $x)")
+# The input builtins (#7977 step 7): the machine reads the queue the shipped evaluators read, one
+# document per read, so a consumer that stops leaves the rest to later reads.
+raw("input_at_depth", "def f($n): if $n == 0 then input else f($n - 1) end; f(2)", stdin="7 8")
+raw("input_at_depth_empty", "def f($n): if $n == 0 then input else f($n - 1) end; f(2)")
+raw("input_recursive_reader", "def r: (input | ., r)? // empty; [r]", stdin="1 2 3")
+raw("input_first_inputs_then_input", "def f($n): if $n == 0 then first(inputs) else f($n - 1) end; f(3), input",
+    stdin="1 2 3")
+raw("input_line_number_recursion", "def f: (input | [., input_line_number], f)?; [f]", stdin="1\n2\n3\n")
+raw("input_exhausted", "def f: input, f; f", stdin="1 2")
+raw("input_parse_error", "def f: (input | ., f); f", stdin="1\n2\n[3")
+raw("inputs_beside_document", "def f($n): if $n == 0 then ., first(inputs) else f($n - 1) end; f(2)",
+    args=("-c",), stdin="1 2 3 4")
 raw("debug_order", "def f($n): if $n == 0 then (1 | debug), (2 | debug) else f($n - 1) end; first(f(2))")
 raw("deep_ok_10000", "def f($n): if $n == 0 then 0 else f($n - 1) + 1 end; f(10000)",
     off_known="the shipped evaluators refuse it at their native-stack floor")
 
 # --- programs the spikes must decline (main answers) ------------------------------
 raw("decl_no_recursion", "def k(f): f * 2; [1, 2] | map(k(.))", route="decline")
-raw("decl_input", "def f($n): if $n == 0 then input else f($n - 1) end; f(2)", route="decline", args=("-c", "-n"))
 raw("decl_path", "def d($n): if $n == 0 then .a else d($n - 1) end; {a: 1} | path(d(3))", route="decline")
 
 # --- the run around the machine: stdin, several documents, exit statuses, flags (#7977 review) ---
