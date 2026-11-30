@@ -69,15 +69,18 @@ fn the_issue_rows_8204() -> Result<()> {
 fn the_first_of_several_different_errors_8204() -> Result<()> {
     assert_once("error(.a|tostring)", &[TWO_DOCS], "1")?;
     assert_once("error(.a|tostring)", &["a: 1\n", "a: 2\n"], "1")?;
+    assert_once("error(.a)", &["a: 1\n---\na: x\n---\na: y\n"], "1")?;
     assert_once(
-        ".a |= (tonumber + 1)",
-        &["a: x\n---\na: y\n"],
-        "cannot convert node value [x] at path a of tag !!str to number",
+        "error(.a)",
+        &["a: x\n", "a: 1\n---\na: x\n---\na: y\n"],
+        "x",
     )
 }
 
 /// Not yq's bytes: `-i` still edits the files that do not fail (#1615), yq none. The errors of
-/// the files after the first failed one go unprinted all the same.
+/// the files after the first failed one go unprinted all the same. (yq words this error
+/// `cannot convert node value [x] at path a of tag !!str to number`; the wording is a separate
+/// difference, unchanged here.)
 #[test]
 fn later_files_are_still_edited_8204() -> Result<()> {
     let (stderr, code, after) = run_inplace(
@@ -87,10 +90,7 @@ fn later_files_are_still_edited_8204() -> Result<()> {
     )?;
     assert_eq!(
         (stderr.as_str(), code),
-        (
-            "Error: cannot convert node value [x] at path a of tag !!str to number\n",
-            1
-        )
+        ("Error: string (\"x\") cannot be parsed as a number\n", 1)
     );
     assert_eq!(after, ["a: 2\n", "a: x\n", "a: 3\n", "a: y\n"]);
     Ok(())
