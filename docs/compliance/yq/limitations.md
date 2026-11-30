@@ -8903,6 +8903,8 @@ These still differ:
   Under `-i` the value's truthiness also decides over several files without `ea`, with an output other than YAML, through `ea`, and for an alias, where this would write other text than yq (`false` for `-o json` over `!foo false`, the target for an alias); those runs leave the files yq writes.
   `ea -e .` over a document whose root has a custom tag over `~` reports no match where yq exits 0.
 - **`-i -e` writes a few files with other text than yq where both find a match**: an alias next to a match (`.[]` over `- &f False` and `- *f`) is written as its target where yq writes `*f`, and `.` over a document that is only `--- !!bool` writes `---` and an empty line where yq writes `---`.
+- **`-o lua` over a custom-tagged value (`a: !foo ~`, `!foo false`, or an alias to one) prints it and exits 0 under `-e .a`**, where yq refuses with `lua encoder NYI -- !foo` and exits 1; before #8181 this exited 1 with `no matches found`.
+- **`.a | parent` after a document's head comment (`--- # c` then `a: !!null ''`) is a null node here**, so `-e -o xml` or `-o props` reports no match and `-i` leaves the file, where yq exits 0 and writes it; before #8181 the encoder counted that null as a match.
 - **Some results that are a match here are none to yq**, and `-i -e` writes them: `.a | not` over an alias or a custom tag over `~`, which `not` reads as `null` or `false` here and yq as a node that is neither.
 - **Without `ea`, a run with a match writes each file back to itself**, where yq writes every result into the first file.
   So a file that matched nothing is rewritten, or emptied, once another file matches, where yq leaves every file after the first as it was.

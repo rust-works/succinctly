@@ -549,3 +549,34 @@ fn jq_exit_status_is_unchanged_8181() -> Result<()> {
     }
     Ok(())
 }
+
+/// Behaviour changes against main recorded in docs/compliance/yq/limitations.md, not yq's answer.
+/// `-o lua` over a custom-tagged `~`: yq refuses with `lua encoder NYI -- !foo` and exits 1; this
+/// prints `return nil;` and, since the node is a match, exits 0 (main exited 1 with no match).
+#[test]
+fn lua_over_a_custom_tag_is_a_match_here_where_yq_refuses_8181() -> Result<()> {
+    let run = run(
+        &["-e", "-o", "lua", ".a", "f.yaml"],
+        &[("f.yaml", "a: !foo ~\n")],
+    )?;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(run.stdout, "return nil;\n");
+    assert_eq!(run.stderr, "");
+    Ok(())
+}
+
+/// `parent` after a document's head comment answers a null node here, so `-i -e -o xml '.a | parent'`
+/// reports no match and leaves the file, where yq reads the document, exits 0 and writes it (main
+/// counted the null as a match through the encoder).
+#[test]
+fn parent_after_a_document_comment_is_no_match_here_8181() -> Result<()> {
+    const DOC: &str = "--- # c\na: !!null ''\n";
+    let run = run(
+        &["-e", "-i", "-o", "xml", ".a | parent", "f.yaml"],
+        &[("f.yaml", DOC)],
+    )?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert_eq!(run.stderr, NO_MATCH);
+    assert_eq!(run.read("f.yaml")?, DOC);
+    Ok(())
+}
