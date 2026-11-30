@@ -4055,7 +4055,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
 
     /// In yq mode, refuse a block mapping or sequence that starts on the first document's `---` line
     /// of a stream yq reads with no header slurp ([`Self::yq_no_head`]: after a byte-order mark,
-    /// under `--header-preprocess=false`, or a front matter read so, #8253). The slurp takes the
+    /// under `--header-preprocess=false`, a later file of `--eval-all`, or a front matter read so,
+    /// #8253). The slurp takes the
     /// marker out of what go-yaml reads, so `--- a: 1` is `{"a": 1}` at the top of an input, but
     /// without it go-yaml refuses a collection on a marker line, as it does `<BOM>--- a: 1`
     /// (`mapping values are not allowed in this context`), `<BOM>--- - x` and `<BOM>--- ? a`.
