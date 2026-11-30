@@ -36,7 +36,10 @@ pub(super) fn supported(expr: &Expr) -> bool {
             .spelled_int_bracket()
             .is_some_and(|(target, ..)| supported(target)),
         Expr::Paren(inner) => supported(inner),
-        Expr::Pipe(parts) => parts.iter().all(supported),
+        // #8140: the value writes of a split comma target may go past a slice.
+        Expr::Pipe(parts) => parts
+            .iter()
+            .all(|part| supported(part) || (sliced_write(part) && parts.iter().any(split_rename))),
         Expr::Arithmetic {
             op, left, right, ..
         } => plain_op(op) && supported(left) && supported(right),
@@ -63,10 +66,7 @@ pub(super) fn supported(expr: &Expr) -> bool {
                 && compound_as_arithmetic(op).is_some_and(|op| plain_op(&op))
                 && supported(value)
         }
-        Expr::Assign { path, value } => {
-            (static_path(path) && supported(value))
-                || (sliced_path(path) && is_closed_literal(value))
-        }
+        Expr::Assign { path, value } => static_path(path) && supported(value),
         // #6089: a key rename, whose target is a path and whose new name is a supported expression.
         // #8140: the rename half of a split comma target names a path per branch.
         Expr::MetaAssign {
@@ -85,10 +85,7 @@ pub(super) fn supported(expr: &Expr) -> bool {
                 })
                 && supported(value)
         }
-        Expr::Update { path, filter } => {
-            (static_path(path) && supported(filter))
-                || (sliced_path(path) && is_closed_literal(filter))
-        }
+        Expr::Update { path, filter } => static_path(path) && supported(filter),
         _ => false,
     }
 }
@@ -272,6 +269,31 @@ fn rename_target(expr: &Expr) -> bool {
         Expr::IndexExpr { target, key } => literal_key(key) && rename_target(target),
         Expr::Pipe(parts) => parts.iter().all(rename_target),
         Expr::Paren(inner) => rename_target(inner),
+        _ => false,
+    }
+}
+
+/// The rename half of a comma target the parser split into value writes and a rename (#8140).
+fn split_rename(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::MetaAssign {
+            target,
+            slot: MetaSlot::KeyName,
+            ..
+        } if target.is_split_key_rename()
+    )
+}
+
+/// A value write of a split comma target past a slice (#8140): `PATH = LITERAL` or `PATH |=
+/// LITERAL`, `PATH` a [`sliced_path`].
+fn sliced_write(expr: &Expr) -> bool {
+    match expr {
+        Expr::Assign { path, value }
+        | Expr::Update {
+            path,
+            filter: value,
+        } => sliced_path(path) && is_closed_literal(value),
         _ => false,
     }
 }
