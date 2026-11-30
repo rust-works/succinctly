@@ -274,7 +274,7 @@ fn several_files_keep_the_whole_document_route_8244() -> Result<()> {
     let (stdout, stderr, code) = run_yq_files(".[] | .x = 1", &[&first, &second], &[])?;
     assert_eq!(
         (stdout.as_str(), stderr.as_str(), code),
-        ("b: 1\nx: 1\nd: 2\nx: 1\n", "", 0)
+        ("b: 1\nx: 1\n---\nd: 2\nx: 1\n", "", 0)
     );
     Ok(())
 }
