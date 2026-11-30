@@ -8911,10 +8911,16 @@ yq replaces the file only when the run succeeded, and under `-e` a run that prin
 `tests/yq_cli/i8171.rs` pins the rows captured from yq v4.53.3.
 These still differ:
 
-- **Some results yq counts as a match are no match here.**
-  yq reads the node it prints, so `False`, `FALSE`, `!!bool no`, `false` or `~` under a custom tag, and an alias to `false` or `null` are matches to it.
-  `-e` here reads the value, so `yq -i -e .a` over `a: False` reports no match and leaves the file, where yq exits 0 and writes `False` over it.
-- **Some results that are a match here are none to yq**, and `-i -e` writes them: `.a | not` over an alias or a custom tag over `~`, and `-p xml` reads of an empty element (`.a` over `<a/>`) or of an unclosed one (`select(true)` over `<a>`).
+- **`-e` reads the printed node by yq's rule only for a program that only navigates** ([#8181](https://github.com/rust-works/succinctly/issues/8181)).
+  yq counts every node it prints but a `!!null` one and a `!!bool` one whose text is `false`, so `False`, `FALSE`, `!!bool no`, `false` or `~` under a custom tag, and an alias node are matches to it.
+  `tests/yq_cli/i8181.rs` pins the rows captured from yq v4.53.3.
+  A program that does more than navigate keeps the value's truthiness, because it can keep a node yq drops (`select(. == false)` keeps `False` here and not in yq), and the rule would then write that file; so `-e '.a, false'` over `a: False` reports no match where yq exits 0.
+  Under `-i` the value's truthiness also decides over several files without `ea`, with an output other than YAML, through `ea`, and for an alias, where this would write other text than yq (`false` for `-o json` over `!foo false`, the target for an alias); those runs leave the files yq writes.
+  `ea -e .` over a document whose root has a custom tag over `~` reports no match where yq exits 0.
+- **`-i -e` writes a few files with other text than yq where both find a match**: an alias next to a match (`.[]` over `- &f False` and `- *f`) is written as its target where yq writes `*f`, and `.` over a document that is only `--- !!bool` writes `---` and an empty line where yq writes `---`.
+- **`-o lua` over a custom-tagged value (`a: !foo ~`, `!foo false`, or an alias to one) prints it and exits 0 under `-e .a`**, where yq refuses with `lua encoder NYI -- !foo` and exits 1; before #8181 this exited 1 with `no matches found`.
+- **`.a | parent` after a document's head comment (`--- # c` then `a: !!null ''`) is a null node here**, so `-e -o xml` or `-o props` reports no match and `-i` leaves the file, where yq exits 0 and writes it; before #8181 the encoder counted that null as a match.
+- **Some results that are a match here are none to yq**, and `-i -e` writes them: `.a | not` over an alias or a custom tag over `~`, which `not` reads as `null` or `false` here and yq as a node that is neither.
 - **Without `ea`, a run with a match writes each file back to itself**, where yq writes every result into the first file.
   So a file that matched nothing is rewritten, or emptied, once another file matches, where yq leaves every file after the first as it was.
   A file read before the first match is written when the match comes, and not at all if none does.

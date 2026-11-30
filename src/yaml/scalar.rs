@@ -851,6 +851,24 @@ pub fn is_non_specific_tag(tag: &str) -> bool {
     matches!(tag, "!" | "!<!>")
 }
 
+/// Whether yq's `-e` reads a printed node with this text and explicit tag as no match (#8181).
+///
+/// yq v4.53.3 counts every printed node but a `!!null` one and a `!!bool` one whose text is
+/// `false`. `None` when `tag` is no core `null` or `bool` tag, in the `!!` or the verbatim
+/// `!<tag:yaml.org,2002:...>` spelling: a custom tag (`!foo false`) is a match whatever its text.
+#[must_use]
+pub fn yq_tagged_no_match(text: &str, tag: &str) -> Option<bool> {
+    let name = tag
+        .strip_prefix("!<tag:yaml.org,2002:")
+        .and_then(|rest| rest.strip_suffix('>'))
+        .or_else(|| tag.strip_prefix("!!"))?;
+    match name {
+        "null" => Some(true),
+        "bool" => Some(text == "false"),
+        _ => None,
+    }
+}
+
 /// Force-resolves a scalar's value under an explicit YAML tag.
 ///
 /// Handles the 5 core-schema tags (`!!str`, `!!null`, `!!bool`, `!!int`,
@@ -1905,6 +1923,36 @@ mod tests {
         assert_eq!(
             preservable_float_literal_text(&format!("{long}.")),
             Some(format!("{long}.0"))
+        );
+    }
+
+    /// #8181: yq's `-e` tag rule, in the `!!` and the verbatim spelling of the core tags.
+    #[test]
+    fn yq_tagged_no_match_reads_the_core_null_and_bool_tags_8181() {
+        assert_eq!(yq_tagged_no_match("x", "!!null"), Some(true));
+        assert_eq!(
+            yq_tagged_no_match("", "!<tag:yaml.org,2002:null>"),
+            Some(true)
+        );
+        assert_eq!(yq_tagged_no_match("false", "!!bool"), Some(true));
+        assert_eq!(
+            yq_tagged_no_match("false", "!<tag:yaml.org,2002:bool>"),
+            Some(true)
+        );
+        assert_eq!(yq_tagged_no_match("False", "!!bool"), Some(false));
+        assert_eq!(
+            yq_tagged_no_match("no", "!<tag:yaml.org,2002:bool>"),
+            Some(false)
+        );
+        assert_eq!(yq_tagged_no_match("false", "!!str"), None);
+        assert_eq!(
+            yq_tagged_no_match("false", "!<tag:yaml.org,2002:str>"),
+            None
+        );
+        assert_eq!(yq_tagged_no_match("false", "!foo"), None);
+        assert_eq!(
+            yq_tagged_no_match("false", "!<tag:yaml.org,2002:bool"),
+            None
         );
     }
 }
