@@ -26740,17 +26740,33 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
     // has been tried: no document is written when it is.
     let mut list_raises = false;
     let mut written: Vec<YqContextItem<V>> = vec_with_capacity(context.len());
-    // #8149: the assignment with `.` for its right side, for a document whose left side names no
-    // path (and did not raise doing so). yq evaluates no right side for it, so the list's error is
-    // not this document's to raise; it is the document as its left side leaves it (`.zz[]`
-    // creates `zz: []`, `(.c | select(.))` creates `c: null`), which this run answers.
-    let untargeted = list_error.as_ref().map(|_| assignment_of_identity(stage));
+    // #8149: the assignment with `.` for its right side, for a document whose left side selects
+    // nothing: it names no path and answers no value, neither raising. yq evaluates no right side
+    // for it, so the list's error is not this document's to raise; it is the document as its left
+    // side leaves it (`.zz[]` creates `zz: []`, `(.c | select(.))` creates `c: null`), which this
+    // run answers. A left side that answers a node without a path (`(.b | tag)`, `(.a | parent)`)
+    // has a target in yq, which raises, and one with an effect or one that reads the input state
+    // could select differently when run again: both keep the route they had.
+    let untargeted = list_error
+        .as_ref()
+        .filter(|_| !left_side_has_an_effect(path))
+        .map(|_| assignment_of_identity(stage));
     for (item, took) in context.iter().zip(created) {
         let alone = alone_of(item);
         let without_target = |paths: Option<bool>| {
             let untargeted = untargeted
                 .as_ref()
                 .filter(|_| took && paths == Some(false))?;
+            let selects_nothing = collect_yq_context::<S, V>(
+                core::slice::from_ref(path),
+                core::slice::from_ref(&alone),
+                false,
+                cur,
+            )
+            .is_ok_and(|values| values.is_empty());
+            if !selects_nothing {
+                return None;
+            }
             collect_yq_context::<S, V>(
                 core::slice::from_ref(untargeted),
                 core::slice::from_ref(&alone),
@@ -26832,6 +26848,30 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
         Some(list_error) if list_raises => Err(Flow::Escaped(list_error)),
         _ => Ok(written),
     }
+}
+
+/// Whether `path`, an assignment's left side, holds an effect or reads the input state or the
+/// clock (#8149): [`assign_together`] runs such a left side only as it did before.
+fn left_side_has_an_effect(path: &Expr) -> bool {
+    crate::jq::walk::any_subexpr(path, &mut |e| {
+        matches!(
+            e,
+            Expr::Builtin(
+                Builtin::Debug
+                    | Builtin::DebugMsg(_)
+                    | Builtin::Stderr
+                    | Builtin::Input
+                    | Builtin::Inputs
+                    | Builtin::Halt
+                    | Builtin::HaltError
+                    | Builtin::HaltErrorCode(_)
+                    | Builtin::InputLineNumber
+                    | Builtin::InputFilename
+                    | Builtin::Now
+                    | Builtin::System(..)
+            ) | Expr::NamespacedCall { .. }
+        )
+    })
 }
 
 /// `stage`, an assignment [`assign_together`] runs, with `.` for its right side (#8149).
