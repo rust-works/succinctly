@@ -10,7 +10,7 @@ use alloc::collections::BTreeSet;
 use proptest::prelude::*;
 
 /// Every instruction, by [`compile::insn_name`].
-const INSTRUCTIONS: [&str; 42] = [
+const INSTRUCTIONS: [&str; 43] = [
     "Dup",
     "DupN",
     "Pop",
@@ -48,6 +48,7 @@ const INSTRUCTIONS: [&str; 42] = [
     "Negate",
     "Index",
     "IndexK",
+    "Insert",
     "Raise",
     "SetPath",
     "Call",
@@ -116,6 +117,10 @@ const INSTRUCTION_ROWS: &[(&str, &[&str])] = &[
     (
         "def r($n): if $n <= 0 then . else r($n - 1) end; [[1], [[2]]] | [.[] | r(1) as [[$a]] ?// [$b] | [$a, $b]]",
         &["[[null,1],[2,null]]"],
+    ),
+    (
+        r#"def r($n): if $n <= 0 then . else r($n - 1) end; [{a: r(1), b: 2}, "\(r(1))", ([5, 6] | .[r(0) | 0]), ([5, 6, 7] | .[r(0) | 1:]), ("ab" | ltrimstr("\(r(0) | .[0:1])"))]"#,
+        &[r#"[{"a":null,"b":2},"null",5,[6,7],"b"]"#],
     ),
 ];
 
@@ -723,20 +728,46 @@ fn ranges_first_output_negates_as_jqs_7977() {
 
 /// A leaf runs to its end before its first output is used, so one that can answer more than once
 /// may not hold `debug` or `stderr` (#7977 review): the effect of a later output would fire past
-/// a consumer that stops, and before the consumer saw the earlier one. The machine declines
-/// such a program; `debug` alone, which answers once, is still a leaf.
+/// a consumer that stops, and before the consumer saw the earlier one. The machine declined an
+/// object constructor, a string interpolation or an index holding such a subtree until step 7,
+/// which runs them as jq's code, each operand on the machine one output at a time, so the effect
+/// fires where jq's does (`tests/jq_cli/i7977_step7_call_args.rs` pins the order of the effects'
+/// writes against jq); `debug` alone, which answers once, is still a leaf.
 #[test]
 fn a_side_effect_never_runs_inside_a_leaf_that_answers_twice_7977() {
-    for filter in [
-        "def f($n): if $n == 0 then {a: ((1,2) | debug)} else f($n - 1) end; first(f(2))",
-        "def r: if false then r else . end; first({a: (1, (2|debug))})",
-        r#"def r: if false then r else . end; "\((1,2)|stderr)""#,
-        "def r: if false then r else . end; [5,6] | .[((0,1)|debug)]",
+    for (filter, want) in [
+        (
+            "def f($n): if $n == 0 then {a: ((1,2) | debug)} else f($n - 1) end; first(f(2))",
+            &[r#"{"a":1}"#][..],
+        ),
+        (
+            "def r: if false then r else . end; first({a: (1, (2|debug))})",
+            &[r#"{"a":1}"#],
+        ),
+        (
+            r#"def r: if false then r else . end; "\((1,2)|stderr)""#,
+            &[r#""1""#, r#""2""#],
+        ),
+        (
+            "def r: if false then r else . end; [5,6] | .[((0,1)|debug)]",
+            &["5", "6"],
+        ),
         // `halt_error/1` writes its message when it runs (#7977 re-review).
-        r#"def r: if false then r else . end; first({a: (1, ("bye\n" | halt_error(1)))})"#,
-        r#"def r: if false then r else . end; first("\(1, ("bye\n" | halt_error(1)))")"#,
+        (
+            r#"def r: if false then r else . end; first({a: (1, ("bye\n" | halt_error(1)))})"#,
+            &[r#"{"a":1}"#],
+        ),
+        (
+            r#"def r: if false then r else . end; first("\(1, ("bye\n" | halt_error(1)))")"#,
+            &[r#""1""#],
+        ),
     ] {
-        assert!(declines(filter), "declines {filter}");
+        assert_eq!(machine(filter), ok(want), "{filter}");
+        let own = own_instructions(filter);
+        assert!(
+            own.contains("Insert") || own.contains("Store") || own.contains("Index"),
+            "{filter}: {own:?}"
+        );
     }
     // `?` and unary `-` over such a subtree compile natively instead, outputs one at a time.
     for filter in [
@@ -930,9 +961,8 @@ fn the_router_takes_recursive_programs_and_declines_the_rest_7977() {
         "def f($n): if $n == 0 then input else f($n - 1) end; f(2)",
         "def d($n): if $n == 0 then .a else d($n - 1) end; {a: 1} | path(d(3))",
         "def f($n): if $n == 0 then . else f($n - 1) end; {a: 1} | .a |= f(2)",
-        // A call inside an object constructor or a string interpolation.
-        "def f($n): if $n == 0 then 1 else f($n - 1) end; {a: f(2)}",
-        r#"def f($n): if $n == 0 then 1 else f($n - 1) end; "\(f(2))""#,
+        // A prelude body that hands a C helper a closure (`sub`'s replacement).
+        r#"def f($n): if $n == 0 then "b" else f($n - 1) end; "a" | sub("a"; f(2))"#,
     ] {
         assert!(decide(&program(filter)).is_none(), "declines {filter}");
     }
@@ -1032,6 +1062,34 @@ fn last_runs_on_the_machine_as_jq_does_7977() {
     let around_a_call =
         own_instructions("def f($n): if $n == 0 then 1, 2 else f($n - 1) end; last(f(3))");
     assert!(around_a_call.contains("JumpIfSet"), "{around_a_call:?}");
+}
+
+/// #7977 step 7: the router takes a recursive call inside an object constructor (a value or a
+/// computed key), a string interpolation (with a format or without), an index, a slice (and
+/// their `?` forms) and a C builtin's argument, a constructed one included, which the parser
+/// leaves in place (`contains([f])`).
+#[test]
+fn the_router_takes_calls_inside_constructors_interpolations_indexes_and_builtin_args_7977() {
+    const F: &str = "def f($n): if $n == 0 then 1 else f($n - 1) end; ";
+    for filter in [
+        "{a: f(2)}",
+        "{(f(2) | tostring): 1}",
+        "{a: 1, b: {c: [f(2)]}}",
+        r#""\(f(2))""#,
+        r#"@base64 "x\(f(2))y""#,
+        "[1, 2] | .[f(2)]",
+        "[1, 2] | .[f(2)]?",
+        "[1, 2, 3] | .[f(2):]",
+        "[1, 2, 3] | .[:f(2)]?",
+        "[1] | contains([f(2)])",
+        r#""1a" | ltrimstr("\(f(2))")"#,
+        "pow(f(2); 2)",
+        "error({m: f(2)})",
+    ] {
+        let filter = format!("{F}{filter}");
+        assert!(!declines(&filter), "declines {filter}");
+        assert!(decide(&program(&filter)).is_some(), "takes {filter}");
+    }
 }
 
 /// #7977 step 5: a pinned program is decided and compiled once, as its route is pinned, and every
@@ -2515,6 +2573,40 @@ fn a_collected_generator_is_one_leaf_and_a_stoppable_one_is_not_7977() {
     }
 }
 
+/// #7977 step 7: an object constructor, a string interpolation, an index, a slice and a C
+/// builtin that hold no call are still one leaf each, as step 3 made them; the same nodes holding
+/// a call run as jq's code for them (`INSERT`, operands stored for the call's leaf). Both answer
+/// as jq 1.7.1 does.
+#[test]
+fn a_call_free_constructor_is_still_one_leaf_7977() {
+    const R: &str = "def r: if false then r else . end; ";
+    const INPUT: &str = r#"{"a":1,"k":"a","x":[1,2]} | "#;
+    let free = r#"[{a: 1, b: .x}, "\(.a)-\(.k)", .[.k], .x[.a:], ("ab" | ltrimstr("\(.[0:1])")), {(.k): [.x[]?]}]"#;
+    let filter = format!("{R}{INPUT}{free}");
+    assert_eq!(
+        machine(&filter),
+        ok(&[r#"[{"a":1,"b":[1,2]},"1-a",1,[2],"b",{"a":[1,2]}]"#]),
+        "{filter}"
+    );
+    let own = own_instructions(&filter);
+    assert!(
+        own.contains("Leaf") && !own.contains("Insert") && !own.contains("Store"),
+        "{filter}: {own:?}"
+    );
+    let called = r#"[{a: r, b: (.x | r)}, "\(r | .a)", .[r | .k], .x[r | .a:], ("ab" | ltrimstr("\(r | .[0:1])")), {(r | .k): [.x[] | r]}]"#;
+    let filter = format!("{R}{INPUT}{called}");
+    assert_eq!(
+        machine(&filter),
+        ok(&[r#"[{"a":{"a":1,"k":"a","x":[1,2]},"b":[1,2]},"1",1,[2],"b",{"a":[1,2]}]"#]),
+        "{filter}"
+    );
+    let own = own_instructions(&filter);
+    assert!(
+        own.contains("Insert") && own.contains("Store") && own.contains("Kill"),
+        "{filter}: {own:?}"
+    );
+}
+
 /// A leaf reads its free variables from the slots where they are (#7977 step 3), at any level
 /// out, under a name the leaf binds again itself, and from a definition's `$` parameter. Every
 /// answer is jq 1.7.1's.
@@ -2899,6 +2991,94 @@ proptest! {
         }
         // The wide rule declines nothing step 1's took.
         prop_assert!(narrow.is_err() || wide.is_ok(), "{}", filter);
+    }
+}
+
+/// Programs with recursive calls (answering once, twice, an error or nothing) inside object
+/// constructors (values and computed keys), string interpolations, indexes, slices and C builtin
+/// arguments, under the consumers that stop or catch them (#7977 step 7).
+fn call_node_program() -> impl Strategy<Value = String> {
+    const DEFS: &str = r#"def f: if . > 0 then . - 1 | f else "s" end; def g: if . > 0 then (. - 1 | g), . else (0, 1) end; def e: if . > 0 then . - 1 | e else error("boom") end; def z: if . > 0 then . - 1 | z else empty end; "#;
+    let term = || {
+        prop_oneof![
+            Just("(2 | f)"),
+            Just("(1 | g)"),
+            Just("(1 | e)"),
+            Just("(1 | z)"),
+            Just("first(1 | g)"),
+            Just("((1 | e)?)"),
+            Just(r#"("a", 1)"#),
+            Just(r#""s""#),
+            Just("0"),
+            Just("null"),
+        ]
+    };
+    let node = prop_oneof![
+        Just("{a: X, b: Y}"),
+        Just("{(X | tostring): Y}"),
+        Just("{(X): 1}"),
+        Just(r#""<\(X)|\(Y)>""#),
+        Just(r#"@json "\(X)\(Y)""#),
+        Just("[10, 20, 30] | .[X]"),
+        Just(r#"{"s": 1, "a": 2} | .[X]?"#),
+        Just("[10, 20, 30, 40] | .[X:Y]"),
+        Just("[10, 20, 30] | .[X:]?"),
+        Just(r#""sab" | ltrimstr("\(X)")"#),
+        Just(r#"["s", 1] | contains([X])"#),
+        Just(r#"{"s": 1} | has([X][0])"#),
+    ];
+    let wrap = prop_oneof![
+        Just("[N]"),
+        Just("first(N)"),
+        Just("[limit(2; N)]"),
+        Just("[(N)?]"),
+        Just("try (N) catch ."),
+        Just("[N] | length"),
+    ];
+    (node, wrap, term(), term()).prop_map(|(n, w, x, y)| {
+        let body = n.replace('X', x).replace('Y', y);
+        format!("{DEFS}{}", w.replace('N', &body))
+    })
+}
+
+/// What the path-mode interpreter, the machine's leaf evaluator, answers for `filter` on `null`:
+/// an independent evaluator of the same program, calls included (`None`: one it does not run).
+fn interpreted(filter: &str) -> Option<Answer> {
+    let run = super::super::run(filter, OwnedValue::Null).ok()?;
+    let error = match run.outcome {
+        Outcome::Done => None,
+        Outcome::Error(error) => Some(match error.payload() {
+            OwnedValue::String(s) => s.as_str().to_string(),
+            other => other.to_json_jq_preserve(),
+        }),
+        Outcome::Halt(_) | Outcome::Unsupported(_) => return None,
+    };
+    Some(Answer {
+        outputs: run
+            .outputs
+            .iter()
+            .map(|v| v.to_json_jq_preserve())
+            .collect(),
+        error,
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// A call inside an object constructor, an interpolation, an index, a slice or a C builtin's
+    /// argument (#7977 step 7) answers as the interpreter does: jq's order of the operands'
+    /// product, its errors, `empty`, `?`, `first` and `limit` (the CLI corpus checks the same
+    /// shapes against jq 1.7.1 itself).
+    #[test]
+    fn calls_inside_constructors_answer_as_the_interpreter_7977(filter in call_node_program()) {
+        // A constant key that is not a string is a compile error (`{(0): 1}`), in jq too.
+        prop_assume!(super::super::compile(&filter).is_ok());
+        let machine = machine_compiled(SHIPPED, &filter, true);
+        prop_assert!(machine.is_ok(), "declines {}", filter);
+        if let (Ok(machine), Some(interpreted)) = (machine, interpreted(&filter)) {
+            prop_assert_eq!(machine, interpreted, "{}", filter);
+        }
     }
 }
 

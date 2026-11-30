@@ -25,6 +25,7 @@
 //! The compiler is also the router's decliner: a program it returns `Err` for runs on the
 //! shipped routes, so what the machine runs has one definition.
 
+use super::super::super::expr::ObjectEntry;
 use super::super::*;
 use alloc::collections::BTreeSet;
 
@@ -149,6 +150,9 @@ pub(super) enum Insn {
     Index,
     /// `[c] -> [c[k]]`.
     IndexK(u32),
+    /// `INSERT`: `[obj, k, v, in] -> [obj', in]`, the object with `k` set to `v`; a key that is
+    /// not a string raises `Cannot use <type> (<v>) as object key` (`gen_dictpair`).
+    Insert,
     /// `[v] -> raise error(v)`.
     Raise,
     /// `CALL_BUILTIN` of `setpath`: `[value, path, in] -> [in']`, the input moved in, so a
@@ -221,6 +225,7 @@ impl Insn {
             | Self::LoadAcc(_)
             | Self::Index
             | Self::IndexK(_)
+            | Self::Insert
             | Self::Raise
             | Self::SetPath
             | Self::Call { .. }
@@ -272,6 +277,7 @@ pub(super) fn insn_name(insn: &Insn) -> &'static str {
         Insn::Negate => "Negate",
         Insn::Index => "Index",
         Insn::IndexK(_) => "IndexK",
+        Insn::Insert => "Insert",
         Insn::Raise => "Raise",
         Insn::SetPath => "SetPath",
         Insn::Call { .. } => "Call",
@@ -706,6 +712,27 @@ fn is_effect(e: &Expr) -> bool {
     )
 }
 
+/// Whether an object constructor, a string interpolation, an index, a slice or a C builtin runs
+/// as jq's code for it, its operands on the machine (#7977 step 7): when it is no leaf even
+/// under step 3's rule ([`is_leaf`] with `wide`), so that a node that can be one leaf always is,
+/// and step 1's narrower leaves (a test's build) decline what step 3's take.
+fn constructs(e: &Expr) -> bool {
+    !is_leaf(e, true)
+}
+
+/// Whether an operand of a C function call must run on the machine before the call runs as a
+/// leaf ([`Compiler::over_values`]): it holds what a leaf may not ([`blocked_in_leaf`]), or a side
+/// effect, which the call's leaf would hold beside its own work.
+fn runs_on_machine(operand: &Expr, wide: bool) -> bool {
+    blocked_in_leaf(operand, false, wide) || any_subexpr(operand, &mut is_effect)
+}
+
+/// The variable a leaf reads operand `i` of a C function call from ([`Compiler::over_values`]).
+/// It starts with `%`, which no jq variable name can, so it never meets a program's own.
+fn operand_var(i: usize) -> String {
+    format!("%operand{i}")
+}
+
 /// Names a leaf binds inside itself, and the names it reads.
 fn leaf_names(e: &Expr) -> (Vec<String>, Vec<String>) {
     let mut inside: Vec<String> = Vec::new();
@@ -1071,28 +1098,211 @@ impl<'e> Compiler<'_, 'e> {
 
     /// `e` as a [`Insn::Leaf`], its free variables resolved to slots.
     fn leaf(&mut self, e: &'e Expr) -> C {
-        if !is_leaf(e, self.wide) {
+        self.leaf_over(e.clone(), &[])
+    }
+
+    /// `e`, a copy that may read the operand variables `operands` ([`operand_var`]'s names, each
+    /// with the local slot holding its value), as a [`Insn::Leaf`], its other free variables
+    /// resolved to slots.
+    fn leaf_over(&mut self, e: Expr, operands: &[(String, u16)]) -> C {
+        if !is_leaf(&e, self.wide) {
             return Err(format!(
                 "a call, a generator the machine runs, or a side effect inside {}",
-                variant_name(e)
+                variant_name(&e)
             ));
         }
-        let (inside, read) = leaf_names(e);
+        let (inside, read) = leaf_names(&e);
         let mut vars = Vec::new();
         for name in &read {
+            if let Some((name, s)) = operands.iter().find(|(n, _)| n == name) {
+                vars.push((name.as_str().into(), 0, *s));
+                continue;
+            }
             match self.find_var_named(name) {
                 Some((name, level, idx)) => vars.push((name.into(), level, idx)),
                 None if inside.contains(name) => {}
                 None => return Err(format!("${name} is not bound")),
             }
         }
-        self.code.leaves.push(LeafCode {
-            expr: e.clone(),
-            vars,
-        });
+        self.code.leaves.push(LeafCode { expr: e, vars });
         let k = (self.code.leaves.len() - 1) as u32;
         self.emit(Insn::Leaf(k));
         Ok(())
+    }
+
+    /// A node jq runs as a C function over subexps (`CALL_BUILTIN`, #7977 step 7), when one of
+    /// its `operands` is what no leaf may hold ([`runs_on_machine`]): from the outermost loop
+    /// in, each operand down to the innermost such one runs on the machine as a subexp into a
+    /// new slot, and then the node runs as one leaf, `template`, reading those operands from
+    /// their slots (`place(template, i, var)` puts operand `i`'s variable where it was). It is
+    /// the parser's `bind_value_args` rewrite, `b as $b | a as $a | B($a; $b)`: an operand
+    /// inside the innermost bound one stays in the leaf, which runs it once per combination of
+    /// the bound ones, as jq does.
+    fn over_values(
+        &mut self,
+        operands: &[&'e Expr],
+        mut template: Expr,
+        place: impl Fn(&mut Expr, usize, Expr),
+    ) -> C {
+        let wide = self.wide;
+        let Some(innermost) = operands.iter().rposition(|o| runs_on_machine(o, wide)) else {
+            return self.leaf_over(template, &[]);
+        };
+        let mut bound = Vec::new();
+        for (i, operand) in operands[..=innermost].iter().enumerate() {
+            self.emit(Insn::Dup);
+            self.expr(operand)?;
+            let s = self.slot()?;
+            self.emit(Insn::Store(s));
+            let name = operand_var(i);
+            place(&mut template, i, Expr::Var(name.clone()));
+            bound.push((name, s));
+        }
+        self.leaf_over(template, &bound)?;
+        for (_, s) in bound {
+            self.emit(Insn::Kill(s));
+        }
+        Ok(())
+    }
+
+    /// A C builtin whose value arguments ([`Builtin::value_args_mut`], in jq's nesting order)
+    /// hold what no leaf may: [`Self::over_values`] over them.
+    fn c_call(&mut self, b: &'e Builtin) -> C {
+        let mut copy = b.clone();
+        // The arguments of `b` itself at the positions `value_args_mut` names in the copy: the
+        // machine compiles the program's own nodes, whose addresses its last-use marks key.
+        let order: Vec<*const Expr> = copy
+            .value_args_mut()
+            .into_iter()
+            .map(|arg| &*arg as *const Expr)
+            .collect();
+        let copied = builtin_args(&copy);
+        let originals = builtin_args(b);
+        let operands: Vec<&'e Expr> = order
+            .iter()
+            .filter_map(|&at| copied.iter().position(|arg| core::ptr::eq(*arg, at)))
+            .map(|i| originals[i])
+            .collect();
+        if operands.len() != order.len() {
+            return Err(String::from("a builtin argument out of place"));
+        }
+        self.over_values(&operands, Expr::Builtin(copy), |t, i, var| {
+            if let Expr::Builtin(b) = t {
+                if let Some(arg) = b.value_args_mut().into_iter().nth(i) {
+                    *arg = var;
+                }
+            }
+        })
+    }
+
+    /// String interpolation, `"a\(E)b"`: jq's parser builds it as `_plus` of each slot's
+    /// `format` (the prefix's format, which the parser already put in each slot) onto the text
+    /// before it, so the last slot is the outermost loop ([`Self::over_values`]).
+    fn interpolation(&mut self, parts: &'e [StringPart]) -> C {
+        let slots: Vec<(usize, &'e Expr)> = parts
+            .iter()
+            .enumerate()
+            .rev()
+            .filter_map(|(at, part)| match part {
+                StringPart::Expr(slot) => Some((at, &**slot)),
+                StringPart::Literal(_) => None,
+            })
+            .collect();
+        let operands: Vec<&'e Expr> = slots.iter().map(|&(_, slot)| slot).collect();
+        let template = Expr::StringInterpolation(parts.to_vec());
+        self.over_values(&operands, template, |t, i, var| {
+            if let Expr::StringInterpolation(parts) = t {
+                parts[slots[i].0] = StringPart::Expr(Box::new(var));
+            }
+        })
+    }
+
+    /// `{}` as a subexp below the input: `[in] -> [{}, in]`, where `INSERT` builds on it.
+    fn empty_object(&mut self) {
+        let empty = self.konst(OwnedValue::Object(FieldMap::new().into()));
+        self.emit(Insn::Dup);
+        self.emit(Insn::Const(empty));
+        self.emit(Insn::Swap);
+    }
+
+    /// `gen_dictpair` per entry after a subexp of `{}`: the key and then the value, each a
+    /// subexp, then `INSERT`, the earlier entries the outer loops; the input is popped at the end.
+    fn object(&mut self, entries: &'e [ObjectEntry]) -> C {
+        self.empty_object();
+        for entry in entries {
+            self.emit(Insn::Dup);
+            match &entry.key {
+                ObjectKey::Literal(name) => {
+                    let k = self.konst(string(name));
+                    self.emit(Insn::Const(k));
+                }
+                ObjectKey::Expr(key) => self.expr(key)?,
+                ObjectKey::Bare => return Err(String::from("a bare object entry (yq only)")),
+            }
+            self.emit(Insn::Swap);
+            self.emit(Insn::Dup);
+            self.expr(&entry.value)?;
+            self.emit(Insn::Swap);
+            self.emit(Insn::Insert);
+        }
+        self.emit(Insn::Pop);
+        Ok(())
+    }
+
+    /// `gen_index` (`gen_index_opt` with `opt`): the key a subexp, the outer loop, then the
+    /// target, then `INDEX`.
+    fn index_expr(&mut self, target: &'e Expr, key: &'e Expr, opt: bool) -> C {
+        self.emit(Insn::Dup);
+        self.expr(key)?;
+        self.emit(Insn::Swap);
+        self.expr(target)?;
+        self.emit(Insn::Swap);
+        self.index_op(opt);
+        Ok(())
+    }
+
+    /// `gen_slice_index`: the key `{"start": S, "end": T}` built by `INSERT` from two subexps
+    /// (the start the outer loop, an absent bound `null`), then the target, then `INDEX`.
+    fn slice_expr(
+        &mut self,
+        target: &'e Expr,
+        start: Option<&'e Expr>,
+        end: Option<&'e Expr>,
+        opt: bool,
+    ) -> C {
+        self.empty_object();
+        for (name, bound) in [("start", start), ("end", end)] {
+            self.emit(Insn::Dup);
+            let k = self.konst(string(name));
+            self.emit(Insn::Const(k));
+            self.emit(Insn::Swap);
+            self.emit(Insn::Dup);
+            match bound {
+                Some(bound) => self.expr(bound)?,
+                None => {
+                    let null = self.konst(OwnedValue::Null);
+                    self.emit(Insn::Const(null));
+                }
+            }
+            self.emit(Insn::Swap);
+            self.emit(Insn::Insert);
+        }
+        self.expr(target)?;
+        self.emit(Insn::Swap);
+        self.index_op(opt);
+        Ok(())
+    }
+
+    /// `INDEX`, or `INDEX_OPT`: a `try` around the get alone, which drops the get's own error
+    /// and none the key or the target raise.
+    fn index_op(&mut self, opt: bool) {
+        if opt {
+            self.emit(Insn::TryBegin(None));
+            self.emit(Insn::Index);
+            self.emit(Insn::TryEnd);
+        } else {
+            self.emit(Insn::Index);
+        }
     }
 
     /// A destructuring pattern (`gen_array_matcher`, `gen_object_matcher`): `[v] -> []`,
@@ -1396,6 +1606,13 @@ impl<'e> Compiler<'_, 'e> {
                     self.emit(Insn::Each(true));
                 }
                 _ if is_leaf(e, self.wide) => self.leaf(e)?,
+                // `gen_index_opt`: only the get's own error is dropped.
+                Expr::IndexExpr { target, key } if constructs(e) => {
+                    self.index_expr(target, key, true)?;
+                }
+                Expr::SliceExpr { target, start, end } if constructs(e) => {
+                    self.slice_expr(target, start.as_deref(), end.as_deref(), true)?;
+                }
                 _ => self.try_(inner, None)?,
             },
             Expr::Error(None) => {
@@ -1670,8 +1887,19 @@ impl<'e> Compiler<'_, 'e> {
             }
             Expr::Builtin(b) => match prelude_call(b) {
                 Some((name, args)) => self.prelude_call(name, &args)?,
+                None if constructs(e) => self.c_call(b)?,
                 None => self.leaf(e)?,
             },
+            // A node holding what no leaf may (#7977 step 7) runs as jq's code for it, its
+            // operands on the machine; a node that can be one leaf still is ([`constructs`]).
+            Expr::Object(entries) if constructs(e) => self.object(entries)?,
+            Expr::StringInterpolation(parts) if constructs(e) => self.interpolation(parts)?,
+            Expr::IndexExpr { target, key } if constructs(e) => {
+                self.index_expr(target, key, false)?;
+            }
+            Expr::SliceExpr { target, start, end } if constructs(e) => {
+                self.slice_expr(target, start.as_deref(), end.as_deref(), false)?;
+            }
             _ => self.leaf(e)?,
         }
         if let Some(slots) = self.kills.get(&(e as *const Expr as usize)) {

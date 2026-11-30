@@ -1526,7 +1526,7 @@
    "-n"
   ],
   "filter": "def f($n): if $n == 0 then {a: ((1,2) | debug)} else f($n - 1) end; first(f(2))",
-  "route": "decline",
+  "route": "take",
   "stdin": null,
   "stdout": "{\"a\":1}\n",
   "stderr": "[\"DEBUG:\",1]\n",
@@ -1539,7 +1539,7 @@
    "-n"
   ],
   "filter": "def r: if false then r else . end; first({a: (1, (2|debug))})",
-  "route": "decline",
+  "route": "take",
   "stdin": null,
   "stdout": "{\"a\":1}\n",
   "stderr": "",
@@ -1552,7 +1552,7 @@
    "-n"
   ],
   "filter": "def r: if false then r else . end; first(\"\\((1,2)|stderr)\")",
-  "route": "decline",
+  "route": "take",
   "stdin": null,
   "stdout": "\"1\"\n",
   "stderr": "1",
@@ -1565,7 +1565,7 @@
    "-n"
   ],
   "filter": "def r: if false then r else . end; [5,6] | first(.[((0,1)|debug)])",
-  "route": "decline",
+  "route": "take",
   "stdin": null,
   "stdout": "5\n",
   "stderr": "[\"DEBUG:\",0]\n",
@@ -1578,7 +1578,7 @@
    "-n"
   ],
   "filter": "def f($n): if $n == 0 then {a: ((1,2) | debug)} else f($n - 1) end; f(0) | debug | empty",
-  "route": "decline",
+  "route": "take",
   "stdin": null,
   "stdout": "",
   "stderr": "[\"DEBUG:\",1]\n[\"DEBUG:\",{\"a\":1}]\n[\"DEBUG:\",2]\n[\"DEBUG:\",{\"a\":2}]\n",
@@ -1747,7 +1747,7 @@
    "-n"
   ],
   "filter": "def r: if false then r else . end; first({a: (1, (\"bye\\n\" | halt_error(1)))})",
-  "route": "decline",
+  "route": "take",
   "stdin": null,
   "stdout": "{\"a\":1}\n",
   "stderr": "",
@@ -1760,7 +1760,7 @@
    "-n"
   ],
   "filter": "def r: if false then r else . end; first(\"\\(1, (\"bye\\n\" | halt_error(1)))\")",
-  "route": "decline",
+  "route": "take",
   "stdin": null,
   "stdout": "\"1\"\n",
   "stderr": "",
@@ -2098,7 +2098,7 @@
    "-n"
   ],
   "filter": "def r: if false then r else . end; {a: ([1,2] as [$a, $a] | $a)}",
-  "route": "decline",
+  "route": "take",
   "stdin": null,
   "stdout": "{\"a\":2}\n",
   "stderr": "",

@@ -166,13 +166,13 @@ raw("halt_error", 'def f($n): if $n == 0 then "bye\\n" | halt_error else f($n - 
 raw("exit_status_e", "def f($n): if $n == 0 then false else f($n - 1) end; f(2)", args=("-c", "-e", "-n"))
 raw("slurp", "def f($n): if $n == 0 then add else f($n - 1) end; f(2)", args=("-c", "-s"), stdin="1 2 3")
 
-# --- a side effect inside a leaf that can answer twice: declined, so jq's order holds (#7977 review) ---
-raw("leaf_debug_first", "def f($n): if $n == 0 then {a: ((1,2) | debug)} else f($n - 1) end; first(f(2))", route="decline")
-raw("leaf_debug_first_object", "def r: if false then r else . end; first({a: (1, (2|debug))})", route="decline")
-raw("leaf_stderr_interp", 'def r: if false then r else . end; first("\\((1,2)|stderr)")', route="decline")
-raw("leaf_debug_index", "def r: if false then r else . end; [5,6] | first(.[((0,1)|debug)])", route="decline")
-raw("leaf_debug_order", "def f($n): if $n == 0 then {a: ((1,2) | debug)} else f($n - 1) end; f(0) | debug | empty",
-    route="decline")
+# --- a side effect inside a leaf that can answer twice: never one leaf, so jq's order holds (#7977
+# review). Declined until step 7, which runs the constructor, interpolation or index as jq's code. ---
+raw("leaf_debug_first", "def f($n): if $n == 0 then {a: ((1,2) | debug)} else f($n - 1) end; first(f(2))")
+raw("leaf_debug_first_object", "def r: if false then r else . end; first({a: (1, (2|debug))})")
+raw("leaf_stderr_interp", 'def r: if false then r else . end; first("\\((1,2)|stderr)")')
+raw("leaf_debug_index", "def r: if false then r else . end; [5,6] | first(.[((0,1)|debug)])")
+raw("leaf_debug_order", "def f($n): if $n == 0 then {a: ((1,2) | debug)} else f($n - 1) end; f(0) | debug | empty")
 raw("native_debug_optional", "def r: if false then r else . end; first(((1,2)|debug)?)")
 raw("native_debug_negate", "def r: if false then r else . end; first(-((1,2)|debug))")
 
@@ -192,8 +192,8 @@ raw("range3_negate", R + "[range(0;3;1) | -.]")
 raw("range2_pairs", R + "[range(0;2) | [., -.]]")
 
 # --- from the re-review of #7984 ---
-raw("leaf_halt_error_first", R + r'first({a: (1, ("bye\n" | halt_error(1)))})', route="decline")
-raw("leaf_halt_error_interp", R + r'first("\(1, ("bye\n" | halt_error(1)))")', route="decline")
+raw("leaf_halt_error_first", R + r'first({a: (1, ("bye\n" | halt_error(1)))})')
+raw("leaf_halt_error_interp", R + r'first("\(1, ("bye\n" | halt_error(1)))")')
 raw("range3_negate_var", R + "0 as $x | [range($x; 2; 1) | -.]")
 raw("range3_negate_input", R + "[0 | range(.;3;1) | -.]")
 raw("range3_negate_gen", R + "[range((0,1);3;1) | -.]")
@@ -221,7 +221,8 @@ raw("leaf_limit_range_stops", R + "[limit(3; range(1e9))]")
 raw("leaf_label_each_stops", R + "[1, 2, 3] | [label $x | .[] | ., break $x]")
 raw("leaf_collect_debug", R + "[1, 2] | [.[] | debug]")
 raw("leaf_pattern_twice", R + "[[1,2],[3,4]] | reduce .[] as [$a, $a] (0; . + $a)")
-raw("leaf_pattern_object_declined", R + "{a: ([1,2] as [$a, $a] | $a)}", route="decline")
+# Declined until step 7: the machine now runs the constructor, and the pattern in it.
+raw("leaf_pattern_object_declined", R + "{a: ([1,2] as [$a, $a] | $a)}")
 raw("first_each_ladder", "def w($n): if $n == 0 then first(.[]) else w($n - 1) end; [range(1000)] | w(1)")
 
 
