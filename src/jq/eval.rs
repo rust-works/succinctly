@@ -5377,9 +5377,9 @@ fn eval_single<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // there is a silent no-op, not this rule (#1101) -- see
             // `is_yq_slice_empty_container_scalar`'s doc comment, which this
             // arm mirrors.
-            // A null's slice is the `!!null []` node the node rule reads as no match (#8219).
-            StandardJson::Null if S::TAG == EvalTag::Yq => QueryResult::Owned(yq_slice_of_null()),
-            StandardJson::Number(_) | StandardJson::Bool(_) if S::TAG == EvalTag::Yq => {
+            StandardJson::Null | StandardJson::Number(_) | StandardJson::Bool(_)
+                if S::TAG == EvalTag::Yq =>
+            {
                 QueryResult::Owned(OwnedValue::array())
             }
             // jq returns null for slice on null
@@ -30778,8 +30778,7 @@ const ENCODER_NODE_DECIDES: u8 = 2;
 const ENCODER_NODE_SET: u8 = 4;
 
 /// Whether [`set_yq_node_match_rule`] turned yq's node rule on for this run (#8219).
-#[cfg(feature = "std")]
-fn yq_node_rule_on() -> bool {
+pub(crate) fn yq_node_rule_on() -> bool {
     matches!(
         YQ_NODE_MATCH_RULE.load(core::sync::atomic::Ordering::Relaxed),
         YQ_NODE_RULE_ON | YQ_NODE_RULE_IN_PLACE
@@ -30804,8 +30803,10 @@ mod yq_null_slice {
     }
 }
 
-/// What yq mode's read slice of a null target answers (#1065, #8219): an empty array, under the
-/// node rule the one [`yq_null_slice`] keeps.
+/// What yq mode's read slice of a `!!null` node answers (#1065, #8219): an empty array, under the
+/// node rule the one [`yq_null_slice`] keeps. Only a route that holds the node's cursor asks, since
+/// only the cursor tells a `!!null` node from an alias to one or a custom-tagged `~` (both matches in
+/// yq); a slice of a null read from an owned value is a fresh empty array, as before.
 pub(crate) fn yq_slice_of_null() -> OwnedValue {
     #[cfg(feature = "std")]
     if yq_node_rule_on() {
@@ -42140,9 +42141,6 @@ pub(crate) fn slice_owned_value_read<S: EvalSemantics>(
     end: Option<i64>,
     optional: bool,
 ) -> Result<Option<OwnedValue>, EvalError> {
-    if S::TAG == EvalTag::Yq && target.is_null() {
-        return Ok(Some(yq_slice_of_null())); // #8219
-    }
     if S::TAG == EvalTag::Yq && is_yq_slice_empty_container_scalar(target) {
         return Ok(Some(OwnedValue::array()));
     }

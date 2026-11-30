@@ -18449,16 +18449,18 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
             }
         }
 
-        // #8219: a null yq does not tag `!!null` (an alias to one, `!foo ~`) slices to a sequence of
-        // that tag, which is a match, not to the `!!null` node `slice_one_generic` answers.
+        // #8219: under `-e`'s node rule, a null node yq tags `!!null` (no alias, no other tag)
+        // slices to the `!!null []` node, which the rule reads as no match. Only here, where the
+        // cursor shows the node's tag; the value alone does not tell `!foo ~` or an alias from it.
         Expr::Slice { .. }
             if S::TAG == EvalTag::Yq
-                && value.is_null()
+                && super::eval::yq_node_rule_on()
+                && value.type_name() == "null"
                 && cursor
                     .as_ref()
-                    .is_some_and(|c| !yq_node_is_null_tagged(c, &value)) =>
+                    .is_some_and(|c| yq_node_is_null_tagged(c, &value)) =>
         {
-            GenericResult::Owned(OwnedValue::array())
+            GenericResult::Owned(super::eval::yq_slice_of_null())
         }
 
         Expr::Field(name) => {
@@ -32433,10 +32435,7 @@ fn slice_one_generic<S: EvalSemantics, V: DocumentValue>(
     // this also collapses what was up to two separate
     // `resolve_plain` re-derivations of the same scalar into the one
     // `type_name()` already performs.
-    if S::TAG == EvalTag::Yq && target.is_null() {
-        return GenericResult::Owned(super::eval::yq_slice_of_null()); // #8219
-    }
-    if S::TAG == EvalTag::Yq && matches!(target.type_name(), "boolean" | "number") {
+    if S::TAG == EvalTag::Yq && matches!(target.type_name(), "null" | "boolean" | "number") {
         return GenericResult::Owned(OwnedValue::array());
     }
     if target.is_null() {
