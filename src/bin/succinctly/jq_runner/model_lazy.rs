@@ -23,7 +23,9 @@
 //!   fault). Nothing of the input is copied whole: the region holds one read.
 //! - **Hand-back** is at the first sync point past the byte the scan stopped at, with the mark
 //!   decided: the scan reads on from there, and the [`ReaderState`] there is carried
-//!   ([`Carry::at`]) to the next fault, in this file or, as its lag, in the next.
+//!   ([`Carry::at`]) to the next fault, in this file or, as its lag, in the next: the line breaks a
+//!   fault dropped, and the parser's column while the line it stands on runs on into the next file
+//!   ([`Carry::columns`]).
 //!
 //! What jq's `input` returned in the region (its values, decoded as the materializing route decodes
 //! them, its faults in jq's words, and the end of input) is handed out in order, after the documents
@@ -49,6 +51,12 @@ pub(super) struct Carry {
     /// How many line breaks jq's parser has not counted: one for each read a fault dropped the rest
     /// of that ended on a line break. jq has one parser for the run, so it carries across files.
     pub lag: usize,
+    /// Where the next file starts in the stream (its 1-based line and its column), and jq's parser's
+    /// column there, when a fault in the file before dropped the rest of a read and the parser has
+    /// counted no line break since: the column then runs on from where the parser stood, behind the
+    /// stream's where the read ended at the file's end, and past it where the line break it ended on
+    /// was dropped.
+    pub columns: Option<((usize, usize), usize)>,
     /// What the last region returned, not handed out yet, in order.
     pub pending: VecDeque<jq::ProducedInput>,
     /// The last value the last region read: its first byte, and where it ends as a file offset as
@@ -109,6 +117,14 @@ impl<'t> TextView<'t> {
     /// The file offset as read of `at` in the text (`at >= base`).
     pub(super) fn file_offset(&self, at: usize) -> usize {
         self.front + self.as_read(at) - self.as_read(self.base)
+    }
+
+    /// How many bytes as read the text holds from file offset `at` to its end, when none is a line
+    /// break: the bytes jq's parser reads on in its column, to the file's end.
+    pub(super) fn columns_from(&self, at: usize) -> Option<usize> {
+        let bytes = self.bytes();
+        let rest = &bytes[at.checked_sub(self.front)?.min(bytes.len())..];
+        (!rest.contains(&b'\n')).then_some(rest.len())
     }
 
     /// The text offset of file offset `at` as read, at or past `text[base]`.
