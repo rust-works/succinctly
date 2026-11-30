@@ -9310,6 +9310,37 @@ fn meta_rhs_nodes(current: &OwnedValue, value: &Expr, sink: &mut ErrorSink) -> V
     nodes
 }
 
+/// A metadata write's `=` whose target names no node (`.r.x` over `r: 5`, `.zz[]`), when its right
+/// side reads no input and has no effect (#8141): yq evaluates an `=`'s right side once, against
+/// the write's context, whatever the targets, so it raises the right side's error and `style`'s
+/// `unknown style` there (`.r.x line_comment = error("q")` and `.r.x style = "bogus"` over `r: 5`
+/// raise), where nothing was evaluated here. `anchor` and `alias` check a name per target, so
+/// none is checked. A right side that reads the input is left as it was: yq reads it without
+/// creating what is absent (`.b` over `r: 5` is no node there), which this evaluation does not
+/// model. `true` when it reported.
+fn raise_meta_assign_without_target(
+    slot: WritableSlot,
+    value: &Expr,
+    current: &OwnedValue,
+    sink: &mut ErrorSink,
+) -> bool {
+    if !jq::reads_no_input_and_has_no_effect(value) {
+        return false;
+    }
+    let Some(s) = meta_rhs_text(current, value, sink) else {
+        return true;
+    };
+    if matches!(slot, WritableSlot::Style) && validate_style(&s).is_none() {
+        sink.report(
+            DiagStyle::Yq,
+            &EvalError::new(format!("unknown style {s}")),
+            &no_location(),
+        );
+        return true;
+    }
+    false
+}
+
 /// The branches of a union of targets, parentheses and nested commas peeled (#6792): `((.a | key),
 /// .b)` is `(.a | key)` and `.b`, and any other expression is its own one branch.
 fn union_branches(expr: &Expr) -> Vec<&Expr> {
@@ -9409,7 +9440,10 @@ fn resolve_one_meta_assign(
         );
     }
     if paths.is_empty() {
-        return true;
+        return is_update
+            || key_target
+            || with_keys
+            || !raise_meta_assign_without_target(slot, value, current, sink);
     }
     if with_keys {
         let mut keys = Vec::new();

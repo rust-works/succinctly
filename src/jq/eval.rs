@@ -17238,6 +17238,17 @@ fn input_free_operand(expr: &Expr) -> bool {
     reads_no_input(expr) && has_no_effect(expr)
 }
 
+/// [`input_free_operand`] for the yq CLI driver (#8141): a metadata write's right side it may
+/// evaluate once for a target that names no node, since what it answers is the same whatever the
+/// context holds and evaluating it runs nothing else.
+///
+/// Not a supported entry point.
+#[doc(hidden)]
+#[must_use]
+pub fn reads_no_input_and_has_no_effect(expr: &Expr) -> bool {
+    input_free_operand(expr)
+}
+
 /// Whether `expr` is a collect `[E]` that is an [`input_free_operand`] with no `break` under it
 /// (#7451): exactly one value, or an error, whatever `E` yields, and the same whatever `.` is. A
 /// shape [`owned_state_expr_shape`] admits, so a stage or member that builds one (`.a += [[$t] |
@@ -113481,8 +113492,10 @@ fn yaml_type_tag<W: Clone + AsRef<[u64]>>(value: &StandardJson<'_, W>) -> &'stat
         StandardJson::Null => "!!null",
         StandardJson::Bool(_) => "!!bool",
         StandardJson::Number(n) => {
-            // Distinguish int from float
-            if n.as_i64().is_ok() {
+            // Distinguish int from float. A computed integer the reindex bridge wrote as its token
+            // (#6275) is an integer too: the yq runner evaluates a metadata write's right side over
+            // a value it reindexes that way, where `tag` read `1` as `!!float` (#8141).
+            if n.as_i64().is_ok() || n.bridge_computed_int().is_some() {
                 "!!int"
             } else {
                 "!!float"

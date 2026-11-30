@@ -159,6 +159,9 @@ pub use eval::{
     MergedMember, QueryResult, SecurityScope, SourcePositionsScope, VisibleDef, YqSemantics,
 };
 pub use eval::{eval_full, eval_owned_scalar_fast, eval_reindexed_document, with_stderr_muted};
+// #8141: the yq CLI driver evaluates such a metadata write's right side for a target with no node.
+#[doc(hidden)]
+pub use eval::reads_no_input_and_has_no_effect;
 // #8174: the CLI driver decides once per program whether `with_entries` over an alias may raise.
 #[doc(hidden)]
 pub use eval::{enter_alias_refusal_scope, AliasRefusalScope};
