@@ -1335,8 +1335,9 @@ fn holds_one_bare_marker_document(text: &[u8]) -> bool {
 /// tab outside the marker line, a lone `\r`, a Unicode line break or byte-order mark, a text that is
 /// not UTF-8, and a character yq's reader refuses: yq reads a document of its own from the first
 /// two, and the others were not captured. So do an indented `---` line, which yq reads as content of
-/// its own, and a blank line ahead of the content unless `blank_ok`. A text with no content passes
-/// only as [`holds_one_bare_marker_document`] (#8154).
+/// its own, a first sequence item with a comment after its `- ` (the no-header reading puts that
+/// comment above the ones over the sequence), and a blank line ahead of the content unless
+/// `blank_ok`. A text with no content passes only as [`holds_one_bare_marker_document`] (#8154).
 fn reads_alike_with_no_header(text: &[u8], blank_ok: bool) -> bool {
     let (mut markers, mut blank) = (0, false);
     let mut lines = text.split(|&b| b == b'\n');
@@ -1366,6 +1367,7 @@ fn reads_alike_with_no_header(text: &[u8], blank_ok: bool) -> bool {
             return !(rest.starts_with('\t')
                 || rest.starts_with("---")
                 || line.starts_with("...")
+                || is_item_with_a_comment(rest)
                 || (blank && !blank_ok));
         };
         markers += 1;
@@ -1378,6 +1380,78 @@ fn reads_alike_with_no_header(text: &[u8], blank_ok: bool) -> bool {
             return blank_ok || !blank;
         }
     }
+}
+
+/// Whether `line` is a sequence item whose `- ` a comment follows (#8178): `- # c`.
+fn is_item_with_a_comment(line: &str) -> bool {
+    line.strip_prefix('-')
+        .filter(|after| after.starts_with([' ', '\t']))
+        .is_some_and(|after| after.trim_start_matches([' ', '\t']).starts_with('#'))
+}
+
+/// Whether a document of `text` may repeat a key of its root mapping (#8178): two unindented
+/// `key:` lines between the same markers name the same key, once an anchor, a tag and quotes are
+/// set aside. The no-header reading drops the comments above such a mapping, so a later
+/// `--eval-all` file that may hold one keeps its route. A line that only looks like a key counts
+/// too, which keeps that route for it as well.
+fn may_repeat_a_root_key(text: &[u8]) -> bool {
+    let Ok(text) = core::str::from_utf8(text) else {
+        return true;
+    };
+    let mut seen = std::collections::HashSet::new();
+    for line in text.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.starts_with("---") || line.starts_with("...") {
+            seen.clear();
+            continue;
+        }
+        if line.is_empty() || line.starts_with([' ', '\t', '#', '-', '%']) {
+            continue;
+        }
+        let end = line
+            .find(": ")
+            .into_iter()
+            .chain(line.find(":\t"))
+            .min()
+            .or_else(|| line.ends_with(':').then(|| line.len() - 1));
+        let Some(end) = end else {
+            continue;
+        };
+        let mut key = line[..end].trim();
+        while key.starts_with(['&', '!']) {
+            let cut = key.find([' ', '\t']).unwrap_or(key.len());
+            key = key[cut..].trim_start();
+        }
+        let key = key
+            .strip_prefix('"')
+            .and_then(|k| k.strip_suffix('"'))
+            .or_else(|| key.strip_prefix('\'').and_then(|k| k.strip_suffix('\'')))
+            .unwrap_or(key);
+        if !seen.insert(key) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the first line of `text` that is not blank, a comment or a directive is a `---` marker
+/// with a node after it (#8178): `--- |`, `--- !!str x`, `--- 5`.
+fn starts_with_content_on_a_marker(text: &[u8]) -> bool {
+    text.split(|&b| b == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .find(|line| {
+            let rest = line
+                .iter()
+                .position(|&b| b != b' ')
+                .map_or(&[][..], |at| &line[at..]);
+            !(rest.is_empty() || rest.starts_with(b"#") || line.starts_with(b"%"))
+        })
+        .and_then(|line| line.strip_prefix(b"---"))
+        .filter(|after| after.first().is_some_and(|b| matches!(b, b' ' | b'\t')))
+        .is_some_and(|after| {
+            let node = after.iter().position(|&b| !matches!(b, b' ' | b'\t'));
+            node.is_some_and(|at| after[at] != b'#')
+        })
 }
 
 /// A character yq's YAML reader fails on: a control character other than a tab or a line break, and
@@ -1623,11 +1697,13 @@ fn empty_input_reads_as(
         let wrap_scalars = WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst);
         let later_document = later_eval_all_file
             && matches!(format, InputFormat::Yaml | InputFormat::Kyaml)
-            && reads_alike_with_no_header(&bytes, !wrap_scalars)
-            // A merge key's map is printed through a route that drops a no-header document's head
-            // comment, so a file with content that may hold one keeps its route.
-            && (!bytes.windows(2).any(|pair| pair == b"<<")
-                || holds_one_bare_marker_document(&bytes))
+            && (holds_one_bare_marker_document(&bytes)
+                || (reads_alike_with_no_header(&bytes, !wrap_scalars)
+                    // A merge key's map is printed through a route that drops a no-header
+                    // document's head comment, so a file with content that may hold one keeps its
+                    // route, as does one that may repeat a root key.
+                    && !bytes.windows(2).any(|pair| pair == b"<<")
+                    && !may_repeat_a_root_key(&bytes)))
             && !(wrap_scalars && bytes.contains(&b'#') && holds_one_bare_marker_document(&bytes));
         let no_header = had_bom
             || later_document
@@ -5257,7 +5333,9 @@ fn owned_value_align_hash(value: &OwnedValue) -> u64 {
 /// `cursor` is the node the result came from, or the document's root for a write.
 ///
 /// `--unwrapScalar=false` prints a scalar as the node it is, head comment included (#8178): there
-/// `# lead` / `5` is printed back whole, after a mark as from a later `--eval-all` file.
+/// `# lead` / `5` is printed back whole, after a mark as from a later `--eval-all` file. Not where
+/// the scalar starts on the document's `---` line (`--- |`, `--- !!str`), whose comments were not
+/// captured and could be printed twice.
 fn without_scalar_root_head_after_bom<W: AsRef<[u64]> + Clone>(
     cursor: &YamlCursor<'_, W>,
     value: &OwnedValue,
@@ -5265,7 +5343,8 @@ fn without_scalar_root_head_after_bom<W: AsRef<[u64]> + Clone>(
 ) -> CommentTree {
     let scalar = !matches!(value, OwnedValue::Object(_) | OwnedValue::Array(_));
     if scalar
-        && !WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst)
+        && !(WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst)
+            && !starts_with_content_on_a_marker(cursor.text()))
         && cursor.is_first_document_content()
         && cursor.follows_byte_order_mark()
     {
