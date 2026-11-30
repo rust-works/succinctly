@@ -113,6 +113,8 @@ fn test_write_that_stays_in_the_slice_copy_changes_nothing_8139() -> Result<()> 
         (".s[3:4][0][0] = 5", DOC, &[], DOC),
         (".s[0:0][].a = 9", DOC, &[], DOC),
         (".x[0:1][0].a = 5", DOC, &[], DOC),
+        // The slice itself.
+        (".s[0:1] = 5", DOC, &[], DOC),
     ])
 }
 
@@ -148,8 +150,8 @@ fn test_write_through_a_merged_member_of_a_slice_reaches_the_source_8139() -> Re
 /// renames and creates nothing, where yq renames (or creates and renames) the anchor's member; an
 /// iteration that is not right after the slice, or takes a member that stays in the copy, writes
 /// nothing, where yq writes the members that reach an anchor; a `del` with an iteration after the
-/// slice deletes nothing; and a `del` of a comma of paths through a slice deletes only the plain
-/// paths.
+/// slice deletes nothing; an update of the slice itself whose body writes through a member
+/// writes nothing; and a `del` of a comma of paths through a slice deletes only the plain paths.
 #[test]
 fn test_rename_mixed_iteration_and_comma_delete_keep_their_answer_8139() -> Result<()> {
     // yq: `x: &x {}`.
@@ -164,6 +166,8 @@ fn test_rename_mixed_iteration_and_comma_delete_keep_their_answer_8139() -> Resu
         (".s[1:2][0][].a = 9", DOC, &[], DOC),
         // yq: `x` loses `a`.
         ("del(.s[0:1][].a)", DOC, &[], DOC),
+        // yq: `x` holds `a: 9`.
+        (".s[0:1] |= (.[0].a = 9)", DOC, &[], DOC),
         ("del(.s[0:1][0].a, .t.n)", DOC, &[], &only_n),
     ])
 }

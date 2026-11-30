@@ -2707,9 +2707,10 @@ Not reproduced:
 - **A rename through an alias or merge-key member of a slice renames nothing here** ([#8139](https://github.com/rust-works/succinctly/issues/8139)).
   yq's copy of such a member still points at the anchored node, so over `x: &x {a: 1}` / `s: [*x]`, `(.s[0:1][0].a | key) = "q"` renames `x.a` to `q` in yq, and `(.s[0:1][0].z | key) = "q"` adds `q: null` to `x`.
   A rename through an alias without a slice differs too (below), so the slice's member is not renamed or created through it.
-  A write through such a member reaches the anchor as in yq (`.s[0:1][0].a = 5` writes `x.a: 5`), with three exceptions that write nothing through the slice, as before.
+  A write through such a member reaches the anchor as in yq (`.s[0:1][0].a = 5` writes `x.a: 5`), with four exceptions that write nothing through the slice, as before.
   An iteration that takes a member that stays in the copy, or that comes after the member rather than right after the slice: `.s[0:2][].a = 9` over `s: [*x, {y: *x}]` and `.s[1:2][0][].a = 9` write nothing here, where yq writes `x.a: 9`.
   A `del` with an iteration after the slice: `del(.s[0:1][].a)` deletes nothing here, where yq deletes `x.a`.
+  An update of the slice itself whose body writes through a member: `.s[0:1] |= (.[0].a = 9)` writes nothing here, where yq writes `x.a: 9`.
   A `del` of a comma of paths: `del(.s[0:1][0].a, .t.n)` deletes `t.n` only, where yq deletes both.
 - **A comma rename with a branch through a slice renames nothing** ([#8140](https://github.com/rust-works/succinctly/issues/8140)).
   yq renames the plain branches: `(.s[0:1][0].a, .t | key) = "q"` over `s: [{a: 1}]` / `t: 2` renames `t` to `q`.
