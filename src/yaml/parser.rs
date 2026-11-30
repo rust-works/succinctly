@@ -12178,9 +12178,9 @@ std::thread_local! {
 
 /// Notes `text` as a front matter yq reads with its first `---` line as text (#8253).
 ///
-/// After two byte-order marks, yq's decoder drops one and go-yaml reads the other as the start of a plain
-/// scalar (`<BOM><BOM>--- |` / `foo` is `"--- | foo"`). `succinctly yq` reads such a text as it did
-/// before #8253, so the yq-only refusals that #8253 added to the first document stay off for it.
+/// After two byte-order marks, yq's decoder drops one and go-yaml reads the other as the start of
+/// a plain scalar (`<BOM><BOM>--- |` / `foo` is `"--- | foo"`). `succinctly yq` reads such a text
+/// as it did before #8253, so the yq-only refusals #8253 added to the first document stay off.
 #[cfg(feature = "std")]
 pub fn note_front_matter_read_as_text(text: &[u8]) {
     FRONT_MATTER_READ_AS_TEXT.with(|texts| texts.borrow_mut().push(text.to_vec()));
