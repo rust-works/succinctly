@@ -2624,15 +2624,13 @@ fn eval_all_documents_with_trees(
 /// actually overrides a caller's real preference.
 ///
 /// `had_bom` is whether the input began with a byte-order mark before [`empty_input_reads_as`]
-/// dropped it (#8253): yq keeps it in the front matter it splits off. `sole_input` is whether the
-/// run reads this input alone.
+/// dropped it (#8253): yq keeps it in the front matter it splits off.
 fn apply_front_matter(
     raw_bytes: Vec<u8>,
     resolved_format: InputFormat,
     front_matter: Option<FrontMatterMode>,
     name: &str,
     had_bom: bool,
-    sole_input: bool,
 ) -> Result<(Vec<u8>, InputFormat, Option<Vec<u8>>)> {
     let Some(mode) = front_matter else {
         return Ok((raw_bytes, resolved_format, None));
@@ -2661,13 +2659,9 @@ fn apply_front_matter(
             anyhow::bail!("YAML parse error: {e}");
         }
     }
-    // A front matter with no text is yq's empty document, read as an empty input is (#6910): alone,
-    // and in a run of several inputs it is none, as an empty file is there (#8253: two inputs of
-    // only a line break, whose break the split leaves to the body, print `\n\n` under `process`).
-    let yaml = if yaml.is_empty() && sole_input {
+    // A front matter with no text is yq's empty document, read as an empty input is (#6910).
+    let yaml = if yaml.is_empty() {
         b"\n".to_vec()
-    } else if yaml.is_empty() {
-        Vec::new()
     } else {
         yaml.to_vec()
     };
@@ -2729,14 +2723,8 @@ fn gather_input_sources(
             true,
         )
         .unwrap_or_else(|| (Vec::new(), resolved_format, false));
-        let (input_bytes, format, body) = apply_front_matter(
-            raw_bytes,
-            resolved_format,
-            front_matter,
-            "<stdin>",
-            raw_bom,
-            true,
-        )?;
+        let (input_bytes, format, body) =
+            apply_front_matter(raw_bytes, resolved_format, front_matter, "<stdin>", raw_bom)?;
         let input_bytes = substitute_json_utf8(input_bytes, format, output_format);
         if let Some(code) = yaml_validate_guard(&input_bytes, format, validate, None) {
             return Ok((sources, Some(code)));
@@ -2762,14 +2750,8 @@ fn gather_input_sources(
             ) else {
                 continue;
             };
-            let (input_bytes, format, body) = apply_front_matter(
-                raw_bytes,
-                resolved_format,
-                front_matter,
-                file_path,
-                raw_bom,
-                input_files.len() <= 1,
-            )?;
+            let (input_bytes, format, body) =
+                apply_front_matter(raw_bytes, resolved_format, front_matter, file_path, raw_bom)?;
             let input_bytes = substitute_json_utf8(input_bytes, format, output_format);
             if let Some(code) = yaml_validate_guard(&input_bytes, format, validate, Some(file_path))
             {
@@ -17908,7 +17890,6 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 args.front_matter,
                 file_path,
                 raw_bom,
-                input_files.len() <= 1,
             )?;
             // #1616: `-i` rewrites the file with the substitution only when
             // its output is JSON.
