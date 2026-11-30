@@ -43431,9 +43431,10 @@ fn yq_assign_noop_check<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 static YQ_UNREAD_RHS_ROUTES: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(true);
 
-/// Turn #8199's two routes on or off for every later yq-mode assignment: the owned identity pipe's
-/// skip of a right side whose left side selects nothing ([`yq_assign_rhs_skipped`]), and a `..`
-/// before the first `select` ([`recurses_then_selects`]). On by default.
+/// Turn #8199's two assignment routes on or off for every later yq-mode run (on by default).
+///
+/// The routes are the owned identity pipe's skip of a right side whose left side selects nothing
+/// (`yq_assign_rhs_skipped`), and a `..` before the first `select` (`recurses_then_selects`).
 ///
 /// The CLI turns them off for `-i` over several files without `--eval-all`: there each file is
 /// written back on its own even after another file raised, where yq writes no file, so a document
