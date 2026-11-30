@@ -19,7 +19,7 @@ use crate::{run_yq_files, run_yq_stdin_with_stderr};
 const TWO_BS: &str = "b: 2\n---\nb: 3\n";
 
 /// `(filter, message)`: raises over the empty list, with and without `--eval-all`: a bare
-/// `error(<literal>)`.
+/// `error(<literal>)`, and since #8180 the other rows' shapes.
 const RAISES: &[(&str, &str)] = &[
     // The issue's row without `--eval-all`.
     ("select(.z) | .b line_comment = error(\"x\")", "x"),
@@ -31,21 +31,22 @@ const RAISES: &[(&str, &str)] = &[
     ("select(.z) | .b alias = error(\"x\")", "x"),
     ("select(.z) | (.b line_comment = error(\"x\"))", "x"),
     ("select(.z) | .b line_comment = (error((\"x\")))", "x"),
+    // #8180: without `--eval-all` too, a message that only navigates (`aborted` over the empty
+    // list), one built of literals, and a write behind another that keeps the list empty.
+    ("select(.z) | .b line_comment = error(.)", "aborted"),
+    ("select(.z) | .b line_comment = error(\"x\" + \"y\")", "xy"),
+    (
+        "select(.z) | .b line_comment = .c | .d line_comment = error(\"x\")",
+        "x",
+    ),
 ];
 
 /// `(filter, message)`: raises over the empty list under `--eval-all`, and without it answers
 /// nothing, as before #8164 (recorded in `docs/compliance/yq/limitations.md`; yq raises there too).
 const RAISES_TOGETHER: &[(&str, &str)] = &[
-    ("select(.z) | .b line_comment = error(.)", "aborted"),
     ("select(.z) | .b line_comment = (\"y\", error(\"x\"))", "x"),
     (
         "select(.z) | .b line_comment = (select(false) | error(\"x\"))",
-        "x",
-    ),
-    ("select(.z) | .b line_comment = error(\"x\" + \"y\")", "xy"),
-    // A second write after one whose right side answers nothing.
-    (
-        "select(.z) | .b line_comment = .c | .d line_comment = error(\"x\")",
         "x",
     ),
 ];
@@ -408,8 +409,8 @@ type Answer = std::result::Result<&'static str, &'static str>;
 
 /// `(filter, answer without --eval-all, answer with it)`: a key rename right after the empty stage,
 /// with a metadata write behind it. The rename raises nothing, as in yq. yq raises `x` for the last
-/// two rows in both modes; here only the middle one does, under `--eval-all`, and the other runs of
-/// the two answer nothing (and `-i` empties the file), as before #8164.
+/// two rows in both modes; here the middle one does (without `--eval-all` since #8180), and the
+/// last answers nothing (and `-i` empties the file), as before #8164.
 const RENAME_FIRST: &[(&str, Answer, Answer)] = &[
     // As in yq, both modes.
     (
@@ -419,7 +420,7 @@ const RENAME_FIRST: &[(&str, Answer, Answer)] = &[
     ),
     (
         "select(.z) | (.b | key) = \"k\" | .c line_comment = error(\"x\")",
-        Ok(""),
+        Err("x"),
         Err("x"),
     ),
     (

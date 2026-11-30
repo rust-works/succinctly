@@ -44944,6 +44944,28 @@ pub(crate) fn yq_assign_rhs_unused<S: EvalSemantics>(path_expr: &Expr, input: &O
         .all(|path| yq_assign_classify(path, input).rhs_unused())
 }
 
+/// The write `PATH = null` that `expr`, a lone `=`, `|=`, compound assignment or `//=` to the
+/// static `PATH`, stands for over the yq document `input` when yq never reads its right side there
+/// ([`yq_assign_rhs_unused`]), or `None` for any other expression (#8234). Such a write leaves the
+/// document as `PATH = null` does ([`yq_assign_noop_check`] writes that placeholder; a `|=` runs
+/// its filter on no node), so the CLI keeps the presentation of the nodes it creates the way it
+/// does for that write: a key the path spells as a string stays a string
+/// (`.r["0"][] = error("m")` over `b: 2` is `"0": []`).
+#[doc(hidden)]
+pub fn yq_unread_rhs_write(expr: &Expr, input: &OwnedValue) -> Option<Expr> {
+    let path = match super::eval_generic::strip_parens(expr) {
+        Expr::Assign { path, .. }
+        | Expr::Update { path, .. }
+        | Expr::CompoundAssign { path, .. }
+        | Expr::AlternativeAssign { path, .. } => path,
+        _ => return None,
+    };
+    yq_assign_rhs_unused::<YqSemantics>(path, input).then(|| Expr::Assign {
+        path: path.clone(),
+        value: Box::new(Expr::Literal(Literal::Null)),
+    })
+}
+
 /// Can resolving `expr` as an assignment's path produce a *second* path?
 ///
 /// The streaming write ([`assign_one`]'s streaming route) exists to stop the path
@@ -57972,6 +57994,14 @@ fn map_f_resolves_live<S: EvalSemantics>(f: &Expr) -> bool {
     S::TAG == EvalTag::Jq && !cannot_move_register(f)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// The `DefCall`s [`resolve_node_sink`] has entered on this thread: the tests that a program
+    /// the call machine runs never reaches the resolver's call arm (#7977 step 8).
+    pub(crate) static RESOLVER_DEF_CALLS: core::cell::Cell<u64> =
+        const { core::cell::Cell::new(0) };
+}
+
 /// Emits each branch to `sink` as it is produced (#1952), so a bounded
 /// consumer answers [`Demand::Stop`] and the generator underneath is
 /// never asked for the branch after it — the path-mode twin of
@@ -58127,6 +58157,8 @@ fn resolve_node_sink<'a, S: EvalSemantics>(
             // depth rather than 0.
             Ok(body) => match enter_def_call(def, *frames, bound) {
                 Ok(_guard) => {
+                    #[cfg(test)]
+                    RESOLVER_DEF_CALLS.with(|calls| calls.set(calls.get() + 1));
                     resolve_node_sink::<S>(&body, value, trackable, snapshot, frame, keep, sink)
                 }
                 Err(e) => ResolveFlow::Escaped(e.into()),

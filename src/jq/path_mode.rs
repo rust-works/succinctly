@@ -1567,6 +1567,13 @@ fn route_walked(
         })
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// The calls [`Interp::call_with`] has made on this thread: the tests that a program the call
+    /// machine runs never reaches `Interp`'s call path, only its call-free leaves (#7977 step 8).
+    static INTERP_CALLS: Cell<u64> = const { Cell::new(0) };
+}
+
 #[cfg(feature = "std")]
 std::thread_local! {
     /// The route of the program a run evaluates, decided once (#7719).
@@ -4579,6 +4586,8 @@ impl<'e> Interp<'e> {
         reg: Reg,
         sink: &mut Sink<'_>,
     ) -> R {
+        #[cfg(test)]
+        INTERP_CALLS.with(|calls| calls.set(calls.get() + 1));
         // #5379: a `def` with no parameters whose body ends in a call jq jumps to
         // runs as a loop, not as nested frames.
         let loops = matches!(
