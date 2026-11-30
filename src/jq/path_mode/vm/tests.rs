@@ -10,7 +10,7 @@ use alloc::collections::BTreeSet;
 use proptest::prelude::*;
 
 /// Every instruction, by [`compile::insn_name`].
-const INSTRUCTIONS: [&str; 44] = [
+const INSTRUCTIONS: [&str; 47] = [
     "Dup",
     "DupN",
     "Pop",
@@ -19,6 +19,9 @@ const INSTRUCTIONS: [&str; 44] = [
     "Leaf",
     "Each",
     "Range",
+    "Input",
+    "Inputs",
+    "InputLineNumber",
     "Fork",
     "Jump",
     "JumpF",
@@ -127,6 +130,12 @@ const INSTRUCTION_ROWS: &[(&str, &[&str])] = &[
         // `MatchImpl` runs in a build without the `regex` feature too, where it raises.
         r#"def r($n): if $n <= 0 then . else r($n - 1) end; "abcab" | r(1) | try test("b"; null | debug) catch true"#,
         &["true"],
+    ),
+    // The input builtins over a queue no CLI seeded, as jq's `-n` over empty input (`input`
+    // raises `break` there, and under `no_std`, which has no queue, its own refusal).
+    (
+        r#"def r($n): if $n <= 0 then . else r($n - 1) end; [r(1) | input_line_number, (try input catch "e"), inputs]"#,
+        &[r#"[0,"e"]"#],
     ),
 ];
 
@@ -1075,6 +1084,10 @@ fn the_router_takes_recursive_programs_and_declines_the_rest_7977() {
         "def f($n): if $n == 0 then 1, 2 else f($n - 1) end; last(f(3))",
         // A call in `sub`'s replacement, since #7977 step 7's regex builtins.
         r#"def f($n): if $n == 0 then "b" else f($n - 1) end; "a" | sub("a"; f(2))"#,
+        // The input builtins, since #7977 step 7.
+        "def f($n): if $n == 0 then input else f($n - 1) end; f(2)",
+        "def r: (input | ., r)? // empty; [r]",
+        "def f($n): if $n == 0 then [inputs, input_line_number] else f($n - 1) end; f(2)",
     ] {
         assert!(decide(&program(filter)).is_some(), "takes {filter}");
     }
@@ -1082,8 +1095,7 @@ fn the_router_takes_recursive_programs_and_declines_the_rest_7977() {
         // No recursive def.
         "def k(f): f * 2; [1, 2] | map(k(.))",
         "[range(10)] | add",
-        // An input builtin, a path form.
-        "def f($n): if $n == 0 then input else f($n - 1) end; f(2)",
+        // A path form.
         "def d($n): if $n == 0 then .a else d($n - 1) end; {a: 1} | path(d(3))",
         "def f($n): if $n == 0 then . else f($n - 1) end; {a: 1} | .a |= f(2)",
     ] {
@@ -1212,6 +1224,133 @@ fn the_router_takes_calls_inside_constructors_interpolations_indexes_and_builtin
         let filter = format!("{F}{filter}");
         assert!(!declines(&filter), "declines {filter}");
         assert!(decide(&program(&filter)).is_some(), "takes {filter}");
+    }
+}
+
+/// A row of [`the_input_builtins_run_on_the_machine_as_jq_reads_7977`]: the filter, how many
+/// documents come before the parse error (`None`: no error), and jq's outputs and error.
+#[cfg(feature = "std")]
+type InputRow<'a> = (&'a str, Option<usize>, &'a [&'a str], Option<&'a str>);
+
+/// Seed this thread's input queue, as the CLI does before a run: `docs`, each an integer document
+/// and the 1-based line it ends on, and a parse error with `message` after the first `fault` of
+/// them, if any.
+#[cfg(feature = "std")]
+fn seed_inputs(docs: &[(i64, u32)], fault: Option<(usize, &str)>) {
+    let documents = docs
+        .iter()
+        .map(|&(v, line)| (OwnedValue::Int(v), 0, line))
+        .collect();
+    let errors = fault
+        .into_iter()
+        .map(|(at, message)| (at, EvalError::new(message), (0, 0)))
+        .collect();
+    super::super::super::eval::seed_remaining_inputs_with_errors(documents, None, errors);
+}
+
+/// #7977 step 7: `input`, `inputs` and `input_line_number` run on the machine, through the reads
+/// the shipped evaluators make. `inputs` reads one document each time it is resumed, so a consumer
+/// that stops leaves the rest to later reads, and a read is made where jq makes it: in a tree
+/// recursion, `[a, b]` runs `a` first and `a + b` runs `b` first. Each row was captured from
+/// `/usr/bin/jq` 1.7.1 with `-nc` over `1` to `5`, one per line, or over `1\n2\n[3`, whose parse
+/// error jq reports after the two documents. Both the shipped and the narrow leaf builds answer
+/// each row. `no_std` has no queue to seed.
+#[cfg(feature = "std")]
+#[test]
+fn the_input_builtins_run_on_the_machine_as_jq_reads_7977() {
+    const R: &str = "def r: if false then r else . end; ";
+    const FAULT: &str = "Unfinished JSON term at EOF at line 3, column 2";
+    let five: Vec<(i64, u32)> = (1..=5).map(|i| (i, i as u32)).collect();
+    let rows: &[InputRow<'_>] = &[
+        ("def r: (input | ., r)? // empty; [r]", None, &["[1,2,3,4,5]"], None),
+        (
+            "def loop: input as $x | if $x == 3 then [] else [$x] + loop end; loop, input",
+            None,
+            &["[1,2]", "4"],
+            None,
+        ),
+        // A consumer that stops leaves the rest of the queue.
+        ("first(inputs), input", None, &["1", "2"], None),
+        ("[limit(2; inputs)], input", None, &["[1,2]", "3"], None),
+        (
+            "[label $o | inputs | if . == 2 then break $o else . end], input",
+            None,
+            &["[1]", "3"],
+            None,
+        ),
+        (
+            "first(inputs | select(. > 2)), [inputs]",
+            None,
+            &["3", "[4,5]"],
+            None,
+        ),
+        (
+            "def f($n): if $n == 0 then [inputs] else f($n - 1) end; f(3)",
+            None,
+            &["[1,2,3,4,5]"],
+            None,
+        ),
+        (
+            "def f: (input | [., input_line_number], f)?; [f]",
+            None,
+            &["[[1,1],[2,2],[3,3],[4,4],[5,5]]"],
+            None,
+        ),
+        ("input_line_number, input, input_line_number", None, &["0", "1", "1"], None),
+        // The end of the queue is jq's `break` error for `input`, the end of `inputs`.
+        ("def f: input_line_number, (input | f); [f]", None, &[], Some("break")),
+        ("[inputs], (try input catch .)", None, &["[1,2,3,4,5]", r#""break""#], None),
+        // jq's order of evaluation decides which read comes first.
+        (
+            "def t($n): if $n <= 0 then input else [t($n-1), t($n-1)] end; t(2)",
+            None,
+            &["[[1,2],[3,4]]"],
+            None,
+        ),
+        ("{(input | tostring): input}", None, &[r#"{"1":2}"#], None),
+        // A parse error is raised where it is read, once, and `inputs` re-raises it.
+        ("def f: (input | ., f); f", Some(2), &["1", "2"], Some(FAULT)),
+        ("[inputs]", Some(2), &[], Some(FAULT)),
+        ("first(inputs), [inputs]", Some(2), &["1"], Some(FAULT)),
+        (
+            "(try inputs catch \"c\"), input",
+            Some(2),
+            &["1", "2", r#""c""#],
+            Some("break"),
+        ),
+        (
+            "[., (try input catch .), (try input catch .), (try input catch .), (try input catch .)]",
+            Some(2),
+            &[r#"[null,1,2,"Unfinished JSON term at EOF at line 3, column 2","break"]"#],
+            None,
+        ),
+    ];
+    for &(filter, fault, want, error) in rows {
+        let filter = format!("{R}{filter}");
+        assert!(!declines(&filter), "takes {filter}");
+        let want = Answer {
+            error: error.map(String::from),
+            ..ok(want)
+        };
+        for build in [Build::SHIPPED, Build::NARROW] {
+            let docs = if fault.is_some() {
+                &five[..2]
+            } else {
+                &five[..]
+            };
+            seed_inputs(docs, fault.map(|at| (at, FAULT)));
+            assert_eq!(
+                machine_built(SHIPPED, &filter, build),
+                Ok(want.clone()),
+                "{filter} ({build:?})"
+            );
+        }
+    }
+    seed_inputs(&[], None);
+    // The builtins are the machine's own instructions, never a leaf's.
+    let code = own_instructions(&format!("{R}[input, input_line_number], first(inputs)"));
+    for insn in ["Input", "Inputs", "InputLineNumber"] {
+        assert!(code.contains(insn), "{insn}: {code:?}");
     }
 }
 

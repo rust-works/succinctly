@@ -87,6 +87,14 @@ pub(super) enum Insn {
     Each(bool),
     /// `RANGE`: `[start, end] -> [n]`, one per resumption.
     Range,
+    /// `input`: `[v] -> [doc]`, the next document of the input queue; a parse error there, or
+    /// jq's `break` error at its end, is raised (#7977 step 7).
+    Input,
+    /// `inputs`: `[v] -> [doc]`, one document of the input queue per resumption, each read only
+    /// when asked for; a parse error is raised, and the end of the queue backtracks.
+    Inputs,
+    /// `input_line_number`: `[v] -> [n]`, the line of the last document read.
+    InputLineNumber,
     /// `FORK`: resume at the target when backtracked into without an error.
     Fork(usize),
     Jump(usize),
@@ -212,6 +220,9 @@ impl Insn {
             | Self::Leaf(_)
             | Self::Each(_)
             | Self::Range
+            | Self::Input
+            | Self::Inputs
+            | Self::InputLineNumber
             | Self::Fork(_)
             | Self::JumpIfSet(..)
             | Self::SetSlot(..)
@@ -253,6 +264,9 @@ pub(super) fn insn_name(insn: &Insn) -> &'static str {
         Insn::Leaf(_) => "Leaf",
         Insn::Each(_) => "Each",
         Insn::Range => "Range",
+        Insn::Input => "Input",
+        Insn::Inputs => "Inputs",
+        Insn::InputLineNumber => "InputLineNumber",
         Insn::Fork(_) => "Fork",
         Insn::Jump(_) => "Jump",
         Insn::JumpF(_) => "JumpF",
@@ -520,8 +534,7 @@ fn compile_moving<'e>(
 /// What the machine declines anywhere in a program, prelude bodies included: everything the
 /// path-mode interpreter declines (`declined_construct`: the shipped evaluator's own rewrites,
 /// the extensions it does not run), and on top of that the forms the machine does not run yet:
-/// the path forms (they need the path register in every fork point, #7977 step 8) and the
-/// input builtins (step 7).
+/// the path forms (they need the path register in every fork point, #7977 step 8).
 fn declined_anywhere(e: &Expr) -> bool {
     declined_construct(e).is_some() || not_yet_the_machines(e)
 }
@@ -545,16 +558,15 @@ fn not_yet_the_machines(e: &Expr) -> bool {
                 | B::ToStream
                 | B::LastStream(_)
                 | B::GetPath(_)
-                | B::Input
-                | B::Inputs
-                | B::InputLineNumber
         ),
         _ => false,
     }
 }
 
 /// What a leaf may not hold: a call (jq-defined builtins included), the control the machine runs
-/// itself, or (unless collected, [`blocked_in_leaf`]) `.[]` and `range`.
+/// itself, the input builtins, which it runs itself too (#7977 step 7: a leaf runs to its end
+/// before its first output is used, so a read in one would take a document before the consumer of
+/// an earlier output had run), or (unless collected, [`blocked_in_leaf`]) `.[]` and `range`.
 fn blocks_leaf(e: &Expr) -> bool {
     match e {
         Expr::FuncCall { .. }
@@ -571,6 +583,7 @@ fn blocks_leaf(e: &Expr) -> bool {
         | Expr::Repeat(_)
         | Expr::RecursiveDescent => true,
         Expr::Var(name) => name.starts_with(LOADVN),
+        Expr::Builtin(Builtin::Input | Builtin::Inputs | Builtin::InputLineNumber) => true,
         Expr::Builtin(b) => prelude_call(b).is_some(),
         other => declined_anywhere(other),
     }
@@ -763,9 +776,12 @@ fn found(blocked: bool) -> Visit {
 /// write, `halt_error/1` writes its message before it raises, and `modulemeta` reports a module
 /// it cannot load; yq's `load`, `system` and `eval` are here should they ever reach a jq-mode
 /// program. `halt` only raises, and a leaf's raise waits for its earlier outputs; `halt_error/0`
-/// is a prelude call, which no leaf holds; `input` and its kin are declined. The rest read only
-/// the process's own state (`env`, `$ENV`, `now`, `input_filename`, `get_search_list`), so it
-/// does not matter when in a leaf they run.
+/// is a prelude call, which no leaf holds; `input`, `inputs` and `input_line_number` are the
+/// machine's own instructions ([`blocks_leaf`]). `input_filename` reads where the last of those
+/// reads left the input (#7977 step 7), so it is here too: alone it is a leaf that runs at its
+/// moment, and one that answered twice would answer for a read the consumer of its first output
+/// had not made yet. The rest read only the process's own state (`env`, `$ENV`, `now`,
+/// `get_search_list`), so it does not matter when in a leaf they run.
 fn is_effect(e: &Expr) -> bool {
     use Builtin as B;
     matches!(
@@ -774,6 +790,7 @@ fn is_effect(e: &Expr) -> bool {
             B::Debug
                 | B::Stderr
                 | B::HaltErrorCode(_)
+                | B::InputFilename
                 | B::ModuleMeta
                 | B::Load(..)
                 | B::System(..)
@@ -1983,6 +2000,17 @@ impl<'e> Compiler<'_, 'e> {
             }
             Expr::Builtin(Builtin::Empty) => {
                 self.emit(Insn::Backtrack);
+            }
+            // The input builtins (#7977 step 7): the reads the shipped evaluators make, run at
+            // the point jq runs them, never inside a leaf ([`blocks_leaf`]).
+            Expr::Builtin(Builtin::Input) => {
+                self.emit(Insn::Input);
+            }
+            Expr::Builtin(Builtin::Inputs) => {
+                self.emit(Insn::Inputs);
+            }
+            Expr::Builtin(Builtin::InputLineNumber) => {
+                self.emit(Insn::InputLineNumber);
             }
             Expr::Builtin(b) if native_regex(b) => self.leaf_code(e, true)?,
             Expr::Builtin(b) => match prelude_call(b) {
