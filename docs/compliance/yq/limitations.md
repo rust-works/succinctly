@@ -2969,13 +2969,16 @@ What differed was the second row: succinctly kept evaluating the documents after
 It now stops at the first error the program raises, in every route that prints to stdout (the streamed one, the evaluated one and the `--sort-keys`/mapping-sort DOM fallback), across documents and across files, with that one diagnostic and exit 1.
 A failure to decode a value (`a: "bad \q escape"`) and an evaluator resource cap are not such errors: yq has no counterpart for either, so the run still reaches the documents after one (#355, #1615, #1817).
 `--split-exp` stops the same way and keeps the files of the results before the error, as yq does.
-`--inplace` keeps going past an error as before, and leaves a file that failed untouched (#1615).
-It prints only the first error the program raises, as yq does, since [#8204](https://github.com/rust-works/succinctly/issues/8204); the documents and files after it are still evaluated, and a later file that fails is still left untouched.
-Where yq writes no file at all, `--inplace` still writes the files before the first failed one and the ones after it that do not fail.
+`--inplace` keeps going past an error as before (#1615).
+It prints only the first error the program raises, as yq does, since [#8204](https://github.com/rust-works/succinctly/issues/8204); the documents and files after it are still evaluated.
+Since [#8252](https://github.com/rust-works/succinctly/issues/8252) it writes no file from a run with an error anywhere in it, as yq does: every file's output waits until the run is over (`tests/yq_cli/i8252.rs`).
+`halt` and `halt_error` (`--jq-extensions`, which yq does not have) still end such a run with their own exit status, so a run where one file raised and a later one halts exits 0 for `halt` and writes no file, where the files between the two were written before #8252.
+A file the run cannot write is then never reached either, so with an error and a later `halt` such a run exits 0 where the failed write made it exit 1.
+A write that fails part-way (a read-only file among several) leaves the files written before it, as before; a file named more than once is written once, at its first place, with its last reading's output.
 `--on-error=continue|stop` is a succinctly extension (ADR-0018 rule 5, [#5507](https://github.com/rust-works/succinctly/issues/5507)), the flag `succinctly jq` has had since #5471.
 Without it nothing changes, and `stop` spells that default out.
 `continue` switches the stop-at-the-first-error rule off, since yq has no reference behaviour for carrying on: every document and file is evaluated on every route above and in `--split-exp`, every error is reported, and the exit code is 1 if any failed.
-Under `--inplace`, `stop` also edits no file after the first one that failed, where the default carries on.
+Under `--inplace`, `stop` also evaluates no file after the first one that failed, where the default carries on; neither writes a file from such a run.
 The exit code stays 1 in every mode, as yq's does for an error and for `-e`'s falsy result alike, so a script cannot tell them apart.
 `--eval-all` and `--slurp` evaluate everything together, so they have no later document to stop before.
 
@@ -7955,7 +7958,7 @@ Still different:
   So is one on a `---` line that ends in `\r`.
 - `ea -i` writes the empty document of a later file's first `---` of two as `null`, where yq writes it empty (below).
 - Under `--unwrapScalar=false`, `-i` writes a document with no content without the empty line yq writes after its header (`-i` leaves `# h` as it was, where yq writes `# h` and an empty line).
-  yq's `-i` over several files writes every result to the first and writes nothing when a later file fails to read, where `succinctly yq` writes each file before reading the next, so the line would change files yq leaves alone ([#8201](https://github.com/rust-works/succinctly/issues/8201)).
+  yq's `-i` over several files writes every result to the first, where `succinctly yq` writes each file back to itself, so the line would change files yq leaves alone ([#8201](https://github.com/rust-works/succinctly/issues/8201)).
 - Under `--unwrapScalar=false` a later file of one `---` document with a comment still takes the header route, which prints the lines under the marker as written, with no empty line of the document's own, and drops a comment beside the marker: yq prints the empty line first and every comment under it (`a: 1` / `---` / blank / `# c` for `--- # c`).
 - A later file's `---` document is not read this way when the file ends a line in a lone `\r` or a Unicode line break (U+0085, U+2028, U+2029), or holds a character yq's reader refuses: such a file is read as a first file would be, where yq reads what follows the break or fails.
 - Under `-N`, the line a later `---` document now prints turns some runs that matched yq only because two differences cancelled into runs that differ.
@@ -8988,4 +8991,4 @@ These still differ:
 - **Without `ea`, a run with a match writes each file back to itself**, where yq writes every result into the first file.
   So a file that matched nothing is rewritten, or emptied, once another file matches, where yq leaves every file after the first as it was.
   A file read before the first match is written when the match comes, and not at all if none does.
-  A file written before a later one fails stays written, where yq writes nothing from a run that failed.
+  A run that fails writes no file, as in yq ([#8252](https://github.com/rust-works/succinctly/issues/8252)).
