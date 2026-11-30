@@ -27246,7 +27246,7 @@ fn update_together<S: EvalSemantics, V: DocumentValue>(
                             YqContextNode::Owned(doc) => {
                                 super::eval::yq_replay_declined::<S>(path, doc)
                             }
-                            YqContextNode::Value(_) => true,
+                            YqContextNode::Value(_) => true, // patchcov: coverage tolerate-line reason="defensive: the entries an --eval-all update stage receives are document cursors or values a stage wrote (owned); no shape found hands it a cursor-less value (#8209)"
                         }))
                 {
                     let _off = super::eval::yq_update_replay_off::enter();

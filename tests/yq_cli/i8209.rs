@@ -71,6 +71,8 @@ const RAISES: &[(&str, &str, &str)] = &[
     ("a: 1\n", "(.c[0], .c[-1]) |= error(key)", "0"),
     ("c: []\n", "(.c[0], .c[-1]) |= error(key)", "0"),
     ("c: []\n", "(.c[0], .c[-1]) |= error(.)", "null"),
+    // A target below a `null` that `L` creates, and one beside it.
+    ("c: null\na: 1\n", "(.c.p.q, .a) |= error(.)", "1"),
     // A target before one of its own parents keeps the forward order, which answers as yq does.
     ("a: 1\n", "(.c[0], .c) |= error(.)", "null"),
     ("a: 1\n", "(.c.p.q, .c.p) |= error(.)", "null"),
@@ -111,6 +113,8 @@ fn an_eval_all_update_raises_its_last_failing_target_8209() -> Result<()> {
     for (input, filter, message) in RAISES_TOGETHER {
         assert_raises(filter, input, &["--eval-all"], message)?;
     }
+    // Over entries a write has made, the union still runs branch by branch.
+    assert_raises(".z = 1 | (.a, .b) |= error(.)", TWO, &["--eval-all"], "4")?;
     // A union pads the arrays of every document before any right side runs.
     assert_raises(
         "(.c[1], .c[]) |= error(key)",
@@ -322,6 +326,15 @@ fn recorded_updates_keep_the_first_target_8209() -> Result<()> {
         &[],
         "true",
     )?;
+    // More than 256 containers on the targets' ways down count as possibly shared (yq `299`).
+    let many = format!(
+        "[{}]\n",
+        (0..300)
+            .map(|i| format!("[{i}]"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    assert_raises(".[][] |= error(.)", &many, &[], "0")?;
     // A document with an alias (yq `x`, the alias's name).
     assert_raises("(.a, .b) |= error(.)", "a: &x 1\nb: *x\n", &[], "1")?;
     // A right side that is a write, which `with(p; f)` may have been parsed into (yq `5`, and `4`
