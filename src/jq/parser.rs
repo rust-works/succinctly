@@ -1202,6 +1202,101 @@ fn is_plain_literal(expr: &Expr) -> bool {
     }
 }
 
+/// The value branches and the `(PATH | key)` branches' paths of an assignment target that is a
+/// comma mixing the two, as yq reads `(.a, .t | key) = "q"` (a pipe binds tighter than `,`):
+/// `.a` and `(.t | key)` (#8140). yq resolves every target first, then writes the value to each
+/// value branch and renames the key of each key branch's member.
+///
+/// `None` keeps the ordinary reading, which writes the value branches and drops the key branches:
+///
+/// - a target that is not a comma, or a comma with no key branch;
+/// - a right side that is not a string, number or boolean literal. yq evaluates the right side once
+///   per target, against the document as the earlier targets left it, so one that reads the
+///   document (`(.t | key, .u) = .t`) sees a renamed member where a split would not; a `null` (or
+///   `~`) name is spelled `~:` or `null:` by yq after the literal's spelling, which a key here
+///   does not keep;
+/// - a branch, value or key, that is not a chain of fields, indexes that are not negative, and
+///   slices (an iteration, a `select`, a `..`, a negative index): such a branch resolves to
+///   different nodes once an earlier write has changed the document;
+/// - a key branch whose path begins, or is, a value branch's path (`(.t, .t | key)`, `(.m | key,
+///   .m.x)`), or a value branch under the renamed member's new name (`(.q, .t | key) = "q"`).
+///   The split renames first and then writes, each by path, which is yq's answer only where
+///   neither moves what the other's path names.
+fn yq_mixed_key_comma(target: &Expr, value: &Expr) -> Option<(Vec<Expr>, Vec<Expr>)> {
+    fn branches<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
+        match expr {
+            Expr::Paren(inner) => branches(inner, out),
+            Expr::Comma(items) => items.iter().for_each(|item| branches(item, out)),
+            other => out.push(other),
+        }
+    }
+    // The names a chain steps by before its first slice, or `None` for a branch that is not such a
+    // chain. A step past a slice lands on yq's copy of the slice, so it names nothing here.
+    fn chain(expr: &Expr, out: &mut Vec<String>, sliced: &mut bool) -> bool {
+        match expr {
+            Expr::Field(name) => {
+                if !*sliced {
+                    out.push(name.clone());
+                }
+                true
+            }
+            Expr::Index { idx, .. } if *idx >= 0 => {
+                if !*sliced {
+                    out.push(idx.to_string());
+                }
+                true
+            }
+            Expr::Slice { .. } => {
+                *sliced = true;
+                true
+            }
+            Expr::Paren(inner) => chain(inner, out, sliced),
+            Expr::Pipe(stages) => stages.iter().all(|stage| chain(stage, out, sliced)),
+            _ => false,
+        }
+    }
+    let name = match super::eval::unwrap_paren(value) {
+        Expr::Literal(Literal::String(text)) => text.to_string(),
+        Expr::Literal(Literal::NumberLiteral(_, text)) => text.clone(),
+        Expr::Literal(Literal::Int(n)) => n.to_string(),
+        Expr::Literal(Literal::Bool(b)) => b.to_string(),
+        _ => return None,
+    };
+    let mut all = Vec::new();
+    branches(target, &mut all);
+    if all.len() < 2 {
+        return None;
+    }
+    let (mut values, mut keys) = (Vec::new(), Vec::new());
+    let (mut written, mut renamed) = (Vec::new(), Vec::new());
+    for branch in all {
+        let (path, is_key) = match branch.key_node_prefix() {
+            Some(prefix) => (prefix, true),
+            None => (branch.clone(), false),
+        };
+        let (mut names, mut sliced) = (Vec::new(), false);
+        if !chain(&path, &mut names, &mut sliced) {
+            return None;
+        }
+        if is_key {
+            keys.push(path);
+            renamed.push(names);
+        } else {
+            values.push(path);
+            written.push(names);
+        }
+    }
+    let crossed = renamed.iter().any(|key| {
+        let mut new_member = key.clone();
+        new_member.pop();
+        new_member.push(name.clone());
+        written
+            .iter()
+            .any(|path| path.starts_with(key) || path.starts_with(&new_member))
+    });
+    (!keys.is_empty() && !crossed).then_some((values, keys))
+}
+
 /// yq's `with(PATH; BODY)` and `PATH |= (BODY)` whose body assigns metadata, as the pipe-stage
 /// form that already works (#7069): every stage of the body with `PATH` put in front of its target,
 /// in the same order. `with(.a.b; . = "new" | . style="double")` is `.a.b = "new" | .a.b
@@ -3177,6 +3272,60 @@ fn yq_assign_after_descent(stages: Vec<Expr>) -> Vec<Expr> {
     out.push(update);
     out.extend_from_slice(&stages[at + 1..]);
     out
+}
+
+/// A yq program whose whole filter is an `=` or `|=` over a comma target that mixes value branches
+/// with key branches ([`yq_mixed_key_comma`]), as the key rename followed by the value writes:
+/// `(V1, V2, (K1 | key), ...) = LITERAL` is `((K1, ...) | key) = LITERAL | V1 = LITERAL | V2 =
+/// LITERAL` (#8140). Any other program is returned as it is.
+///
+/// yq resolves every target before it writes any; renaming first, against the document as it was
+/// read, is the same where no key branch's path begins a value branch's, which
+/// [`yq_mixed_key_comma`] checks. Each part is the ordinary write of its own target, slices
+/// included: a branch through a slice result writes or renames nothing, as yq's copy of that result
+/// takes it (#8106). A rename that is not exactly yq's keeps the document as it was
+/// ([`Expr::is_split_key_rename`]), so the program answers what the unsplit target answers.
+///
+/// Only the whole filter is split: there the presentation replay follows the rename and the writes,
+/// so the renamed key keeps its comments as in yq. Inside anything else (`. as $d | ...`, `..., .`,
+/// `.m | ... | .`, `with`, after `.. | select(..)`, a `def` before it) the replay may not follow the
+/// filter, and the renamed key would lose a comment that yq and the unsplit target both keep.
+fn yq_split_whole_program(expr: Expr) -> Expr {
+    let (path, value, is_update) = match &expr {
+        Expr::Assign { path, value } => (path, value, false),
+        Expr::Update { path, filter } => (path, filter, true),
+        _ => return expr,
+    };
+    let Some((values, keys)) = yq_mixed_key_comma(path, value) else {
+        return expr;
+    };
+    let value = (**value).clone();
+    // A bare comma, even of one branch, marks the rename as this split's
+    // (`Expr::is_split_key_rename`): one the document does not allow leaves the document as it
+    // was, and the value writes then answer what the target answered before the split.
+    let mut stages = vec![Expr::MetaAssign {
+        target: Box::new(Expr::Pipe(
+            vec![Expr::Comma(keys), Expr::Builtin(Builtin::Key)].into(),
+        )),
+        slot: MetaSlot::KeyName,
+        value: Box::new(value.clone()),
+        is_update,
+    }];
+    stages.extend(values.into_iter().map(|branch| {
+        let path = Box::new(branch);
+        if is_update {
+            Expr::Update {
+                path,
+                filter: Box::new(value.clone()),
+            }
+        } else {
+            Expr::Assign {
+                path,
+                value: Box::new(value.clone()),
+            }
+        }
+    }));
+    Expr::pipe(stages)
 }
 
 /// #6821: a pipe in yq mode whose stage after the first is a bare `$name`. yq's `GET_VARIABLE`
@@ -15043,7 +15192,11 @@ pub fn parse_with_mode_and_extensions(
         // Ensure we consumed all input
         parser.skip_ws();
         if parser.is_eof() {
-            Ok(expr)
+            Ok(if parser.mode == ParserMode::Yq {
+                yq_split_whole_program(expr)
+            } else {
+                expr
+            })
         } else {
             Err(ParseError::new(
                 format!("unexpected character '{}'", parser.peek().unwrap()),
@@ -15201,10 +15354,13 @@ pub fn parse_program_spelling_yq_tilde_keys(
 
 /// Parse the whole of `parser`'s input as one program.
 fn finish_program(mut parser: Parser<'_>) -> Result<Program, Vec<ParseError>> {
-    let result = parser.parse_program().and_then(|program| {
+    let result = parser.parse_program().and_then(|mut program| {
         // Ensure we consumed all input
         parser.skip_ws();
         if parser.is_eof() {
+            if parser.mode == ParserMode::Yq {
+                program.expr = yq_split_whole_program(program.expr);
+            }
             Ok(program)
         } else {
             Err(ParseError::new(

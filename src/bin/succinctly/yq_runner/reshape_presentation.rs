@@ -36,7 +36,10 @@ pub(super) fn supported(expr: &Expr) -> bool {
             .spelled_int_bracket()
             .is_some_and(|(target, ..)| supported(target)),
         Expr::Paren(inner) => supported(inner),
-        Expr::Pipe(parts) => parts.iter().all(supported),
+        // #8140: the value writes of a split comma target may go past a slice.
+        Expr::Pipe(parts) => parts
+            .iter()
+            .all(|part| supported(part) || (sliced_write(part) && parts.iter().any(split_rename))),
         Expr::Arithmetic {
             op, left, right, ..
         } => plain_op(op) && supported(left) && supported(right),
@@ -65,6 +68,7 @@ pub(super) fn supported(expr: &Expr) -> bool {
         }
         Expr::Assign { path, value } => static_path(path) && supported(value),
         // #6089: a key rename, whose target is a path and whose new name is a supported expression.
+        // #8140: the rename half of a split comma target names a path per branch.
         Expr::MetaAssign {
             target,
             slot: MetaSlot::KeyName,
@@ -73,7 +77,12 @@ pub(super) fn supported(expr: &Expr) -> bool {
         } => {
             target
                 .key_node_prefix()
-                .is_some_and(|prefix| rename_target(&prefix))
+                .is_some_and(|prefix| match &prefix {
+                    Expr::Comma(keys) if target.is_split_key_rename() => keys
+                        .iter()
+                        .all(|key| rename_target(key) || sliced_path(key)),
+                    path => rename_target(path),
+                })
                 && supported(value)
         }
         Expr::Update { path, filter } => static_path(path) && supported(filter),
@@ -262,6 +271,72 @@ fn rename_target(expr: &Expr) -> bool {
         Expr::Paren(inner) => rename_target(inner),
         _ => false,
     }
+}
+
+/// The rename half of a comma target the parser split into a rename and value writes (#8140), or a
+/// pipe or parenthesis that holds one.
+fn split_rename(expr: &Expr) -> bool {
+    match expr {
+        Expr::MetaAssign {
+            target,
+            slot: MetaSlot::KeyName,
+            ..
+        } => target.is_split_key_rename(),
+        Expr::Pipe(parts) => parts.iter().any(split_rename),
+        Expr::Paren(inner) => split_rename(inner),
+        _ => false,
+    }
+}
+
+/// A value write of a split comma target past a slice (#8140): `PATH = LITERAL` or `PATH |=
+/// LITERAL`, `PATH` a [`sliced_path`].
+fn sliced_write(expr: &Expr) -> bool {
+    match expr {
+        Expr::Assign { path, value }
+        | Expr::Update {
+            path,
+            filter: value,
+        } => sliced_path(path) && is_closed_literal(value),
+        _ => false,
+    }
+}
+
+/// A chain of fields, indexes and slices with a slice in it (#8140): a write or a rename past the
+/// slice lands on yq's copy of the slice's result, so it leaves the document's nodes, and their
+/// presentation, as they were.
+fn sliced_path(expr: &Expr) -> bool {
+    fn steps(expr: &Expr, sliced: &mut bool) -> bool {
+        match expr {
+            Expr::Field(_) | Expr::Index { .. } => true,
+            Expr::Slice { .. } => {
+                *sliced = true;
+                true
+            }
+            Expr::Pipe(parts) => parts.iter().all(|part| steps(part, sliced)),
+            Expr::Paren(inner) => steps(inner, sliced),
+            _ => false,
+        }
+    }
+    let mut sliced = false;
+    steps(expr, &mut sliced) && sliced
+}
+
+/// The steps of a [`sliced_path`] before its first slice, or `None` where there are none.
+fn before_slice(expr: &Expr) -> Option<Expr> {
+    fn steps(expr: &Expr, out: &mut Vec<Expr>) -> bool {
+        match expr {
+            Expr::Slice { .. } => false,
+            Expr::Pipe(parts) => parts.iter().all(|part| steps(part, out)),
+            Expr::Paren(inner) => steps(inner, out),
+            step => {
+                out.push(step.clone());
+                true
+            }
+        }
+    }
+    let mut out = Vec::new();
+    steps(expr, &mut out);
+    (!out.is_empty()).then(|| Expr::pipe(out))
 }
 
 fn static_path(expr: &Expr) -> bool {
@@ -1465,6 +1540,24 @@ fn trace_at_depth(
                 reconcile_presentation(value, tree, &result, &targets)
             };
             Some((result, with_node_at(&base, &names, loaded)?))
+        }
+        // #8140: a write past a slice lands on yq's copy of the slice: where it changed nothing,
+        // every node keeps its presentation. One that created the steps before the slice is left
+        // to the plain route.
+        Expr::Assign { path, .. } | Expr::Update { path, .. } if sliced_path(path) => {
+            let result = evaluated(expr, value)?;
+            if result == *value {
+                return Some((result, tree.clone()));
+            }
+            // The steps before the slice were created: the write is theirs, `PREFIX |= .`.
+            let created = next(
+                &Expr::Update {
+                    path: Box::new(before_slice(path)?),
+                    filter: Box::new(Expr::Identity),
+                },
+                input,
+            )?;
+            (created.0 == result).then_some(created)
         }
         Expr::Assign { .. } | Expr::Update { .. } => {
             let result = evaluated(expr, value)?;

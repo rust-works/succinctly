@@ -2693,6 +2693,7 @@ A target that is a sequence item or the document root renames nothing, as in yq.
 A target that does not exist is created as `null` and renamed (`(.a.zz | key) = "q"` adds `q: null`), as in yq.
 An integer bracket on a mapping names the member its read takes, so `(.m[1] | key) = "q"` renames the key `'1'` or `1`, and `(.m[0x1] | key) = "q"` the key `"0x1"`, as in yq (#8070).
 A rename of a plain member reached by navigating into a slice result renames nothing, as in yq, which builds a slice's result as a copy: `(.s[0:1][0].a | key) = "q"`, `(.s[0:1] | .[0].a | key) = "q"` and `(.s[1:][0].a | key) = "q"` leave the document as it is (#8106).
+A comma that mixes value branches with key branches, `(.a, .t | key) = "q"`, which yq reads as `.a, (.t | key)` since a pipe binds tighter than `,`, writes `.a` and renames `t`, as in yq, when the assignment is the whole filter, every branch is a chain of fields, indexes and slices, no key branch's path begins a value branch's, and the right side is a string, number or boolean literal; a branch through a slice writes or renames nothing there, so `(.s[0:1][0].a, .t | key) = "q"` renames `t` (#8140).
 
 Not reproduced:
 
@@ -2718,8 +2719,10 @@ Not reproduced:
   A slice taken through an alias or a merged member writes nothing here and in yq (`.v[0:1][0].a.b = 5` over `x: &x {a: {b: 1}}` / `r: &r [*x]` / `v: *r`).
   A slice of a node that is itself anchored and aliased, or lies inside one, writes nothing here either, where yq writes through the direct path (`.r[0:1][0].a.b = 5` writes `x.a.b: 5`).
   A `del` of a comma of paths: `del(.s[0:1][0].a, .t.n)` deletes `t.n` only, where yq deletes both.
-- **A comma rename with a branch through a slice renames nothing** ([#8140](https://github.com/rust-works/succinctly/issues/8140)).
-  yq renames the plain branches: `(.s[0:1][0].a, .t | key) = "q"` over `s: [{a: 1}]` / `t: 2` renames `t` to `q`.
+- **Some comma targets that mix value and key branches write the value branches only** (#8140).
+  The key branches are dropped where renaming first and then writing, each by path, would not be yq's answer: a right side that is not a string, number or boolean literal (`(.u, .t | key) = .t`, as yq evaluates it once per target against the document the earlier targets left; `= null` and `= ~`, which yq spells as written), a branch that iterates, selects or has a negative index (`(.m[], .t | key) = "q"`), a key branch whose path begins a value branch's (`(.t, .t | key) = "q"`, `(.m | key, .m.x) = "q"`), a value branch under the new name (`(.q, .t | key) = "q"`), a key branch whose member or parent is missing or `null` (yq creates them where the comma reaches them), a name another member already has (yq keeps both entries), a slice's own key, a document with an alias, and a target that is not the whole filter (`. as $d | ...`, `(...) = "q" , .`, `.m | ... | .`, after `.. | select(..)`, inside `with`), where the renamed key's comments could not be kept.
+  Under `eval-all`, which expands aliases, the expanded copy is renamed, where yq renames the anchor's member.
+  yq renames the key in each.
 - **A name that is a mapping, a sequence or a text with a line break is refused**, where yq writes a complex `? ` key or a `? |-` block key.
 - **The key keeps its quoting only where the presentation replay reads the filter.**
   A target of fields, indexes and `.[]`, and a right side of literals, `.` and arithmetic on them, keep the key's quoting, anchor and comments.
