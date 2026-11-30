@@ -227,5 +227,7 @@ fn test_writes_yq_does_not_carry_to_the_anchor_change_nothing_8139() -> Result<(
         (".s += [{\"a\": 0}] | del(.s[1:][0].a)", D7, &[], D7_ADDED),
         (".s += [{\"a\": 0}] | .s[1:2][0].y.a = 5", D7, &[], D7_ADDED),
         (".s[0:1][0] |= select(. == 1) |= 8", D6, &[], D6),
+        // An earlier stage that keeps the values but rebuilds the sequence.
+        (".s += [] | .s[1:][0].a = 5", D7, &[], D7),
     ])
 }

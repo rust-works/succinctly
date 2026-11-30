@@ -1699,8 +1699,11 @@ pub mod alias_identity {
         merged_by_member: std::collections::HashMap<Vec<u8>, usize>,
         /// Every proper prefix of a member's position.
         merged_prefixes: std::collections::HashSet<Vec<u8>>,
-        /// The document as read, before any stage of the filter wrote to it (#8139).
+        /// The document as read (#8139).
         pristine: Option<OwnedValue>,
+        /// Whether a write of the filter has run ([`mirror_after_write`]): a slice is collapsed
+        /// only in the first (#8139).
+        wrote: core::cell::Cell<bool>,
     }
 
     impl AliasTable {
@@ -1743,6 +1746,7 @@ pub mod alias_identity {
                 merged_by_member: std::collections::HashMap::new(),
                 merged_prefixes: std::collections::HashSet::new(),
                 pristine: None,
+                wrote: core::cell::Cell::new(false),
             }
         }
 
@@ -2238,12 +2242,14 @@ pub mod alias_identity {
         hops: usize,
     ) -> Option<Vec<Vec<Expr>>> {
         // yq writes nothing through a slice taken through an alias (`.v[0:1][0].a = 5` over
-        // `r: &r [*x]` / `v: *r`), nor in a document an earlier stage wrote to
-        // (`.s += [{"a": 0}] | .s[1:][0].a = 5`), whose nodes are rebuilt (#8139).
+        // `r: &r [*x]` / `v: *r`), nor in a document an earlier stage wrote to, whose nodes it may
+        // have rebuilt (`.s += [] | .s[1:][0].a = 5`), so only the filter's first write, over the
+        // document as read, collapses a slice (#8139).
         if hops > 0
             || !opts.collapse_slices
             || NO_SLICE_COLLAPSE.with(std::cell::Cell::get)
-            || !table.pristine.as_ref().is_some_and(|p| p.identical(doc))
+            || table.wrote.get()
+            || table.pristine.as_ref() != Some(doc)
         {
             return None;
         }
@@ -2414,6 +2420,7 @@ pub mod alias_identity {
         with_table(|table| {
             propagate_merged_members(pre, post, &table.merged);
             propagate_anchor_writes(pre, post, &table.groups);
+            table.wrote.set(true);
         });
     }
 
