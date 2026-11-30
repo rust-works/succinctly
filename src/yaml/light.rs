@@ -7502,8 +7502,15 @@ impl<'a> YamlString<'a> {
                 // Empty line - include in content area
                 pos += break_len;
             } else {
-                if line_indent < content_indent {
-                    // Dedent - end of block
+                // A dedent ends the block, and so does a `---` or `...` marker at column 0, which
+                // can only be read as content of a zero-indented scalar on a `--- |` line: go-yaml
+                // ends every scalar at a marker, so `--- |` / `...` is `""` and the document ends
+                // there (#8230).
+                if line_indent < content_indent
+                    || (line_indent == 0
+                        && matches!(text.get(pos..pos + 3), Some(b"---" | b"..."))
+                        && crate::yaml::is_seq_indicator_next(text.get(pos + 3).copied()))
+                {
                     pos = line_start;
                     break;
                 }
