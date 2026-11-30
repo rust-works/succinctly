@@ -145,7 +145,7 @@ fn an_in_place_assignment_whose_left_side_selects_nothing_writes_the_documents_8
     ];
     for (filter, after) in ONE_FILE {
         let mut file = NamedTempFile::new()?;
-        write!(file, "b: 2\n")?;
+        writeln!(file, "b: 2")?;
         let (stdout, _stderr, code) = run_yq_files(filter, &[file.path()], &["-i"])?;
         assert_eq!((stdout.as_str(), code), ("", 0), "{filter}");
         assert_eq!(std::fs::read_to_string(file.path())?, *after, "{filter}");
@@ -156,9 +156,9 @@ fn an_in_place_assignment_whose_left_side_selects_nothing_writes_the_documents_8
     ];
     for (filter, after) in TWO_FILES {
         let mut first = NamedTempFile::new()?;
-        write!(first, "b: 2\n")?;
+        writeln!(first, "b: 2")?;
         let mut second = NamedTempFile::new()?;
-        write!(second, "b: 3\n")?;
+        writeln!(second, "b: 3")?;
         let (stdout, _stderr, code) = run_yq_files(
             filter,
             &[first.path(), second.path()],
@@ -195,9 +195,9 @@ fn what_still_differs_from_yq_8199() -> Result<()> {
     // Without `--eval-all`, `-i` over several files writes each file whose documents answer, even
     // when another file's raise: yq writes none (and writes every document to the first file).
     let mut first = NamedTempFile::new()?;
-    write!(first, "zz:\n  - 1\n")?;
+    writeln!(first, "zz:\n  - 1")?;
     let mut second = NamedTempFile::new()?;
-    write!(second, "b: 3\n")?;
+    writeln!(second, "b: 3")?;
     let (_stdout, stderr, code) = run_yq_files(
         "(.zz.q | .. | select(.)) = 5",
         &[first.path(), second.path()],
