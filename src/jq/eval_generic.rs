@@ -27235,7 +27235,9 @@ fn update_together<S: EvalSemantics, V: DocumentValue>(
                             match run(&update, state) {
                                 Ok(mut out) if out.len() == 1 => *state = out.swap_remove(0),
                                 Err(error @ Control::Error(_)) => return Err(Flow::Escaped(error)),
+                                // patchcov: coverage tolerate reason="unreachable: an update answers one document per entry, and sides with no effect raise no break past it (#8209)"
                                 _ => return Err(Flow::Escaped(raised)),
+                                // patchcov: coverage end
                             }
                         }
                     }
