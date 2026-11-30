@@ -85,7 +85,10 @@ pub(super) fn supported(expr: &Expr) -> bool {
                 })
                 && supported(value)
         }
-        Expr::Update { path, filter } => static_path(path) && supported(filter),
+        Expr::Update { path, filter } => {
+            (static_path(path) && supported(filter))
+                || (sliced_path(path) && is_closed_literal(filter))
+        }
         _ => false,
     }
 }
@@ -291,6 +294,24 @@ fn sliced_path(expr: &Expr) -> bool {
     }
     let mut sliced = false;
     steps(expr, &mut sliced) && sliced
+}
+
+/// The steps of a [`sliced_path`] before its first slice, or `None` where there are none.
+fn before_slice(expr: &Expr) -> Option<Expr> {
+    fn steps(expr: &Expr, out: &mut Vec<Expr>) -> bool {
+        match expr {
+            Expr::Slice { .. } => false,
+            Expr::Pipe(parts) => parts.iter().all(|part| steps(part, out)),
+            Expr::Paren(inner) => steps(inner, out),
+            step => {
+                out.push(step.clone());
+                true
+            }
+        }
+    }
+    let mut out = Vec::new();
+    steps(expr, &mut out);
+    (!out.is_empty()).then(|| Expr::pipe(out))
 }
 
 fn static_path(expr: &Expr) -> bool {
@@ -1498,9 +1519,20 @@ fn trace_at_depth(
         // #8140: a write past a slice lands on yq's copy of the slice: where it changed nothing,
         // every node keeps its presentation. One that created the steps before the slice is left
         // to the plain route.
-        Expr::Assign { path, .. } if sliced_path(path) => {
+        Expr::Assign { path, .. } | Expr::Update { path, .. } if sliced_path(path) => {
             let result = evaluated(expr, value)?;
-            (result == *value).then(|| (result, tree.clone()))
+            if result == *value {
+                return Some((result, tree.clone()));
+            }
+            // The steps before the slice were created: the write is theirs, `PREFIX |= .`.
+            let created = next(
+                &Expr::Update {
+                    path: Box::new(before_slice(path)?),
+                    filter: Box::new(Expr::Identity),
+                },
+                input,
+            )?;
+            (created.0 == result).then_some(created)
         }
         Expr::Assign { .. } | Expr::Update { .. } => {
             let result = evaluated(expr, value)?;
