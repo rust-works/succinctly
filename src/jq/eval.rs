@@ -45504,8 +45504,9 @@ fn rename_members(root: &mut OwnedValue, renames: &[(Expr, String)]) -> Result<(
 ///
 /// - a document with an alias, whose member a rename here reaches through a copy of the anchor
 ///   (`r: *x` is rewritten as a mapping of its own), where yq renames the anchor's member;
-/// - a key branch that names a member the document lacks: yq creates it (`q: null`) where the
-///   comma reaches it, among the value branches' own creations, and that order is lost;
+/// - a key branch that names a member the document lacks, or steps through one: yq creates it
+///   (`q: null`) where the comma reaches it, among the value branches' own creations, and that
+///   order is lost;
 /// - a slice's own key (`(.t, .s[0:1] | key) = "q"`), which yq renames and a plain rename refuses;
 /// - a name another member of the mapping already has (yq keeps both entries), or a mapping that
 ///   repeats a key, both refused by a plain rename.
@@ -45534,6 +45535,48 @@ fn eval_split_key_rename<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     eval_key_rename_resolved::<W, S>(target, value_expr, is_update, input, optional)
 }
 
+/// Whether the mapping or sequence each key branch of a split rename steps into last is in `doc`
+/// as it was read (#8140). Where one is missing, resolving the branches together creates it for
+/// the first branch that reaches it, as a sequence for `.m[0]`, and a later `.m.y` then fails where
+/// yq, which resolves each branch against its own nodes, and the unsplit target both answer. A step
+/// past a slice is not walked: it lands on yq's copy of the slice.
+fn split_rename_parents_exist(prefix: &Expr, doc: &OwnedValue) -> bool {
+    fn steps<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
+        match expr {
+            Expr::Paren(inner) => steps(inner, out),
+            Expr::Pipe(stages) => stages.iter().for_each(|stage| steps(stage, out)),
+            step => out.push(step),
+        }
+    }
+    let keys: &[Expr] = match prefix {
+        Expr::Comma(keys) => keys,
+        one => core::slice::from_ref(one), // patchcov: coverage tolerate-line reason="unreachable: a split rename's prefix is a bare comma (#8140)"
+    };
+    keys.iter().all(|key| {
+        let mut path = Vec::new();
+        steps(key, &mut path);
+        path.pop();
+        let mut node = doc;
+        for step in path {
+            node = match (step, node) {
+                (Expr::Slice { .. }, OwnedValue::Array(_)) => return true,
+                (Expr::Field(name), OwnedValue::Object(map)) => match map.get(name.as_str()) {
+                    Some(next) => next,
+                    None => return false,
+                },
+                (Expr::Index { idx, .. }, OwnedValue::Array(items)) => {
+                    match array_slot(items.len(), *idx).and_then(|at| items.get(at)) {
+                        Some(next) => next,
+                        None => return false,
+                    }
+                }
+                _ => return false,
+            };
+        }
+        true
+    })
+}
+
 /// Whether [`eval_split_key_rename`] keeps its input: a key branch's member is missing, a slice's
 /// own key is named, or the new name collides. `Err` is the answer resolving the targets gave
 /// instead (an error, or a no-op's unchanged document), which the rename answers as it would.
@@ -45549,6 +45592,9 @@ fn split_rename_is_refused<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     else {
         return Ok(true); // patchcov: coverage tolerate-line reason="unreachable: the parser splits off a `(PATH | key)` target with a literal right side only (#8140)"
     };
+    if !split_rename_parents_exist(&prefix, unchanged) {
+        return Ok(true);
+    }
     let resolved = match yq_resolve_assign_targets::<W, S>(
         &prefix,
         value_expr,
