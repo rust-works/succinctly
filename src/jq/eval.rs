@@ -43922,7 +43922,6 @@ fn yq_last_failing_target<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     if targets.len() < 2 || yq_concrete_replay_declined(&targets, &doc) {
         return None;
     }
-    let mut untouched = true;
     for path in targets.iter().rev() {
         let pos = base.map(|base| UpdatePos {
             path: base.to_vec(),
@@ -43930,21 +43929,18 @@ fn yq_last_failing_target<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             pre: None,
             shares_pre: false,
         });
-        let outcome = if untouched && is_root_path(path) {
-            update_root_with_filter::<S>(&mut doc, filter_expr, pos.as_ref(), Reentry::Proven, None)
-        } else {
-            update_path_with_deletes::<S>(
-                &mut doc,
-                path,
-                filter_expr,
-                false,
-                scalar_noop,
-                pos.as_ref(),
-                None,
-            )
-        };
-        match outcome {
-            Ok(wrote) => untouched &= !wrote,
+        // The root, a parent of every other target, is never named after another here
+        // ([`yq_concrete_replay_declined`]), so it is written last, as a sub-path is.
+        match update_path_with_deletes::<S>(
+            &mut doc,
+            path,
+            filter_expr,
+            false,
+            scalar_noop,
+            pos.as_ref(),
+            None,
+        ) {
+            Ok(_) => {}
             Err(EvalEscape::Error(e)) if !e.is_update_collapse() => return Some(e),
             Err(_) => return None,
         }

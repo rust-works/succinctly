@@ -46,12 +46,6 @@ const RAISES: &[(&str, &str, &str)] = &[
     // A missing target is created first.
     (AB, "(.a, .b, .c) |= error(.)", "null"),
     (AB, "(.a, .b, .c) |= error(. // \"nul\")", "nul"),
-    // The root last in `L`, and so first on the way back, before any write.
-    (
-        AB,
-        "(.a, .) |= (((tag == \"!!int\") and true) // error(.a))",
-        "1",
-    ),
     // The root first in `L`, and so last, over the `a` already written.
     (
         AB,
@@ -289,6 +283,14 @@ fn recorded_updates_keep_the_first_target_8209() -> Result<()> {
         "[{x: 1}, {x: 1}]\n",
         &[],
         "0.x",
+    )?;
+    // A target before one of its own parents, here the root (yq `1`, the root's error on the way
+    // back).
+    assert_raises(
+        "(.a, .) |= (((tag == \"!!int\") and true) // error(.a))",
+        AB,
+        &[],
+        "true",
     )?;
     // A document with an alias (yq `x`, the alias's name).
     assert_raises("(.a, .b) |= error(.)", "a: &x 1\nb: *x\n", &[], "1")?;
