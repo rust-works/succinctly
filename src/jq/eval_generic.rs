@@ -19373,6 +19373,8 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
         }
 
         Expr::Array(inner) => {
+            // #8119: a `with_dtf` scope inside the collect is not declined by a reader outside it.
+            let _scopes = ScopesDeclined::lift::<S>();
             // A failure after a `?//` (a label break, a try escape, an
             // operator on its output) may be consumed by its retry, so
             // collect any body holding one from the sink route (#3410).
@@ -26447,6 +26449,21 @@ impl ScopesDeclined {
             return Some(Self { previous });
         }
         let _ = on;
+        None
+    }
+
+    /// Lifts a raised decline over the body of a yq collect (`[...]`), which builds a new node
+    /// whose members stand at their own indices whatever route made them, so a scope inside it
+    /// hands the reader that raised the decline no value of its own and is taken as anywhere else
+    /// (#8119: `[.x[] | ([.[] | with_dtf(L; . + 1, 0)], 5) | path]`). A reader inside the body
+    /// still declines a scope there, through its own stage list and the walk's own raise. It
+    /// writes the flag only when it is set, and jq mode does not read it.
+    fn lift<S: EvalSemantics>() -> Option<Self> {
+        #[cfg(feature = "std")]
+        if S::TAG == EvalTag::Yq && scopes_declined() {
+            let previous = SCOPES_DECLINED.with(|flag| flag.replace(false));
+            return Some(Self { previous });
+        }
         None
     }
 }
@@ -39204,6 +39221,8 @@ fn path_context_walk_generic<S: EvalSemantics, V: DocumentValue>(
         // collected in full and an error anywhere inside it is the array's
         // error, with nothing emitted.
         Expr::Array(inner) => {
+            // #8119: as in `eval_single`.
+            let _scopes = ScopesDeclined::lift::<S>();
             let mut items = Vec::new();
             let mut failure = None;
             let mut shared = SharedAncestors::default();
