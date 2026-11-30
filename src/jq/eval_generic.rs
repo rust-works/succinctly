@@ -22815,15 +22815,16 @@ fn yq_each_as_over_list<S: EvalSemantics, V: DocumentValue>(
                     bound.push(pair);
                     Demand::Continue
                 }
+                // patchcov: coverage tolerate reason="unreachable: the walk above read the same nodes and answered, so the source's own route reads them too (#8210)"
                 Err(_) => {
                     unread = true;
                     Demand::Stop
-                }
+                } // patchcov: coverage end
             }
         });
     drop(source_scope);
     if unread || !matches!(flow, Flow::Exhausted) || bound.len() != placed.len() {
-        return None;
+        return None; // patchcov: coverage tolerate-line reason="unreachable: the walk above ran the same stages without an escape, and the routes agree on how many values each stage answers (#8210)"
     }
     // Only a computed value the walk stands at a document node gains anything: a value its own
     // route already places, and one that stands nowhere (a literal), are bound as they were, and

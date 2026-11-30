@@ -221,11 +221,23 @@ fn shapes_left_as_they_were_8210() -> Result<()> {
             "[.x[0] | (.[] | with_dtf(.; ., . + 1)) as $v | $v | path]",
             "[[\"x\",0,0],[\"x\",0,0],[\"x\",0,1],[\"x\",0,1],[\"x\",0,2],[\"x\",0,2]]\n",
         ),
-        // A once-built stage in the source (yq: `4`).
+        // A once-built stage in the source, also as a `with_dtf` body (yq: `4` and `[[]]`).
         (
             XS,
             "[.x[0] | (.[] | (now, .)) as $v | $v | path] | length",
             "6\n",
+        ),
+        (
+            XS,
+            "[.x[0] | (.[] | with_dtf(\"2006\"; now)) as $v | $v | path]",
+            "[[\"x\",0]]\n",
+        ),
+        // A head that may land on a missing key, in a source that reads a position (yq:
+        // `[["x","0"],[]]`).
+        (
+            XS,
+            "[.x | (.[0] | (key, 0)) as $v | ($v | path)]",
+            "[[\"x\",0],[]]\n",
         ),
         // A write's right side (#8023; yq: `{"x":[[3,3,3,3,3,3]]}`).
         (
