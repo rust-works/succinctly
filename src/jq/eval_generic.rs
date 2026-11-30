@@ -22855,11 +22855,10 @@ fn yq_each_as_over_list<S: EvalSemantics, V: DocumentValue>(
                 let mut take = |item: GenericItem<V>| -> Demand {
                     let (bound, origin) = match generic_item_into_owned_with_origin::<V, S>(item) {
                         Ok(pair) => pair,
-                        // patchcov: coverage tolerate reason="unreachable from the yq runner: a node the navigation reached decoded already, and `. + 1` or `[.]` of it is an owned value (#8210)"
                         Err(control) => {
-                            ended = Some(Flow::Escaped(control));
-                            return Demand::Stop;
-                        } // patchcov: coverage end
+                            ended = Some(Flow::Escaped(control)); // patchcov: coverage tolerate-line reason="unreachable from the yq runner: a node the navigation reached decoded already, and `. + 1` or `[.]` of it is an owned value (#8210)"
+                            return Demand::Stop; // patchcov: coverage tolerate-line reason="unreachable from the yq runner: a node the navigation reached decoded already, and `. + 1` or `[.]` of it is an owned value (#8210)"
+                        }
                     };
                     let origin = origin.or_else(|| yq_bind_leaf_origin(leaf, &node));
                     if shape.union {

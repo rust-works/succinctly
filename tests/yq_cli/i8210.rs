@@ -270,6 +270,40 @@ fn navigation_edges_8210() -> Result<()> {
     Ok(())
 }
 
+/// The edges of the shape, each as yq answers it: a source with no navigation, a body that reads
+/// only its own position, a nested pipe in a pipe stage's source, and a pipe stage's navigation
+/// that iterates a scalar (no node; the body runs once with the variable unset).
+#[test]
+fn shape_edges_8210() -> Result<()> {
+    for (filter, yq) in [
+        (
+            ".x[0][0] | [(., . + 1) as $v | $v | path]",
+            "[[\"x\",0,0],[\"x\",0,0]]\n",
+        ),
+        (
+            "[(.x[0][] | (., . + 1)) as $v | path]",
+            "[[],[],[],[],[],[]]\n",
+        ),
+        (
+            "[.x[0] | (.[] | (. | (., . + 1))) as $v | $v | path]",
+            "[[\"x\",0,0],[\"x\",0,1],[\"x\",0,2],[\"x\",0,0],[\"x\",0,1],[\"x\",0,2]]\n",
+        ),
+        ("[.x[0][0] | (.[] | (., . + 1)) as $v | $v | path]", "[]\n"),
+        (
+            "[.x[0][0] | (.[] | (., . + 1)) as $v | [$v | path, path]]",
+            "[[[\"x\",0,0]]]\n",
+        ),
+    ] {
+        let got = run("yq", &["-o", "json", "-I0"], filter, XS)?;
+        assert_eq!(
+            (got.0.as_str(), got.1.as_str(), got.2),
+            (yq, "", 0),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
+
 /// Default YAML output: a body that prints the variable keeps its bind, so the document's nodes
 /// print as they stand (yq also prints the `[.]` values); one that reads only the position is
 /// placed, and prints paths.
