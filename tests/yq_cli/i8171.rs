@@ -302,13 +302,22 @@ fn a_later_failure_leaves_an_unmatched_file_alone_8171() -> Result<()> {
     Ok(())
 }
 
-/// succinctly's own, recorded in docs/compliance/yq/limitations.md: `-e` here reads `False`, a
-/// custom tag over `false` and an alias to `false` as `false`, where yq counts each as a match and
-/// writes the file. It reports no match, so it writes nothing.
+/// yq counts `False` and a custom tag over `false` as a match and writes the file; so does this since
+/// #8181 (`tests/yq_cli/i8181.rs`), except where noted. succinctly's own, recorded in
+/// docs/compliance/yq/limitations.md: under `ea -i`, and for an alias to `false`, `-e` here still
+/// reads the value, reports no match and writes nothing, where yq writes `False`, `false` and `*x`.
 #[test]
 fn a_spelling_yq_alone_counts_as_a_match_is_not_written_8171() -> Result<()> {
-    for doc in ["a: False\n", "a: !x false\n", "b: &x false\na: *x\n"] {
-        expect_untouched(&["-i", "-e", ".a"], &[("f.yaml", doc)])?;
+    for (doc, want) in [("a: False\n", "False\n"), ("a: !x false\n", "false\n")] {
+        expect_written(&[], &["-i", "-e", ".a"], &[("f.yaml", doc)], &[want])?;
+        let got = run(&["ea"], &["-i", "-e", ".a"], &[("f.yaml", doc)])?;
+        assert_eq!(
+            (got.stderr.as_str(), got.code),
+            (NO_MATCH, Some(1)),
+            "{doc}"
+        );
+        assert_eq!(got.read("f.yaml")?, doc);
     }
+    expect_untouched(&["-i", "-e", ".a"], &[("f.yaml", "b: &x false\na: *x\n")])?;
     Ok(())
 }
