@@ -1,0 +1,230 @@
+//! #8178: under `--eval-all` yq sets only the first file's leading lines aside as a header; a later
+//! file goes to its YAML decoder as it is, so its leading blank lines, comments and `---` line are
+//! not printed back as a header would be. `succinctly yq` read every later file as a first one:
+//! `yq ea -N .` over `a: 1` and a file of a blank line and `b: 2` printed a blank line between the
+//! two, `--- # c` above `b: 2` lost `# c`, and `# c` / `---` / `b: 2` kept its `---` without `-N`.
+//! Every expected output was captured from yq v4.53.3 unless a test says otherwise.
+
+use std::process::Command;
+
+use anyhow::Result;
+use tempfile::TempDir;
+
+const A: &str = "a: 1\n";
+
+/// What one run printed, its exit code, and each file's bytes after it.
+struct Ran {
+    out: String,
+    err: String,
+    code: Option<i32>,
+    after: Vec<String>,
+}
+
+/// Writes `contents` to `f0.yaml`, `f1.yaml`, ... and runs `succinctly yq FLAGS FILTER` over them.
+fn run(flags: &[&str], filter: &str, contents: &[&str]) -> Result<Ran> {
+    let dir = TempDir::new()?;
+    let mut names = Vec::new();
+    for (i, text) in contents.iter().enumerate() {
+        let name = format!("f{i}.yaml");
+        std::fs::write(dir.path().join(&name), text)?;
+        names.push(name);
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_succinctly"))
+        .arg("yq")
+        .args(flags)
+        .arg(filter)
+        .args(&names)
+        .current_dir(dir.path())
+        .output()?;
+    let after = names
+        .iter()
+        .map(|name| std::fs::read_to_string(dir.path().join(name)))
+        .collect::<std::io::Result<_>>()?;
+    Ok(Ran {
+        out: String::from_utf8(output.stdout)?,
+        err: String::from_utf8(output.stderr)?,
+        code: output.status.code(),
+        after,
+    })
+}
+
+fn check(flags: &[&str], filter: &str, contents: &[&str], want: &str) -> Result<()> {
+    let ran = run(flags, filter, contents)?;
+    assert_eq!(
+        (ran.out.as_str(), ran.code),
+        (want, Some(0)),
+        "{flags:?} {filter} {contents:?}: {}",
+        ran.err
+    );
+    Ok(())
+}
+
+/// A successful `-i` run prints nothing and leaves `want` in the first file, the others as they were.
+fn check_inplace(flags: &[&str], filter: &str, contents: &[&str], want: &str) -> Result<()> {
+    let ran = run(flags, filter, contents)?;
+    assert_eq!(
+        (ran.out.as_str(), ran.code),
+        ("", Some(0)),
+        "{flags:?} {filter} {contents:?}: {}",
+        ran.err
+    );
+    assert_eq!(ran.after[0], want, "{flags:?} {filter} {contents:?}");
+    assert_eq!(
+        ran.after[1..],
+        contents[1..],
+        "{flags:?} {filter} {contents:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_later_file_prints_no_header_8178() -> Result<()> {
+    for (later, with_n, without_n) in [
+        ("\nb: 2\n", "a: 1\nb: 2\n", "a: 1\n---\nb: 2\n"),
+        ("\n\nb: 2\n", "a: 1\nb: 2\n", "a: 1\n---\nb: 2\n"),
+        (
+            "--- # c\nb: 2\n",
+            "a: 1\n# c\nb: 2\n",
+            "a: 1\n---\n# c\nb: 2\n",
+        ),
+        (
+            "# c\n---\nb: 2\n",
+            "a: 1\n# c\nb: 2\n",
+            "a: 1\n---\n# c\nb: 2\n",
+        ),
+        (
+            "# c\n\nb: 2\n",
+            "a: 1\n# c\nb: 2\n",
+            "a: 1\n---\n# c\nb: 2\n",
+        ),
+        (
+            "%YAML 1.1\n---\nb: 2\n",
+            "a: 1\nb: 2\n",
+            "a: 1\n---\nb: 2\n",
+        ),
+        (
+            "# c\r\n\r\nb: 2\r\n",
+            "a: 1\n# c\nb: 2\n",
+            "a: 1\n---\n# c\nb: 2\n",
+        ),
+        (
+            "\nb: 2\n---\nc: 3\n",
+            "a: 1\nb: 2\nc: 3\n",
+            "a: 1\n---\nb: 2\n---\nc: 3\n",
+        ),
+        ("# c\n5\n", "a: 1\n5\n", "a: 1\n---\n5\n"),
+    ] {
+        check(&["ea", "-N"], ".", &[A, later], with_n)?;
+        check(&["ea"], ".", &[A, later], without_n)?;
+    }
+    // The first file's header is still set aside and printed.
+    check(
+        &["ea", "-N"],
+        ".",
+        &["# h\na: 1\n", "# c\nb: 2\n"],
+        "# h\na: 1\n# c\nb: 2\n",
+    )
+}
+
+#[test]
+fn per_document_filters_see_a_later_file_with_no_header_8178() -> Result<()> {
+    check(
+        &["ea", "-N"],
+        "select(fi == 1)",
+        &[A, "\n\nb: 2\n"],
+        "b: 2\n",
+    )?;
+    check(&["ea", "-N"], "line", &[A, "# c\n\nb: 2\n"], "1\n3\n")?;
+    check(
+        &["ea", "-N"],
+        ". as $i ireduce ({}; . * $i)",
+        &[A, "# c\nb: 2\n"],
+        "a: 1\n# c\nb: 2\n",
+    )?;
+    // A marker file between them no longer leaves an extra line (#8154).
+    check(
+        &["ea", "-N"],
+        ".",
+        &[A, "---\n", "\nb: 2\n"],
+        "a: 1\n\nb: 2\n",
+    )
+}
+
+#[test]
+fn inplace_writes_a_later_file_with_no_header_8178() -> Result<()> {
+    check_inplace(&["ea", "-i"], ".", &[A, "\nb: 2\n"], "a: 1\n---\nb: 2\n")?;
+    check_inplace(
+        &["ea", "-i", "-N"],
+        ".",
+        &[A, "--- # c\nb: 2\n"],
+        "a: 1\n# c\nb: 2\n",
+    )
+}
+
+/// `--unwrapScalar=false` prints a scalar root's head comment, from a later file as after a
+/// byte-order mark; the default unwraps it away.
+#[test]
+fn unwrap_scalar_false_prints_a_scalar_roots_head_comment_8178() -> Result<()> {
+    let wrap = &["ea", "-N", "--unwrapScalar=false"];
+    check(wrap, ".", &[A, "# c\n5\n"], "a: 1\n# c\n5\n")?;
+    check(wrap, ".", &[A, "\u{feff}# c\n5\n"], "a: 1\n# c\n5\n")?;
+    let bom = "\u{feff}# c\n5\n";
+    check(&["-N", "--unwrapScalar=false"], ".", &[bom], "# c\n5\n")?;
+    check(&["-N", "--unwrapScalar=false"], ". = 6", &[bom], "# c\n6\n")?;
+    check(&["-N"], ". = 6", &[bom], "6\n")
+}
+
+/// The flags that read every file with no header, or none, are unchanged.
+#[test]
+fn flags_that_set_the_header_rule_are_unchanged_8178() -> Result<()> {
+    for flag in ["--header-preprocess=false", "--front-matter=process"] {
+        check(
+            &["ea", "-N", flag],
+            ".",
+            &[A, "# c\nb: 2\n"],
+            "a: 1\n# c\nb: 2\n",
+        )?;
+    }
+    Ok(())
+}
+
+/// Shapes that keep the route they had, each answered as before #8178. A second marker ahead of
+/// the content is a document of its own in yq, which `succinctly yq` does not read; a `...` line or
+/// an indented `---` there fails in yq. yq prints a `!!merge` key with the comments above it. Under
+/// `--unwrapScalar=false` a blank line ahead of the content stood in for the line yq prints for an
+/// earlier document with no content, which `succinctly yq` leaves out.
+#[test]
+fn shapes_that_keep_their_route_8178() -> Result<()> {
+    // yq prints `a: 1`, an empty line and `b: 2`, and counts `3`.
+    check(&["ea", "-N"], ".", &[A, "---\n---\nb: 2\n"], "a: 1\nb: 2\n")?;
+    check(
+        &["ea", "-N"],
+        "[.] | length",
+        &[A, "---\n---\nb: 2\n"],
+        "2\n",
+    )?;
+    // yq fails here too.
+    let ran = run(&["ea", "-N"], ".", &[A, "# c\n...\n---\nb: 2\n"])?;
+    assert_eq!((ran.out.as_str(), ran.code), ("", Some(1)), "{}", ran.err);
+    // yq fails.
+    check(&["ea", "-N"], ".", &[A, "  ---\nb: 2\n"], "a: 1\nb: 2\n")?;
+    // yq prints `# c` and `!!merge <<: {m: 1}`.
+    check(
+        &["ea", "-N"],
+        ".",
+        &[A, "# c\n<<: {m: 1}\nb: 2\n"],
+        "a: 1\n# c\nm: 1\nb: 2\n",
+    )?;
+    let wrap = &["ea", "-N", "--unwrapScalar=false"];
+    // yq's answer, which the kept blank line gives.
+    check(wrap, ".", &["# h\n", "\nb: 2\n"], "# h\n\nb: 2\n")?;
+    // yq prints `a: 1` and `b: 2`.
+    check(wrap, ".", &[A, "\nb: 2\n"], "a: 1\n\nb: 2\n")?;
+    // yq writes `--- | t` for the second document.
+    check_inplace(
+        &["ea", "-i", "-N"],
+        ".b = 9",
+        &["# h\na: 1\n", "  ---\n|\n  t\n"],
+        "a: 1\nb: 9\nt\n\n",
+    )
+}

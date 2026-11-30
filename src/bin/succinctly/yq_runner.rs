@@ -18521,6 +18521,60 @@ mod tests {
         assert!(!holds_one_bare_marker_document(b"--- # \xc3\n"));
     }
 
+    /// #8178: the later `ea` files read with no header, and the ones that keep their route.
+    #[test]
+    fn test_reads_alike_with_no_header_8178() {
+        for alike in [
+            "b: 2\n",
+            "# c\nb: 2\n",
+            "--- # c\nb: 2\n",
+            "# c\n---\nb: 2\n",
+            "%YAML 1.1\n---\nb: 2\n",
+            "--- c\n",
+            "---\t|\n  t\n",
+            "  # c\r\nb: 2\r\n",
+            "b: 2\n---\n---\nc: 3\n",
+            "---\n",
+            "# c\n--- # d\n",
+        ] {
+            assert!(
+                reads_alike_with_no_header(alike.as_bytes(), false),
+                "{alike:?}"
+            );
+        }
+        for blank in ["\nb: 2\n", "# c\n\nb: 2\n", "---\n  \nb: 2\n", "\n--- c\n"] {
+            assert!(
+                reads_alike_with_no_header(blank.as_bytes(), true),
+                "{blank:?}"
+            );
+            assert!(
+                !reads_alike_with_no_header(blank.as_bytes(), false),
+                "{blank:?}"
+            );
+        }
+        for other in [
+            "",
+            "# c\n",
+            "%YAML 1.1\n---\n",
+            "---\n---\nb: 2\n",
+            "--- # c\n--- d\n",
+            "# c\n...\n---\nb: 2\n",
+            "  ---\nb: 2\n",
+            "\tb: 2\n",
+            "# c\n\t# d\nb: 2\n",
+            "# c\rb: 2\n",
+            "\u{feff}b: 2\n",
+            "# c\u{2028}b: 2\n",
+            "# \u{1}\nb: 2\n",
+        ] {
+            assert!(
+                !reads_alike_with_no_header(other.as_bytes(), true),
+                "{other:?}"
+            );
+        }
+        assert!(!reads_alike_with_no_header(b"# \xff\nb: 2\n", true));
+    }
+
     /// #5357: the reader reports a dropped mark for YAML that still holds a document, and only then.
     #[test]
     fn test_the_reader_reports_a_dropped_bom_5357() {
