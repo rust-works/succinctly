@@ -1143,19 +1143,60 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         self.record_comment_line(start, end, column, None);
     }
 
-    /// The comment on the first document's `---` line behind no head (#8201): yq reads `--- # c`
-    /// there as it reads `---` / `# c`, a standalone line at column 0 under the marker with no blank
-    /// line above it. Only the first document's marker, and only with [`Self::yq_no_head`]: the
-    /// comment on a later document's marker is not the same as one under it in yq (a blank line
-    /// after it does not hand it back to the document before), and a head-slurping stream's leading
-    /// marker is its header's. The cursor is on the `#`, and is left at the end of its line.
-    fn record_first_marker_comment(&mut self) {
-        if !(self.yq_no_head && self.documents_started == 1 && self.peek() == Some(b'#')) {
+    /// The comment on a `---` line (#8201), which yq reads as it reads `---` / `# c`: a standalone
+    /// line at column 0 under the marker with no blank line above it. The cursor is on the `#`, and
+    /// is left at the end of its line when the comment is recorded.
+    ///
+    /// The first document's marker counts only with [`Self::yq_no_head`] (a head-slurping stream's
+    /// leading marker is its header's). A later document's counts only when comment lines and then
+    /// content follow it, with no blank line: across a blank line, or in a document with no content,
+    /// yq keeps it on the document where a comment under the marker goes to the one before.
+    fn record_marker_comment(&mut self) {
+        if self.peek() != Some(b'#') {
+            return;
+        }
+        let counts = if self.documents_started == 1 {
+            self.yq_no_head
+        } else {
+            self.yq_mode && self.content_follows_marker_comment()
+        };
+        if !counts {
             return;
         }
         let start = self.pos;
         self.skip_to_eol();
         self.record_comment_line(start, self.pos, 0, Some(false));
+    }
+
+    /// Whether the lines after the one the cursor is on are comment lines and then a line of content
+    /// that is not a marker, a directive or a tab-led line, with no blank line (see
+    /// [`Self::record_marker_comment`]).
+    fn content_follows_marker_comment(&self) -> bool {
+        let input = self.input;
+        let mut at = self.pos;
+        loop {
+            // To the start of the next line; a lone `\r` is not a line end here.
+            let Some(nl) = input[at..].iter().position(|&b| b == b'\n') else {
+                return false;
+            };
+            at += nl + 1;
+            let line_end = input[at..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(input.len(), |n| at + n);
+            let line = &input[at..line_end];
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let rest = &line[line.iter().take_while(|&&b| b == b' ').count()..];
+            match rest.first() {
+                None | Some(b'\t' | b'\r') => return false,
+                Some(b'#') => {}
+                Some(_) => {
+                    return !(Self::marker_prefix(line, b"---")
+                        || Self::marker_prefix(line, b"...")
+                        || line.starts_with(b"%"));
+                }
+            }
+        }
     }
 
     /// [`Self::record_standalone_comment`] for a line at `column`; `blank_before`, when given, is
@@ -10209,7 +10250,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 self.parse_inline_document_value()?;
                 // Don't skip newlines yet - let the main loop handle it
             } else {
-                self.record_first_marker_comment();
+                self.record_marker_comment();
                 self.skip_newlines();
             }
         }
@@ -10282,6 +10323,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     if self.has_content_on_line() {
                         self.parse_inline_document_value()?;
                     } else {
+                        self.record_marker_comment();
                         self.skip_newlines();
                     }
                 }
@@ -10324,7 +10366,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 if self.has_content_on_line() {
                     self.parse_inline_document_value()?;
                 } else {
-                    self.record_first_marker_comment();
+                    self.record_marker_comment();
                     self.skip_newlines();
                 }
                 continue;

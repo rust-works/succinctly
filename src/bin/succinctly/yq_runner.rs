@@ -1327,19 +1327,29 @@ fn holds_one_bare_marker_document(text: &[u8]) -> bool {
 }
 
 /// Whether `text` holds content that yq's decoder reads the same with or without a header set aside
-/// (#8178): the lines ahead of it are blank lines, comments and `%` directives, and at most one `---`
-/// marker line. Those are what a header slurps, so a later `--eval-all` file that passes reads with
-/// no header the documents it read with one, and keeps them apart from the lines above.
+/// (#8178): the lines ahead of it are blank lines, comments, `%` directives and `---` marker lines.
+/// Those are what a header slurps, so a later `--eval-all` file that passes reads with no header the
+/// documents it read with one, and keeps them apart from the lines above.
 ///
-/// A second marker ahead of the content keeps the route the file had, as do a `...` line there, a
-/// tab outside the marker line, a lone `\r`, a Unicode line break or byte-order mark, a text that is
-/// not UTF-8, and a character yq's reader refuses: yq reads a document of its own from the first
-/// two, and the others were not captured. So do an indented `---` line, which yq reads as content of
-/// its own, and a first sequence item with a comment after its `- ` (the no-header reading puts that
-/// comment above the ones over the sequence). A text with no content passes only as
+/// A second marker ahead of the content starts a document of its own in yq, which the header route
+/// folds into the next (#8201). It passes when no comment stands ahead of the content, or when no
+/// blank line does and `unwrapped` (scalars print bare): yq moves the comments of the documents with
+/// no content below their blank line where a blank line is among them, and `--unwrapScalar=false`
+/// prints them after the document's empty line, neither of which the no-header reading does. A `%`
+/// line after the first marker keeps the route the file had.
+///
+/// So do a `...` line ahead of the content, a tab outside the marker lines, a lone `\r`, a Unicode
+/// line break or byte-order mark, a text that is not UTF-8, and a character yq's reader refuses,
+/// which were not captured. So do an indented `---` line, which yq reads as content of its own, and
+/// a first sequence item with a comment after its `- ` (the no-header reading puts that comment above
+/// the ones over the sequence). A text with no content passes only as
 /// [`holds_one_bare_marker_document`] (#8154).
-fn reads_alike_with_no_header(text: &[u8]) -> bool {
-    let mut markers = 0;
+fn reads_alike_with_no_header(text: &[u8], unwrapped: bool) -> bool {
+    let (mut markers, mut comment, mut blank, mut directive) = (0, false, false, false);
+    // Whether the documents ahead of the content read alike: one marker, or more as above.
+    let documents_alike = |markers: usize, comment: bool, blank: bool, directive: bool| {
+        markers < 2 || !(directive || (comment && (blank || !unwrapped)))
+    };
     let mut lines = text.split(|&b| b == b'\n');
     loop {
         let Some(line) = lines.next() else {
@@ -1356,6 +1366,9 @@ fn reads_alike_with_no_header(text: &[u8]) -> bool {
         }
         let rest = line.trim_start_matches(' ');
         if rest.is_empty() || rest.starts_with('#') || line.starts_with('%') {
+            blank |= rest.is_empty();
+            comment |= rest.starts_with('#');
+            directive |= markers > 0 && line.starts_with('%');
             continue;
         }
         let Some(after) = line
@@ -1366,16 +1379,15 @@ fn reads_alike_with_no_header(text: &[u8]) -> bool {
             return !(rest.starts_with('\t')
                 || rest.starts_with("---")
                 || line.starts_with("...")
-                || is_item_with_a_comment(rest));
+                || is_item_with_a_comment(rest))
+                && documents_alike(markers, comment, blank, directive);
         };
         markers += 1;
-        if markers > 1 {
-            return false;
-        }
         let after = after.trim_start_matches([' ', '\t']);
+        comment |= after.starts_with('#');
         if !after.is_empty() && !after.starts_with('#') {
             // Content on the marker line.
-            return true;
+            return documents_alike(markers, comment, blank, directive);
         }
     }
 }
@@ -1693,7 +1705,7 @@ fn empty_input_reads_as(
         let later_document = later_eval_all_file
             && matches!(format, InputFormat::Yaml | InputFormat::Kyaml)
             && (holds_one_bare_marker_document(&bytes)
-                || (reads_alike_with_no_header(&bytes)
+                || (reads_alike_with_no_header(&bytes, !wrap_scalars)
                     // A merge key's map is printed through a route that drops a no-header
                     // document's head comment, so a file with content that may hold one keeps its
                     // route, as does one that may repeat a root key.
@@ -18889,18 +18901,24 @@ mod tests {
             "---\n",
             "# c\n--- # d\n",
         ] {
-            assert!(reads_alike_with_no_header(alike.as_bytes()), "{alike:?}");
+            assert!(
+                reads_alike_with_no_header(alike.as_bytes(), true),
+                "{alike:?}"
+            );
         }
         // #8201: a blank line ahead of the content, under `--unwrapScalar=false` too.
         for blank in ["\nb: 2\n", "# c\n\nb: 2\n", "---\n  \nb: 2\n", "\n--- c\n"] {
-            assert!(reads_alike_with_no_header(blank.as_bytes()), "{blank:?}");
+            for unwrapped in [true, false] {
+                assert!(
+                    reads_alike_with_no_header(blank.as_bytes(), unwrapped),
+                    "{blank:?}"
+                );
+            }
         }
         for other in [
             "",
             "# c\n",
             "%YAML 1.1\n---\n",
-            "---\n---\nb: 2\n",
-            "--- # c\n--- d\n",
             "# c\n...\n---\nb: 2\n",
             "  ---\nb: 2\n",
             "\tb: 2\n",
@@ -18910,18 +18928,21 @@ mod tests {
             "# c\u{2028}b: 2\n",
             "# \u{1}\nb: 2\n",
         ] {
-            assert!(!reads_alike_with_no_header(other.as_bytes()), "{other:?}");
+            assert!(
+                !reads_alike_with_no_header(other.as_bytes(), true),
+                "{other:?}"
+            );
         }
-        assert!(!reads_alike_with_no_header(b"# \xff\nb: 2\n"));
+        assert!(!reads_alike_with_no_header(b"# \xff\nb: 2\n", true));
     }
 
     /// #8178: shapes the no-header reading mangles, which keep the header route.
     #[test]
     fn test_later_file_shapes_kept_on_the_header_route_8178() {
-        assert!(!reads_alike_with_no_header(b"# h\n- # c\n  1\n"));
-        assert!(!reads_alike_with_no_header(b"-\t#c\n"));
-        assert!(reads_alike_with_no_header(b"# h\n- 1 # c\n"));
-        assert!(reads_alike_with_no_header(b"# h\n-# c\n"));
+        assert!(!reads_alike_with_no_header(b"# h\n- # c\n  1\n", true));
+        assert!(!reads_alike_with_no_header(b"-\t#c\n", true));
+        assert!(reads_alike_with_no_header(b"# h\n- 1 # c\n", true));
+        assert!(reads_alike_with_no_header(b"# h\n-# c\n", true));
         for repeat in [
             "b: 2\nb: 3\n",
             "b: |\n&a b: 2\n",
