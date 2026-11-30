@@ -709,6 +709,7 @@ Still different:
 - a write over an empty input (`.a = "N"` over nothing): a blank line before `a: N`;
 - a front matter that is not one YAML document (`---` / `a: 1` / `...` / `body`): yq prints the first document and then fails, this fails at once.
 - an opening line with text after the marker, printed as YAML (`--- x` / `yyy` / `---` / `body`): yq prints the `---` it set aside before the document (`---` / `xyyy`), and this prints none.
+- a filter that fails over a front matter whose short last line is the body (`-` / ` ` and `.x = 1` under `process`): the body is still written here before the error, and yq prints nothing, as for any failing filter above.
 
 ### YAML 1.1 legacy numeric forms
 
@@ -1114,7 +1115,9 @@ A `|` or `>` after node properties starts a block scalar, so `&a |a: 1` (which t
 A sequence item is still read so (`- &a |a: 1` is `[{"": 1}]` here, and refused in yq).
 A block mapping or sequence on the first `---` line of a stream that yq reads with no header slurp (after a byte-order mark, under `--header-preprocess=false`, or a later file of `--eval-all`) is refused as in yq since #8253: `<BOM>--- a: 1` is `mapping values are not allowed in this context`, and `<BOM>--- - x` and `<BOM>--- ? a` are refused too, where the slurp makes `--- a: 1` at the top of an input `{"a": 1}` in both.
 On a later document's marker line one is still read (`a` / `--- b: 1` is refused in yq).
-A front matter after a byte-order mark or under `--header-preprocess=false` is read with no header as well, as yq reads it, so an indented `  --- >` opening it there is text (`"--- >"`), not a marker.
+A front matter after a byte-order mark or under `--header-preprocess=false` is checked against that reading with no header too, so `<BOM>--- a: 1` is refused there as in yq, and is otherwise read and printed as before.
+An indented `  --- >` opening such a front matter is still read as a marker here, where yq reads it as text (`"--- >"`).
+Column-0 text after the text of a `--- |` scalar ends it and is refused as after an empty one (`a` / `--- |` / `  x` / `foo`, and `...x` there), as in yq and as with a property before the header, since #8253.
 A compact mapping after `? ` or `: ` whose key has node properties before it (`? &a k:` or `? !!str k:`, then a zero-indented `- 1`) is still refused here (`a sequence cannot follow a completed mapping entry`) where yq reads it ([#6847](https://github.com/rust-works/succinctly/issues/6847)).
 A block sequence item whose header is followed by a break of the three and a key on the same physical line (`- |<LS>b: 1`, `- |<LS>  x: 1`) is read as a mapping entry whose key is empty, where yq reads a scalar or refuses the document: `looks_like_mapping_entry` looks for `: ` to the next `\n`, as a plain scalar spanning a break does above.
 A scalar that holds one of the three is read about twice as slowly as one that does not: a 10 MB document of 14,240 block scalars that each hold an LS indexed in 28.0 ms against 14.6 ms before, on an AMD Ryzen 9 7950X, where yq's answer for all of them was previously wrong.

@@ -199,13 +199,13 @@ fn a_block_collection_on_an_unslurped_first_marker_line_is_refused_8253() -> Res
         let (_, code, _) = run_file(&args, doc)?;
         assert_eq!(code, 1, "{doc:?}");
     }
-    // And an indented `---` there is text, not a marker.
-    for (doc, json) in [
-        ("  --- >\n\nfoo\n", "\"--- >\\nfoo\"\n"),
-        ("  --- >-\nyyy\n---\nbody\n", "\"--- >- yyy\"\n"),
-    ] {
-        let (out, code, _) = run_file(&args, doc)?;
-        assert_eq!((code, out.as_str()), (0, json), "{doc:?}");
+    // An indented `---` there is text to yq, which reads it, so it is not refused (it is still read
+    // as a marker here, as before).
+    for doc in ["  --- >\n\nfoo\n", "  --- >-\nyyy\n---\nbody\n"] {
+        let (_, code, _) = run_file(&args, doc)?;
+        assert_eq!(code, 0, "{doc:?}");
+        let (_, code, _) = run_file(EXTRACT, &format!("\u{feff}{doc}"))?;
+        assert_eq!(code, 0, "{doc:?} after a mark");
     }
     Ok(())
 }
@@ -242,5 +242,81 @@ fn a_later_eval_all_files_marker_line_collection_is_refused_8253() -> Result<()>
             ),
         }
     }
+    Ok(())
+}
+
+/// Both of two byte-order marks are dropped under `--front-matter`, as yq and main drop them, and
+/// a front matter after them is read with no header but printed as before.
+#[test]
+fn front_matter_after_two_marks_reads_as_before_8253() -> Result<()> {
+    for (args, doc, want) in [
+        (EXTRACT, "\u{feff}\u{feff}# c\na: 1\n", "{\"a\":1}\n"),
+        (EXTRACT, "\u{feff}\u{feff}- a\n", "[\"a\"]\n"),
+        (EXTRACT, "\u{feff}\u{feff}", "null\n"),
+        (&["--front-matter=process", "."][..], "\u{feff}\u{feff}a: 1\n", "a: 1\n"),
+        (&["--front-matter=process", "."][..], "\u{feff}\u{feff}---\n", "---\n"),
+    ] {
+        let (out, code, _) = run_file(args, doc)?;
+        assert_eq!((code, out.as_str()), (0, want), "{args:?} {doc:?}");
+    }
+    let (_, code, after) = run_file(&["--front-matter=process", "-i", "."], "\u{feff}\u{feff}- a\n")?;
+    assert_eq!((code, after.as_str()), (0, "- a\n"));
+    let doc = "\u{feff}\u{feff}- a\n";
+    let (_, code, after) = run_file(&["--front-matter=process", "-i", ".x = 1"], doc)?;
+    assert_eq!((code, after.as_str()), (1, doc));
+    Ok(())
+}
+
+/// A later file that starts with a byte-order mark keeps the `---` before its front matter under
+/// `--front-matter=process`.
+#[test]
+fn a_later_marked_files_separator_is_kept_8253() -> Result<()> {
+    let dir = TempDir::new()?;
+    let first = dir.path().join("f1.yml");
+    let second = dir.path().join("f2.yml");
+    std::fs::write(&first, "---\na: 1\n---\nbody\n")?;
+    std::fs::write(&second, "\u{feff}---\na: 1\n---\nbody\n")?;
+    let output = Command::new(env!("CARGO_BIN_EXE_succinctly"))
+        .args(["yq", "--front-matter=process", "."])
+        .arg(&first)
+        .arg(&second)
+        .output()?;
+    assert_eq!(
+        String::from_utf8(output.stdout)?,
+        "---\na: 1\n---\nbody\n---\na: 1\n---\nbody\n"
+    );
+    Ok(())
+}
+
+/// Column-0 text after the text of a `--- |` scalar is refused as after an empty one, and
+/// `from_yaml` reads a first document's refused text on as it did, so its error stands.
+#[test]
+fn column0_text_after_a_marker_scalars_text_is_refused_8253() -> Result<()> {
+    for doc in [
+        "a\n--- |\n  x\nfoo\n",
+        "a\n--- |\n  x\n#c\nfoo\n",
+        "a\n--- >-\n  x\n\nfoo: 1\n",
+        "a\n--- |\n  x\n...x\n",
+        "a\n--- |\n  x\n  y\n- foo\n",
+    ] {
+        let (_, code) = run_yq_stdin(".", doc, &["-o=json", "-I0"])?;
+        assert_eq!(code, 1, "{doc:?}");
+    }
+    let (out, code) = run_yq_stdin(".", "a\n--- |\n  x\n---\nfoo\n", &["-o=json", "-I0"])?;
+    assert_eq!((code, out.as_str()), (0, "\"a\"\n\"x\\n\"\n\"foo\"\n"));
+    let (_, code) = run_yq_stdin(
+        ".",
+        "--- |\n  x\nfoo\n",
+        &["--header-preprocess=false", "-o=json", "-I0"],
+    )?;
+    assert_eq!(code, 1);
+    let doc = "--- | #\n- a\n  x\n...x\n";
+    let (_, code, after) = run_file(&["-i", "--front-matter=process", "."], doc)?;
+    assert_eq!((code, after.as_str()), (1, doc));
+    let (_, code, _) = run_file(EXTRACT, doc)?;
+    assert_eq!(code, 1);
+    let json = serde_json::to_string("--- | #\n#c\n---x\nx: 1\n")?;
+    let (_, code) = run_yq_stdin("from_yaml", &json, &["-p=json", "-o=json", "-I0"])?;
+    assert_eq!(code, 1);
     Ok(())
 }
