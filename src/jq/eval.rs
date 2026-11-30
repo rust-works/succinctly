@@ -45525,8 +45525,8 @@ fn eval_split_key_rename<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     if alias_identity::active() {
         return QueryResult::Owned(unchanged);
     }
-    let creates = target.key_node_prefix().is_none_or(|prefix| {
-        !matches!(
+    let creates = !target.key_node_prefix().is_some_and(|prefix| {
+        matches!(
             yq_resolve_assign_targets::<W, S>(&prefix, value_expr, &input, optional, ScalarNoop::On),
             Ok(Some(targets)) if targets.doc == unchanged
         )
