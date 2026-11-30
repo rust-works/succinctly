@@ -1679,12 +1679,18 @@ fn empty_input_reads_as(
     // Done here, where every route's bytes pass before anything is indexed, and ahead of the
     // emptiness test: a file that is only the mark reads as an empty one.
     if format != InputFormat::Json {
-        let bom_len = crate::cli::front_matter::leading_bom_len(&bytes);
+        // Under `--front-matter` the mark stays for the split, which counts it as yq's does
+        // (#8253) and drops it (`apply_front_matter`).
+        let bom_len = if front_matter {
+            0
+        } else {
+            crate::cli::front_matter::leading_bom_len(&bytes)
+        };
         bytes.drain(..bom_len);
         had_bom = bom_len > 0;
-        // #6276: the break after a leading `--- text` line is lost to yq's header slurp. Not under
-        // `--front-matter`, whose own extraction reads the input first and was not captured, and
-        // not after a byte-order mark, which leaves yq no header to slurp (`--- x` / `y` is `"x y"`).
+        // #6276: the break after a leading `--- text` line is lost to yq's header slurp. Not after
+        // a byte-order mark, which leaves yq no header to slurp (`--- x` / `y` is `"x y"`), and not
+        // here under `--front-matter`, which loses it in the front matter alone (`apply_front_matter`).
         if !front_matter && glue_leading_marker && !had_bom {
             if let Some(glued) = succinctly::yaml::glue_after_leading_marker_text(&bytes) {
                 bytes = glued;
@@ -2632,11 +2638,20 @@ fn apply_front_matter(
     // there is no refusal here and the source's name is not needed.
     let _ = name;
     let fm = front_matter::split_front_matter(&raw_bytes);
+    // yq reads the front matter as a file of its own, so the break after its leading `--- text`
+    // line is lost as at the top of any input (#6276, #8253: `--- x` / `yyy` is `"xyyy"`), except
+    // after a byte-order mark, which yq keeps in it, and under `--header-preprocess=false`.
+    // `--eval-all`, which slurps the first file's header only, refuses `--front-matter`.
+    let glued = (front_matter::leading_bom_len(&raw_bytes) == 0
+        && HEADER_PREPROCESS.load(std::sync::atomic::Ordering::Relaxed))
+    .then(|| succinctly::yaml::glue_after_leading_marker_text(fm.yaml))
+    .flatten();
+    let yaml = glued.as_deref().unwrap_or(fm.yaml);
     // A front matter with no text is yq's empty document, read as an empty input is (#6910).
-    let yaml = if fm.yaml.is_empty() {
+    let yaml = if yaml.is_empty() {
         b"\n".to_vec()
     } else {
-        fm.yaml.to_vec()
+        yaml.to_vec()
     };
     // `process` carries the closing line and the body (`None`: nothing closes the front matter).
     let tail = (mode == FrontMatterMode::Process).then(|| fm.body.map(<[u8]>::to_vec));

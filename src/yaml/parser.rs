@@ -9648,12 +9648,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// lines and `#` comments at column 0 may come first; a marker, a directive, a tab or an indented
     /// line is left to the readers it had.
     ///
-    /// Not in the first document: yq joins the line after a leading `--- |` onto the header line
-    /// (#6276), which the input routes do before this sees the text but `--front-matter` does not,
-    /// so there `--- | # c` / `x` is a comment in yq.
+    /// The first document too (#8253): yq joins the line after a leading `--- |` onto the header line
+    /// (#6276), so `--- | # c` / `x` is a comment there, but every route that does so, `--front-matter`
+    /// included, joins the text before this sees it, and what is left is what go-yaml refuses.
     fn refuse_column0_text_below_marker_header(&self) -> Result<(), YamlError> {
         if !self.yq_mode
-            || self.documents_started <= 1
             || self.type_stack.len() > 1
             || !crate::yaml::light::YamlString::is_document_start_line(
                 self.input,

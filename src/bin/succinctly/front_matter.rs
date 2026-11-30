@@ -135,13 +135,30 @@ pub(crate) fn bom_cut_at(cuts: &[usize], at: usize) -> usize {
 /// line; an indented `---` and a `...` close nothing. A first line that is not a fence is the front
 /// matter's own (`# c` / `---` / `a: 1` is the front matter `# c`), and an input with no closing line is
 /// all front matter and has no body, so there is no input this refuses.
+///
+/// yq peeks three bytes before it reads each line and stops at the end of the input (#8253), so a
+/// line that starts with fewer than three bytes left (`y` / and its break) is the body, not the
+/// front matter: `--- x` / `y` is the front matter `--- x` and the body `y`. The peek is taken
+/// after each `\n` (yq splits its lines there only) and counts a byte-order mark, which yq keeps.
 pub fn split_front_matter(input: &[u8]) -> FrontMatter<'_> {
+    if input.len() < 3 {
+        return FrontMatter {
+            yaml: &input[..0],
+            body: (!input.is_empty()).then_some(input),
+        };
+    }
     let input = input.strip_prefix(UTF8_BOM).unwrap_or(input);
     let mut lines = LineScanner::new(input);
     // The first line is the front matter's own, whatever it is: it opens the front matter when it is
     // a fence, and closes nothing when it starts with `---` and is not one.
     lines.next();
     for line in lines {
+        if input.len() - line.start < 3 && input[line.start - 1] == b'\n' {
+            return FrontMatter {
+                yaml: &input[..line.start],
+                body: Some(&input[line.start..]),
+            };
+        }
         if line.content.starts_with(b"---") {
             return FrontMatter {
                 yaml: &input[..line.start],
