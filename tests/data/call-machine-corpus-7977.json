@@ -1539,7 +1539,7 @@
    "-n"
   ],
   "filter": "def d($n): if $n == 0 then .a else d($n - 1) end; {a: 1} | path(d(3))",
-  "route": "decline",
+  "route": "take",
   "stdin": null,
   "stdout": "[\"a\"]\n",
   "stderr": "",
@@ -2362,5 +2362,160 @@
   "stdout": "",
   "stderr": "jq: error: _sp_hook_match_impl/3 is not defined at <top-level>, line 1:\ndef r: if false then r else . end; _sp_hook_match_impl(\"a\"; null; true)                                   \njq: 1 compile error\n",
   "exit": 3
+ },
+ {
+  "id": "path_subexps",
+  "args": [
+   "-c",
+   "-n"
+  ],
+  "filter": "def d($n): if $n <= 0 then . else d($n - 1) end; {\"a\":{\"b\":1}} | [path(d(0) as $x | .a), path(if d(0) | .a then .a.b else .c end), path(.[d(0) | \"a\"]), path(.a | (1 + (d(0) | 0)) as $n | .b)]",
+  "route": "take",
+  "stdin": null,
+  "stdout": "[[\"a\"],[\"a\",\"b\"],[\"a\"],[\"a\",\"b\"]]\n",
+  "stderr": "",
+  "exit": 0
+ },
+ {
+  "id": "path_recursive_walk",
+  "args": [
+   "-c",
+   "-n"
+  ],
+  "filter": "def r: (.[]? | r), .; {\"a\":[1,{\"b\":2}]} | [path(r)]",
+  "route": "take",
+  "stdin": null,
+  "stdout": "[[\"a\",0],[\"a\",1,\"b\"],[\"a\",1],[\"a\"],[]]\n",
+  "stderr": "",
+  "exit": 0
+ },
+ {
+  "id": "path_builtins",
+  "args": [
+   "-c",
+   "-n"
+  ],
+  "filter": "def d($n): if $n <= 0 then . else d($n - 1) end; {\"a\":[1,{\"b\":2}]} | [paths], [paths(type == \"number\")], del(.a[] | d(1) | select(type == \"number\")), [tostream], pick(.a[1].b | d(2))",
+  "route": "take",
+  "stdin": null,
+  "stdout": "[[\"a\"],[\"a\",0],[\"a\",1],[\"a\",1,\"b\"]]\n[[\"a\",0],[\"a\",1,\"b\"]]\n{\"a\":[{\"b\":2}]}\n[[[\"a\",0],1],[[\"a\",1,\"b\"],2],[[\"a\",1,\"b\"]],[[\"a\",1]],[[\"a\"]]]\n{\"a\":[null,{\"b\":2}]}\n",
+  "stderr": "",
+  "exit": 0
+ },
+ {
+  "id": "path_getpath",
+  "args": [
+   "-c",
+   "-n"
+  ],
+  "filter": "def d($n): if $n <= 0 then . else d($n - 1) end; {\"a\":[1,{\"b\":2}]} | getpath([\"a\"] | d(1)), [getpath([\"a\", 1] | d(1)) | path(.b)], [path(d(0) | getpath([\"a\", 1, \"b\"]))]",
+  "route": "take",
+  "stdin": null,
+  "stdout": "[1,{\"b\":2}]\n[[\"b\"]]\n[[\"a\",1,\"b\"]]\n",
+  "stderr": "",
+  "exit": 0
+ },
+ {
+  "id": "path_intact_index",
+  "args": [
+   "-c",
+   "-n"
+  ],
+  "filter": "def d($n): if $n <= 0 then . else d($n - 1) end; {\"a\":{\"b\":1}} | try path(d(0) | tojson | .[d(0) | \"a\"]?) catch .",
+  "route": "take",
+  "stdin": null,
+  "stdout": "\"Invalid path expression near attempt to access element \\\"a\\\" of \\\"{\\\\\\\"a\\\\\\\":{\\\\\\\"b\\\\\\\":1}}\\\"\"\n",
+  "stderr": "",
+  "exit": 0
+ },
+ {
+  "id": "path_intact_each",
+  "args": [
+   "-c",
+   "-n"
+  ],
+  "filter": "def d($n): if $n <= 0 then . else d($n - 1) end; {\"a\":{\"b\":1}} | try path(d(0) | tojson | .[]?) catch .",
+  "route": "take",
+  "stdin": null,
+  "stdout": "\"Invalid path expression near attempt to iterate through \\\"{\\\\\\\"a\\\\\\\":{\\\\\\\"b\\\\\\\":1}}\\\"\"\n",
+  "stderr": "",
+  "exit": 0
+ },
+ {
+  "id": "path_intact_end",
+  "args": [
+   "-c",
+   "-n"
+  ],
+  "filter": "def d($n): if $n <= 0 then . else d($n - 1) end; {\"a\":{\"b\":1}} | [path(1 + (d(0) | .a.b) | .)]",
+  "route": "take",
+  "stdin": null,
+  "stdout": "",
+  "stderr": "jq: error (at <unknown>): Invalid path expression with result 2\n",
+  "exit": 5
+ },
+ {
+  "id": "path_fold_registers",
+  "args": [
+   "-c",
+   "-n"
+  ],
+  "filter": "def d($n): if $n <= 0 then . else d($n - 1) end; {\"a\":{\"b\":1}} | [path(reduce (d(0) | .a) as $x (.; .)), path(foreach (1, 2) as $x (d(0); .a; .b)?), path(label $l | d(0) | .a | ., break $l), path([d(0) | .a] | .[0]?)]",
+  "route": "take",
+  "stdin": null,
+  "stdout": "",
+  "stderr": "jq: error (at <unknown>): Invalid path expression near attempt to access element 0 of [{\"b\":1}]\n",
+  "exit": 5
+ },
+ {
+  "id": "path_pattern_register",
+  "args": [
+   "-c",
+   "-n"
+  ],
+  "filter": "def d($n): if $n <= 0 then . else d($n - 1) end; [[1, 2], [3]] | [path(.[] | d(0) as [$a] | .)], (try path(d(0) | . as [$a, $b] | .) catch .)",
+  "route": "take",
+  "stdin": null,
+  "stdout": "",
+  "stderr": "jq: error (at <unknown>): Invalid path expression with result [1,2]\n",
+  "exit": 5
+ },
+ {
+  "id": "path_tree_16",
+  "args": [
+   "-c",
+   "-n"
+  ],
+  "filter": "def t($n): if $n <= 0 then (paths | select(length == 1) | length) else t($n-1) + t($n-1) end; {\"a\":[1,2]} | t(16)",
+  "route": "take",
+  "stdin": null,
+  "stdout": "65536\n",
+  "stderr": "",
+  "exit": 0
+ },
+ {
+  "id": "path_tree_16_each",
+  "args": [
+   "-c",
+   "-n"
+  ],
+  "filter": "def t($n): if $n <= 0 then (path(.a[]) | select(.[1] == 0) | 1) else t($n-1) + t($n-1) end; {\"a\":[1,2]} | t(16)",
+  "route": "take",
+  "stdin": null,
+  "stdout": "65536\n",
+  "stderr": "",
+  "exit": 0
+ },
+ {
+  "id": "path_stdin_docs",
+  "args": [
+   "-c"
+  ],
+  "filter": "def d($n): if $n <= 0 then . else d($n - 1) end; [paths(d(0) | type == \"number\")]",
+  "route": "take",
+  "stdin": "{\"a\":1}\n[[2]]\n",
+  "stdout": "[[\"a\"]]\n[[0,0]]\n",
+  "stderr": "",
+  "exit": 0
  }
 ]

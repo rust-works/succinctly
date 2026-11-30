@@ -10,7 +10,7 @@ use alloc::collections::BTreeSet;
 use proptest::prelude::*;
 
 /// Every instruction, by [`compile::insn_name`].
-const INSTRUCTIONS: [&str; 47] = [
+const INSTRUCTIONS: [&str; 52] = [
     "Dup",
     "DupN",
     "Pop",
@@ -58,6 +58,12 @@ const INSTRUCTIONS: [&str; 47] = [
     "Call",
     "TailJump",
     "Ret",
+    // The path register (#7977 step 8).
+    "SubexpBegin",
+    "SubexpEnd",
+    "PathBegin",
+    "PathEnd",
+    "IndexOpt",
 ];
 
 /// Programs that between them compile to every instruction, with jq's outputs.
@@ -125,6 +131,16 @@ const INSTRUCTION_ROWS: &[(&str, &[&str])] = &[
     (
         r#"def r($n): if $n <= 0 then . else r($n - 1) end; [{a: r(1), b: 2}, "\(r(1))", ([5, 6] | .[r(0) | 0]), ([5, 6, 7] | .[r(0) | 1:]), ("ab" | ltrimstr("\(r(0) | .[0:1])"))]"#,
         &[r#"[{"a":null,"b":2},"null",5,[6,7],"b"]"#],
+    ),
+    // The path register (#7977 step 8): a path expression that calls, through a subexpression
+    // of each kind (a binding, a condition, an operator's operands, an index's key).
+    (
+        r#"def r($n): if $n <= 0 then . else r($n - 1) end; {"a":{"x":1},"b":[2],"c":3} | [path(r(1) | .a, (.b | r(0) | .[0]), (if r(0) | .a then .c else .d end), (r(0) as $v | .a), .b[1 + (r(0) | 0)])]"#,
+        &[r#"[["a"],["b",0],["c"],["a"],["b",1]]"#],
+    ),
+    (
+        "def r($n): if $n <= 0 then . else r($n - 1) end; [([5, 6] | .[r(0) | 1]?), ({} | .[r(0) | 0]?)]",
+        &["[6]"],
     ),
     (
         // `MatchImpl` runs in a build without the `regex` feature too, where it raises.
@@ -1088,6 +1104,8 @@ fn the_router_takes_recursive_programs_and_declines_the_rest_7977() {
         "def f($n): if $n == 0 then input else f($n - 1) end; f(2)",
         "def r: (input | ., r)? // empty; [r]",
         "def f($n): if $n == 0 then [inputs, input_line_number] else f($n - 1) end; f(2)",
+        // A path form, since #7977 step 8.
+        "def d($n): if $n == 0 then .a else d($n - 1) end; {a: 1} | path(d(3))",
     ] {
         assert!(decide(&program(filter)).is_some(), "takes {filter}");
     }
@@ -1095,8 +1113,7 @@ fn the_router_takes_recursive_programs_and_declines_the_rest_7977() {
         // No recursive def.
         "def k(f): f * 2; [1, 2] | map(k(.))",
         "[range(10)] | add",
-        // A path form.
-        "def d($n): if $n == 0 then .a else d($n - 1) end; {a: 1} | path(d(3))",
+        // An assignment.
         "def f($n): if $n == 0 then . else f($n - 1) end; {a: 1} | .a |= f(2)",
     ] {
         assert!(decide(&program(filter)).is_none(), "declines {filter}");

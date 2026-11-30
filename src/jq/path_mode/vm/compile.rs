@@ -190,6 +190,23 @@ pub(super) enum Insn {
     },
     /// `RET`.
     Ret,
+    // The path register (#7977 step 8), emitted only in code that tracks paths
+    // ([`Code::tracks`]).
+    /// `SUBEXP_BEGIN`'s register half: the subexpression that follows moves no path
+    /// (`subexp_nest` up one). Its stack half, `DUP`, is the [`Insn::Dup`] before it.
+    SubexpBegin,
+    /// `SUBEXP_END`'s register half (`subexp_nest` down one); its stack half, `SWAP`, is the
+    /// [`Insn::Swap`] or [`Insn::Store`] after it.
+    SubexpEnd,
+    /// `PATH_BEGIN`: `[v] -> [v]`, the register a new one at `v` with an empty path, the one it
+    /// replaces kept in the local slot.
+    PathBegin(u16),
+    /// `PATH_END`: `[v] -> [path]`, `v` checked against the register (`path_intact`), the
+    /// register the one [`Insn::PathBegin`] kept in the slot.
+    PathEnd(u16),
+    /// `INDEX_OPT`: `[c, k] -> [c[k]]`, or a backtrack when the get raises; `path_intact`'s error
+    /// is raised all the same.
+    IndexOpt,
 }
 
 impl Insn {
@@ -246,7 +263,12 @@ impl Insn {
             | Self::MatchImpl
             | Self::Call { .. }
             | Self::TailJump { .. }
-            | Self::Ret => false,
+            | Self::Ret
+            | Self::PathBegin(_)
+            | Self::PathEnd(_)
+            | Self::IndexOpt => false,
+            // The register's nesting alone: no fork point, binding or call.
+            Self::SubexpBegin | Self::SubexpEnd => true,
         }
     }
 }
@@ -303,6 +325,11 @@ pub(super) fn insn_name(insn: &Insn) -> &'static str {
         Insn::Call { .. } => "Call",
         Insn::TailJump { .. } => "TailJump",
         Insn::Ret => "Ret",
+        Insn::SubexpBegin => "SubexpBegin",
+        Insn::SubexpEnd => "SubexpEnd",
+        Insn::PathBegin(_) => "PathBegin",
+        Insn::PathEnd(_) => "PathEnd",
+        Insn::IndexOpt => "IndexOpt",
     }
 }
 
@@ -385,6 +412,9 @@ pub(super) struct Code {
     /// order: the consumers that take every output of what they run, as the shipped evaluators' eager
     /// `repeat` does (`Vm::repeat_is_eager`).
     pub collects: Vec<usize>,
+    /// Whether the code can track a path (#7977 step 8): it holds a [`Insn::PathBegin`], so its
+    /// subexpressions are marked ([`Insn::SubexpBegin`]) and its fork points save the register.
+    pub tracks: bool,
 }
 
 /// A name in scope at compile time, with the function that owns its slot.
@@ -455,6 +485,17 @@ struct Compiler<'c, 'e> {
     /// instructions that keep the tail spine ([`Insn::keeps_spine`]), #8060: a call emitted while
     /// it is not crosses a stage ([`Compiler::crossing`]).
     flat: bool,
+    /// Whether this pass marks subexpressions and keeps the register in fork points
+    /// ([`Code::tracks`]).
+    tracks: bool,
+    /// Whether this pass runs no regex builtin as a native leaf ([`native_regex`]): the program
+    /// reaches a path form, which can ask the identity of a value, and a native leaf's outputs
+    /// do not have jq's.
+    paths: bool,
+    /// Whether a function compiled so far holds a path form ([`is_path_form`]).
+    saw_paths: bool,
+    /// Whether this pass emitted a [`Insn::PathBegin`].
+    saw_tracking: bool,
 }
 
 /// Compile `program`, or say why the machine declines it.
@@ -486,8 +527,37 @@ fn compile_moving<'e>(
     leaves: bool,
 ) -> Result<Code, String> {
     if any_subexpr(program, &mut declined_anywhere) {
-        return Err(String::from("a path form or an input builtin"));
+        return Err(String::from("a form the machine does not run"));
     }
+    // A first pass compiles as if no path were tracked, which is all a program without a path
+    // form needs (#7977 step 8). One that reaches a path form, in its own text or in a prelude
+    // body it calls, compiles again knowing it: without native regex leaves, and, when it emits
+    // a `PATH_BEGIN`, with every subexpression marked, since any of its code can run inside the
+    // path expression. A pass that changes nothing more is the last.
+    let (mut tracks, mut paths) = (false, false);
+    loop {
+        let (code, saw_paths, saw_tracking) =
+            compile_pass(it, program, moves, jumps, leaves, tracks, paths)?;
+        if (paths || !saw_paths) && (tracks || !saw_tracking) {
+            return Ok(code);
+        }
+        tracks |= saw_tracking;
+        paths |= saw_paths;
+    }
+}
+
+/// One pass of [`compile_moving`]: the code, whether it reaches a path form, and whether it
+/// emitted a [`Insn::PathBegin`].
+#[allow(clippy::fn_params_excessive_bools)]
+fn compile_pass<'e>(
+    it: &Interp<'e>,
+    program: &'e Expr,
+    moves: bool,
+    jumps: bool,
+    leaves: bool,
+    tracks: bool,
+    paths: bool,
+) -> Result<(Code, bool, bool), String> {
     let mut c = Compiler {
         it,
         code: Code {
@@ -499,6 +569,7 @@ fn compile_moving<'e>(
             #[cfg(test)]
             prelude_funcs: Vec::new(),
             collects: Vec::new(),
+            tracks,
         },
         pending: Vec::new(),
         prelude: BTreeMap::new(),
@@ -512,6 +583,10 @@ fn compile_moving<'e>(
         jumps,
         wide: leaves,
         flat: true,
+        tracks,
+        paths,
+        saw_paths: false,
+        saw_tracking: false,
     };
     let main = c.new_func("", 0, 0, Vec::new());
     c.pending.push((main, Body::Main(program), Vec::new()));
@@ -528,19 +603,34 @@ fn compile_moving<'e>(
     }
     c.mark_tails();
     c.code.main = main;
-    Ok(c.code)
+    Ok((c.code, c.saw_paths, c.saw_tracking))
 }
 
 /// What the machine declines anywhere in a program, prelude bodies included: everything the
 /// path-mode interpreter declines (`declined_construct`: the shipped evaluator's own rewrites,
 /// the extensions it does not run), and on top of that the forms the machine does not run yet:
-/// the path forms (they need the path register in every fork point, #7977 step 8).
+/// assignments (#7977 step 8's second stage).
 fn declined_anywhere(e: &Expr) -> bool {
     declined_construct(e).is_some() || not_yet_the_machines(e)
 }
 
 /// The forms the path-mode interpreter runs and the machine does not, yet.
 fn not_yet_the_machines(e: &Expr) -> bool {
+    use Builtin as B;
+    match e {
+        Expr::Assign { .. }
+        | Expr::Update { .. }
+        | Expr::CompoundAssign { .. }
+        | Expr::AlternativeAssign { .. } => true,
+        _ => false,
+    }
+}
+
+/// The path forms (#7977 step 8): `path(f)` and the builtins jq defines over it (`paths`,
+/// `leaf_paths`, `del`, `pick`, `tostream`), `getpath`, and the assignments, whose bodies are
+/// `path(f)` folds. A program that reaches one can ask a value's identity (`jv_identical`), so
+/// the machine runs it with jq's identities throughout ([`Compiler::paths`]).
+fn is_path_form(e: &Expr) -> bool {
     use Builtin as B;
     match e {
         Expr::Assign { .. }
@@ -556,7 +646,6 @@ fn not_yet_the_machines(e: &Expr) -> bool {
                 | B::Del(_)
                 | B::Pick(_)
                 | B::ToStream
-                | B::LastStream(_)
                 | B::GetPath(_)
         ),
         _ => false,
@@ -883,6 +972,29 @@ impl<'e> Compiler<'_, 'e> {
         self.code.insns.len()
     }
 
+    /// `SUBEXP_BEGIN`'s register half, in code that tracks paths.
+    fn subexp_begin(&mut self) {
+        if self.tracks {
+            self.emit(Insn::SubexpBegin);
+        }
+    }
+
+    /// `SUBEXP_END`'s register half, in code that tracks paths.
+    fn subexp_end(&mut self) {
+        if self.tracks {
+            self.emit(Insn::SubexpEnd);
+        }
+    }
+
+    /// `e` as a subexpression (`gen_subexp`): its navigation moves no path. The caller emits the
+    /// stack halves, the `DUP` before and the `SWAP` (or store) after.
+    fn subexp(&mut self, e: &'e Expr) -> C {
+        self.subexp_begin();
+        self.expr(e)?;
+        self.subexp_end();
+        Ok(())
+    }
+
     /// Point the jump at `at` here.
     fn patch(&mut self, at: usize) {
         let here = self.here();
@@ -929,11 +1041,17 @@ impl<'e> Compiler<'_, 'e> {
         self.flat = true;
         self.code.funcs[f as usize].entry = self.here();
         match body {
-            Body::Main(e) | Body::Lambda(e) => self.expr(e)?,
+            Body::Main(e) => {
+                self.saw_paths |= any_subexpr(e, &mut is_path_form);
+                self.expr(e)?;
+            }
+            // A closure argument is part of a body already looked at.
+            Body::Lambda(e) => self.expr(e)?,
             Body::Def(params, body) => {
                 if any_subexpr(body, &mut declined_anywhere) {
                     return Err(String::from("a prelude body holding a declined form"));
                 }
+                self.saw_paths |= any_subexpr(body, &mut is_path_form);
                 self.code.funcs[f as usize].binds =
                     any_subexpr(body, &mut |e| matches!(e, Expr::FuncDef { .. }));
                 self.nslots = u16::try_from(params.len()).map_err(|_| "too many parameters")?;
@@ -964,12 +1082,15 @@ impl<'e> Compiler<'_, 'e> {
                     let s = self.slot()?;
                     self.last_uses(n, s, body);
                     self.emit(Insn::Dup);
+                    // `a as $a`: the source a subexpression (`gen_destructure`).
+                    self.subexp_begin();
                     self.emit(Insn::Call {
                         callee: Callee::Param { level: 0, idx: i },
                         args: Box::new([]),
                         tail: Tail::No,
                         crossing: true,
                     });
+                    self.subexp_end();
                     self.emit(Insn::Store(s));
                     self.scope.push(Entry::Var(n, f, s));
                 }
@@ -1054,8 +1175,9 @@ impl<'e> Compiler<'_, 'e> {
         let mut specs = Vec::with_capacity(args.len());
         for (&arg, value) in args.iter().zip(modes) {
             if value {
+                // `arg as $a`, run here: a subexpression.
                 self.emit(Insn::Dup);
-                self.expr(arg)?;
+                self.subexp(arg)?;
                 self.emit(Insn::Swap);
                 specs.push(ArgSpec::Value);
             } else if let Some((level, idx)) = self.param_ref(arg) {
@@ -1254,7 +1376,7 @@ impl<'e> Compiler<'_, 'e> {
         let mut bound = Vec::new();
         for (i, operand) in operands[..=innermost].iter().enumerate() {
             self.emit(Insn::Dup);
-            self.expr(operand)?;
+            self.subexp(operand)?;
             let s = self.slot()?;
             self.emit(Insn::Store(s));
             let name = operand_var(i);
@@ -1339,12 +1461,12 @@ impl<'e> Compiler<'_, 'e> {
                     let k = self.konst(string(name));
                     self.emit(Insn::Const(k));
                 }
-                ObjectKey::Expr(key) => self.expr(key)?,
+                ObjectKey::Expr(key) => self.subexp(key)?,
                 ObjectKey::Bare => return Err(String::from("a bare object entry (yq only)")),
             }
             self.emit(Insn::Swap);
             self.emit(Insn::Dup);
-            self.expr(&entry.value)?;
+            self.subexp(&entry.value)?;
             self.emit(Insn::Swap);
             self.emit(Insn::Insert);
         }
@@ -1356,7 +1478,7 @@ impl<'e> Compiler<'_, 'e> {
     /// target, then `INDEX`.
     fn index_expr(&mut self, target: &'e Expr, key: &'e Expr, opt: bool) -> C {
         self.emit(Insn::Dup);
-        self.expr(key)?;
+        self.subexp(key)?;
         self.emit(Insn::Swap);
         self.expr(target)?;
         self.emit(Insn::Swap);
@@ -1381,7 +1503,7 @@ impl<'e> Compiler<'_, 'e> {
             self.emit(Insn::Swap);
             self.emit(Insn::Dup);
             match bound {
-                Some(bound) => self.expr(bound)?,
+                Some(bound) => self.subexp(bound)?,
                 None => {
                     let null = self.konst(OwnedValue::Null);
                     self.emit(Insn::Const(null));
@@ -1396,16 +1518,10 @@ impl<'e> Compiler<'_, 'e> {
         Ok(())
     }
 
-    /// `INDEX`, or `INDEX_OPT`: a `try` around the get alone, which drops the get's own error
-    /// and none the key or the target raise.
+    /// `INDEX`, or `INDEX_OPT`, which drops the get's own error and none the key or the target
+    /// raise.
     fn index_op(&mut self, opt: bool) {
-        if opt {
-            self.emit(Insn::TryBegin(None));
-            self.emit(Insn::Index);
-            self.emit(Insn::TryEnd);
-        } else {
-            self.emit(Insn::Index);
-        }
+        self.emit(if opt { Insn::IndexOpt } else { Insn::Index });
     }
 
     /// A destructuring pattern (`gen_array_matcher`, `gen_object_matcher`): `[v] -> []`,
@@ -1441,7 +1557,7 @@ impl<'e> Compiler<'_, 'e> {
                         }
                         ObjectKey::Expr(key) => {
                             self.emit(Insn::Dup);
-                            self.expr(key)?;
+                            self.subexp(key)?;
                             self.emit(Insn::Index);
                         }
                         ObjectKey::Bare => return Err(String::from("a bare pattern key")),
@@ -1572,15 +1688,16 @@ impl<'e> Compiler<'_, 'e> {
                 Insn::Cmp(op) => Insn::CmpK(op, self.konst(value)),
                 other => unreachable!("a binary operator: {other:?}"),
             };
-            self.expr(left)?;
+            self.subexp(left)?;
             self.emit(fused);
             self.flat &= scalar_literal(right);
             return Ok(());
         }
+        // A C function's arguments are subexpressions (`gen_binop`'s `CALL_BUILTIN`).
         self.emit(Insn::Dup);
-        self.expr(right)?;
+        self.subexp(right)?;
         self.emit(Insn::Swap);
-        self.expr(left)?;
+        self.subexp(left)?;
         self.emit(op);
         Ok(())
     }
@@ -1689,7 +1806,8 @@ impl<'e> Compiler<'_, 'e> {
                 else_branch,
             } => {
                 self.emit(Insn::Dup);
-                self.expr(cond)?;
+                // `gen_cond`: the condition a subexpression.
+                self.subexp(cond)?;
                 self.settle_bounded(cond);
                 let f = self.emit(Insn::JumpF(0));
                 // Each branch starts where the condition left the spine (#8060).
@@ -1732,7 +1850,7 @@ impl<'e> Compiler<'_, 'e> {
             }
             // `[R]` of a native regex builtin is one native leaf too, as the shipped evaluator
             // collects it, rather than a fork point and a backtrack per match (#7977 step 7).
-            Expr::Array(inner) if self.wide && collects_native_regex(inner) => {
+            Expr::Array(inner) if self.wide && !self.paths && collects_native_regex(inner) => {
                 self.leaf_code(e, true)?;
             }
             Expr::Error(Some(msg)) => {
@@ -1781,7 +1899,10 @@ impl<'e> Compiler<'_, 'e> {
                 let state = self.slot()?;
                 self.emit(Insn::Store(state));
                 let f = self.emit(Insn::Fork(0));
-                self.emit(Insn::DupN);
+                // jq 1.8's `DUP`, where 1.7.1 has `reduce`'s `DUPN`: every INIT output's SOURCE
+                // reads the fold's own input, not a `null` left by the one before (#7519,
+                // jqlang/jq#3266), as `succinctly jq` answers on its other routes.
+                self.emit(Insn::Dup);
                 self.expr(source)?;
                 self.bind_patterns(patterns)?;
                 self.emit(Insn::LoadMove(0, state));
@@ -1896,7 +2017,8 @@ impl<'e> Compiler<'_, 'e> {
                 body,
             } if !is_bound_inside(var, body) => {
                 self.emit(Insn::Dup);
-                self.expr(source)?;
+                // `gen_destructure`: the source a subexpression.
+                self.subexp(source)?;
                 self.settle_bounded(source);
                 // A source that kept the spine has one value, which the shipped tail loop binds
                 // and goes on in the body (#8060): the body is on the spine the source left.
@@ -1916,7 +2038,7 @@ impl<'e> Compiler<'_, 'e> {
             } => {
                 let mark = self.scope.len();
                 self.emit(Insn::Dup);
-                self.expr(source)?;
+                self.subexp(source)?;
                 self.bind_patterns(patterns)?;
                 let bound: Vec<(&str, u16)> = self.scope[mark..]
                     .iter()
@@ -1972,7 +2094,13 @@ impl<'e> Compiler<'_, 'e> {
                 self.emit(Insn::Dup);
                 self.expr(from)?;
                 self.emit(Insn::Swap);
-                self.expr(to)?;
+                // `def range($x): range(0; $x)`: range/1's bound is a `$` parameter, a
+                // subexpression; range/2's are closures, tracked (`Interp::range`).
+                if matches!(**from, Expr::Literal(Literal::Int(0))) {
+                    self.subexp(to)?;
+                } else {
+                    self.expr(to)?;
+                }
                 self.emit(Insn::Range);
             }
             Expr::Range {
@@ -1991,12 +2119,20 @@ impl<'e> Compiler<'_, 'e> {
             // `CALL_BUILTIN`: the last argument is the outermost loop.
             Expr::Builtin(Builtin::SetPath(path, value)) => {
                 self.emit(Insn::Dup);
-                self.expr(value)?;
+                self.subexp(value)?;
                 self.emit(Insn::Swap);
                 self.emit(Insn::Dup);
-                self.expr(path)?;
+                self.subexp(path)?;
                 self.emit(Insn::Swap);
                 self.emit(Insn::SetPath);
+            }
+            // `PATH_BEGIN; f; PATH_END`, when `f` is not one leaf (#7977 step 8).
+            Expr::Builtin(Builtin::Path(f)) if !is_leaf(e, self.wide) => {
+                let s = self.slot()?;
+                self.emit(Insn::PathBegin(s));
+                self.saw_tracking = true;
+                self.expr(f)?;
+                self.emit(Insn::PathEnd(s));
             }
             Expr::Builtin(Builtin::Empty) => {
                 self.emit(Insn::Backtrack);
@@ -2012,7 +2148,7 @@ impl<'e> Compiler<'_, 'e> {
             Expr::Builtin(Builtin::InputLineNumber) => {
                 self.emit(Insn::InputLineNumber);
             }
-            Expr::Builtin(b) if native_regex(b) => self.leaf_code(e, true)?,
+            Expr::Builtin(b) if !self.paths && native_regex(b) => self.leaf_code(e, true)?,
             Expr::Builtin(b) => match prelude_call(b) {
                 Some((name, args)) => self.prelude_call(name, &args)?,
                 None if constructs(e) => self.c_call(b)?,
@@ -2065,7 +2201,7 @@ impl<'e> Compiler<'_, 'e> {
     fn match_impl(&mut self, args: &'e [Expr]) -> C {
         for arg in args.iter().rev() {
             self.emit(Insn::Dup);
-            self.expr(arg)?;
+            self.subexp(arg)?;
             self.emit(Insn::Swap);
         }
         self.emit(Insn::MatchImpl);

@@ -166,7 +166,8 @@ raw("deep_ok_10000", "def f($n): if $n == 0 then 0 else f($n - 1) + 1 end; f(100
 
 # --- programs the spikes must decline (main answers) ------------------------------
 raw("decl_no_recursion", "def k(f): f * 2; [1, 2] | map(k(.))", route="decline")
-raw("decl_path", "def d($n): if $n == 0 then .a else d($n - 1) end; {a: 1} | path(d(3))", route="decline")
+# Taken since step 8, which carries jq's path register.
+raw("decl_path", "def d($n): if $n == 0 then .a else d($n - 1) end; {a: 1} | path(d(3))")
 
 # --- the run around the machine: stdin, several documents, exit statuses, flags (#7977 review) ---
 raw("ndjson_caught_break", "def f($n): if $n == 0 then (label $out | try (break $out) catch .) else f($n - 1) end; f(2)",
@@ -250,6 +251,23 @@ raw("regex_drives_recursion", 'def w: if test(",") then sub(","; "") | w else . 
 raw("regex_splits_tree", 'def t($n): if $n <= 0 then (splits("x")? // 1 | 1) else t($n-1) + t($n-1) end; 0 | t(10)')
 raw("regex_hook_by_name", R + '_sp_hook_match_impl("a"; null; true)', route="compile-error")
 
+
+# --- step 8: the path register, carried in every fork point; the path forms through calls ---
+D = "def d($n): if $n <= 0 then . else d($n - 1) end; "
+raw("path_subexps", D + '{"a":{"b":1}} | [path(d(0) as $x | .a), path(if d(0) | .a then .a.b else .c end), path(.[d(0) | "a"]), path(.a | (1 + (d(0) | 0)) as $n | .b)]')
+raw("path_recursive_walk", 'def r: (.[]? | r), .; {"a":[1,{"b":2}]} | [path(r)]')
+raw("path_builtins", D + '{"a":[1,{"b":2}]} | [paths], [paths(type == "number")], del(.a[] | d(1) | select(type == "number")), [tostream], pick(.a[1].b | d(2))')
+raw("path_getpath", D + '{"a":[1,{"b":2}]} | getpath(["a"] | d(1)), [getpath(["a", 1] | d(1)) | path(.b)], [path(d(0) | getpath(["a", 1, "b"]))]')
+raw("path_intact_index", D + '{"a":{"b":1}} | try path(d(0) | tojson | .[d(0) | "a"]?) catch .')
+raw("path_intact_each", D + '{"a":{"b":1}} | try path(d(0) | tojson | .[]?) catch .')
+raw("path_intact_end", D + '{"a":{"b":1}} | [path(1 + (d(0) | .a.b) | .)]')
+raw("path_fold_registers", D + '{"a":{"b":1}} | [path(reduce (d(0) | .a) as $x (.; .)), path(foreach (1, 2) as $x (d(0); .a; .b)?), path(label $l | d(0) | .a | ., break $l), path([d(0) | .a] | .[0]?)]')
+raw("path_pattern_register", D + '[[1, 2], [3]] | [path(.[] | d(0) as [$a] | .)], (try path(d(0) | . as [$a, $b] | .) catch .)')
+raw("path_tree_16", 'def t($n): if $n <= 0 then (paths | select(length == 1) | length) else t($n-1) + t($n-1) end; {"a":[1,2]} | t(16)',
+    off_known="the shipped evaluators refuse it at their native-stack floor")
+raw("path_tree_16_each", 'def t($n): if $n <= 0 then (path(.a[]) | select(.[1] == 0) | 1) else t($n-1) + t($n-1) end; {"a":[1,2]} | t(16)',
+    off_known="the shipped evaluators refuse it at their native-stack floor")
+raw("path_stdin_docs", D + '[paths(d(0) | type == "number")]', args=("-c",), stdin='{"a":1}\n[[2]]\n')
 
 # --- measurement ladders (shape and cost; run on the bench boxes) ---------------
 LADDERS = [
