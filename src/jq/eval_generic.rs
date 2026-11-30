@@ -3027,7 +3027,10 @@ fn document_value_type_tag<V: DocumentValue>(value: &V) -> &'static str {
         "!!null"
     } else if value.as_bool().is_some() {
         "!!bool"
-    } else if value.as_i64().is_some() {
+    } else if value.as_i64().is_some() || value.bridge_computed_int().is_some() {
+        // A computed integer the reindex bridge wrote as its token (#6275) is an integer: the yq
+        // runner evaluates a metadata write's right side over a value it reindexes that way, where
+        // `tag` read `1` as `!!float` (#8141).
         "!!int"
     } else if value.as_f64().is_some() {
         "!!float"

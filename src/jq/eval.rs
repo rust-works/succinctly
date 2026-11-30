@@ -113492,10 +113492,8 @@ fn yaml_type_tag<W: Clone + AsRef<[u64]>>(value: &StandardJson<'_, W>) -> &'stat
         StandardJson::Null => "!!null",
         StandardJson::Bool(_) => "!!bool",
         StandardJson::Number(n) => {
-            // Distinguish int from float. A computed integer the reindex bridge wrote as its token
-            // (#6275) is an integer too: the yq runner evaluates a metadata write's right side over
-            // a value it reindexes that way, where `tag` read `1` as `!!float` (#8141).
-            if n.as_i64().is_ok() || n.bridge_computed_int().is_some() {
+            // Distinguish int from float
+            if n.as_i64().is_ok() {
                 "!!int"
             } else {
                 "!!float"
