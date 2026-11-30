@@ -42182,6 +42182,18 @@ pub fn enter_every_document_read_scope() -> EveryDocumentReadScope {
 /// The scope [`enter_every_document_read_scope`] opens; dropping it closes the scope.
 pub struct EveryDocumentReadScope(#[allow(dead_code)] super::eval_generic::EveryDocumentReadGuard);
 
+/// Let yq's `with_entries` over an alias node raise where `program` reads that node as yq does,
+/// until the returned guard is dropped (#8174). Without this scope it reads the anchored value.
+///
+/// The setting belongs to the calling thread, as the file-names table does.
+#[must_use = "the scope ends when the guard is dropped"]
+pub fn enter_alias_refusal_scope(program: &Expr) -> AliasRefusalScope {
+    AliasRefusalScope(super::eval_generic::enter_alias_refusal(program))
+}
+
+/// The scope [`enter_alias_refusal_scope`] opens; dropping it closes the scope.
+pub struct AliasRefusalScope(#[allow(dead_code)] super::eval_generic::AliasRefusalGuard);
+
 /// Refuse the environment and file operators until the returned guard is dropped (#7025).
 ///
 /// `disable_env_ops` refuses `env(..)`, `strenv(..)` and `envsubst`, and `disable_file_ops` refuses

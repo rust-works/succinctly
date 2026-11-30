@@ -129,6 +129,7 @@ use super::value::{
     jq_literal_int_to_f64, owned_value_eq, subarray_indices, NumberRepr, ObjectMapOf, OwnedValue,
     SharableString, Teardown,
 };
+use super::walk::any_subexpr;
 
 /// Recursion-depth ceiling for [`to_owned`]/[`to_owned_cursor`]/
 /// [`to_owned_with_comments`] (#998).
@@ -11943,6 +11944,141 @@ pub(crate) fn enter_every_document_read() -> EveryDocumentReadGuard {
 /// The RAII guard [`enter_every_document_read`] returns.
 pub(crate) type EveryDocumentReadGuard = every_document_read::Guard;
 
+/// yq's `with_entries` over an unexploded alias node is `has no keys` (#8174): whether the run's
+/// program may raise it. `std` only, like [`file_names`]; the CLI driver sets it, and without it
+/// `with_entries` reads the anchored value.
+#[cfg(any(feature = "std", test))]
+mod alias_refusal {
+    use std::cell::Cell;
+
+    thread_local! {
+        static CURRENT: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) fn get() -> bool {
+        CURRENT.with(Cell::get)
+    }
+
+    /// Restores the previous setting when dropped.
+    pub struct Guard(bool);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            CURRENT.with(|c| c.set(self.0));
+        }
+    }
+
+    pub(crate) fn enter(allowed: bool) -> Guard {
+        Guard(CURRENT.with(|c| c.replace(allowed)))
+    }
+}
+
+#[cfg(not(any(feature = "std", test)))]
+mod alias_refusal {
+    pub(crate) fn get() -> bool {
+        false
+    }
+
+    pub struct Guard;
+
+    pub(crate) fn enter(_allowed: bool) -> Guard {
+        Guard
+    }
+}
+
+/// Decide for `program` whether `with_entries` over an alias node raises, until the returned guard
+/// is dropped (#8174).
+pub(crate) fn enter_alias_refusal(program: &Expr) -> AliasRefusalGuard {
+    alias_refusal::enter(alias_nodes_stay_as_read(program))
+}
+
+/// The RAII guard [`enter_alias_refusal`] returns.
+pub(crate) type AliasRefusalGuard = alias_refusal::Guard;
+
+/// Whether an alias node this evaluator reads from the document is still an alias node to yq,
+/// wherever `program` reads it (#8174). Raising is only safe then, so anything in doubt is `false`.
+///
+/// Only a program made of navigation and pass-through stages qualifies: `.`, a field, an index,
+/// `.[]` (with or without `?`), a pipe, a comma, parentheses, a literal, a variable and an `as`
+/// binding of such, an array collected from such, and `with_entries` itself. Anything else can
+/// change what yq reads: yq writes in place (`explode`, an assignment), its encoders (`tojson`,
+/// `@csv`, ...) explode the alias they encode, `parent` names the anchor's node, a predicate or
+/// comparison reads the alias node's own empty content where the cursor here reads the anchor's
+/// (`select(has("p"))`, a `null` alias that is truthy to yq), and `eval` runs a program this does
+/// not see.
+///
+/// A `with_entries` body may hold anything but a metadata write, `parent` or `eval` while it is the
+/// program's only `with_entries`, the program has no comma and the body reads no variable.
+/// Otherwise every body must be navigation too: a write changes the entries, which yq's nodes hold, and an encoder in a body
+/// (`with_entries(select(($v | tojson) != ""))`) explodes the alias `$v` names, in place, before a
+/// later `$v | with_entries(.)` reads it.
+fn alias_nodes_stay_as_read(program: &Expr) -> bool {
+    fn navigation(
+        e: &Expr,
+        calls: &mut usize,
+        bodies_navigate: &mut bool,
+        commas: &mut bool,
+    ) -> bool {
+        match e {
+            Expr::Identity
+            | Expr::Field(_)
+            | Expr::Index { .. }
+            | Expr::Iterate
+            | Expr::Literal(_)
+            | Expr::Var(_) => true,
+            Expr::Paren(inner) | Expr::Optional(inner) | Expr::Array(inner) => {
+                navigation(inner, calls, bodies_navigate, commas)
+            }
+            Expr::Pipe(stages) => stages
+                .iter()
+                .all(|stage| navigation(stage, calls, bodies_navigate, commas)),
+            Expr::Comma(items) => {
+                *commas = true;
+                items
+                    .iter()
+                    .all(|item| navigation(item, calls, bodies_navigate, commas))
+            }
+            Expr::As { expr, body, .. } => {
+                navigation(expr, calls, bodies_navigate, commas)
+                    && navigation(body, calls, bodies_navigate, commas)
+            }
+            Expr::Builtin(Builtin::WithEntries(body)) => {
+                *calls += 1;
+                // A body may hold anything where it is the program's only reader, but where a
+                // comma or a second `with_entries` reads a node after it, what the body does to
+                // the nodes it reaches (an encoder explodes `$v` in place) is seen there.
+                let mut inner_calls = 0;
+                let mut inner_commas = false;
+                let mut inner_bodies = true;
+                let navigates =
+                    navigation(body, &mut inner_calls, &mut inner_bodies, &mut inner_commas)
+                        && inner_bodies;
+                // A variable reaches a node outside the entries, which a later input of the same
+                // call (`.[] | with_entries(...)`) may be.
+                if !navigates && any_subexpr(body, &mut |e| matches!(e, Expr::Var(_))) {
+                    *commas = true;
+                }
+                *bodies_navigate &= navigates;
+                *calls += inner_calls;
+                *commas |= inner_commas;
+                !any_subexpr(body, &mut |e| {
+                    matches!(
+                        e,
+                        Expr::MetaAssign { .. }
+                            | Expr::Builtin(
+                                Builtin::Parent | Builtin::ParentN(_) | Builtin::EvalExpr(..)
+                            )
+                    )
+                })
+            }
+            _ => false,
+        }
+    }
+    let (mut calls, mut bodies_navigate, mut commas) = (0usize, true, false);
+    navigation(program, &mut calls, &mut bodies_navigate, &mut commas)
+        && (bodies_navigate || (calls <= 1 && !commas))
+}
+
 /// yq's `--security-disable-env-ops` and `--security-disable-file-ops` (#7025): the run's refusal
 /// of the operators that read the environment (`env`, `strenv`, `envsubst`) or a file (`load`,
 /// `load_str`, `load_base64`). `std` only, like [`file_names`]: there is no thread-local without it,
@@ -18070,6 +18206,18 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
         // downstream of a no-op navigation step (`. | line`) still resolves
         // a real position instead of falling to the `One`->`None` default.
         Expr::Identity => cursor.map_or(GenericResult::One(value), GenericResult::OneCursor),
+
+        // #8174 (yq mode): `with_entries` takes the alias node too, which has no keys, whatever
+        // its anchor holds. yq's message names the node's tag, and an alias has none.
+        Expr::Builtin(Builtin::WithEntries(_))
+            if S::TAG == EvalTag::Yq
+                && cursor
+                    .as_ref()
+                    .is_some_and(|c| c.document_has_aliases() && c.is_alias())
+                && alias_refusal::get() =>
+        {
+            GenericResult::Error(EvalError::new(" has no keys"))
+        }
 
         // #7111 (yq mode): `length`, a slice and `keys` read an unexploded alias node's own kind and
         // content, which is empty, where indexing, iteration and a field read through it to the
