@@ -1240,6 +1240,13 @@ thread_local! {
     /// merely holds a line break is named. Set by [`read_input_noting_empty_document`] and by
     /// [`gather_input_sources`], cleared when a run starts, and read by [`file_index_scope_for`].
     static EMPTY_DOCUMENT_RUN: Cell<bool> = const { Cell::new(false) };
+    /// Whether a document with no content of the file being printed prints no empty line of its own
+    /// under `--unwrapScalar=false` (#8201), set when a run starts: a later file of an `--eval-all`
+    /// run ([`glue_leading_marker_for`]), whose such document took the header route only to print
+    /// its comments (#8154), and every file of an `-i` run, which keeps the bytes main wrote. yq's
+    /// `-i` over several files writes every result to the first and leaves a file alone when a
+    /// later one fails to read, where `succinctly yq` writes each file before reading the next.
+    static NO_WRAPPED_EMPTY_LINE: Cell<bool> = const { Cell::new(false) };
 }
 
 /// [`empty_input_reads_as`] for the code that reads an input to evaluate it: it records that the
@@ -1327,19 +1334,29 @@ fn holds_one_bare_marker_document(text: &[u8]) -> bool {
 }
 
 /// Whether `text` holds content that yq's decoder reads the same with or without a header set aside
-/// (#8178): the lines ahead of it are blank lines, comments and `%` directives, and at most one `---`
-/// marker line. Those are what a header slurps, so a later `--eval-all` file that passes reads with
-/// no header the documents it read with one, and keeps them apart from the lines above.
+/// (#8178): the lines ahead of it are blank lines, comments, `%` directives and `---` marker lines.
+/// Those are what a header slurps, so a later `--eval-all` file that passes reads with no header the
+/// documents it read with one, and keeps them apart from the lines above.
 ///
-/// A second marker ahead of the content keeps the route the file had, as do a `...` line there, a
-/// tab outside the marker line, a lone `\r`, a Unicode line break or byte-order mark, a text that is
-/// not UTF-8, and a character yq's reader refuses: yq reads a document of its own from the first
-/// two, and the others were not captured. So do an indented `---` line, which yq reads as content of
-/// its own, a first sequence item with a comment after its `- ` (the no-header reading puts that
-/// comment above the ones over the sequence), and a blank line ahead of the content unless
-/// `blank_ok`. A text with no content passes only as [`holds_one_bare_marker_document`] (#8154).
-fn reads_alike_with_no_header(text: &[u8], blank_ok: bool) -> bool {
-    let (mut markers, mut blank) = (0, false);
+/// A second marker ahead of the content starts a document of its own in yq, which the header route
+/// folds into the next (#8201). It passes when no comment stands ahead of the content, or when no
+/// blank line does and `unwrapped` (scalars print bare): yq moves the comments of the documents with
+/// no content below their blank line where a blank line is among them, and `--unwrapScalar=false`
+/// prints them after the document's empty line, neither of which the no-header reading does. A `%`
+/// line after the first marker keeps the route the file had.
+///
+/// So do a `...` line ahead of the content, a tab outside the marker lines, a lone `\r`, a Unicode
+/// line break or byte-order mark, a text that is not UTF-8, and a character yq's reader refuses,
+/// which were not captured. So do an indented `---` line, which yq reads as content of its own, and
+/// a first sequence item with a comment after its `- ` (the no-header reading puts that comment above
+/// the ones over the sequence). A text with no content passes only as
+/// [`holds_one_bare_marker_document`] (#8154).
+fn reads_alike_with_no_header(text: &[u8], unwrapped: bool) -> bool {
+    let (mut markers, mut comment, mut blank, mut directive) = (0, false, false, false);
+    // Whether the documents ahead of the content read alike: one marker, or more as above.
+    let documents_alike = |markers: usize, comment: bool, blank: bool, directive: bool| {
+        markers < 2 || !(directive || (comment && (blank || !unwrapped)))
+    };
     let mut lines = text.split(|&b| b == b'\n');
     loop {
         let Some(line) = lines.next() else {
@@ -1357,6 +1374,8 @@ fn reads_alike_with_no_header(text: &[u8], blank_ok: bool) -> bool {
         let rest = line.trim_start_matches(' ');
         if rest.is_empty() || rest.starts_with('#') || line.starts_with('%') {
             blank |= rest.is_empty();
+            comment |= rest.starts_with('#');
+            directive |= markers > 0 && line.starts_with('%');
             continue;
         }
         let Some(after) = line
@@ -1367,17 +1386,15 @@ fn reads_alike_with_no_header(text: &[u8], blank_ok: bool) -> bool {
             return !(rest.starts_with('\t')
                 || rest.starts_with("---")
                 || line.starts_with("...")
-                || is_item_with_a_comment(rest)
-                || (blank && !blank_ok));
+                || is_item_with_a_comment(rest))
+                && documents_alike(markers, comment, blank, directive);
         };
         markers += 1;
-        if markers > 1 {
-            return false;
-        }
         let after = after.trim_start_matches([' ', '\t']);
+        comment |= after.starts_with('#');
         if !after.is_empty() && !after.starts_with('#') {
             // Content on the marker line.
-            return blank_ok || !blank;
+            return documents_alike(markers, comment, blank, directive);
         }
     }
 }
@@ -1691,9 +1708,6 @@ fn empty_input_reads_as(
         // header route comes closer to, so a file with a `#` keeps that route there.
         // #8178: so is a later file with content, whose leading blank lines, comments and marker
         // were printed as a first file's header.
-        // `--unwrapScalar=false` keeps the route for a file with a blank line ahead of its
-        // content: that line stood in for the one yq prints for an earlier file's document with no
-        // content, which `succinctly yq` leaves out there.
         let wrap_scalars = WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst);
         let later_document = later_eval_all_file
             && matches!(format, InputFormat::Yaml | InputFormat::Kyaml)
@@ -13033,9 +13047,14 @@ fn output_value<W: Write>(
         // written with, and that header's own last line break already ends it: the terminator on
         // top would be a blank line yq never writes (#2875). The twin of the streaming route's
         // `is_header_only_document` skip. Under `-0` the NUL replaces that break instead (#5721).
+        // `--unwrapScalar=false` prints the empty scalar after the header as a node, which ends a
+        // line of its own, as yq's encoder does (#8201): `# c` is `# c`, an empty line (see
+        // `NO_WRAPPED_EMPTY_LINE`).
         let header_only = matches!(value, OwnedValue::Null)
             && comments.meta().spelling() == Some("")
-            && (!comments.meta().head_comment().is_empty() || comments.meta().preamble().is_some());
+            && (!comments.meta().head_comment().is_empty() || comments.meta().preamble().is_some())
+            && (!WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst)
+                || NO_WRAPPED_EMPTY_LINE.with(Cell::get));
         let mut leading = leading;
         if header_only && config.nul_output && body.is_empty() && trailing.is_empty() {
             if let Some(without_break) = leading.strip_suffix('\n') {
@@ -15342,6 +15361,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     // `-n` reads nothing, so it has no file to name. Held for the whole run:
     // each per-file loop below picks its own entry.
     EMPTY_DOCUMENT_RUN.with(|run| run.set(false));
+    NO_WRAPPED_EMPTY_LINE.with(|cell| cell.set(args.inplace));
     let _file_names_scope = jq::enter_file_names_scope(if args.null_input {
         Vec::new()
     } else if input_files.is_empty() {
@@ -16161,7 +16181,11 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                     // No result ended here -- the terminator is written
                     // directly to `$writer` below, after the colorizer has
                     // closed its last span (#1708).
-                    let header_only = $cursor.is_header_only_document();
+                    // #8201: under `--unwrapScalar=false` the empty scalar after the header is
+                    // printed as a node, which ends a line of its own (see `NO_WRAPPED_EMPTY_LINE`).
+                    let header_only = $cursor.is_header_only_document()
+                        && (!WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst)
+                            || NO_WRAPPED_EMPTY_LINE.with(Cell::get));
                     let rendered = stream_maybe_colored(
                         $writer,
                         $use_color,
@@ -18286,6 +18310,10 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             let front_matter_body = input_sources
                 .get(file_idx)
                 .and_then(|(_, _, body, ..)| body.as_ref());
+            let later = input_sources
+                .get(file_idx)
+                .is_some_and(|source| !glue_leading_marker_for(args.eval_all, source.4));
+            NO_WRAPPED_EMPTY_LINE.with(|cell| cell.set(later || args.inplace));
             // Per-file `OutputConfig` (#978/#1398's `json_sourced_floats`,
             // #1493's `Auto` resolution) -- both need this specific
             // source's own `InputFormat`, not the invocation-wide default,
@@ -18886,26 +18914,48 @@ mod tests {
             "# c\n--- # d\n",
         ] {
             assert!(
-                reads_alike_with_no_header(alike.as_bytes(), false),
+                reads_alike_with_no_header(alike.as_bytes(), true),
                 "{alike:?}"
             );
         }
+        // #8201: a blank line ahead of the content, under `--unwrapScalar=false` too.
         for blank in ["\nb: 2\n", "# c\n\nb: 2\n", "---\n  \nb: 2\n", "\n--- c\n"] {
+            for unwrapped in [true, false] {
+                assert!(
+                    reads_alike_with_no_header(blank.as_bytes(), unwrapped),
+                    "{blank:?}"
+                );
+            }
+        }
+        // #8201: more than one marker ahead of the content.
+        for markers in [
+            "---\n---\nb: 2\n",
+            "---\n\n---\nb: 2\n",
+            "--- # c\n--- d\n",
+            "# x\n---\n# y\n---\nb: 2\n",
+        ] {
             assert!(
-                reads_alike_with_no_header(blank.as_bytes(), true),
-                "{blank:?}"
-            );
-            assert!(
-                !reads_alike_with_no_header(blank.as_bytes(), false),
-                "{blank:?}"
+                reads_alike_with_no_header(markers.as_bytes(), true),
+                "{markers:?}"
             );
         }
+        assert!(reads_alike_with_no_header(b"---\n\n---\nb: 2\n", false));
+        assert!(!reads_alike_with_no_header(b"# x\n---\n---\nb: 2\n", false));
+        assert!(!reads_alike_with_no_header(b"--- # c\n--- d\n", false));
+        assert!(!reads_alike_with_no_header(
+            b"---\n# y\n\n---\nb: 2\n",
+            true
+        ));
+        assert!(!reads_alike_with_no_header(
+            b"---\n%YAML 1.1\n---\nb: 2\n",
+            true
+        ));
+        // One marker keeps its directive.
+        assert!(reads_alike_with_no_header(b"%YAML 1.1\n---\nb: 2\n", true));
         for other in [
             "",
             "# c\n",
             "%YAML 1.1\n---\n",
-            "---\n---\nb: 2\n",
-            "--- # c\n--- d\n",
             "# c\n...\n---\nb: 2\n",
             "  ---\nb: 2\n",
             "\tb: 2\n",

@@ -192,20 +192,24 @@ fn flags_that_set_the_header_rule_are_unchanged_8178() -> Result<()> {
     check(&["-N"], ".", &[A, "# c\n\nb: 2\n"], "a: 1\n# c\n\nb: 2\n")
 }
 
-/// Shapes that keep the route they had, each answered as before #8178. A second marker ahead of
-/// the content is a document of its own in yq, which `succinctly yq` does not read; a `...` line or
-/// an indented `---` there fails in yq. yq prints a `!!merge` key with the comments above it. Under
-/// `--unwrapScalar=false` a blank line ahead of the content stood in for the line yq prints for an
-/// earlier document with no content, which `succinctly yq` leaves out.
+/// Shapes that keep the route they had, each answered as before #8178. A `...` line or an indented
+/// `---` ahead of the content fails in yq. yq prints a `!!merge` key with the comments above it.
+/// Since #8201 a second marker ahead of the content is a document of its own, as in yq, and a blank
+/// line ahead of the content no longer keeps the route under `--unwrapScalar=false`.
 #[test]
 fn shapes_that_keep_their_route_8178() -> Result<()> {
-    // yq prints `a: 1`, an empty line and `b: 2`, and counts `3`.
-    check(&["ea", "-N"], ".", &[A, "---\n---\nb: 2\n"], "a: 1\nb: 2\n")?;
+    // yq's answer since #8201, which reads the two documents.
+    check(
+        &["ea", "-N"],
+        ".",
+        &[A, "---\n---\nb: 2\n"],
+        "a: 1\n\nb: 2\n",
+    )?;
     check(
         &["ea", "-N"],
         "[.] | length",
         &[A, "---\n---\nb: 2\n"],
-        "2\n",
+        "3\n",
     )?;
     // yq fails here too.
     let ran = run(&["ea", "-N"], ".", &[A, "# c\n...\n---\nb: 2\n"])?;
@@ -220,16 +224,16 @@ fn shapes_that_keep_their_route_8178() -> Result<()> {
         "a: 1\n# c\nm: 1\nb: 2\n",
     )?;
     let wrap = &["ea", "-N", "--unwrapScalar=false"];
-    // yq's answer, which the kept blank line gives.
+    // yq's answer, which since #8201 the first file's empty line gives.
     check(wrap, ".", &["# h\n", "\nb: 2\n"], "# h\n\nb: 2\n")?;
-    // yq prints `a: 1` and `b: 2`.
-    check(wrap, ".", &[A, "\nb: 2\n"], "a: 1\n\nb: 2\n")?;
-    // yq prints `# d` above `b: 2`: a comment beside a later file's marker is lost, as before.
+    // yq's answer since #8201, which reads the file with no header here too.
+    check(wrap, ".", &[A, "\nb: 2\n"], "a: 1\nb: 2\n")?;
+    // yq's answer since #8201, which reads the comment beside the marker.
     check(
         &["ea", "-N"],
         ".",
         &[A, "# c\n--- # d\nb: 2\n"],
-        "a: 1\n# c\nb: 2\n",
+        "a: 1\n# c\n# d\nb: 2\n",
     )?;
     // yq writes `--- | t` for the second document.
     check_inplace(

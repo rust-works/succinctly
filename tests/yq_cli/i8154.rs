@@ -262,12 +262,12 @@ fn a_marker_file_yq_refuses_keeps_its_route_8154() -> Result<()> {
 /// once printed around a later marker made up for it.
 #[test]
 fn a_line_another_file_leaves_out_is_not_made_up_8154() -> Result<()> {
-    // yq v4.53.3 prints two empty lines.
+    // yq v4.53.3's two empty lines since #8201, which prints the first file's.
     check(
         &["ea", "-N", "--unwrapScalar=false"],
         ".",
         &["---\n", "\n---\n\n"],
-        "\n",
+        "\n\n",
     )?;
     // yq v4.53.3 prints `a: 1` and two empty lines.
     for files in [
