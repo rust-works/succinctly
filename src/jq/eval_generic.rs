@@ -26110,10 +26110,9 @@ fn yq_list_stage_over(
                 // #8136: an update with at most one target per entry and no effect in it, whose
                 // entries are run in yq's order only to pick the error it raises; one entry has no
                 // other order. #8209: or several targets per entry, where an entry's own update
-                // raises its last failing target's error ([`yq_update_runs_targets_last_first`](super::eval::yq_update_runs_targets_last_first))
-                // and `L` holds no union, which yq runs branch by branch over every entry (`(.a,
-                // .b)` is each entry's `.a` before any `.b`), so the entries' targets follow one
-                // another. Nor before a `del()` the walk places, which reads the writes before it
+                // raises its last failing target's error ([`yq_update_runs_targets_last_first`](super::eval::yq_update_runs_targets_last_first)),
+                // and a union in `L` only at its top ([`union_only_at_top`]), whose branches
+                // [`update_together`] runs one at a time. Nor before a `del()` the walk places, which reads the writes before it
                 // over the documents themselves ([`written_in_place`]), nor in a pipe any stage of
                 // which may have an effect ([`update_order_is_seen`]): a later `halt` would end the
                 // run before the error.
@@ -26121,9 +26120,7 @@ fn yq_list_stage_over(
                     if several
                         && (super::eval::yields_at_most_one_value(path)
                             || (super::eval::yq_update_runs_targets_last_first(path, filter)
-                                && !crate::jq::walk::any_subexpr(path, &mut |e| {
-                                    matches!(e, Expr::Comma(_))
-                                })))
+                                && union_only_at_top(path)))
                         && !stages.iter().any(update_order_is_seen)
                         && !stages[i + 1..].iter().any(|later| {
                             matches!(later, Expr::Builtin(Builtin::Del(target))
@@ -27199,7 +27196,7 @@ fn update_together<S: EvalSemantics, V: DocumentValue>(
         match run(stage, item) {
             Ok(results) => written.push(results),
             Err(raised) => {
-                let Expr::Update { path, .. } = stage else {
+                let Expr::Update { path, filter } = stage else {
                     // patchcov: coverage tolerate reason="unreachable: yq_list_stage selects only an Expr::Update as an update stage (#8136)"
                     unreachable!("yq_list_stage selects only an update as an update stage")
                     // patchcov: coverage end
@@ -27220,11 +27217,53 @@ fn update_together<S: EvalSemantics, V: DocumentValue>(
                         run(&left_side, earlier).map_err(Flow::Escaped)?;
                     }
                 }
+                // #8209: yq runs a union in `L` branch by branch over every entry, so its targets
+                // are the last branch's over each entry, from the last entry to the first, then the
+                // branch before it's, each over the entry as the later targets wrote it: `(.a, .b)
+                // |= ((. == 4) // error(.))` over `a: 1` / `b: 2` / `---` / `a: 3` / `b: 4` raises
+                // `2`, the first entry's `b`, before the last entry's `a`.
+                let mut branches: Vec<&Expr> = Vec::new();
+                union_branches(path, &mut branches);
+                if branches.len() > 1 && matches!(raised, Control::Error(_)) {
+                    let mut states = context.to_vec();
+                    for branch in branches.into_iter().rev() {
+                        let update = Expr::Update {
+                            path: Box::new(branch.clone()),
+                            filter: filter.clone(),
+                        };
+                        for state in states.iter_mut().rev() {
+                            match run(&update, state) {
+                                Ok(mut out) if out.len() == 1 => *state = out.swap_remove(0),
+                                Err(error @ Control::Error(_)) => return Err(Flow::Escaped(error)),
+                                _ => return Err(Flow::Escaped(raised)),
+                            }
+                        }
+                    }
+                }
                 return Err(Flow::Escaped(raised));
             }
         }
     }
     Ok(written.into_iter().rev().flatten().collect())
+}
+
+/// Whether a union in `path`, an update's left side, stands only at its top (`(.a, .b[])`, through
+/// parentheses), where its branches are what [`union_branches`] lists (#8209). yq runs a union
+/// over the whole list its left side hands it, so one below the top (`.[] | (.x, .y)`, or `.a |
+/// (.x, .y)` over several documents) interleaves the entries' targets. Allocation-free.
+fn union_only_at_top(path: &Expr) -> bool {
+    match unwrap_paren(path) {
+        Expr::Comma(branches) => branches.iter().all(union_only_at_top),
+        other => !crate::jq::walk::any_subexpr(other, &mut |e| matches!(e, Expr::Comma(_))),
+    }
+}
+
+/// The branches of the union at the top of `path`, nested unions flattened, or `path` alone.
+fn union_branches<'a>(path: &'a Expr, branches: &mut Vec<&'a Expr>) {
+    match unwrap_paren(path) {
+        Expr::Comma(inner) => inner.iter().for_each(|b| union_branches(b, branches)),
+        other => branches.push(other),
+    }
 }
 
 /// `stage`, an assignment [`assign_together`] runs, with `.` for its right side (#8149).
