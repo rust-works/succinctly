@@ -225,6 +225,20 @@ raw("leaf_pattern_twice", R + "[[1,2],[3,4]] | reduce .[] as [$a, $a] (0; . + $a
 raw("leaf_pattern_object_declined", R + "{a: ([1,2] as [$a, $a] | $a)}")
 raw("first_each_ladder", "def w($n): if $n == 0 then first(.[]) else w($n - 1) end; [range(1000)] | w(1)")
 
+# --- step 7: the regex builtins, whose bodies reach `_match_impl` (declined before) ---
+raw("regex_test_flags", R + '"aAb" | [test("a"), test("B"; "i"), test(["x", "g"]), test(("a", "c"); ("", "x"))]')
+raw("regex_match_captures", R + '"a1b22" | [match("(?<d>\\\\d)(?<e>\\\\d)?"; "g") | [.offset, .length, (.captures | map(.string))]]')
+raw("regex_capture", R + '"xyz" | capture("(?<a>x)(?<b>q)?")')
+raw("regex_scan_splits", R + '"foo bar  baz" | [scan("\\\\w+")], [splits(" +")], split(" +"; null), first(scan("a.")), [limit(1; splits(" "))]')
+raw("regex_sub_gsub", R + '"abcab" | [sub("(?<x>b)"; "<\\(.x)>"), gsub("(?<x>a)(?<y>b)?"; "\\(.x)\\(.y // "-")"), gsub("b"; "1", "2"), gsub(""; "-")]')
+raw("regex_bad_pattern", R + '"abc" | try test("(") catch .')
+raw("regex_bad_flag", R + '"abc" | test("b"; "q")')
+raw("regex_not_a_string", R + '[123 | try test("1") catch ., try sub("a"; 1) catch ., try ("ab" | sub("a"; 1)) catch .]')
+raw("regex_call_in_replacement", R + '"abc" | sub("(?<x>b)"; .x | r | ascii_upcase)')
+raw("regex_drives_recursion", 'def w: if test(",") then sub(","; "") | w else . end; "a,b,c,d" | w')
+raw("regex_splits_tree", 'def t($n): if $n <= 0 then (splits("x")? // 1 | 1) else t($n-1) + t($n-1) end; 0 | t(10)')
+raw("regex_hook_by_name", R + '_sp_hook_match_impl("a"; null; true)', route="compile-error")
+
 
 # --- measurement ladders (shape and cost; run on the bench boxes) ---------------
 LADDERS = [

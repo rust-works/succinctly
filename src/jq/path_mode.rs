@@ -1183,6 +1183,44 @@ def _sp_recurse_down: recurse;
 .
 "#;
 
+/// The [`PRELUDE`] definitions the call machine runs in another spelling (#7977 step 7), which
+/// [`Prelude::machine_find`] answers in place of the originals.
+///
+/// `sub/3` folds its state with `.result[$ix] += $gap + $inserts[$ix]` and `.previous = ...`,
+/// path forms the machine does not run yet (they need the path register, #7977 step 8). jq
+/// compiles `p += r` as `r as $t | _modify(p; . + $t)` and `p = v` as `_assign(p; v)`, `r` and
+/// `v` evaluated first; over one fixed path, with an update that answers once, each is a
+/// `setpath`, and `r`'s errors are raised where jq raises them, in the order of `$ix`. Written
+/// so, the fold would still copy `result[$ix]` at every match, as jq's `_modify` does, and slice
+/// `$in` from its start at every match: quadratic in the number of matches. So the fold keeps
+/// each match's `$gap + $inserts[$ix]`, an array per match (`ts`), and the result is built after
+/// it: `result[$ix]` is the concatenation, in match order, of the `$ix`th string of every match
+/// that has one (the first added to `null`, as `+=` on a missing index does), one output per
+/// `$ix` up to the longest match's count, each followed by the text after the last match. The
+/// gaps are slices of `$in`'s codepoints, exploded once after the matches are taken, so an error
+/// `match` raises (an input that is not a string, a bad pattern or flag) comes first, as in jq,
+/// whose `_match_impl` takes every match before the fold starts. No match, or none with a
+/// replacement, answers `$in`, through the `//` as in jq. Everything else is [`PRELUDE`]'s text.
+const MACHINE_PRELUDE: &str = r#"
+def _sp_sub($re; s; $flags):
+   . as $in
+   | [match($re; $flags)] as $sp_edits
+   | ($in | explode) as $sp_cps
+   | (reduce $sp_edits[] as $edit
+        ({ts: [], previous: 0};
+            ($sp_cps[ .previous: ($edit | .offset) ] | implode) as $gap
+            | [reduce ( $edit | .captures | .[] | select(.name != null) | { (.name) : .string } ) as $pair
+                 ({}; . + $pair) | s ] as $inserts
+            | [range(0; $inserts | length) as $ix | $gap + $inserts[$ix]] as $sp_t
+            | setpath(["ts", (.ts | length)]; $sp_t)
+            | setpath(["previous"]; $edit | .offset + .length) )
+          | . as $sp_state
+          | range(0; [.ts[] | length] | max // 0) as $ix
+          | ([$sp_state.ts[] | .[$ix] // empty] | add) + ($sp_cps[$sp_state.previous:] | implode) )
+      // $in;
+.
+"#;
+
 /// The [`PRELUDE`], one definition per entry, parsed on its first call (#5858),
 /// plus the few one-off expressions the interpreter needs a stable `&Expr` for.
 ///
@@ -1199,6 +1237,9 @@ pub struct Prelude {
     defs: Vec<PreludeDef>,
     /// Each definition's index in `defs`, by name and arity.
     index: BTreeMap<(&'static str, usize), usize>,
+    /// [`MACHINE_PRELUDE`]'s definitions, which the call machine runs in place of the
+    /// [`PRELUDE`] ones of the same name and arity ([`Prelude::machine_find`]).
+    machine: Vec<PreludeDef>,
     /// `$__sp_t`: a compound assignment's right-hand value, re-read as the
     /// `$sp_t` argument of `_sp_upd_*`.
     t_var: Expr,
@@ -1277,7 +1318,7 @@ impl Prelude {
             with_native_stack_floor_lifted(|| parse(src))
                 .unwrap_or_else(|e| panic!("prelude: {e:?}"))
         };
-        let defs: Vec<PreludeDef> = prelude_definitions().map(PreludeDef::new).collect();
+        let defs: Vec<PreludeDef> = prelude_definitions(PRELUDE).map(PreludeDef::new).collect();
         let index = defs
             .iter()
             .enumerate()
@@ -1286,6 +1327,9 @@ impl Prelude {
         Self {
             defs,
             index,
+            machine: prelude_definitions(MACHINE_PRELUDE)
+                .map(PreludeDef::new)
+                .collect(),
             t_var: parse_ok("$__sp_t"),
             iterate: parse_ok(".[]"),
         }
@@ -1296,12 +1340,22 @@ impl Prelude {
     fn find(&self, name: &str, arity: usize) -> Option<&PreludeDef> {
         self.index.get(&(name, arity)).map(|&at| &self.defs[at])
     }
+
+    /// The definition the call machine runs for `name/arity`: [`MACHINE_PRELUDE`]'s, or
+    /// [`PRELUDE`]'s where that has none.
+    fn machine_find(&self, name: &str, arity: usize) -> Option<&PreludeDef> {
+        self.machine
+            .iter()
+            .find(|def| def.name == name && def.arity == arity)
+            .or_else(|| self.find(name, arity))
+    }
 }
 
-/// [`PRELUDE`]'s definitions, one source text each (`name: body;`): every one
-/// starts a line with `def `, which is cut, and the text ends before the chain's `.`.
-fn prelude_definitions() -> impl Iterator<Item = &'static str> {
-    let text = PRELUDE
+/// A prelude text's definitions ([`PRELUDE`], [`MACHINE_PRELUDE`]), one source text each
+/// (`name: body;`): every one starts a line with `def `, which is cut, and the text ends before
+/// the chain's `.`.
+fn prelude_definitions(text: &'static str) -> impl Iterator<Item = &'static str> {
+    let text = text
         .trim()
         .strip_suffix('.')
         .expect("the prelude ends with `.`");
@@ -4444,18 +4498,7 @@ impl<'e> Interp<'e> {
                 return Err(unsupported(format!("_match_impl/{}", values.len())));
                 // patchcov: coverage end
             };
-            let (re_arg, mode_arg) = (
-                Box::new(Expr::tracked_value(re.clone())),
-                Box::new(Expr::tracked_value(mode.clone())),
-            );
-            let call = if truthy(test) {
-                Expr::Builtin(Builtin::TestFlags(re_arg, mode_arg))
-            } else {
-                Expr::Array(Box::new(Expr::Builtin(Builtin::MatchFlags(
-                    re_arg, mode_arg,
-                ))))
-            };
-            emit_delegated(&call, &input, &[re, mode], &reg, sink)
+            match_impl_over(&input, re, mode, test, &reg, sink)
         })
     }
 
@@ -5885,6 +5928,64 @@ fn emit_delegated(
         Some(control) => Err(control_raise(control)),
         None => Ok(()),
     }
+}
+
+/// `_match_impl(re; mode; test)` over its three argument values: `test`
+/// answers `test(re; mode)`'s boolean, otherwise the array of every match,
+/// which `match/2` iterates. Both are delegated to the existing evaluator's
+/// `test/2` and `[match/2]`, so the path-mode interpreter ([`Interp::hook`])
+/// and the call machine (`Insn::MatchImpl`) answer from one regex engine.
+fn match_impl_over(
+    input: &OwnedValue,
+    re: &OwnedValue,
+    mode: &OwnedValue,
+    test: &OwnedValue,
+    reg: &Reg,
+    sink: &mut Sink<'_>,
+) -> R {
+    let (re_arg, mode_arg) = (
+        Box::new(Expr::tracked_value(re.clone())),
+        Box::new(Expr::tracked_value(mode.clone())),
+    );
+    let call = if truthy(test) {
+        Expr::Builtin(Builtin::TestFlags(re_arg, mode_arg))
+    } else {
+        Expr::Array(Box::new(Expr::Builtin(Builtin::MatchFlags(
+            re_arg, mode_arg,
+        ))))
+    };
+    emit_delegated(&call, input, &[re, mode], reg, sink)
+}
+
+/// A regex builtin the call machine runs whole on the existing evaluator, as
+/// `SUCCINCTLY_CALL_MACHINE=0` runs it (#7977 step 7): `expr` on `input`, each
+/// of `vars` bound around it as `$name` (the outermost first), its outputs,
+/// and the error that ended it. The outputs are not made [`fresh`]: the
+/// machine runs no path form, so no `jv_identical` ever asks about them, and
+/// promoting every string of a `[splits(",")]` of 100,000 pieces cost about
+/// a fifth of its run (Apple M5 Max, release build).
+fn delegate_bound(
+    expr: &Expr,
+    vars: Vec<(&str, OwnedValue)>,
+    input: &OwnedValue,
+) -> (Vec<OwnedValue>, Option<Raise>) {
+    let bound;
+    let expr = if vars.is_empty() {
+        expr
+    } else {
+        let mut body = expr.clone();
+        for (name, value) in vars.into_iter().rev() {
+            body = Expr::As {
+                expr: Box::new(Expr::tracked_value(value)),
+                var: String::from(name),
+                body: Box::new(body),
+            };
+        }
+        bound = body;
+        &bound
+    };
+    let (outputs, control) = delegate_eval(expr, input);
+    (outputs, control.map(control_raise))
 }
 
 /// Run `expr` on `input` through the existing evaluator: its outputs, and

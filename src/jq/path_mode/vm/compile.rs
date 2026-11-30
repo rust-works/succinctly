@@ -158,6 +158,10 @@ pub(super) enum Insn {
     /// `CALL_BUILTIN` of `setpath`: `[value, path, in] -> [in']`, the input moved in, so a
     /// uniquely held container is written in place.
     SetPath,
+    /// `CALL_BUILTIN` of `_match_impl`, the C function the prelude's regex builtins call:
+    /// `[test, mode, re, in] -> [out]`, `test(re; mode)`'s boolean when `test` is true, the array
+    /// of every match otherwise (`f_match`, #7977 step 7).
+    MatchImpl,
     /// `CALL_JQ` / `TAIL_CALL_JQ`: `[v1 .. vn, in] -> [out]`. `crossing`: whether the call
     /// crosses a stage on its way from its function's entry ([`Compiler::crossing`], #8060).
     Call {
@@ -228,6 +232,7 @@ impl Insn {
             | Self::Insert
             | Self::Raise
             | Self::SetPath
+            | Self::MatchImpl
             | Self::Call { .. }
             | Self::TailJump { .. }
             | Self::Ret => false,
@@ -280,6 +285,7 @@ pub(super) fn insn_name(insn: &Insn) -> &'static str {
         Insn::Insert => "Insert",
         Insn::Raise => "Raise",
         Insn::SetPath => "SetPath",
+        Insn::MatchImpl => "MatchImpl",
         Insn::Call { .. } => "Call",
         Insn::TailJump { .. } => "TailJump",
         Insn::Ret => "Ret",
@@ -344,6 +350,9 @@ pub(super) struct LeafCode {
     pub expr: Expr,
     /// The free variables the leaf reads: name and `(level, index)`.
     pub vars: Vec<(Box<str>, u16, u16)>,
+    /// A regex builtin the existing evaluator runs whole, its free variables bound around it
+    /// ([`native_regex`]), rather than `Interp::eval`.
+    pub native: bool,
 }
 
 /// A compiled program. It owns everything it holds and nothing in it changes while it runs (a
@@ -564,6 +573,67 @@ fn blocks_leaf(e: &Expr) -> bool {
         Expr::Var(name) => name.starts_with(LOADVN),
         Expr::Builtin(b) => prelude_call(b).is_some(),
         other => declined_anywhere(other),
+    }
+}
+
+/// The regex builtins (#7977 step 7): jq definitions in the prelude, over `_match_impl`.
+fn is_regex(b: &Builtin) -> bool {
+    use Builtin as B;
+    matches!(
+        b,
+        B::Test(_)
+            | B::TestFlags(..)
+            | B::Match(_)
+            | B::MatchFlags(..)
+            | B::Capture(_)
+            | B::CaptureFlags(..)
+            | B::Scan(_)
+            | B::ScanFlags(..)
+            | B::Splits(_)
+            | B::SplitsFlags(..)
+            | B::SplitRegex(..)
+            | B::Sub(..)
+            | B::SubFlags(..)
+            | B::Gsub(..)
+            | B::GsubFlags(..)
+    )
+}
+
+/// Whether the regex builtin `b` runs as one native leaf, on the existing evaluator's own
+/// implementation, as `SUCCINCTLY_CALL_MACHINE=0` runs it (#7977 step 7): when no argument holds
+/// what only the machine can run ([`needs_the_machine`]). Such a builtin answers what jq's
+/// definition answers, with every output computed before the first is used, as jq's
+/// `_match_impl` computes every match first and its `sub` collects each match's replacements;
+/// its jq definition, which the machine runs otherwise, costs a fold over the matches in machine
+/// code where the existing evaluator's is native.
+fn native_regex(b: &Builtin) -> bool {
+    is_regex(b)
+        && builtin_args(b)
+            .into_iter()
+            .all(|arg| !any_subexpr(arg, &mut needs_the_machine))
+}
+
+/// What a regex builtin's argument may not hold for the builtin to run as one native leaf
+/// ([`native_regex`]): a call (the existing evaluator runs the leaf alone, where no `def` of the
+/// program is in scope), a `break` (to a label outside it), a variable read as `LOADVN`, a form
+/// the machine declines, or a side effect, whose order against the consumer's the machine keeps.
+/// A prelude builtin or a generator is no reason: the existing evaluator runs them as it runs
+/// them with the switch off.
+fn needs_the_machine(e: &Expr) -> bool {
+    match e {
+        Expr::FuncCall { .. } | Expr::FuncDef { .. } | Expr::Break(_) => true,
+        Expr::Var(name) => name.starts_with(LOADVN),
+        _ => declined_anywhere(e) || is_effect(e),
+    }
+}
+
+/// Whether `inner`, the operand of a `[...]`, is a regex builtin that runs as one native leaf
+/// ([`native_regex`]), so that `[splits(",")]` is collected by the existing evaluator.
+fn collects_native_regex(inner: &Expr) -> bool {
+    match inner {
+        Expr::Paren(inner) => collects_native_regex(inner),
+        Expr::Builtin(b) => native_regex(b),
+        _ => false,
     }
 }
 
@@ -1051,7 +1121,7 @@ impl<'e> Compiler<'_, 'e> {
     ) -> Result<u32, String> {
         let prelude: &'e Prelude = self.it.prelude;
         let def = prelude
-            .find(name, arity)
+            .machine_find(name, arity)
             .ok_or_else(|| format!("no definition of {name}/{arity}"))?;
         if let Some(&f) = self.prelude.get(&(def.name, arity, tag)) {
             return Ok(f);
@@ -1111,6 +1181,18 @@ impl<'e> Compiler<'_, 'e> {
                 variant_name(&e)
             ));
         }
+        self.leaf_code_over(e, operands, false)
+    }
+
+    /// `e` as a [`Insn::Leaf`] that `Interp::eval` runs, or the existing evaluator (`native`,
+    /// [`native_regex`]), its free variables resolved to slots.
+    fn leaf_code(&mut self, e: &'e Expr, native: bool) -> C {
+        self.leaf_code_over(e.clone(), &[], native)
+    }
+
+    /// [`Self::leaf_code`] of `e`, a copy that may read the operand variables `operands`
+    /// ([`Self::leaf_over`]).
+    fn leaf_code_over(&mut self, e: Expr, operands: &[(String, u16)], native: bool) -> C {
         let (inside, read) = leaf_names(&e);
         let mut vars = Vec::new();
         for name in &read {
@@ -1124,7 +1206,11 @@ impl<'e> Compiler<'_, 'e> {
                 None => return Err(format!("${name} is not bound")),
             }
         }
-        self.code.leaves.push(LeafCode { expr: e, vars });
+        self.code.leaves.push(LeafCode {
+            expr: e,
+            vars,
+            native,
+        });
         let k = (self.code.leaves.len() - 1) as u32;
         self.emit(Insn::Leaf(k));
         Ok(())
@@ -1627,6 +1713,11 @@ impl<'e> Compiler<'_, 'e> {
             {
                 self.leaf(e)?;
             }
+            // `[R]` of a native regex builtin is one native leaf too, as the shipped evaluator
+            // collects it, rather than a fork point and a backtrack per match (#7977 step 7).
+            Expr::Array(inner) if self.wide && collects_native_regex(inner) => {
+                self.leaf_code(e, true)?;
+            }
             Expr::Error(Some(msg)) => {
                 self.expr(msg)?;
                 self.emit(Insn::Raise);
@@ -1758,6 +1849,14 @@ impl<'e> Compiler<'_, 'e> {
                 }
                 _ => match builtin_fallback {
                     Some(fallback) => self.expr(fallback)?,
+                    // Only a prelude body reaches the C function: a program's own call of it is
+                    // jq's `not defined`, which the shipped route answers.
+                    None if name == "_sp_hook_match_impl"
+                        && args.len() == 3
+                        && self.code.funcs[self.cur as usize].prelude =>
+                    {
+                        self.match_impl(args)?;
+                    }
                     None => {
                         let args: Vec<&'e Expr> = args.iter().collect();
                         self.prelude_call(name, &args)?;
@@ -1885,6 +1984,7 @@ impl<'e> Compiler<'_, 'e> {
             Expr::Builtin(Builtin::Empty) => {
                 self.emit(Insn::Backtrack);
             }
+            Expr::Builtin(b) if native_regex(b) => self.leaf_code(e, true)?,
             Expr::Builtin(b) => match prelude_call(b) {
                 Some((name, args)) => self.prelude_call(name, &args)?,
                 None if constructs(e) => self.c_call(b)?,
@@ -1929,6 +2029,19 @@ impl<'e> Compiler<'_, 'e> {
         for at in live.kills {
             self.kills.entry(at).or_default().push(slot);
         }
+    }
+
+    /// `_match_impl(re; mode; test)`, a C function (`CALL_BUILTIN`): each argument a subexp on
+    /// the input, the last the outermost loop (`expand_call_arglist`, as `Interp::c_args` runs
+    /// them), then [`Insn::MatchImpl`] over their values.
+    fn match_impl(&mut self, args: &'e [Expr]) -> C {
+        for arg in args.iter().rev() {
+            self.emit(Insn::Dup);
+            self.expr(arg)?;
+            self.emit(Insn::Swap);
+        }
+        self.emit(Insn::MatchImpl);
+        Ok(())
     }
 
     /// `gen_try`.
