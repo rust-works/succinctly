@@ -1564,7 +1564,8 @@ fn eval_all_names_scope() -> Option<jq::FileNamesScope> {
 /// none), not one the input spelled, and whether the YAML input still holds a document that yq
 /// reads with no header (see [`YamlIndex::build_yq_after_bom`]): a UTF-8 byte-order mark was
 /// dropped from its front (#5357), `--header-preprocess=false` was given (#7025), or it is the
-/// lone `---` document of a later `--eval-all` file (#8154).
+/// lone `---` document of a later `--eval-all` file (#8154), or such a file's content that
+/// [`reads_alike_with_no_header`] (#8178).
 fn empty_input_reads_as(
     mut bytes: Vec<u8>,
     format: InputFormat,
