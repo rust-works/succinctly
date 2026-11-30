@@ -354,7 +354,7 @@ pub fn eval_all_key_rename_per_document(expr: &Expr) -> bool {
     let Some((last, steps)) = stages.split_last() else {
         return false;
     };
-    matches!(strip(last), Expr::Builtin(Builtin::Key))
+    matches!(last, Expr::Builtin(Builtin::Key))
         && !steps.is_empty()
         && steps.iter().all(|step| steps_down(step))
 }
@@ -386,7 +386,7 @@ fn steps_down(stage: &Expr) -> bool {
             .literal_bracket_key()
             .map(|(target, _)| target)
             .or_else(|| stage.spelled_int_bracket().map(|(target, ..)| target))
-            .is_some_and(|target| matches!(strip(target), Expr::Identity) || steps_down(target)),
+            .is_some_and(|target| matches!(target, Expr::Identity) || steps_down(target)),
         _ => false,
     }
 }
@@ -809,6 +809,7 @@ mod tests {
             "(.[\"a\"] | key) = \"q\"",
             "(.m[0] | key) = \"q\"",
             "(.m.a? | key) = \"q\"",
+            "((.m.a | key) = \"q\")",
         ] {
             assert!(
                 eval_all_key_rename_per_document(&parse(f)),
