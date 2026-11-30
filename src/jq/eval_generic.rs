@@ -22825,13 +22825,21 @@ fn yq_each_as_over_list<S: EvalSemantics, V: DocumentValue>(
     if unread || !matches!(flow, Flow::Exhausted) || bound.len() != placed.len() {
         return None;
     }
+    // Only a computed value the walk stands at a document node gains anything: a value its own
+    // route already places, and one that stands nowhere (a literal), are bound as they were, and
+    // a source with no value of the first kind keeps that route whole.
+    let mut placed_any = false;
     for ((value, origin), (at, id)) in bound.iter_mut().zip(&placed) {
         if crate::jq::eval::compare_values::<S>(value, at) != core::cmp::Ordering::Equal {
             return None;
         }
-        if origin.is_none() {
+        if origin.is_none() && id.base.is_some() {
             *origin = Some(bind_origin_of_identity(id, false));
+            placed_any = true;
         }
+    }
+    if !placed_any {
+        return None;
     }
     let reads_var = super::eval::as_body_reads_var(body, var);
     for (value_bound, origin) in bound {
