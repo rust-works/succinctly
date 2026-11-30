@@ -896,3 +896,101 @@ fn the_switch_selects_the_old_reader_on_the_whole_seq_routes_7987() -> Result<()
     assert_eq!(got, ("\u{1e}1\n".to_string(), String::new(), 0));
     Ok(())
 }
+
+/// A document nested past jq's depth limit, which opens in one file (`{` then 161 `[`), takes 95 more
+/// `[` in the next and closes in a third: jq 1.7.1 refuses its 257th bracket, in the second file, and
+/// reads the third from its front (1.8.2 agrees). The stitch took the fault for one in the first
+/// file's bytes, as the depth was counted from the `[` in key position and not from the `{`, so it
+/// moved the second file on to the third and read the first's bytes as a document cut off at the end
+/// of input (`Unfinished JSON term at EOF at line 4, column 162`, then a 257-deep array). The faults
+/// after the first are best effort (ADR-0018's E1), so the program names only the first.
+#[test]
+fn a_document_past_the_depth_limit_over_three_files_is_refused_where_jq_refuses_it_7987(
+) -> Result<()> {
+    let program = "[label $s | foreach range(1; 1e6) as $i (null; try input catch (if . == \
+                   \"No more inputs\" or . == \"break\" then break $s elif startswith(\"Exceeds\") \
+                   then . else \"a later fault\" end))] | [length, map(select(type != \"object\" or \
+                   (has(\"id\") | not)))]";
+    let first = [
+        &b"{\"a\":\"\xc3\xa9\"} [1,\n2]\n\"\xe2\x82\xac\" 3\n{"[..],
+        &[b'['; 161],
+    ]
+    .concat();
+    let second = vec![b'['; 95];
+    let third = [
+        &b"[]"[..],
+        &[b']'; 256],
+        b"\n\"b\":\n[]} true\n\n\n7\n[\"x\"]\n",
+    ]
+    .concat();
+    let tail = |line: usize| {
+        format!(
+            ",[{{\"a\":\"\u{e9}\"}},[1,2],\"\u{20ac}\",3,\"Exceeds depth limit for parsing at line \
+             {line}, column 257\",[],\"a later fault\",\"b\",\"a later fault\",[],\"a later \
+             fault\",7,[\"x\"]]]\n"
+        )
+    };
+    // Files read whole, then the lazy route over several files (the records put the first file past
+    // the four windows it takes in a debug build).
+    for (pad, want, route) in [
+        (0, format!("[13{}", tail(4)), ""),
+        (
+            SIDE,
+            format!("[{}{}", 13 + 2 * SIDE, tail(SIDE + 4)),
+            "inputs\n",
+        ),
+    ] {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join("a.json"),
+            [records(0, pad), first.clone()].concat(),
+        )?;
+        std::fs::write(dir.path().join("b.json"), &second)?;
+        std::fs::write(
+            dir.path().join("c.json"),
+            [third.clone(), records(pad, pad)].concat(),
+        )?;
+        let window = small_window::WINDOW.to_string();
+        let log = dir.path().join("routes.log");
+        let log_path = log.to_string_lossy().into_owned();
+        let mut env = vec![("SUCCINCTLY_DEBUG_JQ_ROUTE_LOG", log_path.as_str())];
+        if cfg!(debug_assertions) {
+            env.push((small_window::ENV, &window));
+        }
+        let args = ["-c", "-n", program, "a.json", "b.json", "c.json"];
+        let got = run(dir.path(), &args, b"", &env)?;
+        assert_eq!(got, (want, String::new(), 0), "{pad} records a side");
+        if cfg!(debug_assertions) {
+            assert_eq!(std::fs::read_to_string(&log).unwrap_or_default(), route);
+        }
+    }
+    // One bracket short of the limit, closed in the third file: jq refuses the `}` the `[` in key
+    // position is closed by, and reads on to `3`. The stitch met the validator's own depth limit in
+    // the first file's bytes, read on from the second file and handed out a 256-deep array.
+    let dir = tempfile::tempdir()?;
+    std::fs::write(
+        dir.path().join("a.json"),
+        [&b"1\n{"[..], &[b'['; 161]].concat(),
+    )?;
+    std::fs::write(dir.path().join("b.json"), [b'['; 94])?;
+    std::fs::write(
+        dir.path().join("c.json"),
+        [&[b']'; 255][..], b"}\n3\n"].concat(),
+    )?;
+    let got = run(
+        dir.path(),
+        &[
+            "-c",
+            "-n",
+            "[range(3) | try input catch .]",
+            "a.json",
+            "b.json",
+            "c.json",
+        ],
+        b"",
+        &[],
+    )?;
+    let want = "[1,\"Objects must consist of key:value pairs at line 2, column 512\",3]\n";
+    assert_eq!(got, (want.to_owned(), String::new(), 0));
+    Ok(())
+}
