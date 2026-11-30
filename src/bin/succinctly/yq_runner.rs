@@ -15893,13 +15893,15 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             // #8234: every document skips the right side, so none reads the list. A source with an
             // anchor or an alias keeps the list route: the write there follows the alias table,
             // which this check does not install (a byte scan, as `eval_all_documents_with_trees`).
+            let source_has = |mark: u8| gathered.0.iter().any(|(bytes, ..)| bytes.contains(&mark));
+            // #8132: a key rename keeps the list route over a source with an alias: renaming a key
+            // inside an anchored node leaves the alias's copy with the old key on the document
+            // route, where yq's alias follows the anchor.
             let per_document = per_document_by_shape
-                || (key_rename && !all_docs.is_empty())
+                || (key_rename && !all_docs.is_empty() && !source_has(b'*'))
                 || (!all_docs.is_empty()
-                    && !gathered
-                        .0
-                        .iter()
-                        .any(|(bytes, ..)| bytes.contains(&b'&') || bytes.contains(&b'*'))
+                    && !source_has(b'&')
+                    && !source_has(b'*')
                     && all_docs
                         .iter()
                         .all(|(doc, ..)| jq::yq_unread_rhs_write(&program.expr, doc).is_some()));
