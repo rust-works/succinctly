@@ -3022,8 +3022,10 @@ fn yq_string_op_probe(
     })
 }
 
+/// Whether `tag` reads a computed integer as `!!int` (#8141).
+///
 /// Set while the yq runner evaluates a metadata write's right side whose `tag` of an integer it
-/// can place as yq does (#8141): the runner reindexes the target's value with each integer spelled
+/// can place as yq does: the runner reindexes the target's value with each integer spelled
 /// as the bridge's computed-integer token (#6275), which `tag` reads as `!!float` otherwise. Only
 /// the `line_comment`, `style`, `tag`, `anchor` and `alias` slots of a document without an alias
 /// or a merge key ask for it; elsewhere a corrected text would reach a placement that refuses it
