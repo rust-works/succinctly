@@ -227,7 +227,7 @@ pub use encoder_comments::{
 };
 pub use eval::{
     output_encoder_saw_truthy, reset_output_encoder_truthy, set_yq_node_match_rule,
-    yq_owned_no_match, yq_result_no_match,
+    set_yq_slice_reads_node_tags, yq_owned_no_match, yq_result_no_match,
 };
 pub use eval::{set_yq_encoder_prefs, set_yq_text_decoder, YqEncoderPrefs, YqTextDecoder};
 // #8125: whether a container used as an object key is `""`.

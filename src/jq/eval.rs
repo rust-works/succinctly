@@ -30778,11 +30778,30 @@ const ENCODER_NODE_DECIDES: u8 = 2;
 const ENCODER_NODE_SET: u8 = 4;
 
 /// Whether [`set_yq_node_match_rule`] turned yq's node rule on for this run (#8219).
-pub(crate) fn yq_node_rule_on() -> bool {
+fn yq_node_rule_on() -> bool {
     matches!(
         YQ_NODE_MATCH_RULE.load(core::sync::atomic::Ordering::Relaxed),
         YQ_NODE_RULE_ON | YQ_NODE_RULE_IN_PLACE
     )
+}
+
+/// Whether a slice's cursor shows its target's own alias mark and tag, set by the yq CLI with the
+/// node rule (#8219).
+static YQ_SLICE_READS_NODE_TAGS: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Whether the cursors this run's slices read show each node's own alias mark and tag (#8219):
+/// not under `--eval-all`, whose rebuilt tree keeps neither. Only then can a slice of a `!!null`
+/// node be told from a slice of an alias to one, or of a custom-tagged `~`, which yq reads as
+/// matches.
+pub fn set_yq_slice_reads_node_tags(known: bool) {
+    YQ_SLICE_READS_NODE_TAGS.store(known, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a slice of a `!!null` node answers [`yq_slice_of_null`]'s marked array (#8219): the
+/// node rule is on and the cursor shows the node's tag.
+pub(crate) fn yq_slice_marks_null() -> bool {
+    yq_node_rule_on() && YQ_SLICE_READS_NODE_TAGS.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// The one empty array a slice of a `!!null` node answers with while yq's node rule is on (#8219).
@@ -30809,7 +30828,7 @@ mod yq_null_slice {
 /// yq); a slice of a null read from an owned value is a fresh empty array, as before.
 pub(crate) fn yq_slice_of_null() -> OwnedValue {
     #[cfg(feature = "std")]
-    if yq_node_rule_on() {
+    if yq_slice_marks_null() {
         return yq_null_slice::ARRAY.with(OwnedValue::clone);
     }
     OwnedValue::array()

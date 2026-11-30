@@ -15574,6 +15574,9 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                         || output_encoder.is_some())),
             args.inplace,
         );
+        // #8219: `--eval-all` reads its documents through a rebuilt tree that keeps no alias and no
+        // custom tag, so a slice there cannot tell a `!!null` node from an alias to one.
+        jq::set_yq_slice_reads_node_tags(!args.eval_all);
     }
     // #7019: read before the #5450 fold below, which moves a navigation inside an array, and before
     // the `-o` encoder is piped on.

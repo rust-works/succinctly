@@ -18454,7 +18454,7 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
         // cursor shows the node's tag; the value alone does not tell `!foo ~` or an alias from it.
         Expr::Slice { .. }
             if S::TAG == EvalTag::Yq
-                && super::eval::yq_node_rule_on()
+                && super::eval::yq_slice_marks_null()
                 && value.type_name() == "null"
                 && cursor
                     .as_ref()
