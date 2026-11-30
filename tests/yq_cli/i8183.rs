@@ -83,11 +83,7 @@ const ROWS: &[(&str, &str, &str)] = &[
         "{a: [{b: 1}]}\n",
     ),
     // Without `?` the keys are created, as before.
-    (
-        ".m * {\"a\": {\"1\": 9}}",
-        "m: {a: 1}\n",
-        "{a: {\"1\": 9}}\n",
-    ),
+    (".m * {\"a\": {\"b\": 1}}", "m: {a: 1}\n", "{a: {b: 1}}\n"),
 ];
 
 #[test]
