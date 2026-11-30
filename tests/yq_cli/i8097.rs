@@ -94,9 +94,9 @@ fn an_error_message_over_several_documents_8097() -> Result<()> {
 fn recorded_error_rows_keep_their_answer_8097() -> Result<()> {
     // A write's right side stays per node (yq raises `5`).
     assert_raises(".c = (.[] | error(select(. == 5)))", AB, &[], "aborted")?;
-    // An update raises at its first target (yq at its last, `5`), and `with(..; f)` starts at a
+    // An update raises at its last target, as in yq (#8209), and `with(..; f)` starts at a
     // descendant (yq at the root, `aborted`) (#8136).
-    assert_raises(".[] |= error(.)", AB, &[], "1")?;
+    assert_raises(".[] |= error(.)", AB, &[], "5")?;
     // A missing key in the message is `null` here and answers nothing in yq, which reads the
     // message's nodes without creating any (yq raises `aborted` for `error(.a)` over `b: 1`, and
     // `2` under `--eval-all` over `b: 1` / `a: 2`).

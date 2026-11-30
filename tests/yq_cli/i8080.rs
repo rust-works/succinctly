@@ -97,9 +97,9 @@ fn an_error_message_answers_as_its_binding_spelling_does_8080() -> Result<()> {
             &[][..],
             "a",
         ),
-        // yq: `b`, the last target.
-        (".[] |= error(key)", INPUT, &[][..], "a"),
-        (".[] |= (key as $k | error($k))", INPUT, &[][..], "a"),
+        // The last target, as in yq (#8209).
+        (".[] |= error(key)", INPUT, &[][..], "b"),
+        (".[] |= (key as $k | error($k))", INPUT, &[][..], "b"),
         // yq: an empty message, as for any array or mapping.
         (".b | error(path)", INPUT, &[][..], "[\"b\"]"),
     ] {

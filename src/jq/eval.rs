@@ -1325,6 +1325,51 @@ pub(crate) mod yq_write_rhs {
     }
 }
 
+/// Set while an `--eval-all` update is run again in the documents' own order for the error main
+/// raised, because yq's order cannot be replayed for one of them (#8209,
+/// `eval_generic::update_together`): each update then keeps its first failing target's error.
+#[cfg(feature = "std")]
+pub(crate) mod yq_update_replay_off {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Whether replays are off.
+    pub(crate) fn active() -> bool {
+        ACTIVE.with(Cell::get)
+    }
+
+    /// Restores the previous state on drop, however the evaluation ends.
+    #[must_use]
+    pub(crate) struct Guard(bool);
+
+    /// Turns replays off for the caller's scope.
+    pub(crate) fn enter() -> Guard {
+        Guard(ACTIVE.with(|c| c.replace(true)))
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTIVE.with(|c| c.set(self.0));
+        }
+    }
+}
+
+#[cfg(not(feature = "std"))]
+pub(crate) mod yq_update_replay_off {
+    pub(crate) fn active() -> bool {
+        false
+    }
+
+    pub(crate) struct Guard;
+
+    pub(crate) fn enter() -> Guard {
+        Guard
+    }
+}
+
 #[cfg(not(feature = "std"))]
 pub(crate) mod yq_write_rhs {
     pub(crate) fn active() -> bool {
@@ -1666,9 +1711,10 @@ pub struct MergedMember {
 #[cfg(feature = "std")]
 pub mod alias_identity {
     use super::{
-        get_value_at_path, propagate_anchor_writes, propagate_merged_members, push_path_components,
-        remove_existing_at_path, replace_existing_at_path, unwrap_path_component,
-        vec_with_capacity, Expr, MergedMember, OwnedValue,
+        assert_value_tree_depth, get_value_at_path, propagate_anchor_writes,
+        propagate_merged_members, push_path_components, remove_existing_at_path,
+        replace_existing_at_path, unwrap_path_component, vec_with_capacity, Expr, MergeFlags,
+        MergedMember, ObjectMap, OwnedValue,
     };
     use alloc::rc::Rc;
     use alloc::vec::Vec;
@@ -1748,6 +1794,13 @@ pub mod alias_identity {
                 pristine: None,
                 wrote: core::cell::Cell::new(false),
             }
+        }
+
+        /// Whether the write being made is the filter's first, over the document as read
+        /// (#8139): no earlier stage has written, so every position the table names is still the
+        /// node it names.
+        fn first_write_over(&self, doc: &OwnedValue) -> bool {
+            !self.wrote.get() && self.pristine.as_ref() == Some(doc)
         }
 
         /// Records the document as read (#8139): a slice is collapsed only in a write over it.
@@ -2252,8 +2305,7 @@ pub mod alias_identity {
             || (0..=prefix.len()).any(|depth| table.anchor_for(&prefix[..depth]).is_some())
             || !opts.collapse_slices
             || NO_SLICE_COLLAPSE.with(std::cell::Cell::get)
-            || table.wrote.get()
-            || table.pristine.as_ref() != Some(doc)
+            || !table.first_write_over(doc)
         {
             return None;
         }
@@ -2558,6 +2610,187 @@ pub mod alias_identity {
         Some(steps)
     }
 
+    /// Whether no write of the filter has run yet (#8193), asked by a `*` merge with `?` before it
+    /// resolves its targets: one that runs after another write is not reading the document the
+    /// table was read from, even where the values are the same (`.m.a = .x | .m *=? {...}`).
+    pub(crate) fn nothing_written() -> bool {
+        with_table(|table| !table.wrote.get()).unwrap_or(false)
+    }
+
+    /// The right side a `*` merge with `?` (`flags.only_existing`) merges into the document at
+    /// `target` instead, when the table names an alias or a merged member it reaches (#8193),
+    /// after `doc` has been made ready for it. `None` when there is none, when `doc` is not the
+    /// document as read (the caller has already asked [`nothing_written`]), and for a target that
+    /// is itself an alias or a merged member (yq raises there).
+    ///
+    /// The merge walks the resolved document, where an alias is a copy of its anchor's value and
+    /// a `<<` member a key of the mapping. yq's merge walks the nodes (captured from v4.53.3):
+    ///
+    /// - An alias node is neither a mapping nor a sequence, so a mapping merged over it, or a
+    ///   sequence under `d`, gives it the shell `?` leaves over a held scalar (`{}`, or `{}` for
+    ///   each mapping item). The alias holds `null` in `doc` for the merge, where `?` writes the
+    ///   same shell.
+    /// - A key only a `<<` merge brings in is no key of the mapping, and `?` creates none: the key
+    ///   leaves the right side.
+    ///
+    /// Anything else at an alias (a scalar, `null` or a sequence without `d` written over it, and
+    /// the `n` and `+` merges, which yq makes through the alias into its anchor) merges as before,
+    /// and nothing below an alias is looked at.
+    pub(crate) fn only_existing_merge(
+        doc: &mut OwnedValue,
+        target: &Expr,
+        rhs: &OwnedValue,
+        flags: MergeFlags,
+    ) -> Option<OwnedValue> {
+        with_table(|table| {
+            // yq's `+` of a sequence onto a node that is not one raises, after writing nothing:
+            // a right side that holds a sequence under `+` is left as before.
+            if table.pristine.as_ref() != Some(&*doc)
+                || (flags.append_arrays && holds_sequence(rhs, 0))
+            {
+                return None;
+            }
+            let mut pos = concrete_steps(target, doc)?;
+            let key = position_key(&pos)?;
+            if table.alias_group.contains_key(&key) || table.merged_by_member.contains_key(&key) {
+                return None;
+            }
+            let left = get_value_at_path(doc, &pos)?;
+            let mut shells = Vec::new();
+            let edited = merge_view(table, &mut pos, &left, rhs, flags, &mut shells, 0);
+            if edited.is_none() && shells.is_empty() {
+                return None;
+            }
+            for at in &shells {
+                replace_existing_at_path(doc, at, OwnedValue::Null);
+            }
+            Some(edited.unwrap_or_else(|| rhs.clone()))
+        })
+        .flatten()
+    }
+
+    /// Whether `value` is or holds a sequence.
+    fn holds_sequence(value: &OwnedValue, depth: usize) -> bool {
+        assert_value_tree_depth(depth);
+        match value {
+            OwnedValue::Array(_) => true,
+            OwnedValue::Object(fields) => fields.values().any(|v| holds_sequence(v, depth + 1)),
+            _ => false,
+        }
+    }
+
+    /// What [`only_existing_merge`] does at one position the merge reaches.
+    enum HeldNode {
+        /// Neither an alias nor a member: merged as the resolved document says, and walked.
+        Plain,
+        /// An alias the merge writes over as before; nothing below it is walked.
+        Alias,
+        /// A merged member: the key leaves the right side.
+        Member,
+        /// An alias that takes the shell `?` writes over a held scalar.
+        Shell,
+    }
+
+    fn held_node(
+        table: &AliasTable,
+        pos: &[OwnedValue],
+        incoming: &OwnedValue,
+        flags: MergeFlags,
+    ) -> HeldNode {
+        let Some(key) = position_key(pos) else {
+            return HeldNode::Plain; // patchcov: coverage tolerate-line reason="unreachable: merge_view pushes only string and index steps, which position_key always spells (#8193)"
+        };
+        if table.merged_by_member.contains_key(&key) {
+            return HeldNode::Member;
+        }
+        if !table.alias_group.contains_key(&key) {
+            return HeldNode::Plain;
+        }
+        match incoming {
+            _ if flags.only_new => HeldNode::Alias,
+            OwnedValue::Object(_) => HeldNode::Shell,
+            OwnedValue::Array(_) if flags.deep_merge_arrays && !flags.append_arrays => {
+                HeldNode::Shell
+            }
+            _ => HeldNode::Alias,
+        }
+    }
+
+    /// `rhs` as [`only_existing_merge`] merges it below `pos`, where the document holds `left`:
+    /// each member key [`held_node`] names removed, and each alias that takes a shell pushed to
+    /// `shells`. `None` when `rhs` is unchanged.
+    fn merge_view(
+        table: &AliasTable,
+        pos: &mut Vec<OwnedValue>,
+        left: &OwnedValue,
+        rhs: &OwnedValue,
+        flags: MergeFlags,
+        shells: &mut Vec<Vec<OwnedValue>>,
+        depth: usize,
+    ) -> Option<OwnedValue> {
+        assert_value_tree_depth(depth);
+        match (left, rhs) {
+            (OwnedValue::Object(held), OwnedValue::Object(incoming)) => {
+                let mut out: Option<ObjectMap> = None;
+                for (key, value) in incoming {
+                    let Some(below) = held.get(key.as_str()) else {
+                        continue;
+                    };
+                    pos.push(OwnedValue::String(key.clone().into()));
+                    let edit = match held_node(table, pos, value, flags) {
+                        HeldNode::Member => Some(None),
+                        HeldNode::Shell => {
+                            shells.push(pos.clone());
+                            None
+                        }
+                        HeldNode::Alias => None,
+                        HeldNode::Plain => {
+                            merge_view(table, pos, below, value, flags, shells, depth + 1).map(Some)
+                        }
+                    };
+                    pos.pop();
+                    if let Some(edit) = edit {
+                        let map = out.get_or_insert_with(|| incoming.clone());
+                        match edit {
+                            None => {
+                                map.shift_remove(key.as_str());
+                            }
+                            Some(value) => {
+                                map.insert(key.clone(), value);
+                            }
+                        }
+                    }
+                }
+                out.map(OwnedValue::Object)
+            }
+            (OwnedValue::Array(held), OwnedValue::Array(incoming))
+                if flags.deep_merge_arrays && !flags.append_arrays =>
+            {
+                let mut out: Option<Vec<OwnedValue>> = None;
+                for (idx, (below, value)) in held.iter().zip(incoming.iter()).enumerate() {
+                    pos.push(OwnedValue::Int(idx as i64));
+                    let edit = match held_node(table, pos, value, flags) {
+                        HeldNode::Shell => {
+                            shells.push(pos.clone());
+                            None
+                        }
+                        // An index is never a merged member.
+                        HeldNode::Alias | HeldNode::Member => None,
+                        HeldNode::Plain => {
+                            merge_view(table, pos, below, value, flags, shells, depth + 1)
+                        }
+                    };
+                    pos.pop();
+                    if let Some(value) = edit {
+                        out.get_or_insert_with(|| incoming.iter().cloned().collect())[idx] = value;
+                    }
+                }
+                out.map(|items| OwnedValue::Array(items.into()))
+            }
+            _ => None,
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -2735,6 +2968,21 @@ pub mod alias_identity {
     /// Nothing to collapse without a table.
     pub(crate) fn without_slice_collapse<R>(f: impl FnOnce() -> R) -> R {
         f()
+    }
+
+    /// Nothing is read from a table that is not there.
+    pub(crate) fn nothing_written() -> bool {
+        false
+    }
+
+    /// Nothing is an alias without a table.
+    pub(crate) fn only_existing_merge(
+        _doc: &mut OwnedValue,
+        _target: &Expr,
+        _rhs: &OwnedValue,
+        _flags: super::MergeFlags,
+    ) -> Option<OwnedValue> {
+        None
     }
 
     /// Nothing to gate without a table.
@@ -43903,12 +44151,32 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 result = OwnedValue::Null;
                 untouched = false;
             }
-            Err(escape) => {
-                return match escape {
-                    EvalEscape::Error(_) if optional => QueryResult::None,
-                    other => other.into(),
-                };
+            Err(EvalEscape::Error(_)) if optional => return QueryResult::None,
+            // #8209: yq runs the filter at the targets from the last to the first, so the error it
+            // raises is the last failing target's. Only on this error path, and only where the
+            // targets can be named again in yq's order with nothing to observe the second run, and
+            // not inside another write's right side, whose own targets run first to last here.
+            Err(EvalEscape::Error(first))
+                if S::TAG == EvalTag::Yq
+                    && !skip_absent_paths
+                    && pre.is_none()
+                    && !yq_write_rhs::active()
+                    && !yq_update_replay_off::active()
+                    && yq_update_runs_targets_last_first(path_expr, filter_expr) =>
+            {
+                let base = positioned.then_some(base.as_slice());
+                return QueryResult::Error(
+                    yq_last_failing_target::<W, S>(
+                        path_expr,
+                        filter_expr,
+                        &input,
+                        scalar_slice_noop,
+                        base,
+                    )
+                    .unwrap_or(first),
+                );
             }
+            Err(escape) => return escape.into(),
         }
     }
     if let Some(pre) = &pre {
@@ -43928,6 +44196,227 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
 
     QueryResult::Owned(result)
+}
+
+/// Whether a yq `L |= R` that raised may be asked again for the error real yq raises (#8209):
+/// `L`'s paths come in yq's order of targets ([`yq_targets_in_path_order`]), `R` reads no `parent`
+/// (whose snapshot is the document before any write) and holds no write of its own (a nested
+/// update would run its own targets in the other order from this one's), and neither has an
+/// effect or calls a function of the program's own ([`update_order_is_seen`](super::eval_generic::update_order_is_seen)),
+/// so running them a second time shows nothing but the error. Allocation-free.
+pub(crate) fn yq_update_runs_targets_last_first(path_expr: &Expr, filter_expr: &Expr) -> bool {
+    yq_targets_in_path_order(path_expr)
+        // An index from the end or a slice, which yq resolves against the array as it pads it.
+        && !any_subexpr(path_expr, &mut |e| {
+            matches!(e, Expr::Index { idx, .. } if *idx < 0) || matches!(e, Expr::Slice { .. })
+        })
+        && !may_be_a_with_body(filter_expr)
+        && !any_subexpr(filter_expr, &mut |e| {
+            matches!(
+                e,
+                Expr::Assign { .. }
+                    | Expr::Update { .. }
+                    | Expr::CompoundAssign { .. }
+                    | Expr::AlternativeAssign { .. }
+                    | Expr::MetaAssign { .. }
+            )
+        })
+        && !reads_parent(filter_expr)
+        && !super::eval_generic::update_order_is_seen(path_expr)
+        && !super::eval_generic::update_order_is_seen(filter_expr)
+}
+
+/// Whether `filter_expr` may be the body yq's `with(p; f)` is parsed into (`p |= body`, the
+/// parser's `with_update_effect`): a write, a delete or `.`, a discarded stage (`reduce f as $_ (.;
+/// .)`), a binding's fold, or a pipe, a `select` or a binding that starts with one. yq's
+/// `withOperator` runs its targets from the first to the last (`with(.[]; error(.))` over `a: 1` /
+/// `b: 5` raises `1`), and `.[] |= (.c = 1)` cannot be told from `with(.[]; .c = 1)`, so both keep
+/// the forward order (#8209). Allocation-free.
+fn may_be_a_with_body(filter_expr: &Expr) -> bool {
+    match unwrap_paren(filter_expr) {
+        Expr::Identity
+        | Expr::Assign { .. }
+        | Expr::Update { .. }
+        | Expr::CompoundAssign { .. }
+        | Expr::AlternativeAssign { .. }
+        | Expr::MetaAssign { .. }
+        | Expr::Builtin(Builtin::Del(_) | Builtin::DelPaths(_)) => true,
+        Expr::Reduce { patterns, .. } => matches!(
+            patterns.as_slice(),
+            [Pattern::Var(name)] if name == "_" || name == super::parser::WITH_BINDING_BOX
+        ),
+        Expr::Pipe(stages) => stages.first().is_some_and(may_be_a_with_body),
+        Expr::If { then_branch, .. } => may_be_a_with_body(then_branch),
+        Expr::As { body, .. } => may_be_a_with_body(body),
+        _ => false,
+    }
+}
+
+/// Whether `path()` names `path_expr`'s targets in the order real yq resolves them (#8209). yq
+/// runs a union branch by branch over the whole list its left side hands it, so `.[] | (.x, .y)`
+/// is every `.x` before any `.y`, where `path()` interleaves them; a union is in order only where
+/// every stage before it gives at most one value. Allocation-free.
+fn yq_targets_in_path_order(path_expr: &Expr) -> bool {
+    let has_union = |expr: &Expr| any_subexpr(expr, &mut |e| matches!(e, Expr::Comma(_)));
+    match unwrap_paren(path_expr) {
+        Expr::Comma(branches) => branches.iter().all(yq_targets_in_path_order),
+        Expr::Pipe(stages) => stages.iter().enumerate().all(|(at, stage)| {
+            yq_targets_in_path_order(stage)
+                && (!has_union(stage) || stages[..at].iter().all(yields_at_most_one_value))
+        }),
+        Expr::Optional(inner) => yq_targets_in_path_order(inner),
+        other => !has_union(other),
+    }
+}
+
+/// The error real yq raises for `L |= R` over `input` once the forward write has raised (#8209).
+///
+/// yq's `assignUpdateOperator` resolves `L` first, then runs `R` at each target from the last to
+/// the first, each over the document the later targets have already written, and returns the
+/// first error it meets: `(.a, .b) |= error(.)` over `a: 1` / `b: 2` raises `2`, and
+/// `.y[] |= ((. == 8) // error(parent.q))` over `y: {p: 7, q: 8}` sees `q` already written.
+/// Captured against yq v4.53.3. This replays that walk, one concrete path at a time, over a copy
+/// of `input` with every target of `L` already created, as yq's resolving `L` creates them (it pads
+/// an array for an index past its end): `L |= .` over the input. That `L |= .` raising is an error
+/// of `L`, which yq raises before any `R`, so the forward error stands (`(.c[-1], .a) |= error(.)`
+/// over `c: []` raises the index error); so it does when `L` has fewer than two targets, its paths
+/// cannot be spelled out, one of them counts from the end of an array (which yq resolves against
+/// the array as it pads it), or no target raises on the way back.
+fn yq_last_failing_target<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    path_expr: &Expr,
+    filter_expr: &Expr,
+    input: &StandardJson<'_, W>,
+    scalar_slice_noop: bool,
+    base: Option<&[OwnedValue]>,
+) -> Option<EvalError> {
+    let scalar_noop = ScalarNoop::from(scalar_slice_noop).for_mode::<S>();
+    let created = eval_update_impl::<W, S>(
+        path_expr,
+        &Expr::Identity,
+        input.clone(),
+        false,
+        scalar_slice_noop,
+        false,
+    );
+    let mut doc = match created {
+        QueryResult::Owned(doc) => doc,
+        _ => return None,
+    };
+    let targets = concrete_update_paths::<S>(path_expr, &doc)?;
+    // Equal containers are looked for before the targets are created too: creating a member in one
+    // copy of an aliased node makes the copies differ here, where yq's one node has it.
+    if targets.len() < 2
+        || yq_concrete_replay_declined(&targets, &doc)
+        || to_owned::<S, _>(input).map_or(true, |original| {
+            yq_replay_declined::<S>(path_expr, &original)
+        })
+    {
+        return None;
+    }
+    for path in targets.iter().rev() {
+        let pos = base.map(|base| UpdatePos {
+            path: base.to_vec(),
+            base_len: base.len(),
+            pre: None,
+            shares_pre: false,
+        });
+        // The root, a parent of every other target, is never named after another here
+        // ([`yq_concrete_replay_declined`]), so it is written last, as a sub-path is.
+        match update_path_with_deletes::<S>(
+            &mut doc,
+            path,
+            filter_expr,
+            false,
+            scalar_noop,
+            pos.as_ref(),
+            None,
+        ) {
+            Ok(_) => {}
+            Err(EvalEscape::Error(e)) if !e.is_update_collapse() => return Some(e),
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Whether a replay of `L |= R` in yq's order (#8209) is declined over `doc`, keeping the forward
+/// error: `L`'s paths cannot be named ([`concrete_update_paths`]), or [`yq_concrete_replay_declined`]
+/// declines them.
+pub(crate) fn yq_replay_declined<S: EvalSemantics>(path_expr: &Expr, doc: &OwnedValue) -> bool {
+    match concrete_update_paths::<S>(path_expr, doc) {
+        Some(targets) => yq_concrete_replay_declined(&targets, doc),
+        None => true,
+    }
+}
+
+/// Whether the targets `L` names in `doc` keep the forward error (#8209), where yq's own walk is
+/// not the replay's:
+/// - one counts from the end of an array, which yq resolves against the array as it pads it (a
+///   left side that spells one is declined before, [`yq_update_runs_targets_last_first`]);
+/// - a target comes before one of its own parents in `L` (`(.c[0], .c) |= f`): yq writes the
+///   parent first and the child's node then stands in the value it replaced;
+/// - two non-empty containers on the targets' ways down at different paths are equal, and may be
+///   one aliased node that yq writes and names as the anchor's (`(.a.x, .b.x) |= error(path |
+///   join("."))` over `a: &m {x: 1}` / `b: *m` raises `a.x`), where the value here holds two copies;
+///   more than 256 containers count as shared too.
+fn yq_concrete_replay_declined(targets: &[Expr], doc: &OwnedValue) -> bool {
+    let mut parents: alloc::collections::BTreeSet<String> = alloc::collections::BTreeSet::new();
+    for target in targets {
+        let mut steps = Vec::new();
+        push_path_components(&mut steps, target);
+        if steps.iter().any(
+            |step| matches!(unwrap_path_component(step).0, Expr::Index { idx, .. } if *idx < 0),
+        ) || parents.contains(&format!("{steps:?}"))
+        {
+            return true;
+        }
+        for upto in 0..steps.len() {
+            parents.insert(format!("{:?}", &steps[..upto]));
+        }
+    }
+    yq_concrete_targets_may_share_a_node(targets, doc)
+}
+
+fn yq_concrete_targets_may_share_a_node(targets: &[Expr], doc: &OwnedValue) -> bool {
+    let mut seen: Vec<(Vec<Expr>, &OwnedValue)> = Vec::new();
+    for target in targets {
+        let mut steps = Vec::new();
+        push_path_components(&mut steps, target);
+        let mut at = doc;
+        for (depth, step) in steps.iter().enumerate().take(steps.len().saturating_sub(1)) {
+            let next = match (unwrap_path_component(step).0, at) {
+                (Expr::Field(name), OwnedValue::Object(map)) => map.get(name.as_str()),
+                (Expr::Index { idx, .. }, OwnedValue::Array(items)) => {
+                    usize::try_from(*idx).ok().and_then(|at| items.get(at))
+                }
+                _ => None,
+            };
+            let Some(next) = next else { break };
+            at = next;
+            let container = match at {
+                OwnedValue::Object(map) => !map.is_empty(),
+                OwnedValue::Array(items) => !items.is_empty(),
+                _ => false,
+            };
+            if !container {
+                continue;
+            }
+            let prefix = &steps[..=depth];
+            if seen
+                .iter()
+                .any(|(other, value)| other.as_slice() != prefix && *value == at)
+            {
+                return true;
+            }
+            if seen.len() >= 256 {
+                return true;
+            }
+            if !seen.iter().any(|(other, _)| other.as_slice() == prefix) {
+                seen.push((prefix.to_vec(), at));
+            }
+        }
+    }
+    false
 }
 
 /// Evaluate `value_expr` once, keeping every output instead of collapsing
@@ -45225,6 +45714,7 @@ fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
 /// resolves to that output's own spliced value, not a shared one.
 ///
 /// yq mode only (#3448): jq's `op=`/`//=` is [`each_assign`].
+#[allow(clippy::too_many_arguments)]
 fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     optional: bool,
     scalar_slice_noop: ScalarNoop,
@@ -45232,7 +45722,8 @@ fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     terminal: Option<Control>,
     yq_targets: Option<YqAssignTargets>,
     detach: Detach<'_>,
-    build_filter: impl FnMut(OwnedValue) -> Expr,
+    only_existing_merge: Option<MergeFlags>,
+    mut build_filter: impl FnMut(OwnedValue) -> Expr,
 ) -> QueryResult<'a, W> {
     let (rhs_values, terminal) = match normalize_rhs_values_for_fork::<W, S>(
         rhs_values,
@@ -45264,6 +45755,10 @@ fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // passes through an alias lands on the shared node.
     let mut paths = paths;
     alias_identity::redirect_paths(&mut paths, &pristine, alias_identity::Redirect::THROUGH);
+    // #8193: a `?` merge reads the alias table for one target only; over several, yq merges into
+    // copies an earlier target's write made, which positions cannot follow.
+    let only_existing_merge =
+        only_existing_merge.filter(|_| paths.len() == 1 && alias_identity::active());
 
     fork_rhs_over_paths::<W, _>(
         pristine,
@@ -45273,8 +45768,12 @@ fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         optional,
         original.as_ref(),
         detach,
-        build_filter,
-        move |result, path, filter, _is_last_path| {
+        // The right side is kept beside its filter only for that merge.
+        |rhs_value| {
+            let kept = only_existing_merge.map(|_| rhs_value.clone());
+            (build_filter(rhs_value), kept)
+        },
+        move |result, path, (filter, kept), _is_last_path| {
             // `None`: `filter` here is always `. op <value>` (or `. //
             // <value>`) with the right side already evaluated into a literal
             // by `collect_rhs_outputs` -- a compound assignment reads its
@@ -45283,6 +45782,22 @@ fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // `"a"`), and the deleted eager path-context evaluator resolves that before
             // the value is ever collected. Nothing is left in `filter` for a
             // target position to answer.
+            // #8193: the right side a `?` merge merges over the resolved document so that it
+            // writes what yq's merge over the nodes writes (`alias_identity::only_existing_merge`).
+            let viewed = match (only_existing_merge, kept.as_ref()) {
+                (Some(flags), Some(rhs)) => {
+                    alias_identity::only_existing_merge(result, path, rhs, flags).map(|view| {
+                        Expr::Arithmetic {
+                            op: ArithOp::Mul(flags),
+                            left: Box::new(Expr::Identity),
+                            right: Box::new(owned_to_expr(&view)),
+                            settle: ArithSettleMemo::default(),
+                        }
+                    })
+                }
+                _ => None,
+            };
+            let filter = viewed.as_ref().unwrap_or(&*filter);
             update_path::<S>(result, path, filter, false, scalar_noop, None).map(|_wrote| ())
         },
     )
@@ -45309,6 +45824,14 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 
     // Convert to update: .path op= value  becomes  .path |= . op value
     let arith_op = compound_arith_op(op);
+    // #8193: a `?` merge reaches aliases and merged members by node, which the alias table knows
+    // for the document as read: only while no write has run, asked before the targets are made.
+    let only_existing_merge = match arith_op {
+        ArithOp::Mul(flags) if flags.only_existing && alias_identity::nothing_written() => {
+            Some(flags)
+        }
+        _ => None,
+    };
 
     // jq evaluates the RHS of `a op= b` once against the original input `.`,
     // not against the sub-value at `a` (confirmed against real jq: `(.a,.b)
@@ -45349,6 +45872,9 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Err(early_return) => return early_return,
     };
     let reread = |doc: &OwnedValue| yq_reread_rhs::<W, S>(value_expr, &input, doc, optional);
+    // #8193: and only for one right side; yq merges each output, the later over the earlier.
+    let only_existing_merge =
+        only_existing_merge.filter(|_| rhs_values.len() == 1 && terminal.is_none());
 
     // #1101's whole no-op (slice, field and index step on a scalar) applies to `Add` only; every
     // other operator gets the slice half on an absent (`null`) target (#1390), where real yq's
@@ -45362,6 +45888,7 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         terminal,
         yq_targets,
         yq_assign_detach(value_expr, &reread),
+        only_existing_merge,
         move |rhs_value| Expr::Arithmetic {
             op: arith_op,
             left: Box::new(Expr::Identity),
@@ -45440,6 +45967,7 @@ fn eval_alternative_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         terminal,
         yq_targets,
         yq_assign_detach(value_expr, &reread),
+        None,
         |rhs_value| {
             Expr::Alternative(
                 Box::new(Expr::Identity),

@@ -10,7 +10,7 @@ use alloc::collections::BTreeSet;
 use proptest::prelude::*;
 
 /// Every instruction, by [`compile::insn_name`].
-const INSTRUCTIONS: [&str; 43] = [
+const INSTRUCTIONS: [&str; 44] = [
     "Dup",
     "DupN",
     "Pop",
@@ -51,6 +51,7 @@ const INSTRUCTIONS: [&str; 43] = [
     "Insert",
     "Raise",
     "SetPath",
+    "MatchImpl",
     "Call",
     "TailJump",
     "Ret",
@@ -121,6 +122,11 @@ const INSTRUCTION_ROWS: &[(&str, &[&str])] = &[
     (
         r#"def r($n): if $n <= 0 then . else r($n - 1) end; [{a: r(1), b: 2}, "\(r(1))", ([5, 6] | .[r(0) | 0]), ([5, 6, 7] | .[r(0) | 1:]), ("ab" | ltrimstr("\(r(0) | .[0:1])"))]"#,
         &[r#"[{"a":null,"b":2},"null",5,[6,7],"b"]"#],
+    ),
+    (
+        // `MatchImpl` runs in a build without the `regex` feature too, where it raises.
+        r#"def r($n): if $n <= 0 then . else r($n - 1) end; "abcab" | r(1) | try test("b"; null | debug) catch true"#,
+        &["true"],
     ),
 ];
 
@@ -705,6 +711,123 @@ fn the_router_takes_a_destructure_alternative_7977() {
     }
 }
 
+/// Whether `filter`'s code holds a native leaf, and whether it compiles a regex builtin's prelude
+/// body ([`the_router_takes_the_regex_builtins_7977`]).
+fn regex_code(filter: &str) -> (bool, bool) {
+    const REGEX_BODIES: [&str; 8] = [
+        "_sp_test",
+        "_sp_match",
+        "_sp_capture",
+        "_sp_scan",
+        "_sp_splits",
+        "_sp_split",
+        "_sp_sub",
+        "_sp_gsub",
+    ];
+    with_prelude(|prelude| {
+        let it = Interp::new(prelude);
+        let code = compile::compile(&it, &program(filter)).expect("compiles");
+        (
+            code.leaves.iter().any(|leaf| leaf.native),
+            code.funcs.iter().any(|f| REGEX_BODIES.contains(&&*f.name)),
+        )
+    })
+}
+
+/// #7977 step 7: the regex builtins route, two ways. A builtin whose arguments a leaf may hold is
+/// one native leaf, which the existing evaluator runs as `SUCCINCTLY_CALL_MACHINE=0` does
+/// (`compile::native_regex`). One with an argument the machine must run runs its prelude body,
+/// which reaches `_match_impl`, the C function the machine runs as [`compile::Insn::MatchImpl`],
+/// and `sub/3` is `MACHINE_PRELUDE`'s spelling, without jq's assignments. Each row is written
+/// with `{r}` empty, the native way, which compiles no regex body of the prelude, and as
+/// ` | first(r)`, a call: the parser binds a pattern's or flags' call ahead of the builtin as a
+/// variable (`bind_value_args`), where it is a native leaf again, and leaves `sub`'s replacement
+/// in place, where it runs the prelude body. Both answer as jq does. Three more rows hold what
+/// the parser leaves in place and the machine must run (a `debug` in the flags, which answers
+/// once, and a call in a replacement), which compiles the body (and inside it a `match` over the
+/// body's own values is a native leaf again). A program's own call of `_sp_hook_match_impl` is
+/// jq's `not defined`, never the hook.
+#[test]
+fn the_router_takes_the_regex_builtins_7977() {
+    const R: &str = "def r: if false then r else . end; ";
+    for (filter, want) in [
+        (
+            r#""aAb" | [test("a"{r}), test("B"; "i"{r}), test(["x", "g"]{r})]"#,
+            &["[true,true,false]"][..],
+        ),
+        (r#""a1b22" | [match("\\d+"{r}; "g") | .offset]"#, &["[1,3]"]),
+        (
+            r#""xyz" | capture("(?<a>x)(?<b>q)?"{r})"#,
+            &[r#"{"a":"x","b":null}"#],
+        ),
+        (
+            r#""foo bar" | [scan("\\w+"{r})], [splits(" "{r})], split("o+"; null{r})"#,
+            &[r#"["foo","bar"]"#, r#"["foo","bar"]"#, r#"["f"," bar"]"#],
+        ),
+        (
+            r#""abab" | [gsub("(?<x>b)"; "<\(.x)>", "-"{r})], sub("a"; "A"{r})"#,
+            &[r#"["a<b>a<b>","a-a-"]"#, r#""Abab""#],
+        ),
+        (
+            r#""ab" | [test(("a", "c"); ("", "x"){r})]"#,
+            &["[true,false,true,false]"],
+        ),
+        (
+            r#"[try ("x" | test("("{r})) catch ., try (1 | test("a"{r})) catch ., try ("a" | test("a"; "z"{r})) catch .]"#,
+            &[
+                r#"["Regex failure: end pattern with unmatched parenthesis","number (1) cannot be matched, as it is not a string","z is not a valid modifier string"]"#,
+            ],
+        ),
+        (
+            r#""a,b" | first(splits(","{r})), [limit(1; scan("[ab]"{r}))]"#,
+            &[r#""a""#, r#"["a"]"#],
+        ),
+        (
+            r#""abc" | sub("(?<x>b)"; .x + .x{r}), [sub("b"; "x", "y"; "g"{r})]"#,
+            &[r#""abbc""#, r#"["axc","ayc"]"#],
+        ),
+    ] {
+        for (call, native) in [("", true), (" | first(r)", false)] {
+            let filter = format!("{R}{}", filter.replace("{r}", call));
+            assert!(!declines(&filter), "declines {filter}");
+            assert!(decide(&program(&filter)).is_some(), "takes {filter}");
+            // Without the `regex` feature every regex builtin raises.
+            if cfg!(feature = "regex") {
+                assert_eq!(machine(&filter), ok(want), "{filter}");
+            }
+            if native {
+                assert_eq!(regex_code(&filter), (true, false), "{filter}");
+            }
+        }
+    }
+    // An argument the machine runs: the builtin's prelude body, with `_match_impl` in it.
+    for filter in [
+        r#""aAb" | test("B"; "i" | debug)"#,
+        r#""abab" | gsub("b"; "-" | first(r))"#,
+        r#""abab" | [splits("b"; null | debug)]"#,
+    ] {
+        let filter = format!("{R}{filter}");
+        assert!(decide(&program(&filter)).is_some(), "takes {filter}");
+        assert!(regex_code(&filter).1, "{filter}");
+    }
+    // `[R]` of such a builtin is collected inside the one native leaf.
+    let filter = format!(r#"{R}"a,b" | [splits(",")], [scan("[ab]")]"#);
+    if cfg!(feature = "regex") {
+        assert_eq!(machine(&filter), ok(&[r#"["a","b"]"#, r#"["a","b"]"#]));
+    }
+    let collected = with_prelude(|prelude| {
+        let it = Interp::new(prelude);
+        let code = compile::compile(&it, &program(&filter)).expect("compiles");
+        code.leaves
+            .iter()
+            .filter(|leaf| leaf.native && matches!(leaf.expr, Expr::Array(_)))
+            .count()
+    });
+    assert_eq!(collected, 2, "{filter}");
+    // Rejected before any route is decided.
+    assert!(super::super::compile(&format!(r#"{R}_sp_hook_match_impl("a"; null; true)"#)).is_err());
+}
+
 /// `range`'s first output has the shipped route's representation, so `range(0; 1) | -.` is `-0`
 /// as in jq (#7977 review).
 #[test]
@@ -950,6 +1073,8 @@ fn the_router_takes_recursive_programs_and_declines_the_rest_7977() {
         "def nat: ., (. + 1 | nat); first(0 | nat | select(. > 5))",
         // `last`, since #7977 step 7.
         "def f($n): if $n == 0 then 1, 2 else f($n - 1) end; last(f(3))",
+        // A call in `sub`'s replacement, since #7977 step 7's regex builtins.
+        r#"def f($n): if $n == 0 then "b" else f($n - 1) end; "a" | sub("a"; f(2))"#,
     ] {
         assert!(decide(&program(filter)).is_some(), "takes {filter}");
     }
@@ -961,8 +1086,6 @@ fn the_router_takes_recursive_programs_and_declines_the_rest_7977() {
         "def f($n): if $n == 0 then input else f($n - 1) end; f(2)",
         "def d($n): if $n == 0 then .a else d($n - 1) end; {a: 1} | path(d(3))",
         "def f($n): if $n == 0 then . else f($n - 1) end; {a: 1} | .a |= f(2)",
-        // A prelude body that hands a C helper a closure (`sub`'s replacement).
-        r#"def f($n): if $n == 0 then "b" else f($n - 1) end; "a" | sub("a"; f(2))"#,
     ] {
         assert!(decide(&program(filter)).is_none(), "declines {filter}");
     }

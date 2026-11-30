@@ -2116,5 +2116,161 @@
   "stdout": "0\n",
   "stderr": "",
   "exit": 0
+ },
+ {
+  "id": "regex_test_flags",
+  "args": [
+   "-c",
+   "-n"
+  ],
+  "filter": "def r: if false then r else . end; \"aAb\" | [test(\"a\"), test(\"B\"; \"i\"), test([\"x\", \"g\"]), test((\"a\", \"c\"); (\"\", \"x\"))]",
+  "route": "take",
+  "stdin": null,
+  "stdout": "[true,true,false,true,false,true,false]\n",
+  "stderr": "",
+  "exit": 0
+ },
+ {
+  "id": "regex_match_captures",
+  "args": [
+   "-c",
+   "-n"
+  ],
+  "filter": "def r: if false then r else . end; \"a1b22\" | [match(\"(?<d>\\\\d)(?<e>\\\\d)?\"; \"g\") | [.offset, .length, (.captures | map(.string))]]",
+  "route": "take",
+  "stdin": null,
+  "stdout": "[[1,1,[\"1\",null]],[3,2,[\"2\",\"2\"]]]\n",
+  "stderr": "",
+  "exit": 0
+ },
+ {
+  "id": "regex_capture",
+  "args": [
+   "-c",
+   "-n"
+  ],
+  "filter": "def r: if false then r else . end; \"xyz\" | capture(\"(?<a>x)(?<b>q)?\")",
+  "route": "take",
+  "stdin": null,
+  "stdout": "{\"a\":\"x\",\"b\":null}\n",
+  "stderr": "",
+  "exit": 0
+ },
+ {
+  "id": "regex_scan_splits",
+  "args": [
+   "-c",
+   "-n"
+  ],
+  "filter": "def r: if false then r else . end; \"foo bar  baz\" | [scan(\"\\\\w+\")], [splits(\" +\")], split(\" +\"; null), first(scan(\"a.\")), [limit(1; splits(\" \"))]",
+  "route": "take",
+  "stdin": null,
+  "stdout": "[\"foo\",\"bar\",\"baz\"]\n[\"foo\",\"bar\",\"baz\"]\n[\"foo\",\"bar\",\"baz\"]\n\"ar\"\n[\"foo\"]\n",
+  "stderr": "",
+  "exit": 0
+ },
+ {
+  "id": "regex_sub_gsub",
+  "args": [
+   "-c",
+   "-n"
+  ],
+  "filter": "def r: if false then r else . end; \"abcab\" | [sub(\"(?<x>b)\"; \"<\\(.x)>\"), gsub(\"(?<x>a)(?<y>b)?\"; \"\\(.x)\\(.y // \"-\")\"), gsub(\"b\"; \"1\", \"2\"), gsub(\"\"; \"-\")]",
+  "route": "take",
+  "stdin": null,
+  "stdout": "[\"a<b>cab\",\"abcab\",\"a1ca1\",\"a2ca2\",\"-a-b-c-a-b-\"]\n",
+  "stderr": "",
+  "exit": 0
+ },
+ {
+  "id": "regex_bad_pattern",
+  "args": [
+   "-c",
+   "-n"
+  ],
+  "filter": "def r: if false then r else . end; \"abc\" | try test(\"(\") catch .",
+  "route": "take",
+  "stdin": null,
+  "stdout": "\"Regex failure: end pattern with unmatched parenthesis\"\n",
+  "stderr": "",
+  "exit": 0
+ },
+ {
+  "id": "regex_bad_flag",
+  "args": [
+   "-c",
+   "-n"
+  ],
+  "filter": "def r: if false then r else . end; \"abc\" | test(\"b\"; \"q\")",
+  "route": "take",
+  "stdin": null,
+  "stdout": "",
+  "stderr": "jq: error (at <unknown>): q is not a valid modifier string\n",
+  "exit": 5
+ },
+ {
+  "id": "regex_not_a_string",
+  "args": [
+   "-c",
+   "-n"
+  ],
+  "filter": "def r: if false then r else . end; [123 | try test(\"1\") catch ., try sub(\"a\"; 1) catch ., try (\"ab\" | sub(\"a\"; 1)) catch .]",
+  "route": "take",
+  "stdin": null,
+  "stdout": "[\"number (123) cannot be matched, as it is not a string\",\"number (123) cannot be matched, as it is not a string\",\"string (\\\"\\\") and number (1) cannot be added\"]\n",
+  "stderr": "",
+  "exit": 0
+ },
+ {
+  "id": "regex_call_in_replacement",
+  "args": [
+   "-c",
+   "-n"
+  ],
+  "filter": "def r: if false then r else . end; \"abc\" | sub(\"(?<x>b)\"; .x | r | ascii_upcase)",
+  "route": "take",
+  "stdin": null,
+  "stdout": "\"aBc\"\n",
+  "stderr": "",
+  "exit": 0
+ },
+ {
+  "id": "regex_drives_recursion",
+  "args": [
+   "-c",
+   "-n"
+  ],
+  "filter": "def w: if test(\",\") then sub(\",\"; \"\") | w else . end; \"a,b,c,d\" | w",
+  "route": "take",
+  "stdin": null,
+  "stdout": "\"abcd\"\n",
+  "stderr": "",
+  "exit": 0
+ },
+ {
+  "id": "regex_splits_tree",
+  "args": [
+   "-c",
+   "-n"
+  ],
+  "filter": "def t($n): if $n <= 0 then (splits(\"x\")? // 1 | 1) else t($n-1) + t($n-1) end; 0 | t(10)",
+  "route": "take",
+  "stdin": null,
+  "stdout": "1024\n",
+  "stderr": "",
+  "exit": 0
+ },
+ {
+  "id": "regex_hook_by_name",
+  "args": [
+   "-c",
+   "-n"
+  ],
+  "filter": "def r: if false then r else . end; _sp_hook_match_impl(\"a\"; null; true)",
+  "route": "compile-error",
+  "stdin": null,
+  "stdout": "",
+  "stderr": "jq: error: _sp_hook_match_impl/3 is not defined at <top-level>, line 1:\ndef r: if false then r else . end; _sp_hook_match_impl(\"a\"; null; true)                                   \njq: 1 compile error\n",
+  "exit": 3
  }
 ]
