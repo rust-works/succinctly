@@ -32965,8 +32965,20 @@ fn decode_yaml_text<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // file: the line break after a leading `--- text` is lost (#6276) and a run of leading
     // markers is one document (#6349). `"---\n---\nx" | from_yaml` is `"x"`.
     let glued = crate::yaml::glue_after_leading_marker_text(text.as_bytes());
-    let bytes: &[u8] = glued.as_deref().unwrap_or(text.as_bytes());
-    let index = match crate::yaml::YamlIndex::build_yq(bytes) {
+    let mut bytes: &[u8] = glued.as_deref().unwrap_or(text.as_bytes());
+    let built = match crate::yaml::YamlIndex::build_yq(bytes) {
+        // yq decodes the first document alone, so text that a later document refuses is never
+        // reached (`"a\n--- |\nfoo" | from_yaml` is `"a"`, #8239): read what comes before it. go-yaml's
+        // scanner still reads the first token of that text, so only one that scans is passed.
+        Err(crate::yaml::YamlError::DocumentStartBelowBlockScalar { offset, .. })
+            if first_token_scans(&bytes[offset..]) =>
+        {
+            bytes = &bytes[..offset];
+            crate::yaml::YamlIndex::build_yq(bytes)
+        }
+        built => built,
+    };
+    let index = match built {
         Ok(index) => index,
         Err(e) => return suppress_or_raise(EvalError::new(format!("yaml: {e}")), optional),
     };
@@ -32987,6 +32999,66 @@ fn decode_yaml_text<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     match super::eval_generic::to_owned_yaml_cursor::<S, _>(&first) {
         Ok(v) => QueryResult::Owned(v),
         Err(e) => suppress_or_raise(e, optional),
+    }
+}
+
+/// Whether go-yaml's scanner reads the token at the start of `rest`, a line at column 0 (#8239). The
+/// scanner is a token ahead of the parser, so yq's `from_yaml` fails with a token there that fails
+/// to scan even though it reads the first document alone. Scanned: a plain scalar or a flow or
+/// block indicator; a property or alias with a name (`&a`, `*a`, `!t`, `!!str`, `!<x>`, a bare `!`);
+/// a quoted scalar that closes on its line (a double-quoted one without escapes); and a block scalar
+/// header with nothing after it but a comment. Everything else (`@`, a backtick, `& x`, `!<x`, `'q`,
+/// `| x`, `|0`) keeps the error, as does anything this does not recognise.
+fn first_token_scans(rest: &[u8]) -> bool {
+    let line = rest
+        .iter()
+        .position(|&b| matches!(b, b'\n' | b'\r'))
+        .map_or(rest, |end| &rest[..end]);
+    let blank = |b: &u8| matches!(b, b' ' | b'\t');
+    let name_char = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
+    match line.first() {
+        None => false, // patchcov: coverage tolerate-line reason="unreachable: the refusal fires only on a line that starts with a printable ASCII character (#8239)"
+        Some(b'&' | b'*') => line.get(1).is_some_and(name_char),
+        Some(b'!') => {
+            let tag = line.split(blank).next().unwrap_or_default();
+            if tag.starts_with(b"!<") {
+                tag.len() > 3 && tag.ends_with(b">")
+            } else {
+                tag.iter()
+                    .all(|b| name_char(b) || matches!(b, b'!' | b':' | b'.' | b'/'))
+            }
+        }
+        Some(b'\'') => {
+            let mut at = 1;
+            loop {
+                match line.get(at) {
+                    Some(b'\'') if line.get(at + 1) == Some(&b'\'') => at += 2,
+                    Some(b'\'') => return true,
+                    Some(_) => at += 1,
+                    None => return false,
+                }
+            }
+        }
+        Some(b'"') => line[1..]
+            .iter()
+            .take_while(|&&b| b != b'\\')
+            .any(|&b| b == b'"'),
+        Some(b'|' | b'>') => {
+            let header = line[1..]
+                .iter()
+                .take_while(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-'))
+                .count();
+            let after = &line[1 + header..];
+            !line[1..=header].contains(&b'0')
+                && (after.is_empty()
+                    || (after.first().is_some_and(blank)
+                        && after
+                            .iter()
+                            .find(|b| !blank(b))
+                            .map_or(true, |&b| b == b'#')))
+        }
+        Some(b'#' | b'%' | b'@' | b'`') => false,
+        Some(&b) => b.is_ascii_graphic(),
     }
 }
 

@@ -148,8 +148,8 @@ const LEFT_ROWS: &[(&str, &str, &str, &str)] = &[
 /// `(filter, input, succinctly's output, yq's output)`: a key yq prints bare that this still prints
 /// bare, though with other text, as before. yq runs `|=`'s right side on an integer key as the
 /// integer (`. * 2` doubles it), where the owned value has only its text, so a key whose old text
-/// reads as another type is not marked under `|=`; and a key with an explicit tag keeps it in yq
-/// (`!foo 7: 3`), which the owned value does not carry, so a source with a tag marks nothing.
+/// reads as another type is not marked under `|=`. (A key with an explicit tag, which the owned
+/// value does not carry, is pinned in `i8132.rs`: `ea` now answers its rename a document at a time.)
 const UNMARKED_ROWS: &[(&str, &str, &str, &str)] = &[
     ("(.[1] | key) |= . * 2", "1: x\n", "11: x\n", "2: x\n"),
     ("(.[1] | key) |= . * 3", "1: x\n", "111: x\n", "3: x\n"),
@@ -171,12 +171,6 @@ const UNMARKED_ROWS: &[(&str, &str, &str, &str)] = &[
         "m:\n  1: x\n",
         "m:\n  11: x\n",
         "m:\n  2: x\n",
-    ),
-    (
-        r#"(.u | key) = "7""#,
-        "!foo u: 3\n",
-        "7: 3\n",
-        "!foo 7: 3\n",
     ),
 ];
 

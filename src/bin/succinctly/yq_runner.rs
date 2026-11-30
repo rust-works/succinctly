@@ -45,7 +45,10 @@ use succinctly::yaml::{
     YamlIndex, YamlValue,
 };
 
-use super::m2_gate::{can_use_m2_streaming, eval_all_matches_per_document, is_array_of_nodes};
+use super::m2_gate::{
+    can_use_m2_streaming, eval_all_key_rename_per_document, eval_all_matches_per_document,
+    is_array_of_nodes,
+};
 use super::{FrontMatterMode, InputFormat, OnError, OutputFormat, YqCommand};
 use crate::cli::front_matter;
 use crate::cli::output::{
@@ -15639,8 +15642,14 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             && reads_yaml_or_json
             && jq::walk::yq_container_keys_print_empty(&program.expr),
     );
-    // Parsed once already, so this second reading of the same text cannot fail.
-    if keys_print_as_yq && filter_str.contains('~') {
+    // Parsed once already, so this second reading of the same text cannot fail. A key spelled
+    // `Null` or `NULL` (#8182) is read the same way as one spelled `~`.
+    let spells_a_null = filter_str.contains('~')
+        || filter_str
+            .as_bytes()
+            .windows(4)
+            .any(|word| word != b"null" && word.eq_ignore_ascii_case(b"null"));
+    if keys_print_as_yq && spells_a_null {
         if let Ok(spelled) =
             jq::parse_program_spelling_yq_tilde_keys(&filter_str, args.jq_extensions)
         {
@@ -15864,6 +15873,9 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     // yq reads that right side in none of them (the documents are checked once read, below).
     let per_document_by_shape = eval_all_matches_per_document(&program.expr)
         || eval_all_metadata_write_per_document(&program.expr);
+    // #8132: a lone key rename to a string answers each document on its own too, where the list
+    // is not empty (checked once read, below).
+    let key_rename = eval_all_key_rename_per_document(&program.expr);
     // `-i` writes the one evaluation's results to the first file (#7042), so it never takes the
     // per-document rewrite.
     if args.eval_all
@@ -15872,7 +15884,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         && resolve_run_input_format(args.input_format, &input_files) == InputFormat::Yaml
         // #8054: or a `del()` of its own that selects by node metadata, which the owned value
         // answers with defaults and the per-document route resolves on each document's cursor.
-        && (per_document_by_shape || is_lone_write(&program.expr))
+        && (per_document_by_shape || key_rename || is_lone_write(&program.expr))
     {
         let gathered = gather_input_sources(
             &input_files,
@@ -15887,12 +15899,15 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             // #8234: every document skips the right side, so none reads the list. A source with an
             // anchor or an alias keeps the list route: the write there follows the alias table,
             // which this check does not install (a byte scan, as `eval_all_documents_with_trees`).
+            let source_has = |mark: u8| gathered.0.iter().any(|(bytes, ..)| bytes.contains(&mark));
+            // #8132: a key rename keeps the list route over a source with an alias: renaming a key
+            // inside an anchored node leaves the alias's copy with the old key on the document
+            // route, where yq's alias follows the anchor.
             let per_document = per_document_by_shape
+                || (key_rename && !all_docs.is_empty() && !source_has(b'*'))
                 || (!all_docs.is_empty()
-                    && !gathered
-                        .0
-                        .iter()
-                        .any(|(bytes, ..)| bytes.contains(&b'&') || bytes.contains(&b'*'))
+                    && !source_has(b'&')
+                    && !source_has(b'*')
                     && all_docs
                         .iter()
                         .all(|(doc, ..)| jq::yq_unread_rhs_write(&program.expr, doc).is_some()));

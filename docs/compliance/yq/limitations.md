@@ -214,9 +214,12 @@ Such a comma copies nothing yet when it holds anything but static reads (`.c = (
 Alias marks (`*x`) through these comma shapes and through an index on a mapping stay as before #8071: the alias passes still resolve no spelled key inside a nested comma, and take no literal among the targets and no index on a mapping as a key, so `(.c, 1) = .b` on `b: *x` writes `c: 5` where yq writes `c: *x`.
 A read's spelling is not carried through the fold (`.c = (.b, .n)` over `n: ~ # nc` prints `c: null # nc`, where yq prints `c: ~ # nc`).
 A compound assignment does not copy the source's comment or quoting either (`.c += .s[1]` is `c: second` where yq prints `c: "second" # t1`), which is #5249's.
-Still different, recorded on [#8132](https://github.com/rust-works/succinctly/issues/8132): under `--eval-all` a key renamed through `key` (`(.m["0x1"] | key) = "q"`) runs on the owned-value route, which carries no `CommentTree`, so the comments, the quoting (of keys too) and the anchors of the whole document are lost where yq keeps them.
+Since [#8132](https://github.com/rust-works/succinctly/issues/8132) a lone key rename under `--eval-all` to a string literal (`(.m["0x1"] | key) = "q"`, `|=`) whose target only steps down is answered a document at a time, keeping the comments, the quoting (of keys too) and the anchors as yq does.
+Over a source with an alias (`*`), under `ea -i`, and for any other rename it still runs on the owned-value route, which carries no `CommentTree`, so the comments, the quoting and the anchors of the whole document are lost where yq keeps them.
+The document route there writes a key the rename creates (`(.m.zz | key) = "01"`) bare, as it does without `ea`, where yq quotes it.
+It keeps a tagged key's tag but quotes the new name (`(.u | key) = "7"` over `!foo u: 3` prints `!foo "7": 3`, where yq prints `!foo 7: 3`, the same tagged key read back).
 Since [#8212](https://github.com/rust-works/succinctly/issues/8212) a lone rename there still quotes a key it gives a string name that reads as another type (`ea '(.t | key) = "123"'` prints `"123": 2`, and `ea -i` writes it so), when its name is a closed literal (`=`) or a pure filter of the key (`|=`), and the rename changes nothing but key names; a key the rename creates (`(.nope | key) = "5"`), a name with the key's old text (`(.[1] | key) = "1"` over `1: x`), a name read from the document or a variable, a target with a `select` and a rename in a pipe still print it bare, where yq quotes it.
-Two more renames mark nothing there, as yq prints the key bare: a `|=` of a key whose old text reads as another type, which yq's right side reads as that type (`(.[1] | key) |= . * 2` over `1: x` prints `11: x`, where yq prints `2: x`), and any rename over a source with an explicit tag, which the owned documents do not carry (`(.u | key) = "7"` over `!foo u: 3` prints `7: 3`, where yq prints `!foo 7: 3`).
+Two more renames mark nothing there, as yq prints the key bare: a `|=` of a key whose old text reads as another type, which yq's right side reads as that type (`(.[1] | key) |= . * 2` over `1: x` prints `11: x`, where yq prints `2: x`), and any rename over a source with an explicit tag that stays on the owned route (`ea -i`), which the owned documents do not carry (`ea -i '(.u | key) = "7"'` over `!foo u: 3` writes `7: 3`, where yq writes `!foo 7: 3`).
 Since [#5257](https://github.com/rust-works/succinctly/issues/5257) the source scalar's quoting and an explicit tag are copied too, and a container's tag.
 The source's style and tag are taken when the target is new, is not a scalar, is empty, is plain with no tag, or changes type (`str` to `int`), and the target keeps its own otherwise (`.c = .b` over `c: "old"` stays double-quoted whatever `b` was, over `c: old` it becomes `b`'s `'q'`).
 A custom tag already on the target stays (`c: !foo old` takes `b: x` as `!foo x`), and a custom tag on the source is copied whatever the quoting does.
@@ -706,6 +709,7 @@ Still different:
 - a filter that fails: yq prints nothing, and the closing line and the body are still written here;
 - a write over an empty input (`.a = "N"` over nothing): a blank line before `a: N`;
 - a front matter that is not one YAML document (`---` / `a: 1` / `...` / `body`): yq prints the first document and then fails, this fails at once.
+- an opening line with text after the marker (`--- x` / `y`, `--- | # c` / `x`): yq loses the line break after it as it does at the top of any input (#6276), so `--- x` / `y` is `"xy"` and `--- |` / `#c` / `  y` is `"y\n"` there, and this reads the lines apart.
 
 ### YAML 1.1 legacy numeric forms
 
@@ -1104,7 +1108,8 @@ The parser walks the header line to the first break of any of the five spellings
 Also still different ([#6820](https://github.com/rust-works/succinctly/issues/6820)): a comment on a dedent line that begins with one of the three runs to the next `\n` where yq's ends at the break (an invalid document such as that is accepted), and a last content line of the form `x:` followed by a dedented `- z` drops the item without an error.
 A document-root `--- |<break>  x` (or `>`, or `|+`) whose text ends in a single `\n` is `"x"` in yq, the final break lost, and `"x\n"` here, as it is for the same scalar after `a:` or without the `---` ([#6820](https://github.com/rust-works/succinctly/issues/6820)): the cause in yq is not traced, and no row pins it.
 A document-root block scalar with a comment at column 0 straight after its header and deeper text after that (`|` / `#x` / `  y`, `&r |` / `#x` / `  y`, and the same under a second document's `--- |`) is refused by yq and read as an empty scalar here ([#6843](https://github.com/rust-works/succinctly/issues/6843)).
-Only a first document's own `--- |` line reads past the comment in yq (`--- |` / `#x` / `  y` is `"y\n"`), as it does here, and `--- |` / `#x` / `#z` / `  y` and `--- |` / `#x` / `y` are refused there where this reads a scalar.
+Only a first document's own `--- |` line reads past the comment in yq (`--- |` / `#x` / `  y` is `"y\n"`), as it does here, and `--- |` / `#x` / `#z` / `  y` is refused there where this reads a scalar.
+Below a later document's `--- |` a column-0 comment ends the scalar, which is `""`, and column-0 text after it is refused, in both since [#8239](https://github.com/rust-works/succinctly/issues/8239); in the first document such text is read as a document of its own here where yq refuses it, because `--front-matter` does not join the line after the marker onto it as yq does (see below).
 A compact mapping after `? ` or `: ` whose key has node properties before it (`? &a k:` or `? !!str k:`, then a zero-indented `- 1`) is still refused here (`a sequence cannot follow a completed mapping entry`) where yq reads it ([#6847](https://github.com/rust-works/succinctly/issues/6847)).
 A block sequence item whose header is followed by a break of the three and a key on the same physical line (`- |<LS>b: 1`, `- |<LS>  x: 1`) is read as a mapping entry whose key is empty, where yq reads a scalar or refuses the document: `looks_like_mapping_entry` looks for `: ` to the next `\n`, as a plain scalar spanning a break does above.
 A scalar that holds one of the three is read about twice as slowly as one that does not: a 10 MB document of 14,240 block scalars that each hold an LS indexed in 28.0 ms against 14.6 ms before, on an AMD Ryzen 9 7950X, where yq's answer for all of them was previously wrong.
@@ -2736,7 +2741,8 @@ Not reproduced:
 - **The key keeps its quoting only where the presentation replay reads the filter.**
   A target of fields, indexes and `.[]`, and a right side of literals, `.` and arithmetic on them, keep the key's quoting, anchor and comments.
   Any other filter (`(.a.x | key) = (.a.y | tostring)`, a target with a `select`) still renames, but the document's comments and quoting are lost, and a string name that reads as another type is printed plain (`4:` where yq prints `"4":`).
-  Under `--eval-all` the key still loses its own quoting, but a string name that reads as another type is quoted for a lone rename of a closed literal or a pure filter of the key (#8212).
+  Under `--eval-all` a lone rename to a string literal through fields, indexes and `.[]` keeps them a document at a time where no source has an alias (#8132).
+  Any other rename there still loses the key's own quoting, but a string name that reads as another type is quoted for a lone rename of a closed literal or a pure filter of the key (#8212).
 - **A `select` over `key` in a write target binds the key only where the select's own input reaches it (#6206).**
   `(.. | select(. as $k | $k | key == "x")) = 5` reads `key` after the head of a pipe, and `(.l[-1] | select(key == 2)) = "X"` has a negative index in the path, whose key is not the index spelled.
   Both write nothing here, where yq writes to the matching nodes.
@@ -7271,6 +7277,15 @@ Residual divergences remain, all in cases yq itself reaches through its node mod
   A null that does not stand in the key as written keys `null` still, where yq keeps its spelling: `~ as $y | {($y): 1}`, `{((.m, ~)): 1}`, `[{"key": ~, "value": 1}] | from_entries`, and a document's `~`, `Null` or empty value (`{(.a): 1}` over `a: ~`, [#2802](https://github.com/rust-works/succinctly/issues/2802)).
   An object that also has a key read at run time keeps `null` for its `~` too: `{(~): 1, (.a): 2}` over `a: ~` is `{"null": 2}` (yq `{"~": 2}`).
   A `"~"` string key written after it takes the value but not the quotes (`{(~): 1, "~": 2}` is `~: 2`, yq `"~": 2`), and `-p json -o yaml` quotes the key (`"~": 1`, yq `~: 1`).
+- **A `Null` or `NULL` key** ([#8182](https://github.com/rust-works/succinctly/issues/8182)). yq's lexer reads the null literal in any case, so `Null`, `NULL` and `nULL` are `null` too, where they raised `Null/0 is not defined`.
+  As a key each follows the `~` key's rule above, keyed by its own text: `{(Null): 1}` is `{"Null": 1}` and `{(Null): 1, (null): 2}` has two entries, as in yq.
+  Everywhere that rule does not reach, the key is `null`, as a `~` key's is, so `{(Null): 1, (null): 2} | length` is `1` (yq `2`) and `{(Null): 1} | keys` is `["null"]` (yq `[null]`).
+  yq prints a key in another case under a tag (`!!null nULL: 1`), which `succinctly yq` leaves out (`nULL: 1`); JSON output agrees.
+  A bracket key is named by its text, as `.m[~]` is: `.m[Null]` is `.m["Null"]`.
+  Only a lone literal is: `.m[Null, NULL]` answers `null` twice over `m: {Null: 1, NULL: 3}` (yq `1` and `3`).
+  A key such a bracket writes is quoted (`-n '.m[Null] = 7'` prints `m:` / `"Null": 7`, yq `Null: 7`).
+  A `"Null"` string key written after it takes the value but not the quotes (`{(Null): 1, "Null": 2}` is `Null: 2`, yq `"Null": 2`); JSON output agrees.
+  Like `~`, it takes no postfix: `Null.a`, `NULL[0]` and `nULL[]` are parse errors, as in yq.
 - **What reading grows** ([#8125](https://github.com/rust-works/succinctly/issues/8125)). yq turns a null it reads a field from into a mapping holding that field, so a later read of the same node sees more than here: `{(.m): .[]}` over an empty document answers once more in yq, and `{(.m): 1}, .` prints `{"m": null}` second.
   A mapping under a `!!null` tag (`n: !!null {a: 1}`) is read here as the mapping, where yq reads a null, so `.n` prints it and a `.[]` over it answers once more here.
 - **Several inputs.** After a fan-out (`.[] | {.k}`), yq runs `COLLECT_OBJECT` once over every
@@ -7601,6 +7616,7 @@ The root metadata write (`. style = "flow"`, #798) and the terminators after a g
 
 yq's `~` null literal, its `toyaml`/`fromyaml` spellings and `SRC as $v ireduce (INIT; UPDATE)` (`reduce SRC as $v (INIT; UPDATE)`) are yq syntax and parse without the flag ([#5456](https://github.com/rust-works/succinctly/issues/5456)).
 A `~` written into a document prints as `null` in YAML output where yq keeps `~` (`.a = ~` is `a: ~` in yq), the null-spelling loss tracked on [#2802](https://github.com/rust-works/succinctly/issues/2802); `-o=json` agrees.
+`Null` and `NULL` (any case of `null`) are the same literal ([#8182](https://github.com/rust-works/succinctly/issues/8182)), and print as `null` in YAML output in the same way where yq keeps their text (`Null`, `[NULL]`, `Null | tostring`, and `"\(Null)"`, which is `null` here and `Null` in yq).
 
 `array_to_map` ([#5458](https://github.com/rust-works/succinctly/issues/5458)) is a parser-level desugar over `to_entries`/`from_entries`, so it keeps `from_entries`'s string keys where yq's are ints (`.b | array_to_map | keys` is `["0","1","2"]`, yq `[0,1,2]`) and prints a nested container in block style where yq prints flow style; values and `-o=json` output agree.
 
