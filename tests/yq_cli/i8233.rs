@@ -153,7 +153,7 @@ fn recorded_shapes_keep_the_first_target_8233() -> Result<()> {
         &["--eval-all"],
         "!!bool not yet supported for comparison",
     )?;
-    // A document with an alias (yq `x`, the alias's name).
+    // The last member that raises is an alias (yq `x`, the alias's name; `1` here, as on main).
     assert_raises("map_values(error(.))", "a: &x 1\nb: *x\n", &[], "1")?;
     Ok(())
 }

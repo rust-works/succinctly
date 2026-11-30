@@ -44462,7 +44462,8 @@ fn yq_update_may_run_targets_last_first(path_expr: &Expr, filter_expr: &Expr) ->
 /// replayed ([`yq_update_runs_targets_last_first`]: no `parent`, no write, no effect, no function
 /// of the program's own), `f` at a member reads that member alone, so the last member that raises
 /// here is the one yq meets first. Not inside another write's right side (`in_write_rhs`), whose
-/// own targets run from the first to the last here, nor where a document has an alias or a merge.
+/// own targets run from the first to the last here, nor while a write's alias table is in force
+/// ([`alias_identity`]).
 /// Asked only once `f` has raised.
 pub(crate) fn yq_map_values_runs_later_members(f: &Expr, in_write_rhs: bool) -> bool {
     !in_write_rhs
