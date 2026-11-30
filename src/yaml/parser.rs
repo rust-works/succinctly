@@ -756,6 +756,9 @@ struct Parser<'a, const HAS_CR: bool> {
     /// [`Self::first_marker_line_start`]'s answer, found on first use: it is asked once for every block a
     /// blank line detaches before the first node.
     first_document_marker: core::cell::OnceCell<Option<usize>>,
+    /// With [`Self::yq_no_head`], the first document's `---` line holds a comment, which
+    /// [`Self::record_marker_comment`] recorded (#8201).
+    first_marker_comment: bool,
 }
 
 impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
@@ -843,6 +846,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             leading_run_from: 0,
             yq_no_head: false,
             first_document_marker: core::cell::OnceCell::new(),
+            first_marker_comment: false,
             #[cfg(debug_assertions)]
             wrapper_slots: Vec::with_capacity(estimated_opens),
             #[cfg(debug_assertions)]
@@ -1148,11 +1152,12 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// is left at the end of its line when the comment is recorded.
     ///
     /// The first document's marker counts only with [`Self::yq_no_head`] (a head-slurping stream's
-    /// leading marker is its header's). A marker with lines above it, and a later document's, count
-    /// only when comment lines and then content follow, with no blank line: across a blank line, or
-    /// in a document with no content, yq keeps the comment on the document where one under the
-    /// marker goes to the node or document before, or to the content's foot. A marker line that ends
-    /// in `\r` keeps its comment out, as before: go-yaml reads a blank line after a comment there.
+    /// leading marker is its header's), and then keeps the lines around it on the node's head (see
+    /// [`Self::take_block_under_first_marker_as_foot`]). A later document's counts only when comment
+    /// lines and then content follow, with no blank line: across a blank line, or in a document with
+    /// no content, yq keeps the comment on the document where one under the marker goes to the
+    /// document before. A marker line that ends in `\r` keeps its comment out, as before: go-yaml
+    /// reads a blank line after a comment there.
     fn record_marker_comment(&mut self) {
         if self.peek() != Some(b'#') {
             return;
@@ -1166,14 +1171,13 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         }
         let counts = if self.documents_started == 1 {
             self.yq_no_head
-                && (self.first_marker_line_start() == Some(0)
-                    || self.content_follows_marker_comment())
         } else {
             self.yq_mode && self.content_follows_marker_comment()
         };
         if !counts {
             return;
         }
+        self.first_marker_comment |= self.documents_started == 1;
         let start = self.pos;
         self.skip_to_eol();
         self.record_comment_line(start, self.pos, 0, Some(false));
@@ -2227,7 +2231,13 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// marker, and any block after the first under it, stays pending as the node's head. A marker at the
     /// very start leaves yq the block as the head. Returns whether the rule applied; when it did not,
     /// nothing was moved.
+    ///
+    /// A comment on that marker's line keeps the whole run the node's head (#8201): `# c1` / `--- # c` /
+    /// `# c2` / blank / `a: 1` is `c1`, `c`, `c2` on the head.
     fn take_block_under_first_marker_as_foot(&mut self) -> bool {
+        if self.first_marker_comment {
+            return false;
+        }
         let Some(marker) = self.first_marker_line_start().filter(|&at| at > 0) else {
             return false;
         };
