@@ -120,7 +120,10 @@ fn from_yaml_reads_the_first_document_before_the_refused_text_8239() -> Result<(
         let json = serde_json::to_string(text)?;
         run_yq_stdin("from_yaml", &json, &["-p=json", "-o=json", "-I0"])
     };
-    for line in ["foo", "- a", "? x", "]", ",", "{a", "a: b: c"] {
+    for line in [
+        "foo", "- a", "? x", "]", ",", "{a", "a: b: c", "!t x", "!<x>", "&b x", "*a", "'q' x",
+        "\"q\"", "|-",
+    ] {
         let text = format!("a\n--- |\n{line}\n");
         assert_eq!(from_yaml(&text)?, ("\"a\"\n".to_string(), 0), "{text:?}");
     }
