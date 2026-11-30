@@ -120,24 +120,24 @@ fn a_later_files_blank_line_is_not_printed_under_unwrap_scalar_false_8201() -> R
     )
 }
 
-/// `-i` writes the line into the file as yq does; a file after the first, which yq's `-i` over several
-/// files leaves as it was (it writes every result to the first), keeps the bytes it had.
+/// A known difference: `-i` keeps the bytes main writes, with no empty line (yq writes `# h` and an
+/// empty line). yq's `-i` over several files writes every result to the first and leaves a file as it
+/// was when a later one fails to read, where `succinctly yq` writes each file before reading the
+/// next, so the line would change a file yq does not write.
 #[test]
-fn inplace_writes_an_empty_documents_line_8201() -> Result<()> {
-    let ran = run(&["-i", WRAP], ".", &["# h\n"])?;
-    assert_eq!(
-        (ran.code, ran.after[0].as_str()),
-        (Some(0), "# h\n\n"),
-        "{}",
-        ran.err
-    );
-    let ran = run(&["-i", "-N", WRAP], ".", &["---\n"])?;
-    assert_eq!(
-        (ran.code, ran.after[0].as_str()),
-        (Some(0), "\n"),
-        "{}",
-        ran.err
-    );
+fn inplace_keeps_mains_bytes_8201() -> Result<()> {
+    for (flags, text) in [
+        (&["-i", WRAP][..], "# h\n"),
+        (&["-i", "-N", WRAP][..], "---\n"),
+    ] {
+        let ran = run(flags, ".", &[text])?;
+        assert_eq!(
+            (ran.code, ran.after[0].as_str()),
+            (Some(0), text),
+            "{}",
+            ran.err
+        );
+    }
     for later in ["# h\n---\n", "---\n---\n", "---\n# h\n"] {
         let ran = run(&["-i", WRAP], ".", &[A, later])?;
         assert_eq!(
@@ -147,7 +147,31 @@ fn inplace_writes_an_empty_documents_line_8201() -> Result<()> {
             ran.err
         );
     }
+    // yq fails on the second file and writes neither.
+    let ran = run(&["-i", WRAP], ".", &["# h\n", "[\n"])?;
+    assert_eq!(
+        (ran.code, ran.after[0].as_str()),
+        (Some(1), "# h\n"),
+        "{}",
+        ran.err
+    );
     Ok(())
+}
+
+/// The first document's `---` comment with no content after it stays its foot, as in yq, after a
+/// byte-order mark and under `--header-preprocess=false` (it is not the content's head).
+#[test]
+fn an_empty_first_documents_marker_comment_stays_its_foot_8201() -> Result<()> {
+    check(&[], "head_comment", &["\u{feff}--- # c\n"], "\n")?;
+    check(
+        &["--header-preprocess=false"],
+        "head_comment",
+        &["--- # c\n"],
+        "\n",
+    )?;
+    check(&[], "foot_comment", &["\u{feff}--- # c\n"], "c\n")?;
+    check(&[], ".b = 3", &["\u{feff}--- # c\n"], "b: 3\n# c\n")?;
+    check(&["ea"], "head_comment", &[A, "--- # c\n"], "\n\n")
 }
 
 /// A later file's `---` document with a comment keeps the header route (#8154), whose lines print

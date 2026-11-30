@@ -1152,7 +1152,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// is left at the end of its line when the comment is recorded.
     ///
     /// The first document's marker counts only with [`Self::yq_no_head`] (a head-slurping stream's
-    /// leading marker is its header's), and then keeps the lines around it on the node's head (see
+    /// leading marker is its header's) and content in its document (yq keeps the comment of an
+    /// empty one as its foot), and then keeps the lines around it on the node's head (see
     /// [`Self::take_block_under_first_marker_as_foot`]). A later document's counts only when comment
     /// lines and then content follow, with no blank line: across a blank line, or in a document with
     /// no content, yq keeps the comment on the document where one under the marker goes to the
@@ -1174,7 +1175,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         let item_with_a_comment =
             matches!(lead, Some((_, Some(line))) if Self::is_item_with_a_comment(line));
         let counts = if self.documents_started == 1 {
-            self.yq_no_head
+            self.yq_no_head && matches!(lead, Some((_, Some(_))))
         } else {
             self.yq_mode && matches!(lead, Some((false, Some(_))))
         };

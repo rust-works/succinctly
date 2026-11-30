@@ -1241,11 +1241,11 @@ thread_local! {
     /// [`gather_input_sources`], cleared when a run starts, and read by [`file_index_scope_for`].
     static EMPTY_DOCUMENT_RUN: Cell<bool> = const { Cell::new(false) };
     /// Whether a document with no content of the file being printed prints no empty line of its own
-    /// under `--unwrapScalar=false` (#8201), cleared when a run starts: a later file of an
-    /// `--eval-all` run ([`glue_leading_marker_for`]), whose such document took the header route
-    /// only to print its comments (#8154), and an `-i` file after the first, which yq does not write
-    /// (its `-i` over several files writes every result to the first), so its bytes stay as main
-    /// wrote them.
+    /// under `--unwrapScalar=false` (#8201), set when a run starts: a later file of an `--eval-all`
+    /// run ([`glue_leading_marker_for`]), whose such document took the header route only to print
+    /// its comments (#8154), and every file of an `-i` run, which keeps the bytes main wrote. yq's
+    /// `-i` over several files writes every result to the first and leaves a file alone when a
+    /// later one fails to read, where `succinctly yq` writes each file before reading the next.
     static NO_WRAPPED_EMPTY_LINE: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -15361,7 +15361,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     // `-n` reads nothing, so it has no file to name. Held for the whole run:
     // each per-file loop below picks its own entry.
     EMPTY_DOCUMENT_RUN.with(|run| run.set(false));
-    NO_WRAPPED_EMPTY_LINE.with(|later| later.set(false));
+    NO_WRAPPED_EMPTY_LINE.with(|cell| cell.set(args.inplace));
     let _file_names_scope = jq::enter_file_names_scope(if args.null_input {
         Vec::new()
     } else if input_files.is_empty() {
@@ -17688,7 +17688,6 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             // #5721: entered once the file is read, which is when the run learns whether
             // its document is the synthesized empty one (that has no file to name).
             let _file_index_scope = file_index_scope_for(file_index);
-            NO_WRAPPED_EMPTY_LINE.with(|cell| cell.set(file_index > 0));
             // #8172: where this file's documents start in `--doc`'s run-wide count.
             let first_doc_of_file = global_doc_index;
             let (input_bytes, format, front_matter_body) =
@@ -18314,7 +18313,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             let later = input_sources
                 .get(file_idx)
                 .is_some_and(|source| !glue_leading_marker_for(args.eval_all, source.4));
-            NO_WRAPPED_EMPTY_LINE.with(|cell| cell.set(later));
+            NO_WRAPPED_EMPTY_LINE.with(|cell| cell.set(later || args.inplace));
             // Per-file `OutputConfig` (#978/#1398's `json_sourced_floats`,
             // #1493's `Auto` resolution) -- both need this specific
             // source's own `InputFormat`, not the invocation-wide default,
