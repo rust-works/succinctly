@@ -1975,6 +1975,27 @@ impl<'c, 'e> Vm<'c, 'e> {
                 let v = self.it.jv_get(&c, &code.consts[*k as usize])?;
                 self.push(v)?;
             }
+            Insn::Insert => {
+                let input = self.data.pop();
+                let v = self.data.pop();
+                let k = self.data.pop();
+                let object = self.data.pop();
+                let OwnedValue::String(mut name) = k else {
+                    return Err(raise_msg(EvalError::cannot_use_as_object_key(&k)));
+                };
+                let OwnedValue::Object(mut map) = object else {
+                    return Err(unsupported("an object constructor over a non-object"));
+                };
+                // `jv_object_set` stores the key `jv` itself, as the leaf's constructor does
+                // (#7401); an object a live fork point still reaches was popped as a copy, which
+                // the insert copies first (`jv_object_set` on a shared object).
+                name.promote();
+                map.insert_shared(name, v);
+                let built = OwnedValue::Object(map);
+                self.check_built(&built)?;
+                self.push(built)?;
+                self.push(input)?;
+            }
             Insn::Raise => {
                 let v = self.data.pop();
                 return Err(Raise::Error(EvalError::from_value(v)));
