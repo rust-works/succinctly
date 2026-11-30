@@ -4322,8 +4322,11 @@ An `--eval-all` assignment whose right side raises over the whole list raises th
 A document without a target is skipped, as in yq: `.r = error("x")` over `5` / `---` / `6` prints both documents as they are.
 Since [#8149](https://github.com/rust-works/succinctly/issues/8149) that holds for a left side that selects nothing too, as in yq: `select(.b == 9).r = error("x")` over `b: 2` / `---` / `b: 3` prints both documents, and `.zz[] = (.b | key | error(.))` there prints both with the `zz: []` the left side creates, where both raised here before.
 A left side that answers a node without a path (`(.b | tag) = error("x")`, `(.a | parent) = error("x")`) has a target in yq, which raises, and still raises here.
-Since [#8199](https://github.com/rust-works/succinctly/issues/8199) a left side that reads through a missing key with `..` before it selects nothing creates that key as `null`, as in yq: `(.zz | .. | select(. == 1)) = error("x")` over `b: 2` / `---` / `b: 3` prints both documents with `zz: null`, where it printed them without it here, and `(.zz[] | select(. == 1)) = (.b | key | error(.))` there prints both with `zz: []`, where it raised `b`.
-`|=` there still creates nothing: `(.zz | .. | select(. == 1)) |= error("x")` prints both documents without `zz: null` here.
+A left side that reads through a missing key before it selects nothing creates that key as `null` in yq and not here, as the same assignment with a right side that does not raise already did: `(.zz | .. | select(. == 1)) = error("x")` over `b: 2` / `---` / `b: 3` prints both documents with `zz: null` in yq and without it here.
+Since [#8199](https://github.com/rust-works/succinctly/issues/8199) that holds for a `select` after an iteration over a missing key under a right side that reads path context too: `(.zz[] | select(. == 1)) = (.b | key | error(.))` over `b: 2` / `---` / `b: 3` prints both documents with `zz: []`, as in yq, where it raised `b`.
+That skip is taken only by `--eval-all`'s own assignment over the list, and only for a left side whose every `select` tests the value alone (`.`, fields, indexes, literals, comparisons, arithmetic, `and`, `or`, `not`), which the documents' owned copies can answer.
+Without `--eval-all` the same assignment still raises `b` where yq prints `zz: []`: a later document's right side can answer here where yq raises (`(.zz[] | select(. == 1)) = (.b | key | error(.))` over `zz: {a: 1}` raises `aborted` in yq and answers here), so the skip would hide that raise.
+Inside a collect it still raises too (`[(.zz[] | select(. == 1)) = (.b | key | error(.))] | .[0]` over `b: 2` under `--eval-all` raises `b` here and is `b: 2` in yq, which creates nothing there), as does a `select` on a node's metadata or position (`select(tag == "!!int")`).
 A left side that answers a node without a path does not create the key it reads through, which yq creates: `(.c | tag) = 5` over `b: 2` is `b: 2` / `c: null` in yq and `b: 2` here, so `(.c | tag) = (.c | error(.))` over `b: 2` / `---` / `b: 3` raises `null` in yq and prints both documents here ([#8199](https://github.com/rust-works/succinctly/issues/8199)).
 A left side that cannot be taken raises its own error before the right side's, wherever its document stands: `.r.x = (.b | error(.))` over `b: 2` / `---` / `r: [1]` and over `r: [1]` / `---` / `b: 2` raises `Cannot index array with string "x"` here and `cannot index array with 'x'` in yq (the first order raised `2` here before #8116).
 Since [#8148](https://github.com/rust-works/succinctly/issues/8148) a key rename's and a metadata write's `=` raise the list's error too: `(.b | key) = ([.b] | .[1] | . - "x")` and `.b line_comment = ([.b] | .[1] | . - "x")` over `b: 2` / `---` / `b: 3` raise `!!int cannot be added to !!str` in both, where the first renamed `b` to `x` in each document and the second printed both documents before.
@@ -4565,8 +4568,6 @@ Two consequences worth naming:
   Also unchanged: `|=` (`(.zz | select(.)) |= 5` on `{}` is `{}` here and `{"zz":null}` in yq, as the walked steps are not created
   by the update route), and a path that walks through an alias (`(.b.p | select(.)) = 1` on `b: *x` creates `p` on the anchor's
   node in yq; the shortcut declines while an alias table is installed, so the previous route runs).
-  Since [#8199](https://github.com/rust-works/succinctly/issues/8199) the shortcut is taken where the right side reads the node's position too (`(.zz[] | select(. == 1)) = (.b | key | error(.))` on `b: 2` is `b: 2` / `zz: []`, where it raised `b`).
-  It is also taken for a `..` as the last step before the first `select`, with the steps before it created: `(.zz | .. | select(. == 1)) = error("x")` on `b: 2` is `b: 2` / `zz: null`, where it raised `x`, and `= 5` there left out `zz: null`.
 - A right side that reads the assignment's **own target** still diverges, because
   succinctly has no node identity (the same limitation the anchor/alias section above
   records). Real yq's right-side candidates are pointers into the document, so writing
@@ -7903,7 +7904,6 @@ document came from, where yq writes the result into the first file. A file holdi
 break is a document and is read as one, except where `--eval-all` reads none
 ([#8127](#--eval-all-reads-no-document-from-a-later-comment-only-file-8127)). A write to a comment-only file prints the write without the comment,
 where yq keeps it above (`# c` / `a: 1`).
-Since [#8199](https://github.com/rust-works/succinctly/issues/8199) an assignment whose left side selects nothing reads no right side, but not under `-i` over several files without `--eval-all`, where a file that answers would be written even after another file raised: there it raises as before (`-i '(.zz[] | select(. == 1)) = (.b | key | error(.))'` over `b: 2` and `b: 3` raises `b`, where yq writes both documents into the first file).
 
 An empty or whitespace-only JSON input is the same document ([#5478](https://github.com/rust-works/succinctly/issues/5478)), not a JSON `null`.
 Space, tab, line feed and carriage return are whitespace to yq's JSON reader, so `printf '  \n' | yq -p=json .` prints a blank line and `[.]` prints `-`.
