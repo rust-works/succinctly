@@ -1,16 +1,17 @@
 //! #8140: yq reads `(.a, .t | key) = "q"` as `.a, (.t | key)` (a pipe binds tighter than `,`) and
-//! both writes `.a` and renames `t`. The key branches of such a comma were dropped. With a scalar
-//! literal on the right, each value branch is now written and each key branch renamed, a branch
-//! through a slice writing nothing (yq writes to its copy of the slice). Every yq row is a live yq
-//! v4.53.3 capture, run over a file and over stdin; the rows yq answers differently keep the
-//! answer they had before, which writes the value branches only.
+//! both writes `.a` and renames `t`. The key branches of such a comma were dropped. Where every
+//! branch is a plain chain of fields, indexes and slices and the right side is a string, number or
+//! boolean literal, each key branch is now renamed and each value branch written, a branch through
+//! a slice changing nothing (yq writes to its copy of the slice). Every yq row is a live yq v4.53.3
+//! capture, run over a file and over stdin; the shapes the split is not exact for keep the answer
+//! they had before, which writes the value branches only.
 
 use std::io::Write;
 
 use anyhow::Result;
 use tempfile::NamedTempFile;
 
-use crate::{run_yq_file, run_yq_stdin};
+use crate::{run_yq_file, run_yq_stdin, run_yq_stdin_with_stderr};
 
 /// Sequences of mappings, two scalars and a flow mapping.
 const DOC: &str = "s:\n  - a: 1\n    b: 2\n  - a: 3\nt: 2\nu: 3\nm: {x: 1, y: 2}\n";
@@ -49,9 +50,9 @@ fn check(rows: &[(&str, &str, &[&str], &str)]) -> Result<()> {
     Ok(())
 }
 
-/// Value branches through slices, plain members and the root's own members, in either order, with
-/// `=` and `|=` and every kind of scalar literal: the plain value branches are written, the key
-/// branches renamed, and a branch through a slice changes nothing, as in yq.
+/// Value branches through slices and plain members, the root's own members and items, in either
+/// order, with `=` and `|=`, over documents, `eval-all` and comments: each key branch is renamed and
+/// each value branch written, as in yq.
 #[test]
 fn test_mixed_comma_writes_values_and_renames_keys_8140() -> Result<()> {
     check(&[
@@ -63,13 +64,7 @@ fn test_mixed_comma_writes_values_and_renames_keys_8140() -> Result<()> {
         ("(.s[0:1], .t | key) = \"q\"", DOC, JSON, "{\"s\":[{\"a\":1,\"b\":2},{\"a\":3}],\"q\":2,\"u\":3,\"m\":{\"x\":1,\"y\":2}}\n"),
         ("(.s[0:1][0].a, .t | key) |= \"q\"", DOC, JSON, "{\"s\":[{\"a\":1,\"b\":2},{\"a\":3}],\"q\":2,\"u\":3,\"m\":{\"x\":1,\"y\":2}}\n"),
         ("(.s[0].a, .t | key) = \"q\"", DOC, JSON, "{\"s\":[{\"a\":\"q\",\"b\":2},{\"a\":3}],\"q\":2,\"u\":3,\"m\":{\"x\":1,\"y\":2}}\n"),
-        ("(.t, .t | key) = \"q\"", DOC, JSON, "{\"s\":[{\"a\":1,\"b\":2},{\"a\":3}],\"q\":\"q\",\"u\":3,\"m\":{\"x\":1,\"y\":2}}\n"),
-        ("(.t | key, .t) = \"q\"", DOC, JSON, "{\"s\":[{\"a\":1,\"b\":2},{\"a\":3}],\"q\":\"q\",\"u\":3,\"m\":{\"x\":1,\"y\":2}}\n"),
-        ("(.m | key, .m.x) = \"q\"", DOC, JSON, "{\"s\":[{\"a\":1,\"b\":2},{\"a\":3}],\"t\":2,\"u\":3,\"q\":{\"x\":\"q\",\"y\":2}}\n"),
-        ("(.m.x, .m | key) = \"q\"", DOC, JSON, "{\"s\":[{\"a\":1,\"b\":2},{\"a\":3}],\"t\":2,\"u\":3,\"q\":{\"x\":\"q\",\"y\":2}}\n"),
-        ("(.m, .m.x | key) = \"q\"", DOC, JSON, "{\"s\":[{\"a\":1,\"b\":2},{\"a\":3}],\"t\":2,\"u\":3,\"m\":\"q\"}\n"),
         ("(.u, .t | key) = 7", DOC, JSON, "{\"s\":[{\"a\":1,\"b\":2},{\"a\":3}],\"7\":2,\"u\":7,\"m\":{\"x\":1,\"y\":2}}\n"),
-        ("(.u, .t | key) = null", DOC, JSON, "{\"s\":[{\"a\":1,\"b\":2},{\"a\":3}],\"null\":2,\"u\":null,\"m\":{\"x\":1,\"y\":2}}\n"),
         ("(.u, .t | key) = true", DOC, JSON, "{\"s\":[{\"a\":1,\"b\":2},{\"a\":3}],\"true\":2,\"u\":true,\"m\":{\"x\":1,\"y\":2}}\n"),
         ("(.u, .t | key) = 1.5", DOC, JSON, "{\"s\":[{\"a\":1,\"b\":2},{\"a\":3}],\"1.5\":2,\"u\":1.5,\"m\":{\"x\":1,\"y\":2}}\n"),
         ("(.t | key, .m.x | key) = \"q\"", DOC, JSON, "{\"s\":[{\"a\":1,\"b\":2},{\"a\":3}],\"q\":2,\"u\":3,\"m\":{\"q\":1,\"y\":2}}\n"),
@@ -77,147 +72,124 @@ fn test_mixed_comma_writes_values_and_renames_keys_8140() -> Result<()> {
         ("(.n.s[0:1][0].a, .t | key) = \"q\"", DOC, JSON, "{\"s\":[{\"a\":1,\"b\":2},{\"a\":3}],\"q\":2,\"u\":3,\"m\":{\"x\":1,\"y\":2},\"n\":{\"s\":null}}\n"),
         ("(.s[5:6][0].a, .t | key) = \"q\"", DOC, JSON, "{\"s\":[{\"a\":1,\"b\":2},{\"a\":3}],\"q\":2,\"u\":3,\"m\":{\"x\":1,\"y\":2}}\n"),
         ("(.u, (.s[0:1][0].a | key), .t | key) = \"q\"", DOC, JSON, "{\"s\":[{\"a\":1,\"b\":2},{\"a\":3}],\"q\":2,\"u\":\"q\",\"m\":{\"x\":1,\"y\":2}}\n"),
-    ])
-}
-
-/// A sequence at the root: an index names an item, and a key branch a member of one.
-#[test]
-fn test_mixed_comma_over_a_sequence_8140() -> Result<()> {
-    check(&[
-        (
-            "(.[0].a, .[1].c | key) = \"q\"",
-            SEQ,
-            JSON,
-            "[{\"a\":\"q\",\"b\":2},{\"q\":3}]\n",
-        ),
-        (
-            "(.[0:1][0].a, .[1].c | key) = \"q\"",
-            SEQ,
-            JSON,
-            "[{\"a\":1,\"b\":2},{\"q\":3}]\n",
-        ),
-        (
-            "(.[0], .[1].c | key) = \"q\"",
-            SEQ,
-            JSON,
-            "[\"q\",{\"q\":3}]\n",
-        ),
-        (
-            "(.[-1:][0].c, .[0].b | key) = \"q\"",
-            SEQ,
-            JSON,
-            "[{\"a\":1,\"q\":2},{\"c\":3}]\n",
-        ),
-    ])
-}
-
-/// Comments stay where they were, the renamed key's with it, as yq keeps them.
-#[test]
-fn test_mixed_comma_keeps_the_presentation_8140() -> Result<()> {
-    check(&[
+        ("(.m, .m.x, .t | key) = \"q\"", DOC, JSON, "{\"s\":[{\"a\":1,\"b\":2},{\"a\":3}],\"q\":2,\"u\":3,\"m\":\"q\"}\n"),
+        ("(.[0].a, .[1].c | key) = \"q\"", SEQ, JSON, "[{\"a\":\"q\",\"b\":2},{\"q\":3}]\n"),
+        ("(.[0:1][0].a, .[1].c | key) = \"q\"", SEQ, JSON, "[{\"a\":1,\"b\":2},{\"q\":3}]\n"),
+        ("(.[0], .[1].c | key) = \"q\"", SEQ, JSON, "[\"q\",{\"q\":3}]\n"),
+        ("(.[-1:][0].c, .[0].b | key) = \"q\"", SEQ, JSON, "[{\"a\":1,\"q\":2},{\"c\":3}]\n"),
         ("(.s[0:1][0].a, .t | key) = \"q\"", COMMENTED, &[], "# head\ns:\n  - a: 1 # ca\n  - a: 3\nq: 2 # ct\nu: 3 # cu\nm:\n  x: 1 # cx\n  y: 2\n"),
         ("(.s[0:1][0].a, .t | key) |= \"q\"", COMMENTED, &[], "# head\ns:\n  - a: 1 # ca\n  - a: 3\nq: 2 # ct\nu: 3 # cu\nm:\n  x: 1 # cx\n  y: 2\n"),
         ("(.u, .m.x | key) = \"q\"", COMMENTED, &[], "# head\ns:\n  - a: 1 # ca\n  - a: 3\nt: 2 # ct\nu: q # cu\nm:\n  q: 1 # cx\n  y: 2\n"),
         ("(.t | key, .s[-1:][0].a) = \"q\"", COMMENTED, &[], "# head\ns:\n  - a: 1 # ca\n  - a: 3\nq: 2 # ct\nu: 3 # cu\nm:\n  x: 1 # cx\n  y: 2\n"),
         ("(.n.s[0:1][0].a, .t | key) = \"q\"", COMMENTED, &[], "# head\ns:\n  - a: 1 # ca\n  - a: 3\nq: 2 # ct\nu: 3 # cu\nm:\n  x: 1 # cx\n  y: 2\nn:\n  s: null\n"),
-        ("(.s[0:1][0].a, .s[0:1][0].a | key, .t | key) = \"q\"", COMMENTED, &[], "# head\ns:\n  - a: 1 # ca\n  - a: 3\nq: 2 # ct\nu: 3 # cu\nm:\n  x: 1 # cx\n  y: 2\n"),
+        ("(.s[0:1][0].a, .t | key) = \"q\"", MULTI, &[], "s:\n  - a: 1\nq: 2\n---\ns:\n  - a: 3\nq: 4\n"),
+        ("(.s[0:1][0].a, .t | key) = \"q\"", MULTI, EA, "s:\n  - a: 1\nq: 2\n---\ns:\n  - a: 3\nq: 4\n"),
+        ("(.a, .t | key) = \"q\"", "a: 1\nt: 2\n", &[], "a: q\nq: 2\n"),
     ])
 }
 
-/// Every document, and `eval-all`, rename each document's member.
-#[test]
-fn test_mixed_comma_over_documents_8140() -> Result<()> {
-    check(&[
-        (
-            "(.s[0:1][0].a, .t | key) = \"q\"",
-            MULTI,
-            &[],
-            "s:\n  - a: 1\nq: 2\n---\ns:\n  - a: 3\nq: 4\n",
-        ),
-        (
-            "(.s[0:1][0].a, .t | key) = \"q\"",
-            MULTI,
-            EA,
-            "s:\n  - a: 1\nq: 2\n---\ns:\n  - a: 3\nq: 4\n",
-        ),
-    ])
-}
-
-/// Shapes the split cannot make exactly keep the earlier answer, the value branches written and
-/// the keys left: a right side that is not a literal (yq evaluates it once per target, against
-/// the document the earlier targets left), a value branch that iterates, selects, has a negative
-/// index or stands under another, a name another member already has (yq keeps both entries), a
-/// slice's own key, and a member the document lacks (yq creates it where the comma reaches it).
-/// yq answers each differently.
+/// Shapes the split is not exact for keep the earlier answer, the value branches written and the
+/// keys left (yq answers most of them differently): a right side that is not a string, number or
+/// boolean literal (`.t`, `"k_" + .`, `null`, `~`), a branch that iterates, selects or has a
+/// negative index, a key branch whose path begins a value branch's (`(.t, .t | key)`), a value
+/// branch under the new name (`(.q, .t | key) = "q"`), a name another member already has (yq keeps
+/// both entries), a slice's own key, a member the document lacks (yq creates it where the comma
+/// reaches it), a document with an alias, a target after `.. | select(..)` (written once over the
+/// whole list, #6860), and a slice write and a rename written as separate stages, which do not carry
+/// the renamed key's comment.
 #[test]
 fn test_mixed_comma_keeps_the_earlier_answer_where_the_split_is_not_exact_8140() -> Result<()> {
     check(&[
+        ("(.t, .t | key) = \"q\"", DOC, JSON, "{\"s\":[{\"a\":1,\"b\":2},{\"a\":3}],\"t\":\"q\",\"u\":3,\"m\":{\"x\":1,\"y\":2}}\n"),
+        ("(.t | key, .t) = \"q\"", DOC, JSON, "{\"s\":[{\"a\":1,\"b\":2},{\"a\":3}],\"t\":\"q\",\"u\":3,\"m\":{\"x\":1,\"y\":2}}\n"),
+        ("(.m | key, .m.x) = \"q\"", DOC, JSON, "{\"s\":[{\"a\":1,\"b\":2},{\"a\":3}],\"t\":2,\"u\":3,\"m\":{\"x\":\"q\",\"y\":2}}\n"),
+        ("(.m.x, .m | key) = \"q\"", DOC, JSON, "{\"s\":[{\"a\":1,\"b\":2},{\"a\":3}],\"t\":2,\"u\":3,\"m\":{\"x\":\"q\",\"y\":2}}\n"),
+        ("(.m, .m.x | key) = \"q\"", DOC, JSON, "{\"s\":[{\"a\":1,\"b\":2},{\"a\":3}],\"t\":2,\"u\":3,\"m\":\"q\"}\n"),
+        ("(.u, .t | key) = null", DOC, JSON, "{\"s\":[{\"a\":1,\"b\":2},{\"a\":3}],\"t\":2,\"u\":null,\"m\":{\"x\":1,\"y\":2}}\n"),
+        ("(.u, .m.x | key, .m.y | key) |= \"r\"", DOC, JSON, "{\"s\":[{\"a\":1,\"b\":2},{\"a\":3}],\"t\":2,\"u\":\"r\",\"m\":{\"x\":1,\"y\":2}}\n"),
         ("(.u, .t | key) = .t", DOC, JSON, "{\"s\":[{\"a\":1,\"b\":2},{\"a\":3}],\"t\":2,\"u\":2,\"m\":{\"x\":1,\"y\":2}}\n"),
         ("(.u, .t | key) |= \"k_\" + .", DOC, JSON, "{\"s\":[{\"a\":1,\"b\":2},{\"a\":3}],\"t\":2,\"u\":\"k_3\",\"m\":{\"x\":1,\"y\":2}}\n"),
         ("(.m[], .t | key) = \"q\"", DOC, JSON, "{\"s\":[{\"a\":1,\"b\":2},{\"a\":3}],\"t\":2,\"u\":3,\"m\":{\"x\":\"q\",\"y\":\"q\"}}\n"),
         ("(.s[-1].a, .t | key) = \"q\"", DOC, JSON, "{\"s\":[{\"a\":1,\"b\":2},{\"a\":\"q\"}],\"t\":2,\"u\":3,\"m\":{\"x\":1,\"y\":2}}\n"),
-        ("(.m, .m.x, .t | key) = \"q\"", DOC, JSON, "{\"s\":[{\"a\":1,\"b\":2},{\"a\":3}],\"t\":2,\"u\":3,\"m\":\"q\"}\n"),
         ("(.u, .t | key) = \"m\"", DOC, JSON, "{\"s\":[{\"a\":1,\"b\":2},{\"a\":3}],\"t\":2,\"u\":\"m\",\"m\":{\"x\":1,\"y\":2}}\n"),
         ("(.t | key, .u | key) = \"q\"", DOC, JSON, "{\"s\":[{\"a\":1,\"b\":2},{\"a\":3}],\"t\":2,\"u\":3,\"m\":{\"x\":1,\"y\":2}}\n"),
         ("(.u, .s[0:1] | key) = \"q\"", DOC, JSON, "{\"s\":[{\"a\":1,\"b\":2},{\"a\":3}],\"t\":2,\"u\":\"q\",\"m\":{\"x\":1,\"y\":2}}\n"),
         ("(.m.new | key, .u) = \"q\"", DOC, JSON, "{\"s\":[{\"a\":1,\"b\":2},{\"a\":3}],\"t\":2,\"u\":\"q\",\"m\":{\"x\":1,\"y\":2}}\n"),
         ("(.u, .m.x | key) = \"y\"", DOC, JSON, "{\"s\":[{\"a\":1,\"b\":2},{\"a\":3}],\"t\":2,\"u\":\"y\",\"m\":{\"x\":1,\"y\":2}}\n"),
         ("(.u | select(. == 3), .t | key) = \"q\"", DOC, JSON, "{\"s\":[{\"a\":1,\"b\":2},{\"a\":3}],\"t\":2,\"u\":\"q\",\"m\":{\"x\":1,\"y\":2}}\n"),
-        ("(.u, .m.x | key, .m.y | key) |= \"r\"", DOC, JSON, "{\"s\":[{\"a\":1,\"b\":2},{\"a\":3}],\"t\":2,\"u\":\"r\",\"m\":{\"x\":1,\"y\":2}}\n"),
+        ("(.s[0:1][0].a, .s[0:1][0].a | key, .t | key) = \"q\"", COMMENTED, &[], "# head\ns:\n  - a: 1 # ca\n  - a: 3\nt: 2 # ct\nu: 3 # cu\nm:\n  x: 1 # cx\n  y: 2\n"),
+        (".s[0:1][0].a = \"q\" | (.t | key) = \"q\"", COMMENTED, &[], "# head\ns:\n  - a: 1 # ca\n  - a: 3\nq: 2\nu: 3 # cu\nm:\n  x: 1 # cx\n  y: 2\n"),
+        (".s[0:1] |= \"x\" | (.t | key) = \"q\"", COMMENTED, &[], "# head\ns:\n  - a: 1 # ca\n  - a: 3\nq: 2\nu: 3 # cu\nm:\n  x: 1 # cx\n  y: 2\n"),
+        (".n.s[0:1] = \"x\" | (.t | key) = \"q\"", COMMENTED, &[], "# head\ns:\n  - a: 1 # ca\n  - a: 3\nq: 2\nu: 3 # cu\nm:\n  x: 1 # cx\n  y: 2\nn:\n  s: null\n"),
+        ("(.t, .x.a | key) = \"q\"", ALIAS, &[], "x: &x {a: 1}\nr: *x\nt: q\n"),
+        ("(.t, .r.a | key) = \"q\"", ALIAS, &[], "x: &x {a: 1}\nr: *x\nt: q\n"),
+        ("(.a, .[] | select(. == \"q\") | key) = \"q\"", "a: 1\nt: 2\n", &[], "a: q\nt: 2\n"),
+        ("(.a, (select(.a == \"q\") | .t) | key) = \"q\"", "a: 1\nt: 2\n", &[], "a: q\nt: 2\n"),
+        ("((.[] | key), .m.x) |= \"t\"", "{}\n", &[], "m:\n  x: t\n"),
+        (".. | select(tag == \"!!map\") | (.a, .t | key) = \"q\"", ALIAS, &[], "x:\n  a: q\nr:\n  a: q\nt: 2\na: q\na: q\n"),
+        (".. | select(tag == \"!!map\") | (.a, .t | key) = \"q\"", "m: {a: 1, t: 2}\n", &[], "m:\n  a: q\n  t: 2\na: q\na: q\nt: 2\n"),
+        (".. | select(tag == \"!!map\") | (.a, .t) = \"q\"", "m: {a: 1, t: 2}\n", &[], "m:\n  a: q\n  t: q\na: q\nt: q\na: q\nt: q\n"),
+        ("((.m[] | key), .zz | key, .m.y) = 1", "m: {x: 1}\nzz: 2\n", &[], "m: {x: 1, y: 1}\nzz: 2\n"),
+        ("with(.m; (.[] | key, .m) = \"q\")", "m: {x: 1}\n", &[], "m: {x: 1, m: q}\n"),
+        ("(.u, .t | key) = ~", "t: 2\nu: 3\n", &[], "t: 2\nu: null\n"),
+        ("(.u, .t | key) = null", "t: 2\nu: 3\n", &[], "t: 2\nu: null\n"),
+        ("(.q, .t | key) = \"q\"", "t: 2\nu: 3\n", &[], "t: 2\nu: 3\nq: q\n"),
     ])
 }
 
-/// A document with an alias keeps the earlier answer: a rename here reaches the anchor's member
-/// through a copy, where yq renames the anchor's own member (`x: &x {q: 1}`).
+/// An error resolving a target is raised, as before the split, and a file rewritten in place is
+/// left as it was.
 #[test]
-fn test_mixed_comma_with_an_alias_keeps_the_earlier_answer_8140() -> Result<()> {
-    check(&[
-        (
-            "(.t, .x.a | key) = \"q\"",
-            ALIAS,
-            &[],
-            "x: &x {a: 1}\nr: *x\nt: q\n",
-        ),
-        (
-            "(.t, .r.a | key) = \"q\"",
-            ALIAS,
-            &[],
-            "x: &x {a: 1}\nr: *x\nt: q\n",
-        ),
-    ])
-}
-
-/// A file rewritten in place gets yq's bytes, and one the split leaves gets the earlier bytes.
-#[test]
-fn test_mixed_comma_in_place_8140() -> Result<()> {
-    for (filter, want) in [
-        (
-            "(.s[0:1][0].a, .t | key) = \"q\"",
-            "# head\ns:\n  - a: 1 # ca\n  - a: 3\nq: 2 # ct\nu: 3 # cu\nm:\n  x: 1 # cx\n  y: 2\n",
-        ),
-        (
-            "(.u, .t | key) = \"m\"",
-            "# head\ns:\n  - a: 1 # ca\n  - a: 3\nt: 2 # ct\nu: m # cu\nm:\n  x: 1 # cx\n  y: 2\n",
-        ),
+fn test_mixed_comma_raises_the_targets_errors_8140() -> Result<()> {
+    for (filter, input) in [
+        ("(.m[] | key, .a) = \"q\"", "a: 1 # c\nt: 2\n"),
+        (".m | (.[] | key, .s[0].a) |= 1", "# keep me\na: 1\nt: 2\n"),
+        ("(.t | key, .t | key) = \"q\"", "- 1\n- 2\n"),
+        ("(.m[] | key, .m.x | key) = \"t\"", "{}\n"),
+        ("(.s.x, .s[0:1] | key) = \"q\"", "s: [1]\nt: 2\n"),
     ] {
-        let mut file = NamedTempFile::new()?;
-        file.write_all(COMMENTED.as_bytes())?;
-        let path = file.path().to_str().expect("utf-8 temp path");
-        let (out, code) = run_yq_file(filter, path, &["-i"])?;
-        assert_eq!((out.as_str(), code), ("", 0), "{filter}");
-        assert_eq!(std::fs::read_to_string(path)?, want, "{filter}");
+        let (out, _, code) = run_yq_stdin_with_stderr(filter, input, &[])?;
+        assert_eq!((out.as_str(), code), ("", 1), "{filter} over {input:?}");
     }
     Ok(())
 }
 
-/// A slice write and a rename written as two stages are not a split comma target: the renamed
-/// key's comment is not carried, as before (yq keeps `# ct`). Only the stages the split makes
-/// are replayed past a slice.
+/// A file rewritten in place gets yq's bytes where the split renames, keeps the earlier bytes where
+/// it does not, and is left as it was where the target raises.
 #[test]
-fn test_separate_slice_write_and_rename_keep_the_earlier_presentation_8140() -> Result<()> {
-    check(&[
-        (".s[0:1][0].a = \"q\" | (.t | key) = \"q\"", COMMENTED, &[], "# head\ns:\n  - a: 1 # ca\n  - a: 3\nq: 2\nu: 3 # cu\nm:\n  x: 1 # cx\n  y: 2\n"),
-        (".s[0:1] |= \"x\" | (.t | key) = \"q\"", COMMENTED, &[], "# head\ns:\n  - a: 1 # ca\n  - a: 3\nq: 2\nu: 3 # cu\nm:\n  x: 1 # cx\n  y: 2\n"),
-        (".n.s[0:1] = \"x\" | (.t | key) = \"q\"", COMMENTED, &[], "# head\ns:\n  - a: 1 # ca\n  - a: 3\nq: 2\nu: 3 # cu\nm:\n  x: 1 # cx\n  y: 2\nn:\n  s: null\n"),
-    ])
+fn test_mixed_comma_in_place_8140() -> Result<()> {
+    for (filter, input, code_want, want) in [
+        (
+            "(.s[0:1][0].a, .t | key) = \"q\"",
+            "# head\ns:\n  - a: 1 # ca\n  - a: 3\nt: 2 # ct\nu: 3 # cu\nm:\n  x: 1 # cx\n  y: 2\n",
+            0,
+            "# head\ns:\n  - a: 1 # ca\n  - a: 3\nq: 2 # ct\nu: 3 # cu\nm:\n  x: 1 # cx\n  y: 2\n",
+        ),
+        (
+            "(.u, .t | key) = \"m\"",
+            "# head\ns:\n  - a: 1 # ca\n  - a: 3\nt: 2 # ct\nu: 3 # cu\nm:\n  x: 1 # cx\n  y: 2\n",
+            0,
+            "# head\ns:\n  - a: 1 # ca\n  - a: 3\nt: 2 # ct\nu: m # cu\nm:\n  x: 1 # cx\n  y: 2\n",
+        ),
+        (
+            ".m | (.[] | key, .s[0].a) |= 1",
+            "# keep me\na: 1\nt: 2\n",
+            1,
+            "# keep me\na: 1\nt: 2\n",
+        ),
+        (
+            "(.m[] | key, .a) = \"q\"",
+            "a: 1 # c\nt: 2\n",
+            1,
+            "a: 1 # c\nt: 2\n",
+        ),
+    ] {
+        let mut file = NamedTempFile::new()?;
+        file.write_all(input.as_bytes())?;
+        let path = file.path().to_str().expect("utf-8 temp path");
+        let (_, code) = run_yq_file(filter, path, &["-i"])?;
+        assert_eq!(code, code_want, "{filter}");
+        assert_eq!(std::fs::read_to_string(path)?, want, "{filter}");
+    }
+    Ok(())
 }
