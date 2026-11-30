@@ -44953,21 +44953,29 @@ pub(crate) fn yq_assign_rhs_unused<S: EvalSemantics>(path_expr: &Expr, input: &O
         .all(|path| yq_assign_classify(path, input).rhs_unused())
 }
 
-/// Whether #8199's route is on, set by [`set_yq_unread_rhs_routes`]. A process-wide cell, not a
+/// Whether #8199's route is on: only while `assign_together` (`eval_generic`) runs each
+/// document of an `--eval-all` assignment ([`enter_unread_rhs_scope`]). A process-wide cell, not a
 /// `thread_local!`: the evaluator may run on a worker thread with a larger native stack (ADR-0025).
-static YQ_UNREAD_RHS_ROUTES: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(true);
+static YQ_UNREAD_RHS_ROUTE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 
-/// Turn #8199's assignment route on or off for every later yq-mode run (on by default).
-///
-/// The route is the owned identity pipe's skip of a right side whose left side selects nothing
-/// (`yq_assign_rhs_skipped`).
-///
-/// The CLI turns it off for `-i` over several files without `--eval-all`: there each file is
-/// written back on its own even after another file raised, where yq writes no file, so a document
-/// that answers through it would write a file yq leaves.
-pub fn set_yq_unread_rhs_routes(enabled: bool) {
-    YQ_UNREAD_RHS_ROUTES.store(enabled, core::sync::atomic::Ordering::Relaxed);
+/// Restores the route's previous state when dropped.
+pub(crate) struct UnreadRhsScope(bool);
+
+impl Drop for UnreadRhsScope {
+    fn drop(&mut self) {
+        YQ_UNREAD_RHS_ROUTE.store(self.0, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Turn #8199's route on until the guard drops. Only `--eval-all`'s assignment over the whole list
+/// takes it: there a document with a target raises the list's error, so a document answered
+/// through it never hides another document's raise. Without `--eval-all` a later document's right
+/// side can answer here where yq raises (`.zz.a = (.b | error(.))` over `zz: {a: 1}` raises
+/// `aborted` in yq), and inside a collect or a binding yq creates nothing (`[(.zz[] | select(. ==
+/// 1)) = 5] | .[0]` is `b: 2` under `--eval-all`), so both keep main's route.
+pub(crate) fn enter_unread_rhs_scope() -> UnreadRhsScope {
+    UnreadRhsScope(YQ_UNREAD_RHS_ROUTE.swap(true, core::sync::atomic::Ordering::Relaxed))
 }
 
 /// Whether yq never reads the right side of an assignment to the dynamic `path_expr` over `input`
@@ -44981,7 +44989,7 @@ pub(crate) fn yq_assign_rhs_skipped<S: EvalSemantics>(
     input: &OwnedValue,
 ) -> bool {
     S::TAG == EvalTag::Yq
-        && YQ_UNREAD_RHS_ROUTES.load(core::sync::atomic::Ordering::Relaxed)
+        && YQ_UNREAD_RHS_ROUTE.load(core::sync::atomic::Ordering::Relaxed)
         && needs_path_prepass(path_expr)
         && yq_assign_path_is_tracked(path_expr)
         && !needs_path_context(path_expr)

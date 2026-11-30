@@ -15577,10 +15577,6 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     }
     // #8174: decided on the program as written, before the `-o` encoder is piped on.
     let _alias_refusal = jq::enter_alias_refusal_scope(&program.expr);
-    // #8199: `-i` over several files without `--eval-all` writes each file back on its own, even
-    // after another file raised (yq writes none), so the route that answers an assignment whose
-    // left side selects nothing stays off there: such a run raises as before.
-    jq::set_yq_unread_rhs_routes(!(args.inplace && !args.eval_all && input_files.len() > 1));
     // #8181: `-e` reads a printed node by yq's rule when the program only navigates, decided before
     // the `-o` encoder is piped on. Under `-i`, not over several files without `--eval-all` (a match
     // writes each file back to itself, where yq writes every result into the first file), and not
