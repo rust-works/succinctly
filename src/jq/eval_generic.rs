@@ -22672,6 +22672,17 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
     cursor: Option<V::Cursor>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
+    // #8210: a yq source with a union or a `with_dtf` in it, under a body that reads where a node
+    // stands, binds its values at the positions yq gives them.
+    if S::TAG == EvalTag::Yq {
+        if let Some(root) = cursor {
+            if let Some(flow) =
+                yq_each_as_over_list::<S, V>(expr, var, body, &value, optional, root, sink)
+            {
+                return flow;
+            }
+        }
+    }
     // #3856: whether the bound node may be left undecoded. Asked once per
     // bind, and not at all for a bind in yq mode.
     //
@@ -22788,6 +22799,160 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
         );
     }
     flow
+}
+
+/// [`each_as_generic`] in yq mode for a body that reads where a node stands, over a source of the
+/// one shape [`yq_bind_shape`] admits (#8210): navigation, then one computed stage, a union of such
+/// stages, or a `with_dtf` around either. Where an `as` is a stage of a pipe that reads a position,
+/// the owned identity pipe binds it ([`owned_identity_bind_values`]); this is the same bind for an
+/// `as` evaluated on its own, as the body of a collect or an object entry is, or the whole program,
+/// which bound a computed value at no position: over `x: [[1, 2, 3]]`,
+/// `.x[0] | [(.[] | . + 1) as $v | $v | path]` is `[["x",0,0],["x",0,1],["x",0,2]]` in yq, as
+/// `.x[0] | (.[] | . + 1) as $v | $v | path` already was here, and
+/// `[.x[] | [(.[] | with_dtf("2006"; ., . + 1)) as $v | $v | path]]` gives `. + 1` the positions
+/// of the nodes it was made from.
+///
+/// The source runs once, on the source's own route: the navigation to the nodes it stands on, then
+/// each branch over every one of them, branch-major as the context-list walk runs a union (a
+/// single stage is run node by node, and its values bound as they come, as before). Every value
+/// is bound exactly as [`each_as_generic`] binds it, a document node as the node it is; the only
+/// change is that a value a branch computed from a node (`. + 1`, `[.]`) stands at that node,
+/// where it stood nowhere. `None` leaves the bind to [`each_as_generic`]: a body that reads no
+/// position or reads the variable other than by `path` or `key`
+/// ([`yq_body_reads_only_var_position`]), any other source, and navigation that lands on no node
+/// or on a missing key, which reads nothing but the document, so running it again there has no effect.
+///
+/// Its own function, so [`each_as_generic`]'s frame does not grow (see
+/// [`each_as_empty_source_generic`]).
+#[inline(never)]
+fn yq_each_as_over_list<S: EvalSemantics, V: DocumentValue>(
+    source: &Expr,
+    var: &str,
+    body: &Expr,
+    value: &V,
+    optional: bool,
+    root: V::Cursor,
+    sink: &mut dyn Sink<V>,
+) -> Option<Flow> {
+    if is_plain_navigation(source) || !needs_path_context(body) {
+        return None;
+    }
+    let mut flat: Vec<Expr> = Vec::new();
+    yq_flatten_pipe_stages(owned_identity_body_stages(source), &mut flat);
+    let shape = yq_bind_shape(&flat)?;
+    if !yq_body_reads_only_var_position(body, var) {
+        return None;
+    }
+    // #2650: the source reads under the read-only absent-key rule and the body does not.
+    let source_scope = super::eval::yq_as_source_scope::<S>();
+    let mut nodes: Vec<V::Cursor> = Vec::new();
+    if shape.head == 0 {
+        nodes.push(root);
+    } else {
+        let head = Expr::pipe(flat[..shape.head].to_vec());
+        let mut on_nodes = true;
+        let flow =
+            eval_each_generic::<S, V>(&head, value.clone(), optional, Some(root), &mut |item| {
+                match item {
+                    GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
+                        nodes.push(c);
+                        Demand::Continue
+                    }
+                    _ => {
+                        on_nodes = false;
+                        Demand::Stop
+                    }
+                }
+            });
+        if !on_nodes || !matches!(flow, Flow::Exhausted) {
+            return None;
+        }
+    }
+    if nodes.is_empty() {
+        return None;
+    }
+    let layout = match shape.layout {
+        Some(layout) => Some(scope_layout::<S, V>(layout, optional).ok()?),
+        None => None,
+    };
+    drop(source_scope);
+    let reads_var = super::eval::as_body_reads_var(body, var);
+    let mut bind = |bound: OwnedValue, origin: Option<BindOrigin>| -> Flow {
+        let substituted = if reads_var.reads {
+            Cow::Owned(substitute_bound_var_from::<S>(
+                source, body, var, &bound, origin,
+            ))
+        } else {
+            Cow::Borrowed(body)
+        };
+        eval_each_generic::<S, V>(&substituted, value.clone(), optional, Some(root), sink)
+    };
+    // A union's values are all made before any body runs, as the walk makes them; a single stage
+    // binds each value as it comes.
+    let mut made: Vec<BoundValue> = Vec::new();
+    let mut ended: Option<Flow> = None;
+    let mut run = || {
+        for leaf in &shape.leaves {
+            for &node in &nodes {
+                let mut take = |item: GenericItem<V>| -> Demand {
+                    let (bound, origin) = match generic_item_into_owned_with_origin::<V, S>(item) {
+                        Ok(pair) => pair,
+                        Err(control) => {
+                            ended = Some(Flow::Escaped(control)); // patchcov: coverage tolerate-line reason="unreachable from the yq runner: a node the navigation reached decoded already, and `. + 1` or `[.]` of it is an owned value (#8210)"
+                            return Demand::Stop; // patchcov: coverage tolerate-line reason="unreachable from the yq runner: a node the navigation reached decoded already, and `. + 1` or `[.]` of it is an owned value (#8210)"
+                        }
+                    };
+                    let origin = origin.or_else(|| yq_bind_leaf_origin(leaf, &node));
+                    if shape.union {
+                        made.push((bound, origin));
+                        return Demand::Continue;
+                    }
+                    match bind(bound, origin) {
+                        Flow::Exhausted => Demand::Continue,
+                        other => {
+                            ended = Some(other);
+                            Demand::Stop
+                        }
+                    }
+                };
+                // `.` hands on the node itself, as the walk hands it on: bound as the node, the
+                // way [`each_as_generic`] binds a node its source reached.
+                let flow = if matches!(unwrap_paren(leaf), Expr::Identity) {
+                    take(GenericItem::OneCursor(node));
+                    Flow::Exhausted
+                } else {
+                    eval_each_generic::<S, V>(leaf, node.value(), optional, Some(node), &mut take)
+                };
+                if let Some(flow) = ended.take() {
+                    return flow;
+                }
+                if !matches!(flow, Flow::Exhausted) {
+                    return flow;
+                }
+            }
+        }
+        Flow::Exhausted
+    };
+    #[cfg(feature = "std")]
+    let flow = match layout {
+        Some(layout) => super::yq_datetime::with_layout(layout, &mut run),
+        None => run(),
+    };
+    #[cfg(not(feature = "std"))]
+    let flow = {
+        let _ = layout;
+        run()
+    };
+    if !matches!(flow, Flow::Exhausted) {
+        return Some(flow);
+    }
+    for (bound, origin) in made {
+        match bind(bound, origin) {
+            Flow::Exhausted => {}
+            other => return Some(other),
+        }
+    }
+    Some(Flow::Exhausted)
 }
 
 /// What [`each_as_generic`] does when yq's `as` source bound nothing: the source
@@ -26695,6 +26860,34 @@ fn scope_over_list<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
     cur: &core::cell::Cell<YqContextTag>,
 ) -> Result<Vec<YqContextItem<V>>, Flow> {
+    let layout = scope_layout::<S, V>(layout, optional)?;
+    let mut flat: Vec<Expr> = Vec::new();
+    yq_flatten_pipe_stages(core::slice::from_ref(body), &mut flat);
+    #[cfg(feature = "std")]
+    {
+        super::yq_datetime::with_layout(layout, || {
+            collect_yq_context::<S, V>(&flat, context, optional, cur)
+        })
+        .map_err(Flow::Escaped)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        // `yq_scope_stage` answers no call without `std`.
+        let _ = (layout, flat, context, cur);
+        Err(Flow::Escaped(Control::Error(EvalError::new(
+            "with_dtf requires the std feature",
+        ))))
+    }
+}
+
+/// The layout text a `with_dtf` scope runs its body under ([`scope_over_list`], #8076): the
+/// layout read once, over a stand-in (it reads no node, [`yq_scope_stage`]), and its first
+/// answer's text. An error in the layout is `could not get date time format: ...`, as the per-node
+/// call reports it.
+fn scope_layout<S: EvalSemantics, V: DocumentValue>(
+    layout: &Expr,
+    optional: bool,
+) -> Result<String, Flow> {
     let date_time_format = |e: EvalError| {
         Flow::Escaped(Control::Error(EvalError::new(format!(
             "could not get date time format: {e}"
@@ -26722,26 +26915,9 @@ fn scope_over_list<S: EvalSemantics, V: DocumentValue>(
         // patchcov: coverage end
     };
     let first = generic_item_into_owned::<V, S>(first.to_generic_item()).map_err(Flow::Escaped)?;
-    let layout = yq_scalar_text::<S>(&first)
+    Ok(yq_scalar_text::<S>(&first)
         .map(Cow::into_owned)
-        .unwrap_or_default();
-    let mut flat: Vec<Expr> = Vec::new();
-    yq_flatten_pipe_stages(core::slice::from_ref(body), &mut flat);
-    #[cfg(feature = "std")]
-    {
-        super::yq_datetime::with_layout(layout, || {
-            collect_yq_context::<S, V>(&flat, context, optional, cur)
-        })
-        .map_err(Flow::Escaped)
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        // `yq_scope_stage` answers no call without `std`.
-        let _ = (layout, flat, context, cur);
-        Err(Flow::Escaped(Control::Error(EvalError::new(
-            "with_dtf requires the std feature",
-        ))))
-    }
+        .unwrap_or_default())
 }
 
 /// An operand of a list-stage operator (`//`, `and`, `or`) read over the whole context list: the
@@ -48520,6 +48696,18 @@ fn owned_identity_bind_values<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
 ) -> (Vec<BoundValue>, Option<Control>) {
     let stages = owned_identity_body_stages(bind);
+    // #8210: a yq source with a union or a `with_dtf` in it binds over the list, in yq's order.
+    if S::TAG == EvalTag::Yq && yq_bind_source_splits(stages) && yq_bind_walks_over_list(stages) {
+        if let Some(placed) =
+            yq_bind_values_over_list::<S, V>(stages, vec![(value.clone(), id.clone())], optional)
+        {
+            let bound = placed
+                .into_iter()
+                .map(|(v, vid)| (v, Some(bind_origin_of_identity(&vid, false))))
+                .collect();
+            return (bound, None);
+        }
+    }
     if owned_identity_pipe_supported(stages) {
         let navigated = is_plain_navigation(bind);
         let mut pairs: Vec<BoundValue> = Vec::new();
@@ -48551,6 +48739,268 @@ fn owned_identity_bind_values<S: EvalSemantics, V: DocumentValue>(
         owned_identity_values::<S>(&resolved, value, optional, &id.root_witness());
     let control = control.or_else(|| escaped.into_inner());
     (values.into_iter().map(|v| (v, None)).collect(), control)
+}
+
+/// The values a yq `as` source binds, each with the position it stands at, when the source holds a
+/// union or a `with_dtf` (#8210).
+///
+/// yq evaluates a source as it does any pipe, over a list: a union runs each branch over the whole
+/// list it is given, and `with_dtf(L; E)` sets the layout and runs `E` over that list
+/// (`withDateTimeFormat`, `operator_datetime.go`, v4.53.3). Every value keeps the position yq gives
+/// it: a node its own, `. + 1` and `[.]` the position of the node they were made from, a literal
+/// none. Over `x: [[1, 2, 3]]`, `[.x[] | [(.[] | with_dtf("2006"; ., . + 1)) as $v | $v | path]]`
+/// is `[[["x",0,0],["x",0,1],["x",0,2],["x",0,0],["x",0,1],["x",0,2]]]` in yq, and so is the same
+/// source without the `with_dtf`. The context-list walk keeps yq's order but hands on a computed
+/// value with no position (`[]`), and the owned identity pipe keeps the positions but runs a union
+/// once per node (`["x",0,0],["x",0,0],...`), so neither answered it.
+///
+/// This walks the source's stages as [`eval_yq_context_pipe`] does, over a list of placed values:
+/// the stages up to the first union or `with_dtf` (the head) through the owned identity pipe, one
+/// value at a time, each branch or the body under the layout over the list the head left, and the
+/// stages after it over the list that made. `None` when the walk would not answer as yq does, and
+/// the caller keeps its own route: a list that comes out empty (the walk's empty-context rule,
+/// #6943, re-emits a literal there), and any escape (the walk drops what a union made before one,
+/// where the per-node routes hand it on). [`yq_bind_walks_over_list`] is its static gate.
+fn yq_bind_values_over_list<S: EvalSemantics, V: DocumentValue>(
+    stages: &[Expr],
+    inputs: Vec<(OwnedValue, OwnedIdentity<V>)>,
+    optional: bool,
+) -> Option<Vec<(OwnedValue, OwnedIdentity<V>)>> {
+    let mut flat: Vec<Expr> = Vec::new();
+    yq_flatten_pipe_stages(stages, &mut flat);
+    let at = yq_bind_split_at(&flat);
+    let head = at.map_or(&flat[..], |at| &flat[..at]);
+    let list = if head.is_empty() {
+        inputs
+    } else {
+        let mut list: Vec<(OwnedValue, OwnedIdentity<V>)> = Vec::new();
+        for (value, id) in inputs {
+            let flow = eval_owned_identity_stages::<S, V>(
+                head,
+                Cow::Owned(value),
+                id,
+                optional,
+                OwnedIdentityTail::Pairs(&mut |v, vid| {
+                    list.push((v.into_owned(), vid));
+                    Flow::Exhausted
+                }),
+            );
+            if !matches!(flow, Flow::Exhausted) {
+                return None;
+            }
+        }
+        list
+    };
+    if list.is_empty() {
+        return None;
+    }
+    let Some(at) = at else {
+        return Some(list);
+    };
+    let produced = match &flat[at] {
+        Expr::Comma(branches) => {
+            let mut united = Vec::new();
+            for branch in branches {
+                united.extend(yq_bind_values_over_list::<S, V>(
+                    core::slice::from_ref(branch),
+                    list.clone(),
+                    optional,
+                )?);
+            }
+            united
+        }
+        stage => yq_bind_scope_over_list::<S, V>(stage, list, optional)?,
+    };
+    yq_bind_values_over_list::<S, V>(&flat[at + 1..], produced, optional)
+}
+
+/// [`yq_bind_values_over_list`] for a `with_dtf` stage ([`yq_bind_split_scope`]): its body over
+/// the list, under the layout [`scope_layout`] reads, as [`scope_over_list`] runs it.
+fn yq_bind_scope_over_list<S: EvalSemantics, V: DocumentValue>(
+    stage: &Expr,
+    list: Vec<(OwnedValue, OwnedIdentity<V>)>,
+    optional: bool,
+) -> Option<Vec<(OwnedValue, OwnedIdentity<V>)>> {
+    let (layout, body) = yq_bind_split_scope(stage)?;
+    let layout = scope_layout::<S, V>(layout, optional).ok()?;
+    #[cfg(feature = "std")]
+    {
+        super::yq_datetime::with_layout(layout, || {
+            yq_bind_values_over_list::<S, V>(core::slice::from_ref(body), list, optional)
+        })
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        // `yq_bind_split_scope` answers no call without `std`.
+        let _ = (layout, body, list);
+        None
+    }
+}
+
+/// A `with_dtf(LAYOUT; E)` a yq `as` source runs as its body over the list
+/// ([`yq_bind_values_over_list`], #8210), with its layout and body: any call whose layout reads no
+/// node ([`yq_layout_reads_no_node`]), as yq runs every one over its context list. A body with no
+/// union in it answers the same once per node, so unlike [`yq_scope_stage`] this asks nothing of
+/// the body: splitting there is what places a literal in it at no position, as yq does
+/// (`with_dtf("2006"; "a")` has no path), where the call as one stage stands at its input.
+fn yq_bind_split_scope(stage: &Expr) -> Option<(&Expr, &Expr)> {
+    let Expr::Builtin(Builtin::WithDtf(layout, body)) = unwrap_paren(stage) else {
+        return None;
+    };
+    (cfg!(feature = "std") && yq_layout_reads_no_node(layout)).then_some((&**layout, &**body))
+}
+
+/// Where [`yq_bind_values_over_list`] splits a flat stage list: its first union or
+/// [`yq_bind_split_scope`].
+fn yq_bind_split_at(flat: &[Expr]) -> Option<usize> {
+    flat.iter()
+        .position(|stage| matches!(stage, Expr::Comma(_)) || yq_bind_split_scope(stage).is_some())
+}
+
+/// The static gate of [`yq_bind_values_over_list`] (#8210): a source of [`yq_bind_shape`]'s shape
+/// whose navigation cannot land on a missing key, which the context-list walk leaves to the
+/// path-context route.
+fn yq_bind_walks_over_list(stages: &[Expr]) -> bool {
+    let mut flat: Vec<Expr> = Vec::new();
+    yq_flatten_pipe_stages(stages, &mut flat);
+    yq_bind_shape(&flat).is_some_and(|shape| !head_can_yield_absent(&flat[..shape.head]))
+}
+
+/// Whether `body` reads `$var` only as `$var | path` or `$var | key` (#8210): the one use of a
+/// value [`yq_each_as_over_list`] places that reads nothing but its position. A body that hands the
+/// value itself on would print it, and default YAML output that holds a computed value is printed
+/// from copies, flow style, quotes, anchors and tags gone (on main as well, for
+/// `(.x[0][] | (., [.])) as $v | $v`): the computed values such a bind adds would take the
+/// presentation of the nodes beside them. A `parent` climbs from a computed value through the
+/// owned identity pipe, which hands on a copy of the node it lands on. Both keep their bind.
+fn yq_body_reads_only_var_position(body: &Expr, var: &str) -> bool {
+    let is_var = |e: &Expr| matches!(unwrap_paren(e), Expr::Var(name) if name == var);
+    let mut placed: Vec<*const Expr> = Vec::new();
+    !crate::jq::walk::search_subexpr(body, &mut |e| {
+        if let Expr::Pipe(stages) = e {
+            for pair in stages.windows(2) {
+                if is_var(&pair[0])
+                    && matches!(
+                        unwrap_paren(&pair[1]),
+                        Expr::Builtin(Builtin::PathNoArg | Builtin::Key)
+                    )
+                {
+                    placed.push(unwrap_paren(&pair[0]) as *const Expr);
+                }
+            }
+        }
+        match e {
+            Expr::Var(name) if name == var && !placed.contains(&(e as *const Expr)) => {
+                crate::jq::walk::Visit::Found
+            }
+            _ => crate::jq::walk::Visit::Descend,
+        }
+    })
+}
+
+/// Whether the stages of a yq `as` source hold a union or a `with_dtf`, through parentheses and
+/// nested pipes: the allocation-free first question [`owned_identity_bind_values`] asks before
+/// [`yq_bind_shape`].
+fn yq_bind_source_splits(stages: &[Expr]) -> bool {
+    stages.iter().any(|stage| match unwrap_paren(stage) {
+        Expr::Comma(_) => true,
+        Expr::Pipe(inner) => yq_bind_source_splits(inner),
+        other => yq_bind_split_scope(other).is_some(),
+    })
+}
+
+/// The one shape of yq `as` source #8210 binds at yq's positions ([`yq_bind_shape`]).
+struct YqBindShape<'a> {
+    /// How many leading stages are navigation (`.`, `.a`, `.[0]`, `.[]`).
+    head: usize,
+    /// The layout of the `with_dtf` around the rest, if one is.
+    layout: Option<&'a Expr>,
+    /// The branches of the union, or the one stage, each a [`yq_bind_leaf`].
+    leaves: Vec<&'a Expr>,
+    /// Whether the leaves are a union's branches, run branch-major over the nodes.
+    union: bool,
+}
+
+/// The sources #8210 binds at yq's positions: navigation, then one [`yq_bind_leaf`] or a union of
+/// them, either one alone or as the body of a `with_dtf` whose layout reads no node, with at least
+/// one leaf that computes a value. That is every shape whose values and positions are known
+/// without a list walk: a leaf hands on its node, stands nowhere, or stands at the node it was
+/// made from, and has no effect and no stage of its own over the list. Anything else keeps its
+/// route.
+fn yq_bind_shape(flat: &[Expr]) -> Option<YqBindShape<'_>> {
+    let head = flat
+        .iter()
+        .take_while(|stage| {
+            matches!(
+                unwrap_paren(stage),
+                Expr::Identity | Expr::Field(_) | Expr::Index { .. } | Expr::Iterate
+            )
+        })
+        .count();
+    let [rest] = &flat[head..] else {
+        return None;
+    };
+    let (layout, rest) = match yq_bind_split_scope(rest) {
+        Some((layout, body)) => (Some(layout), yq_bind_one_stage(body)?),
+        None => (None, rest),
+    };
+    let (leaves, union) = match unwrap_paren(rest) {
+        Expr::Comma(branches) => (
+            branches
+                .iter()
+                .map(yq_bind_one_stage)
+                .collect::<Option<Vec<_>>>()?,
+            true,
+        ),
+        other => (vec![other], false),
+    };
+    (leaves.iter().all(|leaf| yq_bind_leaf(leaf))
+        && leaves.iter().any(|leaf| yq_bind_leaf_computes(leaf)))
+    .then_some(YqBindShape {
+        head,
+        layout,
+        leaves,
+        union,
+    })
+}
+
+/// `expr` as one stage: through parentheses and a pipe of one stage.
+fn yq_bind_one_stage(expr: &Expr) -> Option<&Expr> {
+    match unwrap_paren(expr) {
+        Expr::Pipe(stages) if stages.len() == 1 => yq_bind_one_stage(&stages[0]),
+        Expr::Pipe(_) => None,
+        other => Some(other),
+    }
+}
+
+/// A stage of a [`YqBindShape`]: `.`, a literal, an arithmetic of `.` and a literal (`. + 1`),
+/// or `[.]`.
+fn yq_bind_leaf(stage: &Expr) -> bool {
+    matches!(unwrap_paren(stage), Expr::Identity | Expr::Literal(_)) || yq_bind_leaf_computes(stage)
+}
+
+/// A [`yq_bind_leaf`] that computes a value standing at the node it was made from: `. + 1` (yq's
+/// result is a copy of its left node) and `[.]`.
+fn yq_bind_leaf_computes(stage: &Expr) -> bool {
+    match unwrap_paren(stage) {
+        Expr::Arithmetic { left, right, .. } => {
+            matches!(unwrap_paren(left), Expr::Identity)
+                && matches!(unwrap_paren(right), Expr::Literal(_))
+        }
+        Expr::Array(inner) => matches!(unwrap_paren(inner), Expr::Identity),
+        _ => false,
+    }
+}
+
+/// Where a value a [`yq_bind_leaf`] computed from `node` stands, when its own route placed it
+/// nowhere: at `node`, as yq places `. + 1` and `[.]`. A literal stands nowhere.
+///
+/// The value is named by the node itself ([`bind_origin_of_cursor`]), which the body reads only
+/// for its position ([`yq_body_reads_only_var_position`]): `path` and `key` then answer from the
+/// node as they do for a bound node, on the cursor route, where an owned-identity origin would
+/// read them by materializing the whole input once per value.
+fn yq_bind_leaf_origin<C: DocumentCursor>(leaf: &Expr, node: &C) -> Option<BindOrigin> {
+    yq_bind_leaf_computes(leaf).then(|| bind_origin_of_cursor(node))
 }
 
 /// An `as` stage inside the owned identity pipe (#2563).
