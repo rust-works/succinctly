@@ -26888,8 +26888,41 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
     // has been tried: no document is written when it is.
     let mut list_raises = false;
     let mut written: Vec<YqContextItem<V>> = vec_with_capacity(context.len());
+    // #8149: the assignment with `.` for its right side, for a document whose left side selects
+    // nothing: it names no path and answers no value, neither raising. yq evaluates no right side
+    // for it, so the list's error is not this document's to raise; it is the document as its left
+    // side leaves it (`.zz[]` creates `zz: []`, `(.c | select(.))` creates `c: null`), which this
+    // run answers. A left side that answers a node without a path (`(.b | tag)`, `(.a | parent)`)
+    // has a target in yq, which raises, and one with an effect or one that reads the input state
+    // could select differently when run again: both keep the route they had.
+    let untargeted = list_error
+        .as_ref()
+        .filter(|_| !left_side_has_an_effect(path))
+        .map(|_| assignment_of_identity(stage));
     for (item, took) in context.iter().zip(created) {
         let alone = alone_of(item);
+        let without_target = |paths: Option<bool>| {
+            let untargeted = untargeted
+                .as_ref()
+                .filter(|_| took && paths == Some(false))?;
+            let selects_nothing = collect_yq_context::<S, V>(
+                core::slice::from_ref(path),
+                core::slice::from_ref(&alone),
+                false,
+                cur,
+            )
+            .is_ok_and(|values| values.is_empty());
+            if !selects_nothing {
+                return None;
+            }
+            collect_yq_context::<S, V>(
+                core::slice::from_ref(untargeted),
+                core::slice::from_ref(&alone),
+                optional,
+                cur,
+            )
+            .ok()
+        };
         let _installed = match (&outputs, &list_error) {
             (Some(outputs), _) => Some(yq_together_rhs::enter(outputs.clone())),
             (None, Some(list_error)) => Some(yq_together_rhs::enter_error(list_error.clone())),
@@ -26912,31 +26945,41 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
                         // A left side the creation walk could not take raised its own error.
                         Err(own) if !took => return Err(Flow::Escaped(own)),
                         // Raised from where succinctly evaluates the right side itself, which
-                        // raises the list's error, as before #8116.
+                        // raises the list's error, as before #8116, when a target reads it.
                         Err(_) => {
-                            list_raises = true;
-                            continue;
+                            match without_target(left_side_paths::<S, V>(path, &alone, cur)) {
+                                Some(kept) => Ok(kept),
+                                None => {
+                                    list_raises = true;
+                                    continue;
+                                }
+                            }
                         }
                         Ok(results) => Ok(results),
                     }
-                } else if left_side_has_a_path::<S, V>(path, &alone, cur) {
-                    list_raises = true;
-                    continue;
                 } else {
-                    // succinctly reads a right side for some left sides that select no target
-                    // (`select(.b == 9).r`), where yq reads none: the document's own run, as
-                    // before #8116.
-                    match collect_yq_context::<S, V>(
-                        core::slice::from_ref(stage),
-                        core::slice::from_ref(&alone),
-                        optional,
-                        cur,
-                    ) {
-                        Err(_) if took => {
-                            list_raises = true;
-                            continue;
+                    let paths = left_side_paths::<S, V>(path, &alone, cur);
+                    if paths == Some(true) {
+                        list_raises = true;
+                        continue;
+                    }
+                    if let Some(kept) = without_target(paths) {
+                        Ok(kept)
+                    } else {
+                        // A left side whose paths raised, or one the creation walk could not
+                        // take: the document's own run, as before #8116.
+                        match collect_yq_context::<S, V>(
+                            core::slice::from_ref(stage),
+                            core::slice::from_ref(&alone),
+                            optional,
+                            cur,
+                        ) {
+                            Err(_) if took => {
+                                list_raises = true;
+                                continue;
+                            }
+                            other => other,
                         }
-                        other => other,
                     }
                 }
             }
@@ -26955,6 +26998,44 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
     }
 }
 
+/// Whether `path`, an assignment's left side, holds an effect or reads the input state or the
+/// clock (#8149): [`assign_together`] runs such a left side only as it did before.
+fn left_side_has_an_effect(path: &Expr) -> bool {
+    crate::jq::walk::any_subexpr(path, &mut |e| {
+        matches!(
+            e,
+            Expr::Builtin(
+                Builtin::Debug
+                    | Builtin::DebugMsg(_)
+                    | Builtin::Stderr
+                    | Builtin::Input
+                    | Builtin::Inputs
+                    | Builtin::Halt
+                    | Builtin::HaltError
+                    | Builtin::HaltErrorCode(_)
+                    | Builtin::InputLineNumber
+                    | Builtin::InputFilename
+                    | Builtin::Now
+                    | Builtin::System(..)
+            ) | Expr::NamespacedCall { .. }
+        )
+    })
+}
+
+/// `stage`, an assignment [`assign_together`] runs, with `.` for its right side (#8149).
+fn assignment_of_identity(stage: &Expr) -> Expr {
+    let mut stage = stage.clone();
+    match &mut stage {
+        Expr::Assign { value, .. }
+        | Expr::CompoundAssign { value, .. }
+        | Expr::MetaAssign { value, .. } => **value = Expr::Identity,
+        // patchcov: coverage tolerate reason="unreachable: assign_together takes only assignments (#8149)"
+        _ => unreachable!("assign_together takes only assignments"),
+        // patchcov: coverage end
+    }
+    stage
+}
+
 /// Which write [`assign_together`] runs over the list (#8148).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ListWrite {
@@ -26967,14 +27048,14 @@ enum ListWrite {
     Meta { creates_first: bool },
 }
 
-/// Whether `path`, an assignment's left side, names at least one path in `item` (#8116): yq runs
-/// the right side only for a left side with a target. A left side `path(..)` cannot follow, or one
-/// that raises, answers `false`, which keeps the document's own run.
-fn left_side_has_a_path<S: EvalSemantics, V: DocumentValue>(
+/// Whether `path`, an assignment's left side, names at least one path in `item` (#8116, #8149):
+/// yq runs the right side only for a left side with a target. A left side `path(..)` cannot
+/// follow, or one that raises, answers `None`, which keeps the document's own run.
+fn left_side_paths<S: EvalSemantics, V: DocumentValue>(
     path: &Expr,
     item: &YqContextItem<V>,
     cur: &core::cell::Cell<YqContextTag>,
-) -> bool {
+) -> Option<bool> {
     let paths = Expr::Builtin(Builtin::Path(Box::new(path.clone())));
     collect_yq_context::<S, V>(
         core::slice::from_ref(&paths),
@@ -26982,7 +27063,8 @@ fn left_side_has_a_path<S: EvalSemantics, V: DocumentValue>(
         false,
         cur,
     )
-    .is_ok_and(|found| !found.is_empty())
+    .ok()
+    .map(|found| !found.is_empty())
 }
 
 /// `del(T)` over a context list whose entries all carry `EvaluateTogether`, where every branch of
