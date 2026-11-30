@@ -1313,6 +1313,19 @@
   "exit": 0
  },
  {
+  "id": "last_over_recursion",
+  "args": [
+   "-c",
+   "-n"
+  ],
+  "filter": "def f($n): if $n == 0 then 1, 2 else f($n - 1) end; last(f(3))",
+  "route": "take",
+  "stdin": null,
+  "stdout": "2\n",
+  "stderr": "",
+  "exit": 0
+ },
+ {
   "id": "reduce_over_recursion",
   "args": [
    "-c",
@@ -1400,19 +1413,6 @@
   "route": "decline",
   "stdin": null,
   "stdout": "[\"a\"]\n",
-  "stderr": "",
-  "exit": 0
- },
- {
-  "id": "decl_last",
-  "args": [
-   "-c",
-   "-n"
-  ],
-  "filter": "def f($n): if $n == 0 then 1, 2 else f($n - 1) end; last(f(3))",
-  "route": "decline",
-  "stdin": null,
-  "stdout": "2\n",
   "stderr": "",
   "exit": 0
  },

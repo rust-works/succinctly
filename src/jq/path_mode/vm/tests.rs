@@ -739,6 +739,8 @@ fn the_router_takes_recursive_programs_and_declines_the_rest_7977() {
         "def f($n): if $n == 0 then 0 else f($n - 1) + 1 end; f(10)",
         "def f: if . > 0 then (. - 1 | f), . else . end; [5 | f]",
         "def nat: ., (. + 1 | nat); first(0 | nat | select(. > 5))",
+        // `last`, since #7977 step 7.
+        "def f($n): if $n == 0 then 1, 2 else f($n - 1) end; last(f(3))",
     ] {
         assert!(decide(&program(filter)).is_some(), "takes {filter}");
     }
@@ -746,11 +748,10 @@ fn the_router_takes_recursive_programs_and_declines_the_rest_7977() {
         // No recursive def.
         "def k(f): f * 2; [1, 2] | map(k(.))",
         "[range(10)] | add",
-        // `?//`, an input builtin, a path form, `last`.
+        // `?//`, an input builtin, a path form.
         "def f($n): if $n == 0 then [1] as [$x] ?// $x | $x else f($n - 1) end; f(2)",
         "def f($n): if $n == 0 then input else f($n - 1) end; f(2)",
         "def d($n): if $n == 0 then .a else d($n - 1) end; {a: 1} | path(d(3))",
-        "def f($n): if $n == 0 then 1, 2 else f($n - 1) end; last(f(3))",
         "def f($n): if $n == 0 then . else f($n - 1) end; {a: 1} | .a |= f(2)",
         // A call inside an object constructor or a string interpolation.
         "def f($n): if $n == 0 then 1 else f($n - 1) end; {a: f(2)}",
@@ -758,6 +759,102 @@ fn the_router_takes_recursive_programs_and_declines_the_rest_7977() {
     ] {
         assert!(decide(&program(filter)).is_none(), "declines {filter}");
     }
+}
+
+/// #7977 step 7: the machine runs `last(f)` itself, as jq 1.8.2's `gen_last_1`, which `succinctly
+/// jq` follows (#7518): 1.7.1's `reduce f as $item (null; $item)`, except that an `f` with no
+/// output answers nothing rather than the seed `null`. Each row was captured from jq 1.8.2
+/// (`/opt/homebrew/bin/jq -nc`); 1.7.1 answers the same but where it marks the seed. A call-free
+/// `last` is a leaf, which `Interp::eval` runs; step 1's narrow leaves compile it natively, and
+/// both builds answer each row.
+#[test]
+fn last_runs_on_the_machine_as_jq_does_7977() {
+    const R: &str = "def r: if false then r else . end; ";
+    for (filter, want, error) in [
+        ("[last(range(5))]", &["[4]"][..], None),
+        // 1.7.1: `[null]`, `[null,0,1]`, `[null]` and `1`.
+        ("[last(empty)]", &["[]"], None),
+        ("[range(3) | last(range(.))]", &["[0,1]"], None),
+        (
+            "def f($n): if $n == 0 then empty else f($n - 1) end; [last(f(3))]",
+            &["[]"],
+            None,
+        ),
+        ("reduce last(empty) as $x (0; . + 1)", &["0"], None),
+        // An error after an output still raises, and stops the fold.
+        (r#"[last(1, error("x"))?]"#, &["[]"], None),
+        (r#"try last(1, error("x")) catch ."#, &[r#""x""#], None),
+        (r#"last(1, error("x"), 2)"#, &[], Some("x")),
+        ("[label $o | last(1, break $o)]", &["[]"], None),
+        (
+            "def f($n): if $n == 0 then 1, 2 else f($n - 1) end; last(f(3))",
+            &["2"],
+            None,
+        ),
+        // A recursive call inside `last`, first and last of its operands.
+        (
+            "def f: if . < 3 then last(. + 1 | f, 10) else . end; 0 | f",
+            &["10"],
+            None,
+        ),
+        (
+            "def f: if . < 3 then last(10, (. + 1 | f)) else . end; 0 | f",
+            &["3"],
+            None,
+        ),
+        (
+            "def t($n): if $n <= 0 then 1 else last(t($n - 1) + t($n - 1)) end; t(10)",
+            &["1024"],
+            None,
+        ),
+        // One output, so a consumer around it sees one, and a binding inside it is still read
+        // after it (the fork point keeps `$a`'s array, so `setpath` writes a copy).
+        ("[limit(3; last(range(5)), 7)]", &["[4,7]"], None),
+        ("[first(last(range(3)), 9)]", &["[2]"], None),
+        ("last(last(1, 2), last(3, 4))", &["4"], None),
+        (
+            "[last(range(3)) as $x | $x, last(empty, $x)]",
+            &["[2,2]"],
+            None,
+        ),
+        (
+            "[foreach (1, 2) as $x (0; last(. + $x, empty))]",
+            &["[1,3]"],
+            None,
+        ),
+        (
+            "[[1,2] as $a | last($a | setpath([0]; 9)), $a]",
+            &["[[9,2],[1,2]]"],
+            None,
+        ),
+        (
+            "[1,2] as $a | [last($a | setpath([0]; 9), $a)]",
+            &["[[1,2]]"],
+            None,
+        ),
+    ] {
+        let filter = format!("{R}{filter}");
+        assert!(!declines(&filter), "takes {filter}");
+        let want = Answer {
+            error: error.map(String::from),
+            ..ok(want)
+        };
+        for build in [Build::SHIPPED, Build::NARROW] {
+            assert_eq!(
+                machine_built(SHIPPED, &filter, build),
+                Ok(want.clone()),
+                "{filter} ({build:?})"
+            );
+        }
+    }
+    // A call-free `last` is one leaf; one around a call is the machine's own code.
+    let leaf = own_instructions(&format!("{R}[last(range(5))]"));
+    assert!(!leaf.contains("JumpIfSet"), "{leaf:?}");
+    let native = own_instructions_built(&format!("{R}[last(range(5))]"), Build::NARROW);
+    assert!(native.contains("JumpIfSet"), "{native:?}");
+    let around_a_call =
+        own_instructions("def f($n): if $n == 0 then 1, 2 else f($n - 1) end; last(f(3))");
+    assert!(around_a_call.contains("JumpIfSet"), "{around_a_call:?}");
 }
 
 /// #7977 step 5: a pinned program is decided and compiled once, as its route is pinned, and every
@@ -1541,7 +1638,7 @@ fn a_range_past_its_cap_is_refused_as_the_shipped_range_is_7977() {
 }
 
 /// `repeat` keeps the shipped evaluators' two regimes (#2014): an eager one, whose consumer takes
-/// every output (`[...]`, `reduce`), is refused after `MAX_REPEAT_ROUNDS` rounds; one a consumer
+/// every output (`[...]`, `reduce`, `last`), is refused after `MAX_REPEAT_ROUNDS` rounds; one a consumer
 /// can stop (`limit`, `first`) runs unbounded, and its stream ends after
 /// `MAX_EMPTY_REPEAT_ROUNDS` rounds in a row that output nothing (`[limit(3; repeat(empty))]` is
 /// `[]` on the shipped routes; jq 1.7.1 never ends there).
@@ -1552,6 +1649,7 @@ fn repeat_keeps_the_shipped_eager_and_demand_driven_bounds_7977() {
     for filter in [
         "[repeat(1)] | length",
         "reduce repeat(1) as $x (0; . + 1)",
+        "last(repeat(1))",
         "limit(5; [repeat(1)])",
         "def f: f; [repeat(1, 2)] | length",
     ] {
