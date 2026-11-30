@@ -9248,7 +9248,16 @@ fn resolve_meta_assign_writes(
     }
     let mut out = Vec::new();
     let shares_nodes = shares_nodes();
-    resolve_pipeline_writes(&stages, root_value, true, shares_nodes, sink, &mut out).then_some(out)
+    resolve_pipeline_writes(
+        &stages,
+        root_value,
+        true,
+        true,
+        shares_nodes,
+        sink,
+        &mut out,
+    )
+    .then_some(out)
 }
 
 /// Whether `expr` asks which document or file it is on.
@@ -9305,6 +9314,9 @@ fn resolve_pipeline_writes(
     current: &OwnedValue,
     // Whether `current` is the only node of the context list the first stage sees (#8164).
     mut exact: bool,
+    // Whether no stage ahead of `stages` was run by this pass at all: inside a binding's body the
+    // stages before the binding were (#8180).
+    top: bool,
     shares_nodes: bool,
     sink: &mut ErrorSink,
     out: &mut Vec<ResolvedMetaWrite>,
@@ -9341,7 +9353,15 @@ fn resolve_pipeline_writes(
                     let body = jq::substitute_vars(body, [(var.as_str(), value)]);
                     let mut inner = Vec::new();
                     flatten_pipe_stages(&body, &mut inner);
-                    if !resolve_pipeline_writes(&inner, &current, exact, shares_nodes, sink, out) {
+                    if !resolve_pipeline_writes(
+                        &inner,
+                        &current,
+                        exact,
+                        false,
+                        shares_nodes,
+                        sink,
+                        out,
+                    ) {
                         return false;
                     }
                 }
@@ -9359,7 +9379,15 @@ fn resolve_pipeline_writes(
                 // writes right after this stage raise an `error(...)` there.
                 Some(next) if next.is_empty() => {
                     if exact {
-                        return !raise_meta_writes_over_empty_list(&stages[i + 1..], sink);
+                        // #8180: whether the stages up to this one answer here as they do with
+                        // the document's own nodes, metadata and variables.
+                        let faithful =
+                            top && !shares_nodes && stages[..=i].iter().all(|s| keeps_empty(s));
+                        return !raise_meta_writes_over_empty_list(
+                            &stages[i + 1..],
+                            faithful,
+                            sink,
+                        );
                     }
                     break;
                 }
@@ -9375,32 +9403,63 @@ fn resolve_pipeline_writes(
 }
 
 /// The metadata write right after a stage that left the context list empty (#8164), when its right
-/// side is a bare `error(<literal>)` (in parentheses or not): yq evaluates a metadata write's right
-/// side over its whole context list, an empty one included, and that call raises whatever the list
-/// holds, so the error is reported here as yq raises it. Nothing else is evaluated: the stages
-/// before were run by this pass without the document's metadata, its variables or its side
-/// effects, so any other right side could answer differently here than in the real evaluation
-/// (`($x // error("x"))`, `error(.v)`). `true` when it reported.
-fn raise_meta_writes_over_empty_list(stages: &[&Expr], sink: &mut ErrorSink) -> bool {
-    let Some(Expr::MetaAssign {
-        slot,
-        value,
-        is_update: false,
-        ..
-    }) = stages.first()
-    else {
-        return false;
+/// side is a bare `error(M)` (in parentheses or not): yq evaluates a metadata write's right side
+/// over its whole context list, an empty one included, so the error is reported here as yq raises
+/// it. Nothing else is evaluated: the stages before were run by this pass without the document's
+/// metadata, its variables or its side effects, so a right side that reads them could answer
+/// differently here than in the real evaluation (`($x // error("x"))`). `true` when it reported.
+///
+/// #8180 widens what is asked, each piece the same whatever the list holds:
+/// - stages between the empty one and the write that keep an empty list empty and run nothing
+///   ([`keeps_empty`]: navigation, `select`, and writes of a value that reads nothing but the
+///   document's values), which yq runs over the empty list before the write
+///   (`select(.z) | .b line_comment = .c | .d line_comment = error("x")`);
+/// - a message built of literals and arithmetic (`error("x" + "y")`), which is the same over any
+///   list, so it is raised whatever the stages before answer in the real evaluation;
+/// - a message that only navigates (`error(.v)`), which over the empty list answers nothing, so yq
+///   raises `aborted`; only when `faithful` (the stages up to the empty one answer here as with the
+///   document's own nodes, metadata and variables), since over a list with nodes its message is
+///   the node's value instead.
+fn raise_meta_writes_over_empty_list(
+    stages: &[&Expr],
+    faithful: bool,
+    sink: &mut ErrorSink,
+) -> bool {
+    let mut rest = stages.iter();
+    let value = loop {
+        let Some(stage) = rest.next() else {
+            return false;
+        };
+        match strip_parens(stage) {
+            Expr::MetaAssign {
+                slot,
+                value,
+                is_update: false,
+                ..
+            } if *slot != MetaSlot::KeyName
+                && matches!(strip_parens(value), Expr::Error(Some(_))) =>
+            {
+                break value;
+            }
+            other if keeps_empty(other) => {}
+            _ => return false,
+        }
     };
-    if *slot == MetaSlot::KeyName {
-        return false;
-    }
     let raise = strip_parens(value);
     let Expr::Error(Some(message)) = raise else {
+        return false; // patchcov: coverage tolerate-line reason="unreachable: the loop above breaks only on an `error(M)`"
+    };
+    let aborts;
+    let raise = if is_constant_message(message) {
+        raise
+    } else if faithful && is_pure_navigation(message) {
+        // yq's `errorOperator` raises `aborted` for a message that answers nothing, as the
+        // evaluator's `error(empty)` does under yq semantics.
+        aborts = Expr::Error(Some(Box::new(Expr::Builtin(Builtin::Empty))));
+        &aborts
+    } else {
         return false;
     };
-    if !matches!(strip_parens(message), Expr::Literal(_)) {
-        return false;
-    }
     let Ok(doc) = OwnedValue::Null
         .reindexed_without_provenance::<jq::JqSemantics>()
         .map(std::rc::Rc::new)
@@ -9412,8 +9471,60 @@ fn raise_meta_writes_over_empty_list(stages: &[&Expr], sink: &mut ErrorSink) -> 
             sink.report(DiagStyle::Yq, &e, &no_location());
             true
         }
-        // patchcov: coverage tolerate-line reason="unreachable: `error(<literal>)` always raises"
+        // patchcov: coverage tolerate-line reason="unreachable: `error(M)` of a constant or of `empty` always raises"
         _ => false,
+    }
+}
+
+/// Whether `message` is built of scalar literals, negation and arithmetic only (#8180): the same
+/// value, or the same failure, whatever the context list holds.
+fn is_constant_message(message: &Expr) -> bool {
+    match strip_parens(message) {
+        Expr::Literal(_) => true,
+        Expr::Negate(inner) => is_constant_message(inner),
+        Expr::Arithmetic { left, right, .. } => {
+            is_constant_message(left) && is_constant_message(right)
+        }
+        _ => false,
+    }
+}
+
+/// Whether a pipe stage leaves an empty context list empty in yq and runs nothing that could
+/// fail to end or act outside the value, reading only the values of the nodes it is given
+/// (#8180): navigation, `select` and `empty`, and a write (`=`, `|=`, an arithmetic update or a
+/// metadata write, a key rename included) to a navigated target of an [`inert`] value, which yq
+/// answers with its context list.
+fn keeps_empty(stage: &Expr) -> bool {
+    match strip_parens(stage) {
+        Expr::Builtin(Builtin::Empty) => true,
+        Expr::Builtin(Builtin::Select(cond)) => inert(cond),
+        Expr::Optional(inner) => keeps_empty(inner),
+        Expr::Pipe(stages) => stages.iter().all(keeps_empty),
+        Expr::MetaAssign { target, value, .. } => is_pure_navigation(target) && inert(value),
+        Expr::Assign { path, value } | Expr::CompoundAssign { path, value, .. } => {
+            is_pure_navigation(path) && inert(value)
+        }
+        Expr::Update { path, filter } => is_pure_navigation(path) && inert(filter),
+        other => is_pure_navigation(other),
+    }
+}
+
+/// Whether `expr` ends, acts on nothing outside its value and reads only the values of its input
+/// (no metadata, position or variable): navigation, literals, and comparisons, booleans and
+/// arithmetic of these, through pipes, commas, `select`, `?` and parentheses (#8180).
+fn inert(expr: &Expr) -> bool {
+    match strip_parens(expr) {
+        Expr::Literal(_) | Expr::Not | Expr::Builtin(Builtin::Empty) => true,
+        Expr::Builtin(Builtin::Select(inner)) | Expr::Optional(inner) | Expr::Negate(inner) => {
+            inert(inner)
+        }
+        Expr::Pipe(stages) => stages.iter().all(inert),
+        Expr::Comma(items) => items.iter().all(inert),
+        Expr::Compare { left, right, .. } | Expr::Arithmetic { left, right, .. } => {
+            inert(left) && inert(right)
+        }
+        Expr::And(left, right) | Expr::Or(left, right) => inert(left) && inert(right),
+        other => is_pure_navigation(other),
     }
 }
 
