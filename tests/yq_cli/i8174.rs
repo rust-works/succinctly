@@ -197,6 +197,52 @@ const YQ_ANSWERS: &[(&str, &str)] = &[
     (MAP, ".y | select(length > 0) | with_entries(.)"),
 ];
 
+const D1: &str = "a: &x {p: 1}\ny: *x\n";
+const D2: &str = "s: &s [1, 2]\nt: *s\n";
+const D6: &str = "top: {a: &x {p: 1}, y: *x}\nlist: [*x, {m: *x}]\n";
+const D9: &str = "a: &x\n  p: &q {k: 1}\ny: *x\nw: *q\n";
+
+/// An encoder in one `with_entries` body explodes the alias a variable names, in place, so a later
+/// `$v | with_entries(.)` reads a mapping in yq. `(document, filter, flags)`.
+const ENCODED_IN_A_BODY: &[(&str, &str, &[&str])] = &[
+    (D1, ".y as $v | (.a | with_entries(select(($v | tojson) != \"\"))) as $e | $v | with_entries(.)", &[]),
+    (D1, ".y as $v | (.a | with_entries(select(($v | @json) != \"\"))) as $e | $v | with_entries(.)", &[]),
+    (D1, ".y as $v | (.a | with_entries(select(($v | to_props) != \"\"))) as $e | $v | with_entries(.)", &[]),
+    (D1, ".y as $v | (.a | with_entries(select(($v | to_xml) != \"\"))) as $e | $v | with_entries(.)", &[]),
+    (D1, ".y as $v | (.a | with_entries(select(($v | tojson) != \"\"))) as $e | $v | with_entries(.)", &["-o=json"]),
+    (D1, ".y as $v | (.a | with_entries(select(($v | tojson) != \"\"))) as $e | [$v] | .[0] | with_entries(.)", &[]),
+    (D1, ".y as $v | (.a | with_entries(select(($v | tojson) != \"\"))) as $e | $v | with_entries(.value = 2)", &[]),
+    (D1, ".y as $v | [.a | with_entries(select(($v | tojson) != \"\"))] | $v | with_entries(.)", &[]),
+    (D1, ".y as $v | .a | with_entries(select(($v|tojson) != \"\")) | $v | with_entries(.)", &[]),
+    (D1, ".y as $v | (.a | with_entries(select(($v|tojson) != \"\"))), ($v | with_entries(.))", &[]),
+    (D2, ".t as $v | (.s | with_entries(select(($v | tojson) != \"\"))) as $e | $v | with_entries(.)", &[]),
+    (D9, ".w as $v | (.a | with_entries(select(($v | tojson) != \"\"))) as $e | $v | with_entries(.)", &[]),
+    (D6, ".list[0] as $v | (.top | with_entries(select(($v | tojson) != \"\"))) as $e | $v | with_entries(.)", &[]),
+];
+
+#[test]
+fn an_encoder_in_another_body_keeps_the_answer_8174() -> Result<()> {
+    for &(doc, filter, flags) in ENCODED_IN_A_BODY {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, flags)?;
+        assert_eq!((stderr.as_str(), code), ("", 0), "{filter}: {stdout}");
+    }
+    // A body of navigation changes nothing, so the later read is still refused, as in yq.
+    let (_, stderr, code) = run_yq_stdin_with_stderr(
+        ".y as $v | (.a | with_entries(.)) as $e | $v | with_entries(.)",
+        D1,
+        &[],
+    )?;
+    assert_eq!((stderr.trim_end(), code), ("Error:  has no keys", 1));
+    // `-i` writes the answer, as main and yq do.
+    let mut file = NamedTempFile::new()?;
+    file.write_all(D1.as_bytes())?;
+    let path = file.path().to_str().expect("utf-8 path");
+    let filter =
+        ".y as $v | (.a | with_entries(select(($v | tojson) != \"\"))) as $e | $v | with_entries(.value = 2)";
+    assert_eq!(run_yq_file(filter, path, &["-i"])?.1, 0);
+    Ok(())
+}
+
 #[test]
 fn where_yq_answers_nothing_new_is_raised_8174() -> Result<()> {
     for &(doc, filter) in YQ_ANSWERS {
@@ -220,6 +266,9 @@ const LEFT: &[&str] = &[
     // A write inside the body, with something that can read the node after it.
     "(.a, .y) | with_entries(.value = 2)",
     "(. | with_entries(.value = 2)) as $q | .y | with_entries(.)",
+    // A body that is not navigation, beside another reader or reading a variable.
+    ".y as $v | (.a | with_entries(select(($v | tojson) != \"\"))) as $e | .y | with_entries(.)",
+    ".y as $v | $v | with_entries(select(($v | tojson) != \"\"))",
     // `parent`, `eval` or a metadata write inside the body.
     ".y | with_entries(.value = parent)",
     ".y | with_entries(.value = eval(\"1\"))",

@@ -8070,7 +8070,9 @@ Any other stage anywhere in the program keeps the old answer, because so many of
 - a predicate reads the alias node's own content: `.y | select(has("p")) | with_entries(.)` and `.y | select(length > 0) | with_entries(.)` select nothing in yq, and a `null` alias is truthy and not `null` there (`.m | select(not)` and `select(. == null)` over `n: &n` / `m: *n` select nothing);
 - `eval` runs a program the check does not see.
 That leaves these answering here where yq raises: `select`, `//`, `map`, `..`, an object built around the alias, a write anywhere (`.y |= with_entries(.)`, `with(.y; with_entries(.))`), a copy the filter makes (`.y | map_values(.) | with_entries(.)`), `--eval-all` / `ea` and `--slurp` (owned values), and a library caller that does not open `jq::enter_alias_refusal_scope`.
-A `with_entries` body may hold any stage but a metadata write, `parent` or `eval`; one that writes the entries turns the refusal off where a second `with_entries` or a comma could read a node after it.
+A `with_entries` body may hold any stage but a metadata write, `parent` or `eval` while it is the program's only `with_entries`, the program has no comma and the body reads no variable.
+Otherwise every body must be navigation too: an encoder in one body explodes the alias a variable names, in place, so `.y as $v | (.a | with_entries(select(($v | tojson) != ""))) as $e | $v | with_entries(.)` answers `p: 1` in yq, and keeps that answer here.
+That leaves `.y as $v | (.a | with_entries(select(($v | tojson) != ""))) as $e | .y | with_entries(.)` answering here where yq raises.
 `to_entries` is refused with the same words in yq and still lists the anchored mapping here, since `array_to_map` and `...` read through it where yq answers.
 
 ## `@yaml` of a container the filter builds, a multi-line string, or a root computed float ([#1183](https://github.com/rust-works/succinctly/issues/1183))

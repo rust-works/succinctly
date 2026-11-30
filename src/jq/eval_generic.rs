@@ -11956,11 +11956,18 @@ pub(crate) type AliasRefusalGuard = alias_refusal::Guard;
 /// (`select(has("p"))`, a `null` alias that is truthy to yq), and `eval` runs a program this does
 /// not see.
 ///
-/// A `with_entries` body may hold anything but a metadata write, `parent` or `eval`. One that
-/// writes changes the entries, which yq's nodes hold, so it counts only where nothing can read a
-/// node after it: a second `with_entries` or a comma turns it off.
+/// A `with_entries` body may hold anything but a metadata write, `parent` or `eval` while it is the
+/// program's only `with_entries`, the program has no comma and the body reads no variable.
+/// Otherwise every body must be navigation too: a write changes the entries, which yq's nodes hold, and an encoder in a body
+/// (`with_entries(select(($v | tojson) != ""))`) explodes the alias `$v` names, in place, before a
+/// later `$v | with_entries(.)` reads it.
 fn alias_nodes_stay_as_read(program: &Expr) -> bool {
-    fn navigation(e: &Expr, calls: &mut usize, body_writes: &mut bool, commas: &mut bool) -> bool {
+    fn navigation(
+        e: &Expr,
+        calls: &mut usize,
+        bodies_navigate: &mut bool,
+        commas: &mut bool,
+    ) -> bool {
         match e {
             Expr::Identity
             | Expr::Field(_)
@@ -11969,35 +11976,40 @@ fn alias_nodes_stay_as_read(program: &Expr) -> bool {
             | Expr::Literal(_)
             | Expr::Var(_) => true,
             Expr::Paren(inner) | Expr::Optional(inner) | Expr::Array(inner) => {
-                navigation(inner, calls, body_writes, commas)
+                navigation(inner, calls, bodies_navigate, commas)
             }
             Expr::Pipe(stages) => stages
                 .iter()
-                .all(|stage| navigation(stage, calls, body_writes, commas)),
+                .all(|stage| navigation(stage, calls, bodies_navigate, commas)),
             Expr::Comma(items) => {
                 *commas = true;
                 items
                     .iter()
-                    .all(|item| navigation(item, calls, body_writes, commas))
+                    .all(|item| navigation(item, calls, bodies_navigate, commas))
             }
             Expr::As { expr, body, .. } => {
-                navigation(expr, calls, body_writes, commas)
-                    && navigation(body, calls, body_writes, commas)
+                navigation(expr, calls, bodies_navigate, commas)
+                    && navigation(body, calls, bodies_navigate, commas)
             }
             Expr::Builtin(Builtin::WithEntries(body)) => {
                 *calls += 1;
-                *body_writes |= any_subexpr(body, &mut |e| {
-                    is_assignment_expr(e)
-                        || matches!(
-                            e,
-                            Expr::Builtin(
-                                Builtin::Del(_)
-                                    | Builtin::SetPath(..)
-                                    | Builtin::DelPaths(_)
-                                    | Builtin::SortKeys(_)
-                            )
-                        )
-                });
+                // A body may hold anything where it is the program's only reader, but where a
+                // comma or a second `with_entries` reads a node after it, what the body does to
+                // the nodes it reaches (an encoder explodes `$v` in place) is seen there.
+                let mut inner_calls = 0;
+                let mut inner_commas = false;
+                let mut inner_bodies = true;
+                let navigates =
+                    navigation(body, &mut inner_calls, &mut inner_bodies, &mut inner_commas)
+                        && inner_bodies;
+                // A variable reaches a node outside the entries, which a later input of the same
+                // call (`.[] | with_entries(...)`) may be.
+                if !navigates && any_subexpr(body, &mut |e| matches!(e, Expr::Var(_))) {
+                    *commas = true;
+                }
+                *bodies_navigate &= navigates;
+                *calls += inner_calls;
+                *commas |= inner_commas;
                 !any_subexpr(body, &mut |e| {
                     matches!(
                         e,
@@ -12011,9 +12023,9 @@ fn alias_nodes_stay_as_read(program: &Expr) -> bool {
             _ => false,
         }
     }
-    let (mut calls, mut body_writes, mut commas) = (0usize, false, false);
-    navigation(program, &mut calls, &mut body_writes, &mut commas)
-        && !(body_writes && (calls > 1 || commas))
+    let (mut calls, mut bodies_navigate, mut commas) = (0usize, true, false);
+    navigation(program, &mut calls, &mut bodies_navigate, &mut commas)
+        && (bodies_navigate || (calls <= 1 && !commas))
 }
 
 /// yq's `--security-disable-env-ops` and `--security-disable-file-ops` (#7025): the run's refusal
