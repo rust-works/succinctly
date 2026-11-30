@@ -55,8 +55,8 @@ const FIXED_ROWS: &[(&str, &str, &str)] = &[
     ),
     (
         r#"(.m[] | key) |= "0x" + ."#,
-        "m:\n  1: a\n  b: c\n",
-        "m:\n  \"0x1\": a\n  \"0xb\": c\n",
+        "m:\n  a: 1\n  b: c\n",
+        "m:\n  \"0xa\": 1\n  \"0xb\": c\n",
     ),
     (
         r#"(.l[].t | key) = "1""#,
@@ -87,6 +87,13 @@ const HELD_ROWS: &[(&str, &str, &str)] = &[
 /// that yields several names, reads the document or binds a variable, a target with a `select`, and
 /// a rename in a pipe mark nothing.
 const LEFT_ROWS: &[(&str, &str, &str, &str)] = &[
+    // `|=` over a key whose old text reads as another type: yq runs the right side on the integer.
+    (
+        r#"(.m[] | key) |= "0x" + ."#,
+        "m:\n  1: a\n  b: c\n",
+        "m:\n  0x1: a\n  \"0xb\": c\n",
+        "m:\n  \"0x1\": a\n  \"0xb\": c\n",
+    ),
     (
         r#"(.nope | key) = "5""#,
         "a: 1\n",
