@@ -1641,6 +1641,130 @@ fn renamed_tree(
     }
 }
 
+/// The trees `--eval-all` prints the results of a lone key rename with (#8212): for each document,
+/// a tree that marks as a string each key the rename gave a string name that reads as another type
+/// once plain (`(.t | key) = "123"` is `"123": 2`, as yq prints it), or `None` where there is none
+/// to mark. The owned-value route `--eval-all` takes keeps no tree, so such a key printed bare
+/// (`123: 2`), an integer key where the filter wrote a string.
+///
+/// Only a filter that is one rename and nothing else, of a target [`rename_target`] takes, whose
+/// new name is known without the document list: `=` of a closed literal, or `|=` of a filter the
+/// replay may run ([`supported`]) on the key's own text, which is `.` there. A key is a renamed one
+/// when the names of mapping members are the only difference between a document and its result,
+/// position for position; a result that differs in anything else marks nothing. A key whose text
+/// the rename kept, or that it gave a name that is not a string (`= 123`), is not marked: yq
+/// prints both bare.
+/// Nor is a key whose old text reads as another type under `|=`, whose right side yq runs on
+/// that type.
+///
+/// `docs` lists the documents the filter was evaluated over; it is called only for such a filter.
+pub(super) fn eval_all_rename_trees(
+    expr: &Expr,
+    docs: impl FnOnce() -> Option<Vec<OwnedValue>>,
+    results: &[OwnedValue],
+) -> Option<Vec<Option<CommentTree>>> {
+    let Expr::MetaAssign {
+        target,
+        slot: MetaSlot::KeyName,
+        value: rhs,
+        is_update,
+    } = super::strip_parens(expr)
+    else {
+        return None;
+    };
+    let name_known = if *is_update {
+        supported(rhs)
+    } else {
+        is_closed_literal(rhs)
+    };
+    if !name_known
+        || !target
+            .key_node_prefix()
+            .is_some_and(|prefix| rename_target(&prefix))
+    {
+        return None;
+    }
+    let docs = docs().filter(|docs| docs.len() == results.len())?;
+    let is_string = |old: &str| {
+        // yq runs `|=`'s right side on the key node, which is an integer, a bool or a null where its
+        // text reads as one (`(.[1] | key) |= . * 2` over `1: x` is `2: x`), and the owned value
+        // keeps only the text: such a key is not marked.
+        if *is_update && super::key_reads_as_non_string(old) {
+            return Some(false);
+        }
+        let operand = if *is_update {
+            OwnedValue::String(old.into())
+        } else {
+            OwnedValue::Null
+        };
+        evaluated(rhs, &operand).map(|name| matches!(name, OwnedValue::String(_)))
+    };
+    Some(
+        docs.iter()
+            .zip(results)
+            .map(|(doc, result)| {
+                let mut tree = CommentTree::empty();
+                mark_renamed_keys(doc, result, &mut tree, &is_string, 0)?.then_some(tree)
+            })
+            .collect(),
+    )
+}
+
+/// Mark in `tree` each key of `new` that a rename gave a string name that reads as another type
+/// once plain, where `old` is the node before the rename (#8212), answering whether it marked any.
+/// `None` where the two differ in anything but the names of mapping members, position for position.
+fn mark_renamed_keys(
+    old: &OwnedValue,
+    new: &OwnedValue,
+    tree: &mut CommentTree,
+    is_string: &dyn Fn(&str) -> Option<bool>,
+    depth: usize,
+) -> Option<bool> {
+    if depth >= MAX_VALUE_TREE_DEPTH {
+        return None; // patchcov: coverage tolerate-line reason="defensive: the owned-value bridge refuses a document nested deeper than MAX_NESTING_DEPTH (256), under this bound of 384, before the rename runs (#8212)"
+    }
+    let mut marked = false;
+    match (old, new) {
+        (OwnedValue::Object(before), OwnedValue::Object(after)) => {
+            if before.len() != after.len() {
+                return None;
+            }
+            for ((old_key, old_value), (new_key, new_value)) in before.iter().zip(after.iter()) {
+                if old_key != new_key
+                    && super::key_reads_as_non_string(new_key)
+                    && is_string(old_key)?
+                {
+                    tree.mark_key_as_string(new_key);
+                    marked = true;
+                }
+                let mut child = CommentTree::empty();
+                if mark_renamed_keys(old_value, new_value, &mut child, is_string, depth + 1)? {
+                    *tree.field_mut_or_insert(new_key)? = child;
+                    marked = true;
+                }
+            }
+        }
+        (OwnedValue::Array(before), OwnedValue::Array(after)) => {
+            if before.len() != after.len() {
+                return None;
+            }
+            for (i, (old_item, new_item)) in before.iter().zip(after.iter()).enumerate() {
+                let mut child = CommentTree::empty();
+                if mark_renamed_keys(old_item, new_item, &mut child, is_string, depth + 1)? {
+                    *tree.item_mut_or_fill(i, after.len())? = child;
+                    marked = true;
+                }
+            }
+        }
+        (old, new) => {
+            if old != new {
+                return None;
+            }
+        }
+    }
+    Some(marked)
+}
+
 /// The elements `flatten` keeps, with their trees, in order: those of the nested sequences' own
 /// elements down to `depth` levels, and every other element as it stands (#5429).
 fn flatten_pairs(
