@@ -296,6 +296,12 @@ pub struct SemiIndex {
 /// cap must stay above that.
 const MAX_NESTING_DEPTH: usize = 128;
 
+/// The refusal of column-0 text below an empty block scalar on a later document's `---` line
+/// (`Parser::refuse_column0_text_below_marker_header`, #8239), told apart by `from_yaml`, which reads
+/// the first document alone as yq does and never reaches it.
+pub(crate) const DOCUMENT_START_BELOW_MARKER_BLOCK_SCALAR: &str =
+    "did not find expected <document start> (below an empty block scalar)";
+
 /// The markers `Parser::previous_line_key` walks past before the key a line opens with.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LineMarkers {
@@ -9647,8 +9653,13 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// that no `---` starts (`did not find expected <document start>`, as after `--- "x"`). Blank
     /// lines and `#` comments at column 0 may come first; a marker, a directive, a tab or an indented
     /// line is left to the readers it had.
+    ///
+    /// Not in the first document: yq joins the line after a leading `--- |` onto the header line
+    /// (#6276), which the input routes do before this sees the text but `--front-matter` does not,
+    /// so there `--- | # c` / `x` is a comment in yq.
     fn refuse_column0_text_below_marker_header(&self) -> Result<(), YamlError> {
         if !self.yq_mode
+            || self.documents_started <= 1
             || self.type_stack.len() > 1
             || !crate::yaml::light::YamlString::is_document_start_line(
                 self.input,
@@ -9677,7 +9688,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 && !Self::marker_prefix(&self.input[at..], b"---")
                 && !Self::marker_prefix(&self.input[at..], b"...")
             {
-                return Err(self.err_unexpected_char(at, "did not find expected <document start>"));
+                return Err(self.err_unexpected_char(at, DOCUMENT_START_BELOW_MARKER_BLOCK_SCALAR));
             } else {
                 return Ok(());
             }

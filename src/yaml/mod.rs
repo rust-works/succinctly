@@ -314,6 +314,7 @@ pub use light::{
 #[doc(hidden)]
 pub use light::{holds_spelled_scalars, may_hold_merge_keys};
 pub use locate::{locate_offset, locate_offset_detailed, LocateResult};
+pub(crate) use parser::DOCUMENT_START_BELOW_MARKER_BLOCK_SCALAR;
 #[doc(hidden)]
 pub use scalar::overflowed_int_json_text;
 pub use scalar::whole_float_as_int;

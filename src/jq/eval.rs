@@ -32907,13 +32907,11 @@ fn decode_yaml_text<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let glued = crate::yaml::glue_after_leading_marker_text(text.as_bytes());
     let mut bytes: &[u8] = glued.as_deref().unwrap_or(text.as_bytes());
     let built = match crate::yaml::YamlIndex::build_yq(bytes) {
-        // yq decodes the first document alone, so a node that no `---` starts after it is never
+        // yq decodes the first document alone, so text that a later document refuses is never
         // reached (`"a\n--- |\nfoo" | from_yaml` is `"a"`, #8239): read what comes before it.
         Err(crate::yaml::YamlError::UnexpectedCharacter {
-            offset,
-            context: "did not find expected <document start>",
-            ..
-        }) if offset > 0 => {
+            offset, context, ..
+        }) if context == crate::yaml::DOCUMENT_START_BELOW_MARKER_BLOCK_SCALAR => {
             bytes = &bytes[..offset];
             crate::yaml::YamlIndex::build_yq(bytes)
         }
