@@ -655,6 +655,12 @@ enum Kind {
         end: Option<Raise>,
         resume: usize,
     },
+    /// `DESTRUCTURE_ALT`: an error that reaches it, wrapped or not, resumes the next
+    /// alternative at the address, the error dropped; a backtrack with no error passes it.
+    Alt(usize),
+    /// `STOREVN`'s: a backtrack that passes it, error or not, sets the slot at this index of
+    /// [`Vm::slots`] back to `null`.
+    Unbind(usize),
 }
 
 /// A fork point (jq's `struct forkpoint`): what to resume, and the heights to restore.
@@ -1852,6 +1858,14 @@ impl<'c, 'e> Vm<'c, 'e> {
                 // A binding, or a `reduce`'s or `foreach`'s state, is held from here on.
                 self.check_memory()?;
             }
+            Insn::StoreN(s) => {
+                let v = self.data.pop();
+                let at = self.slot_at(0, *s);
+                self.fork(Kind::Unbind(at))?;
+                self.slots[at] = Slot::Val(v);
+                self.check_memory()?;
+            }
+            Insn::DestructureAlt(t) => self.fork(Kind::Alt(*t))?,
             Insn::Load(level, idx) => {
                 self.data.pop();
                 let v = self.value(*level, *idx);
@@ -2405,7 +2419,9 @@ impl<'c, 'e> Vm<'c, 'e> {
             match fork.kind {
                 Kind::TryEnd => wraps += 1,
                 Kind::Try(_) if wraps > 0 => wraps -= 1,
-                Kind::Try(_) => break,
+                // A `?//` alternative is retried by any error raised later, wrapped or not, and
+                // its variables are set back to `null` on the way back: neither is dead.
+                Kind::Try(_) | Kind::Alt(_) | Kind::Unbind(_) => break,
                 _ => {}
             }
             match (&fork.kind, raised) {
@@ -2689,6 +2705,16 @@ impl<'c, 'e> Vm<'c, 'e> {
                     },
                     Some(other) => err = Some(other),
                 },
+                Kind::Alt(at) => match err.take() {
+                    None => {}
+                    Some(raise) if raise.retries_alternative() => return Ok(Some(at)),
+                    Some(other) => err = Some(other),
+                },
+                Kind::Unbind(at) => {
+                    if let Some(slot) = self.slots.get_mut(at) {
+                        *slot = Slot::Val(OwnedValue::Null);
+                    }
+                }
                 Kind::Each {
                     container,
                     next,
