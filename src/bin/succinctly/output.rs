@@ -230,6 +230,15 @@ impl core::fmt::Debug for StreamFault {
 }
 
 impl ErrorSink {
+    /// A sink that counts what is reported to it and prints none of it: for a trial run whose
+    /// failure sends the work to another route, which then reports it (#8244).
+    pub fn silent() -> Self {
+        Self {
+            printing_stopped: true,
+            ..Self::default()
+        }
+    }
+
     /// Word a document the lazy route finds malformed as jq's parser does, by asking `fault` for
     /// the stream's first parse error when one is reported (#5576). The lazy route reads a
     /// member only when the filter does, so it knows its own slice and nothing of the stream;
