@@ -45538,8 +45538,9 @@ fn eval_split_key_rename<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 /// Whether the mapping or sequence each key branch of a split rename steps into last is in `doc`
 /// as it was read (#8140). Where one is missing, resolving the branches together creates it for
 /// the first branch that reaches it, as a sequence for `.m[0]`, and a later `.m.y` then fails where
-/// yq, which resolves each branch against its own nodes, and the unsplit target both answer. A step
-/// past a slice is not walked: it lands on yq's copy of the slice.
+/// yq, which resolves each branch against its own nodes, and the unsplit target both answer. A
+/// `null` there, the document's root included, is missing too. A step the node does not take (a
+/// slice, a name on a sequence, a scalar) ends the walk: the targets' resolution answers it.
 fn split_rename_parents_exist(prefix: &Expr, doc: &OwnedValue) -> bool {
     fn steps<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
         match expr {
@@ -45559,7 +45560,7 @@ fn split_rename_parents_exist(prefix: &Expr, doc: &OwnedValue) -> bool {
         let mut node = doc;
         for step in path {
             node = match (step, node) {
-                (Expr::Slice { .. }, OwnedValue::Array(_)) => return true,
+                (_, OwnedValue::Null) => return false,
                 (Expr::Field(name), OwnedValue::Object(map)) => match map.get(name.as_str()) {
                     Some(next) => next,
                     None => return false,
@@ -45570,10 +45571,12 @@ fn split_rename_parents_exist(prefix: &Expr, doc: &OwnedValue) -> bool {
                         None => return false,
                     }
                 }
-                _ => return false,
+                // A slice, or a step the node does not take (a name on a sequence, a scalar): the
+                // targets' own resolution answers it, raising where the unsplit target raises.
+                _ => return true,
             };
         }
-        true
+        !matches!(node, OwnedValue::Null)
     })
 }
 
