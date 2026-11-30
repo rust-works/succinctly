@@ -16958,6 +16958,15 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         // A run that reached here from the per-document gate (#4380) has already
         // evaluated the list and failed; it hands the results over rather than
         // evaluating, and reporting, a second time.
+        // #8212: the documents a lone key rename was evaluated over, kept to find the keys it renamed.
+        let is_key_rename = matches!(
+            strip_parens(&program.expr),
+            Expr::MetaAssign {
+                slot: MetaSlot::KeyName,
+                ..
+            }
+        );
+        let mut renamed_docs = None;
         let results = match eval_all_results.take() {
             Some(results) => results,
             None => {
@@ -16966,7 +16975,11 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 let _names = eval_all_names_scope();
                 let query_result: QueryResult<'_, Vec<u64>> =
                     jq::eval_documents_together::<Vec<u64>, YqSemantics>(&program.expr, &all_docs);
-                query_result_to_owned_values(query_result, &mut sink)
+                let results = query_result_to_owned_values(query_result, &mut sink);
+                if is_key_rename {
+                    renamed_docs = Some(all_docs);
+                }
+                results
             }
         };
 
@@ -16988,19 +17001,25 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             });
         // #8212: a lone key rename marks the new string keys of each document's result, so a key
         // that reads as another type is quoted as yq quotes it (`"123": 2`).
-        let rename_trees = merged_tree
-            .is_none()
-            .then(|| {
-                reshape_presentation::eval_all_rename_trees(
-                    &program.expr,
-                    || {
-                        let docs = eval_all_documents(&input_sources, args.document).ok()?;
-                        Some(docs.into_iter().map(|(doc, ..)| doc).collect())
-                    },
-                    &results,
-                )
-            })
-            .flatten();
+        // The documents carry no tags, so a source that may tag a key (`!foo 7: 3`, which yq keeps
+        // bare) marks nothing.
+        let rename_trees = (is_key_rename
+            && merged_tree.is_none()
+            && !input_sources.iter().any(|source| source.0.contains(&b'!')))
+        .then(|| {
+            reshape_presentation::eval_all_rename_trees(
+                &program.expr,
+                || {
+                    let docs = match renamed_docs.take() {
+                        Some(docs) => docs,
+                        None => eval_all_documents(&input_sources, args.document).ok()?,
+                    };
+                    Some(docs.into_iter().map(|(doc, ..)| doc).collect())
+                },
+                &results,
+            )
+        })
+        .flatten();
         let mut split_doc_state = SplitDocState::new(has_split_doc);
         for (i, result) in results.iter().enumerate() {
             let wants_doc_separator = !has_split_doc

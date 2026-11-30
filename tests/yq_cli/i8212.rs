@@ -138,6 +138,41 @@ const LEFT_ROWS: &[(&str, &str, &str, &str)] = &[
     ),
 ];
 
+/// `(filter, input, succinctly's output, yq's output)`: a key yq prints bare that this still prints
+/// bare, though with other text, as before. yq runs `|=`'s right side on an integer key as the
+/// integer (`. * 2` doubles it), where the owned value has only its text, so a key whose old text
+/// reads as another type is not marked under `|=`; and a key with an explicit tag keeps it in yq
+/// (`!foo 7: 3`), which the owned value does not carry, so a source with a tag marks nothing.
+const UNMARKED_ROWS: &[(&str, &str, &str, &str)] = &[
+    ("(.[1] | key) |= . * 2", "1: x\n", "11: x\n", "2: x\n"),
+    ("(.[1] | key) |= . * 3", "1: x\n", "111: x\n", "3: x\n"),
+    ("(.[1] | key) |= . + .", "1: x\n", "11: x\n", "2: x\n"),
+    (
+        "(.[123] | key) |= . * 2",
+        "123: x\n",
+        "123123: x\n",
+        "246: x\n",
+    ),
+    (
+        "(.[] | key) |= . * 2",
+        "a: 1\n1: x\n",
+        "aa: 1\n11: x\n",
+        "aa: 1\n2: x\n",
+    ),
+    (
+        "(.m[1] | key) |= . * 2",
+        "m:\n  1: x\n",
+        "m:\n  11: x\n",
+        "m:\n  2: x\n",
+    ),
+    (
+        r#"(.u | key) = "7""#,
+        "!foo u: 3\n",
+        "7: 3\n",
+        "!foo 7: 3\n",
+    ),
+];
+
 fn ea(filter: &str, input: &str, extra: &[&str]) -> Result<(String, i32)> {
     let mut args = vec!["ea"];
     args.extend_from_slice(extra);
@@ -215,5 +250,27 @@ fn ea_inplace_writes_the_quoted_key_8212() -> Result<()> {
     let (written, _) = ea(r#"(.t | key) = "123""#, "a: 1\nt: 2\n", &[])?;
     let (types, code) = run_yq_stdin("keys | map(type)", &written, &[])?;
     assert_eq!((types.as_str(), code), ("- '!!str'\n- '!!str'\n", 0));
+    Ok(())
+}
+
+#[test]
+fn ea_marks_no_integer_key_under_update_nor_a_tagged_source_8212() -> Result<()> {
+    for (filter, input, expected, _yq) in UNMARKED_ROWS {
+        let (stdout, code) = ea(filter, input, &[])?;
+        assert_eq!((stdout.as_str(), code), (*expected, 0), "ea {filter}");
+        let mut file = NamedTempFile::new()?;
+        write!(file, "{input}")?;
+        let output = Command::new(env!("CARGO_BIN_EXE_succinctly"))
+            .args(["yq", "ea", "-i", filter])
+            .arg(file.path())
+            .stdin(Stdio::null())
+            .output()?;
+        assert!(output.status.success(), "ea -i {filter}");
+        assert_eq!(
+            std::fs::read_to_string(file.path())?,
+            *expected,
+            "ea -i {filter}"
+        );
+    }
     Ok(())
 }

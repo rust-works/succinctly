@@ -1654,6 +1654,8 @@ fn renamed_tree(
 /// position for position; a result that differs in anything else marks nothing. A key whose text
 /// the rename kept, or that it gave a name that is not a string (`= 123`), is not marked: yq
 /// prints both bare.
+/// Nor is a key whose old text reads as another type under `|=`, whose right side yq runs on
+/// that type.
 ///
 /// `docs` lists the documents the filter was evaluated over; it is called only for such a filter.
 pub(super) fn eval_all_rename_trees(
@@ -1684,6 +1686,12 @@ pub(super) fn eval_all_rename_trees(
     }
     let docs = docs().filter(|docs| docs.len() == results.len())?;
     let is_string = |old: &str| {
+        // yq runs `|=`'s right side on the key node, which is an integer, a bool or a null where its
+        // text reads as one (`(.[1] | key) |= . * 2` over `1: x` is `2: x`), and the owned value
+        // keeps only the text: such a key is not marked.
+        if *is_update && super::key_reads_as_non_string(old) {
+            return Some(false);
+        }
         let operand = if *is_update {
             OwnedValue::String(old.into())
         } else {
@@ -1712,9 +1720,6 @@ fn mark_renamed_keys(
     is_string: &dyn Fn(&str) -> Option<bool>,
     depth: usize,
 ) -> Option<bool> {
-    if old == new {
-        return Some(false);
-    }
     if depth >= MAX_VALUE_TREE_DEPTH {
         return None; // patchcov: coverage tolerate-line reason="defensive: the owned-value bridge refuses a document nested deeper than MAX_NESTING_DEPTH (256), under this bound of 384, before the rename runs (#8212)"
     }
@@ -1751,7 +1756,11 @@ fn mark_renamed_keys(
                 }
             }
         }
-        _ => return None,
+        (old, new) => {
+            if old != new {
+                return None;
+            }
+        }
     }
     Some(marked)
 }
