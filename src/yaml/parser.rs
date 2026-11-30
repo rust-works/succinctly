@@ -4016,6 +4016,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     fn parse_inline_document_value(&mut self) -> Result<(), YamlError> {
         // Skip leading whitespace
         self.skip_inline_whitespace();
+        self.refuse_block_collection_on_unslurped_marker_line()?;
 
         // The one arm that is genuinely the `---` line's own. `parse_block_node`
         // has no `|`/`>` arm: at document root a block scalar falls to its
@@ -4046,6 +4047,32 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         }
 
         self.parse_block_node(0)
+    }
+
+    /// In yq mode, refuse a block mapping or sequence that starts on the first document's `---` line
+    /// of a stream yq reads with no header slurp ([`Self::yq_no_head`]: after a byte-order mark,
+    /// under `--header-preprocess=false`, or a front matter read so, #8253). The slurp takes the
+    /// marker out of what go-yaml reads, so `--- a: 1` is `{"a": 1}` at the top of an input, but
+    /// without it go-yaml refuses a collection on a marker line, as it does `<BOM>--- a: 1`
+    /// (`mapping values are not allowed in this context`), `<BOM>--- - x` and `<BOM>--- ? a`.
+    fn refuse_block_collection_on_unslurped_marker_line(&mut self) -> Result<(), YamlError> {
+        if !(self.yq_mode && self.yq_no_head && self.documents_started == 1) {
+            return Ok(());
+        }
+        let message = match self.peek() {
+            Some(b'-' | b'?') if !Self::is_ws_break_or_eoi(self.peek_at(1)) => return Ok(()),
+            Some(b'-') => "block sequence entries are not allowed in this context",
+            Some(b'?') => "mapping keys are not allowed in this context",
+            Some(b'&' | b'!') if self.node_properties_prefix_mapping_entry() => {
+                "mapping values are not allowed in this context"
+            }
+            Some(b'&' | b'!') => return Ok(()),
+            _ if self.looks_like_mapping_entry() || self.looks_like_flow_keyed_mapping_entry() => {
+                "mapping values are not allowed in this context"
+            }
+            _ => return Ok(()),
+        };
+        Err(self.err_unexpected_char(self.pos, message))
     }
 
     /// Start a new document within the virtual root sequence.
