@@ -43282,7 +43282,7 @@ fn yq_filtered_target_creation<S: EvalSemantics>(
         return None;
     }
     let mut stages = Vec::new();
-    flatten_pipe_stages(path_expr, &mut stages);
+    write_path_stages(path_expr, &mut stages);
     let split = stages
         .iter()
         .position(|stage| matches!(**stage, Expr::Builtin(Builtin::Select(_))))?;
@@ -43440,7 +43440,7 @@ fn yq_assign_checked_first(path_expr: &Expr) -> bool {
 /// before `..` (`zz: null`) when nothing passes the `select`.
 fn recurses_then_selects(path_expr: &Expr) -> bool {
     let mut stages = Vec::new();
-    flatten_pipe_stages(path_expr, &mut stages);
+    write_path_stages(path_expr, &mut stages);
     let Some(split) = stages
         .iter()
         .position(|stage| matches!(**stage, Expr::Builtin(Builtin::Select(_))))
@@ -43458,12 +43458,12 @@ fn recurses_then_selects(path_expr: &Expr) -> bool {
 
 /// The stages of a pipe, flattened through the nested pipes and parentheses the parser builds for
 /// a postfix chain (`.a[]` is a pipe inside the pipe).
-fn flatten_pipe_stages<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+fn write_path_stages<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
     match e {
-        Expr::Paren(inner) => flatten_pipe_stages(inner, out),
+        Expr::Paren(inner) => write_path_stages(inner, out),
         Expr::Pipe(stages) => stages
             .iter()
-            .for_each(|stage| flatten_pipe_stages(stage, out)),
+            .for_each(|stage| write_path_stages(stage, out)),
         other => out.push(other),
     }
 }
