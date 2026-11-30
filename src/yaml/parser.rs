@@ -1148,15 +1148,26 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// is left at the end of its line when the comment is recorded.
     ///
     /// The first document's marker counts only with [`Self::yq_no_head`] (a head-slurping stream's
-    /// leading marker is its header's). A later document's counts only when comment lines and then
-    /// content follow it, with no blank line: across a blank line, or in a document with no content,
-    /// yq keeps it on the document where a comment under the marker goes to the one before.
+    /// leading marker is its header's). A marker with lines above it, and a later document's, count
+    /// only when comment lines and then content follow, with no blank line: across a blank line, or
+    /// in a document with no content, yq keeps the comment on the document where one under the
+    /// marker goes to the node or document before, or to the content's foot. A marker line that ends
+    /// in `\r` keeps its comment out, as before: go-yaml reads a blank line after a comment there.
     fn record_marker_comment(&mut self) {
         if self.peek() != Some(b'#') {
             return;
         }
+        let ends_in_cr = self.input[self.pos..]
+            .iter()
+            .find(|&&b| Self::is_break(b))
+            .is_some_and(|&b| b == b'\r');
+        if ends_in_cr {
+            return;
+        }
         let counts = if self.documents_started == 1 {
             self.yq_no_head
+                && (self.first_marker_line_start() == Some(0)
+                    || self.content_follows_marker_comment())
         } else {
             self.yq_mode && self.content_follows_marker_comment()
         };
@@ -1184,11 +1195,13 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 .iter()
                 .position(|&b| b == b'\n')
                 .map_or(input.len(), |n| at + n);
-            let line = &input[at..line_end];
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let raw = &input[at..line_end];
+            let line = raw.strip_suffix(b"\r").unwrap_or(raw);
             let rest = &line[line.iter().take_while(|&&b| b == b' ').count()..];
             match rest.first() {
                 None | Some(b'\t' | b'\r') => return false,
+                // A comment line ending in `\r` is followed by a blank line to go-yaml (#5053).
+                Some(b'#') if raw.contains(&b'\r') => return false,
                 Some(b'#') => {}
                 Some(_) => {
                     return !(Self::marker_prefix(line, b"---")
