@@ -21613,16 +21613,14 @@ mod meta_assign_798 {
             assert_eq!((out.as_str(), code), (expected, 0), "{filter}: {err}");
         }
 
-        // A navigation that is not a static path stays refused rather than dropped: `.[]` answers
-        // several nodes, each its own document.
+        // `.[]` answers several nodes, and the write is applied on each as its own document, as
+        // yq does (#8244; it was refused before).
         let (out, err, code) = run_yq_stdin_with_stderr(
             ".[] | .b line_comment = \"hi\"",
             "- b: 1\n- b: 2\n",
             &["--jq-extensions"],
         )?;
-        assert_eq!(code, 1, "{err}");
-        assert_eq!(out, "");
-        assert!(err.contains("#2679"), "{err}");
+        assert_eq!((out.as_str(), code), ("b: 1 # hi\nb: 2 # hi\n", 0), "{err}");
 
         // A `def` that a stage ahead of the write reads through (succinctly's own surface;
         // real yq's lexer rejects `def`).

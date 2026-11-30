@@ -11534,8 +11534,9 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
 }
 
 /// The nodes `nav` answers on `cursor`, each a node of the document that carries its own
-/// presentation (#8244); `None` when an answer is anything else (a computed value, a sequence item
-/// with a comment after its `-`, which the parent walk holds), when the navigation raises, or when
+/// presentation (#8244); `None` when an answer is anything else (a computed value, the document
+/// itself, a sequence item with a comment after its `-`, which the parent walk holds), when there
+/// is none, when the navigation raises, or when
 /// one answer is another or lies inside another (`..` answers a mapping and its members): yq
 /// writes the nodes in place, so the outer answer prints what the writes on the inner ones did,
 /// which a write run on each node alone cannot show.
@@ -11553,7 +11554,15 @@ fn navigated_nodes<'a, W: AsRef<[u64]> + Clone>(
         }
         nodes_only
     });
-    if control.is_some() || !nodes_only {
+    // No node at all, or the document itself (`select(c) | ...`), is the whole document's route:
+    // a metadata write over an empty list still reads its right side there (#8164), and a
+    // selection of the document answers which document it is (#2705).
+    let whole = cursor.bp_position();
+    if control.is_some()
+        || !nodes_only
+        || nodes.is_empty()
+        || nodes.iter().any(|node| node.bp_position() == whole)
+    {
         return None;
     }
     let mut seen = std::collections::HashSet::with_capacity(nodes.len());
