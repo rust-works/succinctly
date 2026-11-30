@@ -3057,7 +3057,7 @@ fn interpreted(filter: &str) -> Option<Answer> {
         outputs: run
             .outputs
             .iter()
-            .map(|v| v.to_json_jq_preserve())
+            .map(OwnedValue::to_json_jq_preserve)
             .collect(),
         error,
     })

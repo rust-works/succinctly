@@ -1174,7 +1174,7 @@ impl<'e> Compiler<'_, 'e> {
         let order: Vec<*const Expr> = copy
             .value_args_mut()
             .into_iter()
-            .map(|arg| &*arg as *const Expr)
+            .map(|arg| core::ptr::addr_of!(*arg))
             .collect();
         let copied = builtin_args(&copy);
         let originals = builtin_args(b);
