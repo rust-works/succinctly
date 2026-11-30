@@ -9252,24 +9252,38 @@ fn raise_meta_writes_over_empty_list(stages: &[&Expr], sink: &mut ErrorSink) -> 
 /// where a write that did nothing would leave it. `None` when evaluating it failed, after
 /// reporting.
 fn meta_rhs_text(input: &OwnedValue, value: &Expr, sink: &mut ErrorSink) -> Option<String> {
-    meta_rhs_answer(input, value, sink).map(Option::unwrap_or_default)
+    meta_rhs_answer(input, value, sink).map(|answer| match answer {
+        MetaRhsAnswer::Text(s) => s,
+        MetaRhsAnswer::NoNode => String::new(),
+    })
 }
 
-/// [`meta_rhs_text`], telling a right side that gives no node at all (`Some(None)`: no output, or
-/// absent paths only) from one whose text is `""` (a container, an empty string), as a `|=`
-/// needs to (#8141).
+/// What a metadata write's right side gives a target (#8141).
+enum MetaRhsAnswer {
+    /// The text of its first node: `""` for a container or an empty string.
+    Text(String),
+    /// No node at all: no output, or absent paths only.
+    NoNode,
+}
+
+/// [`meta_rhs_text`], telling a right side that gives no node at all from one whose text is `""`,
+/// as a `|=` needs to (#8141).
 fn meta_rhs_answer(
     input: &OwnedValue,
     value: &Expr,
     sink: &mut ErrorSink,
-) -> Option<Option<String>> {
+) -> Option<MetaRhsAnswer> {
     let reports_before = sink.report_count();
     let (nodes, answered) = meta_rhs_nodes(input, value, sink);
     if sink.report_count() != reports_before {
         return None;
     }
     let Some(node) = nodes.into_iter().next() else {
-        return Some(answered.then(String::new));
+        return Some(if answered {
+            MetaRhsAnswer::Text(String::new())
+        } else {
+            MetaRhsAnswer::NoNode
+        });
     };
     let results =
         evaluate_input(&node, &Expr::Builtin(Builtin::ToString), sink).unwrap_or_default();
@@ -9277,8 +9291,8 @@ fn meta_rhs_answer(
         return None;
     }
     match results.into_iter().next() {
-        Some(OwnedValue::String(s)) => Some(Some(s.to_string())),
-        _ => Some(Some(String::new())),
+        Some(OwnedValue::String(s)) => Some(MetaRhsAnswer::Text(s.to_string())),
+        _ => Some(MetaRhsAnswer::Text(String::new())),
     }
 }
 
@@ -9574,13 +9588,13 @@ fn resolve_one_meta_assign(
                 return false;
             }
             let s = match answer {
-                Some(s) if carries => {
+                MetaRhsAnswer::Text(s) if carries => {
                     last.clone_from(&s);
                     s
                 }
-                Some(s) => s,
-                None if carries => last.clone(),
-                None => String::new(),
+                MetaRhsAnswer::Text(s) => s,
+                MetaRhsAnswer::NoNode if carries => last.clone(),
+                MetaRhsAnswer::NoNode => String::new(),
             };
             texts.push((path, on_key, s));
         }
