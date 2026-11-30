@@ -209,7 +209,7 @@ fn a_document_with_a_merge_key_keeps_the_first_member_8233() -> Result<()> {
 
 /// After the first error the later members run from the last one back, as yq walks them, and only
 /// up to the first that raises: a `break` at a member before that one is never reached. A body
-/// that may run long (`range`, `until` and the other loops, `input`, `eval`) keeps the first
+/// that may run long (`range`, `until` and the other loops, `eval`) keeps the first
 /// member's error, as on main: a later member it never reached could take as long as it likes.
 #[test]
 fn later_members_run_from_the_last_back_8233() -> Result<()> {
@@ -239,7 +239,11 @@ fn later_members_run_from_the_last_back_8233() -> Result<()> {
             SEQ,
             "1",
         ),
-        ("map_values(if . == 1 then error(.) else error(input) end)", SEQ, "1"),
+        (
+            "map_values(if . == 1 then error(.) else error(eval(\".\")) end)",
+            SEQ,
+            "1",
+        ),
     ] {
         let (stdout, stderr, code) =
             run_yq_stdin_with_stderr(filter, input, &["--jq-extensions"])?;
