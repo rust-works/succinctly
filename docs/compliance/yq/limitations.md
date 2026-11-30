@@ -215,6 +215,7 @@ Alias marks (`*x`) through these comma shapes and through an index on a mapping 
 A read's spelling is not carried through the fold (`.c = (.b, .n)` over `n: ~ # nc` prints `c: null # nc`, where yq prints `c: ~ # nc`).
 A compound assignment does not copy the source's comment or quoting either (`.c += .s[1]` is `c: second` where yq prints `c: "second" # t1`), which is #5249's.
 Still different, recorded on [#8132](https://github.com/rust-works/succinctly/issues/8132): under `--eval-all` a key renamed through `key` (`(.m["0x1"] | key) = "q"`) runs on the owned-value route, which carries no `CommentTree`, so the comments, the quoting (of keys too) and the anchors of the whole document are lost where yq keeps them.
+Since [#8212](https://github.com/rust-works/succinctly/issues/8212) a lone rename there still quotes a key it gives a string name that reads as another type (`ea '(.t | key) = "123"'` prints `"123": 2`, and `ea -i` writes it so), when its name is a closed literal (`=`) or a pure filter of the key (`|=`), and the rename changes nothing but key names; a key the rename creates (`(.nope | key) = "5"`), a name with the key's old text (`(.[1] | key) = "1"` over `1: x`), a name read from the document or a variable, a target with a `select` and a rename in a pipe still print it bare, where yq quotes it.
 Since [#5257](https://github.com/rust-works/succinctly/issues/5257) the source scalar's quoting and an explicit tag are copied too, and a container's tag.
 The source's style and tag are taken when the target is new, is not a scalar, is empty, is plain with no tag, or changes type (`str` to `int`), and the target keeps its own otherwise (`.c = .b` over `c: "old"` stays double-quoted whatever `b` was, over `c: old` it becomes `b`'s `'q'`).
 A custom tag already on the target stays (`c: !foo old` takes `b: x` as `!foo x`), and a custom tag on the source is copied whatever the quoting does.
@@ -2713,6 +2714,7 @@ Not reproduced:
 - **The key keeps its quoting only where the presentation replay reads the filter.**
   A target of fields, indexes and `.[]`, and a right side of literals, `.` and arithmetic on them, keep the key's quoting, anchor and comments.
   Any other filter (`(.a.x | key) = (.a.y | tostring)`, a target with a `select`) still renames, but the document's comments and quoting are lost, and a string name that reads as another type is printed plain (`4:` where yq prints `"4":`).
+  Under `--eval-all` the key still loses its own quoting, but a string name that reads as another type is quoted for a lone rename of a closed literal or a pure filter of the key (#8212).
 - **A `select` over `key` in a write target binds the key only where the select's own input reaches it (#6206).**
   `(.. | select(. as $k | $k | key == "x")) = 5` reads `key` after the head of a pipe, and `(.l[-1] | select(key == 2)) = "X"` has a negative index in the path, whose key is not the index spelled.
   Both write nothing here, where yq writes to the matching nodes.

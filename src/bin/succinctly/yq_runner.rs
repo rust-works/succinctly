@@ -16986,6 +16986,21 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                     &reshape_presentation::without_flow_collection_comments(tree),
                 )
             });
+        // #8212: a lone key rename marks the new string keys of each document's result, so a key
+        // that reads as another type is quoted as yq quotes it (`"123": 2`).
+        let rename_trees = merged_tree
+            .is_none()
+            .then(|| {
+                reshape_presentation::eval_all_rename_trees(
+                    &program.expr,
+                    || {
+                        let docs = eval_all_documents(&input_sources, args.document).ok()?;
+                        Some(docs.into_iter().map(|(doc, ..)| doc).collect())
+                    },
+                    &results,
+                )
+            })
+            .flatten();
         let mut split_doc_state = SplitDocState::new(has_split_doc);
         for (i, result) in results.iter().enumerate() {
             let wants_doc_separator = !has_split_doc
@@ -17026,10 +17041,16 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 })
             };
             any_truthy |= !matches!(result, OwnedValue::Null | OwnedValue::Bool(false));
+            let renamed = rename_trees
+                .as_ref()
+                .and_then(|trees| trees.get(i)?.as_ref());
             output_value(
                 &mut writer,
                 result,
-                merged_tree.as_ref().unwrap_or(&CommentTree::empty()),
+                merged_tree
+                    .as_ref()
+                    .or(renamed)
+                    .unwrap_or(&CommentTree::empty()),
                 &output_config,
                 separator,
             )?;
