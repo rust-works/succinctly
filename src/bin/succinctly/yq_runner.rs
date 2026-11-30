@@ -17803,8 +17803,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         // writes nothing when no result of the whole run is a match (#8171). Keyed by the file
         // itself, so that a file named twice is read the second time as the run would have
         // written it. A single file holds the one buffer it always did; several hold one each.
-        let mut held_back: IndexMap<std::path::PathBuf, (std::path::PathBuf, Vec<u8>)> =
-            IndexMap::new();
+        let mut held_back: IndexMap<SameFileKey, (std::path::PathBuf, Vec<u8>)> = IndexMap::new();
         'inplace_files: for (file_index, file_path) in input_files.iter().enumerate() {
             // #2427: `file_index` is a per-file constant on this path -- each
             // file is evaluated independently, so there is no combined
@@ -18329,7 +18328,14 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 && sink.report_count() == reports_before_file
                 && holds_selected_doc
             {
-                held_back.insert(same_file_key(path), (path.to_path_buf(), output_buffer));
+                // A file named again keeps the spelling it was first named by, which a failed
+                // write reports; only its bytes move on.
+                match held_back.entry(same_file_key(path)) {
+                    indexmap::map::Entry::Occupied(mut held) => held.get_mut().1 = output_buffer,
+                    indexmap::map::Entry::Vacant(slot) => {
+                        slot.insert((path.to_path_buf(), output_buffer));
+                    }
+                }
             }
 
             // halt/halt_error (#791) outranks editing any further files.
@@ -18655,10 +18661,23 @@ fn found_no_match(exit_status: bool, any_truthy: bool) -> bool {
     exit_status && !jq::output_encoder_saw_truthy().unwrap_or(any_truthy)
 }
 
-/// What tells two `-i` file arguments apart: the file each one names, or the argument as written
-/// for one that cannot be resolved.
-fn same_file_key(path: &Path) -> std::path::PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+/// What tells two `-i` file arguments apart: the file each one names (its device and inode on Unix,
+/// so a hard link is the same file as the name it links, #8252), or the canonical path, or the
+/// argument as written for one that cannot be resolved.
+#[derive(PartialEq, Eq, Hash)]
+enum SameFileKey {
+    #[cfg(unix)]
+    Inode(u64, u64),
+    Path(std::path::PathBuf),
+}
+
+fn same_file_key(path: &Path) -> SameFileKey {
+    #[cfg(unix)]
+    if let Ok(metadata) = std::fs::metadata(path) {
+        use std::os::unix::fs::MetadataExt;
+        return SameFileKey::Inode(metadata.dev(), metadata.ino());
+    }
+    SameFileKey::Path(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
 }
 
 /// Replace the contents of an `-i` file.
