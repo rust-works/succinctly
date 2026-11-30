@@ -22784,7 +22784,7 @@ fn yq_each_as_over_list<S: EvalSemantics, V: DocumentValue>(
     root: V::Cursor,
     sink: &mut dyn Sink<V>,
 ) -> Option<Flow> {
-    if is_plain_navigation(source) || !needs_path_context(body) {
+    if is_plain_navigation(source) || !needs_path_context(body) || needs_path_context(source) {
         return None;
     }
     let stages = owned_identity_body_stages(source);
@@ -22802,13 +22802,46 @@ fn yq_each_as_over_list<S: EvalSemantics, V: DocumentValue>(
         vec![(owned, OwnedIdentity::kept(root))],
         optional,
     )?;
+    // The values themselves are the ones the source answers on its own route, which reads the
+    // document's nodes where the walk above read copies of them (a flow sequence's `tostring` is
+    // `[1, 2]` there and `- 1\n- 2` here): the walk only places them, and where the two disagree
+    // on a value the bind is left as it was.
+    let mut bound: Vec<BoundValue> = Vec::with_capacity(placed.len());
+    let mut unread = false;
+    let flow =
+        eval_each_generic::<S, V>(source, value.clone(), optional, Some(root), &mut |item| {
+            match generic_item_into_owned_with_origin::<V, S>(item) {
+                Ok(pair) => {
+                    bound.push(pair);
+                    Demand::Continue
+                }
+                Err(_) => {
+                    unread = true;
+                    Demand::Stop
+                }
+            }
+        });
     drop(source_scope);
+    if unread || !matches!(flow, Flow::Exhausted) || bound.len() != placed.len() {
+        return None;
+    }
+    for ((value, origin), (at, id)) in bound.iter_mut().zip(&placed) {
+        if crate::jq::eval::compare_values::<S>(value, at) != core::cmp::Ordering::Equal {
+            return None;
+        }
+        if origin.is_none() {
+            *origin = Some(bind_origin_of_identity(id, false));
+        }
+    }
     let reads_var = super::eval::as_body_reads_var(body, var);
-    for (bound, id) in placed {
-        let origin = Some(bind_origin_of_identity(&id, false));
+    for (value_bound, origin) in bound {
         let substituted = if reads_var.reads {
             Cow::Owned(substitute_bound_var_from::<S>(
-                source, body, var, &bound, origin,
+                source,
+                body,
+                var,
+                &value_bound,
+                origin,
             ))
         } else {
             Cow::Borrowed(body)
@@ -48642,18 +48675,20 @@ fn yq_bind_source_splits(stages: &[Expr]) -> bool {
 }
 
 /// Whether [`yq_bind_values_over_list`] answers a flat stage list as the context-list walk does:
-/// no stage the walk owns by another rule (a once-built stage, an `error` that reads the list),
-/// plain stages between the splits that the owned identity pipe runs, and no split the walk leaves
+/// no stage the walk owns by another rule (a once-built stage, an `error` that reads the list, a
+/// `with_dtf` whose layout reads a node, which this does not split at), plain stages between the
+/// splits that the owned identity pipe runs, and no split the walk leaves
 /// to the path-context route, behind a head that can land on a missing key in a list that reads
 /// where a node stands ([`yq_list_stage`]'s own rule). Each branch and `with_dtf` body is asked the
 /// same, and so is the rest of the list after its first split.
 fn yq_bind_list_walks(flat: &[Expr]) -> bool {
     let at = yq_bind_split_at(flat);
     let head = at.map_or(flat, |at| &flat[..at]);
-    if head
-        .iter()
-        .any(|stage| yq_stage_built_once(stage) || yq_error_reads_the_list(stage))
-        || !owned_identity_pipe_supported(head)
+    if head.iter().any(|stage| {
+        yq_stage_built_once(stage)
+            || yq_error_reads_the_list(stage)
+            || matches!(unwrap_paren(stage), Expr::Builtin(Builtin::WithDtf(..)))
+    }) || !owned_identity_pipe_supported(head)
     {
         return false;
     }
