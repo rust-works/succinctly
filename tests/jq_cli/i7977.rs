@@ -1,11 +1,11 @@
-//! #7977: the call machine, behind `SUCCINCTLY_CALL_MACHINE`, off by default.
+//! #7977: the call machine, on by default since step 6; `SUCCINCTLY_CALL_MACHINE=0` turns it off.
 //!
 //! The corpus is `scripts/call_machine/cases.py`: 109 programs from the #7957 spikes and 33 from
 //! the reviews of #7984 (standard input, several documents, exit statuses, flags, side effects in
 //! leaves, pattern names and keys, `range`'s first value), with jq 1.7.1's stdout, stderr and exit status captured into
 //! `tests/data/call-machine-corpus-7977.json` by `scripts/call_machine/check.py capture`
 //! (`/usr/bin/jq` 1.7.1, macOS arm64). With the switch on, every answer is jq's and every "take"
-//! program reaches the machine; with it unset, the machine is never asked, so a program runs as on
+//! program reaches the machine; with it `0`, the machine is never asked, so a program runs as on
 //! a build without it.
 
 use std::path::Path;
@@ -160,31 +160,33 @@ fn the_corpus_matches_jq_on_the_call_machine_7977() -> Result<()> {
     Ok(())
 }
 
+/// #7977 step 6: the machine is on by default, and `=0` turns it off. Unset, empty or `1`, the
+/// run decides and compiles once, as the route is pinned: the code is kept with the pin and runs
+/// the document (#7977 step 5; before it, the first document decided again and `run` compiled
+/// once more). With `=0` the machine is never asked, so the program runs on the shipped route,
+/// which refuses it at the native-stack floor.
 #[test]
-fn with_the_switch_off_the_machine_is_never_asked_7977() -> Result<()> {
+fn the_machine_is_on_unless_the_switch_is_0_7977() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let on = run(&["-n", DEEP], Some("1"), dir.path())?;
-    assert_eq!(
-        (on.stdout.as_str(), on.exit),
-        ("100000\n", 0),
-        "{}",
-        on.stderr
-    );
-    // Decided, and compiled, once, as the route is pinned: the code is kept with the pin and
-    // runs the document (#7977 step 5). Before, the first document decided again and `run`
-    // compiled once more.
-    assert_eq!(on.decisions, "compiled\ntaken\n");
-    for switch in [None, Some("0"), Some("")] {
-        let off = run(&["-n", DEEP], switch, dir.path())?;
-        assert_eq!(off.stdout, "", "{switch:?}");
-        assert_eq!(off.exit, 5, "{switch:?}: {}", off.stderr);
-        assert!(
-            off.stderr.contains("exceeded maximum recursion depth"),
+    for switch in [None, Some(""), Some("1")] {
+        let on = run(&["-n", DEEP], switch, dir.path())?;
+        assert_eq!(
+            (on.stdout.as_str(), on.exit),
+            ("100000\n", 0),
             "{switch:?}: {}",
-            off.stderr
+            on.stderr
         );
-        assert_eq!(off.decisions, "", "{switch:?}: no decision is made");
+        assert_eq!(on.decisions, "compiled\ntaken\n", "{switch:?}");
     }
+    let off = run(&["-n", DEEP], Some("0"), dir.path())?;
+    assert_eq!(off.stdout, "");
+    assert_eq!(off.exit, 5, "{}", off.stderr);
+    assert!(
+        off.stderr.contains("exceeded maximum recursion depth"),
+        "{}",
+        off.stderr
+    );
+    assert_eq!(off.decisions, "", "no decision is made");
     Ok(())
 }
 

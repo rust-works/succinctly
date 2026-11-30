@@ -763,8 +763,10 @@ describes. The owner commissioned a design study of each; each wrote an ADR-shap
 unpushed branch. They are proposals, not decisions:
 
 - **`def` calls** (#7870, #7699, #7803, #7787): run them on a call machine with environments and a heap fork stack,
-  as jq does, instead of substituting the body per call on the native stack (it would amend
-  [ADR-0020](../adrs/adr-0020.md) and [ADR-0025](../adrs/adr-0025.md)).
+  as jq does, instead of substituting the body per call on the native stack. Accepted as
+  [ADR-0032](../adrs/adr-0032.md), which amends [ADR-0020](../adrs/adr-0020.md) and
+  [ADR-0025](../adrs/adr-0025.md); the migration is tracked in #7977, and the machine is on by default since its
+  step 6 (`SUCCINCTLY_CALL_MACHINE=0` turns it off).
 - **Regex** (#7864, #7877, #7878, #7887): compile and match jq-mode patterns with Oniguruma itself, at the commit jq
   1.7.1 pins, and read the pattern text once. Accepted as [ADR-0031](../adrs/adr-0031.md), which supersedes
   [ADR-0019](../adrs/adr-0019.md); the migration is tracked in #7965.

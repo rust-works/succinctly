@@ -8228,38 +8228,14 @@ Over 300 chains of 120 nested objects `del(.. | .n?) | tojson | length` peaks at
 What is left is the size of a path: each distinct path node such a delete names is a `PathPrefix` of 112 bytes on a 64-bit target (its component is a 96-byte `Expr`), held with a node of the delete trie and its edges for as long as the document, and shrinking it needs a compact path-component type through the path resolver.
 The answers are pinned by `tests/jq_cli/i7789.rs`, and the sharing by the unit tests in `del_path_memory_tests_7789` (`src/jq/eval.rs`).
 
-### A closure argument that adds to a generator at each level: what is still refused, and the same shape in yq mode (#7870)
+### A recursion's outputs combined by an operator or an object in yq mode (#7870)
 
-`def f(g; $n): if $n <= 0 then g else f(g + (1,3); $n - 1) end; first(f((1,3); 500))` prints `501` here and in jq 1.7.1 and 1.8.2.
-jq pulls one output of `g` at a time, so `first` stops the chain after its first value.
-`succinctly jq` used to build all `2^n` outputs of the argument chain before `first` got its value: its time and its memory doubled with each level, and at 500 levels an allocation failed and the process aborted.
-Since [#7870](https://github.com/rust-works/succinctly/issues/7870) a pure argument is read eagerly only while its output count cannot grow from one level to the next, and a link of such a chain is read one output at a time, so the program answers as jq does and its cost is linear in `n`.
-Under cachegrind on an AMD Ryzen 9 7950X (x86_64 Linux, release build with the `cli` feature) it retires 2.0 million instructions at 16 levels, 21.5 million at 500 and 162 million at 4,000, about 40 thousand a level, where jq 1.7.1 retires 7.7, 13.2 and 52.4 million.
-The pipe spelling (`f(g | . + (1,3); $n - 1)`), a wider `,` (`g + (1,3,5)`) and a helper `def` that adds the `,` answer the same way.
-Three things are left.
-A deep chain is refused at the native-stack floor where jq answers: in a release build on x86_64 Linux and on macOS arm64 the program answers at 4,000 levels and is refused with `exceeded maximum recursion depth` at 8,000, and jq 1.7.1 prints `20001` for 20,000; the section on recursive `def`s records that limit.
-A chain that reads its closure twice at each level and grows (`f(g + g; $n - 1)` from `f((1,3); n)`, `f((g | (1,3)) + g; $n - 1)`) answers to 13 to 15 levels and is refused past that, where jq 1.7.1 and 1.8.2 answer `first(...)` at 16: the second read runs inside the first read's output sink, so the native stack holds one read for every pending one, as that section says of a tree recursion over a generator leaf (#7787).
-In `succinctly yq --jq-extensions`, where `def` is an extension and yq has no answer to compare with, the closure chain itself is linear too, but two shapes that combine a recursion's outputs still take time and memory that double with each level and pass a 2 GiB memory cap by 100 levels: `def f($n): if $n <= 0 then (1,3) else {a: f($n - 1)} | getpath(["a"]) + (1,3) end; limit(1; f(500)) | type`, and `def f($n): if $n <= 0 then (foreach (1,2) as $x (0; . + $x)) else {k: f($n - 1), v: (foreach (1,2) as $x (0; . + $x))} end; limit(1; f(500)) | type`.
-Those two are not closure arguments: yq mode's operators and its object construction collect their operands' outputs before the consumer sees one, and they stay open as #7870.
-The answers of the chain, the order of its errors and effects and the twice-read shapes that answer are pinned by `tests/jq_cli/i7870.rs`, and the count rule by `eager_arg_output_count_is_bounded_7870` and `eager_arg_counts_a_call_by_its_parameter_reads_7870` (`src/jq/eval.rs`).
-
-### A memo array a recursion writes to and threads through `as` bindings (#7803)
-
-A memoised Hofstadter Q sequence that carries its memo array from call to call through `as` bindings gives jq's answers and takes time that grows faster than linearly in N, about the shape of a quadratic, where jq 1.7.1 and 1.8.2 grow about linearly:
-`def Q: def Q(n): n as $n | (if . == null then [1, 1, 1] else . end) as $q | if $q[$n] != null then $q else $q | Q($n - 1) as $q1 | $q1 | Q($n - 2) as $q2 | $q2 | Q($n - $q2[$n - 1]) as $q3 | $q3 | Q($n - $q3[$n - 2]) as $q4 | ($q4[$n - $q4[$n - 1]] + $q4[$n - $q4[$n - 2]]) as $ans | $q4 | setpath([$n]; $ans) end; . as $n | null | Q($n) | .[$n]; 800 | Q` prints `452` in all three, and `1500` for 3200.
-The cost of a call depends on the length of the array it carries, and it needs a write to that array: [#7803](https://github.com/rust-works/succinctly/issues/7803) found that passing an array through 2,000 calls unchanged costs the same at any length.
-This is a different cost from the constant per call of #7699 (the section on recursive `def`s).
-Past about 4,200 levels the same program is refused at the native-stack floor (`Q/1 exceeded maximum recursion depth` for 5000, where jq prints `2423`), which that section records.
-Open as #7803; no test pins the cost.
-
-### A `try`/`catch` closure argument passed down a doubly recursive `def` (#7928)
-
-`def f(g; $n): if $n > 0 then f(try (g + (1, error("x"))) catch 0; $n - 1) + f(g; $n - 1) else g end; first(f(null; 4) | select(. > 30))` prints `32` here and in jq 1.7.1 and 1.8.2, and jq answers at once.
-On an Apple silicon laptop (indicative only) `succinctly jq` retires about 358 billion instructions, peaks at about 1.1 GB and takes about 16 s for it, where jq 1.7.1 retires 46 million in 2.6 MB.
-At depth 5 (`f(null; 5)`), where jq prints `80` at once, it had not answered after 90 s.
-[#7928](https://github.com/rust-works/succinctly/issues/7928) found the slowdown in the change for #7787, which settles more recursive calls before their consumer runs; a build from before it answers at once.
-A fix (#7939) was reverted for the release (#7945), because it refused tree recursions over `try … catch` closures that answer now: it took every read of a bare parameter to raise late, so such a call was no longer run to its value first, and `def f(g; $n): if $n > 0 then f(try g catch 0; $n - 1) + f(g; $n - 1) else g end; [f(1; 12)] | length`, which prints `1` in jq 1.7.1 and 1.8.2 and here, failed with `exceeded maximum recursion depth` from depth 11 or 12.
-Open as #7928; no test pins the cost.
+Since #7977's step 6 `succinctly jq` runs a jq-mode program that holds a recursive `def` on the call machine (the section on its bounds, below), which keeps its calls and fork points on stacks of its own and pulls a closure argument's outputs one at a time, as jq does.
+So #7870's closure chain over a generator (`def f(g; $n): if $n <= 0 then g else f(g + (1,3); $n - 1) end; first(f((1,3); 20000))` prints `20001`), #7803's memoised Hofstadter Q (`2423` for 5000) and #7928's `try`/`catch` closure argument down a doubly recursive `def` (`32` and `80` at depths 4 and 5) answer as jq 1.7.1 does, at jq's cost rather than a quadratic or exponential one, and #7699's tree recursion no longer copies its body at every call.
+With `SUCCINCTLY_CALL_MACHINE=0` the shipped evaluators run them, and those costs and the native-stack floor return.
+The machine does not run yq mode, where two shapes found with #7870 still grow (open as [#8167](https://github.com/rust-works/succinctly/issues/8167)).
+In `succinctly yq --jq-extensions`, where `def` is an extension and yq has no answer to compare with, the closure chain is linear, but two shapes that combine a recursion's outputs still take time and memory that double with each level and pass a 2 GiB memory cap by 100 levels: `def f($n): if $n <= 0 then (1,3) else {a: f($n - 1)} | getpath(["a"]) + (1,3) end; limit(1; f(500)) | type`, and `def f($n): if $n <= 0 then (foreach (1,2) as $x (0; . + $x)) else {k: f($n - 1), v: (foreach (1,2) as $x (0; . + $x))} end; limit(1; f(500)) | type`.
+Those two are not closure arguments: yq mode's operators and its object construction collect their operands' outputs before the consumer sees one.
 
 ### A shared value that reaches a stage the owned evaluator does not answer is written out whole (#7946)
 
@@ -9144,6 +9120,10 @@ This is the repo owner's default for the question the issue raised (report once,
 
 > The `MAX_EVAL_FRAMES` raise is uncatchable by `?`/`try`/`catch` since #2132 -- see "Every resource cap is uncatchable" below.
 
+> Since #7977's step 6 a jq-mode program that holds a recursive `def` runs on the call machine by default (ADR-0032), whose calls do not use the native stack, so the native-stack floor, `MAX_EVAL_FRAMES` and the costs below do not bound it; its own bounds are in "The call machine's bounds (#7977)" below.
+> This section describes the shipped evaluators, which still run yq mode, every jq-mode program with `SUCCINCTLY_CALL_MACHINE=0`, and the programs the machine declines, among them `?//`, `last(f)`, `input`, `inputs` and `input_line_number`, the path forms (`path`, `paths`, `getpath`, `del`, `pick`, `tostream`) and assignments, the regex builtins (`test`, `match`, `capture`, `sub`, `gsub`, `scan`, `splits`), some other builtins, such as `sort_by`, `group_by`, `unique`, `min_by`, `walk`, `with_entries` and `INDEX`, and a call to a `def` inside a form the machine leaves to the shipped evaluator, such as an object constructor, a string interpolation or an index (`.[f]`).
+> The list is not exhaustive: `Compiler::leaf` and `declined_anywhere` in `src/jq/path_mode/vm/compile.rs` decide, and `SUCCINCTLY_DEBUG_CALL_MACHINE_LOG=<file>` records `taken` or `declined` for a run.
+
 `succinctly jq` used to substitute a `def`'s body into each call site before evaluating
 anything, which cannot terminate for a self-recursive `def` (expansion has no way to see
 that `n == 0` will eventually hold) and so had to be bounded by three guards. The
@@ -9237,8 +9217,12 @@ Three differences remain, none of which aborts the process:
   That was still a list of shapes, and a recursion over any other one (`[1] | first`, `limit(1; 1, 2)`, `foreach`, `until`, a local def with parameters, `env`, `input_line_number`, `IN`, an object, `getpath`, `//` or `label` around a call, `and`, `or`, a string interpolation or an `if` condition over calls) was refused at about 8,192 leaves.
   Since [#7787](https://github.com/rust-works/succinctly/issues/7787) the question reads every form of the language by what it yields: an expression is run to its value first when a call to a def that may recurse sits on its spine (the expression itself, or what a parenthesis, a pipe, `//`, `first`, `try`, `label`, an `if`, an `as`, an object or a string interpolation holds), it yields at most one output, and it leaves nothing to run after that output but an `empty`, a `break` or an error with a constant message (so a `debug`, an `input` or a second output after it keeps the streaming route); at a pipe's head, as an operand of an arithmetic or comparison operator (when the other operand answers once too) or of `and`/`or` (when both operands hold such a call), as an `as` source or argument, and as an object's key or value or a string interpolation's part.
   Running such an expression first changes nothing jq shows: its effects all happen before its one output, as they do on the streaming route, and an error after it is raised after its output reaches the consumer.
+  On the call machine, the default since #7977's step 6, the filtered generators below answer as jq does wherever the machine takes the program; `[1] | tostream | select(length == 2) | .[1]`, `splits("x")? // 1` and a `?//` leaf or combination are forms it declines, so a tree recursion over one of them is still refused on the shipped route as this paragraph says (#7787).
   Two kinds of leaf are still refused at about 8,192 leaves where jq answers, because their output count depends on the values they read and running them first could run a generator further than a consumer that stops early would have: a filtered generator (`(1, 2) | select(. == 1)`, `.[] as $v | $v` over a one-element array, `tostream | select(...)`, `splits("x")? // 1`), and a destructuring bind with alternatives (`[1] as [$x] ?// $x | $x`), which a failure raised after the call has to be able to retry (jq retries it through `first`, `limit`, `try`, `label`, an object, `as`, `if` and the operators, and not through `last`, `[...]` or `reduce`).
-  A `foreach` whose source yields more than once is a generator leaf too (`(foreach (1, 2) as $x (0; . + $x))` yields `1` and `3`), and a tree recursion over it streams through its combiner: `def f($n): if $n <= 0 then (foreach (1, 2) as $x (0; . + $x)) else COMBINER end; first(0 | f(13)) | tojson | length` is refused with `f/1 exceeded maximum recursion depth` under `+`, `-`, `*` and a string interpolation, and already at depth 12 under `and`, an object (`{k: f($n - 1), v: f($n - 1)}`) and an `as` pair (`f($n - 1) as $x | f($n - 1) | [$x, .]`), where jq 1.7.1 and 1.8.2 answer (at depth 13: `4`, `4`, `98293`, `32765` and `8194` for `+`, `and`, the object, the `as` pair and the interpolation).
+  A `foreach` whose source yields more than once is a generator leaf too (`(foreach (1, 2) as $x (0; . + $x))` yields `1` and `3`), and on the shipped evaluators a tree recursion over it streams through its combiner.
+  With `SUCCINCTLY_CALL_MACHINE=0`, `def f($n): if $n <= 0 then (foreach (1, 2) as $x (0; . + $x)) else COMBINER end; first(0 | f(13)) | tojson | length` is refused with `f/1 exceeded maximum recursion depth` under `+`, `-`, `*`, `and`, an `as` pair (`f($n - 1) as $x | f($n - 1) | [$x, .]`), an object (`{k: f($n - 1), v: f($n - 1)}`) and a string interpolation (`"\(f($n - 1))\(f($n - 1))"`), where jq 1.7.1 answers (at depth 13: `4`, `1`, `1`, `4`, `32765`, `98293` and `8194`).
+  On the call machine, the default, the first five answer as jq does.
+  The object and the interpolation are still refused, at depth 12 in a release build on an Apple M5 Max (`24565` and `2050` answer at depth 11): the machine declines a call inside an object constructor or a string interpolation, so those programs run on the shipped evaluators.
   A `foreach` over a source that yields once (`(foreach (1) as $x (0; . + $x))`) answers under each of them, since #7787.
   Since [#7846](https://github.com/rust-works/succinctly/issues/7846) the question an object's key or value or a string interpolation's part is asked runs before the part, so a part that streams holds no frame of the question's: from #7787 to #7846 it did, and the same recursion through a string interpolation over the parenthesised leaf was refused at depth 12, where the build before #7787 answered (pinned by `tests/jq_cli/i7846.rs` and `settling_part_tests_7846` in `src/jq/eval.rs` and `src/jq/eval_generic.rs`).
   The same question reaches a linear recursion's argument chain: a nested `def` closing over a bare parameter, or a helper `def` in the argument, whose link calls a builtin (`def h: n - 1 | select(true); ... f(h)`, `f(g(n))`) is run to its value where it is read, and answers 3,000 levels where it stopped at about 150; a link written inline (`f(n - 1 | select(true))`) keeps the demand-driven path described above.
@@ -9346,10 +9330,11 @@ Recursion through a bare parameter is quadratic in time in both tools — a call
 parameter is re-evaluated at each use, so reading one at depth `d` costs `O(d)`. A
 `$`-style parameter is bound to a value once per call (#3149), so recursion through one is
 linear. Measured interleaved on one machine,
-`sum_to(8000)` is 10.8 s here against jq's 4.3 s: same complexity, ~2.5x constant.
-A recursion through a bare parameter that the depth limit above refuses pays that quadratic cost for every level it runs first, so `def f(n): if n==0 then 0 else 1+f(n-1) end; f(10000)` takes longer to be refused here (`exceeded maximum recursion depth`, exit 5) than jq 1.7.1 and 1.8.2 take to print `10000`.
-A recursion that makes many cheap calls is slower than jq by a constant for a second reason: this evaluator binds by substitution, so every call of a recursive `def` copies its body (its call nodes are new at each level, so nothing is cached), up to three times for a `$` parameter with a computed argument ([#7699](https://github.com/rust-works/succinctly/issues/7699)).
-Since #7699 the copy that substituted the bare names is skipped when the body reads none of them and no argument is a literal, which leaves `def f($n): ... f($n - 1) | f($n - 1) ...; 0 | f(16)` 4.1-5.1x slower than jq 1.7.1 on an Apple M4 Pro and an AMD Ryzen 9 7950X (from 5.5-6.4x), with the same output.
+`sum_to(8000)` is 10.8 s on the shipped evaluators against jq's 4.3 s: same complexity, ~2.5x constant.
+With `SUCCINCTLY_CALL_MACHINE=0`, a recursion through a bare parameter that the depth limit above refuses pays that quadratic cost for every level it runs first, so `def f(n): if n==0 then 0 else 1+f(n-1) end; f(10000)` takes longer to be refused (`exceeded maximum recursion depth`, exit 5) than jq 1.7.1 and 1.8.2 take to print `10000`.
+On the call machine, the default, it prints `10000` as jq does.
+With `SUCCINCTLY_CALL_MACHINE=0`, a recursion that makes many cheap calls is slower than jq by a constant for a second reason: the shipped evaluators bind by substitution, so every call of a recursive `def` copies its body, up to three times for a `$` parameter with a computed argument ([#7699](https://github.com/rust-works/succinctly/issues/7699)).
+The call machine, which runs such a program by default, binds through environments and copies no body.
 
 `MAX_EVAL_FRAMES`'s ceiling is calibrated against the 256 MB (release) / 2 GB (debug)
 stack the CLI reserves for evaluation (`EVAL_STACK_SIZE`, `src/bin/succinctly/main.rs`),
@@ -9385,7 +9370,7 @@ Without its `label $q |` the same program runs on without growing in jq 1.7.1 to
 
 ## The call machine's bounds (#7977)
 
-These apply only with `SUCCINCTLY_CALL_MACHINE=1`, which is off by default until #7977's step 6 turns it on.
+Since #7977's step 6 the call machine is on by default, and `SUCCINCTLY_CALL_MACHINE=0` turns it off.
 With the switch on, a jq-mode program that holds a recursive `def` runs on the call machine (ADR-0032), which keeps its calls on stacks of its own on the heap, not on the native stack, so the native-stack floor above does not bound it.
 So the machine answers where the shipped evaluators meet their floor: recursion a million levels deep, recursion through `map(f)` (`def f: if . > 0 then [. - 1] | map(f) | .[0] else . end; 100000 | f` answers `0`), and #7870's closure chains (`first(f(g + (1,3); n))` at n = 128,000), all as jq answers them.
 Bounds of its own stop what would otherwise take the host process down or never end, the byte budgets and the loop cap, and each is an ADR-0018 rule 4(c) divergence, since jq 1.7.1 has none.
@@ -9397,9 +9382,16 @@ A run over several documents reuses those stacks' allocations, and each document
 What a kept stack holds beyond that charge, up to 64 KiB for each of the four stacks and the call scratch buffer the budget never counts, about 320 KiB in all, is held outside the budget between documents.
 It is checked whenever one of those stacks grows, counting a vector's old block and its new one while it grows, and they grow fallibly (`try_reserve`), so a run under a cap on the address space (`ulimit -v`) refuses instead of aborting.
 Past the budget, or when such an allocation fails, the run is refused with the wording the shipped evaluators give at their depth limit, naming the innermost user definition: `jq: error (at <unknown>): f/0 exceeded maximum recursion depth`, exit 5, uncatchable by `try`.
+When no user definition is on the call chain at that moment, the refusal names none (`jq: error (at <unknown>): exceeded maximum recursion depth`), as the shipped evaluators' floor does; a definition whose last act is a tail call of a closure argument (`then g`) leaves only the closure's frames, which belong to no definition (the chain below at N = 20).
 jq has no bound: `def f: [f]; f` grows until an allocation fails, and jq dies with `cannot allocate memory`, exit 134 (ADR-0020).
 Measured at the refusal on an Apple M4 Pro, peak RSS is 0.79 GB for `def f: [f]; f`, 0.85 GB for `def f: 1 + f; f` and 1.25 GB for `def f(n): f(n + 1) + 1; f(0)`.
 Since #8064 a stack grows on macOS by moving its elements into a new block (see the memory limit below), so the old block and the new one are both touched while it grows: on an Apple M5 Max these three refusals peak at 1,057, 1,282 and 1,151 MiB of footprint, where they peaked at 757, 808 and 711 MiB RSS before.
+A program jq answers can meet the budget first, since the machine's control state can take more bytes than jq's stack for the same program.
+A chain of closure arguments that reads its closure twice at each level holds control state that doubles with each level, as jq's stack does: `def f(g; $n): if $n <= 0 then g else f((g | (1,3)) + g; $n - 1) end; first(f((1,3); N))` answers as jq 1.7.1 does up to N = 19 (`20`, at a peak of 531 MB, where jq peaks at 298 MB), and at N = 20 jq prints `21` (588 MB) where the machine is refused with `exceeded maximum recursion depth` at a peak of 1,119 MB; at N = 21 jq prints `22` (1,172 MB) and the machine is refused with `f/2 exceeded maximum recursion depth`, and at N = 22 jq 1.7.1 itself ends with `cannot allocate memory` (Apple M5 Max, release build, macOS's jq 1.7.1).
+`f(g + g; $n - 1)` from `f((1,3); N)` is the same: the machine answers to N = 20 (`1048576`, 713 MB, jq 296 MB) and is refused from N = 21, where jq answers to N = 22 (`4194304`, 1,176 MB) and ends with `cannot allocate memory` from N = 23.
+That is an ADR-0018 rule 4(c) divergence: the budget refuses before the host runs out of memory, where jq 1.7.1 answers one or two levels more and then ends with `cannot allocate memory`.
+With `SUCCINCTLY_CALL_MACHINE=0` the shipped evaluators meet their native-stack floor sooner: the first chain answers to N = 14 and the second to N = 16, and both are refused past that.
+No test pins these depths: a run at the budget holds a gigabyte.
 
 **The memory limit (#8064).**
 `succinctly jq` bounds the machine by the memory the whole process holds, read from the system as the run goes: the resident set on Linux (`/proc/self/statm`), the physical footprint on macOS (the figure the kernel's memory-pressure limits act on, which keeps the pages the system has compressed), or the resident size where that is more.
@@ -9689,6 +9681,7 @@ $ echo '[1,"x",3]' | succinctly jq -c 'first(map(.+1) | .[])'   # 2, exit 0
 ```
 
 Only the last `map` of a chain is skipped this way.
+A program the call machine takes (one that holds a recursive `def`, the default since #7977's step 6) runs `map(f)` as jq's array construction, so there the skipped element still raises, as in jq: over `[1,"x",3]`, `def f: if length > 0 then (map(.+1) | .[]), (.[1:] | f) else empty end; first(f)` is jq's `string ("x") and number (1) cannot be added`, exit 5, and `2` with `SUCCINCTLY_CALL_MACHINE=0`.
 Since [#7565](https://github.com/rust-works/succinctly/issues/7565) a `map(g)` joins the chain of the `map(f)` before it only when `g`, or every stage already on the chain, can neither raise nor have an effect, so `map(f) | map(g) | first` runs `f` on every element, as jq does, and `g` on the first only.
 Before #7565 the stages ran element by element, which also let `g`'s error, `debug` line or `input` come before `f` had run on a later element, with no truncating consumer at all.
 

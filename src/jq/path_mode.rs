@@ -1597,8 +1597,8 @@ fn machine_for(program: &Expr) -> Option<Rc<vm::Compiled>> {
 }
 
 /// Turn the call machine (#7977) on or off for this process: programs it takes then run on it.
-/// Off until a caller turns it on; the library reads no environment for it. Experimental and for
-/// measurement (#7961): `succinctly jq` turns it on for `SUCCINCTLY_CALL_MACHINE=1`.
+/// Off until a caller turns it on; the library reads no environment for it. `succinctly jq` turns
+/// it on unless `SUCCINCTLY_CALL_MACHINE=0` (#7977 step 6; one binary is measured both ways, #7961).
 #[doc(hidden)]
 pub fn set_call_machine(on: bool) {
     vm::set_switched_on(on);

@@ -32,7 +32,7 @@ fn run(
             if on {
                 command.env(SWITCH, "1");
             } else {
-                command.env_remove(SWITCH);
+                command.env(SWITCH, "0");
             }
             command
         },

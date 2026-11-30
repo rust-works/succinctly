@@ -51,7 +51,7 @@ fn run(
             if on {
                 command.env(SWITCH, "1");
             } else {
-                command.env_remove(SWITCH);
+                command.env(SWITCH, "0");
             }
             // These rows pin the round cap and the control-state budget, so the memory limit
             // (#8064, `i8064.rs`), which a collector can meet first on one platform and not on

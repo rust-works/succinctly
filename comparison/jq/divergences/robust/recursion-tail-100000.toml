@@ -1,4 +1,4 @@
-category = "by-design"
-reason = "Tail-position recursion 100000 deep: jq does not finish within 10 s; succinctly's stack guard refuses (ADR-0025), so it gets no tail-call elimination. The refusal is not immediate, so whether it arrives inside the 10 s deadline depends on the host's speed, and a run records either class for succinctly: `error` (exit 5) where it does, as on an Apple M4 Pro, and `timeout` where it does not, as on an AMD Ryzen 9 7950X under Linux (#7891)."
+category = "reference-slow"
+reason = "Tail-position recursion 100000 deep through a bare parameter (`def f(n): ... f(n-1)`): jq 1.7.1 does not finish within 10 s, and neither does succinctly, whose call machine (#7977, the default since its step 6) runs it as jq does. A bare parameter is a closure each level reads anew through the levels above it, so the run is quadratic in the depth in both. With `SUCCINCTLY_CALL_MACHINE=0` succinctly's stack guard refuses it instead (ADR-0025), with no tail-call elimination. The row is listed because succinctly times out, which the ledger lists even where jq does the same."
 reference_class = "timeout"
-subject_class = ["error", "timeout"]
+subject_class = "timeout"
