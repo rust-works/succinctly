@@ -70,7 +70,12 @@ fn the_issues_xml_files_keep_the_first_document_8176() -> Result<()> {
 
 #[test]
 fn yaml_and_json_files_keep_the_first_document_8176() -> Result<()> {
-    expect(".a = 1 | del(.)", "yaml", &["a: 1\n", "b: {c: 2}\n"], "a: 1\n")?;
+    expect(
+        ".a = 1 | del(.)",
+        "yaml",
+        &["a: 1\n", "b: {c: 2}\n"],
+        "a: 1\n",
+    )?;
     expect(
         ".a = 1 | del(.)",
         "json",
@@ -119,7 +124,12 @@ fn other_shapes_keep_the_answer_they_had_8176() -> Result<()> {
     let got = run(&[], ".a = 1 | del(.)", "yaml", &["\"s\"\n", "~\n"])?;
     assert_eq!(got.stdout, "");
     // A stage other than a value write before the `del()`: yq prints `a: 1`.
-    let got = run(&[], ".a = 1 | select(.a) | del(.)", "yaml", &["a: 1\n", "b: 2\n"])?;
+    let got = run(
+        &[],
+        ".a = 1 | select(.a) | del(.)",
+        "yaml",
+        &["a: 1\n", "b: 2\n"],
+    )?;
     assert_eq!(got.stdout, "");
     // An empty XML file reads as no document under `-i`: yq writes `<a>1</a>` twice to `f0.xml`.
     let got = run(
@@ -131,7 +141,12 @@ fn other_shapes_keep_the_answer_they_had_8176() -> Result<()> {
     assert_eq!(got.files, ["", "", "<c>3</c>\n"]);
     // A union's later branch sees the earlier one's writes in yq, which prints `a: 1`, `a: 1` and
     // `b: {c: 2}` with `a: 1`; the writes here are made to a copy of the list.
-    let got = run(&[], "(.a = 1 | del(.)), .", "yaml", &["a: 1\n", "b: {c: 2}\n"])?;
+    let got = run(
+        &[],
+        "(.a = 1 | del(.)), .",
+        "yaml",
+        &["a: 1\n", "b: {c: 2}\n"],
+    )?;
     assert_eq!(got.stdout, "a: 1\n---\nb:\n  c: 2\n");
     Ok(())
 }
@@ -142,7 +157,12 @@ fn other_shapes_keep_the_answer_they_had_8176() -> Result<()> {
 #[test]
 fn kept_documents_are_written_as_the_owned_route_writes_them_8176() -> Result<()> {
     // yq keeps the comment: `a: 1 # c` / `x: 1`.
-    let got = run(&["-i"], ".x = 1 | del(.)", "yaml", &["a: 1 # c\n", "b: 2\n"])?;
+    let got = run(
+        &["-i"],
+        ".x = 1 | del(.)",
+        "yaml",
+        &["a: 1 # c\n", "b: 2\n"],
+    )?;
     assert_eq!(got.files, ["a: 1\nx: 1\n", "b: 2\n"]);
     // yq writes the `null` as text: `<c>3</c>` / `<a>null</a>`.
     let got = run(
@@ -158,7 +178,12 @@ fn kept_documents_are_written_as_the_owned_route_writes_them_8176() -> Result<()
 #[test]
 fn jq_is_unchanged_8176() -> Result<()> {
     let output = Command::new(env!("CARGO_BIN_EXE_succinctly"))
-        .args(["jq", "-n", "-c", "({\"a\": 0}, {\"b\": 2}) | .a = 1 | del(.)"])
+        .args([
+            "jq",
+            "-n",
+            "-c",
+            "({\"a\": 0}, {\"b\": 2}) | .a = 1 | del(.)",
+        ])
         .output()?;
     assert_eq!(String::from_utf8(output.stdout)?, "null\nnull\n");
     Ok(())
