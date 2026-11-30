@@ -376,9 +376,13 @@ struct Block<T> {
 }
 
 // A frame block is step 1's (#7977), 36 bytes of frame and a 4-byte link, and the loop's segment
-// count (#8060): 40 bytes of frame.
+// count (#8060): 40 bytes of frame. Its block is padded from 44 bytes to 48 ([`FrameRec`]'s
+// alignment, #8190): every frame access indexes the stack, and x86_64 computes 44 times an index
+// with an `imul` (3 cycles on a Zen 4), 48 times one with an `lea` and a shift, where 40 took one
+// `lea`. The `imul` is in front of a call-heavy loop's every round, where #8190 measured 3.5-4%
+// more time at equal instruction counts on a 7950X after the block grew to 44 bytes.
 const _: () = assert!(core::mem::size_of::<FrameRec>() == 40);
-const _: () = assert!(core::mem::size_of::<Block<FrameRec>>() == 44);
+const _: () = assert!(core::mem::size_of::<Block<FrameRec>>() == 48);
 
 /// gojq's `stack` (`stack.go`): a forest of blocks in one `Vec`, with a protection watermark.
 ///
@@ -498,6 +502,8 @@ impl Stack<OwnedValue> {
 
 /// A call frame (jq's `struct frame`), its parameters and locals held in [`Vm::slots`].
 #[derive(Clone, Copy)]
+// Aligned to 8 so that its block ([`Block`]) is 48 bytes, not 44: see the size assertions (#8190).
+#[repr(align(8))]
 struct FrameRec {
     /// The function it runs, an index into [`Code::funcs`].
     func: u32,
