@@ -209,3 +209,38 @@ fn a_block_collection_on_an_unslurped_first_marker_line_is_refused_8253() -> Res
     }
     Ok(())
 }
+
+/// A later file of `--eval-all` is read with no header slurp, so a block collection on its first
+/// `---` line is refused there, and a scalar is read.
+#[test]
+fn a_later_eval_all_files_marker_line_collection_is_refused_8253() -> Result<()> {
+    let dir = TempDir::new()?;
+    let first = dir.path().join("f1.yml");
+    std::fs::write(&first, "x: 1\n")?;
+    for (text, want) in [
+        ("--- a: 1\n", None),
+        ("--- - x\n", None),
+        ("# c\n--- a: 1\n", None),
+        ("--- |\n\nfoo\n", None),
+        ("--- a\n", Some("{\"x\":1}\n\"a\"\n")),
+        ("--- x\nyyy\n", Some("{\"x\":1}\n\"x yyy\"\n")),
+    ] {
+        let second = dir.path().join("f2.yml");
+        std::fs::write(&second, text)?;
+        let output = Command::new(env!("CARGO_BIN_EXE_succinctly"))
+            .args(["yq", "ea", "-o=json", "-I0", "."])
+            .arg(&first)
+            .arg(&second)
+            .output()?;
+        let code = output.status.code().unwrap_or(-1);
+        match want {
+            None => assert_eq!(code, 1, "{text:?}"),
+            Some(json) => assert_eq!(
+                (code, String::from_utf8(output.stdout)?.as_str()),
+                (0, json),
+                "{text:?}"
+            ),
+        }
+    }
+    Ok(())
+}
