@@ -28334,25 +28334,13 @@ fn try_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
     if !yq_context_pipe_applies::<S>(exprs) {
         return None;
     }
-    let mut flat: Vec<Expr> = Vec::new();
-    yq_flatten_pipe_stages(exprs, &mut flat);
     // The cursor, when there is one, so a path-context stage downstream still
     // has a position to answer from.
-    let root = YqContextItem::new(
-        match cursor {
-            Some(c) => YqContextNode::Cursor(c),
-            None => YqContextNode::Value(value),
-        },
-        YqContextTag::default(),
-    );
-    let cur = core::cell::Cell::new(YqContextTag::default());
-    Some(eval_yq_context_pipe::<S, V>(
-        &flat,
-        core::slice::from_ref(&root),
-        optional,
-        &cur,
-        sink,
-    ))
+    let root = match cursor {
+        Some(c) => YqContextNode::Cursor(c),
+        None => YqContextNode::Value(value),
+    };
+    Some(walk_yq_pipe_from::<S, V>(exprs, root, optional, sink))
 }
 
 /// One `--eval-all` input document: its value, a cursor into a document the
@@ -28458,6 +28446,101 @@ pub(crate) fn eval_yq_over_owned_list<S: EvalSemantics>(
         // silences (#1620, #1902); it ends the fold like any other control.
         .map(|item| generic_item_into_owned::<_, S>(item.to_generic_item()))
         .collect()
+}
+
+/// Whether the owned-value evaluator (`eval.rs`) hands this pipe to the context-list walk (#8111).
+///
+/// A value a stage built (`[1, 2, 3]`, `sort`, `map(...)`) is evaluated by `eval.rs`, which runs a
+/// pipe once per value as jq does, so a union after a stage with several outputs came out
+/// node-major there: `[1, 2, 3] | [.[] | (., 0)]` was `[1,0,2,0,3,0]` where yq v4.53.3 answers
+/// `[1,2,3,0,0,0]`, as the document route already did (`[.x[] | (., 0)]`). The pipes are the ones
+/// the document route walks ([`yq_context_pipe_applies`], so the two routes agree and a pipe the
+/// walk declines cannot loop between them), except a pipe that reads where a node stands (a value
+/// built here stands nowhere the walk's entries could name) and one in which a stage may have an
+/// effect or calls a function of the program's own ([`update_order_is_seen`]): the walk runs the
+/// stages before the union over every value before the union runs, so `debug` would print in
+/// another order than on main.
+pub(crate) fn yq_owned_pipe_walks<S: EvalSemantics>(stages: &[Expr]) -> bool {
+    yq_context_pipe_applies::<S>(stages)
+        && !stages.iter().any(needs_path_context)
+        && !stages.iter().any(update_order_is_seen)
+}
+
+/// One output of [`eval_yq_walked_pipe`]: a node of the caller's document, or a value the walk
+/// built.
+pub(crate) enum WalkedItem<'a, W> {
+    Borrowed(crate::json::light::StandardJson<'a, W>),
+    Owned(OwnedValue),
+}
+
+/// A pipe [`yq_owned_pipe_walks`] admits, over one value of `eval.rs`'s document, through the
+/// context-list walk (#8111): the same [`eval_yq_context_pipe`] the document route runs it with,
+/// streaming each output to `sink`.
+pub(crate) fn eval_yq_walked_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    stages: &[Expr],
+    value: crate::json::light::StandardJson<'a, W>,
+    optional: bool,
+    sink: &mut dyn FnMut(WalkedItem<'a, W>) -> Demand,
+) -> Flow {
+    let mut stray: Option<Control> = None;
+    let flow = walk_yq_pipe_from::<S, _>(
+        stages,
+        YqContextNode::Value(value),
+        optional,
+        &mut |item: GenericItem<_>| match item {
+            GenericItem::One(v) | GenericItem::OneCursorValue(_, v) => {
+                sink(WalkedItem::Borrowed(v))
+            }
+            GenericItem::OneCursor(c) => sink(WalkedItem::Borrowed(c.value())),
+            GenericItem::Owned(o) => sink(WalkedItem::Owned(o)),
+            lazy => match generic_item_into_owned::<_, S>(lazy) {
+                Ok(o) => sink(WalkedItem::Owned(o)),
+                Err(control) => stop_with_escape(&mut stray, control),
+            },
+        },
+    );
+    match stray {
+        Some(control) => Flow::Escaped(control),
+        None => flow,
+    }
+}
+
+/// [`eval_yq_walked_pipe`] over an owned value, for the owned evaluator's front doors (#8111).
+pub(crate) fn eval_yq_walked_owned_pipe<S: EvalSemantics>(
+    stages: &[Expr],
+    input: &OwnedValue,
+    optional: bool,
+    sink: &mut dyn FnMut(OwnedValue) -> Demand,
+) -> Flow {
+    type Value = <crate::json::light::JsonCursor<'static> as DocumentCursor>::Value;
+    let mut stray: Option<Control> = None;
+    let flow = walk_yq_pipe_from::<S, Value>(
+        stages,
+        YqContextNode::Owned(input.clone()),
+        optional,
+        &mut |item: GenericItem<Value>| match generic_item_into_owned::<_, S>(item) {
+            Ok(o) => sink(o),
+            Err(control) => stop_with_escape(&mut stray, control),
+        },
+    );
+    match stray {
+        Some(control) => Flow::Escaped(control),
+        None => flow,
+    }
+}
+
+/// The context-list walk of `stages` from one root entry, as [`try_yq_context_pipe`] starts it.
+fn walk_yq_pipe_from<S: EvalSemantics, V: DocumentValue>(
+    stages: &[Expr],
+    root: YqContextNode<V>,
+    optional: bool,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    let mut flat: Vec<Expr> = Vec::new();
+    yq_flatten_pipe_stages(stages, &mut flat);
+    let root = YqContextItem::new(root, YqContextTag::default());
+    let cur = core::cell::Cell::new(YqContextTag::default());
+    eval_yq_context_pipe::<S, V>(&flat, core::slice::from_ref(&root), optional, &cur, sink)
 }
 
 /// Generic-evaluator twin of `eval::each_take_first` (#1461): pull at most
