@@ -2621,5 +2621,65 @@
   "stdout": "131072\n",
   "stderr": "",
   "exit": 0
+ },
+ {
+  "id": "path_input_intact",
+  "args": [
+   "-c"
+  ],
+  "filter": "def d($n): if $n <= 0 then . else d($n - 1) end; try path(input) catch ., try path(input | .a) catch ., try [limit(2; path(inputs))] catch .",
+  "route": "take",
+  "stdin": "{\"a\":{\"b\":1}}\n{\"a\":2}\n[3]\n{\"c\":4}\n",
+  "stdout": "\"Invalid path expression with result {\\\"a\\\":2}\"\n\"Invalid path expression near attempt to access element \\\"a\\\" of [3]\"\n\"Invalid path expression with result {\\\"c\\\":4}\"\n",
+  "stderr": "",
+  "exit": 0
+ },
+ {
+  "id": "path_input_first",
+  "args": [
+   "-nc"
+  ],
+  "filter": "def d($n): if $n <= 0 then . else d($n - 1) end; [path(first(inputs))]?, [paths], [inputs | [paths]]",
+  "route": "take",
+  "stdin": "{\"a\":{\"b\":1}}\n{\"a\":2}\n[3]\n{\"c\":4}\n",
+  "stdout": "[]\n[[[\"a\"]],[[0]],[[\"c\"]]]\n",
+  "stderr": "",
+  "exit": 0
+ },
+ {
+  "id": "path_input_subexp",
+  "args": [
+   "-c"
+  ],
+  "filter": "def d($n): if $n <= 0 then . else d($n - 1) end; [path(.a | d(0) | getpath([input | keys[0]]))]?, [path(if input then .a else .b end)], [path(input as $x | .a)]",
+  "route": "take",
+  "stdin": "{\"a\":{\"b\":1}}\n{\"a\":2}\n[3]\n{\"c\":4}\n",
+  "stdout": "[[\"a\",\"a\"]]\n[[\"a\"]]\n[[\"a\"]]\n",
+  "stderr": "",
+  "exit": 0
+ },
+ {
+  "id": "path_input_update",
+  "args": [
+   "-c"
+  ],
+  "filter": "def d($n): if $n <= 0 then . else d($n - 1) end; (.a |= input), (.a += (input | .a)), (try with_entries(.value |= input) catch .)",
+  "route": "take",
+  "stdin": "{\"a\":{\"b\":1}}\n{\"a\":2}\n[3]\n{\"c\":4}\n",
+  "stdout": "{\"a\":{\"a\":2}}\n",
+  "stderr": "jq: error (at <stdin>:3): Cannot index array with string \"a\"\njq: error (at <stdin>:4): break\n",
+  "exit": 5
+ },
+ {
+  "id": "path_input_line",
+  "args": [
+   "-c"
+  ],
+  "filter": "def d($n): if $n <= 0 then . else d($n - 1) end; [path(.a | d(1)), input_line_number], reduce path(.. | select(type == \"number\")) as $p (.; setpath($p; input_line_number))",
+  "route": "take",
+  "stdin": "{\"a\":{\"b\":1}}\n{\"a\":2}\n[3]\n{\"c\":4}\n",
+  "stdout": "[[\"a\"],1]\n{\"a\":{\"b\":1}}\n[[\"a\"],2]\n{\"a\":2}\n[[\"a\"],4]\n{\"c\":4}\n",
+  "stderr": "jq: error (at <stdin>:3): Cannot index array with string \"a\"\n",
+  "exit": 0
  }
 ]

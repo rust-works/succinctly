@@ -280,6 +280,15 @@ raw("assign_errors", D + '{"a":"x"} | (try (.a |= d(0) + 1) catch .), (try ((.a 
 raw("assign_tree_16", 'def t($n): if $n <= 0 then ((.a[] |= . + 1) | .a[] | select(. == 2)) else t($n-1) + t($n-1) end; {"a":[1]} | t(16)',
     off_known="the shipped evaluators refuse it at their native-stack floor")
 
+# --- step 8 with step 7's input builtins: `input` is a C builtin, so a path expression ending in
+# what it read fails `path_intact`, and a read in a subexpression or an update moves no path ---
+DOCS = '{"a":{"b":1}}\n{"a":2}\n[3]\n{"c":4}\n'
+raw("path_input_intact", D + 'try path(input) catch ., try path(input | .a) catch ., try [limit(2; path(inputs))] catch .', args=("-c",), stdin=DOCS)
+raw("path_input_first", D + '[path(first(inputs))]?, [paths], [inputs | [paths]]', args=("-nc",), stdin=DOCS)
+raw("path_input_subexp", D + '[path(.a | d(0) | getpath([input | keys[0]]))]?, [path(if input then .a else .b end)], [path(input as $x | .a)]', args=("-c",), stdin=DOCS)
+raw("path_input_update", D + '(.a |= input), (.a += (input | .a)), (try with_entries(.value |= input) catch .)', args=("-c",), stdin=DOCS)
+raw("path_input_line", D + '[path(.a | d(1)), input_line_number], reduce path(.. | select(type == "number")) as $p (.; setpath($p; input_line_number))', args=("-c",), stdin=DOCS)
+
 # --- measurement ladders (shape and cost; run on the bench boxes) ---------------
 LADDERS = [
     dict(id="L01_7870_first", filter="def f(g; $n): if $n <= 0 then g else f(g + (1,3); $n - 1) end; first(f((1,3); {N})) | type", sizes=[16, 500, 20000, 128000]),
