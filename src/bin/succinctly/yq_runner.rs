@@ -45,7 +45,10 @@ use succinctly::yaml::{
     YamlIndex, YamlValue,
 };
 
-use super::m2_gate::{can_use_m2_streaming, eval_all_matches_per_document, is_array_of_nodes};
+use super::m2_gate::{
+    can_use_m2_streaming, eval_all_key_rename_per_document, eval_all_matches_per_document,
+    is_array_of_nodes,
+};
 use super::{FrontMatterMode, InputFormat, OnError, OutputFormat, YqCommand};
 use crate::cli::front_matter;
 use crate::cli::output::{
@@ -15864,6 +15867,9 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     // yq reads that right side in none of them (the documents are checked once read, below).
     let per_document_by_shape = eval_all_matches_per_document(&program.expr)
         || eval_all_metadata_write_per_document(&program.expr);
+    // #8132: a lone key rename to a string answers each document on its own too, where the list
+    // is not empty (checked once read, below).
+    let key_rename = eval_all_key_rename_per_document(&program.expr);
     // `-i` writes the one evaluation's results to the first file (#7042), so it never takes the
     // per-document rewrite.
     if args.eval_all
@@ -15888,6 +15894,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             // anchor or an alias keeps the list route: the write there follows the alias table,
             // which this check does not install (a byte scan, as `eval_all_documents_with_trees`).
             let per_document = per_document_by_shape
+                || (key_rename && !all_docs.is_empty())
                 || (!all_docs.is_empty()
                     && !gathered
                         .0
