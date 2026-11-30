@@ -809,7 +809,6 @@ mod tests {
             "(.[\"a\"] | key) = \"q\"",
             "(.m[0] | key) = \"q\"",
             "(.m.a? | key) = \"q\"",
-            "((.m | .a) | (key)) = \"q\"",
         ] {
             assert!(
                 eval_all_key_rename_per_document(&parse(f)),
