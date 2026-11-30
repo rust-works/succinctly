@@ -17798,9 +17798,11 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         // #8204: the documents and files after a failed one are still edited (#1615), but yq
         // stops at that first error, so it is the only one printed.
         sink.print_through_first_program_error();
-        // #8171: under `-e` yq writes nothing when no result of the whole run is a match, so a
-        // file's output waits here until one is. Keyed by the file itself, so that a file named
-        // twice is read the second time as the run would have written it.
+        // #8252: yq runs `-i` over several files as one run and writes no file when any of them
+        // fails, so every file's output waits here until the run is over. Under `-e` yq also
+        // writes nothing when no result of the whole run is a match (#8171). Keyed by the file
+        // itself, so that a file named twice is read the second time as the run would have
+        // written it. A single file holds the one buffer it always did; several hold one each.
         let mut held_back: IndexMap<std::path::PathBuf, (std::path::PathBuf, Vec<u8>)> =
             IndexMap::new();
         'inplace_files: for (file_index, file_path) in input_files.iter().enumerate() {
@@ -18327,27 +18329,28 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 && sink.report_count() == reports_before_file
                 && holds_selected_doc
             {
-                if found_no_match(args.exit_status, any_truthy) {
-                    held_back.insert(same_file_key(path), (path.to_path_buf(), output_buffer));
-                } else {
-                    for (_, (earlier, bytes)) in held_back.drain(..) {
-                        write_in_place(&earlier, &bytes)?;
-                    }
-                    write_in_place(path, &output_buffer)?;
-                }
+                held_back.insert(same_file_key(path), (path.to_path_buf(), output_buffer));
             }
 
             // halt/halt_error (#791) outranks editing any further files.
             if sink.halted().is_some() {
                 break 'inplace_files;
             }
-            // `--on-error=stop` (#5507): the file whose program raised is left untouched above,
-            // and no later file is edited. Without the flag `--inplace` carries on (#1615); a
-            // decode failure or a resource cap does not stop it either, as on every other route.
+            // `--on-error=stop` (#5507): no later file is evaluated. Without the flag `--inplace`
+            // carries on (#1615), though the run then writes no file (#8252); a decode failure or
+            // a resource cap does not stop it either, as on every other route.
             if args.on_error == Some(OnError::Stop)
                 && sink.ends_run_since(program_errors_before_file)
             {
                 break 'inplace_files;
+            }
+        }
+        // #8252: an error anywhere in the run, or `-e` finding no match, writes no file. A run
+        // that stopped on an error before this point (a file that cannot be read or parsed, an
+        // output it cannot encode) never gets here, so it writes none either.
+        if !sink.hit() && !found_no_match(args.exit_status, any_truthy) {
+            for (_, (file, bytes)) in held_back.drain(..) {
+                write_in_place(&file, &bytes)?;
             }
         }
     } else {
