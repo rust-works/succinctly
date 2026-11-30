@@ -41436,24 +41436,10 @@ fn classify_yq_assign_prefix(
     };
     let (step, optional) = unwrap_path_component(step);
     match step {
-        // #8135: over a sequence a name that spells an integer is an index, as yq writes it
-        // (`.r["0"].x = error("m")` over `r: [1]` is `r: [1]`, never reading the right side), and
-        // any other `.x?` matches nothing (`.r.x?.y = error("m")` is `r: [1]`). A name past the
-        // end, which yq pads to, keeps the right side: the write here does not pad through a name.
-        Expr::Field(name) if matches!(current, OwnedValue::Array(_)) => {
-            let OwnedValue::Array(arr) = current else {
-                unreachable!("guarded by the arm's pattern")
-            };
-            match yq_field_name_as_index::<YqSemantics>(name) {
-                Some(idx) => match resolve_read_index(&OwnedValue::Int(idx), arr.len()) {
-                    Some(i) => classify_yq_assign_prefix(&arr[i], rest, terminal),
-                    None => PathAssignOutcome::NeedsRhs,
-                },
-                None if optional => PathAssignOutcome::TotalNoop,
-                None => PathAssignOutcome::NeedsRhs,
-            }
-        }
         Expr::Field(name) => {
+            if let OwnedValue::Array(arr) = current {
+                return classify_yq_assign_field_of_sequence(arr, name, optional, rest, terminal);
+            }
             // A missing key and an explicit `Null` value autovivify
             // identically (real yq's `.a.b[].z = v` on `a: {}` and on
             // `a: {b: null}`/`a: null` all behave the same, confirmed
@@ -41539,6 +41525,32 @@ fn classify_yq_assign_prefix(
         // a future new static-classified `Expr` variant and this function
         // silently mishandling it instead of falling to a safe default.
         _ => PathAssignOutcome::NeedsRhs,
+    }
+}
+
+/// [`classify_yq_assign_prefix`]'s step through the name `name` (behind a `?` when `optional`) of
+/// the sequence `arr` (#8135). A name that spells an integer is an index, as yq writes it
+/// (`.r["0"].x = error("m")` over `r: [1]` is `r: [1]`, never reading the right side), and any
+/// other `.x?` matches nothing (`.r.x?.y = error("m")` is `r: [1]`). An integer name counts only
+/// where the write under it is a no-op: past the end, which yq pads to, or where the write creates
+/// something, the write here does not follow yq (`.r["0"]?["-1"]?[] = 9` over `r: [{a: 1}]`
+/// creates nothing here), so the right side is kept as before.
+fn classify_yq_assign_field_of_sequence(
+    arr: &[OwnedValue],
+    name: &str,
+    optional: bool,
+    rest: &[Expr],
+    terminal: &Expr,
+) -> PathAssignOutcome {
+    match yq_field_name_as_index::<YqSemantics>(name) {
+        Some(idx) => match resolve_read_index(&OwnedValue::Int(idx), arr.len())
+            .map(|i| classify_yq_assign_prefix(&arr[i], rest, terminal))
+        {
+            Some(PathAssignOutcome::TotalNoop) => PathAssignOutcome::TotalNoop,
+            _ => PathAssignOutcome::NeedsRhs,
+        },
+        None if optional => PathAssignOutcome::TotalNoop,
+        None => PathAssignOutcome::NeedsRhs,
     }
 }
 
