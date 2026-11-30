@@ -9410,49 +9410,56 @@ fn resolve_pipeline_writes(
 /// differently here than in the real evaluation (`($x // error("x"))`). `true` when it reported.
 ///
 /// #8180 widens what is asked, each piece the same whatever the list holds:
-/// - stages between the empty one and the write that keep an empty list empty and run nothing
-///   ([`keeps_empty`]: navigation, `select`, and writes of a value that reads nothing but the
-///   document's values), which yq runs over the empty list before the write
+/// - stages between the empty one and the write that end and run nothing ([`keeps_empty`]:
+///   navigation, `select`, and writes of a value that reads nothing but the document's values;
+///   or [`inert`] values such as `1`), which yq runs over the empty list before the write
 ///   (`select(.z) | .b line_comment = .c | .d line_comment = error("x")`);
 /// - a message built of literals and arithmetic (`error("x" + "y")`), which is the same over any
 ///   list, so it is raised whatever the stages before answer in the real evaluation;
 /// - a message that only navigates (`error(.v)`), which over the empty list answers nothing, so yq
 ///   raises `aborted`; only when `faithful` (the stages up to the empty one answer here as with the
-///   document's own nodes, metadata and variables), since over a list with nodes its message is
-///   the node's value instead.
+///   document's own nodes, metadata and variables) and every stage after it keeps the list empty,
+///   since over a list with nodes its message is the node's value instead.
 fn raise_meta_writes_over_empty_list(
     stages: &[&Expr],
     faithful: bool,
     sink: &mut ErrorSink,
 ) -> bool {
-    let mut rest = stages.iter();
-    let value = loop {
-        let Some(stage) = rest.next() else {
-            return false;
-        };
-        match strip_parens(stage) {
-            Expr::MetaAssign {
-                slot,
-                value,
-                is_update: false,
-                ..
-            } if *slot != MetaSlot::KeyName
-                && matches!(strip_parens(value), Expr::Error(Some(_))) =>
+    // Whether every stage before the write keeps the empty list empty, and not only ends.
+    let mut kept_empty = true;
+    let mut found = None;
+    for stage in stages {
+        let stage = strip_parens(stage);
+        if let Expr::MetaAssign {
+            slot,
+            value,
+            is_update: false,
+            ..
+        } = stage
+        {
+            if let (false, Expr::Error(Some(message))) =
+                (*slot == MetaSlot::KeyName, strip_parens(value))
             {
-                break value;
+                found = Some((strip_parens(value), &**message));
+                break;
             }
-            other if keeps_empty(other) => {}
-            _ => return false,
         }
-    };
-    let raise = strip_parens(value);
-    let Expr::Error(Some(message)) = raise else {
-        return false; // patchcov: coverage tolerate-line reason="unreachable: the loop above breaks only on an `error(M)`"
+        if keeps_empty(stage) {
+            continue;
+        }
+        // A stage that may make the list hold a node (`1`) still hands the write a list.
+        if !inert(stage) {
+            return false;
+        }
+        kept_empty = false;
+    }
+    let Some((raise, message)) = found else {
+        return false;
     };
     let aborts;
     let raise = if is_constant_message(message) {
         raise
-    } else if faithful && is_pure_navigation(message) {
+    } else if faithful && kept_empty && is_pure_navigation(message) {
         // yq's `errorOperator` raises `aborted` for a message that answers nothing, as the
         // evaluator's `error(empty)` does under yq semantics.
         aborts = Expr::Error(Some(Box::new(Expr::Builtin(Builtin::Empty))));
