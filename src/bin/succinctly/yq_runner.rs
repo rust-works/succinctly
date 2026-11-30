@@ -1326,6 +1326,134 @@ fn holds_one_bare_marker_document(text: &[u8]) -> bool {
     markers == 1
 }
 
+/// Whether `text` holds content that yq's decoder reads the same with or without a header set aside
+/// (#8178): the lines ahead of it are blank lines, comments and `%` directives, and at most one `---`
+/// marker line. Those are what a header slurps, so a later `--eval-all` file that passes reads with
+/// no header the documents it read with one, and keeps them apart from the lines above.
+///
+/// A second marker ahead of the content keeps the route the file had, as do a `...` line there, a
+/// tab outside the marker line, a lone `\r`, a Unicode line break or byte-order mark, a text that is
+/// not UTF-8, and a character yq's reader refuses: yq reads a document of its own from the first
+/// two, and the others were not captured. So do an indented `---` line, which yq reads as content of
+/// its own, a first sequence item with a comment after its `- ` (the no-header reading puts that
+/// comment above the ones over the sequence), and a blank line ahead of the content unless
+/// `blank_ok`. A text with no content passes only as [`holds_one_bare_marker_document`] (#8154).
+fn reads_alike_with_no_header(text: &[u8], blank_ok: bool) -> bool {
+    let (mut markers, mut blank) = (0, false);
+    let mut lines = text.split(|&b| b == b'\n');
+    loop {
+        let Some(line) = lines.next() else {
+            return holds_one_bare_marker_document(text);
+        };
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Ok(line) = core::str::from_utf8(line) else {
+            return false;
+        };
+        if line.chars().any(|c| {
+            matches!(c, '\r' | '\u{feff}') || yaml_reader_refuses(c) || is_unicode_line_break(c)
+        }) {
+            return false;
+        }
+        let rest = line.trim_start_matches(' ');
+        if rest.is_empty() || rest.starts_with('#') || line.starts_with('%') {
+            blank |= rest.is_empty();
+            continue;
+        }
+        let Some(after) = line
+            .strip_prefix("---")
+            .filter(|after| after.is_empty() || after.starts_with([' ', '\t']))
+        else {
+            // The first content line.
+            return !(rest.starts_with('\t')
+                || rest.starts_with("---")
+                || line.starts_with("...")
+                || is_item_with_a_comment(rest)
+                || (blank && !blank_ok));
+        };
+        markers += 1;
+        if markers > 1 {
+            return false;
+        }
+        let after = after.trim_start_matches([' ', '\t']);
+        if !after.is_empty() && !after.starts_with('#') {
+            // Content on the marker line.
+            return blank_ok || !blank;
+        }
+    }
+}
+
+/// Whether `line` is a sequence item whose `- ` a comment follows (#8178): `- # c`.
+fn is_item_with_a_comment(line: &str) -> bool {
+    line.strip_prefix('-')
+        .filter(|after| after.starts_with([' ', '\t']))
+        .is_some_and(|after| after.trim_start_matches([' ', '\t']).starts_with('#'))
+}
+
+/// Whether a document of `text` may repeat a key of its root mapping (#8178): two unindented
+/// `key:` lines between the same markers name the same key, once an anchor, a tag and quotes are
+/// set aside. The no-header reading drops the comments above such a mapping, so a later
+/// `--eval-all` file that may hold one keeps its route. A line that only looks like a key counts
+/// too, which keeps that route for it as well.
+fn may_repeat_a_root_key(text: &[u8]) -> bool {
+    let Ok(text) = core::str::from_utf8(text) else {
+        return true;
+    };
+    let mut seen = std::collections::HashSet::new();
+    for line in text.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.starts_with("---") || line.starts_with("...") {
+            seen.clear();
+            continue;
+        }
+        if line.is_empty() || line.starts_with([' ', '\t', '#', '-', '%']) {
+            continue;
+        }
+        let end = line
+            .find(": ")
+            .into_iter()
+            .chain(line.find(":\t"))
+            .min()
+            .or_else(|| line.ends_with(':').then(|| line.len() - 1));
+        let Some(end) = end else {
+            continue;
+        };
+        let mut key = line[..end].trim();
+        while key.starts_with(['&', '!']) {
+            let cut = key.find([' ', '\t']).unwrap_or(key.len());
+            key = key[cut..].trim_start();
+        }
+        let key = key
+            .strip_prefix('"')
+            .and_then(|k| k.strip_suffix('"'))
+            .or_else(|| key.strip_prefix('\'').and_then(|k| k.strip_suffix('\'')))
+            .unwrap_or(key);
+        if !seen.insert(key) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the first line of `text` that is not blank, a comment or a directive is a `---` marker
+/// with a node after it (#8178): `--- |`, `--- !!str x`, `--- 5`.
+fn starts_with_content_on_a_marker(text: &[u8]) -> bool {
+    text.split(|&b| b == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .find(|line| {
+            let rest = line
+                .iter()
+                .position(|&b| b != b' ')
+                .map_or(&[][..], |at| &line[at..]);
+            !(rest.is_empty() || rest.starts_with(b"#") || line.starts_with(b"%"))
+        })
+        .and_then(|line| line.strip_prefix(b"---"))
+        .filter(|after| after.first().is_some_and(|b| matches!(b, b' ' | b'\t')))
+        .is_some_and(|after| {
+            let node = after.iter().position(|&b| !matches!(b, b' ' | b'\t'));
+            node.is_some_and(|at| after[at] != b'#')
+        })
+}
+
 /// A character yq's YAML reader fails on: a control character other than a tab or a line break, and
 /// the two non-characters U+FFFE and U+FFFF.
 fn yaml_reader_refuses(c: char) -> bool {
@@ -1510,7 +1638,8 @@ fn eval_all_names_scope() -> Option<jq::FileNamesScope> {
 /// none), not one the input spelled, and whether the YAML input still holds a document that yq
 /// reads with no header (see [`YamlIndex::build_yq_after_bom`]): a UTF-8 byte-order mark was
 /// dropped from its front (#5357), `--header-preprocess=false` was given (#7025), or it is the
-/// lone `---` document of a later `--eval-all` file (#8154).
+/// lone `---` document of a later `--eval-all` file (#8154), or such a file's content that
+/// [`reads_alike_with_no_header`] (#8178).
 fn empty_input_reads_as(
     mut bytes: Vec<u8>,
     format: InputFormat,
@@ -1560,12 +1689,27 @@ fn empty_input_reads_as(
         // empty line of any document with no content, under `-N` too, and without the comments
         // around the marker. `--unwrapScalar=false` prints some of those comments, which the
         // header route comes closer to, so a file with a `#` keeps that route there.
-        let later_marker_document = later_eval_all_file
+        // #8178: so is a later file with content, whose leading blank lines, comments and marker
+        // were printed as a first file's header.
+        // `--unwrapScalar=false` keeps the route for a file with a blank line ahead of its
+        // content: that line stood in for the one yq prints for an earlier file's document with no
+        // content, which `succinctly yq` leaves out there.
+        let wrap_scalars = WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst);
+        let later_document = later_eval_all_file
             && matches!(format, InputFormat::Yaml | InputFormat::Kyaml)
-            && holds_one_bare_marker_document(&bytes)
-            && !(WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst) && bytes.contains(&b'#'));
+            && (holds_one_bare_marker_document(&bytes)
+                || (reads_alike_with_no_header(&bytes, !wrap_scalars)
+                    // A merge key's map is printed through a route that drops a no-header
+                    // document's head comment, so a file with content that may hold one keeps its
+                    // route, as does one that may repeat a root key.
+                    && !bytes.windows(2).any(|pair| pair == b"<<")
+                    && !may_repeat_a_root_key(&bytes)
+                    // Under `--unwrapScalar=false` the head comment of a scalar on its `---` line
+                    // is printed from the header (`without_scalar_root_head_after_bom`).
+                    && (!wrap_scalars || !starts_with_content_on_a_marker(&bytes))))
+            && !(wrap_scalars && bytes.contains(&b'#') && holds_one_bare_marker_document(&bytes));
         let no_header = had_bom
-            || later_marker_document
+            || later_document
             || (header_off && format == InputFormat::Yaml && !is_header_only(&bytes));
         return Some((bytes, format, false, no_header && !front_matter));
     }
@@ -5190,13 +5334,23 @@ fn owned_value_align_hash(value: &OwnedValue) -> u64 {
 /// scalar: `# lead` / `5` is `5` under `.` and `-P .`, `.a = 1` over the scalar and `. = 6` over a
 /// scalar, mapping or sequence root is `5` and `6`, while `head_comment` still reads `lead`.
 /// `cursor` is the node the result came from, or the document's root for a write.
+///
+/// `--unwrapScalar=false` prints a scalar as the node it is, head comment included (#8178): there
+/// `# lead` / `5` is printed back whole, after a mark as from a later `--eval-all` file. Not where
+/// the scalar starts on the document's `---` line (`--- |`, `--- !!str`), whose comments were not
+/// captured and could be printed twice.
 fn without_scalar_root_head_after_bom<W: AsRef<[u64]> + Clone>(
     cursor: &YamlCursor<'_, W>,
     value: &OwnedValue,
     mut tree: CommentTree,
 ) -> CommentTree {
     let scalar = !matches!(value, OwnedValue::Object(_) | OwnedValue::Array(_));
-    if scalar && cursor.is_first_document_content() && cursor.follows_byte_order_mark() {
+    if scalar
+        && (!WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst)
+            || starts_with_content_on_a_marker(cursor.text()))
+        && cursor.is_first_document_content()
+        && cursor.follows_byte_order_mark()
+    {
         let meta = tree.meta();
         if !meta.head_comment().is_empty() {
             *tree.meta_mut() = meta.with_head_foot(Vec::new(), meta.foot_comment().to_vec());
@@ -18450,6 +18604,105 @@ mod tests {
         // Not UTF-8.
         assert!(!holds_one_bare_marker_document(b"---\n# \xff\n"));
         assert!(!holds_one_bare_marker_document(b"--- # \xc3\n"));
+    }
+
+    /// #8178: the later `ea` files read with no header, and the ones that keep their route.
+    #[test]
+    fn test_reads_alike_with_no_header_8178() {
+        for alike in [
+            "b: 2\n",
+            "# c\nb: 2\n",
+            "--- # c\nb: 2\n",
+            "# c\n---\nb: 2\n",
+            "%YAML 1.1\n---\nb: 2\n",
+            "--- c\n",
+            "---\t|\n  t\n",
+            "  # c\r\nb: 2\r\n",
+            "b: 2\n---\n---\nc: 3\n",
+            "---\n",
+            "# c\n--- # d\n",
+        ] {
+            assert!(
+                reads_alike_with_no_header(alike.as_bytes(), false),
+                "{alike:?}"
+            );
+        }
+        for blank in ["\nb: 2\n", "# c\n\nb: 2\n", "---\n  \nb: 2\n", "\n--- c\n"] {
+            assert!(
+                reads_alike_with_no_header(blank.as_bytes(), true),
+                "{blank:?}"
+            );
+            assert!(
+                !reads_alike_with_no_header(blank.as_bytes(), false),
+                "{blank:?}"
+            );
+        }
+        for other in [
+            "",
+            "# c\n",
+            "%YAML 1.1\n---\n",
+            "---\n---\nb: 2\n",
+            "--- # c\n--- d\n",
+            "# c\n...\n---\nb: 2\n",
+            "  ---\nb: 2\n",
+            "\tb: 2\n",
+            "# c\n\t# d\nb: 2\n",
+            "# c\rb: 2\n",
+            "\u{feff}b: 2\n",
+            "# c\u{2028}b: 2\n",
+            "# \u{1}\nb: 2\n",
+        ] {
+            assert!(
+                !reads_alike_with_no_header(other.as_bytes(), true),
+                "{other:?}"
+            );
+        }
+        assert!(!reads_alike_with_no_header(b"# \xff\nb: 2\n", true));
+    }
+
+    /// #8178: shapes the no-header reading mangles, which keep the header route.
+    #[test]
+    fn test_later_file_shapes_kept_on_the_header_route_8178() {
+        assert!(!reads_alike_with_no_header(b"# h\n- # c\n  1\n", true));
+        assert!(!reads_alike_with_no_header(b"-\t#c\n", true));
+        assert!(reads_alike_with_no_header(b"# h\n- 1 # c\n", true));
+        assert!(reads_alike_with_no_header(b"# h\n-# c\n", true));
+        for repeat in [
+            "b: 2\nb: 3\n",
+            "b: |\n&a b: 2\n",
+            "!!str b: 1\n\"b\": 2\n",
+            "'b':\nb:\t1\n",
+            "b: 1\n---\nc: 1\nc: 2\n",
+        ] {
+            assert!(may_repeat_a_root_key(repeat.as_bytes()), "{repeat:?}");
+        }
+        for once in [
+            "b: 2\nc: 3\n",
+            "b: 2\n---\nb: 3\n",
+            "b:\n  c: 1\n  c: 2\n",
+            "# b: 1\nb: 2\n- b: 1\n%b: 1\n",
+            "b\nb\n",
+            "",
+        ] {
+            assert!(!may_repeat_a_root_key(once.as_bytes()), "{once:?}");
+        }
+        assert!(may_repeat_a_root_key(b"b: \xff\n"));
+        for marked in [
+            "--- |\n# c\n",
+            "# h\n\n--- !!str x\n",
+            "%YAML 1.1\n---\t5\n",
+        ] {
+            assert!(
+                starts_with_content_on_a_marker(marked.as_bytes()),
+                "{marked:?}"
+            );
+        }
+        for unmarked in ["---\n5\n", "--- # c\n5\n", "5\n", "---|\n", "", "# c\n"] {
+            assert!(
+                !starts_with_content_on_a_marker(unmarked.as_bytes()),
+                "{unmarked:?}"
+            );
+        }
     }
 
     /// #5357: the reader reports a dropped mark for YAML that still holds a document, and only then.
