@@ -1334,8 +1334,9 @@ fn holds_one_bare_marker_document(text: &[u8]) -> bool {
 /// A second marker ahead of the content keeps the route the file had, as do a `...` line there, a
 /// tab outside the marker line, a lone `\r`, a Unicode line break or byte-order mark, a text that is
 /// not UTF-8, and a character yq's reader refuses: yq reads a document of its own from the first
-/// two, and the others were not captured. So does a blank line ahead of the content unless
-/// `blank_ok`. A text with no content passes only as [`holds_one_bare_marker_document`] (#8154).
+/// two, and the others were not captured. So do an indented `---` line, which yq reads as content of
+/// its own, and a blank line ahead of the content unless `blank_ok`. A text with no content passes
+/// only as [`holds_one_bare_marker_document`] (#8154).
 fn reads_alike_with_no_header(text: &[u8], blank_ok: bool) -> bool {
     let (mut markers, mut blank) = (0, false);
     let mut lines = text.split(|&b| b == b'\n');
@@ -1362,7 +1363,10 @@ fn reads_alike_with_no_header(text: &[u8], blank_ok: bool) -> bool {
             .filter(|after| after.is_empty() || after.starts_with([' ', '\t']))
         else {
             // The first content line.
-            return !(rest.starts_with('\t') || line.starts_with("...") || (blank && !blank_ok));
+            return !(rest.starts_with('\t')
+                || rest.starts_with("---")
+                || line.starts_with("...")
+                || (blank && !blank_ok));
         };
         markers += 1;
         if markers > 1 {
@@ -1619,6 +1623,10 @@ fn empty_input_reads_as(
         let later_document = later_eval_all_file
             && matches!(format, InputFormat::Yaml | InputFormat::Kyaml)
             && reads_alike_with_no_header(&bytes, !wrap_scalars)
+            // A merge key's map is printed through a route that drops a no-header document's head
+            // comment, so a file with content that may hold one keeps its route.
+            && (!bytes.windows(2).any(|pair| pair == b"<<")
+                || holds_one_bare_marker_document(&bytes))
             && !(wrap_scalars && bytes.contains(&b'#') && holds_one_bare_marker_document(&bytes));
         let no_header = had_bom
             || later_document
