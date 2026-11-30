@@ -2712,7 +2712,8 @@ Not reproduced:
   A `del` with an iteration after the slice: `del(.s[0:1][].a)` deletes nothing here, where yq deletes `x.a`.
   An update whose body itself writes: `.s[0:1] |= (.[0].a = 9)`, `.s[0:1][0] |= (.a = 9)` and `.s[0:1][0].a |= (. = 5)` write nothing here, where yq writes `x.a`; yq itself writes nothing for some such bodies (`.s[0:1][0] |= select(. == 1) |= 8` over `x: &x 1` / `s: [*x]`), and that is not modelled.
   A write in a later stage of a pipe whose earlier stage wrote to the document: `.t.n = 1 | .s[0:1][0].a = 5` writes nothing through the slice here, where yq writes `x.a: 5`; yq itself writes nothing where the earlier stage rebuilt the sequence (`.s += [] | .s[1:][0].a = 5`), and which stages rebuild is not modelled.
-  A slice taken through an alias or a merged member writes nothing here and in yq (`.v[0:1][0].a = 5` over `r: &r [*x]` / `v: *r`).
+  A slice taken through an alias or a merged member writes nothing here and in yq (`.v[0:1][0].a.b = 5` over `x: &x {a: {b: 1}}` / `r: &r [*x]` / `v: *r`).
+  A slice of a node that is itself anchored and aliased, or lies inside one, writes nothing here either, where yq writes through the direct path (`.r[0:1][0].a.b = 5` writes `x.a.b: 5`).
   A `del` of a comma of paths: `del(.s[0:1][0].a, .t.n)` deletes `t.n` only, where yq deletes both.
 - **A comma rename with a branch through a slice renames nothing** ([#8140](https://github.com/rust-works/succinctly/issues/8140)).
   yq renames the plain branches: `(.s[0:1][0].a, .t | key) = "q"` over `s: [{a: 1}]` / `t: 2` renames `t` to `q`.

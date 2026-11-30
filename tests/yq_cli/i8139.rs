@@ -212,6 +212,8 @@ fn test_writes_yq_does_not_carry_to_the_anchor_change_nothing_8139() -> Result<(
     const D6: &str = "x: &x 1\ns: [*x, 2, *x]\nt: {n: 1}\n";
     check(&[
         (".v[0:1][0].a.b = 5", D11, &[], D11),
+        // Kept: yq writes `x.a.b: 5` through the anchored sequence itself.
+        (".r[0:1][0].a.b = 5", D11, &[], D11),
         (".v[0:1][0].a.b |= . + 1", D11, &[], D11),
         ("del(.v[0:1][0].a.b)", D11, &[], D11),
         (".w[0:1][0].a = 5", D13, &[], D13),

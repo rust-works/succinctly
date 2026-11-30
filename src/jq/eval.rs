@@ -2244,8 +2244,12 @@ pub mod alias_identity {
         // yq writes nothing through a slice taken through an alias (`.v[0:1][0].a = 5` over
         // `r: &r [*x]` / `v: *r`), nor in a document an earlier stage wrote to, whose nodes it may
         // have rebuilt (`.s += [] | .s[1:][0].a = 5`), so only the filter's first write, over the
-        // document as read, collapses a slice (#8139).
+        // document as read, collapses a slice (#8139). An earlier redirect may already have
+        // rewritten the path onto the anchor (`.v` as `.r`), so a slice at or below any anchor that
+        // has an alias, or below an alias position, is not collapsed either.
         if hops > 0
+            || table.groups.iter().any(|(def, _)| prefix.starts_with(def))
+            || (0..=prefix.len()).any(|depth| table.anchor_for(&prefix[..depth]).is_some())
             || !opts.collapse_slices
             || NO_SLICE_COLLAPSE.with(std::cell::Cell::get)
             || table.wrote.get()
