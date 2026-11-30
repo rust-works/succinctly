@@ -1325,6 +1325,51 @@ pub(crate) mod yq_write_rhs {
     }
 }
 
+/// Set while an `--eval-all` update is run again in the documents' own order for the error main
+/// raised, because yq's order cannot be replayed for one of them (#8209,
+/// `eval_generic::update_together`): each update then keeps its first failing target's error.
+#[cfg(feature = "std")]
+pub(crate) mod yq_update_replay_off {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Whether replays are off.
+    pub(crate) fn active() -> bool {
+        ACTIVE.with(Cell::get)
+    }
+
+    /// Restores the previous state on drop, however the evaluation ends.
+    #[must_use]
+    pub(crate) struct Guard(bool);
+
+    /// Turns replays off for the caller's scope.
+    pub(crate) fn enter() -> Guard {
+        Guard(ACTIVE.with(|c| c.replace(true)))
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTIVE.with(|c| c.set(self.0));
+        }
+    }
+}
+
+#[cfg(not(feature = "std"))]
+pub(crate) mod yq_update_replay_off {
+    pub(crate) fn active() -> bool {
+        false
+    }
+
+    pub(crate) struct Guard;
+
+    pub(crate) fn enter() -> Guard {
+        Guard
+    }
+}
+
 #[cfg(not(feature = "std"))]
 pub(crate) mod yq_write_rhs {
     pub(crate) fn active() -> bool {
@@ -43782,6 +43827,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     && !skip_absent_paths
                     && pre.is_none()
                     && !yq_write_rhs::active()
+                    && !yq_update_replay_off::active()
                     && yq_update_runs_targets_last_first(path_expr, filter_expr) =>
             {
                 let base = positioned.then_some(base.as_slice());
@@ -43826,6 +43872,10 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 /// so running them a second time shows nothing but the error. Allocation-free.
 pub(crate) fn yq_update_runs_targets_last_first(path_expr: &Expr, filter_expr: &Expr) -> bool {
     yq_targets_in_path_order(path_expr)
+        // An index from the end or a slice, which yq resolves against the array as it pads it.
+        && !any_subexpr(path_expr, &mut |e| {
+            matches!(e, Expr::Index { idx, .. } if *idx < 0) || matches!(e, Expr::Slice { .. })
+        })
         && !may_be_a_with_body(filter_expr)
         && !any_subexpr(filter_expr, &mut |e| {
             matches!(
@@ -43919,7 +43969,14 @@ fn yq_last_failing_target<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         _ => return None,
     };
     let targets = concrete_update_paths::<S>(path_expr, &doc)?;
-    if targets.len() < 2 || yq_concrete_replay_declined(&targets, &doc) {
+    // Equal containers are looked for before the targets are created too: creating a member in one
+    // copy of an aliased node makes the copies differ here, where yq's one node has it.
+    if targets.len() < 2
+        || yq_concrete_replay_declined(&targets, &doc)
+        || to_owned::<S, _>(input).map_or(true, |original| {
+            yq_replay_declined::<S>(path_expr, &original)
+        })
+    {
         return None;
     }
     for path in targets.iter().rev() {
@@ -43960,7 +44017,8 @@ pub(crate) fn yq_replay_declined<S: EvalSemantics>(path_expr: &Expr, doc: &Owned
 
 /// Whether the targets `L` names in `doc` keep the forward error (#8209), where yq's own walk is
 /// not the replay's:
-/// - one counts from the end of an array, which yq resolves against the array as it pads it;
+/// - one counts from the end of an array, which yq resolves against the array as it pads it (a
+///   left side that spells one is declined before, [`yq_update_runs_targets_last_first`]);
 /// - a target comes before one of its own parents in `L` (`(.c[0], .c) |= f`): yq writes the
 ///   parent first and the child's node then stands in the value it replaced;
 /// - two non-empty containers on the targets' ways down at different paths are equal, and may be

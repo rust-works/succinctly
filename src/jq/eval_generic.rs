@@ -27224,20 +27224,48 @@ fn update_together<S: EvalSemantics, V: DocumentValue>(
                 // `2`, the first entry's `b`, before the last entry's `a`.
                 let mut branches: Vec<&Expr> = Vec::new();
                 union_branches(path, &mut branches);
-                // Not over a document whose targets the per-document replay declines
-                // ([`yq_replay_declined`](super::eval::yq_replay_declined)): an index from the end,
-                // a child before its parent, or targets that may share an aliased node.
-                if branches.len() > 1
-                    && matches!(raised, Control::Error(_))
-                    && !context.iter().any(|item| match &item.node {
-                        YqContextNode::Cursor(c) => to_owned_cursor::<S, _>(c)
-                            .map_or(true, |doc| super::eval::yq_replay_declined::<S>(path, &doc)),
-                        YqContextNode::Owned(doc) => {
-                            super::eval::yq_replay_declined::<S>(path, doc)
-                        }
-                        YqContextNode::Value(_) => true,
+                let several = !super::eval::yields_at_most_one_value(path);
+                // A document whose targets the per-document replay declines
+                // ([`yq_replay_declined`](super::eval::yq_replay_declined): an index from the end,
+                // a child before its parent, targets that may share an aliased node) keeps its
+                // first failing target's error, so yq's order over the documents is not this
+                // walk's: the documents run again in their own order, each update keeping its
+                // first failing target's error, as main raised it.
+                // So does a union whose right side reads where a document came from, which the
+                // entries a replay writes do not carry as the documents do.
+                let reads_origin = || {
+                    crate::jq::walk::any_subexpr(filter, &mut |e| {
+                        matches!(
+                            e,
+                            Expr::Builtin(
+                                Builtin::DocumentIndex | Builtin::FileIndex | Builtin::Filename
+                            )
+                        )
                     })
+                };
+                if several
+                    && matches!(raised, Control::Error(_))
+                    && ((branches.len() > 1 && reads_origin())
+                        || context.iter().any(|item| match &item.node {
+                            YqContextNode::Cursor(c) => to_owned_cursor::<S, _>(c)
+                                .map_or(true, |doc| {
+                                    super::eval::yq_replay_declined::<S>(path, &doc)
+                                }),
+                            YqContextNode::Owned(doc) => {
+                                super::eval::yq_replay_declined::<S>(path, doc)
+                            }
+                            YqContextNode::Value(_) => true,
+                        }))
                 {
+                    let _off = super::eval::yq_update_replay_off::enter();
+                    for item in context {
+                        run(stage, item).map_err(Flow::Escaped)?;
+                    }
+                    // patchcov: coverage tolerate reason="unreachable: the document that raised above raises again in this run (#8209)"
+                    return Err(Flow::Escaped(raised));
+                    // patchcov: coverage end
+                }
+                if branches.len() > 1 && matches!(raised, Control::Error(_)) {
                     // Every entry with `L`'s targets created first, as yq's resolving `L` creates
                     // them (it pads an array for an index past its end). `L` raised nowhere above.
                     let created = Expr::Update {

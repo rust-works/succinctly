@@ -139,6 +139,36 @@ fn an_eval_all_update_raises_its_last_failing_target_8209() -> Result<()> {
     )
 }
 
+/// Under `--eval-all`, a document whose own replay is declined runs the documents in their order,
+/// each update keeping its first failing target's error, as before #8209; these rows answer as
+/// yq does, captured from yq v4.53.3 (the reviewer's sweep of #8222).
+#[test]
+fn eval_all_rows_whose_replay_is_declined_8209() -> Result<()> {
+    const XY: &str = "a: {x: 1, y: 2}\nb: {x: 3, y: 4}\n---\na: {x: 5, y: 6}\n";
+    for (filter, input, message) in [
+        (
+            "(.c[-1], .c[0]) |= error(key)",
+            "c: [3]\n---\nc: [5, 6]\n",
+            "0",
+        ),
+        (
+            "(.c[0], .c[-1], .c[1]) |= error(.)",
+            "a: 1\n---\nc: [5]\n",
+            "null",
+        ),
+        ("(.a.x, .a) |= ((. == 1) // error(tag))", XY, "!!map"),
+        ("(.a[], .b[]) |= error(document_index)", XY, "0"),
+        (
+            "(.a.x, .a.y, .b.x) |= error(path | join(\".\"))",
+            "a: &m {x: 1}\nb: *m\n",
+            "a.x",
+        ),
+    ] {
+        assert_raises(filter, input, &["--eval-all"], message)?;
+    }
+    Ok(())
+}
+
 /// A right side that raises at a target only before a later target's write: on the way back the
 /// write is there and nothing raises, and yq raises the first error too (`x`).
 #[test]
