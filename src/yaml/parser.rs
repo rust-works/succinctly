@@ -3812,7 +3812,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         // A flow collection keying the entry (`&k [a, b]: v`) counts too (#1188).
         // A `|` or `>` after the properties starts a block scalar, never a key: go-yaml refuses
         // `&a |a: 1` at its header (#8253), which the line join makes of `--- &a |` / `a: 1`.
-        let block_scalar = self.yq_mode && matches!(self.peek(), Some(b'|' | b'>'));
+        // Not on an indented first marker line, which no join reached (see
+        // `on_indented_first_marker_line`).
+        let block_scalar = self.yq_mode
+            && matches!(self.peek(), Some(b'|' | b'>'))
+            && !self.on_indented_first_marker_line(self.pos);
         let result = if block_scalar {
             false
         } else {
@@ -4082,6 +4086,25 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             _ => return Ok(()),
         };
         Err(self.err_unexpected_char(self.pos, message))
+    }
+
+    /// Whether `at` is on the first document's `---` line and that marker is indented (#8253). yq's
+    /// join drops the blanks in front of a first marker, so one that is still indented here is one no
+    /// join reached (a front matter after a byte-order mark or under `--header-preprocess=false`),
+    /// which yq reads as text, and the yq-only refusals of #8253 leave it to the reading it had.
+    fn on_indented_first_marker_line(&self, at: usize) -> bool {
+        if self.documents_started > 1 {
+            return false;
+        }
+        let line_start = self.input[..at]
+            .iter()
+            .rposition(|&b| matches!(b, b'\n' | b'\r'))
+            .map_or(0, |start| start + 1);
+        let blanks = self.input[line_start..]
+            .iter()
+            .take_while(|&&b| b == b' ')
+            .count();
+        blanks > 0 && Self::marker_prefix(&self.input[line_start + blanks..], b"---")
     }
 
     /// Start a new document within the virtual root sequence.
@@ -9702,14 +9725,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         {
             return Ok(());
         }
-        if self.documents_started <= 1 {
-            let line_start = self.input[..self.block_header_pos]
-                .iter()
-                .rposition(|&b| matches!(b, b'\n' | b'\r'))
-                .map_or(0, |at| at + 1);
-            if self.input.get(line_start) != Some(&b'-') {
-                return Ok(());
-            }
+        if self.on_indented_first_marker_line(self.block_header_pos) {
+            return Ok(());
         }
         let mut at = self.pos;
         loop {

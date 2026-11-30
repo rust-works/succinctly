@@ -2648,7 +2648,10 @@ fn apply_front_matter(
     // Without the slurp yq reads the front matter with no header, which refuses what the reading
     // below, made for a header, does not (`<BOM>--- a: 1`, #8253). Only the refusal is taken from
     // it: the front matter is printed as before.
-    if (had_bom || header_off) && !yaml.is_empty() {
+    // A second mark makes the marker line text to yq (`<BOM><BOM>--- - a` is `"--- - a"`), which
+    // this reading does not follow, so it is not checked.
+    if (had_bom || header_off) && !yaml.is_empty() && front_matter::leading_bom_len(&raw_bytes) == 0
+    {
         if let Err(e) = YamlIndex::build_yq_after_bom(yaml) {
             anyhow::bail!("YAML parse error: {e}");
         }
