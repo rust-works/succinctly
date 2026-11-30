@@ -273,16 +273,19 @@ fn rename_target(expr: &Expr) -> bool {
     }
 }
 
-/// The rename half of a comma target the parser split into value writes and a rename (#8140).
+/// The rename half of a comma target the parser split into a rename and value writes (#8140), or a
+/// pipe or parenthesis that holds one.
 fn split_rename(expr: &Expr) -> bool {
-    matches!(
-        expr,
+    match expr {
         Expr::MetaAssign {
             target,
             slot: MetaSlot::KeyName,
             ..
-        } if target.is_split_key_rename()
-    )
+        } => target.is_split_key_rename(),
+        Expr::Pipe(parts) => parts.iter().any(split_rename),
+        Expr::Paren(inner) => split_rename(inner),
+        _ => false,
+    }
 }
 
 /// A value write of a split comma target past a slice (#8140): `PATH = LITERAL` or `PATH |=

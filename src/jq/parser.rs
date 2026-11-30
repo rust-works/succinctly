@@ -1175,6 +1175,10 @@ fn is_ident_continue_char(c: char) -> bool {
 /// `parse_with_expr`, which sits in the grammar's recursion, as it was.
 #[inline(never)]
 fn finish_with(path: Expr, update: &Expr) -> Expr {
+    // #8140: `with` keeps the effect of each assignment in its update, which a comma target split
+    // into a rename and writes no longer is as a whole: it keeps the target it had before.
+    let joined = unsplit_mixed_key_assigns(update);
+    let update = joined.as_ref().unwrap_or(update);
     if let Some(stages) = with_meta_stages(&path, update) {
         return stages;
     }
@@ -3336,6 +3340,30 @@ fn unsplit_mixed_key_assign(stage: &Expr) -> Option<Expr> {
             value: value.clone(),
         }
     })
+}
+
+/// `expr` with every split comma target in its pipes, commas and parentheses made the assignment
+/// it was before the split ([`unsplit_mixed_key_assign`]), or `None` where it holds none (#8140).
+fn unsplit_mixed_key_assigns(expr: &Expr) -> Option<Expr> {
+    if let Some(joined) = unsplit_mixed_key_assign(expr) {
+        return Some(joined);
+    }
+    let rebuilt = |parts: &[Expr]| -> Option<Vec<Expr>> {
+        let joined: Vec<Option<Expr>> = parts.iter().map(unsplit_mixed_key_assigns).collect();
+        joined.iter().any(Option::is_some).then(|| {
+            joined
+                .into_iter()
+                .zip(parts)
+                .map(|(joined, part)| joined.unwrap_or_else(|| part.clone()))
+                .collect()
+        })
+    };
+    match expr {
+        Expr::Paren(inner) => unsplit_mixed_key_assigns(inner).map(|e| Expr::Paren(Box::new(e))),
+        Expr::Pipe(parts) => rebuilt(parts).map(|parts| Expr::Pipe(parts.into())),
+        Expr::Comma(parts) => rebuilt(parts).map(Expr::Comma),
+        _ => None,
+    }
 }
 
 /// #6821: a pipe in yq mode whose stage after the first is a bare `$name`. yq's `GET_VARIABLE`
