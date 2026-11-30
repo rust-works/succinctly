@@ -10831,9 +10831,11 @@ fn split_trailing_static_nav(expr: &Expr) -> Option<(Expr, Expr, Vec<TreeStep<'_
 /// document's route cannot give it (`is_alias_sensitive_assign` takes no navigation stage).
 /// The rest must itself be a presentation-preserving write.
 fn split_leading_static_nav(expr: &Expr) -> Option<(Expr, Expr, Vec<TreeStep<'_>>)> {
-    let (nav, rest) = split_leading_nav_then_write(expr, &|stage| {
-        static_nav_steps(stage).is_some_and(|steps| !steps.is_empty())
-    })?;
+    let (nav, rest) = split_leading_nav_then_write(
+        expr,
+        &|stage| static_nav_steps(stage).is_some_and(|steps| !steps.is_empty()),
+        &reads_node_context,
+    )?;
     let steps = nav
         .iter()
         .filter_map(|stage| static_nav_steps(stage))
@@ -10853,9 +10855,19 @@ fn split_leading_filtering_nav(expr: &Expr) -> Option<(Expr, Expr)> {
     if split_leading_static_nav(expr).is_some() {
         return None;
     }
-    let (nav, rest) = split_leading_nav_then_write(expr, &|stage| {
-        !matches!(strip_parens(stage), Expr::Identity) && navigates_and_filters_only(stage)
-    })?;
+    // A `tag` read is the node's own, which its cursor answers wherever the rest runs; the parser
+    // copies the navigation's `select(tag == ..)` into the rest after a `..` (#6860).
+    let (nav, rest) = split_leading_nav_then_write(
+        expr,
+        &|stage| {
+            !matches!(strip_parens(stage), Expr::Identity) && navigates_and_filters_only(stage)
+        },
+        &|rest| {
+            jq::walk::contains_builtin(rest, |b| {
+                !matches!(b, Builtin::Tag) && is_node_context_read(b)
+            })
+        },
+    )?;
     // The rest may run once per node and then again on the route below: it must have no effect of
     // its own to repeat.
     let nav = pipe_of(&nav);
@@ -10865,11 +10877,12 @@ fn split_leading_filtering_nav(expr: &Expr) -> Option<(Expr, Expr)> {
 
 /// `expr`'s plain-pipe stages split after its leading run of stages `is_nav` accepts, when that
 /// run is non-empty and what follows is a presentation-preserving write that reads nothing of its
-/// node's place in the document: the shape [`split_leading_static_nav`] and
+/// node's place in the document (`reads_context`): the shape [`split_leading_static_nav`] and
 /// [`split_leading_filtering_nav`] share.
 fn split_leading_nav_then_write<'e>(
     expr: &'e Expr,
     is_nav: &dyn Fn(&Expr) -> bool,
+    reads_context: &dyn Fn(&Expr) -> bool,
 ) -> Option<(Vec<&'e Expr>, Expr)> {
     let mut stages = Vec::new();
     flatten_plain_pipe(expr, &mut stages);
@@ -10891,7 +10904,7 @@ fn split_leading_nav_then_write<'e>(
     }
     // What a write reads of the node it is on (`key`, `path`, `parent`, `line`, a comment) is
     // answered from the node's place in the document, which the navigated snapshot has not got.
-    if reads_node_context(&rest) || !is_alias_sensitive_assign(&rest) {
+    if reads_context(&rest) || !is_alias_sensitive_assign(&rest) {
         return None;
     }
     Some((nav.to_vec(), rest))
@@ -10994,32 +11007,35 @@ fn holds_write(expr: &Expr) -> bool {
 /// on a navigated node cannot answer these, so a write behind a navigation that uses one stays
 /// refused instead of printing the wrong text.
 fn reads_node_context(expr: &Expr) -> bool {
-    jq::walk::contains_builtin(expr, |b| {
-        matches!(
-            b,
-            Builtin::Path(_)
-                | Builtin::PathNoArg
-                | Builtin::Paths
-                | Builtin::PathsFilter(_)
-                | Builtin::LeafPaths
-                | Builtin::Parent
-                | Builtin::ParentN(_)
-                | Builtin::Key
-                | Builtin::Line
-                | Builtin::Column
-                | Builtin::DocumentIndex
-                | Builtin::FileIndex
-                | Builtin::Filename
-                | Builtin::InputLineNumber
-                | Builtin::Tag
-                | Builtin::Anchor
-                | Builtin::Alias
-                | Builtin::Style
-                | Builtin::LineComment
-                | Builtin::HeadComment
-                | Builtin::FootComment
-        )
-    })
+    jq::walk::contains_builtin(expr, is_node_context_read)
+}
+
+/// Whether `b` is one of the reads [`reads_node_context`] looks for.
+fn is_node_context_read(b: &Builtin) -> bool {
+    matches!(
+        b,
+        Builtin::Path(_)
+            | Builtin::PathNoArg
+            | Builtin::Paths
+            | Builtin::PathsFilter(_)
+            | Builtin::LeafPaths
+            | Builtin::Parent
+            | Builtin::ParentN(_)
+            | Builtin::Key
+            | Builtin::Line
+            | Builtin::Column
+            | Builtin::DocumentIndex
+            | Builtin::FileIndex
+            | Builtin::Filename
+            | Builtin::InputLineNumber
+            | Builtin::Tag
+            | Builtin::Anchor
+            | Builtin::Alias
+            | Builtin::Style
+            | Builtin::LineComment
+            | Builtin::HeadComment
+            | Builtin::FootComment
+    )
 }
 
 /// The node `steps` reach in `value`, with the presentation tree of that node, as a result of
@@ -11276,7 +11292,25 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
         // answers, as the document that node is ([`navigated_nodes`] says which answers qualify).
         // A run that reports anything (`.x = 1` on a sequence) is dropped for the route below,
         // which reports it as it always has: yq prints none of the outputs before the failure.
-        if let Some((nav, rest)) = split_leading_filtering_nav(expr) {
+        //
+        // Not a `style` write on a document with an explicit tag: yq stops printing a `!!seq` or
+        // `!!map` it sets a style on, which a write anywhere here does not follow, so it stays
+        // refused as before.
+        let restyles_a_tag = |rest: &Expr| {
+            cursor.index().has_explicit_tags()
+                && jq::walk::any_subexpr(rest, &mut |e| {
+                    matches!(
+                        e,
+                        Expr::MetaAssign {
+                            slot: MetaSlot::Style,
+                            ..
+                        }
+                    )
+                })
+        };
+        if let Some((nav, rest)) =
+            split_leading_filtering_nav(expr).filter(|(_, rest)| !restyles_a_tag(rest))
+        {
             if let Some(navigated) = navigated_nodes(&nav, cursor) {
                 let mut scratch = ErrorSink::default();
                 let mut out = Vec::with_capacity(navigated.len());
