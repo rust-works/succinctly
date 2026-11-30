@@ -27,6 +27,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 #[cfg(not(test))]
 use alloc::vec::Vec;
+use core::ops::Range;
 
 #[cfg(not(test))]
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -2633,9 +2634,10 @@ struct Parser<'a> {
     /// so `{a: -1 * 2}` is a syntax error in jq (#3397). Cleared inside every
     /// nested [`Parser::parse_expr`], where `-1 * 2` is `-(1 * 2)` as usual.
     expd_operand: bool,
-    /// How many yq `~` tokens the primary parser has taken (#8107): a bracket key that is the null
-    /// literal and took any is spelled `~`, not `null`.
-    tilde_tokens: usize,
+    /// The yq null literals the primary parser has taken that are not spelled `null`, as written:
+    /// `~` (#8107) and another case of `null`, such as `Null` or `NULL` (#8182). A bracket key
+    /// that is the null literal and took one is spelled so, not `null`.
+    spelled_nulls: Vec<&'a str>,
     /// Whether a computed object key spelled `~` names the key `~` (#8125), which only
     /// [`parse_program_spelling_yq_tilde_keys`] asks for.
     spell_tilde_keys: bool,
@@ -4215,7 +4217,7 @@ impl<'a> Parser<'a> {
             wrong_arity_call: None,
             last_primary_is_term: true,
             expd_operand: false,
-            tilde_tokens: 0,
+            spelled_nulls: Vec::new(),
             spell_tilde_keys: false,
             in_path_arg: 0,
             last_primary_ended_generic_optional: false,
@@ -4476,6 +4478,18 @@ impl<'a> Parser<'a> {
             Expr::Comma(rest)
         };
         Ok((items[0].clone(), replacement))
+    }
+
+    /// The word at the cursor when it is yq's null literal in a case other than `null` (`Null`,
+    /// `NULL`, `nUlL`): yq's lexer reads the literal case-insensitively (#8182). Yq mode only:
+    /// `succinctly jq 'Null'` stays an undefined function.
+    fn yq_spelled_null(&self) -> Option<&'a str> {
+        let word = self.input.get(self.pos..self.pos + 4)?;
+        (self.mode == ParserMode::Yq
+            && word != "null"
+            && word.eq_ignore_ascii_case("null")
+            && self.matches_spelling(word))
+        .then_some(word)
     }
 
     /// Check if current position matches a keyword (followed by non-ident char).
@@ -5454,20 +5468,22 @@ impl<'a> Parser<'a> {
         // Parse the bracket contents as a full expression. `:` can never be
         // consumed by an expression here — object construction needs `{`, and a
         // namespaced call needs `::` — so it reliably marks a slice.
-        let tildes_before = self.tilde_tokens;
+        let spelled_before = self.spelled_nulls.len();
         let key = self.parse_expr()?;
         self.skip_ws();
 
         match self.peek() {
             Some(']') => {
                 // #8107: yq names a mapping's member by the key's text, and `~` spells the key `~`,
-                // not the `null` the literal resolves to, so `.m[~]` is the bracket `.m["~"]`.
-                let key = if self.mode == ParserMode::Yq
-                    && Self::is_tilde_key(&key, self.tilde_tokens - tildes_before)
-                {
-                    Expr::Literal(Literal::String("~".into()))
-                } else {
-                    key
+                // not the `null` the literal resolves to, so `.m[~]` is the bracket `.m["~"]`, and
+                // `.m[Null]` is `.m["Null"]` (#8182).
+                let key = match self.spelled_nulls.get(spelled_before) {
+                    Some(&spelling)
+                        if self.mode == ParserMode::Yq && Self::is_null_literal_key(&key) =>
+                    {
+                        Expr::Literal(Literal::String(spelling.into()))
+                    }
+                    _ => key,
                 };
                 self.next();
                 // #7999: yq indexes a mapping by a number key's text, so `.m[0x1]` and `.m[01]`
@@ -5923,15 +5939,15 @@ impl<'a> Parser<'a> {
         Expr::spelled_int_key(key).is_some()
     }
 
-    /// Whether a bracket key is yq's null literal written `~` (#8107), seen through parens:
-    /// `tildes` is how many `~` tokens the key took, which tells `~` from `null` once both parse
-    /// to [`Literal::Null`]: a key that is that lone literal took a `~` only if it is spelled so.
-    fn is_tilde_key(key: &Expr, tildes: usize) -> bool {
+    /// Whether a bracket key is yq's null literal, seen through parens (#8107). Such a key took one
+    /// null token, so it is spelled other than `null` (`~`, `Null`) exactly when it took one of
+    /// [`Self::spelled_nulls`].
+    fn is_null_literal_key(key: &Expr) -> bool {
         let mut key = key;
         while let Expr::Paren(inner) = key {
             key = inner;
         }
-        tildes > 0 && matches!(key, Expr::Literal(Literal::Null))
+        matches!(key, Expr::Literal(Literal::Null))
     }
 
     /// Fold a slice bound to the `i64` every navigation step uses, seeing
@@ -6169,8 +6185,9 @@ impl<'a> Parser<'a> {
         self.skip_ws();
 
         let mut entries = Vec::new();
-        // #8125: for each yq entry that took a `~`, its index and how many it took.
-        let mut tilde_entries: Vec<(usize, usize)> = Vec::new();
+        // #8125: for each yq entry that took a `~` (or another spelled null, #8182), its index and
+        // the range of `self.spelled_nulls` its key took.
+        let mut tilde_entries: Vec<(usize, Range<usize>)> = Vec::new();
         // #5323: the interpolated shorthand keys that may yield several values, as `(index of
         // the entry, the variable its key output is bound to, the key string)`.
         let mut multi_valued_keys: Vec<(usize, String, Expr)> = Vec::new();
@@ -6237,14 +6254,14 @@ impl<'a> Parser<'a> {
             };
             if let Some(group) = pair_group {
                 for (entry, tildes) in group {
-                    if tildes > 0 {
+                    if !tildes.is_empty() {
                         tilde_entries.push((entries.len(), tildes));
                     }
                     entries.push(entry);
                 }
             } else if yq_entry {
                 let (entry, tildes) = self.parse_yq_object_entry_after(after_comma)?;
-                if tildes > 0 {
+                if !tildes.is_empty() {
                     tilde_entries.push((entries.len(), tildes));
                 }
                 entries.push(entry);
@@ -6441,7 +6458,7 @@ impl<'a> Parser<'a> {
         }
 
         if self.spell_tilde_keys {
-            Self::spell_tilde_entries(&mut entries, &tilde_entries);
+            Self::spell_tilde_entries(&mut entries, &tilde_entries, &self.spelled_nulls);
         }
         if multi_valued_keys.is_empty() {
             return Ok(Expr::Object(entries));
@@ -6662,7 +6679,7 @@ impl<'a> Parser<'a> {
     /// parenthesised expression it always was, which is also where its error is reported.
     /// A pair outside an object (`("a": 2)` alone) stays a parse error: yq answers a
     /// one-element sequence nested in a sequence there, a shape with no `Expr`.
-    fn try_parse_yq_pair_group(&mut self, top: bool) -> Option<Vec<(ObjectEntry, usize)>> {
+    fn try_parse_yq_pair_group(&mut self, top: bool) -> Option<Vec<(ObjectEntry, Range<usize>)>> {
         if !self.paren_group_may_hold_pair() || self.pair_group_budget == 0 {
             return None;
         }
@@ -6743,7 +6760,7 @@ impl<'a> Parser<'a> {
     }
 
     /// The body of [`Self::try_parse_yq_pair_group`]; a `None` makes the caller rewind.
-    fn parse_yq_pair_group_body(&mut self) -> Option<Vec<(ObjectEntry, usize)>> {
+    fn parse_yq_pair_group_body(&mut self) -> Option<Vec<(ObjectEntry, Range<usize>)>> {
         self.next(); // (
         self.skip_ws();
         let mut group = Vec::new();
@@ -6788,7 +6805,7 @@ impl<'a> Parser<'a> {
     fn parse_yq_object_entry_after(
         &mut self,
         after_comma: bool,
-    ) -> Result<(ObjectEntry, usize), ParseError> {
+    ) -> Result<(ObjectEntry, Range<usize>), ParseError> {
         let claimed = after_comma && self.claim_yq_minus_owner(YqMinusOwner::Named(","));
         let entry = self.parse_yq_object_entry();
         self.release_yq_minus_owner(claimed);
@@ -6803,18 +6820,19 @@ impl<'a> Parser<'a> {
     /// interpolation is folded back to [`ObjectKey::Literal`] so the common
     /// `{"a": 1}` keeps the shape the evaluators' fast path expects.
     ///
-    /// Also answers how many `~` tokens the key took (#8125).
-    fn parse_yq_object_entry(&mut self) -> Result<(ObjectEntry, usize), ParseError> {
-        let tildes_before = self.tilde_tokens;
+    /// Also answers the range of [`Self::spelled_nulls`] the key took (#8125): its `~` tokens, and
+    /// its other spellings of `null` (#8182).
+    fn parse_yq_object_entry(&mut self) -> Result<(ObjectEntry, Range<usize>), ParseError> {
+        let tildes_before = self.spelled_nulls.len();
         let first = self.parse_pipe_no_comma_with_booleans()?;
-        let tildes = self.tilde_tokens - tildes_before;
+        let tildes = tildes_before..self.spelled_nulls.len();
         self.skip_ws();
         if self.peek() != Some(':') {
             let entry = ObjectEntry {
                 key: ObjectKey::Bare,
                 value: first,
             };
-            return Ok((entry, 0));
+            return Ok((entry, 0..0));
         }
         self.next();
         self.skip_yq_space();
@@ -6830,30 +6848,36 @@ impl<'a> Parser<'a> {
         Ok((ObjectEntry { key, value }, tildes))
     }
 
-    /// Spell the `~` keys of one object's `entries` (#8125), given for each entry that took a `~`
-    /// its index and how many it took. All of them or none, and only in an object every computed
-    /// key of which is nothing but literals: beside a key whose null still spells `null` (one read
-    /// at run time, or a `null` in a key with a `~`, `(~, null)`), a key `~` can make two members
-    /// where one was before and yq has one.
-    fn spell_tilde_entries(entries: &mut [ObjectEntry], tilde_entries: &[(usize, usize)]) {
+    /// Spell the `~` keys of one object's `entries` (#8125), and those written `Null`, `NULL` or
+    /// another case of `null` (#8182), given for each entry that took one its index and the range
+    /// of `spellings` it took. All of them or none, and only in an object every computed key of
+    /// which is nothing but literals: beside a key whose null still spells `null` (one read at run
+    /// time, or a `null` in a key with a `~`, `(~, null)`), a key `~` can make two members where
+    /// one was before and yq has one.
+    fn spell_tilde_entries(
+        entries: &mut [ObjectEntry],
+        tilde_entries: &[(usize, Range<usize>)],
+        spellings: &[&str],
+    ) {
         let literal_keys = entries.iter().all(|entry| match &entry.key {
             ObjectKey::Literal(_) => true,
             ObjectKey::Expr(key) => Self::null_literal_count(key).is_some(),
             ObjectKey::Bare => false,
         });
-        // Whether every `null` of each key that took a `~` was written so.
+        // Whether no `null` of a key that took a `~` was written `null`.
         let all_tildes = tilde_entries
             .iter()
-            .all(|&(index, tildes)| match &entries[index].key {
-                ObjectKey::Expr(key) => Self::null_literal_count(key) == Some(tildes),
+            .all(|(index, tildes)| match &entries[*index].key {
+                ObjectKey::Expr(key) => Self::null_literal_count(key) == Some(tildes.len()),
                 ObjectKey::Literal(_) | ObjectKey::Bare => false,
             });
         if !literal_keys || !all_tildes {
             return;
         }
-        for &(index, _) in tilde_entries {
-            if let ObjectKey::Expr(key) = &mut entries[index].key {
-                Self::spell_null_literals_as_tilde(key);
+        for (index, tildes) in tilde_entries {
+            if let ObjectKey::Expr(key) = &mut entries[*index].key {
+                let mut spelled = spellings[tildes.clone()].iter().copied();
+                Self::spell_null_literals_as_tilde(key, &mut spelled);
             }
         }
     }
@@ -6871,15 +6895,25 @@ impl<'a> Parser<'a> {
     }
 
     /// Replace every `null` literal of a key [`Self::null_literal_count`] accepts with the string
-    /// `~` (#8125). Only for a key whose every `null` was written `~`. The key stays
+    /// it was written as, `~` (#8125) or `Null` (#8182), taken from `spelled` in source order.
+    /// Only for a key none of whose `null`s was written `null`. The key stays
     /// [`ObjectKey::Expr`], so it is not taken for a key the filter spells as a string (#8137).
-    fn spell_null_literals_as_tilde(key: &mut Expr) {
+    fn spell_null_literals_as_tilde<'s>(
+        key: &mut Expr,
+        spelled: &mut impl Iterator<Item = &'s str>,
+    ) {
         match key {
-            Expr::Literal(lit @ Literal::Null) => *lit = Literal::String("~".into()),
-            Expr::Paren(inner) => Self::spell_null_literals_as_tilde(inner),
-            Expr::Comma(branches) => branches
-                .iter_mut()
-                .for_each(Self::spell_null_literals_as_tilde),
+            Expr::Literal(lit @ Literal::Null) => {
+                if let Some(spelling) = spelled.next() {
+                    *lit = Literal::String(spelling.into());
+                }
+            }
+            Expr::Paren(inner) => Self::spell_null_literals_as_tilde(inner, spelled),
+            Expr::Comma(branches) => {
+                for branch in branches {
+                    Self::spell_null_literals_as_tilde(branch, spelled);
+                }
+            }
             _ => {}
         }
     }
@@ -7592,8 +7626,8 @@ impl<'a> Parser<'a> {
             // #5456: yq's `~` is the null literal.
             // It takes no postfix: yq answers `bad expression` for `~[0]` and `~.a`.
             Some('~') if self.mode == ParserMode::Yq => {
+                self.spelled_nulls.push(&self.input[self.pos..self.pos + 1]);
                 self.next();
-                self.tilde_tokens += 1;
                 self.last_primary_is_term = true; // #3038: leaf Term
                 Ok(Expr::Literal(Literal::Null))
             }
@@ -7628,7 +7662,17 @@ impl<'a> Parser<'a> {
             // has the full history).
             Some(c) if is_ident_start_char(c) => {
                 let keyword_start = self.pos;
-                if self.matches_keyword("null") {
+                if let Some(spelling) = self.yq_spelled_null() {
+                    // #8182: yq's lexer reads `null` in any case, so `Null` and `NULL` are the
+                    // null literal too, which keeps the text it was written with.
+                    self.spelled_nulls.push(spelling);
+                    self.pos += spelling.len();
+                    self.zero_arity_or_wrong_arity_call(
+                        keyword_start,
+                        None,
+                        Expr::Literal(Literal::Null),
+                    )
+                } else if self.matches_keyword("null") {
                     self.consume_keyword("null");
                     // #2036: `null`/`true`/`false` are literal tokens in
                     // jq's own grammar, not shadowable identifier calls --
