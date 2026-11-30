@@ -1137,15 +1137,42 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// which runs once the next node opens (or at EOF) and can see both
     /// sides.
     fn record_standalone_comment(&mut self, start: usize, end: usize) {
+        let Some(column) = self.standalone_column_before(start) else {
+            return;
+        };
+        self.record_comment_line(start, end, column, None);
+    }
+
+    /// The comment on the first document's `---` line behind no head (#8201): yq reads `--- # c`
+    /// there as it reads `---` / `# c`, a standalone line at column 0 under the marker with no blank
+    /// line above it. Only the first document's marker, and only with [`Self::yq_no_head`]: the
+    /// comment on a later document's marker is not the same as one under it in yq (a blank line
+    /// after it does not hand it back to the document before), and a head-slurping stream's leading
+    /// marker is its header's. The cursor is on the `#`, and is left at the end of its line.
+    fn record_first_marker_comment(&mut self) {
+        if !(self.yq_no_head && self.documents_started == 1 && self.peek() == Some(b'#')) {
+            return;
+        }
+        let start = self.pos;
+        self.skip_to_eol();
+        self.record_comment_line(start, self.pos, 0, Some(false));
+    }
+
+    /// [`Self::record_standalone_comment`] for a line at `column`; `blank_before`, when given, is
+    /// whether a blank line stands above it, read off the text otherwise.
+    fn record_comment_line(
+        &mut self,
+        start: usize,
+        end: usize,
+        column: usize,
+        blank_before: Option<bool>,
+    ) {
         let (start, end) = (start as u32, end as u32);
         // Where the comment line recorded before this one ended, for `blank_line_precedes`.
         let previous_comment_end = self.comment_watermark as usize;
         if start < self.comment_watermark {
             return;
         }
-        let Some(column) = self.standalone_column_before(start as usize) else {
-            return;
-        };
         self.comment_watermark = end;
         // A blank line between the pending block and this line ends that
         // block: its `blank_after` is now known to be true, so settle it
@@ -1221,7 +1248,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             let blank_before = if after_split {
                 self.pending_block.blank_before
             } else {
-                self.blank_line_precedes(start as usize, previous_comment_end)
+                blank_before.unwrap_or_else(|| {
+                    self.blank_line_precedes(start as usize, previous_comment_end)
+                })
             };
             self.capture_pending_block(column, after_split, blank_before, follows_foot_at);
         }
@@ -10180,6 +10209,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 self.parse_inline_document_value()?;
                 // Don't skip newlines yet - let the main loop handle it
             } else {
+                self.record_first_marker_comment();
                 self.skip_newlines();
             }
         }
@@ -10294,6 +10324,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 if self.has_content_on_line() {
                     self.parse_inline_document_value()?;
                 } else {
+                    self.record_first_marker_comment();
                     self.skip_newlines();
                 }
                 continue;

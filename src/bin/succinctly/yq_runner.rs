@@ -1335,11 +1335,11 @@ fn holds_one_bare_marker_document(text: &[u8]) -> bool {
 /// tab outside the marker line, a lone `\r`, a Unicode line break or byte-order mark, a text that is
 /// not UTF-8, and a character yq's reader refuses: yq reads a document of its own from the first
 /// two, and the others were not captured. So do an indented `---` line, which yq reads as content of
-/// its own, a first sequence item with a comment after its `- ` (the no-header reading puts that
-/// comment above the ones over the sequence), and a blank line ahead of the content unless
-/// `blank_ok`. A text with no content passes only as [`holds_one_bare_marker_document`] (#8154).
-fn reads_alike_with_no_header(text: &[u8], blank_ok: bool) -> bool {
-    let (mut markers, mut blank) = (0, false);
+/// its own, and a first sequence item with a comment after its `- ` (the no-header reading puts that
+/// comment above the ones over the sequence). A text with no content passes only as
+/// [`holds_one_bare_marker_document`] (#8154).
+fn reads_alike_with_no_header(text: &[u8]) -> bool {
+    let mut markers = 0;
     let mut lines = text.split(|&b| b == b'\n');
     loop {
         let Some(line) = lines.next() else {
@@ -1356,7 +1356,6 @@ fn reads_alike_with_no_header(text: &[u8], blank_ok: bool) -> bool {
         }
         let rest = line.trim_start_matches(' ');
         if rest.is_empty() || rest.starts_with('#') || line.starts_with('%') {
-            blank |= rest.is_empty();
             continue;
         }
         let Some(after) = line
@@ -1367,8 +1366,7 @@ fn reads_alike_with_no_header(text: &[u8], blank_ok: bool) -> bool {
             return !(rest.starts_with('\t')
                 || rest.starts_with("---")
                 || line.starts_with("...")
-                || is_item_with_a_comment(rest)
-                || (blank && !blank_ok));
+                || is_item_with_a_comment(rest));
         };
         markers += 1;
         if markers > 1 {
@@ -1377,7 +1375,7 @@ fn reads_alike_with_no_header(text: &[u8], blank_ok: bool) -> bool {
         let after = after.trim_start_matches([' ', '\t']);
         if !after.is_empty() && !after.starts_with('#') {
             // Content on the marker line.
-            return blank_ok || !blank;
+            return true;
         }
     }
 }
@@ -1691,14 +1689,11 @@ fn empty_input_reads_as(
         // header route comes closer to, so a file with a `#` keeps that route there.
         // #8178: so is a later file with content, whose leading blank lines, comments and marker
         // were printed as a first file's header.
-        // `--unwrapScalar=false` keeps the route for a file with a blank line ahead of its
-        // content: that line stood in for the one yq prints for an earlier file's document with no
-        // content, which `succinctly yq` leaves out there.
         let wrap_scalars = WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst);
         let later_document = later_eval_all_file
             && matches!(format, InputFormat::Yaml | InputFormat::Kyaml)
             && (holds_one_bare_marker_document(&bytes)
-                || (reads_alike_with_no_header(&bytes, !wrap_scalars)
+                || (reads_alike_with_no_header(&bytes)
                     // A merge key's map is printed through a route that drops a no-header
                     // document's head comment, so a file with content that may hold one keeps its
                     // route, as does one that may repeat a root key.
@@ -13066,7 +13061,11 @@ fn output_value<W: Write>(
                 }
             }
         }
-        if !header_only || config.nul_output {
+        // #8201: `--unwrapScalar=false` prints the empty scalar as a node, which ends a line of its own.
+        if !header_only
+            || config.nul_output
+            || WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst)
+        {
             write_terminator(writer, config)?;
         }
         return Ok(());
@@ -16193,7 +16192,12 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                         // comment -- so adding this terminator on top would
                         // double-terminate it, printing a spurious blank
                         // line real yq never has.
-                        if !header_only || terminator == Terminator::Nul {
+                        // #8201: not under `--unwrapScalar=false`, which prints the empty scalar
+                        // as a node, on a line of its own.
+                        if !header_only
+                            || terminator == Terminator::Nul
+                            || WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst)
+                        {
                             terminator.write_io($writer)?;
                         }
                         // Streaming skips evaluation, so inspect the document
@@ -18885,20 +18889,11 @@ mod tests {
             "---\n",
             "# c\n--- # d\n",
         ] {
-            assert!(
-                reads_alike_with_no_header(alike.as_bytes(), false),
-                "{alike:?}"
-            );
+            assert!(reads_alike_with_no_header(alike.as_bytes()), "{alike:?}");
         }
+        // #8201: a blank line ahead of the content, under `--unwrapScalar=false` too.
         for blank in ["\nb: 2\n", "# c\n\nb: 2\n", "---\n  \nb: 2\n", "\n--- c\n"] {
-            assert!(
-                reads_alike_with_no_header(blank.as_bytes(), true),
-                "{blank:?}"
-            );
-            assert!(
-                !reads_alike_with_no_header(blank.as_bytes(), false),
-                "{blank:?}"
-            );
+            assert!(reads_alike_with_no_header(blank.as_bytes()), "{blank:?}");
         }
         for other in [
             "",
@@ -18915,21 +18910,18 @@ mod tests {
             "# c\u{2028}b: 2\n",
             "# \u{1}\nb: 2\n",
         ] {
-            assert!(
-                !reads_alike_with_no_header(other.as_bytes(), true),
-                "{other:?}"
-            );
+            assert!(!reads_alike_with_no_header(other.as_bytes()), "{other:?}");
         }
-        assert!(!reads_alike_with_no_header(b"# \xff\nb: 2\n", true));
+        assert!(!reads_alike_with_no_header(b"# \xff\nb: 2\n"));
     }
 
     /// #8178: shapes the no-header reading mangles, which keep the header route.
     #[test]
     fn test_later_file_shapes_kept_on_the_header_route_8178() {
-        assert!(!reads_alike_with_no_header(b"# h\n- # c\n  1\n", true));
-        assert!(!reads_alike_with_no_header(b"-\t#c\n", true));
-        assert!(reads_alike_with_no_header(b"# h\n- 1 # c\n", true));
-        assert!(reads_alike_with_no_header(b"# h\n-# c\n", true));
+        assert!(!reads_alike_with_no_header(b"# h\n- # c\n  1\n"));
+        assert!(!reads_alike_with_no_header(b"-\t#c\n"));
+        assert!(reads_alike_with_no_header(b"# h\n- 1 # c\n"));
+        assert!(reads_alike_with_no_header(b"# h\n-# c\n"));
         for repeat in [
             "b: 2\nb: 3\n",
             "b: |\n&a b: 2\n",
