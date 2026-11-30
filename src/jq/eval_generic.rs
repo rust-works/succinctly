@@ -3237,6 +3237,20 @@ fn yq_slices_to_empty_sequence<C: DocumentCursor, V: DocumentValue>(cursor: &C, 
     }
 }
 
+/// Whether yq tags the node at `cursor` `!!null` (#8219), a tag its slice keeps: `-e` reads that
+/// slice, printed `!!null []`, as no match. An explicit core tag decides alone (`!!null ''` is
+/// `!!null`, `!foo ~` is not); an alias node has no tag of its own, so it is not.
+fn yq_node_is_null_tagged<C: DocumentCursor, V: DocumentValue>(cursor: &C, value: &V) -> bool {
+    !cursor.is_alias()
+        && match cursor
+            .explicit_tag()
+            .filter(|tag| !crate::yaml::is_non_specific_tag(tag))
+        {
+            Some(tag) => crate::yaml::yq_tagged_no_match("", tag) == Some(true),
+            None => value.is_null(),
+        }
+}
+
 /// Whether `cursor` is a plain scalar go-yaml resolves to `!!timestamp` (`2001-12-14`,
 /// `2001-12-14T21:59:43.10-05:00`), which yq reports as its tag and its string builtins refuse
 /// (#5836). A quoted date and a JSON string are strings. The first byte is checked before the
@@ -6710,6 +6724,12 @@ fn cursor_is_match<S: EvalSemantics, C: DocumentCursor>(
     } else {
         !falsy
     }
+}
+
+/// Whether `-e` reads an owned result as a match: `falsy` is its truthiness, and in yq mode the
+/// slice of a `!!null` node is no match under the node rule too (#8219).
+fn owned_is_match<S: EvalSemantics>(owned: &OwnedValue, falsy: bool) -> bool {
+    !(falsy || (S::TAG == EvalTag::Yq && super::eval::is_yq_null_slice(owned)))
 }
 
 /// [`collect_encoder_comments`] for a result the DOM route holds (a write, a built value): the comments of
@@ -11208,14 +11228,14 @@ impl<V: DocumentValue> GenericResult<V> {
                 on_value(out)?;
                 stats.count = 1;
                 stats.last_was_falsy = o.is_falsy();
-                stats.any_truthy = !stats.last_was_falsy;
+                stats.any_truthy = owned_is_match::<S>(o, stats.last_was_falsy);
             }
             Self::ManyOwned(os) => {
                 for o in os {
                     o.stream_json(out, indent, sort_keys, numbers)?;
                     on_value(out)?;
                     stats.last_was_falsy = o.is_falsy();
-                    stats.any_truthy |= !stats.last_was_falsy;
+                    stats.any_truthy |= owned_is_match::<S>(o, stats.last_was_falsy);
                 }
                 stats.count = os.len();
             }
@@ -11237,7 +11257,7 @@ impl<V: DocumentValue> GenericResult<V> {
                     o.stream_json(out, indent, sort_keys, numbers)?;
                     on_value(out)?;
                     stats.last_was_falsy = o.is_falsy();
-                    stats.any_truthy |= !stats.last_was_falsy;
+                    stats.any_truthy |= owned_is_match::<S>(o, stats.last_was_falsy);
                 }
                 stats.count = os.len();
                 let (error, halt) = control_to_stream_outcome(control);
@@ -11476,14 +11496,14 @@ impl<V: DocumentValue> GenericResult<V> {
                 on_value(out)?;
                 stats.count = 1;
                 stats.last_was_falsy = o.is_falsy();
-                stats.any_truthy = !stats.last_was_falsy;
+                stats.any_truthy = owned_is_match::<S>(o, stats.last_was_falsy);
             }
             Self::ManyOwned(os) => {
                 for o in os {
                     o.stream_yaml(out, indent, sort_keys)?;
                     on_value(out)?;
                     stats.last_was_falsy = o.is_falsy();
-                    stats.any_truthy |= !stats.last_was_falsy;
+                    stats.any_truthy |= owned_is_match::<S>(o, stats.last_was_falsy);
                 }
                 stats.count = os.len();
             }
@@ -11504,7 +11524,7 @@ impl<V: DocumentValue> GenericResult<V> {
                     o.stream_yaml(out, indent, sort_keys)?;
                     on_value(out)?;
                     stats.last_was_falsy = o.is_falsy();
-                    stats.any_truthy |= !stats.last_was_falsy;
+                    stats.any_truthy |= owned_is_match::<S>(o, stats.last_was_falsy);
                 }
                 stats.count = os.len();
                 let (error, halt) = control_to_stream_outcome(control);
@@ -18416,7 +18436,29 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
                 .as_ref()
                 .is_some_and(|c| yq_scalar_is_not_a_string::<S, V>(c, &value)) =>
         {
-            GenericResult::Owned(OwnedValue::array())
+            // #8219: a string-valued `!!null` scalar (`!!null ''`) slices to the `!!null` node.
+            if cursor
+                .as_ref()
+                .is_some_and(|c| yq_node_is_null_tagged(c, &value))
+            {
+                GenericResult::Owned(super::eval::yq_slice_of_null())
+            } else {
+                GenericResult::Owned(OwnedValue::array())
+            }
+        }
+
+        // #8219: under `-e`'s node rule, a null node yq tags `!!null` (no alias, no other tag)
+        // slices to the `!!null []` node, which the rule reads as no match. Only here, where the
+        // cursor shows the node's tag; the value alone does not tell `!foo ~` or an alias from it.
+        Expr::Slice { .. }
+            if S::TAG == EvalTag::Yq
+                && super::eval::yq_slice_marks_null()
+                && value.type_name() == "null"
+                && cursor
+                    .as_ref()
+                    .is_some_and(|c| yq_node_is_null_tagged(c, &value)) =>
+        {
+            GenericResult::Owned(super::eval::yq_slice_of_null())
         }
 
         Expr::Field(name) => {
