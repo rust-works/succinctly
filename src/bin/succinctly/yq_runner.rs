@@ -1240,6 +1240,11 @@ thread_local! {
     /// merely holds a line break is named. Set by [`read_input_noting_empty_document`] and by
     /// [`gather_input_sources`], cleared when a run starts, and read by [`file_index_scope_for`].
     static EMPTY_DOCUMENT_RUN: Cell<bool> = const { Cell::new(false) };
+    /// Whether the file the streaming routes are printing is a later file of an `--eval-all` run
+    /// ([`glue_leading_marker_for`]), set for each file they read and cleared when a run starts
+    /// (#8201). Such a file's document with no content took the header route only to print its
+    /// comments (#8154), and under `--unwrapScalar=false` it prints no empty line of its own.
+    static LATER_EVAL_ALL_FILE: Cell<bool> = const { Cell::new(false) };
 }
 
 /// [`empty_input_reads_as`] for the code that reads an input to evaluate it: it records that the
@@ -15352,6 +15357,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     // `-n` reads nothing, so it has no file to name. Held for the whole run:
     // each per-file loop below picks its own entry.
     EMPTY_DOCUMENT_RUN.with(|run| run.set(false));
+    LATER_EVAL_ALL_FILE.with(|later| later.set(false));
     let _file_names_scope = jq::enter_file_names_scope(if args.null_input {
         Vec::new()
     } else if input_files.is_empty() {
@@ -16172,9 +16178,11 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                     // directly to `$writer` below, after the colorizer has
                     // closed its last span (#1708).
                     // #8201: under `--unwrapScalar=false` the empty scalar after the header is
-                    // printed as a node, which ends a line of its own.
+                    // printed as a node, which ends a line of its own; not a later `--eval-all`
+                    // file's (see `LATER_EVAL_ALL_FILE`).
                     let header_only = $cursor.is_header_only_document()
-                        && !WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst);
+                        && (!WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst)
+                            || LATER_EVAL_ALL_FILE.with(Cell::get));
                     let rendered = stream_maybe_colored(
                         $writer,
                         $use_color,
@@ -16737,6 +16745,8 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 // #5721: entered once the file is read, which is when the run learns whether
                 // its document is the synthesized empty one (that has no file to name).
                 let _file_index_scope = file_index_scope_for(file_index);
+                LATER_EVAL_ALL_FILE
+                    .with(|later| later.set(!glue_leading_marker_for(args.eval_all, file_index)));
                 // #1616: see the stdin block above.
                 let yaml_bytes = substitute_json_utf8(yaml_bytes, fmt, args.output_format);
                 if let Some(code) =
@@ -17677,6 +17687,8 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             // #5721: entered once the file is read, which is when the run learns whether
             // its document is the synthesized empty one (that has no file to name).
             let _file_index_scope = file_index_scope_for(file_index);
+            LATER_EVAL_ALL_FILE
+                .with(|later| later.set(!glue_leading_marker_for(args.eval_all, file_index)));
             // #8172: where this file's documents start in `--doc`'s run-wide count.
             let first_doc_of_file = global_doc_index;
             let (input_bytes, format, front_matter_body) =
