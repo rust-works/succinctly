@@ -44944,6 +44944,28 @@ pub(crate) fn yq_assign_rhs_unused<S: EvalSemantics>(path_expr: &Expr, input: &O
         .all(|path| yq_assign_classify(path, input).rhs_unused())
 }
 
+/// The write `PATH = null` that `expr`, a lone `=`, `|=`, compound assignment or `//=` to the
+/// static `PATH`, stands for over the yq document `input` when yq never reads its right side there
+/// ([`yq_assign_rhs_unused`]), or `None` for any other expression (#8234). Such a write leaves the
+/// document as `PATH = null` does ([`yq_assign_noop_check`] writes that placeholder; a `|=` runs
+/// its filter on no node), so the CLI keeps the presentation of the nodes it creates the way it
+/// does for that write: a key the path spells as a string stays a string
+/// (`.r["0"][] = error("m")` over `b: 2` is `"0": []`).
+#[doc(hidden)]
+pub fn yq_unread_rhs_write(expr: &Expr, input: &OwnedValue) -> Option<Expr> {
+    let path = match super::eval_generic::strip_parens(expr) {
+        Expr::Assign { path, .. }
+        | Expr::Update { path, .. }
+        | Expr::CompoundAssign { path, .. }
+        | Expr::AlternativeAssign { path, .. } => path,
+        _ => return None,
+    };
+    yq_assign_rhs_unused::<YqSemantics>(path, input).then(|| Expr::Assign {
+        path: path.clone(),
+        value: Box::new(Expr::Literal(Literal::Null)),
+    })
+}
+
 /// Can resolving `expr` as an assignment's path produce a *second* path?
 ///
 /// The streaming write ([`assign_one`]'s streaming route) exists to stop the path
