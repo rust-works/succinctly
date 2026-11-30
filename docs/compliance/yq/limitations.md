@@ -3529,6 +3529,13 @@ RHS-discard predicate tweak like its siblings above):
   `{"a":{"0":[]}}` as in yq. Since [#8135](https://github.com/rust-works/succinctly/issues/8135)
   the no-op rule steps that index as its key too, so the right side is no longer evaluated when the
   write has no targets: `.a[0][].b = error("boom")` on `a: {}` is `{"a":{"0":[]}}` in both.
+  A `.x?` over a sequence and a name that spells an integer and indexes a sequence onto a scalar
+  are no-ops the same way (`.r.x? = error("m")` and `.r["0"]?[] = error("m")` over `r: [1]` are
+  `r: [1]` in both). Where the write that skips the right side does not follow yq, the right side
+  is still evaluated, so an `error` there raises where yq writes: a name past a sequence's end,
+  which yq pads to (`.r["2"][] = error("m")` over `r: [1]` is `r: [1, null, []]` in yq), a
+  name that indexes a sequence and creates something below it (`.r["0"]?["-1"]?[]`), an index
+  behind a `?` on a mapping (`.r[0]?[]`), and an index of a mapping reached through an alias.
 
 Pinned as known-divergent by `test_yq_assign_all_noop_mismatched_element_type_1432`
 (`tests/yq_cli_tests.rs`), which also confirms the one sibling shape that *does* already
