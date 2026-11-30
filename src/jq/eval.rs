@@ -45522,7 +45522,7 @@ fn eval_split_key_rename<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let creates = target.key_node_prefix().is_none_or(|prefix| {
         !matches!(
             yq_resolve_assign_targets::<W, S>(&prefix, value_expr, &input, optional, ScalarNoop::On),
-            Ok(Some(targets)) if targets.rhs_document().is_none()
+            Ok(Some(targets)) if targets.doc == unchanged
         )
     });
     if creates {

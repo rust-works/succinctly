@@ -65,6 +65,7 @@ pub(super) fn supported(expr: &Expr) -> bool {
         }
         Expr::Assign { path, value } => static_path(path) && supported(value),
         // #6089: a key rename, whose target is a path and whose new name is a supported expression.
+        // #8140: the rename half of a split comma target names a path per branch.
         Expr::MetaAssign {
             target,
             slot: MetaSlot::KeyName,
@@ -73,7 +74,12 @@ pub(super) fn supported(expr: &Expr) -> bool {
         } => {
             target
                 .key_node_prefix()
-                .is_some_and(|prefix| rename_target(&prefix))
+                .is_some_and(|prefix| match &prefix {
+                    Expr::Comma(keys) if target.is_split_key_rename() => {
+                        keys.iter().all(rename_target)
+                    }
+                    path => rename_target(path),
+                })
                 && supported(value)
         }
         Expr::Update { path, filter } => static_path(path) && supported(filter),
