@@ -8,7 +8,7 @@
 
 use anyhow::Result;
 
-use crate::{run_yq_file, run_yq_stdin_with_stderr};
+use crate::{run_yq_file, run_yq_files, run_yq_stdin_with_stderr};
 
 /// `(filter, input, flags, stdout)`: yq exits 0 with this output.
 const KEPT: &[(&str, &str, &[&str], &str)] = &[
@@ -222,5 +222,59 @@ fn the_shapes_left_on_the_old_route_8244() -> Result<()> {
         assert_eq!((stdout.as_str(), code), ("", 1), "{filter}");
         assert!(stderr.contains("metadata assignment"), "{filter}: {stderr}");
     }
+    Ok(())
+}
+
+/// Writes the node-by-node route does not answer as the whole document does keep that route's
+/// answer: one that replaces the node itself (the new node does not keep the comment above the
+/// old one, as in yq), and the refusals of a `tag` write after a value write, an `alias` write and
+/// a `head_comment` write.
+#[test]
+fn writes_left_to_the_whole_document_route_8244() -> Result<()> {
+    let input = "a:\n  # item\n  - {a: 1}\n  - {b: 2}\n";
+    let (stdout, stderr, code) = run_yq_stdin_with_stderr(".a[] | . = 5", input, &[])?;
+    assert_eq!((stdout.as_str(), stderr.as_str(), code), ("5\n5\n", "", 0));
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("in.yml");
+    std::fs::write(&path, input)?;
+    let (stdout, code) = run_yq_file(".a[] | . = 5", path.to_str().unwrap(), &["-i"])?;
+    assert_eq!((stdout.as_str(), code), ("", 0));
+    assert_eq!(std::fs::read_to_string(&path)?, "5\n5\n");
+    for (filter, input, flags) in [
+        (
+            ".[] | .x = \"1\" | .x tag = \"!!int\"",
+            "a: {b: 1}\n",
+            &[][..],
+        ),
+        (
+            ".[] | .b alias = \"foo\"",
+            "a: {b: 1}\nc: {b: 2}\n",
+            &[][..],
+        ),
+        (
+            ".[] | . head_comment = \"h\"",
+            "a: {b: 1}\n",
+            &["--unwrapScalar=false"][..],
+        ),
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, input, flags)?;
+        assert_eq!((stdout.as_str(), code), ("", 1), "{filter}: {stderr}");
+    }
+    Ok(())
+}
+
+/// A run over several files keeps the whole-document route for all of them.
+#[test]
+fn several_files_keep_the_whole_document_route_8244() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let first = dir.path().join("f0.yml");
+    let second = dir.path().join("f1.yml");
+    std::fs::write(&first, "a: {b: 1}\n")?;
+    std::fs::write(&second, "c: {d: 2}\n")?;
+    let (stdout, stderr, code) = run_yq_files(".[] | .x = 1", &[&first, &second], &[])?;
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("b: 1\nx: 1\nd: 2\nx: 1\n", "", 0)
+    );
     Ok(())
 }
