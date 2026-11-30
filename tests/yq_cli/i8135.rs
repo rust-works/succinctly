@@ -12,10 +12,20 @@ use crate::{run_jq_stdin_with_stderr, run_yq_file, run_yq_stdin_with_stderr};
 const UNREAD: &[(&str, &str, &[&str], &str)] = &[
     // `.x?` over a sequence matches nothing, at the end of the path or before more steps.
     (".r.x? = error(\"m\")", "r: [1]\n", &[], "r: [1]\n"),
-    (".r.x? += error(\"m\")", "r: [{x: 1}, 2]\n", &[], "r: [{x: 1}, 2]\n"),
+    (
+        ".r.x? += error(\"m\")",
+        "r: [{x: 1}, 2]\n",
+        &[],
+        "r: [{x: 1}, 2]\n",
+    ),
     (".r.x?.y = error(\"m\")", "r: [1]\n", &[], "r: [1]\n"),
     (".r.x?[0] = error(\"m\")", "r: [1]\n", &[], "r: [1]\n"),
-    (".r.x? = (.b | error(key))", "r: [1]\nb: 2\n", &[], "r: [1]\nb: 2\n"),
+    (
+        ".r.x? = (.b | error(key))",
+        "r: [1]\nb: 2\n",
+        &[],
+        "r: [1]\nb: 2\n",
+    ),
     // A name that spells an integer indexes the sequence, here onto a scalar.
     (".r[\"0\"]?[] = error(\"m\")", "r: [1]\n", &[], "r: [1]\n"),
     (
@@ -37,7 +47,12 @@ const UNREAD: &[(&str, &str, &[&str], &str)] = &[
         &[],
         "r: {a: 1, 2: []}\nb: 2\n",
     ),
-    (".r[2].x = error(\"m\")", "r: {\"2\": 5}\n", &[], "r: {\"2\": 5}\n"),
+    (
+        ".r[2].x = error(\"m\")",
+        "r: {\"2\": 5}\n",
+        &[],
+        "r: {\"2\": 5}\n",
+    ),
     (
         ".r[3][]? = error(\"m\")",
         "r: []\n",
@@ -84,8 +99,7 @@ fn an_alternative_assignment_with_no_target_never_reads_its_right_side_8135() ->
             "r: 5\n---\nb: 2\nr: []\n",
         ),
     ] {
-        let (stdout, stderr, code) =
-            run_yq_stdin_with_stderr(filter, input, &["--jq-extensions"])?;
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, input, &["--jq-extensions"])?;
         assert_eq!(
             (stdout.as_str(), stderr.as_str(), code),
             (want, "", 0),
@@ -115,7 +129,11 @@ fn a_write_with_a_target_still_reads_its_right_side_8135() -> Result<()> {
     for (filter, input, want) in [
         (".r[\"0\"]? = 9", "r: [1]\n", "r: [9]\n"),
         (".r[\"1\"]? = 9", "r: [1, 2]\n", "r: [1, 9]\n"),
-        (".r[\"5\"]? = 9", "r: [1]\n", "r: [1, null, null, null, null, 9]\n"),
+        (
+            ".r[\"5\"]? = 9",
+            "r: [1]\n",
+            "r: [1, null, null, null, null, 9]\n",
+        ),
         (".r[\"-1\"]? += 9", "r: [1]\n", "r: [10]\n"),
         (".r[\"0\"].x = 9", "r: [{a: 1}]\n", "r: [{a: 1, x: 9}]\n"),
         (".r[2][] = 9", "r: {a: 1}\n", "r: {a: 1, 2: []}\n"),
