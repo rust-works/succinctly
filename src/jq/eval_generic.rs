@@ -25999,15 +25999,15 @@ fn yq_meta_write_may_raise(stage: &Expr) -> bool {
 /// empty list empty (#8180): over an empty list yq runs each of them and raises that write's
 /// error (`ea '.z[] | .b |= 1 | .c line_comment = error("x")'` raises `x`).
 fn yq_meta_chain_may_raise(stages: &[Expr]) -> bool {
-    let Some(first) = stages.first() else {
-        return false;
-    };
+    // `stages` is never empty here: the callers pass the rest of a pipe from a stage it holds.
     if !matches!(
-        unwrap_paren(first),
-        Expr::MetaAssign { .. }
-            | Expr::Assign { .. }
-            | Expr::Update { .. }
-            | Expr::CompoundAssign { .. }
+        stages.first().map(unwrap_paren),
+        Some(
+            Expr::MetaAssign { .. }
+                | Expr::Assign { .. }
+                | Expr::Update { .. }
+                | Expr::CompoundAssign { .. }
+        )
     ) {
         return false;
     }
@@ -26024,7 +26024,7 @@ fn yq_meta_chain_may_raise(stages: &[Expr]) -> bool {
 
 /// Whether a pipe stage leaves an empty context list empty in yq and runs nothing that could fail
 /// to end or act outside the value, reading only the values of the nodes it is given (#8180):
-/// navigation, `select` and `empty`, and a write (`=`, `|=`, an arithmetic update or a metadata
+/// navigation, `select`, and a write (`=`, `|=`, an arithmetic update or a metadata
 /// write, a key rename of a navigated key included) to a navigated target of a `yq_inert` value,
 /// which yq answers with its context list.
 ///
@@ -26033,9 +26033,7 @@ fn yq_meta_chain_may_raise(stages: &[Expr]) -> bool {
 #[must_use]
 pub fn yq_keeps_empty_list(stage: &Expr) -> bool {
     match unwrap_paren(stage) {
-        Expr::Builtin(Builtin::Empty) => true,
         Expr::Builtin(Builtin::Select(cond)) => yq_inert(cond),
-        Expr::Optional(inner) => yq_keeps_empty_list(inner),
         Expr::Pipe(stages) => stages.iter().all(yq_keeps_empty_list),
         Expr::MetaAssign {
             target,
@@ -26043,14 +26041,12 @@ pub fn yq_keeps_empty_list(stage: &Expr) -> bool {
             value,
             ..
         } => {
-            let target = match (slot, unwrap_paren(target)) {
-                // A key rename's target is the path to the key, then `key`.
-                (MetaSlot::KeyName, Expr::Pipe(steps)) => match steps.split_last() {
-                    Some((Expr::Builtin(Builtin::Key), path)) => path.iter().all(yq_navigates_only),
-                    _ => false,
-                },
-                (MetaSlot::KeyName, _) => false,
-                (_, target) => yq_navigates_only(target),
+            // A key rename's target is the path to the key, then `key` (the parser's own split).
+            let target = match slot {
+                MetaSlot::KeyName => target
+                    .key_node_prefix()
+                    .is_some_and(|path| yq_navigates_only(&path)),
+                _ => yq_navigates_only(target),
             };
             target && yq_inert(value)
         }

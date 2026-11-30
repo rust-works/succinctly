@@ -9481,8 +9481,7 @@ fn raise_meta_writes_over_empty_list(
             sink.report(DiagStyle::Yq, &e, &no_location());
             true
         }
-        // patchcov: coverage tolerate-line reason="unreachable: `error(M)` of a constant or of `empty` always raises"
-        _ => false,
+        _ => false, // patchcov: coverage tolerate-line reason="unreachable: `error(M)` of a constant or of `empty` always raises"
     }
 }
 
@@ -9531,7 +9530,6 @@ fn is_small_scalar(expr: &Expr) -> bool {
     const SMALL: i64 = 1 << 15;
     match strip_parens(expr) {
         Expr::Literal(Literal::String(_)) => true,
-        Expr::Literal(Literal::Int(n)) => (-SMALL..SMALL).contains(n),
         Expr::Literal(Literal::NumberLiteral(NumberRepr::Int(n), text)) => {
             (-SMALL..SMALL).contains(n) && *text == n.to_string()
         }

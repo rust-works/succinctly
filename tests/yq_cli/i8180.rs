@@ -53,6 +53,28 @@ const RAISES: &[(&str, &str)] = &[
         "select(.z) | (.b | key) = \"k\" | .c line_comment = error(\"x\")",
         "x",
     ),
+    // Strings joined with `+`, a condition with `and`, `?` navigation, a comma of navigations
+    // (`aborted`), and a parenthesised pipe of stages that keep the list empty.
+    (
+        "select(.z) | .b line_comment = error(\"a\" + \"b\" + \"c\")",
+        "abc",
+    ),
+    (
+        "select(.z and .y) | .b = 1 | .d line_comment = error(\"x\")",
+        "x",
+    ),
+    (
+        "select(.z?) | .b = 1 | .d line_comment = error(.v?)",
+        "aborted",
+    ),
+    (
+        "select(false) | .b |= 1 | .d line_comment = error(.b, .c)",
+        "aborted",
+    ),
+    (
+        "select(.z) | (select(.q) | .b = 1) | .d line_comment = error(\"x\")",
+        "x",
+    ),
 ];
 
 #[test]
@@ -82,6 +104,7 @@ fn an_eval_all_write_behind_stages_that_keep_the_list_empty_raises_8180() -> Res
         ".z[] | .b |= 1 | .c | .d line_comment = error(\"x\")",
         ".z[] | (.b | key) = \"k\" | .c line_comment = error(\"x\")",
         ".[] | select(.z) | .b = 1 | .d line_comment = error(\"x\")",
+        ".z[] | .b |= 1 | (.c | select(.q)) | .d line_comment = error(\"x\")",
     ] {
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, TWO, &["--eval-all"])?;
         assert_eq!(
