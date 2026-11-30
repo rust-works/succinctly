@@ -9019,6 +9019,9 @@ fn writes_head_foot_or_comments(expr: &Expr) -> bool {
 fn resolve_meta_assign_writes(
     expr: &Expr,
     root_value: &OwnedValue,
+    // Whether the document holds an alias or a merge key, whose nodes `root_value` holds as
+    // copies (#8141).
+    shares_nodes: bool,
     sink: &mut ErrorSink,
 ) -> Option<Vec<ResolvedMetaWrite>> {
     let total = count_meta_assigns(expr);
@@ -9076,7 +9079,7 @@ fn resolve_meta_assign_writes(
         return None;
     }
     let mut out = Vec::new();
-    resolve_pipeline_writes(&stages, root_value, true, sink, &mut out).then_some(out)
+    resolve_pipeline_writes(&stages, root_value, true, shares_nodes, sink, &mut out).then_some(out)
 }
 
 /// Whether `expr` asks which document or file it is on.
@@ -9133,6 +9136,7 @@ fn resolve_pipeline_writes(
     current: &OwnedValue,
     // Whether `current` is the only node of the context list the first stage sees (#8164).
     mut exact: bool,
+    shares_nodes: bool,
     sink: &mut ErrorSink,
     out: &mut Vec<ResolvedMetaWrite>,
 ) -> bool {
@@ -9149,7 +9153,10 @@ fn resolve_pipeline_writes(
                 value,
                 is_update,
             } => {
-                if !resolve_one_meta_assign(target, *slot, value, *is_update, &current, sink, out) {
+                // #8141: a `|=` carries a text to the next target where the targets are the
+                // document's own nodes, not copies of an aliased or merged one.
+                let update = is_update.then_some(!shares_nodes);
+                if !resolve_one_meta_assign(target, *slot, value, update, &current, sink, out) {
                     return false;
                 }
             }
@@ -9162,7 +9169,7 @@ fn resolve_pipeline_writes(
                     let body = jq::substitute_vars(body, [(var.as_str(), value)]);
                     let mut inner = Vec::new();
                     flatten_pipe_stages(&body, &mut inner);
-                    if !resolve_pipeline_writes(&inner, &current, exact, sink, out) {
+                    if !resolve_pipeline_writes(&inner, &current, exact, shares_nodes, sink, out) {
                         return false;
                     }
                 }
@@ -9416,11 +9423,14 @@ fn resolve_one_meta_assign(
     target: &Expr,
     slot: MetaSlot,
     value: &Expr,
-    is_update: bool,
+    // `None` for `=`; for `|=`, whether a target may carry the text the target before it set
+    // (#8141).
+    update: Option<bool>,
     current: &OwnedValue,
     sink: &mut ErrorSink,
     out: &mut Vec<ResolvedMetaWrite>,
 ) -> bool {
+    let is_update = update.is_some();
     let Some(slot) = WritableSlot::of(slot) else {
         return true;
     };
@@ -9531,11 +9541,13 @@ fn resolve_one_meta_assign(
         // #8141: a target the right side gives no node at all keeps yq's text as the target
         // before it set it, `""` before the first, in every slot: `.[] line_comment |= select(.
         // == 5)` over `a: 1` / `b: 5` / `c: 1` writes no comment on `a` and `# 5` on `b` and `c`.
-        // Only where that text is placed as any other: value targets, named in yq's order, a
+        // Only where that text is placed as any other: value targets, named in yq's order, of a
+        // document whose nodes this value holds as they are (no alias or merge key), a
         // slot whose write takes any text it took once (not a head, foot or `comments` write,
         // whose placement may refuse one), and a right side that reads the target's value alone
         // ([`meta_rhs_reads_the_value_only`]), whose text before it is yq's.
-        let carries = !key_target
+        let carries = update == Some(true)
+            && !key_target
             && !with_keys
             && matches!(
                 slot,
@@ -11327,7 +11339,12 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // function already do, matching real yq's own "error, no document
     // printed" contract for this case.
     let resolved_meta_writes = match presentation_sync_ctx.as_ref() {
-        Some((pristine, _)) => match resolve_meta_assign_writes(expr, pristine, sink) {
+        Some((pristine, _)) => match resolve_meta_assign_writes(
+            expr,
+            pristine,
+            has_aliases || succinctly::yaml::may_hold_merge_keys(cursor),
+            sink,
+        ) {
             Some(writes) => writes,
             None => return Ok(Vec::new()),
         },
@@ -21379,7 +21396,7 @@ mod tests {
             let mut sink = ErrorSink::default();
             let root = OwnedValue::Null;
             assert!(
-                resolve_meta_assign_writes(&expr, &root, &mut sink).is_none(),
+                resolve_meta_assign_writes(&expr, &root, false, &mut sink).is_none(),
                 "{filter}"
             );
             assert_eq!(sink.report_count(), 1, "{filter}");
@@ -21391,8 +21408,13 @@ mod tests {
         ] {
             let expr = jq::parse_with_mode(filter, jq::ParserMode::Yq).unwrap();
             assert!(
-                resolve_meta_assign_writes(&expr, &OwnedValue::Null, &mut ErrorSink::default())
-                    .is_some(),
+                resolve_meta_assign_writes(
+                    &expr,
+                    &OwnedValue::Null,
+                    false,
+                    &mut ErrorSink::default()
+                )
+                .is_some(),
                 "{filter}"
             );
         }
@@ -21497,10 +21519,13 @@ mod tests {
         // A `di` after the last write shapes only what is printed.
         let expr =
             jq::parse_with_mode(".a line_comment = \"x\" | .b = di", jq::ParserMode::Yq).unwrap();
-        assert!(
-            resolve_meta_assign_writes(&expr, &OwnedValue::Null, &mut ErrorSink::default())
-                .is_some()
-        );
+        assert!(resolve_meta_assign_writes(
+            &expr,
+            &OwnedValue::Null,
+            false,
+            &mut ErrorSink::default()
+        )
+        .is_some());
     }
 
     /// #2796: a text written to a scalar mapping value or sequence item lands where go-yaml's
