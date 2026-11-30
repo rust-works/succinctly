@@ -17401,9 +17401,8 @@ fn lazy_json_producer_then(
                 sources.truncate(1);
             }
             if finished {
-                pop_finished_source(&mut sources);
+                pop_finished_source_carrying(&mut sources, &mut carry);
                 cursor = LazyCursor::default();
-                carry.at = None;
             }
         }
         let Some(lazy) = sources.front() else {
@@ -17469,9 +17468,8 @@ fn lazy_json_producer_then(
         if cursor.next == lazy.spans.len() && lazy.more.is_none() && carry.pending.is_empty() {
             // The source's text goes with its last document, not with the read past it; the next
             // source starts its own count.
-            pop_finished_source(&mut sources);
+            pop_finished_source_carrying(&mut sources, &mut carry);
             cursor = LazyCursor::default();
-            carry.at = None;
         }
         produced
     })
@@ -17490,6 +17488,36 @@ fn pop_finished_source(sources: &mut std::collections::VecDeque<LazyJsonInputs>)
             done.text.as_bytes(),
         );
     }
+}
+
+/// [`pop_finished_source`] where jq's reader model reads the faults (#7987 step 7b): where the model
+/// handed back in the source done goes with it, and jq's parser's column at the source's end is
+/// carried on to the next file ([`model_lazy::Carry::columns`]) while the parser counts no line break:
+/// a fault that dropped the rest of a read left it off the stream's.
+fn pop_finished_source_carrying(
+    sources: &mut std::collections::VecDeque<LazyJsonInputs>,
+    carry: &mut model_lazy::Carry,
+) {
+    // jq's parser's column at the end of the source done, when the model handed back on its last line.
+    let end_column = carry.at.take().and_then(|(at, state)| {
+        let done = sources.front()?;
+        let counted = lazy_text_view(done, true).columns_from(at)?;
+        Some(state.parser.column + counted)
+    });
+    pop_finished_source(sources);
+    let Some(next) = sources.front() else {
+        carry.columns = None;
+        return;
+    };
+    let (line, column) = next.file_start;
+    carry.columns = match end_column {
+        Some(parsed) => Some(((line, column), parsed)),
+        // A file the model did not read on the same line: its bytes are counted in both columns.
+        None => carry
+            .columns
+            .filter(|&((on, from), _)| on == line && from <= column)
+            .map(|((_, from), parsed)| ((line, column), parsed + (column - from))),
+    };
 }
 
 /// Scans the next chunk of a lazy stream (#5856): its documents replace `lazy.spans`. At the end of
@@ -17745,33 +17773,32 @@ struct LazyRegionHeld<'a> {
     more: &'a mut LazyMore,
 }
 
-impl LazyRegionHeld<'_> {
-    /// The file offset as read of the text's first byte of the file's own: the mark jq's first read
-    /// held, and the file's own bytes the windows dropped.
-    fn front(&self) -> usize {
-        self.lazy.seam.lead + self.lazy.dropped.own_read
+/// The text of a lazy source as jq's reader model reads it (#7987 step 7b); `read_whole` when no
+/// window of the source is left to read.
+fn lazy_text_view(lazy: &LazyJsonInputs, read_whole: bool) -> model_lazy::TextView<'_> {
+    // The file offset as read of the text's first byte of the file's own: the mark jq's first read
+    // held, and the file's own bytes the windows dropped.
+    let front = lazy.seam.lead + lazy.dropped.own_read;
+    model_lazy::TextView {
+        text: lazy.text.as_bytes(),
+        lossy: lazy.lossy.as_ref(),
+        base: lazy.seam.base.min(lazy.text.len()),
+        front,
+        // The mark is before the text only while nothing of the file was dropped.
+        lead: if front == lazy.seam.lead {
+            lazy.seam.lead
+        } else {
+            0
+        },
+        // Bytes moved off the end onto the next file are this file's, which the text no longer
+        // holds.
+        to_end: read_whole && lazy.seam.moved_len == 0,
     }
 }
 
 impl model_lazy::LazyHeld for LazyRegionHeld<'_> {
     fn view(&self) -> model_lazy::TextView<'_> {
-        let lazy = &*self.lazy;
-        let front = self.front();
-        model_lazy::TextView {
-            text: lazy.text.as_bytes(),
-            lossy: lazy.lossy.as_ref(),
-            base: lazy.seam.base.min(lazy.text.len()),
-            front,
-            // The mark is before the text only while nothing of the file was dropped.
-            lead: if front == lazy.seam.lead {
-                lazy.seam.lead
-            } else {
-                0
-            },
-            // Bytes moved off the end onto the next file are this file's, which the text no longer
-            // holds.
-            to_end: self.more.rest.is_none() && lazy.seam.moved_len == 0,
-        }
+        lazy_text_view(self.lazy, self.more.rest.is_none())
     }
 
     fn read_on(&mut self) -> bool {
@@ -17862,7 +17889,11 @@ fn lazy_fault_by_model(
         (None, None) if dropped.bytes == 0 && base == 0 => {
             let (line, column) = held.lazy.file_start;
             let front = (line, column) == StreamOrigin::ALONE.file;
-            let state = model_lazy::at_file_start(file, line, column, front, carry.lag);
+            let parsed = carry
+                .columns
+                .filter(|&(at, _)| at == (line, column))
+                .map_or(column, |(_, parsed)| parsed);
+            let state = model_lazy::at_file_start(file, line, parsed, front, carry.lag);
             (0, state, front)
         }
         // No sync point the text holds: the eager reader reads the fault.
@@ -25888,6 +25919,121 @@ mod tests {
             hand_offs,
             "no fault was handed to the eager reader"
         );
+    }
+
+    /// #7987 step 7b: a fault drops the rest of the read jq's parser was in, and the parser's column
+    /// does not count those bytes. Where that read ran to the end of a file, the parser's line runs on
+    /// into the next file: the next file's column starts where the parser stood, short of the stream's
+    /// by the bytes dropped, and past it where the read ended on a line break that was dropped too (the
+    /// parser did not count that line break either, so its column did not go back to 0). A file in
+    /// between moves both columns on alike, and its line break, which the parser reads, settles the
+    /// column again. Each set of files is read by the lazy route with every region in the model and
+    /// held to jq 1.7.1's messages, captured from `/usr/bin/jq -n '[limit(7; range(100) as $i | (try
+    /// input catch .))]' FILES`, and to the model's read of the files from the stream's start. The pin
+    /// fails with the next file entered at the stream's column (`column 15` and `column 17` for the
+    /// first set, jq's `12` and `14`).
+    #[test]
+    fn a_line_a_fault_dropped_the_rest_of_runs_on_into_the_next_file_7987() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let observe = |files: &[&[u8]], window: Option<usize>| {
+            reader_model::MODEL_ON.with(|model| model.set(Some(true)));
+            LAZY_RAW_MIN_OVERRIDE.with(|c| c.set(Some(0)));
+            LAZY_WINDOW_OVERRIDE.with(|c| c.set(window));
+            let seen = observe_inputs_once(dir.path(), files, &[], false, Some(8)).0;
+            LAZY_WINDOW_OVERRIDE.with(|c| c.set(None));
+            LAZY_RAW_MIN_OVERRIDE.with(|c| c.set(None));
+            reader_model::MODEL_ON.with(|model| model.set(None));
+            seen
+        };
+        let errors = |rows: &[String]| -> Vec<String> {
+            rows.iter()
+                .filter_map(|row| row.strip_prefix("error "))
+                .map(|row| row[..row.rfind(" at Some(").unwrap_or(row.len())].to_owned())
+                .collect()
+        };
+        // The line the first file ends on, with and without its line break; what follows it.
+        let cut: &[u8] = b"{\"a\":\"\xc3\xa9\"}} [1";
+        let cut_line: &[u8] = b"{\"a\":\"\xc3\xa9\"}} [1,\n";
+        let after: &[u8] = b",\n2]\n\"x\" 3\n";
+        let after_line: &[u8] = b"2]\n\"x\" 3\n";
+        let sets: [(&[&[u8]], [&str; 3]); 7] = [
+            (
+                &[cut, after],
+                [
+                    "Unmatched '}' at line 1, column 11",
+                    "Expected value before ',' at line 1, column 12",
+                    "Unmatched ']' at line 1, column 14",
+                ],
+            ),
+            (
+                &[cut, b" ", after],
+                [
+                    "Unmatched '}' at line 1, column 11",
+                    "Expected value before ',' at line 1, column 13",
+                    "Unmatched ']' at line 1, column 15",
+                ],
+            ),
+            (
+                &[cut, b"", after],
+                [
+                    "Unmatched '}' at line 1, column 11",
+                    "Expected value before ',' at line 1, column 12",
+                    "Unmatched ']' at line 1, column 14",
+                ],
+            ),
+            (
+                &[cut, b" ", b"", b" ", after],
+                [
+                    "Unmatched '}' at line 1, column 11",
+                    "Expected value before ',' at line 1, column 14",
+                    "Unmatched ']' at line 1, column 16",
+                ],
+            ),
+            (
+                &[cut, b"\n", after],
+                [
+                    "Unmatched '}' at line 1, column 11",
+                    "Expected value before ',' at line 2, column 1",
+                    "Unmatched ']' at line 2, column 3",
+                ],
+            ),
+            (
+                &[cut_line, after_line],
+                [
+                    "Unmatched '}' at line 1, column 11",
+                    "Unmatched ']' at line 1, column 13",
+                    "",
+                ],
+            ),
+            (
+                &[cut_line, b" ", after_line],
+                [
+                    "Unmatched '}' at line 1, column 11",
+                    "Unmatched ']' at line 1, column 14",
+                    "",
+                ],
+            ),
+        ];
+        for (files, jq) in sets {
+            let jq: Vec<&str> = jq.into_iter().filter(|error| !error.is_empty()).collect();
+            let model = model_read::transcript_alone(files);
+            for window in [None, Some(1), Some(9), Some(40)] {
+                let seen = observe(files, window);
+                let context = format!(
+                    "window {window:?} of {:?}",
+                    files
+                        .iter()
+                        .map(|file| String::from_utf8_lossy(file))
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(errors(&seen), jq, "{context}");
+                let through_end = seen
+                    .iter()
+                    .position(|row| row.starts_with("end "))
+                    .map_or(seen.len(), |at| at + 1);
+                assert_eq!(seen[..through_end], model[..], "{context}");
+            }
+        }
     }
 
     /// #7023: the text a lone source holds is a window past the documents handed out, not the file.

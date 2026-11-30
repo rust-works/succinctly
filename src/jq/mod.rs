@@ -159,6 +159,9 @@ pub use eval::{
     MergedMember, QueryResult, SecurityScope, SourcePositionsScope, VisibleDef, YqSemantics,
 };
 pub use eval::{eval_full, eval_owned_scalar_fast, eval_reindexed_document, with_stderr_muted};
+// #8174: the CLI driver decides once per program whether `with_entries` over an alias may raise.
+#[doc(hidden)]
+pub use eval::{enter_alias_refusal_scope, AliasRefusalScope};
 // #7859: the CLI driver decides once per program whether any node can have an effect.
 #[doc(hidden)]
 pub use eval::enter_program_effects_scope;

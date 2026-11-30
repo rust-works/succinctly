@@ -15281,6 +15281,8 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     if let Err(unresolved) = jq::resolve_func_calls(&mut program.expr) {
         anyhow::bail!("{unresolved}");
     }
+    // #8174: decided on the program as written, before the `-o` encoder is piped on.
+    let _alias_refusal = jq::enter_alias_refusal_scope(&program.expr);
     // #7019: read before the #5450 fold below, which moves a navigation inside an array, and before
     // the `-o` encoder is piped on.
     let results_have_no_document =
