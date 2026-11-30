@@ -2565,12 +2565,18 @@ pub mod alias_identity {
         Some(steps)
     }
 
+    /// Whether no write of the filter has run yet (#8193), asked by a `*` merge with `?` before it
+    /// resolves its targets: one that runs after another write is not reading the document the
+    /// table was read from, even where the values are the same (`.m.a = .x | .m *=? {...}`).
+    pub(crate) fn nothing_written() -> bool {
+        with_table(|table| !table.wrote.get()).unwrap_or(false)
+    }
+
     /// The right side a `*` merge with `?` (`flags.only_existing`) merges into the document at
     /// `target` instead, when the table names an alias or a merged member it reaches (#8193),
-    /// after `doc` has been made ready for it. `None` when there is none, when the merge is not the
-    /// filter's first write over the document as read (a position the table names may no longer
-    /// be the node it names), and for a target that is itself an alias or a merged member (yq
-    /// raises there).
+    /// after `doc` has been made ready for it. `None` when there is none, when `doc` is not the
+    /// document as read (the caller has already asked [`nothing_written`]), and for a target that
+    /// is itself an alias or a merged member (yq raises there).
     ///
     /// The merge walks the resolved document, where an alias is a copy of its anchor's value and
     /// a `<<` member a key of the mapping. yq's merge walks the nodes (captured from v4.53.3):
@@ -2592,7 +2598,7 @@ pub mod alias_identity {
         flags: MergeFlags,
     ) -> Option<OwnedValue> {
         with_table(|table| {
-            if !table.first_write_over(doc) {
+            if table.pristine.as_ref() != Some(&*doc) {
                 return None;
             }
             let mut pos = concrete_steps(target, doc)?;
@@ -2903,6 +2909,11 @@ pub mod alias_identity {
     /// Nothing to collapse without a table.
     pub(crate) fn without_slice_collapse<R>(f: impl FnOnce() -> R) -> R {
         f()
+    }
+
+    /// Nothing is read from a table that is not there.
+    pub(crate) fn nothing_written() -> bool {
+        false
     }
 
     /// Nothing is an alias without a table.
@@ -45382,6 +45393,14 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 
     // Convert to update: .path op= value  becomes  .path |= . op value
     let arith_op = compound_arith_op(op);
+    // #8193: a `?` merge reaches aliases and merged members by node, which the alias table knows
+    // for the document as read: only while no write has run, asked before the targets are made.
+    let only_existing_merge = match arith_op {
+        ArithOp::Mul(flags) if flags.only_existing && alias_identity::nothing_written() => {
+            Some(flags)
+        }
+        _ => None,
+    };
 
     // jq evaluates the RHS of `a op= b` once against the original input `.`,
     // not against the sub-value at `a` (confirmed against real jq: `(.a,.b)
@@ -45435,11 +45454,7 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         terminal,
         yq_targets,
         yq_assign_detach(value_expr, &reread),
-        // #8193: a `?` merge reaches aliases and merged members by node, which the table knows.
-        match arith_op {
-            ArithOp::Mul(flags) if flags.only_existing => Some(flags),
-            _ => None,
-        },
+        only_existing_merge,
         move |rhs_value| Expr::Arithmetic {
             op: arith_op,
             left: Box::new(Expr::Identity),
