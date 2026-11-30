@@ -255,3 +255,66 @@ fn test_mixed_comma_inside_a_larger_filter_keeps_the_earlier_bytes_8140() -> Res
     }
     Ok(())
 }
+
+/// A key branch whose parent the document lacks keeps the earlier answer (#8140 review): resolving
+/// the branches together would create `.[0]` as a sequence for one branch and then fail on a later
+/// `.m.y`, where yq, which resolves each branch against its own nodes, and the unsplit target both
+/// answer. yq answers each differently again (it creates the members).
+#[test]
+fn test_mixed_comma_with_a_missing_key_parent_keeps_the_earlier_answer_8140() -> Result<()> {
+    for (filter, input, want) in [
+        (
+            "(.m.n.o, .[0].t | key, .str | key) |= \"- x\"",
+            "null\n",
+            "m:\n  n:\n    o: '- x'\n",
+        ),
+        (
+            "(.m.new, .[0].t | key, .m.y | key) |= \"q z\"",
+            "",
+            "m:\n  new: q z\n",
+        ),
+        (
+            "(.m.y, .[0].t | key, .[\"t x\"] | key) = 1.50",
+            "",
+            "m:\n  y: 1.50\n",
+        ),
+        (
+            "(.m.y, .s[1].a, .m[1] | key, .m.n.o | key) |= -1",
+            "x: &x {a: 1}\nt: 2\na: 0\n",
+            "x: &x {a: 1}\nt: 2\na: 0\nm:\n  y: -1\ns:\n  - null\n  - a: -1\n",
+        ),
+        (
+            "(.m.y, .s[1].a, .m[1] | key, .m.n.o | key) |= -1",
+            "\"a\": 1\n't': 2\n\"t x\": 3\nq: 4\n",
+            "\"a\": 1\n't': 2\n\"t x\": 3\nq: 4\nm:\n  y: -1\ns:\n  - null\n  - a: -1\n",
+        ),
+        (
+            "(.s[1].a, .[0].t | key, .m.y | key) |= 1e3",
+            "",
+            "s:\n  - null\n  - a: 1e3\n",
+        ),
+        (
+            "(.s[5].a, .[0].t | key, .m | key) = 1e3",
+            "null\n",
+            "s:\n  - null\n  - null\n  - null\n  - null\n  - null\n  - a: 1e3\n",
+        ),
+        (
+            "(.zz.y, .[0].t | key, .t | key, .[\"t x\"]) = \"a: b\"",
+            "null\n",
+            "zz:\n  y: 'a: b'\nt x: 'a: b'\n",
+        ),
+    ] {
+        let mut file = NamedTempFile::new()?;
+        file.write_all(input.as_bytes())?;
+        let path = file.path().to_str().expect("utf-8 temp path");
+        let (out, code) = run_yq_file(filter, path, &[])?;
+        assert_eq!((out.as_str(), code), (want, 0), "{filter} over {input:?}");
+    }
+    let mut file = NamedTempFile::new()?;
+    file.write_all(b"a: 1\n")?;
+    let path = file.path().to_str().expect("utf-8 temp path");
+    let (out, code) = run_yq_file("(.m.x, .m[0] | key, .m.y | key) = \"q\"", path, &["-i"])?;
+    assert_eq!((out.as_str(), code), ("", 0));
+    assert_eq!(std::fs::read_to_string(path)?, "a: 1\nm:\n  x: q\n");
+    Ok(())
+}
