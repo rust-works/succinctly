@@ -120,6 +120,33 @@ fn a_later_files_blank_line_is_not_printed_under_unwrap_scalar_false_8201() -> R
     )
 }
 
+/// A later file's `---` document with a comment keeps the header route (#8154), whose lines print
+/// as written with no empty line of the document's own: yq's answer where the marker has a blank
+/// line under it.
+#[test]
+fn a_later_marker_document_prints_no_line_of_its_own_8201() -> Result<()> {
+    check(
+        &["ea", WRAP],
+        ".",
+        &[A, "---\n\n# c\n"],
+        "a: 1\n---\n\n# c\n",
+    )?;
+    check(
+        &["ea", "-N", WRAP],
+        ".",
+        &[A, "---\n\n# c\n"],
+        "a: 1\n\n# c\n",
+    )?;
+    check(
+        &["ea", "-N", WRAP],
+        ".",
+        &[A, "---\n\n# c\n\n# d\n"],
+        "a: 1\n\n# c\n\n# d\n",
+    )?;
+    // The first file's document prints its line.
+    check(&["ea", "-N", WRAP], ".", &["---\n", "\n---\n\n"], "\n\n")
+}
+
 #[test]
 fn a_later_files_marker_comment_heads_its_content_8201() -> Result<()> {
     for (later, without_n, with_n) in [
