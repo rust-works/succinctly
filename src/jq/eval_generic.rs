@@ -28461,16 +28461,46 @@ pub(crate) fn eval_yq_over_owned_list<S: EvalSemantics>(
 /// stages before the union over every value before the union runs, so `debug` would print in
 /// another order than on main. A pipe whose only such stage is its first (`(.a, .b) | tostring`)
 /// is left alone too: over the one value it is handed, branch-major is the order it already had.
+/// So is a pipe that holds a generator `--jq-extensions` adds ([`yq_pipe_generates_unbounded`]):
+/// the walk materializes every output of the stages before a union, which a `limit` or `first`
+/// around the pipe could no longer stop (`[1] | [limit(3; .[] | repeat(.) | (., 0))]`).
 pub(crate) fn yq_owned_pipe_walks<S: EvalSemantics>(stages: &[Expr]) -> bool {
     if !yq_context_pipe_applies::<S>(stages)
         || stages.iter().any(needs_path_context)
         || stages.iter().any(update_order_is_seen)
+        || stages.iter().any(yq_pipe_generates_unbounded)
     {
         return false;
     }
     let mut flat: Vec<Expr> = Vec::new();
     yq_flatten_pipe_stages(stages, &mut flat);
     flat.len() > 1 && yq_list_stage(&flat[1..], false).is_some()
+}
+
+/// Whether `stage` holds a generator that may not end, or reads input, or evaluates a program
+/// text whose effects no static check sees ([`yq_owned_pipe_walks`], #8111): `repeat`, `range`,
+/// `recurse`, `while`, `until`, `limit`, `input`, `inputs` and `eval`.
+fn yq_pipe_generates_unbounded(stage: &Expr) -> bool {
+    any_subexpr(stage, &mut |e| {
+        matches!(
+            e,
+            Expr::Repeat(_)
+                | Expr::Range { .. }
+                | Expr::While { .. }
+                | Expr::Until { .. }
+                | Expr::Limit { .. }
+                | Expr::Builtin(
+                    Builtin::Recurse
+                        | Builtin::RecurseF(_)
+                        | Builtin::RecurseCond(..)
+                        | Builtin::RecurseDown
+                        | Builtin::Limit(..)
+                        | Builtin::Input
+                        | Builtin::Inputs
+                        | Builtin::EvalExpr(..)
+                )
+        )
+    })
 }
 
 /// One output of [`eval_yq_walked_pipe`]: a node of the caller's document, or a value the walk

@@ -217,6 +217,30 @@ fn jq_extensions_follow_the_document_route_8111() -> Result<()> {
     Ok(())
 }
 
+/// Kept once per value: a pipe that holds a generator `--jq-extensions` adds, which the walk would
+/// run to its end before a `limit` around the pipe could stop it, or an `eval`.
+#[test]
+fn a_pipe_with_a_generator_keeps_its_order_8111() -> Result<()> {
+    for (filter, want) in [
+        ("[1] | [limit(3; .[] | repeat(.) | (., 0))]", "[1,0,1]\n"),
+        ("[1, 2] | [.[] | range(.) | (., 9)]", "[0,9,0,9,1,9]\n"),
+        (
+            "[[1], [2]] | [.[] | recurse | (., 0)]",
+            "[[1],0,1,0,[2],0,2,0]\n",
+        ),
+        ("[1, 2] | [.[] | eval(\".\") | (., 0)]", "[1,0,2,0]\n"),
+    ] {
+        let (stdout, stderr, code) =
+            run_yq_stdin_with_stderr(filter, X, &["--jq-extensions", "-o", "json", "-I0"])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (want, "", 0),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
+
 /// `succinctly jq` is unchanged: jq runs a pipe once per value.
 #[test]
 fn jq_is_unchanged_8111() -> Result<()> {
