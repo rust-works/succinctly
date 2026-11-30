@@ -11655,10 +11655,10 @@ fn writes_only_closed_values(rest: &Expr) -> bool {
         Expr::MetaAssign { value, .. } => !is_closed_literal(value),
         _ => false,
     });
-    !declined
-        && !writes_alias(rest)
-        && !writes_head_foot_or_comments(rest)
-        && !(value_writes && writes_tag(rest))
+    !(declined
+        || writes_alias(rest)
+        || writes_head_foot_or_comments(rest)
+        || (value_writes && writes_tag(rest)))
 }
 
 /// Whether a write's target is the node it runs on (`.`, `(.)`, `.?`).
