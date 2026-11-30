@@ -45496,6 +45496,44 @@ fn rename_members(root: &mut OwnedValue, renames: &[(Expr, String)]) -> Result<(
     Ok(())
 }
 
+/// The rename half of a comma target that mixes value branches with key branches (#8140), which
+/// the parser splits into the value write and this rename ([`Expr::is_split_key_rename`]). It
+/// renames as [`eval_key_rename`] does where that is exactly yq's answer, and otherwise answers its
+/// input, the document with the value branches written, which is the answer the target had before
+/// the split:
+///
+/// - a key branch that names a member the document lacks: yq creates it (`q: null`) where the
+///   comma reaches it, before or after the value branches' own creations, and that order is lost;
+/// - a rename that fails: a name another member already has (yq keeps both entries), a mapping
+///   that repeats a key, or a slice's own key (`(.t, .s[0:1] | key) = "q"`), each refused by a
+///   plain rename.
+#[inline(never)]
+fn eval_split_key_rename<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    target: &Expr,
+    value_expr: &Expr,
+    is_update: bool,
+    input: StandardJson<'a, W>,
+    optional: bool,
+) -> QueryResult<'a, W> {
+    let unchanged = match to_owned::<S, _>(&input) {
+        Ok(doc) => doc,
+        Err(e) => return suppress_or_raise(e, optional), // patchcov: coverage tolerate-line reason="unreachable: the input is the document the value write just answered, already owned and within the nesting limit (#8140)"
+    };
+    let creates = target.key_node_prefix().is_none_or(|prefix| {
+        !matches!(
+            yq_resolve_assign_targets::<W, S>(&prefix, value_expr, &input, optional, ScalarNoop::On),
+            Ok(Some(targets)) if targets.rhs_document().is_none()
+        )
+    });
+    if creates {
+        return QueryResult::Owned(unchanged);
+    }
+    match eval_key_rename_resolved::<W, S>(target, value_expr, is_update, input, optional) {
+        QueryResult::Error(_) | QueryResult::None => QueryResult::Owned(unchanged),
+        renamed => renamed,
+    }
+}
+
 /// `(PATH | key) = value` and `(PATH | key) |= filter` (yq mode, #6089): rename the key of the
 /// member each node `PATH` selects, in place and keeping its position. `=` evaluates its right
 /// side against the document, once, and every target takes its last output; `|=` binds `.` to each
@@ -45506,6 +45544,21 @@ fn rename_members(root: &mut OwnedValue, renames: &[(Expr, String)]) -> Result<(
 /// Targets are renamed deepest first, so that renaming a member and one below it (`((.a | key),
 /// (.a.x | key)) = "z"`) finds the lower one still where its path says.
 fn eval_key_rename<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    target: &Expr,
+    value_expr: &Expr,
+    is_update: bool,
+    input: StandardJson<'a, W>,
+    optional: bool,
+) -> QueryResult<'a, W> {
+    if target.is_split_key_rename() {
+        return eval_split_key_rename::<W, S>(target, value_expr, is_update, input, optional);
+    }
+    eval_key_rename_resolved::<W, S>(target, value_expr, is_update, input, optional)
+}
+
+/// [`eval_key_rename`] once a split rename has been told apart: every target is renamed, and a
+/// target that cannot be renamed is an error.
+fn eval_key_rename_resolved<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     target: &Expr,
     value_expr: &Expr,
     is_update: bool,

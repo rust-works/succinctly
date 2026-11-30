@@ -4669,6 +4669,16 @@ pub enum Literal {
 }
 
 impl Expr {
+    /// Whether this key-rename target is the rename half the yq parser split off a comma target
+    /// that mixes value branches with `(PATH | key)` branches (#8140): `(K1, K2, ...) | key`, whose
+    /// first stage is a bare comma. The yq grammar cannot spell that (a pipe binds tighter than
+    /// `,`, so a comma before `|` is either parenthesised or not part of the pipe at all), which is
+    /// what tells it apart from a written `((.a, .b) | key)`.
+    #[must_use]
+    pub fn is_split_key_rename(&self) -> bool {
+        matches!(self, Self::Pipe(stages) if matches!(stages.first(), Some(Self::Comma(_))))
+    }
+
     /// `PATH` of a metadata-write target spelled `(PATH | key)`: the mapping-key node of the member
     /// `PATH` names, which is where yq keeps the comments above and below an entry (#2796).
     /// `None` for any other target.

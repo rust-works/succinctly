@@ -13823,7 +13823,8 @@ impl<'a> Parser<'a> {
     /// .t | key) = "q"` is `q: q`), and a key renamed above a written value keeps that value (`(.m |
     /// key, .m.x) = "q"` is `q: {x: q}`): writing first and renaming by path after gives the same.
     /// Each half is the ordinary write of its own target, slices included: a branch through a slice
-    /// result writes or renames nothing, as yq's copy of that result takes it (#8106).
+    /// result writes or renames nothing, as yq's copy of that result takes it (#8106). A rename the
+    /// split cannot make exactly keeps the value write's answer ([`Expr::is_split_key_rename`]).
     #[inline(never)]
     fn split_mixed_key_assign(
         &self,
@@ -13832,11 +13833,13 @@ impl<'a> Parser<'a> {
         value: Expr,
         is_update: bool,
     ) -> Expr {
+        // A bare comma, even of one branch, marks the rename as this split's
+        // (`Expr::is_split_key_rename`): one the document does not allow keeps the value write's
+        // answer, which was the target's answer before the split.
         let rename = Expr::MetaAssign {
-            target: Box::new(Expr::pipe(vec![
-                Expr::Paren(Box::new(Expr::comma(keys))),
-                Expr::Builtin(Builtin::Key),
-            ])),
+            target: Box::new(Expr::Pipe(
+                vec![Expr::Comma(keys), Expr::Builtin(Builtin::Key)].into(),
+            )),
             slot: MetaSlot::KeyName,
             value: Box::new(value.clone()),
             is_update,
