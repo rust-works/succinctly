@@ -156,14 +156,14 @@ fn test_5507_files_after_a_failing_one_are_read_only_under_continue() -> Result<
     Ok(())
 }
 
-/// `--inplace` carries on past a failed file by default and leaves that file untouched (#1615);
-/// `stop` also edits nothing after it, and `continue` is the default there.
+/// `--inplace` leaves a failed file untouched (#1615), and since #8252 a run with a failed file
+/// writes no file at all, as yq does, in every mode.
 #[test]
 fn test_5507_inplace_stop_edits_no_file_after_a_failed_one() -> Result<()> {
     let update = ".a |= (tonumber + 1)";
     for (flag, second) in [
-        ("", "a: 2\n"),
-        ("--on-error=continue", "a: 2\n"),
+        ("", "a: 1\n"),
+        ("--on-error=continue", "a: 1\n"),
         ("--on-error=stop", "a: 1\n"),
     ] {
         let dir = TempDir::new()?;
@@ -211,7 +211,8 @@ fn test_5507_an_unknown_mode_is_refused() -> Result<()> {
 }
 
 /// A decode failure is not an error the program raised, so `stop` under `--inplace` carries on
-/// past it exactly as the stdout routes do (#355, #1615); the file that failed stays untouched.
+/// past it exactly as the stdout routes do (#355, #1615); the run still fails, so since #8252 it
+/// writes no file.
 #[test]
 fn test_5507_inplace_stop_is_not_ended_by_a_decode_failure() -> Result<()> {
     let dir = TempDir::new()?;
@@ -226,6 +227,6 @@ fn test_5507_inplace_stop_is_not_ended_by_a_decode_failure() -> Result<()> {
     )?;
     assert_eq!(code, 1, "{err}");
     assert_eq!(std::fs::read_to_string(&bad)?, "a: \"bad \\q escape\"\n");
-    assert_eq!(std::fs::read_to_string(&good)?, "a: \"1\"\n", "{err}");
+    assert_eq!(std::fs::read_to_string(&good)?, "a: 1\n", "{err}");
     Ok(())
 }
