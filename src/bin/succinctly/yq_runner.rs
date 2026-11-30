@@ -13040,9 +13040,12 @@ fn output_value<W: Write>(
         // written with, and that header's own last line break already ends it: the terminator on
         // top would be a blank line yq never writes (#2875). The twin of the streaming route's
         // `is_header_only_document` skip. Under `-0` the NUL replaces that break instead (#5721).
+        // `--unwrapScalar=false` prints the empty scalar after the header as a node, which ends a
+        // line of its own, as yq's encoder does (#8201): `# c` is `# c`, an empty line.
         let header_only = matches!(value, OwnedValue::Null)
             && comments.meta().spelling() == Some("")
-            && (!comments.meta().head_comment().is_empty() || comments.meta().preamble().is_some());
+            && (!comments.meta().head_comment().is_empty() || comments.meta().preamble().is_some())
+            && !WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst);
         let mut leading = leading;
         if header_only && config.nul_output && body.is_empty() && trailing.is_empty() {
             if let Some(without_break) = leading.strip_suffix('\n') {
@@ -13073,11 +13076,7 @@ fn output_value<W: Write>(
                 }
             }
         }
-        // #8201: `--unwrapScalar=false` prints the empty scalar as a node, which ends a line of its own.
-        if !header_only
-            || config.nul_output
-            || WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst)
-        {
+        if !header_only || config.nul_output {
             write_terminator(writer, config)?;
         }
         return Ok(());
@@ -16172,7 +16171,10 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                     // No result ended here -- the terminator is written
                     // directly to `$writer` below, after the colorizer has
                     // closed its last span (#1708).
-                    let header_only = $cursor.is_header_only_document();
+                    // #8201: under `--unwrapScalar=false` the empty scalar after the header is
+                    // printed as a node, which ends a line of its own.
+                    let header_only = $cursor.is_header_only_document()
+                        && !WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst);
                     let rendered = stream_maybe_colored(
                         $writer,
                         $use_color,
@@ -16204,12 +16206,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                         // comment -- so adding this terminator on top would
                         // double-terminate it, printing a spurious blank
                         // line real yq never has.
-                        // #8201: not under `--unwrapScalar=false`, which prints the empty scalar
-                        // as a node, on a line of its own.
-                        if !header_only
-                            || terminator == Terminator::Nul
-                            || WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst)
-                        {
+                        if !header_only || terminator == Terminator::Nul {
                             terminator.write_io($writer)?;
                         }
                         // Streaming skips evaluation, so inspect the document
