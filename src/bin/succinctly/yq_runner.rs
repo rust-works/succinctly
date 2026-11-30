@@ -2614,6 +2614,10 @@ fn eval_all_documents_with_trees(
     Some(out)
 }
 
+/// What [`apply_front_matter`] returns: the bytes to read, their format, the body under
+/// `process`, and whether yq reads the bytes with no header to set aside.
+type FrontMatterRead = (Vec<u8>, InputFormat, Option<Vec<u8>>, bool);
+
 /// Applies `--front-matter`, if set, to raw input bytes before format
 /// resolution and validation: the raw bytes (e.g. Markdown) aren't valid
 /// standalone YAML, so extraction must happen first. Returns
@@ -2632,7 +2636,7 @@ fn apply_front_matter(
     resolved_format: InputFormat,
     front_matter: Option<FrontMatterMode>,
     name: &str,
-) -> Result<(Vec<u8>, InputFormat, Option<Vec<u8>>, bool)> {
+) -> Result<FrontMatterRead> {
     let Some(mode) = front_matter else {
         return Ok((raw_bytes, resolved_format, None, false));
     };
