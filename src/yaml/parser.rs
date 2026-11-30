@@ -12176,8 +12176,9 @@ std::thread_local! {
         const { core::cell::RefCell::new(std::vec::Vec::new()) };
 }
 
-/// Notes `text` as a front matter yq reads with its first `---` line as text (#8253): after two
-/// byte-order marks, yq's decoder drops one and go-yaml reads the other as the start of a plain
+/// Notes `text` as a front matter yq reads with its first `---` line as text (#8253).
+///
+/// After two byte-order marks, yq's decoder drops one and go-yaml reads the other as the start of a plain
 /// scalar (`<BOM><BOM>--- |` / `foo` is `"--- | foo"`). `succinctly yq` reads such a text as it did
 /// before #8253, so the yq-only refusals that #8253 added to the first document stay off for it.
 #[cfg(feature = "std")]
