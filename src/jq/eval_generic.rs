@@ -19425,6 +19425,8 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
         }
 
         Expr::Array(inner) => {
+            // #8119: a `with_dtf` scope inside the collect is not declined by a reader outside it.
+            let _scopes = ScopesDeclined::lift::<S>();
             // A failure after a `?//` (a label break, a try escape, an
             // operator on its output) may be consumed by its retry, so
             // collect any body holding one from the sink route (#3410).
@@ -26499,6 +26501,22 @@ impl ScopesDeclined {
             return Some(Self { previous });
         }
         let _ = on;
+        None
+    }
+
+    /// Lifts a raised decline over the body of a yq collect (`[...]`) or the entries of an object
+    /// construction, which build a new node whose members stand at their own index or key
+    /// whatever route made them (`{"a": .x[0]} | .a | path` is `["a"]` in yq), so a scope inside
+    /// hands the reader that raised the decline no value of its own and is taken as anywhere else
+    /// (#8119: `[.x[] | ([.[] | with_dtf(L; . + 1, 0)], 5) | path]`). A reader inside the body
+    /// still declines a scope there, through its own stage list and the walk's own raise. It
+    /// writes the flag only when it is set, and jq mode does not read it.
+    fn lift<S: EvalSemantics>() -> Option<Self> {
+        #[cfg(feature = "std")]
+        if S::TAG == EvalTag::Yq && scopes_declined() {
+            let previous = SCOPES_DECLINED.with(|flag| flag.replace(false));
+            return Some(Self { previous });
+        }
         None
     }
 }
@@ -39341,6 +39359,8 @@ fn path_context_walk_generic<S: EvalSemantics, V: DocumentValue>(
             let mut items = Vec::new();
             let mut failure = None;
             let mut shared = SharedAncestors::default();
+            // #8119: as in `eval_single`, over the walk of the body only.
+            let scopes = ScopesDeclined::lift::<S>();
             let walked = path_context_walk_generic::<S, V>(inner, pos, &mut |item| {
                 match path_context_item_to_owned_shared::<_, S>(
                     item,
@@ -39355,6 +39375,7 @@ fn path_context_walk_generic<S: EvalSemantics, V: DocumentValue>(
                     Err(e) => stop_with_error(&mut failure, e),
                 }
             });
+            drop(scopes);
             if let Some(e) = failure {
                 return Err(Control::Error(e));
             }
@@ -39811,6 +39832,9 @@ fn object_construction_generic<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
     cursor: Option<V::Cursor>,
 ) -> GenericResult<V> {
+    // #8119: a `with_dtf` scope in an entry is not declined by a reader outside the object, as
+    // in a collect ([`ScopesDeclined::lift`]).
+    let _scopes = ScopesDeclined::lift::<S>();
     let route = super::eval::yq_object_route::<S>(entries);
     if route == super::eval::ObjectRoute::Union {
         return collect_object_generic::<S, V>(entries, &value, optional, cursor);
@@ -39854,6 +39878,16 @@ fn object_construction_sink_generic<S: EvalSemantics, V: DocumentValue>(
     cursor: Option<V::Cursor>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
+    // #8119: as in `object_construction_generic`. The sink runs the stages after the object, which
+    // the decline still covers, so it is put back for each push.
+    let lifted = ScopesDeclined::lift::<S>();
+    let mut restored;
+    let sink: &mut dyn Sink<V> = if lifted.is_some() {
+        restored = ScopesRestoredSink { inner: sink };
+        &mut restored
+    } else {
+        sink
+    };
     let route = super::eval::yq_object_route::<S>(entries);
     if route == super::eval::ObjectRoute::Union {
         let collected = collect_object_generic::<S, V>(entries, &value, optional, cursor);
@@ -39896,6 +39930,24 @@ struct EmittedSink<'a, V: DocumentValue> {
 impl<V: DocumentValue> Sink<V> for EmittedSink<'_, V> {
     fn push(&mut self, item: GenericItem<V>) -> Demand {
         self.emitted = true;
+        self.inner.push(item)
+    }
+
+    fn budget(&self) -> Budget {
+        self.inner.budget()
+    }
+}
+
+/// The sink of a construction that streams what it builds under a lifted [`ScopesDeclined`]
+/// (#8119): the stages it feeds stand outside the construction, so each push runs with the
+/// decline raised again, and the lift is back when the push returns.
+struct ScopesRestoredSink<'a, V: DocumentValue> {
+    inner: &'a mut dyn Sink<V>,
+}
+
+impl<V: DocumentValue> Sink<V> for ScopesRestoredSink<'_, V> {
+    fn push(&mut self, item: GenericItem<V>) -> Demand {
+        let _declined = ScopesDeclined::raise(true);
         self.inner.push(item)
     }
 
