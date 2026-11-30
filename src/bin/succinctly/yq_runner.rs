@@ -29,8 +29,8 @@ use succinctly::jq::{
     self, alias_identity, assert_value_tree_depth, is_alias_sensitive_assign,
     nesting_depth_exceeded_message, nonfinite_display_string, nonfinite_literal_display,
     sync_aliased_paths, sync_merged_members, ArithOp, AssignOp, Builtin, DefScope, EvalError, Expr,
-    FormatType, Literal, LuaOptions, MetaSlot, NumberRepr, ObjectKey, ObjectMap, OwnedValue,
-    QueryResult, TomlCommentSource, XmlOptions, YqOutputEncoder, YqSemantics,
+    FormatType, Literal, LuaOptions, MergeFlags, MetaSlot, NumberRepr, ObjectKey, ObjectMap,
+    OwnedValue, QueryResult, TomlCommentSource, XmlOptions, YqOutputEncoder, YqSemantics,
 };
 use succinctly::json::light::JsonCursor;
 use succinctly::json::validate;
@@ -9248,7 +9248,16 @@ fn resolve_meta_assign_writes(
     }
     let mut out = Vec::new();
     let shares_nodes = shares_nodes();
-    resolve_pipeline_writes(&stages, root_value, true, shares_nodes, sink, &mut out).then_some(out)
+    resolve_pipeline_writes(
+        &stages,
+        root_value,
+        true,
+        true,
+        shares_nodes,
+        sink,
+        &mut out,
+    )
+    .then_some(out)
 }
 
 /// Whether `expr` asks which document or file it is on.
@@ -9305,6 +9314,9 @@ fn resolve_pipeline_writes(
     current: &OwnedValue,
     // Whether `current` is the only node of the context list the first stage sees (#8164).
     mut exact: bool,
+    // Whether no stage ahead of `stages` was run by this pass at all: inside a binding's body the
+    // stages before the binding were (#8180).
+    top: bool,
     shares_nodes: bool,
     sink: &mut ErrorSink,
     out: &mut Vec<ResolvedMetaWrite>,
@@ -9341,7 +9353,15 @@ fn resolve_pipeline_writes(
                     let body = jq::substitute_vars(body, [(var.as_str(), value)]);
                     let mut inner = Vec::new();
                     flatten_pipe_stages(&body, &mut inner);
-                    if !resolve_pipeline_writes(&inner, &current, exact, shares_nodes, sink, out) {
+                    if !resolve_pipeline_writes(
+                        &inner,
+                        &current,
+                        exact,
+                        false,
+                        shares_nodes,
+                        sink,
+                        out,
+                    ) {
                         return false;
                     }
                 }
@@ -9359,7 +9379,16 @@ fn resolve_pipeline_writes(
                 // writes right after this stage raise an `error(...)` there.
                 Some(next) if next.is_empty() => {
                     if exact {
-                        return !raise_meta_writes_over_empty_list(&stages[i + 1..], sink);
+                        // #8180: whether the stages up to this one answer here as they do with
+                        // the document's own nodes, metadata and variables.
+                        let faithful = top
+                            && !shares_nodes
+                            && stages[..=i].iter().copied().all(jq::yq_keeps_empty_list);
+                        return !raise_meta_writes_over_empty_list(
+                            &stages[i + 1..],
+                            faithful,
+                            sink,
+                        );
                     }
                     break;
                 }
@@ -9375,32 +9404,72 @@ fn resolve_pipeline_writes(
 }
 
 /// The metadata write right after a stage that left the context list empty (#8164), when its right
-/// side is a bare `error(<literal>)` (in parentheses or not): yq evaluates a metadata write's right
-/// side over its whole context list, an empty one included, and that call raises whatever the list
-/// holds, so the error is reported here as yq raises it. Nothing else is evaluated: the stages
-/// before were run by this pass without the document's metadata, its variables or its side
-/// effects, so any other right side could answer differently here than in the real evaluation
-/// (`($x // error("x"))`, `error(.v)`). `true` when it reported.
-fn raise_meta_writes_over_empty_list(stages: &[&Expr], sink: &mut ErrorSink) -> bool {
-    let Some(Expr::MetaAssign {
-        slot,
-        value,
-        is_update: false,
-        ..
-    }) = stages.first()
-    else {
+/// side is a bare `error(M)` (in parentheses or not): yq evaluates a metadata write's right side
+/// over its whole context list, an empty one included, so the error is reported here as yq raises
+/// it. Nothing else is evaluated: the stages before were run by this pass without the document's
+/// metadata, its variables or its side effects, so a right side that reads them could answer
+/// differently here than in the real evaluation (`($x // error("x"))`). `true` when it reported.
+///
+/// #8180 widens what is asked, only when `faithful`: the stages up to the empty one read only
+/// values ([`jq::yq_keeps_empty_list`]), outside a binding's body, in a document without an alias,
+/// an explicit tag or a merge key, so the list is empty here as in the real run. Otherwise a
+/// stage that reads metadata may raise there first, and yq raises that error instead (`select(.v
+/// | tag == "!foo") | .v |= . - 1 | ...` raises the subtraction's error, #8240's review).
+/// - stages between the empty one and the write that keep the empty list empty and run nothing
+///   (`select`, and writes of a value that reads nothing but the document's values), which yq runs
+///   over the empty list before the write
+///   (`select(.z) | .b line_comment = .c | .d line_comment = error("x")`);
+/// - a message yq renders as this evaluator does ([`is_constant_message`]: `error("x" + "y")`);
+/// - a message that only navigates (`error(.v)`), which over the empty list answers nothing, so yq
+///   raises `aborted`.
+fn raise_meta_writes_over_empty_list(
+    stages: &[&Expr],
+    faithful: bool,
+    sink: &mut ErrorSink,
+) -> bool {
+    let mut found = None;
+    // Whether a stage between the empty one and the write was passed over.
+    let mut passed_over = false;
+    for stage in stages {
+        let stage = strip_parens(stage);
+        if let Expr::MetaAssign {
+            slot,
+            value,
+            is_update: false,
+            ..
+        } = stage
+        {
+            if let (false, Expr::Error(Some(message))) =
+                (*slot == MetaSlot::KeyName, strip_parens(value))
+            {
+                found = Some((strip_parens(value), &**message));
+                break;
+            }
+        }
+        // #8180: a stage between the empty one and the write is passed over only when the pass saw
+        // the list empty as the real run does.
+        if !faithful || !jq::yq_keeps_empty_list(stage) {
+            return false;
+        }
+        passed_over = true;
+    }
+    let Some((raise, message)) = found else {
         return false;
     };
-    if *slot == MetaSlot::KeyName {
-        return false;
-    }
-    let raise = strip_parens(value);
-    let Expr::Error(Some(message)) = raise else {
+    let aborts;
+    let raise = if !passed_over && is_literal_message(message) {
+        // #8164: raised whatever the list holds, right after the empty stage only.
+        raise
+    } else if faithful && is_constant_message(message) {
+        raise
+    } else if faithful && jq::yq_navigates_only(message) {
+        // yq's `errorOperator` raises `aborted` for a message that answers nothing, as the
+        // evaluator's `error(empty)` does under yq semantics.
+        aborts = Expr::Error(Some(Box::new(Expr::Builtin(Builtin::Empty))));
+        &aborts
+    } else {
         return false;
     };
-    if !matches!(strip_parens(message), Expr::Literal(_)) {
-        return false;
-    }
     let Ok(doc) = OwnedValue::Null
         .reindexed_without_provenance::<jq::JqSemantics>()
         .map(std::rc::Rc::new)
@@ -9412,7 +9481,58 @@ fn raise_meta_writes_over_empty_list(stages: &[&Expr], sink: &mut ErrorSink) -> 
             sink.report(DiagStyle::Yq, &e, &no_location());
             true
         }
-        // patchcov: coverage tolerate-line reason="unreachable: `error(<literal>)` always raises"
+        _ => false, // patchcov: coverage tolerate-line reason="unreachable: `error(M)` of a constant or of `empty` always raises"
+    }
+}
+
+/// Whether `message` is a literal (#8164): raised right after the empty stage whatever the list
+/// holds.
+fn is_literal_message(message: &Expr) -> bool {
+    matches!(strip_parens(message), Expr::Literal(_))
+}
+
+/// Whether `message` is a value yq renders as this evaluator does, the same whatever the context
+/// list holds (#8180): a scalar literal, strings joined with `+`, or `+`, `-` or `*` of two small
+/// integers or strings (`error("x" + "y")`, `error(2 * 3)`, `error(1 - "a")`). Not `/` or `%`,
+/// whose results render differently (`4 / 2` is `2` in yq and `2.0` here), nor an integer spelled
+/// otherwise than its value (`-0`, `0x1`) or large enough to overflow.
+fn is_constant_message(message: &Expr) -> bool {
+    match strip_parens(message) {
+        Expr::Literal(_) => is_small_scalar(message),
+        Expr::Arithmetic {
+            op, left, right, ..
+        } => {
+            let simple = matches!(op, ArithOp::Add | ArithOp::Sub)
+                || matches!(op, ArithOp::Mul(flags) if *flags == MergeFlags::default());
+            (simple && is_small_scalar(left) && is_small_scalar(right))
+                || (matches!(op, ArithOp::Add) && is_joined_string(left) && is_joined_string(right))
+        }
+        _ => false,
+    }
+}
+
+/// A string literal, or strings joined with `+` (#8180).
+fn is_joined_string(expr: &Expr) -> bool {
+    match strip_parens(expr) {
+        Expr::Literal(Literal::String(_)) => true,
+        Expr::Arithmetic {
+            op: ArithOp::Add,
+            left,
+            right,
+            ..
+        } => is_joined_string(left) && is_joined_string(right),
+        _ => false,
+    }
+}
+
+/// A string, or an integer below 2^15 written as its decimal value (#8180).
+fn is_small_scalar(expr: &Expr) -> bool {
+    const SMALL: i64 = 1 << 15;
+    match strip_parens(expr) {
+        Expr::Literal(Literal::String(_)) => true,
+        Expr::Literal(Literal::NumberLiteral(NumberRepr::Int(n), text)) => {
+            (-SMALL..SMALL).contains(n) && *text == n.to_string()
+        }
         _ => false,
     }
 }
