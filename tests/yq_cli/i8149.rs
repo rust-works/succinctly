@@ -91,6 +91,25 @@ const RAISES: &[(&str, &str, &str)] = &[
     (TWO_BS, "select(.b == 9).r line_comment = error(\"x\")", "x"),
     (TWO_BS, ".zz[] line_comment = error(\"x\")", "x"),
     ("5\n---\n6\n", "select(.b == 9).r style = error(\"x\")", "x"),
+    // A left side that answers a node without a path has a target in yq, which raises, as main
+    // did.
+    (TWO_BS, "(.a | parent) = error(\"x\")", "x"),
+    (TWO_BS, "(.a | parent | .z) = error(\"x\")", "x"),
+    (TWO_BS, "(.a | parents) = error(\"x\")", "x"),
+    (TWO_BS, "(.a | parent(1)) = error(\"x\")", "x"),
+    (TWO_BS, "(.b | tag) = error(\"x\")", "x"),
+    (TWO_BS, "(.b | style) += error(\"x\")", "x"),
+    (TWO_BS, "(.b | line) = error(\"x\")", "x"),
+    (TWO_BS, "(.b | anchor) = error(\"x\")", "x"),
+    (TWO_BS, "(.b | alias) = error(\"x\")", "x"),
+    (TWO_BS, "(.b | to_string) = error(\"x\")", "x"),
+    (TWO_BS, "(.b | key | parent) = error(\"x\")", "x"),
+    (TWO_BS, "(splitDoc) = error(\"x\")", "x"),
+    (
+        "zz: [1]\n---\nzz: [2]\n",
+        "(.zz[] | parent) = error(\"x\")",
+        "x",
+    ),
 ];
 
 #[test]
@@ -131,6 +150,8 @@ const IN_PLACE: &[(&str, &str, &str, &str, i32)] = &[
         0,
     ),
     ("select(.b == 2).r = error(\"x\")", "b: 2\n", "b: 3\n", "b: 2\n", 1),
+    ("(.b | tag) = error(\"x\")", "b: 2 # c\n", "b: 3\n", "b: 2 # c\n", 1),
+    ("(.a | parent) = error(\"x\")", "b: 2 # c\n", "b: 3\n", "b: 2 # c\n", 1),
 ];
 
 #[test]
