@@ -15737,6 +15737,10 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     let mut eval_all_pregathered: Option<(Vec<GatheredSource>, Option<i32>)> = None;
     let mut eval_all_results: Option<Vec<OwnedValue>> = None;
     let mut eval_all_per_document = false;
+    // #8234: a lone write whose right side is no literal answers each document on its own where
+    // yq reads that right side in none of them (the documents are checked once read, below).
+    let per_document_by_shape = eval_all_matches_per_document(&program.expr)
+        || eval_all_metadata_write_per_document(&program.expr);
     // `-i` writes the one evaluation's results to the first file (#7042), so it never takes the
     // per-document rewrite.
     if args.eval_all
@@ -15745,8 +15749,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         && resolve_run_input_format(args.input_format, &input_files) == InputFormat::Yaml
         // #8054: or a `del()` of its own that selects by node metadata, which the owned value
         // answers with defaults and the per-document route resolves on each document's cursor.
-        && (eval_all_matches_per_document(&program.expr)
-            || eval_all_metadata_write_per_document(&program.expr))
+        && (per_document_by_shape || is_lone_write(&program.expr))
     {
         let gathered = gather_input_sources(
             &input_files,
@@ -15758,13 +15761,25 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         )?;
         if gathered.1.is_none() {
             let all_docs = eval_all_documents(&gathered.0, args.document)?;
+            // #8234: every document skips the right side, so none reads the list. A source with an
+            // anchor or an alias keeps the list route: the write there follows the alias table,
+            // which this check does not install (a byte scan, as `eval_all_documents_with_trees`).
+            let per_document = per_document_by_shape
+                || (!all_docs.is_empty()
+                    && !gathered
+                        .0
+                        .iter()
+                        .any(|(bytes, ..)| bytes.contains(&b'&') || bytes.contains(&b'*'))
+                    && all_docs
+                        .iter()
+                        .all(|(doc, ..)| jq::yq_unread_rhs_write(&program.expr, doc).is_some()));
             let reported = sink.report_count();
             let _positions = source_positions::enter(&program.expr, &gathered.0);
             let _names = eval_all_names_scope();
             let query_result: QueryResult<'_, Vec<u64>> =
                 jq::eval_documents_together::<Vec<u64>, YqSemantics>(&program.expr, &all_docs);
             let results = query_result_to_owned_values(query_result, &mut sink);
-            if sink.report_count() == reported && sink.halted().is_none() {
+            if per_document && sink.report_count() == reported && sink.halted().is_none() {
                 eval_all_per_document = true;
             } else {
                 eval_all_results = Some(results);
