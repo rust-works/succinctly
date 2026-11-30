@@ -109,6 +109,9 @@ fn slice_of_a_null_node_is_no_match_8219() -> Result<()> {
         ),
         (&["-e", ".[0:]", "f.yaml"], &[("f.yaml", "~\n")], 1, "[]\n"),
         (&["-n", "-e", ".[0:]"], &[], 1, "[]\n"),
+        (&["-n", "-e", ".a[0:]"], &[], 1, "[]\n"),
+        (&["-n", "-e", ".[0:], .[1:]"], &[], 1, "[]\n[]\n"),
+        (&["-n", "-e", "-o=json", ".[0:]"], &[], 1, "[]\n"),
         (
             &["-p=json", "-e", ".a[0:]", "f.json"],
             &[("f.json", "{\"a\": null}\n")],
@@ -130,6 +133,13 @@ fn slice_of_another_node_is_a_match_8219() -> Result<()> {
         (
             &["-e", ".a[0:]", "f.yaml"],
             &[("f.yaml", "x: &x ~\na: *x\n")],
+            0,
+            "[]\n",
+        ),
+        // An alias to a string slices to an empty sequence, which is a match.
+        (
+            &["-e", ".a[0:]", "f.yaml"],
+            &[("f.yaml", "x: &x s\na: *x\n")],
             0,
             "[]\n",
         ),
@@ -324,6 +334,22 @@ fn eval_all_keeps_the_match_8219() -> Result<()> {
     assert_eq!(
         std::fs::read_to_string(got.dir.path().join("g.yaml"))?,
         "b: 1\n"
+    );
+    Ok(())
+}
+
+/// `--split-exp` over `-n`: the slice is still no match, and the file is written, as yq writes it
+/// (yq's text is `!!null []`, this binary's `[]`).
+#[test]
+fn null_input_split_exp_is_no_match_8219() -> Result<()> {
+    let got = run(&["-n", "-e", "--split-exp", "\"out\"", ".[0:]"], &[])?;
+    assert_eq!(
+        (got.code, got.stdout.as_str(), got.stderr.as_str()),
+        (Some(1), "", NO_MATCH)
+    );
+    assert_eq!(
+        std::fs::read_to_string(got.dir.path().join("out.yml"))?,
+        "[]\n"
     );
     Ok(())
 }
