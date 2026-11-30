@@ -706,6 +706,7 @@ Still different:
 - a filter that fails: yq prints nothing, and the closing line and the body are still written here;
 - a write over an empty input (`.a = "N"` over nothing): a blank line before `a: N`;
 - a front matter that is not one YAML document (`---` / `a: 1` / `...` / `body`): yq prints the first document and then fails, this fails at once.
+- an opening line with text after the marker (`--- x` / `y`, `--- | # c` / `x`): yq loses the line break after it as it does at the top of any input (#6276), so `--- x` / `y` is `"xy"` and `--- |` / `#c` / `  y` is `"y\n"` there, and this reads the lines apart.
 
 ### YAML 1.1 legacy numeric forms
 
@@ -1104,7 +1105,8 @@ The parser walks the header line to the first break of any of the five spellings
 Also still different ([#6820](https://github.com/rust-works/succinctly/issues/6820)): a comment on a dedent line that begins with one of the three runs to the next `\n` where yq's ends at the break (an invalid document such as that is accepted), and a last content line of the form `x:` followed by a dedented `- z` drops the item without an error.
 A document-root `--- |<break>  x` (or `>`, or `|+`) whose text ends in a single `\n` is `"x"` in yq, the final break lost, and `"x\n"` here, as it is for the same scalar after `a:` or without the `---` ([#6820](https://github.com/rust-works/succinctly/issues/6820)): the cause in yq is not traced, and no row pins it.
 A document-root block scalar with a comment at column 0 straight after its header and deeper text after that (`|` / `#x` / `  y`, `&r |` / `#x` / `  y`, and the same under a second document's `--- |`) is refused by yq and read as an empty scalar here ([#6843](https://github.com/rust-works/succinctly/issues/6843)).
-Only a first document's own `--- |` line reads past the comment in yq (`--- |` / `#x` / `  y` is `"y\n"`), as it does here, and `--- |` / `#x` / `#z` / `  y` and `--- |` / `#x` / `y` are refused there where this reads a scalar.
+Only a first document's own `--- |` line reads past the comment in yq (`--- |` / `#x` / `  y` is `"y\n"`), as it does here, and `--- |` / `#x` / `#z` / `  y` is refused there where this reads a scalar.
+Below a later document's `--- |` a column-0 comment ends the scalar, which is `""`, and column-0 text after it is refused, in both since [#8239](https://github.com/rust-works/succinctly/issues/8239); in the first document such text is read as a document of its own here where yq refuses it, because `--front-matter` does not join the line after the marker onto it as yq does (see below).
 A compact mapping after `? ` or `: ` whose key has node properties before it (`? &a k:` or `? !!str k:`, then a zero-indented `- 1`) is still refused here (`a sequence cannot follow a completed mapping entry`) where yq reads it ([#6847](https://github.com/rust-works/succinctly/issues/6847)).
 A block sequence item whose header is followed by a break of the three and a key on the same physical line (`- |<LS>b: 1`, `- |<LS>  x: 1`) is read as a mapping entry whose key is empty, where yq reads a scalar or refuses the document: `looks_like_mapping_entry` looks for `: ` to the next `\n`, as a plain scalar spanning a break does above.
 A scalar that holds one of the three is read about twice as slowly as one that does not: a 10 MB document of 14,240 block scalars that each hold an LS indexed in 28.0 ms against 14.6 ms before, on an AMD Ryzen 9 7950X, where yq's answer for all of them was previously wrong.
@@ -4325,6 +4327,11 @@ A document without a target is skipped, as in yq: `.r = error("x")` over `5` / `
 Since [#8149](https://github.com/rust-works/succinctly/issues/8149) that holds for a left side that selects nothing too, as in yq: `select(.b == 9).r = error("x")` over `b: 2` / `---` / `b: 3` prints both documents, and `.zz[] = (.b | key | error(.))` there prints both with the `zz: []` the left side creates, where both raised here before.
 A left side that answers a node without a path (`(.b | tag) = error("x")`, `(.a | parent) = error("x")`) has a target in yq, which raises, and still raises here.
 A left side that reads through a missing key before it selects nothing creates that key as `null` in yq and not here, as the same assignment with a right side that does not raise already did: `(.zz | .. | select(. == 1)) = error("x")` over `b: 2` / `---` / `b: 3` prints both documents with `zz: null` in yq and without it here.
+Since [#8199](https://github.com/rust-works/succinctly/issues/8199) that holds for a `select` after an iteration over a missing key under a right side that reads path context too: `(.zz[] | select(. == 1)) = (.b | key | error(.))` over `b: 2` / `---` / `b: 3` prints both documents with `zz: []`, as in yq, where it raised `b`.
+That skip is taken only by `--eval-all`'s own assignment over the list, and only for a left side whose every `select` tests the value alone (`.`, fields, indexes, literals, comparisons, arithmetic, `and`, `or`, `not`), which the documents' owned copies can answer.
+Without `--eval-all` the same assignment still raises `b` where yq prints `zz: []`: a later document's right side can answer here where yq raises (`(.zz[] | select(. == 1)) = (.b | key | error(.))` over `zz: {a: 1}` raises `aborted` in yq and answers here), so the skip would hide that raise.
+Inside a collect it still raises too (`[(.zz[] | select(. == 1)) = (.b | key | error(.))] | .[0]` over `b: 2` under `--eval-all` raises `b` here and is `b: 2` in yq, which creates nothing there), as does a `select` on a node's metadata or position (`select(tag == "!!int")`).
+A left side that answers a node without a path does not create the key it reads through, which yq creates: `(.c | tag) = 5` over `b: 2` is `b: 2` / `c: null` in yq and `b: 2` here, so `(.c | tag) = (.c | error(.))` over `b: 2` / `---` / `b: 3` raises `null` in yq and prints both documents here ([#8199](https://github.com/rust-works/succinctly/issues/8199)).
 A left side that cannot be taken raises its own error before the right side's, wherever its document stands: `.r.x = (.b | error(.))` over `b: 2` / `---` / `r: [1]` and over `r: [1]` / `---` / `b: 2` raises `Cannot index array with string "x"` here and `cannot index array with 'x'` in yq (the first order raised `2` here before #8116).
 Since [#8148](https://github.com/rust-works/succinctly/issues/8148) a key rename's and a metadata write's `=` raise the list's error too: `(.b | key) = ([.b] | .[1] | . - "x")` and `.b line_comment = ([.b] | .[1] | . - "x")` over `b: 2` / `---` / `b: 3` raise `!!int cannot be added to !!str` in both, where the first renamed `b` to `x` in each document and the second printed both documents before.
 A rename skips a document without a target as `=` does (`(.b | key) = error("x")` over `5` / `---` / `6` prints both, and since #8149 `(select(.z) | .b | key) = error("x")` over `a: 1` / `---` / `b: 2` prints both too).
@@ -7269,6 +7276,15 @@ Residual divergences remain, all in cases yq itself reaches through its node mod
   A null that does not stand in the key as written keys `null` still, where yq keeps its spelling: `~ as $y | {($y): 1}`, `{((.m, ~)): 1}`, `[{"key": ~, "value": 1}] | from_entries`, and a document's `~`, `Null` or empty value (`{(.a): 1}` over `a: ~`, [#2802](https://github.com/rust-works/succinctly/issues/2802)).
   An object that also has a key read at run time keeps `null` for its `~` too: `{(~): 1, (.a): 2}` over `a: ~` is `{"null": 2}` (yq `{"~": 2}`).
   A `"~"` string key written after it takes the value but not the quotes (`{(~): 1, "~": 2}` is `~: 2`, yq `"~": 2`), and `-p json -o yaml` quotes the key (`"~": 1`, yq `~: 1`).
+- **A `Null` or `NULL` key** ([#8182](https://github.com/rust-works/succinctly/issues/8182)). yq's lexer reads the null literal in any case, so `Null`, `NULL` and `nULL` are `null` too, where they raised `Null/0 is not defined`.
+  As a key each follows the `~` key's rule above, keyed by its own text: `{(Null): 1}` is `{"Null": 1}` and `{(Null): 1, (null): 2}` has two entries, as in yq.
+  Everywhere that rule does not reach, the key is `null`, as a `~` key's is, so `{(Null): 1, (null): 2} | length` is `1` (yq `2`) and `{(Null): 1} | keys` is `["null"]` (yq `[null]`).
+  yq prints a key in another case under a tag (`!!null nULL: 1`), which `succinctly yq` leaves out (`nULL: 1`); JSON output agrees.
+  A bracket key is named by its text, as `.m[~]` is: `.m[Null]` is `.m["Null"]`.
+  Only a lone literal is: `.m[Null, NULL]` answers `null` twice over `m: {Null: 1, NULL: 3}` (yq `1` and `3`).
+  A key such a bracket writes is quoted (`-n '.m[Null] = 7'` prints `m:` / `"Null": 7`, yq `Null: 7`).
+  A `"Null"` string key written after it takes the value but not the quotes (`{(Null): 1, "Null": 2}` is `Null: 2`, yq `"Null": 2`); JSON output agrees.
+  Like `~`, it takes no postfix: `Null.a`, `NULL[0]` and `nULL[]` are parse errors, as in yq.
 - **What reading grows** ([#8125](https://github.com/rust-works/succinctly/issues/8125)). yq turns a null it reads a field from into a mapping holding that field, so a later read of the same node sees more than here: `{(.m): .[]}` over an empty document answers once more in yq, and `{(.m): 1}, .` prints `{"m": null}` second.
   A mapping under a `!!null` tag (`n: !!null {a: 1}`) is read here as the mapping, where yq reads a null, so `.n` prints it and a `.[]` over it answers once more here.
 - **Several inputs.** After a fan-out (`.[] | {.k}`), yq runs `COLLECT_OBJECT` once over every
@@ -7599,6 +7615,7 @@ The root metadata write (`. style = "flow"`, #798) and the terminators after a g
 
 yq's `~` null literal, its `toyaml`/`fromyaml` spellings and `SRC as $v ireduce (INIT; UPDATE)` (`reduce SRC as $v (INIT; UPDATE)`) are yq syntax and parse without the flag ([#5456](https://github.com/rust-works/succinctly/issues/5456)).
 A `~` written into a document prints as `null` in YAML output where yq keeps `~` (`.a = ~` is `a: ~` in yq), the null-spelling loss tracked on [#2802](https://github.com/rust-works/succinctly/issues/2802); `-o=json` agrees.
+`Null` and `NULL` (any case of `null`) are the same literal ([#8182](https://github.com/rust-works/succinctly/issues/8182)), and print as `null` in YAML output in the same way where yq keeps their text (`Null`, `[NULL]`, `Null | tostring`, and `"\(Null)"`, which is `null` here and `Null` in yq).
 
 `array_to_map` ([#5458](https://github.com/rust-works/succinctly/issues/5458)) is a parser-level desugar over `to_entries`/`from_entries`, so it keeps `from_entries`'s string keys where yq's are ints (`.b | array_to_map | keys` is `["0","1","2"]`, yq `[0,1,2]`) and prints a nested container in block style where yq prints flow style; values and `-o=json` output agree.
 

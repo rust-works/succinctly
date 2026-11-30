@@ -27400,12 +27400,20 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
             // A key rename or a metadata write whose right side answered over the list (#8148).
             (None, None) => None,
         };
+        // #8199: a document whose left side selects nothing reads no right side, which the owned
+        // identity pipe would otherwise prefetch (`(.zz[] | select(. == 1)) = (.b | key |
+        // error(.))` is the document with `zz: []`). Only here: a document with a target raises
+        // the list's error.
+        let _unread = list_error
+            .is_some()
+            .then(super::eval::enter_unread_rhs_scope);
         let walked = collect_yq_context::<S, V>(
             core::slice::from_ref(stage),
             core::slice::from_ref(&alone),
             optional,
             cur,
         );
+        drop(_unread);
         let walked = match (&outputs, &list_error) {
             (None, Some(_)) => {
                 // Whether the write read the installed error (the slot is empty once it is taken).
@@ -27473,7 +27481,7 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
 /// clock (#8149): [`assign_together`] runs such a left side only as it did before. A pipe with one
 /// in any stage takes no [`YqListStage::Update`] (#8136, [`update_order_is_seen`]): that walk runs
 /// the targets in another order, and its left side again for an error.
-fn has_an_effect(path: &Expr) -> bool {
+pub(crate) fn has_an_effect(path: &Expr) -> bool {
     crate::jq::walk::any_subexpr(path, &mut |e| {
         matches!(
             e,
@@ -51233,8 +51241,12 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 // or only create what they walk, so neither does a prefetch of it: the write runs
                 // with a `null` it never reads (`.r[] = (.b | error(key))` over `r: null` is
                 // `r: []`, where `error` would raise).
+                // #8199: nor, in an `--eval-all` assignment's own run of a document, of one whose
+                // left side selects nothing, as `eval_assign` answers it
+                // (`(.zz[] | select(. == 1)) = (.b | key | error(.))` over `b: 2` is `zz: []`).
                 if assign.is_some_and(|(path, _, _)| {
                     super::eval::yq_assign_rhs_unused::<S>(path, &value)
+                        || super::eval::yq_assign_rhs_skipped::<S>(path, &value)
                 }) {
                     let mut unread = strip_parens(stage).clone();
                     if let Expr::Assign { value: rhs, .. }
