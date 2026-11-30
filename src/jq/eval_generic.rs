@@ -27064,10 +27064,11 @@ fn has_an_effect(path: &Expr) -> bool {
 /// Each entry still runs the update on its own, once, as the per-document pipe ran it, but from the
 /// last entry to the first, stopping at the first that raises; the outputs keep the entries' order.
 /// `L` has at most one target in an entry ([`yq_list_stage`]), so that order is yq's.
-/// Since yq resolves every left side before it runs a right side, an error of `L` in an entry
-/// before the one that raised wins: on that path alone each earlier entry runs `L |= .`, whose
-/// right side cannot raise (`.r.x |= error("rhs")` over `r: {x: 1}` / `r: [1]` / `r: {x: 2}`
-/// raises `cannot index array with 'x'`).
+/// Since yq resolves `L` over every entry before it runs a right side, a stage at a time, an error
+/// of `L` wins: on that path alone, for each stage of `L` in turn, each entry up to the one that
+/// raised runs `L`'s stages so far `|= .`, whose right side cannot raise, and the first error is
+/// the answer (`.r.x |= error("rhs")` over `r: {x: 1}` / `r: [1]` / `r: {x: 2}` raises `cannot index
+/// array with 'x'`, and `.r.x |= error(.)` over `r: [1]` / `[1]` raises at `.r` over the second).
 fn update_together<S: EvalSemantics, V: DocumentValue>(
     stage: &Expr,
     context: &[YqContextItem<V>],
@@ -27105,12 +27106,21 @@ fn update_together<S: EvalSemantics, V: DocumentValue>(
                     unreachable!("yq_list_stage selects only an update as an update stage")
                     // patchcov: coverage end
                 };
-                let left_side = Expr::Update {
-                    path: path.clone(),
-                    filter: Box::new(Expr::Identity),
-                };
-                for earlier in &context[..at] {
-                    run(&left_side, earlier).map_err(Flow::Escaped)?;
+                // Each step of `L` in turn over the entries up to this one (the later ones ran in
+                // full), as yq resolves a pipe a stage at a time.
+                let mut steps: Vec<Expr> = Vec::new();
+                yq_flatten_pipe_stages(core::slice::from_ref(&**path), &mut steps);
+                for upto in 1..=steps.len() {
+                    let left_side = Expr::Update {
+                        path: Box::new(match upto {
+                            1 => steps[0].clone(),
+                            _ => Expr::Pipe(steps[..upto].to_vec()),
+                        }),
+                        filter: Box::new(Expr::Identity),
+                    };
+                    for earlier in &context[..=at] {
+                        run(&left_side, earlier).map_err(Flow::Escaped)?;
+                    }
                 }
                 return Err(Flow::Escaped(raised));
             }
