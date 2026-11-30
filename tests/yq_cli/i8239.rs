@@ -122,7 +122,7 @@ fn from_yaml_reads_the_first_document_before_the_refused_text_8239() -> Result<(
     };
     for line in [
         "foo", "- a", "? x", "]", ",", "{a", "a: b: c", "!t x", "!<x>", "&b x", "*a", "'q' x",
-        "\"q\"", "|-",
+        "\"q\"", "|-", "| # c", "|-  ", "> #c",
     ] {
         let text = format!("a\n--- |\n{line}\n");
         assert_eq!(from_yaml(&text)?, ("\"a\"\n".to_string(), 0), "{text:?}");
@@ -131,7 +131,9 @@ fn from_yaml_reads_the_first_document_before_the_refused_text_8239() -> Result<(
         from_yaml("a: |\n  x\n--- |\nfoo\n")?,
         ("{\"a\":\"x\\n\"}\n".to_string(), 0)
     );
-    for line in ["@x", "`x", "'q", "& x", "* x", "!<x", "|x", ">9x", "|0"] {
+    for line in [
+        "@x", "`x", "'q", "& x", "* x", "!<x", "|x", ">9x", "|0", "|  x",
+    ] {
         let text = format!("a\n--- |\n{line}\n");
         assert_eq!(from_yaml(&text)?.1, 1, "{text:?}");
     }

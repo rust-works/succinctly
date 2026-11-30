@@ -32957,7 +32957,7 @@ fn first_token_scans(rest: &[u8]) -> bool {
     let blank = |b: &u8| matches!(b, b' ' | b'\t');
     let name_char = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
     match line.first() {
-        None => false,
+        None => false, // patchcov: coverage tolerate-line reason="unreachable: the refusal fires only on a line that starts with a printable ASCII character (#8239)"
         Some(b'&' | b'*') => line.get(1).is_some_and(name_char),
         Some(b'!') => {
             let tag = line.split(blank).next().unwrap_or_default();
