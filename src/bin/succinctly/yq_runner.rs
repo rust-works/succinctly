@@ -18,11 +18,12 @@ use succinctly::jq::document::{
 };
 use succinctly::jq::escape::AsciiEscapeWriter;
 use succinctly::jq::eval_generic::{
-    check_nesting_depth, depth_guard_panic_message, eval_with_cursor_using, is_quoted_string_style,
-    to_owned as generic_to_owned, to_owned_cursor as generic_to_owned_cursor,
-    to_owned_with_comments, to_owned_with_comments_pruned, to_owned_yaml_cursor, validate_cursor,
-    AnchorMark, CommentTree, GenericResult, LazyElem, NodeMeta, ObjectBuilder, SilentKind,
-    KEY_STYLE_STRING, VALUE_STYLE_STRING,
+    check_nesting_depth, depth_guard_panic_message, eval_each_with_cursor_using,
+    eval_with_cursor_using, is_quoted_string_style, to_owned as generic_to_owned,
+    to_owned_cursor as generic_to_owned_cursor, to_owned_with_comments,
+    to_owned_with_comments_pruned, to_owned_yaml_cursor, validate_cursor, AnchorMark, CommentTree,
+    GenericResult, LazyElem, NodeMeta, ObjectBuilder, SilentKind, KEY_STYLE_STRING,
+    VALUE_STYLE_STRING,
 };
 use succinctly::jq::stream::StreamFailure;
 use succinctly::jq::{
@@ -11272,14 +11273,7 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
         // its own presentation (no comment after a sequence item's `-`, which the parent walk
         // holds); the first answer whose write fails ends the run, as it ends the whole pipe.
         if let Some((nav, rest)) = split_leading_filtering_nav(expr) {
-            let navigated = match eval_with_cursor_using::<YqSemantics, _>(&nav, cursor) {
-                GenericResult::OneCursor(one) => Some(vec![one]),
-                GenericResult::ManyCursor(many) => Some(many),
-                _ => None,
-            };
-            if let Some(navigated) =
-                navigated.filter(|nodes| nodes.iter().all(|n| n.dash_wrapper_comment().is_none()))
-            {
+            if let Some(navigated) = navigated_nodes(&nav, cursor) {
                 let mut out = Vec::with_capacity(navigated.len());
                 for node in navigated {
                     let reports = sink.report_count();
@@ -11377,6 +11371,36 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
         }
     }
     Ok(out)
+}
+
+/// The nodes `nav` answers on `cursor`, each a node of the document that carries its own
+/// presentation (#8244); `None` when an answer is anything else (a computed value, a sequence item
+/// with a comment after its `-`, which the parent walk holds), when the navigation raises, or when
+/// running it here would repeat an effect (`debug`, `input`, a `def` call) the program then runs
+/// again.
+fn navigated_nodes<'a, W: AsRef<[u64]> + Clone>(
+    nav: &Expr,
+    cursor: YamlCursor<'a, W>,
+) -> Option<Vec<YamlCursor<'a, W>>> {
+    if condition_has_effect(nav) || calls_a_def(nav) {
+        return None;
+    }
+    let mut nodes = Vec::new();
+    let mut nodes_only = true;
+    let control = eval_each_with_cursor_using::<YqSemantics, _>(nav, cursor, &mut |result| {
+        match result {
+            GenericResult::OneCursor(one) => nodes.push(one),
+            GenericResult::ManyCursor(many) => nodes.extend(many),
+            _ => nodes_only = false,
+        }
+        nodes_only
+    });
+    (control.is_none()
+        && nodes_only
+        && nodes
+            .iter()
+            .all(|node| node.dash_wrapper_comment().is_none()))
+    .then_some(nodes)
 }
 
 /// The branches of a query that is itself a `,`, flattened through parentheses and nested commas
