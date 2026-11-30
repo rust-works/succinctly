@@ -27233,20 +27233,12 @@ fn update_together<S: EvalSemantics, V: DocumentValue>(
                 // first failing target's error, as main raised it.
                 // So does a union whose right side reads where a document came from, which the
                 // entries a replay writes do not carry as the documents do.
-                let reads_origin = || {
-                    crate::jq::walk::any_subexpr(filter, &mut |e| {
-                        matches!(
-                            e,
-                            Expr::Builtin(
-                                Builtin::DocumentIndex | Builtin::FileIndex | Builtin::Filename
-                            )
-                        )
-                    })
-                };
                 if several
                     && matches!(raised, Control::Error(_))
-                    && ((branches.len() > 1 && reads_origin())
+                    && ((branches.len() > 1 && reads_document_origin(filter))
                         || context.iter().any(|item| match &item.node {
+                            // STYLE-0012: a cursor that cannot be read declines the replay and keeps
+                            // the error already raised; nothing is raised or suppressed here.
                             YqContextNode::Cursor(c) => to_owned_cursor::<S, _>(c)
                                 .map_or(true, |doc| {
                                     super::eval::yq_replay_declined::<S>(path, &doc)
@@ -27302,6 +27294,15 @@ fn update_together<S: EvalSemantics, V: DocumentValue>(
         }
     }
     Ok(written.into_iter().rev().flatten().collect())
+}
+
+/// Whether `filter` reads where a document came from (`document_index`, `file_index`,
+/// `filename`), which the entries an `--eval-all` union replay writes do not carry (#8209).
+fn reads_document_origin(filter: &Expr) -> bool {
+    use Builtin::{DocumentIndex, FileIndex, Filename};
+    crate::jq::walk::any_subexpr(filter, &mut |e| {
+        matches!(e, Expr::Builtin(DocumentIndex | FileIndex | Filename))
+    })
 }
 
 /// Whether a union in `path`, an update's left side, stands only at its top (`(.a, .b[])`, through
