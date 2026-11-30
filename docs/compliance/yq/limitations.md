@@ -3947,6 +3947,9 @@ A source replaced by a mapping with other keys (`.a = {"y": 1}`, `.a |= {"y": 2}
 A member whose source is a `<<` mapping written in place, or one reached through a mapping that itself merges (`n2: {<<: *n}` with `n: &n {<<: *b}`), has no node of its own to write and keeps the mapping's own entry.
 After `del(.b.z)` or `del(.item.z)` over two sources, yq lists the surviving key last (`y, x, z`) where the mapping keeps its place (`y, z, x`).
 The YAML output of a write still prints the merged members expanded, without the `<<` entry, as before.
+A `*` merge with `?` reaches an alias and a merged member through the same table since [#8193](https://github.com/rust-works/succinctly/issues/8193): an alias node takes the shell `?` leaves over a scalar (`.m *=? {"a": {"b": {"c": 2}}}` over `a: *x` writes `a: {}`), is kept under `n` (and under `+` for a sequence) while what lies below it is merged into the anchor's node, and a key only a `<<` merge brings in is not created.
+Only `*=` and `. *= {...}` install the table; the read form (`.m *? {...}`, `. *? {...}`), a `|=` body (`.m |= . *? {...}`) and a member of an inline `<<: {b: 9}` source still merge into the resolved mapping (`a: {b: {}}`), as before.
+A `*=?` whose path ends at an alias (`.m.a *=? {...}` over `a: *x`) merges into its resolved mapping too, where yq raises `cannot multiply  with !!map`.
 Two shapes keep the mapping's own path because the walk cannot climb to them: a member of an inline `<<: {q: 1}` (`["item","<<","q"]` in yq, `["item","q"]` here), and the entries behind a merge of a mapping that itself merges (`n2: {<<: *n}` with `n: &n {<<: *b, m: 1}`): `[.n2[] | path]` lists a literal `<<` entry where yq lists `b`'s entries (`[["n2","<<"],["n","m"]]` here, `[["b","x"],["b","w"],["n","m"]]` in yq), though a member named directly (`.n2.x | path`) is placed.
 `to_entries`, `with_entries`, `paths` and `tostream` keep the rendering's order.
 

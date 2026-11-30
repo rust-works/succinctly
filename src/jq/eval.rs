@@ -1666,9 +1666,10 @@ pub struct MergedMember {
 #[cfg(feature = "std")]
 pub mod alias_identity {
     use super::{
-        get_value_at_path, propagate_anchor_writes, propagate_merged_members, push_path_components,
-        remove_existing_at_path, replace_existing_at_path, unwrap_path_component,
-        vec_with_capacity, Expr, MergedMember, OwnedValue,
+        assert_value_tree_depth, get_value_at_path, propagate_anchor_writes,
+        propagate_merged_members, push_path_components, remove_existing_at_path,
+        replace_existing_at_path, unwrap_path_component, vec_with_capacity, Expr, MergeFlags,
+        MergedMember, ObjectMap, OwnedValue,
     };
     use alloc::rc::Rc;
     use alloc::vec::Vec;
@@ -2558,6 +2559,259 @@ pub mod alias_identity {
         Some(steps)
     }
 
+    /// What a `*` merge with `?` (`flags.only_existing`) merges into the document at `target`
+    /// when the table names an alias or a merged member it reaches (#8193), after `doc` has been
+    /// made ready for it. `None` when there is none.
+    ///
+    /// The merge walks the resolved document, where an alias is a copy of its anchor's value and
+    /// a `<<` member a key of the mapping. yq's merge walks the nodes (captured from v4.53.3):
+    ///
+    /// - An alias node is neither a mapping nor a sequence, so a mapping merged over it, or a
+    ///   sequence under `d`, gives it the shell `?` leaves over a held scalar (`{}`, or `{}` for
+    ///   each mapping item). A scalar, `null` or a sequence without `d` is written over it as over
+    ///   a scalar.
+    /// - Under `n`, and under `+` for a sequence, the alias node is kept, and what lies below it is
+    ///   merged through it into the anchor's node, which every alias of it shows: a mapping into a
+    ///   mapping, a sequence into a sequence by index under `d`.
+    /// - A key only a `<<` merge brings in is no key of the mapping, and `?` creates none.
+    ///
+    /// They are spelled as an edit of the inputs, so the merge stays [`super::merge_existing`]'s:
+    /// an alias that takes a shell holds `null` in `doc` (where `?` writes the same shell), a key
+    /// kept leaves the right side, and [`MergeView::write_through`] merges into each anchor after
+    /// the merge. An alias or member an earlier write rebound is a value of its own and merges as
+    /// before.
+    ///
+    /// `earlier` are the targets of the same write before this one: yq has replaced each by a
+    /// copy, so an anchor below one is no longer the node its aliases name (see [`Plan::keep`]).
+    pub(crate) fn only_existing_merge(
+        doc: &mut OwnedValue,
+        target: &Expr,
+        earlier: &[Expr],
+        rhs: &OwnedValue,
+        flags: MergeFlags,
+    ) -> Option<MergeView> {
+        with_table(|table| {
+            let mut pos = concrete_steps(target, doc)?;
+            let left = get_value_at_path(doc, &pos)?;
+            let mut targets: Vec<Vec<OwnedValue>> = earlier
+                .iter()
+                .filter_map(|earlier| concrete_steps(earlier, doc))
+                .collect();
+            targets.push(pos.clone());
+            let mut plan = Plan {
+                targets,
+                ..Plan::default()
+            };
+            let edited = merge_view(table, doc, &mut pos, &left, rhs, flags, &mut plan, 0);
+            if edited.is_none() && plan.shells.is_empty() {
+                return None;
+            }
+            for at in &plan.shells {
+                replace_existing_at_path(doc, at, OwnedValue::Null);
+            }
+            Some(MergeView {
+                rhs: edited.unwrap_or_else(|| rhs.clone()),
+                through: plan.through,
+                flags,
+            })
+        })
+        .flatten()
+    }
+
+    /// [`only_existing_merge`]'s answer: the right side to merge at the target, and what to merge
+    /// through a kept alias into its anchor afterwards.
+    pub(crate) struct MergeView {
+        pub(crate) rhs: OwnedValue,
+        through: Vec<(Vec<OwnedValue>, OwnedValue)>,
+        flags: MergeFlags,
+    }
+
+    impl MergeView {
+        /// Merges what lies below each kept alias into its anchor's node, in the right side's
+        /// order, once the merge at the target is written. The aliases that were still copies
+        /// of the anchor follow it (`mirror_after_write`).
+        pub(crate) fn write_through(self, doc: &mut OwnedValue) {
+            for (anchor, incoming) in self.through {
+                let Some(held) = get_value_at_path(doc, &anchor) else {
+                    continue;
+                };
+                let merged = match (held, incoming) {
+                    (held @ OwnedValue::Object(_), incoming @ OwnedValue::Object(_)) => {
+                        super::merge_existing(held, incoming, self.flags)
+                    }
+                    (OwnedValue::Array(held), OwnedValue::Array(incoming)) => OwnedValue::Array(
+                        super::merge_arrays_by_index(
+                            held.into_vec(),
+                            incoming.into_vec(),
+                            self.flags,
+                            0,
+                        )
+                        .into(),
+                    ),
+                    // The anchor changed kind since: nothing below it to reach.
+                    _ => continue,
+                };
+                replace_existing_at_path(doc, &anchor, merged);
+            }
+        }
+    }
+
+    /// What [`merge_view`] collects besides the edited right side.
+    #[derive(Default)]
+    struct Plan {
+        /// The merge's target, and the write's targets before it.
+        targets: Vec<Vec<OwnedValue>>,
+        /// The alias positions that take a shell.
+        shells: Vec<Vec<OwnedValue>>,
+        /// The anchor and the value merged into it through a kept alias.
+        through: Vec<(Vec<OwnedValue>, OwnedValue)>,
+    }
+
+    impl Plan {
+        /// Records what goes through a kept alias into `anchor`. yq merges into a copy of the
+        /// target and writes the copy's nodes in place of the target's children, while the
+        /// copy's aliases still name the nodes they named: a write through one reaches no anchor
+        /// below the target, or below a target written before it, which is printed as the copy
+        /// (`. *=?n {...}` leaves it as it was). A target itself keeps its node.
+        fn keep(&mut self, anchor: Option<Vec<OwnedValue>>, incoming: &OwnedValue) {
+            let Some(anchor) = anchor else {
+                return;
+            };
+            let below = |target: &Vec<OwnedValue>| {
+                anchor.len() > target.len() && anchor.starts_with(target)
+            };
+            if !self.targets.iter().any(below) {
+                self.through.push((anchor, incoming.clone()));
+            }
+        }
+    }
+
+    /// What [`only_existing_merge`] does at one position the merge reaches.
+    enum HeldNode {
+        /// Neither an alias nor a member: merged as the resolved document says.
+        Plain,
+        /// The merge leaves the position as it is, and merges below it into the anchor at the
+        /// path given, if any.
+        Kept(Option<Vec<OwnedValue>>),
+        /// The position takes the shell `?` writes over a held scalar.
+        Shell,
+    }
+
+    fn held_node(
+        table: &AliasTable,
+        doc: &OwnedValue,
+        pos: &[OwnedValue],
+        held: &OwnedValue,
+        incoming: &OwnedValue,
+        flags: MergeFlags,
+    ) -> HeldNode {
+        if table.merged_at(doc, pos).is_some() {
+            return HeldNode::Kept(None);
+        }
+        let Some(anchor) = table.anchor_for(pos).filter(|def| same_node(doc, pos, def)) else {
+            return HeldNode::Plain;
+        };
+        // What lies below a kept alias: a mapping's keys, or a sequence's indices under `d`.
+        let through = match (held, incoming) {
+            (OwnedValue::Object(_), OwnedValue::Object(_)) => Some(anchor.to_vec()),
+            (OwnedValue::Array(_), OwnedValue::Array(_)) if flags.deep_merge_arrays => {
+                Some(anchor.to_vec())
+            }
+            _ => None,
+        };
+        match incoming {
+            OwnedValue::Null => HeldNode::Plain,
+            _ if flags.only_new => HeldNode::Kept(through),
+            OwnedValue::Array(_) if flags.append_arrays => HeldNode::Kept(through),
+            OwnedValue::Object(_) => HeldNode::Shell,
+            OwnedValue::Array(_) if flags.deep_merge_arrays => HeldNode::Shell,
+            _ => HeldNode::Plain,
+        }
+    }
+
+    /// `rhs` as [`only_existing_merge`] merges it below `pos`, where `doc` holds `left`: each key
+    /// [`held_node`] keeps removed (an index it keeps merges the value it holds, which leaves it),
+    /// with what goes through a kept alias and each position that takes a shell pushed to `plan`.
+    /// `None` when `rhs` is unchanged.
+    #[allow(clippy::too_many_arguments)]
+    fn merge_view(
+        table: &AliasTable,
+        doc: &OwnedValue,
+        pos: &mut Vec<OwnedValue>,
+        left: &OwnedValue,
+        rhs: &OwnedValue,
+        flags: MergeFlags,
+        plan: &mut Plan,
+        depth: usize,
+    ) -> Option<OwnedValue> {
+        assert_value_tree_depth(depth);
+        match (left, rhs) {
+            (OwnedValue::Object(held), OwnedValue::Object(incoming)) => {
+                let mut out: Option<ObjectMap> = None;
+                for (key, value) in incoming {
+                    let Some(below) = held.get(key.as_str()) else {
+                        continue;
+                    };
+                    pos.push(OwnedValue::String(key.clone().into()));
+                    let edit = match held_node(table, doc, pos, below, value, flags) {
+                        HeldNode::Kept(through) => {
+                            plan.keep(through, value);
+                            Some(None)
+                        }
+                        HeldNode::Shell => {
+                            plan.shells.push(pos.clone());
+                            None
+                        }
+                        HeldNode::Plain => {
+                            merge_view(table, doc, pos, below, value, flags, plan, depth + 1)
+                                .map(Some)
+                        }
+                    };
+                    pos.pop();
+                    if let Some(edit) = edit {
+                        let map = out.get_or_insert_with(|| incoming.clone());
+                        match edit {
+                            None => {
+                                map.shift_remove(key.as_str());
+                            }
+                            Some(value) => {
+                                map.insert(key.clone(), value);
+                            }
+                        }
+                    }
+                }
+                out.map(OwnedValue::Object)
+            }
+            (OwnedValue::Array(held), OwnedValue::Array(incoming))
+                if flags.deep_merge_arrays && !flags.append_arrays =>
+            {
+                let mut out: Option<Vec<OwnedValue>> = None;
+                for (idx, (below, value)) in held.iter().zip(incoming.iter()).enumerate() {
+                    pos.push(OwnedValue::Int(idx as i64));
+                    let edit = match held_node(table, doc, pos, below, value, flags) {
+                        HeldNode::Kept(through) => {
+                            plan.keep(through, value);
+                            Some(below.clone())
+                        }
+                        HeldNode::Shell => {
+                            plan.shells.push(pos.clone());
+                            None
+                        }
+                        HeldNode::Plain => {
+                            merge_view(table, doc, pos, below, value, flags, plan, depth + 1)
+                        }
+                    };
+                    pos.pop();
+                    if let Some(value) = edit {
+                        out.get_or_insert_with(|| incoming.iter().cloned().collect())[idx] = value;
+                    }
+                }
+                out.map(|items| OwnedValue::Array(items.into()))
+            }
+            _ => None,
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -2682,6 +2936,32 @@ pub mod alias_identity {
             assert_eq!(table.anchor_for(&[s("a"), s("b")]), None);
             assert_eq!(table.anchor_for(&[s("a\0kb")]), Some([s("x")].as_slice()));
         }
+
+        /// A write through a kept alias leaves an anchor that is gone, or that the merge at the
+        /// target turned into another kind, as the merge left it (#8193).
+        #[test]
+        fn a_write_through_skips_an_anchor_of_another_kind_8193() {
+            let mut fields = ObjectMap::new();
+            fields.insert("x".to_string(), OwnedValue::Object(ObjectMap::new()));
+            let doc = OwnedValue::Object(fields);
+            let flags = MergeFlags {
+                only_existing: true,
+                deep_merge_arrays: true,
+                append_arrays: true,
+                ..MergeFlags::default()
+            };
+            let view = MergeView {
+                rhs: OwnedValue::Null,
+                through: vec![
+                    (vec![s("x")], OwnedValue::Array(vec![s("v")].into())),
+                    (vec![s("gone")], OwnedValue::Array(vec![s("v")].into())),
+                ],
+                flags,
+            };
+            let mut written = doc.clone();
+            view.write_through(&mut written);
+            assert!(written.identical(&doc));
+        }
     }
 }
 
@@ -2735,6 +3015,26 @@ pub mod alias_identity {
     /// Nothing to collapse without a table.
     pub(crate) fn without_slice_collapse<R>(f: impl FnOnce() -> R) -> R {
         f()
+    }
+
+    /// Nothing is an alias without a table.
+    pub(crate) fn only_existing_merge(
+        _doc: &mut OwnedValue,
+        _target: &Expr,
+        _earlier: &[Expr],
+        _rhs: &OwnedValue,
+        _flags: super::MergeFlags,
+    ) -> Option<MergeView> {
+        None
+    }
+
+    /// Never built without a table.
+    pub(crate) struct MergeView {
+        pub(crate) rhs: OwnedValue,
+    }
+
+    impl MergeView {
+        pub(crate) fn write_through(self, _doc: &mut OwnedValue) {}
     }
 
     /// Nothing to gate without a table.
@@ -45094,6 +45394,7 @@ fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
 /// resolves to that output's own spliced value, not a shared one.
 ///
 /// yq mode only (#3448): jq's `op=`/`//=` is [`each_assign`].
+#[allow(clippy::too_many_arguments)]
 fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     optional: bool,
     scalar_slice_noop: ScalarNoop,
@@ -45101,7 +45402,8 @@ fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     terminal: Option<Control>,
     yq_targets: Option<YqAssignTargets>,
     detach: Detach<'_>,
-    build_filter: impl FnMut(OwnedValue) -> Expr,
+    only_existing_merge: Option<MergeFlags>,
+    mut build_filter: impl FnMut(OwnedValue) -> Expr,
 ) -> QueryResult<'a, W> {
     let (rhs_values, terminal) = match normalize_rhs_values_for_fork::<W, S>(
         rhs_values,
@@ -45133,17 +45435,24 @@ fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // passes through an alias lands on the shared node.
     let mut paths = paths;
     alias_identity::redirect_paths(&mut paths, &pristine, alias_identity::Redirect::THROUGH);
+    let all_paths: &[Expr] = &paths;
 
     fork_rhs_over_paths::<W, _>(
         pristine,
-        &paths,
+        all_paths,
         rhs_values,
         terminal,
         optional,
         original.as_ref(),
         detach,
-        build_filter,
-        move |result, path, filter, _is_last_path| {
+        // The right side is kept beside its filter only for a `?` merge with a table installed.
+        |rhs_value| {
+            let kept = only_existing_merge
+                .filter(|_| alias_identity::active())
+                .map(|_| rhs_value.clone());
+            (build_filter(rhs_value), kept)
+        },
+        move |result, path, (filter, kept), _is_last_path| {
             // `None`: `filter` here is always `. op <value>` (or `. //
             // <value>`) with the right side already evaluated into a literal
             // by `collect_rhs_outputs` -- a compound assignment reads its
@@ -45152,7 +45461,37 @@ fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // `"a"`), and the deleted eager path-context evaluator resolves that before
             // the value is ever collected. Nothing is left in `filter` for a
             // target position to answer.
-            update_path::<S>(result, path, filter, false, scalar_noop, None).map(|_wrote| ())
+            // #8193: the right side a `?` merge merges over the resolved document so that it
+            // writes what yq's merge over the nodes writes (`alias_identity::only_existing_merge`).
+            let view = match (only_existing_merge, kept.as_ref()) {
+                (Some(flags), Some(rhs)) => {
+                    // The targets written before this one, when `path` is one of `paths` (not a
+                    // detached copy's own path).
+                    let earlier = all_paths
+                        .iter()
+                        .position(|each| core::ptr::eq(each, path))
+                        .map_or(&[][..], |at| &all_paths[..at]);
+                    alias_identity::only_existing_merge(result, path, earlier, rhs, flags).map(
+                        |view| {
+                            let filter = Expr::Arithmetic {
+                                op: ArithOp::Mul(flags),
+                                left: Box::new(Expr::Identity),
+                                right: Box::new(owned_to_expr(&view.rhs)),
+                                settle: ArithSettleMemo::default(),
+                            };
+                            (filter, view)
+                        },
+                    )
+                }
+                _ => None,
+            };
+            let Some((filter, view)) = view else {
+                return update_path::<S>(result, path, filter, false, scalar_noop, None)
+                    .map(|_wrote| ());
+            };
+            update_path::<S>(result, path, &filter, false, scalar_noop, None)?;
+            view.write_through(result);
+            Ok(())
         },
     )
 }
@@ -45231,6 +45570,11 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         terminal,
         yq_targets,
         yq_assign_detach(value_expr, &reread),
+        // #8193: a `?` merge reaches aliases and merged members by node, which the table knows.
+        match arith_op {
+            ArithOp::Mul(flags) if flags.only_existing => Some(flags),
+            _ => None,
+        },
         move |rhs_value| Expr::Arithmetic {
             op: arith_op,
             left: Box::new(Expr::Identity),
@@ -45309,6 +45653,7 @@ fn eval_alternative_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         terminal,
         yq_targets,
         yq_assign_detach(value_expr, &reread),
+        None,
         |rhs_value| {
             Expr::Alternative(
                 Box::new(Expr::Identity),
