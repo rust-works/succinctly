@@ -22793,7 +22793,8 @@ fn yq_each_as_over_list<S: EvalSemantics, V: DocumentValue>(
     if !yq_bind_list_walks(&flat) {
         return None;
     }
-    // An undecodable node is left to the bind it always had, which reports it.
+    // STYLE-0012: neither raised nor suppressed here -- an undecodable node is left to the bind
+    // it always had ([`each_as_generic`]), which reports it under `optional` as before.
     let owned = to_owned_cursor::<S, _>(&root).ok()?;
     // #2650: the source reads under the read-only absent-key rule and the body does not.
     let source_scope = super::eval::yq_as_source_scope::<S>();
