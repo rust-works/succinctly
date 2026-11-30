@@ -3022,12 +3022,64 @@ fn yq_string_op_probe(
     })
 }
 
+/// Whether `tag` reads a computed integer as `!!int` (#8141).
+///
+/// Set while the yq runner evaluates a metadata write's right side whose `tag` of an integer it
+/// can place as yq does: the runner reindexes the target's value with each integer spelled
+/// as the bridge's computed-integer token (#6275), which `tag` reads as `!!float` otherwise. Only
+/// the `line_comment`, `style`, `tag`, `anchor` and `alias` slots of a document without an alias,
+/// an explicit tag or a merge key ask for it; elsewhere a corrected text would reach a placement
+/// that refuses it (#2796), an alias whose own tag yq reads as `""`, or a custom-tagged node the
+/// value no longer tags.
+#[cfg(feature = "std")]
+pub mod computed_int_tag {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Whether a computed integer reads as `!!int`.
+    pub(crate) fn active() -> bool {
+        ACTIVE.with(Cell::get)
+    }
+
+    /// Restores the previous state on drop, however the evaluation ends.
+    #[must_use]
+    pub struct Guard(bool);
+
+    /// Reads a computed integer as `!!int` for the caller's scope.
+    ///
+    /// Not a supported entry point.
+    #[doc(hidden)]
+    pub fn enter() -> Guard {
+        Guard(ACTIVE.with(|c| c.replace(true)))
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTIVE.with(|c| c.set(self.0));
+        }
+    }
+}
+
+#[cfg(not(feature = "std"))]
+mod computed_int_tag {
+    pub(crate) fn active() -> bool {
+        false
+    }
+}
+
 fn document_value_type_tag<V: DocumentValue>(value: &V) -> &'static str {
     if value.is_null() {
         "!!null"
     } else if value.as_bool().is_some() {
         "!!bool"
-    } else if value.as_i64().is_some() {
+    } else if value.as_i64().is_some()
+        || (computed_int_tag::active() && value.bridge_computed_int().is_some())
+    {
+        // A computed integer the reindex bridge wrote as its token (#6275) is an integer where
+        // the yq runner asks for it ([`computed_int_tag`], #8141).
         "!!int"
     } else if value.as_f64().is_some() {
         "!!float"
