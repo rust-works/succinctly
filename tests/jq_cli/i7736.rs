@@ -247,9 +247,11 @@ false
     ])
 }
 
-/// Recorded in docs/compliance/jq/limitations.md: a `?//` in the update of `|=` (and `walk`) stays
-/// on the shipped route, which answers as before: the first two rows differ from jq 1.7.1, which
-/// answers `{"a":[1]}`; the third agrees with it.
+/// Recorded in docs/compliance/jq/limitations.md: a `?//` in the update of `|=` stays on the
+/// shipped route, which answers as before: the first row differs from jq 1.7.1, which answers
+/// `{"a":[1]}`. `walk` with a `?//` in its `f` is spelled out as jq's recursive definition
+/// (#7602), which the call machine runs since #7977 step 8, through jq's own `_modify`: the second
+/// row answers as jq does. The third agrees with jq on either route.
 #[test]
 fn test_alternation_in_an_update_is_recorded_7736() -> Result<()> {
     check(&[
@@ -270,10 +272,10 @@ fn test_alternation_in_an_update_is_recorded_7736() -> Result<()> {
                 r#"{"a":[1],"b":2}
 "#,
             ),
+            r#"{"a":[1]}
+"#,
             r"",
-            r"jq: error (at <stdin>:1): Paths must be specified as an array
-",
-            5,
+            0,
         ),
         (
             &[r"-nc", r#"[{"a":1} | . as {$a} ?// [$a] | .a |= $a]"#],
