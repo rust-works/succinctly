@@ -174,23 +174,6 @@ fn an_in_place_eval_all_update_8136() -> Result<()> {
     Ok(())
 }
 
-/// Where succinctly differs from yq v4.53.3: a left side with several targets in a document keeps
-/// the per-document route, whose targets run first to last, so the first document's first target
-/// raises here; yq raises the last document's last target, `Error: 4`.
-#[test]
-fn an_eval_all_update_with_several_targets_a_document_still_raises_the_first_8136() -> Result<()> {
-    let (stdout, stderr, code) = run_yq_stdin_with_stderr(
-        "(.a, .b) |= error(.)",
-        "a: 1\nb: 2\n---\na: 3\nb: 4\n",
-        &["--eval-all"],
-    )?;
-    assert_eq!(
-        (stdout.as_str(), stderr.trim_end(), code),
-        ("", "Error: 1", 1)
-    );
-    Ok(())
-}
-
 /// Where succinctly differs from yq v4.53.3: a missing key in an `error` message answers `null`
 /// here and nothing in yq (#8097), which the last document now reaches first. yq raises `Error:
 /// aborted` for both rows (its last document's `r: null` reads no `.b`), as main did by stopping at

@@ -25928,7 +25928,8 @@ enum YqListStage<'a> {
     /// stage runs per node as before.
     MetaEmpty,
     /// An update `L |= R` over a list of several entries that all carry `EvaluateTogether`, where
-    /// `L` has at most one target per entry ([`update_together`], #8136): real yq's
+    /// `L` has at most one target per entry ([`update_together`], #8136), or targets that follow
+    /// one another entry by entry (#8209): real yq's
     /// `assignUpdateOperator` resolves `L` over the whole list, then runs `R` at each target from
     /// the last to the first and raises the first error it meets, the last target's.
     Update,
@@ -26132,15 +26133,18 @@ fn yq_list_stage_over(
                 }
                 // #8136: an update with at most one target per entry and no effect in it, whose
                 // entries are run in yq's order only to pick the error it raises; one entry has no
-                // other order. A left side with several targets in an entry keeps the per-document
-                // route: within an entry the targets still run first to last, so the last entry's
-                // first target would raise where yq raises its last one. Nor before a `del()` the
-                // walk places, which reads the writes before it over the documents themselves
-                // ([`written_in_place`]), nor in a pipe any stage of which may have an effect
-                // ([`update_order_is_seen`]): a later `halt` would end the run before the error.
-                Expr::Update { path, .. }
+                // other order. #8209: or several targets per entry, where an entry's own update
+                // raises its last failing target's error ([`yq_update_runs_targets_last_first`](super::eval::yq_update_runs_targets_last_first)),
+                // and a union in `L` only at its top ([`union_only_at_top`]), whose branches
+                // [`update_together`] runs one at a time. Nor before a `del()` the walk places, which reads the writes before it
+                // over the documents themselves ([`written_in_place`]), nor in a pipe any stage of
+                // which may have an effect ([`update_order_is_seen`]): a later `halt` would end the
+                // run before the error.
+                Expr::Update { path, filter }
                     if several
-                        && super::eval::yields_at_most_one_value(path)
+                        && (super::eval::yields_at_most_one_value(path)
+                            || (super::eval::yq_update_runs_targets_last_first(path, filter)
+                                && union_only_at_top(path)))
                         && !stages.iter().any(update_order_is_seen)
                         && !stages[i + 1..].iter().any(|later| {
                             matches!(later, Expr::Builtin(Builtin::Del(target))
@@ -27159,7 +27163,7 @@ fn has_an_effect(path: &Expr) -> bool {
 /// entries in (#8136): it has an effect ([`has_an_effect`]: `halt` after the update would answer
 /// before the error, `debug` before it would print for documents main never reached), or it calls a
 /// function of the program's own, whose body may.
-fn update_order_is_seen(stage: &Expr) -> bool {
+pub(crate) fn update_order_is_seen(stage: &Expr) -> bool {
     has_an_effect(stage)
         || crate::jq::walk::any_subexpr(stage, &mut |e| {
             matches!(e, Expr::FuncCall { .. } | Expr::DefCall { .. })
@@ -27176,7 +27180,9 @@ fn update_order_is_seen(stage: &Expr) -> bool {
 ///
 /// Each entry still runs the update on its own, once, as the per-document pipe ran it, but from the
 /// last entry to the first, stopping at the first that raises; the outputs keep the entries' order.
-/// `L` has at most one target in an entry ([`yq_list_stage`]), so that order is yq's.
+/// `L` has at most one target in an entry, or targets that follow one another entry by entry, each
+/// entry's own update raising its last failing target's error (#8209, [`yq_list_stage`]), so that
+/// order is yq's.
 /// Since yq resolves `L` over every entry before it runs a right side, a stage at a time, an error
 /// of `L` wins: on that path alone, for each stage of `L` in turn, each entry up to the one that
 /// raised runs `L`'s stages so far `|= .`, whose right side cannot raise, and the first error is
@@ -27214,7 +27220,7 @@ fn update_together<S: EvalSemantics, V: DocumentValue>(
         match run(stage, item) {
             Ok(results) => written.push(results),
             Err(raised) => {
-                let Expr::Update { path, .. } = stage else {
+                let Expr::Update { path, filter } = stage else {
                     // patchcov: coverage tolerate reason="unreachable: yq_list_stage selects only an Expr::Update as an update stage (#8136)"
                     unreachable!("yq_list_stage selects only an update as an update stage")
                     // patchcov: coverage end
@@ -27235,11 +27241,111 @@ fn update_together<S: EvalSemantics, V: DocumentValue>(
                         run(&left_side, earlier).map_err(Flow::Escaped)?;
                     }
                 }
+                // #8209: yq runs a union in `L` branch by branch over every entry, so its targets
+                // are the last branch's over each entry, from the last entry to the first, then the
+                // branch before it's, each over the entry as the later targets wrote it: `(.a, .b)
+                // |= ((. == 4) // error(.))` over `a: 1` / `b: 2` / `---` / `a: 3` / `b: 4` raises
+                // `2`, the first entry's `b`, before the last entry's `a`.
+                let mut branches: Vec<&Expr> = Vec::new();
+                union_branches(path, &mut branches);
+                let several = !super::eval::yields_at_most_one_value(path);
+                // A document whose targets the per-document replay declines
+                // ([`yq_replay_declined`](super::eval::yq_replay_declined): an index from the end,
+                // a child before its parent, targets that may share an aliased node) keeps its
+                // first failing target's error, so yq's order over the documents is not this
+                // walk's: the documents run again in their own order, each update keeping its
+                // first failing target's error, as main raised it.
+                // So does a union whose right side reads where a document came from, which the
+                // entries a replay writes do not carry as the documents do.
+                if several
+                    && matches!(raised, Control::Error(_))
+                    && ((branches.len() > 1 && reads_document_origin(filter))
+                        || context.iter().any(|item| match &item.node {
+                            // STYLE-0012: a cursor that cannot be read declines the replay and keeps
+                            // the error already raised; nothing is raised or suppressed here.
+                            YqContextNode::Cursor(c) => to_owned_cursor::<S, _>(c)
+                                .map_or(true, |doc| {
+                                    super::eval::yq_replay_declined::<S>(path, &doc)
+                                }),
+                            YqContextNode::Owned(doc) => {
+                                super::eval::yq_replay_declined::<S>(path, doc)
+                            }
+                            YqContextNode::Value(_) => true, // patchcov: coverage tolerate-line reason="defensive: the entries an --eval-all update stage receives are document cursors or values a stage wrote (owned); no shape found hands it a cursor-less value (#8209)"
+                        }))
+                {
+                    let _off = super::eval::yq_update_replay_off::enter();
+                    for item in context {
+                        run(stage, item).map_err(Flow::Escaped)?;
+                    }
+                    // patchcov: coverage tolerate reason="unreachable: the document that raised above raises again in this run (#8209)"
+                    return Err(Flow::Escaped(raised));
+                    // patchcov: coverage end
+                }
+                if branches.len() > 1 && matches!(raised, Control::Error(_)) {
+                    // Every entry with `L`'s targets created first, as yq's resolving `L` creates
+                    // them (it pads an array for an index past its end). `L` raised nowhere above.
+                    let created = Expr::Update {
+                        path: path.clone(),
+                        filter: Box::new(Expr::Identity),
+                    };
+                    let mut states = vec_with_capacity(context.len());
+                    for item in context {
+                        match run(&created, item) {
+                            Ok(mut out) if out.len() == 1 => states.push(out.swap_remove(0)),
+                            // patchcov: coverage tolerate reason="unreachable: `L` raised for no entry above, and `L |= .` answers one document per entry (#8209)"
+                            _ => return Err(Flow::Escaped(raised)),
+                            // patchcov: coverage end
+                        }
+                    }
+                    for branch in branches.into_iter().rev() {
+                        let update = Expr::Update {
+                            path: Box::new(branch.clone()),
+                            filter: filter.clone(),
+                        };
+                        for state in states.iter_mut().rev() {
+                            match run(&update, state) {
+                                Ok(mut out) if out.len() == 1 => *state = out.swap_remove(0),
+                                Err(error @ Control::Error(_)) => return Err(Flow::Escaped(error)),
+                                // patchcov: coverage tolerate reason="unreachable: an update answers one document per entry, and sides with no effect raise no break past it (#8209)"
+                                _ => return Err(Flow::Escaped(raised)),
+                                // patchcov: coverage end
+                            }
+                        }
+                    }
+                }
                 return Err(Flow::Escaped(raised));
             }
         }
     }
     Ok(written.into_iter().rev().flatten().collect())
+}
+
+/// Whether `filter` reads where a document came from (`document_index`, `file_index`,
+/// `filename`), which the entries an `--eval-all` union replay writes do not carry (#8209).
+fn reads_document_origin(filter: &Expr) -> bool {
+    use Builtin::{DocumentIndex, FileIndex, Filename};
+    crate::jq::walk::any_subexpr(filter, &mut |e| {
+        matches!(e, Expr::Builtin(DocumentIndex | FileIndex | Filename))
+    })
+}
+
+/// Whether a union in `path`, an update's left side, stands only at its top (`(.a, .b[])`, through
+/// parentheses), where its branches are what [`union_branches`] lists (#8209). yq runs a union
+/// over the whole list its left side hands it, so one below the top (`.[] | (.x, .y)`, or `.a |
+/// (.x, .y)` over several documents) interleaves the entries' targets. Allocation-free.
+fn union_only_at_top(path: &Expr) -> bool {
+    match unwrap_paren(path) {
+        Expr::Comma(branches) => branches.iter().all(union_only_at_top),
+        other => !crate::jq::walk::any_subexpr(other, &mut |e| matches!(e, Expr::Comma(_))),
+    }
+}
+
+/// The branches of the union at the top of `path`, nested unions flattened, or `path` alone.
+fn union_branches<'a>(path: &'a Expr, branches: &mut Vec<&'a Expr>) {
+    match unwrap_paren(path) {
+        Expr::Comma(inner) => inner.iter().for_each(|b| union_branches(b, branches)),
+        other => branches.push(other),
+    }
 }
 
 /// `stage`, an assignment [`assign_together`] runs, with `.` for its right side (#8149).
