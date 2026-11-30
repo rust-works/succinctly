@@ -22759,13 +22759,18 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
     flow
 }
 
-/// [`each_as_generic`] in yq mode for a source [`yq_bind_values_over_list`] walks, under a body
-/// that reads where a node stands (#8210): the source's values with their positions, in yq's order,
-/// each bound and its body run as [`each_as_generic`] runs it. Where an `as` is a stage of a pipe
-/// that reads a position, the owned identity pipe binds it ([`owned_identity_bind_values`]); this
-/// is the same bind for an `as` evaluated on its own, as the body of a collect or an object entry
-/// is, or the whole program. `None` leaves the bind to [`each_as_generic`]: a body that reads no
-/// position, which sees only the values, and every source the walk would not answer as yq does.
+/// [`each_as_generic`] in yq mode for a body that reads where a node stands (#8210): the source's
+/// values with the positions yq gives them, in yq's order ([`yq_bind_values_over_list`]), each
+/// bound and its body run as [`each_as_generic`] runs it. Where an `as` is a stage of a pipe that
+/// reads a position, the owned identity pipe binds it ([`owned_identity_bind_values`]); this is the
+/// same bind for an `as` evaluated on its own, as the body of a collect or an object entry is, or
+/// the whole program, which bound a computed value at no position: over `x: [[1, 2, 3]]`,
+/// `.x[0] | [(.[] | . + 1) as $v | $v | path]` is `[["x",0,0],["x",0,1],["x",0,2]]` in yq, as
+/// `.x[0] | (.[] | . + 1) as $v | $v | path` already was here.
+///
+/// `None` leaves the bind to [`each_as_generic`]: a body that reads no position, which sees only
+/// the values, a source of plain navigation, whose nodes it binds where they stand, and every
+/// source [`yq_bind_list_walks`] does not admit or [`yq_bind_values_over_list`] declines.
 ///
 /// Its own function, so [`each_as_generic`]'s frame does not grow (see
 /// [`each_as_empty_source_generic`]).
@@ -22779,11 +22784,13 @@ fn yq_each_as_over_list<S: EvalSemantics, V: DocumentValue>(
     root: V::Cursor,
     sink: &mut dyn Sink<V>,
 ) -> Option<Flow> {
+    if is_plain_navigation(source) || !needs_path_context(body) {
+        return None;
+    }
     let stages = owned_identity_body_stages(source);
-    if !yq_bind_source_splits(stages)
-        || !needs_path_context(body)
-        || !yq_bind_source_walks_over_list(stages)
-    {
+    let mut flat: Vec<Expr> = Vec::new();
+    yq_flatten_pipe_stages(stages, &mut flat);
+    if !yq_bind_list_walks(&flat) {
         return None;
     }
     // An undecodable node is left to the bind it always had, which reports it.
@@ -22791,7 +22798,7 @@ fn yq_each_as_over_list<S: EvalSemantics, V: DocumentValue>(
     // #2650: the source reads under the read-only absent-key rule and the body does not.
     let source_scope = super::eval::yq_as_source_scope::<S>();
     let placed = yq_bind_values_over_list::<S, V>(
-        stages,
+        &flat,
         vec![(owned, OwnedIdentity::kept(root))],
         optional,
     )?;
