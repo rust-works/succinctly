@@ -10830,12 +10830,45 @@ fn split_trailing_static_nav(expr: &Expr) -> Option<(Expr, Expr, Vec<TreeStep<'_
 /// document's route cannot give it (`is_alias_sensitive_assign` takes no navigation stage).
 /// The rest must itself be a presentation-preserving write.
 fn split_leading_static_nav(expr: &Expr) -> Option<(Expr, Expr, Vec<TreeStep<'_>>)> {
+    let (nav, rest) = split_leading_nav_then_write(expr, &|stage| {
+        static_nav_steps(stage).is_some_and(|steps| !steps.is_empty())
+    })?;
+    let steps = nav
+        .iter()
+        .filter_map(|stage| static_nav_steps(stage))
+        .flatten()
+        .collect();
+    Some((pipe_of(&nav), rest, steps))
+}
+
+/// `expr` as a navigation that may answer several nodes (`.[]`, `..`, `select(c)`, through pipes
+/// and commas) followed by a pipeline that holds a write, split into the navigation and the rest
+/// (#8244); `None` for any other shape, and for one [`split_leading_static_nav`] takes.
+///
+/// Each node the navigation answers is the document the rest runs on, as for a static navigation,
+/// so the written node keeps the presentation it has in the source (a flow sequence stays flow).
+/// The rest is held to the same rules as there.
+fn split_leading_filtering_nav(expr: &Expr) -> Option<(Expr, Expr)> {
+    if split_leading_static_nav(expr).is_some() {
+        return None;
+    }
+    let (nav, rest) = split_leading_nav_then_write(expr, &|stage| {
+        !matches!(strip_parens(stage), Expr::Identity) && navigates_and_filters_only(stage)
+    })?;
+    Some((pipe_of(&nav), rest))
+}
+
+/// `expr`'s plain-pipe stages split after its leading run of stages `is_nav` accepts, when that
+/// run is non-empty and what follows is a presentation-preserving write that reads nothing of its
+/// node's place in the document: the shape [`split_leading_static_nav`] and
+/// [`split_leading_filtering_nav`] share.
+fn split_leading_nav_then_write<'e>(
+    expr: &'e Expr,
+    is_nav: &dyn Fn(&Expr) -> bool,
+) -> Option<(Vec<&'e Expr>, Expr)> {
     let mut stages = Vec::new();
     flatten_plain_pipe(expr, &mut stages);
-    let lead = stages
-        .iter()
-        .take_while(|stage| static_nav_steps(stage).is_some_and(|steps| !steps.is_empty()))
-        .count();
+    let lead = stages.iter().take_while(|stage| is_nav(stage)).count();
     if lead == 0 || lead == stages.len() {
         return None;
     }
@@ -10856,12 +10889,7 @@ fn split_leading_static_nav(expr: &Expr) -> Option<(Expr, Expr, Vec<TreeStep<'_>
     if reads_node_context(&rest) || !is_alias_sensitive_assign(&rest) {
         return None;
     }
-    let steps = nav
-        .iter()
-        .filter_map(|stage| static_nav_steps(stage))
-        .flatten()
-        .collect();
-    Some((pipe_of(nav), rest, steps))
+    Some((nav.to_vec(), rest))
 }
 
 /// Whether `expr` is `key` (parentheses allowed).
@@ -11236,6 +11264,39 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
                         CoreRoute::printed(pristine),
                     );
                 }
+            }
+        }
+        // #8244: the same for a navigation that answers nodes by iterating or selecting
+        // (`.[] | .x = 1`, `..|select(tag == "!!seq") | .[0] = 9`): the rest runs on each node it
+        // answers, as the document that node is. Only when every answer is a node that carries
+        // its own presentation (no comment after a sequence item's `-`, which the parent walk
+        // holds); the first answer whose write fails ends the run, as it ends the whole pipe.
+        if let Some((nav, rest)) = split_leading_filtering_nav(expr) {
+            let navigated = match eval_with_cursor_using::<YqSemantics, _>(&nav, cursor) {
+                GenericResult::OneCursor(one) => Some(vec![one]),
+                GenericResult::ManyCursor(many) => Some(many),
+                _ => None,
+            };
+            if let Some(navigated) =
+                navigated.filter(|nodes| nodes.iter().all(|n| n.dash_wrapper_comment().is_none()))
+            {
+                let mut out = Vec::with_capacity(navigated.len());
+                for node in navigated {
+                    let reports = sink.report_count();
+                    out.extend(evaluate_yaml_cursor_core(
+                        node,
+                        &rest,
+                        sink,
+                        need_comments,
+                        strip_style,
+                        sort_keys,
+                        CoreRoute::printed(None),
+                    )?);
+                    if sink.report_count() != reports {
+                        break;
+                    }
+                }
+                return Ok(out);
             }
         }
     }
