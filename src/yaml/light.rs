@@ -7344,14 +7344,20 @@ impl<'a> YamlString<'a> {
             return Some(base_indent + indent as usize);
         }
 
-        // Auto-detect from the first non-empty line. On a document-start line
-        // (`--- |`) a zero-indented block scalar is valid, so indent 0 counts.
+        // Auto-detect from the first non-empty line.
         // The indent is the widest of the leading blank lines and the first content line, as
         // go-yaml has it and `Parser::detect_block_content_indent` does (#6381, #6393).
+        // go-yaml never gives a block scalar an indent of 0, so on a document-start line (`--- |`)
+        // a first line at column 0 ends the scalar there, as the parser has it: a `#` line is a
+        // comment and `--- |` / `#c` is `""`, and other text is refused by the parser (#8239).
+        // Column-0 comments followed by an indented line keep the zero indent they had, as yq
+        // reads them only after its first document's own marker line, where they are the header's.
         match Self::detect_block_indent(text, content_start) {
             Some((indent, widest_blank))
                 if indent > base_indent
-                    || (Self::is_document_start_line(text, indicator_pos) && indent == 0) =>
+                    || (indent == 0
+                        && Self::is_document_start_line(text, indicator_pos)
+                        && Self::column0_comments_lead_to_indented_line(text, content_start)) =>
             {
                 Some(indent.max(widest_blank))
             }
@@ -7706,8 +7712,9 @@ impl<'a> YamlString<'a> {
 
     /// Check if the block-scalar header at `pos` is the document's own node: on a line that begins
     /// with a `---` marker, with nothing between the marker and the header but node properties
-    /// (`--- >`, `--- !!str |`, `--- &a >`). That is what allows a zero-indented block scalar per
-    /// YAML spec.
+    /// (`--- >`, `--- !!str |`, `--- &a >`). YAML allows such a scalar a zero indent; go-yaml does
+    /// not, so its column-0 text is refused (`Parser::refuse_column0_text_below_marker_header`,
+    /// #8239).
     ///
     /// A marker is `---` followed by white space, a line break or the end of the text, as
     /// `Parser::marker_prefix` has it. A key that merely starts with `---` (`----: >`, `---a: >`)
@@ -7715,7 +7722,7 @@ impl<'a> YamlString<'a> {
     /// the entries below it (#6976). A header that follows a key, a `- ` or a flow key on the marker
     /// line (`--- x: >`, `--- - >`, `--- [a]: >`) belongs to that node, not to the document, and
     /// is no better off (#6978).
-    fn is_document_start_line(text: &[u8], pos: usize) -> bool {
+    pub(crate) fn is_document_start_line(text: &[u8], pos: usize) -> bool {
         // Find start of line
         let mut line_start = pos;
         while line_start > 0 && !is_line_break(text[line_start - 1]) {
@@ -7782,6 +7789,29 @@ impl<'a> YamlString<'a> {
                 _ => {
                     return Some((indent, widest_blank));
                 }
+            }
+        }
+    }
+
+    /// Whether the first line from `pos` that is neither blank nor a `#` comment at column 0 is
+    /// indented (#8239). The parser skips such comments under a document's root block scalar
+    /// (`Parser::detect_block_content_indent`) and takes that line as the content.
+    fn column0_comments_lead_to_indented_line(text: &[u8], mut pos: usize) -> bool {
+        loop {
+            let indent = text[pos..].iter().take_while(|&&b| b == b' ').count();
+            pos += indent;
+            let Some(&first) = text.get(pos) else {
+                return false;
+            };
+            let blank = any_break_len(text, pos);
+            if blank > 0 {
+                pos += blank;
+            } else if indent == 0 && first == b'#' {
+                while pos < text.len() && any_break_len(text, pos) == 0 {
+                    pos += 1;
+                }
+            } else {
+                return indent > 0;
             }
         }
     }
