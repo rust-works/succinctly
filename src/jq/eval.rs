@@ -30726,7 +30726,8 @@ pub fn yq_result_no_match(
 ) -> bool {
     let value_no_match = yq_owned_no_match(value);
     let state = YQ_NODE_MATCH_RULE.load(core::sync::atomic::Ordering::Relaxed);
-    if state != YQ_NODE_RULE_ON {
+    // The slice of a `!!null` node is no match whatever tree goes with it (#8219).
+    if state != YQ_NODE_RULE_ON || is_yq_null_slice(value) {
         return value_no_match;
     }
     if matches!(
