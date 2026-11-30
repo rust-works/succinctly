@@ -7664,14 +7664,12 @@ impl<'a> Parser<'a> {
                 let keyword_start = self.pos;
                 if let Some(spelling) = self.yq_spelled_null() {
                     // #8182: yq's lexer reads `null` in any case, so `Null` and `NULL` are the
-                    // null literal too, which keeps the text it was written with.
+                    // null literal too, which keeps the text it was written with. Like `~`, it
+                    // takes no postfix: yq answers `bad expression` for `Null.a` and `NULL[0]`.
                     self.spelled_nulls.push(spelling);
                     self.pos += spelling.len();
-                    self.zero_arity_or_wrong_arity_call(
-                        keyword_start,
-                        None,
-                        Expr::Literal(Literal::Null),
-                    )
+                    self.last_primary_is_term = true; // #3038: leaf Term
+                    return Ok(Expr::Literal(Literal::Null));
                 } else if self.matches_keyword("null") {
                     self.consume_keyword("null");
                     // #2036: `null`/`true`/`false` are literal tokens in
