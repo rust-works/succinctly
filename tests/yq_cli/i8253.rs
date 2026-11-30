@@ -265,9 +265,20 @@ fn front_matter_after_two_marks_reads_as_before_8253() -> Result<()> {
         assert_eq!((code, out.as_str()), (0, want), "{args:?} {doc:?}");
     }
     // A second mark makes the marker line text to yq, which reads it; it is not refused.
-    for doc in ["\u{feff}\u{feff}--- - a\n---\nb\n", "\u{feff}\u{feff}--- ? a\n---\n"] {
+    for doc in [
+        "\u{feff}\u{feff}--- - a\n---\nb\n",
+        "\u{feff}\u{feff}--- ? a\n---\n",
+        "\u{feff}\u{feff}--- |\nfoo\n",
+        "\u{feff}\u{feff}--- | # c\r\nx\r\n",
+        "\u{feff}\u{feff}--- >+\n  x\n   y\nfoo # x\n---\nbody\n",
+    ] {
         let (_, code, _) = run_file(EXTRACT, doc)?;
         assert_eq!(code, 0, "{doc:?}");
+        let (_, code, _) = run_file(
+            &["--header-preprocess=false", "-i", "--front-matter=process", "."],
+            doc,
+        )?;
+        assert_eq!(code, 0, "{doc:?} in place");
     }
     let (_, code, after) = run_file(&["--front-matter=process", "-i", "."], "\u{feff}\u{feff}- a\n")?;
     assert_eq!((code, after.as_str()), (0, "- a\n"));
