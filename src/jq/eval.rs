@@ -2598,7 +2598,11 @@ pub mod alias_identity {
         flags: MergeFlags,
     ) -> Option<OwnedValue> {
         with_table(|table| {
-            if table.pristine.as_ref() != Some(&*doc) {
+            // yq's `+` of a sequence onto a node that is not one raises, after writing nothing:
+            // a right side that holds a sequence under `+` is left as before.
+            if table.pristine.as_ref() != Some(&*doc)
+                || (flags.append_arrays && holds_sequence(rhs, 0))
+            {
                 return None;
             }
             let mut pos = concrete_steps(target, doc)?;
@@ -2618,6 +2622,16 @@ pub mod alias_identity {
             Some(edited.unwrap_or_else(|| rhs.clone()))
         })
         .flatten()
+    }
+
+    /// Whether `value` is or holds a sequence.
+    fn holds_sequence(value: &OwnedValue, depth: usize) -> bool {
+        assert_value_tree_depth(depth);
+        match value {
+            OwnedValue::Array(_) => true,
+            OwnedValue::Object(fields) => fields.values().any(|v| holds_sequence(v, depth + 1)),
+            _ => false,
+        }
     }
 
     /// What [`only_existing_merge`] does at one position the merge reaches.
@@ -45324,10 +45338,10 @@ fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // passes through an alias lands on the shared node.
     let mut paths = paths;
     alias_identity::redirect_paths(&mut paths, &pristine, alias_identity::Redirect::THROUGH);
-    // #8193: a `?` merge reads the alias table for one target and one right side only; any more
-    // and yq merges into copies an earlier write made, which positions cannot follow.
-    let only_existing_merge = only_existing_merge
-        .filter(|_| paths.len() == 1 && rhs_values.len() == 1 && alias_identity::active());
+    // #8193: a `?` merge reads the alias table for one target only; over several, yq merges into
+    // copies an earlier target's write made, which positions cannot follow.
+    let only_existing_merge =
+        only_existing_merge.filter(|_| paths.len() == 1 && alias_identity::active());
 
     fork_rhs_over_paths::<W, _>(
         pristine,
@@ -45441,6 +45455,9 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Err(early_return) => return early_return,
     };
     let reread = |doc: &OwnedValue| yq_reread_rhs::<W, S>(value_expr, &input, doc, optional);
+    // #8193: and only for one right side; yq merges each output, the later over the earlier.
+    let only_existing_merge =
+        only_existing_merge.filter(|_| rhs_values.len() == 1 && terminal.is_none());
 
     // #1101's whole no-op (slice, field and index step on a scalar) applies to `Add` only; every
     // other operator gets the slice half on an absent (`null`) target (#1390), where real yq's
