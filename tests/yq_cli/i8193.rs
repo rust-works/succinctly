@@ -16,7 +16,10 @@ use crate::{run_jq_stdin, run_yq_stdin};
 
 const ISSUE: &str = "x: &x\n  b: 9\nm:\n  a: *x\n  k: 1\n";
 
-/// Aliases in a mapping, in a sequence and below a mapping, and a mapping with a `<<` merge key.
+/// Aliases in a sequence and below a mapping.
+const ALIASES: &str = "x: &x\n  b: 9\nm:\n  l:\n    - 1\n    - p: *x\n    - *x\n  a:\n    p: *x\n";
+
+/// The same, and a mapping with a `<<` merge key.
 const NODES: &str = "x: &x\n  b: 9\nm:\n  l:\n    - 1\n    - p: *x\n    - *x\n  a:\n    p: *x\n  c:\n    <<: *x\n    d: 1\n";
 
 /// Anchors holding nulls, aliased twice.
@@ -64,18 +67,30 @@ const ROWS: &[(&str, &str, &str)] = &[
     ),
     // In a sequence under `d`, and below a mapping the merge walks into.
     (
-        r#".m *=?d {"l": [5, {"p": {"z": 1}}, {"z": 1}]} | .m.l"#,
-        NODES,
-        "- 5\n- p: {}\n- {}\n",
+        r#".m *=?d {"l": [5, {"p": {"z": 1}}, {"z": 1}]}"#,
+        ALIASES,
+        "x: &x\n  b: 9\nm:\n  l:\n    - 5\n    - p: {}\n    - {}\n  a:\n    p: *x\n",
     ),
     (
-        r#".m *=?dn {"l": [5, {"p": {"z": 1}}, {"z": 1}]} | .m.l"#,
-        NODES,
-        "- 1\n- p: *x\n- *x\n",
+        r#".m *=?dn {"l": [5, {"p": {"z": 1}}, {"z": 1}]}"#,
+        ALIASES,
+        "x: &x\n  b: 9\nm:\n  l:\n    - 1\n    - p: *x\n    - *x\n  a:\n    p: *x\n",
     ),
-    (r#".m *=? {"a": {"p": {"z": 1}}} | .m.a"#, NODES, "p: {}\n"),
-    (r#".m *=?+ {"a": {"p": [1]}} | .m.a"#, NODES, "p: *x\n"),
-    (r#".m *=? {"a": {"p": 3}} | .m.a"#, NODES, "p: 3\n"),
+    (
+        r#".m *=? {"a": {"p": {"z": 1}}}"#,
+        ALIASES,
+        "x: &x\n  b: 9\nm:\n  l:\n    - 1\n    - p: *x\n    - *x\n  a:\n    p: {}\n",
+    ),
+    (
+        r#".m *=?+ {"a": {"p": [1]}}"#,
+        ALIASES,
+        "x: &x\n  b: 9\nm:\n  l:\n    - 1\n    - p: *x\n    - *x\n  a:\n    p: *x\n",
+    ),
+    (
+        r#".m *=? {"a": {"p": 3}}"#,
+        ALIASES,
+        "x: &x\n  b: 9\nm:\n  l:\n    - 1\n    - p: *x\n    - *x\n  a:\n    p: 3\n",
+    ),
     // What lies below a kept alias is merged into the anchor's node.
     (
         r#".m *=?n {"a": {"b": {"c": 2}, "c": {"d": 5, "e": 1}}}"#,
@@ -158,30 +173,31 @@ fn an_alias_takes_the_shell_of_an_existing_keys_merge_8193() -> Result<()> {
 }
 
 /// A key only the `<<` merge brings in is not created; an overriding key is merged. Read as JSON,
-/// since the mapping is printed with its merge expanded here.
+/// since the mapping is printed with its merge expanded here (and as the whole document: a read
+/// stage after the write installs no alias table, so it keeps the earlier answer).
 #[test]
 fn a_merged_member_is_no_key_of_the_mapping_8193() -> Result<()> {
     let both = "x: &x\n  b: 9\ny: &y\n  b: 8\n  p: 1\nm:\n  <<: [*x, *y]\n  p: 2\n";
     for (filter, input, expected) in [
         (
-            r#".m *=? {"a": {"p": {"z": 1}}, "c": {"b": {"z": 1}, "d": 2}} | .m.c"#,
+            r#".m *=? {"a": {"p": {"z": 1}}, "c": {"b": {"z": 1}, "d": 2}}"#,
             NODES,
-            "{\"b\":9,\"d\":2}\n",
+            "{\"x\":{\"b\":9},\"m\":{\"l\":[1,{\"p\":{\"b\":9}},{\"b\":9}],\"a\":{\"p\":{}},\"c\":{\"b\":9,\"d\":2}}}\n",
         ),
         (
-            r#".m *=?n {"c": {"b": null, "d": 2}} | .m.c"#,
+            r#".m *=?n {"c": {"b": null, "d": 2}}"#,
             NODES,
-            "{\"b\":9,\"d\":1}\n",
+            "{\"x\":{\"b\":9},\"m\":{\"l\":[1,{\"p\":{\"b\":9}},{\"b\":9}],\"a\":{\"p\":{\"b\":9}},\"c\":{\"b\":9,\"d\":1}}}\n",
         ),
         (
-            r#". *=? {"m": {"b": {"z": 1}, "p": {"z": 1}}} | .m"#,
+            r#". *=? {"m": {"b": {"z": 1}, "p": {"z": 1}}}"#,
             both,
-            "{\"b\":9,\"p\":{}}\n",
+            "{\"x\":{\"b\":9},\"y\":{\"b\":8,\"p\":1},\"m\":{\"b\":9,\"p\":{}}}\n",
         ),
         (
-            r#".m *=?c {"b": 1, "p": 3} | .m"#,
+            r#".m *=?c {"b": 1, "p": 3}"#,
             both,
-            "{\"b\":9,\"p\":3}\n",
+            "{\"x\":{\"b\":9},\"y\":{\"b\":8,\"p\":1},\"m\":{\"b\":9,\"p\":3}}\n",
         ),
     ] {
         let (stdout, code) = run_yq_stdin(filter, input, &["-o", "json", "-I", "0"])?;
