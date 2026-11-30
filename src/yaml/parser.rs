@@ -4047,7 +4047,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     self.err_unexpected_char(self.pos, "block scalar indicator in JSON input")
                 );
             }
-            return self.parse_block_scalar(0);
+            self.parse_block_scalar(0)?;
+            // Column-0 text after the scalar's text ends it too, and no `---` starts what follows
+            // (`a` / `--- |` / `  x` / `foo`, #8253), as with an empty one and with a property
+            // before the header (`--- &a |`), which takes `parse_block_node`.
+            return self.refuse_column0_text_below_marker_header();
         }
 
         self.parse_block_node(0)
