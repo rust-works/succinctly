@@ -49,21 +49,32 @@ fn run(filter: &str, off: bool, dir: &Path) -> Result<(String, String, i32, Stri
     ))
 }
 
-/// The form's tree-recursion rows at D = 16, 65,536 leaves, each a path form under a filter that
-/// keeps one of its outputs (#7787's shape): with the switch off the shipped evaluators refuse
-/// both at their native-stack floor; the machine takes them and answers as jq 1.7.1 does. Before
-/// step 8 the machine declined both, for their path form, so the default refused too.
+/// The form's tree-recursion rows at D = 16, 65,536 leaves, each a path form or an assignment
+/// under a filter that keeps one of its outputs (#7787's shape): with the switch off the shipped
+/// evaluators refuse them at their native-stack floor; the machine takes them and answers as jq
+/// 1.7.1 does. Before step 8 the machine declined them, for their path form, so the default
+/// refused too.
 #[test]
 fn a_tree_recursion_through_a_path_form_answers_at_depth_16_7977() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    for program in [
-        r#"def t($n): if $n <= 0 then (paths | select(length == 1) | length) else t($n-1) + t($n-1) end; {"a":[1,2]} | t(16)"#,
-        r#"def t($n): if $n <= 0 then (path(.a[]) | select(.[1] == 0) | 1) else t($n-1) + t($n-1) end; {"a":[1,2]} | t(16)"#,
+    for (program, want) in [
+        (
+            r#"def t($n): if $n <= 0 then (paths | select(length == 1) | length) else t($n-1) + t($n-1) end; {"a":[1,2]} | t(16)"#,
+            "65536\n",
+        ),
+        (
+            r#"def t($n): if $n <= 0 then (path(.a[]) | select(.[1] == 0) | 1) else t($n-1) + t($n-1) end; {"a":[1,2]} | t(16)"#,
+            "65536\n",
+        ),
+        (
+            r#"def t($n): if $n <= 0 then ((.a[] |= . + 1) | .a[] | select(. == 2)) else t($n-1) + t($n-1) end; {"a":[1]} | t(16)"#,
+            "131072\n",
+        ),
     ] {
         let (out, err, code, decisions) = run(program, false, dir.path())?;
         assert_eq!(
             (out.as_str(), err.as_str(), code),
-            ("65536\n", "", 0),
+            (want, "", 0),
             "{program}"
         );
         assert_eq!(decisions, "taken\n", "{program}");
@@ -138,6 +149,66 @@ fn the_path_forms_run_through_calls_as_jq_does_7977() -> Result<()> {
             "",
             "jq: error (at <unknown>): Invalid path expression with result 2\n",
             5,
+        ),
+    ];
+    for (program, want_out, want_err, want_code) in rows {
+        let program = format!("{D}{program}");
+        let want = (*want_out, *want_err, *want_code);
+        let (out, err, code, decisions) = run(&program, false, dir.path())?;
+        assert_eq!((out.as_str(), err.as_str(), code), want, "{program}");
+        assert_eq!(decisions, "taken\n", "{program}");
+        let (out, err, code, _) = run(&program, true, dir.path())?;
+        assert_eq!((out.as_str(), err.as_str(), code), want, "off: {program}");
+    }
+    Ok(())
+}
+
+/// The assignments through calls of a recursive definition: `|=`, `=`, an arithmetic
+/// update-assignment and `//=` with a call in the update, the value or the path; an update with
+/// no output (the path is deleted); a value with two outputs; `map_values`, `walk`, `with_entries`
+/// and `INDEX`, which jq defines with assignments; and an assignment inside a path expression,
+/// which `_modify`'s own `path_intact` refuses. The machine runs each through the prelude's
+/// `_modify` and `_assign`, and answers as the shipped evaluators do.
+#[test]
+fn the_assignments_run_through_calls_as_jq_does_7977() -> Result<()> {
+    const D: &str = "def d($n): if $n <= 0 then . else d($n - 1) end; ";
+    let dir = tempfile::tempdir()?;
+    let rows: &[(&str, &str, &str, i32)] = &[
+        (
+            r#"{"a":[1,2],"b":{"c":3}} | (.a[] |= d(1) + 1), (.b.c = (d(0) | 9)), (.a[0] += (d(0) | 10)), (.x //= d(0))"#,
+            "{\"a\":[2,3],\"b\":{\"c\":3}}\n{\"a\":[1,2],\"b\":{\"c\":9}}\n{\"a\":[11,2],\"b\":{\"c\":3}}\n{\"a\":[1,2],\"b\":{\"c\":3},\"x\":{\"a\":[1,2],\"b\":{\"c\":3}}}\n",
+            "",
+            0,
+        ),
+        (
+            r#"{"a":[1,2,3]} | ((.a[] | select(d(0) > 1)) |= . * 10), ((.a[] | select(. != 2)) |= (d(0) | empty))"#,
+            "{\"a\":[1,20,30]}\n{\"a\":[2]}\n",
+            "",
+            0,
+        ),
+        (
+            r#"{"a":1} | [.a = (1, 2) | .a], [.a += (d(0) | 1, 2) | .a]"#,
+            "[1,2]\n[2,3]\n",
+            "",
+            0,
+        ),
+        (
+            r#"def r: if type == "object" then map_values(r) elif type == "array" then map(r) elif type == "number" then . + 1 else . end; {"a":[1,{"b":2}]} | r, walk(if type == "number" then d(1) * 2 else . end)"#,
+            "{\"a\":[2,{\"b\":3}]}\n{\"a\":[2,{\"b\":4}]}\n",
+            "",
+            0,
+        ),
+        (
+            r#"{"a":1,"b":2} | with_entries(.value |= d(1) + 1), INDEX(.[] | d(0); tostring)"#,
+            "{\"a\":2,\"b\":3}\n{\"1\":1,\"2\":2}\n",
+            "",
+            0,
+        ),
+        (
+            r#"{"a":{"b":1}} | (try path(.a |= d(0)) catch .), (try (.a.b.c = d(0)) catch .)"#,
+            "\"Invalid path expression near attempt to access element 0 of [{\\\"a\\\":{\\\"b\\\":1}},[]]\"\n\"Cannot index number with string \\\"c\\\"\"\n",
+            "",
+            0,
         ),
     ];
     for (program, want_out, want_err, want_code) in rows {

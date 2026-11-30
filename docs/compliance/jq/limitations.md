@@ -9110,10 +9110,11 @@ This is the repo owner's default for the question the issue raised (report once,
 > The `MAX_EVAL_FRAMES` raise is uncatchable by `?`/`try`/`catch` since #2132 -- see "Every resource cap is uncatchable" below.
 
 > Since #7977's step 6 a jq-mode program that holds a recursive `def` runs on the call machine by default (ADR-0032), whose calls do not use the native stack, so the native-stack floor, `MAX_EVAL_FRAMES` and the costs below do not bound it; its own bounds are in "The call machine's bounds (#7977)" below.
-> This section describes the shipped evaluators, which still run yq mode, every jq-mode program with `SUCCINCTLY_CALL_MACHINE=0`, and the programs the machine declines, among them the path forms (`path`, `paths`, `getpath`, `del`, `pick`, `tostream`) and assignments, and some builtins, such as `sort_by`, `group_by`, `unique`, `min_by`, `walk`, `with_entries` and `INDEX`.
+> This section describes the shipped evaluators, which still run yq mode, every jq-mode program with `SUCCINCTLY_CALL_MACHINE=0`, and the programs the machine declines, among them some builtins, such as `sort_by`, `group_by`, `unique` and `min_by`.
 > Since #7977's step 7 a call to a `def` inside an object constructor, a string interpolation, an index (`.[f]`), a slice or a C builtin's argument no longer sends a program to the shipped evaluator.
 > Since #7977's step 7 the regex builtins (`test`, `match`, `capture`, `scan`, `splits`, `split/2`, `sub`, `gsub`) no longer send a program to the shipped evaluator either.
 > Nor, since #7977's step 7, do `input`, `inputs` and `input_line_number`: the machine reads the input queue through the reads the shipped evaluators make, so a recursive reader such as `def r: input as $x | [$x] + (r? // []); r | length` answers `10000` over 10,000 documents as jq 1.7.1 does, where `SUCCINCTLY_CALL_MACHINE=0` refuses it with `r/0 exceeded maximum recursion depth` at the 6,667th.
+> Since #7977's step 8 the path forms (`path`, `paths`, `getpath`, `del`, `pick`, `tostream`), the assignments, and the builtins jq defines with them (`map_values`, `walk`, `with_entries`, `from_entries`, `INDEX`) no longer send a program to the shipped evaluator either.
 > The list is not exhaustive: `Compiler::leaf` and `declined_anywhere` in `src/jq/path_mode/vm/compile.rs` decide, and `SUCCINCTLY_DEBUG_CALL_MACHINE_LOG=<file>` records `taken` or `declined` for a run.
 
 `succinctly jq` used to substitute a `def`'s body into each call site before evaluating

@@ -1538,12 +1538,7 @@ fn the_call_machine_answers_the_differential_corpus_as_the_interpreter_7977() {
             differ.len(),
             differ.join("\n")
         );
-        // Every row holding an assignment, which the machine does not run yet.
-        assert_eq!(
-            declined,
-            BTreeMap::from([(String::from("a form the machine does not run"), 2268)]),
-            "declined"
-        );
+        assert_eq!(declined, BTreeMap::new(), "declined");
     });
 }
 

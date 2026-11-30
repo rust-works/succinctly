@@ -1104,8 +1104,9 @@ fn the_router_takes_recursive_programs_and_declines_the_rest_7977() {
         "def f($n): if $n == 0 then input else f($n - 1) end; f(2)",
         "def r: (input | ., r)? // empty; [r]",
         "def f($n): if $n == 0 then [inputs, input_line_number] else f($n - 1) end; f(2)",
-        // A path form, since #7977 step 8.
+        // A path form and an assignment, since #7977 step 8.
         "def d($n): if $n == 0 then .a else d($n - 1) end; {a: 1} | path(d(3))",
+        "def f($n): if $n == 0 then . else f($n - 1) end; {a: 1} | .a |= f(2)",
     ] {
         assert!(decide(&program(filter)).is_some(), "takes {filter}");
     }
@@ -1113,8 +1114,8 @@ fn the_router_takes_recursive_programs_and_declines_the_rest_7977() {
         // No recursive def.
         "def k(f): f * 2; [1, 2] | map(k(.))",
         "[range(10)] | add",
-        // An assignment.
-        "def f($n): if $n == 0 then . else f($n - 1) end; {a: 1} | .a |= f(2)",
+        // A prelude body reaching a C helper with a closure argument.
+        "def d($n): if $n == 0 then . else d($n - 1) end; [3, 1, 2] | sort_by(d(3))",
     ] {
         assert!(decide(&program(filter)).is_none(), "declines {filter}");
     }

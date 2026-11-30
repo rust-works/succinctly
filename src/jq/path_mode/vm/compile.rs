@@ -25,7 +25,7 @@
 //! The compiler is also the router's decliner: a program it returns `Err` for runs on the
 //! shipped routes, so what the machine runs has one definition.
 
-use super::super::super::expr::ObjectEntry;
+use super::super::super::expr::{AssignOp, ObjectEntry};
 use super::super::*;
 use alloc::collections::BTreeSet;
 
@@ -606,24 +606,41 @@ fn compile_pass<'e>(
     Ok((c.code, c.saw_paths, c.saw_tracking))
 }
 
-/// What the machine declines anywhere in a program, prelude bodies included: everything the
-/// path-mode interpreter declines (`declined_construct`: the shipped evaluator's own rewrites,
-/// the extensions it does not run), and on top of that the forms the machine does not run yet:
-/// assignments (#7977 step 8's second stage).
+/// What the machine declines anywhere in a program, prelude bodies included: what the path-mode
+/// interpreter declines (`declined_construct`: the shipped evaluator's own rewrites, the
+/// extensions it does not run). Since #7977 step 8 it runs every other form the interpreter runs.
 fn declined_anywhere(e: &Expr) -> bool {
-    declined_construct(e).is_some() || not_yet_the_machines(e)
+    declined_construct(e).is_some()
 }
 
-/// The forms the path-mode interpreter runs and the machine does not, yet.
-fn not_yet_the_machines(e: &Expr) -> bool {
-    use Builtin as B;
-    match e {
+/// An assignment: `=`, `|=`, an arithmetic update-assignment or `//=`.
+fn is_assignment(e: &Expr) -> bool {
+    matches!(
+        e,
         Expr::Assign { .. }
-        | Expr::Update { .. }
-        | Expr::CompoundAssign { .. }
-        | Expr::AlternativeAssign { .. } => true,
-        _ => false,
-    }
+            | Expr::Update { .. }
+            | Expr::CompoundAssign { .. }
+            | Expr::AlternativeAssign { .. }
+    )
+}
+
+/// Whether `e` holds an assignment.
+fn writes(e: &Expr) -> bool {
+    any_subexpr(e, &mut is_assignment)
+}
+
+/// What a leaf may hold, besides a call and the control the machine runs itself
+/// ([`blocks_leaf`]).
+#[derive(Clone, Copy)]
+struct Rule {
+    /// Step 3's rule: a leaf holds the generators it collects ([`blocked_in_leaf`]); `false` is
+    /// step 1's, which a test compares.
+    wide: bool,
+    /// The code tracks paths ([`Code::tracks`]), so a leaf may run while the register tracks
+    /// one, and then holds no assignment: `Interp` runs an assignment inside a path expression
+    /// from the prelude's `_modify` and `_assign`, through its own calls, which a routed program
+    /// never reaches (#7977 step 8). The machine runs those bodies itself.
+    tracks: bool,
 }
 
 /// The path forms (#7977 step 8): `path(f)` and the builtins jq defines over it (`paths`,
@@ -656,7 +673,7 @@ fn is_path_form(e: &Expr) -> bool {
 /// itself, the input builtins, which it runs itself too (#7977 step 7: a leaf runs to its end
 /// before its first output is used, so a read in one would take a document before the consumer of
 /// an earlier output had run), or (unless collected, [`blocked_in_leaf`]) `.[]` and `range`.
-fn blocks_leaf(e: &Expr) -> bool {
+fn blocks_leaf(e: &Expr, tracks: bool) -> bool {
     match e {
         Expr::FuncCall { .. }
         | Expr::FuncDef { .. }
@@ -673,8 +690,23 @@ fn blocks_leaf(e: &Expr) -> bool {
         | Expr::RecursiveDescent => true,
         Expr::Var(name) => name.starts_with(LOADVN),
         Expr::Builtin(Builtin::Input | Builtin::Inputs | Builtin::InputLineNumber) => true,
+        // In a leaf, an assignment `Interp` would run while the register tracks a path: in code
+        // that can track one, or under a path expression of the leaf's own (#7977 step 8).
+        e if is_assignment(e) => tracks || assigned_path(e).is_some_and(writes),
+        Expr::Builtin(Builtin::Path(f)) => writes(f),
         Expr::Builtin(b) => prelude_call(b).is_some(),
         other => declined_anywhere(other),
+    }
+}
+
+/// The path expression of an assignment.
+fn assigned_path(e: &Expr) -> Option<&Expr> {
+    match e {
+        Expr::Assign { path, .. }
+        | Expr::Update { path, .. }
+        | Expr::CompoundAssign { path, .. }
+        | Expr::AlternativeAssign { path, .. } => Some(path),
+        _ => None,
     }
 }
 
@@ -749,8 +781,8 @@ fn collects_native_regex(inner: &Expr) -> bool {
 /// under a `[...]`, or in a `reduce`'s source or update, inside the leaf. There every output is
 /// taken, so running the subtree to its end on `Interp::eval` is the work jq does, where
 /// buffering the outputs of `first(range(1e9))` would not be.
-fn is_leaf(e: &Expr, wide: bool) -> bool {
-    if blocked_in_leaf(e, false, wide) {
+fn is_leaf(e: &Expr, rule: Rule) -> bool {
+    if blocked_in_leaf(e, false, rule) {
         return false;
     }
     let mut effects = 0;
@@ -773,7 +805,8 @@ fn is_leaf(e: &Expr, wide: bool) -> bool {
 ///
 /// `wide: false` is step 1's rule, in which `.[]` and `range` always count; a test compares the
 /// two.
-fn blocked_in_leaf(e: &Expr, collected: bool, wide: bool) -> bool {
+fn blocked_in_leaf(e: &Expr, collected: bool, rule: Rule) -> bool {
+    let wide = rule.wide;
     search_subexpr(e, &mut |n| match n {
         Expr::Iterate => {
             if collected {
@@ -792,7 +825,7 @@ fn blocked_in_leaf(e: &Expr, collected: bool, wide: bool) -> bool {
             step: None,
         } if collected && matches!(**from, Expr::Literal(Literal::Int(0))) => Visit::Descend,
         Expr::Array(inner) | Expr::LastExpr(inner) if wide => {
-            found(blocked_in_leaf(inner, true, wide))
+            found(blocked_in_leaf(inner, true, rule))
         }
         Expr::AsPattern { patterns, .. }
         | Expr::Reduce { patterns, .. }
@@ -808,21 +841,42 @@ fn blocked_in_leaf(e: &Expr, collected: bool, wide: bool) -> bool {
             update,
         } if wide => found(
             patterns.iter().any(differs_in_interp)
-                || blocked_in_leaf(source, true, wide)
-                || blocked_in_leaf(update, true, wide)
-                || blocked_in_leaf(init, collected, wide)
+                || blocked_in_leaf(source, true, rule)
+                || blocked_in_leaf(update, true, rule)
+                || blocked_in_leaf(init, collected, rule)
                 || patterns.iter().any(|p| {
                     super::super::super::walk::any_pattern_key(p, &mut |k| {
-                        blocked_in_leaf(k, collected, wide)
+                        blocked_in_leaf(k, collected, rule)
                     })
                 }),
         ),
+        // An assignment folds over every path its path expression has, so it collects that
+        // expression; `|=` takes its update's first output for each, so a leaf answers once for
+        // each input whatever the update yields, and `Interp` stops the update itself. The
+        // value of `=` and of an update-assignment is another matter: each of its outputs is
+        // an output of the assignment (#7977 step 8).
+        Expr::Update { path, filter } if wide && !rule.tracks => found(
+            writes(path)
+                || blocked_in_leaf(path, true, rule)
+                || blocked_in_leaf(filter, true, rule),
+        ),
+        Expr::Assign { path, value }
+        | Expr::CompoundAssign { path, value, .. }
+        | Expr::AlternativeAssign { path, value }
+            if wide && !rule.tracks =>
+        {
+            found(
+                writes(path)
+                    || blocked_in_leaf(path, true, rule)
+                    || blocked_in_leaf(value, collected, rule),
+            )
+        }
         Expr::AsPattern { patterns, .. } | Expr::Foreach { patterns, .. }
             if wide && patterns.iter().any(differs_in_interp) =>
         {
             Visit::Found
         }
-        n if blocks_leaf(n) => Visit::Found,
+        n if blocks_leaf(n, rule.tracks) => Visit::Found,
         _ => Visit::Descend,
     })
 }
@@ -892,15 +946,15 @@ fn is_effect(e: &Expr) -> bool {
 /// as jq's code for it, its operands on the machine (#7977 step 7): when it is no leaf even
 /// under step 3's rule ([`is_leaf`] with `wide`), so that a node that can be one leaf always is,
 /// and step 1's narrower leaves (a test's build) decline what step 3's take.
-fn constructs(e: &Expr) -> bool {
-    !is_leaf(e, true)
+fn constructs(e: &Expr, tracks: bool) -> bool {
+    !is_leaf(e, Rule { wide: true, tracks })
 }
 
 /// Whether an operand of a C function call must run on the machine before the call runs as a
 /// leaf ([`Compiler::over_values`]): it holds what a leaf may not ([`blocked_in_leaf`]), or a side
 /// effect, which the call's leaf would hold beside its own work.
-fn runs_on_machine(operand: &Expr, wide: bool) -> bool {
-    blocked_in_leaf(operand, false, wide) || any_subexpr(operand, &mut is_effect)
+fn runs_on_machine(operand: &Expr, rule: Rule) -> bool {
+    blocked_in_leaf(operand, false, rule) || any_subexpr(operand, &mut is_effect)
 }
 
 /// The variable a leaf reads operand `i` of a C function call from ([`Compiler::over_values`]).
@@ -970,6 +1024,14 @@ impl<'e> Compiler<'_, 'e> {
 
     fn here(&self) -> usize {
         self.code.insns.len()
+    }
+
+    /// The leaf rule this pass compiles by.
+    fn rule(&self) -> Rule {
+        Rule {
+            wide: self.wide,
+            tracks: self.tracks,
+        }
     }
 
     /// `SUBEXP_BEGIN`'s register half, in code that tracks paths.
@@ -1314,7 +1376,7 @@ impl<'e> Compiler<'_, 'e> {
     /// with the local slot holding its value), as a [`Insn::Leaf`], its other free variables
     /// resolved to slots.
     fn leaf_over(&mut self, e: Expr, operands: &[(String, u16)]) -> C {
-        if !is_leaf(&e, self.wide) {
+        if !is_leaf(&e, self.rule()) {
             return Err(format!(
                 "a call, a generator the machine runs, or a side effect inside {}",
                 variant_name(&e)
@@ -1369,8 +1431,8 @@ impl<'e> Compiler<'_, 'e> {
         mut template: Expr,
         place: impl Fn(&mut Expr, usize, Expr),
     ) -> C {
-        let wide = self.wide;
-        let Some(innermost) = operands.iter().rposition(|o| runs_on_machine(o, wide)) else {
+        let rule = self.rule();
+        let Some(innermost) = operands.iter().rposition(|o| runs_on_machine(o, rule)) else {
             return self.leaf_over(template, &[]);
         };
         let mut bound = Vec::new();
@@ -1779,7 +1841,7 @@ impl<'e> Compiler<'_, 'e> {
             Expr::Not => {
                 self.emit(Insn::Not);
             }
-            Expr::Negate(inner) if !is_leaf(e, self.wide) => {
+            Expr::Negate(inner) if !is_leaf(e, self.rule()) => {
                 self.expr(inner)?;
                 self.emit(Insn::Negate);
             }
@@ -1826,12 +1888,12 @@ impl<'e> Compiler<'_, 'e> {
                 Expr::Iterate => {
                     self.emit(Insn::Each(true));
                 }
-                _ if is_leaf(e, self.wide) => self.leaf(e)?,
+                _ if is_leaf(e, self.rule()) => self.leaf(e)?,
                 // `gen_index_opt`: only the get's own error is dropped.
-                Expr::IndexExpr { target, key } if constructs(e) => {
+                Expr::IndexExpr { target, key } if constructs(e, self.tracks) => {
                     self.index_expr(target, key, true)?;
                 }
-                Expr::SliceExpr { target, start, end } if constructs(e) => {
+                Expr::SliceExpr { target, start, end } if constructs(e, self.tracks) => {
                     self.slice_expr(target, start.as_deref(), end.as_deref(), true)?;
                 }
                 _ => self.try_(inner, None)?,
@@ -1844,7 +1906,14 @@ impl<'e> Compiler<'_, 'e> {
             // builds `[range(1e6)]` in one pass, where the machine's own code takes a fork point
             // and a backtrack per element.
             Expr::Array(_) | Expr::Reduce { .. } | Expr::LastExpr(_)
-                if self.wide && is_leaf(e, true) =>
+                if self.wide
+                    && is_leaf(
+                        e,
+                        Rule {
+                            wide: true,
+                            ..self.rule()
+                        },
+                    ) =>
             {
                 self.leaf(e)?;
             }
@@ -2127,7 +2196,7 @@ impl<'e> Compiler<'_, 'e> {
                 self.emit(Insn::SetPath);
             }
             // `PATH_BEGIN; f; PATH_END`, when `f` is not one leaf (#7977 step 8).
-            Expr::Builtin(Builtin::Path(f)) if !is_leaf(e, self.wide) => {
+            Expr::Builtin(Builtin::Path(f)) if !is_leaf(e, self.rule()) => {
                 let s = self.slot()?;
                 self.emit(Insn::PathBegin(s));
                 self.saw_tracking = true;
@@ -2151,18 +2220,50 @@ impl<'e> Compiler<'_, 'e> {
             Expr::Builtin(b) if !self.paths && native_regex(b) => self.leaf_code(e, true)?,
             Expr::Builtin(b) => match prelude_call(b) {
                 Some((name, args)) => self.prelude_call(name, &args)?,
-                None if constructs(e) => self.c_call(b)?,
+                None if constructs(e, self.tracks) => self.c_call(b)?,
                 None => self.leaf(e)?,
             },
             // A node holding what no leaf may (#7977 step 7) runs as jq's code for it, its
             // operands on the machine; a node that can be one leaf still is ([`constructs`]).
-            Expr::Object(entries) if constructs(e) => self.object(entries)?,
-            Expr::StringInterpolation(parts) if constructs(e) => self.interpolation(parts)?,
-            Expr::IndexExpr { target, key } if constructs(e) => {
+            Expr::Object(entries) if constructs(e, self.tracks) => self.object(entries)?,
+            Expr::StringInterpolation(parts) if constructs(e, self.tracks) => {
+                self.interpolation(parts)?;
+            }
+            Expr::IndexExpr { target, key } if constructs(e, self.tracks) => {
                 self.index_expr(target, key, false)?;
             }
-            Expr::SliceExpr { target, start, end } if constructs(e) => {
+            Expr::SliceExpr { target, start, end } if constructs(e, self.tracks) => {
                 self.slice_expr(target, start.as_deref(), end.as_deref(), false)?;
+            }
+            // The assignments (#7977 step 8), as jq's parser spells them: `p = v` is
+            // `_assign(p; v)` and `p |= u` is `_modify(p; u)`, prelude bodies the machine runs;
+            // one that can be a leaf is one.
+            Expr::Assign { path, value } if !is_leaf(e, self.rule()) => {
+                self.prelude_call("_sp_assign", &[path, value])?;
+            }
+            Expr::Update { path, filter } if !is_leaf(e, self.rule()) => {
+                self.prelude_call("_sp_modify", &[path, filter])?;
+            }
+            Expr::CompoundAssign { op, path, value } if !is_leaf(e, self.rule()) => {
+                let name = match op {
+                    AssignOp::Add => "_sp_upd_add",
+                    AssignOp::Sub => "_sp_upd_sub",
+                    AssignOp::Mul(_) => "_sp_upd_mul",
+                    AssignOp::Div => "_sp_upd_div",
+                    AssignOp::Mod => "_sp_upd_mod",
+                };
+                self.update_with(name, path, value)?;
+            }
+            Expr::AlternativeAssign { path, value } if !is_leaf(e, self.rule()) => {
+                self.update_with("_sp_upd_alt", path, value)?;
+            }
+            // jq's `LOADVN` (`$$$$v`), which only the prelude's `_modify` spells: the value
+            // moved out, `null` left in its place.
+            Expr::Var(name) if name.starts_with(LOADVN) => {
+                let (level, idx) = self
+                    .find_var(&name[LOADVN.len()..])
+                    .ok_or_else(|| format!("${name} is not bound"))?;
+                self.emit(Insn::LoadMove(level, idx));
             }
             _ => self.leaf(e)?,
         }
@@ -2205,6 +2306,39 @@ impl<'e> Compiler<'_, 'e> {
             self.emit(Insn::Swap);
         }
         self.emit(Insn::MatchImpl);
+        Ok(())
+    }
+
+    /// An update-assignment (`gen_update`, `gen_definedor_assign`): `DUP; VALUE; STOREV tmp;
+    /// _modify(path; . op $tmp)`. `VALUE` runs tracked, not as a subexpression, each of its
+    /// outputs one run of the update from the register it left; `name`, the prelude's
+    /// `_sp_upd_*`, is that `_modify` call, taking the value as its `$sp_t` (#7977 step 8).
+    fn update_with(&mut self, name: &str, path: &'e Expr, value: &'e Expr) -> C {
+        let f = self.prelude_func(name, 2, None)?;
+        if self.code.funcs[f as usize].value_params != [false, true] {
+            return Err(format!("{name} does not take its value as a value"));
+        }
+        self.emit(Insn::Dup);
+        self.expr(value)?;
+        self.emit(Insn::Swap);
+        let path = match self.param_ref(path) {
+            Some((level, idx)) => ArgSpec::Ref { level, idx },
+            None => {
+                let l = self.lambda(path)?;
+                self.code.funcs[self.cur as usize].lends = true;
+                ArgSpec::Lambda(l)
+            }
+        };
+        let crossing = self.crossing(2);
+        self.emit(Insn::Call {
+            callee: Callee::Def {
+                func: f,
+                level: NO_LEVEL,
+            },
+            args: Box::new([path, ArgSpec::Value]),
+            tail: Tail::No,
+            crossing,
+        });
         Ok(())
     }
 
@@ -2319,7 +2453,13 @@ struct LastUse<'n> {
 
 impl LastUse<'_> {
     fn reads(&self, e: &Expr) -> bool {
-        any_subexpr(e, &mut |n| matches!(n, Expr::Var(v) if v == self.name))
+        any_subexpr(e, &mut |n| matches!(n, Expr::Var(v) if self.is_read(v)))
+    }
+
+    /// Whether a read of `$v` reads the variable: by its name, or as `LOADVN` (`_modify`'s
+    /// `$$$$v`), which moves it out.
+    fn is_read(&self, v: &str) -> bool {
+        v == self.name || v.strip_prefix(LOADVN) == Some(self.name)
     }
 
     /// `items` run one after another: each is followed by the ones after it.
@@ -2337,7 +2477,7 @@ impl LastUse<'_> {
     /// Whether `e` reads the variable; marks its last reads given whether later code does.
     fn walk(&mut self, e: &Expr, live: bool) -> bool {
         match e {
-            Expr::Var(v) if v == self.name => {
+            Expr::Var(v) if self.is_read(v) => {
                 if !live {
                     self.last.push(e as *const Expr as usize);
                 }

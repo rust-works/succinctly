@@ -93,7 +93,7 @@ fn the_corpus_matches_jq_on_the_call_machine_7977() -> Result<()> {
     let rows: Vec<serde_json::Value> = serde_json::from_str(&text)?;
     assert_eq!(
         rows.len(),
-        194,
+        202,
         "the corpus of scripts/call_machine/cases.py"
     );
     let dir = tempfile::tempdir()?;
@@ -203,7 +203,12 @@ fn a_program_the_machine_declines_keeps_the_shipped_route_7977() -> Result<()> {
         Some("1"),
         dir.path(),
     )?;
-    assert_eq!((got.stdout.as_str(), got.exit), ("1\n", 0), "{}", got.stderr);
+    assert_eq!(
+        (got.stdout.as_str(), got.exit),
+        ("1\n", 0),
+        "{}",
+        got.stderr
+    );
     assert_eq!(got.routes(), ["declined"], "{:?}", got.decisions);
     Ok(())
 }

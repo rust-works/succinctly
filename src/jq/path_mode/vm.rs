@@ -3240,7 +3240,8 @@ pub(super) fn set_observer(observer: Option<fn(CallMachineEvent)>) {
 }
 
 /// The routing rule: a program with a self-recursive `def` whose every node [`compile`] accepts
-/// (it declines the input builtins among the rest), answered with its code. The compiler is the
+/// (it declines what the path-mode interpreter declines, and the prelude bodies that reach a C
+/// helper with a closure argument), answered with its code. The compiler is the
 /// decliner, so there is one definition of what the machine runs.
 ///
 /// A run whose route is pinned (`pin_route`) decides once, as its route is pinned, and keeps the

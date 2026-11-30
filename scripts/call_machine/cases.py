@@ -269,6 +269,17 @@ raw("path_tree_16_each", 'def t($n): if $n <= 0 then (path(.a[]) | select(.[1] =
     off_known="the shipped evaluators refuse it at their native-stack floor")
 raw("path_stdin_docs", D + '[paths(d(0) | type == "number")]', args=("-c",), stdin='{"a":1}\n[[2]]\n')
 
+# --- step 8, second stage: the assignments, through the prelude's `_modify` and `_assign` ---
+raw("assign_forms", D + '{"a":[1,2],"b":{"c":3}} | (.a[] |= d(1) + 1), (.b.c = (d(0) | 9)), (.a[0] += (d(0) | 10)), (.x //= d(0)), (.a |= map(d(0) * 2))')
+raw("assign_paths_call", D + '{"a":[1,2,3]} | ((.a[] | select(d(0) > 1)) |= . * 10), ((.a[] | select(. != 2)) |= (d(0) | empty))')
+raw("assign_generator_value", D + '{"a":1} | [.a = (1, 2) | .a], [.a += (d(0) | 1, 2) | .a], [(.a, .b) = (d(0) | 3)]')
+raw("assign_map_values_walk", 'def f: if type == "number" then . + 1 else . end; def r: if type == "object" then map_values(r) elif type == "array" then map(r) else f end; {"a":[1,{"b":2}]} | r, walk(f)')
+raw("assign_entries", D + '{"a":1,"b":2} | with_entries(.value |= d(1) + 1), (to_entries | from_entries), INDEX(.[] | d(0); tostring)')
+raw("assign_in_path", D + '{"a":{"b":1}} | (try path(.a |= d(0)) catch .), (try path(.a += (d(0) | 1)) catch .), [path(d(0) | .a = 1)]')
+raw("assign_errors", D + '{"a":"x"} | (try (.a |= d(0) + 1) catch .), (try ((.a | tojson) |= d(0)) catch .), (try (.a.b = d(0)) catch .)')
+raw("assign_tree_16", 'def t($n): if $n <= 0 then ((.a[] |= . + 1) | .a[] | select(. == 2)) else t($n-1) + t($n-1) end; {"a":[1]} | t(16)',
+    off_known="the shipped evaluators refuse it at their native-stack floor")
+
 # --- measurement ladders (shape and cost; run on the bench boxes) ---------------
 LADDERS = [
     dict(id="L01_7870_first", filter="def f(g; $n): if $n <= 0 then g else f(g + (1,3); $n - 1) end; first(f((1,3); {N})) | type", sizes=[16, 500, 20000, 128000]),
