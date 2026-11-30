@@ -24787,34 +24787,6 @@ fn map_values_member<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     eval_single::<W, S>(f, member, optional).materialize_cursor()
 }
 
-/// `f` over one member of yq's `map_values(f)` after a member raised (#8233), for
-/// [`yq_last_failing_member`]: `builtin_map_values`' own outcome for the member, its value
-/// dropped.
-fn yq_map_values_member_outcome<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
-    f: &Expr,
-    member: StandardJson<'_, W>,
-    optional: bool,
-    take_first: bool,
-) -> Result<(), Option<EvalError>> {
-    let owned = |value: &StandardJson<'_, W>| match to_owned::<S, _>(value) {
-        Ok(_) => Ok(()),
-        Err(e) => match suppress_or_raise::<W>(e, optional) {
-            QueryResult::Error(e) => Err(Some(e)),
-            _ => Err(None),
-        },
-    };
-    let original = member.clone();
-    match first_output_only::<W, S>(map_values_member::<W, S>(f, member, optional, take_first)) {
-        QueryResult::One(v) => owned(&v),
-        QueryResult::Many(vs) => vs.first().map_or_else(|| owned(&original), owned),
-        QueryResult::Owned(_) => Ok(()),
-        QueryResult::ManyOwned(vs) if !vs.is_empty() => Ok(()),
-        QueryResult::None | QueryResult::ManyOwned(_) => owned(&original),
-        QueryResult::Error(e) | QueryResult::Partial(_, Control::Error(e)) => Err(Some(e)),
-        _ => Err(None),
-    }
-}
-
 fn builtin_map_values<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     f: &Expr,
     value: StandardJson<'a, W>,
@@ -24834,6 +24806,58 @@ fn builtin_map_values<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // yq's `map_values(f)` is `.[] |= f`, so `f` is a write's right side (#8096).
     let write_rhs = yq_write_rhs::enter();
     let take_first = generator_runs_depth_first::<S>(f);
+    // `f` on one member: the first output, none, or the control to surface (object and array
+    // construction are atomic in jq -- see `eval_object_construction` -- so a `Partial` surfaces
+    // its control).
+    let rewrite = |member: StandardJson<'a, W>| -> Result<Option<OwnedValue>, QueryResult<'a, W>> {
+        // yq's `map_values(f)` is `.[] |= f`: an `f` with no output leaves the value
+        // (#6129).
+        let original = (S::TAG == EvalTag::Yq).then(|| member.clone());
+        let rewritten = Ok(
+            match first_output_only::<W, S>(map_values_member::<W, S>(
+                f, member, optional, take_first,
+            )) {
+                QueryResult::One(v) => match to_owned::<S, _>(&v) {
+                    Ok(owned) => Some(owned),
+                    Err(e) => return Err(suppress_or_raise(e, optional)),
+                },
+                QueryResult::OneCursor(_) => unreachable!(),
+                QueryResult::Owned(v) => Some(v),
+                QueryResult::Many(vs) => match vs.first() {
+                    Some(v) => match to_owned::<S, _>(v) {
+                        Ok(owned) => Some(owned),
+                        Err(e) => return Err(suppress_or_raise(e, optional)),
+                    },
+                    None => None,
+                },
+                QueryResult::ManyOwned(vs) => vs.into_iter().next(),
+                QueryResult::None => None,
+                QueryResult::Error(e) => return Err(QueryResult::Error(e)),
+                QueryResult::Break(label) => return Err(QueryResult::Break(label)),
+                QueryResult::Halt(code) => return Err(QueryResult::Halt(code)),
+                QueryResult::Partial(_, Control::Error(e)) => return Err(QueryResult::Error(e)),
+                QueryResult::Partial(_, Control::Break(label)) => {
+                    return Err(QueryResult::Break(label));
+                }
+                QueryResult::Partial(_, Control::Halt(code)) => {
+                    return Err(QueryResult::Halt(code));
+                }
+            },
+        );
+        match (rewritten, original) {
+            (Ok(None), Some(original)) => match to_owned::<S, _>(&original) {
+                Ok(owned) => Ok(Some(owned)),
+                Err(e) => Err(suppress_or_raise(e, optional)),
+            },
+            (rewritten, _) => rewritten,
+        }
+    };
+    // #8233: a later member's outcome, for [`yq_last_failing_member`].
+    let outcome = |member: StandardJson<'a, W>| match rewrite(member) {
+        Ok(_) => Ok(()),
+        Err(QueryResult::Error(e)) => Err(Some(e)),
+        Err(_) => Err(None),
+    };
     match value {
         StandardJson::Object(fields) => {
             // #1829: preserve a decode-failure key via its raw source span
@@ -24861,55 +24885,6 @@ fn builtin_map_values<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // indexes the list below, so it keeps it, as the `Vec` itself (#7406: wrapped in the
             // walk's iterator and collected back, the list was copied, both copies live at once).
             // Each mode's check runs below, before `f` runs on any field.
-            //
-            // `f` on one value: the first output, none, or the control to surface (object construction
-            // is atomic in jq -- see `eval_object_construction` -- so a `Partial` surfaces its control).
-            let rewrite =
-                |field_val: StandardJson<'a, W>| -> Result<Option<OwnedValue>, QueryResult<'a, W>> {
-                    // yq's `map_values(f)` is `.[] |= f`: an `f` with no output leaves the value
-                    // (#6129).
-                    let original = (S::TAG == EvalTag::Yq).then(|| field_val.clone());
-                    let rewritten = Ok(
-                        match first_output_only::<W, S>(map_values_member::<W, S>(
-                            f, field_val, optional, take_first,
-                        )) {
-                            QueryResult::One(v) => match to_owned::<S, _>(&v) {
-                                Ok(owned) => Some(owned),
-                                Err(e) => return Err(suppress_or_raise(e, optional)),
-                            },
-                            QueryResult::OneCursor(_) => unreachable!(),
-                            QueryResult::Owned(v) => Some(v),
-                            QueryResult::Many(vs) => match vs.first() {
-                                Some(v) => match to_owned::<S, _>(v) {
-                                    Ok(owned) => Some(owned),
-                                    Err(e) => return Err(suppress_or_raise(e, optional)),
-                                },
-                                None => None,
-                            },
-                            QueryResult::ManyOwned(vs) => vs.into_iter().next(),
-                            QueryResult::None => None,
-                            QueryResult::Error(e) => return Err(QueryResult::Error(e)),
-                            QueryResult::Break(label) => return Err(QueryResult::Break(label)),
-                            QueryResult::Halt(code) => return Err(QueryResult::Halt(code)),
-                            QueryResult::Partial(_, Control::Error(e)) => {
-                                return Err(QueryResult::Error(e))
-                            }
-                            QueryResult::Partial(_, Control::Break(label)) => {
-                                return Err(QueryResult::Break(label));
-                            }
-                            QueryResult::Partial(_, Control::Halt(code)) => {
-                                return Err(QueryResult::Halt(code));
-                            }
-                        },
-                    );
-                    match (rewritten, original) {
-                        (Ok(None), Some(original)) => match to_owned::<S, _>(&original) {
-                            Ok(owned) => Ok(Some(owned)),
-                            Err(e) => Err(suppress_or_raise(e, optional)),
-                        },
-                        (rewritten, _) => rewritten,
-                    }
-                };
             if S::COLLAPSE_DUPLICATE_KEYS {
                 let checked = match effective_fields_checked_iter(&fields, true) {
                     Ok(walk) => walk,
@@ -24982,14 +24957,9 @@ fn builtin_map_values<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                         if S::TAG == EvalTag::Yq
                             && yq_map_values_runs_later_members(f, write_rhs.was_active()) =>
                     {
-                        let later =
-                            fields_left.filter(|(i, _)| is_live(*i)).map(
-                                |(_, field)| match rewrite(field.value) {
-                                    Ok(_) => Ok(()),
-                                    Err(QueryResult::Error(e)) => Err(Some(e)),
-                                    Err(_) => Err(None),
-                                },
-                            );
+                        let later = fields_left
+                            .filter(|(i, _)| is_live(*i))
+                            .map(|(_, field)| outcome(field.value));
                         return QueryResult::Error(yq_last_failing_member(first, later));
                     }
                     Err(result) => return result,
@@ -25036,73 +25006,24 @@ fn builtin_map_values<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             let mut results: Vec<OwnedValue> = vec_with_capacity(cursors.len());
             let mut cursors_left = cursors.into_iter();
             while let Some(cursor) = cursors_left.next() {
-                let before = results.len();
                 // `cursor.value()` re-resolves `text_position()` a second
                 // time here -- the same known, documented, not-fixed-here
                 // cost `to_entries`'s own array arm carries (its own doc
                 // comment has the full rationale): `collect_cursors_checked`
                 // already resolved each element's position once internally
                 // to run its delimiter check, then discards it.
-                let elem = cursor.value();
-                // #6129: yq's `.[] |= f` leaves an element `f` has no output for.
-                let original = (S::TAG == EvalTag::Yq).then(|| elem.clone());
-                match first_output_only::<W, S>(map_values_member::<W, S>(
-                    f, elem, optional, take_first,
-                )) {
-                    QueryResult::One(v) => match to_owned::<S, _>(&v) {
-                        Ok(owned) => results.push(owned),
-                        Err(e) => return suppress_or_raise(e, optional),
-                    },
-                    QueryResult::OneCursor(_) => unreachable!(),
-                    QueryResult::Owned(v) => results.push(v),
-                    QueryResult::Many(vs) => {
-                        if let Some(v) = vs.first() {
-                            match to_owned::<S, _>(v) {
-                                Ok(owned) => results.push(owned),
-                                Err(e) => return suppress_or_raise(e, optional),
-                            }
-                        }
-                    }
-                    QueryResult::ManyOwned(vs) => {
-                        if let Some(v) = vs.into_iter().next() {
-                            results.push(v);
-                        }
-                    }
-                    QueryResult::None => {}
+                match rewrite(cursor.value()) {
+                    Ok(Some(owned)) => results.push(owned),
+                    Ok(None) => {}
                     // #8233: yq raises at the last member that raises.
-                    QueryResult::Error(first) | QueryResult::Partial(_, Control::Error(first))
+                    Err(QueryResult::Error(first))
                         if S::TAG == EvalTag::Yq
                             && yq_map_values_runs_later_members(f, write_rhs.was_active()) =>
                     {
-                        let later = cursors_left.map(|cursor| {
-                            yq_map_values_member_outcome::<W, S>(
-                                f,
-                                cursor.value(),
-                                optional,
-                                take_first,
-                            )
-                        });
+                        let later = cursors_left.map(|cursor| outcome(cursor.value()));
                         return QueryResult::Error(yq_last_failing_member(first, later));
                     }
-                    QueryResult::Error(e) => return QueryResult::Error(e),
-                    QueryResult::Break(label) => return QueryResult::Break(label),
-                    QueryResult::Halt(code) => return QueryResult::Halt(code),
-                    // Array construction is atomic in jq — a `Partial`
-                    // element value just surfaces its control, same as a
-                    // bare one.
-                    QueryResult::Partial(_, Control::Error(e)) => return QueryResult::Error(e),
-                    QueryResult::Partial(_, Control::Break(label)) => {
-                        return QueryResult::Break(label);
-                    }
-                    QueryResult::Partial(_, Control::Halt(code)) => {
-                        return QueryResult::Halt(code);
-                    }
-                }
-                if let (true, Some(original)) = (results.len() == before, original) {
-                    match to_owned::<S, _>(&original) {
-                        Ok(owned) => results.push(owned),
-                        Err(e) => return suppress_or_raise(e, optional),
-                    }
+                    Err(result) => return result,
                 }
             }
             QueryResult::Owned(OwnedValue::array_from(results))
