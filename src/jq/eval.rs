@@ -30790,8 +30790,9 @@ fn yq_node_rule_on() -> bool {
 static YQ_SLICE_READS_NODE_TAGS: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
-/// Whether the cursors this run's slices read show each node's own alias mark and tag (#8219):
-/// not under `--eval-all`, whose rebuilt tree keeps neither. Only then can a slice of a `!!null`
+/// Whether the cursors this run's slices read show each node's own alias mark and tag (#8219).
+///
+/// Not under `--eval-all`, whose rebuilt tree keeps neither. Only then can a slice of a `!!null`
 /// node be told from a slice of an alias to one, or of a custom-tagged `~`, which yq reads as
 /// matches.
 pub fn set_yq_slice_reads_node_tags(known: bool) {
@@ -30822,8 +30823,9 @@ mod yq_null_slice {
     }
 }
 
-/// What yq mode's read slice of a `!!null` node answers (#1065, #8219): an empty array, under the
-/// node rule the one [`yq_null_slice`] keeps. Only a route that holds the node's cursor asks, since
+/// What yq mode's read slice of a `!!null` node answers (#1065, #8219).
+///
+/// An empty array, under the node rule the one [`yq_null_slice`] keeps. Only a route that holds the node's cursor asks, since
 /// only the cursor tells a `!!null` node from an alias to one or a custom-tagged `~` (both matches in
 /// yq); a slice of a null read from an owned value is a fresh empty array, as before.
 pub(crate) fn yq_slice_of_null() -> OwnedValue {
