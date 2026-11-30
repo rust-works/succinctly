@@ -37,9 +37,12 @@ fn run(flags: &[&str], filter: &str, files: &[&str]) -> Result<(String, String, 
     ))
 }
 
+/// Flags, filter, file texts, expected stdout and exit status.
+type Row<'a> = (&'a [&'a str], &'a str, &'a [&'a str], &'a str, i32);
+
 #[test]
 fn exit_status_under_an_encoder_reads_the_null_document_8177() -> Result<()> {
-    let rows: &[(&[&str], &str, &[&str], &str, i32)] = &[
+    let rows: &[Row] = &[
         // A value made from the `null` is a match.
         (
             &["-p=xml", "-e", "-o=xml"],
