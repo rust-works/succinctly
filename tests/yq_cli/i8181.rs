@@ -12,6 +12,11 @@ use tempfile::TempDir;
 
 const NO_MATCH: &str = "Error: no matches found\n";
 
+/// A command line after `yq`.
+type Args = &'static [&'static str];
+/// Files by name, with their text.
+type Files = &'static [(&'static str, &'static str)];
+
 struct Run {
     dir: TempDir,
     stdout: String,
@@ -56,7 +61,7 @@ fn expected_stderr(code: i32) -> &'static str {
 /// `-p xml`: exit status, stdout and stderr as yq's.
 #[test]
 fn match_rule_reads_the_printed_node_8181() -> Result<()> {
-    let rows: &[(&[&str], &[(&str, &str)], i32, &str)] = &[
+    let rows: &[(Args, Files, i32, &str)] = &[
         (
             &["-e", ".a", "f.yaml"],
             &[("f.yaml", "a: False\n")],
@@ -368,7 +373,7 @@ fn match_rule_reads_the_printed_node_8181() -> Result<()> {
 /// target here and as `*name` in yq, and `--eval-all` drops a document's `---`.
 #[test]
 fn match_rule_exit_status_where_the_text_differs_8181() -> Result<()> {
-    let rows: &[(&[&str], &[(&str, &str)], i32)] = &[
+    let rows: &[(Args, Files, i32)] = &[
         (
             &["-e", ".a", "f.yaml"],
             &[("f.yaml", "x: &f false\na: *f\n")],
@@ -406,7 +411,7 @@ fn match_rule_exit_status_where_the_text_differs_8181() -> Result<()> {
 /// `-i -e` writes the file when the node it would print is a match and leaves it when not, as yq does.
 #[test]
 fn in_place_writes_by_the_printed_node_8181() -> Result<()> {
-    let rows: &[(&[&str], &[(&str, &str)], i32, &[(&str, &str)])] = &[
+    let rows: &[(Args, Files, i32, Files)] = &[
         (
             &["-e", "-i", ".a", "f.yaml"],
             &[("f.yaml", "a: False\nb: 1\n")],
@@ -469,7 +474,7 @@ fn in_place_writes_by_the_printed_node_8181() -> Result<()> {
 /// document. yq exits 0 for each.
 #[test]
 fn rule_stays_off_where_it_could_write_text_yq_does_not_8181() -> Result<()> {
-    let rows: &[(&[&str], &[(&str, &str)], &str)] = &[
+    let rows: &[(Args, Files, &str)] = &[
         (
             &["ea", "-e", ".", "f.yaml"],
             &[("f.yaml", "--- !foo ~\n")],
@@ -531,8 +536,8 @@ fn jq_exit_status_is_unchanged_8181() -> Result<()> {
         (r#"{"a": false}"#, ".a", 1),
         (r#"{"a": null}"#, ".a", 1),
         (r#"{"a": "False"}"#, ".a", 0),
-        (r#"[false, 1]"#, ".[]", 0),
-        (r#"[1, false]"#, ".[]", 1),
+        ("[false, 1]", ".[]", 0),
+        ("[1, false]", ".[]", 1),
     ] {
         let dir = TempDir::new()?;
         std::fs::write(dir.path().join("in.json"), input)?;

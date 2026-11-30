@@ -30256,7 +30256,7 @@ pub(crate) fn yq_cursor_no_match<C: DocumentCursor>(cursor: &C, aliases_kept: bo
     }
 }
 
-/// [`yq_cursor_no_match`] for a result held as a value with the presentation tree of its node (#8181).
+/// `-e`'s reading of a result held as a value with the presentation tree of its node (#8181).
 ///
 /// For a route that prints values and their trees (`--eval-all`, a write): the tree holds the
 /// node's tag, its source spelling, and whether it is an alias. An alias printed as its target
