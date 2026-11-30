@@ -1326,21 +1326,22 @@ fn holds_one_bare_marker_document(text: &[u8]) -> bool {
     markers == 1
 }
 
-/// Whether the lines of `text` ahead of its first content are ones yq's decoder reads the same with
-/// or without a header set aside (#8178): blank lines, comments and `%` directives, and at most one
-/// `---` marker line. Those are what a header slurps, so a later `--eval-all` file that passes reads
-/// with no header the documents it read with one, and keeps them apart from the lines above.
+/// Whether `text` holds content that yq's decoder reads the same with or without a header set aside
+/// (#8178): the lines ahead of it are blank lines, comments and `%` directives, and at most one `---`
+/// marker line. Those are what a header slurps, so a later `--eval-all` file that passes reads with
+/// no header the documents it read with one, and keeps them apart from the lines above.
 ///
-/// A second marker ahead of the content keeps the route it had, as do a `...` line there, a tab
-/// outside the marker line, a lone `\r`, a Unicode line break or byte-order mark, a text that is not
-/// UTF-8, and a character yq's reader refuses: yq reads a document of its own from the first two,
-/// and the others were not captured.
-fn leads_with_at_most_one_marker(text: &[u8]) -> bool {
-    let mut markers = 0;
+/// A second marker ahead of the content keeps the route the file had, as do a `...` line there, a
+/// tab outside the marker line, a lone `\r`, a Unicode line break or byte-order mark, a text that is
+/// not UTF-8, and a character yq's reader refuses: yq reads a document of its own from the first
+/// two, and the others were not captured. So does a blank line ahead of the content unless
+/// `blank_ok`. A text with no content passes only as [`holds_one_bare_marker_document`] (#8154).
+fn reads_alike_with_no_header(text: &[u8], blank_ok: bool) -> bool {
+    let (mut markers, mut blank) = (0, false);
     let mut lines = text.split(|&b| b == b'\n');
     loop {
         let Some(line) = lines.next() else {
-            return true;
+            return holds_one_bare_marker_document(text);
         };
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         let Ok(line) = core::str::from_utf8(line) else {
@@ -1353,6 +1354,7 @@ fn leads_with_at_most_one_marker(text: &[u8]) -> bool {
         }
         let rest = line.trim_start_matches(' ');
         if rest.is_empty() || rest.starts_with('#') || line.starts_with('%') {
+            blank |= rest.is_empty();
             continue;
         }
         let Some(after) = line
@@ -1360,7 +1362,7 @@ fn leads_with_at_most_one_marker(text: &[u8]) -> bool {
             .filter(|after| after.is_empty() || after.starts_with([' ', '\t']))
         else {
             // The first content line.
-            return !(rest.starts_with('\t') || line.starts_with("..."));
+            return !(rest.starts_with('\t') || line.starts_with("...") || (blank && !blank_ok));
         };
         markers += 1;
         if markers > 1 {
@@ -1369,7 +1371,7 @@ fn leads_with_at_most_one_marker(text: &[u8]) -> bool {
         let after = after.trim_start_matches([' ', '\t']);
         if !after.is_empty() && !after.starts_with('#') {
             // Content on the marker line.
-            return true;
+            return !(blank && !blank_ok);
         }
     }
 }
@@ -1610,12 +1612,14 @@ fn empty_input_reads_as(
         // header route comes closer to, so a file with a `#` keeps that route there.
         // #8178: so is a later file with content, whose leading blank lines, comments and marker
         // were printed as a first file's header.
+        // `--unwrapScalar=false` keeps the route for a file with a blank line ahead of its
+        // content: that line stood in for the one yq prints for an earlier file's document with no
+        // content, which `succinctly yq` leaves out there.
+        let wrap_scalars = WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst);
         let later_document = later_eval_all_file
             && matches!(format, InputFormat::Yaml | InputFormat::Kyaml)
-            && leads_with_at_most_one_marker(&bytes)
-            && !(WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst)
-                && bytes.contains(&b'#')
-                && holds_one_bare_marker_document(&bytes));
+            && reads_alike_with_no_header(&bytes, !wrap_scalars)
+            && !(wrap_scalars && bytes.contains(&b'#') && holds_one_bare_marker_document(&bytes));
         let no_header = had_bom
             || later_document
             || (header_off && format == InputFormat::Yaml && !is_header_only(&bytes));
