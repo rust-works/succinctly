@@ -75,7 +75,11 @@ const ROWS: &[(&str, &str)] = &[
 fn test_del_stops_at_a_constant_after_an_empty_stage_8021() -> Result<()> {
     for (filter, expected) in ROWS {
         let (stdout, code) = run(&["yq", "-o=json", "-I0", filter], MAP)?;
-        assert_eq!((stdout.as_str(), code), (&*format!("{expected}\n"), 0), "{filter}");
+        assert_eq!(
+            (stdout.as_str(), code),
+            (&*format!("{expected}\n"), 0),
+            "{filter}"
+        );
     }
     Ok(())
 }
@@ -118,9 +122,15 @@ fn test_del_stop_in_place_keeps_the_file_8021() -> Result<()> {
 /// unchanged: jq's pipe yields nothing after an empty stage, so `.a` goes.
 #[test]
 fn test_del_shapes_left_alone_8021() -> Result<()> {
-    let (stdout, code) = run(&["yq", "-o=json", "-I0", "del(.a, (.e[] | 1), (.b + 1))"], MAP)?;
+    let (stdout, code) = run(
+        &["yq", "-o=json", "-I0", "del(.a, (.e[] | 1), (.b + 1))"],
+        MAP,
+    )?;
     assert_eq!((stdout.as_str(), code), ("", 1));
-    let (stdout, code) = run(&["jq", "-c", "del(.a, (.e[] | 1))"], r#"{"a":1,"e":[],"b":2}"#)?;
+    let (stdout, code) = run(
+        &["jq", "-c", "del(.a, (.e[] | 1))"],
+        r#"{"a":1,"e":[],"b":2}"#,
+    )?;
     assert_eq!((stdout.as_str(), code), ("{\"e\":[],\"b\":2}\n", 0));
     Ok(())
 }
