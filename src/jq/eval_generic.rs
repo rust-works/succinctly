@@ -22806,7 +22806,7 @@ fn yq_each_as_over_list<S: EvalSemantics, V: DocumentValue>(
     // document's nodes where the walk above read copies of them (a flow sequence's `tostring` is
     // `[1, 2]` there and `- 1\n- 2` here): the walk only places them, and where the two disagree
     // on a value the bind is left as it was.
-    let mut bound: Vec<BoundValue> = Vec::with_capacity(placed.len());
+    let mut bound: Vec<BoundValue> = vec_with_capacity(placed.len());
     let mut unread = false;
     let flow =
         eval_each_generic::<S, V>(source, value.clone(), optional, Some(root), &mut |item| {
