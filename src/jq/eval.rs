@@ -114788,6 +114788,21 @@ fn pick_unindexable_key<'a, W: Clone + AsRef<[u64]>>(key: &OwnedValue) -> QueryR
     )))
 }
 
+/// The sequence index a yq `omit` key removes, if any. yq compares each key node with the
+/// index's own decimal text (`strconv.Itoa`), tag and value, so only a non-negative integer
+/// spelled exactly that way matches: `0x0`, `01`, `+1` or `-0` keep every item (#8013), as a
+/// negative index, a string or a float always did (#4257).
+#[doc(hidden)]
+pub fn yq_omit_sequence_index(key: &OwnedValue) -> Option<usize> {
+    match key {
+        OwnedValue::Int(i) => usize::try_from(*i).ok(),
+        OwnedValue::NumberLiteral(NumberRepr::Int(i), text) if is_canonical_int_text(*i, text) => {
+            usize::try_from(*i).ok()
+        }
+        _ => None,
+    }
+}
+
 /// Builtin: omit(keys) - remove specified keys from object/indices from array
 /// Inverse of `pick`: keeps all keys/indices except those specified.
 fn builtin_omit<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
@@ -114912,16 +114927,7 @@ fn builtin_omit<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // #4257 (yq): only a non-negative integer removes anything. A negative index does
             // not wrap, and a string or float key matches nothing.
             let omit_indices: BTreeSet<usize> = if S::TAG == EvalTag::Yq {
-                keys.iter()
-                    .filter_map(|k| match k {
-                        OwnedValue::Int(i) | OwnedValue::NumberLiteral(NumberRepr::Int(i), _)
-                            if *i >= 0 =>
-                        {
-                            usize::try_from(*i).ok()
-                        }
-                        _ => None,
-                    })
-                    .collect()
+                keys.iter().filter_map(yq_omit_sequence_index).collect()
             } else {
                 keys.iter()
                     .filter_map(|k| resolve_read_index(k, arr.len()))
