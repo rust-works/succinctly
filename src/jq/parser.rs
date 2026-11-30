@@ -7626,7 +7626,7 @@ impl<'a> Parser<'a> {
             // #5456: yq's `~` is the null literal.
             // It takes no postfix: yq answers `bad expression` for `~[0]` and `~.a`.
             Some('~') if self.mode == ParserMode::Yq => {
-                self.spelled_nulls.push(&self.input[self.pos..self.pos + 1]);
+                self.spelled_nulls.push("~");
                 self.next();
                 self.last_primary_is_term = true; // #3038: leaf Term
                 Ok(Expr::Literal(Literal::Null))
