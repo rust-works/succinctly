@@ -23,7 +23,10 @@ const RAISES: &[(&str, &str)] = &[
     // A message that only navigates answers nothing over the empty list: yq raises `aborted`.
     ("select(.z) | .b line_comment = error(.v)", "aborted"),
     ("select(.z) | .b line_comment = error(.v.w[0])", "aborted"),
-    ("select(.z) | .b |= 1 | .d line_comment = error(.v)", "aborted"),
+    (
+        "select(.z) | .b |= 1 | .d line_comment = error(.v)",
+        "aborted",
+    ),
     // A message built of literals and arithmetic, its failure included.
     ("select(.z) | .b line_comment = error(2 * 3)", "6"),
     (
@@ -117,8 +120,18 @@ const STILL_ANSWERS: &[(&str, &str, &[&str], &str)] = &[
         &[],
         "",
     ),
-    ("select(.z) | .b line_comment = error(.v + \"q\")", TWO, &[], ""),
-    ("select(.z) | .b line_comment = error(.v // \"d\")", TWO, &[], ""),
+    (
+        "select(.z) | .b line_comment = error(.v + \"q\")",
+        TWO,
+        &[],
+        "",
+    ),
+    (
+        "select(.z) | .b line_comment = error(.v // \"d\")",
+        TWO,
+        &[],
+        "",
+    ),
     // yq raises `x` here and in the rows below.
     (
         "select(.z) | (.b | key) = error(\"r\") | .c line_comment = error(\"x\")",
@@ -175,7 +188,11 @@ fn file(text: &str) -> Result<NamedTempFile> {
 #[test]
 fn an_in_place_write_over_an_empty_list_keeps_the_file_8180() -> Result<()> {
     for (filter, args, message) in [
-        ("select(.z) | .b line_comment = error(.v)", &[][..], "aborted"),
+        (
+            "select(.z) | .b line_comment = error(.v)",
+            &[][..],
+            "aborted",
+        ),
         (
             "select(.z) | .b = 1 | .d line_comment = error(\"x\" + \"y\")",
             &[][..],
@@ -213,12 +230,12 @@ fn a_write_behind_such_stages_over_nodes_answers_as_before_8180() -> Result<()> 
     let input = "z:\n  - b: 1\n  - b: 2\n";
     for (filter, expected) in [
         (
-            ".z[] | .b |= . + 1 | .b line_comment = \"c\"",
-            "b: 2 # c\n---\nb: 3 # c\n",
+            ".z[] | .b |= . + 1 | .b line_comment = (.b // error(\"x\")) | .b",
+            "2\n3\n",
         ),
         (
-            ".z[] | (.b | key) = \"k\" | .k line_comment = \"c\"",
-            "k: 1 # c\n---\nk: 2 # c\n",
+            ".z[] | select(.b == 2) | .b |= . + 1 | .b line_comment = (.b // error(\"x\"))",
+            "b: 3 # 3\n",
         ),
     ] {
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, input, &["--eval-all"])?;
