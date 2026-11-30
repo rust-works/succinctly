@@ -1326,6 +1326,54 @@ fn holds_one_bare_marker_document(text: &[u8]) -> bool {
     markers == 1
 }
 
+/// Whether the lines of `text` ahead of its first content are ones yq's decoder reads the same with
+/// or without a header set aside (#8178): blank lines, comments and `%` directives, and at most one
+/// `---` marker line. Those are what a header slurps, so a later `--eval-all` file that passes reads
+/// with no header the documents it read with one, and keeps them apart from the lines above.
+///
+/// A second marker ahead of the content keeps the route it had, as do a `...` line there, a tab
+/// outside the marker line, a lone `\r`, a Unicode line break or byte-order mark, a text that is not
+/// UTF-8, and a character yq's reader refuses: yq reads a document of its own from the first two,
+/// and the others were not captured.
+fn leads_with_at_most_one_marker(text: &[u8]) -> bool {
+    let mut markers = 0;
+    let mut lines = text.split(|&b| b == b'\n');
+    loop {
+        let Some(line) = lines.next() else {
+            return true;
+        };
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Ok(line) = core::str::from_utf8(line) else {
+            return false;
+        };
+        if line.chars().any(|c| {
+            matches!(c, '\r' | '\u{feff}') || yaml_reader_refuses(c) || is_unicode_line_break(c)
+        }) {
+            return false;
+        }
+        let rest = line.trim_start_matches(' ');
+        if rest.is_empty() || rest.starts_with('#') || line.starts_with('%') {
+            continue;
+        }
+        let Some(after) = line
+            .strip_prefix("---")
+            .filter(|after| after.is_empty() || after.starts_with([' ', '\t']))
+        else {
+            // The first content line.
+            return !(rest.starts_with('\t') || line.starts_with("..."));
+        };
+        markers += 1;
+        if markers > 1 {
+            return false;
+        }
+        let after = after.trim_start_matches([' ', '\t']);
+        if !after.is_empty() && !after.starts_with('#') {
+            // Content on the marker line.
+            return true;
+        }
+    }
+}
+
 /// A character yq's YAML reader fails on: a control character other than a tab or a line break, and
 /// the two non-characters U+FFFE and U+FFFF.
 fn yaml_reader_refuses(c: char) -> bool {
@@ -1560,9 +1608,11 @@ fn empty_input_reads_as(
         // empty line of any document with no content, under `-N` too, and without the comments
         // around the marker. `--unwrapScalar=false` prints some of those comments, which the
         // header route comes closer to, so a file with a `#` keeps that route there.
-        // #8178: so is every later file's content, with no header set aside ahead of it.
+        // #8178: so is a later file with content, whose leading blank lines, comments and marker
+        // were printed as a first file's header.
         let later_document = later_eval_all_file
             && matches!(format, InputFormat::Yaml | InputFormat::Kyaml)
+            && leads_with_at_most_one_marker(&bytes)
             && !(WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst)
                 && bytes.contains(&b'#')
                 && holds_one_bare_marker_document(&bytes));
@@ -5192,13 +5242,20 @@ fn owned_value_align_hash(value: &OwnedValue) -> u64 {
 /// scalar: `# lead` / `5` is `5` under `.` and `-P .`, `.a = 1` over the scalar and `. = 6` over a
 /// scalar, mapping or sequence root is `5` and `6`, while `head_comment` still reads `lead`.
 /// `cursor` is the node the result came from, or the document's root for a write.
+///
+/// `--unwrapScalar=false` prints a scalar as the node it is, head comment included (#8178): there
+/// `# lead` / `5` is printed back whole, after a mark as from a later `--eval-all` file.
 fn without_scalar_root_head_after_bom<W: AsRef<[u64]> + Clone>(
     cursor: &YamlCursor<'_, W>,
     value: &OwnedValue,
     mut tree: CommentTree,
 ) -> CommentTree {
     let scalar = !matches!(value, OwnedValue::Object(_) | OwnedValue::Array(_));
-    if scalar && cursor.is_first_document_content() && cursor.follows_byte_order_mark() {
+    if scalar
+        && !WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst)
+        && cursor.is_first_document_content()
+        && cursor.follows_byte_order_mark()
+    {
         let meta = tree.meta();
         if !meta.head_comment().is_empty() {
             *tree.meta_mut() = meta.with_head_foot(Vec::new(), meta.foot_comment().to_vec());
