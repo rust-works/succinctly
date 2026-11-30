@@ -12009,6 +12009,10 @@ mod document_list {
         CURRENT.with(Cell::get) == list
     }
 
+    pub(crate) fn any() -> bool {
+        !CURRENT.with(Cell::get).is_null()
+    }
+
     /// Restores the previous list when dropped.
     pub struct Guard(*const ());
 
@@ -12029,11 +12033,21 @@ mod document_list {
         false
     }
 
+    pub(crate) fn any() -> bool {
+        false
+    }
+
     pub struct Guard;
 
     pub(crate) fn enter(_list: *const ()) -> Guard {
         Guard
     }
+}
+
+/// Whether an `--eval-all` program is running over its document list ([`eval_yq_documents_together`]),
+/// where yq's order of an update's targets spans the documents (#8233).
+pub(crate) fn yq_documents_together() -> bool {
+    document_list::any()
 }
 
 /// Mark every document of the list as one yq reads until the returned guard is dropped (#8162).

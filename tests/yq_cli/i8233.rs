@@ -26,8 +26,9 @@ fn assert_raises(filter: &str, input: &str, args: &[&str], message: &str) -> Res
     Ok(())
 }
 
-/// `(input, filter, message)`, the same with and without `--eval-all` over one document.
-const RAISES: &[(&str, &str, &str)] = &[
+/// `(input, filter, message)` for `map_values`, the same with and without `--eval-all` over one
+/// document.
+const MAP_VALUES: &[(&str, &str, &str)] = &[
     (AB, "map_values(error(.))", "5"),
     (AB, "map_values(select(. > 1) | error(.))", "5"),
     (AB, "map_values((1, error(.)))", "5"),
@@ -40,7 +41,20 @@ const RAISES: &[(&str, &str, &str)] = &[
     (AB, "map_values((. == 5) // error(.))", "1"),
     (SEQ, "map_values((. > 1) // error(.))", "1"),
     (AB, "map_values((key == \"b\") // error(key))", "a"),
-    // An index from the end, counted in an array the left side does not pad.
+];
+
+#[test]
+fn map_values_raises_its_last_failing_member_8233() -> Result<()> {
+    for (input, filter, message) in MAP_VALUES {
+        assert_raises(filter, input, &[], message)?;
+        assert_raises(filter, input, &["--eval-all"], message)?;
+    }
+    Ok(())
+}
+
+/// `(input, filter, message)` for an update with an index from the end, counted in an array the
+/// left side does not pad, without `--eval-all`.
+const FROM_THE_END: &[(&str, &str, &str)] = &[
     (C3, "(.c[0], .c[-1]) |= error(.)", "3"),
     (C3, "(.c[-1], .c[0]) |= error(.)", "1"),
     (C3, "(.c[0], .c[-2]) |= error(key)", "1"),
@@ -51,13 +65,24 @@ const RAISES: &[(&str, &str, &str)] = &[
         "(.c[-1].x, .c[0].x) |= error(.)",
         "1",
     ),
+    // Each document is its own run.
+    (
+        "c: [1, 2]\n---\nc: [3, 4]\n",
+        "(.c[0], .c[-1]) |= error(.)",
+        "2",
+    ),
+    // Two targets that are one node, the second written over the first's write.
+    (
+        "c: [1, 2]\n",
+        "(.c[1], .c[-1], .c[0]) |= ((. > 1) // error(.))",
+        "1",
+    ),
 ];
 
 #[test]
-fn map_values_and_an_index_from_the_end_raise_the_last_failing_target_8233() -> Result<()> {
-    for (input, filter, message) in RAISES {
+fn an_update_counting_from_the_end_raises_its_last_failing_target_8233() -> Result<()> {
+    for (input, filter, message) in FROM_THE_END {
         assert_raises(filter, input, &[], message)?;
-        assert_raises(filter, input, &["--eval-all"], message)?;
     }
     Ok(())
 }
@@ -119,6 +144,15 @@ fn recorded_shapes_keep_the_first_target_8233() -> Result<()> {
     assert_raises("(.c[-1], .c[3]) |= error(key)", C3, &[], "2")?;
     // A left side that creates the array (yq `0`, as here).
     assert_raises("(.c[0], .c[-1]) |= error(key)", "a: 1\n", &[], "0")?;
+    // Under `--eval-all`, where yq's order of targets spans the documents, an index from the end
+    // keeps the forward order (yq `3` over one document; the second row answers as yq does).
+    assert_raises("(.c[0], .c[-1]) |= error(.)", C3, &["--eval-all"], "1")?;
+    assert_raises(
+        "(.c[1], .c[-1], .c[0]) |= ((. > 1) // error(.))",
+        "c: [1, 2]\n---\nc: [3, 4]\n",
+        &["--eval-all"],
+        "!!bool not yet supported for comparison",
+    )?;
     // A document with an alias (yq `x`, the alias's name).
     assert_raises("map_values(error(.))", "a: &x 1\nb: *x\n", &[], "1")?;
     Ok(())

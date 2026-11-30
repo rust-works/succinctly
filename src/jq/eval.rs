@@ -44413,8 +44413,17 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 pub(crate) fn yq_update_runs_targets_last_first(path_expr: &Expr, filter_expr: &Expr) -> bool {
     // An index from the end, which yq resolves against the array as it pads it. One document's own
     // update takes it ([`yq_document_update_runs_targets_last_first`], #8233).
-    !counts_from_the_end(path_expr)
-        && yq_document_update_runs_targets_last_first(path_expr, filter_expr)
+    !counts_from_the_end(path_expr) && yq_update_may_run_targets_last_first(path_expr, filter_expr)
+}
+
+/// [`yq_update_runs_targets_last_first`] for the update [`eval_update_impl`] runs, which outside
+/// `--eval-all` also takes an index from the end of an array: [`yq_last_failing_target`] replays it
+/// only where no array it counts in grows while `L` is resolved (#8233). Under `--eval-all` yq's
+/// order of targets spans the documents, which one document's replay does not follow.
+/// Allocation-free.
+fn yq_document_update_runs_targets_last_first(path_expr: &Expr, filter_expr: &Expr) -> bool {
+    (!counts_from_the_end(path_expr) || !super::eval_generic::yq_documents_together())
+        && yq_update_may_run_targets_last_first(path_expr, filter_expr)
 }
 
 /// Whether `path_expr` spells an index from the end of an array (`.c[-1]`). Allocation-free.
@@ -44425,10 +44434,8 @@ fn counts_from_the_end(path_expr: &Expr) -> bool {
     )
 }
 
-/// [`yq_update_runs_targets_last_first`] for one document's own update, which also takes an index
-/// from the end of an array: [`yq_last_failing_target`] replays it only where no array it counts in
-/// grows while `L` is resolved (#8233). Allocation-free.
-fn yq_document_update_runs_targets_last_first(path_expr: &Expr, filter_expr: &Expr) -> bool {
+/// [`yq_update_runs_targets_last_first`] but for an index from the end. Allocation-free.
+fn yq_update_may_run_targets_last_first(path_expr: &Expr, filter_expr: &Expr) -> bool {
     yq_targets_in_path_order(path_expr)
         // A slice, which yq resolves against the array as it pads it.
         && !any_subexpr(path_expr, &mut |e| matches!(e, Expr::Slice { .. }))
@@ -44610,7 +44617,7 @@ fn yq_last_failing_target<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 }
 
 /// `targets`, the paths `L` names in `doc`, with each index from the end of an array counted from
-/// its front (#8233), or `None`, which keeps the forward error, where that array has another length
+/// its front outside `--eval-all` (#8233), or `None`, which keeps the forward error, where that array has another length
 /// in `original` (`L` padded it, and yq counts against the array as it pads it), or is not there,
 /// or the index is fractional or before the array's front.
 fn yq_resolve_end_indexes(
@@ -44626,6 +44633,11 @@ fn yq_resolve_end_indexes(
             }
             _ => None,
         }
+    }
+    // Under `--eval-all` an index from the end keeps the forward error
+    // ([`yq_document_update_runs_targets_last_first`]); [`yq_concrete_replay_declined`] declines it.
+    if super::eval_generic::yq_documents_together() {
+        return Some(targets);
     }
     for target in &mut targets {
         let mut steps = Vec::new();
