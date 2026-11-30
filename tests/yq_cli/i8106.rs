@@ -74,7 +74,7 @@ fn test_rename_into_a_later_slice_renames_nothing_8106() -> Result<()> {
 }
 
 /// A target reached without a slice is still renamed. (A comma of targets, `(.s[0:1][0].a, .str |
-/// key) = "q"`, renames nothing here before and after #8106, where yq renames `str`.)
+/// key) = "q"`, renames `str` as yq does since #8140: see `i8140.rs`.)
 #[test]
 fn test_rename_without_a_slice_still_renames_8106() -> Result<()> {
     check(&[
