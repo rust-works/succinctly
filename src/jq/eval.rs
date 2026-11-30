@@ -5592,6 +5592,8 @@ fn eval_single<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             let mut stray: Option<Control> = None;
             let flow = eval_each_walked_pipe::<W, S>(exprs, value, optional, &mut |item| {
                 match item {
+                    // STYLE-0012: a node that cannot be decoded raises whatever `?` surrounds it,
+                    // as `eval_pipe`'s own `to_owned` does (#1755).
                     Item::Borrowed(v) => match to_owned::<S, _>(&v) {
                         Ok(v) => out.push(v),
                         Err(e) => return stop_with_escape(&mut stray, Control::Error(e)),

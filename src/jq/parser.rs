@@ -508,9 +508,11 @@ enum PathStep {
 /// have (the text is read as jq, whose `type` answers yq's tags when the run is a yq one), so it takes a
 /// position's value as `..` does, and the key nodes are the strings of `to_entries`: what a key node carries
 /// beyond its text (a style, a comment, its path) is not there, and a value that is an alias is walked into
-/// where yq stops.
+/// where yq stops. Each entry's key and value are spelled `[.key, .value][]`, not as a union: the
+/// pair belongs to one entry, and a yq union after the fan-out over `to_entries` would run
+/// branch-major over every entry (#8111), all the keys before all the values.
 fn recursive_descent_with_keys_walk(at: usize) -> Result<Expr, ParseError> {
-    const WALK: &str = "recurse(if type == \"!!map\" then (to_entries[] | .key, .value) \
+    const WALK: &str = "recurse(if type == \"!!map\" then (to_entries[] | [.key, .value][]) \
                         elif type == \"!!seq\" then .[] else empty end)";
     parse_with_mode(WALK, ParserMode::Jq)
         .map(|walk| Expr::Paren(Box::new(walk)))

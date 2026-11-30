@@ -28459,11 +28459,18 @@ pub(crate) fn eval_yq_over_owned_list<S: EvalSemantics>(
 /// built here stands nowhere the walk's entries could name) and one in which a stage may have an
 /// effect or calls a function of the program's own ([`update_order_is_seen`]): the walk runs the
 /// stages before the union over every value before the union runs, so `debug` would print in
-/// another order than on main.
+/// another order than on main. A pipe whose only such stage is its first (`(.a, .b) | tostring`)
+/// is left alone too: over the one value it is handed, branch-major is the order it already had.
 pub(crate) fn yq_owned_pipe_walks<S: EvalSemantics>(stages: &[Expr]) -> bool {
-    yq_context_pipe_applies::<S>(stages)
-        && !stages.iter().any(needs_path_context)
-        && !stages.iter().any(update_order_is_seen)
+    if !yq_context_pipe_applies::<S>(stages)
+        || stages.iter().any(needs_path_context)
+        || stages.iter().any(update_order_is_seen)
+    {
+        return false;
+    }
+    let mut flat: Vec<Expr> = Vec::new();
+    yq_flatten_pipe_stages(stages, &mut flat);
+    flat.len() > 1 && yq_list_stage(&flat[1..], false).is_some()
 }
 
 /// One output of [`eval_yq_walked_pipe`]: a node of the caller's document, or a value the walk
