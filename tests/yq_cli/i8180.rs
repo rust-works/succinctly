@@ -132,6 +132,8 @@ const STILL_ANSWERS: &[(&str, &str, &[&str], &str)] = &[
         &[],
         "",
     ),
+    // yq raises `2`: a quotient renders as `2.0` here, so it is not raised by the write pass.
+    ("select(.z) | .b line_comment = error(4 / 2)", TWO, &[], ""),
     // yq raises `x` here and in the rows below.
     (
         "select(.z) | (.b | key) = error(\"r\") | .c line_comment = error(\"x\")",
@@ -173,6 +175,36 @@ fn the_shapes_8180_leaves_answer_as_before_8180() -> Result<()> {
             (stdout.as_str(), stderr.as_str(), code),
             (*expected, "", 0),
             "{filter} {args:?}"
+        );
+    }
+    Ok(())
+}
+
+/// The #8240 review's rows: a stage that reads a tag before the empty one is seen empty by the write
+/// pass (its document carries no tag), where the real run raises that stage's own error first. So
+/// a widened write is left to the run, which raises as yq and main do (the PR raised `x`/`xy`).
+#[test]
+fn a_stage_that_reads_metadata_leaves_the_write_to_the_run_8180() -> Result<()> {
+    let tagged = "v: !foo hi\nb: 2\n";
+    for (filter, message) in [
+        (
+            "select(.v | tag == \"!foo\") | .v |= . - 1 | .d line_comment = error(\"x\")",
+            "strings cannot be subtracted",
+        ),
+        (
+            "select(.v | tag == \"!foo\" and error(\"s\")) | .d line_comment = error(\"x\" + \"y\")",
+            "s",
+        ),
+        (
+            "select(.v | tag == \"!foo\" and error(\"s\")) | .c = 1 | .d line_comment = error(\"x\")",
+            "s",
+        ),
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, tagged, &[])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.trim_end(), code),
+            ("", format!("Error: {message}").as_str(), 1),
+            "{filter}"
         );
     }
     Ok(())

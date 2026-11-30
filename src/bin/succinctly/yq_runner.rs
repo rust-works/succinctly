@@ -29,8 +29,8 @@ use succinctly::jq::{
     self, alias_identity, assert_value_tree_depth, is_alias_sensitive_assign,
     nesting_depth_exceeded_message, nonfinite_display_string, nonfinite_literal_display,
     sync_aliased_paths, sync_merged_members, ArithOp, AssignOp, Builtin, DefScope, EvalError, Expr,
-    FormatType, Literal, LuaOptions, MetaSlot, NumberRepr, ObjectKey, ObjectMap, OwnedValue,
-    QueryResult, TomlCommentSource, XmlOptions, YqOutputEncoder, YqSemantics,
+    FormatType, Literal, LuaOptions, MergeFlags, MetaSlot, NumberRepr, ObjectKey, ObjectMap,
+    OwnedValue, QueryResult, TomlCommentSource, XmlOptions, YqOutputEncoder, YqSemantics,
 };
 use succinctly::json::light::JsonCursor;
 use succinctly::json::validate;
@@ -9410,17 +9410,18 @@ fn resolve_pipeline_writes(
 /// metadata, its variables or its side effects, so a right side that reads them could answer
 /// differently here than in the real evaluation (`($x // error("x"))`). `true` when it reported.
 ///
-/// #8180 widens what is asked, each piece the same whatever the list holds:
+/// #8180 widens what is asked, only when `faithful`: the stages up to the empty one read only
+/// values ([`jq::yq_keeps_empty_list`]), outside a binding's body, in a document without an alias,
+/// an explicit tag or a merge key, so the list is empty here as in the real run. Otherwise a
+/// stage that reads metadata may raise there first, and yq raises that error instead (`select(.v
+/// | tag == "!foo") | .v |= . - 1 | ...` raises the subtraction's error, #8240's review).
 /// - stages between the empty one and the write that keep the empty list empty and run nothing
-///   ([`jq::yq_keeps_empty_list`]: `select`, and writes of a value that reads nothing but the
-///   document's values), which yq runs over the empty list before the write
+///   (`select`, and writes of a value that reads nothing but the document's values), which yq runs
+///   over the empty list before the write
 ///   (`select(.z) | .b line_comment = .c | .d line_comment = error("x")`);
-/// - a message built of literals and arithmetic (`error("x" + "y")`), which is the same over any
-///   list, so it is raised whatever the stages before answer in the real evaluation;
+/// - a message yq renders as this evaluator does ([`is_constant_message`]: `error("x" + "y")`);
 /// - a message that only navigates (`error(.v)`), which over the empty list answers nothing, so yq
-///   raises `aborted`; only when `faithful` (the stages up to the empty one answer here as with the
-///   document's own nodes, metadata and variables), since over a list with nodes its message is
-///   the node's value instead.
+///   raises `aborted`.
 fn raise_meta_writes_over_empty_list(
     stages: &[&Expr],
     faithful: bool,
@@ -9443,7 +9444,9 @@ fn raise_meta_writes_over_empty_list(
                 break;
             }
         }
-        if !jq::yq_keeps_empty_list(stage) {
+        // #8180: a stage between the empty one and the write is passed over only when the pass saw
+        // the list empty as the real run does.
+        if !faithful || !jq::yq_keeps_empty_list(stage) {
             return false;
         }
     }
@@ -9451,7 +9454,10 @@ fn raise_meta_writes_over_empty_list(
         return false;
     };
     let aborts;
-    let raise = if is_constant_message(message) {
+    let raise = if is_literal_message(message) {
+        // #8164: raised whatever the list holds, right after the empty stage only.
+        raise
+    } else if faithful && is_constant_message(message) {
         raise
     } else if faithful && jq::yq_navigates_only(message) {
         // yq's `errorOperator` raises `aborted` for a message that answers nothing, as the
@@ -9477,14 +9483,54 @@ fn raise_meta_writes_over_empty_list(
     }
 }
 
-/// Whether `message` is built of scalar literals, negation and arithmetic only (#8180): the same
-/// value, or the same failure, whatever the context list holds.
+/// Whether `message` is a literal (#8164): raised right after the empty stage whatever the list
+/// holds.
+fn is_literal_message(message: &Expr) -> bool {
+    matches!(strip_parens(message), Expr::Literal(_))
+}
+
+/// Whether `message` is a value yq renders as this evaluator does, the same whatever the context
+/// list holds (#8180): a scalar literal, strings joined with `+`, or `+`, `-` or `*` of two small
+/// integers or strings (`error("x" + "y")`, `error(2 * 3)`, `error(1 - "a")`). Not `/` or `%`,
+/// whose results render differently (`4 / 2` is `2` in yq and `2.0` here), nor an integer spelled
+/// otherwise than its value (`-0`, `0x1`) or large enough to overflow.
 fn is_constant_message(message: &Expr) -> bool {
     match strip_parens(message) {
-        Expr::Literal(_) => true,
-        Expr::Negate(inner) => is_constant_message(inner),
-        Expr::Arithmetic { left, right, .. } => {
-            is_constant_message(left) && is_constant_message(right)
+        Expr::Literal(_) => is_small_scalar(message),
+        Expr::Arithmetic {
+            op, left, right, ..
+        } => {
+            let simple = matches!(op, ArithOp::Add | ArithOp::Sub)
+                || matches!(op, ArithOp::Mul(flags) if *flags == MergeFlags::default());
+            (simple && is_small_scalar(left) && is_small_scalar(right))
+                || (matches!(op, ArithOp::Add) && is_joined_string(left) && is_joined_string(right))
+        }
+        _ => false,
+    }
+}
+
+/// A string literal, or strings joined with `+` (#8180).
+fn is_joined_string(expr: &Expr) -> bool {
+    match strip_parens(expr) {
+        Expr::Literal(Literal::String(_)) => true,
+        Expr::Arithmetic {
+            op: ArithOp::Add,
+            left,
+            right,
+            ..
+        } => is_joined_string(left) && is_joined_string(right),
+        _ => false,
+    }
+}
+
+/// A string, or an integer below 2^15 written as its decimal value (#8180).
+fn is_small_scalar(expr: &Expr) -> bool {
+    const SMALL: i64 = 1 << 15;
+    match strip_parens(expr) {
+        Expr::Literal(Literal::String(_)) => true,
+        Expr::Literal(Literal::Int(n)) => (-SMALL..SMALL).contains(n),
+        Expr::Literal(Literal::NumberLiteral(NumberRepr::Int(n), text)) => {
+            (-SMALL..SMALL).contains(n) && *text == n.to_string()
         }
         _ => false,
     }
