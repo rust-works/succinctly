@@ -94,6 +94,13 @@ const KEPT: &[(&str, &str, &[&str], &str)] = &[
         &[],
         "[\"1\"]\n",
     ),
+    // `.?` is the key `""` in yq, not the node itself.
+    (
+        ".[] | .? = 5",
+        "a: {b: 1}\nc: [2]\n",
+        &[],
+        "{b: 1, \"\": 5}\n[2]\n",
+    ),
     // `-o json` and `-P` print the values, as before.
     (
         ".[] | .x = 1",
@@ -276,5 +283,49 @@ fn several_files_keep_the_whole_document_route_8244() -> Result<()> {
         (stdout.as_str(), stderr.as_str(), code),
         ("b: 1\nx: 1\n---\nd: 2\nx: 1\n", "", 0)
     );
+    Ok(())
+}
+
+/// `--doc N` (succinctly's own flag) evaluates one document, which takes the route as that
+/// document alone does: yq prints `{d: [2], x: 1}` for `.[] | .x = 1` over `c: {d: [2]}`.
+#[test]
+fn one_document_of_several_takes_the_route_8244() -> Result<()> {
+    let input = "a: {b: 1}\n---\nc: {d: [2]}\n";
+    for (doc, want) in [("0", "{b: 1, x: 1}\n"), ("1", "{d: [2], x: 1}\n")] {
+        let (stdout, stderr, code) =
+            run_yq_stdin_with_stderr(".[] | .x = 1", input, &["--doc", doc])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (want, "", 0),
+            "--doc {doc}"
+        );
+    }
+    Ok(())
+}
+
+/// succinctly's own surface (`--jq-extensions`, no yq oracle) keeps the whole-document route for
+/// `setpath`/`delpaths` and for a write onto `(.)?`, the node itself: the output is main's.
+#[test]
+fn jq_extension_writes_keep_the_whole_document_route_8244() -> Result<()> {
+    for (filter, input, want) in [
+        (
+            ".[] | setpath([\"x\"]; 1)",
+            "a: {b: 1}\nc: {d: [2]}\n",
+            "b: 1\nx: 1\nd:\n  - 2\nx: 1\n",
+        ),
+        (
+            ".[] | delpaths([[\"b\"]])",
+            "a: {b: 1}\nc: {d: [2]}\n",
+            "{}\nd:\n  - 2\n",
+        ),
+        (".[] | (.)? = 5", "a: {b: 1}\nc: {d: 2}\n", "5\n5\n"),
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, input, &["--jq-extensions"])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (want, "", 0),
+            "{filter}"
+        );
+    }
     Ok(())
 }
