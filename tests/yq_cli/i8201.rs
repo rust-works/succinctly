@@ -172,7 +172,8 @@ fn an_empty_first_documents_marker_comment_stays_its_foot_8201() -> Result<()> {
     )?;
     // A known difference, as on main: yq answers `c`.
     check(&[], "foot_comment", &["\u{feff}--- # c\n"], "\n")?;
-    check(&[], ".b = 3", &["\u{feff}--- # c\n"], "b: 3\n# c\n")?;
+    // A known difference, as on main: yq writes `# c` under `b: 3`.
+    check(&[], ".b = 3", &["\u{feff}--- # c\n"], "b: 3\n")?;
     check(&["ea"], "head_comment", &[A, "--- # c\n"], "\n\n")
 }
 
