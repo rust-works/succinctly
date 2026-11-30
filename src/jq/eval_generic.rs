@@ -11031,7 +11031,7 @@ impl<V: DocumentValue> GenericResult<V> {
                 on_value(out)?;
                 stats.count = 1;
                 stats.last_was_falsy = owned.is_falsy();
-                stats.any_truthy = owned_is_match::<S>(&owned, stats.last_was_falsy);
+                stats.any_truthy = !stats.last_was_falsy;
             }
             Self::OneCursor(c) => {
                 // Stream directly from cursor using DocumentCursor trait
@@ -11058,7 +11058,7 @@ impl<V: DocumentValue> GenericResult<V> {
                     owned.stream_json(out, indent, sort_keys, numbers)?;
                     on_value(out)?;
                     stats.last_was_falsy = owned.is_falsy();
-                    stats.any_truthy |= owned_is_match::<S>(&owned, stats.last_was_falsy);
+                    stats.any_truthy |= !stats.last_was_falsy;
                 }
                 stats.count = vs.len();
             }
@@ -11322,7 +11322,7 @@ impl<V: DocumentValue> GenericResult<V> {
                 on_value(out)?;
                 stats.count = 1;
                 stats.last_was_falsy = owned.is_falsy();
-                stats.any_truthy = owned_is_match::<S>(&owned, stats.last_was_falsy);
+                stats.any_truthy = !stats.last_was_falsy;
             }
             Self::OneCursor(c) => {
                 // Stream directly from cursor using DocumentCursor trait.
@@ -11357,7 +11357,7 @@ impl<V: DocumentValue> GenericResult<V> {
                     owned.stream_yaml(out, indent, sort_keys)?;
                     on_value(out)?;
                     stats.last_was_falsy = owned.is_falsy();
-                    stats.any_truthy |= owned_is_match::<S>(&owned, stats.last_was_falsy);
+                    stats.any_truthy |= !stats.last_was_falsy;
                 }
                 stats.count = vs.len();
             }
