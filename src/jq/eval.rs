@@ -1699,6 +1699,8 @@ pub mod alias_identity {
         merged_by_member: std::collections::HashMap<Vec<u8>, usize>,
         /// Every proper prefix of a member's position.
         merged_prefixes: std::collections::HashSet<Vec<u8>>,
+        /// The document as read, before any stage of the filter wrote to it (#8139).
+        pristine: Option<OwnedValue>,
     }
 
     impl AliasTable {
@@ -1740,7 +1742,15 @@ pub mod alias_identity {
                 merged: Vec::new(),
                 merged_by_member: std::collections::HashMap::new(),
                 merged_prefixes: std::collections::HashSet::new(),
+                pristine: None,
             }
+        }
+
+        /// Records the document as read (#8139): a slice is collapsed only in a write over it.
+        #[must_use]
+        pub fn with_pristine(mut self, pristine: OwnedValue) -> Self {
+            self.pristine = Some(pristine);
+            self
         }
 
         /// Adds the merged members of the document (#6785): a write through one lands on the
@@ -2063,6 +2073,11 @@ pub mod alias_identity {
         /// `del()`, whose single-path walker must not receive several
         /// paths and whose effect does not accumulate anyway.
         pub fan_out_iterate: bool,
+        /// Collapse a slice whose member the path leaves through an alias
+        /// ([`collapse_slice_member`], #8139). Off for `|=` with a body that
+        /// itself writes, whose nested write yq does not carry to the anchor
+        /// (`.s[0:1][0] |= select(. == 1) |= 8` over `s: [*x]` leaves `x`).
+        pub collapse_slices: bool,
     }
 
     impl Redirect {
@@ -2071,12 +2086,14 @@ pub mod alias_identity {
         pub(crate) const THROUGH: Self = Self {
             through_terminal: false,
             fan_out_iterate: true,
+            collapse_slices: true,
         };
         /// `del()`, `setpath`, `delpaths`: through-writes only, one path in,
         /// one path out.
         pub(crate) const SINGLE: Self = Self {
             through_terminal: false,
             fan_out_iterate: false,
+            collapse_slices: true,
         };
     }
 
@@ -2149,7 +2166,7 @@ pub mod alias_identity {
                     // #8139: a member of a slice's result is a copy, but a path that goes on
                     // through an alias or a merged member inside it reaches the anchored node.
                     if let Some(collapsed) =
-                        collapse_slice_member(&components, i, &prefix, doc, table, opts)
+                        collapse_slice_member(&components, i, &prefix, doc, table, opts, hops)
                     {
                         for path in collapsed {
                             redirect_components(path, doc, table, opts, hops, out);
@@ -2218,8 +2235,16 @@ pub mod alias_identity {
         doc: &OwnedValue,
         table: &AliasTable,
         opts: Redirect,
+        hops: usize,
     ) -> Option<Vec<Vec<Expr>>> {
-        if NO_SLICE_COLLAPSE.with(std::cell::Cell::get) {
+        // yq writes nothing through a slice taken through an alias (`.v[0:1][0].a = 5` over
+        // `r: &r [*x]` / `v: *r`), nor in a document an earlier stage wrote to
+        // (`.s += [{"a": 0}] | .s[1:][0].a = 5`), whose nodes are rebuilt (#8139).
+        if hops > 0
+            || !opts.collapse_slices
+            || NO_SLICE_COLLAPSE.with(std::cell::Cell::get)
+            || !table.pristine.as_ref().is_some_and(|p| p.identical(doc))
+        {
             return None;
         }
         let mut node = Some(doc);
@@ -2264,7 +2289,6 @@ pub mod alias_identity {
                 rest,
                 doc,
                 table,
-                opts,
             ) {
                 return None;
             }
@@ -2296,7 +2320,7 @@ pub mod alias_identity {
     }
 
     /// Whether `rest`, walked from the slice member `node` at `position`, passes through an alias
-    /// position (before its last step, or at it where `opts` redirects a terminal alias) or
+    /// position before its last step or
     /// reaches a merged member: the point where yq's walk leaves the slice's copy for the
     /// document's own node, as [`redirect_components`] decides for a path with no slice.
     fn leaves_copy(
@@ -2305,7 +2329,6 @@ pub mod alias_identity {
         rest: &[Expr],
         doc: &OwnedValue,
         table: &AliasTable,
-        opts: Redirect,
     ) -> bool {
         for i in 0..=rest.len() {
             if i > 0 {
@@ -2330,7 +2353,7 @@ pub mod alias_identity {
                     return true;
                 }
             }
-            if (i < rest.len() || opts.through_terminal)
+            if i < rest.len()
                 && table
                     .anchor_for(&position)
                     .is_some_and(|def| same_node(doc, &position, def))
@@ -2668,16 +2691,19 @@ pub mod alias_identity {
     pub(crate) struct Redirect {
         pub through_terminal: bool,
         pub fan_out_iterate: bool,
+        pub collapse_slices: bool,
     }
 
     impl Redirect {
         pub(crate) const THROUGH: Self = Self {
             through_terminal: false,
             fan_out_iterate: true,
+            collapse_slices: true,
         };
         pub(crate) const SINGLE: Self = Self {
             through_terminal: false,
             fan_out_iterate: false,
+            collapse_slices: true,
         };
     }
 
@@ -43562,6 +43588,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             through_terminal: is_alias_sensitive_assign(filter_expr)
                 && !assigns_to_its_own_target(filter_expr),
             fan_out_iterate: true,
+            collapse_slices: !is_alias_sensitive_assign(filter_expr),
         },
     );
     let pre = alias_identity::active().then(|| result.clone());
@@ -180338,6 +180365,7 @@ mod tests {
             let terminal = alias_identity::Redirect {
                 through_terminal: true,
                 fan_out_iterate: true,
+                collapse_slices: false,
             };
             assert_eq!(redirected(".b", &doc, terminal), vec![vec!["a"]]);
             // Paths off the alias positions are untouched.

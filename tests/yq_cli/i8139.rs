@@ -86,8 +86,6 @@ fn test_write_through_an_alias_member_of_a_slice_reaches_the_anchor_8139() -> Re
         // An alias one index below a plain member, counted from the back.
         (".w[0:1][0][-1].a = 9", DOC, &[], &a9),
         (".s[0:1][0]?.a = 9", DOC, &[], &a9),
-        // An update whose body writes below its target.
-        (".s[0:1][0] |= (.a = 9)", DOC, &[], &a9),
         // An iteration whose every member reaches an anchor.
         (".s[0:1][].a = 5", DOC, &[], &a5),
         (".s[1:2][].y.n.m = 7", DOC, &[], &m7),
@@ -150,8 +148,9 @@ fn test_write_through_a_merged_member_of_a_slice_reaches_the_source_8139() -> Re
 /// renames and creates nothing, where yq renames (or creates and renames) the anchor's member; an
 /// iteration that is not right after the slice, or takes a member that stays in the copy, writes
 /// nothing, where yq writes the members that reach an anchor; a `del` with an iteration after the
-/// slice deletes nothing; an update of the slice itself whose body writes through a member
-/// writes nothing; and a `del` of a comma of paths through a slice deletes only the plain paths.
+/// slice deletes nothing; an update whose body itself writes, and a write after an earlier stage
+/// wrote to the document, write nothing through the slice; and a `del` of a comma of paths through
+/// a slice deletes only the plain paths.
 #[test]
 fn test_rename_mixed_iteration_and_comma_delete_keep_their_answer_8139() -> Result<()> {
     // yq: `x: &x {}`.
@@ -168,6 +167,15 @@ fn test_rename_mixed_iteration_and_comma_delete_keep_their_answer_8139() -> Resu
         ("del(.s[0:1][].a)", DOC, &[], DOC),
         // yq: `x` holds `a: 9`.
         (".s[0:1] |= (.[0].a = 9)", DOC, &[], DOC),
+        (".s[0:1][0] |= (.a = 9)", DOC, &[], DOC),
+        // yq: `x` holds `a: 5`.
+        (".s[0:1][0].a |= (. = 5)", DOC, &[], DOC),
+        (
+            ".t.n = 1 | .s[0:1][0].a = 5",
+            DOC,
+            &[],
+            &with_x("  a: 1\n  n: 1\n"),
+        ),
         ("del(.s[0:1][0].a, .t.n)", DOC, &[], &only_n),
     ])
 }
@@ -190,4 +198,34 @@ fn test_jq_write_through_a_slice_is_unchanged_8139() -> Result<()> {
         })?;
     assert_eq!(String::from_utf8(output.stdout)?, "{\"s\":[{\"a\":5}]}\n");
     Ok(())
+}
+
+/// Where yq writes nothing through the slice, as here: a slice taken through an alias of a
+/// sequence, a slice in a document an earlier stage rebuilt, and an update whose body writes again
+/// (#8208 review rows).
+#[test]
+fn test_writes_yq_does_not_carry_to_the_anchor_change_nothing_8139() -> Result<()> {
+    const D11: &str = "x: &x {a: {b: 1}}\ns: [*x]\nr: &r [*x]\nv: *r\n";
+    const D13: &str = "x: &x {a: 1}\ns: &s [*x, {a: 5}]\nw: *s\nt: {n: 1}\n";
+    const D7: &str = "s: [&x {a: 1}, *x, {a: 2}]\nt: *x\n";
+    const D7_ADDED: &str = "s: [&x {a: 1}, *x, {a: 2}, {a: 0}]\nt: *x\n";
+    const D6: &str = "x: &x 1\ns: [*x, 2, *x]\nt: {n: 1}\n";
+    check(&[
+        (".v[0:1][0].a.b = 5", D11, &[], D11),
+        (".v[0:1][0].a.b |= . + 1", D11, &[], D11),
+        ("del(.v[0:1][0].a.b)", D11, &[], D11),
+        (".w[0:1][0].a = 5", D13, &[], D13),
+        (".w[0:1][0].a = .x.a + 10", D13, &[], D13),
+        ("del(.w[0:1][0].a)", D13, &[], D13),
+        (
+            "(.w[0:1][0].a, .x.a) |= . + 1",
+            D13,
+            &[],
+            "x: &x {a: 2}\ns: &s [*x, {a: 5}]\nw: *s\nt: {n: 1}\n",
+        ),
+        (".s += [{\"a\": 0}] | .s[1:][0].a = 5", D7, &[], D7_ADDED),
+        (".s += [{\"a\": 0}] | del(.s[1:][0].a)", D7, &[], D7_ADDED),
+        (".s += [{\"a\": 0}] | .s[1:2][0].y.a = 5", D7, &[], D7_ADDED),
+        (".s[0:1][0] |= select(. == 1) |= 8", D6, &[], D6),
+    ])
 }

@@ -11621,9 +11621,11 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // an alias (`.b.p = 9` on `b: *x`) lands on the anchor's node and every
     // alias slot follows -- see `jq::alias_identity`. Same gate as the sync
     // context above: nothing is installed for a read or an alias-free document.
-    let mut alias_identity_guard = alias_sync_ctx.as_ref().map(|(_, groups, merged)| {
+    let mut alias_identity_guard = alias_sync_ctx.as_ref().map(|(pristine, groups, merged)| {
         alias_identity::enter(
-            alias_identity::AliasTable::from_groups(groups.clone()).with_merged(merged.clone()),
+            alias_identity::AliasTable::from_groups(groups.clone())
+                .with_merged(merged.clone())
+                .with_pristine(pristine.clone()),
         )
     });
     // #4856: a query that is itself a `,` is answered branch by branch (see
