@@ -18657,6 +18657,51 @@ mod tests {
         assert!(!reads_alike_with_no_header(b"# \xff\nb: 2\n", true));
     }
 
+    /// #8178: shapes the no-header reading mangles, which keep the header route.
+    #[test]
+    fn test_later_file_shapes_kept_on_the_header_route_8178() {
+        assert!(!reads_alike_with_no_header(b"# h\n- # c\n  1\n", true));
+        assert!(!reads_alike_with_no_header(b"-\t#c\n", true));
+        assert!(reads_alike_with_no_header(b"# h\n- 1 # c\n", true));
+        assert!(reads_alike_with_no_header(b"# h\n-# c\n", true));
+        for repeat in [
+            "b: 2\nb: 3\n",
+            "b: |\n&a b: 2\n",
+            "!!str b: 1\n\"b\": 2\n",
+            "'b':\nb:\t1\n",
+            "b: 1\n---\nc: 1\nc: 2\n",
+        ] {
+            assert!(may_repeat_a_root_key(repeat.as_bytes()), "{repeat:?}");
+        }
+        for once in [
+            "b: 2\nc: 3\n",
+            "b: 2\n---\nb: 3\n",
+            "b:\n  c: 1\n  c: 2\n",
+            "# b: 1\nb: 2\n- b: 1\n%b: 1\n",
+            "b\nb\n",
+            "",
+        ] {
+            assert!(!may_repeat_a_root_key(once.as_bytes()), "{once:?}");
+        }
+        assert!(may_repeat_a_root_key(b"b: \xff\n"));
+        for marked in [
+            "--- |\n# c\n",
+            "# h\n\n--- !!str x\n",
+            "%YAML 1.1\n---\t5\n",
+        ] {
+            assert!(
+                starts_with_content_on_a_marker(marked.as_bytes()),
+                "{marked:?}"
+            );
+        }
+        for unmarked in ["---\n5\n", "--- # c\n5\n", "5\n", "---|\n", "", "# c\n"] {
+            assert!(
+                !starts_with_content_on_a_marker(unmarked.as_bytes()),
+                "{unmarked:?}"
+            );
+        }
+    }
+
     /// #5357: the reader reports a dropped mark for YAML that still holds a document, and only then.
     #[test]
     fn test_the_reader_reports_a_dropped_bom_5357() {

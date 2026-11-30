@@ -686,6 +686,7 @@ These shapes still differ from yq after a mark, each captured from v4.53.3:
   The head comment of a scalar or flow-collection document that has two blocks (`# l1` / blank / `# l2` / `5`) is `l1# l2` in yq and the two blocks with their blank line here.
   A scalar root writes no head comment through yq's encoder, and since #7089 none here: `# lead` / `5` is `5` under `-P .`, `.a = 1` over it and `. = 6` over a scalar, a mapping or a sequence root, as in yq, while `.` prints none either and `head_comment` reads `lead`.
   `--unwrapScalar=false` prints the scalar as the node it is, head comment included, in yq and since [#8178](https://github.com/rust-works/succinctly/issues/8178) here: `# lead` / `5` and `. = 6` over it.
+  A scalar that starts on its `---` line (`--- |`, `--- !!str x`) keeps the old answer, and `ea -i` writes that head comment where yq's bytes differ elsewhere.
   Still different: a collection built from the scalar root keeps the comment in yq (`[.]` over `# lead` / `5` is `# lead` / `- 5`, here `- 5`), a comment-only document written into a collection (`# lead` alone, `.a = 1`: yq prints no comment), and a `null` root merged into a mapping (`. * {"z": 1}`: yq keeps it).
 - A first document written on its marker line (`--- # c`, `--- !!map`, `--- |`) is not read as yq reads it: `--- # c` / `a: 1` prints `# c` / `a: 1` in yq, `--- !!map` / `a: 1` prints `!!map` / `a: 1`, and `--- |` / `  x` is a parse error here.
 - `%YAML 1.2` as the first line is an error in yq (`found incompatible YAML document`), and is read here.
@@ -7864,7 +7865,7 @@ A later file with content is read with no header too, so its leading blank lines
 
 Still different:
 - A later file's `---` / `---` is one document, where yq reads two, so `yq ea -N .` over `a: 1` and that file prints `a: 1` and two blank lines, and `succinctly yq` prints `a: 1`.
-- A later file whose content follows a second `---`, a `...` line or an indented `---`, or that holds a merge key (`<<`), is still printed as a first file's header would be.
+- A later file whose content follows a second `---`, a `...` line or an indented `---`, that holds a merge key (`<<`) or may name a root key twice, or whose first sequence item has a comment after its `- `, is still printed as a first file's header would be: the reading with no header changes the documents of the first two, and drops or reorders the comments of the others.
   So is one with a blank line ahead of its content under `--unwrapScalar=false`, where that line stands in for the one yq prints for an earlier document with no content (below): `yq ea -N --unwrapScalar=false .` over `a: 1` and a blank line and `b: 2` prints no blank line, and `succinctly yq` keeps it.
 - A comment beside a later file's `---` above content is lost, as it was: `yq ea -N .` over `a: 1` and `--- # c` / `b: 2` prints `# c` above `b: 2`.
 - A later file's `---` document is not read this way when the file ends a line in a lone `\r` or a Unicode line break (U+0085, U+2028, U+2029), or holds a character yq's reader refuses: such a file is read as a first file would be, where yq reads what follows the break or fails.

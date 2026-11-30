@@ -239,3 +239,47 @@ fn shapes_that_keep_their_route_8178() -> Result<()> {
         "a: 1\nb: 9\nt\n\n",
     )
 }
+
+/// Shapes the no-header reading would mangle keep the header route, which gives yq's answer: a
+/// first sequence item with a comment after its `- `, a root key named twice, and a lone `---`
+/// document with a byte-order mark in a comment (#8154's route).
+#[test]
+fn shapes_the_no_header_reading_mangles_keep_their_route_8178() -> Result<()> {
+    check(
+        &["ea", "-N"],
+        ".",
+        &[A, "# h\n- # c\n  1\n"],
+        "a: 1\n# h\n# c\n- 1\n",
+    )?;
+    check(
+        &["ea", "-N"],
+        ".",
+        &[A, "# h\nb: 2\nb: 3\n"],
+        "a: 1\n# h\nb: 2\nb: 3\n",
+    )?;
+    check(
+        &["ea", "-N"],
+        ".",
+        &[A, "# h\nb: |\n&a b: 2\n"],
+        "a: 1\n# h\nb: \"\"\n&a b: 2\n",
+    )?;
+    check(&["ea"], ".", &[A, "# c\u{feff}\n---\n"], "a: 1\n---\n\n")
+}
+
+/// A scalar that starts on its document's `---` line keeps its head comment out under
+/// `--unwrapScalar=false`, as before, so no comment is printed twice. yq's answers.
+#[test]
+fn a_scalar_on_its_marker_line_is_unchanged_8178() -> Result<()> {
+    check(
+        &["-N", "--unwrapScalar=false"],
+        ".",
+        &["\u{feff}--- |\n# c\n"],
+        "\"\"\n# c\n",
+    )?;
+    check(
+        &["ea", "-N", "--unwrapScalar=false"],
+        ".",
+        &[A, "--- |\n# c\n"],
+        "a: 1\n\"\"\n# c\n",
+    )
+}
