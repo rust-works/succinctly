@@ -1520,9 +1520,12 @@ through these steps before cleaning up.
    Compare their sections (`readelf -SW`) and symbols (`nm -n`).
 7. **Counters and placement.**
    - Linux: `perf stat -r 5 -e cycles,instructions,branch-misses,L1-icache-load-misses,iTLB-load-misses`
-     on both. terminus is a WSL2 VM (`uname -r` ends in `microsoft-standard-WSL2`) with no `perf`
-     installed; installing it changes a shared box, so ask its owner, and WSL2 may not expose the
-     hardware counters at all. `valgrind --tool=cachegrind --cache-sim=yes` runs there. It simulates
+     on both. terminus is a WSL2 VM (`uname -r` ends in `microsoft-standard-WSL2`) whose guest
+     does expose the hardware counters, but there is no system `perf` and no root to install one.
+     Use `~/.local/bin/perf`, a 6.18.0 build with no libelf (`perf stat` works; `perf record`
+     cannot resolve symbols), built for this in 2026-11. At `perf_event_paranoid` 2, add `:u` to
+     each event, and `perf list` names Zen 4's own events (`ic_*`, `op_cache_*`, `bp_*`) for the
+     op cache and the branch predictor. `valgrind --tool=cachegrind --cache-sim=yes` simulates
      I1, D1 and LL misses at each binary's real addresses, but not the op cache or the branch
      predictor.
    - macOS: `xcrun xctrace record --template "CPU Counters" --launch -- <binary> jq ...`.
