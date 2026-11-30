@@ -25904,7 +25904,8 @@ enum YqListStage<'a> {
     /// stage runs per node as before.
     MetaEmpty,
     /// An update `L |= R` over a list of several entries that all carry `EvaluateTogether`, where
-    /// `L` has at most one target per entry ([`update_together`], #8136): real yq's
+    /// `L` has at most one target per entry ([`update_together`], #8136), or targets that follow
+    /// one another entry by entry (#8209): real yq's
     /// `assignUpdateOperator` resolves `L` over the whole list, then runs `R` at each target from
     /// the last to the first and raises the first error it meets, the last target's.
     Update,
@@ -26108,15 +26109,21 @@ fn yq_list_stage_over(
                 }
                 // #8136: an update with at most one target per entry and no effect in it, whose
                 // entries are run in yq's order only to pick the error it raises; one entry has no
-                // other order. A left side with several targets in an entry keeps the per-document
-                // route: within an entry the targets still run first to last, so the last entry's
-                // first target would raise where yq raises its last one. Nor before a `del()` the
-                // walk places, which reads the writes before it over the documents themselves
-                // ([`written_in_place`]), nor in a pipe any stage of which may have an effect
-                // ([`update_order_is_seen`]): a later `halt` would end the run before the error.
-                Expr::Update { path, .. }
+                // other order. #8209: or several targets per entry, where an entry's own update
+                // raises its last failing target's error ([`yq_update_runs_targets_last_first`](super::eval::yq_update_runs_targets_last_first))
+                // and `L` holds no union, which yq runs branch by branch over every entry (`(.a,
+                // .b)` is each entry's `.a` before any `.b`), so the entries' targets follow one
+                // another. Nor before a `del()` the walk places, which reads the writes before it
+                // over the documents themselves ([`written_in_place`]), nor in a pipe any stage of
+                // which may have an effect ([`update_order_is_seen`]): a later `halt` would end the
+                // run before the error.
+                Expr::Update { path, filter }
                     if several
-                        && super::eval::yields_at_most_one_value(path)
+                        && (super::eval::yields_at_most_one_value(path)
+                            || (super::eval::yq_update_runs_targets_last_first(path, filter)
+                                && !crate::jq::walk::any_subexpr(path, &mut |e| {
+                                    matches!(e, Expr::Comma(_))
+                                })))
                         && !stages.iter().any(update_order_is_seen)
                         && !stages[i + 1..].iter().any(|later| {
                             matches!(later, Expr::Builtin(Builtin::Del(target))
@@ -27135,7 +27142,7 @@ fn has_an_effect(path: &Expr) -> bool {
 /// entries in (#8136): it has an effect ([`has_an_effect`]: `halt` after the update would answer
 /// before the error, `debug` before it would print for documents main never reached), or it calls a
 /// function of the program's own, whose body may.
-fn update_order_is_seen(stage: &Expr) -> bool {
+pub(crate) fn update_order_is_seen(stage: &Expr) -> bool {
     has_an_effect(stage)
         || crate::jq::walk::any_subexpr(stage, &mut |e| {
             matches!(e, Expr::FuncCall { .. } | Expr::DefCall { .. })
@@ -27152,7 +27159,9 @@ fn update_order_is_seen(stage: &Expr) -> bool {
 ///
 /// Each entry still runs the update on its own, once, as the per-document pipe ran it, but from the
 /// last entry to the first, stopping at the first that raises; the outputs keep the entries' order.
-/// `L` has at most one target in an entry ([`yq_list_stage`]), so that order is yq's.
+/// `L` has at most one target in an entry, or targets that follow one another entry by entry, each
+/// entry's own update raising its last failing target's error (#8209, [`yq_list_stage`]), so that
+/// order is yq's.
 /// Since yq resolves `L` over every entry before it runs a right side, a stage at a time, an error
 /// of `L` wins: on that path alone, for each stage of `L` in turn, each entry up to the one that
 /// raised runs `L`'s stages so far `|= .`, whose right side cannot raise, and the first error is

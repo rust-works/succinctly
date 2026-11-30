@@ -43772,12 +43772,29 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 result = OwnedValue::Null;
                 untouched = false;
             }
-            Err(escape) => {
-                return match escape {
-                    EvalEscape::Error(_) if optional => QueryResult::None,
-                    other => other.into(),
-                };
+            Err(EvalEscape::Error(_)) if optional => return QueryResult::None,
+            // #8209: yq runs the filter at the targets from the last to the first, so the error it
+            // raises is the last failing target's. Only on this error path, and only where the
+            // targets can be named again in yq's order with nothing to observe the second run.
+            Err(EvalEscape::Error(first))
+                if S::TAG == EvalTag::Yq
+                    && !skip_absent_paths
+                    && pre.is_none()
+                    && yq_update_runs_targets_last_first(path_expr, filter_expr) =>
+            {
+                let base = positioned.then_some(base.as_slice());
+                return QueryResult::Error(
+                    yq_last_failing_target::<W, S>(
+                        path_expr,
+                        filter_expr,
+                        &input,
+                        scalar_noop,
+                        base,
+                    )
+                    .unwrap_or(first),
+                );
             }
+            Err(escape) => return escape.into(),
         }
     }
     if let Some(pre) = &pre {
@@ -43797,6 +43814,86 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
 
     QueryResult::Owned(result)
+}
+
+/// Whether a yq `L |= R` that raised may be asked again for the error real yq raises (#8209):
+/// `L`'s paths come in yq's order of targets ([`yq_targets_in_path_order`]), `R` reads no `parent`
+/// (whose snapshot is the document before any write), and neither has an effect or calls a
+/// function of the program's own ([`update_order_is_seen`](super::eval_generic::update_order_is_seen)),
+/// so running them a second time shows nothing but the error. Allocation-free.
+pub(crate) fn yq_update_runs_targets_last_first(path_expr: &Expr, filter_expr: &Expr) -> bool {
+    yq_targets_in_path_order(path_expr)
+        && !reads_parent(filter_expr)
+        && !super::eval_generic::update_order_is_seen(path_expr)
+        && !super::eval_generic::update_order_is_seen(filter_expr)
+}
+
+/// Whether `path()` names `path_expr`'s targets in the order real yq resolves them (#8209). yq
+/// runs a union branch by branch over the whole list its left side hands it, so `.[] | (.x, .y)`
+/// is every `.x` before any `.y`, where `path()` interleaves them; a union is in order only where
+/// every stage before it gives at most one value. Allocation-free.
+fn yq_targets_in_path_order(path_expr: &Expr) -> bool {
+    let has_union = |expr: &Expr| any_subexpr(expr, &mut |e| matches!(e, Expr::Comma(_)));
+    match unwrap_paren(path_expr) {
+        Expr::Comma(branches) => branches.iter().all(yq_targets_in_path_order),
+        Expr::Pipe(stages) => stages.iter().enumerate().all(|(at, stage)| {
+            yq_targets_in_path_order(stage)
+                && (!has_union(stage) || stages[..at].iter().all(yields_at_most_one_value))
+        }),
+        Expr::Optional(inner) => yq_targets_in_path_order(inner),
+        other => !has_union(other),
+    }
+}
+
+/// The error real yq raises for `L |= R` over `input` once the forward write has raised (#8209).
+///
+/// yq's `assignUpdateOperator` resolves `L` first, then runs `R` at each target from the last to
+/// the first, each over the document the later targets have already written, and returns the
+/// first error it meets: `(.a, .b) |= error(.)` over `a: 1` / `b: 2` raises `2`, and
+/// `.y[] |= ((. == 8) // error(parent.q))` over `y: {p: 7, q: 8}` sees `q` already written.
+/// Captured against yq v4.53.3. This replays that walk over a fresh copy of `input`, one concrete
+/// path at a time; `None` (the forward error stands) when `L` has fewer than two targets, its
+/// paths cannot be spelled out, or no target raises on the way back.
+fn yq_last_failing_target<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    path_expr: &Expr,
+    filter_expr: &Expr,
+    input: &StandardJson<'_, W>,
+    scalar_noop: ScalarNoop,
+    base: Option<&[OwnedValue]>,
+) -> Option<EvalError> {
+    let mut doc = to_owned::<S, _>(input).ok()?;
+    let targets = concrete_update_paths::<S>(path_expr, &doc)?;
+    if targets.len() < 2 {
+        return None;
+    }
+    let mut untouched = true;
+    for path in targets.iter().rev() {
+        let pos = base.map(|base| UpdatePos {
+            path: base.to_vec(),
+            base_len: base.len(),
+            pre: None,
+            shares_pre: false,
+        });
+        let outcome = if untouched && is_root_path(path) {
+            update_root_with_filter::<S>(&mut doc, filter_expr, pos.as_ref(), Reentry::Proven, None)
+        } else {
+            update_path_with_deletes::<S>(
+                &mut doc,
+                path,
+                filter_expr,
+                false,
+                scalar_noop,
+                pos.as_ref(),
+                None,
+            )
+        };
+        match outcome {
+            Ok(wrote) => untouched &= !wrote,
+            Err(EvalEscape::Error(e)) if !e.is_update_collapse() => return Some(e),
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 /// Evaluate `value_expr` once, keeping every output instead of collapsing
