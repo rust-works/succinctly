@@ -3685,7 +3685,9 @@ fn stream_yaml_sort_keys_alias_fallback<W: Write>(
         for (result, comments) in results {
             // Mirrors the DOM `else` branch's own identical truthiness
             // accumulation for `--exit-status` (#178).
-            *any_truthy |= !matches!(&result, OwnedValue::Null | OwnedValue::Bool(false));
+            // #8181: yq's rule reads the node's tag and spelling, which the tree holds.
+            // A YAML route: it prints an alias as one.
+            *any_truthy |= !jq::yq_result_no_match(&result, comments.meta(), true);
             let separator = first_result_in_doc.then_some(DocSeparatorArgs {
                 doc_streamed: &mut *doc_streamed,
                 no_doc: output_config.no_doc,
@@ -18016,7 +18018,11 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                         // --eval-all arm above).
                         let split_separator =
                             split_doc_state.write_separator(&mut buf_writer, &output_config)?;
-                        any_truthy |= !matches!(result, OwnedValue::Null | OwnedValue::Bool(false));
+                        any_truthy |= !jq::yq_result_no_match(
+                            result,
+                            comments.meta(),
+                            args.output_format == OutputFormat::Yaml,
+                        );
                         let separator = split_separator.or_else(|| {
                             defer_to_nul_check.then_some(DocSeparatorArgs {
                                 doc_streamed: &mut any_doc_output_this_file,
@@ -18321,7 +18327,11 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                     // first precedence.
                     let split_separator =
                         split_doc_state.write_separator(&mut writer, &file_output_config)?;
-                    any_truthy |= !matches!(&result, OwnedValue::Null | OwnedValue::Bool(false));
+                    any_truthy |= !jq::yq_result_no_match(
+                        &result,
+                        comments.meta(),
+                        args.output_format == OutputFormat::Yaml,
+                    );
                     let separator = split_separator.or_else(|| {
                         (defer_to_nul_check && first_result_in_doc).then_some(DocSeparatorArgs {
                             doc_streamed: &mut any_yaml_doc_output,

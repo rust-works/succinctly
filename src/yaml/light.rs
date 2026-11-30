@@ -37,7 +37,7 @@ use super::scalar::{
     could_be_null_or_bool, is_non_specific_tag, is_overflowed_int_literal,
     is_preservable_float_literal, is_spelled_int, is_zero_padded_with_8_or_9,
     preservable_float_literal_text, resolve_plain, resolve_plain_sourced, resolve_tagged,
-    whole_float_as_int, ResolvedScalar,
+    whole_float_as_int, yq_tagged_no_match, ResolvedScalar,
 };
 use super::{starts_inline_seq_entry, starts_seq_entry};
 use crate::text::stream_region::{RegionGuard, StreamRegion};
@@ -9859,31 +9859,16 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
     fn is_yq_no_match(&self, aliases_kept: bool) -> bool {
         // yq v4.53.3 `printNode`: a match is a node whose tag is not `!!null` and that is not a
         // `!!bool` whose text is `false` (#8181).
-        let core_tag = |tag: &str| -> Option<&'static str> {
-            let name = tag
-                .strip_prefix("!<tag:yaml.org,2002:")
-                .and_then(|rest| rest.strip_suffix('>'))
-                .or_else(|| tag.strip_prefix("!!"))?;
-            match name {
-                "null" => Some("null"),
-                "bool" => Some("bool"),
-                _ => None,
-            }
-        };
         match self.value() {
             YamlValue::Null => self
                 .explicit_tag_at(None)
-                .map_or(true, |tag| core_tag(tag) == Some("null")),
+                .map_or(true, |tag| yq_tagged_no_match("", tag).unwrap_or(false)),
             YamlValue::String(s) => {
                 let Ok(text) = s.as_str() else {
                     return false;
                 };
                 match self.explicit_tag_at(None) {
-                    Some(tag) => match core_tag(tag) {
-                        Some("null") => true,
-                        Some(_) => &*text == "false",
-                        None => false,
-                    },
+                    Some(tag) => yq_tagged_no_match(&text, tag).unwrap_or(false),
                     None => {
                         s.is_unquoted()
                             && could_be_null_or_bool(&text)

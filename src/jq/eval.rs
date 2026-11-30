@@ -30218,8 +30218,8 @@ static YQ_NODE_MATCH_RULE: core::sync::atomic::AtomicU8 = core::sync::atomic::At
 const YQ_NODE_RULE_OFF: u8 = 0;
 /// yq's rule, [`DocumentCursor::is_yq_no_match`].
 const YQ_NODE_RULE_ON: u8 = 1;
-/// yq's rule, except that an alias node printed as YAML keeps the value's truthiness.
-const YQ_NODE_RULE_ON_ALIAS_BY_VALUE: u8 = 2;
+/// yq's rule under `-i`, on a cursor that is no alias printed as YAML.
+const YQ_NODE_RULE_IN_PLACE: u8 = 2;
 
 /// Whether this run's `-e` reads each printed node by yq's rule
 /// ([`DocumentCursor::is_yq_no_match`]), set by the yq CLI before it evaluates (#8181).
@@ -30230,14 +30230,15 @@ const YQ_NODE_RULE_ON_ALIAS_BY_VALUE: u8 = 2;
 /// rule would then count that node as a match and let `-i` write a file yq leaves. Such a program
 /// keeps the value's truthiness, which counts fewer matches.
 ///
-/// `in_place`: yq's YAML encoder prints an alias node as `*name` and this prints its target, so
-/// under `-i` an alias that the rule would make a match writes text yq does not write; it keeps
-/// the value's truthiness there.
+/// `in_place`: where this prints a node with other text than yq, a match the rule adds writes a
+/// file with text yq does not write. yq's YAML encoder prints an alias node as `*name` and this its
+/// target, and a route that prints a value and its tree ([`yq_result_no_match`]) prints `!!bool no`
+/// as `false`; under `-i` both keep the value's truthiness.
 pub fn set_yq_node_match_rule(on: bool, in_place: bool) {
     let state = match (on, in_place) {
         (false, _) => YQ_NODE_RULE_OFF,
         (true, false) => YQ_NODE_RULE_ON,
-        (true, true) => YQ_NODE_RULE_ON_ALIAS_BY_VALUE,
+        (true, true) => YQ_NODE_RULE_IN_PLACE,
     };
     YQ_NODE_MATCH_RULE.store(state, core::sync::atomic::Ordering::Relaxed);
 }
@@ -30248,8 +30249,45 @@ pub fn set_yq_node_match_rule(on: bool, in_place: bool) {
 pub(crate) fn yq_cursor_no_match<C: DocumentCursor>(cursor: &C, aliases_kept: bool) -> bool {
     match YQ_NODE_MATCH_RULE.load(core::sync::atomic::Ordering::Relaxed) {
         YQ_NODE_RULE_OFF => cursor.is_falsy(),
-        YQ_NODE_RULE_ON_ALIAS_BY_VALUE if aliases_kept && cursor.is_alias() => cursor.is_falsy(),
+        YQ_NODE_RULE_IN_PLACE if aliases_kept && cursor.is_alias() => cursor.is_falsy(),
         _ => cursor.is_yq_no_match(aliases_kept),
+    }
+}
+
+/// [`yq_cursor_no_match`] for a result held as a value with the presentation of the node it came
+/// from (#8181), on a route that prints values and their trees (`--eval-all`, a write): its tag, its
+/// source spelling, and whether it is an alias. An alias printed as its target (`aliases_kept`
+/// false) keeps the value's truthiness: the tree does not hold the target's tag or spelling. So
+/// does every result under `-i` ([`set_yq_node_match_rule`]).
+pub fn yq_result_no_match(
+    value: &OwnedValue,
+    meta: &super::eval_generic::NodeMeta,
+    aliases_kept: bool,
+) -> bool {
+    let value_no_match = matches!(value, OwnedValue::Null | OwnedValue::Bool(false));
+    let state = YQ_NODE_MATCH_RULE.load(core::sync::atomic::Ordering::Relaxed);
+    if state != YQ_NODE_RULE_ON {
+        return value_no_match;
+    }
+    if matches!(
+        meta.anchor,
+        Some(super::eval_generic::AnchorMark::Aliases(_))
+    ) {
+        return !aliases_kept && value_no_match;
+    }
+    let text = match (meta.spelling(), value) {
+        (Some(spelling), _) => spelling,
+        (None, OwnedValue::Bool(false)) => "false",
+        (None, OwnedValue::String(s)) => s,
+        (None, _) => "",
+    };
+    match meta.tag() {
+        Some(tag) => crate::yaml::yq_tagged_no_match(text, tag).unwrap_or(false),
+        None => match value {
+            OwnedValue::Null => true,
+            OwnedValue::Bool(false) => text == "false",
+            _ => false,
+        },
     }
 }
 
