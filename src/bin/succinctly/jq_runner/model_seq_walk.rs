@@ -2,11 +2,11 @@
 //! (#7987, step 10a).
 //!
 //! [`ModelSeqWalk`] took the role of `jq_seq_reader`'s old byte-at-a-time walker (deleted in step
-//! 10b) on the model: the bytes of each source are read a block at a time, and jq 1.7.1's reader in its `--seq`
-//! mode ([`Session`]) reads them one `fgets` read at a time as they arrive, so a program that reads
-//! its first records reads only the bytes they are in, as jq does. Every value, fault and place is
-//! the model's, the end of the stream included, so the walk and the route that reads a stream whole
-//! ([`super::model_seq::walk_whole`]) have one decider.
+//! 10b) on the model: the bytes of each source are read a block at a time, and jq 1.7.1's reader in
+//! its `--seq` mode ([`Session`]) reads them one `fgets` read at a time as they arrive, so a
+//! program that reads its first records reads only the bytes they are in, as jq does. Every value,
+//! fault and place is the model's, the end of the stream included, so the walk and the route that
+//! reads a stream whole ([`super::model_seq::walk_whole`]) have one decider.
 //!
 //! It holds the bytes from the first one still needed on: the first value not yet taken, or the
 //! start of the read the reader last stood at a sync point in front of (a value it has not finished

@@ -19085,9 +19085,9 @@ fn halting_seq_stdin(args: &JqCommand) -> bool {
 
 /// A `--seq` stream read and walked as the `input` queue asks for its records (#7775): the bytes of
 /// each source are read a block at a time, and the reader model's walk
-/// ([`model_seq_walk::ModelSeqWalk`], #7987 step 10a) walks them, so the records the program reads, and the faults before them, are all that is read; and
-/// each record is taken out of the walk as it is handed on, so what is held is what jq's reader
-/// holds, however long the stream.
+/// ([`model_seq_walk::ModelSeqWalk`], #7987 step 10a) walks them, so the records the program reads,
+/// and the faults before them, are all that is read; and each record is taken out of the walk as it
+/// is handed on, so what is held is what jq's reader holds, however long the stream.
 struct WalkedSeqInputs {
     walk: Box<model_seq_walk::ModelSeqWalk>,
     /// The sources not yet read to their end, the one being read first.
@@ -25386,11 +25386,12 @@ mod tests {
         (seen, count() > before)
     }
 
-    /// Hold a lazy route's transcript to the eager route's, row for row. Where the lazy route left a
-    /// fault to the eager reader ([`noting_hand_off`]), the line and column of a parse error after the first are best
-    /// effort (E1; limitations.md, a fault whose region needs the next file's bytes, or that has no
-    /// sync point), so those two numbers alone are not compared there: every document, every message and every `(at ...)`
-    /// location still is, and so is everything through the first error.
+    /// Hold a lazy route's transcript to the eager route's, row for row. Where the lazy route left
+    /// a fault to the eager reader ([`noting_hand_off`]), the line and column of a parse error
+    /// after the first are best effort (E1; limitations.md, a fault whose region needs the next
+    /// file's bytes, or that has no sync point), so those two numbers alone are not compared there:
+    /// every document, every message and every `(at ...)` location still is, and so is everything
+    /// through the first error.
     #[track_caller]
     fn assert_reads_as_eager(
         lazy: &[String],
