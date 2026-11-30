@@ -413,23 +413,26 @@ fn match_rule_on_the_tree_routes_8181() -> Result<()> {
         assert_eq!(run.stderr, expected_stderr(*code), "{args:?} {files:?}");
     }
     // A `!!null` node is no match on the tree route too; yq prints its text (`x`), this `null`.
-    let run = run(
+    let null_run = run(
         &["-e", "--unwrapScalar=false", ".a", "f.yaml"],
         &[("f.yaml", "a: !!null x\n")],
     )?;
-    assert_eq!((run.code, run.stderr.as_str()), (Some(1), NO_MATCH));
+    assert_eq!(
+        (null_run.code, null_run.stderr.as_str()),
+        (Some(1), NO_MATCH)
+    );
     // A quoted scalar with an invalid escape handed to an encoder: an error and exit 1, as yq (whose
     // wording differs: it refuses the file as it reads it), and never a match.
-    let run = run(
+    let escape_run = run(
         &["-e", "-o", "props", ".a", "f.yaml"],
         &[("f.yaml", "a: \"x\\qy\"\n")],
     )?;
-    assert_eq!(run.code, Some(1), "{}", run.stderr);
-    assert_eq!(run.stdout, "");
+    assert_eq!(escape_run.code, Some(1), "{}", escape_run.stderr);
+    assert_eq!(escape_run.stdout, "");
     assert!(
-        !run.stderr.is_empty() && run.stderr != NO_MATCH,
+        !escape_run.stderr.is_empty() && escape_run.stderr != NO_MATCH,
         "{}",
-        run.stderr
+        escape_run.stderr
     );
     Ok(())
 }
