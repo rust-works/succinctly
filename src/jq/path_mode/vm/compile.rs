@@ -340,8 +340,8 @@ pub(super) struct Code {
     /// The functions compiled from prelude bodies, for tests that look at the program's own code.
     #[cfg(test)]
     pub prelude_funcs: Vec<u32>,
-    /// The resume addresses of the fork points of `[...]` and `reduce`, in ascending order: the
-    /// consumers that take every output of what they run, as the shipped evaluators' eager
+    /// The resume addresses of the fork points of `[...]`, `reduce` and `last`, in ascending
+    /// order: the consumers that take every output of what they run, as the shipped evaluators' eager
     /// `repeat` does (`Vm::repeat_is_eager`).
     pub collects: Vec<usize>,
 }
@@ -482,8 +482,8 @@ fn compile_moving<'e>(
 /// What the machine declines anywhere in a program, prelude bodies included: everything the
 /// path-mode interpreter declines (`declined_construct`: the shipped evaluator's own rewrites,
 /// the extensions it does not run), and on top of that the forms the machine does not run yet:
-/// the path forms (they need the path register in every fork point, #7977 step 8), and `last`,
-/// `?//` and the input builtins (step 7).
+/// the path forms (they need the path register in every fork point, #7977 step 8), `?//` and
+/// the input builtins (step 7).
 fn declined_anywhere(e: &Expr) -> bool {
     declined_construct(e).is_some() || not_yet_the_machines(e)
 }
@@ -495,8 +495,7 @@ fn not_yet_the_machines(e: &Expr) -> bool {
         Expr::Assign { .. }
         | Expr::Update { .. }
         | Expr::CompoundAssign { .. }
-        | Expr::AlternativeAssign { .. }
-        | Expr::LastExpr(_) => true,
+        | Expr::AlternativeAssign { .. } => true,
         Expr::AsPattern { patterns, .. }
         | Expr::Reduce { patterns, .. }
         | Expr::Foreach { patterns, .. } => patterns.len() != 1,
@@ -531,7 +530,6 @@ fn blocks_leaf(e: &Expr) -> bool {
         | Expr::Break(_)
         | Expr::Limit { .. }
         | Expr::FirstExpr(_)
-        | Expr::LastExpr(_)
         | Expr::NthExpr { .. }
         | Expr::Until { .. }
         | Expr::While { .. }
@@ -567,11 +565,11 @@ fn is_leaf(e: &Expr, wide: bool) -> bool {
 
 /// Whether `e` holds what a leaf may not ([`blocks_leaf`]). A `.[]` or `range(n)` counts only when
 /// it is not `collected`: when a consumer outside `e`, or one inside it that can stop early,
-/// could take fewer than all of its outputs. Inside `e`, a `[...]` collects its operand, and a
-/// `reduce` its source and update (it takes every output of each, keeping the update's last);
-/// a `reduce`'s init is not collected by it, as each of its outputs starts a fold that is one of
-/// the `reduce`'s outputs. `first`, `limit` and a label, which can stop what they run, are
-/// blocked outright.
+/// could take fewer than all of its outputs. Inside `e`, a `[...]` collects its operand, a
+/// `reduce` its source and update (it takes every output of each, keeping the update's last),
+/// and `last` its operand, as the `reduce` it is; a `reduce`'s init is not collected by it, as
+/// each of its outputs starts a fold that is one of the `reduce`'s outputs. `first`, `limit` and
+/// a label, which can stop what they run, are blocked outright.
 ///
 /// `wide: false` is step 1's rule, in which `.[]` and `range` always count; a test compares the
 /// two.
@@ -593,7 +591,9 @@ fn blocked_in_leaf(e: &Expr, collected: bool, wide: bool) -> bool {
             to: Some(_),
             step: None,
         } if collected && matches!(**from, Expr::Literal(Literal::Int(0))) => Visit::Descend,
-        Expr::Array(inner) if wide => found(blocked_in_leaf(inner, true, wide)),
+        Expr::Array(inner) | Expr::LastExpr(inner) if wide => {
+            found(blocked_in_leaf(inner, true, wide))
+        }
         Expr::Reduce {
             input: source,
             patterns,
@@ -1289,11 +1289,13 @@ impl<'e> Compiler<'_, 'e> {
             Expr::Error(None) => {
                 self.emit(Insn::Raise);
             }
-            // A call-free `[...]` or `reduce` takes every output of the generators it runs, so it
-            // is one leaf, `.[]` and `range` included (#7977 step 3): `Interp::eval` builds
-            // `[range(1e6)]` in one pass, where the machine's own code takes a fork point and a
-            // backtrack per element.
-            Expr::Array(_) | Expr::Reduce { .. } if self.wide && is_leaf(e, true) => {
+            // A call-free `[...]`, `reduce` or `last` takes every output of the generators it
+            // runs, so it is one leaf, `.[]` and `range` included (#7977 step 3): `Interp::eval`
+            // builds `[range(1e6)]` in one pass, where the machine's own code takes a fork point
+            // and a backtrack per element.
+            Expr::Array(_) | Expr::Reduce { .. } | Expr::LastExpr(_)
+                if self.wide && is_leaf(e, true) =>
+            {
                 self.leaf(e)?;
             }
             Expr::Error(Some(msg)) => {
@@ -1486,6 +1488,26 @@ impl<'e> Compiler<'_, 'e> {
             }
             Expr::Limit { n, expr: g } => self.prelude_call("_sp_limit", &[n, g])?,
             Expr::FirstExpr(g) => self.prelude_call("_sp_first", &[g])?,
+            // `gen_last_1`: jq 1.8.2's `last(g)`, which `succinctly jq` follows (#7518). It is
+            // 1.7.1's `reduce g as $item (null; $item)` but for a `g` with no output, which
+            // backtracks instead of answering the seed `null`. `g` runs from the entry value the
+            // fork point keeps, and its last output is answered in that value's place.
+            Expr::LastExpr(g) => {
+                let last = self.slot()?;
+                let found = self.slot()?;
+                self.emit(Insn::SetSlot(found, false));
+                let f = self.emit(Insn::Fork(0));
+                self.expr(g)?;
+                self.emit(Insn::Store(last));
+                self.emit(Insn::SetSlot(found, true));
+                self.emit(Insn::Backtrack);
+                self.code.collects.push(self.here());
+                self.patch(f);
+                let out = self.emit(Insn::JumpIfSet(found, 0));
+                self.emit(Insn::Backtrack);
+                self.patch(out);
+                self.emit(Insn::LoadMove(0, last));
+            }
             Expr::NthExpr { n, expr: g } => self.prelude_call("_sp_nth", &[n, g])?,
             Expr::Until { cond, update } => self.prelude_call("_sp_until", &[cond, update])?,
             Expr::While { cond, update } => {

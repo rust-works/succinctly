@@ -193,18 +193,18 @@ fn the_machine_is_on_unless_the_switch_is_0_7977() -> Result<()> {
 #[test]
 fn a_program_the_machine_declines_keeps_the_shipped_route_7977() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    // `last` is not the machine's yet; jq answers 2.
+    // The path forms are not the machine's yet (#7977 step 8); jq answers `"a"`.
     let got = run(
         &[
             "-n",
-            "def f($n): if $n == 0 then 1, 2 else f($n - 1) end; last(f(3))",
+            "def d($n): if $n == 0 then .a else d($n - 1) end; {a: 2} | path(d(3)) | .[0]",
         ],
         Some("1"),
         dir.path(),
     )?;
     assert_eq!(
         (got.stdout.as_str(), got.exit),
-        ("2\n", 0),
+        ("\"a\"\n", 0),
         "{}",
         got.stderr
     );

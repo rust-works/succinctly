@@ -1529,9 +1529,9 @@ impl<'c, 'e> Vm<'c, 'e> {
     }
 
     /// Whether the `repeat` starting now is eager, as the shipped evaluators tell it: the nearest
-    /// consumer that can bound it is a `[...]` or a `reduce`, which take every output, rather
-    /// than one of the prelude's labels (`first`, `limit`, `nth`), which can stop it, or the
-    /// run's own output. The shipped evaluators stop an eager `repeat` after
+    /// consumer that can bound it is a `[...]`, a `reduce` or a `last`, which take every output,
+    /// rather than one of the prelude's labels (`first`, `limit`, `nth`), which can stop it, or
+    /// the run's own output. The shipped evaluators stop an eager `repeat` after
     /// `MAX_REPEAT_ROUNDS` rounds and `REPEAT_WIDTH_BUDGET` outputs, and run any other
     /// unbounded (#2014).
     ///

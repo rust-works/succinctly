@@ -141,6 +141,7 @@ raw("first_stops_recursion", "def nat: ., (. + 1 | nat); first(0 | nat | select(
 raw("limit_recursion", "def nat: ., (. + 1 | nat); [limit(5; 0 | nat)]")
 raw("label_through_def", "def f($n): if $n == 0 then 1, 2, 3 else f($n - 1) end; [label $out | f(3) | if . == 2 then break $out else . end]")
 raw("break_out_of_recursion", "def nat: ., (. + 1 | nat); [label $q | 0 | nat | if . > 3 then break $q else . end]")
+raw("last_over_recursion", "def f($n): if $n == 0 then 1, 2 else f($n - 1) end; last(f(3))")
 raw("reduce_over_recursion", "def nat($m): if . < $m then ., (. + 1 | nat($m)) else empty end; reduce (0 | nat(100)) as $x (0; . + $x)")
 raw("debug_order", "def f($n): if $n == 0 then (1 | debug), (2 | debug) else f($n - 1) end; first(f(2))")
 raw("deep_ok_10000", "def f($n): if $n == 0 then 0 else f($n - 1) + 1 end; f(10000)",
@@ -151,7 +152,6 @@ raw("decl_no_recursion", "def k(f): f * 2; [1, 2] | map(k(.))", route="decline")
 raw("decl_alt_pattern", "def f($n): if $n == 0 then [1] as [$x] ?// $x | $x else f($n - 1) end; f(2)", route="decline")
 raw("decl_input", "def f($n): if $n == 0 then input else f($n - 1) end; f(2)", route="decline", args=("-c", "-n"))
 raw("decl_path", "def d($n): if $n == 0 then .a else d($n - 1) end; {a: 1} | path(d(3))", route="decline")
-raw("decl_last", "def f($n): if $n == 0 then 1, 2 else f($n - 1) end; last(f(3))", route="decline")
 
 # --- the run around the machine: stdin, several documents, exit statuses, flags (#7977 review) ---
 raw("ndjson_caught_break", "def f($n): if $n == 0 then (label $out | try (break $out) catch .) else f($n - 1) end; f(2)",
