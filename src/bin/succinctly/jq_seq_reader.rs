@@ -800,6 +800,9 @@ pub(crate) fn seeded_line_base() -> usize {
 /// string of two bytes or more writes the second byte of the text it decodes to, or the second byte it
 /// held when that is one byte ([`decode_string_in_place`]). A string of a byte or less, white space,
 /// structure and RS write nothing there. A test holds this to the reader's own buffer.
+// Read only by the `--seq` file probe, which is Unix-only, since the old gate that read it everywhere
+// went in #7987 step 10b.
+#[cfg(any(unix, test))]
 pub(crate) fn token_byte_after(records: &[u8]) -> Option<u8> {
     let mut end = records.len();
     while end > 0 {
