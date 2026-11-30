@@ -12044,6 +12044,62 @@ mod document_list {
     }
 }
 
+/// Whether a document the program runs over has an alias or may hold a merge key (#8233), whose
+/// nodes yq reads as written (an alias by its name, a mapping with `<<: *b` with its `<<`), where
+/// the owned value here has them expanded. The yq driver sets it around each document's run, or
+/// the `--eval-all` list's ([`crate::jq::enter_shared_nodes_scope`]).
+#[cfg(any(feature = "std", test))]
+mod shared_nodes {
+    use std::cell::Cell;
+
+    thread_local! {
+        static CURRENT: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) fn get() -> bool {
+        CURRENT.with(Cell::get)
+    }
+
+    /// Restores the previous answer when dropped.
+    pub struct Guard(bool);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            CURRENT.with(|c| c.set(self.0));
+        }
+    }
+
+    pub(crate) fn enter(shares: bool) -> Guard {
+        Guard(CURRENT.with(|c| c.replace(shares)))
+    }
+}
+
+#[cfg(not(any(feature = "std", test)))]
+mod shared_nodes {
+    pub(crate) fn get() -> bool {
+        false
+    }
+
+    pub struct Guard;
+
+    pub(crate) fn enter(_shares: bool) -> Guard {
+        Guard
+    }
+}
+
+/// Whether a document the program runs over has an alias or may hold a merge key ([`shared_nodes`]).
+pub(crate) fn yq_document_shares_nodes() -> bool {
+    shared_nodes::get()
+}
+
+/// Set [`yq_document_shares_nodes`] until the returned guard is dropped (#8233).
+pub(crate) fn enter_shared_nodes(shares: bool) -> SharedNodesGuard {
+    shared_nodes::enter(shares)
+}
+
+/// The RAII guard [`enter_shared_nodes`] returns.
+pub(crate) type SharedNodesGuard = shared_nodes::Guard;
+
 /// Whether an `--eval-all` program is running over its document list ([`eval_yq_documents_together`]),
 /// where yq's order of an update's targets spans the documents (#8233).
 pub(crate) fn yq_documents_together() -> bool {
@@ -49765,12 +49821,13 @@ fn eval_map_family_positioned<S: EvalSemantics, V: DocumentValue>(
                             .is_some_and(super::eval::yq_write_rhs::Guard::was_active),
                     ) =>
             {
-                let later =
-                    members_left.map(|(component, member)| match run_member(&component, member) {
+                let later = members_left.rev().map(|(component, member)| {
+                    match run_member(&component, member) {
                         Ok(_) => Ok(()),
                         Err(Control::Error(e)) => Err(Some(e)),
                         Err(_) => Err(None),
-                    });
+                    }
+                });
                 let raised = super::eval::yq_last_failing_member(first, later);
                 return Some(Flow::Escaped(Control::Error(raised)));
             }

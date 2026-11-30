@@ -153,7 +153,7 @@ fn recorded_shapes_keep_the_first_target_8233() -> Result<()> {
         &["--eval-all"],
         "!!bool not yet supported for comparison",
     )?;
-    // The last member that raises is an alias (yq `x`, the alias's name; `1` here, as on main).
+    // A document with an alias keeps the first member (yq `x`, the alias's name).
     assert_raises("map_values(error(.))", "a: &x 1\nb: *x\n", &[], "1")?;
     Ok(())
 }
@@ -189,6 +189,73 @@ fn extension_bodies_keep_the_first_member_8233() -> Result<()> {
             "{filter} {input:?}"
         );
     }
+    Ok(())
+}
+
+/// A document with a merge key keeps the first member, which answers as yq does here: yq reads a
+/// mapping holding `<<` as written, so its `length` counts the `<<` (`2`), where the owned value has
+/// the merged members (`3`). Likewise an inline merge source, and under `--eval-all`.
+#[test]
+fn a_document_with_a_merge_key_keeps_the_first_member_8233() -> Result<()> {
+    for input in [
+        "base: &b {p: 1, q: 2}\nd: {<<: *b, r: 3}\n",
+        "base: {p: 1, q: 2}\nd: {<<: {p: 1, q: 2}, r: 3}\n",
+    ] {
+        assert_raises("map_values(error(length))", input, &[], "2")?;
+        assert_raises("map_values(error(length))", input, &["--eval-all"], "2")?;
+    }
+    Ok(())
+}
+
+/// After the first error the later members run from the last one back, as yq walks them, and only
+/// up to the first that raises: a `break` at a member before that one is never reached. A body
+/// that may run long (`range`, `until` and the other loops, `input`, `eval`) keeps the first
+/// member's error, as on main: a later member it never reached could take as long as it likes.
+#[test]
+fn later_members_run_from_the_last_back_8233() -> Result<()> {
+    for (filter, input, message) in [
+        (
+            "label $out | map_values(if . == 2 then break $out else error(.) end)",
+            SEQ,
+            "3",
+        ),
+        (
+            "label $out | map_values(if . == 2 then break $out else error(.) end)",
+            "a: 1\nb: 2\nc: 3\n",
+            "3",
+        ),
+        (
+            "label $out | map_values(if key == \"b\" then break $out else error(key) end)",
+            "a: 1\nb: 2\nc: 3\n",
+            "c",
+        ),
+        (
+            "map_values(if . == 1 then error(.) else error([range(.)] | length) end)",
+            SEQ,
+            "1",
+        ),
+        (
+            "map_values(if . == 1 then error(.) elif . == 2 then until(false; .) else error(.) end)",
+            SEQ,
+            "1",
+        ),
+        ("map_values(if . == 1 then error(.) else error(input) end)", SEQ, "1"),
+    ] {
+        let (stdout, stderr, code) =
+            run_yq_stdin_with_stderr(filter, input, &["--jq-extensions"])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.trim_end(), code),
+            ("", format!("Error: {message}").as_str(), 1),
+            "{filter} {input:?}"
+        );
+    }
+    // `try` reads the error yq raises, the last failing member's.
+    let (stdout, stderr, code) = run_yq_stdin_with_stderr(
+        "try map_values(error(.)) catch .",
+        SEQ,
+        &["--jq-extensions"],
+    )?;
+    assert_eq!((stdout.as_str(), stderr.as_str(), code), ("3\n", "", 0));
     Ok(())
 }
 

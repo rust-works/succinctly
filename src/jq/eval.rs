@@ -24958,6 +24958,7 @@ fn builtin_map_values<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                             && yq_map_values_runs_later_members(f, write_rhs.was_active()) =>
                     {
                         let later = fields_left
+                            .rev()
                             .filter(|(i, _)| is_live(*i))
                             .map(|(_, field)| outcome(field.value));
                         return QueryResult::Error(yq_last_failing_member(first, later));
@@ -25020,7 +25021,7 @@ fn builtin_map_values<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                         if S::TAG == EvalTag::Yq
                             && yq_map_values_runs_later_members(f, write_rhs.was_active()) =>
                     {
-                        let later = cursors_left.map(|cursor| outcome(cursor.value()));
+                        let later = cursors_left.rev().map(|cursor| outcome(cursor.value()));
                         return QueryResult::Error(yq_last_failing_member(first, later));
                     }
                     Err(result) => return result,
@@ -43015,6 +43016,19 @@ pub fn enter_every_document_read_scope() -> EveryDocumentReadScope {
 /// The scope [`enter_every_document_read_scope`] opens; dropping it closes the scope.
 pub struct EveryDocumentReadScope(#[allow(dead_code)] super::eval_generic::EveryDocumentReadGuard);
 
+/// Tell yq's `map_values(f)` whether the document it runs over, or one of the `--eval-all` list,
+/// has an alias or may hold a merge key, until the returned guard is dropped (#8233). yq reads
+/// such a node as it is written, so `map_values` then keeps its first failing member's error.
+///
+/// The setting belongs to the calling thread, as the file-names table does.
+#[must_use = "the scope ends when the guard is dropped"]
+pub fn enter_shared_nodes_scope(shares: bool) -> SharedNodesScope {
+    SharedNodesScope(super::eval_generic::enter_shared_nodes(shares))
+}
+
+/// The scope [`enter_shared_nodes_scope`] opens; dropping it closes the scope.
+pub struct SharedNodesScope(#[allow(dead_code)] super::eval_generic::SharedNodesGuard);
+
 /// Let yq's `with_entries` over an alias node raise where `program` reads that node as yq does,
 /// until the returned guard is dropped (#8174). Without this scope it reads the anchored value.
 ///
@@ -44463,32 +44477,63 @@ fn yq_update_may_run_targets_last_first(path_expr: &Expr, filter_expr: &Expr) ->
 /// of the program's own), `f` at a member reads that member alone, so the last member that raises
 /// here is the one yq meets first. Not inside another write's right side (`in_write_rhs`), whose
 /// own targets run from the first to the last here, nor while a write's alias table is in force
-/// ([`alias_identity`]).
+/// ([`alias_identity`]), nor over a document with an alias or a merge key, which yq reads as the
+/// node it is written as (`length` of a mapping holding `<<: *b` counts the `<<`), nor where `f`
+/// may run long ([`may_run_long`]).
 /// Asked only once `f` has raised.
 pub(crate) fn yq_map_values_runs_later_members(f: &Expr, in_write_rhs: bool) -> bool {
     !in_write_rhs
         && !yq_update_replay_off::active()
         && !alias_identity::active()
+        && !super::eval_generic::yq_document_shares_nodes()
         && yq_update_runs_targets_last_first(&Expr::Iterate, f)
+        && !may_run_long(f)
 }
 
-/// The error yq's `map_values(f)` raises once `f` raised `first` at a member (#8233): the last
-/// error among `later`, `f` over each member after it in order (`Err(None)` for an escape that is
-/// not an error), or `first` where none raises or one escapes otherwise (a `break`, whose order
-/// would then be seen).
+/// Whether `f` may loop or read past its input (#8233): a generator that runs until a condition or
+/// a count (`range`, `repeat`, `until`, `while`, `limit`, `recurse(f)`), `input`/`inputs`, or
+/// `eval`. Running it at a member the first error never reached could take as long as it likes or
+/// raise a budget error of its own, so `map_values` keeps its first error there. Allocation-free.
+fn may_run_long(f: &Expr) -> bool {
+    any_subexpr(f, &mut |e| {
+        matches!(
+            e,
+            Expr::Range { .. }
+                | Expr::Repeat(_)
+                | Expr::Until { .. }
+                | Expr::While { .. }
+                | Expr::Limit { .. }
+                | Expr::Builtin(
+                    Builtin::Recurse
+                        | Builtin::RecurseF(_)
+                        | Builtin::RecurseCond(..)
+                        | Builtin::RecurseDown
+                        | Builtin::Limit(..)
+                        | Builtin::Input
+                        | Builtin::Inputs
+                        | Builtin::EvalExpr(..)
+                )
+        )
+    })
+}
+
+/// The error yq's `map_values(f)` raises once `f` raised `first` at a member (#8233). `later` is
+/// `f` over the members after it, from the last one back, as yq walks them (`Err(None)` for an
+/// escape that is not an error), and is read only up to its first error, which is the answer: no
+/// member yq never reaches runs. `first` stands where none raises or one escapes otherwise (a
+/// `break`, whose order would then be seen).
 pub(crate) fn yq_last_failing_member(
     first: EvalError,
     later: impl Iterator<Item = Result<(), Option<EvalError>>>,
 ) -> EvalError {
-    let mut last = None;
     for outcome in later {
         match outcome {
             Ok(()) => {}
-            Err(Some(e)) if !e.is_update_collapse() => last = Some(e),
+            Err(Some(e)) if !e.is_update_collapse() => return e,
             Err(_) => return first,
         }
     }
-    last.unwrap_or(first)
+    first
 }
 
 /// Whether `filter_expr` may be the body yq's `with(p; f)` is parsed into (`p |= body`, the
