@@ -5609,9 +5609,12 @@ fn eval_single<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     }
                     | Flow::Escaped(control),
                 ) => partial(out, control),
-                (None, Flow::Exhausted | Flow::Stopped { pending: None }) => {
-                    QueryResult::ManyOwned(out)
-                }
+                (None, Flow::Exhausted | Flow::Stopped { pending: None }) => collapse_vec(
+                    out,
+                    || QueryResult::None,
+                    QueryResult::Owned,
+                    QueryResult::ManyOwned,
+                ),
             }
         }
         Expr::Pipe(exprs) => {
