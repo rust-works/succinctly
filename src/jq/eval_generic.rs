@@ -50619,6 +50619,25 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                     } => Some((path, rhs, matches!(op, AssignOp::Add))),
                     _ => None,
                 };
+                // #8135: yq never reads the right side of an assignment whose targets are no-ops
+                // or only create what they walk, so neither does a prefetch of it: the write runs
+                // with a `null` it never reads (`.r[] = (.b | error(key))` over `r: null` is
+                // `r: []`, where `error` would raise).
+                if assign.is_some_and(|(path, _, _)| {
+                    super::eval::yq_assign_rhs_unused::<S>(path, &value)
+                }) {
+                    let mut unread = strip_parens(stage).clone();
+                    if let Expr::Assign { value: rhs, .. }
+                    | Expr::AlternativeAssign { value: rhs, .. }
+                    | Expr::CompoundAssign { value: rhs, .. } = &mut unread
+                    {
+                        **rhs = Expr::Literal(Literal::Null);
+                    }
+                    let mut placed: Vec<Expr> = vec_with_capacity(rest.len() + 1);
+                    placed.push(unread);
+                    placed.extend_from_slice(rest);
+                    return eval_owned_identity_stages::<S, V>(&placed, value, id, optional, tail);
+                }
                 let rhs_document = match assign {
                     Some((path, rhs, scalar_slice_noop)) => {
                         match yq_assign_rhs_document::<S>(path, rhs, &value, scalar_slice_noop) {
