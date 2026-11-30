@@ -405,6 +405,16 @@ mod tests {
                 b"---\nt: 1\n",
                 Some(b"---\nB\n"),
             ),
+            // #8253: a line that starts with fewer than three bytes left is the body; the peek
+            // follows a `\n` only, and counts a byte-order mark.
+            (b"--- x\ny\n", b"--- x\n", Some(b"y\n")),
+            (b"--- x\r\nyy", b"--- x\r\n", Some(b"yy")),
+            (b"---\na: 1\n\n", b"---\na: 1\n", Some(b"\n")),
+            (b"a\n", b"", Some(b"a\n")),
+            (b"ab", b"", Some(b"ab")),
+            (b"\xEF\xBB\xBFa\n", b"a\n", None),
+            (b"---\ra\rb", b"---\ra\rb", None),
+            (b"--- x\nyyy\n", b"--- x\nyyy\n", None),
         ];
         for &(input, yaml, body) in rows {
             let fm = split_front_matter(input);
