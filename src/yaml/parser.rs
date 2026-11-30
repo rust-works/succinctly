@@ -3810,7 +3810,10 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         // `looks_like_mapping_entry` does not stop at `#`, so a trailing comment
         // containing `: ` would otherwise read as a mapping entry.
         // A flow collection keying the entry (`&k [a, b]: v`) counts too (#1188).
+        // A `|` or `>` after the properties starts a block scalar, never a key: go-yaml refuses
+        // `&a |a: 1` at its header (#8253), which the line join makes of `--- &a |` / `a: 1`.
         let result = !self.at_line_end()
+            && !(self.yq_mode && matches!(self.peek(), Some(b'|' | b'>')))
             && (self.looks_like_mapping_entry() || self.looks_like_flow_keyed_mapping_entry());
         self.pos = saved_pos;
         result
