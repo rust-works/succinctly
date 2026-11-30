@@ -11312,7 +11312,7 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
             split_leading_filtering_nav(expr).filter(|(_, rest)| !restyles_a_tag(rest))
         {
             if let Some(navigated) = navigated_nodes(&nav, cursor) {
-                let mut scratch = ErrorSink::default();
+                let mut scratch = ErrorSink::silent();
                 let mut out = Vec::with_capacity(navigated.len());
                 for node in navigated {
                     out.extend(evaluate_yaml_cursor_core(
