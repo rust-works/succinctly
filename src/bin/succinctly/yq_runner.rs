@@ -15555,6 +15555,19 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     }
     // #8174: decided on the program as written, before the `-o` encoder is piped on.
     let _alias_refusal = jq::enter_alias_refusal_scope(&program.expr);
+    // #8181: `-e` reads a printed node by yq's rule when the program only navigates, decided before
+    // the `-o` encoder is piped on. Under `-i`, not over several files without `--eval-all` (a match
+    // writes each file back to itself, where yq writes every result into the first file), and not
+    // for an output other than YAML (whose text of `False` or `!foo false` is not yq's): there the
+    // rule's extra matches would write files yq leaves, or text yq does not write.
+    jq::set_yq_node_match_rule(
+        is_pure_navigation(&program.expr)
+            && !(args.inplace
+                && ((!args.eval_all && input_files.len() > 1)
+                    || args.output_format != OutputFormat::Yaml
+                    || output_encoder.is_some())),
+        args.inplace,
+    );
     // #7019: read before the #5450 fold below, which moves a navigation inside an array, and before
     // the `-o` encoder is piped on.
     let results_have_no_document =
@@ -16179,7 +16192,8 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                         // Streaming skips evaluation, so inspect the document
                         // value directly to keep `-e` falsy tracking (#178).
                         if args.exit_status {
-                            any_truthy |= !$cursor.is_falsy();
+                            // yq's `-e` rule (#8181); a document is never an alias.
+                            any_truthy |= !$cursor.is_yq_no_match(true);
                         }
                     }
                 } else {
@@ -16376,7 +16390,8 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                         // Streaming skips evaluation, so inspect the document
                         // value directly to keep `-e` falsy tracking (#178).
                         if args.exit_status {
-                            any_truthy |= !$cursor.is_falsy();
+                            // yq's `-e` rule (#8181); a document is never an alias.
+                            any_truthy |= !$cursor.is_yq_no_match(true);
                         }
                     }
                 } else {

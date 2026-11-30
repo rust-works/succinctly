@@ -9855,6 +9855,54 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
             _ => false,
         }
     }
+
+    fn is_yq_no_match(&self, aliases_kept: bool) -> bool {
+        // yq v4.53.3 `printNode`: a match is a node whose tag is not `!!null` and that is not a
+        // `!!bool` whose text is `false` (#8181).
+        let core_tag = |tag: &str| -> Option<&'static str> {
+            let name = tag
+                .strip_prefix("!<tag:yaml.org,2002:")
+                .and_then(|rest| rest.strip_suffix('>'))
+                .or_else(|| tag.strip_prefix("!!"))?;
+            match name {
+                "null" => Some("null"),
+                "bool" => Some("bool"),
+                _ => None,
+            }
+        };
+        match self.value() {
+            YamlValue::Null => self
+                .explicit_tag_at(None)
+                .map_or(true, |tag| core_tag(tag) == Some("null")),
+            YamlValue::String(s) => {
+                let Ok(text) = s.as_str() else {
+                    return false;
+                };
+                match self.explicit_tag_at(None) {
+                    Some(tag) => match core_tag(tag) {
+                        Some("null") => true,
+                        Some(_) => &*text == "false",
+                        None => false,
+                    },
+                    None => {
+                        s.is_unquoted()
+                            && could_be_null_or_bool(&text)
+                            && match resolve_plain(&text) {
+                                ResolvedScalar::Null => true,
+                                ResolvedScalar::Bool(false) => &*text == "false",
+                                _ => false,
+                            }
+                    }
+                }
+            }
+            // yq's YAML encoder prints the alias node itself, whose tag is neither.
+            YamlValue::Alias { .. } if aliases_kept => false,
+            YamlValue::Alias { .. } => self
+                .resolve_alias_target_cursor()
+                .map_or(true, |target| target.is_yq_no_match(false)),
+            _ => false,
+        }
+    }
 }
 
 impl<'a, W: AsRef<[u64]>> YamlValue<'a, W> {

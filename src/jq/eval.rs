@@ -30201,15 +30201,92 @@ mod yq_encoder_prefs {
 /// Forget what [`output_encoder_saw_truthy`] holds, at the start of a run (#6923).
 pub fn reset_output_encoder_truthy() {
     ENCODER_TRUTHY.store(0, core::sync::atomic::Ordering::Relaxed);
+    ENCODER_NODE_VERDICT.store(0, core::sync::atomic::Ordering::Relaxed);
 }
 
 const ENCODER_TRUTHY_SEEN_FALSY: u8 = 1;
 const ENCODER_TRUTHY_SEEN_TRUTHY: u8 = 2;
 static ENCODER_TRUTHY: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+/// What the node of the value an encoder is about to encode says, as `ENCODER_NODE_*` bits, or 0
+/// when the value came with no node (#8181).
+static ENCODER_NODE_VERDICT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
-/// Record that an encoder encoded `value` (#6923).
+/// How `-e` reads a printed node (#8181): one of the `YQ_NODE_RULE_*` states, set by
+/// [`set_yq_node_match_rule`] and read by [`yq_cursor_no_match`].
+static YQ_NODE_MATCH_RULE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+/// The value's truthiness.
+const YQ_NODE_RULE_OFF: u8 = 0;
+/// yq's rule, [`DocumentCursor::is_yq_no_match`].
+const YQ_NODE_RULE_ON: u8 = 1;
+/// yq's rule, except that an alias node printed as YAML keeps the value's truthiness.
+const YQ_NODE_RULE_ON_ALIAS_BY_VALUE: u8 = 2;
+
+/// Whether this run's `-e` reads each printed node by yq's rule
+/// ([`DocumentCursor::is_yq_no_match`]), set by the yq CLI before it evaluates (#8181).
+///
+/// Only for a program that navigates and does nothing else (`on`): there every node it prints is
+/// one yq prints too. A program that compares or tests a value can keep a node yq drops where the
+/// two disagree on what the node is (`select(. == false)` keeps `False` here and not in yq), and the
+/// rule would then count that node as a match and let `-i` write a file yq leaves. Such a program
+/// keeps the value's truthiness, which counts fewer matches.
+///
+/// `in_place`: yq's YAML encoder prints an alias node as `*name` and this prints its target, so
+/// under `-i` an alias that the rule would make a match writes text yq does not write; it keeps
+/// the value's truthiness there.
+pub fn set_yq_node_match_rule(on: bool, in_place: bool) {
+    let state = match (on, in_place) {
+        (false, _) => YQ_NODE_RULE_OFF,
+        (true, false) => YQ_NODE_RULE_ON,
+        (true, true) => YQ_NODE_RULE_ON_ALIAS_BY_VALUE,
+    };
+    YQ_NODE_MATCH_RULE.store(state, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether `-e` reads the printed node `cursor` as no match: yq's rule when
+/// [`set_yq_node_match_rule`] turned it on, else the value's truthiness (#8181). `aliases_kept` is
+/// whether the output prints an alias node as itself (YAML) rather than its target.
+pub(crate) fn yq_cursor_no_match<C: DocumentCursor>(cursor: &C, aliases_kept: bool) -> bool {
+    match YQ_NODE_MATCH_RULE.load(core::sync::atomic::Ordering::Relaxed) {
+        YQ_NODE_RULE_OFF => cursor.is_falsy(),
+        YQ_NODE_RULE_ON_ALIAS_BY_VALUE if aliases_kept && cursor.is_alias() => cursor.is_falsy(),
+        _ => cursor.is_yq_no_match(aliases_kept),
+    }
+}
+
+/// Hand the next [`note_output_encoder_result`] the node the value it records was read from (#8181):
+/// yq reads the node's tag and text, which the value may no longer hold (`False` is `false`, `!foo ~`
+/// is `null`, and an encoder that prints a node's own text has `~` as a string). An encoder prints
+/// an alias's target. Under [`set_yq_node_match_rule`] the node decides; otherwise the result is a
+/// match only when both the value and the node say so, so the node can only take a match away.
+pub(crate) fn set_output_encoder_node<C: DocumentCursor>(node: &C) {
+    let mut state = ENCODER_NODE_SET;
+    if node.is_yq_no_match(false) {
+        state |= ENCODER_NODE_NO_MATCH;
+    }
+    if YQ_NODE_MATCH_RULE.load(core::sync::atomic::Ordering::Relaxed) != YQ_NODE_RULE_OFF {
+        state |= ENCODER_NODE_DECIDES;
+    }
+    ENCODER_NODE_VERDICT.store(state, core::sync::atomic::Ordering::Relaxed);
+}
+
+const ENCODER_NODE_NO_MATCH: u8 = 1;
+const ENCODER_NODE_DECIDES: u8 = 2;
+const ENCODER_NODE_SET: u8 = 4;
+
+/// Record that an encoder encoded `value` (#6923), read from the node [`set_output_encoder_node`]
+/// gave, if any (#8181).
 fn note_output_encoder_result(value: &OwnedValue) {
-    let state = if matches!(value, OwnedValue::Null | OwnedValue::Bool(false)) {
+    let node = ENCODER_NODE_VERDICT.swap(0, core::sync::atomic::Ordering::Relaxed);
+    let value_no_match = matches!(value, OwnedValue::Null | OwnedValue::Bool(false));
+    let node_no_match = node & ENCODER_NODE_NO_MATCH != 0;
+    let no_match = if node & ENCODER_NODE_SET == 0 {
+        value_no_match
+    } else if node & ENCODER_NODE_DECIDES != 0 {
+        node_no_match
+    } else {
+        value_no_match || node_no_match
+    };
+    let state = if no_match {
         ENCODER_TRUTHY_SEEN_FALSY
     } else {
         ENCODER_TRUTHY_SEEN_TRUTHY

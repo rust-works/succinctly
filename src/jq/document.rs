@@ -1340,6 +1340,18 @@ pub trait DocumentCursor: Sized + Copy + Clone {
     }
     // patchcov: coverage end
 
+    /// Whether yq's `-e` reads this node, printed, as no match (#8181).
+    ///
+    /// yq tests the node it prints, by its tag and text: a `!!null` node, or a `!!bool` node whose
+    /// text is `false`. So `False` and `!!bool no` (a `!!bool` spelled otherwise), a custom-tagged
+    /// `false` or `~`, and an alias node are matches. An encoder other than YAML's prints an alias's
+    /// target (`aliases_kept` false), and the target decides. A cursor that keeps no tag or
+    /// spelling answers as [`is_falsy`](Self::is_falsy) does.
+    fn is_yq_no_match(&self, aliases_kept: bool) -> bool {
+        let _ = aliases_kept;
+        self.is_falsy()
+    }
+
     /// jq truthiness of the value at this cursor for a filter that branches on
     /// it (`not`, `if`, `and`, `or`, `select`, `//`, `any`, `all`), or the
     /// error a value the index could not read raises (#7449).

@@ -225,7 +225,7 @@ pub use eval::yq_node_scalar_text;
 pub use encoder_comments::{
     set_xml_decoder_comments, XmlCommentEntry, XmlCommentMembers, XmlCommentNode,
 };
-pub use eval::{output_encoder_saw_truthy, reset_output_encoder_truthy};
+pub use eval::{output_encoder_saw_truthy, reset_output_encoder_truthy, set_yq_node_match_rule};
 pub use eval::{set_yq_encoder_prefs, set_yq_text_decoder, YqEncoderPrefs, YqTextDecoder};
 // #8125: whether a container used as an object key is `""`.
 pub use eval::set_yq_container_keys;
