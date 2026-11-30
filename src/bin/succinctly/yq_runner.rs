@@ -9019,8 +9019,8 @@ fn writes_head_foot_or_comments(expr: &Expr) -> bool {
 fn resolve_meta_assign_writes(
     expr: &Expr,
     root_value: &OwnedValue,
-    // Whether the document holds an alias or a merge key, whose nodes `root_value` holds as
-    // copies (#8141); asked only when `expr` holds a metadata write.
+    // Whether the document holds an alias, an explicit tag or a merge key, which `root_value` does
+    // not hold as the document's nodes do (#8141); asked only when `expr` holds a metadata write.
     shares_nodes: impl FnOnce() -> bool,
     sink: &mut ErrorSink,
 ) -> Option<Vec<ResolvedMetaWrite>> {
@@ -9154,8 +9154,8 @@ fn resolve_pipeline_writes(
                 value,
                 is_update,
             } => {
-                // #8141: whether the targets are the document's own nodes, not copies of an
-                // aliased or merged one.
+                // #8141: whether `current` holds the targets as the document's nodes are, with no
+                // alias, explicit tag or merge key that it reads otherwise.
                 let form = MetaWriteForm {
                     update: *is_update,
                     own_nodes: !shares_nodes,
@@ -9303,8 +9303,8 @@ fn meta_rhs_answer(
 /// Whether a metadata `|=`'s right side reads its target's value and nothing else (#8141): no
 /// navigation, whose absent key yq reads as no node where this evaluation reads `null`, and no
 /// read of the node's position or metadata, which the value this pass evaluates it over does not
-/// carry. Literals, operators, `if`, interpolation, `error`, `select`, `tag`, `type`, `tostring`,
-/// `tonumber` and `length` over `.`, through pipes and unions.
+/// carry (`tag` and `type` read the node's tag). Literals, operators, `if`, interpolation, `error`,
+/// `select`, `tostring`, `tonumber` and `length` over `.`, through pipes and unions.
 fn meta_rhs_reads_the_value_only(value: &Expr) -> bool {
     !jq::walk::any_subexpr(value, &mut |e| {
         !matches!(
@@ -9326,8 +9326,6 @@ fn meta_rhs_reads_the_value_only(value: &Expr) -> bool {
                 | Expr::Error(_)
                 | Expr::Builtin(
                     Builtin::Select(_)
-                        | Builtin::Tag
-                        | Builtin::Type
                         | Builtin::ToString
                         | Builtin::ToNumber
                         | Builtin::Length
@@ -9437,8 +9435,9 @@ fn union_branches(expr: &Expr) -> Vec<&Expr> {
 struct MetaWriteForm {
     /// `|=` rather than `=`.
     update: bool,
-    /// The document holds no alias or merge key, so the value this pass evaluates over holds its
-    /// nodes as they are.
+    /// The document holds no alias, explicit tag or merge key, so the value this pass evaluates
+    /// over holds its nodes as they are: no alias read as its anchor's value, and no `!foo 5` read
+    /// as an untagged `5` (whose `tag` yq reads as `!foo`).
     own_nodes: bool,
 }
 
@@ -9558,8 +9557,8 @@ fn resolve_one_meta_assign(
     // `meta_rhs_text` for the right-hand sides that produce no text.
     // #8141: a value target of a slot that takes any text it took once (not a head, foot or
     // `comments` write, whose placement may refuse one, nor a key's line comment), in a document
-    // whose nodes this value holds as they are (no alias or merge key, whose alias node yq reads
-    // a `tag` of `""` from).
+    // whose nodes this value holds as they are (`MetaWriteForm::own_nodes`: an alias node's `tag`
+    // is `""` in yq, a custom-tagged node's its own tag).
     let plain_value_slot = form.own_nodes
         && !key_target
         && !with_keys
@@ -11373,7 +11372,11 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         Some((pristine, _)) => match resolve_meta_assign_writes(
             expr,
             pristine,
-            || has_aliases || succinctly::yaml::may_hold_merge_keys(cursor),
+            || {
+                has_aliases
+                    || cursor.index().has_explicit_tags()
+                    || succinctly::yaml::may_hold_merge_keys(cursor)
+            },
             sink,
         ) {
             Some(writes) => writes,

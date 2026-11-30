@@ -3027,9 +3027,10 @@ fn yq_string_op_probe(
 /// Set while the yq runner evaluates a metadata write's right side whose `tag` of an integer it
 /// can place as yq does: the runner reindexes the target's value with each integer spelled
 /// as the bridge's computed-integer token (#6275), which `tag` reads as `!!float` otherwise. Only
-/// the `line_comment`, `style`, `tag`, `anchor` and `alias` slots of a document without an alias
-/// or a merge key ask for it; elsewhere a corrected text would reach a placement that refuses it
-/// (#2796) or an alias whose own tag yq reads as `""`.
+/// the `line_comment`, `style`, `tag`, `anchor` and `alias` slots of a document without an alias,
+/// an explicit tag or a merge key ask for it; elsewhere a corrected text would reach a placement
+/// that refuses it (#2796), an alias whose own tag yq reads as `""`, or a custom-tagged node the
+/// value no longer tags.
 #[cfg(feature = "std")]
 pub mod computed_int_tag {
     use std::cell::Cell;
