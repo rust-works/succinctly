@@ -11581,12 +11581,12 @@ fn program_for_document<W: AsRef<[u64]> + Clone>(
     let mut program = expr.clone();
     loop {
         if let Some(resolved) = resolve_metadata_write_targets(document, &program) {
-            program = resolved;
+            program = resolved; // patchcov: coverage tolerate-line reason="unreachable today: only a program split_leading_filtering_nav takes gets here, and the resolution rewrites a write that is the program or its first stage, never one behind a leading navigation; kept so the run judges what each document runs if that changes"
         } else if let Some(written) = need_comments
             .then(|| reorder_read_as_write(document, &program))
             .flatten()
         {
-            program = written;
+            program = written; // patchcov: coverage tolerate-line reason="unreachable today: a reorder read is a static navigation and a read with no write, which split_leading_filtering_nav never takes; kept so the run judges what each document runs if that changes"
         } else {
             return program;
         }
@@ -11689,8 +11689,8 @@ fn navigated_nodes<'a, W: AsRef<[u64]> + Clone>(
     let mut nodes_only = true;
     let control = eval_each_with_cursor_using::<YqSemantics, _>(nav, cursor, &mut |result| {
         match result {
+            // The streaming evaluator hands over one output at a time.
             GenericResult::OneCursor(one) => nodes.push(one),
-            GenericResult::ManyCursor(many) => nodes.extend(many),
             _ => nodes_only = false,
         }
         nodes_only
