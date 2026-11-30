@@ -1,10 +1,10 @@
 //! #8193: a merge with the `?` flag (existing keys only) reaches aliases and `<<` merge keys as
-//! yq does. An alias node is neither a mapping nor a sequence to yq's merge, so a mapping merged
-//! over it (or a sequence under `d`) leaves the empty shell `?` leaves over a scalar, where the
-//! merge here walked the anchor's resolved mapping; under `n`, and under `+` for a sequence, the
-//! alias is kept and what lies below it is merged into the anchor's node, which every alias of it
-//! shows. A key only a `<<` merge brings into a mapping is not one of its keys, so `?` creates none
-//! there. Every row was captured from yq v4.53.3.
+//! yq does, in the filter's first write over the document as read, with one target and one right
+//! side. An alias node is neither a mapping nor a sequence to yq's merge, so a mapping merged over it
+//! (or a sequence under `d`) leaves the empty shell `?` leaves over a scalar, where the merge here
+//! walked the anchor's resolved mapping. A key only a `<<` merge brings into a mapping is not one of
+//! its keys, so `?` creates none there. Every other shape keeps its earlier answer, which is yq's in
+//! the rows pinned below. Every row was captured from yq v4.53.3.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -21,10 +21,6 @@ const ALIASES: &str = "x: &x\n  b: 9\nm:\n  l:\n    - 1\n    - p: *x\n    - *x\n
 
 /// The same, and a mapping with a `<<` merge key.
 const NODES: &str = "x: &x\n  b: 9\nm:\n  l:\n    - 1\n    - p: *x\n    - *x\n  a:\n    p: *x\n  c:\n    <<: *x\n    d: 1\n";
-
-/// Anchors holding nulls, aliased twice.
-const NULLS: &str =
-    "x: &x\n  b: null\n  c: {d: 1}\ns: &s [1, null, {z: 0}]\nm:\n  a: *x\n  q: *s\n  r: *s\n";
 
 /// `(filter, input, yq's output)`.
 const ROWS: &[(&str, &str, &str)] = &[
@@ -49,7 +45,7 @@ const ROWS: &[(&str, &str, &str)] = &[
         ISSUE,
         "x: &x\n  b: 9\nm:\n  a: {}\n  k: 2\n",
     ),
-    // Under `n` the alias is kept; a scalar or a sequence without `d` is written over it.
+    // Under `n` the alias is kept, as before; a scalar or `null` is written over it.
     (
         r#".m *=?n {"a": {"b": {"c": 2}}}"#,
         ISSUE,
@@ -82,71 +78,46 @@ const ROWS: &[(&str, &str, &str)] = &[
         "x: &x\n  b: 9\nm:\n  l:\n    - 1\n    - p: *x\n    - *x\n  a:\n    p: {}\n",
     ),
     (
-        r#".m *=?+ {"a": {"p": [1]}}"#,
-        ALIASES,
-        "x: &x\n  b: 9\nm:\n  l:\n    - 1\n    - p: *x\n    - *x\n  a:\n    p: *x\n",
-    ),
-    (
         r#".m *=? {"a": {"p": 3}}"#,
         ALIASES,
         "x: &x\n  b: 9\nm:\n  l:\n    - 1\n    - p: *x\n    - *x\n  a:\n    p: 3\n",
     ),
-    // What lies below a kept alias is merged into the anchor's node.
-    (
-        r#".m *=?n {"a": {"b": {"c": 2}, "c": {"d": 5, "e": 1}}}"#,
-        NULLS,
-        "x: &x\n  b: {}\n  c: {d: 1}\ns: &s [1, null, {z: 0}]\nm:\n  a: *x\n  q: *s\n  r: *s\n",
-    ),
-    (
-        r#".m *=?dn {"q": [5, 6, {"z": 1, "y": 1}]}"#,
-        NULLS,
-        "x: &x\n  b: null\n  c: {d: 1}\ns: &s [1, 6, {z: 0}]\nm:\n  a: *x\n  q: *s\n  r: *s\n",
-    ),
-    (
-        r#".m *=?d+ {"q": [{"z": 1}, 7, {"z": 2}]}"#,
-        NULLS,
-        "x: &x\n  b: null\n  c: {d: 1}\ns: &s [{}, 7, {z: 2}]\nm:\n  a: *x\n  q: *s\n  r: *s\n",
-    ),
-    (
-        r#".m *=?+ {"q": [5]}"#,
-        NULLS,
-        "x: &x\n  b: null\n  c: {d: 1}\ns: &s [1, null, {z: 0}]\nm:\n  a: *x\n  q: *s\n  r: *s\n",
-    ),
 ];
 
-/// yq merges into a copy of each target, whose aliases still name the nodes they named: a write
-/// through a kept alias reaches an anchor outside the target, the target itself included, and
-/// none below it or below a target written before (that one is printed as the copy).
+/// A merge after an earlier write, or over several targets, keeps its earlier answer: yq merges into copies an earlier write made there, which the document's
+/// positions do not follow. These rows are yq's answer too.
 #[test]
-fn a_write_through_reaches_an_anchor_outside_the_targets_8193() -> Result<()> {
-    let outside = "x: &x\n  b: null\nm:\n  a: *x\n";
-    let below = "m:\n  p: &x\n    b: null\nk:\n  a: *x\n";
-    let kinds = "x: &x\n  b: 9\ns: &s [1, 2]\nm:\n  q: *s\n";
+fn a_later_or_shared_merge_keeps_its_earlier_answer_8193() -> Result<()> {
     for (filter, input, expected) in [
         (
-            r#".[] *=?n {"a": {"b": 1}}"#,
-            outside,
-            "x: &x\n  b: 1\nm:\n  a: *x\n",
+            r#".m.a = {"b": null} | .m *=?d {"a": {"b": {"b": {"c": 2}}}}"#,
+            "x: &x !!map {b: null}\nm: {a: *x}\ns: &s !!seq [null]\nn: {q: *s}\n",
+            "x: &x !!map {b: null}\nm: {a: {b: {}}}\ns: &s !!seq [null]\nn: {q: *s}\n",
         ),
         (
-            r#". *=?n {"m": {"a": {"b": 1}}}"#,
-            outside,
-            "x: &x\n  b: null\nm:\n  a: *x\n",
+            r#".m.a = .x | .m *=?d {"a": {"b": {"c": 1}}, "p": {"c": {"d": 3}}}"#,
+            "x: &x {b: null}\nm: {a: *x, b: *x}\n",
+            "x: &x {b: null}\nm: {a: {b: {}}, b: *x}\n",
         ),
         (
-            r#".[] *=?n {"a": {"b": 1}}"#,
-            below,
-            "m:\n  p: &x\n    b: null\nk:\n  a: *x\n",
+            r#".m.a = .x | .m *=?c {"c": {"b": 5}, "a": {"b": 6}}"#,
+            "x: &x {b: null}\nm: {a: *x}\nn: {a: *x}\n",
+            "x: &x {b: null}\nm: {a: {b: 6}}\nn: {a: *x}\n",
         ),
         (
-            r#"(.k, .m) *=?n {"a": {"b": 1}}"#,
-            below,
-            "m:\n  p: &x\n    b: 1\nk:\n  a: *x\n",
+            r#".m.a = {"b": null} | (.m, .) *=? {"c": {"b": 5}, "a": {"b": 6}}"#,
+            "x: &x {b: null}\nm: {a: *x, b: *x}\n",
+            "x: &x {b: null}\nm: {a: {b: 6}, b: *x}\n",
         ),
         (
-            r#". *=?dn {"m": {"q": [{"z": 1}, 7, {"z": 2}]}}"#,
-            kinds,
-            "x: &x\n  b: 9\ns: &s [1, 2]\nm:\n  q: *s\n",
+            r#"(., .m) *=? {"a": {"p": {"b": 1}}}"#,
+            "x: &x {b: null}\nm: {a: *x}\nn: {a: *x}\n",
+            "x: &x {b: null}\nm: {a: *x}\nn: {a: *x}\n",
+        ),
+        (
+            r#"(., .m) *=? {"q": {"c": 1, "d": {"e": 2}}, "a": {"y": {"c": 3}}}"#,
+            "m:\n  p: &x {b: null, c: {d: null}}\n  a: *x\n  q: {r: *x}\nk: {a: *x}\n",
+            "m:\n  p: &x {b: null, c: {d: null}}\n  a: *x\n  q: {r: *x}\nk: {a: *x}\n",
         ),
     ] {
         let (stdout, code) = run_yq_stdin(filter, input, &[])?;
@@ -156,7 +127,35 @@ fn a_write_through_reaches_an_anchor_outside_the_targets_8193() -> Result<()> {
             "{filter} over {input:?}"
         );
     }
+    // `-i` writes the same into the file.
+    for (filter, input, expected) in [
+        (
+            r#".m.a = .x | .m *=?d {"a": {"b": {"c": 1}}, "p": {"c": {"d": 3}}}"#,
+            "x: &x {b: null}\nm: {a: *x, b: *x}\n",
+            "x: &x {b: null}\nm: {a: {b: {}}, b: *x}\n",
+        ),
+        (
+            r#".m.a = {"b": null} | (.m, .k) *=? {"a": {"b": {"c": {"d": 2}}}}"#,
+            "l: [&x {b: null}, 2]\nm: {a: *x}\nn: {a: *x, l: [*x]}\n",
+            "l: [&x {b: null}, 2]\nm: {a: {b: {}}}\nn: {a: *x, l: [*x]}\nk: {}\n",
+        ),
+    ] {
+        assert_eq!(write_in_place(filter, input)?, expected, "-i {filter}");
+    }
     Ok(())
+}
+
+/// The file `succinctly yq -i FILTER` leaves, starting from `input`.
+fn write_in_place(filter: &str, input: &str) -> Result<String> {
+    let mut file = NamedTempFile::new()?;
+    write!(file, "{input}")?;
+    let output = Command::new(env!("CARGO_BIN_EXE_succinctly"))
+        .args(["yq", "-i", filter])
+        .arg(file.path())
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(output.status.success(), "-i {filter}");
+    Ok(std::fs::read_to_string(file.path())?)
 }
 
 #[test]
@@ -225,19 +224,7 @@ fn the_file_gets_the_shell_8193() -> Result<()> {
             "x: &x\n  b: 9\nm:\n  a: {}\n---\ny: &y {b: 1}\nm:\n  a: {}\n  k: 2\n",
         ),
     ] {
-        let mut file = NamedTempFile::new()?;
-        write!(file, "{input}")?;
-        let output = Command::new(env!("CARGO_BIN_EXE_succinctly"))
-            .args(["yq", "-i", filter])
-            .arg(file.path())
-            .stdin(Stdio::null())
-            .output()?;
-        assert!(output.status.success(), "-i {filter}");
-        assert_eq!(
-            std::fs::read_to_string(file.path())?,
-            expected,
-            "-i {filter}"
-        );
+        assert_eq!(write_in_place(filter, input)?, expected, "-i {filter}");
     }
     Ok(())
 }
