@@ -753,6 +753,9 @@ struct Parser<'a, const HAS_CR: bool> {
     /// "more of the head" (`only_yq_header_lines_since` is never true). `---` / `---` / `x` is then
     /// a null document and `x`, as in the spec.
     yq_no_head: bool,
+    /// The text is a front matter yq reads as text from its first line on (after two byte-order
+    /// marks, #8253), so the first document's yq-only refusals of #8253 stay off, as on main.
+    first_marker_line_is_text: bool,
     /// [`Self::first_marker_line_start`]'s answer, found on first use: it is asked once for every block a
     /// blank line detaches before the first node.
     first_document_marker: core::cell::OnceCell<Option<usize>>,
@@ -845,6 +848,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             documents_started: 0,
             leading_run_from: 0,
             yq_no_head: false,
+            first_marker_line_is_text: false,
             first_document_marker: core::cell::OnceCell::new(),
             first_marker_comment: false,
             #[cfg(debug_assertions)]
@@ -4092,9 +4096,14 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// join drops the blanks in front of a first marker, so one that is still indented here is one no
     /// join reached (a front matter after a byte-order mark or under `--header-preprocess=false`),
     /// which yq reads as text, and the yq-only refusals of #8253 leave it to the reading it had.
+    /// A front matter yq reads as text from its first line on ([`Self::first_marker_line_is_text`])
+    /// counts too.
     fn on_indented_first_marker_line(&self, at: usize) -> bool {
         if self.documents_started > 1 {
             return false;
+        }
+        if self.first_marker_line_is_text {
+            return true;
         }
         let line_start = self.input[..at]
             .iter()
@@ -12160,6 +12169,36 @@ struct BuildMode {
     yq_no_head: bool,
 }
 
+#[cfg(feature = "std")]
+std::thread_local! {
+    /// The texts [`note_front_matter_read_as_text`] noted on this thread.
+    static FRONT_MATTER_READ_AS_TEXT: core::cell::RefCell<std::vec::Vec<std::vec::Vec<u8>>> =
+        const { core::cell::RefCell::new(std::vec::Vec::new()) };
+}
+
+/// Notes `text` as a front matter yq reads with its first `---` line as text (#8253): after two
+/// byte-order marks, yq's decoder drops one and go-yaml reads the other as the start of a plain
+/// scalar (`<BOM><BOM>--- |` / `foo` is `"--- | foo"`). `succinctly yq` reads such a text as it did
+/// before #8253, so the yq-only refusals that #8253 added to the first document stay off for it.
+#[cfg(feature = "std")]
+pub fn note_front_matter_read_as_text(text: &[u8]) {
+    FRONT_MATTER_READ_AS_TEXT.with(|texts| texts.borrow_mut().push(text.to_vec()));
+}
+
+/// Whether `input` is a text [`note_front_matter_read_as_text`] noted; never true without a note,
+/// and a lookup of an empty list otherwise.
+fn is_front_matter_read_as_text(input: &[u8]) -> bool {
+    #[cfg(feature = "std")]
+    {
+        FRONT_MATTER_READ_AS_TEXT.with(|texts| texts.borrow().iter().any(|text| text == input))
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        let _ = input;
+        false
+    }
+}
+
 fn build_semi_index_impl(input: &[u8], mode: BuildMode) -> Result<SemiIndex, YamlError> {
     // Text positions (bp_to_text/bp_to_text_end and the select samples and
     // rank arrays derived from them) are stored as u32, so inputs past
@@ -12180,12 +12219,14 @@ fn build_semi_index_impl(input: &[u8], mode: BuildMode) -> Result<SemiIndex, Yam
         p.json_strict = mode.json_strict;
         p.yq_mode = mode.yq_mode;
         p.yq_no_head = mode.yq_no_head;
+        p.first_marker_line_is_text = mode.yq_mode && is_front_matter_read_as_text(input);
         p.parse()
     } else {
         let mut p = Parser::<false>::new(input);
         p.json_strict = mode.json_strict;
         p.yq_mode = mode.yq_mode;
         p.yq_no_head = mode.yq_no_head;
+        p.first_marker_line_is_text = mode.yq_mode && is_front_matter_read_as_text(input);
         p.parse()
     }
 }

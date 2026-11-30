@@ -2665,6 +2665,11 @@ fn apply_front_matter(
     } else {
         yaml.to_vec()
     };
+    // After two marks yq reads the first `---` line as text (`<BOM><BOM>--- |` / `foo` is
+    // `"--- | foo"`), which the reading here does not follow, so #8253's refusals stay off for it.
+    if had_bom && front_matter::leading_bom_len(&raw_bytes) > 0 {
+        succinctly::yaml::note_front_matter_read_as_text(&yaml);
+    }
     // `process` carries the closing line and the body (`None`: nothing closes the front matter).
     let tail = (mode == FrontMatterMode::Process).then(|| fm.body.map(<[u8]>::to_vec));
     Ok((yaml, InputFormat::Yaml, tail.map(Option::unwrap_or_default)))
