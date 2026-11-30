@@ -7349,9 +7349,11 @@ impl<'a> YamlString<'a> {
         // go-yaml has it and `Parser::detect_block_content_indent` does (#6381, #6393).
         // go-yaml never gives a block scalar an indent of 0, so on a document-start line (`--- |`)
         // a first line at column 0 ends the scalar there, as the parser has it: a `#` line is a
-        // comment and `--- |` / `#c` is `""`, and other text is refused by the parser (#8239).
-        // Column-0 comments followed by an indented line keep the zero indent they had, as yq
-        // reads them only after its first document's own marker line, where they are the header's.
+        // comment and `--- |` / `#c` is `""`, and the parser refuses other text below a later
+        // document's marker (#8239).
+        // Comments followed by indented text keep the zero indent they had: yq refuses that text
+        // below a later document's `--- |`, but under `--front-matter` the first comment joins the
+        // header line (#6276) and the text is the scalar's, so neither reading is taken here.
         match Self::detect_block_indent(text, content_start) {
             Some((indent, widest_blank))
                 if indent > base_indent
@@ -7793,9 +7795,11 @@ impl<'a> YamlString<'a> {
         }
     }
 
-    /// Whether the first line from `pos` that is neither blank nor a `#` comment at column 0 is
-    /// indented (#8239). The parser skips such comments under a document's root block scalar
-    /// (`Parser::detect_block_content_indent`) and takes that line as the content.
+    /// Whether the first line from `pos` that is neither blank nor a `#` comment is indented
+    /// (#8239). `pos` starts a line whose text sits at column 0. The parser skips column-0 comments
+    /// under a document's root block scalar (`Parser::detect_block_content_indent`) and takes the
+    /// next line as the content; an indented `#` line there is a comment to go-yaml, whose scalar
+    /// ended at the first comment (`--- >` / `#c` / ` #c` is `""`).
     fn column0_comments_lead_to_indented_line(text: &[u8], mut pos: usize) -> bool {
         loop {
             let indent = text[pos..].iter().take_while(|&&b| b == b' ').count();
@@ -7806,7 +7810,7 @@ impl<'a> YamlString<'a> {
             let blank = any_break_len(text, pos);
             if blank > 0 {
                 pos += blank;
-            } else if indent == 0 && first == b'#' {
+            } else if first == b'#' {
                 while pos < text.len() && any_break_len(text, pos) == 0 {
                     pos += 1;
                 }
