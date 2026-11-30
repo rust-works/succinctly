@@ -93,7 +93,7 @@ fn the_corpus_matches_jq_on_the_call_machine_7977() -> Result<()> {
     let rows: Vec<serde_json::Value> = serde_json::from_str(&text)?;
     assert_eq!(
         rows.len(),
-        182,
+        209,
         "the corpus of scripts/call_machine/cases.py"
     );
     let dir = tempfile::tempdir()?;
@@ -193,18 +193,19 @@ fn the_machine_is_on_unless_the_switch_is_0_7977() -> Result<()> {
 #[test]
 fn a_program_the_machine_declines_keeps_the_shipped_route_7977() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    // The path forms are not the machine's yet (#7977 step 8); jq answers `"a"`.
+    // `sort_by` reaches a C helper with a closure argument, which the machine does not run; jq
+    // answers `1`.
     let got = run(
         &[
             "-n",
-            "def d($n): if $n == 0 then .a else d($n - 1) end; {a: 2} | path(d(3)) | .[0]",
+            "def d($n): if $n == 0 then . else d($n - 1) end; [3, 1, 2] | sort_by(d(3)) | .[0]",
         ],
         Some("1"),
         dir.path(),
     )?;
     assert_eq!(
         (got.stdout.as_str(), got.exit),
-        ("\"a\"\n", 0),
+        ("1\n", 0),
         "{}",
         got.stderr
     );

@@ -22,13 +22,22 @@ fn answer(doc: &str, filter: &str) -> Answer {
     let index = JsonIndex::build(doc.as_bytes());
     let input = to_owned::<JqSemantics, _>(&index.root(doc.as_bytes()).value()).expect("doc");
     let run = run(filter, input).expect("parses");
+    if let Outcome::Halt(_) | Outcome::Unsupported(_) = run.outcome {
+        panic!("{filter}: {:?}", run.outcome);
+    }
+    answer_of(run)
+}
+
+/// A run's outputs, compactly, and how it ended: the uncaught error's message, or the outcome
+/// itself when it is not an error.
+fn answer_of(run: Run) -> Answer {
     let error = match run.outcome {
         Outcome::Done => None,
         Outcome::Error(error) => Some(match error.payload() {
             OwnedValue::String(s) => s.as_str().to_string(),
             other => other.to_json_jq_preserve(),
         }),
-        other => panic!("{filter}: {other:?}"),
+        other => Some(format!("{other:?}")),
     };
     Answer {
         outputs: run
@@ -38,6 +47,96 @@ fn answer(doc: &str, filter: &str) -> Answer {
             .collect(),
         error,
     }
+}
+
+/// The name a [`through_calls`] program's identity function has.
+const THROUGH: &str = "__through";
+
+/// `program` with every sub-expression handed on through a call of `def __through: .;`
+/// (#7977 step 8). A call moves no path (`CALL_JQ` leaves jq's register as it is), so jq answers
+/// the result exactly as it answers `program`; but nearly nothing of it is call-free any more, so
+/// the call machine runs it with its own instructions, where `program` itself would be one leaf
+/// that `Interp` runs. Three places are left as they are, where wrapping would change jq's
+/// bytecode: a constant (one `jv` per site, where a constructor around a call builds a new one
+/// each time), the operand of a `?` that compiles to an `_OPT` opcode (it would become a `try`),
+/// and range/1's spelling-less `0` start.
+fn through_calls(program: &Expr) -> Expr {
+    fn call() -> Expr {
+        Expr::FuncCall {
+            name: String::from(THROUGH),
+            args: Vec::new(),
+            builtin_fallback: None,
+        }
+    }
+    fn wrap(e: &Expr) -> Expr {
+        if constant_value(e).is_some() {
+            return Expr::Pipe(vec![e.clone(), call()].into());
+        }
+        let inner = match e {
+            Expr::Optional(inner)
+                if matches!(
+                    **inner,
+                    Expr::Field(_)
+                        | Expr::Index { .. }
+                        | Expr::Slice { .. }
+                        | Expr::Iterate
+                        | Expr::IndexExpr { .. }
+                        | Expr::SliceExpr { .. }
+                ) =>
+            {
+                Expr::Optional(Box::new(crate::jq::walk::map_subexprs(inner, &mut wrap)))
+            }
+            Expr::Range {
+                from,
+                to: Some(to),
+                step: None,
+            } if matches!(**from, Expr::Literal(Literal::Int(0))) => Expr::Range {
+                from: from.clone(),
+                to: Some(Box::new(wrap(to))),
+                step: None,
+            },
+            Expr::As { var, body, .. } if is_bound_inside(var, body) => e.clone(),
+            _ => crate::jq::walk::map_subexprs(e, &mut wrap),
+        };
+        Expr::Pipe(vec![inner, call()].into())
+    }
+    let Ok(Expr::FuncDef {
+        name,
+        params,
+        body,
+        bound,
+        ..
+    }) = parse(&format!("def {THROUGH}: .; ."))
+    else {
+        panic!("the identity definition parses");
+    };
+    Expr::FuncDef {
+        name,
+        params,
+        body,
+        then: Box::new(wrap(program)),
+        bound,
+    }
+}
+
+/// The call machine's answers to `filter` on `doc` (#7977 step 8), each named for how it ran:
+/// as written and [`through_calls`], with step 3's leaves and with step 1's narrow ones. A run the
+/// machine's compiler declines is left out.
+fn machine_answers(doc: &str, filter: &str) -> Vec<(&'static str, Answer)> {
+    let program = compile(filter).expect("parses");
+    let through = through_calls(&program);
+    let mut answers = Vec::new();
+    for (how, program, leaves) in [
+        ("machine", &program, true),
+        ("machine, narrow leaves", &program, false),
+        ("machine, through calls", &through, true),
+        ("machine, through calls, narrow leaves", &through, false),
+    ] {
+        if let Ok(run) = super::vm::run_forced(program, parse_doc(doc), leaves) {
+            answers.push((how, answer_of(run)));
+        }
+    }
+    answers
 }
 
 /// The stack a test body runs on, registered as the native-stack floor's
@@ -69,9 +168,23 @@ fn err(outputs: &[&str], message: &str) -> Answer {
     }
 }
 
+/// Each row's answer from the interpreter alone: for the rows that pin its own bounds (its loop
+/// caps, its depth guard), where jq has none and the call machine keeps the shipped evaluators'
+/// (`vm/tests.rs` pins those).
+fn check_interp(rows: &[(&str, &str, Answer)]) {
+    for (doc, filter, want) in rows {
+        assert_eq!(&answer(doc, filter), want, "{doc} | {filter}");
+    }
+}
+
+/// Each row's answer, from the interpreter and (#7977 step 8, ADR-0026's amendment) from the
+/// call machine however it runs the row ([`machine_answers`]).
 fn check(rows: &[(&str, &str, Answer)]) {
     for (doc, filter, want) in rows {
         assert_eq!(&answer(doc, filter), want, "{doc} | {filter}");
+        for (how, got) in machine_answers(doc, filter) {
+            assert_eq!(&got, want, "{how}: {doc} | {filter}");
+        }
     }
 }
 
@@ -423,6 +536,32 @@ fn navigation_records_jqs_own_components_5223() {
                 r#"{"a":{"b":1},"b":2}"#,
                 "path(range(.a.b; 3))",
                 err(&[r#"["a","b"]"#], "Invalid path expression with result 2"),
+            ),
+        ]);
+    });
+}
+
+/// `range/3` is `def range($init; $upto; $by): ... $init | while(...)`, so its first output is
+/// `$init` itself: a start that navigated keeps its identity, and the path answers for it
+/// (#7977 step 8: the call machine had made it a computed number). Each row is jq 1.7.1's.
+#[test]
+fn range3_hands_out_its_start_itself_7977() {
+    on_big_stack(|| {
+        check(&[
+            (
+                r#"{"b":1}"#,
+                "first(.b | range(.; 9; 2)) |= 5",
+                ok(&[r#"{"b":5}"#]),
+            ),
+            (
+                r#"{"b":0}"#,
+                "[path(.b | range(.; 3; 1))]",
+                err(&[], "Invalid path expression with result 1"),
+            ),
+            (
+                r#"{"a":3,"b":0}"#,
+                "del(first(.b | range(.;3;1)))",
+                ok(&[r#"{"a":3}"#]),
             ),
         ]);
     });
@@ -1368,6 +1507,67 @@ fn owned_interpreter_matches_the_sval_reference_5223() {
     });
 }
 
+/// #7977 step 8 (ADR-0026's amendment): the call machine answers every row of
+/// [`differential_corpus`] as the interpreter does, run as written (mostly one leaf, which
+/// `Interp` runs from the register the machine hands it) and [`through_calls`] (the machine's own
+/// instructions, `PATH_BEGIN`, `PATH_END` and the register in every fork point), with step 3's
+/// leaves and with step 1's narrow ones. The rows the machine declines are the ones holding a
+/// form it does not run yet ([`super::vm`]'s compiler names it).
+#[test]
+fn the_call_machine_answers_the_differential_corpus_as_the_interpreter_7977() {
+    on_big_stack(|| {
+        let prelude = Prelude::new();
+        let mut differ = Vec::new();
+        let mut declined: BTreeMap<String, usize> = BTreeMap::new();
+        let mut compared = 0;
+        for (doc, filter) in differential_corpus() {
+            let Ok(mut program) = parse(&filter) else {
+                continue;
+            };
+            if !crate::jq::resolve::resolve_all_jq(&mut program).is_empty() {
+                continue;
+            }
+            let input = parse_doc(&doc);
+            let want = owned_summary(&prelude, &program, &input);
+            let through = through_calls(&program);
+            for (how, program, leaves) in [
+                ("as written, narrow leaves", &program, false),
+                ("through calls", &through, true),
+                ("through calls, narrow leaves", &through, false),
+            ] {
+                match super::vm::run_forced(program, input.clone(), leaves) {
+                    Ok(run) => {
+                        compared += 1;
+                        let ending = match run.outcome {
+                            Outcome::Done => String::from("done"),
+                            Outcome::Error(e) => {
+                                format!("error {}", e.payload().to_json_jq_preserve())
+                            }
+                            Outcome::Halt(code) => format!("halt {code}"),
+                            Outcome::Unsupported(what) => format!("unsupported {what}"),
+                        };
+                        let got = summary(&run.outputs, ending);
+                        if got != want {
+                            differ.push(format!(
+                                "{how}: {doc} | {filter}\n  machine: {got:?}\n  interp:  {want:?}"
+                            ));
+                        }
+                    }
+                    Err(why) => *declined.entry(why).or_default() += 1,
+                }
+            }
+        }
+        assert!(compared > 25_000, "{compared}, declined {declined:?}");
+        assert!(
+            differ.is_empty(),
+            "{} rows differ:\n{}",
+            differ.len(),
+            differ.join("\n")
+        );
+        assert_eq!(declined, BTreeMap::new(), "declined");
+    });
+}
+
 /// A negative number is `_negate` of a literal, which jq 1.8 answers with a
 /// fresh literal (#7453, jqlang/jq#3242): identical to nothing else, so a path
 /// expression ending in one is refused, however it is spelled. A zero negates
@@ -1596,7 +1796,7 @@ fn shadowed_builtins_resolve_as_jq_5223() {
 fn a_recursion_too_deep_is_refused_not_overflowed_5223() {
     on_big_stack(|| {
         let def = "def f(n): if n == 0 then 0 else f(n - 1) end;";
-        check(&[("null", &format!("{def} f(300)"), ok(&["0"]))]);
+        check_interp(&[("null", &format!("{def} f(300)"), ok(&["0"]))]);
         // Which check trips first -- the call (`f/1 exceeded ...`) or an
         // argument read (`exceeded ...`) -- depends on where the floor
         // falls, as in the shipped evaluator.
@@ -1635,7 +1835,7 @@ fn a_recursion_too_deep_is_refused_not_overflowed_5223() {
 #[test]
 fn loops_run_in_constant_stack_and_in_jqs_order_5223() {
     on_big_stack(|| {
-        check(&[
+        check_interp(&[
             ("0", "until(. >= 99999; . + 1)", ok(&["99999"])),
             // #5292: past 100,000 states `until` goes on, as jq's does.
             ("0", "until(. >= 300000; . + 1)", ok(&["300000"])),
@@ -1695,7 +1895,7 @@ fn loops_run_in_constant_stack_and_in_jqs_order_5223() {
 #[test]
 fn a_tail_recursive_def_runs_as_a_loop_5379() {
     on_big_stack(|| {
-        check(&[
+        check_interp(&[
             (
                 "0",
                 "def f: if . < 300000 then . + 1 | f else . end; f",
@@ -1822,7 +2022,7 @@ fn the_tail_loops_settle_question_is_the_shared_one_5379() {
 #[test]
 fn a_tail_generator_under_a_collector_is_bounded_5379() {
     on_big_stack(|| {
-        check(&[(
+        check_interp(&[(
             "0",
             "[def f: ., (. + 1 | f); f] | length",
             err(&[], "f/0: maximum outputs exceeded"),
@@ -1973,7 +2173,7 @@ fn the_interpreter_internals_a_cli_run_does_not_reach_5223() {
 #[test]
 fn until_while_caps_hold_in_the_path_interpreter_5292() {
     on_big_stack(|| {
-        check(&[
+        check_interp(&[
             (
                 "0",
                 "until(false; ., .)",

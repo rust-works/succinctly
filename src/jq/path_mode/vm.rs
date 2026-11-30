@@ -463,6 +463,11 @@ impl<T> Stack<T> {
 }
 
 impl Stack<OwnedValue> {
+    /// The top value, read where it is.
+    fn top(&self) -> &OwnedValue {
+        &self.data[self.index as usize].value
+    }
+
     /// jq's `stack_pop`: moved out above the watermark, copied at or below it.
     fn pop(&mut self) -> OwnedValue {
         let i = self.index as usize;
@@ -608,11 +613,13 @@ struct Closure {
     frame: isize,
 }
 
-/// A frame's slot: a variable's value, a closure parameter, or a `[...]` accumulator.
+/// A frame's slot: a variable's value, a closure parameter, a `[...]` accumulator, or the
+/// register a `path(f)` restores when `f` answers ([`compile::Insn::PathBegin`]).
 enum Slot {
     Val(OwnedValue),
     Clo(Closure),
     Acc(Vec<OwnedValue>),
+    Reg(Box<Reg>),
 }
 
 /// What a `try` fork point does with an error that reaches it.
@@ -658,6 +665,13 @@ enum Kind {
         end: Option<Raise>,
         resume: usize,
     },
+    /// [`Kind::Values`] of a leaf run while the register tracked a path (#7977 step 8): each
+    /// output with the register it left.
+    TrackedValues {
+        vals: alloc::vec::IntoIter<(OwnedValue, Reg)>,
+        end: Option<Raise>,
+        resume: usize,
+    },
     /// `DESTRUCTURE_ALT`: an error that reaches it, wrapped or not, resumes the next
     /// alternative at the address, the error dropped; a backtrack with no error passes it.
     Alt(usize),
@@ -666,7 +680,10 @@ enum Kind {
     Unbind(usize),
 }
 
-/// A fork point (jq's `struct forkpoint`): what to resume, and the heights to restore.
+/// A fork point (jq's `struct forkpoint`): what to resume, and the heights to restore. The
+/// register it saved, which jq keeps in the fork point too (`path_len`, `value_at_path`,
+/// `subexp_nest`), is [`Vm::regs`]'s entry at the same height, kept only for code that tracks
+/// paths ([`Code::tracks`]), so a fork point of any other program is no larger.
 struct Fork {
     kind: Kind,
     data: (isize, isize),
@@ -695,6 +712,13 @@ struct Vm<'c, 'e> {
     /// The charged capacities of `slots` and `forks` (as [`Stack::cap`]).
     slots_cap: usize,
     forks_cap: usize,
+    /// jq's path register (`path`, `value_at_path`, `subexp_nest`, #7977 step 8): `Reg::top()`
+    /// throughout a run of code that does not track paths.
+    reg: Reg,
+    /// The register each fork point saved, one per entry of `forks`, when the code tracks paths
+    /// ([`Code::tracks`]); empty otherwise. Its charged capacity is `regs_cap`.
+    regs: Vec<Reg>,
+    regs_cap: usize,
     /// A call's arguments on their way into the callee's slots, kept between calls.
     scratch: Vec<Slot>,
     limits: Limits,
@@ -775,6 +799,15 @@ fn move_to_capacity<T>(v: &mut Vec<T>, want: usize) -> Result<(), ()> {
         v.try_reserve_exact(want.saturating_sub(v.len()))
             .map_err(|_| ())
     }
+}
+
+/// `INDEX`'s `path_intact` failure: `Invalid path expression near attempt to access element ..`.
+#[cold]
+#[inline(never)]
+fn index_not_intact(key: &OwnedValue, container: &OwnedValue) -> Raise {
+    raise_msg(EvalError::invalid_path_expression_near_access(
+        key, container,
+    ))
 }
 
 /// The refusal past [`BUDGET`] or [`Limits::rounds`]: succinctly's own recursion-limit wording
@@ -1040,6 +1073,7 @@ pub(super) struct Spare {
     frames: Vec<Block<FrameRec>>,
     slots: Vec<Slot>,
     forks: Vec<Fork>,
+    regs: Vec<Reg>,
     scratch: Vec<Slot>,
     /// When the next document's run samples the process's memory.
     sampler: Sampler,
@@ -1083,6 +1117,9 @@ impl<'c, 'e> Vm<'c, 'e> {
             forks: spare.forks,
             slots_cap: 0,
             forks_cap: 0,
+            reg: Reg::top(),
+            regs: spare.regs,
+            regs_cap: 0,
             scratch: spare.scratch,
             limits,
             sampler: spare.sampler,
@@ -1104,6 +1141,7 @@ impl<'c, 'e> Vm<'c, 'e> {
             frames: keep(self.frames.data),
             slots: keep(self.slots),
             forks: keep(self.forks),
+            regs: keep(self.regs),
             scratch: keep(self.scratch),
             sampler: self.sampler,
         }
@@ -1351,6 +1389,7 @@ impl<'c, 'e> Vm<'c, 'e> {
             .saturating_add(room(&self.frames.data))
             .saturating_add(room(&self.slots))
             .saturating_add(room(&self.forks))
+            .saturating_add(room(&self.regs))
     }
 
     /// The bytes the control state holds, for [`BUDGET`]: the stacks, slots and fork points by
@@ -1360,6 +1399,7 @@ impl<'c, 'e> Vm<'c, 'e> {
             + self.frames.cap * core::mem::size_of::<Block<FrameRec>>()
             + self.slots_cap * core::mem::size_of::<Slot>()
             + self.forks_cap * core::mem::size_of::<Fork>()
+            + self.regs_cap * core::mem::size_of::<Reg>()
     }
 
     /// Push onto the data stack, growing it within the budget.
@@ -1520,6 +1560,17 @@ impl<'c, 'e> Vm<'c, 'e> {
             self.limits.bytes,
         )
         .map_err(|()| self.current_def())?;
+        if self.code.tracks {
+            // The registers the fork points save grow with them, within the same budget.
+            if !self.growth_fits(bytes_of(&self.regs), false) {
+                return Err(self.current_def());
+            }
+            while self.regs_cap < self.forks_cap {
+                let used = self.bytes();
+                grow(&mut self.regs, &mut self.regs_cap, used, self.limits.bytes)
+                    .map_err(|()| self.current_def())?;
+            }
+        }
         Ok(())
     }
 
@@ -1602,6 +1653,11 @@ impl<'c, 'e> Vm<'c, 'e> {
         // Built in place: a fork point is large, and is not passed through a call.
         let fork = self.save(kind);
         self.forks.push(fork);
+        if self.code.tracks {
+            // `stack_save`'s `path_len`, `value_at_path` and `subexp_nest`: the register the
+            // fork point restores. `grow_forks` gave `regs` the room.
+            self.regs.push(self.reg.clone());
+        }
         Ok(())
     }
 
@@ -1778,6 +1834,12 @@ impl<'c, 'e> Vm<'c, 'e> {
             Insn::Leaf(k) => return self.leaf(*k, pc),
             Insn::Each(opt) => {
                 let c = self.data.pop();
+                if !self.reg.intact(&c) {
+                    // `path_intact` first, raising under `EACH_OPT` too (#7977 step 8).
+                    return Err(raise_msg(EvalError::invalid_path_expression_near_iterate(
+                        &c,
+                    )));
+                }
                 if !matches!(c, OwnedValue::Array(_) | OwnedValue::Object(_)) {
                     if *opt {
                         return Ok(Flow::Back);
@@ -1794,12 +1856,17 @@ impl<'c, 'e> Vm<'c, 'e> {
                     return Ok(Flow::Back);
                 }
                 let first = element(&c, 0);
+                let key = self.reg.tracking().then(|| self.element_key(&c, 0));
                 if n > 1 {
                     self.fork(Kind::Each {
                         container: c,
                         next: 1,
                         resume: pc + 1,
                     })?;
+                }
+                if let Some(key) = key {
+                    // `path_append` after `stack_save`, as on a resumption.
+                    self.track(key, first.clone());
                 }
                 self.push(first)?;
             }
@@ -1820,7 +1887,14 @@ impl<'c, 'e> Vm<'c, 'e> {
                         resume: pc + 1,
                     })?;
                 }
-                self.push(range_start(start, &max))?;
+                if self.reg.tracking() {
+                    // `RANGE` hands out its start value itself first: a path expression whose
+                    // start navigated to a number (`path(range(.a; 3))`) answers its path for it
+                    // (#7977 step 8), as `Interp`'s `range` does.
+                    self.push(start)?;
+                } else {
+                    self.push(range_start(start, &max))?;
+                }
             }
             // The input builtins (#7977 step 7) read the queue the CLI seeded through the reads
             // the shipped evaluators make, so the machine reads what they would, in jq's order.
@@ -1981,19 +2055,54 @@ impl<'c, 'e> Vm<'c, 'e> {
             }
             Insn::Negate => {
                 let v = self.data.pop();
-                self.push(arith_negate::<JqSemantics>(v).map_err(raise_eval)?)?;
+                // `_negate` answers a fresh value, as `Interp`'s does.
+                let negated = arith_negate::<JqSemantics>(v.clone()).map_err(raise_eval)?;
+                self.push(fresh(negated, &[&v]))?;
             }
             Insn::Index => {
                 let k = self.data.pop();
                 let c = self.data.pop();
-                let v = self.it.jv_get(&c, &k)?;
+                let v = if self.reg.tracking() {
+                    self.tracked_index(c, k)?
+                } else {
+                    self.it.jv_get(&c, &k)?
+                };
                 self.push(v)?;
             }
             Insn::IndexK(k) => {
                 let c = self.data.pop();
-                let v = self.it.jv_get(&c, &code.consts[*k as usize])?;
+                let key = &code.consts[*k as usize];
+                let v = if self.reg.tracking() {
+                    self.tracked_index(c, key.clone())?
+                } else {
+                    self.it.jv_get(&c, key)?
+                };
                 self.push(v)?;
             }
+            Insn::IndexOpt => {
+                let k = self.data.pop();
+                let c = self.data.pop();
+                if !self.reg.intact(&c) {
+                    // `path_intact` raises under `INDEX_OPT` too.
+                    return Err(index_not_intact(&k, &c));
+                }
+                match self.it.jv_get(&c, &k) {
+                    Ok(v) => {
+                        if self.reg.tracking() {
+                            self.track(k, v.clone());
+                        }
+                        self.push(v)?;
+                    }
+                    // `INDEX_OPT` drops the get's own error, never an escape raised past every
+                    // handler.
+                    Err(Raise::Error(_)) => return Ok(Flow::Back),
+                    Err(other) => return Err(other),
+                }
+            }
+            Insn::SubexpBegin => self.reg.nest += 1,
+            Insn::SubexpEnd => self.reg.nest -= 1,
+            Insn::PathBegin(s) => self.path_begin(*s),
+            Insn::PathEnd(s) => self.path_end(*s)?,
             Insn::Insert => {
                 let input = self.data.pop();
                 let v = self.data.pop();
@@ -2099,6 +2208,84 @@ impl<'c, 'e> Vm<'c, 'e> {
         Ok(next)
     }
 
+    /// `INDEX` while the register tracks a path (#7977 step 8): `path_intact` on the container,
+    /// `jv_get`, then `path_append` of the key as given and the value.
+    #[cold]
+    #[inline(never)]
+    fn tracked_index(&mut self, c: OwnedValue, k: OwnedValue) -> Result<OwnedValue, Raise> {
+        if !self.reg.intact(&c) {
+            return Err(index_not_intact(&k, &c));
+        }
+        let v = self.it.jv_get(&c, &k)?;
+        self.track(k, v.clone());
+        Ok(v)
+    }
+
+    /// `path_append`: the register moves to `value`, at `key` past its path. A no-op when it
+    /// does not track (in a subexpression, or outside every `path(f)`).
+    #[cold]
+    #[inline(never)]
+    fn track(&mut self, key: OwnedValue, value: OwnedValue) {
+        let reg = core::mem::replace(&mut self.reg, Reg::top());
+        self.reg = reg.append(key, value);
+    }
+
+    /// The key `EACH` appends for the `i`th element of `container`: the index of an array's, an
+    /// object's own key `jv` ([`object_key`]).
+    #[cold]
+    #[inline(never)]
+    fn element_key(&self, container: &OwnedValue, i: usize) -> OwnedValue {
+        match container {
+            OwnedValue::Object(map) => {
+                // A key handed out unpromoted would be identical to nothing it should be (#7489).
+                debug_assert!(self.it.key_ids.get(), "hands_out_keys missed an iteration");
+                object_key(&map.iter_stored().as_slice()[i].0)
+            }
+            _ => OwnedValue::Int(i as i64),
+        }
+    }
+
+    /// `PATH_BEGIN` (#7977 step 8): the register the path expression starts from is a new one,
+    /// an empty path at the input (`[v] -> [v]`), and the one it replaces waits in slot `s` for
+    /// [`Vm::path_end`]. jq keeps that register on its data stack, under a fork point that puts it
+    /// back on a backtrack out of the expression; here every fork point below already restores
+    /// the whole register it saved, and the slot is written again by the next `PATH_BEGIN` of
+    /// this frame, which no fork point inside the expression outlives.
+    #[cold]
+    #[inline(never)]
+    fn path_begin(&mut self, s: u16) {
+        let inner = Reg {
+            path: Some(PathList::default()),
+            node: self.data.top().clone(),
+            nest: 0,
+        };
+        let outer = core::mem::replace(&mut self.reg, inner);
+        *self.slot(0, s) = Slot::Reg(Box::new(outer));
+    }
+
+    /// `PATH_END`: the expression's output must be the register's node (`path_intact`); its path
+    /// is the output (`[v] -> [path]`), and the register is the one [`Vm::path_begin`] kept in
+    /// slot `s`, there for every later output of the expression too.
+    #[cold]
+    #[inline(never)]
+    fn path_end(&mut self, s: u16) -> Result<(), Raise> {
+        let v = self.data.pop();
+        if !self.reg.intact(&v) {
+            return Err(raise_msg(EvalError::invalid_path_expression(&v)));
+        }
+        let path = self
+            .reg
+            .path
+            .as_ref()
+            .map_or(OwnedValue::Null, PathList::to_array);
+        self.reg = match self.slot(0, s) {
+            Slot::Reg(outer) => (**outer).clone(),
+            // patchcov: coverage tolerate-line reason="unreachable: PATH_END runs only after its own PATH_BEGIN stored the register"
+            _ => Reg::top(),
+        };
+        self.push(path)
+    }
+
     /// An output of the frame at `top`, charged to its loop, or to its owner's.
     #[inline(always)]
     fn count_output(&mut self, top: usize, owner: i32) -> Result<(), Raise> {
@@ -2174,6 +2361,9 @@ impl<'c, 'e> Vm<'c, 'e> {
     /// once, the rest (and an error after them) become a [`Kind::Values`] fork point.
     #[inline(never)]
     fn leaf(&mut self, k: u32, pc: usize) -> Result<Flow, Raise> {
+        if self.reg.tracking() {
+            return self.tracked_leaf(k, pc);
+        }
         let code = self.code;
         let leaf = &code.leaves[k as usize];
         let input = self.data.pop();
@@ -2230,6 +2420,64 @@ impl<'c, 'e> Vm<'c, 'e> {
                 resume: pc + 1,
             })?;
         }
+        self.push(v)?;
+        Ok(Flow::Next(pc + 1))
+    }
+
+    /// [`Self::leaf`] while the register tracks a path (#7977 step 8): the leaf runs from the
+    /// register, and each output carries the register it left, which the machine takes up with
+    /// it. A register that does not track goes through a leaf unchanged (`Interp` moves only one
+    /// that tracks), so a leaf run without one starts from `Reg::top()` and leaves the register
+    /// as it was. Code that tracks has no native leaf ([`compile::LeafCode::native`]).
+    #[cold]
+    #[inline(never)]
+    fn tracked_leaf(&mut self, k: u32, pc: usize) -> Result<Flow, Raise> {
+        let code = self.code;
+        let leaf = &code.leaves[k as usize];
+        debug_assert!(!leaf.native, "code that tracks paths has no native leaf");
+        let input = self.data.pop();
+        let view = LeafView {
+            vars: &leaf.vars,
+            frames: &self.frames,
+            slots: &self.slots,
+        };
+        let env = Env::over_slots(&view);
+        let mut first = None;
+        let mut rest = Vec::new();
+        let mut full = false;
+        let end = self
+            .it
+            .eval(&leaf.expr, &env, input, self.reg.clone(), &mut |v, r| {
+                if first.is_none() {
+                    first = Some((v, r));
+                } else {
+                    if rest.len() == rest.capacity() && reserve(&mut rest).is_err() {
+                        full = true;
+                        return Err(Raise::Stop);
+                    }
+                    rest.push((v, r));
+                }
+                Ok(())
+            });
+        if full {
+            return Err(self.current_def());
+        }
+        self.check_clock()?;
+        let Some((v, reg)) = first else {
+            return match end {
+                Ok(()) => Ok(Flow::Back),
+                Err(raise) => Err(raise),
+            };
+        };
+        self.check_leaf(&v)?;
+        if !rest.is_empty() || end.is_err() {
+            self.fork(Kind::TrackedValues {
+                vals: rest.into_iter(),
+                end: end.err(),
+                resume: pc + 1,
+            })?;
+        }
+        self.reg = reg;
         self.push(v)?;
         Ok(Flow::Next(pc + 1))
     }
@@ -2356,9 +2604,14 @@ impl<'c, 'e> Vm<'c, 'e> {
         // The arguments, last first: values come off the data stack.
         let mut scratch = core::mem::take(&mut self.scratch);
         scratch.clear();
+        // `range/3` hands out `$from` itself first: while a path is tracked it stays the value the
+        // caller computed, so a start that navigated to a number keeps its identity, as
+        // `RANGE`'s does (#7977 step 8).
+        let tracking = self.reg.tracking();
         for spec in args.iter().rev() {
             scratch.push(match *spec {
                 ArgSpec::Value => Slot::Val(self.data.pop()),
+                ArgSpec::RangeStart if tracking => Slot::Val(self.data.pop()),
                 ArgSpec::RangeStart => Slot::Val(range_by_start(self.data.pop())),
                 ArgSpec::Lambda(l) => Slot::Clo(Closure {
                     func: l,
@@ -2555,7 +2808,11 @@ impl<'c, 'e> Vm<'c, 'e> {
                     _ => break,
                 },
                 (
-                    Kind::Each { .. } | Kind::Range { .. } | Kind::Inputs(_) | Kind::Values { .. },
+                    Kind::Each { .. }
+                    | Kind::Range { .. }
+                    | Kind::Inputs(_)
+                    | Kind::Values { .. }
+                    | Kind::TrackedValues { .. },
                     None,
                 ) => break,
                 (_, None) => {}
@@ -2577,6 +2834,7 @@ impl<'c, 'e> Vm<'c, 'e> {
         if let Some(fork) = self.forks.get(cut) {
             let (data, frames) = (fork.data.1, fork.frames.1);
             self.forks.truncate(cut);
+            self.regs.truncate(cut);
             self.data.limit = data;
             self.frames.limit = frames;
         }
@@ -2779,12 +3037,17 @@ impl<'c, 'e> Vm<'c, 'e> {
                     None => Ok(None),
                 };
             };
+            if let Some(reg) = self.regs.pop() {
+                // `stack_restore`: the register the fork point saved (#7977 step 8).
+                self.reg = reg;
+            }
             // Nothing past an uncatchable raise runs: drop the rest at once.
             if matches!(
                 err,
                 Some(Raise::Fatal(_) | Raise::Halt(_) | Raise::Stop | Raise::Unsupported(_))
             ) {
                 self.forks.clear();
+                self.regs.clear();
                 return Err(err.take().unwrap_or(Raise::Stop));
             }
             self.data.restore(fork.data);
@@ -2842,12 +3105,21 @@ impl<'c, 'e> Vm<'c, 'e> {
                 } => {
                     if err.is_none() {
                         let v = element(&container, next);
+                        let key = self
+                            .reg
+                            .tracking()
+                            .then(|| self.element_key(&container, next));
                         if next + 1 < length(&container) {
                             self.fork(Kind::Each {
                                 container,
                                 next: next + 1,
                                 resume,
                             })?;
+                        }
+                        if let Some(key) = key {
+                            // `path_append` after `stack_save`: the fork point keeps the register
+                            // at `EACH`'s entry (#7977 step 8).
+                            self.track(key, v.clone());
                         }
                         self.push(v)?;
                         return Ok(Some(resume));
@@ -2896,6 +3168,25 @@ impl<'c, 'e> Vm<'c, 'e> {
                                 if vals.len() > 0 || end.is_some() {
                                     self.fork(Kind::Values { vals, end, resume })?;
                                 }
+                                self.push(v)?;
+                                return Ok(Some(resume));
+                            }
+                            None => err = end,
+                        }
+                    }
+                }
+                Kind::TrackedValues {
+                    mut vals,
+                    end,
+                    resume,
+                } => {
+                    if err.is_none() {
+                        match vals.next() {
+                            Some((v, reg)) => {
+                                if vals.len() > 0 || end.is_some() {
+                                    self.fork(Kind::TrackedValues { vals, end, resume })?;
+                                }
+                                self.reg = reg;
                                 self.push(v)?;
                                 return Ok(Some(resume));
                             }
@@ -2954,7 +3245,8 @@ pub(super) fn set_observer(observer: Option<fn(CallMachineEvent)>) {
 }
 
 /// The routing rule: a program with a self-recursive `def` whose every node [`compile`] accepts
-/// (it declines the input builtins among the rest), answered with its code. The compiler is the
+/// (it declines what the path-mode interpreter declines, and the prelude bodies that reach a C
+/// helper with a closure argument), answered with its code. The compiler is the
 /// decliner, so there is one definition of what the machine runs.
 ///
 /// A run whose route is pinned (`pin_route`) decides once, as its route is pinned, and keeps the
@@ -2989,6 +3281,41 @@ fn note(event: CallMachineEvent) {
     }
     #[cfg(not(feature = "std"))]
     let _ = event;
+}
+
+/// Run `program` on `input`, a document, on the machine whether or not it holds a recursive `def`
+/// (the router's rule), or say why the compiler declines it: for the tests that hold the machine
+/// to the path-mode interpreter's corpus (#7977 step 8). `leaves: false` is step 1's narrow leaf
+/// rule, under which the machine runs every `.[]`, `range`, `[...]` and `reduce` itself.
+#[cfg(test)]
+pub(super) fn run_forced(program: &Expr, input: OwnedValue, leaves: bool) -> Result<Run, String> {
+    with_prelude(|prelude| {
+        let it = Interp::new(prelude);
+        let code = compile::compile_built(&it, program, true, true, leaves)?;
+        let mut input = input;
+        it.prepare(program, &mut input);
+        let mut outputs = Vec::new();
+        let mut vm = Vm::new(&it, &code, SHIPPED);
+        let calls = || {
+            (
+                INTERP_CALLS.with(Cell::get),
+                super::super::eval::RESOLVER_DEF_CALLS.with(Cell::get),
+            )
+        };
+        let before = calls();
+        let result = vm.exec(input, &mut |v| {
+            outputs.push(v);
+            true
+        });
+        // The acceptance of #7977 step 8: a program the machine runs reaches neither
+        // `Interp`'s call path nor the resolver's `DefCall` arm, only call-free leaves.
+        assert_eq!(calls(), before, "the machine reached a shipped call path");
+        let outcome = match result {
+            Ok(()) => Outcome::Done,
+            Err(raise) => Interp::outcome(raise),
+        };
+        Ok(Run { outputs, outcome })
+    })
 }
 
 #[cfg(test)]
