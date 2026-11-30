@@ -10856,7 +10856,11 @@ fn split_leading_filtering_nav(expr: &Expr) -> Option<(Expr, Expr)> {
     let (nav, rest) = split_leading_nav_then_write(expr, &|stage| {
         !matches!(strip_parens(stage), Expr::Identity) && navigates_and_filters_only(stage)
     })?;
-    Some((pipe_of(&nav), rest))
+    // The rest may run once per node and then again on the route below: it must have no effect of
+    // its own to repeat.
+    let nav = pipe_of(&nav);
+    let repeats = |part: &Expr| condition_has_effect(part) || calls_a_def(part);
+    (!repeats(&nav) && !repeats(&rest)).then_some((nav, rest))
 }
 
 /// `expr`'s plain-pipe stages split after its leading run of stages `is_nav` accepts, when that
@@ -11269,28 +11273,30 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
         }
         // #8244: the same for a navigation that answers nodes by iterating or selecting
         // (`.[] | .x = 1`, `..|select(tag == "!!seq") | .[0] = 9`): the rest runs on each node it
-        // answers, as the document that node is. Only when every answer is a node that carries
-        // its own presentation (no comment after a sequence item's `-`, which the parent walk
-        // holds); the first answer whose write fails ends the run, as it ends the whole pipe.
+        // answers, as the document that node is ([`navigated_nodes`] says which answers qualify).
+        // A run that reports anything (`.x = 1` on a sequence) is dropped for the route below,
+        // which reports it as it always has: yq prints none of the outputs before the failure.
         if let Some((nav, rest)) = split_leading_filtering_nav(expr) {
             if let Some(navigated) = navigated_nodes(&nav, cursor) {
+                let mut scratch = ErrorSink::default();
                 let mut out = Vec::with_capacity(navigated.len());
                 for node in navigated {
-                    let reports = sink.report_count();
                     out.extend(evaluate_yaml_cursor_core(
                         node,
                         &rest,
-                        sink,
+                        &mut scratch,
                         need_comments,
                         strip_style,
                         sort_keys,
                         CoreRoute::printed(None),
                     )?);
-                    if sink.report_count() != reports {
+                    if scratch.report_count() != 0 {
                         break;
                     }
                 }
-                return Ok(out);
+                if scratch.report_count() == 0 {
+                    return Ok(out);
+                }
             }
         }
     }
@@ -11376,15 +11382,13 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
 /// The nodes `nav` answers on `cursor`, each a node of the document that carries its own
 /// presentation (#8244); `None` when an answer is anything else (a computed value, a sequence item
 /// with a comment after its `-`, which the parent walk holds), when the navigation raises, or when
-/// running it here would repeat an effect (`debug`, `input`, a `def` call) the program then runs
-/// again.
+/// one answer is another or lies inside another (`..` answers a mapping and its members): yq
+/// writes the nodes in place, so the outer answer prints what the writes on the inner ones did,
+/// which a write run on each node alone cannot show.
 fn navigated_nodes<'a, W: AsRef<[u64]> + Clone>(
     nav: &Expr,
     cursor: YamlCursor<'a, W>,
 ) -> Option<Vec<YamlCursor<'a, W>>> {
-    if condition_has_effect(nav) || calls_a_def(nav) {
-        return None;
-    }
     let mut nodes = Vec::new();
     let mut nodes_only = true;
     let control = eval_each_with_cursor_using::<YqSemantics, _>(nav, cursor, &mut |result| {
@@ -11395,12 +11399,21 @@ fn navigated_nodes<'a, W: AsRef<[u64]> + Clone>(
         }
         nodes_only
     });
-    (control.is_none()
-        && nodes_only
-        && nodes
-            .iter()
-            .all(|node| node.dash_wrapper_comment().is_none()))
-    .then_some(nodes)
+    if control.is_some() || !nodes_only {
+        return None;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(nodes.len());
+    if !nodes.iter().all(|node| seen.insert(node.bp_position())) {
+        return None;
+    }
+    let nested = |node: &YamlCursor<'a, W>| {
+        std::iter::successors(node.parent(), YamlCursor::parent)
+            .any(|above| seen.contains(&above.bp_position()))
+    };
+    nodes
+        .iter()
+        .all(|node| node.dash_wrapper_comment().is_none() && !nested(node))
+        .then_some(nodes)
 }
 
 /// The branches of a query that is itself a `,`, flattened through parentheses and nested commas
