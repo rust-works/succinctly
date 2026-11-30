@@ -9303,8 +9303,9 @@ fn meta_rhs_answer(
 /// Whether a metadata `|=`'s right side reads its target's value and nothing else (#8141): no
 /// navigation, whose absent key yq reads as no node where this evaluation reads `null`, and no
 /// read of the node's position or metadata, which the value this pass evaluates it over does not
-/// carry (`tag` and `type` read the node's tag). Literals, operators, `if`, interpolation, `error`,
-/// `select`, `tostring`, `tonumber` and `length` over `.`, through pipes and unions.
+/// carry. Literals, operators, `if`, interpolation, `error`, `select`, `tostring`, `tonumber` and
+/// `length` over `.`, through pipes and unions, and `tag` and `type`, which read the node's tag:
+/// [`meta_rhs_reads_a_tag`] says when the value's answers it.
 fn meta_rhs_reads_the_value_only(value: &Expr) -> bool {
     !jq::walk::any_subexpr(value, &mut |e| {
         !matches!(
@@ -9326,6 +9327,8 @@ fn meta_rhs_reads_the_value_only(value: &Expr) -> bool {
                 | Expr::Error(_)
                 | Expr::Builtin(
                     Builtin::Select(_)
+                        | Builtin::Tag
+                        | Builtin::Type
                         | Builtin::ToString
                         | Builtin::ToNumber
                         | Builtin::Length
@@ -9333,6 +9336,14 @@ fn meta_rhs_reads_the_value_only(value: &Expr) -> bool {
                 )
         )
     })
+}
+
+/// Whether a metadata right side reads a node's tag (`tag`, `type`), which the value this pass
+/// evaluates it over answers as yq does only for a node that is no string, in a document with no
+/// alias, explicit tag or merge key (#8141): a quoted `"2024-01-01"` is `!!str` and a plain `1_000`
+/// `!!int` in yq, where the value reads `!!timestamp` and `!!str`.
+fn meta_rhs_reads_a_tag(value: &Expr) -> bool {
+    jq::walk::contains_builtin(value, |b| matches!(b, Builtin::Tag | Builtin::Type))
 }
 
 /// The outputs of a metadata write's right-hand side that yq reads as a node to take a text
@@ -9570,9 +9581,17 @@ fn resolve_one_meta_assign(
                 | WritableSlot::Anchor
                 | WritableSlot::Alias
         );
+    // A `|=` right side that reads a tag reads each target's as yq does where no target is a
+    // string ([`meta_rhs_reads_a_tag`]); one that reads none is answered the same either way.
+    let tags_exact = !meta_rhs_reads_a_tag(value)
+        || paths.iter().all(|(path, on_key)| {
+            !*on_key && !matches!(owned_value_at(current, path), Some(OwnedValue::String(_)))
+        });
     // There `tag` reads an integer of the value as `!!int`, as yq does; elsewhere as before, where
-    // the text it gives could not be placed as yq places it.
-    let _int_tag = plain_value_slot.then(jq::computed_int_tag::enter);
+    // the text it gives could not be placed as yq places it, or (for a `|=`) where the targets the
+    // right side gives no node could not carry the text before them as yq does.
+    let int_tag = plain_value_slot && (!is_update || tags_exact);
+    let _int_tag = int_tag.then(jq::computed_int_tag::enter);
     let reports_before = sink.report_count();
     let mut texts = Vec::with_capacity(paths.len());
     if is_update {
@@ -9586,8 +9605,9 @@ fn resolve_one_meta_assign(
         // == 5)` over `a: 1` / `b: 5` / `c: 1` writes no comment on `a` and `# 5` on `b` and `c`.
         // Only where that text is placed as any other (`plain_value_slot`, whose targets are
         // named in yq's order), and for a right side that reads the target's value alone
-        // ([`meta_rhs_reads_the_value_only`]), whose text before it is yq's.
-        let carries = plain_value_slot && meta_rhs_reads_the_value_only(value);
+        // ([`meta_rhs_reads_the_value_only`]) and its tags as yq does (`tags_exact`), whose text
+        // before it is yq's.
+        let carries = int_tag && tags_exact && meta_rhs_reads_the_value_only(value);
         let mut last = String::new();
         for (path, on_key) in paths {
             // A key node's own value is its text (`|=` binds `.` to it).
