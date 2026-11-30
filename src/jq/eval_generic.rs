@@ -129,6 +129,7 @@ use super::value::{
     jq_literal_int_to_f64, owned_value_eq, subarray_indices, NumberRepr, ObjectMapOf, OwnedValue,
     SharableString, Teardown,
 };
+use super::walk::any_subexpr;
 
 /// Recursion-depth ceiling for [`to_owned`]/[`to_owned_cursor`]/
 /// [`to_owned_with_comments`] (#998).
@@ -3021,12 +3022,64 @@ fn yq_string_op_probe(
     })
 }
 
+/// Whether `tag` reads a computed integer as `!!int` (#8141).
+///
+/// Set while the yq runner evaluates a metadata write's right side whose `tag` of an integer it
+/// can place as yq does: the runner reindexes the target's value with each integer spelled
+/// as the bridge's computed-integer token (#6275), which `tag` reads as `!!float` otherwise. Only
+/// the `line_comment`, `style`, `tag`, `anchor` and `alias` slots of a document without an alias,
+/// an explicit tag or a merge key ask for it; elsewhere a corrected text would reach a placement
+/// that refuses it (#2796), an alias whose own tag yq reads as `""`, or a custom-tagged node the
+/// value no longer tags.
+#[cfg(feature = "std")]
+pub mod computed_int_tag {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Whether a computed integer reads as `!!int`.
+    pub(crate) fn active() -> bool {
+        ACTIVE.with(Cell::get)
+    }
+
+    /// Restores the previous state on drop, however the evaluation ends.
+    #[must_use]
+    pub struct Guard(bool);
+
+    /// Reads a computed integer as `!!int` for the caller's scope.
+    ///
+    /// Not a supported entry point.
+    #[doc(hidden)]
+    pub fn enter() -> Guard {
+        Guard(ACTIVE.with(|c| c.replace(true)))
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTIVE.with(|c| c.set(self.0));
+        }
+    }
+}
+
+#[cfg(not(feature = "std"))]
+mod computed_int_tag {
+    pub(crate) fn active() -> bool {
+        false
+    }
+}
+
 fn document_value_type_tag<V: DocumentValue>(value: &V) -> &'static str {
     if value.is_null() {
         "!!null"
     } else if value.as_bool().is_some() {
         "!!bool"
-    } else if value.as_i64().is_some() {
+    } else if value.as_i64().is_some()
+        || (computed_int_tag::active() && value.bridge_computed_int().is_some())
+    {
+        // A computed integer the reindex bridge wrote as its token (#6275) is an integer where
+        // the yq runner asks for it ([`computed_int_tag`], #8141).
         "!!int"
     } else if value.as_f64().is_some() {
         "!!float"
@@ -7106,6 +7159,10 @@ fn eval_on_owned_over<S: EvalSemantics, V: DocumentValue>(
     // written out and indexed again.
     if let Some(mapped) = crate::jq::eval::eval_owned_map_projection::<S>(expr, &owned) {
         return GenericResult::Owned(mapped);
+    }
+    // #8069: and yq's `map(.)` over one, the tail of a `map` body's list walk, is the array.
+    if crate::jq::eval::is_owned_map_identity::<S>(expr, &owned) {
+        return GenericResult::Owned(owned);
     }
 
     // #6608: nor does `{id, name}` or `[.a]`, which read their fields off the tree.
@@ -11942,6 +11999,141 @@ pub(crate) fn enter_every_document_read() -> EveryDocumentReadGuard {
 
 /// The RAII guard [`enter_every_document_read`] returns.
 pub(crate) type EveryDocumentReadGuard = every_document_read::Guard;
+
+/// yq's `with_entries` over an unexploded alias node is `has no keys` (#8174): whether the run's
+/// program may raise it. `std` only, like [`file_names`]; the CLI driver sets it, and without it
+/// `with_entries` reads the anchored value.
+#[cfg(any(feature = "std", test))]
+mod alias_refusal {
+    use std::cell::Cell;
+
+    thread_local! {
+        static CURRENT: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) fn get() -> bool {
+        CURRENT.with(Cell::get)
+    }
+
+    /// Restores the previous setting when dropped.
+    pub struct Guard(bool);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            CURRENT.with(|c| c.set(self.0));
+        }
+    }
+
+    pub(crate) fn enter(allowed: bool) -> Guard {
+        Guard(CURRENT.with(|c| c.replace(allowed)))
+    }
+}
+
+#[cfg(not(any(feature = "std", test)))]
+mod alias_refusal {
+    pub(crate) fn get() -> bool {
+        false
+    }
+
+    pub struct Guard;
+
+    pub(crate) fn enter(_allowed: bool) -> Guard {
+        Guard
+    }
+}
+
+/// Decide for `program` whether `with_entries` over an alias node raises, until the returned guard
+/// is dropped (#8174).
+pub(crate) fn enter_alias_refusal(program: &Expr) -> AliasRefusalGuard {
+    alias_refusal::enter(alias_nodes_stay_as_read(program))
+}
+
+/// The RAII guard [`enter_alias_refusal`] returns.
+pub(crate) type AliasRefusalGuard = alias_refusal::Guard;
+
+/// Whether an alias node this evaluator reads from the document is still an alias node to yq,
+/// wherever `program` reads it (#8174). Raising is only safe then, so anything in doubt is `false`.
+///
+/// Only a program made of navigation and pass-through stages qualifies: `.`, a field, an index,
+/// `.[]` (with or without `?`), a pipe, a comma, parentheses, a literal, a variable and an `as`
+/// binding of such, an array collected from such, and `with_entries` itself. Anything else can
+/// change what yq reads: yq writes in place (`explode`, an assignment), its encoders (`tojson`,
+/// `@csv`, ...) explode the alias they encode, `parent` names the anchor's node, a predicate or
+/// comparison reads the alias node's own empty content where the cursor here reads the anchor's
+/// (`select(has("p"))`, a `null` alias that is truthy to yq), and `eval` runs a program this does
+/// not see.
+///
+/// A `with_entries` body may hold anything but a metadata write, `parent` or `eval` while it is the
+/// program's only `with_entries`, the program has no comma and the body reads no variable.
+/// Otherwise every body must be navigation too: a write changes the entries, which yq's nodes hold, and an encoder in a body
+/// (`with_entries(select(($v | tojson) != ""))`) explodes the alias `$v` names, in place, before a
+/// later `$v | with_entries(.)` reads it.
+fn alias_nodes_stay_as_read(program: &Expr) -> bool {
+    fn navigation(
+        e: &Expr,
+        calls: &mut usize,
+        bodies_navigate: &mut bool,
+        commas: &mut bool,
+    ) -> bool {
+        match e {
+            Expr::Identity
+            | Expr::Field(_)
+            | Expr::Index { .. }
+            | Expr::Iterate
+            | Expr::Literal(_)
+            | Expr::Var(_) => true,
+            Expr::Paren(inner) | Expr::Optional(inner) | Expr::Array(inner) => {
+                navigation(inner, calls, bodies_navigate, commas)
+            }
+            Expr::Pipe(stages) => stages
+                .iter()
+                .all(|stage| navigation(stage, calls, bodies_navigate, commas)),
+            Expr::Comma(items) => {
+                *commas = true;
+                items
+                    .iter()
+                    .all(|item| navigation(item, calls, bodies_navigate, commas))
+            }
+            Expr::As { expr, body, .. } => {
+                navigation(expr, calls, bodies_navigate, commas)
+                    && navigation(body, calls, bodies_navigate, commas)
+            }
+            Expr::Builtin(Builtin::WithEntries(body)) => {
+                *calls += 1;
+                // A body may hold anything where it is the program's only reader, but where a
+                // comma or a second `with_entries` reads a node after it, what the body does to
+                // the nodes it reaches (an encoder explodes `$v` in place) is seen there.
+                let mut inner_calls = 0;
+                let mut inner_commas = false;
+                let mut inner_bodies = true;
+                let navigates =
+                    navigation(body, &mut inner_calls, &mut inner_bodies, &mut inner_commas)
+                        && inner_bodies;
+                // A variable reaches a node outside the entries, which a later input of the same
+                // call (`.[] | with_entries(...)`) may be.
+                if !navigates && any_subexpr(body, &mut |e| matches!(e, Expr::Var(_))) {
+                    *commas = true;
+                }
+                *bodies_navigate &= navigates;
+                *calls += inner_calls;
+                *commas |= inner_commas;
+                !any_subexpr(body, &mut |e| {
+                    matches!(
+                        e,
+                        Expr::MetaAssign { .. }
+                            | Expr::Builtin(
+                                Builtin::Parent | Builtin::ParentN(_) | Builtin::EvalExpr(..)
+                            )
+                    )
+                })
+            }
+            _ => false,
+        }
+    }
+    let (mut calls, mut bodies_navigate, mut commas) = (0usize, true, false);
+    navigation(program, &mut calls, &mut bodies_navigate, &mut commas)
+        && (bodies_navigate || (calls <= 1 && !commas))
+}
 
 /// yq's `--security-disable-env-ops` and `--security-disable-file-ops` (#7025): the run's refusal
 /// of the operators that read the environment (`env`, `strenv`, `envsubst`) or a file (`load`,
@@ -18071,6 +18263,18 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
         // a real position instead of falling to the `One`->`None` default.
         Expr::Identity => cursor.map_or(GenericResult::One(value), GenericResult::OneCursor),
 
+        // #8174 (yq mode): `with_entries` takes the alias node too, which has no keys, whatever
+        // its anchor holds. yq's message names the node's tag, and an alias has none.
+        Expr::Builtin(Builtin::WithEntries(_))
+            if S::TAG == EvalTag::Yq
+                && cursor
+                    .as_ref()
+                    .is_some_and(|c| c.document_has_aliases() && c.is_alias())
+                && alias_refusal::get() =>
+        {
+            GenericResult::Error(EvalError::new(" has no keys"))
+        }
+
         // #7111 (yq mode): `length`, a slice and `keys` read an unexploded alias node's own kind and
         // content, which is empty, where indexing, iteration and a field read through it to the
         // anchored value. So `c: *x` over `x: &x [5, 6]` has `.c | length` 0, `.c[0:1]` an empty
@@ -19225,6 +19429,8 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
         }
 
         Expr::Array(inner) => {
+            // #8119: a `with_dtf` scope inside the collect is not declined by a reader outside it.
+            let _scopes = ScopesDeclined::lift::<S>();
             // A failure after a `?//` (a label break, a try escape, an
             // operator on its output) may be consumed by its retry, so
             // collect any body holding one from the sink route (#3410).
@@ -25697,6 +25903,11 @@ enum YqListStage<'a> {
     /// error("x")'` raises `x`). The walk owns it only to see that list: over one with nodes the
     /// stage runs per node as before.
     MetaEmpty,
+    /// An update `L |= R` over a list of several entries that all carry `EvaluateTogether`, where
+    /// `L` has at most one target per entry ([`update_together`], #8136): real yq's
+    /// `assignUpdateOperator` resolves `L` over the whole list, then runs `R` at each target from
+    /// the last to the first and raises the first error it meets, the last target's.
+    Update,
 }
 
 /// Whether `stage` is a metadata write's `=` ([`YqListStage::MetaEmpty`]; not a key rename, not
@@ -25784,18 +25995,21 @@ fn assign_rhs_ignores_the_list(value: &Expr) -> bool {
 /// for `.a[]`/`.d[]` (iterating an absent node yields nothing) and for an
 /// empty prefix, which is every multi-element shape the sweep exercises.
 fn yq_list_stage(stages: &[Expr], together: bool) -> Option<(usize, YqListStage<'_>)> {
-    yq_list_stage_over(stages, together, true, false)
+    yq_list_stage_over(stages, together, 1, false)
 }
 
-/// [`yq_list_stage`] over a list that may be empty: `errors` is whether the list holds a node, the
-/// one list an [`YqListStage::Error`] is picked over, and `documents` whether it holds a document
+/// [`yq_list_stage`] over a list that may be empty: `entries` is how many entries the list holds (a
+/// list that holds a node is the one an [`YqListStage::Error`] is picked over, and one that holds
+/// several the one an [`YqListStage::Update`] is), and `documents` whether it holds a document
 /// `--eval-all` read, the one list a [`YqListStage::MetaEmpty`] is picked over.
 fn yq_list_stage_over(
     stages: &[Expr],
     together: bool,
-    errors: bool,
+    entries: usize,
     documents: bool,
 ) -> Option<(usize, YqListStage<'_>)> {
+    let errors = entries > 0;
+    let several = entries > 1;
     let mut together = together;
     let mut found: Option<(usize, YqListStage<'_>)> = None;
     for (i, stage) in stages.iter().enumerate() {
@@ -25892,6 +26106,26 @@ fn yq_list_stage_over(
                     found = Some((i, YqListStage::Assign));
                     break;
                 }
+                // #8136: an update with at most one target per entry and no effect in it, whose
+                // entries are run in yq's order only to pick the error it raises; one entry has no
+                // other order. A left side with several targets in an entry keeps the per-document
+                // route: within an entry the targets still run first to last, so the last entry's
+                // first target would raise where yq raises its last one. Nor before a `del()` the
+                // walk places, which reads the writes before it over the documents themselves
+                // ([`written_in_place`]), nor in a pipe any stage of which may have an effect
+                // ([`update_order_is_seen`]): a later `halt` would end the run before the error.
+                Expr::Update { path, .. }
+                    if several
+                        && super::eval::yields_at_most_one_value(path)
+                        && !stages.iter().any(update_order_is_seen)
+                        && !stages[i + 1..].iter().any(|later| {
+                            matches!(later, Expr::Builtin(Builtin::Del(target))
+                                if super::eval::yq_del_walks_together(target))
+                        }) =>
+                {
+                    found = Some((i, YqListStage::Update));
+                    break;
+                }
                 _ => {}
             }
             together = yq_stage_preserves_node(stage);
@@ -25964,8 +26198,7 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
     let together = !inputs.is_empty() && inputs.iter().all(|item| item.tag.together);
     // #8164: `--eval-all`'s documents carry where they were read from; nothing else here does.
     let documents = inputs.iter().any(|item| item.tag.origin.is_some());
-    let Some((at, kind)) = yq_list_stage_over(stages, together, !inputs.is_empty(), documents)
-    else {
+    let Some((at, kind)) = yq_list_stage_over(stages, together, inputs.len(), documents) else {
         // No stage left for the walk -- or one it declines (see
         // [`yq_list_stage`]) -- so back to the ordinary per-value pipe, which
         // is both lazy and identical to yq for every other operator: they all
@@ -26137,6 +26370,12 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                 Err(flow) => return flow,
             }
         }
+        YqListStage::Update => {
+            match update_together::<S, V>(&stages[at], &context, optional, cur) {
+                Ok(items) => items,
+                Err(flow) => return flow,
+            }
+        }
         YqListStage::BuiltOnce => match built_once::<S, V>(&stages[at], optional) {
             Ok(items) => items,
             Err(flow) => return flow,
@@ -26299,6 +26538,22 @@ impl ScopesDeclined {
             return Some(Self { previous });
         }
         let _ = on;
+        None
+    }
+
+    /// Lifts a raised decline over the body of a yq collect (`[...]`) or the entries of an object
+    /// construction, which build a new node whose members stand at their own index or key
+    /// whatever route made them (`{"a": .x[0]} | .a | path` is `["a"]` in yq), so a scope inside
+    /// hands the reader that raised the decline no value of its own and is taken as anywhere else
+    /// (#8119: `[.x[] | ([.[] | with_dtf(L; . + 1, 0)], 5) | path]`). A reader inside the body
+    /// still declines a scope there, through its own stage list and the walk's own raise. It
+    /// writes the flag only when it is set, and jq mode does not read it.
+    fn lift<S: EvalSemantics>() -> Option<Self> {
+        #[cfg(feature = "std")]
+        if S::TAG == EvalTag::Yq && scopes_declined() {
+            let previous = SCOPES_DECLINED.with(|flag| flag.replace(false));
+            return Some(Self { previous });
+        }
         None
     }
 }
@@ -26740,8 +26995,41 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
     // has been tried: no document is written when it is.
     let mut list_raises = false;
     let mut written: Vec<YqContextItem<V>> = vec_with_capacity(context.len());
+    // #8149: the assignment with `.` for its right side, for a document whose left side selects
+    // nothing: it names no path and answers no value, neither raising. yq evaluates no right side
+    // for it, so the list's error is not this document's to raise; it is the document as its left
+    // side leaves it (`.zz[]` creates `zz: []`, `(.c | select(.))` creates `c: null`), which this
+    // run answers. A left side that answers a node without a path (`(.b | tag)`, `(.a | parent)`)
+    // has a target in yq, which raises, and one with an effect or one that reads the input state
+    // could select differently when run again: both keep the route they had.
+    let untargeted = list_error
+        .as_ref()
+        .filter(|_| !has_an_effect(path))
+        .map(|_| assignment_of_identity(stage));
     for (item, took) in context.iter().zip(created) {
         let alone = alone_of(item);
+        let without_target = |paths: Option<bool>| {
+            let untargeted = untargeted
+                .as_ref()
+                .filter(|_| took && paths == Some(false))?;
+            let selects_nothing = collect_yq_context::<S, V>(
+                core::slice::from_ref(path),
+                core::slice::from_ref(&alone),
+                false,
+                cur,
+            )
+            .is_ok_and(|values| values.is_empty());
+            if !selects_nothing {
+                return None;
+            }
+            collect_yq_context::<S, V>(
+                core::slice::from_ref(untargeted),
+                core::slice::from_ref(&alone),
+                optional,
+                cur,
+            )
+            .ok()
+        };
         let _installed = match (&outputs, &list_error) {
             (Some(outputs), _) => Some(yq_together_rhs::enter(outputs.clone())),
             (None, Some(list_error)) => Some(yq_together_rhs::enter_error(list_error.clone())),
@@ -26764,31 +27052,41 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
                         // A left side the creation walk could not take raised its own error.
                         Err(own) if !took => return Err(Flow::Escaped(own)),
                         // Raised from where succinctly evaluates the right side itself, which
-                        // raises the list's error, as before #8116.
+                        // raises the list's error, as before #8116, when a target reads it.
                         Err(_) => {
-                            list_raises = true;
-                            continue;
+                            match without_target(left_side_paths::<S, V>(path, &alone, cur)) {
+                                Some(kept) => Ok(kept),
+                                None => {
+                                    list_raises = true;
+                                    continue;
+                                }
+                            }
                         }
                         Ok(results) => Ok(results),
                     }
-                } else if left_side_has_a_path::<S, V>(path, &alone, cur) {
-                    list_raises = true;
-                    continue;
                 } else {
-                    // succinctly reads a right side for some left sides that select no target
-                    // (`select(.b == 9).r`), where yq reads none: the document's own run, as
-                    // before #8116.
-                    match collect_yq_context::<S, V>(
-                        core::slice::from_ref(stage),
-                        core::slice::from_ref(&alone),
-                        optional,
-                        cur,
-                    ) {
-                        Err(_) if took => {
-                            list_raises = true;
-                            continue;
+                    let paths = left_side_paths::<S, V>(path, &alone, cur);
+                    if paths == Some(true) {
+                        list_raises = true;
+                        continue;
+                    }
+                    if let Some(kept) = without_target(paths) {
+                        Ok(kept)
+                    } else {
+                        // A left side whose paths raised, or one the creation walk could not
+                        // take: the document's own run, as before #8116.
+                        match collect_yq_context::<S, V>(
+                            core::slice::from_ref(stage),
+                            core::slice::from_ref(&alone),
+                            optional,
+                            cur,
+                        ) {
+                            Err(_) if took => {
+                                list_raises = true;
+                                continue;
+                            }
+                            other => other,
                         }
-                        other => other,
                     }
                 }
             }
@@ -26807,6 +27105,133 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
     }
 }
 
+/// Whether `path`, an assignment's left side, holds an effect or reads the input state or the
+/// clock (#8149): [`assign_together`] runs such a left side only as it did before. A pipe with one
+/// in any stage takes no [`YqListStage::Update`] (#8136, [`update_order_is_seen`]): that walk runs
+/// the targets in another order, and its left side again for an error.
+fn has_an_effect(path: &Expr) -> bool {
+    crate::jq::walk::any_subexpr(path, &mut |e| {
+        matches!(
+            e,
+            Expr::Builtin(
+                Builtin::Debug
+                    | Builtin::DebugMsg(_)
+                    | Builtin::Stderr
+                    | Builtin::Input
+                    | Builtin::Inputs
+                    | Builtin::Halt
+                    | Builtin::HaltError
+                    | Builtin::HaltErrorCode(_)
+                    | Builtin::InputLineNumber
+                    | Builtin::InputFilename
+                    | Builtin::Now
+                    | Builtin::System(..)
+            ) | Expr::NamespacedCall { .. }
+        )
+    })
+}
+
+/// Whether `stage`, in a pipe holding an update, may show the order the walk runs the update's
+/// entries in (#8136): it has an effect ([`has_an_effect`]: `halt` after the update would answer
+/// before the error, `debug` before it would print for documents main never reached), or it calls a
+/// function of the program's own, whose body may.
+fn update_order_is_seen(stage: &Expr) -> bool {
+    has_an_effect(stage)
+        || crate::jq::walk::any_subexpr(stage, &mut |e| {
+            matches!(e, Expr::FuncCall { .. } | Expr::DefCall { .. })
+        })
+}
+
+/// `L |= R` over a context list of several entries that all carry `EvaluateTogether` (#8136).
+///
+/// Real yq's `assignUpdateOperator` resolves `L` over the whole list first, then walks its targets
+/// from the last to the first, runs `R` at each and returns the first error it meets, so the last
+/// failing target's error wins over the documents' order (`yq ea '.r |= (.b | error(.))'` over
+/// `r: {b: 3}` / `r: {b: 4}` / `r: {b: 5}` raises `5`), and a later stage never runs (`.r |= (. +
+/// 1) | error("later")` raises the add's error). Captured against yq v4.53.3.
+///
+/// Each entry still runs the update on its own, once, as the per-document pipe ran it, but from the
+/// last entry to the first, stopping at the first that raises; the outputs keep the entries' order.
+/// `L` has at most one target in an entry ([`yq_list_stage`]), so that order is yq's.
+/// Since yq resolves `L` over every entry before it runs a right side, a stage at a time, an error
+/// of `L` wins: on that path alone, for each stage of `L` in turn, each entry up to the one that
+/// raised runs `L`'s stages so far `|= .`, whose right side cannot raise, and the first error is
+/// the answer (`.r.x |= error("rhs")` over `r: {x: 1}` / `r: [1]` / `r: {x: 2}` raises `cannot index
+/// array with 'x'`, and `.r.x |= error(.)` over `r: [1]` / `[1]` raises at `.r` over the second).
+fn update_together<S: EvalSemantics, V: DocumentValue>(
+    stage: &Expr,
+    context: &[YqContextItem<V>],
+    optional: bool,
+    cur: &core::cell::Cell<YqContextTag>,
+) -> Result<Vec<YqContextItem<V>>, Flow> {
+    // Through the per-value pipe, as the entries ran before: the split would find this very stage
+    // at its head again (`built_once`).
+    let run = |stage: &Expr, item: &YqContextItem<V>| -> Result<Vec<YqContextItem<V>>, Control> {
+        cur.set(item.tag);
+        let mut rest = RestPipe::of_tail(RestTail::unowned(core::slice::from_ref(stage)));
+        let mut out: Vec<YqContextItem<V>> = Vec::new();
+        let mut stray: Option<Control> = None;
+        let flow = run_yq_stages_over_item::<S, V>(&mut rest, item, optional, &mut |result| {
+            match yq_context_item::<_, S>(result, item.tag) {
+                Ok(entry) => {
+                    out.push(entry);
+                    Demand::Continue
+                }
+                Err(control) => stop_with_escape(&mut stray, control),
+            }
+        });
+        match (stray, flow) {
+            (Some(control), _) | (None, Flow::Escaped(control)) => Err(control),
+            (None, Flow::Exhausted | Flow::Stopped { .. }) => Ok(out),
+        }
+    };
+    let mut written: Vec<Vec<YqContextItem<V>>> = vec_with_capacity(context.len());
+    for (at, item) in context.iter().enumerate().rev() {
+        match run(stage, item) {
+            Ok(results) => written.push(results),
+            Err(raised) => {
+                let Expr::Update { path, .. } = stage else {
+                    // patchcov: coverage tolerate reason="unreachable: yq_list_stage selects only an Expr::Update as an update stage (#8136)"
+                    unreachable!("yq_list_stage selects only an update as an update stage")
+                    // patchcov: coverage end
+                };
+                // Each step of `L` in turn over the entries up to this one (the later ones ran in
+                // full), as yq resolves a pipe a stage at a time.
+                let mut steps: Vec<Expr> = Vec::new();
+                yq_flatten_pipe_stages(core::slice::from_ref(&**path), &mut steps);
+                for upto in 1..=steps.len() {
+                    let left_side = Expr::Update {
+                        path: Box::new(match upto {
+                            1 => steps[0].clone(),
+                            _ => Expr::Pipe(steps[..upto].to_vec().into()),
+                        }),
+                        filter: Box::new(Expr::Identity),
+                    };
+                    for earlier in &context[..=at] {
+                        run(&left_side, earlier).map_err(Flow::Escaped)?;
+                    }
+                }
+                return Err(Flow::Escaped(raised));
+            }
+        }
+    }
+    Ok(written.into_iter().rev().flatten().collect())
+}
+
+/// `stage`, an assignment [`assign_together`] runs, with `.` for its right side (#8149).
+fn assignment_of_identity(stage: &Expr) -> Expr {
+    let mut stage = stage.clone();
+    match &mut stage {
+        Expr::Assign { value, .. }
+        | Expr::CompoundAssign { value, .. }
+        | Expr::MetaAssign { value, .. } => **value = Expr::Identity,
+        // patchcov: coverage tolerate reason="unreachable: assign_together takes only assignments (#8149)"
+        _ => unreachable!("assign_together takes only assignments"),
+        // patchcov: coverage end
+    }
+    stage
+}
+
 /// Which write [`assign_together`] runs over the list (#8148).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ListWrite {
@@ -26819,14 +27244,14 @@ enum ListWrite {
     Meta { creates_first: bool },
 }
 
-/// Whether `path`, an assignment's left side, names at least one path in `item` (#8116): yq runs
-/// the right side only for a left side with a target. A left side `path(..)` cannot follow, or one
-/// that raises, answers `false`, which keeps the document's own run.
-fn left_side_has_a_path<S: EvalSemantics, V: DocumentValue>(
+/// Whether `path`, an assignment's left side, names at least one path in `item` (#8116, #8149):
+/// yq runs the right side only for a left side with a target. A left side `path(..)` cannot
+/// follow, or one that raises, answers `None`, which keeps the document's own run.
+fn left_side_paths<S: EvalSemantics, V: DocumentValue>(
     path: &Expr,
     item: &YqContextItem<V>,
     cur: &core::cell::Cell<YqContextTag>,
-) -> bool {
+) -> Option<bool> {
     let paths = Expr::Builtin(Builtin::Path(Box::new(path.clone())));
     collect_yq_context::<S, V>(
         core::slice::from_ref(&paths),
@@ -26834,7 +27259,8 @@ fn left_side_has_a_path<S: EvalSemantics, V: DocumentValue>(
         false,
         cur,
     )
-    .is_ok_and(|found| !found.is_empty())
+    .ok()
+    .map(|found| !found.is_empty())
 }
 
 /// `del(T)` over a context list whose entries all carry `EvaluateTogether`, where every branch of
@@ -39059,6 +39485,8 @@ fn path_context_walk_generic<S: EvalSemantics, V: DocumentValue>(
             let mut items = Vec::new();
             let mut failure = None;
             let mut shared = SharedAncestors::default();
+            // #8119: as in `eval_single`, over the walk of the body only.
+            let scopes = ScopesDeclined::lift::<S>();
             let walked = path_context_walk_generic::<S, V>(inner, pos, &mut |item| {
                 match path_context_item_to_owned_shared::<_, S>(
                     item,
@@ -39073,6 +39501,7 @@ fn path_context_walk_generic<S: EvalSemantics, V: DocumentValue>(
                     Err(e) => stop_with_error(&mut failure, e),
                 }
             });
+            drop(scopes);
             if let Some(e) = failure {
                 return Err(Control::Error(e));
             }
@@ -39529,6 +39958,9 @@ fn object_construction_generic<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
     cursor: Option<V::Cursor>,
 ) -> GenericResult<V> {
+    // #8119: a `with_dtf` scope in an entry is not declined by a reader outside the object, as
+    // in a collect ([`ScopesDeclined::lift`]).
+    let _scopes = ScopesDeclined::lift::<S>();
     let route = super::eval::yq_object_route::<S>(entries);
     if route == super::eval::ObjectRoute::Union {
         return collect_object_generic::<S, V>(entries, &value, optional, cursor);
@@ -39572,6 +40004,16 @@ fn object_construction_sink_generic<S: EvalSemantics, V: DocumentValue>(
     cursor: Option<V::Cursor>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
+    // #8119: as in `object_construction_generic`. The sink runs the stages after the object, which
+    // the decline still covers, so it is put back for each push.
+    let lifted = ScopesDeclined::lift::<S>();
+    let mut restored;
+    let sink: &mut dyn Sink<V> = if lifted.is_some() {
+        restored = ScopesRestoredSink { inner: sink };
+        &mut restored
+    } else {
+        sink
+    };
     let route = super::eval::yq_object_route::<S>(entries);
     if route == super::eval::ObjectRoute::Union {
         let collected = collect_object_generic::<S, V>(entries, &value, optional, cursor);
@@ -39614,6 +40056,24 @@ struct EmittedSink<'a, V: DocumentValue> {
 impl<V: DocumentValue> Sink<V> for EmittedSink<'_, V> {
     fn push(&mut self, item: GenericItem<V>) -> Demand {
         self.emitted = true;
+        self.inner.push(item)
+    }
+
+    fn budget(&self) -> Budget {
+        self.inner.budget()
+    }
+}
+
+/// The sink of a construction that streams what it builds under a lifted [`ScopesDeclined`]
+/// (#8119): the stages it feeds stand outside the construction, so each push runs with the
+/// decline raised again, and the lift is back when the push returns.
+struct ScopesRestoredSink<'a, V: DocumentValue> {
+    inner: &'a mut dyn Sink<V>,
+}
+
+impl<V: DocumentValue> Sink<V> for ScopesRestoredSink<'_, V> {
+    fn push(&mut self, item: GenericItem<V>) -> Demand {
+        let _declined = ScopesDeclined::raise(true);
         self.inner.push(item)
     }
 

@@ -201,6 +201,11 @@ pub struct ErrorSink {
     /// `--on-error=continue` on `succinctly yq`: an error the program raised no longer ends the
     /// run (see [`Self::ends_run_since`], #5507).
     continue_past_program_errors: bool,
+    /// `succinctly yq --inplace`: print nothing after the first error the program raised (see
+    /// [`Self::print_through_first_program_error`], #8204).
+    print_through_first_program_error: bool,
+    /// Set once that first program error has been printed: later reports are counted, not printed.
+    printing_stopped: bool,
     halt: Option<i32>,
     /// `-e` on `succinctly jq`: a negative halt code exits as its absolute value (see
     /// [`Self::request_halt`], #7440).
@@ -347,6 +352,15 @@ impl ErrorSink {
     }
 
     fn emit(&mut self, style: DiagStyle, message: &str, not_a_string: bool, at: &InputLocation) {
+        self.hit = true;
+        self.report_count += 1;
+        if self.printing_stopped {
+            return;
+        }
+        // Every program-error report counts itself before it gets here (#8204).
+        self.printing_stopped = self.print_through_first_program_error
+            && !self.continue_past_program_errors
+            && self.program_errors > 0;
         match style {
             DiagStyle::Jq => {
                 let marker = if not_a_string { " (not a string)" } else { "" };
@@ -357,8 +371,6 @@ impl ErrorSink {
             // used for its "no matches found" failure.
             DiagStyle::Yq => eprintln!("Error: {message}"),
         }
-        self.hit = true;
-        self.report_count += 1;
     }
 
     /// Whether any uncaught error was reported during the run.
@@ -378,6 +390,14 @@ impl ErrorSink {
     /// error the program raised, where yq (and so the default) stops at the first (#5507).
     pub fn continue_past_program_errors(&mut self) {
         self.continue_past_program_errors = true;
+    }
+
+    /// `succinctly yq --inplace`, which keeps editing the files after a failed one (#1615): print
+    /// no report after the first error the program raised, as yq prints only the error it stops
+    /// at (#8204). Each later report still counts, so a file it fails is still left untouched.
+    /// Has no effect under `--on-error=continue`, which reports every error.
+    pub fn print_through_first_program_error(&mut self) {
+        self.print_through_first_program_error = true;
     }
 
     /// Whether yq's stop-at-the-first-error rule ends the run now: the program raised an error

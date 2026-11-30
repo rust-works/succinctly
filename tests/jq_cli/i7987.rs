@@ -159,28 +159,6 @@ fn the_semi_index_reads_on_after_the_hand_back_7987() -> Result<()> {
     Ok(())
 }
 
-/// `SUCCINCTLY_READER_MODEL=0` selects the deciders the model replaces (ADR-0033: two readers until
-/// step 10), so the route words the broken mark as it did before (#5804).
-#[test]
-fn the_switch_selects_the_old_reader_on_the_default_route_7987() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let got = run(
-        dir.path(),
-        &["."],
-        b"\xef\xbf\xbd1",
-        &[("SUCCINCTLY_READER_MODEL", "0")],
-    )?;
-    assert_eq!(
-        got,
-        (
-            String::new(),
-            "jq: parse error: Invalid numeric literal at EOF at line 1, column 4\n".into(),
-            5
-        )
-    );
-    Ok(())
-}
-
 /// Step 7's fixture: `lines` records `{"id":N,"name":"userN"}` from `start`, one a line.
 fn records(start: usize, lines: usize) -> Vec<u8> {
     (start..start + lines)
@@ -346,37 +324,6 @@ fn a_value_before_a_document_the_next_window_reads_is_read_once_7987() -> Result
     Ok(())
 }
 
-/// `SUCCINCTLY_READER_MODEL=0` keeps the old deciders on the windowed routes too: the broken mark is
-/// worded as the numeric literal the splitter met (#5804), and the substituted line is printed past
-/// unread, as before step 7.
-#[test]
-fn the_switch_selects_the_old_reader_on_the_windowed_routes_7987() -> Result<()> {
-    let off = [("SUCCINCTLY_READER_MODEL", "0")];
-    let mark = [&b"\xef\xbf\xbd1\n"[..], &records(0, 2 * SIDE)].concat();
-    for stdin in [false, true] {
-        let got = run_windowed(&mark, &["-c", "."], stdin, &off)?;
-        assert_eq!(
-            (got.1.as_str(), got.2, got.3.as_str()),
-            (
-                "jq: parse error: Invalid numeric literal at line 2, column 0\n",
-                5,
-                "plain\n"
-            ),
-            "stdin {stdin}"
-        );
-    }
-    let line = [
-        records(0, SIDE),
-        b"[\"\xff\",]\n".to_vec(),
-        records(SIDE, SIDE),
-    ]
-    .concat();
-    let got = run_windowed(&line, &["-c", ".a?"], false, &off)?;
-    assert_eq!((got.1.as_str(), got.2), ("", 0));
-    assert_eq!(got.0.lines().count(), 2 * SIDE);
-    Ok(())
-}
-
 /// Step 7b's sweep: every `input` to the end, each fault caught with where the reader stood.
 const SWEEP: &str = "[label $s | foreach range(1; 1e6) as $i (null; try [input, input_line_number, \
                      input_filename] catch (if . == \"No more inputs\" or . == \"break\" then break $s \
@@ -475,23 +422,13 @@ fn several_files_carry_the_reader_across_their_faults_7987() -> Result<()> {
             "the several files' lazy route"
         );
     }
-    // `SUCCINCTLY_READER_MODEL=0` keeps the eager reader that took the rest of the stream at the
-    // first fault, which counted the line breaks jq's parser never reads.
-    env.push(("SUCCINCTLY_READER_MODEL", "0"));
-    let got = run(dir.path(), &args, b"", &env)?;
-    assert!(
-        got.0.contains("at line 12012, column 3@6012@b.json"),
-        "{}",
-        got.0
-    );
     Ok(())
 }
 
-/// `SUCCINCTLY_READER_MODEL=0` keeps the old reader on a lone source's lazy route too: the eager
-/// reader takes the rest of the stream at the first fault and places the later ones by the line
-/// breaks in the text, the dropped ones included. With the model on, jq 1.7.1's line (1.8.2 agrees).
+/// A lone source's lazy route reads a fault past its front through the model, and places the later
+/// one on jq 1.7.1's line (1.8.2 agrees), not by the line breaks in the text the fault dropped.
 #[test]
-fn the_switch_selects_the_old_reader_past_a_lone_sources_fault_7987() -> Result<()> {
+fn a_lone_sources_lazy_route_places_a_later_fault_on_jqs_line_7987() -> Result<()> {
     let input = [
         records(0, 2 * SIDE),
         b"}\n".to_vec(),
@@ -500,13 +437,6 @@ fn the_switch_selects_the_old_reader_past_a_lone_sources_fault_7987() -> Result<
         records(2 * SIDE + 10, 10),
     ]
     .concat();
-    let off = [("SUCCINCTLY_READER_MODEL", "0")];
-    let got = run_windowed(&input, &["-c", "-n", SWEEP], false, &off)?;
-    assert!(
-        got.0.contains("at line 12012, column 3@12012@in.json"),
-        "{}",
-        got.0
-    );
     let got = run_windowed(&input, &["-c", "-n", SWEEP], false, &[])?;
     assert!(
         got.0.contains("at line 12011, column 3@12012@in.json"),
@@ -590,15 +520,6 @@ fn the_windowed_seq_routes_read_what_is_not_plain_through_the_model_7987() -> Re
                 "{name}, stdin {stdin}"
             );
             assert_eq!(got.3, "seq\n", "{name}, stdin {stdin}: the windowed route");
-            // The old gate, which hands the stream on at the first record it cannot carry on after,
-            // gives the same answers (`SUCCINCTLY_READER_MODEL=0`, kept until step 10).
-            let off = [("SUCCINCTLY_READER_MODEL", "0")];
-            let old = run_windowed(&input, &["--seq", "-c", SEQ_PICK], stdin, &off)?;
-            assert_eq!(
-                (old.0, old.1, old.2),
-                (got.0, got.1, got.2),
-                "{name}, stdin {stdin}"
-            );
         }
     }
     Ok(())
@@ -882,17 +803,100 @@ fn the_whole_seq_routes_read_through_the_reader_model_7987() -> Result<()> {
     Ok(())
 }
 
-/// `SUCCINCTLY_READER_MODEL=0` keeps the old `--seq` reader on these routes until step 10b: the mark
-/// row gives its jq 1.8.2 answer again.
+/// A document nested past jq's depth limit, which opens in one file (`{` then 161 `[`), takes 95 more
+/// `[` in the next and closes in a third: jq 1.7.1 refuses its 257th bracket, in the second file, and
+/// reads the third from its front (1.8.2 agrees). The stitch took the fault for one in the first
+/// file's bytes, as the depth was counted from the `[` in key position and not from the `{`, so it
+/// moved the second file on to the third and read the first's bytes as a document cut off at the end
+/// of input (`Unfinished JSON term at EOF at line 4, column 162`, then a 257-deep array). The faults
+/// after the first are best effort (ADR-0018's E1), so the program names only the first.
 #[test]
-fn the_switch_selects_the_old_reader_on_the_whole_seq_routes_7987() -> Result<()> {
+fn a_document_past_the_depth_limit_over_three_files_is_refused_where_jq_refuses_it_7987(
+) -> Result<()> {
+    let program = "[label $s | foreach range(1; 1e6) as $i (null; try input catch (if . == \
+                   \"No more inputs\" or . == \"break\" then break $s elif startswith(\"Exceeds\") \
+                   then . else \"a later fault\" end))] | [length, map(select(type != \"object\" or \
+                   (has(\"id\") | not)))]";
+    let first = [
+        &b"{\"a\":\"\xc3\xa9\"} [1,\n2]\n\"\xe2\x82\xac\" 3\n{"[..],
+        &[b'['; 161],
+    ]
+    .concat();
+    let second = vec![b'['; 95];
+    let third = [
+        &b"[]"[..],
+        &[b']'; 256],
+        b"\n\"b\":\n[]} true\n\n\n7\n[\"x\"]\n",
+    ]
+    .concat();
+    let tail = |line: usize| {
+        format!(
+            ",[{{\"a\":\"\u{e9}\"}},[1,2],\"\u{20ac}\",3,\"Exceeds depth limit for parsing at line \
+             {line}, column 257\",[],\"a later fault\",\"b\",\"a later fault\",[],\"a later \
+             fault\",7,[\"x\"]]]\n"
+        )
+    };
+    // Files read whole, then the lazy route over several files (the records put the first file past
+    // the four windows it takes in a debug build).
+    for (pad, want, route) in [
+        (0, format!("[13{}", tail(4)), ""),
+        (
+            SIDE,
+            format!("[{}{}", 13 + 2 * SIDE, tail(SIDE + 4)),
+            "inputs\n",
+        ),
+    ] {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join("a.json"),
+            [records(0, pad), first.clone()].concat(),
+        )?;
+        std::fs::write(dir.path().join("b.json"), &second)?;
+        std::fs::write(
+            dir.path().join("c.json"),
+            [third.clone(), records(pad, pad)].concat(),
+        )?;
+        let window = small_window::WINDOW.to_string();
+        let log = dir.path().join("routes.log");
+        let log_path = log.to_string_lossy().into_owned();
+        let mut env = vec![("SUCCINCTLY_DEBUG_JQ_ROUTE_LOG", log_path.as_str())];
+        if cfg!(debug_assertions) {
+            env.push((small_window::ENV, &window));
+        }
+        let args = ["-c", "-n", program, "a.json", "b.json", "c.json"];
+        let got = run(dir.path(), &args, b"", &env)?;
+        assert_eq!(got, (want, String::new(), 0), "{pad} records a side");
+        if cfg!(debug_assertions) {
+            assert_eq!(std::fs::read_to_string(&log).unwrap_or_default(), route);
+        }
+    }
+    // One bracket short of the limit, closed in the third file: jq refuses the `}` the `[` in key
+    // position is closed by, and reads on to `3`. The stitch met the validator's own depth limit in
+    // the first file's bytes, read on from the second file and handed out a 256-deep array.
     let dir = tempfile::tempdir()?;
+    std::fs::write(
+        dir.path().join("a.json"),
+        [&b"1\n{"[..], &[b'['; 161]].concat(),
+    )?;
+    std::fs::write(dir.path().join("b.json"), [b'['; 94])?;
+    std::fs::write(
+        dir.path().join("c.json"),
+        [&[b']'; 255][..], b"}\n3\n"].concat(),
+    )?;
     let got = run(
         dir.path(),
-        &["--seq", "-c", "."],
-        b"\xef\xbb1 2",
-        &[("SUCCINCTLY_READER_MODEL", "0")],
+        &[
+            "-c",
+            "-n",
+            "[range(3) | try input catch .]",
+            "a.json",
+            "b.json",
+            "c.json",
+        ],
+        b"",
+        &[],
     )?;
-    assert_eq!(got, ("\u{1e}1\n".to_string(), String::new(), 0));
+    let want = "[1,\"Objects must consist of key:value pairs at line 2, column 512\",3]\n";
+    assert_eq!(got, (want.to_owned(), String::new(), 0));
     Ok(())
 }

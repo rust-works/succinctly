@@ -284,19 +284,3 @@ fn a_line_another_file_leaves_out_is_not_made_up_8154() -> Result<()> {
         "- 1\n\n# d\n",
     )
 }
-
-/// Known differences, where a run matched yq before #8154 by chance. Here it is now one line long:
-/// a later file with content under a blank line keeps that line, which yq drops, and nothing is
-/// missing any more to cancel it.
-#[test]
-fn a_line_a_content_file_adds_is_no_longer_cancelled_8154() -> Result<()> {
-    // yq v4.53.3 prints `a: 1`, one empty line and `b: 2`.
-    check(
-        &["ea", "-N"],
-        ".",
-        &[A, "---\n", "\nb: 2\n"],
-        "a: 1\n\n\nb: 2\n",
-    )?;
-    // The extra line is the content file's own, with no marker file in the run: yq prints none.
-    check(&["ea", "-N"], ".", &[A, "\nb: 2\n"], "a: 1\n\nb: 2\n")
-}

@@ -107,6 +107,14 @@ pub(super) enum Insn {
     Break(u16, u16),
     /// `STOREV` into a local slot: `[v] -> []`.
     Store(u16),
+    /// `STOREVN`, an alternative's store before the last of a `?//`: [`Insn::Store`], and a fork
+    /// point that sets the slot back to `null` when a backtrack passes it, error or not.
+    StoreN(u16),
+    /// `DESTRUCTURE_ALT`: a fork point an error raised after it (in the alternative's pattern,
+    /// the body or downstream, a `break` and an error a `try` wrapped included) resumes at the
+    /// next alternative, the error dropped and the bound value back on top; a backtrack with no
+    /// error passes it.
+    DestructureAlt(usize),
     /// `LOADV`: `[x] -> [$v]`.
     Load(u16, u16),
     /// `LOADVN`: `[x] -> [$v]`, leaving `null` in the slot.
@@ -205,6 +213,8 @@ impl Insn {
             | Self::Label(..)
             | Self::Break(..)
             | Self::Store(_)
+            | Self::StoreN(_)
+            | Self::DestructureAlt(_)
             | Self::LoadMove(..)
             | Self::NewAcc(_)
             | Self::Append(_)
@@ -244,6 +254,8 @@ pub(super) fn insn_name(insn: &Insn) -> &'static str {
         Insn::Label(..) => "Label",
         Insn::Break(..) => "Break",
         Insn::Store(_) => "Store",
+        Insn::StoreN(_) => "StoreN",
+        Insn::DestructureAlt(_) => "DestructureAlt",
         Insn::Load(..) => "Load",
         Insn::LoadMove(..) => "LoadMove",
         Insn::LoadLast(..) => "LoadLast",
@@ -340,8 +352,8 @@ pub(super) struct Code {
     /// The functions compiled from prelude bodies, for tests that look at the program's own code.
     #[cfg(test)]
     pub prelude_funcs: Vec<u32>,
-    /// The resume addresses of the fork points of `[...]` and `reduce`, in ascending order: the
-    /// consumers that take every output of what they run, as the shipped evaluators' eager
+    /// The resume addresses of the fork points of `[...]`, `reduce` and `last`, in ascending
+    /// order: the consumers that take every output of what they run, as the shipped evaluators' eager
     /// `repeat` does (`Vm::repeat_is_eager`).
     pub collects: Vec<usize>,
 }
@@ -358,6 +370,19 @@ enum Entry<'e> {
     Def(&'e str, usize, u32, Option<u32>),
     /// `label $name`: the label's id in slot `.2` of function `.1`.
     Label(&'e str, u32, u16),
+}
+
+/// Where [`Compiler::pattern`] stores a pattern's variables.
+#[derive(Clone, Copy)]
+enum Stores<'s, 'e> {
+    /// A new slot per store, as one pattern binds.
+    Own,
+    /// The slots every alternative of a `?//` shares, by name ([`Compiler::bind_patterns`]);
+    /// `undo` for an alternative but the last, whose stores are `STOREVN`.
+    Shared {
+        slots: &'s [(&'e str, u16)],
+        undo: bool,
+    },
 }
 
 /// What a pending function compiles.
@@ -432,9 +457,7 @@ fn compile_moving<'e>(
     leaves: bool,
 ) -> Result<Code, String> {
     if any_subexpr(program, &mut declined_anywhere) {
-        return Err(String::from(
-            "a path form, `last`, `?//` or an input builtin",
-        ));
+        return Err(String::from("a path form or an input builtin"));
     }
     let mut c = Compiler {
         it,
@@ -482,8 +505,8 @@ fn compile_moving<'e>(
 /// What the machine declines anywhere in a program, prelude bodies included: everything the
 /// path-mode interpreter declines (`declined_construct`: the shipped evaluator's own rewrites,
 /// the extensions it does not run), and on top of that the forms the machine does not run yet:
-/// the path forms (they need the path register in every fork point, #7977 step 8), and `last`,
-/// `?//` and the input builtins (step 7).
+/// the path forms (they need the path register in every fork point, #7977 step 8) and the
+/// input builtins (step 7).
 fn declined_anywhere(e: &Expr) -> bool {
     declined_construct(e).is_some() || not_yet_the_machines(e)
 }
@@ -495,11 +518,7 @@ fn not_yet_the_machines(e: &Expr) -> bool {
         Expr::Assign { .. }
         | Expr::Update { .. }
         | Expr::CompoundAssign { .. }
-        | Expr::AlternativeAssign { .. }
-        | Expr::LastExpr(_) => true,
-        Expr::AsPattern { patterns, .. }
-        | Expr::Reduce { patterns, .. }
-        | Expr::Foreach { patterns, .. } => patterns.len() != 1,
+        | Expr::AlternativeAssign { .. } => true,
         Expr::Builtin(b) => matches!(
             b,
             B::Path(_)
@@ -531,7 +550,6 @@ fn blocks_leaf(e: &Expr) -> bool {
         | Expr::Break(_)
         | Expr::Limit { .. }
         | Expr::FirstExpr(_)
-        | Expr::LastExpr(_)
         | Expr::NthExpr { .. }
         | Expr::Until { .. }
         | Expr::While { .. }
@@ -567,11 +585,13 @@ fn is_leaf(e: &Expr, wide: bool) -> bool {
 
 /// Whether `e` holds what a leaf may not ([`blocks_leaf`]). A `.[]` or `range(n)` counts only when
 /// it is not `collected`: when a consumer outside `e`, or one inside it that can stop early,
-/// could take fewer than all of its outputs. Inside `e`, a `[...]` collects its operand, and a
-/// `reduce` its source and update (it takes every output of each, keeping the update's last);
-/// a `reduce`'s init is not collected by it, as each of its outputs starts a fold that is one of
-/// the `reduce`'s outputs. `first`, `limit` and a label, which can stop what they run, are
-/// blocked outright.
+/// could take fewer than all of its outputs. Inside `e`, a `[...]` collects its operand, a
+/// `reduce` its source and update (it takes every output of each, keeping the update's last),
+/// and `last` its operand, as the `reduce` it is; a `reduce`'s init is not collected by it, as
+/// each of its outputs starts a fold that is one of the `reduce`'s outputs. `first`, `limit` and
+/// a label, which can stop what they run, are blocked outright, and so is a `?//`
+/// (`DESTRUCTURE_ALT`): an error raised after a leaf's output, outside it, has to be able to retry
+/// the alternatives inside it, so the machine runs them.
 ///
 /// `wide: false` is step 1's rule, in which `.[]` and `range` always count; a test compares the
 /// two.
@@ -593,7 +613,16 @@ fn blocked_in_leaf(e: &Expr, collected: bool, wide: bool) -> bool {
             to: Some(_),
             step: None,
         } if collected && matches!(**from, Expr::Literal(Literal::Int(0))) => Visit::Descend,
-        Expr::Array(inner) if wide => found(blocked_in_leaf(inner, true, wide)),
+        Expr::Array(inner) | Expr::LastExpr(inner) if wide => {
+            found(blocked_in_leaf(inner, true, wide))
+        }
+        Expr::AsPattern { patterns, .. }
+        | Expr::Reduce { patterns, .. }
+        | Expr::Foreach { patterns, .. }
+            if patterns.len() > 1 =>
+        {
+            Visit::Found
+        }
         Expr::Reduce {
             input: source,
             patterns,
@@ -748,6 +777,7 @@ impl<'e> Compiler<'_, 'e> {
             | Insn::Jump(t)
             | Insn::JumpF(t)
             | Insn::JumpIfSet(_, t)
+            | Insn::DestructureAlt(t)
             | Insn::TryBegin(Some(t)) => *t = here,
             other => unreachable!("patching {other:?}"),
         }
@@ -1066,23 +1096,25 @@ impl<'e> Compiler<'_, 'e> {
     }
 
     /// A destructuring pattern (`gen_array_matcher`, `gen_object_matcher`): `[v] -> []`,
-    /// storing its variables in new slots. They come into scope only once the whole pattern is
-    /// compiled ([`Self::bind_pattern`]): a key expression (`{a: $x, ($x): $y}`) sees the scope
-    /// outside the pattern, as in jq, where `$x` there is not the pattern's own.
-    fn pattern(&mut self, p: &'e Pattern, pending: &mut Vec<(&'e str, u16)>) -> C {
+    /// storing its variables where `stores` says. In new slots, they come into scope only once
+    /// the whole pattern is compiled ([`Self::bind_pattern`]): a key expression
+    /// (`{a: $x, ($x): $y}`) sees the scope outside the pattern, as in jq, where `$x` there is not
+    /// the pattern's own. The slots a `?//` shares are in scope already ([`Self::bind_patterns`]).
+    fn pattern(
+        &mut self,
+        p: &'e Pattern,
+        pending: &mut Vec<(&'e str, u16)>,
+        stores: Stores<'_, 'e>,
+    ) -> C {
         match p {
-            Pattern::Var(name) => {
-                let s = self.slot()?;
-                self.emit(Insn::Store(s));
-                Self::pend_pattern_var(pending, name, s);
-            }
+            Pattern::Var(name) => self.store_var(name, pending, stores)?,
             Pattern::Array(elems) => {
                 // `gen_array_matcher`: the last element first.
                 for (i, sub) in elems.iter().enumerate().rev() {
                     self.emit(Insn::Dup);
                     let k = self.konst(OwnedValue::Int(i as i64));
                     self.emit(Insn::IndexK(k));
-                    self.pattern(sub, pending)?;
+                    self.pattern(sub, pending, stores)?;
                 }
                 self.emit(Insn::Pop);
             }
@@ -1102,12 +1134,10 @@ impl<'e> Compiler<'_, 'e> {
                         ObjectKey::Bare => return Err(String::from("a bare pattern key")),
                     }
                     if let Some(name) = &entry.bind {
-                        let s = self.slot()?;
                         self.emit(Insn::Dup);
-                        self.emit(Insn::Store(s));
-                        Self::pend_pattern_var(pending, name, s);
+                        self.store_var(name, pending, stores)?;
                     }
-                    self.pattern(&entry.pattern, pending)?;
+                    self.pattern(&entry.pattern, pending, stores)?;
                 }
                 self.emit(Insn::Pop);
             }
@@ -1126,12 +1156,94 @@ impl<'e> Compiler<'_, 'e> {
         }
     }
 
+    /// `STOREV` of a pattern's `$name`: `[v] -> []`.
+    fn store_var(
+        &mut self,
+        name: &'e str,
+        pending: &mut Vec<(&'e str, u16)>,
+        stores: Stores<'_, 'e>,
+    ) -> C {
+        match stores {
+            Stores::Own => {
+                let s = self.slot()?;
+                self.emit(Insn::Store(s));
+                Self::pend_pattern_var(pending, name, s);
+            }
+            Stores::Shared { slots, undo } => {
+                let (_, s) = *slots
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .ok_or_else(|| format!("${name} has no shared slot"))?;
+                self.emit(if undo {
+                    Insn::StoreN(s)
+                } else {
+                    Insn::Store(s)
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Compile pattern `p` and bring its variables into scope.
     fn bind_pattern(&mut self, p: &'e Pattern) -> C {
         let mut pending = Vec::new();
-        self.pattern(p, &mut pending)?;
+        self.pattern(p, &mut pending, Stores::Own)?;
         for (name, s) in pending {
             self.scope.push(Entry::Var(name, self.cur, s));
+        }
+        Ok(())
+    }
+
+    /// Compile `patterns`, a pattern and its `?//` alternatives, over the value on top
+    /// (`[v] -> []`), and bring their variables into scope: `bind_alternation_matchers`. One
+    /// pattern binds as [`Self::bind_pattern`] does. With alternatives, every variable any of
+    /// them names is one slot they all store into, set to `null` first, and in scope for every
+    /// pattern's key expressions as for the body, as jq binds them: so a name stored twice is
+    /// its last store, and a key sees what this pass stored before it (`{a: $x, ($x): $y} ?// $x`).
+    /// Each alternative but the last runs under a [`Insn::DestructureAlt`], which an error raised
+    /// after it resumes at the next alternative, and stores with [`Insn::StoreN`], whose fork
+    /// point sets the variable back to `null` on the way back, so the next alternative sees
+    /// `null` for every variable it does not bind itself; the last stores plainly, and an error
+    /// after it propagates.
+    fn bind_patterns(&mut self, patterns: &'e [Pattern]) -> C {
+        let Some((last, alternatives)) = patterns.split_last() else {
+            return Err(String::from("a destructuring without a pattern"));
+        };
+        if alternatives.is_empty() {
+            return self.bind_pattern(last);
+        }
+        let mut names = Vec::new();
+        for p in patterns {
+            pattern_vars(p, &mut names);
+        }
+        let null = self.konst(OwnedValue::Null);
+        let mut shared = Vec::with_capacity(names.len());
+        for name in names {
+            let s = self.slot()?;
+            self.emit(Insn::Dup);
+            self.emit(Insn::Const(null));
+            self.emit(Insn::Store(s));
+            shared.push((name, s));
+            self.scope.push(Entry::Var(name, self.cur, s));
+        }
+        let mut ends = Vec::with_capacity(alternatives.len());
+        for p in alternatives {
+            let alt = self.emit(Insn::DestructureAlt(0));
+            let stores = Stores::Shared {
+                slots: &shared,
+                undo: true,
+            };
+            self.pattern(p, &mut Vec::new(), stores)?;
+            ends.push(self.emit(Insn::Jump(0)));
+            self.patch(alt);
+        }
+        let stores = Stores::Shared {
+            slots: &shared,
+            undo: false,
+        };
+        self.pattern(last, &mut Vec::new(), stores)?;
+        for j in ends {
+            self.patch(j);
         }
         Ok(())
     }
@@ -1289,11 +1401,13 @@ impl<'e> Compiler<'_, 'e> {
             Expr::Error(None) => {
                 self.emit(Insn::Raise);
             }
-            // A call-free `[...]` or `reduce` takes every output of the generators it runs, so it
-            // is one leaf, `.[]` and `range` included (#7977 step 3): `Interp::eval` builds
-            // `[range(1e6)]` in one pass, where the machine's own code takes a fork point and a
-            // backtrack per element.
-            Expr::Array(_) | Expr::Reduce { .. } if self.wide && is_leaf(e, true) => {
+            // A call-free `[...]`, `reduce` or `last` takes every output of the generators it
+            // runs, so it is one leaf, `.[]` and `range` included (#7977 step 3): `Interp::eval`
+            // builds `[range(1e6)]` in one pass, where the machine's own code takes a fork point
+            // and a backtrack per element.
+            Expr::Array(_) | Expr::Reduce { .. } | Expr::LastExpr(_)
+                if self.wide && is_leaf(e, true) =>
+            {
                 self.leaf(e)?;
             }
             Expr::Error(Some(msg)) => {
@@ -1318,7 +1432,7 @@ impl<'e> Compiler<'_, 'e> {
                 let f = self.emit(Insn::Fork(0));
                 self.emit(Insn::DupN);
                 self.expr(source)?;
-                self.bind_pattern(&patterns[0])?;
+                self.bind_patterns(patterns)?;
                 self.emit(Insn::LoadMove(0, acc));
                 self.expr(update)?;
                 self.emit(Insn::Store(acc));
@@ -1344,7 +1458,7 @@ impl<'e> Compiler<'_, 'e> {
                 let f = self.emit(Insn::Fork(0));
                 self.emit(Insn::DupN);
                 self.expr(source)?;
-                self.bind_pattern(&patterns[0])?;
+                self.bind_patterns(patterns)?;
                 self.emit(Insn::LoadMove(0, state));
                 self.expr(update)?;
                 self.emit(Insn::Dup);
@@ -1466,11 +1580,11 @@ impl<'e> Compiler<'_, 'e> {
                 expr: source,
                 patterns,
                 body,
-            } if patterns.len() == 1 => {
+            } => {
                 let mark = self.scope.len();
                 self.emit(Insn::Dup);
                 self.expr(source)?;
-                self.bind_pattern(&patterns[0])?;
+                self.bind_patterns(patterns)?;
                 let bound: Vec<(&str, u16)> = self.scope[mark..]
                     .iter()
                     .filter_map(|entry| match entry {
@@ -1486,6 +1600,26 @@ impl<'e> Compiler<'_, 'e> {
             }
             Expr::Limit { n, expr: g } => self.prelude_call("_sp_limit", &[n, g])?,
             Expr::FirstExpr(g) => self.prelude_call("_sp_first", &[g])?,
+            // `gen_last_1`: jq 1.8.2's `last(g)`, which `succinctly jq` follows (#7518). It is
+            // 1.7.1's `reduce g as $item (null; $item)` but for a `g` with no output, which
+            // backtracks instead of answering the seed `null`. `g` runs from the entry value the
+            // fork point keeps, and its last output is answered in that value's place.
+            Expr::LastExpr(g) => {
+                let last = self.slot()?;
+                let found = self.slot()?;
+                self.emit(Insn::SetSlot(found, false));
+                let f = self.emit(Insn::Fork(0));
+                self.expr(g)?;
+                self.emit(Insn::Store(last));
+                self.emit(Insn::SetSlot(found, true));
+                self.emit(Insn::Backtrack);
+                self.code.collects.push(self.here());
+                self.patch(f);
+                let out = self.emit(Insn::JumpIfSet(found, 0));
+                self.emit(Insn::Backtrack);
+                self.patch(out);
+                self.emit(Insn::LoadMove(0, last));
+            }
             Expr::NthExpr { n, expr: g } => self.prelude_call("_sp_nth", &[n, g])?,
             Expr::Until { cond, update } => self.prelude_call("_sp_until", &[cond, update])?,
             Expr::While { cond, update } => {

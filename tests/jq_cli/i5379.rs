@@ -5,7 +5,7 @@
 
 use anyhow::Result;
 
-use crate::{run_jq_full, run_jq_stdin};
+use crate::{run_jq_full, run_jq_shipped, run_jq_stdin};
 
 /// Levels deep enough to need the loop on every build: the nested form refuses at about 7,500.
 const DEEP: u64 = 200_000;
@@ -269,6 +269,10 @@ fn test_input_is_read_once_per_round_5379() -> Result<()> {
 /// What is not a jump in jq is not one here: the call has to be last, with no arguments, outside
 /// a `try`, `?` or `label`. These still nest, so they keep the guard that refuses them where the
 /// native stack runs out -- an error, exit 5, not an abort.
+///
+/// The shipped tail loop's rule, so the rows run with the call machine off: since #7977's step 6
+/// the machine takes them by default, keeps their calls off the native stack and answers all but
+/// the operand row as jq 1.7.1 does (`200000`; `tests/jq_cli/i7977_step6.rs`).
 #[test]
 fn test_a_call_that_is_not_a_tail_call_still_hits_the_guard_5379() -> Result<()> {
     for (label, body) in [
@@ -306,7 +310,7 @@ fn test_a_call_that_is_not_a_tail_call_still_hits_the_guard_5379() -> Result<()>
         ),
     ] {
         let filter = body.replace('N', &DEEP.to_string());
-        let (stdout, stderr, code) = run(&filter)?;
+        let (stdout, stderr, code) = run_jq_shipped(&["-nc", &filter], None)?;
         assert_eq!(
             (stdout.as_str(), code),
             ("", 5),
@@ -540,9 +544,11 @@ fn test_a_long_range_ahead_of_a_call_is_not_refused_5379() -> Result<()> {
 }
 
 /// The answer to a source nothing reads does not depend on the call being in tail position
-/// (`map(.a)` over `[1]` raises in jq), and a consumer that stops reaches the front branch of
-/// the loop's comma as it reaches the inline spelling's: both print `2` here (#2666 documents
-/// why not jq's error).
+/// (`map(.a)` over `[1]` raises in jq), and on the shipped evaluators a consumer that stops
+/// reaches the front branch of the loop's comma as it reaches the inline spelling's: both print
+/// `2` there (#2666 documents why not jq's error). Since #7977's step 6 the call machine takes
+/// the looped spelling by default, and its `map` is jq's array construction, so it raises jq
+/// 1.7.1's error; the inline spelling, which holds no `def`, keeps #2666's `2`.
 #[test]
 fn test_an_unread_source_and_a_stopping_consumer_agree_with_the_nested_form_5379() -> Result<()> {
     let (stdout, stderr, code) = run_jq_full(
@@ -555,13 +561,27 @@ fn test_an_unread_source_and_a_stopping_consumer_agree_with_the_nested_form_5379
     let doc = r#"[1,"x",3]"#;
     let looped = "def f: if length > 0 then (map(.+1) | .[]), (.[1:] | f) else empty end; first(f)";
     let inline = "first(map(.+1) | .[])";
-    for filter in [looped, inline] {
-        let (stdout, stderr, code) = run_jq_full(&["-c", filter], Some(doc))?;
+    for (filter, shipped) in [(looped, true), (inline, false)] {
+        let (stdout, stderr, code) = if shipped {
+            run_jq_shipped(&["-c", filter], Some(doc))?
+        } else {
+            run_jq_full(&["-c", filter], Some(doc))?
+        };
         assert_eq!(
             (stdout.trim_end(), code),
             ("2", 0),
             "`{filter}` -- {stderr:?}"
         );
     }
+    // jq 1.7.1 (`/usr/bin/jq`): the error of the element `first` never needed.
+    let (stdout, stderr, code) = run_jq_full(&["-c", looped], Some(doc))?;
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        (
+            "",
+            "jq: error (at <stdin>:0): string (\"x\") and number (1) cannot be added\n",
+            5
+        )
+    );
     Ok(())
 }

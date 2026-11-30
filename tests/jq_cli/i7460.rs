@@ -6,7 +6,7 @@
 
 use anyhow::Result;
 
-use crate::run_jq_full;
+use crate::{run_jq_full, run_jq_shipped};
 
 /// `(program, jq -nc stdout)`.
 const ROWS: &[(&str, &str)] = &[
@@ -64,17 +64,17 @@ fn a_recursion_piping_one_call_into_the_next_holds_its_depth_7460() -> Result<()
     Ok(())
 }
 
-/// The protection stays: a recursion a million calls deep is refused with the resource limit's
-/// words (jq 1.7.1 answers 1000000 there, on a stack of its own on the heap), not an overflow.
+/// On the shipped evaluators the protection stays: a recursion a million calls deep is refused
+/// with the resource limit's words, not an overflow. Since #7977's step 6 the call machine takes
+/// the program by default and answers it as jq 1.7.1 does (`1000000`, on a stack of its own on the
+/// heap), and `SUCCINCTLY_CALL_MACHINE=0` keeps the refusal.
 #[test]
-fn a_million_deep_recursion_is_still_refused_7460() -> Result<()> {
-    let (out, err, code) = run_jq_full(
-        &[
-            "-nc",
-            "def f($n): if $n == 0 then 0 else 1 + f($n - 1) end; f(1000000)",
-        ],
-        None,
-    )?;
+fn a_million_deep_recursion_answers_on_the_machine_and_is_refused_on_the_shipped_route_7460(
+) -> Result<()> {
+    let program = "def f($n): if $n == 0 then 0 else 1 + f($n - 1) end; f(1000000)";
+    let (out, err, code) = run_jq_full(&["-nc", program], None)?;
+    assert_eq!((out.as_str(), code, err.as_str()), ("1000000\n", 0, ""));
+    let (out, err, code) = run_jq_shipped(&["-nc", program], None)?;
     assert_eq!(
         (out.as_str(), code, err.trim_end()),
         (

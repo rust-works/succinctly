@@ -37,6 +37,8 @@ Reported for each compared pair of groups, B against A by default (`--pair G/BAS
   link in a way the other's do not, and neither reading can be trusted. On terminus one build's
   four pad seeds all read 24% over its own link while the other arm's agreed, so the paired B/A
   said +12.8% where plain said -9.3%, and the pair's other cells put it at -5 to -9% (#8087).
+  The cause was never found; the UNRESOLVED line names `RUNBOOK`, the steps to take while the
+  binaries are still at hand.
 
 `--env GROUP:KEY=VALUE` sets a variable for one group's binaries, for a runtime switch measured as
 one binary against itself. Set the switch in every compared group, at equal length (`=1` against
@@ -172,6 +174,10 @@ def run(binary, flags, filt, inp, env=None):
     return time.perf_counter_ns() - t, r
 
 
+# What to do when a pair is UNRESOLVED; test_layout_ab.py checks the anchor exists.
+RUNBOOK = "docs/guides/benchmarking.md#when-layout-abpy-reports-unresolved-8087"
+
+
 def self_ratio(by_seed):
     """The median of a group's seeded medians over its unseeded link's, minus 1, or None."""
     seeded = [m for s, m in by_seed.items() if s is not None]
@@ -215,7 +221,8 @@ def summarize(times, pairs, max_gap=10.0):
             if abs(gap) > max_gap:
                 out.append(f"UNRESOLVED {g}/{b}: the arms' seeded links sit {abs(gap):.1f}% apart against their own "
                            f"links (more than --max-gap {max_gap:g}%), so the paired and plain B/A disagree for a "
-                           f"reason placement does not explain; trust neither (#8087)")
+                           f"reason placement does not explain; trust neither, keep these binaries and "
+                           f"follow {RUNBOOK}")
     return out
 
 
@@ -234,7 +241,7 @@ def main(argv=None, runner=run):
     p.add_argument("--heartbeat", help="a file touched after every repetition")
     p.add_argument("--order-seed", type=int, default=1, help="seed of the per-repetition run order")
     p.add_argument("--env", action="append", default=[], metavar="GROUP:KEY=VALUE",
-                   help="set KEY=VALUE for every binary of GROUP (e.g. P0:SUCCINCTLY_READER_MODEL=0)")
+                   help="set KEY=VALUE for every binary of GROUP (e.g. P0:SUCCINCTLY_DEBUG_JQ_WHOLE_FILE=1)")
     p.add_argument("--pair", action="append", default=[], metavar="G/BASE",
                    help="a comparison to report (default: every group against the first)")
     p.add_argument("--no-gate", action="store_true", help="time binaries whose outputs differ")

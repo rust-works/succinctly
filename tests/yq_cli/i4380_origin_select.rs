@@ -76,8 +76,8 @@ fn an_origin_select_keeps_the_presentation_of_the_documents_it_keeps_4380() -> R
     Ok(())
 }
 
-/// The one difference from yq (limitations.md): yq reads a later file's header comment as its first key's
-/// head comment, so `del` of that key takes it away; this prints it. Pinned so a change shows.
+/// yq reads a later file's leading comment as its first key's head comment, so `del` of that key
+/// takes it away, as it does here since #8178 (a later file is read with no header).
 #[test]
 fn a_later_files_header_over_a_deleted_first_key_prints_here_4380() -> Result<()> {
     let dir = TempDir::new()?;
@@ -90,6 +90,6 @@ fn a_later_files_header_over_a_deleted_first_key_prints_here_4380() -> Result<()
         &[first.as_path(), second.as_path()],
         &["--eval-all"],
     )?;
-    assert_eq!((stdout.as_str(), status), ("# over head\nd: 4 # four\n", 0));
+    assert_eq!((stdout.as_str(), status), ("d: 4 # four\n", 0));
     Ok(())
 }

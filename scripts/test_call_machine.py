@@ -85,9 +85,9 @@ class PerRecordTests(unittest.TestCase):
     def test_the_switch_is_read_as_the_cli_reads_it(self):
         import per_record
 
-        self.assertTrue(per_record.switched_on({"SUCCINCTLY_CALL_MACHINE": "1"}))
-        for off in ({}, {"SUCCINCTLY_CALL_MACHINE": ""}, {"SUCCINCTLY_CALL_MACHINE": "0"}):
-            self.assertFalse(per_record.switched_on(off), off)
+        for on in ({}, {"SUCCINCTLY_CALL_MACHINE": ""}, {"SUCCINCTLY_CALL_MACHINE": "1"}):
+            self.assertTrue(per_record.switched_on(on), on)
+        self.assertFalse(per_record.switched_on({"SUCCINCTLY_CALL_MACHINE": "0"}))
 
     def test_its_bins_parse_as_the_ladders_do(self):
         import per_record

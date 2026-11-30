@@ -1,11 +1,10 @@
-//! The call machine's switch (#7977): `SUCCINCTLY_CALL_MACHINE` turns it on for the run, and
-//! `SUCCINCTLY_DEBUG_CALL_MACHINE_LOG` names a file each routing decision and each compilation is
-//! appended to.
+//! The call machine's switch (#7977): the machine is on for the run unless
+//! `SUCCINCTLY_CALL_MACHINE` is `0` (since step 6), and `SUCCINCTLY_DEBUG_CALL_MACHINE_LOG` names a
+//! file each routing decision and each compilation is appended to.
 //!
-//! The machine is experimental and behind this runtime switch for measurement: one binary is
-//! timed both ways with the variable set in both arms (`=1` against `=0`, #7961). The library reads
-//! no environment for it; this is the one place that does, and it hands the answer over with
-//! `path_mode::set_call_machine`.
+//! The switch stays a runtime one for measurement: one binary is timed both ways with the variable
+//! set in both arms (`=1` against `=0`, #7961). The library reads no environment for it; this is
+//! the one place that does, and it hands the answer over with `path_mode::set_call_machine`.
 
 use std::ffi::OsStr;
 use std::io::Write;
@@ -16,8 +15,7 @@ use succinctly::jq::path_mode::{self, CallMachineEvent};
 
 use crate::cli::process_memory;
 
-/// Turns the machine on for any non-empty value but `0`, as the `SUCCINCTLY_DEBUG_JQ_*` switches
-/// read theirs ([`super::window::WHOLE_FILE_ENV`]).
+/// Turns the machine off for `0`; unset, empty or any other value leaves it on (#7977 step 6).
 const SWITCH_ENV: &str = "SUCCINCTLY_CALL_MACHINE";
 
 /// A file each decision appends `taken` or `declined` to, and each compilation `compiled`, one line
@@ -29,9 +27,11 @@ const DECISION_LOG_ENV: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_LOG";
 /// The file [`DECISION_LOG_ENV`] named.
 static DECISION_LOG: OnceLock<PathBuf> = OnceLock::new();
 
-/// Whether `value`, the content of [`SWITCH_ENV`], turns the machine on.
+/// Whether `value`, the content of [`SWITCH_ENV`], turns the machine on: it is on unless the
+/// variable is `0` (#7977 step 6 made it the default).
 fn switch_value_on(value: Option<&OsStr>) -> bool {
-    value.is_some_and(|value| !value.is_empty() && value != "0")
+    // `map_or(true, ..)`: clippy's `msrv` (clippy.toml) predates `Option::is_none_or`.
+    value.map_or(true, |value| value != "0")
 }
 
 /// Read the switch and the log for this run, before its route is decided.
@@ -130,9 +130,9 @@ mod tests {
     }
 
     #[test]
-    fn the_switch_is_on_only_for_a_value_but_0_7977() {
-        assert!(!switch_value_on(None));
-        assert!(!switch_value_on(Some(OsStr::new(""))));
+    fn the_switch_is_off_only_for_0_7977() {
+        assert!(switch_value_on(None));
+        assert!(switch_value_on(Some(OsStr::new(""))));
         assert!(!switch_value_on(Some(OsStr::new("0"))));
         assert!(switch_value_on(Some(OsStr::new("1"))));
         assert!(switch_value_on(Some(OsStr::new("yes"))));

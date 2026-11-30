@@ -40,8 +40,8 @@
 //! `[range(1e6)]` is built in one pass and `first(.[])` still stops after one element.
 //!
 //! The machine runs only once a caller turns it on ([`super::set_call_machine`]; the CLI does so
-//! for `SUCCINCTLY_CALL_MACHINE`, #7961). Off, the default, [`decide`] is never asked and nothing
-//! here runs.
+//! unless `SUCCINCTLY_CALL_MACHINE=0`, #7977 step 6, #7961). Off, the library's default, [`decide`]
+//! is never asked and nothing here runs.
 //!
 //! A program is compiled once, by [`decide`], and the [`Compiled`] code it answers is what [`run`]
 //! runs. The code owns what it holds and nothing in it changes as it runs, so a run whose route is
@@ -655,6 +655,12 @@ enum Kind {
         end: Option<Raise>,
         resume: usize,
     },
+    /// `DESTRUCTURE_ALT`: an error that reaches it, wrapped or not, resumes the next
+    /// alternative at the address, the error dropped; a backtrack with no error passes it.
+    Alt(usize),
+    /// `STOREVN`'s: a backtrack that passes it, error or not, sets the slot at this index of
+    /// [`Vm::slots`] back to `null`.
+    Unbind(usize),
 }
 
 /// A fork point (jq's `struct forkpoint`): what to resume, and the heights to restore.
@@ -1529,9 +1535,9 @@ impl<'c, 'e> Vm<'c, 'e> {
     }
 
     /// Whether the `repeat` starting now is eager, as the shipped evaluators tell it: the nearest
-    /// consumer that can bound it is a `[...]` or a `reduce`, which take every output, rather
-    /// than one of the prelude's labels (`first`, `limit`, `nth`), which can stop it, or the
-    /// run's own output. The shipped evaluators stop an eager `repeat` after
+    /// consumer that can bound it is a `[...]`, a `reduce` or a `last`, which take every output,
+    /// rather than one of the prelude's labels (`first`, `limit`, `nth`), which can stop it, or
+    /// the run's own output. The shipped evaluators stop an eager `repeat` after
     /// `MAX_REPEAT_ROUNDS` rounds and `REPEAT_WIDTH_BUDGET` outputs, and run any other
     /// unbounded (#2014).
     ///
@@ -1852,6 +1858,14 @@ impl<'c, 'e> Vm<'c, 'e> {
                 // A binding, or a `reduce`'s or `foreach`'s state, is held from here on.
                 self.check_memory()?;
             }
+            Insn::StoreN(s) => {
+                let v = self.data.pop();
+                let at = self.slot_at(0, *s);
+                self.fork(Kind::Unbind(at))?;
+                self.slots[at] = Slot::Val(v);
+                self.check_memory()?;
+            }
+            Insn::DestructureAlt(t) => self.fork(Kind::Alt(*t))?,
             Insn::Load(level, idx) => {
                 self.data.pop();
                 let v = self.value(*level, *idx);
@@ -2405,7 +2419,9 @@ impl<'c, 'e> Vm<'c, 'e> {
             match fork.kind {
                 Kind::TryEnd => wraps += 1,
                 Kind::Try(_) if wraps > 0 => wraps -= 1,
-                Kind::Try(_) => break,
+                // A `?//` alternative is retried by any error raised later, wrapped or not, and
+                // its variables are set back to `null` on the way back: neither is dead.
+                Kind::Try(_) | Kind::Alt(_) | Kind::Unbind(_) => break,
                 _ => {}
             }
             match (&fork.kind, raised) {
@@ -2689,6 +2705,16 @@ impl<'c, 'e> Vm<'c, 'e> {
                     },
                     Some(other) => err = Some(other),
                 },
+                Kind::Alt(at) => match err.take() {
+                    None => {}
+                    Some(raise) if raise.retries_alternative() => return Ok(Some(at)),
+                    Some(other) => err = Some(other),
+                },
+                Kind::Unbind(at) => {
+                    if let Some(slot) = self.slots.get_mut(at) {
+                        *slot = Slot::Val(OwnedValue::Null);
+                    }
+                }
                 Kind::Each {
                     container,
                     next,
@@ -2769,8 +2795,8 @@ fn self_recursive(program: &Expr) -> bool {
 }
 
 /// Whether the machine is on for this process ([`set_switched_on`]); off until a caller turns it
-/// on. The library reads no environment: the CLI turns it on from `SUCCINCTLY_CALL_MACHINE`
-/// (`jq_runner/call_machine.rs`, #7961).
+/// on. The library reads no environment: the CLI turns it on unless `SUCCINCTLY_CALL_MACHINE=0`
+/// (`jq_runner/call_machine.rs`, #7961, #7977 step 6).
 static ON: AtomicBool = AtomicBool::new(false);
 
 /// Whether the machine is on. Everything that could hand a program to the machine asks this

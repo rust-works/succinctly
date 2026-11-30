@@ -125,6 +125,9 @@ HEAVY_TESTS=(
   per_issue::i8060::a_loop_that_crosses_at_every_round_meets_the_segment_cap_8060 # 25
   per_issue::i8060::a_stage_past_the_shipped_loops_budget_starts_a_segment_8060 # 21
   per_issue::i8060::a_loop_that_nests_on_the_shipped_route_answers_on_the_machine_8060 # 11
+  # #7977 step 6: #1371's composed recursion on the machine, quadratic through its bare parameters
+  # (seconds, M5 Max, unoptimised, one at a time).
+  per_issue::i7977_step6::composed_recursion_across_two_defs_answers_by_default_1371_7977 # 40
 )
 
 # What the `deep-recursion` leg runs, and every other leg skips.
