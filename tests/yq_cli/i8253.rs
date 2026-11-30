@@ -201,7 +201,12 @@ fn a_block_collection_on_an_unslurped_first_marker_line_is_refused_8253() -> Res
     }
     // An indented `---` there is text to yq, which reads it, so it is not refused (it is still read
     // as a marker here, as before).
-    for doc in ["  --- >\n\nfoo\n", "  --- >-\nyyy\n---\nbody\n"] {
+    for doc in [
+        "  --- >\n\nfoo\n",
+        "  --- >-\nyyy\n---\nbody\n",
+        "  --- &a |a: 1\n",
+        "  --- !!str >-: 1\n---\nbody\n",
+    ] {
         let (_, code, _) = run_file(&args, doc)?;
         assert_eq!(code, 0, "{doc:?}");
         let (_, code, _) = run_file(EXTRACT, &format!("\u{feff}{doc}"))?;
@@ -258,6 +263,11 @@ fn front_matter_after_two_marks_reads_as_before_8253() -> Result<()> {
     ] {
         let (out, code, _) = run_file(args, doc)?;
         assert_eq!((code, out.as_str()), (0, want), "{args:?} {doc:?}");
+    }
+    // A second mark makes the marker line text to yq, which reads it; it is not refused.
+    for doc in ["\u{feff}\u{feff}--- - a\n---\nb\n", "\u{feff}\u{feff}--- ? a\n---\n"] {
+        let (_, code, _) = run_file(EXTRACT, doc)?;
+        assert_eq!(code, 0, "{doc:?}");
     }
     let (_, code, after) = run_file(&["--front-matter=process", "-i", "."], "\u{feff}\u{feff}- a\n")?;
     assert_eq!((code, after.as_str()), (0, "- a\n"));
