@@ -9411,24 +9411,21 @@ fn resolve_pipeline_writes(
 /// differently here than in the real evaluation (`($x // error("x"))`). `true` when it reported.
 ///
 /// #8180 widens what is asked, each piece the same whatever the list holds:
-/// - stages between the empty one and the write that end and run nothing
-///   ([`jq::yq_keeps_empty_list`]: navigation, `select`, and writes of a value that reads nothing
-///   but the document's values; or [`jq::yq_inert`] values such as `1`), which yq runs over the
-///   empty list before the write
+/// - stages between the empty one and the write that keep the empty list empty and run nothing
+///   ([`jq::yq_keeps_empty_list`]: `select`, and writes of a value that reads nothing but the
+///   document's values), which yq runs over the empty list before the write
 ///   (`select(.z) | .b line_comment = .c | .d line_comment = error("x")`);
 /// - a message built of literals and arithmetic (`error("x" + "y")`), which is the same over any
 ///   list, so it is raised whatever the stages before answer in the real evaluation;
 /// - a message that only navigates (`error(.v)`), which over the empty list answers nothing, so yq
 ///   raises `aborted`; only when `faithful` (the stages up to the empty one answer here as with the
-///   document's own nodes, metadata and variables) and every stage after it keeps the list empty,
-///   since over a list with nodes its message is the node's value instead.
+///   document's own nodes, metadata and variables), since over a list with nodes its message is
+///   the node's value instead.
 fn raise_meta_writes_over_empty_list(
     stages: &[&Expr],
     faithful: bool,
     sink: &mut ErrorSink,
 ) -> bool {
-    // Whether every stage before the write keeps the empty list empty, and not only ends.
-    let mut kept_empty = true;
     let mut found = None;
     for stage in stages {
         let stage = strip_parens(stage);
@@ -9446,14 +9443,9 @@ fn raise_meta_writes_over_empty_list(
                 break;
             }
         }
-        if jq::yq_keeps_empty_list(stage) {
-            continue;
-        }
-        // A stage that may make the list hold a node (`1`) still hands the write a list.
-        if !jq::yq_inert(stage) {
+        if !jq::yq_keeps_empty_list(stage) {
             return false;
         }
-        kept_empty = false;
     }
     let Some((raise, message)) = found else {
         return false;
@@ -9461,7 +9453,7 @@ fn raise_meta_writes_over_empty_list(
     let aborts;
     let raise = if is_constant_message(message) {
         raise
-    } else if faithful && kept_empty && jq::yq_navigates_only(message) {
+    } else if faithful && jq::yq_navigates_only(message) {
         // yq's `errorOperator` raises `aborted` for a message that answers nothing, as the
         // evaluator's `error(empty)` does under yq semantics.
         aborts = Expr::Error(Some(Box::new(Expr::Builtin(Builtin::Empty))));

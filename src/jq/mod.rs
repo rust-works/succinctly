@@ -166,7 +166,7 @@ pub use eval::reads_no_input_and_has_no_effect;
 #[cfg(feature = "std")]
 #[doc(hidden)]
 pub use eval_generic::computed_int_tag;
-pub use eval_generic::{yq_inert, yq_keeps_empty_list, yq_navigates_only};
+pub use eval_generic::{yq_keeps_empty_list, yq_navigates_only};
 // #8174: the CLI driver decides once per program whether `with_entries` over an alias may raise.
 #[doc(hidden)]
 pub use eval::{enter_alias_refusal_scope, AliasRefusalScope};

@@ -26025,7 +26025,7 @@ fn yq_meta_chain_may_raise(stages: &[Expr]) -> bool {
 /// Whether a pipe stage leaves an empty context list empty in yq and runs nothing that could fail
 /// to end or act outside the value, reading only the values of the nodes it is given (#8180):
 /// navigation, `select` and `empty`, and a write (`=`, `|=`, an arithmetic update or a metadata
-/// write, a key rename of a navigated key included) to a navigated target of a [`yq_inert`] value,
+/// write, a key rename of a navigated key included) to a navigated target of a `yq_inert` value,
 /// which yq answers with its context list.
 ///
 /// Not a supported entry point.
@@ -26065,11 +26065,7 @@ pub fn yq_keeps_empty_list(stage: &Expr) -> bool {
 /// Whether `expr` ends, acts on nothing outside its value and reads only the values of its input
 /// (no metadata, position or variable): navigation, scalar literals, and comparisons, booleans and
 /// arithmetic of these, through pipes, commas, `select`, `?` and parentheses (#8180).
-///
-/// Not a supported entry point.
-#[doc(hidden)]
-#[must_use]
-pub fn yq_inert(expr: &Expr) -> bool {
+fn yq_inert(expr: &Expr) -> bool {
     match unwrap_paren(expr) {
         Expr::Literal(_) | Expr::Not | Expr::Builtin(Builtin::Empty) => true,
         Expr::Builtin(Builtin::Select(inner)) | Expr::Optional(inner) | Expr::Negate(inner) => {
