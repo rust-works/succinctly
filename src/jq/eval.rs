@@ -44638,18 +44638,26 @@ fn yq_last_failing_target<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         QueryResult::Owned(doc) => doc,
         _ => return None,
     };
-    let targets = concrete_update_paths::<S>(path_expr, &doc)?;
     let original = to_owned::<S, _>(input).ok()?;
-    let named_before = concrete_update_paths::<S>(path_expr, &original)?;
+    let targets = yq_resolve_end_indexes(
+        concrete_update_paths::<S>(path_expr, &doc)?,
+        &doc,
+        &original,
+    )?;
+    let named_before = yq_resolve_end_indexes(
+        concrete_update_paths::<S>(path_expr, &original)?,
+        &original,
+        &original,
+    )?;
     // Equal containers are looked for before the targets are created too: creating a member in one
     // copy of an aliased node makes the copies differ here, where yq's one node has it.
     if targets.len() < 2
         || yq_concrete_replay_declined(&targets, &doc)
         || yq_concrete_replay_declined(&named_before, &original)
-        // #8233: `path()` counts an index from the end against the array as it stands, and yq's
-        // `L` against the array as it pads it; the two agree where `L` names the same targets
-        // before it creates any (`(.c[0], .c[-1])` over `c: [1, 2]`), and the replay is declined
-        // where they differ (`(.c[-1], .c[3])` over `c: [1, 2]`, which pads `c`).
+        // #8233: yq counts an index from the end against the array as it pads it while it resolves
+        // `L`; the count is known where `L` names the same targets before it creates any
+        // (`(.c[0], .c[-1])` over `c: [1, 2]`), and the replay is declined where they differ
+        // (`(.c[-1], .c[3])` over `c: [1, 2]`, which pads `c`).
         || (counts_from_the_end(path_expr) && named_before != targets)
     {
         return None;
@@ -44678,6 +44686,56 @@ fn yq_last_failing_target<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         }
     }
     None
+}
+
+/// `targets`, the paths `L` names in `doc`, with each index from the end of an array counted from
+/// its front (#8233), or `None`, which keeps the forward error, where that array has another length
+/// in `original` (`L` padded it, and yq counts against the array as it pads it), or is not there,
+/// or the index is fractional or before the array's front.
+fn yq_resolve_end_indexes(
+    mut targets: Vec<Expr>,
+    doc: &OwnedValue,
+    original: &OwnedValue,
+) -> Option<Vec<Expr>> {
+    fn child<'v>(value: Option<&'v OwnedValue>, step: &Expr) -> Option<&'v OwnedValue> {
+        match (step, value?) {
+            (Expr::Field(name), OwnedValue::Object(map)) => map.get(name.as_str()),
+            (Expr::Index { idx, .. }, OwnedValue::Array(items)) => {
+                usize::try_from(*idx).ok().and_then(|at| items.get(at))
+            }
+            _ => None,
+        }
+    }
+    for target in &mut targets {
+        let mut steps = Vec::new();
+        push_path_components(&mut steps, target);
+        if !steps
+            .iter()
+            .any(|step| matches!(step, Expr::Index { idx, .. } if *idx < 0))
+        {
+            continue;
+        }
+        let (mut at, mut was) = (Some(doc), Some(original));
+        for step in &mut steps {
+            if let Expr::Index { idx, key } = step {
+                if *idx < 0 {
+                    let (Some(OwnedValue::Array(items)), Some(OwnedValue::Array(before))) =
+                        (at, was)
+                    else {
+                        return None;
+                    };
+                    let len = i64::try_from(items.len()).ok()?;
+                    if key.is_some() || before.len() != items.len() || *idx < -len {
+                        return None;
+                    }
+                    *idx += len;
+                }
+            }
+            (at, was) = (child(at, step), child(was, step));
+        }
+        *target = flatten_components(steps);
+    }
+    Some(targets)
 }
 
 /// Whether a replay of `L |= R` in yq's order (#8209) is declined over `doc`, keeping the forward
