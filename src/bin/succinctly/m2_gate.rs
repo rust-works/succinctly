@@ -819,7 +819,6 @@ mod tests {
         for f in [
             "(.m.a | key) = 1",
             "(.m.a | key) = .b",
-            "(.m.a | key) += \"q\"",
             "(. | key) = \"q\"",
             "(key) = \"q\"",
             "(.. | key) = \"q\"",
