@@ -32905,8 +32905,21 @@ fn decode_yaml_text<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // file: the line break after a leading `--- text` is lost (#6276) and a run of leading
     // markers is one document (#6349). `"---\n---\nx" | from_yaml` is `"x"`.
     let glued = crate::yaml::glue_after_leading_marker_text(text.as_bytes());
-    let bytes: &[u8] = glued.as_deref().unwrap_or(text.as_bytes());
-    let index = match crate::yaml::YamlIndex::build_yq(bytes) {
+    let mut bytes: &[u8] = glued.as_deref().unwrap_or(text.as_bytes());
+    let built = match crate::yaml::YamlIndex::build_yq(bytes) {
+        // yq decodes the first document alone, so a node that no `---` starts after it is never
+        // reached (`"a\n--- |\nfoo" | from_yaml` is `"a"`, #8239): read what comes before it.
+        Err(crate::yaml::YamlError::UnexpectedCharacter {
+            offset,
+            context: "did not find expected <document start>",
+            ..
+        }) if offset > 0 => {
+            bytes = &bytes[..offset];
+            crate::yaml::YamlIndex::build_yq(bytes)
+        }
+        built => built,
+    };
+    let index = match built {
         Ok(index) => index,
         Err(e) => return suppress_or_raise(EvalError::new(format!("yaml: {e}")), optional),
     };
