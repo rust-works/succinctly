@@ -63,7 +63,10 @@ pub(super) fn supported(expr: &Expr) -> bool {
                 && compound_as_arithmetic(op).is_some_and(|op| plain_op(&op))
                 && supported(value)
         }
-        Expr::Assign { path, value } => static_path(path) && supported(value),
+        Expr::Assign { path, value } => {
+            (static_path(path) && supported(value))
+                || (sliced_path(path) && is_closed_literal(value))
+        }
         // #6089: a key rename, whose target is a path and whose new name is a supported expression.
         // #8140: the rename half of a split comma target names a path per branch.
         Expr::MetaAssign {
@@ -75,9 +78,9 @@ pub(super) fn supported(expr: &Expr) -> bool {
             target
                 .key_node_prefix()
                 .is_some_and(|prefix| match &prefix {
-                    Expr::Comma(keys) if target.is_split_key_rename() => {
-                        keys.iter().all(rename_target)
-                    }
+                    Expr::Comma(keys) if target.is_split_key_rename() => keys
+                        .iter()
+                        .all(|key| rename_target(key) || sliced_path(key)),
                     path => rename_target(path),
                 })
                 && supported(value)
@@ -268,6 +271,26 @@ fn rename_target(expr: &Expr) -> bool {
         Expr::Paren(inner) => rename_target(inner),
         _ => false,
     }
+}
+
+/// A chain of fields, indexes and slices with a slice in it (#8140): a write or a rename past the
+/// slice lands on yq's copy of the slice's result, so it leaves the document's nodes, and their
+/// presentation, as they were.
+fn sliced_path(expr: &Expr) -> bool {
+    fn steps(expr: &Expr, sliced: &mut bool) -> bool {
+        match expr {
+            Expr::Field(_) | Expr::Index { .. } => true,
+            Expr::Slice { .. } => {
+                *sliced = true;
+                true
+            }
+            Expr::Pipe(parts) => parts.iter().all(|part| steps(part, sliced)),
+            Expr::Paren(inner) => steps(inner, sliced),
+            _ => false,
+        }
+    }
+    let mut sliced = false;
+    steps(expr, &mut sliced) && sliced
 }
 
 fn static_path(expr: &Expr) -> bool {
@@ -1471,6 +1494,13 @@ fn trace_at_depth(
                 reconcile_presentation(value, tree, &result, &targets)
             };
             Some((result, with_node_at(&base, &names, loaded)?))
+        }
+        // #8140: a write past a slice lands on yq's copy of the slice: where it changed nothing,
+        // every node keeps its presentation. One that created the steps before the slice is left
+        // to the plain route.
+        Expr::Assign { path, .. } if sliced_path(path) => {
+            let result = evaluated(expr, value)?;
+            (result == *value).then(|| (result, tree.clone()))
         }
         Expr::Assign { .. } | Expr::Update { .. } => {
             let result = evaluated(expr, value)?;

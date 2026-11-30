@@ -45506,7 +45506,9 @@ fn rename_members(root: &mut OwnedValue, renames: &[(Expr, String)]) -> Result<(
 ///   comma reaches it, before or after the value branches' own creations, and that order is lost;
 /// - a rename that fails: a name another member already has (yq keeps both entries), a mapping
 ///   that repeats a key, or a slice's own key (`(.t, .s[0:1] | key) = "q"`), each refused by a
-///   plain rename.
+///   plain rename;
+/// - a document with an alias, whose member a rename here reaches through a copy of the anchor
+///   (`r: *x` is rewritten as a mapping of its own), where yq renames the anchor's member.
 #[inline(never)]
 fn eval_split_key_rename<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     target: &Expr,
@@ -45519,6 +45521,10 @@ fn eval_split_key_rename<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Ok(doc) => doc,
         Err(e) => return suppress_or_raise(e, optional), // patchcov: coverage tolerate-line reason="unreachable: the input is the document the value write just answered, already owned and within the nesting limit (#8140)"
     };
+    // An alias is renamed here through a copy of its anchor, where yq renames the anchor's member.
+    if alias_identity::active() {
+        return QueryResult::Owned(unchanged);
+    }
     let creates = target.key_node_prefix().is_none_or(|prefix| {
         !matches!(
             yq_resolve_assign_targets::<W, S>(&prefix, value_expr, &input, optional, ScalarNoop::On),
