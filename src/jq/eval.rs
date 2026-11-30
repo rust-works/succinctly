@@ -21190,10 +21190,36 @@ fn merge_existing_at_depth(
             // `existing` is already known to be present.
             if flags.only_new && !matches!(existing, OwnedValue::Null) {
                 existing
+            } else if flags.only_existing {
+                merge_leaf(existing, only_existing_shell(incoming, flags, depth), flags)
             } else {
                 merge_leaf(existing, incoming, flags)
             }
         }
+    }
+}
+
+/// What `?` writes of `incoming` at a position that holds no container it merges with: a held
+/// null, scalar or other kind of node, or (under `d`) a sequence index it adds (#8183). yq gives
+/// the node `incoming`'s kind there and then merges `incoming` into it, creating no key, so a
+/// mapping is empty whatever it holds (`.m *=? {"a": {"1": 9}}` over `m: {a: 1}` writes
+/// `m: {a: {}}`). Under `d` a sequence's items go to new indices, which `?` does not block, each
+/// kept the same way; any other value is written as it is.
+fn only_existing_shell(incoming: OwnedValue, flags: MergeFlags, depth: usize) -> OwnedValue {
+    assert_value_tree_depth(depth);
+    match incoming {
+        OwnedValue::Object(_) => OwnedValue::Object(IndexMap::new().into()),
+        OwnedValue::Array(items) if flags.deep_merge_arrays && !flags.append_arrays => {
+            OwnedValue::Array(
+                items
+                    .into_vec()
+                    .into_iter()
+                    .map(|item| only_existing_shell(item, flags, depth + 1))
+                    .collect::<Vec<_>>()
+                    .into(),
+            )
+        }
+        other => other,
     }
 }
 
@@ -21276,6 +21302,8 @@ fn merge_arrays_by_index(
         if i < left.len() {
             let existing = core::mem::replace(&mut left[i], OwnedValue::Null);
             left[i] = merge_existing_at_depth(existing, v, flags, depth + 1);
+        } else if flags.only_existing {
+            left.push(only_existing_shell(v, flags, depth + 1));
         } else {
             left.push(v);
         }
