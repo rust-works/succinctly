@@ -13556,6 +13556,32 @@ pub(crate) fn eval_owned_map_projection<S: EvalSemantics>(
     Some(OwnedValue::array_from(out))
 }
 
+/// Whether `expr` over `input` is yq mode's `map(.)` over an owned array, whose answer is the array
+/// itself, which `eval_generic`'s `eval_on_owned_over` hands back without the re-index bridge
+/// (#8069). Every element is its own one output of `.`, so `[.[] | .]` is the same elements in the
+/// same order.
+///
+/// The stage is the tail of the parser's list walk of a `map` body
+/// (`(if has-members then [.[] | f] else . end) | map(.)`, `yq_map_union_body_over_the_list`),
+/// which over a collection with members copies the array its collect just built. Across the bridge
+/// that copy wrote the array out as text and indexed it again: 120 M of the 736 M instructions
+/// `map(.a | . as $x | [$x])` took on a 1 MB sequence of mappings.
+///
+/// yq mode only: jq's `Int` is a computed double that crosses the bridge as a token of its own
+/// (#6275). Not under an embed table, as [`eval_owned_map_projection`]: a node a binding tracks is
+/// answered by the bridge, which can name it. Anything that is not an array declines: yq's `map`
+/// over a mapping is its values, and over a scalar or `null` a rule of its own. The stage may be
+/// wrapped as every front door's is. The bridge re-reads a nested number as a `NumberLiteral`
+/// where this keeps the element as it was, two spellings of one value that every printer renders
+/// alike (pinned by `owned_map_identity_agrees_with_the_reindex_bridge_8069`).
+pub(crate) fn is_owned_map_identity<S: EvalSemantics>(expr: &Expr, input: &OwnedValue) -> bool {
+    S::TAG == EvalTag::Yq
+        && matches!(input, OwnedValue::Array(_))
+        && map_projection_body(expr)
+            .is_some_and(|body| matches!(unwrap_paren(body), Expr::Identity))
+        && !super::eval_generic::embed_table_active()
+}
+
 /// `add`, `min` and `max` of an owned array of plain computed numbers, answered by folding them
 /// instead of through the re-index bridge (#6527): `map(. * 2) | add` wrote the 800,000 floats of
 /// the array out as text (a shortest-round-trip float each), indexed that text, and parsed every
@@ -157337,6 +157363,89 @@ mod tests {
             }
         }
         assert!(taken > 250, "the matrix must reach the door: {taken}");
+    }
+
+    /// #8069: yq mode's `map(.)` over an owned array, which [`is_owned_map_identity`] answers with
+    /// the array itself, is what the reindex bridge answers for it: every element, its spelling
+    /// included, in order. The door declines jq mode, every input that is not an array, and every
+    /// body that is not `.`.
+    #[test]
+    fn owned_map_identity_agrees_with_the_reindex_bridge_8069() {
+        let spelled = |kind: ScalarKind, text: &str| OwnedValue::SpelledScalar(kind, text.into());
+        let mut elements = pure_value_matrix();
+        elements.extend([
+            spelled(ScalarKind::Null, "~"),
+            spelled(ScalarKind::True, "True"),
+            spelled(ScalarKind::False, "FALSE"),
+            OwnedValue::from_number_literal::<YqSemantics>("0x1f"),
+            OwnedValue::from_number_literal::<YqSemantics>("0o17"),
+            OwnedValue::from_number_literal::<YqSemantics>("+5"),
+            OwnedValue::from_number_literal::<YqSemantics>("08"),
+            OwnedValue::from_number_literal::<YqSemantics>("1_000"),
+            OwnedValue::from_number_literal::<YqSemantics>("+2.0"),
+            OwnedValue::from_number_literal::<YqSemantics>(".inf"),
+            OwnedValue::from_number_literal::<YqSemantics>("-.Inf"),
+            OwnedValue::from_number_literal::<YqSemantics>(".nan"),
+            OwnedValue::from_number_literal::<YqSemantics>("100000000000000000000"),
+            OwnedValue::Float(-0.0),
+            OwnedValue::Int(i64::MIN),
+        ]);
+        let mut arrays = vec![
+            OwnedValue::array(),
+            OwnedValue::array_from(elements.clone()),
+        ];
+        arrays.extend(
+            elements
+                .iter()
+                .map(|v| OwnedValue::array_from(vec![v.clone()])),
+        );
+        let map_identity = ["map(.)", "(map(.))", "map((.))", ". | map(.)"];
+        for src in map_identity {
+            let expr = parse(src).unwrap();
+            for value in &arrays {
+                assert!(
+                    is_owned_map_identity::<YqSemantics>(&expr, value),
+                    "{src:?} on {value:?} declined"
+                );
+                let bridge = normalize(eval_owned_input_bridge::<Vec<u64>, YqSemantics>(
+                    &expr, value, false,
+                ));
+                assert_eq!(
+                    select_door_observable(&(vec![value.clone()], "ok".to_string())),
+                    select_door_observable(&bridge),
+                    "{src:?} on {value:?} disagrees with the reindex bridge"
+                );
+                assert!(
+                    !is_owned_map_identity::<JqSemantics>(&expr, value),
+                    "jq mode keeps the bridge: {src:?}"
+                );
+            }
+            for value in elements
+                .iter()
+                .filter(|v| !matches!(v, OwnedValue::Array(_)))
+            {
+                assert!(
+                    !is_owned_map_identity::<YqSemantics>(&expr, value),
+                    "{src:?} on {value:?} must be left to the bridge"
+                );
+            }
+        }
+        for src in [
+            "map(.a)",
+            "map(. | .)",
+            "map(.[])",
+            "map(., .)",
+            "first(.[])",
+            ".",
+        ] {
+            let expr = parse(src).unwrap();
+            for value in &arrays {
+                assert!(
+                    !is_owned_map_identity::<YqSemantics>(&expr, value),
+                    "{src:?} on {value:?} must be left to the bridge"
+                );
+            }
+        }
     }
 
     /// [`owned_path_each_optional`]'s outcome for `src` over `input` in `S`, as the bridge's

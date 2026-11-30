@@ -7160,6 +7160,10 @@ fn eval_on_owned_over<S: EvalSemantics, V: DocumentValue>(
     if let Some(mapped) = crate::jq::eval::eval_owned_map_projection::<S>(expr, &owned) {
         return GenericResult::Owned(mapped);
     }
+    // #8069: and yq's `map(.)` over one, the tail of a `map` body's list walk, is the array.
+    if crate::jq::eval::is_owned_map_identity::<S>(expr, &owned) {
+        return GenericResult::Owned(owned);
+    }
 
     // #6608: nor does `{id, name}` or `[.a]`, which read their fields off the tree.
     if let Some(built) = crate::jq::eval::eval_owned_construct::<S>(expr, &owned) {
