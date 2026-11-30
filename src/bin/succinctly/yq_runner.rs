@@ -11531,8 +11531,9 @@ thread_local! {
     /// Whether the node-by-node route of #8244 may answer the documents of the current run: one
     /// run takes it for every document or for none ([`close_filtering_nav_route_unless_all`]).
     static FILTERING_NAV_ROUTE_OPEN: Cell<bool> = const { Cell::new(true) };
-    /// Whether this program may take that route at all: not `-i` over several files, which yq
-    /// edits as one run (a file it leaves when another fails is one the route would write).
+    /// Whether this program may take that route at all: not over several input files, which yq
+    /// answers as one run (`-i` writes them together, and a file it leaves when another fails is
+    /// one the route would write).
     static FILTERING_NAV_ROUTE_ALLOWED: Cell<bool> = const { Cell::new(true) };
 }
 
@@ -11622,10 +11623,11 @@ fn filtering_nav_route<'a, W: AsRef<[u64]> + Clone>(
     Some((rest, nodes))
 }
 
-/// Whether every value `rest` assigns is a closed literal (`.x = 1`, `.y += 2`, `.c line_comment =
-/// "n"`): a right side such as `.` reads the node the write goes into, which yq has already
-/// changed in place when it reads it (`.w = .` nests the written node in itself), so it is left to
-/// the whole-document route. An update's filter reads its own target, which is the same here.
+/// Whether every value `rest` assigns is a closed literal (`.x = 1`, `.y += 2`, `.x |= 3`,
+/// `.c line_comment = "n"`): a right side such as `.` reads the node the write goes into, which yq
+/// has already changed in place when it reads it (`.w = .` nests the written node in itself), and
+/// a computed one (`|= tostring`) prints its answer as the whole-document route does, so both are
+/// left to that route. So is a `del` whose target is not a static path (`del(.[] | select(..))`).
 ///
 /// Nor a write that the whole-document route answers differently from a write on the node alone:
 /// one that replaces the node itself (`. = 5`, `. |= ...`, `del(.)`), whose new node would keep
@@ -11641,13 +11643,13 @@ fn writes_only_closed_values(rest: &Expr) -> bool {
             value_writes = true;
             !is_closed_literal(value) || is_the_node(path)
         }
-        Expr::Update { path, .. } => {
+        Expr::Update { path, filter } => {
             value_writes = true;
-            is_the_node(path)
+            !is_closed_literal(filter) || is_the_node(path)
         }
         Expr::Builtin(Builtin::Del(path)) => {
             value_writes = true;
-            is_the_node(path)
+            is_the_node(path) || static_nav_steps(path).is_none()
         }
         Expr::Builtin(Builtin::SetPath(..) | Builtin::DelPaths(_)) => true,
         Expr::MetaAssign { value, .. } => !is_closed_literal(value),
@@ -11670,7 +11672,8 @@ fn is_the_node(path: &Expr) -> bool {
 
 /// The nodes `nav` answers on `cursor`, each a node of the document that carries its own
 /// presentation (#8244); `None` when an answer is anything else (a computed value, the document
-/// itself, a sequence item with a comment after its `-`, which the parent walk holds), when there
+/// itself, a sequence item with a comment after its `-`, which the parent walk holds, a node with
+/// a comment above it, a tagged or anchored scalar), when there
 /// is none, when the navigation raises, or when
 /// one answer is another or lies inside another (`..` answers a mapping and its members): yq
 /// writes the nodes in place, so the outer answer prints what the writes on the inner ones did,
@@ -11708,9 +11711,17 @@ fn navigated_nodes<'a, W: AsRef<[u64]> + Clone>(
         std::iter::successors(node.parent(), YamlCursor::parent)
             .any(|above| seen.contains(&above.bp_position()))
     };
+    // A node with comments above it, which the run on the node alone prints and yq does not when
+    // the write rebuilds the node, and a tagged or anchored scalar, which a write into it replaces.
+    let carries_its_own = |node: &YamlCursor<'a, W>| {
+        node.head_comment_raw().next().is_some()
+            || (!node.is_container() && (node.explicit_tag().is_some() || node.anchor().is_some()))
+    };
     nodes
         .iter()
-        .all(|node| node.dash_wrapper_comment().is_none() && !nested(node))
+        .all(|node| {
+            node.dash_wrapper_comment().is_none() && !nested(node) && !carries_its_own(node)
+        })
         .then_some(nodes)
 }
 
@@ -15752,6 +15763,11 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
 
     // Get input files (with --from-file, the filter positional is an input file)
     let input_files = get_input_files(&args);
+    // #8244: the node-by-node write route answers one file's documents; a run over several files
+    // (one yq run, which `-i` writes and separates as a whole) keeps the whole-document route.
+    if input_files.len() > 1 {
+        FILTERING_NAV_ROUTE_ALLOWED.with(|allowed| allowed.set(false));
+    }
 
     // #7027: yq refuses files beside `-n` (`yq -n . d.yaml`), where this ignored them.
     if args.null_input && !input_files.is_empty() {
@@ -18073,11 +18089,6 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         // twice is read the second time as the run would have written it.
         let mut held_back: IndexMap<std::path::PathBuf, (std::path::PathBuf, Vec<u8>)> =
             IndexMap::new();
-        // #8244: the node-by-node write route is one file's answer, which yq does not give a run
-        // over several files.
-        if input_files.len() > 1 {
-            FILTERING_NAV_ROUTE_ALLOWED.with(|allowed| allowed.set(false));
-        }
         'inplace_files: for (file_index, file_path) in input_files.iter().enumerate() {
             // #2427: `file_index` is a per-file constant on this path -- each
             // file is evaluated independently, so there is no combined
