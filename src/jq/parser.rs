@@ -3342,6 +3342,36 @@ fn unsplit_mixed_key_assign(stage: &Expr) -> Option<Expr> {
     })
 }
 
+/// Whether `stage` is a comma target split by `split_mixed_key_assign` (#8140).
+fn is_split_mixed_key_assign(stage: &Expr) -> bool {
+    matches!(
+        super::eval::unwrap_paren(stage),
+        Expr::Pipe(parts) if matches!(
+            parts.first(),
+            Some(Expr::MetaAssign { target, slot: MetaSlot::KeyName, .. })
+                if target.is_split_key_rename()
+        )
+    )
+}
+
+/// A yq program with a split comma target kept only where the target is the whole program
+/// (#8140): there the presentation replay follows the rename and the writes, so the renamed key
+/// keeps its comments as in yq. Anywhere else (`. as $d | ...`, `..., .`, `.m | ... | .`, a `def`
+/// before it) the replay may not follow the filter, and the renamed key would lose a comment yq and
+/// the unsplit target both keep, so the target is the assignment it was before the split.
+fn yq_split_only_whole_program(expr: Expr) -> Expr {
+    fn unsplit(expr: &Expr) -> Expr {
+        unsplit_mixed_key_assign(expr)
+            .unwrap_or_else(|| super::walk::map_subexprs(expr, &mut |e: &Expr| unsplit(e)))
+    }
+    if is_split_mixed_key_assign(&expr)
+        || !super::walk::any_subexpr(&expr, &mut |e| is_split_mixed_key_assign(e))
+    {
+        return expr;
+    }
+    unsplit(&expr)
+}
+
 /// `expr` with every split comma target in its pipes, commas and parentheses made the assignment
 /// it was before the split ([`unsplit_mixed_key_assign`]), or `None` where it holds none (#8140).
 fn unsplit_mixed_key_assigns(expr: &Expr) -> Option<Expr> {
@@ -15272,7 +15302,11 @@ pub fn parse_with_mode_and_extensions(
         // Ensure we consumed all input
         parser.skip_ws();
         if parser.is_eof() {
-            Ok(expr)
+            Ok(if parser.mode == ParserMode::Yq {
+                yq_split_only_whole_program(expr)
+            } else {
+                expr
+            })
         } else {
             Err(ParseError::new(
                 format!("unexpected character '{}'", parser.peek().unwrap()),
@@ -15430,10 +15464,13 @@ pub fn parse_program_spelling_yq_tilde_keys(
 
 /// Parse the whole of `parser`'s input as one program.
 fn finish_program(mut parser: Parser<'_>) -> Result<Program, Vec<ParseError>> {
-    let result = parser.parse_program().and_then(|program| {
+    let result = parser.parse_program().and_then(|mut program| {
         // Ensure we consumed all input
         parser.skip_ws();
         if parser.is_eof() {
+            if parser.mode == ParserMode::Yq {
+                program.expr = yq_split_only_whole_program(program.expr);
+            }
             Ok(program)
         } else {
             Err(ParseError::new(
