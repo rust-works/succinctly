@@ -41488,12 +41488,19 @@ fn classify_yq_assign_prefix(
                 }
                 // #8135: an index of a mapping is the key it spells, as yq writes it (`.r[2][] =
                 // error("m")` over `r: {a: 1}` is `{a: 1, 2: []}`, never reading the right side).
-                // Not behind a `?`, which the write here does not create through.
-                OwnedValue::Object(map) if !optional => classify_yq_assign_prefix(
+                // Not behind a `?`, which the write here does not create through, and only a no-op
+                // in a document with aliases, where the write that skips the right side expands
+                // an alias it creates through (`.r.x[] = 9` over `a: &x {k: 1}` / `r: *x`).
+                OwnedValue::Object(map) if !optional => match classify_yq_assign_prefix(
                     map.get(idx.to_string().as_str()).unwrap_or(NULL_VALUE),
                     rest,
                     terminal,
-                ),
+                ) {
+                    PathAssignOutcome::RhsUnusedButChanges if alias_identity::active() => {
+                        PathAssignOutcome::NeedsRhs
+                    }
+                    outcome => outcome,
+                },
                 OwnedValue::Null if steps_into_null => {
                     classify_yq_assign_prefix(NULL_VALUE, rest, terminal)
                 }
