@@ -27114,7 +27114,7 @@ fn update_together<S: EvalSemantics, V: DocumentValue>(
                     let left_side = Expr::Update {
                         path: Box::new(match upto {
                             1 => steps[0].clone(),
-                            _ => Expr::Pipe(steps[..upto].to_vec()),
+                            _ => Expr::Pipe(steps[..upto].to_vec().into()),
                         }),
                         filter: Box::new(Expr::Identity),
                     };
