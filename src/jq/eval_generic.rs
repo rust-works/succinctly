@@ -6731,7 +6731,7 @@ fn cursor_is_match<S: EvalSemantics, C: DocumentCursor>(
 /// Whether `-e` reads an owned result as a match: `falsy` is its truthiness, and in yq mode the
 /// slice of a `!!null` node is no match under the node rule too (#8219).
 fn owned_is_match<S: EvalSemantics>(owned: &OwnedValue, falsy: bool) -> bool {
-    !falsy && !(S::TAG == EvalTag::Yq && super::eval::is_yq_null_slice(owned))
+    !(falsy || (S::TAG == EvalTag::Yq && super::eval::is_yq_null_slice(owned)))
 }
 
 /// [`collect_encoder_comments`] for a result the DOM route holds (a write, a built value): the comments of

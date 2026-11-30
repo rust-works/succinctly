@@ -30778,6 +30778,7 @@ const ENCODER_NODE_DECIDES: u8 = 2;
 const ENCODER_NODE_SET: u8 = 4;
 
 /// Whether [`set_yq_node_match_rule`] turned yq's node rule on for this run (#8219).
+#[cfg(feature = "std")]
 fn yq_node_rule_on() -> bool {
     matches!(
         YQ_NODE_MATCH_RULE.load(core::sync::atomic::Ordering::Relaxed),
