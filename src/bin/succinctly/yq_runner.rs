@@ -1375,7 +1375,7 @@ fn reads_alike_with_no_header(text: &[u8], blank_ok: bool) -> bool {
         let after = after.trim_start_matches([' ', '\t']);
         if !after.is_empty() && !after.starts_with('#') {
             // Content on the marker line.
-            return !(blank && !blank_ok);
+            return blank_ok || !blank;
         }
     }
 }
