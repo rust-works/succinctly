@@ -27008,6 +27008,8 @@ fn test_wide_recursive_pipe_reports_cleanly_not_stack_overflow_2135() -> Result<
 /// same way `Pipe` did, at the same (200, 1500) shape, confirmed live before
 /// this fix. `install_def_calls`'s new `Expr::Object` arm charges each
 /// entry's key/value the same position-based `frames + i + 1` `Pipe` uses.
+/// The call machine, on by default, takes the program since #7977's step 7 and answers `null`
+/// as jq 1.7.1 does (`tests/jq_cli/i7977_step7_call_args.rs`); this pins the shipped evaluators.
 #[test]
 fn test_wide_recursive_object_reports_cleanly_not_stack_overflow_2135() -> Result<()> {
     let entries = (0..200)
@@ -27017,7 +27019,7 @@ fn test_wide_recursive_object_reports_cleanly_not_stack_overflow_2135() -> Resul
     let query = format!(
         r#"def deep(m): if m == 0 then . else (({{{entries},"r":deep(m-1)}}) | .r) end; deep(1500)"#
     );
-    let (stdout, stderr, code) = run_jq_full(&["-c", &query], Some("null"))?;
+    let (stdout, stderr, code) = run_jq_shipped(&["-c", &query], Some("null"))?;
     assert_eq!(code, 5, "stdout: {stdout:?} stderr: {stderr:?}");
     assert!(
         stderr.contains("exceeded maximum recursion depth"),
@@ -27211,6 +27213,9 @@ fn test_wide_non_recursive_pipe_and_object_do_not_false_positive_2135() -> Resul
 /// last instead (matching `Pipe`/`Object`'s own left-to-right intuition) does
 /// not reproduce this crash at all, since it would then be the *shallowest*
 /// frame instead of the deepest one.
+///
+/// The call machine, on by default, takes the program since #7977's step 7 and answers `300004`
+/// as jq 1.7.1 does (`tests/jq_cli/i7977_step7_call_args.rs`); this pins the shipped evaluators.
 #[test]
 fn test_wide_recursive_string_interpolation_reports_cleanly_not_stack_overflow_2135() -> Result<()>
 {
@@ -27218,7 +27223,7 @@ fn test_wide_recursive_string_interpolation_reports_cleanly_not_stack_overflow_2
     let query = format!(
         r#"def deep(m): if m == 0 then "done" else "\(deep(m-1)){trailing_slots}" end; deep(1500) | length"#
     );
-    let (stdout, stderr, code) = run_jq_full(&["-c", &query], Some("null"))?;
+    let (stdout, stderr, code) = run_jq_shipped(&["-c", &query], Some("null"))?;
     assert_eq!(code, 5, "stdout: {stdout:?} stderr: {stderr:?}");
     assert!(
         stderr.contains("exceeded maximum recursion depth"),
@@ -128843,7 +128848,9 @@ fn test_slice_bound_consumer_stop_leaves_path_mode_alone_3471() -> Result<()> {
 /// deeper native stack than the eager `eval_single` arm it replaced. A
 /// recursion built through it must still finish at depth 1000 (jq 1.7.1:
 /// `[0,9]`) and refuse, rather than overflow the native stack, when the
-/// recursion is far past the evaluator's limit (ADR-0025).
+/// recursion is far past the evaluator's limit (ADR-0025). The call machine, on by default, takes
+/// the program since #7977's step 7 and answers depth 100,000 as jq 1.7.1 does (`[0,9]`,
+/// `tests/jq_cli/i7977_step7_call_args.rs`); the refusal is the shipped evaluators'.
 #[test]
 fn test_computed_slice_under_consumer_stays_within_the_stack_budget_3471() -> Result<()> {
     let filter = |n: u32| {
@@ -128853,7 +128860,7 @@ fn test_computed_slice_under_consumer_stays_within_the_stack_budget_3471() -> Re
     };
     let (out, err, code) = run_jq_full(&["-c", &filter(1000)], Some("[10,20,30]"))?;
     assert_eq!((out.as_str(), code), ("[0,9]\n", 0), "{err:?}");
-    let (_, err, code) = run_jq_full(&["-c", &filter(100_000)], Some("[10,20,30]"))?;
+    let (_, err, code) = run_jq_shipped(&["-c", &filter(100_000)], Some("[10,20,30]"))?;
     assert_eq!(code, 5, "a refusal, not a signal: {err:?}");
     assert!(err.contains("maximum recursion depth"), "{err:?}");
     Ok(())

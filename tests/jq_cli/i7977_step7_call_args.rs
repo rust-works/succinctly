@@ -277,3 +277,49 @@ fn calls_inside_these_nodes_answer_in_jqs_order_7977() -> Result<()> {
     }
     Ok(())
 }
+
+/// The programs whose shipped refusals `jq_cli_tests.rs` pins with `SUCCINCTLY_CALL_MACHINE=0`
+/// (#2135's wide object and wide interpolation, #3471's computed slice): the machine takes them
+/// by default and answers as jq 1.7.1 does.
+#[test]
+fn the_pinned_refusals_answer_as_jq_by_default_2135_3471_7977() -> Result<()> {
+    let entries = (0..200)
+        .map(|i| format!(r#""k{i}":1"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    let slots = "\\(1)".repeat(200);
+    let rows = [
+        (
+            format!(
+                r#"def deep(m): if m == 0 then . else (({{{entries},"r":deep(m-1)}}) | .r) end; null | deep(1500)"#
+            ),
+            "null\n",
+        ),
+        (
+            format!(
+                r#"def deep(m): if m == 0 then "done" else "\(deep(m-1)){slots}" end; deep(1500) | length"#
+            ),
+            "300004\n",
+        ),
+        (
+            "def r($n): if $n == 0 then 0 else (.[(r($n-1)):] | length) end; \
+             [10, 20, 30] | [first(r(100000)), 9]"
+                .to_string(),
+            "[0,9]\n",
+        ),
+    ];
+    let dir = tempfile::tempdir()?;
+    for (program, want) in rows {
+        let (out, err, code, decisions) = run(&program, None, dir.path())?;
+        assert_eq!(
+            (out.as_str(), err.as_str(), code),
+            (want, "", 0),
+            "{program}"
+        );
+        assert!(
+            decisions.lines().any(|line| line == "taken"),
+            "the machine did not take it ({decisions:?}): {program}"
+        );
+    }
+    Ok(())
+}
