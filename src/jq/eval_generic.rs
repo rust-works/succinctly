@@ -11793,6 +11793,11 @@ mod file_names {
         CURRENT.with(|c| c.borrow().as_ref().and_then(|t| t.get(file).cloned()))
     }
 
+    /// How many files the installed table names, `None` when there is none (#8176).
+    pub(crate) fn count() -> Option<usize> {
+        CURRENT.with(|c| c.borrow().as_ref().map(|t| t.len()))
+    }
+
     /// Restores the previous table when dropped.
     pub struct Guard(Option<Rc<[String]>>);
 
@@ -11814,6 +11819,10 @@ mod file_names {
     use alloc::vec::Vec;
 
     pub(crate) fn name(_file: usize) -> Option<String> {
+        None
+    }
+
+    pub(crate) fn count() -> Option<usize> {
         None
     }
 
@@ -11880,6 +11889,48 @@ mod every_document_read {
     pub struct Guard;
 
     pub(crate) fn enter() -> Guard {
+        Guard
+    }
+}
+
+/// The document list [`eval_yq_documents_together`] hands the program (#8176), by address: a pipe
+/// whose input is that very list is the program's own top-level pipe, where a union branch or a
+/// collect is given a copy. `std` only, like [`file_names`]; without it no list is ever that one.
+#[cfg(any(feature = "std", test))]
+mod document_list {
+    use std::cell::Cell;
+
+    thread_local! {
+        static CURRENT: Cell<*const ()> = const { Cell::new(core::ptr::null()) };
+    }
+
+    pub(crate) fn is(list: *const ()) -> bool {
+        CURRENT.with(Cell::get) == list
+    }
+
+    /// Restores the previous list when dropped.
+    pub struct Guard(*const ());
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            CURRENT.with(|c| c.set(self.0));
+        }
+    }
+
+    pub(crate) fn enter(list: *const ()) -> Guard {
+        Guard(CURRENT.with(|c| c.replace(list)))
+    }
+}
+
+#[cfg(not(any(feature = "std", test)))]
+mod document_list {
+    pub(crate) fn is(_list: *const ()) -> bool {
+        false
+    }
+
+    pub struct Guard;
+
+    pub(crate) fn enter(_list: *const ()) -> Guard {
         Guard
     }
 }
@@ -26091,7 +26142,14 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             Err(flow) => return flow,
         },
         YqListStage::Delete => {
-            match delete_together::<S, V>(&stages[at], &context, optional, cur) {
+            match delete_together::<S, V>(
+                &stages[at],
+                &stages[..at],
+                inputs,
+                &context,
+                optional,
+                cur,
+            ) {
                 Ok(items) => items,
                 Err(flow) => return flow, // patchcov: coverage tolerate-line reason="unreachable: delete_together fails only when its per-entry del() fails, and a del() of literals and . / .. chains resolves every branch without error (#8105)"
             }
@@ -26800,9 +26858,13 @@ fn left_side_has_a_path<S: EvalSemantics, V: DocumentValue>(
 /// comment-only text mixing a tab with a Unicode line break, say), and removing that one would
 /// keep the document yq deletes; after a write (`.a = 1 | del(.)`) the entry no longer tells.
 /// A caller whose list holds only documents yq reads says so (#8162,
-/// [`enter_every_document_read`]), and its last entry is removed whatever it holds.
+/// [`enter_every_document_read`]), and its last entry is removed whatever it holds. So is a written
+/// last entry when the stages before the `del()` in its pipe (`before`, over `inputs`) are only
+/// value writes, which hand on each document they are given ([`written_in_place`], #8176).
 fn delete_together<S: EvalSemantics, V: DocumentValue>(
     stage: &Expr,
+    before: &[Expr],
+    inputs: &[YqContextItem<V>],
     context: &[YqContextItem<V>],
     optional: bool,
     cur: &core::cell::Cell<YqContextTag>,
@@ -26826,7 +26888,11 @@ fn delete_together<S: EvalSemantics, V: DocumentValue>(
             YqContextNode::Cursor(c) => !cursor_is_null(&c.value(), Some(c)),
             YqContextNode::Value(_) | YqContextNode::Owned(_) => false,
         };
-        (!opens_a_later_file || read_as_yq_reads || every_document_read::get()).then_some(origin)
+        (!opens_a_later_file
+            || read_as_yq_reads
+            || every_document_read::get()
+            || written_in_place(before, inputs, context))
+        .then_some(origin)
     });
     // Which entries are the removed node: every entry of the last entry's document when each is
     // still that document's own node (a cursor), or the last entry alone when it has the document
@@ -26871,6 +26937,53 @@ fn delete_together<S: EvalSemantics, V: DocumentValue>(
         .filter(|item| item.tag.origin != Some(removed))
         .cloned()
         .collect())
+}
+
+/// Whether `context` is `inputs` after `before`, a run of value writes (`=`, `|=`, `+=` and the other
+/// compound assignments), where `inputs` is every document the run read (#8176).
+///
+/// Each write hands on the document it is given, so the list keeps one entry per input, in order,
+/// with the same origins: `yq ea '.a = 1 | del(.)'` over `a: 1` / `b: {c: 2}` prints `a: 1`, as
+/// `del(.)` alone does. The input the last entry was written from is the one [`delete_together`]
+/// asks about before a write: still the file's own non-`null` node. `inputs` must be the program's
+/// own list ([`document_list`]): a union branch's writes are seen by the branches after it in yq
+/// (`(.a = 1 | del(.)), .` prints every document with `a: 1`), and a copy here is not. Every file
+/// the run names ([`file_names`]) must have a document in it, so no input yq reads a document from
+/// is missing (an empty `-p xml` file under `-i` reads as none here). Any other stage before the
+/// `del()` (`del(.a | parent)`, a `select`) keeps the per-document answer, as do a run with no file
+/// table and a last input that is `null`. Captured against yq v4.53.3 over YAML, JSON and XML files.
+fn written_in_place<V: DocumentValue>(
+    before: &[Expr],
+    inputs: &[YqContextItem<V>],
+    context: &[YqContextItem<V>],
+) -> bool {
+    let writes = !before.is_empty()
+        && before.iter().all(|stage| {
+            matches!(
+                unwrap_paren(stage),
+                Expr::Assign { .. } | Expr::Update { .. } | Expr::CompoundAssign { .. }
+            )
+        });
+    let last_read = inputs.last().is_some_and(|last| {
+        matches!(&last.node, YqContextNode::Cursor(c) if !cursor_is_null(&c.value(), Some(c)))
+    });
+    writes
+        && last_read
+        && document_list::is(inputs.as_ptr().cast())
+        && inputs.len() == context.len()
+        && inputs
+            .iter()
+            .zip(context)
+            .all(|(input, item)| input.tag.origin == item.tag.origin)
+        && file_names::count().is_some_and(|files| {
+            let mut listed = alloc::vec![false; files];
+            for origin in inputs.iter().filter_map(|item| item.tag.origin) {
+                if let Some(seen) = listed.get_mut(origin.file) {
+                    *seen = true;
+                }
+            }
+            listed.into_iter().all(|seen| seen)
+        })
 }
 
 /// A pipe over a context list that answered nothing: the first stage that builds a node of its own
@@ -27389,6 +27502,7 @@ pub(crate) fn eval_yq_documents_together<S: EvalSemantics, C: DocumentCursor>(
     yq_flatten_pipe_stages(core::slice::from_ref(expr), &mut flat);
     let cur = core::cell::Cell::new(YqContextTag::default());
     let mut items: Vec<GenericItem<C::Value>> = Vec::new();
+    let _list = document_list::enter(inputs.as_ptr().cast());
     let flow = eval_yq_context_pipe::<S, C::Value>(&flat, &inputs, false, &cur, &mut |item| {
         items.push(item);
         Demand::Continue
