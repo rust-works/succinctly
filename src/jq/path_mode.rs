@@ -2298,6 +2298,13 @@ pub(crate) trait DocNodes {
     /// `expr`, a call-free leaf (or `.[]`, `.k`, `.[n]`), run by the shipped evaluator on `node`:
     /// its outputs pushed onto `out`, nodes where it answers nodes, and the escape that ended it.
     fn eval(&self, expr: &Expr, node: usize, out: &mut Vec<DocVal>) -> Option<Control>;
+    /// `EACH` over an array node one element at a time (#8251's review): the node's first
+    /// element, when it is an array whose first element the shipped `.[]` hands out without
+    /// raising; `None` leaves the node to [`Self::eval`]'s `.[]`, which collects every element.
+    fn first_element(&self, node: usize) -> Option<usize>;
+    /// The element after `elem` of the array `node`, as the shipped `.[]` steps to it:
+    /// `Ok(None)` past the last, or the error it raises at a malformed gap there.
+    fn next_element(&self, node: usize, elem: usize) -> Result<Option<usize>, EvalError>;
 }
 
 /// The fewest nodes a document the call machine reads through its index holds (#7977 step 9).

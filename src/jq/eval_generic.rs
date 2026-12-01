@@ -15896,6 +15896,19 @@ impl<C: DocumentCursor> CursorDocument<C> {
     }
 }
 
+impl<C: DocumentCursor> CursorDocument<C> {
+    /// The error the shipped `.[]` raises at a malformed gap of the array `node`
+    /// (`each_lazy_array_iterate_sink`'s).
+    fn malformed_elements(&self, node: usize) -> EvalError {
+        match self.cursor(node).map(|c| c.value().as_array()) {
+            Ok(Some(elements)) => elements.malformed_element_error(),
+            // patchcov: coverage tolerate-line reason="unreachable: the caller stepped through this array's elements"
+            Ok(None) => EvalError::decode_failure("Invalid document text: malformed delimiter"),
+            Err(e) => e, // patchcov: coverage tolerate-line reason="unreachable: the machine holds only ids it read from this document"
+        }
+    }
+}
+
 impl<C: DocumentCursor> DocNodes for CursorDocument<C> {
     fn root(&self) -> usize {
         self.root.node_id()
@@ -15932,6 +15945,36 @@ impl<C: DocumentCursor> DocNodes for CursorDocument<C> {
         let value = to_owned_cursor::<JqSemantics, _>(&self.cursor(node)?)?;
         self.settle_memo();
         Ok(value)
+    }
+
+    fn first_element(&self, node: usize) -> Option<usize> {
+        let c = self.cursor(node).ok()?;
+        let (first, _) = c.value().as_array()?.uncons_cursor()?;
+        // `each_lazy_array_iterate_sink`'s first gap; a malformed one is left to `.[]` whole.
+        if !first.element_gap_ok(true) {
+            return None;
+        }
+        doc_memo::iterated(self.token, 1);
+        self.settle_memo();
+        Some(first.node_id())
+    }
+
+    fn next_element(&self, node: usize, elem: usize) -> Result<Option<usize>, EvalError> {
+        let c = self.cursor(elem)?;
+        // As `JsonElements::uncons_cursor` steps, and `each_lazy_array_iterate_sink` checks: the
+        // gap before each later element, and the trailing one only once the walk is exhausted.
+        match c.next_sibling() {
+            Some(next) => {
+                if !next.element_gap_ok(false) {
+                    return Err(self.malformed_elements(node));
+                }
+                doc_memo::iterated(self.token, 1);
+                self.settle_memo();
+                Ok(Some(next.node_id()))
+            }
+            None if trailing_element_gap_ok(&c, b']') => Ok(None),
+            None => Err(self.malformed_elements(node)),
+        }
     }
 
     fn eval(&self, expr: &Expr, node: usize, out: &mut Vec<DocVal>) -> Option<Control> {

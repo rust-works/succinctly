@@ -4433,6 +4433,48 @@ fn a_run_over_a_document_answers_as_over_its_materialized_copy_7977() {
     }
 }
 
+/// `EACH` over an array node hands its elements out one per resumption (#8251's review), and
+/// every consumer around it answers as over the materialized document: one that stops early
+/// (`first`, `limit`, `label`/`break`, `isempty`), a `try` and a `?//` around it, a nested `EACH`,
+/// and folds. Over the 2,000-element array the run passes its read share partway through an
+/// iteration and goes on over the array's value from the element it had reached.
+#[test]
+fn each_over_an_array_node_answers_as_over_its_materialized_copy_8251() {
+    let r = "def r: if false then r else . end; ";
+    let wide = format!(
+        "{{\"xs\":[{}],\"ys\":[[1,2],[3,[4,5]],{{\"a\":[6]}}]}}",
+        (0..2000)
+            .map(|i| format!("{{\"i\":{i},\"t\":[{i},\"s{i}\"]}}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    for body in [
+        "[.xs[] | r | .i] | add",
+        "first(.xs[] | r | .t[1])",
+        "[limit(5; .xs[] | r | .i)]",
+        "[limit(1500; .xs[] | r | .i)] | length",
+        "label $out | .xs[] | r | .i | if . == 1200 then ., break $out else empty end",
+        "[.xs[] | r | .t[]] | length",
+        "try (.xs[] | r | if .i == 7 then error(.t) else empty end) catch .[1]",
+        "[.ys[] | r | .[]? ] | length",
+        "[.ys[] as [$a, $b] ?// $a | $a | r] | length",
+        "isempty(.xs[] | r | select(.i < 0))",
+        "reduce (.xs[] | r | .i) as $x (0; . + $x)",
+        "[foreach (.xs[] | r | .i) as $x (0; . + $x)] | last",
+        "[.xs[] | r | select(.i % 500 == 0) | .t] | length",
+        "nth(1999; .xs[] | r | .i)",
+        "[.xs[1990:][] | r | .i]",
+        "def w: if type == \"array\" then .[] | w elif type == \"object\" then .[] | w else . end; [w] | length",
+    ] {
+        let filter = format!("{r}{body}");
+        for text in [DOCUMENT, wide.as_str()] {
+            let owned = over_owned(&filter, text);
+            let read = over_document(&filter, text).unwrap_or_else(|| panic!("{filter}"));
+            assert_eq!(read, owned, "{filter}");
+        }
+    }
+}
+
 /// Programs over [`DOCUMENT`] that reach the machine's own value instructions with a node:
 /// navigation, iteration, destructuring, constructors, operators, jumps and folds around a call.
 fn document_program() -> impl Strategy<Value = String> {

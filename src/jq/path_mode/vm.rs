@@ -671,6 +671,8 @@ trait MValue: Clone {
     fn owned_vec(values: Vec<OwnedValue>) -> Vec<Self>;
     /// What [`DocNodes::eval`] answered, as values: only a run over a document asks.
     fn from_docs(values: Vec<DocVal>) -> Vec<Self>;
+    /// A node as a value: only a run over a document asks.
+    fn of_node(node: usize) -> Self;
 }
 
 impl MValue for OwnedValue {
@@ -712,6 +714,9 @@ impl MValue for OwnedValue {
                 DocVal::Node(_) => Self::Null,
             })
             .collect()
+    }
+    fn of_node(_: usize) -> Self {
+        Self::Null
     }
     // patchcov: coverage end
 }
@@ -762,6 +767,10 @@ impl MValue for DocVal {
     fn from_docs(values: Vec<DocVal>) -> Vec<Self> {
         values
     }
+    #[inline(always)]
+    fn of_node(node: usize) -> Self {
+        Self::Node(node)
+    }
 }
 
 /// The slots a [`LeafView`] reads, of either kind of run.
@@ -795,6 +804,16 @@ enum Kind<V = OwnedValue> {
     Each {
         container: OwnedValue,
         next: usize,
+        resume: usize,
+    },
+    /// `EACH` over an array node of the document, one element at a time (#8251's review): the
+    /// element it handed out last (`elem`, at `index`), the next found when resumed. Once the run
+    /// has materialized the document ([`DocNodes::whole`]) it goes on as [`Kind::Each`] over the
+    /// array's value from the next index, so its order and its outputs do not change.
+    EachNode {
+        array: usize,
+        elem: usize,
+        index: usize,
         resume: usize,
     },
     /// `RANGE`: the next number, and how many it has produced.
@@ -3067,11 +3086,27 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             // patchcov: coverage tolerate-line reason="unreachable: only a run over a document holds a node"
             return Err(unsupported("a node without its document"));
         };
-        if opt && doc.kind(node) == NodeKind::Scalar {
+        let kind = doc.kind(node);
+        if opt && kind == NodeKind::Scalar {
             return match doc.decodes(node) {
                 Err(e) if e.is_uncatchable() => Err(Raise::Fatal(e)),
                 _ => Ok(Flow::Back),
             };
+        }
+        // An array hands out one element per resumption, as the shipped `.[]` streams it, so a
+        // consumer that stops (`first`, `limit`, a `break`) reads no more of it (#8251's review).
+        if kind == NodeKind::Array && !self.reg.tracking() {
+            if let Some(first) = doc.first_element(node) {
+                self.fork(Kind::EachNode {
+                    array: node,
+                    elem: first,
+                    index: 0,
+                    resume: pc + 1,
+                })?;
+                self.check_memory()?;
+                self.push(V::of_node(first))?;
+                return Ok(Flow::Next(pc + 1));
+            }
         }
         let mut out = Vec::new();
         let iterate = Expr::Iterate;
@@ -3080,6 +3115,54 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             end = None;
         }
         self.answer(V::from_docs(out), end, pc)
+    }
+
+    /// Resume [`Kind::EachNode`]: push the element after `elem` (at `index`) of the array node
+    /// `array`, forking for the one after it, and answer whether there was one. Once the run has
+    /// materialized the document, the rest come from the array's value, as `EACH` over it hands
+    /// them out ([`Kind::Each`]).
+    #[cold]
+    #[inline(never)]
+    fn next_node_element(
+        &mut self,
+        array: usize,
+        elem: usize,
+        index: usize,
+        resume: usize,
+    ) -> Result<bool, Raise> {
+        let Some(doc) = self.doc else {
+            // patchcov: coverage tolerate-line reason="unreachable: only a run over a document holds a node"
+            return Err(unsupported("a node without its document"));
+        };
+        let next = index + 1;
+        if doc.whole() {
+            let container = self.node_owned(array)?;
+            if next >= length(&container) {
+                return Ok(false);
+            }
+            let v = element(&container, next);
+            if next + 1 < length(&container) {
+                self.fork(Kind::Each {
+                    container,
+                    next: next + 1,
+                    resume,
+                })?;
+            }
+            self.push_owned(v)?;
+            return Ok(true);
+        }
+        let Some(after) = doc.next_element(array, elem).map_err(raise_eval)? else {
+            return Ok(false);
+        };
+        self.fork(Kind::EachNode {
+            array,
+            elem: after,
+            index: next,
+            resume,
+        })?;
+        self.check_memory()?;
+        self.push(V::of_node(after))?;
+        Ok(true)
     }
 
     /// `INDEX` of a node of the document by `key` (#7977 step 9): a member of an object node by a
@@ -3513,6 +3596,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 },
                 (
                     Kind::Each { .. }
+                    | Kind::EachNode { .. }
                     | Kind::Range { .. }
                     | Kind::Inputs(_)
                     | Kind::Values { .. }
@@ -3835,6 +3919,20 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                         }
                         self.push_owned(v)?;
                         return Ok(Some(resume));
+                    }
+                }
+                Kind::EachNode {
+                    array,
+                    elem,
+                    index,
+                    resume,
+                } => {
+                    if err.is_none() {
+                        match self.next_node_element(array, elem, index, resume) {
+                            Ok(true) => return Ok(Some(resume)),
+                            Ok(false) => {}
+                            Err(raise) => err = Some(raise),
+                        }
                     }
                 }
                 Kind::Range {
