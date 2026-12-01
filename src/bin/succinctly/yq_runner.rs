@@ -6711,13 +6711,27 @@ impl Declared<'_> {
 /// An alias used as a mapping key (`*a : 1`, #5469) is held to the same three rules, its value
 /// being the key's text; one that fails them is written as that text.
 fn enforce_anchor_soundness(value: &OwnedValue, comments: &mut CommentTree, sort_keys: bool) {
+    enforce_anchor_soundness_from(value, comments, sort_keys, None);
+}
+
+/// [`enforce_anchor_soundness`], where an alias of the trees in `origin` is held to what it stood
+/// for when it was read (#8273): see [`ReplayOrigin`].
+fn enforce_anchor_soundness_from(
+    value: &OwnedValue,
+    comments: &mut CommentTree,
+    sort_keys: bool,
+    origin: Option<&ReplayOrigin>,
+) {
     // Scoped so the scan's immutable borrow of `*comments` (and the anchor
     // names `declared` keys on, which live in it) has certainly ended
     // before the second pass takes a mutable one. The flagged paths borrow
     // only from `value`, which the second pass never touches.
     let (unresolvable, unresolvable_keys) = {
         let mut declared: IndexMap<&str, Declared<'_>> = IndexMap::new();
-        let mut unresolvable = Unresolvable::default();
+        let mut unresolvable = Unresolvable {
+            origin,
+            ..Unresolvable::default()
+        };
         let mut path = Vec::new();
         scan_anchor_soundness(
             value,
@@ -6742,6 +6756,40 @@ fn enforce_anchor_soundness(value: &OwnedValue, comments: &mut CommentTree, sort
     }
 }
 
+/// Whether `expr` holds an arithmetic operator or an op-assignment anywhere (#8273): `+`, `-`, `*`
+/// and its merge forms, `/`, `%`, `+=`, ...
+fn computes(expr: &Expr) -> bool {
+    jq::walk::any_subexpr(expr, &mut |e| {
+        matches!(e, Expr::Arithmetic { .. } | Expr::CompoundAssign { .. })
+    })
+}
+
+/// The literal file names `expr` reads with `load` (#8273), whose documents a replay reads too.
+fn loaded_files(expr: &Expr) -> Vec<String> {
+    let mut names = Vec::new();
+    jq::walk::any_subexpr(expr, &mut |e| {
+        if let Expr::Builtin(Builtin::Load(file, jq::LoadKind::Document)) = e {
+            if let Expr::Literal(Literal::String(name)) = &**file {
+                names.push(name.to_string());
+            }
+        }
+        false
+    });
+    names
+}
+
+/// Whether `node` or anything under it is an `*alias` reference, a mapping key included (#5469).
+fn holds_alias_mark(node: &CommentTree) -> bool {
+    node.alias_name().is_some()
+        || match node {
+            CommentTree::Leaf(_) | CommentTree::Silent(_) => false,
+            CommentTree::Array(_, items) => items.iter().any(holds_alias_mark),
+            CommentTree::Object(_, fields, _) => fields
+                .iter()
+                .any(|(key, field)| node.key_alias(key).is_some() || holds_alias_mark(field)),
+        }
+}
+
 /// The aliases [`scan_anchor_soundness`] found unresolvable: the path of each node whose own
 /// `*name` mark fails, and (#5469) the path of each mapping holding a key that is such an alias,
 /// with that key.
@@ -6749,6 +6797,122 @@ fn enforce_anchor_soundness(value: &OwnedValue, comments: &mut CommentTree, sort
 struct Unresolvable<'v> {
     nodes: Vec<Vec<TreeStep<'v>>>,
     keys: Vec<(Vec<TreeStep<'v>>, &'v str)>,
+    /// The trees a replay read, for [`ReplayOrigin::keeps`].
+    origin: Option<&'v ReplayOrigin>,
+}
+
+/// What the aliases of the trees a `reshape_presentation` replay read stood for when they were read
+/// (#8273), so the soundness pass over a replayed tree judges an alias by its own node.
+///
+/// A loaded document is an owned copy, so a write to an anchor (`load("f") | .b = 2` over
+/// `b: &a 1` / `c: *a`) does not reach its aliases, and the `c: *a` main prints there, as yq does,
+/// is kept: the node the alias stands on still holds what it read as. An alias whose own node a
+/// write changed (`.c = 2`, `.c.d = 2`) is dropped. An alias of a name no alias of those trees used is judged by the three
+/// rules of [`enforce_anchor_soundness`]. Where a name is declared twice, in those trees or in the
+/// output, an alias need not stand for the anchor whose value it matches, and there is no origin.
+struct ReplayOrigin {
+    /// Each alias name of the trees, with the values its aliases read as there.
+    was: HashMap<String, Vec<OwnedValue>>,
+}
+
+impl ReplayOrigin {
+    /// The origin of `tree`, the replayed tree, read from `sources`, or `None` where an anchor name
+    /// is declared more than once in them or in `tree`.
+    fn new(sources: &[ResultWithComments], tree: &CommentTree) -> Option<Self> {
+        // Each tree in document order, with the anchors declared so far.
+        fn note(
+            value: &OwnedValue,
+            tree: &CommentTree,
+            declared: &mut HashMap<String, OwnedValue>,
+            was: &mut HashMap<String, Vec<OwnedValue>>,
+        ) {
+            match tree.anchor_mark() {
+                Some(AnchorMark::Declares(name)) => {
+                    declared.insert(name.clone(), value.clone());
+                }
+                Some(AnchorMark::Aliases(name)) => {
+                    if let Some(read) = declared.get(name) {
+                        was.entry(name.clone()).or_default().push(read.clone());
+                    }
+                }
+                None => {}
+            }
+            match value {
+                OwnedValue::Object(fields) => {
+                    for (key, field) in fields {
+                        if let Some(name) = tree.key_alias(key) {
+                            if let Some(read) = declared.get(name) {
+                                was.entry(name.to_string()).or_default().push(read.clone());
+                            }
+                        }
+                        if let Some(name) = tree.key_anchor(key) {
+                            declared.insert(name.to_string(), OwnedValue::string(key.as_str()));
+                        }
+                        note(field, tree.field(key), declared, was);
+                    }
+                }
+                OwnedValue::Array(items) => {
+                    for (i, item) in items.iter().enumerate() {
+                        note(item, tree.at_index(i), declared, was);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // The anchor names `tree` declares, each with how many times.
+        fn declarations(tree: &CommentTree, out: &mut HashMap<String, usize>) {
+            if let Some(name) = tree.declared_anchor() {
+                *out.entry(name.to_string()).or_default() += 1;
+            }
+            match tree {
+                CommentTree::Leaf(_) | CommentTree::Silent(_) => {}
+                CommentTree::Array(_, items) => {
+                    for item in items {
+                        declarations(item, out);
+                    }
+                }
+                CommentTree::Object(_, fields, _) => {
+                    for (key, field) in fields.iter() {
+                        if let Some(name) = tree.key_anchor(key) {
+                            *out.entry(name.to_string()).or_default() += 1;
+                        }
+                        declarations(field, out);
+                    }
+                }
+            }
+        }
+        let mut read = HashMap::new();
+        let mut was = HashMap::new();
+        for (value, tree) in sources {
+            declarations(tree, &mut read);
+            note(value, tree, &mut HashMap::new(), &mut was);
+        }
+        let mut emitted = HashMap::new();
+        declarations(tree, &mut emitted);
+        if read.values().chain(emitted.values()).any(|n| *n > 1) {
+            return None;
+        }
+        Some(Self { was })
+    }
+
+    /// Whether the alias `*name` stays where it reads as `reads` (true for a value it read as when
+    /// it was read), wherever its anchor is written (main and yq keep an alias `-S` or a reorder
+    /// moves before it); `None` where the three rules decide.
+    fn keeps(&self, name: &str, reads: impl Fn(&OwnedValue) -> bool) -> Option<bool> {
+        Some(self.was.get(name)?.iter().any(reads))
+    }
+}
+
+/// Whether an alias read as `was` reads as `value` still: the same value, a float as a float and an
+/// integer as an integer (the evaluator may hold a number read as `1` as an `Int`).
+fn reads_as_before(was: &OwnedValue, value: &OwnedValue) -> bool {
+    fn floats(value: &OwnedValue) -> bool {
+        matches!(
+            value,
+            OwnedValue::Float(_) | OwnedValue::NumberLiteral(NumberRepr::Float(_), _)
+        )
+    }
+    was.identical(value) || (was == value && floats(was) == floats(value))
 }
 
 /// Pre-order half of [`enforce_anchor_soundness`]: record each declaration
@@ -6784,7 +6948,13 @@ fn scan_anchor_soundness<'v, 'c>(
         // happened and lost its alias mark. It is also too loose in the other
         // direction -- `Int(1) == Float(1.0)` -- and this gate is asking
         // "would these render the same", not "are these jq-equal".
-        Some(AnchorMark::Aliases(name)) if !matches!(declared.get(name.as_str()), Some(d) if d.identical(value)) =>
+        Some(AnchorMark::Aliases(name))
+            if !unresolvable
+                .origin
+                .and_then(|origin| origin.keeps(name, |was| reads_as_before(was, value)))
+                .unwrap_or_else(
+                    || matches!(declared.get(name.as_str()), Some(d) if d.identical(value)),
+                ) =>
         {
             unresolvable.nodes.push(path.clone());
         }
@@ -6809,7 +6979,14 @@ fn scan_anchor_soundness<'v, 'c>(
                 // #5469: a key that is an alias is written before its value, so it must
                 // resolve against what came before it.
                 if let Some(name) = comments.key_alias(k) {
-                    if !matches!(declared.get(name), Some(d) if d.reads_as_key(k)) {
+                    // #8273: a key alias of a tree a replay read is judged as a node's.
+                    let keeps = unresolvable.origin.and_then(|origin| {
+                        let reads = |was: &OwnedValue| Declared::Node(was).reads_as_key(k);
+                        origin.keeps(name, reads)
+                    });
+                    if !keeps.unwrap_or_else(
+                        || matches!(declared.get(name), Some(d) if d.reads_as_key(k)),
+                    ) {
                         unresolvable.keys.push((path.clone(), k.as_str()));
                     }
                 }
@@ -12039,6 +12216,9 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // Whether a result's tree is reconciled against the document's (a write, #739, or the replay of
     // an entries operator below), and so can hold a comment a write moved off its line (#7230).
     let mut reconciles = presentation_sync_ctx.is_some();
+    // What the trees a replay below read said, where it gave the result a tree with an `*alias`
+    // mark (#8273).
+    let mut replay_origin: Option<ReplayOrigin> = None;
 
     // Resolve every `PATH <slot> = value` / `PATH <slot> |= filter` (#798)
     // in `expr` before evaluation begins, starting from the pristine
@@ -12476,6 +12656,18 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                     .and_then(|input| reshape_presentation::trace(expr, input));
                 if let Some((traced, tree)) = reshaped {
                     if results[0].0 == traced {
+                        // #8273: the replay keeps the marks of the trees it read, a `load`ed
+                        // file's among them, past the writes after them. Not after an operator:
+                        // yq's `+` on an alias node (`.c |= . + 0`) leaves it as it was, which
+                        // main prints, where the value here changed.
+                        if holds_alias_mark(&tree) && !computes(expr) {
+                            let mut sources: Vec<ResultWithComments> = loaded_files(expr)
+                                .iter()
+                                .filter_map(|name| load_document_pair(name))
+                                .collect();
+                            sources.extend(input.iter().cloned());
+                            replay_origin = ReplayOrigin::new(&sources, &tree);
+                        }
                         results[0].1 = tree;
                         reconciles = true;
                     }
@@ -12707,6 +12899,12 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
             for (value, comments) in docs.iter_mut() {
                 enforce_anchor_soundness(value, comments, sort_keys);
             }
+        }
+    } else if let (Some(origin), Ok(docs)) = (&replay_origin, &mut docs) {
+        // #8273: a replay that kept the marks of a tree it read, whose own aliases a write may have
+        // replaced: `load("f") | .c = 2` over `b: &a 1` / `c: *a` kept `c: *a`.
+        for (value, comments) in docs.iter_mut() {
+            enforce_anchor_soundness_from(value, comments, sort_keys, Some(origin));
         }
     }
 
@@ -17876,7 +18074,15 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         })
         .flatten()
         .filter(|(traced, _)| *traced == results[0])
-        .map(|(_, tree)| tree);
+        // patchcov: coverage tolerate reason="unreachable: run_yq_inner clears args.null_input before this branch (#7052: -n runs as an empty stdin), so this --null-input route has no caller"
+        .map(|(_, mut tree)| {
+            // #8273: as `evaluate_yaml_cursor_core` holds a replayed tree's aliases.
+            if holds_alias_mark(&tree) {
+                enforce_anchor_soundness(&results[0], &mut tree, output_config.sort_keys);
+            }
+            tree
+        });
+        // patchcov: coverage end
         for result in results {
             let split_separator = split_doc_state.write_separator(&mut writer, &output_config)?;
             any_truthy |= !jq::yq_owned_no_match(&result); // patchcov: coverage tolerate-line reason="unreachable: run_yq_inner clears args.null_input before this branch (#7052: -n runs as an empty stdin), so this --null-input route has no caller"
