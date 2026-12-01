@@ -44247,13 +44247,14 @@ fn yq_omit_pick_of_document_object<S: EvalSemantics, V: DocumentValue>(
             .filter(|(_, key, _)| !args.iter().flatten().any(|arg| arg.matches(key)))
             .try_for_each(|(display, _, value_cursor)| push(display, value_cursor))
     } else {
-        // A loose string lists each member once, as the string match always did.
+        // A loose string lists no member already listed, as the string match never did.
         let mut listed = alloc::collections::BTreeSet::new();
         args.iter()
             .flatten()
             .filter_map(|arg| {
                 let at = keyed.iter().position(|(_, key, _)| key.matches(arg))?;
-                (!arg.is_loose() || listed.insert(at)).then(|| &keyed[at])
+                let fresh = listed.insert(at);
+                (fresh || !arg.is_loose()).then(|| &keyed[at])
             })
             .try_for_each(|(display, _, value_cursor)| push(display, value_cursor))
     };
