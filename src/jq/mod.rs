@@ -173,6 +173,9 @@ pub use eval_generic::{yq_keeps_empty_list, yq_navigates_only};
 // #8174: the CLI driver decides once per program whether `with_entries` over an alias may raise.
 #[doc(hidden)]
 pub use eval::{enter_alias_refusal_scope, AliasRefusalScope};
+// #8059: the CLI driver names the program's tail write once the program is complete.
+#[doc(hidden)]
+pub use eval::{enter_yq_tail_write_scope, YqTailWriteScope};
 // #7859: the CLI driver decides once per program whether any node can have an effect.
 #[doc(hidden)]
 pub use eval::enter_program_effects_scope;

@@ -1649,7 +1649,7 @@ fn with_update_pipe_effect(stages: &[Expr]) -> Expr {
 /// Whether `expr` names one node by fixed steps (`.a`, `.a.b`, `.l[3]`, an optional `.a?`, in
 /// parentheses or not): the left operands of a
 /// `//` target that [`yq_alternative_target`] creates and tests.
-fn is_single_static_path(expr: &Expr) -> bool {
+pub(crate) fn is_single_static_path(expr: &Expr) -> bool {
     match expr {
         Expr::Field(_) | Expr::Index { .. } => true,
         Expr::Paren(inner) | Expr::Optional(inner) => is_single_static_path(inner),

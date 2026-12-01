@@ -1396,6 +1396,109 @@ pub(crate) mod yq_write_rhs {
     }
 }
 
+/// What #8059 knows of the one right side it may decide as written, that of the write in tail
+/// position of the whole program ([`yq_tail_write`]).
+///
+/// [`position_update_filter`] rewrites `key` into a literal, which would re-emit after an empty
+/// stage on a plain `=` right side ([`collect_rhs_outputs`]), where the `key` as written reads the
+/// empty context and yields nothing (`with(.a; . = (select(false) | key))` leaves `a` alone in yq).
+///
+/// Two things are kept. The program's tail right side, as written, which no other node of the
+/// program equals: an evaluator may run a copy of a filter, so a filter's right side is known by
+/// what it is and not where it is. And, for each update filter positioned at its target
+/// ([`yq_positioned_tail_write`]), the address of that right side in the positioned filter, with
+/// the right side as written; the positioned filter outlives its scope, so an address names one
+/// right side.
+#[cfg(feature = "std")]
+mod yq_tail_rhs {
+    use super::{Expr, Rc};
+    use alloc::vec::Vec;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static PROGRAM: RefCell<Option<Rc<Expr>>> = const { RefCell::new(None) };
+        static POSITIONED: RefCell<Vec<(usize, Rc<Expr>)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Restores the previous program's tail right side on drop.
+    #[must_use]
+    pub(super) struct ProgramGuard(Option<Rc<Expr>>);
+
+    /// Names `tail` as the program's tail right side for the caller's scope.
+    pub(super) fn enter_program(tail: Option<Rc<Expr>>) -> ProgramGuard {
+        ProgramGuard(PROGRAM.with(|program| program.replace(tail)))
+    }
+
+    impl Drop for ProgramGuard {
+        fn drop(&mut self) {
+            PROGRAM.with(|program| program.replace(self.0.take()));
+        }
+    }
+
+    /// The program's tail right side, when `value` is it.
+    pub(super) fn program_tail(value: &Expr) -> Option<Rc<Expr>> {
+        PROGRAM.with(|program| program.borrow().clone().filter(|tail| **tail == *value))
+    }
+
+    /// Drops the entry its scope added, however the evaluation ends.
+    #[must_use]
+    pub(super) struct Guard(usize);
+
+    /// Adds `entry`, a positioned filter's tail right side, for the caller's scope.
+    pub(super) fn enter(entry: Option<(usize, Rc<Expr>)>) -> Guard {
+        POSITIONED.with(|positioned| {
+            let mut positioned = positioned.borrow_mut();
+            let len = positioned.len();
+            positioned.extend(entry);
+            Guard(len)
+        })
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            POSITIONED.with(|positioned| positioned.borrow_mut().truncate(self.0));
+        }
+    }
+
+    /// `value` as written, when it is the tail right side of a positioned filter.
+    pub(super) fn as_written(value: &Expr) -> Option<Rc<Expr>> {
+        let at = value as *const Expr as usize;
+        POSITIONED.with(|positioned| {
+            positioned
+                .borrow()
+                .iter()
+                .rev()
+                .find(|(address, _)| *address == at)
+                .map(|(_, expr)| Rc::clone(expr))
+        })
+    }
+}
+
+#[cfg(not(feature = "std"))]
+mod yq_tail_rhs {
+    use super::{Expr, Rc};
+
+    pub(super) struct ProgramGuard;
+
+    pub(super) fn enter_program(_tail: Option<Rc<Expr>>) -> ProgramGuard {
+        ProgramGuard
+    }
+
+    pub(super) fn program_tail(_value: &Expr) -> Option<Rc<Expr>> {
+        None
+    }
+
+    pub(super) struct Guard;
+
+    pub(super) fn enter(_entry: Option<(usize, Rc<Expr>)>) -> Guard {
+        Guard
+    }
+
+    pub(super) fn as_written(_value: &Expr) -> Option<Rc<Expr>> {
+        None
+    }
+}
+
 /// The right side of a yq assignment, already evaluated over the whole `--eval-all` document list
 /// (#7137).
 ///
@@ -45110,13 +45213,19 @@ fn collect_rhs_outputs<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // stage that re-emits is the first one whose input was empty, as in a pipe
     // ([`yq_reemit_after_empty_stage`]): `.x = ([.a[]] | select(length == 0))` over `a: [1]`
     // leaves the head's `[...]` alone and writes `null`.
+    // #8059: inside an update positioned at its target, the program's tail write, where it only
+    // filters and then reads the position, asks which stages may re-emit of its right side as
+    // written, where a `key` is not the literal it became, as the `|=` route does
+    // (`eval_owned_multi_first_as`): `with(.a; . = (select(false) | key))` writes nothing.
     if S::READ_ONLY_ABSENT_KEY_IS_EMPTY && query_result_is_empty(&evaluated) {
-        let reemit = yq_reemit_after_empty_stage(value_expr, &mut |prefix| {
-            query_result_yields(&match vivified {
-                Some(doc) => eval_owned_input::<W, S>(prefix, doc, optional, Reentry::REBUILT),
-                None => eval_single::<W, S>(prefix, input.clone(), optional),
-            })
-        });
+        let as_written = yq_tail_rhs::as_written(value_expr);
+        let reemit =
+            yq_reemit_after_empty_stage_as(value_expr, as_written.as_deref(), &mut |prefix| {
+                query_result_yields(&match vivified {
+                    Some(doc) => eval_owned_input::<W, S>(prefix, doc, optional, Reentry::REBUILT),
+                    None => eval_single::<W, S>(prefix, input.clone(), optional),
+                })
+            });
         if let Some(reemit) = reemit {
             evaluated =
                 eval_owned_input::<W, S>(&reemit, &OwnedValue::Null, optional, Reentry::REBUILT)
@@ -49478,6 +49587,130 @@ fn position_update_filter<S: EvalSemantics>(
     .map(Some)
 }
 
+/// Names `program`'s tail write for #8059.
+///
+/// In the scope this opens, the right side of that write (`yq_tail_write`) may be decided as
+/// written, unless another node of the program equals it. The yq CLI driver opens it over the
+/// program it evaluates, once nothing more is added to that program; outside it every write is
+/// decided as it reads.
+pub fn enter_yq_tail_write_scope(program: &Expr) -> YqTailWriteScope {
+    let tail = yq_tail_write(program)
+        .filter(|tail| super::walk::count_subexpr(program, &mut |node| node == *tail, 2) == 1);
+    YqTailWriteScope(yq_tail_rhs::enter_program(
+        tail.map(|tail| Rc::new(tail.clone())),
+    ))
+}
+
+/// The scope [`enter_yq_tail_write_scope`] opens; dropping it closes the scope.
+pub struct YqTailWriteScope(#[allow(dead_code)] yq_tail_rhs::ProgramGuard);
+
+/// The right side of the write in tail position of `program`, one nothing is evaluated after, where
+/// #8059 may decide it as written. It is reached from the program root only through parentheses,
+/// the last stage of a pipe, and the filter of an update (`|=`, `with`) whose target is one node,
+/// `.` or one named by fixed steps; and it is a plain `=` whose right side is
+/// [`yq_is_filtered_bare_reads`].
+///
+/// An allow-list on purpose. A stage run after the write reads what it wrote, and can answer
+/// differently from yq over the value yq leaves (`. = (. - 0)` over a date), so a write with
+/// anything after it keeps the positioned reading; so does one under an update of several targets,
+/// whose later targets run after it.
+fn yq_tail_write(program: &Expr) -> Option<&Expr> {
+    match program {
+        Expr::Paren(inner) => yq_tail_write(inner),
+        Expr::Pipe(stages) => stages.last().and_then(yq_tail_write),
+        Expr::Update { path, filter }
+            if matches!(unwrap_paren(path), Expr::Identity)
+                || super::parser::is_single_static_path(path) =>
+        {
+            yq_tail_write(filter)
+        }
+        Expr::Assign { value, .. } if yq_is_filtered_bare_reads(value) => Some(value),
+        _ => None,
+    }
+}
+
+/// The [`yq_tail_rhs`] entry for `positioned`, which is the update filter `written` positioned at
+/// its target ([`position_update_filter`]): where the tail of `written` holds the program's tail
+/// right side, the right side standing there in `positioned`, with that right side as written.
+///
+/// The two are walked down the same tail steps, which the rewrite keeps; where they differ there
+/// is no entry.
+fn yq_positioned_tail_write(positioned: &Expr, written: &Expr) -> Option<(usize, Rc<Expr>)> {
+    match (positioned, written) {
+        (Expr::Paren(positioned), Expr::Paren(written)) => {
+            yq_positioned_tail_write(positioned, written)
+        }
+        (Expr::Pipe(positioned), Expr::Pipe(written)) if positioned.len() == written.len() => {
+            yq_positioned_tail_write(positioned.last()?, written.last()?)
+        }
+        (
+            Expr::Update {
+                filter: positioned, ..
+            },
+            Expr::Update {
+                filter: written, ..
+            },
+        ) => yq_positioned_tail_write(positioned, written),
+        (
+            Expr::Assign {
+                value: positioned, ..
+            },
+            Expr::Assign { value: written, .. },
+        ) => {
+            let as_written = yq_tail_rhs::program_tail(written)?;
+            Some((core::ptr::addr_of!(**positioned) as usize, as_written))
+        }
+        _ => None,
+    }
+}
+
+/// The one shape of a right side that #8059 decides as written: a pipe of navigation steps and
+/// `select`s that read no path context, then, as its last stage, a read of the position
+/// ([`yq_is_bare_position_read`]), or a collect or an object that holds only such reads
+/// (`select(false) | key`, `.zz[]? | [key, path]`, `select(false) | {"k": parent}`).
+///
+/// An allow-list on purpose. Anything done with a read -- a later stage, a navigation, an operator,
+/// a builtin -- can be where yq builds a value over the empty context (`3 == key` is `false`) or
+/// where the positioned filter raises as yq does, so each keeps the positioned reading.
+fn yq_is_filtered_bare_reads(rhs: &Expr) -> bool {
+    let Expr::Pipe(stages) = unwrap_paren(rhs) else {
+        return false;
+    };
+    let mut flat: Vec<Expr> = Vec::new();
+    yq_flatten_keeping_dotless(stages, &mut flat);
+    let Some((last, head)) = flat.split_last() else {
+        return false; // patchcov: coverage tolerate-line reason="unreachable: the parser builds no empty pipe"
+    };
+    let filters = |stage: &Expr| match unwrap_paren(stage) {
+        Expr::Builtin(Builtin::Select(cond)) => !needs_path_context(cond),
+        _ => yq_stage_navigates(stage),
+    };
+    let reads_only = match unwrap_paren(last) {
+        Expr::Array(inner) => match unwrap_paren(inner) {
+            Expr::Comma(branches) => branches.iter().all(yq_is_bare_position_read),
+            read => yq_is_bare_position_read(read),
+        },
+        Expr::Object(entries) => {
+            !entries.is_empty()
+                && entries.iter().all(|entry| {
+                    matches!(entry.key, ObjectKey::Literal(_))
+                        && yq_is_bare_position_read(&entry.value)
+                })
+        }
+        read => yq_is_bare_position_read(read),
+    };
+    reads_only && head.iter().all(filters)
+}
+
+/// `key`, `path`, `parent` or `parent(n)` with a literal `n`, possibly in parentheses.
+fn yq_is_bare_position_read(expr: &Expr) -> bool {
+    match unwrap_paren(expr) {
+        Expr::Builtin(Builtin::Key | Builtin::PathNoArg | Builtin::Parent) => true,
+        Expr::Builtin(Builtin::ParentN(n)) => matches!(**n, Expr::Literal(_)),
+        _ => false,
+    }
+}
+
 /// Update a value at a path by applying a filter.
 ///
 /// Returns whether a real value reached `root` (#1877/#1894): `false` only
@@ -49584,6 +49817,14 @@ fn update_root_with_filter<S: EvalSemantics>(
     let _write_rhs = yq_write_rhs::enter();
     let positioned = position_update_filter::<S>(filter_expr, pos)?;
     let as_written = positioned.is_some().then_some(filter_expr);
+    // #8059: the program's tail write inside the filter decides its empty-stage re-emit as written
+    // too.
+    let _tail_rhs = match (&positioned, as_written) {
+        (Some(positioned), Some(written)) if S::TAG == EvalTag::Yq => Some(yq_tail_rhs::enter(
+            yq_positioned_tail_write(positioned, written),
+        )),
+        _ => None,
+    };
     let filter_expr = positioned.as_ref().unwrap_or(filter_expr);
     let run = || eval_owned_multi_first_as::<S>(filter_expr, as_written, root, reentry);
     let output = match pos {
