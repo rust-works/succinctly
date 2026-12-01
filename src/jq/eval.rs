@@ -49516,7 +49516,7 @@ fn positioned_write_rhs(positioned: &Expr, written: &Expr) -> Vec<(usize, Rc<Exp
             | Expr::AlternativeAssign { value, .. }
                 if needs_path_context(value) =>
             {
-                rhs_addresses.push(&**value as *const Expr as usize);
+                rhs_addresses.push(core::ptr::addr_of!(**value) as usize);
                 Visit::Descend
             }
             // Its `n` is part of the read the rewrite replaces.
