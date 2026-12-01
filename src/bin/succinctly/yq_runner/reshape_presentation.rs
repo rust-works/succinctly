@@ -1206,9 +1206,9 @@ pub(super) fn trace(
     if !holds_alias(&tree) {
         return Some((value, tree));
     }
-    // A loaded node is an owned copy, so a write or a merge after `load` does not follow an alias
-    // to its anchor as yq's does: its aliases are not kept, even where they still read back.
-    if writes_beside_load(expr) {
+    // A loaded node is an owned copy, so a write or a merge into it does not follow an alias to
+    // its anchor as yq's does: its aliases are not kept, even where they would still read back.
+    if writes_into_load(expr) {
         return None;
     }
     super::aliases_resolve(&value, &tree, sort_keys).then_some((value, tree))
@@ -1226,22 +1226,23 @@ fn holds_alias(tree: &CommentTree) -> bool {
         }
 }
 
-/// Whether `expr` reads a file with `load` and also writes or merges (#8273): `load("f") | .c = 2`,
-/// `. *= load("f")`, `load("f") * {}`. A write whose whole right side is the one `load`
-/// (`.a = load("f")`) is the load's own placement, not a write after it.
-fn writes_beside_load(expr: &Expr) -> bool {
+/// Whether `expr` reads a file with `load` and writes or merges into what it read (#8273):
+/// `load("f") | .c = 2`, `load("f") * {"c": 2}`, `.a = load("f") | .a.c = 2`. A write or a merge
+/// whose right side is the one `load` (`.a = load("f")`, `. * load("f")`, `. *= load("f")`) places
+/// the loaded node whole, so its aliases still name anchors of the same copy.
+fn writes_into_load(expr: &Expr) -> bool {
     let mut loads = 0;
     succinctly::jq::walk::any_subexpr(expr, &mut |e| {
         loads += usize::from(matches!(e, Expr::Builtin(Builtin::Load(..))));
         false
     });
+    let places = |value: &Expr| loads == 1 && is_load(value);
     loads > 0
         && succinctly::jq::walk::any_subexpr(expr, &mut |e| match e {
-            Expr::Assign { value, .. } => loads > 1 || !is_load(value),
-            Expr::Update { .. }
-            | Expr::CompoundAssign { .. }
-            | Expr::Arithmetic { .. }
-            | Expr::MetaAssign { .. } => true,
+            Expr::Assign { value, .. }
+            | Expr::CompoundAssign { value, .. }
+            | Expr::Arithmetic { right: value, .. } => !places(value),
+            Expr::Update { .. } | Expr::MetaAssign { .. } => true,
             _ => false,
         })
 }
