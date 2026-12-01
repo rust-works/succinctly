@@ -86157,7 +86157,9 @@ fn resolve_del_path_branches<'a, S: EvalSemantics>(
         });
     }
     if let Some(stopped) = yq_del_branches_with_empty_context_stops::<S>(expr, input) {
-        branches = stopped;
+        // Every untracked branch is now a stop or comes from a target that is navigation or a
+        // parentless value (#8267), so the back-to-front rule below applies as it stands.
+        return Ok(yq_del_branches_after_last_stop(stopped));
     }
     if !branches.iter().any(|b| !b.trackable) {
         // Nothing untracked: every branch has a path, and a root branch deletes the document.
@@ -86185,30 +86187,40 @@ fn resolve_del_path_branches<'a, S: EvalSemantics>(
             _ => Ok(DelPaths::Branches(Vec::new())),
         };
     }
-    // yq's `deleteChildOperator` walks its targets back to front and returns at the first one
-    // with no parent, keeping whatever it already deleted (#1865): the root, a literal, a
-    // constructor and a bound value have none. So only the branches after the last parentless
-    // one are deleted, and if that one is the root itself the document goes.
+    Ok(yq_del_branches_after_last_stop(branches))
+}
+
+/// yq's `deleteChildOperator` walks its targets back to front and returns at the first one with no
+/// parent, keeping whatever it already deleted (#1865): the root, a literal, a constructor and a
+/// bound value have none. So only the branches after the last parentless one are deleted, and if
+/// that one is the root itself the document goes.
+fn yq_del_branches_after_last_stop(mut branches: Vec<PathBranch<'_>>) -> DelPaths<'_> {
     match branches
         .iter()
         .rposition(|b| !b.trackable || b.path.depth() == 0)
     {
-        None => Ok(DelPaths::Branches(branches)),
-        Some(at) if branches[at].trackable => Ok(DelPaths::Root),
-        Some(at) => Ok(DelPaths::Branches(branches.split_off(at + 1))),
+        None => DelPaths::Branches(branches),
+        Some(at) if branches[at].trackable => DelPaths::Root,
+        Some(at) => DelPaths::Branches(branches.split_off(at + 1)),
     }
 }
 
-/// `del()`'s branches with a parentless stop where a target ends in a constant its earlier stages
-/// left with nothing to run over (#8021).
+/// `del()`'s branches with a parentless stop where a target ends in a stage yq answers once even
+/// when its earlier stages left it nothing to run over (#8021, #8267).
 ///
 /// yq answers a literal, a collection, an object of constants, `{}`, `env(NAME)`, `strenv(NAME)` and
 /// `now` once over an empty context too (#6943, #8075), so `.e[] | 1` with `e: []` is still one
 /// node with no parent, and the back-to-front loop (#1865) stops at it: `del(.a, (.e[] | 1))` deletes
 /// nothing, and `del(.a, (.e[] | 1), .b)` deletes `.b` only. The path walk yields no branch for such
-/// a target, so the stop never came and `.a` went. Only a `del()` whose targets are all navigation
-/// or parentless ([`del_target_shape`]) is changed, and only by a stop, so it never deletes more
-/// than before. `None` when no target needs one.
+/// a target, so the stop never came and `.a` went. The same holds for the other tails
+/// [`yq_del_target_ends_once`] names (a string interpolation, `1 + 1`, `(1, .x)`, a binding's body,
+/// a constant behind a `select`), each only where the target, evaluated as a value, answers
+/// something: `.e[] | 1 | select(false)` is nothing in yq as here, and stops nothing.
+///
+/// Only a stop is added, so this never deletes more than before. Every target that yields a branch
+/// must be navigation or parentless ([`del_target_shape`]); one that is not may stand in the list
+/// only when it yields nothing either way (`.zz[] | $v` over a missing `.zz` and no `$v`), and
+/// anything else keeps the old route. `None` when no target needs a stop.
 fn yq_del_branches_with_empty_context_stops<'a, S: EvalSemantics>(
     expr: &Expr,
     input: &'a OwnedValue,
@@ -86221,8 +86233,9 @@ fn yq_del_branches_with_empty_context_stops<'a, S: EvalSemantics>(
     }
     let mut targets = Vec::new();
     members(expr, &mut targets);
-    if !targets.iter().any(|t| yq_del_target_ends_in_constant(t))
-        || del_target_shape(expr) != DelTargetShape::Parentless
+    if !targets
+        .iter()
+        .any(|t| yq_del_target_ends_in_constant(t) || yq_del_target_ends_once(t))
     {
         return None;
     }
@@ -86230,17 +86243,44 @@ fn yq_del_branches_with_empty_context_stops<'a, S: EvalSemantics>(
     let mut stopped = false;
     for target in targets {
         let resolved = resolve_terminal::<S>(target, input, false, Untracked::KeepInOrder).ok()?;
-        if resolved.is_empty() && yq_del_target_ends_in_constant(target) {
+        let other = del_target_shape(target) == DelTargetShape::Other;
+        if !resolved.is_empty() {
+            if other {
+                return None;
+            }
+            branches.extend(resolved);
+            continue;
+        }
+        let stop = yq_del_target_ends_in_constant(target)
+            || (yq_del_target_ends_once(target) && yq_del_target_answers::<S>(target, input)?);
+        if stop {
             stopped = true;
             branches.push(PathBranch::new(
                 PathPrefix::root(),
                 Cow::Owned(OwnedValue::Null),
                 false,
             ));
+        } else if other && yq_del_target_answers::<S>(target, input)? {
+            return None;
         }
-        branches.extend(resolved);
     }
     stopped.then_some(branches)
+}
+
+/// Whether `target`, evaluated as a value over the `del()` input, answers anything: `None` when it
+/// raises, or holds an effect or a call ([`update_order_is_seen`]) a second run could show.
+///
+/// [`update_order_is_seen`]: super::eval_generic::update_order_is_seen
+fn yq_del_target_answers<S: EvalSemantics>(target: &Expr, input: &OwnedValue) -> Option<bool> {
+    if super::eval_generic::update_order_is_seen(target) {
+        return None;
+    }
+    let mut seen = false;
+    let flow = eval_each_owned::<S>(target, input, false, Reentry::Proven, &mut |_| {
+        seen = true;
+        Demand::Stop
+    });
+    (!matches!(flow, Flow::Escaped(_))).then_some(seen)
 }
 
 /// Whether `target` is a pipe whose last stage yq answers once even over an empty context
@@ -86260,6 +86300,49 @@ fn yq_del_target_ends_in_constant(target: &Expr) -> bool {
     let last = last_stage(target);
     del_target_shape(last) == DelTargetShape::Parentless
         && (yq_stage_can_reemit(last) || super::eval_generic::yq_stage_built_once(last))
+}
+
+/// Whether `target` is a pipe whose nodes, wherever it answers any after an empty stage, are new
+/// ones with no parent in yq (#8267), so [`yq_del_branches_with_empty_context_stops`] may stop at
+/// it once it has checked that it answers. Its last stage, after any trailing `select` (which hands
+/// its node on), is a constant ([`yq_del_target_ends_in_constant`]'s), a string interpolation, an
+/// arithmetic or comparison of such operands (`1 + 1`, built from its left node), a binding whose
+/// body is one (`. as $x | 1`), or a comma of them and navigation (`(1, .x)`: navigation answers
+/// nothing over an empty context, and over a non-empty one the target yields a path and is not
+/// asked). A variable is not one: `.b as $v | del(.a, (.e[] | $v))` deletes `.b` in yq.
+fn yq_del_target_ends_once(target: &Expr) -> bool {
+    fn operand(expr: &Expr) -> bool {
+        match unwrap_paren(expr) {
+            Expr::Arithmetic { left, right, .. } | Expr::Compare { left, right, .. } => {
+                operand(left) && operand(right)
+            }
+            Expr::StringInterpolation(_) => true,
+            other => {
+                del_target_shape(other) == DelTargetShape::Parentless
+                    && (yq_stage_can_reemit(other)
+                        || super::eval_generic::yq_stage_built_once(other))
+            }
+        }
+    }
+    fn tail(expr: &Expr) -> bool {
+        match unwrap_paren(expr) {
+            Expr::Pipe(stages) => {
+                let judged = stages
+                    .iter()
+                    .rposition(|s| !matches!(unwrap_paren(s), Expr::Builtin(Builtin::Select(_))));
+                judged.is_some_and(|at| tail(&stages[at]))
+            }
+            Expr::Comma(branches) => {
+                branches.iter().any(tail)
+                    && branches
+                        .iter()
+                        .all(|b| tail(b) || del_target_shape(b) == DelTargetShape::Navigation)
+            }
+            Expr::As { body, .. } => tail(body),
+            other => operand(other),
+        }
+    }
+    matches!(unwrap_paren(target), Expr::Pipe(stages) if stages.len() > 1) && tail(target)
 }
 
 /// The navigation a `del()` target derives its value from, when yq deletes that node (#4476).
