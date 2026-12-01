@@ -32,7 +32,8 @@ fn a_key_is_matched_by_its_tag_and_text_8262() -> Result<()> {
 
 #[test]
 fn mixed_key_spellings_8262() -> Result<()> {
-    let doc = "m:\n  0x0: a\n  \"0x0\": b\n  !!str 1: c\n  1: d\n  01: e\n  true: f\n  \"~\": g\n  \
+    let doc =
+        "m:\n  0x0: a\n  \"0x0\": b\n  !!str 1: c\n  1: d\n  01: e\n  true: f\n  \"~\": g\n  \
                ~: h\n  k: i\n";
     let all = "\"0x0\":\"a\",\"0x0\":\"b\",\"1\":\"c\",\"1\":\"d\",\"01\":\"e\",\"true\":\"f\",\
                \"~\":\"g\",\"~\":\"h\",\"k\":\"i\"";
@@ -63,6 +64,30 @@ fn mixed_key_spellings_8262() -> Result<()> {
         (".m | pick([\"0x0\", 1])", "{\"0x0\":\"b\",\"1\":\"d\"}\n"),
         (".m | pick([1, \"1\", 1])", "{\"1\":\"d\",\"1\":\"c\",\"1\":\"d\"}\n"),
         (".m | pick([null, \"~\"])", "{\"~\":\"h\",\"~\":\"g\"}\n"),
+    ] {
+        let got = run_yq_stdin(filter, doc, JSON)?;
+        assert_eq!(got, (expected.to_string(), 0), "{filter}");
+    }
+    Ok(())
+}
+
+/// A list read from the document keeps each item's own node: a plain `0x0` is an `!!int`, a quoted
+/// `"1"` a string, and a custom tag reads as what its text resolves to.
+#[test]
+fn a_list_from_the_document_8262() -> Result<()> {
+    let doc = "m: {0x0: a, \"0x1\": b, 1: c, \"k\": d}\nl: [0x0, \"1\", !!int 0x1, !foo 1]\n";
+    for (filter, expected) in [
+        (".l as $l | .m | omit($l)", "{\"0x1\":\"b\",\"k\":\"d\"}\n"),
+        (".m | omit(keys)", "{}\n"),
+        (".m | omit(keys | .[1:])", "{\"0x0\":\"a\"}\n"),
+        (
+            ".l as $l | .m | pick([$l[0], $l[3]])",
+            "{\"0x0\":\"a\",\"1\":\"c\"}\n",
+        ),
+        (
+            ".l as $l | .m | omit([$l[1]])",
+            "{\"0x0\":\"a\",\"0x1\":\"b\",\"1\":\"c\",\"k\":\"d\"}\n",
+        ),
     ] {
         let got = run_yq_stdin(filter, doc, JSON)?;
         assert_eq!(got, (expected.to_string(), 0), "{filter}");

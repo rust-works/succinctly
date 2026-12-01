@@ -114879,6 +114879,12 @@ impl<'a> YqScalarNode<'a> {
         })
     }
 
+    /// Whether this is a string whose node is not known ([`Self::loosened`]).
+    #[must_use]
+    pub fn is_loose(&self) -> bool {
+        self.loose
+    }
+
     /// This node as one whose tag is not known when it is a string ([`Self::matches`]).
     #[must_use]
     pub fn loosened(mut self) -> Self {
