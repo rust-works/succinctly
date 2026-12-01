@@ -129,6 +129,27 @@ fn test_jq_del_unchanged_8267() -> Result<()> {
 /// A list with a target that is neither a path nor a parentless value still refuses an untracked
 /// branch another target yields (`[.]` over `.c`'s members, which yq builds in each member's slot
 /// and deletes: `c: []` there), rather than taking it as a stop.
+/// Lists the new stops leave on the old route, pinned at main's output where yq differs.
+#[test]
+fn test_del_shapes_left_on_the_old_route_8267() -> Result<()> {
+    for filter in [
+        // A target that is neither a path nor a parentless value and answers something (`"x" |
+        // tostring`): yq stops at it and keeps `.a`; here the list keeps main's route and `.a` goes.
+        r#"del(.a, (.e[] | "x\(.)" | tostring), (.e[] | "x\(.)"))"#,
+        // A target that reads the clock is not evaluated a second time for the stop: yq keeps `.a`;
+        // here it goes, as on main.
+        r#"del(.a, (.e[] | "x\(now)"))"#,
+    ] {
+        let (stdout, code) = run(&["yq", "-o=json", "-I0", filter], MAP)?;
+        assert_eq!(
+            (stdout.as_str(), code),
+            (&*format!("{NO_A}\n"), 0),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn test_del_keeps_the_refusal_beside_a_new_stop_8267() -> Result<()> {
     let (stdout, code) = run(

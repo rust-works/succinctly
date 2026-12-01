@@ -86387,7 +86387,7 @@ fn yq_del_branches_after_last_stop(mut branches: Vec<PathBranch<'_>>) -> DelPath
         .iter()
         .rposition(|b| !b.trackable || b.path.depth() == 0)
     {
-        None => DelPaths::Branches(branches),
+        None => DelPaths::Branches(branches), // patchcov: coverage tolerate-line reason="unreachable: both callers hand over at least one untracked branch (a refusal-free list with one, or a list with a stop this adds)"
         Some(at) if branches[at].trackable => DelPaths::Root,
         Some(at) => DelPaths::Branches(branches.split_off(at + 1)),
     }
