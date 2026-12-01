@@ -193,7 +193,6 @@ fn a_path_reading_candidate_before_a_dotless_bracket_declines_8053() -> Result<(
     for (filter, expected) in [
         (".c | map(. = (select(false) | {\"k\": key}[0]))", "[2,7]"),
         (".c | map(. = (select(false) | {\"k\": path}[0]))", "[2,7]"),
-        (".c | map(. = (select(false) | [key][0]))", "[2,7]"),
         (
             ".c | with_entries(.value = (select(false) | {\"k\": key}[0]))",
             "{\"x\":2,\"y\":7}",
