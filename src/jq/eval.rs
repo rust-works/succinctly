@@ -6398,14 +6398,13 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
             // #8034's postfix rule inside a rewrite: a postfix index is part of the term in yq, so
             // a candidate that reads path context declines when a navigation follows it
             // (`select(false) | (. as $y | [key][0])` is nothing in yq), as
-            // [`yq_reemit_after_empty_stage_as`] declines it among a body's own stages. Over a
-            // context known to be empty a dotless bracket is no such navigation: it splats (#8053,
-            // [`yq_reemit_rest`]).
+            // [`yq_reemit_after_empty_stage_as`] declines it among a body's own stages. A dotless
+            // bracket (#8053) counts too: the decline keeps main's answer, which matches yq on a
+            // position (`.c | map(. = (select(false) | {"k": key}[0]))` is `[2,7]` in yq).
             if needs_path_context_outside_errors(&stages[at])
-                && stages[at + 1..].iter().any(|stage| {
-                    let bracket = stage.yq_dotless_bracket().filter(|_| !scope.input_empty);
-                    yq_stage_navigates(bracket.unwrap_or(stage))
-                })
+                && stages[at + 1..]
+                    .iter()
+                    .any(yq_stage_navigates_through_marks)
             {
                 return None;
             }
@@ -6693,10 +6692,12 @@ fn yq_reemit_after_empty_stage_as(
         // A postfix index is part of the term in yq, so `select(false) | [key][0]` is nothing there
         // and not `[] | .[0]`; a candidate that reads path context declines when a navigation
         // follows it, as it did before #8034 (an explicit `[key] | .[0]`, which yq answers `null`,
-        // declines with it). A dotless bracket the parser marked is no such navigation: the rewrite
-        // splats it (#8053, [`yq_reemit_rest`]).
+        // declines with it). A dotless bracket the parser marked (#8053) counts as one here, so
+        // such a candidate keeps main's answer, which is yq's on a position.
         if needs_path_context_outside_errors(&written_flat[at])
-            && written_flat[at + 1..].iter().any(yq_stage_navigates)
+            && written_flat[at + 1..]
+                .iter()
+                .any(yq_stage_navigates_through_marks)
         {
             return None;
         }
@@ -6789,6 +6790,11 @@ fn yq_dotless_splat_is_empty(head: &Expr, after: &[Expr]) -> bool {
         .and_then(Expr::yq_dotless_bracket)
         .is_some_and(|bracket| !dotless_bracket_slices(bracket));
     splats && holds_nothing(head)
+}
+
+/// [`yq_stage_navigates`], reading a dotless bracket the parser marked (#8053) as the bracket.
+fn yq_stage_navigates_through_marks(stage: &Expr) -> bool {
+    yq_stage_navigates(stage.yq_dotless_bracket().unwrap_or(stage))
 }
 
 /// Whether `stage` is a navigation the parser may have split off a postfix term (`[key][0]`,

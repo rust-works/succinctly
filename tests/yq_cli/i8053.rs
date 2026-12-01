@@ -14,7 +14,11 @@
 
 use anyhow::Result;
 
-use crate::{run_jq_stdin, run_yq_stdin};
+use std::io::Write;
+
+use tempfile::NamedTempFile;
+
+use crate::{run_jq_stdin, run_yq_files, run_yq_stdin};
 
 const DOC: &str = "b: [5, 6]\nc: {x: 2, y: 7}\nr: 0\n";
 
@@ -180,6 +184,44 @@ fn the_rule_holds_in_writes_8053() -> Result<()> {
             "{\"b\":[5,6],\"c\":{\"x\":2,\"y\":7},\"r\":0}",
         ),
     ])
+}
+
+/// A candidate that reads path context still declines when a dotless bracket follows it, as it did
+/// on main, which matches yq at a position: the node's own value is left alone.
+#[test]
+fn a_path_reading_candidate_before_a_dotless_bracket_declines_8053() -> Result<()> {
+    for (filter, expected) in [
+        (".c | map(. = (select(false) | {\"k\": key}[0]))", "[2,7]"),
+        (".c | map(. = (select(false) | {\"k\": path}[0]))", "[2,7]"),
+        (".c | map(. = (select(false) | [key][0]))", "[2,7]"),
+        (
+            ".c | with_entries(.value = (select(false) | {\"k\": key}[0]))",
+            "{\"x\":2,\"y\":7}",
+        ),
+        (
+            ".c | with_entries(.value = (select(false) | {\"k\": key}[\"j\"]))",
+            "{\"x\":2,\"y\":7}",
+        ),
+        (
+            ".c | to_entries | map(.value = (select(false) | {\"k\": key}[0]))",
+            "[{\"key\":\"x\",\"value\":2},{\"key\":\"y\",\"value\":7}]",
+        ),
+        (
+            ".c | to_entries | map(.value = (select(false) | {key: 1}[0]))",
+            "[{\"key\":\"x\",\"value\":2},{\"key\":\"y\",\"value\":7}]",
+        ),
+    ] {
+        let (stdout, code) = run_yq_stdin(filter, "c: {x: 2, y: 7}\n", &["-o=json", "-I0"])?;
+        assert_eq!(code, 0, "{filter}");
+        assert_eq!(stdout, format!("{expected}\n"), "{filter}");
+    }
+    let mut file = NamedTempFile::new()?;
+    write!(file, "c: {{x: 2, y: 7}}\n")?;
+    let filter = "with(.c; .x = (select(false) | {\"k\": key}[0]))";
+    let (_, stderr, code) = run_yq_files(filter, &[file.path()], &["-i"])?;
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(std::fs::read_to_string(file.path())?, "c: {x: 2, y: 7}\n");
+    Ok(())
 }
 
 /// jq has no empty-stage rule and reads `[1][0]` as an index.
