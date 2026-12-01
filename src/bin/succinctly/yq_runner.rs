@@ -1686,9 +1686,9 @@ fn empty_input_reads_as(
         let bom_len = crate::cli::front_matter::leading_bom_len(&bytes);
         bytes.drain(..bom_len);
         had_bom = bom_len > 0;
-        // #6276: the break after a leading `--- text` line is lost to yq's header slurp. Not under
-        // `--front-matter`, whose own extraction reads the input first and was not captured, and
-        // not after a byte-order mark, which leaves yq no header to slurp (`--- x` / `y` is `"x y"`).
+        // #6276: the break after a leading `--- text` line is lost to yq's header slurp. Not after
+        // a byte-order mark, which leaves yq no header to slurp (`--- x` / `y` is `"x y"`), and not
+        // here under `--front-matter`, which loses it in the front matter alone (`apply_front_matter`).
         if !front_matter && glue_leading_marker && !had_bom {
             if let Some(glued) = succinctly::yaml::glue_after_leading_marker_text(&bytes) {
                 bytes = glued;
@@ -2623,11 +2623,15 @@ fn eval_all_documents_with_trees(
 /// and the `run_yq` compat guard already rejects an explicit
 /// `--input-format json` paired with `--front-matter`, so this never
 /// actually overrides a caller's real preference.
+///
+/// `had_bom` is whether the input began with a byte-order mark before [`empty_input_reads_as`]
+/// dropped it (#8253): yq keeps it in the front matter it splits off.
 fn apply_front_matter(
     raw_bytes: Vec<u8>,
     resolved_format: InputFormat,
     front_matter: Option<FrontMatterMode>,
     name: &str,
+    had_bom: bool,
 ) -> Result<(Vec<u8>, InputFormat, Option<Vec<u8>>)> {
     let Some(mode) = front_matter else {
         return Ok((raw_bytes, resolved_format, None));
@@ -2635,13 +2639,38 @@ fn apply_front_matter(
     // yq splits any input: one without a complete front matter is read as yq reads it (#6910), so
     // there is no refusal here and the source's name is not needed.
     let _ = name;
-    let fm = front_matter::split_front_matter(&raw_bytes);
+    let fm = front_matter::split_front_matter(&raw_bytes, had_bom);
+    // yq reads the front matter as a file of its own, so the break after its leading `--- text`
+    // line is lost as at the top of any input (#6276, #8253: `--- x` / `yyy` is `"xyyy"`), except
+    // after a byte-order mark, which yq keeps in it, and under `--header-preprocess=false`.
+    // `--eval-all`, which slurps the first file's header only, refuses `--front-matter`.
+    let header_off = !HEADER_PREPROCESS.load(std::sync::atomic::Ordering::Relaxed);
+    let glued = (!had_bom && !header_off)
+        .then(|| succinctly::yaml::glue_after_leading_marker_text(fm.yaml))
+        .flatten();
+    let yaml = glued.as_deref().unwrap_or(fm.yaml);
+    // Without the slurp yq reads the front matter with no header, which refuses what the reading
+    // below, made for a header, does not (`<BOM>--- a: 1`, #8253). Only the refusal is taken from
+    // it: the front matter is printed as before.
+    // A second mark makes the marker line text to yq (`<BOM><BOM>--- - a` is `"--- - a"`), which
+    // this reading does not follow, so it is not checked.
+    if (had_bom || header_off) && !yaml.is_empty() && front_matter::leading_bom_len(&raw_bytes) == 0
+    {
+        if let Err(e) = YamlIndex::build_yq_after_bom(yaml) {
+            anyhow::bail!("YAML parse error: {e}");
+        }
+    }
     // A front matter with no text is yq's empty document, read as an empty input is (#6910).
-    let yaml = if fm.yaml.is_empty() {
+    let yaml = if yaml.is_empty() {
         b"\n".to_vec()
     } else {
-        fm.yaml.to_vec()
+        yaml.to_vec()
     };
+    // After two marks yq reads the first `---` line as text (`<BOM><BOM>--- |` / `foo` is
+    // `"--- | foo"`), which the reading here does not follow, so #8253's refusals stay off for it.
+    if had_bom && front_matter::leading_bom_len(&raw_bytes) > 0 {
+        succinctly::yaml::note_front_matter_read_as_text(&yaml);
+    }
     // `process` carries the closing line and the body (`None`: nothing closes the front matter).
     let tail = (mode == FrontMatterMode::Process).then(|| fm.body.map(<[u8]>::to_vec));
     Ok((yaml, InputFormat::Yaml, tail.map(Option::unwrap_or_default)))
@@ -2684,8 +2713,10 @@ fn gather_input_sources(
     let mut sources = Vec::new();
     let resolved_format = resolve_run_input_format(input_format, input_files);
     if input_files.is_empty() {
+        let stdin_bytes = read_stdin()?;
+        let raw_bom = front_matter::leading_bom_len(&stdin_bytes) > 0;
         let (raw_bytes, resolved_format, had_bom) = read_input_noting_empty_document(
-            read_stdin()?,
+            stdin_bytes,
             resolved_format,
             input_files,
             0,
@@ -2694,7 +2725,7 @@ fn gather_input_sources(
         )
         .unwrap_or_else(|| (Vec::new(), resolved_format, false));
         let (input_bytes, format, body) =
-            apply_front_matter(raw_bytes, resolved_format, front_matter, "<stdin>")?;
+            apply_front_matter(raw_bytes, resolved_format, front_matter, "<stdin>", raw_bom)?;
         let input_bytes = substitute_json_utf8(input_bytes, format, output_format);
         if let Some(code) = yaml_validate_guard(&input_bytes, format, validate, None) {
             return Ok((sources, Some(code)));
@@ -2708,8 +2739,10 @@ fn gather_input_sources(
             if is_drained_stdin_file_argument(path) {
                 continue;
             }
+            let file_bytes = read_file(path)?;
+            let raw_bom = front_matter::leading_bom_len(&file_bytes) > 0;
             let Some((raw_bytes, resolved_format, had_bom)) = read_input_noting_empty_document(
-                read_file(path)?,
+                file_bytes,
                 resolved_format,
                 input_files,
                 at,
@@ -2719,7 +2752,7 @@ fn gather_input_sources(
                 continue;
             };
             let (input_bytes, format, body) =
-                apply_front_matter(raw_bytes, resolved_format, front_matter, file_path)?;
+                apply_front_matter(raw_bytes, resolved_format, front_matter, file_path, raw_bom)?;
             let input_bytes = substitute_json_utf8(input_bytes, format, output_format);
             if let Some(code) = yaml_validate_guard(&input_bytes, format, validate, Some(file_path))
             {
@@ -18128,6 +18161,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 }
                 None => read_file(path)?,
             };
+            let raw_bom = front_matter::leading_bom_len(&file_bytes) > 0;
             let Some((raw_bytes, resolved_format, had_bom)) = read_input_noting_empty_document(
                 file_bytes,
                 resolved_format,
@@ -18143,8 +18177,13 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             let _file_index_scope = file_index_scope_for(file_index);
             // #8172: where this file's documents start in `--doc`'s run-wide count.
             let first_doc_of_file = global_doc_index;
-            let (input_bytes, format, front_matter_body) =
-                apply_front_matter(raw_bytes, resolved_format, args.front_matter, file_path)?;
+            let (input_bytes, format, front_matter_body) = apply_front_matter(
+                raw_bytes,
+                resolved_format,
+                args.front_matter,
+                file_path,
+                raw_bom,
+            )?;
             // #1616: `-i` rewrites the file with the substitution only when
             // its output is JSON.
             let input_bytes = substitute_json_utf8(input_bytes, format, args.output_format);

@@ -753,6 +753,9 @@ struct Parser<'a, const HAS_CR: bool> {
     /// "more of the head" (`only_yq_header_lines_since` is never true). `---` / `---` / `x` is then
     /// a null document and `x`, as in the spec.
     yq_no_head: bool,
+    /// The text is a front matter yq reads as text from its first line on (after two byte-order
+    /// marks, #8253), so the first document's yq-only refusals of #8253 stay off, as on main.
+    first_marker_line_is_text: bool,
     /// [`Self::first_marker_line_start`]'s answer, found on first use: it is asked once for every block a
     /// blank line detaches before the first node.
     first_document_marker: core::cell::OnceCell<Option<usize>>,
@@ -845,6 +848,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             documents_started: 0,
             leading_run_from: 0,
             yq_no_head: false,
+            first_marker_line_is_text: false,
             first_document_marker: core::cell::OnceCell::new(),
             first_marker_comment: false,
             #[cfg(debug_assertions)]
@@ -3810,8 +3814,19 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         // `looks_like_mapping_entry` does not stop at `#`, so a trailing comment
         // containing `: ` would otherwise read as a mapping entry.
         // A flow collection keying the entry (`&k [a, b]: v`) counts too (#1188).
-        let result = !self.at_line_end()
-            && (self.looks_like_mapping_entry() || self.looks_like_flow_keyed_mapping_entry());
+        // A `|` or `>` after the properties starts a block scalar, never a key: go-yaml refuses
+        // `&a |a: 1` at its header (#8253), which the line join makes of `--- &a |` / `a: 1`.
+        // Not on an indented first marker line, which no join reached (see
+        // `on_indented_first_marker_line`).
+        let block_scalar = self.yq_mode
+            && matches!(self.peek(), Some(b'|' | b'>'))
+            && !self.on_indented_first_marker_line(self.pos);
+        let result = if block_scalar {
+            false
+        } else {
+            !self.at_line_end()
+                && (self.looks_like_mapping_entry() || self.looks_like_flow_keyed_mapping_entry())
+        };
         self.pos = saved_pos;
         result
     }
@@ -4013,6 +4028,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     fn parse_inline_document_value(&mut self) -> Result<(), YamlError> {
         // Skip leading whitespace
         self.skip_inline_whitespace();
+        self.refuse_block_collection_on_unslurped_marker_line()?;
 
         // The one arm that is genuinely the `---` line's own. `parse_block_node`
         // has no `|`/`>` arm: at document root a block scalar falls to its
@@ -4039,10 +4055,65 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     self.err_unexpected_char(self.pos, "block scalar indicator in JSON input")
                 );
             }
-            return self.parse_block_scalar(0);
+            self.parse_block_scalar(0)?;
+            // Column-0 text after the scalar's text ends it too, and no `---` starts what follows
+            // (`a` / `--- |` / `  x` / `foo`, #8253), as with an empty one and with a property
+            // before the header (`--- &a |`), which takes `parse_block_node`.
+            return self.refuse_column0_text_below_marker_header();
         }
 
         self.parse_block_node(0)
+    }
+
+    /// In yq mode, refuse a block mapping or sequence that starts on the first document's `---` line
+    /// of a stream yq reads with no header slurp ([`Self::yq_no_head`]: after a byte-order mark,
+    /// under `--header-preprocess=false`, a later file of `--eval-all`, or a front matter read so,
+    /// #8253). The slurp takes the
+    /// marker out of what go-yaml reads, so `--- a: 1` is `{"a": 1}` at the top of an input, but
+    /// without it go-yaml refuses a collection on a marker line, as it does `<BOM>--- a: 1`
+    /// (`mapping values are not allowed in this context`), `<BOM>--- - x` and `<BOM>--- ? a`.
+    fn refuse_block_collection_on_unslurped_marker_line(&mut self) -> Result<(), YamlError> {
+        if !(self.yq_mode && self.yq_no_head && self.documents_started == 1) {
+            return Ok(());
+        }
+        let message = match self.peek() {
+            Some(b'-' | b'?') if !Self::is_ws_break_or_eoi(self.peek_at(1)) => return Ok(()),
+            Some(b'-') => "block sequence entries are not allowed in this context",
+            Some(b'?') => "mapping keys are not allowed in this context",
+            Some(b'&' | b'!') if self.node_properties_prefix_mapping_entry() => {
+                "mapping values are not allowed in this context"
+            }
+            Some(b'&' | b'!') => return Ok(()),
+            _ if self.looks_like_mapping_entry() || self.looks_like_flow_keyed_mapping_entry() => {
+                "mapping values are not allowed in this context"
+            }
+            _ => return Ok(()),
+        };
+        Err(self.err_unexpected_char(self.pos, message))
+    }
+
+    /// Whether `at` is on the first document's `---` line and that marker is indented (#8253). yq's
+    /// join drops the blanks in front of a first marker, so one that is still indented here is one no
+    /// join reached (a front matter after a byte-order mark or under `--header-preprocess=false`),
+    /// which yq reads as text, and the yq-only refusals of #8253 leave it to the reading it had.
+    /// A front matter yq reads as text from its first line on ([`Self::first_marker_line_is_text`])
+    /// counts too.
+    fn on_indented_first_marker_line(&self, at: usize) -> bool {
+        if self.documents_started > 1 {
+            return false;
+        }
+        if self.first_marker_line_is_text {
+            return true;
+        }
+        let line_start = self.input[..at]
+            .iter()
+            .rposition(|&b| matches!(b, b'\n' | b'\r'))
+            .map_or(0, |start| start + 1);
+        let blanks = self.input[line_start..]
+            .iter()
+            .take_while(|&&b| b == b' ')
+            .count();
+        blanks > 0 && Self::marker_prefix(&self.input[line_start + blanks..], b"---")
     }
 
     /// Start a new document within the virtual root sequence.
@@ -9648,18 +9719,22 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// lines and `#` comments at column 0 may come first; a marker, a directive, a tab or an indented
     /// line is left to the readers it had.
     ///
-    /// Not in the first document: yq joins the line after a leading `--- |` onto the header line
-    /// (#6276), which the input routes do before this sees the text but `--front-matter` does not,
-    /// so there `--- | # c` / `x` is a comment in yq.
+    /// The first document too (#8253): yq joins the line after a leading `--- |` onto the header line
+    /// (#6276), so `--- | # c` / `x` is a comment there, but every route that does so, `--front-matter`
+    /// included, joins the text before this sees it, and what is left is what go-yaml refuses. The
+    /// join also drops the blanks in front of the marker, so an indented first marker is one no join
+    /// reached, which yq reads as text when it has no header to slurp, and is left alone.
     fn refuse_column0_text_below_marker_header(&self) -> Result<(), YamlError> {
         if !self.yq_mode
-            || self.documents_started <= 1
             || self.type_stack.len() > 1
             || !crate::yaml::light::YamlString::is_document_start_line(
                 self.input,
                 self.block_header_pos,
             )
         {
+            return Ok(());
+        }
+        if self.on_indented_first_marker_line(self.block_header_pos) {
             return Ok(());
         }
         let mut at = self.pos;
@@ -12094,6 +12169,37 @@ struct BuildMode {
     yq_no_head: bool,
 }
 
+#[cfg(feature = "std")]
+std::thread_local! {
+    /// The texts [`note_front_matter_read_as_text`] noted on this thread.
+    static FRONT_MATTER_READ_AS_TEXT: core::cell::RefCell<std::vec::Vec<std::vec::Vec<u8>>> =
+        const { core::cell::RefCell::new(std::vec::Vec::new()) };
+}
+
+/// Notes `text` as a front matter yq reads with its first `---` line as text (#8253).
+///
+/// After two byte-order marks, yq's decoder drops one and go-yaml reads the other as the start of
+/// a plain scalar (`<BOM><BOM>--- |` / `foo` is `"--- | foo"`). `succinctly yq` reads such a text
+/// as it did before #8253, so the yq-only refusals #8253 added to the first document stay off.
+#[cfg(feature = "std")]
+pub fn note_front_matter_read_as_text(text: &[u8]) {
+    FRONT_MATTER_READ_AS_TEXT.with(|texts| texts.borrow_mut().push(text.to_vec()));
+}
+
+/// Whether `input` is a text [`note_front_matter_read_as_text`] noted; never true without a note,
+/// and a lookup of an empty list otherwise.
+fn is_front_matter_read_as_text(input: &[u8]) -> bool {
+    #[cfg(feature = "std")]
+    {
+        FRONT_MATTER_READ_AS_TEXT.with(|texts| texts.borrow().iter().any(|text| text == input))
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        let _ = input;
+        false
+    }
+}
+
 fn build_semi_index_impl(input: &[u8], mode: BuildMode) -> Result<SemiIndex, YamlError> {
     // Text positions (bp_to_text/bp_to_text_end and the select samples and
     // rank arrays derived from them) are stored as u32, so inputs past
@@ -12114,12 +12220,14 @@ fn build_semi_index_impl(input: &[u8], mode: BuildMode) -> Result<SemiIndex, Yam
         p.json_strict = mode.json_strict;
         p.yq_mode = mode.yq_mode;
         p.yq_no_head = mode.yq_no_head;
+        p.first_marker_line_is_text = mode.yq_mode && is_front_matter_read_as_text(input);
         p.parse()
     } else {
         let mut p = Parser::<false>::new(input);
         p.json_strict = mode.json_strict;
         p.yq_mode = mode.yq_mode;
         p.yq_no_head = mode.yq_no_head;
+        p.first_marker_line_is_text = mode.yq_mode && is_front_matter_read_as_text(input);
         p.parse()
     }
 }
