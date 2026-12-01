@@ -54,7 +54,7 @@ mod compile;
 mod ticks;
 
 use compile::{ArgSpec, Callee, Code, Insn, Tail, NO_LEVEL};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// The byte budget of the control state ([`Vm::bytes`]): the capacity of the data, frame, slot
 /// and fork stacks, as this run has grown them ([`grow`]; a stack kept from an earlier document
@@ -65,8 +65,22 @@ use core::sync::atomic::{AtomicBool, Ordering};
 /// memory: what the values hold is not counted, nor are `[...]` accumulators and buffered leaf
 /// outputs, which hold values the program builds (they grow fallibly, so a failed allocation is
 /// a refusal too). What a run holds in all is bounded by the memory limit ([`Limits::memory`],
-/// #8064) where a caller installed a probe.
+/// #8064) where a caller installed a probe, and what a path-tracking program's collectors hold by
+/// [`Limits::collected`] (#8241).
 const BUDGET: usize = 1 << 30;
+
+/// The entries of a collected array that [`Limits::collected`] does not charge (#8241): a path of
+/// a real document is shorter, so `[paths]` and `[path(..)]` are charged nothing. It is the size
+/// the shipped `recurse` charges one more node for (`RECURSE_SIZE_PER_NODE`).
+const FREE_ENTRIES: usize = 64;
+
+/// The entries past [`FREE_ENTRIES`] that the arrays a run's collectors hold may come to in all,
+/// in code that tracks paths (#8241): `RECURSE_MAX_ITEMS` nodes of `RECURSE_SIZE_PER_NODE` units,
+/// the most the shipped `recurse` delivers, about 2.2 GB of path keys. A path walk with no end
+/// (`[path(recurse(.a))]`) outputs paths a key longer each time, so its collector holds O(n²) keys
+/// after n outputs while the control state grows by O(n): the byte budget never reaches it, and the
+/// memory limit only at half the machine's memory, which such a walk fills at gigabytes a second.
+const COLLECTED_ENTRIES: usize = 1 << 26;
 
 /// A frame's `rounds` in a `repeat` loop a consumer can stop (`limit`, `first`), which the
 /// shipped evaluators do not bound ([`Vm::repeat_is_eager`]): its rounds are not counted, and
@@ -122,6 +136,9 @@ struct Limits {
     outputs: u32,
     /// The numbers one `range` may produce: the shipped `MAX_RANGE_TOTAL` (#5292).
     range: usize,
+    /// The entries past [`FREE_ENTRIES`] a run's collectors may hold in code that tracks paths
+    /// ([`COLLECTED_ENTRIES`], or [`super::set_call_machine_collected_entries`]'s, #8241).
+    collected: usize,
     /// The process's memory and its limit, when a caller installed a probe
     /// ([`super::set_call_machine_memory`], #8064). With one, the run is refused once the
     /// process holds more than the limit, and no loop is refused for its outputs; without one,
@@ -140,6 +157,7 @@ const SHIPPED: Limits = Limits {
     segments: MAX_LOOP_SEGMENTS as u32,
     outputs: MAX_LOOP_OUTPUTS as u32,
     range: MAX_RANGE_TOTAL,
+    collected: COLLECTED_ENTRIES,
     memory: None,
     lazy: None,
 };
@@ -727,6 +745,24 @@ struct Vm<'c, 'e> {
     /// Whether a growth was refused for want of memory ([`Vm::growth_fits`]): the refusal is then
     /// the memory bound's, not the budget's.
     memory_over: bool,
+    /// The entries past [`FREE_ENTRIES`] of the arrays the run's collectors hold, charged against
+    /// [`Limits::collected`] in code that tracks paths ([`Vm::charge_collected`], #8241): the sum
+    /// of `charges`, and 0 exactly when it is empty.
+    collected: usize,
+    /// Each open collector that has been charged: its slot ([`Vm::slots`]' index) and what it holds
+    /// of `collected`. Collectors open and close in last-in, first-out order (an outer one appends
+    /// only once every one opened inside it has handed its array on or been left), so this is a
+    /// stack whose top is the innermost: a collector's charge leaves with it, when `LOAD_ACC`
+    /// hands its array on or when an error, a `?` or a `break` backtracks past the fork point that
+    /// would resume its `LOAD_ACC` ([`Vm::drop_charge`]), each in O(1).
+    charges: Vec<(usize, usize)>,
+    /// The elements' address and the length of the array charged last, so that one array a fork
+    /// point keeps on the data stack and a collector takes again and again is charged once.
+    last_charged: (usize, usize),
+    /// The entries of [`Vm::charges`] the charge bookkeeping examined, for the test that pins it
+    /// at O(1) per operation (#8241): any search it does must count what it reads here.
+    #[cfg(test)]
+    charge_reads: u64,
     /// The CPU's counter when this machine was made ([`ticks::now`]), so that the run's first
     /// read of the clock can tell a first leaf that ran a period from a short run.
     #[cfg(feature = "std")]
@@ -1038,6 +1074,7 @@ pub(super) fn run<'e>(
     on_value: &mut dyn FnMut(OwnedValue) -> bool,
 ) -> R {
     let limits = Limits {
+        collected: COLLECTED.load(Ordering::Relaxed),
         memory: memory_probe(),
         lazy: probe_pending().then_some(make_probe as fn() -> Option<MemoryProbe>),
         ..SHIPPED
@@ -1124,6 +1161,11 @@ impl<'c, 'e> Vm<'c, 'e> {
             limits,
             sampler: spare.sampler,
             memory_over: false,
+            collected: 0,
+            charges: Vec::new(),
+            last_charged: (0, 0),
+            #[cfg(test)]
+            charge_reads: 0,
             #[cfg(feature = "std")]
             made: ticks::now(),
             #[cfg(test)]
@@ -1504,6 +1546,85 @@ impl<'c, 'e> Vm<'c, 'e> {
         }
         items.push(value);
         Ok(())
+    }
+
+    /// `APPEND`'s charge (#8241), in code that tracks paths: the value on top of the data stack,
+    /// which the collector in slot `at` is about to take, when it is an array of more than
+    /// [`FREE_ENTRIES`] entries ([`Vm::charge_collected`]).
+    #[inline(always)]
+    fn charge_top(&mut self, at: usize) -> Result<(), Raise> {
+        if let OwnedValue::Array(items) = self.data.top() {
+            if items.len() > FREE_ENTRIES {
+                return self.charge_collected(at);
+            }
+        }
+        Ok(())
+    }
+
+    /// Charge the array on top of the data stack, of more than [`FREE_ENTRIES`] entries, which
+    /// the collector in slot `at` takes in code that tracks paths, to [`Limits::collected`]
+    /// (#8241), or refuse it as past the memory limit ([`memory_refusal`]).
+    ///
+    /// A path walk with no end (`[path(recurse(.a))]`) outputs paths a key longer each time, so
+    /// its collector holds O(n²) keys after n outputs, which the byte budget never sees and the
+    /// memory limit sees only at half the machine's memory. Charged here, it is refused at about
+    /// 2.2 GB, where the shipped `recurse` refuses the same walk (`recurse: maximum nodes
+    /// exceeded`); jq 1.7.1 runs until its allocation fails. Only the entries past the 64th count,
+    /// so a collector of the paths of a real document is charged nothing, whatever their number.
+    ///
+    /// Read before `APPEND` pops it: an array that no other value shares is new to the collector,
+    /// whether the pop moves it or copies it out of a block a fork point protects (a `?`, a `try`
+    /// or a label around the walk, whose copy goes with the fork point). One another value
+    /// shares (a variable's) holds nothing new and is not charged, nor is the array charged last,
+    /// taken again. The bound is on what the open collectors hold together ([`Vm::charges`]).
+    #[cold]
+    #[inline(never)]
+    fn charge_collected(&mut self, at: usize) -> Result<(), Raise> {
+        let OwnedValue::Array(items) = self.data.top() else {
+            return Ok(());
+        };
+        let id = (items.as_ptr() as usize, items.len());
+        if items.is_shared() || id == self.last_charged {
+            return Ok(());
+        }
+        self.last_charged = id;
+        let charge = items.len() - FREE_ENTRIES;
+        #[cfg(test)]
+        {
+            self.charge_reads += 1;
+        }
+        match self.charges.last_mut() {
+            Some((slot, held)) if *slot == at => *held = held.saturating_add(charge),
+            _ => {
+                if self.charges.try_reserve(1).is_err() {
+                    return Err(memory_refusal());
+                }
+                self.charges.push((at, charge));
+            }
+        }
+        self.collected = self.collected.saturating_add(charge);
+        if self.collected > self.limits.collected {
+            return Err(memory_refusal());
+        }
+        Ok(())
+    }
+
+    /// Drop the charge of the collector in slot `at`, which hands its array on (`LOAD_ACC`) or is
+    /// left by an error, a `?` or a `break` ([`Vm::backtrack`]), if it was charged: it is then the
+    /// innermost open collector charged, the top of [`Vm::charges`].
+    #[cold]
+    #[inline(never)]
+    fn drop_charge(&mut self, at: usize) {
+        #[cfg(test)]
+        {
+            self.charge_reads += 1;
+        }
+        if let Some(&(slot, held)) = self.charges.last() {
+            if slot == at {
+                self.charges.pop();
+                self.collected = self.collected.saturating_sub(held);
+            }
+        }
     }
 
     /// Whether the process has room, under [`Limits::memory`]'s limit, for a vector of `old`
@@ -1994,8 +2115,11 @@ impl<'c, 'e> Vm<'c, 'e> {
                 self.slots[at] = Slot::Acc(Vec::new());
             }
             Insn::Append(s) => {
-                let v = self.data.pop();
                 let at = self.slot_at(0, *s);
+                if self.code.tracks {
+                    self.charge_top(at)?;
+                }
+                let v = self.data.pop();
                 self.append(at, v)?;
             }
             Insn::LoadAcc(s) => {
@@ -2005,6 +2129,9 @@ impl<'c, 'e> Vm<'c, 'e> {
                     Slot::Acc(items) => core::mem::take(items),
                     _ => Vec::new(),
                 };
+                if self.collected != 0 {
+                    self.drop_charge(at);
+                }
                 self.push(OwnedValue::Array(items.into()))?;
             }
             Insn::Bin(op) => {
@@ -3058,6 +3185,14 @@ impl<'c, 'e> Vm<'c, 'e> {
                     if err.is_none() {
                         return Ok(Some(at));
                     }
+                    if self.collected != 0 {
+                        // A collector an error or a `break` leaves: its fork point would have
+                        // resumed its `LOAD_ACC`, in the frame now restored (#8241).
+                        if let Insn::LoadAcc(s) = self.code.insns[at] {
+                            let slot = self.slot_at(0, s);
+                            self.drop_charge(slot);
+                        }
+                    }
                 }
                 Kind::TryEnd => {
                     // Wrap the error, so the matching `try` does not catch it.
@@ -3229,6 +3364,17 @@ pub(super) fn switched_on() -> bool {
 /// Turn the machine on or off ([`super::set_call_machine`]).
 pub(super) fn set_switched_on(on: bool) {
     ON.store(on, Ordering::Relaxed);
+}
+
+/// The entries past [`FREE_ENTRIES`] a run's collectors may hold in code that tracks paths
+/// ([`Limits::collected`]): [`COLLECTED_ENTRIES`] unless a caller set another number
+/// ([`super::set_call_machine_collected_entries`]), as the tests do to drive the bound without
+/// filling gigabytes.
+static COLLECTED: AtomicUsize = AtomicUsize::new(COLLECTED_ENTRIES);
+
+/// Set [`COLLECTED`] ([`super::set_call_machine_collected_entries`]).
+pub(super) fn set_collected_entries(entries: usize) {
+    COLLECTED.store(entries, Ordering::Relaxed);
 }
 
 /// The function told of each routing decision and each compilation while the machine is on
