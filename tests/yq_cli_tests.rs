@@ -32533,19 +32533,15 @@ fn test_yq_del_after_untracked_branch_navigation_1868() -> Result<()> {
     Ok(())
 }
 
-/// #1868: only a scalar literal is pruned. A computed key, `..` and a fan-out over the failing step
-/// keep the refusal; a write through a bound variable is answered since #2643, as it changes the
-/// bound copy (#2072, #3037); `(.a, 1 | .[$k]) = 5` and `(.a, 1 | ..) = 5` are recorded residuals in
+/// #1868: only a scalar literal is pruned. `..` and a fan-out over the failing step keep the
+/// refusal; a write through a bound variable is answered since #2643, as it changes the bound copy
+/// (#2072, #3037), and a computed key since #8012; `(.a, 1 | ..) = 5` is a recorded residual in
 /// `docs/compliance/yq/limitations.md`. A step into a *computed* value (`(1 | tostring) | .[0]`, a
 /// constructed `[1] | .[0]`) is answered since #4360: that member finds nothing to write through,
 /// so only `.a` is written, as yq does (rows captured from yq v4.53.3).
 #[test]
 fn test_yq_untracked_branch_navigation_still_refuses_what_is_not_a_constant_1868() -> Result<()> {
-    for filter in [
-        "del(.a, [1] | .[])",
-        "\"x\" as $k | (.a, 1 | .[$k]) = 5",
-        "(.a, 1 | ..) = 5",
-    ] {
+    for filter in ["del(.a, [1] | .[])", "(.a, 1 | ..) = 5"] {
         let (_out, err, code) =
             run_yq_stdin_with_stderr(filter, "a:\n  b: 1\n", &["-o=json", "-I=0"])?;
         assert_ne!(code, 0, "{filter}");
@@ -32554,6 +32550,8 @@ fn test_yq_untracked_branch_navigation_still_refuses_what_is_not_a_constant_1868
     for (filter, expected) in [
         ("(.a, (1 | tostring) | .[0]) = 5", "{\"a\":5}\n"),
         ("(.a, [1] | .[0]) = 5", "{\"a\":5}\n"),
+        // A computed key is answered since #8012.
+        ("\"x\" as $k | (.a, 1 | .[$k]) = 5", "{\"a\":5}\n"),
         // A write through a bound variable changes the bound copy (#2643), as in yq.
         (".a as $y | .a | ($y.b) = 9", "{\"b\":1}\n"),
     ] {
@@ -72383,15 +72381,14 @@ fn test_write_through_a_computed_left_side_is_a_noop_4360() -> Result<()> {
         );
     }
     // The conversion is exact or absent: a target that fans out over a failing step (yq writes every
-    // other target) keeps the loud refusal rather than a partial write, as do a dynamic index and a
-    // `?` on the failing step.
+    // other target) keeps the loud refusal rather than a partial write, as does a `?` on the
+    // failing step. (A computed key takes the no-op since #8012: `tests/yq_cli/i8012.rs`.)
     let doc = r#"{"a":{"b":1},"s":"xyz","n":5,"l":[1,2],"m":[{"x":1},{"x":2}]}"#;
     for filter in [
         "(.m[] | (.x, [.x][0])) = 9",
         "(.l[] | (., [.][0])) |= 9",
         "del(.a, (.s, [.n][0]))",
         "del(.m[] | (.x, [.x][0]))",
-        "(.l + [3])[.n] = 5",
         "(.l + [3])[0]? = 5",
     ] {
         let (_out, err, code) =
