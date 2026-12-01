@@ -11313,7 +11313,33 @@ fn evaluate_yaml_cursor<W: AsRef<[u64]> + Clone>(
             |bools, nulls| succinctly::yaml::holds_spelled_scalars(cursor, bools, nulls),
         ))
     });
+    // #8233: whether `map_values` may read a node yq reads as written, an alias or a merge key.
+    let _shared_nodes = reads_map_values(expr).then(|| {
+        jq::enter_shared_nodes_scope(
+            cursor.index().has_aliases() || succinctly::yaml::may_hold_merge_keys(cursor),
+        )
+    });
     evaluate_yaml_cursor_in_document(cursor, expr, sink, need_comments, strip_style, sort_keys)
+}
+
+/// Whether `expr` calls `map_values` (#8233).
+fn reads_map_values(expr: &Expr) -> bool {
+    jq::walk::contains_builtin(expr, |b| matches!(b, Builtin::MapValues(_)))
+}
+
+/// [`jq::enter_shared_nodes_scope`] for an `--eval-all` list read from `sources` (#8233): a byte
+/// scan, as `eval_all_documents_with_trees` makes, for an alias and for the `<` a merge key spells.
+fn eval_all_shared_nodes_scope(
+    expr: &Expr,
+    sources: &[GatheredSource],
+) -> Option<jq::SharedNodesScope> {
+    reads_map_values(expr).then(|| {
+        jq::enter_shared_nodes_scope(
+            sources
+                .iter()
+                .any(|(bytes, ..)| bytes.contains(&b'*') || bytes.contains(&b'<')),
+        )
+    })
 }
 
 /// Which parts of the document's [`jq::OwnedDocumentShape`] a write or `del()` in `expr` can
@@ -16265,6 +16291,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             let reported = sink.report_count();
             let _positions = source_positions::enter(&program.expr, &gathered.0);
             let _names = eval_all_names_scope();
+            let _shared_nodes = eval_all_shared_nodes_scope(&program.expr, &gathered.0);
             let query_result: QueryResult<'_, Vec<u64>> =
                 jq::eval_documents_together::<Vec<u64>, YqSemantics>(&program.expr, &all_docs);
             let results = query_result_to_owned_values(query_result, &mut sink);
@@ -17529,6 +17556,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 let all_docs = eval_all_documents(&input_sources, args.document)?;
                 let _positions = source_positions::enter(&program.expr, &input_sources);
                 let _names = eval_all_names_scope();
+                let _shared_nodes = eval_all_shared_nodes_scope(&program.expr, &input_sources);
                 let query_result: QueryResult<'_, Vec<u64>> =
                     jq::eval_documents_together::<Vec<u64>, YqSemantics>(&program.expr, &all_docs);
                 let results = query_result_to_owned_values(query_result, &mut sink);
