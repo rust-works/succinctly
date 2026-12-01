@@ -909,6 +909,12 @@ struct Vm<'c, 'e, V: MValue = OwnedValue> {
     /// hands its array on or when an error, a `?` or a `break` backtracks past the fork point that
     /// would resume its `LOAD_ACC` ([`Vm::drop_charge`]), each in O(1).
     charges: Vec<(usize, usize)>,
+    /// Whether the run has handed an output to its consumer: a run over a document that has not
+    /// is run again over the materialized document once it materializes it ([`Vm::switched`]).
+    emitted: bool,
+    /// Set when the run stopped to be run again over the materialized document
+    /// ([`Vm::switched`], [`run_over`]).
+    restart: bool,
     /// The elements' address and the length of the array charged last, so that one array a fork
     /// point keeps on the data stack and a collector takes again and again is charged once.
     last_charged: (usize, usize),
@@ -1333,6 +1339,7 @@ pub(super) fn run_over<'e>(
     program: &'e Compiled,
     doc: &dyn DocNodes,
     on_value: &mut dyn FnMut(DocVal) -> bool,
+    restart: &mut bool,
 ) -> R {
     debug_assert!(program.reads_documents());
     let limits = Limits {
@@ -1343,6 +1350,7 @@ pub(super) fn run_over<'e>(
     let spare = program.doc_spare.take();
     let mut vm = Vm::with_spare(it, &program.code, limits, spare, Some(doc));
     let result = vm.exec(DocVal::Node(doc.root()), on_value);
+    *restart = vm.restart;
     program.doc_spare.set(vm.into_spare());
     result
 }
@@ -1431,6 +1439,8 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             memory_over: false,
             collected: 0,
             charges: Vec::new(),
+            emitted: false,
+            restart: false,
             last_charged: (0, 0),
             #[cfg(test)]
             charge_reads: 0,
@@ -1738,16 +1748,32 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
     /// The node `v` is, while the run reads its document through the index: once the run has
     /// materialized the root ([`DocNodes::whole`]), a node is read as its owned value instead.
     #[inline]
-    fn doc_node(&self, v: &V) -> Option<usize> {
+    fn doc_node(&mut self, v: &V) -> Result<Option<usize>, Raise> {
         if !V::DOC {
-            return None;
+            return Ok(None);
         }
-        v.node().filter(|_| !self.whole())
+        match v.node() {
+            Some(node) if !self.switched()? => Ok(Some(node)),
+            _ => Ok(None),
+        }
     }
 
-    /// Whether the run has materialized its document's root ([`DocNodes::whole`]).
-    fn whole(&self) -> bool {
-        self.doc.is_some_and(DocNodes::whole)
+    /// Whether the run has materialized its document's root ([`DocNodes::whole`]). A run that
+    /// has output nothing, of a program with no effect ([`compile::Code::effects`]), stops there
+    /// instead, to be run again over the materialized document on the machine over owned values
+    /// ([`run_over`]): what it has read costs nothing more, and the rest runs as the
+    /// materializing machine runs it.
+    #[cold]
+    #[inline(never)]
+    fn switched(&mut self) -> Result<bool, Raise> {
+        if !self.doc.is_some_and(DocNodes::whole) {
+            return Ok(false);
+        }
+        if !self.emitted && !self.code.effects {
+            self.restart = true;
+            return Err(Raise::Stop);
+        }
+        Ok(true)
     }
 
     /// `v` as an owned value: a node of the document is materialized, as the document's tree
@@ -2299,7 +2325,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             Insn::Leaf(k) => return self.leaf(*k, pc),
             Insn::Each(opt) => {
                 let c = self.data.pop();
-                if let Some(node) = self.doc_node(&c) {
+                if let Some(node) = self.doc_node(&c)? {
                     return self.each_node(node, *opt, pc);
                 }
                 let c = self.promote(c)?;
@@ -2540,7 +2566,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             Insn::Index => {
                 let k = self.pop_owned()?;
                 let c = self.data.pop();
-                if let Some(node) = self.doc_node(&c) {
+                if let Some(node) = self.doc_node(&c)? {
                     let v = self.index_node(node, &k)?;
                     self.push(v)?;
                     return Ok(next);
@@ -2556,7 +2582,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             Insn::IndexK(k) => {
                 let key = &code.consts[*k as usize];
                 let c = self.data.pop();
-                if let Some(node) = self.doc_node(&c) {
+                if let Some(node) = self.doc_node(&c)? {
                     let v = self.index_node(node, key)?;
                     self.push(v)?;
                     return Ok(next);
@@ -2572,7 +2598,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             Insn::IndexOpt => {
                 let k = self.pop_owned()?;
                 let c = self.data.pop();
-                if let Some(node) = self.doc_node(&c) {
+                if let Some(node) = self.doc_node(&c)? {
                     // `INDEX_OPT` drops the get's own error, as below.
                     return match self.index_node(node, &k) {
                         Ok(v) => {
@@ -2747,6 +2773,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 let fr = self.pop_frame();
                 if fr.ret == NO_RET {
                     let v = self.data.pop();
+                    self.emitted = true;
                     return Ok(if on_value(v) { Flow::Back } else { Flow::Stop });
                 }
                 return Ok(Flow::Next(fr.ret as usize));
@@ -2928,7 +2955,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             Some(node) if V::DOC => {
                 if leaf.input_free {
                     OwnedValue::Null
-                } else if leaf.native || leaf.slices || self.whole() {
+                } else if leaf.native || leaf.slices || self.switched()? {
                     self.node_owned(node)?
                 } else {
                     return self.doc_leaf(k, node, pc);
@@ -3135,7 +3162,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             return Err(unsupported("a node without its document"));
         };
         let next = index + 1;
-        if doc.whole() {
+        if self.switched()? {
             let container = self.node_owned(array)?;
             if next >= length(&container) {
                 return Ok(false);

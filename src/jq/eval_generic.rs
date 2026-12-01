@@ -15575,9 +15575,12 @@ mod doc_memo {
         seen: Vec<u64>,
         /// The nodes the run has materialized, a hit counted as one ([`charge`]).
         work: usize,
-        /// The elements `.[]` over a node has handed out ([`iterated`]): a walk hands each node
-        /// out once, and a loop over one large array again and again many times over.
-        handed: usize,
+        /// The nodes the run has read through the index ([`read`]): each leaf, `INDEX` or `EACH`
+        /// over a node, and each element an `EACH` handed out.
+        reads: usize,
+        /// The reads past which the run materializes the root
+        /// ([`crate::jq::path_mode::read_limit`]).
+        read_limit: usize,
         /// The document's nodes: past them, the run has materialized more than the whole
         /// document, and materializes its root instead.
         budget: usize,
@@ -15605,7 +15608,7 @@ mod doc_memo {
         }
     }
 
-    pub(crate) fn enter(document: usize, budget: usize) -> Scope {
+    pub(crate) fn enter(document: usize, budget: usize, read_limit: usize) -> Scope {
         let previous = MEMO.with(|m| {
             m.borrow_mut().replace(Memo {
                 document,
@@ -15615,7 +15618,8 @@ mod doc_memo {
                 strings: BTreeMap::new(),
                 seen: Vec::new(),
                 work: 0,
-                handed: 0,
+                reads: 0,
+                read_limit,
                 budget,
                 lazy: false,
             })
@@ -15661,7 +15665,7 @@ mod doc_memo {
         MEMO.with(|m| {
             let m = m.borrow();
             let m = m.as_ref().filter(|m| !m.root && !m.lazy)?;
-            if m.spans.len() <= ENTRIES && m.work <= m.budget && m.handed <= m.budget {
+            if m.spans.len() <= ENTRIES && m.work <= m.budget && m.reads <= m.read_limit {
                 return None;
             }
             let held = m.spans.iter().fold(0usize, |n, (&s, &e)| {
@@ -15707,11 +15711,11 @@ mod doc_memo {
         MEMO.with(|m| m.borrow().as_ref().is_some_and(|m| m.root))
     }
 
-    /// Count `elements` handed out by `.[]` over a node of `document`.
-    pub(crate) fn iterated(document: usize, elements: usize) {
+    /// Count `reads` of nodes of `document` through the index.
+    pub(crate) fn read(document: usize, reads: usize) {
         MEMO.with(|m| {
             if let Some(m) = m.borrow_mut().as_mut().filter(|m| m.document == document) {
-                m.handed = m.handed.saturating_add(elements);
+                m.reads = m.reads.saturating_add(reads);
             }
         });
     }
@@ -15812,14 +15816,14 @@ mod doc_memo {
 mod doc_memo {
     use super::{DocumentCursor, OwnedValue};
     pub(crate) struct Scope;
-    pub(crate) fn enter(_document: usize, _budget: usize) -> Scope {
+    pub(crate) fn enter(_document: usize, _budget: usize, _read_limit: usize) -> Scope {
         Scope
     }
     pub(crate) fn whole() -> bool {
         false
     }
     pub(crate) fn charge(_document: usize, _nodes: usize) {}
-    pub(crate) fn iterated(_document: usize, _elements: usize) {}
+    pub(crate) fn read(_document: usize, _reads: usize) {}
     #[inline]
     pub(crate) fn active() -> bool {
         false
@@ -15873,6 +15877,8 @@ impl<C: DocumentCursor> CursorDocument<C> {
             }
             if to_owned_cursor::<JqSemantics, _>(&root).is_err() {
                 doc_memo::stay_lazy();
+            } else {
+                super::path_mode::note_switched();
             }
         }
     }
@@ -15930,7 +15936,8 @@ impl<C: DocumentCursor> DocNodes for CursorDocument<C> {
 
     fn begin(&self) {
         let budget = self.nodes().unwrap_or(usize::MAX);
-        *self.memo.borrow_mut() = Some(doc_memo::enter(self.token, budget));
+        let reads = super::path_mode::read_limit(budget);
+        *self.memo.borrow_mut() = Some(doc_memo::enter(self.token, budget, reads));
     }
 
     fn whole(&self) -> bool {
@@ -15947,6 +15954,13 @@ impl<C: DocumentCursor> DocNodes for CursorDocument<C> {
         Ok(value)
     }
 
+    fn take_root(&self) -> Result<OwnedValue, EvalError> {
+        let root = self.owned(self.root())?;
+        // The memo's entries hold the root too: ended, the run that takes it holds it alone.
+        *self.memo.borrow_mut() = None;
+        Ok(root)
+    }
+
     fn first_element(&self, node: usize) -> Option<usize> {
         let c = self.cursor(node).ok()?;
         let (first, _) = c.value().as_array()?.uncons_cursor()?;
@@ -15954,7 +15968,7 @@ impl<C: DocumentCursor> DocNodes for CursorDocument<C> {
         if !first.element_gap_ok(true) {
             return None;
         }
-        doc_memo::iterated(self.token, 1);
+        doc_memo::read(self.token, 1);
         self.settle_memo();
         Some(first.node_id())
     }
@@ -15968,7 +15982,7 @@ impl<C: DocumentCursor> DocNodes for CursorDocument<C> {
                 if !next.element_gap_ok(false) {
                     return Err(self.malformed_elements(node));
                 }
-                doc_memo::iterated(self.token, 1);
+                doc_memo::read(self.token, 1);
                 self.settle_memo();
                 Ok(Some(next.node_id()))
             }
@@ -15998,9 +16012,13 @@ impl<C: DocumentCursor> DocNodes for CursorDocument<C> {
             };
             eval_each_generic::<JqSemantics, C::Value>(expr, c.value(), false, Some(c), &mut sink)
         };
-        if matches!(expr, Expr::Iterate) {
-            doc_memo::iterated(self.token, out.len() - before);
-        }
+        // One read for the node itself, and one per element `.[]` handed out.
+        let elements = if matches!(expr, Expr::Iterate) {
+            out.len() - before
+        } else {
+            0
+        };
+        doc_memo::read(self.token, 1 + elements);
         self.settle_memo();
         match flow {
             Flow::Exhausted => control,
@@ -16070,9 +16088,10 @@ pub(crate) fn with_json_document<R>(text: &str, f: impl FnOnce(&dyn DocNodes) ->
 }
 
 /// A run that stays lazy on a document that does not decode remembers nothing more of it (#8251's
-/// review): copying 200 records registers subtrees until the run asks for the root, which does
-/// not decode, and from then on no entry is left or added, so a later copy scans nothing, as on
-/// the shipped route. The table kept growing before, and the run went quadratic.
+/// review): reading the 200 records through the index passes the run's read share, the root it
+/// then asks for does not decode, and from then on no entry is left or added, so a later copy
+/// scans nothing, as on the shipped route. The table kept growing before, and the run went
+/// quadratic.
 #[cfg(all(test, feature = "std"))]
 #[test]
 fn a_run_that_stays_lazy_remembers_nothing_8251() {
@@ -16082,6 +16101,7 @@ fn a_run_that_stays_lazy_remembers_nothing_8251() {
     let text = format!(r#"{{"users":[{}],"bad":{{"x":tru}}}}"#, records.join(","));
     with_json_document(&text, |doc| {
         doc.begin();
+        assert!(doc_memo::active(), "the run remembers from its start");
         let users = match doc.eval(&Expr::Field("users".into()), doc.root(), &mut Vec::new()) {
             None => {
                 let mut out = Vec::new();
@@ -16097,7 +16117,6 @@ fn a_run_that_stays_lazy_remembers_nothing_8251() {
         };
         let mut elements = Vec::new();
         assert!(doc.eval(&Expr::Iterate, users, &mut elements).is_none());
-        let mut most = 0;
         for (i, e) in elements.iter().enumerate() {
             let DocVal::Node(n) = e else { panic!("{e:?}") };
             let record = doc.owned(*n).expect("a record decodes");
@@ -16105,17 +16124,8 @@ fn a_run_that_stays_lazy_remembers_nothing_8251() {
                 record.to_json_jq_preserve(),
                 format!(r#"{{"id":{i},"t":[1,2]}}"#)
             );
-            most = most.max(doc_memo::entries());
+            assert_eq!(doc_memo::entries(), 0, "an entry after the run stayed lazy");
         }
-        assert!(
-            most >= doc_memo::ENTRIES,
-            "the run never asked for the root: {most}"
-        );
-        assert_eq!(
-            doc_memo::entries(),
-            0,
-            "entries left after the run stayed lazy"
-        );
         assert!(!doc_memo::active(), "the memo still remembers");
         assert!(!doc.whole());
     });

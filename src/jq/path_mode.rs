@@ -1718,6 +1718,10 @@ pub enum CallMachineEvent {
     /// The machine runs a program it takes over a document read through its index, rather than
     /// materialized, once per such document (#7977 step 9).
     OverDocument,
+    /// A run over a document read through its index materialized the document's root, having
+    /// read or materialized more of it than its share ([`READ_PERMILLE`]), and reads its nodes as
+    /// values from then on (#7977 step 9).
+    Switched,
 }
 
 /// While the call machine is on, have `observer` told of each routing decision and each
@@ -2305,6 +2309,10 @@ pub(crate) trait DocNodes {
     /// The element after `elem` of the array `node`, as the shipped `.[]` steps to it:
     /// `Ok(None)` past the last, or the error it raises at a malformed gap there.
     fn next_element(&self, node: usize, elem: usize) -> Result<Option<usize>, EvalError>;
+    /// The materialized root, once the run materialized it ([`Self::whole`]), and the end of what
+    /// the run remembers of the document ([`Self::begin`]), so that the run that takes it holds
+    /// the only handle to it.
+    fn take_root(&self) -> Result<OwnedValue, EvalError>;
 }
 
 /// The fewest nodes a document the call machine reads through its index holds (#7977 step 9).
@@ -2330,6 +2338,39 @@ pub fn set_call_machine_document_nodes(nodes: usize) {
     DOCUMENT_NODES_LEAST.store(nodes, core::sync::atomic::Ordering::Relaxed);
 }
 
+/// How much of a document a run over it reads through its index before it materializes the
+/// document's root instead, in thousandths of the document's nodes (#7977 step 9, #8251's
+/// review): every node read counts, a leaf, an `INDEX` or an `EACH` over a node and each element
+/// `EACH` hands out. A read through the index costs several times what materializing a node
+/// costs, so a program that reads a large share of the document is cheaper materialized; one that
+/// reads little stays lazy. Past the share the run pays the reads it made and one
+/// materialization, as the materializing machine pays the materialization.
+const READ_PERMILLE: usize = 2;
+
+/// [`READ_PERMILLE`], unless a measurement set another ([`set_call_machine_read_permille`]).
+static READ_PERMILLE_SET: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(READ_PERMILLE);
+
+/// Have a run over a document materialize its root once it has read `permille` thousandths of
+/// the document's nodes through its index ([`READ_PERMILLE`]). The CLI sets it from
+/// `SUCCINCTLY_DEBUG_CALL_MACHINE_READ_PERMILLE`, for measurements and tests.
+#[doc(hidden)]
+pub fn set_call_machine_read_permille(permille: usize) {
+    READ_PERMILLE_SET.store(permille, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Note a run's switch to the materialized document ([`CallMachineEvent::Switched`]).
+pub(crate) fn note_switched() {
+    vm::note(CallMachineEvent::Switched);
+}
+
+/// The reads a run over a document of `nodes` nodes makes through its index before it
+/// materializes the root ([`READ_PERMILLE`]).
+pub(crate) fn read_limit(nodes: usize) -> usize {
+    let permille = READ_PERMILLE_SET.load(core::sync::atomic::Ordering::Relaxed);
+    nodes.saturating_mul(permille) / 1000
+}
+
 /// Run `program` on the document `doc` reads through its index, a program [`route`] gives
 /// [`Route::Interpreter`], handing each output to `on_value` until it answers `false`. The escape
 /// that ended the run, if any, is the shipped evaluator's `Control`.
@@ -2353,20 +2394,45 @@ pub(crate) fn run_program_over(
     let least = DOCUMENT_NODES_LEAST.load(core::sync::atomic::Ordering::Relaxed);
     let large = doc.nodes().is_some_and(|n| n >= least);
     if let Some(machine) = machine.as_ref().filter(|m| large && m.reads_documents()) {
-        // Nothing of the document is the run's to keep: the caller holds its text and index.
+        // Nothing of the document is the run's to keep, the caller holding its text and index,
+        // unless it is run again over the materialized document (below).
         #[cfg(feature = "std")]
-        let _ = kept_document::requested();
+        let keep = kept_document::requested();
         vm::note(CallMachineEvent::OverDocument);
         doc.begin();
-        return with_prelude(|prelude| {
+        let mut restart = false;
+        let control = with_prelude(|prelude| {
             let interp = Interp::new(prelude);
             interp.next_label.set(LabelNumbers::resume(program));
             // The identities a node promoted to an owned value gets (`Vm::node_owned`): those
             // the document's tree would have had.
             interp.key_ids.set(machine.hands_out_keys());
-            let result = vm::run_over(&interp, machine, doc, on_value);
-            LabelNumbers::keep(program, interp.next_label.get());
+            let result = vm::run_over(&interp, machine, doc, on_value, &mut restart);
+            if !restart {
+                LabelNumbers::keep(program, interp.next_label.get());
+            }
             control_of(result)
+        });
+        if !restart {
+            return control;
+        }
+        // The run read past its share of the document before its first output, with no effect:
+        // it is run again over the document it materialized, as the materializing machine runs.
+        let input = match doc.take_root() {
+            Ok(input) => input,
+            // patchcov: coverage tolerate-line reason="unreachable: the run restarts only once the root materialized"
+            Err(e) => return Some(Control::Error(e)),
+        };
+        // Handed to the caller to free with the run's other documents, as the materializing
+        // machine's document is: freed here it cost a fifth of the run.
+        #[cfg(feature = "std")]
+        if keep {
+            return kept_document::run(program, Some(machine.clone()), input, &mut |v| {
+                on_value(DocVal::Owned(v))
+            });
+        }
+        return run_program_with(program, Some(machine.clone()), input, &mut |v| {
+            on_value(DocVal::Owned(v))
         });
     }
     // One that cannot be decoded (a lone surrogate, or nesting past the materializer's 256

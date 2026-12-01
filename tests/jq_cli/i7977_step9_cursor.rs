@@ -507,3 +507,72 @@ fn a_lazy_run_over_a_malformed_document_copies_as_the_shipped_route_8251() -> Re
     assert_eq!((off.0.as_str(), off.2), ("20000\n", 0));
     Ok(())
 }
+
+/// The lines of the document log a run with the switch unset wrote (`document`, `switched`),
+/// with its stdout.
+fn run_logged(filter: &str, file: &Path, dir: &Path) -> Result<(String, Vec<String>)> {
+    let log = dir.join("switch.log");
+    let (output, _) = spawn_with_signal_retry(
+        || {
+            let _ = std::fs::remove_file(&log);
+            let mut command = Command::new(succinctly_bin());
+            command
+                .arg("jq")
+                .arg("-c")
+                .arg(filter)
+                .arg(file)
+                .env("LC_ALL", "C")
+                .env(DOCUMENT_LOG, &log)
+                .env_remove(SWITCH);
+            command
+        },
+        None,
+    )?;
+    let lines = std::fs::read_to_string(&log)
+        .unwrap_or_default()
+        .lines()
+        .map(String::from)
+        .collect();
+    Ok((String::from_utf8(output.stdout)?, lines))
+}
+
+/// A run that reads a share of the document through its index materializes it and runs as the
+/// materializing machine does (#8251's review, `READ_PERMILLE`): a walk of every node switches
+/// (the document log says `switched`), and the acceptance walk, which reads two nodes, and a
+/// `first` down the records, which reads a few, do not. Each answers as
+/// `SUCCINCTLY_CALL_MACHINE=0` does.
+#[test]
+fn a_walk_of_every_node_switches_and_a_sparse_one_does_not_8251() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("users.json");
+    std::fs::write(&file, document())?;
+    for (program, switches) in [
+        (
+            r#"def s: if type == "object" or type == "array" then ([.[] | s] | add) // 0 elif type == "number" then . else 1 end; s"#,
+            true,
+        ),
+        (
+            r#"def s: if type == "object" then (.id // 0) elif type == "array" then (map(s) | add) else 0 end; .users | s"#,
+            true,
+        ),
+        (
+            r#"def s: if type == "object" then (.id // 0) elif type == "array" then (map(s) | add) else 0 end; s"#,
+            false,
+        ),
+        (
+            r#"def f: if type == "array" then first(.[] | f) elif type == "object" then (.users // .) | (if type == "array" then f else . end) else . end; f | .id"#,
+            false,
+        ),
+    ] {
+        let (out, log) = run_logged(program, &file, dir.path())?;
+        assert_eq!(
+            log.first().map(String::as_str),
+            Some("document"),
+            "{program}"
+        );
+        assert_eq!(log.iter().any(|l| l == "switched"), switches, "{program}");
+        let off = run(program, &file, true, dir.path())?;
+        assert_eq!(out, off.0, "{program}");
+    }
+    Ok(())
+}

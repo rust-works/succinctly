@@ -4337,6 +4337,21 @@ fn over_document(filter: &str, text: &str) -> Option<Answer> {
                     outputs.push(v.to_json_jq_preserve());
                     true
                 });
+                if vm.restart {
+                    // As `run_program_over`: run again over the root the run materialized.
+                    assert!(outputs.is_empty(), "{filter}: restarted after an output");
+                    let mut input = doc.take_root().expect("the root materialized");
+                    it.prepare(&program, &mut input);
+                    let mut owned = Vm::new(&it, &code, SHIPPED);
+                    let result = owned.exec(input, &mut |v| {
+                        outputs.push(v.to_json_jq_preserve());
+                        true
+                    });
+                    return Answer {
+                        outputs,
+                        error: answer_error(filter, result),
+                    };
+                }
                 Answer {
                     outputs,
                     error: answer_error(filter, result),

@@ -31,8 +31,9 @@ static DECISION_LOG: OnceLock<PathBuf> = OnceLock::new();
 
 /// A file each run of the machine over a document read through its index, rather than
 /// materialized, appends `document` to (#7977 step 9), while [`SWITCH_ENV`] is on: the tests and
-/// the fuzz harness read it to tell the two apart, which the outputs cannot. A file of its own,
-/// so the readers of [`DECISION_LOG_ENV`] see only decisions and compilations, as before.
+/// the fuzz harness read it to tell the two apart, which the outputs cannot. A run that then
+/// materializes the document, past its read share, appends `switched`. A file of its own, so the
+/// readers of [`DECISION_LOG_ENV`] see only decisions and compilations, as before.
 const DOCUMENT_LOG_ENV: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_DOCUMENT_LOG";
 
 /// The file [`DOCUMENT_LOG_ENV`] named.
@@ -42,6 +43,11 @@ static DOCUMENT_LOG: OnceLock<PathBuf> = OnceLock::new();
 /// fuzz harness, which reach that route with small inputs (`0`: every document); unset, the
 /// library's own (#7977 step 9).
 const DOCUMENT_NODES_ENV: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_DOCUMENT_NODES";
+
+/// The share of a document, in thousandths of its nodes, a run reads through its index before it
+/// materializes the document (`path_mode::set_call_machine_read_permille`), for measurements and
+/// tests; unset, the library's own (#7977 step 9).
+const READ_PERMILLE_ENV: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_READ_PERMILLE";
 
 /// Whether `value`, the content of [`SWITCH_ENV`], turns the machine on: it is on unless the
 /// variable is `0` (#7977 step 6 made it the default).
@@ -70,6 +76,11 @@ pub(super) fn configure() {
         .and_then(|value| value.to_str()?.trim().parse::<usize>().ok())
     {
         path_mode::set_call_machine_document_nodes(nodes);
+    }
+    if let Some(permille) = std::env::var_os(READ_PERMILLE_ENV)
+        .and_then(|value| value.to_str()?.trim().parse::<usize>().ok())
+    {
+        path_mode::set_call_machine_read_permille(permille);
     }
 }
 
@@ -150,6 +161,7 @@ fn event_line(event: CallMachineEvent) -> &'static str {
         CallMachineEvent::Declined => "declined",
         CallMachineEvent::Compiled => "compiled",
         CallMachineEvent::OverDocument => "document",
+        CallMachineEvent::Switched => "switched",
     }
 }
 
@@ -157,7 +169,7 @@ fn event_line(event: CallMachineEvent) -> &'static str {
 /// [`DOCUMENT_LOG`].
 fn note_decision(event: CallMachineEvent) {
     let log = match event {
-        CallMachineEvent::OverDocument => &DOCUMENT_LOG,
+        CallMachineEvent::OverDocument | CallMachineEvent::Switched => &DOCUMENT_LOG,
         _ => &DECISION_LOG,
     };
     let Some(path) = log.get() else {
@@ -199,5 +211,6 @@ mod tests {
         assert_eq!(event_line(CallMachineEvent::Declined), "declined");
         assert_eq!(event_line(CallMachineEvent::Compiled), "compiled");
         assert_eq!(event_line(CallMachineEvent::OverDocument), "document");
+        assert_eq!(event_line(CallMachineEvent::Switched), "switched");
     }
 }
