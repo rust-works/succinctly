@@ -82888,6 +82888,19 @@ fn is_passthrough_target(target: &Expr) -> bool {
     components.is_empty()
 }
 
+/// Whether yq indexes an array with `key` (#8012): yq reads the key's text as an integer, so an
+/// integer, or a computed float with no fraction, names an element, and anything else -- a string,
+/// a document's `1.0`, `null`, a boolean, a container -- is refused (`cannot index array with`).
+fn is_yq_array_index_text(key: &OwnedValue) -> bool {
+    match key {
+        OwnedValue::Int(_) | OwnedValue::NumberLiteral(NumberRepr::Int(_), _) => true,
+        // A computed float prints without a fraction when it has none (`1.5 * 2` is `3`); a
+        // document's `1.0` keeps its spelling, which is not an integer's.
+        OwnedValue::Float(f) => f.is_finite() && f.fract() == 0.0,
+        _ => false,
+    }
+}
+
 /// The shared "#843 (the caller's own trackability context) OR #986 (this
 /// specific branch's own untrackability)" check both
 /// [`resolve_index_expr_sink`] and [`resolve_slice_expr_sink`] run against
@@ -83323,6 +83336,18 @@ fn resolve_index_expr_sink<'a, S: EvalSemantics>(
             // already-successful indexing was ever pushed to `out`. See
             // `untrackable_branch_escape`'s own doc comment for why the two
             // conditions stay merged.
+            //
+            // #8012: yq reads an array's key as an integer's text and refuses one that is not
+            // (`(.l + .m)[.k] = 9` with `.k` a string raises in yq, as `.l[.k] = 9` does), before
+            // it would find that the sum is no path at all; the no-op a computed container
+            // otherwise gets (#4360) must not hide that refusal.
+            if S::TAG == EvalTag::Yq
+                && !(trackable && *branch_trackable)
+                && matches!(target_value, OwnedValue::Array(_))
+                && !is_yq_array_index_text(k)
+            {
+                escape!(EvalError::cannot_index("array", k).into());
+            }
             if let Some(control) =
                 untrackable_branch_escape(trackable, *branch_trackable, k, target_value)
             {
@@ -87328,7 +87353,7 @@ fn is_yq_grammar_subexpr(expr: &Expr, in_key: bool) -> bool {
                 Visit::Found
             }
         }
-        Expr::Var(_) if in_key => Visit::Descend,
+        Expr::Var(_) | Expr::TrackedVar(_) if in_key => Visit::Descend,
         Expr::Identity
         | Expr::Field(_)
         | Expr::Index { .. }
