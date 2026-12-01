@@ -115098,13 +115098,6 @@ impl<'a> YqScalarNode<'a> {
             OwnedValue::String(s) => ("!!str", Cow::Borrowed(s.as_str())),
             OwnedValue::Null => ("!!null", Cow::Borrowed("null")),
             OwnedValue::Bool(b) => ("!!bool", Cow::Borrowed(if *b { "true" } else { "false" })),
-            OwnedValue::SpelledScalar(kind, text) => (
-                match kind {
-                    ScalarKind::Null => "!!null",
-                    ScalarKind::True | ScalarKind::False => "!!bool",
-                },
-                Cow::Borrowed(&**text),
-            ),
             OwnedValue::NumberLiteral(repr, text) => (
                 match repr {
                     NumberRepr::Int(_) => "!!int",
@@ -115120,7 +115113,11 @@ impl<'a> YqScalarNode<'a> {
                 "!!float",
                 Cow::Owned(numeric_display_string::<YqSemantics>(value)),
             ),
-            OwnedValue::Array(_) | OwnedValue::Object(_) => return None,
+            // A document's spelled `null`/bool (ADR-0028): nothing builds one yet, and a value
+            // that lost its spelling is no node to compare.
+            OwnedValue::SpelledScalar(..) | OwnedValue::Array(_) | OwnedValue::Object(_) => {
+                return None
+            }
         };
         Some(Self {
             tag: Cow::Borrowed(tag),

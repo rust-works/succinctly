@@ -227,3 +227,79 @@ fn a_document_sequence_in_place_8262() -> Result<()> {
     }
     Ok(())
 }
+
+/// Verbatim and custom key tags, float keys and literals, and listed collections.
+#[test]
+fn tags_floats_and_collections_8262() -> Result<()> {
+    let doc =
+        "m:\n  !<tag:yaml.org,2002:str> 5: a\n  !<!foo> 7: b\n  1.0: c\n  !!float 1: d\n  k: e\n";
+    for (filter, expected) in [
+        (
+            ".m | omit([\"5\", 7])",
+            "{\"1.0\":\"c\",\"1\":\"d\",\"k\":\"e\"}\n",
+        ),
+        (
+            ".m | omit([1.0])",
+            "{\"5\":\"a\",\"7\":\"b\",\"1\":\"d\",\"k\":\"e\"}\n",
+        ),
+        (
+            ".m | omit([0.5 + 0.5])",
+            "{\"5\":\"a\",\"7\":\"b\",\"1.0\":\"c\",\"k\":\"e\"}\n",
+        ),
+        (
+            ".m | omit([[1], {\"a\": 1}, \"k\"])",
+            "{\"5\":\"a\",\"7\":\"b\",\"1.0\":\"c\",\"1\":\"d\"}\n",
+        ),
+        (
+            ".m | pick([5, \"5\", 7, 1.0])",
+            "{\"5\":\"a\",\"7\":\"b\",\"1.0\":\"c\"}\n",
+        ),
+    ] {
+        let got = run_yq_stdin(filter, doc, JSON)?;
+        assert_eq!(got, (expected.to_string(), 0), "{filter}");
+    }
+    Ok(())
+}
+
+/// A document sequence's alias and collection items match no key; a tagged quoted item is its tag.
+#[test]
+fn document_items_that_are_no_plain_scalar_8262() -> Result<()> {
+    let doc = "x: &a 1\nk: a\n1: b\n2: c\n\"3\": d\nl: [*a, [1], !!int \"2\", \"3\"]\n";
+    for (filter, expected) in [
+        (
+            "omit(.l)",
+            "{\"x\":1,\"k\":\"a\",\"1\":\"b\",\"l\":[1,[1],2,\"3\"]}\n",
+        ),
+        ("pick(.l)", "{\"2\":\"c\",\"3\":\"d\"}\n"),
+    ] {
+        let got = run_yq_stdin(filter, doc, JSON)?;
+        assert_eq!(got, (expected.to_string(), 0), "{filter}");
+    }
+    Ok(())
+}
+
+/// The comment-keeping route skips a listed collection, and an alias key matches nothing.
+#[test]
+fn the_comment_keeping_route_skips_what_matches_no_key_8262() -> Result<()> {
+    for (doc, filter, expected) in [
+        (
+            "k: a # ck\n\"3\": d # c3\n",
+            "pick([[\"x\"], \"k\", 3])",
+            "k: a # ck\n",
+        ),
+        (
+            "a: &x k # ca\n*x : v # cv\nb: 1 # cb\n",
+            "omit([\"b\"])",
+            "a: &x k # ca\n*x : v # cv\n",
+        ),
+        (
+            "a: &x k # ca\n*x : v # cv\nb: 1 # cb\n",
+            "omit([\"k\"])",
+            "a: &x k # ca\n*x : v # cv\nb: 1 # cb\n",
+        ),
+    ] {
+        let got = run_yq_stdin(filter, doc, &[])?;
+        assert_eq!(got, (expected.to_string(), 0), "{filter}");
+    }
+    Ok(())
+}
