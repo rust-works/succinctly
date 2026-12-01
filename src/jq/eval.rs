@@ -1396,6 +1396,70 @@ pub(crate) mod yq_write_rhs {
     }
 }
 
+/// The right sides of the writes in an update filter positioned at its target, as written (#8059):
+/// [`position_update_filter`] rewrites `key` into a literal, which would re-emit after an empty
+/// stage on a plain `=` right side ([`collect_rhs_outputs`]), where the `key` as written reads the
+/// empty context and yields nothing (`with(.a; . = (select(false) | key))` leaves `a` alone in yq).
+/// Each entry is the address of a right side in the positioned filter and that right side as
+/// written; the positioned filter outlives the scope, so an address names one right side.
+#[cfg(feature = "std")]
+pub(crate) mod yq_positioned_rhs {
+    use super::{Expr, Rc, Vec};
+    use std::cell::RefCell;
+
+    thread_local! {
+        static WRITTEN: RefCell<Vec<(usize, Rc<Expr>)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Drops the entries its scope added, however the evaluation ends.
+    #[must_use]
+    pub(crate) struct Guard(usize);
+
+    /// Adds `entries` for the caller's scope.
+    pub(crate) fn enter(entries: Vec<(usize, Rc<Expr>)>) -> Guard {
+        WRITTEN.with(|written| {
+            let mut written = written.borrow_mut();
+            let len = written.len();
+            written.extend(entries);
+            Guard(len)
+        })
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            WRITTEN.with(|written| written.borrow_mut().truncate(self.0));
+        }
+    }
+
+    /// `value` as written, when it is the right side of a write in a positioned filter.
+    pub(crate) fn as_written(value: &Expr) -> Option<Rc<Expr>> {
+        let at = core::ptr::from_ref(value) as usize;
+        WRITTEN.with(|written| {
+            written
+                .borrow()
+                .iter()
+                .rev()
+                .find(|(address, _)| *address == at)
+                .map(|(_, expr)| Rc::clone(expr))
+        })
+    }
+}
+
+#[cfg(not(feature = "std"))]
+pub(crate) mod yq_positioned_rhs {
+    use super::{Expr, Rc, Vec};
+
+    pub(crate) struct Guard;
+
+    pub(crate) fn enter(_entries: Vec<(usize, Rc<Expr>)>) -> Guard {
+        Guard
+    }
+
+    pub(crate) fn as_written(_value: &Expr) -> Option<Rc<Expr>> {
+        None
+    }
+}
+
 /// The right side of a yq assignment, already evaluated over the whole `--eval-all` document list
 /// (#7137).
 ///
@@ -45061,13 +45125,18 @@ fn collect_rhs_outputs<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // stage that re-emits is the first one whose input was empty, as in a pipe
     // ([`yq_reemit_after_empty_stage`]): `.x = ([.a[]] | select(length == 0))` over `a: [1]`
     // leaves the head's `[...]` alone and writes `null`.
+    // #8059: inside an update positioned at its target, which stages may re-emit is asked of the
+    // right side as written, where a `key` is not the literal it became, as the `|=` route does
+    // (`eval_owned_multi_first_as`): `with(.a; . = (select(false) | key))` writes nothing.
     if S::READ_ONLY_ABSENT_KEY_IS_EMPTY && query_result_is_empty(&evaluated) {
-        let reemit = yq_reemit_after_empty_stage(value_expr, &mut |prefix| {
-            query_result_yields(&match vivified {
-                Some(doc) => eval_owned_input::<W, S>(prefix, doc, optional, Reentry::REBUILT),
-                None => eval_single::<W, S>(prefix, input.clone(), optional),
-            })
-        });
+        let as_written = yq_positioned_rhs::as_written(value_expr);
+        let reemit =
+            yq_reemit_after_empty_stage_as(value_expr, as_written.as_deref(), &mut |prefix| {
+                query_result_yields(&match vivified {
+                    Some(doc) => eval_owned_input::<W, S>(prefix, doc, optional, Reentry::REBUILT),
+                    None => eval_single::<W, S>(prefix, input.clone(), optional),
+                })
+            });
         if let Some(reemit) = reemit {
             evaluated =
                 eval_owned_input::<W, S>(&reemit, &OwnedValue::Null, optional, Reentry::REBUILT)
@@ -49422,6 +49491,58 @@ fn position_update_filter<S: EvalSemantics>(
     .map(Some)
 }
 
+/// The entries of [`yq_positioned_rhs`] for `positioned`, which is `written` positioned at its
+/// target ([`position_update_filter`]): for each write in `written` whose right side reads path
+/// context, the address of that right side in `positioned` and a copy of it as written.
+///
+/// The rewrite replaces each read by one node and keeps every other node, so a right side is the
+/// node at the same pre-order index in both. Where the two walks do not line up (a computed
+/// `parent(n)` resolved to several nodes), no entry is made, and the write decides on the
+/// positioned right side as before.
+fn positioned_write_rhs(positioned: &Expr, written: &Expr) -> Vec<(usize, Rc<Expr>)> {
+    let mut rhs_addresses: Vec<usize> = Vec::new();
+    let mut found: Vec<(usize, Rc<Expr>)> = Vec::new();
+    let mut index = 0usize;
+    any_subexpr(written, &mut |e| {
+        if rhs_addresses.contains(&(core::ptr::from_ref(e) as usize)) {
+            found.push((index, Rc::new(e.clone())));
+        }
+        if let Expr::Assign { value, .. }
+        | Expr::CompoundAssign { value, .. }
+        | Expr::AlternativeAssign { value, .. } = e
+        {
+            if needs_path_context(value) {
+                rhs_addresses.push(core::ptr::from_ref(&**value) as usize);
+            }
+        }
+        index += 1;
+        false
+    });
+    if found.is_empty() {
+        return found;
+    }
+    let written_len = index;
+    let mut index = 0usize;
+    let mut next = 0usize;
+    let mut entries: Vec<(usize, Rc<Expr>)> = Vec::new();
+    any_subexpr(positioned, &mut |e| {
+        if let Some((at, rhs)) = found.get(next) {
+            if *at == index {
+                if core::mem::discriminant(e) == core::mem::discriminant(&**rhs) {
+                    entries.push((core::ptr::from_ref(e) as usize, Rc::clone(rhs)));
+                }
+                next += 1;
+            }
+        }
+        index += 1;
+        false
+    });
+    if index != written_len {
+        entries.clear();
+    }
+    entries
+}
+
 /// Update a value at a path by applying a filter.
 ///
 /// Returns whether a real value reached `root` (#1877/#1894): `false` only
@@ -49528,6 +49649,13 @@ fn update_root_with_filter<S: EvalSemantics>(
     let _write_rhs = yq_write_rhs::enter();
     let positioned = position_update_filter::<S>(filter_expr, pos)?;
     let as_written = positioned.is_some().then_some(filter_expr);
+    // #8059: the writes inside the filter decide their empty-stage re-emit as written too.
+    let _positioned_rhs = match (&positioned, as_written) {
+        (Some(positioned), Some(written)) if S::TAG == EvalTag::Yq => Some(
+            yq_positioned_rhs::enter(positioned_write_rhs(positioned, written)),
+        ),
+        _ => None,
+    };
     let filter_expr = positioned.as_ref().unwrap_or(filter_expr);
     let run = || eval_owned_multi_first_as::<S>(filter_expr, as_written, root, reentry);
     let output = match pos {
