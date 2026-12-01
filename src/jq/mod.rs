@@ -170,6 +170,10 @@ pub use eval_generic::computed_int_tag;
 // #8180: the yq CLI driver asks a metadata write behind stages that keep an empty list empty.
 #[doc(hidden)]
 pub use eval_generic::{yq_keeps_empty_list, yq_navigates_only};
+// #8057: the CLI driver admits a fold that a one-document run writes as a whole.
+#[cfg(feature = "std")]
+#[doc(hidden)]
+pub use eval::{enter_yq_fold_target_scope, YqFoldTargetScope};
 // #8174: the CLI driver decides once per program whether `with_entries` over an alias may raise.
 #[doc(hidden)]
 pub use eval::{enter_alias_refusal_scope, AliasRefusalScope};

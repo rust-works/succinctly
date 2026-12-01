@@ -59277,9 +59277,13 @@ fn resolve_node_sink<'a, S: EvalSemantics>(
             patterns,
             init,
             update,
-        } if yq_fold_update_returns_a_node::<S>(patterns, update) => resolve_yq_fold_node::<S>(
-            expr, input, patterns, init, update, value, trackable, snapshot, frame, keep, sink,
-        ),
+        } if yq_fold_update_returns_a_node::<S>(patterns, update)
+            && yq_fold_target_admitted(expr) =>
+        {
+            resolve_yq_fold_node::<S>(
+                expr, input, patterns, init, update, value, trackable, snapshot, frame, keep, sink,
+            )
+        }
         Expr::Reduce {
             input,
             patterns,
@@ -79316,6 +79320,65 @@ fn resolve_yq_fold_without_accumulators<S: EvalSemantics>(
     }
 }
 
+#[cfg(feature = "std")]
+std::thread_local! {
+    /// The fold [`enter_yq_fold_target_scope`] admitted (#8057).
+    static YQ_FOLD_TARGET: core::cell::RefCell<Option<Expr>> = const { core::cell::RefCell::new(None) };
+}
+
+/// The fold a yq program writes as a whole (#8057): `del(F)` or `F = LITERAL`, with only
+/// parentheses around `F`, the program and the literal. yq writes such a node with the bytes a
+/// plain path to it gives; anything around the fold (a comma, a pipe, `|=`, a compound operator,
+/// a computed right side) can differ from yq in what it writes or how, so it is not admitted.
+fn yq_whole_fold_target(program: &Expr) -> Option<&Expr> {
+    let target = match unwrap_paren(program) {
+        Expr::Builtin(Builtin::Del(target)) => target,
+        Expr::Assign { path, value } if matches!(unwrap_paren(value), Expr::Literal(_)) => path,
+        _ => return None,
+    };
+    let fold = unwrap_paren(target);
+    matches!(fold, Expr::Reduce { .. }).then_some(fold)
+}
+
+/// Admit `program`'s fold as a write target until the returned guard is dropped (#8057): the
+/// yq driver enters it for a run that reads exactly one document from one source, where the
+/// program is `del(F)` or `F = LITERAL` for a fold `F` (see [`resolve_yq_fold_node`]). Every
+/// other fold, and every fold outside the scope, keeps the answer it had. The fold is matched
+/// by its text, not its address, since the driver runs a copy of the program; no fold inside
+/// `F` can equal `F`, so only the whole target matches.
+///
+/// The setting belongs to the calling thread, as the file-names table does.
+#[cfg(feature = "std")]
+#[must_use = "the scope ends when the guard is dropped"]
+pub fn enter_yq_fold_target_scope(program: &Expr) -> YqFoldTargetScope {
+    let fold = yq_whole_fold_target(program).cloned();
+    YqFoldTargetScope(YQ_FOLD_TARGET.with(|target| target.replace(fold)))
+}
+
+/// The scope [`enter_yq_fold_target_scope`] opens; dropping it closes the scope.
+#[cfg(feature = "std")]
+pub struct YqFoldTargetScope(Option<Expr>);
+
+#[cfg(feature = "std")]
+impl Drop for YqFoldTargetScope {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        YQ_FOLD_TARGET.with(|target| *target.borrow_mut() = previous);
+    }
+}
+
+/// Whether `fold` is the fold [`enter_yq_fold_target_scope`] admitted (#8057).
+#[cfg(feature = "std")]
+fn yq_fold_target_admitted(fold: &Expr) -> bool {
+    YQ_FOLD_TARGET.with(|target| target.borrow().as_ref() == Some(fold))
+}
+
+/// Without `std` there is no scope to enter, so no fold is admitted.
+#[cfg(not(feature = "std"))]
+fn yq_fold_target_admitted(_fold: &Expr) -> bool {
+    false
+}
+
 /// Whether a fold in path position is a yq `ireduce` whose UPDATE hands back a node unchanged
 /// (#8057): `.`, the accumulator itself, or the loop variable `$x`. Only these are routed to
 /// [`resolve_yq_fold_node`]; every other fold keeps [`resolve_reduce`]'s answer.
@@ -79330,13 +79393,15 @@ fn yq_fold_update_returns_a_node<S: EvalSemantics>(patterns: &[Pattern], update:
 
 /// A yq fold used as a path whose UPDATE hands back a node (#8057). yq's `reduceOperator`
 /// (`pkg/yqlib/operator_reduce.go`, v4.53.3) answers the nodes its last UPDATE returned, and
-/// `del`, `=`, `|=` and the compound operators write those nodes wherever they sit:
-/// `del(.[] as $x ireduce (.a; .))` deletes `.a` and `(.[] as $x ireduce (0; $x)) = 9` writes the
-/// source's last node. So an UPDATE of `.` ends on INIT's nodes, and one of `$x` on the source's
-/// last node, or INIT's over an empty source.
+/// `del` and `=` write those nodes wherever they sit: `del(.[] as $x ireduce (.a; .))` deletes
+/// `.a` and `(.[] as $x ireduce (0; $x)) = 9` writes the source's last node. So an UPDATE of `.`
+/// ends on INIT's nodes, and one of `$x` on the source's last node, or INIT's over an empty
+/// source.
 ///
-/// Proven only where every step of the source and INIT reaches a node that exists
-/// ([`yq_fold_walk`]): yq's fold navigates with the write's auto-create on, so a missing key,
+/// Taken only for the fold [`enter_yq_fold_target_scope`] admitted: the whole target of a
+/// `del(F)` or `F = LITERAL` program in a run of one document from one source, where yq's bytes
+/// are a plain path's. Proven only where every step of the source and INIT reaches a node that
+/// exists ([`yq_fold_walk`]): yq's fold navigates with the write's auto-create on, so a missing key,
 /// an index past the end or `.[]` on `null` adds a node to the document
 /// (`(.c[] as $x ireduce (.a; .)) = 9` also writes `c: []`), which no path here describes. Not
 /// in a document with an alias or a `<<` merge ([`alias_identity::installed`]), where yq writes

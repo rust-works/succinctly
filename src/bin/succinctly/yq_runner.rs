@@ -1251,6 +1251,10 @@ thread_local! {
     /// `-i` over several files writes every result to the first and leaves a file alone when a
     /// later one fails to read, where `succinctly yq` writes each file before reading the next.
     static NO_WRAPPED_EMPTY_LINE: Cell<bool> = const { Cell::new(false) };
+    /// Whether this run reads at most one source and evaluates each document on its own: stdin
+    /// or one file, without `--eval-all`, `--slurp`, `-n` or `--split-exp` (#8057,
+    /// [`fold_target_scope`]).
+    static ONE_SOURCE_RUN: Cell<bool> = const { Cell::new(false) };
 }
 
 /// [`empty_input_reads_as`] for the code that reads an input to evaluate it: it records that the
@@ -3329,6 +3333,8 @@ fn evaluate_yaml_direct_filtered(
                     })
                     .map(|(_, (cursor, _))| cursor),
             );
+            // #8057: a fold this one-document run writes as a whole.
+            let _fold_target = fold_target_scope(&docs, expr);
             while let Some((cursor, rest)) = docs.uncons_cursor() {
                 // Check if this document should be evaluated
                 let should_eval = match doc_filter {
@@ -15393,6 +15399,22 @@ fn resolve_positionals(args: &mut YqCommand) {
 }
 
 /// Get input files from arguments.
+/// #8057: admit the fold a program writes as a whole (`del(F)`, `F = LITERAL`) while `docs`, the
+/// documents of a run that reads at most one source ([`ONE_SOURCE_RUN`]), hold exactly one,
+/// until the returned guard is dropped. yq writes such a fold's node with the bytes a plain path
+/// to it gives; a run over several documents or files keeps the answer it had for all of them,
+/// as a document whose fold is not proven would answer differently from yq beside the others.
+fn fold_target_scope<W: AsRef<[u64]> + Clone>(
+    docs: &succinctly::yaml::YamlElements<'_, W>,
+    program: &Expr,
+) -> Option<jq::YqFoldTargetScope> {
+    let one_document = docs
+        .uncons_cursor()
+        .is_some_and(|(_, rest)| rest.uncons_cursor().is_none());
+    (ONE_SOURCE_RUN.with(Cell::get) && one_document)
+        .then(|| jq::enter_yq_fold_target_scope(program))
+}
+
 fn get_input_files(args: &YqCommand) -> Vec<String> {
     // When --from-file is used, the 'filter' field becomes the first input file
     // because the filter comes from a file instead of command line
@@ -15868,6 +15890,15 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     // each per-file loop below picks its own entry.
     EMPTY_DOCUMENT_RUN.with(|run| run.set(false));
     NO_WRAPPED_EMPTY_LINE.with(|cell| cell.set(args.inplace));
+    ONE_SOURCE_RUN.with(|cell| {
+        cell.set(
+            input_files.len() <= 1
+                && !args.eval_all
+                && !args.slurp
+                && !args.null_input
+                && args.split_exp.is_none(),
+        );
+    });
     let _file_names_scope = jq::enter_file_names_scope(if args.null_input {
         Vec::new()
     } else if input_files.is_empty() {
@@ -17150,6 +17181,8 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             // Output each document using M2 streaming
             match root.value() {
                 YamlValue::Sequence(mut docs) => {
+                    // #8057: a fold this one-document run writes as a whole (`fold_target_scope`).
+                    let _fold_target = fold_target_scope(&docs, &program.expr);
                     while let Some((cursor, rest)) = docs.uncons_cursor() {
                         // Apply --doc filter if specified
                         let should_process = args
@@ -17366,6 +17399,8 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
 
                 match root.value() {
                     YamlValue::Sequence(mut docs) => {
+                        // #8057: a fold this one-document run writes as a whole (`fold_target_scope`).
+                        let _fold_target = fold_target_scope(&docs, &program.expr);
                         while let Some((cursor, rest)) = docs.uncons_cursor() {
                             // Apply --doc filter if specified
                             let should_process = args
@@ -18333,6 +18368,8 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
 
                     match root.value() {
                         YamlValue::Sequence(mut docs) => {
+                            // #8057: a fold this one-document run writes as a whole (`fold_target_scope`).
+                            let _fold_target = fold_target_scope(&docs, &program.expr);
                             while let Some((cursor, rest)) = docs.uncons_cursor() {
                                 let should_process = args
                                     .document
