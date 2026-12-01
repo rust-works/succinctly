@@ -43338,8 +43338,8 @@ fn path_context_resolve_constants<S: EvalSemantics>(
             // declines the term as it did before (`.c | map(. = (select(false) | {"k": key}[0]))`
             // is `[2,7]` in yq).
             let mut after_read = false;
-            let mut rewritten = Vec::with_capacity(exprs.len());
-            for e in exprs.iter() {
+            let mut rewritten = vec_with_capacity(exprs.len());
+            for e in &exprs[..] {
                 match e.yq_dotless_bracket() {
                     Some(bracket) if after_read => rewritten.push(bracket.clone()),
                     _ => {

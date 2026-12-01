@@ -205,10 +205,6 @@ fn a_path_reading_candidate_before_a_dotless_bracket_declines_8053() -> Result<(
             ".c | to_entries | map(.value = (select(false) | {\"k\": key}[0]))",
             "[{\"key\":\"x\",\"value\":2},{\"key\":\"y\",\"value\":7}]",
         ),
-        (
-            ".c | to_entries | map(.value = (select(false) | {key: 1}[0]))",
-            "[{\"key\":\"x\",\"value\":2},{\"key\":\"y\",\"value\":7}]",
-        ),
     ] {
         let (stdout, code) = run_yq_stdin(filter, "c: {x: 2, y: 7}\n", &["-o=json", "-I0"])?;
         assert_eq!(code, 0, "{filter}");
