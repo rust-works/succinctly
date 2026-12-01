@@ -1609,6 +1609,21 @@ Three things differ.
   `env(X) | document_index` over three documents is `0 0 0` in yq and `0 1 2` here, and `env(X) | filename` is empty in yq and the file's name here: the node reads the document it was evaluated over, as a literal's node does ([#7180](https://github.com/rust-works/succinctly/issues/7180)).
   No `---` is written between the values either way.
 
+### The presentation of an `env(NAME)` value ([#8009](https://github.com/rust-works/succinctly/issues/8009))
+
+yq decodes the variable through the decoder `load` reads a file with, so the node keeps the style, comments, tag and anchor it was written with: `X='{b: 1}'` prints `{b: 1}`.
+`succinctly yq` replays that where the node is the whole result or a stage of a pipe, and where `.a = env(X)` or `.a |= env(X)` writes it under a chain of fields; such a write drops the node's head comment, as yq's does.
+Elsewhere the value prints in block style, as an owned value does ([#7243](https://github.com/rust-works/succinctly/issues/7243)):
+- `env(X)` inside a construction, an operator or a function body: `[env(X)]` is `- b: 1` here and `- {b: 1}` in yq, and `map_values(env(X))` writes block mappings.
+- A write over a node with comments, an anchor, a tag or a quoted style of its own: yq keeps its line comment (`a: {b: 1} # old` over `a: 1 # old`), and this replay does not follow such a node.
+- A written value with a foot comment, which yq prints as `a: {b: 1,}` with the comment below, and a tag over a node of the same kind (`!!map {b: 1}` over a mapping).
+- A value that starts with `---`, which yq prints before the node.
+- A value with an anchor or an alias (`&`, `*` anywhere in the text): yq keeps `&a` on the node, and a replayed `*a` could outlive a later write that replaced the value it names.
+- A block value with a comment: the tree gives a comment above a block collection to its first entry, where yq drops it once the node is written or read into.
+- A filter that adds or merges (`+`, `*`, `+=`, `*=`) or loads anywhere beside `env(X)`: yq's `+` and `*` build a new node in block style (`env(X) | . + {"z": 1}` with `X='{}'` is `z: 1`), so the replay is not taken there even where the two agree.
+- A write that creates mappings on its path (`.n.m = env(X)` over a document without `n`), except over a null input (`-n`).
+- A merge key in the value (`{<<: {m: 1}, b: 2}`), whose merge is expanded here and kept as `!!merge <<:` in yq.
+
 ### `now` reads the clock once for its whole context ([#8007](https://github.com/rust-works/succinctly/issues/8007))
 
 yq's `nowOp` returns one new node for the nodes it is given, as `envOperator` does, so `[.x[] | now] | length` is `1`, `select(false) | now` is one value, several documents print one value each with no `---` between them, and `--eval-all` prints one in all.
@@ -3231,7 +3246,12 @@ yq's env readers and `now` build a node of their own whatever their input, as a 
 A comma after a fan-out is still run per member here, where yq runs it once over the whole list (rule 1 of [#2451](https://github.com/rust-works/succinctly/issues/2451)), so `del(.c[] | (env(X), .))` and `del(.c[] | (1, .))` on `c: [hi, x]` stop at the second parentless target and leave `c: [hi]`, where yq deletes both members (`c: []`): the safe direction, deleting less than yq.
 A target that ends in a constant its earlier stages left with nothing to run over is still one parentless node in yq, as a pipe's empty context list answers it once (see "A pipe's empty context list" below), so it stops the walk too ([#8021](https://github.com/rust-works/succinctly/issues/8021), `tests/yq_cli/i8021.rs`): `del(.a, (.e[] | 1))` with `e: []` deletes nothing, and `del(.a, (.e[] | 1), .b)` deletes `.b` only.
 That holds for a last stage that is a literal, a collection, an object of constants, `{}`, `env(NAME)`, `strenv(NAME)` or `now`, in a target of the `del()` call's own comma list.
-Other stages yq answers once there (`"x\(.)"`, `1 + 1`, `(1, .x)`, a binding) and such a target nested inside another pipe still yield no target here, so `del(.a, (.e[] | 1 + 1))` deletes `.a`, where yq keeps it.
+The other last stages yq answers once there stop it too when the target answers something as a value ([#8267](https://github.com/rust-works/succinctly/issues/8267), `tests/yq_cli/i8267.rs`): a string interpolation, an operator over such stages (`1 + 1`, `1 == 1`), a comma of them and navigation (`(1, .x)`), a binding's body or its variable bound to such a stage (`. as $x | 1`, `1 as $x | $x`), and any of these behind a trailing `select`, so `del(.a, (.e[] | "x\(.)"))` and `del(.a, (.e[] | 1 | select(true)))` delete nothing.
+`.e[] | 1 | select(false)` answers nothing in yq either, and stops nothing.
+A target that is neither a path nor a parentless value may stand in such a list when it answers nothing (`.zz[] | $v` with `.zz` missing); one that answers something keeps the old route.
+Such a list still refuses an untracked branch another target yields, as before: `del(.a, (.e[] | "x\(.)"), (.c[] | [.]))` raises `Invalid path expression`, where yq deletes `.c`'s members (it builds `[.]` in each member's slot).
+A variable after an empty stage is not taken: yq answers the bound node, which keeps its parent when it was bound to a path (`.b as $v | del(.a, (.e[] | $v))` deletes `.a` and `.b` in yq, and still refuses with `Invalid path expression` here), and `"q" as $v | del(.a, (.e[] | $v))` keeps `.a` in yq and deletes it here.
+A comma inside another pipe is not split into targets, so it gets no stop here: with `top: {a: 1, e: []}`, yq's `del(.top | (.a, (.e[] | 1)))` deletes nothing.
 A pipe of navigation that ends in `tostring`, `length`, `not`, `@json`, `tojson` or `type` deletes the navigation, as
 yq's derived value keeps its source's slot (`del(.b | tostring)` deletes `.b`, `del(.arr[] |
 tostring)` empties `.arr`, [#4476](https://github.com/rust-works/succinctly/issues/4476)): those
@@ -8031,7 +8051,10 @@ A plain copy (`.b = .a`), `pick` and `omit` keep it since [#5257](https://github
 A key of the wrong kind for the node (`omit(["a"])` over a sequence, `omit([0])` over a mapping with string keys) matches nothing and the node comes through whole, as in yq.
 Only an `omit` that runs on the document itself (the whole filter, or the first stage of its pipe) keeps the presentation: `.b | omit(["x"])` and a document over 1 MiB print the plain block YAML, as before.
 Still divergent: a head comment after a `---` marker goes with the first key when that key is omitted (`---` / `# head` / `a: 1` / `b: 2` with `omit(["a"])`), where yq keeps it with the document; `pick` does the same.
-Still divergent: yq reads an integer key as the text of a mapping key (`1: a` / `2: b` with `omit([1])` is `2: b`), which `omit` and `pick` here match only for a string key.
+Since [#8262](https://github.com/rust-works/succinctly/issues/8262) `omit` and `pick` match a mapping key as yq does, by its tag and its text: `1: a` / `2: b` with `omit([1])` is `2: b`, and `omit(["1"])` matches only a quoted or `!!str` key.
+Still divergent: a mapping rebuilt before the `omit` or `pick` runs (after a write, under `|=` or `--eval-all`) has lost its keys' quoting, so there a string still matches every key with its text and nothing else matches.
+Still divergent: a mapping that holds a `<<` key (quoted or not), an alias key, a collection key or a custom-tagged key whose text reads as more than a scalar (`!foo "a: b"`) keeps the string match.
+Still divergent: a list a computation builds from the document (`keys | .[1:]`, `.l[1:]`, `[.a, .b]`) holds items that lost their tags, so it keeps the string match too: a string matches every key with its text and anything else matches none.
 A copy made through a variable (`. as $v | {"z": $v}`), a recursive merge over it (`. *d {"a": "n"}`) and a slice (`.[0:1]`) carry no such comment, where yq keeps it ([#5003](https://github.com/rust-works/succinctly/issues/5003)).
 
 `pick` copies the document's nodes, so what it keeps is printed as written: trailing comments, flow style, quoting, anchors, tags, a key's own quoting and comment, and the document's head comment.
@@ -8044,7 +8067,7 @@ Still different:
 - **A document opened by `---` over a comment line** (`---` / `# h` / `a: 1` / `b: ...`) with a later entry picked: yq keeps `# h` under the marker, this build prints the marker alone.
 - **A picked alias whose anchor is not picked** (`pick(["d"])` over `c: &k {z: 1}` / `d: *k`) prints the resolved mapping here and `d: *k` in yq, which then cannot resolve the alias (the anchor soundness rule).
 - **A picked mapping that holds a merge key** (`c:` / `  <<: *x`) prints the merged members here and `!!merge <<: *x` in yq ([#4954](https://github.com/rust-works/succinctly/issues/4954)).
-- **A key listed twice** (`pick(["a", "a"])`) prints the entry once here and twice in yq, which a mapping cannot hold.
+- **A key listed twice** (`pick(["a", "a"])`) prints the entry twice, as yq does since [#8262](https://github.com/rust-works/succinctly/issues/8262), but without its comments, which yq keeps on both.
 - **A `pick` that is not the whole filter** (`.. | pick(...)`, `.c = pick(...)`, `{"z": pick(...)}`, `.[] | pick(...)`) and a pick over a computed value carry no presentation: the replay reads the document, not a computed value.
 - **A document past 1 MiB**: the replay converts the whole document with its comments, where the plain route reads only what is picked (2.7x the time and 3x the memory on a 10 MB document), so a larger one prints the result without the kept nodes' comments and styles, as before.
 
