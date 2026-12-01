@@ -6812,24 +6812,25 @@ struct ReplayOrigin {
 impl ReplayOrigin {
     /// The origin of `tree`, the replayed tree, read from `sources`.
     fn new(sources: &[ResultWithComments], tree: &CommentTree) -> Self {
+        // A name declared a second time stands for no one value.
+        fn put(was: &mut HashMap<String, Option<OwnedValue>>, name: &str, value: OwnedValue) {
+            was.entry(name.to_string())
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(value));
+        }
         fn note(
             value: &OwnedValue,
             tree: &CommentTree,
             was: &mut HashMap<String, Option<OwnedValue>>,
         ) {
-            let mut put = |name: &str, value: OwnedValue| {
-                was.entry(name.to_string())
-                    .and_modify(|slot| *slot = None)
-                    .or_insert(Some(value));
-            };
             if let Some(name) = tree.declared_anchor() {
-                put(name, value.clone());
+                put(was, name, value.clone());
             }
             match value {
                 OwnedValue::Object(fields) => {
                     for (key, field) in fields.iter() {
                         if let Some(name) = tree.key_anchor(key) {
-                            put(name, OwnedValue::string(key.as_str()));
+                            put(was, name, OwnedValue::string(key.as_str()));
                         }
                         note(field, tree.field(key), was);
                     }
