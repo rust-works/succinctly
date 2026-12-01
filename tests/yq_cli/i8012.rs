@@ -42,8 +42,7 @@ const NO_OPS: &[&str] = &[
     "(.a + .b)[.t] = 9",
     "del({\"x\": 1}[.k])",
     "(.i + 1)[.k] = 9",
-    // A number key on a mapping and a key it lacks find no node.
-    "(.a + .b)[.i].z = 9",
+    // A key the mapping lacks finds no node.
     "(.a + .b)[.s] = 9",
     // Past a step that finds no node a static target keeps its no-op.
     "del((.a + .b).nokey[-5])",
@@ -189,10 +188,10 @@ fn computed_key_write_keeps_yq_refusals_8012() -> Result<()> {
 
 /// Shapes that keep the refusal they had: a `?` on the step, a key that fans out, a literal array
 /// as the container (as its static form does), a `null` key on a mapping (yq reads a missing key's
-/// `null` as every value), a negative index into a scalar, `--eval-all`, where yq reads a computed
-/// container across the documents, and any update (`|=`, `+=`). yq answers the unchanged document
-/// for the first five and the updates with a constant or a number right side here, and raises for
-/// `(.l + .m)[.k] |= 9`.
+/// `null` as every value), a negative index into a scalar, a step past one that finds no node,
+/// `--eval-all`, where yq reads a computed container across the documents, and any update (`|=`,
+/// `+=`). yq answers the unchanged document for the first seven and the updates with a constant or
+/// a number right side here, and raises for `(.l + .m)[.k] |= 9`.
 #[test]
 fn computed_key_write_still_refused_8012() -> Result<()> {
     for filter in [
@@ -202,6 +201,7 @@ fn computed_key_write_still_refused_8012() -> Result<()> {
         "[1,2][.i] = 9",
         "(.a + .b)[.nul] = 9",
         "(.a + .b)[.k][-5] = 9",
+        "(.a + .b)[.i].z = 9",
         "(.a + .b)[.k] |= 9",
         "(.a + .b)[.k] += 9",
         "(.l + .m)[.i] |= 9",
