@@ -18,11 +18,12 @@ use succinctly::jq::document::{
 };
 use succinctly::jq::escape::AsciiEscapeWriter;
 use succinctly::jq::eval_generic::{
-    check_nesting_depth, depth_guard_panic_message, eval_with_cursor_using, is_quoted_string_style,
-    to_owned as generic_to_owned, to_owned_cursor as generic_to_owned_cursor,
-    to_owned_with_comments, to_owned_with_comments_pruned, to_owned_yaml_cursor, validate_cursor,
-    AnchorMark, CommentTree, GenericResult, LazyElem, NodeMeta, ObjectBuilder, SilentKind,
-    KEY_STYLE_STRING, VALUE_STYLE_STRING,
+    check_nesting_depth, depth_guard_panic_message, eval_each_with_cursor_using,
+    eval_with_cursor_using, is_quoted_string_style, to_owned as generic_to_owned,
+    to_owned_cursor as generic_to_owned_cursor, to_owned_with_comments,
+    to_owned_with_comments_pruned, to_owned_yaml_cursor, validate_cursor, AnchorMark, CommentTree,
+    GenericResult, LazyElem, NodeMeta, ObjectBuilder, SilentKind, KEY_STYLE_STRING,
+    VALUE_STYLE_STRING,
 };
 use succinctly::jq::stream::StreamFailure;
 use succinctly::jq::{
@@ -3257,6 +3258,18 @@ fn evaluate_yaml_direct_filtered(
             let mut doc_results = Vec::new();
             let mut local_idx = 0;
             let errors_before = sink.program_error_count();
+            // #8244: the documents this run evaluates, for whether each takes the node-by-node route.
+            let _route = close_filtering_nav_route_unless_all(
+                expr,
+                need_comments,
+                std::iter::successors(docs.uncons_cursor(), |(_, rest)| rest.uncons_cursor())
+                    .enumerate()
+                    .filter(|(i, _)| match doc_filter {
+                        Some((target_doc, global_offset)) => global_offset + i == target_doc,
+                        None => true,
+                    })
+                    .map(|(_, (cursor, _))| cursor),
+            );
             while let Some((cursor, rest)) = docs.uncons_cursor() {
                 // Check if this document should be evaluated
                 let should_eval = match doc_filter {
@@ -10953,12 +10966,62 @@ fn split_trailing_static_nav(expr: &Expr) -> Option<(Expr, Expr, Vec<TreeStep<'_
 /// document's route cannot give it (`is_alias_sensitive_assign` takes no navigation stage).
 /// The rest must itself be a presentation-preserving write.
 fn split_leading_static_nav(expr: &Expr) -> Option<(Expr, Expr, Vec<TreeStep<'_>>)> {
+    let (nav, rest) = split_leading_nav_then_write(
+        expr,
+        &|stage| static_nav_steps(stage).is_some_and(|steps| !steps.is_empty()),
+        &reads_node_context,
+    )?;
+    let steps = nav
+        .iter()
+        .filter_map(|stage| static_nav_steps(stage))
+        .flatten()
+        .collect();
+    Some((pipe_of(&nav), rest, steps))
+}
+
+/// `expr` as a navigation that may answer several nodes (`.[]`, `..`, `select(c)`, through pipes
+/// and commas) followed by a pipeline that holds a write, split into the navigation and the rest
+/// (#8244); `None` for any other shape, and for one [`split_leading_static_nav`] takes.
+///
+/// Each node the navigation answers is the document the rest runs on, as for a static navigation,
+/// so the written node keeps the presentation it has in the source (a flow sequence stays flow).
+/// The rest is held to the same rules as there.
+fn split_leading_filtering_nav(expr: &Expr) -> Option<(Expr, Expr)> {
+    if split_leading_static_nav(expr).is_some() {
+        return None;
+    }
+    // A `tag` read is the node's own, which its cursor answers wherever the rest runs; the parser
+    // copies the navigation's `select(tag == ..)` into the rest after a `..` (#6860).
+    let (nav, rest) = split_leading_nav_then_write(
+        expr,
+        &|stage| {
+            !matches!(strip_parens(stage), Expr::Identity) && navigates_and_filters_only(stage)
+        },
+        &|rest| {
+            jq::walk::contains_builtin(rest, |b| {
+                !matches!(b, Builtin::Tag) && is_node_context_read(b)
+            })
+        },
+    )?;
+    // The rest may run once per node and then again on the route below: it must have no effect of
+    // its own to repeat.
+    let nav = pipe_of(&nav);
+    let repeats = |part: &Expr| condition_has_effect(part) || calls_a_def(part);
+    (!repeats(&nav) && !repeats(&rest)).then_some((nav, rest))
+}
+
+/// `expr`'s plain-pipe stages split after its leading run of stages `is_nav` accepts, when that
+/// run is non-empty and what follows is a presentation-preserving write that reads nothing of its
+/// node's place in the document (`reads_context`): the shape [`split_leading_static_nav`] and
+/// [`split_leading_filtering_nav`] share.
+fn split_leading_nav_then_write<'e>(
+    expr: &'e Expr,
+    is_nav: &dyn Fn(&Expr) -> bool,
+    reads_context: &dyn Fn(&Expr) -> bool,
+) -> Option<(Vec<&'e Expr>, Expr)> {
     let mut stages = Vec::new();
     flatten_plain_pipe(expr, &mut stages);
-    let lead = stages
-        .iter()
-        .take_while(|stage| static_nav_steps(stage).is_some_and(|steps| !steps.is_empty()))
-        .count();
+    let lead = stages.iter().take_while(|stage| is_nav(stage)).count();
     if lead == 0 || lead == stages.len() {
         return None;
     }
@@ -10976,15 +11039,10 @@ fn split_leading_static_nav(expr: &Expr) -> Option<(Expr, Expr, Vec<TreeStep<'_>
     }
     // What a write reads of the node it is on (`key`, `path`, `parent`, `line`, a comment) is
     // answered from the node's place in the document, which the navigated snapshot has not got.
-    if reads_node_context(&rest) || !is_alias_sensitive_assign(&rest) {
+    if reads_context(&rest) || !is_alias_sensitive_assign(&rest) {
         return None;
     }
-    let steps = nav
-        .iter()
-        .filter_map(|stage| static_nav_steps(stage))
-        .flatten()
-        .collect();
-    Some((pipe_of(nav), rest, steps))
+    Some((nav.to_vec(), rest))
 }
 
 /// Whether `expr` is `key` (parentheses allowed).
@@ -11084,32 +11142,35 @@ fn holds_write(expr: &Expr) -> bool {
 /// on a navigated node cannot answer these, so a write behind a navigation that uses one stays
 /// refused instead of printing the wrong text.
 fn reads_node_context(expr: &Expr) -> bool {
-    jq::walk::contains_builtin(expr, |b| {
-        matches!(
-            b,
-            Builtin::Path(_)
-                | Builtin::PathNoArg
-                | Builtin::Paths
-                | Builtin::PathsFilter(_)
-                | Builtin::LeafPaths
-                | Builtin::Parent
-                | Builtin::ParentN(_)
-                | Builtin::Key
-                | Builtin::Line
-                | Builtin::Column
-                | Builtin::DocumentIndex
-                | Builtin::FileIndex
-                | Builtin::Filename
-                | Builtin::InputLineNumber
-                | Builtin::Tag
-                | Builtin::Anchor
-                | Builtin::Alias
-                | Builtin::Style
-                | Builtin::LineComment
-                | Builtin::HeadComment
-                | Builtin::FootComment
-        )
-    })
+    jq::walk::contains_builtin(expr, is_node_context_read)
+}
+
+/// Whether `b` is one of the reads [`reads_node_context`] looks for.
+fn is_node_context_read(b: &Builtin) -> bool {
+    matches!(
+        b,
+        Builtin::Path(_)
+            | Builtin::PathNoArg
+            | Builtin::Paths
+            | Builtin::PathsFilter(_)
+            | Builtin::LeafPaths
+            | Builtin::Parent
+            | Builtin::ParentN(_)
+            | Builtin::Key
+            | Builtin::Line
+            | Builtin::Column
+            | Builtin::DocumentIndex
+            | Builtin::FileIndex
+            | Builtin::Filename
+            | Builtin::InputLineNumber
+            | Builtin::Tag
+            | Builtin::Anchor
+            | Builtin::Alias
+            | Builtin::Style
+            | Builtin::LineComment
+            | Builtin::HeadComment
+            | Builtin::FootComment
+    )
 }
 
 /// The node `steps` reach in `value`, with the presentation tree of that node, as a result of
@@ -11387,6 +11448,34 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
                 }
             }
         }
+        // #8244: the same for a navigation that answers nodes by iterating or selecting
+        // (`.[] | .x = 1`, `..|select(tag == "!!seq") | .[0] = 9`): the rest runs on each node it
+        // answers, as the document that node is ([`filtering_nav_route`] says when). A run that
+        // reports anything (`.x = 1` on a sequence) is dropped for the route below, which reports
+        // it as it always has: yq prints none of the outputs before the failure.
+        if FILTERING_NAV_ROUTE_OPEN.with(Cell::get) && FILTERING_NAV_ROUTE_ALLOWED.with(Cell::get) {
+            if let Some((rest, navigated)) = filtering_nav_route(cursor, expr) {
+                let mut scratch = ErrorSink::silent();
+                let mut out = Vec::with_capacity(navigated.len());
+                for node in navigated {
+                    out.extend(evaluate_yaml_cursor_core(
+                        node,
+                        &rest,
+                        &mut scratch,
+                        need_comments,
+                        strip_style,
+                        sort_keys,
+                        CoreRoute::printed(None),
+                    )?);
+                    if scratch.report_count() != 0 {
+                        break;
+                    }
+                }
+                if scratch.report_count() == 0 {
+                    return Ok(out);
+                }
+            }
+        }
     }
     let split = if need_comments {
         split_trailing_static_nav(expr)
@@ -11465,6 +11554,204 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
         }
     }
     Ok(out)
+}
+
+thread_local! {
+    /// Whether the node-by-node route of #8244 may answer the documents of the current run: one
+    /// run takes it for every document or for none ([`close_filtering_nav_route_unless_all`]).
+    static FILTERING_NAV_ROUTE_OPEN: Cell<bool> = const { Cell::new(true) };
+    /// Whether this program may take that route at all: not over several input files, which yq
+    /// answers as one run (`-i` writes them together, and a file it leaves when another fails is
+    /// one the route would write).
+    static FILTERING_NAV_ROUTE_ALLOWED: Cell<bool> = const { Cell::new(true) };
+}
+
+/// Keeps [`FILTERING_NAV_ROUTE_OPEN`] as one run of documents set it, and opens it again when the
+/// run ends.
+struct FilteringNavRouteScope;
+
+impl Drop for FilteringNavRouteScope {
+    fn drop(&mut self) {
+        FILTERING_NAV_ROUTE_OPEN.with(|open| open.set(true));
+    }
+}
+
+/// Close the node-by-node route of #8244 for this run of documents unless it answers each of them
+/// (`documents`, the ones the run evaluates): a run that mixed it with the whole-document route
+/// would print some documents as yq does and the others as before, which `-i` would write. Only a
+/// program of that shape pays for the check.
+fn close_filtering_nav_route_unless_all<'a, W: AsRef<[u64]> + Clone + 'a>(
+    expr: &Expr,
+    need_comments: bool,
+    documents: impl IntoIterator<Item = YamlCursor<'a, W>>,
+) -> FilteringNavRouteScope {
+    let open = FILTERING_NAV_ROUTE_ALLOWED.with(Cell::get)
+        && (split_leading_filtering_nav(expr).is_none()
+            || documents.into_iter().all(|document| {
+                let program = program_for_document(document, expr, need_comments);
+                (need_comments || writes_tag(&program))
+                    && filtering_nav_route(document, &program).is_some()
+            }));
+    FILTERING_NAV_ROUTE_OPEN.with(|cell| cell.set(open));
+    FilteringNavRouteScope
+}
+
+/// `expr` as [`evaluate_yaml_cursor_in_document`] runs it on `document`, after the rewrites it makes
+/// first (a write target resolved on the cursor, a reorder answered as a write), so the run's
+/// check sees the program each document's check sees.
+fn program_for_document<W: AsRef<[u64]> + Clone>(
+    document: YamlCursor<'_, W>,
+    expr: &Expr,
+    need_comments: bool,
+) -> Expr {
+    let mut program = expr.clone();
+    loop {
+        if let Some(resolved) = resolve_metadata_write_targets(document, &program) {
+            program = resolved; // patchcov: coverage tolerate-line reason="unreachable today: only a program split_leading_filtering_nav takes gets here, and the resolution rewrites a write that is the program or its first stage, never one behind a leading navigation; kept so the run judges what each document runs if that changes"
+        } else if let Some(written) = need_comments
+            .then(|| reorder_read_as_write(document, &program))
+            .flatten()
+        {
+            program = written; // patchcov: coverage tolerate-line reason="unreachable today: a reorder read is a static navigation and a read with no write, which split_leading_filtering_nav never takes; kept so the run judges what each document runs if that changes"
+        } else {
+            return program;
+        }
+    }
+}
+
+/// The rest of `expr` after its iterating or selecting navigation, and the nodes that navigation
+/// answers on `cursor`, when the node-by-node route of #8244 answers this document: the shape
+/// [`split_leading_filtering_nav`] takes, on a document with no alias, with every node
+/// [`navigated_nodes`] accepts, and with no right side that reads the node it writes into
+/// ([`writes_only_closed_values`]). Not a `style` write on a document with an explicit tag: yq
+/// stops printing a `!!seq` or `!!map` it sets a style on, which no route here follows, so it stays
+/// refused as before.
+fn filtering_nav_route<'a, W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'a, W>,
+    expr: &Expr,
+) -> Option<(Expr, Vec<YamlCursor<'a, W>>)> {
+    if cursor.index().has_aliases() {
+        return None;
+    }
+    let (nav, rest) = split_leading_filtering_nav(expr)?;
+    let restyles = || {
+        jq::walk::any_subexpr(&rest, &mut |e| {
+            matches!(
+                e,
+                Expr::MetaAssign {
+                    slot: MetaSlot::Style,
+                    ..
+                }
+            )
+        })
+    };
+    if !writes_only_closed_values(&rest) || (cursor.index().has_explicit_tags() && restyles()) {
+        return None;
+    }
+    let nodes = navigated_nodes(&nav, cursor)?;
+    Some((rest, nodes))
+}
+
+/// Whether every value `rest` assigns is a closed literal (`.x = 1`, `.y += 2`, `.x |= 3`,
+/// `.c line_comment = "n"`): a right side such as `.` reads the node the write goes into, which yq
+/// has already changed in place when it reads it (`.w = .` nests the written node in itself), and
+/// a computed one (`|= tostring`) prints its answer as the whole-document route does, so both are
+/// left to that route. So is a `del` whose target is not a static path (`del(.[] | select(..))`).
+///
+/// Nor a write that the whole-document route answers differently from a write on the node alone:
+/// one that replaces the node itself (`. = 5`, `. |= ...`, `del(.)`), whose new node would keep
+/// the comments above the old one; an `alias` write; a `head_comment`, `foot_comment` or
+/// `comments` write; and a `tag` write beside a value write (`.x = "1" | .x tag = "!!int"`), which
+/// yq applies to the value written. Those keep their earlier answer or refusal.
+fn writes_only_closed_values(rest: &Expr) -> bool {
+    let mut value_writes = false;
+    let declined = jq::walk::any_subexpr(rest, &mut |e| match e {
+        Expr::Assign { path, value }
+        | Expr::CompoundAssign { path, value, .. }
+        | Expr::AlternativeAssign { path, value } => {
+            value_writes = true;
+            !is_closed_literal(value) || is_the_node(path)
+        }
+        Expr::Update { path, filter } => {
+            value_writes = true;
+            !is_closed_literal(filter) || is_the_node(path)
+        }
+        Expr::Builtin(Builtin::Del(path)) => {
+            value_writes = true;
+            is_the_node(path) || static_nav_steps(path).is_none()
+        }
+        Expr::Builtin(Builtin::SetPath(..) | Builtin::DelPaths(_)) => true,
+        Expr::MetaAssign { value, .. } => !is_closed_literal(value),
+        _ => false,
+    });
+    !(declined
+        || writes_alias(rest)
+        || writes_head_foot_or_comments(rest)
+        || (value_writes && writes_tag(rest)))
+}
+
+/// Whether a write's target is the node it runs on (`.`, `(.)`, `.?`).
+fn is_the_node(path: &Expr) -> bool {
+    match strip_parens(path) {
+        Expr::Identity => true,
+        Expr::Optional(inner) => is_the_node(inner),
+        _ => false,
+    }
+}
+
+/// The nodes `nav` answers on `cursor`, each a node of the document that carries its own
+/// presentation (#8244); `None` when an answer is anything else (a computed value, the document
+/// itself, a sequence item with a comment after its `-`, which the parent walk holds, a node with
+/// a comment above it, a tagged or anchored scalar), when there
+/// is none, when the navigation raises, or when
+/// one answer is another or lies inside another (`..` answers a mapping and its members): yq
+/// writes the nodes in place, so the outer answer prints what the writes on the inner ones did,
+/// which a write run on each node alone cannot show.
+fn navigated_nodes<'a, W: AsRef<[u64]> + Clone>(
+    nav: &Expr,
+    cursor: YamlCursor<'a, W>,
+) -> Option<Vec<YamlCursor<'a, W>>> {
+    let mut nodes = Vec::new();
+    let mut nodes_only = true;
+    let control = eval_each_with_cursor_using::<YqSemantics, _>(nav, cursor, &mut |result| {
+        match result {
+            // The streaming evaluator hands over one output at a time.
+            GenericResult::OneCursor(one) => nodes.push(one),
+            _ => nodes_only = false,
+        }
+        nodes_only
+    });
+    // No node at all, or the document itself (`select(c) | ...`), is the whole document's route:
+    // a metadata write over an empty list still reads its right side there (#8164), and a
+    // selection of the document answers which document it is (#2705).
+    let whole = cursor.bp_position();
+    if control.is_some()
+        || !nodes_only
+        || nodes.is_empty()
+        || nodes.iter().any(|node| node.bp_position() == whole)
+    {
+        return None;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(nodes.len());
+    if !nodes.iter().all(|node| seen.insert(node.bp_position())) {
+        return None;
+    }
+    let nested = |node: &YamlCursor<'a, W>| {
+        std::iter::successors(node.parent(), YamlCursor::parent)
+            .any(|above| seen.contains(&above.bp_position()))
+    };
+    // A node with comments above it, which the run on the node alone prints and yq does not when
+    // the write rebuilds the node, and a tagged or anchored scalar, which a write into it replaces.
+    let carries_its_own = |node: &YamlCursor<'a, W>| {
+        node.head_comment_raw().next().is_some()
+            || (!node.is_container() && (node.explicit_tag().is_some() || node.anchor().is_some()))
+    };
+    nodes
+        .iter()
+        .all(|node| {
+            node.dash_wrapper_comment().is_none() && !nested(node) && !carries_its_own(node)
+        })
+        .then_some(nodes)
 }
 
 /// The branches of a query that is itself a `,`, flattened through parentheses and nested commas
@@ -15505,6 +15792,11 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
 
     // Get input files (with --from-file, the filter positional is an input file)
     let input_files = get_input_files(&args);
+    // #8244: the node-by-node write route answers one file's documents; a run over several files
+    // (one yq run, which `-i` writes and separates as a whole) keeps the whole-document route.
+    if input_files.len() > 1 {
+        FILTERING_NAV_ROUTE_ALLOWED.with(|allowed| allowed.set(false));
+    }
 
     // #7027: yq refuses files beside `-n` (`yq -n . d.yaml`), where this ignored them.
     if args.null_input && !input_files.is_empty() {
@@ -17835,11 +18127,12 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         // #8204: the documents and files after a failed one are still edited (#1615), but yq
         // stops at that first error, so it is the only one printed.
         sink.print_through_first_program_error();
-        // #8171: under `-e` yq writes nothing when no result of the whole run is a match, so a
-        // file's output waits here until one is. Keyed by the file itself, so that a file named
-        // twice is read the second time as the run would have written it.
-        let mut held_back: IndexMap<std::path::PathBuf, (std::path::PathBuf, Vec<u8>)> =
-            IndexMap::new();
+        // #8252: yq runs `-i` over several files as one run and writes no file when any of them
+        // fails, so every file's output waits here until the run is over. Under `-e` yq also
+        // writes nothing when no result of the whole run is a match (#8171). Keyed by the file
+        // itself, so that a file named twice is read the second time as the run would have
+        // written it. A single file holds the one buffer it always did; several hold one each.
+        let mut held_back: IndexMap<SameFileKey, (std::path::PathBuf, Vec<u8>)> = IndexMap::new();
         'inplace_files: for (file_index, file_path) in input_files.iter().enumerate() {
             // #2427: `file_index` is a per-file constant on this path -- each
             // file is evaluated independently, so there is no combined
@@ -18364,13 +18657,13 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 && sink.report_count() == reports_before_file
                 && holds_selected_doc
             {
-                if found_no_match(args.exit_status, any_truthy) {
-                    held_back.insert(same_file_key(path), (path.to_path_buf(), output_buffer));
-                } else {
-                    for (_, (earlier, bytes)) in held_back.drain(..) {
-                        write_in_place(&earlier, &bytes)?;
+                // A file named again keeps the spelling it was first named by, which a failed
+                // write reports; only its bytes move on.
+                match held_back.entry(same_file_key(path)) {
+                    indexmap::map::Entry::Occupied(mut held) => held.get_mut().1 = output_buffer,
+                    indexmap::map::Entry::Vacant(slot) => {
+                        slot.insert((path.to_path_buf(), output_buffer));
                     }
-                    write_in_place(path, &output_buffer)?;
                 }
             }
 
@@ -18378,13 +18671,21 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             if sink.halted().is_some() {
                 break 'inplace_files;
             }
-            // `--on-error=stop` (#5507): the file whose program raised is left untouched above,
-            // and no later file is edited. Without the flag `--inplace` carries on (#1615); a
-            // decode failure or a resource cap does not stop it either, as on every other route.
+            // `--on-error=stop` (#5507): no later file is evaluated. Without the flag `--inplace`
+            // carries on (#1615), though the run then writes no file (#8252); a decode failure or
+            // a resource cap does not stop it either, as on every other route.
             if args.on_error == Some(OnError::Stop)
                 && sink.ends_run_since(program_errors_before_file)
             {
                 break 'inplace_files;
+            }
+        }
+        // #8252: an error anywhere in the run, or `-e` finding no match, writes no file. A run
+        // that stopped on an error before this point (a file that cannot be read or parsed, an
+        // output it cannot encode) never gets here, so it writes none either.
+        if !sink.hit() && !found_no_match(args.exit_status, any_truthy) {
+            for (_, (file, bytes)) in held_back.drain(..) {
+                write_in_place(&file, &bytes)?;
             }
         }
     } else {
@@ -18689,10 +18990,23 @@ fn found_no_match(exit_status: bool, any_truthy: bool) -> bool {
     exit_status && !jq::output_encoder_saw_truthy().unwrap_or(any_truthy)
 }
 
-/// What tells two `-i` file arguments apart: the file each one names, or the argument as written
-/// for one that cannot be resolved.
-fn same_file_key(path: &Path) -> std::path::PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+/// What tells two `-i` file arguments apart: the file each one names (its device and inode on Unix,
+/// so a hard link is the same file as the name it links, #8252), or the canonical path, or the
+/// argument as written for one that cannot be resolved.
+#[derive(PartialEq, Eq, Hash)]
+enum SameFileKey {
+    #[cfg(unix)]
+    Inode(u64, u64),
+    Path(std::path::PathBuf),
+}
+
+fn same_file_key(path: &Path) -> SameFileKey {
+    #[cfg(unix)]
+    if let Ok(metadata) = std::fs::metadata(path) {
+        use std::os::unix::fs::MetadataExt;
+        return SameFileKey::Inode(metadata.dev(), metadata.ino());
+    }
+    SameFileKey::Path(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
 }
 
 /// Replace the contents of an `-i` file.

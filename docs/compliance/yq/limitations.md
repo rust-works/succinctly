@@ -1635,8 +1635,9 @@ Any other body is still read once per node, which answers the same.
   A `key` or `path` inside the body is not seen from outside the call, as path context does not look into a `with_dtf`: `[.a.x | with_dtf("2006"; key)]` over `a: {x: 5}` is `["x"]` in yq and `[]` here, on main as well (a body the walk takes reads its nodes, so `with_dtf("2006"; key, 0)` there is `["x",0]` in both).
   Over a missing key such a body still reads no position, on main as well: over `a: {}`, `[.a.x | with_dtf("2006"; key, 0)]` is `["x",0]` in yq and `[0]` here, and `[.a.x | with_dtf("2006"; path, 0)]` is `[["a","x"],0]` in yq and `[[],0]` here.
 - **A write's right side, and a call on the owned-value route.**
-  `.y = [.x[] | with_dtf("2006"; . + 1, 0)]` writes `[2,0,3,0,4,0]` here, as `.y = [.x[] | (. + 1, 0)]` does ([#8023](https://github.com/rust-works/succinctly/issues/8023)), and `[2,3,4,0,0,0]` in yq.
-  A call evaluated over an owned value or at the root, where no pipe hands it a list, runs its body on the owned-value route, which has no list walk: `[with_dtf("2006"; .x[] | (. + 1, 0))]` is `[2,0,3,0,4,0]` here, as `[1, 2, 3] | [.[] | (. + 1, 0)]` is, and `[2,3,4,0,0,0]` in yq.
+  Since [#8111](https://github.com/rust-works/succinctly/issues/8111) a pipe the walk owns runs over the whole context list on the owned-value route too, which evaluates a value a stage built and a write's right side: `[1, 2, 3] | [.[] | (. + 1, 0)]`, `[with_dtf("2006"; .x[] | (. + 1, 0))]` and `.y = [.x[] | with_dtf("2006"; . + 1, 0)]` give `[2,3,4,0,0,0]` in both, and `.y = [.x[] | ({}, {})]` writes two `{}`, as in yq.
+  That route still runs once per value a pipe that reads where a node stands (`key`, `path`, `parent`), a pipe with an effect (`debug`, `stderr`, `halt`, `now`), and under `--jq-extensions` one that calls a `def` or holds a generator a `limit` around it must be able to stop (`repeat`, `range`, `recurse`, `while`, `until`, `limit`, `input`, `eval`): `.x | sort | [.[] | (key, 0)]` over `x: [1, 2, 3]` is `[0,0,1,0,2,0]` here and `[0,1,2,0,0,0]` in yq.
+  A `$name` branch is read per node there as well ([#8023](https://github.com/rust-works/succinctly/issues/8023)): `.n = 7 | .n as $v | .y = [.a[] | ($v, $v)]` writes three `7`, one in yq.
 - **A layout that answers nothing over an empty context.**
   Since [#8075](https://github.com/rust-works/succinctly/issues/8075) a call over an empty context answers what its body answers there, under its layout's first answer, as in yq: `[.x[] | select(false) | with_dtf("2006"; "x" | tostring)]` is `["x"]` and `with_dtf("2006"; [now])` there is `[[]]` in both.
   yq reads the layout over that empty context too, so a layout that reads the node raises `could not get date time format: could not find layout for format_time` there, whatever the body: `select(false) | with_dtf(.fmt; "x")` and `select(false) | with_dtf(.fmt; .)` raise in yq and print nothing here.
@@ -2969,13 +2970,16 @@ What differed was the second row: succinctly kept evaluating the documents after
 It now stops at the first error the program raises, in every route that prints to stdout (the streamed one, the evaluated one and the `--sort-keys`/mapping-sort DOM fallback), across documents and across files, with that one diagnostic and exit 1.
 A failure to decode a value (`a: "bad \q escape"`) and an evaluator resource cap are not such errors: yq has no counterpart for either, so the run still reaches the documents after one (#355, #1615, #1817).
 `--split-exp` stops the same way and keeps the files of the results before the error, as yq does.
-`--inplace` keeps going past an error as before, and leaves a file that failed untouched (#1615).
-It prints only the first error the program raises, as yq does, since [#8204](https://github.com/rust-works/succinctly/issues/8204); the documents and files after it are still evaluated, and a later file that fails is still left untouched.
-Where yq writes no file at all, `--inplace` still writes the files before the first failed one and the ones after it that do not fail.
+`--inplace` keeps going past an error as before (#1615).
+It prints only the first error the program raises, as yq does, since [#8204](https://github.com/rust-works/succinctly/issues/8204); the documents and files after it are still evaluated.
+Since [#8252](https://github.com/rust-works/succinctly/issues/8252) it writes no file from a run with an error anywhere in it, as yq does: every file's output waits until the run is over (`tests/yq_cli/i8252.rs`).
+`halt` and `halt_error` (`--jq-extensions`, which yq does not have) still end such a run with their own exit status, so a run where one file raised and a later one halts exits 0 for `halt` and writes no file, where the files between the two were written before #8252.
+A file the run cannot write is then never reached either, so with an error and a later `halt` such a run exits 0 where the failed write made it exit 1.
+A write that fails part-way (a read-only file among several) leaves the files written before it, as before; a file named more than once is written once, at its first place, with its last reading's output.
 `--on-error=continue|stop` is a succinctly extension (ADR-0018 rule 5, [#5507](https://github.com/rust-works/succinctly/issues/5507)), the flag `succinctly jq` has had since #5471.
 Without it nothing changes, and `stop` spells that default out.
 `continue` switches the stop-at-the-first-error rule off, since yq has no reference behaviour for carrying on: every document and file is evaluated on every route above and in `--split-exp`, every error is reported, and the exit code is 1 if any failed.
-Under `--inplace`, `stop` also edits no file after the first one that failed, where the default carries on.
+Under `--inplace`, `stop` also evaluates no file after the first one that failed, where the default carries on; neither writes a file from such a run.
 The exit code stays 1 in every mode, as yq's does for an error and for `-e`'s falsy result alike, so a script cannot tell them apart.
 `--eval-all` and `--slurp` evaluate everything together, so they have no later document to stop before.
 
@@ -7155,10 +7159,14 @@ Four known gaps this write shares with every other write form, none specific to 
 - **A multi-result filter carries no `CommentTree` at all** (`.a line_comment = "y" | .,
   .` prints two uncommented copies) — #1349's `GenericResult::Many` limitation, above.
 - **A metadata write behind a navigation that is not a static path is refused, where real yq applies it**:
-  `.a[] | .b line_comment = "hi"` on `a:\n  - b: 1\n` prints `b: 1 # hi` in yq (live-verified) and raises here (#2679).
+  `.a[] | .b line_comment = "hi"` on `a:\n  - b: 1\n` prints `b: 1 # hi` in yq (live-verified) and raised here (#2679) until the node-by-node route below (#8244).
   A static path (`.a`, `.a.b`, `.[0]`, a pipe of them) is applied: the rest of the pipe runs on the navigated node as a document of its own, with that subtree's presentation, as `.a | .b line_comment = "hi"` does in yq.
-  A write that reads the node's own context (`.a | .b line_comment = (key)`, `path`, `parent`, `line`, `column`, a comment, style, anchor or tag) is refused as well, since the navigated snapshot cannot answer it.
-  A path whose node is absent (`.zz | .b line_comment = "x"`, where yq writes onto the `null` it leaves) and a navigation that answers several nodes (`.[]`, `.a[]`) are refused.
+  A write that reads the node's own context (`.a | .b line_comment = (key)`, `path`, `parent`, `line`, `column`, a comment, style, anchor or tag) is refused as well, since the navigated snapshot cannot answer it (behind an iterating or selecting navigation a `tag` read is allowed, as the node's own cursor answers it).
+  A path whose node is absent (`.zz | .b line_comment = "x"`, where yq writes onto the `null` it leaves) is refused.
+  A navigation that answers several nodes by iterating or selecting (`.[]`, `.a[]`, `.. | select(c)`, `(.a, .c)`, `first(.[])`) takes the same route node by node ([#8244](https://github.com/rust-works/succinctly/issues/8244), `tests/yq_cli/i8244.rs`), so `.[] | .b line_comment = "hi"` and `.[] | .x = 1` print each node with its own presentation, as yq does.
+  It stays refused, or keeps its earlier output, where the navigation answers nothing or the document itself (`select(c) | ...`, the routes of #8164 and #2705), where one answer is not a node of the document (an absent key's `null`), the same node twice, or a node inside another (`..` over nested mappings: yq writes the nodes in place, so the outer one prints the inner writes), a sequence item with a comment after its `-`, a write that fails on any node, a navigation or write with an effect (`debug`, `input`) or a `def` call.
+  So does a right side or update that is not a literal (`.w = .` reads the node it writes into, which yq has already changed in place; `|= tostring`), a write that replaces the node itself (`. = 5`, whose new node does not keep the comment above the old one), a `del` whose target is not a static path, a node with a comment above it, a tagged or anchored scalar, an `alias`, `head_comment` or `foot_comment` write, a `tag` write beside a value write, a `style` write in a document with an explicit tag (yq stops printing a `!!seq` it restyles), input over several files, and `ea`.
+  A run of documents takes the route for all of them or for none, so a multi-document `-i` never mixes the two outputs.
   `resolve_meta_assign_writes` only runs when the whole expression passes `is_shape_preserving` (`src/jq/eval.rs`), whose fixed operator list has no bare navigation stage, and a write after one belongs on the navigated subtree, which no route here has a presentation tree for.
   Such a write used to exit 0 with the write silently dropped, the outcome #798's triage ruled out; the refusal is the divergence ADR-0018 allows when matching would discard a write.
   A leading user-defined `def` that a stage ahead of the write reads through (`def f: .; f | .a line_comment = "hi"`) is refused the same way, since each stage is re-evaluated alone with no `def` in scope; real yq has no `def`, so there is no oracle.
@@ -7958,7 +7966,7 @@ Still different:
   So is one on a `---` line that ends in `\r`.
 - `ea -i` writes the empty document of a later file's first `---` of two as `null`, where yq writes it empty (below).
 - Under `--unwrapScalar=false`, `-i` writes a document with no content without the empty line yq writes after its header (`-i` leaves `# h` as it was, where yq writes `# h` and an empty line).
-  yq's `-i` over several files writes every result to the first and writes nothing when a later file fails to read, where `succinctly yq` writes each file before reading the next, so the line would change files yq leaves alone ([#8201](https://github.com/rust-works/succinctly/issues/8201)).
+  yq's `-i` over several files writes every result to the first, where `succinctly yq` writes each file back to itself, so the line would change files yq leaves alone ([#8201](https://github.com/rust-works/succinctly/issues/8201)).
 - Under `--unwrapScalar=false` a later file of one `---` document with a comment still takes the header route, which prints the lines under the marker as written, with no empty line of the document's own, and drops a comment beside the marker: yq prints the empty line first and every comment under it (`a: 1` / `---` / blank / `# c` for `--- # c`).
 - A later file's `---` document is not read this way when the file ends a line in a lone `\r` or a Unicode line break (U+0085, U+2028, U+2029), or holds a character yq's reader refuses: such a file is read as a first file would be, where yq reads what follows the break or fails.
 - Under `-N`, the line a later `---` document now prints turns some runs that matched yq only because two differences cancelled into runs that differ.
@@ -8991,4 +8999,4 @@ These still differ:
 - **Without `ea`, a run with a match writes each file back to itself**, where yq writes every result into the first file.
   So a file that matched nothing is rewritten, or emptied, once another file matches, where yq leaves every file after the first as it was.
   A file read before the first match is written when the match comes, and not at all if none does.
-  A file written before a later one fails stays written, where yq writes nothing from a run that failed.
+  A run that fails writes no file, as in yq ([#8252](https://github.com/rust-works/succinctly/issues/8252)).

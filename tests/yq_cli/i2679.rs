@@ -79,19 +79,32 @@ fn test_write_behind_static_navigation_keeps_the_subtree_presentation_2679() -> 
     Ok(())
 }
 
-/// A navigation to a node that is not there (yq writes onto the `null` it leaves) and one that
-/// answers several nodes are still refused rather than dropped.
+/// A navigation to a node that is not there (yq writes onto the `null` it leaves) is still refused
+/// rather than dropped. One that answers several nodes is applied on each, as in yq (#8244).
 #[test]
 fn test_write_behind_absent_or_fanning_navigation_is_refused_2679() -> Result<()> {
     for (filter, input) in [
         (".zz | .b line_comment = \"x\"", "a: 1\n"),
         (".a.zz | .b line_comment = \"x\"", "a:\n  b: 1\n"),
-        (".[] | .b line_comment = \"x\"", "- b: 1\n- b: 2\n"),
-        (".a[] | .b line_comment = \"x\"", "a:\n  - b: 1\n"),
     ] {
         let (out, err, code) = run_yq_stdin_with_stderr(filter, input, &[])?;
         assert_eq!((out.as_str(), code), ("", 1), "{filter}: {err}");
         assert!(err.contains("#2679"), "{filter}: {err}");
+    }
+    for (filter, input, want) in [
+        (
+            ".[] | .b line_comment = \"x\"",
+            "- b: 1\n- b: 2\n",
+            "b: 1 # x\nb: 2 # x\n",
+        ),
+        (
+            ".a[] | .b line_comment = \"x\"",
+            "a:\n  - b: 1\n",
+            "b: 1 # x\n",
+        ),
+    ] {
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, input, &[])?;
+        assert_eq!((out.as_str(), code), (want, 0), "{filter}: {err}");
     }
     Ok(())
 }

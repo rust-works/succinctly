@@ -28530,6 +28530,102 @@ pub(crate) fn eval_yq_over_owned_list<S: EvalSemantics>(
         .collect()
 }
 
+/// Whether the owned-value evaluator (`eval.rs`) hands this pipe to the context-list walk (#8111).
+///
+/// A value a stage built (`[1, 2, 3]`, `sort`, `map(...)`) is evaluated by `eval.rs`, which runs a
+/// pipe once per value as jq does, so a union after a stage with several outputs came out
+/// node-major there: `[1, 2, 3] | [.[] | (., 0)]` was `[1,0,2,0,3,0]` where yq v4.53.3 answers
+/// `[1,2,3,0,0,0]`, as the document route already did (`[.x[] | (., 0)]`). The pipes are the ones
+/// the document route walks ([`yq_context_pipe_applies`], so the two routes agree and a pipe the
+/// walk declines cannot loop between them), except a pipe that reads where a node stands (a value
+/// built here stands nowhere the walk's entries could name) and one in which a stage may have an
+/// effect or calls a function of the program's own ([`update_order_is_seen`]): the walk runs the
+/// stages before the union over every value before the union runs, so `debug` would print in
+/// another order than on main. A pipe whose only such stage is its first (`(.a, .b) | tostring`)
+/// is left alone too: over the one value it is handed, branch-major is the order it already had.
+/// So is a pipe that holds a generator `--jq-extensions` adds ([`yq_pipe_generates_unbounded`]):
+/// the walk materializes every output of the stages before a union, which a `limit` or `first`
+/// around the pipe could no longer stop (`[1] | [limit(3; .[] | repeat(.) | (., 0))]`).
+pub(crate) fn yq_owned_pipe_walks<S: EvalSemantics>(stages: &[Expr]) -> bool {
+    if !yq_context_pipe_applies::<S>(stages)
+        || stages.iter().any(needs_path_context)
+        || stages.iter().any(update_order_is_seen)
+        || stages.iter().any(yq_pipe_generates_unbounded)
+    {
+        return false;
+    }
+    let mut flat: Vec<Expr> = Vec::new();
+    yq_flatten_pipe_stages(stages, &mut flat);
+    flat.len() > 1 && yq_list_stage(&flat[1..], false).is_some()
+}
+
+/// Whether `stage` holds a generator that may not end, or reads input, or evaluates a program
+/// text whose effects no static check sees ([`yq_owned_pipe_walks`], #8111): `repeat`, `range`,
+/// `recurse`, `while`, `until`, `limit`, `input`, `inputs` and `eval`.
+fn yq_pipe_generates_unbounded(stage: &Expr) -> bool {
+    any_subexpr(stage, &mut |e| {
+        matches!(
+            e,
+            Expr::Repeat(_)
+                | Expr::Range { .. }
+                | Expr::While { .. }
+                | Expr::Until { .. }
+                | Expr::Limit { .. }
+                | Expr::Builtin(
+                    Builtin::Recurse
+                        | Builtin::RecurseF(_)
+                        | Builtin::RecurseCond(..)
+                        | Builtin::RecurseDown
+                        | Builtin::Limit(..)
+                        | Builtin::Input
+                        | Builtin::Inputs
+                        | Builtin::EvalExpr(..)
+                )
+        )
+    })
+}
+
+/// One output of [`eval_yq_walked_pipe`]: a node of the caller's document, or a value the walk
+/// built.
+pub(crate) enum WalkedItem<'a, W> {
+    Borrowed(crate::json::light::StandardJson<'a, W>),
+    Owned(OwnedValue),
+}
+
+/// A pipe [`yq_owned_pipe_walks`] admits, over one value of `eval.rs`'s document, through the
+/// context-list walk (#8111): the same [`eval_yq_context_pipe`] the document route runs it with,
+/// from one root entry as [`try_yq_context_pipe`] starts it, streaming each output to `sink`. A
+/// node of the document is handed on as itself, anything else as the owned value it is.
+pub(crate) fn eval_yq_walked_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    stages: &[Expr],
+    value: crate::json::light::StandardJson<'a, W>,
+    optional: bool,
+    sink: &mut dyn FnMut(WalkedItem<'a, W>) -> Demand,
+) -> Flow {
+    let mut flat: Vec<Expr> = Vec::new();
+    yq_flatten_pipe_stages(stages, &mut flat);
+    let root = YqContextItem::new(YqContextNode::Value(value), YqContextTag::default());
+    let cur = core::cell::Cell::new(YqContextTag::default());
+    let mut stray: Option<Control> = None;
+    let flow = eval_yq_context_pipe::<S, crate::json::light::StandardJson<'a, W>>(
+        &flat,
+        core::slice::from_ref(&root),
+        optional,
+        &cur,
+        &mut |item: GenericItem<crate::json::light::StandardJson<'a, W>>| match item {
+            GenericItem::OneCursor(c) => sink(WalkedItem::Borrowed(c.value())),
+            other => match generic_item_into_owned::<_, S>(other) {
+                Ok(o) => sink(WalkedItem::Owned(o)),
+                Err(control) => stop_with_escape(&mut stray, control), // patchcov: coverage tolerate-line reason="untestable: the walk runs over eval.rs's re-indexed copy of a value already decoded, so no output fails to decode"
+            },
+        },
+    );
+    match stray {
+        Some(control) => Flow::Escaped(control), // patchcov: coverage tolerate-line reason="untestable: set only by the decode failure above, which cannot happen over a re-indexed copy"
+        None => flow,
+    }
+}
+
 /// Generic-evaluator twin of `eval::each_take_first` (#1461): pull at most
 /// one output of `inner` via [`eval_each_generic`], then stop the generator
 /// -- jq's `def first(f): label $out | (f, break $out);`.

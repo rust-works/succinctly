@@ -298,8 +298,8 @@ fn eval_all_and_documents_8076() -> Result<()> {
 ///   stage that holds it, keeps the per-node call (yq: `[["x",0],["x",0],[],[]]`,
 ///   `[["x",0],["x",0],[]]`, `[[],[]]`, `[["x",0],["x",1],["x",2],[],[],[]]` and `0 1 2`);
 /// - a `map` body reads the call per member (the parser's `map` rewrite does not look into a
-///   `with_dtf`), a write's right side reads it per node as it reads a bare union (#8023), and so
-///   does a call on the owned-value route, here the document root's (yq: `[2,3,4,0,0,0]` for each).
+///   `with_dtf`; yq: `[2,3,4,0,0,0]`). Since #8111 a write's right side and a call on the
+///   owned-value route, here the document root's, read it over the whole list, as yq does.
 /// - since #8119 a call inside a collect in a union branch, whose answers the reader never sees,
 ///   is not declined, and answers as yq and the bare-union control below do (`[[2,3,4,0,0,0],5]`).
 ///   A body that only navigates (`., 0`) is the parenthesis of it since #8078, and answers alike.
@@ -348,11 +348,12 @@ fn recorded_differences_hold_8076() -> Result<()> {
             "0\n0\n1\n1\n2\n2\n",
         ),
         (".x | map(with_dtf(\"2006\"; . + 1, 0))", "[2,0,3,0,4,0]\n"),
+        // #8111: the owned-value route walks the list too, so these answer as yq does.
         (
             ".y = [.x[] | with_dtf(\"2006\"; . + 1, 0)] | .y",
-            "[2,0,3,0,4,0]\n",
+            "[2,3,4,0,0,0]\n",
         ),
-        ("[with_dtf(\"2006\"; .x[] | (. + 1, 0))]", "[2,0,3,0,4,0]\n"),
+        ("[with_dtf(\"2006\"; .x[] | (. + 1, 0))]", "[2,3,4,0,0,0]\n"),
     ] {
         let got = run(&["-o", "json", "-I0"], filter, XS)?;
         assert_eq!(
