@@ -44020,9 +44020,9 @@ fn yq_cursor_scalar_node<S: EvalSemantics, C: DocumentCursor>(
         return Ok(None);
     }
     if let Some(text) = cursor.plain_scalar_source(&value) {
-        return Ok(Some(certain(
+        return Ok(Some(
             YqScalarNode::of_document(&text, cursor.explicit_tag(), true).into_owned(),
-        )));
+        ));
     }
     let owned = to_owned_cursor::<S, _>(cursor)?;
     let Some(node) = YqScalarNode::of_owned(&owned) else {
@@ -44031,117 +44031,113 @@ fn yq_cursor_scalar_node<S: EvalSemantics, C: DocumentCursor>(
     Ok(Some(match cursor.explicit_tag() {
         Some(tag) => {
             let text = yq_scalar_text::<S>(&owned).unwrap_or_default();
-            certain(YqScalarNode::of_document(&text, Some(tag), false).into_owned())
+            YqScalarNode::of_document(&text, Some(tag), false).into_owned()
         }
         None => node.into_owned(),
     }))
 }
 
-/// `node`, or [loose](crate::jq::YqScalarNode::loosened) when its custom tag's guess is not
-/// certain ([`guess_is_uncertain`](crate::jq::YqScalarNode::guess_is_uncertain)).
-fn certain(node: crate::jq::YqScalarNode<'static>) -> crate::jq::YqScalarNode<'static> {
-    if node.guess_is_uncertain() {
-        node.loosened_any()
-    } else {
-        node
-    }
+/// What the keys expression of an `omit`/`pick` handed over (#8262).
+enum YqKeyArgs {
+    /// Each item's scalar node (`None` for an item no key matches).
+    Nodes(Vec<Option<crate::jq::YqScalarNode<'static>>>),
+    /// The first output is no array: yq reads it as no keys, `succinctly` refuses it.
+    NotArray,
+    /// An item whose node is not known: a computed value of an expression that reads the
+    /// document (`.l[1:]` hands `TRUE` on as `true`, `keys | .[1:]` a plain `0x0` key as a
+    /// string), or a custom tag whose guess is not certain. The bridge answers, as before.
+    Bridge,
 }
 
-/// The nodes `omit`/`pick` were handed (#8262): the items of the keys expression's first output,
-/// each a scalar node (`None` for an item no key matches). A document sequence, an array of
-/// document nodes and a `keys` list give each item's own node, tag and spelling included; a
-/// computed array gives its values. A computed string is a `!!str` node only when `closed` (the
-/// keys expression reads nothing from the document, so the string was built by the filter);
-/// otherwise it may be a document node that lost its tag (`keys | .[1:]` hands on `0x0` as a
-/// string), and is [loose](crate::jq::YqScalarNode::loosened). `Ok(None)` when the first output
-/// is not an array, which yq reads as no keys and `succinctly` refuses (the bridge's answer).
-#[allow(clippy::type_complexity)] // a list of optional nodes, or not a list
+/// The items of the keys expression's first output (#8262). A document sequence, an array of
+/// document nodes and a `keys` list give each item's own node, tag and spelling included. A
+/// computed value is a node only when `closed` (the filter built it: a string is a `!!str`, a
+/// literal `0x0` the `!!int` `0x0`); otherwise the list is the bridge's.
 fn yq_keyed_arg_nodes<S: EvalSemantics, V: DocumentValue>(
     result: GenericResult<V>,
     closed: bool,
-) -> Result<Option<Vec<Option<crate::jq::YqScalarNode<'static>>>>, Control> {
+) -> Result<YqKeyArgs, Control> {
     use crate::jq::YqScalarNode;
-    // Outside a closed expression an owned item may be a document node that lost its spelling
-    // (`TRUE` hands on as `true`, `!foo null` as `null`): a string keeps the string match and
-    // anything else matches nothing, the meaning both always had here.
-    let owned_node = |item: &OwnedValue| {
-        let node = YqScalarNode::of_owned(item)?.into_owned();
-        if closed {
-            Some(node)
-        } else if matches!(item, OwnedValue::String(_)) {
-            Some(node.loosened())
-        } else {
-            None
+    let owned_nodes = |list: &OwnedValue| match list {
+        OwnedValue::Array(_) if !closed => YqKeyArgs::Bridge,
+        OwnedValue::Array(items) => YqKeyArgs::Nodes(
+            items
+                .iter()
+                .map(|item| YqScalarNode::of_owned(item).map(YqScalarNode::into_owned))
+                .collect(),
+        ),
+        _ => YqKeyArgs::NotArray,
+    };
+    let cursor_nodes = |cursors: &[V::Cursor]| -> Result<YqKeyArgs, Control> {
+        let mut nodes = Vec::new();
+        for c in cursors {
+            let node = yq_cursor_scalar_node::<S, _>(c).map_err(Control::Error)?;
+            if node.as_ref().is_some_and(YqScalarNode::guess_is_uncertain) {
+                return Ok(YqKeyArgs::Bridge);
+            }
+            nodes.push(node);
+        }
+        Ok(YqKeyArgs::Nodes(nodes))
+    };
+    let elements_of = |c: &V::Cursor| -> Result<YqKeyArgs, Control> {
+        match c.value().as_array() {
+            Some(elements) => {
+                cursor_nodes(&elements.collect_cursors_checked().map_err(Control::Error)?)
+            }
+            None => Ok(YqKeyArgs::NotArray),
         }
     };
-    let owned_nodes = |list: &OwnedValue| match list {
-        OwnedValue::Array(items) => Some(items.iter().map(owned_node).collect::<Vec<_>>()),
-        _ => None,
-    };
-    let cursor_nodes = |cursors: &[V::Cursor]| {
-        cursors
-            .iter()
-            .map(yq_cursor_scalar_node::<S, _>)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(Control::Error)
-    };
-    Ok(match result {
-        GenericResult::OneCursor(c) => match c.value().as_array() {
-            Some(elements) => Some(cursor_nodes(
-                &elements.collect_cursors_checked().map_err(Control::Error)?,
-            )?),
-            None => None,
-        },
-        GenericResult::ManyCursor(cs) => match cs.first().and_then(|c| c.value().as_array()) {
-            Some(elements) => Some(cursor_nodes(
-                &elements.collect_cursors_checked().map_err(Control::Error)?,
-            )?),
-            None => None,
+    match result {
+        GenericResult::OneCursor(c) => elements_of(&c),
+        GenericResult::ManyCursor(cs) => match cs.first() {
+            Some(c) => elements_of(c),
+            None => Ok(YqKeyArgs::NotArray), // patchcov: coverage tolerate-line reason="unreachable: the caller answers an empty output first (#8262)"
         },
         GenericResult::LazySeq(seq) => {
-            let mut nodes = Vec::new();
+            let mut cursors = Vec::new();
             for item in *seq {
-                nodes.push(match item? {
-                    LazyElem::Cursor(c) => {
-                        yq_cursor_scalar_node::<S, _>(&c).map_err(Control::Error)?
-                    }
-                    LazyElem::Owned(v) => owned_node(&v),
-                });
+                match item? {
+                    LazyElem::Cursor(c) => cursors.push(c),
+                    // A computed item: its node is not known.
+                    LazyElem::Owned(_) => return Ok(YqKeyArgs::Bridge),
+                }
             }
-            Some(nodes)
+            cursor_nodes(&cursors)
         }
         GenericResult::LazyKeys {
             fields, collapse, ..
         } => {
             let members = effective_fields_checked(&fields, collapse).map_err(Control::Error)?;
-            Some(cursor_nodes(
-                &members.iter().map(|m| m.key_cursor).collect::<Vec<_>>(),
-            )?)
+            cursor_nodes(&members.iter().map(|m| m.key_cursor).collect::<Vec<_>>())
         }
-        other => match other
-            .materialize_lazy_checked::<S>()
-            .map_err(Control::Error)?
-        {
-            GenericResult::One(v) => owned_nodes(&to_owned::<S, _>(&v).map_err(Control::Error)?),
-            GenericResult::Many(vs) => match vs.first() {
-                Some(v) => owned_nodes(&to_owned::<S, _>(v).map_err(Control::Error)?),
-                None => None,
+        other => Ok(
+            match other
+                .materialize_lazy_checked::<S>()
+                .map_err(Control::Error)?
+            {
+                GenericResult::One(v) => {
+                    owned_nodes(&to_owned::<S, _>(&v).map_err(Control::Error)?)
+                }
+                GenericResult::Many(vs) => match vs.first() {
+                    Some(v) => owned_nodes(&to_owned::<S, _>(v).map_err(Control::Error)?),
+                    None => YqKeyArgs::NotArray, // patchcov: coverage tolerate-line reason="unreachable: the caller answers an empty output first (#8262)"
+                },
+                GenericResult::Owned(list) => owned_nodes(&list),
+                GenericResult::ManyOwned(vs) | GenericResult::Partial(vs, _) => {
+                    vs.first().map_or(YqKeyArgs::NotArray, owned_nodes)
+                }
+                GenericResult::Error(e) => return Err(Control::Error(e)),
+                GenericResult::Break(label) => return Err(Control::Break(label)),
+                GenericResult::Halt(code) => return Err(Control::Halt(code)),
+                _ => YqKeyArgs::NotArray, // patchcov: coverage tolerate-line reason="unreachable: every other variant was answered above or by materialize_lazy_checked (#8262)"
             },
-            GenericResult::Owned(list) => owned_nodes(&list),
-            GenericResult::ManyOwned(vs) | GenericResult::Partial(vs, _) => {
-                vs.first().and_then(owned_nodes)
-            }
-            GenericResult::Error(e) => return Err(Control::Error(e)),
-            GenericResult::Break(label) => return Err(Control::Break(label)),
-            GenericResult::Halt(code) => return Err(Control::Halt(code)),
-            _ => None,
-        },
-    })
+        ),
+    }
 }
 
 /// Whether the keys expression of an `omit`/`pick` reads nothing from the document or a variable,
-/// so every string it gives is one the filter built, a `!!str` node (#8262): literals, and arrays,
-/// commas, negations and arithmetic of them. One-directional: `false` only loosens the strings.
+/// so every value it gives is one the filter built (#8262): literals, and arrays, commas,
+/// negations and arithmetic of them. One-directional: `false` sends computed values to the bridge.
 fn yq_keys_expr_is_closed(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(_) => true,
@@ -44163,11 +44159,12 @@ fn yq_keys_expr_is_closed(expr: &Expr) -> bool {
 /// quoted. The bridge below matched every key by its string value instead. `pick` lists, per
 /// requested node, the first member whose key node matches it, a member picked twice twice.
 ///
-/// Declines (`None`, the bridge unchanged) for jq mode, a value with no cursor or that is not a
-/// mapping, a mapping holding a merge, alias, collection or undecodable key (where the members
-/// the bridge reads are not the mapping's own), a keys expression that reads path context, has a
-/// `?//`, or reads `input`, and a keys expression whose first output is no array (the bridge
-/// raises, where yq reads it as no keys).
+/// Only the keys whose nodes are known take this route: a literal list, a document list, a
+/// `keys` list. Declines (`None`, the bridge unchanged) for jq mode, a value with no cursor or that
+/// is not a mapping, a mapping holding a `<<`, alias, collection or undecodable key or a custom tag
+/// whose guess is not certain (where the members the bridge reads are not the mapping's own, or
+/// the node is not known), a keys expression that reads path context, has a `?//` or an effect
+/// (it may then run twice), and a computed list from an expression that reads the document.
 #[inline(never)]
 fn yq_omit_pick_of_document_object<S: EvalSemantics, V: DocumentValue>(
     builtin: &Builtin,
@@ -44185,9 +44182,11 @@ fn yq_omit_pick_of_document_object<S: EvalSemantics, V: DocumentValue>(
     }
     let cursor = cursor?;
     let fields = value.as_object_listed()?;
+    let closed = yq_keys_expr_is_closed(keys_expr);
+    // An expression the bridge may have to run again must have no effect to repeat.
     if needs_path_context(keys_expr)
         || crate::jq::eval::has_pattern_alternatives(keys_expr)
-        || (crate::jq::input_queue_is_active() && crate::jq::walk::uses_input_builtins(keys_expr))
+        || (!closed && !crate::jq::eval::has_no_effect(keys_expr))
     {
         return None;
     }
@@ -44237,10 +44236,11 @@ fn yq_omit_pick_of_document_object<S: EvalSemantics, V: DocumentValue>(
             )))
         });
     }
-    let args = match yq_keyed_arg_nodes::<S, V>(result, yq_keys_expr_is_closed(keys_expr)) {
-        Ok(Some(args)) => args,
-        Ok(None) if optional => return Some(GenericResult::None),
-        Ok(None) => {
+    let args = match yq_keyed_arg_nodes::<S, V>(result, closed) {
+        Ok(YqKeyArgs::Nodes(args)) => args,
+        Ok(YqKeyArgs::Bridge) => return None,
+        Ok(YqKeyArgs::NotArray) if optional => return Some(GenericResult::None),
+        Ok(YqKeyArgs::NotArray) => {
             return Some(GenericResult::Error(EvalError::new(format!(
                 "{name}: argument must be an array of keys"
             ))))
@@ -44261,15 +44261,9 @@ fn yq_omit_pick_of_document_object<S: EvalSemantics, V: DocumentValue>(
             .filter(|(_, key, _)| !args.iter().flatten().any(|arg| arg.matches(key)))
             .try_for_each(|(display, _, value_cursor)| push(display, value_cursor))
     } else {
-        // A loose string lists no member already listed, as the string match never did.
-        let mut listed = alloc::collections::BTreeSet::new();
         args.iter()
             .flatten()
-            .filter_map(|arg| {
-                let at = keyed.iter().position(|(_, key, _)| key.matches(arg))?;
-                let fresh = listed.insert(at);
-                (fresh || !arg.is_loose()).then(|| &keyed[at])
-            })
+            .filter_map(|arg| keyed.iter().find(|(_, key, _)| key.matches(arg)))
             .try_for_each(|(display, _, value_cursor)| push(display, value_cursor))
     };
     match pushed {

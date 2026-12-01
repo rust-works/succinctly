@@ -188,8 +188,8 @@ fn no_list_of_keys_is_unchanged_8262() -> Result<()> {
     Ok(())
 }
 
-/// A computed list may hold document nodes that lost their spelling (`TRUE` hands on as `true`):
-/// there a bool, `null` or number matches nothing and a string matches by text, as before.
+/// A list computed from the document holds nodes that lost their spelling (`TRUE` hands on as
+/// `true`), so it keeps the string match: the bool matches no key.
 #[test]
 fn a_computed_list_keeps_the_old_meaning_8262() -> Result<()> {
     let doc = "m: {true: v0, k: v1}\nl: [x, TRUE]\n";

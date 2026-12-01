@@ -8029,7 +8029,7 @@ Still divergent: a head comment after a `---` marker goes with the first key whe
 Since [#8262](https://github.com/rust-works/succinctly/issues/8262) `omit` and `pick` match a mapping key as yq does, by its tag and its text: `1: a` / `2: b` with `omit([1])` is `2: b`, and `omit(["1"])` matches only a quoted or `!!str` key.
 Still divergent: a mapping rebuilt before the `omit` or `pick` runs (after a write, under `|=` or `--eval-all`) has lost its keys' quoting, so there a string still matches every key with its text and nothing else matches.
 Still divergent: a mapping that holds a `<<` key (quoted or not), an alias key, a collection key or a custom-tagged key whose text reads as more than a scalar (`!foo "a: b"`) keeps the string match.
-Still divergent: a document node a computation hands on (`keys | .[1:]`, `.l[1:]`, a timestamp in a computed array) has lost its tag, so there a string matches every key with its text and a bool, `null` or number matches nothing, as before.
+Still divergent: a list a computation builds from the document (`keys | .[1:]`, `.l[1:]`, `[.a, .b]`) holds items that lost their tags, so it keeps the string match too: a string matches every key with its text and anything else matches none.
 A copy made through a variable (`. as $v | {"z": $v}`), a recursive merge over it (`. *d {"a": "n"}`) and a slice (`.[0:1]`) carry no such comment, where yq keeps it ([#5003](https://github.com/rust-works/succinctly/issues/5003)).
 
 `pick` copies the document's nodes, so what it keeps is printed as written: trailing comments, flow style, quoting, anchors, tags, a key's own quoting and comment, and the document's head comment.

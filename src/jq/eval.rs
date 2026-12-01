@@ -17921,7 +17921,7 @@ fn static_pattern(pattern: &Pattern) -> bool {
 /// `halt_error`, `system`, `eval`, `load`, `modulemeta` or `shuffle`, no call to a `def`, no `as`
 /// binding's marker or deferred binding, and no `?//` chain, whose body a consumer's stop runs again. Running such an expression twice, or once more than
 /// jq would, is observable only in the time it takes.
-fn has_no_effect(expr: &Expr) -> bool {
+pub(crate) fn has_no_effect(expr: &Expr) -> bool {
     !crate::jq::walk::any_subexpr(expr, &mut |e| match e {
         Expr::Builtin(builtin) => matches!(
             builtin,
@@ -114900,9 +114900,6 @@ pub fn yq_omit_sequence_index(key: &OwnedValue) -> Option<usize> {
 pub struct YqScalarNode<'a> {
     tag: Cow<'a, str>,
     text: Cow<'a, str>,
-    /// A string whose node is not known (a document string a computation handed on without its
-    /// tag): it matches any key with its text, the string-value match the evaluator always made.
-    loose: bool,
 }
 
 impl<'a> YqScalarNode<'a> {
@@ -114924,7 +114921,6 @@ impl<'a> YqScalarNode<'a> {
         Self {
             tag,
             text: Cow::Borrowed(text),
-            loose: false,
         }
     }
 
@@ -114963,28 +114959,7 @@ impl<'a> YqScalarNode<'a> {
         Some(Self {
             tag: Cow::Borrowed(tag),
             text,
-            loose: false,
         })
-    }
-
-    /// This node as one whose tag is not known, whatever its kind: it matches by text alone.
-    #[must_use]
-    pub fn loosened_any(mut self) -> Self {
-        self.loose = true;
-        self
-    }
-
-    /// Whether this is a string whose node is not known ([`Self::loosened`]).
-    #[must_use]
-    pub fn is_loose(&self) -> bool {
-        self.loose
-    }
-
-    /// This node as one whose tag is not known when it is a string ([`Self::matches`]).
-    #[must_use]
-    pub fn loosened(mut self) -> Self {
-        self.loose = self.tag == "!!str";
-        self
     }
 
     /// This node, holding its own tag and text.
@@ -114993,7 +114968,6 @@ impl<'a> YqScalarNode<'a> {
         YqScalarNode {
             tag: Cow::Owned(self.tag.into_owned()),
             text: Cow::Owned(self.text.into_owned()),
-            loose: self.loose,
         }
     }
 
@@ -115036,13 +115010,9 @@ impl<'a> YqScalarNode<'a> {
     }
 
     /// yq's `recursiveNodeEqual(self, other)` for two scalars: the same (guessed) tag, and then
-    /// the same text, unless `self` is tagged `!!null`, which matches any `!!null` node. A loose
-    /// string on either side ([`Self::loosened`]) compares the text alone.
+    /// the same text, unless `self` is tagged `!!null`, which matches any `!!null` node.
     #[must_use]
     pub fn matches(&self, other: &YqScalarNode<'_>) -> bool {
-        if self.loose || other.loose {
-            return self.text == other.text;
-        }
         self.guessed_tag() == other.guessed_tag()
             && (self.tag == "!!null" || self.text == other.text)
     }
