@@ -87308,30 +87308,47 @@ fn recoverable_write_members(expr: &Expr) -> Option<&[Expr]> {
 /// A target that holds a jq-only construct (`foreach`, `reduce`, `try`, `getpath`, `as`) has no yq
 /// oracle to read a no-op from, and keeps the refusal -- a silent no-op there would hide a wrong
 /// acceptance.
+///
+/// A computed key (`(.a + .b)[.k]`, `(.l + .m)[$i]`, #8012) is one more path step: its container
+/// must pass this same test, and so must its key, where a bound variable (`$x`) also counts -- the
+/// key is read as a value, so the variable only names it. A variable as the *container* (`$x[.k]`)
+/// still refuses.
 fn is_yq_grammar_write_target(expr: &Expr) -> bool {
-    !any_subexpr(expr, &mut |node| {
-        !matches!(
-            node,
-            Expr::Identity
-                | Expr::Field(_)
-                | Expr::Index { .. }
-                | Expr::Slice { .. }
-                | Expr::Iterate
-                | Expr::Literal(_)
-                | Expr::Paren(_)
-                | Expr::Pipe(_)
-                | Expr::Comma(_)
-                | Expr::Array(_)
-                | Expr::Object(_)
-                | Expr::Arithmetic { .. }
-                | Expr::Builtin(
-                    Builtin::Length
-                        | Builtin::Keys
-                        | Builtin::KeysUnsorted
-                        | Builtin::ToEntries
-                        | Builtin::ToString
-                )
-        )
+    is_yq_grammar_subexpr(expr, false)
+}
+
+/// [`is_yq_grammar_write_target`], with `in_key` set inside a computed key, where a variable is
+/// also accepted (#8012).
+fn is_yq_grammar_subexpr(expr: &Expr, in_key: bool) -> bool {
+    !search_subexpr(expr, &mut |node| match node {
+        Expr::IndexExpr { target, key } => {
+            if is_yq_grammar_subexpr(target, in_key) && is_yq_grammar_subexpr(key, true) {
+                Visit::Skip
+            } else {
+                Visit::Found
+            }
+        }
+        Expr::Var(_) if in_key => Visit::Descend,
+        Expr::Identity
+        | Expr::Field(_)
+        | Expr::Index { .. }
+        | Expr::Slice { .. }
+        | Expr::Iterate
+        | Expr::Literal(_)
+        | Expr::Paren(_)
+        | Expr::Pipe(_)
+        | Expr::Comma(_)
+        | Expr::Array(_)
+        | Expr::Object(_)
+        | Expr::Arithmetic { .. }
+        | Expr::Builtin(
+            Builtin::Length
+            | Builtin::Keys
+            | Builtin::KeysUnsorted
+            | Builtin::ToEntries
+            | Builtin::ToString,
+        ) => Visit::Descend,
+        _ => Visit::Found,
     })
 }
 
