@@ -9501,6 +9501,15 @@ A finite chain answers on the machine as in jq.
 It tells an eager `repeat` from one a consumer can stop by the nearest consumer it runs inside: a `[...]` or a `reduce` makes it eager, a label of the prelude's (`first`, `limit`, `nth`) or the run's own output does not, and a label whose body has already output, or a label of the user's own, is no consumer.
 The shipped evaluators tell the two apart by the route that evaluates the `repeat`, so the two disagree on some shapes: `[repeat(1) as $x | $x]` and `[def h: repeat(1); h]` are refused on the machine as eager and never end on the shipped routes, and the reverse also occurs (a `repeat` the machine runs unbounded under a consumer that stops it answers where the shipped routes refuse it as eager).
 
+**Reading the document (#7977 step 9).**
+A program the machine takes that reaches no path form reads a document of 4,096 nodes or more through its index, as the shipped route does, instead of materializing it first.
+So it decodes what it reads or promotes, and nothing else: a call-free part over a node reads it as the shipped route does, and an operator, a comparison, an accumulator, a slice, `setpath` or an error's payload promotes the node it is handed, decoding it whole, as materializing does.
+Over `{"a":[1 2],"b":1,"c":[0,1,...,4999]}` `def f: if false then f else . end; .b | f` answers `1`, as with `SUCCINCTLY_CALL_MACHINE=0`, where jq 1.7.1 rejects the document with `Expected separator between values at line 1, column 10`.
+A value the program collects is promoted, so over `[0,1,...,4999,[1 2],3]` `def d($n): if $n <= 0 then . else d($n - 1) end; [.[] | d(0)] | length` is rejected as jq 1.7.1 rejects the document (`Expected separator between values at line 1, column 23896`), where `SUCCINCTLY_CALL_MACHINE=0`, which never decodes the element, answers `5002`.
+Before step 9 the machine materialized the whole document and rejected every malformed value as jq does.
+A run that materializes more of the document than the document holds (one part read again and again) materializes all of it from then on, and so rejects a malformed value wherever it is, as before step 9.
+A program that reaches a path form (`path(f)`, `paths`, `del`, `getpath`, an assignment, or a prelude definition that runs one) and a document of fewer than 4,096 nodes are still materialized, and reject a malformed value wherever it is, as before.
+
 ## An input read whole with no room for it (#7576)
 
 An input `succinctly jq` reads whole that there is no room for ends the run as jq's failed allocation does: `jq: error: cannot allocate memory` and `abort()`, exit 134 to a shell, with nothing on stdout.

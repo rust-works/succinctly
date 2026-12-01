@@ -405,6 +405,13 @@ pub(super) struct LeafCode {
     /// A regex or path builtin the existing evaluator runs whole, its free variables bound
     /// around it ([`native_regex`], [`native_path`]), rather than `Interp::eval`.
     pub native: bool,
+    /// Whether it never reads its input ([`is_input_free`]), so that on a run over a document a
+    /// node input need not be read for it (#7977 step 9).
+    pub input_free: bool,
+    /// Whether it slices: on a run over a document, a node input is then promoted (once,
+    /// shared) and sliced as an owned array is, a copy of the elements' handles, rather than
+    /// each call decoding the range afresh through the index (#7977 step 9).
+    pub slices: bool,
 }
 
 /// A compiled program. It owns everything it holds and nothing in it changes while it runs (a
@@ -432,6 +439,10 @@ pub(super) struct Code {
     pub identities: bool,
     /// The static chains [`Insn::ChainPaths`] resolves.
     pub chains: Vec<Chain>,
+    /// Whether the program reaches a path form ([`is_path_form`]), in its own text or in a
+    /// prelude body it runs: one that can ask a value's identity, so a run over a document
+    /// materializes it (`Compiled::reads_documents`, #7977 step 9).
+    pub paths: bool,
 }
 
 /// A `|=` target that can raise only before its first path (#8248): constant field and index
@@ -520,6 +531,9 @@ struct Compiler<'c, 'e> {
     paths: bool,
     /// Whether the program holds such a path expression ([`asks_identity`]).
     saw_paths: bool,
+    /// Whether the program reaches a path form ([`is_path_form`]), in its own text or a body
+    /// it compiles ([`Code::paths`]).
+    saw_path_forms: bool,
     /// Whether the program can see jq's label numbering ([`counts_labels`]): it then runs
     /// [`PRELUDE`]'s definitions as jq writes them, not [`MACHINE_PRELUDE`]'s spellings, whose
     /// `sub` enters no label where jq's `+=` enters one per edit (#8248).
@@ -608,6 +622,7 @@ fn compile_pass<'e>(
             tracks,
             identities: tracks,
             chains: Vec::new(),
+            paths: false,
         },
         pending: Vec::new(),
         prelude: BTreeMap::new(),
@@ -624,6 +639,7 @@ fn compile_pass<'e>(
         tracks,
         paths,
         saw_paths: false,
+        saw_path_forms: false,
         labels: counts_labels(program),
         alternatives: any_subexpr(program, &mut |e| {
             matches!(
@@ -651,6 +667,7 @@ fn compile_pass<'e>(
     }
     c.mark_tails();
     c.code.main = main;
+    c.code.paths = c.saw_path_forms;
     c.code.identities |= c
         .code
         .leaves
@@ -1355,6 +1372,7 @@ impl<'e> Compiler<'_, 'e> {
         match body {
             Body::Main(e) => {
                 self.saw_paths |= any_subexpr(e, &mut asks_identity);
+                self.saw_path_forms |= any_subexpr(e, &mut is_path_form);
                 self.expr(e)?;
             }
             // A closure argument is part of a body already looked at.
@@ -1363,6 +1381,7 @@ impl<'e> Compiler<'_, 'e> {
                 if any_subexpr(body, &mut declined_anywhere) {
                     return Err(String::from("a prelude body holding a declined form"));
                 }
+                self.saw_path_forms |= any_subexpr(body, &mut is_path_form);
                 self.code.funcs[f as usize].binds =
                     any_subexpr(body, &mut |e| matches!(e, Expr::FuncDef { .. }));
                 self.nslots = u16::try_from(params.len()).map_err(|_| "too many parameters")?;
@@ -1659,10 +1678,16 @@ impl<'e> Compiler<'_, 'e> {
                 None => return Err(format!("${name} is not bound")),
             }
         }
+        let input_free = is_input_free(&e);
+        let slices = any_subexpr(&e, &mut |e| {
+            matches!(e, Expr::Slice { .. } | Expr::SliceExpr { .. })
+        });
         self.code.leaves.push(LeafCode {
             expr: e,
             vars,
             native,
+            input_free,
+            slices,
         });
         let k = (self.code.leaves.len() - 1) as u32;
         self.emit(Insn::Leaf(k));

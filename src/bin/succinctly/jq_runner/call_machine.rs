@@ -1,6 +1,8 @@
 //! The call machine's switch (#7977): the machine is on for the run unless
-//! `SUCCINCTLY_CALL_MACHINE` is `0` (since step 6), and `SUCCINCTLY_DEBUG_CALL_MACHINE_LOG` names a
-//! file each routing decision and each compilation is appended to.
+//! `SUCCINCTLY_CALL_MACHINE` is `0` (since step 6), `SUCCINCTLY_DEBUG_CALL_MACHINE_LOG` names a
+//! file each routing decision and each compilation is appended to, and
+//! `SUCCINCTLY_DEBUG_CALL_MACHINE_DOCUMENT_LOG` one each run over a document read through its index
+//! is (step 9).
 //!
 //! The switch stays a runtime one for measurement: one binary is timed both ways with the variable
 //! set in both arms (`=1` against `=0`, #7961). The library reads no environment for it; this is
@@ -27,6 +29,20 @@ const DECISION_LOG_ENV: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_LOG";
 /// The file [`DECISION_LOG_ENV`] named.
 static DECISION_LOG: OnceLock<PathBuf> = OnceLock::new();
 
+/// A file each run of the machine over a document read through its index, rather than
+/// materialized, appends `document` to (#7977 step 9), while [`SWITCH_ENV`] is on: the tests and
+/// the fuzz harness read it to tell the two apart, which the outputs cannot. A file of its own,
+/// so the readers of [`DECISION_LOG_ENV`] see only decisions and compilations, as before.
+const DOCUMENT_LOG_ENV: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_DOCUMENT_LOG";
+
+/// The file [`DOCUMENT_LOG_ENV`] named.
+static DOCUMENT_LOG: OnceLock<PathBuf> = OnceLock::new();
+
+/// The fewest nodes a document the machine reads through its index holds, for the tests and the
+/// fuzz harness, which reach that route with small inputs (`0`: every document); unset, the
+/// library's own (#7977 step 9).
+const DOCUMENT_NODES_ENV: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_DOCUMENT_NODES";
+
 /// Whether `value`, the content of [`SWITCH_ENV`], turns the machine on: it is on unless the
 /// variable is `0` (#7977 step 6 made it the default).
 fn switch_value_on(value: Option<&OsStr>) -> bool {
@@ -45,6 +61,15 @@ pub(super) fn configure() {
     if let Some(path) = std::env::var_os(DECISION_LOG_ENV).filter(|_| on) {
         let _ = DECISION_LOG.set(PathBuf::from(path));
         path_mode::observe_call_machine(Some(note_decision));
+    }
+    if let Some(path) = std::env::var_os(DOCUMENT_LOG_ENV).filter(|_| on) {
+        let _ = DOCUMENT_LOG.set(PathBuf::from(path));
+        path_mode::observe_call_machine(Some(note_decision));
+    }
+    if let Some(nodes) = std::env::var_os(DOCUMENT_NODES_ENV)
+        .and_then(|value| value.to_str()?.trim().parse::<usize>().ok())
+    {
+        path_mode::set_call_machine_document_nodes(nodes);
     }
 }
 
@@ -117,18 +142,25 @@ fn override_bytes(value: &OsStr) -> Option<usize> {
     value.to_str()?.trim().parse().ok()
 }
 
-/// The line [`DECISION_LOG`] records `event` as.
+/// The line [`DECISION_LOG`] (or, for a run over a document, [`DOCUMENT_LOG`]) records `event`
+/// as.
 fn event_line(event: CallMachineEvent) -> &'static str {
     match event {
         CallMachineEvent::Taken => "taken",
         CallMachineEvent::Declined => "declined",
         CallMachineEvent::Compiled => "compiled",
+        CallMachineEvent::OverDocument => "document",
     }
 }
 
-/// Append one decision or compilation to [`DECISION_LOG`].
+/// Append one decision or compilation to [`DECISION_LOG`], or one run over a document to
+/// [`DOCUMENT_LOG`].
 fn note_decision(event: CallMachineEvent) {
-    let Some(path) = DECISION_LOG.get() else {
+    let log = match event {
+        CallMachineEvent::OverDocument => &DOCUMENT_LOG,
+        _ => &DECISION_LOG,
+    };
+    let Some(path) = log.get() else {
         return;
     };
     if let Ok(mut file) = std::fs::OpenOptions::new()
@@ -166,5 +198,6 @@ mod tests {
         assert_eq!(event_line(CallMachineEvent::Taken), "taken");
         assert_eq!(event_line(CallMachineEvent::Declined), "declined");
         assert_eq!(event_line(CallMachineEvent::Compiled), "compiled");
+        assert_eq!(event_line(CallMachineEvent::OverDocument), "document");
     }
 }
