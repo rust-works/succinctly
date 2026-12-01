@@ -6807,15 +6807,12 @@ struct Unresolvable<'v> {
 /// A loaded document is an owned copy, so a write to an anchor (`load("f") | .b = 2` over
 /// `b: &a 1` / `c: *a`) does not reach its aliases, and the `c: *a` main prints there, as yq does,
 /// is kept: the node the alias stands on still holds what it read as. An alias whose own node a
-/// write changed (`.c = 2`, `.c.d = 2`, a merge into it) is dropped, and so is one that `-S` would
-/// write before its anchor. An alias of a name no alias of those trees used is judged by the three
+/// write changed (`.c = 2`, `.c.d = 2`) is dropped. An alias of a name no alias of those trees used is judged by the three
 /// rules of [`enforce_anchor_soundness`]. Where a name is declared twice, in those trees or in the
 /// output, an alias need not stand for the anchor whose value it matches, and there is no origin.
 struct ReplayOrigin {
     /// Each alias name of the trees, with the values its aliases read as there.
     was: HashMap<String, Vec<OwnedValue>>,
-    /// The anchor names the output declares anywhere.
-    emitted: std::collections::HashSet<String>,
 }
 
 impl ReplayOrigin {
@@ -6893,26 +6890,14 @@ impl ReplayOrigin {
         if read.values().chain(emitted.values()).any(|n| *n > 1) {
             return None;
         }
-        Some(Self {
-            was,
-            emitted: emitted.into_keys().collect(),
-        })
+        Some(Self { was })
     }
 
     /// Whether the alias `*name` stays where it reads as `reads` (true for a value it read as when
-    /// it was read), given the anchors `declared` before it in the output and whether `-S` sorts
-    /// the keys; `None` where the three rules decide.
-    fn keeps(
-        &self,
-        name: &str,
-        reads: impl Fn(&OwnedValue) -> bool,
-        declared: &IndexMap<&str, Declared<'_>>,
-        sort_keys: bool,
-    ) -> Option<bool> {
-        let was = self.was.get(name)?;
-        // `-S` moves a key before the anchor it read, where the program did not.
-        let ordered = !sort_keys || declared.contains_key(name) || !self.emitted.contains(name);
-        Some(ordered && was.iter().any(reads))
+    /// it was read), wherever its anchor is written (main and yq keep an alias `-S` or a reorder
+    /// moves before it); `None` where the three rules decide.
+    fn keeps(&self, name: &str, reads: impl Fn(&OwnedValue) -> bool) -> Option<bool> {
+        Some(self.was.get(name)?.iter().any(reads))
     }
 }
 
@@ -6964,9 +6949,7 @@ fn scan_anchor_soundness<'v, 'c>(
         Some(AnchorMark::Aliases(name))
             if !unresolvable
                 .origin
-                .and_then(|origin| {
-                    origin.keeps(name, |was| reads_as_before(was, value), declared, sort_keys)
-                })
+                .and_then(|origin| origin.keeps(name, |was| reads_as_before(was, value)))
                 .unwrap_or_else(
                     || matches!(declared.get(name.as_str()), Some(d) if d.identical(value)),
                 ) =>
@@ -6997,7 +6980,7 @@ fn scan_anchor_soundness<'v, 'c>(
                     // #8273: a key alias of a tree a replay read is judged as a node's.
                     let keeps = unresolvable.origin.and_then(|origin| {
                         let reads = |was: &OwnedValue| Declared::Node(was).reads_as_key(k);
-                        origin.keeps(name, reads, declared, sort_keys)
+                        origin.keeps(name, reads)
                     });
                     if !keeps.unwrap_or_else(
                         || matches!(declared.get(name), Some(d) if d.reads_as_key(k)),

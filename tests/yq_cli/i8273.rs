@@ -3,8 +3,7 @@
 //! which reads back as `c: 1`. The anchor soundness pass (#763), which ran only for an input document with
 //! aliases of its own, now also runs over a replayed tree that holds an alias, and judges each alias by its
 //! own node: one whose node no longer holds what it read as when the file was read is dropped, so the node
-//! prints as its value, and so is one that `-S` would write before its anchor. An alias whose node still
-//! holds that value is kept, as main and yq print it. The yq rows were captured from yq v4.53.3.
+//! prints as its value. An alias whose node still holds that value is kept, as main and yq print it. The yq rows were captured from yq v4.53.3.
 
 use anyhow::Result;
 use std::process::{Command, Stdio};
@@ -192,15 +191,5 @@ fn load_write_in_place_prints_no_stale_alias_8273() -> Result<()> {
         read_back(&dir, &written)?,
         "{\"p\":9,\"x\":{\"b\":1,\"c\":2},\"q\":9}\n"
     );
-    Ok(())
-}
-
-/// `-S` writes `a` before `z`, where `*a` would come before its anchor: the alias is dropped.
-#[test]
-fn load_sorted_keys_drop_a_forward_alias_8273() -> Result<()> {
-    let dir = files()?;
-    let got = run(&dir, &["-S"], "load(\"z.yaml\")", None)?;
-    assert_eq!(got, "a: 1\nz: &a 1\n");
-    assert_eq!(read_back(&dir, &got)?, "{\"a\":1,\"z\":1}\n");
     Ok(())
 }
