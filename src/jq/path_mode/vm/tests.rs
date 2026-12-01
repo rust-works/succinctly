@@ -10,7 +10,7 @@ use alloc::collections::BTreeSet;
 use proptest::prelude::*;
 
 /// Every instruction, by [`compile::insn_name`].
-const INSTRUCTIONS: [&str; 53] = [
+const INSTRUCTIONS: [&str; 54] = [
     "Dup",
     "DupN",
     "Pop",
@@ -55,6 +55,7 @@ const INSTRUCTIONS: [&str; 53] = [
     "Raise",
     "SetPath",
     "GetPath",
+    "ChainPaths",
     "MatchImpl",
     "Call",
     "TailJump",
@@ -69,7 +70,8 @@ const INSTRUCTIONS: [&str; 53] = [
 
 /// Programs that between them compile to every instruction, with jq's outputs.
 const INSTRUCTION_ROWS: &[(&str, &[&str])] = &[
-    // `|=` compiled in place (#8248): `GetPath` reads each path's value.
+    // `|=` compiled in place (#8248): `ChainPaths` takes a static chain's paths, `GetPath` reads
+    // each path's value.
     (
         r#"def r($n): if $n <= 0 then . else r($n - 1) end; {"a":[1,2]} | .a[] |= r(1) + 1"#,
         &[r#"{"a":[2,3]}"#],
@@ -4205,9 +4207,11 @@ fn a_run_asks_identities_only_where_a_path_is_tracked_8248() {
             true,
         ),
         (
+            // A static chain's `|=`, in place: its paths come from `ChainPaths`, which asks no
+            // identity.
             r#"{"a":"x"} | walk(.) | .a |= r + "y""#,
             &[r#"{"a":"xy"}"#],
-            true,
+            false,
         ),
         // The existing evaluator answers each path of `paths((., .))` twice, as one array: its
         // strings are promoted all the same, so `paths(f)`'s `path(..)` finds them.

@@ -166,6 +166,9 @@ pub(super) enum Insn {
     /// `CALL_BUILTIN` of `setpath`: `[value, path, in] -> [in']`, the input moved in, so a
     /// uniquely held container is written in place.
     SetPath,
+    /// `[path(t)]` of a static chain `t` ([`Chain`], [`Code::chains`]): `[in] -> [paths]`, its
+    /// errors jq's `INDEX` and `EACH` ones, raised before any path is answered (#8248).
+    ChainPaths(u32),
     /// `CALL_BUILTIN` of `getpath` outside a tracked path: `[path, in] -> [in's value at path]`,
     /// `null` where the path runs out of the value (#8248, [`Compiler::modify`]).
     GetPath,
@@ -264,6 +267,7 @@ impl Insn {
             | Self::Raise
             | Self::SetPath
             | Self::GetPath
+            | Self::ChainPaths(_)
             | Self::MatchImpl
             | Self::Call { .. }
             | Self::TailJump { .. }
@@ -326,6 +330,7 @@ pub(super) fn insn_name(insn: &Insn) -> &'static str {
         Insn::Raise => "Raise",
         Insn::SetPath => "SetPath",
         Insn::GetPath => "GetPath",
+        Insn::ChainPaths(_) => "ChainPaths",
         Insn::MatchImpl => "MatchImpl",
         Insn::Call { .. } => "Call",
         Insn::TailJump { .. } => "TailJump",
@@ -424,6 +429,15 @@ pub(super) struct Code {
     /// or a leaf runs a path form on `Interp::eval`, which tracks inside the leaf. A document
     /// is promoted for code that can (#8248).
     pub identities: bool,
+    /// The static chains [`Insn::ChainPaths`] resolves.
+    pub chains: Vec<Chain>,
+}
+
+/// A `|=` target that can raise only before its first path (#8248): constant field and index
+/// steps (`keys`), then at most one `.[]` (`each`: `Some(optional)`).
+pub(super) struct Chain {
+    pub keys: Vec<OwnedValue>,
+    pub each: Option<bool>,
 }
 
 /// A name in scope at compile time, with the function that owns its slot.
@@ -586,6 +600,7 @@ fn compile_pass<'e>(
             collects: Vec::new(),
             tracks,
             identities: tracks,
+            chains: Vec::new(),
         },
         pending: Vec::new(),
         prelude: BTreeMap::new(),
@@ -1059,35 +1074,50 @@ fn operand_var(i: usize) -> String {
     format!("%operand{i}")
 }
 
-/// Whether the path target `p` of a `|=` can raise only before its first path (#8248): constant
-/// field and index steps, then at most one `.[]` or `.[]?` at the end. Its paths can then all be
-/// taken before the fold starts ([`Compiler::modify`]), since `.[]` raises nothing once it has
-/// answered: every error and every write comes in the order the lazy fold has.
-fn raises_before_its_first_path(p: &Expr) -> bool {
-    fn single(e: &Expr) -> bool {
+/// The path target `p` of a `|=` as a [`Chain`], when it is one: constant field and index steps,
+/// then at most one `.[]` or `.[]?` at the end. Such a target can raise only before its first
+/// path, so its paths can all be taken before the fold starts ([`Compiler::modify`]): `.[]`
+/// raises nothing once it has answered, and every error and every write comes in the order the
+/// lazy fold has.
+fn static_chain(p: &Expr) -> Option<Chain> {
+    fn step(e: &Expr, keys: &mut Vec<OwnedValue>) -> bool {
         match e {
-            Expr::Identity | Expr::Field(_) | Expr::Index { .. } => true,
-            Expr::Paren(inner) => single(inner),
-            Expr::Pipe(stages) => stages.iter().all(single),
+            Expr::Identity => true,
+            Expr::Field(k) => {
+                keys.push(string(k));
+                true
+            }
+            Expr::Index { idx, key: None } => {
+                keys.push(OwnedValue::Int(*idx));
+                true
+            }
+            Expr::Paren(inner) => step(inner, keys),
+            Expr::Pipe(stages) => stages.iter().all(|stage| step(stage, keys)),
             _ => false,
         }
     }
-    fn last(e: &Expr) -> bool {
+    fn each(e: &Expr) -> Option<bool> {
         match e {
-            Expr::Iterate => true,
-            Expr::Optional(inner) => matches!(**inner, Expr::Iterate),
-            Expr::Paren(inner) => last(inner),
-            e => single(e),
+            Expr::Iterate => Some(false),
+            Expr::Optional(inner) if matches!(**inner, Expr::Iterate) => Some(true),
+            Expr::Paren(inner) => each(inner),
+            _ => None,
         }
     }
-    match p {
-        Expr::Paren(inner) => raises_before_its_first_path(inner),
-        Expr::Pipe(stages) => match stages.split_last() {
-            Some((end, init)) => init.iter().all(single) && last(end),
-            None => false,
-        },
-        e => last(e),
+    let mut keys = Vec::new();
+    let stages: &[Expr] = match p {
+        Expr::Pipe(stages) => stages,
+        other => core::slice::from_ref(other),
+    };
+    let (end, init) = stages.split_last()?;
+    if !init.iter().all(|stage| step(stage, &mut keys)) {
+        return None;
     }
+    let each = each(end);
+    if each.is_none() && !step(end, &mut keys) {
+        return None;
+    }
+    Some(Chain { keys, each })
 }
 
 /// Names a leaf binds inside itself, and the names it reads.
@@ -2508,14 +2538,13 @@ impl<'e> Compiler<'_, 'e> {
         self.emit(Insn::Dup);
         self.emit(Insn::Store(value));
         self.emit(Insn::NewAcc(deleted));
-        let done = if raises_before_its_first_path(path) {
-            // Every path at once, in one leaf, which takes the input with it, so the value is
-            // the only holder of its container when the first write comes. `Interp` tracks them
-            // inside the leaf, so the code tracks nothing itself.
-            let paths = Expr::Array(Box::new(Expr::Builtin(Builtin::Path(Box::new(
-                path.clone(),
-            )))));
-            self.leaf_code_over(paths, &[], false)?;
+        let done = if let Some(chain) = static_chain(path) {
+            // Every path at once, by one instruction that takes the input with it, so the value
+            // is the only holder of its container when the first write comes, and nothing tracks
+            // a path or asks an identity.
+            self.code.chains.push(chain);
+            let k = u32::try_from(self.code.chains.len() - 1).map_err(|_| "too many chains")?;
+            self.emit(Insn::ChainPaths(k));
             let done = self.emit(Insn::Fork(0));
             self.emit(Insn::Each(false));
             self.emit(Insn::Dup);

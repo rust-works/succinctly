@@ -2337,6 +2337,37 @@ impl<'c, 'e> Vm<'c, 'e> {
                 self.check_built(&written)?;
                 self.push(written)?;
             }
+            Insn::ChainPaths(k) => {
+                let code = self.code;
+                let chain = &code.chains[*k as usize];
+                let mut value = self.data.pop();
+                for key in &chain.keys {
+                    value = self.it.jv_get(&value, key)?;
+                }
+                let path = |last: Option<OwnedValue>| {
+                    OwnedValue::Array(chain.keys.iter().cloned().chain(last).collect())
+                };
+                let paths: Vec<OwnedValue> = match (chain.each, &value) {
+                    (None, _) => vec![path(None)],
+                    (Some(_), OwnedValue::Object(map)) => map
+                        .iter_stored()
+                        .map(|(key, _)| path(Some(object_key(key))))
+                        .collect(),
+                    (Some(_), OwnedValue::Array(items)) => (0..items.len())
+                        .map(|i| path(Some(OwnedValue::Int(i as i64))))
+                        .collect(),
+                    (Some(true), _) => Vec::new(),
+                    (Some(false), _) => {
+                        return Err(
+                            match self.it.each(value, Reg::top(), false, &mut |_, _| Ok(())) {
+                                Err(raise) => raise,
+                                Ok(()) => unsupported("iterate answered"),
+                            },
+                        );
+                    }
+                };
+                self.push(OwnedValue::Array(paths.into_iter().collect()))?;
+            }
             // Only `Compiler::modify` emits it, where no path is tracked.
             Insn::GetPath => {
                 let input = self.data.pop();
