@@ -15853,6 +15853,10 @@ struct CursorDocument<C: DocumentCursor> {
     /// ([`super::path_mode::read_limit`]); `usize::MAX` before [`DocNodes::begin`] and once the
     /// memo has answered for the share (the root materialized, or found not to decode).
     read_limit: core::cell::Cell<usize>,
+    /// The furthest node the run has read, by id: an element or a member `EACH` hands out past it
+    /// moves forward through the document, and counts [`super::path_mode::FORWARD_READ`] reads
+    /// ([`Self::count_read`]).
+    furthest: core::cell::Cell<usize>,
     /// Whether the run has materialized the document's root ([`DocNodes::whole`]), as the memo
     /// said when it was last asked: every materialization of the run is followed by a
     /// [`Self::settle_memo`], which asks it.
@@ -15868,8 +15872,29 @@ impl<C: DocumentCursor> CursorDocument<C> {
             slots: core::cell::RefCell::new(None),
             reads: core::cell::Cell::new(0),
             read_limit: core::cell::Cell::new(usize::MAX),
+            furthest: core::cell::Cell::new(0),
             whole: core::cell::Cell::new(false),
         }
+    }
+
+    /// Count a read of `node` through the index ([`Self::count_reads`]): one read, or, for an
+    /// element or a member `EACH` hands out (`steps`) past every node read before,
+    /// [`super::path_mode::FORWARD_READ`], so that a run moving through the document reaches its
+    /// share sooner than one reading the same few nodes again and again, or a few fields of the
+    /// document once (#8288).
+    #[inline]
+    fn count_read(&self, node: usize, steps: bool) {
+        let weight = if node > self.furthest.get() {
+            self.furthest.set(node);
+            if steps {
+                super::path_mode::FORWARD_READ
+            } else {
+                1
+            }
+        } else {
+            1
+        };
+        self.count_reads(weight);
     }
 
     /// Count `n` reads of the document through its index, and materialize the root if they take
@@ -15976,6 +16001,7 @@ impl<C: DocumentCursor> DocNodes for CursorDocument<C> {
         let budget = self.nodes().unwrap_or(usize::MAX);
         self.read_limit.set(super::path_mode::read_limit(budget));
         self.reads.set(0);
+        self.furthest.set(self.root.node_id());
         self.whole.set(false);
         *self.slots.borrow_mut() = Some(slot_memo::enter(self.token));
         *self.memo.borrow_mut() = Some(doc_memo::enter(self.token, budget));
@@ -16024,7 +16050,13 @@ impl<C: DocumentCursor> DocNodes for CursorDocument<C> {
             // patchcov: coverage tolerate-line reason="unreachable: the machine asks only a field, an index, type or length, each one output or an error in jq mode"
             _ => return None,
         };
-        self.count_reads(1);
+        self.count_read(
+            match answer {
+                Ok(DocVal::Node(read)) => read,
+                _ => node,
+            },
+            false,
+        );
         Some(answer)
     }
 
@@ -16041,12 +16073,12 @@ impl<C: DocumentCursor> DocNodes for CursorDocument<C> {
             // patchcov: coverage tolerate-line reason="unreachable: `.[]` over an object answers its value cursors or an error"
             _ => return Err(EvalError::new("internal error: an object's members")),
         }
-        self.count_reads(1);
+        self.count_read(node, false);
         Ok(())
     }
 
-    fn read_member(&self) {
-        self.count_reads(1);
+    fn read_member(&self, member: usize) {
+        self.count_read(member, true);
     }
 
     fn take_root(&self) -> Result<OwnedValue, EvalError> {
@@ -16063,7 +16095,7 @@ impl<C: DocumentCursor> DocNodes for CursorDocument<C> {
         if !first.element_gap_ok(true) {
             return None;
         }
-        self.count_reads(1);
+        self.count_read(first.node_id(), true);
         Some(first.node_id())
     }
 
@@ -16076,7 +16108,7 @@ impl<C: DocumentCursor> DocNodes for CursorDocument<C> {
                 if !next.element_gap_ok(false) {
                     return Err(self.malformed_elements(node));
                 }
-                self.count_reads(1);
+                self.count_read(next.node_id(), true);
                 Ok(Some(next.node_id()))
             }
             None if trailing_element_gap_ok(&c, b']') => Ok(None),
@@ -16113,6 +16145,9 @@ impl<C: DocumentCursor> DocNodes for CursorDocument<C> {
         };
         // A leaf may have materialized what the memo counts, so the memo is asked whatever the
         // reads come to.
+        if node > self.furthest.get() {
+            self.furthest.set(node);
+        }
         self.reads
             .set(self.reads.get().saturating_add(1 + elements));
         self.settle_memo();
@@ -16224,6 +16259,37 @@ fn a_run_that_stays_lazy_remembers_nothing_8251() {
         }
         assert!(!doc_memo::active(), "the memo still remembers");
         assert!(!doc.whole());
+    });
+}
+
+/// An element `EACH` hands out past every node read before counts [`super::path_mode::FORWARD_READ`]
+/// against the read share, any other read one (#8288): reading `.users` of the root three times
+/// stays within a share of 6 reads, which the first element read after them passes.
+#[cfg(all(test, feature = "std"))]
+#[test]
+fn a_read_moving_forward_counts_more_than_one_read_again_8288() {
+    let records: Vec<String> = (0..1000).map(|i| format!(r#"{{"id":{i}}}"#)).collect();
+    let text = format!(r#"{{"users":[{}]}}"#, records.join(","));
+    with_json_document(&text, |doc| {
+        doc.begin();
+        // 3,003 nodes: a share of 6 reads.
+        assert_eq!(
+            super::path_mode::read_limit(doc.nodes().expect("counted")),
+            6
+        );
+        let users = Expr::Field("users".into());
+        let mut node = None;
+        for _ in 0..3 {
+            match doc.single(&users, doc.root()) {
+                Some(Ok(DocVal::Node(n))) => node = Some(n),
+                other => panic!("{other:?}"),
+            }
+        }
+        // Three reads of a field, forward or not (1 each).
+        assert!(!doc.whole(), "switched on reads of one node");
+        doc.first_element(node.expect("a node"))
+            .expect("an element");
+        assert!(doc.whole(), "a read moving forward counted one");
     });
 }
 

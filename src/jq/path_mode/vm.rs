@@ -3272,7 +3272,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         resume: usize,
     ) -> Result<(), Raise> {
         if let Some(doc) = self.doc {
-            doc.read_member();
+            doc.read_member(member);
         }
         if rest.len() > 0 {
             self.fork(Kind::EachMembers {

@@ -2313,8 +2313,8 @@ pub(crate) trait DocNodes {
     /// hands them out, onto `out`, every member checked first as it checks them, or the error it
     /// raises; the members are counted as read only as [`Self::read_member`] hands them out.
     fn members(&self, node: usize, out: &mut Vec<usize>) -> Result<(), EvalError>;
-    /// Count one member [`Self::members`] listed as read, as it is handed out.
-    fn read_member(&self);
+    /// Count `member`, one [`Self::members`] listed, as read, as it is handed out.
+    fn read_member(&self, member: usize);
     /// `expr`, a call-free leaf (or `.[]`, `.k`, `.[n]`), run by the shipped evaluator on `node`:
     /// its outputs pushed onto `out`, nodes where it answers nodes, and the escape that ended it.
     fn eval(&self, expr: &Expr, node: usize, out: &mut Vec<DocVal>) -> Option<Control>;
@@ -2357,11 +2357,27 @@ pub fn set_call_machine_document_nodes(nodes: usize) {
 /// How much of a document a run over it reads through its index before it materializes the
 /// document's root instead, in thousandths of the document's nodes (#7977 step 9, #8251's
 /// review): every node read counts, a leaf, an `INDEX` or an `EACH` over a node and each element
-/// or member `EACH` hands out. A read through the index costs several times what materializing a
-/// node costs, so a program that reads a large share of the document is cheaper materialized; one
-/// that reads little stays lazy. Past the share the run pays the reads it made and one
-/// materialization, as the materializing machine pays the materialization.
+/// or member `EACH` hands out, and one of those past every node read before counts
+/// [`FORWARD_READ`]. A read through the index costs several times what materializing a node costs,
+/// so a program that reads a large share of the document is cheaper materialized; one that reads
+/// little stays lazy. Past the share the run pays the reads it made and one materialization, as
+/// the materializing machine pays the materialization.
+///
+/// A sweep of the share after #8288 cut a read's cost (instructions against the materializing
+/// machine, Apple M5 Max): a run that never switches is cheaper on the walks that read every node
+/// (0.85-0.93), but not on one that reads a few fields of every record (1.02-1.03), and a program
+/// that reads one part again and again pays for every read (1.53 collecting a 2,000-member object
+/// 3,000 times); a share from 20 to 500 is worse than 2 on every walk (up to 1.45), as it reads
+/// more before it switches, and 1 switches `limit(3; .[])` in a loop (3.4).
 const READ_PERMILLE: usize = 2;
+
+/// The reads an element or a member `EACH` hands out past every node read before counts for,
+/// against [`READ_PERMILLE`] (#8288): a run that moves through the document, as a walk does,
+/// reaches its share sooner, so that the part it reads through the index before materializing the
+/// document, and runs again over it, is shorter, while one that reads the same few nodes again and
+/// again (`limit(3; .users[])` in a loop), or a few fields once (`first` down the records), reads
+/// as many as before.
+pub(crate) const FORWARD_READ: usize = 4;
 
 /// [`READ_PERMILLE`], unless a measurement set another ([`set_call_machine_read_permille`]).
 static READ_PERMILLE_SET: core::sync::atomic::AtomicUsize =
