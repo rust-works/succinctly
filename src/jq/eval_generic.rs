@@ -43332,13 +43332,24 @@ fn path_context_resolve_constants<S: EvalSemantics>(
                 }
             }
         }
-        Expr::Pipe(exprs) => Expr::Pipe(
-            exprs
-                .iter()
-                .map(|e| path_context_resolve_constants::<S>(e, at))
-                .collect::<Result<Vec<_>, _>>()?
-                .into(),
-        ),
+        Expr::Pipe(exprs) => {
+            // #8053: the dotless brackets after a term that reads path context lose their mark,
+            // so the empty-stage rule, which no longer sees the read once it is a constant,
+            // declines the term as it did before (`.c | map(. = (select(false) | {"k": key}[0]))`
+            // is `[2,7]` in yq).
+            let mut after_read = false;
+            let mut rewritten = Vec::with_capacity(exprs.len());
+            for e in exprs.iter() {
+                match e.yq_dotless_bracket() {
+                    Some(bracket) if after_read => rewritten.push(bracket.clone()),
+                    _ => {
+                        after_read = super::eval::needs_path_context_outside_errors(e);
+                        rewritten.push(path_context_resolve_constants::<S>(e, at)?);
+                    }
+                }
+            }
+            Expr::Pipe(rewritten.into())
+        }
         Expr::Limit { n, expr } => Expr::Limit {
             n: boxed(n)?,
             expr: boxed(expr)?,
