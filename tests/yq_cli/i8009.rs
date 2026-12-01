@@ -100,14 +100,8 @@ const ROWS: &[(&[&str], &str, &str, &str)] = &[
         "a: [1]\nc: 2\n",
         "a: [1, 2]\nc: 2\n",
     ),
-    // An alias a later write replaces, a comment above a block mapping and an empty mapping that
-    // `+` adds to are not replayed: each prints as it did.
-    (
-        &["-n"],
-        "env(SUCCINCTLY_R8009) | .c = 2",
-        "",
-        "b: &a 1\nc: 2\n",
-    ),
+    // A comment above a block mapping and an empty mapping that `+` adds to are not replayed: each
+    // prints as it did, which is yq's output.
     (&[], ".a = env(SUCCINCTLY_K8009)", MAP, "a:\n  b: 1\nc: 2\n"),
     (&[], "env(SUCCINCTLY_E8009) | . + {\"z\": 1}", MAP, "z: 1\n"),
     (&[], "env(SUCCINCTLY_E8009)", MAP, "{}\n"),
@@ -192,6 +186,14 @@ const KEPT: &[(&[&str], &str, &str, &str, &str)] = &[
         MAP,
         "a: 1\nc: 2\nn:\n  m:\n    b: 1\n",
         "a: 1\nc: 2\nn:\n  m: {b: 1}\n",
+    ),
+    // An alias a later write replaces: the value is right, without yq's `&a`.
+    (
+        &["-n"],
+        "env(SUCCINCTLY_R8009) | .c = 2",
+        "",
+        "b: 1\nc: 2\n",
+        "b: &a 1\nc: 2\n",
     ),
     // An anchor, and a comment beside a block node.
     (&[], "env(SUCCINCTLY_A8009)", MAP, "b: 1\n", "&x {b: 1}\n"),
