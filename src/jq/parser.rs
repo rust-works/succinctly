@@ -3059,6 +3059,8 @@ fn yq_visit_flat_stages(stage: &Expr, visit: &mut dyn FnMut(&Expr) -> bool) -> b
         Expr::Paren(inner) if matches!(super::eval::unwrap_paren(inner), Expr::Pipe(_)) => {
             yq_visit_flat_stages(inner, visit)
         }
+        // #8053: a dotless bracket is one stage, which keeps its mark.
+        marked if marked.yq_dotless_bracket().is_some() => visit(marked),
         Expr::Pipe(inner) => inner.iter().any(|stage| yq_visit_flat_stages(stage, visit)),
         other => visit(other),
     }
