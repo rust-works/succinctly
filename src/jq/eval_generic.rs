@@ -44293,9 +44293,12 @@ fn yq_keys_expr_reads_bindings(expr: &Expr) -> bool {
         }
         Expr::Pipe(stages) => stages.split_first().is_some_and(|(head, rest)| {
             yq_keys_expr_reads_bindings(head)
-                && rest
-                    .iter()
-                    .all(|stage| matches!(stage, Expr::Field(_) | Expr::Index { .. }))
+                && rest.iter().all(|stage| {
+                    // A bracket written right after the term (`$k[1]`) is a pipe of that one
+                    // stage (#8053).
+                    let step = stage.yq_dotless_bracket().unwrap_or(stage);
+                    matches!(step, Expr::Field(_) | Expr::Index { .. })
+                })
         }),
         _ => false,
     }

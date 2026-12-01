@@ -40,6 +40,44 @@ fn an_alias_key_matches_no_index_8266() -> Result<()> {
     Ok(())
 }
 
+/// An index into a variable keeps the node however it is spelled: `$l[1]`, which yq mode parses
+/// as the bracket alone in a pipe of one stage (#8053), and the dotted and piped forms.
+#[test]
+fn an_index_into_a_variable_keeps_the_node_8266() -> Result<()> {
+    let doc = "s: [a, b, c]\ni: [&a 1, *a]\nl: [*a]\nm: {k: [&z 0, *z, *a]}\n";
+    let (all, without_a, without_b) = (
+        "[\"a\",\"b\",\"c\"]\n",
+        "[\"b\",\"c\"]\n",
+        "[\"a\",\"c\"]\n",
+    );
+    for (filter, expected) in [
+        (".i as $l | .s | omit([($l)[1]])", all),
+        (".i as $l | .s | omit([($l[1])])", all),
+        (".i as $l | .s | omit([$l[-1]])", all),
+        (".l as $l | .s | omit([$l[0]])", all),
+        (".i as $l | .s | omit([$l.[1]])", all),
+        (".i as $l | .s | omit([$l.[0]])", without_b),
+        (".i as $l | 1 as $j | .s | omit([$l.[$j]])", all),
+        (".i as $l | .s | omit([$l | .[1]])", all),
+        (".i as $l | .s | omit([($l | .[1])])", all),
+        (".i as $l | .s | omit([($l | .[0])])", without_b),
+        (".i[1] as $k | .s | omit([[$k][0]])", all),
+        // Two brackets in a row, each a pipe of one stage.
+        (".m as $m | .s | omit([$m[\"k\"][0]])", without_a),
+        (".m as $m | .s | omit([$m[\"k\"][1]])", all),
+        (".m as $m | .s | omit([$m[\"k\"][2]])", all),
+        (".m as $m | .s | omit([$m.k[1]])", all),
+        (".m as $m | .s | omit([$m.k.[0]])", without_a),
+        // A list of more than the variable's node, and a sum over it.
+        (".i as $l | .s | omit([$l[0], 2])", "[\"a\"]\n"),
+        (".i as $l | .s | omit([$l[0] + 2])", all),
+    ] {
+        let got = run_yq_stdin(filter, doc, JSON)?;
+        assert_eq!(got, (expected.to_string(), 0), "{filter}");
+    }
+    Ok(())
+}
+
 /// yq's `omit` leaves an alias node alone, whatever it lists.
 #[test]
 fn omit_on_an_alias_keeps_every_item_8266() -> Result<()> {
