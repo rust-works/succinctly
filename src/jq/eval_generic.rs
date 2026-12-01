@@ -26676,8 +26676,10 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                 // `yq_list_stage` matched this exact pattern to pick `at`.
                 unreachable!("the stage yq_list_stage selected as a union is an Expr::Comma")
             };
+            // #8245: which branches' values stand at the node they were made from.
+            let placed = yq_union_placed_leaves(stages, at);
             let mut united: Vec<YqContextItem<V>> = Vec::new();
-            for branch in branches {
+            for (i, branch) in branches.iter().enumerate() {
                 let mut flat: Vec<Expr> = Vec::new();
                 yq_flatten_pipe_stages(core::slice::from_ref(branch), &mut flat);
                 // Same as `eval_each_generic`'s own `Comma` arm: a branch that
@@ -26685,7 +26687,12 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                 // evaluated -- with the whole union's result discarded, per
                 // `collect_yq_context`.
                 match collect_yq_context::<S, V>(&flat, &context, optional, cur) {
-                    Ok(branch_items) => united.extend(branch_items),
+                    Ok(mut branch_items) => {
+                        if placed.get(i).copied().unwrap_or(false) {
+                            place_computed_at_nodes(&mut branch_items, &context);
+                        }
+                        united.extend(branch_items);
+                    }
                     Err(control) => return Flow::Escaped(control),
                 }
             }
@@ -49223,6 +49230,57 @@ fn yq_bind_leaf_computes(stage: &Expr) -> bool {
 /// read them by materializing the whole input once per value.
 fn yq_bind_leaf_origin<C: DocumentCursor>(leaf: &Expr, node: &C) -> Option<BindOrigin> {
     yq_bind_leaf_computes(leaf).then(|| bind_origin_of_cursor(node))
+}
+
+/// For a union the context-list walk runs at `stages[at]`, which of its branches hand on values
+/// that the next stage reads only for where they stand (#8245): one flag per branch, all `false`
+/// (an empty list) unless the pipe has the one shape [`yq_bind_shape`] admits for an `as` source
+/// (#8210), navigation and then a union of leaves, and the stage right after the union is `path`,
+/// `key` or `parent`.
+///
+/// yq places a value a leaf computes from a node (`. + 1`, `[.]`) where that node stands, so over
+/// `x: [[1, 2, 3]]` `[.x[] | .[] | (., . + 1) | path]` is
+/// `[["x",0,0],["x",0,1],["x",0,2],["x",0,0],["x",0,1],["x",0,2]]` in yq v4.53.3, where the walk
+/// handed `. + 1` on with no position (`[]`). Those three readers answer from the position alone,
+/// so the walk hands each such value on as the node it was made from
+/// ([`place_computed_at_nodes`]): the value was still made, once, and nothing reads it but the
+/// reader, whose answer is the node's. Any other next stage (`select(path | ...)`, which would hand
+/// the value itself on, `tostring | path`, a `with_dtf`) keeps the unplaced value.
+fn yq_union_placed_leaves(stages: &[Expr], at: usize) -> Vec<bool> {
+    let reads_position = matches!(
+        stages.get(at + 1).map(unwrap_paren),
+        Some(Expr::Builtin(
+            Builtin::PathNoArg | Builtin::Key | Builtin::Parent
+        ))
+    );
+    if !reads_position {
+        return Vec::new();
+    }
+    // `stages[at]` is a union, so a shape has no `with_dtf` around it.
+    yq_bind_shape(&stages[..=at]).map_or_else(Vec::new, |shape| {
+        shape
+            .leaves
+            .iter()
+            .map(|leaf| yq_bind_leaf_computes(leaf))
+            .collect()
+    })
+}
+
+/// Hands each value of a branch [`yq_union_placed_leaves`] picks on as the context entry it was made
+/// from, when that entry is a document node (#8245). A leaf makes exactly one value per entry, in
+/// the entries' order, or raises and ends the union, so `items` and `context` pair one for one.
+fn place_computed_at_nodes<V: DocumentValue>(
+    items: &mut [YqContextItem<V>],
+    context: &[YqContextItem<V>],
+) {
+    if items.len() != context.len() {
+        return; // patchcov: coverage tolerate-line reason="unreachable: a leaf (`. OP literal`, `[.]`) makes one value per entry or raises, which ends the union before this (#8245)"
+    }
+    for (item, entry) in items.iter_mut().zip(context) {
+        if let YqContextNode::Cursor(node) = entry.node {
+            item.node = YqContextNode::Cursor(node);
+        }
+    }
 }
 
 /// An `as` stage inside the owned identity pipe (#2563).
