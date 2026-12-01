@@ -3403,19 +3403,21 @@ fn yq_var_stage_once(stages: Vec<Expr>, env_args_pseudo: bool) -> Expr {
         prefix.push(before);
         rest[0] = after;
     }
-    let mut out = Vec::with_capacity(rest.len() + 2);
+    let mut out = Vec::with_capacity(rest.len() + 1);
     // #8053: a dotless bracket after the once-stage (`$v[0]`) reads its keys over the stage's
-    // context, which yq splats when that is empty (`select(false) | $v[0]` is every member of
-    // `$v`). So the stage stands after a context that is empty when the prefix answers nothing,
-    // `true` once otherwise, and the empty-stage rule answers the empty one. A slice slices `$v`
-    // either way.
-    let dotless = rest
-        .get(1)
-        .and_then(Expr::yq_dotless_bracket)
-        .is_some_and(|bracket| {
-            !matches!(bracket, Expr::Slice { .. })
-                && !matches!(bracket, Expr::Optional(inner) if matches!(**inner, Expr::Slice { .. }))
-        });
+    // context, which yq splats when that is empty: `select(false) | $v[0]` is every member of
+    // `$v`. So the stage and its dotless brackets run as written after a prefix that answered,
+    // and splatted after one that answered nothing (`super::eval::yq_reemit_rest`). A slice
+    // slices `$v` either way, so a run of slices keeps the plain form.
+    let run = 1 + rest[1..]
+        .iter()
+        .take_while(|stage| stage.yq_dotless_bracket().is_some())
+        .count();
+    let dotless = rest[1..run].iter().any(|stage| {
+        stage
+            .yq_dotless_bracket()
+            .is_some_and(|bracket| !super::eval::dotless_bracket_slices(bracket))
+    });
     out.push(Expr::Reduce {
         input: Box::new(yq_var_stage_once(prefix, env_args_pseudo)),
         patterns: vec![Pattern::Var("_".to_string())],
@@ -3431,7 +3433,14 @@ fn yq_var_stage_once(stages: Vec<Expr>, env_args_pseudo: bool) -> Expr {
         })),
     });
     if dotless {
-        out.push(Expr::Builtin(Builtin::Select(Box::new(Expr::Identity))));
+        let later = rest.split_off(run);
+        let splat = super::eval::yq_reemit_rest(rest[0].clone(), &rest[1..]);
+        out.push(Expr::If {
+            cond: Box::new(Expr::Identity),
+            then_branch: Box::new(Expr::pipe(rest)),
+            else_branch: Box::new(Expr::pipe(splat)),
+        });
+        rest = later;
     }
     out.extend(rest);
     Expr::pipe(out)
