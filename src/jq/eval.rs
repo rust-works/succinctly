@@ -1396,13 +1396,19 @@ pub(crate) mod yq_write_rhs {
     }
 }
 
-/// The one right side #8059 decides as written: that of the write in tail position of the whole
-/// program ([`yq_tail_write`]), with its copies in the update filters positioned at their targets
-/// ([`yq_positioned_tail_write`]). [`position_update_filter`] rewrites `key` into a literal, which
-/// would re-emit after an empty stage on a plain `=` right side ([`collect_rhs_outputs`]), where
-/// the `key` as written reads the empty context and yields nothing (`with(.a; . = (select(false) |
-/// key))` leaves `a` alone in yq). Each entry is the address of such a right side and that right
-/// side as written; the filter holding it outlives the scope, so an address names one right side.
+/// What #8059 knows of the one right side it may decide as written, that of the write in tail
+/// position of the whole program ([`yq_tail_write`]).
+///
+/// [`position_update_filter`] rewrites `key` into a literal, which would re-emit after an empty
+/// stage on a plain `=` right side ([`collect_rhs_outputs`]), where the `key` as written reads the
+/// empty context and yields nothing (`with(.a; . = (select(false) | key))` leaves `a` alone in yq).
+///
+/// Two things are kept. The program's tail right side, as written, which no other node of the
+/// program equals: an evaluator may run a copy of a filter, so a filter's right side is known by
+/// what it is and not where it is. And, for each update filter positioned at its target
+/// ([`yq_positioned_tail_write`]), the address of that right side in the positioned filter, with
+/// the right side as written; the positioned filter outlives its scope, so an address names one
+/// right side.
 #[cfg(feature = "std")]
 mod yq_tail_rhs {
     use super::{Expr, Rc};
@@ -1410,34 +1416,55 @@ mod yq_tail_rhs {
     use std::cell::RefCell;
 
     thread_local! {
-        static WRITTEN: RefCell<Vec<(usize, Rc<Expr>)>> = const { RefCell::new(Vec::new()) };
+        static PROGRAM: RefCell<Option<Rc<Expr>>> = const { RefCell::new(None) };
+        static POSITIONED: RefCell<Vec<(usize, Rc<Expr>)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Restores the previous program's tail right side on drop.
+    #[must_use]
+    pub(super) struct ProgramGuard(Option<Rc<Expr>>);
+
+    /// Names `tail` as the program's tail right side for the caller's scope.
+    pub(super) fn enter_program(tail: Option<Rc<Expr>>) -> ProgramGuard {
+        ProgramGuard(PROGRAM.with(|program| program.replace(tail)))
+    }
+
+    impl Drop for ProgramGuard {
+        fn drop(&mut self) {
+            PROGRAM.with(|program| program.replace(self.0.take()));
+        }
+    }
+
+    /// The program's tail right side, when `value` is it.
+    pub(super) fn program_tail(value: &Expr) -> Option<Rc<Expr>> {
+        PROGRAM.with(|program| program.borrow().clone().filter(|tail| **tail == *value))
     }
 
     /// Drops the entry its scope added, however the evaluation ends.
     #[must_use]
     pub(super) struct Guard(usize);
 
-    /// Adds `entry` for the caller's scope.
+    /// Adds `entry`, a positioned filter's tail right side, for the caller's scope.
     pub(super) fn enter(entry: Option<(usize, Rc<Expr>)>) -> Guard {
-        WRITTEN.with(|written| {
-            let mut written = written.borrow_mut();
-            let len = written.len();
-            written.extend(entry);
+        POSITIONED.with(|positioned| {
+            let mut positioned = positioned.borrow_mut();
+            let len = positioned.len();
+            positioned.extend(entry);
             Guard(len)
         })
     }
 
     impl Drop for Guard {
         fn drop(&mut self) {
-            WRITTEN.with(|written| written.borrow_mut().truncate(self.0));
+            POSITIONED.with(|positioned| positioned.borrow_mut().truncate(self.0));
         }
     }
 
-    /// `value` as written, when it is the tail write's right side or a positioned copy of it.
+    /// `value` as written, when it is the tail right side of a positioned filter.
     pub(super) fn as_written(value: &Expr) -> Option<Rc<Expr>> {
         let at = value as *const Expr as usize;
-        WRITTEN.with(|written| {
-            written
+        POSITIONED.with(|positioned| {
+            positioned
                 .borrow()
                 .iter()
                 .rev()
@@ -1450,6 +1477,16 @@ mod yq_tail_rhs {
 #[cfg(not(feature = "std"))]
 mod yq_tail_rhs {
     use super::{Expr, Rc};
+
+    pub(super) struct ProgramGuard;
+
+    pub(super) fn enter_program(_tail: Option<Rc<Expr>>) -> ProgramGuard {
+        ProgramGuard
+    }
+
+    pub(super) fn program_tail(_value: &Expr) -> Option<Rc<Expr>> {
+        None
+    }
 
     pub(super) struct Guard;
 
@@ -49550,17 +49587,22 @@ fn position_update_filter<S: EvalSemantics>(
     .map(Some)
 }
 
-/// Opens the scope in which #8059 may decide the right side of `program`'s tail write
-/// (`yq_tail_write`) as written. The yq CLI driver opens it over the program it evaluates, once
-/// nothing more is added to that program; outside it every write is decided as it reads.
+/// Names `program`'s tail write for #8059.
+///
+/// In the scope this opens, the right side of that write (`yq_tail_write`) may be decided as
+/// written, unless another node of the program equals it. The yq CLI driver opens it over the
+/// program it evaluates, once nothing more is added to that program; outside it every write is
+/// decided as it reads.
 pub fn enter_yq_tail_write_scope(program: &Expr) -> YqTailWriteScope {
-    let entry =
-        yq_tail_write(program).map(|value| (value as *const Expr as usize, Rc::new(value.clone())));
-    YqTailWriteScope(yq_tail_rhs::enter(entry))
+    let tail = yq_tail_write(program)
+        .filter(|tail| super::walk::count_subexpr(program, &mut |node| node == *tail, 2) == 1);
+    YqTailWriteScope(yq_tail_rhs::enter_program(
+        tail.map(|tail| Rc::new(tail.clone())),
+    ))
 }
 
 /// The scope [`enter_yq_tail_write_scope`] opens; dropping it closes the scope.
-pub struct YqTailWriteScope(#[allow(dead_code)] yq_tail_rhs::Guard);
+pub struct YqTailWriteScope(#[allow(dead_code)] yq_tail_rhs::ProgramGuard);
 
 /// The right side of the write in tail position of `program`, one nothing is evaluated after, where
 /// #8059 may decide it as written. It is reached from the program root only through parentheses,
@@ -49585,8 +49627,8 @@ fn yq_tail_write(program: &Expr) -> Option<&Expr> {
 }
 
 /// The [`yq_tail_rhs`] entry for `positioned`, which is the update filter `written` positioned at
-/// its target ([`position_update_filter`]): where the tail of `written` holds a right side that has
-/// an entry, the right side standing there in `positioned`, with that entry's reading.
+/// its target ([`position_update_filter`]): where the tail of `written` holds the program's tail
+/// right side, the right side standing there in `positioned`, with that right side as written.
 ///
 /// The two are walked down the same tail steps, which the rewrite keeps; where they differ there
 /// is no entry.
@@ -49612,7 +49654,7 @@ fn yq_positioned_tail_write(positioned: &Expr, written: &Expr) -> Option<(usize,
             },
             Expr::Assign { value: written, .. },
         ) => {
-            let as_written = yq_tail_rhs::as_written(written)?;
+            let as_written = yq_tail_rhs::program_tail(written)?;
             Some((core::ptr::addr_of!(**positioned) as usize, as_written))
         }
         _ => None,

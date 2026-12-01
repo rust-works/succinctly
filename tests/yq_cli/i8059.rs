@@ -238,6 +238,20 @@ fn only_a_write_at_one_path_is_a_tail_write_8059() -> Result<()> {
     )
 }
 
+/// The tail write is known by its right side, so one spelled twice in the program keeps its
+/// positioned reading (succinctly's answer, as before #8059; yq leaves both).
+#[test]
+fn a_right_side_written_twice_is_decided_as_before_8059() -> Result<()> {
+    rows(
+        "{\"a\":1,\"b\":2}",
+        &["-o=json", "-I0"],
+        &[(
+            "with(.b; . = (select(false) | key)) | with(.a; . = (select(false) | key))",
+            "{\"a\":\"a\",\"b\":\"b\"}",
+        )],
+    )
+}
+
 /// An output encoder runs after the program, so under one the write is not in tail position
 /// (succinctly's answer, as before #8059; yq writes `a = 1`).
 #[test]
