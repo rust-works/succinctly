@@ -1618,6 +1618,7 @@ Elsewhere the value prints in block style, as an owned value does ([#7243](https
 - A write over a node with comments, an anchor, a tag or a quoted style of its own: yq keeps its line comment (`a: {b: 1} # old` over `a: 1 # old`), and this replay does not follow such a node.
 - A written value with a foot comment, which yq prints as `a: {b: 1,}` with the comment below, and a tag over a node of the same kind (`!!map {b: 1}` over a mapping).
 - A value that starts with `---`, which yq prints before the node.
+- A write that creates mappings on its path (`.n.m = env(X)` over a document without `n`), except over a null input (`-n`).
 - A merge key in the value (`{<<: {m: 1}, b: 2}`), whose merge is expanded here and kept as `!!merge <<:` in yq.
 
 ### `now` reads the clock once for its whole context ([#8007](https://github.com/rust-works/succinctly/issues/8007))

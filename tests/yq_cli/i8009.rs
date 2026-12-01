@@ -48,12 +48,6 @@ const ROWS: &[(&[&str], &str, &str, &str)] = &[
     (&[], ".a = env(SUCCINCTLY_A8009)", MAP, "a: {b: 1}\nc: 2\n"),
     (
         &[],
-        ".n.m = env(SUCCINCTLY_M8009)",
-        MAP,
-        "a: 1\nc: 2\nn:\n  m: {b: 1}\n",
-    ),
-    (
-        &[],
         ".a = env(SUCCINCTLY_B8009)",
         MAP,
         "a:\n  k: [1, 2]\n  m: x # c\nc: 2\n",
@@ -184,6 +178,14 @@ const KEPT: &[(&[&str], &str, &str, &str, &str)] = &[
         COMMENTED,
         "# h\na:\n  b: 1\nc: # old\n  x: 1\n",
         "# h\na: {b: 1} # old\nc:\n  x: 1\n",
+    ),
+    // A write that creates the mappings on its path.
+    (
+        &[],
+        ".n.m = env(SUCCINCTLY_M8009)",
+        MAP,
+        "a: 1\nc: 2\nn:\n  m:\n    b: 1\n",
+        "a: 1\nc: 2\nn:\n  m: {b: 1}\n",
     ),
     // A leading `---`, which yq prints before the node.
     (&[], "env(SUCCINCTLY_D8009)", MAP, "b: 1\n", "---\n{b: 1}\n"),
