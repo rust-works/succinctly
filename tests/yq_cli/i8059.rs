@@ -87,6 +87,21 @@ fn a_parent_n_read_keeps_the_writes_lined_up_8059() -> Result<()> {
     )
 }
 
+/// An `error` after the empty stage still raises, as it did before #8059.
+#[test]
+fn an_error_after_an_empty_stage_still_raises_8059() -> Result<()> {
+    for filter in [
+        "with(.a; . = (select(false) | error(key)))",
+        "with(.a; . = (select(false) | key | error(.)))",
+        "with(.a; . = (select(false) | {\"k\": error(key)}))",
+    ] {
+        let (stdout, code) = run_yq_stdin(filter, "{\"a\":1}", &["-o=json", "-I0"])?;
+        assert_eq!(code, 1, "{filter}");
+        assert_eq!(stdout, "", "{filter}");
+    }
+    Ok(())
+}
+
 /// The `-i` route writes the file unchanged, and `--eval-all` agrees.
 #[test]
 fn in_place_and_eval_all_8059() -> Result<()> {

@@ -49497,6 +49497,10 @@ fn position_update_filter<S: EvalSemantics>(
 /// target ([`position_update_filter`]): for each write in `written` whose right side reads path
 /// context, the address of that right side in `positioned` and a copy of it as written.
 ///
+/// A right side holding an `error` gets no entry: the positioned one raises over the empty context,
+/// as yq does, where the as-written one declines (#8096's rule for a write's right side) and the
+/// write would succeed instead (`with(.a; . = (select(false) | error(key)))`).
+///
 /// The rewrite replaces each read by one node with no children and keeps every other node, so,
 /// counting a `parent(n)` as one node, a right side is the node at the same pre-order index in
 /// both. Where the two walks do not line up, no entry is made, and the writes decide on the
@@ -49514,7 +49518,8 @@ fn positioned_write_rhs(positioned: &Expr, written: &Expr) -> Vec<(usize, Rc<Exp
             Expr::Assign { value, .. }
             | Expr::CompoundAssign { value, .. }
             | Expr::AlternativeAssign { value, .. }
-                if needs_path_context(value) =>
+                if needs_path_context(value)
+                    && !any_subexpr(value, &mut |e| matches!(e, Expr::Error(_))) =>
             {
                 rhs_addresses.push(core::ptr::addr_of!(**value) as usize);
                 Visit::Descend
@@ -49531,16 +49536,13 @@ fn positioned_write_rhs(positioned: &Expr, written: &Expr) -> Vec<(usize, Rc<Exp
     let mut index = 0usize;
     let mut aligned = true;
     let mut entries: Vec<(usize, Rc<Expr>)> = Vec::new();
-    search_subexpr(positioned, &mut |e| {
+    any_subexpr(positioned, &mut |e| {
         if let Some((_, rhs)) = found.get(entries.len()).filter(|(at, _)| *at == index) {
             aligned &= core::mem::discriminant(e) == core::mem::discriminant(&**rhs);
             entries.push((e as *const Expr as usize, Rc::clone(rhs)));
         }
         index += 1;
-        match e {
-            Expr::Builtin(Builtin::ParentN(_)) => Visit::Skip,
-            _ => Visit::Descend,
-        }
+        false
     });
     if !aligned || index != written_len || entries.len() != found.len() {
         return Vec::new(); // patchcov: coverage tolerate-line reason="defensive: the rewrite replaces each read by a leaf and keeps every other node, so the two walks line up"
