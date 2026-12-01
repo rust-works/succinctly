@@ -149,6 +149,27 @@ fn a_parent_n_read_keeps_the_writes_lined_up_8059() -> Result<()> {
     )
 }
 
+/// A write inside a nested update is a statement of the filter too. One that is another write's
+/// right side is not, and keeps its positioned reading (succinctly's answer, as before #8059; yq
+/// 4.53.3 writes an empty mapping of its own there).
+#[test]
+fn only_a_statement_of_the_update_is_decided_as_written_8059() -> Result<()> {
+    rows(
+        "{\"d\":{\"e\":{\"f\":5}}}",
+        &["-o=json", "-I0"],
+        &[
+            (
+                "with(.d; with(.e; . = (select(false) | key)))",
+                "{\"d\":{\"e\":{\"f\":5}}}",
+            ),
+            (
+                "with(.d; .e = (.f = (select(false) | key)))",
+                "{\"d\":{\"e\":{\"e\":{\"f\":5},\"f\":\"d\"}}}",
+            ),
+        ],
+    )
+}
+
 /// The `-i` route writes the file unchanged, and `--eval-all` agrees. A compound operator that
 /// raises leaves the file alone.
 #[test]

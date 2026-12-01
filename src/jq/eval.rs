@@ -1397,7 +1397,7 @@ pub(crate) mod yq_write_rhs {
 }
 
 /// The right sides of the plain `=` writes in an update filter positioned at its target that are
-/// decided as written (#8059, [`positioned_write_rhs`] says which):
+/// decided as written (#8059, [`yq_statement_reads`] says which):
 /// [`position_update_filter`] rewrites `key` into a literal, which would re-emit after an empty
 /// stage on a plain `=` right side ([`collect_rhs_outputs`]), where the `key` as written reads the
 /// empty context and yields nothing (`with(.a; . = (select(false) | key))` leaves `a` alone in yq).
@@ -49552,16 +49552,19 @@ fn position_update_filter<S: EvalSemantics>(
 }
 
 /// The entries of [`yq_positioned_rhs`] for `positioned`, which is `written` positioned at its
-/// target ([`position_update_filter`]): for each plain `=` in `written` whose right side is
-/// [`yq_is_filtered_bare_reads`], the address of that right side in `positioned` and a copy of it
-/// as written. Every other write has no entry and is decided on the positioned right side: a
-/// compound operator, `//=`, and a right side that does anything with what it reads.
+/// target ([`position_update_filter`]): for each write [`yq_statement_reads`] finds in `written`,
+/// the address of its right side in `positioned` and a copy of that right side as written. Every
+/// other write has no entry and is decided on the positioned right side.
 ///
 /// The rewrite replaces each read by one node with no children and keeps every other node, so,
 /// counting a `parent(n)` as one node, a right side is the node at the same pre-order index in
 /// both. Where the two walks do not line up, no entry is made.
 fn positioned_write_rhs(positioned: &Expr, written: &Expr) -> Vec<(usize, Rc<Expr>)> {
     let mut rhs_addresses: Vec<usize> = Vec::new();
+    yq_statement_reads(written, &mut rhs_addresses);
+    if rhs_addresses.is_empty() {
+        return Vec::new();
+    }
     let mut found: Vec<(usize, Rc<Expr>)> = Vec::new();
     let mut index = 0usize;
     search_subexpr(written, &mut |e| {
@@ -49570,18 +49573,11 @@ fn positioned_write_rhs(positioned: &Expr, written: &Expr) -> Vec<(usize, Rc<Exp
         }
         index += 1;
         match e {
-            Expr::Assign { value, .. } if yq_is_filtered_bare_reads(value) => {
-                rhs_addresses.push(core::ptr::addr_of!(**value) as usize);
-                Visit::Descend
-            }
             // Its `n` is part of the read the rewrite replaces.
             Expr::Builtin(Builtin::ParentN(_)) => Visit::Skip,
             _ => Visit::Descend,
         }
     });
-    if found.is_empty() {
-        return found;
-    }
     let written_len = index;
     let mut index = 0usize;
     let mut aligned = true;
@@ -49598,6 +49594,25 @@ fn positioned_write_rhs(positioned: &Expr, written: &Expr) -> Vec<(usize, Rc<Exp
         return Vec::new(); // patchcov: coverage tolerate-line reason="defensive: the rewrite replaces each read by a leaf and keeps every other node, so the two walks line up"
     }
     entries
+}
+
+/// The addresses of the right sides #8059 decides as written: those of a plain `=` whose right
+/// side is [`yq_is_filtered_bare_reads`] and which is a statement of the update filter `expr` --
+/// the filter itself, a stage of its pipe, or the same inside parentheses or a nested update's
+/// filter. A write anywhere else (another write's right side, an operand, a binding) is not
+/// looked for, nor is a compound operator or `//=`.
+fn yq_statement_reads(expr: &Expr, out: &mut Vec<usize>) {
+    match expr {
+        Expr::Assign { value, .. } if yq_is_filtered_bare_reads(value) => {
+            out.push(core::ptr::addr_of!(**value) as usize);
+        }
+        Expr::Paren(inner) => yq_statement_reads(inner, out),
+        Expr::Pipe(stages) => stages
+            .iter()
+            .for_each(|stage| yq_statement_reads(stage, out)),
+        Expr::Update { filter, .. } => yq_statement_reads(filter, out),
+        _ => {}
+    }
 }
 
 /// The one shape of a right side that #8059 decides as written: a pipe of navigation steps and
