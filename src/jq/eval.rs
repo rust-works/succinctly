@@ -6737,6 +6737,12 @@ pub(crate) fn yq_flatten_keeping_dotless(stages: &[Expr], out: &mut Vec<Expr>) {
 pub(crate) fn yq_reemit_rest(head: Expr, after: &[Expr]) -> Vec<Expr> {
     let mut rest = vec_with_capacity(after.len() + 1);
     rest.push(head);
+    // On a write's right side the brackets stay as written: a splat there can leave or drop a
+    // value that main wrote, and the written bytes may move only toward yq.
+    if yq_write_rhs::active() {
+        rest.extend(after.iter().cloned());
+        return rest;
+    }
     let mut tail = after;
     while let Some((bracket, later)) = tail
         .split_first()
@@ -6768,6 +6774,9 @@ fn dotless_bracket_slices(bracket: &Expr) -> bool {
 /// nothing, or a union or a binding that answers only such. Any other head may hold members
 /// (`{"a": 1}`, `[5, 6] as $v | $v`).
 fn yq_dotless_splat_is_empty(head: &Expr, after: &[Expr]) -> bool {
+    if yq_write_rhs::active() {
+        return false;
+    }
     fn holds_nothing(head: &Expr) -> bool {
         match unwrap_paren(head) {
             Expr::Array(body) => matches!(&**body, Expr::Comma(branches) if branches.is_empty()),
