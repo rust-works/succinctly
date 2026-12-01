@@ -6742,18 +6742,6 @@ fn enforce_anchor_soundness(value: &OwnedValue, comments: &mut CommentTree, sort
     }
 }
 
-/// Holds a tree a `reshape_presentation` replay gave `value` to the rules of
-/// [`enforce_anchor_soundness`] (#8273): an `*alias` of it that would not read back as the value
-/// printed there is dropped, so the node prints as its value. A replay carries the marks of the
-/// trees it read, a `load`ed file's among them, past the writes after them (`load("f") | .c = 2`
-/// over `b: &a 1` / `c: *a` kept `c: *a`), and the pass after evaluation runs only for an input
-/// document with aliases of its own.
-fn settle_replayed_aliases(value: &OwnedValue, tree: &mut CommentTree, sort_keys: bool) {
-    if holds_alias_mark(tree) {
-        enforce_anchor_soundness(value, tree, sort_keys);
-    }
-}
-
 /// Whether `node` or anything under it is an `*alias` reference, a mapping key included (#5469).
 fn holds_alias_mark(node: &CommentTree) -> bool {
     node.alias_name().is_some()
@@ -12063,6 +12051,8 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // Whether a result's tree is reconciled against the document's (a write, #739, or the replay of
     // an entries operator below), and so can hold a comment a write moved off its line (#7230).
     let mut reconciles = presentation_sync_ctx.is_some();
+    // Whether a replay below gave the result a tree with an `*alias` mark (#8273).
+    let mut replayed_aliases = false;
 
     // Resolve every `PATH <slot> = value` / `PATH <slot> |= filter` (#798)
     // in `expr` before evaluation begins, starting from the pristine
@@ -12500,9 +12490,10 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                     .and_then(|input| reshape_presentation::trace(expr, input));
                 if let Some((traced, tree)) = reshaped {
                     if results[0].0 == traced {
-                        let (value, comments) = &mut results[0];
-                        *comments = tree;
-                        settle_replayed_aliases(value, comments, sort_keys);
+                        // #8273: the replay keeps the marks of the trees it read, a `load`ed
+                        // file's among them, past the writes after them.
+                        replayed_aliases = holds_alias_mark(&tree);
+                        results[0].1 = tree;
                         reconciles = true;
                     }
                 }
@@ -12727,8 +12718,9 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // walk is not free — it visits every node of the reconciled tree — and
     // an alias-free document is the overwhelmingly common case.
     // An `alias = "x"` write (#5483) adds an `Aliases` mark to a document that had none, so it
-    // needs the pass too.
-    if has_aliases || writes_alias(expr) {
+    // needs the pass too, and so does a replay that kept the marks of a tree it read (#8273):
+    // `load("f") | .c = 2` over `b: &a 1` / `c: *a` kept `c: *a`, which reads back as `c: 1`.
+    if has_aliases || writes_alias(expr) || replayed_aliases {
         if let Ok(docs) = &mut docs {
             for (value, comments) in docs.iter_mut() {
                 enforce_anchor_soundness(value, comments, sort_keys);
@@ -17904,7 +17896,10 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         .filter(|(traced, _)| *traced == results[0])
         // patchcov: coverage tolerate reason="unreachable: run_yq_inner clears args.null_input before this branch (#7052: -n runs as an empty stdin), so this --null-input route has no caller"
         .map(|(_, mut tree)| {
-            settle_replayed_aliases(&results[0], &mut tree, output_config.sort_keys);
+            // #8273: as `evaluate_yaml_cursor_core` holds a replayed tree's aliases.
+            if holds_alias_mark(&tree) {
+                enforce_anchor_soundness(&results[0], &mut tree, output_config.sort_keys);
+            }
             tree
         });
         // patchcov: coverage end
