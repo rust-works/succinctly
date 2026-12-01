@@ -15581,6 +15581,9 @@ mod doc_memo {
         /// The document's nodes: past them, the run has materialized more than the whole
         /// document, and materializes its root instead.
         budget: usize,
+        /// Whether the root was found not to decode ([`stay_lazy`]): the run then never
+        /// materializes it for its own sake, and reads the document lazily to the end.
+        lazy: bool,
     }
 
     std::thread_local! {
@@ -15614,6 +15617,7 @@ mod doc_memo {
                 work: 0,
                 handed: 0,
                 budget,
+                lazy: false,
             })
         });
         ACTIVE.with(|a| a.set(true));
@@ -15656,7 +15660,7 @@ mod doc_memo {
     pub(crate) fn wants_root() -> Option<bool> {
         MEMO.with(|m| {
             let m = m.borrow();
-            let m = m.as_ref().filter(|m| !m.root)?;
+            let m = m.as_ref().filter(|m| !m.root && !m.lazy)?;
             if m.spans.len() <= ENTRIES && m.work <= m.budget && m.handed <= m.budget {
                 return None;
             }
@@ -15665,6 +15669,15 @@ mod doc_memo {
             });
             Some(held.saturating_mul(8) < m.budget)
         })
+    }
+
+    /// The root does not decode: never ask for it again ([`wants_root`]).
+    pub(crate) fn stay_lazy() {
+        MEMO.with(|m| {
+            if let Some(m) = m.borrow_mut().as_mut() {
+                m.lazy = true;
+            }
+        });
     }
 
     /// Whether the document's root is materialized ([`wants_root`]): from then on the run reads a
@@ -15793,6 +15806,7 @@ mod doc_memo {
     pub(crate) fn wants_root() -> Option<bool> {
         None
     }
+    pub(crate) fn stay_lazy() {}
     pub(crate) fn reset_entries() {}
     pub(crate) fn string_for<C: DocumentCursor>(_cursor: &C) -> Option<OwnedValue> {
         None
@@ -15822,9 +15836,12 @@ impl<C: DocumentCursor> CursorDocument<C> {
     }
 
     /// Materialize the document's root once the run wants it ([`doc_memo::wants_root`]): its one
-    /// entry then covers every subtree. A document that does not decode is rejected there, as
-    /// materializing it before the run rejects it.
-    fn settle_memo(&self) -> Result<(), EvalError> {
+    /// entry then covers every subtree. The switch is the run's own, not the program's, so it
+    /// never raises: a document that does not decode is not materialized, and the run reads it
+    /// lazily to the end, as the shipped route does, whatever it had read before (#8251's review:
+    /// a parse error after part of the answer). Asking first (`validate_cursor`) would walk the
+    /// whole document once more on every run that switches.
+    fn settle_memo(&self) {
         if let Some(reset) = doc_memo::wants_root() {
             let mut root = self.root;
             while let Some(parent) = root.parent() {
@@ -15833,9 +15850,10 @@ impl<C: DocumentCursor> CursorDocument<C> {
             if reset {
                 doc_memo::reset_entries();
             }
-            to_owned_cursor::<JqSemantics, _>(&root)?;
+            if to_owned_cursor::<JqSemantics, _>(&root).is_err() {
+                doc_memo::stay_lazy();
+            }
         }
-        Ok(())
     }
 
     /// The cursor on `node`, which the run had from this document.
@@ -15891,7 +15909,7 @@ impl<C: DocumentCursor> DocNodes for CursorDocument<C> {
 
     fn owned(&self, node: usize) -> Result<OwnedValue, EvalError> {
         let value = to_owned_cursor::<JqSemantics, _>(&self.cursor(node)?)?;
-        self.settle_memo()?;
+        self.settle_memo();
         Ok(value)
     }
 
@@ -15919,9 +15937,7 @@ impl<C: DocumentCursor> DocNodes for CursorDocument<C> {
         if matches!(expr, Expr::Iterate) {
             doc_memo::iterated(self.token, out.len() - before);
         }
-        if let Err(e) = self.settle_memo() {
-            return Some(Control::Error(e));
-        }
+        self.settle_memo();
         match flow {
             Flow::Exhausted => control,
             Flow::Stopped { pending } => control.or(pending),

@@ -356,9 +356,10 @@ fn a_slice_of_a_node_shares_its_elements_7977() -> Result<()> {
 
 /// A run that materializes more of the document than the document holds materializes the whole
 /// of it once, and reads every node as its value from then on (#8251's review): a loop reversing
-/// the same 5,000-number array is answered as before, and over a document that also holds a
-/// malformed value elsewhere, the second pass rejects it as jq 1.7.1 rejects the document. One
-/// pass stays under the budget and answers as `SUCCINCTLY_CALL_MACHINE=0` does.
+/// the same 5,000-number array is answered as before. Over a document that also holds a malformed
+/// value elsewhere the switch finds the root does not decode and the run stays lazy, so one pass
+/// and five answer as `SUCCINCTLY_CALL_MACHINE=0` does: whether a run rejects never depends on how
+/// many times it loops.
 #[test]
 fn a_part_read_again_and_again_materializes_the_document_7977() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -380,16 +381,100 @@ fn a_part_read_again_and_again_materializes_the_document_7977() -> Result<()> {
     let (out, err, code, runs) = run(loop5, &good, false, dir.path())?;
     assert_eq!((out.as_str(), err.as_str(), code), ("24995\n", "", 0));
     assert_eq!(runs, 1, "not run over the document");
-    let (out, err, code, _) = run(loop5, &bad, false, dir.path())?;
-    assert_eq!(
-        (out.as_str(), err.as_str(), code),
-        (
-            "",
-            "jq: parse error: Expected separator between values at line 1, column 10\n",
-            5
-        )
+    for (program, want) in [(loop5, "24995\n"), (once, "4999\n")] {
+        let on = run(program, &bad, false, dir.path())?;
+        let off = run(program, &bad, true, dir.path())?;
+        assert_eq!(
+            (on.0.as_str(), on.1.as_str(), on.2),
+            (want, "", 0),
+            "{program}"
+        );
+        assert_eq!((on.0, on.1, on.2), (off.0, off.1, off.2), "{program}");
+    }
+    Ok(())
+}
+
+/// `succinctly jq -c <args...>` (stdout, stderr, exit), with the switch unset or `=0`.
+fn run_args(args: &[&str], off: bool) -> Result<(String, String, i32)> {
+    let (output, exit) = spawn_with_signal_retry(
+        || {
+            let mut command = Command::new(succinctly_bin());
+            command.arg("jq").arg("-c").args(args).env("LC_ALL", "C");
+            if off {
+                command.env(SWITCH, "0");
+            } else {
+                command.env_remove(SWITCH);
+            }
+            command
+        },
+        None,
+    )?;
+    Ok((
+        String::from_utf8(output.stdout)?,
+        String::from_utf8(output.stderr)?,
+        exit,
+    ))
+}
+
+/// The switch never raises (#8251's review): over a document with a malformed value the program
+/// never reads, a run that passes the budget printed part of its answer and then the parse error
+/// (64 of 3,000 ids; 20,000 of 30,000 numbers; 12,000 of 18,000 over `--slurp`), depending on how
+/// far it got. It now answers in full, as `SUCCINCTLY_CALL_MACHINE=0` does. jq 1.7.1 rejects each
+/// document before running (`docs/compliance/jq/limitations.md`).
+#[test]
+fn the_switch_over_a_malformed_document_never_raises_7977() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let d = "def d($n): if $n <= 0 then . else d($n - 1) end; ";
+    let users: Vec<String> = (0..3000)
+        .map(|i| format!("{{\"id\":{i},\"t\":[1,2]}}"))
+        .collect();
+    let sw4 = dir.path().join("sw4.json");
+    std::fs::write(
+        &sw4,
+        format!(
+            "{{\"users\":[{}],\"bad\":{{\"x\":tru}}}}\n",
+            users.join(",")
+        ),
+    )?;
+    let numbers: Vec<String> = (0..10000).map(|i| i.to_string()).collect();
+    let sw1 = dir.path().join("sw1.json");
+    std::fs::write(
+        &sw1,
+        format!("{{\"a\":[{}],\"bad\":[1 2]}}\n", numbers.join(",")),
+    )?;
+    let big = dir.path().join("s_big.json");
+    std::fs::write(&big, format!("[{}]\n", numbers[..6000].join(", ")))?;
+    let bad = dir.path().join("s_bad.json");
+    std::fs::write(&bad, "[1 2]\n")?;
+    let ids: String = (0..3000).map(|i| format!("{i}\n")).collect();
+    let a: String = (0..10000).map(|i| format!("{i}\n")).collect();
+    let thrice = a.repeat(3);
+    let slurped: String = (0..6000)
+        .map(|i| format!("{i}\n"))
+        .collect::<String>()
+        .repeat(3);
+    let p_sw4 = format!("{d}.users[] | d(0) | select(.t == [1,2]) | .id");
+    let p_sw1 = format!("{d}range(3) as $r | .a[] | d(0)");
+    let p_slurp = format!("{d}range(3) as $r | .[0][] | d(0)");
+    let (sw4, sw1, big, bad) = (
+        sw4.to_str().unwrap_or_default(),
+        sw1.to_str().unwrap_or_default(),
+        big.to_str().unwrap_or_default(),
+        bad.to_str().unwrap_or_default(),
     );
-    let (out, err, code, _) = run(once, &bad, false, dir.path())?;
-    assert_eq!((out.as_str(), err.as_str(), code), ("4999\n", "", 0));
+    for (args, want) in [
+        (vec![p_sw4.as_str(), sw4], ids),
+        (vec![p_sw1.as_str(), sw1], thrice),
+        (vec!["--slurp", p_slurp.as_str(), big, bad], slurped),
+    ] {
+        let on = run_args(&args, false)?;
+        assert_eq!(
+            (on.0.as_str(), on.1.as_str(), on.2),
+            (want.as_str(), "", 0),
+            "{args:?}"
+        );
+        let off = run_args(&args, true)?;
+        assert_eq!((on.0, on.1, on.2), (off.0, off.1, off.2), "{args:?}");
+    }
     Ok(())
 }
