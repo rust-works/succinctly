@@ -51695,6 +51695,11 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                     } => Some((path, rhs, matches!(op, AssignOp::Add))),
                     _ => None,
                 };
+                // #8012: a `=` takes a computed key's no-op while its targets resolve here.
+                let noop = super::eval::yq_pathless_noop::enter(matches!(
+                    strip_parens(stage),
+                    Expr::Assign { .. }
+                ));
                 // #8135: yq never reads the right side of an assignment whose targets are no-ops
                 // or only create what they walk, so neither does a prefetch of it: the write runs
                 // with a `null` it never reads (`.r[] = (.b | error(key))` over `r: null` is
@@ -51734,6 +51739,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                     }
                     None => None,
                 };
+                drop(noop);
                 let _read_only = (S::READ_ONLY_ABSENT_KEY_IS_EMPTY && assign.is_some())
                     .then(yq_read_only_context::enter);
                 // A prefetch of an assignment's right side is a write's right side (#8096).

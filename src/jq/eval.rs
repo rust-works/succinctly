@@ -1580,80 +1580,48 @@ pub(crate) mod yq_single_target {
     }
 }
 
-/// The values of the write targets yq finds no node for (#8012), kept while an update resolves its
-/// targets: yq still runs a `|=` or `+=` right side on each of them and raises what it raises
-/// (`(.a | to_entries)[.i] += 9` cannot add a number to an entry), though nothing is written.
-/// Recorded by [`resolve_dynamic_indexes_all`]'s recovery only while a [`Guard`] from
-/// [`collect`](yq_pathless_targets::collect) is alive, so an assignment, a `del()` and a write
-/// nested in a right side record nothing. `std` only: without it nothing is recorded and such an
-/// update stays the plain no-op.
+/// Whether the write whose targets are being resolved is a yq `=` or `del()` (#8012), the two
+/// writes a computed key's no-op is taken for: yq finds no node to write through
+/// `(.a + .b)[.k]`, and the walk [`yq_pathless_walk`] decides whether it raises on the way. Every
+/// other write (`|=`, `+=`, ...) resolves with this off, as before #8012, and so does a write
+/// nested in a key, which enters its own value. `std` only: without it the flag is never on.
 #[cfg(feature = "std")]
-pub(crate) mod yq_pathless_targets {
-    use super::OwnedValue;
-    use std::cell::RefCell;
+pub(crate) mod yq_pathless_noop {
+    use std::cell::Cell;
 
     thread_local! {
-        static COLLECTED: RefCell<Option<Vec<OwnedValue>>> = const { RefCell::new(None) };
+        static ACTIVE: Cell<bool> = const { Cell::new(false) };
     }
 
-    pub(crate) fn record(value: OwnedValue) {
-        COLLECTED.with(|c| {
-            if let Some(values) = c.borrow_mut().as_mut() {
-                values.push(value);
-            }
-        });
+    pub(crate) fn active() -> bool {
+        ACTIVE.with(Cell::get)
     }
 
-    /// Collects until finished or dropped, then restores the previous collector.
+    /// Restores the previous state on drop.
     #[must_use]
-    pub(crate) struct Guard {
-        previous: Option<Vec<OwnedValue>>,
-        restored: bool,
-    }
+    pub(crate) struct Guard(bool);
 
-    pub(crate) fn collect() -> Guard {
-        Guard {
-            previous: COLLECTED.with(|c| c.replace(Some(Vec::new()))),
-            restored: false,
-        }
-    }
-
-    impl Guard {
-        /// Ends the collection, returning what was recorded.
-        pub(crate) fn finish(mut self) -> Vec<OwnedValue> {
-            self.restored = true;
-            let previous = self.previous.take();
-            COLLECTED.with(|c| c.replace(previous)).unwrap_or_default()
-        }
+    pub(crate) fn enter(on: bool) -> Guard {
+        Guard(ACTIVE.with(|c| c.replace(on)))
     }
 
     impl Drop for Guard {
         fn drop(&mut self) {
-            if !self.restored {
-                let previous = self.previous.take();
-                COLLECTED.with(|c| c.replace(previous));
-            }
+            ACTIVE.with(|c| c.set(self.0));
         }
     }
 }
 
 #[cfg(not(feature = "std"))]
-pub(crate) mod yq_pathless_targets {
-    use super::OwnedValue;
-    use alloc::vec::Vec;
-
-    pub(crate) fn record(_value: OwnedValue) {}
+pub(crate) mod yq_pathless_noop {
+    pub(crate) fn active() -> bool {
+        false
+    }
 
     pub(crate) struct Guard;
 
-    pub(crate) fn collect() -> Guard {
+    pub(crate) fn enter(_on: bool) -> Guard {
         Guard
-    }
-
-    impl Guard {
-        pub(crate) fn finish(self) -> Vec<OwnedValue> {
-            Vec::new()
-        }
     }
 }
 
@@ -43779,6 +43747,7 @@ fn eval_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
     // #2481: create the target path(s) on a working copy before the right
     // side runs, so it reads yq's already-mutated document.
+    let noop = yq_pathless_noop::enter(true);
     let yq_targets = match yq_resolve_assign_targets::<W, S>(
         path_expr,
         value_expr,
@@ -43789,6 +43758,7 @@ fn eval_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Ok(targets) => targets,
         Err(early_return) => return early_return,
     };
+    drop(noop);
 
     // Evaluate the RHS once, keeping every output instead of collapsing to
     // the first (#392) -- shared with `eval_compound_assign`/
@@ -44309,21 +44279,11 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // always entered with `false` below; any `?` it still sees came from an
     // `Expr::Optional` node inside `path_expr` itself.
     // #6902: `sort_keys(f)` (`skip_absent_paths`) never creates what it walks.
-    let pathless = yq_pathless_targets::collect();
+    let noop = yq_pathless_noop::enter(false);
     let (resolved, created) = resolve_write_target::<S>(path_expr, &result, !skip_absent_paths);
-    let pathless = pathless.finish();
+    drop(noop);
     if let Some(FilteredCreation::Created(doc)) = created {
         return QueryResult::Owned(doc);
-    }
-    // #8012: yq runs the filter on a target it finds no node for too, and raises what it raises
-    // there; the result goes nowhere. A filter that reads its position has none to read.
-    if !positioned {
-        if let Some(e) = pathless
-            .iter()
-            .find_map(|value| first_eval_error::<S>(filter_expr, value))
-        {
-            return suppress_or_raise(e, optional);
-        }
     }
     let mut paths = match resolved {
         Ok(paths) => paths,
@@ -46518,7 +46478,7 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // (#1233) and zero-target (#1412) cases that never evaluate the right
     // side, and hands its resolved paths on instead of re-deriving them
     // (#1414).
-    let pathless = yq_pathless_targets::collect();
+    let noop = yq_pathless_noop::enter(false);
     let yq_targets = match yq_resolve_assign_targets::<W, S>(
         path_expr,
         value_expr,
@@ -46529,7 +46489,7 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Ok(targets) => targets,
         Err(early_return) => return early_return,
     };
-    let pathless = pathless.finish();
+    drop(noop);
 
     let (rhs_values, terminal) = match collect_rhs_outputs::<W, S>(
         value_expr,
@@ -46540,21 +46500,7 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Ok(v) => v,
         Err(early_return) => return early_return,
     };
-    // #8012: as `|=` does (`eval_update_impl`), yq applies the operator to a target it finds no
-    // node for, and raises what that raises.
-    if let Some(e) = pathless.iter().find_map(|value| {
-        rhs_values.iter().find_map(|rhs| {
-            let apply = Expr::Arithmetic {
-                op: arith_op,
-                left: Box::new(Expr::Identity),
-                right: Box::new(owned_to_expr(rhs)),
-                settle: ArithSettleMemo::default(),
-            };
-            first_eval_error::<S>(&apply, value)
-        })
-    }) {
-        return suppress_or_raise(e, optional);
-    }
+
     let reread = |doc: &OwnedValue| yq_reread_rhs::<W, S>(value_expr, &input, doc, optional);
     // #8193: and only for one right side; yq merges each output, the later over the earlier.
     let only_existing_merge =
@@ -46610,6 +46556,7 @@ fn eval_alternative_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // (#1233) and zero-target (#1412) cases that never evaluate the right
     // side, and hands its resolved paths on instead of re-deriving them
     // (#1414).
+    let _noop = yq_pathless_noop::enter(false);
     let yq_targets = match yq_resolve_assign_targets::<W, S>(
         path_expr,
         value_expr,
@@ -47239,6 +47186,7 @@ fn split_rename_is_refused<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     if !split_rename_parents_exist(&prefix, unchanged) {
         return Ok(true);
     }
+    let _noop = yq_pathless_noop::enter(false);
     let resolved = match yq_resolve_assign_targets::<W, S>(
         &prefix,
         value_expr,
@@ -47303,9 +47251,11 @@ fn eval_key_rename_resolved<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     };
     // A rename still renames nothing through a slice (#8106), so its target is not created
     // through one either (#8139).
+    let noop = yq_pathless_noop::enter(false);
     let resolved = alias_identity::without_slice_collapse(|| {
         yq_resolve_assign_targets::<W, S>(&prefix, value_expr, &input, optional, ScalarNoop::On)
     });
+    drop(noop);
     let yq_targets = match resolved {
         Ok(Some(targets)) => targets,
         Ok(None) => return QueryResult::Error(EvalError::new("(PATH | key) is a yq write")), // patchcov: coverage tolerate-line reason="unreachable: the parser builds a KeyName write in yq mode only (#6089)"
@@ -83007,99 +82957,140 @@ fn is_yq_array_index_text(key: &OwnedValue) -> bool {
     }
 }
 
-/// What yq does with a write target that finds nothing to write through (#8012), walked by
-/// [`yq_pathless_walk`].
+/// What yq does with a write target that finds nothing to write through (#8012), when it does
+/// not leave the document alone; walked by [`yq_pathless_walk`].
 enum Pathless {
     /// yq raises this on its way through the target.
     Raises(EvalError),
-    /// A step this does not model: the target keeps the refusal it had.
+    /// A step this does not model: the target keeps the answer it had before #8012.
     Unknown,
 }
 
-/// The value a write target that finds nothing to write through reads in yq (`None` once a step
-/// produces nothing), or what yq does instead of leaving the document alone (#8012).
+/// A value [`yq_pathless_walk`] reached, or none.
+enum Walked {
+    /// The value, and whether a step reached it (rather than it being computed).
+    Value(OwnedValue, bool),
+    /// yq finds no node here: a key the mapping lacks, a number key on a mapping, an index past
+    /// the end, any key of a scalar or `null`.
+    Absent,
+}
+
+/// What a `=` or `del()` target that finds nothing to write through does in yq (#8012): `Ok` when
+/// yq leaves the document alone.
 ///
-/// yq evaluates every step of such a target before it finds that no node is there, and a step
-/// into an array still refuses what it refuses on a read: a key that is not an integer's text
-/// ([`is_yq_array_index_text`]) and a negative index before the start
-/// ([`yq_negative_index_error`], which reads `null` as an empty array). So `(.l + .m)[.k] = 9`,
-/// `[.a]["x"] = 9` and `(.l + .m)[-5] = 9` raise in yq, where `(.a + .b)[.k] = 9` is a no-op.
-/// `del()` (`deleting`) stops at a key its mapping does not hold, which is no node:
-/// `del((.a + .b).nokey[-5])` is a no-op, where `del((.nul + null)[-1])` raises.
-/// A `null` key on a mapping is [`Pathless::Unknown`]: yq reads a missing key's `null` as every
-/// value (`(.a * .b)[.nokey]`), and a `null` it holds as none.
+/// yq evaluates every step of such a target, and a step into an array refuses what it refuses on
+/// a read: a key that is not an integer's text ([`is_yq_array_index_text`]) and a negative index
+/// before the start ([`yq_negative_index_error`], which reads a computed `null` as an empty
+/// array). So `(.l + .m)[.k] = 9`, `[.a]["x"] = 9` and `(.l + .m)[-5] = 9` raise in yq, where
+/// `(.a + .b)[.k] = 9` is a no-op. The walk is conservative: past a step that finds no node, at a
+/// negative index into a scalar or into a `null` a step reached, at a `null` key on a mapping
+/// (yq reads a missing key's `null` as every value) and at anything it cannot evaluate, it answers
+/// [`Pathless::Unknown`], and the target keeps the answer it had before.
 ///
-/// `expr` is one member of [`recoverable_write_members`], a chain with no fan-out: its path steps
-/// are walked here, each key read against the step's own input, and anything else is evaluated
-/// as a value. A step this cannot evaluate ends the walk without an error.
+/// `expr` is one member of [`recoverable_write_members`], a chain with no fan-out; `reached` says
+/// whether `input` was reached by a step.
 fn yq_pathless_walk<S: EvalSemantics>(
     expr: &Expr,
     input: &OwnedValue,
-    deleting: bool,
-) -> Result<Option<OwnedValue>, Pathless> {
-    let first = |e: &Expr, v: &OwnedValue| {
+    reached: bool,
+) -> Result<Walked, Pathless> {
+    let computed = |e: &Expr, v: &OwnedValue| {
         let mut taken = None;
         let flow = eval_each_owned::<S>(e, v, false, Reentry::REBUILT, &mut |out| {
             taken = Some(out);
             Demand::Stop
         });
-        taken.filter(|_| !matches!(flow, Flow::Escaped(_)))
-    };
-    // `false` ends the walk without an error.
-    let step = |target: &OwnedValue, key: &OwnedValue| match &*target.canonical() {
-        OwnedValue::Array(_) if !is_yq_array_index_text(key) => {
-            Err(Pathless::Raises(EvalError::cannot_index("array", key)))
-        }
-        OwnedValue::Object(_) if key.canonical().is_null() => Err(Pathless::Unknown),
-        OwnedValue::Object(map) if deleting => {
-            Ok(key.as_str().is_some_and(|k| map.contains_key(k)))
-        }
-        _ => {
-            yq_negative_index_error::<S>(target, key).map_or(Ok(true), |e| Err(Pathless::Raises(e)))
-        }
+        taken
+            .filter(|_| !matches!(flow, Flow::Escaped(_)))
+            .ok_or(Pathless::Unknown)
     };
     match expr {
-        Expr::Paren(inner) => yq_pathless_walk::<S>(inner, input, deleting),
+        Expr::Identity => Ok(Walked::Value(input.clone(), reached)),
+        Expr::Paren(inner) => yq_pathless_walk::<S>(inner, input, reached),
         Expr::Pipe(stages) => {
-            let mut value = input.clone();
+            let mut value = Walked::Value(input.clone(), reached);
             for stage in stages {
-                match yq_pathless_walk::<S>(stage, &value, deleting)? {
-                    Some(next) => value = next,
-                    None => return Ok(None),
-                }
+                let Walked::Value(current, at) = value else {
+                    return Err(Pathless::Unknown);
+                };
+                value = yq_pathless_walk::<S>(stage, &current, at)?;
             }
-            Ok(Some(value))
+            Ok(value)
         }
         Expr::IndexExpr { target, key } => {
-            let (Some(container), Some(key)) = (
-                yq_pathless_walk::<S>(target, input, deleting)?,
-                first(key, input),
-            ) else {
-                return Ok(None);
+            let Walked::Value(container, at) = yq_pathless_walk::<S>(target, input, reached)?
+            else {
+                return Err(Pathless::Unknown);
             };
-            Ok(step(&container, &key)?
-                .then(|| first(expr, input))
-                .flatten())
+            yq_pathless_step::<S>(&container, at, &computed(key, input)?)
         }
         Expr::Index { idx, key } => {
-            let key = index_component_value(*idx, key.as_ref());
-            Ok(step(input, &key)?.then(|| first(expr, input)).flatten())
+            yq_pathless_step::<S>(input, reached, &index_component_value(*idx, key.as_ref()))
         }
         Expr::Field(name) => {
-            let key = OwnedValue::String(name.as_str().into());
-            Ok(step(input, &key)?.then(|| first(expr, input)).flatten())
+            yq_pathless_step::<S>(input, reached, &OwnedValue::String(name.as_str().into()))
         }
-        _ => Ok(first(expr, input)),
+        _ => Ok(Walked::Value(computed(expr, input)?, false)),
     }
 }
 
-/// The error `expr` raises on `input` before it is exhausted, if any (#8012).
-fn first_eval_error<S: EvalSemantics>(expr: &Expr, input: &OwnedValue) -> Option<EvalError> {
-    match eval_each_owned::<S>(expr, input, false, Reentry::REBUILT, &mut |_| {
-        Demand::Continue
-    }) {
-        Flow::Escaped(Control::Error(e)) => Some(e),
-        _ => None,
+/// One step of [`yq_pathless_walk`]: `key` into `container`, which a step `reached` or not.
+fn yq_pathless_step<S: EvalSemantics>(
+    container: &OwnedValue,
+    reached: bool,
+    key: &OwnedValue,
+) -> Result<Walked, Pathless> {
+    let negative = numeric_key_to_index(key).is_some_and(|i| i < 0);
+    match &*container.canonical() {
+        OwnedValue::Array(items) => {
+            if !is_yq_array_index_text(key) {
+                return Err(Pathless::Raises(EvalError::cannot_index("array", key)));
+            }
+            if let Some(e) = yq_negative_index_error::<S>(container, key) {
+                return Err(Pathless::Raises(e));
+            }
+            let at = numeric_key_to_index(key).ok_or(Pathless::Unknown)?;
+            let at = if at < 0 { items.len() as i64 + at } else { at };
+            Ok(usize::try_from(at)
+                .ok()
+                .and_then(|at| items.get(at))
+                .map_or(Walked::Absent, |v| Walked::Value(v.clone(), true)))
+        }
+        OwnedValue::Object(_) if key.canonical().is_null() => Err(Pathless::Unknown),
+        OwnedValue::Object(map) => Ok(key
+            .as_str()
+            .and_then(|k| map.get(k))
+            .map_or(Walked::Absent, |v| Walked::Value(v.clone(), true))),
+        OwnedValue::Null if negative && !reached => {
+            match yq_negative_index_error::<S>(container, key) {
+                Some(e) => Err(Pathless::Raises(e)),
+                None => Ok(Walked::Absent),
+            }
+        }
+        _ if negative => Err(Pathless::Unknown),
+        _ => Ok(Walked::Absent),
+    }
+}
+
+/// [`yq_pathless_walk`] for one failed `=` or `del()` member `expr` (#8012): `Ok` when it is a
+/// no-op, or the escape to raise -- yq's own, or `before`, the failure the member had, where the
+/// walk does not know and the member holds a computed key (which refused before #8012). A member
+/// without one leaves the document alone, as it did.
+fn yq_pathless_answer<S: EvalSemantics>(
+    expr: &Expr,
+    input: &OwnedValue,
+    before: EvalError,
+) -> Result<(), EvalEscape> {
+    match yq_pathless_walk::<S>(expr, input, false) {
+        Ok(_) => Ok(()),
+        Err(Pathless::Raises(e)) => Err(e.into()),
+        Err(Pathless::Unknown) => {
+            if any_subexpr(expr, &mut |node| matches!(node, Expr::IndexExpr { .. })) {
+                Err(before.into())
+            } else {
+                Ok(())
+            }
+        }
     }
 }
 
@@ -86520,6 +86511,8 @@ fn resolve_del_path_branches<'a, S: EvalSemantics>(
     let _deleting = (S::TAG == EvalTag::Yq).then(yq_delete_context::enter);
     let _single =
         (S::TAG == EvalTag::Yq).then(|| yq_single_target::enter(write_target_is_one_path(expr)));
+    // #8012: a `del()` takes a computed key's no-op.
+    let _noop = yq_pathless_noop::enter(true);
     let untracked = if S::TAG == EvalTag::Yq {
         Untracked::KeepInOrder
     } else {
@@ -86546,10 +86539,8 @@ fn resolve_del_path_branches<'a, S: EvalSemantics>(
                     Ok(branches) => gathered.extend(branches),
                     // ... unless yq raises on its way through it (#8012).
                     Err((_, EvalEscape::Error(e))) if e.is_untracked_navigation_error() => {
-                        match yq_pathless_walk::<S>(member, input, true) {
-                            Ok(_) => {}
-                            Err(Pathless::Raises(refusal)) => return Err(refusal.into()),
-                            Err(Pathless::Unknown) => return Err(e.into()),
+                        if yq_pathless_noop::active() {
+                            yq_pathless_answer::<S>(member, input, e)?;
                         }
                     }
                     Err((_, escape)) => return Err(escape),
@@ -87644,10 +87635,12 @@ fn is_yq_grammar_write_target(expr: &Expr) -> bool {
 /// also accepted (#8012).
 fn is_yq_grammar_subexpr(expr: &Expr, in_key: bool) -> bool {
     !search_subexpr(expr, &mut |node| match node {
-        // Not over an `--eval-all` document list, where yq reads a computed container across the
-        // documents (`.a + .b` adds every document's `.a` to every one's `.b`).
+        // Only for a `=` or `del()` ([`yq_pathless_noop`]), and not over an `--eval-all` document
+        // list, where yq reads a computed container across the documents (`.a + .b` adds every
+        // document's `.a` to every one's `.b`).
         Expr::IndexExpr { target, key } => {
-            if !super::eval_generic::yq_documents_together()
+            if yq_pathless_noop::active()
+                && !super::eval_generic::yq_documents_together()
                 && is_yq_grammar_subexpr(target, in_key)
                 && is_yq_grammar_subexpr(key, true)
             {
@@ -88009,20 +88002,13 @@ fn resolve_dynamic_indexes_all<S: EvalSemantics>(
                     }
                     Ok(out)
                 }
-                // One target with no fan-out: it failed, so there is none -- unless yq raises on
-                // its way through it (#8012: `(.l + .m)[.k] = 9` with a string `.k`).
-                // An update's right side still runs on what the target reads, so that is kept
-                // for it (`yq_pathless_targets`).
-                _ => match yq_pathless_walk::<S>(expr, input, false) {
-                    Err(Pathless::Raises(refusal)) => Err((out, refusal.into())),
-                    Err(Pathless::Unknown) => Err((out, e.into())),
-                    Ok(value) => {
-                        if let Some(value) = value {
-                            yq_pathless_targets::record(value);
-                        }
-                        Ok(Vec::new())
-                    }
-                },
+                // One target with no fan-out: it failed, so there is none -- unless, for a `=`,
+                // yq raises on its way through it (#8012: `(.l + .m)[.k] = 9` with a string `.k`).
+                _ if yq_pathless_noop::active() => {
+                    yq_pathless_answer::<S>(expr, input, e).map_err(|escape| (out, escape))?;
+                    Ok(Vec::new())
+                }
+                _ => Ok(Vec::new()),
             }
         }
         Err(e) => Err((out, e)),
