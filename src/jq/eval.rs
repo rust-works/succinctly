@@ -82901,6 +82901,77 @@ fn is_yq_array_index_text(key: &OwnedValue) -> bool {
     }
 }
 
+/// The error yq raises on its way through a write target that finds nothing to write through
+/// (#8012), or `None` when yq leaves the document alone.
+///
+/// yq evaluates every step of such a target before it finds that no node is there, and a step
+/// into an array still refuses what it refuses on a read: a key that is not an integer's text
+/// ([`is_yq_array_index_text`]) and a negative index before the start
+/// ([`yq_negative_index_error`], which reads `null` as an empty array). So `(.l + .m)[.k] = 9`,
+/// `[.a]["x"] = 9` and `(.l + .m)[-5] = 9` raise in yq, where `(.a + .b)[.k] = 9` is a no-op.
+/// `expr` is one member of [`recoverable_write_members`], a chain with no fan-out: its path steps
+/// are walked here, each key read against the step's own input, and anything else is evaluated
+/// as a value. A step this cannot evaluate ends the walk without an error.
+fn yq_pathless_write_refusal<S: EvalSemantics>(
+    expr: &Expr,
+    input: &OwnedValue,
+) -> Option<EvalError> {
+    yq_pathless_walk::<S>(expr, input).err()
+}
+
+/// [`yq_pathless_write_refusal`]'s walk: the value `expr` reads from `input` (`None` once a step
+/// produces nothing), or the error yq raises at one of its steps.
+fn yq_pathless_walk<S: EvalSemantics>(
+    expr: &Expr,
+    input: &OwnedValue,
+) -> Result<Option<OwnedValue>, EvalError> {
+    let first = |e: &Expr, v: &OwnedValue| {
+        let mut taken = None;
+        let flow = eval_each_owned::<S>(e, v, false, Reentry::REBUILT, &mut |out| {
+            taken = Some(out);
+            Demand::Stop
+        });
+        taken.filter(|_| !matches!(flow, Flow::Escaped(_)))
+    };
+    let step = |target: &OwnedValue, key: &OwnedValue| {
+        if matches!(target, OwnedValue::Array(_)) && !is_yq_array_index_text(key) {
+            return Err(EvalError::cannot_index("array", key));
+        }
+        yq_negative_index_error::<S>(target, key).map_or(Ok(()), Err)
+    };
+    match expr {
+        Expr::Paren(inner) => yq_pathless_walk::<S>(inner, input),
+        Expr::Pipe(stages) => {
+            let mut value = input.clone();
+            for stage in stages.iter() {
+                match yq_pathless_walk::<S>(stage, &value)? {
+                    Some(next) => value = next,
+                    None => return Ok(None),
+                }
+            }
+            Ok(Some(value))
+        }
+        Expr::IndexExpr { target, key } => {
+            let (Some(container), Some(key)) =
+                (yq_pathless_walk::<S>(target, input)?, first(key, input))
+            else {
+                return Ok(None);
+            };
+            step(&container, &key)?;
+            Ok(first(expr, input))
+        }
+        Expr::Index { idx, key } => {
+            step(input, &index_component_value(*idx, key.as_ref()))?;
+            Ok(first(expr, input))
+        }
+        Expr::Field(name) => {
+            step(input, &OwnedValue::String(name.as_str().into()))?;
+            Ok(first(expr, input))
+        }
+        _ => Ok(first(expr, input)),
+    }
+}
+
 /// The shared "#843 (the caller's own trackability context) OR #986 (this
 /// specific branch's own untrackability)" check both
 /// [`resolve_index_expr_sink`] and [`resolve_slice_expr_sink`] run against
@@ -83336,18 +83407,6 @@ fn resolve_index_expr_sink<'a, S: EvalSemantics>(
             // already-successful indexing was ever pushed to `out`. See
             // `untrackable_branch_escape`'s own doc comment for why the two
             // conditions stay merged.
-            //
-            // #8012: yq reads an array's key as an integer's text and refuses one that is not
-            // (`(.l + .m)[.k] = 9` with `.k` a string raises in yq, as `.l[.k] = 9` does), before
-            // it would find that the sum is no path at all; the no-op a computed container
-            // otherwise gets (#4360) must not hide that refusal.
-            if S::TAG == EvalTag::Yq
-                && !(trackable && *branch_trackable)
-                && matches!(&**target_value, OwnedValue::Array(_))
-                && !is_yq_array_index_text(k)
-            {
-                escape!(EvalError::cannot_index("array", k).into());
-            }
             if let Some(control) =
                 untrackable_branch_escape(trackable, *branch_trackable, k, target_value)
             {
@@ -86354,7 +86413,12 @@ fn resolve_del_path_branches<'a, S: EvalSemantics>(
             for member in members {
                 match resolve_terminal::<S>(member, input, false, Untracked::KeepInOrder) {
                     Ok(branches) => gathered.extend(branches),
-                    Err((_, EvalEscape::Error(e))) if e.is_untracked_navigation_error() => {}
+                    // ... unless yq raises on its way through it (#8012).
+                    Err((_, EvalEscape::Error(e))) if e.is_untracked_navigation_error() => {
+                        if let Some(refusal) = yq_pathless_write_refusal::<S>(member, input) {
+                            return Err(refusal.into());
+                        }
+                    }
                     Err((_, escape)) => return Err(escape),
                 }
             }
@@ -87706,8 +87770,12 @@ fn resolve_dynamic_indexes_all<S: EvalSemantics>(
                     }
                     Ok(out)
                 }
-                // One target with no fan-out: it failed, so there is none.
-                _ => Ok(Vec::new()),
+                // One target with no fan-out: it failed, so there is none -- unless yq raises on
+                // its way through it (#8012: `(.l + .m)[.k] = 9` with a string `.k`).
+                _ => match yq_pathless_write_refusal::<S>(expr, input) {
+                    Some(refusal) => Err((out, refusal.into())),
+                    None => Ok(Vec::new()),
+                },
             }
         }
         Err(e) => Err((out, e)),
