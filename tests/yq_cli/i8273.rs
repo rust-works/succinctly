@@ -1,12 +1,10 @@
 //! #8273: the `load` replay of #5439 kept the aliases of the loaded file in its tree after a later write
-//! replaced the value one named, so `load("f.yaml") | .c = 2` over `b: &a 1` / `c: *a` printed `c: *a`,
+//! replaced the node one stood on, so `load("f.yaml") | .c = 2` over `b: &a 1` / `c: *a` printed `c: *a`,
 //! which reads back as `c: 1`. The anchor soundness pass (#763), which ran only for an input document with
-//! aliases of its own, now also runs over a replayed tree that holds an alias: an alias that would not read
-//! back as the value printed at it is dropped, so the node prints as its value. Every row's printed YAML
-//! is read back here and compared with the `-o json` value of the same run. The yq rows were captured
-//! from yq v4.53.3; where yq keeps an alias the evaluator's value does not follow (a loaded document here
-//! is an owned copy, so a write through an alias does not reach its anchor), the value printed here is
-//! the evaluator's.
+//! aliases of its own, now also runs over a replayed tree that holds an alias, and judges each alias by its
+//! own node: one whose node no longer holds what it read as when the file was read is dropped, so the node
+//! prints as its value, and so is one that `-S` would write before its anchor. An alias whose node still
+//! holds that value is kept, as main and yq print it. The yq rows were captured from yq v4.53.3.
 
 use anyhow::Result;
 use std::process::{Command, Stdio};
@@ -24,7 +22,7 @@ const FILES: &[(&str, &str)] = &[
     ("in2.yaml", "x: 1 # one\n"),
 ];
 
-/// (flags, filter, input file or `-n`, stdout here and in yq).
+/// (flags, filter, input file or `-n`, stdout here and in yq). Each reads back as its `-o json` value.
 #[rustfmt::skip]
 const SAME: &[(&[&str], &str, Option<&str>, &str)] = &[
     // The issue's rows: a write or a merge that replaces the node an alias stood on.
@@ -45,6 +43,16 @@ const SAME: &[(&[&str], &str, Option<&str>, &str)] = &[
     (&[], ".x = load(\"f.yaml\") | .x", Some("in.yaml"), "b: &a 1\nc: *a\n"),
 ];
 
+/// (filter over `-n`, stdout here, in main and in yq). A loaded document is an owned copy, so a write
+/// to an anchor does not reach its aliases here; the alias's own node still holds what it read as, and
+/// it is kept as main and yq print it, though it reads back as the anchor's new value.
+#[rustfmt::skip]
+const ANCHOR_WRITTEN: &[(&str, &str)] = &[
+    ("load(\"f.yaml\") | .b = 2", "b: &a 2\nc: *a\n"),
+    ("load(\"s.yaml\") | .[0] = 5", "- &i 5\n- *i\n"),
+    ("load(\"k.yaml\") | .a = \"w\"", "a: &v w\n*v : 2\n"),
+];
+
 /// A row: (flags, filter, input file or `-n`, stdout here, yq's stdout).
 type Row = (
     &'static [&'static str],
@@ -56,10 +64,8 @@ type Row = (
 
 #[rustfmt::skip]
 const DIFFERENT: &[Row] = &[
-    // A write through an alias, or to its anchor, changes that node only here.
+    // A write through an alias changes that node only here: its alias is dropped.
     (&[], "load(\"g.yaml\") | .c.d = 2", None, "b: &x {d: 1}\nc:\n  d: 2\n", "b: &x {d: 2}\nc: *x\n"),
-    (&[], "load(\"f.yaml\") | .b = 2", None, "b: &a 2\nc: 1\n", "b: &a 2\nc: *a\n"),
-    (&[], "load(\"s.yaml\") | .[0] = 5", None, "- &i 5\n- 1\n", "- &i 5\n- *i\n"),
     // The loaded `&a` shadows the input's for `q`, whose alias is dropped: yq's `q: *a` reads
     // back as 1.
     (&[], ".x = load(\"f.yaml\")", Some("in.yaml"), "p: &a 9\nx:\n  b: &a 1\n  c: *a\nq: 9\n", "p: &a 9\nx:\n  b: &a 1\n  c: *a\nq: *a\n"),
@@ -134,6 +140,15 @@ fn load_write_prints_no_stale_alias_8273() -> Result<()> {
         let got = run(&dir, args, filter, *input)?;
         assert_eq!(got, *want, "{args:?} {filter} over {input:?}");
         assert_reads_back(&dir, filter, *input, &got)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn load_anchor_write_keeps_the_alias_as_main_does_8273() -> Result<()> {
+    let dir = files()?;
+    for (filter, want) in ANCHOR_WRITTEN {
+        assert_eq!(run(&dir, &[], filter, None)?, *want, "{filter}");
     }
     Ok(())
 }
