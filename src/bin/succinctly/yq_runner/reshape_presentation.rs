@@ -14,11 +14,11 @@ use succinctly::jq::document::{
 use succinctly::jq::eval_generic::{
     to_owned_with_comments, AnchorMark, KeyMap, KeyMeta, LazyElem, MetaBox, KEY_STYLE_STRING,
 };
+use succinctly::jq::{yq_omit_sequence_index, EvalSemantics, YqSemantics};
 use succinctly::jq::{
     ArithOp, AssignOp, Builtin, EvalError, Literal, LoadKind, MergeFlags, MetaSlot, ObjectKey,
     MAX_VALUE_TREE_DEPTH,
 };
-use succinctly::jq::{EvalSemantics, YqSemantics};
 
 /// Whether yq's key listing folds a repeated key into one (it does not: both are listed).
 const COLLAPSE: bool = YqSemantics::COLLAPSE_DUPLICATE_KEYS;
@@ -1984,17 +1984,8 @@ fn omit_pair(keys: &Expr, input: &ResultWithComments) -> Option<ResultWithCommen
         }
         OwnedValue::Array(items) => {
             let mut listed = std::collections::BTreeSet::new();
-            for index in &keys {
-                // Only a non-negative integer removes anything: a negative index does not wrap and
-                // a string or float key matches nothing (#4257).
-                if let OwnedValue::Int(index)
-                | OwnedValue::NumberLiteral(NumberRepr::Int(index), _) = index
-                {
-                    if let Ok(index) = usize::try_from(*index) {
-                        listed.insert(index);
-                    }
-                }
-            }
+            // Only a non-negative integer spelled in plain decimal removes anything (#4257, #8013).
+            listed.extend(keys.iter().filter_map(yq_omit_sequence_index));
             let mut kept = Vec::new();
             let mut children = Vec::new();
             for (index, item) in items.iter().enumerate() {

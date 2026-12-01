@@ -1629,7 +1629,8 @@ Any other body is still read once per node, which answers the same.
   Any other source keeps the answer it had, also one whose stages yq places the same way (`(.x[0] | (., . + [4]))`, `.[] | (., 7) | (., . + 1)`, `.[] | select(. > 1) | (., 7)`, `.[] | with_dtf("2006"; ., 0)` in a pipe that reads a position, a source that reads a position itself, a `with_dtf` whose layout reads a node).
   So does a body that uses the variable any other way: printing it would print the computed values beside the document's nodes, and default YAML output that holds a computed value is printed from copies, flow style, quotes and anchors gone, on main as well (`(.x[0][] | (., [.])) as $v | $v` over `x: [[[1, 2], {a: 1}]]`), and a `parent` of a computed value climbs to a copy of the node.
   So `(.x[0][] | (., [.])) as $v | $v | select(path | length > 0)` still prints only the nodes, where yq also prints the `[.]` values.
-  A union outside an `as` still hands its computed values on with no position: `[.x[] | .[] | (., . + 1) | path]` is `[["x",0,0],["x",0,1],["x",0,2],[],[],[]]` here and has every value placed in yq.
+  Since [#8245](https://github.com/rust-works/succinctly/issues/8245) a union of those leaves after navigation outside an `as` places its computed values too when the next stage is `path`, `key` or `parent`: `[.x[] | .[] | (., . + 1) | path]` is `[["x",0,0],["x",0,1],["x",0,2],["x",0,0],["x",0,1],["x",0,2]]` in both.
+  Any other stage after such a union still sees its computed values with no position, where yq places them: `[.x[0][] | (., . + 1) | select(path | length > 0)]` is `[1,2,3]` here and `[1,2,3,2,3,4]` in yq, and `tostring | path`, `(path, key)`, a second union (`(., 5) | path`) and a `select` before the union keep their answers the same way.
   `[.x[] | with_dtf("2006"; . + 1, 0) | path]` is `[["x",0],["x",1],["x",2],[],[],[]]` in yq and `[["x",0],["x",0],["x",1],["x",1],["x",2],["x",2]]` here (a body that only navigates, `., 0`, answers as in yq since #8078), and `[.x[0] | (with_dtf("2006"; ., . + 1), 5) | path]` is `[["x",0],["x",0],[]]` in yq and `[[],[],[]]` here.
   The reader is the one the owned identity route asks about (`reads_node_position`): a metadata getter counts only as a stage of its own, not inside an operand, and `document_index`, `tag` and `kind` do not count, as the call keeps each node's origin and tag either way.
   A `key` or `path` inside the body is not seen from outside the call, as path context does not look into a `with_dtf`: `[.a.x | with_dtf("2006"; key)]` over `a: {x: 5}` is `["x"]` in yq and `[]` here, on main as well (a body the walk takes reads its nodes, so `with_dtf("2006"; key, 0)` there is `["x",0]` in both).
@@ -6482,7 +6483,9 @@ its text (`numeric_display_string`, so `==` and `tostring` agree about a compute
 - **`pick` on an array and `omit` (#4257).** In yq mode `pick` indexes an array by an integer, by a
   string `yq`'s own `parseInt64` accepts (`"1"`, `"0x1"`, `"0o1"`, `"1_0"`), or by an integral float;
   any other key raises, and a negative index matches nothing. `omit` removes only non-negative integer
-  indices from an array and leaves a scalar alone. One gap: an integral float key is an index here,
+  indices from an array and leaves a scalar alone; since #8013 the index must also be spelled in plain
+  decimal, as yq compares it with the index's own text, so `omit([0x0])` and a document's `01` keep
+  every item. One gap: an integral float key is an index here,
   while yq raises for a YAML-sourced or filter-literal one (`pick([1.0])`; a JSON-sourced `1.0` is an
   index in yq too, so the two cannot be told apart in the owned value). jq mode is unchanged.
 - **A string repeated by an integral float count (#4269).** In yq mode `"s" * n` raises for a negative

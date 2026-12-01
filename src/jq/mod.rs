@@ -189,6 +189,9 @@ pub use eval::{go_query_unescape, go_quote_bytes};
 // yq's traversal does.
 #[doc(hidden)]
 pub use eval::yq_parse_int64;
+// #8013: which sequence index a yq `omit` key removes, shared with the CLI's comment-keeping route.
+#[doc(hidden)]
+pub use eval::yq_omit_sequence_index;
 // #8020: whether a yq `select` condition can read a node differently on the owned value.
 #[doc(hidden)]
 pub use eval::{
