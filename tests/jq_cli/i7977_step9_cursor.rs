@@ -478,3 +478,32 @@ fn the_switch_over_a_malformed_document_never_raises_7977() -> Result<()> {
     }
     Ok(())
 }
+
+/// A run that stays lazy on a document that does not decode copies what it reads as the shipped
+/// route does (#8251's review): over 20,000 records and a malformed member the program never
+/// reads, copying each record answers as `SUCCINCTLY_CALL_MACHINE=0` does. The memo kept
+/// registering every record before, scanned per copy: 8.2G instructions, 4x per doubling, where
+/// `=0` takes 0.3G.
+#[test]
+fn a_lazy_run_over_a_malformed_document_copies_as_the_shipped_route_8251() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("q_bad.json");
+    let records: Vec<String> = (0..20000)
+        .map(|i| format!("{{\"id\":{i},\"t\":[1,2]}}"))
+        .collect();
+    std::fs::write(
+        &file,
+        format!(
+            "{{\"users\":[{}],\"bad\":{{\"x\":tru}}}}\n",
+            records.join(",")
+        ),
+    )?;
+    let program =
+        "def d($n): if $n <= 0 then . else d($n - 1) end; [.users[] | d(0) | . + {}] | length";
+    let (out, err, code, runs) = run(program, &file, false, dir.path())?;
+    assert_eq!((out.as_str(), err.as_str(), code), ("20000\n", "", 0));
+    assert_eq!(runs, 1, "not run over the document");
+    let off = run(program, &file, true, dir.path())?;
+    assert_eq!((off.0.as_str(), off.2), ("20000\n", 0));
+    Ok(())
+}

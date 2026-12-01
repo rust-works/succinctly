@@ -15671,13 +15671,34 @@ mod doc_memo {
         })
     }
 
-    /// The root does not decode: never ask for it again ([`wants_root`]).
+    /// The root does not decode: never ask for it again ([`wants_root`]), and remember nothing
+    /// more of the document. The entries are dropped and the memo goes quiet ([`active`]), so
+    /// the rest of the run copies what it reads as the shipped route does: a table that went on
+    /// growing, with no root to cover it, was scanned per materialization, and a run that copied
+    /// one record per element of a 40,000-record array took 31.6G instructions, 4x per doubling
+    /// (#8251's review).
     pub(crate) fn stay_lazy() {
-        MEMO.with(|m| {
-            if let Some(m) = m.borrow_mut().as_mut() {
-                m.lazy = true;
-            }
+        let guards = MEMO.with(|m| {
+            let mut m = m.borrow_mut();
+            let Some(m) = m.as_mut() else {
+                return Vec::new();
+            };
+            m.lazy = true;
+            m.spans.clear();
+            m.strings.clear();
+            m.seen = Vec::new();
+            core::mem::take(&mut m.guards)
         });
+        let mut guards = guards;
+        // Newest first, as the table pops its entries.
+        while guards.pop().is_some() {}
+        ACTIVE.with(|a| a.set(false));
+    }
+
+    /// How many entries the run has registered in the embed table, for the test that bounds it.
+    #[cfg(test)]
+    pub(crate) fn entries() -> usize {
+        MEMO.with(|m| m.borrow().as_ref().map_or(0, |m| m.guards.len()))
     }
 
     /// Whether the document's root is materialized ([`wants_root`]): from then on the run reads a
@@ -16003,6 +16024,58 @@ pub(crate) fn with_json_document<R>(text: &str, f: impl FnOnce(&dyn DocNodes) ->
     let root = index.root(text.as_bytes());
     let _slots = slot_memo::enter(root.document_token());
     f(&CursorDocument::new(root))
+}
+
+/// A run that stays lazy on a document that does not decode remembers nothing more of it (#8251's
+/// review): copying 200 records registers subtrees until the run asks for the root, which does
+/// not decode, and from then on no entry is left or added, so a later copy scans nothing, as on
+/// the shipped route. The table kept growing before, and the run went quadratic.
+#[cfg(all(test, feature = "std"))]
+#[test]
+fn a_run_that_stays_lazy_remembers_nothing_8251() {
+    let records: Vec<String> = (0..200)
+        .map(|i| format!(r#"{{"id":{i},"t":[1,2]}}"#))
+        .collect();
+    let text = format!(r#"{{"users":[{}],"bad":{{"x":tru}}}}"#, records.join(","));
+    with_json_document(&text, |doc| {
+        doc.begin();
+        let users = match doc.eval(&Expr::Field("users".into()), doc.root(), &mut Vec::new()) {
+            None => {
+                let mut out = Vec::new();
+                assert!(doc
+                    .eval(&Expr::Field("users".into()), doc.root(), &mut out)
+                    .is_none());
+                match out.pop() {
+                    Some(DocVal::Node(n)) => n,
+                    other => panic!("{other:?}"),
+                }
+            }
+            Some(c) => panic!("{c:?}"),
+        };
+        let mut elements = Vec::new();
+        assert!(doc.eval(&Expr::Iterate, users, &mut elements).is_none());
+        let mut most = 0;
+        for (i, e) in elements.iter().enumerate() {
+            let DocVal::Node(n) = e else { panic!("{e:?}") };
+            let record = doc.owned(*n).expect("a record decodes");
+            assert_eq!(
+                record.to_json_jq_preserve(),
+                format!(r#"{{"id":{i},"t":[1,2]}}"#)
+            );
+            most = most.max(doc_memo::entries());
+        }
+        assert!(
+            most >= doc_memo::ENTRIES,
+            "the run never asked for the root: {most}"
+        );
+        assert_eq!(
+            doc_memo::entries(),
+            0,
+            "entries left after the run stayed lazy"
+        );
+        assert!(!doc_memo::active(), "the memo still remembers");
+        assert!(!doc.whole());
+    });
 }
 
 /// Run `expr`, a program [`super::path_mode::route`] hands the path-mode route, over `cursor`'s
