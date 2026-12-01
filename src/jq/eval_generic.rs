@@ -44264,6 +44264,32 @@ fn yq_omit_pick_of_document_object<S: EvalSemantics, V: DocumentValue>(
     Some(GenericResult::Owned(OwnedValue::Object(result.finish())))
 }
 
+/// Whether the keys expression of an `omit` reads nothing but literals and bound variables (#8266):
+/// [`yq_keys_expr_is_closed`]'s shapes, a variable (`$k`) and an index into one (`$k[1]`). Reading
+/// a variable again has no effect, so such an expression may run twice.
+fn yq_keys_expr_reads_bindings(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(_) | Expr::TrackedVar(_) => true,
+        Expr::Array(inner) | Expr::Paren(inner) | Expr::Negate(inner) => {
+            yq_keys_expr_reads_bindings(inner)
+        }
+        Expr::Comma(parts) => parts.iter().all(yq_keys_expr_reads_bindings),
+        Expr::Arithmetic { left, right, .. } => {
+            yq_keys_expr_reads_bindings(left) && yq_keys_expr_reads_bindings(right)
+        }
+        Expr::IndexExpr { target, key } => {
+            yq_keys_expr_reads_bindings(target) && yq_keys_expr_reads_bindings(key)
+        }
+        Expr::Pipe(stages) => stages.split_first().is_some_and(|(head, rest)| {
+            yq_keys_expr_reads_bindings(head)
+                && rest
+                    .iter()
+                    .all(|stage| matches!(stage, Expr::Field(_) | Expr::Index { .. }))
+        }),
+        _ => false,
+    }
+}
+
 /// yq's `omit(keys)` over a document sequence or an alias (#8266). yq's `omitSequence` keeps item
 /// `i` unless a listed node equals the `!!int` node spelled `i` (`recursiveNodeEqual`), so an alias
 /// in the list (`.i[1] as $k | .s | omit([$k])`) matches nothing, where the bridge's owned keys
@@ -44289,10 +44315,13 @@ fn yq_omit_of_document_sequence<S: EvalSemantics, V: DocumentValue>(
         return None;
     }
     let closed = yq_keys_expr_is_closed(keys_expr);
-    // An expression the bridge may have to run again must have no effect to repeat.
+    // An expression the bridge may have to run again must have no effect to repeat. A bound
+    // variable's read has none (`[$k]`, `$k[1]`), though `has_no_effect` counts its marker.
     if needs_path_context(keys_expr)
         || crate::jq::eval::has_pattern_alternatives(keys_expr)
-        || (!closed && !crate::jq::eval::has_no_effect(keys_expr))
+        || (!closed
+            && !yq_keys_expr_reads_bindings(keys_expr)
+            && !crate::jq::eval::has_no_effect(keys_expr))
     {
         return None;
     }
