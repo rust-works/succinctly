@@ -8044,7 +8044,10 @@ A plain copy (`.b = .a`), `pick` and `omit` keep it since [#5257](https://github
 A key of the wrong kind for the node (`omit(["a"])` over a sequence, `omit([0])` over a mapping with string keys) matches nothing and the node comes through whole, as in yq.
 Only an `omit` that runs on the document itself (the whole filter, or the first stage of its pipe) keeps the presentation: `.b | omit(["x"])` and a document over 1 MiB print the plain block YAML, as before.
 Still divergent: a head comment after a `---` marker goes with the first key when that key is omitted (`---` / `# head` / `a: 1` / `b: 2` with `omit(["a"])`), where yq keeps it with the document; `pick` does the same.
-Still divergent: yq reads an integer key as the text of a mapping key (`1: a` / `2: b` with `omit([1])` is `2: b`), which `omit` and `pick` here match only for a string key.
+Since [#8262](https://github.com/rust-works/succinctly/issues/8262) `omit` and `pick` match a mapping key as yq does, by its tag and its text: `1: a` / `2: b` with `omit([1])` is `2: b`, and `omit(["1"])` matches only a quoted or `!!str` key.
+Still divergent: a mapping rebuilt before the `omit` or `pick` runs (after a write, under `|=` or `--eval-all`) has lost its keys' quoting, so there a string still matches every key with its text and nothing else matches.
+Still divergent: a mapping that holds a `<<` key (quoted or not), an alias key, a collection key or a custom-tagged key whose text reads as more than a scalar (`!foo "a: b"`) keeps the string match.
+Still divergent: a list a computation builds from the document (`keys | .[1:]`, `.l[1:]`, `[.a, .b]`) holds items that lost their tags, so it keeps the string match too: a string matches every key with its text and anything else matches none.
 A copy made through a variable (`. as $v | {"z": $v}`), a recursive merge over it (`. *d {"a": "n"}`) and a slice (`.[0:1]`) carry no such comment, where yq keeps it ([#5003](https://github.com/rust-works/succinctly/issues/5003)).
 
 `pick` copies the document's nodes, so what it keeps is printed as written: trailing comments, flow style, quoting, anchors, tags, a key's own quoting and comment, and the document's head comment.
@@ -8057,7 +8060,7 @@ Still different:
 - **A document opened by `---` over a comment line** (`---` / `# h` / `a: 1` / `b: ...`) with a later entry picked: yq keeps `# h` under the marker, this build prints the marker alone.
 - **A picked alias whose anchor is not picked** (`pick(["d"])` over `c: &k {z: 1}` / `d: *k`) prints the resolved mapping here and `d: *k` in yq, which then cannot resolve the alias (the anchor soundness rule).
 - **A picked mapping that holds a merge key** (`c:` / `  <<: *x`) prints the merged members here and `!!merge <<: *x` in yq ([#4954](https://github.com/rust-works/succinctly/issues/4954)).
-- **A key listed twice** (`pick(["a", "a"])`) prints the entry once here and twice in yq, which a mapping cannot hold.
+- **A key listed twice** (`pick(["a", "a"])`) prints the entry twice, as yq does since [#8262](https://github.com/rust-works/succinctly/issues/8262), but without its comments, which yq keeps on both.
 - **A `pick` that is not the whole filter** (`.. | pick(...)`, `.c = pick(...)`, `{"z": pick(...)}`, `.[] | pick(...)`) and a pick over a computed value carry no presentation: the replay reads the document, not a computed value.
 - **A document past 1 MiB**: the replay converts the whole document with its comments, where the plain route reads only what is picked (2.7x the time and 3x the memory on a 10 MB document), so a larger one prints the result without the kept nodes' comments and styles, as before.
 
