@@ -44275,6 +44275,96 @@ fn yq_omit_pick_of_document_object<S: EvalSemantics, V: DocumentValue>(
     Some(GenericResult::Owned(OwnedValue::Object(result.finish())))
 }
 
+/// Whether the keys expression of an `omit` reads nothing but literals and bound variables (#8266):
+/// [`yq_keys_expr_is_closed`]'s shapes, a variable (`$k`) and an index into one (`$k[1]`). Reading
+/// a variable again has no effect, so such an expression may run twice.
+fn yq_keys_expr_reads_bindings(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(_) | Expr::TrackedVar(_) => true,
+        Expr::Array(inner) | Expr::Paren(inner) | Expr::Negate(inner) => {
+            yq_keys_expr_reads_bindings(inner)
+        }
+        Expr::Comma(parts) => parts.iter().all(yq_keys_expr_reads_bindings),
+        Expr::Arithmetic { left, right, .. } => {
+            yq_keys_expr_reads_bindings(left) && yq_keys_expr_reads_bindings(right)
+        }
+        Expr::IndexExpr { target, key } => {
+            yq_keys_expr_reads_bindings(target) && yq_keys_expr_reads_bindings(key)
+        }
+        Expr::Pipe(stages) => stages.split_first().is_some_and(|(head, rest)| {
+            yq_keys_expr_reads_bindings(head)
+                && rest.iter().all(|stage| {
+                    // A bracket written right after the term (`$k[1]`) is a pipe of that one
+                    // stage (#8053).
+                    let step = stage.yq_dotless_bracket().unwrap_or(stage);
+                    matches!(step, Expr::Field(_) | Expr::Index { .. })
+                })
+        }),
+        _ => false,
+    }
+}
+
+/// yq's `omit(keys)` over a document sequence or an alias (#8266). yq's `omitSequence` keeps item
+/// `i` unless a listed node equals the `!!int` node spelled `i` (`recursiveNodeEqual`), so an alias
+/// in the list (`.i[1] as $k | .s | omit([$k])`) matches nothing, where the bridge's owned keys
+/// stood for the integer it resolves to. And yq's `omitOperator` leaves an alias node alone (its
+/// kind is neither a mapping nor a sequence), so `.r | omit([0])` over `r: *b` keeps every item.
+///
+/// The same gates as [`yq_omit_pick_of_document_object`]: only keys whose nodes are known
+/// ([`yq_keyed_arg_nodes`]) take this route, and everything else is the bridge's (`None`).
+#[inline(never)]
+fn yq_omit_of_document_sequence<S: EvalSemantics, V: DocumentValue>(
+    keys_expr: &Expr,
+    value: &V,
+    optional: bool,
+    cursor: Option<&V::Cursor>,
+) -> Option<GenericResult<V>> {
+    use crate::jq::YqScalarNode;
+    if S::TAG != EvalTag::Yq {
+        return None;
+    }
+    let cursor = cursor?;
+    let alias = cursor.is_alias();
+    if !alias && !value.is_array() {
+        return None;
+    }
+    let closed = yq_keys_expr_is_closed(keys_expr);
+    // An expression the bridge may have to run again must have no effect to repeat. A bound
+    // variable's read has none (`[$k]`, `$k[1]`), though `has_no_effect` counts its marker.
+    if needs_path_context(keys_expr)
+        || crate::jq::eval::has_pattern_alternatives(keys_expr)
+        || (!closed
+            && !yq_keys_expr_reads_bindings(keys_expr)
+            && !crate::jq::eval::has_no_effect(keys_expr))
+    {
+        return None;
+    }
+    // STYLE-0012: each `.ok()?` below hands the call to the bridge, which walks the same items and
+    // raises (or suppresses) properly.
+    validate_cursor::<S, _>(cursor).ok()?;
+    let args = yq_keyed_arg_nodes::<S, V>(
+        eval_single::<S, V>(keys_expr, value.clone(), optional, Some(*cursor)),
+        closed,
+    )?;
+    if alias {
+        return Some(GenericResult::OneCursor(*cursor));
+    }
+    // STYLE-0012: `.ok()?` hands the call to the bridge, which raises (or suppresses) properly.
+    let items = value.as_array()?.collect_cursors_checked().ok()?;
+    let mut kept = vec_with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let text = index.to_string();
+        let node = YqScalarNode::of_document(&text, Some("!!int"), true);
+        if !args.iter().flatten().any(|arg| arg.matches(&node)) {
+            // STYLE-0012: `.ok()?` hands the call to the bridge, as above.
+            kept.push(to_owned_cursor::<S, _>(item).ok()?);
+        }
+    }
+    Some(GenericResult::Owned(OwnedValue::Array(
+        kept.into_iter().collect(),
+    )))
+}
+
 fn eval_builtin<S: EvalSemantics, V: DocumentValue>(
     builtin: &Builtin,
     value: V,
@@ -46613,6 +46703,15 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                     optional,
                     cursor.as_ref(),
                 ) {
+                    return answer;
+                }
+            }
+            // #8266: yq's `omit` over a document sequence matches each index node by its tag and
+            // text, and leaves an alias alone.
+            if let Builtin::Omit(keys) = builtin {
+                if let Some(answer) =
+                    yq_omit_of_document_sequence::<S, V>(keys, &value, optional, cursor.as_ref())
+                {
                     return answer;
                 }
             }
