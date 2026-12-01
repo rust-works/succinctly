@@ -44336,7 +44336,7 @@ fn yq_omit_of_document_sequence<S: EvalSemantics, V: DocumentValue>(
         return Some(GenericResult::OneCursor(*cursor));
     }
     let items = value.as_array()?.collect_cursors_checked().ok()?;
-    let mut kept = Vec::with_capacity(items.len());
+    let mut kept = vec_with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
         let text = index.to_string();
         let node = YqScalarNode::of_document(&text, Some("!!int"), true);
