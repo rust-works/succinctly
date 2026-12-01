@@ -6479,7 +6479,9 @@ its text (`numeric_display_string`, so `==` and `tostring` agree about a compute
 - **`pick` on an array and `omit` (#4257).** In yq mode `pick` indexes an array by an integer, by a
   string `yq`'s own `parseInt64` accepts (`"1"`, `"0x1"`, `"0o1"`, `"1_0"`), or by an integral float;
   any other key raises, and a negative index matches nothing. `omit` removes only non-negative integer
-  indices from an array and leaves a scalar alone. One gap: an integral float key is an index here,
+  indices from an array and leaves a scalar alone; since #8013 the index must also be spelled in plain
+  decimal, as yq compares it with the index's own text, so `omit([0x0])` and a document's `01` keep
+  every item. One gap: an integral float key is an index here,
   while yq raises for a YAML-sourced or filter-literal one (`pick([1.0])`; a JSON-sourced `1.0` is an
   index in yq too, so the two cannot be told apart in the owned value). jq mode is unchanged.
 - **A string repeated by an integral float count (#4269).** In yq mode `"s" * n` raises for a negative
