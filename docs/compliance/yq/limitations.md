@@ -5567,7 +5567,10 @@ a missing key reads as, and dropping the branch for the placeholder would be sil
 A `del()` with one target is not that case (#6892): `del(.zz[] | select(.n == 1))` over a document without `zz`, or with `zz: ~`, deletes nothing and leaves the document as it is, as yq does.
 There is no sibling for a placeholder to stand in for, so the resolver yields no branch for a `null` there.
 Over a stored `null` yq also turns it into `[]` (`a: ~` becomes `a: []`), which this does not.
-With a comma (`del(.zz[] | select(.n == 1), .kind)`) the raise stays.
+With a comma the raise stays (`del(.zz[] | select(.n == 1), .kind)`), except that a missing key's `null` is iterated as an empty context, as in yq, where everything after the iterate is literals or constructors of literals ([#8265](https://github.com/rust-works/succinctly/issues/8265), `tests/yq_cli/i8265.rs`): `del(.a, (.zz[] | 1))` leaves the document, `del(.a, (.zz[] | 1), .b)` deletes `.b` only, and `del(.a, .zz[][])` deletes `.a`.
+That holds where the key is missing behind field steps only (`.zz[]`, `.zz.y[]`, `.n.q[]` over `n: ~`).
+A tail that can raise keeps the raise, as yq raises there too (`.zz[] | {"a": error("x")}`, `.zz[] | "x" | to_number`), and so does any other tail, even one yq answers (`.zz[] | "x\(.)"` and `.zz[] | 1 + 1` keep the document in yq, `.zz[] | select(.n == 1)` stops nothing).
+The raise stays over a stored `null` (`del(.a, (.n[] | 1))` over `n: ~`, which yq answers with `n: []`), and where another target of the list has an index or slice (`.l[0]`), or an iterate while the document holds a `null` anywhere, since yq may change the document as it walks those.
 A field write through the same path (`(.zz[] | select(.n == 1)).x = 5`, and `|=`, `+=`, `-=`) adds the `zz: []` yq adds instead of raising (#6902).
 The write raises where a comma names a second target (`(.zz[] | select(.n == 1), .kind).x = 5`), where an iteration follows the select (`(.zz[] | select(.n == 1)).x[] = 5`, where yq creates `x: []` under each node the select passed), in a document with an anchor or alias, and under `sort_keys(f)`, which never creates what it walks (yq leaves the document as it is).
 
