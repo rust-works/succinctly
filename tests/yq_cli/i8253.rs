@@ -258,8 +258,16 @@ fn front_matter_after_two_marks_reads_as_before_8253() -> Result<()> {
         (EXTRACT, "\u{feff}\u{feff}# c\na: 1\n", "{\"a\":1}\n"),
         (EXTRACT, "\u{feff}\u{feff}- a\n", "[\"a\"]\n"),
         (EXTRACT, "\u{feff}\u{feff}", "null\n"),
-        (&["--front-matter=process", "."][..], "\u{feff}\u{feff}a: 1\n", "a: 1\n"),
-        (&["--front-matter=process", "."][..], "\u{feff}\u{feff}---\n", "---\n"),
+        (
+            &["--front-matter=process", "."][..],
+            "\u{feff}\u{feff}a: 1\n",
+            "a: 1\n",
+        ),
+        (
+            &["--front-matter=process", "."][..],
+            "\u{feff}\u{feff}---\n",
+            "---\n",
+        ),
     ] {
         let (out, code, _) = run_file(args, doc)?;
         assert_eq!((code, out.as_str()), (0, want), "{args:?} {doc:?}");
@@ -275,12 +283,20 @@ fn front_matter_after_two_marks_reads_as_before_8253() -> Result<()> {
         let (_, code, _) = run_file(EXTRACT, doc)?;
         assert_eq!(code, 0, "{doc:?}");
         let (_, code, _) = run_file(
-            &["--header-preprocess=false", "-i", "--front-matter=process", "."],
+            &[
+                "--header-preprocess=false",
+                "-i",
+                "--front-matter=process",
+                ".",
+            ],
             doc,
         )?;
         assert_eq!(code, 0, "{doc:?} in place");
     }
-    let (_, code, after) = run_file(&["--front-matter=process", "-i", "."], "\u{feff}\u{feff}- a\n")?;
+    let (_, code, after) = run_file(
+        &["--front-matter=process", "-i", "."],
+        "\u{feff}\u{feff}- a\n",
+    )?;
     assert_eq!((code, after.as_str()), (0, "- a\n"));
     let doc = "\u{feff}\u{feff}- a\n";
     let (_, code, after) = run_file(&["--front-matter=process", "-i", ".x = 1"], doc)?;
