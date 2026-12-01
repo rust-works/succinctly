@@ -159,7 +159,7 @@ fn the_tail_write_is_reached_through_pipes_and_updates_8059() -> Result<()> {
                 "{\"a\":{\"b\":1},\"c\":2}",
             ),
             (
-                "with(.a; select([key][0] | true) | . = (select(false) | key))",
+                "with(.a; .b | . = (select(false) | key))",
                 "{\"a\":{\"b\":1},\"c\":2}",
             ),
             (
@@ -217,7 +217,9 @@ fn a_write_with_a_stage_after_it_is_decided_as_before_8059() -> Result<()> {
 }
 
 /// An update of several targets runs its filter again after each write, and a write inside another
-/// write's right side has that write after it. Both are succinctly's answers, as before #8059.
+/// write's right side has that write after it. A `select` before the write in a `with` becomes the
+/// target of an update of its own, which is not one path. All are succinctly's answers, as before
+/// #8059.
 #[test]
 fn only_a_write_at_one_path_is_a_tail_write_8059() -> Result<()> {
     rows(
@@ -227,6 +229,14 @@ fn only_a_write_at_one_path_is_a_tail_write_8059() -> Result<()> {
             ("with(.c[]; . = (select(false) | key))", "{\"c\":[0,1]}"),
             (".c[] |= (. = (select(false) | key))", "{\"c\":[0,1]}"),
         ],
+    )?;
+    rows(
+        "{\"a\":{\"b\":1},\"c\":2}",
+        &["-o=json", "-I0"],
+        &[(
+            "with(.a; select(true) | . = (select(false) | key))",
+            "{\"a\":\"a\",\"c\":2}",
+        )],
     )?;
     rows(
         "{\"d\":{\"e\":{\"f\":5}}}",

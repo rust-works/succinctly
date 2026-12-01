@@ -49606,8 +49606,8 @@ pub struct YqTailWriteScope(#[allow(dead_code)] yq_tail_rhs::ProgramGuard);
 
 /// The right side of the write in tail position of `program`, one nothing is evaluated after, where
 /// #8059 may decide it as written. It is reached from the program root only through parentheses,
-/// the last stage of a pipe, and the filter of an update (`|=`, `with`) whose target is one node
-/// named by fixed steps; and it is a plain `=` whose right side is
+/// the last stage of a pipe, and the filter of an update (`|=`, `with`) whose target is one node,
+/// `.` or one named by fixed steps; and it is a plain `=` whose right side is
 /// [`yq_is_filtered_bare_reads`].
 ///
 /// An allow-list on purpose. A stage run after the write reads what it wrote, and can answer
@@ -49618,7 +49618,10 @@ fn yq_tail_write(program: &Expr) -> Option<&Expr> {
     match program {
         Expr::Paren(inner) => yq_tail_write(inner),
         Expr::Pipe(stages) => stages.last().and_then(yq_tail_write),
-        Expr::Update { path, filter } if super::parser::is_single_static_path(path) => {
+        Expr::Update { path, filter }
+            if matches!(unwrap_paren(path), Expr::Identity)
+                || super::parser::is_single_static_path(path) =>
+        {
             yq_tail_write(filter)
         }
         Expr::Assign { value, .. } if yq_is_filtered_bare_reads(value) => Some(value),
