@@ -25356,10 +25356,9 @@ fn eval_yq_empty_context_pipe<S: EvalSemantics, V: DocumentValue>(
         if context_seen {
             continue;
         }
-        let mut stages = vec_with_capacity(exprs.len() - at);
-        stages.push(head);
-        stages.extend(exprs[at + 1..].iter().cloned());
-        return eval_each_generic::<S, V>(&Expr::pipe(stages), value, optional, cursor, sink);
+        // #8053: a dotless bracket after it splats (`yq_reemit_rest`).
+        let reemitted = Expr::pipe(super::eval::yq_reemit_rest(head, &exprs[at + 1..]));
+        return eval_each_generic::<S, V>(&reemitted, value, optional, cursor, sink);
     }
     flow
 }
@@ -27926,9 +27925,8 @@ fn reemit_over_empty_context_list<S: EvalSemantics, V: DocumentValue>(
         if !empty {
             continue;
         }
-        let mut reemitted: Vec<Expr> = vec_with_capacity(stages.len() - at);
-        reemitted.push(head);
-        reemitted.extend(stages[at + 1..].iter().cloned());
+        // #8053: a dotless bracket after it splats (`yq_reemit_rest`).
+        let reemitted = super::eval::yq_reemit_rest(head, &stages[at + 1..]);
         // The stage reads no input, so any node stands in for it.
         let stand_in = [YqContextItem::new(
             YqContextNode::Owned(OwnedValue::Null),
