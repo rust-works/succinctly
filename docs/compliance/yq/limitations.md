@@ -6542,6 +6542,12 @@ its text (`numeric_display_string`, so `==` and `tostring` agree about a compute
   every item. One gap: an integral float key is an index here,
   while yq raises for a YAML-sourced or filter-literal one (`pick([1.0])`; a JSON-sourced `1.0` is an
   index in yq too, so the two cannot be told apart in the owned value). jq mode is unchanged.
+  Since #8266 `omit` on a document sequence compares a listed node with each index by tag and text, so an alias read from the document (`.i[1] as $k | .s | omit([$k])`) matches no index, and `omit` on an alias node (`.r | omit([0])` over `r: *b`) keeps every item, as in yq.
+  Still divergent: a list a computation builds (`[$k, 0]`, `[$k + 0]`) holds owned items that lost their nodes, so an alias in it still matches the index it resolves to.
+  The same holds for a variable bound to a constructed value (`[.i] as $l | .s | omit([$l[0][1]])`, `{"k": .i} as $m | .s | omit([$m.k[1]])`), an optional index (`[$l[1]?]`), a pipe that ends in `.` (`[($l | .[1] | .)]`) and a `|=` (`.i as $l | .s |= omit([$l[1]])`).
+  Over such a list the alias rule does not apply either, so `.r | omit([(length - 1)])` over `r: *b` still removes an item, where yq keeps every one.
+  Still divergent: `.r |= omit([0])` over an alias still rewrites it, where yq leaves the document alone, and `--eval-all` evaluates the keys per document, where yq evaluates them once over the first (`ea '.s | omit([(length - 1)])'`).
+  Still divergent: a computed key that sets its own style (`omit([(1 | . style = "double")])`) raises here, and a computed key list loses the comments and flow style yq keeps (`omit([(length - 1)])`, `.s | omit([])`).
 - **A string repeated by an integral float count (#4269).** In yq mode `"s" * n` raises for a negative
   or a fractional `n` (as yq does) and repeats for an integer. An integral float (`2.0`) repeats here,
   and in yq when it comes from JSON (`{"n": 2.0}`); a YAML-sourced or filter-literal `2.0` is
