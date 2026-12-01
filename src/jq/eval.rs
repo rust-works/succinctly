@@ -86420,10 +86420,11 @@ fn yq_del_branches_after_last_stop(mut branches: Vec<PathBranch<'_>>) -> DelPath
 /// only when it yields nothing either way (`.zz[] | $v` over a missing `.zz` and no `$v`), and
 /// anything else keeps the old route. `None` when no target needs a stop.
 ///
-/// With `missing_iterated` (#8265: the whole list raised), a target that raises and
-/// [`yq_del_target_iterates_missing_key`] is resolved as nothing, the empty context yq gives it,
-/// and the list is answered even without a stop; any other target that raises still answers
-/// `None`, which keeps the error.
+/// With `missing_iterated` (#8265: the whole list raised), a target that raises,
+/// [`yq_del_target_iterates_missing_key`] and whose tail [`yq_missing_key_tail_cannot_raise`] is
+/// resolved as nothing, the empty context yq gives it, and the list is answered even without a stop
+/// (`del(.a, .zz[][])` deletes `.a`); any other target that raises still answers `None`, which
+/// keeps the error.
 fn yq_del_branches_with_empty_context_stops<'a, S: EvalSemantics>(
     expr: &Expr,
     input: &'a OwnedValue,
@@ -86461,7 +86462,11 @@ fn yq_del_branches_with_empty_context_stops<'a, S: EvalSemantics>(
             // The other targets of #8265's list must leave the document as yq's walk does.
             Ok(_) if missing_iterated && yq_del_target_may_vivify(target, input) => return None,
             Ok(resolved) => resolved,
-            Err(_) if missing_iterated && yq_del_target_iterates_missing_key(target, input) => {
+            Err(_)
+                if missing_iterated
+                    && yq_del_target_iterates_missing_key(target, input)
+                    && yq_missing_key_tail_cannot_raise(target) =>
+            {
                 Vec::new()
             }
             Err(_) => return None,
@@ -86522,6 +86527,44 @@ fn yq_del_target_iterates_missing_key(target: &Expr, input: &OwnedValue) -> bool
         }
     }
     false
+}
+
+/// Whether every stage after the first iterate of a [`yq_del_target_iterates_missing_key`] target is
+/// a literal or a constructor of literals (recursively), so that it cannot raise (#8265). yq answers
+/// such a tail once over the empty context, and raises there where it can (`.zz[] | {"a":
+/// error("x")}`, `.zz[] | "x" | to_number`), which the empty route here would not show, so any
+/// other tail keeps the error. No tail at all (`.zz[]`, `.zz[][]`) runs nothing.
+fn yq_missing_key_tail_cannot_raise(target: &Expr) -> bool {
+    fn inert(expr: &Expr) -> bool {
+        match unwrap_paren(expr) {
+            Expr::Literal(_) => true,
+            Expr::Array(inner) => inert(inner),
+            Expr::Comma(items) => items.iter().all(inert),
+            Expr::Object(entries) => entries.iter().all(|entry| {
+                let key = match &entry.key {
+                    ObjectKey::Literal(_) => true,
+                    ObjectKey::Expr(key) => matches!(unwrap_paren(key), Expr::Literal(_)),
+                    ObjectKey::Bare => false,
+                };
+                key && inert(&entry.value)
+            }),
+            _ => false,
+        }
+    }
+    let stages = match unwrap_paren(target) {
+        Expr::Pipe(stages) => flatten_pipe_stages(stages),
+        other => vec![other],
+    };
+    // The first iterate is the missing key's; any iterate straight after it runs over nothing too.
+    stages
+        .iter()
+        .position(|s| matches!(s, Expr::Iterate))
+        .is_some_and(|at| {
+            stages[at + 1..]
+                .iter()
+                .skip_while(|s| matches!(s, Expr::Iterate))
+                .all(|stage| inert(stage))
+        })
 }
 
 /// Whether yq may change the document while it walks `target` for a `del()` (#8265), which the path

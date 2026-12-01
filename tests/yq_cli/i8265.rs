@@ -46,19 +46,20 @@ const ROWS: &[(&str, &str)] = &[
     ("del(.a, (.zz[] | 1))", KEPT),
     ("del(.a, (.zz[] | 1), .b)", NO_B),
     ("del((.zz[] | 1), .a)", NO_A),
-    // Deeper missing keys, a missing key under a present map, `.[]` after a pipe, a leading `.`.
-    (r#"del(.a, (.zz.y[] | "x\(.)"))"#, KEPT),
+    // Deeper missing keys, a missing key under a present map, `.[]` after a pipe, a leading `.`,
+    // and a second iterate, which runs over nothing too.
+    (r#"del(.a, (.zz.y[] | {"k": [1, "x"]}))"#, KEPT),
     ("del(.a, (.m.zz[] | 1))", KEPT),
     ("del(.a, (.zz | .[] | 1))", KEPT),
-    ("del(.a, (. | .zz[] | 1 + 1))", KEPT),
-    ("del(.a, (.zz[][] | . as $x | 1), .b)", NO_B),
+    ("del(.a, (. | .zz[] | 1))", KEPT),
+    ("del(.a, (.zz[][] | 1), .b)", NO_B),
+    (r#"del(.a, (.zz[] | [1, {"k": null}]), .b)"#, NO_B),
+    // No tail: nothing stops the walk, and the other targets go.
+    ("del(.a, .zz[][])", NO_A),
+    ("del(.zz[][], .b)", NO_B),
     // Beside #8264's stop over an empty list.
     ("del(.a, (.zz[] | 1), (.e[] | 1), .b)", NO_B),
     ("del(.a, (.zz[] | 1), (.l[] | select(. == 2)))", r#"{"a":1,"e":[],"l":[1],"m":{},"b":2}"#),
-    // A target that answers nothing over the empty context stops nothing.
-    ("del(.a, (.zz[] | 1 | select(false)))", NO_A),
-    // A missing key behind a `select`, beside another target (yq's comma binds looser than `|`).
-    ("del(.zz[] | select(.n == 1), .b)", NO_B),
 ];
 
 #[test]
@@ -129,13 +130,36 @@ fn test_del_missing_key_in_place_8265() -> Result<()> {
     Ok(())
 }
 
+/// A tail after the missing key that can raise keeps main's error, as yq raises there too: yq runs
+/// the tail once over the empty context. (yq's messages differ; the exit code is what is pinned.)
+#[test]
+fn test_del_missing_key_with_a_raising_tail_keeps_the_error_8265() -> Result<()> {
+    for filter in [
+        r#"del(.a, (.zz[] | {"a": error("x")}))"#,
+        r#"del(.a, (.zz[] | {"a": ("x" | to_number)}))"#,
+        r#"del(.a, (.zz[] | {(error("x")): 1}))"#,
+        r#"del(.a, (.zz[] | {"a": env(NOPE_8265_X)}))"#,
+        r#"del(.a, (.zz[] | error("x")))"#,
+        r#"del(.a, (.zz[] | "x" | to_number))"#,
+        r#"del((.m.zz[] | (1, error("x"))), .b)"#,
+    ] {
+        let (stdout, code) = run(&["yq", "-o=json", "-I0", filter], MAP)?;
+        assert_eq!((stdout.as_str(), code), ("", 1), "{filter}");
+    }
+    Ok(())
+}
+
 /// Lists left with the error, where yq changes the document as it walks a target, which this does
-/// not model. yq's answers, for the record:
+/// not model, or where the tail after the missing key is more than literals. yq's answers, for the
+/// record:
 /// - `.n[]` over a stored `null` writes `n: []` (`{"a":1,"n":[],"l":[1],"b":2}`, both rows);
 /// - `.l[0]` beside the stop deletes it (`{"a":1,"e":[],"l":[2],"m":{},"b":2}`), and an index may
 ///   pad a list or turn a stored `null` into one, so no index is taken;
 /// - an iterate beside the stop while the document holds a `null` anywhere
-///   (`{"a":1,"n":null,"l":[1],"b":2}`).
+///   (`{"a":1,"n":null,"l":[1],"b":2}`);
+/// - a tail that cannot raise but is not only literals: an interpolation or `1 + 1` (the document
+///   kept), `. as $x | 1` before `.b` (`.b` deleted), `1 | select(false)` and `select(.n == 1)`
+///   (no stop: `.a` and `.b` deleted).
 #[test]
 fn test_del_lists_left_with_the_error_8265() -> Result<()> {
     for (filter, input) in [
@@ -143,6 +167,11 @@ fn test_del_lists_left_with_the_error_8265() -> Result<()> {
         ("del(.a, (.zz[] | 1), (.n[] | 1))", NULL_MAP),
         ("del(.a, (.zz[] | 1), .l[0])", MAP),
         ("del(.a, (.zz[] | 1), (.l[] | select(false)))", NULL_MAP),
+        (r#"del(.a, (.zz.y[] | "x\(.)"))"#, MAP),
+        ("del(.a, (.zz[] | 1 + 1))", MAP),
+        ("del(.a, (.zz[][] | . as $x | 1), .b)", MAP),
+        ("del(.a, (.zz[] | 1 | select(false)))", MAP),
+        ("del(.zz[] | select(.n == 1), .b)", MAP),
     ] {
         let (stdout, code) = run(&["yq", "-o=json", "-I0", filter], input)?;
         assert_eq!((stdout.as_str(), code), ("", 1), "{filter}");
