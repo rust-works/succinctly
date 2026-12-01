@@ -13,6 +13,8 @@ use tempfile::TempDir;
 /// The files every row can read.
 const FILES: &[(&str, &str)] = &[
     ("f.yaml", "b: &a 1\nc: *a\n"),
+    ("t.yaml", "b: &a x\nc: *a\nd: *a\n"),
+    ("m.yaml", "b: &a 1\nc: *a\nd: *a\ne: &a 2\nf: *a\n"),
     ("g.yaml", "b: &x {d: 1}\nc: *x\n"),
     ("k.yaml", "a: &v v\n*v : 2\n"),
     ("s.yaml", "- &i 1\n- *i\n"),
@@ -28,7 +30,6 @@ const SAME: &[(&[&str], &str, Option<&str>, &str)] = &[
     // The issue's rows: a write or a merge that replaces the node an alias stood on.
     (&[], "load(\"f.yaml\") | .c = 2", None, "b: &a 1\nc: 2\n"),
     (&[], "load(\"f.yaml\") | .c |= 3", None, "b: &a 1\nc: 3\n"),
-    (&[], "load(\"f.yaml\") * {\"c\": 2}", None, "b: &a 1\nc: 2\n"),
     (&["-o", "json", "-I0"], "load(\"f.yaml\") | .c = 2", None, "{\"b\":1,\"c\":2}\n"),
     // Aliases a write leaves as they were: on a key, and after a rename.
     (&[], "load(\"k.yaml\") | .n = 1", None, "a: &v v\n*v : 2\nn: 1\n"),
@@ -45,12 +46,24 @@ const SAME: &[(&[&str], &str, Option<&str>, &str)] = &[
 
 /// (filter over `-n`, stdout here, in main and in yq). A loaded document is an owned copy, so a write
 /// to an anchor does not reach its aliases here; the alias's own node still holds what it read as, and
-/// it is kept as main and yq print it, though it reads back as the anchor's new value.
+/// it is kept as main and yq print it, though it reads back as the anchor's new value. yq's `+` on an
+/// alias node leaves it as it was, and so does this one.
 #[rustfmt::skip]
 const ANCHOR_WRITTEN: &[(&str, &str)] = &[
     ("load(\"f.yaml\") | .b = 2", "b: &a 2\nc: *a\n"),
     ("load(\"s.yaml\") | .[0] = 5", "- &i 5\n- *i\n"),
     ("load(\"k.yaml\") | .a = \"w\"", "a: &v w\n*v : 2\n"),
+    ("load(\"t.yaml\") | .c |= . + 0", "b: &a x\nc: *a\nd: *a\n"),
+];
+
+/// (filter over `-n`, stdout here and in main, yq's stdout). After an operator, or where an anchor
+/// name is declared twice, the aliases of a loaded file print as main prints them: the alias of a
+/// node a write changed is kept, and reads back as its anchor's value.
+#[rustfmt::skip]
+const AS_MAIN: &[(&str, &str, &str)] = &[
+    ("load(\"f.yaml\") | .c = 2 | .z = 1 + 1", "b: &a 1\nc: *a\nz: 2\n", "b: &a 1\nc: 2\nz: 2\n"),
+    ("load(\"f.yaml\") * {\"c\": 2}", "b: &a 1\nc: *a\n", "b: &a 1\nc: 2\n"),
+    ("load(\"m.yaml\") | .c = 2", "b: &a 1\nc: *a\nd: *a\ne: &a 2\nf: *a\n", "b: &a 1\nc: 2\nd: *a\ne: &a 2\nf: *a\n"),
 ];
 
 /// A row: (flags, filter, input file or `-n`, stdout here, yq's stdout).
@@ -148,6 +161,16 @@ fn load_write_prints_no_stale_alias_8273() -> Result<()> {
 fn load_anchor_write_keeps_the_alias_as_main_does_8273() -> Result<()> {
     let dir = files()?;
     for (filter, want) in ANCHOR_WRITTEN {
+        assert_eq!(run(&dir, &[], filter, None)?, *want, "{filter}");
+    }
+    Ok(())
+}
+
+#[test]
+fn load_alias_after_an_operator_prints_as_main_does_8273() -> Result<()> {
+    let dir = files()?;
+    for (filter, want, yq) in AS_MAIN {
+        assert_ne!(want, yq, "{filter}: a row that matches yq belongs in SAME");
         assert_eq!(run(&dir, &[], filter, None)?, *want, "{filter}");
     }
     Ok(())

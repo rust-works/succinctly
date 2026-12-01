@@ -169,6 +169,7 @@ Two differences remain where the replay does run: yq prints an anchored flow col
 An alias of the loaded file whose own node a write changed is dropped ([#8273](https://github.com/rust-works/succinctly/issues/8273)), so that node prints as its value: `load("f.yaml") | .c = 2` over `b: &a 1` / `c: *a` prints `b: &a 1` / `c: 2`, as yq does, and `-S` drops an alias it would write before its anchor.
 The loaded document is an owned copy here, so a write through an alias changes that node only, where yq writes the anchor: `load("g.yaml") | .c.d = 2` over `b: &x {d: 1}` / `c: *x` prints `b: &x {d: 1}` / `c:` / `  d: 2` here and `b: &x {d: 2}` / `c: *x` in yq.
 A write to the anchor does not reach its aliases here either, but an alias whose own node still holds what it read as is kept, as main and yq print it: `load("f.yaml") | .b = 2` prints `b: &a 2` / `c: *a`, which reads back as `c: 2` where the value computed here is `c: 1`.
+A program with an arithmetic operator or an op-assignment (`+`, `*`, `*+`, `+=`, ...), and a loaded file or output that declares an anchor name twice, keeps every alias as before, since yq's `+` on an alias node leaves it as it was: `load("f.yaml") * {"c": 2}` still prints `c: *a` here, where yq prints `c: 2`.
 
 The same soundness gate also governs `.c = .b`-style plain assignments
 (split out of #1351 as [#2497](https://github.com/rust-works/succinctly/issues/2497)):
