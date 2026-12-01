@@ -314,6 +314,8 @@ pub use light::{
 #[doc(hidden)]
 pub use light::{holds_spelled_scalars, may_hold_merge_keys};
 pub use locate::{locate_offset, locate_offset_detailed, LocateResult};
+#[cfg(feature = "std")]
+pub use parser::note_front_matter_read_as_text;
 #[doc(hidden)]
 pub use scalar::overflowed_int_json_text;
 pub use scalar::whole_float_as_int;

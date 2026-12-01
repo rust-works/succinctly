@@ -703,13 +703,18 @@ These shapes still differ from yq after a mark, each captured from v4.53.3:
 The front matter is the text up to the first line that starts with `---` at column 0, after the input's own leading `---` line (blanks around it allowed); that line starts the body, which `process` writes back as it was.
 An input with no front matter, an unterminated one, a commented or indented opening line, and a `...` (which closes nothing) are read as yq reads them, where they were refused with `no front matter found` or `unterminated front matter`.
 The opening `---` is the front matter's own line, written back as the input had it (CRLF included) when the result is the front matter document.
+yq peeks three bytes before it reads each line, so a last line that starts with fewer than three bytes left ends the front matter and is the body (`--- x` / `y` is the front matter `--- x` and the body `y`, and `a` alone is an empty front matter), as here since [#8253](https://github.com/rust-works/succinctly/issues/8253).
+The front matter is then read as yq reads any input, so the line break after an opening line with text after the marker is lost (#6276): `--- x` / `yyy` is `"xyyy"`, and `--- |` / `#c` / `  y` is `"y\n"`, in both since #8253 (not after a byte-order mark or under `--header-preprocess=false`, as at the top of any input).
 
 Still different:
 - a scalar read of a front matter that has an opening `---` (`--front-matter process '.a'` over `---` / `a: 1` / `---` / `body`): yq prints `1` / `---` / `body`, with no `---` before the `1`, and this prints one;
 - a filter that fails: yq prints nothing, and the closing line and the body are still written here;
 - a write over an empty input (`.a = "N"` over nothing): a blank line before `a: N`;
 - a front matter that is not one YAML document (`---` / `a: 1` / `...` / `body`): yq prints the first document and then fails, this fails at once.
-- an opening line with text after the marker (`--- x` / `y`, `--- | # c` / `x`): yq loses the line break after it as it does at the top of any input (#6276), so `--- x` / `y` is `"xy"` and `--- |` / `#c` / `  y` is `"y\n"` there, and this reads the lines apart.
+- an opening line with text after the marker, printed as YAML (`--- x` / `yyy` / `---` / `body`): yq prints the `---` it set aside before the document (`---` / `xyyy`), and this prints none.
+- a filter that fails over a front matter whose short last line is the body (`-` / ` ` and `.x = 1` under `process`): the body is still written here before the error, and yq prints nothing, as for any failing filter above.
+- an empty front matter in a run of several inputs (each input `a` alone, or only a line break, which the three-byte peek makes the body): yq prints no document for it, as for an empty file among several, so two such inputs under `process` print `a` / `a` there, and this prints the empty document's blank line before each body (`\n` / `a` / `\n` / `a`).
+- an opening line whose header the line join runs into the next line (`--- |9` / a tab line / `  x` / `foo` is `--- |9⇥` / `  x` / `foo`): yq refuses it, and this reads `""` and `"x foo"`, where before #8253 it was refused for the tab.
 
 ### YAML 1.1 legacy numeric forms
 
@@ -1109,7 +1114,16 @@ Also still different ([#6820](https://github.com/rust-works/succinctly/issues/68
 A document-root `--- |<break>  x` (or `>`, or `|+`) whose text ends in a single `\n` is `"x"` in yq, the final break lost, and `"x\n"` here, as it is for the same scalar after `a:` or without the `---` ([#6820](https://github.com/rust-works/succinctly/issues/6820)): the cause in yq is not traced, and no row pins it.
 A document-root block scalar with a comment at column 0 straight after its header and deeper text after that (`|` / `#x` / `  y`, `&r |` / `#x` / `  y`, and the same under a second document's `--- |`) is refused by yq and read as an empty scalar here ([#6843](https://github.com/rust-works/succinctly/issues/6843)).
 Only a first document's own `--- |` line reads past the comment in yq (`--- |` / `#x` / `  y` is `"y\n"`), as it does here, and `--- |` / `#x` / `#z` / `  y` is refused there where this reads a scalar.
-Below a later document's `--- |` a column-0 comment ends the scalar, which is `""`, and column-0 text after it is refused, in both since [#8239](https://github.com/rust-works/succinctly/issues/8239); in the first document such text is read as a document of its own here where yq refuses it, because `--front-matter` does not join the line after the marker onto it as yq does (see below).
+Below a later document's `--- |` a column-0 comment ends the scalar, which is `""`, and column-0 text after it is refused, in both since [#8239](https://github.com/rust-works/succinctly/issues/8239).
+Below the first document's `--- |` it is refused too since [#8253](https://github.com/rust-works/succinctly/issues/8253) (`--- |` / blank / `foo`, and `--- |` / `foo`, which the line join makes `--- |foo`), under `--front-matter` as well, which now joins the line after its opening `--- |` as yq does.
+A `|` or `>` after node properties starts a block scalar, so `&a |a: 1` (which the join makes of `--- &a |` / `a: 1`) is refused at its header as in yq, where it was the mapping `{"": 1}` (#8253).
+A sequence item is still read so (`- &a |a: 1` is `[{"": 1}]` here, and refused in yq).
+A block mapping or sequence on the first `---` line of a stream that yq reads with no header slurp (after a byte-order mark, under `--header-preprocess=false`, or a later file of `--eval-all`) is refused as in yq since #8253: `<BOM>--- a: 1` is `mapping values are not allowed in this context`, and `<BOM>--- - x` and `<BOM>--- ? a` are refused too, where the slurp makes `--- a: 1` at the top of an input `{"a": 1}` in both.
+On a later document's marker line one is still read (`a` / `--- b: 1` is refused in yq).
+A front matter after a byte-order mark or under `--header-preprocess=false` is checked against that reading with no header too, so `<BOM>--- a: 1` is refused there as in yq, and is otherwise read and printed as before.
+An indented `  --- >` opening such a front matter is still read as a marker here, where yq reads it as text (`"--- >"`), and so is a `---` line after two byte-order marks (`<BOM><BOM>--- - a` is `"--- - a"` in yq and `["a"]` here).
+A front matter refused by that check fails before its body is written, where yq writes the body first (`<BOM>--- |  ` / `- a` / `...` / `--- z` under `process`).
+Column-0 text after the text of a `--- |` scalar ends it and is refused as after an empty one (`a` / `--- |` / `  x` / `foo`, and `...x` there), as in yq and as with a property before the header, since #8253.
 A compact mapping after `? ` or `: ` whose key has node properties before it (`? &a k:` or `? !!str k:`, then a zero-indented `- 1`) is still refused here (`a sequence cannot follow a completed mapping entry`) where yq reads it ([#6847](https://github.com/rust-works/succinctly/issues/6847)).
 A block sequence item whose header is followed by a break of the three and a key on the same physical line (`- |<LS>b: 1`, `- |<LS>  x: 1`) is read as a mapping entry whose key is empty, where yq reads a scalar or refuses the document: `looks_like_mapping_entry` looks for `: ` to the next `\n`, as a plain scalar spanning a break does above.
 A scalar that holds one of the three is read about twice as slowly as one that does not: a 10 MB document of 14,240 block scalars that each hold an LS indexed in 28.0 ms against 14.6 ms before, on an AMD Ryzen 9 7950X, where yq's answer for all of them was previously wrong.
@@ -7001,7 +7015,7 @@ What the streaming route reproduces, all measured against pinned v4.53.3:
   The input is indexed with that one break cut out and the marker kept (`yaml_runner/leading_marker.rs`), so the line numbers of the nodes after it are one lower, as in yq.
   `--header-preprocess=false` reads `--- x` / `y` as `"x y"` (#7025, below), and so does a byte-order mark in front of it.
   `load()` reads its file without the slurp, in yq and here.
-  `--front-matter` input is not glued (its own extraction runs first and was not captured against yq).
+  `--front-matter` input is glued as yq glues it since #8253: yq reads the front matter it split off as a file of its own, so its opening `--- text` line loses its break too.
   Blanks in front of the first marker and a second marker the pushed-back text starts with (`--- --- x`) are stripped as in yq.
   A run of leading bare `---` lines is one header and one document in yq, and since #6349 here too (`---` / `---` / `x` is `"x"`, with all three lines in the printed header): `succinctly yq` indexes its input with `YamlIndex::build_yq`, and the library's `build` keeps the YAML spec's reading (a null document, then `x`).
   A marker after the first content line is a marker in both, and so is every later empty document (`a: 1` / `---` / `---` / `b: 2` is three documents).
