@@ -6832,7 +6832,7 @@ impl ReplayOrigin {
             }
             match value {
                 OwnedValue::Object(fields) => {
-                    for (key, field) in fields.iter() {
+                    for (key, field) in fields {
                         if let Some(name) = tree.key_alias(key) {
                             if let Some(read) = declared.get(name) {
                                 was.entry(name.to_string()).or_default().push(read.clone());
