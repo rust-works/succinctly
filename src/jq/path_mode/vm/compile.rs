@@ -405,6 +405,13 @@ pub(super) struct LeafCode {
     /// A regex or path builtin the existing evaluator runs whole, its free variables bound
     /// around it ([`native_regex`], [`native_path`]), rather than `Interp::eval`.
     pub native: bool,
+    /// Whether it never reads its input ([`is_input_free`]), so that on a run over a document a
+    /// node input need not be read for it (#7977 step 9).
+    pub input_free: bool,
+    /// Whether it slices: on a run over a document, a node input is then promoted (once,
+    /// shared) and sliced as an owned array is, a copy of the elements' handles, rather than
+    /// each call decoding the range afresh through the index (#7977 step 9).
+    pub slices: bool,
 }
 
 /// A compiled program. It owns everything it holds and nothing in it changes while it runs (a
@@ -432,6 +439,15 @@ pub(super) struct Code {
     pub identities: bool,
     /// The static chains [`Insn::ChainPaths`] resolves.
     pub chains: Vec<Chain>,
+    /// Whether the program reaches a path form ([`is_path_form`]), in its own text or in a
+    /// prelude body it runs: one that can ask a value's identity, so a run over a document
+    /// materializes it (`Compiled::reads_documents`, #7977 step 9).
+    pub paths: bool,
+    /// Whether the program reaches a builtin with an effect beyond its outputs (`input`,
+    /// `debug`, `stderr`, `halt`, ...: [`repeats_effect`]), in its own text or a body it compiles: a
+    /// run over a document that has output nothing yet is run again over the materialized
+    /// document only when it has none (#8251's review).
+    pub effects: bool,
 }
 
 /// A `|=` target that can raise only before its first path (#8248): constant field and index
@@ -520,6 +536,11 @@ struct Compiler<'c, 'e> {
     paths: bool,
     /// Whether the program holds such a path expression ([`asks_identity`]).
     saw_paths: bool,
+    /// Whether the program reaches a path form ([`is_path_form`]), in its own text or a body
+    /// it compiles ([`Code::paths`]).
+    saw_path_forms: bool,
+    /// Whether the program reaches an effect ([`Code::effects`]).
+    saw_effects: bool,
     /// Whether the program can see jq's label numbering ([`counts_labels`]): it then runs
     /// [`PRELUDE`]'s definitions as jq writes them, not [`MACHINE_PRELUDE`]'s spellings, whose
     /// `sub` enters no label where jq's `+=` enters one per edit (#8248).
@@ -608,6 +629,8 @@ fn compile_pass<'e>(
             tracks,
             identities: tracks,
             chains: Vec::new(),
+            paths: false,
+            effects: false,
         },
         pending: Vec::new(),
         prelude: BTreeMap::new(),
@@ -624,6 +647,8 @@ fn compile_pass<'e>(
         tracks,
         paths,
         saw_paths: false,
+        saw_path_forms: false,
+        saw_effects: false,
         labels: counts_labels(program),
         alternatives: any_subexpr(program, &mut |e| {
             matches!(
@@ -651,6 +676,8 @@ fn compile_pass<'e>(
     }
     c.mark_tails();
     c.code.main = main;
+    c.code.paths = c.saw_path_forms;
+    c.code.effects = c.saw_effects;
     c.code.identities |= c
         .code
         .leaves
@@ -700,6 +727,32 @@ struct Rule {
 /// `leaf_paths`, `del`, `pick`, `tostream`), `getpath`, and the assignments, whose bodies are
 /// `path(f)` folds. A leaf holding one asks the identities of the values it tracks
 /// ([`Code::identities`]).
+/// The builtins whose run has an effect a run of the program again would repeat: reading the
+/// input queue, writing to stderr, ending the process, running another program, and `shuffle`'s
+/// state ([`Code::effects`]). Wider than [`is_effect`], which a leaf's timing alone decides.
+fn repeats_effect(e: &Expr) -> bool {
+    use Builtin as B;
+    matches!(
+        e,
+        Expr::Builtin(
+            B::Input
+                | B::Inputs
+                | B::InputLineNumber
+                | B::Debug
+                | B::DebugMsg(_)
+                | B::Stderr
+                | B::Halt
+                | B::HaltError
+                | B::HaltErrorCode(_)
+                | B::System(..)
+                | B::EvalExpr(..)
+                | B::Load(..)
+                | B::ModuleMeta
+                | B::Shuffle
+        )
+    )
+}
+
 fn is_path_form(e: &Expr) -> bool {
     use Builtin as B;
     match e {
@@ -1355,6 +1408,8 @@ impl<'e> Compiler<'_, 'e> {
         match body {
             Body::Main(e) => {
                 self.saw_paths |= any_subexpr(e, &mut asks_identity);
+                self.saw_path_forms |= any_subexpr(e, &mut is_path_form);
+                self.saw_effects |= any_subexpr(e, &mut repeats_effect);
                 self.expr(e)?;
             }
             // A closure argument is part of a body already looked at.
@@ -1363,6 +1418,8 @@ impl<'e> Compiler<'_, 'e> {
                 if any_subexpr(body, &mut declined_anywhere) {
                     return Err(String::from("a prelude body holding a declined form"));
                 }
+                self.saw_path_forms |= any_subexpr(body, &mut is_path_form);
+                self.saw_effects |= any_subexpr(body, &mut repeats_effect);
                 self.code.funcs[f as usize].binds =
                     any_subexpr(body, &mut |e| matches!(e, Expr::FuncDef { .. }));
                 self.nslots = u16::try_from(params.len()).map_err(|_| "too many parameters")?;
@@ -1659,10 +1716,16 @@ impl<'e> Compiler<'_, 'e> {
                 None => return Err(format!("${name} is not bound")),
             }
         }
+        let input_free = is_input_free(&e);
+        let slices = any_subexpr(&e, &mut |e| {
+            matches!(e, Expr::Slice { .. } | Expr::SliceExpr { .. })
+        });
         self.code.leaves.push(LeafCode {
             expr: e,
             vars,
             native,
+            input_free,
+            slices,
         });
         let k = (self.code.leaves.len() - 1) as u32;
         self.emit(Insn::Leaf(k));

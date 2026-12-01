@@ -1715,6 +1715,13 @@ pub enum CallMachineEvent {
     /// The machine compiled a program, to decide whether it takes it. A run whose route is
     /// pinned compiles once whatever its number of documents (#7977 step 5).
     Compiled,
+    /// The machine runs a program it takes over a document read through its index, rather than
+    /// materialized, once per such document (#7977 step 9).
+    OverDocument,
+    /// A run over a document read through its index materialized the document's root, having
+    /// read or materialized more of it than its share ([`READ_PERMILLE`]), and reads its nodes as
+    /// values from then on (#7977 step 9).
+    Switched,
 }
 
 /// While the call machine is on, have `observer` told of each routing decision and each
@@ -2249,6 +2256,212 @@ fn runs(expr: &Expr) -> bool {
     }
 }
 
+/// A value of a call machine run over a document read through its index (#7977 step 9): an owned
+/// value, or a node of the document, by its id ([`DocumentCursor::node_id`]), which nothing has
+/// materialized.
+///
+/// [`DocumentCursor::node_id`]: super::document::DocumentCursor::node_id
+#[derive(Clone, Debug)]
+pub(crate) enum DocVal {
+    Owned(OwnedValue),
+    Node(usize),
+}
+
+/// What a node of a document is, as far as the call machine needs to know without reading it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum NodeKind {
+    Object,
+    Array,
+    /// Anything else: a string, a number, a boolean or `null`.
+    Scalar,
+}
+
+/// The document a call machine run reads through its index (#7977 step 9), its cursor type
+/// erased, so the machine is compiled once for a run over a document whatever its format. The
+/// shipped evaluator implements it over its cursors (`eval_generic::CursorDocument`): every
+/// read of a node is that evaluator's own, so a node reads as it reads on the shipped route.
+pub(crate) trait DocNodes {
+    /// The id of the node the run starts at.
+    fn root(&self) -> usize;
+    /// How many nodes the root's subtree holds, its own included, if the format can say.
+    fn nodes(&self) -> Option<usize>;
+    /// Start remembering what the run materializes of the document, so a node read again (or a
+    /// node inside one read before) shares the value built first (#8251's review).
+    fn begin(&self);
+    /// Whether the run has materialized the document's root, having materialized more of the
+    /// document than the document holds: from then on it reads a node as its owned value, shared
+    /// with the root's, as the materializing machine reads it.
+    fn whole(&self) -> bool;
+    /// What `node` is.
+    fn kind(&self, node: usize) -> NodeKind;
+    /// The owned value of `node`, as materializing the document builds it (jq mode).
+    fn owned(&self, node: usize) -> Result<OwnedValue, EvalError>;
+    /// Whether `node` decodes, its error if not: what materializing it would raise, asked without
+    /// keeping anything of it.
+    fn decodes(&self, node: usize) -> Result<(), EvalError>;
+    /// `expr`, a call-free leaf (or `.[]`, `.k`, `.[n]`), run by the shipped evaluator on `node`:
+    /// its outputs pushed onto `out`, nodes where it answers nodes, and the escape that ended it.
+    fn eval(&self, expr: &Expr, node: usize, out: &mut Vec<DocVal>) -> Option<Control>;
+    /// `EACH` over an array node one element at a time (#8251's review): the node's first
+    /// element, when it is an array whose first element the shipped `.[]` hands out without
+    /// raising; `None` leaves the node to [`Self::eval`]'s `.[]`, which collects every element.
+    fn first_element(&self, node: usize) -> Option<usize>;
+    /// The element after `elem` of the array `node`, as the shipped `.[]` steps to it:
+    /// `Ok(None)` past the last, or the error it raises at a malformed gap there.
+    fn next_element(&self, node: usize, elem: usize) -> Result<Option<usize>, EvalError>;
+    /// The materialized root, once the run materialized it ([`Self::whole`]), and the end of what
+    /// the run remembers of the document ([`Self::begin`]), so that the run that takes it holds
+    /// the only handle to it.
+    fn take_root(&self) -> Result<OwnedValue, EvalError>;
+}
+
+/// The fewest nodes a document the call machine reads through its index holds (#7977 step 9).
+///
+/// A leaf over a node runs on the shipped evaluator, which costs more per leaf than `Interp` over
+/// an owned value, so a run over a document is faster than materializing it only where it saves
+/// more than its leaves cost: on a large document a program reads in part. A small one, an
+/// NDJSON record or `-n`'s `null`, costs little to materialize and is materialized, as before.
+/// Measured on an Apple M5 Max (instructions retired): `[range(1e6)]` in a leaf over `-n`'s
+/// `null` took 21% more on the shipped evaluator.
+const DOCUMENT_NODES: usize = 4096;
+
+/// [`DOCUMENT_NODES`], unless a test or a fuzz run set another ([`set_call_machine_document_nodes`]).
+static DOCUMENT_NODES_LEAST: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(DOCUMENT_NODES);
+
+/// Have the call machine read a document of `nodes` nodes or more through its index (#7977 step
+/// 9), where it reads one of [`DOCUMENT_NODES`] or more: `0` takes every document, so a test or a
+/// fuzz run reaches a run over a document with small inputs. The CLI sets it from
+/// `SUCCINCTLY_DEBUG_CALL_MACHINE_DOCUMENT_NODES`.
+#[doc(hidden)]
+pub fn set_call_machine_document_nodes(nodes: usize) {
+    DOCUMENT_NODES_LEAST.store(nodes, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// How much of a document a run over it reads through its index before it materializes the
+/// document's root instead, in thousandths of the document's nodes (#7977 step 9, #8251's
+/// review): every node read counts, a leaf, an `INDEX` or an `EACH` over a node and each element
+/// `EACH` hands out. A read through the index costs several times what materializing a node
+/// costs, so a program that reads a large share of the document is cheaper materialized; one that
+/// reads little stays lazy. Past the share the run pays the reads it made and one
+/// materialization, as the materializing machine pays the materialization.
+const READ_PERMILLE: usize = 2;
+
+/// [`READ_PERMILLE`], unless a measurement set another ([`set_call_machine_read_permille`]).
+static READ_PERMILLE_SET: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(READ_PERMILLE);
+
+/// Have a run over a document materialize its root once it has read `permille` thousandths of
+/// the document's nodes through its index ([`READ_PERMILLE`]). The CLI sets it from
+/// `SUCCINCTLY_DEBUG_CALL_MACHINE_READ_PERMILLE`, for measurements and tests.
+#[doc(hidden)]
+pub fn set_call_machine_read_permille(permille: usize) {
+    READ_PERMILLE_SET.store(permille, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Note a run's switch to the materialized document ([`CallMachineEvent::Switched`]).
+pub(crate) fn note_switched() {
+    vm::note(CallMachineEvent::Switched);
+}
+
+/// The reads a run over a document of `nodes` nodes makes through its index before it
+/// materializes the root ([`READ_PERMILLE`]).
+pub(crate) fn read_limit(nodes: usize) -> usize {
+    let permille = READ_PERMILLE_SET.load(core::sync::atomic::Ordering::Relaxed);
+    nodes.saturating_mul(permille) / 1000
+}
+
+/// Run `program` on the document `doc` reads through its index, a program [`route`] gives
+/// [`Route::Interpreter`], handing each output to `on_value` until it answers `false`. The escape
+/// that ended the run, if any, is the shipped evaluator's `Control`.
+///
+/// On the call machine, a program that reaches no path form (`vm::Compiled::reads_documents`)
+/// runs over a document of [`DOCUMENT_NODES`] nodes or more itself (#7977 step 9): its input is
+/// the root node, and nothing of the document is materialized but what an operator, a
+/// constructor, a write or an `Interp` leaf reads, a leaf over a node running on the shipped
+/// evaluator. Every other program, and every smaller document, has its document materialized, as
+/// [`run_program`] takes it.
+pub(crate) fn run_program_over(
+    program: &Expr,
+    doc: &dyn DocNodes,
+    on_value: &mut dyn FnMut(DocVal) -> bool,
+) -> Option<Control> {
+    let machine = if vm::switched_on() {
+        machine_for(program)
+    } else {
+        None
+    };
+    let least = DOCUMENT_NODES_LEAST.load(core::sync::atomic::Ordering::Relaxed);
+    let large = doc.nodes().is_some_and(|n| n >= least);
+    if let Some(machine) = machine.as_ref().filter(|m| large && m.reads_documents()) {
+        // Nothing of the document is the run's to keep, the caller holding its text and index,
+        // unless it is run again over the materialized document (below).
+        #[cfg(feature = "std")]
+        let keep = kept_document::requested();
+        vm::note(CallMachineEvent::OverDocument);
+        doc.begin();
+        let mut restart = false;
+        let control = with_prelude(|prelude| {
+            let interp = Interp::new(prelude);
+            interp.next_label.set(LabelNumbers::resume(program));
+            // The identities a node promoted to an owned value gets (`Vm::node_owned`): those
+            // the document's tree would have had.
+            interp.key_ids.set(machine.hands_out_keys());
+            let result = vm::run_over(&interp, machine, doc, on_value, &mut restart);
+            if !restart {
+                LabelNumbers::keep(program, interp.next_label.get());
+            }
+            control_of(result)
+        });
+        if !restart {
+            return control;
+        }
+        // The run read past its share of the document before its first output, with no effect:
+        // it is run again over the document it materialized, as the materializing machine runs.
+        let input = match doc.take_root() {
+            Ok(input) => input,
+            // patchcov: coverage tolerate-line reason="unreachable: the run restarts only once the root materialized"
+            Err(e) => return Some(Control::Error(e)),
+        };
+        // Handed to the caller to free with the run's other documents, as the materializing
+        // machine's document is: freed here it cost a fifth of the run.
+        #[cfg(feature = "std")]
+        if keep {
+            return kept_document::run(program, Some(machine.clone()), input, &mut |v| {
+                on_value(DocVal::Owned(v))
+            });
+        }
+        return run_program_with(program, Some(machine.clone()), input, &mut |v| {
+            on_value(DocVal::Owned(v))
+        });
+    }
+    // One that cannot be decoded (a lone surrogate, or nesting past the materializer's 256
+    // levels) raises the decode error, as jq rejects that document when it parses it (#5233).
+    let input = match doc.owned(doc.root()) {
+        Ok(input) => input,
+        Err(e) => return Some(Control::Error(e)),
+    };
+    run_program_with(program, machine, input, &mut |v| on_value(DocVal::Owned(v)))
+}
+
+/// The escape a run of the interpreter or the machine ended with, as the shipped evaluator's
+/// `Control`.
+fn control_of(result: R) -> Option<Control> {
+    match result {
+        Ok(()) | Err(Raise::Stop) => None,
+        Err(raise) => match Interp::outcome(raise) {
+            Outcome::Done => None, // patchcov: coverage tolerate-line reason="unreachable: an error outcome is never Done"
+            Outcome::Error(e) => Some(Control::Error(e)),
+            Outcome::Halt(code) => Some(Control::Halt(code)),
+            // patchcov: coverage tolerate reason="unreachable: route refuses every program holding a construct the interpreter does not run"
+            Outcome::Unsupported(what) => Some(Control::Error(EvalError::new(format!(
+                "internal error: the path-mode interpreter cannot run {what}"
+            )))),
+            // patchcov: coverage end
+        },
+    }
+}
+
 /// Run `program` on `input` (a document, materialized for this run), handing
 /// each output to `on_value` until it answers `false`. The escape that ended
 /// the run, if any, is the shipped evaluator's `Control`.
@@ -2257,11 +2470,26 @@ pub(crate) fn run_program(
     input: OwnedValue,
     on_value: &mut dyn FnMut(OwnedValue) -> bool,
 ) -> Option<Control> {
+    let machine = if vm::switched_on() {
+        machine_for(program)
+    } else {
+        None
+    };
+    run_program_with(program, machine, input, on_value)
+}
+
+/// [`run_program`] with the machine's code for `program`, if it takes it, already in hand.
+fn run_program_with(
+    program: &Expr,
+    machine: Option<Rc<vm::Compiled>>,
+    input: OwnedValue,
+    on_value: &mut dyn FnMut(OwnedValue) -> bool,
+) -> Option<Control> {
     #[cfg(feature = "std")]
     if kept_document::requested() {
-        return kept_document::run(program, input, on_value);
+        return kept_document::run(program, machine, input, on_value);
     }
-    run_program_seeing(program, input, on_value, |_| {})
+    run_program_seeing(program, machine, input, on_value, |_| {})
 }
 
 /// [`run_program`], showing `see` the document once its identities are promoted, before the
@@ -2269,15 +2497,11 @@ pub(crate) fn run_program(
 #[inline(always)]
 fn run_program_seeing(
     program: &Expr,
+    machine: Option<Rc<vm::Compiled>>,
     input: OwnedValue,
     on_value: &mut dyn FnMut(OwnedValue) -> bool,
     see: impl FnOnce(&OwnedValue),
 ) -> Option<Control> {
-    let machine = if vm::switched_on() {
-        machine_for(program)
-    } else {
-        None
-    };
     with_prelude(|prelude| {
         let interp = Interp::new(prelude);
         interp.next_label.set(LabelNumbers::resume(program));
@@ -2308,19 +2532,7 @@ fn run_program_seeing(
             })
         };
         LabelNumbers::keep(program, interp.next_label.get());
-        match result {
-            Ok(()) | Err(Raise::Stop) => None,
-            Err(raise) => match Interp::outcome(raise) {
-                Outcome::Done => None, // patchcov: coverage tolerate-line reason="unreachable: an error outcome is never Done"
-                Outcome::Error(e) => Some(Control::Error(e)),
-                Outcome::Halt(code) => Some(Control::Halt(code)),
-                // patchcov: coverage tolerate reason="unreachable: route refuses every program holding a construct the interpreter does not run"
-                Outcome::Unsupported(what) => Some(Control::Error(EvalError::new(format!(
-                    "internal error: the path-mode interpreter cannot run {what}"
-                )))),
-                // patchcov: coverage end
-            },
-        }
+        control_of(result)
     })
 }
 
@@ -2383,11 +2595,12 @@ pub(crate) mod kept_document {
     #[inline(never)]
     pub(super) fn run(
         program: &super::Expr,
+        machine: Option<super::Rc<super::vm::Compiled>>,
         input: OwnedValue,
         on_value: &mut dyn FnMut(OwnedValue) -> bool,
     ) -> Option<super::Control> {
         let mut kept = None;
-        let control = super::run_program_seeing(program, input, on_value, |document| {
+        let control = super::run_program_seeing(program, machine, input, on_value, |document| {
             kept = Some(document.clone());
         });
         LEFT.with(|left| *left.borrow_mut() = kept);

@@ -117,7 +117,7 @@ use super::expr::{
     FormatType, FuncDefData, Literal, MetaSlot, NumberKey, ObjectEntry, ObjectKey, Pattern,
     PipeStages, PureArgRoute, SharedArg, StringPart,
 };
-use super::path_mode::Route;
+use super::path_mode::{DocNodes, DocVal, NodeKind, Route};
 use super::slice::{
     fold_bounds, literal_component_from_values, slice_str, SliceBound, SliceBounds,
 };
@@ -1237,6 +1237,32 @@ fn scalar_to_owned<S: EvalSemantics, V: DocumentValue>(
 /// Returns `Err` past [`MAX_NESTING_DEPTH`] levels of nesting (#998,
 /// #2627), same as [`to_owned`].
 pub fn to_owned_cursor<S: EvalSemantics, C: DocumentCursor>(
+    cursor: &C,
+) -> Result<OwnedValue, EvalError> {
+    // #7977 step 9: inside a call machine run over this document, what is built here is
+    // remembered, so every later materialization of it, or of a node inside it, shares it.
+    if S::TAG == EvalTag::Jq && doc_memo::active() {
+        if !cursor.is_container() {
+            doc_memo::charge(cursor.document_token(), 1);
+            // A number, a boolean or `null` is as cheap to build as to look up.
+            if cursor.value().type_name() != "string" {
+                return to_owned_cursor_unremembered::<S, C>(cursor);
+            }
+            if let Some(shared) = doc_memo::string_for(cursor) {
+                return Ok(shared);
+            }
+        }
+        let mut result = to_owned_cursor_unremembered::<S, C>(cursor);
+        if let Ok(value) = &mut result {
+            doc_memo::note(cursor, value);
+        }
+        return result;
+    }
+    to_owned_cursor_unremembered::<S, C>(cursor)
+}
+
+/// [`to_owned_cursor`] without [`doc_memo`]'s note of what it built.
+fn to_owned_cursor_unremembered<S: EvalSemantics, C: DocumentCursor>(
     cursor: &C,
 ) -> Result<OwnedValue, EvalError> {
     // #2889: an in-scope `as` binding already holds this very node's
@@ -13341,6 +13367,31 @@ mod embed_table {
         /// gate takes, so a program with no binding in scope pays what it
         /// paid before the lazy stack existed.
         static LIVE: Cell<bool> = const { Cell::new(false) };
+        /// The parent the last descent passed through on its way to the node it answered, with
+        /// its value (`(document, parent, value)`): the next descent to a sibling starts there
+        /// instead of climbing to the entry again, which reads the parent's own slot among its
+        /// parent's members afresh each time (#7977 step 9). Cleared with every change to the
+        /// table, so that it is always what a climb would find.
+        static LAST_PARENT: RefCell<Option<(usize, usize, OwnedValue)>> = const { RefCell::new(None) };
+    }
+
+    /// The value [`remember_parent`] kept for `(parent, document)`.
+    pub(crate) fn last_parent(parent: usize, document: usize) -> Option<OwnedValue> {
+        LAST_PARENT.with(|l| {
+            l.borrow()
+                .as_ref()
+                .filter(|(d, p, _)| *d == document && *p == parent)
+                .map(|(.., v)| v.clone())
+        })
+    }
+
+    /// Keep `value` as the descent's value of `(parent, document)` until the table changes.
+    pub(crate) fn remember_parent(parent: usize, document: usize, value: OwnedValue) {
+        LAST_PARENT.with(|l| *l.borrow_mut() = Some((document, parent, value)));
+    }
+
+    fn forget_parent() {
+        LAST_PARENT.with(|l| *l.borrow_mut() = None);
     }
 
     /// A deferred bind's entry (#4036): the node it names, and the value the
@@ -13541,6 +13592,7 @@ mod embed_table {
                     DISTINCT.with(|d| d.borrow_mut().clear());
                 }
                 t.truncate(self.0);
+                forget_parent();
                 ACTIVE.with(|a| a.set(!t.is_empty()));
                 ANCHORED.with(|a| a.set(t.iter().any(|e| e.anchor.is_some())));
                 let descending = t.iter().any(|e| e.descends);
@@ -13551,6 +13603,7 @@ mod embed_table {
     }
 
     fn push_entry(entry: Entry) -> Guard {
+        forget_parent();
         let anchor = entry.anchor.is_some();
         let descends = entry.descends;
         let previous = TABLE.with(|t| {
@@ -13924,6 +13977,10 @@ mod embed_table {
         false
     }
 
+    pub(crate) fn last_parent(_parent: usize, _document: usize) -> Option<OwnedValue> {
+        None
+    }
+    pub(crate) fn remember_parent(_parent: usize, _document: usize, _value: OwnedValue) {}
     pub(crate) fn descending_for(_node: usize, _document: usize) -> Option<OwnedValue> {
         None
     }
@@ -15254,7 +15311,13 @@ fn embed_descendant_shared<C: DocumentCursor>(cursor: &C) -> Option<OwnedValue> 
             CursorSlot::Value { key, .. } => key,
             CursorSlot::Key(_) => return None, // patchcov: coverage tolerate-line reason="unreachable: the climb starts at a container (embed_at_or_within's `is_container` gate) and only ever moves to a parent, which is a container too, and a key is a leaf -- no node on the climb can be a key; kept as a refusal rather than a panic (#3897)"
         };
-        let held = embed_table::descending_for(parent.node_id(), document);
+        // A sibling of the node the last descent answered: its parent's value is kept.
+        let held = if steps.is_empty() {
+            embed_table::last_parent(parent.node_id(), document)
+        } else {
+            None
+        }
+        .or_else(|| embed_table::descending_for(parent.node_id(), document));
         steps.push((parent, step));
         if let Some(held) = held {
             break held;
@@ -15262,6 +15325,9 @@ fn embed_descendant_shared<C: DocumentCursor>(cursor: &C) -> Option<OwnedValue> 
         cur = steps.last()?.0;
     };
     while let Some((parent, step)) = steps.pop() {
+        if steps.is_empty() {
+            embed_table::remember_parent(parent.node_id(), document, value.clone());
+        }
         value = match (&value, &step) {
             (OwnedValue::Array(items), OwnedValue::Int(index)) => {
                 items.get(usize::try_from(*index).ok()?)?.clone()
@@ -15464,15 +15530,667 @@ fn eval_with_cursor_unscoped<S: EvalSemantics, C: DocumentCursor>(
     // the decode error, as jq rejects that document when it parses it (#5233).
     if S::TAG == EvalTag::Jq {
         match super::path_mode::route(expr) {
-            Route::Interpreter => {
-                let owned = owned_or_err!(to_owned_cursor::<S, _>(&cursor));
-                return path_mode_collect::<C::Value>(expr, owned);
-            }
+            Route::Interpreter => return machine_over_collect(expr, cursor),
             Route::Refused(e) => return GenericResult::Error(e),
             Route::Shipped => {}
         }
     }
     eval_with_cursor_shipped::<S, C>(expr, cursor)
+}
+
+/// What a call machine run over a document has materialized of it (#7977 step 9, #8251's review):
+/// every container [`to_owned_cursor`] builds of the document while the run lasts is registered in
+/// the embed table as a descending entry, so a later materialization of the node, of a node inside
+/// it (the matching child of its value) or of a node holding it (its value reused for that child)
+/// shares it rather than copying it again. What the run holds of the document is then at most one
+/// materialization of it, whatever the order of its reads, as the run that materialized it whole
+/// held, and nothing is ever dropped from it while the run lasts.
+///
+/// The table is scanned per materialization, so past [`doc_memo::ENTRIES`] separate subtrees (a
+/// run that reads leaves before their parents) the document's root is materialized once
+/// ([`doc_memo::wants_root`]): one entry then covers every node.
+#[cfg(feature = "std")]
+mod doc_memo {
+    use super::{embed_table, DocumentCursor, OwnedValue};
+    use alloc::collections::BTreeMap;
+    use alloc::vec::Vec;
+    use std::cell::{Cell, RefCell};
+
+    /// The separate subtrees a run registers before it materializes its root instead.
+    pub(super) const ENTRIES: usize = 64;
+
+    struct Memo {
+        document: usize,
+        /// The registered subtrees not inside another, by first node: their last node.
+        spans: BTreeMap<usize, usize>,
+        /// Every entry registered, in the order the table holds them.
+        guards: Vec<embed_table::Guard>,
+        root: bool,
+        /// The strings materialized more than once, by node, each promoted to shared storage: the
+        /// table holds containers only, and a string inside one is not handed back by its
+        /// descent. A string read once is not kept (`seen` marks it), so a run that reads each
+        /// string once holds no second copy of it, and no shared storage it did not need.
+        strings: BTreeMap<usize, OwnedValue>,
+        /// One bit per node id: the strings materialized once.
+        seen: Vec<u64>,
+        /// The nodes the run has materialized, a hit counted as one ([`charge`]).
+        work: usize,
+        /// The nodes the run has read through the index ([`read`]): each leaf, `INDEX` or `EACH`
+        /// over a node, and each element an `EACH` handed out.
+        reads: usize,
+        /// The reads past which the run materializes the root
+        /// ([`crate::jq::path_mode::read_limit`]).
+        read_limit: usize,
+        /// The document's nodes: past them, the run has materialized more than the whole
+        /// document, and materializes its root instead.
+        budget: usize,
+        /// Whether the root was found not to decode ([`stay_lazy`]): the run then never
+        /// materializes it for its own sake, and reads the document lazily to the end.
+        lazy: bool,
+    }
+
+    std::thread_local! {
+        static MEMO: RefCell<Option<Memo>> = const { RefCell::new(None) };
+        static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// While a run over `document` lasts: what [`enter`] answers, dropped with the run.
+    pub(crate) struct Scope(Option<Memo>);
+
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            let memo = MEMO.with(|m| core::mem::replace(&mut *m.borrow_mut(), self.0.take()));
+            ACTIVE.with(|a| a.set(MEMO.with(|m| m.borrow().is_some())));
+            if let Some(mut memo) = memo {
+                // Newest first, as the table pops its entries.
+                while memo.guards.pop().is_some() {}
+            }
+        }
+    }
+
+    pub(crate) fn enter(document: usize, budget: usize, read_limit: usize) -> Scope {
+        let previous = MEMO.with(|m| {
+            m.borrow_mut().replace(Memo {
+                document,
+                spans: BTreeMap::new(),
+                guards: Vec::new(),
+                root: false,
+                strings: BTreeMap::new(),
+                seen: Vec::new(),
+                work: 0,
+                reads: 0,
+                read_limit,
+                budget,
+                lazy: false,
+            })
+        });
+        ACTIVE.with(|a| a.set(true));
+        Scope(previous)
+    }
+
+    #[inline]
+    pub(crate) fn active() -> bool {
+        ACTIVE.with(Cell::get)
+    }
+
+    /// Drop every registered subtree, before the root is materialized in their place: built
+    /// afresh, the root takes the materializer's one-pass route (#6125), whose tree is smaller
+    /// than the walk's that reuses registered subtrees.
+    pub(crate) fn reset_entries() {
+        let guards = MEMO.with(|m| {
+            let mut m = m.borrow_mut();
+            let Some(m) = m.as_mut() else {
+                return Vec::new();
+            };
+            m.spans.clear();
+            core::mem::take(&mut m.guards)
+        });
+        let mut guards = guards;
+        // Newest first, as the table pops its entries.
+        while guards.pop().is_some() {}
+    }
+
+    /// Whether the run wants its document's root materialized: it has registered more separate
+    /// subtrees than [`ENTRIES`], which the root's one entry covers, or materialized more nodes
+    /// than the document holds, or handed out more elements of `.[]` over nodes, so that a run reading one large part again and again (`.users |
+    /// reverse` in a loop) pays for at most one materialization more than the materializing
+    /// machine would.
+    ///
+    /// `Some(true)` when the registered subtrees hold less than an eighth of the document: the
+    /// root is built afresh ([`reset_entries`]), in the materializer's one pass, whose tree is
+    /// smaller than the walk's that reuses them, and a copy of them a value of the run still
+    /// holds costs little. `Some(false)` otherwise: they can be most of the document, held by a
+    /// value the run keeps (`[range(300) as $i | .users]`), and the root reuses them.
+    pub(crate) fn wants_root() -> Option<bool> {
+        MEMO.with(|m| {
+            let m = m.borrow();
+            let m = m.as_ref().filter(|m| !m.root && !m.lazy)?;
+            if m.spans.len() <= ENTRIES && m.work <= m.budget && m.reads <= m.read_limit {
+                return None;
+            }
+            let held = m.spans.iter().fold(0usize, |n, (&s, &e)| {
+                n.saturating_add((e + 1).saturating_sub(s) / 2)
+            });
+            Some(held.saturating_mul(8) < m.budget)
+        })
+    }
+
+    /// The root does not decode: never ask for it again ([`wants_root`]), and remember nothing
+    /// more of the document. The entries are dropped and the memo goes quiet ([`active`]), so
+    /// the rest of the run copies what it reads as the shipped route does: a table that went on
+    /// growing, with no root to cover it, was scanned per materialization, and a run that copied
+    /// one record per element of a 40,000-record array took 31.6G instructions, 4x per doubling
+    /// (#8251's review).
+    pub(crate) fn stay_lazy() {
+        let guards = MEMO.with(|m| {
+            let mut m = m.borrow_mut();
+            let Some(m) = m.as_mut() else {
+                return Vec::new();
+            };
+            m.lazy = true;
+            m.spans.clear();
+            m.strings.clear();
+            m.seen = Vec::new();
+            core::mem::take(&mut m.guards)
+        });
+        let mut guards = guards;
+        // Newest first, as the table pops its entries.
+        while guards.pop().is_some() {}
+        ACTIVE.with(|a| a.set(false));
+    }
+
+    /// How many entries the run has registered in the embed table, for the test that bounds it.
+    #[cfg(test)]
+    pub(crate) fn entries() -> usize {
+        MEMO.with(|m| m.borrow().as_ref().map_or(0, |m| m.guards.len()))
+    }
+
+    /// Whether the document's root is materialized ([`wants_root`]): from then on the run reads a
+    /// node as its value.
+    pub(crate) fn whole() -> bool {
+        MEMO.with(|m| m.borrow().as_ref().is_some_and(|m| m.root))
+    }
+
+    /// Count `reads` of nodes of `document` through the index.
+    pub(crate) fn read(document: usize, reads: usize) {
+        MEMO.with(|m| {
+            if let Some(m) = m.borrow_mut().as_mut().filter(|m| m.document == document) {
+                m.reads = m.reads.saturating_add(reads);
+            }
+        });
+    }
+
+    /// Count `nodes` materialized of `document`.
+    pub(crate) fn charge(document: usize, nodes: usize) {
+        MEMO.with(|m| {
+            if let Some(m) = m.borrow_mut().as_mut().filter(|m| m.document == document) {
+                m.work = m.work.saturating_add(nodes);
+            }
+        });
+    }
+
+    /// The string `cursor` stands on, if the run has materialized it before.
+    pub(crate) fn string_for<C: DocumentCursor>(cursor: &C) -> Option<OwnedValue> {
+        if cursor.is_container() {
+            return None;
+        }
+        MEMO.with(|m| {
+            let m = m.borrow();
+            let m = m
+                .as_ref()
+                .filter(|m| m.document == cursor.document_token())?;
+            m.strings.get(&cursor.node_id()).cloned()
+        })
+    }
+
+    /// `value`, just materialized from `cursor`: a container is registered unless a registered
+    /// subtree holds it; a string read before is kept, its storage made shared first.
+    pub(crate) fn note<C: DocumentCursor>(cursor: &C, value: &mut OwnedValue) {
+        if let OwnedValue::String(s) = value {
+            let node = cursor.node_id();
+            MEMO.with(|m| {
+                let mut m = m.borrow_mut();
+                let Some(m) = m.as_mut().filter(|m| m.document == cursor.document_token()) else {
+                    return;
+                };
+                let (word, bit) = (node / 64, 1u64 << (node % 64));
+                if m.seen.len() <= word {
+                    // Fallibly: a string that cannot be marked is just not kept.
+                    if m.seen.try_reserve(word + 1 - m.seen.len()).is_err() {
+                        return;
+                    }
+                    #[allow(clippy::disallowed_methods)] // reserved just above (#1670)
+                    m.seen.resize(word + 1, 0);
+                }
+                if m.seen[word] & bit == 0 {
+                    m.seen[word] |= bit;
+                    return;
+                }
+                s.promote();
+                m.strings.insert(node, OwnedValue::String(s.clone()));
+            });
+            return;
+        }
+        if !matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_)) {
+            return;
+        }
+        let document = cursor.document_token();
+        let node = cursor.node_id();
+        let covered = MEMO.with(|m| {
+            let m = m.borrow();
+            let Some(m) = m.as_ref().filter(|m| m.document == document) else {
+                return true;
+            };
+            m.spans
+                .range(..=node)
+                .next_back()
+                .is_some_and(|(_, &end)| end >= node)
+        });
+        if covered {
+            charge(document, 1);
+            return;
+        }
+        let Some(end) = cursor.subtree_end() else {
+            return;
+        };
+        charge(document, (end + 1).saturating_sub(node) / 2);
+        let guard = embed_table::push_descending(node, document, value.clone());
+        MEMO.with(|m| {
+            let mut m = m.borrow_mut();
+            let Some(m) = m.as_mut() else { return };
+            // The subtrees inside this one are covered by it from now on.
+            let inside: Vec<usize> = m.spans.range(node..=end).map(|(&s, _)| s).collect();
+            for s in inside {
+                m.spans.remove(&s);
+            }
+            m.spans.insert(node, end);
+            if cursor.parent().is_none() {
+                m.root = true;
+            }
+            m.guards.push(guard);
+        });
+    }
+}
+
+#[cfg(not(feature = "std"))]
+mod doc_memo {
+    use super::{DocumentCursor, OwnedValue};
+    pub(crate) struct Scope;
+    pub(crate) fn enter(_document: usize, _budget: usize, _read_limit: usize) -> Scope {
+        Scope
+    }
+    pub(crate) fn whole() -> bool {
+        false
+    }
+    pub(crate) fn charge(_document: usize, _nodes: usize) {}
+    pub(crate) fn read(_document: usize, _reads: usize) {}
+    #[inline]
+    pub(crate) fn active() -> bool {
+        false
+    }
+    pub(crate) fn wants_root() -> Option<bool> {
+        None
+    }
+    pub(crate) fn stay_lazy() {}
+    pub(crate) fn reset_entries() {}
+    pub(crate) fn string_for<C: DocumentCursor>(_cursor: &C) -> Option<OwnedValue> {
+        None
+    }
+    pub(crate) fn note<C: DocumentCursor>(_cursor: &C, _value: &mut OwnedValue) {}
+}
+
+/// The document of a cursor, as the call machine reads one through its index (#7977 step 9):
+/// every read of a node is this module's own, jq mode's, as on the shipped route.
+struct CursorDocument<C: DocumentCursor> {
+    /// The node the run starts at; any cursor of the document would do to find a node by its id.
+    root: C,
+    /// What the run has materialized of the document ([`doc_memo`]), from [`DocNodes::begin`].
+    memo: core::cell::RefCell<Option<doc_memo::Scope>>,
+    /// [`DocumentCursor::document_token`] of `root`, so a cursor of another document a leaf could
+    /// answer is never taken for one of this document's nodes.
+    token: usize,
+}
+
+impl<C: DocumentCursor> CursorDocument<C> {
+    fn new(root: C) -> Self {
+        Self {
+            token: root.document_token(),
+            root,
+            memo: core::cell::RefCell::new(None),
+        }
+    }
+
+    /// Materialize the document's root once the run wants it ([`doc_memo::wants_root`]): its one
+    /// entry then covers every subtree. The switch is the run's own, not the program's, so it
+    /// never raises: a document that does not decode is not materialized, and the run reads it
+    /// lazily to the end, as the shipped route does, whatever it had read before (#8251's review:
+    /// a parse error after part of the answer). Asking first (`validate_cursor`) would walk the
+    /// whole document once more on every run that switches.
+    fn settle_memo(&self) {
+        if let Some(reset) = doc_memo::wants_root() {
+            let mut root = self.root;
+            while let Some(parent) = root.parent() {
+                root = parent;
+            }
+            if reset {
+                doc_memo::reset_entries();
+            }
+            if to_owned_cursor::<JqSemantics, _>(&root).is_err() {
+                doc_memo::stay_lazy();
+            } else {
+                super::path_mode::note_switched();
+            }
+        }
+    }
+
+    /// The cursor on `node`, which the run had from this document.
+    fn cursor(&self, node: usize) -> Result<C, EvalError> {
+        self.root.at_node_id(node).ok_or_else(|| {
+            // patchcov: coverage tolerate-line reason="unreachable: the machine holds only ids it read from this document"
+            EvalError::new("internal error: a node the document does not hold")
+        })
+    }
+
+    /// `c`, a cursor a leaf answered, as a value of the run: its node, or its owned value when
+    /// it is not of this document.
+    fn value_of(&self, c: &C) -> Result<DocVal, EvalError> {
+        if c.document_token() == self.token {
+            Ok(DocVal::Node(c.node_id()))
+        } else {
+            to_owned_cursor::<JqSemantics, _>(c).map(DocVal::Owned)
+        }
+    }
+}
+
+impl<C: DocumentCursor> CursorDocument<C> {
+    /// The error the shipped `.[]` raises at a malformed gap of the array `node`
+    /// (`each_lazy_array_iterate_sink`'s).
+    fn malformed_elements(&self, node: usize) -> EvalError {
+        match self.cursor(node).map(|c| c.value().as_array()) {
+            Ok(Some(elements)) => elements.malformed_element_error(),
+            // patchcov: coverage tolerate-line reason="unreachable: the caller stepped through this array's elements"
+            Ok(None) => EvalError::decode_failure("Invalid document text: malformed delimiter"),
+            Err(e) => e, // patchcov: coverage tolerate-line reason="unreachable: the machine holds only ids it read from this document"
+        }
+    }
+}
+
+impl<C: DocumentCursor> DocNodes for CursorDocument<C> {
+    fn root(&self) -> usize {
+        self.root.node_id()
+    }
+
+    fn nodes(&self) -> Option<usize> {
+        // Each node is an open and a close parenthesis, from the root's to its match.
+        let end = self.root.subtree_end()?;
+        Some((end + 1).saturating_sub(self.root.node_id()) / 2)
+    }
+
+    fn kind(&self, node: usize) -> NodeKind {
+        match self.root.at_node_id(node).map(|c| c.value().type_name()) {
+            Some("object") => NodeKind::Object,
+            Some("array") => NodeKind::Array,
+            _ => NodeKind::Scalar,
+        }
+    }
+
+    fn begin(&self) {
+        let budget = self.nodes().unwrap_or(usize::MAX);
+        let reads = super::path_mode::read_limit(budget);
+        *self.memo.borrow_mut() = Some(doc_memo::enter(self.token, budget, reads));
+    }
+
+    fn whole(&self) -> bool {
+        doc_memo::whole()
+    }
+
+    fn decodes(&self, node: usize) -> Result<(), EvalError> {
+        to_owned_cursor_unremembered::<JqSemantics, _>(&self.cursor(node)?).map(|_| ())
+    }
+
+    fn owned(&self, node: usize) -> Result<OwnedValue, EvalError> {
+        let value = to_owned_cursor::<JqSemantics, _>(&self.cursor(node)?)?;
+        self.settle_memo();
+        Ok(value)
+    }
+
+    fn take_root(&self) -> Result<OwnedValue, EvalError> {
+        let root = self.owned(self.root())?;
+        // The memo's entries hold the root too: ended, the run that takes it holds it alone.
+        *self.memo.borrow_mut() = None;
+        Ok(root)
+    }
+
+    fn first_element(&self, node: usize) -> Option<usize> {
+        let c = self.cursor(node).ok()?;
+        let (first, _) = c.value().as_array()?.uncons_cursor()?;
+        // `each_lazy_array_iterate_sink`'s first gap; a malformed one is left to `.[]` whole.
+        if !first.element_gap_ok(true) {
+            return None;
+        }
+        doc_memo::read(self.token, 1);
+        self.settle_memo();
+        Some(first.node_id())
+    }
+
+    fn next_element(&self, node: usize, elem: usize) -> Result<Option<usize>, EvalError> {
+        let c = self.cursor(elem)?;
+        // As `JsonElements::uncons_cursor` steps, and `each_lazy_array_iterate_sink` checks: the
+        // gap before each later element, and the trailing one only once the walk is exhausted.
+        match c.next_sibling() {
+            Some(next) => {
+                if !next.element_gap_ok(false) {
+                    return Err(self.malformed_elements(node));
+                }
+                doc_memo::read(self.token, 1);
+                self.settle_memo();
+                Ok(Some(next.node_id()))
+            }
+            None if trailing_element_gap_ok(&c, b']') => Ok(None),
+            None => Err(self.malformed_elements(node)),
+        }
+    }
+
+    fn eval(&self, expr: &Expr, node: usize, out: &mut Vec<DocVal>) -> Option<Control> {
+        let c = push_or_control!(self.cursor(node));
+        // Streamed, as the shipped route evaluates a program (`eval_each_with_cursor_shipped`):
+        // a consumer that stops early (`limit(3; .[])`, `first(f)`) stops its producer, where
+        // `eval_single` would build every output of `.[]` first.
+        let mut control = None;
+        let before = out.len();
+        let flow = {
+            let mut sink = |item: GenericItem<C::Value>| -> Demand {
+                let result =
+                    generic_item_to_result::<C::Value>(item).materialize_lazy::<JqSemantics>();
+                match self.take_output(result, out) {
+                    None => Demand::Continue,
+                    Some(c) => {
+                        control = Some(c);
+                        Demand::Stop
+                    }
+                }
+            };
+            eval_each_generic::<JqSemantics, C::Value>(expr, c.value(), false, Some(c), &mut sink)
+        };
+        // One read for the node itself, and one per element `.[]` handed out.
+        let elements = if matches!(expr, Expr::Iterate) {
+            out.len() - before
+        } else {
+            0
+        };
+        doc_memo::read(self.token, 1 + elements);
+        self.settle_memo();
+        match flow {
+            Flow::Exhausted => control,
+            Flow::Stopped { pending } => control.or(pending),
+            Flow::Escaped(c) => Some(c),
+        }
+    }
+}
+
+impl<C: DocumentCursor> CursorDocument<C> {
+    /// One output of a leaf (`result`, its lazy variants materialized) pushed onto `out`, a cursor
+    /// as its node; a control it carries is answered.
+    fn take_output(
+        &self,
+        result: GenericResult<C::Value>,
+        out: &mut Vec<DocVal>,
+    ) -> Option<Control> {
+        // As `fold_generic_owned_values`, keeping a node a node.
+        match result {
+            GenericResult::One(v) => out
+                .push(DocVal::Owned(push_or_control!(to_owned::<JqSemantics, _>(
+                    &v
+                )))),
+            GenericResult::OneCursor(c) => out.push(push_or_control!(self.value_of(&c))),
+            GenericResult::Many(vs) => {
+                for v in &vs {
+                    out.push(DocVal::Owned(push_or_control!(to_owned::<JqSemantics, _>(
+                        v
+                    ))));
+                }
+            }
+            GenericResult::ManyCursor(cs) => {
+                for c in &cs {
+                    out.push(push_or_control!(self.value_of(c)));
+                }
+            }
+            GenericResult::None => {}
+            GenericResult::Owned(v) => out.push(DocVal::Owned(v)),
+            GenericResult::ManyOwned(vs) => out.extend(vs.into_iter().map(DocVal::Owned)),
+            GenericResult::Error(e) => return Some(Control::Error(e)),
+            GenericResult::Break(label) => return Some(Control::Break(label)),
+            GenericResult::Halt(code) => return Some(Control::Halt(code)),
+            GenericResult::Partial(vs, control) => {
+                out.extend(vs.into_iter().map(DocVal::Owned));
+                return Some(control);
+            }
+            // patchcov: coverage tolerate reason="unreachable: materialize_lazy() normalized every lazy variant"
+            GenericResult::LazyKeys { .. }
+            | GenericResult::LazyIndexRange(_)
+            | GenericResult::LazySeq(_)
+            | GenericResult::LazyObject(_) => {
+                unreachable!("materialize_lazy() already normalized every lazy variant")
+            } // patchcov: coverage end
+        }
+        None
+    }
+}
+
+/// Run `f` over `text`'s JSON document as the call machine reads one through its index (#7977
+/// step 9), for the machine's tests.
+#[cfg(test)]
+pub(crate) fn with_json_document<R>(text: &str, f: impl FnOnce(&dyn DocNodes) -> R) -> R {
+    let index = crate::json::JsonIndex::build(text.as_bytes());
+    let root = index.root(text.as_bytes());
+    let _slots = slot_memo::enter(root.document_token());
+    f(&CursorDocument::new(root))
+}
+
+/// A run that stays lazy on a document that does not decode remembers nothing more of it (#8251's
+/// review): reading the 200 records through the index passes the run's read share, the root it
+/// then asks for does not decode, and from then on no entry is left or added, so a later copy
+/// scans nothing, as on the shipped route. The table kept growing before, and the run went
+/// quadratic.
+#[cfg(all(test, feature = "std"))]
+#[test]
+fn a_run_that_stays_lazy_remembers_nothing_8251() {
+    let records: Vec<String> = (0..200)
+        .map(|i| format!(r#"{{"id":{i},"t":[1,2]}}"#))
+        .collect();
+    let text = format!(r#"{{"users":[{}],"bad":{{"x":tru}}}}"#, records.join(","));
+    with_json_document(&text, |doc| {
+        doc.begin();
+        assert!(doc_memo::active(), "the run remembers from its start");
+        let users = match doc.eval(&Expr::Field("users".into()), doc.root(), &mut Vec::new()) {
+            None => {
+                let mut out = Vec::new();
+                assert!(doc
+                    .eval(&Expr::Field("users".into()), doc.root(), &mut out)
+                    .is_none());
+                match out.pop() {
+                    Some(DocVal::Node(n)) => n,
+                    other => panic!("{other:?}"),
+                }
+            }
+            Some(c) => panic!("{c:?}"),
+        };
+        let mut elements = Vec::new();
+        assert!(doc.eval(&Expr::Iterate, users, &mut elements).is_none());
+        for (i, e) in elements.iter().enumerate() {
+            let DocVal::Node(n) = e else { panic!("{e:?}") };
+            let record = doc.owned(*n).expect("a record decodes");
+            assert_eq!(
+                record.to_json_jq_preserve(),
+                format!(r#"{{"id":{i},"t":[1,2]}}"#)
+            );
+            assert_eq!(doc_memo::entries(), 0, "an entry after the run stayed lazy");
+        }
+        assert!(!doc_memo::active(), "the memo still remembers");
+        assert!(!doc.whole());
+    });
+}
+
+/// Run `expr`, a program [`super::path_mode::route`] hands the path-mode route, over `cursor`'s
+/// document ([`super::path_mode::run_program_over`]): on the call machine through the index where
+/// it can (#7977 step 9), else materialized. Each output is streamed to `on_value` as a node's
+/// cursor or an owned value.
+fn machine_over<C: DocumentCursor>(
+    expr: &Expr,
+    cursor: C,
+    on_value: &mut dyn FnMut(GenericResult<C::Value>) -> bool,
+) -> Option<Control> {
+    // #3702: the scans for the slots the run's leaves read resume across them, over this
+    // document.
+    let _slots = slot_memo::enter(cursor.document_token());
+    let doc = CursorDocument::new(cursor);
+    super::path_mode::run_program_over(expr, &doc, &mut |v| match v {
+        DocVal::Owned(v) => on_value(GenericResult::Owned(v)),
+        DocVal::Node(node) => match doc.cursor(node) {
+            Ok(c) => on_value(GenericResult::OneCursor(c)),
+            // patchcov: coverage tolerate-line reason="unreachable: the machine holds only ids it read from this document"
+            Err(e) => on_value(GenericResult::Error(e)),
+        },
+    })
+}
+
+/// [`machine_over`] collected, as [`path_mode_collect`] collects a run over an owned input: the
+/// nodes as cursors while every output is one, else every output owned.
+fn machine_over_collect<C: DocumentCursor>(expr: &Expr, cursor: C) -> GenericResult<C::Value> {
+    let mut outputs: Vec<GenericResult<C::Value>> = Vec::new();
+    let control = machine_over(expr, cursor, &mut |v| {
+        outputs.push(v);
+        true
+    });
+    let mut nodes = Vec::new();
+    if control.is_none() {
+        for v in &outputs {
+            match v {
+                GenericResult::OneCursor(c) => nodes.push(*c),
+                _ => break,
+            }
+        }
+    }
+    if nodes.len() == outputs.len() {
+        return match nodes.len() {
+            0 => match control {
+                Some(control) => partial_generic(Vec::new(), control),
+                None => GenericResult::None,
+            },
+            1 => GenericResult::OneCursor(nodes.remove(0)),
+            _ => GenericResult::ManyCursor(nodes),
+        };
+    }
+    let mut owned = Vec::new();
+    for v in outputs {
+        if let Some(escape) = push_generic_owned_values::<_, JqSemantics>(v, &mut owned) {
+            return partial_generic(owned, escape);
+        }
+    }
+    match control {
+        Some(control) => partial_generic(owned, control),
+        None => owned_vec_to_generic_result(owned),
+    }
 }
 
 /// What [`enter_document_scope`] opens: the per-document memos (the slot scans, #3702, and the
@@ -15732,12 +16450,7 @@ fn eval_each_with_cursor_unscoped<S: EvalSemantics, C: DocumentCursor>(
     // #5223: as [`eval_with_cursor_unscoped`], each output streamed.
     if S::TAG == EvalTag::Jq {
         match super::path_mode::route(expr) {
-            Route::Interpreter => {
-                let owned = push_or_control!(to_owned_cursor::<S, _>(&cursor));
-                return super::path_mode::run_program(expr, owned, &mut |v| {
-                    on_value(GenericResult::Owned(v))
-                });
-            }
+            Route::Interpreter => return machine_over(expr, cursor, on_value),
             Route::Refused(e) => return Some(Control::Error(e)),
             Route::Shipped => {}
         }

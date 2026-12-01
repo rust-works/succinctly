@@ -4304,3 +4304,327 @@ fn an_in_place_update_drops_its_deletions_charge_on_an_error_8248() {
         assert!(vm.charges.is_empty() && vm.collected == 0);
     });
 }
+
+/// A document the differential tests below read through its index: nested objects and arrays,
+/// number spellings a materialized copy keeps (`1.0`, `1e2`), a repeated key, `null`, booleans
+/// and strings.
+const DOCUMENT: &str = r#"{"a":[1,{"b":2,"c":[3,"x"]},"y",null],"b":{"c":null,"d":[true,false],"e":{"f":1.0}},"n":1e2,"s":"str","a":[4,{"b":5}]}"#;
+
+/// `filter` over `text`, run by the machine over the document read through its index (#7977
+/// step 9): its root a node, a leaf over a node run by the shipped evaluator. `None` when the
+/// program reaches a path form, which a run over a document materializes instead.
+fn over_document(filter: &str, text: &str) -> Option<Answer> {
+    let program = program(filter);
+    with_prelude(|prelude| {
+        let it = Interp::new(prelude);
+        let code = compile::compile(&it, &program).unwrap_or_else(|e| panic!("{filter}: {e}"));
+        if code.paths {
+            return None;
+        }
+        it.key_ids.set(hands_out_keys(&program));
+        Some(super::super::super::eval_generic::with_json_document(
+            text,
+            |doc| {
+                doc.begin();
+                let mut outputs = Vec::new();
+                let mut vm: Vm<'_, '_, DocVal> =
+                    Vm::with_spare(&it, &code, SHIPPED, Spare::default(), Some(doc));
+                let result = vm.exec(DocVal::Node(doc.root()), &mut |v| {
+                    let v = match v {
+                        DocVal::Owned(v) => v,
+                        DocVal::Node(n) => doc.owned(n).expect("a node of the document decodes"),
+                    };
+                    outputs.push(v.to_json_jq_preserve());
+                    true
+                });
+                if vm.restart {
+                    // As `run_program_over`: run again over the root the run materialized.
+                    assert!(outputs.is_empty(), "{filter}: restarted after an output");
+                    let mut input = doc.take_root().expect("the root materialized");
+                    it.prepare(&program, &mut input);
+                    let mut owned = Vm::new(&it, &code, SHIPPED);
+                    let result = owned.exec(input, &mut |v| {
+                        outputs.push(v.to_json_jq_preserve());
+                        true
+                    });
+                    return Answer {
+                        outputs,
+                        error: answer_error(filter, result),
+                    };
+                }
+                Answer {
+                    outputs,
+                    error: answer_error(filter, result),
+                }
+            },
+        ))
+    })
+}
+
+/// `filter` over `text` materialized, as the machine ran it before step 9.
+fn over_owned(filter: &str, text: &str) -> Answer {
+    let program = program(filter);
+    with_prelude(|prelude| {
+        let it = Interp::new(prelude);
+        let code = compile::compile(&it, &program).unwrap_or_else(|e| panic!("{filter}: {e}"));
+        let mut input = super::super::super::eval_generic::with_json_document(text, |doc| {
+            doc.owned(doc.root()).expect("the document decodes")
+        });
+        it.prepare(&program, &mut input);
+        let mut outputs = Vec::new();
+        let mut vm = Vm::new(&it, &code, SHIPPED);
+        let result = vm.exec(input, &mut |v| {
+            outputs.push(v.to_json_jq_preserve());
+            true
+        });
+        Answer {
+            outputs,
+            error: answer_error(filter, result),
+        }
+    })
+}
+
+/// The message of the error a run ended with, as [`machine_built`] reads it.
+fn answer_error(filter: &str, result: R) -> Option<String> {
+    match result {
+        Ok(()) => None,
+        Err(raise) => match Interp::outcome(raise) {
+            Outcome::Done => None,
+            Outcome::Error(error) => Some(match error.payload() {
+                OwnedValue::String(s) => s.as_str().to_string(),
+                other => other.to_json_jq_preserve(),
+            }),
+            other => panic!("{filter}: {other:?}"),
+        },
+    }
+}
+
+/// A node reaches every instruction that reads a value: a jump, `EACH` and `EACH_OPT`, `INDEX`,
+/// `INDEX_OPT` and a destructuring `INDEX`, an operator and a comparison, an object constructor,
+/// an accumulator, `setpath`'s input, an error's payload, a leaf over a node (with and without
+/// variables, and one that never reads its input), a regex leaf, a variable a leaf reads, and an
+/// output. Each answers as the run over the materialized document does (#7977 step 9).
+#[test]
+fn a_run_over_a_document_answers_as_over_its_materialized_copy_7977() {
+    let r = "def r: if false then r else . end; ";
+    for body in [
+        "r",
+        ".a | r",
+        "[.[] | r]",
+        "[.a[]? | r | .[]?]",
+        "[.b | r | .[]] | length",
+        "[.a[] | r | select(.)]",
+        ".a | r | .[1].c",
+        ". as {a: [$x, {b: $y}]} | r | [$x, $y]",
+        "[.a[] | r] as [$p, $q] | [$q, $p]",
+        "(.n | r) + 1",
+        "(.a | r) == [4, {b: 5}]",
+        "{k: (.s | r), m: .b.e}",
+        "[.a | r | .[] | numbers]",
+        r#".b | r | setpath(["z"]; 1)"#,
+        "try error(.b | r) catch .d",
+        ".a as $v | r | .[\"a\"] == $v",
+        "r | .a[1].b + 1",
+        r#".s | r | test("t")"#,
+        "r | 1 + 2",
+        r#"r | .[("a", "b", "q") | r]"#,
+        r#"[r | .[("a", 0, "s")]?]"#,
+        "[.b[] | r | .[]?]",
+        "first(.a[] | r | objects)",
+        "[limit(2; .[] | r)]",
+        "reduce (.a[] | r) as $e (0; . + 1)",
+        "[.b.d[] | r | if . then 1 else 0 end]",
+        "[.[] | r | type]",
+        "r | keys",
+        "r | tojson | length",
+        "[paths] | length",
+    ] {
+        let filter = format!("{r}{body}");
+        let owned = over_owned(&filter, DOCUMENT);
+        match over_document(&filter, DOCUMENT) {
+            Some(read) => assert_eq!(read, owned, "{filter}"),
+            None => assert!(body.contains("paths"), "{filter} reads no document"),
+        }
+    }
+}
+
+/// `EACH` over an array node hands its elements out one per resumption (#8251's review), and
+/// every consumer around it answers as over the materialized document: one that stops early
+/// (`first`, `limit`, `label`/`break`, `isempty`), a `try` and a `?//` around it, a nested `EACH`,
+/// and folds. Over the 2,000-element array the run passes its read share partway through an
+/// iteration and goes on over the array's value from the element it had reached.
+#[test]
+fn each_over_an_array_node_answers_as_over_its_materialized_copy_8251() {
+    let r = "def r: if false then r else . end; ";
+    let wide = format!(
+        "{{\"xs\":[{}],\"ys\":[[1,2],[3,[4,5]],{{\"a\":[6]}}]}}",
+        (0..2000)
+            .map(|i| format!("{{\"i\":{i},\"t\":[{i},\"s{i}\"]}}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    for body in [
+        "[.xs[] | r | .i] | add",
+        "first(.xs[] | r | .t[1])",
+        "[limit(5; .xs[] | r | .i)]",
+        "[limit(1500; .xs[] | r | .i)] | length",
+        "label $out | .xs[] | r | .i | if . == 1200 then ., break $out else empty end",
+        "[.xs[] | r | .t[]] | length",
+        "try (.xs[] | r | if .i == 7 then error(.t) else empty end) catch .[1]",
+        "[.ys[] | r | .[]? ] | length",
+        "[.ys[] as [$a, $b] ?// $a | $a | r] | length",
+        "isempty(.xs[] | r | select(.i < 0))",
+        "reduce (.xs[] | r | .i) as $x (0; . + $x)",
+        "[foreach (.xs[] | r | .i) as $x (0; . + $x)] | last",
+        "[.xs[] | r | select(.i % 500 == 0) | .t] | length",
+        "nth(1999; .xs[] | r | .i)",
+        "[.xs[1990:][] | r | .i]",
+        "def w: if type == \"array\" then .[] | w elif type == \"object\" then .[] | w else . end; [w] | length",
+    ] {
+        let filter = format!("{r}{body}");
+        for text in [DOCUMENT, wide.as_str()] {
+            let owned = over_owned(&filter, text);
+            let read = over_document(&filter, text).unwrap_or_else(|| panic!("{filter}"));
+            assert_eq!(read, owned, "{filter}");
+        }
+    }
+}
+
+/// Programs over [`DOCUMENT`] that reach the machine's own value instructions with a node:
+/// navigation, iteration, destructuring, constructors, operators, jumps and folds around a call.
+fn document_program() -> impl Strategy<Value = String> {
+    let leaf = prop_oneof![
+        Just(".".to_string()),
+        Just(".a".to_string()),
+        Just(".b".to_string()),
+        Just(".n".to_string()),
+        Just(".[]?".to_string()),
+        Just(".a[1]".to_string()),
+        Just("r".to_string()),
+        Just("(.[]? | r)".to_string()),
+        Just("1".to_string()),
+        Just("null".to_string()),
+        Just(r#""s""#.to_string()),
+        Just("$x".to_string()),
+    ];
+    let body = leaf.prop_recursive(4, 24, 3, |inner| {
+        prop_oneof![
+            (inner.clone(), inner.clone()).prop_map(|(x, y)| format!("({x}, {y})")),
+            (inner.clone(), inner.clone()).prop_map(|(x, y)| format!("({x} | {y})")),
+            inner.clone().prop_map(|x| format!("[{x}]")),
+            (inner.clone(), inner.clone()).prop_map(|(x, y)| format!("{{k: ({x}), m: ({y})}}")),
+            (inner.clone(), inner.clone()).prop_map(|(x, y)| format!("({x} // {y})")),
+            (inner.clone(), inner.clone()).prop_map(|(x, y)| format!("(try {x} catch {y})")),
+            inner.clone().prop_map(|x| format!("first({x})")),
+            (inner.clone(), inner.clone()).prop_map(|(x, y)| format!("(({x}) as $x | {y})")),
+            inner
+                .clone()
+                .prop_map(|x| format!("(({x}) as [$x, $y] ?// {{a: $x}} | [$x, $y])")),
+            (inner.clone(), inner.clone(), inner.clone())
+                .prop_map(|(c, x, y)| format!("(if {c} then {x} else {y} end)")),
+            (inner.clone(), inner.clone()).prop_map(|(x, y)| format!("(({x}) + ({y}))?")),
+            (inner.clone(), inner.clone()).prop_map(|(x, y)| format!("(({x}) == ({y}))")),
+            inner.clone().prop_map(|x| format!("(error({x}))?")),
+            inner
+                .clone()
+                .prop_map(|x| format!(r#"(setpath(["q"]; {x}))?"#)),
+            (inner.clone(), inner.clone()).prop_map(|(x, y)| format!("({x} | .[{y} | r])?")),
+            inner.clone().prop_map(|x| format!("({x} | .[]?)")),
+            inner
+                .clone()
+                .prop_map(|x| format!("reduce ({x}) as $e (0; . + 1)")),
+            inner.clone().prop_map(|x| format!("select({x})")),
+            inner.prop_map(|x| format!("({x} | tojson)")),
+        ]
+    });
+    body.prop_map(|e| format!("def r: if false then r else . end; . as $x | [{e}]"))
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    /// A run over a document read through its index answers every generated program as the run
+    /// over its materialized copy does (#7977 step 9).
+    #[test]
+    fn reading_a_document_through_its_index_changes_no_answer_7977(filter in document_program()) {
+        // The generator's spellings are not all programs jq compiles (`x? catch y`).
+        if super::super::compile(&filter).is_err() || declines(&filter) {
+            return Ok(());
+        }
+        let owned = over_owned(&filter, DOCUMENT);
+        if let Some(read) = over_document(&filter, DOCUMENT) {
+            prop_assert_eq!(read, owned, "{}", filter);
+        }
+    }
+}
+
+/// The generator above reaches runs over the document: most of a sample of its programs compile
+/// and run over it, with a node on the machine's stack.
+#[test]
+fn the_document_programs_run_over_the_document_7977() {
+    use proptest::strategy::ValueTree;
+    use proptest::test_runner::TestRunner;
+    let mut runner = TestRunner::deterministic();
+    let mut read = 0;
+    for _ in 0..200 {
+        let filter = document_program()
+            .new_tree(&mut runner)
+            .expect("a program")
+            .current();
+        if super::super::compile(&filter).is_ok()
+            && !declines(&filter)
+            && over_document(&filter, DOCUMENT).is_some()
+        {
+            read += 1;
+        }
+    }
+    assert!(read >= 120, "{read} of 200");
+}
+
+/// A node promoted twice in one run is one value, and so is a node inside one promoted before or
+/// after it (#8251's review): the second promotion shares the first's storage, and a child
+/// promoted before or after its parent is the very value the parent holds, where each promotion
+/// copied the node again, so a program that collects nodes of one document many times
+/// (`[.users[] as $u | .settings | d(0)]`, or every level of a chain) holds at most one
+/// materialization of it, as the run that materialized it did.
+// The run's memo lives in a thread-local, which `no_std` has not: there each promotion copies.
+#[cfg(feature = "std")]
+#[test]
+fn a_node_promoted_twice_is_shared_7977() {
+    let program = program("def r: if false then r else . end; r");
+    with_prelude(|prelude| {
+        let it = Interp::new(prelude);
+        let code = compile::compile(&it, &program).expect("compiles");
+        let text = r#"{"a":[1,2],"b":{"c":[3,4],"d":"x"},"e":[5]}"#;
+        super::super::super::eval_generic::with_json_document(text, |doc| {
+            doc.begin();
+            let vm: Vm<'_, '_, DocVal> =
+                Vm::with_spare(&it, &code, SHIPPED, Spare::default(), Some(doc));
+            let root = doc.root();
+            let mut found = Vec::new();
+            assert!(doc
+                .eval(&Expr::Field("b".into()), root, &mut found)
+                .is_none());
+            let [DocVal::Node(b)] = found[..] else {
+                panic!("`.b` is a node: {found:?}")
+            };
+            let child_before = vm.node_owned(b).expect("promotes");
+            let parent = vm.node_owned(root).expect("promotes");
+            let child_after = vm.node_owned(b).expect("promotes");
+            let again = vm.node_owned(root).expect("promotes");
+            assert!(jv_identical(&parent, &again), "the root was copied twice");
+            let OwnedValue::Object(map) = &parent else {
+                panic!("the root is an object")
+            };
+            let inside = map.get("b").expect("a member b");
+            assert!(
+                jv_identical(&child_before, inside),
+                "the parent copied a child promoted before it"
+            );
+            assert!(
+                jv_identical(&child_after, inside),
+                "a child promoted after its parent was copied"
+            );
+        });
+    });
+}
