@@ -6867,7 +6867,9 @@ impl ReplayOrigin {
             match tree {
                 CommentTree::Leaf(_) | CommentTree::Silent(_) => {}
                 CommentTree::Array(_, items) => {
-                    items.iter().for_each(|item| declarations(item, out));
+                    for item in items.iter() {
+                        declarations(item, out);
+                    }
                 }
                 CommentTree::Object(_, fields, _) => {
                     for (key, field) in fields.iter() {
