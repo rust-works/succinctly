@@ -15548,7 +15548,7 @@ fn eval_with_cursor_unscoped<S: EvalSemantics, C: DocumentCursor>(
 ///
 /// The table is scanned per materialization, so past [`doc_memo::ENTRIES`] separate subtrees (a
 /// run that reads leaves before their parents) the document's root is materialized once
-/// ([`doc_memo::wants_root`]): one entry then covers every node.
+/// ([`doc_memo::state`]): one entry then covers every node.
 #[cfg(feature = "std")]
 mod doc_memo {
     use super::{embed_table, DocumentCursor, OwnedValue};
@@ -15575,12 +15575,6 @@ mod doc_memo {
         seen: Vec<u64>,
         /// The nodes the run has materialized, a hit counted as one ([`charge`]).
         work: usize,
-        /// The nodes the run has read through the index ([`read`]): each leaf, `INDEX` or `EACH`
-        /// over a node, and each element an `EACH` handed out.
-        reads: usize,
-        /// The reads past which the run materializes the root
-        /// ([`crate::jq::path_mode::read_limit`]).
-        read_limit: usize,
         /// The document's nodes: past them, the run has materialized more than the whole
         /// document, and materializes its root instead.
         budget: usize,
@@ -15608,7 +15602,7 @@ mod doc_memo {
         }
     }
 
-    pub(crate) fn enter(document: usize, budget: usize, read_limit: usize) -> Scope {
+    pub(crate) fn enter(document: usize, budget: usize) -> Scope {
         let previous = MEMO.with(|m| {
             m.borrow_mut().replace(Memo {
                 document,
@@ -15618,8 +15612,6 @@ mod doc_memo {
                 strings: BTreeMap::new(),
                 seen: Vec::new(),
                 work: 0,
-                reads: 0,
-                read_limit,
                 budget,
                 lazy: false,
             })
@@ -15652,30 +15644,39 @@ mod doc_memo {
 
     /// Whether the run wants its document's root materialized: it has registered more separate
     /// subtrees than [`ENTRIES`], which the root's one entry covers, or materialized more nodes
-    /// than the document holds, or handed out more elements of `.[]` over nodes, so that a run reading one large part again and again (`.users |
+    /// than the document holds, so that a run reading one large part again and again (`.users |
     /// reverse` in a loop) pays for at most one materialization more than the materializing
-    /// machine would.
+    /// machine would, or it has read more of the document through its index than its share
+    /// (`over_reads`, counted by the document itself, #8288).
     ///
     /// `Some(true)` when the registered subtrees hold less than an eighth of the document: the
     /// root is built afresh ([`reset_entries`]), in the materializer's one pass, whose tree is
     /// smaller than the walk's that reuses them, and a copy of them a value of the run still
     /// holds costs little. `Some(false)` otherwise: they can be most of the document, held by a
     /// value the run keeps (`[range(300) as $i | .users]`), and the root reuses them.
-    pub(crate) fn wants_root() -> Option<bool> {
+    ///
+    /// Answered with whether the run has materialized its document's root ([`whole`]), from one
+    /// look at the memo: `(whole, wants)`.
+    pub(crate) fn state(over_reads: bool) -> (bool, Option<bool>) {
         MEMO.with(|m| {
             let m = m.borrow();
-            let m = m.as_ref().filter(|m| !m.root && !m.lazy)?;
-            if m.spans.len() <= ENTRIES && m.work <= m.budget && m.reads <= m.read_limit {
-                return None;
+            let Some(m) = m.as_ref() else {
+                return (false, None);
+            };
+            if m.root || m.lazy {
+                return (m.root, None);
+            }
+            if m.spans.len() <= ENTRIES && m.work <= m.budget && !over_reads {
+                return (false, None);
             }
             let held = m.spans.iter().fold(0usize, |n, (&s, &e)| {
                 n.saturating_add((e + 1).saturating_sub(s) / 2)
             });
-            Some(held.saturating_mul(8) < m.budget)
+            (false, Some(held.saturating_mul(8) < m.budget))
         })
     }
 
-    /// The root does not decode: never ask for it again ([`wants_root`]), and remember nothing
+    /// The root does not decode: never ask for it again ([`state`]), and remember nothing
     /// more of the document. The entries are dropped and the memo goes quiet ([`active`]), so
     /// the rest of the run copies what it reads as the shipped route does: a table that went on
     /// growing, with no root to cover it, was scanned per materialization, and a run that copied
@@ -15705,19 +15706,10 @@ mod doc_memo {
         MEMO.with(|m| m.borrow().as_ref().map_or(0, |m| m.guards.len()))
     }
 
-    /// Whether the document's root is materialized ([`wants_root`]): from then on the run reads a
+    /// Whether the document's root is materialized ([`state`]): from then on the run reads a
     /// node as its value.
     pub(crate) fn whole() -> bool {
         MEMO.with(|m| m.borrow().as_ref().is_some_and(|m| m.root))
-    }
-
-    /// Count `reads` of nodes of `document` through the index.
-    pub(crate) fn read(document: usize, reads: usize) {
-        MEMO.with(|m| {
-            if let Some(m) = m.borrow_mut().as_mut().filter(|m| m.document == document) {
-                m.reads = m.reads.saturating_add(reads);
-            }
-        });
     }
 
     /// Count `nodes` materialized of `document`.
@@ -15816,20 +15808,19 @@ mod doc_memo {
 mod doc_memo {
     use super::{DocumentCursor, OwnedValue};
     pub(crate) struct Scope;
-    pub(crate) fn enter(_document: usize, _budget: usize, _read_limit: usize) -> Scope {
+    pub(crate) fn enter(_document: usize, _budget: usize) -> Scope {
         Scope
     }
     pub(crate) fn whole() -> bool {
         false
     }
     pub(crate) fn charge(_document: usize, _nodes: usize) {}
-    pub(crate) fn read(_document: usize, _reads: usize) {}
     #[inline]
     pub(crate) fn active() -> bool {
         false
     }
-    pub(crate) fn wants_root() -> Option<bool> {
-        None
+    pub(crate) fn state(_over_reads: bool) -> (bool, Option<bool>) {
+        (false, None)
     }
     pub(crate) fn stay_lazy() {}
     pub(crate) fn reset_entries() {}
@@ -15846,9 +15837,30 @@ struct CursorDocument<C: DocumentCursor> {
     root: C,
     /// What the run has materialized of the document ([`doc_memo`]), from [`DocNodes::begin`].
     memo: core::cell::RefCell<Option<doc_memo::Scope>>,
+    /// The scans for the slots the run's leaves read (#3702), resumed across them over this
+    /// document, from [`DocNodes::begin`]: a document the run materializes whole reads no slot
+    /// through the index, so it opens none, as before step 9 (#8288: an NDJSON record paid for
+    /// opening and closing them).
+    slots: core::cell::RefCell<Option<DocumentScope>>,
     /// [`DocumentCursor::document_token`] of `root`, so a cursor of another document a leaf could
     /// answer is never taken for one of this document's nodes.
     token: usize,
+    /// The nodes the run has read through the index: each leaf, `INDEX` or `EACH` over a node,
+    /// and each element or member an `EACH` handed out. Counted here rather than in the memo's
+    /// thread-local (#8288), which a read then asks only once the count passes `read_limit`.
+    reads: core::cell::Cell<usize>,
+    /// The reads past which the run materializes the root
+    /// ([`super::path_mode::read_limit`]); `usize::MAX` before [`DocNodes::begin`] and once the
+    /// memo has answered for the share (the root materialized, or found not to decode).
+    read_limit: core::cell::Cell<usize>,
+    /// The furthest node the run has read, by id: an element or a member `EACH` hands out past it
+    /// moves forward through the document, and counts [`super::path_mode::FORWARD_READ`] reads
+    /// ([`Self::count_read`]).
+    furthest: core::cell::Cell<usize>,
+    /// Whether the run has materialized the document's root ([`DocNodes::whole`]), as the memo
+    /// said when it was last asked: every materialization of the run is followed by a
+    /// [`Self::settle_memo`], which asks it.
+    whole: core::cell::Cell<bool>,
 }
 
 impl<C: DocumentCursor> CursorDocument<C> {
@@ -15857,17 +15869,56 @@ impl<C: DocumentCursor> CursorDocument<C> {
             token: root.document_token(),
             root,
             memo: core::cell::RefCell::new(None),
+            slots: core::cell::RefCell::new(None),
+            reads: core::cell::Cell::new(0),
+            read_limit: core::cell::Cell::new(usize::MAX),
+            furthest: core::cell::Cell::new(0),
+            whole: core::cell::Cell::new(false),
         }
     }
 
-    /// Materialize the document's root once the run wants it ([`doc_memo::wants_root`]): its one
+    /// Count a read of `node` through the index ([`Self::count_reads`]): one read, or, for an
+    /// element or a member `EACH` hands out (`steps`) past every node read before,
+    /// [`super::path_mode::FORWARD_READ`], so that a run moving through the document reaches its
+    /// share sooner than one reading the same few nodes again and again, or a few fields of the
+    /// document once (#8288).
+    #[inline]
+    fn count_read(&self, node: usize, steps: bool) {
+        let weight = if node > self.furthest.get() {
+            self.furthest.set(node);
+            if steps {
+                super::path_mode::FORWARD_READ
+            } else {
+                1
+            }
+        } else {
+            1
+        };
+        self.count_reads(weight);
+    }
+
+    /// Count `n` reads of the document through its index, and materialize the root if they take
+    /// the run past its share ([`Self::settle_memo`]).
+    #[inline]
+    fn count_reads(&self, n: usize) {
+        let reads = self.reads.get().saturating_add(n);
+        self.reads.set(reads);
+        if reads > self.read_limit.get() {
+            self.settle_memo();
+        }
+    }
+
+    /// Materialize the document's root once the run wants it ([`doc_memo::state`]): its one
     /// entry then covers every subtree. The switch is the run's own, not the program's, so it
     /// never raises: a document that does not decode is not materialized, and the run reads it
     /// lazily to the end, as the shipped route does, whatever it had read before (#8251's review:
     /// a parse error after part of the answer). Asking first (`validate_cursor`) would walk the
     /// whole document once more on every run that switches.
     fn settle_memo(&self) {
-        if let Some(reset) = doc_memo::wants_root() {
+        let over_reads = self.reads.get() > self.read_limit.get();
+        let (whole, wants) = doc_memo::state(over_reads);
+        self.whole.set(whole);
+        if let Some(reset) = wants {
             let mut root = self.root;
             while let Some(parent) = root.parent() {
                 root = parent;
@@ -15880,6 +15931,12 @@ impl<C: DocumentCursor> CursorDocument<C> {
             } else {
                 super::path_mode::note_switched();
             }
+            self.whole.set(doc_memo::whole());
+        }
+        if over_reads || whole {
+            // The memo has answered for the share: the root is materialized, or does not decode
+            // and never will be. No later read needs to ask it again.
+            self.read_limit.set(usize::MAX);
         }
     }
 
@@ -15934,14 +15991,25 @@ impl<C: DocumentCursor> DocNodes for CursorDocument<C> {
         }
     }
 
-    fn begin(&self) {
-        let budget = self.nodes().unwrap_or(usize::MAX);
-        let reads = super::path_mode::read_limit(budget);
-        *self.memo.borrow_mut() = Some(doc_memo::enter(self.token, budget, reads));
+    fn small(&self, least: usize) -> bool {
+        // A node opens at a byte of its own, so a document of fewer bytes than `least` holds fewer
+        // nodes, which an NDJSON record answers without the match of its root (#8288).
+        self.root.doc_text().len() < least
     }
 
+    fn begin(&self) {
+        let budget = self.nodes().unwrap_or(usize::MAX);
+        self.read_limit.set(super::path_mode::read_limit(budget));
+        self.reads.set(0);
+        self.furthest.set(self.root.node_id());
+        self.whole.set(false);
+        *self.slots.borrow_mut() = Some(slot_memo::enter(self.token));
+        *self.memo.borrow_mut() = Some(doc_memo::enter(self.token, budget));
+    }
+
+    #[inline]
     fn whole(&self) -> bool {
-        doc_memo::whole()
+        self.whole.get()
     }
 
     fn decodes(&self, node: usize) -> Result<(), EvalError> {
@@ -15950,8 +16018,67 @@ impl<C: DocumentCursor> DocNodes for CursorDocument<C> {
 
     fn owned(&self, node: usize) -> Result<OwnedValue, EvalError> {
         let value = to_owned_cursor::<JqSemantics, _>(&self.cursor(node)?)?;
-        self.settle_memo();
+        if doc_memo::active() {
+            self.settle_memo();
+        }
         Ok(value)
+    }
+
+    fn truthy(&self, node: usize) -> Result<bool, EvalError> {
+        let c = self.cursor(node)?;
+        if c.is_container() {
+            return Ok(true);
+        }
+        // What promoting it would read, decoded as promoting it decodes, without remembering it:
+        // a jump keeps nothing of what it tests.
+        let value = to_owned_cursor_unremembered::<JqSemantics, _>(&c)?;
+        Ok(!matches!(value, OwnedValue::Null | OwnedValue::Bool(false)))
+    }
+
+    fn single(&self, expr: &Expr, node: usize) -> Option<Result<DocVal, EvalError>> {
+        let c = match self.cursor(node) {
+            Ok(c) => c,
+            Err(e) => return Some(Err(e)), // patchcov: coverage tolerate-line reason="unreachable: the machine holds only ids it read from this document"
+        };
+        // What `eval_each_generic` answers for a field, an index, `type` or `length`: its
+        // wildcard's `eval_single`, one output or an error.
+        let answer = match eval_single::<JqSemantics, C::Value>(expr, c.value(), false, Some(c)) {
+            GenericResult::OneCursor(c) => self.value_of(&c),
+            GenericResult::Owned(v) => Ok(DocVal::Owned(v)),
+            GenericResult::One(v) => to_owned::<JqSemantics, _>(&v).map(DocVal::Owned),
+            GenericResult::Error(e) => Err(e),
+            // patchcov: coverage tolerate-line reason="unreachable: the machine asks only a field, an index, type or length, each one output or an error in jq mode"
+            _ => return None,
+        };
+        self.count_read(
+            match answer {
+                Ok(DocVal::Node(read)) => read,
+                _ => node,
+            },
+            false,
+        );
+        Some(answer)
+    }
+
+    fn members(&self, node: usize, out: &mut Vec<usize>) -> Result<(), EvalError> {
+        let c = self.cursor(node)?;
+        // The shipped `.[]` over an object (`eval_single`'s): every member checked, and a repeated
+        // key collapsed to its first position with its last value, before the first is handed out.
+        match eval_single::<JqSemantics, C::Value>(&Expr::Iterate, c.value(), false, Some(c)) {
+            GenericResult::ManyCursor(cs) => {
+                out.extend(cs.iter().map(DocumentCursor::node_id));
+            }
+            GenericResult::Error(e) => return Err(e),
+            GenericResult::None => {}
+            // patchcov: coverage tolerate-line reason="unreachable: `.[]` over an object answers its value cursors or an error"
+            _ => return Err(EvalError::new("internal error: an object's members")),
+        }
+        self.count_read(node, false);
+        Ok(())
+    }
+
+    fn read_member(&self, member: usize) {
+        self.count_read(member, true);
     }
 
     fn take_root(&self) -> Result<OwnedValue, EvalError> {
@@ -15968,8 +16095,7 @@ impl<C: DocumentCursor> DocNodes for CursorDocument<C> {
         if !first.element_gap_ok(true) {
             return None;
         }
-        doc_memo::read(self.token, 1);
-        self.settle_memo();
+        self.count_read(first.node_id(), true);
         Some(first.node_id())
     }
 
@@ -15982,8 +16108,7 @@ impl<C: DocumentCursor> DocNodes for CursorDocument<C> {
                 if !next.element_gap_ok(false) {
                     return Err(self.malformed_elements(node));
                 }
-                doc_memo::read(self.token, 1);
-                self.settle_memo();
+                self.count_read(next.node_id(), true);
                 Ok(Some(next.node_id()))
             }
             None if trailing_element_gap_ok(&c, b']') => Ok(None),
@@ -16018,7 +16143,13 @@ impl<C: DocumentCursor> DocNodes for CursorDocument<C> {
         } else {
             0
         };
-        doc_memo::read(self.token, 1 + elements);
+        // A leaf may have materialized what the memo counts, so the memo is asked whatever the
+        // reads come to.
+        if node > self.furthest.get() {
+            self.furthest.set(node);
+        }
+        self.reads
+            .set(self.reads.get().saturating_add(1 + elements));
         self.settle_memo();
         match flow {
             Flow::Exhausted => control,
@@ -16131,6 +16262,37 @@ fn a_run_that_stays_lazy_remembers_nothing_8251() {
     });
 }
 
+/// An element `EACH` hands out past every node read before counts [`super::path_mode::FORWARD_READ`]
+/// against the read share, any other read one (#8288): reading `.users` of the root three times
+/// stays within a share of 6 reads, which the first element read after them passes.
+#[cfg(all(test, feature = "std"))]
+#[test]
+fn a_read_moving_forward_counts_more_than_one_read_again_8288() {
+    let records: Vec<String> = (0..1000).map(|i| format!(r#"{{"id":{i}}}"#)).collect();
+    let text = format!(r#"{{"users":[{}]}}"#, records.join(","));
+    with_json_document(&text, |doc| {
+        doc.begin();
+        // 3,003 nodes: a share of 6 reads.
+        assert_eq!(
+            super::path_mode::read_limit(doc.nodes().expect("counted")),
+            6
+        );
+        let users = Expr::Field("users".into());
+        let mut node = None;
+        for _ in 0..3 {
+            match doc.single(&users, doc.root()) {
+                Some(Ok(DocVal::Node(n))) => node = Some(n),
+                other => panic!("{other:?}"),
+            }
+        }
+        // Three reads of a field, forward or not (1 each).
+        assert!(!doc.whole(), "switched on reads of one node");
+        doc.first_element(node.expect("a node"))
+            .expect("an element");
+        assert!(doc.whole(), "a read moving forward counted one");
+    });
+}
+
 /// Run `expr`, a program [`super::path_mode::route`] hands the path-mode route, over `cursor`'s
 /// document ([`super::path_mode::run_program_over`]): on the call machine through the index where
 /// it can (#7977 step 9), else materialized. Each output is streamed to `on_value` as a node's
@@ -16140,9 +16302,7 @@ fn machine_over<C: DocumentCursor>(
     cursor: C,
     on_value: &mut dyn FnMut(GenericResult<C::Value>) -> bool,
 ) -> Option<Control> {
-    // #3702: the scans for the slots the run's leaves read resume across them, over this
-    // document.
-    let _slots = slot_memo::enter(cursor.document_token());
+    // #3702's slot scans are opened by a run over the document itself (`DocNodes::begin`).
     let doc = CursorDocument::new(cursor);
     super::path_mode::run_program_over(expr, &doc, &mut |v| match v {
         DocVal::Owned(v) => on_value(GenericResult::Owned(v)),

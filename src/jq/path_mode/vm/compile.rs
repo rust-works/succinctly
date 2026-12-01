@@ -412,6 +412,10 @@ pub(super) struct LeafCode {
     /// shared) and sliced as an owned array is, a copy of the elements' handles, rather than
     /// each call decoding the range afresh through the index (#7977 step 9).
     pub slices: bool,
+    /// Whether it is a field `.k`, an index `.[n]`, `type` or `length` alone: on a run over a
+    /// document, a node input is read for it in one step ([`super::DocNodes::single`]), not
+    /// through the shipped evaluator's streaming entry (#8288).
+    pub single: bool,
 }
 
 /// A compiled program. It owns everything it holds and nothing in it changes while it runs (a
@@ -1720,12 +1724,21 @@ impl<'e> Compiler<'_, 'e> {
         let slices = any_subexpr(&e, &mut |e| {
             matches!(e, Expr::Slice { .. } | Expr::SliceExpr { .. })
         });
+        let single = !native
+            && vars.is_empty()
+            && matches!(
+                e,
+                Expr::Field(_)
+                    | Expr::Index { key: None, .. }
+                    | Expr::Builtin(Builtin::Type | Builtin::Length)
+            );
         self.code.leaves.push(LeafCode {
             expr: e,
             vars,
             native,
             input_free,
             slices,
+            single,
         });
         let k = (self.code.leaves.len() - 1) as u32;
         self.emit(Insn::Leaf(k));

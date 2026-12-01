@@ -4490,6 +4490,71 @@ fn each_over_an_array_node_answers_as_over_its_materialized_copy_8251() {
     }
 }
 
+/// `EACH` over an object node checks its members whole, then hands them out one per resumption
+/// (#8288), and a field, an index, `type` and `length` over a node are read in one step, as is a
+/// jump's test of a scalar node: every consumer answers as over the materialized document, a
+/// repeated key collapsed to its first position with its last value, as the shipped `.[]` and
+/// jq's object have it. Over the 2,000-member object the run passes its read share partway
+/// through an iteration and goes on over nodes it reads as their values.
+#[test]
+fn each_over_an_object_node_answers_as_over_its_materialized_copy_8288() {
+    let r = "def r: if false then r else . end; ";
+    let wide = format!(
+        "{{\"m\":{{{}}},\"o\":{{\"a\":1,\"b\":{{\"c\":[2]}},\"a\":3,\"z\":null,\"f\":false}},\"e\":{{}}}}",
+        (0..2000)
+            .map(|i| match i % 4 {
+                0 => format!("\"k{i}\":{{\"i\":{i},\"t\":[{i},\"s{i}\"]}}"),
+                1 => format!("\"k{i}\":\"s{i}\""),
+                2 => format!("\"k{i}\":[{i},null,false]"),
+                _ => format!("\"k{i}\":{}", ["null", "false", "true", "0"][(i / 4) % 4]),
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    for body in [
+        "[.m[] | r | type | select(. == \"string\" or . == \"null\")] | length",
+        "[.m[] | r | length] | add",
+        "first(.m[] | r | objects | .t[1])",
+        "[limit(7; .m[] | r)]",
+        "[limit(1500; .m[] | r)] | length",
+        "label $out | .m[] | r | if type == \"object\" and .i == 1200 then ., break $out else empty end",
+        "[.m[] | r | .t?[]] | length",
+        "try (.m[] | r | if type == \"object\" and .i == 8 then error(.t) else empty end) catch .[1]",
+        "[.o[] | r]",
+        "[.o | r | .[]] ",
+        "[.e[] | r]",
+        "[.e[]? | r]",
+        "[.[] | r | type]",
+        "isempty(.m[] | r | select(. == \"none\"))",
+        "reduce (.m[] | r) as $x (0; . + 1)",
+        "[foreach (.o[] | r) as $x (0; . + 1)] | last",
+        "nth(1999; .m[] | r)",
+        "[.m[] | r | select(.)] | length",
+        "[.m[] | r | (. // \"no\")] | map(select(. == \"no\")) | length",
+        "[.m[] | r | if . then 1 else 0 end] | add",
+        "[.o[] | r | not]",
+        ".m | r | .k77",
+        ".m | r | .k4.t[1]",
+        ".m | r | .absent",
+        "[.m | r | .k8, .k9, .k10 | length]",
+        "(.m | r | .k8.t | .[1]), (.m | r | .k8.t | .[-1]), (.m | r | .k8.t | .[9])",
+        "[.m | r | .[]] | length",
+        "[.o | r | type, length]",
+        "def w: if type == \"array\" then .[] | w elif type == \"object\" then .[] | w else . end; [w] | length",
+        "def c: if type == \"object\" or type == \"array\" then 1 + ([.[] | c] | add // 0) else 1 end; c",
+        "try (.m | r | .k1 | .x) catch .",
+        "try (.m | r | .k0 | .[0]) catch .",
+        "try (.m | r | .k3 | length) catch .",
+    ] {
+        let filter = format!("{r}{body}");
+        for text in [DOCUMENT, wide.as_str()] {
+            let owned = over_owned(&filter, text);
+            let read = over_document(&filter, text).unwrap_or_else(|| panic!("{filter}"));
+            assert_eq!(read, owned, "{filter}");
+        }
+    }
+}
+
 /// Programs over [`DOCUMENT`] that reach the machine's own value instructions with a node:
 /// navigation, iteration, destructuring, constructors, operators, jumps and folds around a call.
 fn document_program() -> impl Strategy<Value = String> {
