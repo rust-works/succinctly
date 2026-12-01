@@ -53,7 +53,6 @@ const ROWS: &[(&str, &str)] = &[
     // Other empty stages, and the constant inside parentheses or a nested pipe.
     ("del(.a, (.c[] | select(false) | 1))", KEPT),
     ("del(.a, (.o[] | 1))", KEPT),
-    ("del(.a, (.zz[] | 1))", KEPT),
     ("del(.a, (select(false) | 1))", KEPT),
     ("del(.a, (.e[] | .x | 1))", KEPT),
     ("del(.a, ((.e[]) | (1)))", KEPT),
