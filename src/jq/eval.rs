@@ -1396,7 +1396,8 @@ pub(crate) mod yq_write_rhs {
     }
 }
 
-/// The right sides of the writes in an update filter positioned at its target, as written (#8059):
+/// The right sides of the plain `=` writes in an update filter positioned at its target that are
+/// decided as written (#8059, [`positioned_write_rhs`] says which):
 /// [`position_update_filter`] rewrites `key` into a literal, which would re-emit after an empty
 /// stage on a plain `=` right side ([`collect_rhs_outputs`]), where the `key` as written reads the
 /// empty context and yields nothing (`with(.a; . = (select(false) | key))` leaves `a` alone in yq).
@@ -45176,8 +45177,9 @@ fn collect_rhs_outputs<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // stage that re-emits is the first one whose input was empty, as in a pipe
     // ([`yq_reemit_after_empty_stage`]): `.x = ([.a[]] | select(length == 0))` over `a: [1]`
     // leaves the head's `[...]` alone and writes `null`.
-    // #8059: inside an update positioned at its target, which stages may re-emit is asked of the
-    // right side as written, where a `key` is not the literal it became, as the `|=` route does
+    // #8059: inside an update positioned at its target, a plain `=` whose right side only filters
+    // and then reads the position asks which stages may re-emit of that right side as written,
+    // where a `key` is not the literal it became, as the `|=` route does
     // (`eval_owned_multi_first_as`): `with(.a; . = (select(false) | key))` writes nothing.
     if S::READ_ONLY_ABSENT_KEY_IS_EMPTY && query_result_is_empty(&evaluated) {
         let as_written = yq_positioned_rhs::as_written(value_expr);
@@ -49550,17 +49552,14 @@ fn position_update_filter<S: EvalSemantics>(
 }
 
 /// The entries of [`yq_positioned_rhs`] for `positioned`, which is `written` positioned at its
-/// target ([`position_update_filter`]): for each write in `written` whose right side reads path
-/// context, the address of that right side in `positioned` and a copy of it as written.
-///
-/// A right side holding an `error` gets no entry: the positioned one raises over the empty context,
-/// as yq does, where the as-written one declines (#8096's rule for a write's right side) and the
-/// write would succeed instead (`with(.a; . = (select(false) | error(key)))`).
+/// target ([`position_update_filter`]): for each plain `=` in `written` whose right side is
+/// [`yq_is_filtered_bare_reads`], the address of that right side in `positioned` and a copy of it
+/// as written. Every other write has no entry and is decided on the positioned right side: a
+/// compound operator, `//=`, and a right side that does anything with what it reads.
 ///
 /// The rewrite replaces each read by one node with no children and keeps every other node, so,
 /// counting a `parent(n)` as one node, a right side is the node at the same pre-order index in
-/// both. Where the two walks do not line up, no entry is made, and the writes decide on the
-/// positioned right side as before.
+/// both. Where the two walks do not line up, no entry is made.
 fn positioned_write_rhs(positioned: &Expr, written: &Expr) -> Vec<(usize, Rc<Expr>)> {
     let mut rhs_addresses: Vec<usize> = Vec::new();
     let mut found: Vec<(usize, Rc<Expr>)> = Vec::new();
@@ -49571,12 +49570,7 @@ fn positioned_write_rhs(positioned: &Expr, written: &Expr) -> Vec<(usize, Rc<Exp
         }
         index += 1;
         match e {
-            Expr::Assign { value, .. }
-            | Expr::CompoundAssign { value, .. }
-            | Expr::AlternativeAssign { value, .. }
-                if needs_path_context(value)
-                    && !any_subexpr(value, &mut |e| matches!(e, Expr::Error(_))) =>
-            {
+            Expr::Assign { value, .. } if yq_is_filtered_bare_reads(value) => {
                 rhs_addresses.push(core::ptr::addr_of!(**value) as usize);
                 Visit::Descend
             }
@@ -49604,6 +49598,53 @@ fn positioned_write_rhs(positioned: &Expr, written: &Expr) -> Vec<(usize, Rc<Exp
         return Vec::new(); // patchcov: coverage tolerate-line reason="defensive: the rewrite replaces each read by a leaf and keeps every other node, so the two walks line up"
     }
     entries
+}
+
+/// The one shape of a right side that #8059 decides as written: a pipe of navigation steps and
+/// `select`s that read no path context, then, as its last stage, a read of the position
+/// ([`yq_is_bare_position_read`]), or a collect or an object that holds only such reads
+/// (`select(false) | key`, `.zz[]? | [key, path]`, `select(false) | {"k": parent}`).
+///
+/// An allow-list on purpose. Anything done with a read -- a later stage, a navigation, an operator,
+/// a builtin -- can be where yq builds a value over the empty context (`3 == key` is `false`) or
+/// where the positioned filter raises as yq does, so each keeps the positioned reading.
+fn yq_is_filtered_bare_reads(rhs: &Expr) -> bool {
+    let Expr::Pipe(stages) = unwrap_paren(rhs) else {
+        return false;
+    };
+    let mut flat: Vec<Expr> = Vec::new();
+    yq_flatten_keeping_dotless(stages, &mut flat);
+    let Some((last, head)) = flat.split_last() else {
+        return false; // patchcov: coverage tolerate-line reason="unreachable: the parser builds no empty pipe"
+    };
+    let filters = |stage: &Expr| match unwrap_paren(stage) {
+        Expr::Builtin(Builtin::Select(cond)) => !needs_path_context(cond),
+        _ => yq_stage_navigates(stage),
+    };
+    let reads_only = match unwrap_paren(last) {
+        Expr::Array(inner) => match unwrap_paren(inner) {
+            Expr::Comma(branches) => branches.iter().all(yq_is_bare_position_read),
+            read => yq_is_bare_position_read(read),
+        },
+        Expr::Object(entries) => {
+            !entries.is_empty()
+                && entries.iter().all(|entry| {
+                    matches!(entry.key, ObjectKey::Literal(_))
+                        && yq_is_bare_position_read(&entry.value)
+                })
+        }
+        read => yq_is_bare_position_read(read),
+    };
+    reads_only && head.iter().all(filters)
+}
+
+/// `key`, `path`, `parent` or `parent(n)` with a literal `n`, possibly in parentheses.
+fn yq_is_bare_position_read(expr: &Expr) -> bool {
+    match unwrap_paren(expr) {
+        Expr::Builtin(Builtin::Key | Builtin::PathNoArg | Builtin::Parent) => true,
+        Expr::Builtin(Builtin::ParentN(n)) => matches!(**n, Expr::Literal(_)),
+        _ => false,
+    }
 }
 
 /// Update a value at a path by applying a filter.
@@ -49712,7 +49753,7 @@ fn update_root_with_filter<S: EvalSemantics>(
     let _write_rhs = yq_write_rhs::enter();
     let positioned = position_update_filter::<S>(filter_expr, pos)?;
     let as_written = positioned.is_some().then_some(filter_expr);
-    // #8059: the writes inside the filter decide their empty-stage re-emit as written too.
+    // #8059: some writes inside the filter decide their empty-stage re-emit as written too.
     let _positioned_rhs = match (&positioned, as_written) {
         (Some(positioned), Some(written)) if S::TAG == EvalTag::Yq => Some(
             yq_positioned_rhs::enter(positioned_write_rhs(positioned, written)),
