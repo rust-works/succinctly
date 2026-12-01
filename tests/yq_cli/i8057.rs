@@ -178,6 +178,8 @@ fn a_fold_inside_a_larger_target_keeps_its_answer_8057() {
         ("(.[] as $x ireduce (.a; .)) += 9", iterate()),
         ("(.[] as $x ireduce (.a; .)) = .b", iterate()),
         ("((.[] as $x ireduce (.a; .))) |= 9", iterate()),
+        // yq writes `!!int -0`, which a plain path here does not.
+        ("(.[] as $x ireduce (.a; .)) = -0", iterate()),
     ] {
         assert_answer(AB, filter, JSON, expected);
     }

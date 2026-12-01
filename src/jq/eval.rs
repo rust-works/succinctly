@@ -79333,11 +79333,23 @@ std::thread_local! {
 fn yq_whole_fold_target(program: &Expr) -> Option<&Expr> {
     let target = match unwrap_paren(program) {
         Expr::Builtin(Builtin::Del(target)) => target,
-        Expr::Assign { path, value } if matches!(unwrap_paren(value), Expr::Literal(_)) => path,
+        Expr::Assign { path, value } if yq_fold_target_literal(unwrap_paren(value)) => path,
         _ => return None,
     };
     let fold = unwrap_paren(target);
     matches!(fold, Expr::Reduce { .. }).then_some(fold)
+}
+
+/// A right side [`yq_whole_fold_target`] admits: a literal, except an integer zero spelled with
+/// a minus sign, which yq writes as `!!int -0` and a plain path here as `-0`.
+fn yq_fold_target_literal(value: &Expr) -> bool {
+    match value {
+        Expr::Literal(Literal::NumberLiteral(_, text)) => !text
+            .strip_prefix('-')
+            .is_some_and(|digits| digits.bytes().all(|b| b == b'0')),
+        Expr::Literal(_) => true,
+        _ => false,
+    }
 }
 
 /// Admit `program`'s fold as a write target until the returned guard is dropped (#8057): the
