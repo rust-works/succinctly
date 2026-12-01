@@ -14,7 +14,7 @@ use succinctly::jq::document::{
 use succinctly::jq::eval_generic::{
     to_owned_with_comments, AnchorMark, KeyMap, KeyMeta, LazyElem, MetaBox, KEY_STYLE_STRING,
 };
-use succinctly::jq::{yq_omit_sequence_index, EvalSemantics, YqSemantics};
+use succinctly::jq::{yq_omit_sequence_index, EvalSemantics, YqScalarNode, YqSemantics};
 use succinctly::jq::{
     ArithOp, AssignOp, Builtin, EvalError, Literal, LoadKind, MergeFlags, MetaSlot, ObjectKey,
     MAX_VALUE_TREE_DEPTH,
@@ -1887,7 +1887,7 @@ fn flatten_pairs(
 }
 
 /// `pick(keys)` replayed from the document's own tree (#5003): the keys it lists that the mapping
-/// holds, or the elements at the indices it lists, in the listed order, each with the presentation
+/// holds (a key node matching a listed scalar by tag and text, #8262), or the elements at the indices it lists, in the listed order, each with the presentation
 /// of its own node and, for a mapping, of its own key. The value is built here too, so the caller's
 /// comparison with the authoritative result decides whether the tree is used (a repeated key, which
 /// yq prints twice and a mapping cannot hold, is the plain route's).
@@ -1902,16 +1902,22 @@ fn pick_pair(keys: &Expr, input: &ResultWithComments) -> Option<ResultWithCommen
             let mut fields = IndexMap::new();
             let mut key_metas = IndexMap::new();
             for key in &keys {
-                let OwnedValue::String(key) = key else {
-                    return None;
-                };
-                let Some(member) = members.get(key.as_ref()) else {
+                // The first member whose key node matches the listed one (#8262).
+                let Some(wanted) = YqScalarNode::of_owned(key) else {
                     continue;
                 };
-                picked.insert(key.to_string(), member.clone());
-                fields.insert(key.to_string(), tree.field(key).clone());
+                let Some((key, member)) = members.iter().find(|(name, _)| {
+                    tree_key_node(tree, name).is_some_and(|k| k.matches(&wanted))
+                }) else {
+                    continue;
+                };
+                // A member picked twice is printed twice, which a mapping cannot hold.
+                if picked.insert(key.clone(), member.clone()).is_some() {
+                    return None;
+                }
+                fields.insert(key.clone(), tree.field(key).clone());
                 if let Some(meta) = tree.key_meta(key) {
-                    key_metas.insert(key.to_string(), meta.clone());
+                    key_metas.insert(key.clone(), meta.clone());
                 }
             }
             Some((
@@ -1944,12 +1950,26 @@ fn pick_pair(keys: &Expr, input: &ResultWithComments) -> Option<ResultWithCommen
     }
 }
 
+/// The node of the mapping key `key` as yq's `omit`/`pick` compare it (#8262): the key's text under
+/// its explicit tag, or as quoted (a string) or plain (what the text resolves to). `None` for a key
+/// that is an alias, which no listed scalar matches.
+fn tree_key_node<'a>(tree: &CommentTree, key: &'a str) -> Option<YqScalarNode<'a>> {
+    if tree.key_alias(key).is_some() {
+        return None;
+    }
+    Some(YqScalarNode::of_document(
+        key,
+        tree.key_tag(key),
+        tree.key_style(key).is_empty(),
+    ))
+}
+
 /// `omit(KEYS)` over `input`: every member whose key is not listed, or every item of a sequence
 /// whose index is not (#6906). What stays is the document's own node, key and all, as for
 /// [`pick_pair`]: its comments, style, anchor and tag come with it, and so do the document's head
-/// comment and the keys'. Anything but a list of string keys over a mapping, or of non-negative
-/// integers over a sequence, is the plain route's; so is a value that differs from the
-/// authoritative result, which the caller checks.
+/// comment and the keys'. A key is listed when a listed scalar matches its node by tag and text, as
+/// yq's `omitMap` compares them (#8262, [`tree_key_node`]). A value that differs from the
+/// authoritative result is the plain route's, which the caller checks.
 fn omit_pair(keys: &Expr, input: &ResultWithComments) -> Option<ResultWithComments> {
     let (value, tree) = input;
     let OwnedValue::Array(keys) = evaluated(keys, &OwnedValue::Null)? else {
@@ -1957,18 +1977,13 @@ fn omit_pair(keys: &Expr, input: &ResultWithComments) -> Option<ResultWithCommen
     };
     match value {
         OwnedValue::Object(members) => {
-            let mut listed = std::collections::BTreeSet::new();
-            for key in &keys {
-                // A key that is not a string matches no member (the evaluator skips it too).
-                if let OwnedValue::String(key) = key {
-                    listed.insert(key.as_ref());
-                }
-            }
+            // A member goes when its key node matches a listed one, by tag and text (#8262).
+            let listed: Vec<_> = keys.iter().filter_map(YqScalarNode::of_owned).collect();
             let mut kept = IndexMap::new();
             let mut fields = IndexMap::new();
             let mut key_metas = IndexMap::new();
             for (key, member) in members {
-                if listed.contains(key.as_str()) {
+                if tree_key_node(tree, key).is_some_and(|k| listed.iter().any(|l| l.matches(&k))) {
                     continue;
                 }
                 kept.insert(key.clone(), member.clone());

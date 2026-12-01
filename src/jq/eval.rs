@@ -114803,6 +114803,110 @@ pub fn yq_omit_sequence_index(key: &OwnedValue) -> Option<usize> {
     }
 }
 
+/// A scalar node as yq's `recursiveNodeEqual` reads it when `omit` and `pick` look a mapping's
+/// keys up (#8262): the node's own tag and its text (`.Value`). yq matches a key by tag and text,
+/// not by string value, so a plain `0x0` key (an `!!int`) is matched by the literal `0x0` and not
+/// by the string `"0x0"`, and a quoted `"0x0"` key the other way round.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct YqScalarNode<'a> {
+    tag: Cow<'a, str>,
+    text: Cow<'a, str>,
+}
+
+impl<'a> YqScalarNode<'a> {
+    /// A document scalar spelled `text`: its explicit tag if it has one (a verbatim core tag in its
+    /// `!!` form, as yq reports it), else what a plain scalar resolves to, else `!!str`.
+    #[must_use]
+    pub fn of_document(text: &'a str, explicit_tag: Option<&str>, plain: bool) -> Self {
+        let tag = match explicit_tag.filter(|tag| !crate::yaml::is_non_specific_tag(tag)) {
+            Some(tag) => match tag.strip_prefix("!<").and_then(|t| t.strip_suffix('>')) {
+                Some(spelled) => Cow::Owned(match spelled.strip_prefix("tag:yaml.org,2002:") {
+                    Some(core) => format!("!!{core}"),
+                    None => spelled.to_string(),
+                }),
+                None => Cow::Owned(tag.to_string()),
+            },
+            None if plain => Cow::Borrowed(crate::yaml::go_yaml_resolved_tag(text)),
+            None => Cow::Borrowed("!!str"),
+        };
+        Self {
+            tag,
+            text: Cow::Borrowed(text),
+        }
+    }
+
+    /// The node an owned value is to yq: a string is `!!str`, a number its own kind spelled as
+    /// written (a literal `0x0` is the `!!int` `0x0`), and a container is no scalar (`None`).
+    #[must_use]
+    pub fn of_owned(value: &'a OwnedValue) -> Option<Self> {
+        let (tag, text) = match value {
+            OwnedValue::String(s) => ("!!str", Cow::Borrowed(s.as_str())),
+            OwnedValue::Null => ("!!null", Cow::Borrowed("null")),
+            OwnedValue::Bool(b) => ("!!bool", Cow::Borrowed(if *b { "true" } else { "false" })),
+            OwnedValue::SpelledScalar(kind, text) => (
+                match kind {
+                    ScalarKind::Null => "!!null",
+                    ScalarKind::True | ScalarKind::False => "!!bool",
+                },
+                Cow::Borrowed(&**text),
+            ),
+            OwnedValue::NumberLiteral(repr, text) => (
+                match repr {
+                    NumberRepr::Int(_) => "!!int",
+                    NumberRepr::Float(_) => "!!float",
+                },
+                Cow::Borrowed(&**text),
+            ),
+            OwnedValue::Int(_) => (
+                "!!int",
+                Cow::Owned(numeric_display_string::<YqSemantics>(value)),
+            ),
+            OwnedValue::Float(_) => (
+                "!!float",
+                Cow::Owned(numeric_display_string::<YqSemantics>(value)),
+            ),
+            OwnedValue::Array(_) | OwnedValue::Object(_) => return None,
+        };
+        Some(Self {
+            tag: Cow::Borrowed(tag),
+            text,
+        })
+    }
+
+    /// This node, holding its own tag and text.
+    #[must_use]
+    pub fn into_owned(self) -> YqScalarNode<'static> {
+        YqScalarNode {
+            tag: Cow::Owned(self.tag.into_owned()),
+            text: Cow::Owned(self.text.into_owned()),
+        }
+    }
+
+    /// Whether this is a merge key (`<<`), which yq lists as a member of its own.
+    #[must_use]
+    pub fn is_merge(&self) -> bool {
+        self.tag == "!!merge"
+    }
+
+    /// yq's `guessTagFromCustomType`: a custom tag stands for what its text resolves to.
+    fn guessed_tag(&self) -> &str {
+        if self.tag.starts_with("!!") || self.text.is_empty() {
+            &self.tag
+        } else {
+            crate::yaml::go_yaml_resolved_tag(&self.text)
+        }
+    }
+
+    /// yq's `recursiveNodeEqual(self, other)` for two scalars: the same (guessed) tag, and then
+    /// the same text, unless `self` is tagged `!!null`, which matches any `!!null` node.
+    #[must_use]
+    pub fn matches(&self, other: &YqScalarNode<'_>) -> bool {
+        self.guessed_tag() == other.guessed_tag()
+            && (self.tag == "!!null" || self.text == other.text)
+    }
+}
+
 /// Builtin: omit(keys) - remove specified keys from object/indices from array
 /// Inverse of `pick`: keeps all keys/indices except those specified.
 fn builtin_omit<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
