@@ -12500,8 +12500,9 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                     .and_then(|input| reshape_presentation::trace(expr, input));
                 if let Some((traced, tree)) = reshaped {
                     if results[0].0 == traced {
-                        results[0].1 = tree;
-                        settle_replayed_aliases(&results[0].0, &mut results[0].1, sort_keys);
+                        let (value, comments) = &mut results[0];
+                        *comments = tree;
+                        settle_replayed_aliases(value, comments, sort_keys);
                         reconciles = true;
                     }
                 }
