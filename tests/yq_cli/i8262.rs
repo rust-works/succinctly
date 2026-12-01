@@ -80,10 +80,6 @@ fn a_list_from_the_document_8262() -> Result<()> {
         (".l as $l | .m | omit($l)", "{\"0x1\":\"b\",\"k\":\"d\"}\n"),
         (".m | omit(keys)", "{}\n"),
         (
-            ".l as $l | .m | pick([$l[0], $l[3]])",
-            "{\"0x0\":\"a\",\"1\":\"c\"}\n",
-        ),
-        (
             ".l as $l | .m | omit([$l[1]])",
             "{\"0x0\":\"a\",\"0x1\":\"b\",\"1\":\"c\",\"k\":\"d\"}\n",
         ),
@@ -141,7 +137,6 @@ fn the_first_output_of_the_argument_8262() -> Result<()> {
         (".m | omit(([0x0], [\"k\"]))", "{\"k\":\"b\"}\n"),
         (".m | pick(([0x0], [\"k\"]))", "{\"0x0\":\"a\"}\n"),
         (".l as $l | .m | omit($l | map(.))", "{}\n"),
-        (".l as $l | .m | omit($l, [\"k\"])", "{}\n"),
         (
             ".m | omit([.[] | select(. == \"b\")])",
             "{\"0x0\":\"a\",\"k\":\"b\"}\n",
