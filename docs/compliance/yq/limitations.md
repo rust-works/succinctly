@@ -8008,7 +8008,9 @@ A plain copy (`.b = .a`), `pick` and `omit` keep it since [#5257](https://github
 A key of the wrong kind for the node (`omit(["a"])` over a sequence, `omit([0])` over a mapping with string keys) matches nothing and the node comes through whole, as in yq.
 Only an `omit` that runs on the document itself (the whole filter, or the first stage of its pipe) keeps the presentation: `.b | omit(["x"])` and a document over 1 MiB print the plain block YAML, as before.
 Still divergent: a head comment after a `---` marker goes with the first key when that key is omitted (`---` / `# head` / `a: 1` / `b: 2` with `omit(["a"])`), where yq keeps it with the document; `pick` does the same.
-Still divergent: yq reads an integer key as the text of a mapping key (`1: a` / `2: b` with `omit([1])` is `2: b`), which `omit` and `pick` here match only for a string key.
+Since [#8262](https://github.com/rust-works/succinctly/issues/8262) `omit` and `pick` match a mapping key as yq does, by its tag and its text: `1: a` / `2: b` with `omit([1])` is `2: b`, and `omit(["1"])` matches only a quoted or `!!str` key.
+Still divergent: a mapping rebuilt before the `omit` or `pick` runs (after a write, under `|=` or `--eval-all`) has lost its keys' quoting, so there a string still matches every key with its text and nothing else matches.
+Still divergent: a mapping that holds a merge key, an alias key or a collection key keeps the string match, and a listed value that lost its tag (a document timestamp or custom-tagged string inside a computed array) is a plain string.
 A copy made through a variable (`. as $v | {"z": $v}`), a recursive merge over it (`. *d {"a": "n"}`) and a slice (`.[0:1]`) carry no such comment, where yq keeps it ([#5003](https://github.com/rust-works/succinctly/issues/5003)).
 
 `pick` copies the document's nodes, so what it keeps is printed as written: trailing comments, flow style, quoting, anchors, tags, a key's own quoting and comment, and the document's head comment.

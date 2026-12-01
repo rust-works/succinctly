@@ -1,0 +1,109 @@
+//! #8262: yq's `omit` and `pick` on a mapping find a key by comparing key *nodes*
+//! (`recursiveNodeEqual`): the same tag, then the same text. So `omit([0x0])` removes a plain
+//! `0x0` key (an `!!int`) and keeps a quoted `"0x0"`, and `omit(["0x0"])` does the reverse.
+//! Every row is a live yq v4.53.3 capture.
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+use anyhow::Result;
+use tempfile::NamedTempFile;
+
+use crate::run_yq_stdin;
+
+const JSON: &[&str] = &["-o=json", "-I0"];
+
+/// The issue's rows.
+#[test]
+fn a_key_is_matched_by_its_tag_and_text_8262() -> Result<()> {
+    let doc = "m: {0x0: a, k: c}\nn: {0: a, \"0\": b}\n";
+    for (filter, expected) in [
+        (".m | omit([0x0])", "{\"k\":\"c\"}\n"),
+        (".m | omit([\"0x0\"])", "{\"0x0\":\"a\",\"k\":\"c\"}\n"),
+        (".n | omit([0])", "{\"0\":\"b\"}\n"),
+        (".n | omit([\"0\"])", "{\"0\":\"a\"}\n"),
+        (".n | pick([0])", "{\"0\":\"a\"}\n"),
+    ] {
+        let got = run_yq_stdin(filter, doc, JSON)?;
+        assert_eq!(got, (expected.to_string(), 0), "{filter}");
+    }
+    Ok(())
+}
+
+#[test]
+fn mixed_key_spellings_8262() -> Result<()> {
+    let doc = "m:\n  0x0: a\n  \"0x0\": b\n  !!str 1: c\n  1: d\n  01: e\n  true: f\n  \"~\": g\n  \
+               ~: h\n  k: i\n";
+    let all = "\"0x0\":\"a\",\"0x0\":\"b\",\"1\":\"c\",\"1\":\"d\",\"01\":\"e\",\"true\":\"f\",\
+               \"~\":\"g\",\"~\":\"h\",\"k\":\"i\"";
+    for (filter, removed) in [
+        (".m | omit([0x0])", "\"0x0\":\"a\","),
+        (".m | omit([\"0x0\"])", "\"0x0\":\"b\","),
+        (".m | omit([1])", "\"1\":\"d\","),
+        (".m | omit([\"1\"])", "\"1\":\"c\","),
+        // `01` and `true` are an `!!int` and a `!!bool` key: their strings match neither.
+        (".m | omit([\"true\", \"01\"])", ""),
+        (".m | omit([null])", "\"~\":\"h\","),
+        (".m | omit([\"~\"])", "\"~\":\"g\","),
+    ] {
+        let expected = format!("{{{}}}\n", all.replacen(removed, "", 1));
+        let got = run_yq_stdin(filter, doc, JSON)?;
+        assert_eq!(got, (expected, 0), "{filter}");
+    }
+    for (filter, expected) in [
+        (
+            ".m | omit([01, true])",
+            "{\"0x0\":\"a\",\"0x0\":\"b\",\"1\":\"c\",\"1\":\"d\",\"~\":\"g\",\"~\":\"h\",\"k\":\"i\"}\n",
+        ),
+        (
+            ".m | omit([1 + 0, \"k\"])",
+            "{\"0x0\":\"a\",\"0x0\":\"b\",\"1\":\"c\",\"01\":\"e\",\"true\":\"f\",\"~\":\"g\",\"~\":\"h\"}\n",
+        ),
+        (".m | pick([0x0])", "{\"0x0\":\"a\"}\n"),
+        (".m | pick([\"0x0\", 1])", "{\"0x0\":\"b\",\"1\":\"d\"}\n"),
+        (".m | pick([1, \"1\", 1])", "{\"1\":\"d\",\"1\":\"c\",\"1\":\"d\"}\n"),
+        (".m | pick([null, \"~\"])", "{\"~\":\"h\",\"~\":\"g\"}\n"),
+    ] {
+        let got = run_yq_stdin(filter, doc, JSON)?;
+        assert_eq!(got, (expected.to_string(), 0), "{filter}");
+    }
+    Ok(())
+}
+
+/// The YAML route that keeps the document's comments and quoting (#6906) uses the same rule.
+#[test]
+fn the_comment_keeping_route_matches_the_same_way_8262() -> Result<()> {
+    let doc = "0x0: a # ca\n\"0x0\": b\n1: c # cc\nk: d\n";
+    for (filter, expected) in [
+        ("omit([0x0])", "\"0x0\": b\n1: c # cc\nk: d\n"),
+        ("omit([\"0x0\"])", "0x0: a # ca\n1: c # cc\nk: d\n"),
+        ("omit([1, \"k\"])", "0x0: a # ca\n\"0x0\": b\n"),
+        ("omit([\"1\"])", "0x0: a # ca\n\"0x0\": b\n1: c # cc\nk: d\n"),
+        ("pick([1, \"k\"])", "1: c # cc\nk: d\n"),
+    ] {
+        let got = run_yq_stdin(filter, doc, &[])?;
+        assert_eq!(got, (expected.to_string(), 0), "{filter}");
+    }
+    Ok(())
+}
+
+#[test]
+fn in_place_8262() -> Result<()> {
+    let mut file = NamedTempFile::new()?;
+    write!(file, "m:\n  0x0: a # keep\n  \"0x0\": b\n  1: c\n")?;
+    let output = Command::new(env!("CARGO_BIN_EXE_succinctly"))
+        .args(["yq", "-i", "omit([\"x\"]) | .m |= omit([\"0x0\"])"])
+        .arg(file.path())
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(file.path())?,
+        "m:\n  0x0: a # keep\n  1: c\n"
+    );
+    Ok(())
+}

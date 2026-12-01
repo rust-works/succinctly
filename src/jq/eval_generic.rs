@@ -44040,11 +44040,14 @@ fn yq_keyed_arg_nodes<S: EvalSemantics, V: DocumentValue>(
     result: GenericResult<V>,
 ) -> Result<Option<Vec<Option<crate::jq::YqScalarNode<'static>>>>, Control> {
     use crate::jq::YqScalarNode;
-    let owned_nodes = |items: &[OwnedValue]| {
-        items
-            .iter()
-            .map(|item| YqScalarNode::of_owned(item).map(YqScalarNode::into_owned))
-            .collect::<Vec<_>>()
+    let owned_nodes = |list: &OwnedValue| match list {
+        OwnedValue::Array(items) => Some(
+            items
+                .iter()
+                .map(|item| YqScalarNode::of_owned(item).map(YqScalarNode::into_owned))
+                .collect::<Vec<_>>(),
+        ),
+        _ => None,
     };
     let cursor_nodes = |cursors: &[V::Cursor]| {
         cursors
@@ -44090,20 +44093,15 @@ fn yq_keyed_arg_nodes<S: EvalSemantics, V: DocumentValue>(
             .materialize_lazy_checked::<S>()
             .map_err(Control::Error)?
         {
-            GenericResult::One(v) => match to_owned::<S, _>(&v).map_err(Control::Error)? {
-                OwnedValue::Array(items) => Some(owned_nodes(&items)),
-                _ => None,
+            GenericResult::One(v) => owned_nodes(&to_owned::<S, _>(&v).map_err(Control::Error)?),
+            GenericResult::Many(vs) => match vs.first() {
+                Some(v) => owned_nodes(&to_owned::<S, _>(v).map_err(Control::Error)?),
+                None => None,
             },
-            GenericResult::Many(vs) => match vs.first().map(to_owned::<S, _>).transpose() {
-                Ok(Some(OwnedValue::Array(items))) => Some(owned_nodes(&items)),
-                Ok(_) => None,
-                Err(e) => return Err(Control::Error(e)),
-            },
-            GenericResult::Owned(OwnedValue::Array(items)) => Some(owned_nodes(&items)),
-            GenericResult::ManyOwned(vs) | GenericResult::Partial(vs, _) => match vs.first() {
-                Some(OwnedValue::Array(items)) => Some(owned_nodes(items)),
-                _ => None,
-            },
+            GenericResult::Owned(list) => owned_nodes(&list),
+            GenericResult::ManyOwned(vs) | GenericResult::Partial(vs, _) => {
+                vs.first().and_then(owned_nodes)
+            }
             GenericResult::Error(e) => return Err(Control::Error(e)),
             GenericResult::Break(label) => return Err(Control::Break(label)),
             GenericResult::Halt(code) => return Err(Control::Halt(code)),
