@@ -6374,21 +6374,9 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
                 let Some(head) = yq_empty_context_reemit_in(stage, scope) else {
                     continue;
                 };
-                // #8053: a dotless bracket after the candidate reads its keys over the
-                // candidate's own context. Splatting it is that context's answer only where it is
-                // known to be empty; an operand that only came up empty may have had nodes, whose
-                // keys found nothing (`({"a": 1})[0]` is `null` in yq), so it declines. A splat
-                // that answers nothing leaves the next candidate to re-emit.
-                if stages
-                    .get(i + 1)
-                    .is_some_and(|next| next.yq_dotless_bracket().is_some())
-                {
-                    if !scope.input_empty {
-                        return None;
-                    }
-                    if yq_dotless_splat_is_empty(&head, &stages[i + 1..]) {
-                        continue;
-                    }
+                // #8053: a splat that answers nothing leaves the next candidate to re-emit.
+                if scope.input_empty && yq_dotless_splat_is_empty(&head, &stages[i + 1..]) {
+                    continue;
                 }
                 found = Some((i, head));
                 break;
@@ -6397,12 +6385,25 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
             // #8034's postfix rule inside a rewrite: a postfix index is part of the term in yq, so
             // a candidate that reads path context declines when a navigation follows it
             // (`select(false) | (. as $y | [key][0])` is nothing in yq), as
-            // [`yq_reemit_after_empty_stage_as`] declines it among a body's own stages. A dotless
-            // bracket is no such navigation: it splats (#8053, [`yq_reemit_rest`]).
+            // [`yq_reemit_after_empty_stage_as`] declines it among a body's own stages. Over a
+            // context known to be empty a dotless bracket is no such navigation: it splats (#8053,
+            // [`yq_reemit_rest`]).
             if needs_path_context_outside_errors(&stages[at])
-                && stages[at + 1..].iter().any(yq_stage_navigates)
+                && stages[at + 1..].iter().any(|stage| {
+                    let bracket = stage.yq_dotless_bracket().filter(|_| !scope.input_empty);
+                    yq_stage_navigates(bracket.unwrap_or(stage))
+                })
             {
                 return None;
+            }
+            // #8053: a dotless bracket after the candidate reads its keys over the candidate's
+            // own context, so it splats only where that context is known to be empty. An operand
+            // that only came up empty may have had nodes whose keys found nothing
+            // (`({"a": 1})[0]` is `null` in yq), and keeps its brackets as written.
+            if !scope.input_empty {
+                let mut rewritten = vec![head];
+                rewritten.extend(stages[at + 1..].iter().cloned());
+                return Some(Expr::pipe(rewritten));
             }
             Some(Expr::pipe(yq_reemit_rest(head, &stages[at + 1..])))
         }
@@ -6748,14 +6749,22 @@ fn dotless_bracket_slices(bracket: &Expr) -> bool {
 }
 
 /// Whether [`yq_reemit_rest`] splats `head` into nothing (#8053): a dotless bracket that is no
-/// slice follows it, and it is a collection, which the rewrite always empties (`[]`), a literal,
-/// whose splat is nothing, or a union or a binding that answers only such. Any other head may hold
-/// members (`{"a": 1}`, `$v`).
+/// slice follows it, and it is a collection, which the rewrite always empties (`[]`), an empty
+/// object, a literal or a variable whose value is a scalar or an empty container, whose splat is
+/// nothing, or a union or a binding that answers only such. Any other head may hold members
+/// (`{"a": 1}`, `[5, 6] as $v | $v`).
 fn yq_dotless_splat_is_empty(head: &Expr, after: &[Expr]) -> bool {
     fn holds_nothing(head: &Expr) -> bool {
         match unwrap_paren(head) {
             Expr::Array(body) => matches!(&**body, Expr::Comma(branches) if branches.is_empty()),
+            Expr::Object(entries) => entries.is_empty(),
             Expr::Literal(_) => true,
+            // A variable bound outside the stage, by its value (#8112).
+            Expr::TrackedVar(tracked) => match &tracked.value {
+                OwnedValue::Array(items) => items.is_empty(),
+                OwnedValue::Object(map) => map.is_empty(),
+                _ => true,
+            },
             Expr::Comma(branches) => branches.iter().all(holds_nothing),
             // A binding's rewrite answers what its body does (`(1 as $x | [$x])[0]`).
             Expr::As { body, .. } => holds_nothing(body),

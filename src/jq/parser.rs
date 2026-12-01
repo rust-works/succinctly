@@ -3407,10 +3407,15 @@ fn yq_var_stage_once(stages: Vec<Expr>, env_args_pseudo: bool) -> Expr {
     // #8053: a dotless bracket after the once-stage (`$v[0]`) reads its keys over the stage's
     // context, which yq splats when that is empty (`select(false) | $v[0]` is every member of
     // `$v`). So the stage stands after a context that is empty when the prefix answers nothing,
-    // `true` once otherwise, and the empty-stage rule answers the empty one.
+    // `true` once otherwise, and the empty-stage rule answers the empty one. A slice slices `$v`
+    // either way.
     let dotless = rest
         .get(1)
-        .is_some_and(|next| next.yq_dotless_bracket().is_some());
+        .and_then(Expr::yq_dotless_bracket)
+        .is_some_and(|bracket| {
+            !matches!(bracket, Expr::Slice { .. })
+                && !matches!(bracket, Expr::Optional(inner) if matches!(**inner, Expr::Slice { .. }))
+        });
     out.push(Expr::Reduce {
         input: Box::new(yq_var_stage_once(prefix, env_args_pseudo)),
         patterns: vec![Pattern::Var("_".to_string())],
