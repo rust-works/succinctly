@@ -166,6 +166,9 @@ A `load("f.yaml")` of a literal name keeps what the loaded file says about its n
 `load` itself, `. * load(..)`, `. + load(..)`, `. *= load(..)`, `. += load(..)`, `.a.b = load(..)` and navigation after it are replayed with the file's comment tree (`load_document_pair`), with a file input and under `-n`, and the replay is used only when its value is the evaluator's.
 Still the old output, with no comments: a file whose `---` line carries a comment (yq makes it the first node's head comment), a file whose header a blank line detaches, a `load` inside a construction (`{"a": load("f.yaml")}`, `[load("f.yaml")]`) or after a write (`load("f.yaml") | del(.a)`, `sort_keys`), a `.json` file, and a non-literal file name.
 Two differences remain where the replay does run: yq prints an anchored flow collection that a merge copies in block style, and keeps a blank line between a document's last block scalar and its foot comment.
+A write or a merge into what `load` read is not replayed where the file holds an alias ([#8273](https://github.com/rust-works/succinctly/issues/8273)), so that result prints in block style without the file's anchors: `load("f.yaml") | .c = 2` over `b: &a 1` / `c: *a` prints `b: 1` / `c: 2`, where yq prints `b: &a 1` / `c: 2`.
+The loaded document is an owned copy here, so a write through an alias does not reach its anchor as it does in yq: `load("f.yaml") | .b = 2` is `b: 2` / `c: 1` here and `b: &a 2` / `c: *a` (both 2) in yq.
+A replayed tree keeps an alias only where it reads back as the value printed at it, in the order the keys are written (`-S` included), so the loaded file's `&a` that shadows the input's for a later `q: *a` (`.x = load("f.yaml")` over `p: &a 9` / `x: 0` / `q: *a`) prints `q: 9`, where yq prints `q: *a`, which reads back as the loaded value.
 
 The same soundness gate also governs `.c = .b`-style plain assignments
 (split out of #1351 as [#2497](https://github.com/rust-works/succinctly/issues/2497)):

@@ -17872,11 +17872,13 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             && matches!(results[0], OwnedValue::Array(_) | OwnedValue::Object(_))
             && reshape_presentation::needed(&program.expr))
         .then(|| {
+            // patchcov: coverage tolerate reason="unreachable: run_yq_inner clears args.null_input before this branch (#7052: -n runs as an empty stdin); only the call's formatting changed when trace took sort_keys (#8273)"
             reshape_presentation::trace(
                 &program.expr,
                 &(OwnedValue::Null, CommentTree::empty()),
                 output_config.sort_keys,
             )
+            // patchcov: coverage end
         })
         .flatten()
         .filter(|(traced, _)| *traced == results[0])
