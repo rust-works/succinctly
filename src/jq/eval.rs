@@ -79355,7 +79355,7 @@ fn yq_fold_target_literal(value: &Expr) -> bool {
 /// Admit `program`'s fold as a write target until the returned guard is dropped (#8057).
 ///
 /// The yq driver enters it for a run that reads exactly one document from one source, where the
-/// program is `del(F)` or `F = LITERAL` for a fold `F` (see [`resolve_yq_fold_node`]). Every
+/// program is `del(F)` or `F = LITERAL` for a fold `F` (see `resolve_yq_fold_node`). Every
 /// other fold, and every fold outside the scope, keeps the answer it had. The fold is matched
 /// by its text, not its address, since the driver runs a copy of the program; no fold inside
 /// `F` can equal `F`, so only the whole target matches.
