@@ -86275,9 +86275,12 @@ fn yq_del_target_answers<S: EvalSemantics>(target: &Expr, input: &OwnedValue) ->
     if super::eval_generic::update_order_is_seen(target) {
         return None;
     }
+    // Collected, so the target's own pipe runs as a stage of one, where the evaluator applies yq's
+    // empty-context rule (#6943): a bare top-level pipe does not re-emit its constant.
+    let collected = Expr::Array(Box::new(target.clone()));
     let mut seen = false;
-    let flow = eval_each_owned::<S>(target, input, false, Reentry::Proven, &mut |_| {
-        seen = true;
+    let flow = eval_each_owned::<S>(&collected, input, false, Reentry::Proven, &mut |value| {
+        seen = matches!(&value, OwnedValue::Array(items) if !items.is_empty());
         Demand::Stop
     });
     (!matches!(flow, Flow::Escaped(_))).then_some(seen)
