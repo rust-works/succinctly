@@ -83343,7 +83343,7 @@ fn resolve_index_expr_sink<'a, S: EvalSemantics>(
             // otherwise gets (#4360) must not hide that refusal.
             if S::TAG == EvalTag::Yq
                 && !(trackable && *branch_trackable)
-                && matches!(target_value, OwnedValue::Array(_))
+                && matches!(&**target_value, OwnedValue::Array(_))
                 && !is_yq_array_index_text(k)
             {
                 escape!(EvalError::cannot_index("array", k).into());
