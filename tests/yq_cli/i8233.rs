@@ -65,6 +65,18 @@ const FROM_THE_END: &[(&str, &str, &str)] = &[
         "(.c[-1].x, .c[0].x) |= error(.)",
         "1",
     ),
+    // An index from the end below another index, and a field below it that the left side creates
+    // where the document holds `null`.
+    (
+        "c: [[1, 2], [3]]\n",
+        "(.c[1][0], .c[0][-1]) |= error(.)",
+        "2",
+    ),
+    (
+        "c: [[1], [2, null]]\n",
+        "(.c[0][0], .c[1][-1].x) |= error(path | join(\".\"))",
+        "c.1.1.x",
+    ),
     // Each document is its own run.
     (
         "c: [1, 2]\n---\nc: [3, 4]\n",
