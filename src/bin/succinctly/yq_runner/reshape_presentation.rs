@@ -1196,9 +1196,9 @@ fn file_index_test(condition: &Expr) -> Option<usize> {
 /// The replay of `expr` over `input`, or `None` where it is not followed. Each `*alias` mark of
 /// the tree it gives reads back as the value printed at it (#8273): one that would not, in the
 /// order the emitter writes the keys (`sort_keys`), is dropped by the rules of
-/// `enforce_anchor_soundness`, so the node prints as its value. A write or a merge into what
-/// `load` read (`load("f") | .c = 2` over `b: &a 1` / `c: *a`) is not replayed where the tree
-/// holds an alias.
+/// `enforce_anchor_soundness`, so the node prints as its value. A write after `load` that replaced
+/// the node an alias stood on (`load("f") | .c = 2` over `b: &a 1` / `c: *a`) leaves the mark in the
+/// tree, and the caller runs that pass only for an input document with aliases of its own.
 pub(super) fn trace(
     expr: &Expr,
     input: &ResultWithComments,
@@ -1206,11 +1206,6 @@ pub(super) fn trace(
 ) -> Option<ResultWithComments> {
     let (value, mut tree) = trace_at_depth(expr, input, 0)?;
     if holds_alias(&tree) {
-        // A loaded node is an owned copy, so a write or a merge into it does not follow an alias
-        // to its anchor as yq's does: its aliases are not kept, even where they would read back.
-        if writes_into_load(expr) {
-            return None;
-        }
         super::enforce_anchor_soundness(&value, &mut tree, sort_keys);
     }
     Some((value, tree))
@@ -1226,27 +1221,6 @@ fn holds_alias(tree: &CommentTree) -> bool {
                 .iter()
                 .any(|(key, field)| tree.key_alias(key).is_some() || holds_alias(field)),
         }
-}
-
-/// Whether `expr` reads a file with `load` and writes or merges into what it read (#8273):
-/// `load("f") | .c = 2`, `load("f") * {"c": 2}`, `.a = load("f") | .a.c = 2`. A write or a merge
-/// whose right side is the one `load` (`.a = load("f")`, `. * load("f")`, `. *= load("f")`) places
-/// the loaded node whole, so its aliases still name anchors of the same copy.
-fn writes_into_load(expr: &Expr) -> bool {
-    let mut loads = 0;
-    succinctly::jq::walk::any_subexpr(expr, &mut |e| {
-        loads += usize::from(matches!(e, Expr::Builtin(Builtin::Load(..))));
-        false
-    });
-    let places = |value: &Expr| loads == 1 && is_load(value);
-    loads > 0
-        && succinctly::jq::walk::any_subexpr(expr, &mut |e| match e {
-            Expr::Assign { value, .. }
-            | Expr::CompoundAssign { value, .. }
-            | Expr::Arithmetic { right: value, .. } => !places(value),
-            Expr::Update { .. } | Expr::MetaAssign { .. } => true,
-            _ => false,
-        })
 }
 
 /// Whether `expr` is an entries operator applied to the whole document: `to_entries`, `from_entries`,
