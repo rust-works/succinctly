@@ -746,8 +746,14 @@ struct Vm<'c, 'e> {
     /// the memory bound's, not the budget's.
     memory_over: bool,
     /// The entries past [`FREE_ENTRIES`] of the arrays the run's collectors hold, charged against
-    /// [`Limits::collected`] in code that tracks paths ([`Vm::charge_collected`], #8241).
+    /// [`Limits::collected`] in code that tracks paths ([`Vm::charge_collected`], #8241): the sum
+    /// of `charges`, and 0 exactly when it is empty.
     collected: usize,
+    /// Each charged collector's slot ([`Vm::slots`]' index) and what it holds of `collected`. A
+    /// collector's charge leaves with it: when `LOAD_ACC` hands its array on, when `NEW_ACC`
+    /// starts another collector in its slot, and, before the bound refuses, when an error, a `?`
+    /// or a `break` has left it or its frame has returned ([`Vm::drop_dead_charges`]).
+    charges: Vec<(usize, usize)>,
     /// The CPU's counter when this machine was made ([`ticks::now`]), so that the run's first
     /// read of the clock can tell a first leaf that ran a period from a short run.
     #[cfg(feature = "std")]
@@ -1147,6 +1153,7 @@ impl<'c, 'e> Vm<'c, 'e> {
             sampler: spare.sampler,
             memory_over: false,
             collected: 0,
+            charges: Vec::new(),
             #[cfg(feature = "std")]
             made: ticks::now(),
             #[cfg(test)]
@@ -1511,7 +1518,7 @@ impl<'c, 'e> Vm<'c, 'e> {
         if self.code.tracks {
             if let OwnedValue::Array(items) = &value {
                 if items.len() > FREE_ENTRIES {
-                    self.charge_collected(items)?;
+                    self.charge_collected(at, items)?;
                 }
             }
         }
@@ -1536,9 +1543,10 @@ impl<'c, 'e> Vm<'c, 'e> {
         Ok(())
     }
 
-    /// Charge `items`, an array of more than [`FREE_ENTRIES`] entries a collector takes in code
-    /// that tracks paths, to [`Limits::collected`] (#8241), or refuse it as past the memory limit
-    /// ([`memory_refusal`]): an array another value shares holds nothing new and is not charged.
+    /// Charge `items`, an array of more than [`FREE_ENTRIES`] entries the collector in slot `at`
+    /// takes in code that tracks paths, to [`Limits::collected`] (#8241), or refuse it as past the
+    /// memory limit ([`memory_refusal`]): an array another value shares holds nothing new and is
+    /// not charged.
     ///
     /// A path walk with no end (`[path(recurse(.a))]`) outputs paths a key longer each time, so
     /// its collector holds O(n²) keys after n outputs, which the byte budget never sees and the
@@ -1546,35 +1554,73 @@ impl<'c, 'e> Vm<'c, 'e> {
     /// 2.2 GB, where the shipped `recurse` refuses the same walk (`recurse: maximum nodes
     /// exceeded`); jq 1.7.1 runs until its allocation fails. Only the entries past the 64th count,
     /// so a collector of the paths of a real document is charged nothing, whatever their number.
+    /// The bound is on what the open collectors hold together: before refusing, the charges of
+    /// collectors that are no longer open are dropped ([`Vm::drop_dead_charges`]).
     #[cold]
     #[inline(never)]
-    fn charge_collected(&mut self, items: &ArrayVec) -> Result<(), Raise> {
+    fn charge_collected(&mut self, at: usize, items: &ArrayVec) -> Result<(), Raise> {
         if items.is_shared() {
             return Ok(());
         }
-        self.collected = self.collected.saturating_add(items.len() - FREE_ENTRIES);
+        let charge = items.len() - FREE_ENTRIES;
+        match self.charges.iter_mut().rev().find(|(slot, _)| *slot == at) {
+            Some((_, held)) => *held = held.saturating_add(charge),
+            None => {
+                if self.charges.try_reserve(1).is_err() {
+                    return Err(memory_refusal());
+                }
+                self.charges.push((at, charge));
+            }
+        }
+        self.collected = self.collected.saturating_add(charge);
         if self.collected > self.limits.collected {
-            return Err(memory_refusal());
+            self.drop_dead_charges();
+            if self.collected > self.limits.collected {
+                return Err(memory_refusal());
+            }
         }
         Ok(())
     }
 
-    /// Give back what [`Vm::charge_collected`] charged for `items`, a collector's arrays, as
-    /// `LOAD_ACC` hands them on: one collector's charge does not outlive it, so a run that collects
-    /// many times holds the whole bound each time. An array charged was not shared when it was
-    /// appended, and nothing has read the collector since, so it is still not shared. One that was
-    /// shared then and is no longer is given back too; the saturating count then reads less than
-    /// the open collectors hold, which only weakens the bound.
+    /// Drop the charge of the collector in slot `at`, which is handed on (`LOAD_ACC`) or replaced
+    /// (`NEW_ACC`), if it has one.
     #[cold]
     #[inline(never)]
-    fn release_collected(&mut self, items: &[OwnedValue]) {
-        for item in items {
-            if let OwnedValue::Array(entries) = item {
-                if entries.len() > FREE_ENTRIES && !entries.is_shared() {
-                    self.collected = self.collected.saturating_sub(entries.len() - FREE_ENTRIES);
+    fn drop_charge(&mut self, at: usize) {
+        if let Some(i) = self.charges.iter().rposition(|(slot, _)| *slot == at) {
+            let (_, held) = self.charges.swap_remove(i);
+            self.collected = self.collected.saturating_sub(held);
+        }
+    }
+
+    /// Drop the charges of collectors that are no longer open: an error, a `?` or a `break` left
+    /// them, or their frame returned, with no `LOAD_ACC` or `NEW_ACC` in their slot since. A
+    /// `[...]` is open while the fork point that resumes its `LOAD_ACC` is on the stack (no dead
+    /// fork point is one, [`Vm::drop_dead_forks`]), so the charges kept are those of the slots
+    /// such fork points name. A collector left in a live slot still holds its arrays until the next
+    /// one starts there, but jq frees them as it unwinds, and the bound stands in for jq's memory.
+    #[cold]
+    #[inline(never)]
+    fn drop_dead_charges(&mut self) {
+        let mut open = Vec::new();
+        for fork in &self.forks {
+            if let Kind::Branch(at) = fork.kind {
+                if let Insn::LoadAcc(s) = self.code.insns[at] {
+                    let base = usize::try_from(fork.frames.0)
+                        .ok()
+                        .and_then(|f| self.frames.data.get(f))
+                        .map(|block| block.value.base as usize);
+                    if let Some(base) = base {
+                        if open.try_reserve(1).is_err() {
+                            return;
+                        }
+                        open.push(base + s as usize);
+                    }
                 }
             }
         }
+        self.charges.retain(|(at, _)| open.contains(at));
+        self.collected = self.charges.iter().map(|(_, held)| *held).sum();
     }
 
     /// Whether the process has room, under [`Limits::memory`]'s limit, for a vector of `old`
@@ -2062,6 +2108,9 @@ impl<'c, 'e> Vm<'c, 'e> {
             }
             Insn::NewAcc(s) => {
                 let at = self.slot_at(0, *s);
+                if self.collected != 0 {
+                    self.drop_charge(at);
+                }
                 self.slots[at] = Slot::Acc(Vec::new());
             }
             Insn::Append(s) => {
@@ -2077,7 +2126,7 @@ impl<'c, 'e> Vm<'c, 'e> {
                     _ => Vec::new(),
                 };
                 if self.collected != 0 {
-                    self.release_collected(&items);
+                    self.drop_charge(at);
                 }
                 self.push(OwnedValue::Array(items.into()))?;
             }
@@ -3306,8 +3355,8 @@ pub(super) fn set_switched_on(on: bool) {
 }
 
 /// The entries past [`FREE_ENTRIES`] a run's collectors may hold in code that tracks paths
-/// ([`Limits::collected`]): [`COLLECTED_ENTRIES`] unless a caller set fewer
-/// ([`super::set_call_machine_collected_entries`]), for the tests that drive the bound without
+/// ([`Limits::collected`]): [`COLLECTED_ENTRIES`] unless a caller set another number
+/// ([`super::set_call_machine_collected_entries`]), as the tests do to drive the bound without
 /// filling gigabytes.
 static COLLECTED: AtomicUsize = AtomicUsize::new(COLLECTED_ENTRIES);
 

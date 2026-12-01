@@ -105,6 +105,44 @@ fn the_collected_bound_falls_where_the_charge_says_8241() -> Result<()> {
     Ok(())
 }
 
+/// A collector an error, a `?` or a `break` leaves gives its charge back, so a loop of them holds
+/// one collection's charge, not the sum: each array of 100 entries is charged 36 against a bound
+/// of 50, where two charges held at once would be refused. Each row answers as jq 1.7.1 does
+/// (and `SUCCINCTLY_CALL_MACHINE=0`); the review of PR #8260 found each refused before the fix.
+#[test]
+fn a_collector_left_by_an_error_or_a_break_gives_its_charge_back_8241() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    const P: &str = "[paths] as $p | ";
+    for (program, want) in [
+        (
+            r#"[range(700) | try ([([range(100)] | r), error("x")]) catch 0] | length"#,
+            "700\n",
+        ),
+        (
+            r#"[range(300) | [range(4) as $i | [range(100)] | if $i == 1 then error("bad") else r end]?] | length"#,
+            "0\n",
+        ),
+        (
+            "[range(700) | label $f | [([range(100)] | r), break $f]] | length",
+            "0\n",
+        ),
+        (
+            r#"([range(400) | try ([([range(100)] | r), error("x")]) catch 0] | length), ([range(400) | try ([([range(100)] | r), error("x")]) catch 0] | length)"#,
+            "400\n400\n",
+        ),
+    ] {
+        let program = format!("{R}{P}{program}");
+        let (out, err, code, decisions) = run(&program, Some("50"), dir.path())?;
+        assert_eq!(
+            (out.as_str(), err.as_str(), code),
+            (want, "", 0),
+            "{program}"
+        );
+        assert_eq!(decisions, "taken\n", "{program}");
+    }
+    Ok(())
+}
+
 /// A value of the override that is not a number is warned about, and the shipped bound applies.
 #[test]
 fn a_collected_bound_that_is_not_a_number_is_warned_about_8241() -> Result<()> {

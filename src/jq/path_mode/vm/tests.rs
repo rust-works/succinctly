@@ -3148,6 +3148,74 @@ fn the_collected_bound_charges_only_new_arrays_in_path_code_8241() {
     );
 }
 
+/// A collector's charge leaves with it, however it ends (#8241): one an error, a `?` or a
+/// `break` leaves is dropped when the next collector starts in its slot, and in any case before
+/// the bound refuses, once no fork point resumes its `LOAD_ACC`, so a loop of collectors that
+/// each end that way holds one collection's charge, not the sum. Each array of 100 entries is charged 36 against a bound of 50, so two charges held at
+/// once would be refused. `=0` and jq 1.7.1 answer each row as the machine does.
+#[test]
+fn a_collector_left_by_an_error_or_a_break_gives_its_charge_back_8241() {
+    let limits = Limits {
+        collected: 50,
+        ..SHIPPED
+    };
+    const D: &str = "def r: if false then r else . end; [path(recurse(.x; false))] as $p | ";
+    for (filter, want) in [
+        (
+            r#"[range(50) | try ([([range(100)] | r), error("x")]) catch 0] | length"#,
+            "50",
+        ),
+        (
+            r#"[range(50) | [range(4) as $i | [range(100)] | if $i == 1 then error("x") else r end]?] | length"#,
+            "0",
+        ),
+        (
+            "[range(50) | label $f | [([range(100)] | r), break $f]] | length",
+            "0",
+        ),
+        (
+            r#"[range(2) | [range(50) | try ([([range(100)] | r), error("x")]) catch 0] | length] | add"#,
+            "100",
+        ),
+        (
+            r#"def f: [([range(100)] | r), error("x")]; [range(50) | try f catch 0] | length"#,
+            "50",
+        ),
+        // Two loops whose collectors sit in different slots: the first loop's last collector,
+        // left by an error, is no longer open when the second loop's would pass the bound.
+        (
+            r#"([range(50) | try ([([range(100)] | r), error("x")]) catch 0] | length), ([range(50) | try ([([range(100)] | r), error("x")]) catch 0] | length)"#,
+            "50\n50",
+        ),
+        // Two definitions whose collectors sit in different slots of the same frame base: the
+        // one an error left is gone with its frame, so its charge is dropped before refusing.
+        (
+            r#"def g: [([range(100)] | r), error("x")]; def h: 1 as $a | 2 as $b | [([range(100)] | r), error("y")]; [range(50) | try (if . % 2 == 0 then g else h end) catch 0] | length"#,
+            "50",
+        ),
+        (
+            "[range(50) | first([([range(100)] | r)]) | length] | add",
+            "50",
+        ),
+    ] {
+        let filter = format!("{D}{filter}");
+        let want: Vec<&str> = want.split('\n').collect();
+        assert_eq!(machine_within(limits, &filter), ok(&want), "{filter}");
+    }
+    // A collector that holds both arrays at once is refused, and so is a collector open around
+    // another that holds one each: the charge is what the live collectors hold together.
+    let filter = format!("{D}[([range(100)] | r), ([range(100)] | r)] | length");
+    assert_eq!(
+        machine_within(limits, &filter),
+        refused(0, "memory limit exceeded")
+    );
+    let filter = format!("{D}[([range(100)] | r), ([([range(100)] | r)] | length)] | length");
+    assert_eq!(
+        machine_within(limits, &filter),
+        refused(0, "memory limit exceeded")
+    );
+}
+
 /// With a probe no loop is refused for its outputs: past the shipped output bound a loop answers
 /// as jq 1.7.1 answers it, and one that never ends meets its rounds; without one (a library
 /// caller that installs none), the shipped bound stands, so no run is unbounded (#8064).
