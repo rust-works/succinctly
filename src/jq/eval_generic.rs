@@ -25159,14 +25159,15 @@ fn eval_each_pipe_generic<S: EvalSemantics, V: DocumentValue>(
             }
             // A pipe nested as a stage (`.[] | (select(c) | 1)`) is the same evaluation as the
             // flat one in yq (its `|` only hands a node list on), so the emptiness is asked of the
-            // flat stages, not of the inner pipe once per node.
+            // flat stages, not of the inner pipe once per node. A dotless bracket keeps its mark
+            // (#8053).
             if tail
                 .stages()
                 .iter()
                 .any(|stage| matches!(unwrap_paren(stage), Expr::Pipe(_)))
             {
                 let mut flat: Vec<Expr> = Vec::new();
-                yq_flatten_pipe_stages(tail.stages(), &mut flat);
+                super::eval::yq_flatten_keeping_dotless(tail.stages(), &mut flat);
                 return match yq_reemit_stage::<S>(&flat) {
                     Some(at) => eval_yq_empty_context_pipe::<S, V>(
                         RestTail::unowned(&flat),
@@ -25426,10 +25427,9 @@ fn eval_yq_empty_context_pipe<S: EvalSemantics, V: DocumentValue>(
         if context_seen {
             continue;
         }
-        let mut stages = vec_with_capacity(exprs.len() - at);
-        stages.push(head);
-        stages.extend(exprs[at + 1..].iter().cloned());
-        return eval_each_generic::<S, V>(&Expr::pipe(stages), value, optional, cursor, sink);
+        // #8053: a dotless bracket after it splats (`yq_reemit_rest`).
+        let reemitted = Expr::pipe(super::eval::yq_reemit_rest(head, &exprs[at + 1..]));
+        return eval_each_generic::<S, V>(&reemitted, value, optional, cursor, sink);
     }
     flow
 }
@@ -27996,9 +27996,8 @@ fn reemit_over_empty_context_list<S: EvalSemantics, V: DocumentValue>(
         if !empty {
             continue;
         }
-        let mut reemitted: Vec<Expr> = vec_with_capacity(stages.len() - at);
-        reemitted.push(head);
-        reemitted.extend(stages[at + 1..].iter().cloned());
+        // #8053: a dotless bracket after it splats (`yq_reemit_rest`).
+        let reemitted = super::eval::yq_reemit_rest(head, &stages[at + 1..]);
         // The stage reads no input, so any node stands in for it.
         let stand_in = [YqContextItem::new(
             YqContextNode::Owned(OwnedValue::Null),
@@ -28411,8 +28410,9 @@ fn try_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
     if !yq_context_pipe_applies::<S>(exprs) {
         return None;
     }
+    // A dotless bracket keeps its mark for the empty-list rule (#8053).
     let mut flat: Vec<Expr> = Vec::new();
-    yq_flatten_pipe_stages(exprs, &mut flat);
+    super::eval::yq_flatten_keeping_dotless(exprs, &mut flat);
     // The cursor, when there is one, so a path-context stage downstream still
     // has a position to answer from.
     let root = YqContextItem::new(
@@ -43332,13 +43332,24 @@ fn path_context_resolve_constants<S: EvalSemantics>(
                 }
             }
         }
-        Expr::Pipe(exprs) => Expr::Pipe(
-            exprs
-                .iter()
-                .map(|e| path_context_resolve_constants::<S>(e, at))
-                .collect::<Result<Vec<_>, _>>()?
-                .into(),
-        ),
+        Expr::Pipe(exprs) => {
+            // #8053: the dotless brackets after a term that reads path context lose their mark,
+            // so the empty-stage rule, which no longer sees the read once it is a constant,
+            // declines the term as it did before (`.c | map(. = (select(false) | {"k": key}[0]))`
+            // is `[2,7]` in yq).
+            let mut after_read = false;
+            let mut rewritten = vec_with_capacity(exprs.len());
+            for e in &exprs[..] {
+                match e.yq_dotless_bracket() {
+                    Some(bracket) if after_read => rewritten.push(bracket.clone()),
+                    _ => {
+                        after_read = super::eval::needs_path_context_outside_errors(e);
+                        rewritten.push(path_context_resolve_constants::<S>(e, at)?);
+                    }
+                }
+            }
+            Expr::Pipe(rewritten.into())
+        }
         Expr::Limit { n, expr } => Expr::Limit {
             n: boxed(n)?,
             expr: boxed(expr)?,

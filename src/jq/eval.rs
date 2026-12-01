@@ -6382,22 +6382,42 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
             })
         }
         Expr::Pipe(stages) => {
-            let (at, head) = stages
-                .iter()
-                .enumerate()
-                .find_map(|(i, stage)| Some((i, yq_empty_context_reemit_in(stage, scope)?)))?;
+            let mut found = None;
+            for (i, stage) in stages.iter().enumerate() {
+                let Some(head) = yq_empty_context_reemit_in(stage, scope) else {
+                    continue;
+                };
+                // #8053: a splat that answers nothing leaves the next candidate to re-emit.
+                if scope.input_empty && yq_dotless_splat_is_empty(&head, &stages[i + 1..]) {
+                    continue;
+                }
+                found = Some((i, head));
+                break;
+            }
+            let (at, head) = found?;
             // #8034's postfix rule inside a rewrite: a postfix index is part of the term in yq, so
             // a candidate that reads path context declines when a navigation follows it
             // (`select(false) | (. as $y | [key][0])` is nothing in yq), as
-            // [`yq_reemit_after_empty_stage_as`] declines it among a body's own stages.
+            // [`yq_reemit_after_empty_stage_as`] declines it among a body's own stages. A dotless
+            // bracket (#8053) counts too: the decline keeps main's answer, which matches yq on a
+            // position (`.c | map(. = (select(false) | {"k": key}[0]))` is `[2,7]` in yq).
             if needs_path_context_outside_errors(&stages[at])
-                && stages[at + 1..].iter().any(yq_stage_navigates)
+                && stages[at + 1..]
+                    .iter()
+                    .any(yq_stage_navigates_through_marks)
             {
                 return None;
             }
-            let mut rewritten = vec![head];
-            rewritten.extend(stages[at + 1..].iter().cloned());
-            Some(Expr::pipe(rewritten))
+            // #8053: a dotless bracket after the candidate reads its keys over the candidate's
+            // own context, so it splats only where that context is known to be empty. An operand
+            // that only came up empty may have had nodes whose keys found nothing
+            // (`({"a": 1})[0]` is `null` in yq), and keeps its brackets as written.
+            if !scope.input_empty {
+                let mut rewritten = vec![head];
+                rewritten.extend(stages[at + 1..].iter().cloned());
+                return Some(Expr::pipe(rewritten));
+            }
+            Some(Expr::pipe(yq_reemit_rest(head, &stages[at + 1..])))
         }
         // #8075: yq's `withDateTimeFormat` (`operator_datetime.go`, v4.53.3) reads the layout over
         // the context it is handed, then evaluates the body over that same context, so over an
@@ -6639,11 +6659,12 @@ fn yq_reemit_after_empty_stage_as(
     else {
         return None; // patchcov: coverage tolerate-line reason="defensive: `written` is a pipe (`yq_pipe_may_reemit`), and positioning rewrites a pipe's stages in place, never the pipe away"
     };
-    // A pipe nested as a stage is the same evaluation as the flat one in yq.
+    // A pipe nested as a stage is the same evaluation as the flat one in yq. A dotless bracket
+    // keeps its mark, so the rewrite can tell it from `| .[0]` (#8053).
     let mut flat: Vec<Expr> = Vec::new();
-    super::eval_generic::yq_flatten_pipe_stages(stages, &mut flat);
+    yq_flatten_keeping_dotless(stages, &mut flat);
     let mut written_flat: Vec<Expr> = Vec::new();
-    super::eval_generic::yq_flatten_pipe_stages(written_stages, &mut written_flat);
+    yq_flatten_keeping_dotless(written_stages, &mut written_flat);
     if written_flat.len() != flat.len() {
         return None; // patchcov: coverage tolerate-line reason="defensive: positioning rewrites each stage in place, so the two flat pipes line up stage for stage"
     }
@@ -6669,23 +6690,120 @@ fn yq_reemit_after_empty_stage_as(
             return None;
         }
         // A postfix index is part of the term in yq, so `select(false) | [key][0]` is nothing there
-        // and not `[] | .[0]`; the parser spells it as a pipe stage, so a candidate that reads path
-        // context declines when a navigation follows it, as it did before #8034 (an explicit
-        // `[key] | .[0]`, which yq answers `null`, declines with it: the two parse alike).
+        // and not `[] | .[0]`; a candidate that reads path context declines when a navigation
+        // follows it, as it did before #8034 (an explicit `[key] | .[0]`, which yq answers `null`,
+        // declines with it). A dotless bracket the parser marked (#8053) counts as one here, so
+        // such a candidate keeps main's answer, which is yq's on a position.
         if needs_path_context_outside_errors(&written_flat[at])
-            && written_flat[at + 1..].iter().any(yq_stage_navigates)
+            && written_flat[at + 1..]
+                .iter()
+                .any(yq_stage_navigates_through_marks)
         {
             return None;
+        }
+        // #8053: a splat that answers nothing leaves the next candidate to re-emit
+        // (`select(false) | [1][0] | 3` is `3`).
+        if yq_dotless_splat_is_empty(&head, &written_flat[at + 1..]) {
+            continue;
         }
         if prefix_matched(&Expr::pipe(flat[..at].to_vec()))? {
             continue;
         }
-        let mut rest = vec_with_capacity(flat.len() - at);
-        rest.push(head);
-        rest.extend(written_flat[at + 1..].iter().cloned());
-        return Some(Expr::pipe(rest));
+        return Some(Expr::pipe(yq_reemit_rest(head, &written_flat[at + 1..])));
     }
     None
+}
+
+/// [`super::eval_generic::yq_flatten_pipe_stages`], keeping each dotless bracket the parser marked
+/// (#8053, [`Expr::yq_dotless_bracket`]) as the stage it is instead of flattening its pipe away.
+pub(crate) fn yq_flatten_keeping_dotless(stages: &[Expr], out: &mut Vec<Expr>) {
+    for stage in stages {
+        match unwrap_paren(stage) {
+            marked if marked.yq_dotless_bracket().is_some() => out.push(marked.clone()),
+            Expr::Pipe(inner) => yq_flatten_keeping_dotless(inner, out),
+            other => out.push(other.clone()),
+        }
+    }
+}
+
+/// The stages a re-emitted candidate `head` and the stages `after` it run as over an empty context
+/// (#6943). The dotless brackets right after it (`[1][0]`, `$v[0]`, the parser marks them,
+/// [`Expr::yq_dotless_bracket`]) are yq's `TRAVERSE_ARRAY` on the term, whose keys are read over
+/// that same empty context and so are none: yq splats the term's answer there
+/// (`select(false) | [1][0]` is nothing, `[5, 6] as $v | select(false) | $v[0]` is `5`, `6`), and
+/// a splat of a scalar is nothing. A slice still slices it (`[1, 2][1:]` is `[]`), as
+/// `sliceArrayOperator` reads its bounds over each node. Any other stage runs as written, the
+/// brackets after a `.` step included (`[1].[0]` is `null`).
+pub(crate) fn yq_reemit_rest(head: Expr, after: &[Expr]) -> Vec<Expr> {
+    let mut rest = vec_with_capacity(after.len() + 1);
+    rest.push(head);
+    // On a write's right side the brackets stay as written: a splat there can leave or drop a
+    // value that main wrote, and the written bytes may move only toward yq.
+    if yq_write_rhs::active() {
+        rest.extend(after.iter().cloned());
+        return rest;
+    }
+    let mut tail = after;
+    while let Some((bracket, later)) = tail
+        .split_first()
+        .and_then(|(first, later)| Some((first.yq_dotless_bracket()?, later)))
+    {
+        rest.push(if dotless_bracket_slices(bracket) {
+            bracket.clone()
+        } else {
+            Expr::Iterate.optional()
+        });
+        tail = later;
+    }
+    rest.extend(tail.iter().cloned());
+    rest
+}
+
+/// Whether a dotless bracket ([`Expr::yq_dotless_bracket`]) is a slice, `?` or not (#8053): the one
+/// bracket [`yq_reemit_rest`] keeps as written.
+fn dotless_bracket_slices(bracket: &Expr) -> bool {
+    match bracket {
+        Expr::Optional(inner) => dotless_bracket_slices(inner),
+        other => matches!(other, Expr::Slice { .. }),
+    }
+}
+
+/// Whether [`yq_reemit_rest`] splats `head` into nothing (#8053): a dotless bracket that is no
+/// slice follows it, and it is a collection, which the rewrite always empties (`[]`), an empty
+/// object, a literal or a variable whose value is a scalar or an empty container, whose splat is
+/// nothing, or a union or a binding that answers only such. Any other head may hold members
+/// (`{"a": 1}`, `[5, 6] as $v | $v`).
+fn yq_dotless_splat_is_empty(head: &Expr, after: &[Expr]) -> bool {
+    if yq_write_rhs::active() {
+        return false;
+    }
+    fn holds_nothing(head: &Expr) -> bool {
+        match unwrap_paren(head) {
+            Expr::Array(body) => matches!(&**body, Expr::Comma(branches) if branches.is_empty()),
+            Expr::Object(entries) => entries.is_empty(),
+            Expr::Literal(_) => true,
+            // A variable bound outside the stage, by its value (#8112).
+            Expr::TrackedVar(tracked) => match &tracked.value {
+                OwnedValue::Array(items) => items.is_empty(),
+                OwnedValue::Object(map) => map.is_empty(),
+                _ => true,
+            },
+            Expr::Comma(branches) => branches.iter().all(holds_nothing),
+            // A binding's rewrite answers what its body does (`(1 as $x | [$x])[0]`).
+            Expr::As { body, .. } => holds_nothing(body),
+            _ => false,
+        }
+    }
+    let splats = after
+        .first()
+        .and_then(Expr::yq_dotless_bracket)
+        .is_some_and(|bracket| !dotless_bracket_slices(bracket));
+    splats && holds_nothing(head)
+}
+
+/// [`yq_stage_navigates`], reading a dotless bracket the parser marked (#8053) as the bracket.
+fn yq_stage_navigates_through_marks(stage: &Expr) -> bool {
+    yq_stage_navigates(stage.yq_dotless_bracket().unwrap_or(stage))
 }
 
 /// Whether `stage` is a navigation the parser may have split off a postfix term (`[key][0]`,
