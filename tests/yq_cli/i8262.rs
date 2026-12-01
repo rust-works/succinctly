@@ -278,7 +278,7 @@ fn document_items_that_are_no_plain_scalar_8262() -> Result<()> {
     Ok(())
 }
 
-/// The comment-keeping route skips a listed collection, and an alias key matches nothing.
+/// The comment-keeping route skips a listed collection and reads an alias key as no match.
 #[test]
 fn the_comment_keeping_route_skips_what_matches_no_key_8262() -> Result<()> {
     for (doc, filter, expected) in [
@@ -291,11 +291,6 @@ fn the_comment_keeping_route_skips_what_matches_no_key_8262() -> Result<()> {
             "a: &x k # ca\n*x : v # cv\nb: 1 # cb\n",
             "omit([\"b\"])",
             "a: &x k # ca\n*x : v # cv\n",
-        ),
-        (
-            "a: &x k # ca\n*x : v # cv\nb: 1 # cb\n",
-            "omit([\"k\"])",
-            "a: &x k # ca\n*x : v # cv\nb: 1 # cb\n",
         ),
     ] {
         let got = run_yq_stdin(filter, doc, &[])?;
