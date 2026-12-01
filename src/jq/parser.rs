@@ -546,6 +546,31 @@ fn push_bracket(chain: &mut Vec<Expr>, bracket: Bracket) {
     }
 }
 
+/// Whether the brackets written right after `term` are marked as yq's dotless traversal (#8053,
+/// [`Expr::yq_dotless_bracket_of`]): after a collection, an object, a variable, or parentheses
+/// around a literal, a union, a binding, a collection, an object or a variable. Not after a path or
+/// a call, which never re-emit over an empty context, nor after a pipe in parentheses, whose stages
+/// the empty-stage rule reads as stages of the pipe around it.
+fn yq_marks_dotless_brackets_after(term: &Expr) -> bool {
+    let mut inner = term;
+    while let Expr::Paren(paren) = inner {
+        inner = paren;
+    }
+    match inner {
+        Expr::Array(_) | Expr::Object(_) | Expr::Var(_) => true,
+        Expr::Literal(_) | Expr::Comma(_) | Expr::As { .. } => !core::ptr::eq(inner, term),
+        _ => false,
+    }
+}
+
+/// Whether a static bracket is `[]` or `[]?`, which yq's dotless traversal already splats (#8053).
+fn yq_bracket_iterates(bracket: &Expr) -> bool {
+    match bracket {
+        Expr::Optional(inner) => yq_bracket_iterates(inner),
+        other => matches!(other, Expr::Iterate),
+    }
+}
+
 /// Maximum recursion depth for a single `Pattern` AST (`as $pattern`
 /// destructuring, including `?//` alternative patterns). Exceeding it
 /// returns a clean [`ParseError`] instead of recursing further -- deeply
@@ -13061,6 +13086,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_postfix(&mut self, mut expr: Expr) -> Result<Expr, ParseError> {
+        // #8053: whether a bracket read now follows the term with nothing but brackets between, so
+        // that it is marked ([`Expr::yq_dotless_bracket_of`]). Only after a term the empty-stage
+        // rule can re-emit and that is one stage of a pipe: not a path, a call or a pipe in
+        // parentheses, whose brackets keep their plain form.
+        let mut dotless = self.mode == ParserMode::Yq && yq_marks_dotless_brackets_after(&expr);
         let mut chain = vec![expr];
         // #8048: whether a `.name` step was read. yq's lexer joins one to what precedes it with
         // a `.` operator (`SHORT_PIPE`), which binds looser than a bracket's traversal, so a later
@@ -13073,6 +13103,7 @@ impl<'a> Parser<'a> {
             match self.peek() {
                 Some('.') => {
                     self.next();
+                    dotless = false;
                     let dot_end = self.pos;
                     self.skip_ws_after_dot();
 
@@ -13165,7 +13196,18 @@ impl<'a> Parser<'a> {
                     let bracket =
                         self.parse_index_bracket_with_optional(if dotted { "." } else { "" })?;
                     let bracket = self.keep_string_key_after_sum_or_merge(&chain, bracket);
-                    push_bracket(&mut chain, bracket);
+                    match bracket {
+                        Bracket::Static(bracket) if dotless && !yq_bracket_iterates(&bracket) => {
+                            chain.push(Expr::yq_dotless_bracket_of(bracket));
+                        }
+                        bracket => {
+                            // A computed key takes the chain as its target, and `[]` is the splat
+                            // the mark would make of it anyway (the routes that read `[...][]`
+                            // keep it), so either ends the run.
+                            dotless = false;
+                            push_bracket(&mut chain, bracket);
+                        }
+                    }
                 }
                 _ => break,
             }
