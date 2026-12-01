@@ -2530,16 +2530,20 @@ fn load_document_pair(name: &str) -> Option<ResultWithComments> {
 /// The value `env(NAME)` decodes, with its presentation (#8009): yq reads the variable's text through
 /// the decoder `load` reads a file with, so a flow mapping stays flow and a comment stays where it was
 /// written. `None` where [`load_document_pair`] has none, for a variable that is unset, empty or not
-/// UTF-8 (the evaluator's own answer stands), and for text that starts with a `---` marker, which yq
-/// prints before the node where it is the whole result.
+/// UTF-8 (the evaluator's own answer stands), for text that starts with a `---` marker, which yq
+/// prints before the node where it is the whole result, for text with an anchor or an alias (`&`,
+/// `*`), whose replayed alias a later write could leave pointing at a value the write replaced, and
+/// for a comment beside a block node: the tree gives a comment above a block collection to its first
+/// entry, where yq does not keep it once the node is written or read into.
 fn env_document_pair(name: &str) -> Option<ResultWithComments> {
     let text = std::env::var(name).ok()?;
-    let marker = text
+    let first = text
         .lines()
         .map(str::trim_start)
-        .find(|line| !line.is_empty() && !line.starts_with('#'))
-        .is_some_and(|line| line.starts_with("---"));
-    if marker {
+        .find(|line| !line.is_empty() && !line.starts_with('#'));
+    let marker = first.is_some_and(|line| line.starts_with("---"));
+    let flow = first.is_some_and(|line| line.starts_with(['{', '[']));
+    if marker || text.contains(['&', '*']) || (text.contains('#') && !flow) {
         return None;
     }
     document_pair(text.as_bytes())

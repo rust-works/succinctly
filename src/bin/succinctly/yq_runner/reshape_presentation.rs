@@ -801,7 +801,7 @@ fn omit_is_rooted(expr: &Expr) -> bool {
 /// Skip ordinary navigation and writes, whose existing paths already carry
 /// metadata. A supported full expression must contain an actual reshape.
 pub(super) fn needed(expr: &Expr) -> bool {
-    if !supported(expr) || !omit_is_rooted(expr) || !env_placed(expr) {
+    if !supported(expr) || !omit_is_rooted(expr) || !env_replayable(expr) {
         return false;
     }
     match expr {
@@ -845,6 +845,24 @@ fn mentions_env(expr: &Expr) -> bool {
     succinctly::jq::walk::contains_builtin(expr, |b| matches!(b, Builtin::EnvObject(_)))
 }
 
+/// Whether the replay may follow `expr` as far as its `env(NAME)` reads go (#8009): one with none, or one
+/// whose every `env(NAME)` is [placed](env_placed) where yq keeps the node's presentation and that adds,
+/// merges or loads nothing. yq's `+` and `*` build a new node, which prints in block style however the
+/// decoded one was written (`env(X) | . + {"z": 1}` with `X='{}'` is `z: 1`), and a `load` beside an
+/// `env(NAME)` is not followed.
+fn env_replayable(expr: &Expr) -> bool {
+    !mentions_env(expr)
+        || (env_placed(expr)
+            && !succinctly::jq::walk::any_subexpr(expr, &mut |e| {
+                matches!(
+                    e,
+                    Expr::Arithmetic { .. }
+                        | Expr::CompoundAssign { .. }
+                        | Expr::Builtin(Builtin::Load(..))
+                )
+            }))
+}
+
 /// Whether every `env(NAME)` in `expr` stands where yq is known to print the node it decodes with
 /// that node's presentation (#8009): the whole result, a stage of a pipe, or the right side of `=`
 /// or `|=` on a path. Inside a construction, an operator or a function body the replay does not
@@ -866,7 +884,8 @@ fn env_placed(expr: &Expr) -> bool {
 /// The tree of the node `env(NAME)` decoded as `=` or `|=` writes it over `old`, the node at the
 /// path before the write (#8009), or `None` where yq's write is not followed. yq copies the decoded
 /// node's content, kind, tag, line comment and foot comment onto the node at the path (its
-/// `UpdateAttributesFrom`), not its anchor or head comment, and the node keeps a style of its own:
+/// `UpdateAttributesFrom`), not its head comment (a decoded anchor is never replayed, see
+/// `env_document_pair`), and the node keeps a style of its own:
 /// so a path that held a styled node (`[1]`, `"x"`), a tag over a node of the same kind and a foot
 /// comment are left to the plain route, as is a path whose node had comments, an anchor or a tag.
 fn env_written(
@@ -901,9 +920,7 @@ fn env_written(
             return None;
         }
     }
-    *node.meta_mut() =
-        meta.without_declared_anchor()
-            .with_head_foot_of(Vec::new(), Vec::new(), &meta);
+    *node.meta_mut() = meta.with_head_foot_of(Vec::new(), Vec::new(), &meta);
     Some(node)
 }
 

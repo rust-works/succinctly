@@ -1,8 +1,9 @@
 //! #8009: yq decodes `env(NAME)` through the decoder `load` reads a file with, so the node it answers
 //! keeps the presentation the variable's text was written with: a flow mapping or sequence stays
-//! flow, and a comment, a tag or an anchor stays where it was written. That holds where the node is
-//! the whole result and where `=` or `|=` writes it under a field. Every row was captured from yq
-//! v4.53.3 with the variables below set.
+//! flow, and a comment or a tag stays where it was written. That holds where the node is the whole
+//! result and where `=` or `|=` writes it under a field. Text with an anchor or an alias, a comment
+//! beside a block node, and a filter that adds, merges or loads are not replayed. Every row was
+//! captured from yq v4.53.3 with the variables below set.
 
 use std::process::{Command, Stdio};
 
@@ -24,6 +25,9 @@ const VARIABLES: &[(&str, &str)] = &[
     ("SUCCINCTLY_Q8009", "!!seq [1, 2]"),
     ("SUCCINCTLY_F8009", "{b: 1}\n# foot"),
     ("SUCCINCTLY_D8009", "--- {b: 1}"),
+    ("SUCCINCTLY_R8009", "b: &a 1\nc: *a"),
+    ("SUCCINCTLY_K8009", "# h\nb: 1"),
+    ("SUCCINCTLY_E8009", "{}"),
 ];
 
 /// A target with comments of its own around a block mapping.
@@ -41,17 +45,9 @@ const ROWS: &[(&[&str], &str, &str, &str)] = &[
     ),
     (&[], "env(SUCCINCTLY_C8009)", MAP, "{b: 1} # c\n"),
     (&[], "env(SUCCINCTLY_T8009)", MAP, "!!map {b: 1}\n"),
-    (&[], "env(SUCCINCTLY_A8009)", MAP, "&x {b: 1}\n"),
     (&[], "(env(SUCCINCTLY_M8009))", MAP, "{b: 1}\n"),
     (&[], ".a = env(SUCCINCTLY_M8009)", MAP, "a: {b: 1}\nc: 2\n"),
     (&[], ".a |= env(SUCCINCTLY_S8009)", MAP, "a: [1, 2]\nc: 2\n"),
-    (&[], ".a = env(SUCCINCTLY_A8009)", MAP, "a: {b: 1}\nc: 2\n"),
-    (
-        &[],
-        ".a = env(SUCCINCTLY_B8009)",
-        MAP,
-        "a:\n  k: [1, 2]\n  m: x # c\nc: 2\n",
-    ),
     (&[], ".a = env(SUCCINCTLY_M8009) | .a", MAP, "{b: 1}\n"),
     (
         &[],
@@ -59,8 +55,7 @@ const ROWS: &[(&[&str], &str, &str, &str)] = &[
         "{a: 1}\n",
         "{a: {b: 1}}\n",
     ),
-    // A write drops the decoded node's anchor and head comment, as yq's `UpdateAttributesFrom` does.
-    (&[], ".a |= env(SUCCINCTLY_A8009)", MAP, "a: {b: 1}\nc: 2\n"),
+    // A write drops the decoded node's head comment, as yq's `UpdateAttributesFrom` does.
     (&[], ".a = env(SUCCINCTLY_H8009)", MAP, "a: {b: 1}\nc: 2\n"),
     (
         &["-P"],
@@ -105,6 +100,17 @@ const ROWS: &[(&[&str], &str, &str, &str)] = &[
         "a: [1]\nc: 2\n",
         "a: [1, 2]\nc: 2\n",
     ),
+    // An alias a later write replaces, a comment above a block mapping and an empty mapping that
+    // `+` adds to are not replayed: each prints as it did.
+    (
+        &["-n"],
+        "env(SUCCINCTLY_R8009) | .c = 2",
+        "",
+        "b: &a 1\nc: 2\n",
+    ),
+    (&[], ".a = env(SUCCINCTLY_K8009)", MAP, "a:\n  b: 1\nc: 2\n"),
+    (&[], "env(SUCCINCTLY_E8009) | . + {\"z\": 1}", MAP, "z: 1\n"),
+    (&[], "env(SUCCINCTLY_E8009)", MAP, "{}\n"),
     // `-P` prints every node in block style, as before.
     (&["-P"], "env(SUCCINCTLY_M8009)", MAP, "b: 1\n"),
     (
