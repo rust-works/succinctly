@@ -179,20 +179,24 @@ fn the_rule_holds_in_writes_8053() -> Result<()> {
 /// after a splat that answered nothing still runs once over the list.
 #[test]
 fn a_constant_after_an_empty_splat_re_emits_in_a_path_reading_map_8053() -> Result<()> {
-    let doc = "a: 1\nb: [5, 6]\ne: []\nr: 0\n";
-    for (term, expected) in [
-        ("[1]", "[3]"),
-        ("{}", "[3]"),
-        ("(1)", "[3]"),
-        ("$s", "[3]"),
-        ("$e", "[3]"),
-        ("(1, 2)", "[3]"),
-        ("(1 as $x | [$x])", "[3]"),
-        ("{\"p\": 1}", "[3]"),
-        ("$v", "[3,3]"),
+    let doc = "a: 1\nb: [5, 6]\ne: []\nz: {}\nr: 0\n";
+    for (body, expected) in [
+        ("[1][0] | 3", "[3]"),
+        ("{}[0] | 3", "[3]"),
+        ("(1)[0] | 3", "[3]"),
+        ("(1, 2)[0] | 3", "[3]"),
+        ("(1 as $x | [$x])[0] | 3", "[3]"),
+        ("{\"p\": 1}[0] | 3", "[3]"),
+        // A variable in a union is its value: a scalar or an empty container splats into
+        // nothing, a sequence with members into them.
+        ("($s, 1)[0] | 3", "[3]"),
+        ("($e, 1)[0] | 3", "[3]"),
+        ("($z, 1)[0] | 3", "[3]"),
+        ("($v, 1)[0] | 3", "[3,3]"),
+        ("{\"k\": ($s[0] | 3)}", "[{\"k\":3}]"),
     ] {
         let filter = format!(
-            ".b as $v | .a as $s | .e as $e | .b | map(select(key == \"zz\") | {term}[0] | 3)"
+            ".b as $v | .a as $s | .e as $e | .z as $z | .b | map(select(key == \"zz\") | {body})"
         );
         let (stdout, code) = run_yq_stdin(&filter, doc, &["-o=json", "-I0"])?;
         assert_eq!(code, 0, "{filter}");
