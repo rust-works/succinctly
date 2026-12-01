@@ -673,6 +673,8 @@ trait MValue: Clone {
     fn from_docs(values: Vec<DocVal>) -> Vec<Self>;
     /// A node as a value: only a run over a document asks.
     fn of_node(node: usize) -> Self;
+    /// What [`DocNodes::single`] answered, as a value: only a run over a document asks.
+    fn from_doc(value: DocVal) -> Self;
 }
 
 impl MValue for OwnedValue {
@@ -717,6 +719,12 @@ impl MValue for OwnedValue {
     }
     fn of_node(_: usize) -> Self {
         Self::Null
+    }
+    fn from_doc(value: DocVal) -> Self {
+        match value {
+            DocVal::Owned(v) => v,
+            DocVal::Node(_) => Self::Null,
+        }
     }
     // patchcov: coverage end
 }
@@ -771,6 +779,10 @@ impl MValue for DocVal {
     fn of_node(node: usize) -> Self {
         Self::Node(node)
     }
+    #[inline(always)]
+    fn from_doc(value: DocVal) -> Self {
+        value
+    }
 }
 
 /// The slots a [`LeafView`] reads, of either kind of run.
@@ -814,6 +826,13 @@ enum Kind<V = OwnedValue> {
         array: usize,
         elem: usize,
         index: usize,
+        resume: usize,
+    },
+    /// `EACH` over an object node of the document (#8288): the nodes of the values it has not
+    /// handed out yet, checked whole before the first was, each counted as read as it is handed
+    /// out.
+    EachMembers {
+        members: alloc::vec::IntoIter<usize>,
         resume: usize,
     },
     /// `RANGE`: the next number, and how many it has produced.
@@ -1763,12 +1782,19 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
     /// instead, to be run again over the materialized document on the machine over owned values
     /// ([`run_over`]): what it has read costs nothing more, and the rest runs as the
     /// materializing machine runs it.
-    #[cold]
-    #[inline(never)]
+    #[inline]
     fn switched(&mut self) -> Result<bool, Raise> {
         if !self.doc.is_some_and(DocNodes::whole) {
             return Ok(false);
         }
+        self.switched_whole()
+    }
+
+    /// [`Self::switched`] once the root is materialized: stop to run again, or go on reading
+    /// nodes as their values.
+    #[cold]
+    #[inline(never)]
+    fn switched_whole(&mut self) -> Result<bool, Raise> {
         if !self.emitted && !self.code.effects {
             self.restart = true;
             return Err(Raise::Stop);
@@ -1819,13 +1845,11 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             // patchcov: coverage tolerate-line reason="unreachable: the caller asks only of a node"
             return Ok(true);
         };
-        if self
-            .doc
-            .is_some_and(|doc| doc.kind(node) != NodeKind::Scalar)
-        {
-            return Ok(true);
+        match self.doc {
+            // A scalar decoded, not promoted: a jump keeps nothing of what it tests (#8288).
+            Some(doc) if !doc.whole() => doc.truthy(node).map_err(raise_eval),
+            _ => Ok(truthy(&self.node_owned(node)?)),
         }
-        Ok(truthy(&self.node_owned(node)?))
     }
 
     #[cold]
@@ -2957,6 +2981,8 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                     OwnedValue::Null
                 } else if leaf.native || leaf.slices || self.switched()? {
                     self.node_owned(node)?
+                } else if leaf.single {
+                    return self.doc_single(k, node, pc);
                 } else {
                     return self.doc_leaf(k, node, pc);
                 }
@@ -3062,6 +3088,31 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         self.answer(V::from_docs(out), end.map(control_raise), pc)
     }
 
+    /// A leaf that is a field, an index, `type` or `length` alone ([`compile::LeafCode::single`])
+    /// over a node: read in one step ([`DocNodes::single`], #8288), its one output taken up as
+    /// [`Self::answer`] takes it up, or its error raised.
+    #[cold]
+    #[inline(never)]
+    fn doc_single(&mut self, k: u32, node: usize, pc: usize) -> Result<Flow, Raise> {
+        let code = self.code;
+        let Some(doc) = self.doc else {
+            // patchcov: coverage tolerate-line reason="unreachable: only a run over a document holds a node"
+            return Err(unsupported("a node without its document"));
+        };
+        let Some(read) = doc.single(&code.leaves[k as usize].expr, node) else {
+            // patchcov: coverage tolerate-line reason="unreachable: a single leaf answers one output or an error"
+            return self.doc_leaf(k, node, pc);
+        };
+        let v = read.map_err(raise_eval)?;
+        self.check_clock()?;
+        match &v {
+            DocVal::Owned(owned) => self.check_leaf(owned)?,
+            DocVal::Node(_) => self.check_memory()?,
+        }
+        self.push(V::from_doc(v))?;
+        Ok(Flow::Next(pc + 1))
+    }
+
     /// Promote every variable in `vars` that holds a node, in its slot, before a leaf that reads
     /// it runs (#7977 step 9): a leaf reads owned values, and a variable read by many leaves is
     /// materialized once, not once per leaf. The value is the same, so a fork point that resumes
@@ -3119,6 +3170,25 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 Err(e) if e.is_uncatchable() => Err(Raise::Fatal(e)),
                 _ => Ok(Flow::Back),
             };
+        }
+        // An object's members are checked whole first, as the shipped `.[]` checks them, then
+        // handed out one per resumption (#8288).
+        if kind == NodeKind::Object && !self.reg.tracking() {
+            let mut members = Vec::new();
+            if let Err(e) = doc.members(node, &mut members) {
+                let raise = raise_eval(e);
+                return if opt && raise.is_error() {
+                    Ok(Flow::Back)
+                } else {
+                    Err(raise)
+                };
+            }
+            let mut members = members.into_iter();
+            let Some(first) = members.next() else {
+                return Ok(Flow::Back);
+            };
+            self.next_member(first, members, pc + 1)?;
+            return Ok(Flow::Next(pc + 1));
         }
         // An array hands out one element per resumption, as the shipped `.[]` streams it, so a
         // consumer that stops (`first`, `limit`, a `break`) reads no more of it (#8251's review).
@@ -3192,6 +3262,28 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         Ok(true)
     }
 
+    /// Hand out `member`, the next value of an object node `EACH` iterates ([`Kind::EachMembers`]),
+    /// forking for the rest. Once the run has materialized the document a member is still a node,
+    /// which every instruction then reads as its value.
+    fn next_member(
+        &mut self,
+        member: usize,
+        rest: alloc::vec::IntoIter<usize>,
+        resume: usize,
+    ) -> Result<(), Raise> {
+        if let Some(doc) = self.doc {
+            doc.read_member();
+        }
+        if rest.len() > 0 {
+            self.fork(Kind::EachMembers {
+                members: rest,
+                resume,
+            })?;
+        }
+        self.check_memory()?;
+        self.push(V::of_node(member))
+    }
+
     /// `INDEX` of a node of the document by `key` (#7977 step 9): a member of an object node by a
     /// string, or an element of an array node by an integer, read through the index by the
     /// shipped evaluator ([`DocNodes::eval`]); any other pair is read as `jv_get` reads the node's
@@ -3216,11 +3308,16 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 return Ok(V::owned(self.it.jv_get(&c, key)?));
             }
         };
+        if let Some(read) = doc.single(&expr, node) {
+            return read.map(V::from_doc).map_err(raise_eval);
+        }
+        // patchcov: coverage tolerate reason="unreachable: a field or an index answers one output or an error"
         let mut out = Vec::new();
         if let Some(end) = doc.eval(&expr, node, &mut out) {
             return Err(control_raise(end));
         }
         Ok(V::from_docs(out).pop().unwrap_or_else(V::null))
+        // patchcov: coverage end
     }
 
     /// [`Self::leaf`] while the register tracks a path (#7977 step 8): the leaf runs from the
@@ -3624,6 +3721,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 (
                     Kind::Each { .. }
                     | Kind::EachNode { .. }
+                    | Kind::EachMembers { .. }
                     | Kind::Range { .. }
                     | Kind::Inputs(_)
                     | Kind::Values { .. }
@@ -3959,6 +4057,19 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                             Ok(true) => return Ok(Some(resume)),
                             Ok(false) => {}
                             Err(raise) => err = Some(raise),
+                        }
+                    }
+                }
+                Kind::EachMembers {
+                    mut members,
+                    resume,
+                } => {
+                    if err.is_none() {
+                        if let Some(member) = members.next() {
+                            match self.next_member(member, members, resume) {
+                                Ok(()) => return Ok(Some(resume)),
+                                Err(raise) => err = Some(raise),
+                            }
                         }
                     }
                 }

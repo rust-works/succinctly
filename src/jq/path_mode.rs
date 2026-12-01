@@ -2299,6 +2299,19 @@ pub(crate) trait DocNodes {
     /// Whether `node` decodes, its error if not: what materializing it would raise, asked without
     /// keeping anything of it.
     fn decodes(&self, node: usize) -> Result<(), EvalError>;
+    /// jq's truthiness of `node` (#8288): a container is true; a scalar is decoded as promoting it
+    /// decodes, raising what that raises, but nothing of it is kept.
+    fn truthy(&self, node: usize) -> Result<bool, EvalError>;
+    /// `expr`, a field `.k`, an index `.[n]`, `type` or `length`, read on `node` as the shipped
+    /// evaluator reads it in [`Self::eval`], without its streaming entry (#8288): its one output
+    /// (a node where it answers a node) or its error. `None` leaves it to [`Self::eval`].
+    fn single(&self, expr: &Expr, node: usize) -> Option<Result<DocVal, EvalError>>;
+    /// `EACH` over an object node (#8288): the nodes of its values, in the order the shipped `.[]`
+    /// hands them out, onto `out`, every member checked first as it checks them, or the error it
+    /// raises; the members are counted as read only as [`Self::read_member`] hands them out.
+    fn members(&self, node: usize, out: &mut Vec<usize>) -> Result<(), EvalError>;
+    /// Count one member [`Self::members`] listed as read, as it is handed out.
+    fn read_member(&self);
     /// `expr`, a call-free leaf (or `.[]`, `.k`, `.[n]`), run by the shipped evaluator on `node`:
     /// its outputs pushed onto `out`, nodes where it answers nodes, and the escape that ended it.
     fn eval(&self, expr: &Expr, node: usize, out: &mut Vec<DocVal>) -> Option<Control>;
@@ -2341,9 +2354,9 @@ pub fn set_call_machine_document_nodes(nodes: usize) {
 /// How much of a document a run over it reads through its index before it materializes the
 /// document's root instead, in thousandths of the document's nodes (#7977 step 9, #8251's
 /// review): every node read counts, a leaf, an `INDEX` or an `EACH` over a node and each element
-/// `EACH` hands out. A read through the index costs several times what materializing a node
-/// costs, so a program that reads a large share of the document is cheaper materialized; one that
-/// reads little stays lazy. Past the share the run pays the reads it made and one
+/// or member `EACH` hands out. A read through the index costs several times what materializing a
+/// node costs, so a program that reads a large share of the document is cheaper materialized; one
+/// that reads little stays lazy. Past the share the run pays the reads it made and one
 /// materialization, as the materializing machine pays the materialization.
 const READ_PERMILLE: usize = 2;
 
