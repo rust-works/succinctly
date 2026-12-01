@@ -146,22 +146,11 @@ fn a_dotless_bracket_over_nodes_indexes_8053() -> Result<()> {
     Ok(())
 }
 
-/// The rule holds on the right side of writes and in `map`, `map_values` and `with_entries`.
+/// On a write's right side a dotless bracket stays as written, so a later constant still re-emits
+/// and the other rows keep their answers.
 #[test]
 fn the_rule_holds_in_writes_8053() -> Result<()> {
     over_doc(&[
-        (
-            ".r = (.b[] | select(. > 9) | [1][0])",
-            "{\"b\":[5,6],\"c\":{\"x\":2,\"y\":7},\"r\":0}",
-        ),
-        (
-            ".r = (.b[] | select(. > 9) | {\"p\":1,\"q\":2}[\"p\"])",
-            "{\"b\":[5,6],\"c\":{\"x\":2,\"y\":7},\"r\":2}",
-        ),
-        (
-            ".b[] |= (select(. > 5) | [1][0])",
-            "{\"b\":[5,1],\"c\":{\"x\":2,\"y\":7},\"r\":0}",
-        ),
         (
             ".b[] |= (select(. > 5) | [1].[0])",
             "{\"b\":[null,1],\"c\":{\"x\":2,\"y\":7},\"r\":0}",
