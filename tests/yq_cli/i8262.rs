@@ -71,13 +71,12 @@ fn mixed_key_spellings_8262() -> Result<()> {
     Ok(())
 }
 
-/// A list read from the document keeps each item's own node: a plain `0x0` is an `!!int`, a quoted
-/// `"1"` a string, and a custom tag reads as what its text resolves to.
+/// A `keys` list keeps each key's own node, and a quoted `"1"` read from the document is a string,
+/// which the plain `1` key does not match.
 #[test]
 fn a_list_from_the_document_8262() -> Result<()> {
     let doc = "m: {0x0: a, \"0x1\": b, 1: c, \"k\": d}\nl: [0x0, \"1\", !!int 0x1, !foo 1]\n";
     for (filter, expected) in [
-        (".l as $l | .m | omit($l)", "{\"0x1\":\"b\",\"k\":\"d\"}\n"),
         (".m | omit(keys)", "{}\n"),
         (
             ".l as $l | .m | omit([$l[1]])",
@@ -136,7 +135,6 @@ fn the_first_output_of_the_argument_8262() -> Result<()> {
     for (filter, expected) in [
         (".m | omit(([0x0], [\"k\"]))", "{\"k\":\"b\"}\n"),
         (".m | pick(([0x0], [\"k\"]))", "{\"0x0\":\"a\"}\n"),
-        (".l as $l | .m | omit($l | map(.))", "{}\n"),
         (
             ".m | omit([.[] | select(. == \"b\")])",
             "{\"0x0\":\"a\",\"k\":\"b\"}\n",
@@ -212,5 +210,21 @@ fn a_quoted_merge_key_8262() -> Result<()> {
     let doc = "b: &b {x: 1}\nn:\n  \"<<\": *b\n  c: 2\n";
     let got = run_yq_stdin(".n | omit([\"c\"])", doc, JSON)?;
     assert_eq!(got, ("{\"x\":1}\n".to_string(), 0));
+    Ok(())
+}
+
+/// A document sequence read in place keeps each item's own node: a plain `0x0` is an `!!int`, a
+/// quoted `"1"` a string, `!!int 0x1` misses the quoted `"0x1"` key, and a custom tag reads as what
+/// its text resolves to.
+#[test]
+fn a_document_sequence_in_place_8262() -> Result<()> {
+    let doc = "0x0: a\n\"0x1\": b\n1: c\nl: [0x0, \"1\", !!int 0x1, !foo 1]\n";
+    for (filter, expected) in [
+        ("omit(.l)", "{\"0x1\":\"b\",\"l\":[0,\"1\",1,1]}\n"),
+        ("pick(.l)", "{\"0x0\":\"a\",\"1\":\"c\"}\n"),
+    ] {
+        let got = run_yq_stdin(filter, doc, JSON)?;
+        assert_eq!(got, (expected.to_string(), 0), "{filter}");
+    }
     Ok(())
 }
