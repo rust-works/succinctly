@@ -25089,14 +25089,15 @@ fn eval_each_pipe_generic<S: EvalSemantics, V: DocumentValue>(
             }
             // A pipe nested as a stage (`.[] | (select(c) | 1)`) is the same evaluation as the
             // flat one in yq (its `|` only hands a node list on), so the emptiness is asked of the
-            // flat stages, not of the inner pipe once per node.
+            // flat stages, not of the inner pipe once per node. A dotless bracket keeps its mark
+            // (#8053).
             if tail
                 .stages()
                 .iter()
                 .any(|stage| matches!(unwrap_paren(stage), Expr::Pipe(_)))
             {
                 let mut flat: Vec<Expr> = Vec::new();
-                yq_flatten_pipe_stages(tail.stages(), &mut flat);
+                super::eval::yq_flatten_keeping_dotless(tail.stages(), &mut flat);
                 return match yq_reemit_stage::<S>(&flat) {
                     Some(at) => eval_yq_empty_context_pipe::<S, V>(
                         RestTail::unowned(&flat),

@@ -6675,7 +6675,7 @@ fn yq_reemit_after_empty_stage_as(
 
 /// [`super::eval_generic::yq_flatten_pipe_stages`], keeping each dotless bracket the parser marked
 /// (#8053, [`Expr::yq_dotless_bracket`]) as the stage it is instead of flattening its pipe away.
-fn yq_flatten_keeping_dotless(stages: &[Expr], out: &mut Vec<Expr>) {
+pub(crate) fn yq_flatten_keeping_dotless(stages: &[Expr], out: &mut Vec<Expr>) {
     for stage in stages {
         match unwrap_paren(stage) {
             marked if marked.yq_dotless_bracket().is_some() => out.push(marked.clone()),
