@@ -1964,6 +1964,12 @@ pub mod alias_identity {
         !in_update_body() && TABLE.with(|t| t.borrow().is_some())
     }
 
+    /// Whether a table is installed for the current evaluation, inside an update body too: the
+    /// document being written holds an alias or a `<<` merge (#8057).
+    pub(crate) fn installed() -> bool {
+        TABLE.with(|t| t.borrow().is_some())
+    }
+
     fn with_table<R>(f: impl FnOnce(&AliasTable) -> R) -> Option<R> {
         if in_update_body() {
             return None;
@@ -2986,6 +2992,11 @@ pub mod alias_identity {
 
     /// Always `false`: no table can be installed without `std`.
     pub fn active() -> bool {
+        false
+    }
+
+    /// Always `false`, as [`active`].
+    pub(crate) fn installed() -> bool {
         false
     }
 
@@ -59258,6 +59269,17 @@ fn resolve_node_sink<'a, S: EvalSemantics>(
         // downstream, so the terminal `path()` check (`resolve_terminal`)
         // refuses the first untracked output before the fold pulls its
         // source again, exactly as jq's generator does.
+        //
+        // #8057: a yq fold whose UPDATE hands back a node (`.` or the loop variable) is the node it
+        // ends on, wherever that sits ([`resolve_yq_fold_node`]).
+        Expr::Reduce {
+            input,
+            patterns,
+            init,
+            update,
+        } if yq_fold_update_returns_a_node::<S>(patterns, update) => resolve_yq_fold_node::<S>(
+            expr, input, patterns, init, update, value, trackable, snapshot, frame, keep, sink,
+        ),
         Expr::Reduce {
             input,
             patterns,
@@ -79291,6 +79313,192 @@ fn resolve_yq_fold_without_accumulators<S: EvalSemantics>(
     match flow {
         Flow::Escaped(control) => ResolveFlow::Escaped(control.into()),
         Flow::Exhausted | Flow::Stopped { .. } => ResolveFlow::Exhausted,
+    }
+}
+
+/// Whether a fold in path position is a yq `ireduce` whose UPDATE hands back a node unchanged
+/// (#8057): `.`, the accumulator itself, or the loop variable `$x`. Only these are routed to
+/// [`resolve_yq_fold_node`]; every other fold keeps [`resolve_reduce`]'s answer.
+fn yq_fold_update_returns_a_node<S: EvalSemantics>(patterns: &[Pattern], update: &Expr) -> bool {
+    S::TAG == EvalTag::Yq
+        && match (patterns, unwrap_paren(update)) {
+            ([Pattern::Var(_)], Expr::Identity) => true,
+            ([Pattern::Var(name)], Expr::Var(var)) => name == var,
+            _ => false,
+        }
+}
+
+/// A yq fold used as a path whose UPDATE hands back a node (#8057). yq's `reduceOperator`
+/// (`pkg/yqlib/operator_reduce.go`, v4.53.3) answers the nodes its last UPDATE returned, and
+/// `del`, `=`, `|=` and the compound operators write those nodes wherever they sit:
+/// `del(.[] as $x ireduce (.a; .))` deletes `.a` and `(.[] as $x ireduce (0; $x)) = 9` writes the
+/// source's last node. So an UPDATE of `.` ends on INIT's nodes, and one of `$x` on the source's
+/// last node, or INIT's over an empty source.
+///
+/// Proven only where every step of the source and INIT reaches a node that exists
+/// ([`yq_fold_walk`]): yq's fold navigates with the write's auto-create on, so a missing key,
+/// an index past the end or `.[]` on `null` adds a node to the document
+/// (`(.c[] as $x ireduce (.a; .)) = 9` also writes `c: []`), which no path here describes. Not
+/// in a document with an alias or a `<<` merge ([`alias_identity::installed`]), where yq writes
+/// the alias node itself, nor over an `--eval-all` document list. The values are the value
+/// route's ([`reduce_list_yq`]); the targets are the resolver's own paths for INIT or the
+/// source, and must hold those values. Anything else, a literal or computed node among the
+/// targets included, keeps [`resolve_reduce`]'s answer: the walk reads only navigation and
+/// literals, so the re-run repeats no side effect.
+#[allow(clippy::too_many_arguments)] // STYLE-0004: `resolve_reduce`'s own parameters, plus the fold.
+fn resolve_yq_fold_node<'a, S: EvalSemantics>(
+    fold: &Expr,
+    input: &Expr,
+    patterns: &[Pattern],
+    init: &Expr,
+    update: &Expr,
+    value: &'a OwnedValue,
+    trackable: bool,
+    snapshot: &Snapshot,
+    frame: &Frame,
+    keep: Keep,
+    sink: &mut dyn FnMut(PathBranch<'a>) -> Demand,
+) -> ResolveFlow {
+    let mut source_nodes = Vec::new();
+    let mut init_nodes = Vec::new();
+    let proven = trackable
+        && !alias_identity::installed()
+        && !super::eval_generic::yq_documents_together()
+        && yq_fold_walk(input, value, &mut source_nodes)
+        && yq_fold_walk(init, value, &mut init_nodes);
+    // The loop variable over a source with a node: that node is the last; otherwise INIT's.
+    let last_of_source =
+        !matches!(unwrap_paren(update), Expr::Identity) && !source_nodes.is_empty();
+    let targets_are_nodes = if last_of_source {
+        source_nodes.last().is_some_and(Option::is_some)
+    } else {
+        init_nodes.iter().all(Option::is_some)
+    };
+    if !(proven && targets_are_nodes) {
+        return resolve_reduce::<S>(
+            input, patterns, init, update, value, trackable, snapshot, frame, keep, sink,
+        );
+    }
+    let mut outputs = Vec::new();
+    let flow = eval_each_owned::<S>(
+        fold,
+        value,
+        false,
+        Reentry::at_register(trackable),
+        &mut |v| {
+            outputs.push(v);
+            Demand::Continue
+        },
+    );
+    let target = if last_of_source { input } else { init };
+    let mut branches = Vec::new();
+    let target_flow = resolve_node_sink::<S>(
+        target,
+        value,
+        trackable,
+        snapshot,
+        frame,
+        keep,
+        &mut |branch| {
+            branches.push(branch);
+            Demand::Continue
+        },
+    );
+    if last_of_source && branches.len() > 1 {
+        branches.drain(..branches.len() - 1);
+    }
+    // The walk admits nothing that fails, so a failure here is a disagreement like any other.
+    let agrees = matches!(flow, Flow::Exhausted)
+        && matches!(target_flow, ResolveFlow::Exhausted)
+        && branches.len() == outputs.len()
+        && branches
+            .iter()
+            .zip(&outputs)
+            .all(|(branch, output)| branch.trackable && *branch.value == *output);
+    if !agrees {
+        return resolve_reduce::<S>(
+            input, patterns, init, update, value, trackable, snapshot, frame, keep, sink,
+        );
+    }
+    drain_path_result(Ok(branches), sink)
+}
+
+/// The outputs of `expr` over `value` for [`resolve_yq_fold_node`], each `Some` node of `value`
+/// or `None` for a literal, when `expr` is navigation that only reaches nodes that exist: `.`,
+/// `.a` on a mapping that has the key, `.[n]` inside an array, `.[]` on an array or a mapping,
+/// `?` on these, a pipe or comma of them, `select(true)`/`select(false)` and a literal (as the
+/// last stage). `false` for anything else, where yq's fold could add a node or compute one.
+fn yq_fold_walk<'v>(
+    expr: &Expr,
+    value: &'v OwnedValue,
+    out: &mut Vec<Option<&'v OwnedValue>>,
+) -> bool {
+    match expr {
+        Expr::Identity => {
+            out.push(Some(value));
+            true
+        }
+        Expr::Field(name) => match value {
+            OwnedValue::Object(fields) => fields.get(name.as_str()).is_some_and(|child| {
+                out.push(Some(child));
+                true
+            }),
+            _ => false,
+        },
+        Expr::Index { idx, .. } => match value.as_array() {
+            Some(items) => {
+                let len = items.len() as i64;
+                let at = if *idx < 0 { idx + len } else { *idx };
+                (0..len).contains(&at) && {
+                    out.push(Some(&items[at as usize]));
+                    true
+                }
+            }
+            None => false,
+        },
+        Expr::Iterate => match value {
+            OwnedValue::Array(_) => {
+                out.extend(value.as_array().unwrap_or_default().iter().map(Some));
+                true
+            }
+            OwnedValue::Object(fields) => {
+                out.extend(fields.values().map(Some));
+                true
+            }
+            _ => false,
+        },
+        Expr::Literal(_) => {
+            out.push(None);
+            true
+        }
+        Expr::Builtin(Builtin::Select(cond)) => match cond.as_ref() {
+            Expr::Literal(Literal::Bool(keep)) => {
+                if *keep {
+                    out.push(Some(value));
+                }
+                true
+            }
+            _ => false,
+        },
+        Expr::Paren(inner) | Expr::Optional(inner) => yq_fold_walk(inner, value, out),
+        Expr::Comma(items) => items.iter().all(|item| yq_fold_walk(item, value, out)),
+        Expr::Pipe(stages) => {
+            let mut current = vec![Some(value)];
+            for stage in stages.iter() {
+                let mut next = Vec::new();
+                for node in current {
+                    // A literal is a value of its own: nothing navigates into it here.
+                    let Some(node) = node else { return false };
+                    if !yq_fold_walk(stage, node, &mut next) {
+                        return false;
+                    }
+                }
+                current = next;
+            }
+            out.extend(current);
+            true
+        }
+        _ => false,
     }
 }
 
