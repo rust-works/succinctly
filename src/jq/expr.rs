@@ -4921,6 +4921,37 @@ impl Expr {
         Self::Optional(Box::new(self))
     }
 
+    /// A yq bracket written right after a collection, a variable or a parenthesised term, with no
+    /// `.` before it (`[1][0]`, `$v[0]`, `([1, 2])[1]`), as the yq parser marks it (#8053): the
+    /// bracket alone in a pipe of one stage, which no program text builds ([`Self::pipe`] never
+    /// makes one) and which evaluates as the bracket does.
+    ///
+    /// yq's lexer reads such a bracket as `TRAVERSE_ARRAY` on the term, whose keys are evaluated
+    /// over the term's own context, not as `| .[0]`. Over an empty context that is the term's
+    /// answer there with no keys, which yq splats: `select(false) | [1][0]` is nothing in yq (`[]`
+    /// splat) and `select(false) | {"a": 1, "b": 2}["a"]` is `1`, `2`, where `[1] | .[0]` is
+    /// `null`. Only the empty-stage rule asks for the mark ([`Self::yq_dotless_bracket`]).
+    pub(crate) fn yq_dotless_bracket_of(bracket: Self) -> Self {
+        Self::Pipe(vec![bracket].into())
+    }
+
+    /// The bracket of a stage [`Self::yq_dotless_bracket_of`] marked, or `None` for any other stage.
+    pub(crate) fn yq_dotless_bracket(&self) -> Option<&Self> {
+        fn is_bracket(expr: &Expr) -> bool {
+            match expr {
+                Expr::Optional(inner) => is_bracket(inner),
+                other => matches!(
+                    other,
+                    Expr::Index { .. } | Expr::Field(_) | Expr::Slice { .. }
+                ),
+            }
+        }
+        match self {
+            Self::Pipe(stages) if stages.len() == 1 && is_bracket(&stages[0]) => stages.first(),
+            _ => None,
+        }
+    }
+
     /// Chain multiple expressions together.
     pub fn pipe(exprs: Vec<Self>) -> Self {
         if exprs.len() == 1 {

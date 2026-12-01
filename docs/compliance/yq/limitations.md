@@ -3208,8 +3208,9 @@ hold the document's own nodes, so `.a as $y | .a | ($y.b) = 9` reaches the docum
 the owned routes inline such a value as a literal array or object, which is why only a *scalar*
 literal qualifies and `(.a, [1] | .[0]) = 5`, yq `a: 5`, stays refused),
 a register or a fold's accumulator (#3456, #4445), a computed value (`(1 | tostring) | .[0]`), a
-computed key (`(.a, 1 | .[$k]) = 5`, yq `a: 5`), a slice with a computed bound, and `..`
-(`(.a, 1 | ..) = 5`, yq `a: 5`). Those rows are the open residual of #1868.
+slice with a computed bound, and `..`
+(`(.a, 1 | ..) = 5`, yq `a: 5`). Those rows are the open residual of #1868; a computed key
+(`"x" as $k | (.a, 1 | .[$k]) = 5`, yq `a: 5`) is answered since #8012.
 
 **`del()` does not share this model and is deliberately excluded from the fix.** Its real
 behaviour, confirmed live across argument-order permutations, is order-*dependent* in a way
@@ -3357,13 +3358,21 @@ jq-only construct with no yq oracle, and a member that fans out may have resolve
 before the failing step while yq writes all the others, so both keep the refusal rather than a
 silent partial write (pinned by `test_yq_mode_getpath_register_unchanged_2896` and its siblings).
 Still refused: `(.m[] | (.x, [.x][0])) = 9` and `del(.a, (.s, [.n][0]))` (a nested comma or an
-iterate over a failing step: yq writes every other target), a dynamic index or a `?` on the
-failing step (`(.l + [3])[.n] = 5`, `(.l + [3])[0]? = 5`), a bare computed `del()` target --
+iterate over a failing step: yq writes every other target), a `?` on the failing step
+(`(.l + [3])[0]? = 5`), a computed key that fans out (`(.a + .b)[.k, .j] = 9`), a bare computed `del()` target --
 `del((1 + 2))` is a no-op in yq, `del(.s + "x")` deletes `.s` there (yq reads the sum as its left
 operand) -- and, on the CLI's cursor route, a variable-bound target (`.a as $y | .a | ($y.b) = 9`:
 the eager evaluator and the library entry answer yq's unchanged document, the cursor route still
 refuses); the `//=` spelling is not yq's at all.
 Pinned in `test_write_through_a_computed_left_side_is_a_noop_4360`.
+
+A computed key takes the same no-op for `=` and `del()` since [#8012](https://github.com/rust-works/succinctly/issues/8012): `(.a + .b)[.k] = 9`, `.k as $x | (.a + .b)[$x] = 9` and `del({"x": 1}[.k])` leave the document unchanged, as in yq.
+yq still walks every step of such a target, and so does a `=` or `del()` here since then, for a static key too: a step into an array refuses a key that is not an integer's text (`(.l + .m)[.k] = 9`, `[.a]["x"] = 9`, `[.a][1.0] = 9`) and a negative index before its start (`(.l + .m)[-5] = 9`).
+The array-key refusal keeps jq's message (`Cannot index array with string "x"`), not yq's (`cannot index array with 'x'`).
+The walk is conservative: past a step that finds no node, at a negative index into a scalar or a reached `null`, and at a `null` key on a mapping (yq reads a missing key's `null` as every value of the mapping), the target keeps the answer it had before, a no-op for a static key and the refusal for a computed one (`(.a + .b)[.k][-5] = 9`, `(.a + .b)[.nul] = 9`).
+An update through a computed key (`(.a + .b)[.k] |= 9`, `(.l + .m)[.i] += 1`) still refuses, where yq runs its right side on the value the target reads and leaves the document alone unless that raises; a static key's update keeps its no-op without reading the right side (`(.a + .b)[0] |= error("e")`, as in yq).
+Also still refused where yq leaves the document unchanged: a literal array as the container (`[1,2][.i] = 9`, as its static form `[1,2][0] = 9` does) and any computed key under `--eval-all`, where yq reads a computed container across the documents (`.a + .b` adds every document's `.a` to every one's `.b`).
+Pinned in `tests/yq_cli/i8012.rs`.
 
 ### `del()` with a field key against a scalar root: errors instead of no-op
 
@@ -4426,8 +4435,10 @@ A `map(f)` whose body reads path context answers it too since [#8034](https://gi
 A candidate's own `key`, `path` or `parent` reads the empty context and drops out of what it emits (`select(false) | [key]` is `[]` and `select(false) | (1, key)` is `1`, in `map`, `map_values`, `with_entries` and on the right side of `=` and `|=`), where a read after the candidate stands at a node with no position and emits nothing (`select(false) | 3 | key`).
 Not matched inside such a body: a comma of pipes is skipped as a whole when one of its prefixes matched, and its inner pipes are not asked per member (`.b | map((select(key == "zz") | 1), (select(key == "zz") | 2))` is `[1,2]` in yq and `[]` here).
 A candidate whose rewrite keeps a path read declines whole, so `map(select(key == "zz") | ((1 | key), 7))` is `[7]` in yq and `[]` here.
-A path-reading candidate followed by a navigation declines too, because a postfix index is part of the term in yq and the parser spells it as a pipe stage: `map(select(key == "zz") | [key][0])` is `[]` in both, and the explicit `[key] | .[0]`, which parses alike, is `[null]` in yq and `[]` here.
-The same postfix rule is missed for a collect that reads no path context: `[select(false) | [1][0]]` is `[]` in yq and `[null]` here.
+A path-reading candidate followed by a navigation declines too: `map(select(key == "zz") | [key][0])` is `[]` in both, and the explicit `[key] | .[0]` is `[null]` in yq and `[]` here.
+Since [#8053](https://github.com/rust-works/succinctly/issues/8053) a bracket written right after a collection, an object, a variable or parentheses, with no `.` before it (`[1][0]`, `$v[0]`), is yq's traversal of the term, whose keys are read over the term's own context.
+Over an empty context there are no keys and the term's answer there is splatted: `[select(false) | [1][0]]` is `[]` and `[select(false) | {"a": 1, "b": 2}["a"]]` is `[1,2]` in both, while a slice slices it and `[select(false) | [1].[0]]` is `[null]`.
+Not answered that way: the right side of a write, where the bracket keeps its old reading so that what a write produces does not move away from yq (`.b[] |= (select(. > 5) | [1][0])` over `b: [5, 6]` writes `[null, 1]` here and `[5, 1]` in yq), a computed key (`"a" as $k | [select(false) | {"a": 1}[$k]]` is `[1]` in yq and `[]` here), a variable, which a collect or a `map` reads once over its list after a stage that always answers (`[5, 6] as $v | [select(false) | $v[0]]` is `[5,6]` in yq and `[5]` here), and a pipe with a union walked over a context list (`[(1, 2) | select(. > 5) | ([1], [2])[0]]` is `[]` in yq and `[null,null]` here).
 A collection `[...]` after a stage whose input list is empty is `[]` in yq and is answered here only when the whole pipe was empty.
 A pipe nested as a stage after a fan-out is answered as the flat pipe since [#8101](https://github.com/rust-works/succinctly/issues/8101), so a collection in it is one `[]` over the whole list, as in yq: `[.x[] | (select(false) | [1])] | length` over `x: [1, 2, 3]` is `1` in both, where it was `3` here.
 A pipe nested in an object or a call (`{"k": (select(false) | [1])}`) is asked once per node, as before.
