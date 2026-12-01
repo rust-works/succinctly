@@ -86122,7 +86122,7 @@ fn resolve_del_path_branches<'a, S: EvalSemantics>(
     } else {
         Untracked::Refuse
     };
-    let mut branches = match resolve_terminal::<S>(expr, input, false, untracked) {
+    let branches = match resolve_terminal::<S>(expr, input, false, untracked) {
         Ok(branches) => branches,
         // #4360: a step applied to a value that is not a path (`del((.l + [3])[0])`,
         // `del([.n][0])`) finds nothing to delete in yq, which leaves the document alone; the
