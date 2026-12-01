@@ -1193,8 +1193,57 @@ fn file_index_test(condition: &Expr) -> Option<usize> {
     }
 }
 
-pub(super) fn trace(expr: &Expr, input: &ResultWithComments) -> Option<ResultWithComments> {
-    trace_at_depth(expr, input, 0)
+/// The replay of `expr` over `input`, or `None` where it is not followed. A tree whose `*alias`
+/// marks would not read back as the value it is printed with (`sort_keys` orders the mappings as
+/// the emitter writes them) is not given (#8273): a write after `load` that replaced the node an
+/// alias stands on (`load("f") | .c = 2` over `b: &a 1` / `c: *a`) keeps the mark in the tree.
+pub(super) fn trace(
+    expr: &Expr,
+    input: &ResultWithComments,
+    sort_keys: bool,
+) -> Option<ResultWithComments> {
+    let (value, tree) = trace_at_depth(expr, input, 0)?;
+    if !holds_alias(&tree) {
+        return Some((value, tree));
+    }
+    // A loaded node is an owned copy, so a write or a merge after `load` does not follow an alias
+    // to its anchor as yq's does: its aliases are not kept, even where they still read back.
+    if writes_beside_load(expr) {
+        return None;
+    }
+    super::aliases_resolve(&value, &tree, sort_keys).then_some((value, tree))
+}
+
+/// Whether `tree` holds an `*alias` mark, on a node or on a mapping key.
+fn holds_alias(tree: &CommentTree) -> bool {
+    tree.alias_name().is_some()
+        || match tree {
+            CommentTree::Leaf(_) | CommentTree::Silent(_) => false,
+            CommentTree::Array(_, items) => items.iter().any(holds_alias),
+            CommentTree::Object(_, fields, _) => fields
+                .iter()
+                .any(|(key, field)| tree.key_alias(key).is_some() || holds_alias(field)),
+        }
+}
+
+/// Whether `expr` reads a file with `load` and also writes or merges (#8273): `load("f") | .c = 2`,
+/// `. *= load("f")`, `load("f") * {}`. A write whose whole right side is the one `load`
+/// (`.a = load("f")`) is the load's own placement, not a write after it.
+fn writes_beside_load(expr: &Expr) -> bool {
+    let mut loads = 0;
+    succinctly::jq::walk::any_subexpr(expr, &mut |e| {
+        loads += usize::from(matches!(e, Expr::Builtin(Builtin::Load(..))));
+        false
+    });
+    loads > 0
+        && succinctly::jq::walk::any_subexpr(expr, &mut |e| match e {
+            Expr::Assign { value, .. } => loads > 1 || !is_load(value),
+            Expr::Update { .. }
+            | Expr::CompoundAssign { .. }
+            | Expr::Arithmetic { .. }
+            | Expr::MetaAssign { .. } => true,
+            _ => false,
+        })
 }
 
 /// Whether `expr` is an entries operator applied to the whole document: `to_entries`, `from_entries`,
@@ -2468,7 +2517,7 @@ mod tests {
             OwnedValue::Array([entry(1), entry(2)].into_iter().collect()),
             CommentTree::array(NodeMeta::empty(), vec![styled, CommentTree::empty()]),
         );
-        let (value, tree) = trace(&Expr::Builtin(Builtin::FromEntries), &input).unwrap();
+        let (value, tree) = trace(&Expr::Builtin(Builtin::FromEntries), &input, false).unwrap();
         assert_eq!(
             value,
             OwnedValue::Object(IndexMap::from([("a".to_string(), OwnedValue::Int(2))]).into())

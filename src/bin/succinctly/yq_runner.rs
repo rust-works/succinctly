@@ -6742,6 +6742,24 @@ fn enforce_anchor_soundness(value: &OwnedValue, comments: &mut CommentTree, sort
     }
 }
 
+/// Whether every `*alias` mark of `comments` passes the three rules of [`enforce_anchor_soundness`]
+/// as it stands (keys in the emitter's order, sorted under `sort_keys`), so the YAML written from it
+/// reads back as `value` (#8273). A replay of `reshape_presentation` that fails it gives no tree.
+fn aliases_resolve(value: &OwnedValue, comments: &CommentTree, sort_keys: bool) -> bool {
+    let mut declared = IndexMap::new();
+    let mut unresolvable = Unresolvable::default();
+    scan_anchor_soundness(
+        value,
+        comments,
+        sort_keys,
+        &mut declared,
+        &mut unresolvable,
+        &mut Vec::new(),
+        0,
+    );
+    unresolvable.nodes.is_empty() && unresolvable.keys.is_empty()
+}
+
 /// The aliases [`scan_anchor_soundness`] found unresolvable: the path of each node whose own
 /// `*name` mark fails, and (#5469) the path of each mapping holding a key that is such an alias,
 /// with that key.
@@ -12473,7 +12491,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                     to_owned_with_comments::<_, YqSemantics>(&cursor.value(), Some(&cursor)).ok();
                 let reshaped = input
                     .as_ref()
-                    .and_then(|input| reshape_presentation::trace(expr, input));
+                    .and_then(|input| reshape_presentation::trace(expr, input, sort_keys));
                 if let Some((traced, tree)) = reshaped {
                     if results[0].0 == traced {
                         results[0].1 = tree;
@@ -17872,7 +17890,11 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             && matches!(results[0], OwnedValue::Array(_) | OwnedValue::Object(_))
             && reshape_presentation::needed(&program.expr))
         .then(|| {
-            reshape_presentation::trace(&program.expr, &(OwnedValue::Null, CommentTree::empty()))
+            reshape_presentation::trace(
+                &program.expr,
+                &(OwnedValue::Null, CommentTree::empty()),
+                output_config.sort_keys,
+            )
         })
         .flatten()
         .filter(|(traced, _)| *traced == results[0])
