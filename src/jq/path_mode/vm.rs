@@ -749,11 +749,20 @@ struct Vm<'c, 'e> {
     /// [`Limits::collected`] in code that tracks paths ([`Vm::charge_collected`], #8241): the sum
     /// of `charges`, and 0 exactly when it is empty.
     collected: usize,
-    /// Each charged collector's slot ([`Vm::slots`]' index) and what it holds of `collected`. A
-    /// collector's charge leaves with it: when `LOAD_ACC` hands its array on, when `NEW_ACC`
-    /// starts another collector in its slot, and, before the bound refuses, when an error, a `?`
-    /// or a `break` has left it or its frame has returned ([`Vm::drop_dead_charges`]).
+    /// Each open collector that has been charged: its slot ([`Vm::slots`]' index) and what it holds
+    /// of `collected`. Collectors open and close in last-in, first-out order (an outer one appends
+    /// only once every one opened inside it has handed its array on or been left), so this is a
+    /// stack whose top is the innermost: a collector's charge leaves with it, when `LOAD_ACC`
+    /// hands its array on or when an error, a `?` or a `break` backtracks past the fork point that
+    /// would resume its `LOAD_ACC` ([`Vm::drop_charge`]), each in O(1).
     charges: Vec<(usize, usize)>,
+    /// The elements' address and the length of the array charged last, so that one array a fork
+    /// point keeps on the data stack and a collector takes again and again is charged once.
+    last_charged: (usize, usize),
+    /// The entries of [`Vm::charges`] the charge bookkeeping examined, for the test that pins it
+    /// at O(1) per operation (#8241): any search it does must count what it reads here.
+    #[cfg(test)]
+    charge_reads: u64,
     /// The CPU's counter when this machine was made ([`ticks::now`]), so that the run's first
     /// read of the clock can tell a first leaf that ran a period from a short run.
     #[cfg(feature = "std")]
@@ -1154,6 +1163,9 @@ impl<'c, 'e> Vm<'c, 'e> {
             memory_over: false,
             collected: 0,
             charges: Vec::new(),
+            last_charged: (0, 0),
+            #[cfg(test)]
+            charge_reads: 0,
             #[cfg(feature = "std")]
             made: ticks::now(),
             #[cfg(test)]
@@ -1515,13 +1527,6 @@ impl<'c, 'e> Vm<'c, 'e> {
     #[inline(always)]
     fn append(&mut self, at: usize, value: OwnedValue) -> Result<(), Raise> {
         self.check_memory()?;
-        if self.code.tracks {
-            if let OwnedValue::Array(items) = &value {
-                if items.len() > FREE_ENTRIES {
-                    self.charge_collected(at, items)?;
-                }
-            }
-        }
         let Slot::Acc(items) = &mut self.slots[at] else {
             return Ok(());
         };
@@ -1543,10 +1548,22 @@ impl<'c, 'e> Vm<'c, 'e> {
         Ok(())
     }
 
-    /// Charge `items`, an array of more than [`FREE_ENTRIES`] entries the collector in slot `at`
-    /// takes in code that tracks paths, to [`Limits::collected`] (#8241), or refuse it as past the
-    /// memory limit ([`memory_refusal`]): an array another value shares holds nothing new and is
-    /// not charged.
+    /// `APPEND`'s charge (#8241), in code that tracks paths: the value on top of the data stack,
+    /// which the collector in slot `at` is about to take, when it is an array of more than
+    /// [`FREE_ENTRIES`] entries ([`Vm::charge_collected`]).
+    #[inline(always)]
+    fn charge_top(&mut self, at: usize) -> Result<(), Raise> {
+        if let OwnedValue::Array(items) = self.data.top() {
+            if items.len() > FREE_ENTRIES {
+                return self.charge_collected(at);
+            }
+        }
+        Ok(())
+    }
+
+    /// Charge the array on top of the data stack, of more than [`FREE_ENTRIES`] entries, which
+    /// the collector in slot `at` takes in code that tracks paths, to [`Limits::collected`]
+    /// (#8241), or refuse it as past the memory limit ([`memory_refusal`]).
     ///
     /// A path walk with no end (`[path(recurse(.a))]`) outputs paths a key longer each time, so
     /// its collector holds O(n²) keys after n outputs, which the byte budget never sees and the
@@ -1554,18 +1571,31 @@ impl<'c, 'e> Vm<'c, 'e> {
     /// 2.2 GB, where the shipped `recurse` refuses the same walk (`recurse: maximum nodes
     /// exceeded`); jq 1.7.1 runs until its allocation fails. Only the entries past the 64th count,
     /// so a collector of the paths of a real document is charged nothing, whatever their number.
-    /// The bound is on what the open collectors hold together: before refusing, the charges of
-    /// collectors that are no longer open are dropped ([`Vm::drop_dead_charges`]).
+    ///
+    /// Read before `APPEND` pops it: an array that no other value shares is new to the collector,
+    /// whether the pop moves it or copies it out of a block a fork point protects (a `?`, a `try`
+    /// or a label around the walk, whose copy goes with the fork point). One another value
+    /// shares (a variable's) holds nothing new and is not charged, nor is the array charged last,
+    /// taken again. The bound is on what the open collectors hold together ([`Vm::charges`]).
     #[cold]
     #[inline(never)]
-    fn charge_collected(&mut self, at: usize, items: &ArrayVec) -> Result<(), Raise> {
-        if items.is_shared() {
+    fn charge_collected(&mut self, at: usize) -> Result<(), Raise> {
+        let OwnedValue::Array(items) = self.data.top() else {
+            return Ok(());
+        };
+        let id = (items.as_ptr() as usize, items.len());
+        if items.is_shared() || id == self.last_charged {
             return Ok(());
         }
+        self.last_charged = id;
         let charge = items.len() - FREE_ENTRIES;
-        match self.charges.iter_mut().rev().find(|(slot, _)| *slot == at) {
-            Some((_, held)) => *held = held.saturating_add(charge),
-            None => {
+        #[cfg(test)]
+        {
+            self.charge_reads += 1;
+        }
+        match self.charges.last_mut() {
+            Some((slot, held)) if *slot == at => *held = held.saturating_add(charge),
+            _ => {
                 if self.charges.try_reserve(1).is_err() {
                     return Err(memory_refusal());
                 }
@@ -1574,53 +1604,27 @@ impl<'c, 'e> Vm<'c, 'e> {
         }
         self.collected = self.collected.saturating_add(charge);
         if self.collected > self.limits.collected {
-            self.drop_dead_charges();
-            if self.collected > self.limits.collected {
-                return Err(memory_refusal());
-            }
+            return Err(memory_refusal());
         }
         Ok(())
     }
 
-    /// Drop the charge of the collector in slot `at`, which is handed on (`LOAD_ACC`) or replaced
-    /// (`NEW_ACC`), if it has one.
+    /// Drop the charge of the collector in slot `at`, which hands its array on (`LOAD_ACC`) or is
+    /// left by an error, a `?` or a `break` ([`Vm::backtrack`]), if it was charged: it is then the
+    /// innermost open collector charged, the top of [`Vm::charges`].
     #[cold]
     #[inline(never)]
     fn drop_charge(&mut self, at: usize) {
-        if let Some(i) = self.charges.iter().rposition(|(slot, _)| *slot == at) {
-            let (_, held) = self.charges.swap_remove(i);
-            self.collected = self.collected.saturating_sub(held);
+        #[cfg(test)]
+        {
+            self.charge_reads += 1;
         }
-    }
-
-    /// Drop the charges of collectors that are no longer open: an error, a `?` or a `break` left
-    /// them, or their frame returned, with no `LOAD_ACC` or `NEW_ACC` in their slot since. A
-    /// `[...]` is open while the fork point that resumes its `LOAD_ACC` is on the stack (no dead
-    /// fork point is one, [`Vm::drop_dead_forks`]), so the charges kept are those of the slots
-    /// such fork points name. A collector left in a live slot still holds its arrays until the next
-    /// one starts there, but jq frees them as it unwinds, and the bound stands in for jq's memory.
-    #[cold]
-    #[inline(never)]
-    fn drop_dead_charges(&mut self) {
-        let mut open = Vec::new();
-        for fork in &self.forks {
-            if let Kind::Branch(at) = fork.kind {
-                if let Insn::LoadAcc(s) = self.code.insns[at] {
-                    let base = usize::try_from(fork.frames.0)
-                        .ok()
-                        .and_then(|f| self.frames.data.get(f))
-                        .map(|block| block.value.base as usize);
-                    if let Some(base) = base {
-                        if open.try_reserve(1).is_err() {
-                            return;
-                        }
-                        open.push(base + s as usize);
-                    }
-                }
+        if let Some(&(slot, held)) = self.charges.last() {
+            if slot == at {
+                self.charges.pop();
+                self.collected = self.collected.saturating_sub(held);
             }
         }
-        self.charges.retain(|(at, _)| open.contains(at));
-        self.collected = self.charges.iter().map(|(_, held)| *held).sum();
     }
 
     /// Whether the process has room, under [`Limits::memory`]'s limit, for a vector of `old`
@@ -2108,14 +2112,14 @@ impl<'c, 'e> Vm<'c, 'e> {
             }
             Insn::NewAcc(s) => {
                 let at = self.slot_at(0, *s);
-                if self.collected != 0 {
-                    self.drop_charge(at);
-                }
                 self.slots[at] = Slot::Acc(Vec::new());
             }
             Insn::Append(s) => {
-                let v = self.data.pop();
                 let at = self.slot_at(0, *s);
+                if self.code.tracks {
+                    self.charge_top(at)?;
+                }
+                let v = self.data.pop();
                 self.append(at, v)?;
             }
             Insn::LoadAcc(s) => {
@@ -3180,6 +3184,14 @@ impl<'c, 'e> Vm<'c, 'e> {
                 Kind::Branch(at) => {
                     if err.is_none() {
                         return Ok(Some(at));
+                    }
+                    if self.collected != 0 {
+                        // A collector an error or a `break` leaves: its fork point would have
+                        // resumed its `LOAD_ACC`, in the frame now restored (#8241).
+                        if let Insn::LoadAcc(s) = self.code.insns[at] {
+                            let slot = self.slot_at(0, s);
+                            self.drop_charge(slot);
+                        }
                     }
                 }
                 Kind::TryEnd => {

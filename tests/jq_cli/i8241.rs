@@ -143,6 +143,37 @@ fn a_collector_left_by_an_error_or_a_break_gives_its_charge_back_8241() -> Resul
     Ok(())
 }
 
+/// A `?`, a `try` or a label around the walk inside the collector does not hide it from the bound
+/// (the review of PR #8260 found each grew past 3 GB, where `SUCCINCTLY_CALL_MACHINE=0` refuses it
+/// at its `recurse` node cap). And 20,000 collectors open at once, each charged one array, answer
+/// as jq 1.7.1 does (`2`): the bookkeeping is O(1) per collector.
+#[test]
+fn a_walk_under_a_try_or_a_label_is_charged_8241() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for program in [
+        "[path(recurse(.x))?] | length",
+        "[try path(recurse(.x)) catch 0] | length",
+        "[label $f | path(recurse(.x))] | length",
+        "def w: ., (.x | w); [label $g | path(w)] | length",
+    ] {
+        let program = format!("{R}{program}");
+        let (out, err, code, decisions) = run(&program, Some("10000"), dir.path())?;
+        assert_eq!(
+            (out.as_str(), err.as_str(), code),
+            ("", "jq: error (at <unknown>): memory limit exceeded\n", 5),
+            "{program}"
+        );
+        assert_eq!(decisions, "taken\n", "{program}");
+    }
+    let program = format!(
+        "{R}[path(r)] as $p | def w: if . == 0 then 0 else [[range(65)], (. - 1 | w)] | length end; \
+         20000 | w"
+    );
+    let (out, err, code, _) = run(&program, None, dir.path())?;
+    assert_eq!((out.as_str(), err.as_str(), code), ("2\n", "", 0));
+    Ok(())
+}
+
 /// A value of the override that is not a number is warned about, and the shipped bound applies.
 #[test]
 fn a_collected_bound_that_is_not_a_number_is_warned_about_8241() -> Result<()> {

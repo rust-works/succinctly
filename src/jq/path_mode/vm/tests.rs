@@ -3148,10 +3148,91 @@ fn the_collected_bound_charges_only_new_arrays_in_path_code_8241() {
     );
 }
 
+/// The charge bookkeeping is O(1) per collector, however many are open at once (#8241): a
+/// recursion D deep holds D open collectors, each charged one array, and the entries of
+/// [`Vm::charges`] it reads grow with D, not D². The review of PR #8260 measured a search of the
+/// open collectors at 2.64 s for D = 100,000 and 9.90 s for D = 200,000.
+#[test]
+fn the_charge_bookkeeping_reads_a_bounded_number_of_entries_per_collector_8241() {
+    let reads = |depth: usize| {
+        let filter = format!(
+            "def r: if false then r else . end; [path(recurse(.x; false))] as $p | \
+             def w: if . == 0 then 0 else [([range(65)] | r), (. - 1 | w)] | length end; {depth} | w"
+        );
+        let program = program(&filter);
+        with_prelude(|prelude| {
+            let it = Interp::new(prelude);
+            let code = compile::compile(&it, &program).unwrap_or_else(|e| panic!("{e}"));
+            let mut vm = Vm::new(&it, &code, SHIPPED);
+            let mut out = Vec::new();
+            let result = vm.exec(OwnedValue::Null, &mut |v| {
+                out.push(v);
+                true
+            });
+            assert!(result.is_ok(), "{depth}: {result:?}");
+            assert_eq!(out, [OwnedValue::Int(2)], "{depth}");
+            assert!(vm.charges.is_empty() && vm.collected == 0, "{depth}");
+            vm.charge_reads
+        })
+    };
+    let (small, large) = (reads(1000), reads(4000));
+    assert!(small >= 1000, "{small}");
+    assert!(large <= 4 * small + 16, "{small} then {large}");
+}
+
+/// A `?`, a `try` or a label around the walk inside the collector leaves a copy of each path in
+/// a block its fork point protects, so `APPEND` copies the path out: the path is still charged,
+/// as no other value shares it and the copy goes with the fork point (#8241, found in review
+/// of PR #8260). An array a variable holds is still not charged, nor is one array the fork point
+/// keeps and the collector takes again and again.
+#[test]
+fn a_walk_under_a_try_or_a_label_is_charged_8241() {
+    let limits = Limits {
+        collected: 10_000,
+        ..SHIPPED
+    };
+    for filter in [
+        "[path(recurse(.x))?]",
+        "[try path(recurse(.x)) catch 0]",
+        "[label $f | path(recurse(.x))]",
+        "def w: ., (.x | w); [label $g | path(w)]",
+    ] {
+        let filter = format!("def r: if false then r else . end; {filter}");
+        assert_eq!(
+            machine_within(limits, &filter),
+            refused(0, "memory limit exceeded"),
+            "{filter}"
+        );
+    }
+    let limits = Limits {
+        collected: 0,
+        ..SHIPPED
+    };
+    assert_eq!(
+        machine_within(
+            limits,
+            "def r: if false then r else . end; [path(recurse(.x; false))] as $p | \
+             [([range(100)] | r) | range(1000) as $i | .] | length"
+        ),
+        refused(0, "memory limit exceeded")
+    );
+    assert_eq!(
+        machine_within(
+            Limits {
+                collected: 36,
+                ..SHIPPED
+            },
+            "def r: if false then r else . end; [path(recurse(.x; false))] as $p | \
+             [([range(100)] | r) | range(1000) as $i | .] | length"
+        ),
+        ok(&["1000"])
+    );
+}
+
 /// A collector's charge leaves with it, however it ends (#8241): one an error, a `?` or a
-/// `break` leaves is dropped when the next collector starts in its slot, and in any case before
-/// the bound refuses, once no fork point resumes its `LOAD_ACC`, so a loop of collectors that
-/// each end that way holds one collection's charge, not the sum. Each array of 100 entries is charged 36 against a bound of 50, so two charges held at
+/// `break` leaves is dropped as the backtrack passes the fork point that would resume its
+/// `LOAD_ACC`, so a loop of collectors that each end that way holds one collection's charge, not
+/// the sum. Each array of 100 entries is charged 36 against a bound of 50, so two charges held at
 /// once would be refused. `=0` and jq 1.7.1 answer each row as the machine does.
 #[test]
 fn a_collector_left_by_an_error_or_a_break_gives_its_charge_back_8241() {
@@ -3182,13 +3263,13 @@ fn a_collector_left_by_an_error_or_a_break_gives_its_charge_back_8241() {
             "50",
         ),
         // Two loops whose collectors sit in different slots: the first loop's last collector,
-        // left by an error, is no longer open when the second loop's would pass the bound.
+        // left by an error, has given its charge back before the second loop's starts.
         (
             r#"([range(50) | try ([([range(100)] | r), error("x")]) catch 0] | length), ([range(50) | try ([([range(100)] | r), error("x")]) catch 0] | length)"#,
             "50\n50",
         ),
         // Two definitions whose collectors sit in different slots of the same frame base: the
-        // one an error left is gone with its frame, so its charge is dropped before refusing.
+        // one an error left gives its charge back as the error unwinds its frame.
         (
             r#"def g: [([range(100)] | r), error("x")]; def h: 1 as $a | 2 as $b | [([range(100)] | r), error("y")]; [range(50) | try (if . % 2 == 0 then g else h end) catch 0] | length"#,
             "50",
