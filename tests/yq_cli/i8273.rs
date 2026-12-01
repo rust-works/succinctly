@@ -3,7 +3,8 @@
 //! which reads back as `c: 1`. The anchor soundness pass (#763), which ran only for an input document with
 //! aliases of its own, now also runs over a replayed tree that holds an alias, and judges each alias by its
 //! own node: one whose node no longer holds what it read as when the file was read is dropped, so the node
-//! prints as its value. An alias whose node still holds that value is kept, as main and yq print it. The yq rows were captured from yq v4.53.3.
+//! prints as its value. An alias whose node still holds that value is kept, as main and yq print it.
+//! The yq rows were captured from yq v4.53.3.
 
 use anyhow::Result;
 use std::process::{Command, Stdio};
