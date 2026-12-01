@@ -1193,25 +1193,27 @@ fn file_index_test(condition: &Expr) -> Option<usize> {
     }
 }
 
-/// The replay of `expr` over `input`, or `None` where it is not followed. A tree whose `*alias`
-/// marks would not read back as the value it is printed with (`sort_keys` orders the mappings as
-/// the emitter writes them) is not given (#8273): a write after `load` that replaced the node an
-/// alias stands on (`load("f") | .c = 2` over `b: &a 1` / `c: *a`) keeps the mark in the tree.
+/// The replay of `expr` over `input`, or `None` where it is not followed. Each `*alias` mark of
+/// the tree it gives reads back as the value printed at it (#8273): one that would not, in the
+/// order the emitter writes the keys (`sort_keys`), is dropped by the rules of
+/// `enforce_anchor_soundness`, so the node prints as its value. A write or a merge into what
+/// `load` read (`load("f") | .c = 2` over `b: &a 1` / `c: *a`) is not replayed where the tree
+/// holds an alias.
 pub(super) fn trace(
     expr: &Expr,
     input: &ResultWithComments,
     sort_keys: bool,
 ) -> Option<ResultWithComments> {
-    let (value, tree) = trace_at_depth(expr, input, 0)?;
-    if !holds_alias(&tree) {
-        return Some((value, tree));
+    let (value, mut tree) = trace_at_depth(expr, input, 0)?;
+    if holds_alias(&tree) {
+        // A loaded node is an owned copy, so a write or a merge into it does not follow an alias
+        // to its anchor as yq's does: its aliases are not kept, even where they would read back.
+        if writes_into_load(expr) {
+            return None;
+        }
+        super::enforce_anchor_soundness(&value, &mut tree, sort_keys);
     }
-    // A loaded node is an owned copy, so a write or a merge into it does not follow an alias to
-    // its anchor as yq's does: its aliases are not kept, even where they would still read back.
-    if writes_into_load(expr) {
-        return None;
-    }
-    super::aliases_resolve(&value, &tree, sort_keys).then_some((value, tree))
+    Some((value, tree))
 }
 
 /// Whether `tree` holds an `*alias` mark, on a node or on a mapping key.

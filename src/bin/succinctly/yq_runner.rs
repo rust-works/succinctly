@@ -6742,24 +6742,6 @@ fn enforce_anchor_soundness(value: &OwnedValue, comments: &mut CommentTree, sort
     }
 }
 
-/// Whether every `*alias` mark of `comments` passes the three rules of [`enforce_anchor_soundness`]
-/// as it stands (keys in the emitter's order, sorted under `sort_keys`), so the YAML written from it
-/// reads back as `value` (#8273). A replay of `reshape_presentation` that fails it gives no tree.
-fn aliases_resolve(value: &OwnedValue, comments: &CommentTree, sort_keys: bool) -> bool {
-    let mut declared = IndexMap::new();
-    let mut unresolvable = Unresolvable::default();
-    scan_anchor_soundness(
-        value,
-        comments,
-        sort_keys,
-        &mut declared,
-        &mut unresolvable,
-        &mut Vec::new(),
-        0,
-    );
-    unresolvable.nodes.is_empty() && unresolvable.keys.is_empty()
-}
-
 /// The aliases [`scan_anchor_soundness`] found unresolvable: the path of each node whose own
 /// `*name` mark fails, and (#5469) the path of each mapping holding a key that is such an alias,
 /// with that key.
