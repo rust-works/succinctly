@@ -81,13 +81,15 @@ fn a_collected_path_walk_with_no_end_is_refused_by_the_collected_bound_8241() ->
 }
 
 /// A finite walk answers as jq does while its collector's charge is within the bound, and is
-/// refused one entry below it: `[paths]` of a chain 200 levels deep holds paths of 1 to 200 keys,
-/// charged 1 + 2 + ... + 136 = 9316 entries. A walk whose paths are 64 keys or shorter is charged
-/// nothing.
+/// refused one entry below it: `[paths(r | true)]` of a chain 200 levels deep holds paths of 1 to
+/// 200 keys, charged 1 + 2 + ... + 136 = 9316 entries. A walk whose paths are 64 keys or shorter
+/// is charged nothing. The closure calls a `def`, so `paths` runs on the machine: a bare
+/// `[paths]` is one native leaf since #8248, which the existing evaluator builds outside this
+/// bound, as `SUCCINCTLY_CALL_MACHINE=0` does.
 #[test]
 fn the_collected_bound_falls_where_the_charge_says_8241() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let deep = format!("{R}reduce range(200) as $i (null; {{x: .}}) | [paths] | length");
+    let deep = format!("{R}reduce range(200) as $i (null; {{x: .}}) | [paths(r | true)] | length");
     let (out, err, code, decisions) = run(&deep, Some("9316"), dir.path())?;
     assert_eq!((out.as_str(), err.as_str(), code), ("200\n", "", 0));
     assert_eq!(decisions, "taken\n");
@@ -96,7 +98,8 @@ fn the_collected_bound_falls_where_the_charge_says_8241() -> Result<()> {
         (out.as_str(), err.as_str(), code),
         ("", "jq: error (at <unknown>): memory limit exceeded\n", 5)
     );
-    let shallow = format!("{R}reduce range(64) as $i (null; {{x: .}}) | [paths] | length");
+    let shallow =
+        format!("{R}reduce range(64) as $i (null; {{x: .}}) | [paths(r | true)] | length");
     let (out, err, code, _) = run(&shallow, Some("0"), dir.path())?;
     assert_eq!((out.as_str(), err.as_str(), code), ("64\n", "", 0));
     // The shipped bound answers both.
@@ -112,7 +115,9 @@ fn the_collected_bound_falls_where_the_charge_says_8241() -> Result<()> {
 #[test]
 fn a_collector_left_by_an_error_or_a_break_gives_its_charge_back_8241() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    const P: &str = "[paths] as $p | ";
+    // Code that tracks paths, where collectors are charged: `paths` with a closure that calls a
+    // `def` runs on the machine (a bare `[paths]` is one native leaf since #8248).
+    const P: &str = "[paths(r | true)] as $p | ";
     for (program, want) in [
         (
             r#"[range(700) | try ([([range(100)] | r), error("x")]) catch 0] | length"#,

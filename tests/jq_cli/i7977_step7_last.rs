@@ -71,15 +71,18 @@ fn a_tree_recursion_through_last_answers_at_depth_16_7977() -> Result<()> {
             "{program}"
         );
         assert_eq!(decisions, "taken\n", "{program}");
+        // Which definition the shipped floor names depends on where the native stack runs out,
+        // which differs by platform (CI's x86_64 runner named none where the Mac names `t/1`),
+        // so either refusal passes.
         let (out, err, code, _) = run(program, true, dir.path())?;
-        assert_eq!(
-            (out.as_str(), err.as_str(), code),
-            (
-                "",
+        assert_eq!((out.as_str(), code), ("", 5), "off: {program}");
+        assert!(
+            [
                 "jq: error (at <unknown>): t/1 exceeded maximum recursion depth\n",
-                5
-            ),
-            "off: {program}"
+                "jq: error (at <unknown>): exceeded maximum recursion depth\n",
+            ]
+            .contains(&err.as_str()),
+            "off: {program}: expected a recursion-depth refusal, got {err:?}"
         );
     }
     Ok(())
