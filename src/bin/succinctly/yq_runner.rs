@@ -6756,6 +6756,14 @@ fn enforce_anchor_soundness_from(
     }
 }
 
+/// Whether `expr` holds an arithmetic operator or an op-assignment anywhere (#8273): `+`, `-`, `*`
+/// and its merge forms, `/`, `%`, `+=`, ...
+fn computes(expr: &Expr) -> bool {
+    jq::walk::any_subexpr(expr, &mut |e| {
+        matches!(e, Expr::Arithmetic { .. } | Expr::CompoundAssign { .. })
+    })
+}
+
 /// The literal file names `expr` reads with `load` (#8273), whose documents a replay reads too.
 fn loaded_files(expr: &Expr) -> Vec<String> {
     let mut names = Vec::new();
@@ -6801,7 +6809,8 @@ struct Unresolvable<'v> {
 /// is kept: the node the alias stands on still holds what it read as. An alias whose own node a
 /// write changed (`.c = 2`, `.c.d = 2`, a merge into it) is dropped, and so is one that `-S` would
 /// write before its anchor. An alias of a name no alias of those trees used is judged by the three
-/// rules of [`enforce_anchor_soundness`].
+/// rules of [`enforce_anchor_soundness`]. Where a name is declared twice, in those trees or in the
+/// output, an alias need not stand for the anchor whose value it matches, and there is no origin.
 struct ReplayOrigin {
     /// Each alias name of the trees, with the values its aliases read as there.
     was: HashMap<String, Vec<OwnedValue>>,
@@ -6810,8 +6819,9 @@ struct ReplayOrigin {
 }
 
 impl ReplayOrigin {
-    /// The origin of `tree`, the replayed tree, read from `sources`.
-    fn new(sources: &[ResultWithComments], tree: &CommentTree) -> Self {
+    /// The origin of `tree`, the replayed tree, read from `sources`, or `None` where an anchor name
+    /// is declared more than once in them or in `tree`.
+    fn new(sources: &[ResultWithComments], tree: &CommentTree) -> Option<Self> {
         // Each tree in document order, with the anchors declared so far.
         fn note(
             value: &OwnedValue,
@@ -6852,33 +6862,41 @@ impl ReplayOrigin {
                 _ => {}
             }
         }
-        fn emitted(tree: &CommentTree, out: &mut std::collections::HashSet<String>) {
+        // The anchor names `tree` declares, each with how many times.
+        fn declarations(tree: &CommentTree, out: &mut HashMap<String, usize>) {
             if let Some(name) = tree.declared_anchor() {
-                out.insert(name.to_string());
+                *out.entry(name.to_string()).or_default() += 1;
             }
             match tree {
                 CommentTree::Leaf(_) | CommentTree::Silent(_) => {}
-                CommentTree::Array(_, items) => items.iter().for_each(|item| emitted(item, out)),
+                CommentTree::Array(_, items) => {
+                    items.iter().for_each(|item| declarations(item, out));
+                }
                 CommentTree::Object(_, fields, _) => {
                     for (key, field) in fields.iter() {
                         if let Some(name) = tree.key_anchor(key) {
-                            out.insert(name.to_string());
+                            *out.entry(name.to_string()).or_default() += 1;
                         }
-                        emitted(field, out);
+                        declarations(field, out);
                     }
                 }
             }
         }
+        let mut read = HashMap::new();
         let mut was = HashMap::new();
         for (value, tree) in sources {
+            declarations(tree, &mut read);
             note(value, tree, &mut HashMap::new(), &mut was);
         }
-        let mut names = std::collections::HashSet::new();
-        emitted(tree, &mut names);
-        Self {
-            was,
-            emitted: names,
+        let mut emitted = HashMap::new();
+        declarations(tree, &mut emitted);
+        if read.values().chain(emitted.values()).any(|n| *n > 1) {
+            return None;
         }
+        Some(Self {
+            was,
+            emitted: emitted.into_keys().collect(),
+        })
     }
 
     /// Whether the alias `*name` stays where it reads as `reads` (true for a value it read as when
@@ -12654,14 +12672,16 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 if let Some((traced, tree)) = reshaped {
                     if results[0].0 == traced {
                         // #8273: the replay keeps the marks of the trees it read, a `load`ed
-                        // file's among them, past the writes after them.
-                        if holds_alias_mark(&tree) {
+                        // file's among them, past the writes after them. Not after an operator:
+                        // yq's `+` on an alias node (`.c |= . + 0`) leaves it as it was, which
+                        // main prints, where the value here changed.
+                        if holds_alias_mark(&tree) && !computes(expr) {
                             let mut sources: Vec<ResultWithComments> = loaded_files(expr)
                                 .iter()
                                 .filter_map(|name| load_document_pair(name))
                                 .collect();
                             sources.extend(input.iter().cloned());
-                            replay_origin = Some(ReplayOrigin::new(&sources, &tree));
+                            replay_origin = ReplayOrigin::new(&sources, &tree);
                         }
                         results[0].1 = tree;
                         reconciles = true;
