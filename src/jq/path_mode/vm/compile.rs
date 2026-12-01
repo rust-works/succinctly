@@ -513,10 +513,16 @@ struct Compiler<'c, 'e> {
     tracks: bool,
     /// Whether this pass runs no builtin as a native leaf ([`native_regex`], [`native_path`]):
     /// the program holds a path expression that can ask the identity of a value it did not
-    /// navigate to ([`asks_identity`]), and a native leaf's outputs do not have jq's.
+    /// navigate to ([`asks_identity`]), and a native leaf's outputs do not have jq's; or it can
+    /// see jq's label numbering ([`counts_labels`]), which a native leaf does not advance. Its
+    /// `|=` is then the prelude's `_modify`.
     paths: bool,
     /// Whether the program holds such a path expression ([`asks_identity`]).
     saw_paths: bool,
+    /// Whether the program can see jq's label numbering ([`counts_labels`]): it then runs
+    /// [`PRELUDE`]'s definitions as jq writes them, not [`MACHINE_PRELUDE`]'s spellings, whose
+    /// `sub` enters no label where jq's `+=` enters one per edit (#8248).
+    labels: bool,
     /// Whether the program holds a `?//` (`DESTRUCTURE_ALT`): an error or a `break` raised after
     /// one of its alternatives has output runs the next alternative again, and with it whatever
     /// follows it, so a `|=` whose update reaches one runs `_sp_modify`'s body, whose
@@ -563,7 +569,7 @@ fn compile_moving<'e>(
     // own text holds a path expression that can ask the identity of a value it did not navigate
     // to ([`asks_identity`]) compiles again without native leaves (#8248). A pass that changes
     // nothing more is the last.
-    let (mut tracks, mut paths) = (false, false);
+    let (mut tracks, mut paths) = (false, counts_labels(program));
     loop {
         let (code, saw_paths, saw_tracking) =
             compile_pass(it, program, moves, jumps, leaves, tracks, paths)?;
@@ -617,6 +623,7 @@ fn compile_pass<'e>(
         tracks,
         paths,
         saw_paths: false,
+        labels: counts_labels(program),
         alternatives: any_subexpr(program, &mut |e| {
             matches!(
                 e,
@@ -714,6 +721,23 @@ fn is_path_form(e: &Expr) -> bool {
     }
 }
 
+/// Whether `program` can see jq's label numbering (#8248): it holds a `label` of its own, or can
+/// tell jq's label values from the shipped evaluator's otherwise (`LabelHints`, #7719). jq numbers
+/// every label instance from one counter, the labels its own definitions enter (`first`,
+/// `limit`, `_modify`) included, so a `try (break $f) catch .` after a `map_values` reads how
+/// many paths `_modify` folded over. A native leaf runs the existing evaluator's code, which
+/// enters no label, so such a program runs none: it compiles as one whose path targets ask an
+/// identity ([`Compiler::paths`]). The machine's own code enters each label jq's does, the in-place
+/// `|=` included ([`Compiler::modify`]).
+fn counts_labels(program: &Expr) -> bool {
+    let mut hints = LabelHints::default();
+    any_subexpr(program, &mut |e| {
+        hints.note(e);
+        false
+    });
+    hints.label || hints.observes_label_values(program)
+}
+
 /// Whether `e` is a path expression that can ask the identity (`jv_identical`) of a value it did
 /// not navigate to (#8248): a path target that is not static (`is_dynamic_path_target`). jq asks
 /// a value's identity only while it tracks a path, at `INDEX`/`EACH`, `getpath` and `PATH_END`,
@@ -807,17 +831,98 @@ fn native_regex(b: &Builtin) -> bool {
             .all(|arg| !any_subexpr(arg, &mut needs_the_machine))
 }
 
-/// What a regex builtin's argument may not hold for the builtin to run as one native leaf
-/// ([`native_regex`]): a call (the existing evaluator runs the leaf alone, where no `def` of the
-/// program is in scope), a `break` (to a label outside it), a variable read as `LOADVN`, a form
-/// the machine declines, or a side effect, whose order against the consumer's the machine keeps.
-/// A prelude builtin or a generator is no reason: the existing evaluator runs them as it runs
-/// them with the switch off.
+/// Whether `e` answers at most once on any input, judged by its form alone (#8248): no
+/// generator, and only builtins that answer once of arguments that do. Anything it does not know
+/// counts as more, so `walk(f)` with such an `f` is a generator ([`path_builtin`]), a native leaf
+/// only where every output is taken: a leaf runs to its end, and `first(walk(., range(1e9)))`
+/// stops jq's after one.
+fn at_most_once(e: &Expr) -> bool {
+    use Builtin as B;
+    match e {
+        Expr::Identity
+        | Expr::Field(_)
+        | Expr::Index { .. }
+        | Expr::Slice { .. }
+        | Expr::Literal(_)
+        | Expr::Var(_)
+        | Expr::Not
+        | Expr::Array(_) => true,
+        Expr::Paren(inner) | Expr::Optional(inner) | Expr::Negate(inner) => at_most_once(inner),
+        Expr::Pipe(stages) => stages.iter().all(at_most_once),
+        Expr::Arithmetic { left, right, .. } | Expr::Compare { left, right, .. } => {
+            at_most_once(left) && at_most_once(right)
+        }
+        Expr::And(a, b) | Expr::Or(a, b) | Expr::Alternative(a, b) => {
+            at_most_once(a) && at_most_once(b)
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => at_most_once(cond) && at_most_once(then_branch) && at_most_once(else_branch),
+        Expr::Builtin(b) => {
+            matches!(
+                b,
+                B::Type
+                    | B::Length
+                    | B::Utf8ByteLength
+                    | B::Keys
+                    | B::KeysUnsorted
+                    | B::Has(_)
+                    | B::Select(_)
+                    | B::Empty
+                    | B::Map(_)
+                    | B::MapValues(_)
+                    | B::Add
+                    | B::AsciiDowncase
+                    | B::AsciiUpcase
+                    | B::Ltrimstr(_)
+                    | B::Rtrimstr(_)
+                    | B::Startswith(_)
+                    | B::Endswith(_)
+                    | B::Split(_)
+                    | B::Join(_)
+                    | B::Contains(_)
+                    | B::Reverse
+                    | B::Sort
+                    | B::Unique
+                    | B::ToEntries
+                    | B::FromEntries
+                    | B::WithEntries(_)
+                    | B::ToString
+                    | B::ToNumber
+                    | B::ToJson
+                    | B::FromJson
+                    | B::Explode
+                    | B::Implode
+                    | B::Floor
+                    | B::Sqrt
+                    | B::Abs
+                    | B::Del(_)
+                    | B::Pick(_)
+                    | B::IsNan
+                    | B::IsInfinite
+                    | B::IsNormal
+            ) && builtin_args(b).into_iter().all(at_most_once)
+        }
+        _ => false,
+    }
+}
+
+/// What a regex or path builtin's argument may not hold for the builtin to run as one native
+/// leaf ([`native_regex`], [`native_path`]), the one definition for both: a call (the existing
+/// evaluator runs the leaf alone, where no `def` of the program is in scope), a `break` (to a
+/// label outside it) or a `label`, a variable read as `LOADVN`, a form the machine declines, a
+/// side effect ([`is_effect`]) or a read of the input queue, whose order against the consumer's
+/// the machine keeps (a leaf runs to its end before its first output is used), and a path target
+/// that is not static, which only `path(f)`'s register answers (#8248). A prelude builtin or a
+/// generator is no reason: the existing evaluator runs them as it runs them with the switch off.
 fn needs_the_machine(e: &Expr) -> bool {
     match e {
-        Expr::FuncCall { .. } | Expr::FuncDef { .. } | Expr::Break(_) => true,
+        Expr::FuncCall { .. } | Expr::FuncDef { .. } | Expr::Break(_) | Expr::Label { .. } => true,
         Expr::Var(name) => name.starts_with(LOADVN),
-        _ => declined_anywhere(e) || is_effect(e),
+        Expr::Builtin(Builtin::Input | Builtin::Inputs | Builtin::InputLineNumber) => true,
+        _ => declined_anywhere(e) || is_effect(e) || is_dynamic_path_target(e),
     }
 }
 
@@ -835,12 +940,12 @@ fn collects_native(inner: &Expr) -> bool {
 /// The path builtins jq defines over `path(f)`, `_modify` and `to_entries` (#8248), which the
 /// machine otherwise runs as their prelude bodies, a fold of interpreted steps per element where
 /// the existing evaluator has native code: `Some(true)` for a generator, which can answer once
-/// per node of its input.
+/// per node of its input, or (`walk`) as often as its closure does on the input's root.
 fn path_builtin(b: &Builtin) -> Option<bool> {
     use Builtin as B;
     match b {
-        B::Walk(_)
-        | B::MapValues(_)
+        B::Walk(f) => Some(!at_most_once(f)),
+        B::MapValues(_)
         | B::ToEntries
         | B::FromEntries
         | B::WithEntries(_)
@@ -854,7 +959,7 @@ fn path_builtin(b: &Builtin) -> Option<bool> {
 /// Whether the path builtin `b` ([`path_builtin`]) runs as one native leaf, on the existing
 /// evaluator's own implementation, as `SUCCINCTLY_CALL_MACHINE=0` runs it in a program whose
 /// path targets are all static (#8248): when no argument holds what only the machine can run
-/// ([`needs_the_machine_in_path`]) and its own target, if it takes one, is static. A generator
+/// ([`needs_the_machine`]) and its own target, if it takes one, is static. A generator
 /// does only where every output is taken (`collected`: under a `[...]` or as a `reduce`'s
 /// source), since a leaf runs to its end before its first output is used, and `first(paths)`
 /// stops jq's after one path. Its outputs are what jq's definition answers.
@@ -863,23 +968,7 @@ fn native_path(b: &Builtin, collected: bool) -> bool {
         && !matches!(b, Builtin::Del(t) | Builtin::Pick(t) if !is_static_target(t))
         && builtin_args(b)
             .into_iter()
-            .all(|arg| !any_subexpr(arg, &mut needs_the_machine_in_path))
-}
-
-/// What a path builtin's argument may not hold to run as one native leaf ([`native_path`]):
-/// what a regex builtin's may not ([`needs_the_machine`]), a `label` (a program that can observe
-/// jq's label values runs off the shipped evaluator), a read of the input queue, which the
-/// machine makes at the point jq makes it, where a closure run inside the leaf would read
-/// before the consumer of an earlier output had run, and a path target that is not static,
-/// which only `path(f)`'s register answers.
-fn needs_the_machine_in_path(e: &Expr) -> bool {
-    needs_the_machine(e)
-        || is_dynamic_path_target(e)
-        || matches!(
-            e,
-            Expr::Label { .. }
-                | Expr::Builtin(Builtin::Input | Builtin::Inputs | Builtin::InputLineNumber)
-        )
+            .all(|arg| !any_subexpr(arg, &mut needs_the_machine))
 }
 
 /// Whether `e` runs as one [`Insn::Leaf`]. A leaf runs to its end before its first output is
@@ -1029,8 +1118,9 @@ fn found(blocked: bool) -> Visit {
 /// A C builtin that touches the outside world at the moment it runs: `debug` and `stderr`
 /// write, `halt_error/1` writes its message before it raises, and `modulemeta` reports a module
 /// it cannot load; yq's `load`, `system` and `eval` are here should they ever reach a jq-mode
-/// program. `halt` only raises, and a leaf's raise waits for its earlier outputs; `halt_error/0`
-/// is a prelude call, which no leaf holds; `input`, `inputs` and `input_line_number` are the
+/// program; `debug(msg)` and `halt_error/0`, the prelude's, write too, and a native leaf's
+/// argument may hold a prelude call (#8248). `halt` only raises, and a leaf's raise waits for
+/// its earlier outputs; `input`, `inputs` and `input_line_number` are the
 /// machine's own instructions ([`blocks_leaf`]). `input_filename` reads where the last of those
 /// reads left the input (#7977 step 7), so it is here too: alone it is a leaf that runs at its
 /// moment, and one that answered twice would answer for a read the consumer of its first output
@@ -1042,7 +1132,9 @@ fn is_effect(e: &Expr) -> bool {
         e,
         Expr::Builtin(
             B::Debug
+                | B::DebugMsg(_)
                 | B::Stderr
+                | B::HaltError
                 | B::HaltErrorCode(_)
                 | B::InputFilename
                 | B::ModuleMeta
@@ -1477,9 +1569,12 @@ impl<'e> Compiler<'_, 'e> {
         tag: Option<&'static str>,
     ) -> Result<u32, String> {
         let prelude: &'e Prelude = self.it.prelude;
-        let def = prelude
-            .machine_find(name, arity)
-            .ok_or_else(|| format!("no definition of {name}/{arity}"))?;
+        let def = if self.labels {
+            prelude.find(name, arity)
+        } else {
+            prelude.machine_find(name, arity)
+        }
+        .ok_or_else(|| format!("no definition of {name}/{arity}"))?;
         if let Some(&f) = self.prelude.get(&(def.name, arity, tag)) {
             return Ok(f);
         }

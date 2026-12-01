@@ -4113,8 +4113,9 @@ fn a_dynamic_path_target_runs_no_native_leaf_8248() {
 /// `p |= f` in a program whose path targets are all static is compiled in place (#8248): the
 /// fold of `_sp_modify` over two slots, with `f` inline, rather than the prelude body. Every
 /// row answers as jq 1.7.1 does: a deletion (`empty`), an update that answers twice, nested and
-/// chained updates, an error out of `f`, a `break` out of it, and `getpath`'s error. A program
-/// with a `?//` keeps the prelude body, whose `$__lvn_` moves an alternative's rerun reads.
+/// chained updates, an error out of `f`, and `getpath`'s error. A program with a `?//` keeps the
+/// prelude body, whose `$__lvn_` moves an alternative's rerun reads, and so does one with a
+/// `label` of its own, which can see the labels the body enters.
 #[test]
 fn an_update_compiles_in_place_8248() {
     const R: &str = "def r: if false then r else . end; ";
@@ -4146,9 +4147,10 @@ fn an_update_compiles_in_place_8248() {
             true,
         ),
         (
+            // A user `label` can see jq's label numbering: the prelude's `_modify` (#8248).
             "[1,2] | [label $out | .[] |= ((., break $out) | r)]",
             &["[[1,2]]"],
-            true,
+            false,
         ),
         (
             r#"{"a":{"b":"x"}} | .a.b |= (sub("x"; "y") | r)"#,
@@ -4225,4 +4227,51 @@ fn a_run_asks_identities_only_where_a_path_is_tracked_8248() {
         assert_eq!(machine(&filter), ok(want), "{filter}");
         assert_eq!(path_code(&filter).2, identities, "{filter}");
     }
+}
+
+/// The review of #8248. A native leaf runs its closure to its end before its first output is
+/// used: a closure with a side effect, the prelude's `debug(msg)` and `halt_error/0` among them
+/// ([`compile::needs_the_machine`]), runs the prelude body; so does `walk(f)` with an `f` that
+/// can answer more than once ([`compile::at_most_once`]) where the consumer can stop, and is one
+/// native leaf where every output is taken. A native leaf enters no label, where jq's definitions
+/// enter theirs from the one counter a `try (break $f) catch .` reads, so a program that can see
+/// the numbering runs none, and runs the prelude's own `sub`, whose `+=` enters one per edit.
+#[test]
+fn effects_generators_and_labels_keep_jqs_order_8248() {
+    const R: &str = "def r: if false then r else . end; ";
+    for (filter, want, native) in [
+        (r#"1 | first(walk(., debug("m")))"#, &["1"][..], false),
+        (
+            r#"1 | first(walk(., ("bye\n" | halt_error)))"#,
+            &["1"],
+            false,
+        ),
+        ("[[1]] | first(walk(., 2))", &["[[1,2],2]"], false),
+        ("[[1]] | [walk(., 2)]", &["[[[1,2],2],2]"], true),
+        (
+            "[[1]] | walk(if type == \"number\" then . + 1 else . end)",
+            &["[[2]]"],
+            true,
+        ),
+        (
+            r#"{"a":1,"b":2} | [walk(.), with_entries(.)] | label $f | try (break $f) catch ."#,
+            &[r#"{"__jq":3}"#],
+            false,
+        ),
+        (
+            r#"{"a":[1,2]} | [paths(first(., 1))] | label $f | try (break $f) catch ."#,
+            &[r#"{"__jq":4}"#],
+            false,
+        ),
+    ] {
+        let filter = format!("{R}{filter}");
+        assert_eq!(machine(&filter), ok(want), "{filter}");
+        assert_eq!(path_code(&filter).0, native, "{filter}");
+    }
+    let filter =
+        format!(r#"{R}"aa" | [sub("a"; "b"), gsub("a"; "b")] | label $f | try (break $f) catch ."#);
+    if cfg!(feature = "regex") {
+        assert_eq!(machine(&filter), ok(&[r#"{"__jq":3}"#]), "{filter}");
+    }
+    assert_eq!(regex_code(&filter), (false, true), "{filter}");
 }

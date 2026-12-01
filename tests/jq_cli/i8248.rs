@@ -182,3 +182,65 @@ fn shapes_the_fuzz_checked_answer_as_jq_8248() -> Result<()> {
         .collect();
     check(&rows)
 }
+
+/// The review of #8248: a native leaf runs its closure to its end before its first output is
+/// used, so a closure with a side effect (`debug(msg)`, `halt_error/0`, the prelude's) or one
+/// that answers more than once where the consumer can stop (`walk(., g)` under `first`) runs
+/// the prelude body instead; and a native leaf enters none of the labels jq's definitions do,
+/// so a program that can see jq's label numbering (`try (break $f) catch .`) runs no native
+/// leaf and the prelude's own `sub`, whose `+=` enters one per edit.
+#[test]
+fn effects_and_label_numbers_answer_as_jq_8248() -> Result<()> {
+    const D: &str = "def d($n): if $n <= 0 then . else d($n - 1) end; ";
+    let rows = [
+        (format!(r#"{D}first(walk(., debug("m")))"#), "1", "1\n", "", 0),
+        (
+            format!(r#"{D}walk(., debug("m")) | debug("c") | empty"#),
+            "1",
+            "",
+            "[\"DEBUG:\",\"c\"]\n[\"DEBUG:\",\"m\"]\n[\"DEBUG:\",\"c\"]\n",
+            0,
+        ),
+        (
+            format!(r#"{D}reduce paths(debug("m")) as $p (0; debug("u") | .+1)"#),
+            r#"{"a":1,"b":2}"#,
+            "2\n",
+            "[\"DEBUG:\",\"m\"]\n[\"DEBUG:\",\"m\"]\n[\"DEBUG:\",\"u\"]\n[\"DEBUG:\",\"m\"]\n[\"DEBUG:\",\"u\"]\n",
+            0,
+        ),
+        (
+            format!(r#"{D}first(walk(., ("bye\n" | halt_error)))"#),
+            "1",
+            "1\n",
+            "",
+            0,
+        ),
+        (format!("{D}first(walk(., range(1e9)))"), "1", "1\n", "", 0),
+        (
+            format!("{D}map_values(.) | label $f | try (break $f) catch ."),
+            r#"{"a":1,"b":2}"#,
+            "{\"__jq\":2}\n",
+            "",
+            0,
+        ),
+        (
+            format!(r#"{D}sub("a"; "b") as $v | label $f | try (break $f) catch ."#),
+            r#""aa""#,
+            "{\"__jq\":1}\n",
+            "",
+            0,
+        ),
+        (
+            format!("{D}[paths(first(., 1))] | label $f | try (break $f) catch ."),
+            r#"{"a":[1,2]}"#,
+            "{\"__jq\":4}\n",
+            "",
+            0,
+        ),
+    ];
+    let rows: Vec<Row<'_>> = rows
+        .iter()
+        .map(|(p, i, o, e, c)| (p.as_str(), *i, *o, *e, *c))
+        .collect();
+    check(&rows)
+}
