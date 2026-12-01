@@ -15837,6 +15837,11 @@ struct CursorDocument<C: DocumentCursor> {
     root: C,
     /// What the run has materialized of the document ([`doc_memo`]), from [`DocNodes::begin`].
     memo: core::cell::RefCell<Option<doc_memo::Scope>>,
+    /// The scans for the slots the run's leaves read (#3702), resumed across them over this
+    /// document, from [`DocNodes::begin`]: a document the run materializes whole reads no slot
+    /// through the index, so it opens none, as before step 9 (#8288: an NDJSON record paid for
+    /// opening and closing them).
+    slots: core::cell::RefCell<Option<DocumentScope>>,
     /// [`DocumentCursor::document_token`] of `root`, so a cursor of another document a leaf could
     /// answer is never taken for one of this document's nodes.
     token: usize,
@@ -15860,6 +15865,7 @@ impl<C: DocumentCursor> CursorDocument<C> {
             token: root.document_token(),
             root,
             memo: core::cell::RefCell::new(None),
+            slots: core::cell::RefCell::new(None),
             reads: core::cell::Cell::new(0),
             read_limit: core::cell::Cell::new(usize::MAX),
             whole: core::cell::Cell::new(false),
@@ -15960,11 +15966,18 @@ impl<C: DocumentCursor> DocNodes for CursorDocument<C> {
         }
     }
 
+    fn small(&self, least: usize) -> bool {
+        // A node opens at a byte of its own, so a document of fewer bytes than `least` holds fewer
+        // nodes, which an NDJSON record answers without the match of its root (#8288).
+        self.root.doc_text().len() < least
+    }
+
     fn begin(&self) {
         let budget = self.nodes().unwrap_or(usize::MAX);
         self.read_limit.set(super::path_mode::read_limit(budget));
         self.reads.set(0);
         self.whole.set(false);
+        *self.slots.borrow_mut() = Some(slot_memo::enter(self.token));
         *self.memo.borrow_mut() = Some(doc_memo::enter(self.token, budget));
     }
 
@@ -15979,7 +15992,9 @@ impl<C: DocumentCursor> DocNodes for CursorDocument<C> {
 
     fn owned(&self, node: usize) -> Result<OwnedValue, EvalError> {
         let value = to_owned_cursor::<JqSemantics, _>(&self.cursor(node)?)?;
-        self.settle_memo();
+        if doc_memo::active() {
+            self.settle_memo();
+        }
         Ok(value)
     }
 
@@ -16221,9 +16236,7 @@ fn machine_over<C: DocumentCursor>(
     cursor: C,
     on_value: &mut dyn FnMut(GenericResult<C::Value>) -> bool,
 ) -> Option<Control> {
-    // #3702: the scans for the slots the run's leaves read resume across them, over this
-    // document.
-    let _slots = slot_memo::enter(cursor.document_token());
+    // #3702's slot scans are opened by a run over the document itself (`DocNodes::begin`).
     let doc = CursorDocument::new(cursor);
     super::path_mode::run_program_over(expr, &doc, &mut |v| match v {
         DocVal::Owned(v) => on_value(GenericResult::Owned(v)),

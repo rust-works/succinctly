@@ -2285,6 +2285,9 @@ pub(crate) trait DocNodes {
     fn root(&self) -> usize;
     /// How many nodes the root's subtree holds, its own included, if the format can say.
     fn nodes(&self) -> Option<usize>;
+    /// Whether the document is known to hold fewer than `least` nodes without counting them
+    /// (#8288): an NDJSON record shorter than `least` bytes is.
+    fn small(&self, least: usize) -> bool;
     /// Start remembering what the run materializes of the document, so a node read again (or a
     /// node inside one read before) shares the value built first (#8251's review).
     fn begin(&self);
@@ -2405,8 +2408,13 @@ pub(crate) fn run_program_over(
         None
     };
     let least = DOCUMENT_NODES_LEAST.load(core::sync::atomic::Ordering::Relaxed);
-    let large = doc.nodes().is_some_and(|n| n >= least);
-    if let Some(machine) = machine.as_ref().filter(|m| large && m.reads_documents()) {
+    // Counted only for a program that would read the document, and only when its length does not
+    // already say it is small: each count is a match of the root's parenthesis, paid per NDJSON
+    // record before #8288.
+    let reads = machine.as_ref().filter(|m| {
+        m.reads_documents() && !doc.small(least) && doc.nodes().is_some_and(|n| n >= least)
+    });
+    if let Some(machine) = reads {
         // Nothing of the document is the run's to keep, the caller holding its text and index,
         // unless it is run again over the materialized document (below).
         #[cfg(feature = "std")]
