@@ -3234,8 +3234,8 @@ That holds for a last stage that is a literal, a collection, an object of consta
 The other last stages yq answers once there stop it too when the target answers something as a value ([#8267](https://github.com/rust-works/succinctly/issues/8267), `tests/yq_cli/i8267.rs`): a string interpolation, an operator over such stages (`1 + 1`, `1 == 1`), a comma of them and navigation (`(1, .x)`), a binding's body (`. as $x | 1`), and any of these behind a trailing `select`, so `del(.a, (.e[] | "x\(.)"))` and `del(.a, (.e[] | 1 | select(true)))` delete nothing.
 `.e[] | 1 | select(false)` answers nothing in yq either, and stops nothing.
 A target that is neither a path nor a parentless value may stand in such a list when it answers nothing (`.zz[] | $v` with `.zz` missing); one that answers something keeps the old route.
-A variable after an empty stage is not taken: yq answers the bound node, which keeps its parent when it was bound to a path (`.b as $v | del(.a, (.e[] | $v))` deletes `.a` and `.b`, as here), but `"q" as $v | del(.a, (.e[] | $v))` keeps `.a` in yq and deletes it here.
-A comma inside another pipe (`del(.top | (.a, (.e[] | 1)))`) and a target whose own stages do not start with a pipe still yield no stop here.
+A variable after an empty stage is not taken: yq answers the bound node, which keeps its parent when it was bound to a path (`.b as $v | del(.a, (.e[] | $v))` deletes `.a` and `.b` in yq, and still refuses with `Invalid path expression` here), and `"q" as $v | del(.a, (.e[] | $v))` keeps `.a` in yq and deletes it here.
+A comma inside another pipe is not split into targets, so it gets no stop here: with `top: {a: 1, e: []}`, yq's `del(.top | (.a, (.e[] | 1)))` deletes nothing.
 A pipe of navigation that ends in `tostring`, `length`, `not`, `@json`, `tojson` or `type` deletes the navigation, as
 yq's derived value keeps its source's slot (`del(.b | tostring)` deletes `.b`, `del(.arr[] |
 tostring)` empties `.arr`, [#4476](https://github.com/rust-works/succinctly/issues/4476)): those

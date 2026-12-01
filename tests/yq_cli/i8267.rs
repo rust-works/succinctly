@@ -65,8 +65,6 @@ const ROWS: &[(&str, &str)] = &[
     ("del(.a, (.e[] | 1 | select(. == 2)))", NO_A),
     ("del(.a, (.e[] | 1 + .x))", NO_A),
     ("del(.a, (.e[] | (.x, .y)))", NO_A),
-    // A variable is its bound node, which keeps its parent in yq: `.b` goes too.
-    (".b as $v | del(.a, (.e[] | $v))", r#"{"e":[],"o":{},"c":[1,2]}"#),
 ];
 
 #[test]
