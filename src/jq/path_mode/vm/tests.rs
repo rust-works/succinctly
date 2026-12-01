@@ -3305,6 +3305,189 @@ fn a_collector_left_by_an_error_or_a_break_gives_its_charge_back_8241() {
     );
 }
 
+/// The forms of holding a path walk's outputs that #8241's collector charge does not see, each
+/// with `def r: if false then r else . end;`: a fork point inside the collector's body, a path
+/// wrapped, a variable, `limit` and a `reduce` state.
+const HELD_WALKS: [&str; 10] = [
+    r#"[path(recurse(.["x"])) | first(.)]"#,
+    r#"[path(recurse(.["x"])) | (r, 1)]"#,
+    r#"[path(recurse(.["x"])) | first(r)]"#,
+    r#"[path(recurse(.["x"])) | limit(1; r)]"#,
+    r#"[path(recurse(.["x"])) | label $l | (r, break $l)]"#,
+    r#"[path(recurse(.["x"])) | try (r, error("e")) catch empty]"#,
+    r#"[path(recurse(.["x"])) | [.]]"#,
+    "def w: ., (.x | w); [path(w) as $p | $p]",
+    "def w: ., (.x | w); [limit(100000; path(w))]",
+    "def w: ., (.x | w); reduce path(w) as $p ([]; . + [$p])",
+];
+
+/// `filter`'s answer within `limits`, and whether [`Vm::charge_walk`] refused it.
+fn walk_answer(limits: Limits, filter: &str) -> (Result<(), String>, bool) {
+    let program = program(filter);
+    with_prelude(|prelude| {
+        let it = Interp::new(prelude);
+        let code = compile::compile(&it, &program).unwrap_or_else(|e| panic!("{filter}: {e}"));
+        let mut vm = Vm::new(&it, &code, limits);
+        let result = vm.exec(OwnedValue::Null, &mut |_| true);
+        (
+            result.map_err(|raise| format!("{raise:?}")),
+            vm.walk_refused,
+        )
+    })
+}
+
+/// A path walk with no end is refused however it holds its outputs (#8269): the keys of the paths
+/// it has output that the program still holds are charged, past the 64th key of each path, read
+/// from samples `PATH_END` takes, uncatchably, with the memory bound's wording. A fake probe that
+/// reads 1 MiB more at each sample, against a limit of 512 MiB, ends a regression with the memory
+/// limit's refusal, of the same wording, rather than filling the machine, and the test tells the
+/// two apart.
+#[test]
+fn a_path_walk_with_no_end_is_refused_however_it_is_held_8269() {
+    let limits = Limits {
+        collected: 10_000,
+        ..SHIPPED
+    };
+    for walk in HELD_WALKS {
+        for filter in [
+            format!("def r: if false then r else . end; {walk} | length"),
+            format!(r#"def r: if false then r else . end; try ({walk} | length) catch "caught""#),
+        ] {
+            let capped = probed(limits, 512 << 20, 0, 1 << 20);
+            let (result, by_walk) = walk_answer(capped, &filter);
+            assert!(
+                result
+                    .as_ref()
+                    .is_err_and(|e| e.contains("memory limit exceeded")),
+                "{filter}: {result:?}"
+            );
+            assert!(
+                by_walk,
+                "{filter}: refused by the memory limit, not the walk"
+            );
+        }
+    }
+}
+
+/// The walk's charge falls where its keys say, per `path(f)`: [`WALK`]'s 200 paths wrapped
+/// answer within a bound of exactly their keys past the 64th and are refused within one less (the
+/// walk is checked when its keys pass the bound), and ten walks in a row each answer within it,
+/// as each `path(f)` starts its own charge. Each form answers as jq 1.7.1 does within the bound
+/// (`/usr/bin/jq -nc`). What a program builds from each path, a string or its keys one by one,
+/// is not the path, and is not charged at all.
+#[test]
+fn the_walk_charge_falls_where_its_keys_say_8269() {
+    let charge = walk_charge(200);
+    let at = |collected| Limits {
+        collected,
+        ..SHIPPED
+    };
+    let filter = format!("{CHAIN} | [{WALK} | [.]] | length");
+    assert_eq!(machine_within(at(charge), &filter), ok(&["200"]));
+    assert_eq!(
+        machine_within(at(charge - 1), &filter),
+        refused(0, "memory limit exceeded")
+    );
+    let filter = format!("{CHAIN} | [range(10) as $i | [{WALK} | [.]] | length] | add");
+    assert_eq!(machine_within(at(charge), &filter), ok(&["2000"]));
+    for (body, want) in [
+        ("first(.)", "200"),
+        ("(r, 1)", "400"),
+        ("first(r)", "200"),
+        ("limit(1; r)", "200"),
+        ("label $l | (r, break $l)", "200"),
+        (r#"try (r, error("e")) catch empty"#, "200"),
+        ("[.]", "200"),
+    ] {
+        let filter =
+            format!("def r: if false then r else . end; {CHAIN} | [{WALK} | {body}] | length");
+        assert_eq!(machine_within(at(charge), &filter), ok(&[want]), "{filter}");
+        assert_eq!(
+            machine_within(at(charge - 1), &filter),
+            refused(0, "memory limit exceeded"),
+            "{filter}"
+        );
+    }
+    for (filter, want) in [
+        (
+            format!(
+                "def w: if . == null then empty else ., (.x | w) end; \
+                 {CHAIN} | [path(w) as $p | $p] | length"
+            ),
+            "200",
+        ),
+        (
+            "def w: ., (.x | w); [limit(200; path(w))] | map(length) | add".to_string(),
+            "19900",
+        ),
+        (
+            "def w: ., (.x | w); reduce limit(200; path(w)) as $p ([]; . + [$p]) | \
+             map(length) | add"
+                .to_string(),
+            "19900",
+        ),
+    ] {
+        assert_eq!(machine_within(at(charge), &filter), ok(&[want]), "{filter}");
+        assert_eq!(
+            machine_within(at(charge - 1), &filter),
+            refused(0, "memory limit exceeded"),
+            "{filter}"
+        );
+    }
+    for (filter, want) in [
+        (
+            format!("{CHAIN} | [{WALK} | tostring] | map(length) | add"),
+            "79801",
+        ),
+        (format!("{CHAIN} | [{WALK}[]] | length"), "19900"),
+    ] {
+        assert_eq!(machine_within(at(0), &filter), ok(&[want]), "{filter}");
+    }
+}
+
+/// A walk past the bound that holds none of its paths answers as jq 1.7.1 does, whatever else
+/// the program holds (#8269): its 2000 paths come to 1935 * 1936 / 2 keys past the 64th, about
+/// 187 times the bound, and it holds their lengths, a string built from each (600 strings of 5 KB
+/// and up, which made the process grow by the 80 KB a gate on growth allowed, found in review of
+/// PR #8290), or only the last path. Holding every path, or every other one, it is refused.
+#[test]
+fn a_walk_that_holds_none_of_its_paths_is_not_refused_8269() {
+    let limits = Limits {
+        collected: 10_000,
+        ..SHIPPED
+    };
+    const W: &str = "def w: ., (.x | w); ";
+    for (filter, want) in [
+        ("[limit(2000; path(w)) | length] | add", "1999000"),
+        (
+            r#"[limit(600; path(w)) | "y" * (5000 + length)] | length"#,
+            "600",
+        ),
+        (
+            "reduce limit(2000; path(w)) as $p (null; $p) | length",
+            "1999",
+        ),
+        (
+            "[limit(2000; path(w)) as $p | $p | length] | add",
+            "1999000",
+        ),
+    ] {
+        let filter = format!("{W}{filter}");
+        assert_eq!(machine_within(limits, &filter), ok(&[want]), "{filter}");
+    }
+    for filter in [
+        "[limit(2000; path(w)) | [.]] | length",
+        "[limit(2000; path(w)) | select(length % 2 == 0) | [.]] | length",
+    ] {
+        let filter = format!("{W}{filter}");
+        assert_eq!(
+            machine_within(limits, &filter),
+            refused(0, "memory limit exceeded"),
+            "{filter}"
+        );
+    }
+}
+
 /// With a probe no loop is refused for its outputs: past the shipped output bound a loop answers
 /// as jq 1.7.1 answers it, and one that never ends meets its rounds; without one (a library
 /// caller that installs none), the shipped bound stands, so no run is unbounded (#8064).

@@ -2591,6 +2591,12 @@ impl<V: Teardown> ArrayOf<V> {
         self.inner.strong_count() > 1
     }
 
+    /// How many handles share this storage, this one included.
+    #[inline]
+    pub fn handles(&self) -> usize {
+        self.inner.strong_count()
+    }
+
     /// The storage and the window, if this handle owns the storage alone.
     #[inline]
     fn unique_parts(
