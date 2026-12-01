@@ -4937,15 +4937,16 @@ impl Expr {
 
     /// The bracket of a stage [`Self::yq_dotless_bracket_of`] marked, or `None` for any other stage.
     pub(crate) fn yq_dotless_bracket(&self) -> Option<&Self> {
-        fn is_bracket(expr: &Expr) -> bool {
-            match expr {
-                Expr::Index { .. } | Expr::Field(_) | Expr::Slice { .. } => true,
-                Expr::Optional(inner) => is_bracket(inner),
-                _ => false,
-            }
-        }
         match self {
-            Self::Pipe(stages) if stages.len() == 1 && is_bracket(&stages[0]) => stages.first(),
+            Self::Pipe(stages)
+                if stages.len() == 1
+                    && matches!(
+                        stages[0],
+                        Expr::Index { .. } | Expr::Field(_) | Expr::Slice { .. }
+                    ) =>
+            {
+                stages.first()
+            }
             _ => None,
         }
     }

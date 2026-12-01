@@ -175,6 +175,32 @@ fn the_rule_holds_in_writes_8053() -> Result<()> {
     ])
 }
 
+/// A `map` whose body reads path context runs it at each member's position, where a constant
+/// after a splat that answered nothing still runs once over the list.
+#[test]
+fn a_constant_after_an_empty_splat_re_emits_in_a_path_reading_map_8053() -> Result<()> {
+    let doc = "a: 1\nb: [5, 6]\ne: []\nr: 0\n";
+    for (term, expected) in [
+        ("[1]", "[3]"),
+        ("{}", "[3]"),
+        ("(1)", "[3]"),
+        ("$s", "[3]"),
+        ("$e", "[3]"),
+        ("(1, 2)", "[3]"),
+        ("(1 as $x | [$x])", "[3]"),
+        ("{\"p\": 1}", "[3]"),
+        ("$v", "[3,3]"),
+    ] {
+        let filter = format!(
+            ".b as $v | .a as $s | .e as $e | .b | map(select(key == \"zz\") | {term}[0] | 3)"
+        );
+        let (stdout, code) = run_yq_stdin(&filter, doc, &["-o=json", "-I0"])?;
+        assert_eq!(code, 0, "{filter}");
+        assert_eq!(stdout, format!("{expected}\n"), "{filter}");
+    }
+    Ok(())
+}
+
 /// A candidate that reads path context still declines when a dotless bracket follows it, as it did
 /// on main, which matches yq at a position: the node's own value is left alone.
 #[test]
