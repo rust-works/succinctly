@@ -8041,7 +8041,7 @@ Still different:
 - **A document opened by `---` over a comment line** (`---` / `# h` / `a: 1` / `b: ...`) with a later entry picked: yq keeps `# h` under the marker, this build prints the marker alone.
 - **A picked alias whose anchor is not picked** (`pick(["d"])` over `c: &k {z: 1}` / `d: *k`) prints the resolved mapping here and `d: *k` in yq, which then cannot resolve the alias (the anchor soundness rule).
 - **A picked mapping that holds a merge key** (`c:` / `  <<: *x`) prints the merged members here and `!!merge <<: *x` in yq ([#4954](https://github.com/rust-works/succinctly/issues/4954)).
-- **A key listed twice** (`pick(["a", "a"])`) prints the entry once here and twice in yq, which a mapping cannot hold.
+- **A key listed twice** (`pick(["a", "a"])`) prints the entry twice, as yq does since [#8262](https://github.com/rust-works/succinctly/issues/8262), but without its comments, which yq keeps on both.
 - **A `pick` that is not the whole filter** (`.. | pick(...)`, `.c = pick(...)`, `{"z": pick(...)}`, `.[] | pick(...)`) and a pick over a computed value carry no presentation: the replay reads the document, not a computed value.
 - **A document past 1 MiB**: the replay converts the whole document with its comments, where the plain route reads only what is picked (2.7x the time and 3x the memory on a 10 MB document), so a larger one prints the result without the kept nodes' comments and styles, as before.
 
