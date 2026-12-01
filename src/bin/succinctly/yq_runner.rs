@@ -6742,6 +6742,30 @@ fn enforce_anchor_soundness(value: &OwnedValue, comments: &mut CommentTree, sort
     }
 }
 
+/// Holds a tree a `reshape_presentation` replay gave `value` to the rules of
+/// [`enforce_anchor_soundness`] (#8273): an `*alias` of it that would not read back as the value
+/// printed there is dropped, so the node prints as its value. A replay carries the marks of the
+/// trees it read, a `load`ed file's among them, past the writes after them (`load("f") | .c = 2`
+/// over `b: &a 1` / `c: *a` kept `c: *a`), and the pass after evaluation runs only for an input
+/// document with aliases of its own.
+fn settle_replayed_aliases(value: &OwnedValue, tree: &mut CommentTree, sort_keys: bool) {
+    if holds_alias_mark(tree) {
+        enforce_anchor_soundness(value, tree, sort_keys);
+    }
+}
+
+/// Whether `node` or anything under it is an `*alias` reference, a mapping key included (#5469).
+fn holds_alias_mark(node: &CommentTree) -> bool {
+    node.alias_name().is_some()
+        || match node {
+            CommentTree::Leaf(_) | CommentTree::Silent(_) => false,
+            CommentTree::Array(_, items) => items.iter().any(holds_alias_mark),
+            CommentTree::Object(_, fields, _) => fields
+                .iter()
+                .any(|(key, field)| node.key_alias(key).is_some() || holds_alias_mark(field)),
+        }
+}
+
 /// The aliases [`scan_anchor_soundness`] found unresolvable: the path of each node whose own
 /// `*name` mark fails, and (#5469) the path of each mapping holding a key that is such an alias,
 /// with that key.
@@ -12473,10 +12497,11 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                     to_owned_with_comments::<_, YqSemantics>(&cursor.value(), Some(&cursor)).ok();
                 let reshaped = input
                     .as_ref()
-                    .and_then(|input| reshape_presentation::trace(expr, input, sort_keys));
+                    .and_then(|input| reshape_presentation::trace(expr, input));
                 if let Some((traced, tree)) = reshaped {
                     if results[0].0 == traced {
                         results[0].1 = tree;
+                        settle_replayed_aliases(&results[0].0, &mut results[0].1, sort_keys);
                         reconciles = true;
                     }
                 }
@@ -17872,17 +17897,16 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             && matches!(results[0], OwnedValue::Array(_) | OwnedValue::Object(_))
             && reshape_presentation::needed(&program.expr))
         .then(|| {
-            // patchcov: coverage tolerate reason="unreachable: run_yq_inner clears args.null_input before this branch (#7052: -n runs as an empty stdin); only the call's formatting changed when trace took sort_keys (#8273)"
-            reshape_presentation::trace(
-                &program.expr,
-                &(OwnedValue::Null, CommentTree::empty()),
-                output_config.sort_keys,
-            )
-            // patchcov: coverage end
+            reshape_presentation::trace(&program.expr, &(OwnedValue::Null, CommentTree::empty()))
         })
         .flatten()
         .filter(|(traced, _)| *traced == results[0])
-        .map(|(_, tree)| tree);
+        // patchcov: coverage tolerate reason="unreachable: run_yq_inner clears args.null_input before this branch (#7052: -n runs as an empty stdin), so this --null-input route has no caller"
+        .map(|(_, mut tree)| {
+            settle_replayed_aliases(&results[0], &mut tree, output_config.sort_keys);
+            tree
+        });
+        // patchcov: coverage end
         for result in results {
             let split_separator = split_doc_state.write_separator(&mut writer, &output_config)?;
             any_truthy |= !jq::yq_owned_no_match(&result); // patchcov: coverage tolerate-line reason="unreachable: run_yq_inner clears args.null_input before this branch (#7052: -n runs as an empty stdin), so this --null-input route has no caller"

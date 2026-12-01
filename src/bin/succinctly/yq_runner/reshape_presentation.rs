@@ -1193,34 +1193,8 @@ fn file_index_test(condition: &Expr) -> Option<usize> {
     }
 }
 
-/// The replay of `expr` over `input`, or `None` where it is not followed. Each `*alias` mark of
-/// the tree it gives reads back as the value printed at it (#8273): one that would not, in the
-/// order the emitter writes the keys (`sort_keys`), is dropped by the rules of
-/// `enforce_anchor_soundness`, so the node prints as its value. A write after `load` that replaced
-/// the node an alias stood on (`load("f") | .c = 2` over `b: &a 1` / `c: *a`) leaves the mark in the
-/// tree, and the caller runs that pass only for an input document with aliases of its own.
-pub(super) fn trace(
-    expr: &Expr,
-    input: &ResultWithComments,
-    sort_keys: bool,
-) -> Option<ResultWithComments> {
-    let (value, mut tree) = trace_at_depth(expr, input, 0)?;
-    if holds_alias(&tree) {
-        super::enforce_anchor_soundness(&value, &mut tree, sort_keys);
-    }
-    Some((value, tree))
-}
-
-/// Whether `tree` holds an `*alias` mark, on a node or on a mapping key.
-fn holds_alias(tree: &CommentTree) -> bool {
-    tree.alias_name().is_some()
-        || match tree {
-            CommentTree::Leaf(_) | CommentTree::Silent(_) => false,
-            CommentTree::Array(_, items) => items.iter().any(holds_alias),
-            CommentTree::Object(_, fields, _) => fields
-                .iter()
-                .any(|(key, field)| tree.key_alias(key).is_some() || holds_alias(field)),
-        }
+pub(super) fn trace(expr: &Expr, input: &ResultWithComments) -> Option<ResultWithComments> {
+    trace_at_depth(expr, input, 0)
 }
 
 /// Whether `expr` is an entries operator applied to the whole document: `to_entries`, `from_entries`,
@@ -2494,7 +2468,7 @@ mod tests {
             OwnedValue::Array([entry(1), entry(2)].into_iter().collect()),
             CommentTree::array(NodeMeta::empty(), vec![styled, CommentTree::empty()]),
         );
-        let (value, tree) = trace(&Expr::Builtin(Builtin::FromEntries), &input, false).unwrap();
+        let (value, tree) = trace(&Expr::Builtin(Builtin::FromEntries), &input).unwrap();
         assert_eq!(
             value,
             OwnedValue::Object(IndexMap::from([("a".to_string(), OwnedValue::Int(2))]).into())
