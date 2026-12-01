@@ -40,6 +40,7 @@ pub(super) fn configure() {
     path_mode::set_call_machine(on);
     if on {
         install_memory_bound();
+        install_collected_entries();
     }
     if let Some(path) = std::env::var_os(DECISION_LOG_ENV).filter(|_| on) {
         let _ = DECISION_LOG.set(PathBuf::from(path));
@@ -72,6 +73,27 @@ fn install_memory_bound() {
     path_mode::set_call_machine_memory_lazily(memory_source);
 }
 
+/// Overrides the entries past the 64th of each array that the machine's collectors may hold in a
+/// program that tracks paths (#8241), for the tests that drive that bound without filling
+/// gigabytes. A value that is not a number is warned about, and the shipped bound applies.
+const COLLECTED_ENTRIES_ENV: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_COLLECTED_ENTRIES";
+
+/// Set the machine's bound on what a path-tracking program collects from
+/// [`COLLECTED_ENTRIES_ENV`], when it is set.
+fn install_collected_entries() {
+    let Some(value) = std::env::var_os(COLLECTED_ENTRIES_ENV) else {
+        return;
+    };
+    match override_bytes(&value) {
+        Some(entries) => path_mode::set_call_machine_collected_entries(entries),
+        None => eprintln!(
+            "succinctly: warning: {COLLECTED_ENTRIES_ENV}={} is not a number; \
+             the shipped bound applies",
+            value.to_string_lossy()
+        ),
+    }
+}
+
 /// [`MEMORY_LIMIT_ENV`]'s bytes, parsed by [`install_memory_bound`].
 static OVERRIDE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
 
@@ -89,7 +111,8 @@ fn memory_limit(bytes: Option<usize>) -> Option<usize> {
     bytes.or_else(process_memory::limit)
 }
 
-/// [`MEMORY_LIMIT_ENV`]'s value as a number of bytes, if it is one.
+/// [`MEMORY_LIMIT_ENV`]'s value as a number of bytes, if it is one (and
+/// [`COLLECTED_ENTRIES_ENV`]'s as a number of entries).
 fn override_bytes(value: &OsStr) -> Option<usize> {
     value.to_str()?.trim().parse().ok()
 }
