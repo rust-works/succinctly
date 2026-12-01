@@ -220,7 +220,7 @@ fn computed_key_write_still_refused_8012() -> Result<()> {
     ] {
         let (out, err, code) = run(filter)?;
         assert_eq!(code, 1, "{filter}");
-        assert!(out.is_empty(), "{filter}");
+        assert_eq!(out, "", "{filter}");
         assert!(
             err.starts_with("Error: Invalid path expression"),
             "{filter}: {err}"
@@ -258,7 +258,7 @@ fn computed_key_write_in_place_keeps_the_file_8012() -> Result<()> {
 fn computed_key_write_jq_unchanged_8012() -> Result<()> {
     let (out, err, code) = run_jq_stdin_with_stderr("(.a + .b)[.k] = 9", DOC, &["-c"])?;
     assert_eq!(code, 5);
-    assert!(out.is_empty());
+    assert_eq!(out, "");
     assert!(
         err.ends_with(
             "Invalid path expression near attempt to access element \"x\" of {\"x\":1,\"y\":2}\n"
