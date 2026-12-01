@@ -44335,6 +44335,7 @@ fn yq_omit_of_document_sequence<S: EvalSemantics, V: DocumentValue>(
     if alias {
         return Some(GenericResult::OneCursor(*cursor));
     }
+    // STYLE-0012: `.ok()?` hands the call to the bridge, which raises (or suppresses) properly.
     let items = value.as_array()?.collect_cursors_checked().ok()?;
     let mut kept = vec_with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
