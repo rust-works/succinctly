@@ -3337,13 +3337,18 @@ jq-only construct with no yq oracle, and a member that fans out may have resolve
 before the failing step while yq writes all the others, so both keep the refusal rather than a
 silent partial write (pinned by `test_yq_mode_getpath_register_unchanged_2896` and its siblings).
 Still refused: `(.m[] | (.x, [.x][0])) = 9` and `del(.a, (.s, [.n][0]))` (a nested comma or an
-iterate over a failing step: yq writes every other target), a dynamic index or a `?` on the
-failing step (`(.l + [3])[.n] = 5`, `(.l + [3])[0]? = 5`), a bare computed `del()` target --
+iterate over a failing step: yq writes every other target), a `?` on the failing step
+(`(.l + [3])[0]? = 5`), a computed key that fans out (`(.a + .b)[.k, .j] = 9`), a bare computed `del()` target --
 `del((1 + 2))` is a no-op in yq, `del(.s + "x")` deletes `.s` there (yq reads the sum as its left
 operand) -- and, on the CLI's cursor route, a variable-bound target (`.a as $y | .a | ($y.b) = 9`:
 the eager evaluator and the library entry answer yq's unchanged document, the cursor route still
 refuses); the `//=` spelling is not yq's at all.
 Pinned in `test_write_through_a_computed_left_side_is_a_noop_4360`.
+
+A computed key takes the same no-op since [#8012](https://github.com/rust-works/succinctly/issues/8012): `(.a + .b)[.k] = 9`, `.k as $x | (.a + .b)[$x] = 9`, `(.l + .m)[.i] |= 9` and `del({"x": 1}[.k])` leave the document unchanged, as in yq.
+yq reads an array's key as an integer's text, so a computed array indexed by a string, a boolean, `null`, a container or a document's `1.0` (`(.l + .m)[.k] = 9`) still raises, as `.l[.k] = 9` does; the message is jq's `Cannot index array with ...`, not yq's `cannot index array with '...'`.
+A literal array as the container (`[1,2][.i] = 9`) still refuses, as its static form `[1,2][0] = 9` does, where yq leaves the document unchanged.
+Pinned in `tests/yq_cli/i8012.rs`.
 
 ### `del()` with a field key against a scalar root: errors instead of no-op
 

@@ -72383,15 +72383,14 @@ fn test_write_through_a_computed_left_side_is_a_noop_4360() -> Result<()> {
         );
     }
     // The conversion is exact or absent: a target that fans out over a failing step (yq writes every
-    // other target) keeps the loud refusal rather than a partial write, as do a dynamic index and a
-    // `?` on the failing step.
+    // other target) keeps the loud refusal rather than a partial write, as does a `?` on the
+    // failing step. (A computed key takes the no-op since #8012: `tests/yq_cli/i8012.rs`.)
     let doc = r#"{"a":{"b":1},"s":"xyz","n":5,"l":[1,2],"m":[{"x":1},{"x":2}]}"#;
     for filter in [
         "(.m[] | (.x, [.x][0])) = 9",
         "(.l[] | (., [.][0])) |= 9",
         "del(.a, (.s, [.n][0]))",
         "del(.m[] | (.x, [.x][0]))",
-        "(.l + [3])[.n] = 5",
         "(.l + [3])[0]? = 5",
     ] {
         let (_out, err, code) =
