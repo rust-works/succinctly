@@ -3346,8 +3346,9 @@ refuses); the `//=` spelling is not yq's at all.
 Pinned in `test_write_through_a_computed_left_side_is_a_noop_4360`.
 
 A computed key takes the same no-op since [#8012](https://github.com/rust-works/succinctly/issues/8012): `(.a + .b)[.k] = 9`, `.k as $x | (.a + .b)[$x] = 9`, `(.l + .m)[.i] |= 9` and `del({"x": 1}[.k])` leave the document unchanged, as in yq.
-yq reads an array's key as an integer's text, so a computed array indexed by a string, a boolean, `null`, a container or a document's `1.0` (`(.l + .m)[.k] = 9`) still raises, as `.l[.k] = 9` does; the message is jq's `Cannot index array with ...`, not yq's `cannot index array with '...'`.
-A literal array as the container (`[1,2][.i] = 9`) still refuses, as its static form `[1,2][0] = 9` does, where yq leaves the document unchanged.
+yq still walks every step of such a target, and so does succinctly since then, for a static key too: a step into an array refuses a key that is not an integer's text (`(.l + .m)[.k] = 9`, `[.a]["x"] = 9`, `[.a][1.0] = 9`) and a negative index before its start (`(.l + .m)[-5] = 9`), and an update's right side still runs on the value the target reads (`(.a | to_entries)[0] += 9` cannot add a number to a mapping).
+The array-key refusal keeps jq's message (`Cannot index array with string "x"`), not yq's (`cannot index array with 'x'`).
+Still refused where yq leaves the document unchanged: a literal array as the container (`[1,2][.i] = 9`, as its static form `[1,2][0] = 9` does), a `null` key on a mapping (`(.a + .b)[.nul] = 9`: yq reads a missing key's `null` as every value of the mapping, which a value cannot tell apart), and any computed key under `--eval-all`, where yq reads a computed container across the documents (`.a + .b` adds every document's `.a` to every one's `.b`).
 Pinned in `tests/yq_cli/i8012.rs`.
 
 ### `del()` with a field key against a scalar root: errors instead of no-op
