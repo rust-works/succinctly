@@ -86263,13 +86263,20 @@ fn yq_del_branches_with_empty_context_stops<'a, S: EvalSemantics>(
     }
     let mut branches = Vec::new();
     let mut stopped = false;
+    // A list with a target that is not navigation or a parentless value refuses an untracked branch
+    // (below in `resolve_del_path_branches`), and keeps doing so: only a list whose untracked
+    // branches are all stops this adds skips that refusal.
+    let mut any_other = false;
+    let mut any_untracked = false;
     for target in targets {
         let resolved = resolve_terminal::<S>(target, input, false, Untracked::KeepInOrder).ok()?;
         let other = del_target_shape(target) == DelTargetShape::Other;
+        any_other |= other;
         if !resolved.is_empty() {
             if other {
                 return None;
             }
+            any_untracked |= resolved.iter().any(|b| !b.trackable);
             branches.extend(resolved);
             continue;
         }
@@ -86285,6 +86292,9 @@ fn yq_del_branches_with_empty_context_stops<'a, S: EvalSemantics>(
         } else if other && yq_del_target_answers::<S>(target, input)? {
             return None;
         }
+    }
+    if any_other && any_untracked {
+        return None;
     }
     stopped.then_some(branches)
 }
@@ -86332,7 +86342,7 @@ fn yq_del_target_ends_in_constant(target: &Expr) -> bool {
 /// it once it has checked that it answers. Its last stage, after any trailing `select` (which hands
 /// its node on), is a constant ([`yq_del_target_ends_in_constant`]'s), a string interpolation, an
 /// arithmetic or comparison of such operands (`1 + 1`, built from its left node), a binding whose
-/// body is one (`. as $x | 1`), or a comma of them and navigation (`(1, .x)`: navigation answers
+/// body is one (`. as $x | 1`) or is its variable bound to one (`1 as $x | $x`), or a comma of them and navigation (`(1, .x)`: navigation answers
 /// nothing over an empty context, and over a non-empty one the target yields a path and is not
 /// asked). A variable is not one: `.b as $v | del(.a, (.e[] | $v))` deletes `.b` in yq.
 fn yq_del_target_ends_once(target: &Expr) -> bool {
@@ -86363,7 +86373,12 @@ fn yq_del_target_ends_once(target: &Expr) -> bool {
                         .iter()
                         .all(|b| tail(b) || del_target_shape(b) == DelTargetShape::Navigation)
             }
-            Expr::As { body, .. } => tail(body),
+            // `1 as $x | $x` is the literal's own node.
+            Expr::As { expr, var, body } => {
+                tail(body)
+                    || (matches!(unwrap_paren(body), Expr::Var(name) if name == var)
+                        && operand(expr))
+            }
             other => operand(other),
         }
     }

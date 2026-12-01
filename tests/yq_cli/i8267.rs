@@ -57,6 +57,8 @@ const ROWS: &[(&str, &str)] = &[
     ("del(.a, (.e[] | (1, .x)))", KEPT),
     ("del(.a, (.e[] | (.x, 1)), .b)", NO_B),
     ("del(.a, (.e[] | . as $x | 1))", KEPT),
+    ("del(.a, (.e[] | 1 as $x | $x))", KEPT),
+    ("del(.a, (.e[] | 1 as $x | $x), .b)", NO_B),
     ("del(.c[0], (.e[] | 1 + 1), .c[1])", r#"{"a":1,"e":[],"o":{},"c":[1],"b":2}"#),
     // A target that answers nothing either way may stand in the list.
     (r#"del(.a, (.zz[] | $v), (.e[] | "x\(.)"))"#, KEPT),
@@ -121,5 +123,23 @@ fn test_jq_del_unchanged_8267() -> Result<()> {
         r#"{"a":1,"e":[],"b":2}"#,
     )?;
     assert_eq!((stdout.as_str(), code), ("{\"e\":[],\"b\":2}\n", 0));
+    Ok(())
+}
+
+/// A list with a target that is neither a path nor a parentless value still refuses an untracked
+/// branch another target yields (`[.]` over `.c`'s members, which yq builds in each member's slot
+/// and deletes: `c: []` there), rather than taking it as a stop.
+#[test]
+fn test_del_keeps_the_refusal_beside_a_new_stop_8267() -> Result<()> {
+    let (stdout, code) = run(
+        &[
+            "yq",
+            "-o=json",
+            "-I0",
+            r#"del(.a, (.e[] | "x\(.)"), (.c[] | [.]))"#,
+        ],
+        MAP,
+    )?;
+    assert_eq!((stdout.as_str(), code), ("", 1));
     Ok(())
 }
