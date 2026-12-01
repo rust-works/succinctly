@@ -167,7 +167,8 @@ pub(super) enum Insn {
     /// uniquely held container is written in place.
     SetPath,
     /// `[path(t)]` of a static chain `t` ([`Chain`], [`Code::chains`]): `[in] -> [paths]`, its
-    /// errors jq's `INDEX` and `EACH` ones, raised before any path is answered (#8248).
+    /// errors jq's `INDEX` and `EACH` ones, raised before any path is answered (#8248). The
+    /// array is iterated, never collected, so it is not charged to the collected bound (#8241).
     ChainPaths(u32),
     /// `CALL_BUILTIN` of `getpath` outside a tracked path: `[path, in] -> [in's value at path]`,
     /// `null` where the path runs out of the value (#8248, [`Compiler::modify`]).
@@ -2678,10 +2679,12 @@ impl<'e> Compiler<'_, 'e> {
         self.emit(Insn::Load(0, at));
         self.emit(Insn::Append(deleted));
         self.emit(Insn::Backtrack);
-        // `delpaths` of what was recorded, in the order it was.
+        // `delpaths` of what was recorded, in the order it was. The fork point resumes at the
+        // `LOAD_ACC` itself, as a `[...]`'s does, so that an error leaving the fold drops the
+        // collector's charge (`Vm::drop_charge`, #8241).
         self.patch(done);
-        self.emit(Insn::Dup);
         self.emit(Insn::LoadAcc(deleted));
+        self.emit(Insn::Dup);
         self.emit(Insn::Store(dels));
         self.emit(Insn::LoadMove(0, value));
         let delete = Expr::Builtin(Builtin::DelPaths(Box::new(Expr::Var(String::from(

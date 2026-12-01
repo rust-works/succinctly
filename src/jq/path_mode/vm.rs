@@ -2713,6 +2713,11 @@ impl<'c, 'e> Vm<'c, 'e> {
     /// path target navigating into one asks the identity of what it navigated to, which an
     /// unpromoted scalar never has (#8248). Elsewhere no identity is ever asked, and promoting
     /// every string of a `[splits(",")]` would cost a fifth of its run.
+    ///
+    /// What such a leaf collects (`[paths]`, `[tostream]`) never goes through `APPEND`, so it is
+    /// not charged to [`Limits::collected`] (#8241): the existing evaluator builds it, under its
+    /// own bounds and the memory limit, as `SUCCINCTLY_CALL_MACHINE=0` does. A collector of the
+    /// machine's that takes the leaf's array is charged for it as for any other.
     #[inline(never)]
     fn native_leaf(
         &mut self,

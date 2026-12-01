@@ -4275,3 +4275,32 @@ fn effects_generators_and_labels_keep_jqs_order_8248() {
     }
     assert_eq!(regex_code(&filter), (false, true), "{filter}");
 }
+
+/// The in-place `|=` (#8248) collects the paths it deletes with `APPEND`, as a `[...]` collects,
+/// in code that tracks paths, where #8241 charges what a collector takes. Each path it appends is
+/// the one its own slot holds, a shared array the charge passes (a path of 70 keys here), and its
+/// fork point resumes at the `LOAD_ACC` itself, as a `[...]`'s does, so an error that leaves the
+/// fold leaves no charge behind either way.
+#[test]
+fn an_in_place_update_drops_its_deletions_charge_on_an_error_8248() {
+    let filter = "def r: if false then r else . end; reduce range(69) as $i ([1,2]; [.]) | \
+                  try ((.. | numbers) |= (if . == 1 then empty else error(\"x\") end)) catch .";
+    let program = program(filter);
+    with_prelude(|prelude| {
+        let it = Interp::new(prelude);
+        let code = compile::compile(&it, &program).unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            !code.funcs.iter().any(|f| &*f.name == "_sp_modify"),
+            "the update is compiled in place"
+        );
+        let mut vm = Vm::new(&it, &code, SHIPPED);
+        let mut out = Vec::new();
+        let result = vm.exec(OwnedValue::Null, &mut |v| {
+            out.push(v);
+            true
+        });
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(out, [OwnedValue::String("x".into())]);
+        assert!(vm.charges.is_empty() && vm.collected == 0);
+    });
+}
