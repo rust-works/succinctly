@@ -65,8 +65,8 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 /// memory: what the values hold is not counted, nor are `[...]` accumulators and buffered leaf
 /// outputs, which hold values the program builds (they grow fallibly, so a failed allocation is
 /// a refusal too). What a run holds in all is bounded by the memory limit ([`Limits::memory`],
-/// #8064) where a caller installed a probe, and what a path-tracking program's collectors hold by
-/// [`Limits::collected`] (#8241).
+/// #8064) where a caller installed a probe, and what a path-tracking program's collectors hold, and
+/// the paths its walks output that it still holds, by [`Limits::collected`] (#8241, #8269).
 const BUDGET: usize = 1 << 30;
 
 /// The entries of a collected array that [`Limits::collected`] does not charge (#8241): a path of
@@ -81,6 +81,11 @@ const FREE_ENTRIES: usize = 64;
 /// after n outputs while the control state grows by O(n): the byte budget never reaches it, and the
 /// memory limit only at half the machine's memory, which such a walk fills at gigabytes a second.
 const COLLECTED_ENTRIES: usize = 1 << 26;
+
+/// The samples a path walk keeps of its outputs per [`Limits::collected`] keys it outputs, past the
+/// 64th of each path ([`Vm::charge_walk`], #8269): it keeps up to twice as many, and halves them,
+/// doubling the keys between two, when it has.
+const WALK_SAMPLES: usize = 32;
 
 /// A frame's `rounds` in a `repeat` loop a consumer can stop (`limit`, `first`), which the
 /// shipped evaluators do not bound ([`Vm::repeat_is_eager`]): its rounds are not counted, and
@@ -137,7 +142,9 @@ struct Limits {
     /// The numbers one `range` may produce: the shipped `MAX_RANGE_TOTAL` (#5292).
     range: usize,
     /// The entries past [`FREE_ENTRIES`] a run's collectors may hold in code that tracks paths
-    /// ([`COLLECTED_ENTRIES`], or [`super::set_call_machine_collected_entries`]'s, #8241).
+    /// ([`COLLECTED_ENTRIES`], or [`super::set_call_machine_collected_entries`]'s, #8241), and the
+    /// keys past the 64th of each path that the paths one `path(f)` has output and the program
+    /// still holds may come to ([`Vm::charge_walk`], #8269).
     collected: usize,
     /// The process's memory and its limit, when a caller installed a probe
     /// ([`super::set_call_machine_memory`], #8064). With one, the run is refused once the
@@ -634,13 +641,30 @@ struct Closure {
     frame: isize,
 }
 
-/// A frame's slot: a variable's value, a closure parameter, a `[...]` accumulator, or the
-/// register a `path(f)` restores when `f` answers ([`compile::Insn::PathBegin`]).
+/// A frame's slot: a variable's value, a closure parameter, a `[...]` accumulator, or what a
+/// `path(f)` keeps while `f` runs ([`compile::Insn::PathBegin`], [`Walk`]).
 enum Slot<V = OwnedValue> {
     Val(V),
     Clo(Closure),
     Acc(Vec<OwnedValue>),
-    Reg(Box<Reg>),
+    Reg(Box<Walk>),
+}
+
+/// What a `path(f)` keeps in its slot while `f` runs: the register it restores when `f` answers,
+/// and what `f`'s outputs have been charged ([`Vm::charge_walk`], #8269). Fork points inside `f`
+/// do not restore a slot of `f`'s caller, so the charge is the whole walk's.
+struct Walk {
+    outer: Reg,
+    /// The keys past [`FREE_ENTRIES`] of each path `f` has output.
+    keys: usize,
+    /// The `keys` past which the next sample is taken.
+    next: usize,
+    /// The keys between two samples; 0 until the walk outputs a path longer than 64 keys.
+    step: usize,
+    /// Samples of the walk's paths past 64 keys, one every `step` keys, each with how many steps it
+    /// stands for: the path itself while something but the sample holds it, `None` once nothing
+    /// else does (it was dropped then, and nothing can hold it again).
+    samples: Vec<(Option<OwnedValue>, usize)>,
 }
 
 /// A value the machine holds (#7977 step 9): an [`OwnedValue`] on a run over an owned input, or a
@@ -937,10 +961,17 @@ struct Vm<'c, 'e, V: MValue = OwnedValue> {
     /// The elements' address and the length of the array charged last, so that one array a fork
     /// point keeps on the data stack and a collector takes again and again is charged once.
     last_charged: (usize, usize),
+    /// The elements' address and the length of the path [`Vm::charge_walk`] sampled last, which
+    /// a collector that takes it next is charged for although the sample shares it.
+    last_sample: (usize, usize),
     /// The entries of [`Vm::charges`] the charge bookkeeping examined, for the test that pins it
     /// at O(1) per operation (#8241): any search it does must count what it reads here.
     #[cfg(test)]
     charge_reads: u64,
+    /// Whether [`Vm::charge_walk`] refused the run, for the tests that tell its refusal from the
+    /// memory limit's, which has the same wording (#8269).
+    #[cfg(test)]
+    walk_refused: bool,
     /// The CPU's counter when this machine was made ([`ticks::now`]), so that the run's first
     /// read of the clock can tell a first leaf that ran a period from a short run.
     #[cfg(feature = "std")]
@@ -1461,8 +1492,11 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             emitted: false,
             restart: false,
             last_charged: (0, 0),
+            last_sample: (0, 0),
             #[cfg(test)]
             charge_reads: 0,
+            #[cfg(test)]
+            walk_refused: false,
             #[cfg(feature = "std")]
             made: ticks::now(),
             #[cfg(test)]
@@ -1982,7 +2016,9 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             return Ok(());
         };
         let id = (items.as_ptr() as usize, items.len());
-        if items.is_shared() || id == self.last_charged {
+        // Shared only with [`Vm::charge_walk`]'s sample of it, the array is new to the collector.
+        let sampled = id == self.last_sample && items.handles() == 2;
+        if (items.is_shared() && !sampled) || id == self.last_charged {
             return Ok(());
         }
         self.last_charged = id;
@@ -2861,7 +2897,13 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             nest: 0,
         };
         let outer = core::mem::replace(&mut self.reg, inner);
-        *self.slot(0, s) = Slot::Reg(Box::new(outer));
+        *self.slot(0, s) = Slot::Reg(Box::new(Walk {
+            outer,
+            keys: 0,
+            next: 0,
+            step: 0,
+            samples: Vec::new(),
+        }));
         Ok(())
     }
 
@@ -2875,17 +2917,108 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         if !self.reg.intact(&v) {
             return Err(raise_msg(EvalError::invalid_path_expression(&v)));
         }
+        let keys = self.reg.path.as_ref().map_or(0, PathList::len);
         let path = self
             .reg
             .path
             .as_ref()
             .map_or(OwnedValue::Null, PathList::to_array);
         self.reg = match self.slot(0, s) {
-            Slot::Reg(outer) => (**outer).clone(),
+            Slot::Reg(walk) => walk.outer.clone(),
             // patchcov: coverage tolerate-line reason="unreachable: PATH_END runs only after its own PATH_BEGIN stored the register"
             _ => Reg::top(),
         };
+        if keys > FREE_ENTRIES {
+            self.charge_walk(s, keys - FREE_ENTRIES, &path)?;
+        }
         self.push_owned(path)
+    }
+
+    /// Charge `path`, an output of the `path(f)` whose [`Walk`] is in slot `s`, of `keys` keys past
+    /// the 64th, and refuse the walk as past the memory limit ([`memory_refusal`]) once the keys of
+    /// the paths it has output that the program still holds come to more than
+    /// [`Limits::collected`] (#8269).
+    ///
+    /// A path walk with no end outputs paths a key longer each time, O(n²) keys after n outputs,
+    /// and whatever holds them holds that much: a collector ([`Vm::charge_collected`]), but also
+    /// a fork point inside the collector's body, a variable, a `reduce` state or an array that
+    /// wraps each path. Which of its outputs are still held is read from samples, a path every
+    /// [`WALK_SAMPLES`]th of the bound's keys: a sample nothing else holds is dropped, and the
+    /// share of the samples still held, of the keys the walk has output, is what it holds. So a walk
+    /// that holds nothing it output (`[limit(n; path(w)) | length]`, or a string it builds from
+    /// each, `| "y" * length`) is not refused, as jq 1.7.1 answers it, whatever else the program
+    /// holds. What it builds from a path that is not the path (`tostring`, its keys one by one, `$p
+    /// + [k]`) is not the path's, and is bounded by the memory limit alone.
+    ///
+    /// The check is made at each sample and when the keys first pass the bound, so a walk that
+    /// holds every path is refused at the first path past it. The newest sample, which the walk is
+    /// still outputting, is not counted, and nor is the heaviest held one, in the held share or the
+    /// whole, so a program that holds only the last of its paths (`reduce path(w) as $p (null; $p)`)
+    /// is never refused.
+    #[cold]
+    #[inline(never)]
+    fn charge_walk(&mut self, s: u16, keys: usize, path: &OwnedValue) -> Result<(), Raise> {
+        let bound = self.limits.collected;
+        let Slot::Reg(walk) = self.slot(0, s) else {
+            // patchcov: coverage tolerate-line reason="unreachable: PATH_END runs only after its own PATH_BEGIN stored the walk"
+            return Ok(());
+        };
+        if walk.step == 0 {
+            walk.step = (bound / WALK_SAMPLES).max(1);
+        }
+        let before = walk.keys;
+        walk.keys = walk.keys.saturating_add(keys);
+        let crossed = before <= bound && walk.keys > bound;
+        if walk.keys <= walk.next && !crossed {
+            return Ok(());
+        }
+        // The steps this path stands for, at least one.
+        let steps = (walk.keys.saturating_sub(walk.next) / walk.step).max(1);
+        walk.next = walk.keys.saturating_add(walk.step);
+        let (mut held, mut total, mut kept, mut heaviest) = (0usize, 0usize, 0usize, 0usize);
+        for (sample, weight) in &mut walk.samples {
+            if let Some(OwnedValue::Array(items)) = sample {
+                if items.handles() > 1 {
+                    held = held.saturating_add(*weight);
+                    kept += 1;
+                    heaviest = heaviest.max(*weight);
+                } else {
+                    *sample = None;
+                }
+            }
+            total = total.saturating_add(*weight);
+        }
+        if walk.samples.len() >= 2 * WALK_SAMPLES {
+            // Every other sample, with as many keys between two.
+            let mut i = 0;
+            walk.samples.retain(|_| {
+                i += 1;
+                i % 2 == 0
+            });
+            walk.step = walk.step.saturating_mul(2);
+        }
+        if walk.samples.try_reserve(1).is_err() {
+            return Err(memory_refusal());
+        }
+        walk.samples.push((Some(path.clone()), steps));
+        let charged = walk.keys;
+        if let OwnedValue::Array(items) = path {
+            self.last_sample = (items.as_ptr() as usize, items.len());
+        }
+        // `held / total` of the walk's keys, the heaviest held sample counted in neither, so that one
+        // held path (the last, kept by a fold) is never a share of the keys.
+        let (held, total) = (held - heaviest, total - heaviest);
+        if charged > bound
+            && kept >= 2
+            && (held as u128) * (charged as u128) > (bound as u128) * (total as u128)
+        {
+            #[cfg(test)]
+            {
+                self.walk_refused = true;
+            }
+            return Err(memory_refusal());
+        }
+        Ok(())
     }
 
     /// An output of the frame at `top`, charged to its loop, or to its owner's.
