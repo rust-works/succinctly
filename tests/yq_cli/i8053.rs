@@ -211,7 +211,7 @@ fn a_path_reading_candidate_before_a_dotless_bracket_declines_8053() -> Result<(
         assert_eq!(stdout, format!("{expected}\n"), "{filter}");
     }
     let mut file = NamedTempFile::new()?;
-    write!(file, "c: {{x: 2, y: 7}}\n")?;
+    writeln!(file, "c: {{x: 2, y: 7}}")?;
     let filter = "with(.c; .x = (select(false) | {\"k\": key}[0]))";
     let (_, stderr, code) = run_yq_files(filter, &[file.path()], &["-i"])?;
     assert_eq!(code, 0, "{stderr}");
