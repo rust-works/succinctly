@@ -92,7 +92,10 @@ fn a_literal_still_re_emits_8059() -> Result<()> {
         &[
             (".a = (select(false) | \"k\")", "{\"a\":\"k\"}"),
             ("with(.a; . = (select(false) | \"k\"))", "{\"a\":\"k\"}"),
-            ("with(.a; . = (select(false) | key | \"x\"))", "{\"a\":\"x\"}"),
+            (
+                "with(.a; . = (select(false) | key | \"x\"))",
+                "{\"a\":\"x\"}",
+            ),
             ("with(.a; . = (select(false) | (key, 3)))", "{\"a\":3}"),
         ],
     )
@@ -106,7 +109,10 @@ fn a_read_that_is_used_is_decided_as_before_8059() -> Result<()> {
         DOC,
         &["-o=json", "-I0"],
         &[
-            ("with(.a; . = (select(false) | (3 == key)))", "{\"a\":false}"),
+            (
+                "with(.a; . = (select(false) | (3 == key)))",
+                "{\"a\":false}",
+            ),
             ("with(.a; . = (select(false) | (3 != key)))", "{\"a\":true}"),
             (
                 "with(.a; . = (select(false) | (false and key)))",

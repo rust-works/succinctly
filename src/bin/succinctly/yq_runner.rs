@@ -16133,6 +16133,14 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         }
     }
 
+    // #8059: named on the program as it is evaluated, which nothing changes from here on. A
+    // `-o` encoder piped on above runs after the program's last stage, and so does a
+    // `--split-exp`, which reads each result.
+    let _tail_write = args
+        .split_exp
+        .is_none()
+        .then(|| jq::enter_yq_tail_write_scope(&program.expr));
+
     // Parse the --split-exp expression, if given, once up front, applying
     // the same --arg/--argjson/$ARGS substitution as the main filter --
     // otherwise a filename expression referencing `--arg`-provided values

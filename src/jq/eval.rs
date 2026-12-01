@@ -1396,15 +1396,15 @@ pub(crate) mod yq_write_rhs {
     }
 }
 
-/// The right sides of the plain `=` writes in an update filter positioned at its target that are
-/// decided as written (#8059, [`yq_statement_reads`] says which):
-/// [`position_update_filter`] rewrites `key` into a literal, which would re-emit after an empty
-/// stage on a plain `=` right side ([`collect_rhs_outputs`]), where the `key` as written reads the
-/// empty context and yields nothing (`with(.a; . = (select(false) | key))` leaves `a` alone in yq).
-/// Each entry is the address of a right side in the positioned filter and that right side as
-/// written; the positioned filter outlives the scope, so an address names one right side.
+/// The one right side #8059 decides as written: that of the write in tail position of the whole
+/// program ([`yq_tail_write`]), with its copies in the update filters positioned at their targets
+/// ([`yq_positioned_tail_write`]). [`position_update_filter`] rewrites `key` into a literal, which
+/// would re-emit after an empty stage on a plain `=` right side ([`collect_rhs_outputs`]), where
+/// the `key` as written reads the empty context and yields nothing (`with(.a; . = (select(false) |
+/// key))` leaves `a` alone in yq). Each entry is the address of such a right side and that right
+/// side as written; the filter holding it outlives the scope, so an address names one right side.
 #[cfg(feature = "std")]
-pub(crate) mod yq_positioned_rhs {
+mod yq_tail_rhs {
     use super::{Expr, Rc};
     use alloc::vec::Vec;
     use std::cell::RefCell;
@@ -1413,16 +1413,16 @@ pub(crate) mod yq_positioned_rhs {
         static WRITTEN: RefCell<Vec<(usize, Rc<Expr>)>> = const { RefCell::new(Vec::new()) };
     }
 
-    /// Drops the entries its scope added, however the evaluation ends.
+    /// Drops the entry its scope added, however the evaluation ends.
     #[must_use]
-    pub(crate) struct Guard(usize);
+    pub(super) struct Guard(usize);
 
-    /// Adds `entries` for the caller's scope.
-    pub(crate) fn enter(entries: Vec<(usize, Rc<Expr>)>) -> Guard {
+    /// Adds `entry` for the caller's scope.
+    pub(super) fn enter(entry: Option<(usize, Rc<Expr>)>) -> Guard {
         WRITTEN.with(|written| {
             let mut written = written.borrow_mut();
             let len = written.len();
-            written.extend(entries);
+            written.extend(entry);
             Guard(len)
         })
     }
@@ -1433,8 +1433,8 @@ pub(crate) mod yq_positioned_rhs {
         }
     }
 
-    /// `value` as written, when it is the right side of a write in a positioned filter.
-    pub(crate) fn as_written(value: &Expr) -> Option<Rc<Expr>> {
+    /// `value` as written, when it is the tail write's right side or a positioned copy of it.
+    pub(super) fn as_written(value: &Expr) -> Option<Rc<Expr>> {
         let at = value as *const Expr as usize;
         WRITTEN.with(|written| {
             written
@@ -1448,17 +1448,16 @@ pub(crate) mod yq_positioned_rhs {
 }
 
 #[cfg(not(feature = "std"))]
-pub(crate) mod yq_positioned_rhs {
+mod yq_tail_rhs {
     use super::{Expr, Rc};
-    use alloc::vec::Vec;
 
-    pub(crate) struct Guard;
+    pub(super) struct Guard;
 
-    pub(crate) fn enter(_entries: Vec<(usize, Rc<Expr>)>) -> Guard {
+    pub(super) fn enter(_entry: Option<(usize, Rc<Expr>)>) -> Guard {
         Guard
     }
 
-    pub(crate) fn as_written(_value: &Expr) -> Option<Rc<Expr>> {
+    pub(super) fn as_written(_value: &Expr) -> Option<Rc<Expr>> {
         None
     }
 }
@@ -45177,12 +45176,12 @@ fn collect_rhs_outputs<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // stage that re-emits is the first one whose input was empty, as in a pipe
     // ([`yq_reemit_after_empty_stage`]): `.x = ([.a[]] | select(length == 0))` over `a: [1]`
     // leaves the head's `[...]` alone and writes `null`.
-    // #8059: inside an update positioned at its target, a plain `=` whose right side only filters
-    // and then reads the position asks which stages may re-emit of that right side as written,
-    // where a `key` is not the literal it became, as the `|=` route does
+    // #8059: inside an update positioned at its target, the program's tail write, where it only
+    // filters and then reads the position, asks which stages may re-emit of its right side as
+    // written, where a `key` is not the literal it became, as the `|=` route does
     // (`eval_owned_multi_first_as`): `with(.a; . = (select(false) | key))` writes nothing.
     if S::READ_ONLY_ABSENT_KEY_IS_EMPTY && query_result_is_empty(&evaluated) {
-        let as_written = yq_positioned_rhs::as_written(value_expr);
+        let as_written = yq_tail_rhs::as_written(value_expr);
         let reemit =
             yq_reemit_after_empty_stage_as(value_expr, as_written.as_deref(), &mut |prefix| {
                 query_result_yields(&match vivified {
@@ -49551,67 +49550,72 @@ fn position_update_filter<S: EvalSemantics>(
     .map(Some)
 }
 
-/// The entries of [`yq_positioned_rhs`] for `positioned`, which is `written` positioned at its
-/// target ([`position_update_filter`]): for each write [`yq_statement_reads`] finds in `written`,
-/// the address of its right side in `positioned` and a copy of that right side as written. Every
-/// other write has no entry and is decided on the positioned right side.
-///
-/// The rewrite replaces each read by one node with no children and keeps every other node, so,
-/// counting a `parent(n)` as one node, a right side is the node at the same pre-order index in
-/// both. Where the two walks do not line up, no entry is made.
-fn positioned_write_rhs(positioned: &Expr, written: &Expr) -> Vec<(usize, Rc<Expr>)> {
-    let mut rhs_addresses: Vec<usize> = Vec::new();
-    yq_statement_reads(written, &mut rhs_addresses);
-    if rhs_addresses.is_empty() {
-        return Vec::new();
-    }
-    let mut found: Vec<(usize, Rc<Expr>)> = Vec::new();
-    let mut index = 0usize;
-    search_subexpr(written, &mut |e| {
-        if rhs_addresses.contains(&(e as *const Expr as usize)) {
-            found.push((index, Rc::new(e.clone())));
-        }
-        index += 1;
-        match e {
-            // Its `n` is part of the read the rewrite replaces.
-            Expr::Builtin(Builtin::ParentN(_)) => Visit::Skip,
-            _ => Visit::Descend,
-        }
-    });
-    let written_len = index;
-    let mut index = 0usize;
-    let mut aligned = true;
-    let mut entries: Vec<(usize, Rc<Expr>)> = Vec::new();
-    any_subexpr(positioned, &mut |e| {
-        if let Some((_, rhs)) = found.get(entries.len()).filter(|(at, _)| *at == index) {
-            aligned &= core::mem::discriminant(e) == core::mem::discriminant(&**rhs);
-            entries.push((e as *const Expr as usize, Rc::clone(rhs)));
-        }
-        index += 1;
-        false
-    });
-    if !aligned || index != written_len || entries.len() != found.len() {
-        return Vec::new(); // patchcov: coverage tolerate-line reason="defensive: the rewrite replaces each read by a leaf and keeps every other node, so the two walks line up"
-    }
-    entries
+/// Opens the scope in which #8059 may decide the right side of `program`'s tail write
+/// (`yq_tail_write`) as written. The yq CLI driver opens it over the program it evaluates, once
+/// nothing more is added to that program; outside it every write is decided as it reads.
+pub fn enter_yq_tail_write_scope(program: &Expr) -> YqTailWriteScope {
+    let entry =
+        yq_tail_write(program).map(|value| (value as *const Expr as usize, Rc::new(value.clone())));
+    YqTailWriteScope(yq_tail_rhs::enter(entry))
 }
 
-/// The addresses of the right sides #8059 decides as written: those of a plain `=` whose right
-/// side is [`yq_is_filtered_bare_reads`] and which is a statement of the update filter `expr` --
-/// the filter itself, a stage of its pipe, or the same inside parentheses or a nested update's
-/// filter. A write anywhere else (another write's right side, an operand, a binding) is not
-/// looked for, nor is a compound operator or `//=`.
-fn yq_statement_reads(expr: &Expr, out: &mut Vec<usize>) {
-    match expr {
-        Expr::Assign { value, .. } if yq_is_filtered_bare_reads(value) => {
-            out.push(core::ptr::addr_of!(**value) as usize);
+/// The scope [`enter_yq_tail_write_scope`] opens; dropping it closes the scope.
+pub struct YqTailWriteScope(#[allow(dead_code)] yq_tail_rhs::Guard);
+
+/// The right side of the write in tail position of `program`, one nothing is evaluated after, where
+/// #8059 may decide it as written. It is reached from the program root only through parentheses,
+/// the last stage of a pipe, and the filter of an update (`|=`, `with`) whose target is one node
+/// named by fixed steps; and it is a plain `=` whose right side is
+/// [`yq_is_filtered_bare_reads`].
+///
+/// An allow-list on purpose. A stage run after the write reads what it wrote, and can answer
+/// differently from yq over the value yq leaves (`. = (. - 0)` over a date), so a write with
+/// anything after it keeps the positioned reading; so does one under an update of several targets,
+/// whose later targets run after it.
+fn yq_tail_write(program: &Expr) -> Option<&Expr> {
+    match program {
+        Expr::Paren(inner) => yq_tail_write(inner),
+        Expr::Pipe(stages) => stages.last().and_then(yq_tail_write),
+        Expr::Update { path, filter } if super::parser::is_single_static_path(path) => {
+            yq_tail_write(filter)
         }
-        Expr::Paren(inner) => yq_statement_reads(inner, out),
-        Expr::Pipe(stages) => stages
-            .iter()
-            .for_each(|stage| yq_statement_reads(stage, out)),
-        Expr::Update { filter, .. } => yq_statement_reads(filter, out),
-        _ => {}
+        Expr::Assign { value, .. } if yq_is_filtered_bare_reads(value) => Some(value),
+        _ => None,
+    }
+}
+
+/// The [`yq_tail_rhs`] entry for `positioned`, which is the update filter `written` positioned at
+/// its target ([`position_update_filter`]): where the tail of `written` holds a right side that has
+/// an entry, the right side standing there in `positioned`, with that entry's reading.
+///
+/// The two are walked down the same tail steps, which the rewrite keeps; where they differ there
+/// is no entry.
+fn yq_positioned_tail_write(positioned: &Expr, written: &Expr) -> Option<(usize, Rc<Expr>)> {
+    match (positioned, written) {
+        (Expr::Paren(positioned), Expr::Paren(written)) => {
+            yq_positioned_tail_write(positioned, written)
+        }
+        (Expr::Pipe(positioned), Expr::Pipe(written)) if positioned.len() == written.len() => {
+            yq_positioned_tail_write(positioned.last()?, written.last()?)
+        }
+        (
+            Expr::Update {
+                filter: positioned, ..
+            },
+            Expr::Update {
+                filter: written, ..
+            },
+        ) => yq_positioned_tail_write(positioned, written),
+        (
+            Expr::Assign {
+                value: positioned, ..
+            },
+            Expr::Assign { value: written, .. },
+        ) => {
+            let as_written = yq_tail_rhs::as_written(written)?;
+            Some((&**positioned as *const Expr as usize, as_written))
+        }
+        _ => None,
     }
 }
 
@@ -49768,11 +49772,12 @@ fn update_root_with_filter<S: EvalSemantics>(
     let _write_rhs = yq_write_rhs::enter();
     let positioned = position_update_filter::<S>(filter_expr, pos)?;
     let as_written = positioned.is_some().then_some(filter_expr);
-    // #8059: some writes inside the filter decide their empty-stage re-emit as written too.
-    let _positioned_rhs = match (&positioned, as_written) {
-        (Some(positioned), Some(written)) if S::TAG == EvalTag::Yq => Some(
-            yq_positioned_rhs::enter(positioned_write_rhs(positioned, written)),
-        ),
+    // #8059: the program's tail write inside the filter decides its empty-stage re-emit as written
+    // too.
+    let _tail_rhs = match (&positioned, as_written) {
+        (Some(positioned), Some(written)) if S::TAG == EvalTag::Yq => Some(yq_tail_rhs::enter(
+            yq_positioned_tail_write(positioned, written),
+        )),
         _ => None,
     };
     let filter_expr = positioned.as_ref().unwrap_or(filter_expr);
