@@ -3366,10 +3366,12 @@ the eager evaluator and the library entry answer yq's unchanged document, the cu
 refuses); the `//=` spelling is not yq's at all.
 Pinned in `test_write_through_a_computed_left_side_is_a_noop_4360`.
 
-A computed key takes the same no-op since [#8012](https://github.com/rust-works/succinctly/issues/8012): `(.a + .b)[.k] = 9`, `.k as $x | (.a + .b)[$x] = 9`, `(.l + .m)[.i] |= 9` and `del({"x": 1}[.k])` leave the document unchanged, as in yq.
-yq still walks every step of such a target, and so does succinctly since then, for a static key too: a step into an array refuses a key that is not an integer's text (`(.l + .m)[.k] = 9`, `[.a]["x"] = 9`, `[.a][1.0] = 9`) and a negative index before its start (`(.l + .m)[-5] = 9`), and an update's right side still runs on the value the target reads (`(.a | to_entries)[0] += 9` cannot add a number to a mapping).
+A computed key takes the same no-op for `=` and `del()` since [#8012](https://github.com/rust-works/succinctly/issues/8012): `(.a + .b)[.k] = 9`, `.k as $x | (.a + .b)[$x] = 9` and `del({"x": 1}[.k])` leave the document unchanged, as in yq.
+yq still walks every step of such a target, and so does a `=` or `del()` here since then, for a static key too: a step into an array refuses a key that is not an integer's text (`(.l + .m)[.k] = 9`, `[.a]["x"] = 9`, `[.a][1.0] = 9`) and a negative index before its start (`(.l + .m)[-5] = 9`).
 The array-key refusal keeps jq's message (`Cannot index array with string "x"`), not yq's (`cannot index array with 'x'`).
-Still refused where yq leaves the document unchanged: a literal array as the container (`[1,2][.i] = 9`, as its static form `[1,2][0] = 9` does), a `null` key on a mapping (`(.a + .b)[.nul] = 9`: yq reads a missing key's `null` as every value of the mapping, which a value cannot tell apart), and any computed key under `--eval-all`, where yq reads a computed container across the documents (`.a + .b` adds every document's `.a` to every one's `.b`).
+The walk is conservative: past a step that finds no node, at a negative index into a scalar or a reached `null`, and at a `null` key on a mapping (yq reads a missing key's `null` as every value of the mapping), the target keeps the answer it had before, a no-op for a static key and the refusal for a computed one (`(.a + .b)[.k][-5] = 9`, `(.a + .b)[.nul] = 9`).
+An update through a computed key (`(.a + .b)[.k] |= 9`, `(.l + .m)[.i] += 1`) still refuses, where yq runs its right side on the value the target reads and leaves the document alone unless that raises; a static key's update keeps its no-op without reading the right side (`(.a + .b)[0] |= error("e")`, as in yq).
+Also still refused where yq leaves the document unchanged: a literal array as the container (`[1,2][.i] = 9`, as its static form `[1,2][0] = 9` does) and any computed key under `--eval-all`, where yq reads a computed container across the documents (`.a + .b` adds every document's `.a` to every one's `.b`).
 Pinned in `tests/yq_cli/i8012.rs`.
 
 ### `del()` with a field key against a scalar root: errors instead of no-op
