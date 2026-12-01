@@ -6741,7 +6741,7 @@ pub(crate) fn yq_reemit_rest(head: Expr, after: &[Expr]) -> Vec<Expr> {
 
 /// Whether a dotless bracket ([`Expr::yq_dotless_bracket`]) is a slice, `?` or not (#8053): the one
 /// bracket [`yq_reemit_rest`] keeps as written.
-pub(crate) fn dotless_bracket_slices(bracket: &Expr) -> bool {
+fn dotless_bracket_slices(bracket: &Expr) -> bool {
     match bracket {
         Expr::Optional(inner) => dotless_bracket_slices(inner),
         other => matches!(other, Expr::Slice { .. }),

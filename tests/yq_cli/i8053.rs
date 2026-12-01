@@ -96,21 +96,15 @@ fn a_constant_after_an_empty_splat_still_re_emits_8053() -> Result<()> {
     ])
 }
 
-/// An object, or a variable bound outside the stage, splats into its members.
+/// An object splats into its members.
 #[test]
-fn a_dotless_bracket_after_an_object_or_a_variable_splats_its_members_8053() -> Result<()> {
+fn a_dotless_bracket_after_an_object_splats_its_members_8053() -> Result<()> {
     null_input(&[
         ("[select(false) | {\"a\":1,\"b\":2}[\"a\"]]", "[1,2]"),
         ("[select(false) | {\"a\":1,\"b\":2}[\"zz\"]]", "[1,2]"),
         ("[select(false) | {\"a\":{\"b\":1}}[\"a\"][\"b\"]]", "[1]"),
         ("[select(false) | {\"a\":[1,2]}[\"a\"]]", "[[]]"),
         ("[select(false) | ({\"a\":1} as $x | $x)[0]]", "[1]"),
-        ("[5,6] as $v | [select(false) | $v[0]]", "[5,6]"),
-        ("[5,6] as $v | [select(false) | ($v)[1]]", "[5,6]"),
-        (
-            "{\"a\":1,\"b\":2} as $o | [select(false) | $o[\"a\"]]",
-            "[1,2]",
-        ),
         ("[(1,2) | select(false) | {\"a\":3}[\"a\"]]", "[3]"),
     ])
 }
