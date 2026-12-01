@@ -133,3 +133,63 @@ fn in_place_over_several_documents_8262() -> Result<()> {
     );
     Ok(())
 }
+
+/// The keys come from the argument's first output, however it is computed.
+#[test]
+fn the_first_output_of_the_argument_8262() -> Result<()> {
+    let doc = "m: {0x0: a, k: b}\nl: [0x0, k]\n";
+    for (filter, expected) in [
+        (".m | omit(([0x0], [\"k\"]))", "{\"k\":\"b\"}\n"),
+        (".m | pick(([0x0], [\"k\"]))", "{\"0x0\":\"a\"}\n"),
+        (".l as $l | .m | omit($l | map(.))", "{}\n"),
+        (".l as $l | .m | omit($l, [\"k\"])", "{}\n"),
+        (
+            ".m | omit([.[] | select(. == \"b\")])",
+            "{\"0x0\":\"a\",\"k\":\"b\"}\n",
+        ),
+    ] {
+        let got = run_yq_stdin(filter, doc, JSON)?;
+        assert_eq!(got, (expected.to_string(), 0), "{filter}");
+    }
+    Ok(())
+}
+
+/// What is no list of keys is refused as before (yq reads a scalar as no keys: a known
+/// divergence this issue leaves alone), and an error or no output still surfaces.
+#[test]
+fn no_list_of_keys_is_unchanged_8262() -> Result<()> {
+    let doc = "m: {0x0: a, k: b}\n";
+    for (filter, expected) in [
+        (
+            ".m | omit(\"k\")",
+            "Error: omit: argument must be an array of keys\n",
+        ),
+        (
+            ".m | pick(\"k\")",
+            "Error: pick: argument must be an array of keys\n",
+        ),
+        (
+            ".m | omit(empty)",
+            "Error: omit: keys expression produced no output\n",
+        ),
+        (".m | pick(error(\"boom\"))", "Error: boom\n"),
+    ] {
+        let (stdout, stderr, code) =
+            crate::run_yq_stdin_with_stderr(filter, doc, &["--jq-extensions", "-o=json", "-I0"])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str()),
+            ("", expected),
+            "{filter}"
+        );
+        assert_ne!(code, 0, "{filter}");
+    }
+    for filter in [
+        ".m | omit(\"k\")?",
+        ".m | omit(empty)?",
+        "[.m | pick(error(\"x\"))?] | .[]",
+    ] {
+        let got = run_yq_stdin(filter, doc, &["--jq-extensions", "-o=json", "-I0"])?;
+        assert_eq!(got, (String::new(), 0), "{filter}");
+    }
+    Ok(())
+}
