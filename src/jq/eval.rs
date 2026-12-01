@@ -6369,10 +6369,31 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
             })
         }
         Expr::Pipe(stages) => {
-            let (at, head) = stages
-                .iter()
-                .enumerate()
-                .find_map(|(i, stage)| Some((i, yq_empty_context_reemit_in(stage, scope)?)))?;
+            let mut found = None;
+            for (i, stage) in stages.iter().enumerate() {
+                let Some(head) = yq_empty_context_reemit_in(stage, scope) else {
+                    continue;
+                };
+                // #8053: a dotless bracket after the candidate reads its keys over the
+                // candidate's own context. Splatting it is that context's answer only where it is
+                // known to be empty; an operand that only came up empty may have had nodes, whose
+                // keys found nothing (`({"a": 1})[0]` is `null` in yq), so it declines. A splat
+                // that answers nothing leaves the next candidate to re-emit.
+                if stages
+                    .get(i + 1)
+                    .is_some_and(|next| next.yq_dotless_bracket().is_some())
+                {
+                    if !scope.input_empty {
+                        return None;
+                    }
+                    if yq_dotless_splat_is_empty(&head, &stages[i + 1..]) {
+                        continue;
+                    }
+                }
+                found = Some((i, head));
+                break;
+            }
+            let (at, head) = found?;
             // #8034's postfix rule inside a rewrite: a postfix index is part of the term in yq, so
             // a candidate that reads path context declines when a navigation follows it
             // (`select(false) | (. as $y | [key][0])` is nothing in yq), as
@@ -6665,6 +6686,11 @@ fn yq_reemit_after_empty_stage_as(
         {
             return None;
         }
+        // #8053: a splat that answers nothing leaves the next candidate to re-emit
+        // (`select(false) | [1][0] | 3` is `3`).
+        if yq_dotless_splat_is_empty(&head, &written_flat[at + 1..]) {
+            continue;
+        }
         if prefix_matched(&Expr::pipe(flat[..at].to_vec()))? {
             continue;
         }
@@ -6701,11 +6727,7 @@ pub(crate) fn yq_reemit_rest(head: Expr, after: &[Expr]) -> Vec<Expr> {
         .split_first()
         .and_then(|(first, later)| Some((first.yq_dotless_bracket()?, later)))
     {
-        let slice = match bracket {
-            Expr::Optional(inner) => matches!(**inner, Expr::Slice { .. }),
-            other => matches!(other, Expr::Slice { .. }),
-        };
-        rest.push(if slice {
+        rest.push(if dotless_bracket_slices(bracket) {
             bracket.clone()
         } else {
             Expr::Iterate.optional()
@@ -6714,6 +6736,34 @@ pub(crate) fn yq_reemit_rest(head: Expr, after: &[Expr]) -> Vec<Expr> {
     }
     rest.extend(tail.iter().cloned());
     rest
+}
+
+/// Whether a dotless bracket ([`Expr::yq_dotless_bracket`]) is a slice, `?` or not (#8053): the one
+/// bracket [`yq_reemit_rest`] keeps as written.
+fn dotless_bracket_slices(bracket: &Expr) -> bool {
+    match bracket {
+        Expr::Optional(inner) => dotless_bracket_slices(inner),
+        other => matches!(other, Expr::Slice { .. }),
+    }
+}
+
+/// Whether [`yq_reemit_rest`] splats `head` into nothing (#8053): a dotless bracket that is no
+/// slice follows it, and it is a collection, which the rewrite always empties (`[]`), a literal,
+/// whose splat is nothing, or a union of such. Any other head may hold members (`{"a": 1}`, `$v`).
+fn yq_dotless_splat_is_empty(head: &Expr, after: &[Expr]) -> bool {
+    fn holds_nothing(head: &Expr) -> bool {
+        match unwrap_paren(head) {
+            Expr::Array(body) => matches!(&**body, Expr::Comma(branches) if branches.is_empty()),
+            Expr::Literal(_) => true,
+            Expr::Comma(branches) => branches.iter().all(holds_nothing),
+            _ => false,
+        }
+    }
+    let splats = after
+        .first()
+        .and_then(Expr::yq_dotless_bracket)
+        .is_some_and(|bracket| !dotless_bracket_slices(bracket));
+    splats && holds_nothing(head)
 }
 
 /// Whether `stage` is a navigation the parser may have split off a postfix term (`[key][0]`,
