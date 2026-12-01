@@ -79484,7 +79484,7 @@ fn yq_fold_walk<'v>(
         Expr::Comma(items) => items.iter().all(|item| yq_fold_walk(item, value, out)),
         Expr::Pipe(stages) => {
             let mut current = vec![Some(value)];
-            for stage in stages.iter() {
+            for stage in stages {
                 let mut next = Vec::new();
                 for node in current {
                     // A literal is a value of its own: nothing navigates into it here.
