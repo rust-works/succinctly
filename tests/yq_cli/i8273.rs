@@ -45,9 +45,17 @@ const SAME: &[(&[&str], &str, Option<&str>, &str)] = &[
     (&[], ".x = load(\"f.yaml\") | .x", Some("in.yaml"), "b: &a 1\nc: *a\n"),
 ];
 
-/// (flags, filter, input file or `-n`, stdout here, yq's stdout).
+/// A row: (flags, filter, input file or `-n`, stdout here, yq's stdout).
+type Row = (
+    &'static [&'static str],
+    &'static str,
+    Option<&'static str>,
+    &'static str,
+    &'static str,
+);
+
 #[rustfmt::skip]
-const DIFFERENT: &[(&[&str], &str, Option<&str>, &str, &str)] = &[
+const DIFFERENT: &[Row] = &[
     // A write through an alias, or to its anchor, changes that node only here.
     (&[], "load(\"g.yaml\") | .c.d = 2", None, "b: &x {d: 1}\nc:\n  d: 2\n", "b: &x {d: 2}\nc: *x\n"),
     (&[], "load(\"f.yaml\") | .b = 2", None, "b: &a 2\nc: 1\n", "b: &a 2\nc: *a\n"),
