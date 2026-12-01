@@ -563,6 +563,14 @@ fn yq_marks_dotless_brackets_after(term: &Expr) -> bool {
     }
 }
 
+/// Whether a static bracket is `[]` or `[]?`, which yq's dotless traversal already splats (#8053).
+fn yq_bracket_iterates(bracket: &Expr) -> bool {
+    match bracket {
+        Expr::Optional(inner) => yq_bracket_iterates(inner),
+        other => matches!(other, Expr::Iterate),
+    }
+}
+
 /// Maximum recursion depth for a single `Pattern` AST (`as $pattern`
 /// destructuring, including `?//` alternative patterns). Exceeding it
 /// returns a clean [`ParseError`] instead of recursing further -- deeply
@@ -13189,11 +13197,13 @@ impl<'a> Parser<'a> {
                         self.parse_index_bracket_with_optional(if dotted { "." } else { "" })?;
                     let bracket = self.keep_string_key_after_sum_or_merge(&chain, bracket);
                     match bracket {
-                        Bracket::Static(bracket) if dotless => {
+                        Bracket::Static(bracket) if dotless && !yq_bracket_iterates(&bracket) => {
                             chain.push(Expr::yq_dotless_bracket_of(bracket));
                         }
                         bracket => {
-                            // A computed key takes the chain as its target, which ends the run.
+                            // A computed key takes the chain as its target, and `[]` is the splat
+                            // the mark would make of it anyway (the routes that read `[...][]`
+                            // keep it), so either ends the run.
                             dotless = false;
                             push_bracket(&mut chain, bracket);
                         }

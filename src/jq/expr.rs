@@ -4939,11 +4939,7 @@ impl Expr {
     pub(crate) fn yq_dotless_bracket(&self) -> Option<&Self> {
         fn is_bracket(expr: &Expr) -> bool {
             match expr {
-                Expr::Index { .. }
-                | Expr::Field(_)
-                | Expr::Iterate
-                | Expr::Slice { .. }
-                | Expr::ArrayKey(_) => true,
+                Expr::Index { .. } | Expr::Field(_) | Expr::Slice { .. } => true,
                 Expr::Optional(inner) => is_bracket(inner),
                 _ => false,
             }
