@@ -6880,8 +6880,18 @@ impl ReplayOrigin {
         value: &OwnedValue,
         declared: &IndexMap<&str, Declared<'_>>,
     ) -> Option<bool> {
+        // A float reads back as a float and an integer as an integer; past that, the evaluator may
+        // hold the value read in another representation (`1` as `Int` where the file's is a
+        // `NumberLiteral`), which the alias reads back as the same number.
+        fn floats(value: &OwnedValue) -> bool {
+            matches!(
+                value,
+                OwnedValue::Float(_) | OwnedValue::NumberLiteral(NumberRepr::Float(_), _)
+            )
+        }
         let was = self.was.get(name)?.as_ref()?;
-        Some(was.identical(value) && (declared.contains_key(name) || !self.emitted.contains(name)))
+        let same = was.identical(value) || (was == value && floats(was) == floats(value));
+        Some(same && (declared.contains_key(name) || !self.emitted.contains(name)))
     }
 }
 
