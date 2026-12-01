@@ -6793,18 +6793,18 @@ struct Unresolvable<'v> {
     origin: Option<&'v ReplayOrigin>,
 }
 
-/// What the anchors of the trees a `reshape_presentation` replay read stood for when they were
-/// read (#8273), so the soundness pass over a replayed tree judges an alias by its own node.
+/// What the aliases of the trees a `reshape_presentation` replay read stood for when they were read
+/// (#8273), so the soundness pass over a replayed tree judges an alias by its own node.
 ///
 /// A loaded document is an owned copy, so a write to an anchor (`load("f") | .b = 2` over
-/// `b: &a 1` / `c: *a`) does not reach its aliases, and the `c: *a` main prints, as yq does, is
-/// kept: the node the alias stands on was not written. An alias whose own node a write changed
-/// (`.c = 2`, `.c.d = 2`, a merge into it) is dropped, and so is one the output would write before
-/// its anchor (`-S`). A name declared more than once across those trees is judged by the three
+/// `b: &a 1` / `c: *a`) does not reach its aliases, and the `c: *a` main prints there, as yq does,
+/// is kept: the node the alias stands on still holds what it read as. An alias whose own node a
+/// write changed (`.c = 2`, `.c.d = 2`, a merge into it) is dropped, and so is one that `-S` would
+/// write before its anchor. An alias of a name no alias of those trees used is judged by the three
 /// rules of [`enforce_anchor_soundness`].
 struct ReplayOrigin {
-    /// Each anchor name the trees declare, with its value, or `None` for a name declared twice.
-    was: HashMap<String, Option<OwnedValue>>,
+    /// Each alias name of the trees, with the values its aliases read as there.
+    was: HashMap<String, Vec<OwnedValue>>,
     /// The anchor names the output declares anywhere.
     emitted: std::collections::HashSet<String>,
 }
@@ -6812,32 +6812,41 @@ struct ReplayOrigin {
 impl ReplayOrigin {
     /// The origin of `tree`, the replayed tree, read from `sources`.
     fn new(sources: &[ResultWithComments], tree: &CommentTree) -> Self {
-        // A name declared a second time stands for no one value.
-        fn put(was: &mut HashMap<String, Option<OwnedValue>>, name: &str, value: OwnedValue) {
-            was.entry(name.to_string())
-                .and_modify(|slot| *slot = None)
-                .or_insert(Some(value));
-        }
+        // Each tree in document order, with the anchors declared so far.
         fn note(
             value: &OwnedValue,
             tree: &CommentTree,
-            was: &mut HashMap<String, Option<OwnedValue>>,
+            declared: &mut HashMap<String, OwnedValue>,
+            was: &mut HashMap<String, Vec<OwnedValue>>,
         ) {
-            if let Some(name) = tree.declared_anchor() {
-                put(was, name, value.clone());
+            match tree.anchor_mark() {
+                Some(AnchorMark::Declares(name)) => {
+                    declared.insert(name.clone(), value.clone());
+                }
+                Some(AnchorMark::Aliases(name)) => {
+                    if let Some(read) = declared.get(name) {
+                        was.entry(name.clone()).or_default().push(read.clone());
+                    }
+                }
+                None => {}
             }
             match value {
                 OwnedValue::Object(fields) => {
                     for (key, field) in fields.iter() {
-                        if let Some(name) = tree.key_anchor(key) {
-                            put(was, name, OwnedValue::string(key.as_str()));
+                        if let Some(name) = tree.key_alias(key) {
+                            if let Some(read) = declared.get(name) {
+                                was.entry(name.to_string()).or_default().push(read.clone());
+                            }
                         }
-                        note(field, tree.field(key), was);
+                        if let Some(name) = tree.key_anchor(key) {
+                            declared.insert(name.to_string(), OwnedValue::string(key.as_str()));
+                        }
+                        note(field, tree.field(key), declared, was);
                     }
                 }
                 OwnedValue::Array(items) => {
                     for (i, item) in items.iter().enumerate() {
-                        note(item, tree.at_index(i), was);
+                        note(item, tree.at_index(i), declared, was);
                     }
                 }
                 _ => {}
@@ -6862,7 +6871,7 @@ impl ReplayOrigin {
         }
         let mut was = HashMap::new();
         for (value, tree) in sources {
-            note(value, tree, &mut was);
+            note(value, tree, &mut HashMap::new(), &mut was);
         }
         let mut names = std::collections::HashSet::new();
         emitted(tree, &mut names);
@@ -6872,27 +6881,33 @@ impl ReplayOrigin {
         }
     }
 
-    /// Whether the alias `*name` at `value` stays, given the anchors `declared` before it in the
-    /// output, or `None` where the three rules decide.
+    /// Whether the alias `*name` stays where it reads as `reads` (true for a value it read as when
+    /// it was read), given the anchors `declared` before it in the output and whether `-S` sorts
+    /// the keys; `None` where the three rules decide.
     fn keeps(
         &self,
         name: &str,
-        value: &OwnedValue,
+        reads: impl Fn(&OwnedValue) -> bool,
         declared: &IndexMap<&str, Declared<'_>>,
+        sort_keys: bool,
     ) -> Option<bool> {
-        // A float reads back as a float and an integer as an integer; past that, the evaluator may
-        // hold the value read in another representation (`1` as `Int` where the file's is a
-        // `NumberLiteral`), which the alias reads back as the same number.
-        fn floats(value: &OwnedValue) -> bool {
-            matches!(
-                value,
-                OwnedValue::Float(_) | OwnedValue::NumberLiteral(NumberRepr::Float(_), _)
-            )
-        }
-        let was = self.was.get(name)?.as_ref()?;
-        let same = was.identical(value) || (was == value && floats(was) == floats(value));
-        Some(same && (declared.contains_key(name) || !self.emitted.contains(name)))
+        let was = self.was.get(name)?;
+        // `-S` moves a key before the anchor it read, where the program did not.
+        let ordered = !sort_keys || declared.contains_key(name) || !self.emitted.contains(name);
+        Some(ordered && was.iter().any(reads))
     }
+}
+
+/// Whether an alias read as `was` reads as `value` still: the same value, a float as a float and an
+/// integer as an integer (the evaluator may hold a number read as `1` as an `Int`).
+fn reads_as_before(was: &OwnedValue, value: &OwnedValue) -> bool {
+    fn floats(value: &OwnedValue) -> bool {
+        matches!(
+            value,
+            OwnedValue::Float(_) | OwnedValue::NumberLiteral(NumberRepr::Float(_), _)
+        )
+    }
+    was.identical(value) || (was == value && floats(was) == floats(value))
 }
 
 /// Pre-order half of [`enforce_anchor_soundness`]: record each declaration
@@ -6931,7 +6946,9 @@ fn scan_anchor_soundness<'v, 'c>(
         Some(AnchorMark::Aliases(name))
             if !unresolvable
                 .origin
-                .and_then(|origin| origin.keeps(name, value, declared))
+                .and_then(|origin| {
+                    origin.keeps(name, |was| reads_as_before(was, value), declared, sort_keys)
+                })
                 .unwrap_or_else(
                     || matches!(declared.get(name.as_str()), Some(d) if d.identical(value)),
                 ) =>
@@ -6959,7 +6976,14 @@ fn scan_anchor_soundness<'v, 'c>(
                 // #5469: a key that is an alias is written before its value, so it must
                 // resolve against what came before it.
                 if let Some(name) = comments.key_alias(k) {
-                    if !matches!(declared.get(name), Some(d) if d.reads_as_key(k)) {
+                    // #8273: a key alias of a tree a replay read is judged as a node's.
+                    let keeps = unresolvable.origin.and_then(|origin| {
+                        let reads = |was: &OwnedValue| Declared::Node(was).reads_as_key(k);
+                        origin.keeps(name, reads, declared, sort_keys)
+                    });
+                    if !keeps.unwrap_or_else(
+                        || matches!(declared.get(name), Some(d) if d.reads_as_key(k)),
+                    ) {
                         unresolvable.keys.push((path.clone(), k.as_str()));
                     }
                 }
