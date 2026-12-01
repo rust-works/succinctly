@@ -44181,7 +44181,7 @@ fn yq_omit_pick_of_document_object<S: EvalSemantics, V: DocumentValue>(
     // STYLE-0012: `.ok()?` declines to the bridge, which walks the same members and raises
     // (or suppresses) properly.
     let members = effective_fields_checked(&fields, S::COLLAPSE_DUPLICATE_KEYS).ok()?;
-    let mut keyed = Vec::with_capacity(members.len());
+    let mut keyed = vec_with_capacity(members.len());
     for member in members {
         let (display, is_fallback) = key_display_string_kind(&member.key)?;
         if is_fallback || member.key.key_is_complex() {
