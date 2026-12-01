@@ -1404,7 +1404,8 @@ pub(crate) mod yq_write_rhs {
 /// written; the positioned filter outlives the scope, so an address names one right side.
 #[cfg(feature = "std")]
 pub(crate) mod yq_positioned_rhs {
-    use super::{Expr, Rc, Vec};
+    use super::{Expr, Rc};
+    use alloc::vec::Vec;
     use std::cell::RefCell;
 
     thread_local! {
@@ -1433,7 +1434,7 @@ pub(crate) mod yq_positioned_rhs {
 
     /// `value` as written, when it is the right side of a write in a positioned filter.
     pub(crate) fn as_written(value: &Expr) -> Option<Rc<Expr>> {
-        let at = core::ptr::from_ref(value) as usize;
+        let at = value as *const Expr as usize;
         WRITTEN.with(|written| {
             written
                 .borrow()
@@ -1447,7 +1448,8 @@ pub(crate) mod yq_positioned_rhs {
 
 #[cfg(not(feature = "std"))]
 pub(crate) mod yq_positioned_rhs {
-    use super::{Expr, Rc, Vec};
+    use super::{Expr, Rc};
+    use alloc::vec::Vec;
 
     pub(crate) struct Guard;
 
@@ -49504,7 +49506,7 @@ fn positioned_write_rhs(positioned: &Expr, written: &Expr) -> Vec<(usize, Rc<Exp
     let mut found: Vec<(usize, Rc<Expr>)> = Vec::new();
     let mut index = 0usize;
     search_subexpr(written, &mut |e| {
-        if rhs_addresses.contains(&(core::ptr::from_ref(e) as usize)) {
+        if rhs_addresses.contains(&(e as *const Expr as usize)) {
             found.push((index, Rc::new(e.clone())));
         }
         index += 1;
@@ -49514,7 +49516,7 @@ fn positioned_write_rhs(positioned: &Expr, written: &Expr) -> Vec<(usize, Rc<Exp
             | Expr::AlternativeAssign { value, .. }
                 if needs_path_context(value) =>
             {
-                rhs_addresses.push(core::ptr::from_ref(&**value) as usize);
+                rhs_addresses.push(&**value as *const Expr as usize);
                 Visit::Descend
             }
             // Its `n` is part of the read the rewrite replaces.
@@ -49532,7 +49534,7 @@ fn positioned_write_rhs(positioned: &Expr, written: &Expr) -> Vec<(usize, Rc<Exp
     search_subexpr(positioned, &mut |e| {
         if let Some((_, rhs)) = found.get(entries.len()).filter(|(at, _)| *at == index) {
             aligned &= core::mem::discriminant(e) == core::mem::discriminant(&**rhs);
-            entries.push((core::ptr::from_ref(e) as usize, Rc::clone(rhs)));
+            entries.push((e as *const Expr as usize, Rc::clone(rhs)));
         }
         index += 1;
         match e {
