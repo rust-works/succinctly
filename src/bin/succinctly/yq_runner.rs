@@ -2524,20 +2524,46 @@ fn load_document_pair(name: &str) -> Option<ResultWithComments> {
     if name.to_ascii_lowercase().ends_with(".json") {
         return None;
     }
-    let bytes = std::fs::read(name).ok()?;
+    document_pair(&std::fs::read(name).ok()?)
+}
+
+/// The value `env(NAME)` decodes, with its presentation (#8009): yq reads the variable's text through
+/// the decoder `load` reads a file with, so a flow mapping stays flow and a comment stays where it was
+/// written. `None` where [`load_document_pair`] has none, for a variable that is unset, empty or not
+/// UTF-8 (the evaluator's own answer stands), for text that starts with a `---` marker, which yq
+/// prints before the node where it is the whole result, for text with an anchor or an alias (`&`,
+/// `*`), whose replayed alias a later write could leave pointing at a value the write replaced, and
+/// for a comment beside a block node: the tree gives a comment above a block collection to its first
+/// entry, where yq does not keep it once the node is written or read into.
+fn env_document_pair(name: &str) -> Option<ResultWithComments> {
+    let text = std::env::var(name).ok()?;
+    let first = text
+        .lines()
+        .map(str::trim_start)
+        .find(|line| !line.is_empty() && !line.starts_with('#'));
+    let marker = first.is_some_and(|line| line.starts_with("---"));
+    let flow = first.is_some_and(|line| line.starts_with(['{', '[']));
+    if marker || text.contains(['&', '*']) || (text.contains('#') && !flow) {
+        return None;
+    }
+    document_pair(text.as_bytes())
+}
+
+/// The first document of the YAML `bytes` with its presentation, as [`load_document_pair`] describes.
+fn document_pair(bytes: &[u8]) -> Option<ResultWithComments> {
     // A comment on the `---` line is the first node's head comment to yq, which the tree below does
     // not carry, so that file keeps the route that prints no comments.
     let marker_comment = bytes
         .split(|b| *b == b'\n')
         .find(|line| !line.iter().all(u8::is_ascii_whitespace))
         .is_some_and(|line| line.starts_with(b"---") && line.contains(&b'#'));
-    if header_is_detached(&bytes) || marker_comment {
+    if header_is_detached(bytes) || marker_comment {
         return None;
     }
-    let mut index = build_yq_source(&bytes, true).ok()?;
+    let mut index = build_yq_source(bytes, true).ok()?;
     index.render_merges_through_aliases_only();
     note_synthesized_empty(&mut index);
-    let root = index.root(&bytes);
+    let root = index.root(bytes);
     let YamlValue::Sequence(docs) = root.value() else {
         return None;
     };

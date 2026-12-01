@@ -14,7 +14,7 @@ use succinctly::jq::document::{
 use succinctly::jq::eval_generic::{
     to_owned_with_comments, AnchorMark, KeyMap, KeyMeta, LazyElem, MetaBox, KEY_STYLE_STRING,
 };
-use succinctly::jq::{yq_omit_sequence_index, EvalSemantics, YqSemantics};
+use succinctly::jq::{yq_omit_sequence_index, EvalSemantics, YqScalarNode, YqSemantics};
 use succinctly::jq::{
     ArithOp, AssignOp, Builtin, EvalError, Literal, LoadKind, MergeFlags, MetaSlot, ObjectKey,
     MAX_VALUE_TREE_DEPTH,
@@ -23,8 +23,9 @@ use succinctly::jq::{
 /// Whether yq's key listing folds a repeated key into one (it does not: both are listed).
 const COLLAPSE: bool = YqSemantics::COLLAPSE_DUPLICATE_KEYS;
 
-/// A deliberately small allowlist: no variables, environment reads, I/O,
-/// clock/random functions, path registers, user functions or control effects.
+/// A deliberately small allowlist: no variables, I/O, clock/random functions, path registers, user
+/// functions or control effects. The environment is read only by `env(NAME)`, whose value the
+/// evaluator decoded from the same text.
 pub(super) fn supported(expr: &Expr) -> bool {
     if is_closed_literal(expr) {
         return true;
@@ -60,6 +61,8 @@ pub(super) fn supported(expr: &Expr) -> bool {
         Expr::Builtin(Builtin::Load(file, LoadKind::Document)) => {
             matches!(&**file, Expr::Literal(Literal::String(_)))
         }
+        // #8009: `env(NAME)` decodes the variable's text as `load` decodes a file.
+        Expr::Builtin(Builtin::EnvObject(_)) => true,
         // `. *= X` and `. += X` are `. * X` and `. + X` written back at the root.
         Expr::CompoundAssign { op, path, value } => {
             matches!(**path, Expr::Identity)
@@ -798,7 +801,7 @@ fn omit_is_rooted(expr: &Expr) -> bool {
 /// Skip ordinary navigation and writes, whose existing paths already carry
 /// metadata. A supported full expression must contain an actual reshape.
 pub(super) fn needed(expr: &Expr) -> bool {
-    if !supported(expr) || !omit_is_rooted(expr) {
+    if !supported(expr) || !omit_is_rooted(expr) || !env_replayable(expr) {
         return false;
     }
     match expr {
@@ -812,17 +815,113 @@ pub(super) fn needed(expr: &Expr) -> bool {
         Expr::Paren(inner) => needed(inner),
         // #5439: `. *= load("f")` writes the merge back, and `.a = load("f")` the loaded node.
         Expr::CompoundAssign { value, .. } | Expr::Assign { value, .. } => is_load(value),
+        // #8009: `.a |= env(X)` writes the decoded node, whatever `.a` was.
+        Expr::Update { filter, .. } => is_env(filter),
         _ => false,
     }
 }
 
-/// Whether `expr` is a `load(..)` (in parentheses or not).
+/// Whether `expr` is a `load(..)` or an `env(NAME)` (in parentheses or not): a node decoded from text,
+/// with the presentation it was written with.
 fn is_load(expr: &Expr) -> bool {
     match expr {
-        Expr::Builtin(Builtin::Load(..)) => true,
+        Expr::Builtin(Builtin::Load(..) | Builtin::EnvObject(_)) => true,
         Expr::Paren(inner) => is_load(inner),
         _ => false,
     }
+}
+
+/// Whether `expr` is an `env(NAME)` (in parentheses or not), which reads nothing of its input (#8009).
+fn is_env(expr: &Expr) -> bool {
+    match expr {
+        Expr::Builtin(Builtin::EnvObject(_)) => true,
+        Expr::Paren(inner) => is_env(inner),
+        _ => false,
+    }
+}
+
+/// Whether `expr` mentions an `env(NAME)` anywhere.
+fn mentions_env(expr: &Expr) -> bool {
+    succinctly::jq::walk::contains_builtin(expr, |b| matches!(b, Builtin::EnvObject(_)))
+}
+
+/// Whether the replay may follow `expr` as far as its `env(NAME)` reads go (#8009): one with none, or one
+/// whose every `env(NAME)` is [placed](env_placed) where yq keeps the node's presentation and that adds,
+/// merges or loads nothing. yq's `+` and `*` build a new node, which prints in block style however the
+/// decoded one was written (`env(X) | . + {"z": 1}` with `X='{}'` is `z: 1`), and a `load` beside an
+/// `env(NAME)` is not followed.
+fn env_replayable(expr: &Expr) -> bool {
+    !mentions_env(expr)
+        || (env_placed(expr)
+            && !succinctly::jq::walk::any_subexpr(expr, &mut |e| {
+                matches!(
+                    e,
+                    Expr::Arithmetic { .. }
+                        | Expr::CompoundAssign { .. }
+                        | Expr::Builtin(Builtin::Load(..))
+                )
+            }))
+}
+
+/// Whether every `env(NAME)` in `expr` stands where yq is known to print the node it decodes with
+/// that node's presentation (#8009): the whole result, a stage of a pipe, or the right side of `=`
+/// or `|=` on a path. Inside a construction, an operator or a function body the replay does not
+/// follow it.
+fn env_placed(expr: &Expr) -> bool {
+    match expr {
+        Expr::Builtin(Builtin::EnvObject(_)) => true,
+        Expr::Paren(inner) => env_placed(inner),
+        Expr::Pipe(parts) => parts.iter().all(env_placed),
+        Expr::Assign { path, value }
+        | Expr::Update {
+            path,
+            filter: value,
+        } => !mentions_env(path) && env_placed(value),
+        other => !mentions_env(other),
+    }
+}
+
+/// The tree of the node `env(NAME)` decoded as `=` or `|=` writes it over `old`, the node at the
+/// path before the write (#8009), or `None` where yq's write is not followed. yq copies the decoded
+/// node's content, kind, tag, line comment and foot comment onto the node at the path (its
+/// `UpdateAttributesFrom`), not its head comment (a decoded anchor is never replayed, see
+/// `env_document_pair`), and the node keeps a style of its own:
+/// so a path that held a styled node (`[1]`, `"x"`), a tag over a node of the same kind and a foot
+/// comment are left to the plain route, as is a path whose node had comments, an anchor or a tag.
+fn env_written(
+    old: Option<(&OwnedValue, &CommentTree)>,
+    new: &OwnedValue,
+    mut node: CommentTree,
+) -> Option<CommentTree> {
+    // A mapping, a sequence or a scalar: yq's node kinds.
+    fn kind(value: &OwnedValue) -> u8 {
+        match value {
+            OwnedValue::Object(_) => 0,
+            OwnedValue::Array(_) => 1,
+            _ => 2,
+        }
+    }
+    let meta = node.meta().clone();
+    if !meta.foot_comment().is_empty() {
+        return None;
+    }
+    if let Some((old_value, old_tree)) = old {
+        // What the old node keeps of its own: its style, its comments where the decoded node has
+        // none, and (as far as this follows) its anchor and tag.
+        let own = old_tree.meta();
+        if !own.style.is_empty()
+            || own.comment.is_some()
+            || own.anchor.is_some()
+            || own.tag().is_some()
+            || !own.head_comment().is_empty()
+            || !own.foot_comment().is_empty()
+            || (meta.tag().is_some() && kind(old_value) == kind(new))
+        {
+            return None;
+        }
+    }
+    *node.meta_mut() = meta.with_head_foot_of(Vec::new(), Vec::new(), &meta);
+    Some(node)
 }
 
 /// A mapping with nothing to say, which a write into a null or an absent step makes.
@@ -1508,6 +1607,8 @@ fn trace_at_depth(
             };
             super::load_document_pair(name.as_ref())
         }
+        // #8009: the node `env(NAME)` decoded, with its comments and style.
+        Expr::Builtin(Builtin::EnvObject(name)) => super::env_document_pair(name),
         // `. *= X` at the root: the merge `. * X` is what is written back.
         Expr::CompoundAssign {
             op,
@@ -1519,8 +1620,11 @@ fn trace_at_depth(
             let (result, tree) = next(&merged, input)?;
             (evaluated(expr, value)? == result).then_some((result, tree))
         }
-        // #5439: the node `load` read keeps its presentation where it is written.
-        Expr::Assign { path, value: rhs } if is_load(rhs) => {
+        // #5439: the node `load` read keeps its presentation where it is written. #8009: so does the
+        // node `env(NAME)` decoded, which `|=` writes as `=` does, since it reads nothing of `.a`.
+        Expr::Assign { path, value: rhs } | Expr::Update { path, filter: rhs }
+            if is_load(rhs) && (matches!(expr, Expr::Assign { .. }) || is_env(rhs)) =>
+        {
             let result = evaluated(expr, value)?;
             let (loaded_value, loaded) = next(rhs, input)?;
             let names = field_chain(path)?;
@@ -1532,6 +1636,20 @@ fn trace_at_depth(
             if *written != loaded_value {
                 return None;
             }
+            let loaded = if is_env(rhs) {
+                // The node at the path before the write, if there was one.
+                let old = names
+                    .iter()
+                    .try_fold((value, tree), |(at, at_tree), name| match at {
+                        OwnedValue::Object(fields) => fields
+                            .get(name.as_str())
+                            .map(|child| (child, at_tree.field(name))),
+                        _ => None,
+                    });
+                env_written(old, &loaded_value, loaded)?
+            } else {
+                loaded
+            };
             let targets = collect_write_targets(expr, Some(value))?;
             let base = if matches!(value, OwnedValue::Null) {
                 // A null input has no mapping to write into: the write makes one.
@@ -1766,7 +1884,7 @@ pub(super) fn eval_all_rename_trees(
         return None;
     };
     let name_known = if *is_update {
-        supported(rhs)
+        supported(rhs) && !mentions_env(rhs)
     } else {
         is_closed_literal(rhs)
     };
@@ -1887,7 +2005,7 @@ fn flatten_pairs(
 }
 
 /// `pick(keys)` replayed from the document's own tree (#5003): the keys it lists that the mapping
-/// holds, or the elements at the indices it lists, in the listed order, each with the presentation
+/// holds (a key node matching a listed scalar by tag and text, #8262), or the elements at the indices it lists, in the listed order, each with the presentation
 /// of its own node and, for a mapping, of its own key. The value is built here too, so the caller's
 /// comparison with the authoritative result decides whether the tree is used (a repeated key, which
 /// yq prints twice and a mapping cannot hold, is the plain route's).
@@ -1902,16 +2020,22 @@ fn pick_pair(keys: &Expr, input: &ResultWithComments) -> Option<ResultWithCommen
             let mut fields = IndexMap::new();
             let mut key_metas = IndexMap::new();
             for key in &keys {
-                let OwnedValue::String(key) = key else {
-                    return None;
-                };
-                let Some(member) = members.get(key.as_ref()) else {
+                // The first member whose key node matches the listed one (#8262).
+                let Some(wanted) = YqScalarNode::of_owned(key) else {
                     continue;
                 };
-                picked.insert(key.to_string(), member.clone());
-                fields.insert(key.to_string(), tree.field(key).clone());
+                let Some((key, member)) = members.iter().find(|(name, _)| {
+                    tree_key_node(tree, name).is_some_and(|k| k.matches(&wanted))
+                }) else {
+                    continue;
+                };
+                // A member picked twice is printed twice, which a mapping cannot hold.
+                if picked.insert(key.clone(), member.clone()).is_some() {
+                    return None;
+                }
+                fields.insert(key.clone(), tree.field(key).clone());
                 if let Some(meta) = tree.key_meta(key) {
-                    key_metas.insert(key.to_string(), meta.clone());
+                    key_metas.insert(key.clone(), meta.clone());
                 }
             }
             Some((
@@ -1944,12 +2068,26 @@ fn pick_pair(keys: &Expr, input: &ResultWithComments) -> Option<ResultWithCommen
     }
 }
 
+/// The node of the mapping key `key` as yq's `omit`/`pick` compare it (#8262): the key's text under
+/// its explicit tag, or as quoted (a string) or plain (what the text resolves to). `None` for a key
+/// that is an alias, which no listed scalar matches.
+fn tree_key_node<'a>(tree: &CommentTree, key: &'a str) -> Option<YqScalarNode<'a>> {
+    if tree.key_alias(key).is_some() {
+        return None;
+    }
+    Some(YqScalarNode::of_document(
+        key,
+        tree.key_tag(key),
+        tree.key_style(key).is_empty(),
+    ))
+}
+
 /// `omit(KEYS)` over `input`: every member whose key is not listed, or every item of a sequence
 /// whose index is not (#6906). What stays is the document's own node, key and all, as for
 /// [`pick_pair`]: its comments, style, anchor and tag come with it, and so do the document's head
-/// comment and the keys'. Anything but a list of string keys over a mapping, or of non-negative
-/// integers over a sequence, is the plain route's; so is a value that differs from the
-/// authoritative result, which the caller checks.
+/// comment and the keys'. A key is listed when a listed scalar matches its node by tag and text, as
+/// yq's `omitMap` compares them (#8262, [`tree_key_node`]). A value that differs from the
+/// authoritative result is the plain route's, which the caller checks.
 fn omit_pair(keys: &Expr, input: &ResultWithComments) -> Option<ResultWithComments> {
     let (value, tree) = input;
     let OwnedValue::Array(keys) = evaluated(keys, &OwnedValue::Null)? else {
@@ -1957,18 +2095,13 @@ fn omit_pair(keys: &Expr, input: &ResultWithComments) -> Option<ResultWithCommen
     };
     match value {
         OwnedValue::Object(members) => {
-            let mut listed = std::collections::BTreeSet::new();
-            for key in &keys {
-                // A key that is not a string matches no member (the evaluator skips it too).
-                if let OwnedValue::String(key) = key {
-                    listed.insert(key.as_ref());
-                }
-            }
+            // A member goes when its key node matches a listed one, by tag and text (#8262).
+            let listed: Vec<_> = keys.iter().filter_map(YqScalarNode::of_owned).collect();
             let mut kept = IndexMap::new();
             let mut fields = IndexMap::new();
             let mut key_metas = IndexMap::new();
             for (key, member) in members {
-                if listed.contains(key.as_str()) {
+                if tree_key_node(tree, key).is_some_and(|k| listed.iter().any(|l| l.matches(&k))) {
                     continue;
                 }
                 kept.insert(key.clone(), member.clone());

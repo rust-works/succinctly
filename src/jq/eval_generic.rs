@@ -44074,6 +44074,196 @@ fn map_values_of_fields<S: EvalSemantics, V: DocumentValue>(
     GenericResult::Owned(OwnedValue::Object(result_map.into()))
 }
 
+/// The scalar node at `cursor` as yq's `omit`/`pick` compare it (#8262), or `None` for an alias or
+/// a collection, which no scalar key matches. A plain scalar is its source text under its explicit
+/// tag or the tag the text resolves to; any other is its value, under its explicit tag if it has
+/// one (`!!int "5"`) and else the value's own kind (a quoted scalar is a string).
+fn yq_cursor_scalar_node<S: EvalSemantics, C: DocumentCursor>(
+    cursor: &C,
+) -> Result<Option<crate::jq::YqScalarNode<'static>>, EvalError> {
+    use crate::jq::YqScalarNode;
+    let value = cursor.value();
+    if cursor.is_alias() || value.is_array() || value.as_object().is_some() {
+        return Ok(None);
+    }
+    if let Some(text) = cursor.plain_scalar_source(&value) {
+        return Ok(Some(
+            YqScalarNode::of_document(&text, cursor.explicit_tag(), true).into_owned(),
+        ));
+    }
+    let owned = to_owned_cursor::<S, _>(cursor)?;
+    Ok(
+        YqScalarNode::of_owned(&owned).map(|node| match cursor.explicit_tag() {
+            Some(tag) => {
+                let text = yq_scalar_text::<S>(&owned).unwrap_or_default();
+                YqScalarNode::of_document(&text, Some(tag), false).into_owned()
+            }
+            None => node.into_owned(),
+        }),
+    )
+}
+
+/// The items `omit`/`pick` were handed, each a scalar node (`None` for an item no key matches),
+/// when every item's node is known (#8262): the items of a document sequence, an array of
+/// document nodes and a `keys` list, or the values of a `closed` keys expression, which the filter
+/// built (a string is a `!!str`, a literal `0x0` the `!!int` `0x0`).
+///
+/// `None` hands the call to the bridge, which answers as it always did: a computed value of an
+/// expression that reads the document (`.l[1:]` hands `TRUE` on as `true`, `keys | .[1:]` a plain
+/// `0x0` key as a string), a custom tag whose guess is not certain, no array, or an error. The
+/// caller has made sure the expression has no effect to repeat.
+fn yq_keyed_arg_nodes<S: EvalSemantics, V: DocumentValue>(
+    result: GenericResult<V>,
+    closed: bool,
+) -> Option<Vec<Option<crate::jq::YqScalarNode<'static>>>> {
+    use crate::jq::YqScalarNode;
+    let cursor_nodes = |cursors: &[V::Cursor]| {
+        let mut nodes = Vec::new();
+        for c in cursors {
+            let node = yq_cursor_scalar_node::<S, _>(c).ok()?;
+            if node.as_ref().is_some_and(YqScalarNode::guess_is_uncertain) {
+                return None;
+            }
+            nodes.push(node);
+        }
+        Some(nodes)
+    };
+    let owned_nodes = |list: &OwnedValue| match list {
+        OwnedValue::Array(items) => Some(
+            items
+                .iter()
+                .map(|item| YqScalarNode::of_owned(item).map(YqScalarNode::into_owned))
+                .collect(),
+        ),
+        _ => None,
+    };
+    match result {
+        // STYLE-0012: `.ok()?` hands the call to the bridge, which raises (or suppresses) properly.
+        GenericResult::OneCursor(c) => {
+            cursor_nodes(&c.value().as_array()?.collect_cursors_checked().ok()?)
+        }
+        GenericResult::LazySeq(seq) => {
+            let mut cursors = Vec::new();
+            for item in *seq {
+                match item.ok()? {
+                    LazyElem::Cursor(c) => cursors.push(c),
+                    // A computed item: its node is not known.
+                    LazyElem::Owned(_) => return None,
+                }
+            }
+            cursor_nodes(&cursors)
+        }
+        GenericResult::LazyKeys {
+            fields, collapse, ..
+        } => {
+            let members = effective_fields_checked(&fields, collapse).ok()?;
+            cursor_nodes(&members.iter().map(|m| m.key_cursor).collect::<Vec<_>>())
+        }
+        GenericResult::Owned(list) if closed => owned_nodes(&list),
+        GenericResult::ManyOwned(lists) if closed => owned_nodes(lists.first()?),
+        _ => None,
+    }
+}
+
+/// Whether the keys expression of an `omit`/`pick` reads nothing from the document or a variable,
+/// so every value it gives is one the filter built (#8262): literals, and arrays, commas,
+/// negations and arithmetic of them. One-directional: `false` sends computed values to the bridge.
+fn yq_keys_expr_is_closed(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(_) => true,
+        Expr::Array(inner) | Expr::Paren(inner) | Expr::Negate(inner) => {
+            yq_keys_expr_is_closed(inner)
+        }
+        Expr::Comma(parts) => parts.iter().all(yq_keys_expr_is_closed),
+        Expr::Arithmetic { left, right, .. } => {
+            yq_keys_expr_is_closed(left) && yq_keys_expr_is_closed(right)
+        }
+        _ => false,
+    }
+}
+
+/// yq's `omit(keys)` and `pick(keys)` over a document mapping (#8262). yq's `omitMap` and
+/// `pickMap` find a key by comparing key *nodes* (`recursiveNodeEqual`): the same tag, then the
+/// same text. So `omit([0x0])` removes a plain `0x0` key, an `!!int`, and keeps a quoted `"0x0"`
+/// one, `omit(["0x0"])` does the reverse, and `omit([0])` leaves a `0` key alone only when it is
+/// quoted. The bridge below matched every key by its string value instead. `pick` lists, per
+/// requested node, the first member whose key node matches it, a member picked twice twice.
+///
+/// Only the keys whose nodes are known take this route ([`yq_keyed_arg_nodes`]); everything else
+/// is the bridge's (`None`): jq mode, a value with no cursor or that is not a mapping, a mapping
+/// holding a `<<`, alias, collection or undecodable key or a custom tag whose guess is not certain
+/// (where the members the bridge reads are not the mapping's own, or the node is not known), a
+/// keys expression that reads path context, has a `?//` or an effect (it may then run twice), and
+/// any error, which the bridge raises (or suppresses) itself.
+#[inline(never)]
+fn yq_omit_pick_of_document_object<S: EvalSemantics, V: DocumentValue>(
+    keys_expr: &Expr,
+    omit: bool,
+    value: &V,
+    optional: bool,
+    cursor: Option<&V::Cursor>,
+) -> Option<GenericResult<V>> {
+    if S::TAG != EvalTag::Yq {
+        return None;
+    }
+    let cursor = cursor?;
+    let fields = value.as_object_listed()?;
+    let closed = yq_keys_expr_is_closed(keys_expr);
+    // An expression the bridge may have to run again must have no effect to repeat.
+    if needs_path_context(keys_expr)
+        || crate::jq::eval::has_pattern_alternatives(keys_expr)
+        || (!closed && !crate::jq::eval::has_no_effect(keys_expr))
+    {
+        return None;
+    }
+    // STYLE-0012: each `.ok()?` below hands the call to the bridge, which walks the same members
+    // and raises (or suppresses) properly.
+    let members = effective_fields_checked(&fields, S::COLLAPSE_DUPLICATE_KEYS).ok()?;
+    let mut keyed = vec_with_capacity(members.len());
+    for member in members {
+        let (display, is_fallback) = key_display_string_kind(&member.key)?;
+        // STYLE-0012: `.ok()?` hands the call to the bridge, as above.
+        let node = yq_cursor_scalar_node::<S, _>(&member.key_cursor).ok()??;
+        // A `<<` key, quoted or not, may stand for a merge the bridge's members expand.
+        if is_fallback
+            || member.key.key_is_complex()
+            || node.is_merge()
+            || node.is_merge_text()
+            || node.guess_is_uncertain()
+        {
+            return None;
+        }
+        keyed.push((display.into_owned(), node, member.value_cursor));
+    }
+    // The bridge materializes the whole mapping before the keys expression runs, so a value
+    // that will not decode raises there first (`map_values_of_fields`).
+    validate_cursor::<S, _>(cursor).ok()?;
+    let args = yq_keyed_arg_nodes::<S, V>(
+        eval_single::<S, V>(keys_expr, value.clone(), optional, Some(*cursor)),
+        closed,
+    )?;
+    let mut result = ObjectBuilder::new();
+    let mut push = |key: &str, value_cursor: &V::Cursor| -> Result<(), EvalError> {
+        // STYLE-0012: an error hands the call to the bridge, where `pushed` is folded below.
+        result.push::<S>(key.to_string(), to_owned_cursor::<S, _>(value_cursor)?);
+        Ok(())
+    };
+    let pushed = if omit {
+        keyed
+            .iter()
+            .filter(|(_, key, _)| !args.iter().flatten().any(|arg| arg.matches(key)))
+            .try_for_each(|(display, _, value_cursor)| push(display, value_cursor))
+    } else {
+        args.iter()
+            .flatten()
+            .filter_map(|arg| keyed.iter().find(|(_, key, _)| key.matches(arg)))
+            .try_for_each(|(display, _, value_cursor)| push(display, value_cursor))
+    };
+    // STYLE-0012: `.ok()?` hands the call to the bridge, as above.
+    pushed.ok()?;
+    Some(GenericResult::Owned(OwnedValue::Object(result.finish())))
+}
+
 fn eval_builtin<S: EvalSemantics, V: DocumentValue>(
     builtin: &Builtin,
     value: V,
@@ -46408,6 +46598,19 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
             if matches!(builtin, Builtin::MapValues(_)) {
                 if let Some(answer) = map_values_of_document_object::<S, V>(
                     builtin,
+                    &value,
+                    optional,
+                    cursor.as_ref(),
+                ) {
+                    return answer;
+                }
+            }
+            // #8262: yq's `omit`/`pick` over a document mapping match each key node by its tag
+            // and text, which the bridge's string keys cannot tell apart.
+            if let Builtin::Omit(keys) | Builtin::Pick(keys) = builtin {
+                if let Some(answer) = yq_omit_pick_of_document_object::<S, V>(
+                    keys,
+                    matches!(builtin, Builtin::Omit(_)),
                     &value,
                     optional,
                     cursor.as_ref(),

@@ -18011,7 +18011,7 @@ fn static_pattern(pattern: &Pattern) -> bool {
 /// `halt_error`, `system`, `eval`, `load`, `modulemeta` or `shuffle`, no call to a `def`, no `as`
 /// binding's marker or deferred binding, and no `?//` chain, whose body a consumer's stop runs again. Running such an expression twice, or once more than
 /// jq would, is observable only in the time it takes.
-fn has_no_effect(expr: &Expr) -> bool {
+pub(crate) fn has_no_effect(expr: &Expr) -> bool {
     !crate::jq::walk::any_subexpr(expr, &mut |e| match e {
         Expr::Builtin(builtin) => matches!(
             builtin,
@@ -86525,7 +86525,7 @@ fn resolve_del_path_branches<'a, S: EvalSemantics>(
     } else {
         Untracked::Refuse
     };
-    let mut branches = match resolve_terminal::<S>(expr, input, false, untracked) {
+    let branches = match resolve_terminal::<S>(expr, input, false, untracked) {
         Ok(branches) => branches,
         // #4360: a step applied to a value that is not a path (`del((.l + [3])[0])`,
         // `del([.n][0])`) finds nothing to delete in yq, which leaves the document alone; the
@@ -86567,7 +86567,9 @@ fn resolve_del_path_branches<'a, S: EvalSemantics>(
         });
     }
     if let Some(stopped) = yq_del_branches_with_empty_context_stops::<S>(expr, input) {
-        branches = stopped;
+        // Every untracked branch is now a stop or comes from a target that is navigation or a
+        // parentless value (#8267), so the back-to-front rule below applies as it stands.
+        return Ok(yq_del_branches_after_last_stop(stopped));
     }
     if !branches.iter().any(|b| !b.trackable) {
         // Nothing untracked: every branch has a path, and a root branch deletes the document.
@@ -86595,30 +86597,40 @@ fn resolve_del_path_branches<'a, S: EvalSemantics>(
             _ => Ok(DelPaths::Branches(Vec::new())),
         };
     }
-    // yq's `deleteChildOperator` walks its targets back to front and returns at the first one
-    // with no parent, keeping whatever it already deleted (#1865): the root, a literal, a
-    // constructor and a bound value have none. So only the branches after the last parentless
-    // one are deleted, and if that one is the root itself the document goes.
+    Ok(yq_del_branches_after_last_stop(branches))
+}
+
+/// yq's `deleteChildOperator` walks its targets back to front and returns at the first one with no
+/// parent, keeping whatever it already deleted (#1865): the root, a literal, a constructor and a
+/// bound value have none. So only the branches after the last parentless one are deleted, and if
+/// that one is the root itself the document goes.
+fn yq_del_branches_after_last_stop(mut branches: Vec<PathBranch<'_>>) -> DelPaths<'_> {
     match branches
         .iter()
         .rposition(|b| !b.trackable || b.path.depth() == 0)
     {
-        None => Ok(DelPaths::Branches(branches)),
-        Some(at) if branches[at].trackable => Ok(DelPaths::Root),
-        Some(at) => Ok(DelPaths::Branches(branches.split_off(at + 1))),
+        None => DelPaths::Branches(branches), // patchcov: coverage tolerate-line reason="unreachable: both callers hand over at least one untracked branch (a refusal-free list with one, or a list with a stop this adds)"
+        Some(at) if branches[at].trackable => DelPaths::Root,
+        Some(at) => DelPaths::Branches(branches.split_off(at + 1)),
     }
 }
 
-/// `del()`'s branches with a parentless stop where a target ends in a constant its earlier stages
-/// left with nothing to run over (#8021).
+/// `del()`'s branches with a parentless stop where a target ends in a stage yq answers once even
+/// when its earlier stages left it nothing to run over (#8021, #8267).
 ///
 /// yq answers a literal, a collection, an object of constants, `{}`, `env(NAME)`, `strenv(NAME)` and
 /// `now` once over an empty context too (#6943, #8075), so `.e[] | 1` with `e: []` is still one
 /// node with no parent, and the back-to-front loop (#1865) stops at it: `del(.a, (.e[] | 1))` deletes
 /// nothing, and `del(.a, (.e[] | 1), .b)` deletes `.b` only. The path walk yields no branch for such
-/// a target, so the stop never came and `.a` went. Only a `del()` whose targets are all navigation
-/// or parentless ([`del_target_shape`]) is changed, and only by a stop, so it never deletes more
-/// than before. `None` when no target needs one.
+/// a target, so the stop never came and `.a` went. The same holds for the other tails
+/// [`yq_del_target_ends_once`] names (a string interpolation, `1 + 1`, `(1, .x)`, a binding's body,
+/// a constant behind a `select`), each only where the target, evaluated as a value, answers
+/// something: `.e[] | 1 | select(false)` is nothing in yq as here, and stops nothing.
+///
+/// Only a stop is added, so this never deletes more than before. Every target that yields a branch
+/// must be navigation or parentless ([`del_target_shape`]); one that is not may stand in the list
+/// only when it yields nothing either way (`.zz[] | $v` over a missing `.zz` and no `$v`), and
+/// anything else keeps the old route. `None` when no target needs a stop.
 fn yq_del_branches_with_empty_context_stops<'a, S: EvalSemantics>(
     expr: &Expr,
     input: &'a OwnedValue,
@@ -86631,26 +86643,67 @@ fn yq_del_branches_with_empty_context_stops<'a, S: EvalSemantics>(
     }
     let mut targets = Vec::new();
     members(expr, &mut targets);
-    if !targets.iter().any(|t| yq_del_target_ends_in_constant(t))
-        || del_target_shape(expr) != DelTargetShape::Parentless
+    if !targets
+        .iter()
+        .any(|t| yq_del_target_ends_in_constant(t) || yq_del_target_ends_once(t))
     {
         return None;
     }
     let mut branches = Vec::new();
     let mut stopped = false;
+    // A list with a target that is not navigation or a parentless value refuses an untracked branch
+    // (below in `resolve_del_path_branches`), and keeps doing so: only a list whose untracked
+    // branches are all stops this adds skips that refusal.
+    let mut any_other = false;
+    let mut any_untracked = false;
     for target in targets {
         let resolved = resolve_terminal::<S>(target, input, false, Untracked::KeepInOrder).ok()?;
-        if resolved.is_empty() && yq_del_target_ends_in_constant(target) {
+        let other = del_target_shape(target) == DelTargetShape::Other;
+        any_other |= other;
+        if !resolved.is_empty() {
+            if other {
+                return None;
+            }
+            any_untracked |= resolved.iter().any(|b| !b.trackable);
+            branches.extend(resolved);
+            continue;
+        }
+        let stop = yq_del_target_ends_in_constant(target)
+            || (yq_del_target_ends_once(target) && yq_del_target_answers::<S>(target, input)?);
+        if stop {
             stopped = true;
             branches.push(PathBranch::new(
                 PathPrefix::root(),
                 Cow::Owned(OwnedValue::Null),
                 false,
             ));
+        } else if other && yq_del_target_answers::<S>(target, input)? {
+            return None;
         }
-        branches.extend(resolved);
+    }
+    if any_other && any_untracked {
+        return None;
     }
     stopped.then_some(branches)
+}
+
+/// Whether `target`, evaluated as a value over the `del()` input, answers anything: `None` when it
+/// raises, or holds an effect or a call ([`update_order_is_seen`]) a second run could show.
+///
+/// [`update_order_is_seen`]: super::eval_generic::update_order_is_seen
+fn yq_del_target_answers<S: EvalSemantics>(target: &Expr, input: &OwnedValue) -> Option<bool> {
+    if super::eval_generic::update_order_is_seen(target) {
+        return None;
+    }
+    // Collected, so the target's own pipe runs as a stage of one, where the evaluator applies yq's
+    // empty-context rule (#6943): a bare top-level pipe does not re-emit its constant.
+    let collected = Expr::Array(Box::new(target.clone()));
+    let mut seen = false;
+    let flow = eval_each_owned::<S>(&collected, input, false, Reentry::Proven, &mut |value| {
+        seen = matches!(&value, OwnedValue::Array(items) if !items.is_empty());
+        Demand::Stop
+    });
+    (!matches!(flow, Flow::Escaped(_))).then_some(seen)
 }
 
 /// Whether `target` is a pipe whose last stage yq answers once even over an empty context
@@ -86670,6 +86723,54 @@ fn yq_del_target_ends_in_constant(target: &Expr) -> bool {
     let last = last_stage(target);
     del_target_shape(last) == DelTargetShape::Parentless
         && (yq_stage_can_reemit(last) || super::eval_generic::yq_stage_built_once(last))
+}
+
+/// Whether `target` is a pipe whose nodes, wherever it answers any after an empty stage, are new
+/// ones with no parent in yq (#8267), so [`yq_del_branches_with_empty_context_stops`] may stop at
+/// it once it has checked that it answers. Its last stage, after any trailing `select` (which hands
+/// its node on), is a constant ([`yq_del_target_ends_in_constant`]'s), a string interpolation, an
+/// arithmetic or comparison of such operands (`1 + 1`, built from its left node), a binding whose
+/// body is one (`. as $x | 1`) or is its variable bound to one (`1 as $x | $x`), or a comma of them and navigation (`(1, .x)`: navigation answers
+/// nothing over an empty context, and over a non-empty one the target yields a path and is not
+/// asked). A variable is not one: `.b as $v | del(.a, (.e[] | $v))` deletes `.b` in yq.
+fn yq_del_target_ends_once(target: &Expr) -> bool {
+    fn operand(expr: &Expr) -> bool {
+        match unwrap_paren(expr) {
+            Expr::Arithmetic { left, right, .. } | Expr::Compare { left, right, .. } => {
+                operand(left) && operand(right)
+            }
+            Expr::StringInterpolation(_) => true,
+            other => {
+                del_target_shape(other) == DelTargetShape::Parentless
+                    && (yq_stage_can_reemit(other)
+                        || super::eval_generic::yq_stage_built_once(other))
+            }
+        }
+    }
+    fn tail(expr: &Expr) -> bool {
+        match unwrap_paren(expr) {
+            Expr::Pipe(stages) => {
+                let judged = stages
+                    .iter()
+                    .rposition(|s| !matches!(unwrap_paren(s), Expr::Builtin(Builtin::Select(_))));
+                judged.is_some_and(|at| tail(&stages[at]))
+            }
+            Expr::Comma(branches) => {
+                branches.iter().any(tail)
+                    && branches
+                        .iter()
+                        .all(|b| tail(b) || del_target_shape(b) == DelTargetShape::Navigation)
+            }
+            // `1 as $x | $x` is the literal's own node.
+            Expr::As { expr, var, body } => {
+                tail(body)
+                    || (matches!(unwrap_paren(body), Expr::Var(name) if name == var)
+                        && operand(expr))
+            }
+            other => operand(other),
+        }
+    }
+    matches!(unwrap_paren(target), Expr::Pipe(stages) if stages.len() > 1) && tail(target)
 }
 
 /// The navigation a `del()` target derives its value from, when yq deletes that node (#4476).
@@ -115310,6 +115411,130 @@ pub fn yq_omit_sequence_index(key: &OwnedValue) -> Option<usize> {
             usize::try_from(*i).ok()
         }
         _ => None,
+    }
+}
+
+/// A scalar node as yq's `recursiveNodeEqual` reads it when `omit` and `pick` look a mapping's
+/// keys up (#8262): the node's own tag and its text (`.Value`). yq matches a key by tag and text,
+/// not by string value, so a plain `0x0` key (an `!!int`) is matched by the literal `0x0` and not
+/// by the string `"0x0"`, and a quoted `"0x0"` key the other way round.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct YqScalarNode<'a> {
+    tag: Cow<'a, str>,
+    text: Cow<'a, str>,
+}
+
+impl<'a> YqScalarNode<'a> {
+    /// A document scalar spelled `text`: its explicit tag if it has one (a verbatim core tag in its
+    /// `!!` form, as yq reports it), else what a plain scalar resolves to, else `!!str`.
+    #[must_use]
+    pub fn of_document(text: &'a str, explicit_tag: Option<&str>, plain: bool) -> Self {
+        let tag = match explicit_tag.filter(|tag| !crate::yaml::is_non_specific_tag(tag)) {
+            Some(tag) => match tag.strip_prefix("!<").and_then(|t| t.strip_suffix('>')) {
+                Some(spelled) => Cow::Owned(match spelled.strip_prefix("tag:yaml.org,2002:") {
+                    Some(core) => format!("!!{core}"),
+                    None => spelled.to_string(),
+                }),
+                None => Cow::Owned(tag.to_string()),
+            },
+            None if plain => Cow::Borrowed(crate::yaml::go_yaml_resolved_tag(text)),
+            None => Cow::Borrowed("!!str"),
+        };
+        Self {
+            tag,
+            text: Cow::Borrowed(text),
+        }
+    }
+
+    /// The node an owned value is to yq: a string is `!!str`, a number its own kind spelled as
+    /// written (a literal `0x0` is the `!!int` `0x0`), and a container is no scalar (`None`).
+    #[must_use]
+    pub fn of_owned(value: &'a OwnedValue) -> Option<Self> {
+        let (tag, text) = match value {
+            OwnedValue::String(s) => ("!!str", Cow::Borrowed(s.as_str())),
+            OwnedValue::Null => ("!!null", Cow::Borrowed("null")),
+            OwnedValue::Bool(b) => ("!!bool", Cow::Borrowed(if *b { "true" } else { "false" })),
+            OwnedValue::NumberLiteral(repr, text) => (
+                match repr {
+                    NumberRepr::Int(_) => "!!int",
+                    NumberRepr::Float(_) => "!!float",
+                },
+                Cow::Borrowed(&**text),
+            ),
+            OwnedValue::Int(_) => (
+                "!!int",
+                Cow::Owned(numeric_display_string::<YqSemantics>(value)),
+            ),
+            OwnedValue::Float(_) => (
+                "!!float",
+                Cow::Owned(numeric_display_string::<YqSemantics>(value)),
+            ),
+            // A document's spelled `null`/bool (ADR-0028): nothing builds one yet, and a value
+            // that lost its spelling is no node to compare.
+            OwnedValue::SpelledScalar(..) | OwnedValue::Array(_) | OwnedValue::Object(_) => {
+                return None
+            }
+        };
+        Some(Self {
+            tag: Cow::Borrowed(tag),
+            text,
+        })
+    }
+
+    /// This node, holding its own tag and text.
+    #[must_use]
+    pub fn into_owned(self) -> YqScalarNode<'static> {
+        YqScalarNode {
+            tag: Cow::Owned(self.tag.into_owned()),
+            text: Cow::Owned(self.text.into_owned()),
+        }
+    }
+
+    /// Whether this is a merge key (`<<`), which yq lists as a member of its own.
+    #[must_use]
+    pub fn is_merge(&self) -> bool {
+        self.tag == "!!merge"
+    }
+
+    /// Whether yq's guess for a custom tag (`guessTagFromCustomType`, which parses the text as a
+    /// YAML document) may not be what a plain scalar spelled that way resolves to: the text could
+    /// read as a collection, a comment, an alias or a tag (`!foo "a: b"`, `!foo "# c"`).
+    #[must_use]
+    pub fn guess_is_uncertain(&self) -> bool {
+        if self.tag.starts_with("!!") || self.text.is_empty() {
+            return false;
+        }
+        let text: &str = &self.text;
+        text.starts_with(|c: char| "[]{}#-?:|>&*!%@`,'\"".contains(c) || c.is_whitespace())
+            || text.ends_with(|c: char| c == ':' || c.is_whitespace())
+            || text.contains(": ")
+            || text.contains(" #")
+            || text.contains('\n')
+            || text.contains('\t')
+    }
+
+    /// Whether this node's text is `<<`, a merge key's, whatever its tag.
+    #[must_use]
+    pub fn is_merge_text(&self) -> bool {
+        self.text == "<<"
+    }
+
+    /// yq's `guessTagFromCustomType`: a custom tag stands for what its text resolves to.
+    fn guessed_tag(&self) -> &str {
+        if self.tag.starts_with("!!") || self.text.is_empty() {
+            &self.tag
+        } else {
+            crate::yaml::go_yaml_resolved_tag(&self.text)
+        }
+    }
+
+    /// yq's `recursiveNodeEqual(self, other)` for two scalars: the same (guessed) tag, and then
+    /// the same text, unless `self` is tagged `!!null`, which matches any `!!null` node.
+    #[must_use]
+    pub fn matches(&self, other: &YqScalarNode<'_>) -> bool {
+        self.guessed_tag() == other.guessed_tag()
+            && (self.tag == "!!null" || self.text == other.text)
     }
 }
 
