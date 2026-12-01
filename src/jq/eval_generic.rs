@@ -44033,20 +44033,29 @@ fn yq_cursor_scalar_node<S: EvalSemantics, C: DocumentCursor>(
 /// The nodes `omit`/`pick` were handed (#8262): the items of the keys expression's first output,
 /// each a scalar node (`None` for an item no key matches). A document sequence, an array of
 /// document nodes and a `keys` list give each item's own node, tag and spelling included; a
-/// computed array gives its values. `Ok(None)` when the first output is not an array, which yq
-/// reads as no keys and `succinctly` refuses (the bridge's answer).
+/// computed array gives its values. A computed string is a `!!str` node only when `closed` (the
+/// keys expression reads nothing from the document, so the string was built by the filter);
+/// otherwise it may be a document node that lost its tag (`keys | .[1:]` hands on `0x0` as a
+/// string), and is [loose](crate::jq::YqScalarNode::loosened). `Ok(None)` when the first output
+/// is not an array, which yq reads as no keys and `succinctly` refuses (the bridge's answer).
 #[allow(clippy::type_complexity)] // a list of optional nodes, or not a list
 fn yq_keyed_arg_nodes<S: EvalSemantics, V: DocumentValue>(
     result: GenericResult<V>,
+    closed: bool,
 ) -> Result<Option<Vec<Option<crate::jq::YqScalarNode<'static>>>>, Control> {
     use crate::jq::YqScalarNode;
+    let owned_node = |item: &OwnedValue| {
+        YqScalarNode::of_owned(item).map(|node| {
+            let node = node.into_owned();
+            if closed {
+                node
+            } else {
+                node.loosened()
+            }
+        })
+    };
     let owned_nodes = |list: &OwnedValue| match list {
-        OwnedValue::Array(items) => Some(
-            items
-                .iter()
-                .map(|item| YqScalarNode::of_owned(item).map(YqScalarNode::into_owned))
-                .collect::<Vec<_>>(),
-        ),
+        OwnedValue::Array(items) => Some(items.iter().map(owned_node).collect::<Vec<_>>()),
         _ => None,
     };
     let cursor_nodes = |cursors: &[V::Cursor]| {
@@ -44076,7 +44085,7 @@ fn yq_keyed_arg_nodes<S: EvalSemantics, V: DocumentValue>(
                     LazyElem::Cursor(c) => {
                         yq_cursor_scalar_node::<S, _>(&c).map_err(Control::Error)?
                     }
-                    LazyElem::Owned(v) => YqScalarNode::of_owned(&v).map(YqScalarNode::into_owned),
+                    LazyElem::Owned(v) => owned_node(&v),
                 });
             }
             Some(nodes)
@@ -44108,6 +44117,23 @@ fn yq_keyed_arg_nodes<S: EvalSemantics, V: DocumentValue>(
             _ => None,
         },
     })
+}
+
+/// Whether the keys expression of an `omit`/`pick` reads nothing from the document or a variable,
+/// so every string it gives is one the filter built, a `!!str` node (#8262): literals, and arrays,
+/// commas, negations and arithmetic of them. One-directional: `false` only loosens the strings.
+fn yq_keys_expr_is_closed(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(_) => true,
+        Expr::Array(inner) | Expr::Paren(inner) | Expr::Negate(inner) => {
+            yq_keys_expr_is_closed(inner)
+        }
+        Expr::Comma(parts) => parts.iter().all(yq_keys_expr_is_closed),
+        Expr::Arithmetic { left, right, .. } => {
+            yq_keys_expr_is_closed(left) && yq_keys_expr_is_closed(right)
+        }
+        _ => false,
+    }
 }
 
 /// yq's `omit(keys)` and `pick(keys)` over a document mapping (#8262). yq's `omitMap` and
@@ -44190,7 +44216,7 @@ fn yq_omit_pick_of_document_object<S: EvalSemantics, V: DocumentValue>(
             )))
         });
     }
-    let args = match yq_keyed_arg_nodes::<S, V>(result) {
+    let args = match yq_keyed_arg_nodes::<S, V>(result, yq_keys_expr_is_closed(keys_expr)) {
         Ok(Some(args)) => args,
         Ok(None) if optional => return Some(GenericResult::None),
         Ok(None) => {

@@ -114812,6 +114812,9 @@ pub fn yq_omit_sequence_index(key: &OwnedValue) -> Option<usize> {
 pub struct YqScalarNode<'a> {
     tag: Cow<'a, str>,
     text: Cow<'a, str>,
+    /// A string whose node is not known (a document string a computation handed on without its
+    /// tag): it matches any key with its text, the string-value match the evaluator always made.
+    loose: bool,
 }
 
 impl<'a> YqScalarNode<'a> {
@@ -114833,6 +114836,7 @@ impl<'a> YqScalarNode<'a> {
         Self {
             tag,
             text: Cow::Borrowed(text),
+            loose: false,
         }
     }
 
@@ -114871,7 +114875,15 @@ impl<'a> YqScalarNode<'a> {
         Some(Self {
             tag: Cow::Borrowed(tag),
             text,
+            loose: false,
         })
+    }
+
+    /// This node as one whose tag is not known when it is a string ([`Self::matches`]).
+    #[must_use]
+    pub fn loosened(mut self) -> Self {
+        self.loose = self.tag == "!!str";
+        self
     }
 
     /// This node, holding its own tag and text.
@@ -114880,6 +114892,7 @@ impl<'a> YqScalarNode<'a> {
         YqScalarNode {
             tag: Cow::Owned(self.tag.into_owned()),
             text: Cow::Owned(self.text.into_owned()),
+            loose: self.loose,
         }
     }
 
@@ -114899,9 +114912,13 @@ impl<'a> YqScalarNode<'a> {
     }
 
     /// yq's `recursiveNodeEqual(self, other)` for two scalars: the same (guessed) tag, and then
-    /// the same text, unless `self` is tagged `!!null`, which matches any `!!null` node.
+    /// the same text, unless `self` is tagged `!!null`, which matches any `!!null` node. A loose
+    /// string on either side ([`Self::loosened`]) compares the text alone.
     #[must_use]
     pub fn matches(&self, other: &YqScalarNode<'_>) -> bool {
+        if self.loose || other.loose {
+            return self.text == other.text;
+        }
         self.guessed_tag() == other.guessed_tag()
             && (self.tag == "!!null" || self.text == other.text)
     }

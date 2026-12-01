@@ -73,13 +73,14 @@ fn mixed_key_spellings_8262() -> Result<()> {
 /// The YAML route that keeps the document's comments and quoting (#6906) uses the same rule.
 #[test]
 fn the_comment_keeping_route_matches_the_same_way_8262() -> Result<()> {
-    let doc = "0x0: a # ca\n\"0x0\": b\n1: c # cc\nk: d\n";
+    let doc = "0x0: a # ca\n\"0x1\": b # cb\n1: c # cc\n\"2\": d # cd\nk: e\n";
     for (filter, expected) in [
-        ("omit([0x0])", "\"0x0\": b\n1: c # cc\nk: d\n"),
-        ("omit([\"0x0\"])", "0x0: a # ca\n1: c # cc\nk: d\n"),
-        ("omit([1, \"k\"])", "0x0: a # ca\n\"0x0\": b\n"),
-        ("omit([\"1\"])", "0x0: a # ca\n\"0x0\": b\n1: c # cc\nk: d\n"),
-        ("pick([1, \"k\"])", "1: c # cc\nk: d\n"),
+        ("omit([0x0, \"0x1\"])", "1: c # cc\n\"2\": d # cd\nk: e\n"),
+        ("omit([\"0x0\", 0x1])", doc),
+        ("omit([1, \"2\", \"k\"])", "0x0: a # ca\n\"0x1\": b # cb\n"),
+        ("omit([\"1\", 2])", doc),
+        ("pick([2, \"k\", 1])", "k: e\n1: c # cc\n"),
+        ("pick([\"2\", 0x0])", "\"2\": d # cd\n0x0: a # ca\n"),
     ] {
         let got = run_yq_stdin(filter, doc, &[])?;
         assert_eq!(got, (expected.to_string(), 0), "{filter}");
@@ -88,11 +89,11 @@ fn the_comment_keeping_route_matches_the_same_way_8262() -> Result<()> {
 }
 
 #[test]
-fn in_place_8262() -> Result<()> {
+fn in_place_over_several_documents_8262() -> Result<()> {
     let mut file = NamedTempFile::new()?;
-    write!(file, "m:\n  0x0: a # keep\n  \"0x0\": b\n  1: c\n")?;
+    write!(file, "0x0: a # keep\n\"0x1\": b\n1: c\n---\n\"0x0\": x\n")?;
     let output = Command::new(env!("CARGO_BIN_EXE_succinctly"))
-        .args(["yq", "-i", "omit([\"x\"]) | .m |= omit([\"0x0\"])"])
+        .args(["yq", "-i", "omit([0x0, \"0x1\", \"1\"])"])
         .arg(file.path())
         .stdin(Stdio::null())
         .output()?;
@@ -103,7 +104,7 @@ fn in_place_8262() -> Result<()> {
     );
     assert_eq!(
         std::fs::read_to_string(file.path())?,
-        "m:\n  0x0: a # keep\n  1: c\n"
+        "1: c\n---\n\"0x0\": x\n"
     );
     Ok(())
 }
