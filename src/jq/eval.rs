@@ -86458,6 +86458,8 @@ fn yq_del_branches_with_empty_context_stops<'a, S: EvalSemantics>(
     let mut any_untracked = false;
     for target in targets {
         let resolved = match resolve_terminal::<S>(target, input, false, Untracked::KeepInOrder) {
+            // The other targets of #8265's list must leave the document as yq's walk does.
+            Ok(_) if missing_iterated && yq_del_target_may_vivify(target, input) => return None,
             Ok(resolved) => resolved,
             Err(_) if missing_iterated && yq_del_target_iterates_missing_key(target, input) => {
                 Vec::new()
@@ -86520,6 +86522,36 @@ fn yq_del_target_iterates_missing_key(target: &Expr, input: &OwnedValue) -> bool
         }
     }
     false
+}
+
+/// Whether yq may change the document while it walks `target` for a `del()` (#8265), which the path
+/// walk here does not model: an index pads a list it reaches past the end, or turns a stored `null`
+/// into a list (`.zz[0]` over `zz: null` writes `zz: [null]`), and an iterate turns a stored `null`
+/// into `[]`. So any index, slice or array key, or any iterate while the document holds a `null`
+/// anywhere. A field step changes nothing: a missing key is not added, and `.n.q` leaves `n: null`.
+fn yq_del_target_may_vivify(target: &Expr, input: &OwnedValue) -> bool {
+    fn holds_null(value: &OwnedValue) -> bool {
+        match value {
+            OwnedValue::Null => true,
+            OwnedValue::Array(items) => items.iter().any(holds_null),
+            OwnedValue::Object(map) => map.values().any(holds_null),
+            _ => false,
+        }
+    }
+    let mut iterates = false;
+    let indexes = any_subexpr(target, &mut |node| match node {
+        Expr::Index { .. }
+        | Expr::Slice { .. }
+        | Expr::ArrayKey(_)
+        | Expr::IndexExpr { .. }
+        | Expr::SliceExpr { .. } => true,
+        Expr::Iterate => {
+            iterates = true;
+            false
+        }
+        _ => false,
+    });
+    indexes || (iterates && holds_null(input))
 }
 
 /// Whether `target`, evaluated as a value over the `del()` input, answers anything: `None` when it
