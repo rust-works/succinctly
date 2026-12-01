@@ -1604,26 +1604,33 @@ pub(crate) mod yq_pathless_targets {
         });
     }
 
-    /// Collects until finished or dropped, then restores the previous collector (`Some` until
-    /// then).
+    /// Collects until finished or dropped, then restores the previous collector.
     #[must_use]
-    pub(crate) struct Guard(Option<Option<Vec<OwnedValue>>>);
+    pub(crate) struct Guard {
+        previous: Option<Vec<OwnedValue>>,
+        restored: bool,
+    }
 
     pub(crate) fn collect() -> Guard {
-        Guard(Some(COLLECTED.with(|c| c.replace(Some(Vec::new())))))
+        Guard {
+            previous: COLLECTED.with(|c| c.replace(Some(Vec::new()))),
+            restored: false,
+        }
     }
 
     impl Guard {
         /// Ends the collection, returning what was recorded.
         pub(crate) fn finish(mut self) -> Vec<OwnedValue> {
-            let previous = self.0.take().flatten();
+            self.restored = true;
+            let previous = self.previous.take();
             COLLECTED.with(|c| c.replace(previous)).unwrap_or_default()
         }
     }
 
     impl Drop for Guard {
         fn drop(&mut self) {
-            if let Some(previous) = self.0.take() {
+            if !self.restored {
+                let previous = self.previous.take();
                 COLLECTED.with(|c| c.replace(previous));
             }
         }
@@ -83055,7 +83062,7 @@ fn yq_pathless_walk<S: EvalSemantics>(
         Expr::Paren(inner) => yq_pathless_walk::<S>(inner, input, deleting),
         Expr::Pipe(stages) => {
             let mut value = input.clone();
-            for stage in stages.iter() {
+            for stage in stages {
                 match yq_pathless_walk::<S>(stage, &value, deleting)? {
                     Some(next) => value = next,
                     None => return Ok(None),
