@@ -6,12 +6,15 @@
 //! re-emits, so `with(.a; . = (select(false) | key))` wrote `"a"`. In yq the `key` reads the empty
 //! context and yields nothing, so the write is a no-op.
 //!
-//! One shape of right side now decides which stages may re-emit as written, as the right side of
-//! `|=` already did (#8002): navigation steps and `select`s, then a bare `key`, `path`, `parent` or
-//! `parent(n)`, or a collect or object of only those, with nothing after it. Every other right side
-//! keeps its positioned reading, and so does every compound operator and `//=`.
+//! One write now decides which stages may re-emit as written, as the right side of `|=` already did
+//! (#8002): the one in tail position of the program, reached through parentheses, the last stage of
+//! a pipe and the filter of an update at one path (`with`, `|=`). It must be a plain `=` whose right
+//! side is navigation steps and `select`s, then a bare `key`, `path`, `parent` or `parent(n)`, or a
+//! collect or object of only those, with nothing after it. Every other write keeps its positioned
+//! reading: a stage run after a write reads what it wrote, and can answer differently from yq over
+//! the value yq leaves.
 //!
-//! Every row was captured from yq v4.53.3 unless it says otherwise. `succinctly jq` is unchanged.
+//! Rows are yq v4.53.3's unless a test says they are succinctly's. `succinctly jq` is unchanged.
 
 use anyhow::Result;
 
@@ -59,6 +62,10 @@ fn a_bare_read_after_an_empty_stage_writes_nothing_8059() -> Result<()> {
             ("with(.a; . = (select(false) | parent(1)))", DOC),
             ("with(.a; . = (select(false) | (key)))", DOC),
             ("with(.a; . = ((select(false) | key)))", DOC),
+            ("(.a |= (. = (select(false) | key)))", DOC),
+            ("with((.a); . = (select(false) | key))", DOC),
+            ("with(.a?; . = (select(false) | key))", DOC),
+            ("with(.a; . |= (. = (select(false) | key)))", DOC),
         ],
     )
 }
@@ -136,48 +143,114 @@ fn a_read_that_is_used_is_decided_as_before_8059() -> Result<()> {
     )
 }
 
-/// `parent(n)` is one read: the writes after it still line up with the filter as written.
+/// Stages before the tail write leave it in tail position, as do the updates around it.
 #[test]
-fn a_parent_n_read_keeps_the_writes_lined_up_8059() -> Result<()> {
+fn the_tail_write_is_reached_through_pipes_and_updates_8059() -> Result<()> {
     rows(
-        "{\"a\":{\"b\":1}}",
+        "{\"a\":{\"b\":1},\"c\":2}",
         &["-o=json", "-I0"],
         &[
             (
-                "with(.a.b; (. = (select(false) | parent(1))) | (. = (select(false) | key)))",
-                "{\"a\":{\"b\":1}}",
+                ".c = 3 | (with(.a; . = (select(false) | key)))",
+                "{\"a\":{\"b\":1},\"c\":3}",
+            ),
+            (
+                ".c |= . | with(.a.b; . = (select(false) | parent(1)))",
+                "{\"a\":{\"b\":1},\"c\":2}",
+            ),
+            (
+                "with(.a; select([key][0] | true) | . = (select(false) | key))",
+                "{\"a\":{\"b\":1},\"c\":2}",
+            ),
+            (
+                "with(.a; with(.b; . = (select(false) | key)))",
+                "{\"a\":{\"b\":1},\"c\":2}",
+            ),
+            (
+                ".a |= (.b |= (. = (select(false) | key)))",
+                "{\"a\":{\"b\":1},\"c\":2}",
             ),
             (
                 "with(.a; .b = (.[] | select(false) | key))",
-                "{\"a\":{\"b\":1}}",
+                "{\"a\":{\"b\":1},\"c\":2}",
             ),
         ],
     )
 }
 
-/// A write inside a nested update is a statement of the filter too. One that is another write's
-/// right side is not, and keeps its positioned reading (succinctly's answer, as before #8059; yq
-/// 4.53.3 writes an empty mapping of its own there).
+/// A write with anything after it keeps its positioned reading. These are succinctly's answers, as
+/// before #8059, and the raising ones are yq's too: each later stage reads what the write left.
 #[test]
-fn only_a_statement_of_the_update_is_decided_as_written_8059() -> Result<()> {
+fn a_write_with_a_stage_after_it_is_decided_as_before_8059() -> Result<()> {
+    let date = "{\"a\":\"2020-01-01\"}";
+    raises(
+        date,
+        &[
+            "with(.a; . = (select(false) | key) | . = (. - 0))",
+            "with(.a; . = (select(false) | key) | . -= 0)",
+            "with(.a; . = (select(false) | key) | . |= . - 0)",
+        ],
+    )?;
+    rows(
+        date,
+        &["-o=json", "-I0"],
+        &[("with(.a; . = (select(false) | key)) | .a | . * 0", "\"\"")],
+    )?;
+    rows(
+        "{\"a\":[1,2]}",
+        &["-o=json", "-I0"],
+        &[(
+            "with(.a; . = (select(false) | key) | . = (array_to_map))",
+            "{\"a\":{}}",
+        )],
+    )?;
+    // yq leaves `a` alone in each of these; succinctly does not yet.
+    rows(
+        DOC,
+        &["-o=json", "-I0"],
+        &[
+            ("with(.a; . = (select(false) | key)) | .", "{\"a\":\"a\"}"),
+            ("with(.a; . = (select(false) | key) | .)", "{\"a\":\"a\"}"),
+            (".a |= (. = (select(false) | key)) | .a", "\"a\""),
+        ],
+    )
+}
+
+/// An update of several targets runs its filter again after each write, and a write inside another
+/// write's right side has that write after it. Both are succinctly's answers, as before #8059.
+#[test]
+fn only_a_write_at_one_path_is_a_tail_write_8059() -> Result<()> {
+    rows(
+        "{\"c\":[1,2]}",
+        &["-o=json", "-I0"],
+        &[
+            ("with(.c[]; . = (select(false) | key))", "{\"c\":[0,1]}"),
+            (".c[] |= (. = (select(false) | key))", "{\"c\":[0,1]}"),
+        ],
+    )?;
     rows(
         "{\"d\":{\"e\":{\"f\":5}}}",
         &["-o=json", "-I0"],
-        &[
-            (
-                "with(.d; with(.e; . = (select(false) | key)))",
-                "{\"d\":{\"e\":{\"f\":5}}}",
-            ),
-            (
-                "with(.d; .e = (.f = (select(false) | key)))",
-                "{\"d\":{\"e\":{\"e\":{\"f\":5},\"f\":\"d\"}}}",
-            ),
-        ],
+        &[(
+            "with(.d; .e = (.f = (select(false) | key)))",
+            "{\"d\":{\"e\":{\"e\":{\"f\":5},\"f\":\"d\"}}}",
+        )],
+    )
+}
+
+/// An output encoder runs after the program, so under one the write is not in tail position
+/// (succinctly's answer, as before #8059; yq writes `a = 1`).
+#[test]
+fn an_output_encoder_runs_after_the_write_8059() -> Result<()> {
+    rows(
+        DOC,
+        &["-o=props"],
+        &[("with(.a; . = (select(false) | key))", "a = a")],
     )
 }
 
 /// The `-i` route writes the file unchanged, and `--eval-all` agrees. A compound operator that
-/// raises leaves the file alone.
+/// raises, and a stage that raises after a write, leave the file alone.
 #[test]
 fn in_place_and_eval_all_8059() -> Result<()> {
     let mut file = NamedTempFile::new()?;
@@ -190,6 +263,13 @@ fn in_place_and_eval_all_8059() -> Result<()> {
     let (_, stderr, code) = run_yq_files(compound, &[file.path()], &["-i"])?;
     assert_eq!(code, 1, "{stderr}");
     assert_eq!(std::fs::read_to_string(file.path())?, "a: 1\n");
+
+    let mut date = NamedTempFile::new()?;
+    writeln!(date, "a: \"2020-01-01\"")?;
+    let follow_on = "with(.a; . = (select(false) | key) | . = (. - 0))";
+    let (_, stderr, code) = run_yq_files(follow_on, &[date.path()], &["-i"])?;
+    assert_eq!(code, 1, "{stderr}");
+    assert_eq!(std::fs::read_to_string(date.path())?, "a: \"2020-01-01\"\n");
     rows(
         "a: 1\n---\na: 2\n",
         &["--eval-all", "-o=json", "-I0"],

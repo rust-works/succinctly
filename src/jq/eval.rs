@@ -49613,7 +49613,7 @@ fn yq_positioned_tail_write(positioned: &Expr, written: &Expr) -> Option<(usize,
             Expr::Assign { value: written, .. },
         ) => {
             let as_written = yq_tail_rhs::as_written(written)?;
-            Some((&**positioned as *const Expr as usize, as_written))
+            Some((core::ptr::addr_of!(**positioned) as usize, as_written))
         }
         _ => None,
     }
