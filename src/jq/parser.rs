@@ -3403,13 +3403,31 @@ fn yq_var_stage_once(stages: Vec<Expr>, env_args_pseudo: bool) -> Expr {
         prefix.push(before);
         rest[0] = after;
     }
-    let mut out = Vec::with_capacity(rest.len() + 1);
+    let mut out = Vec::with_capacity(rest.len() + 2);
+    // #8053: a dotless bracket after the once-stage (`$v[0]`) reads its keys over the stage's
+    // context, which yq splats when that is empty (`select(false) | $v[0]` is every member of
+    // `$v`). So the stage stands after a context that is empty when the prefix answers nothing,
+    // `true` once otherwise, and the empty-stage rule answers the empty one.
+    let dotless = rest
+        .get(1)
+        .is_some_and(|next| next.yq_dotless_bracket().is_some());
     out.push(Expr::Reduce {
         input: Box::new(yq_var_stage_once(prefix, env_args_pseudo)),
         patterns: vec![Pattern::Var("_".to_string())],
-        init: Box::new(Expr::Literal(Literal::Null)),
-        update: Box::new(Expr::Literal(Literal::Null)),
+        init: Box::new(Expr::Literal(if dotless {
+            Literal::Bool(false)
+        } else {
+            Literal::Null
+        })),
+        update: Box::new(Expr::Literal(if dotless {
+            Literal::Bool(true)
+        } else {
+            Literal::Null
+        })),
     });
+    if dotless {
+        out.push(Expr::Builtin(Builtin::Select(Box::new(Expr::Identity))));
+    }
     out.extend(rest);
     Expr::pipe(out)
 }

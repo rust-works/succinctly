@@ -6749,13 +6749,16 @@ fn dotless_bracket_slices(bracket: &Expr) -> bool {
 
 /// Whether [`yq_reemit_rest`] splats `head` into nothing (#8053): a dotless bracket that is no
 /// slice follows it, and it is a collection, which the rewrite always empties (`[]`), a literal,
-/// whose splat is nothing, or a union of such. Any other head may hold members (`{"a": 1}`, `$v`).
+/// whose splat is nothing, or a union or a binding that answers only such. Any other head may hold
+/// members (`{"a": 1}`, `$v`).
 fn yq_dotless_splat_is_empty(head: &Expr, after: &[Expr]) -> bool {
     fn holds_nothing(head: &Expr) -> bool {
         match unwrap_paren(head) {
             Expr::Array(body) => matches!(&**body, Expr::Comma(branches) if branches.is_empty()),
             Expr::Literal(_) => true,
             Expr::Comma(branches) => branches.iter().all(holds_nothing),
+            // A binding's rewrite answers what its body does (`(1 as $x | [$x])[0]`).
+            Expr::As { body, .. } => holds_nothing(body),
             _ => false,
         }
     }

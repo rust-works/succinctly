@@ -28340,8 +28340,9 @@ fn try_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
     if !yq_context_pipe_applies::<S>(exprs) {
         return None;
     }
+    // A dotless bracket keeps its mark for the empty-list rule (#8053).
     let mut flat: Vec<Expr> = Vec::new();
-    yq_flatten_pipe_stages(exprs, &mut flat);
+    super::eval::yq_flatten_keeping_dotless(exprs, &mut flat);
     // The cursor, when there is one, so a path-context stage downstream still
     // has a position to answer from.
     let root = YqContextItem::new(
