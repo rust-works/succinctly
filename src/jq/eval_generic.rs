@@ -15534,6 +15534,16 @@ fn eval_with_cursor_unscoped<S: EvalSemantics, C: DocumentCursor>(
             Route::Refused(e) => return GenericResult::Error(e),
             Route::Shipped => {}
         }
+    } else if super::path_mode::yq_routed(expr) {
+        // #7977 step 10: a yq-mode program pinned to the call machine, unless the machine gives
+        // the document back.
+        let mut outputs = Vec::new();
+        if let Ok(control) = machine_over_yq::<S, C>(expr, cursor, &mut |v| {
+            outputs.push(v);
+            true
+        }) {
+            return collect_machine_outputs::<S, _>(outputs, control);
+        }
     }
     eval_with_cursor_shipped::<S, C>(expr, cursor)
 }
@@ -15832,7 +15842,9 @@ mod doc_memo {
 
 /// The document of a cursor, as the call machine reads one through its index (#7977 step 9):
 /// every read of a node is this module's own, jq mode's, as on the shipped route.
-struct CursorDocument<C: DocumentCursor> {
+struct CursorDocument<C: DocumentCursor, S: EvalSemantics = JqSemantics> {
+    /// The mode whose shipped evaluator reads the document's nodes (#7977 step 10).
+    mode: core::marker::PhantomData<S>,
     /// The node the run starts at; any cursor of the document would do to find a node by its id.
     root: C,
     /// What the run has materialized of the document ([`doc_memo`]), from [`DocNodes::begin`].
@@ -15863,9 +15875,10 @@ struct CursorDocument<C: DocumentCursor> {
     whole: core::cell::Cell<bool>,
 }
 
-impl<C: DocumentCursor> CursorDocument<C> {
+impl<C: DocumentCursor, S: EvalSemantics> CursorDocument<C, S> {
     fn new(root: C) -> Self {
         Self {
+            mode: core::marker::PhantomData,
             token: root.document_token(),
             root,
             memo: core::cell::RefCell::new(None),
@@ -15926,7 +15939,7 @@ impl<C: DocumentCursor> CursorDocument<C> {
             if reset {
                 doc_memo::reset_entries();
             }
-            if to_owned_cursor::<JqSemantics, _>(&root).is_err() {
+            if to_owned_cursor::<S, _>(&root).is_err() {
                 doc_memo::stay_lazy();
             } else {
                 super::path_mode::note_switched();
@@ -15954,12 +15967,12 @@ impl<C: DocumentCursor> CursorDocument<C> {
         if c.document_token() == self.token {
             Ok(DocVal::Node(c.node_id()))
         } else {
-            to_owned_cursor::<JqSemantics, _>(c).map(DocVal::Owned)
+            to_owned_cursor::<S, _>(c).map(DocVal::Owned)
         }
     }
 }
 
-impl<C: DocumentCursor> CursorDocument<C> {
+impl<C: DocumentCursor, S: EvalSemantics> CursorDocument<C, S> {
     /// The error the shipped `.[]` raises at a malformed gap of the array `node`
     /// (`each_lazy_array_iterate_sink`'s).
     fn malformed_elements(&self, node: usize) -> EvalError {
@@ -15972,7 +15985,7 @@ impl<C: DocumentCursor> CursorDocument<C> {
     }
 }
 
-impl<C: DocumentCursor> DocNodes for CursorDocument<C> {
+impl<C: DocumentCursor, S: EvalSemantics> DocNodes for CursorDocument<C, S> {
     fn root(&self) -> usize {
         self.root.node_id()
     }
@@ -15999,7 +16012,13 @@ impl<C: DocumentCursor> DocNodes for CursorDocument<C> {
 
     fn begin(&self) {
         let budget = self.nodes().unwrap_or(usize::MAX);
-        self.read_limit.set(super::path_mode::read_limit(budget));
+        // A yq-mode run never materializes the document (#7977 step 10): a node it would read as
+        // its value gives the document back to the shipped route instead.
+        self.read_limit.set(if S::TAG == EvalTag::Jq {
+            super::path_mode::read_limit(budget)
+        } else {
+            usize::MAX
+        });
         self.reads.set(0);
         self.furthest.set(self.root.node_id());
         self.whole.set(false);
@@ -16013,11 +16032,11 @@ impl<C: DocumentCursor> DocNodes for CursorDocument<C> {
     }
 
     fn decodes(&self, node: usize) -> Result<(), EvalError> {
-        to_owned_cursor_unremembered::<JqSemantics, _>(&self.cursor(node)?).map(|_| ())
+        to_owned_cursor_unremembered::<S, _>(&self.cursor(node)?).map(|_| ())
     }
 
     fn owned(&self, node: usize) -> Result<OwnedValue, EvalError> {
-        let value = to_owned_cursor::<JqSemantics, _>(&self.cursor(node)?)?;
+        let value = to_owned_cursor::<S, _>(&self.cursor(node)?)?;
         if doc_memo::active() {
             self.settle_memo();
         }
@@ -16031,7 +16050,7 @@ impl<C: DocumentCursor> DocNodes for CursorDocument<C> {
         }
         // What promoting it would read, decoded as promoting it decodes, without remembering it:
         // a jump keeps nothing of what it tests.
-        let value = to_owned_cursor_unremembered::<JqSemantics, _>(&c)?;
+        let value = to_owned_cursor_unremembered::<S, _>(&c)?;
         Ok(!matches!(value, OwnedValue::Null | OwnedValue::Bool(false)))
     }
 
@@ -16042,10 +16061,10 @@ impl<C: DocumentCursor> DocNodes for CursorDocument<C> {
         };
         // What `eval_each_generic` answers for a field, an index, `type` or `length`: its
         // wildcard's `eval_single`, one output or an error.
-        let answer = match eval_single::<JqSemantics, C::Value>(expr, c.value(), false, Some(c)) {
+        let answer = match eval_single::<S, C::Value>(expr, c.value(), false, Some(c)) {
             GenericResult::OneCursor(c) => self.value_of(&c),
             GenericResult::Owned(v) => Ok(DocVal::Owned(v)),
-            GenericResult::One(v) => to_owned::<JqSemantics, _>(&v).map(DocVal::Owned),
+            GenericResult::One(v) => to_owned::<S, _>(&v).map(DocVal::Owned),
             GenericResult::Error(e) => Err(e),
             // patchcov: coverage tolerate-line reason="unreachable: the machine asks only a field, an index, type or length, each one output or an error in jq mode"
             _ => return None,
@@ -16064,7 +16083,7 @@ impl<C: DocumentCursor> DocNodes for CursorDocument<C> {
         let c = self.cursor(node)?;
         // The shipped `.[]` over an object (`eval_single`'s): every member checked, and a repeated
         // key collapsed to its first position with its last value, before the first is handed out.
-        match eval_single::<JqSemantics, C::Value>(&Expr::Iterate, c.value(), false, Some(c)) {
+        match eval_single::<S, C::Value>(&Expr::Iterate, c.value(), false, Some(c)) {
             GenericResult::ManyCursor(cs) => {
                 out.extend(cs.iter().map(DocumentCursor::node_id));
             }
@@ -16125,8 +16144,7 @@ impl<C: DocumentCursor> DocNodes for CursorDocument<C> {
         let before = out.len();
         let flow = {
             let mut sink = |item: GenericItem<C::Value>| -> Demand {
-                let result =
-                    generic_item_to_result::<C::Value>(item).materialize_lazy::<JqSemantics>();
+                let result = generic_item_to_result::<C::Value>(item).materialize_lazy::<S>();
                 match self.take_output(result, out) {
                     None => Demand::Continue,
                     Some(c) => {
@@ -16135,7 +16153,7 @@ impl<C: DocumentCursor> DocNodes for CursorDocument<C> {
                     }
                 }
             };
-            eval_each_generic::<JqSemantics, C::Value>(expr, c.value(), false, Some(c), &mut sink)
+            eval_each_generic::<S, C::Value>(expr, c.value(), false, Some(c), &mut sink)
         };
         // One read for the node itself, and one per element `.[]` handed out.
         let elements = if matches!(expr, Expr::Iterate) {
@@ -16159,7 +16177,7 @@ impl<C: DocumentCursor> DocNodes for CursorDocument<C> {
     }
 }
 
-impl<C: DocumentCursor> CursorDocument<C> {
+impl<C: DocumentCursor, S: EvalSemantics> CursorDocument<C, S> {
     /// One output of a leaf (`result`, its lazy variants materialized) pushed onto `out`, a cursor
     /// as its node; a control it carries is answered.
     fn take_output(
@@ -16169,16 +16187,13 @@ impl<C: DocumentCursor> CursorDocument<C> {
     ) -> Option<Control> {
         // As `fold_generic_owned_values`, keeping a node a node.
         match result {
-            GenericResult::One(v) => out
-                .push(DocVal::Owned(push_or_control!(to_owned::<JqSemantics, _>(
-                    &v
-                )))),
+            GenericResult::One(v) => {
+                out.push(DocVal::Owned(push_or_control!(to_owned::<S, _>(&v))));
+            }
             GenericResult::OneCursor(c) => out.push(push_or_control!(self.value_of(&c))),
             GenericResult::Many(vs) => {
                 for v in &vs {
-                    out.push(DocVal::Owned(push_or_control!(to_owned::<JqSemantics, _>(
-                        v
-                    ))));
+                    out.push(DocVal::Owned(push_or_control!(to_owned::<S, _>(v))));
                 }
             }
             GenericResult::ManyCursor(cs) => {
@@ -16215,7 +16230,7 @@ pub(crate) fn with_json_document<R>(text: &str, f: impl FnOnce(&dyn DocNodes) ->
     let index = crate::json::JsonIndex::build(text.as_bytes());
     let root = index.root(text.as_bytes());
     let _slots = slot_memo::enter(root.document_token());
-    f(&CursorDocument::new(root))
+    f(&CursorDocument::<_, JqSemantics>::new(root))
 }
 
 /// A run that stays lazy on a document that does not decode remembers nothing more of it (#8251's
@@ -16303,7 +16318,7 @@ fn machine_over<C: DocumentCursor>(
     on_value: &mut dyn FnMut(GenericResult<C::Value>) -> bool,
 ) -> Option<Control> {
     // #3702's slot scans are opened by a run over the document itself (`DocNodes::begin`).
-    let doc = CursorDocument::new(cursor);
+    let doc = CursorDocument::<_, JqSemantics>::new(cursor);
     super::path_mode::run_program_over(expr, &doc, &mut |v| match v {
         DocVal::Owned(v) => on_value(GenericResult::Owned(v)),
         DocVal::Node(node) => match doc.cursor(node) {
@@ -16314,6 +16329,40 @@ fn machine_over<C: DocumentCursor>(
     })
 }
 
+/// A yq-mode program pinned to the call machine (#7977 step 10) over the document `cursor` is
+/// of, read through its index in yq mode, each output handed to `on_value` once the run ends:
+/// `Ok` with the escape that ended it, or [`GivenBack`](super::path_mode::GivenBack) when the
+/// machine gave the document back to the shipped route, which then runs it. The machine gives it back where it would turn a node
+/// into an owned value (`Code::keeps_nodes`), so its outputs are held until the run ends (yq
+/// answers a document all or nothing, and a program the machine takes in yq mode has no
+/// effect), and a run given back has shown nothing.
+fn machine_over_yq<S: EvalSemantics, C: DocumentCursor>(
+    expr: &Expr,
+    cursor: C,
+    on_value: &mut dyn FnMut(GenericResult<C::Value>) -> bool,
+) -> Result<Option<Control>, super::path_mode::GivenBack> {
+    let doc = CursorDocument::<C, S>::new(cursor);
+    let mut held = Vec::new();
+    let control = super::path_mode::run_yq_over(expr, &doc, &mut |v| {
+        held.push(v);
+        true
+    })?;
+    for v in held {
+        let wants = match v {
+            DocVal::Owned(v) => on_value(GenericResult::Owned(v)),
+            DocVal::Node(node) => match doc.cursor(node) {
+                Ok(c) => on_value(GenericResult::OneCursor(c)),
+                // patchcov: coverage tolerate-line reason="unreachable: the machine holds only ids it read from this document"
+                Err(e) => on_value(GenericResult::Error(e)),
+            },
+        };
+        if !wants {
+            return Ok(None);
+        }
+    }
+    Ok(control)
+}
+
 /// [`machine_over`] collected, as [`path_mode_collect`] collects a run over an owned input: the
 /// nodes as cursors while every output is one, else every output owned.
 fn machine_over_collect<C: DocumentCursor>(expr: &Expr, cursor: C) -> GenericResult<C::Value> {
@@ -16322,6 +16371,15 @@ fn machine_over_collect<C: DocumentCursor>(expr: &Expr, cursor: C) -> GenericRes
         outputs.push(v);
         true
     });
+    collect_machine_outputs::<JqSemantics, _>(outputs, control)
+}
+
+/// The outputs of a run of the machine over a document, and the escape that ended it, as one
+/// result: the nodes as cursors while every output is one, else every output owned.
+fn collect_machine_outputs<S: EvalSemantics, V: DocumentValue>(
+    outputs: Vec<GenericResult<V>>,
+    control: Option<Control>,
+) -> GenericResult<V> {
     let mut nodes = Vec::new();
     if control.is_none() {
         for v in &outputs {
@@ -16343,7 +16401,7 @@ fn machine_over_collect<C: DocumentCursor>(expr: &Expr, cursor: C) -> GenericRes
     }
     let mut owned = Vec::new();
     for v in outputs {
-        if let Some(escape) = push_generic_owned_values::<_, JqSemantics>(v, &mut owned) {
+        if let Some(escape) = push_generic_owned_values::<_, S>(v, &mut owned) {
             return partial_generic(owned, escape);
         }
     }
@@ -16613,6 +16671,11 @@ fn eval_each_with_cursor_unscoped<S: EvalSemantics, C: DocumentCursor>(
             Route::Interpreter => return machine_over(expr, cursor, on_value),
             Route::Refused(e) => return Some(Control::Error(e)),
             Route::Shipped => {}
+        }
+    } else if super::path_mode::yq_routed(expr) {
+        // #7977 step 10: as [`eval_with_cursor_unscoped`].
+        if let Ok(control) = machine_over_yq::<S, C>(expr, cursor, on_value) {
+            return control;
         }
     }
     eval_each_with_cursor_shipped::<S, C>(expr, cursor, on_value)

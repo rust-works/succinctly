@@ -40,7 +40,7 @@ use crate::cli::output::{
 };
 use reader_model::JQ_LINE_READS;
 
-mod call_machine;
+pub(crate) mod call_machine;
 mod eof_location;
 // ADR-0033's reader model (#7987): the routes' read arithmetic is its `Fgets` and `LineReads`
 // (step 4), the materializing route of `read_inputs` enters its `ReaderState` on a trigger

@@ -69,7 +69,7 @@ fn through_calls(program: &Expr) -> Expr {
         }
     }
     fn wrap(e: &Expr) -> Expr {
-        if constant_value(e).is_some() {
+        if constant_value(EvalTag::Jq, e).is_some() {
             return Expr::Pipe(vec![e.clone(), call()].into());
         }
         let inner = match e {

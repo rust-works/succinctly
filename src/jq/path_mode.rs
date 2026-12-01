@@ -66,7 +66,7 @@ use super::eval::{
     is_tree_descending_f, iterations_refusal, named_depth_refusal, native_stack_exhausted,
     owned_to_string, range_max_exceeded_error, recurse_max_items, recurse_node_cost,
     recurse_value_size, shared_arg_depth_refusal, with_native_stack_floor_lifted, EvalTag,
-    JqSemantics, LoopCounters, QueryResult, MAX_EMPTY_REPEAT_ROUNDS, MAX_EVAL_FRAMES,
+    JqSemantics, LoopCounters, QueryResult, YqSemantics, MAX_EMPTY_REPEAT_ROUNDS, MAX_EVAL_FRAMES,
     MAX_LOOP_ROUNDS, MAX_RANGE, MAX_RANGE_TOTAL, MAX_REPEAT_ROUNDS, REPEAT_WIDTH_BUDGET,
 };
 use super::expr::{
@@ -356,6 +356,78 @@ fn combine(op: ArithOp, l: &OwnedValue, r: &OwnedValue) -> Result<OwnedValue, Ev
             Ok(fresh(merged, &[l, r]))
         }
         _ => arith_combine::<JqSemantics>(op, l.clone(), r.clone()).map(|v| fresh(v, &[l, r])),
+    }
+}
+
+// The mode bridge (#7977 step 10). The interpreter and the call machine carry their mode as a
+// value ([`EvalTag`]), decided when the program is compiled, and reach each per-mode helper
+// through a two-way `match`, as `LazySeq` bridges its tag back into a mode: the helpers already
+// exist in both modes, so the bridge adds no copy of them, and the rules stay defined on
+// `EvalSemantics` alone (ADR-0018). In jq mode each is the call it replaced.
+
+/// [`combine`] in `mode`: yq's `+` and `*` are its own helper's, with no identities to keep.
+fn combine_in(
+    mode: EvalTag,
+    op: ArithOp,
+    l: &OwnedValue,
+    r: &OwnedValue,
+) -> Result<OwnedValue, EvalError> {
+    match mode {
+        EvalTag::Jq => combine(op, l, r),
+        EvalTag::Yq => arith_combine::<YqSemantics>(op, l.clone(), r.clone()),
+    }
+}
+
+/// [`apply_compare_op`] in `mode`.
+fn compare_in(mode: EvalTag, op: CompareOp, l: &OwnedValue, r: &OwnedValue) -> bool {
+    match mode {
+        EvalTag::Jq => apply_compare_op::<JqSemantics>(op, l, r),
+        EvalTag::Yq => apply_compare_op::<YqSemantics>(op, l, r),
+    }
+}
+
+/// [`arith_negate`] in `mode`.
+fn negate_in(mode: EvalTag, v: OwnedValue) -> Result<OwnedValue, EvalError> {
+    match mode {
+        EvalTag::Jq => arith_negate::<JqSemantics>(v),
+        EvalTag::Yq => arith_negate::<YqSemantics>(v),
+    }
+}
+
+/// [`compare_values`] in `mode`.
+fn order_in(mode: EvalTag, a: &OwnedValue, b: &OwnedValue) -> core::cmp::Ordering {
+    match mode {
+        EvalTag::Jq => compare_values::<JqSemantics>(a, b),
+        EvalTag::Yq => compare_values::<YqSemantics>(a, b),
+    }
+}
+
+/// [`definition_zero_for`] in `mode`.
+fn zero_in(mode: EvalTag, step: &OwnedValue) -> OwnedValue {
+    match mode {
+        EvalTag::Jq => definition_zero_for::<JqSemantics>(step),
+        EvalTag::Yq => definition_zero_for::<YqSemantics>(step),
+    }
+}
+
+/// [`owned_to_string`] in `mode`.
+fn to_string_in(mode: EvalTag, v: &OwnedValue) -> String {
+    match mode {
+        EvalTag::Jq => owned_to_string::<JqSemantics>(v),
+        EvalTag::Yq => owned_to_string::<YqSemantics>(v),
+    }
+}
+
+/// `set_value_at_path` in `mode`.
+fn set_path_in(
+    mode: EvalTag,
+    before: OwnedValue,
+    keys: &[OwnedValue],
+    v: OwnedValue,
+) -> Result<OwnedValue, EvalError> {
+    match mode {
+        EvalTag::Jq => super::eval::set_value_at_path::<JqSemantics>(before, keys, v),
+        EvalTag::Yq => super::eval::set_value_at_path::<YqSemantics>(before, keys, v),
     }
 }
 
@@ -1398,6 +1470,10 @@ pub struct Interp<'e> {
     /// identity, and the storage costs one allocation per key (#7489). On
     /// until a run decides, so an interpreter nobody configured stays exact.
     key_ids: Cell<bool>,
+    /// The mode its operators and builtins follow (#7977 step 10): jq's, unless a call machine
+    /// run in yq mode made it ([`Self::in_mode`]). Read at each per-mode helper (the mode
+    /// bridge, [`compare_in`] and the rest).
+    mode: EvalTag,
 }
 
 /// How a run ended.
@@ -1602,6 +1678,11 @@ const PIN_SHIPPED: u8 = 2;
 /// [`Route::Interpreter`], on the call machine: [`PINNED_MACHINE`] holds the code.
 #[cfg(feature = "std")]
 const PIN_MACHINE: u8 = 3;
+/// A yq-mode program on the call machine ([`pin_yq_route`], #7977 step 10): [`PINNED_MACHINE`]
+/// holds its code, compiled in yq mode. Only the yq-mode entries ask for it ([`yq_routed`]); to
+/// [`route`], which only jq-mode entries ask, it is the shipped route.
+#[cfg(feature = "std")]
+const PIN_YQ_MACHINE: u8 = 4;
 
 /// The pinned route of `program`, if [`pin_route`] pinned this program.
 #[inline]
@@ -1612,7 +1693,7 @@ fn pinned_route(program: &Expr) -> Option<Route> {
         if key == program as *const Expr as usize {
             return match code {
                 PIN_INTERPRETER | PIN_MACHINE => Some(Route::Interpreter),
-                PIN_SHIPPED => Some(Route::Shipped),
+                PIN_SHIPPED | PIN_YQ_MACHINE => Some(Route::Shipped),
                 _ => None,
             };
         }
@@ -1649,7 +1730,9 @@ fn machine_for(program: &Expr) -> Option<Rc<vm::Compiled>> {
         let (key, code) = PINNED_ROUTE.with(Cell::get);
         if key == program as *const Expr as usize {
             return match code {
-                PIN_MACHINE => PINNED_MACHINE.with(|machine| machine.borrow().clone()),
+                PIN_MACHINE | PIN_YQ_MACHINE => {
+                    PINNED_MACHINE.with(|machine| machine.borrow().clone())
+                }
                 _ => None,
             };
         }
@@ -1663,6 +1746,63 @@ fn machine_for(program: &Expr) -> Option<Rc<vm::Compiled>> {
 #[doc(hidden)]
 pub fn set_call_machine(on: bool) {
     vm::set_switched_on(on);
+}
+
+/// Turn the call machine on or off for yq-mode programs (#7977 step 10). Off until a caller turns
+/// it on, and then a yq-mode program reaches it only through [`pin_yq_route`]. `succinctly yq`
+/// turns it on, unless `SUCCINCTLY_CALL_MACHINE=0`, for a run whose output keeps nothing a YAML
+/// document holds beside its values (JSON output, not `-i`): the machine's values are owned, and
+/// carry no comment, anchor, alias, tag or style, which the shipped route writes back from the
+/// document where its value is the document's node.
+#[doc(hidden)]
+pub fn set_call_machine_yq(on: bool) {
+    vm::set_yq_switched_on(on);
+}
+
+/// Decide a yq-mode `program`'s route once and pin it for this thread (#7977 step 10).
+///
+/// It is the call machine, compiled in yq mode, when the machine is on for yq
+/// ([`set_call_machine_yq`]) and takes it, and the shipped route otherwise. The yq-mode entries
+/// run a program on the machine only when it is the one pinned here (`yq_routed`): a part of the
+/// program the CLI evaluates on its own is not, so a program runs on the machine whole or not at
+/// all.
+pub fn pin_yq_route(program: &Expr) -> RoutePin {
+    let machine = if vm::yq_switched_on() {
+        vm::decide_in(program, EvalTag::Yq)
+    } else {
+        None
+    };
+    #[cfg(feature = "std")]
+    {
+        let code = if machine.is_some() {
+            PIN_YQ_MACHINE
+        } else {
+            PIN_SHIPPED
+        };
+        PINNED_ROUTE.with(|pin| pin.set((program as *const Expr as usize, code)));
+        PINNED_MACHINE.with(|pinned| *pinned.borrow_mut() = machine.map(Rc::new));
+    }
+    #[cfg(not(feature = "std"))]
+    let _ = machine;
+    RoutePin(())
+}
+
+/// Whether a yq-mode entry runs `program` on the call machine (#7977 step 10): the machine is on
+/// for yq and `program` is the one [`pin_yq_route`] pinned to it. One load when it is off.
+#[inline]
+pub(crate) fn yq_routed(program: &Expr) -> bool {
+    #[cfg(feature = "std")]
+    {
+        vm::yq_switched_on() && {
+            let (key, code) = PINNED_ROUTE.with(Cell::get);
+            key == program as *const Expr as usize && code == PIN_YQ_MACHINE
+        }
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        let _ = program;
+        false
+    }
 }
 
 /// Bound the call machine (#8064) by the memory the process holds: `sample` answers the bytes it
@@ -1722,6 +1862,9 @@ pub enum CallMachineEvent {
     /// read or materialized more of it than its share ([`READ_PERMILLE`]), and reads its nodes as
     /// values from then on (#7977 step 9).
     Switched,
+    /// A yq-mode run gave its document back to the shipped route, having met a node it would
+    /// have read as its owned value (#7977 step 10).
+    GivenBack,
 }
 
 /// While the call machine is on, have `observer` told of each routing decision and each
@@ -2481,6 +2624,57 @@ pub(crate) fn run_program_over(
     run_program_with(program, machine, input, &mut |v| on_value(DocVal::Owned(v)))
 }
 
+/// A yq-mode run of the call machine gave its document back to the shipped route ([`run_yq_over`]).
+#[derive(Debug)]
+pub(crate) struct GivenBack;
+
+/// The outputs a yq-mode run of the call machine holds for its document before it gives the
+/// document back to the shipped route ([`run_yq_over`], #7977 step 10).
+///
+/// The run holds every output until it ends, so that a hand-back shows nothing. The shipped route
+/// holds a document's outputs too (yq answers it all or nothing), so the run's outputs are what it
+/// would hold; the cap bounds what the run holds besides them, its buffer's slots and the leaf
+/// outputs it has not handed on, to what this many outputs take, and bounds the work a hand-back
+/// wastes for a document with more outputs.
+pub(crate) const YQ_HELD_OUTPUTS: usize = 1 << 16;
+
+/// Run a yq-mode `program` pinned to the call machine ([`pin_yq_route`], #7977 step 10) over
+/// `doc`, read through its index: `Ok` with the escape that ended the run, or [`GivenBack`] when
+/// the machine gave the document back to the shipped route, having met a node it would have
+/// turned into an owned value (`Code::keeps_nodes`). The caller holds the outputs until the run
+/// ends, so a run given back has shown nothing, and runs the document on the shipped route instead.
+pub(crate) fn run_yq_over(
+    program: &Expr,
+    doc: &dyn DocNodes,
+    on_value: &mut dyn FnMut(DocVal) -> bool,
+) -> Result<Option<Control>, GivenBack> {
+    let machine = machine_for(program).ok_or(GivenBack)?;
+    vm::note(CallMachineEvent::OverDocument);
+    doc.begin();
+    let mut restart = false;
+    let mut held = 0usize;
+    let control = with_prelude(|prelude| {
+        let interp = Interp::in_mode(prelude, machine.mode());
+        interp.key_ids.set(machine.hands_out_keys());
+        let mut hold = |v: DocVal| {
+            held += 1;
+            held <= YQ_HELD_OUTPUTS && on_value(v)
+        };
+        control_of(vm::run_over(
+            &interp,
+            &machine,
+            doc,
+            &mut hold,
+            &mut restart,
+        ))
+    });
+    if restart || held > YQ_HELD_OUTPUTS {
+        vm::note(CallMachineEvent::GivenBack);
+        return Err(GivenBack);
+    }
+    Ok(control)
+}
+
 /// The escape a run of the interpreter or the machine ended with, as the shipped evaluator's
 /// `Control`.
 fn control_of(result: R) -> Option<Control> {
@@ -2540,7 +2734,11 @@ fn run_program_seeing(
     see: impl FnOnce(&OwnedValue),
 ) -> Option<Control> {
     with_prelude(|prelude| {
-        let interp = Interp::new(prelude);
+        // The run's `Interp` takes the mode the code was compiled in (#7977 step 10).
+        let mode = machine
+            .as_ref()
+            .map_or(EvalTag::Jq, |machine| machine.mode());
+        let interp = Interp::in_mode(prelude, mode);
         interp.next_label.set(LabelNumbers::resume(program));
         let mut input = input;
         // The call machine's code knows the answer of `prepare`'s walk of the program, so a
@@ -2715,6 +2913,12 @@ fn with_prelude<R>(f: impl FnOnce(&Prelude) -> R) -> R {
 impl<'e> Interp<'e> {
     /// An interpreter over `prelude`'s definitions.
     pub fn new(prelude: &'e Prelude) -> Self {
+        Self::in_mode(prelude, EvalTag::Jq)
+    }
+
+    /// An interpreter over `prelude`'s definitions whose operators and builtins follow `mode`
+    /// (#7977 step 10).
+    fn in_mode(prelude: &'e Prelude, mode: EvalTag) -> Self {
         let env = Env::push(Frame::Prelude {
             prelude,
             parent: Env::default(),
@@ -2727,6 +2931,7 @@ impl<'e> Interp<'e> {
             depth: Cell::new(0),
             def_walk: RefCell::new(Vec::new()),
             key_ids: Cell::new(true),
+            mode,
         }
     }
 
@@ -2846,24 +3051,24 @@ impl<'e> Interp<'e> {
                 if let Some(value) = self.constant(expr) {
                     return sink(value, reg);
                 }
-                let op = *op;
+                let (op, mode) = (*op, self.mode);
                 self.binop(left, right, env, &input, &reg, sink, &mut |l, r| {
-                    combine(op, l, r)
+                    combine_in(mode, op, l, r)
                 })
             }
             Expr::Compare { op, left, right } => {
                 if let Some(value) = self.constant(expr) {
                     return sink(value, reg);
                 }
-                let op = *op;
+                let (op, mode) = (*op, self.mode);
                 self.binop(left, right, env, &input, &reg, sink, &mut |l, r| {
-                    Ok(OwnedValue::Bool(apply_compare_op::<JqSemantics>(op, l, r)))
+                    Ok(OwnedValue::Bool(compare_in(mode, op, l, r)))
                 })
             }
             // `'-' Exp` is `Exp | _negate`: the operand is tracked, not a
             // subexp, and the result is computed.
             Expr::Negate(inner) => self.eval(inner, env, input, reg, &mut |v, r| {
-                let negated = arith_negate::<JqSemantics>(v.clone()).map_err(raise_eval)?;
+                let negated = negate_in(self.mode, v.clone()).map_err(raise_eval)?;
                 sink(fresh(negated, &[&v]), r)
             }),
             Expr::And(a, b) => self.and_or(a, b, true, env, input, reg, sink),
@@ -2894,7 +3099,7 @@ impl<'e> Interp<'e> {
             Expr::StringInterpolation(parts) => self.interpolate(parts, env, &input, &reg, sink),
             // `@text` is `f_tostring`, which returns a string input itself.
             Expr::Format(format) if format_keeps_input(format, &input) => sink(input, reg),
-            Expr::Format(_) | Expr::Env => emit_delegated(expr, &input, &[], &reg, sink),
+            Expr::Format(_) | Expr::Env => emit_delegated(self.mode, expr, &input, &[], &reg, sink),
             // #7843: `inside(xs)` as the parser binds a generator `xs` for the value evaluators
             // (#7474, #3487), `xs as $v | inside($v)`. jq's `def inside(xs): . as $x | xs |
             // contains($x);` runs `xs` as a path expression, not as a subexp, so the call runs as
@@ -3118,7 +3323,7 @@ impl<'e> Interp<'e> {
         if let Some(value) = self.consts.borrow().get(&key) {
             return Some(value.clone());
         }
-        let value = constant_value(expr)?;
+        let value = constant_value(self.mode, expr)?;
         self.consts.borrow_mut().insert(key, value.clone());
         Some(value)
     }
@@ -3235,7 +3440,7 @@ impl<'e> Interp<'e> {
                     target: Box::new(Expr::Identity),
                     key: Box::new(Expr::tracked_value(key.clone())),
                 };
-                let (outputs, control) = delegate_eval(&expr, container);
+                let (outputs, control) = delegate_eval(self.mode, &expr, container);
                 if let Some(control) = control {
                     return Err(control_raise(control));
                 }
@@ -3277,7 +3482,7 @@ impl<'e> Interp<'e> {
             }
             _ if opt => Ok(()),
             _ => {
-                let (_, control) = delegate_eval(&self.prelude.iterate, &container);
+                let (_, control) = delegate_eval(self.mode, &self.prelude.iterate, &container);
                 Err(control.map_or_else(|| unsupported("iterate answered"), control_raise))
             }
         }
@@ -3788,7 +3993,7 @@ impl<'e> Interp<'e> {
                 other => {
                     cut_back(&mut acc);
                     let state = OwnedValue::Array(acc.clone());
-                    return match combine(ArithOp::Add, &state, &other) {
+                    return match combine_in(self.mode, ArithOp::Add, &state, &other) {
                         Err(e) => Err(raise_eval(e)),
                         Ok(_) => Err(unsupported("an array plus a scalar that is not an error")), // patchcov: coverage tolerate-line reason="unreachable: jq's `+` of an array and a boolean, number, string or object always raises"
                     };
@@ -3837,7 +4042,7 @@ impl<'e> Interp<'e> {
                 (OwnedValue::Object(_), OwnedValue::Object(more)) => !more.is_empty(),
                 (OwnedValue::String(_), OwnedValue::String(_)) => true,
                 _ => {
-                    return match combine(ArithOp::Add, &base, &operand) {
+                    return match combine_in(self.mode, ArithOp::Add, &base, &operand) {
                         Err(e) => Err(raise_eval(e)),
                         Ok(_) => Err(unsupported("a `+` of two kinds that is no error")), // patchcov: coverage tolerate-line reason="unreachable: jq's `+` of an object or string and a value of another kind always raises"
                     };
@@ -3986,9 +4191,9 @@ impl<'e> Interp<'e> {
             self.eval(upto, env, input.clone(), reg.sub(), &mut |end, _| {
                 self.eval(by, env, input.clone(), reg.sub(), &mut |step, _| {
                     // #6993: jq's `$by > 0` compares with a literal `0`.
-                    let zero = definition_zero_for::<JqSemantics>(&step);
+                    let zero = zero_in(self.mode, &step);
                     let cmp = |op: CompareOp, a: &OwnedValue, b: &OwnedValue| {
-                        apply_compare_op::<JqSemantics>(op, a, b)
+                        compare_in(self.mode, op, a, b)
                     };
                     let below = if cmp(CompareOp::Gt, &step, &zero) {
                         CompareOp::Lt
@@ -4018,7 +4223,7 @@ impl<'e> Interp<'e> {
                             // patchcov: coverage tolerate-line reason="expensive: reached only after MAX_RANGE_TOTAL (2^24) values have been emitted, seconds of CPU and no test of the 2^26-value kind is cheap; the cap is pinned by the each_range_batches_* unit tests (#5292)"
                         }
                         sink(current.clone(), reg.clone())?;
-                        current = compound_step("_sp_upd_add", &current, &step)?;
+                        current = compound_step(self.mode, "_sp_upd_add", &current, &step)?;
                     }
                     Ok(())
                 })
@@ -4587,10 +4792,10 @@ impl<'e> Interp<'e> {
             // builtin's error.
             Builtin::Min | Builtin::Max if matches!(input, OwnedValue::Array(_)) => {
                 let is_min = matches!(builtin, Builtin::Min);
-                sink(min_max_by(&input, &input, is_min)?, reg)
+                sink(min_max_by(self.mode, &input, &input, is_min)?, reg)
             }
             Builtin::Sort if matches!(input, OwnedValue::Array(_)) => {
-                sink(sort_by_keys(&input, &input, false)?, reg)
+                sink(sort_by_keys(self.mode, &input, &input, false)?, reg)
             }
             // #5390: `pick`'s fold moves its state from write to write, as
             // `=` and `|=` do, instead of running jq's `reduce` body.
@@ -4634,7 +4839,7 @@ impl<'e> Interp<'e> {
         let key_ids = self.key_ids.get();
         let kids = builtin_args(builtin);
         if kids.is_empty() {
-            return emit_c_builtin(node, builtin, &input, &[], &reg, key_ids, sink);
+            return emit_c_builtin(self.mode, node, builtin, &input, &[], &reg, key_ids, sink);
         }
         self.c_args(&kids, env, &input, &reg, &mut |values| {
             let mut next = values.iter();
@@ -4642,6 +4847,7 @@ impl<'e> Interp<'e> {
                 Expr::tracked_value(next.next().cloned().unwrap_or(OwnedValue::Null))
             });
             emit_c_builtin(
+                self.mode,
                 &Expr::Builtin(call),
                 builtin,
                 &input,
@@ -4704,7 +4910,7 @@ impl<'e> Interp<'e> {
                     StringPart::Literal(s) => text.push_str(s),
                     StringPart::Expr(_) => {
                         if let Some(v) = next.next() {
-                            text.push_str(&owned_to_string::<JqSemantics>(v));
+                            text.push_str(&to_string_in(self.mode, v));
                         }
                     }
                 }
@@ -4742,14 +4948,14 @@ impl<'e> Interp<'e> {
             _ => return Err(undefined()),
         };
         self.eval(arg, env, input.clone(), reg.sub(), &mut |a, _| match hook {
-            Hook::SortBy => sink(sort_by_keys(&input, &a, false)?, reg.clone()),
-            Hook::GroupBy => sink(sort_by_keys(&input, &a, true)?, reg.clone()),
-            Hook::MinBy => sink(min_max_by(&input, &a, true)?, reg.clone()),
-            Hook::MaxBy => sink(min_max_by(&input, &a, false)?, reg.clone()),
+            Hook::SortBy => sink(sort_by_keys(self.mode, &input, &a, false)?, reg.clone()),
+            Hook::GroupBy => sink(sort_by_keys(self.mode, &input, &a, true)?, reg.clone()),
+            Hook::MinBy => sink(min_max_by(self.mode, &input, &a, true)?, reg.clone()),
+            Hook::MaxBy => sink(min_max_by(self.mode, &input, &a, false)?, reg.clone()),
             Hook::StrIndices => {
                 let call =
                     Expr::Builtin(Builtin::Indices(Box::new(Expr::tracked_value(a.clone()))));
-                emit_delegated(&call, &input, &[&a], &reg, sink)
+                emit_delegated(self.mode, &call, &input, &[&a], &reg, sink)
             }
         })
     }
@@ -4772,7 +4978,7 @@ impl<'e> Interp<'e> {
                 return Err(unsupported(format!("_match_impl/{}", values.len())));
                 // patchcov: coverage end
             };
-            match_impl_over(&input, re, mode, test, &reg, sink)
+            match_impl_over(self.mode, &input, re, mode, test, &reg, sink)
         })
     }
 
@@ -5179,8 +5385,7 @@ impl<'e> Interp<'e> {
             let mut wrote = false;
             let result = update(self, current, &mut |u| {
                 let before = state.replace(OwnedValue::Null);
-                let after = super::eval::set_value_at_path::<JqSemantics>(before, keys, u)
-                    .map_err(raise_eval)?;
+                let after = set_path_in(self.mode, before, keys, u).map_err(raise_eval)?;
                 *state.borrow_mut() = after;
                 wrote = true;
                 Err(Raise::Break(label))
@@ -5228,8 +5433,7 @@ impl<'e> Interp<'e> {
                     return Err(unsupported("a path that is not an array")); // patchcov: coverage tolerate-line reason="unreachable: path() emits arrays only"
                 };
                 let before = state.replace(OwnedValue::Null);
-                let after = super::eval::set_value_at_path::<JqSemantics>(before, keys, v.clone())
-                    .map_err(raise_eval)?;
+                let after = set_path_in(self.mode, before, keys, v.clone()).map_err(raise_eval)?;
                 *state.borrow_mut() = after;
                 Ok(())
             })?;
@@ -5285,8 +5489,7 @@ impl<'e> Interp<'e> {
             };
             let picked = self.getpath_value(&source, keys)?;
             let before = state.replace(OwnedValue::Null);
-            let after = super::eval::set_value_at_path::<JqSemantics>(before, keys, picked)
-                .map_err(raise_eval)?;
+            let after = set_path_in(self.mode, before, keys, picked).map_err(raise_eval)?;
             *state.borrow_mut() = after;
             Ok(())
         })?;
@@ -5418,7 +5621,7 @@ impl<'e> Interp<'e> {
                 // `. op $t` and `. // $t` are single-valued and catch nothing.
                 let mut update =
                     |_: &Self, v: OwnedValue, emit: &mut dyn FnMut(OwnedValue) -> R| {
-                        emit(compound_step(name, &v, &t)?)
+                        emit(compound_step(self.mode, name, &v, &t)?)
                     };
                 return self.modify_native(path, env, input, reg_t, &mut update, sink);
             }
@@ -5479,7 +5682,12 @@ fn range_values(start: OwnedValue, end: &OwnedValue, reg: &Reg, sink: &mut Sink<
 /// One step of an arithmetic update-assignment or `//=`, named by its prelude
 /// definition: `. op $t` (`binop_plus`'s operand rule included), or
 /// `. // $t`.
-fn compound_step(name: &str, v: &OwnedValue, t: &OwnedValue) -> Result<OwnedValue, Raise> {
+fn compound_step(
+    mode: EvalTag,
+    name: &str,
+    v: &OwnedValue,
+    t: &OwnedValue,
+) -> Result<OwnedValue, Raise> {
     let op = match name {
         "_sp_upd_alt" => return Ok(if truthy(v) { v.clone() } else { t.clone() }),
         "_sp_upd_add" => ArithOp::Add,
@@ -5488,7 +5696,7 @@ fn compound_step(name: &str, v: &OwnedValue, t: &OwnedValue) -> Result<OwnedValu
         "_sp_upd_div" => ArithOp::Div,
         _ => ArithOp::Mod,
     };
-    combine(op, v, t).map_err(raise_eval)
+    combine_in(mode, op, v, t).map_err(raise_eval)
 }
 
 /// What [`Interp::collect_outputs`] gathered: every output with its register,
@@ -5577,7 +5785,12 @@ fn type_error2(a: &OwnedValue, b: &OwnedValue, msg: &str) -> Raise {
 
 /// `_sort_by_impl`/`_group_by_impl`: a stable sort of the input's elements by
 /// `keys` (`jv_sort`/`jv_group`), grouping runs of equal keys when `group`.
-fn sort_by_keys(input: &OwnedValue, keys: &OwnedValue, group: bool) -> Result<OwnedValue, Raise> {
+fn sort_by_keys(
+    mode: EvalTag,
+    input: &OwnedValue,
+    keys: &OwnedValue,
+    group: bool,
+) -> Result<OwnedValue, Raise> {
     let (OwnedValue::Array(items), OwnedValue::Array(ks)) = (input, keys) else {
         return Err(type_error2(
             input,
@@ -5595,7 +5808,7 @@ fn sort_by_keys(input: &OwnedValue, keys: &OwnedValue, group: bool) -> Result<Ow
     let mut order: Vec<usize> = (0..items.len()).collect();
     super::eval::sort_like_jq(
         &mut order,
-        |&a, &b| compare_values::<JqSemantics>(&ks[a], &ks[b]),
+        |&a, &b| order_in(mode, &ks[a], &ks[b]),
         |&i| super::eval::value_has_nan(&ks[i]),
     );
     if !group {
@@ -5608,7 +5821,7 @@ fn sort_by_keys(input: &OwnedValue, keys: &OwnedValue, group: bool) -> Result<Ow
     let mut key: Option<usize> = None;
     for &i in &order {
         if let Some(k) = key {
-            if compare_values::<JqSemantics>(&ks[k], &ks[i]) != core::cmp::Ordering::Equal {
+            if order_in(mode, &ks[k], &ks[i]) != core::cmp::Ordering::Equal {
                 groups.push(OwnedValue::Array(core::mem::take(&mut current).into()));
                 key = Some(i);
             }
@@ -5625,7 +5838,12 @@ fn sort_by_keys(input: &OwnedValue, keys: &OwnedValue, group: bool) -> Result<Ow
 
 /// `minmax_by`: the first element with the least key, or the last with the
 /// greatest; `null` for an empty array.
-fn min_max_by(values: &OwnedValue, keys: &OwnedValue, is_min: bool) -> Result<OwnedValue, Raise> {
+fn min_max_by(
+    mode: EvalTag,
+    values: &OwnedValue,
+    keys: &OwnedValue,
+    is_min: bool,
+) -> Result<OwnedValue, Raise> {
     let (OwnedValue::Array(items), OwnedValue::Array(ks)) = (values, keys) else {
         return Err(type_error2(values, keys, "cannot be iterated over"));
     };
@@ -5637,8 +5855,7 @@ fn min_max_by(values: &OwnedValue, keys: &OwnedValue, is_min: bool) -> Result<Ow
     };
     let (mut best, mut best_key) = (first, 0);
     for i in 1..items.len() {
-        let less =
-            compare_values::<JqSemantics>(&ks[i], &ks[best_key]) == core::cmp::Ordering::Less;
+        let less = order_in(mode, &ks[i], &ks[best_key]) == core::cmp::Ordering::Less;
         if less == is_min {
             best = &items[i];
             best_key = i;
@@ -5940,10 +6157,10 @@ fn literal_value(lit: &Literal) -> Option<OwnedValue> {
 /// What jq compiles to one constant (`LOADK`): a literal, and arrays and
 /// objects of constants that `gen_const_array`/`gen_const_object` fold, and a
 /// binary operator over two constants (`constant_fold`).
-fn constant_value(expr: &Expr) -> Option<OwnedValue> {
+fn constant_value(mode: EvalTag, expr: &Expr) -> Option<OwnedValue> {
     match expr {
         Expr::Literal(lit) => literal_value(lit),
-        Expr::Paren(inner) => constant_value(inner),
+        Expr::Paren(inner) => constant_value(mode, inner),
         Expr::Loc { line, file } => {
             let mut map = FieldMap::new();
             map.insert(
@@ -5962,8 +6179,10 @@ fn constant_value(expr: &Expr) -> Option<OwnedValue> {
                 Expr::Comma(items) => items.iter().collect(),
                 single => vec![single],
             };
-            let values: Option<Vec<OwnedValue>> =
-                elements.into_iter().map(constant_value).collect();
+            let values: Option<Vec<OwnedValue>> = elements
+                .into_iter()
+                .map(|e| constant_value(mode, e))
+                .collect();
             Some(OwnedValue::Array(values?.into()))
         }
         Expr::Object(entries) => {
@@ -5972,7 +6191,7 @@ fn constant_value(expr: &Expr) -> Option<OwnedValue> {
                 let ObjectKey::Literal(key) = &entry.key else {
                     return None;
                 };
-                built.insert(key.clone(), constant_value(&entry.value)?);
+                built.insert(key.clone(), constant_value(mode, &entry.value)?);
             }
             built.promote_keys();
             Some(OwnedValue::Object(built.into()))
@@ -5980,14 +6199,12 @@ fn constant_value(expr: &Expr) -> Option<OwnedValue> {
         Expr::Arithmetic {
             op, left, right, ..
         } => {
-            let (l, r) = (constant_value(left)?, constant_value(right)?);
-            combine(*op, &l, &r).ok()
+            let (l, r) = (constant_value(mode, left)?, constant_value(mode, right)?);
+            combine_in(mode, *op, &l, &r).ok()
         }
         Expr::Compare { op, left, right } => {
-            let (l, r) = (constant_value(left)?, constant_value(right)?);
-            Some(OwnedValue::Bool(apply_compare_op::<JqSemantics>(
-                *op, &l, &r,
-            )))
+            let (l, r) = (constant_value(mode, left)?, constant_value(mode, right)?);
+            Some(OwnedValue::Bool(compare_in(mode, *op, &l, &r)))
         }
         _ => None,
     }
@@ -6086,7 +6303,9 @@ fn number_owned(value: f64) -> OwnedValue {
 ///
 /// `key_ids` is the run's [`Interp::key_ids`]: whether a parsed document's
 /// keys get an identity each.
+#[allow(clippy::too_many_arguments)]
 fn emit_c_builtin(
+    tag: EvalTag,
     expr: &Expr,
     builtin: &Builtin,
     input: &OwnedValue,
@@ -6095,6 +6314,12 @@ fn emit_c_builtin(
     key_ids: bool,
     sink: &mut Sink<'_>,
 ) -> R {
+    if tag == EvalTag::Yq {
+        // yq's builtins are the shipped evaluator's, whole (#7977 step 10): the shortcuts below
+        // are jq's (`length` of a string counts its characters, yq's its bytes), and so is the
+        // identity a kept answer keeps.
+        return emit_delegated(tag, expr, input, &[], reg, sink);
+    }
     let keep = kept(builtin, input, args);
     // A kept answer is known without the call, and only `debug`/`stderr`
     // have a side effect to run it for.
@@ -6155,7 +6380,7 @@ fn emit_c_builtin(
         }
         _ => {}
     }
-    let (outputs, control) = delegate_eval(expr, input);
+    let (outputs, control) = delegate_eval(tag, expr, input);
     let mut inputs: Vec<&OwnedValue> = Vec::with_capacity(args.len() + 1);
     inputs.push(input);
     inputs.extend(args);
@@ -6187,13 +6412,14 @@ fn emit_c_builtin(
 /// output fresh (against `input` and the argument values `args`) and at
 /// `reg`.
 fn emit_delegated(
+    tag: EvalTag,
     expr: &Expr,
     input: &OwnedValue,
     args: &[&OwnedValue],
     reg: &Reg,
     sink: &mut Sink<'_>,
 ) -> R {
-    let (outputs, control) = delegate_eval(expr, input);
+    let (outputs, control) = delegate_eval(tag, expr, input);
     let mut inputs = Vec::with_capacity(args.len() + 1);
     inputs.push(input);
     inputs.extend_from_slice(args);
@@ -6212,6 +6438,7 @@ fn emit_delegated(
 /// `test/2` and `[match/2]`, so the path-mode interpreter ([`Interp::hook`])
 /// and the call machine (`Insn::MatchImpl`) answer from one regex engine.
 fn match_impl_over(
+    tag: EvalTag,
     input: &OwnedValue,
     re: &OwnedValue,
     mode: &OwnedValue,
@@ -6230,7 +6457,7 @@ fn match_impl_over(
             re_arg, mode_arg,
         ))))
     };
-    emit_delegated(&call, input, &[re, mode], reg, sink)
+    emit_delegated(tag, &call, input, &[re, mode], reg, sink)
 }
 
 /// A regex or path builtin the call machine runs whole on the existing
@@ -6243,6 +6470,7 @@ fn match_impl_over(
 /// `[splits(",")]` of 100,000 pieces cost about a fifth of its run (Apple M5
 /// Max, release build).
 fn delegate_bound(
+    tag: EvalTag,
     expr: &Expr,
     vars: Vec<(&str, OwnedValue)>,
     input: &OwnedValue,
@@ -6262,31 +6490,44 @@ fn delegate_bound(
         bound = body;
         &bound
     };
-    let (outputs, control) = delegate_eval(expr, input);
+    let (outputs, control) = delegate_eval(tag, expr, input);
     (outputs, control.map(control_raise))
 }
 
 /// Run `expr` on `input` through the existing evaluator: its outputs, and
 /// the escape that ended it.
-fn delegate_eval(expr: &Expr, input: &OwnedValue) -> (Vec<OwnedValue>, Option<Control>) {
+fn delegate_eval(
+    tag: EvalTag,
+    expr: &Expr,
+    input: &OwnedValue,
+) -> (Vec<OwnedValue>, Option<Control>) {
+    match tag {
+        EvalTag::Jq => delegate_eval_in::<JqSemantics>(expr, input),
+        EvalTag::Yq => delegate_eval_in::<YqSemantics>(expr, input),
+    }
+}
+
+/// [`delegate_eval`] in the mode `S`.
+fn delegate_eval_in<S: super::eval::EvalSemantics>(
+    expr: &Expr,
+    input: &OwnedValue,
+) -> (Vec<OwnedValue>, Option<Control>) {
     // Unrouted: a delegated call is one builtin over values, never a program
     // the interpreter would take.
-    let result = super::eval::eval_owned_unrouted::<Vec<u64>, JqSemantics>(expr, input, &[]);
+    let result = super::eval::eval_owned_unrouted::<Vec<u64>, S>(expr, input, &[]);
     match result {
-        QueryResult::One(v) => match super::eval_generic::to_owned::<JqSemantics, _>(&v) {
+        QueryResult::One(v) => match super::eval_generic::to_owned::<S, _>(&v) {
             Ok(o) => (vec![o], None),
             Err(e) => (vec![], Some(Control::Error(e))),
         },
-        QueryResult::OneCursor(c) => {
-            match super::eval_generic::to_owned::<JqSemantics, _>(&c.value()) {
-                Ok(o) => (vec![o], None),
-                Err(e) => (vec![], Some(Control::Error(e))),
-            }
-        }
+        QueryResult::OneCursor(c) => match super::eval_generic::to_owned::<S, _>(&c.value()) {
+            Ok(o) => (vec![o], None),
+            Err(e) => (vec![], Some(Control::Error(e))),
+        },
         QueryResult::Many(vs) => {
             let mut out = Vec::new();
             for v in &vs {
-                match super::eval_generic::to_owned::<JqSemantics, _>(v) {
+                match super::eval_generic::to_owned::<S, _>(v) {
                     Ok(o) => out.push(o),
                     Err(e) => return (out, Some(Control::Error(e))),
                 }
