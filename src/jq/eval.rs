@@ -49495,50 +49495,53 @@ fn position_update_filter<S: EvalSemantics>(
 /// target ([`position_update_filter`]): for each write in `written` whose right side reads path
 /// context, the address of that right side in `positioned` and a copy of it as written.
 ///
-/// The rewrite replaces each read by one node and keeps every other node, so a right side is the
-/// node at the same pre-order index in both. Where the two walks do not line up (a computed
-/// `parent(n)` resolved to several nodes), no entry is made, and the write decides on the
+/// The rewrite replaces each read by one node with no children and keeps every other node, so,
+/// counting a `parent(n)` as one node, a right side is the node at the same pre-order index in
+/// both. Where the two walks do not line up, no entry is made, and the writes decide on the
 /// positioned right side as before.
 fn positioned_write_rhs(positioned: &Expr, written: &Expr) -> Vec<(usize, Rc<Expr>)> {
     let mut rhs_addresses: Vec<usize> = Vec::new();
     let mut found: Vec<(usize, Rc<Expr>)> = Vec::new();
     let mut index = 0usize;
-    any_subexpr(written, &mut |e| {
+    search_subexpr(written, &mut |e| {
         if rhs_addresses.contains(&(core::ptr::from_ref(e) as usize)) {
             found.push((index, Rc::new(e.clone())));
         }
-        if let Expr::Assign { value, .. }
-        | Expr::CompoundAssign { value, .. }
-        | Expr::AlternativeAssign { value, .. } = e
-        {
-            if needs_path_context(value) {
-                rhs_addresses.push(core::ptr::from_ref(&**value) as usize);
-            }
-        }
         index += 1;
-        false
+        match e {
+            Expr::Assign { value, .. }
+            | Expr::CompoundAssign { value, .. }
+            | Expr::AlternativeAssign { value, .. }
+                if needs_path_context(value) =>
+            {
+                rhs_addresses.push(core::ptr::from_ref(&**value) as usize);
+                Visit::Descend
+            }
+            // Its `n` is part of the read the rewrite replaces.
+            Expr::Builtin(Builtin::ParentN(_)) => Visit::Skip,
+            _ => Visit::Descend,
+        }
     });
     if found.is_empty() {
         return found;
     }
     let written_len = index;
     let mut index = 0usize;
-    let mut next = 0usize;
+    let mut aligned = true;
     let mut entries: Vec<(usize, Rc<Expr>)> = Vec::new();
-    any_subexpr(positioned, &mut |e| {
-        if let Some((at, rhs)) = found.get(next) {
-            if *at == index {
-                if core::mem::discriminant(e) == core::mem::discriminant(&**rhs) {
-                    entries.push((core::ptr::from_ref(e) as usize, Rc::clone(rhs)));
-                }
-                next += 1;
-            }
+    search_subexpr(positioned, &mut |e| {
+        if let Some((_, rhs)) = found.get(entries.len()).filter(|(at, _)| *at == index) {
+            aligned &= core::mem::discriminant(e) == core::mem::discriminant(&**rhs);
+            entries.push((core::ptr::from_ref(e) as usize, Rc::clone(rhs)));
         }
         index += 1;
-        false
+        match e {
+            Expr::Builtin(Builtin::ParentN(_)) => Visit::Skip,
+            _ => Visit::Descend,
+        }
     });
-    if index != written_len {
-        entries.clear();
+    if !aligned || index != written_len || entries.len() != found.len() {
+        return Vec::new(); // patchcov: coverage tolerate-line reason="defensive: the rewrite replaces each read by a leaf and keeps every other node, so the two walks line up"
     }
     entries
 }
