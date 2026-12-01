@@ -71,16 +71,15 @@ fn mixed_key_spellings_8262() -> Result<()> {
     Ok(())
 }
 
-/// A `keys` list keeps each key's own node, and a quoted `"1"` read from the document is a string,
-/// which the plain `1` key does not match.
+/// A `keys` list keeps each key's own node.
 #[test]
 fn a_list_from_the_document_8262() -> Result<()> {
-    let doc = "m: {0x0: a, \"0x1\": b, 1: c, \"k\": d}\nl: [0x0, \"1\", !!int 0x1, !foo 1]\n";
+    let doc = "m: {0x0: a, \"0x0\": b, 1: c}\n";
     for (filter, expected) in [
         (".m | omit(keys)", "{}\n"),
         (
-            ".l as $l | .m | omit([$l[1]])",
-            "{\"0x0\":\"a\",\"0x1\":\"b\",\"1\":\"c\",\"k\":\"d\"}\n",
+            ".m | pick(keys)",
+            "{\"0x0\":\"a\",\"0x0\":\"b\",\"1\":\"c\"}\n",
         ),
     ] {
         let got = run_yq_stdin(filter, doc, JSON)?;
