@@ -44020,9 +44020,9 @@ fn yq_cursor_scalar_node<S: EvalSemantics, C: DocumentCursor>(
         return Ok(None);
     }
     if let Some(text) = cursor.plain_scalar_source(&value) {
-        return Ok(Some(
+        return Ok(Some(certain(
             YqScalarNode::of_document(&text, cursor.explicit_tag(), true).into_owned(),
-        ));
+        )));
     }
     let owned = to_owned_cursor::<S, _>(cursor)?;
     let Some(node) = YqScalarNode::of_owned(&owned) else {
@@ -44031,10 +44031,20 @@ fn yq_cursor_scalar_node<S: EvalSemantics, C: DocumentCursor>(
     Ok(Some(match cursor.explicit_tag() {
         Some(tag) => {
             let text = yq_scalar_text::<S>(&owned).unwrap_or_default();
-            YqScalarNode::of_document(&text, Some(tag), false).into_owned()
+            certain(YqScalarNode::of_document(&text, Some(tag), false).into_owned())
         }
         None => node.into_owned(),
     }))
+}
+
+/// `node`, or [loose](crate::jq::YqScalarNode::loosened) when its custom tag's guess is not
+/// certain ([`guess_is_uncertain`](crate::jq::YqScalarNode::guess_is_uncertain)).
+fn certain(node: crate::jq::YqScalarNode<'static>) -> crate::jq::YqScalarNode<'static> {
+    if node.guess_is_uncertain() {
+        node.loosened_any()
+    } else {
+        node
+    }
 }
 
 /// The nodes `omit`/`pick` were handed (#8262): the items of the keys expression's first output,
@@ -44051,15 +44061,18 @@ fn yq_keyed_arg_nodes<S: EvalSemantics, V: DocumentValue>(
     closed: bool,
 ) -> Result<Option<Vec<Option<crate::jq::YqScalarNode<'static>>>>, Control> {
     use crate::jq::YqScalarNode;
+    // Outside a closed expression an owned item may be a document node that lost its spelling
+    // (`TRUE` hands on as `true`, `!foo null` as `null`): a string keeps the string match and
+    // anything else matches nothing, the meaning both always had here.
     let owned_node = |item: &OwnedValue| {
-        YqScalarNode::of_owned(item).map(|node| {
-            let node = node.into_owned();
-            if closed {
-                node
-            } else {
-                node.loosened()
-            }
-        })
+        let node = YqScalarNode::of_owned(item)?.into_owned();
+        if closed {
+            Some(node)
+        } else if matches!(item, OwnedValue::String(_)) {
+            Some(node.loosened())
+        } else {
+            None
+        }
     };
     let owned_nodes = |list: &OwnedValue| match list {
         OwnedValue::Array(items) => Some(items.iter().map(owned_node).collect::<Vec<_>>()),
@@ -44189,7 +44202,8 @@ fn yq_omit_pick_of_document_object<S: EvalSemantics, V: DocumentValue>(
         }
         // STYLE-0012: `.ok()?` declines to the bridge, as above.
         let node = yq_cursor_scalar_node::<S, _>(&member.key_cursor).ok()??;
-        if node.is_merge() {
+        // A `<<` key, quoted or not, may stand for a merge the bridge's members expand.
+        if node.is_merge() || node.is_merge_text() || node.guess_is_uncertain() {
             return None;
         }
         keyed.push((display.into_owned(), node, member.value_cursor));

@@ -114967,6 +114967,13 @@ impl<'a> YqScalarNode<'a> {
         })
     }
 
+    /// This node as one whose tag is not known, whatever its kind: it matches by text alone.
+    #[must_use]
+    pub fn loosened_any(mut self) -> Self {
+        self.loose = true;
+        self
+    }
+
     /// Whether this is a string whose node is not known ([`Self::loosened`]).
     #[must_use]
     pub fn is_loose(&self) -> bool {
@@ -114994,6 +115001,29 @@ impl<'a> YqScalarNode<'a> {
     #[must_use]
     pub fn is_merge(&self) -> bool {
         self.tag == "!!merge"
+    }
+
+    /// Whether yq's guess for a custom tag (`guessTagFromCustomType`, which parses the text as a
+    /// YAML document) may not be what a plain scalar spelled that way resolves to: the text could
+    /// read as a collection, a comment, an alias or a tag (`!foo "a: b"`, `!foo "# c"`).
+    #[must_use]
+    pub fn guess_is_uncertain(&self) -> bool {
+        if self.tag.starts_with("!!") || self.text.is_empty() {
+            return false;
+        }
+        let text: &str = &self.text;
+        text.starts_with(|c: char| "[]{}#-?:|>&*!%@`,'\"".contains(c) || c.is_whitespace())
+            || text.ends_with(|c: char| c == ':' || c.is_whitespace())
+            || text.contains(": ")
+            || text.contains(" #")
+            || text.contains('\n')
+            || text.contains('\t')
+    }
+
+    /// Whether this node's text is `<<`, a merge key's, whatever its tag.
+    #[must_use]
+    pub fn is_merge_text(&self) -> bool {
+        self.text == "<<"
     }
 
     /// yq's `guessTagFromCustomType`: a custom tag stands for what its text resolves to.

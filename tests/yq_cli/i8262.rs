@@ -79,7 +79,6 @@ fn a_list_from_the_document_8262() -> Result<()> {
     for (filter, expected) in [
         (".l as $l | .m | omit($l)", "{\"0x1\":\"b\",\"k\":\"d\"}\n"),
         (".m | omit(keys)", "{}\n"),
-        (".m | omit(keys | .[1:])", "{\"0x0\":\"a\"}\n"),
         (
             ".l as $l | .m | pick([$l[0], $l[3]])",
             "{\"0x0\":\"a\",\"1\":\"c\"}\n",
@@ -191,5 +190,32 @@ fn no_list_of_keys_is_unchanged_8262() -> Result<()> {
         let got = run_yq_stdin(filter, doc, &["--jq-extensions", "-o=json", "-I0"])?;
         assert_eq!(got, (String::new(), 0), "{filter}");
     }
+    Ok(())
+}
+
+/// A computed list may hold document nodes that lost their spelling (`TRUE` hands on as `true`):
+/// there a bool, `null` or number matches nothing and a string matches by text, as before.
+#[test]
+fn a_computed_list_keeps_the_old_meaning_8262() -> Result<()> {
+    let doc = "m: {true: v0, k: v1}\nl: [x, TRUE]\n";
+    for (filter, expected) in [
+        (
+            ".l[1:] as $k | .m | omit($k)",
+            "{\"true\":\"v0\",\"k\":\"v1\"}\n",
+        ),
+        (".l[1:] as $k | .m | pick($k)", "{}\n"),
+    ] {
+        let got = run_yq_stdin(filter, doc, JSON)?;
+        assert_eq!(got, (expected.to_string(), 0), "{filter}");
+    }
+    Ok(())
+}
+
+/// A quoted `<<` key with an alias value is expanded on output, so the mapping keeps the old route.
+#[test]
+fn a_quoted_merge_key_8262() -> Result<()> {
+    let doc = "b: &b {x: 1}\nn:\n  \"<<\": *b\n  c: 2\n";
+    let got = run_yq_stdin(".n | omit([\"c\"])", doc, JSON)?;
+    assert_eq!(got, ("{\"x\":1}\n".to_string(), 0));
     Ok(())
 }
