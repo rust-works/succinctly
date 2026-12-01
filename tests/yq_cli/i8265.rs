@@ -57,6 +57,10 @@ const ROWS: &[(&str, &str)] = &[
     // No tail: nothing stops the walk, and the other targets go.
     ("del(.a, .zz[][])", NO_A),
     ("del(.zz[][], .b)", NO_B),
+    // A nested comma reaches the path walk with its `.zz[]`: no stop at all, every other
+    // target goes.
+    ("del((.a, .zz[]), .b)", r#"{"e":[],"l":[1,2],"m":{}}"#),
+    ("del(.b, (.a, .m.zz[]))", r#"{"e":[],"l":[1,2],"m":{}}"#),
     // A constructor key in parentheses is still a literal.
     (r#"del(.a, (.zz[] | {("k"): 1}))"#, KEPT),
     // Beside #8264's stop over an empty list.

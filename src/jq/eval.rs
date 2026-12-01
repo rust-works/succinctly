@@ -86514,7 +86514,9 @@ fn yq_del_branches_after_last_stop(mut branches: Vec<PathBranch<'_>>) -> DelPath
         .iter()
         .rposition(|b| !b.trackable || b.path.depth() == 0)
     {
-        None => DelPaths::Branches(branches), // patchcov: coverage tolerate-line reason="unreachable: a refusal-free list hands over an untracked branch, and #8265's list always holds a stop (a missing-key target with no tail, `.zz[]`, is peeled by `vivify_del_comma_iterate_targets` before this resolve)"
+        // Only #8265's list, whose missing-key target answered nothing and added no stop
+        // (`del((.a, .zz[]), .b)`: a nested comma's `.zz[]` is not peeled before this resolve).
+        None => DelPaths::Branches(branches),
         Some(at) if branches[at].trackable => DelPaths::Root,
         Some(at) => DelPaths::Branches(branches.split_off(at + 1)),
     }
@@ -86539,7 +86541,8 @@ fn yq_del_branches_after_last_stop(mut branches: Vec<PathBranch<'_>>) -> DelPath
 ///
 /// With `missing_iterated` (#8265: the whole list raised), a target that raises,
 /// [`yq_del_target_iterates_missing_key`] and whose tail [`yq_missing_key_tail_cannot_raise`] is
-/// resolved as nothing, the empty context yq gives it; any other target that raises still answers
+/// resolved as nothing, the empty context yq gives it, and the list is answered even without a stop
+/// (`del((.a, .zz[]), .b)` deletes `.a` and `.b`); any other target that raises still answers
 /// `None`, which keeps the error.
 fn yq_del_branches_with_empty_context_stops<'a, S: EvalSemantics>(
     expr: &Expr,
