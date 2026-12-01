@@ -193,6 +193,15 @@ const KEPT: &[(&[&str], &str, &str, &str, &str)] = &[
         "a: 1\nc: 2\nn:\n  m:\n    b: 1\n",
         "a: 1\nc: 2\nn:\n  m: {b: 1}\n",
     ),
+    // An anchor, and a comment beside a block node.
+    (&[], "env(SUCCINCTLY_A8009)", MAP, "b: 1\n", "&x {b: 1}\n"),
+    (
+        &[],
+        ".a = env(SUCCINCTLY_B8009)",
+        MAP,
+        "a:\n  k:\n    - 1\n    - 2\n  m: x\nc: 2\n",
+        "a:\n  k: [1, 2]\n  m: x # c\nc: 2\n",
+    ),
     // A leading `---`, which yq prints before the node.
     (&[], "env(SUCCINCTLY_D8009)", MAP, "b: 1\n", "---\n{b: 1}\n"),
     // `env(NAME)` inside a function body or a construction.

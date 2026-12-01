@@ -1612,12 +1612,15 @@ Three things differ.
 ### The presentation of an `env(NAME)` value ([#8009](https://github.com/rust-works/succinctly/issues/8009))
 
 yq decodes the variable through the decoder `load` reads a file with, so the node keeps the style, comments, tag and anchor it was written with: `X='{b: 1}'` prints `{b: 1}`.
-`succinctly yq` replays that where the node is the whole result or a stage of a pipe, and where `.a = env(X)` or `.a |= env(X)` writes it under a chain of fields; such a write drops the node's anchor and head comment, as yq's does.
+`succinctly yq` replays that where the node is the whole result or a stage of a pipe, and where `.a = env(X)` or `.a |= env(X)` writes it under a chain of fields; such a write drops the node's head comment, as yq's does.
 Elsewhere the value prints in block style, as an owned value does ([#7243](https://github.com/rust-works/succinctly/issues/7243)):
 - `env(X)` inside a construction, an operator or a function body: `[env(X)]` is `- b: 1` here and `- {b: 1}` in yq, and `map_values(env(X))` writes block mappings.
 - A write over a node with comments, an anchor, a tag or a quoted style of its own: yq keeps its line comment (`a: {b: 1} # old` over `a: 1 # old`), and this replay does not follow such a node.
 - A written value with a foot comment, which yq prints as `a: {b: 1,}` with the comment below, and a tag over a node of the same kind (`!!map {b: 1}` over a mapping).
 - A value that starts with `---`, which yq prints before the node.
+- A value with an anchor or an alias (`&`, `*` anywhere in the text): yq keeps `&a` on the node, and a replayed `*a` could outlive a later write that replaced the value it names.
+- A block value with a comment: the tree gives a comment above a block collection to its first entry, where yq drops it once the node is written or read into.
+- A filter that adds or merges (`+`, `*`, `+=`, `*=`) or loads anywhere beside `env(X)`: yq's `+` and `*` build a new node in block style (`env(X) | . + {"z": 1}` with `X='{}'` is `z: 1`), so the replay is not taken there even where the two agree.
 - A write that creates mappings on its path (`.n.m = env(X)` over a document without `n`), except over a null input (`-n`).
 - A merge key in the value (`{<<: {m: 1}, b: 2}`), whose merge is expanded here and kept as `!!merge <<:` in yq.
 
