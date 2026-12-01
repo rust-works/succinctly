@@ -2529,10 +2529,19 @@ fn load_document_pair(name: &str) -> Option<ResultWithComments> {
 
 /// The value `env(NAME)` decodes, with its presentation (#8009): yq reads the variable's text through
 /// the decoder `load` reads a file with, so a flow mapping stays flow and a comment stays where it was
-/// written. `None` where [`load_document_pair`] has none, and for a variable that is unset, empty or
-/// not UTF-8 (the evaluator's own answer stands).
+/// written. `None` where [`load_document_pair`] has none, for a variable that is unset, empty or not
+/// UTF-8 (the evaluator's own answer stands), and for text that starts with a `---` marker, which yq
+/// prints before the node where it is the whole result.
 fn env_document_pair(name: &str) -> Option<ResultWithComments> {
     let text = std::env::var(name).ok()?;
+    let marker = text
+        .lines()
+        .map(str::trim_start)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .is_some_and(|line| line.starts_with("---"));
+    if marker {
+        return None;
+    }
     document_pair(text.as_bytes())
 }
 

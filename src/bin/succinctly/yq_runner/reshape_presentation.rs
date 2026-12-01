@@ -801,7 +801,7 @@ fn omit_is_rooted(expr: &Expr) -> bool {
 /// Skip ordinary navigation and writes, whose existing paths already carry
 /// metadata. A supported full expression must contain an actual reshape.
 pub(super) fn needed(expr: &Expr) -> bool {
-    if !supported(expr) || !omit_is_rooted(expr) {
+    if !supported(expr) || !omit_is_rooted(expr) || !env_placed(expr) {
         return false;
     }
     match expr {
@@ -838,6 +838,73 @@ fn is_env(expr: &Expr) -> bool {
         Expr::Paren(inner) => is_env(inner),
         _ => false,
     }
+}
+
+/// Whether `expr` mentions an `env(NAME)` anywhere.
+fn mentions_env(expr: &Expr) -> bool {
+    succinctly::jq::walk::contains_builtin(expr, |b| matches!(b, Builtin::EnvObject(_)))
+}
+
+/// Whether every `env(NAME)` in `expr` stands where yq is known to print the node it decodes with
+/// that node's presentation (#8009): the whole result, a stage of a pipe, or the right side of `=`
+/// or `|=` on a path. Inside a construction, an operator or a function body the replay does not
+/// follow it.
+fn env_placed(expr: &Expr) -> bool {
+    match expr {
+        Expr::Builtin(Builtin::EnvObject(_)) => true,
+        Expr::Paren(inner) => env_placed(inner),
+        Expr::Pipe(parts) => parts.iter().all(env_placed),
+        Expr::Assign { path, value }
+        | Expr::Update {
+            path,
+            filter: value,
+        } => !mentions_env(path) && env_placed(value),
+        other => !mentions_env(other),
+    }
+}
+
+/// The tree of the node `env(NAME)` decoded as `=` or `|=` writes it over `old`, the node at the
+/// path before the write (#8009), or `None` where yq's write is not followed. yq copies the decoded
+/// node's content, kind, tag, line comment and foot comment onto the node at the path (its
+/// `UpdateAttributesFrom`), not its anchor or head comment, and the node keeps a style of its own:
+/// so a path that held a styled node (`[1]`, `"x"`), a tag over a node of the same kind and a foot
+/// comment are left to the plain route, as is a path whose node had comments, an anchor or a tag.
+fn env_written(
+    old: Option<(&OwnedValue, &CommentTree)>,
+    new: &OwnedValue,
+    mut node: CommentTree,
+) -> Option<CommentTree> {
+    // A mapping, a sequence or a scalar: yq's node kinds.
+    fn kind(value: &OwnedValue) -> u8 {
+        match value {
+            OwnedValue::Object(_) => 0,
+            OwnedValue::Array(_) => 1,
+            _ => 2,
+        }
+    }
+    let meta = node.meta().clone();
+    if !meta.foot_comment().is_empty() {
+        return None;
+    }
+    if let Some((old_value, old_tree)) = old {
+        // What the old node keeps of its own: its style, its comments where the decoded node has
+        // none, and (as far as this follows) its anchor and tag.
+        let own = old_tree.meta();
+        if !own.style.is_empty()
+            || own.comment.is_some()
+            || own.anchor.is_some()
+            || own.tag().is_some()
+            || !own.head_comment().is_empty()
+            || !own.foot_comment().is_empty()
+            || (meta.tag().is_some() && kind(old_value) == kind(new))
+        {
+            return None;
+        }
+    }
+    *node.meta_mut() =
+        meta.without_declared_anchor()
+            .with_head_foot_of(Vec::new(), Vec::new(), &meta);
+    Some(node)
 }
 
 /// A mapping with nothing to say, which a write into a null or an absent step makes.
@@ -1552,6 +1619,20 @@ fn trace_at_depth(
             if *written != loaded_value {
                 return None;
             }
+            let loaded = if is_env(rhs) {
+                // The node at the path before the write, if there was one.
+                let old = names
+                    .iter()
+                    .try_fold((value, tree), |(at, at_tree), name| match at {
+                        OwnedValue::Object(fields) => fields
+                            .get(name.as_str())
+                            .map(|child| (child, at_tree.field(name))),
+                        _ => None,
+                    });
+                env_written(old, &loaded_value, loaded)?
+            } else {
+                loaded
+            };
             let targets = collect_write_targets(expr, Some(value))?;
             let base = if matches!(value, OwnedValue::Null) {
                 // A null input has no mapping to write into: the write makes one.
@@ -1786,7 +1867,7 @@ pub(super) fn eval_all_rename_trees(
         return None;
     };
     let name_known = if *is_update {
-        supported(rhs)
+        supported(rhs) && !mentions_env(rhs)
     } else {
         is_closed_literal(rhs)
     };
