@@ -57,6 +57,8 @@ const ROWS: &[(&str, &str)] = &[
     // No tail: nothing stops the walk, and the other targets go.
     ("del(.a, .zz[][])", NO_A),
     ("del(.zz[][], .b)", NO_B),
+    // A constructor key in parentheses is still a literal.
+    (r#"del(.a, (.zz[] | {("k"): 1}))"#, KEPT),
     // Beside #8264's stop over an empty list.
     ("del(.a, (.zz[] | 1), (.e[] | 1), .b)", NO_B),
     ("del(.a, (.zz[] | 1), (.l[] | select(. == 2)))", r#"{"a":1,"e":[],"l":[1],"m":{},"b":2}"#),

@@ -86514,8 +86514,7 @@ fn yq_del_branches_after_last_stop(mut branches: Vec<PathBranch<'_>>) -> DelPath
         .iter()
         .rposition(|b| !b.trackable || b.path.depth() == 0)
     {
-        // Only #8265's list, whose missing-key target answered nothing and added no stop.
-        None => DelPaths::Branches(branches),
+        None => DelPaths::Branches(branches), // patchcov: coverage tolerate-line reason="unreachable: a refusal-free list hands over an untracked branch, and #8265's list always holds a stop (a missing-key target with no tail, `.zz[]`, is peeled by `vivify_del_comma_iterate_targets` before this resolve)"
         Some(at) if branches[at].trackable => DelPaths::Root,
         Some(at) => DelPaths::Branches(branches.split_off(at + 1)),
     }
@@ -86540,9 +86539,8 @@ fn yq_del_branches_after_last_stop(mut branches: Vec<PathBranch<'_>>) -> DelPath
 ///
 /// With `missing_iterated` (#8265: the whole list raised), a target that raises,
 /// [`yq_del_target_iterates_missing_key`] and whose tail [`yq_missing_key_tail_cannot_raise`] is
-/// resolved as nothing, the empty context yq gives it, and the list is answered even without a stop
-/// (`del(.a, .zz[][])` deletes `.a`); any other target that raises still answers `None`, which
-/// keeps the error.
+/// resolved as nothing, the empty context yq gives it; any other target that raises still answers
+/// `None`, which keeps the error.
 fn yq_del_branches_with_empty_context_stops<'a, S: EvalSemantics>(
     expr: &Expr,
     input: &'a OwnedValue,
@@ -86629,10 +86627,7 @@ fn yq_del_branches_with_empty_context_stops<'a, S: EvalSemantics>(
 /// the error. A field step on a stored `null` makes up a `null` the same way a missing key does
 /// (`.n.q[]`). An index, an iterate over a container, or any other stage first is not one either.
 fn yq_del_target_iterates_missing_key(target: &Expr, input: &OwnedValue) -> bool {
-    let stages = match unwrap_paren(target) {
-        Expr::Pipe(stages) => flatten_pipe_stages(stages),
-        other => vec![other],
-    };
+    let stages = del_target_stages(target);
     // `Some(node)` while the walk is on a node of the document, `None` once it is on a made-up one.
     let mut at = Some(input);
     for stage in stages {
@@ -86645,6 +86640,14 @@ fn yq_del_target_iterates_missing_key(target: &Expr, input: &OwnedValue) -> bool
         }
     }
     false
+}
+
+/// A `del()` target's pipe stages, nested pipes spliced in; a target that is not a pipe is its own one.
+fn del_target_stages(target: &Expr) -> Vec<&Expr> {
+    match unwrap_paren(target) {
+        Expr::Pipe(stages) => flatten_pipe_stages(stages),
+        other => vec![other],
+    }
 }
 
 /// Whether every stage after the first iterate of a [`yq_del_target_iterates_missing_key`] target is
@@ -86669,10 +86672,7 @@ fn yq_missing_key_tail_cannot_raise(target: &Expr) -> bool {
             _ => false,
         }
     }
-    let stages = match unwrap_paren(target) {
-        Expr::Pipe(stages) => flatten_pipe_stages(stages),
-        other => vec![other],
-    };
+    let stages = del_target_stages(target);
     // The first iterate is the missing key's; any iterate straight after it runs over nothing too.
     stages
         .iter()
