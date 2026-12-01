@@ -38,7 +38,8 @@ fn a_positioned_key_after_an_empty_stage_writes_nothing_8059() -> Result<()> {
             (".a |= (. = (select(false) | key))", "{\"a\":1}"),
             ("with(.a; . = (select(false) | key | .))", "{\"a\":1}"),
             ("with(.a; . += (select(false) | key))", "{\"a\":1}"),
-            ("map_values(. = (select(false) | key))", "{\"a\":1}"),
+            (".a |= (select(false) | key)", "{\"a\":1}"),
+            ("with(.a; . = (select(. == 99) | key))", "{\"a\":1}"),
             ("with(.a; . = (select(false) | {\"k\": key}))", "{\"a\":1}"),
         ],
     )
