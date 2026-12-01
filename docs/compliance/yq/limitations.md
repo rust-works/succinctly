@@ -3193,8 +3193,9 @@ hold the document's own nodes, so `.a as $y | .a | ($y.b) = 9` reaches the docum
 the owned routes inline such a value as a literal array or object, which is why only a *scalar*
 literal qualifies and `(.a, [1] | .[0]) = 5`, yq `a: 5`, stays refused),
 a register or a fold's accumulator (#3456, #4445), a computed value (`(1 | tostring) | .[0]`), a
-computed key (`(.a, 1 | .[$k]) = 5`, yq `a: 5`), a slice with a computed bound, and `..`
-(`(.a, 1 | ..) = 5`, yq `a: 5`). Those rows are the open residual of #1868.
+slice with a computed bound, and `..`
+(`(.a, 1 | ..) = 5`, yq `a: 5`). Those rows are the open residual of #1868; a computed key
+(`"x" as $k | (.a, 1 | .[$k]) = 5`, yq `a: 5`) is answered since #8012.
 
 **`del()` does not share this model and is deliberately excluded from the fix.** Its real
 behaviour, confirmed live across argument-order permutations, is order-*dependent* in a way
