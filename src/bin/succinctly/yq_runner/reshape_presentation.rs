@@ -23,8 +23,9 @@ use succinctly::jq::{
 /// Whether yq's key listing folds a repeated key into one (it does not: both are listed).
 const COLLAPSE: bool = YqSemantics::COLLAPSE_DUPLICATE_KEYS;
 
-/// A deliberately small allowlist: no variables, environment reads, I/O,
-/// clock/random functions, path registers, user functions or control effects.
+/// A deliberately small allowlist: no variables, I/O, clock/random functions, path registers, user
+/// functions or control effects. The environment is read only by `env(NAME)`, whose value the
+/// evaluator decoded from the same text.
 pub(super) fn supported(expr: &Expr) -> bool {
     if is_closed_literal(expr) {
         return true;
@@ -60,6 +61,8 @@ pub(super) fn supported(expr: &Expr) -> bool {
         Expr::Builtin(Builtin::Load(file, LoadKind::Document)) => {
             matches!(&**file, Expr::Literal(Literal::String(_)))
         }
+        // #8009: `env(NAME)` decodes the variable's text as `load` decodes a file.
+        Expr::Builtin(Builtin::EnvObject(_)) => true,
         // `. *= X` and `. += X` are `. * X` and `. + X` written back at the root.
         Expr::CompoundAssign { op, path, value } => {
             matches!(**path, Expr::Identity)
@@ -812,15 +815,27 @@ pub(super) fn needed(expr: &Expr) -> bool {
         Expr::Paren(inner) => needed(inner),
         // #5439: `. *= load("f")` writes the merge back, and `.a = load("f")` the loaded node.
         Expr::CompoundAssign { value, .. } | Expr::Assign { value, .. } => is_load(value),
+        // #8009: `.a |= env(X)` writes the decoded node, whatever `.a` was.
+        Expr::Update { filter, .. } => is_env(filter),
         _ => false,
     }
 }
 
-/// Whether `expr` is a `load(..)` (in parentheses or not).
+/// Whether `expr` is a `load(..)` or an `env(NAME)` (in parentheses or not): a node decoded from text,
+/// with the presentation it was written with.
 fn is_load(expr: &Expr) -> bool {
     match expr {
-        Expr::Builtin(Builtin::Load(..)) => true,
+        Expr::Builtin(Builtin::Load(..) | Builtin::EnvObject(_)) => true,
         Expr::Paren(inner) => is_load(inner),
+        _ => false,
+    }
+}
+
+/// Whether `expr` is an `env(NAME)` (in parentheses or not), which reads nothing of its input (#8009).
+fn is_env(expr: &Expr) -> bool {
+    match expr {
+        Expr::Builtin(Builtin::EnvObject(_)) => true,
+        Expr::Paren(inner) => is_env(inner),
         _ => false,
     }
 }
@@ -1508,6 +1523,8 @@ fn trace_at_depth(
             };
             super::load_document_pair(name.as_ref())
         }
+        // #8009: the node `env(NAME)` decoded, with its comments and style.
+        Expr::Builtin(Builtin::EnvObject(name)) => super::env_document_pair(name),
         // `. *= X` at the root: the merge `. * X` is what is written back.
         Expr::CompoundAssign {
             op,
@@ -1519,8 +1536,11 @@ fn trace_at_depth(
             let (result, tree) = next(&merged, input)?;
             (evaluated(expr, value)? == result).then_some((result, tree))
         }
-        // #5439: the node `load` read keeps its presentation where it is written.
-        Expr::Assign { path, value: rhs } if is_load(rhs) => {
+        // #5439: the node `load` read keeps its presentation where it is written. #8009: so does the
+        // node `env(NAME)` decoded, which `|=` writes as `=` does, since it reads nothing of `.a`.
+        Expr::Assign { path, value: rhs } | Expr::Update { path, filter: rhs }
+            if is_load(rhs) && (matches!(expr, Expr::Assign { .. }) || is_env(rhs)) =>
+        {
             let result = evaluated(expr, value)?;
             let (loaded_value, loaded) = next(rhs, input)?;
             let names = field_chain(path)?;
