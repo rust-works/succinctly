@@ -1740,6 +1740,16 @@ fn machine_for(program: &Expr) -> Option<Rc<vm::Compiled>> {
     vm::decide(program).map(Rc::new)
 }
 
+/// The names a `?//` chain of `program` binds and reads in one of its own patterns' computed keys
+/// (#8213), once each. jq gives those names one slot per chain, which the keys read, so a caller
+/// that substitutes a value for `$name` before running the program (the CLI's named arguments)
+/// would change what such a key reads; it binds those names with an `as` instead.
+#[doc(hidden)]
+#[must_use]
+pub fn alternation_slot_names(program: &Expr) -> Vec<String> {
+    vm::alternation_slot_names(program)
+}
+
 /// Turn the call machine (#7977) on or off for this process: programs it takes then run on it.
 /// Off until a caller turns it on; the library reads no environment for it. `succinctly jq` turns
 /// it on unless `SUCCINCTLY_CALL_MACHINE=0` (#7977 step 6; one binary is measured both ways, #7961).

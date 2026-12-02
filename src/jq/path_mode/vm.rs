@@ -1,6 +1,6 @@
-//! The call machine (#7977, ADR-0026's route): jq-mode programs that hold a recursive `def`,
-//! compiled to instructions and run on contiguous stacks in the image of jq 1.7.1's
-//! `execute.c`.
+//! The call machine (#7977, ADR-0026's route): jq-mode programs that hold a recursive `def`, or a
+//! `?//` chain whose keys read the chain's own variables (#8213), compiled to instructions and run
+//! on contiguous stacks in the image of jq 1.7.1's `execute.c`.
 //!
 //! The shipped evaluators run a `def` call by substitution (ADR-0020) on the native stack
 //! (ADR-0025), which is exponential or refused on the shapes of #7699, #7787, #7803, #7870,
@@ -54,6 +54,7 @@ mod rules;
 #[cfg(feature = "std")]
 mod ticks;
 
+use super::super::walk::any_pattern_key;
 use compile::{ArgSpec, Callee, Code, Insn, Tail, NO_LEVEL};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -4422,7 +4423,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
 
 /// Whether `program` holds a `def` whose body calls it by name and arity: the programs the
 /// machine is for. A program without one keeps the shipped route, so the machine changes
-/// nothing for it.
+/// nothing for it, unless [`reads_alternation_slot`] finds it (#8213).
 fn self_recursive(program: &Expr) -> bool {
     any_subexpr(program, &mut |e| match e {
         Expr::FuncDef {
@@ -4433,6 +4434,85 @@ fn self_recursive(program: &Expr) -> bool {
         }),
         _ => false,
     })
+}
+
+/// Whether the machine is asked for `program` in `mode`: it holds a recursive `def`, or it is a
+/// jq-mode program whose `?//` reads the chain's shared slot (#8213). yq's lexer rejects `?//`
+/// (yq v4.53.3), and `succinctly yq` does not parse it even under `--jq-extensions`, so the
+/// second reason is jq mode's alone.
+fn wanted(program: &Expr, mode: EvalTag) -> bool {
+    self_recursive(program) || (mode == EvalTag::Jq && reads_alternation_slot(program))
+}
+
+/// Whether `program` holds a `?//` chain (a pattern with alternatives, in `as`, `reduce` or
+/// `foreach`) in one of whose patterns a computed key reads a variable that some pattern of the
+/// chain binds (#8213): `{a: $x, ($x): $v} ?// $z`, `{($x): $y, a: $x} ?// $x`.
+///
+/// jq gives every variable of a chain one slot (`bind_alternation_matchers`), set to `null` before
+/// the first pattern and in scope in every pattern's keys, so such a key reads the slot: what this
+/// pass of the chain stored before it, or `null`, never an outer binding of the name. The shipped
+/// evaluators bind a pattern's variables by substitution, as a plain `as` does, and have no slot,
+/// so they answer these programs differently; the machine has the slot and answers as jq. A key
+/// that reads none of the chain's names, and a chain without computed keys, reads the same on
+/// every evaluator, so those programs keep their route.
+///
+/// Conservative: any `$name` under a key counts, even one an `as` inside the key binds anew.
+/// A lone pattern is not a chain: jq rejects a key naming its own variable, as the resolver does.
+fn reads_alternation_slot(program: &Expr) -> bool {
+    any_subexpr(program, &mut reads_own_slot)
+}
+
+/// Whether `e` itself is a `?//` chain one of whose keys reads one of its own variables: the node
+/// [`reads_alternation_slot`] looks for, and what an argument of a builtin the machine runs as a
+/// native leaf may not hold (`compile::needs_the_machine`), since that leaf runs on an evaluator
+/// with no slot.
+fn reads_own_slot(e: &Expr) -> bool {
+    let mut read = Vec::new();
+    slot_names_read(e, &mut read);
+    !read.is_empty()
+}
+
+/// The names the `?//` chain `e` binds that a computed key of one of its patterns reads, added to
+/// `out` once each; nothing when `e` is not a chain of two or more patterns.
+fn slot_names_read(e: &Expr, out: &mut Vec<String>) {
+    let (Expr::AsPattern { patterns, .. }
+    | Expr::Reduce { patterns, .. }
+    | Expr::Foreach { patterns, .. }) = e
+    else {
+        return;
+    };
+    if patterns.len() < 2 {
+        return;
+    }
+    let mut names = Vec::new();
+    for p in patterns {
+        pattern_vars(p, &mut names);
+    }
+    for p in patterns {
+        any_pattern_key(p, &mut |key| {
+            any_subexpr(key, &mut |n| {
+                if let Expr::Var(name) = n {
+                    if names.contains(&name.as_str()) && !out.iter().any(|o| o == name) {
+                        out.push(name.clone());
+                    }
+                }
+                false
+            })
+        });
+    }
+}
+
+/// Every name some `?//` chain of `program` binds and reads in one of its own patterns' keys
+/// ([`slot_names_read`], #8213), once each: the names the CLI binds a named argument of with an
+/// `as` instead of substituting it, since a substituted `$name` in such a key is no longer the
+/// chain's to read.
+pub(super) fn alternation_slot_names(program: &Expr) -> Vec<String> {
+    let mut out = Vec::new();
+    any_subexpr(program, &mut |e| {
+        slot_names_read(e, &mut out);
+        false
+    });
+    out
 }
 
 /// Whether the machine is on for this process ([`set_switched_on`]); off until a caller turns it
@@ -4494,10 +4574,11 @@ pub(super) fn set_observer(observer: Option<fn(CallMachineEvent)>) {
     }
 }
 
-/// The routing rule: a program with a self-recursive `def` whose every node [`compile`] accepts
-/// (it declines what the path-mode interpreter declines, and the prelude bodies that reach a C
-/// helper with a closure argument), answered with its code. The compiler is the
-/// decliner, so there is one definition of what the machine runs.
+/// The routing rule: a program with a self-recursive `def` ([`self_recursive`]), or in jq mode one
+/// whose `?//` chain has a key reading the chain's slot ([`reads_alternation_slot`], #8213), whose
+/// every node [`compile`] accepts (it declines what the path-mode interpreter declines, and the
+/// prelude bodies that reach a C helper with a closure argument), answered with its code. The
+/// compiler is the decliner, so there is one definition of what the machine runs.
 ///
 /// A run whose route is pinned (`pin_route`) decides once, as its route is pinned, and keeps the
 /// code with the pin for its documents; a program that is not pinned is decided per call.
@@ -4514,7 +4595,7 @@ pub(super) fn decide(program: &Expr) -> Option<Compiled> {
 #[cold]
 #[inline(never)]
 pub(super) fn decide_in(program: &Expr, mode: EvalTag) -> Option<Compiled> {
-    let code = if self_recursive(program) {
+    let code = if wanted(program, mode) {
         with_prelude(|prelude| compile::compile(&Interp::in_mode(prelude, mode), program).ok())
     } else {
         None

@@ -748,6 +748,94 @@ fn the_router_takes_a_destructure_alternative_7977() {
     }
 }
 
+/// #8213: a jq-mode `?//` chain in one of whose patterns a computed key reads a variable the chain
+/// binds sends the program to the machine, recursive `def` or not, since jq gives the chain's
+/// variables one slot that the keys read and only the machine has it. A key that reads another
+/// variable, a chain with no computed key and a lone pattern keep their route; so does yq mode,
+/// whose lexer rejects `?//`.
+#[test]
+fn the_router_takes_a_key_reading_the_alternation_slot_8213() {
+    let reads = [
+        // #8213's rows: an outer binding of the name, a key generator, no outer binding.
+        r#""z" as $x | {"a":"b","b":2,"z":3} as {($x): $y, a: $x} ?// $x | [$x,$y]"#,
+        r#""o" as $y | {"a":1,"b":2} as [$q] ?// {(("a","b") | if $y == null then . else "zz" end): $x, b: $y} | [$x,$y]"#,
+        r#"{"a":"b","b":2} as {($x): $y, a: $x} ?// $x | [$x,$y]"#,
+        r#""o" as $x | {"a":"b","b":2} as {a: $x, ($x): $v} ?// $z | [$x,$v,$z]"#,
+        // `reduce` and `foreach`, an interpolated key, a `{$name}` binding, a key deep in a
+        // later alternative, a nested key and a third alternative.
+        r#"reduce {"a":"b"} as {a: $x, ($x): $v} ?// $z (0; $v)"#,
+        r#"foreach {"a":"b"} as [$z] ?// {a: $x, ($x): $v} (0; $v)"#,
+        r#"{"a":"b"} as {a: $x, "\($x)": $v} ?// $z | $v"#,
+        r#"{"a":"b"} as [$v] ?// {$a, ($a): $v} | $v"#,
+        r#"{"a":"b"} as [$x] ?// {b: [{(($x | tostring)): $v}]} | $v"#,
+        r#"{"a":"b"} as [$v] ?// [$w] ?// {c: {($v): $x}} | $x"#,
+    ];
+    for filter in reads {
+        let expr = program(filter);
+        assert!(reads_alternation_slot(&expr), "reads the slot: {filter}");
+        assert!(wanted(&expr, EvalTag::Jq), "wanted: {filter}");
+        assert!(decide(&expr).is_some(), "takes {filter}");
+        assert!(!wanted(&expr, EvalTag::Yq), "yq mode: {filter}");
+    }
+    let keeps = [
+        // A plain `?//`, and one whose key reads a variable the chain does not bind.
+        "[[1], 2] | [.[] as [$x] ?// $x | $x]",
+        r#""a" as $k | {a: 1} as {($k): $v} ?// [$v] | $v"#,
+        // A key reading the chain's name is in the body, not in a pattern.
+        r#"{"a":"b"} as {a: $x} ?// $x | {($x): 1}"#,
+        // A lone pattern, whose keys read the enclosing scope.
+        r#""a" as $k | {a: 1} as {($k): $v} | $v"#,
+        r#"reduce {a: 1} as {("a"): $v} (0; $v)"#,
+        // A `?//` chain inside a key of a lone pattern reads its own slot, not the lone pattern's.
+        r#""a" as $k | {a: 1} as {(1 as [$k] ?// $j | "a"): $v} | $v"#,
+    ];
+    for filter in keeps {
+        let expr = program(filter);
+        assert!(!reads_alternation_slot(&expr), "keeps its route: {filter}");
+        assert!(decide(&expr).is_none(), "declines {filter}");
+    }
+}
+
+/// The jq 1.7.1 builtins the machine's compiler declines, each called with `.` for every argument
+/// under a recursive `def` (#8213): a program that reaches one keeps the shipped route, so a `?//`
+/// chain whose keys read its own variables keeps the shipped answer there. The list is what the
+/// compiler answers for every name of `resolve::JQ_BUILTIN_ROSTER`, not written by hand, and
+/// `docs/compliance/jq/limitations.md` and ADR-0032's #8213 amendment name it: a change to what
+/// the compiler takes fails here until both are brought up to date.
+#[test]
+fn the_builtins_the_compiler_declines_8213() {
+    const DECLINED: &[&str] = &[
+        "sort_by/1",
+        "group_by/1",
+        "unique/0",
+        "unique_by/1",
+        "max_by/1",
+        "min_by/1",
+        "indices/1",
+        "index/1",
+        "rindex/1",
+    ];
+    let mut declined = Vec::new();
+    for &(name, arity) in super::super::super::resolve::JQ_BUILTIN_ROSTER {
+        if name.starts_with('_') {
+            continue;
+        }
+        let call = if arity == 0 {
+            name.to_string()
+        } else {
+            format!("{name}({})", vec!["."; arity].join("; "))
+        };
+        let filter = format!("def r: if false then r else . end; r | {call}");
+        let Ok(expr) = super::super::compile(&filter) else {
+            continue;
+        };
+        if decide(&expr).is_none() {
+            declined.push(format!("{name}/{arity}"));
+        }
+    }
+    assert_eq!(declined, DECLINED, "the builtins the compiler declines");
+}
+
 /// Whether `filter`'s code holds a native leaf, and whether it compiles a regex builtin's prelude
 /// body ([`the_router_takes_the_regex_builtins_7977`]).
 fn regex_code(filter: &str) -> (bool, bool) {
@@ -1102,6 +1190,9 @@ fn an_in_place_add_answers_as_the_generic_add_8085() {
     assert_eq!((held, last), (2, 0));
 }
 
+/// The router's first reason: a recursive `def` (#7977). The second, a `?//` chain whose key
+/// reads the chain's slot, is [`the_router_takes_a_key_reading_the_alternation_slot_8213`]'s; none
+/// of the programs this declines has one.
 #[test]
 fn the_router_takes_recursive_programs_and_declines_the_rest_7977() {
     for filter in [
@@ -1126,6 +1217,9 @@ fn the_router_takes_recursive_programs_and_declines_the_rest_7977() {
         // No recursive def.
         "def k(f): f * 2; [1, 2] | map(k(.))",
         "[range(10)] | add",
+        // No recursive def, and no key of a `?//` chain reads the chain's variables (#8213).
+        "[[1], 2] | [.[] as [$x] ?// $x | $x]",
+        r#""a" as $k | {a: 1} as {($k): $v} ?// [$v] | $v"#,
         // A prelude body reaching a C helper with a closure argument.
         "def d($n): if $n == 0 then . else d($n - 1) end; [3, 1, 2] | sort_by(d(3))",
     ] {

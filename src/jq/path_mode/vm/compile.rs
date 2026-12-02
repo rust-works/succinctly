@@ -1022,14 +1022,21 @@ fn at_most_once(e: &Expr) -> bool {
 /// label outside it) or a `label`, a variable read as `LOADVN`, a form the machine declines, a
 /// side effect ([`is_effect`]) or a read of the input queue, whose order against the consumer's
 /// the machine keeps (a leaf runs to its end before its first output is used), and a path target
-/// that is not static, which only `path(f)`'s register answers (#8248). A prelude builtin or a
-/// generator is no reason: the existing evaluator runs them as it runs them with the switch off.
+/// that is not static, which only `path(f)`'s register answers (#8248), or a `?//` chain whose
+/// keys read its own variables, which only the machine's slots answer as jq does (#8213). A
+/// prelude builtin or a generator is no reason: the existing evaluator runs them as it runs them
+/// with the switch off.
 fn needs_the_machine(e: &Expr) -> bool {
     match e {
         Expr::FuncCall { .. } | Expr::FuncDef { .. } | Expr::Break(_) | Expr::Label { .. } => true,
         Expr::Var(name) => name.starts_with(LOADVN),
         Expr::Builtin(Builtin::Input | Builtin::Inputs | Builtin::InputLineNumber) => true,
-        _ => declined_anywhere(e) || is_effect(e) || is_dynamic_path_target(e),
+        _ => {
+            declined_anywhere(e)
+                || is_effect(e)
+                || is_dynamic_path_target(e)
+                || super::reads_own_slot(e)
+        }
     }
 }
 
