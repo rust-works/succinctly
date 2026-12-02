@@ -28920,6 +28920,16 @@ fn eval_string_interpolation<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         return eval_string_interpolation_single_value::<W, S>(parts, value, optional);
     }
 
+    // #8225: a slot with an effect (`inputs`) runs depth-first, as jq runs it: the last slot is
+    // the outermost loop, and collecting its outputs first drained the input before the slots to
+    // its left read any (`"\(inputs)-\(inputs)"` over `"a" "b" "c"` is `["b-a","c-a"]` in jq).
+    if parts
+        .iter()
+        .any(|part| matches!(part, StringPart::Expr(slot) if generator_runs_depth_first::<S>(slot)))
+    {
+        return string_interpolation_depth_first::<W, S>(parts, value, optional);
+    }
+
     let mut slots: Vec<String> = alloc::vec![String::new(); parts.len()];
     let mut out = Vec::new();
 
@@ -28929,6 +28939,22 @@ fn eval_string_interpolation<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
 
     owned_vec_to_result(out)
+}
+
+/// [`eval_string_interpolation`]'s [`generator_runs_depth_first`] route (#8225): the
+/// demand-driven [`each_string_parts`], collected. Out of line, so that its closure stays out of
+/// the frame of the caller, which recurses once per nesting level.
+#[cold]
+#[inline(never)]
+fn string_interpolation_depth_first<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    parts: &[StringPart],
+    value: StandardJson<'a, W>,
+    optional: bool,
+) -> QueryResult<'a, W> {
+    let mut slots: Vec<String> = alloc::vec![String::new(); parts.len()];
+    collect_depth_first::<W, S>(|sink| {
+        each_string_parts::<W, S>(parts, value, optional, &mut slots, sink)
+    })
 }
 
 /// yq mode's own string interpolation: takes only the first value of each
