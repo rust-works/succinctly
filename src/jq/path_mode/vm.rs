@@ -4459,27 +4459,60 @@ fn wanted(program: &Expr, mode: EvalTag) -> bool {
 /// Conservative: any `$name` under a key counts, even one an `as` inside the key binds anew.
 /// A lone pattern is not a chain: jq rejects a key naming its own variable, as the resolver does.
 fn reads_alternation_slot(program: &Expr) -> bool {
-    any_subexpr(program, &mut |e| match e {
-        Expr::AsPattern { patterns, .. }
-        | Expr::Reduce { patterns, .. }
-        | Expr::Foreach { patterns, .. }
-            if patterns.len() > 1 =>
-        {
-            let mut names = Vec::new();
-            for p in patterns {
-                pattern_vars(p, &mut names);
-            }
-            patterns.iter().any(|p| {
-                any_pattern_key(p, &mut |key| {
-                    any_subexpr(
-                        key,
-                        &mut |n| matches!(n, Expr::Var(name) if names.contains(&name.as_str())),
-                    )
-                })
+    any_subexpr(program, &mut reads_own_slot)
+}
+
+/// Whether `e` itself is a `?//` chain one of whose keys reads one of its own variables: the node
+/// [`reads_alternation_slot`] looks for, and what an argument of a builtin the machine runs as a
+/// native leaf may not hold (`compile::needs_the_machine`), since that leaf runs on an evaluator
+/// with no slot.
+fn reads_own_slot(e: &Expr) -> bool {
+    let mut read = Vec::new();
+    slot_names_read(e, &mut read);
+    !read.is_empty()
+}
+
+/// The names the `?//` chain `e` binds that a computed key of one of its patterns reads, added to
+/// `out` once each; nothing when `e` is not a chain of two or more patterns.
+fn slot_names_read(e: &Expr, out: &mut Vec<String>) {
+    let (Expr::AsPattern { patterns, .. }
+    | Expr::Reduce { patterns, .. }
+    | Expr::Foreach { patterns, .. }) = e
+    else {
+        return;
+    };
+    if patterns.len() < 2 {
+        return;
+    }
+    let mut names = Vec::new();
+    for p in patterns {
+        pattern_vars(p, &mut names);
+    }
+    for p in patterns {
+        any_pattern_key(p, &mut |key| {
+            any_subexpr(key, &mut |n| {
+                if let Expr::Var(name) = n {
+                    if names.contains(&name.as_str()) && !out.iter().any(|o| o == name) {
+                        out.push(name.clone());
+                    }
+                }
+                false
             })
-        }
-        _ => false,
-    })
+        });
+    }
+}
+
+/// Every name some `?//` chain of `program` binds and reads in one of its own patterns' keys
+/// ([`slot_names_read`], #8213), once each: the names the CLI binds a named argument of with an
+/// `as` instead of substituting it, since a substituted `$name` in such a key is no longer the
+/// chain's to read.
+pub(super) fn alternation_slot_names(program: &Expr) -> Vec<String> {
+    let mut out = Vec::new();
+    any_subexpr(program, &mut |e| {
+        slot_names_read(e, &mut out);
+        false
+    });
+    out
 }
 
 /// Whether the machine is on for this process ([`set_switched_on`]); off until a caller turns it

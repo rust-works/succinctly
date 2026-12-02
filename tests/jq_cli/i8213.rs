@@ -46,6 +46,17 @@ const SHAPES: [Shape; 3] = [Shape::Null, Shape::File, Shape::Stdin];
 /// `succinctly jq -c <filter>` in `shape`, with the switch set to `switch` (`None`: removed, the
 /// default) and the decision log in `dir`.
 fn run(filter: &str, shape: Shape, switch: Option<&str>, dir: &Path) -> Result<Got> {
+    run_with(&[], filter, shape, switch, dir)
+}
+
+/// [`run`] with `args` (named arguments) before the filter.
+fn run_with(
+    args: &[&str],
+    filter: &str,
+    shape: Shape,
+    switch: Option<&str>,
+    dir: &Path,
+) -> Result<Got> {
     let log = dir.join("decisions.log");
     let doc = dir.join("doc.json");
     std::fs::write(&doc, DOC)?;
@@ -53,7 +64,7 @@ fn run(filter: &str, shape: Shape, switch: Option<&str>, dir: &Path) -> Result<G
         || {
             let _ = std::fs::remove_file(&log);
             let mut command = Command::new(succinctly_bin());
-            command.args(["jq", "-c"]).env(LOG, &log);
+            command.args(["jq", "-c"]).args(args).env(LOG, &log);
             match shape {
                 Shape::Null => command.args(["-n", filter]),
                 Shape::File => command.arg(filter).arg(&doc),
@@ -311,5 +322,113 @@ fn a_program_the_machine_declines_keeps_the_shipped_answer_8213() -> Result<()> 
         ("[null,2,\"b\"]\n", "", 0)
     );
     assert_eq!(taken.routes, "taken\n");
+    Ok(())
+}
+
+/// A named argument whose name a chain binds and reads in its own keys is bound around the program
+/// rather than substituted into it, so the key reads the chain's slot as in jq, and the router
+/// sees the variable. Every other read of the name still reads the argument.
+#[test]
+fn a_named_argument_named_by_the_chain_leaves_its_keys_to_the_slot_8213() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let raw = dir.path().join("raw.txt");
+    std::fs::write(&raw, "o")?;
+    let raw = raw.to_str().unwrap_or_default().to_string();
+    let base = r#"{"a":"b","b":2} as {a: $x, ($x): $v} ?// $z | [$x,$v,$z]"#;
+    for (args, filter, want) in [
+        (
+            vec!["--arg", "x", "o"],
+            base.to_string(),
+            "[\"b\",2,null]\n",
+        ),
+        (
+            vec!["--argjson", "x", "\"o\""],
+            base.to_string(),
+            "[\"b\",2,null]\n",
+        ),
+        (
+            vec!["--rawfile", "x", raw.as_str()],
+            base.to_string(),
+            "[\"b\",2,null]\n",
+        ),
+        (
+            vec!["--arg", "x", "a"],
+            r#"{"a":"b","b":2} as {($x): $y, a: $x} ?// $x | [$x,$y]"#.to_string(),
+            "[{\"a\":\"b\",\"b\":2},null]\n",
+        ),
+        // Outside the chain, in a `def` and in `$ARGS`, the name is still the argument.
+        (
+            vec!["--arg", "x", "o"],
+            format!("def f: $x; [$x, ({base}), f, $ARGS.named.x]"),
+            "[\"o\",[\"b\",2,null],\"o\",\"o\"]\n",
+        ),
+    ] {
+        let got = run_with(&args, &filter, Shape::Null, None, dir.path())?;
+        assert_eq!(
+            (
+                got.stdout.as_str(),
+                got.stderr.as_str(),
+                got.exit,
+                got.routes.as_str()
+            ),
+            (want, "", 0, "taken\n"),
+            "{args:?} {filter}"
+        );
+    }
+    // A key that reads an argument the chain does not bind is substituted as before.
+    let got = run_with(
+        &["--arg", "k", "b"],
+        r#"{"a":1,"b":2} as {($k): $v} ?// [$v] | $v"#,
+        Shape::Null,
+        None,
+        dir.path(),
+    )?;
+    assert_eq!(
+        (got.stdout.as_str(), got.exit, got.routes.as_str()),
+        ("2\n", 0, "declined\n")
+    );
+    Ok(())
+}
+
+/// A builtin the machine runs as a native leaf on the existing evaluator (`map_values`, `sub`)
+/// takes the machine's code instead when its argument holds such a chain, since that evaluator
+/// has no slot: jq 1.7.1's answers (its `_modify` error for `map_values` included).
+#[test]
+fn a_native_leaf_holding_such_a_chain_runs_on_the_machine_8213() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for (filter, out, err, exit) in [
+        (
+            r#"[{"a":"b","b":2}] | map_values(. as {a: $x, ($x): $v} ?// $z | $v)"#,
+            "",
+            "jq: error (at <unknown>): Paths must be specified as an array\n",
+            5,
+        ),
+        (
+            r#""o" as $x | {"b":"b"} | .b | sub("b"; {"a":"b","b":2} as {a: $x, ($x): $v} ?// $z | "\($v)")"#,
+            "\"2\"\n",
+            "",
+            0,
+        ),
+        // #8300: a program this change sends to the machine meets its `delpaths`, which now raises
+        // as jq does; the error retries the next alternative, whose `$v` is `null`.
+        (
+            r#""b" as $x | {"a":"b","b":2} as {a: $x, ($x): $v} ?// $z | [$v], (null | delpaths([[[],null]]))"#,
+            "[2]\n[null]\n",
+            "jq: error (at <unknown>): Cannot index null with array\n",
+            5,
+        ),
+    ] {
+        let got = run(filter, Shape::Null, None, dir.path())?;
+        assert_eq!(
+            (
+                got.stdout.as_str(),
+                got.stderr.as_str(),
+                got.exit,
+                got.routes.as_str()
+            ),
+            (out, err, exit, "taken\n"),
+            "{filter}"
+        );
+    }
     Ok(())
 }

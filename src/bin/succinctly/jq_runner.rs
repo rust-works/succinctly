@@ -5617,7 +5617,24 @@ fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
             std::env::vars_os().any(|(name, value)| spells(&name) || spells(&value))
         });
 
+    // #8213: a named argument whose name a `?//` chain binds and reads in one of its own patterns'
+    // keys is bound with an `as` around the program instead of substituted. jq gives the chain's
+    // names one slot that those keys read, and a substituted literal would stand in its place
+    // (`--arg x o '. as {a: $x, ($x): $v} ?// $z | $v'` read `"o"`, where jq reads the `.a` the
+    // pattern stored). Bound, the name is a variable the call machine's router sees and binds.
+    let slot_names = jq::path_mode::alternation_slot_names(&expr);
+    let (bound, all_vars): (Vec<_>, Vec<_>) = all_vars
+        .into_iter()
+        .partition(|(name, _)| slot_names.iter().any(|slot| slot == name));
     let mut expr = jq::substitute_named_args(&expr, all_vars);
+    for (name, value) in bound.into_iter().rev() {
+        let literal = jq::substitute_vars(&jq::Expr::Var(name.to_string()), [(name, value)]);
+        expr = jq::Expr::As {
+            expr: Box::new(literal),
+            var: name.to_string(),
+            body: Box::new(expr),
+        };
+    }
 
     // #1473: resolve every function call against the `def`s, parameters and
     // builtins in scope at its position, exactly as real jq's compiler does —

@@ -796,6 +796,46 @@ fn the_router_takes_a_key_reading_the_alternation_slot_8213() {
     }
 }
 
+/// The jq 1.7.1 builtins the machine's compiler declines, each called with `.` for every argument
+/// under a recursive `def` (#8213): a program that reaches one keeps the shipped route, so a `?//`
+/// chain whose keys read its own variables keeps the shipped answer there. The list is what the
+/// compiler answers for every name of `resolve::JQ_BUILTIN_ROSTER`, not written by hand, and
+/// `docs/compliance/jq/limitations.md` and ADR-0032's #8213 amendment name it: a change to what
+/// the compiler takes fails here until both are brought up to date.
+#[test]
+fn the_builtins_the_compiler_declines_8213() {
+    const DECLINED: &[&str] = &[
+        "sort_by/1",
+        "group_by/1",
+        "unique/0",
+        "unique_by/1",
+        "max_by/1",
+        "min_by/1",
+        "indices/1",
+        "index/1",
+        "rindex/1",
+    ];
+    let mut declined = Vec::new();
+    for &(name, arity) in super::super::super::resolve::JQ_BUILTIN_ROSTER {
+        if name.starts_with('_') {
+            continue;
+        }
+        let call = if arity == 0 {
+            name.to_string()
+        } else {
+            format!("{name}({})", vec!["."; arity].join("; "))
+        };
+        let filter = format!("def r: if false then r else . end; r | {call}");
+        let Ok(expr) = super::super::compile(&filter) else {
+            continue;
+        };
+        if decide(&expr).is_none() {
+            declined.push(format!("{name}/{arity}"));
+        }
+    }
+    assert_eq!(declined, DECLINED, "the builtins the compiler declines");
+}
+
 /// Whether `filter`'s code holds a native leaf, and whether it compiles a regex builtin's prelude
 /// body ([`the_router_takes_the_regex_builtins_7977`]).
 fn regex_code(filter: &str) -> (bool, bool) {
