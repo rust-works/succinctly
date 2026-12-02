@@ -29329,21 +29329,6 @@ fn yq_context_pipe_applies<S: EvalSemantics>(exprs: &[Expr]) -> bool {
     yq_union_stage_index(&flat).is_some()
 }
 
-/// Whether the shipped yq route evaluates the pipe `stages` over a whole context list
-/// ([`try_yq_context_pipe`], #2451): it materializes every stage before the pipe's first list stage
-/// over every input before that stage runs. Otherwise it streams each output of a stage into the
-/// next, depth-first. The call machine asks it (#7977 step 10), so the two agree on which yq pipes
-/// collect a stage.
-pub(crate) fn yq_pipe_walks_a_context_list(stages: &[Expr]) -> bool {
-    yq_context_pipe_applies::<YqSemantics>(stages)
-}
-
-/// Whether `stages`, the stages of a pipe after its first, hold a stage that would make the shipped
-/// yq route walk them over a context list again ([`yq_pipe_has_list_stage`]).
-pub(crate) fn yq_rest_has_list_stage(stages: &[Expr]) -> bool {
-    yq_pipe_has_list_stage(stages, true)
-}
-
 /// Rule 1's entry point from either evaluator route: `Some(flow)` when this
 /// is a yq-mode pipe with a union in it, `None` when the caller should carry
 /// on exactly as before.

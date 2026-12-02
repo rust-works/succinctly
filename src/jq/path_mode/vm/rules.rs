@@ -92,8 +92,8 @@ impl Rules {
     /// with an effect run depth-first, each output of a stage handed on before the next is made,
     /// as the machine runs them. yq collects a stage's outputs before the next stage runs, so an
     /// effect, a stop and the order of two errors can differ: the compiler then declines effects
-    /// and early-stopping consumers, and takes a pipe only where each stage before the last raises
-    /// before its first output (`LeafCode::eager`).
+    /// and early-stopping consumers, and takes a pipe only where each stage before the last answers
+    /// at most once, so the order of two errors is one in either model.
     pub(crate) const fn depth_first(&self) -> bool {
         self.pipe_effects_run_depth_first && self.consumers_drive_prefetched_body
     }

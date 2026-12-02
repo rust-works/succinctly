@@ -421,13 +421,6 @@ pub(super) struct LeafCode {
     /// input is a node of the document and over the value otherwise (#7977 step 10, yq mode:
     /// [`Code::keeps_nodes`]), never `Interp::eval`, whose rules are jq's.
     pub shipped: bool,
-    /// Whether the error that ends it is raised before any of its outputs is used (#7977 step 10):
-    /// the union that heads a pipe the shipped yq route walks over a context list
-    /// (`yq_pipe_walks_a_context_list`), which the walk materializes before the next stage runs,
-    /// so an error it raises after an output comes before any error a later stage raises on that
-    /// output (`(1, error("a")) | error("b")` is `a`). Elsewhere a leaf's error follows its
-    /// outputs, as the shipped route streams them.
-    pub eager: bool,
 }
 
 /// A compiled program. It owns everything it holds and nothing in it changes while it runs (a
@@ -588,13 +581,6 @@ struct Compiler<'c, 'e> {
     /// nodes that hold a call the machine runs only those whose code is every mode's
     /// ([`Compiler::staged_leaf`]); it declines the rest.
     staged: bool,
-    /// Whether the leaf compiled next heads a pipe the shipped yq route walks over a context list
-    /// ([`LeafCode::eager`]).
-    eager_leaf: bool,
-    /// Each `def` of the program compiled so far, by function: its body and the scope it sees, for
-    /// the question whether a call of it splices a list stage into a yq pipe
-    /// ([`Compiler::stage_may_list`]).
-    def_bodies: BTreeMap<u32, (&'e Expr, Vec<Entry<'e>>)>,
 }
 
 /// Compile `program`, or say why the machine declines it.
@@ -719,8 +705,6 @@ fn compile_pass<'e>(
             let rules = Rules::of_mode(it.mode);
             !rules.native_operators() || !rules.depth_first()
         },
-        eager_leaf: false,
-        def_bodies: BTreeMap::new(),
     };
     let main = c.new_func("", 0, 0, Vec::new());
     c.pending.push((main, Body::Main(program), Vec::new()));
@@ -1221,21 +1205,16 @@ fn differs_in_interp(p: &Pattern) -> bool {
         || super::super::super::walk::any_pattern_key(p, &mut |_| true)
 }
 
-/// Whether the pipe `stages`, which the shipped yq route walks over a context list, is a call-free
-/// union followed by stages that hold no list stage: the walk materializes the union over the
-/// pipe's one input, then streams the rest, which the machine reproduces with the union as a leaf
-/// that raises before its outputs are used ([`LeafCode::eager`]).
-fn walk_head(stages: &[Expr]) -> bool {
-    let Some((first, rest)) = stages.split_first() else {
-        return false;
-    };
-    let mut head = first;
-    while let Expr::Paren(inner) = head {
-        head = inner;
+/// Whether a stage of a pipe cannot raise after one of its outputs (#7977 step 10): a `[...]`,
+/// which outputs once its body has run whole, or a call-free stage that answers at most once by its
+/// form ([`at_most_once`]). In a mode whose pipes collect a stage before the next one runs, the
+/// machine's depth-first pipe then raises the error such a model raises first.
+fn answers_before_raising_late(stage: &Expr) -> bool {
+    match stage {
+        Expr::Paren(inner) => answers_before_raising_late(inner),
+        Expr::Array(_) => true,
+        other => at_most_once(other) && !any_subexpr(other, &mut needs_the_machine),
     }
-    matches!(head, Expr::Comma(_))
-        && !any_subexpr(head, &mut needs_the_machine)
-        && !super::super::super::eval_generic::yq_rest_has_list_stage(rest)
 }
 
 /// A search's answer for a node whose children were searched apart.
@@ -1830,7 +1809,6 @@ impl<'e> Compiler<'_, 'e> {
             slices,
             single,
             shipped: self.staged,
-            eager: self.staged && self.eager_leaf,
         });
         let k = (self.code.leaves.len() - 1) as u32;
         self.emit(Insn::Leaf(k));
@@ -2200,16 +2178,8 @@ impl<'e> Compiler<'_, 'e> {
             Expr::Paren(inner) => self.expr(inner)?,
             Expr::Pipe(stages) => {
                 let last = stages.len().saturating_sub(1);
-                // A pipe the shipped yq route walks over a context list is taken only with a
-                // call-free union first ([`walk_head`]), which the walk materializes before the
-                // stage after it runs: its leaf raises before its outputs are used.
-                let walks = self.staged && !self.rules.depth_first() && self.pipe_walks(stages);
                 for (i, s) in stages.iter().enumerate() {
-                    self.eager_leaf =
-                        walks && i == 0 && i < last && !any_subexpr(s, &mut needs_the_machine);
-                    let compiled = self.expr(s);
-                    self.eager_leaf = false;
-                    compiled?;
+                    self.expr(s)?;
                     if i < last {
                         self.settle_bounded(s);
                     }
@@ -2466,7 +2436,6 @@ impl<'e> Compiler<'_, 'e> {
                     .push(Entry::Def(name, params.len(), f, Some(self.cur)));
                 self.pending
                     .push((f, Body::Def(params, body), self.scope.clone()));
-                self.def_bodies.insert(f, (body, self.scope.clone()));
                 self.expr(then)?;
                 self.scope.pop();
             }
@@ -2741,10 +2710,9 @@ impl<'e> Compiler<'_, 'e> {
     /// A leaf is a subtree that holds nothing the shipped evaluator cannot run alone
     /// ([`needs_the_machine`]: no call, no label, no input read), which then runs as
     /// `SUCCINCTLY_CALL_MACHINE=0` runs it, every value rule and every control rule of the mode
-    /// included. Of the nodes that hold a call, the machine runs a comma, `if`, a definition, a call
-    /// of one, `[...]`, an `as` over a source that answers once, and a pipe whose stages before the
-    /// last raise before their first output (`PIPE_EFFECTS_RUN_DEPTH_FIRST`, [`LeafCode::eager`]),
-    /// and declines the rest: an operator, `//`, `select`, `error`, `reduce`, `foreach`, `try`, a label and the
+    /// included. Of the nodes that hold a call, the machine runs a pipe, a comma, `if`, a
+    /// definition, a call of one, `as` and `[...]`, which no rule of [`Rules`] changes, and declines
+    /// the rest: an operator, `//`, `select`, `error`, `reduce`, `foreach`, `try`, a label and the
     /// consumers that stop early (whose rules differ, [`Rules`]), and a builtin, a constructor, an
     /// index or a slice over an operand that calls, since the mode's builtins are the shipped
     /// evaluator's and not the prelude's (yq's `1 | map(.)` is `1`).
@@ -2771,16 +2739,23 @@ impl<'e> Compiler<'_, 'e> {
                     "a pipe whose later stage re-emits over an empty context, in yq mode",
                 ))
             }
-            // Not `Rules::depth_first` (yq): the shipped route streams a pipe's stages into each
-            // other depth-first, as the machine runs them, unless the pipe holds a list stage
-            // (a union, ...), when it walks a context list and materializes every stage before
-            // that one over every input first (`yq_pipe_walks_a_context_list`, its own predicate):
-            // `(1, error("a")) | error("b")` is `a` there. The machine takes such a pipe only in the
-            // shape it reproduces: a call-free union first, run as one leaf that raises before its
-            // outputs are used ([`LeafCode::eager`]), and no list stage after it.
-            Expr::Pipe(stages) if !self.rules.depth_first() && !self.walk_reproduced(stages) => {
+            // `PIPE_EFFECTS_RUN_DEPTH_FIRST` is false (yq): yq collects a pipe's stage before the
+            // next one runs, and the shipped yq route does so on some routes and streams the stages
+            // depth-first on others, splicing calls and closure arguments in, by rules the machine
+            // cannot predict from the program (#8293's reviews, #8294). The two models differ only
+            // in which of two errors comes first, when a stage raises after an output while a
+            // later one raises on that output. So the machine takes a pipe that holds a call only
+            // when no stage before its last can raise after an output: each answers at most once
+            // (a call-free stage that `at_most_once` admits) or is a `[...]`, which outputs once
+            // its body has run whole. Then both models raise the same error first.
+            Expr::Pipe(stages)
+                if !self.rules.depth_first()
+                    && !stages[..stages.len().saturating_sub(1)]
+                        .iter()
+                        .all(answers_before_raising_late) =>
+            {
                 Err(String::from(
-                    "a pipe the shipped route may walk over a context list, in yq mode",
+                    "a pipe stage before the last that may raise after an output, in yq mode",
                 ))
             }
             Expr::Paren(_)
@@ -2820,81 +2795,6 @@ impl<'e> Compiler<'_, 'e> {
                 self.answers_once(left) && self.answers_once(right)
             }
             _ => false,
-        }
-    }
-
-    /// Whether the machine runs the pipe `stages` as the shipped yq route does (#7977 step 10): a
-    /// pipe that route streams depth-first, as the machine does, or one it walks over a context
-    /// list in the one shape the machine reproduces ([`walk_head`]), with no call after the head
-    /// that could splice a list stage in.
-    fn walk_reproduced(&self, stages: &[Expr]) -> bool {
-        if !self.pipe_walks(stages) {
-            return true;
-        }
-        walk_head(stages)
-            && !stages[1..]
-                .iter()
-                .any(|stage| self.stage_may_list(stage, true, &self.scope, &mut Vec::new()))
-    }
-
-    /// Whether the shipped yq route may walk the pipe `stages` over a context list: its own
-    /// predicate says so (`yq_pipe_walks_a_context_list`), or a stage calls a definition whose body
-    /// that route splices in as a list stage, or a closure parameter, whose argument it may splice
-    /// in (`def g: (1, error("a")); [g | h]` is a walk there, as `(1, error("a")) | h` is).
-    fn pipe_walks(&self, stages: &[Expr]) -> bool {
-        super::super::super::eval_generic::yq_pipe_walks_a_context_list(stages)
-            || stages
-                .iter()
-                .enumerate()
-                .any(|(i, stage)| self.stage_may_list(stage, i > 0, &self.scope, &mut Vec::new()))
-    }
-
-    /// Whether `stage`, a stage of a yq pipe (`seen`: not its first), is or may splice in a stage
-    /// the shipped route walks a context list at (`yq_pipe_has_list_stage`): a union, a list stage
-    /// past the head, a call of a closure parameter or of an unknown name, a local `def`, or a call
-    /// of a definition whose body may be one, resolved in `scope`. Calls are followed once each
-    /// (`visiting`); the answer errs towards `true`, which declines the pipe.
-    fn stage_may_list(
-        &self,
-        stage: &Expr,
-        seen: bool,
-        scope: &[Entry<'e>],
-        visiting: &mut Vec<u32>,
-    ) -> bool {
-        match stage {
-            Expr::Paren(inner) => self.stage_may_list(inner, seen, scope, visiting),
-            Expr::Comma(_) | Expr::FuncDef { .. } => true,
-            Expr::Pipe(inner) => inner
-                .iter()
-                .enumerate()
-                .any(|(i, s)| self.stage_may_list(s, seen || i > 0, scope, visiting)),
-            Expr::FuncCall { name, args, .. } => {
-                let found = scope.iter().rev().find(|e| match e {
-                    Entry::Def(n, a, ..) => *n == name.as_str() && *a == args.len(),
-                    Entry::Param(n, ..) => *n == name.as_str() && args.is_empty(),
-                    _ => false,
-                });
-                match found {
-                    Some(Entry::Def(_, _, f, Some(_))) => {
-                        if visiting.contains(f) {
-                            return false;
-                        }
-                        let Some((body, body_scope)) = self.def_bodies.get(f) else {
-                            return true;
-                        };
-                        visiting.push(*f);
-                        let may = self.stage_may_list(body, seen, body_scope, visiting);
-                        visiting.pop();
-                        may
-                    }
-                    _ => true,
-                }
-            }
-            other => {
-                seen && super::super::super::eval_generic::yq_rest_has_list_stage(
-                    core::slice::from_ref(other),
-                )
-            }
         }
     }
 

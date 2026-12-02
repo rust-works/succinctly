@@ -134,35 +134,33 @@ fn documents(args: &[&str], stdin: &str) -> Result<(String, i32, String)> {
 
 #[test]
 fn a_recursive_def_with_json_output_runs_on_the_machine_7977() -> Result<()> {
-    // Recursion into the children over anchors, an alias and a tag: `type` and `.[]` are yq's own
-    // leaves over the document's nodes (`!!map`, not `object`), and the machine answers the
-    // document itself, giving nothing back to the shipped route.
+    // Over anchors, an alias and a tag: `keys`, `type` and the fields are yq's own leaves over the
+    // document's nodes (`!!map`, not `object`; the tagged `!!str 12` a string), and the machine
+    // answers the document itself, giving nothing back to the shipped route.
     let program =
-        r#"def n: if (type == "!!map" or type == "!!seq") then [.[] | n] | add + 1 else 1 end; n"#;
+        "def n($d): if $d > 2 then (keys | length), type, .c, .t else n($d + 1) end; n(0)";
     let args = ["--jq-extensions", "-o", "json", "-I0", program];
     let (answer, decisions) = yq_both(&args, DOC)?;
     assert_eq!(decisions, taken());
-    assert_eq!(answer.stdout, "10\n");
+    assert_eq!(answer.stdout, "5\n\"!!map\"\n\"q\"\n\"12\"\n");
+    let (stdout, exit, log) = documents(&args, DOC)?;
     assert_eq!(
-        documents(&args, DOC)?,
-        ("10\n".into(), 0, "document\n".into())
+        (stdout, exit, log.as_str()),
+        (answer.stdout, 0, "document\n")
     );
     Ok(())
 }
 
 #[test]
 fn a_node_the_machine_would_read_as_a_value_goes_back_to_the_shipped_route_7977() -> Result<()> {
-    // `[.[] | f]` collects the document's nodes (`.b`, an alias, is no `!!map` to yq's `type`), which the shipped route keeps as nodes (their
-    // tags, their YAML text) and the machine would hold as owned values: the machine gives the
-    // document back, and the shipped route answers it.
-    let program = r#"def f: if type == "!!map" then [.[] | f] else . end; f"#;
+    // `[.a, .t]` builds an array of the document's nodes, which the shipped route keeps as nodes
+    // (their tags, their YAML text) and the machine would hold as owned values: the machine gives
+    // the document back, and the shipped route answers it.
+    let program = "def f($d): if $d > 0 then [.a, .t] else f($d + 1) end; f(0)";
     let args = ["--jq-extensions", "-o", "json", "-I0", program];
     let (answer, decisions) = yq_both(&args, DOC)?;
     assert_eq!(decisions, taken());
-    assert_eq!(
-        answer.stdout,
-        "[[1,[1,2]],{\"x\":1,\"y\":[1,2]},\"q\",null,\"12\"]\n"
-    );
+    assert_eq!(answer.stdout, "[{\"x\":1,\"y\":[1,2]},\"12\"]\n");
     let (_, exit, log) = documents(&args, DOC)?;
     assert_eq!((exit, log.as_str()), (0, "document\ngiven-back\n"));
     Ok(())
@@ -431,117 +429,175 @@ fn a_document_with_more_outputs_than_the_machine_holds_goes_back_7977() -> Resul
 /// stages that raise.
 const R: &str = "def r($d): if $d > 0 then . else r($d + 1) end;";
 
-/// Run a yq program over `input` (`-n` when empty) on both routes, assert they answer alike, and
-/// return the shared stderr and exit status and the machine's decisions.
-fn yq_error(program: &str, input: &str, extra: &[&str]) -> Result<(String, i32, Vec<String>)> {
-    let mut args = vec!["--jq-extensions", "-o", "json", "-I0"];
-    args.extend_from_slice(extra);
-    if input.is_empty() {
-        args.push("-n");
-    }
-    args.push(program);
-    let (answer, decisions) = yq_both(&args, input)?;
-    Ok((answer.stdout + &answer.stderr, answer.exit, decisions))
-}
+/// A pipe stage before the last that may raise after an output (#8293's reviews): yq collects a
+/// stage before the next one runs, and the shipped yq route does so on some routes and streams the
+/// stages depth-first on others, splicing calls and closure arguments in (#8294). The two order
+/// two errors differently, so the machine declines such a pipe: each program here is declined, and
+/// `=1` answers byte for byte as `=0`.
+const DECLINED_PIPES: &[(&str, &str, &str)] = &[
+    // The first review's repros.
+    (
+        r#"(1, error("a")) | r(0) | if . == 1 then error("b") else . end"#,
+        "",
+        "Error: a\n",
+    ),
+    (
+        r#"def fail: error("late"); (.[0], error("early")) | r(0) | fail"#,
+        "- 1\n- x\n",
+        "Error: early\n",
+    ),
+    (
+        r#"def f(x): x | r(0); [f(1, error("a")) | f(error("b"))]"#,
+        "",
+        "Error: a\n",
+    ),
+    // The second review's: stages the shipped route streams on its cursor route.
+    (
+        r#"def fail: error("late"); (.a[] | (. * 2)) | fail"#,
+        "a: [1, {}]\n",
+        "Error: late\n",
+    ),
+    (
+        r#"def fail: error("late"); ((.a[] | (. * 2))) | fail"#,
+        "a: [1, {}]\n",
+        "Error: late\n",
+    ),
+    (
+        r#"def fail: error("late"); (if true then .a[] | (. * 2) else error("x") end) | fail"#,
+        "a: [1, {}]\n",
+        "Error: late\n",
+    ),
+    (
+        r#"def fail: error("late"); (if true then .a[] | (. * 2) else 0 end) | fail"#,
+        "a: [1, {}]\n",
+        "Error: late\n",
+    ),
+    (
+        r#"def fail: error("late"); (.a[] as $x | $x * 2) | fail"#,
+        "a: [1, {}]\n",
+        "Error: late\n",
+    ),
+    (
+        r#"def fail: error("late"); (.a | .[] | . * 2) | fail"#,
+        "a: [1, {}]\n",
+        "Error: late\n",
+    ),
+    (
+        r#"def fail: error("late"); ((.a[] | (. * 2)) // 0) | fail"#,
+        "a: [1, {}]\n",
+        "Error: late\n",
+    ),
+    (
+        r#"def fail: error("late"); (.a[] | select(true) | . * 2) | fail"#,
+        "a: [1, {}]\n",
+        "Error: late\n",
+    ),
+    (
+        r#"def fail: error("late"); [limit(2; .a[] | . * 2)][] | fail"#,
+        "a: [1, {}]\n",
+        "Error: cannot multiply !!map with !!int\n",
+    ),
+    (
+        r#"def fail: error("late"); (.zz // (1, error("a"))) | fail"#,
+        "",
+        "Error: late\n",
+    ),
+    // Round 3's fuzz (seed 909): the same split inside `[...]`, in a recursive body, and through a
+    // closure argument used as a stage.
+    (
+        r#"def f($d): if $d > 1 then keys else [(.zz // (1, error("e8"))) | f($d + 1)] end; f(0)"#,
+        "",
+        "Error: e8\n",
+    ),
+    (
+        r"def f($d): if $d > 1 then keys else [(.[]? | . * 2) | f($d + 1)] end; f(0)",
+        "[1, {}]\n",
+        "Error: cannot multiply !!map with !!int\n",
+    ),
+    (
+        r"def f($d): if $d > 1 then keys else [(.[]? as $x | $x * 2) | f($d + 1)] end; f(0)",
+        "[1, {}]\n",
+        "Error: cannot multiply !!map with !!int\n",
+    ),
+    (
+        r#"def f($d; g): if $d > 1 then keys else [(if length > 1 then .[]? | . * 2 else error("e7") end) | f($d + 1; g)] end; f(0; .)"#,
+        "[1, {}]\n",
+        "Error: cannot multiply !!map with !!int\n",
+    ),
+    (
+        r#"def f($d; g): if $d > 1 then keys else [g | f($d + 1; g)] end; f(0; (1, error("e")))"#,
+        "",
+        "Error: e\n",
+    ),
+];
 
 #[test]
-fn a_union_at_a_pipes_head_raises_before_the_stages_after_it_7977() -> Result<()> {
-    // The shipped yq route walks a pipe that holds a union over a context list
-    // (`yq_pipe_walks_a_context_list`): the union is materialized before the next stage runs, so an
-    // error it raises after an output wins (real yq v4.53.3's `(1, error("a")) | error("b")` is
-    // `Error: a`). The machine takes such a pipe when the union heads it, call-free, and runs the
-    // union as a leaf that raises before its outputs are used (#8293's review, finding 1).
-    let heads = [
-        (
-            format!(r#"{R} (1, error("a")) | r(0) | if . == 1 then error("b") else . end"#),
-            "",
-            "Error: a\n",
-        ),
-        (
-            format!(r#"{R} def fail: error("late"); (.[0], error("early")) | r(0) | fail"#),
-            "- 1\n- x\n",
-            "Error: early\n",
-        ),
-    ];
-    for (program, input, expected) in &heads {
-        let (out, exit, decisions) = yq_error(program, input, &[])?;
-        assert_eq!(decisions, taken(), "{program}");
-        assert_eq!((out.as_str(), exit), (*expected, 1), "{program}");
+fn a_pipe_stage_that_may_raise_after_an_output_is_declined_7977() -> Result<()> {
+    for (body, input, expected) in DECLINED_PIPES {
+        let program = format!("{R} {body}");
+        let mut args = vec!["--jq-extensions", "-o", "json", "-I0"];
+        if input.is_empty() {
+            args.push("-n");
+        }
+        args.push(&program);
+        let (answer, decisions) = yq_both(&args, input)?;
+        assert_eq!(decisions, declined(), "{program}");
+        assert_eq!(
+            (answer.stdout.as_str(), answer.stderr.as_str(), answer.exit),
+            ("", *expected, 1),
+            "{program}"
+        );
     }
-    // The route also splices a call's body, or a closure argument, into the pipe it walks:
-    // `x | r(0)` with `x` the union `1, error("a")` is a walk there. The machine cannot see which
-    // argument reaches a closure parameter, and declines.
-    let program = format!(r#"{R} def f(x): x | r(0); [f(1, error("a")) | f(error("b"))]"#);
-    let (out, exit, decisions) = yq_error(&program, "", &[])?;
-    assert_eq!(decisions, declined());
-    assert_eq!((out.as_str(), exit), ("Error: a\n", 1));
-    for program in [
-        format!(
-            r#"{R} def g: (1, error("a")); def h: if . == 1 then error("b") else . end; [g | r(0) | h]"#
-        ),
-        format!(r#"{R} def g: (., error("y")); [.a[] | . * 2 | r(0) | g]"#),
-    ] {
-        let (_, exit, decisions) = yq_error(&program, "a: [1, {}]\n", &[])?;
-        assert_eq!((decisions, exit), (declined(), 1), "{program}");
-    }
-    Ok(())
-}
-
-#[test]
-fn a_streamed_stage_hands_each_output_on_before_its_error_7977() -> Result<()> {
-    // A pipe with no list stage is one the shipped yq route streams depth-first, each output of a
-    // stage into the next before the stage goes on, as the machine runs it; a leaf's error then
-    // follows its outputs (#8293's review, finding 2). Real yq collects these stages too
-    // (`(.a[] | (. * 2)) | error("late")` is the multiply error there), so the shipped route
-    // already differs from yq here, which the machine follows.
-    let defs = format!(r#"{R} def fail: error("late");"#);
-    let doc = "a: [1, {}]\n";
-    for stage in [
-        "(.a[] | (. * 2))",
-        "((.a[] | (. * 2)))",
-        r#"(if true then .a[] | (. * 2) else error("x") end)"#,
-        "(if true then .a[] | (. * 2) else 0 end)",
-        "(.a[] as $x | $x * 2)",
-        "(.a | .[] | . * 2)",
-        "((.a[] | (. * 2)) // 0)",
-        "(.a[] | select(true) | . * 2)",
-    ] {
-        let program = format!("{defs} {stage} | fail");
-        let (out, exit, decisions) = yq_error(&program, doc, &[])?;
-        assert_eq!(decisions, taken(), "{program}");
-        assert_eq!((out.as_str(), exit), ("Error: late\n", 1), "{program}");
-    }
-    // A `limit` collected by `[...]` raises its error before its array is handed on, on both
-    // routes.
-    let program = format!("{defs} [limit(2; .a[] | . * 2)][] | fail");
-    let (out, _, decisions) = yq_error(&program, doc, &[])?;
-    assert_eq!(decisions, taken());
-    assert_eq!(out, "Error: cannot multiply !!map with !!int\n");
-    let program = format!(r#"{defs} (.zz // (1, error("a"))) | fail"#);
-    let (out, _, decisions) = yq_error(&program, "", &[])?;
-    assert_eq!(decisions, taken());
-    assert_eq!(out, "Error: late\n");
     // Several documents, each reported, under `--on-error continue`.
-    let program = format!("{defs} (.a[] | (. * 2)) | fail");
-    let (out, _, decisions) = yq_error(
+    let program = format!(r#"{R} def fail: error("late"); (.a[] | (. * 2)) | fail"#);
+    let args = [
+        "--jq-extensions",
+        "-o",
+        "json",
+        "--on-error",
+        "continue",
         &program,
-        "a: [1, {}]\n---\na: [2, {}]\n",
-        &["--on-error", "continue"],
-    )?;
-    assert_eq!(decisions, taken());
-    assert_eq!(out, "Error: late\nError: late\n");
+    ];
+    let (answer, decisions) = yq_both(&args, "a: [1, {}]\n---\na: [2, {}]\n")?;
+    assert_eq!(decisions, declined());
+    assert_eq!(answer.stderr, "Error: late\nError: late\n");
     Ok(())
 }
 
 #[test]
-fn a_stages_error_stops_the_stages_after_it_7977() -> Result<()> {
-    // The leaf before the call raises before its output is used, as yq's collected stage does, so
-    // the 50,000,001-round loop after it never starts: the machine answers at once, as the
-    // shipped route does, rather than running the loop and refusing it.
+fn a_pipe_whose_earlier_stages_answer_once_is_taken_7977() -> Result<()> {
+    // A stage that answers at most once, or a `[...]`, cannot raise after an output, so both
+    // models raise the same error first, and the machine takes the pipe.
+    for (program, expected) in [
+        (
+            format!(r#"{R} def e($d): if $d > 0 then error("b") else e($d + 1) end; .a | e(0)"#),
+            "Error: b\n",
+        ),
+        (
+            format!(r"{R} [.a[] | . * 2] | r(0)"),
+            "Error: cannot multiply !!map with !!int\n",
+        ),
+    ] {
+        let args = ["--jq-extensions", "-o", "json", "-I0", program.as_str()];
+        let (answer, decisions) = yq_both(&args, "a: [1, {}]\n")?;
+        assert_eq!(decisions, taken(), "{program}");
+        assert_eq!(
+            (answer.stderr.as_str(), answer.exit),
+            (expected, 1),
+            "{program}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_union_before_a_long_loop_is_declined_and_answers_at_once_7977() -> Result<()> {
+    // `(1, error("stop"))` may raise after an output, so the pipe is declined: the shipped route
+    // answers `Error: stop` without starting the 50,000,001-round loop after it.
     let program = r#"def spin($n): if $n > 50000000 then $n else spin($n + 1) end; (1, error("stop")) | spin(0)"#;
     let args = ["--jq-extensions", "-n", "-o", "json", program];
     let (answer, decisions) = yq_both(&args, "")?;
-    assert_eq!(decisions, taken());
+    assert_eq!(decisions, declined());
     assert_eq!((answer.stderr.as_str(), answer.exit), ("Error: stop\n", 1));
     // Not a timing: a run that went into the loop would still be running after ten seconds.
     let mut child = Command::new(env!("CARGO_BIN_EXE_succinctly"))
@@ -569,5 +625,187 @@ fn a_stages_error_stops_the_stages_after_it_7977() -> Result<()> {
         Some(1),
         "still running after 10 s"
     );
+    Ok(())
+}
+
+/// The documents round 3's yq fuzz (seed 909) ran its 11 differences over
+/// (`scripts/call_machine/yq_fuzz.py`'s `DOCS`).
+const FUZZ_DOCS: &[(&str, &str)] = &[
+    (
+        "doc.json",
+        r#"{"a": {"b": [1, {"c": null}], "d": "x"}, "e": [[], {}], "f": 2.0, "g": -0}
+"#,
+    ),
+    (
+        "merge.yaml",
+        r"base: &base
+  p: 1
+  q: [1, 2]
+child:
+  <<: *base
+  q: 3
+list: [*base, {r: 4}]
+",
+    ),
+    (
+        "multi.yaml",
+        r"a: 1
+b: [1, 2, 3]
+---
+a: [x, y]
+b: {c: 3}
+---
+- 1
+- [2, 3]
+- {k: v}
+",
+    ),
+    (
+        "scalars.yaml",
+        r#"- 0
+- -1
+- 3.25
+- true
+- false
+- null
+- ""
+- "a b"
+- yes
+- 1e3
+- [ ]
+- { }
+"#,
+    ),
+    (
+        "tags.yaml",
+        r#"t: !!str 12
+i: !!int "3"
+c: !foo bar
+d: 2001-12-14
+g: "0x10"
+h: 0o17
+k: +12
+o: [!bar {x: 1}, !!str 3]
+m: !baz
+  q: ~
+"#,
+    ),
+    (
+        "tree.yaml",
+        r"t:
+  l: {v: 1, l: {v: 2}, r: {v: 3}}
+  r: {v: 4, r: {v: 5, l: {v: 6}}}
+  v: 0
+s: [3, 1, 2, [5, [4]]]
+",
+    ),
+];
+
+/// Round 3's 11 differences (seed 909, ids in the comments), each a pipe stage before the last
+/// that may raise after an output inside `[...]`, a recursive body or a closure argument, where
+/// the shipped route collected the stage. Each is now declined (#8293's reviews).
+const ROUND_3_DIFFS: &[(&str, &[&str], &[&str], bool)] = &[
+    // 1956
+    (
+        r#"def u: .; def f($d; g): if $d > 2 then g else [(.zz // (1, error("e8"))) | f($d + 1; g)] | length end; f(0; with_entries(.))"#,
+        &["-o", "json", "-I4"],
+        &["tree.yaml"],
+        true,
+    ),
+    // 7545
+    (
+        r#"def u: .; def f($d): if $d > 1 then keys else [(.zz // (1, error("e8"))) | f($d + 1)] end; f(0)"#,
+        &["-o", "json"],
+        &["tags.yaml"],
+        false,
+    ),
+    // 8787
+    (
+        r#"def u: (.[]? | . * 2); def f($d; g): if $d > 2 then g else [(if length > 1 then .[]? | . * 2 else error("e7") end) | f($d + 1; g)] end; f(0; (error("eb"), if . then 1 else 2 end))"#,
+        &["-o", "json", "-I0"],
+        &["multi.yaml"],
+        false,
+    ),
+    // 9832
+    (
+        r#"def u: .; def f($d; g): if $d > 3 then g else [(if length > 1 then .[]? | . * 2 else error("e7") end) | f($d + 1; g)] | length end; f(0; null)"#,
+        &["-o", "json", "-I0", "-r"],
+        &["tags.yaml", "doc.json"],
+        false,
+    ),
+    // 12842
+    (
+        r#"def u: (., error("eu")); def f($d; g): if $d > 1 then g else [(.zz // (1, error("e8"))) | f($d + 1; g)] | length end; f(0; (error("eb"), try error("x") catch .))"#,
+        &["-o", "json", "-r"],
+        &["doc.json"],
+        false,
+    ),
+    // 16635
+    (
+        r"def u: (.[]? | . * 2); def f($d): if $d <= 0 then to_entries | .[0].value else [if (. | tostring | length) > 2 then f($d - 1) else .[1:] end] end; [(.[]? | . * 2) | f(1)]",
+        &["-o", "json", "-I0"],
+        &["tags.yaml"],
+        false,
+    ),
+    // 22898
+    (
+        r#"def u: (., error("eu")); def f($d; g): if $d > 1 then g else [(if length > 1 then .[]? | . * 2 else error("e7") end) | f($d + 1; g)] | length end; f(0; objects)"#,
+        &["-o", "json", "-I4"],
+        &["tags.yaml"],
+        false,
+    ),
+    // 24187
+    (
+        r#"def u: .; def f($d): if $d <= 0 then . == null else (reduce .[]? as $x (0; . + 1), error("e1")) | (if . == null then .[]? | . * 2 else error("e7") end) | f($d - 1) end; [limit(2; .[]? | . * 2)][] | f(2)"#,
+        &["-o", "json", "-I0", "-r"],
+        &["scalars.yaml"],
+        false,
+    ),
+    // 25191
+    (
+        r#"def u: (., error("eu")); def f($d): if $d <= 0 then to_entries else [(.zz // (1, error("e8"))) | f($d - 1)] end; f(3)"#,
+        &["-o", "json", "-I4", "-e"],
+        &["tree.yaml", "tags.yaml"],
+        false,
+    ),
+    // 25829
+    (
+        r#"def u: (.[]? | . * 2); def f($d; g): if $d > 2 then g else [(.zz // (1, error("e8"))) | f($d + 1; g)] | length end; f(0; ($__loc__, error("ea")))"#,
+        &["-o", "json", "-I0"],
+        &["merge.yaml"],
+        false,
+    ),
+    // 25972
+    (
+        r"def u: .; def f($d): if $d <= 0 then keys else f($d - 1) | values end; [(.[]? as $x | $x * 2) | f(2)]",
+        &["-o", "json"],
+        &["tags.yaml"],
+        false,
+    ),
+];
+
+#[test]
+fn round_3s_fuzz_differences_are_declined_7977() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for (name, text) in FUZZ_DOCS {
+        std::fs::write(dir.path().join(name), text)?;
+    }
+    for (program, flags, files, null_input) in ROUND_3_DIFFS {
+        let mut args: Vec<String> = vec![String::from("--jq-extensions")];
+        if *null_input {
+            args.push(String::from("-n"));
+        }
+        args.extend(flags.iter().map(|f| String::from(*f)));
+        args.push(String::from(*program));
+        if !null_input {
+            for file in *files {
+                args.push(dir.path().join(file).to_string_lossy().into_owned());
+            }
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (answer, decisions) = yq_both(&args, "")?;
+        assert_eq!(decisions, declined(), "{program}");
+        assert_eq!(answer.exit, 1, "{program}");
+    }
     Ok(())
 }
