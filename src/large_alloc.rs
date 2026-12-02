@@ -450,72 +450,128 @@ pub struct LargeAlloc;
 // `alloc_zeroed` takes only fresh, zero-filled mappings. `realloc` copies the smaller of the two
 // sizes between two live, distinct blocks and frees the old one only once the new one exists.
 unsafe impl GlobalAlloc for LargeAlloc {
+    // Each method's small-block path is one compare and a tail call to `System`, and everything else
+    // is out of line and cold: the methods are called for every allocation the program makes, and a
+    // large body inlined into them made every small call pay its frame (#8061).
+
+    #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if is_mapped(layout.size()) {
-            return map(layout, false);
+        if layout.size() < LARGE {
+            // SAFETY: the caller's contract for `alloc`, passed on unchanged.
+            return unsafe { System.alloc(layout) };
         }
-        // SAFETY: the caller's contract for `alloc`, passed on unchanged.
-        unsafe { System.alloc(layout) }
+        large_alloc(layout, false)
     }
 
+    #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        if is_mapped(layout.size()) {
-            return map(layout, true);
+        if layout.size() < LARGE {
+            // SAFETY: as `alloc`.
+            return unsafe { System.alloc_zeroed(layout) };
         }
-        // SAFETY: as `alloc`.
-        unsafe { System.alloc_zeroed(layout) }
+        large_alloc(layout, true)
     }
 
+    #[inline]
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        if owns_mapped(ptr, layout.size()) {
-            return unmap(ptr, layout.size());
+        if layout.size() < KEPT_BELOW {
+            // SAFETY: a block this small always came from `System`.
+            return unsafe { System.dealloc(ptr, layout) };
         }
-        // SAFETY: a block of this size came from `System`.
-        unsafe { System.dealloc(ptr, layout) }
+        // SAFETY: the caller's contract for `dealloc`.
+        unsafe { large_dealloc(ptr, layout) }
     }
 
+    #[inline]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        let (old_mapped, new_mapped) = (owns_mapped(ptr, layout.size()), is_mapped(new_size));
-        if !old_mapped && !new_mapped {
-            // SAFETY: the caller's contract for `realloc`, passed on unchanged.
+        if layout.size() < KEPT_BELOW && new_size < LARGE {
+            // SAFETY: the caller's contract for `realloc`, passed on unchanged; a block this small
+            // came from `System` and stays there.
             return unsafe { System.realloc(ptr, layout, new_size) };
         }
-        if old_mapped && new_mapped && resize_in_place(ptr, layout.size(), new_size) {
+        // SAFETY: the caller's contract for `realloc`.
+        unsafe { large_realloc(ptr, layout, new_size) }
+    }
+}
+
+/// [`LargeAlloc::alloc`] and `alloc_zeroed` for a block of [`LARGE`] bytes or more.
+#[cold]
+#[inline(never)]
+fn large_alloc(layout: Layout, zeroed: bool) -> *mut u8 {
+    if maps_large() {
+        return map(layout, zeroed);
+    }
+    // SAFETY: a valid, non-zero layout (the caller's).
+    unsafe {
+        if zeroed {
+            System.alloc_zeroed(layout)
+        } else {
+            System.alloc(layout)
+        }
+    }
+}
+
+/// [`LargeAlloc::dealloc`] for a block of [`KEPT_BELOW`] bytes or more.
+///
+/// # Safety
+/// `GlobalAlloc::dealloc`'s contract.
+#[cold]
+#[inline(never)]
+unsafe fn large_dealloc(ptr: *mut u8, layout: Layout) {
+    if owns_mapped(ptr, layout.size()) {
+        return unmap(ptr, layout.size());
+    }
+    // SAFETY: a block not mapped came from `System`.
+    unsafe { System.dealloc(ptr, layout) }
+}
+
+/// [`LargeAlloc::realloc`] for a block that is, or becomes, a mapped one.
+///
+/// # Safety
+/// `GlobalAlloc::realloc`'s contract.
+#[cold]
+#[inline(never)]
+unsafe fn large_realloc(ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+    let (old_mapped, new_mapped) = (owns_mapped(ptr, layout.size()), is_mapped(new_size));
+    if !old_mapped && !new_mapped {
+        // SAFETY: the caller's contract for `realloc`, passed on unchanged.
+        return unsafe { System.realloc(ptr, layout, new_size) };
+    }
+    if old_mapped && new_mapped && resize_in_place(ptr, layout.size(), new_size) {
+        return ptr;
+    }
+    if old_mapped && !new_mapped && new_size >= KEPT_BELOW {
+        // A mapped block cut back a little stays where it is, listed so that it is still returned
+        // here; when the table is full it moves to `System` below.
+        let region = region_len(ptr as usize, layout.size());
+        let pages = mapped_len(new_size).expect("smaller than a size that fit");
+        if region > pages && set_region_len(ptr as usize, region, pages) {
             return ptr;
         }
-        if old_mapped && !new_mapped && new_size >= KEPT_BELOW {
-            // A mapped block cut back a little stays where it is, listed so that it is still
-            // returned here; when the table is full it moves to `System` below.
-            let region = region_len(ptr as usize, layout.size());
-            let pages = mapped_len(new_size).expect("smaller than a size that fit");
-            if region > pages && set_region_len(ptr as usize, region, pages) {
-                return ptr;
-            }
-        }
-        // SAFETY: `realloc`'s contract says `new_size`, rounded up to `layout.align()`, does not
-        // overflow `isize`, so this is a valid layout, and `new_size` is not zero.
-        let new_layout = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
-        // SAFETY: a valid, non-zero layout.
-        let new = unsafe { self.alloc(new_layout) };
-        if new.is_null() {
+    }
+    // SAFETY: `realloc`'s contract says `new_size`, rounded up to `layout.align()`, does not overflow
+    // `isize`, so this is a valid layout, and `new_size` is not zero.
+    let new_layout = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
+    // SAFETY: a valid, non-zero layout.
+    let new = unsafe { LargeAlloc.alloc(new_layout) };
+    if new.is_null() {
+        return new;
+    }
+    if old_mapped && new_mapped {
+        let old_pages = mapped_len(layout.size()).expect("a mapped block's length fit");
+        // A growth (a shrink stayed in place): the old pages move to the new block's start.
+        if old_pages <= mapped_len(new_size).unwrap_or(0) && move_pages(ptr, old_pages, new) {
+            discard(ptr, layout.size());
             return new;
         }
-        if old_mapped && new_mapped {
-            let old_pages = mapped_len(layout.size()).expect("a mapped block's length fit");
-            // A growth (a shrink stayed in place): the old pages move to the new block's start.
-            if old_pages <= mapped_len(new_size).unwrap_or(0) && move_pages(ptr, old_pages, new) {
-                discard(ptr, layout.size());
-                return new;
-            }
-        }
-        // SAFETY: both blocks are live and distinct, each holds at least the smaller size, and the
-        // old block is freed with the layout it was allocated with.
-        unsafe {
-            std::ptr::copy_nonoverlapping(ptr, new, layout.size().min(new_size));
-            self.dealloc(ptr, layout);
-        }
-        new
     }
+    // SAFETY: both blocks are live and distinct, each holds at least the smaller size, and the old
+    // block is freed with the layout it was allocated with.
+    unsafe {
+        std::ptr::copy_nonoverlapping(ptr, new, layout.size().min(new_size));
+        LargeAlloc.dealloc(ptr, layout);
+    }
+    new
 }
 
 #[cfg(test)]
