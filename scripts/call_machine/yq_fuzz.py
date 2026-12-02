@@ -169,11 +169,30 @@ def native(rng, call, depth):
         lambda: f"[{sub()}] | (.[], error(\"e4\"))",
         lambda: f"({sub()}), error(\"e5\")",
         lambda: f"(error(\"e6\"), {sub()})",
+        # Earlier stages the shipped route streams or collects (#8293's re-review): a sub-pipe, an
+        # `as`, an `if`, `select`, `//`, `limit` and a union, each raising after an output.
+        lambda: f"(.[]? | . * 2) | {sub()}",
+        lambda: f"(.[]? as $x | $x * 2) | {sub()}",
+        lambda: f"(if {rng.choice(CONDS)} then .[]? | . * 2 else error(\"e7\") end) | {sub()}",
+        lambda: f"(.[]? | select(true) | . * 2) | {sub()}",
+        lambda: f"((.[]? | . * 2) // 0) | {sub()}",
+        lambda: f"[limit(2; .[]? | . * 2)][] | {sub()}",
+        lambda: f"(.zz // (1, error(\"e8\"))) | {sub()}",
+        lambda: f"({leaf(rng)}, (.[]? | . * 2)) | {sub()}",
+        lambda: f"{sub()} | (.[]? | . * 2)",
+        lambda: f"{sub()} | u",
+        lambda: f"u | {sub()}",
     ]
     return rng.choice(shapes)()
 
 
 def program(rng):
+    # A definition whose body is a union, which the shipped route splices into a pipe it walks.
+    u = rng.choice(['def u: (., error("eu")); ', 'def u: (.[]? | . * 2); ', 'def u: .; '])
+    return u + program_body(rng)
+
+
+def program_body(rng):
     kind = rng.randrange(5)
     if kind == 0:
         # Bounded by a depth parameter.

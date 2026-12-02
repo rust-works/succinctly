@@ -431,14 +431,27 @@ fn a_document_with_more_outputs_than_the_machine_holds_goes_back_7977() -> Resul
 /// stages that raise.
 const R: &str = "def r($d): if $d > 0 then . else r($d + 1) end;";
 
+/// Run a yq program over `input` (`-n` when empty) on both routes, assert they answer alike, and
+/// return the shared stderr and exit status and the machine's decisions.
+fn yq_error(program: &str, input: &str, extra: &[&str]) -> Result<(String, i32, Vec<String>)> {
+    let mut args = vec!["--jq-extensions", "-o", "json", "-I0"];
+    args.extend_from_slice(extra);
+    if input.is_empty() {
+        args.push("-n");
+    }
+    args.push(program);
+    let (answer, decisions) = yq_both(&args, input)?;
+    Ok((answer.stdout + &answer.stderr, answer.exit, decisions))
+}
+
 #[test]
-fn an_earlier_stages_error_comes_before_a_later_stages_7977() -> Result<()> {
-    // yq collects a pipe's stage before the next one runs (`PIPE_EFFECTS_RUN_DEPTH_FIRST` is
-    // false), so an error a stage raises after an output wins over one a later stage raises on
-    // that output: real yq v4.53.3's `(1, error("a")) | error("b")` is `Error: a`. The machine
-    // runs a pipe depth-first, so it takes one only where each stage before the last raises before
-    // its first output; these are declined, and answer as the shipped route does.
-    let programs = [
+fn a_union_at_a_pipes_head_raises_before_the_stages_after_it_7977() -> Result<()> {
+    // The shipped yq route walks a pipe that holds a union over a context list
+    // (`yq_pipe_walks_a_context_list`): the union is materialized before the next stage runs, so an
+    // error it raises after an output wins (real yq v4.53.3's `(1, error("a")) | error("b")` is
+    // `Error: a`). The machine takes such a pipe when the union heads it, call-free, and runs the
+    // union as a leaf that raises before its outputs are used (#8293's review, finding 1).
+    let heads = [
         (
             format!(r#"{R} (1, error("a")) | r(0) | if . == 1 then error("b") else . end"#),
             "",
@@ -449,26 +462,74 @@ fn an_earlier_stages_error_comes_before_a_later_stages_7977() -> Result<()> {
             "- 1\n- x\n",
             "Error: early\n",
         ),
-        (
-            format!(r#"{R} def f(x): x | r(0); [f(1, error("a")) | f(error("b"))]"#),
-            "",
-            "Error: a\n",
-        ),
     ];
-    for (program, input, stderr) in &programs {
-        let mut args = vec!["--jq-extensions", "-o", "json"];
-        if input.is_empty() {
-            args.push("-n");
-        }
-        args.push(program);
-        let (answer, decisions) = yq_both(&args, input)?;
-        assert_eq!(decisions, declined(), "{program}");
-        assert_eq!(
-            (answer.stderr.as_str(), answer.exit),
-            (*stderr, 1),
-            "{program}"
-        );
+    for (program, input, expected) in &heads {
+        let (out, exit, decisions) = yq_error(program, input, &[])?;
+        assert_eq!(decisions, taken(), "{program}");
+        assert_eq!((out.as_str(), exit), (*expected, 1), "{program}");
     }
+    // The route also splices a call's body, or a closure argument, into the pipe it walks:
+    // `x | r(0)` with `x` the union `1, error("a")` is a walk there. The machine cannot see which
+    // argument reaches a closure parameter, and declines.
+    let program = format!(r#"{R} def f(x): x | r(0); [f(1, error("a")) | f(error("b"))]"#);
+    let (out, exit, decisions) = yq_error(&program, "", &[])?;
+    assert_eq!(decisions, declined());
+    assert_eq!((out.as_str(), exit), ("Error: a\n", 1));
+    for program in [
+        format!(
+            r#"{R} def g: (1, error("a")); def h: if . == 1 then error("b") else . end; [g | r(0) | h]"#
+        ),
+        format!(r#"{R} def g: (., error("y")); [.a[] | . * 2 | r(0) | g]"#),
+    ] {
+        let (_, exit, decisions) = yq_error(&program, "a: [1, {}]\n", &[])?;
+        assert_eq!((decisions, exit), (declined(), 1), "{program}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_streamed_stage_hands_each_output_on_before_its_error_7977() -> Result<()> {
+    // A pipe with no list stage is one the shipped yq route streams depth-first, each output of a
+    // stage into the next before the stage goes on, as the machine runs it; a leaf's error then
+    // follows its outputs (#8293's review, finding 2). Real yq collects these stages too
+    // (`(.a[] | (. * 2)) | error("late")` is the multiply error there), so the shipped route
+    // already differs from yq here, which the machine follows.
+    let defs = format!(r#"{R} def fail: error("late");"#);
+    let doc = "a: [1, {}]\n";
+    for stage in [
+        "(.a[] | (. * 2))",
+        "((.a[] | (. * 2)))",
+        r#"(if true then .a[] | (. * 2) else error("x") end)"#,
+        "(if true then .a[] | (. * 2) else 0 end)",
+        "(.a[] as $x | $x * 2)",
+        "(.a | .[] | . * 2)",
+        "((.a[] | (. * 2)) // 0)",
+        "(.a[] | select(true) | . * 2)",
+    ] {
+        let program = format!("{defs} {stage} | fail");
+        let (out, exit, decisions) = yq_error(&program, doc, &[])?;
+        assert_eq!(decisions, taken(), "{program}");
+        assert_eq!((out.as_str(), exit), ("Error: late\n", 1), "{program}");
+    }
+    // A `limit` collected by `[...]` raises its error before its array is handed on, on both
+    // routes.
+    let program = format!("{defs} [limit(2; .a[] | . * 2)][] | fail");
+    let (out, _, decisions) = yq_error(&program, doc, &[])?;
+    assert_eq!(decisions, taken());
+    assert_eq!(out, "Error: cannot multiply !!map with !!int\n");
+    let program = format!(r#"{defs} (.zz // (1, error("a"))) | fail"#);
+    let (out, _, decisions) = yq_error(&program, "", &[])?;
+    assert_eq!(decisions, taken());
+    assert_eq!(out, "Error: late\n");
+    // Several documents, each reported, under `--on-error continue`.
+    let program = format!("{defs} (.a[] | (. * 2)) | fail");
+    let (out, _, decisions) = yq_error(
+        &program,
+        "a: [1, {}]\n---\na: [2, {}]\n",
+        &["--on-error", "continue"],
+    )?;
+    assert_eq!(decisions, taken());
+    assert_eq!(out, "Error: late\nError: late\n");
     Ok(())
 }
 

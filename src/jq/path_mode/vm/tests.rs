@@ -4921,8 +4921,8 @@ fn yq_mode_declines_each_form_whose_rule_the_machine_does_not_follow_7977() {
     // operators (left-major fan-out, the empty-operand table, read-only operands), `//`,
     // `select`, `error`, the consumers that stop early, a builtin over a call (yq's builtins are
     // the shipped evaluator's), a binding of a source that may be empty, a pipe whose later stage
-    // re-emits over an empty context or whose earlier stage can raise after an output, and an
-    // effect anywhere.
+    // re-emits over an empty context or that the shipped route may walk over a context list but
+    // for a call-free union at its head, and an effect anywhere.
     let declined = [
         "f(0) + 1",
         "f(0) == 1",
@@ -4940,9 +4940,12 @@ fn yq_mode_declines_each_form_whose_rule_the_machine_does_not_follow_7977() {
         "f(0) as $x | $x",
         ".a as $x | f(0)",
         "f(0) | 1",
-        // A stage before the last that can raise after an output: yq collects it first.
-        "f(0) | .a",
-        "f(0) | f(0)",
+        // A pipe the shipped route walks over a context list, unless a call-free union heads it,
+        // or whose call splices a list stage in.
+        "(f(0), 1) | .a",
+        "1 | (f(0), 2)",
+        "def g: (1, 2); g | f(0)",
+        "def g(x): x | f(0); g(1)",
         "f(.a)",
         "f(0) | debug",
         "label $out | f(0)",
@@ -4959,6 +4962,9 @@ fn yq_mode_declines_each_form_whose_rule_the_machine_does_not_follow_7977() {
         "f(0)",
         ".a | f(0)",
         "(1, error(\"a\")) | f(0)",
+        "f(0) | .a",
+        "f(0) | f(0)",
+        "(.a[] | . * 2) | f(0)",
         "[f(0)] | length",
         "f(0), 1",
         "[f(0)]",
