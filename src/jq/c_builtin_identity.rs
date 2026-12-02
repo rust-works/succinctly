@@ -134,13 +134,20 @@ fn trim_keeps(
 /// deletion writes through the shared input and copies it. A malformed list
 /// is an error, and an empty path deletes everything (`null`), so neither
 /// keeps the input.
+///
+/// `delpaths_sorted` reads that value with `jv_get`, which answers `null` on a
+/// `null` input only for a string, number or object key: a `null`, boolean or
+/// array key there is `Cannot index null with <kind>`, so such a path keeps
+/// nothing and the call runs (#8300).
 pub(crate) fn delpaths_keeps(input: &OwnedValue, paths: &OwnedValue) -> bool {
     let OwnedValue::Array(paths) = paths else {
         return false;
     };
     paths.iter().all(|path| match path {
         OwnedValue::Array(keys) if keys.len() >= 2 => match (input, &keys[0]) {
-            (OwnedValue::Null, _) => true,
+            (OwnedValue::Null, k) => {
+                k.is_number() || matches!(k, OwnedValue::String(_) | OwnedValue::Object(_))
+            }
             (OwnedValue::Object(map), OwnedValue::String(k)) => {
                 matches!(map.get(k.as_str()), None | Some(OwnedValue::Null))
             }
@@ -313,6 +320,15 @@ mod tests {
         assert_eq!(kept(&Builtin::Debug, &empty, &[]), Some(Kept::Input));
         assert_eq!(kept(&Builtin::ToString, &empty, &[]), None);
         assert!(delpaths_keeps(&OwnedValue::Null, &doc(r#"[["a","b"]]"#)));
+        // #8300: `jv_get` raises on a `null` input for these keys.
+        for key in ["null", "true", "false", "[]", "[1]"] {
+            let paths = doc(&format!(r#"[[{key},"b"]]"#));
+            assert!(!delpaths_keeps(&OwnedValue::Null, &paths), "{key}");
+        }
+        for key in ["0", "1.5", r#""a""#, "{}", r#"{"start":1}"#] {
+            let paths = doc(&format!("[[{key},0]]"));
+            assert!(delpaths_keeps(&OwnedValue::Null, &paths), "{key}");
+        }
         assert!(delpaths_keeps(&doc("[null]"), &doc("[[0,1],[-1,2],[9,0]]")));
         assert!(!delpaths_keeps(&doc("[[1]]"), &doc("[[0,1]]")));
         assert!(!delpaths_keeps(&doc(r#"{"a":1}"#), &doc("[[]]")));
