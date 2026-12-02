@@ -32,9 +32,10 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// The size from which a growing `realloc` takes a fresh block: 1 MiB, well inside the range where
-/// macOS's allocator keeps a moved-out region (the probe's blocks are 32 MiB) and above the sizes
-/// that grow often in an ordinary run.
+/// The size from which a growing `realloc` takes a fresh block: 1 MiB.
+///
+/// Well inside the range where macOS's allocator keeps a moved-out region (the probe's blocks are
+/// 32 MiB), and above the sizes that grow often in an ordinary run.
 pub const LARGE: usize = 1 << 20;
 
 /// Set when `SUCCINCTLY_DEBUG_PLAIN_REALLOC` asks for `System`'s own `realloc`.
