@@ -450,33 +450,38 @@ pub struct LargeAlloc;
 // `alloc_zeroed` takes only fresh, zero-filled mappings. `realloc` copies the smaller of the two
 // sizes between two live, distinct blocks and frees the old one only once the new one exists.
 unsafe impl GlobalAlloc for LargeAlloc {
-    // Each method's small-block path is one compare and a tail call to `System`, and everything else
-    // is out of line and cold: the methods are called for every allocation the program makes, and a
-    // large body inlined into them made every small call pay its frame (#8061).
+    // Each method's common case is a compare or two and a tail call to the C allocator, exactly
+    // what `System` compiles to for an alignment `malloc` already gives, with no stack frame: the
+    // methods run for every allocation the program makes, and a frame set up for the rare paths
+    // cost every small call (the neutral fold was 9% slower on an M4 Pro with it, #8061). The rare
+    // paths (a large block, a larger alignment) are out of line.
 
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if layout.size() < LARGE {
-            // SAFETY: the caller's contract for `alloc`, passed on unchanged.
-            return unsafe { System.alloc(layout) };
+        if layout.size() < LARGE && fits_malloc(layout.align(), layout.size()) {
+            // SAFETY: a non-zero size (the caller's contract), and an alignment `malloc` gives.
+            return unsafe { libc::malloc(layout.size()) }.cast();
         }
-        large_alloc(layout, false)
+        // SAFETY: the caller's contract for `alloc`.
+        unsafe { alloc_slow(layout, false) }
     }
 
     #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        if layout.size() < LARGE {
+        if layout.size() < LARGE && fits_malloc(layout.align(), layout.size()) {
             // SAFETY: as `alloc`.
-            return unsafe { System.alloc_zeroed(layout) };
+            return unsafe { libc::calloc(layout.size(), 1) }.cast();
         }
-        large_alloc(layout, true)
+        // SAFETY: the caller's contract for `alloc_zeroed`.
+        unsafe { alloc_slow(layout, true) }
     }
 
     #[inline]
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         if layout.size() < KEPT_BELOW {
-            // SAFETY: a block this small always came from `System`.
-            return unsafe { System.dealloc(ptr, layout) };
+            // SAFETY: a block this small came from the C allocator (`System` frees every alignment
+            // with `free` too).
+            return unsafe { libc::free(ptr.cast()) };
         }
         // SAFETY: the caller's contract for `dealloc`.
         unsafe { large_dealloc(ptr, layout) }
@@ -484,13 +489,41 @@ unsafe impl GlobalAlloc for LargeAlloc {
 
     #[inline]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if layout.size() < KEPT_BELOW && new_size < LARGE {
-            // SAFETY: the caller's contract for `realloc`, passed on unchanged; a block this small
-            // came from `System` and stays there.
-            return unsafe { System.realloc(ptr, layout, new_size) };
+        if layout.size() < KEPT_BELOW && new_size < LARGE && fits_malloc(layout.align(), new_size) {
+            // SAFETY: a block this small came from the C allocator and stays there; `realloc`
+            // keeps an alignment `malloc` gives.
+            return unsafe { libc::realloc(ptr.cast(), new_size) }.cast();
         }
         // SAFETY: the caller's contract for `realloc`.
         unsafe { large_realloc(ptr, layout, new_size) }
+    }
+}
+
+/// Whether `malloc` of `size` bytes is aligned to `align`: `System`'s own test (`MIN_ALIGN` is 16
+/// on the 64-bit Apple targets).
+#[inline(always)]
+const fn fits_malloc(align: usize, size: usize) -> bool {
+    align <= 16 && align <= size
+}
+
+/// [`LargeAlloc::alloc`] and `alloc_zeroed` past the common case: a block of [`LARGE`] bytes or
+/// more, or an alignment `malloc` does not give.
+///
+/// # Safety
+/// `GlobalAlloc::alloc`'s contract.
+#[cold]
+#[inline(never)]
+unsafe fn alloc_slow(layout: Layout, zeroed: bool) -> *mut u8 {
+    if layout.size() >= LARGE {
+        return large_alloc(layout, zeroed);
+    }
+    // SAFETY: the caller's contract, passed on.
+    unsafe {
+        if zeroed {
+            System.alloc_zeroed(layout)
+        } else {
+            System.alloc(layout)
+        }
     }
 }
 
