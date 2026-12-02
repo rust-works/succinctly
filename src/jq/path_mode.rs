@@ -4955,13 +4955,8 @@ impl<'e> Interp<'e> {
         let [arg] = args else {
             return Err(undefined());
         };
-        let hook = match name {
-            "_sp_hook_sort_by" => Hook::SortBy,
-            "_sp_hook_group_by" => Hook::GroupBy,
-            "_sp_hook_min_by" => Hook::MinBy,
-            "_sp_hook_max_by" => Hook::MaxBy,
-            "_sp_hook_strindices" => Hook::StrIndices,
-            _ => return Err(undefined()),
+        let Some(hook) = Hook::named(name) else {
+            return Err(undefined());
         };
         self.eval(arg, env, input.clone(), reg.sub(), &mut |a, _| match hook {
             Hook::SortBy => sink(sort_by_keys(self.mode, &input, &a, false)?, reg.clone()),
@@ -5778,14 +5773,54 @@ impl FoldInput {
     }
 }
 
-/// The prelude's C helpers ([`Interp::hook`]).
-#[derive(Clone, Copy)]
+/// The prelude's C helpers of one argument ([`Interp::hook`]), which the call machine runs as
+/// [`vm`]'s `Insn::Hook` (#8311).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hook {
     SortBy,
     GroupBy,
     MinBy,
     MaxBy,
     StrIndices,
+}
+
+impl Hook {
+    /// The helper a prelude body calls as `name` (`_sort_by_impl` is `_sp_hook_sort_by`).
+    fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            "_sp_hook_sort_by" => Self::SortBy,
+            "_sp_hook_group_by" => Self::GroupBy,
+            "_sp_hook_min_by" => Self::MinBy,
+            "_sp_hook_max_by" => Self::MaxBy,
+            "_sp_hook_strindices" => Self::StrIndices,
+            _ => return None,
+        })
+    }
+
+    /// The helper over its input and its argument's value, as jq's C function answers: the
+    /// sort, group and min/max helpers keep the input's elements, and `_strindices` is the
+    /// existing evaluator's `indices` of a string in a string.
+    fn over(self, mode: EvalTag, input: &OwnedValue, a: &OwnedValue) -> Result<OwnedValue, Raise> {
+        match self {
+            Self::SortBy => sort_by_keys(mode, input, a, false),
+            Self::GroupBy => sort_by_keys(mode, input, a, true),
+            Self::MinBy => min_max_by(mode, input, a, true),
+            Self::MaxBy => min_max_by(mode, input, a, false),
+            Self::StrIndices => {
+                let call =
+                    Expr::Builtin(Builtin::Indices(Box::new(Expr::tracked_value(a.clone()))));
+                let (outputs, control) = delegate_eval(mode, &call, input);
+                if let Some(control) = control {
+                    return Err(control_raise(control));
+                }
+                match outputs.into_iter().next() {
+                    Some(v) => Ok(v),
+                    // patchcov: coverage tolerate-line reason="unreachable: `indices` of a string in a string answers once"
+                    None => Err(unsupported("_strindices answered nothing")),
+                }
+            }
+        }
+    }
 }
 
 /// `type_error2`: `"<kind> (<dump>) and <kind> (<dump>) <msg>"`.
@@ -5822,11 +5857,26 @@ fn sort_by_keys(
         ));
     }
     let mut order: Vec<usize> = (0..items.len()).collect();
-    super::eval::sort_like_jq(
-        &mut order,
-        |&a, &b| order_in(mode, &ks[a], &ks[b]),
-        |&i| super::eval::value_has_nan(&ks[i]),
-    );
+    // Each key is `[f]`, so its elements are compared in place (`compare_key_arrays`, as the
+    // shipped sort family does), not through the array that holds them (#8311).
+    let slices: Option<Vec<&[OwnedValue]>> = ks
+        .iter()
+        .map(|k| match k {
+            OwnedValue::Array(parts) => Some(&parts[..]),
+            _ => None,
+        })
+        .collect();
+    let has_nan = |&i: &usize| super::eval::value_has_nan(&ks[i]);
+    match (&slices, mode) {
+        (Some(slices), EvalTag::Jq) => super::eval::sort_like_jq(
+            &mut order,
+            |&a, &b| super::eval::compare_key_arrays::<JqSemantics>(slices[a], slices[b]),
+            has_nan,
+        ),
+        _ => {
+            super::eval::sort_like_jq(&mut order, |&a, &b| order_in(mode, &ks[a], &ks[b]), has_nan)
+        }
+    }
     if !group {
         return Ok(OwnedValue::Array(
             order.iter().map(|&i| items[i].clone()).collect(),
@@ -5850,6 +5900,32 @@ fn sort_by_keys(
         groups.push(OwnedValue::Array(current.into()));
     }
     Ok(OwnedValue::Array(groups.into()))
+}
+
+/// `unique` of an array as jq 1.7.1 defines it, `group_by(.) | map(.[0])`: the first element of
+/// each run of equal elements, in order (#8311). Each key `[x]` compares as `x` does, so the
+/// elements are their own keys, compared as `[f]` keys are ([`sort_by_keys`]).
+fn unique_of(mode: EvalTag, items: &[OwnedValue]) -> OwnedValue {
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    let key = |i: usize| core::slice::from_ref(&items[i]);
+    let cmp = |a: usize, b: usize| match mode {
+        EvalTag::Jq => super::eval::compare_key_arrays::<JqSemantics>(key(a), key(b)),
+        EvalTag::Yq => super::eval::compare_key_arrays::<YqSemantics>(key(a), key(b)),
+    };
+    super::eval::sort_like_jq(
+        &mut order,
+        |&a, &b| cmp(a, b),
+        |&i| super::eval::value_has_nan(&items[i]),
+    );
+    let mut out: Vec<OwnedValue> = Vec::new();
+    let mut first: Option<usize> = None;
+    for &i in &order {
+        if first.map_or(true, |k| cmp(k, i) != core::cmp::Ordering::Equal) {
+            first = Some(i);
+            out.push(items[i].clone());
+        }
+    }
+    OwnedValue::Array(out.into())
 }
 
 /// `minmax_by`: the first element with the least key, or the last with the

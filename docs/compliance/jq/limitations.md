@@ -1042,16 +1042,6 @@ It refuses a chain of `+`, `-` or `*` past about 21,840 operands that jq runs, w
 `succinctly yq` keeps the 256-level limit, and so does a library caller that registers no stack budget (`with_stack_budget`), or a small one, where each chain is held to it on its own as before.
 Pinned by `tests/jq_cli/i7435.rs`, whose answers were captured from jq 1.7.1 (or, where jq refuses for one of its own limits, are the ones it gives below that limit).
 
-## A `?//` chain whose keys read its own variables, in a program the call machine declines (#8213)
-
-jq 1.7.1 gives every variable a `?//` chain binds one slot, set to `null` before the first pattern and read by every pattern's computed keys, so `"o" as $x | {"a":"b","b":2} as {a: $x, ($x): $v} ?// $z | [$x,$v,$z]` answers `["b",2,null]`: the key `($x)` reads the `"b"` the same pattern stored, not the outer `"o"`.
-Since #8213 such a program runs on the call machine, which has the slot, and answers as jq does ([ADR-0032](../../adrs/adr-0032.md)'s #8213 amendment).
-A program of that shape the machine declines keeps the shipped evaluators, which bind a pattern by substitution and have no slot, so its key reads the outer binding or `null`.
-Today that is a program that also reaches one of the nine jq 1.7.1 builtins the machine's compiler declines: `sort_by`, `group_by`, `unique`, `unique_by`, `max_by`, `min_by`, `indices`, `index` or `rindex`.
-The list is the compiler's own answer for every name jq 1.7.1 defines, and `the_builtins_the_compiler_declines_8213` (`src/jq/path_mode/vm/tests.rs`) fails when it changes.
-The same program with `| sort_by(.)` appended answers `[null,null,"b"]` where jq 1.7.1 answers `[null,2,"b"]`, and with `| [$v, ($v | [$v] | unique)]` in place of `[$x,$v,$z]` answers `[null,[null]]` where jq answers `[2,[2]]`.
-Pinned by `tests/jq_cli/i8213.rs`.
-
 ## `reduce`/`foreach` and a `?//` in their source or INIT (#3293)
 
 A step error, or a consumer's stop, reaches a `?//` in a fold's SOURCE or INIT as a stop,
@@ -9120,11 +9110,12 @@ This is the repo owner's default for the question the issue raised (report once,
 > The `MAX_EVAL_FRAMES` raise is uncatchable by `?`/`try`/`catch` since #2132 -- see "Every resource cap is uncatchable" below.
 
 > Since #7977's step 6 a jq-mode program that holds a recursive `def` runs on the call machine by default (ADR-0032), whose calls do not use the native stack, so the native-stack floor, `MAX_EVAL_FRAMES` and the costs below do not bound it; its own bounds are in "The call machine's bounds (#7977)" below.
-> This section describes the shipped evaluators, which still run yq mode, every jq-mode program with `SUCCINCTLY_CALL_MACHINE=0`, and the programs the machine declines, among them some builtins, such as `sort_by`, `group_by`, `unique` and `min_by`.
+> This section describes the shipped evaluators, which still run yq mode, every jq-mode program with `SUCCINCTLY_CALL_MACHINE=0`, and the programs the machine declines.
 > Since #7977's step 7 a call to a `def` inside an object constructor, a string interpolation, an index (`.[f]`), a slice or a C builtin's argument no longer sends a program to the shipped evaluator.
 > Since #7977's step 7 the regex builtins (`test`, `match`, `capture`, `scan`, `splits`, `split/2`, `sub`, `gsub`) no longer send a program to the shipped evaluator either.
 > Nor, since #7977's step 7, do `input`, `inputs` and `input_line_number`: the machine reads the input queue through the reads the shipped evaluators make, so a recursive reader such as `def r: input as $x | [$x] + (r? // []); r | length` answers `10000` over 10,000 documents as jq 1.7.1 does, where `SUCCINCTLY_CALL_MACHINE=0` refuses it with `r/0 exceeded maximum recursion depth` at the 6,667th.
 > Since #7977's step 8 the path forms (`path`, `paths`, `getpath`, `del`, `pick`, `tostream`), the assignments, and the builtins jq defines with them (`map_values`, `walk`, `with_entries`, `from_entries`, `INDEX`) no longer send a program to the shipped evaluator either.
+> Since #8311 no jq 1.7.1 builtin does: the last were `sort_by`, `group_by`, `unique`, `unique_by`, `min_by`, `max_by`, `indices`, `index` and `rindex`, and `inside` with an argument that calls a `def`.
 > The list is not exhaustive: `Compiler::leaf` and `declined_anywhere` in `src/jq/path_mode/vm/compile.rs` decide, and `SUCCINCTLY_DEBUG_CALL_MACHINE_LOG=<file>` records `taken` or `declined` for a run.
 
 `succinctly jq` used to substitute a `def`'s body into each call site before evaluating

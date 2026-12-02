@@ -93,7 +93,7 @@ fn the_corpus_matches_jq_on_the_call_machine_7977() -> Result<()> {
     let rows: Vec<serde_json::Value> = serde_json::from_str(&text)?;
     assert_eq!(
         rows.len(),
-        209,
+        217,
         "the corpus of scripts/call_machine/cases.py"
     );
     let dir = tempfile::tempdir()?;
@@ -190,26 +190,29 @@ fn the_machine_is_on_unless_the_switch_is_0_7977() -> Result<()> {
     Ok(())
 }
 
+/// A program with no recursive `def` keeps the shipped route, decided once. `sort_by(d(3))`, which
+/// reaches a C helper with a closure argument, was this test's declined program until #8311 gave
+/// the machine `Insn::Hook`; since then the compiler declines no jq 1.7.1 builtin, and the machine
+/// takes it. jq answers `1` to both.
 #[test]
 fn a_program_the_machine_declines_keeps_the_shipped_route_7977() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    // `sort_by` reaches a C helper with a closure argument, which the machine does not run; jq
-    // answers `1`.
-    let got = run(
-        &[
-            "-n",
+    for (program, route) in [
+        (
             "def d($n): if $n == 0 then . else d($n - 1) end; [3, 1, 2] | sort_by(d(3)) | .[0]",
-        ],
-        Some("1"),
-        dir.path(),
-    )?;
-    assert_eq!(
-        (got.stdout.as_str(), got.exit),
-        ("1\n", 0),
-        "{}",
-        got.stderr
-    );
-    assert_eq!(got.routes(), ["declined"], "{:?}", got.decisions);
+            "taken",
+        ),
+        ("def d: .; [3, 1, 2] | sort_by(d) | .[0]", "declined"),
+    ] {
+        let got = run(&["-n", program], Some("1"), dir.path())?;
+        assert_eq!(
+            (got.stdout.as_str(), got.exit),
+            ("1\n", 0),
+            "{}",
+            got.stderr
+        );
+        assert_eq!(got.routes(), [route], "{program}: {:?}", got.decisions);
+    }
     Ok(())
 }
 

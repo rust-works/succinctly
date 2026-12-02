@@ -178,6 +178,10 @@ pub(super) enum Insn {
     /// `[test, mode, re, in] -> [out]`, `test(re; mode)`'s boolean when `test` is true, the array
     /// of every match otherwise (`f_match`, #7977 step 7).
     MatchImpl,
+    /// `CALL_BUILTIN` of a C function of one argument the prelude's sort builtins and `indices`
+    /// call (`_sort_by_impl`, `_group_by_impl`, `_min_by_impl`, `_max_by_impl`, `_strindices`):
+    /// `[a, in] -> [out]`, its argument's value computed on the machine first (#8311).
+    Hook(Hook),
     /// `CALL_JQ` / `TAIL_CALL_JQ`: `[v1 .. vn, in] -> [out]`. `crossing`: whether the call
     /// crosses a stage on its way from its function's entry ([`Compiler::crossing`], #8060).
     Call {
@@ -271,6 +275,7 @@ impl Insn {
             | Self::GetPath
             | Self::ChainPaths(_)
             | Self::MatchImpl
+            | Self::Hook(_)
             | Self::Call { .. }
             | Self::TailJump { .. }
             | Self::Ret
@@ -334,6 +339,7 @@ pub(super) fn insn_name(insn: &Insn) -> &'static str {
         Insn::GetPath => "GetPath",
         Insn::ChainPaths(_) => "ChainPaths",
         Insn::MatchImpl => "MatchImpl",
+        Insn::Hook(_) => "Hook",
         Insn::Call { .. } => "Call",
         Insn::TailJump { .. } => "TailJump",
         Insn::Ret => "Ret",
@@ -427,6 +433,22 @@ pub(super) struct LeafCode {
     /// ([`super::DocNodes::eval_alone`]), rather than promoted and written out for the bridge to
     /// index again.
     pub path: bool,
+    /// A native sort builtin alone ([`native_sort`], #8311): over a node of the document it runs
+    /// as [`Self::path`] says, and over a value as [`SortLeaf`] says, where the existing evaluator
+    /// would write the value out and index it again first (the bridge).
+    pub sorts: Option<SortLeaf>,
+}
+
+/// How a native sort leaf runs over a value ([`LeafCode::sorts`]): `unique` of an array is
+/// `path_mode::unique_of`; a closure builtin computes its keys, `[.[] | [f]]`, on
+/// `Interp::eval` (one leaf: no call, no prelude builtin) and runs its helper on them
+/// ([`Insn::Hook`]'s), `unique_by` keeping each group's first element.
+pub(super) struct SortLeaf {
+    /// The keys, `None` for `unique`.
+    pub keys: Option<Expr>,
+    pub hook: Hook,
+    /// `unique_by`: the first element of each group.
+    pub firsts: bool,
 }
 
 /// A compiled program. It owns everything it holds and nothing in it changes while it runs (a
@@ -1046,9 +1068,65 @@ fn needs_the_machine(e: &Expr) -> bool {
 fn collects_native(inner: &Expr) -> bool {
     match inner {
         Expr::Paren(inner) => collects_native(inner),
-        Expr::Builtin(b) => native_regex(b) || native_path(b, true),
+        Expr::Builtin(b) => native_regex(b) || native_path(b, true) || native_sort(b, true),
         _ => false,
     }
+}
+
+/// Whether the sort builtin `b` (#8311) runs as one native leaf, on the existing evaluator's own
+/// implementation, as `SUCCINCTLY_CALL_MACHINE=0` runs it: `unique` always, and `sort_by`,
+/// `group_by`, `unique_by`, `min_by`, `max_by`, `indices`, `index` and `rindex` when their argument
+/// holds nothing only the machine runs ([`needs_the_machine`]). The first five collect their
+/// closure (jq's `map([f])`), so each answers once or raises, every key computed first. The last
+/// three take a `$` argument, one run of the builtin per output of it, so they do only where the
+/// argument answers at most once by its form ([`at_most_once`]) or every output is taken
+/// (`collected`), as a leaf runs to its end before its first output is used. Otherwise the prelude
+/// body runs, its C function an [`Insn::Hook`] over the key array the machine computed.
+fn native_sort(b: &Builtin, collected: bool) -> bool {
+    use Builtin as B;
+    let free = |arg: &Expr| !any_subexpr(arg, &mut needs_the_machine);
+    match b {
+        B::Unique => true,
+        B::SortBy(f) | B::GroupBy(f) | B::UniqueBy(f) | B::MinBy(f) | B::MaxBy(f) => free(f),
+        B::Indices(i) | B::Index(i) | B::Rindex(i) => (collected || at_most_once(i)) && free(i),
+        _ => false,
+    }
+}
+
+/// How the native leaf `e` runs over a value when it is a sort builtin alone ([`SortLeaf`]):
+/// `unique`, or a closure builtin whose keys are one leaf under `rule`.
+fn sort_leaf(e: &Expr, rule: Rule) -> Option<SortLeaf> {
+    use Builtin as B;
+    let (f, hook, firsts) = match e {
+        Expr::Builtin(B::Unique) => {
+            return Some(SortLeaf {
+                keys: None,
+                hook: Hook::GroupBy,
+                firsts: true,
+            })
+        }
+        Expr::Builtin(B::SortBy(f)) => (f, Hook::SortBy, false),
+        Expr::Builtin(B::GroupBy(f)) => (f, Hook::GroupBy, false),
+        Expr::Builtin(B::UniqueBy(f)) => (f, Hook::GroupBy, true),
+        Expr::Builtin(B::MinBy(f)) => (f, Hook::MinBy, false),
+        Expr::Builtin(B::MaxBy(f)) => (f, Hook::MaxBy, false),
+        _ => return None,
+    };
+    let keys = keys_of(f);
+    is_leaf(&keys, rule).then_some(SortLeaf {
+        keys: Some(keys),
+        hook,
+        firsts,
+    })
+}
+
+/// `map([f])` as jq defines `map` (`[.[] | f]`), the keys jq's `sort_by(f)` and `group_by(f)` hand
+/// their C helpers (#8311).
+fn keys_of(f: &Expr) -> Expr {
+    Expr::Array(Box::new(Expr::pipe(alloc::vec![
+        Expr::Iterate,
+        Expr::Array(Box::new(f.clone())),
+    ])))
 }
 
 /// Whether `e`, a native leaf's expression, runs over a node on a run over a document (#8296):
@@ -1063,6 +1141,9 @@ fn over_node(e: &Expr) -> bool {
     use Builtin as B;
     match e {
         Expr::Paren(inner) | Expr::Array(inner) => over_node(inner),
+        // A sort chain ([`Compiler::sort_chain`]): the shipped evaluator over the node runs it
+        // whole, the stages after the sort over its cursors, as `SUCCINCTLY_CALL_MACHINE=0` does.
+        Expr::Pipe(stages) => stages.first().is_some_and(over_node),
         Expr::Reduce { input, .. } => matches!(
             strip(input),
             Expr::Builtin(B::Paths | B::PathsFilter(_) | B::LeafPaths)
@@ -1076,6 +1157,17 @@ fn over_node(e: &Expr) -> bool {
                 | B::ToEntries
                 | B::FromEntries
                 | B::WithEntries(_)
+                // The sort builtins (#8311), which build from their input's elements, and
+                // `indices`, `index` and `rindex`, which read it.
+                | B::SortBy(_)
+                | B::GroupBy(_)
+                | B::Unique
+                | B::UniqueBy(_)
+                | B::MinBy(_)
+                | B::MaxBy(_)
+                | B::Indices(_)
+                | B::Index(_)
+                | B::Rindex(_)
         ),
         _ => false,
     }
@@ -1864,6 +1956,11 @@ impl<'e> Compiler<'_, 'e> {
                     | Expr::Index { key: None, .. }
                     | Expr::Builtin(Builtin::Type | Builtin::Length)
             );
+        let sorting = if native && !self.staged {
+            sort_leaf(&e, self.rule())
+        } else {
+            None
+        };
         self.code.leaves.push(LeafCode {
             expr: e,
             vars,
@@ -1873,6 +1970,7 @@ impl<'e> Compiler<'_, 'e> {
             single,
             shipped: self.staged,
             path,
+            sorts: sorting,
         });
         let k = (self.code.leaves.len() - 1) as u32;
         self.emit(Insn::Leaf(k));
@@ -2259,7 +2357,7 @@ impl<'e> Compiler<'_, 'e> {
     /// Whether the builtin `b`, reached on its own (not collected), runs as one native leaf
     /// ([`native_regex`], [`native_path`]) in this pass.
     fn native_builtin(&self, b: &Builtin) -> bool {
-        !self.paths && (native_regex(b) || native_path(b, false))
+        !self.paths && (native_regex(b) || native_path(b, false) || native_sort(b, false))
     }
 
     /// Compile `e`: `[in] -> [out]`, or a backtrack.
@@ -2285,6 +2383,10 @@ impl<'e> Compiler<'_, 'e> {
             Expr::Pipe(stages) => {
                 let last = stages.len().saturating_sub(1);
                 for (i, s) in stages.iter().enumerate() {
+                    if i < last && self.sort_chain(s, &stages[i + 1..]) {
+                        self.leaf_code_over(Expr::pipe(stages[i..].to_vec()), &[], true)?;
+                        break;
+                    }
                     self.expr(s)?;
                     if i < last {
                         self.settle_bounded(s);
@@ -2593,6 +2695,12 @@ impl<'e> Compiler<'_, 'e> {
                     {
                         self.match_impl(args)?;
                     }
+                    None if args.len() == 1 && self.code.funcs[self.cur as usize].prelude => {
+                        match Hook::named(name) {
+                            Some(hook) => self.hook(hook, &args[0])?,
+                            None => self.prelude_call(name, &[&args[0]])?,
+                        }
+                    }
                     None => {
                         let args: Vec<&'e Expr> = args.iter().collect();
                         self.prelude_call(name, &args)?;
@@ -2637,6 +2745,17 @@ impl<'e> Compiler<'_, 'e> {
                 self.last_uses(var, s, body);
                 self.expr(body)?;
                 self.scope.pop();
+            }
+            // `inside(xs)`, which the parser binds as `xs as $v | inside($v)` (#7474): jq's
+            // definition takes a closure (`. as $x | xs | contains($x)`), as `Interp` runs it
+            // (#7843). One that a leaf may hold is one; otherwise its prelude body runs, so an
+            // `xs` that calls a `def` is taken too (#8311).
+            Expr::As {
+                expr: source,
+                var,
+                body,
+            } if is_bound_inside(var, body) && !is_leaf(e, self.rule()) => {
+                self.prelude_call("_sp_inside", &[source])?;
             }
             Expr::AsPattern {
                 expr: source,
@@ -2754,6 +2873,27 @@ impl<'e> Compiler<'_, 'e> {
             }
             Expr::Builtin(Builtin::InputLineNumber) => {
                 self.emit(Insn::InputLineNumber);
+            }
+            // `sort_by(f)` and `group_by(f)` answer every element of their input: their keys,
+            // `map([f])`, are one leaf, which reads a node of the document through its index, and
+            // the helper sorts the input's own elements (#8311). As one native leaf over the node
+            // the shipped evaluator sorted the node's cursors, and its output was then decoded
+            // whole from them; over a value, written out and indexed again for the existing
+            // evaluator (the bridge).
+            Expr::Builtin(b @ (Builtin::SortBy(f) | Builtin::GroupBy(f)))
+                if self.native_builtin(b) && self.keys_leaf(f) =>
+            {
+                let hook = if matches!(b, Builtin::SortBy(_)) {
+                    Hook::SortBy
+                } else {
+                    Hook::GroupBy
+                };
+                self.emit(Insn::Dup);
+                self.subexp_begin();
+                self.leaf_over(keys_of(f), &[])?;
+                self.subexp_end();
+                self.emit(Insn::Swap);
+                self.emit(Insn::Hook(hook));
             }
             Expr::Builtin(b) if self.native_builtin(b) => {
                 self.leaf_code(e, true)?;
@@ -2950,6 +3090,45 @@ impl<'e> Compiler<'_, 'e> {
             self.emit(Insn::Swap);
         }
         self.emit(Insn::MatchImpl);
+        Ok(())
+    }
+
+    /// Whether `sort`, a stage of a pipe, and `rest`, the stages after it, run as one native leaf
+    /// (#8311): `sort` is `sort_by(f)` or `group_by(f)` that runs natively ([`native_sort`]), and
+    /// every stage of `rest` holds nothing only the machine runs ([`needs_the_machine`]) and no path
+    /// form, and answers at most once by its form ([`at_most_once`]). Such a builtin answers every element of
+    /// its input, which the machine would materialize from the document to hold the output, where
+    /// the shipped evaluator sorts the node's cursors and the stages after it read only what they
+    /// use (`sort_by(.age) | .[0].id`), as `SUCCINCTLY_CALL_MACHINE=0` runs them ([`over_node`]).
+    /// The chain answers at most once, so running it to its end first changes nothing.
+    fn sort_chain(&self, sort: &Expr, rest: &[Expr]) -> bool {
+        let sorts = matches!(
+            sort,
+            Expr::Builtin(b @ (Builtin::SortBy(_) | Builtin::GroupBy(_))) if self.native_builtin(b)
+        );
+        sorts
+            && !self.staged
+            && rest.iter().all(|stage| {
+                at_most_once(stage)
+                    && !any_subexpr(stage, &mut needs_the_machine)
+                    && !any_subexpr(stage, &mut is_path_form)
+            })
+    }
+
+    /// Whether `map([f])`, the keys of `sort_by(f)` or `group_by(f)`, is one leaf ([`keys_of`]).
+    fn keys_leaf(&self, f: &Expr) -> bool {
+        is_leaf(&keys_of(f), self.rule())
+    }
+
+    /// A C function of one argument a prelude body calls ([`Insn::Hook`], #8311): its argument a
+    /// subexp on the input, then the function over its value, as jq's `CALL_BUILTIN` runs
+    /// `_sort_by_impl(map([f]))`: every key is computed, `f`'s effects and errors in element
+    /// order, before the sort runs.
+    fn hook(&mut self, hook: Hook, arg: &'e Expr) -> C {
+        self.emit(Insn::Dup);
+        self.subexp(arg)?;
+        self.emit(Insn::Swap);
+        self.emit(Insn::Hook(hook));
         Ok(())
     }
 
