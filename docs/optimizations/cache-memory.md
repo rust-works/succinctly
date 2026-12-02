@@ -343,13 +343,14 @@ B-tree:      B keys per node = B comparisons per cache line
 4. **Grow a large block by a fresh allocation on macOS** (#8061): `Vec` grows by `realloc`, and macOS's
    allocator keeps the region a large `realloc` moved out of resident without handing it out again. A program
    that built and dropped a 1M-element array once per output (`range(100) | [range(1e6)] | length`) peaked at
-   1,968 MB where jq 1.7.1 stays at 52 MB; `heap` counted 34 MB live and `vmmap` 1.9 GB in 64
+   1,964 MB on an M4 Pro (69 MB now) where jq 1.7.1 stays near 50 MB; `heap` counted 34 MB live and `vmmap` 1.9 GB in 64
    `MALLOC_LARGE (empty)` regions. A libc-only probe (grow a buffer to 32 MiB by doubling, 40 times) peaks at
    1,294 MB with `realloc` and 77 MB with malloc + copy + free; Linux's glibc stays flat either way. The binary's
    macOS allocator (`src/bin/succinctly/large_realloc.rs`) therefore grows a block of 1 MiB or more by a fresh
    allocation, a copy and a free, as jq's `jvp_array_write` does. The trade-off: while a block grows, the old and
-   the new one are both live, so one such array alone peaks at 71 MB instead of 41 MB, and each growth copies the
-   block (the copies add up to about its final size). `SUCCINCTLY_DEBUG_PLAIN_REALLOC=1` turns it off for an A/B.
+   the new one are both live, so one such array alone peaks at 69 MB instead of 39 MB (M4 Pro), and each growth
+   copies the block (the copies add up to about its final size); wall time was unchanged within noise outside
+   large growth on the M4 Pro. `SUCCINCTLY_DEBUG_PLAIN_REALLOC=1` turns it off for an A/B.
 
 ---
 
