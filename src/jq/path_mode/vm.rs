@@ -1361,10 +1361,10 @@ impl Compiled {
     }
 
     /// Whether the program can run over a document read through its index ([`run_over`], #7977
-    /// step 9): whether it reaches no path form ([`Code::paths`]). A path form can ask a value's
-    /// identity (`jv_identical`), which a node read twice, or a node and the value promoted from
-    /// it, would not answer as jq's one tree does, so such a program materializes its document as
-    /// before.
+    /// step 9): whether it reaches no path form the machine runs ([`Code::paths`]). A path form can
+    /// ask a value's identity (`jv_identical`), which a node read twice, or a node and the value
+    /// promoted from it, would not answer as jq's one tree does, so such a program materializes
+    /// its document as before. One a native leaf runs is the shipped evaluator's (#8296).
     pub(super) fn reads_documents(&self) -> bool {
         !self.code.paths || self.code.keeps_nodes
     }
@@ -3220,6 +3220,11 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 } else if leaf.shipped {
                     // yq mode: the shipped evaluator over the node, as the shipped route runs it.
                     return self.doc_leaf(k, node, pc);
+                } else if leaf.path && !self.switched()? {
+                    // A native path builtin over a node runs on the shipped evaluator over the
+                    // node (#8296), which builds what it reads as `SUCCINCTLY_CALL_MACHINE=0`
+                    // does; promoted first, the bridge wrote the value out and indexed it again.
+                    return self.doc_leaf(k, node, pc);
                 } else if leaf.native || leaf.slices || self.switched()? {
                     self.node_owned(node)?
                 } else if leaf.single {
@@ -3293,7 +3298,9 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
     /// A leaf run over a node of the document (#7977 step 9): the shipped evaluator runs it on the
     /// node through the index ([`DocNodes::eval`]), its free variables bound around it, promoted
     /// first ([`Vm::promote_vars`]). Its outputs are nodes where it answers nodes, and are taken
-    /// up as an `Interp` leaf's are.
+    /// up as an `Interp` leaf's are. A native path leaf runs here too (#8296), as
+    /// `SUCCINCTLY_CALL_MACHINE=0` runs it over the node: one that builds from its input with the
+    /// run's memo set aside ([`DocNodes::eval_alone`], [`compile::LeafCode::alone`]).
     #[cold]
     #[inline(never)]
     fn doc_leaf(&mut self, k: u32, node: usize, pc: usize) -> Result<Flow, Raise> {
@@ -3304,9 +3311,19 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             return Err(unsupported("a node without its document"));
         };
         self.promote_vars(&leaf.vars)?;
+        // A run over a document asks no identity (`Compiled::reads_documents`), so a native leaf's
+        // outputs need none of their own (`promote_native`).
+        debug_assert!(!leaf.native || !code.identities);
+        let eval = |body: &Expr, out: &mut Vec<DocVal>| {
+            if leaf.path {
+                doc.eval_alone(body, node, out)
+            } else {
+                doc.eval(body, node, out)
+            }
+        };
         let mut out = Vec::new();
         let end = if leaf.vars.is_empty() {
-            doc.eval(&leaf.expr, node, &mut out)
+            eval(&leaf.expr, &mut out)
         } else {
             // Bound as `delegate_bound` binds a regex leaf's: each variable an `as` around the
             // leaf, the outermost first, which the shipped evaluator substitutes.
@@ -3323,7 +3340,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                     body: Box::new(body),
                 };
             }
-            doc.eval(&body, node, &mut out)
+            eval(&body, &mut out)
         };
         self.check_clock()?;
         if code.keeps_nodes

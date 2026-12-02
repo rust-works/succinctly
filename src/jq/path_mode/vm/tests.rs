@@ -5134,3 +5134,114 @@ fn an_unbound_variable_is_a_backtrack_in_yq_mode_7977() {
         .iter()
         .any(|insn| matches!(insn, Insn::Backtrack)));
 }
+
+/// What `filter` compiles to, for #8296's tests: whether the program reaches a path form the
+/// machine runs ([`compile::Code::paths`], which materializes its document), and how many of its
+/// native leaves run over a node ([`compile::LeafCode::path`]).
+fn doc_code(filter: &str) -> (bool, usize) {
+    with_prelude(|prelude| {
+        let it = Interp::new(prelude);
+        let code = compile::compile(&it, &program(filter)).expect("compiles");
+        (
+            code.paths,
+            code.leaves.iter().filter(|leaf| leaf.path).count(),
+        )
+    })
+}
+
+/// #8296: a path form a native leaf runs over a node is the shipped evaluator's
+/// (`compile::over_node`), so a program whose every path form is one reads its document through
+/// the index, as `SUCCINCTLY_CALL_MACHINE=0` reads it, and the leaf runs on the shipped evaluator
+/// over the node: promoted first, the leaf's input was written out and indexed again
+/// (`eval_owned_input_bridge`), 12-35% of `walk`'s and `[tostream]`'s run. Each row answers over
+/// the document as over its materialized copy. A path form the machine runs itself (an `|=`, a
+/// call in the closure, which runs the prelude body), a path generator alone and `del` (whose
+/// bridge beat the shipped route) still materialize the document.
+#[test]
+fn a_program_whose_path_forms_are_native_leaves_reads_its_document_8296() {
+    const R: &str = "def r: if false then r else . end; ";
+    for (body, reads) in [
+        (
+            "walk(if type == \"number\" then . + 1 else . end) | r",
+            true,
+        ),
+        ("[tostream] | r", true),
+        ("pick(.a[1].b) | r", true),
+        (".b | map_values(type) | r", true),
+        (".b | to_entries | r", true),
+        (".b | with_entries(.value |= tostring) | r", true),
+        ("[.a[] | walk(.)?] | r", true),
+        (".b | [tostream] | length | r", true),
+        (
+            ". as $v | reduce paths(type == \"number\") as $p (.; setpath($p; 0)) | r",
+            true,
+        ),
+        ("reduce leaf_paths as $p ([]; . + [$p | length]) | r", true),
+        ("walk(.) | .a, .n | r", true),
+        // A path form the machine runs: the document is materialized, as before.
+        ("walk(.) | .n |= r", false),
+        ("walk(r)", false),
+        ("[paths(r | true)]", false),
+        ("reduce paths as $p (.; setpath($p; r))", false),
+        ("[path(.a[0])] | r", false),
+        ("[paths] | r", false),
+        ("[paths(type == \"number\")] | r", false),
+        ("[leaf_paths] | r", false),
+        ("del(.a[0], .s) | r", false),
+        ("walk(.) | [paths] | r", false),
+        // `fromstream`'s prelude body runs `getpath` and `setpath` on the machine.
+        ("[.b | tostream] as $s | fromstream($s[]) | r", false),
+    ] {
+        let filter = format!("{R}{body}");
+        let (paths, over) = doc_code(&filter);
+        assert_eq!(!paths, reads, "{filter}");
+        assert!(!reads || over > 0, "{filter}: no leaf over a node");
+        let owned = over_owned(&filter, DOCUMENT);
+        match over_document(&filter, DOCUMENT) {
+            Some(read) => assert_eq!(read, owned, "{filter}"),
+            None => assert!(!reads, "{filter}: not read through the index"),
+        }
+    }
+}
+
+/// A `reduce` over a native path generator whose patterns, init and update hold nothing only the
+/// machine runs is one native leaf (#8296): the shipped evaluator folds each path as `paths(f)`
+/// produces it (#987), where the machine took every path collected first, which the 7950X paid
+/// for at 10 MB. One whose update calls a `def` folds on the machine over the generator's native
+/// leaf, as before. Both answer as jq 1.7.1 does.
+#[test]
+fn a_fold_over_a_path_generator_is_one_native_leaf_8296() {
+    const R: &str = "def r: if false then r else . end; ";
+    for (filter, want, whole) in [
+        (
+            r#"{"a":[1,{"b":2}],"c":"x"} | reduce paths(type == "number") as $p (.; setpath($p; 0))"#,
+            &[r#"{"a":[0,{"b":0}],"c":"x"}"#][..],
+            true,
+        ),
+        (
+            r#"{"a":[1,{"b":2}],"c":"x"} | reduce paths(type == "number") as $p (.; setpath($p; r))"#,
+            &[
+                r#"{"a":[{"a":[1,{"b":2}],"c":"x"},{"b":{"a":[{"a":[1,{"b":2}],"c":"x"},{"b":2}],"c":"x"}}],"c":"x"}"#,
+            ][..],
+            false,
+        ),
+        ("[1,[2]] | reduce paths as [$h] (0; . + $h)", &["2"], true),
+        (
+            r#"[1,[2]] | try reduce paths as $p (0; if . > 1 then error("e") else . + 1 end) catch ."#,
+            &[r#""e""#],
+            true,
+        ),
+    ] {
+        let filter = format!("{R}{filter}");
+        assert_eq!(machine(&filter), ok(want), "{filter}");
+        let program = program(&filter);
+        let folds_on_machine = with_prelude(|prelude| {
+            let it = Interp::new(prelude);
+            let code = compile::compile(&it, &program).expect("compiles");
+            code.leaves
+                .iter()
+                .all(|leaf| !matches!(leaf.expr, Expr::Reduce { .. }))
+        });
+        assert_eq!(folds_on_machine, !whole, "{filter}");
+    }
+}

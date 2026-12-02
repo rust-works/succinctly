@@ -2461,6 +2461,11 @@ pub(crate) trait DocNodes {
     /// `expr`, a call-free leaf (or `.[]`, `.k`, `.[n]`), run by the shipped evaluator on `node`:
     /// its outputs pushed onto `out`, nodes where it answers nodes, and the escape that ended it.
     fn eval(&self, expr: &Expr, node: usize, out: &mut Vec<DocVal>) -> Option<Control>;
+    /// [`Self::eval`] of a native path builtin (#8296), with nothing it materializes of the
+    /// document remembered ([`Self::begin`]): it builds what it reads as the shipped route does,
+    /// a tree of its own that `walk` and `tostream` consume as they go, where a tree the run
+    /// remembered is shared, and `walk` wrote it out and indexed it again rather than copy it.
+    fn eval_alone(&self, expr: &Expr, node: usize, out: &mut Vec<DocVal>) -> Option<Control>;
     /// `EACH` over an array node one element at a time (#8251's review): the node's first
     /// element, when it is an array whose first element the shipped `.[]` hands out without
     /// raising; `None` leaves the node to [`Self::eval`]'s `.[]`, which collects every element.
@@ -2550,7 +2555,8 @@ pub(crate) fn read_limit(nodes: usize) -> usize {
 /// [`Route::Interpreter`], handing each output to `on_value` until it answers `false`. The escape
 /// that ended the run, if any, is the shipped evaluator's `Control`.
 ///
-/// On the call machine, a program that reaches no path form (`vm::Compiled::reads_documents`)
+/// On the call machine, a program that reaches no path form the machine runs, rather than a
+/// native leaf (`vm::Compiled::reads_documents`, #8296),
 /// runs over a document of [`DOCUMENT_NODES`] nodes or more itself (#7977 step 9): its input is
 /// the root node, and nothing of the document is materialized but what an operator, a
 /// constructor, a write or an `Interp` leaf reads, a leaf over a node running on the shipped
