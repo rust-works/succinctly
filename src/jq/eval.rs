@@ -91510,6 +91510,18 @@ pub(crate) fn owned_door_fork<S: EvalSemantics>(
 /// takes only an `R` with one output, an array constructor or a settled value, for which the two
 /// orders are the same; a `reduce` (which keeps the last answer) and `until`/`while` (which fork on
 /// all of them) take any.
+/// Whether `expr` holds an `as` binding's marker ([`Expr::TrackedVar`] other than a fold's
+/// `fold_share` one, which stands for its value as the literal it replaced did, #5540): a marker
+/// whose node a path or a write inside the operand may ask after, which [`owned_append_step`]
+/// leaves to the evaluator rather than run the operand apart from the state it was proven against.
+fn holds_bound_marker(expr: &Expr) -> bool {
+    use crate::jq::walk::{search_subexpr, Visit};
+    search_subexpr(expr, &mut |e| match e {
+        Expr::TrackedVar(marker) if !marker.fold_share => Visit::Found,
+        _ => Visit::Descend,
+    })
+}
+
 #[inline(never)]
 fn owned_append_step<S: EvalSemantics>(
     expr: &Expr,
@@ -91537,6 +91549,7 @@ fn owned_append_step<S: EvalSemantics>(
             OwnedValue::Array(_) | OwnedValue::Object(_) | OwnedValue::String(_)
         )
         || super::eval_generic::embed_table_active()
+        || holds_bound_marker(right)
     {
         return Err(state);
     }
