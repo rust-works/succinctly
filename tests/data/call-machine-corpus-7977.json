@@ -2707,5 +2707,108 @@
   "stdout": "[[\"a\"],1]\n{\"a\":{\"b\":1}}\n[[\"a\"],2]\n{\"a\":2}\n[[\"a\"],4]\n{\"c\":4}\n",
   "stderr": "jq: error (at <stdin>:3): Cannot index array with string \"a\"\n",
   "exit": 0
+ },
+ {
+  "id": "sort_native",
+  "args": [
+   "-c",
+   "-n"
+  ],
+  "filter": "def d($n): if $n <= 0 then . else d($n - 1) end; [{\"a\":2,\"b\":1},{\"a\":1,\"b\":2},{\"a\":2,\"b\":0}] | sort_by(.a), group_by(.a), unique_by(.a), min_by(.a), max_by(.a), ([.[].a] | unique)",
+  "route": "take",
+  "stdin": null,
+  "stdout": "[{\"a\":1,\"b\":2},{\"a\":2,\"b\":1},{\"a\":2,\"b\":0}]\n[[{\"a\":1,\"b\":2}],[{\"a\":2,\"b\":1},{\"a\":2,\"b\":0}]]\n[{\"a\":1,\"b\":2},{\"a\":2,\"b\":1}]\n{\"a\":1,\"b\":2}\n{\"a\":2,\"b\":0}\n[1,2]\n",
+  "stderr": "",
+  "exit": 0
+ },
+ {
+  "id": "sort_calls",
+  "args": [
+   "-c",
+   "-n"
+  ],
+  "filter": "def d($n): if $n <= 0 then . else d($n - 1) end; [{\"a\":2,\"b\":1},{\"a\":1,\"b\":2},{\"a\":2,\"b\":0}] | sort_by(d(1) | .a, -.b), group_by(d(1) | .a), unique_by(d(2) | .a), min_by(d(1) | .a), max_by(d(1) | .a)",
+  "route": "take",
+  "stdin": null,
+  "stdout": "[{\"a\":1,\"b\":2},{\"a\":2,\"b\":1},{\"a\":2,\"b\":0}]\n[[{\"a\":1,\"b\":2}],[{\"a\":2,\"b\":1},{\"a\":2,\"b\":0}]]\n[{\"a\":1,\"b\":2},{\"a\":2,\"b\":1}]\n{\"a\":1,\"b\":2}\n{\"a\":2,\"b\":0}\n",
+  "stderr": "",
+  "exit": 0
+ },
+ {
+  "id": "sort_effects",
+  "args": [
+   "-c",
+   "-n"
+  ],
+  "filter": "def d($n): if $n <= 0 then . else d($n - 1) end; [3, 1, 2] | sort_by(debug), (try group_by(if . == 1 then error(\"one\") else stderr end) catch .)",
+  "route": "take",
+  "stdin": null,
+  "stdout": "[1,2,3]\n\"one\"\n",
+  "stderr": "[\"DEBUG:\",3]\n[\"DEBUG:\",1]\n[\"DEBUG:\",2]\n3",
+  "exit": 0
+ },
+ {
+  "id": "sort_errors",
+  "args": [
+   "-c",
+   "-n"
+  ],
+  "filter": "def d($n): if $n <= 0 then . else d($n - 1) end; [(null, {\"a\":1}, \"ab\") | try sort_by(d(0)) catch ., try min_by(d(0)) catch ., try unique catch .]",
+  "route": "take",
+  "stdin": null,
+  "stdout": "[\"Cannot iterate over null (null)\",\"Cannot iterate over null (null)\",\"Cannot iterate over null (null)\",\"object ({\\\"a\\\":1}) and array ([[1]]) cannot be sorted, as they are not both arrays\",\"object ({\\\"a\\\":1}) and array ([[1]]) cannot be iterated over\",\"object ({\\\"a\\\":1}) and array ([[1]]) cannot be sorted, as they are not both arrays\",\"Cannot iterate over string (\\\"ab\\\")\",\"Cannot iterate over string (\\\"ab\\\")\",\"Cannot iterate over string (\\\"ab\\\")\"]\n",
+  "stderr": "",
+  "exit": 0
+ },
+ {
+  "id": "sort_tree_16",
+  "args": [
+   "-c",
+   "-n"
+  ],
+  "filter": "def t($n): if $n <= 0 then ([2, 1] | sort_by(-.) | .[0]) else t($n-1) + t($n-1) end; t(16)",
+  "route": "take",
+  "stdin": null,
+  "stdout": "131072\n",
+  "stderr": "",
+  "exit": 0
+ },
+ {
+  "id": "indices_forms",
+  "args": [
+   "-c",
+   "-n"
+  ],
+  "filter": "def d($n): if $n <= 0 then . else d($n - 1) end; \"a,b, cd, b\" | [indices(\", \"), index(d(0) | \", \"), rindex(d(1) | \"b\"), indices(\"\"), ([1,2,1] | indices(d(0) | 1), indices([2,1]))], (null | index(\"a\"))",
+  "route": "take",
+  "stdin": null,
+  "stdout": "[[3,7],3,9,[],[0,2],[1]]\nnull\n",
+  "stderr": "",
+  "exit": 0
+ },
+ {
+  "id": "indices_stdin_docs",
+  "args": [
+   "-c"
+  ],
+  "filter": "def d($n): if $n <= 0 then . else d($n - 1) end; [sort_by(d(0) | .a), indices(d(0) | {\"a\":1})]",
+  "route": "take",
+  "stdin": "[{\"a\":2},{\"a\":1}]\n[{\"a\":1}]\n",
+  "stdout": "[[{\"a\":1},{\"a\":2}],[1]]\n[[{\"a\":1}],[0]]\n",
+  "stderr": "",
+  "exit": 0
+ },
+ {
+  "id": "inside_calls",
+  "args": [
+   "-c",
+   "-n"
+  ],
+  "filter": "def d($n): if $n <= 0 then . else d($n - 1) end; \"a\" | inside(d(1) | \"abc\"), first(inside(\"x\", \"abc\" | d(0)))",
+  "route": "take",
+  "stdin": null,
+  "stdout": "true\nfalse\n",
+  "stderr": "",
+  "exit": 0
  }
 ]

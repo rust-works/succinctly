@@ -10,7 +10,7 @@ use alloc::collections::BTreeSet;
 use proptest::prelude::*;
 
 /// Every instruction, by [`compile::insn_name`].
-const INSTRUCTIONS: [&str; 54] = [
+const INSTRUCTIONS: [&str; 55] = [
     "Dup",
     "DupN",
     "Pop",
@@ -57,6 +57,7 @@ const INSTRUCTIONS: [&str; 54] = [
     "GetPath",
     "ChainPaths",
     "MatchImpl",
+    "Hook",
     "Call",
     "TailJump",
     "Ret",
@@ -154,6 +155,12 @@ const INSTRUCTION_ROWS: &[(&str, &[&str])] = &[
         // `MatchImpl` runs in a build without the `regex` feature too, where it raises.
         r#"def r($n): if $n <= 0 then . else r($n - 1) end; "abcab" | r(1) | try test("b"; null | debug) catch true"#,
         &["true"],
+    ),
+    // The prelude's sort helpers and `_strindices` (#8311), over keys a closure that calls
+    // computes, and `indices` of a `$` argument that calls.
+    (
+        r#"def r($n): if $n <= 0 then . else r($n - 1) end; [3, 1, 2] | [sort_by(r(1)), group_by(r(0) % 2), min_by(r(1)), max_by(r(1)), ("abcb" | indices(r(0) | "b"))]"#,
+        &["[[1,2,3],[[2],[3,1]],1,3,[1,3]]"],
     ),
     // The input builtins over a queue no CLI seeded, as jq's `-n` over empty input (`input`
     // raises `break` there, and under `no_std`, which has no queue, its own refusal).
@@ -796,44 +803,103 @@ fn the_router_takes_a_key_reading_the_alternation_slot_8213() {
     }
 }
 
-/// The jq 1.7.1 builtins the machine's compiler declines, each called with `.` for every argument
-/// under a recursive `def` (#8213): a program that reaches one keeps the shipped route, so a `?//`
-/// chain whose keys read its own variables keeps the shipped answer there. The list is what the
-/// compiler answers for every name of `resolve::JQ_BUILTIN_ROSTER`, not written by hand, and
-/// `docs/compliance/jq/limitations.md` and ADR-0032's #8213 amendment name it: a change to what
-/// the compiler takes fails here until both are brought up to date.
+/// The jq 1.7.1 builtins the machine's compiler declines, each called under a recursive `def`
+/// with `.` for every argument, and again with a call of the `def` for every argument (#8213,
+/// #8311): a program that reaches one keeps the shipped route, so a `?//` chain whose keys read
+/// its own variables keeps the shipped answer there. The list is what the compiler answers for
+/// every name of `resolve::JQ_BUILTIN_ROSTER`, not written by hand. Since #8311 it is empty, the
+/// last nine (`sort_by`, `group_by`, `unique`, `unique_by`, `max_by`, `min_by`, `indices`,
+/// `index`, `rindex`) taken as native leaves or through [`compile::Insn::Hook`]; a builtin that
+/// joins it again needs `docs/compliance/jq/limitations.md` and ADR-0032 to name it.
 #[test]
 fn the_builtins_the_compiler_declines_8213() {
-    const DECLINED: &[&str] = &[
-        "sort_by/1",
-        "group_by/1",
-        "unique/0",
-        "unique_by/1",
-        "max_by/1",
-        "min_by/1",
-        "indices/1",
-        "index/1",
-        "rindex/1",
-    ];
+    const DECLINED: &[&str] = &[];
     let mut declined = Vec::new();
     for &(name, arity) in super::super::super::resolve::JQ_BUILTIN_ROSTER {
         if name.starts_with('_') {
             continue;
         }
-        let call = if arity == 0 {
-            name.to_string()
-        } else {
-            format!("{name}({})", vec!["."; arity].join("; "))
-        };
-        let filter = format!("def r: if false then r else . end; r | {call}");
-        let Ok(expr) = super::super::compile(&filter) else {
-            continue;
-        };
-        if decide(&expr).is_none() {
-            declined.push(format!("{name}/{arity}"));
+        for arg in [".", "r"] {
+            let call = if arity == 0 {
+                name.to_string()
+            } else {
+                format!("{name}({})", vec![arg; arity].join("; "))
+            };
+            let filter = format!("def r: if false then r else . end; r | {call}");
+            let Ok(expr) = super::super::compile(&filter) else {
+                continue;
+            };
+            if decide(&expr).is_none() {
+                declined.push(format!("{name}/{arity} ({arg})"));
+            }
         }
     }
     assert_eq!(declined, DECLINED, "the builtins the compiler declines");
+}
+
+/// #8311: a sort builtin, or `indices`, `index` or `rindex`, whose argument holds nothing only the
+/// machine runs is one native leaf, as `SUCCINCTLY_CALL_MACHINE=0` runs it, but for `sort_by` and
+/// `group_by`, which answer every element of their input: their keys (`map([f])`) are one leaf and
+/// the helper one [`compile::Insn::Hook`], unless the stages after them answer at most once and
+/// hold nothing only the machine runs, which join them in one native leaf (a sort chain). One
+/// whose argument calls a `def` or has an effect runs
+/// its prelude body, the helper there a `Hook` over the keys the machine computed, and a program
+/// that can see jq's label numbers runs no native leaf (#8248). Each pair is whether the code holds
+/// a native leaf, and whether it holds a `Hook`.
+#[test]
+fn the_sort_builtins_run_as_native_leaves_or_through_the_hook_8311() {
+    const R: &str = "def r: if false then r else . end; r | ";
+    let shape = |filter: &str| {
+        with_prelude(|prelude| {
+            let it = Interp::new(prelude);
+            let code = compile::compile(&it, &program(filter)).expect("compiles");
+            (
+                code.leaves.iter().any(|leaf| leaf.native),
+                code.insns
+                    .iter()
+                    .any(|insn| matches!(insn, compile::Insn::Hook(_))),
+            )
+        })
+    };
+    for (filter, want) in [
+        ("[3, 1] | sort_by(.)", (false, true)),
+        ("[3, 1] | group_by(. % 2)", (false, true)),
+        // A sort chain: the stages after the sort that answer at most once go into its leaf.
+        ("[3, 1] | sort_by(.) | .[0]", (true, false)),
+        ("[3, 1] | group_by(.) | length", (true, false)),
+        ("[3, 1] | sort_by(.) | .[0] | r", (false, true)),
+        ("[3, 1] | sort_by(.) | .[]", (false, true)),
+        // Keys that are no leaf (`select` is the prelude's): the builtin is one native leaf.
+        ("[3, 1] | sort_by(select(. > 1))", (true, false)),
+        ("[3, 1] | unique", (true, false)),
+        ("[3, 1] | unique_by(-.)", (true, false)),
+        ("[3, 1] | [min_by(.), max_by(.)]", (true, false)),
+        (
+            r#""ab" | [indices("b"), index("b"), rindex("b")]"#,
+            (true, false),
+        ),
+        (r#""ab" | [indices("a", "b")]"#, (true, false)),
+        ("[3, 1] | sort_by(r)", (false, true)),
+        ("[3, 1] | sort_by(debug)", (false, true)),
+        ("[3, 1] | group_by(r)", (false, true)),
+        ("[3, 1] | unique_by(r)", (false, true)),
+        ("[3, 1] | min_by(r)", (false, true)),
+        ("[3, 1] | max_by(stderr)", (false, true)),
+        // The parser binds a `$` argument that can answer more than once (`G as $v | B($v)`,
+        // #7474), so the call runs on the machine and `indices($v)` is a native leaf.
+        (r#""ab" | indices(r | "b")"#, (true, false)),
+        (r#""ab" | indices("a", "b")"#, (true, false)),
+        (r#""ab" | indices("b" | debug)"#, (false, true)),
+        // `rindex($i)` is `indices($i) | .[-1:][0]`: its argument runs on the machine, and the
+        // prelude body's `indices($i)` is a native leaf.
+        (r#""ab" | rindex("b" | debug)"#, (true, false)),
+        ("label $f | [3, 1] | sort_by(.)", (false, true)),
+        (r#"label $f | "ab" | rindex("b")"#, (false, true)),
+    ] {
+        let filter = format!("{R}{filter}");
+        assert!(decide(&program(&filter)).is_some(), "takes {filter}");
+        assert_eq!(shape(&filter), want, "{filter}");
+    }
 }
 
 /// Whether `filter`'s code holds a native leaf, and whether it compiles a regex builtin's prelude
@@ -1210,6 +1276,8 @@ fn the_router_takes_recursive_programs_and_declines_the_rest_7977() {
         // A path form and an assignment, since #7977 step 8.
         "def d($n): if $n == 0 then .a else d($n - 1) end; {a: 1} | path(d(3))",
         "def f($n): if $n == 0 then . else f($n - 1) end; {a: 1} | .a |= f(2)",
+        // A prelude body reaching a C helper with a closure argument, since #8311.
+        "def d($n): if $n == 0 then . else d($n - 1) end; [3, 1, 2] | sort_by(d(3))",
     ] {
         assert!(decide(&program(filter)).is_some(), "takes {filter}");
     }
@@ -1220,8 +1288,6 @@ fn the_router_takes_recursive_programs_and_declines_the_rest_7977() {
         // No recursive def, and no key of a `?//` chain reads the chain's variables (#8213).
         "[[1], 2] | [.[] as [$x] ?// $x | $x]",
         r#""a" as $k | {a: 1} as {($k): $v} ?// [$v] | $v"#,
-        // A prelude body reaching a C helper with a closure argument.
-        "def d($n): if $n == 0 then . else d($n - 1) end; [3, 1, 2] | sort_by(d(3))",
     ] {
         assert!(decide(&program(filter)).is_none(), "declines {filter}");
     }

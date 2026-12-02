@@ -293,35 +293,31 @@ fn the_switch_at_0_keeps_the_shipped_answers_8213() -> Result<()> {
     Ok(())
 }
 
-/// A program of this shape that the machine declines (`sort_by` reaches a C helper with a closure
-/// argument) keeps the shipped route, which answers without the slot: the recorded divergence in
-/// `docs/compliance/jq/limitations.md`. jq 1.7.1 answers `[null,2,"b"]`; `sort`, which the
-/// machine runs, does.
+/// A program of this shape that also reaches a sort builtin: until #8311 the machine declined
+/// `sort_by`, `unique` and the rest of jq's builtins over C helpers with a closure, and the shipped
+/// route answered without the slot (`[null,null,"b"]`, `[null,[null]]`). The machine now takes
+/// them, so the slot answers as jq 1.7.1 does, whose answers these are.
 #[test]
-fn a_program_the_machine_declines_keeps_the_shipped_answer_8213() -> Result<()> {
+fn a_program_reaching_a_sort_builtin_reads_the_slot_8311() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let base = r#""o" as $x | {"a":"b","b":2} as {a: $x, ($x): $v} ?// $z | [$x,$v,$z]"#;
-    let declined = run(
-        &format!("{base} | sort_by(.)"),
-        Shape::Null,
-        None,
-        dir.path(),
-    )?;
-    assert_eq!(
+    let base = r#""o" as $x | {"a":"b","b":2} as {a: $x, ($x): $v} ?// $z"#;
+    for (tail, want) in [
+        (" | [$x,$v,$z] | sort_by(.)", "[null,2,\"b\"]\n"),
+        (" | [$x,$v,$z] | sort", "[null,2,\"b\"]\n"),
+        (" | [$v, ($v | [$v] | unique)]", "[2,[2]]\n"),
         (
-            declined.stdout.as_str(),
-            declined.stderr.as_str(),
-            declined.exit
+            " | [$x,$v,$z] | [min_by(.), max_by(.), group_by(.), unique_by(.), indices(2), rindex(2)]",
+            "[null,\"b\",[[null],[2],[\"b\"]],[null,2,\"b\"],[1],1]\n",
         ),
-        ("[null,null,\"b\"]\n", "", 0)
-    );
-    assert_eq!(declined.routes, "declined\n");
-    let taken = run(&format!("{base} | sort"), Shape::Null, None, dir.path())?;
-    assert_eq!(
-        (taken.stdout.as_str(), taken.stderr.as_str(), taken.exit),
-        ("[null,2,\"b\"]\n", "", 0)
-    );
-    assert_eq!(taken.routes, "taken\n");
+    ] {
+        let got = run(&format!("{base}{tail}"), Shape::Null, None, dir.path())?;
+        assert_eq!(
+            (got.stdout.as_str(), got.stderr.as_str(), got.exit),
+            (want, "", 0),
+            "{tail}"
+        );
+        assert_eq!(got.routes, "taken\n", "{tail}");
+    }
     Ok(())
 }
 

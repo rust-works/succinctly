@@ -2916,6 +2916,13 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 self.check_built(&v)?;
                 self.push_owned(v)?;
             }
+            Insn::Hook(hook) => {
+                let input = self.pop_owned()?;
+                let a = self.pop_owned()?;
+                let v = hook.over(code.mode, &input, &a)?;
+                self.check_built(&v)?;
+                self.push_owned(v)?;
+            }
             Insn::Call {
                 callee,
                 args,
@@ -3246,6 +3253,35 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             frames: &self.frames,
             slots: V::view(&self.slots, self.doc),
         };
+        // A native sort leaf over a value (#8311): sorted here, its keys computed on
+        // `Interp::eval`, in place of the existing evaluator, which would write the value out and
+        // index it again first.
+        if let Some(sort) = &leaf.sorts {
+            if let Some(v) = self.sort_value(sort, &view, &input)? {
+                // A chain's later stages, which answer at most once.
+                let (mut outputs, end) = match &sort.rest {
+                    None => (alloc::vec![v], None),
+                    Some(rest) => {
+                        let env = Env::over_slots(&view);
+                        let mut outputs = Vec::new();
+                        let end = self.it.eval(rest, &env, v, Reg::top(), &mut |v, _| {
+                            outputs.push(v);
+                            Ok(())
+                        });
+                        (outputs, end.err())
+                    }
+                };
+                // As a native leaf's outputs are ([`Self::native_leaf`]).
+                if code.identities {
+                    let keys = self.it.key_ids.get();
+                    for v in &mut outputs {
+                        promote_native(v, keys);
+                    }
+                }
+                self.check_clock()?;
+                return self.answer(V::owned_vec(outputs), end, pc);
+            }
+        }
         if leaf.native || leaf.shipped {
             let vars = leaf
                 .vars
@@ -3294,6 +3330,49 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         }
         self.push_owned(v)?;
         Ok(Flow::Next(pc + 1))
+    }
+
+    /// A native sort leaf over a value ([`compile::SortLeaf`], #8311): `unique` of an array, or a
+    /// closure builtin's helper over its keys, `[.[] | [f]]`, computed on `Interp::eval` (an
+    /// error there is `map([f])`'s); `None` for `unique` of anything else, which the existing
+    /// evaluator answers.
+    fn sort_value(
+        &self,
+        sort: &compile::SortLeaf,
+        view: &LeafView<'_>,
+        input: &OwnedValue,
+    ) -> Result<Option<OwnedValue>, Raise> {
+        let Some(keys) = &sort.keys else {
+            return Ok(match input {
+                OwnedValue::Array(items) => Some(unique_of(self.code.mode, items)),
+                _ => None,
+            });
+        };
+        let env = Env::over_slots(view);
+        let mut got = None;
+        self.it
+            .eval(keys, &env, input.clone(), Reg::top(), &mut |v, _| {
+                got.get_or_insert(v);
+                Ok(())
+            })?;
+        // patchcov: coverage tolerate-line reason="unreachable: `[...]` answers once or raises"
+        let keys = got.ok_or_else(|| unsupported("the keys answered nothing"))?;
+        let v = sort.hook.over(self.code.mode, input, &keys)?;
+        if !sort.firsts {
+            return Ok(Some(v));
+        }
+        let OwnedValue::Array(groups) = &v else {
+            // patchcov: coverage tolerate-line reason="unreachable: `_group_by_impl` answers an array or raises"
+            return Err(unsupported("groups that are no array"));
+        };
+        let firsts = groups
+            .iter()
+            .filter_map(|group| match group {
+                OwnedValue::Array(items) => items.first().cloned(),
+                _ => None,
+            })
+            .collect();
+        Ok(Some(OwnedValue::Array(firsts)))
     }
 
     /// A leaf run over a node of the document (#7977 step 9): the shipped evaluator runs it on the

@@ -292,6 +292,17 @@ raw("path_input_subexp", D + '[path(.a | d(0) | getpath([input | keys[0]]))]?, [
 raw("path_input_update", D + '(.a |= input), (.a += (input | .a)), (try with_entries(.value |= input) catch .)', args=("-c",), stdin=DOCS)
 raw("path_input_line", D + '[path(.a | d(1)), input_line_number], reduce path(.. | select(type == "number")) as $p (.; setpath($p; input_line_number))', args=("-c",), stdin=DOCS)
 
+# --- #8311: the sort builtins and `indices`, whose bodies reach C helpers (declined before) ---
+SORTS = '[{"a":2,"b":1},{"a":1,"b":2},{"a":2,"b":0}]'
+raw("sort_native", D + SORTS + ' | sort_by(.a), group_by(.a), unique_by(.a), min_by(.a), max_by(.a), ([.[].a] | unique)')
+raw("sort_calls", D + SORTS + ' | sort_by(d(1) | .a, -.b), group_by(d(1) | .a), unique_by(d(2) | .a), min_by(d(1) | .a), max_by(d(1) | .a)')
+raw("sort_effects", D + '[3, 1, 2] | sort_by(debug), (try group_by(if . == 1 then error("one") else stderr end) catch .)')
+raw("sort_errors", D + '[(null, {"a":1}, "ab") | try sort_by(d(0)) catch ., try min_by(d(0)) catch ., try unique catch .]')
+raw("sort_tree_16", 'def t($n): if $n <= 0 then ([2, 1] | sort_by(-.) | .[0]) else t($n-1) + t($n-1) end; t(16)')
+raw("indices_forms", D + '"a,b, cd, b" | [indices(", "), index(d(0) | ", "), rindex(d(1) | "b"), indices(""), ([1,2,1] | indices(d(0) | 1), indices([2,1]))], (null | index("a"))')
+raw("indices_stdin_docs", D + '[sort_by(d(0) | .a), indices(d(0) | {"a":1})]', args=("-c",), stdin='[{"a":2},{"a":1}]\n[{"a":1}]\n')
+raw("inside_calls", D + '"a" | inside(d(1) | "abc"), first(inside("x", "abc" | d(0)))')
+
 # --- measurement ladders (shape and cost; run on the bench boxes) ---------------
 LADDERS = [
     dict(id="L01_7870_first", filter="def f(g; $n): if $n <= 0 then g else f(g + (1,3); $n - 1) end; first(f((1,3); {N})) | type", sizes=[16, 500, 20000, 128000]),
