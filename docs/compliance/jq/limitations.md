@@ -1042,6 +1042,14 @@ It refuses a chain of `+`, `-` or `*` past about 21,840 operands that jq runs, w
 `succinctly yq` keeps the 256-level limit, and so does a library caller that registers no stack budget (`with_stack_budget`), or a small one, where each chain is held to it on its own as before.
 Pinned by `tests/jq_cli/i7435.rs`, whose answers were captured from jq 1.7.1 (or, where jq refuses for one of its own limits, are the ones it gives below that limit).
 
+## A `?//` chain whose keys read its own variables, in a program the call machine declines (#8213)
+
+jq 1.7.1 gives every variable a `?//` chain binds one slot, set to `null` before the first pattern and read by every pattern's computed keys, so `"o" as $x | {"a":"b","b":2} as {a: $x, ($x): $v} ?// $z | [$x,$v,$z]` answers `["b",2,null]`: the key `($x)` reads the `"b"` the same pattern stored, not the outer `"o"`.
+Since #8213 such a program runs on the call machine, which has the slot, and answers as jq does ([ADR-0032](../../adrs/adr-0032.md)'s #8213 amendment).
+A program of that shape the machine declines keeps the shipped evaluators, which bind a pattern by substitution and have no slot, so its key reads the outer binding or `null`.
+Today that is a program that also reaches `sort_by`, `group_by`, `unique_by`, `min_by` or `max_by`: the same program with `| sort_by(.)` appended answers `[null,null,"b"]` where jq 1.7.1 answers `[null,2,"b"]`.
+Pinned by `tests/jq_cli/i8213.rs`.
+
 ## `reduce`/`foreach` and a `?//` in their source or INIT (#3293)
 
 A step error, or a consumer's stop, reaches a `?//` in a fold's SOURCE or INIT as a stop,

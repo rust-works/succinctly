@@ -2117,14 +2117,27 @@ fn bind_patterns(
 /// Checks every `?//`-alternative's computed keys, in the scope the caller is
 /// in. [`bind_patterns`] without the union of names, for a caller that has
 /// something to check between the keys and the binding (`reduce`'s `init`).
+///
+/// #8213: a chain of two or more patterns checks its keys with every name the
+/// chain binds in scope too. jq 1.7.1 (`bind_alternation_matchers`) gives
+/// those names one slot each, bound before the first pattern runs and visible
+/// in every pattern's keys, so `{($x): $y, a: $x} ?// $x` compiles there. A
+/// lone pattern binds its names after its keys, as `gen_destructure` does,
+/// and jq rejects `. as {($x): $y, a: $x} | 1` (`$x is not defined`).
 fn check_pattern_keys_all(
     patterns: &mut [Pattern],
     cx: &mut CheckCtx,
     reachable: &BTreeSet<usize>,
 ) {
+    let outer = cx.var_scope.len();
+    if patterns.len() > 1 {
+        cx.var_scope
+            .extend(pattern_alternatives_var_names(patterns));
+    }
     for pattern in patterns.iter_mut() {
         check_pattern_keys(pattern, cx, reachable);
     }
+    cx.var_scope.truncate(outer);
 }
 
 /// The arity an `Expr::FuncCall` with these `args` and `builtin_fallback`
