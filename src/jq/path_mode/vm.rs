@@ -1796,9 +1796,11 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
     /// elsewhere, where every growth reads), fewer than [`GROWTH_BACKSTOP`] growths ago, and
     /// `held`, with what was built and grown since, fits in half the room it left. That is the
     /// rule a check point samples by ([`Vm::tick`]), so a growth sees what a check point would:
-    /// the memory at most a millisecond ago and every byte estimated since, and a growth that
-    /// could spend half the room is read for. What it lets through counts as built, bringing the
-    /// next sample forward.
+    /// the memory at most a millisecond ago and every byte estimated since. A growth reads once
+    /// `held` with what was built since reaches half the room; a smaller one goes by the sample
+    /// however near the limit the sample was. What it lets through counts as built, bringing the
+    /// next sample forward. On ARM64 the window trusts `cntfrq_el0`; if firmware misreports it,
+    /// [`GROWTH_BACKSTOP`] still bounds the growths one sample lets through.
     ///
     /// Before it a growth read the process's memory every time: three reads a record on NDJSON
     /// and one per container collected on a walk of a document, each a system call

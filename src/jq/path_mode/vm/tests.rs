@@ -3634,6 +3634,56 @@ fn going_by_the_last_sample_changes_no_answer_8282() {
     }
 }
 
+/// Memory the process takes between samples, which no estimate sees, cannot carry the machine
+/// past the limit for longer than one window of the last sample (#8282): with the memory read
+/// moved to just under the limit behind the sample's back, a small growth the sample would let
+/// through is refused, with the memory wording, within [`GROWTH_BACKSTOP`] growths at the latest
+/// (sooner when the counter's period ends first), where reading at every growth refuses the first.
+/// A growth of half the room the sample left or more reads whatever the sample's age, and is
+/// refused at once.
+#[cfg(feature = "std")]
+#[test]
+fn growth_unseen_by_the_last_sample_is_refused_within_one_window_8282() {
+    const LIMIT: usize = 64 << 20;
+    const START: usize = 16 << 20;
+    const SMALL: usize = 4096;
+    let program = program(".");
+    let set_memory = |bytes: usize| FAKE_MEMORY.with(|cell| cell.set((bytes, 0, cell.get().2)));
+    // The growths a machine lets through before refusing one of `held` bytes, once the memory
+    // read has moved to `LIMIT - SMALL` after its first sample at `START`; `None` if it never
+    // refuses within twice the backstop.
+    let refused_after = |skips: bool, held: usize| -> (Option<usize>, u32, bool) {
+        with_prelude(|prelude| {
+            let it = Interp::new(prelude);
+            let code = compile::compile_built(&it, &program, true, true, true).expect("compiles");
+            let mut vm: Vm<OwnedValue> = Vm::new(&it, &code, probed(SHIPPED, LIMIT, START, 0));
+            vm.skips = skips;
+            // The first growth has no sample to go by and reads.
+            assert!(vm.growth_fits(SMALL, true));
+            assert_eq!(samples(), 1);
+            set_memory(LIMIT - SMALL);
+            let before = samples();
+            let at = (0..2 * usize::from(GROWTH_BACKSTOP)).find(|_| !vm.growth_fits(held, true));
+            (at, samples() - before, vm.memory_over)
+        })
+    };
+    // Reading at every growth refuses the first growth past the limit.
+    assert_eq!(refused_after(false, 2 * SMALL), (Some(0), 1, true));
+    // Going by the last sample refuses it within one window.
+    let (at, reads, over) = refused_after(true, 2 * SMALL);
+    let at = at.expect("refused");
+    assert!(
+        at <= usize::from(GROWTH_BACKSTOP),
+        "refused after {at} growths"
+    );
+    assert_eq!((reads, over), (1, true), "one read, the refusing one");
+    // A growth of half the room the sample left (`LIMIT - START`) or more always reads, and is
+    // refused at once.
+    let half = (LIMIT - START) / 2;
+    assert_eq!(refused_after(true, half), (Some(0), 1, true));
+    assert_eq!(refused_after(true, half + 1), (Some(0), 1, true));
+}
+
 /// A value built counts towards the next sample by its size, estimated in O(1) (a string's
 /// bytes, a container's entries at a slot each): a string that doubles is sampled as soon as what
 /// it built could have spent half the room, and is refused at a doubling past the limit, never
