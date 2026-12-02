@@ -1,42 +1,68 @@
-//! On macOS, a block of [`LARGE`] bytes or more gets pages of its own (#8061).
+//! On macOS, a block of [`LARGE`] bytes or more gets pages of its own, and a few freed ones are kept
+//! for reuse (#8061).
 //!
 //! `range(100) | [range(1e6)] | length` peaked at 1,964 MB on an M4 Pro, where jq 1.7.1 stays near
 //! 50 MB. Nothing held the arrays: mid-run, `heap` counted 34 MB of live allocations while `vmmap`
 //! showed 1.9 GB resident in 64 `MALLOC_LARGE (empty)` regions of about 32 MB. macOS's allocator
 //! keeps freed large blocks in a cache, resident, and a `Vec` growing by `realloc` leaves one there
-//! at every doubling that it does not hand out again. A libc-only probe shows it without succinctly:
-//! growing a buffer to 32 MiB by `realloc` doubling, 40 times over, peaks at 1,294 MB. Freeing does
-//! the same at other sizes: a piped read that grows its buffer by doubling, a large `sort` or
-//! `tojson`, and a `shrink_to_fit` all leave their old blocks in that cache. Linux's glibc unmaps a
-//! large block when it is freed, and stays flat on all of these.
+//! at every doubling that it does not hand out again. Linux's glibc unmaps a freed large block and
+//! stays flat.
 //!
 //! [`LargeAlloc`] is the binary's global allocator on macOS (`src/main.rs`; the library installs
-//! none). A block below [`LARGE`] is `System`'s. A block of [`LARGE`] or more is mapped with
-//! `mmap` and returned with `munmap` when it is freed, so its pages go back to the system at once
-//! instead of into the allocator's cache. A `realloc` from one mapped size to another keeps the
-//! block where it is when it can: the same pages, its tail pages unmapped, or pages mapped right
-//! after it when that address range is free. Any other `realloc` that starts or ends at [`LARGE`] or
-//! more allocates the new size (mapped or `System`'s, by the new size), copies the smaller of the
-//! two sizes and frees the old block. A failed allocation answers null and leaves the old block as it was.
+//! none). A block below [`LARGE`] is `System`'s, cache and all. A block of [`LARGE`] or more is a
+//! mapping of its own (`mmap`), and a freed one goes into [`Cache`]: at most [`CACHE_SLOTS`] regions
+//! and [`CACHE_BYTES`] in all, the least recently freed unmapped first. A large allocation takes the
+//! smallest cached region that holds it, so a run that builds and drops a large array once per
+//! output reuses one warm region instead of faulting fresh pages in each time, and keeps at most
+//! [`CACHE_BYTES`] it is not using (where macOS's cache kept up to 64 regions).
 //!
-//! Which allocator holds a block follows from its size alone, and `GlobalAlloc` passes `dealloc`
-//! and `realloc` the layout the block was allocated (or last reallocated) with, so a mapped block
-//! is always unmapped and a `System` block always freed by `System`.
+//! A region can be longer than its block: a reused one, or one a shrink left in place. Its length is
+//! kept in [`Lengths`]; a region not listed there is exactly its block's size in pages. A `realloc`
+//! of a mapped block stays in place when the region holds the new size, or when the pages right
+//! after it can be mapped (an address hint, never `MAP_FIXED`); otherwise it moves, through the
+//! cache. A failed allocation answers null and leaves the old block as it was.
+//!
+//! Which allocator owns a block follows from its layout's size, and `GlobalAlloc` passes `dealloc`
+//! and `realloc` the layout the block was allocated (or last reallocated) with, so a mapped block is
+//! always returned here and a `System` block always to `System`. Nothing here allocates: the cache
+//! and the table are fixed arrays behind a spin lock, and `munmap` runs after the lock is released.
 //!
 //! `SUCCINCTLY_DEBUG_PLAIN_REALLOC` set to any non-empty value but `0` makes every block `System`'s,
-//! as before this change, for an A/B within one binary. It is read with `getenv` (which allocates
-//! nothing) at the first large allocation, and that answer holds for the rest of the process, so a
-//! block is never freed by the allocator that did not allocate it.
+//! as before #8061, for an A/B within one binary. It is read with `getenv` (which allocates nothing)
+//! at the first large allocation, and that answer holds for the rest of the process.
 
 #![allow(unsafe_code)] // a `GlobalAlloc`: `mmap`/`munmap`, `System`, and copies between live blocks
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
-/// The size from which a block is mapped: 1 MiB.
-///
-/// The reasons and the measurements behind the number are in `docs/optimizations/cache-memory.md`.
-pub const LARGE: usize = 1 << 20;
+/// The size from which a block is mapped. Below it, `System` (whose own cache is what makes
+/// repeated mid-size allocations cheap) keeps it; see `docs/optimizations/cache-memory.md`.
+pub const LARGE: usize = match option_env!("SUCCINCTLY_LARGE_ALLOC_MIB") {
+    // An experiment knob for the threshold A/B (#8061), read at build time.
+    Some(mib) => parse_mib(mib) << 20,
+    None => 8 << 20,
+};
+
+const fn parse_mib(s: &str) -> usize {
+    let b = s.as_bytes();
+    let mut n = 0;
+    let mut i = 0;
+    while i < b.len() {
+        n = n * 10 + (b[i] - b'0') as usize;
+        i += 1;
+    }
+    n
+}
+
+/// The most freed regions kept for reuse.
+pub const CACHE_SLOTS: usize = 4;
+
+/// The most bytes kept in freed regions; a region longer than this is never kept.
+pub const CACHE_BYTES: usize = 64 << 20;
+
+/// The most live blocks whose region is longer than their size (a reused region, a shrink).
+const LENGTH_SLOTS: usize = 32;
 
 /// 0: not decided yet; 1: large blocks are mapped; 2: `SUCCINCTLY_DEBUG_PLAIN_REALLOC` asked for
 /// `System` everywhere.
@@ -98,12 +124,182 @@ fn is_mapped(size: usize) -> bool {
     size >= LARGE && maps_large()
 }
 
-/// Maps `layout.size()` bytes at `layout.align()`, zeroed; null on failure.
-fn map(layout: Layout) -> *mut u8 {
+/// The size down to which a mapped block that shrinks below [`LARGE`] stays mapped (hysteresis):
+/// a block that grew past [`LARGE`] and was then cut back a little (a `shrink_to_fit`) is not copied
+/// out to `System` for it.
+const KEPT_BELOW: usize = LARGE / 2;
+
+/// Whether the live block at `ptr` of `size` bytes is a mapped one: every block of [`LARGE`] or
+/// more, and a block between [`KEPT_BELOW`] and [`LARGE`] that [`Lengths`](State::lengths) lists (a
+/// mapped block that shrank; no `System` block is ever listed, and two live blocks never share an
+/// address).
+fn owns_mapped(ptr: *mut u8, size: usize) -> bool {
+    if size >= LARGE {
+        return maps_large();
+    }
+    if size < KEPT_BELOW || !maps_large() {
+        return false;
+    }
+    locked(|s| s.lengths.iter().any(|&(at, _)| at == ptr as usize))
+}
+
+/// The state behind [`LOCK`]: freed regions kept for reuse, and the lengths of live regions longer
+/// than their block. Plain fields, touched only while the lock is held.
+struct State {
+    /// `(address, length, age)`; an address of 0 is an empty slot.
+    cache: [(usize, usize, u64); CACHE_SLOTS],
+    cached_bytes: usize,
+    clock: u64,
+    /// `(address, region length)` of live blocks whose region is longer than their pages.
+    lengths: [(usize, usize); LENGTH_SLOTS],
+}
+
+static LOCK: AtomicBool = AtomicBool::new(false);
+static mut STATE: State = State {
+    cache: [(0, 0, 0); CACHE_SLOTS],
+    cached_bytes: 0,
+    clock: 0,
+    lengths: [(0, 0); LENGTH_SLOTS],
+};
+
+/// Runs `f` on the state with the lock held.
+fn locked<R>(f: impl FnOnce(&mut State) -> R) -> R {
+    while LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        std::hint::spin_loop();
+    }
+    // SAFETY: the lock gives this thread the only access to `STATE` until it is released below.
+    let r = f(unsafe { &mut *std::ptr::addr_of_mut!(STATE) });
+    LOCK.store(false, Ordering::Release);
+    r
+}
+
+/// The length of the region holding the mapped block at `ptr` of `size` bytes.
+fn region_len(ptr: usize, size: usize) -> usize {
+    let pages = mapped_len(size).expect("a mapped block's length fit when it was mapped");
+    locked(|s| {
+        s.lengths
+            .iter()
+            .find(|&&(at, _)| at == ptr)
+            .map_or(pages, |&(_, len)| len)
+    })
+}
+
+/// Records that the live block at `ptr` sits in a region of `len` bytes (forgets it when `len` is
+/// just its own pages). `false` when the table is full, and the caller must make the region exact.
+fn set_region_len(ptr: usize, len: usize, pages: usize) -> bool {
+    locked(|s| {
+        let at = s.lengths.iter().position(|&(a, _)| a == ptr);
+        if len == pages {
+            if let Some(i) = at {
+                s.lengths[i] = (0, 0);
+            }
+            return true;
+        }
+        match at.or_else(|| s.lengths.iter().position(|&(a, _)| a == 0)) {
+            Some(i) => {
+                s.lengths[i] = (ptr, len);
+                true
+            }
+            None => false,
+        }
+    })
+}
+
+/// Unmaps `len` bytes at `ptr`.
+fn unmap_raw(ptr: usize, len: usize) {
+    if len > 0 {
+        // SAFETY: the callers pass whole pages of a region that nothing uses any more.
+        unsafe { libc::munmap(ptr as *mut libc::c_void, len) };
+    }
+}
+
+/// Maps `len` fresh, zeroed bytes; at `hint` when that range is free (never replacing a mapping).
+fn map_raw(len: usize, hint: usize) -> Option<usize> {
+    // SAFETY: an anonymous private mapping; without `MAP_FIXED` a hint is only a hint.
+    let got = unsafe {
+        libc::mmap(
+            hint as *mut libc::c_void,
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANON,
+            -1,
+            0,
+        )
+    };
+    (got != libc::MAP_FAILED).then_some(got as usize)
+}
+
+/// Takes the smallest cached region of at least `len` bytes, if any: `(address, length)`.
+fn cache_take(len: usize) -> Option<(usize, usize)> {
+    locked(|s| {
+        let best = (0..CACHE_SLOTS)
+            .filter(|&i| s.cache[i].0 != 0 && s.cache[i].1 >= len)
+            // The smallest that holds it, and of equal ones the most recently freed (the warmest).
+            .min_by_key(|&i| (s.cache[i].1, std::cmp::Reverse(s.cache[i].2)))?;
+        let (at, region, _) = s.cache[best];
+        s.cache[best] = (0, 0, 0);
+        s.cached_bytes -= region;
+        Some((at, region))
+    })
+}
+
+/// Keeps the freed region `(ptr, len)` for reuse, unmapping the least recently freed regions that
+/// no longer fit (or this one, when it is longer than the whole cache).
+fn cache_put(ptr: usize, len: usize) {
+    if len > CACHE_BYTES {
+        return unmap_raw(ptr, len);
+    }
+    let mut evicted = [(0usize, 0usize); CACHE_SLOTS];
+    locked(|s| {
+        let mut n = 0;
+        loop {
+            let free_slot = s.cache.iter().position(|&(a, _, _)| a == 0);
+            if free_slot.is_some() && s.cached_bytes + len <= CACHE_BYTES {
+                break;
+            }
+            let oldest = (0..CACHE_SLOTS)
+                .filter(|&i| s.cache[i].0 != 0)
+                .min_by_key(|&i| s.cache[i].2)
+                .expect("a full cache, or one over its bytes, holds a region");
+            let (at, region, _) = s.cache[oldest];
+            s.cache[oldest] = (0, 0, 0);
+            s.cached_bytes -= region;
+            evicted[n] = (at, region);
+            n += 1;
+        }
+        let slot = s
+            .cache
+            .iter()
+            .position(|&(a, _, _)| a == 0)
+            .expect("a slot was freed");
+        s.clock += 1;
+        s.cache[slot] = (ptr, len, s.clock);
+        s.cached_bytes += len;
+    });
+    for (at, region) in evicted {
+        unmap_raw(at, region);
+    }
+}
+
+/// A mapped block for `layout`: a cached region that holds it, or a fresh mapping. `zeroed` takes
+/// only a fresh mapping (anonymous pages are zero; a cached region is not). Null on failure.
+fn map(layout: Layout, zeroed: bool) -> *mut u8 {
     let page = page();
     let Some(len) = mapped_len(layout.size()) else {
         return std::ptr::null_mut();
     };
+    if layout.align() <= page && !zeroed {
+        if let Some((at, region)) = cache_take(len) {
+            if region > len && !set_region_len(at, region, len) {
+                // No room to remember the longer region: give back what the block does not use.
+                unmap_raw(at + len, region - len);
+            }
+            return at as *mut u8;
+        }
+    }
     // A mapping is page-aligned; a larger alignment maps `align` bytes more and trims both ends.
     let extra = if layout.align() > page {
         layout.align()
@@ -113,110 +309,150 @@ fn map(layout: Layout) -> *mut u8 {
     let Some(total) = len.checked_add(extra) else {
         return std::ptr::null_mut();
     };
-    // SAFETY: an anonymous private mapping at an address the kernel chooses.
-    let base = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            total,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE | libc::MAP_ANON,
-            -1,
-            0,
-        )
-    };
-    if base == libc::MAP_FAILED {
+    let Some(base) = map_raw(total, 0) else {
         return std::ptr::null_mut();
-    }
-    let base = base.cast::<u8>();
+    };
     if extra == 0 {
-        return base;
+        return base as *mut u8;
     }
-    let start = (base as usize + layout.align() - 1) & !(layout.align() - 1);
-    let head = start - base as usize;
-    let tail = extra - head;
-    // SAFETY: both ranges are whole pages inside the mapping just made (`head` and `extra` are
-    // multiples of the page size, as `align` is a power of two above it), and nothing uses them.
-    unsafe {
-        if head > 0 {
-            libc::munmap(base.cast(), head);
-        }
-        if tail > 0 {
-            libc::munmap(base.add(head + len).cast(), tail);
-        }
-    }
+    let start = (base + layout.align() - 1) & !(layout.align() - 1);
+    // Both ends are whole pages: `align` is a power of two above the page size.
+    unmap_raw(base, start - base);
+    unmap_raw(start + len, extra - (start - base));
     start as *mut u8
 }
 
-/// Unmaps a block [`map`] made for `size` bytes.
-///
-/// # Safety
-/// `ptr` came from [`map`] with a layout of `size` bytes and is not used again.
-unsafe fn unmap(ptr: *mut u8, size: usize) {
-    let len = mapped_len(size).expect("a mapped block's length fit when it was mapped");
-    // SAFETY: the caller's contract: the whole mapping, made by `map`.
-    unsafe { libc::munmap(ptr.cast(), len) };
+/// Returns the mapped block at `ptr` of `size` bytes: its region goes to the cache.
+fn unmap(ptr: *mut u8, size: usize) {
+    let region = region_len(ptr as usize, size);
+    let pages = mapped_len(size).expect("a mapped block's length fit when it was mapped");
+    set_region_len(ptr as usize, pages, pages);
+    cache_put(ptr as usize, region);
 }
 
-/// Resizes the mapped block at `ptr` from `old` to `new` bytes where it is: the same pages, the tail
-/// pages unmapped (a shrink), or pages mapped right after it (a growth, when the address range
-/// after the block is free). `false`, with nothing changed, when a growth cannot be placed there.
-///
-/// # Safety
-/// `ptr` is a block [`map`] made for `old` bytes, owned by the caller; `new` is at least [`LARGE`].
-unsafe fn resize_in_place(ptr: *mut u8, old: usize, new: usize) -> bool {
-    let (Some(old_len), Some(new_len)) = (mapped_len(old), mapped_len(new)) else {
-        return false;
+/// Unmaps the mapped block at `ptr` of `size` bytes without caching its region (its pages have
+/// been moved elsewhere by [`move_pages`], so the region must not be handed out again).
+fn discard(ptr: *mut u8, size: usize) {
+    let region = region_len(ptr as usize, size);
+    let pages = mapped_len(size).expect("a mapped block's length fit when it was mapped");
+    set_region_len(ptr as usize, pages, pages);
+    unmap_raw(ptr as usize, region);
+}
+
+#[allow(non_camel_case_types)]
+type kern_return_t = libc::c_int;
+
+extern "C" {
+    /// `mach_vm_remap` (`<mach/mach_vm.h>`): maps `size` bytes of `src_address` at
+    /// `*target_address`; with `copy` false the two ranges share the pages.
+    fn mach_vm_remap(
+        target_task: libc::mach_port_t,
+        target_address: *mut u64,
+        size: u64,
+        mask: u64,
+        flags: libc::c_int,
+        src_task: libc::mach_port_t,
+        src_address: u64,
+        copy: libc::c_int,
+        cur_protection: *mut libc::c_int,
+        max_protection: *mut libc::c_int,
+        inheritance: libc::c_uint,
+    ) -> kern_return_t;
+}
+
+/// Moves the first `len` bytes (whole pages) of the mapping at `src` over the start of the mapping
+/// at `dst`, by remapping the pages rather than copying them, as `realloc` does for a large block:
+/// no page is copied or faulted in, and the pages are never resident twice. `false` when the kernel
+/// declines, and the caller copies instead. On success the source range shares the pages and must be
+/// unmapped, never reused ([`discard`]).
+fn move_pages(src: *mut u8, len: usize, dst: *mut u8) -> bool {
+    let mut target = dst as u64;
+    let (mut cur, mut max) = (0, 0);
+    // SAFETY: both ranges are whole pages of mappings this allocator owns; the target is replaced
+    // (`VM_FLAGS_OVERWRITE`) only within the block it just allocated.
+    let kr = unsafe {
+        mach_vm_remap(
+            libc::mach_task_self(),
+            &mut target,
+            len as u64,
+            0,
+            libc::VM_FLAGS_FIXED | libc::VM_FLAGS_OVERWRITE,
+            libc::mach_task_self(),
+            src as u64,
+            0,
+            &mut cur,
+            &mut max,
+            1, // VM_INHERIT_COPY, the default for an anonymous mapping
+        )
     };
-    if new_len == old_len {
+    if kr == 0 && target == dst as u64 {
+        #[cfg(test)]
+        tests::MOVES.fetch_add(1, Ordering::Relaxed);
         return true;
     }
-    if new_len < old_len {
-        // SAFETY: whole pages at the end of the caller's mapping, which it gives up.
-        unsafe { libc::munmap(ptr.add(new_len).cast(), old_len - new_len) };
-        return true;
-    }
-    // Ask for the pages right after the block. Without `MAP_FIXED` the kernel never replaces an
-    // existing mapping: it answers that address only when the range is free, and another one
-    // otherwise, which is then given back.
-    // SAFETY: `ptr + old_len` is the end of the caller's mapping; this is a hint, not a fixed
-    // placement.
-    let want = unsafe { ptr.add(old_len) };
-    // SAFETY: an anonymous private mapping, at the hinted address or one the kernel chooses.
-    let got = unsafe {
+    // Whatever a failed remap did to the target, it is the caller's own new block: map fresh pages
+    // over it so the copy the caller falls back to lands in memory that is there.
+    // SAFETY: `MAP_FIXED` over `[dst, dst + len)`, a range of the block this allocator just made
+    // for the caller and that nothing else uses.
+    let again = unsafe {
         libc::mmap(
-            want.cast(),
-            new_len - old_len,
+            dst.cast(),
+            len,
             libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE | libc::MAP_ANON,
+            libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED,
             -1,
             0,
         )
     };
-    if got == libc::MAP_FAILED {
-        return false;
+    if again == libc::MAP_FAILED {
+        // The target cannot be made usable; there is no safe way to answer.
+        std::process::abort();
     }
-    if got.cast::<u8>() == want {
-        return true;
-    }
-    // SAFETY: the mapping just made, elsewhere, which nothing uses.
-    unsafe { libc::munmap(got, new_len - old_len) };
     false
 }
 
-/// The binary's allocator on macOS: `System`, except that a block of [`LARGE`] bytes or more is
-/// mapped (see the module comment).
+/// Resizes the mapped block at `ptr` from `old` to `new` bytes where it is: within its region, or
+/// by mapping the pages right after the region when that range is free. `false`, with nothing
+/// changed, when it cannot.
+fn resize_in_place(ptr: *mut u8, old: usize, new: usize) -> bool {
+    let at = ptr as usize;
+    let (Some(_), Some(new_len)) = (mapped_len(old), mapped_len(new)) else {
+        return false;
+    };
+    let region = region_len(at, old);
+    if new_len <= region {
+        if !set_region_len(at, region, new_len) {
+            // No room to remember the longer region: give its tail back instead.
+            unmap_raw(at + new_len, region - new_len);
+        }
+        return true;
+    }
+    let Some(got) = map_raw(new_len - region, at + region) else {
+        return false;
+    };
+    if got == at + region {
+        set_region_len(at, new_len, new_len);
+        return true;
+    }
+    unmap_raw(got, new_len - region);
+    false
+}
+
+/// The binary's allocator on macOS: `System`, except that a block of [`LARGE`] bytes or more is a
+/// mapping of its own, reused through a small cache (see the module comment).
 pub struct LargeAlloc;
 
 // SAFETY: a block is mapped exactly when its layout's size is at least `LARGE` and `maps_large` (a
 // per-process constant once decided) is on, and the layout `dealloc`/`realloc` get is the one the
 // block was allocated or last reallocated with, so every block returns to the allocator that made
-// it. A mapped block is zero-filled pages, page-aligned or aligned to `layout.align()` above a page.
-// `realloc` copies the smaller of the two sizes between two live, distinct blocks and frees the old
-// one only once the new one exists.
+// it. A mapped block is page-aligned (or aligned to `layout.align()` above a page, never from the
+// cache), at least its size long, and its region's length is tracked until it is unmapped or cached.
+// `alloc_zeroed` takes only fresh, zero-filled mappings. `realloc` copies the smaller of the two
+// sizes between two live, distinct blocks and frees the old one only once the new one exists.
 unsafe impl GlobalAlloc for LargeAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if is_mapped(layout.size()) {
-            return map(layout);
+            return map(layout, false);
         }
         // SAFETY: the caller's contract for `alloc`, passed on unchanged.
         unsafe { System.alloc(layout) }
@@ -224,31 +460,35 @@ unsafe impl GlobalAlloc for LargeAlloc {
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         if is_mapped(layout.size()) {
-            // Anonymous pages are zero-filled.
-            return map(layout);
+            return map(layout, true);
         }
         // SAFETY: as `alloc`.
         unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        if is_mapped(layout.size()) {
-            // SAFETY: a block of this size was mapped (see the impl's comment).
-            return unsafe { unmap(ptr, layout.size()) };
+        if owns_mapped(ptr, layout.size()) {
+            return unmap(ptr, layout.size());
         }
         // SAFETY: a block of this size came from `System`.
         unsafe { System.dealloc(ptr, layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        let (old_mapped, new_mapped) = (is_mapped(layout.size()), is_mapped(new_size));
+        let (old_mapped, new_mapped) = (owns_mapped(ptr, layout.size()), is_mapped(new_size));
         if !old_mapped && !new_mapped {
             // SAFETY: the caller's contract for `realloc`, passed on unchanged.
             return unsafe { System.realloc(ptr, layout, new_size) };
         }
-        if old_mapped && new_mapped {
-            // SAFETY: `ptr` is a mapped block of `layout.size()` bytes, which the caller owns.
-            if unsafe { resize_in_place(ptr, layout.size(), new_size) } {
+        if old_mapped && new_mapped && resize_in_place(ptr, layout.size(), new_size) {
+            return ptr;
+        }
+        if old_mapped && !new_mapped && new_size >= KEPT_BELOW {
+            // A mapped block cut back a little stays where it is, listed so that it is still
+            // returned here; when the table is full it moves to `System` below.
+            let region = region_len(ptr as usize, layout.size());
+            let pages = mapped_len(new_size).expect("smaller than a size that fit");
+            if region > pages && set_region_len(ptr as usize, region, pages) {
                 return ptr;
             }
         }
@@ -257,13 +497,22 @@ unsafe impl GlobalAlloc for LargeAlloc {
         let new_layout = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
         // SAFETY: a valid, non-zero layout.
         let new = unsafe { self.alloc(new_layout) };
-        if !new.is_null() {
-            // SAFETY: both blocks are live and distinct, each holds at least the smaller size, and
-            // the old block is freed with the layout it was allocated with.
-            unsafe {
-                std::ptr::copy_nonoverlapping(ptr, new, layout.size().min(new_size));
-                self.dealloc(ptr, layout);
+        if new.is_null() {
+            return new;
+        }
+        if old_mapped && new_mapped {
+            let old_pages = mapped_len(layout.size()).expect("a mapped block's length fit");
+            // A growth (a shrink stayed in place): the old pages move to the new block's start.
+            if old_pages <= mapped_len(new_size).unwrap_or(0) && move_pages(ptr, old_pages, new) {
+                discard(ptr, layout.size());
+                return new;
             }
+        }
+        // SAFETY: both blocks are live and distinct, each holds at least the smaller size, and the
+        // old block is freed with the layout it was allocated with.
+        unsafe {
+            std::ptr::copy_nonoverlapping(ptr, new, layout.size().min(new_size));
+            self.dealloc(ptr, layout);
         }
         new
     }
@@ -271,8 +520,25 @@ unsafe impl GlobalAlloc for LargeAlloc {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_mapped, mapped_len, page, plain_requested, LargeAlloc, LARGE};
+    use super::{
+        is_mapped, locked, mapped_len, page, plain_requested, region_len, LargeAlloc, CACHE_BYTES,
+        CACHE_SLOTS, LARGE,
+    };
+    use super::{owns_mapped, KEPT_BELOW, LENGTH_SLOTS};
     use std::alloc::{GlobalAlloc, Layout};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The cache and the length table are process-wide; the tests that read them run one at a time.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Growths whose pages `move_pages` remapped.
+    pub(super) static MOVES: AtomicUsize = AtomicUsize::new(0);
+
+    /// Whether `[ptr, ptr + len)` is mapped at all (`msync` answers `ENOMEM` for a range that is not).
+    fn is_mapped_range(ptr: *mut u8, len: usize) -> bool {
+        // SAFETY: `msync` reads no memory; an unmapped range is an error, not a fault.
+        unsafe { libc::msync(ptr.cast(), len, libc::MS_ASYNC) == 0 }
+    }
 
     /// A block of `size` bytes at `align`, filled with a pattern from `seed`.
     fn filled(size: usize, align: usize, seed: u8) -> (*mut u8, Layout) {
@@ -318,6 +584,7 @@ mod tests {
 
     #[test]
     fn a_block_keeps_its_contents_and_alignment_whatever_it_is_resized_to_8061() {
+        let _serial = SERIAL.lock().unwrap();
         let page = page();
         for align in [1, 8, 16, 64, 4096, page, page * 4, 1 << 20] {
             // Both sides below the threshold: `System`'s.
@@ -331,36 +598,170 @@ mod tests {
             resize(LARGE * 4, LARGE * 2, align);
             resize(LARGE * 2, LARGE / 2, align);
             resize(LARGE, LARGE - 1, align);
-            // Within the same pages: the block stays where it is.
+            // Within the same pages.
             resize(LARGE + 1, LARGE + 2, align);
         }
     }
 
     #[test]
-    fn a_resize_within_the_same_pages_keeps_the_block_8061() {
-        let (ptr, layout) = filled(LARGE + 10, 8, 1);
-        // SAFETY: as in `resize`.
-        let new = unsafe { LargeAlloc.realloc(ptr, layout, LARGE + 20) };
-        assert_eq!(new, ptr);
-        assert_eq!(mapped_len(LARGE + 10), mapped_len(LARGE + 20));
-        // SAFETY: freed with its new layout.
-        unsafe { LargeAlloc.dealloc(new, Layout::from_size_align(LARGE + 20, 8).unwrap()) };
-    }
-
-    #[test]
-    fn a_mapped_block_shrinks_where_it_is_8061() {
+    fn a_resize_within_the_region_keeps_the_block_8061() {
+        let _serial = SERIAL.lock().unwrap();
         let (ptr, layout) = filled(LARGE * 4, 8, 5);
+        // A shrink keeps the region, and a growth back within it stays where it is.
         // SAFETY: as in `resize`.
-        let new = unsafe { LargeAlloc.realloc(ptr, layout, LARGE * 2) };
-        assert_eq!(new, ptr, "a mapped shrink unmaps the tail in place");
-        assert!(holds(new, LARGE * 2, 5));
+        let shrunk = unsafe { LargeAlloc.realloc(ptr, layout, LARGE + 10) };
+        assert_eq!(shrunk, ptr);
+        assert!(holds(shrunk, LARGE + 10, 5));
+        let small = Layout::from_size_align(LARGE + 10, 8).unwrap();
+        assert!(region_len(ptr as usize, LARGE + 10) >= mapped_len(LARGE * 4).unwrap());
+        // SAFETY: as in `resize`.
+        let grown = unsafe { LargeAlloc.realloc(shrunk, small, LARGE * 3) };
+        assert_eq!(grown, ptr);
+        assert!(holds(grown, LARGE + 10, 5));
         // SAFETY: freed with its new layout.
-        unsafe { LargeAlloc.dealloc(new, Layout::from_size_align(LARGE * 2, 8).unwrap()) };
+        unsafe { LargeAlloc.dealloc(grown, Layout::from_size_align(LARGE * 3, 8).unwrap()) };
+    }
+
+    /// A freed region is reused by the next allocation it holds, and the cache never keeps more
+    /// than its slots and its bytes.
+    #[test]
+    fn a_freed_region_is_reused_and_the_cache_stays_bounded_8061() {
+        let _serial = SERIAL.lock().unwrap();
+        let (a, la) = filled(LARGE * 2, 8, 1);
+        // SAFETY: freed with its layout.
+        unsafe { LargeAlloc.dealloc(a, la) };
+        let (b, lb) = filled(LARGE * 2, 8, 2);
+        assert_eq!(b, a, "the freed region was handed out again");
+        // SAFETY: freed with its layout.
+        unsafe { LargeAlloc.dealloc(b, lb) };
+        // Free more regions than the cache holds, of every size up to its whole budget.
+        let blocks: Vec<_> = (0..CACHE_SLOTS * 2)
+            .map(|i| filled(LARGE + i * page(), 8, 3))
+            .collect();
+        for (ptr, layout) in blocks {
+            // SAFETY: freed with its layout.
+            unsafe { LargeAlloc.dealloc(ptr, layout) };
+        }
+        let (big, lbig) = filled(CACHE_BYTES + page(), 8, 4);
+        // SAFETY: freed with its layout; longer than the cache, so it is unmapped.
+        unsafe { LargeAlloc.dealloc(big, lbig) };
+        locked(|s| {
+            let kept = s.cache.iter().filter(|&&(at, _, _)| at != 0).count();
+            let bytes: usize = s.cache.iter().map(|&(_, len, _)| len).sum();
+            assert!(kept <= CACHE_SLOTS);
+            assert_eq!(bytes, s.cached_bytes);
+            assert!(bytes <= CACHE_BYTES, "{bytes} bytes cached");
+        });
+    }
+
+    /// A growth that cannot extend its region (the next block sits right after it) moves its pages
+    /// to the new block; the contents arrive and the old region is not handed out again.
+    #[test]
+    fn a_blocked_growth_moves_the_pages_8061() {
+        let _serial = SERIAL.lock().unwrap();
+        for _ in 0..4 {
+            let (a, la) = filled(LARGE * 2, 8, 11);
+            let (b, lb) = filled(LARGE * 2, 8, 12);
+            // SAFETY: as in `resize`.
+            let grown = unsafe { LargeAlloc.realloc(a, la, LARGE * 8) };
+            assert!(!grown.is_null());
+            assert!(holds(grown, LARGE * 2, 11));
+            assert!(holds(b, LARGE * 2, 12), "the neighbour was disturbed");
+            // SAFETY: the new block has `LARGE * 8` bytes.
+            unsafe { grown.add(LARGE * 8 - 1).write(1) };
+            let (c, lc) = filled(LARGE * 2, 8, 13);
+            assert!(
+                holds(grown, LARGE * 2, 11),
+                "a reused old region aliased the moved pages"
+            );
+            // SAFETY: each freed with its own layout.
+            unsafe {
+                LargeAlloc.dealloc(grown, Layout::from_size_align(LARGE * 8, 8).unwrap());
+                LargeAlloc.dealloc(b, lb);
+                LargeAlloc.dealloc(c, lc);
+            }
+        }
+    }
+
+    /// A growth that cannot stay in place moves its pages with `mach_vm_remap`: the contents
+    /// arrive, and the old range is unmapped, so nothing can read it or be handed it again.
+    #[test]
+    fn a_moved_growth_unmaps_the_old_range_8061() {
+        let _serial = SERIAL.lock().unwrap();
+        let before = MOVES.load(Ordering::Relaxed);
+        let mut seen = false;
+        for _ in 0..8 {
+            let (a, la) = filled(LARGE * 2, 8, 21);
+            let (b, lb) = filled(LARGE * 2, 8, 22);
+            let moves = MOVES.load(Ordering::Relaxed);
+            // SAFETY: as in `resize`.
+            let grown = unsafe { LargeAlloc.realloc(a, la, LARGE * 8) };
+            assert!(holds(grown, LARGE * 2, 21));
+            if grown != a && MOVES.load(Ordering::Relaxed) > moves {
+                seen = true;
+                assert!(
+                    !is_mapped_range(a, page()),
+                    "the moved-from range is still mapped"
+                );
+            }
+            // SAFETY: each freed with its own layout.
+            unsafe {
+                LargeAlloc.dealloc(grown, Layout::from_size_align(LARGE * 8, 8).unwrap());
+                LargeAlloc.dealloc(b, lb);
+            }
+        }
+        assert!(
+            seen || MOVES.load(Ordering::Relaxed) > before,
+            "no growth took the remap path"
+        );
+    }
+
+    /// A mapped block cut back a little below the threshold stays mapped and is still returned
+    /// here; one cut further moves to `System`; the length table never holds more than its slots.
+    #[test]
+    fn a_mapped_block_cut_back_a_little_stays_mapped_8061() {
+        let _serial = SERIAL.lock().unwrap();
+        let (a, la) = filled(LARGE * 2, 8, 31);
+        let small = KEPT_BELOW + page();
+        // SAFETY: as in `resize`.
+        let kept = unsafe { LargeAlloc.realloc(a, la, small) };
+        assert_eq!(kept, a, "kept in place");
+        assert!(owns_mapped(kept, small));
+        assert!(holds(kept, small, 31));
+        // Further down: copied to `System`.
+        // SAFETY: as in `resize`.
+        let moved =
+            unsafe { LargeAlloc.realloc(kept, Layout::from_size_align(small, 8).unwrap(), 4096) };
+        assert!(!owns_mapped(moved, 4096));
+        assert!(holds(moved, 4096, 31));
+        // SAFETY: freed with its layout.
+        unsafe { LargeAlloc.dealloc(moved, Layout::from_size_align(4096, 8).unwrap()) };
+        // More cut-back blocks than the table holds: the ones past it are copied out, and every
+        // block is still freed by the allocator that holds it.
+        let blocks: Vec<_> = (0..LENGTH_SLOTS + 8)
+            .map(|i| {
+                let (p, l) = filled(LARGE + page(), 8, i as u8);
+                // SAFETY: as in `resize`.
+                let q = unsafe { LargeAlloc.realloc(p, l, small) };
+                assert!(holds(q, small, i as u8));
+                q
+            })
+            .collect();
+        locked(|s| assert!(s.lengths.iter().filter(|&&(at, _)| at != 0).count() <= LENGTH_SLOTS));
+        for q in blocks {
+            // SAFETY: freed with its layout, by whichever allocator holds it.
+            unsafe { LargeAlloc.dealloc(q, Layout::from_size_align(small, 8).unwrap()) };
+        }
     }
 
     #[test]
-    fn a_mapped_block_is_zeroed_and_page_aligned_8061() {
+    fn a_mapped_block_from_alloc_zeroed_is_zeroed_8061() {
+        let _serial = SERIAL.lock().unwrap();
         assert!(is_mapped(LARGE), "the test binary maps large blocks");
+        // Leave a dirty region in the cache first: `alloc_zeroed` must not take it.
+        let (dirty, ld) = filled(LARGE * 3, 8, 9);
+        // SAFETY: freed with its layout.
+        unsafe { LargeAlloc.dealloc(dirty, ld) };
         let layout = Layout::from_size_align(LARGE * 3, 8).unwrap();
         // SAFETY: a non-zero size.
         let ptr = unsafe { LargeAlloc.alloc_zeroed(layout) };
@@ -378,6 +779,7 @@ mod tests {
     /// `realloc` does: the contents are still there and it is still freed with its old layout.
     #[test]
     fn a_failed_resize_answers_null_and_keeps_the_old_block_8061() {
+        let _serial = SERIAL.lock().unwrap();
         for (size, align) in [(LARGE / 2, 8), (LARGE * 2, 8), (LARGE * 2, page())] {
             let (ptr, layout) = filled(size, align, 3);
             // Far beyond any machine's memory, and still a valid layout (below `isize::MAX`).
@@ -392,7 +794,6 @@ mod tests {
             );
             // SAFETY: still the caller's, with its old layout.
             unsafe { LargeAlloc.dealloc(ptr, layout) };
-            // An allocation that large fails the same way.
             // SAFETY: a valid, non-zero layout.
             let failed = unsafe { LargeAlloc.alloc(Layout::from_size_align(huge, align).unwrap()) };
             assert!(failed.is_null());
