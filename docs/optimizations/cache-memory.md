@@ -350,7 +350,10 @@ B-tree:      B keys per node = B comparisons per cache line
    allocation, a copy and a free, as jq's `jvp_array_write` does. The trade-off: while a block grows, the old and
    the new one are both live, so one such array alone peaks at 69 MB instead of 39 MB (M4 Pro), and each growth
    copies the block (the copies add up to about its final size); wall time was unchanged within noise outside
-   large growth on the M4 Pro. `SUCCINCTLY_DEBUG_PLAIN_REALLOC=1` turns it off for an A/B.
+   large growth on the M4 Pro. A buffer that grows past 1 MiB once per run pays the overlap once: `range`'s
+   100,000-value batch (`range_batch_int`, built by `push` from empty) adds 1.5 MB to any run of a `range` longer
+   than about 33,000 values. Pre-sizing that batch would remove it on every platform (a library change, so not
+   part of this one). `SUCCINCTLY_DEBUG_PLAIN_REALLOC=1` turns it off for an A/B.
 
 ---
 
