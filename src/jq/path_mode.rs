@@ -5874,7 +5874,7 @@ fn sort_by_keys(
             has_nan,
         ),
         _ => {
-            super::eval::sort_like_jq(&mut order, |&a, &b| order_in(mode, &ks[a], &ks[b]), has_nan)
+            super::eval::sort_like_jq(&mut order, |&a, &b| order_in(mode, &ks[a], &ks[b]), has_nan);
         }
     }
     if !group {

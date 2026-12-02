@@ -2373,7 +2373,7 @@ impl<'e> Compiler<'_, 'e> {
     }
 
     /// Whether the builtin `b`, reached on its own (not collected), runs as one native leaf
-    /// ([`native_regex`], [`native_path`]) in this pass.
+    /// ([`native_regex`], [`native_path`], [`native_sort`]) in this pass.
     fn native_builtin(&self, b: &Builtin) -> bool {
         !self.paths && (native_regex(b) || native_path(b, false) || native_sort(b, false))
     }
@@ -3113,12 +3113,14 @@ impl<'e> Compiler<'_, 'e> {
 
     /// Whether `sort`, a stage of a pipe, and `rest`, the stages after it, run as one native leaf
     /// (#8311): `sort` is `sort_by(f)` or `group_by(f)` that runs natively ([`native_sort`]), and
-    /// every stage of `rest` holds nothing only the machine runs ([`needs_the_machine`]) and no path
-    /// form, and answers at most once by its form ([`at_most_once`]). Such a builtin answers every element of
-    /// its input, which the machine would materialize from the document to hold the output, where
-    /// the shipped evaluator sorts the node's cursors and the stages after it read only what they
-    /// use (`sort_by(.age) | .[0].id`), as `SUCCINCTLY_CALL_MACHINE=0` runs them ([`over_node`]).
-    /// The chain answers at most once, so running it to its end first changes nothing.
+    /// every stage of `rest` holds nothing only the machine runs ([`needs_the_machine`]) and no
+    /// path form, and answers at most once by its form ([`at_most_once`]). Such a builtin answers
+    /// every element of its input, which the machine would materialize from the document to hold
+    /// the output, where the shipped evaluator sorts the node's cursors and the stages after it
+    /// read only what they use (`sort_by(.age) | .[0].id`), as `SUCCINCTLY_CALL_MACHINE=0` runs
+    /// them ([`over_node`]). The chain answers at most once, so running it to its end first
+    /// changes nothing. The stages after it are not compiled on their own, so a variable whose
+    /// last read is in them is not dropped early ([`LastUse`]): it is held until its scope ends.
     fn sort_chain(&self, sort: &Expr, rest: &[Expr]) -> bool {
         let sorts = matches!(
             sort,

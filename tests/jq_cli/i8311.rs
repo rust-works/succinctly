@@ -740,6 +740,296 @@ fn effects_run_in_jqs_order_on_the_machine_8311() -> Result<()> {
     ])
 }
 
+/// A sort chain (`sort_by` or `group_by` with the call-free stages after it that answer at most
+/// once, one native leaf): over a document node, over a value the program built, with the later
+/// stages reading a variable, raising, answering nothing, or holding a prelude builtin.
+#[test]
+fn sort_chains_answer_as_jq_on_the_machine_8311() -> Result<()> {
+    check(&[
+        (
+            "def r: if false then r else . end; .users | sort_by(.age) | .[0].id",
+            "{\"users\":[{\"id\":1,\"age\":3},{\"id\":2,\"age\":1},{\"id\":3,\"age\":1}]}\n",
+            "2\n",
+            "",
+            0,
+        ),
+        (
+            "def r: if false then r else . end; .users | group_by(.age) | length",
+            "{\"users\":[{\"id\":1,\"age\":3},{\"id\":2,\"age\":1},{\"id\":3,\"age\":1}]}\n",
+            "2\n",
+            "",
+            0,
+        ),
+        (
+            "def r: if false then r else . end; .users | group_by(.age) | map(length)",
+            "{\"users\":[{\"id\":1,\"age\":3},{\"id\":2,\"age\":1},{\"id\":3,\"age\":1}]}\n",
+            "[2,1]\n",
+            "",
+            0,
+        ),
+        (
+            "def r: if false then r else . end; .users | sort_by(.age) | .[0].x.y",
+            "{\"users\":[{\"id\":1,\"age\":3},{\"id\":2,\"age\":1}]}\n",
+            "null\n",
+            "",
+            0,
+        ),
+        (
+            "def r: if false then r else . end; .users | sort_by(.age) | .[5] | .id",
+            "{\"users\":[{\"id\":1,\"age\":3},{\"id\":2,\"age\":1}]}\n",
+            "null\n",
+            "",
+            0,
+        ),
+        (
+            "def r: if false then r else . end; .users | sort_by(.age) | .[0] | error",
+            "{\"users\":[{\"id\":1,\"age\":3},{\"id\":2,\"age\":1}]}\n",
+            "",
+            "jq: error (at <stdin>:1) (not a string): {\"id\":2,\"age\":1}\n",
+            5,
+        ),
+        (
+            "def r: if false then r else . end; try (.users | sort_by(.age) | .[0] | error) catch .id",
+            "{\"users\":[{\"id\":1,\"age\":3},{\"id\":2,\"age\":1}]}\n",
+            "2\n",
+            "",
+            0,
+        ),
+        (
+            "def r: if false then r else . end; .users | sort_by(.age) | .[0].id | . + 1",
+            "{\"users\":[{\"id\":1,\"age\":3},{\"id\":2,\"age\":1}]}\n",
+            "3\n",
+            "",
+            0,
+        ),
+        (
+            "def r: if false then r else . end; first(.users | sort_by(.age) | .[0].id, 5)",
+            "{\"users\":[{\"id\":1,\"age\":3},{\"id\":2,\"age\":1}]}\n",
+            "2\n",
+            "",
+            0,
+        ),
+        (
+            "def r: if false then r else . end; .u | sort_by(.) | .[1:] | length",
+            "{\"u\":[3,1,2]}\n",
+            "2\n",
+            "",
+            0,
+        ),
+        (
+            "def r: if false then r else . end; [.u | sort_by(.) | .[0], .[1]]",
+            "{\"u\":[3,1,2]}\n",
+            "[1,2]\n",
+            "",
+            0,
+        ),
+        (
+            "def r: if false then r else . end; .u | sort_by(.) | .[0] | r",
+            "{\"u\":[3,1,2]}\n",
+            "1\n",
+            "",
+            0,
+        ),
+        (
+            "def r: if false then r else . end; .u | sort_by(.) | del(.[0])",
+            "{\"u\":[3,1,2]}\n",
+            "[2,3]\n",
+            "",
+            0,
+        ),
+        (
+            "def r: if false then r else . end; . as $d | $d.u | sort_by(.) | .[0] + $d.u[0]",
+            "{\"u\":[3,1,2]}\n",
+            "4\n",
+            "",
+            0,
+        ),
+        (
+            "def r: if false then r else . end; .u | sort_by(-.) | map(. * 2) | add",
+            "{\"u\":[3,1,2]}\n",
+            "12\n",
+            "",
+            0,
+        ),
+        (
+            "def r: if false then r else . end; .u | try sort_by(.) catch . | length",
+            "{\"u\":{\"a\":1}}\n",
+            "80\n",
+            "",
+            0,
+        ),
+        (
+            "def r: if false then r else . end; .u | sort_by(.) | .[0] | debug",
+            "{\"u\":[3,1,2]}\n",
+            "1\n",
+            "[\"DEBUG:\",1]\n",
+            0,
+        ),
+        (
+            "def r: if false then r else . end; [.u[]] | sort_by(.) | .[0]",
+            "{\"u\":[3,1,2]}\n",
+            "1\n",
+            "",
+            0,
+        ),
+        (
+            "def r: if false then r else . end; [.u[]] | group_by(. % 2) | length",
+            "{\"u\":[3,1,2]}\n",
+            "2\n",
+            "",
+            0,
+        ),
+        (
+            "def r: if false then r else . end; [.u[]] | sort_by(-.) | .[5]",
+            "{\"u\":[3,1,2]}\n",
+            "null\n",
+            "",
+            0,
+        ),
+        (
+            "def r: if false then r else . end; [.u[]] | sort_by(.) | .[0] | error",
+            "{\"u\":[3,1,2]}\n",
+            "",
+            "jq: error (at <stdin>:1) (not a string): 1\n",
+            5,
+        ),
+        (
+            "def r: if false then r else . end; [.u[]] | sort_by(.) | .[0] | . as $x | $x * 2",
+            "{\"u\":[3,1,2]}\n",
+            "2\n",
+            "",
+            0,
+        ),
+        (
+            "def r: if false then r else . end; [.u[]] | sort_by(.) | map(. + 1)",
+            "{\"u\":[3,1,2]}\n",
+            "[2,3,4]\n",
+            "",
+            0,
+        ),
+        (
+            "def r: if false then r else . end; [.u[]] | sort_by(.) | empty",
+            "{\"u\":[3,1,2]}\n",
+            "",
+            "",
+            0,
+        ),
+        (
+            "def r: if false then r else . end; . as $o | [.u[]] | sort_by(.) | .[0] + $o.u[0]",
+            "{\"u\":[3,1,2]}\n",
+            "4\n",
+            "",
+            0,
+        ),
+        (
+            "def r: if false then r else . end; [.u[]] | sort_by(.a?) | .[0]",
+            "{\"u\":[3,1,2]}\n",
+            "3\n",
+            "",
+            0,
+        ),
+        (
+            r#"def r: if false then r else . end; [.u[]] | try (sort_by(error("k")) | .[0]) catch ."#,
+            "{\"u\":[3,1,2]}\n",
+            "\"k\"\n",
+            "",
+            0,
+        ),
+        (
+            r#"def r: if false then r else . end; {"a":1} | sort_by(.) | .[0]"#,
+            "",
+            "",
+            "jq: error (at <unknown>): object ({\"a\":1}) and array ([[1]]) cannot be sorted, as they are not both arrays\n",
+            5,
+        ),
+    ])
+}
+
+/// A sort builtin's output where the code tracks a path or reads one: the outputs of a native sort
+/// leaf get identities of their own there, as other native leaves' do (#8248).
+#[test]
+fn sort_outputs_under_path_expressions_answer_as_jq_on_the_machine_8311() -> Result<()> {
+    check(&[
+        (
+            "def r: if false then r else . end; .a | sort_by(.) | path(.[0])",
+            "{\"a\":[2,1]}\n",
+            "[0]\n",
+            "",
+            0,
+        ),
+        (
+            "def r: if false then r else . end; .a | sort_by(.b) | [paths]",
+            "{\"a\":[{\"b\":2},{\"b\":1}]}\n",
+            "[[0],[0,\"b\"],[1],[1,\"b\"]]\n",
+            "",
+            0,
+        ),
+        (
+            "def r: if false then r else . end; .a | sort_by(.b) | .[0] | path(.b)",
+            "{\"a\":[{\"b\":2},{\"b\":1}]}\n",
+            "[\"b\"]\n",
+            "",
+            0,
+        ),
+        (
+            "def r: if false then r else . end; [.a[]] | sort_by(.b) | .[0] | path(.b)",
+            "{\"a\":[{\"b\":2},{\"b\":1}]}\n",
+            "[\"b\"]\n",
+            "",
+            0,
+        ),
+        (
+            "def r: if false then r else . end; [.a[]] | sort_by(.b) | .[0].b |= . + 1",
+            "{\"a\":[{\"b\":2},{\"b\":1}]}\n",
+            "[{\"b\":2},{\"b\":2}]\n",
+            "",
+            0,
+        ),
+        (
+            r#"def r: if false then r else . end; [.a[]] | unique_by(.b) | .[0] | getpath(["b"])"#,
+            "{\"a\":[{\"b\":2},{\"b\":1}]}\n",
+            "1\n",
+            "",
+            0,
+        ),
+        (
+            "def r: if false then r else . end; .a | min_by(.b) | path(..)",
+            "{\"a\":[{\"b\":2},{\"b\":1}]}\n",
+            "[]\n[\"b\"]\n",
+            "",
+            0,
+        ),
+        (
+            "def r: if false then r else . end; [.a[]] | min_by(.b) | path(..)",
+            "{\"a\":[{\"b\":2},{\"b\":1}]}\n",
+            "[]\n[\"b\"]\n",
+            "",
+            0,
+        ),
+        (
+            "def r: if false then r else . end; [.a[] | .b] | unique | path(.[0])",
+            "{\"a\":[{\"b\":2},{\"b\":1}]}\n",
+            "[0]\n",
+            "",
+            0,
+        ),
+        (
+            "def r: if false then r else . end; .a |= sort_by(.b)",
+            "{\"a\":[{\"b\":2},{\"b\":1}]}\n",
+            "{\"a\":[{\"b\":1},{\"b\":2}]}\n",
+            "",
+            0,
+        ),
+        (
+            "def r: if false then r else . end; .a[] |= (sort_by(.)? // .)",
+            "{\"a\":[[2,1],3]}\n",
+            "{\"a\":[[1,2],3]}\n",
+            "",
+            0,
+        ),
+    ])
+}
+
 /// A closure that recurses deep, which the machine runs on its own stacks: jq 1.7.1 answers
 /// `[[1,2,3],3]`, and so does the machine. With the switch `0` the shipped route either answers the
 /// same or refuses with its recursion-depth refusal, which names the definition or not depending

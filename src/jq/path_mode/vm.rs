@@ -3258,21 +3258,28 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         // index it again first.
         if let Some(sort) = &leaf.sorts {
             if let Some(v) = self.sort_value(sort, &view, &input)? {
-                let Some(rest) = &sort.rest else {
-                    self.check_clock()?;
-                    self.check_leaf(&v)?;
-                    self.push_owned(v)?;
-                    return Ok(Flow::Next(pc + 1));
+                // A chain's later stages, which answer at most once.
+                let (mut outputs, end) = match &sort.rest {
+                    None => (alloc::vec![v], None),
+                    Some(rest) => {
+                        let env = Env::over_slots(&view);
+                        let mut outputs = Vec::new();
+                        let end = self.it.eval(rest, &env, v, Reg::top(), &mut |v, _| {
+                            outputs.push(v);
+                            Ok(())
+                        });
+                        (outputs, end.err())
+                    }
                 };
-                // A sort chain's later stages, which answer at most once.
-                let env = Env::over_slots(&view);
-                let mut outputs = Vec::new();
-                let end = self.it.eval(rest, &env, v, Reg::top(), &mut |v, _| {
-                    outputs.push(v);
-                    Ok(())
-                });
+                // As a native leaf's outputs are ([`Self::native_leaf`]).
+                if code.identities {
+                    let keys = self.it.key_ids.get();
+                    for v in &mut outputs {
+                        promote_native(v, keys);
+                    }
+                }
                 self.check_clock()?;
-                return self.answer(V::owned_vec(outputs), end.err(), pc);
+                return self.answer(V::owned_vec(outputs), end, pc);
             }
         }
         if leaf.native || leaf.shipped {
