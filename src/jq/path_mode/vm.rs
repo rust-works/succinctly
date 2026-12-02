@@ -3300,7 +3300,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
     /// first ([`Vm::promote_vars`]). Its outputs are nodes where it answers nodes, and are taken
     /// up as an `Interp` leaf's are. A native path leaf runs here too (#8296), as
     /// `SUCCINCTLY_CALL_MACHINE=0` runs it over the node: one that builds from its input with the
-    /// run's memo set aside ([`DocNodes::eval_alone`], [`compile::LeafCode::alone`]).
+    /// run's memo set aside ([`DocNodes::eval_alone`], [`compile::LeafCode::path`]).
     #[cold]
     #[inline(never)]
     fn doc_leaf(&mut self, k: u32, node: usize, pc: usize) -> Result<Flow, Raise> {

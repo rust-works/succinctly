@@ -2401,6 +2401,7 @@ impl<'e> Compiler<'_, 'e> {
                     && !self.staged
                     && !self.paths
                     && collects_native(source)
+                    && over_node(e)
                     && !any_subexpr(e, &mut needs_the_machine) =>
             {
                 self.leaf_code(e, true)?;
