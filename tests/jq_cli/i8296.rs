@@ -174,3 +174,52 @@ fn native_path_builtins_read_the_document_through_its_index_8296() -> Result<()>
         ),
     ])
 }
+
+/// #8296's review: a `reduce` over a path generator is one native leaf only where the rest of it
+/// is what a leaf may hold. A `?//` in its init has its alternatives retried by an error raised
+/// after the fold's output (here the `error("x")` that follows), which a leaf, run to its end
+/// first, cannot; and a generator in its init that a consumer outside stops (`limit`, `first`)
+/// would be run to its end by a leaf, a billion arrays of ten thousand numbers. Each row answers
+/// as jq 1.7.1 does, small and quickly, with the switch unset and `0`.
+#[test]
+fn a_fold_holding_what_no_leaf_may_runs_on_the_machine_8296() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("small.json");
+    std::fs::write(
+        &file,
+        "{\"a\":1,\"b\":[1,{\"c\":2},[]],\"e\":{},\"f\":null,\"g\":\"s\"}\n",
+    )?;
+    for (body, want) in [
+        (
+            r#"(reduce paths as $p ((.b as [$a] ?// $a | $a); .)) | if type=="number" then error("x") else . end"#,
+            "[1,{\"c\":2},[]]\n",
+        ),
+        (
+            r#"(reduce paths(type=="number") as $p ((.b as [$a] ?// $a | $a); .)) | if type=="number" then error("x") else . end"#,
+            "[1,{\"c\":2},[]]\n",
+        ),
+        (
+            r#"try ((reduce paths as $p ((.b as [$a] ?// $a | $a); .)) | if type=="number" then error("x") else . end) catch ."#,
+            "[1,{\"c\":2},[]]\n",
+        ),
+        (
+            "[limit(2; reduce paths as $p (range(1e9) | [range(10000)]; .)) | length]",
+            "[10000,10000]\n",
+        ),
+        (
+            "first(reduce paths as $p (range(1;infinite) | [range(1000)]; .)) | length",
+            "1000\n",
+        ),
+    ] {
+        let filter = format!("{D}{body}");
+        for off in [false, true] {
+            let (out, err, code, _) = run(&filter, &file, off, dir.path())?;
+            assert_eq!(
+                (out.as_str(), err.as_str(), code),
+                (want, "", 0),
+                "off={off}: {body}"
+            );
+        }
+    }
+    Ok(())
+}

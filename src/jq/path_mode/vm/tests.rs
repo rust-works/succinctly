@@ -5231,6 +5231,19 @@ fn a_fold_over_a_path_generator_is_one_native_leaf_8296() {
             &[r#""e""#],
             true,
         ),
+        // #8296's review: what no leaf may hold keeps the fold on the machine. A generator in the
+        // init that `first` stops, which a leaf would run to its end:
+        (
+            "[1,[2]] | first(reduce paths as $p (range(3); . + 1))",
+            &["3"],
+            false,
+        ),
+        // and a `?//` in the init, whose alternatives the error after the fold retries.
+        (
+            r#"[1,[2]] | (reduce paths as $p ((.[1] as [$a] ?// $a | $a); .)) | if type == "number" then error("x") else . end"#,
+            &["[2]"],
+            false,
+        ),
     ] {
         let filter = format!("{R}{filter}");
         assert_eq!(machine(&filter), ok(want), "{filter}");

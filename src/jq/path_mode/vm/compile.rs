@@ -2219,6 +2219,36 @@ impl<'e> Compiler<'_, 'e> {
         Ok(())
     }
 
+    /// Whether the `reduce` `e`, its source a native path generator, is a leaf but for the source
+    /// (#8296's review): the same `reduce` over `.` is one under the wide rule ([`is_leaf`]), so
+    /// its patterns hold no `?//` (whose alternatives an error after the fold's output must be
+    /// able to retry), its init no generator a consumer outside could stop (`first(reduce paths
+    /// as $p (range(1e9); .))`, which a leaf would run to its end), and nothing in it has an effect.
+    fn folds_in_a_leaf(&self, e: &Expr) -> bool {
+        let Expr::Reduce {
+            patterns,
+            init,
+            update,
+            ..
+        } = e
+        else {
+            return false;
+        };
+        let over_identity = Expr::Reduce {
+            input: Box::new(Expr::Identity),
+            patterns: patterns.clone(),
+            init: init.clone(),
+            update: update.clone(),
+        };
+        is_leaf(
+            &over_identity,
+            Rule {
+                wide: true,
+                ..self.rule()
+            },
+        )
+    }
+
     /// Whether the builtin `b`, reached on its own (not collected), runs as one native leaf
     /// ([`native_regex`], [`native_path`]) in this pass.
     fn native_builtin(&self, b: &Builtin) -> bool {
@@ -2396,12 +2426,14 @@ impl<'e> Compiler<'_, 'e> {
             // A `reduce` over a native path generator whose patterns, init and update hold nothing
             // only the machine runs is one native leaf too (#8296): the existing evaluator folds
             // each path as `paths(f)` produces it (#987), where the machine took them collected.
+            // The rest of the `reduce` must be what a leaf may hold ([`folds_in_a_leaf`]).
             Expr::Reduce { input: source, .. }
                 if self.wide
                     && !self.staged
                     && !self.paths
                     && collects_native(source)
                     && over_node(e)
+                    && self.folds_in_a_leaf(e)
                     && !any_subexpr(e, &mut needs_the_machine) =>
             {
                 self.leaf_code(e, true)?;
