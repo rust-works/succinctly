@@ -1,11 +1,13 @@
 //! The `succinctly` binary: the CLI lives in the library as `succinctly::cli` (#7384).
 
-/// #8061: on macOS a large block grows by a fresh allocation, not by `realloc`, whose moved-out
-/// regions the allocator keeps resident. See `src/bin/succinctly/large_realloc.rs`.
+/// #8061: on macOS a block of 1 MiB or more gets pages of its own, so freeing it returns them
+/// to the system instead of to the allocator's cache. See `src/large_alloc.rs`.
+#[cfg(target_os = "macos")]
+mod large_alloc;
+
 #[cfg(target_os = "macos")]
 #[global_allocator]
-static ALLOCATOR: succinctly::cli::large_realloc::FreshLargeRealloc =
-    succinctly::cli::large_realloc::FreshLargeRealloc;
+static ALLOCATOR: large_alloc::LargeAlloc = large_alloc::LargeAlloc;
 
 fn main() -> anyhow::Result<()> {
     succinctly::cli::main()

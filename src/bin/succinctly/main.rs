@@ -2616,9 +2616,6 @@ pub fn main() -> Result<()> {
     // #7412: the loader is done with the relocation table; its pages need not stay in the RSS.
     relocation_pages::release();
     malloc_arena::use_one();
-    // #8061: macOS grows a large block by a fresh allocation; this reads the switch that turns it off.
-    #[cfg(target_os = "macos")]
-    large_realloc::configure_from_env();
     // Run everything on a thread with an explicitly sized stack, then
     // propagate its result. A panic in the child is resumed here rather than
     // swallowed, so panic behaviour (and the abort/backtrace a panic produces)
@@ -3949,8 +3946,6 @@ mod jq_runner;
 mod jq_seq_reader;
 mod jq_stream_errors;
 mod json_validate;
-#[cfg(target_os = "macos")]
-pub mod large_realloc;
 mod m2_gate;
 mod main_thread_stack;
 mod malloc_arena;

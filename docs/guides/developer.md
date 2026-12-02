@@ -239,12 +239,12 @@ route is pinned, and runs that code on every document (#7977 step 5), which `che
 `scripts/call_machine/per_record.py` compares a routed program's per-record cost over NDJSON with one document
 holding the same records, for the bench boxes too.
 
-On macOS the binary's global allocator (`src/main.rs`, `src/bin/succinctly/large_realloc.rs`) grows a block of
-1 MiB or more by a fresh allocation, a copy and a free instead of `realloc`, whose moved-out regions macOS's
-allocator keeps resident (#8061). `SUCCINCTLY_DEBUG_PLAIN_REALLOC=1` (any non-empty value but `0`) turns that off
-for the run, so one binary is measured both ways; it is read once, at the start of `main`, and changes no answer
+On macOS the binary's global allocator (`src/main.rs`, `src/large_alloc.rs`) maps a block of 1 MiB or more with
+`mmap` and returns it with `munmap`, instead of leaving it in macOS's cache of freed large blocks (#8061).
+`SUCCINCTLY_DEBUG_PLAIN_REALLOC=1` (any non-empty value but `0`) makes every block the system allocator's for the
+run, so one binary is measured both ways; it is read once, at the first large allocation, and changes no answer
 (`tests/jq_cli/i8061.rs`).
-The library installs no allocator, and Linux and Windows builds compile the wrapper out.
+The library installs no allocator, and Linux and Windows builds compile it out.
 
 ### Differential sweeps against jq
 

@@ -340,20 +340,25 @@ B-tree:      B keys per node = B comparisons per cache line
    }
    ```
 
-4. **Grow a large block by a fresh allocation on macOS** (#8061): `Vec` grows by `realloc`, and macOS's
-   allocator keeps the region a large `realloc` moved out of resident without handing it out again. A program
-   that built and dropped a 1M-element array once per output (`range(100) | [range(1e6)] | length`) peaked at
-   1,964 MB on an M4 Pro (69 MB now) where jq 1.7.1 stays near 50 MB; `heap` counted 34 MB live and `vmmap` 1.9 GB in 64
+4. **Give a large block pages of its own on macOS** (#8061): macOS's allocator keeps freed large blocks in a
+   cache, resident, and a block a `realloc` moved out of is one it does not hand out again. A program that
+   built and dropped a 1M-element array once per output (`range(100) | [range(1e6)] | length`) peaked at
+   1,964 MB on an M4 Pro where jq 1.7.1 stays near 50 MB; `heap` counted 34 MB live and `vmmap` 1.9 GB in 64
    `MALLOC_LARGE (empty)` regions. A libc-only probe (grow a buffer to 32 MiB by doubling, 40 times) peaks at
-   1,294 MB with `realloc` and 77 MB with malloc + copy + free; Linux's glibc stays flat either way. The binary's
-   macOS allocator (`src/bin/succinctly/large_realloc.rs`) therefore grows a block of 1 MiB or more by a fresh
-   allocation, a copy and a free, as jq's `jvp_array_write` does. The trade-off: while a block grows, the old and
-   the new one are both live, so one such array alone peaks at 69 MB instead of 39 MB (M4 Pro), and each growth
-   copies the block (the copies add up to about its final size); wall time was unchanged within noise outside
-   large growth on the M4 Pro. A buffer that grows past 1 MiB once per run pays the overlap once: `range`'s
-   100,000-value batch (`range_batch_int`, built by `push` from empty) adds 1.5 MB to any run of a `range` longer
-   than about 33,000 values. Pre-sizing that batch would remove it on every platform (a library change, so not
-   part of this one). `SUCCINCTLY_DEBUG_PLAIN_REALLOC=1` turns it off for an A/B.
+   1,294 MB with `realloc`; Linux's glibc unmaps a freed large block and stays flat.
+
+   The binary's macOS allocator (`src/large_alloc.rs`) maps every block of 1 MiB or more with `mmap` and unmaps
+   it when it is freed, so its pages go back to the system at once. A resize between two mapped sizes stays in
+   place when it can (a shrink unmaps the tail; a growth maps the pages right after the block, with an address
+   hint and never `MAP_FIXED`), and otherwise copies. A first design that only grew a large block by a fresh
+   allocation and a copy (#8306) fixed the issue's program but freed every old block into the same cache, so
+   a piped read that grows its buffer by doubling, a large `sort` or `tojson` and a `shrink_to_fit` peaked
+   higher than before (the 297 MB pipe went from 301 to 606 MB); mapping the block avoids the cache for growth,
+   shrink and free alike.
+
+   The threshold is 1 MiB, 64 pages of 16 KiB: a block that size costs two system calls against the page
+   faults that touching it costs anyway, and the retention shows from there up (the `range` batch of 2-4 MiB
+   was enough). `SUCCINCTLY_DEBUG_PLAIN_REALLOC=1` turns it off for an A/B.
 
 ---
 
