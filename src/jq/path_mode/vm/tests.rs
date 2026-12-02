@@ -329,6 +329,8 @@ struct Build {
     /// Leaves that collect the generators they hold ([`compile::compile_built`]); without them
     /// step 1's rule, under which the machine runs every `.[]` and `range` itself.
     leaves: bool,
+    /// Growths let through on the last sample of the memory ([`Vm::fits_last_sample`]).
+    skips: bool,
 }
 
 impl Build {
@@ -337,6 +339,7 @@ impl Build {
         jumps: true,
         drops: true,
         leaves: true,
+        skips: true,
     };
 
     /// Step 1's leaves: the machine's own code for every `[...]`, `reduce`, `.[]` and `range`,
@@ -358,6 +361,7 @@ fn machine_built(limits: Limits, filter: &str, build: Build) -> Result<Answer, S
         let mut outputs = Vec::new();
         let mut vm = Vm::new(&it, &code, limits);
         vm.drops = build.drops;
+        vm.skips = build.skips;
         let result = vm.exec(input, &mut |v| {
             outputs.push(v.to_json_jq_preserve());
             true
@@ -3551,6 +3555,83 @@ fn the_memory_is_sampled_at_most_once_a_millisecond_while_it_stands_still_8064()
         "{answer:?}"
     );
     assert!(samples() <= 5, "{} samples", samples());
+}
+
+/// A growth of a stack or an accumulator goes by the last sample of the memory while it is under a
+/// millisecond old and the growth fits in half the room it left, so a run of small growths reads
+/// the memory about once a period of the CPU's counter ([`ticks::per_millisecond`]: a millisecond
+/// on ARM64, a million ticks on x86_64, a quarter of one at 4 GHz), as a run of check points reads
+/// it about once a millisecond, instead of at every growth (#8282: three reads a record on NDJSON,
+/// one per container on a walk, each a system call). Without it the same run reads at nearly every
+/// growth.
+#[cfg(feature = "std")]
+#[test]
+fn a_run_of_growths_samples_the_memory_at_most_once_a_millisecond_8282() {
+    // 20,000 collectors of five values each, the machine's own (`NARROW`): two growths each.
+    let filter = "[range(20000) | [., . + 1, . + 2, . + 3, . + 4]] | length";
+    let started = std::time::Instant::now();
+    let counted = ticks::now();
+    assert_eq!(
+        machine_built(probed(SHIPPED, 1 << 30, 1 << 20, 0), filter, Build::NARROW),
+        Ok(ok(&["20000"]))
+    );
+    let periods = ticks::now().wrapping_sub(counted) / ticks::per_millisecond().max(1);
+    let periods = u32::try_from(periods).unwrap_or(u32::MAX);
+    let millis = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+    // At most one a period of the counter for the growths, one a millisecond for the check
+    // points' clock, which keeps its own period, and one a [`GROWTH_BACKSTOP`] growths.
+    let backstops = 40_000 / u32::from(GROWTH_BACKSTOP);
+    assert!(
+        samples()
+            <= periods
+                .saturating_add(millis)
+                .saturating_add(backstops)
+                .saturating_add(4),
+        "{} samples in {millis} ms, {periods} periods of the counter",
+        samples()
+    );
+    let every = Build {
+        skips: false,
+        ..Build::NARROW
+    };
+    assert_eq!(
+        machine_built(probed(SHIPPED, 1 << 30, 1 << 20, 0), filter, every),
+        Ok(ok(&["20000"]))
+    );
+    assert!(samples() >= 40_000, "{} samples", samples());
+}
+
+/// Going by the last sample changes no answer and no refusal while the memory read stands still
+/// (#8282): a growth is let through on it only when it would have been on a reading, since the
+/// reading is the last sample. Collectors and recursions with and without frames to keep, against
+/// limits from 16 KiB to 1 MiB above what the process holds, on the machine's own collectors. (A
+/// fold's state is refused only as the memory read grows, which a probe that stands still never
+/// shows.)
+#[test]
+fn going_by_the_last_sample_changes_no_answer_8282() {
+    let filters = [
+        "[def f: ., (. + 1 | f); 0 | f] | length",
+        "[def f: [range(10)], (. + 1 | f); 0 | f] | length",
+        "def f($n): if $n == 0 then 0 else f($n - 1) + 1 end; f(300000)",
+        "def f: [range(100)] as $a | f, ($a | length); f | empty",
+        "def f: if . > 0 then (. - 1 | f), . else . end; [64000 | f] | length",
+        "[range(200000) | [., . + 1]] | length",
+        "def f: if . < 100000 then . + 1 | f else . end; 0 | f",
+    ];
+    for room in [16 << 10, 256 << 10, 1 << 20] {
+        for filter in filters {
+            let probe = || probed(SHIPPED, (1 << 20) + room, 1 << 20, 0);
+            let every = Build {
+                skips: false,
+                ..Build::NARROW
+            };
+            assert_eq!(
+                machine_built(probe(), filter, Build::NARROW),
+                machine_built(probe(), filter, every),
+                "{filter} with {room} bytes of room"
+            );
+        }
+    }
 }
 
 /// A value built counts towards the next sample by its size, estimated in O(1) (a string's

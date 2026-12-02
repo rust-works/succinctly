@@ -278,6 +278,12 @@ const SAMPLE_PERIOD: std::time::Duration = std::time::Duration::from_millis(1);
 #[cfg(feature = "std")]
 const LEAF_BACKSTOP: u8 = 64;
 
+/// Growths a run lets through on one sample of the process's memory before it reads another,
+/// whatever the CPU's counter says ([`Vm::growth_fits`], #8282): a counter that stalls cannot leave
+/// a run of growths unsampled.
+#[cfg(feature = "std")]
+const GROWTH_BACKSTOP: u16 = 1024;
+
 /// Consecutive failed reads of the probe after which a run gives it up: the probe is dropped for
 /// the rest of that run and the later documents of the same compiled program ([`Spare`]), and
 /// the shipped output bound applies there again; a nested run or another program asks the probe
@@ -317,6 +323,13 @@ struct Sampler {
     /// Leaves left before one asks `Instant` whatever the counter says ([`LEAF_BACKSTOP`]).
     #[cfg(feature = "std")]
     leaves: u8,
+    /// The CPU's counter when the last sample was read ([`Vm::reading`]), which a growth that
+    /// fits the room it left goes by for a millisecond ([`Vm::growth_fits`], #8282).
+    #[cfg(feature = "std")]
+    read: u64,
+    /// Growths let through on the last sample since it was read, up to [`GROWTH_BACKSTOP`].
+    #[cfg(feature = "std")]
+    skipped: u16,
     /// How many times a leaf asked the clock ([`Vm::leaf_clock`]), for the test of the backstop.
     #[cfg(all(test, feature = "std"))]
     leaf_clocks: u32,
@@ -338,6 +351,10 @@ impl Default for Sampler {
             per_ms: u64::MAX,
             #[cfg(feature = "std")]
             leaves: 1,
+            #[cfg(feature = "std")]
+            read: 0,
+            #[cfg(feature = "std")]
+            skipped: 0,
             #[cfg(all(test, feature = "std"))]
             leaf_clocks: 0,
             failures: 0,
@@ -986,6 +1003,10 @@ struct Vm<'c, 'e, V: MValue = OwnedValue> {
     /// differential test that dropping them changes no answer.
     #[cfg(test)]
     drops: bool,
+    /// Whether a growth may go by the last sample ([`Vm::fits_last_sample`]); off only for the
+    /// differential test that doing so changes no answer.
+    #[cfg(test)]
+    skips: bool,
 }
 
 /// Make room for one more element in `v` by doubling its charged capacity `cap`, or say it
@@ -1512,6 +1533,8 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             steps: 0,
             #[cfg(test)]
             drops: true,
+            #[cfg(test)]
+            skips: true,
         }
     }
 
@@ -1758,7 +1781,60 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         self.sampler.failures = 0;
         self.sampler.built = 0;
         self.sampler.last = now;
+        #[cfg(feature = "std")]
+        {
+            self.sampler.read = ticks::now();
+            self.sampler.skipped = 0;
+        }
         Some(now)
+    }
+
+    /// Whether a growth that may take `held` bytes more is let through on the last sample, without
+    /// reading another (#8282): the sample was read under a period of the CPU's counter ago
+    /// ([`ticks::per_millisecond`]: a millisecond on ARM64, read from `cntfrq_el0`; a million ticks
+    /// on x86_64, a millisecond at 1 GHz and less above it, a quarter of one at 4 GHz; no window
+    /// elsewhere, where every growth reads), fewer than [`GROWTH_BACKSTOP`] growths ago, and
+    /// `held`, with what was built and grown since, fits in half the room it left. That is the
+    /// rule a check point samples by ([`Vm::tick`]), so a growth sees what a check point would:
+    /// the memory at most a millisecond ago and every byte estimated since, and a growth that
+    /// could spend half the room is read for. What it lets through counts as built, bringing the
+    /// next sample forward.
+    ///
+    /// Before it a growth read the process's memory every time: three reads a record on NDJSON
+    /// and one per container collected on a walk of a document, each a system call
+    /// (`/proc/self/statm`, `proc_pid_rusage`), which cost the machine up to half a second of
+    /// system time per 15 MB on WSL2.
+    #[inline]
+    fn fits_last_sample(&mut self, held: usize, limit: usize) -> bool {
+        #[cfg(test)]
+        if !self.skips {
+            return false;
+        }
+        #[cfg(feature = "std")]
+        {
+            let sampler = &mut self.sampler;
+            if sampler.last == 0 || sampler.skipped >= GROWTH_BACKSTOP {
+                return false;
+            }
+            if sampler.per_ms == u64::MAX {
+                sampler.per_ms = ticks::per_millisecond();
+            }
+            if ticks::now().wrapping_sub(sampler.read) >= sampler.per_ms {
+                return false;
+            }
+            let built = sampler.built.saturating_add(held);
+            if built >= limit.saturating_sub(sampler.last) / 2 {
+                return false;
+            }
+            sampler.built = built;
+            sampler.skipped += 1;
+            true
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let _ = (held, limit);
+            false
+        }
     }
 
     /// The bytes the control stacks' blocks hold past what the run has filled: what they can come
@@ -2082,10 +2158,12 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
     /// Whether the process has room, under [`Limits::memory`]'s limit, for a vector of `old`
     /// bytes to grow: its elements are moved into the new block while the old one is still held,
     /// so for that moment the process holds `old` bytes more (#8064). Asked of every growth of a
-    /// stack or an accumulator, which is rare and moves the process's memory by more than any one
-    /// check point does. An accumulator's refusal is the memory bound's (`memory`), with its
-    /// wording; a control stack's is a deep recursion's, with the recursion wording, as past the
-    /// control-state budget, unless the process was past the limit before the stack grew.
+    /// stack or an accumulator, which can move the process's memory by more than any one check
+    /// point does: it reads the memory unless the last sample is recent and leaves room for the
+    /// growth by the check points' own rule ([`Vm::fits_last_sample`], #8282). An accumulator's
+    /// refusal is the memory bound's (`memory`), with its wording; a control stack's is a deep
+    /// recursion's, with the recursion wording, as past the control-state budget, unless the
+    /// process was past the limit before the stack grew.
     #[cold]
     #[inline(never)]
     fn growth_fits(&mut self, old: usize, memory: bool) -> bool {
@@ -2098,9 +2176,6 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         let Some(probe) = self.limits.memory else {
             return true;
         };
-        let Some(now) = self.reading() else {
-            return true;
-        };
         // A control stack's new block is filled as the run deepens, with no check point between
         // (a call is none), and so are the room the other stacks have left: a stack's growth is
         // let through only while the whole new block, twice the old, and that room fit. An
@@ -2109,6 +2184,12 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             old
         } else {
             old.saturating_mul(2).saturating_add(self.unfilled())
+        };
+        if self.fits_last_sample(held, probe.limit) {
+            return true;
+        }
+        let Some(now) = self.reading() else {
+            return true;
         };
         if now.saturating_add(held) <= probe.limit {
             return true;
