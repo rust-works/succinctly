@@ -15630,6 +15630,15 @@ mod doc_memo {
         Scope(previous)
     }
 
+    /// Set the run's memo aside until the answer is dropped (#8296): what is materialized
+    /// meanwhile is not remembered and shares nothing with what the run remembered, as on the
+    /// shipped route. The entries the memo registered stay in the embed table.
+    pub(crate) fn suspend() -> Scope {
+        let previous = MEMO.with(|m| m.borrow_mut().take());
+        ACTIVE.with(|a| a.set(false));
+        Scope(previous)
+    }
+
     #[inline]
     pub(crate) fn active() -> bool {
         ACTIVE.with(Cell::get)
@@ -15819,6 +15828,9 @@ mod doc_memo {
     use super::{DocumentCursor, OwnedValue};
     pub(crate) struct Scope;
     pub(crate) fn enter(_document: usize, _budget: usize) -> Scope {
+        Scope
+    }
+    pub(crate) fn suspend() -> Scope {
         Scope
     }
     pub(crate) fn whole() -> bool {
@@ -16136,6 +16148,24 @@ impl<C: DocumentCursor, S: EvalSemantics> DocNodes for CursorDocument<C, S> {
     }
 
     fn eval(&self, expr: &Expr, node: usize, out: &mut Vec<DocVal>) -> Option<Control> {
+        self.eval_remembering(expr, node, out, true)
+    }
+
+    fn eval_alone(&self, expr: &Expr, node: usize, out: &mut Vec<DocVal>) -> Option<Control> {
+        self.eval_remembering(expr, node, out, false)
+    }
+}
+
+impl<C: DocumentCursor, S: EvalSemantics> CursorDocument<C, S> {
+    /// [`DocNodes::eval`], or [`DocNodes::eval_alone`] (`remember: false`, the memo set aside
+    /// while the leaf runs, [`doc_memo::suspend`]).
+    fn eval_remembering(
+        &self,
+        expr: &Expr,
+        node: usize,
+        out: &mut Vec<DocVal>,
+        remember: bool,
+    ) -> Option<Control> {
         let c = push_or_control!(self.cursor(node));
         // Streamed, as the shipped route evaluates a program (`eval_each_with_cursor_shipped`):
         // a consumer that stops early (`limit(3; .[])`, `first(f)`) stops its producer, where
@@ -16153,6 +16183,7 @@ impl<C: DocumentCursor, S: EvalSemantics> DocNodes for CursorDocument<C, S> {
                     }
                 }
             };
+            let _aside = (!remember).then(doc_memo::suspend);
             eval_each_generic::<S, C::Value>(expr, c.value(), false, Some(c), &mut sink)
         };
         // One read for the node itself, and one per element `.[]` handed out.

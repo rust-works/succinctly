@@ -421,6 +421,12 @@ pub(super) struct LeafCode {
     /// input is a node of the document and over the value otherwise (#7977 step 10, yq mode:
     /// [`Code::keeps_nodes`]), never `Interp::eval`, whose rules are jq's.
     pub shipped: bool,
+    /// Whether it is a native path builtin that runs over a node ([`over_node`], #8296): on a run
+    /// over a document, a node input is handed to the shipped evaluator as the node, which reads
+    /// and builds it as `SUCCINCTLY_CALL_MACHINE=0` does, nothing of it remembered by the run
+    /// ([`super::DocNodes::eval_alone`]), rather than promoted and written out for the bridge to
+    /// index again.
+    pub path: bool,
 }
 
 /// A compiled program. It owns everything it holds and nothing in it changes while it runs (a
@@ -448,9 +454,11 @@ pub(super) struct Code {
     pub identities: bool,
     /// The static chains [`Insn::ChainPaths`] resolves.
     pub chains: Vec<Chain>,
-    /// Whether the program reaches a path form ([`is_path_form`]), in its own text or in a
-    /// prelude body it runs: one that can ask a value's identity, so a run over a document
-    /// materializes it (`Compiled::reads_documents`, #7977 step 9).
+    /// Whether the program reaches a path form ([`is_path_form`]) the machine runs, in its own
+    /// text or in a prelude body it runs: one that can ask a value's identity, so a run over a
+    /// document materializes it (`Compiled::reads_documents`, #7977 step 9). In jq mode a path
+    /// form a native leaf runs does not count: the shipped evaluator runs it over the node or the
+    /// value it is handed, identities and all, as `SUCCINCTLY_CALL_MACHINE=0` does (#8296).
     pub paths: bool,
     /// Whether the program reaches a builtin with an effect beyond its outputs (`input`,
     /// `debug`, `stderr`, `halt`, ...: [`repeats_effect`]), in its own text or a body it compiles: a
@@ -556,8 +564,8 @@ struct Compiler<'c, 'e> {
     paths: bool,
     /// Whether the program holds such a path expression ([`asks_identity`]).
     saw_paths: bool,
-    /// Whether the program reaches a path form ([`is_path_form`]), in its own text or a body
-    /// it compiles ([`Code::paths`]).
+    /// Whether the program reaches a path form ([`is_path_form`]) the machine runs, in its own
+    /// text or a body it compiles ([`Code::paths`]).
     saw_path_forms: bool,
     /// Whether the program reaches an effect ([`Code::effects`]).
     saw_effects: bool,
@@ -1036,6 +1044,44 @@ fn collects_native(inner: &Expr) -> bool {
     }
 }
 
+/// Whether `e`, a native leaf's expression, runs over a node on a run over a document (#8296):
+/// a path builtin that builds its outputs from its input (`walk`, `tostream`, `pick`,
+/// `map_values` and the `*_entries`), alone or collected, or a `reduce` over a path generator.
+/// The shipped evaluator over the node is the work `SUCCINCTLY_CALL_MACHINE=0` does, where the
+/// value promoted for the bridge was written out and indexed again (12-35% of `walk`'s and
+/// `[tostream]`'s run). A path generator alone and `del` keep the materialized document and the
+/// bridge: there the owned evaluator over the reindexed copy beat the shipped one over the
+/// document, and the machine's run was the faster one.
+fn over_node(e: &Expr) -> bool {
+    use Builtin as B;
+    match e {
+        Expr::Paren(inner) | Expr::Array(inner) => over_node(inner),
+        Expr::Reduce { input, .. } => matches!(
+            strip(input),
+            Expr::Builtin(B::Paths | B::PathsFilter(_) | B::LeafPaths)
+        ),
+        Expr::Builtin(b) => matches!(
+            b,
+            B::Walk(_)
+                | B::ToStream
+                | B::Pick(_)
+                | B::MapValues(_)
+                | B::ToEntries
+                | B::FromEntries
+                | B::WithEntries(_)
+        ),
+        _ => false,
+    }
+}
+
+/// `e` without the parentheses around it.
+fn strip(e: &Expr) -> &Expr {
+    match e {
+        Expr::Paren(inner) => strip(inner),
+        other => other,
+    }
+}
+
 /// The path builtins jq defines over `path(f)`, `_modify` and `to_entries` (#8248), which the
 /// machine otherwise runs as their prelude bodies, a fold of interpreted steps per element where
 /// the existing evaluator has native code: `Some(true)` for a generator, which can answer once
@@ -1465,7 +1511,12 @@ impl<'e> Compiler<'_, 'e> {
         match body {
             Body::Main(e) => {
                 self.saw_paths |= any_subexpr(e, &mut asks_identity);
-                self.saw_path_forms |= any_subexpr(e, &mut is_path_form);
+                // In jq mode its path forms count as the machine compiles them ([`Self::expr`],
+                // [`Self::leaf_code_over`]): one inside a native leaf does not (#8296). A staged
+                // mode's count every one in its text, as before.
+                if self.staged {
+                    self.saw_path_forms |= any_subexpr(e, &mut is_path_form);
+                }
                 self.saw_effects |= any_subexpr(e, &mut repeats_effect);
                 self.expr(e)?;
             }
@@ -1775,6 +1826,11 @@ impl<'e> Compiler<'_, 'e> {
     /// [`Self::leaf_code`] of `e`, a copy that may read the operand variables `operands`
     /// ([`Self::leaf_over`]).
     fn leaf_code_over(&mut self, e: Expr, operands: &[(String, u16)], native: bool) -> C {
+        // A path form in a leaf counts ([`Code::paths`]) unless the leaf runs it over a node.
+        let path = native && !self.staged && over_node(&e);
+        if !path {
+            self.saw_path_forms |= any_subexpr(&e, &mut is_path_form);
+        }
         let (inside, read) = leaf_names(&e);
         let mut vars = Vec::new();
         for name in &read {
@@ -1809,6 +1865,7 @@ impl<'e> Compiler<'_, 'e> {
             slices,
             single,
             shipped: self.staged,
+            path,
         });
         let k = (self.code.leaves.len() - 1) as u32;
         self.emit(Insn::Leaf(k));
@@ -2162,6 +2219,42 @@ impl<'e> Compiler<'_, 'e> {
         Ok(())
     }
 
+    /// Whether the `reduce` `e`, its source a native path generator, is a leaf but for the source
+    /// (#8296's review): the same `reduce` over `.` is one under the wide rule ([`is_leaf`]), so
+    /// its patterns hold no `?//` (whose alternatives an error after the fold's output must be
+    /// able to retry), its init no generator a consumer outside could stop (`first(reduce paths
+    /// as $p (range(1e9); .))`, which a leaf would run to its end), and nothing in it has an effect.
+    fn folds_in_a_leaf(&self, e: &Expr) -> bool {
+        let Expr::Reduce {
+            patterns,
+            init,
+            update,
+            ..
+        } = e
+        else {
+            return false;
+        };
+        let over_identity = Expr::Reduce {
+            input: Box::new(Expr::Identity),
+            patterns: patterns.clone(),
+            init: init.clone(),
+            update: update.clone(),
+        };
+        is_leaf(
+            &over_identity,
+            Rule {
+                wide: true,
+                ..self.rule()
+            },
+        )
+    }
+
+    /// Whether the builtin `b`, reached on its own (not collected), runs as one native leaf
+    /// ([`native_regex`], [`native_path`]) in this pass.
+    fn native_builtin(&self, b: &Builtin) -> bool {
+        !self.paths && (native_regex(b) || native_path(b, false))
+    }
+
     /// Compile `e`: `[in] -> [out]`, or a backtrack.
     fn expr(&mut self, e: &'e Expr) -> C {
         if let Some(value) = self.it.constant(e) {
@@ -2169,6 +2262,12 @@ impl<'e> Compiler<'_, 'e> {
             self.emit(Insn::Const(k));
             self.flat &= scalar_literal(e);
             return Ok(());
+        }
+        // A path form the machine runs ([`Code::paths`]); one a native leaf runs is the shipped
+        // evaluator's, over the node or the value it is handed, as `SUCCINCTLY_CALL_MACHINE=0`
+        // runs it (#8296).
+        if is_path_form(e) && !matches!(e, Expr::Builtin(b) if self.native_builtin(b)) {
+            self.saw_path_forms = true;
         }
         match e {
             // A mode the machine's operator code does not follow (#7977 step 10): a call-free
@@ -2322,6 +2421,21 @@ impl<'e> Compiler<'_, 'e> {
             // collects it, rather than a fork point and a backtrack per match (#7977 step 7), and
             // so is `[G]` of a path generator (`[paths]`, `[tostream]`, #8248).
             Expr::Array(inner) if self.wide && !self.paths && collects_native(inner) => {
+                self.leaf_code(e, true)?;
+            }
+            // A `reduce` over a native path generator whose patterns, init and update hold nothing
+            // only the machine runs is one native leaf too (#8296): the existing evaluator folds
+            // each path as `paths(f)` produces it (#987), where the machine took them collected.
+            // The rest of the `reduce` must be what a leaf may hold ([`folds_in_a_leaf`]).
+            Expr::Reduce { input: source, .. }
+                if self.wide
+                    && !self.staged
+                    && !self.paths
+                    && collects_native(source)
+                    && over_node(e)
+                    && self.folds_in_a_leaf(e)
+                    && !any_subexpr(e, &mut needs_the_machine) =>
+            {
                 self.leaf_code(e, true)?;
             }
             Expr::Error(Some(msg)) => {
@@ -2634,7 +2748,7 @@ impl<'e> Compiler<'_, 'e> {
             Expr::Builtin(Builtin::InputLineNumber) => {
                 self.emit(Insn::InputLineNumber);
             }
-            Expr::Builtin(b) if !self.paths && (native_regex(b) || native_path(b, false)) => {
+            Expr::Builtin(b) if self.native_builtin(b) => {
                 self.leaf_code(e, true)?;
             }
             Expr::Builtin(b) => match prelude_call(b) {
