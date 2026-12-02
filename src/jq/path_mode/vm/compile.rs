@@ -442,13 +442,16 @@ pub(super) struct LeafCode {
 /// How a native sort leaf runs over a value ([`LeafCode::sorts`]): `unique` of an array is
 /// `path_mode::unique_of`; a closure builtin computes its keys, `[.[] | [f]]`, on
 /// `Interp::eval` (one leaf: no call, no prelude builtin) and runs its helper on them
-/// ([`Insn::Hook`]'s), `unique_by` keeping each group's first element.
+/// ([`Insn::Hook`]'s), `unique_by` keeping each group's first element; a sort chain
+/// ([`Compiler::sort_chain`]) then runs its later stages on `Interp::eval` too.
 pub(super) struct SortLeaf {
     /// The keys, `None` for `unique`.
     pub keys: Option<Expr>,
     pub hook: Hook,
     /// `unique_by`: the first element of each group.
     pub firsts: bool,
+    /// A sort chain's stages after the sort, one leaf.
+    pub rest: Option<Expr>,
 }
 
 /// A compiled program. It owns everything it holds and nothing in it changes while it runs (a
@@ -1093,8 +1096,9 @@ fn native_sort(b: &Builtin, collected: bool) -> bool {
     }
 }
 
-/// How the native leaf `e` runs over a value when it is a sort builtin alone ([`SortLeaf`]):
-/// `unique`, or a closure builtin whose keys are one leaf under `rule`.
+/// How the native leaf `e` runs over a value when it is a sort builtin alone or a sort chain
+/// ([`SortLeaf`]): `unique`, or a closure builtin whose keys are one leaf under `rule`, with the
+/// chain's later stages one leaf too.
 fn sort_leaf(e: &Expr, rule: Rule) -> Option<SortLeaf> {
     use Builtin as B;
     let (f, hook, firsts) = match e {
@@ -1103,7 +1107,20 @@ fn sort_leaf(e: &Expr, rule: Rule) -> Option<SortLeaf> {
                 keys: None,
                 hook: Hook::GroupBy,
                 firsts: true,
+                rest: None,
             })
+        }
+        // A sort chain: the sort, then its later stages when they are one leaf.
+        Expr::Pipe(stages) => {
+            let (sort, rest) = stages.split_first()?;
+            let rest = Expr::pipe(rest.to_vec());
+            if !is_leaf(&rest, rule) {
+                return None;
+            }
+            return sort_leaf(sort, rule).map(|head| SortLeaf {
+                rest: Some(rest),
+                ..head
+            });
         }
         Expr::Builtin(B::SortBy(f)) => (f, Hook::SortBy, false),
         Expr::Builtin(B::GroupBy(f)) => (f, Hook::GroupBy, false),
@@ -1117,6 +1134,7 @@ fn sort_leaf(e: &Expr, rule: Rule) -> Option<SortLeaf> {
         keys: Some(keys),
         hook,
         firsts,
+        rest: None,
     })
 }
 

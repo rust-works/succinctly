@@ -3258,10 +3258,21 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         // index it again first.
         if let Some(sort) = &leaf.sorts {
             if let Some(v) = self.sort_value(sort, &view, &input)? {
+                let Some(rest) = &sort.rest else {
+                    self.check_clock()?;
+                    self.check_leaf(&v)?;
+                    self.push_owned(v)?;
+                    return Ok(Flow::Next(pc + 1));
+                };
+                // A sort chain's later stages, which answer at most once.
+                let env = Env::over_slots(&view);
+                let mut outputs = Vec::new();
+                let end = self.it.eval(rest, &env, v, Reg::top(), &mut |v, _| {
+                    outputs.push(v);
+                    Ok(())
+                });
                 self.check_clock()?;
-                self.check_leaf(&v)?;
-                self.push_owned(v)?;
-                return Ok(Flow::Next(pc + 1));
+                return self.answer(V::owned_vec(outputs), end.err(), pc);
             }
         }
         if leaf.native || leaf.shipped {
