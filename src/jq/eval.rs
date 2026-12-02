@@ -91483,6 +91483,18 @@ pub(crate) fn owned_door_fork<S: EvalSemantics>(
     ))
 }
 
+/// Whether `expr` holds an `as` binding's marker ([`Expr::TrackedVar`] other than a fold's
+/// `fold_share` one, which stands for its value as the literal it replaced did, #5540): a marker
+/// whose node a path or a write inside the operand may ask after, which [`owned_append_step`]
+/// leaves to the evaluator rather than run the operand apart from the state it was proven against.
+fn holds_bound_marker(expr: &Expr) -> bool {
+    use crate::jq::walk::{search_subexpr, Visit};
+    search_subexpr(expr, &mut |e| match e {
+        Expr::TrackedVar(marker) if !marker.fold_share => Visit::Found,
+        _ => Visit::Descend,
+    })
+}
+
 /// `. + R` over a state the loop owns (#8146): `R`'s outputs first, each checked against the
 /// state as it comes, then the state plus each of them, the last added to the state itself, so a
 /// unique array, object or string grows in place, as jq's `f_plus` does once it has freed its
@@ -91510,18 +91522,6 @@ pub(crate) fn owned_door_fork<S: EvalSemantics>(
 /// takes only an `R` with one output, an array constructor or a settled value, for which the two
 /// orders are the same; a `reduce` (which keeps the last answer) and `until`/`while` (which fork on
 /// all of them) take any.
-/// Whether `expr` holds an `as` binding's marker ([`Expr::TrackedVar`] other than a fold's
-/// `fold_share` one, which stands for its value as the literal it replaced did, #5540): a marker
-/// whose node a path or a write inside the operand may ask after, which [`owned_append_step`]
-/// leaves to the evaluator rather than run the operand apart from the state it was proven against.
-fn holds_bound_marker(expr: &Expr) -> bool {
-    use crate::jq::walk::{search_subexpr, Visit};
-    search_subexpr(expr, &mut |e| match e {
-        Expr::TrackedVar(marker) if !marker.fold_share => Visit::Found,
-        _ => Visit::Descend,
-    })
-}
-
 #[inline(never)]
 fn owned_append_step<S: EvalSemantics>(
     expr: &Expr,
