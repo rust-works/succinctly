@@ -60,6 +60,12 @@ fn switch_value_on(value: Option<&OsStr>) -> bool {
 pub(super) fn configure() {
     let on = switch_value_on(std::env::var_os(SWITCH_ENV).as_deref());
     path_mode::set_call_machine(on);
+    configure_run(on);
+}
+
+/// The bounds and the logs of a run whose machine is `on`, for `succinctly jq` and `succinctly yq`
+/// alike.
+fn configure_run(on: bool) {
     if on {
         install_memory_bound();
         install_collected_entries();
@@ -82,6 +88,17 @@ pub(super) fn configure() {
     {
         path_mode::set_call_machine_read_permille(permille);
     }
+}
+
+/// Read the switch for a `succinctly yq` run (#7977 step 10) whose output keeps nothing of a YAML
+/// document but its values, as [`configure`] reads it for `succinctly jq`: the machine takes yq-mode
+/// programs unless `SUCCINCTLY_CALL_MACHINE` is `0`, with the same logs and bounds.
+pub(crate) fn configure_yq() {
+    // The yq switch alone: jq mode's stays as it was, so a yq run in a process that also runs
+    // jq-mode programs (the library's tests) routes none of them.
+    let on = switch_value_on(std::env::var_os(SWITCH_ENV).as_deref());
+    path_mode::set_call_machine_yq(on);
+    configure_run(on);
 }
 
 /// Overrides the memory limit the machine's bound computes ([`process_memory::limit`]), in
@@ -162,6 +179,7 @@ fn event_line(event: CallMachineEvent) -> &'static str {
         CallMachineEvent::Compiled => "compiled",
         CallMachineEvent::OverDocument => "document",
         CallMachineEvent::Switched => "switched",
+        CallMachineEvent::GivenBack => "given-back",
     }
 }
 
@@ -169,7 +187,9 @@ fn event_line(event: CallMachineEvent) -> &'static str {
 /// [`DOCUMENT_LOG`].
 fn note_decision(event: CallMachineEvent) {
     let log = match event {
-        CallMachineEvent::OverDocument | CallMachineEvent::Switched => &DOCUMENT_LOG,
+        CallMachineEvent::OverDocument
+        | CallMachineEvent::Switched
+        | CallMachineEvent::GivenBack => &DOCUMENT_LOG,
         _ => &DECISION_LOG,
     };
     let Some(path) = log.get() else {
@@ -212,5 +232,6 @@ mod tests {
         assert_eq!(event_line(CallMachineEvent::Compiled), "compiled");
         assert_eq!(event_line(CallMachineEvent::OverDocument), "document");
         assert_eq!(event_line(CallMachineEvent::Switched), "switched");
+        assert_eq!(event_line(CallMachineEvent::GivenBack), "given-back");
     }
 }

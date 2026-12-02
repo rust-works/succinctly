@@ -1021,7 +1021,8 @@ impl<'e> Interp<'e> {
             }
             _ => {
                 let expr = substitute_vars(&self.prelude.get_k, [(K_VAR, &key.to_owned_value())]);
-                let (outputs, control) = delegate_eval(&expr, &container.to_owned_value());
+                let (outputs, control) =
+                    delegate_eval(EvalTag::Jq, &expr, &container.to_owned_value());
                 if let Some(control) = control {
                     return Err(control_raise(control));
                 }
@@ -1086,8 +1087,11 @@ impl<'e> Interp<'e> {
             }
             _ if opt => Ok(()),
             _ => {
-                let (_, control) =
-                    delegate_eval(&self.prelude.iterate, &container.to_owned_value());
+                let (_, control) = delegate_eval(
+                    EvalTag::Jq,
+                    &self.prelude.iterate,
+                    &container.to_owned_value(),
+                );
                 Err(control.map_or_else(|| unsupported("iterate answered"), control_raise))
             }
         }
@@ -2387,7 +2391,7 @@ fn delegate<'e>(expr: &'e Expr, env: &Env<'e>, input: SVal, reg: Reg, sink: &mut
 /// Emit what the existing evaluator answers for `expr` on `input`, each
 /// output fresh and at `reg`.
 fn emit_delegated(expr: &Expr, input: &SVal, reg: &Reg, sink: &mut Sink<'_>) -> R {
-    let (outputs, control) = delegate_eval(expr, &input.to_owned_value());
+    let (outputs, control) = delegate_eval(EvalTag::Jq, expr, &input.to_owned_value());
     for v in outputs {
         sink(SVal::from_owned(&v, NumOrigin::Fresh), reg.clone())?;
     }

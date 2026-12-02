@@ -4520,7 +4520,7 @@ fn over_document(filter: &str, text: &str) -> Option<Answer> {
                     outputs.push(v.to_json_jq_preserve());
                     true
                 });
-                if vm.restart {
+                if vm.restart.get() {
                     // As `run_program_over`: run again over the root the run materialized.
                     assert!(outputs.is_empty(), "{filter}: restarted after an output");
                     let mut input = doc.take_root().expect("the root materialized");
@@ -4875,4 +4875,131 @@ fn a_node_promoted_twice_is_shared_7977() {
             );
         });
     });
+}
+
+/// Parse `filter` as `succinctly yq --jq-extensions` hands it over (#7977 step 10).
+fn yq_program(filter: &str) -> Expr {
+    let mut program = super::super::super::parser::parse_program_with_mode_and_extensions(
+        filter,
+        super::super::super::parser::ParserMode::Yq,
+        true,
+    )
+    .unwrap_or_else(|e| panic!("{filter}: {e:?}"))
+    .expr;
+    super::super::super::resolve::resolve_func_calls(&mut program)
+        .unwrap_or_else(|e| panic!("{filter}: {e}"));
+    program
+}
+
+/// Compile `program` in `mode`, or say why the machine declines it.
+fn compile_in(program: &Expr, mode: EvalTag) -> Result<Code, String> {
+    with_prelude(|prelude| compile::compile(&Interp::in_mode(prelude, mode), program))
+}
+
+#[test]
+fn the_code_carries_the_mode_it_was_compiled_in_7977() {
+    let filter = "def f($d): if $d > 2 then . else f($d + 1) end; f(0)";
+    let jq = compile_in(&program(filter), EvalTag::Jq).expect("jq takes it");
+    assert_eq!(jq.mode, EvalTag::Jq);
+    assert!(!jq.keeps_nodes);
+    assert!(jq.leaves.iter().all(|leaf| !leaf.shipped));
+    let yq = compile_in(&yq_program(filter), EvalTag::Yq).expect("yq takes it");
+    assert_eq!(yq.mode, EvalTag::Yq);
+    assert!(yq.keeps_nodes);
+    // In yq mode every leaf is the shipped evaluator's, and no operator is the machine's.
+    assert!(!yq.leaves.is_empty() && yq.leaves.iter().all(|leaf| leaf.shipped && !leaf.native));
+    assert!(!yq.insns.iter().any(|insn| matches!(
+        insn,
+        Insn::Bin(_) | Insn::BinK(..) | Insn::Cmp(_) | Insn::CmpK(..) | Insn::Each(_) | Insn::Index
+    )));
+    assert!(decide_in(&yq_program(filter), EvalTag::Yq).is_some());
+}
+
+#[test]
+fn yq_mode_declines_each_form_whose_rule_the_machine_does_not_follow_7977() {
+    // Each holds a call where yq's rule differs from the machine's code for the form: the
+    // operators (left-major fan-out, the empty-operand table, read-only operands), `//`,
+    // `select`, `error`, the consumers that stop early, a builtin over a call (yq's builtins are
+    // the shipped evaluator's), a binding of a source that may be empty, a pipe whose later stage
+    // re-emits over an empty context or whose earlier stage may raise after an output, and an
+    // effect anywhere.
+    let declined = [
+        "f(0) + 1",
+        "f(0) == 1",
+        "f(0) and true",
+        "f(0) // 1",
+        "select(f(0))",
+        "error(f(0))",
+        "first(f(0))",
+        "[limit(1; f(0))]",
+        "try f(0) catch .",
+        "f(0)?",
+        "reduce f(0) as $x (0; . + 1)",
+        "{a: f(0)}",
+        "[1] | map(f(0))",
+        "f(0) as $x | $x",
+        ".a as $x | f(0)",
+        "f(0) | 1",
+        // A pipe stage before the last that may raise after an output (#8293's reviews): yq's
+        // routes collect or stream it, which order two errors differently.
+        "f(0) | .a",
+        "f(0) | f(0)",
+        "(1, error(\"a\")) | f(0)",
+        ".[] | f(0)",
+        "(.[] | . * 2) | f(0)",
+        "f(.a)",
+        "f(0) | debug",
+        "label $out | f(0)",
+    ];
+    for main in declined {
+        let filter = format!("def f($d): if $d > 2 then . else f($d + 1) end; {main}");
+        assert!(
+            compile_in(&yq_program(&filter), EvalTag::Yq).is_err(),
+            "yq mode takes {filter}"
+        );
+    }
+    // The forms whose code is every mode's, around leaves the shipped evaluator runs.
+    let taken = [
+        "f(0)",
+        ".a | f(0)",
+        "[f(0), 1] | length",
+        "[f(0)] | f(0)",
+        "f(0), 1",
+        "[f(0)]",
+        "if f(0) then 1 else 2 end",
+        "1 as $x | f($x)",
+        "def g(h): h; g(f(0))",
+        "$nope, f(0)",
+    ];
+    for main in taken {
+        let filter = format!("def f($d): if $d > 2 then . else f($d + 1) end; {main}");
+        if let Err(why) = compile_in(&yq_program(&filter), EvalTag::Yq) {
+            panic!("yq mode declines {filter}: {why}");
+        }
+    }
+    // The same programs in jq mode are the machine's, operators and all.
+    for main in [
+        "f(0) + 1",
+        "f(0) // 1",
+        "select(f(0))",
+        "first(f(0))",
+        "f(0) as $x | $x",
+    ] {
+        let filter = format!("def f($d): if $d > 2 then . else f($d + 1) end; {main}");
+        assert!(
+            compile_in(&program(&filter), EvalTag::Jq).is_ok(),
+            "jq mode declines {filter}"
+        );
+    }
+}
+
+#[test]
+fn an_unbound_variable_is_a_backtrack_in_yq_mode_7977() {
+    // UNBOUND_VARIABLE_YIELDS_NOTHING: jq rejects the program before it runs, yq answers nothing.
+    let filter = "def f($d): if $d > 2 then . else ($nope, f($d + 1)) end; f(0)";
+    let code = compile_in(&yq_program(filter), EvalTag::Yq).expect("yq takes it");
+    assert!(code
+        .insns
+        .iter()
+        .any(|insn| matches!(insn, Insn::Backtrack)));
 }

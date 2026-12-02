@@ -50,6 +50,7 @@
 use super::*;
 
 mod compile;
+mod rules;
 #[cfg(feature = "std")]
 mod ticks;
 
@@ -956,8 +957,10 @@ struct Vm<'c, 'e, V: MValue = OwnedValue> {
     /// is run again over the materialized document once it materializes it ([`Vm::switched`]).
     emitted: bool,
     /// Set when the run stopped to be run again over the materialized document
-    /// ([`Vm::switched`], [`run_over`]).
-    restart: bool,
+    /// ([`Vm::switched`], [`run_over`]), or, in code whose nodes stay nodes
+    /// ([`compile::Code::keeps_nodes`], yq mode), to give the document back to the shipped route
+    /// ([`Vm::node_owned`]).
+    restart: Cell<bool>,
     /// The elements' address and the length of the array charged last, so that one array a fork
     /// point keeps on the data stack and a collector takes again and again is charged once.
     last_charged: (usize, usize),
@@ -1330,13 +1333,19 @@ impl Compiled {
         self.code.identities
     }
 
+    /// The mode the program was compiled in (#7977 step 10): the mode of its operators, its
+    /// builtins and its leaves, which the run's `Interp` takes too.
+    pub(super) fn mode(&self) -> EvalTag {
+        self.code.mode
+    }
+
     /// Whether the program can run over a document read through its index ([`run_over`], #7977
     /// step 9): whether it reaches no path form ([`Code::paths`]). A path form can ask a value's
     /// identity (`jv_identical`), which a node read twice, or a node and the value promoted from
     /// it, would not answer as jq's one tree does, so such a program materializes its document as
     /// before.
     pub(super) fn reads_documents(&self) -> bool {
-        !self.code.paths
+        !self.code.paths || self.code.keeps_nodes
     }
 }
 
@@ -1400,7 +1409,7 @@ pub(super) fn run_over<'e>(
     let spare = program.doc_spare.take();
     let mut vm = Vm::with_spare(it, &program.code, limits, spare, Some(doc));
     let result = vm.exec(DocVal::Node(doc.root()), on_value);
-    *restart = vm.restart;
+    *restart = vm.restart.get();
     program.doc_spare.set(vm.into_spare());
     result
 }
@@ -1490,7 +1499,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             collected: 0,
             charges: Vec::new(),
             emitted: false,
-            restart: false,
+            restart: Cell::new(false),
             last_charged: (0, 0),
             last_sample: (0, 0),
             #[cfg(test)]
@@ -1801,7 +1810,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
     /// The node `v` is, while the run reads its document through the index: once the run has
     /// materialized the root ([`DocNodes::whole`]), a node is read as its owned value instead.
     #[inline]
-    fn doc_node(&mut self, v: &V) -> Result<Option<usize>, Raise> {
+    fn doc_node(&self, v: &V) -> Result<Option<usize>, Raise> {
         if !V::DOC {
             return Ok(None);
         }
@@ -1817,7 +1826,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
     /// ([`run_over`]): what it has read costs nothing more, and the rest runs as the
     /// materializing machine runs it.
     #[inline]
-    fn switched(&mut self) -> Result<bool, Raise> {
+    fn switched(&self) -> Result<bool, Raise> {
         if !self.doc.is_some_and(DocNodes::whole) {
             return Ok(false);
         }
@@ -1828,9 +1837,9 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
     /// nodes as their values.
     #[cold]
     #[inline(never)]
-    fn switched_whole(&mut self) -> Result<bool, Raise> {
+    fn switched_whole(&self) -> Result<bool, Raise> {
         if !self.emitted && !self.code.effects {
-            self.restart = true;
+            self.restart.set(true);
             return Err(Raise::Stop);
         }
         Ok(true)
@@ -1854,6 +1863,15 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
     #[cold]
     #[inline(never)]
     fn node_owned(&self, node: usize) -> Result<OwnedValue, Raise> {
+        if self.code.keeps_nodes {
+            // yq mode (#7977 step 10): the shipped route keeps a node a node where the machine
+            // would hold its owned value, and reads it otherwise there (its tag, its YAML text,
+            // the wording of an error about it). The run stops, and the document goes back to
+            // the shipped route ([`run_over`]'s `restart`); with no effect in the program and
+            // its outputs held until the end, nothing of the run is seen.
+            self.restart.set(true);
+            return Err(Raise::Stop);
+        }
         let Some(doc) = self.doc else {
             // patchcov: coverage tolerate-line reason="unreachable: only a run over a document holds a node"
             return Err(unsupported("a node without its document"));
@@ -2572,10 +2590,10 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             Insn::Bin(op) => {
                 let l = self.pop_owned()?;
                 let r = self.pop_owned()?;
-                let v = if adds_owned(*op, &l) {
+                let v = if code.mode == EvalTag::Jq && adds_owned(*op, &l) {
                     add_owned(l, &r)
                 } else {
-                    combine(*op, &l, &r)
+                    combine_in(code.mode, *op, &l, &r)
                 }
                 .map_err(raise_eval)?;
                 self.check_built(&v)?;
@@ -2584,17 +2602,15 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             Insn::Cmp(op) => {
                 let l = self.pop_owned()?;
                 let r = self.pop_owned()?;
-                self.push_owned(OwnedValue::Bool(apply_compare_op::<JqSemantics>(
-                    *op, &l, &r,
-                )))?;
+                self.push_owned(OwnedValue::Bool(compare_in(code.mode, *op, &l, &r)))?;
             }
             Insn::BinK(op, k) => {
                 let l = self.pop_owned()?;
                 let r = &code.consts[*k as usize];
-                let v = if adds_owned(*op, &l) {
+                let v = if code.mode == EvalTag::Jq && adds_owned(*op, &l) {
                     add_owned(l, r)
                 } else {
-                    combine(*op, &l, r)
+                    combine_in(code.mode, *op, &l, r)
                 }
                 .map_err(raise_eval)?;
                 self.check_built(&v)?;
@@ -2603,9 +2619,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             Insn::CmpK(op, k) => {
                 let l = self.pop_owned()?;
                 let r = &code.consts[*k as usize];
-                self.push_owned(OwnedValue::Bool(apply_compare_op::<JqSemantics>(
-                    *op, &l, r,
-                )))?;
+                self.push_owned(OwnedValue::Bool(compare_in(code.mode, *op, &l, r)))?;
             }
             Insn::ToBool => {
                 let v = self.data.pop();
@@ -2620,7 +2634,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             Insn::Negate => {
                 let v = self.pop_owned()?;
                 // `_negate` answers a fresh value, as `Interp`'s does.
-                let negated = arith_negate::<JqSemantics>(v.clone()).map_err(raise_eval)?;
+                let negated = negate_in(code.mode, v.clone()).map_err(raise_eval)?;
                 self.push_owned(fresh(negated, &[&v]))?;
             }
             Insn::Index => {
@@ -2722,8 +2736,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 let value = self.pop_owned()?;
                 let written = match &path {
                     OwnedValue::Array(keys) => {
-                        super::super::eval::set_value_at_path::<JqSemantics>(input, keys, value)
-                            .map_err(raise_eval)?
+                        set_path_in(code.mode, input, keys, value).map_err(raise_eval)?
                     }
                     _ => {
                         // Not an array: the leaf evaluator's own answer (its error).
@@ -2733,6 +2746,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                         );
                         let mut out = None;
                         emit_c_builtin(
+                            code.mode,
                             &Expr::Builtin(call.clone()),
                             &call,
                             &input,
@@ -2801,10 +2815,18 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 let mode = self.pop_owned()?;
                 let test = self.pop_owned()?;
                 let mut out = None;
-                match_impl_over(&input, &re, &mode, &test, &Reg::top(), &mut |v, _| {
-                    out.get_or_insert(v);
-                    Ok(())
-                })?;
+                match_impl_over(
+                    code.mode,
+                    &input,
+                    &re,
+                    &mode,
+                    &test,
+                    &Reg::top(),
+                    &mut |v, _| {
+                        out.get_or_insert(v);
+                        Ok(())
+                    },
+                )?;
                 // patchcov: coverage tolerate-line reason="unreachable: test/2 and [match/2] answer once or raise"
                 let v = out.ok_or_else(|| unsupported("_match_impl answered nothing"))?;
                 self.check_built(&v)?;
@@ -3112,6 +3134,9 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             Some(node) if V::DOC => {
                 if leaf.input_free {
                     OwnedValue::Null
+                } else if leaf.shipped {
+                    // yq mode: the shipped evaluator over the node, as the shipped route runs it.
+                    return self.doc_leaf(k, node, pc);
                 } else if leaf.native || leaf.slices || self.switched()? {
                     self.node_owned(node)?
                 } else if leaf.single {
@@ -3132,7 +3157,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             frames: &self.frames,
             slots: V::view(&self.slots, self.doc),
         };
-        if leaf.native {
+        if leaf.native || leaf.shipped {
             let vars = leaf
                 .vars
                 .iter()
@@ -3218,6 +3243,21 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             doc.eval(&body, node, &mut out)
         };
         self.check_clock()?;
+        if code.keeps_nodes
+            && out.iter().any(|v| {
+                matches!(
+                    v,
+                    DocVal::Owned(OwnedValue::Array(_) | OwnedValue::Object(_))
+                )
+            })
+        {
+            // A container the leaf built over the node, which the shipped route holds as built
+            // from the node's cursors (its elements keep their tags and their text) and the
+            // machine as owned values: the document goes back to the shipped route
+            // ([`Self::node_owned`]).
+            self.restart.set(true);
+            return Err(Raise::Stop);
+        }
         self.answer(V::from_docs(out), end.map(control_raise), pc)
     }
 
@@ -3536,7 +3576,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         input: OwnedValue,
         pc: usize,
     ) -> Result<Flow, Raise> {
-        let (mut outputs, end) = delegate_bound(expr, vars, &input);
+        let (mut outputs, end) = delegate_bound(self.code.mode, expr, vars, &input);
         if self.code.identities {
             let keys = self.it.key_ids.get();
             for v in &mut outputs {
@@ -4312,6 +4352,24 @@ pub(super) fn set_switched_on(on: bool) {
     ON.store(on, Ordering::Relaxed);
 }
 
+/// Whether the machine takes yq-mode programs in this process ([`set_yq_switched_on`], #7977 step
+/// 10). Off until a caller turns it on; `succinctly yq` turns it on for a run whose output carries
+/// none of what a YAML document holds beside its values (`-o json`), since the machine's values are
+/// owned and keep no comment, anchor or style.
+static YQ_ON: AtomicBool = AtomicBool::new(false);
+
+/// Whether the machine takes yq-mode programs. A yq-mode entry asks this first, so with it off the
+/// machine costs that entry one load.
+#[inline]
+pub(super) fn yq_switched_on() -> bool {
+    YQ_ON.load(Ordering::Relaxed)
+}
+
+/// Turn the machine on or off for yq-mode programs ([`super::set_call_machine_yq`]).
+pub(super) fn set_yq_switched_on(on: bool) {
+    YQ_ON.store(on, Ordering::Relaxed);
+}
+
 /// The entries past [`FREE_ENTRIES`] a run's collectors may hold in code that tracks paths
 /// ([`Limits::collected`]): [`COLLECTED_ENTRIES`] unless a caller set another number
 /// ([`super::set_call_machine_collected_entries`]), as the tests do to drive the bound without
@@ -4348,8 +4406,16 @@ pub(super) fn set_observer(observer: Option<fn(CallMachineEvent)>) {
 #[cold]
 #[inline(never)]
 pub(super) fn decide(program: &Expr) -> Option<Compiled> {
+    decide_in(program, EvalTag::Jq)
+}
+
+/// [`decide`] for a program of the mode `mode` (#7977 step 10): the code is compiled in that mode
+/// ([`compile::Code::mode`]), whose control-flow rules the compiler reads ([`rules::Rules`]).
+#[cold]
+#[inline(never)]
+pub(super) fn decide_in(program: &Expr, mode: EvalTag) -> Option<Compiled> {
     let code = if self_recursive(program) {
-        with_prelude(|prelude| compile::compile(&Interp::new(prelude), program).ok())
+        with_prelude(|prelude| compile::compile(&Interp::in_mode(prelude, mode), program).ok())
     } else {
         None
     };

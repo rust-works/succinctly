@@ -27,6 +27,7 @@
 
 use super::super::super::expr::{AssignOp, ObjectEntry};
 use super::super::*;
+use super::rules::Rules;
 use alloc::collections::BTreeSet;
 
 /// The level of a prelude definition: it closes over no frame.
@@ -416,6 +417,10 @@ pub(super) struct LeafCode {
     /// document, a node input is read for it in one step ([`super::DocNodes::single`]), not
     /// through the shipped evaluator's streaming entry (#8288).
     pub single: bool,
+    /// Whether the shipped evaluator runs it in the code's mode, over the node itself when its
+    /// input is a node of the document and over the value otherwise (#7977 step 10, yq mode:
+    /// [`Code::keeps_nodes`]), never `Interp::eval`, whose rules are jq's.
+    pub shipped: bool,
 }
 
 /// A compiled program. It owns everything it holds and nothing in it changes while it runs (a
@@ -452,6 +457,17 @@ pub(super) struct Code {
     /// run over a document that has output nothing yet is run again over the materialized
     /// document only when it has none (#8251's review).
     pub effects: bool,
+    /// The mode the code was compiled in (#7977 step 10): which per-mode helper an operator, a
+    /// comparison, `setpath` or a leaf reaches (`compare_in` and the rest of the mode bridge).
+    /// The compiler read the mode's control-flow rules ([`Rules`]) when it emitted the code, so
+    /// the step loop never asks it.
+    pub mode: EvalTag,
+    /// Whether a node of the document stays a node (#7977 step 10, yq mode): the mode's shipped
+    /// route reads a node otherwise than the value it materializes to (yq's tags, a node's YAML
+    /// text, the wording of an error about it), so where the machine would turn a node into an
+    /// owned value it gives the document back to the shipped route (`Vm::node_owned`). Every
+    /// leaf is then [`LeafCode::shipped`].
+    pub keeps_nodes: bool,
 }
 
 /// A `|=` target that can raise only before its first path (#8248): constant field and index
@@ -556,6 +572,15 @@ struct Compiler<'c, 'e> {
     alternatives: bool,
     /// Whether this pass emitted a [`Insn::PathBegin`].
     saw_tracking: bool,
+    /// The control-flow rules of the program's mode (#7977 step 10), read from its
+    /// `EvalSemantics` constants ([`Rules::of_mode`]).
+    rules: &'static Rules,
+    /// Whether the mode's operators, generators and consumers follow rules the machine's own code
+    /// for them does not ([`Rules::native_operators`], [`Rules::depth_first`]): yq's. Every
+    /// call-free subtree is then one leaf the shipped evaluator runs in the mode, and of the
+    /// nodes that hold a call the machine runs only those whose code is every mode's
+    /// ([`Compiler::staged_leaf`]); it declines the rest.
+    staged: bool,
 }
 
 /// Compile `program`, or say why the machine declines it.
@@ -588,6 +613,12 @@ fn compile_moving<'e>(
 ) -> Result<Code, String> {
     if any_subexpr(program, &mut declined_anywhere) {
         return Err(String::from("a form the machine does not run"));
+    }
+    // A mode whose pipes collect a stage before the next one runs (yq) runs an effect at another
+    // moment than the machine's depth-first code, and its consumers that stop early drive the
+    // body otherwise: such a program keeps the shipped route.
+    if !Rules::of_mode(it.mode).depth_first() && any_subexpr(program, &mut repeats_effect) {
+        return Err(String::from("an effect in a mode that collects each stage"));
     }
     // A first pass compiles as if no path were tracked, which is all a program without a path
     // form needs (#7977 step 8). One that emits a `PATH_BEGIN` compiles again with every
@@ -635,6 +666,11 @@ fn compile_pass<'e>(
             chains: Vec::new(),
             paths: false,
             effects: false,
+            mode: it.mode,
+            keeps_nodes: {
+                let rules = Rules::of_mode(it.mode);
+                !rules.native_operators() || !rules.depth_first()
+            },
         },
         pending: Vec::new(),
         prelude: BTreeMap::new(),
@@ -664,6 +700,11 @@ fn compile_pass<'e>(
             )
         }),
         saw_tracking: false,
+        rules: Rules::of_mode(it.mode),
+        staged: {
+            let rules = Rules::of_mode(it.mode);
+            !rules.native_operators() || !rules.depth_first()
+        },
     };
     let main = c.new_func("", 0, 0, Vec::new());
     c.pending.push((main, Body::Main(program), Vec::new()));
@@ -1164,6 +1205,18 @@ fn differs_in_interp(p: &Pattern) -> bool {
         || super::super::super::walk::any_pattern_key(p, &mut |_| true)
 }
 
+/// Whether a stage of a pipe cannot raise after one of its outputs (#7977 step 10): a `[...]`,
+/// which outputs once its body has run whole, or a call-free stage that answers at most once by its
+/// form ([`at_most_once`]). In a mode whose pipes collect a stage before the next one runs, the
+/// machine's depth-first pipe then raises the error such a model raises first.
+fn answers_before_raising_late(stage: &Expr) -> bool {
+    match stage {
+        Expr::Paren(inner) => answers_before_raising_late(inner),
+        Expr::Array(_) => true,
+        other => at_most_once(other) && !any_subexpr(other, &mut needs_the_machine),
+    }
+}
+
 /// A search's answer for a node whose children were searched apart.
 fn found(blocked: bool) -> Visit {
     if blocked {
@@ -1450,6 +1503,13 @@ impl<'e> Compiler<'_, 'e> {
                         }
                     }
                 }
+                if self.staged && !binds.is_empty() {
+                    // As for a value argument ([`Self::call_func`]): yq's binding of an empty
+                    // source runs the body once.
+                    return Err(String::from(
+                        "a `$` parameter bound in the body, in a mode that binds none",
+                    ));
+                }
                 for (n, i) in binds {
                     let s = self.slot()?;
                     self.last_uses(n, s, body);
@@ -1546,6 +1606,14 @@ impl<'e> Compiler<'_, 'e> {
         }
         let mut specs = Vec::with_capacity(args.len());
         for (&arg, value) in args.iter().zip(modes) {
+            if value && self.staged && !self.answers_once(arg) {
+                // yq runs a body once with nothing bound when the source of its binding yields
+                // nothing (`variableLoopSingleChild`: `def f($a): 1; f(empty)` is `1`), which the
+                // machine's call does not: it takes only an argument that answers once.
+                return Err(String::from(
+                    "a value argument that may answer otherwise than once, in a mode that binds none",
+                ));
+            }
             if value {
                 // `arg as $a`, run here: a subexpression.
                 self.emit(Insn::Dup);
@@ -1725,6 +1793,7 @@ impl<'e> Compiler<'_, 'e> {
             matches!(e, Expr::Slice { .. } | Expr::SliceExpr { .. })
         });
         let single = !native
+            && !self.staged
             && vars.is_empty()
             && matches!(
                 e,
@@ -1739,6 +1808,7 @@ impl<'e> Compiler<'_, 'e> {
             input_free,
             slices,
             single,
+            shipped: self.staged,
         });
         let k = (self.code.leaves.len() - 1) as u32;
         self.emit(Insn::Leaf(k));
@@ -2101,6 +2171,9 @@ impl<'e> Compiler<'_, 'e> {
             return Ok(());
         }
         match e {
+            // A mode the machine's operator code does not follow (#7977 step 10): a call-free
+            // subtree is one leaf, run by the shipped evaluator in the mode.
+            _ if self.staged && self.staged_leaf(e)? => self.leaf_code(e, false)?,
             Expr::Identity => {}
             Expr::Paren(inner) => self.expr(inner)?,
             Expr::Pipe(stages) => {
@@ -2405,6 +2478,15 @@ impl<'e> Compiler<'_, 'e> {
                     }
                 },
             },
+            // A `$name` no binding reaches yields nothing where the mode says so (yq,
+            // `UNBOUND_VARIABLE_YIELDS_NOTHING`), as an `empty`.
+            Expr::Var(name)
+                if self.rules.unbound_variable_yields_nothing
+                    && !name.starts_with(LOADVN)
+                    && self.find_var(name).is_none() =>
+            {
+                self.emit(Insn::Backtrack);
+            }
             Expr::Var(name) if !name.starts_with(LOADVN) => {
                 let (level, idx) = self
                     .find_var(name)
@@ -2619,6 +2701,101 @@ impl<'e> Compiler<'_, 'e> {
             }
         }
         Ok(())
+    }
+
+    /// In a staged mode ([`Compiler::staged`]): whether `e` is one leaf on the shipped
+    /// evaluator, `Ok(false)` when the machine runs it with the code every mode shares, and `Err`
+    /// for a node that holds a call whose rule in the mode the machine's code does not follow.
+    ///
+    /// A leaf is a subtree that holds nothing the shipped evaluator cannot run alone
+    /// ([`needs_the_machine`]: no call, no label, no input read), which then runs as
+    /// `SUCCINCTLY_CALL_MACHINE=0` runs it, every value rule and every control rule of the mode
+    /// included. Of the nodes that hold a call, the machine runs a pipe, a comma, `if`, a
+    /// definition, a call of one, `as` and `[...]`, which no rule of [`Rules`] changes, and declines
+    /// the rest: an operator, `//`, `select`, `error`, `reduce`, `foreach`, `try`, a label and the
+    /// consumers that stop early (whose rules differ, [`Rules`]), and a builtin, a constructor, an
+    /// index or a slice over an operand that calls, since the mode's builtins are the shipped
+    /// evaluator's and not the prelude's (yq's `1 | map(.)` is `1`).
+    fn staged_leaf(&self, e: &Expr) -> Result<bool, String> {
+        match e {
+            // Nothing to run, or a read the machine makes as every mode makes it.
+            Expr::Identity | Expr::Var(_) => return Ok(false),
+            _ => {}
+        }
+        if !any_subexpr(e, &mut needs_the_machine) {
+            return Ok(true);
+        }
+        match e {
+            // yq re-emits a context-free stage over an empty context (`empty | 1` is `1`,
+            // `yq_empty_context_reemit`), by rules the machine's pipe does not have: a pipe that
+            // holds a call is taken only when no stage after its first can re-emit.
+            Expr::Pipe(stages)
+                if stages
+                    .iter()
+                    .skip(1)
+                    .any(super::super::super::eval::yq_stage_can_reemit) =>
+            {
+                Err(String::from(
+                    "a pipe whose later stage re-emits over an empty context, in yq mode",
+                ))
+            }
+            // `PIPE_EFFECTS_RUN_DEPTH_FIRST` is false (yq): yq collects a pipe's stage before the
+            // next one runs, and the shipped yq route does so on some routes and streams the stages
+            // depth-first on others, splicing calls and closure arguments in, by rules the machine
+            // cannot predict from the program (#8293's reviews, #8294). The two models differ only
+            // in which of two errors comes first, when a stage raises after an output while a
+            // later one raises on that output. So the machine takes a pipe that holds a call only
+            // when no stage before its last can raise after an output: each answers at most once
+            // (a call-free stage that `at_most_once` admits) or is a `[...]`, which outputs once
+            // its body has run whole. Then both models raise the same error first.
+            Expr::Pipe(stages)
+                if !self.rules.depth_first()
+                    && !stages[..stages.len().saturating_sub(1)]
+                        .iter()
+                        .all(answers_before_raising_late) =>
+            {
+                Err(String::from(
+                    "a pipe stage before the last that may raise after an output, in yq mode",
+                ))
+            }
+            Expr::Paren(_)
+            | Expr::Pipe(_)
+            | Expr::Comma(_)
+            | Expr::If { .. }
+            | Expr::FuncDef { .. }
+            | Expr::Array(_) => Ok(false),
+            // yq runs the body once with nothing bound when the source yields nothing
+            // (`variableLoopSingleChild`: `empty as $x | 1` is `1`): the machine's `as` runs a
+            // source that answers once.
+            Expr::As { expr: source, .. } if self.answers_once(source) => Ok(false),
+            Expr::FuncCall { name, args, .. }
+                if matches!(
+                    self.find_func(name, args.len()),
+                    Some(Entry::Def(_, _, _, Some(_)) | Entry::Param(..))
+                ) =>
+            {
+                Ok(false)
+            }
+            other => Err(format!(
+                "{} over a call, whose rule in this mode the machine does not run",
+                variant_name(other)
+            )),
+        }
+    }
+
+    /// Whether `e` answers exactly once (or raises), by its form alone: a literal, `.`, a bound
+    /// variable, and an arithmetic or a comparison of such operands. In a staged mode the machine
+    /// binds only such a source ([`Self::staged_leaf`], [`Self::call_func`]).
+    fn answers_once(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Literal(_) | Expr::Identity => true,
+            Expr::Var(name) => self.find_var(name).is_some(),
+            Expr::Paren(inner) | Expr::Negate(inner) => self.answers_once(inner),
+            Expr::Arithmetic { left, right, .. } | Expr::Compare { left, right, .. } => {
+                self.answers_once(left) && self.answers_once(right)
+            }
+            _ => false,
+        }
     }
 
     /// Mark the last reads of `$name` (bound to local slot `slot`) in `body`, its scope.

@@ -16339,6 +16339,24 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         .is_none()
         .then(|| jq::enter_yq_tail_write_scope(&program.expr));
 
+    // #7977 step 10: a program with a recursive `def` (a `--jq-extensions` program) runs on the
+    // call machine, compiled in yq mode, when it takes it and the run writes nothing of a YAML
+    // document but its values: JSON output of YAML or JSON input, one document at a time, not
+    // written back. The machine's values are owned, and keep no comment, anchor, alias, tag or
+    // style, which the shipped route writes back where its result is a node of the document, so
+    // a YAML output would differ; it never runs there. Pinned on the program as it is evaluated,
+    // which nothing changes from here on.
+    let _call_machine_pin = (args.output_format == OutputFormat::Json
+        && !args.inplace
+        && !args.eval_all
+        && args.split_exp.is_none()
+        && args.front_matter.is_none()
+        && reads_yaml_or_json)
+        .then(|| {
+            crate::cli::jq_runner::call_machine::configure_yq();
+            jq::path_mode::pin_yq_route(&program.expr)
+        });
+
     // Parse the --split-exp expression, if given, once up front, applying
     // the same --arg/--argjson/$ARGS substitution as the main filter --
     // otherwise a filename expression referencing `--arg`-provided values
