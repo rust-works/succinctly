@@ -410,7 +410,7 @@ fn each_document_is_answered_or_given_back_whole_7977() -> Result<()> {
 fn a_document_with_more_outputs_than_the_machine_holds_goes_back_7977() -> Result<()> {
     // The machine holds a document's outputs until its run ends; past 65,536 of them it gives the
     // document back to the shipped route, which answers it whole.
-    let program = "def f($d): if $d > 0 then range(70000) else f($d + 1) end; f(0) | . % 7";
+    let program = "def f($d): if $d > 0 then range(70000) else f($d + 1) end; f(0)";
     let args = ["--jq-extensions", "-n", "-o", "json", "-I0", program];
     let (answer, decisions) = yq_both(&args, "")?;
     assert_eq!(decisions, taken());
@@ -418,11 +418,95 @@ fn a_document_with_more_outputs_than_the_machine_holds_goes_back_7977() -> Resul
     let (_, exit, log) = documents(&args, "")?;
     assert_eq!((exit, log.as_str()), (0, "document\ngiven-back\n"));
     // At the cap itself it answers the document.
-    let program = "def f($d): if $d > 0 then range(65536) else f($d + 1) end; f(0) | . % 7";
+    let program = "def f($d): if $d > 0 then range(65536) else f($d + 1) end; f(0)";
     let args = ["--jq-extensions", "-n", "-o", "json", "-I0", program];
     let (answer, _) = yq_both(&args, "")?;
     assert_eq!(answer.stdout.lines().count(), 65536);
     let (_, exit, log) = documents(&args, "")?;
     assert_eq!((exit, log.as_str()), (0, "document\n"));
+    Ok(())
+}
+
+/// A definition that calls itself once and answers its input, around which the repros below put
+/// stages that raise.
+const R: &str = "def r($d): if $d > 0 then . else r($d + 1) end;";
+
+#[test]
+fn an_earlier_stages_error_comes_before_a_later_stages_7977() -> Result<()> {
+    // yq collects a pipe's stage before the next one runs (`PIPE_EFFECTS_RUN_DEPTH_FIRST` is
+    // false), so an error a stage raises after an output wins over one a later stage raises on
+    // that output: real yq v4.53.3's `(1, error("a")) | error("b")` is `Error: a`. The machine
+    // runs a pipe depth-first, so it takes one only where each stage before the last raises before
+    // its first output; these are declined, and answer as the shipped route does.
+    let programs = [
+        (
+            format!(r#"{R} (1, error("a")) | r(0) | if . == 1 then error("b") else . end"#),
+            "",
+            "Error: a\n",
+        ),
+        (
+            format!(r#"{R} def fail: error("late"); (.[0], error("early")) | r(0) | fail"#),
+            "- 1\n- x\n",
+            "Error: early\n",
+        ),
+        (
+            format!(r#"{R} def f(x): x | r(0); [f(1, error("a")) | f(error("b"))]"#),
+            "",
+            "Error: a\n",
+        ),
+    ];
+    for (program, input, stderr) in &programs {
+        let mut args = vec!["--jq-extensions", "-o", "json"];
+        if input.is_empty() {
+            args.push("-n");
+        }
+        args.push(program);
+        let (answer, decisions) = yq_both(&args, input)?;
+        assert_eq!(decisions, declined(), "{program}");
+        assert_eq!(
+            (answer.stderr.as_str(), answer.exit),
+            (*stderr, 1),
+            "{program}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_stages_error_stops_the_stages_after_it_7977() -> Result<()> {
+    // The leaf before the call raises before its output is used, as yq's collected stage does, so
+    // the 50,000,001-round loop after it never starts: the machine answers at once, as the
+    // shipped route does, rather than running the loop and refusing it.
+    let program = r#"def spin($n): if $n > 50000000 then $n else spin($n + 1) end; (1, error("stop")) | spin(0)"#;
+    let args = ["--jq-extensions", "-n", "-o", "json", program];
+    let (answer, decisions) = yq_both(&args, "")?;
+    assert_eq!(decisions, taken());
+    assert_eq!((answer.stderr.as_str(), answer.exit), ("Error: stop\n", 1));
+    // Not a timing: a run that went into the loop would still be running after ten seconds.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_succinctly"))
+        .arg("yq")
+        .args(args)
+        .env(SWITCH, "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_eq!(
+        status.and_then(|s| s.code()),
+        Some(1),
+        "still running after 10 s"
+    );
     Ok(())
 }

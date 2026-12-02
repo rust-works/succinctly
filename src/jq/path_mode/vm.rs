@@ -3163,7 +3163,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 .iter()
                 .map(|(name, ..)| (&**name, view.var(name).unwrap_or(OwnedValue::Null)))
                 .collect();
-            return self.native_leaf(&leaf.expr, vars, input, pc);
+            return self.native_leaf(&leaf.expr, vars, input, leaf.eager, pc);
         }
         let env = Env::over_slots(&view);
         let mut first = None;
@@ -3258,7 +3258,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             self.restart.set(true);
             return Err(Raise::Stop);
         }
-        self.answer(V::from_docs(out), end.map(control_raise), pc)
+        self.answer(V::from_docs(out), end.map(control_raise), leaf.eager, pc)
     }
 
     /// A leaf that is a field, an index, `type` or `length` alone ([`compile::LeafCode::single`])
@@ -3305,7 +3305,20 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
 
     /// Take up a leaf's `outputs` and the escape that ended it: the first continues at once, the
     /// rest (and the escape after them) become a [`Kind::Values`] fork point.
-    fn answer(&mut self, outputs: Vec<V>, end: Option<Raise>, pc: usize) -> Result<Flow, Raise> {
+    fn answer(
+        &mut self,
+        outputs: Vec<V>,
+        end: Option<Raise>,
+        eager: bool,
+        pc: usize,
+    ) -> Result<Flow, Raise> {
+        if eager {
+            // A stage of a yq pipe before its last ([`compile::LeafCode::eager`]): yq collects the
+            // stage before the next one runs, so its error comes before any output is used.
+            if let Some(end) = end {
+                return Err(end);
+            }
+        }
         let mut outputs = outputs.into_iter();
         let Some(v) = outputs.next() else {
             return end.map_or(Ok(Flow::Back), Err);
@@ -3384,7 +3397,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         if opt && end.as_ref().is_some_and(Raise::is_error) {
             end = None;
         }
-        self.answer(V::from_docs(out), end, pc)
+        self.answer(V::from_docs(out), end, false, pc)
     }
 
     /// Resume [`Kind::EachNode`]: push the element after `elem` (at `index`) of the array node
@@ -3574,6 +3587,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         expr: &Expr,
         vars: Vec<(&str, OwnedValue)>,
         input: OwnedValue,
+        eager: bool,
         pc: usize,
     ) -> Result<Flow, Raise> {
         let (mut outputs, end) = delegate_bound(self.code.mode, expr, vars, &input);
@@ -3584,7 +3598,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             }
         }
         self.check_clock()?;
-        self.answer(V::owned_vec(outputs), end, pc)
+        self.answer(V::owned_vec(outputs), end, eager, pc)
     }
 
     /// One output of `inputs` (#7977 step 7), resuming at `resume`: the next document, read now

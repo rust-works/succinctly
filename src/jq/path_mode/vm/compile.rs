@@ -421,6 +421,12 @@ pub(super) struct LeafCode {
     /// input is a node of the document and over the value otherwise (#7977 step 10, yq mode:
     /// [`Code::keeps_nodes`]), never `Interp::eval`, whose rules are jq's.
     pub shipped: bool,
+    /// Whether the error that ends it is raised before any of its outputs is used (#7977 step 10):
+    /// a stage of a pipe before the pipe's last, in a mode whose pipes collect a stage before the
+    /// next one runs (yq, [`Rules::depth_first`]), so an error it raises after an output comes
+    /// before any error a later stage raises on that output, as on the shipped route
+    /// (`(1, error("a")) | error("b")` is `a` in yq). Elsewhere a leaf's error follows its outputs.
+    pub eager: bool,
 }
 
 /// A compiled program. It owns everything it holds and nothing in it changes while it runs (a
@@ -581,6 +587,9 @@ struct Compiler<'c, 'e> {
     /// nodes that hold a call the machine runs only those whose code is every mode's
     /// ([`Compiler::staged_leaf`]); it declines the rest.
     staged: bool,
+    /// Whether the leaf compiled next is a stage of a pipe before its last, in a staged mode
+    /// ([`LeafCode::eager`]).
+    eager_leaf: bool,
 }
 
 /// Compile `program`, or say why the machine declines it.
@@ -705,6 +714,7 @@ fn compile_pass<'e>(
             let rules = Rules::of_mode(it.mode);
             !rules.native_operators() || !rules.depth_first()
         },
+        eager_leaf: false,
     };
     let main = c.new_func("", 0, 0, Vec::new());
     c.pending.push((main, Body::Main(program), Vec::new()));
@@ -1203,6 +1213,18 @@ fn differs_in_interp(p: &Pattern) -> bool {
     let mut seen = BTreeSet::new();
     names.iter().any(|n| !seen.insert(*n))
         || super::super::super::walk::any_pattern_key(p, &mut |_| true)
+}
+
+/// Whether a stage of a pipe raises, if it raises, before its first output, in a staged mode
+/// ([`Compiler::staged_leaf`], #7977 step 10): a call-free stage, which is one leaf whose error is
+/// raised before its outputs are used ([`LeafCode::eager`]), or a `[...]`, which outputs only once
+/// its body has run whole.
+fn raises_before_its_outputs(stage: &Expr) -> bool {
+    match stage {
+        Expr::Paren(inner) => raises_before_its_outputs(inner),
+        Expr::Array(_) => true,
+        other => !any_subexpr(other, &mut needs_the_machine),
+    }
 }
 
 /// A search's answer for a node whose children were searched apart.
@@ -1797,6 +1819,7 @@ impl<'e> Compiler<'_, 'e> {
             slices,
             single,
             shipped: self.staged,
+            eager: self.staged && self.eager_leaf,
         });
         let k = (self.code.leaves.len() - 1) as u32;
         self.emit(Insn::Leaf(k));
@@ -2167,7 +2190,13 @@ impl<'e> Compiler<'_, 'e> {
             Expr::Pipe(stages) => {
                 let last = stages.len().saturating_sub(1);
                 for (i, s) in stages.iter().enumerate() {
-                    self.expr(s)?;
+                    // In a staged mode a stage before the last is one leaf or a `[...]`
+                    // ([`Self::staged_leaf`]); a leaf raises its error before its outputs are used.
+                    self.eager_leaf =
+                        self.staged && i < last && !any_subexpr(s, &mut needs_the_machine);
+                    let compiled = self.expr(s);
+                    self.eager_leaf = false;
+                    compiled?;
                     if i < last {
                         self.settle_bounded(s);
                     }
@@ -2698,9 +2727,10 @@ impl<'e> Compiler<'_, 'e> {
     /// A leaf is a subtree that holds nothing the shipped evaluator cannot run alone
     /// ([`needs_the_machine`]: no call, no label, no input read), which then runs as
     /// `SUCCINCTLY_CALL_MACHINE=0` runs it, every value rule and every control rule of the mode
-    /// included. Of the nodes that hold a call, the machine runs a pipe, a comma, `if`, a
-    /// definition, a call of one, `as` and `[...]`, which no rule of [`Rules`] changes, and declines
-    /// the rest: an operator, `//`, `select`, `error`, `reduce`, `foreach`, `try`, a label and the
+    /// included. Of the nodes that hold a call, the machine runs a comma, `if`, a definition, a call
+    /// of one, `[...]`, an `as` over a source that answers once, and a pipe whose stages before the
+    /// last raise before their first output (`PIPE_EFFECTS_RUN_DEPTH_FIRST`, [`LeafCode::eager`]),
+    /// and declines the rest: an operator, `//`, `select`, `error`, `reduce`, `foreach`, `try`, a label and the
     /// consumers that stop early (whose rules differ, [`Rules`]), and a builtin, a constructor, an
     /// index or a slice over an operand that calls, since the mode's builtins are the shipped
     /// evaluator's and not the prelude's (yq's `1 | map(.)` is `1`).
@@ -2725,6 +2755,22 @@ impl<'e> Compiler<'_, 'e> {
             {
                 Err(String::from(
                     "a pipe whose later stage re-emits over an empty context, in yq mode",
+                ))
+            }
+            // yq's pipe collects a stage before the next one runs (not `Rules::depth_first`), so
+            // an error a stage raises after an output comes before any error a later stage raises
+            // on that output: `(1, error("a")) | error("b")` is `a`. The machine runs a pipe
+            // depth-first, so it takes one only when each stage before the last raises before its
+            // first output: a call-free stage, one leaf whose error is raised before its outputs
+            // are used ([`LeafCode::eager`]), or a `[...]`, which outputs once it has run whole.
+            Expr::Pipe(stages)
+                if !self.rules.depth_first()
+                    && stages[..stages.len().saturating_sub(1)]
+                        .iter()
+                        .any(|stage| !raises_before_its_outputs(stage)) =>
+            {
+                Err(String::from(
+                    "a pipe stage before the last that can raise after an output, in a mode whose pipes collect each stage",
                 ))
             }
             Expr::Paren(_)

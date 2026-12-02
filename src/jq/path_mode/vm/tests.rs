@@ -4921,7 +4921,8 @@ fn yq_mode_declines_each_form_whose_rule_the_machine_does_not_follow_7977() {
     // operators (left-major fan-out, the empty-operand table, read-only operands), `//`,
     // `select`, `error`, the consumers that stop early, a builtin over a call (yq's builtins are
     // the shipped evaluator's), a binding of a source that may be empty, a pipe whose later stage
-    // re-emits over an empty context, and an effect anywhere.
+    // re-emits over an empty context or whose earlier stage can raise after an output, and an
+    // effect anywhere.
     let declined = [
         "f(0) + 1",
         "f(0) == 1",
@@ -4939,6 +4940,9 @@ fn yq_mode_declines_each_form_whose_rule_the_machine_does_not_follow_7977() {
         "f(0) as $x | $x",
         ".a as $x | f(0)",
         "f(0) | 1",
+        // A stage before the last that can raise after an output: yq collects it first.
+        "f(0) | .a",
+        "f(0) | f(0)",
         "f(.a)",
         "f(0) | debug",
         "label $out | f(0)",
@@ -4954,7 +4958,8 @@ fn yq_mode_declines_each_form_whose_rule_the_machine_does_not_follow_7977() {
     let taken = [
         "f(0)",
         ".a | f(0)",
-        "f(0) | .a",
+        "(1, error(\"a\")) | f(0)",
+        "[f(0)] | length",
         "f(0), 1",
         "[f(0)]",
         "if f(0) then 1 else 2 end",
@@ -4993,4 +4998,17 @@ fn an_unbound_variable_is_a_backtrack_in_yq_mode_7977() {
         .insns
         .iter()
         .any(|insn| matches!(insn, Insn::Backtrack)));
+}
+
+#[test]
+fn a_yq_pipe_stage_before_the_last_raises_before_its_outputs_7977() {
+    // PIPE_EFFECTS_RUN_DEPTH_FIRST is false in yq: a stage before the last is collected first, so
+    // the leaf the machine runs there raises before any output is used (`LeafCode::eager`), and a
+    // leaf elsewhere keeps its error behind its outputs.
+    let filter = r#"def f($d): if $d > 2 then . else f($d + 1) end; ((1, error("a")) | f(0)), (1, error("b"))"#;
+    let code = compile_in(&yq_program(filter), EvalTag::Yq).expect("yq takes it");
+    let eager: Vec<bool> = code.leaves.iter().map(|leaf| leaf.eager).collect();
+    assert!(eager.contains(&true) && eager.contains(&false), "{eager:?}");
+    let jq = compile_in(&program(filter), EvalTag::Jq).expect("jq takes it");
+    assert!(jq.leaves.iter().all(|leaf| !leaf.eager));
 }

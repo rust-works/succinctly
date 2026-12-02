@@ -161,6 +161,14 @@ def native(rng, call, depth):
         lambda: f"reduce {sub()} as $y (0; . + 1)",
         lambda: f"{sub()}?",
         lambda: f"[{sub()}] | length",
+        # Errors on both sides of a call (#8293's review): yq collects a stage before the next
+        # one runs, so an earlier stage's error wins over a later one's.
+        lambda: f"({leaf(rng)}, error(\"e1\")) | {sub()}",
+        lambda: f"{sub()} | ({leaf(rng)}, error(\"e2\"))",
+        lambda: f"{sub()} | if . == 1 then error(\"e3\") else . end",
+        lambda: f"[{sub()}] | (.[], error(\"e4\"))",
+        lambda: f"({sub()}), error(\"e5\")",
+        lambda: f"(error(\"e6\"), {sub()})",
     ]
     return rng.choice(shapes)()
 
@@ -179,8 +187,9 @@ def program(rng):
     if kind == 2:
         # A closure parameter and a nested definition.
         body = native(rng, "f($d + 1; g)", rng.randint(1, 2))
+        arg = rng.choice([leaf(rng), f"({leaf(rng)}, error(\"ea\"))", f"(error(\"eb\"), {leaf(rng)})"])
         return (f"def f($d; g): if $d > {rng.randint(1, 3)} then g else {body} end; "
-                f"f(0; {leaf(rng)})")
+                f"f(0; {arg})")
     if kind == 3:
         # A program around the call.
         body = native(rng, "f($d - 1)", rng.randint(1, 2))
