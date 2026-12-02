@@ -470,7 +470,7 @@ fn grows_in_place(state: &OwnedValue) -> bool {
 /// constructors (string interpolation among them) and operators over them;
 /// a pipe reads its input only in its first stage. Anything else (a call, a
 /// builtin, a path) may read it.
-fn is_input_free(expr: &Expr) -> bool {
+pub(crate) fn is_input_free(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(_) | Expr::Loc { .. } | Expr::Var(_) | Expr::TrackedVar(_) => true,
         Expr::Paren(inner) | Expr::Negate(inner) | Expr::Array(inner) => is_input_free(inner),

@@ -90798,11 +90798,17 @@ fn try_reduce_step_alternatives<S: EvalSemantics>(
                 // `update_vals.into_iter().last()` read off the collected `Vec`.
                 let mut last_val: Option<OwnedValue> = None;
                 let step_state = core::mem::replace(&mut state, OwnedValue::Null);
-                let flow =
-                    fold_step_each::<S>(substituted, step_state, optional, reentry, &mut |v| {
+                let flow = fold_step_each::<S>(
+                    substituted,
+                    step_state,
+                    optional,
+                    reentry,
+                    true,
+                    &mut |v| {
                         last_val = Some(v);
                         Demand::Continue
-                    });
+                    },
+                );
                 // Unconditional, mirroring the pre-#1365 single-pattern fold's own
                 // "acc = update_vals.into_iter().last()" -- run even when `flow` is
                 // `Escaped`, since a retried alternative resumes from exactly this
@@ -91358,11 +91364,15 @@ impl<'e> FoldOperand<'e> {
 /// anything of its own: `expr` produced nothing (an `optional`-suppressed
 /// combine failure or an empty general-path stream), or its own generator
 /// escaped without `on_update` ever seeing a stop.
+///
+/// `drains` says that `on_update` reads every output and has no effect of its own (a `reduce`'s,
+/// which keeps the last), so [`owned_append_step`] may take any `. + R` (#8146).
 fn fold_step_each<S: EvalSemantics>(
     expr: &Expr,
     state: OwnedValue,
     optional: bool,
     reentry: Reentry,
+    drains: bool,
     on_update: &mut dyn FnMut(OwnedValue) -> Demand,
 ) -> Flow {
     // #3036/#3122: `reentry` is `Proven` because `reduce_forks`/
@@ -91395,6 +91405,12 @@ fn fold_step_each<S: EvalSemantics>(
                 Ok(flow) => return flow,
                 Err(state) => state,
             };
+            // #8146: `. + R` adds to the state in place.
+            let state =
+                match owned_append_step::<S>(expr, state, optional, reentry, drains, on_update) {
+                    Ok(flow) => return flow,
+                    Err(state) => state,
+                };
             eval_each_owned::<S>(expr, &state, optional, reentry, on_update)
         }
     }
@@ -91449,10 +91465,15 @@ pub(crate) fn owned_door_fork<S: EvalSemantics>(
     reentry: Reentry,
 ) -> Result<(Vec<OwnedValue>, Option<Control>), OwnedValue> {
     let mut outputs = Vec::new();
-    let flow = owned_door_step::<S>(expr, state, optional, reentry, &mut |value| {
+    let mut collect = |value| {
         outputs.push(value);
         Demand::Continue
-    })?;
+    };
+    let flow = match owned_door_step::<S>(expr, state, optional, reentry, &mut collect) {
+        Ok(flow) => flow,
+        // A loop forks on every output its update gives, so it drains them all (#8146).
+        Err(state) => owned_append_step::<S>(expr, state, optional, reentry, true, &mut collect)?,
+    };
     Ok((
         outputs,
         match flow {
@@ -91460,6 +91481,148 @@ pub(crate) fn owned_door_fork<S: EvalSemantics>(
             Flow::Exhausted | Flow::Stopped { .. } => None,
         },
     ))
+}
+
+/// `. + R` over a state the loop owns (#8146): `R`'s outputs first, each checked against the
+/// state as it comes, then the state plus each of them, the last added to the state itself, so a
+/// unique array, object or string grows in place, as jq's `f_plus` does once it has freed its
+/// input. `Err(state)`, untouched and nothing evaluated, for any other UPDATE, a state that is no
+/// array, object or string, yq mode (whose `+` and read-only right operand are the evaluator's), the
+/// #2889 embed table, and an `R` this step would have to bridge the state for.
+///
+/// [`owned_update_step`] takes `. + R` only for a closed `R` (`. + [$x]`); any other `R`, such as
+/// `[$x | g]` or `([length] | r)`, sent the whole UPDATE to [`eval_each_owned`], whose bridge wrote
+/// the state out and indexed it again every step, so `reduce range(N) as $x ([]; . + [$x | g])`
+/// was quadratic where jq 1.7.1 is linear. Here `R` runs on `null` when it never reads its input
+/// ([`is_input_free`], #7564's rule), which costs nothing whatever the state's size; is settled off
+/// the tree when it is one value read from the state ([`owned_assign_operand_off_the_tree`],
+/// `[length]`); or, for a pipe whose first stage is such a value (`[length] | r`), runs its other
+/// stages on that value.
+///
+/// jq runs `l + r` as `r`'s outputs, each added to `l` as it comes, so an output that cannot be
+/// added raises at once: `R` is stopped there (its later outputs, and their effects, never
+/// happen), the error is `+`'s, and the outputs before it were already given. Adding the earlier
+/// outputs to a copy of the state, and only the last to the state itself, keeps each answer what
+/// the evaluator would give; a state another value shares is copied by the add, as there. The
+/// answers are given once `R` has finished, which only a caller that reads them one at a time can
+/// tell apart, by an effect of `R` landing before one of its own or by stopping early. So a caller
+/// that does not drain every output (`drains` false: `foreach`, whose EXTRACT runs per answer)
+/// takes only an `R` with one output, an array constructor or a settled value, for which the two
+/// orders are the same; a `reduce` (which keeps the last answer) and `until`/`while` (which fork on
+/// all of them) take any.
+#[inline(never)]
+fn owned_append_step<S: EvalSemantics>(
+    expr: &Expr,
+    state: OwnedValue,
+    optional: bool,
+    reentry: Reentry,
+    drains: bool,
+    sink: &mut dyn FnMut(OwnedValue) -> Demand,
+) -> Result<Flow, OwnedValue> {
+    let (
+        EvalTag::Jq,
+        Expr::Arithmetic {
+            op: ArithOp::Add,
+            left,
+            right,
+            ..
+        },
+    ) = (S::TAG, unwrap_paren(expr))
+    else {
+        return Err(state);
+    };
+    if !matches!(unwrap_paren(left), Expr::Identity)
+        || !matches!(
+            state,
+            OwnedValue::Array(_) | OwnedValue::Object(_) | OwnedValue::String(_)
+        )
+        || super::eval_generic::embed_table_active()
+    {
+        return Err(state);
+    }
+    // A caller that reads the answers one at a time takes only an `R` with one output: an array
+    // constructor, or a value settled off the tree below.
+    let one_output = matches!(unwrap_paren(right), Expr::Array(_));
+    // Where `R` runs: on `null` when it never reads its input, or on the one value its first
+    // stage reads off the state (`[length] | r`); `R` that is such a value (`[length]`) is
+    // settled at once. Any other `R` would cross the bridge with the state, and declines.
+    let mut settled = None;
+    let run: Option<(Cow<'_, Expr>, OwnedValue)> =
+        if (drains || one_output) && super::path_mode::is_input_free(right) {
+            Some((Cow::Borrowed(right.as_ref()), OwnedValue::Null))
+        } else if let Some(value) = owned_assign_operand_off_the_tree::<S>(right, &state) {
+            settled = Some(value);
+            None
+        } else {
+            match unwrap_paren(right) {
+                Expr::Pipe(stages) if drains && stages.len() >= 2 => {
+                    match owned_assign_operand_off_the_tree::<S>(&stages[0], &state) {
+                        Some(value) => Some((
+                            match &stages[1..] {
+                                [only] => Cow::Borrowed(only),
+                                rest => Cow::Owned(Expr::Pipe(rest.to_vec().into())),
+                            },
+                            value,
+                        )),
+                        None => return Err(state),
+                    }
+                }
+                _ => return Err(state),
+            }
+        };
+    let mut operands = Vec::new();
+    let mut refused: Option<EvalError> = None;
+    let flow = {
+        let mut take = |operand: OwnedValue| {
+            let adds = matches!(
+                (&state, &operand),
+                (_, OwnedValue::Null)
+                    | (OwnedValue::Array(_), OwnedValue::Array(_))
+                    | (OwnedValue::Object(_), OwnedValue::Object(_))
+                    | (OwnedValue::String(_), OwnedValue::String(_))
+            );
+            if adds {
+                operands.push(operand);
+                return Demand::Continue;
+            }
+            // `+`'s own error for this pair, which is all its answer can be.
+            refused = arith_combine::<S>(ArithOp::Add, state.clone(), operand).err();
+            Demand::Stop
+        };
+        match (run, settled) {
+            (Some((operand, input)), _) => {
+                eval_each_owned::<S>(&operand, &input, optional, reentry, &mut take)
+            }
+            (None, Some(value)) => {
+                take(value);
+                Flow::Exhausted
+            }
+            (None, None) => unreachable!("an operand that is neither run nor settled declined"), // patchcov: coverage tolerate-line reason="unreachable: every branch above that sets neither returns"
+        }
+    };
+    let last = operands.len();
+    let mut state = Some(state);
+    for (n, operand) in operands.into_iter().enumerate() {
+        let base = if n + 1 == last && refused.is_none() {
+            state.take().expect("taken only for the last operand")
+        } else {
+            state.clone().expect("taken only for the last operand")
+        };
+        match arith_combine::<S>(ArithOp::Add, base, operand) {
+            Ok(value) => {
+                if sink(value) == Demand::Stop {
+                    return Ok(Flow::Stopped { pending: None });
+                }
+            }
+            Err(error) if suppresses(&error, optional) => return Ok(Flow::Exhausted),
+            Err(error) => return Ok(Flow::Escaped(Control::Error(error))),
+        }
+    }
+    Ok(match refused {
+        Some(error) if suppresses(&error, optional) => Flow::Exhausted,
+        Some(error) => Flow::Escaped(Control::Error(error)),
+        None => flow,
+    })
 }
 
 /// The by-value step a `reduce`/`foreach` UPDATE or an `until`/`while` `update`
@@ -96410,6 +96573,7 @@ fn try_foreach_step_alternatives<S: EvalSemantics>(
                     step_state,
                     optional,
                     update_reentry,
+                    false,
                     on_update,
                 );
 
@@ -97866,7 +98030,7 @@ fn reduce_list_yq<S: EvalSemantics>(
                 // UPDATE the several-accumulator step below runs too.
                 let (expr, reentry) = update.against::<S>(&state);
                 let substituted = bind_yq_update(expr, update.inert, bindings, &all_var_names);
-                match fold_step_each::<S>(&substituted, state, optional, reentry, &mut |v| {
+                match fold_step_each::<S>(&substituted, state, optional, reentry, true, &mut |v| {
                     outputs.push(v);
                     Demand::Continue
                 }) {
@@ -122738,6 +122902,93 @@ mod tests {
         );
     }
 
+    /// #8146: a fold whose update adds an operand that is no closed value to its state (`. + [$x |
+    /// g]`, `. + ([length] | r)`) adds in place ([`owned_append_step`]), on both evaluators. Before,
+    /// the whole update crossed the bridge, which wrote the state out and indexed it again at every
+    /// step: N containers for N steps, quadratic in the state. `reindex_count::containers` counts
+    /// each such write. Expected answers are jq 1.7.1's (`/usr/bin/jq -nc`). The pin can fail: with
+    /// the `owned_append_step` calls removed, every row bridges once a step.
+    #[test]
+    fn a_fold_adding_a_computed_operand_is_not_bridged_8146() {
+        use crate::jq::value::reindex_count;
+        fn run(filter: &str, generic: bool) -> (String, usize) {
+            let expr = parse(filter).expect("filter parses");
+            let doc = alloc::rc::Rc::new(
+                OwnedValue::Null
+                    .reindexed_without_provenance::<JqSemantics>()
+                    .expect("shallow"),
+            );
+            let before = reindex_count::containers();
+            let answer = if generic {
+                crate::jq::eval_generic::eval_using::<JqSemantics, _>(&expr, doc.root().value())
+                    .collect_owned::<JqSemantics>()
+                    .expect("no error")
+            } else {
+                eval::<Vec<u64>, JqSemantics>(&expr, doc.root()).collect_owned::<JqSemantics>()
+            };
+            let answer = answer
+                .iter()
+                .map(OwnedValue::to_json)
+                .collect::<Vec<_>>()
+                .join(" ");
+            (answer, reindex_count::containers() - before)
+        }
+        const G: &str = "def g: .; def r: .;";
+        for (filter, expected) in [
+            (
+                format!("{G} reduce range(64) as $x ([]; . + [$x | g]) | [length, .[-1]]"),
+                "[64,63]",
+            ),
+            (
+                format!("{G} reduce range(64) as $x ([]; . + ([length] | r)) | [length, .[-1]]"),
+                "[64,63]",
+            ),
+            (
+                format!("{G} [] | until(length >= 64; . + ([length] | r)) | [length, .[-1]]"),
+                "[64,63]",
+            ),
+            (
+                format!("{G} [[] | while(length < 64; . + ([length] | r))] | length"),
+                "64",
+            ),
+            (
+                format!(
+                    "{G} reduce range(64) as $x ({{}}; . + {{($x | tostring): ($x | g)}}) | length"
+                ),
+                "64",
+            ),
+            (
+                format!("{G} reduce range(64) as $x (\"\"; . + (\"ab\" | g)) | length"),
+                "128",
+            ),
+            (
+                format!("{G} [foreach range(64) as $x ([]; . + [$x | g]; length)] | .[-1]"),
+                "64",
+            ),
+            (
+                format!("{G} reduce range(64) as $x ([]; . + ([$x | g], [0])) | [length, .[-1]]"),
+                "[64,0]",
+            ),
+        ] {
+            for generic in [false, true] {
+                let (answer, reindexes) = run(&filter, generic);
+                assert_eq!(answer, expected, "{filter} (generic: {generic})");
+                assert!(
+                    reindexes < 4,
+                    "{filter} (generic: {generic}): {reindexes} containers written out and indexed"
+                );
+            }
+        }
+        // An operand that reads the state in a way nothing settles off the tree still crosses the
+        // bridge, so the counter is not one that reads zero for everything.
+        let (answer, reindexes) = run(
+            &format!("{G} reduce range(16) as $x ([]; . + [length | g]) | length"),
+            false,
+        );
+        assert_eq!(answer, "16");
+        assert!(reindexes >= 15, "this operand should bridge: {reindexes}");
+    }
+
     /// #7563, #7452: a fold step that writes an array slot by a negative index (`.[-$k]`, `.[-1]`)
     /// or by one that pads (`.[$k][5]` into the new row, `.[$k * 2]`) is answered in place. Both
     /// declined, and the evaluator's route re-indexed and rebuilt the whole accumulator every step:
@@ -123855,11 +124106,17 @@ mod tests {
             let key = OwnedValue::string(alloc::format!("k{i}"));
             let expr = substitute_vars(&parse(".[$k] = $k").unwrap(), [("k", &key)]);
             let mut produced = Vec::new();
-            let flow =
-                fold_step_each::<JqSemantics>(&expr, state, false, Reentry::Proven, &mut |value| {
+            let flow = fold_step_each::<JqSemantics>(
+                &expr,
+                state,
+                false,
+                Reentry::Proven,
+                false,
+                &mut |value| {
                     produced.push(value);
                     Demand::Continue
-                });
+                },
+            );
             assert!(matches!(flow, Flow::Exhausted), "step {i}");
             assert_eq!(produced.len(), 1, "step {i} reports exactly one update");
             state = produced.pop().expect("one update");
@@ -123881,6 +124138,7 @@ mod tests {
             entries,
             false,
             Reentry::Proven,
+            false,
             &mut |value| {
                 produced.push(value);
                 Demand::Continue
@@ -124088,6 +124346,7 @@ mod tests {
                 state.clone(),
                 optional,
                 Reentry::Proven,
+                false,
                 &mut |value| {
                     produced.push(value);
                     Demand::Continue
@@ -124663,6 +124922,7 @@ mod tests {
                 input.clone(),
                 false,
                 Reentry::Proven,
+                false,
                 &mut |value| {
                     live.push(value);
                     Demand::Continue
@@ -154344,6 +154604,7 @@ mod tests {
             OwnedValue::Int(1),
             true,
             Reentry::Proven,
+            false,
             &mut |_| {
                 on_update_calls += 1;
                 Demand::Continue
