@@ -340,25 +340,35 @@ B-tree:      B keys per node = B comparisons per cache line
    }
    ```
 
-4. **Give a large block pages of its own on macOS** (#8061): macOS's allocator keeps freed large blocks in a
-   cache, resident, and a block a `realloc` moved out of is one it does not hand out again. A program that
-   built and dropped a 1M-element array once per output (`range(100) | [range(1e6)] | length`) peaked at
-   1,964 MB on an M4 Pro where jq 1.7.1 stays near 50 MB; `heap` counted 34 MB live and `vmmap` 1.9 GB in 64
-   `MALLOC_LARGE (empty)` regions. A libc-only probe (grow a buffer to 32 MiB by doubling, 40 times) peaks at
-   1,294 MB with `realloc`; Linux's glibc unmaps a freed large block and stays flat.
+4. **Give a large block pages of its own on macOS, and keep only a few** (#8061): macOS's allocator keeps
+   freed large blocks in a cache, resident, and a block a `realloc` moved out of is one it does not hand out
+   again. A program that built and dropped a 1M-element array once per output (`range(100) | [range(1e6)] |
+   length`) peaked at 1,964 MB on an M4 Pro where jq 1.7.1 stays near 50 MB; `heap` counted 34 MB live and
+   `vmmap` 1.9 GB in 64 `MALLOC_LARGE (empty)` regions. Linux's glibc unmaps a freed large block and stays flat.
 
-   The binary's macOS allocator (`src/large_alloc.rs`) maps every block of 1 MiB or more with `mmap` and unmaps
-   it when it is freed, so its pages go back to the system at once. A resize between two mapped sizes stays in
-   place when it can (a shrink unmaps the tail; a growth maps the pages right after the block, with an address
-   hint and never `MAP_FIXED`), and otherwise copies. A first design that only grew a large block by a fresh
-   allocation and a copy (#8306) fixed the issue's program but freed every old block into the same cache, so
-   a piped read that grows its buffer by doubling, a large `sort` or `tojson` and a `shrink_to_fit` peaked
-   higher than before (the 297 MB pipe went from 301 to 606 MB); mapping the block avoids the cache for growth,
-   shrink and free alike.
+   The binary's macOS allocator (`src/large_alloc.rs`) maps every block of 8 MiB or more with `mmap`. A freed
+   one goes into a cache of at most 4 regions and 64 MB, the least recently freed unmapped first, and the next
+   large allocation takes the smallest cached region that holds it. A growth stays in place when the region
+   holds it or the next pages can be mapped, and otherwise moves its pages with `mach_vm_remap` (no copy, never
+   resident twice). Blocks below 8 MiB go straight to `malloc`/`free`/`realloc` with no stack frame.
 
-   The threshold is 1 MiB, 64 pages of 16 KiB: a block that size costs two system calls against the page
-   faults that touching it costs anyway, and the retention shows from there up (the `range` batch of 2-4 MiB
-   was enough). `SUCCINCTLY_DEBUG_PLAIN_REALLOC=1` turns it off for an A/B.
+   Three designs were measured on the M4 Pro (wall time from layout-seeded A/Bs; details in #8306):
+   - growing a large block by a fresh allocation and a copy fixed the issue's program but freed every old block
+     into the same cache, so a piped read, a large `sort` and a `shrink_to_fit` peaked higher (a 297 MB pipe:
+     301 to 606 MB);
+   - mapping every block of 1 MiB or more with no cache returned every page, and paid for it in fresh zero-fill
+     faults wherever large blocks churn: up to +59% wall time on a fold that allocates 1 MiB arrays;
+   - the cache with a 1 MiB threshold matched main's RSS everywhere but copied each array that grows past
+     1 MiB into its mapping (+6-8% on churn); 8 MiB keeps that churn on `malloc`.
+
+   A first version of the allocator also cost every small allocation a stack frame (+6.6% instructions on a
+   fold that allocates constantly), because the large-block code was inlined into `__rust_realloc`; the small
+   path is now a compare and a tail call.
+
+   The trade-offs that remain: a 4-8 MiB block freed where a growing block crosses into a mapping still goes to
+   macOS's cache, so some single-shot programs peak 2-5% higher than before (`[range(1e6)] | length` 39 to
+   43 MB), and blocks between 1 and 8 MiB that churn keep macOS's own retention, bounded by its cache.
+   `SUCCINCTLY_DEBUG_PLAIN_REALLOC=1` turns the allocator off for an A/B.
 
 ---
 

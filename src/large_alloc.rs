@@ -9,18 +9,23 @@
 //! stays flat.
 //!
 //! [`LargeAlloc`] is the binary's global allocator on macOS (`src/main.rs`; the library installs
-//! none). A block below [`LARGE`] is `System`'s, cache and all. A block of [`LARGE`] or more is a
-//! mapping of its own (`mmap`), and a freed one goes into [`Cache`]: at most [`CACHE_SLOTS`] regions
+//! none). A block below [`LARGE`] is `System`'s, cache and all, and its path through the allocator
+//! is a compare and a tail call to `malloc`/`free`/`realloc`, with no stack frame: a frame set up for
+//! the rare paths cost every small allocation 6.6% more instructions on a fold that allocates
+//! constantly. A block of [`LARGE`] or more is a
+//! mapping of its own (`mmap`), and a freed one goes into the cache (`State::cache`): at most [`CACHE_SLOTS`] regions
 //! and [`CACHE_BYTES`] in all, the least recently freed unmapped first. A large allocation takes the
 //! smallest cached region that holds it, so a run that builds and drops a large array once per
 //! output reuses one warm region instead of faulting fresh pages in each time, and keeps at most
 //! [`CACHE_BYTES`] it is not using (where macOS's cache kept up to 64 regions).
 //!
 //! A region can be longer than its block: a reused one, or one a shrink left in place. Its length is
-//! kept in [`Lengths`]; a region not listed there is exactly its block's size in pages. A `realloc`
+//! kept in `State::lengths`; a region not listed there is exactly its block's size in pages. A `realloc`
 //! of a mapped block stays in place when the region holds the new size, or when the pages right
-//! after it can be mapped (an address hint, never `MAP_FIXED`); otherwise it moves, through the
-//! cache. A failed allocation answers null and leaves the old block as it was.
+//! after it can be mapped (an address hint, never `MAP_FIXED`); otherwise its pages move to a new
+//! block with `mach_vm_remap` (no copy, never resident twice; the old range is unmapped), or, if the
+//! kernel declines, are copied. A mapped block cut back to at least [`KEPT_BELOW`] stays mapped. A
+//! failed allocation answers null and leaves the old block as it was.
 //!
 //! Which allocator owns a block follows from its layout's size, and `GlobalAlloc` passes `dealloc`
 //! and `realloc` the layout the block was allocated (or last reallocated) with, so a mapped block is
@@ -36,24 +41,14 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
-/// The size from which a block is mapped. Below it, `System` (whose own cache is what makes
-/// repeated mid-size allocations cheap) keeps it; see `docs/optimizations/cache-memory.md`.
-pub const LARGE: usize = match option_env!("SUCCINCTLY_LARGE_ALLOC_MIB") {
-    // An experiment knob for the threshold A/B (#8061), read at build time.
-    Some(mib) => parse_mib(mib) << 20,
-    None => 8 << 20,
-};
-
-const fn parse_mib(s: &str) -> usize {
-    let b = s.as_bytes();
-    let mut n = 0;
-    let mut i = 0;
-    while i < b.len() {
-        n = n * 10 + (b[i] - b'0') as usize;
-        i += 1;
-    }
-    n
-}
+/// The size from which a block is mapped: 8 MiB.
+///
+/// Below it a block is `System`'s, whose own cache is what makes repeated mid-size allocations
+/// cheap: at 1 MiB, an array that grows past the threshold is copied into its mapping, which cost
+/// 6-8% on allocation-heavy folds (#8061's third round). The cost of 8 MiB is that a 4-8 MiB block
+/// freed where a growing block crosses into a mapping still lands in macOS's cache, which reads as
+/// +2-5% peak RSS on some single-shot programs; see `docs/optimizations/cache-memory.md`.
+pub const LARGE: usize = 8 << 20;
 
 /// The most freed regions kept for reuse.
 pub const CACHE_SLOTS: usize = 4;
@@ -343,6 +338,9 @@ fn discard(ptr: *mut u8, size: usize) {
 type kern_return_t = libc::c_int;
 
 extern "C" {
+    /// The task's own port (`<mach/mach_init.h>`'s `mach_task_self()` reads this variable).
+    static mach_task_self_: libc::mach_port_t;
+
     /// `mach_vm_remap` (`<mach/mach_vm.h>`): maps `size` bytes of `src_address` at
     /// `*target_address`; with `copy` false the two ranges share the pages.
     fn mach_vm_remap(
@@ -368,16 +366,21 @@ extern "C" {
 fn move_pages(src: *mut u8, len: usize, dst: *mut u8) -> bool {
     let mut target = dst as u64;
     let (mut cur, mut max) = (0, 0);
+    // `<mach/vm_statistics.h>`: place at `*target` exactly, replacing what is mapped there.
+    const VM_FLAGS_FIXED: libc::c_int = 0x0000;
+    const VM_FLAGS_OVERWRITE: libc::c_int = 0x4000;
+    // SAFETY: a variable libSystem sets before `main` and never changes.
+    let task = unsafe { mach_task_self_ };
     // SAFETY: both ranges are whole pages of mappings this allocator owns; the target is replaced
     // (`VM_FLAGS_OVERWRITE`) only within the block it just allocated.
     let kr = unsafe {
         mach_vm_remap(
-            libc::mach_task_self(),
+            task,
             &mut target,
             len as u64,
             0,
-            libc::VM_FLAGS_FIXED | libc::VM_FLAGS_OVERWRITE,
-            libc::mach_task_self(),
+            VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+            task,
             src as u64,
             0,
             &mut cur,
