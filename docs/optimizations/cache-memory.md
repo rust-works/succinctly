@@ -365,9 +365,21 @@ B-tree:      B keys per node = B comparisons per cache line
    fold that allocates constantly), because the large-block code was inlined into `__rust_realloc`; the small
    path is now a compare and a tail call.
 
-   The trade-offs that remain: a 4-8 MiB block freed where a growing block crosses into a mapping still goes to
-   macOS's cache, so some single-shot programs peak 2-5% higher than before (`[range(1e6)] | length` 39 to
-   43 MB), and blocks between 1 and 8 MiB that churn keep macOS's own retention, bounded by its cache.
+   Where a growing block crosses into a mapping, the block it leaves is freed into macOS's cache, resident. Crossing at
+   8 MiB left a 4-8 MiB block there, and single-shot programs peaked 4-10% higher (`[range(1e6)] | length` 39 to
+   43 MB). A `System` block of 2 MiB or more that grows past 4 MiB therefore moves into an 8 MiB region a step
+   early, so the block left behind is at most 4 MiB (one the system allocator's own growth frees too), the step to
+   8 MiB stays in place, and a mapped block cut back to 2-8 MiB stays mapped and unmaps the pages past its new end.
+   Blocks between 1 and 4 MiB that churn keep macOS's own retention, bounded by its cache.
+
+   **Pages moved by `mach_vm_remap` are invisible until touched.** After the remap and the `munmap` of the source,
+   the moved pages are resident but in no page table, so `proc_pid_rusage`'s `ri_phys_footprint`, the resident size
+   and `/usr/bin/time`'s maximum RSS all leave them out until something touches them. The call machine's memory
+   limit reads the footprint (#8064): a run whose 44 arrays grew by remap read 216 MB while holding about 570 MB and
+   finished past a 256 MiB limit unrefused (6 of 200 runs of `tests/jq_cli/i8064.rs`'s object filter; 30 of 30 with
+   every growth forced through the remap). `madvise(MADV_WILLNEED)` on the moved range enters the pages again
+   (about 130 µs per 8 MiB on an M5 Max, against 470 µs to copy them), and the refusal held in 500 of 500 runs.
+   The same blind spot would understate any peak-RSS figure taken of a remapping allocator.
    `SUCCINCTLY_DEBUG_PLAIN_REALLOC=1` turns the allocator off for an A/B.
 
 ---

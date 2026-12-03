@@ -19,13 +19,19 @@
 //! output reuses one warm region instead of faulting fresh pages in each time, and keeps at most
 //! [`CACHE_BYTES`] it is not using (where macOS's cache kept up to 64 regions).
 //!
-//! A region can be longer than its block: a reused one, or one a shrink left in place. Its length is
-//! kept in `State::lengths`; a region not listed there is exactly its block's size in pages. A `realloc`
-//! of a mapped block stays in place when the region holds the new size, or when the pages right
-//! after it can be mapped (an address hint, never `MAP_FIXED`); otherwise its pages move to a new
-//! block with `mach_vm_remap` (no copy, never resident twice; the old range is unmapped), or, if the
-//! kernel declines, are copied. A mapped block cut back to at least [`KEPT_BELOW`] stays mapped. A
-//! failed allocation answers null and leaves the old block as it was.
+//! A region can be longer than its block: a reused one, one a shrink left in place, or one a growing
+//! `System` block moved into. Its length is kept in `State::lengths`; a region not listed there is
+//! exactly its block's size in pages. A `realloc` of a mapped block stays in place when the region
+//! holds the new size, or when the pages right after it can be mapped (an address hint, never
+//! `MAP_FIXED`); otherwise its pages move to a new block with `mach_vm_remap` (no copy, never
+//! resident twice; the old range is unmapped, and the moved pages are faulted back into the page
+//! table so that the process's footprint counts them, [`move_pages`]), or, if the kernel declines,
+//! are copied. A mapped block cut back to at least [`KEPT_BELOW`] stays mapped and gives back the
+//! pages past its new end; one cut back further is copied to `System` and its region unmapped. A
+//! `System` block of [`KEPT_BELOW`] or more that grows to [`GROWS_INTO`] moves into a region of
+//! [`LARGE`] bytes ([`grow_into_mapping`]), so that the block it leaves in macOS's cache is at most
+//! [`GROWS_INTO`] and its growth past [`LARGE`] starts in place. A failed allocation answers null
+//! and leaves the old block as it was.
 //!
 //! Which allocator owns a block follows from its layout's size, and `GlobalAlloc` passes `dealloc`
 //! and `realloc` the layout the block was allocated (or last reallocated) with, so a mapped block is
@@ -45,9 +51,10 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 ///
 /// Below it a block is `System`'s, whose own cache is what makes repeated mid-size allocations
 /// cheap: at 1 MiB, an array that grows past the threshold is copied into its mapping, which cost
-/// 6-8% on allocation-heavy folds (#8061's third round). The cost of 8 MiB is that a 4-8 MiB block
-/// freed where a growing block crosses into a mapping still lands in macOS's cache, which reads as
-/// +2-5% peak RSS on some single-shot programs; see `docs/optimizations/cache-memory.md`.
+/// 6-8% on allocation-heavy folds (#8061's third round). A growing block crosses into a mapping a
+/// step earlier ([`GROWS_INTO`]), so the `System` block it leaves in macOS's cache is at most 4 MiB:
+/// crossing at 8 MiB left a 4-8 MiB one, +4-10% peak RSS on single-shot programs (#8061's fourth
+/// round); see `docs/optimizations/cache-memory.md`.
 pub const LARGE: usize = 8 << 20;
 
 /// The most freed regions kept for reuse.
@@ -119,10 +126,11 @@ fn is_mapped(size: usize) -> bool {
     size >= LARGE && maps_large()
 }
 
-/// The size down to which a mapped block that shrinks below [`LARGE`] stays mapped (hysteresis):
-/// a block that grew past [`LARGE`] and was then cut back a little (a `shrink_to_fit`) is not copied
-/// out to `System` for it.
-const KEPT_BELOW: usize = LARGE / 2;
+/// The smallest a mapped block can be: one that shrinks below [`LARGE`] stays mapped down to this
+/// size (hysteresis), so a block cut back (a `shrink_to_fit`) is not copied out to `System`; and a
+/// `System` block this large that grows to [`GROWS_INTO`] or more takes a mapping
+/// ([`grow_into_mapping`]).
+const KEPT_BELOW: usize = LARGE / 4;
 
 /// Whether the live block at `ptr` of `size` bytes is a mapped one: every block of [`LARGE`] or
 /// more, and a block between [`KEPT_BELOW`] and [`LARGE`] that [`Lengths`](State::lengths) lists (a
@@ -208,6 +216,27 @@ fn unmap_raw(ptr: usize, len: usize) {
     if len > 0 {
         // SAFETY: the callers pass whole pages of a region that nothing uses any more.
         unsafe { libc::munmap(ptr as *mut libc::c_void, len) };
+    }
+}
+
+/// Gives the pages of `[at, at + len)`, whole pages of a mapping this allocator owns, back to the
+/// system, leaving the range mapped (fresh zero pages, faulted in when next touched).
+fn release(at: usize, len: usize) {
+    // SAFETY: `MAP_FIXED` over whole pages of a region this allocator owns that no live block
+    // uses; the range stays mapped, so the region's length is unchanged.
+    let got = unsafe {
+        libc::mmap(
+            at as *mut libc::c_void,
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED,
+            -1,
+            0,
+        )
+    };
+    if got == libc::MAP_FAILED {
+        // The range may no longer be mapped, and the region's length says it is.
+        std::process::abort();
     }
 }
 
@@ -325,8 +354,9 @@ fn unmap(ptr: *mut u8, size: usize) {
     cache_put(ptr as usize, region);
 }
 
-/// Unmaps the mapped block at `ptr` of `size` bytes without caching its region (its pages have
-/// been moved elsewhere by [`move_pages`], so the region must not be handed out again).
+/// Unmaps the mapped block at `ptr` of `size` bytes without caching its region: its pages were
+/// moved elsewhere by [`move_pages`], so the region must not be handed out again, or its contents
+/// were copied to a `System` block by a shrink.
 fn discard(ptr: *mut u8, size: usize) {
     let region = region_len(ptr as usize, size);
     let pages = mapped_len(size).expect("a mapped block's length fit when it was mapped");
@@ -389,6 +419,13 @@ fn move_pages(src: *mut u8, len: usize, dst: *mut u8) -> bool {
         )
     };
     if kr == 0 && target == dst as u64 {
+        // The moved pages are resident but in no page table until something touches them, so the
+        // process's footprint and resident size, the figures the call machine's memory limit reads
+        // (#8064), leave them out: a run that grew 44 arrays this way read 216 MB while holding
+        // about 570 MB, and finished past a 256 MiB limit unrefused. `MADV_WILLNEED` enters them
+        // again (soft faults, no zeroing or copying), so they are counted from here on.
+        // SAFETY: advice on whole pages of the block just filled; it changes no contents.
+        unsafe { libc::madvise(dst.cast(), len, libc::MADV_WILLNEED) };
         #[cfg(test)]
         tests::MOVES.fetch_add(1, Ordering::Relaxed);
         return true;
@@ -492,7 +529,10 @@ unsafe impl GlobalAlloc for LargeAlloc {
 
     #[inline]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if layout.size() < KEPT_BELOW && new_size < LARGE && fits_malloc(layout.align(), new_size) {
+        if layout.size() < KEPT_BELOW
+            && new_size < GROWS_INTO
+            && fits_malloc(layout.align(), new_size)
+        {
             // SAFETY: a block this small came from the C allocator and stays there; `realloc`
             // keeps an alignment `malloc` gives.
             return unsafe { libc::realloc(ptr.cast(), new_size) }.cast();
@@ -561,6 +601,50 @@ unsafe fn large_dealloc(ptr: *mut u8, layout: Layout) {
     unsafe { System.dealloc(ptr, layout) }
 }
 
+/// The size from which a `System` block of [`KEPT_BELOW`] or more that grows takes a mapping
+/// ([`grow_into_mapping`]): a growing vector's step before the one that would cross [`LARGE`].
+const GROWS_INTO: usize = LARGE / 2;
+
+/// Grows the `System` block at `ptr` (at least [`KEPT_BELOW`] bytes) to `new_size`, between
+/// [`GROWS_INTO`] and [`LARGE`], in a mapped region of [`LARGE`] bytes, listed so that it is
+/// returned here; `None` when the region cannot be had or listed, and the caller leaves it to
+/// `System`.
+///
+/// A vector that grows past [`LARGE`] crosses into a mapping somewhere, and the `System` block it
+/// leaves goes to macOS's cache, resident. Crossing at the step into [`GROWS_INTO`] leaves a block
+/// of at most [`GROWS_INTO`] rather than [`LARGE`] there (`System`'s own growth frees that block
+/// too), and the step to [`LARGE`] then stays in the region: `[range(1e6)] | length` peaked 4 MB
+/// over the system allocator with the crossing at [`LARGE`] (#8061).
+///
+/// # Safety
+/// `GlobalAlloc::realloc`'s contract, for a block `System` holds.
+#[cold]
+#[inline(never)]
+unsafe fn grow_into_mapping(ptr: *mut u8, layout: Layout, new_size: usize) -> Option<*mut u8> {
+    if layout.align() > page() || new_size <= layout.size() {
+        return None;
+    }
+    let pages = mapped_len(new_size)?;
+    let region_layout = Layout::from_size_align(LARGE, layout.align()).ok()?;
+    let new = map(region_layout, false);
+    if new.is_null() {
+        return None;
+    }
+    let region = region_len(new as usize, LARGE);
+    if !set_region_len(new as usize, region, pages) {
+        // No room to list it: as a block of `LARGE` bytes it is returned whole.
+        unmap(new, LARGE);
+        return None;
+    }
+    // SAFETY: two live, distinct blocks, each holding at least the old size; the old one is
+    // `System`'s, freed with its own layout.
+    unsafe {
+        std::ptr::copy_nonoverlapping(ptr, new, layout.size());
+        System.dealloc(ptr, layout);
+    }
+    Some(new)
+}
+
 /// [`LargeAlloc::realloc`] for a block that is, or becomes, a mapped one.
 ///
 /// # Safety
@@ -570,6 +654,12 @@ unsafe fn large_dealloc(ptr: *mut u8, layout: Layout) {
 unsafe fn large_realloc(ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
     let (old_mapped, new_mapped) = (owns_mapped(ptr, layout.size()), is_mapped(new_size));
     if !old_mapped && !new_mapped {
+        if new_size >= GROWS_INTO && layout.size() >= KEPT_BELOW && maps_large() {
+            // SAFETY: the caller's contract for `realloc`, passed on.
+            if let Some(new) = unsafe { grow_into_mapping(ptr, layout, new_size) } {
+                return new;
+            }
+        }
         // SAFETY: the caller's contract for `realloc`, passed on unchanged.
         return unsafe { System.realloc(ptr, layout, new_size) };
     }
@@ -582,6 +672,12 @@ unsafe fn large_realloc(ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u
         let region = region_len(ptr as usize, layout.size());
         let pages = mapped_len(new_size).expect("smaller than a size that fit");
         if region > pages && set_region_len(ptr as usize, region, pages) {
+            let old_pages = mapped_len(layout.size()).expect("a mapped block's length fit");
+            if old_pages > pages {
+                // A shrink gives back the pages past its new end, which `System`'s in-place shrink
+                // keeps only as free space in its own regions; the region stays reserved.
+                release(ptr as usize + pages, old_pages - pages);
+            }
             return ptr;
         }
     }
@@ -601,11 +697,16 @@ unsafe fn large_realloc(ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u
             return new;
         }
     }
-    // SAFETY: both blocks are live and distinct, each holds at least the smaller size, and the old
-    // block is freed with the layout it was allocated with.
-    unsafe {
-        std::ptr::copy_nonoverlapping(ptr, new, layout.size().min(new_size));
-        LargeAlloc.dealloc(ptr, layout);
+    // SAFETY: both blocks are live and distinct, and each holds at least the smaller size.
+    unsafe { std::ptr::copy_nonoverlapping(ptr, new, layout.size().min(new_size)) };
+    if old_mapped && !new_mapped {
+        // A mapped block cut back to `System`'s sizes is a vector that finished growing (a
+        // `shrink_to_fit`), not one a run builds and drops again: its region is unmapped rather
+        // than kept for reuse, where it held the pages it had touched (#8061).
+        discard(ptr, layout.size());
+    } else {
+        // SAFETY: the old block, freed with the layout it was allocated with.
+        unsafe { LargeAlloc.dealloc(ptr, layout) };
     }
     new
 }
@@ -616,7 +717,7 @@ mod tests {
         is_mapped, locked, mapped_len, page, plain_requested, region_len, LargeAlloc, CACHE_BYTES,
         CACHE_SLOTS, LARGE,
     };
-    use super::{owns_mapped, KEPT_BELOW, LENGTH_SLOTS};
+    use super::{owns_mapped, GROWS_INTO, KEPT_BELOW, LENGTH_SLOTS};
     use std::alloc::{GlobalAlloc, Layout};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -625,6 +726,22 @@ mod tests {
 
     /// Growths whose pages `move_pages` remapped.
     pub(super) static MOVES: AtomicUsize = AtomicUsize::new(0);
+
+    /// The process's physical footprint, the figure the call machine's memory limit reads (#8064).
+    fn footprint() -> u64 {
+        // SAFETY: `rusage_info_v2` is plain integers, for which all zeros is a value.
+        let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+        // SAFETY: `RUSAGE_INFO_V2` writes a `rusage_info_v2` into the buffer it is given.
+        let read = unsafe {
+            libc::proc_pid_rusage(
+                libc::getpid(),
+                libc::RUSAGE_INFO_V2,
+                std::ptr::addr_of_mut!(info).cast(),
+            )
+        };
+        assert_eq!(read, 0);
+        info.ri_phys_footprint
+    }
 
     /// Whether `[ptr, ptr + len)` is mapped at all (`msync` answers `ENOMEM` for a range that is not).
     fn is_mapped_range(ptr: *mut u8, len: usize) -> bool {
@@ -684,6 +801,10 @@ mod tests {
             resize(4_000, 1_000, align);
             // Growing into a mapped block, growing a mapped block, exactly to the threshold.
             resize(LARGE / 2, LARGE * 2, align);
+            // Growing into a region a step early, and on through it.
+            resize(KEPT_BELOW, GROWS_INTO, align);
+            resize(KEPT_BELOW + 1, LARGE - 1, align);
+            resize(GROWS_INTO, KEPT_BELOW, align);
             resize(LARGE * 2, LARGE * 4, align);
             resize(LARGE - 1, LARGE, align);
             // Shrinking a mapped block, and shrinking one back below the threshold.
@@ -786,16 +907,24 @@ mod tests {
             let (a, la) = filled(LARGE * 2, 8, 21);
             let (b, lb) = filled(LARGE * 2, 8, 22);
             let moves = MOVES.load(Ordering::Relaxed);
+            let before = footprint();
             // SAFETY: as in `resize`.
             let grown = unsafe { LargeAlloc.realloc(a, la, LARGE * 8) };
-            assert!(holds(grown, LARGE * 2, 21));
+            let after = footprint();
             if grown != a && MOVES.load(Ordering::Relaxed) > moves {
                 seen = true;
                 assert!(
                     !is_mapped_range(a, page()),
                     "the moved-from range is still mapped"
                 );
+                // The moved pages are still counted: left out of the page table, the footprint
+                // fell by all of them (#8064's refusal then missed a run holding twice its limit).
+                assert!(
+                    after + (LARGE as u64) >= before,
+                    "a moved growth left the footprint: {before} -> {after}"
+                );
             }
+            assert!(holds(grown, LARGE * 2, 21));
             // SAFETY: each freed with its own layout.
             unsafe {
                 LargeAlloc.dealloc(grown, Layout::from_size_align(LARGE * 8, 8).unwrap());
@@ -806,6 +935,58 @@ mod tests {
             seen || MOVES.load(Ordering::Relaxed) > before,
             "no growth took the remap path"
         );
+    }
+
+    /// A `System` block growing into [`GROWS_INTO`] moves into a region of [`LARGE`] bytes, is
+    /// returned here, and grows on to [`LARGE`] where it is.
+    #[test]
+    fn a_growing_block_moves_into_a_region_and_grows_on_in_place_8061() {
+        let _serial = SERIAL.lock().unwrap();
+        let (a, la) = filled(KEPT_BELOW, 8, 41);
+        assert!(
+            !owns_mapped(a, KEPT_BELOW),
+            "a fresh block below LARGE is System's"
+        );
+        // SAFETY: as in `resize`.
+        let grown = unsafe { LargeAlloc.realloc(a, la, GROWS_INTO) };
+        assert!(owns_mapped(grown, GROWS_INTO));
+        assert!(holds(grown, KEPT_BELOW, 41));
+        let at = Layout::from_size_align(GROWS_INTO, 8).unwrap();
+        // SAFETY: as in `resize`.
+        let large = unsafe { LargeAlloc.realloc(grown, at, LARGE) };
+        assert_eq!(large, grown, "the step to LARGE stays in the region");
+        assert!(holds(large, KEPT_BELOW, 41));
+        // SAFETY: the block has `LARGE` bytes.
+        unsafe { large.add(LARGE - 1).write(1) };
+        // SAFETY: freed with its layout.
+        unsafe { LargeAlloc.dealloc(large, Layout::from_size_align(LARGE, 8).unwrap()) };
+    }
+
+    /// A mapped block cut back in place gives back the pages past its new end; one cut back to
+    /// `System`'s sizes is copied there and its region unmapped, not kept for reuse.
+    #[test]
+    fn a_shrink_gives_back_its_pages_8061() {
+        let _serial = SERIAL.lock().unwrap();
+        let (a, la) = filled(LARGE * 2, 8, 51);
+        let before = footprint();
+        let small = KEPT_BELOW + page();
+        // SAFETY: as in `resize`.
+        let kept = unsafe { LargeAlloc.realloc(a, la, small) };
+        let after = footprint();
+        assert_eq!(kept, a, "kept in place");
+        assert!(holds(kept, small, 51));
+        assert!(
+            after + (LARGE as u64) <= before,
+            "the tail stayed resident: {before} -> {after}"
+        );
+        // SAFETY: as in `resize`.
+        let moved =
+            unsafe { LargeAlloc.realloc(kept, Layout::from_size_align(small, 8).unwrap(), 4096) };
+        assert!(holds(moved, 4096, 51));
+        assert!(!is_mapped_range(a, page()), "the region is still mapped");
+        locked(|s| assert!(s.cache.iter().all(|&(at, _, _)| at != a as usize)));
+        // SAFETY: freed with its layout.
+        unsafe { LargeAlloc.dealloc(moved, Layout::from_size_align(4096, 8).unwrap()) };
     }
 
     /// A mapped block cut back a little below the threshold stays mapped and is still returned
