@@ -260,6 +260,32 @@ fn a_value_at_its_nodes_position_after_a_call_goes_to_the_shipped_route_8314() -
     ])
 }
 
+/// The review of #8319's three regressions: the shipped route runs an interpolation's slot
+/// (`"\(E)"`, `@json "\(E)"`) and a C builtin's argument (`delpaths(E)`) over the value of the
+/// input, at its root, so `.a | "\(.b | f(1) | path)"` is `["b"]` there and `delpaths` deletes a
+/// relative path; and it reads `line` and `column` as `0` in a comma, an `if` or a `first` that
+/// also reads `key` or `path` (`.[] | f(0) | (key, line)`). The machine detaches a slot's and an
+/// argument's input, and declines such a comma, as the shipped route answers them.
+#[test]
+fn a_slot_an_argument_and_a_mixed_comma_answer_as_the_shipped_route_8314() -> Result<()> {
+    check(&[
+        (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; .a | \"\\(.b | r(1) | path)\"", "{\n  \"a\": {\"b\": [1, {\"c\": \"x\", \"d\": [true, null]}, 3], \"e\": \"s\"},\n  \"f\": [{\"g\": 1}, {\"g\": 2, \"h\": [[0], {\"i\": \"j\"}]}],\n  \"h\": null,\n  \"k\": \"v\",\n  \"n\": 12.5\n}\n", "\"[\\\"b\\\"]\"\n", "", 0, Route::GivenBack),
+        (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; [.f[] | \"\\(r(1) | key):\\(r(1) | line):\\(r(1) | column)\"]", "{\n  \"a\": {\"b\": [1, {\"c\": \"x\", \"d\": [true, null]}, 3], \"e\": \"s\"},\n  \"f\": [{\"g\": 1}, {\"g\": 2, \"h\": [[0], {\"i\": \"j\"}]}],\n  \"h\": null,\n  \"k\": \"v\",\n  \"n\": 12.5\n}\n", "[]\n", "", 0, Route::GivenBack),
+        (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; .a | @json \"\\(.b | r(1) | path)\"", "{\n  \"a\": {\"b\": [1, {\"c\": \"x\", \"d\": [true, null]}, 3], \"e\": \"s\"},\n  \"f\": [{\"g\": 1}, {\"g\": 2, \"h\": [[0], {\"i\": \"j\"}]}],\n  \"h\": null,\n  \"k\": \"v\",\n  \"n\": 12.5\n}\n", "\"[\\\"b\\\"]\"\n", "", 0, Route::GivenBack),
+        (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; .a | @base64 \"\\(.e | r(1) | key)\"", "{\n  \"a\": {\"b\": [1, {\"c\": \"x\", \"d\": [true, null]}, 3], \"e\": \"s\"},\n  \"f\": [{\"g\": 1}, {\"g\": 2, \"h\": [[0], {\"i\": \"j\"}]}],\n  \"h\": null,\n  \"k\": \"v\",\n  \"n\": 12.5\n}\n", "\"ZQ==\"\n", "", 0, Route::GivenBack),
+        (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; .a | \"\\(.b | r(1) | at_position(1; 2))\"", "{\n  \"a\": {\"b\": [1, {\"c\": \"x\", \"d\": [true, null]}, 3], \"e\": \"s\"},\n  \"f\": [{\"g\": 1}, {\"g\": 2, \"h\": [[0], {\"i\": \"j\"}]}],\n  \"h\": null,\n  \"k\": \"v\",\n  \"n\": 12.5\n}\n", "", "jq: error (at <stdin>:7): at_position requires document cursor context\n", 5, Route::GivenBack),
+        (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; .[] | r(0) | (key, line)", "[{\"a\":1},[2,[3]],\"z\",{\"b\":{\"c\":[4]}}]\n", "0\n0\n1\n0\n2\n0\n3\n0\n", "", 0, Route::Declined),
+        (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; .a.b[1] | r(0) | (key, column)", "{\n  \"a\": {\"b\": [1, {\"c\": \"x\", \"d\": [true, null]}, 3], \"e\": \"s\"},\n  \"f\": [{\"g\": 1}, {\"g\": 2, \"h\": [[0], {\"i\": \"j\"}]}],\n  \"h\": null,\n  \"k\": \"v\",\n  \"n\": 12.5\n}\n", "1\n0\n", "", 0, Route::Declined),
+        (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; .a | .b[1] | [r(1) | (path, line)]", "{\n  \"a\": {\"b\": [1, {\"c\": \"x\", \"d\": [true, null]}, 3], \"e\": \"s\"},\n  \"f\": [{\"g\": 1}, {\"g\": 2, \"h\": [[0], {\"i\": \"j\"}]}],\n  \"h\": null,\n  \"k\": \"v\",\n  \"n\": 12.5\n}\n", "[[\"a\",\"b\",1],0]\n", "", 0, Route::Declined),
+        (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; .a | .e | [r(1) | path, line]", "{\n  \"a\": {\"b\": [1, {\"c\": \"x\", \"d\": [true, null]}, 3], \"e\": \"s\"},\n  \"f\": [{\"g\": 1}, {\"g\": 2, \"h\": [[0], {\"i\": \"j\"}]}],\n  \"h\": null,\n  \"k\": \"v\",\n  \"n\": 12.5\n}\n", "[[\"a\",\"e\"],0]\n", "", 0, Route::Declined),
+        (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; .a | .b[1] | reduce (r(1) | (path, line)) as $x ([]; . + [$x])", "{\n  \"a\": {\"b\": [1, {\"c\": \"x\", \"d\": [true, null]}, 3], \"e\": \"s\"},\n  \"f\": [{\"g\": 1}, {\"g\": 2, \"h\": [[0], {\"i\": \"j\"}]}],\n  \"h\": null,\n  \"k\": \"v\",\n  \"n\": 12.5\n}\n", "[[\"a\",\"b\",1],0]\n", "", 0, Route::Declined),
+        (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; .a | .b[1] | first(r(1) | (path, line) | numbers)", "{\n  \"a\": {\"b\": [1, {\"c\": \"x\", \"d\": [true, null]}, 3], \"e\": \"s\"},\n  \"f\": [{\"g\": 1}, {\"g\": 2, \"h\": [[0], {\"i\": \"j\"}]}],\n  \"h\": null,\n  \"k\": \"v\",\n  \"n\": 12.5\n}\n", "0\n", "", 0, Route::Declined),
+        (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; .[] | r(0) | if key then line else 0 end", "[{\"a\":1},[2,[3]],\"z\",{\"b\":{\"c\":[4]}}]\n", "0\n0\n0\n0\n", "", 0, Route::Declined),
+        (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; .a | delpaths([.b | r(1) | path])", "{\n  \"a\": {\"b\": [1, {\"c\": \"x\", \"d\": [true, null]}, 3], \"e\": \"s\"},\n  \"f\": [{\"g\": 1}, {\"g\": 2, \"h\": [[0], {\"i\": \"j\"}]}],\n  \"h\": null,\n  \"k\": \"v\",\n  \"n\": 12.5\n}\n", "{\"e\":\"s\"}\n", "", 0, Route::GivenBack),
+        (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; .a | .b[1] | delpaths([.c | r(1) | path])", "{\n  \"a\": {\"b\": [1, {\"c\": \"x\", \"d\": [true, null]}, 3], \"e\": \"s\"},\n  \"f\": [{\"g\": 1}, {\"g\": 2, \"h\": [[0], {\"i\": \"j\"}]}],\n  \"h\": null,\n  \"k\": \"v\",\n  \"n\": 12.5\n}\n", "{\"d\":[true,null]}\n", "", 0, Route::GivenBack),
+    ])
+}
+
 /// Recursion past the shipped route's ceiling, with an extension at its base: the machine
 /// answers, where the shipped route refuses.
 #[test]
@@ -269,12 +295,12 @@ fn an_extension_at_the_base_of_a_deep_recursion_answers_on_the_machine_8314() ->
         (
             "def f($n): if $n == 0 then [key, path, line] else f($n - 1) end; .a.b | f(100000)",
             "[\"b\",[\"a\",\"b\"],1]\n",
-            "jq: error (at <stdin>:1): f/1 exceeded maximum recursion depth\n",
+            "exceeded maximum recursion depth\n",
         ),
         (
             "def f(n): if n == 0 then (.b | [key, path, parent]) else f(n - 1 | select(true)) end; .a | f(3000)",
             "[\"b\",[\"a\",\"b\"],{\"b\":1}]\n",
-            "jq: error (at <stdin>:1): exceeded maximum recursion depth\n",
+            "exceeded maximum recursion depth\n",
         ),
     ] {
         let stdin = "{\"a\":{\"b\":1}}\n";
@@ -284,8 +310,15 @@ fn an_extension_at_the_base_of_a_deep_recursion_answers_on_the_machine_8314() ->
             assert_eq!(decisions, ["taken"], "{arm:?}: {program}");
             assert_eq!(documents, ["document"], "{arm:?}: {program}");
         }
+        // Which of the shipped route's bounds refuses first depends on the build's native frames
+        // (a coverage build meets the native-stack floor, whose wording names no definition), so
+        // the refusal is pinned by its wording's common part.
         let (out, err, code, ..) = run(&[], program, stdin, Arm::Off, dir.path())?;
-        assert_eq!((out.as_str(), err.as_str(), code), ("", refusal, 5), "{program}");
+        assert_eq!((out.as_str(), code), ("", 5), "{program}: {err}");
+        assert!(
+            err.starts_with("jq: error (at <stdin>:1): ") && err.ends_with(refusal),
+            "{program}: {err}"
+        );
     }
     Ok(())
 }
