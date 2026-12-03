@@ -870,9 +870,16 @@ fn mixing_stage(e: &Expr) -> bool {
             | Expr::Foreach { .. }
             | Expr::Builtin(Builtin::FirstStream(_) | Builtin::LastStream(_))
     ) && {
+        // `[path]` beside `line` counts: the stage reads where the value stands whatever builds
+        // on it; `line` counts only where the stage hands it on itself (`[key, line]` does not).
         let (mut parents, mut texts) = (false, false);
         stage_reads(e, &mut parents, &mut texts);
-        parents && texts
+        texts
+            && (parents
+                || any_subexpr(
+                    e,
+                    &mut |n| matches!(n, Expr::Builtin(b) if path_context_name(b).is_some()),
+                ))
     }
 }
 
