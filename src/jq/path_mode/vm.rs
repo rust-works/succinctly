@@ -1361,6 +1361,12 @@ impl Compiled {
         self.code.mode
     }
 
+    /// Whether the program holds one of succinctly's extensions ([`Code::extensions`], #8314): it
+    /// runs over every document read through its index, and only there.
+    pub(super) fn extensions(&self) -> bool {
+        self.code.extensions
+    }
+
     /// Whether the program can run over a document read through its index ([`run_over`], #7977
     /// step 9): whether it reaches no path form the machine runs ([`Code::paths`]). A path form can
     /// ask a value's identity (`jv_identical`), which a node read twice, or a node and the value
@@ -1957,7 +1963,27 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         };
         // Its identities are not promoted: a run over a document runs no path form, the one reader
         // of them, and promoting them would write, and so copy, the shared value.
-        doc.owned(node).map_err(raise_eval)
+        doc.owned(node).map_err(|e| self.doc_raise(e))
+    }
+
+    /// The raise of `e`, an error a read of the document raised (#8314): in a program that reads
+    /// one of succinctly's extensions a value that does not decode gives the document back, as the
+    /// shipped route decodes only what it reads, and may not read this node, or not whole (a
+    /// leaf's output built over it, a promotion); in any other program, the error.
+    fn doc_raise(&self, e: EvalError) -> Raise {
+        if self.code.extensions && e.is_decode_failure() {
+            self.give_back()
+        } else {
+            raise_eval(e)
+        }
+    }
+
+    /// [`Self::doc_raise`] of the escape a leaf over a node ended with.
+    fn doc_control(&self, end: Control) -> Raise {
+        match end {
+            Control::Error(e) => self.doc_raise(e),
+            other => control_raise(other),
+        }
     }
 
     /// jq's truthiness of `v`: a node that is a container is true without being read.
@@ -1978,7 +2004,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         };
         match self.doc {
             // A scalar decoded, not promoted: a jump keeps nothing of what it tests (#8288).
-            Some(doc) if !doc.whole() => doc.truthy(node).map_err(raise_eval),
+            Some(doc) if !doc.whole() => doc.truthy(node).map_err(|e| self.doc_raise(e)),
             _ => Ok(truthy(&self.node_owned(node)?)),
         }
     }
@@ -2710,6 +2736,19 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 let b = self.truthy(&v)?;
                 self.push_owned(OwnedValue::Bool(b))?;
             }
+            Insn::Own => {
+                let v = self.pop_owned()?;
+                self.push_owned(v)?;
+            }
+            Insn::OwnSlot(level, idx) => {
+                let at = self.slot_at(*level, *idx);
+                if let Slot::Val(v) = &self.slots[at] {
+                    if v.node().is_some() {
+                        let owned = self.promote(v.clone())?;
+                        self.slots[at] = Slot::Val(V::owned(owned));
+                    }
+                }
+            }
             Insn::Not => {
                 let v = self.data.pop();
                 let b = self.truthy(&v)?;
@@ -3214,6 +3253,9 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         }
         let code = self.code;
         let leaf = &code.leaves[k as usize];
+        if leaf.ext {
+            return self.ext_leaf(k, pc);
+        }
         let input = self.data.pop();
         let input = match input.node() {
             // A run over a document (#7977 step 9): a leaf that reads a node it is handed runs on
@@ -3438,7 +3480,72 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             self.restart.set(true);
             return Err(Raise::Stop);
         }
-        self.answer(V::from_docs(out), end.map(control_raise), pc)
+        let end = end.map(|end| self.doc_control(end));
+        self.answer(V::from_docs(out), end, pc)
+    }
+
+    /// A leaf that reads one of succinctly's extensions ([`compile::LeafCode::ext`], #8314): the
+    /// shipped evaluator runs it over its input, a node of the document, as
+    /// `SUCCINCTLY_CALL_MACHINE=0` runs it, and answers `key`, `path`, `parent`, `line` and the
+    /// rest from where the node stands. Its free variables are bound by value, as a regex leaf's
+    /// are ([`Self::doc_leaf`]).
+    ///
+    /// Over a value, or with a variable the leaf can read the position of
+    /// ([`compile::LeafCode::positional`]), the run gives the document back to the shipped route
+    /// ([`Self::give_back`]). The shipped route gives a value a position by where the program built
+    /// it and how the value reached the builtin, which the machine's values do not carry:
+    /// `{a: {b: 1}} | .a | f | key` is `"a"` there, `.a.b | tojson | f` reads `key` as `null`, and a
+    /// variable bound to `.a` reads `key` as `"a"` but `line` as `0`, unless its source was
+    /// `(.a, .x)`, which binds no position at all.
+    #[cold]
+    #[inline(never)]
+    fn ext_leaf(&mut self, k: u32, pc: usize) -> Result<Flow, Raise> {
+        let code = self.code;
+        let leaf = &code.leaves[k as usize];
+        let input = self.data.pop();
+        let (Some(doc), Some(node)) = (self.doc, input.node()) else {
+            return Err(self.give_back());
+        };
+        let mut body = None;
+        for (i, (name, level, idx)) in leaf.vars.iter().enumerate().rev() {
+            if leaf.positional[i] {
+                return Err(self.give_back());
+            }
+            let at = self.slot_at(*level, *idx);
+            let value = match &self.slots[at] {
+                Slot::Val(v) => self.promote(v.clone())?,
+                // patchcov: coverage tolerate-line reason="unreachable: a leaf's free variables are values"
+                _ => OwnedValue::Null,
+            };
+            // Each variable an `as` around the leaf, the outermost first, as
+            // [`Self::doc_leaf`] binds them.
+            body = Some(Expr::As {
+                expr: Box::new(Expr::tracked_value(value)),
+                var: String::from(&**name),
+                body: Box::new(body.unwrap_or_else(|| leaf.expr.clone())),
+            });
+        }
+        let body = body.as_ref().unwrap_or(&leaf.expr);
+        let mut out = Vec::new();
+        let end = if leaf.path {
+            doc.eval_alone(body, node, &mut out)
+        } else {
+            doc.eval(body, node, &mut out)
+        };
+        self.check_clock()?;
+        let end = end.map(|end| self.doc_control(end));
+        self.answer(V::from_docs(out), end, pc)
+    }
+
+    /// Stop the run and give its document back to the shipped route (#8314): it then runs the
+    /// program from the start, its first outputs being the ones this run already handed on, which
+    /// it skips. A program the machine gives back has no effect a second run would repeat
+    /// (`compile::extension_gates`).
+    #[cold]
+    #[inline(never)]
+    fn give_back(&self) -> Raise {
+        self.restart.set(true);
+        Raise::Stop
     }
 
     /// A leaf that is a field, an index, `type` or `length` alone ([`compile::LeafCode::single`])
@@ -3456,7 +3563,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             // patchcov: coverage tolerate-line reason="unreachable: a single leaf answers one output or an error"
             return self.doc_leaf(k, node, pc);
         };
-        let v = read.map_err(raise_eval)?;
+        let v = read.map_err(|e| self.doc_raise(e))?;
         self.check_clock()?;
         match &v {
             DocVal::Owned(owned) => self.check_leaf(owned)?,
@@ -3529,7 +3636,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         if kind == NodeKind::Object && !self.reg.tracking() {
             let mut members = Vec::new();
             if let Err(e) = doc.members(node, &mut members) {
-                let raise = raise_eval(e);
+                let raise = self.doc_raise(e);
                 return if opt && raise.is_error() {
                     Ok(Flow::Back)
                 } else {
@@ -3560,7 +3667,9 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         }
         let mut out = Vec::new();
         let iterate = Expr::Iterate;
-        let mut end = doc.eval(&iterate, node, &mut out).map(control_raise);
+        let mut end = doc
+            .eval(&iterate, node, &mut out)
+            .map(|end| self.doc_control(end));
         if opt && end.as_ref().is_some_and(Raise::is_error) {
             end = None;
         }
@@ -3601,7 +3710,10 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             self.push_owned(v)?;
             return Ok(true);
         }
-        let Some(after) = doc.next_element(array, elem).map_err(raise_eval)? else {
+        let Some(after) = doc
+            .next_element(array, elem)
+            .map_err(|e| self.doc_raise(e))?
+        else {
             return Ok(false);
         };
         self.fork(Kind::EachNode {
@@ -3662,12 +3774,12 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             }
         };
         if let Some(read) = doc.single(&expr, node) {
-            return read.map(V::from_doc).map_err(raise_eval);
+            return read.map(V::from_doc).map_err(|e| self.doc_raise(e));
         }
         // patchcov: coverage tolerate reason="unreachable: a field or an index answers one output or an error"
         let mut out = Vec::new();
         if let Some(end) = doc.eval(&expr, node, &mut out) {
-            return Err(control_raise(end));
+            return Err(self.doc_control(end));
         }
         Ok(V::from_docs(out).pop().unwrap_or_else(V::null))
         // patchcov: coverage end

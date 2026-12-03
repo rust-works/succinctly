@@ -43092,7 +43092,7 @@ pub fn eval_full<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     cursor: JsonCursor<'a, W>,
 ) -> QueryResult<'a, W> {
     if S::TAG == EvalTag::Jq && !matches!(expr, Expr::Identity) {
-        match super::path_mode::route(expr) {
+        match super::path_mode::route_over_value(expr) {
             super::path_mode::Route::Interpreter => {
                 return match super::eval_generic::to_owned_cursor::<S, _>(&cursor) {
                     Ok(input) => path_mode_query(expr, input),
@@ -43249,7 +43249,7 @@ pub fn eval_owned_with_file_index<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>
     // #5223: a jq program with a path target the shipped walkers cannot take
     // natively runs whole through the path-mode interpreter.
     if S::TAG == EvalTag::Jq {
-        match super::path_mode::route(expr) {
+        match super::path_mode::route_over_value(expr) {
             super::path_mode::Route::Interpreter => return path_mode_query(expr, input.clone()),
             super::path_mode::Route::Refused(e) => return QueryResult::Error(e),
             super::path_mode::Route::Shipped => {}
