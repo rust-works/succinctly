@@ -365,7 +365,16 @@ B-tree:      B keys per node = B comparisons per cache line
    8 MiB left a 4-8 MiB block there, and single-shot programs peaked 4-10% higher (`[range(1e6)] | length` 39 to
    43 MB). A `System` block of 2 MiB or more that grows past 4 MiB therefore moves into an 8 MiB region a step
    early, so the block left behind is at most 4 MiB (one the system allocator's own growth frees too), the step to
-   8 MiB stays in place, and a mapped block cut back to 2-8 MiB stays mapped and unmaps the pages past its new end.
+   8 MiB stays in place. A shrink stays where it is and gives the rest of its region back to the system: a block that
+   stays at 8 MiB or more unmaps it, and one cut back to 2-8 MiB maps fresh pages over it (`MAP_FIXED`), which keeps
+   the range reserved for the block's listing. A cached region taken for a smaller fresh block gives the part it does
+   not use back too: kept, a 9 MiB block taking a 64 MiB region left 55 MiB of dirty pages resident outside the
+   cache's bound (16 such rounds held 1,024 MiB more for 144 MiB live). A block about to grow into it keeps the whole
+   region, warm: given back, the issue's `range(10)` program faulted its 32 MiB arrays in afresh on every output
+   (+17% cycles). So the memory held that no block uses is the cache (at most 64 MB) and the tails of blocks that grew
+   into a longer cached region and stopped below 8 MiB: at most 32 such blocks (the length table's slots), each of at
+   least 4 MiB in a region of at most 64 MiB, 32 × 60 MiB = 1,920 MiB in the worst case. 60eda456e, before the review,
+   kept every reused region's tail, fresh block or growing, so the same bound applied to both patterns.
    Blocks between 1 and 4 MiB that churn keep macOS's own retention, bounded by its cache.
 
    **Pages moved by `mach_vm_remap` are invisible until touched.** After the remap and the `munmap` of the source,

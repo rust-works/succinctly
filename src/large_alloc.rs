@@ -19,15 +19,24 @@
 //! output reuses one warm region instead of faulting fresh pages in each time, and keeps at most
 //! [`CACHE_BYTES`] it is not using (where macOS's cache kept up to 64 regions).
 //!
-//! A region can be longer than its block: a reused one, one a shrink left in place, or one a growing
-//! `System` block moved into. Its length is kept in `State::lengths`; a region not listed there is
-//! exactly its block's size in pages. A `realloc` of a mapped block stays in place when the region
+//! A region is longer than its block only for a block below [`LARGE`]: one a shrink left in place,
+//! or one a growing `System` block moved into. Its length is kept in `State::lengths`; a region not
+//! listed there is exactly its block's size in pages. A cached region taken for a smaller block gives
+//! the part the block does not use back to the system, unless the block is about to grow into it
+//! ([`grow_into_mapping`]), which keeps it whole and warm. So the memory this allocator holds that
+//! no block uses is the cache, at most [`CACHE_BYTES`], and the tails of blocks that grew into a
+//! longer cached region and stopped below [`LARGE`]: at most [`LENGTH_SLOTS`] such blocks of at
+//! least [`GROWS_INTO`], each in a region of at most [`CACHE_BYTES`], 32 × 60 MiB = 1,920 MiB in the
+//! worst case (as before #8061's review, when every reused region kept its tail). A `realloc` of a
+//! mapped block stays in place when the region
 //! holds the new size, or when the pages right after it can be mapped (an address hint, never
 //! `MAP_FIXED`); otherwise its pages move to a new block with `mach_vm_remap` (no copy, never
 //! resident twice; the old range is unmapped, and the moved pages are faulted back into the page
 //! table so that the process's footprint counts them, [`move_pages`]), or, if the kernel declines,
-//! are copied. A mapped block cut back to at least [`KEPT_BELOW`] stays mapped and gives back the
-//! pages past its new end; one cut back further is copied to `System` and its region unmapped. A
+//! are copied. A shrink stays where it is and gives the region past its new end back to the system:
+//! a block that stays at [`LARGE`] or more unmaps it; one cut back to [`KEPT_BELOW`] or more maps
+//! fresh pages over it (`MAP_FIXED`), keeping the range reserved for the block's listing; one cut
+//! back further is copied to `System` and its region unmapped. A
 //! `System` block of [`KEPT_BELOW`] or more that grows to [`GROWS_INTO`] moves into a region of
 //! [`LARGE`] bytes ([`grow_into_mapping`]), so that the block it leaves in macOS's cache is at most
 //! [`GROWS_INTO`] and its growth past [`LARGE`] starts in place. A failed allocation answers null
@@ -40,7 +49,8 @@
 //!
 //! `SUCCINCTLY_DEBUG_PLAIN_REALLOC` set to any non-empty value but `0` makes every block `System`'s,
 //! as before #8061, for an A/B within one binary. It is read with `getenv` (which allocates nothing)
-//! at the first large allocation, and that answer holds for the rest of the process.
+//! the first time a block of [`KEPT_BELOW`] or more is allocated, resized or freed, and that answer
+//! holds for the rest of the process.
 
 #![allow(unsafe_code)] // a `GlobalAlloc`: `mmap`/`munmap`, `System`, and copies between live blocks
 
@@ -309,16 +319,23 @@ fn cache_put(ptr: usize, len: usize) {
 }
 
 /// A mapped block for `layout`: a cached region that holds it, or a fresh mapping. `zeroed` takes
-/// only a fresh mapping (anonymous pages are zero; a cached region is not). Null on failure.
-fn map(layout: Layout, zeroed: bool) -> *mut u8 {
+/// only a fresh mapping (anonymous pages are zero; a cached region is not). `grows` keeps a longer
+/// cached region whole for a block about to grow into it ([`grow_into_mapping`]); otherwise the
+/// part the block does not use goes back to the system. Null on failure.
+fn map(layout: Layout, zeroed: bool, grows: bool) -> *mut u8 {
     let page = page();
     let Some(len) = mapped_len(layout.size()) else {
         return std::ptr::null_mut();
     };
     if layout.align() <= page && !zeroed {
         if let Some((at, region)) = cache_take(len) {
-            if region > len && !set_region_len(at, region, len) {
-                // No room to remember the longer region: give back what the block does not use.
+            if region > len && !(grows && set_region_len(at, region, len)) {
+                // The block keeps the region's head, warm, and the tail goes back to the system:
+                // kept, its pages (dirty from the region's last block) stayed resident outside the
+                // cache's bound, so 16 rounds of a 64 MiB block freed and a 9 MiB one kept held
+                // 1,024 MiB more for 144 MiB live (#8061's review). A block about to grow keeps
+                // it, warm, to grow into: given back, `range(10) | [range(1e6)] | length` faulted
+                // its 32 MiB arrays in afresh each time (+17% cycles).
                 unmap_raw(at + len, region - len);
             }
             return at as *mut u8;
@@ -390,7 +407,8 @@ extern "C" {
 
 /// Moves the first `len` bytes (whole pages) of the mapping at `src` over the start of the mapping
 /// at `dst`, by remapping the pages rather than copying them, as `realloc` does for a large block:
-/// no page is copied or faulted in, and the pages are never resident twice. `false` when the kernel
+/// no page is copied or zero-filled, and the pages are never resident twice; they are then faulted
+/// back into the page table (`MADV_WILLNEED`, soft faults) so that the footprint counts them. `false` when the kernel
 /// declines, and the caller copies instead. On success the source range shares the pages and must be
 /// unmapped, never reused ([`discard`]).
 fn move_pages(src: *mut u8, len: usize, dst: *mut u8) -> bool {
@@ -461,9 +479,13 @@ fn resize_in_place(ptr: *mut u8, old: usize, new: usize) -> bool {
     };
     let region = region_len(at, old);
     if new_len <= region {
-        if !set_region_len(at, region, new_len) {
-            // No room to remember the longer region: give its tail back instead.
+        let shrinks = mapped_len(old).is_some_and(|old_len| new_len < old_len);
+        if shrinks || !set_region_len(at, region, new_len) {
+            // A shrink gives the region past its new end back to the system (a block of `LARGE` or
+            // more needs no listing, so its region becomes exactly its pages); so does a growth
+            // within the region when there is no room to remember the longer region.
             unmap_raw(at + new_len, region - new_len);
+            set_region_len(at, new_len, new_len);
         }
         return true;
     }
@@ -585,7 +607,7 @@ unsafe fn alloc_slow(layout: Layout, zeroed: bool) -> *mut u8 {
 #[inline(never)]
 fn large_alloc(layout: Layout, zeroed: bool) -> *mut u8 {
     if maps_large() {
-        return map(layout, zeroed);
+        return map(layout, zeroed, false);
     }
     // SAFETY: a valid, non-zero layout (the caller's).
     unsafe {
@@ -641,7 +663,7 @@ unsafe fn grow_into_mapping(ptr: *mut u8, layout: Layout, new_size: usize) -> Op
         return None;
     }
     let region_layout = Layout::from_size_align(LARGE, layout.align()).ok()?;
-    let new = map(region_layout, false);
+    let new = map(region_layout, false, true);
     if new.is_null() {
         return None;
     }
@@ -689,9 +711,11 @@ unsafe fn large_realloc(ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u
         if region > pages && set_region_len(ptr as usize, region, pages) {
             let old_pages = mapped_len(layout.size()).expect("a mapped block's length fit");
             if old_pages > pages {
-                // A shrink gives back the pages past its new end, which `System`'s in-place shrink
-                // keeps only as free space in its own regions; the region stays reserved.
-                release(ptr as usize + pages, old_pages - pages);
+                // A shrink gives back the pages past its new end, to the end of the region, which
+                // `System`'s in-place shrink keeps only as free space in its own regions. They are
+                // replaced with fresh pages (`MAP_FIXED`), not unmapped, so the range stays reserved
+                // and the block stays listed (a block below `LARGE` must be).
+                release(ptr as usize + pages, region - pages);
             }
             return ptr;
         }
@@ -840,19 +864,26 @@ mod tests {
     }
 
     #[test]
-    fn a_resize_within_the_region_keeps_the_block_8061() {
+    fn a_shrink_stays_in_place_and_unmaps_the_rest_of_its_region_8061() {
         let _serial = SERIAL.lock().unwrap();
         let (ptr, layout) = filled(LARGE * 4, 8, 5);
-        // A shrink keeps the region, and a growth back within it stays where it is.
+        // A shrink that stays at `LARGE` or more stays where it is and gives the region past its
+        // new end back to the system.
         // SAFETY: as in `resize`.
         let shrunk = unsafe { LargeAlloc.realloc(ptr, layout, LARGE + 10) };
         assert_eq!(shrunk, ptr);
         assert!(holds(shrunk, LARGE + 10, 5));
         let small = Layout::from_size_align(LARGE + 10, 8).unwrap();
-        assert!(region_len(ptr as usize, LARGE + 10) >= mapped_len(LARGE * 4).unwrap());
+        let pages = mapped_len(LARGE + 10).unwrap();
+        assert_eq!(region_len(ptr as usize, LARGE + 10), pages);
+        // SAFETY: `ptr + pages` is inside the old region, which this allocator mapped.
+        assert!(
+            !is_mapped_range(unsafe { ptr.add(pages) }, page()),
+            "the tail is still mapped"
+        );
+        // A growth back keeps the contents, wherever it lands.
         // SAFETY: as in `resize`.
         let grown = unsafe { LargeAlloc.realloc(shrunk, small, LARGE * 3) };
-        assert_eq!(grown, ptr);
         assert!(holds(grown, LARGE + 10, 5));
         // SAFETY: freed with its new layout.
         unsafe { LargeAlloc.dealloc(grown, Layout::from_size_align(LARGE * 3, 8).unwrap()) };
@@ -890,17 +921,86 @@ mod tests {
         });
     }
 
+    /// A cached region taken for a smaller fresh block gives back what the block does not use: the
+    /// block's region is exactly its pages and the rest is unmapped. Kept, a 9 MiB block taking a
+    /// 64 MiB region left 55 MiB of dirty pages resident outside the cache's bound (16 rounds held
+    /// 1,024 MiB more for 144 MiB live, #8061's review). A block about to grow keeps the region
+    /// whole, and grows into it in place.
+    #[test]
+    fn a_reused_region_gives_back_what_a_fresh_block_does_not_use_8061() {
+        let _serial = SERIAL.lock().unwrap();
+        while let Some((at, len)) = cache_take(0) {
+            unmap_raw(at, len);
+        }
+        let (big, lbig) = filled(CACHE_BYTES, 8, 61);
+        // SAFETY: freed with its layout; no longer than the cache, so it is kept.
+        unsafe { LargeAlloc.dealloc(big, lbig) };
+        let small = Layout::from_size_align(LARGE + LARGE / 8, 8).unwrap();
+        // SAFETY: a non-zero size.
+        let q = unsafe { LargeAlloc.alloc(small) };
+        assert_eq!(q, big, "the cached region was reused");
+        let pages = mapped_len(small.size()).unwrap();
+        assert_eq!(region_len(q as usize, small.size()), pages);
+        // SAFETY: both addresses are inside the region this allocator mapped.
+        unsafe {
+            assert!(
+                !is_mapped_range(q.add(pages), page()),
+                "the tail is still mapped"
+            );
+            assert!(
+                !is_mapped_range(q.add(CACHE_BYTES - page()), page()),
+                "the region's end is still mapped"
+            );
+        }
+        // SAFETY: freed with its layout.
+        unsafe { LargeAlloc.dealloc(q, small) };
+        // A block about to grow keeps the whole region to grow into.
+        while let Some((at, len)) = cache_take(0) {
+            unmap_raw(at, len);
+        }
+        let (big, lbig) = filled(LARGE * 4, 8, 62);
+        // SAFETY: freed with its layout; kept by the cache.
+        unsafe { LargeAlloc.dealloc(big, lbig) };
+        let (a, la) = filled(KEPT_BELOW, 8, 63);
+        // SAFETY: as in `resize`; a `System` block growing into a mapping.
+        let grown = unsafe { LargeAlloc.realloc(a, la, GROWS_INTO) };
+        assert_eq!(grown, big, "the cached region was reused");
+        assert_eq!(
+            region_len(grown as usize, GROWS_INTO),
+            mapped_len(LARGE * 4).unwrap()
+        );
+        // SAFETY: inside the region this allocator mapped.
+        assert!(
+            is_mapped_range(unsafe { grown.add(LARGE * 4 - page()) }, page()),
+            "the region a growing block took was cut"
+        );
+        // SAFETY: as in `resize`; the growth stays in the region.
+        let large = unsafe {
+            LargeAlloc.realloc(
+                grown,
+                Layout::from_size_align(GROWS_INTO, 8).unwrap(),
+                LARGE * 3,
+            )
+        };
+        assert_eq!(large, grown, "the growth stayed in the region it kept");
+        assert!(holds(large, KEPT_BELOW, 63));
+        // SAFETY: freed with its layout.
+        unsafe { LargeAlloc.dealloc(large, Layout::from_size_align(LARGE * 3, 8).unwrap()) };
+    }
+
     /// A growth that cannot extend its region (the next block sits right after it) moves its pages
     /// to the new block; the contents arrive and the old region is not handed out again.
     #[test]
     fn a_blocked_growth_moves_the_pages_8061() {
         let _serial = SERIAL.lock().unwrap();
+        let mut moved = 0;
         for _ in 0..4 {
             let (a, la) = filled(LARGE * 2, 8, 11);
             let (b, lb) = filled(LARGE * 2, 8, 12);
             // SAFETY: as in `resize`.
             let grown = unsafe { LargeAlloc.realloc(a, la, LARGE * 8) };
             assert!(!grown.is_null());
+            moved += usize::from(grown != a);
             assert!(holds(grown, LARGE * 2, 11));
             assert!(holds(b, LARGE * 2, 12), "the neighbour was disturbed");
             // SAFETY: the new block has `LARGE * 8` bytes.
@@ -917,6 +1017,7 @@ mod tests {
                 LargeAlloc.dealloc(c, lc);
             }
         }
+        assert!(moved > 0, "no growth was blocked by its neighbour");
     }
 
     /// A growth that cannot stay in place moves its pages with `mach_vm_remap`: the contents
