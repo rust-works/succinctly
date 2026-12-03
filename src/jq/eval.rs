@@ -42896,6 +42896,16 @@ fn count_elements<W: Clone + AsRef<[u64]>>(
 /// one-line message to stderr first; without `std` there is no unwinding to
 /// catch and it propagates.
 ///
+/// # Recursion
+///
+/// A program that holds a recursive `def` runs on the call machine (ADR-0032), on its own
+/// stacks, so it recurses as deep as jq 1.7.1 does and answers as jq does; since #8315 this is
+/// the library's default, as it is `succinctly jq`'s. Calling [`set_call_machine`] with `false`
+/// turns it off for the process, and such a program then runs on this evaluator, which refuses a
+/// recursion past its native-stack floor with `f/1 exceeded maximum recursion depth`.
+///
+/// [`set_call_machine`]: super::set_call_machine
+///
 /// # Other entry points
 ///
 /// [`eval_lenient`] follows this entry. [`eval_owned_with_file_index`]
@@ -118417,6 +118427,11 @@ mod native_stack {
 /// Run `f` with the evaluator's native-stack guard armed on this thread
 /// (ADR-0025, #3262).
 ///
+/// The guard is the shipped evaluators'. A program with a recursive `def`
+/// runs on the call machine by default (ADR-0032, #8315), whose recursion
+/// does not grow the native stack, so the example turns the machine off
+/// ([`set_call_machine`](super::set_call_machine)) to show the floor.
+///
 /// `available` is how many bytes of stack lie below this call. Evaluation
 /// inside `f` refuses recursion through user-defined functions -- a `def`
 /// call, or a read of one of its arguments -- once it has spent half of
@@ -118430,9 +118445,10 @@ mod native_stack {
 ///
 /// ```
 /// # #[cfg(feature = "std")] {
-/// use succinctly::jq::{eval, parse, with_stack_budget, JqSemantics, QueryResult};
+/// use succinctly::jq::{eval, parse, set_call_machine, with_stack_budget, JqSemantics, QueryResult};
 /// use succinctly::json::JsonIndex;
 ///
+/// set_call_machine(false);
 /// const STACK: usize = 64 * 1024 * 1024;
 /// let refused = std::thread::Builder::new()
 ///     .stack_size(STACK)
@@ -118689,6 +118705,9 @@ mod def_output_floor_tests_7856 {
 
     /// What one evaluation answered: its outputs as JSON, or the error's message.
     fn answer(program: &str, generic: bool) -> Result<Vec<String>, String> {
+        // The shipped evaluators' recursion rules, which the call machine (on by default since
+        // #8315) does not run.
+        let _machine_off = crate::jq::path_mode::machine_off_here();
         let expr = parse(program).expect("parses");
         let json = b"null";
         let index = JsonIndex::build(json);
@@ -118780,6 +118799,9 @@ mod def_output_checks_tests_7893 {
         std::thread::Builder::new()
             .stack_size(STACK)
             .spawn(move || {
+                // The shipped evaluators' recursion rules, which the call machine (on by default since
+                // #8315) does not run.
+                let _machine_off = crate::jq::path_mode::machine_off_here();
                 let expr = parse(&program).expect("parses");
                 let json = b"null";
                 let index = JsonIndex::build(json);
@@ -118926,6 +118948,9 @@ mod def_output_checks_tests_7893 {
                 let refused = std::thread::Builder::new()
                     .stack_size(STACK)
                     .spawn(move || {
+                        // The shipped evaluators' recursion rules, which the call machine (on by default since
+                        // #8315) does not run.
+                        let _machine_off = crate::jq::path_mode::machine_off_here();
                         let mut depth = 1u32;
                         loop {
                             let program = owned.replace('N', &depth.to_string());
@@ -126733,6 +126758,9 @@ mod tests {
         let refused = std::thread::Builder::new()
             .stack_size(STACK)
             .spawn(|| {
+                // The shipped evaluators' floor, which the call machine (on by default since
+                // #8315) does not run.
+                let _machine_off = crate::jq::path_mode::machine_off_here();
                 with_stack_budget(STACK, || {
                     let expr = parse("def f(n): if n == 0 then 0 else f(n - 1 | .) end; f(100000)")
                         .expect("parses");
@@ -185165,11 +185193,20 @@ mod share_audit_2999 {
              reduce .[] as $r ({}; .[$r.name | g] = $r.score)",
             once,
         );
-        // A recursive `def` is never pure: its writes are not held back.
+        // A recursive `def` is never pure: its writes are not held back. That is the shipped
+        // evaluators' rule; the call machine, which runs such a program by default since #8315,
+        // copies the object once.
+        let machine_off = crate::jq::path_mode::machine_off_here();
         assert_forced(
             &json,
             "def f: if type == \"string\" then . else f end; reduce .[] as $r ({}; .[$r.name | f] = $r.score)",
             &[(Kind::ObjectMakeMut, 1000)],
+        );
+        drop(machine_off);
+        assert_forced(
+            &json,
+            "def f: if type == \"string\" then . else f end; reduce .[] as $r ({}; .[$r.name | f] = $r.score)",
+            once,
         );
     }
 

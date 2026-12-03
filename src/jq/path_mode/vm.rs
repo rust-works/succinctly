@@ -4523,6 +4523,20 @@ fn wanted(program: &Expr, mode: EvalTag) -> bool {
     self_recursive(program) || (mode == EvalTag::Jq && reads_alternation_slot(program))
 }
 
+/// Whether node `e` is one [`wanted`] can answer `true` for: a `def`, or a `?//` chain of two
+/// or more patterns. A program holding neither is not wanted, which the router's own walk of the
+/// program notes as it goes (#8315), so such a program, the common one, pays no walk of its own
+/// for the decision.
+pub(super) fn may_be_wanted(e: &Expr) -> bool {
+    match e {
+        Expr::FuncDef { .. } => true,
+        Expr::AsPattern { patterns, .. }
+        | Expr::Reduce { patterns, .. }
+        | Expr::Foreach { patterns, .. } => patterns.len() > 1,
+        _ => false,
+    }
+}
+
 /// Whether `program` holds a `?//` chain (a pattern with alternatives, in `as`, `reduce` or
 /// `foreach`) in one of whose patterns a computed key reads a variable that some pattern of the
 /// chain binds (#8213): `{a: $x, ($x): $v} ?// $z`, `{($x): $y, a: $x} ?// $x`.
@@ -4594,16 +4608,49 @@ pub(super) fn alternation_slot_names(program: &Expr) -> Vec<String> {
     out
 }
 
-/// Whether the machine is on for this process ([`set_switched_on`]); off until a caller turns it
-/// on. The library reads no environment: the CLI turns it on unless `SUCCINCTLY_CALL_MACHINE=0`
-/// (`jq_runner/call_machine.rs`, #7961, #7977 step 6).
-static ON: AtomicBool = AtomicBool::new(false);
+/// Whether the machine is on for this process ([`set_switched_on`]): on unless a caller turns it
+/// off, in the library since #8315 as in the CLI since #7977 step 6. The library reads no
+/// environment: the CLI turns it off for `SUCCINCTLY_CALL_MACHINE=0` (`jq_runner/call_machine.rs`,
+/// #7961).
+static ON: AtomicBool = AtomicBool::new(true);
 
 /// Whether the machine is on. Everything that could hand a program to the machine asks this
 /// first, so with it off the machine costs one load per question and nothing else.
 #[inline]
 pub(super) fn switched_on() -> bool {
+    #[cfg(test)]
+    if OFF_ON_THIS_THREAD.with(core::cell::Cell::get) {
+        return false;
+    }
     ON.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Whether [`machine_off_here`] turned the machine off on this thread.
+    static OFF_ON_THIS_THREAD: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Turn the call machine off on this thread until the guard drops, for a unit test that pins what
+/// the shipped evaluators do with a recursive program (their recursion rules, their copies): the
+/// machine is on by default in the library since #8315, and the process-wide switch would move
+/// under the other tests running at the same time. A test that spawns a thread takes the guard
+/// on that thread.
+#[cfg(test)]
+pub(crate) fn machine_off_here() -> MachineOffHere {
+    MachineOffHere(OFF_ON_THIS_THREAD.with(|off| off.replace(true)))
+}
+
+/// [`machine_off_here`]'s guard: it puts this thread's setting back when it drops.
+#[cfg(test)]
+#[must_use = "the machine is off only while the guard lives"]
+pub(crate) struct MachineOffHere(bool);
+
+#[cfg(test)]
+impl Drop for MachineOffHere {
+    fn drop(&mut self) {
+        OFF_ON_THIS_THREAD.with(|off| off.set(self.0));
+    }
 }
 
 /// Turn the machine on or off ([`super::set_call_machine`]).
@@ -4645,11 +4692,17 @@ pub(super) fn set_collected_entries(entries: usize) {
 #[cfg(feature = "std")]
 static OBSERVER: std::sync::Mutex<Option<fn(CallMachineEvent)>> = std::sync::Mutex::new(None);
 
+/// Whether an observer is installed: [`note`] takes [`OBSERVER`]'s lock only then, since an
+/// in-process caller that installs none decides once per call (#8315).
+#[cfg(feature = "std")]
+static OBSERVED: AtomicBool = AtomicBool::new(false);
+
 /// Install `observer` ([`super::observe_call_machine`]).
 #[cfg(feature = "std")]
 pub(super) fn set_observer(observer: Option<fn(CallMachineEvent)>) {
     if let Ok(mut slot) = OBSERVER.lock() {
         *slot = observer;
+        OBSERVED.store(observer.is_some(), Ordering::Relaxed);
     }
 }
 
@@ -4695,8 +4748,10 @@ pub(super) fn decide_in(program: &Expr, mode: EvalTag) -> Option<Compiled> {
 /// Tell the observer, if one is installed, of a decision, a compilation or a run over a document.
 pub(super) fn note(event: CallMachineEvent) {
     #[cfg(feature = "std")]
-    if let Some(observer) = OBSERVER.lock().ok().and_then(|slot| *slot) {
-        observer(event);
+    if OBSERVED.load(Ordering::Relaxed) {
+        if let Some(observer) = OBSERVER.lock().ok().and_then(|slot| *slot) {
+            observer(event);
+        }
     }
     #[cfg(not(feature = "std"))]
     let _ = event;

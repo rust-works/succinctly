@@ -1580,7 +1580,7 @@ pub(crate) fn route(program: &Expr) -> Route {
 /// [`route`] decided afresh: the walk a run whose program [`pin_route`] did not
 /// pin makes per document.
 fn route_unpinned(program: &Expr) -> Route {
-    route_walked(program, LabelHints::default(), &mut None)
+    route_walked(program, LabelHints::default(), &mut None, true)
 }
 
 /// [`route_unpinned`]'s walk, starting from `labels`: a caller that already
@@ -1588,18 +1588,25 @@ fn route_unpinned(program: &Expr) -> Route {
 /// there, and the walk then reads no name or string for it.
 ///
 /// A program the call machine takes (#7977) leaves its compiled code in
-/// `machine`, for [`pin`] to keep for the run; a caller that pins nothing drops it.
+/// `machine`, for [`pin`] to keep for the run. A caller that pins nothing
+/// (`unpinned`) decides through [`decide_unpinned`], whose per-thread record
+/// hands the code to the run that follows and to the next call (#8315).
 fn route_walked(
     program: &Expr,
     mut labels: LabelHints,
-    machine: &mut Option<vm::Compiled>,
+    machine: &mut Option<Rc<vm::Compiled>>,
+    unpinned: bool,
 ) -> Route {
     // One walk of the program: the entries ask once per document. It ends at
     // the first node the shipped route keeps, whatever else the program holds.
     let mut dynamic = false;
     let mut extension = None;
+    // Whether the machine could want the program (`vm::may_be_wanted`): one
+    // without a `def` or a `?//` chain is declined without a walk of its own.
+    let mut may_want = false;
     let shipped_only = any_subexpr(program, &mut |e| {
         dynamic |= is_dynamic_path_target(e);
+        may_want |= vm::may_be_wanted(e);
         labels.note(e);
         match declined_construct(e) {
             Some(Declined::Extension(name)) => {
@@ -1614,10 +1621,17 @@ fn route_walked(
         return Route::Shipped;
     }
     // #7977: with the call machine on (`set_call_machine`), a program it takes runs on this
-    // route, where `run_program_seeing` hands it to the machine. Off (the default), the machine
-    // is never asked, so nothing of it runs.
+    // route, where `run_program_seeing` hands it to the machine. Off (`set_call_machine(false)`),
+    // the machine is never asked, so nothing of it runs.
     if extension.is_none() && vm::switched_on() {
-        *machine = vm::decide(program);
+        *machine = if !may_want {
+            vm::note(CallMachineEvent::Declined);
+            None
+        } else if unpinned {
+            decide_unpinned(program)
+        } else {
+            vm::decide(program).map(Rc::new)
+        };
         if machine.is_some() {
             return Route::Interpreter;
         }
@@ -1737,6 +1751,62 @@ fn machine_for(program: &Expr) -> Option<Rc<vm::Compiled>> {
             };
         }
     }
+    decide_unpinned(program)
+}
+
+#[cfg(test)]
+pub(crate) use vm::machine_off_here;
+
+/// How many decisions [`DECIDED`] keeps per thread.
+#[cfg(feature = "std")]
+const DECIDED_KEPT: usize = 4;
+
+#[cfg(feature = "std")]
+std::thread_local! {
+    /// The call machine's latest decisions on this thread for programs no pin names, the most
+    /// recent first: each program the machine was asked about (`vm::decide`), as a copy, with its
+    /// code, or `None` where it declined it (#8315).
+    ///
+    /// A caller that pins nothing (an in-process caller of the library) has the route decided on
+    /// every call, and a call asks twice, once for the route and once for the code: a program
+    /// the machine wants was compiled twice per call, and one with a `def` it does not want was
+    /// walked twice more. The record is keyed by the program's value, not its address, so a
+    /// program freed and another built in its place cannot read the first one's code; a hit
+    /// costs one comparison of the program, which stops at the first node that differs. A
+    /// program without a `def` or a `?//` chain never reaches it from [`route`].
+    static DECIDED: RefCell<Vec<(Expr, Option<Rc<vm::Compiled>>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// [`vm::decide`] for a program no pin names, through [`DECIDED`] where there is one (`std`).
+fn decide_unpinned(program: &Expr) -> Option<Rc<vm::Compiled>> {
+    #[cfg(feature = "std")]
+    {
+        let hit = DECIDED.with(|decided| {
+            let mut decided = decided.borrow_mut();
+            let at = decided.iter().position(|(kept, _)| kept == program)?;
+            let entry = decided.remove(at);
+            let code = entry.1.clone();
+            decided.insert(0, entry);
+            Some(code)
+        });
+        if let Some(code) = hit {
+            vm::note(if code.is_some() {
+                CallMachineEvent::Taken
+            } else {
+                CallMachineEvent::Declined
+            });
+            return code;
+        }
+        let code = vm::decide(program).map(Rc::new);
+        DECIDED.with(|decided| {
+            let mut decided = decided.borrow_mut();
+            decided.truncate(DECIDED_KEPT - 1);
+            decided.insert(0, (program.clone(), code.clone()));
+        });
+        code
+    }
+    #[cfg(not(feature = "std"))]
     vm::decide(program).map(Rc::new)
 }
 
@@ -1750,10 +1820,41 @@ pub fn alternation_slot_names(program: &Expr) -> Vec<String> {
     vm::alternation_slot_names(program)
 }
 
-/// Turn the call machine (#7977) on or off for this process: programs it takes then run on it.
-/// Off until a caller turns it on; the library reads no environment for it. `succinctly jq` turns
-/// it on unless `SUCCINCTLY_CALL_MACHINE=0` (#7977 step 6; one binary is measured both ways, #7961).
-#[doc(hidden)]
+/// Turn the call machine (ADR-0032, #7977) on or off for every jq-mode evaluation in this process.
+///
+/// The machine runs a jq-mode program that holds a recursive `def` (or a `?//` chain whose keys
+/// read its own variables) on its own stacks, so the program recurses as deep as jq 1.7.1 lets it
+/// and answers as jq does; every other program runs on the evaluators it always ran on. It is on
+/// by default, in the library since #8315 as in `succinctly jq` since #7977 step 6.
+/// `set_call_machine(false)` turns it off: every program then runs on the shipped evaluators,
+/// which recurse on the native stack. They refuse a recursion past the floor a caller armed with
+/// [`with_stack_budget`](crate::jq::with_stack_budget) (`f/1 exceeded maximum recursion depth`)
+/// where jq answers, and on a thread with no budget armed a deep enough recursion can overflow
+/// the thread's stack. It is the in-process equivalent of `SUCCINCTLY_CALL_MACHINE=0`, which the
+/// library does not read.
+///
+/// The switch is process-wide and is read at each evaluation, so set it before evaluating rather
+/// than while another thread does. A caller that evaluates one program many times pays the routing
+/// decision on each call; for a program the machine runs, the compiled code is kept per thread for
+/// the last few such programs (#8315), so it is not compiled again.
+///
+/// ```
+/// use succinctly::jq::{eval, parse, set_call_machine, JqSemantics, OwnedValue, QueryResult};
+/// use succinctly::json::JsonIndex;
+///
+/// let json = b"null";
+/// let index = JsonIndex::build(json);
+/// let expr = parse("def f($n): if $n == 0 then 0 else f($n - 1) + 1 end; f(20000)").unwrap();
+/// // On (the default): jq's answer, however deep.
+/// let answer = eval::<Vec<u64>, JqSemantics>(&expr, index.root(json));
+/// assert!(matches!(answer, QueryResult::Owned(OwnedValue::Int(20000))), "{answer:?}");
+///
+/// // Off: the shipped evaluators, as before #8315.
+/// set_call_machine(false);
+/// let shallow = parse("def f($n): if $n == 0 then 0 else f($n - 1) + 1 end; f(10)").unwrap();
+/// let answer = eval::<Vec<u64>, JqSemantics>(&shallow, index.root(json));
+/// assert!(matches!(answer, QueryResult::Owned(OwnedValue::Int(10))), "{answer:?}");
+/// ```
 pub fn set_call_machine(on: bool) {
     vm::set_switched_on(on);
 }
@@ -1894,7 +1995,7 @@ pub fn observe_call_machine(observer: Option<fn(CallMachineEvent)>) {
 /// program is not pinned (the CLI reports [`refusal`] and runs nothing).
 pub fn pin_route(program: &Expr) -> RoutePin {
     let mut machine = None;
-    let route = route_walked(program, LabelHints::default(), &mut machine);
+    let route = route_walked(program, LabelHints::default(), &mut machine, false);
     pin(program, &route, machine)
 }
 
@@ -1914,7 +2015,7 @@ pub fn pin_route_noted(program: &Expr, note: SentinelNote) -> Result<RoutePin, S
         ..LabelHints::default()
     };
     let mut machine = None;
-    match route_walked(program, labels, &mut machine) {
+    match route_walked(program, labels, &mut machine, false) {
         Route::Refused(error) => Err(error.message),
         route => Ok(pin(program, &route, machine)),
     }
@@ -1922,7 +2023,7 @@ pub fn pin_route_noted(program: &Expr, note: SentinelNote) -> Result<RoutePin, S
 
 /// Pin `route` as `program`'s, for [`pin_route`], with the call machine's code when it takes the
 /// program.
-fn pin(program: &Expr, route: &Route, machine: Option<vm::Compiled>) -> RoutePin {
+fn pin(program: &Expr, route: &Route, machine: Option<Rc<vm::Compiled>>) -> RoutePin {
     #[cfg(feature = "std")]
     {
         let code = match (route, &machine) {
@@ -1932,7 +2033,7 @@ fn pin(program: &Expr, route: &Route, machine: Option<vm::Compiled>) -> RoutePin
             (Route::Refused(_), _) => PIN_NONE,
         };
         PINNED_ROUTE.with(|pin| pin.set((program as *const Expr as usize, code)));
-        PINNED_MACHINE.with(|pinned| *pinned.borrow_mut() = machine.map(Rc::new));
+        PINNED_MACHINE.with(|pinned| *pinned.borrow_mut() = machine);
     }
     #[cfg(not(feature = "std"))]
     let _ = (program, route, machine);
