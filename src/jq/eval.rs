@@ -42904,17 +42904,26 @@ fn count_elements<W: Clone + AsRef<[u64]>>(
 /// turns it off for the process, and such a program then runs on this evaluator, which refuses a
 /// recursion past its native-stack floor with `f/1 exceeded maximum recursion depth`.
 ///
-/// The machine reads the document through its index, so a node of the document that such a
-/// program answers comes back borrowed (`One`, `Many`), as on the shipped route. There are two
-/// exceptions, where the run materializes the document and every output is an owned value
-/// (`Owned`, `ManyOwned`):
-/// - the program reaches a path form the machine runs itself: `path(f)`, `paths`, `paths(f)`,
-///   `leaf_paths`, `getpath`, `del`, `pick`, `tostream`, or an assignment (`=`, `|=`, `+=` and the
-///   other arithmetic updates, `//=`);
-/// - the run reads the input as a whole value before its first output (an operator over the input
-///   itself, `. == {}`), and so goes on over the materialized document.
+/// Over a document that decodes, the answers are equal on both routes; their representation is
+/// not. (Over one that does not, the machine decodes less than the shipped route: a variable that
+/// binds a node does not decode it.) With the machine on, a result is borrowed (`One`, `Many`)
+/// only where the machine hands back a node of the document unchanged. Any value that passed
+/// through a constructor or a variable on the way out (`[f] | .[0]`, `[f][0]`, `[f] | first`,
+/// `f as $x | [$x] | .[0]`, `[., f] | .[1]`) may come back as an
+/// owned value (`Owned`, `ManyOwned`), and so may every output of a run that:
+/// - reaches a path form the machine runs itself: `path(f)`, `paths`, `paths(f)`, `leaf_paths`,
+///   `getpath`, `del`, `pick`, `tostream`, or an assignment (`=`, `|=`, `+=` and the other
+///   arithmetic updates, `//=`);
+/// - reads the input as a whole value (an operator over the input itself, `. == {}`), before its
+///   first output or after it.
 ///
-/// [`eval_lenient`], whose result can only borrow, declines the machine.
+/// A `null` the program computes rather than reads from the document comes back as
+/// `Owned(null)` from [`eval_full`]. A caller that needs a borrowed node for each answer either
+/// turns the machine off or uses [`eval_lenient`].
+///
+/// [`eval_lenient`], whose result can only borrow, declines the machine, and so does
+/// [`eval_generic::eval`](super::eval_generic::eval), which has a value rather than a document to
+/// read: both run every program on the shipped route.
 ///
 /// [`set_call_machine`]: super::set_call_machine
 ///

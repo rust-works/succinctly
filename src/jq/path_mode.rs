@@ -1864,11 +1864,12 @@ fn nodes_only() -> bool {
     }
 }
 
-/// Run `f` with the call machine declining every program on this thread, for an entry whose result
-/// can only borrow from the document (`eval_lenient`, #8315). A run of the machine answers a node
-/// of the document as an owned value where it materializes the document (a program that reaches a
-/// path form the machine runs itself, or that materializes the document's root before its first
-/// output), and such an entry would lose it; the shipped route answers it borrowed.
+/// Run `f` with the call machine declining every program on this thread (#8315), for an entry whose
+/// result can only borrow from the document (`eval_lenient`) or that has a value rather than a
+/// document to read (`eval_generic::eval`). A run of the machine can answer a node of the document
+/// as an owned value (one through a constructor or a variable, every output of a run that reaches
+/// a path form the machine runs itself or reads its input as a whole value), and such an entry
+/// would lose it; the shipped route answers it borrowed.
 pub(crate) fn with_nodes_only<R>(f: impl FnOnce() -> R) -> R {
     #[cfg(feature = "std")]
     {

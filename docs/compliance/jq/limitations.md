@@ -9527,6 +9527,15 @@ Likewise `reduce`/`foreach ... as $v` and `nth` bind an element without decoding
 It is the shipped route's own "caught when it is read" divergence, met where the program never reads those elements, and it came with this step's document route, not with the switch to the materialized document.
 A program that reaches a path form (`path(f)`, `paths`, `del`, `getpath`, an assignment, or a prelude definition that runs one) and a document of fewer than 4,096 nodes are still materialized, and reject a malformed value wherever it is, as before.
 
+**A library caller's document (#8315).**
+Since #8315 the library's jq-mode entries (`succinctly::jq::eval`, `eval_full`) run a program the machine takes too, and a library run, whose route is not pinned, reads the document through its index at any size and never materializes it: the 4,096-node floor, the 2-in-1,000 share and the 64-subtree rule above are `succinctly jq`'s alone.
+So a library run binds the document or a node of it without decoding it, where the shipped route decodes what a variable binds.
+Over `{"a":1,"b":"\ud800"}`, with `def f: if type == "object" then .a | f else . end;`, `. as $d | f | $d` answers the document as a node of the index and `. as $d | f | $d | length` answers `2`, where jq 1.7.1 rejects the document with `Invalid \uXXXX\uXXXX surrogate pair escape at line 1, column 19` and the library with `jq::set_call_machine(false)` raises `invalid unicode escape sequence`.
+It is the shipped route's "caught when it is read" divergence, met where the machine never reads the lone surrogate.
+The library also has no parse-depth refusal, with the machine on or off: over 300 nested arrays around `1`, with `def f: if type == "array" then .[0] | f else . end;`, `reduce f as $x (null; $x)`, `last(f)` and `f as [$x] ?// $x | $x` answer `1` on both routes, where jq 1.7.1 rejects the document with `Exceeds depth limit for parsing at line 1, column 257` and `succinctly jq` refuses it as jq does ("Nesting depth" above).
+Past 384 levels a library call on a thread with no registered stack budget (`with_stack_budget`) that materializes the document, `[paths]`, `[..]` or `tojson` among them, panics with `nesting depth exceeds limit of 384` instead of refusing, with the machine on or off ([#8323](https://github.com/rust-works/succinctly/issues/8323)).
+`eval_lenient` and `eval_generic::eval` decline the machine and answer as before #8315.
+
 ## An input read whole with no room for it (#7576)
 
 An input `succinctly jq` reads whole that there is no room for ends the run as jq's failed allocation does: `jq: error: cannot allocate memory` and `abort()`, exit 134 to a shell, with nothing on stdout.
