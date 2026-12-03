@@ -347,7 +347,7 @@ B-tree:      B keys per node = B comparisons per cache line
    `vmmap` 1.9 GB in 64 `MALLOC_LARGE (empty)` regions. Linux's glibc unmaps a freed large block and stays flat.
 
    The binary's macOS allocator (`src/large_alloc.rs`) maps every block of 8 MiB or more with `mmap`. A freed
-   one goes into a cache of at most 4 regions and 64 MB, the least recently freed unmapped first, and the next
+   one goes into a cache of at most 4 regions and 64 MiB, the least recently freed unmapped first, and the next
    large allocation takes the smallest cached region that holds it. A growth stays in place when the region
    holds it or the next pages can be mapped, and otherwise moves its pages with `mach_vm_remap` (no copy, never
    resident twice). Blocks below 8 MiB go to `malloc`/`free`/`realloc` through one out-of-line call with no stack frame.
@@ -371,9 +371,10 @@ B-tree:      B keys per node = B comparisons per cache line
    not use back too: kept, a 9 MiB block taking a 64 MiB region left 55 MiB of dirty pages resident outside the
    cache's bound (16 such rounds held 1,024 MiB more for 144 MiB live). A block about to grow into it keeps the whole
    region, warm: given back, the issue's `range(10)` program faulted its 32 MiB arrays in afresh on every output
-   (+17% cycles). So the memory held that no block uses is the cache (at most 64 MB) and the tails of blocks that grew
-   into a longer cached region and stopped below 8 MiB: at most 32 such blocks (the length table's slots), each of at
-   least 4 MiB in a region of at most 64 MiB, 32 × 60 MiB = 1,920 MiB in the worst case. 60eda456e, before the review,
+   (+17% cycles). So the memory held that no block uses is the cache (at most 64 MiB) and the tails of blocks that grew
+   into a longer cached region and stopped short of its end, below 8 MiB or after growing on in place: at most 32 such
+   blocks (the length table's slots), each of at least 4 MiB in a region of at most 64 MiB, 32 × 60 MiB = 1,920 MiB in
+   the worst case. 60eda456e, before the review,
    kept every reused region's tail, fresh block or growing, so the same bound applied to both patterns.
    Blocks between 1 and 4 MiB that churn keep macOS's own retention, bounded by its cache.
 

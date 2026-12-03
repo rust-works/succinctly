@@ -240,7 +240,7 @@ route is pinned, and runs that code on every document (#7977 step 5), which `che
 holding the same records, for the bench boxes too.
 
 On macOS the binary's global allocator (`src/main.rs`, `src/large_alloc.rs`) maps a block of 8 MiB or more with
-`mmap`, keeps up to 4 freed regions (64 MB) for reuse and unmaps the rest, instead of leaving freed large blocks
+`mmap`, keeps up to 4 freed regions (64 MiB) for reuse and unmaps the rest, instead of leaving freed large blocks
 in macOS's own cache (#8061); smaller blocks go to `malloc`/`free`/`realloc` through one out-of-line call.
 `SUCCINCTLY_DEBUG_PLAIN_REALLOC=1` (any non-empty value but `0`) makes every block the system allocator's for the
 run, so one binary is measured both ways; it is read once, at the first large allocation, and changes no answer

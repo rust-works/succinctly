@@ -9,38 +9,40 @@
 //! stays flat.
 //!
 //! [`LargeAlloc`] is the binary's global allocator on macOS (`src/main.rs`; the library installs
-//! none). A block below [`LARGE`] is `System`'s, cache and all, and its path through the allocator
-//! is a compare and a tail call to `malloc`/`free`/`realloc`, with no stack frame: a frame set up for
-//! the rare paths cost every small allocation 6.6% more instructions on a fold that allocates
-//! constantly. A block of [`LARGE`] or more is a
-//! mapping of its own (`mmap`), and a freed one goes into the cache (`State::cache`): at most [`CACHE_SLOTS`] regions
-//! and [`CACHE_BYTES`] in all, the least recently freed unmapped first. A large allocation takes the
+//! none). A block below [`LARGE`] is `System`'s, cache and all (but for the growth into a mapping
+//! below), and its path through the allocator is one out-of-line call: a compare and a tail call to
+//! `malloc`/`free`/`realloc`, with no stack frame (a frame set up for the rare paths cost every
+//! small allocation 6.6% more instructions on a fold that allocates constantly). A block of
+//! [`LARGE`] or more is a mapping of its own (`mmap`),
+//! and a freed one goes into the cache (`State::cache`): at most [`CACHE_SLOTS`] regions and
+//! [`CACHE_BYTES`] in all, the least recently freed unmapped first. A large allocation takes the
 //! smallest cached region that holds it, so a run that builds and drops a large array once per
-//! output reuses one warm region instead of faulting fresh pages in each time, and keeps at most
-//! [`CACHE_BYTES`] it is not using (where macOS's cache kept up to 64 regions).
+//! output reuses one warm region instead of faulting fresh pages in each time (where macOS's cache
+//! kept up to 64 regions).
 //!
-//! A region is longer than its block only for a block below [`LARGE`]: one a shrink left in place,
-//! or one a growing `System` block moved into. Its length is kept in `State::lengths`; a region not
-//! listed there is exactly its block's size in pages. A cached region taken for a smaller block gives
-//! the part the block does not use back to the system, unless the block is about to grow into it
-//! ([`grow_into_mapping`]), which keeps it whole and warm. So the memory this allocator holds that
-//! no block uses is the cache, at most [`CACHE_BYTES`], and the tails of blocks that grew into a
-//! longer cached region and stopped below [`LARGE`]: at most [`LENGTH_SLOTS`] such blocks of at
-//! least [`GROWS_INTO`], each in a region of at most [`CACHE_BYTES`], 32 × 60 MiB = 1,920 MiB in the
-//! worst case (as before #8061's review, when every reused region kept its tail). A `realloc` of a
-//! mapped block stays in place when the region
-//! holds the new size, or when the pages right after it can be mapped (an address hint, never
-//! `MAP_FIXED`); otherwise its pages move to a new block with `mach_vm_remap` (no copy, never
-//! resident twice; the old range is unmapped, and the moved pages are faulted back into the page
-//! table so that the process's footprint counts them, [`move_pages`]), or, if the kernel declines,
-//! are copied. A shrink stays where it is and gives the region past its new end back to the system:
-//! a block that stays at [`LARGE`] or more unmaps it; one cut back to [`KEPT_BELOW`] or more maps
-//! fresh pages over it (`MAP_FIXED`), keeping the range reserved for the block's listing; one cut
-//! back further is copied to `System` and its region unmapped. A
-//! `System` block of [`KEPT_BELOW`] or more that grows to [`GROWS_INTO`] moves into a region of
-//! [`LARGE`] bytes ([`grow_into_mapping`]), so that the block it leaves in macOS's cache is at most
-//! [`GROWS_INTO`] and its growth past [`LARGE`] starts in place. A failed allocation answers null
-//! and leaves the old block as it was.
+//! A region is longer than its block's pages in three cases: a block below [`LARGE`] that a shrink
+//! left in place; a `System` block of [`KEPT_BELOW`] or more that grew to [`GROWS_INTO`] or more and
+//! moved into a region of at least [`LARGE`] bytes ([`grow_into_mapping`]), so that the block it
+//! leaves in macOS's cache is at most [`GROWS_INTO`] and its growth past [`LARGE`] starts in place;
+//! and such a block that then grew in place without reaching its region's end. Its length is kept
+//! in `State::lengths`; a region not listed there is exactly its block's pages. A cached region
+//! taken for a smaller fresh block gives the part the block does not use back to the system; one
+//! taken by [`grow_into_mapping`] is kept whole and warm, for the block to grow into. So the memory
+//! this allocator holds that no block uses is the cache, at most [`CACHE_BYTES`], and the tails of
+//! grown blocks that stopped short of their region's end: at most [`LENGTH_SLOTS`] such blocks of
+//! at least [`GROWS_INTO`], each in a region of at most [`CACHE_BYTES`], so 32 × 60 MiB =
+//! 1,920 MiB in the worst case (as before #8061's review, when every reused region kept its tail).
+//! A shrink's tail is not among them: its pages are given back.
+//!
+//! A `realloc` of a mapped block stays in place when the region holds the new size, or when the
+//! pages right after it can be mapped (an address hint, never `MAP_FIXED`); otherwise its pages move
+//! to a new block with `mach_vm_remap` (no copy, never resident twice; the old range is unmapped,
+//! and the moved pages are faulted back into the page table so that the process's footprint counts
+//! them, [`move_pages`]), or, if the kernel declines, are copied. A shrink stays where it is and
+//! gives the region past its new end back to the system: a block that stays at [`LARGE`] or more
+//! unmaps it; one cut back to [`KEPT_BELOW`] or more maps fresh pages over it (`MAP_FIXED`), keeping
+//! the range reserved for the block's listing; one cut back further is copied to `System` and its
+//! region unmapped. A failed allocation answers null and leaves the old block as it was.
 //!
 //! Which allocator owns a block follows from its layout's size, and `GlobalAlloc` passes `dealloc`
 //! and `realloc` the layout the block was allocated (or last reallocated) with, so a mapped block is
@@ -49,8 +51,9 @@
 //!
 //! `SUCCINCTLY_DEBUG_PLAIN_REALLOC` set to any non-empty value but `0` makes every block `System`'s,
 //! as before #8061, for an A/B within one binary. It is read with `getenv` (which allocates nothing)
-//! the first time a block of [`KEPT_BELOW`] or more is allocated, resized or freed, and that answer
-//! holds for the rest of the process.
+//! the first time a block of [`KEPT_BELOW`] or more is freed or resized, or one of [`LARGE`] or more
+//! is allocated (an allocation below [`LARGE`] goes straight to `malloc`), and that answer holds for
+//! the rest of the process.
 
 #![allow(unsafe_code)] // a `GlobalAlloc`: `mmap`/`munmap`, `System`, and copies between live blocks
 
@@ -73,7 +76,8 @@ pub const CACHE_SLOTS: usize = 4;
 /// The most bytes kept in freed regions; a region longer than this is never kept.
 pub const CACHE_BYTES: usize = 64 << 20;
 
-/// The most live blocks whose region is longer than their size (a reused region, a shrink).
+/// The most live blocks whose region is longer than their pages (a shrink left in place, a growth
+/// into a mapping): see the module comment.
 const LENGTH_SLOTS: usize = 32;
 
 /// 0: not decided yet; 1: large blocks are mapped; 2: `SUCCINCTLY_DEBUG_PLAIN_REALLOC` asked for
@@ -408,9 +412,9 @@ extern "C" {
 /// Moves the first `len` bytes (whole pages) of the mapping at `src` over the start of the mapping
 /// at `dst`, by remapping the pages rather than copying them, as `realloc` does for a large block:
 /// no page is copied or zero-filled, and the pages are never resident twice; they are then faulted
-/// back into the page table (`MADV_WILLNEED`, soft faults) so that the footprint counts them. `false` when the kernel
-/// declines, and the caller copies instead. On success the source range shares the pages and must be
-/// unmapped, never reused ([`discard`]).
+/// back into the page table (`MADV_WILLNEED`, soft faults) so that the footprint counts them.
+/// `false` when the kernel declines, and the caller copies instead. On success the source range
+/// shares the pages and must be unmapped, never reused ([`discard`]).
 fn move_pages(src: *mut u8, len: usize, dst: *mut u8) -> bool {
     let mut target = dst as u64;
     let (mut cur, mut max) = (0, 0);
@@ -1135,6 +1139,67 @@ mod tests {
         locked(|s| assert!(s.cache.iter().all(|&(at, _, _)| at != a as usize)));
         // SAFETY: freed with its layout.
         unsafe { LargeAlloc.dealloc(moved, Layout::from_size_align(4096, 8).unwrap()) };
+    }
+
+    /// Whether the page at `ptr` is resident (`mincore`).
+    fn resident(ptr: *mut u8) -> bool {
+        let mut vec = [0 as libc::c_char; 1];
+        // SAFETY: one page of a range this test mapped; `mincore` writes one byte per page.
+        let rc = unsafe { libc::mincore(ptr.cast(), page(), vec.as_mut_ptr()) };
+        assert_eq!(rc, 0);
+        vec[0] & libc::MINCORE_INCORE as libc::c_char != 0
+    }
+
+    /// A block that grew into a longer cached region and is then cut back to between
+    /// [`KEPT_BELOW`] and [`LARGE`] gives back its region to the region's end, not only the pages it
+    /// had grown to: the rest of the region holds the dirty pages of the block it was cached from.
+    #[test]
+    fn a_shrink_gives_back_its_whole_region_tail_8061() {
+        let _serial = SERIAL.lock().unwrap();
+        while let Some((at, len)) = cache_take(0) {
+            unmap_raw(at, len);
+        }
+        let (big, lbig) = filled(CACHE_BYTES, 8, 71);
+        // SAFETY: freed with its layout; kept by the cache, dirty.
+        unsafe { LargeAlloc.dealloc(big, lbig) };
+        let (a, la) = filled(KEPT_BELOW, 8, 72);
+        // SAFETY: as in `resize`; it takes the cached region whole, to grow into.
+        let grown = unsafe { LargeAlloc.realloc(a, la, GROWS_INTO) };
+        assert_eq!(grown, big, "the cached region was reused");
+        // SAFETY: as in `resize`; the growth stays in the region.
+        let larger = unsafe {
+            LargeAlloc.realloc(
+                grown,
+                Layout::from_size_align(GROWS_INTO, 8).unwrap(),
+                LARGE * 2,
+            )
+        };
+        assert_eq!(larger, big);
+        // SAFETY: inside the region this test mapped.
+        let past = unsafe { big.add(LARGE * 2) };
+        // SAFETY: as above.
+        let last = unsafe { big.add(CACHE_BYTES - page()) };
+        assert!(
+            resident(past) && resident(last),
+            "the cached region's pages were not dirty"
+        );
+        let small = KEPT_BELOW + page();
+        // SAFETY: as in `resize`.
+        let kept = unsafe {
+            LargeAlloc.realloc(
+                larger,
+                Layout::from_size_align(LARGE * 2, 8).unwrap(),
+                small,
+            )
+        };
+        assert_eq!(kept, big, "kept in place");
+        assert!(holds(kept, KEPT_BELOW, 72));
+        assert!(
+            !resident(past) && !resident(last),
+            "the region past the pages the block had grown to stayed resident"
+        );
+        // SAFETY: freed with its layout.
+        unsafe { LargeAlloc.dealloc(kept, Layout::from_size_align(small, 8).unwrap()) };
     }
 
     /// A mapped block cut back a little below the threshold stays mapped and is still returned
