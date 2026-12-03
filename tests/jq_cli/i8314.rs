@@ -370,6 +370,34 @@ fn an_extension_at_the_base_of_a_deep_recursion_answers_on_the_machine_8314() ->
     Ok(())
 }
 
+/// A program that hands on an output from past the shipped route's recursion ceiling and then
+/// gives its document back ends with the shipped route's refusal after the machine's output, where
+/// `=0` refuses before any: the rerun meets the ceiling before it reaches the outputs to skip.
+/// ADR-0032's #8314 amendment records this under "What remains"; the pin makes a change to it
+/// deliberate.
+#[test]
+fn a_give_back_after_an_answer_past_the_ceiling_ends_with_the_refusal_8314() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let program = "def f($n): if $n == 0 then . else f($n - 1) end; \
+                   (.[1][1][0] | f(100000) | key), (.[0] | tojson | f(1) | key)";
+    let stdin = "[{\"a\":1},[2,[3]]]\n";
+    let refused = |err: &str| {
+        err.starts_with("jq: error (at <stdin>:1): ")
+            && err.ends_with("exceeded maximum recursion depth\n")
+    };
+    for arm in [Arm::Machine, Arm::Nodes] {
+        let (out, err, code, decisions, documents) = run(&[], program, stdin, arm, dir.path())?;
+        assert_eq!((out.as_str(), code), ("0\n", 5), "{arm:?}: {err}");
+        assert!(refused(&err), "{arm:?}: {err}");
+        assert_eq!(decisions, ["taken"], "{arm:?}");
+        assert_eq!(documents, ["document", "given-back"], "{arm:?}");
+    }
+    let (out, err, code, ..) = run(&[], program, stdin, Arm::Off, dir.path())?;
+    assert_eq!((out.as_str(), code), ("", 5), "{err}");
+    assert!(refused(&err), "{err}");
+    Ok(())
+}
+
 /// A program that reads an extension and has an effect a second run would repeat (`debug`,
 /// `input_line_number`), or can see jq's label numbering, cannot be given back, and is declined:
 /// it runs on the shipped route as before.
