@@ -166,19 +166,24 @@ fn check(rows: &[Row<'_>]) -> Result<()> {
 #[test]
 fn each_extension_reads_the_node_it_is_handed_on_the_machine_8314() -> Result<()> {
     check(&[
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .x | r(1) | at_offset(9) | [line, column]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[1,7]\n", "", 0, Route::Machine),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .x | r(1) | at_position(1; 32) | [line, column]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[1,31]\n", "", 0, Route::Machine),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; r(1) | [document_index, line]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[0,1]\n", "", 0, Route::Machine),
+        (&[], "def w: if type == \"object\" or type == \"array\" then .[] | w else [line, column] end; w", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[1,21]\n[1,31]\n[1,34]\n[1,37]\n", "", 0, Route::Machine),
+        (&[], "def w: if type == \"object\" or type == \"array\" then .[] | w else [path, key] end; w", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[[\"a\",\"b\",\"b\",\"c\"],\"c\"]\n[[\"x\",0],0]\n[[\"x\",1,0],0]\n[[\"x\",1,1,0],0]\n", "", 0, Route::Machine),
         (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .. | objects | select(has(\"c\")) | r(1) | [key, path]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[\"b\",[\"a\",\"b\",\"b\"]]\n", "", 0, Route::GivenBack),
-        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .x | first(.[]), last(.[]) | r(1) | [key, path, line]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[0,[\"x\",0],1]\n[1,[\"x\",1],1]\n", "", 0, Route::Machine),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .x | first(.[]), last(.[]) | r(1) | [key, path, line]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[0,[\"x\",0],1]\n[1,[\"x\",1],1]\n", "", 0, Route::Declined),
         (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a.b | r(2) | key", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "\"b\"\n", "", 0, Route::Machine),
         (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .x[1][1] | r(2) | key", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "1\n", "", 0, Route::Machine),
         (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a.b | r(2) | parent", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "{\"b\":{\"b\":{\"c\":3}}}\n", "", 0, Route::Machine),
         (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a.b.b | r(2) | parent(2)", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "{\"b\":{\"b\":{\"c\":3}}}\n", "", 0, Route::Machine),
         (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a.b.b.c | r(2) | path", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[\"a\",\"b\",\"b\",\"c\"]\n", "", 0, Route::Machine),
         (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .p.q[1] | r(2) | [line, column]", "{\n  \"p\": {\n    \"q\": [\n      10,\n      20\n    ]\n  },\n  \"r\": \"t\"\n}", "[5,7]\n", "", 0, Route::Machine),
-        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; r(1) | [document_index, file_index]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[0,0]\n", "", 0, Route::Machine),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; r(1) | [document_index, file_index]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[0,0]\n", "", 0, Route::Declined),
         (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a | r(1) | [anchor, style, line_comment, head_comment, foot_comment]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[\"\",\"\",\"\",\"\",\"\"]\n", "", 0, Route::Machine),
-        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .x | r(1) | at_offset(9) | path", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[\"a\",\"b\"]\n", "", 0, Route::Machine),
-        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .x | r(1) | at_position(1; 32) | path", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[\"x\",0]\n", "", 0, Route::Machine),
-        (&[], "def w: if type == \"object\" or type == \"array\" then .[] | w else [path, key, line] end; w", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[[\"a\",\"b\",\"b\",\"c\"],\"c\",1]\n[[\"x\",0],0,1]\n[[\"x\",1,0],0,1]\n[[\"x\",1,1,0],0,1]\n", "", 0, Route::Machine),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .x | r(1) | at_offset(9) | path", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[\"a\",\"b\"]\n", "", 0, Route::Declined),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .x | r(1) | at_position(1; 32) | path", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[\"x\",0]\n", "", 0, Route::Declined),
+        (&[], "def w: if type == \"object\" or type == \"array\" then .[] | w else [path, key, line] end; w", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[[\"a\",\"b\",\"b\",\"c\"],\"c\",1]\n[[\"x\",0],0,1]\n[[\"x\",1,0],0,1]\n[[\"x\",1,1,0],0,1]\n", "", 0, Route::Declined),
         (&[], "def w: (.[]? | w), [key, (parent | type)]; [w]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[[\"c\",\"object\"],[\"b\",\"object\"],[\"b\",\"object\"],[\"a\",\"object\"],[0,\"array\"],[0,\"array\"],[0,\"array\"],[1,\"array\"],[1,\"array\"],[\"x\",\"object\"],[]]\n", "", 0, Route::Machine),
         (&[], "def f($n): if $n <= 0 then [key, path] else .b | f($n - 1) end; .a | f(2)", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[\"b\",[\"a\",\"b\",\"b\"]]\n", "", 0, Route::Machine),
         (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .x[] | r(1) | try parent(5) catch .", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "", "", 0, Route::Machine),
@@ -193,16 +198,29 @@ fn each_extension_reads_the_node_it_is_handed_on_the_machine_8314() -> Result<()
 #[test]
 fn every_kind_of_input_is_read_through_its_index_8314() -> Result<()> {
     check(&[
-        (&["-n"], "def r(n): if n <= 0 then . else r(n - 1) end; r(2) | [key, path, line, column, document_index]", "", "[[],1,1,0]\n", "", 0, Route::Machine),
+        (&["-n"], "def r(n): if n <= 0 then . else r(n - 1) end; r(2) | [line, column, document_index]", "", "[1,1,0]\n", "", 0, Route::Machine),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; r(1) | [line, column, document_index]", "{\"a\":{\"b\":1}}\n[1,2]\n\"s\"\n", "[1,1,0]\n[1,1,0]\n[1,1,0]\n", "", 0, Route::Machine),
+        (&["--seq"], "def r(n): if n <= 0 then . else r(n - 1) end; r(1) | [line, column]", "\u{1e}{\"a\":1}\n\u{1e}[2]\n", "\u{1e}[1,1]\n\u{1e}[1,1]\n", "", 0, Route::Machine),
+        (&["-s"], "def r(n): if n <= 0 then . else r(n - 1) end; .[1] | r(1) | [line, column]", "{\"a\":1}\n[2]\n", "[1,10]\n", "", 0, Route::Machine),
+        (&["-n"], "def r(n): if n <= 0 then . else r(n - 1) end; r(2) | [key, path, line, column, document_index]", "", "[[],1,1,0]\n", "", 0, Route::Declined),
         (&["-n"], "def r(n): if n <= 0 then . else r(n - 1) end; r(2) | [parent]", "", "[]\n", "", 0, Route::Machine),
-        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a? // . | r(1) | [path, key, line, column, document_index]", "{\"a\":{\"b\":1}}\n[1,2]\n\"s\"\n", "[[\"a\"],\"a\",1,6,0]\n[[],1,1,0]\n[[],1,1,0]\n", "", 0, Route::GivenBack),
-        (&["--seq"], "def r(n): if n <= 0 then . else r(n - 1) end; r(1) | [path, line, column]", "\u{1e}{\"a\":1}\n\u{1e}[2]\n", "\u{1e}[[],1,1]\n\u{1e}[[],1,1]\n", "", 0, Route::Machine),
-        (&["-s"], "def r(n): if n <= 0 then . else r(n - 1) end; .[1] | r(1) | [path, key, line]", "{\"a\":1}\n[2]\n", "[[1],1,1]\n", "", 0, Route::Machine),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a? // . | r(1) | [path, key, line, column, document_index]", "{\"a\":{\"b\":1}}\n[1,2]\n\"s\"\n", "[[\"a\"],\"a\",1,6,0]\n[[],1,1,0]\n[[],1,1,0]\n", "", 0, Route::Declined),
+        (&["--seq"], "def r(n): if n <= 0 then . else r(n - 1) end; r(1) | [path, line, column]", "\u{1e}{\"a\":1}\n\u{1e}[2]\n", "\u{1e}[[],1,1]\n\u{1e}[[],1,1]\n", "", 0, Route::Declined),
+        (&["-s"], "def r(n): if n <= 0 then . else r(n - 1) end; .[1] | r(1) | [path, key, line]", "{\"a\":1}\n[2]\n", "[[1],1,1]\n", "", 0, Route::Declined),
         (
             &["a.json", "b.json"],
-            "def r(n): if n <= 0 then . else r(n - 1) end; .[]? | r(1) | [path, key, line, column, file_index, document_index]",
+            "def r(n): if n <= 0 then . else r(n - 1) end; .[]? | r(1) | [path, key, file_index]",
             "",
-            "[[\"a\"],\"a\",1,6,0,0]\n[[0],0,1,2,0,0]\n[[\"c\"],\"c\",1,6,0,0]\n",
+            "[[\"a\"],\"a\",0]\n[[0],0,0]\n[[\"c\"],\"c\",0]\n",
+            "",
+            0,
+            Route::Machine,
+        ),
+        (
+            &["a.json", "b.json"],
+            "def r(n): if n <= 0 then . else r(n - 1) end; .[]? | r(1) | [line, column, document_index]",
+            "",
+            "[1,6,0]\n[1,2,0]\n[1,6,0]\n",
             "",
             0,
             Route::Machine,
@@ -219,9 +237,9 @@ fn a_position_the_machine_does_not_carry_goes_back_to_the_shipped_route_8314() -
     check(&[
         (&[], "def r(n): if n <= 0 then . else r(n - 1) end; {a: {b: 1}} | .a | r(1) | .b | [key, path]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[\"b\",[\"a\",\"b\"]]\n", "", 0, Route::GivenBack),
         (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a.b | tojson | r(1) | [key, path]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[[]]\n", "", 0, Route::GivenBack),
-        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; [.x[]] | .[1] | r(1) | [key, path, line]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[1,[\"x\",1],1]\n", "", 0, Route::GivenBack),
-        (&["-n"], "def r(n): if n <= 0 then . else r(n - 1) end; [1, [2]] | r(1) | .[1] | [key, path, line]", "", "[1,[1],1]\n", "", 0, Route::GivenBack),
-        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a | recurse(.b?; . != null) | r(0) | [line, key, path]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[1,[]]\n[1,[]]\n[1,[]]\n", "", 0, Route::GivenBack),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; [.x[]] | .[1] | r(1) | [key, path, line]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[1,[\"x\",1],1]\n", "", 0, Route::Declined),
+        (&["-n"], "def r(n): if n <= 0 then . else r(n - 1) end; [1, [2]] | r(1) | .[1] | [key, path, line]", "", "[1,[1],1]\n", "", 0, Route::Declined),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a | recurse(.b?; . != null) | r(0) | [line, key, path]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[1,[]]\n[1,[]]\n[1,[]]\n", "", 0, Route::Declined),
     ])
 }
 
@@ -263,17 +281,40 @@ fn a_value_at_its_nodes_position_after_a_call_goes_to_the_shipped_route_8314() -
 /// The review of #8319's three regressions: the shipped route runs an interpolation's slot
 /// (`"\(E)"`, `@json "\(E)"`) and a C builtin's argument (`delpaths(E)`) over the value of the
 /// input, at its root, so `.a | "\(.b | f(1) | path)"` is `["b"]` there and `delpaths` deletes a
-/// relative path; and it reads `line` and `column` as `0` in a comma, an `if` or a `first` that
-/// also reads `key` or `path` (`.[] | f(0) | (key, line)`). The machine detaches a slot's and an
-/// argument's input, and declines such a comma, as the shipped route answers them.
+/// relative path; and it reads `line` and `column` as `0` wherever a stage that reads `key`,
+/// `path` or `parent` gives the value its position: in a comma (`.[] | f(0) | (key, line)`), inside
+/// a constructor, an operator, a `try`, `first` or a call beside one (`(key, [line])`, `h(key;
+/// line)`), and in a later stage after one that can hand on a value (`(select(key != null), 5) |
+/// line`). The machine detaches a slot's and an argument's input, and declines a program that reads
+/// both kinds of extension anywhere; the re-review's targeted fuzz found the later-stage class.
 #[test]
 fn a_slot_an_argument_and_a_mixed_comma_answer_as_the_shipped_route_8314() -> Result<()> {
     check(&[
+        (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; .[] | r(0) | (key, [line])", "[{\"a\":1},[2,[3]],\"z\",{\"b\":{\"c\":[4]}}]\n", "0\n[0]\n1\n[0]\n2\n[0]\n3\n[0]\n", "", 0, Route::Declined),
+        (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; .[] | r(0) | (key, line + 0)", "[{\"a\":1},[2,[3]],\"z\",{\"b\":{\"c\":[4]}}]\n", "0\n0\n1\n0\n2\n0\n3\n0\n", "", 0, Route::Declined),
+        (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; .[] | r(0) | (key, {l: line})", "[{\"a\":1},[2,[3]],\"z\",{\"b\":{\"c\":[4]}}]\n", "0\n{\"l\":0}\n1\n{\"l\":0}\n2\n{\"l\":0}\n3\n{\"l\":0}\n", "", 0, Route::Declined),
+        (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; .[] | r(0) | (key, -line)", "[{\"a\":1},[2,[3]],\"z\",{\"b\":{\"c\":[4]}}]\n", "0\n-0\n1\n-0\n2\n-0\n3\n-0\n", "", 0, Route::Declined),
+        (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; .[] | r(0) | (key, (line as $l | $l))", "[{\"a\":1},[2,[3]],\"z\",{\"b\":{\"c\":[4]}}]\n", "0\n0\n1\n0\n2\n0\n3\n0\n", "", 0, Route::Declined),
+        (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; .[] | r(0) | ([key], [line])", "[{\"a\":1},[2,[3]],\"z\",{\"b\":{\"c\":[4]}}]\n", "[0]\n[0]\n[1]\n[0]\n[2]\n[0]\n[3]\n[0]\n", "", 0, Route::Declined),
+        (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; .[] | r(0) | ({a: key}, {b: line})", "[{\"a\":1},[2,[3]],\"z\",{\"b\":{\"c\":[4]}}]\n", "{\"a\":0}\n{\"b\":0}\n{\"a\":1}\n{\"b\":0}\n{\"a\":2}\n{\"b\":0}\n{\"a\":3}\n{\"b\":0}\n", "", 0, Route::Declined),
+        (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; .[1] | r(0) | try [key, line] catch 1", "[{\"a\":1},[2,[3]],\"z\",{\"b\":{\"c\":[4]}}]\n", "[1,0]\n", "", 0, Route::Declined),
+        (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; .[1] | r(0) | [key, line]?", "[{\"a\":1},[2,[3]],\"z\",{\"b\":{\"c\":[4]}}]\n", "[1,0]\n", "", 0, Route::Declined),
+        (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; .[1] | r(0) | first([key, line])", "[{\"a\":1},[2,[3]],\"z\",{\"b\":{\"c\":[4]}}]\n", "[1,0]\n", "", 0, Route::Declined),
+        (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; .[1] | r(0) | [key, line][]", "[{\"a\":1},[2,[3]],\"z\",{\"b\":{\"c\":[4]}}]\n", "1\n0\n", "", 0, Route::Declined),
+        (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; .[1] | r(0) | key + line, 1", "[{\"a\":1},[2,[3]],\"z\",{\"b\":{\"c\":[4]}}]\n", "1\n1\n", "", 0, Route::Declined),
+        (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; def g: [key, line]; .[1] | g", "[{\"a\":1},[2,[3]],\"z\",{\"b\":{\"c\":[4]}}]\n", "[1,0]\n", "", 0, Route::Declined),
+        (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; def h(a; b): [a, b]; .[] | r(0) | h(key; line)", "[{\"a\":1},[2,[3]],\"z\",{\"b\":{\"c\":[4]}}]\n", "[0,0]\n[1,0]\n[2,0]\n[3,0]\n", "", 0, Route::Declined),
+        (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; def g(f): (f, line); .[] | r(0) | g(key)", "[{\"a\":1},[2,[3]],\"z\",{\"b\":{\"c\":[4]}}]\n", "0\n0\n1\n0\n2\n0\n3\n0\n", "", 0, Route::Declined),
+        (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; .[] | r(0) | (select(key != null), 5) | select(type != \"number\") | line", "[{\"a\":1},[2,[3]],\"z\",{\"b\":{\"c\":[4]}}]\n", "0\n0\n0\n0\n", "", 0, Route::Declined),
+        (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; .[]?[]? | r(1) | r(0) | if key != null then . else 5 end | line", "[{\"a\":1},[2,[3]],\"z\",{\"b\":{\"c\":[4]}}]\n", "0\n0\n0\n0\n", "", 0, Route::Declined),
+        (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; .[] | r(0) | (select(key != null), 5) | line", "[{\"a\":1},[2,[3]],\"z\",{\"b\":{\"c\":[4]}}]\n", "0\n0\n0\n0\n0\n0\n0\n0\n", "", 0, Route::Declined),
+        (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; .[] | r(0) | (., 5) | [line, key]", "[{\"a\":1},[2,[3]],\"z\",{\"b\":{\"c\":[4]}}]\n", "[0,0]\n[0]\n[0,1]\n[0]\n[0,2]\n[0]\n[0,3]\n[0]\n", "", 0, Route::Declined),
+        (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; .a.b[1] | r(0) | (.c, 5) | [line, key]", "{\n  \"a\": {\"b\": [1, {\"c\": \"x\", \"d\": [true, null]}, 3], \"e\": \"s\"},\n  \"f\": [{\"g\": 1}, {\"g\": 2, \"h\": [[0], {\"i\": \"j\"}]}],\n  \"h\": null,\n  \"k\": \"v\",\n  \"n\": 12.5\n}\n", "[0,\"c\"]\n[0]\n", "", 0, Route::Declined),
+        (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; .a | @base64 \"\\(.b | r(1) | path)\"", "{\n  \"a\": {\"b\": [1, {\"c\": \"x\", \"d\": [true, null]}, 3], \"e\": \"s\"},\n  \"f\": [{\"g\": 1}, {\"g\": 2, \"h\": [[0], {\"i\": \"j\"}]}],\n  \"h\": null,\n  \"k\": \"v\",\n  \"n\": 12.5\n}\n", "\"WyJiIl0=\"\n", "", 0, Route::GivenBack),
         (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; .a | .b[1] | [r(1) | ([path], line)]", "{\n  \"a\": {\"b\": [1, {\"c\": \"x\", \"d\": [true, null]}, 3], \"e\": \"s\"},\n  \"f\": [{\"g\": 1}, {\"g\": 2, \"h\": [[0], {\"i\": \"j\"}]}],\n  \"h\": null,\n  \"k\": \"v\",\n  \"n\": 12.5\n}\n", "[[[\"a\",\"b\",1]],0]\n", "", 0, Route::Declined),
         (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; .a | \"\\(.b | r(1) | path)\"", "{\n  \"a\": {\"b\": [1, {\"c\": \"x\", \"d\": [true, null]}, 3], \"e\": \"s\"},\n  \"f\": [{\"g\": 1}, {\"g\": 2, \"h\": [[0], {\"i\": \"j\"}]}],\n  \"h\": null,\n  \"k\": \"v\",\n  \"n\": 12.5\n}\n", "\"[\\\"b\\\"]\"\n", "", 0, Route::GivenBack),
-        (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; [.f[] | \"\\(r(1) | key):\\(r(1) | line):\\(r(1) | column)\"]", "{\n  \"a\": {\"b\": [1, {\"c\": \"x\", \"d\": [true, null]}, 3], \"e\": \"s\"},\n  \"f\": [{\"g\": 1}, {\"g\": 2, \"h\": [[0], {\"i\": \"j\"}]}],\n  \"h\": null,\n  \"k\": \"v\",\n  \"n\": 12.5\n}\n", "[]\n", "", 0, Route::GivenBack),
+        (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; [.f[] | \"\\(r(1) | key):\\(r(1) | line):\\(r(1) | column)\"]", "{\n  \"a\": {\"b\": [1, {\"c\": \"x\", \"d\": [true, null]}, 3], \"e\": \"s\"},\n  \"f\": [{\"g\": 1}, {\"g\": 2, \"h\": [[0], {\"i\": \"j\"}]}],\n  \"h\": null,\n  \"k\": \"v\",\n  \"n\": 12.5\n}\n", "[]\n", "", 0, Route::Declined),
         (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; .a | @json \"\\(.b | r(1) | path)\"", "{\n  \"a\": {\"b\": [1, {\"c\": \"x\", \"d\": [true, null]}, 3], \"e\": \"s\"},\n  \"f\": [{\"g\": 1}, {\"g\": 2, \"h\": [[0], {\"i\": \"j\"}]}],\n  \"h\": null,\n  \"k\": \"v\",\n  \"n\": 12.5\n}\n", "\"[\\\"b\\\"]\"\n", "", 0, Route::GivenBack),
-        (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; .a | @base64 \"\\(.e | r(1) | key)\"", "{\n  \"a\": {\"b\": [1, {\"c\": \"x\", \"d\": [true, null]}, 3], \"e\": \"s\"},\n  \"f\": [{\"g\": 1}, {\"g\": 2, \"h\": [[0], {\"i\": \"j\"}]}],\n  \"h\": null,\n  \"k\": \"v\",\n  \"n\": 12.5\n}\n", "\"ZQ==\"\n", "", 0, Route::GivenBack),
         (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; .a | \"\\(.b | r(1) | at_position(1; 2))\"", "{\n  \"a\": {\"b\": [1, {\"c\": \"x\", \"d\": [true, null]}, 3], \"e\": \"s\"},\n  \"f\": [{\"g\": 1}, {\"g\": 2, \"h\": [[0], {\"i\": \"j\"}]}],\n  \"h\": null,\n  \"k\": \"v\",\n  \"n\": 12.5\n}\n", "", "jq: error (at <stdin>:7): at_position requires document cursor context\n", 5, Route::GivenBack),
         (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; .[] | r(0) | (key, line)", "[{\"a\":1},[2,[3]],\"z\",{\"b\":{\"c\":[4]}}]\n", "0\n0\n1\n0\n2\n0\n3\n0\n", "", 0, Route::Declined),
         (&[], "def r($n): if $n <= 0 then . else r($n - 1) end; .a.b[1] | r(0) | (key, column)", "{\n  \"a\": {\"b\": [1, {\"c\": \"x\", \"d\": [true, null]}, 3], \"e\": \"s\"},\n  \"f\": [{\"g\": 1}, {\"g\": 2, \"h\": [[0], {\"i\": \"j\"}]}],\n  \"h\": null,\n  \"k\": \"v\",\n  \"n\": 12.5\n}\n", "1\n0\n", "", 0, Route::Declined),
@@ -294,8 +335,13 @@ fn an_extension_at_the_base_of_a_deep_recursion_answers_on_the_machine_8314() ->
     let dir = tempfile::tempdir()?;
     for (program, want, refusal) in [
         (
-            "def f($n): if $n == 0 then [key, path, line] else f($n - 1) end; .a.b | f(100000)",
-            "[\"b\",[\"a\",\"b\"],1]\n",
+            "def f($n): if $n == 0 then [key, path] else f($n - 1) end; .a.b | f(100000)",
+            "[\"b\",[\"a\",\"b\"]]\n",
+            "exceeded maximum recursion depth\n",
+        ),
+        (
+            "def f($n): if $n == 0 then [line, column] else f($n - 1) end; .a.b | f(100000)",
+            "[1,11]\n",
             "exceeded maximum recursion depth\n",
         ),
         (
