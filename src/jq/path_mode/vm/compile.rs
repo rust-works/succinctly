@@ -645,6 +645,16 @@ struct Compiler<'c, 'e> {
     rules: &'static Rules,
     /// Whether the program holds one of succinctly's extensions ([`Code::extensions`], #8314).
     extensions: bool,
+    /// Whether the value on top of the data stack is known, along the straight line of code just
+    /// emitted, to be a value and not a node of the document (#8314): one an instruction built,
+    /// or navigated from such a value. Cleared where code is reached by a jump.
+    owned_top: bool,
+    /// [`Self::owned_top`] after the leaf being emitted.
+    leaf_top: bool,
+    /// Whether a leaf that reads an extension is handed a value [`Self::owned_top`] knows is
+    /// one, or reads a variable's position (#8314): a run that reaches it gives its document back
+    /// every time, so the machine declines the program and it goes to the shipped route at once.
+    hands_back: bool,
     /// Whether the mode's operators, generators and consumers follow rules the machine's own code
     /// for them does not ([`Rules::native_operators`], [`Rules::depth_first`]): yq's. Every
     /// call-free subtree is then one leaf the shipped evaluator runs in the mode, and of the
@@ -775,6 +785,49 @@ fn detaches(b: &Builtin, args: &[&Expr]) -> bool {
         }
 }
 
+/// Whether the leaf `e` answers values and not nodes of the document, judged by its form, given
+/// whether its input is known to be a value (`into`), for [`Compiler::owned_top`] (#8314): a
+/// constructor, a literal, an operator or a builtin that computes does, navigation answers what its
+/// input is (a value's member is a value), and anything else may answer a node.
+fn leaf_outputs_values(e: &Expr, into: bool) -> bool {
+    use Builtin as B;
+    match e {
+        Expr::Paren(inner) | Expr::Optional(inner) => leaf_outputs_values(inner, into),
+        Expr::Pipe(stages) => stages
+            .iter()
+            .fold(into, |into, stage| leaf_outputs_values(stage, into)),
+        Expr::Identity | Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => into,
+        Expr::Slice { .. }
+        | Expr::Array(_)
+        | Expr::Object(_)
+        | Expr::Literal(_)
+        | Expr::StringInterpolation(_)
+        | Expr::Arithmetic { .. }
+        | Expr::Compare { .. }
+        | Expr::And(..)
+        | Expr::Or(..)
+        | Expr::Not
+        | Expr::Negate(_)
+        | Expr::Format(_) => true,
+        Expr::Builtin(
+            B::Length | B::Type | B::ToJson | B::ToString | B::Keys | B::KeysUnsorted | B::Add,
+        ) => true,
+        Expr::Builtin(
+            B::Select(_)
+            | B::Nulls
+            | B::Booleans
+            | B::Numbers
+            | B::Strings
+            | B::Arrays
+            | B::Objects
+            | B::Iterables
+            | B::Scalars
+            | B::Values,
+        ) => into,
+        _ => false,
+    }
+}
+
 /// Whether the leaf `e` can read where `$name`'s value stands (#8314): `$name` appears other than
 /// as a value an operator, a constructor, an interpolation, an index or a position builtin's
 /// argument consumes, where only the value counts (`$n + 1`, `[$x]`, `"\($x)"`, `.[$k]`,
@@ -885,6 +938,9 @@ fn compile_pass<'e>(
         saw_tracking: false,
         rules: Rules::of_mode(it.mode),
         extensions,
+        owned_top: false,
+        leaf_top: false,
+        hands_back: false,
         staged: {
             let rules = Rules::of_mode(it.mode);
             !rules.native_operators() || !rules.depth_first()
@@ -905,6 +961,11 @@ fn compile_pass<'e>(
     }
     c.mark_tails();
     c.code.main = main;
+    if c.extensions && c.hands_back {
+        return Err(String::from(
+            "an extension read over a value the program built, or a variable's position",
+        ));
+    }
     c.code.paths = c.saw_path_forms;
     c.code.effects = c.saw_effects;
     c.code.identities |= c
@@ -1700,6 +1761,35 @@ impl<'e> Compiler<'_, 'e> {
 
     fn emit(&mut self, insn: Insn) -> usize {
         self.flat &= insn.keeps_spine();
+        self.owned_top = match &insn {
+            // A value the instruction builds.
+            Insn::Const(_)
+            | Insn::LoadAcc(_)
+            | Insn::Insert
+            | Insn::Bin(_)
+            | Insn::Cmp(_)
+            | Insn::BinK(..)
+            | Insn::CmpK(..)
+            | Insn::ToBool
+            | Insn::Not
+            | Insn::Negate
+            | Insn::Own
+            | Insn::Hook(_)
+            | Insn::MatchImpl
+            | Insn::SetPath
+            | Insn::Range => true,
+            // The value on top, or one navigated from it (a value's member is a value).
+            Insn::IndexK(_)
+            | Insn::Each(_)
+            | Insn::Dup
+            | Insn::Fork(_)
+            | Insn::OwnSlot(..)
+            | Insn::Kill(_)
+            | Insn::SubexpBegin
+            | Insn::SubexpEnd => self.owned_top,
+            Insn::Leaf(_) => self.leaf_top,
+            _ => false,
+        };
         self.code.insns.push(insn);
         self.code.insns.len() - 1
     }
@@ -1741,6 +1831,8 @@ impl<'e> Compiler<'_, 'e> {
 
     /// Point the jump at `at` here.
     fn patch(&mut self, at: usize) {
+        // Code reached by a jump starts with a top the straight line does not know.
+        self.owned_top = false;
         let here = self.here();
         match &mut self.code.insns[at] {
             Insn::Fork(t)
@@ -1784,6 +1876,7 @@ impl<'e> Compiler<'_, 'e> {
         self.nslots = 0;
         self.flat = true;
         self.code.funcs[f as usize].entry = self.here();
+        self.owned_top = false;
         match body {
             Body::Main(e) => {
                 self.saw_paths |= any_subexpr(e, &mut asks_identity);
@@ -2088,9 +2181,14 @@ impl<'e> Compiler<'_, 'e> {
     /// position other than its node's, where the machine would hold the node. A leaf that reads an
     /// extension over a value then gives the document back to the shipped route.
     fn detach(&mut self) {
-        if self.extensions && !self.code.funcs[self.cur as usize].prelude {
+        if self.detaches_here() {
             self.emit(Insn::Own);
         }
+    }
+
+    /// Whether [`Self::detach`] emits here: in a program with an extension, outside the prelude.
+    fn detaches_here(&self) -> bool {
+        self.extensions && !self.code.funcs[self.cur as usize].prelude
     }
 
     /// `e` as a [`Insn::Leaf`], its free variables resolved to slots.
@@ -2160,13 +2258,15 @@ impl<'e> Compiler<'_, 'e> {
         } else {
             None
         };
-        let positional = if ext {
+        let positional: Vec<bool> = if ext {
             vars.iter()
                 .map(|var: &(Box<str>, u16, u16)| var_reads_position(&e, &var.0))
                 .collect()
         } else {
             Vec::new()
         };
+        self.hands_back |= ext && (self.owned_top || positional.iter().any(|p| *p));
+        self.leaf_top = leaf_outputs_values(&e, self.owned_top);
         self.code.leaves.push(LeafCode {
             expr: e,
             vars,
@@ -2793,6 +2893,8 @@ impl<'e> Compiler<'_, 'e> {
                 self.code.collects.push(self.here());
                 self.patch(f);
                 self.emit(Insn::LoadMove(0, acc));
+                // A fold over a value, its state detached, answers a value.
+                self.owned_top = self.detaches_here();
                 self.scope.truncate(mark);
             }
             // `gen_foreach`.
@@ -2947,6 +3049,7 @@ impl<'e> Compiler<'_, 'e> {
                 } else {
                     self.emit(Insn::Load(level, idx));
                 }
+                self.owned_top = self.detaches_here();
             }
             Expr::As {
                 expr: source,
@@ -3028,6 +3131,7 @@ impl<'e> Compiler<'_, 'e> {
             Expr::Until { cond, update } => {
                 self.detach();
                 self.prelude_call("_sp_until", &[cond, update])?;
+                self.owned_top = self.detaches_here();
             }
             Expr::While { cond, update } => {
                 // `range/3` runs a `while` of its own, whose cap is `range`'s (#7977).
@@ -3035,10 +3139,12 @@ impl<'e> Compiler<'_, 'e> {
                 let tag = (cur.prelude && &*cur.name == "_sp_range").then_some("range");
                 self.detach();
                 self.prelude_call_tagged("_sp_while", &[cond, update], tag)?;
+                self.owned_top = self.detaches_here();
             }
             Expr::Repeat(g) => {
                 self.detach();
                 self.prelude_call("_sp_repeat", &[g])?;
+                self.owned_top = self.detaches_here();
             }
             Expr::RecursiveDescent => self.prelude_call("_sp_recurse", &[])?,
             // `def range($x): range(0; $x)` and the bytecoded `range/2`.
@@ -3130,10 +3236,13 @@ impl<'e> Compiler<'_, 'e> {
             }
             Expr::Builtin(b) => match prelude_call(b) {
                 Some((name, args)) => {
-                    if detaches(b, &args) {
+                    let detached = detaches(b, &args) && self.detaches_here();
+                    if detached {
                         self.detach();
                     }
                     self.prelude_call(name, &args)?;
+                    // What it answers over a value is a value.
+                    self.owned_top = detached;
                 }
                 None if constructs(e, self.tracks) => self.c_call(b)?,
                 None => self.leaf(e)?,
