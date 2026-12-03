@@ -1632,6 +1632,21 @@ fn stale_handed_code_is_never_taken_by_a_later_program_8315() {
     );
 }
 
+/// #8315: an entry's scope empties the slot when the entry returns, so code a route left for a run
+/// the entry never reached is not held after the call.
+#[cfg(feature = "std")]
+#[test]
+fn an_entrys_scope_drops_code_its_run_never_took_8315() {
+    let left = || super::super::JUST_DECIDED.with(|slot| slot.borrow().is_some());
+    let taken = program("def f($n): if $n == 0 then 0 else f($n - 1) end; f(1)");
+    {
+        let _scope = super::super::handed_scope();
+        assert!(matches!(route(&taken), Route::Interpreter));
+        assert!(left(), "the route leaves its code for the run");
+    }
+    assert!(!left(), "the scope dropped it");
+}
+
 /// #7977 step 5: a pinned program is decided and compiled once, as its route is pinned, and every
 /// document of the run runs that code; the pin frees it. A program that is not pinned is decided
 /// per call, and a pinned program the machine declined is not decided again. `no_std` pins

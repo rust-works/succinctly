@@ -11756,6 +11756,14 @@ pub fn eval<V: DocumentValue>(expr: &Expr, value: V) -> GenericResult<V> {
 /// instead give a wrong answer or an error. See
 /// [`crate::jq::walk::uses_cursor_metadata_builtins`].
 pub fn eval_using<S: EvalSemantics, V: DocumentValue>(expr: &Expr, value: V) -> GenericResult<V> {
+    if S::TAG == EvalTag::Jq {
+        // A value carries no cursor, so the call machine could only run over its materialized
+        // copy, answering owned values (and decode errors) where the shipped route answers the
+        // value's nodes: this entry declines the machine, as before #8315.
+        return super::path_mode::with_nodes_only(|| {
+            with_anchor_scope::<S, _>(expr, || eval_using_unscoped::<S, V>(expr, value))
+        });
+    }
     with_anchor_scope::<S, _>(expr, || eval_using_unscoped::<S, V>(expr, value))
 }
 
@@ -15887,6 +15895,10 @@ struct CursorDocument<C: DocumentCursor, S: EvalSemantics = JqSemantics> {
     /// said when it was last asked: every materialization of the run is followed by a
     /// [`Self::settle_memo`], which asks it.
     whole: core::cell::Cell<bool>,
+    /// Whether the run is unpinned ([`super::path_mode::unpinned_run`], #8315): where the memo
+    /// would materialize the root, it stops remembering instead and the run reads on through the
+    /// index, so a node it answers stays a node.
+    lazy_only: core::cell::Cell<bool>,
 }
 
 impl<C: DocumentCursor, S: EvalSemantics> CursorDocument<C, S> {
@@ -15899,6 +15911,7 @@ impl<C: DocumentCursor, S: EvalSemantics> CursorDocument<C, S> {
             slots: core::cell::RefCell::new(None),
             reads: core::cell::Cell::new(0),
             read_limit: core::cell::Cell::new(usize::MAX),
+            lazy_only: core::cell::Cell::new(false),
             furthest: core::cell::Cell::new(0),
             whole: core::cell::Cell::new(false),
         }
@@ -15945,6 +15958,13 @@ impl<C: DocumentCursor, S: EvalSemantics> CursorDocument<C, S> {
         let over_reads = self.reads.get() > self.read_limit.get();
         let (whole, wants) = doc_memo::state(over_reads);
         self.whole.set(whole);
+        if wants.is_some() && self.lazy_only.get() {
+            // An unpinned run does not switch (#8315): the memo stops remembering, and the rest
+            // of the run copies what it reads, as the shipped route does.
+            doc_memo::stay_lazy();
+            self.read_limit.set(usize::MAX);
+            return;
+        }
         if let Some(reset) = wants {
             let mut root = self.root;
             while let Some(parent) = root.parent() {
@@ -16036,6 +16056,8 @@ impl<C: DocumentCursor, S: EvalSemantics> DocNodes for CursorDocument<C, S> {
         self.reads.set(0);
         self.furthest.set(self.root.node_id());
         self.whole.set(false);
+        self.lazy_only
+            .set(S::TAG == EvalTag::Jq && super::path_mode::unpinned_run());
         *self.slots.borrow_mut() = Some(slot_memo::enter(self.token));
         *self.memo.borrow_mut() = Some(doc_memo::enter(self.token, budget));
     }

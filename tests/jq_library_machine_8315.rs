@@ -256,16 +256,13 @@ fn from_query(result: QueryResult<'_, Vec<u64>>) -> Answer {
         QueryResult::Owned(v) => (vec![v.to_json()], false),
         QueryResult::ManyOwned(vs) => (vs.iter().map(OwnedValue::to_json).collect(), false),
         QueryResult::None => (Vec::new(), true),
+        QueryResult::Error(e) => (vec![format!("error: {}", e.message)], true),
         other => panic!("{other:?}"),
     }
 }
 
-/// `program` over `json` through `eval`, `eval_with_cursor_using`, `eval_full` and
-/// `eval_lenient`, in that order.
-fn through_every_entry(program: &str, json: &[u8]) -> [Answer; 4] {
-    let expr = parse(program).expect("parses");
-    let index = JsonIndex::build(json);
-    let generic = match eval_with_cursor_using::<JqSemantics, _>(&expr, index.root(json)) {
+fn from_generic(result: GenericResult<succinctly::json::StandardJson<'_, Vec<u64>>>) -> Answer {
+    match result {
         GenericResult::One(v) => (vec![owned(&v).to_json()], true),
         GenericResult::OneCursor(c) => (vec![owned(&c.value()).to_json()], true),
         GenericResult::Many(vs) => (vs.iter().map(|v| owned(v).to_json()).collect(), true),
@@ -275,8 +272,33 @@ fn through_every_entry(program: &str, json: &[u8]) -> [Answer; 4] {
         ),
         GenericResult::Owned(v) => (vec![v.to_json()], false),
         GenericResult::ManyOwned(vs) => (vs.iter().map(OwnedValue::to_json).collect(), false),
+        GenericResult::None => (Vec::new(), true),
+        GenericResult::Error(e) => (vec![format!("error: {}", e.message)], true),
         other => panic!("{other:?}"),
-    };
+    }
+}
+
+/// The entries [`through_every_entry`] answers through, in its order.
+const ENTRIES: [&str; 5] = [
+    "eval",
+    "eval_with_cursor",
+    "eval_full",
+    "eval_lenient",
+    "eval_generic::eval",
+];
+
+/// `program` over `json` through every entry ([`ENTRIES`]).
+fn through_every_entry(program: &str, json: &[u8]) -> [Answer; 5] {
+    let expr = parse(program).expect("parses");
+    let index = JsonIndex::build(json);
+    let generic = from_generic(eval_with_cursor_using::<JqSemantics, _>(
+        &expr,
+        index.root(json),
+    ));
+    let value = from_generic(succinctly::jq::eval_generic::eval(
+        &expr,
+        index.root(json).value(),
+    ));
     let lenient = eval_lenient::<Vec<u64>, JqSemantics>(&expr, index.root(json))
         .iter()
         .map(|v| owned(v).to_json())
@@ -286,6 +308,7 @@ fn through_every_entry(program: &str, json: &[u8]) -> [Answer; 4] {
         generic,
         from_query(eval_full::<Vec<u64>, JqSemantics>(&expr, index.root(json))),
         (lenient, true),
+        value,
     ]
 }
 
@@ -335,16 +358,15 @@ fn a_recursive_program_answers_the_documents_nodes_through_every_entry_8315() {
         let off = through_every_entry(program, json.as_bytes());
         set_call_machine(true);
         let on = through_every_entry(program, json.as_bytes());
-        let entries = ["eval", "eval_with_cursor", "eval_full", "eval_lenient"];
         for (entry, ((out_off, borrowed_off), (out_on, borrowed_on_entry))) in
-            entries.iter().zip(off.iter().zip(&on))
+            ENTRIES.iter().zip(off.iter().zip(&on))
         {
             assert_eq!(out_off, &want, "{entry}, machine off: {program}");
             assert_eq!(out_on, &want, "{entry}, machine on: {program}");
             // On, an entry hands back borrowed whatever it handed back borrowed off (and may hand
             // back borrowed what the shipped route built anew: `eval_full`'s `f(2)`); but for the
             // path-form program, which the machine answers owned through all but `eval_lenient`.
-            if borrowed_on || *entry == "eval_lenient" {
+            if borrowed_on || *entry == "eval_lenient" || *entry == "eval_generic::eval" {
                 assert!(
                     !borrowed_off || *borrowed_on_entry,
                     "{entry}, borrowed off and owned on: {program}"
@@ -359,30 +381,106 @@ fn a_recursive_program_answers_the_documents_nodes_through_every_entry_8315() {
     }
 }
 
-/// Nothing is held after a call that fails between its route and its run: the code the route
-/// compiled is dropped with the call, not when the next call routes (the document here holds a
-/// lone surrogate, which the value entry fails to decode before the run).
+/// Nothing is held after a call that fails: a program the machine takes, which reads the whole
+/// input (`tojson`) over a document that holds a lone surrogate, fails to decode it, and the code
+/// the route compiled for the call goes with the call.
 #[test]
-fn a_call_that_fails_before_its_run_keeps_nothing_8315() {
+fn a_call_that_fails_keeps_nothing_8315() {
     let _switch = switch();
     let d = format!("[{}]", vec!["1"; 200_000].join(","));
     let value = parse_plain(&d).expect("JSON");
-    let program =
-        parse("def f($n): if $n == 0 then $d | length else f($n - 1) end; f(3)").expect("parses");
+    let program = parse(
+        "def f($n): if $n == 0 then ($d | length) + (tojson | length) else f($n - 1) end; f(3)",
+    )
+    .expect("parses");
     let json = br#"["\ud800"]"#;
     let index = JsonIndex::build(json);
     // A call outside the window, for what a thread sets up once (the prelude), of a program that
     // routes and runs through the same entry and leaves nothing behind.
     let warm = parse("def g: if false then g else 0 end; g").expect("parses");
-    let _ =
-        succinctly::jq::eval_generic::eval(&warm, JsonIndex::build(b"null").root(b"null").value());
+    let _ = eval_full::<Vec<u64>, JqSemantics>(&warm, JsonIndex::build(b"null").root(b"null"));
     let (failed, live, _) = counted(|| {
         let bound = substitute_named_args(&program, [("d", &value)]);
         matches!(
-            succinctly::jq::eval_generic::eval(&bound, index.root(json).value()),
-            GenericResult::Error(_)
+            eval_full::<Vec<u64>, JqSemantics>(&bound, index.root(json)),
+            QueryResult::Error(_)
         )
     });
     assert!(failed, "the document fails to decode");
     assert!(live <= 64 * 1024, "{live} bytes still live after the call");
+}
+
+/// The machine answers as the shipped route does where the shipped route reads the document
+/// lazily, through every entry: a document that holds a lone surrogate where the program does not
+/// read, one nested 300 deep (past the materializer's 256), and a run whose memo would have
+/// materialized the document's root after it registered more than 64 subtrees. The value entry,
+/// which has no cursor to read through, declines the machine. Outputs and errors are the shipped
+/// route's, and a node it answers borrowed comes back borrowed.
+#[cfg(feature = "std")]
+#[test]
+fn the_machine_reads_the_document_as_lazily_as_the_shipped_route_8315() {
+    let _switch = switch();
+    let deep = format!("{}1{}", "[".repeat(300), "]".repeat(300));
+    let records: Vec<String> = (0..100).map(|k| format!(r#"[{{"k":{k}}}]"#)).collect();
+    let records = format!("[{}]", records.join(","));
+    let rows: [(&str, &str); 3] = [
+        (
+            r#"def f: if type == "object" then .a | f else . end; f"#,
+            r#"{"a":1,"b":"\ud800"}"#,
+        ),
+        (
+            r#"def f: if type == "array" then .[0] | f else . end; f"#,
+            &deep,
+        ),
+        (
+            r#"def f: if type == "array" then .[] | f else . end; [limit(70; .[]) | tojson] as $x | .[99] | f"#,
+            &records,
+        ),
+    ];
+    for (program, json) in rows {
+        set_call_machine(false);
+        let off = through_every_entry(program, json.as_bytes());
+        set_call_machine(true);
+        let on = through_every_entry(program, json.as_bytes());
+        for (entry, (off, on)) in ENTRIES.iter().zip(off.iter().zip(&on)) {
+            assert_eq!(on.0, off.0, "{entry}: {program}");
+            assert!(
+                !off.1 || on.1,
+                "{entry}, borrowed off and owned on: {program}"
+            );
+        }
+    }
+}
+
+/// `eval_lenient` declines the machine for every program, one the router sends to the
+/// interpreter for a dynamic path included: on a thread with a stack budget, a recursion 100,000
+/// deep that the shipped route refuses is refused there too, and `eval_lenient` answers nothing
+/// with the machine on as with it off.
+#[cfg(feature = "std")]
+#[test]
+fn eval_lenient_declines_the_machine_for_every_program_8315() {
+    let _switch = switch();
+    const STACK: usize = 64 * 1024 * 1024;
+    let answers = std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(|| {
+            succinctly::jq::with_stack_budget(STACK, || {
+                let expr = parse(
+                    r#"def f: if . > 0 then (. - 1 | f) and true else true end; path(getpath(["a"])) as $p | 100000 | f"#,
+                )
+                .expect("parses");
+                let json = b"null";
+                let index = JsonIndex::build(json);
+                [false, true].map(|on| {
+                    set_call_machine(on);
+                    let n = eval_lenient::<Vec<u64>, JqSemantics>(&expr, index.root(json)).len();
+                    set_call_machine(true);
+                    n
+                })
+            })
+        })
+        .expect("spawns")
+        .join()
+        .expect("answers");
+    assert_eq!(answers, [0, 0]);
 }

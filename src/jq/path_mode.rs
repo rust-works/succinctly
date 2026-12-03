@@ -1744,6 +1744,11 @@ impl Drop for RoutePin {
 /// its route, or for a program that is not pinned, decided afresh. A pinned program the machine
 /// was not given is not decided again.
 fn machine_for(program: &Expr) -> Option<Rc<vm::Compiled>> {
+    // An entry that declines the machine (`with_nodes_only`) declines it for every program,
+    // one the router sent to the interpreter for a dynamic path or a label included (#8315).
+    if nodes_only() {
+        return None;
+    }
     #[cfg(feature = "std")]
     {
         let (key, code) = PINNED_ROUTE.with(Cell::get);
@@ -2751,11 +2756,7 @@ pub(crate) fn note_switched() {
 /// document's nodes as owned values, where the library's entries hand a node back borrowed, as the
 /// shipped route does. `no_std` pins nothing, so every run there is such a run.
 pub(crate) fn read_limit(nodes: usize) -> usize {
-    #[cfg(feature = "std")]
-    let unpinned = UNPINNED_RUN.with(Cell::get);
-    #[cfg(not(feature = "std"))]
-    let unpinned = true;
-    if unpinned {
+    if unpinned_run() {
         return usize::MAX;
     }
     let permille = READ_PERMILLE_SET.load(core::sync::atomic::Ordering::Relaxed);
@@ -2765,8 +2766,48 @@ pub(crate) fn read_limit(nodes: usize) -> usize {
 #[cfg(feature = "std")]
 std::thread_local! {
     /// Whether the run over a document starting on this thread is unpinned ([`read_limit`]), set
-    /// by [`run_program_over`] around the document's `begin`.
+    /// by [`run_program_over`] around the document's `begin` ([`UnpinnedRun`]).
     static UNPINNED_RUN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the run over a document starting on this thread is unpinned (an in-process caller's):
+/// it reads through the index whatever it reads, and never switches to the materialized document
+/// ([`read_limit`], and the document memo's own switch). `no_std` pins nothing, so every run there
+/// is unpinned.
+pub(crate) fn unpinned_run() -> bool {
+    #[cfg(feature = "std")]
+    {
+        UNPINNED_RUN.with(Cell::get)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        true
+    }
+}
+
+/// Sets [`UNPINNED_RUN`] for a document's `begin`, and puts it back when it drops, also when
+/// `begin` unwinds.
+struct UnpinnedRun(#[cfg(feature = "std")] bool);
+
+impl UnpinnedRun {
+    fn enter(unpinned: bool) -> Self {
+        #[cfg(feature = "std")]
+        {
+            Self(UNPINNED_RUN.with(|on| on.replace(unpinned)))
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let _ = unpinned;
+            Self()
+        }
+    }
+}
+
+impl Drop for UnpinnedRun {
+    fn drop(&mut self) {
+        #[cfg(feature = "std")]
+        UNPINNED_RUN.with(|on| on.set(self.0));
+    }
 }
 
 /// Run `program` on the document `doc` reads through its index, a program [`route`] gives
@@ -2814,11 +2855,10 @@ pub(crate) fn run_program_over(
         vm::note(CallMachineEvent::OverDocument);
         // An unpinned run reads through the index however much it reads ([`read_limit`]): one
         // that switched to the materialized document would answer its nodes as owned values.
-        #[cfg(feature = "std")]
-        UNPINNED_RUN.with(|on| on.set(least == 0));
-        doc.begin();
-        #[cfg(feature = "std")]
-        UNPINNED_RUN.with(|on| on.set(false));
+        {
+            let _unpinned = UnpinnedRun::enter(least == 0);
+            doc.begin();
+        }
         let mut restart = false;
         let control = with_prelude(|prelude| {
             let interp = Interp::new(prelude);
