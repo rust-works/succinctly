@@ -1588,9 +1588,9 @@ fn route_unpinned(program: &Expr) -> Route {
 /// there, and the walk then reads no name or string for it.
 ///
 /// A program the call machine takes (#7977) leaves its compiled code in
-/// `machine`, for [`pin`] to keep for the run. A caller that pins nothing
-/// (`unpinned`) decides through [`decide_unpinned`], whose per-thread record
-/// hands the code to the run that follows and to the next call (#8315).
+/// `machine`, for [`pin`] to keep for the run. For a caller that pins nothing
+/// (`unpinned`), it is handed to that call's run instead ([`JUST_DECIDED`],
+/// #8315), so the call compiles the program once.
 fn route_walked(
     program: &Expr,
     mut labels: LabelHints,
@@ -1601,12 +1601,16 @@ fn route_walked(
     // the first node the shipped route keeps, whatever else the program holds.
     let mut dynamic = false;
     let mut extension = None;
-    // Whether the machine could want the program (`vm::may_be_wanted`): one
-    // without a `def` or a `?//` chain is declined without a walk of its own.
-    let mut may_want = false;
+    // What the machine's rule asks of the program (`vm::Wants`), noted in this
+    // walk: one without a `def` or a `?//` chain is declined without a walk
+    // of its own, and the rule walks again only for what it holds (#8315).
+    if unpinned {
+        clear_handed_code();
+    }
+    let mut wants = vm::Wants::default();
     let shipped_only = any_subexpr(program, &mut |e| {
         dynamic |= is_dynamic_path_target(e);
-        may_want |= vm::may_be_wanted(e);
+        wants.note(e);
         labels.note(e);
         match declined_construct(e) {
             Some(Declined::Extension(name)) => {
@@ -1624,14 +1628,10 @@ fn route_walked(
     // route, where `run_program_seeing` hands it to the machine. Off (`set_call_machine(false)`),
     // the machine is never asked, so nothing of it runs.
     if extension.is_none() && vm::switched_on() {
-        *machine = if !may_want {
-            vm::note(CallMachineEvent::Declined);
-            None
-        } else if unpinned {
-            decide_unpinned(program)
-        } else {
-            vm::decide(program).map(Rc::new)
-        };
+        *machine = vm::decide_noted(program, wants).map(Rc::new);
+        if unpinned {
+            hand_to_run(program, machine.as_ref());
+        }
         if machine.is_some() {
             return Route::Interpreter;
         }
@@ -1751,63 +1751,58 @@ fn machine_for(program: &Expr) -> Option<Rc<vm::Compiled>> {
             };
         }
     }
-    decide_unpinned(program)
+    #[cfg(feature = "std")]
+    if HANDED.with(|handed| handed.replace(false)) {
+        if let Some((key, code)) = JUST_DECIDED.with(|slot| slot.borrow_mut().take()) {
+            if key == program as *const Expr as usize {
+                return Some(code);
+            }
+        }
+    }
+    vm::decide(program).map(Rc::new)
 }
 
 #[cfg(test)]
 pub(crate) use vm::machine_off_here;
 
-/// How many decisions [`DECIDED`] keeps per thread.
-#[cfg(feature = "std")]
-const DECIDED_KEPT: usize = 4;
-
 #[cfg(feature = "std")]
 std::thread_local! {
-    /// The call machine's latest decisions on this thread for programs no pin names, the most
-    /// recent first: each program the machine was asked about (`vm::decide`), as a copy, with its
-    /// code, or `None` where it declined it (#8315).
-    ///
-    /// A caller that pins nothing (an in-process caller of the library) has the route decided on
-    /// every call, and a call asks twice, once for the route and once for the code: a program
-    /// the machine wants was compiled twice per call, and one with a `def` it does not want was
-    /// walked twice more. The record is keyed by the program's value, not its address, so a
-    /// program freed and another built in its place cannot read the first one's code; a hit
-    /// costs one comparison of the program, which stops at the first node that differs. A
-    /// program without a `def` or a `?//` chain never reaches it from [`route`].
-    static DECIDED: RefCell<Vec<(Expr, Option<Rc<vm::Compiled>>)>> =
-        const { RefCell::new(Vec::new()) };
+    /// The call machine's code for the program [`route`] just decided, unpinned, keyed by its
+    /// address, for [`machine_for`] in the same call to take (#8315). An unpinned call (an
+    /// in-process caller of the library) has the route decided and then the code asked for, and
+    /// the program was compiled for each. Nothing is kept across calls: every unpinned [`route`]
+    /// empties the slot first ([`clear_handed_code`]), whatever it then decides and whether the
+    /// machine is on, and a run asks [`route`] before [`machine_for`]. So the address can only
+    /// name the program of the call that left it, never a later program built where a freed one
+    /// was, and [`machine_for`] takes the code out.
+    static JUST_DECIDED: RefCell<Option<(usize, Rc<vm::Compiled>)>> = const { RefCell::new(None) };
+
+    /// Whether [`JUST_DECIDED`] holds code: a flag with nothing to drop, so the check every
+    /// unpinned [`route`] makes is a load, and only a slot that holds code is touched.
+    static HANDED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// [`vm::decide`] for a program no pin names, through [`DECIDED`] where there is one (`std`).
-fn decide_unpinned(program: &Expr) -> Option<Rc<vm::Compiled>> {
+/// Leave `code`, decided for `program` by an unpinned [`route`], for that call's [`machine_for`]
+/// ([`JUST_DECIDED`]); `None` leaves nothing (the route emptied the slot first).
+fn hand_to_run(program: &Expr, code: Option<&Rc<vm::Compiled>>) {
     #[cfg(feature = "std")]
-    {
-        let hit = DECIDED.with(|decided| {
-            let mut decided = decided.borrow_mut();
-            let at = decided.iter().position(|(kept, _)| kept == program)?;
-            let entry = decided.remove(at);
-            let code = entry.1.clone();
-            decided.insert(0, entry);
-            Some(code)
+    if let Some(code) = code {
+        JUST_DECIDED.with(|slot| {
+            *slot.borrow_mut() = Some((program as *const Expr as usize, Rc::clone(code)));
         });
-        if let Some(code) = hit {
-            vm::note(if code.is_some() {
-                CallMachineEvent::Taken
-            } else {
-                CallMachineEvent::Declined
-            });
-            return code;
-        }
-        let code = vm::decide(program).map(Rc::new);
-        DECIDED.with(|decided| {
-            let mut decided = decided.borrow_mut();
-            decided.truncate(DECIDED_KEPT - 1);
-            decided.insert(0, (program.clone(), code.clone()));
-        });
-        code
+        HANDED.with(|handed| handed.set(true));
     }
     #[cfg(not(feature = "std"))]
-    vm::decide(program).map(Rc::new)
+    let _ = (program, code);
+}
+
+/// Empty [`JUST_DECIDED`] if it holds code, as every unpinned [`route`] does first.
+#[inline]
+fn clear_handed_code() {
+    #[cfg(feature = "std")]
+    if HANDED.with(|handed| handed.replace(false)) {
+        JUST_DECIDED.with(|slot| slot.borrow_mut().take());
+    }
 }
 
 /// The names a `?//` chain of `program` binds and reads in one of its own patterns' computed keys
@@ -1834,9 +1829,17 @@ pub fn alternation_slot_names(program: &Expr) -> Vec<String> {
 /// library does not read.
 ///
 /// The switch is process-wide and is read at each evaluation, so set it before evaluating rather
-/// than while another thread does. A caller that evaluates one program many times pays the routing
-/// decision on each call; for a program the machine runs, the compiled code is kept per thread for
-/// the last few such programs (#8315), so it is not compiled again.
+/// than while another thread does. The library pins no route, so each call decides it: a program
+/// without a `def` is declined in the walk the route already makes, and one the machine runs is
+/// compiled once per call, for that call only (#8315).
+///
+/// **Bounds.** The machine refuses a recursion that outgrows its stacks with the shipped
+/// evaluators' wording (`f/0 exceeded maximum recursion depth`). On a thread where the caller
+/// registered a stack budget ([`with_stack_budget`](crate::jq::with_stack_budget)), that is the
+/// budget's reach, half of it, as the shipped evaluators' native-stack floor is: a server that
+/// runs untrusted filters inside `with_stack_budget` keeps its bound. With no budget registered it
+/// is 1 GiB of the machine's own state, where the shipped evaluators had only the thread's stack,
+/// whose overflow ends the process.
 ///
 /// ```
 /// use succinctly::jq::{eval, parse, set_call_machine, JqSemantics, OwnedValue, QueryResult};

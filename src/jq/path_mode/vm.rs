@@ -39,9 +39,9 @@
 //! where it takes all their outputs itself, under a `[...]` or in a `reduce` (#7977 step 3), so
 //! `[range(1e6)]` is built in one pass and `first(.[])` still stops after one element.
 //!
-//! The machine runs only once a caller turns it on ([`super::set_call_machine`]; the CLI does so
-//! unless `SUCCINCTLY_CALL_MACHINE=0`, #7977 step 6, #7961). Off, the library's default, [`decide`]
-//! is never asked and nothing here runs.
+//! The machine is on unless a caller turns it off ([`super::set_call_machine`]; the CLI does for
+//! `SUCCINCTLY_CALL_MACHINE=0`, #7977 step 6, #7961; the library's default since #8315). Off,
+//! [`decide`] is never asked and nothing here runs.
 //!
 //! A program is compiled once, by [`decide`], and the [`Compiled`] code it answers is what [`run`]
 //! runs. The code owns what it holds and nothing in it changes as it runs, so a run whose route is
@@ -1385,11 +1385,36 @@ pub(super) fn run<'e>(
 ) -> R {
     let limits = Limits {
         collected: COLLECTED.load(Ordering::Relaxed),
-        memory: memory_probe(),
-        lazy: probe_pending().then_some(make_probe as fn() -> Option<MemoryProbe>),
-        ..SHIPPED
+        ..run_limits()
     };
     run_within(limits, it, program, input, on_value)
+}
+
+/// The bounds of a run: [`SHIPPED`]'s, with the process's memory probe where a caller installed
+/// one or its source (the CLI, #8064).
+///
+/// Without one (the library's case), a thread on which a caller registered a stack budget
+/// (`jq::with_stack_budget`) bounds the run's control state by that budget's reach, where it is
+/// below [`BUDGET`] (#8315): the shipped evaluators refuse a recursion once it has spent that
+/// much native stack, and before the machine was on in the library such a caller had that bound
+/// for every program. So `def f: 1 + f; f` on a 64 MiB thread with a 64 MiB budget is refused at
+/// 32 MiB of the machine's stacks, not at a gigabyte. A thread with no budget keeps [`BUDGET`]:
+/// there the shipped evaluators had no bound but the thread's stack, whose overflow ends the
+/// process.
+fn run_limits() -> Limits {
+    let memory = memory_probe();
+    let pending = probe_pending();
+    let bytes = if memory.is_some() || pending {
+        BUDGET
+    } else {
+        super::super::eval::native_stack_reach().map_or(BUDGET, |reach| reach.min(BUDGET))
+    };
+    Limits {
+        bytes,
+        memory,
+        lazy: pending.then_some(make_probe as fn() -> Option<MemoryProbe>),
+        ..SHIPPED
+    }
 }
 
 /// [`run`] within `limits`.
@@ -1423,11 +1448,7 @@ pub(super) fn run_over<'e>(
     restart: &mut bool,
 ) -> R {
     debug_assert!(program.reads_documents());
-    let limits = Limits {
-        memory: memory_probe(),
-        lazy: probe_pending().then_some(make_probe as fn() -> Option<MemoryProbe>),
-        ..SHIPPED
-    };
+    let limits = run_limits();
     let spare = program.doc_spare.take();
     let mut vm = Vm::with_spare(it, &program.code, limits, spare, Some(doc));
     let result = vm.exec(DocVal::Node(doc.root()), on_value);
@@ -4523,17 +4544,27 @@ fn wanted(program: &Expr, mode: EvalTag) -> bool {
     self_recursive(program) || (mode == EvalTag::Jq && reads_alternation_slot(program))
 }
 
-/// Whether node `e` is one [`wanted`] can answer `true` for: a `def`, or a `?//` chain of two
-/// or more patterns. A program holding neither is not wanted, which the router's own walk of the
-/// program notes as it goes (#8315), so such a program, the common one, pays no walk of its own
-/// for the decision.
-pub(super) fn may_be_wanted(e: &Expr) -> bool {
-    match e {
-        Expr::FuncDef { .. } => true,
-        Expr::AsPattern { patterns, .. }
-        | Expr::Reduce { patterns, .. }
-        | Expr::Foreach { patterns, .. } => patterns.len() > 1,
-        _ => false,
+/// What the router's own walk of a program noted for [`wanted`] (#8315): whether it holds a `def`,
+/// and a `?//` chain of two or more patterns. A program with neither is not wanted, so the common
+/// program pays no walk of its own for the decision, and the rule walks again only for what the
+/// program holds ([`decide_noted`]).
+#[derive(Clone, Copy, Default)]
+pub(super) struct Wants {
+    defs: bool,
+    chains: bool,
+}
+
+impl Wants {
+    /// Note node `e`.
+    #[inline]
+    pub(super) fn note(&mut self, e: &Expr) {
+        match e {
+            Expr::FuncDef { .. } => self.defs = true,
+            Expr::AsPattern { patterns, .. }
+            | Expr::Reduce { patterns, .. }
+            | Expr::Foreach { patterns, .. } => self.chains |= patterns.len() > 1,
+            _ => {}
+        }
     }
 }
 
@@ -4727,7 +4758,29 @@ pub(super) fn decide(program: &Expr) -> Option<Compiled> {
 #[cold]
 #[inline(never)]
 pub(super) fn decide_in(program: &Expr, mode: EvalTag) -> Option<Compiled> {
-    let code = if wanted(program, mode) {
+    decide_if(program, mode, wanted(program, mode))
+}
+
+/// [`decide`] for a program whose walk noted `wants` ([`Wants`], #8315): [`wanted`]'s two walks
+/// run only for what the program holds, and a program that holds neither is declined at once.
+pub(super) fn decide_noted(program: &Expr, wants: Wants) -> Option<Compiled> {
+    if !wants.defs && !wants.chains {
+        note(CallMachineEvent::Declined);
+        return None;
+    }
+    decide_if(
+        program,
+        EvalTag::Jq,
+        (wants.defs && self_recursive(program))
+            || (wants.chains && reads_alternation_slot(program)),
+    )
+}
+
+/// [`decide_in`], `wanted` already asked.
+#[cold]
+#[inline(never)]
+fn decide_if(program: &Expr, mode: EvalTag, wanted: bool) -> Option<Compiled> {
+    let code = if wanted {
         with_prelude(|prelude| compile::compile(&Interp::in_mode(prelude, mode), program).ok())
     } else {
         None

@@ -119094,6 +119094,14 @@ pub(crate) fn with_native_stack_floor_lifted<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// How far from where it was registered this thread's stack budget lets evaluation reach (half of
+/// what [`with_stack_budget`] was given), or `None` when no budget is registered: the call
+/// machine's byte budget in a process with no memory probe (#8315).
+pub(crate) fn native_stack_reach() -> Option<usize> {
+    let (origin, reach) = native_stack::budget();
+    (origin != 0).then_some(reach)
+}
+
 /// How many bytes of stack this thread may still spend before [`native_stack_exhausted`] holds,
 /// or `None` when no budget is registered (#7475). For the parser, which builds a chain of
 /// definitions in a loop and so spends no stack on its length, while every walk of the program

@@ -1573,48 +1573,69 @@ fn the_input_builtins_run_on_the_machine_as_jq_reads_7977() {
     }
 }
 
-/// #8315: a program no pin names that the machine wants is compiled once per thread, and its code
-/// kept with a copy of the program (`path_mode::DECIDED`): the same program parsed again finds it,
-/// a different one does not, and past `DECIDED_KEPT` programs the oldest is compiled again. A
-/// program the machine declines, by the compiler or by the router's rule, is remembered as
-/// declined.
+/// #8315: an unpinned call compiles the program once. [`route`] hands the code it decided to the
+/// same call's [`machine_for`] (`path_mode::JUST_DECIDED`), which takes it out; nothing is kept
+/// for a later call, so the next one compiles afresh, a program the router did not just decide is
+/// compiled for itself, and a route that declines leaves nothing behind.
 #[cfg(feature = "std")]
 #[test]
-fn an_unpinned_program_is_compiled_once_per_thread_8315() {
-    let text = |k: usize| format!("def f($n): if $n == 0 then {k} else f($n - 1) end; f(1)");
-    let first = machine_for(&program(&text(0))).expect("taken");
-    let again = machine_for(&program(&text(0))).expect("taken");
-    assert!(
-        Rc::ptr_eq(&first, &again),
-        "the same program finds its code"
-    );
-    let other = machine_for(&program(&text(1))).expect("taken");
-    assert!(!Rc::ptr_eq(&first, &other), "another program has its own");
-    for k in 1..=super::super::DECIDED_KEPT {
-        machine_for(&program(&text(k))).expect("taken");
+fn an_unpinned_call_compiles_its_program_once_8315() {
+    let left = || super::super::JUST_DECIDED.with(|slot| slot.borrow().is_some());
+    let taken = program("def f($n): if $n == 0 then 0 else f($n - 1) end; f(1)");
+    assert!(matches!(route(&taken), Route::Interpreter));
+    assert!(left(), "the route leaves its code for the run");
+    let code = machine_for(&taken).expect("taken");
+    assert!(!left(), "the run takes it out");
+    let again = machine_for(&taken).expect("taken");
+    assert!(!Rc::ptr_eq(&code, &again), "a later call compiles afresh");
+    // The code is only ever its own program's.
+    let other = program("def g($n): if $n == 0 then 1 else g($n - 1) end; g(1)");
+    assert!(matches!(route(&other), Route::Interpreter));
+    assert!(machine_for(&taken).is_some());
+    assert!(!left(), "another program's code is dropped, not handed on");
+    // Declined: by the router's rule (a `def` that does not recurse), and with no `def` at all.
+    assert!(matches!(route(&taken), Route::Interpreter));
+    for declined in ["def inc: . + 1; [1, 2] | map(inc)", "[1, 2] | map(. + 1)"] {
+        assert!(
+            matches!(route(&program(declined)), Route::Shipped),
+            "{declined}"
+        );
+        assert!(!left(), "{declined}: nothing left behind");
     }
-    let evicted = machine_for(&program(&text(0))).expect("taken");
+}
+
+/// #8315: code left in the slot by a call whose run never asked for it (an error between its
+/// route and its run, say) is never handed to a later program, even one at the same address, and
+/// even when the machine is switched on between that program's route and its run: every unpinned
+/// route empties the slot first, whatever it decides.
+#[cfg(feature = "std")]
+#[test]
+fn stale_handed_code_is_never_taken_by_a_later_program_8315() {
+    let left = || super::super::JUST_DECIDED.with(|slot| slot.borrow().is_some());
+    let taken = program("def f($n): if $n == 0 then 0 else f($n - 1) end; f(1)");
+    let later = program(". as [$a] | $a");
+    // What a call whose run never came would leave, keyed by the later program's address, as if
+    // that program had been built where the earlier one was freed.
+    let stale = machine_for(&taken).expect("taken");
+    super::super::JUST_DECIDED.with(|slot| {
+        *slot.borrow_mut() = Some((core::ptr::addr_of!(later) as usize, stale));
+    });
+    super::super::HANDED.with(|handed| handed.set(true));
+    {
+        let _off = machine_off_here();
+        let _ = route(&later);
+    }
+    assert!(!left(), "the route emptied the slot, with the machine off");
     assert!(
-        !Rc::ptr_eq(&first, &evicted),
-        "the oldest is compiled again"
+        machine_for(&later).is_none(),
+        "the later program is given no code of another's"
     );
-    // Declined by the compiler (an extension only the shipped route runs), and kept so; and a
-    // `def` that does not recurse, which the router's rule declines, kept too.
-    let kept_declined = |p: &Expr| {
-        super::super::DECIDED.with(|d| d.borrow().iter().any(|(e, c)| e == p && c.is_none()))
-    };
-    let declined = program("def f: if false then f else . end; f | key");
-    assert!(machine_for(&declined).is_none());
-    assert!(kept_declined(&declined));
-    let unwanted = program("def inc: . + 1; [1, 2] | map(inc)");
-    assert!(machine_for(&unwanted).is_none());
-    assert!(kept_declined(&unwanted));
 }
 
 /// #7977 step 5: a pinned program is decided and compiled once, as its route is pinned, and every
 /// document of the run runs that code; the pin frees it. A program that is not pinned is decided
-/// per call, its code kept per thread (#8315), and a pinned program the machine declined is not
-/// decided again. `no_std` pins nothing.
+/// per call, and a pinned program the machine declined is not decided again. `no_std` pins
+/// nothing.
 #[cfg(feature = "std")]
 #[test]
 fn a_pinned_program_keeps_its_code_for_the_run_7977() {
@@ -1626,11 +1647,10 @@ fn a_pinned_program_keeps_its_code_for_the_run_7977() {
         let again = machine_for(&taken).expect("pinned with its code");
         assert!(Rc::ptr_eq(&first, &again), "one compilation for the run");
     }
-    // Another program is decided per call, its code compiled once and kept (#8315), and leaves the
-    // pin as it is.
+    // Another program is decided afresh, per call, and leaves the pin as it is.
     let other = program("def g: if . > 0 then . - 1 | g else . end; 3 | g");
     let (a, b) = (machine_for(&other), machine_for(&other));
-    assert!(a.is_some() && b.is_some() && Rc::ptr_eq(&a.unwrap(), &b.unwrap()));
+    assert!(a.is_some() && b.is_some() && !Rc::ptr_eq(&a.unwrap(), &b.unwrap()));
     assert!(Rc::ptr_eq(
         &first,
         &machine_for(&taken).expect("still pinned")
