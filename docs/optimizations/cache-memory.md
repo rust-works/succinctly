@@ -340,6 +340,89 @@ B-tree:      B keys per node = B comparisons per cache line
    }
    ```
 
+4. **Give a large block pages of its own on macOS, and keep only a few** (#8061): macOS's allocator keeps
+   freed large blocks in a cache, resident, and a block a `realloc` moved out of is one it does not hand out
+   again. A program that built and dropped a 1M-element array once per output (`range(100) | [range(1e6)] |
+   length`) peaked at 1,964 MB on an M4 Pro where jq 1.7.1 stays near 50 MB; `heap` counted 34 MB live and
+   `vmmap` 1.9 GB in 64 `MALLOC_LARGE (empty)` regions. Linux's glibc unmaps a freed large block and stays flat.
+
+   The binary's macOS allocator (`src/large_alloc.rs`) maps every block of 8 MiB or more with `mmap`. A freed
+   one goes into a cache of at most 4 regions and 64 MiB, the least recently freed unmapped first, and the next
+   large allocation takes the smallest cached region that holds it. A growth stays in place when the region
+   holds it or the next pages can be mapped, and otherwise moves its pages with `mach_vm_remap` (no copy, never
+   resident twice). Blocks below 8 MiB go to `malloc`/`free`/`realloc` through one out-of-line call with no stack frame.
+
+   Three designs were measured on the M4 Pro (wall time from layout-seeded A/Bs; details in #8306):
+   - growing a large block by a fresh allocation and a copy fixed the issue's program but freed every old block
+     into the same cache, so a piped read, a large `sort` and a `shrink_to_fit` peaked higher (a 297 MB pipe:
+     301 to 606 MB);
+   - mapping every block of 1 MiB or more with no cache returned every page, and paid for it in fresh zero-fill
+     faults wherever large blocks churn: up to +59% wall time on a fold that allocates 1 MiB arrays;
+   - the cache with a 1 MiB threshold matched main's RSS everywhere but copied each array that grows past
+     1 MiB into its mapping (+6-8% on churn); 8 MiB keeps that churn on `malloc`.
+
+   Where a growing block crosses into a mapping, the block it leaves is freed into macOS's cache, resident. Crossing at
+   8 MiB left a 4-8 MiB block there, and single-shot programs peaked 4-10% higher (`[range(1e6)] | length` 39 to
+   43 MB). A `System` block of 2 MiB or more that grows past 4 MiB therefore moves into an 8 MiB region a step
+   early, so the block left behind is at most 4 MiB (one the system allocator's own growth frees too), the step to
+   8 MiB stays in place. A shrink stays where it is and gives the rest of its region back to the system: a block that
+   stays at 8 MiB or more unmaps it, and one cut back to 2-8 MiB maps fresh pages over it (`MAP_FIXED`), which keeps
+   the range reserved for the block's listing. A cached region taken for a smaller fresh block gives the part it does
+   not use back too: kept, a 9 MiB block taking a 64 MiB region left 55 MiB of dirty pages resident outside the
+   cache's bound (16 such rounds held 1,024 MiB more for 144 MiB live). A block about to grow into it keeps the whole
+   region, warm: given back, the issue's `range(10)` program faulted its 32 MiB arrays in afresh on every output
+   (+17% cycles). So the memory held that no block uses is the cache (at most 64 MiB) and the tails of blocks that grew
+   into a longer cached region and stopped short of its end, below 8 MiB or after growing on in place: at most 32 such
+   blocks (the length table's slots), each of at least 4 MiB in a region of at most 64 MiB, 32 × 60 MiB = 1,920 MiB in
+   the worst case. 60eda456e, before the review,
+   kept every reused region's tail, fresh block or growing, so the same bound applied to both patterns.
+   Blocks between 1 and 4 MiB that churn keep macOS's own retention, bounded by its cache.
+
+   **Pages moved by `mach_vm_remap` are invisible until touched.** After the remap and the `munmap` of the source,
+   the moved pages are resident but in no page table, so `proc_pid_rusage`'s `ri_phys_footprint`, the resident size
+   and `/usr/bin/time`'s maximum RSS all leave them out until something touches them. The call machine's memory
+   limit reads the footprint (#8064): a run whose 44 arrays grew by remap read 216 MB while holding about 570 MB and
+   finished past a 256 MiB limit unrefused (6 of 200 runs of `tests/jq_cli/i8064.rs`'s object filter; 30 of 30 with
+   every growth forced through the remap). `madvise(MADV_WILLNEED)` on the moved range enters the pages again
+   (about 130 µs per 8 MiB on an M5 Max, against 470 µs to copy them), and the refusal held in 500 of 500 runs.
+   The same blind spot would understate any peak-RSS figure taken of a remapping allocator.
+
+   **Per allocation, and the binary's layout.** Every allocation passes through the allocator, so its common path is a
+   compare and a tail call to `malloc`/`free`/`realloc`: a first version set up a stack frame for the rare paths on
+   every call (+6.6% instructions on a fold that allocates constantly). The four `GlobalAlloc` methods are also
+   `#[inline(never)]`. Inlined, their size checks went into some 16,000 drop sites (+454 KB of text), and fat LTO laid
+   the binary out so that unchanged hot code ran slower on Apple cores: `to_entries` on a 10 MB object was 14.3%
+   slower on an M4 Pro (7% more cycles on an M5 Max) at the same instruction count, with its hottest function
+   (`JsonCursor::text_position`, a rank and select over the index) byte-identical and only at another address. The
+   allocator's work was not the cost: a pass-through allocator to `System` measured as main, the allocator's own
+   switch (`SUCCINCTLY_DEBUG_PLAIN_REALLOC=1`) in the same binary was as slow, 64-byte function alignment did not
+   remove it, and inlining only some of the methods kept it (+7-11%). An A/B of the allocator against its own switch
+   therefore misses a cost of this kind; time it against a main build.
+
+   Measured on an M4 Pro at 60eda456e against main d3d490189 (wall time from a layout-seeded A/B over 4 shared
+   seeds, 95% CI; peak RSS from `/usr/bin/time -l`):
+
+   | Program                                                        | wall vs main              | peak RSS, main → this |
+   |----------------------------------------------------------------|---------------------------|-----------------------|
+   | `range(10) \| [range(1e6)] \| length`                          | −15.95 ± 0.15%            | 315 → 40 MB           |
+   | `range(100) \| [range(1e6)] \| length`                         |                           | 1,964 → 40 MB         |
+   | `yq '.[0]'` over 10 files of 40 MB                             |                           | 1,686 → 326 MB        |
+   | `reduce range(2000) as $i (0; . + ([range(40000)] \| length))` | +0.89 ± 0.57%             | 9.1 → 9.1 MB          |
+   | `jq -n 1` (startup)                                            | +0.58 ± 0.60%             | 3.1 → 3.2 MB          |
+   | `to_entries \| length`, 10 MB object                           | +1.47 ± 1.43% (A/A ±0.94) | 159 → 159 MB          |
+   | `tojson \| fromjson`, 7 MB                                     | +0.67 ± 0.49% (A/A ±0.86) | 60.5 → 60.5 MB        |
+   | `length` of a 59 MB pipe                                       |                           | 72.6 → 75.2 MB        |
+   | `length` of a 297 MB pipe                                      |                           | 73.6 → 77.1 MB        |
+   | `join(",")` of 2 million strings, 46 MB                        |                           | 355.9 → 359.2 MB      |
+   | `-s 'map(to_entries)'`, 36 MB NDJSON                           |                           | 92.7 → 96.4 MB        |
+
+   The costs taken: +3.6% to +4.8% peak RSS on programs that read one large input whole (the slurp and the two pipes
+   above) and +0.9% on the `join`, from the block left in macOS's cache where a growing array crosses into a
+   mapping; and one more call per allocation, +0.89 ± 0.57% on the fold of 1 MB arrays. `to_entries` and
+   `tojson | fromjson` read +1.47% and +0.67%, within their A/A intervals; startup, the neutral fold, `sort` and the
+   other 10 MB rows are within noise.
+   `SUCCINCTLY_DEBUG_PLAIN_REALLOC=1` turns the allocator off for an A/B.
+
 ---
 
 ## False Sharing
