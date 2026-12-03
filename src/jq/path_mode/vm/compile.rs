@@ -552,6 +552,14 @@ struct Compiler<'c, 'e> {
     code: Code,
     /// Functions still to compile, with the scope each sees.
     pending: Vec<(u32, Body<'e>, Vec<Entry<'e>>)>,
+    /// The program's `def`s no call has reached yet, by function, with the scope each sees: one
+    /// moves to [`Self::pending`] when the first call resolves to it ([`Self::reach`]), so a
+    /// `def` nothing calls is never compiled, as jq compiles only the definitions a binding
+    /// references (`block_bind_referenced`). The loader leaves such bodies behind (#8313): each
+    /// def of a module that depends on another carries forwarding stubs to the linked defs it
+    /// names (`def g: <NUL>link:<id>::g;`), and the link run keeps only the defs some reached
+    /// body names, so the stubs of a def the program never calls name nothing.
+    deferred: BTreeMap<u32, (Body<'e>, Vec<Entry<'e>>)>,
     /// The prelude definitions compiled so far, by name, arity and the loop name their nested
     /// definitions take when it is not their own (`range/3`'s `while`).
     prelude: BTreeMap<(&'e str, usize, Option<&'static str>), u32>,
@@ -706,6 +714,7 @@ fn compile_pass<'e>(
             },
         },
         pending: Vec::new(),
+        deferred: BTreeMap::new(),
         prelude: BTreeMap::new(),
         cur: 0,
         scope: Vec::new(),
@@ -1723,6 +1732,14 @@ impl<'e> Compiler<'_, 'e> {
         })
     }
 
+    /// Queue the program's `def` `func` for compiling, if no call has reached it before
+    /// ([`Self::deferred`]).
+    fn reach(&mut self, func: u32) {
+        if let Some((body, scope)) = self.deferred.remove(&func) {
+            self.pending.push((func, body, scope));
+        }
+    }
+
     fn find_func(&self, name: &str, arity: usize) -> Option<Entry<'e>> {
         self.scope
             .iter()
@@ -2675,8 +2692,8 @@ impl<'e> Compiler<'_, 'e> {
                 let f = self.new_func(name, params.len(), depth, Self::value_modes(params, body));
                 self.scope
                     .push(Entry::Def(name, params.len(), f, Some(self.cur)));
-                self.pending
-                    .push((f, Body::Def(params, body), self.scope.clone()));
+                self.deferred
+                    .insert(f, (Body::Def(params, body), self.scope.clone()));
                 self.expr(then)?;
                 self.scope.pop();
             }
@@ -2686,6 +2703,7 @@ impl<'e> Compiler<'_, 'e> {
                 builtin_fallback,
             } => match self.find_func(name, args.len()) {
                 Some(Entry::Def(_, _, func, owner)) => {
+                    self.reach(func);
                     let level = owner.map_or(NO_LEVEL, |o| self.level(o));
                     let args: Vec<&'e Expr> = args.iter().collect();
                     self.call_func(Callee::Def { func, level }, func, &args)?;
