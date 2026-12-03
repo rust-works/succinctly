@@ -2836,7 +2836,8 @@ pub(crate) fn run_program_over(
     // its index; an unpinned one (an in-process caller) reads every document so, so that a node it
     // answers is a node of the document, which the library's entries hand back borrowed, as the
     // shipped route does (#8315).
-    let least = if pinned_route(program).is_some() {
+    let pinned = pinned_route(program).is_some();
+    let least = if pinned {
         DOCUMENT_NODES_LEAST.load(core::sync::atomic::Ordering::Relaxed)
     } else {
         0
@@ -2857,7 +2858,9 @@ pub(crate) fn run_program_over(
         // An unpinned run reads through the index however much it reads ([`read_limit`]): one
         // that switched to the materialized document would answer its nodes as owned values.
         {
-            let _unpinned = UnpinnedRun::enter(least == 0);
+            // Whether the route is pinned, not the threshold: a pinned run at
+            // `SUCCINCTLY_DEBUG_CALL_MACHINE_DOCUMENT_NODES=0` still switches.
+            let _unpinned = UnpinnedRun::enter(!pinned);
             doc.begin();
         }
         let mut restart = false;
