@@ -36,12 +36,13 @@ enum Arm {
     Off,
 }
 
-/// Where the machine arm's answer comes from: the machine itself, or the shipped route, the
-/// document given back to it.
+/// Where the machine arm's answer comes from: the machine itself, the shipped route, the document
+/// given back to it, or the shipped route, the program declined.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Route {
     Machine,
     GivenBack,
+    Declined,
 }
 
 /// What one run printed: `(stdout, stderr, exit, decisions, documents)`, the last two the decision
@@ -121,8 +122,8 @@ fn write_files(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Check each row on the three arms against the shipped route's answer, the machine arms taken,
-/// each document read through the index, and given back or not as the row says.
+/// Check each row on the three arms against the shipped route's answer, the machine arms taken
+/// (each document read through the index, and given back or not as the row says) or declined.
 fn check(rows: &[Row<'_>]) -> Result<()> {
     let dir = tempfile::tempdir()?;
     write_files(dir.path())?;
@@ -137,6 +138,11 @@ fn check(rows: &[Row<'_>]) -> Result<()> {
             );
             if arm == Arm::Off {
                 assert!(decisions.is_empty(), "{arm:?}: {program}: {decisions:?}");
+                continue;
+            }
+            if route == Route::Declined {
+                assert_eq!(decisions, ["declined"], "{arm:?}: {program}");
+                assert!(documents.is_empty(), "{arm:?}: {program}: {documents:?}");
                 continue;
             }
             assert_eq!(decisions, ["taken"], "{arm:?}: {program}");
@@ -203,22 +209,32 @@ fn every_kind_of_input_is_read_through_its_index_8314() -> Result<()> {
     ])
 }
 
-/// A value the program built, a variable, a fold's state and a builtin the shipped route runs
-/// natively (`recurse(f; cond)`, which hands on each output at a root of its own there) hold their
-/// positions there otherwise than the nodes the machine holds: the machine gives the document back,
-/// and the shipped route answers.
+/// A value the program built that a call of a recursive `def` hands on, and a builtin the shipped
+/// route runs natively (`recurse(f; cond)`, which hands on each output at a root of its own there),
+/// hold their positions there otherwise than the nodes the machine holds: the machine gives the
+/// document back once a leaf reads an extension over such a value, and the shipped route answers.
 #[test]
 fn a_position_the_machine_does_not_carry_goes_back_to_the_shipped_route_8314() -> Result<()> {
     check(&[
-        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a | recurse(.b?; . != null) | r(0) | [line, key, path]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[1,[]]\n[1,[]]\n[1,[]]\n", "", 0, Route::GivenBack),
         (&[], "def r(n): if n <= 0 then . else r(n - 1) end; {a: {b: 1}} | .a | r(1) | .b | [key, path]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[\"b\",[\"a\",\"b\"]]\n", "", 0, Route::GivenBack),
         (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a.b | tojson | r(1) | [key, path]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[[]]\n", "", 0, Route::GivenBack),
         (&[], "def r(n): if n <= 0 then . else r(n - 1) end; [.x[]] | .[1] | r(1) | [key, path, line]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[1,[\"x\",1],1]\n", "", 0, Route::GivenBack),
-        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a as $v | r(1) | $v | [key, path, line]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[\"a\",[\"a\"],1]\n", "", 0, Route::GivenBack),
-        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a | recurse(.b? | r(0); . != null) | [line, key, path]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[0,\"a\",[\"a\"]]\n[0,\"a\",[\"a\"]]\n[0,\"a\",[\"a\"]]\n", "", 0, Route::GivenBack),
-        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a | reduce 1 as $i (.; r(1)) | [line, key, path]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[0,\"a\",[\"a\"]]\n", "", 0, Route::GivenBack),
         (&["-n"], "def r(n): if n <= 0 then . else r(n - 1) end; [1, [2]] | r(1) | .[1] | [key, path, line]", "", "[1,[1],1]\n", "", 0, Route::GivenBack),
-        (&["-n"], "def r(n): if n <= 0 then . else r(n - 1) end; r(1) | {a: 1} | .a | at_offset(0)", "", "", "jq: error (at <unknown>): at_offset requires document cursor context\n", 5, Route::GivenBack),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a | recurse(.b?; . != null) | r(0) | [line, key, path]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[1,[]]\n[1,[]]\n[1,[]]\n", "", 0, Route::GivenBack),
+    ])
+}
+
+/// A program that hands a leaf reading an extension a value the code just built (a constructor, a
+/// literal, a fold's state, a prelude loop's output, a variable), or that reads a variable's
+/// position, would give every document back once it reached that leaf: the machine declines it,
+/// and the shipped route runs it from the start, with no work done twice.
+#[test]
+fn a_leaf_that_would_give_every_document_back_is_declined_8314() -> Result<()> {
+    check(&[
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a as $v | r(1) | $v | [key, path, line]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[\"a\",[\"a\"],1]\n", "", 0, Route::Declined),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a | recurse(.b? | r(0); . != null) | [line, key, path]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[0,\"a\",[\"a\"]]\n[0,\"a\",[\"a\"]]\n[0,\"a\",[\"a\"]]\n", "", 0, Route::Declined),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a | reduce 1 as $i (.; r(1)) | [line, key, path]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[0,\"a\",[\"a\"]]\n", "", 0, Route::Declined),
+        (&["-n"], "def r(n): if n <= 0 then . else r(n - 1) end; r(1) | {a: 1} | .a | at_offset(0)", "", "", "jq: error (at <unknown>): at_offset requires document cursor context\n", 5, Route::Declined),
     ])
 }
 
