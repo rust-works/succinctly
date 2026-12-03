@@ -10,7 +10,7 @@ use alloc::collections::BTreeSet;
 use proptest::prelude::*;
 
 /// Every instruction, by [`compile::insn_name`].
-const INSTRUCTIONS: [&str; 55] = [
+const INSTRUCTIONS: [&str; 57] = [
     "Dup",
     "DupN",
     "Pop",
@@ -49,6 +49,9 @@ const INSTRUCTIONS: [&str; 55] = [
     "ToBool",
     "Not",
     "Negate",
+    // A value where the shipped route holds no node, in a program with an extension (#8314).
+    "Own",
+    "OwnSlot",
     "Index",
     "IndexK",
     "Insert",
@@ -71,6 +74,12 @@ const INSTRUCTIONS: [&str; 55] = [
 
 /// Programs that between them compile to every instruction, with jq's outputs.
 const INSTRUCTION_ROWS: &[(&str, &[&str])] = &[
+    // A program that reads an extension (#8314, here in a `def` it never calls) takes its
+    // program's own `label` body and its variables' values as values: `Own`, `OwnSlot`.
+    (
+        "def k: key; def r($n): if $n <= 0 then . else r($n - 1) end; 5 as $x | [label $l | r(1) | $x]",
+        &["[5]"],
+    ),
     // `|=` compiled in place (#8248): `ChainPaths` takes a static chain's paths, `GetPath` reads
     // each path's value.
     (
@@ -4828,7 +4837,7 @@ fn over_document(filter: &str, text: &str) -> Option<Answer> {
         Some(super::super::super::eval_generic::with_json_document(
             text,
             |doc| {
-                doc.begin();
+                doc.begin(false);
                 let mut outputs = Vec::new();
                 let mut vm: Vm<'_, '_, DocVal> =
                     Vm::with_spare(&it, &code, SHIPPED, Spare::default(), Some(doc));
@@ -5165,7 +5174,7 @@ fn a_node_promoted_twice_is_shared_7977() {
         let code = compile::compile(&it, &program).expect("compiles");
         let text = r#"{"a":[1,2],"b":{"c":[3,4],"d":"x"},"e":[5]}"#;
         super::super::super::eval_generic::with_json_document(text, |doc| {
-            doc.begin();
+            doc.begin(false);
             let vm: Vm<'_, '_, DocVal> =
                 Vm::with_spare(&it, &code, SHIPPED, Spare::default(), Some(doc));
             let root = doc.root();
