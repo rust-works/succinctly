@@ -754,6 +754,27 @@ fn extension_gates(it: &Interp<'_>, program: &Expr) -> C {
     Ok(())
 }
 
+/// Whether the shipped route hands on the outputs of the prelude builtin `b`, called with `args`,
+/// at positions other than the nodes the machine's code for it hands on (#8314): one whose argument
+/// calls a `def` or holds what only the machine runs (`select(f(1))`, `map(f)`: the shipped route
+/// runs it over the value of its input), `recurse(f)` but for `recurse(.[]?)` (`..`),
+/// `recurse(f; cond)` and `abs` (it re-reads each output from a document of its own, at its root).
+/// Measured against `SUCCINCTLY_CALL_MACHINE=0` over each builtin with call-free arguments: the
+/// type filters, `select`, `first`, `last`, `nth`, `limit`, `map`, `add`, `to_entries` and the rest
+/// hand on what the machine's code does.
+fn detaches(b: &Builtin, args: &[&Expr]) -> bool {
+    use Builtin as B;
+    args.iter()
+        .any(|arg| any_subexpr(arg, &mut needs_the_machine))
+        || match b {
+            B::RecurseF(f) => {
+                !matches!(&**f, Expr::Optional(inner) if matches!(**inner, Expr::Iterate))
+            }
+            B::RecurseCond(..) | B::Abs => true,
+            _ => false,
+        }
+}
+
 /// Whether the leaf `e` can read where `$name`'s value stands (#8314): `$name` appears other than
 /// as a value an operator, a constructor, an interpolation, an index or a position builtin's
 /// argument consumes, where only the value counts (`$n + 1`, `[$x]`, `"\($x)"`, `.[$k]`,
@@ -3109,9 +3130,9 @@ impl<'e> Compiler<'_, 'e> {
             }
             Expr::Builtin(b) => match prelude_call(b) {
                 Some((name, args)) => {
-                    // The shipped route's own builtins (`select`, `recurse`, `map`, ...) run over
-                    // the value of their input, or place it otherwise (#8314).
-                    self.detach();
+                    if detaches(b, &args) {
+                        self.detach();
+                    }
                     self.prelude_call(name, &args)?;
                 }
                 None if constructs(e, self.tracks) => self.c_call(b)?,
