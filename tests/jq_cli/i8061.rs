@@ -1,5 +1,6 @@
-//! #8061: on macOS the binary maps a block of 1 MiB or more with pages of its own, which go back to
-//! the system when it is freed, instead of into the system allocator's cache of freed large blocks,
+//! #8061: on macOS the binary maps a block of 8 MiB or more with pages of its own, which go back to
+//! the system when it is freed (a few are kept for reuse), instead of into the system allocator's
+//! cache of freed large blocks,
 //! so a program that builds and drops a large array once per output no longer grows by one array
 //! per output. Peak RSS is read from `/usr/bin/time -l`. The ceiling has room for a debug build;
 //! without the allocator (`SUCCINCTLY_DEBUG_PLAIN_REALLOC=1`) the same run kept about 31 MB per
