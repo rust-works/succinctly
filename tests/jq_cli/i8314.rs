@@ -155,10 +155,13 @@ fn check(rows: &[Row<'_>]) -> Result<()> {
 }
 
 /// Each extension, read on a node a recursive `def` hands on: the shipped evaluator answers it
-/// over the node, on the machine.
+/// over the node, on the machine. A call-free prelude builtin (a type filter, `select`, `first`,
+/// `last`) hands on its nodes there.
 #[test]
 fn each_extension_reads_the_node_it_is_handed_on_the_machine_8314() -> Result<()> {
     check(&[
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .. | objects | select(has(\"c\")) | r(1) | [key, path]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[\"b\",[\"a\",\"b\",\"b\"]]\n", "", 0, Route::Machine),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .x | first(.[]), last(.[]) | r(1) | [key, path, line]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[0,[\"x\",0],1]\n[1,[\"x\",1],1]\n", "", 0, Route::Machine),
         (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a.b | r(2) | key", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "\"b\"\n", "", 0, Route::Machine),
         (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .x[1][1] | r(2) | key", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "1\n", "", 0, Route::Machine),
         (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a.b | r(2) | parent", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "{\"b\":{\"b\":{\"c\":3}}}\n", "", 0, Route::Machine),
@@ -201,11 +204,13 @@ fn every_kind_of_input_is_read_through_its_index_8314() -> Result<()> {
 }
 
 /// A value the program built, a variable, a fold's state and a builtin the shipped route runs
-/// natively hold their positions there otherwise than the nodes the machine holds: the machine
-/// gives the document back, and the shipped route answers.
+/// natively (`recurse(f; cond)`, which hands on each output at a root of its own there) hold their
+/// positions there otherwise than the nodes the machine holds: the machine gives the document back,
+/// and the shipped route answers.
 #[test]
 fn a_position_the_machine_does_not_carry_goes_back_to_the_shipped_route_8314() -> Result<()> {
     check(&[
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a | recurse(.b?; . != null) | r(0) | [line, key, path]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[1,[]]\n[1,[]]\n[1,[]]\n", "", 0, Route::GivenBack),
         (&[], "def r(n): if n <= 0 then . else r(n - 1) end; {a: {b: 1}} | .a | r(1) | .b | [key, path]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[\"b\",[\"a\",\"b\"]]\n", "", 0, Route::GivenBack),
         (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a.b | tojson | r(1) | [key, path]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[[]]\n", "", 0, Route::GivenBack),
         (&[], "def r(n): if n <= 0 then . else r(n - 1) end; [.x[]] | .[1] | r(1) | [key, path, line]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[1,[\"x\",1],1]\n", "", 0, Route::GivenBack),
