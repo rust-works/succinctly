@@ -42904,6 +42904,18 @@ fn count_elements<W: Clone + AsRef<[u64]>>(
 /// turns it off for the process, and such a program then runs on this evaluator, which refuses a
 /// recursion past its native-stack floor with `f/1 exceeded maximum recursion depth`.
 ///
+/// The machine reads the document through its index, so a node of the document that such a
+/// program answers comes back borrowed (`One`, `Many`), as on the shipped route. There are two
+/// exceptions, where the run materializes the document and every output is an owned value
+/// (`Owned`, `ManyOwned`):
+/// - the program reaches a path form the machine runs itself: `path(f)`, `paths`, `paths(f)`,
+///   `leaf_paths`, `getpath`, `del`, `pick`, `tostream`, or an assignment (`=`, `|=`, `+=` and the
+///   other arithmetic updates, `//=`);
+/// - the run reads the input as a whole value before its first output (an operator over the input
+///   itself, `. == {}`), and so goes on over the materialized document.
+///
+/// [`eval_lenient`], whose result can only borrow, declines the machine.
+///
 /// [`set_call_machine`]: super::set_call_machine
 ///
 /// # Other entry points
@@ -43102,7 +43114,18 @@ pub fn eval_full<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     cursor: JsonCursor<'a, W>,
 ) -> QueryResult<'a, W> {
     if S::TAG == EvalTag::Jq && !matches!(expr, Expr::Identity) {
+        let _handed = super::path_mode::handed_scope();
         match super::path_mode::route(expr) {
+            // A program the call machine takes runs over the document read through its index, so a
+            // node it answers comes back borrowed, as on the shipped route (#8315).
+            super::path_mode::Route::Interpreter if super::path_mode::machine_handed(expr) => {
+                return match generic_to_query_result::<W, S>(
+                    super::eval_generic::machine_over_collect(expr, cursor),
+                ) {
+                    QueryResult::OneCursor(c) => QueryResult::One(c.value()),
+                    other => other,
+                };
+            }
             super::path_mode::Route::Interpreter => {
                 return match super::eval_generic::to_owned_cursor::<S, _>(&cursor) {
                     Ok(input) => path_mode_query(expr, input),
@@ -43203,7 +43226,9 @@ pub fn eval_lenient<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             _ => None,
         }
     }
-    match eval::<W, S>(expr, cursor) {
+    // The call machine declines a program whose run would answer the document's nodes as owned
+    // values, which this result cannot carry (#8315).
+    match super::path_mode::with_nodes_only(|| eval::<W, S>(expr, cursor)) {
         QueryResult::One(v) => vec![v],
         QueryResult::OneCursor(c) => vec![c.value()],
         QueryResult::Many(vs) => vs,
@@ -43259,6 +43284,7 @@ pub fn eval_owned_with_file_index<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>
     // #5223: a jq program with a path target the shipped walkers cannot take
     // natively runs whole through the path-mode interpreter.
     if S::TAG == EvalTag::Jq {
+        let _handed = super::path_mode::handed_scope();
         match super::path_mode::route(expr) {
             super::path_mode::Route::Interpreter => return path_mode_query(expr, input.clone()),
             super::path_mode::Route::Refused(e) => return QueryResult::Error(e),

@@ -1630,6 +1630,11 @@ fn route_walked(
     if extension.is_none() && vm::switched_on() {
         *machine = vm::decide_noted(program, wants).map(Rc::new);
         if unpinned {
+            // An entry whose result cannot hold an owned value (`eval_lenient`) declines the
+            // machine, whose run can answer the document's nodes as owned values (#8315).
+            if nodes_only() {
+                *machine = None;
+            }
             hand_to_run(program, machine.as_ref());
         }
         if machine.is_some() {
@@ -1794,6 +1799,85 @@ fn hand_to_run(program: &Expr, code: Option<&Rc<vm::Compiled>>) {
     }
     #[cfg(not(feature = "std"))]
     let _ = (program, code);
+}
+
+/// Empties [`JUST_DECIDED`] when it drops. Every evaluator entry that asks [`route`] holds one for
+/// the call, so code the route left for a run the entry never reached (the document failed to
+/// materialize, say) is not held after the call (#8315).
+#[must_use = "the slot is emptied when the scope drops"]
+pub(crate) struct HandedScope(());
+
+impl Drop for HandedScope {
+    #[inline]
+    fn drop(&mut self) {
+        clear_handed_code();
+    }
+}
+
+/// A [`HandedScope`] for the call about to ask [`route`].
+#[inline]
+pub(crate) fn handed_scope() -> HandedScope {
+    HandedScope(())
+}
+
+/// Whether [`route`] just handed code for `program` to its run ([`JUST_DECIDED`]): the call
+/// machine takes it, and the run reads the document through its index wherever the code can
+/// (#8315).
+pub(crate) fn machine_handed(program: &Expr) -> bool {
+    #[cfg(feature = "std")]
+    {
+        HANDED.with(Cell::get)
+            && JUST_DECIDED.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .is_some_and(|(key, _)| *key == program as *const Expr as usize)
+            })
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        let _ = program;
+        false
+    }
+}
+
+#[cfg(feature = "std")]
+std::thread_local! {
+    /// Whether the evaluation on this thread answers only values it can borrow from the document
+    /// ([`with_nodes_only`]).
+    static NODES_ONLY: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether [`with_nodes_only`] is in force on this thread.
+fn nodes_only() -> bool {
+    #[cfg(feature = "std")]
+    {
+        NODES_ONLY.with(Cell::get)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        false
+    }
+}
+
+/// Run `f` with the call machine declining every program on this thread, for an entry whose result
+/// can only borrow from the document (`eval_lenient`, #8315). A run of the machine answers a node
+/// of the document as an owned value where it materializes the document (a program that reaches a
+/// path form the machine runs itself, or that materializes the document's root before its first
+/// output), and such an entry would lose it; the shipped route answers it borrowed.
+pub(crate) fn with_nodes_only<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(feature = "std")]
+    {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                NODES_ONLY.with(|on| on.set(self.0));
+            }
+        }
+        let _restore = Restore(NODES_ONLY.with(|on| on.replace(true)));
+        f()
+    }
+    #[cfg(not(feature = "std"))]
+    f()
 }
 
 /// Empty [`JUST_DECIDED`] if it holds code, as every unpinned [`route`] does first.
@@ -2301,6 +2385,7 @@ fn ignores_input(handler: &Expr) -> bool {
 /// does not run is refused: the CLI reports this message once, as a compile
 /// error, before any input is read.
 pub fn refusal(program: &Expr) -> Option<String> {
+    let _handed = handed_scope();
     match route_unpinned(program) {
         Route::Refused(error) => Some(error.message),
         Route::Interpreter | Route::Shipped => None,
@@ -2660,9 +2745,28 @@ pub(crate) fn note_switched() {
 
 /// The reads a run over a document of `nodes` nodes makes through its index before it
 /// materializes the root ([`READ_PERMILLE`]).
+///
+/// A run whose route is not pinned (an in-process caller's) reads through the index whatever it
+/// reads, and never switches to the materialized document (#8315): a switched run answers the
+/// document's nodes as owned values, where the library's entries hand a node back borrowed, as the
+/// shipped route does. `no_std` pins nothing, so every run there is such a run.
 pub(crate) fn read_limit(nodes: usize) -> usize {
+    #[cfg(feature = "std")]
+    let unpinned = UNPINNED_RUN.with(Cell::get);
+    #[cfg(not(feature = "std"))]
+    let unpinned = true;
+    if unpinned {
+        return usize::MAX;
+    }
     let permille = READ_PERMILLE_SET.load(core::sync::atomic::Ordering::Relaxed);
     nodes.saturating_mul(permille) / 1000
+}
+
+#[cfg(feature = "std")]
+std::thread_local! {
+    /// Whether the run over a document starting on this thread is unpinned ([`read_limit`]), set
+    /// by [`run_program_over`] around the document's `begin`.
+    static UNPINNED_RUN: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Run `program` on the document `doc` reads through its index, a program [`route`] gives
@@ -2686,12 +2790,21 @@ pub(crate) fn run_program_over(
     } else {
         None
     };
-    let least = DOCUMENT_NODES_LEAST.load(core::sync::atomic::Ordering::Relaxed);
+    // A run whose route is pinned (the CLI) reads a document of [`DOCUMENT_NODES`] or more through
+    // its index; an unpinned one (an in-process caller) reads every document so, so that a node it
+    // answers is a node of the document, which the library's entries hand back borrowed, as the
+    // shipped route does (#8315).
+    let least = if pinned_route(program).is_some() {
+        DOCUMENT_NODES_LEAST.load(core::sync::atomic::Ordering::Relaxed)
+    } else {
+        0
+    };
     // Counted only for a program that would read the document, and only when its length does not
     // already say it is small: each count is a match of the root's parenthesis, paid per NDJSON
     // record before #8288.
     let reads = machine.as_ref().filter(|m| {
-        m.reads_documents() && !doc.small(least) && doc.nodes().is_some_and(|n| n >= least)
+        m.reads_documents()
+            && (least == 0 || !doc.small(least) && doc.nodes().is_some_and(|n| n >= least))
     });
     if let Some(machine) = reads {
         // Nothing of the document is the run's to keep, the caller holding its text and index,
@@ -2699,7 +2812,13 @@ pub(crate) fn run_program_over(
         #[cfg(feature = "std")]
         let keep = kept_document::requested();
         vm::note(CallMachineEvent::OverDocument);
+        // An unpinned run reads through the index however much it reads ([`read_limit`]): one
+        // that switched to the materialized document would answer its nodes as owned values.
+        #[cfg(feature = "std")]
+        UNPINNED_RUN.with(|on| on.set(least == 0));
         doc.begin();
+        #[cfg(feature = "std")]
+        UNPINNED_RUN.with(|on| on.set(false));
         let mut restart = false;
         let control = with_prelude(|prelude| {
             let interp = Interp::new(prelude);

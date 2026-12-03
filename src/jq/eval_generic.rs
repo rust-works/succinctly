@@ -11766,6 +11766,7 @@ fn eval_using_unscoped<S: EvalSemantics, V: DocumentValue>(
 ) -> GenericResult<V> {
     // #5223: as [`eval_with_cursor_unscoped`].
     if S::TAG == EvalTag::Jq {
+        let _handed = super::path_mode::handed_scope();
         match super::path_mode::route(expr) {
             Route::Interpreter => {
                 let owned = owned_or_err!(to_owned_with_cursor::<_, S>(&value, None));
@@ -15529,6 +15530,7 @@ fn eval_with_cursor_unscoped<S: EvalSemantics, C: DocumentCursor>(
     // (a lone surrogate, or nesting past the materializer's 256 levels) raises
     // the decode error, as jq rejects that document when it parses it (#5233).
     if S::TAG == EvalTag::Jq {
+        let _handed = super::path_mode::handed_scope();
         match super::path_mode::route(expr) {
             Route::Interpreter => return machine_over_collect(expr, cursor),
             Route::Refused(e) => return GenericResult::Error(e),
@@ -16396,7 +16398,10 @@ fn machine_over_yq<S: EvalSemantics, C: DocumentCursor>(
 
 /// [`machine_over`] collected, as [`path_mode_collect`] collects a run over an owned input: the
 /// nodes as cursors while every output is one, else every output owned.
-fn machine_over_collect<C: DocumentCursor>(expr: &Expr, cursor: C) -> GenericResult<C::Value> {
+pub(crate) fn machine_over_collect<C: DocumentCursor>(
+    expr: &Expr,
+    cursor: C,
+) -> GenericResult<C::Value> {
     let mut outputs: Vec<GenericResult<C::Value>> = Vec::new();
     let control = machine_over(expr, cursor, &mut |v| {
         outputs.push(v);
@@ -16650,6 +16655,7 @@ fn eval_each_owned_input_in(
     decline_to_cursor: bool,
 ) -> OwnedInput {
     with_anchor_scope::<JqSemantics, _>(expr, || {
+        let _handed = super::path_mode::handed_scope();
         match super::path_mode::route(expr) {
             Route::Interpreter => {
                 return OwnedInput::Answered(super::path_mode::run_program(
@@ -16698,6 +16704,7 @@ fn eval_each_with_cursor_unscoped<S: EvalSemantics, C: DocumentCursor>(
 ) -> Option<Control> {
     // #5223: as [`eval_with_cursor_unscoped`], each output streamed.
     if S::TAG == EvalTag::Jq {
+        let _handed = super::path_mode::handed_scope();
         match super::path_mode::route(expr) {
             Route::Interpreter => return machine_over(expr, cursor, on_value),
             Route::Refused(e) => return Some(Control::Error(e)),

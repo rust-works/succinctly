@@ -226,6 +226,19 @@ fn memory_probe() -> Option<MemoryProbe> {
     }
 }
 
+/// Whether a caller installed a probe or a source for one ([`set_memory_probe`],
+/// [`set_memory_probe_source`]), made or not.
+fn probe_installed() -> bool {
+    #[cfg(feature = "std")]
+    {
+        PROBE.get().is_some() || PROBE_SOURCE.get().is_some()
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        false
+    }
+}
+
 /// Whether a source was installed and the probe is not made yet ([`Limits::lazy`]).
 fn probe_pending() -> bool {
     #[cfg(feature = "std")]
@@ -1404,7 +1417,10 @@ pub(super) fn run<'e>(
 fn run_limits() -> Limits {
     let memory = memory_probe();
     let pending = probe_pending();
-    let bytes = if memory.is_some() || pending {
+    // Whether a caller installed a probe or its source, not whether one was made: a source that
+    // makes none (where the process's memory cannot be read) leaves the budget as it was, so it
+    // does not change between the runs of one process.
+    let bytes = if probe_installed() {
         BUDGET
     } else {
         super::super::eval::native_stack_reach().map_or(BUDGET, |reach| reach.min(BUDGET))

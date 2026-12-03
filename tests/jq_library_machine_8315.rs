@@ -1,7 +1,12 @@
 //! #8315: the call machine is on by default in the library. These pin what an in-process caller
 //! gets from it that the CLI's pinned route does not exercise: each call compiles its own program
 //! (no answer from another program's code, nothing kept between calls), and a thread on which the
-//! caller registered a stack budget bounds the machine's state by it.
+//! caller registered a stack budget bounds the machine's state by it; a node a recursive program
+//! answers comes back borrowed through every entry, as on the shipped route; and nothing is held
+//! after a call that fails before its run.
+//!
+//! Tests that switch the machine off take [`SWITCH`] for their whole body, and so does every other
+//! test here: the switch is process-wide.
 //!
 //! The answers to the `$d` programs were captured from `/usr/bin/jq` (1.7.1, macOS arm64) with
 //! `--argjson d`. Memory is counted by a global allocator gated to the calling thread, so the
@@ -9,9 +14,12 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::sync::Mutex;
 
+use succinctly::jq::eval_generic::{eval_with_cursor_using, GenericResult};
 use succinctly::jq::{
-    eval, parse, parse_plain, substitute_named_args, JqSemantics, OwnedValue, QueryResult,
+    eval, eval_full, eval_lenient, parse, parse_plain, set_call_machine, substitute_named_args,
+    JqSemantics, OwnedValue, QueryResult,
 };
 use succinctly::json::JsonIndex;
 
@@ -19,6 +27,16 @@ thread_local! {
     // `(live, peak)` in bytes while this thread is counting, `None` otherwise. Const-initialized
     // with no destructor, so reading it from inside the allocator never allocates.
     static LIVE: Cell<Option<(i64, i64)>> = const { Cell::new(None) };
+}
+
+/// Held by every test in this file: one of them switches the machine off for a while.
+static SWITCH: Mutex<()> = Mutex::new(());
+
+/// [`SWITCH`], whatever an earlier test's panic left it as.
+fn switch() -> std::sync::MutexGuard<'static, ()> {
+    SWITCH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 struct Counting;
@@ -103,6 +121,7 @@ fn with_d(text: &str, d: &str) -> succinctly::jq::Expr {
 /// when run one after the other on one thread: a call never runs another program's code.
 #[test]
 fn each_call_runs_its_own_program_8315() {
+    let _switch = switch();
     let rows: &[(&str, &str, &str)] = &[
         (
             "$d as {a: $x, ($x): $v} ?// $z | [$x, $v, $z, $d]",
@@ -158,6 +177,7 @@ fn each_call_runs_its_own_program_8315() {
 /// allocator's own words.
 #[test]
 fn a_call_keeps_nothing_after_it_returns_8315() {
+    let _switch = switch();
     let values: Vec<_> = (0..5)
         .map(|k| {
             let d = format!("[{k},{}]", vec!["1"; 200_000].join(","));
@@ -191,6 +211,7 @@ fn a_call_keeps_nothing_after_it_returns_8315() {
 #[cfg(feature = "std")]
 #[test]
 fn a_registered_stack_budget_bounds_the_machine_8315() {
+    let _switch = switch();
     const STACK: usize = 64 * 1024 * 1024;
     let (message, peak) = std::thread::Builder::new()
         .stack_size(STACK)
@@ -213,4 +234,155 @@ fn a_registered_stack_budget_bounds_the_machine_8315() {
         peak <= STACK as i64,
         "{peak} bytes at the peak, past the thread's stack"
     );
+}
+
+/// A borrowed value as an owned one.
+fn owned(v: &succinctly::json::StandardJson<'_, Vec<u64>>) -> OwnedValue {
+    succinctly::jq::eval_generic::to_owned::<JqSemantics, _>(v).expect("decodes")
+}
+
+/// How an entry answered: each output as JSON, and whether every output came back borrowed (a
+/// node of the document) rather than owned.
+type Answer = (Vec<String>, bool);
+
+fn from_query(result: QueryResult<'_, Vec<u64>>) -> Answer {
+    match result {
+        QueryResult::One(v) => (vec![owned(&v).to_json()], true),
+        QueryResult::OneCursor(c) => {
+            let v = c.value();
+            (vec![owned(&v).to_json()], true)
+        }
+        QueryResult::Many(vs) => (vs.iter().map(|v| owned(v).to_json()).collect(), true),
+        QueryResult::Owned(v) => (vec![v.to_json()], false),
+        QueryResult::ManyOwned(vs) => (vs.iter().map(OwnedValue::to_json).collect(), false),
+        QueryResult::None => (Vec::new(), true),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// `program` over `json` through `eval`, `eval_with_cursor_using`, `eval_full` and
+/// `eval_lenient`, in that order.
+fn through_every_entry(program: &str, json: &[u8]) -> [Answer; 4] {
+    let expr = parse(program).expect("parses");
+    let index = JsonIndex::build(json);
+    let generic = match eval_with_cursor_using::<JqSemantics, _>(&expr, index.root(json)) {
+        GenericResult::One(v) => (vec![owned(&v).to_json()], true),
+        GenericResult::OneCursor(c) => (vec![owned(&c.value()).to_json()], true),
+        GenericResult::Many(vs) => (vs.iter().map(|v| owned(v).to_json()).collect(), true),
+        GenericResult::ManyCursor(cs) => (
+            cs.iter().map(|c| owned(&c.value()).to_json()).collect(),
+            true,
+        ),
+        GenericResult::Owned(v) => (vec![v.to_json()], false),
+        GenericResult::ManyOwned(vs) => (vs.iter().map(OwnedValue::to_json).collect(), false),
+        other => panic!("{other:?}"),
+    };
+    let lenient = eval_lenient::<Vec<u64>, JqSemantics>(&expr, index.root(json))
+        .iter()
+        .map(|v| owned(v).to_json())
+        .collect();
+    [
+        from_query(eval::<Vec<u64>, JqSemantics>(&expr, index.root(json))),
+        generic,
+        from_query(eval_full::<Vec<u64>, JqSemantics>(&expr, index.root(json))),
+        (lenient, true),
+    ]
+}
+
+/// A recursive program that answers nodes of the document answers them as the shipped route does,
+/// borrowed, through every entry, with the machine on and off: the machine reads a document of
+/// any size through its index for a call that pins no route, and never switches to the
+/// materialized document, so a node it answers stays a node. `eval_lenient`, whose result can only
+/// borrow, lost every such output when the machine materialized the document; it now declines the
+/// machine, and answers as before. A program that reaches a path form the machine runs itself
+/// still materializes the document: there the other entries answer owned values on the machine
+/// (`eval`'s documented exception). Every answer is jq 1.7.1's.
+/// `std` only: without thread-locals `eval_full` cannot tell the machine took the program, and
+/// `eval_lenient` cannot decline it (ADR-0032's #8315 amendment).
+#[cfg(feature = "std")]
+#[test]
+fn a_recursive_program_answers_the_documents_nodes_through_every_entry_8315() {
+    let _switch = switch();
+    let rows: &[(&str, &str, &[&str], bool)] = &[
+        (
+            r#"def f: if type == "object" then .a | f else . end; f"#,
+            r#"{"a":{"a":"x"}}"#,
+            &[r#""x""#],
+            true,
+        ),
+        (
+            r#"def f: if type == "array" then .[] | f else . end; f"#,
+            r#"[[1,"s"],[[true]]]"#,
+            &["1", r#""s""#, "true"],
+            true,
+        ),
+        (
+            "def f($x): if $x > 0 then f($x - 1) | .a else . end; f(2)",
+            r#"{"a":{"a":7}}"#,
+            &["7"],
+            true,
+        ),
+        (
+            r#"def f: if type == "object" then .a | f else . end; [paths] as $p | f"#,
+            r#"{"a":{"a":"x"}}"#,
+            &[r#""x""#],
+            false,
+        ),
+    ];
+    for &(program, json, want, borrowed_on) in rows {
+        let want: Vec<String> = want.iter().map(|w| (*w).to_string()).collect();
+        set_call_machine(false);
+        let off = through_every_entry(program, json.as_bytes());
+        set_call_machine(true);
+        let on = through_every_entry(program, json.as_bytes());
+        let entries = ["eval", "eval_with_cursor", "eval_full", "eval_lenient"];
+        for (entry, ((out_off, borrowed_off), (out_on, borrowed_on_entry))) in
+            entries.iter().zip(off.iter().zip(&on))
+        {
+            assert_eq!(out_off, &want, "{entry}, machine off: {program}");
+            assert_eq!(out_on, &want, "{entry}, machine on: {program}");
+            // On, an entry hands back borrowed whatever it handed back borrowed off (and may hand
+            // back borrowed what the shipped route built anew: `eval_full`'s `f(2)`); but for the
+            // path-form program, which the machine answers owned through all but `eval_lenient`.
+            if borrowed_on || *entry == "eval_lenient" {
+                assert!(
+                    !borrowed_off || *borrowed_on_entry,
+                    "{entry}, borrowed off and owned on: {program}"
+                );
+            } else {
+                assert!(
+                    !borrowed_on_entry,
+                    "{entry}, owned on the machine: {program}"
+                );
+            }
+        }
+    }
+}
+
+/// Nothing is held after a call that fails between its route and its run: the code the route
+/// compiled is dropped with the call, not when the next call routes (the document here holds a
+/// lone surrogate, which the value entry fails to decode before the run).
+#[test]
+fn a_call_that_fails_before_its_run_keeps_nothing_8315() {
+    let _switch = switch();
+    let d = format!("[{}]", vec!["1"; 200_000].join(","));
+    let value = parse_plain(&d).expect("JSON");
+    let program =
+        parse("def f($n): if $n == 0 then $d | length else f($n - 1) end; f(3)").expect("parses");
+    let json = br#"["\ud800"]"#;
+    let index = JsonIndex::build(json);
+    // A call outside the window, for what a thread sets up once (the prelude), of a program that
+    // routes and runs through the same entry and leaves nothing behind.
+    let warm = parse("def g: if false then g else 0 end; g").expect("parses");
+    let _ =
+        succinctly::jq::eval_generic::eval(&warm, JsonIndex::build(b"null").root(b"null").value());
+    let (failed, live, _) = counted(|| {
+        let bound = substitute_named_args(&program, [("d", &value)]);
+        matches!(
+            succinctly::jq::eval_generic::eval(&bound, index.root(json).value()),
+            GenericResult::Error(_)
+        )
+    });
+    assert!(failed, "the document fails to decode");
+    assert!(live <= 64 * 1024, "{live} bytes still live after the call");
 }
