@@ -836,6 +836,105 @@ fn leaf_keeps_nodes(e: &Expr) -> bool {
     }
 }
 
+/// Whether the leaf `e`, at its top level or a stage of its pipe, holds a comma, an `if`, a `//`, a
+/// `try`, a `label` or one of `first`, `last` and `limit` that reads both where a node stands in
+/// its parent (`key`, `path`, `parent`) and where it stands in the text (`line`, `column`,
+/// `at_offset`, the YAML metadata) (#8314). The shipped route runs such a stage through its
+/// path-context walk, which answers the second kind for the position it gives the value
+/// (`.[] | (key, line)` reads `line` as `0`), where the shipped evaluator over the node, which the
+/// leaf runs on, reads the node's own; a constructor (`[key, line]`) reads the node's own on both.
+fn stage_mixes(e: &Expr) -> bool {
+    match e {
+        Expr::Paren(inner) | Expr::Optional(inner) => stage_mixes(inner),
+        Expr::Pipe(stages) => stages.iter().any(stage_mixes),
+        _ => mixing_stage(e),
+    }
+}
+
+/// [`stage_mixes`] of `e` itself: a comma, an `if`, a `//`, a `try`, a `label`, `first`, `last`
+/// or `limit` that reads both kinds of extension, which the machine declines whether a leaf holds
+/// it at a stage or the machine runs it (`[f(1) | path, line]` reads `line` as `0` on the shipped
+/// route).
+fn mixing_stage(e: &Expr) -> bool {
+    matches!(
+        e,
+        Expr::Comma(_)
+            | Expr::If { .. }
+            | Expr::Alternative(..)
+            | Expr::Try { .. }
+            | Expr::Label { .. }
+            | Expr::FirstExpr(_)
+            | Expr::LastExpr(_)
+            | Expr::Limit { .. }
+            | Expr::Reduce { .. }
+            | Expr::Foreach { .. }
+            | Expr::Builtin(Builtin::FirstStream(_) | Builtin::LastStream(_))
+    ) && {
+        let (mut parents, mut texts) = (false, false);
+        stage_reads(e, &mut parents, &mut texts);
+        parents && texts
+    }
+}
+
+/// The extensions `e` reads at the level of its stages (#8314): through pipes, commas, branches,
+/// conditions and the generators of `first`, `last`, `limit`, `reduce` and `foreach`, but not
+/// inside a constructor, an operator or a call, whose value the shipped route builds from the
+/// node's own reads: `parents` for `key`, `path` and `parent`, `texts` for `line`, `column`,
+/// `at_offset` and the YAML metadata.
+fn stage_reads(e: &Expr, parents: &mut bool, texts: &mut bool) {
+    match e {
+        Expr::Builtin(b) if path_context_name(b).is_some() => *parents = true,
+        Expr::Builtin(b) if cursor_metadata_name(b).is_some() => *texts = true,
+        Expr::Paren(inner)
+        | Expr::Optional(inner)
+        | Expr::Label { body: inner, .. }
+        | Expr::FirstExpr(inner)
+        | Expr::LastExpr(inner)
+        | Expr::Limit { expr: inner, .. }
+        | Expr::Builtin(Builtin::FirstStream(inner) | Builtin::LastStream(inner)) => {
+            stage_reads(inner, parents, texts);
+        }
+        Expr::Pipe(stages) => stages.iter().for_each(|s| stage_reads(s, parents, texts)),
+        Expr::Comma(items) => items.iter().for_each(|s| stage_reads(s, parents, texts)),
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            for part in [cond, then_branch, else_branch] {
+                stage_reads(part, parents, texts);
+            }
+        }
+        Expr::Alternative(a, b) => {
+            stage_reads(a, parents, texts);
+            stage_reads(b, parents, texts);
+        }
+        Expr::Try { expr, catch } => {
+            stage_reads(expr, parents, texts);
+            if let Some(c) = catch {
+                stage_reads(c, parents, texts);
+            }
+        }
+        Expr::Reduce { input, update, .. } => {
+            stage_reads(input, parents, texts);
+            stage_reads(update, parents, texts);
+        }
+        Expr::Foreach {
+            input,
+            update,
+            extract,
+            ..
+        } => {
+            stage_reads(input, parents, texts);
+            stage_reads(update, parents, texts);
+            if let Some(x) = extract {
+                stage_reads(x, parents, texts);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Whether the leaf `e` answers values and not nodes of the document, judged by its form, given
 /// whether its input is known to be a value (`into`), for [`Compiler::owned_top`] (#8314): a
 /// constructor, a literal, an operator or a builtin that computes does, navigation answers what its
@@ -2316,7 +2415,8 @@ impl<'e> Compiler<'_, 'e> {
         } else {
             Vec::new()
         };
-        self.hands_back |= ext && (self.owned_top || positional.iter().any(|p| *p));
+        self.hands_back |=
+            ext && (self.owned_top || positional.iter().any(|p| *p) || stage_mixes(&e));
         self.leaf_top = leaf_outputs_values(&e, self.owned_top);
         self.code.leaves.push(LeafCode {
             expr: e,
@@ -2361,6 +2461,10 @@ impl<'e> Compiler<'_, 'e> {
         let mut bound = Vec::new();
         for (i, operand) in operands[..=innermost].iter().enumerate() {
             self.emit(Insn::Dup);
+            // The shipped route runs an interpolation's slot and a C builtin's argument over the
+            // value of the input, at its root (`.a | "\(.b | f(1) | path)"` is `["b"]` there), in a
+            // program with an extension (#8314).
+            self.detach();
             self.subexp(operand)?;
             let s = self.slot()?;
             self.emit(Insn::Store(s));
@@ -2725,6 +2829,9 @@ impl<'e> Compiler<'_, 'e> {
 
     /// Compile `e`: `[in] -> [out]`, or a backtrack.
     fn expr(&mut self, e: &'e Expr) -> C {
+        // A comma, an `if`, ... the machine runs itself that reads both kinds of extension: the
+        // shipped route reads `line` there for the position it gives the value (#8314).
+        self.hands_back |= self.extensions && mixing_stage(e);
         if let Some(value) = self.it.constant(e) {
             let k = self.konst(value);
             self.emit(Insn::Const(k));
