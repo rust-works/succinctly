@@ -625,6 +625,11 @@ unsafe fn grow_into_mapping(ptr: *mut u8, layout: Layout, new_size: usize) -> Op
         return None;
     }
     let pages = mapped_len(new_size)?;
+    if pages >= LARGE {
+        // A block whose pages fill the region would not be listed (a region exactly its block's
+        // pages is not), and a block below `LARGE` that is not listed is returned to `System`.
+        return None;
+    }
     let region_layout = Layout::from_size_align(LARGE, layout.align()).ok()?;
     let new = map(region_layout, false);
     if new.is_null() {
@@ -713,11 +718,11 @@ unsafe fn large_realloc(ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u
 
 #[cfg(test)]
 mod tests {
+    use super::{cache_take, owns_mapped, unmap_raw, GROWS_INTO, KEPT_BELOW, LENGTH_SLOTS};
     use super::{
         is_mapped, locked, mapped_len, page, plain_requested, region_len, LargeAlloc, CACHE_BYTES,
         CACHE_SLOTS, LARGE,
     };
-    use super::{owns_mapped, GROWS_INTO, KEPT_BELOW, LENGTH_SLOTS};
     use std::alloc::{GlobalAlloc, Layout};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -785,6 +790,12 @@ mod tests {
             holds(new, from.min(to), 7),
             "{from} -> {to} at {align} kept the contents"
         );
+        assert_eq!(
+            owns_mapped(new, to),
+            // SAFETY: `malloc_size` reads the allocator's own records; 0 for a pointer it does not hold.
+            unsafe { libc::malloc_size(new.cast()) } == 0,
+            "{from} -> {to} at {align}: owned by one allocator and returned to the other"
+        );
         // SAFETY: the block now has `to` bytes.
         unsafe { new.add(to - 1).write(1) };
         // SAFETY: freed with the layout of its new size.
@@ -804,6 +815,8 @@ mod tests {
             // Growing into a region a step early, and on through it.
             resize(KEPT_BELOW, GROWS_INTO, align);
             resize(KEPT_BELOW + 1, LARGE - 1, align);
+            resize(KEPT_BELOW, LARGE - page - 1, align);
+            resize(LARGE * 2, LARGE - 1, align);
             resize(GROWS_INTO, KEPT_BELOW, align);
             resize(LARGE * 2, LARGE * 4, align);
             resize(LARGE - 1, LARGE, align);
@@ -907,9 +920,11 @@ mod tests {
             let (a, la) = filled(LARGE * 2, 8, 21);
             let (b, lb) = filled(LARGE * 2, 8, 22);
             let moves = MOVES.load(Ordering::Relaxed);
-            let before = footprint();
             // SAFETY: as in `resize`.
             let grown = unsafe { LargeAlloc.realloc(a, la, LARGE * 8) };
+            let before = footprint();
+            // Reads every moved page.
+            assert!(holds(grown, LARGE * 2, 21));
             let after = footprint();
             if grown != a && MOVES.load(Ordering::Relaxed) > moves {
                 seen = true;
@@ -917,14 +932,14 @@ mod tests {
                     !is_mapped_range(a, page()),
                     "the moved-from range is still mapped"
                 );
-                // The moved pages are still counted: left out of the page table, the footprint
-                // fell by all of them (#8064's refusal then missed a run holding twice its limit).
+                // The moved pages were counted before anything touched them: left out of the
+                // page table, reading them added all of them to the footprint (#8064's refusal
+                // then missed a run holding twice its limit).
                 assert!(
-                    after + (LARGE as u64) >= before,
-                    "a moved growth left the footprint: {before} -> {after}"
+                    after < before + (LARGE as u64),
+                    "reading the moved pages added them to the footprint: {before} -> {after}"
                 );
             }
-            assert!(holds(grown, LARGE * 2, 21));
             // SAFETY: each freed with its own layout.
             unsafe {
                 LargeAlloc.dealloc(grown, Layout::from_size_align(LARGE * 8, 8).unwrap());
@@ -960,6 +975,28 @@ mod tests {
         unsafe { large.add(LARGE - 1).write(1) };
         // SAFETY: freed with its layout.
         unsafe { LargeAlloc.dealloc(large, Layout::from_size_align(LARGE, 8).unwrap()) };
+    }
+
+    /// A growth into a fresh region of [`LARGE`] bytes, up to a size whose pages fill it, is still
+    /// returned to this allocator: a block below [`LARGE`] is found by its listing, and a region
+    /// exactly its block's pages is not listed, so such a growth stays `System`'s (an 8,385,536-byte
+    /// buffer was freed to `System` from a mapping and aborted the process, `tests/jq_cli/i7554.rs`).
+    #[test]
+    fn a_growth_to_just_below_large_is_returned_to_its_own_allocator_8061() {
+        let _serial = SERIAL.lock().unwrap();
+        for to in [
+            GROWS_INTO,
+            LARGE - page() - 1,
+            LARGE - page(),
+            LARGE - page() + 1,
+            LARGE - 1,
+        ] {
+            // An empty cache, so the growth maps a fresh region of exactly `LARGE` bytes.
+            while let Some((at, len)) = cache_take(0) {
+                unmap_raw(at, len);
+            }
+            resize(KEPT_BELOW + 1, to, 8);
+        }
     }
 
     /// A mapped block cut back in place gives back the pages past its new end; one cut back to
