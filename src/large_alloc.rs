@@ -495,8 +495,18 @@ unsafe impl GlobalAlloc for LargeAlloc {
     // methods run for every allocation the program makes, and a frame set up for the rare paths
     // cost every small call (the neutral fold was 9% slower on an M4 Pro with it, #8061). The rare
     // paths (a large block, a larger alignment) are out of line.
+    //
+    // The methods themselves are never inlined, so every allocation site calls one of them as it
+    // called `malloc`/`free` before. Inlined, their size checks went into some 16,000 drop sites
+    // (+454 KB of text), and fat LTO laid the binary out so that unchanged hot code ran slower on
+    // Apple cores: `to_entries` on a 10 MB object was 14.3% slower on an M4 Pro (7% more cycles
+    // on an M5 Max) at the same instruction count, its hottest function (`JsonCursor::
+    // text_position`) byte-identical and only at another address. No allocator work caused it: a
+    // pass-through allocator to `System` measured as main, and so did this one out of line (+0.5%,
+    // within noise). Inlining only some of the methods kept it (+7-11%). What that leaves: an
+    // extra call per allocation, about +1% on a fold of 1 MB arrays and +0.8% on a startup.
 
-    #[inline]
+    #[inline(never)]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if layout.size() < LARGE && fits_malloc(layout.align(), layout.size()) {
             // SAFETY: a non-zero size (the caller's contract), and an alignment `malloc` gives.
@@ -506,7 +516,7 @@ unsafe impl GlobalAlloc for LargeAlloc {
         unsafe { alloc_slow(layout, false) }
     }
 
-    #[inline]
+    #[inline(never)]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         if layout.size() < LARGE && fits_malloc(layout.align(), layout.size()) {
             // SAFETY: as `alloc`.
@@ -516,7 +526,7 @@ unsafe impl GlobalAlloc for LargeAlloc {
         unsafe { alloc_slow(layout, true) }
     }
 
-    #[inline]
+    #[inline(never)]
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         if layout.size() < KEPT_BELOW {
             // SAFETY: a block this small came from the C allocator (`System` frees every alignment
@@ -527,7 +537,7 @@ unsafe impl GlobalAlloc for LargeAlloc {
         unsafe { large_dealloc(ptr, layout) }
     }
 
-    #[inline]
+    #[inline(never)]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         if layout.size() < KEPT_BELOW
             && new_size < GROWS_INTO
