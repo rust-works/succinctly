@@ -224,9 +224,10 @@ A new windowed route needs its gate to ask `window::whole_file_forced()` and its
 
 The call machine (#7977, `src/jq/path_mode/vm.rs`) runs a jq-mode program that holds a recursive `def`, and
 since #7977's step 6 it is on by default: `SUCCINCTLY_CALL_MACHINE=0` turns it off, and any other value, empty
-included, or none leaves it on. The library reads no environment for it and keeps it off until a caller turns it
-on; `succinctly jq` reads the variable once (`jq_runner/call_machine.rs`) and turns the machine on with
-`path_mode::set_call_machine`. With `=0` nothing asks the machine, so a run behaves as a build without it.
+included, or none leaves it on. The library reads no environment for it and is on by default too since #8315;
+`succinctly jq` reads the variable once (`jq_runner/call_machine.rs`) and hands the answer over with
+`jq::set_call_machine`, which an in-process caller (a test included) calls with `false` to turn it off. With
+`=0` nothing asks the machine, so a run behaves as a build without it.
 It is a runtime switch, not a feature, so one binary is measured both ways with the variable set in both arms
 (`=1` against `=0`, #7961). A test that pins the shipped evaluators' answer to a program the machine takes sets
 `=0` itself. `SUCCINCTLY_DEBUG_CALL_MACHINE_LOG=<file>`
