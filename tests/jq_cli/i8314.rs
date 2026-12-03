@@ -1,0 +1,287 @@
+//! #8314: a jq-mode program with a recursive `def` that also reads one of succinctly's extensions
+//! (`key`, `parent`, `parent(n)`, bare `path`, `line`, `column`, `document_index`, `file_index`,
+//! the YAML metadata builtins, `at_offset`, `at_position`) ran on the shipped route, with its
+//! recursion ceiling: the call machine (#7977, ADR-0032) declined every such program. It now takes
+//! it, runs it over its document read through the index, and runs each leaf that reads an extension
+//! on the shipped evaluator over the node it is handed, which answers from where the node stands in
+//! the document. Where the shipped route would hold a value at a position the machine does not
+//! carry (a value the program built, a variable, the state of a fold, a builtin the shipped route
+//! runs natively), the machine gives the document back to the shipped route, which runs it again
+//! and skips the outputs the machine already handed on.
+//!
+//! These are succinctly's own builtins, so jq has no answer for them: the reference is the shipped
+//! route, `SUCCINCTLY_CALL_MACHINE=0` (ADR-0018 rule 5). Every expected answer below was captured
+//! from it. Each row runs with the switch unset (taken by the machine, per the decision log, and
+//! either answered on it or given back, per the document log), again with every document read
+//! through its index (`SUCCINCTLY_DEBUG_CALL_MACHINE_DOCUMENT_NODES=0`), and with the switch `0`.
+
+use std::path::Path;
+use std::process::Command;
+
+use anyhow::Result;
+
+use crate::{spawn_with_signal_retry, succinctly_bin};
+
+const SWITCH: &str = "SUCCINCTLY_CALL_MACHINE";
+const LOG: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_LOG";
+const DOCUMENTS: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_DOCUMENT_LOG";
+const NODES: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_DOCUMENT_NODES";
+
+/// How a run is switched: the machine (the switch unset), the machine reading every document
+/// through its index however small (`NODES=0`), or the shipped route (`0`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Arm {
+    Machine,
+    Nodes,
+    Off,
+}
+
+/// Where the machine arm's answer comes from: the machine itself, or the shipped route, the
+/// document given back to it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Route {
+    Machine,
+    GivenBack,
+}
+
+/// What one run printed: `(stdout, stderr, exit, decisions, documents)`, the last two the decision
+/// log's and the document log's lines.
+type Ran = (String, String, i32, Vec<String>, Vec<String>);
+
+/// `succinctly jq -c <options> <program> <files>` in `dir`, `args` holding both (an option starts
+/// with `-`), with `stdin` (none when empty), switched as `arm` says.
+fn run(args: &[&str], program: &str, stdin: &str, arm: Arm, dir: &Path) -> Result<Ran> {
+    let log = dir.join("decisions.log");
+    let documents = dir.join("documents.log");
+    let (output, exit) = spawn_with_signal_retry(
+        || {
+            let _ = std::fs::remove_file(&log);
+            let _ = std::fs::remove_file(&documents);
+            let mut command = Command::new(succinctly_bin());
+            // Options before the program, file names after it.
+            let (options, files): (Vec<&str>, Vec<&str>) =
+                args.iter().partition(|arg| arg.starts_with('-'));
+            command
+                .args(["jq", "-c"])
+                .args(options)
+                .arg(program)
+                .args(files);
+            command
+                .current_dir(dir)
+                .env(LOG, &log)
+                .env(DOCUMENTS, &documents);
+            command.env_remove(SWITCH).env_remove(NODES);
+            match arm {
+                Arm::Machine => {}
+                Arm::Nodes => {
+                    command.env(NODES, "0");
+                }
+                Arm::Off => {
+                    command.env(SWITCH, "0");
+                }
+            }
+            command
+        },
+        (!stdin.is_empty()).then_some(stdin.as_bytes()),
+    )?;
+    let lines = |path: &Path| -> Vec<String> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| *line != "compiled")
+            .map(String::from)
+            .collect()
+    };
+    Ok((
+        String::from_utf8(output.stdout)?,
+        String::from_utf8(output.stderr)?,
+        exit,
+        lines(&log),
+        lines(&documents),
+    ))
+}
+
+/// One row: the arguments before the program, the program, standard input (empty: none), and the
+/// shipped route's stdout, stderr and exit status, with where the machine arm answers.
+type Row<'a> = (
+    &'a [&'a str],
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a str,
+    i32,
+    Route,
+);
+
+/// Two input files, `a.json` (two records) and `b.json` (one, after a blank line), in `dir`, for
+/// a row that names them.
+fn write_files(dir: &Path) -> Result<()> {
+    std::fs::write(dir.join("a.json"), "{\"a\":{\"b\":1}}\n[2]\n")?;
+    std::fs::write(dir.join("b.json"), "\n  {\"c\":[3]}\n")?;
+    Ok(())
+}
+
+/// Check each row on the three arms against the shipped route's answer, the machine arms taken,
+/// each document read through the index, and given back or not as the row says.
+fn check(rows: &[Row<'_>]) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    write_files(dir.path())?;
+    for &(args, program, stdin, want_out, want_err, want_code, route) in rows {
+        for arm in [Arm::Machine, Arm::Nodes, Arm::Off] {
+            let (out, err, code, decisions, documents) =
+                run(args, program, stdin, arm, dir.path())?;
+            assert_eq!(
+                (out.as_str(), err.as_str(), code),
+                (want_out, want_err, want_code),
+                "{arm:?}: {program}"
+            );
+            if arm == Arm::Off {
+                assert!(decisions.is_empty(), "{arm:?}: {program}: {decisions:?}");
+                continue;
+            }
+            assert_eq!(decisions, ["taken"], "{arm:?}: {program}");
+            assert!(
+                !documents.is_empty() && documents.iter().all(|d| d != "switched"),
+                "{arm:?}: {program}: every document read through its index: {documents:?}"
+            );
+            assert_eq!(
+                documents.iter().any(|d| d == "given-back"),
+                route == Route::GivenBack,
+                "{arm:?}: {program}: {documents:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Each extension, read on a node a recursive `def` hands on: the shipped evaluator answers it
+/// over the node, on the machine.
+#[test]
+fn each_extension_reads_the_node_it_is_handed_on_the_machine_8314() -> Result<()> {
+    check(&[
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a.b | r(2) | key", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "\"b\"\n", "", 0, Route::Machine),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .x[1][1] | r(2) | key", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "1\n", "", 0, Route::Machine),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a.b | r(2) | parent", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "{\"b\":{\"b\":{\"c\":3}}}\n", "", 0, Route::Machine),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a.b.b | r(2) | parent(2)", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "{\"b\":{\"b\":{\"c\":3}}}\n", "", 0, Route::Machine),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a.b.b.c | r(2) | path", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[\"a\",\"b\",\"b\",\"c\"]\n", "", 0, Route::Machine),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .p.q[1] | r(2) | [line, column]", "{\n  \"p\": {\n    \"q\": [\n      10,\n      20\n    ]\n  },\n  \"r\": \"t\"\n}", "[5,7]\n", "", 0, Route::Machine),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; r(1) | [document_index, file_index]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[0,0]\n", "", 0, Route::Machine),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a | r(1) | [anchor, style, line_comment, head_comment, foot_comment]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[\"\",\"\",\"\",\"\",\"\"]\n", "", 0, Route::Machine),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .x | r(1) | at_offset(9) | path", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[\"a\",\"b\"]\n", "", 0, Route::Machine),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .x | r(1) | at_position(1; 32) | path", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[\"x\",0]\n", "", 0, Route::Machine),
+        (&[], "def w: if type == \"object\" or type == \"array\" then .[] | w else [path, key, line] end; w", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[[\"a\",\"b\",\"b\",\"c\"],\"c\",1]\n[[\"x\",0],0,1]\n[[\"x\",1,0],0,1]\n[[\"x\",1,1,0],0,1]\n", "", 0, Route::Machine),
+        (&[], "def w: (.[]? | w), [key, (parent | type)]; [w]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[[\"c\",\"object\"],[\"b\",\"object\"],[\"b\",\"object\"],[\"a\",\"object\"],[0,\"array\"],[0,\"array\"],[0,\"array\"],[1,\"array\"],[1,\"array\"],[\"x\",\"object\"],[]]\n", "", 0, Route::Machine),
+        (&[], "def f($n): if $n <= 0 then [key, path] else .b | f($n - 1) end; .a | f(2)", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[\"b\",[\"a\",\"b\",\"b\"]]\n", "", 0, Route::Machine),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .x[] | r(1) | try parent(5) catch .", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "", "", 0, Route::Machine),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; try (.a | r(1) | at_offset(1000)) catch .", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "\"no node at offset 1000\"\n", "", 0, Route::Machine),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a | r(1) | at_offset(1000)?", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "", "", 0, Route::Machine),
+    ])
+}
+
+/// `-n`'s `null`, NDJSON records, `--seq` records and `-s`'s array are each a document the machine
+/// reads through its index, every node of it where the shipped route puts it.
+#[test]
+fn every_kind_of_input_is_read_through_its_index_8314() -> Result<()> {
+    check(&[
+        (&["-n"], "def r(n): if n <= 0 then . else r(n - 1) end; r(2) | [key, path, line, column, document_index]", "", "[[],1,1,0]\n", "", 0, Route::Machine),
+        (&["-n"], "def r(n): if n <= 0 then . else r(n - 1) end; r(2) | [parent]", "", "[]\n", "", 0, Route::Machine),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a? // . | r(1) | [path, key, line, column, document_index]", "{\"a\":{\"b\":1}}\n[1,2]\n\"s\"\n", "[[\"a\"],\"a\",1,6,0]\n[[],1,1,0]\n[[],1,1,0]\n", "", 0, Route::Machine),
+        (&["--seq"], "def r(n): if n <= 0 then . else r(n - 1) end; r(1) | [path, line, column]", "\u{1e}{\"a\":1}\n\u{1e}[2]\n", "\u{1e}[[],1,1]\n\u{1e}[[],1,1]\n", "", 0, Route::Machine),
+        (&["-s"], "def r(n): if n <= 0 then . else r(n - 1) end; .[1] | r(1) | [path, key, line]", "{\"a\":1}\n[2]\n", "[[1],1,1]\n", "", 0, Route::Machine),
+        (
+            &["a.json", "b.json"],
+            "def r(n): if n <= 0 then . else r(n - 1) end; .[]? | r(1) | [path, key, line, column, file_index, document_index]",
+            "",
+            "[[\"a\"],\"a\",1,6,0,0]\n[[0],0,1,2,0,0]\n[[\"c\"],\"c\",1,6,0,0]\n",
+            "",
+            0,
+            Route::Machine,
+        ),
+    ])
+}
+
+/// A value the program built, a variable, a fold's state and a builtin the shipped route runs
+/// natively hold their positions there otherwise than the nodes the machine holds: the machine
+/// gives the document back, and the shipped route answers.
+#[test]
+fn a_position_the_machine_does_not_carry_goes_back_to_the_shipped_route_8314() -> Result<()> {
+    check(&[
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; {a: {b: 1}} | .a | r(1) | .b | [key, path]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[\"b\",[\"a\",\"b\"]]\n", "", 0, Route::GivenBack),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a.b | tojson | r(1) | [key, path]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[[]]\n", "", 0, Route::GivenBack),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; [.x[]] | .[1] | r(1) | [key, path, line]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[1,[\"x\",1],1]\n", "", 0, Route::GivenBack),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a as $v | r(1) | $v | [key, path, line]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[\"a\",[\"a\"],1]\n", "", 0, Route::GivenBack),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a | recurse(.b? | r(0); . != null) | [line, key, path]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[0,\"a\",[\"a\"]]\n[0,\"a\",[\"a\"]]\n[0,\"a\",[\"a\"]]\n", "", 0, Route::GivenBack),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a | reduce 1 as $i (.; r(1)) | [line, key, path]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[0,\"a\",[\"a\"]]\n", "", 0, Route::GivenBack),
+        (&["-n"], "def r(n): if n <= 0 then . else r(n - 1) end; [1, [2]] | r(1) | .[1] | [key, path, line]", "", "[1,[1],1]\n", "", 0, Route::GivenBack),
+        (&["-n"], "def r(n): if n <= 0 then . else r(n - 1) end; r(1) | {a: 1} | .a | at_offset(0)", "", "", "jq: error (at <unknown>): at_offset requires document cursor context\n", 5, Route::GivenBack),
+    ])
+}
+
+/// Recursion past the shipped route's ceiling, with an extension at its base: the machine
+/// answers, where the shipped route refuses.
+#[test]
+fn an_extension_at_the_base_of_a_deep_recursion_answers_on_the_machine_8314() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for (program, want, refusal) in [
+        (
+            "def f($n): if $n == 0 then [key, path, line] else f($n - 1) end; .a.b | f(100000)",
+            "[\"b\",[\"a\",\"b\"],1]\n",
+            "jq: error (at <stdin>:1): f/1 exceeded maximum recursion depth\n",
+        ),
+        (
+            "def f(n): if n == 0 then (.b | [key, path, parent]) else f(n - 1 | select(true)) end; .a | f(3000)",
+            "[\"b\",[\"a\",\"b\"],{\"b\":1}]\n",
+            "jq: error (at <stdin>:1): exceeded maximum recursion depth\n",
+        ),
+    ] {
+        let stdin = "{\"a\":{\"b\":1}}\n";
+        for arm in [Arm::Machine, Arm::Nodes] {
+            let (out, err, code, decisions, documents) = run(&[], program, stdin, arm, dir.path())?;
+            assert_eq!((out.as_str(), err.as_str(), code), (want, "", 0), "{arm:?}: {program}");
+            assert_eq!(decisions, ["taken"], "{arm:?}: {program}");
+            assert_eq!(documents, ["document"], "{arm:?}: {program}");
+        }
+        let (out, err, code, ..) = run(&[], program, stdin, Arm::Off, dir.path())?;
+        assert_eq!((out.as_str(), err.as_str(), code), ("", refusal, 5), "{program}");
+    }
+    Ok(())
+}
+
+/// A program that reads an extension and has an effect a second run would repeat (`debug`,
+/// `input_line_number`), or can see jq's label numbering, cannot be given back, and is declined:
+/// it runs on the shipped route as before.
+#[test]
+fn an_extension_beside_an_effect_or_label_numbering_is_declined_8314() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let stdin = "{\"a\":{\"b\":1}}\n";
+    for (program, want_out, want_err) in [
+        (
+            "def r(n): if n <= 0 then . else r(n - 1) end; .a | r(1) | debug | key",
+            "\"a\"\n",
+            "[\"DEBUG:\",{\"b\":1}]\n",
+        ),
+        (
+            "def r(n): if n <= 0 then . else r(n - 1) end; .a | r(1) | input_line_number as $n | key",
+            "\"a\"\n",
+            "",
+        ),
+        (
+            "def r(n): if n <= 0 then . else r(n - 1) end; .a | r(1) | (label $f | try (break $f) catch .) as $l | [key, $l]",
+            "[\"a\",null]\n",
+            "",
+        ),
+    ] {
+        for arm in [Arm::Machine, Arm::Off] {
+            let (out, err, code, decisions, _) = run(&[], program, stdin, arm, dir.path())?;
+            assert_eq!(
+                (out.as_str(), err.as_str(), code),
+                (want_out, want_err, 0),
+                "{arm:?}: {program}"
+            );
+            if arm == Arm::Machine {
+                assert_eq!(decisions, ["declined"], "{program}");
+            }
+        }
+    }
+    Ok(())
+}
