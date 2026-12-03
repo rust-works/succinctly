@@ -837,6 +837,35 @@ fn the_builtins_the_compiler_declines_8213() {
     assert_eq!(declined, DECLINED, "the builtins the compiler declines");
 }
 
+/// #8313: the compiler compiles a program's `def` only once a call reaches it, as jq compiles only
+/// the definitions a binding references. The loader leaves a body nothing calls behind whose
+/// calls name nothing: a forwarding stub to a linked module's def that the link run dropped,
+/// because no body the program reaches names it (`def g: <NUL>link:<id>::g;`). Compiling it
+/// declined the whole program (`no definition of <NUL>link:2::g/0`). A def reached only from an
+/// uncalled one is not compiled either. (A reached call nothing defines never gets here: the
+/// resolver rejects the program, as jq does.)
+#[test]
+fn a_def_no_call_reaches_is_not_compiled_8313() {
+    for (filter, want) in [
+        (
+            "def unused: no_such_def; def r($n): if $n == 0 then 0 else r($n - 1) end; r(3)",
+            "0",
+        ),
+        (
+            "def a: no_such_def; def b: a; def c: 1; def f(g): g; \
+             def r: if false then r else f(c) end; r",
+            "1",
+        ),
+        (
+            "def r: if false then r else def u: no_such_def; 2 end; r",
+            "2",
+        ),
+    ] {
+        assert!(!declines(filter), "{filter}");
+        assert_eq!(machine(filter), ok(&[want]), "{filter}");
+    }
+}
+
 /// #8311: a sort builtin, or `indices`, `index` or `rindex`, whose argument holds nothing only the
 /// machine runs is one native leaf, as `SUCCINCTLY_CALL_MACHINE=0` runs it, but for `sort_by` and
 /// `group_by`, which answer every element of their input: their keys (`map([f])`) are one leaf and
