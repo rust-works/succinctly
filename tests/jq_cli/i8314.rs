@@ -239,6 +239,27 @@ fn a_leaf_that_would_give_every_document_back_is_declined_8314() -> Result<()> {
     ])
 }
 
+/// After a call of a recursive `def`, the shipped route hands on the output of a type filter,
+/// `first`, `last`, `nth(n; f)`, `min_by` and `//`, and the input of an `as` body, as a value at its
+/// node's position (`line` and `column` read `0`, `at_offset` has no document), where the machine
+/// would hold the node: the differential fuzz's three diffs on 139222105. The machine detaches
+/// those values, and declines a program whose leaf reads an extension over one, or gives the
+/// document back where the read comes later.
+#[test]
+fn a_value_at_its_nodes_position_after_a_call_goes_to_the_shipped_route_8314() -> Result<()> {
+    check(&[
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a | r(1) | objects | [line, key, path]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]],\"u\":[{\"k\":2},{\"k\":1}]}", "[0,\"a\",[\"a\"]]\n", "", 0, Route::Declined),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .x | r(1) | first | [line, key, path]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]],\"u\":[{\"k\":2},{\"k\":1}]}", "[0,0,[\"x\",0]]\n", "", 0, Route::Declined),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .x | r(1) | last | [column, (parent | type)]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]],\"u\":[{\"k\":2},{\"k\":1}]}", "[0,\"array\"]\n", "", 0, Route::Declined),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .x | r(1) | nth(0; .[]) | [line, key, path]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]],\"u\":[{\"k\":2},{\"k\":1}]}", "[0,0,[\"x\",0]]\n", "", 0, Route::Declined),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .u | r(1) | min_by(.k) | [line, key, path]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]],\"u\":[{\"k\":2},{\"k\":1}]}", "[0,1,[\"u\",1]]\n", "", 0, Route::Declined),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; r(1) | (.a // .x) | [line, key, path]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]],\"u\":[{\"k\":2},{\"k\":1}]}", "[0,\"a\",[\"a\"]]\n", "", 0, Route::Declined),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a | r(1) | . as $v | [line, key, path]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]],\"u\":[{\"k\":2},{\"k\":1}]}", "[0,\"a\",[\"a\"]]\n", "", 0, Route::Declined),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a | r(1) | objects | try at_offset(0) catch .", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]],\"u\":[{\"k\":2},{\"k\":1}]}", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]],\"u\":[{\"k\":2},{\"k\":1}]}\n", "", 0, Route::GivenBack),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; [r(2) | .. | numbers | [parent(1), (at_offset(0) // \"none\")]] | length", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]],\"u\":[{\"k\":2},{\"k\":1}]}", "", "jq: error (at <stdin>:0): at_offset requires document cursor context\n", 5, Route::Declined),
+    ])
+}
+
 /// Recursion past the shipped route's ceiling, with an extension at its base: the machine
 /// answers, where the shipped route refuses.
 #[test]
