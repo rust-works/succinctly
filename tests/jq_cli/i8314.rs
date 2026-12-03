@@ -161,12 +161,12 @@ fn check(rows: &[Row<'_>]) -> Result<()> {
 }
 
 /// Each extension, read on a node a recursive `def` hands on: the shipped evaluator answers it
-/// over the node, on the machine. A call-free prelude builtin (a type filter, `select`, `first`,
-/// `last`) hands on its nodes there.
+/// over the node, on the machine. A call-free `select`, `first(f)` or `last(f)` hands on its nodes
+/// there; a type filter (`objects`) does not, and its document goes back to the shipped route.
 #[test]
 fn each_extension_reads_the_node_it_is_handed_on_the_machine_8314() -> Result<()> {
     check(&[
-        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .. | objects | select(has(\"c\")) | r(1) | [key, path]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[\"b\",[\"a\",\"b\",\"b\"]]\n", "", 0, Route::Machine),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .. | objects | select(has(\"c\")) | r(1) | [key, path]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[\"b\",[\"a\",\"b\",\"b\"]]\n", "", 0, Route::GivenBack),
         (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .x | first(.[]), last(.[]) | r(1) | [key, path, line]", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "[0,[\"x\",0],1]\n[1,[\"x\",1],1]\n", "", 0, Route::Machine),
         (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a.b | r(2) | key", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "\"b\"\n", "", 0, Route::Machine),
         (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .x[1][1] | r(2) | key", "{\"a\":{\"b\":{\"b\":{\"c\":3}}},\"x\":[1,[2,[3]]]}", "1\n", "", 0, Route::Machine),
@@ -188,13 +188,14 @@ fn each_extension_reads_the_node_it_is_handed_on_the_machine_8314() -> Result<()
 }
 
 /// `-n`'s `null`, NDJSON records, `--seq` records and `-s`'s array are each a document the machine
-/// reads through its index, every node of it where the shipped route puts it.
+/// reads through its index, every node of it where the shipped route puts it (`//` hands on its
+/// outputs as values there, so the NDJSON row goes back to the shipped route).
 #[test]
 fn every_kind_of_input_is_read_through_its_index_8314() -> Result<()> {
     check(&[
         (&["-n"], "def r(n): if n <= 0 then . else r(n - 1) end; r(2) | [key, path, line, column, document_index]", "", "[[],1,1,0]\n", "", 0, Route::Machine),
         (&["-n"], "def r(n): if n <= 0 then . else r(n - 1) end; r(2) | [parent]", "", "[]\n", "", 0, Route::Machine),
-        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a? // . | r(1) | [path, key, line, column, document_index]", "{\"a\":{\"b\":1}}\n[1,2]\n\"s\"\n", "[[\"a\"],\"a\",1,6,0]\n[[],1,1,0]\n[[],1,1,0]\n", "", 0, Route::Machine),
+        (&[], "def r(n): if n <= 0 then . else r(n - 1) end; .a? // . | r(1) | [path, key, line, column, document_index]", "{\"a\":{\"b\":1}}\n[1,2]\n\"s\"\n", "[[\"a\"],\"a\",1,6,0]\n[[],1,1,0]\n[[],1,1,0]\n", "", 0, Route::GivenBack),
         (&["--seq"], "def r(n): if n <= 0 then . else r(n - 1) end; r(1) | [path, line, column]", "\u{1e}{\"a\":1}\n\u{1e}[2]\n", "\u{1e}[[],1,1]\n\u{1e}[[],1,1]\n", "", 0, Route::Machine),
         (&["-s"], "def r(n): if n <= 0 then . else r(n - 1) end; .[1] | r(1) | [path, key, line]", "{\"a\":1}\n[2]\n", "[[1],1,1]\n", "", 0, Route::Machine),
         (

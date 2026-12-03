@@ -765,24 +765,75 @@ fn extension_gates(it: &Interp<'_>, program: &Expr) -> C {
 }
 
 /// Whether the shipped route hands on the outputs of the prelude builtin `b`, called with `args`,
-/// at positions other than the nodes the machine's code for it hands on (#8314): one whose argument
-/// calls a `def` or holds what only the machine runs (`select(f(1))`, `map(f)`: the shipped route
-/// runs it over the value of its input), `recurse(f)` but for `recurse(.[]?)` (`..`),
-/// `recurse(f; cond)` and `abs` (it re-reads each output from a document of its own, at its root).
-/// Measured against `SUCCINCTLY_CALL_MACHINE=0` over each builtin with call-free arguments: the
-/// type filters, `select`, `first`, `last`, `nth`, `limit`, `map`, `add`, `to_entries` and the rest
-/// hand on what the machine's code does.
+/// at positions other than the nodes the machine's code for it hands on (#8314), so that a program
+/// with an extension detaches its input ([`Compiler::detach`]): every one but those measured to
+/// hand on the machine's nodes against `SUCCINCTLY_CALL_MACHINE=0`, with call-free arguments,
+/// followed by a leaf that reads an extension both at once and after a call (`select`, `..`,
+/// `recurse` and `recurse(.[]?)`, `first(f)`, `last(f)`, `limit`, `nth(n)`, `map`, `to_entries`,
+/// `reverse`, `flatten`). The type filters (`objects`, `values`, ...), `first`, `last`,
+/// `nth(n; f)`, `recurse(f)`, `recurse(f; cond)` and `abs` hand on a value at its node's position
+/// there (`line` reads `0`), or at a root of its own.
 fn detaches(b: &Builtin, args: &[&Expr]) -> bool {
     use Builtin as B;
-    args.iter()
-        .any(|arg| any_subexpr(arg, &mut needs_the_machine))
-        || match b {
-            B::RecurseF(f) => {
-                !matches!(&**f, Expr::Optional(inner) if matches!(**inner, Expr::Iterate))
-            }
-            B::RecurseCond(..) | B::Abs => true,
-            _ => false,
+    let kept = match b {
+        B::Select(_)
+        | B::Recurse
+        | B::FirstStream(_)
+        | B::LastStream(_)
+        | B::Limit(..)
+        | B::Nth(_)
+        | B::Map(_)
+        | B::ToEntries
+        | B::Reverse
+        | B::Flatten
+        | B::FlattenDepth(_) => true,
+        B::RecurseF(f) => matches!(&**f, Expr::Optional(inner) if matches!(**inner, Expr::Iterate)),
+        _ => false,
+    };
+    !kept
+        || args
+            .iter()
+            .any(|arg| any_subexpr(arg, &mut needs_the_machine))
+}
+
+/// Whether the shipped route hands on the outputs of the call-free leaf `e` as the nodes it reads,
+/// as the shipped evaluator over a node answers them, in a pipe after a call too (#8314): navigation,
+/// a slice, `select` and the shapes measured against `SUCCINCTLY_CALL_MACHINE=0` (`if`, `try`, `?`,
+/// a comma, a `label`, an index by a computed key, `first(f)`, `last(f)`, `limit`). After one that is not (`//`, an `as`, a type
+/// filter, `first`, a sort builtin), a program with an extension detaches what it answers.
+fn leaf_keeps_nodes(e: &Expr) -> bool {
+    use Builtin as B;
+    match e {
+        Expr::Identity
+        | Expr::Field(_)
+        | Expr::Index { .. }
+        | Expr::Iterate
+        | Expr::Slice { .. }
+        | Expr::Literal(_) => true,
+        Expr::Paren(inner)
+        | Expr::Optional(inner)
+        | Expr::Label { body: inner, .. }
+        | Expr::FirstExpr(inner)
+        | Expr::LastExpr(inner)
+        | Expr::Limit { expr: inner, .. } => leaf_keeps_nodes(inner),
+        Expr::Pipe(stages) => stages.iter().all(leaf_keeps_nodes),
+        Expr::Comma(items) => items.iter().all(leaf_keeps_nodes),
+        Expr::IndexExpr { target, .. } => leaf_keeps_nodes(target),
+        Expr::If {
+            then_branch,
+            else_branch,
+            ..
+        } => leaf_keeps_nodes(then_branch) && leaf_keeps_nodes(else_branch),
+        Expr::Try { expr, catch } => {
+            leaf_keeps_nodes(expr) && catch.as_deref().map_or(true, leaf_keeps_nodes)
         }
+        Expr::Builtin(B::Select(_) | B::Recurse) => true,
+        Expr::Builtin(B::RecurseF(f)) => {
+            matches!(&**f, Expr::Optional(inner) if matches!(**inner, Expr::Iterate))
+        }
+        // What it builds is a value, which a following leaf reads as one.
+        e => leaf_outputs_values(e, false),
+    }
 }
 
 /// Whether the leaf `e` answers values and not nodes of the document, judged by its form, given
@@ -2281,7 +2332,11 @@ impl<'e> Compiler<'_, 'e> {
             ext,
         });
         let k = (self.code.leaves.len() - 1) as u32;
+        let keeps = ext || leaf_keeps_nodes(&self.code.leaves[k as usize].expr);
         self.emit(Insn::Leaf(k));
+        if !keeps {
+            self.detach();
+        }
         Ok(())
     }
 
@@ -2778,6 +2833,8 @@ impl<'e> Compiler<'_, 'e> {
                 self.emit(Insn::JumpIfSet(found, back_at));
                 self.expr(b)?;
                 self.patch(out);
+                // The shipped route hands on `//`'s outputs as values (#8314).
+                self.detach();
             }
             Expr::If {
                 cond,
@@ -3065,6 +3122,8 @@ impl<'e> Compiler<'_, 'e> {
                 let settled = self.flat;
                 let s = self.slot()?;
                 self.emit(Insn::Store(s));
+                // The shipped route runs an `as` body over the value of its input (#8314).
+                self.detach();
                 self.flat = settled;
                 self.scope.push(Entry::Var(var, self.cur, s));
                 self.last_uses(var, s, body);
@@ -3091,6 +3150,7 @@ impl<'e> Compiler<'_, 'e> {
                 self.emit(Insn::Dup);
                 self.subexp(source)?;
                 self.bind_patterns(patterns)?;
+                self.detach();
                 let bound: Vec<(&str, u16)> = self.scope[mark..]
                     .iter()
                     .filter_map(|entry| match entry {
@@ -3125,7 +3185,10 @@ impl<'e> Compiler<'_, 'e> {
                 self.emit(Insn::Backtrack);
                 self.patch(out);
                 self.emit(Insn::LoadMove(0, last));
-                self.detach();
+                // The shipped route hands on `last(g)` as a value when `g` calls (#8314).
+                if any_subexpr(g, &mut needs_the_machine) {
+                    self.detach();
+                }
             }
             Expr::NthExpr { n, expr: g } => self.prelude_call("_sp_nth", &[n, g])?,
             Expr::Until { cond, update } => {
