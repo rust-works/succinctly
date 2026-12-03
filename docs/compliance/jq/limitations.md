@@ -9528,11 +9528,18 @@ It is the shipped route's own "caught when it is read" divergence, met where the
 A program that reaches a path form (`path(f)`, `paths`, `del`, `getpath`, an assignment, or a prelude definition that runs one) and a document of fewer than 4,096 nodes are still materialized, and reject a malformed value wherever it is, as before.
 
 **A library caller's document (#8315).**
-Since #8315 the library's jq-mode entries (`succinctly::jq::eval`, `eval_full`) run a program the machine takes too, and a library run, whose route is not pinned, reads the document through its index at any size and never materializes it: the 4,096-node floor, the 2-in-1,000 share and the 64-subtree rule above are `succinctly jq`'s alone.
-So a library run binds the document or a node of it without decoding it, where the shipped route decodes what a variable binds.
-Over `{"a":1,"b":"\ud800"}`, with `def f: if type == "object" then .a | f else . end;`, `. as $d | f | $d` answers the document as a node of the index and `. as $d | f | $d | length` answers `2`, where jq 1.7.1 rejects the document with `Invalid \uXXXX\uXXXX surrogate pair escape at line 1, column 19` and the library with `jq::set_call_machine(false)` raises `invalid unicode escape sequence`.
-It is the shipped route's "caught when it is read" divergence, met where the machine never reads the lone surrogate.
-The library also has no parse-depth refusal, with the machine on or off: over 300 nested arrays around `1`, with `def f: if type == "array" then .[0] | f else . end;`, `reduce f as $x (null; $x)`, `last(f)` and `f as [$x] ?// $x | $x` answer `1` on both routes, where jq 1.7.1 rejects the document with `Exceeds depth limit for parsing at line 1, column 257` and `succinctly jq` refuses it as jq does ("Nesting depth" above).
+Since #8315 the library's jq-mode entries (`succinctly::jq::eval`, `eval_full`) run a program the machine takes too, and a library run, whose route is not pinned, reads the document through its index at any size and never switches to the materialized document: the 4,096-node floor, the 2-in-1,000 share and the 64-subtree rule above are `succinctly jq`'s alone.
+The machine still decodes what it promotes, as above, so over a document jq rejects the two routes decode different parts of it, and each answers some programs the other refuses.
+jq 1.7.1 rejects every such document before it runs a program.
+With `def f: if type == "object" then .a | f else . end;` over `{"a":1,"b":"\ud800"}`, which jq rejects with `Invalid \uXXXX\uXXXX surrogate pair escape at line 1, column 19`:
+- the machine binds a node without decoding it where the shipped route decodes what a variable binds, so `. as $d | f | $d` answers the document as a node of the index and `. as $d | f | $d | length` answers `2`, where `jq::set_call_machine(false)` raises `invalid unicode escape sequence`;
+- the machine decodes what a constructor collects and the document a path form reads, where the shipped route reads only what it navigates, so `[., f] | .[1]`, `getpath(["a"]) | f` and `[paths] | length` raise `invalid unicode escape sequence` with the machine on and answer `1`, `1` and `2` with it off;
+- over 100 records with the lone surrogate in the 96th, `[.[] as $x | $x] | .[50]` raises it on the machine and answers the 51st record off.
+
+It is the shipped route's "caught when it is read" divergence, met by each route at different reads.
+The library has no parse-depth check of its own on either route, so over 300 nested arrays around `1`, which jq 1.7.1 rejects with `Exceeds depth limit for parsing at line 1, column 257` and `succinctly jq` refuses as jq does ("Nesting depth" above), which programs answer depends on the route too.
+With `def f: if type == "array" then .[0] | f else . end;`, `reduce f as $x (null; $x)`, `last(f)` and `f as [$x] ?// $x | $x` answer `1` with the machine on and off.
+`[..] | length`, `[paths] | length` and `def r: ., (.[]? | r); [r] | length` answer `301`, `300` and `301` with it off, and with it on raise `nesting depth exceeds limit of 256`, the bound on a materialized container (`MAX_NESTING_DEPTH`, "Nesting depth" above), as the machine decodes what they collect.
 Past 384 levels a library call on a thread with no registered stack budget (`with_stack_budget`) that materializes the document, `[paths]`, `[..]` or `tojson` among them, panics with `nesting depth exceeds limit of 384` instead of refusing, with the machine on or off ([#8323](https://github.com/rust-works/succinctly/issues/8323)).
 `eval_lenient` and `eval_generic::eval` decline the machine and answer as before #8315.
 

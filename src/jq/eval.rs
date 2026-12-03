@@ -42904,13 +42904,17 @@ fn count_elements<W: Clone + AsRef<[u64]>>(
 /// turns it off for the process, and such a program then runs on this evaluator, which refuses a
 /// recursion past its native-stack floor with `f/1 exceeded maximum recursion depth`.
 ///
-/// Over a document that decodes, the answers are equal on both routes; their representation is
-/// not. (Over one that does not, the machine decodes less than the shipped route: a variable that
-/// binds a node does not decode it.) With the machine on, a result is borrowed (`One`, `Many`)
-/// only where the machine hands back a node of the document unchanged. Any value that passed
-/// through a constructor or a variable on the way out (`[f] | .[0]`, `[f][0]`, `[f] | first`,
-/// `f as $x | [$x] | .[0]`, `[., f] | .[1]`) may come back as an
-/// owned value (`Owned`, `ManyOwned`), and so may every output of a run that:
+/// Over a document that decodes, the answers are equal on both routes, with one exception that
+/// predates #8315: [`eval_full`]'s shipped route walks an object with a duplicate key as if it held
+/// both members, so over `{"a":1,"a":2}` `[..] | length` is `3` there and `2` in jq, in every other
+/// entry and on the machine. Over a document that does not decode, the two routes decode different
+/// parts of it, so each can answer a program the other refuses: the machine binds a node to a
+/// variable without decoding it, and decodes what a constructor collects and the document a path
+/// form reads. The representation of an answer can differ: with the machine on, a result is
+/// borrowed (`One`, `Many`) only where the machine hands back a node of the document unchanged. Any
+/// value that passed through a constructor or a variable on the way out (`[f] | .[0]`, `[f][0]`,
+/// `[f] | first`, `f as $x | [$x] | .[0]`, `[., f] | .[1]`) may come back as an owned value
+/// (`Owned`, `ManyOwned`), and so may every output of a run that:
 /// - reaches a path form the machine runs itself: `path(f)`, `paths`, `paths(f)`, `leaf_paths`,
 ///   `getpath`, `del`, `pick`, `tostream`, or an assignment (`=`, `|=`, `+=` and the other
 ///   arithmetic updates, `//=`);
@@ -42923,7 +42927,8 @@ fn count_elements<W: Clone + AsRef<[u64]>>(
 ///
 /// [`eval_lenient`], whose result can only borrow, declines the machine, and so does
 /// [`eval_generic::eval`](super::eval_generic::eval), which has a value rather than a document to
-/// read: both run every program on the shipped route.
+/// read: both run a program as before #8315, a dynamic path target or a label on the path-mode
+/// interpreter and every other program on the shipped route.
 ///
 /// [`set_call_machine`]: super::set_call_machine
 ///
