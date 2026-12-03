@@ -742,9 +742,10 @@ fn compile_moving<'e>(
 ///   `stderr`, `halt`, ...);
 /// - not one that can see jq's label numbering (`LabelHints::observes_label_values`), which the
 ///   shipped route counts otherwise than the machine;
-/// - not one that reads both where a node stands in its parent (`key`, `path`, `parent`) and where
-///   it stands in the text (`line`, `column`, `at_offset`, `at_position`, the YAML metadata),
-///   anywhere in its text, its definitions and closure arguments included. Where a stage reads the
+/// - not one that reads both a path-context extension ([`path_context_name`]: `key`, `path`,
+///   `parent`, `file_index`, `filename`) and a cursor-metadata one ([`cursor_metadata_name`]:
+///   `line`, `column`, `document_index`, `at_offset`, `at_position`, the YAML metadata), anywhere
+///   in its text, its definitions and closure arguments included. Where a stage reads the
 ///   first kind, the shipped route reads the second for the position its path-context walk gives
 ///   the value (`.[] | f(0) | (key, line)` and `(key, [line])` read `line` as `0`, as does a `line`
 ///   in a later stage after one that can hand on a value), and no rule narrower than the whole
