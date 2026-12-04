@@ -14438,7 +14438,11 @@ In a program with one, the call machine runs the update through jq's own `_modif
 The same `select` in `walk` answers `{"a":[1]}` as jq does since #7977's step 8: `walk` with a `?//` in its argument is spelled out as jq's recursive definition (#7602), which the call machine runs through jq's own `_modify`, quadratic in the number of paths as jq is.
 Every other program walks the same route as before.
 The CLI decides the route once per program and pins it for the run (`path_mode::pin_route`), so a stream of records pays one pointer compare per record and no walk of the program; a library caller that does not pin walks the program per document, as before, plus the checks above.
-The counter is kept per thread for the documents of one program (`LabelNumbers`), so `[label $f | try break $f catch .]` over `1 2 3` is `[{"__jq":0}]`, `[{"__jq":1}]`, `[{"__jq":2}]`, as in jq; a `no_std` build has no thread-local and numbers each document from 0.
+The counter is kept per thread for the documents of one run, which is a run whose program is pinned (`path_mode::pin_route`, what the CLI does), so `[label $f | try break $f catch .]` over `1 2 3` is `[{"__jq":0}]`, `[{"__jq":1}]`, `[{"__jq":2}]`, as in jq (the inputs and the files of one invocation count on together).
+The pin starts the count at 0 and its drop ends it.
+A library call (`jq::eval`, `eval_full`, `eval_with_cursor_using`, `eval_owned_with_file_index` and the other entries, which pin nothing) is a run of its own, as a fresh `jq -nc` is: it starts at 0 and keeps nothing, so the same `Expr` called three times, or three programs parsed in turn that the allocator puts at one address, each answer `[{"__jq":0}]` (#8320).
+A caller that wants one count across several calls holds a pin; a run-scoped handle for it is #8322.
+A `no_std` build has no thread-local and numbers each document from 0.
 
 What stays on the shipped route answers as before:
 - a sentinel that neither the program, an argument nor the environment spells, read from the input or computed (`{"__jq":0}` as the input of `[label $f | 1, error(.), 2]` or of `-n` with `error(input)`, or `{("__" + "jq"): 0}`): jq's label stops on it, succinctly raises it (exit 5);

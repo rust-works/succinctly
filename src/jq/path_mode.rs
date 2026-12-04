@@ -1779,6 +1779,7 @@ impl Drop for RoutePin {
         {
             PINNED_ROUTE.with(|pin| pin.set((0, PIN_NONE)));
             PINNED_MACHINE.with(|machine| machine.borrow_mut().take());
+            LabelNumbers::restart();
         }
     }
 }
@@ -2028,6 +2029,7 @@ pub fn pin_yq_route(program: &Expr) -> RoutePin {
         };
         PINNED_ROUTE.with(|pin| pin.set((program as *const Expr as usize, code)));
         PINNED_MACHINE.with(|pinned| *pinned.borrow_mut() = machine.map(Rc::new));
+        LabelNumbers::restart();
     }
     #[cfg(not(feature = "std"))]
     let _ = machine;
@@ -2170,6 +2172,7 @@ fn pin(program: &Expr, route: &Route, machine: Option<Rc<vm::Compiled>>) -> Rout
         };
         PINNED_ROUTE.with(|pin| pin.set((program as *const Expr as usize, code)));
         PINNED_MACHINE.with(|pinned| *pinned.borrow_mut() = machine);
+        LabelNumbers::restart();
     }
     #[cfg(not(feature = "std"))]
     let _ = (program, route, machine);
@@ -3235,26 +3238,33 @@ pub(crate) mod kept_document {
 /// input to the next (`[label $f | try break $f catch .]` over `1 2 3` is
 /// `[{"__jq":0}]`, `[{"__jq":1}]`, `[{"__jq":2}]` in jq 1.7.1 and 1.8.2).
 /// [`run_program`] runs each document on a fresh [`Interp`], so the count it
-/// reached is kept here, per thread and keyed by the program, for the next
-/// document of the same program; another program starts again at 0. `no_std`
-/// has no `thread_local!`, so there every document starts at 0.
+/// reached is kept here, per thread, for the next document of the same run.
+///
+/// A run that spans calls is one whose program is pinned ([`pin_route`], the CLI's): the pin
+/// holds the program in place for the run and ends with it, and the count starts at 0 as the
+/// pin is made and is dropped with it. An unpinned call (an in-process caller of the library's
+/// entries) is a run of its own, as `jq` run once over one input is, so it starts at 0 and
+/// keeps nothing: the count never goes on from an earlier call of the same [`Expr`], nor from
+/// an earlier program that stood at the same address (#8320). `no_std` has no `thread_local!`
+/// and pins nothing, so there every document starts at 0.
 struct LabelNumbers;
 
 #[cfg(feature = "std")]
 std::thread_local! {
-    static LABEL_NUMBERS: Cell<(usize, u64)> = const { Cell::new((0, 0)) };
+    /// The next label number of the pinned program's run, valid while [`PINNED_ROUTE`] names it.
+    static LABEL_NUMBERS: Cell<u64> = const { Cell::new(0) };
 }
 
 impl LabelNumbers {
     /// Where `program`'s next document starts counting.
+    #[inline]
     fn resume(program: &Expr) -> u64 {
         #[cfg(feature = "std")]
         {
-            let key = program as *const Expr as usize;
-            LABEL_NUMBERS.with(|cell| match cell.get() {
-                (seen, next) if seen == key => next,
-                _ => 0,
-            })
+            if pinned_route(program).is_some() {
+                return LABEL_NUMBERS.with(Cell::get);
+            }
+            0
         }
         #[cfg(not(feature = "std"))]
         {
@@ -3263,12 +3273,21 @@ impl LabelNumbers {
         }
     }
 
-    /// Record where `program`'s document left the count.
+    /// Record where `program`'s document left the count, if `program`'s run spans documents.
+    #[inline]
     fn keep(program: &Expr, next: u64) {
         #[cfg(feature = "std")]
-        LABEL_NUMBERS.with(|cell| cell.set((program as *const Expr as usize, next)));
+        if pinned_route(program).is_some() {
+            LABEL_NUMBERS.with(|cell| cell.set(next));
+        }
         #[cfg(not(feature = "std"))]
         let _ = (program, next);
+    }
+
+    /// Start a run's count: as a program is pinned, and as its pin is dropped.
+    #[cfg(feature = "std")]
+    fn restart() {
+        LABEL_NUMBERS.with(|cell| cell.set(0));
     }
 }
 

@@ -1887,6 +1887,8 @@ fn one_compilation_answers_every_document_7977() {
                   [f(. % 3)], ([.] as $a | $a | setpath([0]; 9)), [label $l | try break $l catch .]";
     let program = program(filter);
     let machine = Rc::new(decide(&program).expect("takes"));
+    // The count goes on across documents of a pinned run only (#8320).
+    let _pin = pin_route(&program);
     let run_on = |code: &vm::Compiled, input: i64| {
         with_prelude(|prelude| {
             let it = Interp::new(prelude);
