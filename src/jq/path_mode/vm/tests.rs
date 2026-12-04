@@ -1057,6 +1057,41 @@ fn the_router_takes_the_regex_builtins_7977() {
     assert!(super::super::compile(&format!(r#"{R}_sp_hook_match_impl("a"; null; true)"#)).is_err());
 }
 
+/// #8232: a call in `sub`'s replacement runs the machine's `_sp_sub`, whose per-match work is
+/// native: one helper makes the capture objects, one checks each match's replacements, one
+/// splices the answer, and no `setpath` runs per match (the fold it replaced ran several
+/// instructions and two `SetPath`s over values it cloned, per match). The helpers answer
+/// as jq's definition does over the values the prelude body hands them.
+#[test]
+fn sub_with_a_call_in_its_replacement_splices_natively_8232() {
+    const R: &str = "def r: if false then r else . end; ";
+    let filter = format!(r#"{R}"abab" | gsub("(?<x>b)"; .x | r)"#);
+    let counts = with_prelude(|prelude| {
+        let it = Interp::new(prelude);
+        let code = compile::compile(&it, &program(&filter)).expect("compiles");
+        let hooks = |want: Hook| {
+            code.insns
+                .iter()
+                .filter(|insn| matches!(insn, Insn::Hook(hook) if *hook == want))
+                .count()
+        };
+        (
+            hooks(Hook::SubCaps),
+            hooks(Hook::SubOk),
+            hooks(Hook::SubGap),
+            hooks(Hook::SubSplice),
+            code.insns
+                .iter()
+                .filter(|insn| matches!(insn, Insn::SetPath))
+                .count(),
+        )
+    });
+    assert_eq!(counts, (1, 1, 1, 1, 0), "{filter}");
+    if cfg!(feature = "regex") {
+        assert_eq!(machine(&filter), ok(&[r#""abab""#]), "{filter}");
+    }
+}
+
 /// `range`'s first output has the shipped route's representation, so `range(0; 1) | -.` is `-0`
 /// as in jq (#7977 review).
 #[test]

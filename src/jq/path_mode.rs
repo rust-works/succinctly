@@ -1259,39 +1259,37 @@ def _sp_recurse_down: recurse;
 /// [`Prelude::machine_find`] answers in place of the originals.
 ///
 /// `sub/3` folds its state with `.result[$ix] += $gap + $inserts[$ix]` and `.previous = ...`,
-/// path forms the machine does not run yet (they need the path register, #7977 step 8). jq
-/// compiles `p += r` as `r as $t | _modify(p; . + $t)` and `p = v` as `_assign(p; v)`, `r` and
-/// `v` evaluated first; over one fixed path, with an update that answers once, each is a
-/// `setpath`, and `r`'s errors are raised where jq raises them, in the order of `$ix`. Written
-/// so, the fold would still copy `result[$ix]` at every match, as jq's `_modify` does, and slice
-/// `$in` from its start at every match: quadratic in the number of matches. So the fold keeps
-/// each match's `$gap + $inserts[$ix]`, an array per match (`ts`), and the result is built after
-/// it: `result[$ix]` is the concatenation, in match order, of the `$ix`th string of every match
-/// that has one (the first added to `null`, as `+=` on a missing index does), one output per
-/// `$ix` up to the longest match's count, each followed by the text after the last match. The
-/// gaps are slices of `$in`'s codepoints, exploded once after the matches are taken, so an error
-/// `match` raises (an input that is not a string, a bad pattern or flag) comes first, as in jq,
-/// whose `_match_impl` takes every match before the fold starts. No match, or none with a
-/// replacement, answers `$in`, through the `//` as in jq. Everything else is [`PRELUDE`]'s text.
-const MACHINE_PRELUDE: &str = r#"
+/// path forms the machine does not run yet (they need the path register, #7977 step 8), and the
+/// fold costs several machine instructions over cloned values per match (#8232). Written as
+/// jq's own spelling the whole fold would still copy `result[$ix]` at every match, as jq's
+/// `_modify` does, and slice `$in` from its start at every match: quadratic in the number of
+/// matches. So the machine keeps only what needs it: the replacement `[s]` of each match, run on
+/// that match's named-capture object (`_sp_hook_sub_caps`, native, one array for all matches),
+/// in match order. The rest is native. `_sp_hook_sub_ok` says whether the replacements can be
+/// added to the gap, a string (a string or `null` can); when one cannot, the body adds them
+/// itself, as jq does, so the error is raised at that match, before a later match's `s` runs.
+/// `_sp_hook_sub_splice` then builds the answer: `result[$ix]` is the concatenation, in match
+/// order, of `$gap + $inserts[$ix]` over the matches that have an `$ix`th replacement (`null`
+/// adds nothing), one output per `$ix` up to the longest match's count, each followed by the text
+/// after the last match; gaps are slices by codepoint, as `$in[a:b]`. An error `match` raises (an
+/// input that is not a string, a bad pattern or flag) comes first, as in jq, whose `_match_impl`
+/// takes every match before the fold starts. No match, or none with a replacement, answers `$in`,
+/// through the `//` as in jq. Everything else is [`PRELUDE`]'s text.
+const MACHINE_PRELUDE: &str = r"
 def _sp_sub($re; s; $flags):
    . as $in
    | [match($re; $flags)] as $sp_edits
-   | ($in | explode) as $sp_cps
-   | (reduce $sp_edits[] as $edit
-        ({ts: [], previous: 0};
-            ($sp_cps[ .previous: ($edit | .offset) ] | implode) as $gap
-            | [reduce ( $edit | .captures | .[] | select(.name != null) | { (.name) : .string } ) as $pair
-                 ({}; . + $pair) | s ] as $inserts
-            | [range(0; $inserts | length) as $ix | $gap + $inserts[$ix]] as $sp_t
-            | setpath(["ts", (.ts | length)]; $sp_t)
-            | setpath(["previous"]; $edit | .offset + .length) )
-          | . as $sp_state
-          | range(0; [.ts[] | length] | max // 0) as $ix
-          | ([$sp_state.ts[] | .[$ix] // empty] | add) + ($sp_cps[$sp_state.previous:] | implode) )
+   | ($sp_edits | _sp_hook_sub_caps(null)) as $sp_caps
+   | ( [ range(0; $sp_caps | length) as $sp_i
+         | [$sp_caps[$sp_i] | s] as $sp_ins
+         | if ($sp_ins | _sp_hook_sub_ok(null)) then $sp_ins
+           else ([$in, $sp_edits, $sp_i] | _sp_hook_sub_gap(null)) as $sp_gap
+              | [range(0; $sp_ins | length) as $ix | $sp_gap + $sp_ins[$ix]] | empty
+           end ]
+       | [$in, $sp_edits, .] | _sp_hook_sub_splice(null) | .[] )
       // $in;
 .
-"#;
+";
 
 /// The [`PRELUDE`], one definition per entry, parsed on its first call (#5858),
 /// plus the few one-off expressions the interpreter needs a stable `&Expr` for.
@@ -5339,6 +5337,9 @@ impl<'e> Interp<'e> {
                     Expr::Builtin(Builtin::Indices(Box::new(Expr::tracked_value(a.clone()))));
                 emit_delegated(self.mode, &call, &input, &[&a], &reg, sink)
             }
+            Hook::SubCaps | Hook::SubOk | Hook::SubGap | Hook::SubSplice => {
+                sink(hook.over(self.mode, &input, &a)?, reg.clone())
+            }
         })
     }
 
@@ -6153,6 +6154,14 @@ enum Hook {
     MinBy,
     MaxBy,
     StrIndices,
+    /// `sub`'s named-capture objects, one per match ([`sub_captures`]).
+    SubCaps,
+    /// Whether one match's replacements may be added to a string ([`sub_inserts_ok`]).
+    SubOk,
+    /// The text between the previous match and match `i` ([`sub_gap`]).
+    SubGap,
+    /// `sub`'s result strings from the matches and each match's replacements ([`sub_splice`]).
+    SubSplice,
 }
 
 impl Hook {
@@ -6164,6 +6173,10 @@ impl Hook {
             "_sp_hook_min_by" => Self::MinBy,
             "_sp_hook_max_by" => Self::MaxBy,
             "_sp_hook_strindices" => Self::StrIndices,
+            "_sp_hook_sub_caps" => Self::SubCaps,
+            "_sp_hook_sub_ok" => Self::SubOk,
+            "_sp_hook_sub_gap" => Self::SubGap,
+            "_sp_hook_sub_splice" => Self::SubSplice,
             _ => return None,
         })
     }
@@ -6177,6 +6190,10 @@ impl Hook {
             Self::GroupBy => sort_by_keys(mode, input, a, true),
             Self::MinBy => min_max_by(mode, input, a, true),
             Self::MaxBy => min_max_by(mode, input, a, false),
+            Self::SubCaps => sub_captures(input),
+            Self::SubOk => Ok(OwnedValue::Bool(sub_inserts_ok(input))),
+            Self::SubGap => sub_gap(input),
+            Self::SubSplice => sub_splice(input),
             Self::StrIndices => {
                 let call =
                     Expr::Builtin(Builtin::Indices(Box::new(Expr::tracked_value(a.clone()))));
@@ -6192,6 +6209,170 @@ impl Hook {
             }
         }
     }
+}
+
+/// What a `sub` helper is given when the prelude body did not build its input.
+fn sub_shape() -> Raise {
+    // patchcov: coverage tolerate-line reason="unreachable: the machine's `_sp_sub` builds every helper's input"
+    unsupported("a sub helper over a value of the wrong shape")
+}
+
+/// A match object's number field (`offset`, `length`), a codepoint count.
+fn match_count(object: &OwnedValue, key: &str) -> Result<usize, Raise> {
+    match object {
+        OwnedValue::Object(map) => map
+            .get(key)
+            .and_then(OwnedValue::as_f64)
+            .map(|n| n as usize)
+            .ok_or_else(sub_shape),
+        _ => Err(sub_shape()),
+    }
+}
+
+/// `sub`'s per-match capture object: `reduce (.captures[] | select(.name != null) | {(.name):
+/// .string}) as $pair ({}; . + $pair)` over each match of the array `edits`, the later of two
+/// captures of one name replacing the earlier (#8232).
+fn sub_captures(edits: &OwnedValue) -> Result<OwnedValue, Raise> {
+    let OwnedValue::Array(edits) = edits else {
+        return Err(sub_shape());
+    };
+    let mut all = Vec::with_capacity(edits.len());
+    for edit in edits {
+        let mut named = FieldMap::new();
+        let OwnedValue::Object(edit) = edit else {
+            return Err(sub_shape());
+        };
+        if let Some(OwnedValue::Array(captures)) = edit.get("captures") {
+            for capture in captures {
+                let OwnedValue::Object(capture) = capture else {
+                    return Err(sub_shape());
+                };
+                match capture.get("name") {
+                    Some(OwnedValue::String(name)) => {
+                        let value = capture.get("string").cloned().unwrap_or(OwnedValue::Null);
+                        named.insert(String::from(&**name), value);
+                    }
+                    Some(OwnedValue::Null) | None => {}
+                    // patchcov: coverage tolerate-line reason="unreachable: a capture's name is a string or null"
+                    Some(_) => return Err(sub_shape()),
+                }
+            }
+        }
+        all.push(OwnedValue::Object(named.into()));
+    }
+    Ok(OwnedValue::Array(all.into()))
+}
+
+/// Whether every replacement of one match is a string or `null`, the two values `$gap + $insert`
+/// adds to a string without an error; otherwise the prelude body raises jq's own error from `+`.
+fn sub_inserts_ok(inserts: &OwnedValue) -> bool {
+    match inserts {
+        OwnedValue::Array(items) => items
+            .iter()
+            .all(|v| matches!(v, OwnedValue::String(_) | OwnedValue::Null)),
+        _ => false,
+    }
+}
+
+/// The codepoint offset `want` as a byte offset into `text`, from a cursor `(codepoints, bytes)`
+/// that only moves forward unless asked for an earlier offset, and stops at the end.
+fn byte_at(text: &str, cursor: &mut (usize, usize), want: usize) -> usize {
+    if want < cursor.0 {
+        *cursor = (0, 0);
+    }
+    for c in text[cursor.1..].chars() {
+        if cursor.0 == want {
+            break;
+        }
+        cursor.0 += 1;
+        cursor.1 += c.len_utf8();
+    }
+    cursor.1
+}
+
+/// `$in[$previous:$offset]` for the `i`th match of `edits`, `$previous` the end of the match
+/// before it (0 for the first): `sub`'s `$gap`.
+fn sub_gap(input: &OwnedValue) -> Result<OwnedValue, Raise> {
+    let OwnedValue::Array(parts) = input else {
+        return Err(sub_shape());
+    };
+    let [OwnedValue::String(text), OwnedValue::Array(edits), i] = &parts[..] else {
+        return Err(sub_shape());
+    };
+    let i = i.as_f64().ok_or_else(sub_shape)? as usize;
+    let previous = match i.checked_sub(1).and_then(|p| edits.get(p)) {
+        Some(edit) => match_count(edit, "offset")? + match_count(edit, "length")?,
+        None => 0,
+    };
+    let offset = match_count(edits.get(i).ok_or_else(sub_shape)?, "offset")?;
+    let text: &str = text;
+    let mut cursor = (0, 0);
+    let from = byte_at(text, &mut cursor, previous);
+    let to = if offset > previous {
+        byte_at(text, &mut cursor, offset)
+    } else {
+        from
+    };
+    Ok(string(&text[from..to]))
+}
+
+/// `sub`'s results, as jq 1.7.1's `reduce` over the matches builds them (#8232): `result[$ix]` is
+/// the concatenation, in match order, of `$gap + $inserts[$ix]` over each match that has an
+/// `$ix`th replacement, one output per index up to the longest match's count, each followed by
+/// the text after the last match. `$gap` is the text since the previous match's end. Every
+/// replacement is a string or `null` (which adds nothing): [`sub_inserts_ok`] has seen to it.
+fn sub_splice(input: &OwnedValue) -> Result<OwnedValue, Raise> {
+    let OwnedValue::Array(parts) = input else {
+        return Err(sub_shape());
+    };
+    let [OwnedValue::String(text), OwnedValue::Array(edits), OwnedValue::Array(inserts)] =
+        &parts[..]
+    else {
+        return Err(sub_shape());
+    };
+    if edits.len() != inserts.len() {
+        return Err(sub_shape());
+    }
+    let text: &str = text;
+    let mut cursor = (0, 0);
+    let mut previous = 0;
+    let mut results: Vec<String> = Vec::new();
+    for (edit, inserts) in edits.iter().zip(inserts.iter()) {
+        let OwnedValue::Array(inserts) = inserts else {
+            return Err(sub_shape());
+        };
+        let (offset, length) = (match_count(edit, "offset")?, match_count(edit, "length")?);
+        let gap = if offset > previous {
+            let from = byte_at(text, &mut cursor, previous);
+            let to = byte_at(text, &mut cursor, offset);
+            &text[from..to]
+        } else {
+            ""
+        };
+        if results.len() < inserts.len() {
+            results.resize(inserts.len(), String::new());
+        }
+        for (result, insert) in results.iter_mut().zip(inserts.iter()) {
+            result.push_str(gap);
+            match insert {
+                OwnedValue::String(s) => result.push_str(s),
+                OwnedValue::Null => {}
+                _ => return Err(sub_shape()),
+            }
+        }
+        previous = offset + length;
+    }
+    let tail = &text[byte_at(text, &mut cursor, previous)..];
+    Ok(OwnedValue::Array(
+        results
+            .into_iter()
+            .map(|mut result| {
+                result.push_str(tail);
+                string(&result)
+            })
+            .collect::<Vec<_>>()
+            .into(),
+    ))
 }
 
 /// `type_error2`: `"<kind> (<dump>) and <kind> (<dump>) <msg>"`.
