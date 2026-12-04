@@ -119959,10 +119959,7 @@ pub(crate) fn settle_then_replay<I>(
             // on as the streaming route reads it, so a consumer that stops (`first`) stops the
             // rest of its outputs from being computed.
             streaming = true;
-            if matches!(
-                core::mem::take(&mut outputs).replay(&mut sink),
-                Demand::Stop
-            ) {
+            if matches!(flush_settled(&mut outputs, &mut sink), Demand::Stop) {
                 flushed_stop = true;
                 return Demand::Stop;
             }
@@ -119980,6 +119977,13 @@ pub(crate) fn settle_then_replay<I>(
         Demand::Stop => Flow::Stopped { pending: None },
         Demand::Continue => flow,
     }
+}
+
+/// Feed what [`settle_then_replay`] held to `sink`, leaving the buffer empty. Out of line, so the
+/// buffer's temporaries are not in the frame of the closure every streamed output passes through.
+#[inline(never)]
+fn flush_settled<I>(outputs: &mut SettledOutputs<I>, sink: &mut impl FnMut(I) -> Demand) -> Demand {
+    core::mem::take(outputs).replay(sink)
 }
 
 /// How many outputs [`settle_then_replay`] holds before it reads the rest as the streaming route
