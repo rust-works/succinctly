@@ -1412,6 +1412,11 @@ fn blocks_leaf(e: &Expr, tracks: bool) -> bool {
     }
 }
 
+/// `map(f)` as jq defines it, `[.[] | f]` (#8352).
+fn map_as_collect(f: &Expr) -> Expr {
+    Expr::array(Expr::pipe(alloc::vec![Expr::Iterate, f.clone()]))
+}
+
 /// The path expression of an assignment.
 fn assigned_path(e: &Expr) -> Option<&Expr> {
     match e {
@@ -3633,6 +3638,23 @@ impl<'e> Compiler<'_, 'e> {
             }
             Expr::Builtin(b) if self.native_builtin(b) => {
                 self.leaf_code(e, true)?;
+            }
+            // `map(f)` whose `[.[] | f]` is one leaf (#8352): jq defines `map(f)` as
+            // `[.[] | f]`, so it runs as that collect does when written out, one pass of
+            // `Interp::eval`, where the prelude's body took a fork point, a backtrack and a call
+            // of `f` per element on the machine (1.33x the shipped route's instructions for
+            // `map(. + 1)`). An `f` that calls a `def`, or holds what no leaf may, keeps the body.
+            Expr::Builtin(Builtin::Map(f))
+                if self.wide
+                    && is_leaf(
+                        &map_as_collect(f),
+                        Rule {
+                            wide: true,
+                            ..self.rule()
+                        },
+                    ) =>
+            {
+                self.leaf_over(map_as_collect(f), &[])?;
             }
             Expr::Builtin(b) => match prelude_call(b) {
                 Some((name, args)) => {

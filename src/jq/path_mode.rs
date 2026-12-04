@@ -3882,6 +3882,11 @@ impl<'e> Interp<'e> {
             Expr::Arithmetic {
                 op, left, right, ..
             } => {
+                // `. op K` and `K op .`, `K` a constant (#8352): out of line, so this frame,
+                // which every nested `eval` stacks, does not grow.
+                if matches!(**left, Expr::Identity) || matches!(**right, Expr::Identity) {
+                    return self.arith_over_input(expr, *op, left, right, env, input, reg, sink);
+                }
                 if let Some(value) = self.constant(expr) {
                     return sink(value, reg);
                 }
@@ -4485,6 +4490,40 @@ impl<'e> Interp<'e> {
             }
             ObjectKey::Bare => Err(unsupported("a bare object entry (yq only)")), // patchcov: coverage tolerate-line reason="unreachable: a bare object entry is yq syntax, never produced by the jq parser"
         }
+    }
+
+    /// `expr`, the arithmetic `left op right` with `.` on one side: with a constant `K` on the
+    /// other (`. op K`, `K op .`, #8352) neither operand is a generator or reads the register, so
+    /// the operator runs on the input and the constant, where [`Self::binop`] would run two
+    /// subexps to find them (about a third of `[.[] | . + 1]`'s instructions); otherwise as
+    /// [`Self::eval`] runs any arithmetic. Out of line, as `eval`'s frame is on every level.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn arith_over_input(
+        &self,
+        expr: &'e Expr,
+        op: ArithOp,
+        left: &'e Expr,
+        right: &'e Expr,
+        env: &Env<'e>,
+        input: OwnedValue,
+        reg: Reg,
+        sink: &mut Sink<'_>,
+    ) -> R {
+        let mode = self.mode;
+        let value = match (left, right) {
+            (Expr::Identity, k) => self.constant(k).map(|k| combine_in(mode, op, &input, &k)),
+            (k, _) => self.constant(k).map(|k| combine_in(mode, op, &k, &input)),
+        };
+        if let Some(value) = value {
+            return sink(value.map_err(raise_eval)?, reg);
+        }
+        if let Some(value) = self.constant(expr) {
+            return sink(value, reg);
+        }
+        self.binop(left, right, env, &input, &reg, sink, &mut |l, r| {
+            combine_in(mode, op, l, r)
+        })
     }
 
     /// A C binary builtin (`_plus`, `_equal`, ...): both operands are
