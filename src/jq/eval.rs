@@ -43068,8 +43068,8 @@ pub fn eval_owned_scalar_fast<S: EvalSemantics>(
 /// (#5526), the error `check_value_tree_depth` already returns.
 ///
 /// The CLI has its own `catch_unwind` nets for this (#1793, #5526); a library
-/// caller of [`eval`] has no such net and must never see a raw unwind from
-/// an over-deep document (#2627). No guard the evaluator reaches panics any
+/// caller of [`eval`] or [`eval_full`] has no such net and must never see a raw
+/// unwind from an over-deep document (#2627, #8323). No guard the evaluator reaches panics any
 /// more (the path walkers, `to_owned_with_comments`,
 /// `owned_from_standard_json_at_depth` and `owned_identity_recurse_step` all
 /// return the same tagged error directly), so this is a backstop for a
@@ -43129,6 +43129,17 @@ fn contain_depth_panic<'a, W>(f: impl FnOnce() -> QueryResult<'a, W>) -> QueryRe
 /// ways the routing would misread.
 #[doc(hidden)]
 pub fn eval_full<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    expr: &Expr,
+    cursor: JsonCursor<'a, W>,
+) -> QueryResult<'a, W> {
+    // Contained like [`eval`] (#8323): a library caller has no `catch_unwind` of its own, and
+    // the interpreter's infallible conversions (`to_owned_lossy`) still assert the value-tree
+    // bound on a thread with no registered stack floor.
+    contain_depth_panic(move || eval_full_routed::<W, S>(expr, cursor))
+}
+
+/// [`eval_full`] past its containment of a depth panic.
+fn eval_full_routed<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     expr: &Expr,
     cursor: JsonCursor<'a, W>,
 ) -> QueryResult<'a, W> {

@@ -9544,7 +9544,10 @@ It is the shipped route's "caught when it is read" divergence, met by each route
 The library has no parse-depth check of its own on either route, so over 300 nested arrays around `1`, which jq 1.7.1 rejects with `Exceeds depth limit for parsing at line 1, column 257` and `succinctly jq` refuses as jq does ("Nesting depth" above), which programs answer depends on the route too.
 With `def f: if type == "array" then .[0] | f else . end;`, `reduce f as $x (null; $x)`, `last(f)` and `f as [$x] ?// $x | $x` answer `1` with the machine on and off.
 `[..] | length`, `[paths] | length` and `def r: ., (.[]? | r); [r] | length` answer `301`, `300` and `301` with it off, and with it on raise `nesting depth exceeds limit of 256`, the bound on a materialized container (`MAX_NESTING_DEPTH`, "Nesting depth" above), as the machine decodes what they collect.
-Past 384 levels a library call on a thread with no registered stack budget (`with_stack_budget`) that materializes the document, `[paths]`, `[..]` or `tojson` among them, panics with `nesting depth exceeds limit of 384` instead of refusing, with the machine on or off ([#8323](https://github.com/rust-works/succinctly/issues/8323)).
+Past 384 levels a library call on a thread with no registered stack budget (`with_stack_budget`) that materializes the document, `[paths]`, `[..]` or `tojson` among them, refuses with `nesting depth exceeds limit of 384`, with the machine on or off, from `eval_full` as it did from `eval` ([#8323](https://github.com/rust-works/succinctly/issues/8323)).
+It panicked from `eval_full` until #8323.
+The refusal is a `resource_limit` error, so no `?` or `try` takes it, and `succinctly jq` never reaches it, since it refuses such a document at parse time.
+`jq::eval` refuses `tojson` and `==` over such a document earlier, at the materialized container's own bound, with `nesting depth exceeds limit of 256`.
 `eval_lenient` and `eval_generic::eval` decline the machine and answer as before #8315.
 
 ## An input read whole with no room for it (#7576)
