@@ -43003,12 +43003,17 @@ fn count_elements<W: Clone + AsRef<[u64]>>(
 /// with jq's message, the position counted from the start of the text:
 /// `Exceeds depth limit for parsing at line 1, column 257` for 257 nested arrays.
 ///
-/// The verdict belongs to the document, not to the node `cursor` stands on: jq never hands a
-/// program any value of a text it refused, so a cursor into such a document is refused wherever
-/// it stands, and a cursor into a document jq accepts never is. It is computed on the first
-/// call over an index and cached on the index, so evaluating many programs over one index reads
-/// the document's balanced parentheses once. yq mode (`YqSemantics`) is not checked, and neither
-/// is a document the evaluator wrote out from a value (`eval_reindexed_document`).
+/// The verdict belongs to the top-level value `cursor` stands in, not to the node it stands on:
+/// jq never hands a program any part of a value it refused, so a cursor into it is refused
+/// wherever it stands, and a cursor into a document jq accepts never is. A text of several
+/// top-level values is read as jq reads its input, a value at a time: a value before the one
+/// holding the refused bracket answers, as jq prints its results before it refuses, and that
+/// value and every one after it are refused, with the position jq names in the whole text
+/// (`1 <300 nested arrays>` answers `1` at the first value and refuses at column 259 from the
+/// second on). The verdict is computed on the first call over an index and cached on the index,
+/// so evaluating many programs over one index reads the document's balanced parentheses once.
+/// yq mode (`YqSemantics`) is not checked, and neither is a document the evaluator wrote out
+/// from a value (`eval_reindexed_document`).
 ///
 /// # Nesting depth
 ///

@@ -16,10 +16,12 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::Mutex;
 
-use succinctly::jq::eval_generic::{eval_with_cursor_using, GenericResult};
+use succinctly::jq::eval_generic::{
+    eval_with_cursor_prechecked, eval_with_cursor_using, GenericResult,
+};
 use succinctly::jq::{
-    eval, eval_full, eval_lenient, parse, parse_plain, set_call_machine, substitute_named_args,
-    JqSemantics, OwnedValue, QueryResult,
+    eval, eval_full, eval_full_prechecked, eval_lenient, parse, parse_plain, set_call_machine,
+    substitute_named_args, JqSemantics, OwnedValue, QueryResult,
 };
 use succinctly::json::JsonIndex;
 
@@ -412,25 +414,21 @@ fn a_call_that_fails_keeps_nothing_8315() {
 
 /// The machine answers as the shipped route does where the shipped route reads the document
 /// lazily, through every entry: a document that holds a lone surrogate where the program does not
-/// read, one nested 300 deep (past the materializer's 256), and a run whose memo would have
-/// materialized the document's root after it registered more than 64 subtrees. The value entry,
-/// which has no cursor to read through, declines the machine. Outputs and errors are the shipped
-/// route's, and a node it answers borrowed comes back borrowed.
+/// read, and a run whose memo would have materialized the document's root after it registered
+/// more than 64 subtrees. The value entry, which has no cursor to read through, declines the
+/// machine. Outputs and errors are the shipped route's, and a node it answers borrowed comes back
+/// borrowed. A document nested past the materializer's 256 is
+/// [`the_machine_reads_a_deep_document_lazily_through_the_prechecked_entries_8315`]'s.
 #[cfg(feature = "std")]
 #[test]
 fn the_machine_reads_the_document_as_lazily_as_the_shipped_route_8315() {
     let _switch = switch();
-    let deep = format!("{}1{}", "[".repeat(300), "]".repeat(300));
     let records: Vec<String> = (0..100).map(|k| format!(r#"[{{"k":{k}}}]"#)).collect();
     let records = format!("[{}]", records.join(","));
-    let rows: [(&str, &str); 3] = [
+    let rows: [(&str, &str); 2] = [
         (
             r#"def f: if type == "object" then .a | f else . end; f"#,
             r#"{"a":1,"b":"\ud800"}"#,
-        ),
-        (
-            r#"def f: if type == "array" then .[0] | f else . end; f"#,
-            &deep,
         ),
         (
             r#"def f: if type == "array" then .[] | f else . end; [limit(70; .[]) | tojson] as $x | .[99] | f"#,
@@ -448,6 +446,51 @@ fn the_machine_reads_the_document_as_lazily_as_the_shipped_route_8315() {
                 !off.1 || on.1,
                 "{entry}, borrowed off and owned on: {program}"
             );
+        }
+    }
+}
+
+/// A document nested 300 deep, past the materializer's 256 (its innermost container of a 256-deep
+/// text sits at depth 255), is read lazily by the machine as by the shipped route. The public
+/// jq-mode entries refuse it before the program runs since #8330, as jq 1.7.1's parser does, so
+/// the lazy read is reached through the `_prechecked` entries `succinctly jq` calls after its own
+/// check (which refuses this document too): with the machine on and off they answer the innermost
+/// `1`, borrowed, and the public entries answer jq's refusal either way.
+#[cfg(feature = "std")]
+#[test]
+fn the_machine_reads_a_deep_document_lazily_through_the_prechecked_entries_8315() {
+    let _switch = switch();
+    let deep = format!("{}1{}", "[".repeat(300), "]".repeat(300));
+    let json = deep.as_bytes();
+    let expr = parse(r#"def f: if type == "array" then .[0] | f else . end; f"#).expect("parses");
+    let index = JsonIndex::build(json);
+    let refusal = "error: Exceeds depth limit for parsing at line 1, column 257".to_string();
+    for machine in [false, true] {
+        set_call_machine(machine);
+        let prechecked = [
+            from_query(eval_full_prechecked::<Vec<u64>, JqSemantics>(
+                &expr,
+                index.root(json),
+            )),
+            from_generic(eval_with_cursor_prechecked::<JqSemantics, _>(
+                &expr,
+                index.root(json),
+            )),
+        ];
+        let public = [
+            from_query(eval::<Vec<u64>, JqSemantics>(&expr, index.root(json))),
+            from_query(eval_full::<Vec<u64>, JqSemantics>(&expr, index.root(json))),
+            from_generic(eval_with_cursor_using::<JqSemantics, _>(
+                &expr,
+                index.root(json),
+            )),
+        ];
+        set_call_machine(true);
+        for answer in prechecked {
+            assert_eq!(answer, (vec!["1".to_string()], true), "machine {machine}");
+        }
+        for answer in public {
+            assert_eq!(answer, (vec![refusal.clone()], true), "machine {machine}");
         }
     }
 }

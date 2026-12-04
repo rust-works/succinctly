@@ -15538,8 +15538,8 @@ fn filename_for_path(path: &[OwnedValue]) -> String {
 /// `line` and `column` builtins to return actual values. It uses jq semantics;
 /// use [`eval_with_cursor_using`] to select yq semantics.
 ///
-/// A JSON document nested past jq 1.7.1's parse limit (256 arrays deep, 129 objects) is refused
-/// before the program runs, as [`eval_with_cursor_using`] describes (#8330).
+/// A JSON document nested past jq 1.7.1's parse limit (more than 256 nested arrays, or more
+/// than 128 nested objects) is refused in jq mode before the program runs, as [`eval_with_cursor_using`] describes (#8330).
 pub fn eval_with_cursor<C: DocumentCursor>(expr: &Expr, cursor: C) -> GenericResult<C::Value> {
     eval_with_cursor_using::<JqSemantics, C>(expr, cursor)
 }
@@ -15576,11 +15576,13 @@ pub fn eval_with_cursor<C: DocumentCursor>(expr: &Expr, cursor: C) -> GenericRes
 /// deep, an object 129, or any mix that puts more than 256 entries on jq's parse stack) is
 /// refused before the program runs, with jq's message (`Exceeds depth limit for parsing at line
 /// 1, column 257`) as a decode-failure-tagged [`GenericResult::Error`], whatever the program
-/// (`.` included), and whichever node of the document `cursor` stands on (#8330). The verdict is
-/// computed on the first call and cached on the document's index, so later calls over the same
-/// index do not read the document again. yq mode is not checked, and neither is a document the
-/// evaluator wrote out from a value. [`eval_using`], which is handed a value rather than a
-/// document, has no text to check.
+/// (`.` included), and whichever node of the refused top-level value `cursor` stands on (#8330).
+/// In a text of several top-level values, those before the one jq refuses answer, as jq prints
+/// their results before it refuses, and that value and every one after it are refused, as
+/// [`crate::jq::eval`] describes. The verdict is computed on the first call and cached on the
+/// document's index, so later calls over the same index do not read the document again. yq mode
+/// is not checked, and neither is a document the evaluator wrote out from a value.
+/// [`eval_using`], which is handed a value rather than a document, has no text to check.
 pub fn eval_with_cursor_using<S: EvalSemantics, C: DocumentCursor>(
     expr: &Expr,
     cursor: C,
