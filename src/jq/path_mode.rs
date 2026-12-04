@@ -6567,7 +6567,12 @@ fn slice_bounds(len: usize, bounds: &FieldMap<OwnedValue>) -> Option<(usize, usi
         }
     };
     let n = len as f64;
-    let (mut dstart, mut dend) = (bound("start", 0.0)?, bound("end", n)?);
+    Some(slice_range(len, bound("start", 0.0)?, bound("end", n)?))
+}
+
+/// [`slice_bounds`] of the two bounds as numbers, `parse_slice`'s rule.
+fn slice_range(len: usize, mut dstart: f64, mut dend: f64) -> (usize, usize) {
+    let n = len as f64;
     if dstart.is_nan() {
         dstart = 0.0;
     }
@@ -6590,7 +6595,31 @@ fn slice_bounds(len: usize, bounds: &FieldMap<OwnedValue>) -> Option<(usize, usi
     if end < len && (end as f64) < dend {
         end += 1;
     }
-    Some((start, end.max(start)))
+    (start, end.max(start))
+}
+
+/// `.[start:end]` of a string or an array with integer bounds (`None` for either bound is `null`,
+/// the default), as `jv_get` answers it for the key [`static_slice_key`] builds; `None` for any
+/// other container, which the general path answers.
+fn slice_static(
+    container: &OwnedValue,
+    start: Option<i64>,
+    end: Option<i64>,
+) -> Option<OwnedValue> {
+    let bound = |b: Option<i64>, default: usize| b.map_or(default as f64, |b| b as f64);
+    match container {
+        OwnedValue::String(text) => {
+            let len = text.chars().count();
+            let (start, end) = slice_range(len, bound(start, 0), bound(end, len));
+            let slice: String = text.chars().skip(start).take(end - start).collect();
+            Some(string(&slice))
+        }
+        OwnedValue::Array(items) => {
+            let (start, end) = slice_range(items.len(), bound(start, 0), bound(end, items.len()));
+            Some(OwnedValue::Array(items.slice(start..end)))
+        }
+        _ => None,
+    }
 }
 
 /// A number's double, `None` for anything else.

@@ -458,6 +458,86 @@ pub(super) struct LeafCode {
     /// variable's value stands ([`var_reads_position`]), which gives the document back
     /// (`Vm::ext_leaf`): the shipped route binds some sources at their position and others at none.
     pub positional: Vec<bool>,
+    /// A leaf whose whole body is one of a few cheap shapes ([`FastLeaf`], #8221): over a value it
+    /// runs as the shape says, without `Interp::eval`, and gives the general path anything it
+    /// does not answer itself.
+    pub fast: Option<FastLeaf>,
+}
+
+/// A leaf shape that answers over values without `Interp::eval` (#8221). Every case answers one
+/// output; what it cannot answer (an operand that is no string, a slice of a number, a variable
+/// the view does not hold as a value) it leaves to the general path, which raises the error and
+/// builds the identities.
+///
+/// A recursive call inside a builtin's argument or an interpolation runs on the machine into a
+/// slot, and then the node runs as one leaf over those slots ([`Compiler::over_values`]), so each
+/// level of such a recursion costs a leaf per interpolation and per builtin. What a leaf costs is
+/// its body on the interpreter: `ltrimstr` alone was 11,000 instructions, through the shipped
+/// evaluator and back, where the work is one `starts_with`.
+pub(super) enum FastLeaf {
+    /// `"a\($x)b"`, every slot a variable: the text with each slot's `tostring`, as
+    /// `Interp::interpolate` builds it.
+    Interpolation(Vec<FastPart>),
+    /// `ltrimstr($v)` (`suffix: false`) or `rtrimstr($v)`, `$v` entry `var` of the leaf's
+    /// variables: over a string input and a string `$v` that it matches, the string without it. A
+    /// miss hands the input back, which the general path answers (`c_builtin_identity::kept`).
+    Trim { suffix: bool, var: usize },
+    /// `.[a:b]` with integer-spelled or absent bounds, over a string or an array.
+    Slice {
+        start: Option<i64>,
+        end: Option<i64>,
+    },
+}
+
+/// One part of a [`FastLeaf::Interpolation`].
+pub(super) enum FastPart {
+    Text(Box<str>),
+    /// The leaf's variable at this index.
+    Var(usize),
+}
+
+/// The [`FastLeaf`] of leaf body `e`, whose free variables are `vars`.
+fn fast_leaf(e: &Expr, vars: &[(Box<str>, u16, u16)]) -> Option<FastLeaf> {
+    #[cfg(test)]
+    if super::NO_FAST_LEAVES.with(core::cell::Cell::get) {
+        return None;
+    }
+    let var_of = |e: &Expr| match e {
+        Expr::Var(name) if !name.starts_with(LOADVN) => {
+            vars.iter().position(|(n, ..)| **n == **name)
+        }
+        _ => None,
+    };
+    match e {
+        Expr::StringInterpolation(parts) => {
+            let mut fast = Vec::with_capacity(parts.len());
+            for part in parts {
+                fast.push(match part {
+                    StringPart::Literal(text) => FastPart::Text(text.as_str().into()),
+                    StringPart::Expr(slot) => FastPart::Var(var_of(slot)?),
+                });
+            }
+            Some(FastLeaf::Interpolation(fast))
+        }
+        Expr::Builtin(Builtin::Ltrimstr(arg)) => Some(FastLeaf::Trim {
+            suffix: false,
+            var: var_of(arg)?,
+        }),
+        Expr::Builtin(Builtin::Rtrimstr(arg)) => Some(FastLeaf::Trim {
+            suffix: true,
+            var: var_of(arg)?,
+        }),
+        Expr::Slice {
+            start,
+            end,
+            start_key: None,
+            end_key: None,
+        } => Some(FastLeaf::Slice {
+            start: *start,
+            end: *end,
+        }),
+        _ => None,
+    }
 }
 
 /// How a native sort leaf runs over a value ([`LeafCode::sorts`]): `unique` of an array is
@@ -2335,6 +2415,11 @@ impl<'e> Compiler<'_, 'e> {
         } else {
             Vec::new()
         };
+        let fast = if native || self.staged || ext {
+            None
+        } else {
+            fast_leaf(&e, &vars)
+        };
         self.hands_back |= ext && (self.owned_top || positional.iter().any(|p| *p));
         self.leaf_top = leaf_outputs_values(&e, self.owned_top);
         self.code.leaves.push(LeafCode {
@@ -2349,6 +2434,7 @@ impl<'e> Compiler<'_, 'e> {
             sorts: sorting,
             positional,
             ext,
+            fast,
         });
         let k = (self.code.leaves.len() - 1) as u32;
         let keeps = ext || leaf_keeps_nodes(&self.code.leaves[k as usize].expr);

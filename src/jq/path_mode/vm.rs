@@ -1320,13 +1320,40 @@ impl LeafView<'_> {
     /// `LOADV` of the leaf's free variable `name`, or `None` when the leaf has none of that name
     /// (a name the leaf binds itself is found before the view is asked).
     pub(super) fn var(&self, name: &str) -> Option<OwnedValue> {
-        let (_, level, idx) = self.vars.iter().find(|(n, ..)| **n == *name)?;
+        let i = self.vars.iter().position(|(n, ..)| **n == *name)?;
+        Some(self.value_at(i))
+    }
+
+    /// The value of the leaf's variable `i`, as it sits in its slot: `None` for a slot that holds
+    /// no value as a value (a closure, a node of the document), which the general path reads.
+    fn var_ref(&self, i: usize) -> Option<&OwnedValue> {
+        let at = self.slot_of(i);
+        match self.slots {
+            Slots::Owned(slots) => match &slots[at] {
+                Slot::Val(v) => Some(v),
+                _ => None,
+            },
+            Slots::Doc(slots, _) => match &slots[at] {
+                Slot::Val(DocVal::Owned(v)) => Some(v),
+                _ => None,
+            },
+        }
+    }
+
+    /// Where the leaf's variable `i` sits in the slots.
+    fn slot_of(&self, i: usize) -> usize {
+        let (_, level, idx) = &self.vars[i];
         let mut f = self.frames.index;
         for _ in 0..*level {
             f = self.frames.data[f as usize].value.env as isize;
         }
-        let at = self.frames.data[f as usize].value.base as usize + *idx as usize;
-        Some(match self.slots {
+        self.frames.data[f as usize].value.base as usize + *idx as usize
+    }
+
+    /// [`Self::var`] of the leaf's variable `i`.
+    fn value_at(&self, i: usize) -> OwnedValue {
+        let at = self.slot_of(i);
+        match self.slots {
             Slots::Owned(slots) => match &slots[at] {
                 Slot::Val(v) => v.clone(),
                 _ => OwnedValue::Null,
@@ -1340,7 +1367,47 @@ impl LeafView<'_> {
                 Slot::Val(DocVal::Node(n)) => doc.owned(*n).unwrap_or(OwnedValue::Null),
                 _ => OwnedValue::Null,
             },
-        })
+        }
+    }
+}
+
+/// What a leaf of a cheap shape answers over `input` and its variables ([`compile::FastLeaf`],
+/// #8221), or `None` for the general path: `Interp::eval` over the same leaf.
+#[inline]
+fn fast_answer(
+    mode: EvalTag,
+    fast: &compile::FastLeaf,
+    view: &LeafView<'_>,
+    input: &OwnedValue,
+) -> Option<OwnedValue> {
+    match fast {
+        compile::FastLeaf::Interpolation(parts) => {
+            let mut text = String::new();
+            for part in parts {
+                match part {
+                    compile::FastPart::Text(t) => text.push_str(t),
+                    compile::FastPart::Var(i) => match view.var_ref(*i)? {
+                        OwnedValue::String(s) => text.push_str(s.as_str()),
+                        v => text.push_str(&to_string_in(mode, v)),
+                    },
+                }
+            }
+            Some(string(&text))
+        }
+        compile::FastLeaf::Trim { suffix, var } => {
+            let (OwnedValue::String(s), OwnedValue::String(affix)) = (input, view.var_ref(*var)?)
+            else {
+                return None;
+            };
+            let (s, affix) = (s.as_str(), affix.as_str());
+            let trimmed = if *suffix {
+                s.strip_suffix(affix)
+            } else {
+                s.strip_prefix(affix)
+            };
+            trimmed.map(string)
+        }
+        compile::FastLeaf::Slice { start, end } => slice_static(input, *start, *end),
     }
 }
 
@@ -3332,6 +3399,18 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             frames: &self.frames,
             slots: V::view(&self.slots, self.doc),
         };
+        // A leaf of a cheap shape (#8221) answers without the interpreter; one it cannot answer
+        // (an error, a kept input, a value that is no string) takes the path below.
+        if let Some(fast) = &leaf.fast {
+            if let Some(v) = fast_answer(self.code.mode, fast, &view, &input) {
+                #[cfg(test)]
+                FAST_ANSWERS.with(|n| n.set(n.get() + 1));
+                self.check_clock()?;
+                self.check_leaf(&v)?;
+                self.push_owned(v)?;
+                return Ok(Flow::Next(pc + 1));
+            }
+        }
         // A native sort leaf over a value (#8311): sorted here, its keys computed on
         // `Interp::eval`, in place of the existing evaluator, which would write the value out and
         // index it again first.
@@ -4978,6 +5057,16 @@ std::thread_local! {
     /// The instructions [`Vm::step`] ran on this thread, by name, for the instruction test.
     static EXECUTED: core::cell::RefCell<alloc::collections::BTreeSet<&'static str>> =
         const { core::cell::RefCell::new(alloc::collections::BTreeSet::new()) };
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// The leaves of a cheap shape ([`compile::FastLeaf`]) answered on this thread, by
+    /// [`fast_answer`], for the tests of #8221.
+    static FAST_ANSWERS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    /// Whether the compiler leaves every leaf to the general path on this thread, so that a test
+    /// can ask that no answer changes ([`compile::fast_leaf`]).
+    static NO_FAST_LEAVES: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
