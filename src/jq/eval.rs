@@ -42904,14 +42904,19 @@ fn count_elements<W: Clone + AsRef<[u64]>>(
 /// turns it off for the process, and such a program then runs on this evaluator, which refuses a
 /// recursion past its native-stack floor with `f/1 exceeded maximum recursion depth`.
 ///
-/// Over a document that decodes, the answers are equal on both routes, with one exception that
-/// predates #8315: [`eval_full`]'s shipped route walks an object with a duplicate key as if it held
-/// both members, so over `{"a":1,"a":2}` `[..] | length` is `3` there and `2` in jq, in every other
-/// entry and on the machine. Over a document that does not decode, the two routes decode different
-/// parts of it, so each can answer a program the other refuses: the machine binds a node to a
-/// variable without decoding it, and decodes what a constructor collects and the document a path
-/// form reads. The representation of an answer can differ: with the machine on, a result is
-/// borrowed (`One`, `Many`) only where the machine hands back a node of the document unchanged. Any
+/// Over a document that decodes, the answers are equal on both routes, with two exceptions on
+/// [`eval_full`]'s shipped route, both older than #8315, where the machine answers as every other
+/// entry does. That route walks an object with a duplicate key as if it held both members, so over
+/// `{"a":1,"a":2}` `[..] | length` is `3` there and `2` in jq. And it answers succinctly's
+/// extensions from stub positions: `line` and `column` are `0`, `key` and `parent` lose their
+/// context and `at_offset` is refused, so with `def r($n): if $n <= 0 then . else r($n - 1) end;`
+/// over `{"a":{"b":{"b":{"c":3}}},"x":[1,[2,[3]]]}`, `.a.b | r(0) | [line, column, document_index]`
+/// is `[0,0,0]` there with the machine off and `[1,11,0]` with it on, as through this entry. Over a
+/// document that does not decode, the two routes decode different parts of it, so each can answer a
+/// program the other refuses: the machine binds a node to a variable without decoding it, and
+/// decodes what a constructor collects and the document a path form reads. The representation of an
+/// answer can differ: with the machine on, a result is borrowed (`One`, `Many`) only where the
+/// machine hands back a node of the document unchanged. Any
 /// value that passed through a constructor or a variable on the way out (`[f] | .[0]`, `[f][0]`,
 /// `[f] | first`, `f as $x | [$x] | .[0]`, `[., f] | .[1]`) may come back as an owned value
 /// (`Owned`, `ManyOwned`), and so may every output of a run that:
