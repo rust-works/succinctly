@@ -1576,9 +1576,13 @@ fn over_node(e: &Expr) -> bool {
                 | B::Indices(_)
                 | B::Index(_)
                 | B::Rindex(_)
-                // `add` (#8336), which the shipped evaluator folds element by element from the
-                // node's cursor: no vector of the array, and no owned copy of it first.
+                // `add` and `reverse` (#8336), which the shipped evaluator runs from the node's
+                // cursor: `add` folds element by element (no vector of the array, and no owned
+                // copy of it first: 31 MB for 3,000,000 numbers, where the copy took 336 MB),
+                // and `reverse` builds its answer without the copy (about 20% less peak memory
+                // and 35% fewer instructions). `flatten` and `join` measured no better there.
                 | B::Add
+                | B::Reverse
         ),
         _ => false,
     }
