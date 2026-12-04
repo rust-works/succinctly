@@ -16553,17 +16553,21 @@ fn a_run_leaves_a_handle_on_what_it_registered_8289() {
             Some(Ok(DocVal::Node(n))) => n,
             other => panic!("{other:?}"),
         };
-        // A document this small is materialized whole once the run reads it: the one subtree
-        // the run registered is its root.
+        // The run has read one node once (#8299 keeps it on the index), so the one subtree it
+        // registered is the node it decoded.
         let _ = doc.owned(a).expect("a decodes");
         let Some(OwnedValue::Array(held)) = doc.remembered() else {
             panic!("a handle on what the run registered");
         };
         assert_eq!(held.len(), 1);
-        assert_eq!(held[0].to_json(), text);
-        // The handle is a handle: the root the run hands on is the storage it holds.
+        assert_eq!(held[0].to_json(), r#"{"p":[4],"a":null}"#);
+        // The handle is a handle: the member of the root the run hands on is the storage it holds.
         let root = doc.take_root().expect("the root");
-        assert!(held[0].shares_storage_with(&root), "a handle, not a copy");
+        let OwnedValue::Object(map) = &root else {
+            panic!("an object")
+        };
+        let member = map.get("a").expect("a");
+        assert!(held[0].shares_storage_with(member), "a handle, not a copy");
     });
 }
 
