@@ -292,11 +292,25 @@ class CiWiringTests(unittest.TestCase):
                     for line in found.group(1).split("\n")
                     if not line.lstrip().startswith("#")
                 )
-                # Every step that can run cargo, however its `run:` is written.
+                # Every step that can run cargo, however its `run:` is written. #8324: but for the
+                # `matrix.lint` steps of the macOS leg, which run clippy and rustdoc, not a test
+                # or a build of the CLI binary, so they have no profile to share with a step that
+                # builds one; they are held to that below instead.
+                steps = re.split(r"^      - ", body, flags=re.M)[1:]
+                lint = [step for step in steps if "matrix.lint\n" in step and "matrix.testCmd" not in step]
+                self.assertEqual(
+                    [bool(re.search(r"cargo (clippy|doc)\b", step)) for step in lint],
+                    [True] * len(lint),
+                )
+                self.assertEqual(len(lint), 2 if job == "test-macos-arm-matrix" else 0)
+                for step in lint:
+                    self.assertNotIn("matrix.testCmd", step)
+                    self.assertNotRegex(step, r"cargo (test|build|run)\b")
                 cargo = [
                     step
-                    for step in re.split(r"^      - ", body, flags=re.M)[1:]
-                    if "matrix.testCmd" in step or re.search(r"\bcargo\b", step)
+                    for step in steps
+                    if step not in lint
+                    and ("matrix.testCmd" in step or re.search(r"\bcargo\b", step))
                 ]
                 self.assertEqual(len(cargo), 2, [step.split("\n", 1)[0] for step in cargo])
                 for step in cargo:

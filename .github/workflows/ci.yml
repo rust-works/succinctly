@@ -86,10 +86,20 @@ jobs:
             # 'target_os = "macos"' -- '*.rs'`; add a new one here, or label the PR
             # `ci:macos`), the build script, dependency / toolchain / cargo config changes,
             # the deep-recursion test list, and the workflows. `build.rs` and `rust-toolchain*`
-            # do not exist today; they are listed so adding one is covered.
+            # do not exist today; they are listed so adding one is covered. The `simd` leg also
+            # lints and documents the macOS cfgs (#8324), so the files that are mostly or only
+            # macOS code (the allocator and the binary that installs it, the Apple halves of the
+            # process-level helpers) are here too: a lint in one of them fails only on macOS.
             macos:
               - 'src/jq/math.rs'
               - 'src/jq/local_zone.rs'
+              - 'src/jq/locale_time.rs'
+              - 'src/jq/environ.rs'
+              - 'src/large_alloc.rs'
+              - 'src/main.rs'
+              - 'src/bin/succinctly/process_memory.rs'
+              - 'src/bin/succinctly/main_thread_stack.rs'
+              - 'src/bin/succinctly/sigpipe.rs'
               - 'src/bin/succinctly/address_space.rs'
               - 'src/bin/succinctly/malloc_arena.rs'
               - 'src/bin/succinctly/bench_runner/utils.rs'
@@ -300,8 +310,14 @@ jobs:
           - name: default
             buildCli: false
             testCmd: cargo test --verbose
+          #
+          # #8324: also the leg that lints and documents the macOS cfgs (`lint: true`), which every
+          # clippy and rustdoc job otherwise compiles out because they run on Linux. It is the
+          # shortest leg and off the critical path (`deep-recursion` is the longest), so the
+          # run's wall-clock does not move; it adds macOS-minutes to this leg only.
           - name: simd
             buildCli: false
+            lint: true
             testCmd: cargo test --verbose --features simd
           - name: portable-popcount
             buildCli: false
@@ -463,8 +479,14 @@ jobs:
           - name: default
             buildCli: false
             testCmd: cargo test --verbose
+          #
+          # #8324: also the leg that lints and documents the macOS cfgs (`lint: true`), which every
+          # clippy and rustdoc job otherwise compiles out because they run on Linux. It is the
+          # shortest leg and off the critical path (`deep-recursion` is the longest), so the
+          # run's wall-clock does not move; it adds macOS-minutes to this leg only.
           - name: simd
             buildCli: false
+            lint: true
             testCmd: cargo test --verbose --features simd
           # SUCCINCTLY_SVE2=1 switches JSON semi-index building to the SVE2
           # kernels (src/json/simd/mod.rs use_sve2()); DSV and broadword SVE2
@@ -764,8 +786,14 @@ jobs:
           # three feature-set legs held in a `simd-variants` leg until #3649 (#3655). The other
           # two, `portable-popcount` and `no-std`, have no macOS-only signal (#3655) and run on
           # the Linux ARM64 and x86_64 matrices only: see the comment above `test-macos-arm`.
+          #
+          # #8324: also the leg that lints and documents the macOS cfgs (`lint: true`), which every
+          # clippy and rustdoc job otherwise compiles out because they run on Linux. It is the
+          # shortest leg and off the critical path (`deep-recursion` is the longest), so the
+          # run's wall-clock does not move; it adds macOS-minutes to this leg only.
           - name: simd
             buildCli: false
+            lint: true
             testCmd: cargo test --verbose --features simd
           # #3698, #5494, #5705: the slowest jq_cli_tests (20 of them) and all of `yq_cli_tests`, split out
           # of `cli-gated`; same list and guards as the x86_64 leg's (see the comments on its entries).
@@ -792,6 +820,8 @@ jobs:
       - name: Install Rust
         if: needs.gate.outputs.code == 'true'
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: ${{ matrix.lint && 'clippy' || '' }}
 
       # #7373: `matrix.optLevel` is set on the `cli-gated` leg only; 0 is the `dev` default. Both steps
       # carry it: with the build step unoptimised the run step would build the binary a second time.
@@ -813,6 +843,32 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: ${{ matrix.optLevel && 'line-tables-only' || 2 }}
           CARGO_INCREMENTAL: ${{ matrix.optLevel && '0' || '1' }}
         run: ${{ matrix.testCmd }}
+
+      # #8324: the `Clippy` and `Documentation` jobs run on Linux, where every `target_os = "macos"`
+      # and `target_vendor = "apple"` item is compiled out: the binary's allocator (`src/large_alloc.rs`,
+      # about 1,000 lines of `unsafe`, wired in by `src/main.rs`), the Apple halves of
+      # `src/bin/succinctly/process_memory.rs` and `src/jq/math.rs`, and the local-zone and
+      # `strftime_l` code were never linted or documented. The same commands as the Linux jobs'
+      # second steps, so the lists in scripts/lib/clippy-variants.sh stay the one source;
+      # `--all-targets` takes in the binary (`mod large_alloc`) and its unit tests.
+      - name: Clippy with the macOS cfgs compiled in
+        if: needs.gate.outputs.code == 'true' && matrix.lint
+        run: |
+          source scripts/lib/clippy-variants.sh
+          cargo clippy --all-targets --features "$CLIPPY_CORE_FEATURES" -- -D warnings
+
+      # `cargo doc --no-deps` skips a bin named like the lib (cargo#6313, "output filename
+      # collision"), so the first command documents the library and the second, naming the bin,
+      # the binary: it is where `mod large_alloc`'s intra-doc links resolve or do not. cargo
+      # documents a binary's private items by default, as the second command needs.
+      - name: Build docs with the macOS cfgs compiled in
+        if: needs.gate.outputs.code == 'true' && matrix.lint
+        run: |
+          source scripts/lib/clippy-variants.sh
+          cargo doc --no-deps --features "$CLIPPY_CORE_FEATURES"
+          cargo doc --no-deps --features "$CLIPPY_CORE_FEATURES" --bin succinctly
+        env:
+          RUSTDOCFLAGS: -D warnings
 
   # The beta/nightly upstream-toolchain legs (#203) and `bench` no longer run
   # here (#3649): neither gates anything, and between them they were ~45% of the
