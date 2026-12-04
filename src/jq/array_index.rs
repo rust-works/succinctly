@@ -262,13 +262,27 @@ impl Positions {
     /// The cursor of recorded element `index` of the array whose whole list
     /// is `whole`; `None` when it is not recorded or an id does not resolve
     /// (the caller then walks).
+    #[inline]
     fn get<E: DocumentElements>(&mut self, whole: &E, index: usize) -> Option<E::Cursor> {
-        if index >= self.count {
-            return None;
-        }
         let (head, _) = whole.uncons_cursor()?;
         if self.shift == 0 {
+            // Every recorded element has its id: `ids` ends where they do.
             return head.at_node_id(*self.ids.get(index)?);
+        }
+        self.sampled(whole, &head, index)
+    }
+
+    /// [`get`](Self::get) from a sample, out of line: an array this long is
+    /// rare, and the common read stays as small as it was before sampling.
+    #[inline(never)]
+    fn sampled<E: DocumentElements>(
+        &mut self,
+        whole: &E,
+        head: &E::Cursor,
+        index: usize,
+    ) -> Option<E::Cursor> {
+        if index >= self.count {
+            return None;
         }
         let block = index >> self.shift;
         if self.block != block {
