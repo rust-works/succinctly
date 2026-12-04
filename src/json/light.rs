@@ -114,9 +114,11 @@ pub struct JsonIndex<W = Vec<u64>> {
     /// as NaN (#3034). Provenance, not spelling, is what keeps the two
     /// apart.
     bridge_tokens: bool,
-    /// jq's parse-depth verdict on the text this index was built over (#8330): `Some(message)`
-    /// when jq 1.7.1's parser refuses it for nesting past its limit, `None` when it does not, and
-    /// unset until a jq-mode library entry first asks ([`JsonIndex::jq_depth_fault_cell`]).
+    /// jq's parse-depth verdict on the text this index was built over (#8330): `Some((message,
+    /// from))` when jq 1.7.1's parser, reading the text as a stream of top-level values, refuses a
+    /// bracket for nesting past its limit, where `from` is the balanced-parentheses position of the
+    /// top-level value holding that bracket; `None` when it does not; unset until a jq-mode library
+    /// entry first asks ([`JsonIndex::jq_depth_fault_cell`]).
     ///
     /// Read on every jq-mode evaluation through the library's document entries, so it is cached
     /// here, once per index, rather than recomputed per call: the check reads the whole of the
@@ -125,7 +127,7 @@ pub struct JsonIndex<W = Vec<u64>> {
     /// for it. The first caller's `text` wins, as for `lines`.
     ///
     /// Left out of `Debug`, like `seq_hint`: whether a query has run yet is not part of the index.
-    jq_depth_fault: OnceCell<Option<Box<str>>>,
+    jq_depth_fault: OnceCell<Option<(Box<str>, usize)>>,
 }
 
 impl<W: core::fmt::Debug> core::fmt::Debug for JsonIndex<W> {
@@ -616,7 +618,7 @@ impl<W: AsRef<[u64]>> JsonIndex<W> {
 
     /// The cell holding jq's parse-depth verdict on this index's text (#8330); see the field.
     #[inline]
-    pub(crate) fn jq_depth_fault_cell(&self) -> &OnceCell<Option<Box<str>>> {
+    pub(crate) fn jq_depth_fault_cell(&self) -> &OnceCell<Option<(Box<str>, usize)>> {
         &self.jq_depth_fault
     }
 

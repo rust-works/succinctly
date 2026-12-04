@@ -1234,21 +1234,25 @@ std::thread_local! {
     static DOCUMENT_DEPTH_SCANS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
-/// jq's message when its parse-depth limit refuses the document `cursor` is a node of, or `None`
-/// when jq's parser gets past every bracket in it (#8330): the check the library's jq-mode
-/// document entries make before a program runs, as `succinctly jq` does on each document it reads
-/// ([`jq_input_depth_fault`], #5497).
+/// jq's message when its parse-depth limit refuses the input `cursor` stands in, or `None` (#8330):
+/// the check the library's jq-mode document entries make before a program runs, as `succinctly jq`
+/// does on each document it reads ([`jq_input_depth_fault`], #5497).
 ///
-/// The verdict is the document's, not the node's. jq never hands a program a value of a text its
-/// parser refused, so no node of such a document is an input it would evaluate, the root or any
-/// other: a cursor `.[0]` into `[1, <300 levels>]` is refused as the root is, as jq refuses
-/// `.[0]` over that text. A node of a document jq accepts is never refused, so its own depth needs
-/// no check of its own.
+/// jq reads the text as a stream of top-level values and hands each to the program as it completes
+/// it. When its parser refuses a bracket for depth it stops there: the values completed before the
+/// one holding the bracket have been answered, and that value and everything after it never reach
+/// a program. So a cursor is refused exactly when it stands at or after the start of the top-level
+/// value holding jq's refused bracket, whatever node it stands on within it: a cursor `.[0]` into
+/// `[1, <256 levels>]` is refused, as jq refuses `.[0]` over that text, while the `1` of
+/// `1 <300 levels>` answers, as jq prints `1` before it refuses. A text whose first fault in jq's
+/// order is something other than the depth limit is not refused here, as the CLI's check refuses
+/// only what jq's depth limit refuses.
 ///
-/// The library's document is one text starting at line 1, column 0, which is where the message
-/// counts its position from. Computed once per index, on the first call, and read from the index
-/// on every later one ([`JsonIndex::jq_depth_fault_cell`](crate::json::JsonIndex)), so a caller
-/// that indexes once and evaluates many programs pays for one check, not one per program.
+/// The position in the message counts from line 1, column 0 at the start of the text, as jq counts
+/// it from the start of its input. Computed once per index, on the first call, and read from the
+/// index on every later one ([`JsonIndex::jq_depth_fault_cell`](crate::json::JsonIndex)): a caller
+/// that indexes once and evaluates many programs pays for one check, and each later call compares
+/// two positions.
 ///
 /// A document the jq reindex bridge wrote out from a value (`OwnedValue::reindexed`) is never
 /// refused: it was not parsed by jq, and a program may build a value deeper than jq can parse.
@@ -1259,15 +1263,68 @@ pub(crate) fn document_depth_fault<'a, W: AsRef<[u64]>>(
     if index.is_reindex() {
         return None;
     }
-    index
+    let (message, from) = index
         .jq_depth_fault_cell()
         .get_or_init(|| {
             #[cfg(test)]
             DOCUMENT_DEPTH_SCANS.with(|scans| scans.set(scans.get() + 1));
-            jq_input_depth_fault(cursor.text(), index.bp(), InputSource::Stream, || (1, 0))
-                .map(String::into_boxed_str)
+            document_depth_verdict(cursor.text(), index)
         })
-        .as_deref()
+        .as_ref()?;
+    (cursor.bp_position() >= *from).then_some(&**message)
+}
+
+/// The verdict [`document_depth_fault`] caches: jq's message and the balanced-parentheses position
+/// of the top-level value holding the bracket jq refuses, or `None`.
+///
+/// The same two cheap reads as [`jq_input_depth_fault`] come first, so only a text that rises past
+/// 128 nested containers is parsed: the balanced parentheses never rise above 128 (one popcount per
+/// 64 of them), or jq's stack, kept for the brackets alone, never reaches the limit.
+fn document_depth_verdict<W: AsRef<[u64]>>(
+    text: &[u8],
+    index: &crate::json::JsonIndex<W>,
+) -> Option<(alloc::boxed::Box<str>, usize)> {
+    if !index.bp().max_excess_exceeds(JQ_MAX_PARSING_DEPTH / 2)
+        || !stack_reaches(text, JQ_MAX_PARSING_DEPTH)
+    {
+        return None;
+    }
+    let (offset, message) = stream_depth_fault(text)?;
+    // The top-level value holding the refused bracket: the last one that starts at or before it.
+    let mut value = index.root(text);
+    let mut from = 0;
+    while let Some(start) = value.text_position() {
+        if start > offset {
+            break;
+        }
+        from = value.bp_position();
+        match value.next_sibling() {
+            Some(next) => value = next,
+            None => break,
+        }
+    }
+    Some((message.into_boxed_str(), from))
+}
+
+/// Where jq's parser, reading `text` from line 1, column 0 as a stream of top-level values (a
+/// leading byte-order mark skipped, as jq skips it), refuses a bracket for its depth limit, and its
+/// message; `None` when it reads to the end, or stops on another fault first (#8330).
+fn stream_depth_fault(text: &[u8]) -> Option<(usize, String)> {
+    let body = text.strip_prefix(UTF8_BOM).unwrap_or(text);
+    let bom = text.len() - body.len();
+    let mut parser = Parser::new(1, 0, JQ_MAX_PARSING_DEPTH);
+    parser.multi = true;
+    for (at, &byte) in body.iter().enumerate() {
+        if let Err(Stop::Fault(fault)) = parser.feed(byte) {
+            return (fault == DEPTH_FAULT).then(|| {
+                (
+                    bom + at,
+                    format!("{fault} at line {}, column {}", parser.line, parser.column),
+                )
+            });
+        }
+    }
+    None
 }
 
 #[cfg(test)]

@@ -103,11 +103,26 @@ const ENTRIES: [&str; 6] = [
 ];
 
 fn answer(entry: &'static str, program: &str, json: &str, at: &'static [usize]) -> Answer {
+    answer_in(entry, program, json, 0, at)
+}
+
+/// [`answer`] at the node `at` of the `top`-th top-level value of `json` (counted from 0), for a
+/// text that holds several.
+fn answer_in(
+    entry: &'static str,
+    program: &str,
+    json: &str,
+    top: usize,
+    at: &'static [usize],
+) -> Answer {
     let (program, json) = (program.to_string(), json.to_string());
     on_big_stack(move || {
         let bytes = json.as_bytes();
         let index = JsonIndex::build(bytes);
         let mut cursor = index.root(bytes);
+        for _ in 0..top {
+            cursor = cursor.next_sibling().expect("a next top-level value");
+        }
         for &child in at {
             cursor = cursor.children().nth(child).expect("a child");
         }
@@ -248,6 +263,74 @@ fn a_cursor_into_a_refused_document_is_refused_8330() {
             refused(ARRAYS_REFUSED),
             "{entry} inner"
         );
+    }
+}
+
+/// A text holding several top-level values is refused as jq reads it, a value at a time: the
+/// values before the one holding the refused bracket answer (jq prints their results before it
+/// refuses), and that value and every one after it are refused, with the position jq names in the
+/// whole text. Each row was captured live from jq 1.7.1:
+///
+/// ```console
+/// $ printf '1 2 %s' "$(python3 -c "print('['*300+']'*300,end='')")" | jq -c length
+/// 1
+/// 2
+/// jq: parse error: Exceeds depth limit for parsing at line 1, column 261
+/// ```
+#[test]
+fn several_top_level_values_are_refused_from_the_deep_one_on_8330() {
+    let deep = nest("[", "", "]", 300);
+    let one_deep = format!("1 {deep}");
+    let object_deep = format!("{{\"a\":1}}\n{deep}");
+    let two_deep = format!("1 2 {deep}");
+    let deep_one = format!("{deep} 1");
+    for entry in ENTRIES {
+        // `1 <300>`: jq prints `1` for `.`, then refuses at column 259.
+        assert_eq!(
+            answer_in(entry, ".", &one_deep, 0, &[]),
+            answers(&["1"]),
+            "{entry}"
+        );
+        assert_eq!(
+            answer_in(entry, ".", &one_deep, 1, &[]),
+            refused("Exceeds depth limit for parsing at line 1, column 259"),
+            "{entry}"
+        );
+        // `{"a":1}` and a newline, then the deep value: `.a` is `1`, then line 2, column 257.
+        assert_eq!(
+            answer_in(entry, ".a", &object_deep, 0, &[]),
+            answers(&["1"]),
+            "{entry}"
+        );
+        assert_eq!(
+            answer_in(entry, "length", &object_deep, 1, &[]),
+            refused("Exceeds depth limit for parsing at line 2, column 257"),
+            "{entry}"
+        );
+        // `1 2 <300>`: `length` is `1` and `2`, then column 261.
+        assert_eq!(
+            answer_in(entry, "length", &two_deep, 0, &[]),
+            answers(&["1"]),
+            "{entry}"
+        );
+        assert_eq!(
+            answer_in(entry, "length", &two_deep, 1, &[]),
+            answers(&["2"]),
+            "{entry}"
+        );
+        assert_eq!(
+            answer_in(entry, "length", &two_deep, 2, &[]),
+            refused("Exceeds depth limit for parsing at line 1, column 261"),
+            "{entry}"
+        );
+        // `<300> 1`: jq stops at the deep value and never reads the `1`.
+        for top in [0, 1] {
+            assert_eq!(
+                answer_in(entry, ".", &deep_one, top, &[]),
+                refused(ARRAYS_REFUSED),
+                "{entry} @ {top}"
+            );
+        }
     }
 }
 
