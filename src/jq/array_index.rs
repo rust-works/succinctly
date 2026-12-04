@@ -205,32 +205,54 @@ impl Positions {
         shift
     }
 
-    /// The ids held, which is what the memo's budget counts.
+    /// The ids it has allocated room for, the walked block's included: what
+    /// the memo's budget charges (#8354 review: a sample that kept the room
+    /// its every-element ids grew to held twice what it was charged).
     fn held(&self) -> usize {
-        self.ids.len()
+        self.ids.capacity() + self.block_ids.capacity()
     }
 
     /// Record `cursor`, the element the list `at` stands at, as element
-    /// [`count`](Self::count) of the array whose whole list is `whole`.
+    /// [`count`](Self::count) of the array whose whole list is `whole`. The
+    /// ids never take room for more than `cap`: the stride doubles before an
+    /// id that would not fit is pushed.
     #[inline(always)]
     fn record<E: DocumentElements>(&mut self, whole: &E, at: &E, cursor: &E::Cursor, cap: usize) {
-        if self.shift == 0 {
-            self.ids.push(cursor.node_id());
-        } else if self.count & ((1 << self.shift) - 1) == 0 {
-            // A list standing at an element has a head; an id that names no
-            // node only sends the reads of its block to the walk.
-            self.ids.push(at.head_id().map_or(usize::MAX, |(id, _)| id));
+        if self.shift == 0 && self.ids.len() < cap {
+            push_within(&mut self.ids, cursor.node_id(), cap);
+        } else {
+            self.record_sampled(whole, at, cap);
         }
         self.count += 1;
-        if self.ids.len() > cap {
+    }
+
+    /// [`record`](Self::record) at a stride, or at the cap.
+    #[inline]
+    fn record_sampled<E: DocumentElements>(&mut self, whole: &E, at: &E, cap: usize) {
+        if self.shift == 0 {
             self.coarsen(whole);
+        }
+        if self.count & ((1 << self.shift) - 1) == 0 {
+            if self.ids.len() >= cap {
+                self.coarsen(whole);
+            }
+            if self.count & ((1 << self.shift) - 1) == 0 {
+                // A list standing at an element has a head; an id that names
+                // no node only sends the reads of its block to the walk.
+                push_within(
+                    &mut self.ids,
+                    at.head_id().map_or(usize::MAX, |(id, _)| id),
+                    cap,
+                );
+            }
         }
     }
 
     /// Double the stride: keep every other sample, or, from every element's
     /// own id, walk the recorded elements again for the heads of the even
     /// ones (a YAML element's id is not its list's head). The second happens
-    /// once per array, for a walk of [`cap`] elements.
+    /// once per array, for a walk of [`cap`] elements. The room the ids no
+    /// longer use is given back.
     #[cold]
     #[inline(never)]
     fn coarsen<E: DocumentElements>(&mut self, whole: &E) {
@@ -254,6 +276,7 @@ impl Positions {
                 k & 1 == 1
             });
         }
+        self.ids.shrink_to_fit();
         self.shift += 1;
         self.block = NO_BLOCK;
         self.block_ids = Vec::new();
@@ -285,11 +308,17 @@ impl Positions {
             return None;
         }
         let block = index >> self.shift;
-        if self.block != block {
+        let at = index & ((1 << self.shift) - 1);
+        // The cached block may be a prefix's last one, walked while it was
+        // partial and extended since: walk it again when it stops short of
+        // `index` (#8354 review). Its ids are the walk's, so the ones it holds
+        // stay right.
+        if self.block != block || at >= self.block_ids.len() {
             self.block = NO_BLOCK;
             self.block_ids.clear();
             let start = block << self.shift;
             let end = (start + (1 << self.shift)).min(self.count);
+            self.block_ids.reserve_exact(end - start);
             let mut list = whole.at_head_id(*self.ids.get(block)?)?;
             for _ in start..end {
                 let (cursor, rest) = list.uncons_cursor()?;
@@ -299,7 +328,7 @@ impl Positions {
             note_walked(end - start);
             self.block = block;
         }
-        head.at_node_id(self.block_ids[index & ((1 << self.shift) - 1)])
+        head.at_node_id(*self.block_ids.get(at)?)
     }
 
     /// The cursors of recorded elements `range`, or `None` when the range runs
@@ -351,7 +380,7 @@ impl ElementIndex {
     /// ([`Positions::coarsen`]).
     fn build_within<E: DocumentElements>(elements: &E, len: usize, cap: usize) -> Option<Self> {
         let mut at = Positions::new(Positions::shift_for(len, cap));
-        at.ids.reserve(len.div_ceil(1 << at.shift).min(cap));
+        at.ids.reserve_exact(len.div_ceil(1 << at.shift).min(cap));
         let mut elems = *elements;
         let mut is_first = true;
         let mut last = None;
@@ -412,6 +441,24 @@ impl ElementIndex {
 /// front; a longer walk grows the vector as it goes.
 const RESERVE_ELEMENTS: usize = 1 << 12;
 
+/// Push `id`, growing `ids` (when full) by at most its length and never past
+/// room for `cap` ids, so what a sample is charged ([`Positions::held`]) stays
+/// within the cap. `ids` holds fewer than `cap` ids.
+#[inline(always)]
+fn push_within(ids: &mut Vec<usize>, id: usize, cap: usize) {
+    if ids.len() == ids.capacity() {
+        grow_within(ids, cap);
+    }
+    ids.push(id);
+}
+
+#[cold]
+#[inline(never)]
+fn grow_within(ids: &mut Vec<usize>, cap: usize) {
+    let len = ids.len();
+    ids.reserve_exact(len.max(64).min(cap.saturating_sub(len)).max(1));
+}
+
 /// Where an array's first elements are ([`Positions`]), as element reads
 /// walked them, and the list the walk stopped at (#4162; see the module doc).
 /// Answers element reads only, never a length.
@@ -462,14 +509,35 @@ impl ElementPrefix {
         };
         let mut list = elements.at_head_id(frontier)?;
         let cap = cap();
-        let steps = index + 1 - self.at.count;
+        let mut steps = index + 1 - self.at.count;
+        let mut last = None;
         if self.at.shift == 0 {
+            // Every element's id while they fit, as before sampling: the ids
+            // move into a local for the walk, so the loop does not store the
+            // vector's length back through `self` on every push.
+            let run = steps.min(cap.saturating_sub(self.at.ids.len()));
+            let mut ids = core::mem::take(&mut self.at.ids);
             // One allocation for the walk to `index` rather than a doubling
             // every few pushes, capped: `index` may lie far past the end of
             // the array.
-            self.at.ids.reserve(steps.min(RESERVE_ELEMENTS));
+            ids.reserve_exact(run.min(RESERVE_ELEMENTS));
+            let mut walked = 0;
+            while walked < run {
+                let Some((cursor, rest)) = list.uncons_cursor() else {
+                    break;
+                };
+                push_within(&mut ids, cursor.node_id(), cap);
+                note_recorded();
+                last = Some(cursor);
+                list = rest;
+                walked += 1;
+            }
+            self.at.ids = ids;
+            self.at.count += walked;
+            // The rest, past the cap, through `record`; none when the array
+            // ended first.
+            steps = if walked < run { 0 } else { steps - walked };
         }
-        let mut last = None;
         for _ in 0..steps {
             let Some((cursor, rest)) = list.uncons_cursor() else {
                 break;
@@ -751,8 +819,8 @@ pub(crate) mod memo {
         },
         /// Element reads with no length lookup to build from (#4162).
         Prefix(ElementPrefix),
-        /// Always walk: the build was refused (malformed, too wide), or the
-        /// index was evicted (an evicted array is not given a second chance,
+        /// Always walk: the build was refused (malformed), or the index was
+        /// evicted (an evicted array is not given a second chance,
         /// for the reason `key_index` gives).
         Refused,
         Indexed(ElementIndex),
@@ -2414,6 +2482,141 @@ mod tests {
             );
             assert_eq!(Positions::shift_for(3_000_000, MAX_INDEXED_ELEMENTS), 1);
             assert_eq!(Positions::shift_for(16_000_000, MAX_INDEXED_ELEMENTS), 3);
+        }
+
+        /// Review of #8354: a prefix's last block is partial, and a read
+        /// inside it cached only the ids the prefix held then; a read past the
+        /// prefix extended the block, and a re-read of a newly recorded element
+        /// in it indexed past the cached ids (a panic). Every cap whose stride
+        /// leaves the last block partial, and every order of re-reads.
+        #[test]
+        fn a_partial_block_reread_after_an_extension_reads_as_the_walk_8354() {
+            let n = 1000;
+            let doc = wide_array(n);
+            let index = JsonIndex::build(doc.as_bytes());
+            let root = index.root(doc.as_bytes());
+            let elements = root.value().as_array().expect("an array document");
+            let head = elements.head_id().expect("a head").0;
+            let reads: [&[usize]; 3] = [
+                &[100, 97, 105, 103],
+                &[500, 499, 501, 501, 502, 503, 503],
+                &[64, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 65, 71],
+            ];
+            for cap in 1..=41 {
+                let _cap = lower_cap(cap);
+                for order in reads {
+                    let mut prefix = ElementPrefix::new(head);
+                    for &k in order {
+                        let found = match prefix.get(&elements, k) {
+                            Some(Element::Found(c)) => Some(c.node_id()),
+                            Some(Element::Past) => None,
+                            None => shown(elements.get_cursor(k)),
+                        };
+                        assert_eq!(
+                            found,
+                            shown(elements.get_cursor(k)),
+                            "cap {cap} {order:?} {k}"
+                        );
+                    }
+                }
+            }
+        }
+
+        /// Review of #8354: what a sample holds is what the memo charges for
+        /// it: the ids' capacity, the walked block's included, never more than
+        /// the cap plus one block, however the prefix or the index grew.
+        #[test]
+        fn a_sample_is_charged_for_the_memory_it_holds_8354() {
+            let n = 5000;
+            let doc = wide_array(n);
+            let index = JsonIndex::build(doc.as_bytes());
+            let root = index.root(doc.as_bytes());
+            let elements = root.value().as_array().expect("an array document");
+            let head = elements.head_id().expect("a head").0;
+            for cap in [1, 5, 40, 64, 333, 1000] {
+                let _cap = lower_cap(cap);
+                let mut prefix = ElementPrefix::new(head);
+                for k in (0..n).chain((0..n).rev()) {
+                    assert!(matches!(prefix.get(&elements, k), Some(Element::Found(_))));
+                    let at = &prefix.at;
+                    assert!(
+                        at.ids.capacity() <= cap,
+                        "cap {cap} k {k}: {}",
+                        at.ids.capacity()
+                    );
+                    assert_eq!(
+                        prefix.held(),
+                        at.ids.capacity() + at.block_ids.capacity(),
+                        "cap {cap} k {k}"
+                    );
+                    assert!(at.block_ids.capacity() <= 1 << at.shift, "cap {cap} k {k}");
+                }
+                for hint in [0, cap, n] {
+                    let index = ElementIndex::build_within(&elements, hint, cap).expect("indexes");
+                    assert!(index.at.ids.capacity() <= cap, "cap {cap} hint {hint}");
+                    assert_eq!(
+                        index.held(),
+                        index.at.ids.capacity(),
+                        "cap {cap} hint {hint}"
+                    );
+                }
+            }
+        }
+
+        /// Review of #8354: the block cache against every mutation of a sample
+        /// (an extension through `record`, a coarsening, a refill after a read
+        /// elsewhere), by pseudo-random reads that wander around the prefix's
+        /// frontier, jump back, and run past the end, through the memo and
+        /// straight on a prefix and an index, at caps small enough to coarsen
+        /// many times.
+        #[test]
+        fn wandering_reads_of_a_sample_read_as_the_walk_8354() {
+            let n = 700;
+            let doc = wide_array(n);
+            let index = JsonIndex::build(doc.as_bytes());
+            let root = index.root(doc.as_bytes());
+            let elements = root.value().as_array().expect("an array document");
+            let head = elements.head_id().expect("a head").0;
+            let walked: Vec<_> = (0..n + 5).map(|k| shown(elements.get_cursor(k))).collect();
+            for cap in (1..=9).chain([16, 40, 333]) {
+                let _cap = lower_cap(cap);
+                let mut seed = 0x9E37_79B9_u64 ^ cap as u64;
+                let mut next = |m: usize| {
+                    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    (seed >> 33) as usize % m
+                };
+                let mut prefix = ElementPrefix::new(head);
+                let mut built = ElementIndex::build_within(&elements, 0, cap).expect("indexes");
+                let mut at = 0usize;
+                for step in 0..3000 {
+                    at = match next(10) {
+                        0 => next(n + 5),
+                        1..=3 => (at + next(4)).min(n + 4),
+                        4..=5 => at.saturating_sub(next(3)),
+                        _ => at,
+                    };
+                    let want = walked[at];
+                    let from_prefix = match prefix.get(&elements, at) {
+                        Some(Element::Found(c)) => Some(c.node_id()),
+                        Some(Element::Past) => None,
+                        None => panic!("cap {cap} step {step}: the prefix sent {at} to the walk"),
+                    };
+                    assert_eq!(
+                        from_prefix, want,
+                        "prefix, cap {cap} step {step} element {at}"
+                    );
+                    let from_index = match built.get(&elements, at) {
+                        Some(Element::Found(c)) => Some(c.node_id()),
+                        Some(Element::Past) => None,
+                        None => panic!("cap {cap} step {step}: the index sent {at} to the walk"),
+                    };
+                    assert_eq!(
+                        from_index, want,
+                        "index, cap {cap} step {step} element {at}"
+                    );
+                    assert!(prefix.at.ids.len() <= cap && built.at.ids.len() <= cap);
+                }
+            }
         }
     }
 }

@@ -67,6 +67,18 @@ const ROWS: &[(&str, &str)] = &[
         "reduce range(0;length) as $i (.; .[$i] |= . + 1) | add",
         "500500\n",
     ),
+    // A read inside a prefix's partial last block, a read past it, then a re-read of an element
+    // the extension recorded into that block: the block's ids were cached short of it, and the
+    // re-read indexed past them (a panic; review of #8354). At a cap of 4 the stride is 256, at 40
+    // it is 32.
+    (
+        "path(.[100],.[100],.[100],.[97],.[105],.[103])",
+        "[100]\n[100]\n[100]\n[97]\n[105]\n[103]\n",
+    ),
+    (
+        "path(.[500],.[500],.[500],.[499],.[501],.[501],.[502],.[503],.[503])",
+        "[500]\n[500]\n[500]\n[499]\n[501]\n[501]\n[502]\n[503]\n[503]\n",
+    ),
     (
         "getpath([5]), getpath([-1]), getpath([1000])",
         "5\n999\nnull\n",
@@ -88,7 +100,7 @@ fn positional_reads_of_a_sampled_array_agree_with_jq_8354() -> Result<()> {
     for (program, want) in ROWS {
         for def in ["", DEF] {
             let program = format!("{def}{program}");
-            for cap in [Some("40"), Some("1"), None] {
+            for cap in [Some("40"), Some("4"), Some("1"), None] {
                 let args = ["-c", program.as_str()];
                 let (out, err, code) = match cap {
                     Some(cap) => {
@@ -115,7 +127,8 @@ fn positional_reads_of_a_sampled_array_agree_with_jq_8354() -> Result<()> {
 
 /// The issue's own program, past the real cap: 2,200,000 numbers reversed by position, on both
 /// routes, and the path-context reads of the same array (the prefix, which stopped recording at
-/// the cap). Each walked the array once per read before.
+/// the cap). Each walked the array once per read before. The last program re-reads an element the
+/// prefix recorded into a block it had cached while partial, which panicked (review of #8354).
 #[test]
 fn positional_reads_past_the_index_cap_agree_with_jq_8354() -> Result<()> {
     let n = 2_200_000;
@@ -126,11 +139,14 @@ fn positional_reads_past_the_index_cap_agree_with_jq_8354() -> Result<()> {
     for program in [
         "[.[length-1-range(0;length)]] | length, .[0], .[-1], .[1100000]",
         "[range(length-1;-1;-1) as $i | path(.[$i])] | length, .[0], .[-1], .[1100000]",
+        "path(.[2199998], .[2199998], .[2199998], .[2199998], .[2199999], .[2199999])",
     ] {
         for def in ["", DEF] {
             let program = format!("{def}{program}");
             let (out, err, code) = run_jq_full(&["-c", &program], Some(&input))?;
-            let want = if program.contains("path") {
+            let want = if program.contains("2199998") {
+                "[2199998]\n[2199998]\n[2199998]\n[2199998]\n[2199999]\n[2199999]\n"
+            } else if program.contains("path") {
                 "2200000\n[2199999]\n[0]\n[1099999]\n"
             } else {
                 "2200000\n2199999\n0\n1099999\n"
