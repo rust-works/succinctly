@@ -23417,8 +23417,15 @@ fn eval_label<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let result = items_to_result_checked::<_, S>(taken);
     match flow {
         // A matching break (#400): emit the outputs the body produced before breaking, dropping
-        // the control -- `label $out | 1,2,break $out,4` is `1`, `2`.
-        Flow::Escaped(Control::Break(label)) if label == name => result,
+        // the control -- `label $out | 1,2,break $out,4` is `1`, `2`. They are decoded first, as
+        // the break forced them before: one that does not decode raises (#1832).
+        Flow::Escaped(Control::Break(label)) if label == name => {
+            let mut prefix = Vec::new();
+            match push_owned_values::<_, S>(result, &mut prefix) {
+                Some(control) => partial(prefix, control),
+                None => owned_vec_to_result(prefix),
+            }
+        }
         // Non-matching breaks, errors and halts propagate after the outputs before them; a value
         // that does not decode among those outputs raises first, as it was produced first.
         Flow::Escaped(control) => {
@@ -168168,7 +168175,7 @@ mod tests {
         );
         let (values, error) = outputs_and_error(json, r#"label $out | 1, error("x"), 2"#);
         assert_eq!(values, vec![String::from("1")]);
-        assert!(error.is_some_and(|e| e.contains("x")));
+        assert!(error.is_some_and(|e| e.starts_with('x')));
         assert_eq!(
             outputs_and_error(json, "label $a | label $b | 1, break $a, 2"),
             (vec![String::from("1")], None)
