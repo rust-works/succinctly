@@ -851,9 +851,8 @@ fn shipped_evaluate(program: &str, null_input: bool, input: Option<&str>) -> (St
                         match control {
                             succinctly::jq::Control::Error(e) => values.push(Err(e)),
                             succinctly::jq::Control::Halt(code) => halted = Some(code),
-                            succinctly::jq::Control::Break(_) => values.push(Err(
-                                succinctly::jq::EvalError::new(String::from("break")),
-                            )),
+                            succinctly::jq::Control::Break(_) => values
+                                .push(Err(succinctly::jq::EvalError::new(String::from("break")))),
                         }
                         values
                     }

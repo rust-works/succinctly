@@ -72,7 +72,7 @@ fn a_tree_recursion_through_a_path_form_answers_at_depth_16_7977() -> Result<()>
             "{program}"
         );
         assert_eq!(decisions, "taken\n", "{program}");
-        let (out, err, code) = run_jq_shipped(&["-nc", &*program], None)?;
+        let (out, err, code) = run_jq_shipped(&["-nc", program], None)?;
         assert_eq!((out.as_str(), code), ("", 5), "shipped: {program}: {err:?}");
         assert!(
             err.ends_with("exceeded maximum recursion depth\n"),

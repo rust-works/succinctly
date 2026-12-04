@@ -65,7 +65,7 @@ fn a_tree_recursion_through_last_answers_at_depth_16_7977() -> Result<()> {
             "{program}"
         );
         assert_eq!(decisions, "taken\n", "{program}");
-        let (out, err, code) = run_jq_shipped(&["-nc", &*program], None)?;
+        let (out, err, code) = run_jq_shipped(&["-nc", program], None)?;
         assert_eq!((out.as_str(), code), ("", 5), "shipped: {program}: {err:?}");
         assert!(
             err.ends_with("exceeded maximum recursion depth\n"),
@@ -144,7 +144,7 @@ fn last_inside_and_around_a_recursive_def_answers_as_jq_does_7977() -> Result<()
         let (out, err, code, decisions) = run(program, dir.path())?;
         assert_eq!((out.as_str(), err.as_str(), code), want, "{program}");
         assert_eq!(decisions, "taken\n", "{program}");
-        let (out, err, code) = run_jq_shipped(&["-nc", &*program], None)?;
+        let (out, err, code) = run_jq_shipped(&["-nc", *program], None)?;
         assert_eq!(
             (out.as_str(), err.as_str(), code),
             want,
