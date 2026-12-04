@@ -2757,11 +2757,12 @@ pub fn set_call_machine_document_nodes(nodes: usize) {
 /// How much of a document a run over it reads through its index before it materializes the
 /// document's root instead, in thousandths of the document's nodes (#7977 step 9, #8251's
 /// review): every node read counts, a leaf, an `INDEX` or an `EACH` over a node and each element
-/// or member `EACH` hands out, and one of those past every node read before counts
-/// [`FORWARD_READ`]. A read through the index costs several times what materializing a node costs,
-/// so a program that reads a large share of the document is cheaper materialized; one that reads
-/// little stays lazy. Past the share the run pays the reads it made and one materialization, as
-/// the materializing machine pays the materialization.
+/// or member `EACH` hands out. A read through the index costs several times what materializing a
+/// node costs, so a program that reads the same part of the document again and again is cheaper
+/// materialized; one that reads little stays lazy, and so does one that reads each node a few times
+/// and moves on, a walk ([`READS_PER_NODE`], #8299). Past the share, and that many reads for each
+/// node reached, the run pays the reads it made and one materialization, as the materializing
+/// machine pays the materialization.
 ///
 /// A sweep of the share after #8288 cut a read's cost (instructions against the materializing
 /// machine, Apple M5 Max): a run that never switches is cheaper on the walks that read every node

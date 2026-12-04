@@ -953,9 +953,15 @@ fn a_hook_promotes_its_input_before_its_keys_8299() {
         with_prelude(|prelude| {
             let it = Interp::new(prelude);
             let code = compile::compile(&it, &program(filter)).expect("compiles");
-            code.insns
+            let hooks = code
+                .insns
                 .iter()
-                .any(|insn| matches!(insn, compile::Insn::Own))
+                .any(|insn| matches!(insn, compile::Insn::Hook(_)));
+            let owns = code
+                .insns
+                .iter()
+                .any(|insn| matches!(insn, compile::Insn::Own));
+            (hooks, owns)
         })
     };
     for filter in [
@@ -965,12 +971,14 @@ fn a_hook_promotes_its_input_before_its_keys_8299() {
         "[3, 1] | min_by(r)",
         "[3, 1] | max_by(r)",
     ] {
-        assert!(owns(&format!("{R}{filter}")), "{filter}");
+        assert_eq!(owns(&format!("{R}{filter}")), (true, true), "{filter}");
     }
-    assert!(
-        !owns(&format!(r#"{R}"ab" | indices("b" | debug)"#)),
+    assert_eq!(
+        owns(&format!(r#"{R}"ab" | indices("b" | debug)"#)),
+        (true, false),
         "indices"
     );
+    assert_eq!(owns(&format!("{R}[3, 1] | r")), (false, false), "no hook");
 }
 
 /// Whether `filter`'s code holds a native leaf, and whether it compiles a regex builtin's prelude

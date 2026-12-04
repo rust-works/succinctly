@@ -16385,7 +16385,7 @@ fn a_run_that_reads_one_node_again_and_again_switches_8299() {
 }
 
 /// A walk that reads each node a few times and moves on never switches, whatever its share
-/// (#8299): 2,000 reads of 1,001 nodes (the share is 6) leave the document on the index.
+/// (#8299): 3,000 reads of 1,001 nodes (the share is 6) leave the document on the index.
 #[cfg(all(test, feature = "std"))]
 #[test]
 fn a_walk_through_the_nodes_stays_on_the_index_8299() {
