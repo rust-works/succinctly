@@ -4,8 +4,8 @@
 //! back unchanged without running it; `delpaths_sorted` reads the key with `jv_get`, which answers
 //! `null` on a `null` input only for a string, number or object key.
 //!
-//! Every row runs as written (the shipped route), under a recursive `def` (the machine, checked by
-//! its routing decision), and under that `def` with `SUCCINCTLY_CALL_MACHINE=0`. Every expected
+//! Every row runs as written (the shipped route) and under a recursive `def` (the machine, checked
+//! by its routing decision). Every expected
 //! answer was captured from `/usr/bin/jq` (1.7.1, macOS arm64) with `-nc`.
 
 use std::path::Path;
@@ -15,25 +15,19 @@ use anyhow::Result;
 
 use crate::{spawn_with_signal_retry, succinctly_bin};
 
-const SWITCH: &str = "SUCCINCTLY_CALL_MACHINE";
 const LOG: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_LOG";
 
 /// A recursive `def`, so that the machine takes each program.
 const R: &str = "def r: if false then r else . end; r | ";
 
-/// `(stdout, stderr, exit, routing decisions)` of `succinctly jq -nc <filter>`, with the switch
-/// at `switch` (`None`: removed, the default).
-fn run(filter: &str, switch: Option<&str>, dir: &Path) -> Result<(String, String, i32, String)> {
+/// `(stdout, stderr, exit, routing decisions)` of `succinctly jq -nc <filter>`.
+fn run(filter: &str, dir: &Path) -> Result<(String, String, i32, String)> {
     let log = dir.join("decisions.log");
     let (output, exit) = spawn_with_signal_retry(
         || {
             let _ = std::fs::remove_file(&log);
             let mut command = Command::new(succinctly_bin());
             command.args(["jq", "-nc", filter]).env(LOG, &log);
-            match switch {
-                Some(value) => command.env(SWITCH, value),
-                None => command.env_remove(SWITCH),
-            };
             command
         },
         None,
@@ -56,19 +50,17 @@ fn error(message: &str) -> String {
     format!("jq: error (at <unknown>): {message}\n")
 }
 
-/// `filter` answers `(stdout, stderr, exit)` on the shipped route, on the machine and with the
-/// machine switched off.
+/// `filter` answers `(stdout, stderr, exit)` on the shipped route and on the machine.
 fn check(rows: &[(&str, &str, String, i32)]) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut wrong = Vec::new();
     for (filter, out, err, exit) in rows {
         let want = (*out, err.as_str(), *exit);
-        for (label, program, switch, route) in [
-            ("shipped", (*filter).to_string(), None, "declined\n"),
-            ("machine", format!("{R}{filter}"), None, "taken\n"),
-            ("machine off", format!("{R}{filter}"), Some("0"), ""),
+        for (label, program, route) in [
+            ("shipped", (*filter).to_string(), "declined\n"),
+            ("machine", format!("{R}{filter}"), "taken\n"),
         ] {
-            let (stdout, stderr, code, routes) = run(&program, switch, dir.path())?;
+            let (stdout, stderr, code, routes) = run(&program, dir.path())?;
             if (stdout.as_str(), stderr.as_str(), code) != want || routes != route {
                 wrong.push(format!(
                     "{label}: {program}: want {want:?} {route:?}, got {:?} {routes:?}",

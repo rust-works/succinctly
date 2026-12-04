@@ -4,21 +4,21 @@
 //! $item)` but for an `f` with no output, which answers nothing instead of `null`. Expected outputs
 //! were captured from `/usr/bin/jq` (1.7.1, macOS arm64) with `-nc`; a row whose `f` can have no
 //! output was captured from jq 1.8.2 (`/opt/homebrew/bin/jq`), with 1.7.1's answer noted by it.
-//! Each row is checked with the switch unset, against the decision log, and with it off.
+//! Each row is checked against the decision log, and on the shipped evaluators (`run_jq_shipped`,
+//! the machine off).
 
 use std::path::Path;
 use std::process::Command;
 
 use anyhow::Result;
 
-use crate::{spawn_with_signal_retry, succinctly_bin};
+use crate::{run_jq_shipped, spawn_with_signal_retry, succinctly_bin};
 
-const SWITCH: &str = "SUCCINCTLY_CALL_MACHINE";
 const LOG: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_LOG";
 
-/// `(stdout, stderr, exit, decisions)` of `succinctly jq -nc <filter>`, with the switch unset
-/// (`off: false`) or `=0`. `decisions` holds the decision log's routing lines.
-fn run(filter: &str, off: bool, dir: &Path) -> Result<(String, String, i32, String)> {
+/// `(stdout, stderr, exit, decisions)` of `succinctly jq -nc <filter>`. `decisions` holds the
+/// decision log's routing lines.
+fn run(filter: &str, dir: &Path) -> Result<(String, String, i32, String)> {
     let log = dir.join("decisions.log");
     let (output, exit) = spawn_with_signal_retry(
         || {
@@ -28,11 +28,6 @@ fn run(filter: &str, off: bool, dir: &Path) -> Result<(String, String, i32, Stri
                 .args(["jq", "-nc", filter])
                 .env("LC_ALL", "C")
                 .env(LOG, &log);
-            if off {
-                command.env(SWITCH, "0");
-            } else {
-                command.env_remove(SWITCH);
-            }
             command
         },
         None,
@@ -50,11 +45,10 @@ fn run(filter: &str, off: bool, dir: &Path) -> Result<(String, String, i32, Stri
     ))
 }
 
-/// The form's tree-recursion rows at D = 16, 65,536 leaves: `last` inside the recursion and
-/// around it, over the filtered generator leaf of #7787. With the switch off the shipped
-/// evaluators refuse both at their native-stack floor; the machine takes them and answers as jq
-/// 1.7.1 does. Before step 7 the machine declined both, for their `last`, so the default refused
-/// too.
+/// The form's tree-recursion rows at D = 16, 65,536 leaves: `last` inside the recursion and around
+/// it, over the filtered generator leaf of #7787. The shipped evaluators refuse both at their
+/// native-stack floor; the machine takes them and answers as jq 1.7.1 does. Before step 7 the
+/// machine declined both, for their `last`, so the default refused too.
 #[test]
 fn a_tree_recursion_through_last_answers_at_depth_16_7977() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -64,25 +58,18 @@ fn a_tree_recursion_through_last_answers_at_depth_16_7977() -> Result<()> {
         "def t($n): if $n <= 0 then (1, 2) | select(. == 1) \
          else t($n-1) + t($n-1) end; 0 | last(t(16))",
     ] {
-        let (out, err, code, decisions) = run(program, false, dir.path())?;
+        let (out, err, code, decisions) = run(program, dir.path())?;
         assert_eq!(
             (out.as_str(), err.as_str(), code),
             ("65536\n", "", 0),
             "{program}"
         );
         assert_eq!(decisions, "taken\n", "{program}");
-        // Which definition the shipped floor names depends on where the native stack runs out,
-        // which differs by platform (CI's x86_64 runner named none where the Mac names `t/1`),
-        // so either refusal passes.
-        let (out, err, code, _) = run(program, true, dir.path())?;
-        assert_eq!((out.as_str(), code), ("", 5), "off: {program}");
+        let (out, err, code) = run_jq_shipped(&["-nc", program], None)?;
+        assert_eq!((out.as_str(), code), ("", 5), "shipped: {program}: {err:?}");
         assert!(
-            [
-                "jq: error (at <unknown>): t/1 exceeded maximum recursion depth\n",
-                "jq: error (at <unknown>): exceeded maximum recursion depth\n",
-            ]
-            .contains(&err.as_str()),
-            "off: {program}: expected a recursion-depth refusal, got {err:?}"
+            err.ends_with("exceeded maximum recursion depth\n"),
+            "shipped: {program}: {err:?}"
         );
     }
     Ok(())
@@ -154,11 +141,15 @@ fn last_inside_and_around_a_recursive_def_answers_as_jq_does_7977() -> Result<()
     ];
     for (program, want_out, want_err, want_code) in rows {
         let want = (*want_out, *want_err, *want_code);
-        let (out, err, code, decisions) = run(program, false, dir.path())?;
+        let (out, err, code, decisions) = run(program, dir.path())?;
         assert_eq!((out.as_str(), err.as_str(), code), want, "{program}");
         assert_eq!(decisions, "taken\n", "{program}");
-        let (out, err, code, _) = run(program, true, dir.path())?;
-        assert_eq!((out.as_str(), err.as_str(), code), want, "off: {program}");
+        let (out, err, code) = run_jq_shipped(&["-nc", *program], None)?;
+        assert_eq!(
+            (out.as_str(), err.as_str(), code),
+            want,
+            "shipped: {program}"
+        );
     }
     Ok(())
 }

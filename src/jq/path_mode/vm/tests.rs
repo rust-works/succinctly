@@ -876,7 +876,7 @@ fn a_def_no_call_reaches_is_not_compiled_8313() {
 }
 
 /// #8311: a sort builtin, or `indices`, `index` or `rindex`, whose argument holds nothing only the
-/// machine runs is one native leaf, as `SUCCINCTLY_CALL_MACHINE=0` runs it, but for `sort_by` and
+/// machine runs is one native leaf, as the shipped route runs it, but for `sort_by` and
 /// `group_by`, which answer every element of their input: their keys (`map([f])`) are one leaf and
 /// the helper one [`compile::Insn::Hook`], unless the stages after them answer at most once and
 /// hold nothing only the machine runs, which join them in one native leaf (a sort chain). One
@@ -964,7 +964,7 @@ fn regex_code(filter: &str) -> (bool, bool) {
 }
 
 /// #7977 step 7: the regex builtins route, two ways. A builtin whose arguments a leaf may hold is
-/// one native leaf, which the existing evaluator runs as `SUCCINCTLY_CALL_MACHINE=0` does
+/// one native leaf, which the existing evaluator runs as the shipped route does
 /// (`compile::native_regex`). One with an argument the machine must run runs its prelude body,
 /// which reaches `_match_impl`, the C function the machine runs as [`compile::Insn::MatchImpl`],
 /// and `sub/3` is `MACHINE_PRELUDE`'s spelling, without jq's assignments. Each row is written
@@ -3517,7 +3517,7 @@ fn a_walk_under_a_try_or_a_label_is_charged_8241() {
 /// `break` leaves is dropped as the backtrack passes the fork point that would resume its
 /// `LOAD_ACC`, so a loop of collectors that each end that way holds one collection's charge, not
 /// the sum. Each array of 100 entries is charged 36 against a bound of 50, so two charges held at
-/// once would be refused. `=0` and jq 1.7.1 answer each row as the machine does.
+/// once would be refused. The shipped route and jq 1.7.1 answer each row as the machine does.
 #[test]
 fn a_collector_left_by_an_error_or_a_break_gives_its_charge_back_8241() {
     let limits = Limits {
@@ -4589,7 +4589,7 @@ fn path_code(filter: &str) -> (bool, Vec<&'static str>, bool) {
 }
 
 /// #8248: a path builtin whose arguments a leaf may hold is one native leaf, which the existing
-/// evaluator runs as `SUCCINCTLY_CALL_MACHINE=0` does (`compile::native_path`), instead of its
+/// evaluator runs as the shipped route does (`compile::native_path`), instead of its
 /// prelude body: a fold of interpreted steps per element, 2-6x slower than the shipped route on
 /// `walk`, `[tostream]`, `[paths]` and `map_values`. One with an argument that calls a `def`
 /// (`{r}` as ` | r`) runs the prelude body, as before. Both answer as jq 1.7.1 does. A program
@@ -5423,7 +5423,7 @@ fn doc_code(filter: &str) -> (bool, usize) {
 
 /// #8296: a path form a native leaf runs over a node is the shipped evaluator's
 /// (`compile::over_node`), so a program whose every path form is one reads its document through
-/// the index, as `SUCCINCTLY_CALL_MACHINE=0` reads it, and the leaf runs on the shipped evaluator
+/// the index, as the shipped route reads it, and the leaf runs on the shipped evaluator
 /// over the node: promoted first, the leaf's input was written out and indexed again
 /// (`eval_owned_input_bridge`), 12-35% of `walk`'s and `[tostream]`'s run. Each row answers over
 /// the document as over its materialized copy. A path form the machine runs itself (an `|=`, a

@@ -4,14 +4,15 @@
 //! indexed again before running the builtin on a cursor. A program whose path forms are all native
 //! leaves that build from their input (`walk`, `tostream`, `pick`, `map_values`, the `*_entries`)
 //! now reads its document through the index (#7977 step 9), and each such leaf runs on the shipped
-//! evaluator over the node, as `SUCCINCTLY_CALL_MACHINE=0` runs it; a `reduce` over `paths(f)`
-//! whose body calls no `def` is one such leaf, folding each path as it is produced. `[paths]` and
-//! `del` keep the materialized document, where the machine was already the faster.
+//! evaluator over the node, as the shipped route runs it; a `reduce` over `paths(f)` whose body
+//! calls no `def` is one such leaf, folding each path as it is produced. `[paths]` and `del` keep
+//! the materialized document, where the machine was already the faster.
 //!
 //! Each row's expected output was captured from `/usr/bin/jq` (1.7.1, macOS arm64) with `-c` over
-//! [`document`]'s text. Each is checked with the switch unset (one run over the document in the
-//! document log, `SUCCINCTLY_DEBUG_CALL_MACHINE_DOCUMENT_LOG`, where a row the machine
-//! materializes for has none) and with it `0`.
+//! [`document`]'s text. Each is checked against the document log (one run over the document,
+//! `SUCCINCTLY_DEBUG_CALL_MACHINE_DOCUMENT_LOG`, where a row the machine materializes for has
+//! none). The rows' `SUCCINCTLY_CALL_MACHINE=0` arms, which compared the shipped route with the
+//! machine, went with #7977 step 11, which retired the switch in jq mode.
 
 use std::path::Path;
 use std::process::Command;
@@ -20,7 +21,6 @@ use anyhow::Result;
 
 use crate::{spawn_with_signal_retry, succinctly_bin};
 
-const SWITCH: &str = "SUCCINCTLY_CALL_MACHINE";
 const DOCUMENT_LOG: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_DOCUMENT_LOG";
 
 /// `{"users": [...400 records...], "meta": {...}}`: 4,404 paths, over the 4,096 nodes a run over
@@ -43,9 +43,8 @@ fn document() -> String {
     ) + "\n"
 }
 
-/// `(stdout, stderr, exit, runs over a document)` of `succinctly jq -c <filter> <file>`, with the
-/// switch unset (`off: false`) or `=0`.
-fn run(filter: &str, file: &Path, off: bool, dir: &Path) -> Result<(String, String, i32, usize)> {
+/// `(stdout, stderr, exit, runs over a document)` of `succinctly jq -c <filter> <file>`.
+fn run(filter: &str, file: &Path, dir: &Path) -> Result<(String, String, i32, usize)> {
     let log = dir.join("documents.log");
     let (output, exit) = spawn_with_signal_retry(
         || {
@@ -58,11 +57,6 @@ fn run(filter: &str, file: &Path, off: bool, dir: &Path) -> Result<(String, Stri
                 .arg(file)
                 .env("LC_ALL", "C")
                 .env(DOCUMENT_LOG, &log);
-            if off {
-                command.env(SWITCH, "0");
-            } else {
-                command.env_remove(SWITCH);
-            }
             command
         },
         None,
@@ -82,22 +76,16 @@ fn run(filter: &str, file: &Path, off: bool, dir: &Path) -> Result<(String, Stri
 
 const D: &str = "def d($n): if $n <= 0 then . else d($n - 1) end; ";
 
-/// Check each `(program, jq's stdout, runs over the document)` with the switch unset and `0`.
+/// Check each `(program, jq's stdout, runs over the document)` on the machine.
 fn check(rows: &[(&str, &str, usize)]) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let file = dir.path().join("users.json");
     std::fs::write(&file, document())?;
     for &(body, want, over) in rows {
         let filter = format!("{D}{body}");
-        let (out, err, code, runs) = run(&filter, &file, false, dir.path())?;
+        let (out, err, code, runs) = run(&filter, &file, dir.path())?;
         assert_eq!((out.as_str(), err.as_str(), code), (want, "", 0), "{body}");
         assert_eq!(runs, over, "runs over the document: {body}");
-        let (out, err, code, _) = run(&filter, &file, true, dir.path())?;
-        assert_eq!(
-            (out.as_str(), err.as_str(), code),
-            (want, "", 0),
-            "off: {body}"
-        );
     }
     Ok(())
 }
@@ -180,7 +168,7 @@ fn native_path_builtins_read_the_document_through_its_index_8296() -> Result<()>
 /// after the fold's output (here the `error("x")` that follows), which a leaf, run to its end
 /// first, cannot; and a generator in its init that a consumer outside stops (`limit`, `first`)
 /// would be run to its end by a leaf, a billion arrays of ten thousand numbers. Each row answers
-/// as jq 1.7.1 does, small and quickly, with the switch unset and `0`.
+/// as jq 1.7.1 does, small and quickly.
 #[test]
 fn a_fold_holding_what_no_leaf_may_runs_on_the_machine_8296() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -212,14 +200,8 @@ fn a_fold_holding_what_no_leaf_may_runs_on_the_machine_8296() -> Result<()> {
         ),
     ] {
         let filter = format!("{D}{body}");
-        for off in [false, true] {
-            let (out, err, code, _) = run(&filter, &file, off, dir.path())?;
-            assert_eq!(
-                (out.as_str(), err.as_str(), code),
-                (want, "", 0),
-                "off={off}: {body}"
-            );
-        }
+        let (out, err, code, _) = run(&filter, &file, dir.path())?;
+        assert_eq!((out.as_str(), err.as_str(), code), (want, "", 0), "{body}");
     }
     Ok(())
 }

@@ -1,12 +1,12 @@
-//! #7977: the call machine, on by default since step 6; `SUCCINCTLY_CALL_MACHINE=0` turns it off.
+//! #7977: the call machine, on by default since step 6, and always on in jq mode since step 11.
 //!
 //! The corpus is `scripts/call_machine/cases.py`: 109 programs from the #7957 spikes and 33 from
 //! the reviews of #7984 (standard input, several documents, exit statuses, flags, side effects in
 //! leaves, pattern names and keys, `range`'s first value), with jq 1.7.1's stdout, stderr and exit status captured into
 //! `tests/data/call-machine-corpus-7977.json` by `scripts/call_machine/check.py capture`
 //! (`/usr/bin/jq` 1.7.1, macOS arm64). With the switch on, every answer is jq's and every "take"
-//! program reaches the machine; with it `0`, the machine is never asked, so a program runs as on
-//! a build without it.
+//! program reaches the machine. Since step 11 `SUCCINCTLY_CALL_MACHINE=0` no longer turns it off in
+//! jq mode.
 
 use std::path::Path;
 use std::process::Command;
@@ -160,15 +160,15 @@ fn the_corpus_matches_jq_on_the_call_machine_7977() -> Result<()> {
     Ok(())
 }
 
-/// #7977 step 6: the machine is on by default, and `=0` turns it off. Unset, empty or `1`, the
-/// run decides and compiles once, as the route is pinned: the code is kept with the pin and runs
-/// the document (#7977 step 5; before it, the first document decided again and `run` compiled
-/// once more). With `=0` the machine is never asked, so the program runs on the shipped route,
-/// which refuses it at the native-stack floor.
+/// #7977 step 6: the machine is on by default; since step 11 it is on whatever
+/// `SUCCINCTLY_CALL_MACHINE` says in jq mode, `0` included, which used to turn it off and run the
+/// program on the shipped route (refused at the native-stack floor). Every run decides and compiles
+/// once, as the route is pinned: the code is kept with the pin and runs the document (#7977 step 5;
+/// before it, the first document decided again and `run` compiled once more).
 #[test]
-fn the_machine_is_on_unless_the_switch_is_0_7977() -> Result<()> {
+fn the_machine_is_on_whatever_the_switch_says_7977() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    for switch in [None, Some(""), Some("1")] {
+    for switch in [None, Some(""), Some("1"), Some("0")] {
         let on = run(&["-n", DEEP], switch, dir.path())?;
         assert_eq!(
             (on.stdout.as_str(), on.exit),
@@ -178,15 +178,6 @@ fn the_machine_is_on_unless_the_switch_is_0_7977() -> Result<()> {
         );
         assert_eq!(on.decisions, "compiled\ntaken\n", "{switch:?}");
     }
-    let off = run(&["-n", DEEP], Some("0"), dir.path())?;
-    assert_eq!(off.stdout, "");
-    assert_eq!(off.exit, 5, "{}", off.stderr);
-    assert!(
-        off.stderr.contains("exceeded maximum recursion depth"),
-        "{}",
-        off.stderr
-    );
-    assert_eq!(off.decisions, "", "no decision is made");
     Ok(())
 }
 

@@ -9,7 +9,8 @@
 //!
 //! Each row runs with the switch unset (taken by the machine, per the decision log), again with
 //! every document read through its index (`SUCCINCTLY_DEBUG_CALL_MACHINE_DOCUMENT_NODES=0`, for a
-//! row with an input), and with the switch `0`. Every expected answer was captured from
+//! row with an input), and on the shipped evaluators (`run_jq_shipped`, the machine off). Every
+//! expected answer was captured from
 //! `/usr/bin/jq` (1.7.1, macOS arm64) with the same program and input (`-n` where the row has
 //! none).
 
@@ -18,20 +19,17 @@ use std::process::Command;
 
 use anyhow::Result;
 
-use crate::{spawn_with_signal_retry, succinctly_bin};
+use crate::{run_jq_shipped, spawn_with_signal_retry, succinctly_bin};
 
-const SWITCH: &str = "SUCCINCTLY_CALL_MACHINE";
 const LOG: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_LOG";
 const NODES: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_DOCUMENT_NODES";
 
-/// How a run is switched: the machine (the switch unset), the machine reading every document
-/// through its index however small (`NODES=0`, as a document of 4,096 nodes or more is read), or
-/// the shipped route (`0`).
+/// How a run is switched: the machine as it is, or the machine reading every document through its
+/// index however small (`NODES=0`, as a document of 4,096 nodes or more is read).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Arm {
     Machine,
     Nodes,
-    Off,
 }
 
 /// `(stdout, stderr, exit, routes)` of `succinctly jq -c <program>` in `dir`, with `-n` when
@@ -47,15 +45,9 @@ fn run(program: &str, stdin: &str, arm: Arm, dir: &Path) -> Result<(String, Stri
                 command.arg("-n");
             }
             command.arg(program).current_dir(dir).env(LOG, &log);
-            command.env_remove(SWITCH).env_remove(NODES);
-            match arm {
-                Arm::Machine => {}
-                Arm::Nodes => {
-                    command.env(NODES, "0");
-                }
-                Arm::Off => {
-                    command.env(SWITCH, "0");
-                }
+            command.env_remove(NODES);
+            if arm == Arm::Nodes {
+                command.env(NODES, "0");
             }
             command
         },
@@ -78,12 +70,12 @@ fn run(program: &str, stdin: &str, arm: Arm, dir: &Path) -> Result<(String, Stri
 type Row<'a> = (&'a str, &'a str, &'a str, &'a str, i32);
 
 /// Check each row on the machine (it must be taken), on the machine over a document read through
-/// its index (a row with an input), and with the switch `0`, each against jq.
+/// its index (a row with an input), and on the shipped evaluators, each against jq.
 fn check(rows: &[Row<'_>]) -> Result<()> {
     let dir = tempfile::tempdir()?;
     for &(program, stdin, want_out, want_err, want_code) in rows {
         let want = (want_out, want_err, want_code);
-        for arm in [Arm::Machine, Arm::Nodes, Arm::Off] {
+        for arm in [Arm::Machine, Arm::Nodes] {
             if arm == Arm::Nodes && stdin.is_empty() {
                 continue;
             }
@@ -93,10 +85,20 @@ fn check(rows: &[Row<'_>]) -> Result<()> {
                 want,
                 "{arm:?}: {program}"
             );
-            if arm != Arm::Off {
-                assert_eq!(routes, "taken\n", "{arm:?}: {program}");
-            }
+            assert_eq!(routes, "taken\n", "{arm:?}: {program}");
         }
+        // `run_jq_shipped` has no input queue for `input` to read.
+        if program.contains("input") {
+            continue;
+        }
+        let flags = if stdin.is_empty() { "-nc" } else { "-c" };
+        let (out, err, code) =
+            run_jq_shipped(&[flags, program], (!stdin.is_empty()).then_some(stdin))?;
+        assert_eq!(
+            (out.as_str(), err.as_str(), code),
+            want,
+            "shipped: {program}"
+        );
     }
     Ok(())
 }
@@ -1031,9 +1033,7 @@ fn sort_outputs_under_path_expressions_answer_as_jq_on_the_machine_8311() -> Res
 }
 
 /// A closure that recurses deep, which the machine runs on its own stacks: jq 1.7.1 answers
-/// `[[1,2,3],3]`, and so does the machine. With the switch `0` the shipped route either answers the
-/// same or refuses with its recursion-depth refusal, which names the definition or not depending
-/// on where the native stack runs out, so any of those is accepted there.
+/// `[[1,2,3],3]`, and so does the machine.
 #[test]
 fn a_closure_recursing_deep_answers_on_the_machine_8311() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -1042,15 +1042,5 @@ fn a_closure_recursing_deep_answers_on_the_machine_8311() -> Result<()> {
     let (out, err, code, routes) = run(program, "", Arm::Machine, dir.path())?;
     assert_eq!((out.as_str(), err.as_str(), code), ("[[1,2,3],3]\n", "", 0));
     assert_eq!(routes, "taken\n");
-    let (out, err, code, _) = run(program, "", Arm::Off, dir.path())?;
-    let answered = (out.as_str(), err.as_str(), code) == ("[[1,2,3],3]\n", "", 0);
-    let refused = [
-        "jq: error (at <unknown>): f/1 exceeded maximum recursion depth\n",
-        "jq: error (at <unknown>): exceeded maximum recursion depth\n",
-    ]
-    .contains(&err.as_str())
-        && out.is_empty()
-        && code == 5;
-    assert!(answered || refused, "off: {out:?} {err:?} {code}");
     Ok(())
 }

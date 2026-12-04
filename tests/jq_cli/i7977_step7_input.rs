@@ -5,8 +5,9 @@
 //! parse error there, or jq's `break` error at the end; `inputs` one document each time it is asked
 //! for the next, so a consumer that stops leaves the rest to later reads and to the CLI's own loop.
 //! Every expected answer was captured from `/usr/bin/jq` (1.7.1, macOS arm64) with the same
-//! arguments and input; each row is checked with the switch unset, against the decision log, and
-//! with it `0`.
+//! arguments and input; each row is checked against the decision log. The rows'
+//! `SUCCINCTLY_CALL_MACHINE=0` arms went with #7977 step 11, which retired the switch in jq mode:
+//! the library entries that still run the shipped evaluators have no input queue to read.
 
 use std::path::Path;
 use std::process::Command;
@@ -15,17 +16,11 @@ use anyhow::Result;
 
 use crate::{spawn_with_signal_retry, succinctly_bin};
 
-const SWITCH: &str = "SUCCINCTLY_CALL_MACHINE";
 const LOG: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_LOG";
 
-/// `(stdout, stderr, exit, routes)` of `succinctly jq <args>` run in `dir` on `stdin`, with the
-/// switch unset (`off: false`) or `=0`. `routes` holds the decision log's routing lines.
-fn run(
-    args: &[&str],
-    stdin: Option<&str>,
-    off: bool,
-    dir: &Path,
-) -> Result<(String, String, i32, String)> {
+/// `(stdout, stderr, exit, routes)` of `succinctly jq <args>` run in `dir` on `stdin`. `routes`
+/// holds the decision log's routing lines.
+fn run(args: &[&str], stdin: Option<&str>, dir: &Path) -> Result<(String, String, i32, String)> {
     let log = dir.join("decisions.log");
     let (output, exit) = spawn_with_signal_retry(
         || {
@@ -37,11 +32,6 @@ fn run(
                 .current_dir(dir)
                 .env("LC_ALL", "C")
                 .env(LOG, &log);
-            if off {
-                command.env(SWITCH, "0");
-            } else {
-                command.env_remove(SWITCH);
-            }
             command
         },
         stdin.map(str::as_bytes),
@@ -63,15 +53,13 @@ fn run(
 /// status.
 type Row<'a> = (&'a [&'a str], Option<&'a str>, &'a str, &'a str, i32);
 
-/// Check each row on the machine (it must be taken) and with the switch `0`, both against jq.
+/// Check each row on the machine (it must be taken) against jq.
 fn check(rows: &[Row<'_>], dir: &Path) -> Result<()> {
     for &(args, stdin, want_out, want_err, want_code) in rows {
         let want = (want_out, want_err, want_code);
-        let (out, err, code, decisions) = run(args, stdin, false, dir)?;
+        let (out, err, code, decisions) = run(args, stdin, dir)?;
         assert_eq!((out.as_str(), err.as_str(), code), want, "{args:?}");
         assert_eq!(decisions, "taken\n", "{args:?}");
-        let (out, err, code, _) = run(args, stdin, true, dir)?;
-        assert_eq!((out.as_str(), err.as_str(), code), want, "off: {args:?}");
     }
     Ok(())
 }
@@ -359,14 +347,8 @@ fn a_recursive_reader_answers_past_the_shipped_floor_7977() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let docs: String = (1..=7000).map(|i| format!("{i}\n")).collect();
     let program = "def r: input as $x | [$x] + (r? // []); r | length";
-    let (out, err, code, decisions) = run(&["-nc", program], Some(&docs), false, dir.path())?;
+    let (out, err, code, decisions) = run(&["-nc", program], Some(&docs), dir.path())?;
     assert_eq!((out.as_str(), err.as_str(), code), ("7000\n", "", 0));
     assert_eq!(decisions, "taken\n");
-    let (out, err, code, _) = run(&["-nc", program], Some(&docs), true, dir.path())?;
-    assert_eq!((out.as_str(), code), ("", 5), "{err}");
-    assert!(
-        err.ends_with("r/0 exceeded maximum recursion depth\n"),
-        "{err}"
-    );
     Ok(())
 }

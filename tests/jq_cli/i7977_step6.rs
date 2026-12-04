@@ -1,12 +1,12 @@
 //! #7977 step 6: the call machine is on by default. Each row is a program the shipped evaluators
-//! refuse, or answer at a cost jq does not have, that the machine now takes with the switch unset
-//! and answers as jq 1.7.1 does: the repros of #7699, #7803 (with `-n` and over an owned input),
-//! #7870, #7893 and #7928, the filtered generator leaves of #7787 (its `?//`, `tostream` and
-//! `splits` leaves are forms the machine declines), and the programs whose shipped refusals other
-//! tests pin with `SUCCINCTLY_CALL_MACHINE=0`: `i5379.rs` (whose looped `first` over `map` raises
-//! jq's error by default), `i7460.rs`, and the `#1371`, `#2093`, `#2135` and `#3149` guard tests
-//! of `jq_cli_tests.rs`. Every expected output was captured from `/usr/bin/jq` (1.7.1, macOS
-//! arm64) with the same arguments and standard input.
+//! refuse, or answer at a cost jq does not have, that the machine now takes and answers as jq 1.7.1
+//! does: the repros of #7699, #7803 (with `-n` and over an owned input), #7870, #7893 and #7928,
+//! the filtered generator leaves of #7787 (its `?//`, `tostream` and `splits` leaves are forms the
+//! machine declines), and the programs whose shipped refusals other tests pin on the shipped
+//! evaluators (`run_jq_shipped`): `i5379.rs` (whose looped `first` over `map` raises jq's error by
+//! default), `i7460.rs`, and the `#1371`, `#2093`, `#2135` and `#3149` guard tests of
+//! `jq_cli_tests.rs`. Every expected output was captured from `/usr/bin/jq` (1.7.1, macOS arm64)
+//! with the same arguments and standard input.
 
 use std::path::Path;
 use std::process::Command;

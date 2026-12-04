@@ -766,7 +766,7 @@ unpushed branch. They are proposals, not decisions:
   as jq does, instead of substituting the body per call on the native stack. Accepted as
   [ADR-0032](../adrs/adr-0032.md), which amends [ADR-0020](../adrs/adr-0020.md) and
   [ADR-0025](../adrs/adr-0025.md); the migration is tracked in #7977, and the machine is on by default since its
-  step 6 (`SUCCINCTLY_CALL_MACHINE=0` turns it off).
+  step 6, and always on in `succinctly jq` since step 11 (the library turns it off with `jq::set_call_machine(false)`).
 - **Regex** (#7864, #7877, #7878, #7887): compile and match jq-mode patterns with Oniguruma itself, at the commit jq
   1.7.1 pins, and read the pattern text once. Accepted as [ADR-0031](../adrs/adr-0031.md), which supersedes
   [ADR-0019](../adrs/adr-0019.md); the migration is tracked in #7965.

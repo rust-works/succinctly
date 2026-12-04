@@ -1582,7 +1582,7 @@ pub(crate) fn route(program: &Expr) -> Route {
 /// call machine takes that reads one of succinctly's extensions (#8314). The machine answers those
 /// over the nodes of a document only, and gives a document back to the shipped route wherever a
 /// value would stand at a position it does not carry (`Vm::give_back`), which over a value is
-/// everywhere; the shipped route is what `SUCCINCTLY_CALL_MACHINE=0` runs.
+/// everywhere.
 pub(crate) fn route_over_value(program: &Expr) -> Route {
     over_value(program, route(program))
 }
@@ -1960,8 +1960,8 @@ pub fn alternation_slot_names(program: &Expr) -> Vec<String> {
 /// which recurse on the native stack. They refuse a recursion past the floor a caller armed with
 /// [`with_stack_budget`](crate::jq::with_stack_budget) (`f/1 exceeded maximum recursion depth`)
 /// where jq answers, and on a thread with no budget armed a deep enough recursion can overflow
-/// the thread's stack. It is the in-process equivalent of `SUCCINCTLY_CALL_MACHINE=0`, which the
-/// library does not read.
+/// the thread's stack. `succinctly jq` turned it off for `SUCCINCTLY_CALL_MACHINE=0` until #7977
+/// step 11 retired that switch in jq mode; the library reads no environment.
 ///
 /// The switch is process-wide and is read at each evaluation, so set it before evaluating rather
 /// than while another thread does. The library pins no route, so each call decides it: a program
@@ -6924,7 +6924,7 @@ fn match_impl_over(
 }
 
 /// A regex or path builtin the call machine runs whole on the existing
-/// evaluator, as `SUCCINCTLY_CALL_MACHINE=0` runs it (#7977 step 7, #8248):
+/// evaluator, as the shipped route runs it (#7977 step 7, #8248):
 /// `expr` on `input`, each of `vars` bound around it as `$name` (the outermost
 /// first), its outputs, and the error that ended it. The outputs are not made
 /// [`fresh`]: the machine runs such a leaf only in a program that never asks

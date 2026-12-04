@@ -1,12 +1,13 @@
-//! The call machine's switch (#7977): the machine is on for the run unless
-//! `SUCCINCTLY_CALL_MACHINE` is `0` (since step 6), `SUCCINCTLY_DEBUG_CALL_MACHINE_LOG` names a
-//! file each routing decision and each compilation is appended to, and
-//! `SUCCINCTLY_DEBUG_CALL_MACHINE_DOCUMENT_LOG` one each run over a document read through its index
-//! is (step 9).
+//! The call machine's settings (#7977): the machine is always on for a `succinctly jq` run (#7977
+//! step 11 retired `SUCCINCTLY_CALL_MACHINE=0` for jq mode), on for a `succinctly yq` run unless
+//! `SUCCINCTLY_CALL_MACHINE` is `0`, `SUCCINCTLY_DEBUG_CALL_MACHINE_LOG` names a file each routing
+//! decision and each compilation is appended to, and `SUCCINCTLY_DEBUG_CALL_MACHINE_DOCUMENT_LOG`
+//! one each run over a document read through its index is (step 9).
 //!
-//! The switch stays a runtime one for measurement: one binary is timed both ways with the variable
-//! set in both arms (`=1` against `=0`, #7961). The library reads no environment for it; this is
-//! the one place that does, and it hands the answer over with `path_mode::set_call_machine`.
+//! yq mode keeps its switch a runtime one for measurement: one binary is timed both ways with the
+//! variable set in both arms (`=1` against `=0`, #7961). The library reads no environment for it;
+//! this is the one place that does, and it hands the answer over with
+//! `path_mode::set_call_machine_yq`.
 
 use std::ffi::OsStr;
 use std::io::Write;
@@ -17,11 +18,12 @@ use succinctly::jq::path_mode::{self, CallMachineEvent};
 
 use crate::cli::process_memory;
 
-/// Turns the machine off for `0`; unset, empty or any other value leaves it on (#7977 step 6).
+/// Turns the machine off for `0` in a `succinctly yq` run; unset, empty or any other value leaves
+/// it on (#7977 steps 6 and 10). A `succinctly jq` run does not read it (step 11).
 const SWITCH_ENV: &str = "SUCCINCTLY_CALL_MACHINE";
 
 /// A file each decision appends `taken` or `declined` to, and each compilation `compiled`, one line
-/// each, while [`SWITCH_ENV`] is on. `scripts/call_machine/check.py` and `tests/jq_cli/i7977.rs`
+/// each, while the machine is on. `scripts/call_machine/check.py` and `tests/jq_cli/i7977.rs`
 /// read it to tell a program the machine answered from one it declined, which the outputs alone
 /// cannot, and to count how often a run decides and compiles (once each, #7977 step 5).
 const DECISION_LOG_ENV: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_LOG";
@@ -30,7 +32,7 @@ const DECISION_LOG_ENV: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_LOG";
 static DECISION_LOG: OnceLock<PathBuf> = OnceLock::new();
 
 /// A file each run of the machine over a document read through its index, rather than
-/// materialized, appends `document` to (#7977 step 9), while [`SWITCH_ENV`] is on: the tests and
+/// materialized, appends `document` to (#7977 step 9), while the machine is on: the tests and
 /// the fuzz harness read it to tell the two apart, which the outputs cannot. A run that then
 /// materializes the document, past its read share, appends `switched`. A file of its own, so the
 /// readers of [`DECISION_LOG_ENV`] see only decisions and compilations, as before.
@@ -49,18 +51,21 @@ const DOCUMENT_NODES_ENV: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_DOCUMENT_NODES";
 /// tests; unset, the library's own (#7977 step 9).
 const READ_PERMILLE_ENV: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_READ_PERMILLE";
 
-/// Whether `value`, the content of [`SWITCH_ENV`], turns the machine on: it is on unless the
-/// variable is `0` (#7977 step 6 made it the default).
+/// Whether `value`, the content of [`SWITCH_ENV`], turns the machine on for a `succinctly yq` run:
+/// it is on unless the variable is `0` (#7977 step 6 made it the default).
 fn switch_value_on(value: Option<&OsStr>) -> bool {
     // `map_or(true, ..)`: clippy's `msrv` (clippy.toml) predates `Option::is_none_or`.
     value.map_or(true, |value| value != "0")
 }
 
-/// Read the switch and the log for this run, before its route is decided.
+/// Turn the machine on for a `succinctly jq` run, and read its logs, before its route is decided.
+///
+/// The machine is always on in jq mode: #7977 step 11 retired `SUCCINCTLY_CALL_MACHINE=0` there,
+/// with the jq-only half of the shipped evaluators' settle rule, which only that switch still
+/// reached for a program the machine takes. The library keeps `jq::set_call_machine(false)`.
 pub(super) fn configure() {
-    let on = switch_value_on(std::env::var_os(SWITCH_ENV).as_deref());
-    path_mode::set_call_machine(on);
-    configure_run(on);
+    path_mode::set_call_machine(true);
+    configure_run(true);
 }
 
 /// The bounds and the logs of a run whose machine is `on`, for `succinctly jq` and `succinctly yq`
@@ -91,8 +96,8 @@ fn configure_run(on: bool) {
 }
 
 /// Read the switch for a `succinctly yq` run (#7977 step 10) whose output keeps nothing of a YAML
-/// document but its values, as [`configure`] reads it for `succinctly jq`: the machine takes yq-mode
-/// programs unless `SUCCINCTLY_CALL_MACHINE` is `0`, with the same logs and bounds.
+/// document but its values: the machine takes yq-mode programs unless `SUCCINCTLY_CALL_MACHINE` is
+/// `0`, with the logs and bounds [`configure`] gives a `succinctly jq` run.
 pub(crate) fn configure_yq() {
     // The yq switch alone: jq mode's stays as it was, so a yq run in a process that also runs
     // jq-mode programs (the library's tests) routes none of them.

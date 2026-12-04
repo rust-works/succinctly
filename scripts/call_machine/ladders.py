@@ -4,13 +4,17 @@ only, never a laptop; one invocation per benchlock hold. It stops at a time budg
 from its state file.
 
   python3 scripts/call_machine/ladders.py \
-      --bin off=bin/s@SUCCINCTLY_CALL_MACHINE=0 --bin offA=bin/sA@SUCCINCTLY_CALL_MACHINE=0 \
-      --bin on=bin/s@SUCCINCTLY_CALL_MACHINE=1 --jq jq171=PATH --aa off,offA \
+      --bin base=bin/s0 --bin baseA=bin/s0A --bin new=bin/s1 --jq jq171=PATH --aa base,baseA \
       --state results/timing.jsonl --batch b01 --budget 780 [--reps 5] [--cachegrind --cell-cap 1800]
 
-`--bin LABEL=PATH[@VAR=VALUE]...` sets each `VAR` in that binary's environment, so one binary is
-measured with the switch set in both arms at equal length (`=1` against `=0`, never present
-against absent: the environment's size moves the initial stack, #7961). `--aa` names the A/A pair.
+`--bin LABEL=PATH[@VAR=VALUE]...` sets each `VAR` in that binary's environment. Give every arm the
+same variables at equal length (never present against absent: the environment's size moves the
+initial stack, #7961). `--aa` names the A/A pair.
+
+The shipped route as an arm: `SUCCINCTLY_CALL_MACHINE=0` turned the machine off in one binary
+(#7961) until #7977 step 11 retired it in jq mode; a binary built after step 11 ignores it in jq
+mode. Time the shipped route with a binary built before step 11 (`@SUCCINCTLY_CALL_MACHINE=0`), or
+against a base commit's binary.
 
 Exit status: 0 every cell done; 3 cells remain (budget reached); 4 the batch failed the A/A gate
 (its rows are kept, marked, and re-run by the next invocation, at most twice per cell).
@@ -32,6 +36,16 @@ from cases import LADDERS
 DARWIN = platform.system() == "Darwin"
 AS_CAP = 8 << 30
 AA_LIMIT = 0.015
+
+
+def shipped_arm_is_the_machine(path, env):
+    """Whether `path` under `env` (which sets `SUCCINCTLY_CALL_MACHINE=0`) still runs a recursive
+    jq program on the call machine, per its decision log."""
+    with tempfile.NamedTemporaryFile(prefix="ladders-switch-") as log:
+        run_env = dict(env, SUCCINCTLY_DEBUG_CALL_MACHINE_LOG=log.name)
+        subprocess.run([path, "jq", "-n", "def f($n): if $n == 0 then 0 else f($n - 1) end; f(2)"],
+                       env=run_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+        return "taken" in open(log.name).read().split()
 
 
 def child_limits():
@@ -152,6 +166,12 @@ def main():
     bins = [(l, [p, "jq"], False) for l, p, _ in map(parse_bin, a.bin)]
     bins += [(l, [p], True) for l, p in (s.split("=", 1) for s in a.jq)]
     envs = {l: e for l, _, e in map(parse_bin, a.bin)}
+    # A binary built at or after #7977 step 11 ignores `SUCCINCTLY_CALL_MACHINE=0` in jq mode, so an
+    # arm that sets it would time the machine under the shipped route's label: refuse to start.
+    for label, path, env in map(parse_bin, a.bin):
+        if (env or {}).get("SUCCINCTLY_CALL_MACHINE") == "0" and shipped_arm_is_the_machine(path, env):
+            sys.exit(f"{label}: SUCCINCTLY_CALL_MACHINE=0 but the machine took a recursive program; this "
+                     "binary ignores the switch (built at or after #7977 step 11)")
     if not a.cachegrind:
         missing = [l for l in a.aa.split(",") if l not in {b[0] for b in bins}]
         if missing:

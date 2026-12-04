@@ -871,7 +871,7 @@ A command-line flag always beats an environment variable.
 | Variable                    | Applies to | Purpose                                        |
 |-----------------------------|------------|------------------------------------------------|
 | `SUCCINCTLY_PRESERVE_INPUT` | `jq`       | Keep the input's number and escape formatting  |
-| `SUCCINCTLY_CALL_MACHINE`   | `jq`       | `0` runs recursive `def`s off the call machine |
+| `SUCCINCTLY_CALL_MACHINE`   | `yq`       | `0` runs recursive `def`s off the call machine |
 | `NO_COLOR`                  | `jq`, `yq` | Disable colored output                         |
 | `JQ_COLORS`                 | `jq`       | Customize syntax highlighting colors           |
 | `JQ_LIBRARY_PATH`           | `jq`       | Directories to search for modules              |

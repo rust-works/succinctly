@@ -1,39 +1,34 @@
-//! #8085: with `SUCCINCTLY_CALL_MACHINE=1`, a fold over a generator the machine runs (a
-//! recursive `def`) adds to its state in place, as jq 1.7.1's `f_plus` does, so the run is linear
-//! in the state where it was quadratic: `reduce` and `foreach` over arrays, objects and strings,
-//! an operand that is a call (`. + [$x | g]`), and a state a recursion hands down. Each row is checked against jq 1.7.1's
-//! answer (captured from `/usr/bin/jq` with `jq -nc`), against the run with the switch off, and
-//! against the decision log, so a row the machine declined cannot pass. The copy counts that pin
-//! the in-place add are the lib tests' (`a_fold_over_a_machine_generator_adds_to_its_state_in_place_8085`).
+//! #8085: on the call machine, a fold over a generator the machine runs (a recursive `def`) adds to
+//! its state in place, as jq 1.7.1's `f_plus` does, so the run is linear in the state where it was
+//! quadratic: `reduce` and `foreach` over arrays, objects and strings, an operand that is a call
+//! (`. + [$x | g]`), and a state a recursion hands down. Each row is checked against jq 1.7.1's
+//! answer (captured from `/usr/bin/jq` with `jq -nc`), against the shipped evaluators
+//! (`run_jq_shipped`, the machine off), and against the decision log, so a row the machine declined
+//! cannot pass. The copy counts that pin the in-place add are the lib tests'
+//! (`a_fold_over_a_machine_generator_adds_to_its_state_in_place_8085`).
 
 use std::path::Path;
 use std::process::Command;
 
 use anyhow::Result;
 
-use crate::{spawn_with_signal_retry, succinctly_bin};
+use crate::{run_jq_shipped, spawn_with_signal_retry, succinctly_bin};
 
-const SWITCH: &str = "SUCCINCTLY_CALL_MACHINE";
 const LOG: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_LOG";
 
 /// The generator the folds read, and a recursive identity that makes an operand a call.
 const DEFS: &str = "def f: if . < 20000 then ., (. + 1 | f) else empty end; \
                     def g: if false then g else . end; ";
 
-/// `(stdout, stderr, exit, decisions)` of `succinctly jq -nc <filter>`, with the switch on when
-/// `on`. `decisions` holds the decision log's routing lines.
-fn run(filter: &str, on: bool, dir: &Path) -> Result<(String, String, i32, String)> {
+/// `(stdout, stderr, exit, decisions)` of `succinctly jq -nc <filter>`. `decisions` holds the
+/// decision log's routing lines.
+fn run(filter: &str, dir: &Path) -> Result<(String, String, i32, String)> {
     let log = dir.join("decisions.log");
     let (output, exit) = spawn_with_signal_retry(
         || {
             let _ = std::fs::remove_file(&log);
             let mut command = Command::new(succinctly_bin());
             command.args(["jq", "-nc", filter]).env(LOG, &log);
-            if on {
-                command.env(SWITCH, "1");
-            } else {
-                command.env(SWITCH, "0");
-            }
             command
         },
         None,
@@ -52,9 +47,9 @@ fn run(filter: &str, on: bool, dir: &Path) -> Result<(String, String, i32, Strin
 }
 
 /// `filter` is taken by the machine and answers `want` (stdout, stderr, exit), and, when `off`,
-/// answers it with the switch off too.
+/// answers it on the shipped evaluators too (`run_jq_shipped`).
 fn assert_taken(filter: &str, want: (&str, &str, i32), off: bool, dir: &Path) -> Result<()> {
-    let (stdout, stderr, exit, decisions) = run(filter, true, dir)?;
+    let (stdout, stderr, exit, decisions) = run(filter, dir)?;
     assert_eq!(decisions, "taken\n", "{filter}");
     assert_eq!(
         (stdout.as_str(), stderr.as_str(), exit),
@@ -64,7 +59,7 @@ fn assert_taken(filter: &str, want: (&str, &str, i32), off: bool, dir: &Path) ->
     if !off {
         return Ok(());
     }
-    let (stdout, stderr, exit, _) = run(filter, false, dir)?;
+    let (stdout, stderr, exit) = run_jq_shipped(&["-nc", filter], None)?;
     assert_eq!(
         (stdout.as_str(), stderr.as_str(), exit),
         want,
@@ -74,10 +69,10 @@ fn assert_taken(filter: &str, want: (&str, &str, i32), off: bool, dir: &Path) ->
 }
 
 /// `reduce`, `foreach` and a recursion over 20,000 steps, each adding to an array, an object or a
-/// string, answer as jq does. The last field says whether the row is also checked with the switch
-/// off: not for an operand that is a call, which the shipped route copies at every step too (seconds
-/// at this size, minutes in a debug build), nor for a recursion 20,000 deep, which is past the
-/// shipped route's native-stack floor.
+/// string, answer as jq does. The last field says whether the row is also checked on the shipped
+/// evaluators: not for an operand that is a call, which the shipped route copies at every step too
+/// (seconds at this size, minutes in a debug build), nor for a recursion 20,000 deep, which is past
+/// the shipped route's native-stack floor.
 #[test]
 fn a_fold_over_a_machine_generator_answers_as_jq_8085() -> Result<()> {
     let dir = tempfile::tempdir()?;

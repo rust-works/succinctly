@@ -1,36 +1,31 @@
 //! #7977 step 4: the call machine's zero-argument tail loop, and the fork points a loop's round
-//! leaves behind, with `SUCCINCTLY_CALL_MACHINE=1`.
+//! leaves behind.
 //!
 //! A `while` or `until` whose update leaves a finished `try` or label behind kept one fork point
 //! per round on the machine, and met its byte budget at 1-2 million rounds, where the shipped
 //! evaluators answer in constant memory (and jq in memory that grows with the rounds: 3.2 GB at
-//! four million for the label row). Each row is checked against the run with the switch off, and
-//! against the decision log, so a row the machine declined cannot pass.
+//! four million for the label row). Each row is checked on the shipped evaluators too
+//! (`run_jq_shipped`, the machine off), and against the decision log, so a row the machine
+//! declined cannot pass.
 
 use std::path::Path;
 use std::process::Command;
 
 use anyhow::Result;
 
-use crate::{spawn_with_signal_retry, succinctly_bin};
+use crate::{run_jq_shipped, spawn_with_signal_retry, succinctly_bin};
 
-const SWITCH: &str = "SUCCINCTLY_CALL_MACHINE";
 const LOG: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_LOG";
 
-/// `(stdout, stderr, exit, decisions)` of `succinctly jq -nc <filter>`, with the switch on when
-/// `on`. `decisions` holds the decision log's routing lines (`taken`, `declined`).
-fn run(filter: &str, on: bool, dir: &Path) -> Result<(String, String, i32, String)> {
+/// `(stdout, stderr, exit, decisions)` of `succinctly jq -nc <filter>`. `decisions` holds the
+/// decision log's routing lines (`taken`, `declined`).
+fn run(filter: &str, dir: &Path) -> Result<(String, String, i32, String)> {
     let log = dir.join("decisions.log");
     let (output, exit) = spawn_with_signal_retry(
         || {
             let _ = std::fs::remove_file(&log);
             let mut command = Command::new(succinctly_bin());
             command.args(["jq", "-nc", filter]).env(LOG, &log);
-            if on {
-                command.env(SWITCH, "1");
-            } else {
-                command.env(SWITCH, "0");
-            }
             command
         },
         None,
@@ -48,20 +43,20 @@ fn run(filter: &str, on: bool, dir: &Path) -> Result<(String, String, i32, Strin
     ))
 }
 
-/// `filter` is taken by the machine and answers `want`, as it does with the switch off.
+/// `filter` is taken by the machine and answers `want`, as the shipped evaluators answer it.
 fn assert_answers_as_shipped(filter: &str, want: &str, dir: &Path) -> Result<()> {
-    let (stdout, stderr, exit, decisions) = run(filter, true, dir)?;
+    let (stdout, stderr, exit, decisions) = run(filter, dir)?;
     assert_eq!(
         (stdout.as_str(), stderr.as_str(), exit),
         (want, "", 0),
-        "on: {filter}"
+        "{filter}"
     );
     assert_eq!(decisions, "taken\n", "{filter}");
-    let (stdout, stderr, exit, _) = run(filter, false, dir)?;
+    let (stdout, stderr, exit) = run_jq_shipped(&["-nc", filter], None)?;
     assert_eq!(
         (stdout.as_str(), stderr.as_str(), exit),
         (want, "", 0),
-        "off: {filter}"
+        "shipped: {filter}"
     );
     Ok(())
 }

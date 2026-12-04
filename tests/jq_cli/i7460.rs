@@ -67,7 +67,7 @@ fn a_recursion_piping_one_call_into_the_next_holds_its_depth_7460() -> Result<()
 /// On the shipped evaluators the protection stays: a recursion a million calls deep is refused
 /// with the resource limit's words, not an overflow. Since #7977's step 6 the call machine takes
 /// the program by default and answers it as jq 1.7.1 does (`1000000`, on a stack of its own on the
-/// heap), and `SUCCINCTLY_CALL_MACHINE=0` keeps the refusal.
+/// heap), and the shipped evaluators keep the refusal (`run_jq_shipped`).
 #[test]
 fn a_million_deep_recursion_answers_on_the_machine_and_is_refused_on_the_shipped_route_7460(
 ) -> Result<()> {
@@ -83,5 +83,27 @@ fn a_million_deep_recursion_answers_on_the_machine_and_is_refused_on_the_shipped
             "jq: error (at <unknown>): f/1 exceeded maximum recursion depth"
         )
     );
+    Ok(())
+}
+
+/// The rows on the shipped evaluators (`run_jq_shipped`, the machine off), which still run them in
+/// yq mode, through the library's `set_call_machine(false)`, `eval_lenient` and value entry, and
+/// for an extension program the machine declines or gives back: #7460's settle rule, kept by
+/// #7977 step 11, holds them at their depth, where without it the two-call pipes are refused at
+/// depth 13 and the memoised Q at 800. jq 1.7.1 answers each (`/usr/bin/jq -nc`).
+#[test]
+fn the_rows_hold_their_depth_on_the_shipped_evaluators_7460() -> Result<()> {
+    let q1600 = ROWS[5].0.replace("1000 | Q", "1600 | Q");
+    let extra = [
+        (q1600.as_str(), "811\n"),
+        (
+            "def f(n): if n == 0 then . + 1 else f(n - 1) | f(n - 1) end; 0 | f(16)",
+            "65536\n",
+        ),
+    ];
+    for (program, stdout) in ROWS.iter().copied().chain(extra) {
+        let (out, err, code) = run_jq_shipped(&["-nc", program], None)?;
+        assert_eq!((out.as_str(), code), (stdout, 0), "{program}: {err}");
+    }
     Ok(())
 }

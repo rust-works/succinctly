@@ -1,7 +1,7 @@
 //! #7977 step 7: the call machine runs `?//` (jq's `DESTRUCTURE_ALT`), so a recursive program
 //! holding one is no longer routed to the shipped evaluators. A tree recursion over a `?//` leaf
 //! or combination, which #7787 found refused with `exceeded maximum recursion depth` at about
-//! 8,192 leaves (`SUCCINCTLY_CALL_MACHINE=0` still refuses these rows at depth 16), answers at
+//! 8,192 leaves (the shipped evaluators still refuse these rows at depth 16), answers at
 //! depth 16 as jq does, and an error raised after a recursive call returns still retries the
 //! alternatives bound inside it, through `first`, `limit`, `label`, `try` and a fold. Every
 //! expected output was captured from `/usr/bin/jq` (1.7.1, macOS arm64) with the same arguments.

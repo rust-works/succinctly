@@ -1,30 +1,24 @@
-//! #8146: a fold whose update adds a computed operand to its state (`. + [$x | g]`,
-//! `. + ([length] | r)`) adds in place on the shipped route, as jq 1.7.1's `f_plus` does, so
-//! `reduce`, `foreach`, `until` and `while` are linear in the state where each step wrote the
-//! state out and indexed it again. Each row is jq 1.7.1's answer (captured from `/usr/bin/jq -nc`), checked with
-//! the call machine on (the default) and off (`SUCCINCTLY_CALL_MACHINE=0`, the shipped evaluators
-//! alone). The 20,000-step rows took seconds per step-doubling before the fix (minutes in a debug
-//! build); the bridge count that pins the fix is the lib tests'
-//! (`a_fold_adding_a_computed_operand_is_not_bridged_8146`).
+//! #8146: a fold whose update adds a computed operand to its state (`. + [$x | g]`, `. + ([length]
+//! | r)`) adds in place on the shipped route, as jq 1.7.1's `f_plus` does, so `reduce`, `foreach`,
+//! `until` and `while` are linear in the state where each step wrote the state out and indexed it
+//! again. Each row is jq 1.7.1's answer (captured from `/usr/bin/jq -nc`). Each row runs as
+//! `succinctly jq` runs it (the shipped evaluators, or the call machine for a row with a recursive
+//! `def`), and on the shipped evaluators alone (`run_jq_shipped`, the machine off). The 20,000-step
+//! rows took seconds per step-doubling before the fix (minutes in a debug build); the bridge count
+//! that pins the fix is the lib tests' (`a_fold_adding_a_computed_operand_is_not_bridged_8146`).
 
 use std::process::Command;
 
 use anyhow::Result;
 
-use crate::{spawn_with_signal_retry, succinctly_bin};
+use crate::{run_jq_shipped, spawn_with_signal_retry, succinctly_bin};
 
-/// `(stdout, stderr, exit)` of `succinctly jq -nc <filter>`, with `SUCCINCTLY_CALL_MACHINE` set to
-/// `switch`, or unset for `None`.
-fn run(filter: &str, switch: Option<&str>) -> Result<(String, String, i32)> {
+/// `(stdout, stderr, exit)` of `succinctly jq -nc <filter>`.
+fn run(filter: &str) -> Result<(String, String, i32)> {
     let (output, exit) = spawn_with_signal_retry(
         || {
             let mut command = Command::new(succinctly_bin());
-            command
-                .args(["jq", "-nc", filter])
-                .env_remove("SUCCINCTLY_CALL_MACHINE");
-            if let Some(value) = switch {
-                command.env("SUCCINCTLY_CALL_MACHINE", value);
-            }
+            command.args(["jq", "-nc", filter]);
             command
         },
         None,
@@ -38,14 +32,18 @@ fn run(filter: &str, switch: Option<&str>) -> Result<(String, String, i32)> {
 
 fn assert_rows(rows: &[(&str, &str, &str, i32)]) -> Result<()> {
     for &(filter, stdout, stderr, exit) in rows {
-        for switch in [None, Some("0")] {
-            let (out, err, code) = run(filter, switch)?;
-            assert_eq!(
-                (out.as_str(), err.as_str(), code),
-                (stdout, stderr, exit),
-                "{filter} (SUCCINCTLY_CALL_MACHINE={switch:?})"
-            );
-        }
+        let (out, err, code) = run(filter)?;
+        assert_eq!(
+            (out.as_str(), err.as_str(), code),
+            (stdout, stderr, exit),
+            "{filter}"
+        );
+        let (out, err, code) = run_jq_shipped(&["-nc", filter], None)?;
+        assert_eq!(
+            (out.as_str(), err.as_str(), code),
+            (stdout, stderr, exit),
+            "shipped: {filter}"
+        );
     }
     Ok(())
 }

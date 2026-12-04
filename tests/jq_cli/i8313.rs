@@ -8,14 +8,14 @@
 //! It now compiles a `def` only once a call reaches it, as jq compiles only the definitions a
 //! binding references.
 //!
-//! Each row runs with the switch unset (taken by the machine, per the decision log) and with the
-//! switch `0`. The rows cover the issue's program in both orders, a module included twice, one
-//! reached through a consumer and through a diamond (`left`, `right`), through a chain (`top` ->
-//! `mid` -> `shared`), imported under two aliases, imported by a module that is also included,
-//! and a module that includes another whose def shadows a builtin (`length`). Every answer was
-//! captured from `/usr/bin/jq` (1.7.1, macOS arm64) with the same modules and program. A row
-//! that recurses 100,000 deep is one the shipped route refuses at its native-stack floor, which
-//! the `0` arm pins; jq answers it.
+//! Each row runs on the machine (taken, per the decision log). The rows cover the issue's program
+//! in both orders, a module included twice, one reached through a consumer and through a diamond
+//! (`left`, `right`), through a chain (`top` -> `mid` -> `shared`), imported under two aliases,
+//! imported by a module that is also included, and a module that includes another whose def shadows
+//! a builtin (`length`). Every answer was captured from `/usr/bin/jq` (1.7.1, macOS arm64) with the
+//! same modules and program. A row that recurses 100,000 deep is one the shipped route refuses at
+//! its native-stack floor (`SUCCINCTLY_CALL_MACHINE=0` pinned it until #7977 step 11 retired the
+//! switch in jq mode); jq answers it.
 
 use std::path::Path;
 use std::process::Command;
@@ -24,7 +24,6 @@ use anyhow::Result;
 
 use crate::{spawn_with_signal_retry, succinctly_bin};
 
-const SWITCH: &str = "SUCCINCTLY_CALL_MACHINE";
 const LOG: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_LOG";
 
 /// The modules every row may load, by name. `shared` repeats a name (`c`, whose first definition
@@ -64,9 +63,9 @@ const MODULES: &[(&str, &str)] = &[
     ),
 ];
 
-/// `(stdout, stderr, exit, routes)` of `succinctly jq -nc -L <dir> <program>`, with the switch
-/// removed (`switch: None`) or set. `routes` holds the decision log's routing lines.
-fn run(program: &str, switch: Option<&str>, dir: &Path) -> Result<(String, String, i32, String)> {
+/// `(stdout, stderr, exit, routes)` of `succinctly jq -nc -L <dir> <program>`. `routes` holds the
+/// decision log's routing lines.
+fn run(program: &str, dir: &Path) -> Result<(String, String, i32, String)> {
     let log = dir.join("decisions.log");
     let (output, exit) = spawn_with_signal_retry(
         || {
@@ -77,10 +76,6 @@ fn run(program: &str, switch: Option<&str>, dir: &Path) -> Result<(String, Strin
                 .arg(dir)
                 .arg(program)
                 .env(LOG, &log);
-            match switch {
-                Some(value) => command.env(SWITCH, value),
-                None => command.env_remove(SWITCH),
-            };
             command
         },
         None,
@@ -102,37 +97,20 @@ fn run(program: &str, switch: Option<&str>, dir: &Path) -> Result<(String, Strin
 /// that the shipped route refuses it.
 type Row<'a> = (&'a str, &'a str, bool);
 
-/// Check each row on the machine (it must be taken and answer as jq) and with the switch `0`
-/// (jq's answer, or the native-stack floor's refusal for a deep row).
+/// Check each row on the machine: it must be taken and answer as jq.
 fn check(rows: &[Row<'_>]) -> Result<()> {
     let dir = tempfile::tempdir()?;
     for (name, body) in MODULES {
         std::fs::write(dir.path().join(format!("{name}.jq")), body)?;
     }
-    for &(program, want, deep) in rows {
-        let (out, err, code, routes) = run(program, None, dir.path())?;
+    for &(program, want, _deep) in rows {
+        let (out, err, code, routes) = run(program, dir.path())?;
         assert_eq!(
             (out.as_str(), err.as_str(), code),
             (want, "", 0),
             "machine: {program}"
         );
         assert_eq!(routes, "taken\n", "machine: {program}");
-
-        let (out, err, code, routes) = run(program, Some("0"), dir.path())?;
-        assert_eq!(routes, "", "=0 makes no decision: {program}");
-        if deep {
-            assert_eq!((out.as_str(), code), ("", 5), "=0: {program}: {err}");
-            assert!(
-                err.contains("exceeded maximum recursion depth"),
-                "=0: {program}: {err}"
-            );
-        } else {
-            assert_eq!(
-                (out.as_str(), err.as_str(), code),
-                (want, "", 0),
-                "=0: {program}"
-            );
-        }
     }
     Ok(())
 }

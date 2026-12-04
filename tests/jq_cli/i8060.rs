@@ -1,4 +1,4 @@
-//! #8060: the call machine counts a loop's rounds per segment, with `SUCCINCTLY_CALL_MACHINE=1`.
+//! #8060: the call machine counts a loop's rounds per segment.
 //!
 //! The shipped tail loop follows a loop only through the stages it settles, and nests at any
 //! other: the nested call starts a loop with a round count of its own. The machine kept one count
@@ -13,25 +13,19 @@ use std::process::Command;
 
 use anyhow::Result;
 
-use crate::{spawn_with_signal_retry, succinctly_bin};
+use crate::{run_jq_shipped, spawn_with_signal_retry, succinctly_bin};
 
-const SWITCH: &str = "SUCCINCTLY_CALL_MACHINE";
 const LOG: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_LOG";
 
-/// `(stdout, stderr, exit, decisions)` of `succinctly jq -nc <filter>`, with the switch on when
-/// `on`. `decisions` holds the decision log's routing lines (`taken`, `declined`).
-fn run(filter: &str, on: bool, dir: &Path) -> Result<(String, String, i32, String)> {
+/// `(stdout, stderr, exit, decisions)` of `succinctly jq -nc <filter>`. `decisions` holds the
+/// decision log's routing lines (`taken`, `declined`).
+fn run(filter: &str, dir: &Path) -> Result<(String, String, i32, String)> {
     let log = dir.join("decisions.log");
     let (output, exit) = spawn_with_signal_retry(
         || {
             let _ = std::fs::remove_file(&log);
             let mut command = Command::new(succinctly_bin());
             command.args(["jq", "-nc", filter]).env(LOG, &log);
-            if on {
-                command.env(SWITCH, "1");
-            } else {
-                command.env(SWITCH, "0");
-            }
             command
         },
         None,
@@ -51,7 +45,7 @@ fn run(filter: &str, on: bool, dir: &Path) -> Result<(String, String, i32, Strin
 
 /// `filter` is taken by the machine and gives `(stdout, stderr, exit)`.
 fn assert_machine(filter: &str, want: (&str, &str, i32), dir: &Path) -> Result<()> {
-    let (stdout, stderr, exit, decisions) = run(filter, true, dir)?;
+    let (stdout, stderr, exit, decisions) = run(filter, dir)?;
     assert_eq!(
         (stdout.as_str(), stderr.as_str(), exit),
         want,
@@ -109,15 +103,18 @@ fn a_plain_tail_loop_keeps_the_round_cap_8060() -> Result<()> {
         let filter = format!("def f: if . >= {end} then . else . + 1 | f end; 0 | f");
         assert_machine(&filter, want, dir.path())?;
     }
-    let (stdout, stderr, exit, _) = run(
-        "def f: if . >= 16777217 then . else . + 1 | f end; 0 | f",
-        false,
-        dir.path(),
+    // The shipped evaluators' tail loop keeps the same cap (`run_jq_shipped`, the machine off).
+    let (stdout, stderr, exit) = run_jq_shipped(
+        &[
+            "-nc",
+            "def f: if . >= 16777217 then . else . + 1 | f end; 0 | f",
+        ],
+        None,
     )?;
     assert_eq!(
         (stdout.as_str(), stderr.as_str(), exit),
         ("", REFUSED, 5),
-        "off"
+        "shipped"
     );
     Ok(())
 }

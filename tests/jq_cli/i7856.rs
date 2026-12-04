@@ -17,7 +17,7 @@
 
 use anyhow::Result;
 
-use crate::run_jq_full;
+use crate::{run_jq_full, run_jq_shipped};
 
 /// The issue's leaf, and four streamed `foreach` stages.
 const FOREACH: &str = "(foreach (1,2) as $x (0; . + $x))";
@@ -90,6 +90,33 @@ fn a_recursion_climbing_through_an_object_refuses_instead_of_aborting_7856() -> 
 fn the_issues_neighbours_still_answer_7856() -> Result<()> {
     for leaf in ["(1,3)", "1"] {
         assert!(!refused(&program(leaf, 2_000))?, "{leaf}");
+    }
+    Ok(())
+}
+
+/// The issue's program on the shipped evaluators (`run_jq_shipped`, the machine off), which still
+/// run it in yq mode, through the library's `set_call_machine(false)`, `eval_lenient` and value
+/// entry, and for an extension program the machine declines or gives back: #7856's output check,
+/// kept by #7977 step 11, refuses the climb at some depth, and every depth short of it answers
+/// jq's `2`; no run ends on a signal (`run_jq_shipped` answers -1 for one).
+#[test]
+fn a_climb_on_the_shipped_evaluators_is_refused_not_aborted_7856() -> Result<()> {
+    for leaf in [FOREACH, HEAVY] {
+        let mut depth = 1_000;
+        loop {
+            let program = program(leaf, depth);
+            let (out, err, code) = run_jq_shipped(&["-nc", &program], None)?;
+            if out.is_empty() && code == 5 && is_refusal(&err) {
+                break;
+            }
+            assert_eq!(
+                (out.as_str(), err.as_str(), code),
+                ("2\n", "", 0),
+                "neither jq's answer nor the floor's refusal: {program}"
+            );
+            assert!(depth < 1_000_000, "no refusal up to {depth} levels: {leaf}");
+            depth *= 2;
+        }
     }
     Ok(())
 }

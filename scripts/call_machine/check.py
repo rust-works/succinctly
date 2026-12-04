@@ -2,21 +2,20 @@
 """The call machine's corpus gate (#7977): every program of `cases.py` against jq 1.7.1.
 
     python3 scripts/call_machine/check.py capture [--jq PATH]   # record jq's answers
-    python3 scripts/call_machine/check.py check BIN [--off]     # run `BIN jq ...` on each, compare
+    python3 scripts/call_machine/check.py check BIN             # run `BIN jq ...` on each, compare
 
 `capture` runs each case through jq (`/usr/bin/jq` unless `--jq` names one; its version must
 start `jq-1.7.1`) and writes `tests/data/call-machine-corpus-7977.json`: per case its id,
 arguments, filter, route, and jq's stdout, stderr and exit status. `tests/jq_cli/i7977.rs` runs
 the same golden file through the test binary, so CI checks what this script checks.
 
-`check` runs each case, with its standard input if it has one, under `SUCCINCTLY_CALL_MACHINE=1`
-(`=0` with `--off`) and `SUCCINCTLY_DEBUG_CALL_MACHINE_LOG` naming a file, from which it reads the
-machine's routing decisions and compilations. With the switch on, a case is ok when the three
-answers equal jq's and the run decides once, `taken` for a "take" case and `declined` for a
-"decline" one, with no decision for a "compile-error" one; a run compiles at most once, whatever its
-number of documents (#7977 step 5). With `--off` no
-decision may be made, and a case whose `off_known` says why the shipped route answers otherwise
-(`deep_ok_10000`, refused at the native-stack floor) is reported `known`, not a failure.
+`check` runs each case, with its standard input if it has one, under
+`SUCCINCTLY_DEBUG_CALL_MACHINE_LOG` naming a file, from which it reads the machine's routing
+decisions and compilations. A case is ok when the three answers equal jq's and the run decides
+once, `taken` for a "take" case and `declined` for a "decline" one, with no decision for a
+"compile-error" one; a run compiles at most once, whatever its number of documents (#7977 step 5).
+Its `--off` mode (`SUCCINCTLY_CALL_MACHINE=0`, the shipped route) went with #7977 step 11, which
+retired that switch in jq mode.
 
 Run from anywhere: paths are relative to this file.
 """
@@ -32,7 +31,6 @@ sys.path.insert(0, HERE)
 from cases import CORRECT  # noqa: E402
 
 GOLDEN = os.path.join(ROOT, "tests", "data", "call-machine-corpus-7977.json")
-SWITCH = "SUCCINCTLY_CALL_MACHINE"
 LOG = "SUCCINCTLY_DEBUG_CALL_MACHINE_LOG"
 JQ = "/usr/bin/jq"
 TIMEOUT = 120
@@ -63,7 +61,7 @@ def capture(jq):
         f.write("\n")
 
 
-def check(binary, off=False):
+def check(binary):
     with open(GOLDEN) as f:
         golden = {row["id"]: row for row in json.load(f)}
     bad = 0
@@ -71,7 +69,7 @@ def check(binary, off=False):
     for c in CORRECT:
         log = tempfile.NamedTemporaryFile(delete=False, prefix="call-machine-")
         log.close()
-        env = dict(os.environ, LC_ALL="C", **{SWITCH: "0" if off else "1", LOG: log.name})
+        env = dict(os.environ, LC_ALL="C", **{LOG: log.name})
         got = run([binary, "jq"] + c["args"] + [c["filter"]], env, c["stdin"])
         with open(log.name) as f:
             events = f.read().split()
@@ -84,7 +82,7 @@ def check(binary, off=False):
             sys.exit(f"{c['id']}: {GOLDEN} is stale, run `check.py capture`")
         want = dict(stdout=want["stdout"], stderr=want["stderr"], exit=want["exit"])
         same = got == want
-        if off or c["route"] == "compile-error":
+        if c["route"] == "compile-error":
             route_ok = not events
         else:
             want_decision = "taken" if c["route"] == "take" else "declined"
@@ -94,19 +92,15 @@ def check(binary, off=False):
                 # Declined after compiling, or before (no recursive `def`).
                 compiles_ok = compiles <= 1
             route_ok = decisions == [want_decision] and compiles_ok
-        if not same:
-            status = "known" if off and c.get("off_known") else "WRONG"
-        else:
-            status = "ok" if route_ok else "MISROUTED"
-        if status not in ("ok", "known"):
+        status = ("ok" if route_ok else "MISROUTED") if same else "WRONG"
+        if status != "ok":
             bad += 1
         rows.append((c["id"], c["route"], "taken" if taken else "declined", status))
         if not same:
             print(f"--- {c['id']}: expected {want!r}\n    got      {got!r}")
     for r in rows:
         print("%-28s %-8s %-9s %s" % r)
-    known = sum(1 for r in rows if r[3] == "known")
-    print(f"{len(rows) - bad} of {len(rows)} ok" + (f" ({known} known on the shipped route)" if known else ""))
+    print(f"{len(rows) - bad} of {len(rows)} ok")
     return bad
 
 
@@ -119,12 +113,11 @@ def main(argv):
     cap.add_argument("--jq", default=JQ)
     chk = sub.add_parser("check", help="run `BIN jq ...` on every case and compare")
     chk.add_argument("binary")
-    chk.add_argument("--off", action="store_true", help="with SUCCINCTLY_CALL_MACHINE=0")
     a = ap.parse_args(argv[1:])
     if a.command == "capture":
         capture(a.jq)
         return 0
-    return 1 if check(a.binary, a.off) else 0
+    return 1 if check(a.binary) else 0
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 //! #7977 step 7: the call machine takes a recursive call inside an object constructor (a value or
 //! a computed key), a string interpolation, an index or a slice, and a C builtin's argument, and
 //! answers each as jq 1.7.1 does. The shipped evaluators refuse each tree recursion below at
-//! depth 16 (`SUCCINCTLY_CALL_MACHINE=0`), where the machine, on by default, answers it. Every
+//! depth 16 (`run_jq_shipped`, the machine off), where the machine answers it. Every
 //! expected output, error and exit status was captured from `/usr/bin/jq` (1.7.1, macOS arm64)
 //! with `jq -nc` and the same program.
 
@@ -10,14 +10,13 @@ use std::process::Command;
 
 use anyhow::Result;
 
-use crate::{spawn_with_signal_retry, succinctly_bin};
+use crate::{run_jq_shipped, spawn_with_signal_retry, succinctly_bin};
 
-const SWITCH: &str = "SUCCINCTLY_CALL_MACHINE";
 const LOG: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_LOG";
 
-/// `succinctly jq -nc <program>` with the switch unset (`None`) or set: its stdout, stderr, exit
-/// status and the machine's routing decisions.
-fn run(program: &str, switch: Option<&str>, dir: &Path) -> Result<(String, String, i32, String)> {
+/// `succinctly jq -nc <program>`: its stdout, stderr, exit status and the machine's routing
+/// decisions.
+fn run(program: &str, dir: &Path) -> Result<(String, String, i32, String)> {
     let log = dir.join("decisions.log");
     let (output, exit) = spawn_with_signal_retry(
         || {
@@ -27,10 +26,6 @@ fn run(program: &str, switch: Option<&str>, dir: &Path) -> Result<(String, Strin
                 .args(["jq", "-nc", program])
                 .env("LC_ALL", "C")
                 .env(LOG, &log);
-            match switch {
-                Some(on) => command.env(SWITCH, on),
-                None => command.env_remove(SWITCH),
-            };
             command
         },
         None,
@@ -116,7 +111,7 @@ fn tree_rows() -> Vec<(String, &'static str)> {
 fn a_tree_recursion_through_each_node_answers_at_depth_16_7977() -> Result<()> {
     let dir = tempfile::tempdir()?;
     for (program, want) in tree_rows() {
-        let (out, err, code, decisions) = run(&program, None, dir.path())?;
+        let (out, err, code, decisions) = run(&program, dir.path())?;
         assert_eq!(
             (out.as_str(), err.as_str(), code),
             (want, "", 0),
@@ -126,9 +121,9 @@ fn a_tree_recursion_through_each_node_answers_at_depth_16_7977() -> Result<()> {
             decisions.lines().any(|line| line == "taken"),
             "the machine did not take it ({decisions:?}): {program}"
         );
-        let (out, err, code, _) = run(&program, Some("0"), dir.path())?;
+        let (out, err, code) = run_jq_shipped(&["-nc", &program], None)?;
         assert!(
-            out.is_empty() && code != 0 && err.contains("exceeded maximum recursion depth"),
+            out.is_empty() && code == 5 && err.contains("exceeded maximum recursion depth"),
             "the shipped evaluators answered ({out:?}, {err:?}, {code}): {program}"
         );
     }
@@ -263,7 +258,7 @@ fn calls_inside_these_nodes_answer_in_jqs_order_7977() -> Result<()> {
     let dir = tempfile::tempdir()?;
     for (body, out, err, code) in SEMANTICS {
         let program = format!("{DEFS}{body}");
-        let got = run(&program, None, dir.path())?;
+        let got = run(&program, dir.path())?;
         assert_eq!(
             (got.0.as_str(), got.1.as_str(), got.2),
             (*out, *err, *code),
@@ -278,9 +273,9 @@ fn calls_inside_these_nodes_answer_in_jqs_order_7977() -> Result<()> {
     Ok(())
 }
 
-/// The programs whose shipped refusals `jq_cli_tests.rs` pins with `SUCCINCTLY_CALL_MACHINE=0`
-/// (#2135's wide object and wide interpolation, #3471's computed slice): the machine takes them
-/// by default and answers as jq 1.7.1 does.
+/// The programs whose shipped refusals `jq_cli_tests.rs` pins on the shipped evaluators
+/// (`run_jq_shipped`: #2135's wide object and wide interpolation, #3471's computed slice): the
+/// machine takes them and answers as jq 1.7.1 does.
 #[test]
 fn the_pinned_refusals_answer_as_jq_by_default_2135_3471_7977() -> Result<()> {
     let entries = (0..200)
@@ -310,7 +305,7 @@ fn the_pinned_refusals_answer_as_jq_by_default_2135_3471_7977() -> Result<()> {
     ];
     let dir = tempfile::tempdir()?;
     for (program, want) in rows {
-        let (out, err, code, decisions) = run(&program, None, dir.path())?;
+        let (out, err, code, decisions) = run(&program, dir.path())?;
         assert_eq!(
             (out.as_str(), err.as_str(), code),
             (want, "", 0),

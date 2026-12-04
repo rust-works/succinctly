@@ -33,7 +33,15 @@
 //! | one `$` parameter, under a `reduce`  |                   9,227 |                    9,984 |               8,111 |                8,304 |
 //! | no parameter, under an operator      |             6,666 (cap) |              6,666 (cap) |         6,666 (cap) |          6,666 (cap) |
 //!
-//! Each floor is 5% under the smaller capacity of its build kind, rounded down. A build's capacity
+//! Re-measured 2026-12-04 for #7977 step 11, unoptimised: 11,940 / 9,140 / 9,130 / 6,666 (cap) on
+//! arm64 macOS and 12,946 / 9,916 / 9,885 / 6,666 (cap) on x86_64 Linux, both at main 53f0914b2
+//! through `succinctly jq` with `SUCCINCTLY_CALL_MACHINE=0`, and within one level of that through
+//! `run_jq_shipped`'s child on this step's branch, which is what the gauge measures since. The
+//! arm64 drop from the table's 12,075 / 9,255 / 9,227 came in with the commits between the two
+//! measurements, not with the child, and leaves the unoptimised floors 4.0-4.2% under it there.
+//! The release columns were not re-measured.
+//!
+//! Each floor is 5% under the smaller capacity of its build kind when it was set, rounded down. A build's capacity
 //! does not vary from run to run, so the margin is not for noise: it is room for the platforms
 //! not measured. The unoptimised Linux ARM64 build, which CI runs and which could not be
 //! measured here, answered the first shape to within 1% of the arm64 macOS build's depth when
@@ -51,9 +59,12 @@
 //! numbers to a floor: its frames are instrumented, and it is neither build kind.
 //!
 //! The gauge measures the shipped evaluators, so every probe runs with the call machine off
-//! (`SUCCINCTLY_CALL_MACHINE=0`). Since #7977's step 6 the machine takes these shapes by default
-//! and keeps their calls off the native stack, so it has no such depth; the shipped evaluators'
-//! frames still bound yq mode, `=0` and the jq programs the machine declines.
+//! (`run_jq_shipped`: since #7977 step 11 this test binary's own child process, through the
+//! library, where it ran `succinctly jq` with `SUCCINCTLY_CALL_MACHINE=0` before). Since #7977's
+//! step 6 the machine takes these shapes by default and keeps their calls off the native stack, so
+//! it has no such depth; the shipped evaluators' frames still bound yq mode, the library's
+//! `set_call_machine(false)`, `eval_lenient` and value entry, and the jq programs the machine
+//! declines or gives back.
 //!
 //! A raised floor is fine when a change shrinks a frame for good. A lowered one needs the
 //! capacities re-measured on every build kind in the table, and the reason in the commit.

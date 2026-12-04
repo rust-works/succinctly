@@ -1,10 +1,10 @@
-//! #7977 step 2: the call machine's bounds, with `SUCCINCTLY_CALL_MACHINE=1`.
+//! #7977 step 2: the call machine's bounds.
 //!
 //! A loop that never deepens is refused after the shipped `MAX_LOOP_ROUNDS` rounds, and a run whose
 //! control state passes its byte budget, or whose allocation of it fails, with the shipped
-//! recursion wording. Each loop refusal is the one the shipped evaluators give with the switch off,
-//! so those rows are checked against that run too, and against the decision log, so a row the
-//! machine declined cannot pass. jq spins or runs out of memory on every row (an ADR-0018 rule
+//! recursion wording. Each loop refusal is the one the shipped evaluators give, so those rows are
+//! checked on them too (`run_jq_shipped`, the machine off), and against the decision log, so a row
+//! the machine declined cannot pass. jq spins or runs out of memory on every row (an ADR-0018 rule
 //! 4(c) divergence recorded in `docs/compliance/jq/limitations.md`). The machine has no bound on a
 //! loop's outputs (#8064, `i8064.rs`).
 
@@ -13,21 +13,15 @@ use std::process::Command;
 
 use anyhow::Result;
 
-use crate::{spawn_with_signal_retry, succinctly_bin};
+use crate::{run_jq_shipped, spawn_with_signal_retry, succinctly_bin};
 
-const SWITCH: &str = "SUCCINCTLY_CALL_MACHINE";
 const LOG: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_LOG";
 const MEMORY: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_MEMORY_LIMIT";
 
-/// `(stdout, stderr, exit, decisions)` of `succinctly jq -nc <filter>`, with the switch on when
-/// `on`, under the shell prefix `limit` (`ulimit ...`) when there is one. `decisions` holds the
-/// decision log's `taken` and `declined` lines.
-fn run(
-    filter: &str,
-    on: bool,
-    limit: Option<&str>,
-    dir: &Path,
-) -> Result<(String, String, i32, String)> {
+/// `(stdout, stderr, exit, decisions)` of `succinctly jq -nc <filter>`, under the shell prefix
+/// `limit` (`ulimit ...`) when there is one. `decisions` holds the decision log's `taken` and
+/// `declined` lines.
+fn run(filter: &str, limit: Option<&str>, dir: &Path) -> Result<(String, String, i32, String)> {
     let log = dir.join("decisions.log");
     let (output, exit) = spawn_with_signal_retry(
         || {
@@ -48,11 +42,6 @@ fn run(
                 }
             };
             command.env(LOG, &log);
-            if on {
-                command.env(SWITCH, "1");
-            } else {
-                command.env(SWITCH, "0");
-            }
             // These rows pin the round cap and the control-state budget, so the memory limit
             // (#8064, `i8064.rs`), which a collector can meet first on one platform and not on
             // another, is lifted out of their way. Under an address-space cap it is the computed
@@ -89,24 +78,24 @@ fn run(
 }
 
 /// `filter` is taken by the machine and refused with exactly `error` at exit 5, as the shipped
-/// evaluators refuse it with the switch off.
+/// evaluators refuse it (`run_jq_shipped`).
 fn assert_refused_as_shipped(filter: &str, error: &str, dir: &Path) -> Result<()> {
     let want = format!("jq: error (at <unknown>): {error}\n");
-    let (stdout, stderr, exit, decisions) = run(filter, true, None, dir)?;
+    let (stdout, stderr, exit, decisions) = run(filter, None, dir)?;
     assert_eq!(
         (stdout.as_str(), stderr.as_str(), exit),
         ("", want.as_str(), 5),
-        "on: {filter}"
+        "{filter}"
     );
     assert!(
         !decisions.is_empty() && decisions.lines().all(|l| l == "taken"),
         "{filter}: {decisions:?}"
     );
-    let (stdout, stderr, exit, _) = run(filter, false, None, dir)?;
+    let (stdout, stderr, exit) = run_jq_shipped(&["-nc", filter], None)?;
     assert_eq!(
         (stdout.as_str(), stderr.as_str(), exit),
         ("", want.as_str(), 5),
-        "off: {filter}"
+        "shipped: {filter}"
     );
     Ok(())
 }
@@ -175,12 +164,7 @@ fn a_loop_that_never_deepens_is_refused_as_the_shipped_evaluators_refuse_it_7977
         assert_refused_as_shipped(filter, error, dir.path())?;
     }
     // A consumer that stops is not charged for what it never asks for.
-    let (stdout, stderr, exit, _) = run(
-        "first(def f: ., (. + 1 | f); 0 | f)",
-        true,
-        None,
-        dir.path(),
-    )?;
+    let (stdout, stderr, exit, _) = run("first(def f: ., (. + 1 | f); 0 | f)", None, dir.path())?;
     assert_eq!((stdout.as_str(), exit), ("0\n", 0), "{stderr}");
     Ok(())
 }
@@ -208,20 +192,18 @@ fn the_machine_answers_what_the_shipped_evaluators_answer_7977() -> Result<()> {
             "4000000\n",
         ),
     ] {
-        for on in [true, false] {
-            let (stdout, stderr, exit, decisions) = run(filter, on, None, dir.path())?;
-            assert_eq!(
-                (stdout.as_str(), exit),
-                (want, 0),
-                "{filter} on: {on}: {stderr}"
-            );
-            if on {
-                assert!(
-                    !decisions.is_empty() && decisions.lines().all(|l| l == "taken"),
-                    "{filter}: {decisions:?}"
-                );
-            }
-        }
+        let (stdout, stderr, exit, decisions) = run(filter, None, dir.path())?;
+        assert_eq!((stdout.as_str(), exit), (want, 0), "{filter}: {stderr}");
+        assert!(
+            !decisions.is_empty() && decisions.lines().all(|l| l == "taken"),
+            "{filter}: {decisions:?}"
+        );
+        let (stdout, stderr, exit) = run_jq_shipped(&["-nc", filter], None)?;
+        assert_eq!(
+            (stdout.as_str(), exit),
+            (want, 0),
+            "shipped: {filter}: {stderr}"
+        );
     }
     // Deeper than the shipped evaluators' native-stack floor, which refuses each: recursion
     // through `map(f)`, #7870's closure chain and a chain of two closures a level, all answered
@@ -242,7 +224,7 @@ fn the_machine_answers_what_the_shipped_evaluators_answer_7977() -> Result<()> {
             "18000\n",
         ),
     ] {
-        let (stdout, stderr, exit, _) = run(filter, true, None, dir.path())?;
+        let (stdout, stderr, exit, _) = run(filter, None, dir.path())?;
         assert_eq!((stdout.as_str(), exit), (want, 0), "{filter}: {stderr}");
     }
     Ok(())
@@ -255,7 +237,7 @@ fn the_machine_answers_what_the_shipped_evaluators_answer_7977() -> Result<()> {
 fn a_recursion_past_the_byte_budget_is_refused_7977() -> Result<()> {
     let dir = tempfile::tempdir()?;
     for filter in ["def f: [f]; f", "def f(n): f(n + 1) + 1; f(0)"] {
-        let (stdout, stderr, exit, decisions) = run(filter, true, None, dir.path())?;
+        let (stdout, stderr, exit, decisions) = run(filter, None, dir.path())?;
         assert_eq!(
             (stdout.as_str(), stderr.as_str(), exit),
             (
@@ -274,7 +256,7 @@ fn a_recursion_past_the_byte_budget_is_refused_7977() -> Result<()> {
     Ok(())
 }
 
-/// #5634 and #7733 with the switch on: under a cap on the address space, and on the main thread
+/// #5634 and #7733 on the machine: under a cap on the address space, and on the main thread
 /// at the process limit, a runaway recursion and a runaway collector are still refused, because
 /// the machine's stacks and collectors grow fallibly and its memory limit is held to a quarter of
 /// the room the cap leaves (#8064), so the refusal is made while there is room to make it, not an
@@ -306,7 +288,7 @@ fn the_machine_refuses_under_a_capped_address_space_and_at_the_thread_limit_7977
             "[def f: {a: ([range(100)] | tostring)}, (. + 1 | f); 0 | f] | length",
             "reduce (def f: ., (. + 1 | f); 0 | f) as $x (null; [$x, [range(100)], .]) | length",
         ] {
-            let (stdout, stderr, exit, decisions) = run(filter, true, Some(&limit), dir.path())?;
+            let (stdout, stderr, exit, decisions) = run(filter, Some(&limit), dir.path())?;
             assert_eq!(
                 (stdout.as_str(), exit),
                 ("", 5),

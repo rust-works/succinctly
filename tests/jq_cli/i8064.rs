@@ -1,4 +1,4 @@
-//! #8064: the call machine (`SUCCINCTLY_CALL_MACHINE=1`) is bounded by the memory the process
+//! #8064: the call machine is bounded by the memory the process
 //! holds, and has no bound on a loop's outputs.
 //!
 //! The shipped evaluators refuse a zero-argument `def`'s tail loop after 2^20 outputs
@@ -17,9 +17,8 @@ use std::process::Command;
 
 use anyhow::Result;
 
-use crate::{spawn_with_signal_retry, succinctly_bin};
+use crate::{run_jq_shipped, spawn_with_signal_retry, succinctly_bin};
 
-const SWITCH: &str = "SUCCINCTLY_CALL_MACHINE";
 const LOG: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_LOG";
 const MEMORY: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_MEMORY_LIMIT";
 
@@ -27,15 +26,9 @@ const MEMORY: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_MEMORY_LIMIT";
 /// the binary holds at rest.
 const LOW: &str = "268435456";
 
-/// `(stdout, stderr, exit, taken)` of `succinctly jq -nc <filter>` with the switch on when `on`,
-/// with the machine's memory limit set to `memory` bytes when given; `taken` is whether the
-/// decision log holds only `taken` lines.
-fn run(
-    filter: &str,
-    on: bool,
-    memory: Option<&str>,
-    dir: &Path,
-) -> Result<(String, String, i32, bool)> {
+/// `(stdout, stderr, exit, taken)` of `succinctly jq -nc <filter>`, with the machine's memory limit
+/// set to `memory` bytes when given; `taken` is whether the decision log holds only `taken` lines.
+fn run(filter: &str, memory: Option<&str>, dir: &Path) -> Result<(String, String, i32, bool)> {
     let log = dir.join("decisions.log");
     let (output, exit) = spawn_with_signal_retry(
         || {
@@ -47,7 +40,6 @@ fn run(
                 None => command.env_remove(MEMORY),
             };
             command.env(LOG, &log);
-            command.env(SWITCH, if on { "1" } else { "0" });
             command
         },
         None,
@@ -93,20 +85,20 @@ fn a_loop_past_the_shipped_output_bound_answers_as_jq_does_8064() -> Result<()> 
             "1048580\n",
         ),
     ] {
-        let (stdout, stderr, exit, taken) = run(filter, true, None, dir.path())?;
+        let (stdout, stderr, exit, taken) = run(filter, None, dir.path())?;
         assert_eq!((stdout.as_str(), exit), (want, 0), "{filter}: {stderr}");
         assert!(taken, "{filter}: declined");
     }
     // Printed rather than collected, past the 2^20 + 1 lines the shipped loop prints before its
     // refusal.
     let filter = "def f: if . < 1100000 then ., (. + 1 | f) else empty end; 0 | f";
-    let (stdout, stderr, exit, _) = run(filter, true, None, dir.path())?;
+    let (stdout, stderr, exit, _) = run(filter, None, dir.path())?;
     assert_eq!(exit, 0, "{stderr}");
     assert_eq!(stdout.lines().count(), 1_100_000);
     assert_eq!(stdout.lines().last(), Some("1099999"));
-    let (off, stderr, exit, _) = run(filter, false, None, dir.path())?;
+    let (shipped, stderr, exit) = run_jq_shipped(&["-nc", filter], None)?;
     assert_eq!(
-        (off.lines().count(), stderr.as_str(), exit),
+        (shipped.lines().count(), stderr.as_str(), exit),
         (
             (1 << 20) + 1,
             "jq: error (at <unknown>): f/0: maximum outputs exceeded\n",
@@ -136,7 +128,7 @@ fn a_collector_past_the_memory_limit_is_refused_8064() -> Result<()> {
         // A recursion whose frames keep what each built, collecting nothing.
         "def f: [range(1000)] as $a | f, ($a | length); f | empty",
     ] {
-        let (stdout, stderr, exit, taken) = run(filter, true, Some(LOW), dir.path())?;
+        let (stdout, stderr, exit, taken) = run(filter, Some(LOW), dir.path())?;
         assert_eq!((stdout.as_str(), exit), ("", 5), "{filter}: {stderr}");
         assert!(
             stderr.starts_with("jq: error (at <unknown>): ")
@@ -149,7 +141,6 @@ fn a_collector_past_the_memory_limit_is_refused_8064() -> Result<()> {
     // Uncatchable, as the shipped resource refusals are.
     let (stdout, stderr, exit, _) = run(
         r#"[try ([def f: {a: [range(100)]}, (.+1|f); 0|f] | length) catch "caught"]"#,
-        true,
         Some(LOW),
         dir.path(),
     )?;
@@ -166,7 +157,7 @@ fn an_array_jq_answers_answers_at_the_computed_limit_8064() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let filter = "def f: f; [range(10000000), range(10000000), range(10000000), range(10000000)] \
                   | length";
-    let (stdout, stderr, exit, taken) = run(filter, true, None, dir.path())?;
+    let (stdout, stderr, exit, taken) = run(filter, None, dir.path())?;
     assert_eq!((stdout.as_str(), exit), ("40000000\n", 0), "{stderr}");
     assert!(taken, "declined");
     Ok(())
@@ -186,7 +177,7 @@ fn a_shared_value_collected_many_times_answers_8064() -> Result<()> {
         ("reduce f(0) as $x ([]; . + [$x]) | length", "2000\n"),
     ] {
         let filter = format!("{big} {tail}");
-        let (stdout, stderr, exit, taken) = run(&filter, true, Some(LOW), dir.path())?;
+        let (stdout, stderr, exit, taken) = run(&filter, Some(LOW), dir.path())?;
         assert_eq!((stdout.as_str(), exit), (want, 0), "{filter}: {stderr}");
         assert!(taken, "{filter}: declined");
     }
@@ -211,25 +202,19 @@ fn a_document_past_one_and_a_half_gib_loaded_answers_8064() -> Result<()> {
         .output()?;
     assert!(generated.status.success(), "{generated:?}");
     let filter = "def f: f; .users | length";
-    let mut answers = Vec::new();
-    for on in ["0", "1"] {
-        let output = Command::new(succinctly_bin())
-            .args(["jq", filter])
-            .arg(&doc)
-            .env(SWITCH, on)
-            .env_remove(MEMORY)
-            .output()?;
-        answers.push((
+    let output = Command::new(succinctly_bin())
+        .args(["jq", filter])
+        .arg(&doc)
+        .env_remove(MEMORY)
+        .output()?;
+    assert_eq!(
+        (
             String::from_utf8(output.stdout)?,
             String::from_utf8(output.stderr)?,
             output.status.code(),
-        ));
-    }
-    assert_eq!(
-        answers[1],
+        ),
         (String::from("2097152\n"), String::new(), Some(0))
     );
-    assert_eq!(answers[0], answers[1]);
     Ok(())
 }
 
@@ -249,7 +234,7 @@ fn a_run_of_leaves_the_estimate_cannot_see_is_refused_8064() -> Result<()> {
         "def h($o; $n): if $n == 0 then ($o|length) else \
          h({a: $o, b: [range(300000)], c: 0}; $n-1) end; h(null; 60)",
     ] {
-        let (stdout, stderr, exit, taken) = run(filter, true, Some(LOW), dir.path())?;
+        let (stdout, stderr, exit, taken) = run(filter, Some(LOW), dir.path())?;
         assert!(taken, "{filter}");
         assert_eq!(
             (stdout.as_str(), stderr.as_str(), exit),
@@ -276,7 +261,6 @@ fn a_document_refused_at_the_limit_does_not_end_the_run_8064() -> Result<()> {
             let mut command = Command::new(succinctly_bin());
             command.args(["jq", "-c", filter]);
             command.env(MEMORY, LOW);
-            command.env(SWITCH, "1");
             command
         },
         Some(b"400\n3\n80\n3\n"),
@@ -336,7 +320,6 @@ fn a_long_first_leaf_is_sampled_when_it_ends_8064() -> Result<()> {
     let output = Command::new(succinctly_bin())
         .args(["jq", "-c", filter])
         .arg(&doc)
-        .env(SWITCH, "1")
         .env(MEMORY, "67108864")
         .output()?;
     let stderr = String::from_utf8(output.stderr)?;

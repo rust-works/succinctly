@@ -269,26 +269,20 @@ fn a_key_naming_a_variable_no_chain_binds_is_a_compile_error_8213() -> Result<()
     Ok(())
 }
 
-/// `SUCCINCTLY_CALL_MACHINE=0`, a debug switch, never asks the machine, so the shipped evaluators'
-/// substitution answers the rows as before #8213 (ADR-0032's #8213 amendment). Row 3 compiles,
-/// since the resolver's scope is not the switch's, and its key reads an unbound `$x`.
+/// `SUCCINCTLY_CALL_MACHINE=0` used to keep the machine off, so the shipped evaluators'
+/// substitution answered these rows as before #8213 (`["b",3]` for the first). Since #7977 step 11
+/// a jq-mode run does not read it: the rows are taken and answer as jq 1.7.1 does.
 #[test]
-fn the_switch_at_0_keeps_the_shipped_answers_8213() -> Result<()> {
+fn the_switch_at_0_no_longer_keeps_the_shipped_answers_8213() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    for (row, want) in [
-        (0, "[\"b\",3]\n"),
-        (1, "[null,2]\n[null,2]\n"),
-        (2, "[{\"a\":\"b\",\"b\":2},null]\n"),
-        (3, "[\"b\",null,null]\n"),
-    ] {
-        let filter = ROWS[row].0;
+    for &(filter, want, _) in &ROWS[..4] {
         let got = run(filter, Shape::Null, Some("0"), dir.path())?;
         assert_eq!(
             (got.stdout.as_str(), got.stderr.as_str(), got.exit),
             (want, "", 0),
             "{filter}"
         );
-        assert_eq!(got.routes, "", "{filter}");
+        assert_eq!(got.routes, "taken\n", "{filter}");
     }
     Ok(())
 }

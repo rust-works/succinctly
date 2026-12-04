@@ -7,7 +7,7 @@
 
 use anyhow::Result;
 
-use crate::run_jq_full;
+use crate::{run_jq_full, run_jq_shipped};
 
 /// Leaves of `t($n - 1) + t($n - 1)`, 8,192 of them, depth 13.
 const LEAVES: &[&str] = &[
@@ -473,6 +473,31 @@ fn settled_calls_read_input_in_jqs_order_7787() -> Result<()> {
             (*stdout, *stderr, *status),
             "{program}"
         );
+    }
+    Ok(())
+}
+
+/// The leaves, combinations and sites at depth 16 (65,536 leaves) on the shipped evaluators
+/// (`run_jq_shipped`, the machine off), which still run them in yq mode, through the library's
+/// `set_call_machine(false)`, `eval_lenient` and value entry, and for an extension program the
+/// machine declines or gives back: #7787's settle rule, kept by #7977 step 11, holds them at their
+/// depth, where without it most are refused at depth 13 (`IN` and `getpath` at 12). jq 1.7.1
+/// answers each (`1`).
+#[test]
+fn the_leaves_combinations_and_sites_answer_on_the_shipped_evaluators_7787() -> Result<()> {
+    let programs = LEAVES
+        .iter()
+        .map(|leaf| {
+            format!("def t($n): if $n <= 0 then {leaf} else t($n-1) + t($n-1) end; [0 | t(16)] | length")
+        })
+        .chain(COMBINATIONS.iter().map(|comb| {
+            let body = comb.replace("{A}", "t($n-1)").replace("{B}", "t($n-1)");
+            format!("def t($n): if $n <= 0 then 1 else {body} end; [0 | t(16)] | length")
+        }))
+        .chain(SITES.iter().map(|p| p.replace("t(14)", "t(16)")));
+    for program in programs {
+        let (out, err, code) = run_jq_shipped(&["-nc", &program], None)?;
+        assert_eq!((out.as_str(), code), ("1\n", 0), "{program}: {err}");
     }
     Ok(())
 }

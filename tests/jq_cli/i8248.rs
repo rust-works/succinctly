@@ -6,7 +6,7 @@
 //! compiles such a program's `|=` in place. Each row is the issue's program, or a shape the
 //! differential fuzz checked, on a small document; every expected answer was captured from
 //! `/usr/bin/jq` (1.7.1, macOS arm64) with the same arguments and input, and each row is checked
-//! with the switch unset (taken by the machine, per the decision log) and with it `0`.
+//! on the machine (taken, per the decision log).
 
 use std::path::Path;
 use std::process::Command;
@@ -15,12 +15,11 @@ use anyhow::Result;
 
 use crate::{spawn_with_signal_retry, succinctly_bin};
 
-const SWITCH: &str = "SUCCINCTLY_CALL_MACHINE";
 const LOG: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_LOG";
 
-/// `(stdout, stderr, exit, routes)` of `succinctly jq <args>` run in `dir` on `stdin`, with the
-/// switch unset (`off: false`) or `=0`. `routes` holds the decision log's routing lines.
-fn run(args: &[&str], stdin: &str, off: bool, dir: &Path) -> Result<(String, String, i32, String)> {
+/// `(stdout, stderr, exit, routes)` of `succinctly jq <args>` run in `dir` on `stdin`. `routes`
+/// holds the decision log's routing lines.
+fn run(args: &[&str], stdin: &str, dir: &Path) -> Result<(String, String, i32, String)> {
     let log = dir.join("decisions.log");
     let (output, exit) = spawn_with_signal_retry(
         || {
@@ -32,11 +31,6 @@ fn run(args: &[&str], stdin: &str, off: bool, dir: &Path) -> Result<(String, Str
                 .current_dir(dir)
                 .env("LC_ALL", "C")
                 .env(LOG, &log);
-            if off {
-                command.env(SWITCH, "0");
-            } else {
-                command.env_remove(SWITCH);
-            }
             command
         },
         Some(stdin.as_bytes()),
@@ -57,17 +51,15 @@ fn run(args: &[&str], stdin: &str, off: bool, dir: &Path) -> Result<(String, Str
 /// One row: the program, standard input, and jq's stdout, stderr and exit status.
 type Row<'a> = (&'a str, &'a str, &'a str, &'a str, i32);
 
-/// Check each row on the machine (it must be taken) and with the switch `0`, both against jq.
+/// Check each row on the machine (it must be taken) against jq.
 fn check(rows: &[Row<'_>]) -> Result<()> {
     let dir = tempfile::tempdir()?;
     for &(program, stdin, want_out, want_err, want_code) in rows {
         let want = (want_out, want_err, want_code);
         let args = ["-c", program];
-        let (out, err, code, decisions) = run(&args, stdin, false, dir.path())?;
+        let (out, err, code, decisions) = run(&args, stdin, dir.path())?;
         assert_eq!((out.as_str(), err.as_str(), code), want, "{program}");
         assert_eq!(decisions, "taken\n", "{program}");
-        let (out, err, code, _) = run(&args, stdin, true, dir.path())?;
-        assert_eq!((out.as_str(), err.as_str(), code), want, "off: {program}");
     }
     Ok(())
 }
