@@ -16489,7 +16489,7 @@ fn levels_of_a_chain_climb_once_8289() {
     // The value cursor of the `n`th member of the object `c` stands on.
     fn member<'a>(c: &Cursor<'a>, n: usize) -> Cursor<'a> {
         let mut at = c.first_child().expect("a key");
-        for _ in 0..(2 * n + 1) {
+        for _ in 0..=(2 * n) {
             at = at.next_sibling().expect("a sibling");
         }
         at
@@ -16545,8 +16545,6 @@ fn levels_of_a_chain_climb_once_8289() {
 #[cfg(all(test, feature = "std"))]
 #[test]
 fn a_run_leaves_a_handle_on_what_it_registered_8289() {
-    use super::path_mode::DocNodes;
-
     let text = r#"{"p":[1,2,3],"a":{"p":[4],"a":null}}"#;
     with_json_document(text, |doc| {
         doc.begin(false);
