@@ -5877,3 +5877,179 @@ fn the_fast_leaves_agree_with_the_interpreter_over_every_kind_of_value_8221() {
     }
     assert!(answered > 1000, "only {answered} leaves answered fast");
 }
+
+/// #8336: `add`, `join`, `flatten` and `reverse` run as one native leaf, on the existing evaluator
+/// as the shipped route runs them, instead of the prelude body the machine compiled: a `reduce`
+/// that cost 5x the native `add`, and made `join` quadratic (it copied its growing string at each
+/// element). An argument that answers more than once is bound to a `$` variable first, each output
+/// being one run of the leaf, and so is one that calls a `def`, which only the machine runs. Every
+/// row answers as jq 1.7.1 does.
+#[test]
+fn add_join_flatten_and_reverse_run_as_native_leaves_8336() {
+    // Each input array ends in `range(0)`, which adds nothing but keeps the compiler from folding
+    // the whole program to a constant.
+    const R: &str = "def r: if false then r else . end; ";
+    for (filter, want, native) in [
+        ("[1,null,2.5,range(0)] | add", &["3.5"][..], true),
+        (r#"["a",null,"b",range(0)] | add"#, &[r#""ab""#], true),
+        ("[[1],[2],range(0)] | add", &["[1,2]"], true),
+        (
+            r#"[1,null,"a",true,2.5,range(0)] | join("-")"#,
+            &[r#""1--a-true-2.5""#],
+            true,
+        ),
+        (
+            r#""-" as $s | [1,2,range(0)] | join($s)"#,
+            &[r#""1-2""#],
+            true,
+        ),
+        ("[[1,[2]],[[3]],range(0)] | flatten", &["[1,2,3]"], true),
+        ("[1,[2,[3]],range(0)] | flatten(1)", &["[1,2,[3]]"], true),
+        (
+            "[1,[2,3],\"x\",range(0)] | reverse",
+            &[r#"["x",[2,3],1]"#],
+            true,
+        ),
+        (
+            r#"[1,2,range(0)] | join(",", ";")"#,
+            &[r#""1,2""#, r#""1;2""#],
+            true,
+        ),
+        (r#"[1,2,range(0)] | join("," | r)"#, &[r#""1,2""#], true),
+        (
+            "[1,[2,[3]],range(0)] | flatten(0, 1)",
+            &["[1,[2,[3]]]", "[1,2,[3]]"],
+            true,
+        ),
+    ] {
+        let filter = format!("{R}{filter}");
+        assert_eq!(machine(&filter), ok(want), "{filter}");
+        let bodies = with_prelude(|prelude| {
+            let it = Interp::new(prelude);
+            let code = compile::compile(&it, &program(&filter)).expect("compiles");
+            [
+                "_sp_add",
+                "_sp_join",
+                "_sp_flatten",
+                "_sp__flatten",
+                "_sp_reverse",
+            ]
+            .into_iter()
+            .filter(|name| code.funcs.iter().any(|f| &*f.name == *name))
+            .collect::<Vec<_>>()
+        });
+        assert_eq!(bodies.is_empty(), native, "{filter}: {bodies:?}");
+        // `add` and `reverse` alone run over a document node on the shipped evaluator, which folds
+        // the array's elements from its cursor as it reads them: no vector of them, and no owned copy
+        // of the array first (31 MB of peak memory for `add`, where the copy took 336 MB for
+        // 3,000,000 numbers).
+        let over_node = with_prelude(|prelude| {
+            let it = Interp::new(prelude);
+            let code = compile::compile(&it, &program(&filter)).expect("compiles");
+            code.leaves.iter().any(|leaf| leaf.path)
+        });
+        assert_eq!(
+            over_node,
+            native && (filter.ends_with("| add") || filter.ends_with("| reverse")),
+            "{filter}"
+        );
+    }
+}
+
+/// `add`, `flatten` and `reverse` of a small array the run holds as a value answer from the value
+/// ([`compile::FastLeaf::Fold`], #8336), where a native leaf would write the array out and index
+/// it again for the shipped evaluator: the bridge cost about 8,000 instructions a call. Every
+/// expected output was captured from `/usr/bin/jq` 1.7.1. What the shape does not answer (a
+/// non-array, an error, an array past [`compile::FOLD_FAST_ELEMENTS`] for `add`) is the general
+/// path's, which raises the errors.
+#[test]
+fn add_and_reverse_of_a_small_value_answer_without_the_bridge_8336() {
+    const F: &str = "def r($n): if $n <= 0 then . else r($n - 1) end; ";
+    let err = |m: &str| Answer {
+        outputs: Vec::new(),
+        error: Some(String::from(m)),
+    };
+    let rows: Vec<(String, Answer, bool)> = vec![
+        ("[1,2] as $a | r(1) | $a | add".into(), ok(&["3"]), true),
+        (
+            "[1,2] as $a | r(1) | $a | reverse".into(),
+            ok(&["[2,1]"]),
+            true,
+        ),
+        (
+            r#"["a","b"] as $a | r(1) | $a | add"#.into(),
+            ok(&[r#""ab""#]),
+            true,
+        ),
+        (
+            "[[1],[2]] as $a | r(1) | $a | add".into(),
+            ok(&["[1,2]"]),
+            true,
+        ),
+        (
+            r#"[{"a":1},{"b":2}] as $a | r(1) | $a | add"#.into(),
+            ok(&[r#"{"a":1,"b":2}"#]),
+            true,
+        ),
+        ("[] as $a | r(1) | $a | add".into(), ok(&["null"]), true),
+        ("[] as $a | r(1) | $a | reverse".into(), ok(&["[]"]), true),
+        ("[null,1] as $a | r(1) | $a | add".into(), ok(&["1"]), true),
+        (
+            "[1.5,2.25] as $a | r(1) | $a | add".into(),
+            ok(&["3.75"]),
+            true,
+        ),
+        (
+            r#"[3,[1],"x"] as $a | r(1) | $a | reverse"#.into(),
+            ok(&[r#"["x",[1],3]"#]),
+            true,
+        ),
+        (
+            "[1,[2,[3]]] as $a | r(1) | $a | flatten".into(),
+            ok(&["[1,2,3]"]),
+            true,
+        ),
+        (
+            "[[],[[]]] as $a | r(1) | $a | flatten".into(),
+            ok(&["[]"]),
+            true,
+        ),
+        ("[] as $a | r(1) | $a | flatten".into(), ok(&["[]"]), true),
+        (
+            r#"[{"a":[1]},[2],[[null,"x"]]] as $a | r(1) | $a | flatten"#.into(),
+            ok(&[r#"[{"a":[1]},2,null,"x"]"#]),
+            true,
+        ),
+        // The interpreter's: errors, and an input that is no array.
+        (
+            r#"[1,"a"] as $a | r(1) | $a | add"#.into(),
+            err(r#"number (1) and string ("a") cannot be added"#),
+            false,
+        ),
+        (
+            "{\"a\":1,\"b\":2} as $a | r(1) | $a | add".into(),
+            ok(&["3"]),
+            false,
+        ),
+        (
+            "null as $a | r(1) | $a | reverse".into(),
+            ok(&["[]"]),
+            false,
+        ),
+        // Past the bound `add` is the shipped fold's.
+        (
+            "[range(40)] as $a | r(1) | $a | add".into(),
+            ok(&["780"]),
+            false,
+        ),
+    ];
+    for (filter, want, fast) in rows {
+        let filter = format!("{F}{filter}");
+        let (answer, answered) = machine_fast(&filter, true);
+        assert_eq!(answer, want, "{filter}");
+        assert_eq!(answered > 0, fast, "{filter}");
+        let (generic, answered) = machine_fast(&filter, false);
+        assert_eq!(generic, want, "{filter} without the fast leaves");
+        assert_eq!(answered, 0, "{filter}");
+    }
+}

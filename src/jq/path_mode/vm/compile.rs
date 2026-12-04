@@ -487,7 +487,29 @@ pub(super) enum FastLeaf {
         start: Option<i64>,
         end: Option<i64>,
     },
+    /// `add`, `reverse` or `flatten` alone, over an owned array (#8336): a native fold leaf would
+    /// otherwise write the array out and index it again for the shipped evaluator, about 8,000
+    /// instructions a call, so `add` of a two-element array in a million-iteration `reduce` ran
+    /// 1.6x slower than the prelude's `reduce` did; and that bridge walks a value by recursion,
+    /// which refused one past about 250,000 levels where the prelude's fold, which never walks it,
+    /// answered. `add` runs the machine's own `+`, `reverse` reverses and `flatten` flattens on a
+    /// heap stack, over an array of at most [`FOLD_FAST_ELEMENTS`] elements (a longer one is the
+    /// shipped fold's, which `add` needs to be linear where a repeated `+` of strings or arrays is
+    /// not, and which keeps a large array's cost as it was); `reverse` has no bound. What it does
+    /// not answer (a non-array, an error) is the general path's.
+    Fold(Fold),
 }
+
+/// Which builtin a [`FastLeaf::Fold`] is.
+#[derive(Clone, Copy)]
+pub(super) enum Fold {
+    Add,
+    Reverse,
+    Flatten,
+}
+
+/// The most elements `add` and `flatten` take on [`FastLeaf::Fold`] themselves.
+pub(super) const FOLD_FAST_ELEMENTS: usize = 32;
 
 /// One part of a [`FastLeaf::Interpolation`].
 pub(super) enum FastPart {
@@ -536,6 +558,9 @@ fn fast_leaf(e: &Expr, vars: &[(Box<str>, u16, u16)]) -> Option<FastLeaf> {
             start: *start,
             end: *end,
         }),
+        Expr::Builtin(Builtin::Add) => Some(FastLeaf::Fold(Fold::Add)),
+        Expr::Builtin(Builtin::Reverse) => Some(FastLeaf::Fold(Fold::Reverse)),
+        Expr::Builtin(Builtin::Flatten) => Some(FastLeaf::Fold(Fold::Flatten)),
         _ => None,
     }
 }
@@ -1523,6 +1548,26 @@ fn native_sort(b: &Builtin, collected: bool) -> bool {
     }
 }
 
+/// Whether the builtin `b` that jq defines as a `reduce` over its input runs as one native leaf, on
+/// the existing evaluator's own implementation, as the shipped route runs it (#8336): `add`,
+/// `join`, `flatten` and `reverse`. The machine otherwise compiles the prelude's body, which cost
+/// 5x the native `add` on an array of numbers, 2.6x `flatten`, 1.5x `reverse`, and made `join`
+/// quadratic (its fold copies the growing string at each element: 148x the native `join` on
+/// 300,000 numbers). Each answers once or raises, so a leaf running to its end loses nothing; the
+/// separator of `join` and the depth of `flatten` are an argument that holds nothing only the
+/// machine runs ([`needs_the_machine`]) and answers at most once by its form ([`at_most_once`]);
+/// any other argument is bound to a variable first (`%arg`), so each of its outputs is one run of
+/// the leaf, and a consumer that stops early stops the runs, not one leaf.
+fn native_fold(b: &Builtin) -> bool {
+    use Builtin as B;
+    let once = |arg: &Expr| at_most_once(arg) && !any_subexpr(arg, &mut needs_the_machine);
+    match b {
+        B::Add | B::Reverse | B::Flatten => true,
+        B::Join(arg) | B::FlattenDepth(arg) => once(arg),
+        _ => false,
+    }
+}
+
 /// How the native leaf `e` runs over a value when it is a sort builtin alone or a sort chain
 /// ([`SortLeaf`]): `unique`, or a closure builtin whose keys are one leaf under `rule`, with the
 /// chain's later stages one leaf too.
@@ -1613,6 +1658,13 @@ fn over_node(e: &Expr) -> bool {
                 | B::Indices(_)
                 | B::Index(_)
                 | B::Rindex(_)
+                // `add` and `reverse` (#8336), which the shipped evaluator runs from the node's
+                // cursor: `add` folds element by element (no vector of the array, and no owned
+                // copy of it first: 31 MB for 3,000,000 numbers, where the copy took 336 MB),
+                // and `reverse` builds its answer without the copy (about 20% less peak memory
+                // and 35% fewer instructions). `flatten` and `join` measured no better there.
+                | B::Add
+                | B::Reverse
         ),
         _ => false,
     }
@@ -2479,7 +2531,14 @@ impl<'e> Compiler<'_, 'e> {
         } else {
             Vec::new()
         };
-        let fast = if native || self.staged || ext {
+        // A native leaf has none but the folds (#8336): the rest read their operands as values.
+        let fast = if self.staged
+            || ext
+            || (native
+                && !matches!(
+                    e,
+                    Expr::Builtin(Builtin::Add | Builtin::Reverse | Builtin::Flatten)
+                )) {
             None
         } else {
             fast_leaf(&e, &vars)
@@ -2909,7 +2968,8 @@ impl<'e> Compiler<'_, 'e> {
     /// Whether the builtin `b`, reached on its own (not collected), runs as one native leaf
     /// ([`native_regex`], [`native_path`], [`native_sort`]) in this pass.
     fn native_builtin(&self, b: &Builtin) -> bool {
-        !self.paths && (native_regex(b) || native_path(b, false) || native_sort(b, false))
+        !self.paths
+            && (native_regex(b) || native_path(b, false) || native_sort(b, false) || native_fold(b))
     }
 
     /// Compile `e`: `[in] -> [out]`, or a backtrack.

@@ -8300,6 +8300,11 @@ So do the consumers that used to refuse inside the evaluator: `[., 1]`, a comma 
 A value handed to the CLI's output prints as jq prints it, 256 levels and then the marker, in jq mode (#5780); `tojson`, `tostring`, interpolation and `@json`/`@text` stop at the same depth.
 Past the floor the walk refuses with `nesting depth exceeds limit of the native stack` at exit 5, uncatchable, where jq has long since segfaulted.
 On the 256 MiB release thread the re-index bridge refuses between about 697,000 and 699,500 levels (Apple Silicon); a walk with heavier frames (`walk(.)`, `flatten`) refuses sooner, and a debug build or x86_64 at depths of their own.
+The call machine runs `add`, `flatten`, `join` and `reverse` as one native leaf each since #8336.
+Over an array of at most 32 elements it answers from the value on a stack of its own, so `reduce range(1000000) as $i (0; [.]) | flatten | length` (and `| add`, `| reverse`) is `1`, as the prelude's fold answered.
+Over a longer array the leaf walks the value by recursion to hand it to the shipped evaluator, so a value past about 250,000 levels in an array of 33 or more elements (`flatten`; `add` and `reverse` between 500,000 and 1,000,000) is `nesting depth exceeds limit of the native stack` at exit 5, where the prelude's fold answered.
+jq 1.7.1 answers at 100,000 levels and segfaults (exit 139) from 200,000, and the call machine's other native leaves (`contains`, `[paths]`) already refuse at 1,000,000 levels.
+The refusal is the one the shipped route gives for the same program.
 The text stage of #5598/#5743 stays as the fallback there: a pipe whose first stage only renders its input as text (`tojson`, `tostring`, `"\(.)"`) answers from the tree even past the floor.
 One cost remains.
 A fold whose step is a constructor around the accumulator (`[.]`, `[., <closed>…]`, `{k: .}`, with every other member closed or reading scalars off the accumulator: `length`, `type`, a field, `+`, `-`, `*` and `/` of integers and finite floats such as `.n + 1`) builds it on the moved state, so it is linear in the number of steps, as jq's is ([#5875](https://github.com/rust-works/succinctly/issues/5875), [#5893](https://github.com/rust-works/succinctly/issues/5893), [#6528](https://github.com/rust-works/succinctly/issues/6528)).

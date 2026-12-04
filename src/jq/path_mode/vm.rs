@@ -1408,6 +1408,41 @@ fn fast_answer(
             trimmed.map(string)
         }
         compile::FastLeaf::Slice { start, end } => slice_static(input, *start, *end),
+        compile::FastLeaf::Fold(fold) => {
+            let OwnedValue::Array(items) = input else {
+                return None;
+            };
+            match fold {
+                compile::Fold::Reverse => Some(OwnedValue::array_from(
+                    items.iter().rev().cloned().collect(),
+                )),
+                _ if items.len() > compile::FOLD_FAST_ELEMENTS => None,
+                // `reduce .[] as $x (null; . + $x)`, the prelude's `add` and the machine's own `+`.
+                compile::Fold::Add => {
+                    let mut sum = OwnedValue::Null;
+                    for item in items {
+                        sum = combine_in(mode, ArithOp::Add, &sum, item).ok()?;
+                    }
+                    Some(sum)
+                }
+                // Every level, on a stack of its own: a value nested past the native stack is
+                // flattened as the prelude's fold flattened it.
+                compile::Fold::Flatten => {
+                    let mut out = Vec::new();
+                    let mut stack = alloc::vec![items.iter()];
+                    while let Some(top) = stack.last_mut() {
+                        match top.next() {
+                            Some(OwnedValue::Array(inner)) => stack.push(inner.iter()),
+                            Some(item) => out.push(item.clone()),
+                            None => {
+                                stack.pop();
+                            }
+                        }
+                    }
+                    Some(OwnedValue::array_from(out))
+                }
+            }
+        }
     }
 }
 
@@ -3401,7 +3436,13 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         };
         // A leaf of a cheap shape (#8221) answers without the interpreter; one it cannot answer
         // (an error, a kept input, a value that is no string) takes the path below.
-        if let Some(fast) = &leaf.fast {
+        // A fold's answer is not promoted as a native leaf's are ([`promote_native`]), so a run
+        // that can ask a value's identity takes the general path.
+        let fast = leaf
+            .fast
+            .as_ref()
+            .filter(|f| !(matches!(f, compile::FastLeaf::Fold(_)) && self.code.identities));
+        if let Some(fast) = fast {
             if let Some(v) = fast_answer(self.code.mode, fast, &view, &input) {
                 #[cfg(test)]
                 FAST_ANSWERS.with(|n| n.set(n.get() + 1));
