@@ -3556,7 +3556,6 @@ fn route_takes_programs_that_raise_a_computed_value_into_a_label_8271() {
         r#"map_values(.) | [first(error({"x":2} | with_entries(.key = "__" + "jq")))]"#,
         "[label $f | 1, error(.e), 2]",
         "[limit(3; 1, error(.e), 2)]",
-        "[.[] | error] | first(.[])",
         "isempty(error(input))",
         "any(error(.); .)",
         "IN(error(.))",
@@ -3565,9 +3564,13 @@ fn route_takes_programs_that_raise_a_computed_value_into_a_label_8271() {
         ".a += error(.)",
         ".a //= error(.)",
         "walk(error)",
-        "from_entries | error",
         r#"sub("a"; error(.))"#,
         "def f: error(.); first(f)",
+        // A closure argument may run inside the label of the def it is handed to.
+        "def g(h): first(h); g(error(.))",
+        // `ltrimstr` hands a non-string input back unchanged, and `null + x` is `x`.
+        r#"first(error(.a | ltrimstr("x")))"#,
+        "first(error(null + .a))",
     ] {
         let expr = parse(filter).expect("parses");
         assert!(
@@ -3581,6 +3584,10 @@ fn route_takes_programs_that_raise_a_computed_value_into_a_label_8271() {
         "[.[] | error]",
         "try error(.) catch .",
         "map(error(.))",
+        // Raises a computed value only where no label is left to stop it.
+        "[.[] | error] | first(.[])",
+        "from_entries | error",
+        "first(.[]) | error(.)",
         // Enters a label, but raises only what cannot be a label value.
         r#"first(error("x"))"#,
         r#"[limit(2; .[] | error("bad: \(.)"))]"#,
@@ -3588,6 +3595,21 @@ fn route_takes_programs_that_raise_a_computed_value_into_a_label_8271() {
         "first(error([.]))",
         r#"first(error({"x": .}))"#,
         r#"first(error(@json "\(.)"))"#,
+        r#"first(error("x" + .))"#,
+        r#"first(error(. + "x"))"#,
+        r#"first(error("a" + .b + "c"))"#,
+        "first(error(.a | tostring))",
+        "first(error(tojson))",
+        "first(error(.a | ascii_downcase))",
+        r#"first(error([.[] | tostring] | join(",")))"#,
+        r#"first(error(if . then "a" else "b" end))"#,
+        "first(error(@base64))",
+        "first(error(length))",
+        "first(error(type))",
+        // The everyday shapes the #8271 review measured (peak RSS on the interpreter).
+        r#"first(.[] | select(.id == 5)) // error("no id " + "5")"#,
+        r#"with_entries(if .value == null then error(.key + " is null") else . end)"#,
+        r#"[.[] | .name | sub("user"; "u")] | length | if . == 0 then error("none" + "!") else . end"#,
     ] {
         let expr = parse(filter).expect("parses");
         assert!(
@@ -3595,6 +3617,96 @@ fn route_takes_programs_that_raise_a_computed_value_into_a_label_8271() {
             "{filter} keeps the shipped route"
         );
     }
+}
+
+/// #8271: one program per entry of [`enters_a_builtin_label`], each of which raises a computed
+/// value inside that builtin's label and enters no other, so dropping an entry is caught: the
+/// program then no longer reads as raising into a label. Each names the variant it parses to.
+#[test]
+fn each_builtin_label_entry_routes_a_computed_raise_8271() {
+    for (filter, variant) in [
+        ("first(error(.))", "FirstExpr"),
+        ("[nth(1; error(.))]", "NthStream"),
+        ("[limit(2; error(.))]", "Limit"),
+        ("isempty(error(.))", "IsEmpty"),
+        ("def f: error(.); [f] | any", "Any"),
+        ("def f: error(.); [f] | all", "All"),
+        ("any(error(.))", "AnyF"),
+        ("all(error(.))", "AllF"),
+        ("any(.[]; error(.))", "AnyCond"),
+        ("all(.[]; error(.))", "AllCond"),
+        ("IN(error(.))", "UpperIn"),
+        ("IN(.[]; error(.))", "UpperInSrc"),
+        ("map_values(error(.))", "MapValues"),
+        ("walk(error(.))", "Walk"),
+        ("def f: error(.); [f] | from_entries", "FromEntries"),
+        ("with_entries(error(.))", "WithEntries"),
+        (r#"sub("a"; error(.))"#, "Sub"),
+        (r#"sub("a"; error(.); "g")"#, "SubFlags"),
+        (r#"gsub("a"; error(.))"#, "Gsub"),
+        (r#"gsub("a"; error(.); "g")"#, "GsubFlags"),
+        (".a |= error(.)", "Update"),
+        (".a += error(.)", "CompoundAssign"),
+        (".a //= error(.)", "AlternativeAssign"),
+    ] {
+        let expr = parse(filter).expect("parses");
+        let entered: Vec<String> = {
+            let mut found = Vec::new();
+            any_subexpr(&expr, &mut |e| {
+                if enters_a_builtin_label(e) {
+                    found.push(format!("{e:?}"));
+                }
+                false
+            });
+            found
+        };
+        assert_eq!(entered.len(), 1, "{filter}: {entered:?}");
+        let shown = &entered[0];
+        assert!(
+            [
+                format!("{variant}("),
+                format!("{variant} {{"),
+                format!("Builtin({variant}("),
+            ]
+            .iter()
+            .any(|head| shown.starts_with(head.as_str()))
+                || *shown == format!("Builtin({variant})"),
+            "{filter} enters {variant}: {entered:?}"
+        );
+        let mut hints = LabelHints::default();
+        any_subexpr(&expr, &mut |e| {
+            hints.note(e);
+            false
+        });
+        assert!(
+            hints.observes_label_values(&expr),
+            "{filter} raises into {variant}'s label"
+        );
+    }
+    // The forms the parser does not write but a rewrite may (`first/1` as a stream builtin,
+    // `limit` and `nth` as builtins or the expression form): each still enters its label.
+    let raise = || Box::new(Expr::Error(Some(Box::new(Expr::Identity))));
+    let two = || Box::new(parse("2").expect("parses"));
+    for built in [
+        Expr::Builtin(Builtin::FirstStream(raise())),
+        Expr::Builtin(Builtin::Limit(two(), raise())),
+        Expr::NthExpr {
+            n: two(),
+            expr: raise(),
+        },
+    ] {
+        assert!(enters_a_builtin_label(&built), "{built:?}");
+        assert!(raises_inside_a_label(&built), "{built:?}");
+    }
+    // The call machine's extension gate reads a spelled sentinel only: the machine numbers
+    // labels itself, so a computed raise into one runs there.
+    let expr = parse("first(error(.))").expect("parses");
+    let mut hints = LabelHints::spelled_only();
+    any_subexpr(&expr, &mut |e| {
+        hints.note(e);
+        false
+    });
+    assert!(!hints.observes_label_values(&expr));
 }
 
 /// #7880: whether a run spells `__jq` is noted from the program as written, and from an

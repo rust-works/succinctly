@@ -2001,33 +2001,17 @@ b
     ])
 }
 
-/// Recorded in docs/compliance/jq/limitations.md: a sentinel the program does not spell (built
-/// from data or a computed key) keeps the shipped route, which raises it where jq's label stops on
-/// it, and a program that also uses a succinctly extension the interpreter declines still hands a
-/// `catch` `null` for a `break`.
+/// Recorded in docs/compliance/jq/limitations.md: a program that also uses a succinctly extension
+/// the interpreter declines still hands a `catch` `null` for a `break`. (A sentinel the program
+/// does not spell, built from data or a computed key, was a second row here; since #8271 it is a
+/// `break` as in jq, pinned in `i8271.rs`.)
 #[test]
 fn test_label_values_recorded_divergences_7719() -> Result<()> {
-    check(&[
-        (
-            &["-c", "[label $f | 1, error(.), 2]"],
-            Some("{\"__jq\":0}\n"),
-            "",
-            "jq: error (at <stdin>:1) (not a string): {\"__jq\":0}\n",
-            5,
-        ),
-        (
-            &["-nc", r#"[label $f | {("__" + "jq"): 0} | error, 1]"#],
-            None,
-            "",
-            "jq: error (at <unknown>) (not a string): {\"__jq\":0}\n",
-            5,
-        ),
-        (
-            &["-c", ".a | [label $f | try (key, break $f) catch type]"],
-            Some("{\"a\":1}\n"),
-            "[\"a\",\"null\"]\n",
-            "",
-            0,
-        ),
-    ])
+    check(&[(
+        &["-c", ".a | [label $f | try (key, break $f) catch type]"],
+        Some("{\"a\":1}\n"),
+        "[\"a\",\"null\"]\n",
+        "",
+        0,
+    )])
 }

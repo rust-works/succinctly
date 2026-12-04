@@ -2286,9 +2286,10 @@ struct LabelHints {
     /// The program enters a label jq's `builtin.jq` enters for it (#8271):
     /// [`enters_a_builtin_label`].
     enters_label: bool,
-    /// The program runs in yq mode, whose `error` raises no label value: the call machine's
-    /// question of a yq program ([`Self::in_mode`]) leaves out [`Self::raises_into_a_label`].
-    not_jq: bool,
+    /// Leave [`Self::raises_into_a_label`] out: the question of a yq program, whose `error` raises
+    /// no label value ([`Self::in_mode`]), and the call machine's extension gate, which numbers
+    /// labels itself ([`Self::spelled_only`]).
+    computed_off: bool,
 }
 
 impl LabelHints {
@@ -2355,7 +2356,7 @@ impl LabelHints {
     /// program pays only [`Self::note`]'s match, and a pinned run
     /// ([`pin_route`]) not even that.
     fn observes_label_values(&self, program: &Expr) -> bool {
-        if self.sentinel || self.raises_into_a_label() {
+        if self.sentinel || self.raises_into_a_label(program) {
             return true;
         }
         if self.alternation && any_subexpr(program, &mut alternation_in_a_broken_loop) {
@@ -2405,15 +2406,35 @@ impl LabelHints {
     /// {"__jq":0}}`. The shipped evaluator does not number its labels, so it raised the object. A
     /// program that raises only a string, a number or an object whose keys it writes cannot raise
     /// a label value it does not spell, nor can one that enters no label be stopped by one.
-    fn raises_into_a_label(&self) -> bool {
-        !self.not_jq && self.raises_computed && (self.label || self.enters_label)
+    ///
+    /// Only a raise that can run inside a label's extent counts ([`raises_inside_a_label`]): in
+    /// the body of a `label`, in an argument of a builtin that enters one, in a `def`'s body or in
+    /// an argument of a call (either may run inside one). `first(.[] | select(.id == 5)) //
+    /// error(.)` raises after `first` has returned, where no label is left to stop it.
+    fn raises_into_a_label(&self, program: &Expr) -> bool {
+        !self.computed_off
+            && self.raises_computed
+            && (self.label || self.enters_label)
+            && raises_inside_a_label(program)
     }
 
     /// The hints for a program of `mode`, before its walk: [`route`] asks of jq-mode programs only,
     /// the call machine of either.
     fn in_mode(mode: EvalTag) -> Self {
         Self {
-            not_jq: mode != EvalTag::Jq,
+            computed_off: mode != EvalTag::Jq,
+            ..Self::default()
+        }
+    }
+
+    /// The hints for the call machine's extension gate (`vm::compile::extension_gates`): only a
+    /// spelled `__jq` and the other shapes [`Self::observes_label_values`] reads count, not a
+    /// computed raise ([`Self::raises_into_a_label`]). The machine numbers labels as jq does, so a
+    /// program that raises a computed value into one runs right there; it is the shipped route,
+    /// where an extension program would go instead, that does not.
+    fn spelled_only() -> Self {
+        Self {
+            computed_off: true,
             ..Self::default()
         }
     }
@@ -2435,24 +2456,89 @@ fn raises_a_computed_value(expr: &Expr) -> bool {
 }
 
 /// Whether `payload` may yield an object with a key the program does not write: anything but a
-/// literal, a string built by interpolation or a format, an array, or an object whose keys are all
-/// literals (a written `__jq` key routes on its own, [`LabelHints::note`]).
+/// literal, a value that is never an object ([`never_an_object`]: a string, a number, an array),
+/// or an object whose keys are all literals (a written `__jq` key routes on its own,
+/// [`LabelHints::note`]).
 fn may_be_an_unwritten_object(payload: &Expr) -> bool {
     match payload {
-        Expr::Literal(_) | Expr::StringInterpolation(_) | Expr::Format(_) | Expr::Array(_) => false,
+        Expr::Literal(_) => false,
         Expr::Paren(inner) => may_be_an_unwritten_object(inner),
         Expr::Object(entries) => entries
             .iter()
             .any(|entry| !matches!(entry.key, ObjectKey::Literal(_))),
-        _ => true,
+        _ => !never_an_object(payload),
     }
+}
+
+/// Whether every output of `expr` is a string, a number, a boolean or an array, never an object
+/// nor `null` (#8271): a literal other than `null`, an interpolated string or a format, an array,
+/// a builtin that answers a string or a number or raises (`tostring`, `tojson`, `type`, `length`,
+/// `ascii_downcase`, `join`, `trim`, ...), a `+` with such an operand, which answers that
+/// operand's kind or raises (`"no id " + $id`, `.key + " is null"`), a pipe whose last stage is
+/// one (`.id | tostring`) and an `if` whose branches both are. `ltrimstr`/`rtrimstr` hand a
+/// non-string input back unchanged, so they do not count.
+fn never_an_object(expr: &Expr) -> bool {
+    use Builtin as B;
+    match expr {
+        Expr::Literal(literal) => !matches!(literal, Literal::Null),
+        Expr::StringInterpolation(_) | Expr::Format(_) | Expr::Array(_) => true,
+        Expr::Paren(inner) => never_an_object(inner),
+        Expr::Pipe(stages) => stages.last().is_some_and(never_an_object),
+        Expr::If {
+            then_branch,
+            else_branch,
+            ..
+        } => never_an_object(then_branch) && never_an_object(else_branch),
+        Expr::Arithmetic {
+            op: ArithOp::Add,
+            left,
+            right,
+            ..
+        } => never_an_object(left) || never_an_object(right),
+        Expr::Builtin(builtin) => matches!(
+            builtin,
+            B::ToString
+                | B::ToJson
+                | B::ToNumber
+                | B::Type
+                | B::Length
+                | B::AsciiDowncase
+                | B::AsciiUpcase
+                | B::Join(_)
+                | B::Implode
+                | B::Trim
+                | B::Ltrim
+                | B::Rtrim
+        ),
+        _ => false,
+    }
+}
+
+/// Whether `program` raises a value [`raises_a_computed_value`] reads where a label may stop it
+/// (#8271): inside a `label`'s body or an argument of a builtin that enters one
+/// ([`enters_a_builtin_label`]), or in a `def`'s body or a call's argument, either of which may run
+/// inside one wherever it is called. Asked only of a program that both raises such a value and
+/// enters a label, so the walk is paid by those alone.
+fn raises_inside_a_label(program: &Expr) -> bool {
+    any_subexpr(program, &mut |e| match e {
+        Expr::Label { body, .. } | Expr::FuncDef { body, .. } => raises_within(body),
+        Expr::FuncCall { name, args, .. } if name != "error" => args.iter().any(raises_within),
+        Expr::DefCall { args, .. } => args.iter().any(raises_within),
+        _ => enters_a_builtin_label(e) && raises_within(e),
+    })
+}
+
+/// Whether `expr` holds a raise [`raises_a_computed_value`] reads, anywhere inside it.
+fn raises_within(expr: &Expr) -> bool {
+    any_subexpr(expr, &mut raises_a_computed_value)
 }
 
 /// Whether `expr` enters a label of jq 1.7.1's `builtin.jq` (#8271): `first/1`, `limit/2`,
 /// `nth/2`, `isempty`, `any`/`all` at every arity and `IN`, which reach `label` through `first`;
 /// `_modify`, so every `|=`, arithmetic update-assignment and `//=`, and `map_values`, `walk`,
 /// `from_entries` and `with_entries` (`.//={}`), and `sub`/`gsub` (`+=`). Each advances jq's one
-/// label counter and stops on an error equal to its own label value.
+/// label counter and stops on an error equal to its own label value. yq's `any_c`/`all_c` are not
+/// here: a yq program raises no label value ([`LabelHints::in_mode`]).
 fn enters_a_builtin_label(expr: &Expr) -> bool {
     use Builtin as B;
     match expr {
@@ -2474,8 +2560,6 @@ fn enters_a_builtin_label(expr: &Expr) -> bool {
                 | B::AllF(_)
                 | B::AnyCond(..)
                 | B::AllCond(..)
-                | B::AnyC(..)
-                | B::AllC(..)
                 | B::UpperIn(_)
                 | B::UpperInSrc(..)
                 | B::MapValues(_)

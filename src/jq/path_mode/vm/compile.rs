@@ -870,7 +870,9 @@ fn extension_gates(it: &Interp<'_>, program: &Expr) -> C {
     if any_subexpr(program, &mut repeats_effect) {
         return Err(String::from("an extension in a program with an effect"));
     }
-    let mut hints = LabelHints::in_mode(it.mode);
+    // The machine numbers labels as jq does, so a computed raise into one (#8271) runs right
+    // here; only the shapes the shipped route answers otherwise than the machine decline.
+    let mut hints = LabelHints::spelled_only();
     any_subexpr(program, &mut |e| {
         hints.note(e);
         false
