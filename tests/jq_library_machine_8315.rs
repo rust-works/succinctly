@@ -486,8 +486,10 @@ fn eval_lenient_declines_the_machine_for_every_program_8315() {
 }
 
 /// The machine's events while [`GIVEN_BACK`]'s test observes them: how many documents it gave back.
+#[cfg(feature = "std")]
 static GIVEN_BACK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+#[cfg(feature = "std")]
 fn note_given_back(event: succinctly::jq::path_mode::CallMachineEvent) {
     if event == succinctly::jq::path_mode::CallMachineEvent::GivenBack {
         GIVEN_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -515,45 +517,79 @@ fn an_extension_program_answers_as_the_shipped_route_through_every_entry_8315() 
 }
 
 /// [`an_extension_program_answers_as_the_shipped_route_through_every_entry_8315`]'s body.
+#[cfg(feature = "std")]
 fn extension_rows() {
     let json = r#"{"a":{"b":{"b":{"c":3}}},"x":[1,[2,[3]]]}"#;
     let r = "def r(n): if n <= 0 then . else r(n - 1) end; ";
-    let rows: [(String, &str, bool); 7] = [
-        (format!("{r}.a.b | r(2) | key"), r#""b""#, false),
+    let rd = "def r($n): if $n <= 0 then . else r($n - 1) end; ";
+    // `(program, eval's answer, given back, eval_full's answer with the machine off where it is
+    // another)`. With the machine off, `eval_full` runs a program that reads an extension on its
+    // own shipped route (`eval_full_unrouted`), whose extension reads answer from stub positions
+    // (line and column 0, no key or parent context, no `at_offset`): an error older than #8315.
+    // With the machine on it answers as `eval` does; the stub answers are pinned so that a change
+    // to either is deliberate.
+    let rows: [(String, &str, bool, Option<&str>); 10] = [
+        (format!("{r}.a.b | r(2) | key"), r#""b""#, false, None),
         (
             format!("{r}.a.b | r(2) | parent"),
             r#"{"b":{"b":{"c":3}}}"#,
             false,
+            None,
         ),
         (
             format!("{r}.x | r(1) | at_offset(9) | [line, column]"),
             "[1,7]",
             false,
+            Some("error: at_offset requires document cursor context"),
         ),
         (
             r#"def w: if type == "object" or type == "array" then .[] | w else [path, key] end; w"#
                 .to_string(),
             "[[\"a\",\"b\",\"b\",\"c\"],\"c\"]\n[[\"x\",0],0]\n[[\"x\",1,0],0]\n[[\"x\",1,1,0],0]",
             false,
+            None,
         ),
         (
             format!(r#"{r}.. | objects | select(has("c")) | r(1) | [key, path]"#),
             r#"["b",["a","b","b"]]"#,
             true,
+            None,
         ),
         (
             format!("{r}{{a: {{b: 1}}}} | .a | r(1) | .b | [key, path]"),
             r#"["b",["a","b"]]"#,
             true,
+            None,
         ),
         (
             format!("{r}.a as $v | r(1) | $v | [key, path, line]"),
             r#"["a",["a"],1]"#,
             false,
+            None,
+        ),
+        (
+            format!("{rd}[.[] | r(0) | line]"),
+            "[1,1]",
+            false,
+            Some("[0,0]"),
+        ),
+        (
+            format!("{rd}.a.b | r(0) | [line, column, document_index]"),
+            "[1,11,0]",
+            false,
+            Some("[0,0,0]"),
+        ),
+        (
+            "def w: (.[]? | w), [key, (parent | type)]; [w]".to_string(),
+            r#"[["c","object"],["b","object"],["b","object"],["a","object"],[0,"array"],[0,"array"],[0,"array"],[1,"array"],[1,"array"],["x","object"],[]]"#,
+            false,
+            Some(
+                r#"[["c","object"],["b","object"],["b","object"],["a","object"],[0,"array"],[0,"array"],[0,"array"],[1,"array"],[1,"array"],["x","object"],[null,"object"]]"#,
+            ),
         ),
     ];
     succinctly::jq::path_mode::observe_call_machine(Some(note_given_back));
-    for (program, want, given_back) in &rows {
+    for (program, want, given_back, full_off) in &rows {
         set_call_machine(false);
         let off = through_every_entry(program, json.as_bytes());
         set_call_machine(true);
@@ -562,18 +598,13 @@ fn extension_rows() {
         let back = GIVEN_BACK.load(std::sync::atomic::Ordering::Relaxed);
         assert_eq!(on[0].0.join("\n"), *want, "eval: {program}");
         for (entry, (off, on)) in ENTRIES.iter().zip(off.iter().zip(&on)) {
-            if *entry == "eval_full" && program.contains("at_offset") {
-                // `eval_full`'s shipped route has no document context for `at_offset` (an error
-                // older than #8315); the machine reads the program over the document, as `eval`.
-                assert_eq!(
-                    off.0,
-                    ["error: at_offset requires document cursor context"],
-                    "{program}"
-                );
-                assert_eq!(on.0.join("\n"), *want, "{entry}: {program}");
-                continue;
+            match full_off {
+                Some(stub) if *entry == "eval_full" => {
+                    assert_eq!(off.0.join("\n"), *stub, "{entry} off: {program}");
+                    assert_eq!(on.0.join("\n"), *want, "{entry} on: {program}");
+                }
+                _ => assert_eq!(on.0, off.0, "{entry}: {program}"),
             }
-            assert_eq!(on.0, off.0, "{entry}: {program}");
         }
         // `eval`, `eval_with_cursor` and `eval_full` each give the document back once.
         assert_eq!(back, if *given_back { 3 } else { 0 }, "{program}");
