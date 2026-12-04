@@ -1507,7 +1507,7 @@ impl PathWalk {
             OwnedValue::Array(items) => (OwnedValue::Int(i as i64), items[i].clone()),
             OwnedValue::Object(map) => {
                 let (key, node) = &map.iter_stored().as_slice()[i];
-                let mut key = OwnedValue::String(key.clone().into());
+                let mut key = OwnedValue::String(key.clone());
                 if super::super::eval::has_children(node) {
                     super::super::eval::share_path_component(&mut key);
                 }
