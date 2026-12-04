@@ -2,8 +2,9 @@
 //! `reverse` as the prelude's jq-defined bodies, a `reduce` of interpreted steps per element, where
 //! the shipped route has native builtins: `add` was 5x the shipped instructions, `flatten` 2.6x,
 //! `reverse` 1.5x, and `join` quadratic (148x on 300,000 numbers, its fold copying the growing
-//! string at each element). Each is now one native leaf, run by the existing evaluator, when its
-//! argument holds nothing only the machine runs and answers at most once by its form.
+//! string at each element). Each is now one native leaf, run by the existing evaluator, when it
+//! is not under a path expression: an argument that answers more than once, or calls a `def`, is
+//! bound first, one run of the leaf per output.
 //!
 //! Every expected answer was captured from `/usr/bin/jq` (1.7.1, macOS arm64) with `-nc` and the
 //! same program, without the `def`. Each row runs on the machine, with the `def` in scope, and on
@@ -131,6 +132,38 @@ const ROWS: &[(&str, &str, &str, i32)] = &[
     ),
     ("def flatten: \"f\"; [[1]] | flatten", "\"f\"\n", "", 0),
     ("def reverse: \"r\"; [1] | reverse", "\"r\"\n", "", 0),
+    // A leaf runs to its end, so what a consumer stops early, or a path expression, must not reach one.
+    ("[1,2] | first(join(\",\", \";\"))", "\"1,2\"\n", "", 0),
+    (
+        "[1,[2,[3]]] | [limit(1; flatten(0,1))]",
+        "[[1,[2,[3]]]]\n",
+        "",
+        0,
+    ),
+    (
+        "[1,2] | label $out | join(\",\", \";\") | ., break $out",
+        "\"1,2\"\n",
+        "",
+        0,
+    ),
+    (
+        "[[1],[2]] | path(add)",
+        "",
+        "jq: error (at <unknown>): Invalid path expression with result [1,2]\n",
+        5,
+    ),
+    (
+        "[3,1,2] | reverse |= sort",
+        "",
+        "jq: error (at <unknown>): Invalid path expression with result [2,1,3]\n",
+        5,
+    ),
+    (
+        "[[1,[2]]] | del(flatten)",
+        "",
+        "jq: error (at <unknown>): Invalid path expression with result [1,2]\n",
+        5,
+    ),
 ];
 
 /// `program` with `range(0)`, which adds nothing, as the last element of the array literal it

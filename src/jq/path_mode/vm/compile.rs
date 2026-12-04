@@ -1473,8 +1473,9 @@ fn native_sort(b: &Builtin, collected: bool) -> bool {
 /// quadratic (its fold copies the growing string at each element: 148x the native `join` on
 /// 300,000 numbers). Each answers once or raises, so a leaf running to its end loses nothing; the
 /// separator of `join` and the depth of `flatten` are an argument that holds nothing only the
-/// machine runs ([`needs_the_machine`]) and answers at most once by its form ([`at_most_once`]),
-/// since each output of an argument is one run of the builtin.
+/// machine runs ([`needs_the_machine`]) and answers at most once by its form ([`at_most_once`]);
+/// any other argument is bound to a variable first (`%arg`), so each of its outputs is one run of
+/// the leaf, and a consumer that stops early stops the runs, not one leaf.
 fn native_fold(b: &Builtin) -> bool {
     use Builtin as B;
     let once = |arg: &Expr| at_most_once(arg) && !any_subexpr(arg, &mut needs_the_machine);
