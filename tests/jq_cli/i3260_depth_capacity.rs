@@ -51,9 +51,12 @@
 //! numbers to a floor: its frames are instrumented, and it is neither build kind.
 //!
 //! The gauge measures the shipped evaluators, so every probe runs with the call machine off
-//! (`SUCCINCTLY_CALL_MACHINE=0`). Since #7977's step 6 the machine takes these shapes by default
-//! and keeps their calls off the native stack, so it has no such depth; the shipped evaluators'
-//! frames still bound yq mode, `=0` and the jq programs the machine declines.
+//! (`run_jq_shipped`: since #7977 step 11 this test binary's own child process, through the
+//! library, where it ran `succinctly jq` with `SUCCINCTLY_CALL_MACHINE=0` before). Since #7977's
+//! step 6 the machine takes these shapes by default and keeps their calls off the native stack, so
+//! it has no such depth; the shipped evaluators' frames still bound yq mode, the library's
+//! `set_call_machine(false)`, `eval_lenient` and value entry, and the jq programs the machine
+//! declines or gives back.
 //!
 //! A raised floor is fine when a change shrinks a frame for good. A lowered one needs the
 //! capacities re-measured on every build kind in the table, and the reason in the commit.

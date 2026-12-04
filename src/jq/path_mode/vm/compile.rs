@@ -440,7 +440,7 @@ pub(super) struct LeafCode {
     pub shipped: bool,
     /// Whether it is a native path builtin that runs over a node ([`over_node`], #8296): on a run
     /// over a document, a node input is handed to the shipped evaluator as the node, which reads
-    /// and builds it as `SUCCINCTLY_CALL_MACHINE=0` does, nothing of it remembered by the run
+    /// and builds it as the shipped route does, nothing of it remembered by the run
     /// ([`super::DocNodes::eval_alone`]), rather than promoted and written out for the bridge to
     /// index again.
     pub path: bool,
@@ -449,7 +449,7 @@ pub(super) struct LeafCode {
     /// would write the value out and index it again first (the bridge).
     pub sorts: Option<SortLeaf>,
     /// Whether it reads one of succinctly's extensions ([`is_extension`], #8314): it runs on the
-    /// shipped evaluator over its input, a node of the document, as `SUCCINCTLY_CALL_MACHINE=0`
+    /// shipped evaluator over its input, a node of the document, as the shipped route
     /// runs it, its variables bound by value. Over a value the run gives the document back
     /// (`Vm::give_back`): the shipped route gives a value a position (`key`, `path`, `line`) by
     /// where it was built and how it reached the builtin, which the machine's values do not carry.
@@ -504,7 +504,7 @@ pub(super) struct Code {
     /// text or in a prelude body it runs: one that can ask a value's identity, so a run over a
     /// document materializes it (`Compiled::reads_documents`, #7977 step 9). In jq mode a path
     /// form a native leaf runs does not count: the shipped evaluator runs it over the node or the
-    /// value it is handed, identities and all, as `SUCCINCTLY_CALL_MACHINE=0` does (#8296).
+    /// value it is handed, identities and all, as the shipped route does (#8296).
     pub paths: bool,
     /// Whether the program reaches a builtin with an effect beyond its outputs (`input`,
     /// `debug`, `stderr`, `halt`, ...: [`repeats_effect`]), in its own text or a body it compiles: a
@@ -786,7 +786,7 @@ fn extension_gates(it: &Interp<'_>, program: &Expr) -> C {
 /// Whether the shipped route hands on the outputs of the prelude builtin `b`, called with `args`,
 /// at positions other than the nodes the machine's code for it hands on (#8314), so that a program
 /// with an extension detaches its input ([`Compiler::detach`]): every one but those measured to
-/// hand on the machine's nodes against `SUCCINCTLY_CALL_MACHINE=0`, with call-free arguments,
+/// hand on the machine's nodes against the shipped route, with call-free arguments,
 /// followed by a leaf that reads an extension both at once and after a call (`select`, `..`,
 /// `recurse` and `recurse(.[]?)`, `first(f)`, `last(f)`, `limit`, `nth(n)`, `map`, `to_entries`,
 /// `reverse`, `flatten`). The type filters (`objects`, `values`, ...), `first`, `last`,
@@ -817,7 +817,7 @@ fn detaches(b: &Builtin, args: &[&Expr]) -> bool {
 
 /// Whether the shipped route hands on the outputs of the call-free leaf `e` as the nodes it reads,
 /// as the shipped evaluator over a node answers them, in a pipe after a call too (#8314): navigation,
-/// a slice, `select` and the shapes measured against `SUCCINCTLY_CALL_MACHINE=0` (`if`, `try`, `?`,
+/// a slice, `select` and the shapes measured against the shipped route (`if`, `try`, `?`,
 /// a comma, a `label`, an index by a computed key, `first(f)`, `last(f)`, `limit`). After one that is not (`//`, an `as`, a type
 /// filter, `first`, a sort builtin), a program with an extension detaches what it answers.
 fn leaf_keeps_nodes(e: &Expr) -> bool {
@@ -1240,7 +1240,7 @@ fn is_regex(b: &Builtin) -> bool {
 }
 
 /// Whether the regex builtin `b` runs as one native leaf, on the existing evaluator's own
-/// implementation, as `SUCCINCTLY_CALL_MACHINE=0` runs it (#7977 step 7): when no argument holds
+/// implementation, as the shipped route runs it (#7977 step 7): when no argument holds
 /// what only the machine can run ([`needs_the_machine`]). Such a builtin answers what jq's
 /// definition answers, with every output computed before the first is used, as jq's
 /// `_match_impl` computes every match first and its `sub` collects each match's replacements;
@@ -1367,7 +1367,7 @@ fn collects_native(inner: &Expr) -> bool {
 }
 
 /// Whether the sort builtin `b` (#8311) runs as one native leaf, on the existing evaluator's own
-/// implementation, as `SUCCINCTLY_CALL_MACHINE=0` runs it: `unique` always, and `sort_by`,
+/// implementation, as the shipped route runs it: `unique` always, and `sort_by`,
 /// `group_by`, `unique_by`, `min_by`, `max_by`, `indices`, `index` and `rindex` when their argument
 /// holds nothing only the machine runs ([`needs_the_machine`]). The first five collect their
 /// closure (jq's `map([f])`), so each answers once or raises, every key computed first. The last
@@ -1440,7 +1440,7 @@ fn keys_of(f: &Expr) -> Expr {
 /// Whether `e`, a native leaf's expression, runs over a node on a run over a document (#8296):
 /// a path builtin that builds its outputs from its input (`walk`, `tostream`, `pick`,
 /// `map_values` and the `*_entries`), alone or collected, or a `reduce` over a path generator.
-/// The shipped evaluator over the node is the work `SUCCINCTLY_CALL_MACHINE=0` does, where the
+/// The shipped evaluator over the node is the work the shipped route does, where the
 /// value promoted for the bridge was written out and indexed again (12-35% of `walk`'s and
 /// `[tostream]`'s run). A path generator alone and `del` keep the materialized document and the
 /// bridge: there the owned evaluator over the reindexed copy beat the shipped one over the
@@ -1450,7 +1450,7 @@ fn over_node(e: &Expr) -> bool {
     match e {
         Expr::Paren(inner) | Expr::Array(inner) => over_node(inner),
         // A sort chain ([`Compiler::sort_chain`]): the shipped evaluator over the node runs it
-        // whole, the stages after the sort over its cursors, as `SUCCINCTLY_CALL_MACHINE=0` does.
+        // whole, the stages after the sort over its cursors, as the shipped route does.
         Expr::Pipe(stages) => stages.first().is_some_and(over_node),
         Expr::Reduce { input, .. } => matches!(
             strip(input),
@@ -1509,7 +1509,7 @@ fn path_builtin(b: &Builtin) -> Option<bool> {
 }
 
 /// Whether the path builtin `b` ([`path_builtin`]) runs as one native leaf, on the existing
-/// evaluator's own implementation, as `SUCCINCTLY_CALL_MACHINE=0` runs it in a program whose
+/// evaluator's own implementation, as the shipped route runs it in a program whose
 /// path targets are all static (#8248): when no argument holds what only the machine can run
 /// ([`needs_the_machine`]) and its own target, if it takes one, is static. A generator
 /// does only where every output is taken (`collected`: under a `[...]` or as a `reduce`'s
@@ -2755,7 +2755,7 @@ impl<'e> Compiler<'_, 'e> {
             return Ok(());
         }
         // A path form the machine runs ([`Code::paths`]); one a native leaf runs is the shipped
-        // evaluator's, over the node or the value it is handed, as `SUCCINCTLY_CALL_MACHINE=0`
+        // evaluator's, over the node or the value it is handed, as the shipped route
         // runs it (#8296).
         if is_path_form(e) && !matches!(e, Expr::Builtin(b) if self.native_builtin(b)) {
             self.saw_path_forms = true;
@@ -3400,7 +3400,7 @@ impl<'e> Compiler<'_, 'e> {
     ///
     /// A leaf is a subtree that holds nothing the shipped evaluator cannot run alone
     /// ([`needs_the_machine`]: no call, no label, no input read), which then runs as
-    /// `SUCCINCTLY_CALL_MACHINE=0` runs it, every value rule and every control rule of the mode
+    /// the shipped route runs it, every value rule and every control rule of the mode
     /// included. Of the nodes that hold a call, the machine runs a pipe, a comma, `if`, a
     /// definition, a call of one, `as` and `[...]`, which no rule of [`Rules`] changes, and declines
     /// the rest: an operator, `//`, `select`, `error`, `reduce`, `foreach`, `try`, a label and the
@@ -3529,7 +3529,7 @@ impl<'e> Compiler<'_, 'e> {
     /// path form, and answers at most once by its form ([`at_most_once`]). Such a builtin answers
     /// every element of its input, which the machine would materialize from the document to hold
     /// the output, where the shipped evaluator sorts the node's cursors and the stages after it
-    /// read only what they use (`sort_by(.age) | .[0].id`), as `SUCCINCTLY_CALL_MACHINE=0` runs
+    /// read only what they use (`sort_by(.age) | .[0].id`), as the shipped route runs
     /// them ([`over_node`]). The chain answers at most once, so running it to its end first
     /// changes nothing. The stages after it are not compiled on their own, so a variable whose
     /// last read is in them is not dropped early ([`LastUse`]): it is held until its scope ends.

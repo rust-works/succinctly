@@ -28,13 +28,9 @@ def take(cid, body, inp="null", args=("-c", "-n")):
     CORRECT.append(dict(id=cid, args=list(args), filter=wrap(body, inp), route="take", stdin=None))
 
 
-def raw(cid, filt, route="take", args=("-c", "-n"), stdin=None, off_known=None):
-    """`stdin`: the text fed to the run (`None`: nothing, as `-n` reads none). `off_known`: why the
-    shipped route (`check.py check --off`) answers otherwise, for a case jq and the machine agree on."""
-    row = dict(id=cid, args=list(args), filter=filt, route=route, stdin=stdin)
-    if off_known:
-        row["off_known"] = off_known
-    CORRECT.append(row)
+def raw(cid, filt, route="take", args=("-c", "-n"), stdin=None):
+    """`stdin`: the text fed to the run (`None`: nothing, as `-n` reads none)."""
+    CORRECT.append(dict(id=cid, args=list(args), filter=filt, route=route, stdin=stdin))
 
 
 # --- forms, each under a routed recursive def -------------------------------------
@@ -161,8 +157,7 @@ raw("input_parse_error", "def f: (input | ., f); f", stdin="1\n2\n[3")
 raw("inputs_beside_document", "def f($n): if $n == 0 then ., first(inputs) else f($n - 1) end; f(2)",
     args=("-c",), stdin="1 2 3 4")
 raw("debug_order", "def f($n): if $n == 0 then (1 | debug), (2 | debug) else f($n - 1) end; first(f(2))")
-raw("deep_ok_10000", "def f($n): if $n == 0 then 0 else f($n - 1) + 1 end; f(10000)",
-    off_known="the shipped evaluators refuse it at their native-stack floor")
+raw("deep_ok_10000", "def f($n): if $n == 0 then 0 else f($n - 1) + 1 end; f(10000)")
 
 # --- programs the spikes must decline (main answers) ------------------------------
 raw("decl_no_recursion", "def k(f): f * 2; [1, 2] | map(k(.))", route="decline")
@@ -263,10 +258,8 @@ raw("path_intact_each", D + '{"a":{"b":1}} | try path(d(0) | tojson | .[]?) catc
 raw("path_intact_end", D + '{"a":{"b":1}} | [path(1 + (d(0) | .a.b) | .)]')
 raw("path_fold_registers", D + '{"a":{"b":1}} | [path(reduce (d(0) | .a) as $x (.; .)), path(foreach (1, 2) as $x (d(0); .a; .b)?), path(label $l | d(0) | .a | ., break $l), path([d(0) | .a] | .[0]?)]')
 raw("path_pattern_register", D + '[[1, 2], [3]] | [path(.[] | d(0) as [$a] | .)], (try path(d(0) | . as [$a, $b] | .) catch .)')
-raw("path_tree_16", 'def t($n): if $n <= 0 then (paths | select(length == 1) | length) else t($n-1) + t($n-1) end; {"a":[1,2]} | t(16)',
-    off_known="the shipped evaluators refuse it at their native-stack floor")
-raw("path_tree_16_each", 'def t($n): if $n <= 0 then (path(.a[]) | select(.[1] == 0) | 1) else t($n-1) + t($n-1) end; {"a":[1,2]} | t(16)',
-    off_known="the shipped evaluators refuse it at their native-stack floor")
+raw("path_tree_16", 'def t($n): if $n <= 0 then (paths | select(length == 1) | length) else t($n-1) + t($n-1) end; {"a":[1,2]} | t(16)')
+raw("path_tree_16_each", 'def t($n): if $n <= 0 then (path(.a[]) | select(.[1] == 0) | 1) else t($n-1) + t($n-1) end; {"a":[1,2]} | t(16)')
 raw("path_stdin_docs", D + '[paths(d(0) | type == "number")]', args=("-c",), stdin='{"a":1}\n[[2]]\n')
 
 # --- step 8, second stage: the assignments, through the prelude's `_modify` and `_assign` ---
@@ -277,8 +270,7 @@ raw("assign_map_values_walk", 'def f: if type == "number" then . + 1 else . end;
 raw("assign_entries", D + '{"a":1,"b":2} | with_entries(.value |= d(1) + 1), (to_entries | from_entries), INDEX(.[] | d(0); tostring)')
 raw("assign_in_path", D + '{"a":{"b":1}} | (try path(.a |= d(0)) catch .), (try path(.a += (d(0) | 1)) catch .), [path(d(0) | .a = 1)]')
 raw("assign_errors", D + '{"a":"x"} | (try (.a |= d(0) + 1) catch .), (try ((.a | tojson) |= d(0)) catch .), (try (.a.b = d(0)) catch .)')
-raw("assign_tree_16", 'def t($n): if $n <= 0 then ((.a[] |= . + 1) | .a[] | select(. == 2)) else t($n-1) + t($n-1) end; {"a":[1]} | t(16)',
-    off_known="the shipped evaluators refuse it at their native-stack floor")
+raw("assign_tree_16", 'def t($n): if $n <= 0 then ((.a[] |= . + 1) | .a[] | select(. == 2)) else t($n-1) + t($n-1) end; {"a":[1]} | t(16)')
 # `range/3`'s first output is `$from` itself, so a start that navigated keeps its identity in a path
 raw("path_range3_start", 'def r: if false then r else . end; {"b":1} | (first(.b | range(.; 9; 2)) |= 5), del(first(.b | range(.;3;1))), [limit(1; path(.b | range(.; 5; 2)))]')
 raw("path_range3_end", 'def r: if false then r else . end; {"b":0} | [path(.b | range(.; 3; 1))]')

@@ -10,30 +10,30 @@
 //! and skips the outputs the machine already handed on.
 //!
 //! These are succinctly's own builtins, so jq has no answer for them: the reference is the shipped
-//! route, `SUCCINCTLY_CALL_MACHINE=0` (ADR-0018 rule 5). Every expected answer below was captured
-//! from it. Each row runs with the switch unset (taken by the machine, per the decision log, and
-//! either answered on it or given back, per the document log), again with every document read
-//! through its index (`SUCCINCTLY_DEBUG_CALL_MACHINE_DOCUMENT_NODES=0`), and with the switch `0`.
+//! route (ADR-0018 rule 5). Every expected answer below was captured from it, with
+//! `SUCCINCTLY_CALL_MACHINE=0`, before #7977 step 11 retired that switch in jq mode. Each row runs
+//! on the machine (taken, per the decision log, and either answered on it or given back, per the
+//! document log), and again with every document read through its index
+//! (`SUCCINCTLY_DEBUG_CALL_MACHINE_DOCUMENT_NODES=0`). The shipped route's refusals of the deep
+//! rows are pinned with the machine off (`run_jq_shipped`).
 
 use std::path::Path;
 use std::process::Command;
 
 use anyhow::Result;
 
-use crate::{spawn_with_signal_retry, succinctly_bin};
+use crate::{run_jq_shipped, spawn_with_signal_retry, succinctly_bin};
 
-const SWITCH: &str = "SUCCINCTLY_CALL_MACHINE";
 const LOG: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_LOG";
 const DOCUMENTS: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_DOCUMENT_LOG";
 const NODES: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_DOCUMENT_NODES";
 
-/// How a run is switched: the machine (the switch unset), the machine reading every document
-/// through its index however small (`NODES=0`), or the shipped route (`0`).
+/// How a run is switched: the machine as it is, or the machine reading every document through its
+/// index however small (`NODES=0`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Arm {
     Machine,
     Nodes,
-    Off,
 }
 
 /// Where the machine arm's answer comes from: the machine itself, the shipped route, the document
@@ -71,15 +71,9 @@ fn run(args: &[&str], program: &str, stdin: &str, arm: Arm, dir: &Path) -> Resul
                 .current_dir(dir)
                 .env(LOG, &log)
                 .env(DOCUMENTS, &documents);
-            command.env_remove(SWITCH).env_remove(NODES);
-            match arm {
-                Arm::Machine => {}
-                Arm::Nodes => {
-                    command.env(NODES, "0");
-                }
-                Arm::Off => {
-                    command.env(SWITCH, "0");
-                }
+            command.env_remove(NODES);
+            if arm == Arm::Nodes {
+                command.env(NODES, "0");
             }
             command
         },
@@ -122,13 +116,13 @@ fn write_files(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Check each row on the three arms against the shipped route's answer, the machine arms taken
+/// Check each row on both arms against the shipped route's answer, the machine arms taken
 /// (each document read through the index, and given back or not as the row says) or declined.
 fn check(rows: &[Row<'_>]) -> Result<()> {
     let dir = tempfile::tempdir()?;
     write_files(dir.path())?;
     for &(args, program, stdin, want_out, want_err, want_code, route) in rows {
-        for arm in [Arm::Machine, Arm::Nodes, Arm::Off] {
+        for arm in [Arm::Machine, Arm::Nodes] {
             let (out, err, code, decisions, documents) =
                 run(args, program, stdin, arm, dir.path())?;
             assert_eq!(
@@ -136,10 +130,6 @@ fn check(rows: &[Row<'_>]) -> Result<()> {
                 (want_out, want_err, want_code),
                 "{arm:?}: {program}"
             );
-            if arm == Arm::Off {
-                assert!(decisions.is_empty(), "{arm:?}: {program}: {decisions:?}");
-                continue;
-            }
             if route == Route::Declined {
                 assert_eq!(decisions, ["declined"], "{arm:?}: {program}");
                 assert!(documents.is_empty(), "{arm:?}: {program}: {documents:?}");
@@ -329,25 +319,22 @@ fn a_slot_an_argument_and_a_mixed_comma_answer_as_the_shipped_route_8314() -> Re
 }
 
 /// Recursion past the shipped route's ceiling, with an extension at its base: the machine
-/// answers, where the shipped route refuses.
+/// answers, where the shipped route refuses (`run_jq_shipped` pins the refusal).
 #[test]
 fn an_extension_at_the_base_of_a_deep_recursion_answers_on_the_machine_8314() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    for (program, want, refusal) in [
+    for (program, want) in [
         (
             "def f($n): if $n == 0 then [key, path] else f($n - 1) end; .a.b | f(100000)",
             "[\"b\",[\"a\",\"b\"]]\n",
-            "exceeded maximum recursion depth\n",
         ),
         (
             "def f($n): if $n == 0 then [line, column] else f($n - 1) end; .a.b | f(100000)",
             "[1,11]\n",
-            "exceeded maximum recursion depth\n",
         ),
         (
             "def f(n): if n == 0 then (.b | [key, path, parent]) else f(n - 1 | select(true)) end; .a | f(3000)",
             "[\"b\",[\"a\",\"b\"],{\"b\":1}]\n",
-            "exceeded maximum recursion depth\n",
         ),
     ] {
         let stdin = "{\"a\":{\"b\":1}}\n";
@@ -357,24 +344,15 @@ fn an_extension_at_the_base_of_a_deep_recursion_answers_on_the_machine_8314() ->
             assert_eq!(decisions, ["taken"], "{arm:?}: {program}");
             assert_eq!(documents, ["document"], "{arm:?}: {program}");
         }
-        // Which of the shipped route's bounds refuses first depends on the build's native frames
-        // (a coverage build meets the native-stack floor, whose wording names no definition), so
-        // the refusal is pinned by its wording's common part.
-        let (out, err, code, ..) = run(&[], program, stdin, Arm::Off, dir.path())?;
-        assert_eq!((out.as_str(), code), ("", 5), "{program}: {err}");
-        assert!(
-            err.starts_with("jq: error (at <stdin>:1): ") && err.ends_with(refusal),
-            "{program}: {err}"
-        );
     }
     Ok(())
 }
 
-/// A program that hands on an output from past the shipped route's recursion ceiling and then
-/// gives its document back ends with the shipped route's refusal after the machine's output, where
-/// `=0` refuses before any: the rerun meets the ceiling before it reaches the outputs to skip.
-/// ADR-0032's #8314 amendment records this under "What remains"; the pin makes a change to it
-/// deliberate.
+/// A program that hands on an output from past the shipped route's recursion ceiling and then gives
+/// its document back ends with the shipped route's refusal after the machine's output, where the
+/// shipped route alone refuses before any (`run_jq_shipped`): the rerun meets the ceiling before it
+/// reaches the outputs to skip. ADR-0032's #8314 amendment records this under "What remains"; the
+/// pin makes a change to it deliberate.
 #[test]
 fn a_give_back_after_an_answer_past_the_ceiling_ends_with_the_refusal_8314() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -392,9 +370,6 @@ fn a_give_back_after_an_answer_past_the_ceiling_ends_with_the_refusal_8314() -> 
         assert_eq!(decisions, ["taken"], "{arm:?}");
         assert_eq!(documents, ["document", "given-back"], "{arm:?}");
     }
-    let (out, err, code, ..) = run(&[], program, stdin, Arm::Off, dir.path())?;
-    assert_eq!((out.as_str(), code), ("", 5), "{err}");
-    assert!(refused(&err), "{err}");
     Ok(())
 }
 
@@ -422,17 +397,49 @@ fn an_extension_beside_an_effect_or_label_numbering_is_declined_8314() -> Result
             "",
         ),
     ] {
-        for arm in [Arm::Machine, Arm::Off] {
-            let (out, err, code, decisions, _) = run(&[], program, stdin, arm, dir.path())?;
-            assert_eq!(
-                (out.as_str(), err.as_str(), code),
-                (want_out, want_err, 0),
-                "{arm:?}: {program}"
-            );
-            if arm == Arm::Machine {
-                assert_eq!(decisions, ["declined"], "{program}");
-            }
-        }
+        let (out, err, code, decisions, _) = run(&[], program, stdin, Arm::Machine, dir.path())?;
+        assert_eq!(
+            (out.as_str(), err.as_str(), code),
+            (want_out, want_err, 0),
+            "{program}"
+        );
+        assert_eq!(decisions, ["declined"], "{program}");
+    }
+    Ok(())
+}
+
+/// The deep rows on the shipped route alone (`run_jq_shipped`, the machine off), which runs a
+/// program the machine declines or gives back: the recursion is refused at the shipped route's
+/// ceiling, before any output, whichever of its bounds meets it first (a coverage build meets the
+/// native-stack floor, whose wording names no definition).
+#[test]
+fn the_deep_rows_are_refused_on_the_shipped_route_8314() -> Result<()> {
+    for (program, stdin) in [
+        (
+            "def f($n): if $n == 0 then [key, path] else f($n - 1) end; .a.b | f(100000)",
+            "{\"a\":{\"b\":1}}\n",
+        ),
+        (
+            "def f($n): if $n == 0 then [line, column] else f($n - 1) end; .a.b | f(100000)",
+            "{\"a\":{\"b\":1}}\n",
+        ),
+        (
+            "def f(n): if n == 0 then (.b | [key, path, parent]) else f(n - 1 | select(true)) end; .a | f(3000)",
+            "{\"a\":{\"b\":1}}\n",
+        ),
+        (
+            "def f($n): if $n == 0 then . else f($n - 1) end; \
+             (.[1][1][0] | f(100000) | key), (.[0] | tojson | f(1) | key)",
+            "[{\"a\":1},[2,[3]]]\n",
+        ),
+    ] {
+        let (out, err, code) = run_jq_shipped(&["-c", program], Some(stdin))?;
+        assert_eq!((out.as_str(), code), ("", 5), "{program}: {err}");
+        assert!(
+            err.starts_with("jq: error (at <stdin>:1): ")
+                && err.ends_with("exceeded maximum recursion depth\n"),
+            "{program}: {err}"
+        );
     }
     Ok(())
 }

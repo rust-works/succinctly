@@ -5,9 +5,12 @@
 //! shipped route collected the right slot's outputs first, which drained the queue before the left
 //! slot read any.
 //!
-//! Every expected output was captured from `/usr/bin/jq` (1.7.1, macOS arm64).
+//! Every expected output was captured from `/usr/bin/jq` (1.7.1, macOS arm64). A row without a
+//! recursive `def` runs on the shipped evaluators; wrapped in one, on the call machine. The wrapped
+//! rows also ran on the shipped evaluators with `SUCCINCTLY_CALL_MACHINE=0` until #7977 step 11
+//! retired that switch in jq mode; the library's entries have no input queue to read them with.
 
-use crate::{run_jq_full, run_jq_shipped};
+use crate::run_jq_full;
 
 const ABC: &str = "\"a\" \"b\" \"c\"";
 
@@ -65,14 +68,7 @@ fn wrapped(program: &str) -> String {
 #[test]
 fn test_two_inputs_slots_in_one_interpolation_answer_as_jq_8225() {
     for (program, expected) in ROWS {
-        // The shipped evaluators, with the call machine off.
-        let (out, err, code) = run_jq_shipped(&["-nc", program], Some(ABC)).unwrap();
-        assert_eq!(
-            (out.as_str(), code),
-            (*expected, 0),
-            "off: {program}: {err}"
-        );
-        // The default route, the call machine on for the recursive wrapper.
+        // The shipped evaluators, for a program without a recursive `def`.
         let (out, err, code) = run_jq_full(&["-nc", program], Some(ABC)).unwrap();
         assert_eq!((out.as_str(), code), (*expected, 0), "{program}: {err}");
         let wrapper = wrapped(program);
@@ -81,12 +77,6 @@ fn test_two_inputs_slots_in_one_interpolation_answer_as_jq_8225() {
             (out.as_str(), code),
             (*expected, 0),
             "machine: {wrapper}: {err}"
-        );
-        let (out, err, code) = run_jq_shipped(&["-nc", &wrapper], Some(ABC)).unwrap();
-        assert_eq!(
-            (out.as_str(), code),
-            (*expected, 0),
-            "off: {wrapper}: {err}"
         );
     }
 }
@@ -108,8 +98,6 @@ fn test_two_inputs_slots_over_a_document_answer_as_jq_8225() {
         ),
     ] {
         for wrapper in [program.to_string(), wrapped(program)] {
-            let (out, err, code) = run_jq_shipped(&["-c", &wrapper], Some(input)).unwrap();
-            assert_eq!((out.as_str(), code), (expected, 0), "off: {wrapper}: {err}");
             let (out, err, code) = run_jq_full(&["-c", &wrapper], Some(input)).unwrap();
             assert_eq!((out.as_str(), code), (expected, 0), "{wrapper}: {err}");
         }

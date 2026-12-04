@@ -19,9 +19,10 @@ output, not the program's compilation. The script reports the ratio and says PAS
 1.10; on a laptop that is a sanity check, not a timing claim (run it on the bench boxes, under the
 benchlock, for that).
 
-Give the same binary with `=0` as a control: the shipped route's own ratio is what a document
-costs outside the machine (reading it, routing it, printing it), which no change to the machine
-removes.
+A binary built before #7977 step 11 with `=0` is a control: the shipped route's own ratio is what a
+document costs outside the machine (reading it, routing it, printing it), which no change to the
+machine removes. Step 11 retired `SUCCINCTLY_CALL_MACHINE=0` in jq mode, so a later binary ignores it
+and runs the machine.
 
 `--bin LABEL=PATH[@VAR=VALUE]...` sets each `VAR` in that binary's environment, as `ladders.py`
 does. Repetitions are interleaved: each one runs every (binary, workload) pair in a freshly
@@ -30,10 +31,10 @@ with `SUCCINCTLY_CALL_MACHINE` on whose runs the machine did not take stops the 
 times would be the shipped route's. A binary's two outputs must be equal to each other and to the first binary's, or
 the script stops: a timing of a wrong answer means nothing.
 
-Give every `--bin` the switch explicitly (`@SUCCINCTLY_CALL_MACHINE=1` or `=0`), as #7961's rule
-asks: an arm without it is read as on, as `succinctly jq` reads it since #7977's step 6, and a
-binary built before step 6 runs with the machine off when the variable is unset, so the check
-above would stop the script on it.
+Give every `--bin` the switch explicitly (`@SUCCINCTLY_CALL_MACHINE=1`, or `=0` for a binary built
+before #7977 step 11), as #7961's rule asks: an arm without it is read as on, as `succinctly jq` reads
+it since #7977's step 6, and a binary built before step 6 runs with the machine off when the
+variable is unset, so the check above would stop the script on it.
 """
 import argparse
 import json
@@ -68,8 +69,9 @@ SWITCH = "SUCCINCTLY_CALL_MACHINE"
 
 
 def switched_on(env):
-    """Whether `env` (None: this process's) turns the machine on, as `succinctly jq` reads it: on
-    unless the variable is `0` (#7977 step 6 made it the default)."""
+    """Whether `env` (None: this process's) turns the machine on, as a `succinctly jq` built before
+    #7977 step 11 reads it: on unless the variable is `0` (#7977 step 6 made it the default). A later
+    binary keeps it on whatever the variable says; a run it takes passes the check either way."""
     return (env if env is not None else os.environ).get(SWITCH) != "0"
 
 

@@ -658,20 +658,243 @@ fn run_jq_full(args: &[&str], input: Option<&str>) -> Result<(String, String, i3
     Ok((stdout, stderr, exit_code))
 }
 
-/// [`run_jq_full`] on the shipped evaluators, with the call machine off
-/// (`SUCCINCTLY_CALL_MACHINE=0`): for a test that pins what they answer, or
-/// how they refuse, for a program with a recursive `def` the machine would
-/// take by default since #7977's step 6.
+/// [`run_jq_full`]'s answer from the shipped evaluators, for a test that pins what they answer, or
+/// how they refuse, for a program with a recursive `def` that the call machine takes by default.
+///
+/// The shipped evaluators still run such a program in yq mode, through the library's
+/// `jq::set_call_machine(false)`, `eval_lenient` and value entry, and where the machine declines or
+/// gives back a program that reads one of succinctly's extensions (ADR-0032). `succinctly jq`
+/// turned the machine off for `SUCCINCTLY_CALL_MACHINE=0` until #7977 step 11 retired that switch
+/// in jq mode, so these pins run the shipped evaluators through the library instead: this test
+/// binary runs itself again as a child process ([`shipped_evaluator_child`]), which turns the
+/// machine off for its process and evaluates the program as `succinctly jq` would, on a thread with
+/// the CLI's evaluation stack and stack budget. A child of its own keeps the switch, which is
+/// process-wide, away from the other tests, and keeps a crash a crash: a run that ends on a signal
+/// answers exit status -1 here, never 5.
+///
+/// It reads `-n`, `-c` and `-nc` and the program, which comes last, and `input` as one or more JSON
+/// documents; each document's error is reported as `succinctly jq` reports it (`jq: error (at
+/// <unknown>): ...` under `-n`, `jq: error (at <stdin>:N): ...` over input) and makes the exit
+/// status 5. It has no input queue (`input`, `inputs`).
 fn run_jq_shipped(args: &[&str], input: Option<&str>) -> Result<(String, String, i32)> {
-    let (output, exit_code) = spawn_jq_with_env(
-        args,
-        "SUCCINCTLY_CALL_MACHINE",
-        "0",
-        input.map(str::as_bytes),
+    let dir = tempfile::tempdir()?;
+    let answer = dir.path().join("answer.json");
+    let request = serde_json::json!({
+        "args": args,
+        "input": input,
+        "answer": answer.to_string_lossy(),
+    })
+    .to_string();
+    let output = Command::new(std::env::current_exe()?)
+        .args([
+            "shipped_evaluator_child",
+            "--exact",
+            "--ignored",
+            "--test-threads=1",
+            "--quiet",
+        ])
+        .env(SHIPPED_REQUEST_ENV, &request)
+        .stdin(Stdio::null())
+        .output()?;
+    if !output.status.success() {
+        // A signal, or a panic in the child: no answer was written.
+        return Ok((
+            String::new(),
+            format!(
+                "the shipped evaluators' child ended with {:?}: {}{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+            output.status.code().map_or(-1, |_| -2),
+        ));
+    }
+    let answer: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&answer)?)?;
+    // What the program wrote to stderr itself (`debug`, `stderr`), then the errors it was
+    // refused with, which `succinctly jq` reports as each document's run ends.
+    Ok((
+        answer["stdout"].as_str().unwrap_or_default().to_string(),
+        String::from_utf8_lossy(&output.stderr).into_owned()
+            + answer["stderr"].as_str().unwrap_or_default(),
+        i32::try_from(answer["exit"].as_i64().unwrap_or(-3)).unwrap_or(-3),
+    ))
+}
+
+/// The variable [`run_jq_shipped`] hands its request to [`shipped_evaluator_child`] in.
+const SHIPPED_REQUEST_ENV: &str = "SUCCINCTLY_TEST_SHIPPED_EVALUATOR_REQUEST";
+
+/// The stack `succinctly jq`'s evaluation thread runs on, and registers as its budget (the
+/// binary's `EVAL_STACK_SIZE`): 2 GiB with debug assertions, 256 MiB without.
+const SHIPPED_EVAL_STACK: usize = if cfg!(debug_assertions) {
+    2 * 1024 * 1024 * 1024
+} else {
+    256 * 1024 * 1024
+};
+
+/// [`run_jq_shipped`]'s child: run with no request it does nothing, so a run of the ignored tests
+/// passes it.
+#[test]
+#[ignore = "the child process run_jq_shipped starts"]
+fn shipped_evaluator_child() -> Result<()> {
+    let Ok(request) = std::env::var(SHIPPED_REQUEST_ENV) else {
+        return Ok(());
+    };
+    let request: serde_json::Value = serde_json::from_str(&request)?;
+    let args: Vec<String> = request["args"]
+        .as_array()
+        .map(|args| {
+            args.iter()
+                .filter_map(|arg| arg.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let (program, flags) = args.split_last().expect("a program");
+    let null_input = flags
+        .iter()
+        .any(|flag| flag.starts_with('-') && flag.contains('n'));
+    assert!(
+        flags
+            .iter()
+            .all(|flag| matches!(flag.as_str(), "-n" | "-c" | "-nc" | "-cn")),
+        "run_jq_shipped reads -n and -c only: {flags:?}"
+    );
+    let input = request["input"].as_str().map(String::from);
+    let program = program.clone();
+    succinctly::jq::set_call_machine(false);
+    let (stdout, stderr, exit) = std::thread::Builder::new()
+        .stack_size(SHIPPED_EVAL_STACK)
+        .spawn(move || {
+            succinctly::jq::with_stack_budget(SHIPPED_EVAL_STACK, || {
+                shipped_evaluate(&program, null_input, input.as_deref())
+            })
+        })?
+        .join()
+        .expect("the evaluation thread");
+    std::fs::write(
+        request["answer"].as_str().expect("an answer path"),
+        serde_json::json!({"stdout": stdout, "stderr": stderr, "exit": exit}).to_string(),
     )?;
-    let stdout = String::from_utf8(output.stdout)?;
-    let stderr = String::from_utf8(output.stderr)?;
-    Ok((stdout, stderr, exit_code))
+    Ok(())
+}
+
+/// [`shipped_evaluator_child`]'s evaluation: `program` over `null` (`-n`) or each document of
+/// `input`, through the generic evaluator's cursor entry, which `succinctly jq` runs a document
+/// through, with every output written compactly.
+fn shipped_evaluate(program: &str, null_input: bool, input: Option<&str>) -> (String, String, i32) {
+    use succinctly::jq::eval_generic::{eval_each_with_cursor_using, GenericResult};
+    use succinctly::jq::{
+        parse_program_with_extra_shadowable_defs_all, resolve_all_jq, JqSemantics, OwnedValue,
+        ParserMode,
+    };
+    use succinctly::json::JsonIndex;
+    // As `succinctly jq` prepares its filter: parsed in jq mode, every call resolved.
+    let mut expr = match parse_program_with_extra_shadowable_defs_all(
+        program,
+        ParserMode::Jq,
+        false,
+        &std::collections::BTreeSet::new(),
+    ) {
+        Ok(program) => program.expr,
+        Err(e) => return (String::new(), format!("jq: error: {e:?}\n"), 3),
+    };
+    let unresolved = resolve_all_jq(&mut expr);
+    if !unresolved.is_empty() {
+        return (String::new(), format!("jq: error: {unresolved:?}\n"), 3);
+    }
+    let mut documents: Vec<(String, String)> = Vec::new();
+    if null_input {
+        documents.push((String::from("null"), String::from("<unknown>")));
+    } else {
+        let text = input.unwrap_or_default();
+        let mut stream = serde_json::Deserializer::from_str(text).into_iter::<serde_json::Value>();
+        let mut start = 0;
+        while let Some(Ok(_)) = stream.next() {
+            let end = stream.byte_offset();
+            // jq's parser has read the whitespace after a value up to its line's end by the time
+            // the value runs, and counts that line: `{"a":1}\n` is at `<stdin>:1`, `[1]` at `:0`.
+            let rest = &text[end..];
+            let seen = rest
+                .find(|c: char| c == '\n' || !c.is_whitespace())
+                .filter(|&i| rest[i..].starts_with('\n'))
+                .map_or(end, |i| end + i + 1);
+            let line = text[..seen].matches('\n').count();
+            documents.push((
+                text[start..end].trim().to_string(),
+                format!("<stdin>:{line}"),
+            ));
+            start = end;
+        }
+    }
+    let (mut stdout, mut stderr, mut exit) = (String::new(), String::new(), 0);
+    for (document, at) in documents {
+        let bytes = document.as_bytes();
+        let index = JsonIndex::build(bytes);
+        // An error as `succinctly jq` reports it: its payload, a string as itself, any other value
+        // as its JSON after `(not a string)`.
+        let report = |error: succinctly::jq::EvalError| match error.payload() {
+            OwnedValue::String(text) => format!("jq: error (at {at}): {}\n", text.as_str()),
+            other => format!("jq: error (at {at}) (not a string): {}\n", other.to_json()),
+        };
+        let mut halted = None;
+        let control = eval_each_with_cursor_using::<JqSemantics, _>(
+            &expr,
+            index.root(bytes),
+            &mut |result| {
+                let values: Vec<Result<String, succinctly::jq::EvalError>> = match result {
+                    GenericResult::Error(e) => vec![Err(e)],
+                    GenericResult::Halt(code) => {
+                        halted = Some(code);
+                        return false;
+                    }
+                    GenericResult::Partial(values, control) => {
+                        let mut values: Vec<_> = values.iter().map(|v| Ok(v.to_json())).collect();
+                        match control {
+                            succinctly::jq::Control::Error(e) => values.push(Err(e)),
+                            succinctly::jq::Control::Halt(code) => halted = Some(code),
+                            succinctly::jq::Control::Break(_) => values.push(Err(
+                                succinctly::jq::EvalError::new(String::from("break")),
+                            )),
+                        }
+                        values
+                    }
+                    other => match other.collect_owned::<JqSemantics>() {
+                        Ok(values) => values.iter().map(|v| Ok(v.to_json())).collect(),
+                        Err(e) => vec![Err(e)],
+                    },
+                };
+                for value in values {
+                    match value {
+                        Ok(json) => {
+                            stdout.push_str(&json);
+                            stdout.push('\n');
+                        }
+                        Err(e) => {
+                            stderr.push_str(&report(e));
+                            exit = 5;
+                            return false;
+                        }
+                    }
+                }
+                halted.is_none()
+            },
+        );
+        match control {
+            Some(succinctly::jq::Control::Error(e)) => {
+                stderr.push_str(&report(e));
+                exit = 5;
+            }
+            Some(succinctly::jq::Control::Halt(code)) => halted = Some(code),
+            Some(succinctly::jq::Control::Break(_)) => {
+                stderr.push_str(&format!("jq: error (at {at}): break\n"));
+                exit = 5;
+            }
+            None => {}
+        }
+        if let Some(code) = halted {
+            return (stdout, stderr, code);
+        }
+    }
+    (stdout, stderr, exit)
 }
 
 /// Spawns `succinctly jq <args>`, writing `stdin_input` when `Some` -- the
@@ -32750,7 +32973,7 @@ fn test_settled_operand_keeps_jq_order_3296() -> Result<()> {
 /// and answers shallow. The same chain read inside `path()` or `|=` runs through
 /// the path-mode interpreter since #5223 and answers. Since #8314 the call machine
 /// runs the chain with `key` too, and answers it; the shipped route
-/// (`SUCCINCTLY_CALL_MACHINE=0`) still refuses it.
+/// ([`run_jq_shipped`]) still refuses it.
 #[test]
 fn test_argument_chain_refuses_on_the_path_routes_3262() -> Result<()> {
     let def = "def f(n): if n == 0 then .a else f(n - 1 | select(true)) end;";

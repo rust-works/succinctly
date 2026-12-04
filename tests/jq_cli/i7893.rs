@@ -24,7 +24,7 @@
 
 use anyhow::Result;
 
-use crate::run_jq_full;
+use crate::{run_jq_full, run_jq_shipped};
 
 /// The issue's def: it emits its own value after its recursive call's outputs.
 const AFTER: &str = "def f: if . > 0 then (. - 1 | f), . else . end;";
@@ -91,5 +91,22 @@ fn a_recursive_generator_over_an_input_answers_as_in_jq_7893() -> Result<()> {
     let program = format!("{AFTER} [f] | length");
     let (out, err, code) = run_jq_full(&["-c", &program], Some("2000\n"))?;
     assert_eq!((out.as_str(), err.as_str(), code), ("2001\n", "", 0));
+    Ok(())
+}
+
+/// The rows on the shipped evaluators (`run_jq_shipped`, the machine off), which still run them in
+/// yq mode, through the library's `set_call_machine(false)`, `eval_lenient` and value entry, and
+/// for an extension program the machine declines or gives back, with #7856's output check that
+/// #7893 made linear: kept by #7977 step 11.
+#[test]
+fn a_recursive_generators_outputs_answer_on_the_shipped_evaluators_7893() -> Result<()> {
+    for (program, want) in cases() {
+        let (out, err, code) = run_jq_shipped(&["-nc", &program], None)?;
+        assert_eq!(
+            (out.as_str(), err.as_str(), code),
+            (want, "", 0),
+            "{program}"
+        );
+    }
     Ok(())
 }

@@ -4,13 +4,17 @@ only, never a laptop; one invocation per benchlock hold. It stops at a time budg
 from its state file.
 
   python3 scripts/call_machine/ladders.py \
-      --bin off=bin/s@SUCCINCTLY_CALL_MACHINE=0 --bin offA=bin/sA@SUCCINCTLY_CALL_MACHINE=0 \
-      --bin on=bin/s@SUCCINCTLY_CALL_MACHINE=1 --jq jq171=PATH --aa off,offA \
+      --bin base=bin/s0 --bin baseA=bin/s0A --bin new=bin/s1 --jq jq171=PATH --aa base,baseA \
       --state results/timing.jsonl --batch b01 --budget 780 [--reps 5] [--cachegrind --cell-cap 1800]
 
-`--bin LABEL=PATH[@VAR=VALUE]...` sets each `VAR` in that binary's environment, so one binary is
-measured with the switch set in both arms at equal length (`=1` against `=0`, never present
-against absent: the environment's size moves the initial stack, #7961). `--aa` names the A/A pair.
+`--bin LABEL=PATH[@VAR=VALUE]...` sets each `VAR` in that binary's environment. Give every arm the
+same variables at equal length (never present against absent: the environment's size moves the
+initial stack, #7961). `--aa` names the A/A pair.
+
+The shipped route as an arm: `SUCCINCTLY_CALL_MACHINE=0` turned the machine off in one binary
+(#7961) until #7977 step 11 retired it in jq mode; a binary built after step 11 ignores it in jq
+mode. Time the shipped route with a binary built before step 11 (`@SUCCINCTLY_CALL_MACHINE=0`), or
+against a base commit's binary.
 
 Exit status: 0 every cell done; 3 cells remain (budget reached); 4 the batch failed the A/A gate
 (its rows are kept, marked, and re-run by the next invocation, at most twice per cell).

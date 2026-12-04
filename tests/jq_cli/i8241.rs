@@ -85,7 +85,7 @@ fn a_collected_path_walk_with_no_end_is_refused_by_the_collected_bound_8241() ->
 /// 200 keys, charged 1 + 2 + ... + 136 = 9316 entries. A walk whose paths are 64 keys or shorter
 /// is charged nothing. The closure calls a `def`, so `paths` runs on the machine: a bare
 /// `[paths]` is one native leaf since #8248, which the existing evaluator builds outside this
-/// bound, as `SUCCINCTLY_CALL_MACHINE=0` does.
+/// bound, as the shipped route does.
 #[test]
 fn the_collected_bound_falls_where_the_charge_says_8241() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -111,7 +111,7 @@ fn the_collected_bound_falls_where_the_charge_says_8241() -> Result<()> {
 /// A collector an error, a `?` or a `break` leaves gives its charge back, so a loop of them holds
 /// one collection's charge, not the sum: each array of 100 entries is charged 36 against a bound
 /// of 50, where two charges held at once would be refused. Each row answers as jq 1.7.1 does
-/// (and `SUCCINCTLY_CALL_MACHINE=0`); the review of PR #8260 found each refused before the fix.
+/// (and the shipped route); the review of PR #8260 found each refused before the fix.
 #[test]
 fn a_collector_left_by_an_error_or_a_break_gives_its_charge_back_8241() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -149,8 +149,8 @@ fn a_collector_left_by_an_error_or_a_break_gives_its_charge_back_8241() -> Resul
 }
 
 /// A `?`, a `try` or a label around the walk inside the collector does not hide it from the bound
-/// (the review of PR #8260 found each grew past 3 GB, where `SUCCINCTLY_CALL_MACHINE=0` refuses it
-/// at its `recurse` node cap). And 20,000 collectors open at once, each charged one array, answer
+/// (the review of PR #8260 found each grew past 3 GB, where the shipped route refuses it at its
+/// `recurse` node cap). And 20,000 collectors open at once, each charged one array, answer
 /// as jq 1.7.1 does (`2`): the bookkeeping is O(1) per collector.
 #[test]
 fn a_walk_under_a_try_or_a_label_is_charged_8241() -> Result<()> {

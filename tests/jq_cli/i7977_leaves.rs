@@ -1,25 +1,19 @@
-//! #7977 step 3: the call machine's leaves that collect `.[]` and `range(n)`, with
-//! `SUCCINCTLY_CALL_MACHINE=1`. Each row is checked against the run with the switch off, and
-//! against the decision log, so a row the machine declined cannot pass.
+//! #7977 step 3: the call machine's leaves that collect `.[]` and `range(n)`. Each row is checked
+//! against the shipped evaluators (`run_jq_shipped`, the machine off), and against the decision
+//! log, so a row the machine declined cannot pass.
 
 use std::path::Path;
 use std::process::Command;
 
 use anyhow::Result;
 
-use crate::{spawn_with_signal_retry, succinctly_bin};
+use crate::{run_jq_shipped, spawn_with_signal_retry, succinctly_bin};
 
-const SWITCH: &str = "SUCCINCTLY_CALL_MACHINE";
 const LOG: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_LOG";
 
 /// `(stdout, stderr, exit, decisions)` of `succinctly jq -c <filter>` over `stdin` (`-n` when
-/// none), with the switch on when `on`. `decisions` holds the decision log's routing lines.
-fn run(
-    filter: &str,
-    stdin: Option<&str>,
-    on: bool,
-    dir: &Path,
-) -> Result<(String, String, i32, String)> {
+/// none). `decisions` holds the decision log's routing lines.
+fn run(filter: &str, stdin: Option<&str>, dir: &Path) -> Result<(String, String, i32, String)> {
     let log = dir.join("decisions.log");
     let (output, exit) = spawn_with_signal_retry(
         || {
@@ -29,11 +23,6 @@ fn run(
                 .arg("jq")
                 .arg(if stdin.is_some() { "-c" } else { "-nc" });
             command.arg(filter).env(LOG, &log);
-            if on {
-                command.env(SWITCH, "1");
-            } else {
-                command.env(SWITCH, "0");
-            }
             command
         },
         stdin.map(str::as_bytes),
@@ -51,33 +40,30 @@ fn run(
     ))
 }
 
-/// `filter` is taken by the machine and answers `(stdout, stderr, exit)`, as it does with the
-/// switch off.
+/// `filter` is taken by the machine and answers `(stdout, stderr, exit)`, as the shipped
+/// evaluators answer it.
 fn assert_as_shipped(
     filter: &str,
     stdin: Option<&str>,
     want: (&str, &str, i32),
     dir: &Path,
 ) -> Result<()> {
-    let (stdout, stderr, exit, decisions) = run(filter, stdin, true, dir)?;
+    let (stdout, stderr, exit, decisions) = run(filter, stdin, dir)?;
     assert_eq!(decisions, "taken\n", "{filter}");
+    assert_eq!((stdout.as_str(), stderr.as_str(), exit), want, "{filter}");
+    let flags = if stdin.is_some() { "-c" } else { "-nc" };
+    let (stdout, stderr, exit) = run_jq_shipped(&[flags, filter], stdin)?;
     assert_eq!(
         (stdout.as_str(), stderr.as_str(), exit),
         want,
-        "on: {filter}"
-    );
-    let (stdout, stderr, exit, _) = run(filter, stdin, false, dir)?;
-    assert_eq!(
-        (stdout.as_str(), stderr.as_str(), exit),
-        want,
-        "off: {filter}"
+        "shipped: {filter}"
     );
     Ok(())
 }
 
 /// A leaf's `range` is the path-mode interpreter's, which keeps the shipped `MAX_RANGE_TOTAL`
-/// cap (#5292) with the shipped wording: 2^24 numbers answer, and one more is refused, as with
-/// the switch off. jq 1.7.1 has no such cap.
+/// cap (#5292) with the shipped wording: 2^24 numbers answer, and one more is refused, as on the
+/// shipped evaluators. jq 1.7.1 has no such cap.
 #[test]
 fn a_leafs_range_keeps_the_shipped_cap_7977() -> Result<()> {
     let dir = tempfile::tempdir()?;

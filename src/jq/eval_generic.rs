@@ -16437,8 +16437,8 @@ fn machine_over_yq<S: EvalSemantics, C: DocumentCursor>(
 /// [`machine_over`] collected, as [`path_mode_collect`] collects a run over an owned input: the
 /// nodes as cursors while every output is one, else every output owned.
 ///
-/// A run the machine gave back (#8314) is the shipped route's, as `SUCCINCTLY_CALL_MACHINE=0`
-/// runs it.
+/// A run the machine gave back (#8314) is the shipped route's, as a program the machine does not
+/// take runs.
 pub(crate) fn machine_over_collect<C: DocumentCursor>(
     expr: &Expr,
     cursor: C,

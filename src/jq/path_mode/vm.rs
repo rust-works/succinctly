@@ -39,9 +39,9 @@
 //! where it takes all their outputs itself, under a `[...]` or in a `reduce` (#7977 step 3), so
 //! `[range(1e6)]` is built in one pass and `first(.[])` still stops after one element.
 //!
-//! The machine is on unless a caller turns it off ([`super::set_call_machine`]; the CLI does for
-//! `SUCCINCTLY_CALL_MACHINE=0`, #7977 step 6, #7961; the library's default since #8315). Off,
-//! [`decide`] is never asked and nothing here runs.
+//! The machine is on unless a caller turns it off ([`super::set_call_machine`]; on in the CLI
+//! since #7977 step 6, and always in jq mode since step 11; the library's default since #8315).
+//! Off, [`decide`] is never asked and nothing here runs.
 //!
 //! A program is compiled once, by [`decide`], and the [`Compiled`] code it answers is what [`run`]
 //! runs. The code owns what it holds and nothing in it changes as it runs, so a run whose route is
@@ -3309,7 +3309,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                     return self.doc_leaf(k, node, pc);
                 } else if leaf.path && !self.switched()? {
                     // A native path builtin over a node runs on the shipped evaluator over the
-                    // node (#8296), which builds what it reads as `SUCCINCTLY_CALL_MACHINE=0`
+                    // node (#8296), which builds what it reads as the shipped route
                     // does; promoted first, the bridge wrote the value out and indexed it again.
                     return self.doc_leaf(k, node, pc);
                 } else if leaf.native || leaf.slices || self.switched()? {
@@ -3458,7 +3458,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
     /// node through the index ([`DocNodes::eval`]), its free variables bound around it, promoted
     /// first ([`Vm::promote_vars`]). Its outputs are nodes where it answers nodes, and are taken
     /// up as an `Interp` leaf's are. A native path leaf runs here too (#8296), as
-    /// `SUCCINCTLY_CALL_MACHINE=0` runs it over the node: one that builds from its input with the
+    /// the shipped route runs it over the node: one that builds from its input with the
     /// run's memo set aside ([`DocNodes::eval_alone`], [`compile::LeafCode::path`]).
     #[cold]
     #[inline(never)]
@@ -3523,7 +3523,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
 
     /// A leaf that reads one of succinctly's extensions ([`compile::LeafCode::ext`], #8314): the
     /// shipped evaluator runs it over its input, a node of the document, as
-    /// `SUCCINCTLY_CALL_MACHINE=0` runs it, and answers `key`, `path`, `parent`, `line` and the
+    /// the shipped route runs it, and answers `key`, `path`, `parent`, `line` and the
     /// rest from where the node stands. Its free variables are bound by value, as a regex leaf's
     /// are ([`Self::doc_leaf`]).
     ///
@@ -3895,7 +3895,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
     ///
     /// What such a leaf collects (`[paths]`, `[tostream]`) never goes through `APPEND`, so it is
     /// not charged to [`Limits::collected`] (#8241): the existing evaluator builds it, under its
-    /// own bounds and the memory limit, as `SUCCINCTLY_CALL_MACHINE=0` does. A collector of the
+    /// own bounds and the memory limit, as the shipped route does. A collector of the
     /// machine's that takes the leaf's array is charged for it as for any other.
     #[inline(never)]
     fn native_leaf(
@@ -4769,8 +4769,8 @@ pub(super) fn alternation_slot_names(program: &Expr) -> Vec<String> {
 
 /// Whether the machine is on for this process ([`set_switched_on`]): on unless a caller turns it
 /// off, in the library since #8315 as in the CLI since #7977 step 6. The library reads no
-/// environment: the CLI turns it off for `SUCCINCTLY_CALL_MACHINE=0` (`jq_runner/call_machine.rs`,
-/// #7961).
+/// environment, and since #7977 step 11 the CLI keeps it on in jq mode
+/// (`jq_runner/call_machine.rs`; `SUCCINCTLY_CALL_MACHINE=0` turned it off from #7961 to step 11).
 static ON: AtomicBool = AtomicBool::new(true);
 
 /// Whether the machine is on. Everything that could hand a program to the machine asks this

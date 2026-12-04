@@ -5,9 +5,10 @@
 //! are materialized as before.
 //!
 //! Each row's expected output was captured from `/usr/bin/jq` (1.7.1, macOS arm64) with `-c` over
-//! [`document`]'s text. Each is checked with the switch unset, against the document log
-//! (`SUCCINCTLY_DEBUG_CALL_MACHINE_DOCUMENT_LOG`, one `document` line per run over a document),
-//! and with it off.
+//! [`document`]'s text. Each is checked against the document log
+//! (`SUCCINCTLY_DEBUG_CALL_MACHINE_DOCUMENT_LOG`, one `document` line per run over a document). The
+//! rows' `SUCCINCTLY_CALL_MACHINE=0` arms, which compared the shipped route with the machine, went
+//! with #7977 step 11, which retired the switch in jq mode.
 
 use std::path::Path;
 use std::process::Command;
@@ -37,9 +38,8 @@ fn document() -> String {
     format!(r#"{{"users":[{}],"meta":{{"k":"v"}}}}"#, users.join(",")) + "\n"
 }
 
-/// `(stdout, stderr, exit, runs over a document)` of `succinctly jq -c <filter> <file>`, with the
-/// switch unset (`off: false`) or `=0`.
-fn run(filter: &str, file: &Path, off: bool, dir: &Path) -> Result<(String, String, i32, usize)> {
+/// `(stdout, stderr, exit, runs over a document)` of `succinctly jq -c <filter> <file>`.
+fn run(filter: &str, file: &Path, dir: &Path) -> Result<(String, String, i32, usize)> {
     let log = dir.join("documents.log");
     let (output, exit) = spawn_with_signal_retry(
         || {
@@ -52,11 +52,6 @@ fn run(filter: &str, file: &Path, off: bool, dir: &Path) -> Result<(String, Stri
                 .arg(file)
                 .env("LC_ALL", "C")
                 .env(DOCUMENT_LOG, &log);
-            if off {
-                command.env(SWITCH, "0");
-            } else {
-                command.env_remove(SWITCH);
-            }
             command
         },
         None,
@@ -77,8 +72,8 @@ fn run(filter: &str, file: &Path, off: bool, dir: &Path) -> Result<(String, Stri
 const F: &str = "def f($n): if $n <= 0 then . else f($n - 1) end; ";
 const S: &str = r#"def s: if type == "object" then (.id // 0) elif type == "array" then (map(s) | add) else 0 end; "#;
 
-/// Every row reads the document through its index on the machine, answers as jq 1.7.1 does, and
-/// answers the same with the switch off. Between them the rows hand the machine's own
+/// Every row reads the document through its index on the machine, and answers as jq 1.7.1 does.
+/// Between them the rows hand the machine's own
 /// instructions a node: a jump (`select(.flag)`), a destructuring index, an object constructor,
 /// an operator, an error payload, `setpath`'s input, a computed index and its optional form, an
 /// accumulator, `.[]?` over scalars, a leaf reading a variable that holds a node, a regex leaf,
@@ -146,20 +141,13 @@ fn a_routed_program_reads_a_large_document_through_its_index_7977() -> Result<()
         ),
     ];
     for (program, want) in rows {
-        let (out, err, code, runs) = run(program, &file, false, dir.path())?;
+        let (out, err, code, runs) = run(program, &file, dir.path())?;
         assert_eq!(
             (out.as_str(), err.as_str(), code),
             (*want, "", 0),
             "{program}"
         );
         assert_eq!(runs, 1, "not run over the document: {program}");
-        let (out, err, code, runs) = run(program, &file, true, dir.path())?;
-        assert_eq!(
-            (out.as_str(), err.as_str(), code),
-            (*want, "", 0),
-            "off: {program}"
-        );
-        assert_eq!(runs, 0, "off: {program}");
     }
     Ok(())
 }
@@ -185,7 +173,7 @@ fn a_path_form_or_a_small_document_is_materialized_7977() -> Result<()> {
         ),
         (format!("{S}.users | s"), &small, "3\n"),
     ] {
-        let (out, err, code, runs) = run(&program, file, false, dir.path())?;
+        let (out, err, code, runs) = run(&program, file, dir.path())?;
         assert_eq!(
             (out.as_str(), err.as_str(), code),
             (want, "", 0),
@@ -206,14 +194,9 @@ fn an_optional_iterate_over_an_undecodable_scalar_raises_7977() -> Result<()> {
     let doc = document().replacen("\"n\":1.0", "\"n\":[tru]", 1);
     std::fs::write(&file, doc)?;
     let program = format!("{F}[.users[0][] | f(0) | .[]? | .[]?] | length");
-    let on = run(&program, &file, false, dir.path())?;
-    let off = run(&program, &file, true, dir.path())?;
-    assert_eq!(on.2, 5, "{on:?}");
+    let on = run(&program, &file, dir.path())?;
+    assert_eq!((on.0.as_str(), on.2), ("", 5), "{on:?}");
     assert!(on.1.contains("Invalid literal"), "{on:?}");
-    assert_eq!(
-        (on.0.as_str(), on.1.as_str(), on.2),
-        (off.0.as_str(), off.1.as_str(), off.2)
-    );
     assert_eq!(on.3, 1);
     Ok(())
 }
@@ -273,7 +256,7 @@ fn a_node_read_many_times_is_held_once_7977() -> Result<()> {
             ("3000\n", "", 0),
             "{program}"
         );
-        let (.., runs) = run(&program, &file, false, dir.path())?;
+        let (.., runs) = run(&program, &file, dir.path())?;
         assert_eq!(runs, 1, "not run over the document: {program}");
     }
     Ok(())
@@ -289,7 +272,7 @@ fn a_promoted_malformed_value_is_rejected_7977() -> Result<()> {
     let numbers: Vec<String> = (0..5000).map(|i| i.to_string()).collect();
     std::fs::write(&file, format!("[{},[1 2],3]\n", numbers.join(",")))?;
     let program = "def d($n): if $n <= 0 then . else d($n - 1) end; [.[] | d(0)] | length";
-    let (out, err, code, runs) = run(program, &file, false, dir.path())?;
+    let (out, err, code, runs) = run(program, &file, dir.path())?;
     assert_eq!(
         (out.as_str(), err.as_str(), code),
         (
@@ -299,8 +282,6 @@ fn a_promoted_malformed_value_is_rejected_7977() -> Result<()> {
         )
     );
     assert_eq!(runs, 1);
-    let (out, _, code, _) = run(program, &file, true, dir.path())?;
-    assert_eq!((out.as_str(), code), ("5002\n", 0));
     Ok(())
 }
 
@@ -329,7 +310,7 @@ fn a_chain_collected_level_by_level_is_held_once_7977() -> Result<()> {
             ("120\n", "", 0),
             "{program}"
         );
-        let (.., runs) = run(program, &file, false, dir.path())?;
+        let (.., runs) = run(program, &file, dir.path())?;
         assert_eq!(runs, 1, "not run over the document: {program}");
     }
     Ok(())
@@ -349,7 +330,7 @@ fn a_slice_of_a_node_shares_its_elements_7977() -> Result<()> {
                    [range(3000) as $i | .c[1:5000] | d(0)] | map(length) | add";
     let (out, err, code) = run_limited(program, &file, "100000000")?;
     assert_eq!((out.as_str(), err.as_str(), code), ("14997000\n", "", 0));
-    let (.., runs) = run(program, &file, false, dir.path())?;
+    let (.., runs) = run(program, &file, dir.path())?;
     assert_eq!(runs, 1, "not run over the document");
     Ok(())
 }
@@ -358,7 +339,7 @@ fn a_slice_of_a_node_shares_its_elements_7977() -> Result<()> {
 /// of it once, and reads every node as its value from then on (#8251's review): a loop reversing
 /// the same 5,000-number array is answered as before. Over a document that also holds a malformed
 /// value elsewhere the switch finds the root does not decode and the run stays lazy, so one pass
-/// and five answer as `SUCCINCTLY_CALL_MACHINE=0` does: whether a run rejects never depends on how
+/// and five answer as the shipped route does: whether a run rejects never depends on how
 /// many times it loops.
 #[test]
 fn a_part_read_again_and_again_materializes_the_document_7977() -> Result<()> {
@@ -378,33 +359,26 @@ fn a_part_read_again_and_again_materializes_the_document_7977() -> Result<()> {
                  [range(5) as $i | .c | reverse | d(0)] | map(.[0]) | add";
     let once = "def d($n): if $n <= 0 then . else d($n - 1) end; \
                 [range(1) as $i | .c | reverse | d(0)] | map(.[0]) | add";
-    let (out, err, code, runs) = run(loop5, &good, false, dir.path())?;
+    let (out, err, code, runs) = run(loop5, &good, dir.path())?;
     assert_eq!((out.as_str(), err.as_str(), code), ("24995\n", "", 0));
     assert_eq!(runs, 1, "not run over the document");
     for (program, want) in [(loop5, "24995\n"), (once, "4999\n")] {
-        let on = run(program, &bad, false, dir.path())?;
-        let off = run(program, &bad, true, dir.path())?;
+        let on = run(program, &bad, dir.path())?;
         assert_eq!(
             (on.0.as_str(), on.1.as_str(), on.2),
             (want, "", 0),
             "{program}"
         );
-        assert_eq!((on.0, on.1, on.2), (off.0, off.1, off.2), "{program}");
     }
     Ok(())
 }
 
-/// `succinctly jq -c <args...>` (stdout, stderr, exit), with the switch unset or `=0`.
-fn run_args(args: &[&str], off: bool) -> Result<(String, String, i32)> {
+/// `succinctly jq -c <args...>` (stdout, stderr, exit).
+fn run_args(args: &[&str]) -> Result<(String, String, i32)> {
     let (output, exit) = spawn_with_signal_retry(
         || {
             let mut command = Command::new(succinctly_bin());
             command.arg("jq").arg("-c").args(args).env("LC_ALL", "C");
-            if off {
-                command.env(SWITCH, "0");
-            } else {
-                command.env_remove(SWITCH);
-            }
             command
         },
         None,
@@ -419,7 +393,7 @@ fn run_args(args: &[&str], off: bool) -> Result<(String, String, i32)> {
 /// The switch never raises (#8251's review): over a document with a malformed value the program
 /// never reads, a run that passes the budget printed part of its answer and then the parse error
 /// (64 of 3,000 ids; 20,000 of 30,000 numbers; 12,000 of 18,000 over `--slurp`), depending on how
-/// far it got. It now answers in full, as `SUCCINCTLY_CALL_MACHINE=0` does. jq 1.7.1 rejects each
+/// far it got. It now answers in full, as the shipped route does. jq 1.7.1 rejects each
 /// document before running (`docs/compliance/jq/limitations.md`).
 #[test]
 fn the_switch_over_a_malformed_document_never_raises_7977() -> Result<()> {
@@ -467,23 +441,21 @@ fn the_switch_over_a_malformed_document_never_raises_7977() -> Result<()> {
         (vec![p_sw1.as_str(), sw1], thrice),
         (vec!["--slurp", p_slurp.as_str(), big, bad], slurped),
     ] {
-        let on = run_args(&args, false)?;
+        let on = run_args(&args)?;
         assert_eq!(
             (on.0.as_str(), on.1.as_str(), on.2),
             (want.as_str(), "", 0),
             "{args:?}"
         );
-        let off = run_args(&args, true)?;
-        assert_eq!((on.0, on.1, on.2), (off.0, off.1, off.2), "{args:?}");
     }
     Ok(())
 }
 
 /// A run that stays lazy on a document that does not decode copies what it reads as the shipped
 /// route does (#8251's review): over 20,000 records and a malformed member the program never
-/// reads, copying each record answers as `SUCCINCTLY_CALL_MACHINE=0` does. The memo kept
-/// registering every record before, scanned per copy: 8.2G instructions, 4x per doubling, where
-/// `=0` takes 0.3G.
+/// reads, copying each record answers as the shipped route does. The memo kept registering every
+/// record before, scanned per copy: 8.2G instructions, 4x per doubling, where the shipped route
+/// took 0.3G.
 #[test]
 fn a_lazy_run_over_a_malformed_document_copies_as_the_shipped_route_8251() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -500,11 +472,9 @@ fn a_lazy_run_over_a_malformed_document_copies_as_the_shipped_route_8251() -> Re
     )?;
     let program =
         "def d($n): if $n <= 0 then . else d($n - 1) end; [.users[] | d(0) | . + {}] | length";
-    let (out, err, code, runs) = run(program, &file, false, dir.path())?;
+    let (out, err, code, runs) = run(program, &file, dir.path())?;
     assert_eq!((out.as_str(), err.as_str(), code), ("20000\n", "", 0));
     assert_eq!(runs, 1, "not run over the document");
-    let off = run(program, &file, true, dir.path())?;
-    assert_eq!((off.0.as_str(), off.2), ("20000\n", 0));
     Ok(())
 }
 
@@ -537,31 +507,35 @@ fn run_logged(filter: &str, file: &Path, dir: &Path) -> Result<(String, Vec<Stri
 }
 
 /// A run that reads a share of the document through its index materializes it and runs as the
-/// materializing machine does (#8251's review, `READ_PERMILLE`): a walk of every node switches
-/// (the document log says `switched`), and the acceptance walk, which reads two nodes, and a
-/// `first` down the records, which reads a few, do not. Each answers as
-/// `SUCCINCTLY_CALL_MACHINE=0` does.
+/// materializing machine does (#8251's review, `READ_PERMILLE`): a walk of every node switches (the
+/// document log says `switched`), and the acceptance walk, which reads two nodes, and a `first`
+/// down the records, which reads a few, do not. Each answers as jq 1.7.1 does (captured from
+/// `/usr/bin/jq` over [`document`]).
 #[test]
 fn a_walk_of_every_node_switches_and_a_sparse_one_does_not_8251() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let file = dir.path().join("users.json");
     std::fs::write(&file, document())?;
-    for (program, switches) in [
+    for (program, switches, want) in [
         (
             r#"def s: if type == "object" or type == "array" then ([.[] | s] | add) // 0 elif type == "number" then . else 1 end; s"#,
             true,
+            "39999999999999680000000\n",
         ),
         (
             r#"def s: if type == "object" then (.id // 0) elif type == "array" then (map(s) | add) else 0 end; .users | s"#,
             true,
+            "79800\n",
         ),
         (
             r#"def s: if type == "object" then (.id // 0) elif type == "array" then (map(s) | add) else 0 end; s"#,
             false,
+            "0\n",
         ),
         (
             r#"def f: if type == "array" then first(.[] | f) elif type == "object" then (.users // .) | (if type == "array" then f else . end) else . end; f | .id"#,
             false,
+            "0\n",
         ),
     ] {
         let (out, log) = run_logged(program, &file, dir.path())?;
@@ -571,8 +545,7 @@ fn a_walk_of_every_node_switches_and_a_sparse_one_does_not_8251() -> Result<()> 
             "{program}"
         );
         assert_eq!(log.iter().any(|l| l == "switched"), switches, "{program}");
-        let off = run(program, &file, true, dir.path())?;
-        assert_eq!(out, off.0, "{program}");
+        assert_eq!(out, want, "{program}");
     }
     Ok(())
 }

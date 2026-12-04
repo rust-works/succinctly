@@ -11,7 +11,7 @@ Every environment variable succinctly reads, what it accepts, and what it change
 | [`SUCCINCTLY_SIMD`](#succinctly_simd)                     | Library (YAML, JSON indexing, x86_64) | `scalar`/`sse2`/`sse4.2`/`avx2` | Best detected level           |
 | [`SUCCINCTLY_SVE2`](#succinctly_sve2)                     | Library (JSON indexing, ARM)          | Exactly `1`                     | NEON kernels                  |
 | [`SUCCINCTLY_PRESERVE_INPUT`](#succinctly_preserve_input) | `succinctly jq`                       | `1` or `true`                   | jq-compatible formatting      |
-| [`SUCCINCTLY_CALL_MACHINE`](#succinctly_call_machine)     | `succinctly jq`                       | `0` turns it off                | Call machine on               |
+| [`SUCCINCTLY_CALL_MACHINE`](#succinctly_call_machine)     | `succinctly yq`                       | `0` turns it off                | Call machine on               |
 | [`NO_COLOR`](#no_color)                                   | `succinctly jq`, `succinctly yq`      | Any non-empty value             | Color if stdout is a terminal |
 | [`JQ_COLORS`](#jq_colors)                                 | `succinctly jq`                       | Eight `:`-separated SGR fields  | Built-in color scheme         |
 | [`JQ_LIBRARY_PATH`](#jq_library_path)                     | `succinctly jq`                       | `:`-separated directories       | `-L` paths, else defaults     |
@@ -224,30 +224,27 @@ See [CLI Guide → Output Formatting](../guides/cli.md#output-formatting) for wh
 
 ### `SUCCINCTLY_CALL_MACHINE`
 
-`succinctly jq` runs a program that holds a recursive `def` on a call machine (ADR-0032, #7977), which keeps its
-calls and backtracking points on stacks of its own on the heap, as jq 1.7.1 does, instead of on the native stack.
-It is on by default; `SUCCINCTLY_CALL_MACHINE=0` turns it off for the run, and any other value, empty included,
-leaves it on. It is read once, when the run starts.
+`succinctly jq` and `succinctly yq` run a program that holds a recursive `def` on a call machine (ADR-0032,
+#7977), which keeps its calls and backtracking points on stacks of its own on the heap, as jq 1.7.1 does, instead
+of on the native stack.
 
-With it off, such a program runs on the shipped evaluators, which recurse natively: a recursion past a few
-thousand levels is refused with `exceeded maximum recursion depth` where jq answers, and some recursive shapes cost
-more time than in jq. Both routes give jq's answers within their limits; the differences are recorded in
+In `succinctly jq` the machine is always on: `SUCCINCTLY_CALL_MACHINE=0` turned it off from #7977's step 6 until
+step 11, which retired it there, and a jq-mode run now ignores the variable. A jq program with no recursive `def`,
+or one the machine declines (a program that reads succinctly's own extensions in some shapes, ADR-0032's #8314
+amendment), runs on the shipped evaluators, which recurse natively: a recursion past a few thousand levels is
+refused with `exceeded maximum recursion depth` where jq answers. The differences are recorded in
 [docs/compliance/jq/limitations.md](../compliance/jq/limitations.md) ("Recursive `def`s" and "The call machine's
-bounds"). The switch exists to measure the two routes against each other with one binary (#7961), and as a way
-back while the machine is new.
+bounds"). `src/jq/path_mode/vm/compile.rs` decides what the machine declines (`declined_anywhere`,
+`Compiler::leaf`).
 
-`succinctly yq` never runs the machine, and a jq program with no recursive `def`, or one the machine does not run
-yet, runs on the shipped evaluators whatever the variable says. The machine declines a program using a form it does
-not run, among them some builtins, such as `sort_by`, `group_by`, `unique` and `min_by`. Since #7977's steps 7 and 8
-it runs `?//`, `last(f)`, the regex builtins, `input`, `inputs`, `input_line_number`, a call inside an object
-constructor, a string interpolation or an index (`.[f]`), the path forms (`path`, `paths`, `getpath`, `del`, `pick`,
-`tostream`), assignments, `walk`, `with_entries` and `INDEX`. The list is not exhaustive:
-`src/jq/path_mode/vm/compile.rs` decides (`declined_anywhere`, `Compiler::leaf`).
+In `succinctly yq` the machine runs a yq-mode program whose output keeps nothing of a YAML document but its values
+(`-o json` without `-i`, #7977 step 10); `SUCCINCTLY_CALL_MACHINE=0` turns it off there, and any other value, empty
+included, leaves it on. It is read once, when the run starts.
 
 ```bash
 succinctly jq -n 'def f($n): if $n == 0 then 0 else 1 + f($n - 1) end; f(1000000)'   # 1000000
 SUCCINCTLY_CALL_MACHINE=0 succinctly jq -n \
-  'def f($n): if $n == 0 then 0 else 1 + f($n - 1) end; f(1000000)'                 # exceeded maximum recursion depth
+  'def f($n): if $n == 0 then 0 else 1 + f($n - 1) end; f(1000000)'                 # 1000000 too: jq mode ignores it
 ```
 
 ### `NO_COLOR`
