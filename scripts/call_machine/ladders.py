@@ -38,6 +38,16 @@ AS_CAP = 8 << 30
 AA_LIMIT = 0.015
 
 
+def shipped_arm_is_the_machine(path, env):
+    """Whether `path` under `env` (which sets `SUCCINCTLY_CALL_MACHINE=0`) still runs a recursive
+    jq program on the call machine, per its decision log."""
+    with tempfile.NamedTemporaryFile(prefix="ladders-switch-") as log:
+        run_env = dict(env, SUCCINCTLY_DEBUG_CALL_MACHINE_LOG=log.name)
+        subprocess.run([path, "jq", "-n", "def f($n): if $n == 0 then 0 else f($n - 1) end; f(2)"],
+                       env=run_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+        return "taken" in open(log.name).read().split()
+
+
 def child_limits():
     os.setpgid(0, 0)
     resource.setrlimit(resource.RLIMIT_CORE, (1, 1))
@@ -156,6 +166,12 @@ def main():
     bins = [(l, [p, "jq"], False) for l, p, _ in map(parse_bin, a.bin)]
     bins += [(l, [p], True) for l, p in (s.split("=", 1) for s in a.jq)]
     envs = {l: e for l, _, e in map(parse_bin, a.bin)}
+    # A binary built at or after #7977 step 11 ignores `SUCCINCTLY_CALL_MACHINE=0` in jq mode, so an
+    # arm that sets it would time the machine under the shipped route's label: refuse to start.
+    for label, path, env in map(parse_bin, a.bin):
+        if (env or {}).get("SUCCINCTLY_CALL_MACHINE") == "0" and shipped_arm_is_the_machine(path, env):
+            sys.exit(f"{label}: SUCCINCTLY_CALL_MACHINE=0 but the machine took a recursive program; this "
+                     "binary ignores the switch (built at or after #7977 step 11)")
     if not a.cachegrind:
         missing = [l for l in a.aa.split(",") if l not in {b[0] for b in bins}]
         if missing:

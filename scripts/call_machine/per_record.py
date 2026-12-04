@@ -132,6 +132,12 @@ def main(argv):
                     print(f"  {label:<10} {w:<7} decisions {decided} compilations {compiled}")
                     if switched_on(env) and not (decided and all(d == "taken" for d in decided)):
                         sys.exit(f"{name}: {label} {w} has {SWITCH} on but was not taken: {decided}")
+                    # A binary built at or after #7977 step 11 ignores `=0` in jq mode: its arm
+                    # would time the machine, labelled as the shipped route.
+                    if not switched_on(env) and "taken" in decided:
+                        sys.exit(f"{name}: {label} {w} has {SWITCH}=0 but was taken: this binary "
+                                 "ignores the switch (built at or after #7977 step 11); time the "
+                                 "shipped route with an older binary")
             want = None
             times = {(b[0], w): [] for b in bins for w in work}
             for _ in range(a.reps):

@@ -195,8 +195,15 @@ fn an_optional_iterate_over_an_undecodable_scalar_raises_7977() -> Result<()> {
     std::fs::write(&file, doc)?;
     let program = format!("{F}[.users[0][] | f(0) | .[]? | .[]?] | length");
     let on = run(&program, &file, dir.path())?;
-    assert_eq!((on.0.as_str(), on.2), ("", 5), "{on:?}");
-    assert!(on.1.contains("Invalid literal"), "{on:?}");
+    // jq 1.7.1's answer (`/usr/bin/jq`), and the shipped route's at 53f0914b2 too.
+    assert_eq!(
+        (on.0.as_str(), on.1.as_str(), on.2),
+        (
+            "",
+            "jq: parse error: Invalid literal at line 1, column 61\n",
+            5
+        )
+    );
     assert_eq!(on.3, 1);
     Ok(())
 }

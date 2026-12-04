@@ -17,7 +17,7 @@ use std::process::Command;
 
 use anyhow::Result;
 
-use crate::{spawn_with_signal_retry, succinctly_bin};
+use crate::{run_jq_shipped, spawn_with_signal_retry, succinctly_bin};
 
 const LOG: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_LOG";
 const MEMORY: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_MEMORY_LIMIT";
@@ -89,13 +89,22 @@ fn a_loop_past_the_shipped_output_bound_answers_as_jq_does_8064() -> Result<()> 
         assert_eq!((stdout.as_str(), exit), (want, 0), "{filter}: {stderr}");
         assert!(taken, "{filter}: declined");
     }
-    // Printed rather than collected, past the 2^20 + 1 lines the shipped loop printed before its
-    // refusal (`f/0: maximum outputs exceeded`).
+    // Printed rather than collected, past the 2^20 + 1 lines the shipped loop prints before its
+    // refusal.
     let filter = "def f: if . < 1100000 then ., (. + 1 | f) else empty end; 0 | f";
     let (stdout, stderr, exit, _) = run(filter, None, dir.path())?;
     assert_eq!(exit, 0, "{stderr}");
     assert_eq!(stdout.lines().count(), 1_100_000);
     assert_eq!(stdout.lines().last(), Some("1099999"));
+    let (shipped, stderr, exit) = run_jq_shipped(&["-nc", filter], None)?;
+    assert_eq!(
+        (shipped.lines().count(), stderr.as_str(), exit),
+        (
+            (1 << 20) + 1,
+            "jq: error (at <unknown>): f/0: maximum outputs exceeded\n",
+            5
+        )
+    );
     Ok(())
 }
 

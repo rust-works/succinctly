@@ -667,24 +667,34 @@ fn run_jq_full(args: &[&str], input: Option<&str>) -> Result<(String, String, i3
 /// turned the machine off for `SUCCINCTLY_CALL_MACHINE=0` until #7977 step 11 retired that switch
 /// in jq mode, so these pins run the shipped evaluators through the library instead: this test
 /// binary runs itself again as a child process ([`shipped_evaluator_child`]), which turns the
-/// machine off for its process and evaluates the program as `succinctly jq` would, on a thread with
-/// the CLI's evaluation stack and stack budget. A child of its own keeps the switch, which is
+/// machine off for its process and evaluates the program as `succinctly jq` would: on a thread with
+/// the CLI's evaluation stack and stack budget, a value's depth bounded by that stack's floor
+/// (`with_value_depth_on_stack_floor`, #5554). A child of its own keeps the switch, which is
 /// process-wide, away from the other tests, and keeps a crash a crash: a run that ends on a signal
-/// answers exit status -1 here, never 5.
+/// answers exit status -1 here, a panic -2, never 5. The child observes the call machine, and a
+/// decision or a compilation there answers -3 ([`SHIPPED_REACHED_THE_MACHINE`]), so a pin whose
+/// answer the machine would give as well still fails if the machine ran it.
 ///
-/// It reads `-n`, `-c` and `-nc` and the program, which comes last, and `input` as one or more JSON
-/// documents; each document's error is reported as `succinctly jq` reports it (`jq: error (at
-/// <unknown>): ...` under `-n`, `jq: error (at <stdin>:N): ...` over input) and makes the exit
-/// status 5. It has no input queue (`input`, `inputs`).
+/// It reads `-n`, `-c` and `-nc` and the program, which comes last, and `input` as one or more
+/// well-formed JSON documents (a malformed one is a panic in the child); each document's error is
+/// reported as `succinctly jq` reports it (`jq: error (at <unknown>): ...` under `-n`, `jq: error
+/// (at <stdin>:N): ...` over input) and makes the exit status 5. It has no input queue (`input`,
+/// `inputs`).
 fn run_jq_shipped(args: &[&str], input: Option<&str>) -> Result<(String, String, i32)> {
     let dir = tempfile::tempdir()?;
     let answer = dir.path().join("answer.json");
-    let request = serde_json::json!({
-        "args": args,
-        "input": input,
-        "answer": answer.to_string_lossy(),
-    })
-    .to_string();
+    // In a file, not the environment: an input of a few hundred KB is past what one variable may
+    // hold (`E2BIG` on Linux).
+    let request = dir.path().join("request.json");
+    std::fs::write(
+        &request,
+        serde_json::json!({
+            "args": args,
+            "input": input,
+            "answer": answer.to_string_lossy(),
+        })
+        .to_string(),
+    )?;
     let output = Command::new(std::env::current_exe()?)
         .args([
             "shipped_evaluator_child",
@@ -720,7 +730,8 @@ fn run_jq_shipped(args: &[&str], input: Option<&str>) -> Result<(String, String,
     ))
 }
 
-/// The variable [`run_jq_shipped`] hands its request to [`shipped_evaluator_child`] in.
+/// The variable that names the file [`run_jq_shipped`] hands its request to
+/// [`shipped_evaluator_child`] in.
 const SHIPPED_REQUEST_ENV: &str = "SUCCINCTLY_TEST_SHIPPED_EVALUATOR_REQUEST";
 
 /// The stack `succinctly jq`'s evaluation thread runs on, and registers as its budget (the
@@ -731,6 +742,20 @@ const SHIPPED_EVAL_STACK: usize = if cfg!(debug_assertions) {
     256 * 1024 * 1024
 };
 
+/// The exit status [`run_jq_shipped`] answers when the call machine reported an event in its child
+/// (a decision or a compilation), which no pin of the shipped evaluators can mean.
+const SHIPPED_REACHED_THE_MACHINE: i32 = -3;
+
+/// The call machine's events in [`shipped_evaluator_child`].
+static MACHINE_EVENTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// [`shipped_evaluator_child`]'s observer of the call machine.
+fn note_machine_event(event: succinctly::jq::path_mode::CallMachineEvent) {
+    if let Ok(mut events) = MACHINE_EVENTS.lock() {
+        events.push(format!("{event:?}"));
+    }
+}
+
 /// [`run_jq_shipped`]'s child: run with no request it does nothing, so a run of the ignored tests
 /// passes it.
 #[test]
@@ -739,7 +764,7 @@ fn shipped_evaluator_child() -> Result<()> {
     let Ok(request) = std::env::var(SHIPPED_REQUEST_ENV) else {
         return Ok(());
     };
-    let request: serde_json::Value = serde_json::from_str(&request)?;
+    let request: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(request)?)?;
     let args: Vec<String> = request["args"]
         .as_array()
         .map(|args| {
@@ -761,15 +786,31 @@ fn shipped_evaluator_child() -> Result<()> {
     let input = request["input"].as_str().map(String::from);
     let program = program.clone();
     succinctly::jq::set_call_machine(false);
-    let (stdout, stderr, exit) = std::thread::Builder::new()
+    // The machine is off, so it decides and compiles nothing: an event would mean the run reached
+    // it after all, and the pin would no longer pin the shipped evaluators.
+    succinctly::jq::path_mode::observe_call_machine(Some(note_machine_event));
+    let (mut stdout, mut stderr, mut exit) = std::thread::Builder::new()
         .stack_size(SHIPPED_EVAL_STACK)
         .spawn(move || {
-            succinctly::jq::with_stack_budget(SHIPPED_EVAL_STACK, || {
-                shipped_evaluate(&program, null_input, input.as_deref())
+            // As `succinctly jq` runs a program: a value bounded by the stack floor, not by
+            // `MAX_VALUE_TREE_DEPTH` (#5554).
+            succinctly::jq::with_value_depth_on_stack_floor(|| {
+                succinctly::jq::with_stack_budget(SHIPPED_EVAL_STACK, || {
+                    shipped_evaluate(&program, null_input, input.as_deref())
+                })
             })
         })?
         .join()
         .expect("the evaluation thread");
+    let events = MACHINE_EVENTS
+        .lock()
+        .map(|events| events.clone())
+        .unwrap_or_default();
+    if !events.is_empty() {
+        stdout.clear();
+        stderr = format!("the call machine ran in the shipped evaluators' child: {events:?}\n");
+        exit = SHIPPED_REACHED_THE_MACHINE;
+    }
     std::fs::write(
         request["answer"].as_str().expect("an answer path"),
         serde_json::json!({"stdout": stdout, "stderr": stderr, "exit": exit}).to_string(),
@@ -808,7 +849,10 @@ fn shipped_evaluate(program: &str, null_input: bool, input: Option<&str>) -> (St
         let text = input.unwrap_or_default();
         let mut stream = serde_json::Deserializer::from_str(text).into_iter::<serde_json::Value>();
         let mut start = 0;
-        while let Some(Ok(_)) = stream.next() {
+        while let Some(parsed) = stream.next() {
+            if let Err(e) = parsed {
+                panic!("run_jq_shipped reads well-formed input only: {e}");
+            }
             let end = stream.byte_offset();
             // jq's parser has read the whitespace after a value up to its line's end by the time
             // the value runs, and counts that line: `{"a":1}\n` is at `<stdin>:1`, `[1]` at `:0`.
