@@ -15579,9 +15579,11 @@ pub fn eval_with_cursor<C: DocumentCursor>(expr: &Expr, cursor: C) -> GenericRes
 /// (`.` included), and whichever node of the refused top-level value `cursor` stands on (#8330).
 /// In a text of several top-level values, those before the one jq refuses answer, as jq prints
 /// their results before it refuses, and that value and every one after it are refused, as
-/// [`crate::jq::eval`] describes. The verdict is computed on the first call and cached on the
-/// document's index, so later calls over the same index do not read the document again. yq mode
-/// is not checked, and neither is a document the evaluator wrote out from a value.
+/// [`crate::jq::eval`] describes; a deep value behind a malformed one, where jq stops earlier
+/// with its own parse error, is not refused, since the library does not validate the text. The
+/// verdict is computed on the first call and cached on the document's index, so later calls over
+/// the same index do not read the document again. yq mode is not checked, and neither is a
+/// document the evaluator wrote out from a value.
 /// [`eval_using`], which is handed a value rather than a document, has no text to check.
 pub fn eval_with_cursor_using<S: EvalSemantics, C: DocumentCursor>(
     expr: &Expr,

@@ -341,10 +341,12 @@ pub trait DocumentCursor: Sized + Copy + Clone {
         false
     }
 
-    /// jq's message when its parser refuses the document this cursor is a node of for nesting
-    /// past its limit (`Exceeds depth limit for parsing at line 1, column 257`), or `None` (#8330).
-    /// The library's jq-mode cursor entries refuse such a document before the program runs, as
-    /// jq 1.7.1 and `succinctly jq` do.
+    /// jq's message when its parser, reading the text a top-level value at a time, refuses the
+    /// top-level value this cursor is a node of, or one before it, for nesting past its limit
+    /// (`Exceeds depth limit for parsing at line 1, column 257`), or `None` (#8330). The library's
+    /// jq-mode cursor entries refuse such a cursor before the program runs, as jq 1.7.1 and
+    /// `succinctly jq` do; a value before the refused one answers, as jq prints its results
+    /// before it refuses.
     ///
     /// Only JSON answers: jq's limit is its JSON parser's, and a format jq does not read has no
     /// verdict to follow. JSON caches the verdict on its index, so asking again is free.

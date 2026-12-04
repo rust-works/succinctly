@@ -43010,8 +43010,11 @@ fn count_elements<W: Clone + AsRef<[u64]>>(
 /// holding the refused bracket answers, as jq prints its results before it refuses, and that
 /// value and every one after it are refused, with the position jq names in the whole text
 /// (`1 <300 nested arrays>` answers `1` at the first value and refuses at column 259 from the
-/// second on). The verdict is computed on the first call over an index and cached on the index,
-/// so evaluating many programs over one index reads the document's balanced parentheses once.
+/// second on). A deep value behind a malformed one is not refused, since the library does not
+/// validate the text: over `1 tru <300 nested arrays>` jq stops at `tru` with `Invalid literal`,
+/// where the third value here answers. The verdict is computed on the first call over an index
+/// and cached on the index, so evaluating many programs over one index reads the document's
+/// balanced parentheses once.
 /// yq mode (`YqSemantics`) is not checked, and neither is a document the evaluator wrote out
 /// from a value (`eval_reindexed_document`).
 ///
