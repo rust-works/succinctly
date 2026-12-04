@@ -56630,6 +56630,9 @@ mod tests {
     /// branch ([`to_owned_at_depth`]) that a cursor-less [`eval`] exercises.
     /// `. + 1`, not `1+1`, for the same reason as the first test above: a
     /// closed term no longer reaches this materialization at all.
+    ///
+    /// Past [`eval_with_cursor`]'s jq parse-depth check, which since #8330 refuses this document
+    /// before the program runs: the guard under test is the materializer's own.
     #[test]
     fn test_arithmetic_wildcard_bridge_with_cursor_reports_clean_error_past_nesting_limit_2627() {
         use crate::json::JsonIndex;
@@ -56640,7 +56643,7 @@ mod tests {
         let cursor = index.root(json);
         let expr = crate::jq::parse(". + 1").unwrap();
 
-        match eval_with_cursor(&expr, cursor) {
+        match eval_with_cursor_prechecked::<JqSemantics, _>(&expr, cursor) {
             GenericResult::Error(e) => {
                 assert!(e.is_decode_failure(), "expected decode failure, got: {e:?}");
                 assert!(
@@ -71379,8 +71382,10 @@ mod tests {
                 Control::Error(e) => e.message,
                 _ => panic!("only an error is expected on {doc}"), // patchcov: coverage tolerate-line reason="unreachable in a passing suite by design: a panic message, formatted only if the walk's failure were not a plain Error (#3478)"
             };
-            // `collect_owned` swallows a plain `Error`, so read it first.
-            let got = match eval_with_cursor_using::<JqSemantics, _>(&expr, cursor) {
+            // `collect_owned` swallows a plain `Error`, so read it first. Past the jq parse-depth
+            // check (#8330), which refuses the 256-level nest before the program runs: the
+            // agreement under test is the walk's.
+            let got = match eval_with_cursor_prechecked::<JqSemantics, _>(&expr, cursor) {
                 GenericResult::Error(e) => Err(e.message), // patchcov: coverage tolerate-line reason="no document here answers a plain Error since #3478 (the walk is the consumer's); kept so a future eager walk reports its own message instead of falling to the arm below, which swallows it"
                 // #3478, #3856: the walk is the consumer's. Pulling the array
                 // reads nothing, so it never fails; the walk a reader runs on

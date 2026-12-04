@@ -23,12 +23,22 @@
 //! nesting depth 256 (#3429), so it would not reach the code #626 touches. The public entry's own depth behaviour is pinned in
 //! `tests/jq_library_eval_nesting_depth_tests.rs`.
 //!
+//! Since #8330 `eval_full` refuses in jq mode a document jq's parser refuses (this one, 300
+//! objects deep), before the program runs, so the two tests that reach #626's code evaluate under
+//! yq's semantics, as the third already did: yq mode is not held to jq's parse limit, and the
+//! walk is the same evaluator's (`eval_full` routes only a jq program). The jq-mode refusal is
+//! pinned at the end.
+//!
 //! Run with: cargo test --test jq_recurse_depth_tests
 
 use succinctly::jq::{
     eval_full, parse, parse_with_mode_and_extensions, JqSemantics, OwnedValue, ParserMode,
     QueryResult, YqSemantics,
 };
+
+/// jq's parse refusal of `linear_nest(DEPTH)`: objects hold two entries of jq's parse stack, so
+/// the 129th is refused (#8330).
+const REFUSED: &str = "Exceeds depth limit for parsing at line 1, column 641";
 use succinctly::json::JsonIndex;
 
 /// Deep enough to exercise many recursion frames; see module doc for why this
@@ -49,21 +59,21 @@ fn expected_paths(depth: usize) -> Vec<String> {
         .collect()
 }
 
-/// Run `filter` against `json` through eval.rs's own evaluator (`eval_full`) and
-/// render each output path with `OwnedValue::to_json`, matching the
-/// `expected_paths` string shape above.
+/// Run `filter` against `json` through eval.rs's own evaluator (`eval_full`, under yq's
+/// semantics: see the module doc) and render each output path with `OwnedValue::to_json`,
+/// matching the `expected_paths` string shape above.
 fn run_paths(json: &str, filter: &str) -> Vec<String> {
     let bytes = json.as_bytes();
     let index = JsonIndex::build(bytes);
     let cursor = index.root(bytes);
     let expr = parse(filter).expect("parse failed");
-    let result: QueryResult<Vec<u64>> = eval_full::<Vec<u64>, JqSemantics>(&expr, cursor);
+    let result: QueryResult<Vec<u64>> = eval_full::<Vec<u64>, YqSemantics>(&expr, cursor);
     assert!(
         !result.is_error(),
         "`{filter}` errored on the depth-{DEPTH} document: {result:?}"
     );
     result
-        .collect_owned::<JqSemantics>()
+        .collect_owned::<YqSemantics>()
         .iter()
         .map(OwnedValue::to_json)
         .collect()
@@ -113,4 +123,23 @@ fn parameterized_recurse_correct_at_depth() {
         .map(OwnedValue::to_json)
         .collect();
     assert_eq!(paths, expected_paths(DEPTH));
+}
+
+/// In jq mode `eval_full` refuses the document before the program runs, as jq 1.7.1 does
+/// (#8330).
+#[test]
+fn jq_mode_refuses_the_document_8330() {
+    let json = linear_nest(DEPTH);
+    let bytes = json.as_bytes();
+    let index = JsonIndex::build(bytes);
+    for filter in ["path(..)", "path(recurse)", "."] {
+        let expr = parse(filter).expect("parse failed");
+        match eval_full::<Vec<u64>, JqSemantics>(&expr, index.root(bytes)) {
+            QueryResult::Error(e) => {
+                assert!(e.is_decode_failure(), "{filter}: {e:?}");
+                assert_eq!(e.message, REFUSED, "{filter}");
+            }
+            other => panic!("{filter}: expected jq's parse refusal, got {other:?}"),
+        }
+    }
 }

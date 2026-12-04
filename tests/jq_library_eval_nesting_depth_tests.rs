@@ -41,9 +41,23 @@
 //! Confirmed live before #2627's fix that this exact shape panicked with no
 //! `catch_unwind` to save it (the underlying `assert_nesting_depth` `panic!`
 //! in `src/jq/eval_generic.rs`).
+//!
+//! Since #8330 the public `eval` refuses every document here deeper than jq 1.7.1 parses (257
+//! arrays, 129 objects) before the program runs, with jq's own parse refusal, as `succinctly jq`
+//! does (`tests/jq_library_parse_depth_8330.rs`). The tests that pin how the evaluator walks such a
+//! document (its ceilings, its stack use) therefore evaluate through
+//! `eval_generic::eval_with_cursor_prechecked`, the same evaluator past that check: the entry the
+//! CLI evaluates through once it has applied the limit itself, and the walk a value a program
+//! built past 256 levels still takes. Each one also pins that the public `eval` refuses it.
 
+use succinctly::jq::eval_generic::{eval_with_cursor_prechecked, GenericResult};
 use succinctly::jq::{eval, parse, JqSemantics, OwnedValue, QueryResult};
 use succinctly::json::JsonIndex;
+
+/// jq's parse refusal of an array nest past 256 levels, and of an object nest past 128, which the
+/// public `eval` answers for each before the program runs (#8330).
+const ARRAYS_REFUSED: &str = "Exceeds depth limit for parsing at line 1, column 257";
+const OBJECTS_REFUSED: &str = "Exceeds depth limit for parsing at line 1, column 641";
 
 /// `[[[...1...]]]`, `depth` levels of array nesting wrapping a single `1` --
 /// mirrors `jq_recurse_depth_tests.rs`'s own `linear_nest` and `jq_cli_tests
@@ -62,6 +76,9 @@ fn nested_arrays(depth: usize) -> String {
 /// `true` as the comma expression's only result.
 const FILTER: &str = "key?, (. and true)";
 
+///
+/// Past the parse-depth check (#8330): the public `eval` refuses this document before the program
+/// runs, which the second half pins.
 #[test]
 fn test_public_eval_over_depth_document_reads_truthiness_without_tripping_depth_guard_2692() {
     let json = nested_arrays(300);
@@ -70,10 +87,16 @@ fn test_public_eval_over_depth_document_reads_truthiness_without_tripping_depth_
     let cursor = index.root(bytes);
     let expr = parse(FILTER).expect("parse failed");
 
-    let result: QueryResult<Vec<u64>> = eval::<Vec<u64>, JqSemantics>(&expr, cursor);
-    match result {
-        QueryResult::Owned(OwnedValue::Bool(true)) => {}
+    match eval_with_cursor_prechecked::<JqSemantics, _>(&expr, cursor) {
+        GenericResult::Owned(OwnedValue::Bool(true)) => {}
         other => panic!("expected Owned(true), got: {other:?}"),
+    }
+    match eval::<Vec<u64>, JqSemantics>(&expr, cursor) {
+        QueryResult::Error(e) => {
+            assert!(e.is_decode_failure(), "{e:?}");
+            assert_eq!(e.message, ARRAYS_REFUSED);
+        }
+        other => panic!("expected jq's parse refusal, got: {other:?}"),
     }
 }
 
@@ -91,8 +114,9 @@ fn test_public_eval_accepts_depth_under_limit_2627() {
     assert!(!result.is_error(), "unexpected error: {result:?}");
 }
 
-/// `QueryResult` of `filter` over `json`, through the public entry on a
-/// thread of an explicit stack size.
+/// The outputs of `filter` over `json`, through the evaluator past its parse-depth check
+/// (`eval_with_cursor_prechecked`, #8330), on a thread of an explicit stack size. A document deeper
+/// than jq parses is first pinned refused by the public `eval`, with `refused`'s message.
 ///
 /// The native path walkers need ~1.4 MiB at 383 levels on a debug build
 /// (`MAX_PATH_WALK_DEPTH`'s doc comment has the table), so a default 2 MiB
@@ -101,6 +125,18 @@ fn test_public_eval_accepts_depth_under_limit_2627() {
 /// margin.
 fn run_on_big_stack(json: String, filter: String) -> Result<Vec<String>, (bool, String)> {
     run_on_stack(8 * 1024 * 1024, json, filter)
+}
+
+/// What the public `eval` answers for `filter` over `json`: `Some` of its error message, or
+/// `None` for an answer that is no error.
+fn public_eval_error(json: &str, filter: &str) -> Option<String> {
+    let bytes = json.as_bytes();
+    let index = JsonIndex::build(bytes);
+    let expr = parse(filter).expect("parse failed");
+    match eval::<Vec<u64>, JqSemantics>(&expr, index.root(bytes)) {
+        QueryResult::Error(e) => Some(e.message),
+        _ => None,
+    }
 }
 
 /// [`run_on_big_stack`] with the thread's stack size chosen by the caller.
@@ -115,12 +151,10 @@ fn run_on_stack(
             let bytes = json.as_bytes();
             let index = JsonIndex::build(bytes);
             let expr = parse(&filter).expect("parse failed");
-            let result: QueryResult<Vec<u64>> =
-                eval::<Vec<u64>, JqSemantics>(&expr, index.root(bytes));
-            match result {
-                QueryResult::Error(e) => Err((e.is_decode_failure(), e.to_string())),
+            match eval_with_cursor_prechecked::<JqSemantics, _>(&expr, index.root(bytes)) {
+                GenericResult::Error(e) => Err((e.is_decode_failure(), e.to_string())),
                 other => Ok(other
-                    .collect_owned_checked::<JqSemantics>()
+                    .collect_owned::<JqSemantics>()
                     .expect("collects")
                     .iter()
                     .map(OwnedValue::to_json)
@@ -162,6 +196,11 @@ fn test_public_eval_path_family_over_depth_is_a_clean_error_3457() {
         ),
     ] {
         for &depth in depths {
+            assert_eq!(
+                public_eval_error(&nested_arrays(depth), filter).as_deref(),
+                Some(ARRAYS_REFUSED),
+                "{filter} @ {depth}"
+            );
             let outcome = run_on_big_stack(nested_arrays(depth), filter.to_string());
             let (decode_failure, message) =
                 outcome.expect_err(&format!("{filter} @ {depth}: expected an error"));
@@ -193,6 +232,17 @@ fn test_public_eval_path_family_under_depth_answers_3457() {
                 Ok(vec![expected.to_string()]),
                 "{filter} @ {depth}"
             );
+            // The public entry answers alike up to jq's limit, and refuses past it (#8330).
+            let public = public_eval_error(&nested_arrays(depth), filter);
+            if depth <= 256 {
+                assert_eq!(public, None, "{filter} @ {depth}");
+            } else {
+                assert_eq!(
+                    public.as_deref(),
+                    Some(ARRAYS_REFUSED),
+                    "{filter} @ {depth}"
+                );
+            }
         }
     }
     // The materializing form is still bounded by the lower ceiling: 256 containers, scalar included.
@@ -216,6 +266,10 @@ fn test_public_eval_path_family_under_depth_answers_3457() {
 fn test_public_eval_static_path_chain_ceiling_3429() {
     let doc = format!("{}{{}}{}", "{\"k\":".repeat(400), "}".repeat(400));
     let chain = |n: usize| format!("path({}) | length", ".k".repeat(n));
+    assert_eq!(
+        public_eval_error(&doc, &chain(384)).as_deref(),
+        Some(OBJECTS_REFUSED)
+    );
     assert_eq!(
         run_on_big_stack(doc.clone(), chain(384)),
         Ok(vec!["384".to_string()])
@@ -256,10 +310,10 @@ fn test_public_eval_recurse_over_very_deep_document_does_not_overflow_the_stack_
             ]
             .map(|filter| {
                 let expr = parse(filter).expect("parse failed");
-                let result: QueryResult<Vec<u64>> =
-                    eval::<Vec<u64>, JqSemantics>(&expr, index.root(bytes));
-                result
-                    .collect_owned_checked::<JqSemantics>()
+                // Past the parse-depth check (#8330), which the public `eval` refuses this
+                // document with before the walk.
+                eval_with_cursor_prechecked::<JqSemantics, _>(&expr, index.root(bytes))
+                    .collect_owned::<JqSemantics>()
                     .map(|vs| vs.iter().map(OwnedValue::to_json).collect::<Vec<_>>())
                     .map_err(|e| e.to_string())
             })
@@ -271,6 +325,10 @@ fn test_public_eval_recurse_over_very_deep_document_does_not_overflow_the_stack_
     assert_eq!(outcome[1], Ok(vec![(DEPTH + 1).to_string()]));
     assert_eq!(outcome[2], Ok(vec!["1".to_string()]));
     assert_eq!(outcome[3], Ok(vec![r#""array""#.to_string()]));
+    assert_eq!(
+        public_eval_error(&nested_arrays(DEPTH), "[..] | length").as_deref(),
+        Some(ARRAYS_REFUSED)
+    );
 }
 
 /// #3457: which `QueryResult` variant carries an answer, as `eval`'s docs
@@ -326,6 +384,10 @@ fn nested_objects_with_b(depth: usize) -> String {
 #[test]
 fn test_public_eval_recurse_only_walk_3429_3020() {
     assert_eq!(
+        public_eval_error(&nested_arrays(300), "[.. | key] | length").as_deref(),
+        Some(ARRAYS_REFUSED)
+    );
+    assert_eq!(
         run_on_big_stack(nested_arrays(300), "[.. | key] | length".to_string()),
         Ok(vec!["300".to_string()])
     );
@@ -339,6 +401,10 @@ fn test_public_eval_recurse_only_walk_3429_3020() {
 /// ancestry as native recursion. Pinned here since #5497 (see the test above).
 #[test]
 fn test_public_eval_key_past_a_seeded_deep_position_3020() {
+    assert_eq!(
+        public_eval_error(&nested_objects_with_b(300), ".").as_deref(),
+        Some(OBJECTS_REFUSED)
+    );
     assert_eq!(
         run_on_big_stack(
             nested_objects_with_b(300),

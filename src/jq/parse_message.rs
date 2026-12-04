@@ -1916,6 +1916,64 @@ mod tests {
         );
     }
 
+    /// The library's verdict is computed once per index (#8330): every later call, through any
+    /// entry and from any node of the document, reads the one the index holds.
+    #[test]
+    fn document_depth_fault_is_computed_once_per_index_8330() {
+        use crate::jq::eval_generic::{eval_each_with_cursor_using, eval_with_cursor_using};
+        use crate::jq::{eval, eval_full, parse, JqSemantics, QueryResult};
+        let scans = || DOCUMENT_DEPTH_SCANS.with(core::cell::Cell::get);
+        for (text, refused) in [
+            (nest("[", "1", "]", 300), true),
+            (nest("[", "1", "]", 256), false),
+        ] {
+            let index = crate::json::JsonIndex::build(text.as_bytes());
+            let root = index.root(text.as_bytes());
+            let inner = root.first_child().expect("an array");
+            let before = scans();
+            for program in [".", "length", "[..] | length", ".[0]"] {
+                let expr = parse(program).unwrap();
+                for cursor in [root, inner] {
+                    let answers = [
+                        matches!(
+                            eval::<Vec<u64>, JqSemantics>(&expr, cursor),
+                            QueryResult::Error(_)
+                        ),
+                        matches!(
+                            eval_full::<Vec<u64>, JqSemantics>(&expr, cursor),
+                            QueryResult::Error(_)
+                        ),
+                        eval_with_cursor_using::<JqSemantics, _>(&expr, cursor).is_error(),
+                        eval_each_with_cursor_using::<JqSemantics, _>(&expr, cursor, &mut |_| true)
+                            .is_some(),
+                    ];
+                    assert_eq!(answers, [refused; 4], "{program}, refused {refused}");
+                }
+            }
+            assert_eq!(scans() - before, 1, "refused {refused}");
+        }
+    }
+
+    /// A document the reindex bridge wrote out from a value is not a text jq parsed, so a value a
+    /// program built past jq's parse limit is not refused when it is evaluated as a document
+    /// (#8330), and no verdict is computed for it.
+    #[test]
+    fn reindexed_document_is_not_refused_8330() {
+        use crate::jq::{eval, parse, JqSemantics, OwnedValue, QueryResult};
+        let mut value = OwnedValue::Int(1);
+        for _ in 0..300 {
+            value = OwnedValue::Array(vec![value].into());
+        }
+        let doc = value.reindexed::<JqSemantics>().expect("reindexes");
+        let before = DOCUMENT_DEPTH_SCANS.with(core::cell::Cell::get);
+        let expr = parse("[paths] | length").unwrap();
+        match eval::<Vec<u64>, JqSemantics>(&expr, doc.root()) {
+            QueryResult::Owned(OwnedValue::Int(300)) => {}
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(DOCUMENT_DEPTH_SCANS.with(core::cell::Cell::get), before);
+    }
+
     #[test]
     fn depth_fault_offset_is_the_refused_bracket_5497() {
         let deep = nest("[", "", "]", 300);

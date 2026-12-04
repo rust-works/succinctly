@@ -43279,6 +43279,15 @@ pub fn eval_full<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     if let Some(fault) = super::eval_generic::jq_document_depth_fault::<S, _>(&cursor) {
         return QueryResult::Error(fault);
     }
+    eval_full_prechecked::<W, S>(expr, cursor)
+}
+
+/// [`eval_full`] past its jq parse-depth check (#8330): for the crate's own tests that pin how
+/// this evaluator walks a document deeper than jq parses, which a value a program builds can be.
+pub(crate) fn eval_full_prechecked<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    expr: &Expr,
+    cursor: JsonCursor<'a, W>,
+) -> QueryResult<'a, W> {
     // Contained like [`eval`] (#8323): a library caller has no `catch_unwind` of its own, and
     // the interpreter's infallible conversions (`to_owned_lossy`) still assert the value-tree
     // bound on a thread with no registered stack floor.
@@ -171135,11 +171144,14 @@ mod tests {
     }
 
     /// Everything `filter` delivers on `json`, plus how it ended.
+    ///
+    /// Past [`eval_full`]'s jq parse-depth check (#8330): the #3703 test walks a document deeper
+    /// than jq parses, as this evaluator walks a value a program built that deep.
     fn outputs_and_end(json: &[u8], filter: &str) -> (Vec<String>, String) {
         let index = JsonIndex::build(json);
         let cursor = index.root(json);
         let expr = parse(filter).unwrap();
-        let result = eval_full::<Vec<u64>, JqSemantics>(&expr, cursor);
+        let result = eval_full_prechecked::<Vec<u64>, JqSemantics>(&expr, cursor);
         let end = match &result {
             QueryResult::Error(e) => format!("error: {e}"),
             QueryResult::Break(label) => format!("break: {label}"),
