@@ -43282,9 +43282,13 @@ pub fn eval_full<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     eval_full_prechecked::<W, S>(expr, cursor)
 }
 
-/// [`eval_full`] past its jq parse-depth check (#8330): for the crate's own tests that pin how
-/// this evaluator walks a document deeper than jq parses, which a value a program builds can be.
-pub(crate) fn eval_full_prechecked<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+/// [`eval_full`] past its jq parse-depth check (#8330), with the same containment of a depth
+/// panic: for the tests and benchmarks that pin how this evaluator walks a document deeper than
+/// jq parses, which a value a program builds can be.
+///
+/// Not a supported entry point.
+#[doc(hidden)]
+pub fn eval_full_prechecked<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     expr: &Expr,
     cursor: JsonCursor<'a, W>,
 ) -> QueryResult<'a, W> {

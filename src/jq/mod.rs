@@ -159,7 +159,10 @@ pub use eval::{
     MergedMember, QueryResult, SecurityScope, SharedNodesScope, SourcePositionsScope, VisibleDef,
     YqSemantics,
 };
-pub use eval::{eval_full, eval_owned_scalar_fast, eval_reindexed_document, with_stderr_muted};
+pub use eval::{
+    eval_full, eval_full_prechecked, eval_owned_scalar_fast, eval_reindexed_document,
+    with_stderr_muted,
+};
 // #8315: the call machine is on by default in the library too; this is its opt-out.
 pub use path_mode::set_call_machine;
 // #8141: the yq CLI driver evaluates such a metadata write's right side for a target with no node.
