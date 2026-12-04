@@ -310,14 +310,8 @@ jobs:
           - name: default
             buildCli: false
             testCmd: cargo test --verbose
-          #
-          # #8324: also the leg that lints and documents the macOS cfgs (`lint: true`), which every
-          # clippy and rustdoc job otherwise compiles out because they run on Linux. It is the
-          # shortest leg and off the critical path (`deep-recursion` is the longest), so the
-          # run's wall-clock does not move; it adds macOS-minutes to this leg only.
           - name: simd
             buildCli: false
-            lint: true
             testCmd: cargo test --verbose --features simd
           - name: portable-popcount
             buildCli: false
@@ -479,14 +473,8 @@ jobs:
           - name: default
             buildCli: false
             testCmd: cargo test --verbose
-          #
-          # #8324: also the leg that lints and documents the macOS cfgs (`lint: true`), which every
-          # clippy and rustdoc job otherwise compiles out because they run on Linux. It is the
-          # shortest leg and off the critical path (`deep-recursion` is the longest), so the
-          # run's wall-clock does not move; it adds macOS-minutes to this leg only.
           - name: simd
             buildCli: false
-            lint: true
             testCmd: cargo test --verbose --features simd
           # SUCCINCTLY_SVE2=1 switches JSON semi-index building to the SVE2
           # kernels (src/json/simd/mod.rs use_sve2()); DSV and broadword SVE2

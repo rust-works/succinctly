@@ -40,11 +40,13 @@ that conflicts in one of these pages because `fix` split a paragraph upstream is
 
 The macOS test matrix (`Test (macOS ARM64)`) runs in merge-group runs, not on pull requests: macOS
 runners are the one CI resource that queues, and PR runs used most of them (#5699). A PR runs it
-only if it touches `src/jq/math.rs`, a `build.rs`, a `Cargo.toml`/`Cargo.lock`, `rust-toolchain*`
+only if it touches `src/jq/math.rs`, the other macOS-only source files listed in `ci.yml`'s `macos`
+filter (`src/large_alloc.rs` among them), a `build.rs`, a `Cargo.toml`/`Cargo.lock`, `rust-toolchain*`
 or `.github/workflows/**`, or carries the `ci:macos` label (add the label, then push or re-run the
 jobs). On any other PR the required check reports success with a notice, so a macOS-only failure
 surfaces as a merge-queue ejection instead; label a PR `ci:macos` when it touches something
-platform-sensitive that the path list misses.
+platform-sensitive that the path list misses. That leg's `simd` entry also runs clippy and rustdoc
+with the macOS cfgs on (#8324), which every Linux lint job compiles out.
 
 When the queue ejects an entry or a PR leaves it, it deletes the affected groups' `gh-readonly-queue/`
 branches and builds new groups, but nothing cancels the runs of the deleted ones, which kept their
