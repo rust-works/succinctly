@@ -915,6 +915,8 @@ enum Kind<V = OwnedValue> {
         end: Option<Raise>,
         resume: usize,
     },
+    /// `paths` over a value (#8357): the next path of the walk, found when resumed.
+    Paths { walk: Box<PathWalk>, resume: usize },
     /// `DESTRUCTURE_ALT`: an error that reaches it, wrapped or not, resumes the next
     /// alternative at the address, the error dropped; a backtrack with no error passes it.
     Alt(usize),
@@ -1371,16 +1373,138 @@ impl LeafView<'_> {
     }
 }
 
+/// `paths` over a value, one path at a time (#8357): jq's `path(..) | select(length > 0)`, every
+/// node's path below the input in pre-order, an array's elements by index and an object's values
+/// in its stored order, as the shipped `collect_paths` lists them. It holds the containers it has
+/// entered, not the paths it has handed out, so a consumer that stops early (`first(paths)`) stops
+/// the walk, and a value nested past the native stack is walked on the heap.
+pub(super) struct PathWalk {
+    /// The containers entered, the input first, each with the index of its next element; none is
+    /// left with no element to visit ([`Self::settle`]).
+    stack: Vec<(OwnedValue, usize)>,
+    /// The keys from the input to the container on top of `stack`.
+    path: Vec<OwnedValue>,
+}
+
+impl PathWalk {
+    pub(super) fn new(input: OwnedValue) -> Self {
+        let mut walk = Self {
+            stack: alloc::vec![(input, 0)],
+            path: Vec::new(),
+        };
+        walk.settle();
+        walk
+    }
+
+    /// Whether another path remains.
+    pub(super) fn more(&self) -> bool {
+        !self.stack.is_empty()
+    }
+
+    /// Leave every container with no element left to visit.
+    fn settle(&mut self) {
+        while let Some((container, next)) = self.stack.last() {
+            if *next < length(container) {
+                return;
+            }
+            self.stack.pop();
+            // The input has no key of its own.
+            if !self.stack.is_empty() {
+                self.path.pop();
+            }
+        }
+    }
+
+    /// The next path, entering its node when the node has elements of its own.
+    pub(super) fn next(&mut self) -> Option<OwnedValue> {
+        let (container, next) = self.stack.last_mut()?;
+        let i = *next;
+        *next += 1;
+        let (key, node) = match container {
+            OwnedValue::Array(items) => (OwnedValue::Int(i as i64), items[i].clone()),
+            OwnedValue::Object(map) => {
+                let (key, node) = &map.iter_stored().as_slice()[i];
+                let mut key = OwnedValue::String(SharableString::from(key.as_str()));
+                if super::super::eval::has_children(node) {
+                    super::super::eval::share_path_component(&mut key);
+                }
+                (key, node.clone())
+            }
+            // patchcov: coverage tolerate-line reason="unreachable: settle leaves only a container with an element to visit"
+            _ => return None,
+        };
+        self.path.push(key);
+        let out = OwnedValue::Array(ArrayVec::from_slice(&self.path));
+        if length(&node) > 0 {
+            self.stack.push((node, 0));
+        } else {
+            self.path.pop();
+            self.settle();
+        }
+        Some(out)
+    }
+}
+
 /// What a leaf of a cheap shape answers over `input` and its variables ([`compile::FastLeaf`],
-/// #8221), or `None` for the general path: `Interp::eval` over the same leaf.
+/// #8221): its value or the error it raises, or `None` for the general path: `Interp::eval` over
+/// the same leaf.
 #[inline]
 fn fast_answer(
     mode: EvalTag,
     fast: &compile::FastLeaf,
     view: &LeafView<'_>,
     input: &OwnedValue,
+) -> Option<Result<OwnedValue, EvalError>> {
+    match fast {
+        // The shipped builtin's own code, so its answer and its errors are the shipped route's
+        // (#8355).
+        compile::FastLeaf::Transpose => {
+            Some(super::super::eval::transpose_owned::<JqSemantics>(input))
+        }
+        compile::FastLeaf::Contains(needle) => {
+            let needle = match needle {
+                compile::Needle::Const(v) => v,
+                compile::Needle::Var(i) => {
+                    let v = view.var_ref(*i)?;
+                    if !nests_at_most(v, compile::CONTAINS_FAST_DEPTH) {
+                        return None;
+                    }
+                    v
+                }
+            };
+            super::super::eval::owned_contains_verdict::<JqSemantics>(input, needle).map(Ok)
+        }
+        other => fast_value(mode, other, view, input).map(Ok),
+    }
+}
+
+/// Whether `v` nests at most `depth` levels of arrays and objects below itself.
+pub(super) fn nests_at_most(v: &OwnedValue, depth: usize) -> bool {
+    let mut stack = alloc::vec![(v, 0usize)];
+    while let Some((v, at)) = stack.pop() {
+        let kids: alloc::boxed::Box<dyn Iterator<Item = &OwnedValue>> = match v {
+            OwnedValue::Array(items) => alloc::boxed::Box::new(items.iter()),
+            OwnedValue::Object(map) => alloc::boxed::Box::new(map.values()),
+            _ => continue,
+        };
+        if at >= depth {
+            return false;
+        }
+        stack.extend(kids.map(|kid| (kid, at + 1)));
+    }
+    true
+}
+
+/// [`fast_answer`] of the shapes that answer a value or leave it to the general path.
+#[inline]
+fn fast_value(
+    mode: EvalTag,
+    fast: &compile::FastLeaf,
+    view: &LeafView<'_>,
+    input: &OwnedValue,
 ) -> Option<OwnedValue> {
     match fast {
+        compile::FastLeaf::Transpose | compile::FastLeaf::Contains(_) => None,
         compile::FastLeaf::Interpolation(parts) => {
             let mut text = String::new();
             for part in parts {
@@ -3438,19 +3562,35 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         // (an error, a kept input, a value that is no string) takes the path below.
         // A fold's answer is not promoted as a native leaf's are ([`promote_native`]), so a run
         // that can ask a value's identity takes the general path.
-        let fast = leaf
-            .fast
-            .as_ref()
-            .filter(|f| !(matches!(f, compile::FastLeaf::Fold(_)) && self.code.identities));
+        // So is `transpose`'s, which holds the input's elements in new arrays.
+        let fast = leaf.fast.as_ref().filter(|f| {
+            !(matches!(f, compile::FastLeaf::Fold(_) | compile::FastLeaf::Transpose)
+                && self.code.identities)
+        });
         if let Some(fast) = fast {
-            if let Some(v) = fast_answer(self.code.mode, fast, &view, &input) {
-                #[cfg(test)]
-                FAST_ANSWERS.with(|n| n.set(n.get() + 1));
-                self.check_clock()?;
-                self.check_leaf(&v)?;
-                self.push_owned(v)?;
-                return Ok(Flow::Next(pc + 1));
+            match fast_answer(self.code.mode, fast, &view, &input) {
+                Some(Ok(v)) => {
+                    #[cfg(test)]
+                    FAST_ANSWERS.with(|n| n.set(n.get() + 1));
+                    self.check_clock()?;
+                    self.check_leaf(&v)?;
+                    self.push_owned(v)?;
+                    return Ok(Flow::Next(pc + 1));
+                }
+                // As the bridge raises it ([`delegate_bound`]).
+                Some(Err(e)) => {
+                    #[cfg(test)]
+                    FAST_ANSWERS.with(|n| n.set(n.get() + 1));
+                    self.check_clock()?;
+                    return Err(raise_eval(e));
+                }
+                None => {}
             }
+        }
+        // `paths` alone (#8357): walked here, a path per resume.
+        if leaf.walks {
+            self.check_clock()?;
+            return self.walk_paths(Box::new(PathWalk::new(input)), pc + 1);
         }
         // A native sort leaf over a value (#8311): sorted here, its keys computed on
         // `Interp::eval`, in place of the existing evaluator, which would write the value out and
@@ -3952,6 +4092,25 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
     /// backstop (#8248).
     #[cold]
     #[inline(never)]
+    /// The next output of `paths` (#8357) from `walk`, with a fork point that resumes the walk
+    /// when more remain; `Flow::Back` when none does. Each path is built as the shipped `paths`
+    /// builds it (`collect_paths`), and given storage of its own as a native leaf's outputs are
+    /// ([`promote_native`]).
+    fn walk_paths(&mut self, mut walk: Box<PathWalk>, resume: usize) -> Result<Flow, Raise> {
+        let Some(mut path) = walk.next() else {
+            return Ok(Flow::Back);
+        };
+        if self.code.identities {
+            promote_native(&mut path, self.it.key_ids.get());
+        }
+        self.check_leaf(&path)?;
+        if walk.more() {
+            self.fork(Kind::Paths { walk, resume })?;
+        }
+        self.push_owned(path)?;
+        Ok(Flow::Next(resume))
+    }
+
     fn tracked_leaf(&mut self, k: u32, pc: usize) -> Result<Flow, Raise> {
         let code = self.code;
         let leaf = &code.leaves[k as usize];
@@ -4347,7 +4506,8 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                     | Kind::Range { .. }
                     | Kind::Inputs(_)
                     | Kind::Values { .. }
-                    | Kind::TrackedValues { .. },
+                    | Kind::TrackedValues { .. }
+                    | Kind::Paths { .. },
                     None,
                 ) => break,
                 (_, None) => {}
@@ -4761,6 +4921,15 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                                 return Ok(Some(resume));
                             }
                             None => err = end,
+                        }
+                    }
+                }
+                Kind::Paths { walk, resume } => {
+                    if err.is_none() {
+                        self.check_clock()?;
+                        match self.walk_paths(walk, resume)? {
+                            Flow::Next(at) => return Ok(Some(at)),
+                            _ => {}
                         }
                     }
                 }
