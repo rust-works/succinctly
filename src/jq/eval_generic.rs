@@ -11775,7 +11775,7 @@ fn eval_using_unscoped<S: EvalSemantics, V: DocumentValue>(
     // #5223: as [`eval_with_cursor_unscoped`].
     if S::TAG == EvalTag::Jq {
         let _handed = super::path_mode::handed_scope();
-        match super::path_mode::route(expr) {
+        match super::path_mode::route_over_value(expr) {
             Route::Interpreter => {
                 let owned = owned_or_err!(to_owned_with_cursor::<_, S>(&value, None));
                 return path_mode_collect::<V>(expr, owned);
@@ -16044,7 +16044,19 @@ impl<C: DocumentCursor, S: EvalSemantics> DocNodes for CursorDocument<C, S> {
         self.root.doc_text().len() < least
     }
 
-    fn begin(&self) {
+    fn begin(&self, lazy: bool) {
+        if lazy {
+            // #8314: a run that reads an extension never materializes the document, so it counts
+            // no read share and keeps no memo of what it builds: the shipped route's reads.
+            self.read_limit.set(usize::MAX);
+            self.reads.set(0);
+            self.furthest.set(self.root.node_id());
+            self.whole.set(false);
+            self.lazy_only.set(true);
+            *self.slots.borrow_mut() = Some(slot_memo::enter(self.token));
+            *self.memo.borrow_mut() = None;
+            return;
+        }
         let budget = self.nodes().unwrap_or(usize::MAX);
         // A yq-mode run never materializes the document (#7977 step 10): a node it would read as
         // its value gives the document back to the shipped route instead.
@@ -16301,7 +16313,7 @@ fn a_run_that_stays_lazy_remembers_nothing_8251() {
         .collect();
     let text = format!(r#"{{"users":[{}],"bad":{{"x":tru}}}}"#, records.join(","));
     with_json_document(&text, |doc| {
-        doc.begin();
+        doc.begin(false);
         assert!(doc_memo::active(), "the run remembers from its start");
         let users = match doc.eval(&Expr::Field("users".into()), doc.root(), &mut Vec::new()) {
             None => {
@@ -16341,7 +16353,7 @@ fn a_read_moving_forward_counts_more_than_one_read_again_8288() {
     let records: Vec<String> = (0..1000).map(|i| format!(r#"{{"id":{i}}}"#)).collect();
     let text = format!(r#"{{"users":[{}]}}"#, records.join(","));
     with_json_document(&text, |doc| {
-        doc.begin();
+        doc.begin(false);
         // 3,003 nodes: a share of 6 reads.
         assert_eq!(
             super::path_mode::read_limit(doc.nodes().expect("counted")),
@@ -16367,11 +16379,14 @@ fn a_read_moving_forward_counts_more_than_one_read_again_8288() {
 /// document ([`super::path_mode::run_program_over`]): on the call machine through the index where
 /// it can (#7977 step 9), else materialized. Each output is streamed to `on_value` as a node's
 /// cursor or an owned value.
+///
+/// `Err` with the outputs it handed on when the machine gave the document back to the shipped
+/// route (#8314, [`super::path_mode::HandedBack`]): the caller runs the shipped route over it.
 fn machine_over<C: DocumentCursor>(
     expr: &Expr,
     cursor: C,
     on_value: &mut dyn FnMut(GenericResult<C::Value>) -> bool,
-) -> Option<Control> {
+) -> Result<Option<Control>, usize> {
     // #3702's slot scans are opened by a run over the document itself (`DocNodes::begin`).
     let doc = CursorDocument::<_, JqSemantics>::new(cursor);
     super::path_mode::run_program_over(expr, &doc, &mut |v| match v {
@@ -16382,6 +16397,7 @@ fn machine_over<C: DocumentCursor>(
             Err(e) => on_value(GenericResult::Error(e)),
         },
     })
+    .map_err(|handed| handed.0)
 }
 
 /// A yq-mode program pinned to the call machine (#7977 step 10) over the document `cursor` is
@@ -16420,16 +16436,21 @@ fn machine_over_yq<S: EvalSemantics, C: DocumentCursor>(
 
 /// [`machine_over`] collected, as [`path_mode_collect`] collects a run over an owned input: the
 /// nodes as cursors while every output is one, else every output owned.
+///
+/// A run the machine gave back (#8314) is the shipped route's, as `SUCCINCTLY_CALL_MACHINE=0`
+/// runs it.
 pub(crate) fn machine_over_collect<C: DocumentCursor>(
     expr: &Expr,
     cursor: C,
 ) -> GenericResult<C::Value> {
     let mut outputs: Vec<GenericResult<C::Value>> = Vec::new();
-    let control = machine_over(expr, cursor, &mut |v| {
+    match machine_over(expr, cursor, &mut |v| {
         outputs.push(v);
         true
-    });
-    collect_machine_outputs::<JqSemantics, _>(outputs, control)
+    }) {
+        Ok(control) => collect_machine_outputs::<JqSemantics, _>(outputs, control),
+        Err(_) => eval_with_cursor_shipped::<JqSemantics, C>(expr, cursor),
+    }
 }
 
 /// The outputs of a run of the machine over a document, and the escape that ended it, as one
@@ -16678,7 +16699,7 @@ fn eval_each_owned_input_in(
 ) -> OwnedInput {
     with_anchor_scope::<JqSemantics, _>(expr, || {
         let _handed = super::path_mode::handed_scope();
-        match super::path_mode::route(expr) {
+        match super::path_mode::route_over_value(expr) {
             Route::Interpreter => {
                 return OwnedInput::Answered(super::path_mode::run_program(
                     expr,
@@ -16728,7 +16749,21 @@ fn eval_each_with_cursor_unscoped<S: EvalSemantics, C: DocumentCursor>(
     if S::TAG == EvalTag::Jq {
         let _handed = super::path_mode::handed_scope();
         match super::path_mode::route(expr) {
-            Route::Interpreter => return machine_over(expr, cursor, on_value),
+            Route::Interpreter => {
+                // A run the machine gave back (#8314) is the shipped route's from the start, its
+                // first outputs, which the machine handed on already, skipped.
+                let mut skip = match machine_over(expr, cursor, on_value) {
+                    Ok(control) => return control,
+                    Err(handed) => handed,
+                };
+                return eval_each_with_cursor_shipped::<S, C>(expr, cursor, &mut |v| {
+                    if skip > 0 {
+                        skip -= 1;
+                        return true;
+                    }
+                    on_value(v)
+                });
+            }
             Route::Refused(e) => return Some(Control::Error(e)),
             Route::Shipped => {}
         }

@@ -1577,6 +1577,46 @@ pub(crate) fn route(program: &Expr) -> Route {
     }
 }
 
+/// [`route`] for an entry that runs `program` over a value it holds rather than over a document's
+/// index (`-s`'s array, a library call over an `OwnedValue`): the shipped route for a program the
+/// call machine takes that reads one of succinctly's extensions (#8314). The machine answers those
+/// over the nodes of a document only, and gives a document back to the shipped route wherever a
+/// value would stand at a position it does not carry (`Vm::give_back`), which over a value is
+/// everywhere; the shipped route is what `SUCCINCTLY_CALL_MACHINE=0` runs.
+pub(crate) fn route_over_value(program: &Expr) -> Route {
+    over_value(program, route(program))
+}
+
+/// [`route_over_value`] of a route already decided for `program`: for an entry that runs a program
+/// the machine was handed over the document and every other over a value (`eval_full`, #8315).
+pub(crate) fn over_value(program: &Expr, route: Route) -> Route {
+    match route {
+        // An extension reaches this route only on the machine: the interpreter declines it.
+        Route::Interpreter if holds_extension(program) => Route::Shipped,
+        route => route,
+    }
+}
+
+/// Whether `program` reads one of succinctly's extensions ([`declined_construct`]'s
+/// `Declined::Extension`): asked of the pinned machine's code where the program is pinned.
+fn holds_extension(program: &Expr) -> bool {
+    #[cfg(feature = "std")]
+    {
+        let (key, code) = PINNED_ROUTE.with(Cell::get);
+        if key == program as *const Expr as usize && code == PIN_MACHINE {
+            return PINNED_MACHINE.with(|machine| {
+                machine
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|machine| machine.extensions())
+            });
+        }
+    }
+    any_subexpr(program, &mut |e| {
+        matches!(declined_construct(e), Some(Declined::Extension(_)))
+    })
+}
+
 /// [`route`] decided afresh: the walk a run whose program [`pin_route`] did not
 /// pin makes per document.
 fn route_unpinned(program: &Expr) -> Route {
@@ -1626,8 +1666,11 @@ fn route_walked(
     }
     // #7977: with the call machine on (`set_call_machine`), a program it takes runs on this
     // route, where `run_program_seeing` hands it to the machine. Off (`set_call_machine(false)`),
-    // the machine is never asked, so nothing of it runs.
-    if extension.is_none() && vm::switched_on() {
+    // the machine is never asked, so nothing of it runs. Since #8314 it takes one that reads a
+    // succinctly extension too, which then runs over its document read through the index
+    // ([`run_program_over`]), and on the shipped route where an entry hands it a value
+    // ([`route_over_value`]).
+    if vm::switched_on() {
         *machine = vm::decide_noted(program, wants).map(Rc::new);
         if unpinned {
             // An entry whose result cannot hold an owned value (`eval_lenient`) declines the
@@ -2637,8 +2680,10 @@ pub(crate) trait DocNodes {
     /// (#8288): an NDJSON record shorter than `least` bytes is.
     fn small(&self, least: usize) -> bool;
     /// Start remembering what the run materializes of the document, so a node read again (or a
-    /// node inside one read before) shares the value built first (#8251's review).
-    fn begin(&self);
+    /// node inside one read before) shares the value built first (#8251's review). `lazy`: a run
+    /// that never materializes the document (#8314: it reads an extension, which the nodes answer),
+    /// which remembers nothing of it and counts no read share, as the shipped route reads it.
+    fn begin(&self, lazy: bool);
     /// Whether the run has materialized the document's root, having materialized more of the
     /// document than the document holds: from then on it reads a node as its owned value, shared
     /// with the root's, as the materializing machine reads it.
@@ -2822,16 +2867,73 @@ impl Drop for UnpinnedRun {
 /// constructor, a write or an `Interp` leaf reads, a leaf over a node running on the shipped
 /// evaluator. Every other program, and every smaller document, has its document materialized, as
 /// [`run_program`] takes it.
+///
+/// A program that reads one of succinctly's extensions (#8314) runs over every document through
+/// its index, whatever its size, and never materializes it: a leaf reads the extension from the
+/// node it runs over. Where a value would stand at a position the machine does not carry, the run
+/// stops and gives the document back ([`HandedBack`]): the caller runs the shipped route over it
+/// from the start, skipping the outputs this run already handed on, which are its first ones.
 pub(crate) fn run_program_over(
     program: &Expr,
     doc: &dyn DocNodes,
     on_value: &mut dyn FnMut(DocVal) -> bool,
-) -> Option<Control> {
+) -> Result<Option<Control>, HandedBack> {
     let machine = if vm::switched_on() {
         machine_for(program)
     } else {
         None
     };
+    if let Some(machine) = machine.as_ref().filter(|m| m.extensions()) {
+        return run_extensions_over(program, machine, doc, on_value);
+    }
+    Ok(run_program_over_with(program, machine, doc, on_value))
+}
+
+/// A call machine run over a document gave it back to the shipped route after handing on this
+/// many outputs (#8314, [`run_program_over`]).
+#[derive(Debug)]
+pub(crate) struct HandedBack(pub(crate) usize);
+
+/// [`run_program_over`] of a program that reads one of succinctly's extensions (#8314).
+fn run_extensions_over(
+    program: &Expr,
+    machine: &Rc<vm::Compiled>,
+    doc: &dyn DocNodes,
+    on_value: &mut dyn FnMut(DocVal) -> bool,
+) -> Result<Option<Control>, HandedBack> {
+    vm::note(CallMachineEvent::OverDocument);
+    doc.begin(true);
+    let mut restart = false;
+    let mut emitted = 0usize;
+    let control = with_prelude(|prelude| {
+        let interp = Interp::new(prelude);
+        interp.next_label.set(LabelNumbers::resume(program));
+        interp.key_ids.set(machine.hands_out_keys());
+        let mut counting = |v: DocVal| {
+            emitted += 1;
+            on_value(v)
+        };
+        let result = vm::run_over(&interp, machine, doc, &mut counting, &mut restart);
+        if !restart {
+            LabelNumbers::keep(program, interp.next_label.get());
+        }
+        control_of(result)
+    });
+    if restart {
+        vm::note(CallMachineEvent::GivenBack);
+        return Err(HandedBack(emitted));
+    }
+    Ok(control)
+}
+
+/// [`run_program_over`] of a program that reads none of succinctly's extensions, with the
+/// machine's code for it, if it takes it, in hand.
+fn run_program_over_with(
+    program: &Expr,
+    machine: Option<Rc<vm::Compiled>>,
+    doc: &dyn DocNodes,
+    on_value: &mut dyn FnMut(DocVal) -> bool,
+) -> Option<Control> {
     // A run whose route is pinned (the CLI) reads a document of [`DOCUMENT_NODES`] or more through
     // its index; an unpinned one (an in-process caller) reads every document so, so that a node it
     // answers is a node of the document, which the library's entries hand back borrowed, as the
@@ -2861,7 +2963,7 @@ pub(crate) fn run_program_over(
             // Whether the route is pinned, not the threshold: a pinned run at
             // `SUCCINCTLY_DEBUG_CALL_MACHINE_DOCUMENT_NODES=0` still switches.
             let _unpinned = UnpinnedRun::enter(!pinned);
-            doc.begin();
+            doc.begin(false);
         }
         let mut restart = false;
         let control = with_prelude(|prelude| {
@@ -2933,7 +3035,7 @@ pub(crate) fn run_yq_over(
 ) -> Result<Option<Control>, GivenBack> {
     let machine = machine_for(program).ok_or(GivenBack)?;
     vm::note(CallMachineEvent::OverDocument);
-    doc.begin();
+    doc.begin(false);
     let mut restart = false;
     let mut held = 0usize;
     let control = with_prelude(|prelude| {

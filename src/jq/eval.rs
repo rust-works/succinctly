@@ -43129,17 +43129,23 @@ pub fn eval_full<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 ) -> QueryResult<'a, W> {
     if S::TAG == EvalTag::Jq && !matches!(expr, Expr::Identity) {
         let _handed = super::path_mode::handed_scope();
-        match super::path_mode::route(expr) {
-            // A program the call machine takes runs over the document read through its index, so a
-            // node it answers comes back borrowed, as on the shipped route (#8315).
-            super::path_mode::Route::Interpreter if super::path_mode::machine_handed(expr) => {
-                return match generic_to_query_result::<W, S>(
-                    super::eval_generic::machine_over_collect(expr, cursor),
-                ) {
-                    QueryResult::OneCursor(c) => QueryResult::One(c.value()),
-                    other => other,
-                };
-            }
+        let route = super::path_mode::route(expr);
+        // A program the call machine takes runs over the document read through its index, so a
+        // node it answers comes back borrowed, as on the shipped route (#8315); one that reads an
+        // extension can be given back to the shipped route there (#8314).
+        if matches!(route, super::path_mode::Route::Interpreter)
+            && super::path_mode::machine_handed(expr)
+        {
+            return match generic_to_query_result::<W, S>(super::eval_generic::machine_over_collect(
+                expr, cursor,
+            )) {
+                QueryResult::OneCursor(c) => QueryResult::One(c.value()),
+                other => other,
+            };
+        }
+        // Every other program the interpreter takes runs over the materialized document, a value,
+        // where an extension program takes the shipped route (`route_over_value`, #8314).
+        match super::path_mode::over_value(expr, route) {
             super::path_mode::Route::Interpreter => {
                 return match super::eval_generic::to_owned_cursor::<S, _>(&cursor) {
                     Ok(input) => path_mode_query(expr, input),
@@ -43299,7 +43305,7 @@ pub fn eval_owned_with_file_index<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>
     // natively runs whole through the path-mode interpreter.
     if S::TAG == EvalTag::Jq {
         let _handed = super::path_mode::handed_scope();
-        match super::path_mode::route(expr) {
+        match super::path_mode::route_over_value(expr) {
             super::path_mode::Route::Interpreter => return path_mode_query(expr, input.clone()),
             super::path_mode::Route::Refused(e) => return QueryResult::Error(e),
             super::path_mode::Route::Shipped => {}

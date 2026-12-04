@@ -32748,15 +32748,23 @@ fn test_settled_operand_keeps_jq_order_3296() -> Result<()> {
 /// a lazy-link chain with a path-context builtin (`key`) at the base case (the
 /// generic evaluator's path-context arms) refuses where it aborted the process,
 /// and answers shallow. The same chain read inside `path()` or `|=` runs through
-/// the path-mode interpreter since #5223 and answers.
+/// the path-mode interpreter since #5223 and answers. Since #8314 the call machine
+/// runs the chain with `key` too, and answers it; the shipped route
+/// (`SUCCINCTLY_CALL_MACHINE=0`) still refuses it.
 #[test]
 fn test_argument_chain_refuses_on_the_path_routes_3262() -> Result<()> {
     let def = "def f(n): if n == 0 then .a else f(n - 1 | select(true)) end;";
     let filter = "def f(n): if n == 0 then (.a | key) else f(n - 1 | select(true)) end; f(3000)";
-    let (stdout, stderr, code) = run_jq_full(&["-c", filter], Some(r#"{"a":{"b":1}}"#))?;
+    let (stdout, stderr, code) = run_jq_shipped(&["-c", filter], Some(r#"{"a":{"b":1}}"#))?;
     assert_eq!(code, 5, "{filter}: stdout: {stdout:?} stderr: {stderr:?}");
     assert!(
         stderr.contains("exceeded maximum recursion depth"),
+        "{filter}: stderr: {stderr:?}"
+    );
+    let (stdout, stderr, code) = run_jq_full(&["-c", filter], Some(r#"{"a":{"b":1}}"#))?;
+    assert_eq!(
+        (stdout.trim_end(), code),
+        (r#""a""#, 0),
         "{filter}: stderr: {stderr:?}"
     );
     // The path-mode interpreter (#5223) runs `path` and `|=` on the CLI's

@@ -769,6 +769,8 @@ jobs:
             testCmd: cargo test --verbose --features simd
           # #3698, #5494, #5705: the slowest jq_cli_tests (20 of them) and all of `yq_cli_tests`, split out
           # of `cli-gated`; same list and guards as the x86_64 leg's (see the comments on its entries).
+          # #8061: also the binary's own unit tests (`src/large_alloc.rs`, the macOS allocator; Linux
+          # compiles it out), which no `--test` target runs; this leg already builds the CLI.
           - name: deep-recursion
             buildCli: true
             testCmd: |
@@ -776,6 +778,7 @@ jobs:
               python3 scripts/test_cli_gated_tests.py
               scripts/deep-recursion-tests.sh run
               cargo test --features cli --test yq_cli_tests
+              cargo test --features cli --bin succinctly
     env:
       # Apple Silicon has NEON but no SVE/SVE2, so only NEON is pinned; the
       # SVE2 suites are *expected* to print `SKIPPED` lines on this leg. SVE2
