@@ -487,7 +487,29 @@ pub(super) enum FastLeaf {
         start: Option<i64>,
         end: Option<i64>,
     },
+    /// `add`, `reverse` or `flatten` alone, over an owned array (#8336): a native fold leaf would
+    /// otherwise write the array out and index it again for the shipped evaluator, about 8,000
+    /// instructions a call, so `add` of a two-element array in a million-iteration `reduce` ran
+    /// 1.6x slower than the prelude's `reduce` did; and that bridge walks a value by recursion,
+    /// which refused one past about 250,000 levels where the prelude's fold, which never walks it,
+    /// answered. `add` runs the machine's own `+`, `reverse` reverses and `flatten` flattens on a
+    /// heap stack, over an array of at most [`FOLD_FAST_ELEMENTS`] elements (a longer one is the
+    /// shipped fold's, which `add` needs to be linear where a repeated `+` of strings or arrays is
+    /// not, and which keeps a large array's cost as it was); `reverse` has no bound. What it does
+    /// not answer (a non-array, an error) is the general path's.
+    Fold(Fold),
 }
+
+/// Which builtin a [`FastLeaf::Fold`] is.
+#[derive(Clone, Copy)]
+pub(super) enum Fold {
+    Add,
+    Reverse,
+    Flatten,
+}
+
+/// The most elements `add` and `flatten` take on [`FastLeaf::Fold`] themselves.
+pub(super) const FOLD_FAST_ELEMENTS: usize = 32;
 
 /// One part of a [`FastLeaf::Interpolation`].
 pub(super) enum FastPart {
@@ -536,6 +558,9 @@ fn fast_leaf(e: &Expr, vars: &[(Box<str>, u16, u16)]) -> Option<FastLeaf> {
             start: *start,
             end: *end,
         }),
+        Expr::Builtin(Builtin::Add) => Some(FastLeaf::Fold(Fold::Add)),
+        Expr::Builtin(Builtin::Reverse) => Some(FastLeaf::Fold(Fold::Reverse)),
+        Expr::Builtin(Builtin::Flatten) => Some(FastLeaf::Fold(Fold::Flatten)),
         _ => None,
     }
 }
@@ -2442,7 +2467,14 @@ impl<'e> Compiler<'_, 'e> {
         } else {
             Vec::new()
         };
-        let fast = if native || self.staged || ext {
+        // A native leaf has none but the folds (#8336): the rest read their operands as values.
+        let fast = if self.staged
+            || ext
+            || (native
+                && !matches!(
+                    e,
+                    Expr::Builtin(Builtin::Add | Builtin::Reverse | Builtin::Flatten)
+                )) {
             None
         } else {
             fast_leaf(&e, &vars)

@@ -5841,3 +5841,101 @@ fn add_join_flatten_and_reverse_run_as_native_leaves_8336() {
         );
     }
 }
+
+/// `add`, `flatten` and `reverse` of a small array the run holds as a value answer from the value
+/// ([`compile::FastLeaf::Fold`], #8336), where a native leaf would write the array out and index
+/// it again for the shipped evaluator: the bridge cost about 8,000 instructions a call. Every
+/// expected output was captured from `/usr/bin/jq` 1.7.1. What the shape does not answer (a
+/// non-array, an error, an array past [`compile::FOLD_FAST_ELEMENTS`] for `add`) is the general
+/// path's, which raises the errors.
+#[test]
+fn add_and_reverse_of_a_small_value_answer_without_the_bridge_8336() {
+    const F: &str = "def r($n): if $n <= 0 then . else r($n - 1) end; ";
+    let err = |m: &str| Answer {
+        outputs: Vec::new(),
+        error: Some(String::from(m)),
+    };
+    let rows: Vec<(String, Answer, bool)> = vec![
+        ("[1,2] as $a | r(1) | $a | add".into(), ok(&["3"]), true),
+        (
+            "[1,2] as $a | r(1) | $a | reverse".into(),
+            ok(&["[2,1]"]),
+            true,
+        ),
+        (
+            r#"["a","b"] as $a | r(1) | $a | add"#.into(),
+            ok(&[r#""ab""#]),
+            true,
+        ),
+        (
+            "[[1],[2]] as $a | r(1) | $a | add".into(),
+            ok(&["[1,2]"]),
+            true,
+        ),
+        (
+            r#"[{"a":1},{"b":2}] as $a | r(1) | $a | add"#.into(),
+            ok(&[r#"{"a":1,"b":2}"#]),
+            true,
+        ),
+        ("[] as $a | r(1) | $a | add".into(), ok(&["null"]), true),
+        ("[] as $a | r(1) | $a | reverse".into(), ok(&["[]"]), true),
+        ("[null,1] as $a | r(1) | $a | add".into(), ok(&["1"]), true),
+        (
+            "[1.5,2.25] as $a | r(1) | $a | add".into(),
+            ok(&["3.75"]),
+            true,
+        ),
+        (
+            r#"[3,[1],"x"] as $a | r(1) | $a | reverse"#.into(),
+            ok(&[r#"["x",[1],3]"#]),
+            true,
+        ),
+        (
+            "[1,[2,[3]]] as $a | r(1) | $a | flatten".into(),
+            ok(&["[1,2,3]"]),
+            true,
+        ),
+        (
+            "[[],[[]]] as $a | r(1) | $a | flatten".into(),
+            ok(&["[]"]),
+            true,
+        ),
+        ("[] as $a | r(1) | $a | flatten".into(), ok(&["[]"]), true),
+        (
+            r#"[{"a":[1]},[2],[[null,"x"]]] as $a | r(1) | $a | flatten"#.into(),
+            ok(&[r#"[{"a":[1]},2,null,"x"]"#]),
+            true,
+        ),
+        // The interpreter's: errors, and an input that is no array.
+        (
+            r#"[1,"a"] as $a | r(1) | $a | add"#.into(),
+            err(r#"number (1) and string ("a") cannot be added"#),
+            false,
+        ),
+        (
+            "{\"a\":1,\"b\":2} as $a | r(1) | $a | add".into(),
+            ok(&["3"]),
+            false,
+        ),
+        (
+            "null as $a | r(1) | $a | reverse".into(),
+            ok(&["[]"]),
+            false,
+        ),
+        // Past the bound `add` is the shipped fold's.
+        (
+            "[range(40)] as $a | r(1) | $a | add".into(),
+            ok(&["780"]),
+            false,
+        ),
+    ];
+    for (filter, want, fast) in rows {
+        let filter = format!("{F}{filter}");
+        let (answer, answered) = machine_fast(&filter, true);
+        assert_eq!(answer, want, "{filter}");
+        assert_eq!(answered > 0, fast, "{filter}");
+        let (generic, answered) = machine_fast(&filter, false);
+        assert_eq!(generic, want, "{filter} without the fast leaves");
+        assert_eq!(answered, 0, "{filter}");
+    }
+}

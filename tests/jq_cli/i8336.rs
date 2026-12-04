@@ -319,3 +319,25 @@ fn reverse_over_an_array_past_the_index_ceiling_is_linear_8336() -> Result<()> {
     assert_eq!(out, "2200000\n");
     Ok(())
 }
+
+/// A value built past the native stack goes through `add`, `flatten` and `reverse` on the call
+/// machine as it went through the prelude's fold, which never walked it (#8336): a small array
+/// is folded on the machine's own stack, where the native leaf's bridge refused it past about
+/// 250,000 levels (`nesting depth exceeds limit of the native stack`). jq 1.7.1 answers at 100,000
+/// levels and segfaults from 200,000. An array of more than 32 elements still takes the bridge
+/// (`docs/compliance/jq/limitations.md`, "Building").
+#[test]
+fn a_small_array_holding_a_very_deep_value_is_folded_not_refused_8336() -> Result<()> {
+    for builtin in ["add", "flatten", "reverse"] {
+        for depth in [100_000, 1_000_000] {
+            let program = format!("{DEF}reduce range({depth}) as $i (0; [.]) | {builtin} | length");
+            let (out, err, exit_code) = run_jq_full(&["-nc", &program], None)?;
+            assert_eq!(
+                (out.as_str(), err.as_str(), exit_code),
+                ("1\n", "", 0),
+                "{builtin} at {depth} levels"
+            );
+        }
+    }
+    Ok(())
+}
