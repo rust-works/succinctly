@@ -16,8 +16,8 @@
 //! last stage; a bind; a label) meets the demand-driven loop, which ends after
 //! `MAX_EMPTY_REPEAT_ROUNDS` empty rounds without a refusal, as it does for a `limit` or `first`.
 //! The pins below follow that rule, not jq, and are recorded in
-//! `docs/compliance/jq/limitations.md` ("A `repeat` that outputs nothing under a collector,
-//! #8321"). #8332 shrinks the routes that reach it.
+//! `docs/compliance/jq/limitations.md` ("A `repeat` that outputs nothing under a collector
+//! (#8321)"). #8332 shrinks the routes that reach it.
 
 use anyhow::Result;
 
@@ -79,11 +79,24 @@ fn test_a_stoppable_repeat_ends_after_its_empty_rounds_on_both_routes_8321() -> 
     Ok(())
 }
 
-/// The shipped evaluators refuse a `repeat` the collector holds directly, and answer `[]` (or
-/// nothing, under `last`) when the collector reaches it through the streaming driver: the
-/// empty-round rule (#8332 shrinks the routes that reach it).
+/// The run's own output is not a collector: the stream ends after the same empty rounds on both
+/// routes, with no output and no error.
 #[test]
-fn test_the_shipped_route_ends_an_empty_repeat_silently_under_a_collector_8321() -> Result<()> {
+fn test_a_top_level_empty_repeat_ends_silently_on_both_routes_8321() -> Result<()> {
+    let filter = format!("{DEF}repeat(.[]?) | r(1) | type");
+    let machine = run_jq_full(&["-nc", &filter], None)?;
+    let shipped = run_jq_shipped(&["-nc", &filter], None)?;
+    assert_eq!((machine.0.as_str(), machine.2), ("", 0), "{:?}", machine.1);
+    assert_eq!((shipped.0.as_str(), shipped.2), ("", 0), "{:?}", shipped.1);
+    Ok(())
+}
+
+/// The shipped evaluators refuse a collector or `reduce` that drains the `repeat` eagerly, and
+/// answer `[]` (or nothing, under `last`) when the collector reaches it through the streaming
+/// driver: the empty-round rule (#8332 shrinks the routes that reach it).
+#[test]
+fn test_the_shipped_route_refuses_or_ends_an_empty_repeat_by_how_it_is_drained_8321() -> Result<()>
+{
     for body in [
         "[repeat(.[]?)] | length",
         "[repeat(.[]?) | type]",
@@ -102,6 +115,7 @@ fn test_the_shipped_route_ends_an_empty_repeat_silently_under_a_collector_8321()
     for body in [
         "[repeat(.[]?) | r(1) | type]",
         "[repeat(empty) | r(1) | type]",
+        "[repeat(.[]?) | r(1) | debug | type]",
         "[(repeat(.[]?) | r(1)) | type]",
         "[1 | repeat(.[]?) | r(1) | type]",
         "[label $f | repeat(.[]?) | r(1) | type]",
