@@ -17377,6 +17377,18 @@ fn stages_hold_retrying_bind(stages: &[Expr]) -> bool {
     stages.iter().any(contains_retrying_pattern_bind)
 }
 
+/// Whether a lazy value meeting `stage` in [`fold_pipe_stages_sink`] has to be forced and run on
+/// through the streaming owned route (#8305): in jq mode, a stage that may answer more than once
+/// ([`stage_settles`] refuses it). The per-stage fold answers such a stage through the collecting
+/// [`eval_on_owned`], which ran every output of the stage before the consumer could stop it:
+/// `first(keys_unsorted | combinations(1000))` refused a product of 2^1000 rows that jq never
+/// builds, and `first(map(.) | (1, ("B" | stderr)))` printed a `B` jq never reaches. The stages
+/// the fold answers natively (`length`, `.[n]`, `map(f)`, `first`, ...) settle, so they keep it;
+/// `.[]` is streamed by the fold itself. yq mode keeps the fold, whose answer it has always had.
+fn stage_streams_past_lazy<S: EvalSemantics>(stage: &Expr) -> bool {
+    S::TAG == EvalTag::Jq && !stage_settles(stage, true)
+}
+
 /// Whether the eager fold has to run `stages` as one pipe over `current` (#7337): a lazy value, or
 /// a `ManyOwned`, and a bind in the stages. Asked of the value's shape first, so a pipe without
 /// either pays a comparison.
@@ -18880,12 +18892,15 @@ fn fold_pipe_stages_sink<S: EvalSemantics, V: DocumentValue>(
         // next alternative as in jq. The per-stage fold would run the bind to completion first.
         // Forced at the first stage, so nothing it leaves reaches a later stage lazy or as a
         // `ManyOwned` with the bind still to come.
-        if current.is_lazy() && stages_hold_retrying_bind(&stages[j..]) {
-            current = current.materialize_lazy::<S>();
-        }
         let expr = &stages[j];
         let rest = &stages[j + 1..];
         let is_iterate = matches!(unwrap_paren(expr), Expr::Iterate);
+        if current.is_lazy()
+            && (stages_hold_retrying_bind(&stages[j..])
+                || (!is_iterate && stage_streams_past_lazy::<S>(expr)))
+        {
+            current = current.materialize_lazy::<S>();
+        }
         current = match current {
             GenericResult::LazyKeys {
                 fields,
@@ -63676,6 +63691,54 @@ mod tests {
             prefix.iter().map(|s| (*s).to_string()).collect(),
             Box::new(Summary::Break("out".to_string())),
         )
+    }
+
+    /// #8305: a lazy value (`keys`, `keys_unsorted`, `map(f)`, `[.[]]`) meeting a stage that may
+    /// answer more than once is forced and run on through the streaming route, so a consumer that
+    /// stops (`first`, `limit`, `label`, `isempty`) stops the stage: the fold ran it through the
+    /// collecting evaluator, which refused the 2^1000 rows of `combinations(1000)` that jq never
+    /// builds (and a `?` then turned the refusal into no output). Each answer is jq 1.7.1's.
+    #[test]
+    fn a_generator_stage_after_a_lazy_value_stops_with_its_consumer_8305() {
+        let json = br#"{"a":[1,2],"b":[3,4]}"#;
+        let values = |vs: &[&str]| Summary::Values(vs.iter().map(|s| (*s).to_string()).collect());
+        for prefix in ["keys", "keys_unsorted", "[.[]]", "map(.)", "[.[]] | map(.)"] {
+            for (filter, answer) in [
+                (
+                    format!("[limit(2; ({prefix} | combinations(1000)?) // 1) | length]"),
+                    "[1000,1000]",
+                ),
+                (
+                    format!("[limit(2; {prefix} | combinations(1000)) | length]"),
+                    "[1000,1000]",
+                ),
+                (
+                    format!("[first({prefix} | combinations(1000)) | length]"),
+                    "[1000]",
+                ),
+                (
+                    format!("[label $o | {prefix} | combinations(1000) | length, break $o]"),
+                    "[1000]",
+                ),
+                (format!("isempty({prefix} | combinations(1000))"), "false"),
+            ] {
+                assert_eq!(summarize(json, &filter), values(&[answer]), "{filter}");
+            }
+        }
+        // A stage that answers once keeps the fold, the `map(f) | first` of #725 included.
+        assert!(!stage_streams_past_lazy::<JqSemantics>(
+            &crate::jq::parse("length").unwrap()
+        ));
+        assert!(!stage_streams_past_lazy::<JqSemantics>(
+            &crate::jq::parse("map(.)").unwrap()
+        ));
+        assert!(stage_streams_past_lazy::<JqSemantics>(
+            &crate::jq::parse("combinations(2)").unwrap()
+        ));
+        // yq mode keeps the fold whatever the stage.
+        assert!(!stage_streams_past_lazy::<YqSemantics>(
+            &crate::jq::parse("combinations(2)").unwrap()
+        ));
     }
 
     /// #7337: the eager fold (`eval_generic::eval`, which the CLI's sink route does not reach for
