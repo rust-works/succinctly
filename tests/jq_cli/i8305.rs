@@ -51,6 +51,21 @@ const ROWS: &[(&str, &str)] = &[
     (r#"[first(keys | (1, ("B" | stderr)))]"#, "[1]"),
     (r#"[first(map(.) | (1, ("B" | stderr)))]"#, "[1]"),
     (r#"[limit(1; [.[]] | (.[0], ("B" | stderr)))]"#, "[[1,2]]"),
+    // A chain whose head the lazy fold reads natively (`.[0]`, a slice, an object's `.k`) streams
+    // the rest of the chain, a generator after `[]` included.
+    (
+        "[limit(2; ([.[]] | .[0:1][] | combinations(1000)?) // 1) | length]",
+        "[1000,1000]",
+    ),
+    (
+        "[limit(1; [.[]] | (.[0] | combinations(1000))) | length]",
+        "[1000]",
+    ),
+    (
+        r#"[first({a: .a, b: .b} | .a[] | (., ("B" | stderr)))]"#,
+        "[1]",
+    ),
+    (r#"[first([.[]] | .[0][] | (., ("B" | stderr)))]"#, "[1]"),
 ];
 
 fn expect(
