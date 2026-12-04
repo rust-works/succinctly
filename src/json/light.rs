@@ -114,6 +114,18 @@ pub struct JsonIndex<W = Vec<u64>> {
     /// as NaN (#3034). Provenance, not spelling, is what keeps the two
     /// apart.
     bridge_tokens: bool,
+    /// jq's parse-depth verdict on the text this index was built over (#8330): `Some(message)`
+    /// when jq 1.7.1's parser refuses it for nesting past its limit, `None` when it does not, and
+    /// unset until a jq-mode library entry first asks ([`JsonIndex::jq_depth_fault_cell`]).
+    ///
+    /// Read on every jq-mode evaluation through the library's document entries, so it is cached
+    /// here, once per index, rather than recomputed per call: the check reads the whole of the
+    /// balanced parentheses. It is set lazily rather than during `build()` so that an index no
+    /// jq-mode entry evaluates (the CLI's, which applies the limit itself, or a yq one) never pays
+    /// for it. The first caller's `text` wins, as for `lines`.
+    ///
+    /// Left out of `Debug`, like `seq_hint`: whether a query has run yet is not part of the index.
+    jq_depth_fault: OnceCell<Option<Box<str>>>,
 }
 
 impl<W: core::fmt::Debug> core::fmt::Debug for JsonIndex<W> {
@@ -416,6 +428,7 @@ impl JsonIndex<Vec<u64>> {
                 seq_hint: Cell::new(SeqHint::NONE),
                 close_runs: RefCell::new(Vec::new()),
                 bridge_tokens: false,
+                jq_depth_fault: OnceCell::new(),
             };
         }
 
@@ -431,6 +444,7 @@ impl JsonIndex<Vec<u64>> {
             seq_hint: Cell::new(SeqHint::NONE),
             close_runs: RefCell::new(Vec::new()),
             bridge_tokens: false,
+            jq_depth_fault: OnceCell::new(),
         }
     }
 
@@ -513,6 +527,7 @@ impl JsonIndex<Vec<u64>> {
             seq_hint: Cell::new(SeqHint::NONE),
             close_runs: RefCell::new(Vec::new()),
             bridge_tokens: true,
+            jq_depth_fault: OnceCell::new(),
         }
     }
 
@@ -569,6 +584,7 @@ impl<W: AsRef<[u64]>> JsonIndex<W> {
             seq_hint: Cell::new(SeqHint::NONE),
             close_runs: RefCell::new(Vec::new()),
             bridge_tokens: false,
+            jq_depth_fault: OnceCell::new(),
         }
     }
 
@@ -588,6 +604,20 @@ impl<W: AsRef<[u64]>> JsonIndex<W> {
     #[inline]
     pub fn bp(&self) -> &BalancedParens<W> {
         &self.bp
+    }
+
+    /// Whether this index was built over the jq reindex bridge's own text
+    /// ([`build_reindex`](Self::build_reindex)): a value the evaluator wrote out, not a text a
+    /// caller handed it (#3034, #8330).
+    #[inline]
+    pub(crate) fn is_reindex(&self) -> bool {
+        self.bridge_tokens
+    }
+
+    /// The cell holding jq's parse-depth verdict on this index's text (#8330); see the field.
+    #[inline]
+    pub(crate) fn jq_depth_fault_cell(&self) -> &OnceCell<Option<Box<str>>> {
+        &self.jq_depth_fault
     }
 
     /// One past the closer of the close parenthesis `close`, from a run a previous
@@ -5163,6 +5193,12 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for JsonCursor<'a, W> {
     #[inline]
     fn tree_depth(&self) -> Option<usize> {
         self.index.bp().depth(self.bp_pos)
+    }
+
+    /// Computed once per index and cached there (#8330).
+    #[inline]
+    fn jq_document_depth_fault(&self) -> Option<&str> {
+        crate::jq::document_depth_fault(self)
     }
 
     type Value = StandardJson<'a, W>;

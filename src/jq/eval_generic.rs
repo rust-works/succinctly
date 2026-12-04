@@ -15537,6 +15537,9 @@ fn filename_for_path(path: &[OwnedValue]) -> String {
 /// This entry point preserves cursor position metadata, enabling
 /// `line` and `column` builtins to return actual values. It uses jq semantics;
 /// use [`eval_with_cursor_using`] to select yq semantics.
+///
+/// A JSON document nested past jq 1.7.1's parse limit (256 arrays deep, 129 objects) is refused
+/// before the program runs, as [`eval_with_cursor_using`] describes (#8330).
 pub fn eval_with_cursor<C: DocumentCursor>(expr: &Expr, cursor: C) -> GenericResult<C::Value> {
     eval_with_cursor_using::<JqSemantics, C>(expr, cursor)
 }
@@ -15566,11 +15569,54 @@ pub fn eval_with_cursor<C: DocumentCursor>(expr: &Expr, cursor: C) -> GenericRes
 /// Same `takes_input_queue_bridge` condition as [`eval_using`] (#1504),
 /// cursor-metadata carve-out included; see its doc comment for why the
 /// bridge is gated rather than unconditional.
+///
+/// # Parse depth
+///
+/// In jq mode, a JSON document jq 1.7.1's parser refuses for its nesting (an array 257 levels
+/// deep, an object 129, or any mix that puts more than 256 entries on jq's parse stack) is
+/// refused before the program runs, with jq's message (`Exceeds depth limit for parsing at line
+/// 1, column 257`) as a decode-failure-tagged [`GenericResult::Error`], whatever the program
+/// (`.` included), and whichever node of the document `cursor` stands on (#8330). The verdict is
+/// computed on the first call and cached on the document's index, so later calls over the same
+/// index do not read the document again. yq mode is not checked, and neither is a document the
+/// evaluator wrote out from a value. [`eval_using`], which is handed a value rather than a
+/// document, has no text to check.
 pub fn eval_with_cursor_using<S: EvalSemantics, C: DocumentCursor>(
     expr: &Expr,
     cursor: C,
 ) -> GenericResult<C::Value> {
+    if let Some(fault) = jq_document_depth_fault::<S, C>(&cursor) {
+        return GenericResult::Error(fault);
+    }
+    eval_with_cursor_prechecked::<S, C>(expr, cursor)
+}
+
+/// [`eval_with_cursor_using`] without its jq parse-depth check (#8330): for a caller that has
+/// applied jq's limit to the document itself, as `succinctly jq` does with the position of the
+/// document in its input stream and `--slurp`'s rule (#5497), or whose cursor stands on a value
+/// it wrote out rather than a document it read.
+///
+/// Not a supported entry point.
+#[doc(hidden)]
+pub fn eval_with_cursor_prechecked<S: EvalSemantics, C: DocumentCursor>(
+    expr: &Expr,
+    cursor: C,
+) -> GenericResult<C::Value> {
     with_anchor_scope::<S, _>(expr, || eval_with_cursor_unscoped::<S, C>(expr, cursor))
+}
+
+/// jq's refusal of the document `cursor` is a node of, for its parse-depth limit, as the error the
+/// library's jq-mode cursor entries return (#8330); `None` in yq mode, which follows yq.
+#[inline]
+pub(crate) fn jq_document_depth_fault<S: EvalSemantics, C: DocumentCursor>(
+    cursor: &C,
+) -> Option<EvalError> {
+    if S::TAG != EvalTag::Jq {
+        return None;
+    }
+    cursor
+        .jq_document_depth_fault()
+        .map(EvalError::decode_failure)
 }
 
 /// A `,` of branches, each evaluated in order against the same input, as one result.
@@ -16882,7 +16928,27 @@ pub fn eval_each_with_cursor<C: DocumentCursor>(
 /// demand-driven -- with this function's own sink rather than
 /// `eval_each_owned_collect`'s accumulating one. `jq -n 'inputs, debug'`
 /// interleaves like jq because of this branch, not despite it.
+///
+/// A JSON document past jq's parse-depth limit is refused in jq mode before the program runs,
+/// as [`eval_with_cursor_using`] describes: the error is the returned control, and `on_value` is
+/// never called (#8330).
 pub fn eval_each_with_cursor_using<S: EvalSemantics, C: DocumentCursor>(
+    expr: &Expr,
+    cursor: C,
+    on_value: &mut dyn FnMut(GenericResult<C::Value>) -> bool,
+) -> Option<Control> {
+    if let Some(fault) = jq_document_depth_fault::<S, C>(&cursor) {
+        return Some(Control::Error(fault));
+    }
+    eval_each_with_cursor_prechecked::<S, C>(expr, cursor, on_value)
+}
+
+/// [`eval_each_with_cursor_using`] without its jq parse-depth check, for the callers
+/// [`eval_with_cursor_prechecked`] names (#8330).
+///
+/// Not a supported entry point.
+#[doc(hidden)]
+pub fn eval_each_with_cursor_prechecked<S: EvalSemantics, C: DocumentCursor>(
     expr: &Expr,
     cursor: C,
     on_value: &mut dyn FnMut(GenericResult<C::Value>) -> bool,

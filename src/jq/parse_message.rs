@@ -1228,6 +1228,49 @@ pub fn jq_input_depth_fault<W: AsRef<[u64]>>(
 }
 
 #[cfg(test)]
+std::thread_local! {
+    /// How many times [`document_depth_fault`] computed a verdict rather than reading the one its
+    /// index holds (#8330), for the test that pins one computation per index.
+    static DOCUMENT_DEPTH_SCANS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// jq's message when its parse-depth limit refuses the document `cursor` is a node of, or `None`
+/// when jq's parser gets past every bracket in it (#8330): the check the library's jq-mode
+/// document entries make before a program runs, as `succinctly jq` does on each document it reads
+/// ([`jq_input_depth_fault`], #5497).
+///
+/// The verdict is the document's, not the node's. jq never hands a program a value of a text its
+/// parser refused, so no node of such a document is an input it would evaluate, the root or any
+/// other: a cursor `.[0]` into `[1, <300 levels>]` is refused as the root is, as jq refuses
+/// `.[0]` over that text. A node of a document jq accepts is never refused, so its own depth needs
+/// no check of its own.
+///
+/// The library's document is one text starting at line 1, column 0, which is where the message
+/// counts its position from. Computed once per index, on the first call, and read from the index
+/// on every later one ([`JsonIndex::jq_depth_fault_cell`](crate::json::JsonIndex)), so a caller
+/// that indexes once and evaluates many programs pays for one check, not one per program.
+///
+/// A document the jq reindex bridge wrote out from a value (`OwnedValue::reindexed`) is never
+/// refused: it was not parsed by jq, and a program may build a value deeper than jq can parse.
+pub(crate) fn document_depth_fault<'a, W: AsRef<[u64]>>(
+    cursor: &crate::json::light::JsonCursor<'a, W>,
+) -> Option<&'a str> {
+    let index = cursor.index();
+    if index.is_reindex() {
+        return None;
+    }
+    index
+        .jq_depth_fault_cell()
+        .get_or_init(|| {
+            #[cfg(test)]
+            DOCUMENT_DEPTH_SCANS.with(|scans| scans.set(scans.get() + 1));
+            jq_input_depth_fault(cursor.text(), index.bp(), InputSource::Stream, || (1, 0))
+                .map(String::into_boxed_str)
+        })
+        .as_deref()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

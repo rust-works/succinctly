@@ -341,6 +341,18 @@ pub trait DocumentCursor: Sized + Copy + Clone {
         false
     }
 
+    /// jq's message when its parser refuses the document this cursor is a node of for nesting
+    /// past its limit (`Exceeds depth limit for parsing at line 1, column 257`), or `None` (#8330).
+    /// The library's jq-mode cursor entries refuse such a document before the program runs, as
+    /// jq 1.7.1 and `succinctly jq` do.
+    ///
+    /// Only JSON answers: jq's limit is its JSON parser's, and a format jq does not read has no
+    /// verdict to follow. JSON caches the verdict on its index, so asking again is free.
+    #[doc(hidden)]
+    fn jq_document_depth_fault(&self) -> Option<&str> {
+        None
+    }
+
     /// jq mode's owned value of the container this cursor stands on, read in one pass over its
     /// own text when that text is plain RFC 8259 JSON, or `None` for the caller's walk to build
     /// (#6125). The value is the one the walk builds. A format whose text is not JSON answers
