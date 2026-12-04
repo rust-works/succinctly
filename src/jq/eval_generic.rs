@@ -15887,10 +15887,12 @@ struct CursorDocument<C: DocumentCursor, S: EvalSemantics = JqSemantics> {
     /// ([`super::path_mode::read_limit`]); `usize::MAX` before [`DocNodes::begin`] and once the
     /// memo has answered for the share (the root materialized, or found not to decode).
     read_limit: core::cell::Cell<usize>,
-    /// The furthest node the run has read, by id: an element or a member `EACH` hands out past it
-    /// moves forward through the document, and counts [`super::path_mode::FORWARD_READ`] reads
-    /// ([`Self::count_read`]).
+    /// The furthest node the run has read, by id: a read of a node past it reaches a node for the
+    /// first time ([`Self::fresh`]).
     furthest: core::cell::Cell<usize>,
+    /// The reads of a node past the furthest one read before it: the nodes the run has reached
+    /// through the index for the first time ([`Self::count_read`]).
+    fresh: core::cell::Cell<usize>,
     /// Whether the run has materialized the document's root ([`DocNodes::whole`]), as the memo
     /// said when it was last asked: every materialization of the run is followed by a
     /// [`Self::settle_memo`], which asks it.
@@ -15913,39 +15915,46 @@ impl<C: DocumentCursor, S: EvalSemantics> CursorDocument<C, S> {
             read_limit: core::cell::Cell::new(usize::MAX),
             lazy_only: core::cell::Cell::new(false),
             furthest: core::cell::Cell::new(0),
+            fresh: core::cell::Cell::new(0),
             whole: core::cell::Cell::new(false),
         }
     }
 
-    /// Count a read of `node` through the index ([`Self::count_reads`]): one read, or, for an
-    /// element or a member `EACH` hands out (`steps`) past every node read before,
-    /// [`super::path_mode::FORWARD_READ`], so that a run moving through the document reaches its
-    /// share sooner than one reading the same few nodes again and again, or a few fields of the
-    /// document once (#8288).
+    /// Count a read of `node` through the index ([`Self::count_reads`]), and a node reached for
+    /// the first time (past the furthest read before it, which a walk through the document does
+    /// at every step) toward [`Self::fresh`]: a run that reads nodes again and again reads far
+    /// more than it reaches (#8299).
     #[inline]
-    fn count_read(&self, node: usize, steps: bool) {
-        let weight = if node > self.furthest.get() {
+    fn count_read(&self, node: usize) {
+        if node > self.furthest.get() {
             self.furthest.set(node);
-            if steps {
-                super::path_mode::FORWARD_READ
-            } else {
-                1
-            }
-        } else {
-            1
-        };
-        self.count_reads(weight);
+            self.fresh.set(self.fresh.get() + 1);
+        }
+        self.count_reads(1);
     }
 
     /// Count `n` reads of the document through its index, and materialize the root if they take
-    /// the run past its share ([`Self::settle_memo`]).
+    /// the run past its share ([`Self::settle_memo`]) and read nodes again and again.
     #[inline]
     fn count_reads(&self, n: usize) {
         let reads = self.reads.get().saturating_add(n);
         self.reads.set(reads);
-        if reads > self.read_limit.get() {
+        if self.over_share() {
             self.settle_memo();
         }
+    }
+
+    /// Whether the run has read more than its share of the document, and read nodes again and
+    /// again: more reads than [`super::path_mode::reads_per_node`] for each node it reached.
+    #[inline]
+    fn over_share(&self) -> bool {
+        let reads = self.reads.get();
+        reads > self.read_limit.get()
+            && reads
+                > self
+                    .fresh
+                    .get()
+                    .saturating_mul(super::path_mode::reads_per_node())
     }
 
     /// Materialize the document's root once the run wants it ([`doc_memo::state`]): its one
@@ -15955,7 +15964,7 @@ impl<C: DocumentCursor, S: EvalSemantics> CursorDocument<C, S> {
     /// a parse error after part of the answer). Asking first (`validate_cursor`) would walk the
     /// whole document once more on every run that switches.
     fn settle_memo(&self) {
-        let over_reads = self.reads.get() > self.read_limit.get();
+        let over_reads = self.over_share();
         let (whole, wants) = doc_memo::state(over_reads);
         self.whole.set(whole);
         if wants.is_some() && self.lazy_only.get() {
@@ -16051,6 +16060,7 @@ impl<C: DocumentCursor, S: EvalSemantics> DocNodes for CursorDocument<C, S> {
             self.read_limit.set(usize::MAX);
             self.reads.set(0);
             self.furthest.set(self.root.node_id());
+            self.fresh.set(0);
             self.whole.set(false);
             self.lazy_only.set(true);
             *self.slots.borrow_mut() = Some(slot_memo::enter(self.token));
@@ -16067,6 +16077,7 @@ impl<C: DocumentCursor, S: EvalSemantics> DocNodes for CursorDocument<C, S> {
         });
         self.reads.set(0);
         self.furthest.set(self.root.node_id());
+        self.fresh.set(0);
         self.whole.set(false);
         self.lazy_only
             .set(S::TAG == EvalTag::Jq && super::path_mode::unpinned_run());
@@ -16117,13 +16128,10 @@ impl<C: DocumentCursor, S: EvalSemantics> DocNodes for CursorDocument<C, S> {
             // patchcov: coverage tolerate-line reason="unreachable: the machine asks only a field, an index, type or length, each one output or an error in jq mode"
             _ => return None,
         };
-        self.count_read(
-            match answer {
-                Ok(DocVal::Node(read)) => read,
-                _ => node,
-            },
-            false,
-        );
+        self.count_read(match answer {
+            Ok(DocVal::Node(read)) => read,
+            _ => node,
+        });
         Some(answer)
     }
 
@@ -16140,12 +16148,12 @@ impl<C: DocumentCursor, S: EvalSemantics> DocNodes for CursorDocument<C, S> {
             // patchcov: coverage tolerate-line reason="unreachable: `.[]` over an object answers its value cursors or an error"
             _ => return Err(EvalError::new("internal error: an object's members")),
         }
-        self.count_read(node, false);
+        self.count_read(node);
         Ok(())
     }
 
     fn read_member(&self, member: usize) {
-        self.count_read(member, true);
+        self.count_read(member);
     }
 
     fn take_root(&self) -> Result<OwnedValue, EvalError> {
@@ -16162,7 +16170,7 @@ impl<C: DocumentCursor, S: EvalSemantics> DocNodes for CursorDocument<C, S> {
         if !first.element_gap_ok(true) {
             return None;
         }
-        self.count_read(first.node_id(), true);
+        self.count_read(first.node_id());
         Some(first.node_id())
     }
 
@@ -16175,7 +16183,7 @@ impl<C: DocumentCursor, S: EvalSemantics> DocNodes for CursorDocument<C, S> {
                 if !next.element_gap_ok(false) {
                     return Err(self.malformed_elements(node));
                 }
-                self.count_read(next.node_id(), true);
+                self.count_read(next.node_id());
                 Ok(Some(next.node_id()))
             }
             None if trailing_element_gap_ok(&c, b']') => Ok(None),
@@ -16232,6 +16240,7 @@ impl<C: DocumentCursor, S: EvalSemantics> CursorDocument<C, S> {
         // reads come to.
         if node > self.furthest.get() {
             self.furthest.set(node);
+            self.fresh.set(self.fresh.get() + 1);
         }
         self.reads
             .set(self.reads.get().saturating_add(1 + elements));
@@ -16344,12 +16353,12 @@ fn a_run_that_stays_lazy_remembers_nothing_8251() {
     });
 }
 
-/// An element `EACH` hands out past every node read before counts [`super::path_mode::FORWARD_READ`]
-/// against the read share, any other read one (#8288): reading `.users` of the root three times
-/// stays within a share of 6 reads, which the first element read after them passes.
+/// A run reads its share of the document and switches only when it reads nodes again and again
+/// (#8299): reading `.users` of the root 16 times, a node it reached once, stays within
+/// [`super::path_mode::reads_per_node`], and the 17th passes it.
 #[cfg(all(test, feature = "std"))]
 #[test]
-fn a_read_moving_forward_counts_more_than_one_read_again_8288() {
+fn a_run_that_reads_one_node_again_and_again_switches_8299() {
     let records: Vec<String> = (0..1000).map(|i| format!(r#"{{"id":{i}}}"#)).collect();
     let text = format!(r#"{{"users":[{}]}}"#, records.join(","));
     with_json_document(&text, |doc| {
@@ -16360,18 +16369,43 @@ fn a_read_moving_forward_counts_more_than_one_read_again_8288() {
             6
         );
         let users = Expr::Field("users".into());
-        let mut node = None;
-        for _ in 0..3 {
-            match doc.single(&users, doc.root()) {
-                Some(Ok(DocVal::Node(n))) => node = Some(n),
-                other => panic!("{other:?}"),
-            }
+        for _ in 0..super::path_mode::reads_per_node() {
+            assert!(matches!(
+                doc.single(&users, doc.root()),
+                Some(Ok(DocVal::Node(_)))
+            ));
         }
-        // Three reads of a field, forward or not (1 each).
         assert!(!doc.whole(), "switched on reads of one node");
-        doc.first_element(node.expect("a node"))
-            .expect("an element");
-        assert!(doc.whole(), "a read moving forward counted one");
+        assert!(matches!(
+            doc.single(&users, doc.root()),
+            Some(Ok(DocVal::Node(_)))
+        ));
+        assert!(doc.whole(), "one read past the reads of a node");
+    });
+}
+
+/// A walk that reads each node a few times and moves on never switches, whatever its share
+/// (#8299): 3,000 reads of 1,001 nodes (the share is 6) leave the document on the index.
+#[cfg(all(test, feature = "std"))]
+#[test]
+fn a_walk_through_the_nodes_stays_on_the_index_8299() {
+    let records: Vec<String> = (0..1000).map(|i| format!(r#"{{"id":{i}}}"#)).collect();
+    let text = format!(r#"{{"users":[{}]}}"#, records.join(","));
+    with_json_document(&text, |doc| {
+        doc.begin(false);
+        let users = match doc.single(&Expr::Field("users".into()), doc.root()) {
+            Some(Ok(DocVal::Node(n))) => n,
+            other => panic!("{other:?}"),
+        };
+        let type_of = Expr::Builtin(Builtin::Type);
+        let mut elem = doc.first_element(users);
+        while let Some(node) = elem {
+            for _ in 0..2 {
+                assert!(doc.single(&type_of, node).is_some());
+            }
+            elem = doc.next_element(users, node).expect("a gap");
+        }
+        assert!(!doc.whole(), "switched on a walk");
     });
 }
 

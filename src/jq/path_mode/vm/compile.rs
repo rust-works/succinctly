@@ -3643,6 +3643,13 @@ impl<'e> Compiler<'_, 'e> {
     /// `_sort_by_impl(map([f]))`: every key is computed, `f`'s effects and errors in element
     /// order, before the sort runs.
     fn hook(&mut self, hook: Hook, arg: &'e Expr) -> C {
+        // The sort and selection helpers read every element of their input, which the hook
+        // materializes whole once the keys are done: materialize it first, so that the keys read
+        // owned values, not the document through its index and then the same nodes again (#8299).
+        // A run over a value finds nothing to promote.
+        if !matches!(hook, Hook::StrIndices) {
+            self.emit(Insn::Own);
+        }
         self.emit(Insn::Dup);
         self.subexp(arg)?;
         self.emit(Insn::Swap);
