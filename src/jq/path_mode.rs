@@ -2730,6 +2730,11 @@ pub(crate) trait DocNodes {
     /// the run remembers of the document ([`Self::begin`]), so that the run that takes it holds
     /// the only handle to it.
     fn take_root(&self) -> Result<OwnedValue, EvalError>;
+    /// A handle on everything the run remembers of the document ([`Self::begin`]), for a caller
+    /// that forgets it at the end of the process instead of freeing it with the run (#8289).
+    fn remembered(&self) -> Option<OwnedValue> {
+        None
+    }
 }
 
 /// The fewest nodes a document the call machine reads through its index holds (#7977 step 9).
@@ -3002,6 +3007,13 @@ fn run_program_over_with(
             control_of(result)
         });
         if !restart {
+            // #8289: what the run remembered of the document is the caller's to forget with the
+            // process, where there is one: freed with the run, a collect that read the document
+            // through its index and stayed there took it apart for a fifth of its instructions.
+            #[cfg(feature = "std")]
+            if keep {
+                kept_document::leave(doc.remembered());
+            }
             return control;
         }
         // The run read past its share of the document before its first output, with no effect:
@@ -3223,6 +3235,16 @@ pub(crate) mod kept_document {
     pub(crate) fn take() -> Option<OwnedValue> {
         REQUESTED.with(|requested| requested.set(false));
         LEFT.with(|left| left.borrow_mut().take())
+    }
+
+    /// Leave `handle` for [`take`], unless the run already left one.
+    pub(super) fn leave(handle: Option<OwnedValue>) {
+        LEFT.with(|left| {
+            let mut left = left.borrow_mut();
+            if left.is_none() {
+                *left = handle;
+            }
+        });
     }
 
     /// Whether this run keeps a handle (the request is used up).
