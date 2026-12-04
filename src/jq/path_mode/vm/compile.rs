@@ -1168,7 +1168,8 @@ fn writes(e: &Expr) -> bool {
 /// `gen_destructure_alt` rewrites (the `STOREV`s of a pattern's block, its computed keys among
 /// them) reaches a `//`, `reduce` or `foreach` under these and not under an operand of an
 /// operator (`gen_binop` makes a closure of each, a string interpolation's parts included), a
-/// call's argument (`limit`, `first`, `last`, `error(msg)`, a `def`'s own call) or an assignment.
+/// call's argument (`limit`, `first`, `last`, `error(msg)`, a `def`'s own call) or the path of an
+/// assignment.
 fn stores_in_block(e: &Expr) -> bool {
     matches!(
         e,
@@ -1192,6 +1193,20 @@ fn stores_in_block(e: &Expr) -> bool {
             | Expr::AsPattern { .. }
             | Expr::As { .. }
             | Expr::Label { .. }
+            // The text after a `def` is in the block, its body is not; `+=` and `//=` keep their
+            // value in the block (`gen_update` stores it inline), their path is a closure.
+            | Expr::FuncDef { .. }
+            | Expr::CompoundAssign { .. }
+            | Expr::AlternativeAssign { .. }
+    )
+}
+
+/// Whether `e` is a node whose store jq rewrites to `STOREVN` in a pattern but the last of a
+/// `?//` chain (#8309): no leaf holds one there.
+fn stores_as_storevn(e: &Expr) -> bool {
+    matches!(
+        e,
+        Expr::Alternative(..) | Expr::Reduce { .. } | Expr::Foreach { .. }
     )
 }
 
@@ -3016,9 +3031,9 @@ impl<'e> Compiler<'_, 'e> {
                 if self.undo {
                     // Inside a pattern but the last of a `?//` chain (#8309): `STOREVN`, so a
                     // backtrack past an output of `a` clears the flag, and `b` runs after it.
-                    let t = self.konst(OwnedValue::Bool(true));
+                    let yes = self.konst(OwnedValue::Bool(true));
                     self.emit(Insn::Dup);
-                    self.emit(Insn::Const(t));
+                    self.emit(Insn::Const(yes));
                     self.emit(Insn::StoreN(found));
                 } else {
                     self.emit(Insn::SetSlot(found, true));
@@ -3715,6 +3730,10 @@ impl<'e> Compiler<'_, 'e> {
         sorts
             && !self.staged
             && rest.iter().all(|stage| {
+                // No leaf holds what a `?//` alternative's key stores as `STOREVN` (#8309).
+                if self.undo && any_subexpr(stage, &mut stores_as_storevn) {
+                    return false;
+                }
                 at_most_once(stage)
                     && !any_subexpr(stage, &mut needs_the_machine)
                     && !any_subexpr(stage, &mut is_path_form)

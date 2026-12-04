@@ -128,6 +128,33 @@ const ROWS: &[(&str, &str, bool)] = &[
         "1\n",
         false,
     ),
+    // In the block too: the text after a `def`, the value of `+=` and `//=`, and the stages after
+    // a `sort_by`. The path of `=` is a closure.
+    (
+        r#"{(def f: 1; ("b" // "a")): $v} ?// [$v] | $v"#,
+        "2\n1\n",
+        false,
+    ),
+    (
+        r#"{(({} | .k += ("b" // "a") | .k)): $v} ?// [$v] | $v"#,
+        "2\n1\n",
+        false,
+    ),
+    (
+        r#"{((null | . //= ("b" // "a"))): $v} ?// [$v] | $v"#,
+        "2\n1\n",
+        false,
+    ),
+    (
+        r#"{((["a","b"] | sort_by(.) | .[1] // "a")): $v} ?// [$v] | $v"#,
+        "2\n1\n",
+        false,
+    ),
+    (
+        r#"{(({} | .k = ("b" // "a") | .k)): $v} ?// [$v] | $v"#,
+        "2\n",
+        false,
+    ),
     // A `[...]` is the same block: its `//` is rewritten, but the collector's own store is not
     // read after a backtrack.
     (
