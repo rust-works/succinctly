@@ -537,7 +537,7 @@ fn a_run_reading_nodes_again_and_again_switches_and_a_walk_does_not_8251() -> Re
             "79800\n",
         ),
         (
-            r#"def d($n): if $n <= 0 then . else d($n - 1) end; [range(300) as $i | .users[$i % 3] | .score | d(0)] | add"#,
+            "def d($n): if $n <= 0 then . else d($n - 1) end; [range(300) as $i | .users[$i % 3] | .score | d(0)] | add",
             true,
             "11100\n",
         ),
