@@ -205,11 +205,15 @@ impl Positions {
         shift
     }
 
-    /// The ids it has allocated room for, the walked block's included: what
-    /// the memo's budget charges (#8354 review: a sample that kept the room
-    /// its every-element ids grew to held twice what it was charged).
+    /// The ids it holds, which is what the memo's budget charges: never more
+    /// than [`cap`]. The room they take is within twice that (they grow
+    /// geometrically, never past room for `cap`, and a coarsening gives back
+    /// what they no longer use), as an index's always was; charging the room
+    /// instead charged a prefix of more than half the cap the whole budget,
+    /// which retired every other index (#8354 review). The walked block, at
+    /// most `2^shift` ids (8 at 16,000,000 elements), is not charged.
     fn held(&self) -> usize {
-        self.ids.capacity() + self.block_ids.capacity()
+        self.ids.len()
     }
 
     /// Record `cursor`, the element the list `at` stands at, as element
@@ -437,13 +441,9 @@ impl ElementIndex {
     }
 }
 
-/// The most ids one extension of an [`ElementPrefix`] reserves room for up
-/// front; a longer walk grows the vector as it goes.
-const RESERVE_ELEMENTS: usize = 1 << 12;
-
-/// Push `id`, growing `ids` (when full) by at most its length and never past
-/// room for `cap` ids, so what a sample is charged ([`Positions::held`]) stays
-/// within the cap. `ids` holds fewer than `cap` ids.
+/// Push `id`, growing `ids` (when full) geometrically, by its length or 64
+/// ids, and never past room for `cap` ids (#8354). `ids` holds fewer than
+/// `cap` ids.
 #[inline(always)]
 fn push_within(ids: &mut Vec<usize>, id: usize, cap: usize) {
     if ids.len() == ids.capacity() {
@@ -515,12 +515,11 @@ impl ElementPrefix {
             // Every element's id while they fit, as before sampling: the ids
             // move into a local for the walk, so the loop does not store the
             // vector's length back through `self` on every push.
+            // No reserve for the run: an ascending loop extends by one element
+            // a read, and room reserved for exactly that reallocated on every
+            // read (#8354 review); `push_within` grows geometrically.
             let run = steps.min(cap.saturating_sub(self.at.ids.len()));
             let mut ids = core::mem::take(&mut self.at.ids);
-            // One allocation for the walk to `index` rather than a doubling
-            // every few pushes, capped: `index` may lie far past the end of
-            // the array.
-            ids.reserve_exact(run.min(RESERVE_ELEMENTS));
             let mut walked = 0;
             while walked < run {
                 let Some((cursor, rest)) = list.uncons_cursor() else {
@@ -1140,7 +1139,7 @@ pub(crate) mod memo {
         });
         // Oldest first; the loop ends without room only when a single index
         // holds more ids than the whole budget, which the cap on the ids of
-        // one (equal to the budget) rules out.
+        // one (equal to the budget, and all a sample is charged) rules out.
         let budget = super::cap();
         for entry in entries.iter_mut() {
             if count + incoming <= INDEXES && held + elements <= budget {
@@ -2522,9 +2521,11 @@ mod tests {
             }
         }
 
-        /// Review of #8354: what a sample holds is what the memo charges for
-        /// it: the ids' capacity, the walked block's included, never more than
-        /// the cap plus one block, however the prefix or the index grew.
+        /// Review of #8354: a sample is charged the ids it holds, never more
+        /// than the cap, and the room it has allocated stays within the cap and
+        /// within twice what it holds (plus a first allocation), however the
+        /// prefix or the index grew: a sample that kept the room its
+        /// every-element ids grew to held twice the cap.
         #[test]
         fn a_sample_is_charged_for_the_memory_it_holds_8354() {
             let n = 5000;
@@ -2544,21 +2545,21 @@ mod tests {
                         "cap {cap} k {k}: {}",
                         at.ids.capacity()
                     );
-                    assert_eq!(
-                        prefix.held(),
-                        at.ids.capacity() + at.block_ids.capacity(),
-                        "cap {cap} k {k}"
+                    assert!(
+                        at.ids.capacity() <= 2 * at.ids.len() + 64,
+                        "cap {cap} k {k}: {} for {}",
+                        at.ids.capacity(),
+                        at.ids.len()
                     );
+                    assert_eq!(prefix.held(), at.ids.len(), "cap {cap} k {k}");
+                    assert!(prefix.held() <= cap, "cap {cap} k {k}");
                     assert!(at.block_ids.capacity() <= 1 << at.shift, "cap {cap} k {k}");
                 }
                 for hint in [0, cap, n] {
                     let index = ElementIndex::build_within(&elements, hint, cap).expect("indexes");
                     assert!(index.at.ids.capacity() <= cap, "cap {cap} hint {hint}");
-                    assert_eq!(
-                        index.held(),
-                        index.at.ids.capacity(),
-                        "cap {cap} hint {hint}"
-                    );
+                    assert_eq!(index.held(), index.at.ids.len(), "cap {cap} hint {hint}");
+                    assert!(index.held() <= cap, "cap {cap} hint {hint}");
                 }
             }
         }
@@ -2617,6 +2618,67 @@ mod tests {
                     assert!(prefix.at.ids.len() <= cap && built.at.ids.len() <= cap);
                 }
             }
+        }
+
+        /// Review of #8354: an ascending loop of path-context reads extends the
+        /// prefix by one element a read, and reserving room for that one
+        /// element each time reallocated the ids on every read (20,000 for
+        /// 20,000 reads), which copies on a platform that cannot grow in place.
+        /// The ids grow geometrically instead.
+        #[test]
+        fn an_ascending_prefix_loop_grows_its_ids_geometrically_8354() {
+            let n = 20_000;
+            let doc = wide_array(n);
+            let index = JsonIndex::build(doc.as_bytes());
+            let root = index.root(doc.as_bytes());
+            let elements = root.value().as_array().expect("an array document");
+            let mut prefix = ElementPrefix::new(elements.head_id().expect("a head").0);
+            let (mut changes, mut room) = (0, prefix.at.ids.capacity());
+            for k in 0..n {
+                assert!(matches!(prefix.get(&elements, k), Some(Element::Found(_))));
+                if prefix.at.ids.capacity() != room {
+                    changes += 1;
+                    room = prefix.at.ids.capacity();
+                }
+            }
+            assert!(changes <= 12, "{changes} reallocations for {n} reads");
+        }
+
+        /// Review of #8354: a prefix is charged the ids it holds, not the room
+        /// it grew, which reached the whole budget for an array of more than
+        /// half the cap and retired every other index for good.
+        #[test]
+        fn a_prefix_is_charged_what_it_holds_and_retires_no_index_that_fits_8354() {
+            let _cap = lower_cap(16_384);
+            let a = wide_array(3000);
+            let b = wide_array(9000);
+            let doc = format!("[{a},{b}]");
+            let index = JsonIndex::build(doc.as_bytes());
+            let root = index.root(doc.as_bytes());
+            let _scope = memo::enter(root.document_token());
+            let outer = root.value().as_array().expect("an array document");
+            let arrays: Vec<_> = outer
+                .collect_values()
+                .iter()
+                .map(|v| v.as_array().expect("an inner array"))
+                .collect();
+            let builds = memo::work().0;
+            for _ in 0..3 {
+                assert!(len_checked_memoized(&arrays[0]).is_ok());
+            }
+            assert_eq!(memo::work().0 - builds, 1, "array a is indexed");
+            for _ in 0..3 {
+                assert_eq!(
+                    shown(get_cursor_memoized(&arrays[1], 8999)),
+                    shown(arrays[1].get_cursor(8999))
+                );
+            }
+            let hits = memo::work().1;
+            assert_eq!(
+                len_checked_memoized(&arrays[0]).map_err(|e| format!("{e:?}")),
+                Ok(3000)
+            );
+            assert_eq!(memo::work().1 - hits, 1, "a's index still answers");
         }
     }
 }
