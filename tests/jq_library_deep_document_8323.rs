@@ -7,6 +7,12 @@
 //! should refuse. `eval` was the one entry that contained the panic (`contain_depth_panic`);
 //! `eval_full`, the generic evaluator's entries and `eval_lenient` let it through.
 //!
+//! Since #8330 the jq-mode document entries refuse this document before the program runs, with
+//! jq's parse refusal, so they never reach the guards below for it. The entries that do are
+//! `eval_generic::eval`, which is handed a value and has no text to check, the yq-mode entries,
+//! which yq's limit does not refuse, and the `_prechecked` entries `succinctly jq` calls after its
+//! own check: those keep the containment of #8323 tested.
+//!
 //! Every case runs on a fresh thread, so no stack budget and no value-depth floor is registered
 //! on it, with a stack large enough that the refusal is the bound under test rather than the
 //! thread's own overflow. The machine switch is process-wide, so every test takes [`SWITCH`].
@@ -17,9 +23,12 @@
 
 use std::sync::Mutex;
 
-use succinctly::jq::eval_generic::{eval_with_cursor_using, GenericResult};
+use succinctly::jq::eval_generic::{
+    eval_with_cursor_prechecked, eval_with_cursor_using, GenericResult,
+};
 use succinctly::jq::{
-    eval, eval_full, eval_lenient, parse, set_call_machine, JqSemantics, QueryResult,
+    eval, eval_full, eval_full_prechecked, eval_lenient, parse, set_call_machine, JqSemantics,
+    QueryResult, YqSemantics,
 };
 use succinctly::json::JsonIndex;
 
@@ -48,12 +57,17 @@ const PROGRAMS: [&str; 4] = [
 
 /// The entries of the library that evaluate a program over a document, in the order of
 /// [`answer`].
-const ENTRIES: [&str; 5] = [
+const ENTRIES: [&str; 10] = [
     "eval",
     "eval_with_cursor",
     "eval_full",
     "eval_lenient",
     "eval_generic::eval",
+    "eval_full_prechecked",
+    "eval_with_cursor_prechecked",
+    "eval yq",
+    "eval_full yq",
+    "eval_with_cursor_using yq",
 ];
 
 /// What one entry answered: the error's message, or `None` for an answer that is no error.
@@ -103,6 +117,27 @@ fn answer(entry: &str, program: &str, json: &str) -> Result<Outcome, String> {
                     &expr,
                     index.root(bytes),
                 )),
+                "eval_full_prechecked" => error_of(&eval_full_prechecked::<Vec<u64>, JqSemantics>(
+                    &expr,
+                    index.root(bytes),
+                )),
+                "eval_with_cursor_prechecked" => {
+                    generic_error_of(&eval_with_cursor_prechecked::<JqSemantics, _>(
+                        &expr,
+                        index.root(bytes),
+                    ))
+                }
+                "eval yq" => error_of(&eval::<Vec<u64>, YqSemantics>(&expr, index.root(bytes))),
+                "eval_full yq" => error_of(&eval_full::<Vec<u64>, YqSemantics>(
+                    &expr,
+                    index.root(bytes),
+                )),
+                "eval_with_cursor_using yq" => {
+                    generic_error_of(&eval_with_cursor_using::<YqSemantics, _>(
+                        &expr,
+                        index.root(bytes),
+                    ))
+                }
                 "eval_generic::eval" => {
                     generic_error_of(&succinctly::jq::eval_generic::eval_using::<JqSemantics, _>(
                         &expr,
@@ -122,13 +157,20 @@ fn answer(entry: &str, program: &str, json: &str) -> Result<Outcome, String> {
     })
 }
 
-/// Whether `entry` must refuse `program` over the deep document. The one exception is
-/// `[..] | length` through the two entries that walk `..` over the document's own nodes: they
-/// never build the value, and answer the 501 it has, as jq would of a document it accepted.
-/// `eval_lenient` drops an error and an owned answer alike, so it can only be pinned not to panic.
+/// Whether `entry` must refuse `program` over the deep document: every entry but `eval_lenient`,
+/// which drops an error and an owned answer alike, so it can only be pinned not to panic, and
+/// `[..] | length` through the entries that walk `..` over the document's own nodes without
+/// building the value, which answer the 501 it has.
+///
+/// Before #8330 those were `eval` and `eval_with_cursor` as well. Both now refuse the document
+/// before the program runs, as jq 1.7.1 does; the walk is still reached through the prechecked
+/// entry and in yq mode.
 fn must_refuse(entry: &str, program: &str) -> bool {
-    entry != "eval_lenient"
-        && !(program == "[..] | length" && matches!(entry, "eval" | "eval_with_cursor"))
+    let walks_the_nodes = matches!(
+        entry,
+        "eval_with_cursor_prechecked" | "eval yq" | "eval_with_cursor_using yq"
+    );
+    entry != "eval_lenient" && !(program == "[..] | length" && walks_the_nodes)
 }
 
 /// Every program through every entry, with the machine on and off: none panics, and each that
@@ -185,18 +227,29 @@ fn deep_document_with_a_def_does_not_panic_8323() {
     set_call_machine(true);
 }
 
-/// The refusal is `succinctly jq`'s: a `resource_limit`-tagged error naming the nesting bound.
+/// The refusal is `succinctly jq`'s. Through the jq-mode document entries it is jq's parse
+/// refusal since #8330, made before the program runs. `eval_generic::eval`, handed a value, has no
+/// text to refuse, and answers the evaluator's own error naming a nesting bound.
 #[test]
 fn refusal_words_the_nesting_bound_8323() {
     let _switch = switch();
     set_call_machine(true);
     let json = deep_document();
     for program in PROGRAMS {
-        let message = answer("eval_full", program, &json)
+        for entry in ["eval", "eval_full", "eval_with_cursor"] {
+            let message = answer(entry, program, &json)
+                .expect("no panic")
+                .expect("an error");
+            assert_eq!(
+                message, "Exceeds depth limit for parsing at line 1, column 257",
+                "{entry}: `{program}`"
+            );
+        }
+        let message = answer("eval_generic::eval", program, &json)
             .expect("no panic")
             .expect("an error");
         assert!(
-            message.contains("nesting depth exceeds limit of 384"),
+            message.contains("nesting depth exceeds limit of"),
             "`{program}`: {message}"
         );
     }

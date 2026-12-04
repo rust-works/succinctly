@@ -42993,6 +42993,31 @@ fn count_elements<W: Clone + AsRef<[u64]>>(
 /// and turns it into `null`. Use the former wherever a wrong answer is worse
 /// than an error.
 ///
+/// # Parse depth
+///
+/// In jq mode a document jq 1.7.1's parser refuses for its nesting is refused here too, before
+/// the program runs, whatever the program (`.` included), as `succinctly jq` refuses it (#8330).
+/// jq refuses a `[` or `{` met with 256 entries already on its parse stack, where an array holds
+/// one entry and an object two: 256 nested arrays answer and 257 do not, 128 nested objects
+/// answer and 129 do not. The answer is a [`QueryResult::Error`] tagged as a decode failure,
+/// with jq's message, the position counted from the start of the text:
+/// `Exceeds depth limit for parsing at line 1, column 257` for 257 nested arrays.
+///
+/// The verdict belongs to the top-level value `cursor` stands in, not to the node it stands on:
+/// jq never hands a program any part of a value it refused, so a cursor into it is refused
+/// wherever it stands, and a cursor into a document jq accepts never is. A text of several
+/// top-level values is read as jq reads its input, a value at a time: a value before the one
+/// holding the refused bracket answers, as jq prints its results before it refuses, and that
+/// value and every one after it are refused, with the position jq names in the whole text
+/// (`1 <300 nested arrays>` answers `1` at the first value and refuses at column 259 from the
+/// second on). A deep value behind a malformed one is not refused, since the library does not
+/// validate the text: over `1 tru <300 nested arrays>` jq stops at `tru` with `Invalid literal`,
+/// where the third value here answers. The verdict is computed on the first call over an index
+/// and cached on the index, so evaluating many programs over one index reads the document's
+/// balanced parentheses once.
+/// yq mode (`YqSemantics`) is not checked, and neither is a document the evaluator wrote out
+/// from a value (`eval_reindexed_document`).
+///
 /// # Nesting depth
 ///
 /// A document nested too deep for the queries that walk it returns
@@ -43091,6 +43116,11 @@ pub fn eval<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // unrelated queries' answers, native stack use and cost; an
     // unconditional route has no scan to get wrong.
     //
+    // #8330: jq's parser refuses a document past its depth limit before any program runs, `.`
+    // included, so the check comes before the `.` shortcut. Cached on the index.
+    if let Some(fault) = super::eval_generic::jq_document_depth_fault::<S, _>(&cursor) {
+        return QueryResult::Error(fault);
+    }
     // `.` needs no evaluation at all: it is the unchanged input as a cursor,
     // which is also what the generic evaluator answers, so it skips the
     // dispatch and the unwind guard.
@@ -43104,9 +43134,11 @@ pub fn eval<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // evaluator hands back a cursor for both. The value is the same either
     // way; which variant carries it is what callers match on.
     contain_depth_panic(move || {
-        match generic_to_query_result::<_, S>(super::eval_generic::eval_with_cursor_using::<S, _>(
-            expr, cursor,
-        )) {
+        match generic_to_query_result::<_, S>(super::eval_generic::eval_with_cursor_prechecked::<
+            S,
+            _,
+        >(expr, cursor))
+        {
             QueryResult::OneCursor(c) => QueryResult::One(c.value()),
             other => other,
         }
@@ -43243,8 +43275,28 @@ fn contain_depth_panic<'a, W>(f: impl FnOnce() -> QueryResult<'a, W>) -> QueryRe
 /// call [`eval_full_unrouted`] instead: what they hand over is a part of a
 /// program already routed, rewritten (a substituted `$x`, a bound `def`) in
 /// ways the routing would misread.
+///
+/// A document past jq's parse-depth limit is refused in jq mode before the program runs, as
+/// [`eval`] refuses it (#8330); the bridges' entry is not checked, since what they hand over is
+/// not a document a caller read.
 #[doc(hidden)]
 pub fn eval_full<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    expr: &Expr,
+    cursor: JsonCursor<'a, W>,
+) -> QueryResult<'a, W> {
+    if let Some(fault) = super::eval_generic::jq_document_depth_fault::<S, _>(&cursor) {
+        return QueryResult::Error(fault);
+    }
+    eval_full_prechecked::<W, S>(expr, cursor)
+}
+
+/// [`eval_full`] past its jq parse-depth check (#8330), with the same containment of a depth
+/// panic: for the tests and benchmarks that pin how this evaluator walks a document deeper than
+/// jq parses, which a value a program builds can be.
+///
+/// Not a supported entry point.
+#[doc(hidden)]
+pub fn eval_full_prechecked<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     expr: &Expr,
     cursor: JsonCursor<'a, W>,
 ) -> QueryResult<'a, W> {
@@ -43367,6 +43419,9 @@ fn generic_to_query_result<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 /// as the complete answer (`.[] | if . > 1 then "big" else null end` would
 /// yield `[null]`). Use [`eval`] and match on [`QueryResult`] to see every
 /// result.
+///
+/// A document [`eval`] refuses for jq's parse-depth limit (#8330) answers an empty list here,
+/// as every error does.
 pub fn eval_lenient<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     expr: &Expr,
     cursor: JsonCursor<'a, W>,
@@ -171101,11 +171156,14 @@ mod tests {
     }
 
     /// Everything `filter` delivers on `json`, plus how it ended.
+    ///
+    /// Past [`eval_full`]'s jq parse-depth check (#8330): the #3703 test walks a document deeper
+    /// than jq parses, as this evaluator walks a value a program built that deep.
     fn outputs_and_end(json: &[u8], filter: &str) -> (Vec<String>, String) {
         let index = JsonIndex::build(json);
         let cursor = index.root(json);
         let expr = parse(filter).unwrap();
-        let result = eval_full::<Vec<u64>, JqSemantics>(&expr, cursor);
+        let result = eval_full_prechecked::<Vec<u64>, JqSemantics>(&expr, cursor);
         let end = match &result {
             QueryResult::Error(e) => format!("error: {e}"),
             QueryResult::Break(label) => format!("break: {label}"),

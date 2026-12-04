@@ -64,7 +64,10 @@
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use std::hint::black_box;
-use succinctly::jq::eval_generic::{eval_with_cursor, eval_with_cursor_using};
+// #8330: `eval_with_cursor` refuses an object nest past 128 levels, as jq 1.7.1's parser does,
+// before the program runs; this bench measures the evaluator's probes, so the jq rows call the
+// same entry past that check.
+use succinctly::jq::eval_generic::{eval_with_cursor_prechecked, eval_with_cursor_using};
 use succinctly::jq::{parse, Expr, JqSemantics, YqSemantics};
 use succinctly::json::JsonIndex;
 use succinctly::yaml::YamlIndex;
@@ -128,7 +131,7 @@ fn bench_generic_index_json(c: &mut Criterion) {
         // isolate the key-materialization cost this benchmark targets.
         for (i, expr) in exprs.iter().enumerate() {
             let cursor = index.root(&json);
-            let probe = eval_with_cursor(expr, cursor);
+            let probe = eval_with_cursor_prechecked::<JqSemantics, _>(expr, cursor);
             assert!(
                 !probe.is_error(),
                 "depth {depth} level {i} fixture must not error"
@@ -148,7 +151,7 @@ fn bench_generic_index_json(c: &mut Criterion) {
                 let mut total = 0usize;
                 for expr in &exprs {
                     let cursor = index.root(black_box(json));
-                    let result = eval_with_cursor(expr, cursor);
+                    let result = eval_with_cursor_prechecked::<JqSemantics, _>(expr, cursor);
                     total += result
                         .collect_owned::<JqSemantics>()
                         .expect("materializes")

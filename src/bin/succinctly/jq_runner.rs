@@ -17,8 +17,9 @@ use succinctly::jq::document::{
     JsonConvention, PAIRWISE_SPAN_SCAN_LIMIT,
 };
 use succinctly::jq::eval_generic::{
-    check_nesting_depth, depth_guard_panic_message, eval_with_cursor, to_owned as generic_to_owned,
-    to_owned_checked as generic_to_owned_checked, validate_cursor, GenericResult, LazyElem,
+    check_nesting_depth, depth_guard_panic_message, eval_with_cursor_prechecked,
+    to_owned as generic_to_owned, to_owned_checked as generic_to_owned_checked, validate_cursor,
+    GenericResult, LazyElem,
 };
 use succinctly::jq::utf8_document::SubstitutionEdit;
 use succinctly::jq::walk::{map_builtin_subexprs, map_pattern_subexprs, stamp_loc_file};
@@ -21836,10 +21837,14 @@ fn evaluate_input_streaming_via(
             }
         };
         let cursor = doc.root();
-        jq::eval_generic::eval_each_with_cursor(expr, cursor, &mut |result| {
-            let item = materialize_stream_item(result, sink, at);
-            deliver(sink, item)
-        })
+        jq::eval_generic::eval_each_with_cursor_prechecked::<JqSemantics, _>(
+            expr,
+            cursor,
+            &mut |result| {
+                let item = materialize_stream_item(result, sink, at);
+                deliver(sink, item)
+            },
+        )
     }));
     let control = match evaluated {
         Ok(control) => control,
@@ -22275,7 +22280,8 @@ fn evaluate_m2_fast_path<W: Write>(
     last_output: &mut Option<OwnedValue>,
 ) -> Result<bool> {
     let cursor = index.root(json_bytes);
-    let result = eval_with_cursor(expr, cursor);
+    // #5497/#8330: the caller applied jq's parse-depth limit with the document's stream position.
+    let result = eval_with_cursor_prechecked::<JqSemantics, _>(expr, cursor);
 
     // `stats.last_was_falsy` (not the value itself) is all `-e`'s own check
     // downstream ever reads out of `last_output` (`matches!(last,
@@ -22402,26 +22408,30 @@ fn evaluate_bytes_streaming<'a>(
 ) -> Result<()> {
     let cursor = index.root(json_bytes);
     let mut write_err: Option<anyhow::Error> = None;
-    let control = jq::eval_generic::eval_each_with_cursor(expr, cursor, &mut |result| {
-        // A failure of the result itself ends the generator once what converted before it is
-        // written: jq abandons the input at its first uncaught error (#5785). The conversion
-        // reports it to `sink`, so the count moving across that call is the signal; what
-        // `on_value` reports afterwards is not.
-        let reports_before = sink.report_count();
-        let values = generic_result_to_jq_values(result, cursor, at, sink);
-        let failed = sink.report_count() != reports_before;
-        for value in values {
-            match on_value(sink, value) {
-                Ok(true) => {}
-                Ok(false) => return false,
-                Err(e) => {
-                    write_err = Some(e);
-                    return false;
+    let control = jq::eval_generic::eval_each_with_cursor_prechecked::<JqSemantics, _>(
+        expr,
+        cursor,
+        &mut |result| {
+            // A failure of the result itself ends the generator once what converted before it is
+            // written: jq abandons the input at its first uncaught error (#5785). The conversion
+            // reports it to `sink`, so the count moving across that call is the signal; what
+            // `on_value` reports afterwards is not.
+            let reports_before = sink.report_count();
+            let values = generic_result_to_jq_values(result, cursor, at, sink);
+            let failed = sink.report_count() != reports_before;
+            for value in values {
+                match on_value(sink, value) {
+                    Ok(true) => {}
+                    Ok(false) => return false,
+                    Err(e) => {
+                        write_err = Some(e);
+                        return false;
+                    }
                 }
             }
-        }
-        !failed
-    });
+            !failed
+        },
+    );
     // Reported *before* any write error is surfaced, for the reason
     // `evaluate_input_streaming` gives at its own copy of this match: the
     // eager path reported the control during evaluation, always before the

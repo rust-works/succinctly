@@ -159,7 +159,10 @@ pub use eval::{
     MergedMember, QueryResult, SecurityScope, SharedNodesScope, SourcePositionsScope, VisibleDef,
     YqSemantics,
 };
-pub use eval::{eval_full, eval_owned_scalar_fast, eval_reindexed_document, with_stderr_muted};
+pub use eval::{
+    eval_full, eval_full_prechecked, eval_owned_scalar_fast, eval_reindexed_document,
+    with_stderr_muted,
+};
 // #8315: the call machine is on by default in the library too; this is its opt-out.
 pub use path_mode::set_call_machine;
 // #8141: the yq CLI driver evaluates such a metadata write's right side for a target with no node.
@@ -269,6 +272,8 @@ pub use parse_message::{
     jq_stream_prefix_fault, InputSource, JqOpenTail, JqStreamFaults, TailRead, INVALID_CHARACTER,
     JQ_MAX_PARSING_DEPTH,
 };
+// #8330: the same limit, applied once per index by the library's jq-mode document entries.
+pub(crate) use parse_message::document_depth_fault;
 pub use parser::{
     collect_break_sites, collect_call_sites, collect_def_sites, collect_var_sites,
     is_yq_map_over_the_list, parse, parse_program, parse_program_spelling_yq_tilde_keys,

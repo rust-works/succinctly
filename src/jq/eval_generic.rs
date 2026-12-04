@@ -15537,6 +15537,9 @@ fn filename_for_path(path: &[OwnedValue]) -> String {
 /// This entry point preserves cursor position metadata, enabling
 /// `line` and `column` builtins to return actual values. It uses jq semantics;
 /// use [`eval_with_cursor_using`] to select yq semantics.
+///
+/// A JSON document nested past jq 1.7.1's parse limit (more than 256 nested arrays, or more
+/// than 128 nested objects) is refused in jq mode before the program runs, as [`eval_with_cursor_using`] describes (#8330).
 pub fn eval_with_cursor<C: DocumentCursor>(expr: &Expr, cursor: C) -> GenericResult<C::Value> {
     eval_with_cursor_using::<JqSemantics, C>(expr, cursor)
 }
@@ -15566,11 +15569,58 @@ pub fn eval_with_cursor<C: DocumentCursor>(expr: &Expr, cursor: C) -> GenericRes
 /// Same `takes_input_queue_bridge` condition as [`eval_using`] (#1504),
 /// cursor-metadata carve-out included; see its doc comment for why the
 /// bridge is gated rather than unconditional.
+///
+/// # Parse depth
+///
+/// In jq mode, a JSON document jq 1.7.1's parser refuses for its nesting (an array 257 levels
+/// deep, an object 129, or any mix that puts more than 256 entries on jq's parse stack) is
+/// refused before the program runs, with jq's message (`Exceeds depth limit for parsing at line
+/// 1, column 257`) as a decode-failure-tagged [`GenericResult::Error`], whatever the program
+/// (`.` included), and whichever node of the refused top-level value `cursor` stands on (#8330).
+/// In a text of several top-level values, those before the one jq refuses answer, as jq prints
+/// their results before it refuses, and that value and every one after it are refused, as
+/// [`crate::jq::eval`] describes; a deep value behind a malformed one, where jq stops earlier
+/// with its own parse error, is not refused, since the library does not validate the text. The
+/// verdict is computed on the first call and cached on the document's index, so later calls over
+/// the same index do not read the document again. yq mode is not checked, and neither is a
+/// document the evaluator wrote out from a value.
+/// [`eval_using`], which is handed a value rather than a document, has no text to check.
 pub fn eval_with_cursor_using<S: EvalSemantics, C: DocumentCursor>(
     expr: &Expr,
     cursor: C,
 ) -> GenericResult<C::Value> {
+    if let Some(fault) = jq_document_depth_fault::<S, C>(&cursor) {
+        return GenericResult::Error(fault);
+    }
+    eval_with_cursor_prechecked::<S, C>(expr, cursor)
+}
+
+/// [`eval_with_cursor_using`] without its jq parse-depth check (#8330): for a caller that has
+/// applied jq's limit to the document itself, as `succinctly jq` does with the position of the
+/// document in its input stream and `--slurp`'s rule (#5497), or whose cursor stands on a value
+/// it wrote out rather than a document it read.
+///
+/// Not a supported entry point.
+#[doc(hidden)]
+pub fn eval_with_cursor_prechecked<S: EvalSemantics, C: DocumentCursor>(
+    expr: &Expr,
+    cursor: C,
+) -> GenericResult<C::Value> {
     with_anchor_scope::<S, _>(expr, || eval_with_cursor_unscoped::<S, C>(expr, cursor))
+}
+
+/// jq's refusal of the document `cursor` is a node of, for its parse-depth limit, as the error the
+/// library's jq-mode cursor entries return (#8330); `None` in yq mode, which follows yq.
+#[inline]
+pub(crate) fn jq_document_depth_fault<S: EvalSemantics, C: DocumentCursor>(
+    cursor: &C,
+) -> Option<EvalError> {
+    if S::TAG != EvalTag::Jq {
+        return None;
+    }
+    cursor
+        .jq_document_depth_fault()
+        .map(EvalError::decode_failure)
 }
 
 /// A `,` of branches, each evaluated in order against the same input, as one result.
@@ -16882,7 +16932,27 @@ pub fn eval_each_with_cursor<C: DocumentCursor>(
 /// demand-driven -- with this function's own sink rather than
 /// `eval_each_owned_collect`'s accumulating one. `jq -n 'inputs, debug'`
 /// interleaves like jq because of this branch, not despite it.
+///
+/// A JSON document past jq's parse-depth limit is refused in jq mode before the program runs,
+/// as [`eval_with_cursor_using`] describes: the error is the returned control, and `on_value` is
+/// never called (#8330).
 pub fn eval_each_with_cursor_using<S: EvalSemantics, C: DocumentCursor>(
+    expr: &Expr,
+    cursor: C,
+    on_value: &mut dyn FnMut(GenericResult<C::Value>) -> bool,
+) -> Option<Control> {
+    if let Some(fault) = jq_document_depth_fault::<S, C>(&cursor) {
+        return Some(Control::Error(fault));
+    }
+    eval_each_with_cursor_prechecked::<S, C>(expr, cursor, on_value)
+}
+
+/// [`eval_each_with_cursor_using`] without its jq parse-depth check, for the callers
+/// [`eval_with_cursor_prechecked`] names (#8330).
+///
+/// Not a supported entry point.
+#[doc(hidden)]
+pub fn eval_each_with_cursor_prechecked<S: EvalSemantics, C: DocumentCursor>(
     expr: &Expr,
     cursor: C,
     on_value: &mut dyn FnMut(GenericResult<C::Value>) -> bool,
@@ -56564,6 +56634,9 @@ mod tests {
     /// branch ([`to_owned_at_depth`]) that a cursor-less [`eval`] exercises.
     /// `. + 1`, not `1+1`, for the same reason as the first test above: a
     /// closed term no longer reaches this materialization at all.
+    ///
+    /// Past [`eval_with_cursor`]'s jq parse-depth check, which since #8330 refuses this document
+    /// before the program runs: the guard under test is the materializer's own.
     #[test]
     fn test_arithmetic_wildcard_bridge_with_cursor_reports_clean_error_past_nesting_limit_2627() {
         use crate::json::JsonIndex;
@@ -56574,7 +56647,7 @@ mod tests {
         let cursor = index.root(json);
         let expr = crate::jq::parse(". + 1").unwrap();
 
-        match eval_with_cursor(&expr, cursor) {
+        match eval_with_cursor_prechecked::<JqSemantics, _>(&expr, cursor) {
             GenericResult::Error(e) => {
                 assert!(e.is_decode_failure(), "expected decode failure, got: {e:?}");
                 assert!(
@@ -71313,8 +71386,10 @@ mod tests {
                 Control::Error(e) => e.message,
                 _ => panic!("only an error is expected on {doc}"), // patchcov: coverage tolerate-line reason="unreachable in a passing suite by design: a panic message, formatted only if the walk's failure were not a plain Error (#3478)"
             };
-            // `collect_owned` swallows a plain `Error`, so read it first.
-            let got = match eval_with_cursor_using::<JqSemantics, _>(&expr, cursor) {
+            // `collect_owned` swallows a plain `Error`, so read it first. Past the jq parse-depth
+            // check (#8330), which refuses the 256-level nest before the program runs: the
+            // agreement under test is the walk's.
+            let got = match eval_with_cursor_prechecked::<JqSemantics, _>(&expr, cursor) {
                 GenericResult::Error(e) => Err(e.message), // patchcov: coverage tolerate-line reason="no document here answers a plain Error since #3478 (the walk is the consumer's); kept so a future eager walk reports its own message instead of falling to the arm below, which swallows it"
                 // #3478, #3856: the walk is the consumer's. Pulling the array
                 // reads nothing, so it never fails; the walk a reader runs on
