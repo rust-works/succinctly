@@ -13385,6 +13385,45 @@ mod embed_table {
         /// parent's members afresh each time (#7977 step 9). Cleared with every change to the
         /// table, so that it is always what a climb would find.
         static LAST_PARENT: RefCell<Option<(usize, usize, OwnedValue)>> = const { RefCell::new(None) };
+        /// The nodes the last climb of more than one step passed through (or the one that
+        /// resumed from it), nearest the entry first, each with its value (`(document, [(node, value)])`): the next descent to one
+        /// of them answers from here, where it would climb to the entry again, a slot scan of
+        /// every level on the way. A collect that reads the levels of a chain deepest first asks
+        /// for each level after the one inside it, so each climb is one step longer than the
+        /// last (#8289). Cleared with every change to the table, as [`LAST_PARENT`] is.
+        static LAST_CLIMB: RefCell<(usize, Vec<(usize, OwnedValue)>)> = const { RefCell::new((0, Vec::new())) };
+    }
+
+    /// The value [`remember_climb`] kept for `(node, document)`.
+    pub(crate) fn climbed(node: usize, document: usize) -> Option<OwnedValue> {
+        LAST_CLIMB.with(|l| {
+            let l = l.borrow();
+            if l.0 != document {
+                return None;
+            }
+            // Ascending: each node lies inside the one before it.
+            let at = l.1.partition_point(|(n, _)| *n < node);
+            l.1.get(at)
+                .filter(|(n, _)| *n == node)
+                .map(|(_, v)| v.clone())
+        })
+    }
+
+    /// Keep the nodes of a climb of `document` and their values until the table changes.
+    /// `resumed`: the climb stopped at a node the kept path holds, so `path` (which starts at
+    /// that node) replaces only what the kept path held from it down.
+    pub(crate) fn remember_climb(document: usize, path: Vec<(usize, OwnedValue)>, resumed: bool) {
+        LAST_CLIMB.with(|l| {
+            let mut l = l.borrow_mut();
+            let from = path.first().map_or(0, |(n, _)| *n);
+            if resumed && l.0 == document {
+                let keep = l.1.partition_point(|(n, _)| *n < from);
+                l.1.truncate(keep);
+                l.1.extend(path);
+            } else {
+                *l = (document, path);
+            }
+        });
     }
 
     /// The value [`remember_parent`] kept for `(parent, document)`.
@@ -13404,6 +13443,7 @@ mod embed_table {
 
     fn forget_parent() {
         LAST_PARENT.with(|l| *l.borrow_mut() = None);
+        LAST_CLIMB.with(|l| l.borrow_mut().1 = Vec::new());
     }
 
     /// A deferred bind's entry (#4036): the node it names, and the value the
@@ -13583,6 +13623,25 @@ mod embed_table {
     /// Pops the entry (and any pushed under it) when dropped, including
     /// when the body escapes with an error, a `break` or a halt.
     pub struct Guard(usize);
+
+    impl Guard {
+        /// The table's length before this guard's entry was pushed.
+        pub(crate) fn mark(&self) -> usize {
+            self.0
+        }
+    }
+
+    /// The value of every entry from position `first` on that holds one: a handle on each, so
+    /// that what the table frees with its guards is not freed while these are held.
+    pub(crate) fn values_from(first: usize) -> Vec<OwnedValue> {
+        TABLE.with(|t| {
+            t.borrow()
+                .iter()
+                .skip(first)
+                .filter_map(|e| e.value.clone())
+                .collect()
+        })
+    }
 
     impl Drop for Guard {
         fn drop(&mut self) {
@@ -13993,6 +14052,15 @@ mod embed_table {
         None
     }
     pub(crate) fn remember_parent(_parent: usize, _document: usize, _value: OwnedValue) {}
+    pub(crate) fn climbed(_node: usize, _document: usize) -> Option<OwnedValue> {
+        None
+    }
+    pub(crate) fn remember_climb(
+        _document: usize,
+        _path: Vec<(usize, OwnedValue)>,
+        _resumed: bool,
+    ) {
+    }
     pub(crate) fn descending_for(_node: usize, _document: usize) -> Option<OwnedValue> {
         None
     }
@@ -15290,6 +15358,12 @@ fn embed_at_or_within<S: EvalSemantics, C: DocumentCursor>(
     (shared, nested)
 }
 
+// The levels [`embed_descendant_shared`] has climbed on this thread, for the tests.
+#[cfg(test)]
+std::thread_local! {
+    static CLIMB_STEPS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
 /// The child of a fold's INIT value that `cursor`'s node is, when INIT's node
 /// is an ancestor of it (#3897).
 ///
@@ -15307,6 +15381,10 @@ fn embed_at_or_within<S: EvalSemantics, C: DocumentCursor>(
 /// Reuse skips no depth check: the entry's own walk covered this subtree.
 fn embed_descendant_shared<C: DocumentCursor>(cursor: &C) -> Option<OwnedValue> {
     let document = cursor.document_token();
+    // #8289: a node the last climb passed through.
+    if let Some(found) = embed_table::climbed(cursor.node_id(), document) {
+        return Some(found);
+    }
     if !cursor.materializes_members_one_to_one()
         || !embed_table::descending_covers(cursor.node_id(), document, |entry| {
             cursor.at_node_id(entry)?.subtree_end()
@@ -15316,7 +15394,9 @@ fn embed_descendant_shared<C: DocumentCursor>(cursor: &C) -> Option<OwnedValue> 
     }
     let mut steps: Vec<(C, OwnedValue)> = Vec::new();
     let mut cur = *cursor;
-    let mut value = loop {
+    let (mut value, resumed) = loop {
+        #[cfg(test)]
+        CLIMB_STEPS.with(|n| n.set(n.get() + 1));
         let (parent, slot) = cursor_parent_and_slot(&cur).ok()??;
         let step = match slot {
             CursorSlot::Element(index) => OwnedValue::Int(index),
@@ -15330,15 +15410,29 @@ fn embed_descendant_shared<C: DocumentCursor>(cursor: &C) -> Option<OwnedValue> 
             None
         }
         .or_else(|| embed_table::descending_for(parent.node_id(), document));
+        // #8289: or a node the last climb passed through, which an ancestor's own climb found.
+        let (held, resumed_here) = match held {
+            Some(held) => (Some(held), false),
+            None => match embed_table::climbed(parent.node_id(), document) {
+                Some(held) => (Some(held), true),
+                None => (None, false),
+            },
+        };
         steps.push((parent, step));
         if let Some(held) = held {
-            break held;
+            break (held, resumed_here);
         }
         cur = steps.last()?.0;
     };
+    // #8289: what a climb of several steps passed through, for the next one.
+    let mut path: Vec<(usize, OwnedValue)> = Vec::new();
+    let keep_path = steps.len() > 1 || resumed;
     while let Some((parent, step)) = steps.pop() {
         if steps.is_empty() {
             embed_table::remember_parent(parent.node_id(), document, value.clone());
+        }
+        if keep_path {
+            path.push((parent.node_id(), value.clone()));
         }
         value = match (&value, &step) {
             (OwnedValue::Array(items), OwnedValue::Int(index)) => {
@@ -15362,7 +15456,12 @@ fn embed_descendant_shared<C: DocumentCursor>(cursor: &C) -> Option<OwnedValue> 
             _ => return None, // patchcov: coverage tolerate-line reason="unreachable: `materializes_members_one_to_one` holds, so the value held for a node is an array exactly when the node is a sequence and an object exactly when it is a mapping, and the step the climb recorded is an index for the first and a string key for the second; kept as a refusal rather than a panic (#3897)"
         };
     }
-    matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_)).then_some(value)
+    let found = matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_)).then_some(value)?;
+    if keep_path {
+        path.push((cursor.node_id(), found.clone()));
+        embed_table::remember_climb(document, path, resumed);
+    }
+    Some(found)
 }
 
 /// The binding's own value for `child`, met at `depth` inside a walk whose
@@ -15732,6 +15831,20 @@ mod doc_memo {
         ACTIVE.with(|a| a.set(false));
     }
 
+    /// An array holding every subtree the run registered, so that its holder is a handle on all
+    /// of what the run remembered of the document (#8289): the entries' values are what the table
+    /// holds, and an entry nothing else holds is freed with the table's guard.
+    pub(crate) fn remembered() -> Option<OwnedValue> {
+        let first = MEMO.with(|m| {
+            m.borrow()
+                .as_ref()?
+                .guards
+                .first()
+                .map(embed_table::Guard::mark)
+        })?;
+        Some(OwnedValue::array_from(embed_table::values_from(first)))
+    }
+
     /// How many entries the run has registered in the embed table, for the test that bounds it.
     #[cfg(test)]
     pub(crate) fn entries() -> usize {
@@ -15858,6 +15971,9 @@ mod doc_memo {
         (false, None)
     }
     pub(crate) fn stay_lazy() {}
+    pub(crate) fn remembered() -> Option<OwnedValue> {
+        None
+    }
     pub(crate) fn reset_entries() {}
     pub(crate) fn string_for<C: DocumentCursor>(_cursor: &C) -> Option<OwnedValue> {
         None
@@ -16159,6 +16275,10 @@ impl<C: DocumentCursor, S: EvalSemantics> DocNodes for CursorDocument<C, S> {
         self.count_read(member);
     }
 
+    fn remembered(&self) -> Option<OwnedValue> {
+        doc_memo::remembered()
+    }
+
     fn take_root(&self) -> Result<OwnedValue, EvalError> {
         let root = self.owned(self.root())?;
         // The memo's entries hold the root too: ended, the run that takes it holds it alone.
@@ -16353,6 +16473,99 @@ fn a_run_that_stays_lazy_remembers_nothing_8251() {
         }
         assert!(!doc_memo::active(), "the memo still remembers");
         assert!(!doc.whole());
+    });
+}
+
+/// The levels of a chain read inside a registered whole, in either order (#8289): each level is
+/// the climb of the levels above it, and a climb is kept, so the level inside it, or the one
+/// above it, answers from the climb before. Climbing from the entry afresh for each took a number
+/// of steps quadratic in the depth, a slot scan of a level's wide members each.
+#[cfg(all(test, feature = "std"))]
+#[test]
+fn levels_of_a_chain_climb_once_8289() {
+    use crate::json::JsonIndex;
+
+    type Cursor<'a> = crate::json::light::JsonCursor<'a, Vec<u64>>;
+    // The value cursor of the `n`th member of the object `c` stands on.
+    fn member<'a>(c: &Cursor<'a>, n: usize) -> Cursor<'a> {
+        let mut at = c.first_child().expect("a key");
+        for _ in 0..(2 * n + 1) {
+            at = at.next_sibling().expect("a sibling");
+        }
+        at
+    }
+    const LEVELS: usize = 12;
+    let mut text = String::from("null");
+    for i in (0..LEVELS).rev() {
+        text = format!(r#"{{"p":[{i},1,2],"a":{text}}}"#);
+    }
+    let doc = text.as_bytes();
+    let index = JsonIndex::build(doc);
+    let mut levels = vec![index.root(doc)];
+    for _ in 1..LEVELS {
+        let next = member(levels.last().expect("a level"), 1);
+        levels.push(next);
+    }
+    for deepest_first in [true, false] {
+        let _scope = doc_memo::enter(levels[0].document_token(), 100_000);
+        // Level 1 whole registers every level below it: what `. != null` on `.a` read.
+        let whole = to_owned_cursor::<JqSemantics, _>(&levels[1]).expect("level 1");
+        let before = CLIMB_STEPS.with(core::cell::Cell::get);
+        let mut order: Vec<usize> = (2..LEVELS).collect();
+        if deepest_first {
+            order.reverse();
+        }
+        let mut got = vec![None; LEVELS];
+        for &i in &order {
+            got[i] = Some(to_owned_cursor::<JqSemantics, _>(&levels[i]).expect("a level"));
+        }
+        let steps = CLIMB_STEPS.with(core::cell::Cell::get) - before;
+        assert!(
+            steps <= 2 * LEVELS,
+            "{steps} climbed levels for {LEVELS} levels, deepest first: {deepest_first}"
+        );
+        // Each is the node's own value, shared with the level above's member, not a copy.
+        let mut above = whole;
+        for (i, level) in got.iter().enumerate().skip(2) {
+            let level = level.as_ref().expect("read");
+            let OwnedValue::Object(map) = &above else {
+                panic!("an object")
+            };
+            let a = map.get("a").expect("a");
+            assert!(a.shares_storage_with(level), "level {i} was copied");
+            assert_eq!(level.to_json(), a.to_json());
+            above = level.clone();
+        }
+    }
+}
+
+/// What the run registered of the document is left to a caller that forgets it (#8289): nothing
+/// before the run materializes anything, then a handle on every subtree it registered, so that
+/// the entries the run's table frees are not the last holders of the tree.
+#[cfg(all(test, feature = "std"))]
+#[test]
+fn a_run_leaves_a_handle_on_what_it_registered_8289() {
+    use super::path_mode::DocNodes;
+
+    let text = r#"{"p":[1,2,3],"a":{"p":[4],"a":null}}"#;
+    with_json_document(text, |doc| {
+        doc.begin(false);
+        assert!(doc.remembered().is_none(), "nothing materialized yet");
+        let a = match doc.single(&Expr::Field("a".into()), doc.root()) {
+            Some(Ok(DocVal::Node(n))) => n,
+            other => panic!("{other:?}"),
+        };
+        // A document this small is materialized whole once the run reads it: the one subtree
+        // the run registered is its root.
+        let _ = doc.owned(a).expect("a decodes");
+        let Some(OwnedValue::Array(held)) = doc.remembered() else {
+            panic!("a handle on what the run registered");
+        };
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].to_json(), text);
+        // The handle is a handle: the root the run hands on is the storage it holds.
+        let root = doc.take_root().expect("the root");
+        assert!(held[0].shares_storage_with(&root), "a handle, not a copy");
     });
 }
 
