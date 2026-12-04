@@ -2280,10 +2280,21 @@ struct LabelHints {
     sentinel_noted: bool,
     /// The program holds a `?//` destructuring alternation.
     alternation: bool,
+    /// The program raises with `error` a value it computes or reads, which may then be a label
+    /// value no text of the run spells (#8271): [`raises_a_computed_value`].
+    raises_computed: bool,
+    /// The program enters a label jq's `builtin.jq` enters for it (#8271):
+    /// [`enters_a_builtin_label`].
+    enters_label: bool,
+    /// The program runs in yq mode, whose `error` raises no label value: the call machine's
+    /// question of a yq program ([`Self::in_mode`]) leaves out [`Self::raises_into_a_label`].
+    not_jq: bool,
 }
 
 impl LabelHints {
     fn note(&mut self, expr: &Expr) {
+        self.raises_computed |= raises_a_computed_value(expr);
+        self.enters_label |= enters_a_builtin_label(expr);
         match expr {
             Expr::Label { .. } => self.label = true,
             Expr::AsPattern { patterns, .. } => self.alternation |= patterns.len() > 1,
@@ -2317,6 +2328,9 @@ impl LabelHints {
     /// - spells `__jq` (a hand-made `error({"__jq": 0})`, or a handler that
     ///   reads `.__jq`), or raises with `error` while an argument's value
     ///   holds it ([`SentinelNote`], #7880);
+    /// - raises with `error` a value it computes or reads from its input while it
+    ///   enters a label, its own or one of `builtin.jq`'s ([`Self::raises_into_a_label`],
+    ///   #8271): `{"__jq": 0}` read from the input is then a `break` as much as written;
     /// - catches a `break` in a `try` whose handler reads its input (`catch
     ///   .`, `catch type`, `catch error`, whose re-raise only the label stops);
     /// - nests a label inside another of the same name, so that a `break` the
@@ -2341,7 +2355,7 @@ impl LabelHints {
     /// program pays only [`Self::note`]'s match, and a pinned run
     /// ([`pin_route`]) not even that.
     fn observes_label_values(&self, program: &Expr) -> bool {
-        if self.sentinel {
+        if self.sentinel || self.raises_into_a_label() {
             return true;
         }
         if self.alternation && any_subexpr(program, &mut alternation_in_a_broken_loop) {
@@ -2380,6 +2394,100 @@ impl LabelHints {
             }
             _ => false,
         })
+    }
+}
+
+impl LabelHints {
+    /// Whether the program raises a value it computes or reads with `error` and enters a label
+    /// (#8271). jq's label stops on any error equal to its own value, so `{"__jq": 0}` read from
+    /// the input, or built from pieces that never spell `__jq`, is the `break` of the label numbered
+    /// 0 when such a program raises it: `[label $f | 1, error(.e), 2]` is `[1]` on `{"e":
+    /// {"__jq":0}}`. The shipped evaluator does not number its labels, so it raised the object. A
+    /// program that raises only a string, a number or an object whose keys it writes cannot raise
+    /// a label value it does not spell, nor can one that enters no label be stopped by one.
+    fn raises_into_a_label(&self) -> bool {
+        !self.not_jq && self.raises_computed && (self.label || self.enters_label)
+    }
+
+    /// The hints for a program of `mode`, before its walk: [`route`] asks of jq-mode programs only,
+    /// the call machine of either.
+    fn in_mode(mode: EvalTag) -> Self {
+        Self {
+            not_jq: mode != EvalTag::Jq,
+            ..Self::default()
+        }
+    }
+}
+
+/// Whether `expr` raises with `error` a value that may be an object with a key the program does
+/// not write (#8271): `error` of its input, or of anything but a string, a number, an array or an
+/// object whose keys are all written. `error` written where a `def error` may shadow it counts as
+/// well, as [`SentinelNote::of`] counts it.
+fn raises_a_computed_value(expr: &Expr) -> bool {
+    match expr {
+        Expr::Error(None) => true,
+        Expr::Error(Some(payload)) => may_be_an_unwritten_object(payload),
+        Expr::FuncCall { name, args, .. } if name == "error" => {
+            args.first().map_or(true, may_be_an_unwritten_object)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `payload` may yield an object with a key the program does not write: anything but a
+/// literal, a string built by interpolation or a format, an array, or an object whose keys are all
+/// literals (a written `__jq` key routes on its own, [`LabelHints::note`]).
+fn may_be_an_unwritten_object(payload: &Expr) -> bool {
+    match payload {
+        Expr::Literal(_) | Expr::StringInterpolation(_) | Expr::Format(_) | Expr::Array(_) => false,
+        Expr::Paren(inner) => may_be_an_unwritten_object(inner),
+        Expr::Object(entries) => entries
+            .iter()
+            .any(|entry| !matches!(entry.key, ObjectKey::Literal(_))),
+        _ => true,
+    }
+}
+
+/// Whether `expr` enters a label of jq 1.7.1's `builtin.jq` (#8271): `first/1`, `limit/2`,
+/// `nth/2`, `isempty`, `any`/`all` at every arity and `IN`, which reach `label` through `first`;
+/// `_modify`, so every `|=`, arithmetic update-assignment and `//=`, and `map_values`, `walk`,
+/// `from_entries` and `with_entries` (`.//={}`), and `sub`/`gsub` (`+=`). Each advances jq's one
+/// label counter and stops on an error equal to its own label value.
+fn enters_a_builtin_label(expr: &Expr) -> bool {
+    use Builtin as B;
+    match expr {
+        Expr::FirstExpr(_)
+        | Expr::NthExpr { .. }
+        | Expr::Limit { .. }
+        | Expr::Update { .. }
+        | Expr::CompoundAssign { .. }
+        | Expr::AlternativeAssign { .. } => true,
+        Expr::Builtin(builtin) => matches!(
+            builtin,
+            B::FirstStream(_)
+                | B::NthStream(..)
+                | B::Limit(..)
+                | B::IsEmpty(_)
+                | B::Any
+                | B::All
+                | B::AnyF(_)
+                | B::AllF(_)
+                | B::AnyCond(..)
+                | B::AllCond(..)
+                | B::AnyC(..)
+                | B::AllC(..)
+                | B::UpperIn(_)
+                | B::UpperInSrc(..)
+                | B::MapValues(_)
+                | B::Walk(_)
+                | B::FromEntries
+                | B::WithEntries(_)
+                | B::Sub(..)
+                | B::SubFlags(..)
+                | B::Gsub(..)
+                | B::GsubFlags(..)
+        ),
+        _ => false,
     }
 }
 

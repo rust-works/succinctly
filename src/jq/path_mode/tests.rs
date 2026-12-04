@@ -3544,6 +3544,59 @@ fn route_takes_programs_that_observe_label_values_7719() {
     assert!(matches!(route(&expr), Route::Interpreter));
 }
 
+/// #8271: a program that raises with `error` a value it computes or reads, and enters a label
+/// (its own, or one of `builtin.jq`'s), can raise a label value no text of the run spells, which
+/// jq's label stops on: it runs on the interpreter. One that raises only what cannot be a label
+/// value, or enters no label, keeps the shipped route.
+#[test]
+fn route_takes_programs_that_raise_a_computed_value_into_a_label_8271() {
+    for filter in [
+        ".e as $e | map_values(.) | [first(error($e))]",
+        r#".k as $k | map_values(.) | [first(error({($k + "jq"): 3}))]"#,
+        r#"map_values(.) | [first(error({"x":2} | with_entries(.key = "__" + "jq")))]"#,
+        "[label $f | 1, error(.e), 2]",
+        "[limit(3; 1, error(.e), 2)]",
+        "[.[] | error] | first(.[])",
+        "isempty(error(input))",
+        "any(error(.); .)",
+        "IN(error(.))",
+        "[nth(1; 1, error(.e))]",
+        ".a |= error(.)",
+        ".a += error(.)",
+        ".a //= error(.)",
+        "walk(error)",
+        "from_entries | error",
+        r#"sub("a"; error(.))"#,
+        "def f: error(.); first(f)",
+    ] {
+        let expr = parse(filter).expect("parses");
+        assert!(
+            matches!(route(&expr), Route::Interpreter),
+            "{filter} runs on the interpreter"
+        );
+    }
+    for filter in [
+        // Raises a computed value, but enters no label.
+        "error(.e)",
+        "[.[] | error]",
+        "try error(.) catch .",
+        "map(error(.))",
+        // Enters a label, but raises only what cannot be a label value.
+        r#"first(error("x"))"#,
+        r#"[limit(2; .[] | error("bad: \(.)"))]"#,
+        "first(error(1))",
+        "first(error([.]))",
+        r#"first(error({"x": .}))"#,
+        r#"first(error(@json "\(.)"))"#,
+    ] {
+        let expr = parse(filter).expect("parses");
+        assert!(
+            matches!(route(&expr), Route::Shipped),
+            "{filter} keeps the shipped route"
+        );
+    }
+}
+
 /// #7880: whether a run spells `__jq` is noted from the program as written, and from an
 /// argument's value only for a program that holds an `error`; the route walk of the substituted
 /// program then reads no name or string, so a `--rawfile` value is not read at all by a program
