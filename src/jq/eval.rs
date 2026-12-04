@@ -42,8 +42,9 @@ use indexmap::IndexMap;
 use super::array_index;
 use super::document::{
     effective_fields, effective_fields_checked, effective_fields_checked_iter, effective_keys,
-    effective_len_checked, key_display_string, key_display_string_kind, tail_gap_ok,
-    DisplayKeyGuard, DocumentCursor, DocumentElements, DocumentFields,
+    effective_len_checked, effective_value_cursors_checked, key_display_string,
+    key_display_string_kind, stream_len, tail_gap_ok, DisplayKeyGuard, DocumentCursor,
+    DocumentElements, DocumentFields,
 };
 use super::glob::yq_match_key;
 #[cfg(feature = "std")]
@@ -5691,14 +5692,15 @@ fn eval_single<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 let results: Vec<_> = elements.collect();
                 QueryResult::Many(results)
             }
-            // Duplicate keys collapse here in jq mode (#1385): the object
-            // jq iterates has already had a repeated key reduced to one
-            // member. yq keeps every occurrence, so `effective_fields`
-            // degenerates to the plain walk this used to do inline.
+            // Duplicate keys collapse here (#1385): the object jq iterates has
+            // already had a repeated key reduced to one member. So does the one
+            // yq iterates, in both modes: `{"a":1,"a":2} | [.[]]` is `[2]` in yq
+            // v4.53.3 and in the generic evaluator's `.[]` (#1344, #1398), where
+            // only its `keys` and `to_entries` keep every occurrence (#8325).
             StandardJson::Object(fields) => {
                 // `Err` is a malformed value a repeated key shadows (#7427): a
                 // decode failure, which `?` never suppresses (#1247).
-                match effective_fields(&fields, S::COLLAPSE_DUPLICATE_KEYS) {
+                match effective_fields(&fields, true) {
                     Ok(fields) => QueryResult::Many(fields.into_iter().map(|f| f.value).collect()),
                     Err(e) => QueryResult::Error(e),
                 }
@@ -7941,35 +7943,138 @@ fn object_escape_result<'a, W: Clone + AsRef<[u64]>>(escape: ObjectEscape) -> Qu
     }
 }
 
+/// An object's member values as `.[]` reads them: a repeated key is one member, in the first
+/// occurrence's position and holding the last occurrence's value (#8325), in both modes. jq's
+/// document is that object, and real yq iterates it so too (`{"a":1,"a":2} | [.[]]` and `map(.)`
+/// are one member, where its `to_entries` and `keys` still list both keys), as the generic
+/// evaluator's own `.[]` and `..` do (#1344, #1398).
+///
+/// The one definition of "the values of an object" for every walk here that takes them straight
+/// off the document (`..`, `map`, `add`, `flatten`, `join`, `from_entries`, and the pairing of
+/// `min_by` and its siblings). A raw walk of the members counted both of `{"a":1,"a":2}`, so
+/// `[..] | length` was `3` where jq answers `2`.
+enum ObjectValues<'a, W: Clone + AsRef<[u64]>> {
+    /// The members as they stand: no key repeats, which is nearly every object.
+    Walk(JsonFields<'a, W>),
+    /// The members after the collapse of an object that repeats a key.
+    Collapsed(alloc::vec::IntoIter<JsonCursor<'a, W>>),
+}
+
+impl<'a, W: Clone + AsRef<[u64]>> Iterator for ObjectValues<'a, W> {
+    type Item = StandardJson<'a, W>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Walk(fields) => fields.next().map(|field| field.value()),
+            Self::Collapsed(cursors) => cursors.next().map(|cursor| cursor.value()),
+        }
+    }
+}
+
+/// The widest object whose keys [`has_repeated_key`] compares pairwise: it holds their spans on
+/// the stack, and the comparisons grow with the square of the count.
+const PAIRWISE_KEY_FIELDS: usize = 16;
+
+/// Whether `fields` repeats a key, decided without allocating or hashing where it can be.
+///
+/// An object of up to [`PAIRWISE_KEY_FIELDS`] members whose keys are all escape-free ASCII
+/// strings compares their source spans pairwise, which for such a key are its decoded text. Any
+/// other object (a wider one, or one with a key that holds a backslash or a byte past ASCII, which
+/// can spell the same key another way, as `"a"` and `"\u0061"` do) asks the census,
+/// [`stream_len`], whose hashes are of the decoded keys: it answers `None` for an object it
+/// cannot call (a malformed one), which is treated as repeating so that the collapse raises what
+/// it raises.
+fn has_repeated_key<W: Clone + AsRef<[u64]>>(fields: &JsonFields<'_, W>) -> bool {
+    let mut spans: [&[u8]; PAIRWISE_KEY_FIELDS] = [&[]; PAIRWISE_KEY_FIELDS];
+    let mut count = 0usize;
+    let mut walk = *fields;
+    let pairwise = loop {
+        let Some((field, rest)) = walk.uncons() else {
+            break true;
+        };
+        walk = rest;
+        // An object of one member repeats nothing, so its key is never read.
+        if count == 0 && walk.is_empty() {
+            return false;
+        }
+        if count == PAIRWISE_KEY_FIELDS {
+            break false;
+        }
+        let StandardJson::String(key) = field.key() else {
+            break false;
+        };
+        let (raw, escaped, _) = key.raw_and_escaped();
+        if escaped || raw.len() < 2 || raw[raw.len() - 1] != b'"' || !raw.is_ascii() {
+            break false;
+        }
+        let span = &raw[1..raw.len() - 1];
+        if spans[..count].contains(&span) {
+            return true;
+        }
+        spans[count] = span;
+        count += 1;
+    };
+    !pairwise && stream_len(fields, true).is_none()
+}
+
+/// The values of `fields` as [`ObjectValues`] reads them.
+///
+/// An object that repeats no key is walked as it stands, as it was before #8325, at the price of
+/// the check ([`has_repeated_key`]); one that does goes through
+/// `effective_value_cursors_checked`, which the generic evaluator's `.[]` takes too and which
+/// raises what `.[]` raises.
+fn object_values<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    fields: JsonFields<'_, W>,
+) -> Result<ObjectValues<'_, W>, EvalError> {
+    if !has_repeated_key(&fields) {
+        return Ok(ObjectValues::Walk(fields));
+    }
+    let cursors =
+        effective_value_cursors_checked(&fields, true, S::ITERATION_COLLAPSES_COLLECTION_KEYS)?;
+    Ok(ObjectValues::Collapsed(cursors.into_iter()))
+}
+
+/// [`object_values`], each decoded to an owned value.
+fn owned_object_values<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    fields: JsonFields<'_, W>,
+) -> Result<Vec<OwnedValue>, EvalError> {
+    object_values::<W, S>(fields)?
+        .map(|member| to_owned::<S, _>(&member))
+        .collect()
+}
+
 /// Evaluate recursive descent.
 fn eval_recursive_descent<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     value: StandardJson<'_, W>,
 ) -> QueryResult<'_, W> {
     let mut results = Vec::new();
-    collect_recursive::<W, S>(&value, &mut results);
-    QueryResult::Many(results)
+    match collect_recursive::<W, S>(&value, &mut results) {
+        Ok(()) => QueryResult::Many(results),
+        Err(e) => QueryResult::Error(e),
+    }
 }
 
 /// Collect all values recursively.
 fn collect_recursive<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     value: &StandardJson<'a, W>,
     results: &mut Vec<StandardJson<'a, W>>,
-) {
+) -> Result<(), EvalError> {
     results.push(value.clone());
 
     match value {
         StandardJson::Array(elements) => {
             for elem in *elements {
-                collect_recursive::<W, S>(&elem, results);
+                collect_recursive::<W, S>(&elem, results)?;
             }
         }
         StandardJson::Object(fields) => {
-            for field in *fields {
-                collect_recursive::<W, S>(&field.value(), results);
+            for member in object_values::<W, S>(*fields)? {
+                collect_recursive::<W, S>(&member, results)?;
             }
         }
         _ => {}
     }
+    Ok(())
 }
 
 /// Resolve the accumulated prefix for a terminal control arm (`Error`/
@@ -25026,9 +25131,11 @@ fn builtin_map<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // accepts an object here as readily as an array (#422).
     match value {
         StandardJson::Array(elements) => map_over::<W, S>(f, elements, optional),
-        StandardJson::Object(fields) => {
-            map_over::<W, S>(f, fields.map(|fld| fld.value()), optional)
-        }
+        // #8325: the members of the object jq iterates, a repeated key once.
+        StandardJson::Object(fields) => match object_values::<W, S>(fields) {
+            Ok(members) => map_over::<W, S>(f, members, optional),
+            Err(e) => QueryResult::Error(e),
+        },
         // #1907: real yq no-ops a scalar target for `map` entirely -- `f`
         // never even runs (confirmed live, v4.53.3: `5 | map(error("boom"))`
         // succeeds silently, `5`) -- unlike jq, which always errors here.
@@ -25389,7 +25496,8 @@ fn builtin_add<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // both this arm and the `Object` one feed the same `Result`, and the
         // audit's routing window stops at the next materialization site.
         StandardJson::Array(elements) => elements.map(|e| to_owned::<S, _>(&e)).collect(),
-        StandardJson::Object(fields) => fields.map(|f| to_owned::<S, _>(&f.value())).collect(),
+        // #8325: a repeated key is one member, as in the object jq adds up.
+        StandardJson::Object(fields) => owned_object_values::<W, S>(fields),
         _ => {
             return scalar_fallback(&value, optional, || {
                 EvalError::cannot_iterate_with(S::TAG, &to_owned_lossy::<S, _>(&value))
@@ -26213,7 +26321,7 @@ fn builtin_min<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // compared as a sequence's are (#6162), and an empty one has none.
         StandardJson::Object(fields) if S::MIN_MAX_NEED_AN_ELEMENT => mapping_extremum::<W>(
             // STYLE-0012: routed, at `mapping_extremum`'s `Err(e) => suppress_or_raise(e, optional)`.
-            fields.map(|f| to_owned::<S, _>(&f.value())).collect(),
+            owned_object_values::<W, S>(fields),
             optional,
             false,
         ),
@@ -26264,7 +26372,7 @@ fn builtin_max<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // #4236 (yq): see `builtin_min`.
         StandardJson::Object(fields) if S::MIN_MAX_NEED_AN_ELEMENT => mapping_extremum::<W>(
             // STYLE-0012: routed, at `mapping_extremum`'s `Err(e) => suppress_or_raise(e, optional)`.
-            fields.map(|f| to_owned::<S, _>(&f.value())).collect(),
+            owned_object_values::<W, S>(fields),
             optional,
             true,
         ),
@@ -26300,8 +26408,13 @@ fn map_bracketed_over_object_fields<'a, W: Clone + AsRef<[u64]>, S: EvalSemantic
     optional: bool,
 ) -> Result<Vec<OwnedValue>, QueryResult<'a, W>> {
     let mut computed = Vec::new();
-    for field in fields {
-        match eval_array_construction::<W, S>(f, field.value(), optional) {
+    // #8325: the members of the object jq pairs, a repeated key once.
+    let members = match object_values::<W, S>(fields) {
+        Ok(members) => members,
+        Err(e) => return Err(QueryResult::Error(e)),
+    };
+    for member in members {
+        match eval_array_construction::<W, S>(f, member, optional) {
             QueryResult::Owned(v) => computed.push(v),
             QueryResult::Error(e) => return Err(QueryResult::Error(e)),
             QueryResult::Break(label) => return Err(QueryResult::Break(label)),
@@ -27150,9 +27263,13 @@ fn collect_join_parts<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         StandardJson::Array(elements) => {
             collect_jq_join_parts_until_first_container(elements.map(|e| to_owned::<S, _>(&e)))
         }
-        StandardJson::Object(fields) => collect_jq_join_parts_until_first_container(
-            fields.map(|f| to_owned::<S, _>(&f.value())),
-        ),
+        // #8325: a repeated key is one member.
+        StandardJson::Object(fields) => match object_values::<W, S>(fields) {
+            Ok(members) => collect_jq_join_parts_until_first_container(
+                members.map(|member| to_owned::<S, _>(&member)),
+            ),
+            Err(e) => Err(e),
+        },
         _ => {
             if let Some(e) = scalar_decode_failure(&value) {
                 return Err(e);
@@ -27669,7 +27786,8 @@ fn builtin_flatten<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         StandardJson::Object(_) if S::TAG == EvalTag::Yq => {
             return scalar_fallback(&value, optional, yq_reject_non_array);
         }
-        StandardJson::Object(fields) => fields.map(|f| to_owned::<S, _>(&f.value())).collect(),
+        // #8325: a repeated key is one member.
+        StandardJson::Object(fields) => owned_object_values::<W, S>(*fields),
         _ if S::TAG == EvalTag::Yq => {
             return scalar_fallback(&value, optional, yq_reject_non_array);
         }
@@ -28480,11 +28598,10 @@ fn builtin_to_entries<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // #1194 structurally malformed/unpaired member or a malformed
             // `,`/`:` delimiter (#1677) instead of this arm's previous
             // silent `continue`, matching `keys`/`keys_unsorted`'s own fix
-            // (#1835) for the identical two axes. `collapse: false` for the
-            // same reason that fix used it: this function has no
-            // `S: EvalSemantics` parameter to derive a mode-correct
-            // duplicate-key policy from (a real, separate, pre-existing gap
-            // this doesn't touch). `key_display_string`, not
+            // (#1835) for the identical two axes. `S::COLLAPSE_DUPLICATE_KEYS`,
+            // not a hardcoded `false` (#8325): jq's `to_entries` is over the object it
+            // parsed, a repeated key once, as `keys` is; yq keeps every occurrence.
+            // `key_display_string`, not
             // `resolve_display_key`: `to_entries` builds a `Vec` of
             // `{key, value}` objects, not one map keyed by `key`, so two
             // decode-failure keys sharing the same fallback spelling are
@@ -28497,7 +28614,7 @@ fn builtin_to_entries<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // branch (not `.unwrap()`) so a future change to either
             // function's refusal condition fails loudly instead of
             // panicking.
-            let checked = match effective_fields_checked(&fields, false) {
+            let checked = match effective_fields_checked(&fields, S::COLLAPSE_DUPLICATE_KEYS) {
                 Ok(f) => f,
                 Err(e) => return QueryResult::Error(e),
             };
@@ -28680,7 +28797,8 @@ fn builtin_from_entries<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         StandardJson::Object(_) if S::TAG == EvalTag::Yq => {
             return scalar_fallback(&value, optional, yq_reject_non_array);
         }
-        StandardJson::Object(fields) => fields.map(|f| to_owned::<S, _>(&f.value())).collect(),
+        // #8325: a repeated key is one member.
+        StandardJson::Object(fields) => owned_object_values::<W, S>(*fields),
         _ if S::TAG == EvalTag::Yq => {
             return scalar_fallback(&value, optional, yq_reject_non_array);
         }
@@ -42904,12 +43022,10 @@ fn count_elements<W: Clone + AsRef<[u64]>>(
 /// turns it off for the process, and such a program then runs on this evaluator, which refuses a
 /// recursion past its native-stack floor with `f/1 exceeded maximum recursion depth`.
 ///
-/// Over a document that decodes, the answers are equal on both routes, with two exceptions on
-/// [`eval_full`]'s shipped route, both older than #8315, where the machine answers as every other
-/// entry does. That route walks an object with a duplicate key as if it held both members, so over
-/// `{"a":1,"a":2}` `[..] | length` is `3` there and `2` in jq. And it answers succinctly's
-/// extensions from stub positions: `line` and `column` are `0`, `key` and `parent` lose their
-/// context and `at_offset` is refused, so with `def r($n): if $n <= 0 then . else r($n - 1) end;`
+/// Over a document that decodes, the answers are equal on both routes, with one exception on
+/// [`eval_full`]'s shipped route, older than #8315, where the machine answers as every other
+/// entry does: it answers succinctly's extensions from stub positions: `line` and `column` are
+/// `0`, `key` and `parent` lose their context and `at_offset` is refused, so with `def r($n): if $n <= 0 then . else r($n - 1) end;`
 /// over `{"a":{"b":{"b":{"c":3}}},"x":[1,[2,[3]]]}`, `.a.b | r(0) | [line, column, document_index]`
 /// is `[0,0,0]` there with the machine off and `[1,11,0]` with it on, as through this entry. Over a
 /// document that does not decode, the two routes decode different parts of it, so each can answer a
