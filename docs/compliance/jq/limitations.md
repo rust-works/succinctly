@@ -7590,6 +7590,11 @@ The indexes between it and 1.7.1's crash (536,870,912 to 1,073,741,823 are the o
 Even at the bound a write is 8.6 GB, so a host with less memory than that can still be taken down by an index below it.
 Pinned by `tests/jq_cli/i5500.rs` and `tests/jq_cli/i7536.rs`; the same bound applies to `succinctly yq` (`tests/yq_cli/i7536.rs`).
 
+`transpose` builds as many cells as its widest row times its number of rows, so a ragged input asks for far more than it holds: one row of 100,000 elements among 100,000 empty ones is 10^10 cells from a few hundred KB (#3950).
+succinctly refuses with `transpose: maximum output size exceeded` (its own wording; jq 1.7.1 allocates until it is killed) when the output would hold more than 2^20 cells and more than 16 times the cells and rows of the input, so a rectangular or modestly ragged input of any size, and any small input, still answers as jq does.
+`[[range(200000)]] + [range(100) | []] | transpose | length` is refused (20,200,000 cells from 200,101), where jq 1.7.1 answers `200000` at a peak of 563 MB.
+The call machine runs `transpose` as the shipped builtin since #8355, so it refuses the same inputs; before that it ran jq's definition and built them.
+
 String repetition (`s * n`) has the identical shape (#1612): `n` comes from the document, so
 `"ab" * 1e30` asks for a byte length `String::repeat` cannot even represent, which used to
 panic with `capacity overflow` rather than the `EvalError` `setpath`'s own case above already
@@ -8303,7 +8308,9 @@ On the 256 MiB release thread the re-index bridge refuses between about 697,000 
 The call machine runs `add`, `flatten`, `join` and `reverse` as one native leaf each since #8336.
 Over an array of at most 32 elements it answers from the value on a stack of its own, so `reduce range(1000000) as $i (0; [.]) | flatten | length` (and `| add`, `| reverse`) is `1`, as the prelude's fold answered.
 Over a longer array the leaf walks the value by recursion to hand it to the shipped evaluator, so a value past about 250,000 levels in an array of 33 or more elements (`flatten`; `add` and `reverse` between 500,000 and 1,000,000) is `nesting depth exceeds limit of the native stack` at exit 5, where the prelude's fold answered.
-jq 1.7.1 answers at 100,000 levels and segfaults (exit 139) from 200,000, and the call machine's other native leaves (`contains`, `[paths]`) already refuse at 1,000,000 levels.
+jq 1.7.1 answers at 100,000 levels and segfaults (exit 139) from 200,000, and the call machine's other native leaves (`[paths]`, `tostream`) already refuse at 1,000,000 levels.
+Since #8356 the call machine answers `contains(N)` of a value it holds from the value, `N` a constant or a variable nested at most 64 levels, so `reduce range(1000000) as $i (0; [.]) | contains([[0]])` is `false` there, where the shipped route refuses it; a needle nested deeper still takes the bridge and is refused.
+Since #8355 and #8357 `transpose` and a `paths` whose outputs are not collected do not walk the value by recursion on the call machine either: `transpose` reads only its input's rows, and `paths` walks on a heap stack (`reduce range(1000000) as $i (0; [.]) | first(paths)` is `[0]`).
 The refusal is the one the shipped route gives for the same program.
 The text stage of #5598/#5743 stays as the fallback there: a pipe whose first stage only renders its input as text (`tojson`, `tostring`, `"\(.)"`) answers from the tree even past the floor.
 One cost remains.

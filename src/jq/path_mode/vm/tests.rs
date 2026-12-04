@@ -6053,3 +6053,167 @@ fn add_and_reverse_of_a_small_value_answer_without_the_bridge_8336() {
         assert_eq!(answered, 0, "{filter}");
     }
 }
+
+/// #8355, #8356, #8357: `transpose` runs as one native leaf instead of the prelude's
+/// `[range(0; map(length) | max // 0) as $i | [.[][$i]]]` (8x the shipped route's instructions),
+/// and `paths` whose outputs are not collected is walked by the machine itself
+/// ([`PathWalk`]) instead of the prelude's `path(..) | select(length > 0)` (2.3x). Collected,
+/// `[paths]` stays the native leaf it was. Every answer was captured from `/usr/bin/jq` 1.7.1.
+#[test]
+fn transpose_and_paths_run_natively_8355() {
+    // Each input array ends in `range(0)`, which adds nothing but keeps the compiler from folding
+    // the whole program to a constant.
+    const R: &str = "def r: if false then r else . end; ";
+    // (filter, answer, whether `paths` is walked)
+    for (filter, want, walks) in [
+        (
+            "[[1,2],[3],range(0)] | transpose",
+            &["[[1,3],[2,null]]"][..],
+            false,
+        ),
+        (
+            r#"{"a":[1],"b":[2,3]} | transpose"#,
+            &["[[1,2],[null,3]]"],
+            false,
+        ),
+        (
+            r#"[1,[2,{"a":null}],range(0)] | paths"#,
+            &["[0]", "[1]", "[1,0]", "[1,1]", r#"[1,1,"a"]"#],
+            true,
+        ),
+        (
+            r#"[[1,[2]],{"a":[3]},range(0)] | [paths | length]"#,
+            &["[1,2,2,3,1,2,3]"],
+            true,
+        ),
+        ("[[1,[2]],[3],range(0)] | first(paths)", &["[0]"], true),
+        ("[[[]],range(0)] | [paths]", &["[[0],[0,0]]"], false),
+    ] {
+        let filter = format!("{R}{filter}");
+        assert_eq!(machine(&filter), ok(want), "{filter}");
+        let (bodies, walked) = with_prelude(|prelude| {
+            let it = Interp::new(prelude);
+            let code = compile::compile(&it, &program(&filter)).expect("compiles");
+            let bodies = ["_sp_transpose", "_sp_paths"]
+                .into_iter()
+                .filter(|name| code.funcs.iter().any(|f| &*f.name == *name))
+                .collect::<Vec<_>>();
+            (bodies, code.leaves.iter().any(|leaf| leaf.walks))
+        });
+        assert!(bodies.is_empty(), "{filter}: {bodies:?}");
+        assert_eq!(walked, walks, "{filter}");
+    }
+}
+
+/// `transpose` and `contains(N)` over a value the run holds answer from the value
+/// ([`compile::FastLeaf::Transpose`], [`compile::FastLeaf::Contains`]), errors included for
+/// `transpose`, where the bridge wrote the value out and indexed it again. Every expected output
+/// was captured from `/usr/bin/jq` 1.7.1; the general path answers the same.
+#[test]
+fn transpose_and_contains_of_a_value_answer_without_the_bridge_8356() {
+    const F: &str = "def r($n): if $n <= 0 then . else r($n - 1) end; ";
+    let err = |m: &str| Answer {
+        outputs: Vec::new(),
+        error: Some(String::from(m)),
+    };
+    let deep_needle = String::from(
+        "(reduce range(70) as $i (0; [.])) as $n | [0] as $a | r(1) | $a | contains($n)",
+    );
+    let rows: Vec<(String, Answer, bool)> = vec![
+        (
+            "[[1,2],[3]] as $a | r(1) | $a | transpose".into(),
+            ok(&["[[1,3],[2,null]]"]),
+            true,
+        ),
+        ("[] as $a | r(1) | $a | transpose".into(), ok(&["[]"]), true),
+        (
+            "[0] as $a | r(1) | $a | transpose".into(),
+            ok(&["[]"]),
+            true,
+        ),
+        (
+            "[1] as $a | r(1) | $a | transpose".into(),
+            err("Cannot index number with number"),
+            true,
+        ),
+        (
+            "[[1],true] as $a | r(1) | $a | transpose".into(),
+            err("boolean (true) has no length"),
+            true,
+        ),
+        (
+            "null as $a | r(1) | $a | transpose".into(),
+            err("Cannot iterate over null (null)"),
+            true,
+        ),
+        (
+            "[1] as $a | r(1) | $a | try transpose catch .".into(),
+            ok(&[r#""Cannot index number with number""#]),
+            true,
+        ),
+        (
+            "[1,5,[1]] as $a | r(1) | $a | contains([5])".into(),
+            ok(&["true"]),
+            true,
+        ),
+        (
+            r#""abc" as $a | r(1) | $a | contains("bd")"#.into(),
+            ok(&["false"]),
+            true,
+        ),
+        (
+            r#"{"a":[1,2],"b":1} as $a | r(1) | $a | contains({"a":[2]})"#.into(),
+            ok(&["true"]),
+            true,
+        ),
+        (
+            "[5] as $n | [1,5] as $a | r(1) | $a | contains($n)".into(),
+            ok(&["true"]),
+            true,
+        ),
+        // The containment error is the general path's.
+        (
+            r#"[1] as $a | r(1) | $a | contains("a")"#.into(),
+            err(r#"array ([1]) and string ("a") cannot have their containment checked"#),
+            false,
+        ),
+        // So is a needle nested past `CONTAINS_FAST_DEPTH`.
+        (deep_needle, ok(&["false"]), false),
+    ];
+    for (filter, want, fast) in rows {
+        let filter = format!("{F}{filter}");
+        let (answer, answered) = machine_fast(&filter, true);
+        assert_eq!(answer, want, "{filter}");
+        assert_eq!(answered > 0, fast, "{filter}");
+        let (generic, answered) = machine_fast(&filter, false);
+        assert_eq!(generic, want, "{filter} without the fast leaves");
+        assert_eq!(answered, 0, "{filter}");
+    }
+}
+
+/// [`PathWalk`] lists what the shipped `paths` lists, in its order, over values of every shape, and
+/// stops where its consumer stops.
+#[test]
+fn the_path_walk_lists_the_shipped_paths_8357() {
+    for text in [
+        "null",
+        "1",
+        r#""s""#,
+        "[]",
+        "{}",
+        "[[[]]]",
+        r#"[1,[2,[3,[]]],{"a":{"b":null},"":{}}]"#,
+        r#"{"b":2,"a":1,"c":[{"x":1}],"d":{}}"#,
+    ] {
+        let value = constant_value(EvalTag::Jq, &program(text)).expect("a constant");
+        let mut walk = PathWalk::new(value.clone());
+        let mut walked = Vec::new();
+        while walk.more() {
+            walked.push(walk.next().expect("a path while more"));
+        }
+        assert!(walk.next().is_none(), "{text}");
+        let (shipped, end) = delegate_bound(EvalTag::Jq, &program("paths"), Vec::new(), &value);
+        assert!(end.is_none(), "{text}");
+        assert_eq!(walked, shipped, "{text}");
+    }
+}
