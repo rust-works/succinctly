@@ -2771,13 +2771,32 @@ pub fn set_call_machine_document_nodes(nodes: usize) {
 /// more before it switches, and 1 switches `limit(3; .[])` in a loop (3.4).
 const READ_PERMILLE: usize = 2;
 
-/// The reads an element or a member `EACH` hands out past every node read before counts for,
-/// against [`READ_PERMILLE`] (#8288): a run that moves through the document, as a walk does,
-/// reaches its share sooner, so that the part it reads through the index before materializing the
-/// document, and runs again over it, is shorter, while one that reads the same few nodes again and
-/// again (`limit(3; .users[])` in a loop), or a few fields once (`first` down the records), reads
-/// as many as before.
-pub(crate) const FORWARD_READ: usize = 4;
+/// How many reads of the document through its index a run makes for each node it reached, before
+/// it counts as one that reads nodes again and again and switches (#8299). A walk reads each node
+/// a few times and moves on (`type` twice or three times, then `.[]`), so it never gets here, and
+/// stays on the index, which holds a fraction of the memory the materialized document does: a walk
+/// of every node of a 12.6 MB `comprehensive` document peaked at 166 MB on the 7950X after the
+/// switch and 55 MB before it (#8299). A program that reads the same few nodes again and again
+/// (`limit(3; .users[])` in a loop, one member collected 3,000 times) reads far more than this per
+/// node it reached, and is cheaper over the owned values.
+const READS_PER_NODE: usize = 16;
+
+static READS_PER_NODE_SET: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(READS_PER_NODE);
+
+/// Have a run over a document switch to the materialized one once it has read `n` times as many
+/// nodes as it reached ([`READS_PER_NODE`]). The CLI sets it from
+/// `SUCCINCTLY_DEBUG_CALL_MACHINE_READS_PER_NODE`, for measurements and tests.
+#[doc(hidden)]
+pub fn set_call_machine_reads_per_node(n: usize) {
+    READS_PER_NODE_SET.store(n, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// [`READS_PER_NODE`], unless a measurement set another.
+#[inline]
+pub(crate) fn reads_per_node() -> usize {
+    READS_PER_NODE_SET.load(core::sync::atomic::Ordering::Relaxed)
+}
 
 /// [`READ_PERMILLE`], unless a measurement set another ([`set_call_machine_read_permille`]).
 static READ_PERMILLE_SET: core::sync::atomic::AtomicUsize =

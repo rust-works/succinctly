@@ -513,26 +513,33 @@ fn run_logged(filter: &str, file: &Path, dir: &Path) -> Result<(String, Vec<Stri
     Ok((String::from_utf8(output.stdout)?, lines))
 }
 
-/// A run that reads a share of the document through its index materializes it and runs as the
-/// materializing machine does (#8251's review, `READ_PERMILLE`): a walk of every node switches (the
-/// document log says `switched`), and the acceptance walk, which reads two nodes, and a `first`
-/// down the records, which reads a few, do not. Each answers as jq 1.7.1 does (captured from
-/// `/usr/bin/jq` over [`document`]).
+/// A run that reads nodes again and again materializes the document and runs as the
+/// materializing machine does (#8251's review, `READ_PERMILLE`, `READS_PER_NODE`): a program that
+/// reads a few nodes of a record three hundred times switches (the document log says
+/// `switched`), and a walk of every node, which reads each node a few times and moves on (#8299:
+/// 166 MB where the shipped route held 55 MB, 12.6 MB document), the acceptance walk, which reads
+/// two nodes, and a `first` down the records, which reads a few, do not. Each answers as jq 1.7.1
+/// does (captured from `/usr/bin/jq` over [`document`]).
 #[test]
-fn a_walk_of_every_node_switches_and_a_sparse_one_does_not_8251() -> Result<()> {
+fn a_run_reading_nodes_again_and_again_switches_and_a_walk_does_not_8251() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let file = dir.path().join("users.json");
     std::fs::write(&file, document())?;
     for (program, switches, want) in [
         (
             r#"def s: if type == "object" or type == "array" then ([.[] | s] | add) // 0 elif type == "number" then . else 1 end; s"#,
-            true,
+            false,
             "39999999999999680000000\n",
         ),
         (
             r#"def s: if type == "object" then (.id // 0) elif type == "array" then (map(s) | add) else 0 end; .users | s"#,
-            true,
+            false,
             "79800\n",
+        ),
+        (
+            r#"def d($n): if $n <= 0 then . else d($n - 1) end; [range(300) as $i | .users[$i % 3] | .score | d(0)] | add"#,
+            true,
+            "11100\n",
         ),
         (
             r#"def s: if type == "object" then (.id // 0) elif type == "array" then (map(s) | add) else 0 end; s"#,

@@ -51,6 +51,11 @@ const DOCUMENT_NODES_ENV: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_DOCUMENT_NODES";
 /// tests; unset, the library's own (#7977 step 9).
 const READ_PERMILLE_ENV: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_READ_PERMILLE";
 
+/// How many reads through its index a run makes for each node it reached before it materializes
+/// the document (`path_mode::set_call_machine_reads_per_node`, #8299), for measurements and tests;
+/// unset, the library's own.
+const READS_PER_NODE_ENV: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_READS_PER_NODE";
+
 /// Whether `value`, the content of [`SWITCH_ENV`], turns the machine on for a `succinctly yq` run:
 /// it is on unless the variable is `0` (#7977 step 6 made it the default).
 fn switch_value_on(value: Option<&OsStr>) -> bool {
@@ -92,6 +97,11 @@ fn configure_run(on: bool) {
         .and_then(|value| value.to_str()?.trim().parse::<usize>().ok())
     {
         path_mode::set_call_machine_read_permille(permille);
+    }
+    if let Some(n) = std::env::var_os(READS_PER_NODE_ENV)
+        .and_then(|value| value.to_str()?.trim().parse::<usize>().ok())
+    {
+        path_mode::set_call_machine_reads_per_node(n);
     }
 }
 

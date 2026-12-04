@@ -940,6 +940,39 @@ fn the_sort_builtins_run_as_native_leaves_or_through_the_hook_8311() {
     }
 }
 
+/// #8299: a sort or selection helper computes its keys over its input's value, not over the
+/// document's node: the input is promoted ([`compile::Insn::Own`]) before the keys read it, as the
+/// helper promotes it whole afterwards, where reading the keys through the index and then
+/// promoting the same nodes cost 38% more instructions over a document. `indices` reads a string,
+/// not a collection, and promotes nothing first.
+#[test]
+fn a_hook_promotes_its_input_before_its_keys_8299() {
+    const R: &str = "def r: if false then r else . end; r | ";
+    // A program over a value holds no `Own` of its own (`r` is the machine's, not an extension's).
+    let owns = |filter: &str| {
+        with_prelude(|prelude| {
+            let it = Interp::new(prelude);
+            let code = compile::compile(&it, &program(filter)).expect("compiles");
+            code.insns
+                .iter()
+                .any(|insn| matches!(insn, compile::Insn::Own))
+        })
+    };
+    for filter in [
+        "[3, 1] | sort_by(r)",
+        "[3, 1] | group_by(r)",
+        "[3, 1] | unique_by(r)",
+        "[3, 1] | min_by(r)",
+        "[3, 1] | max_by(r)",
+    ] {
+        assert!(owns(&format!("{R}{filter}")), "{filter}");
+    }
+    assert!(
+        !owns(&format!(r#"{R}"ab" | indices("b" | debug)"#)),
+        "indices"
+    );
+}
+
 /// Whether `filter`'s code holds a native leaf, and whether it compiles a regex builtin's prelude
 /// body ([`the_router_takes_the_regex_builtins_7977`]).
 fn regex_code(filter: &str) -> (bool, bool) {
