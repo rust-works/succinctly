@@ -1466,6 +1466,25 @@ fn native_sort(b: &Builtin, collected: bool) -> bool {
     }
 }
 
+/// Whether the builtin `b` that jq defines as a `reduce` over its input runs as one native leaf, on
+/// the existing evaluator's own implementation, as the shipped route runs it (#8336): `add`,
+/// `join`, `flatten` and `reverse`. The machine otherwise compiles the prelude's body, which cost
+/// 5x the native `add` on an array of numbers, 2.6x `flatten`, 1.5x `reverse`, and made `join`
+/// quadratic (its fold copies the growing string at each element: 148x the native `join` on
+/// 300,000 numbers). Each answers once or raises, so a leaf running to its end loses nothing; the
+/// separator of `join` and the depth of `flatten` are an argument that holds nothing only the
+/// machine runs ([`needs_the_machine`]) and answers at most once by its form ([`at_most_once`]),
+/// since each output of an argument is one run of the builtin.
+fn native_fold(b: &Builtin) -> bool {
+    use Builtin as B;
+    let once = |arg: &Expr| at_most_once(arg) && !any_subexpr(arg, &mut needs_the_machine);
+    match b {
+        B::Add | B::Reverse | B::Flatten => true,
+        B::Join(arg) | B::FlattenDepth(arg) => once(arg),
+        _ => false,
+    }
+}
+
 /// How the native leaf `e` runs over a value when it is a sort builtin alone or a sort chain
 /// ([`SortLeaf`]): `unique`, or a closure builtin whose keys are one leaf under `rule`, with the
 /// chain's later stages one leaf too.
@@ -2829,7 +2848,8 @@ impl<'e> Compiler<'_, 'e> {
     /// Whether the builtin `b`, reached on its own (not collected), runs as one native leaf
     /// ([`native_regex`], [`native_path`], [`native_sort`]) in this pass.
     fn native_builtin(&self, b: &Builtin) -> bool {
-        !self.paths && (native_regex(b) || native_path(b, false) || native_sort(b, false))
+        !self.paths
+            && (native_regex(b) || native_path(b, false) || native_sort(b, false) || native_fold(b))
     }
 
     /// Compile `e`: `[in] -> [out]`, or a backtrack.

@@ -5763,3 +5763,67 @@ fn the_fast_leaves_agree_with_the_interpreter_over_every_kind_of_value_8221() {
     }
     assert!(answered > 1000, "only {answered} leaves answered fast");
 }
+
+/// #8336: `add`, `join`, `flatten` and `reverse` run as one native leaf, on the existing evaluator
+/// as the shipped route runs them, instead of the prelude body the machine compiled: a `reduce`
+/// that cost 5x the native `add`, and made `join` quadratic (it copied its growing string at each
+/// element). An argument that answers more than once is bound to a `$` variable first, each output
+/// being one run of the leaf, and so is one that calls a `def`, which only the machine runs. Every
+/// row answers as jq 1.7.1 does.
+#[test]
+fn add_join_flatten_and_reverse_run_as_native_leaves_8336() {
+    // Each input array ends in `range(0)`, which adds nothing but keeps the compiler from folding
+    // the whole program to a constant.
+    const R: &str = "def r: if false then r else . end; ";
+    for (filter, want, native) in [
+        ("[1,null,2.5,range(0)] | add", &["3.5"][..], true),
+        (r#"["a",null,"b",range(0)] | add"#, &[r#""ab""#], true),
+        ("[[1],[2],range(0)] | add", &["[1,2]"], true),
+        (
+            r#"[1,null,"a",true,2.5,range(0)] | join("-")"#,
+            &[r#""1--a-true-2.5""#],
+            true,
+        ),
+        (
+            r#""-" as $s | [1,2,range(0)] | join($s)"#,
+            &[r#""1-2""#],
+            true,
+        ),
+        ("[[1,[2]],[[3]],range(0)] | flatten", &["[1,2,3]"], true),
+        ("[1,[2,[3]],range(0)] | flatten(1)", &["[1,2,[3]]"], true),
+        (
+            "[1,[2,3],\"x\",range(0)] | reverse",
+            &[r#"["x",[2,3],1]"#],
+            true,
+        ),
+        (
+            r#"[1,2,range(0)] | join(",", ";")"#,
+            &[r#""1,2""#, r#""1;2""#],
+            true,
+        ),
+        (r#"[1,2,range(0)] | join("," | r)"#, &[r#""1,2""#], true),
+        (
+            "[1,[2,[3]],range(0)] | flatten(0, 1)",
+            &["[1,[2,[3]]]", "[1,2,[3]]"],
+            true,
+        ),
+    ] {
+        let filter = format!("{R}{filter}");
+        assert_eq!(machine(&filter), ok(want), "{filter}");
+        let bodies = with_prelude(|prelude| {
+            let it = Interp::new(prelude);
+            let code = compile::compile(&it, &program(&filter)).expect("compiles");
+            [
+                "_sp_add",
+                "_sp_join",
+                "_sp_flatten",
+                "_sp__flatten",
+                "_sp_reverse",
+            ]
+            .into_iter()
+            .filter(|name| code.funcs.iter().any(|f| &*f.name == *name))
+            .collect::<Vec<_>>()
+        });
+        assert_eq!(bodies.is_empty(), native, "{filter}: {bodies:?}");
+    }
+}
