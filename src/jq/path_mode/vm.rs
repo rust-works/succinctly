@@ -4790,7 +4790,47 @@ impl Wants {
 /// Conservative: any `$name` under a key counts, even one an `as` inside the key binds anew.
 /// A lone pattern is not a chain: jq rejects a key naming its own variable, as the resolver does.
 fn reads_alternation_slot(program: &Expr) -> bool {
-    any_subexpr(program, &mut reads_own_slot)
+    any_subexpr(program, &mut needs_alternation_slots)
+}
+
+/// Whether `e` is a `?//` chain the shipped evaluators cannot answer as jq does: one of whose keys
+/// reads its own variables ([`reads_own_slot`], #8213), or one with a `//`, `reduce` or `foreach`
+/// in a computed key of a pattern but the last ([`forks_in_alternative_key`], #8309).
+pub(super) fn needs_alternation_slots(e: &Expr) -> bool {
+    reads_own_slot(e) || forks_in_alternative_key(e)
+}
+
+/// Whether `e` is a `?//` chain with a `//`, `reduce` or `foreach` in a computed key of a pattern
+/// but the last (#8309).
+///
+/// `gen_destructure_alt` rewrites every `STOREV` in the block of such a pattern to `STOREVN`, a
+/// store a backtrack undoes by setting the variable back to `null`. Those include the stores jq
+/// compiles inline for a `//` (its `found` flag), a `reduce` (its accumulator) and a `foreach`
+/// (its state), so a key holding one answers what jq's own fork handling makes of it: `//` runs
+/// its right side after every output of its left, a `reduce` ends in `null` and a `foreach` runs
+/// every item after the first from `null`. The shipped evaluators run those constructs as the
+/// manual says, so these programs go to the machine, which compiles the stores as jq does.
+/// Conservative: a `//` under a closure of the key counts too, which jq's rewrite does not reach.
+fn forks_in_alternative_key(e: &Expr) -> bool {
+    let (Expr::AsPattern { patterns, .. }
+    | Expr::Reduce { patterns, .. }
+    | Expr::Foreach { patterns, .. }) = e
+    else {
+        return false;
+    };
+    let Some((_, alternatives)) = patterns.split_last() else {
+        return false;
+    };
+    alternatives.iter().any(|p| {
+        any_pattern_key(p, &mut |key| {
+            any_subexpr(key, &mut |n| {
+                matches!(
+                    n,
+                    Expr::Alternative(..) | Expr::Reduce { .. } | Expr::Foreach { .. }
+                )
+            })
+        })
+    })
 }
 
 /// Whether `e` itself is a `?//` chain one of whose keys reads one of its own variables: the node

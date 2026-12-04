@@ -15716,3 +15716,24 @@ $ printf '{"a":[1]}' | jq-1.8.2 --indent 0 .   # sjq prints the same
 ]
 }
 ```
+
+## A `//`, `reduce` or `foreach` in a computed key of a `?//` alternative but the last: the shipped evaluators answer as the manual says, not as jq 1.7.1 does (#8309)
+
+jq 1.7.1 compiles every pattern of a `?//` chain but the last with its `STOREV`s rewritten to `STOREVN` (`gen_destructure_alt`), computed keys included.
+A `STOREVN` is a fork point that sets its variable back to `null` when a backtrack passes it, so the flag a `//` keeps, a `reduce`'s accumulator and a `foreach`'s state are undone as each output is taken back.
+`{"a":1,"b":2} as {(("b" // "a")): $v} ?// [$v] | $v` is `2` `1` in jq 1.7.1, since the right side of `//` runs after every output of the left.
+`{"a":1,"b":2} as {(("b","a") // "z"): $v} ?// [$v] | $v` is `2` `1` `null`.
+`{"a":1,"b":2} as {(reduce ("a","b") as $k (""; $k)): $v} ?// [$v] | $v` raises `Cannot index object with number` (exit 5), since the fold ends in `null` and the last alternative's `.[0]` cannot index an object.
+`{"a":1,"b":2,"ab":3} as {(foreach ("a","b") as $k (""; . + $k; .)): $v} ?// [$v] | $v` is `1` `2` in jq 1.7.1, whose second item starts from `null`, where the same key in a lone pattern gives the manual's `1` `3` (state `"a"` then `"ab"`).
+An operand of an operator, a string interpolation part, a call's argument (`first`, `last`, `limit`) and a key in the last alternative or in a lone pattern are not rewritten, in jq or here, and keep the manual's answer.
+The call machine reproduces jq's answers (ADR-0018 rule 3, ADR-0032's #8309 amendment): `succinctly jq` routes a chain with such a key to it, whether or not the program holds a recursive `def`.
+The shipped evaluators bind a pattern's variables by substitution and have no store to undo, so they answer `2`, `2` `1` and `2` for the first three programs and `1` `3` for the `foreach` one.
+Callers that reach them are the library with `jq::set_call_machine(false)`, `eval_lenient` and the value entry (`eval_generic::eval`), which decline the machine, and a program the machine's compiler declines (one past its limits on functions and instructions).
+`succinctly jq` itself ignores `SUCCINCTLY_CALL_MACHINE=0` in jq mode since #7977 step 11, and `succinctly yq` has no `?//`.
+No `comparison/jq/divergences/` entry covered this (none names #8309 or the shape), so none was removed.
+Pinned by `tests/jq_cli/i8309.rs` and the two `_8309` tests in `src/jq/path_mode/vm/tests.rs`.
+
+```console
+$ jq-1.7.1 -nc '{"a":1,"b":2} as {(("b" // "a")): $v} ?// [$v] | $v'   # 2 1
+$ sjq      -nc '{"a":1,"b":2} as {(("b" // "a")): $v} ?// [$v] | $v'   # 2 1 (the call machine)
+```

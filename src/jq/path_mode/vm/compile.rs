@@ -673,6 +673,12 @@ struct Compiler<'c, 'e> {
     /// The function being compiled.
     cur: u32,
     scope: Vec<Entry<'e>>,
+    /// Whether the code being compiled is inside a pattern of a `?//` chain but its last (#8309):
+    /// jq rewrites every `STOREV` of such a pattern's block to `STOREVN`, the pattern's own
+    /// stores and those of a `//`, `reduce`, `foreach` or `?//` in one of its computed keys
+    /// (`gen_destructure_alt`). A closure or a `def` body is a block of its own there, which the
+    /// rewrite does not reach, so [`Self::func`] clears it.
+    undo: bool,
     /// The slots the current function has used so far.
     nslots: u16,
     /// `Var` nodes, by address, that are their binding's last read.
@@ -1062,6 +1068,7 @@ fn compile_pass<'e>(
         prelude: BTreeMap::new(),
         cur: 0,
         scope: Vec::new(),
+        undo: false,
         nslots: 0,
         last: BTreeSet::new(),
         kills: BTreeMap::new(),
@@ -1157,6 +1164,52 @@ fn writes(e: &Expr) -> bool {
     any_subexpr(e, &mut is_assignment)
 }
 
+/// Whether the operands of `e` are in the same block as `e` in jq's own parse (#8309): what
+/// `gen_destructure_alt` rewrites (the `STOREV`s of a pattern's block, its computed keys among
+/// them) reaches a `//`, `reduce` or `foreach` under these and not under an operand of an
+/// operator (`gen_binop` makes a closure of each, a string interpolation's parts included), a
+/// call's argument (`limit`, `first`, `last`, `error(msg)`, a `def`'s own call) or the path of an
+/// assignment.
+fn stores_in_block(e: &Expr) -> bool {
+    matches!(
+        e,
+        Expr::Identity
+            | Expr::Paren(_)
+            | Expr::Pipe(_)
+            | Expr::Comma(_)
+            | Expr::Array(_)
+            | Expr::Object(_)
+            | Expr::And(..)
+            | Expr::Or(..)
+            | Expr::Alternative(..)
+            | Expr::If { .. }
+            | Expr::Try { .. }
+            | Expr::Optional(_)
+            | Expr::IndexExpr { .. }
+            | Expr::SliceExpr { .. }
+            | Expr::Negate(_)
+            | Expr::Reduce { .. }
+            | Expr::Foreach { .. }
+            | Expr::AsPattern { .. }
+            | Expr::As { .. }
+            | Expr::Label { .. }
+            // The text after a `def` is in the block, its body is not; `+=` and `//=` keep their
+            // value in the block (`gen_update` stores it inline), their path is a closure.
+            | Expr::FuncDef { .. }
+            | Expr::CompoundAssign { .. }
+            | Expr::AlternativeAssign { .. }
+    )
+}
+
+/// Whether `e` is a node whose store jq rewrites to `STOREVN` in a pattern but the last of a
+/// `?//` chain (#8309): no leaf holds one there.
+fn stores_as_storevn(e: &Expr) -> bool {
+    matches!(
+        e,
+        Expr::Alternative(..) | Expr::Reduce { .. } | Expr::Foreach { .. }
+    )
+}
+
 /// What a leaf may hold, besides a call and the control the machine runs itself
 /// ([`blocks_leaf`]).
 #[derive(Clone, Copy)]
@@ -1169,6 +1222,10 @@ struct Rule {
     /// from the prelude's `_modify` and `_assign`, through its own calls, which a routed program
     /// never reaches (#7977 step 8). The machine runs those bodies itself.
     tracks: bool,
+    /// The code is inside a pattern but the last of a `?//` chain ([`Compiler::undo`], #8309),
+    /// where jq's `STOREVN`s change what a `//`, `reduce` or `foreach` answers, so the machine
+    /// runs each itself and none is in a leaf.
+    undo: bool,
 }
 
 /// The path forms (#7977 step 8): `path(f)` and the builtins jq defines over it (`paths`,
@@ -1430,7 +1487,7 @@ fn needs_the_machine(e: &Expr) -> bool {
             declined_anywhere(e)
                 || is_effect(e)
                 || is_dynamic_path_target(e)
-                || super::reads_own_slot(e)
+                || super::needs_alternation_slots(e)
         }
     }
 }
@@ -1640,6 +1697,11 @@ fn is_leaf(e: &Expr, rule: Rule) -> bool {
 fn blocked_in_leaf(e: &Expr, collected: bool, rule: Rule) -> bool {
     let wide = rule.wide;
     search_subexpr(e, &mut |n| match n {
+        // Under a pattern but the last of a `?//` chain these store as jq's `STOREVN` does
+        // (#8309), which no leaf does.
+        Expr::Alternative(..) | Expr::Reduce { .. } | Expr::Foreach { .. } if rule.undo => {
+            Visit::Found
+        }
         Expr::Iterate => {
             if collected {
                 Visit::Descend
@@ -1793,8 +1855,8 @@ fn is_effect(e: &Expr) -> bool {
 /// as jq's code for it, its operands on the machine (#7977 step 7): when it is no leaf even
 /// under step 3's rule ([`is_leaf`] with `wide`), so that a node that can be one leaf always is,
 /// and step 1's narrower leaves (a test's build) decline what step 3's take.
-fn constructs(e: &Expr, tracks: bool) -> bool {
-    !is_leaf(e, Rule { wide: true, tracks })
+fn constructs(e: &Expr, rule: Rule) -> bool {
+    !is_leaf(e, Rule { wide: true, ..rule })
 }
 
 /// Whether an operand of a C function call must run on the machine before the call runs as a
@@ -1953,6 +2015,7 @@ impl<'e> Compiler<'_, 'e> {
         Rule {
             wide: self.wide,
             tracks: self.tracks,
+            undo: self.undo,
         }
     }
 
@@ -2023,6 +2086,7 @@ impl<'e> Compiler<'_, 'e> {
     fn func(&mut self, f: u32, body: Body<'e>, scope: Vec<Entry<'e>>) -> C {
         self.cur = f;
         self.scope = scope;
+        self.undo = false;
         self.nslots = 0;
         self.flat = true;
         self.code.funcs[f as usize].entry = self.here();
@@ -2618,6 +2682,17 @@ impl<'e> Compiler<'_, 'e> {
         self.emit(if opt { Insn::IndexOpt } else { Insn::Index });
     }
 
+    /// `STOREV` of the local slot `s` that jq compiles in the same block as a pattern's keys:
+    /// [`Insn::StoreN`] inside a pattern but the last of a `?//` chain, whose `STOREV`s
+    /// `gen_destructure_alt` rewrites to `STOREVN`, [`Insn::Store`] elsewhere (#8309).
+    fn store_here(&mut self, s: u16) {
+        self.emit(if self.undo {
+            Insn::StoreN(s)
+        } else {
+            Insn::Store(s)
+        });
+    }
+
     /// A destructuring pattern (`gen_array_matcher`, `gen_object_matcher`): `[v] -> []`,
     /// storing its variables where `stores` says. In new slots, they come into scope only once
     /// the whole pattern is compiled ([`Self::bind_pattern`]): a key expression
@@ -2697,7 +2772,7 @@ impl<'e> Compiler<'_, 'e> {
                     .iter()
                     .find(|(n, _)| *n == name)
                     .ok_or_else(|| format!("${name} has no shared slot"))?;
-                self.emit(if undo {
+                self.emit(if undo || self.undo {
                     Insn::StoreN(s)
                 } else {
                     Insn::Store(s)
@@ -2745,18 +2820,23 @@ impl<'e> Compiler<'_, 'e> {
             let s = self.slot()?;
             self.emit(Insn::Dup);
             self.emit(Insn::Const(null));
-            self.emit(Insn::Store(s));
+            self.store_here(s);
             shared.push((name, s));
             self.scope.push(Entry::Var(name, self.cur, s));
         }
         let mut ends = Vec::with_capacity(alternatives.len());
+        let outer = self.undo;
         for p in alternatives {
             let alt = self.emit(Insn::DestructureAlt(0));
             let stores = Stores::Shared {
                 slots: &shared,
                 undo: true,
             };
-            self.pattern(p, &mut Vec::new(), stores)?;
+            // `gen_destructure_alt`: every store of the pattern's block, its keys' too.
+            self.undo = true;
+            let done = self.pattern(p, &mut Vec::new(), stores);
+            self.undo = outer;
+            done?;
             ends.push(self.emit(Insn::Jump(0)));
             self.patch(alt);
         }
@@ -2834,6 +2914,20 @@ impl<'e> Compiler<'_, 'e> {
 
     /// Compile `e`: `[in] -> [out]`, or a backtrack.
     fn expr(&mut self, e: &'e Expr) -> C {
+        if self.undo && !stores_in_block(e) {
+            // jq parses an operand of an operator, a call's argument and the rest of what it
+            // makes a closure of as a block of its own, which `gen_destructure_alt`'s rewrite of
+            // the pattern's `STOREV`s does not reach (#8309).
+            self.undo = false;
+            let done = self.expr_here(e);
+            self.undo = true;
+            return done;
+        }
+        self.expr_here(e)
+    }
+
+    /// [`Self::expr`], with [`Self::undo`] as it stands for `e`.
+    fn expr_here(&mut self, e: &'e Expr) -> C {
         if let Some(value) = self.it.constant(e) {
             let k = self.konst(value);
             self.emit(Insn::Const(k));
@@ -2934,7 +3028,16 @@ impl<'e> Compiler<'_, 'e> {
                 self.expr(a)?;
                 self.emit(Insn::Dup);
                 let back = self.emit(Insn::JumpF(0));
-                self.emit(Insn::SetSlot(found, true));
+                if self.undo {
+                    // Inside a pattern but the last of a `?//` chain (#8309): `STOREVN`, so a
+                    // backtrack past an output of `a` clears the flag, and `b` runs after it.
+                    let yes = self.konst(OwnedValue::Bool(true));
+                    self.emit(Insn::Dup);
+                    self.emit(Insn::Const(yes));
+                    self.emit(Insn::StoreN(found));
+                } else {
+                    self.emit(Insn::SetSlot(found, true));
+                }
                 let out = self.emit(Insn::Jump(0));
                 self.patch(back);
                 let back_at = self.emit(Insn::Backtrack);
@@ -2973,10 +3076,10 @@ impl<'e> Compiler<'_, 'e> {
                 }
                 _ if is_leaf(e, self.rule()) => self.leaf(e)?,
                 // `gen_index_opt`: only the get's own error is dropped.
-                Expr::IndexExpr { target, key } if constructs(e, self.tracks) => {
+                Expr::IndexExpr { target, key } if constructs(e, self.rule()) => {
                     self.index_expr(target, key, true)?;
                 }
-                Expr::SliceExpr { target, start, end } if constructs(e, self.tracks) => {
+                Expr::SliceExpr { target, start, end } if constructs(e, self.rule()) => {
                     self.slice_expr(target, start.as_deref(), end.as_deref(), true)?;
                 }
                 _ => self.try_(inner, None)?,
@@ -3054,7 +3157,7 @@ impl<'e> Compiler<'_, 'e> {
                 self.bind_patterns(patterns)?;
                 self.emit(Insn::LoadMove(0, acc));
                 self.expr(update)?;
-                self.emit(Insn::Store(acc));
+                self.store_here(acc);
                 self.emit(Insn::Backtrack);
                 self.code.collects.push(self.here());
                 self.patch(f);
@@ -3087,7 +3190,7 @@ impl<'e> Compiler<'_, 'e> {
                 self.emit(Insn::LoadMove(0, state));
                 self.expr(update)?;
                 self.emit(Insn::Dup);
-                self.emit(Insn::Store(state));
+                self.store_here(state);
                 if let Some(x) = extract {
                     self.expr(x)?;
                 }
@@ -3416,19 +3519,19 @@ impl<'e> Compiler<'_, 'e> {
                     // What it answers over a value is a value.
                     self.owned_top = detached;
                 }
-                None if constructs(e, self.tracks) => self.c_call(b)?,
+                None if constructs(e, self.rule()) => self.c_call(b)?,
                 None => self.leaf(e)?,
             },
             // A node holding what no leaf may (#7977 step 7) runs as jq's code for it, its
             // operands on the machine; a node that can be one leaf still is ([`constructs`]).
-            Expr::Object(entries) if constructs(e, self.tracks) => self.object(entries)?,
-            Expr::StringInterpolation(parts) if constructs(e, self.tracks) => {
+            Expr::Object(entries) if constructs(e, self.rule()) => self.object(entries)?,
+            Expr::StringInterpolation(parts) if constructs(e, self.rule()) => {
                 self.interpolation(parts)?;
             }
-            Expr::IndexExpr { target, key } if constructs(e, self.tracks) => {
+            Expr::IndexExpr { target, key } if constructs(e, self.rule()) => {
                 self.index_expr(target, key, false)?;
             }
-            Expr::SliceExpr { target, start, end } if constructs(e, self.tracks) => {
+            Expr::SliceExpr { target, start, end } if constructs(e, self.rule()) => {
                 self.slice_expr(target, start.as_deref(), end.as_deref(), false)?;
             }
             // The assignments (#7977 step 8), as jq's parser spells them: `p = v` is
@@ -3627,6 +3730,10 @@ impl<'e> Compiler<'_, 'e> {
         sorts
             && !self.staged
             && rest.iter().all(|stage| {
+                // No leaf holds what a `?//` alternative's key stores as `STOREVN` (#8309).
+                if self.undo && any_subexpr(stage, &mut stores_as_storevn) {
+                    return false;
+                }
                 at_most_once(stage)
                     && !any_subexpr(stage, &mut needs_the_machine)
                     && !any_subexpr(stage, &mut is_path_form)

@@ -812,6 +812,120 @@ fn the_router_takes_a_key_reading_the_alternation_slot_8213() {
     }
 }
 
+/// #8309: `gen_destructure_alt` rewrites every `STOREV` in the block of a pattern but the last of
+/// a `?//` chain to `STOREVN`, a store a backtrack undoes by setting the variable back to `null`,
+/// the `found` flag of a `//`, a `reduce`'s accumulator and a `foreach`'s state in a computed key
+/// among them. Such a key answers as jq 1.7.1's fork handling makes of it (every output is of
+/// `/usr/bin/jq -nc`), and one parsed as a closure (an operand, an interpolation part, a call's
+/// argument) or in the last alternative does not.
+#[test]
+fn a_fork_in_a_key_before_the_last_alternative_stores_as_storevn_8309() {
+    const O: &str = r#"{"a":1,"b":2} as "#;
+    let rows: &[(&str, &[&str])] = &[
+        (r#"{(("b" // "a")): $v} ?// [$v] | $v"#, &["2", "1"]),
+        (
+            r#"{(("b","a") // "z"): $v} ?// [$v] | $v"#,
+            &["2", "1", "null"],
+        ),
+        (
+            r#"{(foreach ("b","a") as $k (""; $k; .)): $v} ?// [$v] | $v"#,
+            &["2", "1"],
+        ),
+        (
+            r#"{(foreach ("a","b") as $k ("z"; $k; $k)): $v} ?// [$v] | $v"#,
+            &["1", "2"],
+        ),
+        (
+            r#"{(("b" // "a")): $v} ?// {(("a" // "b")): $v} ?// [$v] | $v"#,
+            &["2", "1"],
+        ),
+        (
+            r#"{(def f: 1; ("b" // "a")): $v} ?// [$v] | $v"#,
+            &["2", "1"],
+        ),
+        (
+            r#"{(({} | .k += ("b" // "a") | .k)): $v} ?// [$v] | $v"#,
+            &["2", "1"],
+        ),
+        (
+            r#"{((null | . //= ("b" // "a"))): $v} ?// [$v] | $v"#,
+            &["2", "1"],
+        ),
+        (
+            r#"{((["a","b"] | sort_by(.) | .[1] // "a")): $v} ?// [$v] | $v"#,
+            &["2", "1"],
+        ),
+        (
+            r#"{(({} | .k = ("b" // "a") | .k)): $v} ?// [$v] | $v"#,
+            &["2"],
+        ),
+        (r#"{((null // "a")): $v} ?// [$v] | $v"#, &["1"]),
+        (
+            r#"{(({"x":1} as {x: $p} ?// [$p] | ("b" // "a"))): $v} ?// [$v] | $v"#,
+            &["2", "1"],
+        ),
+        (r#"[$v] ?// {(("b" // "a")): $v} | $v"#, &["2"]),
+        (r#"{(("b" // "a")): $v} | $v"#, &["2"]),
+        (r#"{(first("b","a")): $v} ?// [$v] | $v"#, &["2"]),
+        (r#"{((last("b" // "a"))): $v} ?// [$v] | $v"#, &["2"]),
+        (r#"{(("b" // "a") + ""): $v} ?// [$v] | $v"#, &["2"]),
+        (r#"{("\(("b" // "a"))"): $v} ?// [$v] | $v"#, &["2"]),
+        (
+            r#"{(if ("b" // "a") == "b" then "a" else "b" end): $v} ?// [$v] | $v"#,
+            &["1"],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (body, want) in rows {
+        let filter = format!("{O}{body}");
+        let got = machine(&filter);
+        if got.error.is_some() || got.outputs != *want {
+            wrong.push(format!("{filter}: want {want:?}, got {got:?}"));
+        }
+    }
+    // A `reduce` ends in `null`, which the last alternative's `.[0]` cannot index with either.
+    let filter = format!(r#"{O}{{(reduce ("a","b") as $k (""; $k)): $v}} ?// [$v] | $v"#);
+    let got = machine(&filter);
+    if got.error.as_deref() != Some("Cannot index object with number") || !got.outputs.is_empty() {
+        wrong.push(format!(
+            "{filter}: want the last alternative's error, got {got:?}"
+        ));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// #8309: the router takes a chain with a `//`, `reduce` or `foreach` in a computed key of a
+/// pattern but the last, in jq mode, and keeps the neighbours on their route.
+#[test]
+fn the_router_takes_a_fork_in_an_alternative_key_8309() {
+    let takes = [
+        r#"{"a":1,"b":2} as {(("b" // "a")): $v} ?// [$v] | $v"#,
+        r#"{"a":1,"b":2} as {(reduce ("a","b") as $k (""; $k)): $v} ?// [$v] | $v"#,
+        r#"{"a":1,"b":2} as {(foreach ("b","a") as $k (""; $k; .)): $v} ?// [$v] | $v"#,
+        r#"{"a":1,"b":2} as {(("b" // "a")): $v} ?// {b: $v} ?// [$v] | $v"#,
+        r#"reduce {"a":1} as {(("a" // "b")): $v} ?// [$v] (0; $v)"#,
+    ];
+    for filter in takes {
+        let expr = program(filter);
+        assert!(reads_alternation_slot(&expr), "takes: {filter}");
+        assert!(wanted(&expr, EvalTag::Jq), "wanted: {filter}");
+        assert!(decide(&expr).is_some(), "decides: {filter}");
+        assert!(!wanted(&expr, EvalTag::Yq), "yq mode: {filter}");
+    }
+    let keeps = [
+        // The last alternative, a lone pattern, and a `//` outside the keys.
+        r#"{"a":1,"b":2} as [$v] ?// {(("b" // "a")): $v} | $v"#,
+        r#"{"a":1,"b":2} as {(("b" // "a")): $v} | $v"#,
+        r#"{"a":1,"b":2} as {b: $v} ?// [$v] | ($v // 0)"#,
+        r#"({"a":1,"b":2} | .b // .a) as {a: $v} ?// [$v] | $v"#,
+    ];
+    for filter in keeps {
+        let expr = program(filter);
+        assert!(!reads_alternation_slot(&expr), "keeps its route: {filter}");
+        assert!(decide(&expr).is_none(), "declines {filter}");
+    }
+}
+
 /// The jq 1.7.1 builtins the machine's compiler declines, each called under a recursive `def`
 /// with `.` for every argument, and again with a call of the `def` for every argument (#8213,
 /// #8311): a program that reaches one keeps the shipped route, so a `?//` chain whose keys read
