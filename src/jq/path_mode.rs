@@ -1671,14 +1671,16 @@ fn route_walked(
     // ([`run_program_over`]), and on the shipped route where an entry hands it a value
     // ([`route_over_value`]).
     if vm::switched_on() {
-        *machine = vm::decide_noted(program, wants).map(Rc::new);
-        if unpinned {
-            // An entry whose result cannot hold an owned value (`eval_lenient`) declines the
-            // machine, whose run can answer the document's nodes as owned values (#8315).
-            if nodes_only() {
-                *machine = None;
+        // An entry whose result cannot hold an owned value (`eval_lenient`), or that has a value
+        // rather than a document (the value entry), declines the machine, whose run can answer
+        // the document's nodes as owned values (#8315): without compiling the program.
+        if unpinned && nodes_only() {
+            vm::note(CallMachineEvent::Declined);
+        } else {
+            *machine = vm::decide_noted(program, wants).map(Rc::new);
+            if unpinned {
+                hand_to_run(program, machine.as_ref());
             }
-            hand_to_run(program, machine.as_ref());
         }
         if machine.is_some() {
             return Route::Interpreter;
