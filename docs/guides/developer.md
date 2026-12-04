@@ -617,6 +617,20 @@ the second command above and a third with `broadword-yaml`, which the `rustdoc-a
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features std,simd,broadword-yaml,serde,cli,regex,bench-runner,large-tests,mmap-tests
 ```
 
+`#[cfg(target_os = "macos")]` and `target_vendor = "apple"` code (the binary's allocator `src/large_alloc.rs`, the Apple
+halves of `process_memory.rs` and `src/jq/math.rs`, the local-zone and `strftime_l` code) is compiled out on every Linux
+job above, so the `simd` leg of CI's macOS matrix runs clippy and rustdoc as well (#8324), with the core list of
+`scripts/lib/clippy-variants.sh`. The binary is documented by its own command, because `cargo doc --no-deps` skips a bin
+named like the lib (cargo#6313); it is where the intra-doc links of `mod large_alloc` are checked. The `rustdoc-bin` gate
+mirrors it, and on a Mac the `clippy-simd-backends` and `rustdoc-simd-backends` gates cover the rest:
+
+```bash
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features std,simd,serde,cli,regex,bench-runner,large-tests,mmap-tests --bin succinctly
+```
+
+A module's `//!` docs and an outer `///` on its `mod` line are one doc, and its links resolve from the *outer* scope: put
+a note on a `mod` line in a `//` comment, or the module's links to its own items go unresolved.
+
 ### Documentation
 
 - All public items must have doc comments

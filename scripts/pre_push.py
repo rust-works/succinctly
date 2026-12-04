@@ -9,7 +9,9 @@
 the ones that apply, cheapest first. A failing gate stops the more expensive ones: fix it first.
 The default `fast` tier is what the hook runs on every agent push; `--full` adds the lints CI runs
 (three clippy invocations, rustdoc with warnings denied, the `--no-default-features` build, the
-Windows type check when its rustup target is installed), which take minutes. The CI test matrices
+Windows type check when its rustup target is installed), which take minutes. CI also runs clippy and
+rustdoc on macOS (#8324), where the `target_os = "macos"` code is compiled in; those commands are
+the same gates, so they cover it when run on a Mac and cannot on any other machine. The CI test matrices
 are `scripts/test.sh`'s job and are not mirrored.
 
 Every command in `.github/workflows/*.yml` that looks like a gate is either mirrored by a gate here
@@ -250,6 +252,22 @@ GATES = (
             'source scripts/lib/clippy-variants.sh && cargo doc --no-deps --features "$CLIPPY_CORE_FEATURES"',
         ),
         (r'^cargo doc --no-deps --features "\$CLIPPY_CORE_FEATURES"$',),
+        paths=RUST_PATHS,
+        cost=4,
+        env={"RUSTDOCFLAGS": "-D warnings"},
+    ),
+    # #8324: the `Test (macOS ARM64) (simd)` leg also lints and documents with the macOS cfgs on. Its
+    # clippy and library rustdoc commands are the two `*-simd-backends` gates above, so on a Mac they
+    # cover those cfgs themselves; this one is the binary's rustdoc, which `cargo doc --no-deps`
+    # skips because the bin is named like the lib (cargo#6313). It is where `src/main.rs`'s
+    # `mod large_alloc` (macOS only) has its intra-doc links checked, and it runs on every machine.
+    Gate(
+        "rustdoc-bin",
+        "full",
+        (
+            'source scripts/lib/clippy-variants.sh && cargo doc --no-deps --features "$CLIPPY_CORE_FEATURES" --bin succinctly',
+        ),
+        (r'^cargo doc --no-deps --features "\$CLIPPY_CORE_FEATURES" --bin succinctly$',),
         paths=RUST_PATHS,
         cost=4,
         env={"RUSTDOCFLAGS": "-D warnings"},
