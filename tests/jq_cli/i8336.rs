@@ -232,3 +232,90 @@ fn the_builtins_fold_a_long_array_8336() -> Result<()> {
     }
     Ok(())
 }
+
+/// `succinctly jq -c <program>` over `input` in a file (a file is read through the document's
+/// index, where stdin is not), killed and failed once it has run for
+/// `limit`: a regression of the cost these two pins guard is a quadratic walk, which a plain run
+/// would sit in for minutes or hours.
+fn run_bounded(program: &str, input: String, limit: std::time::Duration) -> Result<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::Instant;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("input.json");
+    std::fs::write(&path, input)?;
+    let mut child = std::process::Command::new(crate::succinctly_bin())
+        .args(["jq", "-c", program])
+        .arg(&path)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdout = child.stdout.take().expect("piped");
+    let mut stderr = child.stderr.take().expect("piped");
+    let out = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stdout.read_to_string(&mut s);
+        s
+    });
+    let err = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stderr.read_to_string(&mut s);
+        s
+    });
+    let started = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let (out, err) = (
+                out.join().unwrap_or_default(),
+                err.join().unwrap_or_default(),
+            );
+            assert!(status.success(), "{program}: {status:?} {err:?}");
+            return Ok(out);
+        }
+        if started.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{program}: still running after {limit:?}: the walk is quadratic again");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// `join` over a document array of 60,000 numbers: the prelude's body copied its growing string
+/// at every element (152 G instructions in a release build at 40,000, where one native pass is
+/// 0.2 G; about 110 s in a debug build at 60,000, a few seconds native), so the bound is far above
+/// the linear cost and far below the quadratic one.
+#[test]
+fn join_over_a_document_array_is_linear_8336() -> Result<()> {
+    let n = 60_000;
+    let input = format!(
+        "[{}]",
+        (0..n).map(|i| i.to_string()).collect::<Vec<_>>().join(",")
+    );
+    let out = run_bounded(
+        &format!("{DEF}join(\",\") | length"),
+        input,
+        std::time::Duration::from_secs(40),
+    )?;
+    assert_eq!(out, "348889\n");
+    Ok(())
+}
+
+/// `reverse` over a document array of 2,200,000 elements, past the 2^21 elements an array index
+/// covers (`array_index::MAX_INDEXED_ELEMENTS`): the prelude's `[.[length - 1 - range(0;length)]]`
+/// read each element by position, a walk of the array each (212 s on an Apple M4 at 3,000,000;
+/// 0.6 s native).
+#[test]
+fn reverse_over_an_array_past_the_index_ceiling_is_linear_8336() -> Result<()> {
+    let n = 2_200_000;
+    let input = format!("[{}0]", "0,".repeat(n - 1));
+    let out = run_bounded(
+        &format!("{DEF}reverse | length"),
+        input,
+        std::time::Duration::from_secs(120),
+    )?;
+    assert_eq!(out, "2200000\n");
+    Ok(())
+}

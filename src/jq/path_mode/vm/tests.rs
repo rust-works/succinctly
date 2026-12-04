@@ -5825,5 +5825,14 @@ fn add_join_flatten_and_reverse_run_as_native_leaves_8336() {
             .collect::<Vec<_>>()
         });
         assert_eq!(bodies.is_empty(), native, "{filter}: {bodies:?}");
+        // `add` alone runs over a document node on the shipped evaluator, which folds the array's
+        // elements from its cursor as it reads them: no vector of them, and no owned copy of the
+        // array first (31 MB of peak memory, where the copy took 336 MB for 3,000,000 numbers).
+        let over_node = with_prelude(|prelude| {
+            let it = Interp::new(prelude);
+            let code = compile::compile(&it, &program(&filter)).expect("compiles");
+            code.leaves.iter().any(|leaf| leaf.path)
+        });
+        assert_eq!(over_node, native && filter.ends_with("| add"), "{filter}");
     }
 }

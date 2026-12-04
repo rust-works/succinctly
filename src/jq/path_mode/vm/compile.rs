@@ -1576,6 +1576,9 @@ fn over_node(e: &Expr) -> bool {
                 | B::Indices(_)
                 | B::Index(_)
                 | B::Rindex(_)
+                // `add` (#8336), which the shipped evaluator folds element by element from the
+                // node's cursor: no vector of the array, and no owned copy of it first.
+                | B::Add
         ),
         _ => false,
     }
