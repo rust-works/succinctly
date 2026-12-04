@@ -162,6 +162,9 @@ pub use eval::{
 pub use eval::{eval_full, eval_owned_scalar_fast, eval_reindexed_document, with_stderr_muted};
 // #8315: the call machine is on by default in the library too; this is its opt-out.
 pub use path_mode::set_call_machine;
+// #8354: the CLI's tests sample small arrays through it.
+#[doc(hidden)]
+pub use array_index::set_cap as set_array_index_cap;
 // #8141: the yq CLI driver evaluates such a metadata write's right side for a target with no node.
 #[doc(hidden)]
 pub use eval::reads_no_input_and_has_no_effect;
