@@ -10468,6 +10468,12 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentFields for YamlFields<'a, W> {
         ))
     }
 
+    #[inline]
+    fn uncons_cursors(&self) -> Option<(Self::Cursor, Self::Cursor, Self)> {
+        let (field, rest) = YamlFields::uncons(self)?;
+        Some((field.key_cursor(), field.value_cursor(), rest))
+    }
+
     /// The key-only walk (#1514), which until #1599 only JSON overrode --
     /// so every YAML key walk went through the trait default, which calls
     /// `uncons` and therefore builds the field's *value* as well. The
@@ -21394,5 +21400,73 @@ plain: hello
         let single = YamlString::SingleQuoted { text, start: 12 };
         assert!(plain.may_hold_unicode_line_separator());
         assert!(single.may_hold_unicode_line_separator());
+    }
+    /// #8327: `uncons_cursors` walks the same members as `uncons`, key and value being the values
+    /// of the cursors it hands out, on a plain mapping, anchors and aliases, a complex key, a merge
+    /// key (the `Merged` fields) and an empty mapping.
+    #[test]
+    fn uncons_cursors_agrees_with_uncons_member_by_member_8327() {
+        use crate::jq::document::{DocumentCursor, DocumentFields};
+        let docs = [
+            "a: 1\nb: [1, 2]\nc: {d: x}\n",
+            "a: &x {k: 1}\nb: *x\nc: &y 2\nd: *y\n",
+            "? [1, 2]\n: v\n? {k: 1}\n: w\nz: 0\n",
+            "base: &b {a: 1, b: 2}\nm:\n  <<: *b\n  b: 3\n  c: 4\n",
+            "\"a\\nb\": 1\n'q''r': 2\n? |\n  lit\n: 3\n",
+            "{}\n",
+        ];
+        for doc in docs {
+            let index = YamlIndex::build(doc.as_bytes()).unwrap();
+            let root = index.root(doc.as_bytes());
+            let mut checked = 0;
+            // Every mapping of the document, the root included.
+            let mut stack = vec![root];
+            while let Some(c) = stack.pop() {
+                let value = c.value();
+                if let Some(mut f) = value.as_object() {
+                    let mut g = f.clone();
+                    loop {
+                        let a = DocumentFields::uncons(&f);
+                        let b = DocumentFields::uncons_cursors(&g);
+                        let (Some((field, rest_a)), Some((key_cursor, value_cursor, rest_b))) =
+                            (a, b)
+                        else {
+                            assert!(
+                                DocumentFields::uncons(&f).is_none()
+                                    && DocumentFields::uncons_cursors(&g).is_none(),
+                                "one walk ended before the other: {doc:?}"
+                            );
+                            break;
+                        };
+                        assert!(field.key_cursor.same_node(&key_cursor), "{doc:?}");
+                        assert!(field.value_cursor.same_node(&value_cursor), "{doc:?}");
+                        // Not the `Debug` text whole: an alias's carries a cursor, and a cursor's
+                        // carries the walker's cache. The key's string and the value's kind.
+                        let kind = |v: &YamlValue<'_>| {
+                            let d = format!("{v:?}");
+                            d.split(['(', '{', ' ']).next().unwrap_or("").to_string()
+                        };
+                        assert_eq!(
+                            field.key.key_string(),
+                            key_cursor.value().key_string(),
+                            "{doc:?}"
+                        );
+                        assert_eq!(kind(&field.key), kind(&key_cursor.value()), "{doc:?}");
+                        assert_eq!(kind(&field.value), kind(&value_cursor.value()), "{doc:?}");
+                        stack.push(value_cursor);
+                        checked += 1;
+                        f = rest_a;
+                        g = rest_b;
+                    }
+                } else if let Some(e) = value.as_array() {
+                    let mut rest = e;
+                    while let Some((child, next)) = rest.uncons_cursor() {
+                        stack.push(child);
+                        rest = next;
+                    }
+                }
+            }
+            assert!(checked > 0 || doc.starts_with('{'), "{doc:?}");
+        }
     }
 }

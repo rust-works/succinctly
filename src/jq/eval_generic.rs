@@ -9056,13 +9056,17 @@ fn push_generic_document_validation_error<C: DocumentCursor>(
         // The marker above is what STYLE-0013 is for. #2211 and #2243 each
         // added a check to "the materializers", neither noticed this walk,
         // and nothing in the source said it should be looked at.
-        while let Some((field, rest)) = f.uncons() {
+        while let Some((key_cursor, value_cursor, rest)) = f.uncons_cursors() {
+            // #8327: a field's key and value are its cursors' values; read from the cursors, not
+            // from the `DocumentField` `uncons` returns (see `uncons_cursors`).
+            let key = key_cursor.value();
+            let field_value = value_cursor.value();
             if !seen_fallback {
                 // `key_display_string_kind` (decode failures only), not
                 // `display_key_kind`: a YAML complex-key collision is a
                 // map-build problem, and `select(.)`/`if` stream the
                 // container with both entries intact, as yq does (#2519).
-                match key_display_string_kind(&field.key) {
+                match key_display_string_kind(&key) {
                     None => return Some(Control::Error(f.malformed_member_error())),
                     // Clean key, no fallback seen yet: no collision is
                     // possible, so nothing is recorded and nothing allocated.
@@ -9094,7 +9098,7 @@ fn push_generic_document_validation_error<C: DocumentCursor>(
                 }
             }
             if seen_fallback {
-                match resolve_display_key(&field.key, &map, &mut guard) {
+                match resolve_display_key(&key, &map, &mut guard) {
                     Ok(Some(key)) => {
                         map.insert(key, ());
                     }
@@ -9108,22 +9112,21 @@ fn push_generic_document_validation_error<C: DocumentCursor>(
             // duplicate/missing `,` between fields passed silently here
             // while the materializing sibling correctly raised.
             if !key_delimiter_ok::<<C::Value as DocumentValue>::Fields>(
-                &field.key,
-                &field.key_cursor,
+                &key,
+                &key_cursor,
                 index == 0,
             ) || !value_delimiter_ok::<<C::Value as DocumentValue>::Fields>(
-                Some(&field.value),
-                &field.value_cursor,
+                Some(&field_value),
+                &value_cursor,
             ) {
                 return Some(Control::Error(f.malformed_member_error()));
             }
             index += 1;
-            if let Some(control) =
-                push_generic_document_validation_error(&field.value_cursor, depth + 1)
+            if let Some(control) = push_generic_document_validation_error(&value_cursor, depth + 1)
             {
                 return Some(control);
             }
-            last_field = Some(field.value_cursor);
+            last_field = Some(value_cursor);
             f = rest;
         }
         if f.ends_unpaired() {

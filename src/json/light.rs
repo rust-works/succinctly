@@ -6070,6 +6070,12 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentFields for JsonFields<'a, W> {
         ))
     }
 
+    #[inline]
+    fn uncons_cursors(&self) -> Option<(Self::Cursor, Self::Cursor, Self)> {
+        let (field, rest) = JsonFields::uncons(self)?;
+        Some((field.key_cursor(), field.value_cursor(), rest))
+    }
+
     /// The inherent `JsonFields::uncons` builds a `JsonField` of two
     /// cursors and materializes nothing, so a key-only walk pays for one
     /// `key()` and no `value()` -- which is the difference between this
@@ -15423,5 +15429,64 @@ mod tests {
             rank_ptr,
             "the rank buffer is reused"
         );
+    }
+    /// #8327: `uncons_cursors` walks the same members as `uncons`, with the key and the value the
+    /// `DocumentField` holds being the values of the cursors it hands out, on escaped keys,
+    /// duplicate keys, nested containers and the empty object.
+    #[test]
+    fn uncons_cursors_agrees_with_uncons_member_by_member_8327() {
+        use crate::jq::document::{DocumentCursor, DocumentFields};
+        let docs: [&[u8]; 6] = [
+            br#"{"a":1,"b":[1,2],"c":{"d":"x"},"e":null,"f":true}"#,
+            br#"{"\u0061b":1,"a\nb":"\u00e9","\"q\"":{"k":[]},"\ud83d\ude00":false}"#,
+            br#"{"a":1,"a":2,"a":{"a":3}}"#,
+            br"{}",
+            br#"{"a":1,}"#,
+            br#"{"a" 1,"b":2}"#,
+        ];
+        for doc in docs {
+            let index = JsonIndex::build(doc);
+            let root = index.root(doc);
+            let StandardJson::Object(fields) = root.value() else {
+                panic!("{}", String::from_utf8_lossy(doc)); // patchcov: coverage tolerate-line reason="unreachable in a passing suite: every fixture is an object (#8327)"
+            };
+            let mut by_uncons = fields;
+            let mut by_cursors = fields;
+            let mut members = 0;
+            loop {
+                let a = DocumentFields::uncons(&by_uncons);
+                let b = DocumentFields::uncons_cursors(&by_cursors);
+                let (Some((field, rest_a)), Some((key_cursor, value_cursor, rest_b))) = (a, b)
+                else {
+                    assert!(
+                        DocumentFields::uncons(&by_uncons).is_none()
+                            && DocumentFields::uncons_cursors(&by_cursors).is_none(),
+                        "one walk ended before the other: {}",
+                        String::from_utf8_lossy(doc) // patchcov: coverage tolerate-line reason="unreachable in a passing suite by design: a panic-message argument (#8327)"
+                    );
+                    break;
+                };
+                assert!(field.key_cursor.same_node(&key_cursor));
+                assert!(field.value_cursor.same_node(&value_cursor));
+                assert_eq!(
+                    format!("{:?}", field.key),
+                    format!("{:?}", key_cursor.value())
+                );
+                assert_eq!(
+                    format!("{:?}", field.value),
+                    format!("{:?}", value_cursor.value())
+                );
+                members += 1;
+                by_uncons = rest_a;
+                by_cursors = rest_b;
+            }
+            assert_eq!(
+                by_uncons.ends_unpaired(),
+                by_cursors.ends_unpaired(),
+                "{}",
+                String::from_utf8_lossy(doc) // patchcov: coverage tolerate-line reason="unreachable in a passing suite by design: a panic-message argument (#8327)"
+            );
+            assert!(members > 0 || doc == br"{}");
+        }
     }
 }
