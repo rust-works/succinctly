@@ -12217,6 +12217,24 @@ Two narrower caps remain by necessity, both accepted under ADR-0018 rule 4c
   as an accepted, structural limitation rather than something a bigger
   number would fix.
 
+**A `repeat` that outputs nothing under a collector (#8321).**
+The round-emptiness cap above ends the stream silently, and it does so under a consumer that cannot stop as well.
+jq 1.7.1 never answers `[repeat(.[]?) | r(1) | type]` (with `def r($n): if $n <= 0 then . else r($n - 1) end;`) over `null`, or `[repeat(empty)]`: it spins, and a `repeat` that does output grows memory without end.
+The call machine, which runs a program holding a recursive `def`, refuses every collector, `reduce` and `last` over such a `repeat` with `repeat: maximum iterations exceeded`, whatever stage follows it, as the eager `[repeat(f)]` above does.
+The shipped evaluators (yq mode, a program that reads one of succinctly's extensions, the library with `jq::set_call_machine(false)`) refuse `[repeat(.[]?)] | length`, `[repeat(.[]?) | type]`, `[repeat(.[]?) | r(1)] | length` and a `reduce` over it.
+They answer `[]` for these shapes, because the collector reaches the `repeat` through the streaming driver (a stage with a possible effect, such as a call, before the last stage, a bind or a label) and that driver's loop cannot see its consumer:
+
+- `[repeat(.[]?) | r(1) | type]` and `[repeat(empty) | r(1) | type]`.
+- `[(repeat(.[]?) | r(1)) | type]` and `[1 | repeat(.[]?) | r(1) | type]`.
+- `[label $f | repeat(.[]?) | r(1) | type]` and `[repeat(.[]?) as $x | $x | r(1) | type]`.
+- `[repeat(.[]?) | r(1) | debug | type]`.
+
+`last(repeat(.[]?) | r(1) | type)` outputs nothing and exits 0 there.
+`limit`, `first` and the run's own output end after the same 1,000 empty rounds on both routes, which is the rule above, not a divergence.
+The shipped `[]` and the empty `last` are an answer jq does not give, and a refusal would be the bounded one; the machine gives it.
+Making the loop see its collector means naming the `repeat` it drains at every collecting site of both evaluators, which a cloned tree defeats without a sign, on a route #8332 is shrinking, so the shapes stay recorded.
+A `repeat` that outputs every round (`[repeat(1) | r(1) | type] | length`) never ends on the shipped route, as it never ends in jq, where the machine refuses it at its 1,000 rounds (`tests/jq_cli/i8321.rs`).
+
 The **eager fallback** -- `repeat(f)` reached through any consumer that
 doesn't dispatch through `eval_each`'s lazy path (bare `[repeat(f)]`,
 `reduce repeat(f) as $x (...)`, `foreach repeat(f) as $x (...)`,
