@@ -1862,6 +1862,22 @@ pub trait DocumentFields: Sized + Clone {
     #[allow(clippy::type_complexity)] // STYLE-0004: uncons returns the cons-list contract (field, rest); the nested tuple is intentional
     fn uncons(&self) -> Option<(DocumentField<Self::Value, Self::Cursor>, Self)>;
 
+    /// [`uncons`](Self::uncons) without the two values: the first field's key cursor and value
+    /// cursor, and the remaining fields (#8327).
+    ///
+    /// A field's `key` and `value` are always its cursors' `value()` (`JsonField::key`,
+    /// `YamlField::key`), so a walk that reads them can take them from the cursors it holds. This
+    /// is the shape that keeps the walk off the `DocumentField` `uncons` returns: that struct holds
+    /// two `StandardJson` enums built with byte, half-word and word stores and then copied out
+    /// with 16-byte loads, a store-to-load forwarding failure on every field of the validation
+    /// walk `sort_by`, `select` and the other `_by` forms run over each element.
+    #[inline]
+    #[allow(clippy::type_complexity)] // STYLE-0004: the cons-list contract, as `uncons`
+    fn uncons_cursors(&self) -> Option<(Self::Cursor, Self::Cursor, Self)> {
+        let (field, rest) = self.uncons()?;
+        Some((field.key_cursor, field.value_cursor, rest))
+    }
+
     /// Find a field by name.
     ///
     /// `Err` on the same terms [`find_cursor`](Self::find_cursor) already
