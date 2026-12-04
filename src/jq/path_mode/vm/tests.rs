@@ -5530,3 +5530,158 @@ fn a_fold_over_a_path_generator_is_one_native_leaf_8296() {
         assert_eq!(folds_on_machine, !whole, "{filter}");
     }
 }
+
+/// The fast answers on this thread so far ([`FAST_ANSWERS`]).
+fn fast_answers() -> usize {
+    FAST_ANSWERS.with(core::cell::Cell::get)
+}
+
+/// `filter` on the machine with the leaves of a cheap shape answering ([`compile::FastLeaf`]) or
+/// all left to the interpreter, and how many leaves answered fast.
+fn machine_fast(filter: &str, fast: bool) -> (Answer, usize) {
+    NO_FAST_LEAVES.with(|off| off.set(!fast));
+    let before = fast_answers();
+    let answer = machine(filter);
+    NO_FAST_LEAVES.with(|off| off.set(false));
+    (answer, fast_answers() - before)
+}
+
+/// A recursive call in a builtin's argument or an interpolation runs a leaf for the node and
+/// one for each operand, and what such a leaf costs is its body on the interpreter (#8221): the
+/// shapes `ltrimstr($v)`, `rtrimstr($v)`, `"a\($v)b"` and `.[a:b]` answer from their operands
+/// directly, and give the interpreter what they do not answer (an error, an input handed back).
+/// Every expected output was captured from `/usr/bin/jq` 1.7.1.
+#[test]
+fn a_leaf_of_a_cheap_shape_answers_as_the_interpreter_does_8221() {
+    const F: &str = "def r($n): if $n <= 0 then . else r($n - 1) end; ";
+    let err = |m: &str| Answer {
+        outputs: Vec::new(),
+        error: Some(String::from(m)),
+    };
+    // (filter, the answer, whether a leaf answered fast)
+    let rows: Vec<(&str, Answer, bool)> = vec![
+        // The #8221 ladder: a recursive call in an interpolation in `ltrimstr`'s argument.
+        (
+            r#"def t($n): if $n <= 0 then "a" else "aa" | ltrimstr("\(t($n-1))") + ltrimstr("\(t($n-1))") | .[0:1] end; 0 | t(6)"#,
+            ok(&[r#""a""#]),
+            true,
+        ),
+        (
+            r#"1.5 as $a | null as $b | [1,2] as $c | {"k":"v"} as $d | "é" as $e | r(1) | "<\($a)|\($b)|\($c)|\($d)|\($e)>""#,
+            ok(&[r#""<1.5|null|[1,2]|{\"k\":\"v\"}|é>""#]),
+            true,
+        ),
+        (
+            r#""ab" as $a | r(1) | @json "<\($a)>", @base64 "<\($a)>""#,
+            ok(&[r#""<\"ab\">""#, r#""<YWI=>""#]),
+            false,
+        ),
+        (
+            r#""abc" as $a | "ab" as $p | "bc" as $s | r(1) | ($a | ltrimstr($p)), ($a | rtrimstr($s)), ($a | ltrimstr($s)), ($a | rtrimstr($p)), ($a | ltrimstr($a)), ($a | ltrimstr(""))"#,
+            ok(&[
+                r#""c""#, r#""a""#, r#""abc""#, r#""abc""#, r#""""#, r#""abc""#,
+            ]),
+            true,
+        ),
+        (
+            r#"1 as $n | "abc" as $a | r(1) | ($a | ltrimstr($n)), ($n | ltrimstr($a)), ($n | rtrimstr($n)), (null | ltrimstr($a))"#,
+            ok(&[r#""abc""#, "1", "1", "null"]),
+            false,
+        ),
+        (
+            r#""héllo日本語" as $a | [1,2,3,4,5] as $b | null as $c | r(1) | ($a | .[1:3], .[:2], .[-2:], .[2:1], .[0:100], .[-100:2], .[3:]), ($b | .[1:3], .[:2], .[-2:], .[2:1], .[-100:100]), ($c | .[1:2])"#,
+            ok(&[
+                r#""él""#,
+                r#""hé""#,
+                r#""本語""#,
+                r#""""#,
+                r#""héllo日本語""#,
+                r#""hé""#,
+                r#""lo日本語""#,
+                "[2,3]",
+                "[1,2]",
+                "[4,5]",
+                "[]",
+                "[1,2,3,4,5]",
+                "null",
+            ]),
+            true,
+        ),
+        // A bound that is no integer keeps its spelling, so it is no fast shape.
+        (r#""a" as $a | r(1) | $a | .[1.5:2]"#, ok(&[r#""""#]), false),
+        // What the shape does not answer is the interpreter's: its errors.
+        (
+            "1 as $a | r(1) | $a | .[1:2]",
+            err("Cannot index number with object"),
+            false,
+        ),
+        (
+            r#"{"a":1} as $a | r(1) | $a | .[1:2]"#,
+            err("Cannot index object with object"),
+            false,
+        ),
+    ];
+    for (filter, want, fast) in rows {
+        let filter = format!("{F}{filter}");
+        let (answer, answered) = machine_fast(&filter, true);
+        assert_eq!(answer, want, "{filter}");
+        assert_eq!(answered > 0, fast, "{filter}");
+        let (generic, answered) = machine_fast(&filter, false);
+        assert_eq!(generic, want, "{filter} without the fast leaves");
+        assert_eq!(answered, 0, "{filter}");
+    }
+}
+
+/// The fast leaves answer what the interpreter answers, over every pair of values of every kind:
+/// `ltrimstr`, `rtrimstr`, interpolation and slices, in a program the machine runs (#8221).
+#[test]
+fn the_fast_leaves_agree_with_the_interpreter_over_every_kind_of_value_8221() {
+    const F: &str = "def r($n): if $n <= 0 then . else r($n - 1) end; ";
+    let values = [
+        "null",
+        "true",
+        "0",
+        "1.5",
+        "-2",
+        "100000000000000000000",
+        "1e1000",
+        r#""""#,
+        r#""a""#,
+        r#""aa""#,
+        r#""ab""#,
+        r#""héllo""#,
+        r#""日本語""#,
+        r#""日""#,
+        r#""a\u0000b""#,
+        r#""😀x""#,
+        "[1,2,3]",
+        "[]",
+        r#"{"a":1}"#,
+        "{}",
+    ];
+    let bodies = [
+        "$a | r(1) | ltrimstr($b)",
+        "$a | r(1) | rtrimstr($b)",
+        r#"$a | ltrimstr("\(r(1) | $b)")"#,
+        r"[$a | r(1) | rtrimstr($b, $a)]",
+        r#"r(1) | "<\($a)|\($b)>""#,
+        r#"r(1) | "x\(r(1) | $a)y\($b)""#,
+        r#"[r(1) | "\($a, $b)"]"#,
+        "$a | r(1) | .[1:3], .[:2], .[-2:], .[2:1], .[0:100], .[-100:2], .[1:]",
+        "$a | r(1) | (.[1:3] | length)",
+    ];
+    let mut answered = 0;
+    for a in values {
+        for b in values {
+            for body in bodies {
+                let filter = format!("{F}{a} as $a | {b} as $b | {body}");
+                let (fast, n) = machine_fast(&filter, true);
+                let (generic, none) = machine_fast(&filter, false);
+                assert_eq!(fast, generic, "{filter}");
+                assert_eq!(none, 0, "{filter}");
+                answered += n;
+            }
+        }
+    }
+    assert!(answered > 1000, "only {answered} leaves answered fast");
+}
