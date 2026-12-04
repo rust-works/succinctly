@@ -119945,15 +119945,48 @@ pub(crate) fn settle_then_replay<I>(
     mut sink: impl FnMut(I) -> Demand,
 ) -> Flow {
     let mut outputs = SettledOutputs::default();
+    let mut held = 0usize;
+    let mut streaming = false;
+    let mut flushed_stop = false;
     let flow = source(&mut |item| {
+        if streaming {
+            return sink(item);
+        }
         outputs.push(item);
+        held += 1;
+        if held > SETTLED_OUTPUT_CAP {
+            // #8331: a call that was taken to answer once and yields this many is not one: read
+            // on as the streaming route reads it, so a consumer that stops (`first`) stops the
+            // rest of its outputs from being computed.
+            streaming = true;
+            if matches!(
+                core::mem::take(&mut outputs).replay(&mut sink),
+                Demand::Stop
+            ) {
+                flushed_stop = true;
+                return Demand::Stop;
+            }
+        }
         Demand::Continue
     });
+    if streaming {
+        return if flushed_stop {
+            Flow::Stopped { pending: None }
+        } else {
+            flow
+        };
+    }
     match outputs.replay(&mut sink) {
         Demand::Stop => Flow::Stopped { pending: None },
         Demand::Continue => flow,
     }
 }
+
+/// How many outputs [`settle_then_replay`] holds before it reads the rest as the streaming route
+/// does (#8331): the shapes it settles answer once, and the few that answer a handful more (a
+/// `try` whose handler runs after an output its body raised behind) are still run to all of them,
+/// but a call that fans out is not computed in full before its consumer can stop it.
+pub(crate) const SETTLED_OUTPUT_CAP: usize = 32;
 
 /// Run `source` into a buffer while it yields at most [`PROBED_ARG_OUTPUTS`]
 /// outputs (#7870): the outputs and how the run ended, or `None` once it yields
@@ -141349,6 +141382,71 @@ mod tests {
         });
         assert!(matches!(flow, Flow::Stopped { pending: None }));
         assert_eq!(seen, [1, 2]);
+    }
+
+    /// #8331: a source taken to answer once that yields more than [`SETTLED_OUTPUT_CAP`] outputs
+    /// is read on as the streaming route reads it: every output still reaches the sink in order,
+    /// and a sink that stops stops the source, instead of the source running to its end first.
+    #[test]
+    fn settle_then_replay_streams_past_the_cap_8331() {
+        let total = SETTLED_OUTPUT_CAP * 4;
+        let produced = core::cell::Cell::new(0usize);
+        let source = |sink: &mut dyn FnMut(usize) -> Demand| {
+            for i in 0..total {
+                produced.set(i + 1);
+                if matches!(sink(i), Demand::Stop) {
+                    return Flow::Stopped { pending: None };
+                }
+            }
+            Flow::Exhausted
+        };
+        // Every output, in order, with the source's own end.
+        let mut seen = Vec::new();
+        let flow = settle_then_replay(source, |i| {
+            seen.push(i);
+            Demand::Continue
+        });
+        assert!(matches!(flow, Flow::Exhausted));
+        assert_eq!(seen, (0..total).collect::<Vec<_>>());
+
+        // A sink that stops within the held outputs: the source ran to its end, as before.
+        produced.set(0);
+        let mut seen = Vec::new();
+        let flow = settle_then_replay(source, |i| {
+            seen.push(i);
+            if i == 2 {
+                Demand::Stop
+            } else {
+                Demand::Continue
+            }
+        });
+        assert!(matches!(flow, Flow::Stopped { pending: None }));
+        assert_eq!(seen, [0, 1, 2]);
+
+        // A sink that stops past the cap stops the source there: nothing past it is computed.
+        for stop_at in [
+            SETTLED_OUTPUT_CAP,
+            SETTLED_OUTPUT_CAP + 1,
+            SETTLED_OUTPUT_CAP + 5,
+        ] {
+            produced.set(0);
+            let mut seen = Vec::new();
+            let flow = settle_then_replay(source, |i| {
+                seen.push(i);
+                if i == stop_at {
+                    Demand::Stop
+                } else {
+                    Demand::Continue
+                }
+            });
+            assert!(matches!(flow, Flow::Stopped { .. }), "stop at {stop_at}");
+            assert_eq!(seen, (0..=stop_at).collect::<Vec<_>>());
+            assert!(
+                produced.get() <= (stop_at + 1).max(SETTLED_OUTPUT_CAP + 1),
+                "stop at {stop_at}: the source ran on to {}",
+                produced.get()
+            );
+        }
     }
 
     /// #3296: [`settles_before_consumer`] accepts exactly the single-valued,
