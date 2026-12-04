@@ -484,3 +484,138 @@ fn eval_lenient_declines_the_machine_for_every_program_8315() {
         .expect("answers");
     assert_eq!(answers, [0, 0]);
 }
+
+/// The machine's events while [`GIVEN_BACK`]'s test observes them: how many documents it gave back.
+static GIVEN_BACK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn note_given_back(event: succinctly::jq::path_mode::CallMachineEvent) {
+    if event == succinctly::jq::path_mode::CallMachineEvent::GivenBack {
+        GIVEN_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// #8314's extension programs (`key`, `path`, `parent`, `line`, `at_offset`) reach the machine in
+/// the library too, since #8315 turned it on there: each answers through every entry as with the
+/// machine off, the shipped route, which is the reference for succinctly's own builtins (ADR-0018
+/// rule 5). The expected answers were captured from `succinctly jq` with `SUCCINCTLY_CALL_MACHINE=0`
+/// (`tests/jq_cli/i8314.rs`). Two programs the machine gives back to the shipped route over an
+/// unpinned run are given back (the observer counts them), and `eval_lenient` and the value entry,
+/// which decline the machine for every program, answer as with it off.
+#[cfg(feature = "std")]
+#[test]
+fn an_extension_program_answers_as_the_shipped_route_through_every_entry_8315() {
+    let _switch = switch();
+    // The shipped route's debug frames outgrow a test thread's stack on these programs.
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(extension_rows)
+        .expect("spawns")
+        .join()
+        .expect("joins");
+}
+
+/// [`an_extension_program_answers_as_the_shipped_route_through_every_entry_8315`]'s body.
+fn extension_rows() {
+    let json = r#"{"a":{"b":{"b":{"c":3}}},"x":[1,[2,[3]]]}"#;
+    let r = "def r(n): if n <= 0 then . else r(n - 1) end; ";
+    let rows: [(String, &str, bool); 7] = [
+        (format!("{r}.a.b | r(2) | key"), r#""b""#, false),
+        (
+            format!("{r}.a.b | r(2) | parent"),
+            r#"{"b":{"b":{"c":3}}}"#,
+            false,
+        ),
+        (
+            format!("{r}.x | r(1) | at_offset(9) | [line, column]"),
+            "[1,7]",
+            false,
+        ),
+        (
+            r#"def w: if type == "object" or type == "array" then .[] | w else [path, key] end; w"#
+                .to_string(),
+            "[[\"a\",\"b\",\"b\",\"c\"],\"c\"]\n[[\"x\",0],0]\n[[\"x\",1,0],0]\n[[\"x\",1,1,0],0]",
+            false,
+        ),
+        (
+            format!(r#"{r}.. | objects | select(has("c")) | r(1) | [key, path]"#),
+            r#"["b",["a","b","b"]]"#,
+            true,
+        ),
+        (
+            format!("{r}{{a: {{b: 1}}}} | .a | r(1) | .b | [key, path]"),
+            r#"["b",["a","b"]]"#,
+            true,
+        ),
+        (
+            format!("{r}.a as $v | r(1) | $v | [key, path, line]"),
+            r#"["a",["a"],1]"#,
+            false,
+        ),
+    ];
+    succinctly::jq::path_mode::observe_call_machine(Some(note_given_back));
+    for (program, want, given_back) in &rows {
+        set_call_machine(false);
+        let off = through_every_entry(program, json.as_bytes());
+        set_call_machine(true);
+        GIVEN_BACK.store(0, std::sync::atomic::Ordering::Relaxed);
+        let on = through_every_entry(program, json.as_bytes());
+        let back = GIVEN_BACK.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(on[0].0.join("\n"), *want, "eval: {program}");
+        for (entry, (off, on)) in ENTRIES.iter().zip(off.iter().zip(&on)) {
+            if *entry == "eval_full" && program.contains("at_offset") {
+                // `eval_full`'s shipped route has no document context for `at_offset` (an error
+                // older than #8315); the machine reads the program over the document, as `eval`.
+                assert_eq!(
+                    off.0,
+                    ["error: at_offset requires document cursor context"],
+                    "{program}"
+                );
+                assert_eq!(on.0.join("\n"), *want, "{entry}: {program}");
+                continue;
+            }
+            assert_eq!(on.0, off.0, "{entry}: {program}");
+        }
+        // `eval`, `eval_with_cursor` and `eval_full` each give the document back once.
+        assert_eq!(back, if *given_back { 3 } else { 0 }, "{program}");
+    }
+    succinctly::jq::path_mode::observe_call_machine(None);
+}
+
+/// An extension read at the base of a recursion 100,000 deep answers on the machine through the
+/// library's document entries, where the shipped route meets its recursion ceiling
+/// (`tests/jq_cli/i8314.rs`'s `[key, path]` row).
+#[cfg(feature = "std")]
+#[test]
+fn an_extension_at_the_base_of_a_deep_recursion_answers_in_the_library_8315() {
+    let _switch = switch();
+    let answers = std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            set_call_machine(true);
+            let program = parse(
+                "def f($n): if $n == 0 then [key, path] else f($n - 1) end; .a.b | f(100000)",
+            )
+            .expect("parses");
+            let json = br#"{"a":{"b":1}}"#;
+            let index = JsonIndex::build(json);
+            [
+                from_query(eval::<Vec<u64>, JqSemantics>(&program, index.root(json))).0,
+                from_generic(eval_with_cursor_using::<JqSemantics, _>(
+                    &program,
+                    index.root(json),
+                ))
+                .0,
+                from_query(eval_full::<Vec<u64>, JqSemantics>(
+                    &program,
+                    index.root(json),
+                ))
+                .0,
+            ]
+        })
+        .expect("spawns")
+        .join()
+        .expect("joins");
+    for answer in answers {
+        assert_eq!(answer, [r#"["b",["a","b"]]"#]);
+    }
+}
