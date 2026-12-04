@@ -4840,20 +4840,40 @@ fn the_path_builtins_run_as_native_leaves_8248() {
 
 /// A path generator is one native leaf only where every output is taken, under a `[...]` or as a
 /// `reduce`'s source (#8248): a leaf runs to its end before its first output is used, so
-/// `first(paths)` would build every path where jq builds one.
+/// `first(paths)` would build every path where jq builds one. `paths` taken one output at a time
+/// is a walking leaf since #8357, which builds each path when it is asked for (`walks`), so
+/// `first(paths)` stops after one; `tostream` so taken still runs its prelude body.
 #[test]
 fn a_path_generator_is_a_native_leaf_only_where_collected_8248() {
     const R: &str = "def r: if false then r else . end; ";
-    for (filter, want, native) in [
+    // (filter, outputs, a leaf runs it, a leaf walks, no path body is compiled)
+    for (filter, want, native, walks, no_body) in [
         (
             "[[1,2],[3]] | [first(paths)], [paths | length]",
             &["[[0]]", "[1,2,2,1,2]"][..],
-            false,
+            true,
+            true,
+            true,
         ),
-        ("[1,[2]] | reduce paths as $p (0; . + 1)", &["3"], true),
+        (
+            "[1,[2]] | reduce paths as $p (0; . + 1)",
+            &["3"],
+            true,
+            false,
+            true,
+        ),
         (
             r#"{"a":[1,{"b":2}],"c":"x"} | first(paths), [limit(2; tostream)]"#,
             &[r#"["a"]"#, r#"[[["a",0],1],[["a",1,"b"],2]]"#],
+            true,
+            true,
+            false,
+        ),
+        (
+            r#"{"a":[1,{"b":2}]} | [limit(2; tostream)]"#,
+            &[r#"[[["a",0],1],[["a",1,"b"],2]]"#],
+            false,
+            false,
             false,
         ),
     ] {
@@ -4861,7 +4881,13 @@ fn a_path_generator_is_a_native_leaf_only_where_collected_8248() {
         assert_eq!(machine(&filter), ok(want), "{filter}");
         let (leaf, bodies, _) = path_code(&filter);
         assert_eq!(leaf, native, "{filter}");
-        assert_eq!(bodies.is_empty(), native, "{filter}: {bodies:?}");
+        assert_eq!(bodies.is_empty(), no_body, "{filter}: {bodies:?}");
+        let walking = with_prelude(|prelude| {
+            let it = Interp::new(prelude);
+            let code = compile::compile(&it, &program(&filter)).expect("compiles");
+            code.leaves.iter().any(|leaf| leaf.walks)
+        });
+        assert_eq!(walking, walks, "{filter}");
     }
 }
 
