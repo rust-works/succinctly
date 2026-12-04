@@ -4927,9 +4927,8 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 Kind::Paths { walk, resume } => {
                     if err.is_none() {
                         self.check_clock()?;
-                        match self.walk_paths(walk, resume)? {
-                            Flow::Next(at) => return Ok(Some(at)),
-                            _ => {}
+                        if let Flow::Next(at) = self.walk_paths(walk, resume)? {
+                            return Ok(Some(at));
                         }
                     }
                 }
