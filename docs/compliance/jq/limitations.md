@@ -9531,6 +9531,22 @@ It is the shipped route's own "caught when it is read" divergence, met where the
 A program that reaches a path form (`path(f)`, `paths`, `del`, `getpath`, an assignment, or a prelude definition that runs one) and a document of fewer than 4,096 nodes are still materialized, and reject a malformed value wherever it is, as before.
 A program that reads one of succinctly's extensions (#8314) reads every document through its index, whatever its size, and never materializes it; where it would decode a value the shipped route does not (a value built over a malformed node, a promotion) it gives the document back to the shipped route, so it rejects what `SUCCINCTLY_CALL_MACHINE=0` rejects, but for a value it binds or hands on without decoding it, where the shipped route decodes and rejects it: over the NDJSON records `{"a":1}` and `[0, tru]`, `def f(n): if n <= 0 then . else f(n - 1) end; [.[]? | f(3) | (parent | line)] | length` answers `1` and `2`, where `SUCCINCTLY_CALL_MACHINE=0` answers `1` and rejects the second with `Invalid literal at line 2, column 8`.
 
+**A library caller's document (#8315).**
+Since #8315 the library's jq-mode entries (`succinctly::jq::eval`, `eval_full`) run a program the machine takes too, and a library run, whose route is not pinned, reads the document through its index at any size and never switches to the materialized document: the 4,096-node floor, the 2-in-1,000 share and the 64-subtree rule above are `succinctly jq`'s alone.
+The machine still decodes what it promotes, as above, so over a document jq rejects the two routes decode different parts of it, and each answers some programs the other refuses.
+jq 1.7.1 rejects every such document before it runs a program.
+With `def f: if type == "object" then .a | f else . end;` over `{"a":1,"b":"\ud800"}`, which jq rejects with `Invalid \uXXXX\uXXXX surrogate pair escape at line 1, column 19`:
+- the machine binds a node without decoding it where the shipped route decodes what a variable binds, so `. as $d | f | $d` answers the document as a node of the index and `. as $d | f | $d | length` answers `2`, where `jq::set_call_machine(false)` raises `invalid unicode escape sequence`;
+- the machine decodes what a constructor collects and the document a path form reads, where the shipped route reads only what it navigates, so `[., f] | .[1]`, `getpath(["a"]) | f` and `[paths] | length` raise `invalid unicode escape sequence` with the machine on and answer `1`, `1` and `2` with it off;
+- over 100 records with the lone surrogate in the 96th, `[.[] as $x | $x] | .[50]` raises it on the machine and answers the 51st record off.
+
+It is the shipped route's "caught when it is read" divergence, met by each route at different reads.
+The library has no parse-depth check of its own on either route, so over 300 nested arrays around `1`, which jq 1.7.1 rejects with `Exceeds depth limit for parsing at line 1, column 257` and `succinctly jq` refuses as jq does ("Nesting depth" above), which programs answer depends on the route too.
+With `def f: if type == "array" then .[0] | f else . end;`, `reduce f as $x (null; $x)`, `last(f)` and `f as [$x] ?// $x | $x` answer `1` with the machine on and off.
+`[..] | length`, `[paths] | length` and `def r: ., (.[]? | r); [r] | length` answer `301`, `300` and `301` with it off, and with it on raise `nesting depth exceeds limit of 256`, the bound on a materialized container (`MAX_NESTING_DEPTH`, "Nesting depth" above), as the machine decodes what they collect.
+Past 384 levels a library call on a thread with no registered stack budget (`with_stack_budget`) that materializes the document, `[paths]`, `[..]` or `tojson` among them, panics with `nesting depth exceeds limit of 384` instead of refusing, with the machine on or off ([#8323](https://github.com/rust-works/succinctly/issues/8323)).
+`eval_lenient` and `eval_generic::eval` decline the machine and answer as before #8315.
+
 ## An input read whole with no room for it (#7576)
 
 An input `succinctly jq` reads whole that there is no room for ends the run as jq's failed allocation does: `jq: error: cannot allocate memory` and `abort()`, exit 134 to a shell, with nothing on stdout.

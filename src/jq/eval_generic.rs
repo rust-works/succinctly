@@ -11756,6 +11756,14 @@ pub fn eval<V: DocumentValue>(expr: &Expr, value: V) -> GenericResult<V> {
 /// instead give a wrong answer or an error. See
 /// [`crate::jq::walk::uses_cursor_metadata_builtins`].
 pub fn eval_using<S: EvalSemantics, V: DocumentValue>(expr: &Expr, value: V) -> GenericResult<V> {
+    if S::TAG == EvalTag::Jq {
+        // A value carries no cursor, so the call machine could only run over its materialized
+        // copy, answering owned values (and decode errors) where the shipped route answers the
+        // value's nodes: this entry declines the machine, as before #8315.
+        return super::path_mode::with_nodes_only(|| {
+            with_anchor_scope::<S, _>(expr, || eval_using_unscoped::<S, V>(expr, value))
+        });
+    }
     with_anchor_scope::<S, _>(expr, || eval_using_unscoped::<S, V>(expr, value))
 }
 
@@ -11766,6 +11774,7 @@ fn eval_using_unscoped<S: EvalSemantics, V: DocumentValue>(
 ) -> GenericResult<V> {
     // #5223: as [`eval_with_cursor_unscoped`].
     if S::TAG == EvalTag::Jq {
+        let _handed = super::path_mode::handed_scope();
         match super::path_mode::route_over_value(expr) {
             Route::Interpreter => {
                 let owned = owned_or_err!(to_owned_with_cursor::<_, S>(&value, None));
@@ -15529,6 +15538,7 @@ fn eval_with_cursor_unscoped<S: EvalSemantics, C: DocumentCursor>(
     // (a lone surrogate, or nesting past the materializer's 256 levels) raises
     // the decode error, as jq rejects that document when it parses it (#5233).
     if S::TAG == EvalTag::Jq {
+        let _handed = super::path_mode::handed_scope();
         match super::path_mode::route(expr) {
             Route::Interpreter => return machine_over_collect(expr, cursor),
             Route::Refused(e) => return GenericResult::Error(e),
@@ -15885,6 +15895,10 @@ struct CursorDocument<C: DocumentCursor, S: EvalSemantics = JqSemantics> {
     /// said when it was last asked: every materialization of the run is followed by a
     /// [`Self::settle_memo`], which asks it.
     whole: core::cell::Cell<bool>,
+    /// Whether the run is unpinned ([`super::path_mode::unpinned_run`], #8315): where the memo
+    /// would materialize the root, it stops remembering instead and the run reads on through the
+    /// index, so a node it answers stays a node.
+    lazy_only: core::cell::Cell<bool>,
 }
 
 impl<C: DocumentCursor, S: EvalSemantics> CursorDocument<C, S> {
@@ -15897,6 +15911,7 @@ impl<C: DocumentCursor, S: EvalSemantics> CursorDocument<C, S> {
             slots: core::cell::RefCell::new(None),
             reads: core::cell::Cell::new(0),
             read_limit: core::cell::Cell::new(usize::MAX),
+            lazy_only: core::cell::Cell::new(false),
             furthest: core::cell::Cell::new(0),
             whole: core::cell::Cell::new(false),
         }
@@ -15943,6 +15958,13 @@ impl<C: DocumentCursor, S: EvalSemantics> CursorDocument<C, S> {
         let over_reads = self.reads.get() > self.read_limit.get();
         let (whole, wants) = doc_memo::state(over_reads);
         self.whole.set(whole);
+        if wants.is_some() && self.lazy_only.get() {
+            // An unpinned run does not switch (#8315): the memo stops remembering, and the rest
+            // of the run copies what it reads, as the shipped route does.
+            doc_memo::stay_lazy();
+            self.read_limit.set(usize::MAX);
+            return;
+        }
         if let Some(reset) = wants {
             let mut root = self.root;
             while let Some(parent) = root.parent() {
@@ -16030,6 +16052,7 @@ impl<C: DocumentCursor, S: EvalSemantics> DocNodes for CursorDocument<C, S> {
             self.reads.set(0);
             self.furthest.set(self.root.node_id());
             self.whole.set(false);
+            self.lazy_only.set(true);
             *self.slots.borrow_mut() = Some(slot_memo::enter(self.token));
             *self.memo.borrow_mut() = None;
             return;
@@ -16045,6 +16068,8 @@ impl<C: DocumentCursor, S: EvalSemantics> DocNodes for CursorDocument<C, S> {
         self.reads.set(0);
         self.furthest.set(self.root.node_id());
         self.whole.set(false);
+        self.lazy_only
+            .set(S::TAG == EvalTag::Jq && super::path_mode::unpinned_run());
         *self.slots.borrow_mut() = Some(slot_memo::enter(self.token));
         *self.memo.borrow_mut() = Some(doc_memo::enter(self.token, budget));
     }
@@ -16414,7 +16439,10 @@ fn machine_over_yq<S: EvalSemantics, C: DocumentCursor>(
 ///
 /// A run the machine gave back (#8314) is the shipped route's, as `SUCCINCTLY_CALL_MACHINE=0`
 /// runs it.
-fn machine_over_collect<C: DocumentCursor>(expr: &Expr, cursor: C) -> GenericResult<C::Value> {
+pub(crate) fn machine_over_collect<C: DocumentCursor>(
+    expr: &Expr,
+    cursor: C,
+) -> GenericResult<C::Value> {
     let mut outputs: Vec<GenericResult<C::Value>> = Vec::new();
     match machine_over(expr, cursor, &mut |v| {
         outputs.push(v);
@@ -16670,6 +16698,7 @@ fn eval_each_owned_input_in(
     decline_to_cursor: bool,
 ) -> OwnedInput {
     with_anchor_scope::<JqSemantics, _>(expr, || {
+        let _handed = super::path_mode::handed_scope();
         match super::path_mode::route_over_value(expr) {
             Route::Interpreter => {
                 return OwnedInput::Answered(super::path_mode::run_program(
@@ -16718,6 +16747,7 @@ fn eval_each_with_cursor_unscoped<S: EvalSemantics, C: DocumentCursor>(
 ) -> Option<Control> {
     // #5223: as [`eval_with_cursor_unscoped`], each output streamed.
     if S::TAG == EvalTag::Jq {
+        let _handed = super::path_mode::handed_scope();
         match super::path_mode::route(expr) {
             Route::Interpreter => {
                 // A run the machine gave back (#8314) is the shipped route's from the start, its

@@ -1584,7 +1584,13 @@ pub(crate) fn route(program: &Expr) -> Route {
 /// value would stand at a position it does not carry (`Vm::give_back`), which over a value is
 /// everywhere; the shipped route is what `SUCCINCTLY_CALL_MACHINE=0` runs.
 pub(crate) fn route_over_value(program: &Expr) -> Route {
-    match route(program) {
+    over_value(program, route(program))
+}
+
+/// [`route_over_value`] of a route already decided for `program`: for an entry that runs a program
+/// the machine was handed over the document and every other over a value (`eval_full`, #8315).
+pub(crate) fn over_value(program: &Expr, route: Route) -> Route {
+    match route {
         // An extension reaches this route only on the machine: the interpreter declines it.
         Route::Interpreter if holds_extension(program) => Route::Shipped,
         route => route,
@@ -1614,7 +1620,7 @@ fn holds_extension(program: &Expr) -> bool {
 /// [`route`] decided afresh: the walk a run whose program [`pin_route`] did not
 /// pin makes per document.
 fn route_unpinned(program: &Expr) -> Route {
-    route_walked(program, LabelHints::default(), &mut None)
+    route_walked(program, LabelHints::default(), &mut None, true)
 }
 
 /// [`route_unpinned`]'s walk, starting from `labels`: a caller that already
@@ -1622,18 +1628,29 @@ fn route_unpinned(program: &Expr) -> Route {
 /// there, and the walk then reads no name or string for it.
 ///
 /// A program the call machine takes (#7977) leaves its compiled code in
-/// `machine`, for [`pin`] to keep for the run; a caller that pins nothing drops it.
+/// `machine`, for [`pin`] to keep for the run. For a caller that pins nothing
+/// (`unpinned`), it is handed to that call's run instead ([`JUST_DECIDED`],
+/// #8315), so the call compiles the program once.
 fn route_walked(
     program: &Expr,
     mut labels: LabelHints,
-    machine: &mut Option<vm::Compiled>,
+    machine: &mut Option<Rc<vm::Compiled>>,
+    unpinned: bool,
 ) -> Route {
     // One walk of the program: the entries ask once per document. It ends at
     // the first node the shipped route keeps, whatever else the program holds.
     let mut dynamic = false;
     let mut extension = None;
+    // What the machine's rule asks of the program (`vm::Wants`), noted in this
+    // walk: one without a `def` or a `?//` chain is declined without a walk
+    // of its own, and the rule walks again only for what it holds (#8315).
+    if unpinned {
+        clear_handed_code();
+    }
+    let mut wants = vm::Wants::default();
     let shipped_only = any_subexpr(program, &mut |e| {
         dynamic |= is_dynamic_path_target(e);
+        wants.note(e);
         labels.note(e);
         match declined_construct(e) {
             Some(Declined::Extension(name)) => {
@@ -1648,13 +1665,23 @@ fn route_walked(
         return Route::Shipped;
     }
     // #7977: with the call machine on (`set_call_machine`), a program it takes runs on this
-    // route, where `run_program_seeing` hands it to the machine. Off (the default), the machine
-    // is never asked, so nothing of it runs. Since #8314 it takes one that reads a succinctly
-    // extension too, which then runs over its document read through the index
+    // route, where `run_program_seeing` hands it to the machine. Off (`set_call_machine(false)`),
+    // the machine is never asked, so nothing of it runs. Since #8314 it takes one that reads a
+    // succinctly extension too, which then runs over its document read through the index
     // ([`run_program_over`]), and on the shipped route where an entry hands it a value
     // ([`route_over_value`]).
     if vm::switched_on() {
-        *machine = vm::decide(program);
+        // An entry whose result cannot hold an owned value (`eval_lenient`), or that has a value
+        // rather than a document (the value entry), declines the machine, whose run can answer
+        // the document's nodes as owned values (#8315): without compiling the program.
+        if unpinned && nodes_only() {
+            vm::note(CallMachineEvent::Declined);
+        } else {
+            *machine = vm::decide_noted(program, wants).map(Rc::new);
+            if unpinned {
+                hand_to_run(program, machine.as_ref());
+            }
+        }
         if machine.is_some() {
             return Route::Interpreter;
         }
@@ -1762,6 +1789,11 @@ impl Drop for RoutePin {
 /// its route, or for a program that is not pinned, decided afresh. A pinned program the machine
 /// was not given is not decided again.
 fn machine_for(program: &Expr) -> Option<Rc<vm::Compiled>> {
+    // An entry that declines the machine (`with_nodes_only`) declines it for every program,
+    // one the router sent to the interpreter for a dynamic path or a label included (#8315).
+    if nodes_only() {
+        return None;
+    }
     #[cfg(feature = "std")]
     {
         let (key, code) = PINNED_ROUTE.with(Cell::get);
@@ -1774,7 +1806,138 @@ fn machine_for(program: &Expr) -> Option<Rc<vm::Compiled>> {
             };
         }
     }
+    #[cfg(feature = "std")]
+    if HANDED.with(|handed| handed.replace(false)) {
+        if let Some((key, code)) = JUST_DECIDED.with(|slot| slot.borrow_mut().take()) {
+            if key == program as *const Expr as usize {
+                return Some(code);
+            }
+        }
+    }
     vm::decide(program).map(Rc::new)
+}
+
+#[cfg(test)]
+pub(crate) use vm::machine_off_here;
+
+#[cfg(feature = "std")]
+std::thread_local! {
+    /// The call machine's code for the program [`route`] just decided, unpinned, keyed by its
+    /// address, for [`machine_for`] in the same call to take (#8315). An unpinned call (an
+    /// in-process caller of the library) has the route decided and then the code asked for, and
+    /// the program was compiled for each. Nothing is kept across calls: every unpinned [`route`]
+    /// empties the slot first ([`clear_handed_code`]), whatever it then decides and whether the
+    /// machine is on, and a run asks [`route`] before [`machine_for`]. So the address can only
+    /// name the program of the call that left it, never a later program built where a freed one
+    /// was, and [`machine_for`] takes the code out.
+    static JUST_DECIDED: RefCell<Option<(usize, Rc<vm::Compiled>)>> = const { RefCell::new(None) };
+
+    /// Whether [`JUST_DECIDED`] holds code: a flag with nothing to drop, so the check every
+    /// unpinned [`route`] makes is a load, and only a slot that holds code is touched.
+    static HANDED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Leave `code`, decided for `program` by an unpinned [`route`], for that call's [`machine_for`]
+/// ([`JUST_DECIDED`]); `None` leaves nothing (the route emptied the slot first).
+fn hand_to_run(program: &Expr, code: Option<&Rc<vm::Compiled>>) {
+    #[cfg(feature = "std")]
+    if let Some(code) = code {
+        JUST_DECIDED.with(|slot| {
+            *slot.borrow_mut() = Some((program as *const Expr as usize, Rc::clone(code)));
+        });
+        HANDED.with(|handed| handed.set(true));
+    }
+    #[cfg(not(feature = "std"))]
+    let _ = (program, code);
+}
+
+/// Empties [`JUST_DECIDED`] when it drops. Every evaluator entry that asks [`route`] holds one for
+/// the call, so code the route left for a run the entry never reached (the document failed to
+/// materialize, say) is not held after the call (#8315).
+#[must_use = "the slot is emptied when the scope drops"]
+pub(crate) struct HandedScope(());
+
+impl Drop for HandedScope {
+    #[inline]
+    fn drop(&mut self) {
+        clear_handed_code();
+    }
+}
+
+/// A [`HandedScope`] for the call about to ask [`route`].
+#[inline]
+pub(crate) fn handed_scope() -> HandedScope {
+    HandedScope(())
+}
+
+/// Whether [`route`] just handed code for `program` to its run ([`JUST_DECIDED`]): the call
+/// machine takes it, and the run reads the document through its index wherever the code can
+/// (#8315).
+pub(crate) fn machine_handed(program: &Expr) -> bool {
+    #[cfg(feature = "std")]
+    {
+        HANDED.with(Cell::get)
+            && JUST_DECIDED.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .is_some_and(|(key, _)| *key == program as *const Expr as usize)
+            })
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        let _ = program;
+        false
+    }
+}
+
+#[cfg(feature = "std")]
+std::thread_local! {
+    /// Whether the evaluation on this thread answers only values it can borrow from the document
+    /// ([`with_nodes_only`]).
+    static NODES_ONLY: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether [`with_nodes_only`] is in force on this thread.
+fn nodes_only() -> bool {
+    #[cfg(feature = "std")]
+    {
+        NODES_ONLY.with(Cell::get)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        false
+    }
+}
+
+/// Run `f` with the call machine declining every program on this thread (#8315), for an entry whose
+/// result can only borrow from the document (`eval_lenient`) or that has a value rather than a
+/// document to read (`eval_generic::eval`). A run of the machine can answer a node of the document
+/// as an owned value (one through a constructor or a variable, every output of a run that reaches
+/// a path form the machine runs itself or reads its input as a whole value), and such an entry
+/// would lose it; the shipped route answers it borrowed.
+pub(crate) fn with_nodes_only<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(feature = "std")]
+    {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                NODES_ONLY.with(|on| on.set(self.0));
+            }
+        }
+        let _restore = Restore(NODES_ONLY.with(|on| on.replace(true)));
+        f()
+    }
+    #[cfg(not(feature = "std"))]
+    f()
+}
+
+/// Empty [`JUST_DECIDED`] if it holds code, as every unpinned [`route`] does first.
+#[inline]
+fn clear_handed_code() {
+    #[cfg(feature = "std")]
+    if HANDED.with(|handed| handed.replace(false)) {
+        JUST_DECIDED.with(|slot| slot.borrow_mut().take());
+    }
 }
 
 /// The names a `?//` chain of `program` binds and reads in one of its own patterns' computed keys
@@ -1787,10 +1950,49 @@ pub fn alternation_slot_names(program: &Expr) -> Vec<String> {
     vm::alternation_slot_names(program)
 }
 
-/// Turn the call machine (#7977) on or off for this process: programs it takes then run on it.
-/// Off until a caller turns it on; the library reads no environment for it. `succinctly jq` turns
-/// it on unless `SUCCINCTLY_CALL_MACHINE=0` (#7977 step 6; one binary is measured both ways, #7961).
-#[doc(hidden)]
+/// Turn the call machine (ADR-0032, #7977) on or off for every jq-mode evaluation in this process.
+///
+/// The machine runs a jq-mode program that holds a recursive `def` (or a `?//` chain whose keys
+/// read its own variables) on its own stacks, so the program recurses as deep as jq 1.7.1 lets it
+/// and answers as jq does; every other program runs on the evaluators it always ran on. It is on
+/// by default, in the library since #8315 as in `succinctly jq` since #7977 step 6.
+/// `set_call_machine(false)` turns it off: every program then runs on the shipped evaluators,
+/// which recurse on the native stack. They refuse a recursion past the floor a caller armed with
+/// [`with_stack_budget`](crate::jq::with_stack_budget) (`f/1 exceeded maximum recursion depth`)
+/// where jq answers, and on a thread with no budget armed a deep enough recursion can overflow
+/// the thread's stack. It is the in-process equivalent of `SUCCINCTLY_CALL_MACHINE=0`, which the
+/// library does not read.
+///
+/// The switch is process-wide and is read at each evaluation, so set it before evaluating rather
+/// than while another thread does. The library pins no route, so each call decides it: a program
+/// without a `def` is declined in the walk the route already makes, and one the machine runs is
+/// compiled once per call, for that call only (#8315).
+///
+/// **Bounds.** The machine refuses a recursion that outgrows its stacks with the shipped
+/// evaluators' wording (`f/0 exceeded maximum recursion depth`). On a thread where the caller
+/// registered a stack budget ([`with_stack_budget`](crate::jq::with_stack_budget)), that is the
+/// budget's reach, half of it, as the shipped evaluators' native-stack floor is: a server that
+/// runs untrusted filters inside `with_stack_budget` keeps its bound. With no budget registered it
+/// is 1 GiB of the machine's own state, where the shipped evaluators had only the thread's stack,
+/// whose overflow ends the process.
+///
+/// ```
+/// use succinctly::jq::{eval, parse, set_call_machine, JqSemantics, OwnedValue, QueryResult};
+/// use succinctly::json::JsonIndex;
+///
+/// let json = b"null";
+/// let index = JsonIndex::build(json);
+/// let expr = parse("def f($n): if $n == 0 then 0 else f($n - 1) + 1 end; f(20000)").unwrap();
+/// // On (the default): jq's answer, however deep.
+/// let answer = eval::<Vec<u64>, JqSemantics>(&expr, index.root(json));
+/// assert!(matches!(answer, QueryResult::Owned(OwnedValue::Int(20000))), "{answer:?}");
+///
+/// // Off: the shipped evaluators, as before #8315.
+/// set_call_machine(false);
+/// let shallow = parse("def f($n): if $n == 0 then 0 else f($n - 1) + 1 end; f(10)").unwrap();
+/// let answer = eval::<Vec<u64>, JqSemantics>(&shallow, index.root(json));
+/// assert!(matches!(answer, QueryResult::Owned(OwnedValue::Int(10))), "{answer:?}");
+/// ```
 pub fn set_call_machine(on: bool) {
     vm::set_switched_on(on);
 }
@@ -1931,7 +2133,7 @@ pub fn observe_call_machine(observer: Option<fn(CallMachineEvent)>) {
 /// program is not pinned (the CLI reports [`refusal`] and runs nothing).
 pub fn pin_route(program: &Expr) -> RoutePin {
     let mut machine = None;
-    let route = route_walked(program, LabelHints::default(), &mut machine);
+    let route = route_walked(program, LabelHints::default(), &mut machine, false);
     pin(program, &route, machine)
 }
 
@@ -1951,7 +2153,7 @@ pub fn pin_route_noted(program: &Expr, note: SentinelNote) -> Result<RoutePin, S
         ..LabelHints::default()
     };
     let mut machine = None;
-    match route_walked(program, labels, &mut machine) {
+    match route_walked(program, labels, &mut machine, false) {
         Route::Refused(error) => Err(error.message),
         route => Ok(pin(program, &route, machine)),
     }
@@ -1959,7 +2161,7 @@ pub fn pin_route_noted(program: &Expr, note: SentinelNote) -> Result<RoutePin, S
 
 /// Pin `route` as `program`'s, for [`pin_route`], with the call machine's code when it takes the
 /// program.
-fn pin(program: &Expr, route: &Route, machine: Option<vm::Compiled>) -> RoutePin {
+fn pin(program: &Expr, route: &Route, machine: Option<Rc<vm::Compiled>>) -> RoutePin {
     #[cfg(feature = "std")]
     {
         let code = match (route, &machine) {
@@ -1969,7 +2171,7 @@ fn pin(program: &Expr, route: &Route, machine: Option<vm::Compiled>) -> RoutePin
             (Route::Refused(_), _) => PIN_NONE,
         };
         PINNED_ROUTE.with(|pin| pin.set((program as *const Expr as usize, code)));
-        PINNED_MACHINE.with(|pinned| *pinned.borrow_mut() = machine.map(Rc::new));
+        PINNED_MACHINE.with(|pinned| *pinned.borrow_mut() = machine);
     }
     #[cfg(not(feature = "std"))]
     let _ = (program, route, machine);
@@ -2234,6 +2436,7 @@ fn ignores_input(handler: &Expr) -> bool {
 /// does not run is refused: the CLI reports this message once, as a compile
 /// error, before any input is read.
 pub fn refusal(program: &Expr) -> Option<String> {
+    let _handed = handed_scope();
     match route_unpinned(program) {
         Route::Refused(error) => Some(error.message),
         Route::Interpreter | Route::Shipped => None,
@@ -2595,9 +2798,64 @@ pub(crate) fn note_switched() {
 
 /// The reads a run over a document of `nodes` nodes makes through its index before it
 /// materializes the root ([`READ_PERMILLE`]).
+///
+/// A run whose route is not pinned (an in-process caller's) reads through the index whatever it
+/// reads, and never switches to the materialized document (#8315): a switched run answers the
+/// document's nodes as owned values, where the library's entries hand a node back borrowed, as the
+/// shipped route does. `no_std` pins nothing, so every run there is such a run.
 pub(crate) fn read_limit(nodes: usize) -> usize {
+    if unpinned_run() {
+        return usize::MAX;
+    }
     let permille = READ_PERMILLE_SET.load(core::sync::atomic::Ordering::Relaxed);
     nodes.saturating_mul(permille) / 1000
+}
+
+#[cfg(feature = "std")]
+std::thread_local! {
+    /// Whether the run over a document starting on this thread is unpinned ([`read_limit`]), set
+    /// by [`run_program_over`] around the document's `begin` ([`UnpinnedRun`]).
+    static UNPINNED_RUN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the run over a document starting on this thread is unpinned (an in-process caller's):
+/// it reads through the index whatever it reads, and never switches to the materialized document
+/// ([`read_limit`], and the document memo's own switch). `no_std` pins nothing, so every run there
+/// is unpinned.
+pub(crate) fn unpinned_run() -> bool {
+    #[cfg(feature = "std")]
+    {
+        UNPINNED_RUN.with(Cell::get)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        true
+    }
+}
+
+/// Sets [`UNPINNED_RUN`] for a document's `begin`, and puts it back when it drops, also when
+/// `begin` unwinds.
+struct UnpinnedRun(#[cfg(feature = "std")] bool);
+
+impl UnpinnedRun {
+    fn enter(unpinned: bool) -> Self {
+        #[cfg(feature = "std")]
+        {
+            Self(UNPINNED_RUN.with(|on| on.replace(unpinned)))
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let _ = unpinned;
+            Self()
+        }
+    }
+}
+
+impl Drop for UnpinnedRun {
+    fn drop(&mut self) {
+        #[cfg(feature = "std")]
+        UNPINNED_RUN.with(|on| on.set(self.0));
+    }
 }
 
 /// Run `program` on the document `doc` reads through its index, a program [`route`] gives
@@ -2678,12 +2936,22 @@ fn run_program_over_with(
     doc: &dyn DocNodes,
     on_value: &mut dyn FnMut(DocVal) -> bool,
 ) -> Option<Control> {
-    let least = DOCUMENT_NODES_LEAST.load(core::sync::atomic::Ordering::Relaxed);
+    // A run whose route is pinned (the CLI) reads a document of [`DOCUMENT_NODES`] or more through
+    // its index; an unpinned one (an in-process caller) reads every document so, so that a node it
+    // answers is a node of the document, which the library's entries hand back borrowed, as the
+    // shipped route does (#8315).
+    let pinned = pinned_route(program).is_some();
+    let least = if pinned {
+        DOCUMENT_NODES_LEAST.load(core::sync::atomic::Ordering::Relaxed)
+    } else {
+        0
+    };
     // Counted only for a program that would read the document, and only when its length does not
     // already say it is small: each count is a match of the root's parenthesis, paid per NDJSON
     // record before #8288.
     let reads = machine.as_ref().filter(|m| {
-        m.reads_documents() && !doc.small(least) && doc.nodes().is_some_and(|n| n >= least)
+        m.reads_documents()
+            && (least == 0 || !doc.small(least) && doc.nodes().is_some_and(|n| n >= least))
     });
     if let Some(machine) = reads {
         // Nothing of the document is the run's to keep, the caller holding its text and index,
@@ -2691,7 +2959,14 @@ fn run_program_over_with(
         #[cfg(feature = "std")]
         let keep = kept_document::requested();
         vm::note(CallMachineEvent::OverDocument);
-        doc.begin(false);
+        // An unpinned run reads through the index however much it reads ([`read_limit`]): one
+        // that switched to the materialized document would answer its nodes as owned values.
+        {
+            // Whether the route is pinned, not the threshold: a pinned run at
+            // `SUCCINCTLY_DEBUG_CALL_MACHINE_DOCUMENT_NODES=0` still switches.
+            let _unpinned = UnpinnedRun::enter(!pinned);
+            doc.begin(false);
+        }
         let mut restart = false;
         let control = with_prelude(|prelude| {
             let interp = Interp::new(prelude);

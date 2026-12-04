@@ -42896,6 +42896,47 @@ fn count_elements<W: Clone + AsRef<[u64]>>(
 /// one-line message to stderr first; without `std` there is no unwinding to
 /// catch and it propagates.
 ///
+/// # Recursion
+///
+/// A program that holds a recursive `def` runs on the call machine (ADR-0032), on its own
+/// stacks, so it recurses as deep as jq 1.7.1 does and answers as jq does; since #8315 this is
+/// the library's default, as it is `succinctly jq`'s. Calling [`set_call_machine`] with `false`
+/// turns it off for the process, and such a program then runs on this evaluator, which refuses a
+/// recursion past its native-stack floor with `f/1 exceeded maximum recursion depth`.
+///
+/// Over a document that decodes, the answers are equal on both routes, with two exceptions on
+/// [`eval_full`]'s shipped route, both older than #8315, where the machine answers as every other
+/// entry does. That route walks an object with a duplicate key as if it held both members, so over
+/// `{"a":1,"a":2}` `[..] | length` is `3` there and `2` in jq. And it answers succinctly's
+/// extensions from stub positions: `line` and `column` are `0`, `key` and `parent` lose their
+/// context and `at_offset` is refused, so with `def r($n): if $n <= 0 then . else r($n - 1) end;`
+/// over `{"a":{"b":{"b":{"c":3}}},"x":[1,[2,[3]]]}`, `.a.b | r(0) | [line, column, document_index]`
+/// is `[0,0,0]` there with the machine off and `[1,11,0]` with it on, as through this entry. Over a
+/// document that does not decode, the two routes decode different parts of it, so each can answer a
+/// program the other refuses: the machine binds a node to a variable without decoding it, and
+/// decodes what a constructor collects and the document a path form reads. The representation of an
+/// answer can differ: with the machine on, a result is borrowed (`One`, `Many`) only where the
+/// machine hands back a node of the document unchanged. Any
+/// value that passed through a constructor or a variable on the way out (`[f] | .[0]`, `[f][0]`,
+/// `[f] | first`, `f as $x | [$x] | .[0]`, `[., f] | .[1]`) may come back as an owned value
+/// (`Owned`, `ManyOwned`), and so may every output of a run that:
+/// - reaches a path form the machine runs itself: `path(f)`, `paths`, `paths(f)`, `leaf_paths`,
+///   `getpath`, `del`, `pick`, `tostream`, or an assignment (`=`, `|=`, `+=` and the other
+///   arithmetic updates, `//=`);
+/// - reads the input as a whole value (an operator over the input itself, `. == {}`), before its
+///   first output or after it.
+///
+/// A `null` the program computes rather than reads from the document comes back as
+/// `Owned(null)` from [`eval_full`]. A caller that needs a borrowed node for each answer either
+/// turns the machine off or uses [`eval_lenient`].
+///
+/// [`eval_lenient`], whose result can only borrow, declines the machine, and so does
+/// [`eval_generic::eval`](super::eval_generic::eval), which has a value rather than a document to
+/// read: both run a program as before #8315, a dynamic path target or a label on the path-mode
+/// interpreter and every other program on the shipped route.
+///
+/// [`set_call_machine`]: super::set_call_machine
+///
 /// # Other entry points
 ///
 /// [`eval_lenient`] follows this entry. [`eval_owned_with_file_index`]
@@ -43092,7 +43133,24 @@ pub fn eval_full<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     cursor: JsonCursor<'a, W>,
 ) -> QueryResult<'a, W> {
     if S::TAG == EvalTag::Jq && !matches!(expr, Expr::Identity) {
-        match super::path_mode::route_over_value(expr) {
+        let _handed = super::path_mode::handed_scope();
+        let route = super::path_mode::route(expr);
+        // A program the call machine takes runs over the document read through its index, so a
+        // node it answers comes back borrowed, as on the shipped route (#8315); one that reads an
+        // extension can be given back to the shipped route there (#8314).
+        if matches!(route, super::path_mode::Route::Interpreter)
+            && super::path_mode::machine_handed(expr)
+        {
+            return match generic_to_query_result::<W, S>(super::eval_generic::machine_over_collect(
+                expr, cursor,
+            )) {
+                QueryResult::OneCursor(c) => QueryResult::One(c.value()),
+                other => other,
+            };
+        }
+        // Every other program the interpreter takes runs over the materialized document, a value,
+        // where an extension program takes the shipped route (`route_over_value`, #8314).
+        match super::path_mode::over_value(expr, route) {
             super::path_mode::Route::Interpreter => {
                 return match super::eval_generic::to_owned_cursor::<S, _>(&cursor) {
                     Ok(input) => path_mode_query(expr, input),
@@ -43193,7 +43251,9 @@ pub fn eval_lenient<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             _ => None,
         }
     }
-    match eval::<W, S>(expr, cursor) {
+    // The call machine declines a program whose run would answer the document's nodes as owned
+    // values, which this result cannot carry (#8315).
+    match super::path_mode::with_nodes_only(|| eval::<W, S>(expr, cursor)) {
         QueryResult::One(v) => vec![v],
         QueryResult::OneCursor(c) => vec![c.value()],
         QueryResult::Many(vs) => vs,
@@ -43249,6 +43309,7 @@ pub fn eval_owned_with_file_index<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>
     // #5223: a jq program with a path target the shipped walkers cannot take
     // natively runs whole through the path-mode interpreter.
     if S::TAG == EvalTag::Jq {
+        let _handed = super::path_mode::handed_scope();
         match super::path_mode::route_over_value(expr) {
             super::path_mode::Route::Interpreter => return path_mode_query(expr, input.clone()),
             super::path_mode::Route::Refused(e) => return QueryResult::Error(e),
@@ -118417,6 +118478,11 @@ mod native_stack {
 /// Run `f` with the evaluator's native-stack guard armed on this thread
 /// (ADR-0025, #3262).
 ///
+/// The guard is the shipped evaluators'. A program with a recursive `def`
+/// runs on the call machine by default (ADR-0032, #8315), whose recursion
+/// does not grow the native stack, so the example turns the machine off
+/// ([`set_call_machine`](super::set_call_machine)) to show the floor.
+///
 /// `available` is how many bytes of stack lie below this call. Evaluation
 /// inside `f` refuses recursion through user-defined functions -- a `def`
 /// call, or a read of one of its arguments -- once it has spent half of
@@ -118430,9 +118496,10 @@ mod native_stack {
 ///
 /// ```
 /// # #[cfg(feature = "std")] {
-/// use succinctly::jq::{eval, parse, with_stack_budget, JqSemantics, QueryResult};
+/// use succinctly::jq::{eval, parse, set_call_machine, with_stack_budget, JqSemantics, QueryResult};
 /// use succinctly::json::JsonIndex;
 ///
+/// set_call_machine(false);
 /// const STACK: usize = 64 * 1024 * 1024;
 /// let refused = std::thread::Builder::new()
 ///     .stack_size(STACK)
@@ -118689,6 +118756,9 @@ mod def_output_floor_tests_7856 {
 
     /// What one evaluation answered: its outputs as JSON, or the error's message.
     fn answer(program: &str, generic: bool) -> Result<Vec<String>, String> {
+        // The shipped evaluators' recursion rules, which the call machine (on by default since
+        // #8315) does not run.
+        let _machine_off = crate::jq::path_mode::machine_off_here();
         let expr = parse(program).expect("parses");
         let json = b"null";
         let index = JsonIndex::build(json);
@@ -118780,6 +118850,9 @@ mod def_output_checks_tests_7893 {
         std::thread::Builder::new()
             .stack_size(STACK)
             .spawn(move || {
+                // The shipped evaluators' recursion rules, which the call machine (on by default since
+                // #8315) does not run.
+                let _machine_off = crate::jq::path_mode::machine_off_here();
                 let expr = parse(&program).expect("parses");
                 let json = b"null";
                 let index = JsonIndex::build(json);
@@ -118926,6 +118999,9 @@ mod def_output_checks_tests_7893 {
                 let refused = std::thread::Builder::new()
                     .stack_size(STACK)
                     .spawn(move || {
+                        // The shipped evaluators' recursion rules, which the call machine (on by default since
+                        // #8315) does not run.
+                        let _machine_off = crate::jq::path_mode::machine_off_here();
                         let mut depth = 1u32;
                         loop {
                             let program = owned.replace('N', &depth.to_string());
@@ -119067,6 +119143,14 @@ mod def_output_checks_tests_7893 {
 pub(crate) fn with_native_stack_floor_lifted<R>(f: impl FnOnce() -> R) -> R {
     let _lifted = native_stack::lift();
     f()
+}
+
+/// How far from where it was registered this thread's stack budget lets evaluation reach (half of
+/// what [`with_stack_budget`] was given), or `None` when no budget is registered: the call
+/// machine's byte budget in a process with no memory probe (#8315).
+pub(crate) fn native_stack_reach() -> Option<usize> {
+    let (origin, reach) = native_stack::budget();
+    (origin != 0).then_some(reach)
 }
 
 /// How many bytes of stack this thread may still spend before [`native_stack_exhausted`] holds,
@@ -126733,6 +126817,9 @@ mod tests {
         let refused = std::thread::Builder::new()
             .stack_size(STACK)
             .spawn(|| {
+                // The shipped evaluators' floor, which the call machine (on by default since
+                // #8315) does not run.
+                let _machine_off = crate::jq::path_mode::machine_off_here();
                 with_stack_budget(STACK, || {
                     let expr = parse("def f(n): if n == 0 then 0 else f(n - 1 | .) end; f(100000)")
                         .expect("parses");
@@ -185165,11 +185252,20 @@ mod share_audit_2999 {
              reduce .[] as $r ({}; .[$r.name | g] = $r.score)",
             once,
         );
-        // A recursive `def` is never pure: its writes are not held back.
+        // A recursive `def` is never pure: its writes are not held back. That is the shipped
+        // evaluators' rule; the call machine, which runs such a program by default since #8315,
+        // copies the object once.
+        let machine_off = crate::jq::path_mode::machine_off_here();
         assert_forced(
             &json,
             "def f: if type == \"string\" then . else f end; reduce .[] as $r ({}; .[$r.name | f] = $r.score)",
             &[(Kind::ObjectMakeMut, 1000)],
+        );
+        drop(machine_off);
+        assert_forced(
+            &json,
+            "def f: if type == \"string\" then . else f end; reduce .[] as $r ({}; .[$r.name | f] = $r.score)",
+            once,
         );
     }
 

@@ -39,9 +39,9 @@
 //! where it takes all their outputs itself, under a `[...]` or in a `reduce` (#7977 step 3), so
 //! `[range(1e6)]` is built in one pass and `first(.[])` still stops after one element.
 //!
-//! The machine runs only once a caller turns it on ([`super::set_call_machine`]; the CLI does so
-//! unless `SUCCINCTLY_CALL_MACHINE=0`, #7977 step 6, #7961). Off, the library's default, [`decide`]
-//! is never asked and nothing here runs.
+//! The machine is on unless a caller turns it off ([`super::set_call_machine`]; the CLI does for
+//! `SUCCINCTLY_CALL_MACHINE=0`, #7977 step 6, #7961; the library's default since #8315). Off,
+//! [`decide`] is never asked and nothing here runs.
 //!
 //! A program is compiled once, by [`decide`], and the [`Compiled`] code it answers is what [`run`]
 //! runs. The code owns what it holds and nothing in it changes as it runs, so a run whose route is
@@ -223,6 +223,19 @@ fn memory_probe() -> Option<MemoryProbe> {
     #[cfg(not(feature = "std"))]
     {
         None
+    }
+}
+
+/// Whether a caller installed a probe or a source for one ([`set_memory_probe`],
+/// [`set_memory_probe_source`]), made or not.
+fn probe_installed() -> bool {
+    #[cfg(feature = "std")]
+    {
+        PROBE.get().is_some() || PROBE_SOURCE.get().is_some()
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        false
     }
 }
 
@@ -1391,11 +1404,39 @@ pub(super) fn run<'e>(
 ) -> R {
     let limits = Limits {
         collected: COLLECTED.load(Ordering::Relaxed),
-        memory: memory_probe(),
-        lazy: probe_pending().then_some(make_probe as fn() -> Option<MemoryProbe>),
-        ..SHIPPED
+        ..run_limits()
     };
     run_within(limits, it, program, input, on_value)
+}
+
+/// The bounds of a run: [`SHIPPED`]'s, with the process's memory probe where a caller installed
+/// one or its source (the CLI, #8064).
+///
+/// Without one (the library's case), a thread on which a caller registered a stack budget
+/// (`jq::with_stack_budget`) bounds the run's control state by that budget's reach, where it is
+/// below [`BUDGET`] (#8315): the shipped evaluators refuse a recursion once it has spent that
+/// much native stack, and before the machine was on in the library such a caller had that bound
+/// for every program. So `def f: 1 + f; f` on a 64 MiB thread with a 64 MiB budget is refused at
+/// 32 MiB of the machine's stacks, not at a gigabyte. A thread with no budget keeps [`BUDGET`]:
+/// there the shipped evaluators had no bound but the thread's stack, whose overflow ends the
+/// process.
+fn run_limits() -> Limits {
+    let memory = memory_probe();
+    let pending = probe_pending();
+    // Whether a caller installed a probe or its source, not whether one was made: a source that
+    // makes none (where the process's memory cannot be read) leaves the budget as it was, so it
+    // does not change between the runs of one process.
+    let bytes = if probe_installed() {
+        BUDGET
+    } else {
+        super::super::eval::native_stack_reach().map_or(BUDGET, |reach| reach.min(BUDGET))
+    };
+    Limits {
+        bytes,
+        memory,
+        lazy: pending.then_some(make_probe as fn() -> Option<MemoryProbe>),
+        ..SHIPPED
+    }
 }
 
 /// [`run`] within `limits`.
@@ -1429,11 +1470,7 @@ pub(super) fn run_over<'e>(
     restart: &mut bool,
 ) -> R {
     debug_assert!(program.reads_documents());
-    let limits = Limits {
-        memory: memory_probe(),
-        lazy: probe_pending().then_some(make_probe as fn() -> Option<MemoryProbe>),
-        ..SHIPPED
-    };
+    let limits = run_limits();
     let spare = program.doc_spare.take();
     let mut vm = Vm::with_spare(it, &program.code, limits, spare, Some(doc));
     let result = vm.exec(DocVal::Node(doc.root()), on_value);
@@ -4635,6 +4672,30 @@ fn wanted(program: &Expr, mode: EvalTag) -> bool {
     self_recursive(program) || (mode == EvalTag::Jq && reads_alternation_slot(program))
 }
 
+/// What the router's own walk of a program noted for [`wanted`] (#8315): whether it holds a `def`,
+/// and a `?//` chain of two or more patterns. A program with neither is not wanted, so the common
+/// program pays no walk of its own for the decision, and the rule walks again only for what the
+/// program holds ([`decide_noted`]).
+#[derive(Clone, Copy, Default)]
+pub(super) struct Wants {
+    defs: bool,
+    chains: bool,
+}
+
+impl Wants {
+    /// Note node `e`.
+    #[inline]
+    pub(super) fn note(&mut self, e: &Expr) {
+        match e {
+            Expr::FuncDef { .. } => self.defs = true,
+            Expr::AsPattern { patterns, .. }
+            | Expr::Reduce { patterns, .. }
+            | Expr::Foreach { patterns, .. } => self.chains |= patterns.len() > 1,
+            _ => {}
+        }
+    }
+}
+
 /// Whether `program` holds a `?//` chain (a pattern with alternatives, in `as`, `reduce` or
 /// `foreach`) in one of whose patterns a computed key reads a variable that some pattern of the
 /// chain binds (#8213): `{a: $x, ($x): $v} ?// $z`, `{($x): $y, a: $x} ?// $x`.
@@ -4706,16 +4767,49 @@ pub(super) fn alternation_slot_names(program: &Expr) -> Vec<String> {
     out
 }
 
-/// Whether the machine is on for this process ([`set_switched_on`]); off until a caller turns it
-/// on. The library reads no environment: the CLI turns it on unless `SUCCINCTLY_CALL_MACHINE=0`
-/// (`jq_runner/call_machine.rs`, #7961, #7977 step 6).
-static ON: AtomicBool = AtomicBool::new(false);
+/// Whether the machine is on for this process ([`set_switched_on`]): on unless a caller turns it
+/// off, in the library since #8315 as in the CLI since #7977 step 6. The library reads no
+/// environment: the CLI turns it off for `SUCCINCTLY_CALL_MACHINE=0` (`jq_runner/call_machine.rs`,
+/// #7961).
+static ON: AtomicBool = AtomicBool::new(true);
 
 /// Whether the machine is on. Everything that could hand a program to the machine asks this
 /// first, so with it off the machine costs one load per question and nothing else.
 #[inline]
 pub(super) fn switched_on() -> bool {
+    #[cfg(test)]
+    if OFF_ON_THIS_THREAD.with(core::cell::Cell::get) {
+        return false;
+    }
     ON.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Whether [`machine_off_here`] turned the machine off on this thread.
+    static OFF_ON_THIS_THREAD: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Turn the call machine off on this thread until the guard drops, for a unit test that pins what
+/// the shipped evaluators do with a recursive program (their recursion rules, their copies): the
+/// machine is on by default in the library since #8315, and the process-wide switch would move
+/// under the other tests running at the same time. A test that spawns a thread takes the guard
+/// on that thread.
+#[cfg(test)]
+pub(crate) fn machine_off_here() -> MachineOffHere {
+    MachineOffHere(OFF_ON_THIS_THREAD.with(|off| off.replace(true)))
+}
+
+/// [`machine_off_here`]'s guard: it puts this thread's setting back when it drops.
+#[cfg(test)]
+#[must_use = "the machine is off only while the guard lives"]
+pub(crate) struct MachineOffHere(bool);
+
+#[cfg(test)]
+impl Drop for MachineOffHere {
+    fn drop(&mut self) {
+        OFF_ON_THIS_THREAD.with(|off| off.set(self.0));
+    }
 }
 
 /// Turn the machine on or off ([`super::set_call_machine`]).
@@ -4757,11 +4851,17 @@ pub(super) fn set_collected_entries(entries: usize) {
 #[cfg(feature = "std")]
 static OBSERVER: std::sync::Mutex<Option<fn(CallMachineEvent)>> = std::sync::Mutex::new(None);
 
+/// Whether an observer is installed: [`note`] takes [`OBSERVER`]'s lock only then, since an
+/// in-process caller that installs none decides once per call (#8315).
+#[cfg(feature = "std")]
+static OBSERVED: AtomicBool = AtomicBool::new(false);
+
 /// Install `observer` ([`super::observe_call_machine`]).
 #[cfg(feature = "std")]
 pub(super) fn set_observer(observer: Option<fn(CallMachineEvent)>) {
     if let Ok(mut slot) = OBSERVER.lock() {
         *slot = observer;
+        OBSERVED.store(observer.is_some(), Ordering::Relaxed);
     }
 }
 
@@ -4786,7 +4886,29 @@ pub(super) fn decide(program: &Expr) -> Option<Compiled> {
 #[cold]
 #[inline(never)]
 pub(super) fn decide_in(program: &Expr, mode: EvalTag) -> Option<Compiled> {
-    let code = if wanted(program, mode) {
+    decide_if(program, mode, wanted(program, mode))
+}
+
+/// [`decide`] for a program whose walk noted `wants` ([`Wants`], #8315): [`wanted`]'s two walks
+/// run only for what the program holds, and a program that holds neither is declined at once.
+pub(super) fn decide_noted(program: &Expr, wants: Wants) -> Option<Compiled> {
+    if !wants.defs && !wants.chains {
+        note(CallMachineEvent::Declined);
+        return None;
+    }
+    decide_if(
+        program,
+        EvalTag::Jq,
+        (wants.defs && self_recursive(program))
+            || (wants.chains && reads_alternation_slot(program)),
+    )
+}
+
+/// [`decide_in`], `wanted` already asked.
+#[cold]
+#[inline(never)]
+fn decide_if(program: &Expr, mode: EvalTag, wanted: bool) -> Option<Compiled> {
+    let code = if wanted {
         with_prelude(|prelude| compile::compile(&Interp::in_mode(prelude, mode), program).ok())
     } else {
         None
@@ -4807,8 +4929,10 @@ pub(super) fn decide_in(program: &Expr, mode: EvalTag) -> Option<Compiled> {
 /// Tell the observer, if one is installed, of a decision, a compilation or a run over a document.
 pub(super) fn note(event: CallMachineEvent) {
     #[cfg(feature = "std")]
-    if let Some(observer) = OBSERVER.lock().ok().and_then(|slot| *slot) {
-        observer(event);
+    if OBSERVED.load(Ordering::Relaxed) {
+        if let Some(observer) = OBSERVER.lock().ok().and_then(|slot| *slot) {
+            observer(event);
+        }
     }
     #[cfg(not(feature = "std"))]
     let _ = event;

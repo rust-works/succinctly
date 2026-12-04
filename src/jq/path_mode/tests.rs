@@ -3525,7 +3525,6 @@ fn route_takes_programs_that_observe_label_values_7719() {
         "[label $f | [1] as [$x] ?// $x | $x, break $f]",
         ".[] |= (. as [$x] ?// $x | $x)",
         ".[] |= select((. as [$x] ?// $x | $x) != null)",
-        "walk(select((. as [$x] ?// $x | $x) != null))",
         // A `while` with a `?//` that no label-entering builtin consumes.
         "[while(. as [$x] ?// $x | $x; .)] | length",
         "first(.[] as [$x] | $x)",
@@ -3538,6 +3537,11 @@ fn route_takes_programs_that_observe_label_values_7719() {
             "{filter} keeps the shipped route"
         );
     }
+    // `walk`'s definition is recursive, so the call machine, on by default in the library since
+    // #8315, takes this one (jq 1.7.1: `[1,[2]] | walk(...)` is `[1,[2]]`); it kept the shipped
+    // route while the library's default was off.
+    let expr = parse("walk(select((. as [$x] ?// $x | $x) != null))").expect("parses");
+    assert!(matches!(route(&expr), Route::Interpreter));
 }
 
 /// #7880: whether a run spells `__jq` is noted from the program as written, and from an

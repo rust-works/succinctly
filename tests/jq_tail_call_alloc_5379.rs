@@ -87,6 +87,16 @@ impl Drop for Window {
     }
 }
 
+/// Every test here measures the shipped evaluators' tail loop (#5379), so each turns the call
+/// machine off first: it is on by default in the library since #8315, and the switch is
+/// process-wide, so the tests of this binary must agree on it, which they do. The machine has its
+/// own tail jump (ADR-0032), but a body that declares a `def` (`def f: def g: f; ...`) keeps a
+/// frame per round on it, as it does in jq 1.7.1 (peak RSS 13 MB at 100,000 levels, 78 MB at
+/// 1,000,000, 153 MB at 3,000,000), where the shipped loop holds none.
+fn shipped_route() {
+    succinctly::jq::set_call_machine(false);
+}
+
 /// The most bytes `run` held live at once on this thread, and what it returned.
 /// Memory the window frees that it did not allocate only lowers the figure.
 fn peak_live<R>(run: impl FnOnce() -> R) -> (i64, R) {
@@ -193,6 +203,7 @@ fn assert_flat(route: &str, program: Program, measure: fn(&str) -> (i64, i64)) {
 
 #[test]
 fn a_tail_loop_holds_no_memory_per_round_5379() {
+    shipped_route();
     let shapes: [(&str, Program); 5] = [
         ("if/pipe", |n| {
             format!("def f: if . < {n} then . + 1 | f else . end; 0 | f")
@@ -222,6 +233,7 @@ fn a_tail_loop_holds_no_memory_per_round_5379() {
 /// a node and its cursor rather than a built value.
 #[test]
 fn a_tail_loop_over_a_document_node_holds_no_memory_per_round_5379() {
+    shipped_route();
     let shapes: [(&str, Program); 2] = [
         ("if/pipe", |n| {
             format!("def f: if . < {n} then . + 1 | f else . end; f")
@@ -248,6 +260,7 @@ fn a_tail_loop_over_a_document_node_holds_no_memory_per_round_5379() {
 /// call's tree when it returns: a first reach is simply not kept (#5422, see `retention_scope`).
 #[test]
 fn a_non_tail_call_in_a_loop_body_is_not_kept_5379() {
+    shipped_route();
     let program = "def fib(n): if n < 2 then n else fib(n - 1) + fib(n - 2) end; \
                    def f: if . < 5 then . + (fib(18) * 0) + 1 | f else . end; 0 | f";
     let (answer, peak) = streaming(program);
@@ -295,6 +308,7 @@ fn retained_after_first_run(query: &str) -> (i64, i64) {
 /// and nothing near a kept level of the tree.
 #[test]
 fn a_call_tree_evaluated_once_is_not_retained_5422() {
+    shipped_route();
     let program = "def fib(n): if n < 2 then n else fib(n - 1) + fib(n - 2) end; fib(14)";
     let (answer, retained) = retained_after_first_run(program);
     assert_eq!(answer, 377);

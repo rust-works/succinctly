@@ -1582,6 +1582,80 @@ fn the_input_builtins_run_on_the_machine_as_jq_reads_7977() {
     }
 }
 
+/// #8315: an unpinned call compiles the program once. [`route`] hands the code it decided to the
+/// same call's [`machine_for`] (`path_mode::JUST_DECIDED`), which takes it out; nothing is kept
+/// for a later call, so the next one compiles afresh, a program the router did not just decide is
+/// compiled for itself, and a route that declines leaves nothing behind.
+#[cfg(feature = "std")]
+#[test]
+fn an_unpinned_call_compiles_its_program_once_8315() {
+    let left = || super::super::JUST_DECIDED.with(|slot| slot.borrow().is_some());
+    let taken = program("def f($n): if $n == 0 then 0 else f($n - 1) end; f(1)");
+    assert!(matches!(route(&taken), Route::Interpreter));
+    assert!(left(), "the route leaves its code for the run");
+    let code = machine_for(&taken).expect("taken");
+    assert!(!left(), "the run takes it out");
+    let again = machine_for(&taken).expect("taken");
+    assert!(!Rc::ptr_eq(&code, &again), "a later call compiles afresh");
+    // The code is only ever its own program's.
+    let other = program("def g($n): if $n == 0 then 1 else g($n - 1) end; g(1)");
+    assert!(matches!(route(&other), Route::Interpreter));
+    assert!(machine_for(&taken).is_some());
+    assert!(!left(), "another program's code is dropped, not handed on");
+    // Declined: by the router's rule (a `def` that does not recurse), and with no `def` at all.
+    assert!(matches!(route(&taken), Route::Interpreter));
+    for declined in ["def inc: . + 1; [1, 2] | map(inc)", "[1, 2] | map(. + 1)"] {
+        assert!(
+            matches!(route(&program(declined)), Route::Shipped),
+            "{declined}"
+        );
+        assert!(!left(), "{declined}: nothing left behind");
+    }
+}
+
+/// #8315: code left in the slot by a call whose run never asked for it (an error between its
+/// route and its run, say) is never handed to a later program, even one at the same address, and
+/// even when the machine is switched on between that program's route and its run: every unpinned
+/// route empties the slot first, whatever it decides.
+#[cfg(feature = "std")]
+#[test]
+fn stale_handed_code_is_never_taken_by_a_later_program_8315() {
+    let left = || super::super::JUST_DECIDED.with(|slot| slot.borrow().is_some());
+    let taken = program("def f($n): if $n == 0 then 0 else f($n - 1) end; f(1)");
+    let later = program(". as [$a] | $a");
+    // What a call whose run never came would leave, keyed by the later program's address, as if
+    // that program had been built where the earlier one was freed.
+    let stale = machine_for(&taken).expect("taken");
+    super::super::JUST_DECIDED.with(|slot| {
+        *slot.borrow_mut() = Some((core::ptr::addr_of!(later) as usize, stale));
+    });
+    super::super::HANDED.with(|handed| handed.set(true));
+    {
+        let _off = machine_off_here();
+        let _ = route(&later);
+    }
+    assert!(!left(), "the route emptied the slot, with the machine off");
+    assert!(
+        machine_for(&later).is_none(),
+        "the later program is given no code of another's"
+    );
+}
+
+/// #8315: an entry's scope empties the slot when the entry returns, so code a route left for a run
+/// the entry never reached is not held after the call.
+#[cfg(feature = "std")]
+#[test]
+fn an_entrys_scope_drops_code_its_run_never_took_8315() {
+    let left = || super::super::JUST_DECIDED.with(|slot| slot.borrow().is_some());
+    let taken = program("def f($n): if $n == 0 then 0 else f($n - 1) end; f(1)");
+    {
+        let _scope = super::super::handed_scope();
+        assert!(matches!(route(&taken), Route::Interpreter));
+        assert!(left(), "the route leaves its code for the run");
+    }
+    assert!(!left(), "the scope dropped it");
+}
+
 /// #7977 step 5: a pinned program is decided and compiled once, as its route is pinned, and every
 /// document of the run runs that code; the pin frees it. A program that is not pinned is decided
 /// per call, and a pinned program the machine declined is not decided again. `no_std` pins
@@ -1590,7 +1664,7 @@ fn the_input_builtins_run_on_the_machine_as_jq_reads_7977() {
 #[test]
 fn a_pinned_program_keeps_its_code_for_the_run_7977() {
     let taken = program("def f($n): if $n == 0 then 0 else f($n - 1) + 1 end; f(10)");
-    let pin = super::super::pin(&taken, &Route::Interpreter, decide(&taken));
+    let pin = super::super::pin(&taken, &Route::Interpreter, decide(&taken).map(Rc::new));
     assert!(matches!(route(&taken), Route::Interpreter));
     let first = machine_for(&taken).expect("pinned with its code");
     for _ in 0..3 {
@@ -1818,10 +1892,10 @@ fn one_compilation_answers_every_document_7977() {
 }
 
 #[test]
-fn the_machine_is_off_until_a_caller_turns_it_on_7977() {
-    // The process-wide flag, read without changing it: no test turns it on, so another test
+fn the_machine_is_on_unless_a_caller_turns_it_off_8315() {
+    // The process-wide flag, read without changing it: no test turns it off, so another test
     // running at the same time cannot see it move.
-    assert!(!switched_on());
+    assert!(switched_on());
 }
 
 #[test]
