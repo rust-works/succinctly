@@ -15,6 +15,7 @@
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use succinctly::jq::eval_generic::{eval_with_cursor_using, GenericResult};
+#[cfg(feature = "std")]
 use succinctly::jq::path_mode::pin_route;
 use succinctly::jq::{
     eval, eval_full, eval_lenient, eval_owned_with_file_index, parse, set_call_machine, Expr,
@@ -152,6 +153,7 @@ fn eval_lenient_starts_at_zero_8320() {
 /// A run whose program is pinned, which is what `succinctly jq` does, counts across its calls as
 /// jq counts across its inputs (`echo '1 2 3' | jq -c ...` is 0, 1, 2), and a call made after
 /// the pin is dropped starts again at 0.
+#[cfg(feature = "std")]
 #[test]
 fn a_pinned_run_counts_across_its_documents_and_ends_with_its_pin_8320() {
     let _switch = switch();
