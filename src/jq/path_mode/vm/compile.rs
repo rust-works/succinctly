@@ -3618,13 +3618,15 @@ impl<'e> Compiler<'_, 'e> {
             }
             // `paths` whose outputs are not collected (#8357): one native leaf the machine walks
             // over its input a path at a time ([`LeafCode::walks`]), as the prelude's
-            // `path(..) | select(length > 0)` streams them, without its interpreted steps. Over a
-            // node in a program with an extension it runs on the shipped evaluator instead
-            // ([`LeafCode::path`]), as every native leaf there does (#8314).
-            Expr::Builtin(Builtin::Paths) if !self.paths => {
+            // `path(..) | select(length > 0)` streams them, without its interpreted steps. Not in
+            // a program with an extension: every native leaf there runs on the shipped evaluator
+            // over the node ([`LeafCode::path`], #8314), which would build every path before the
+            // first is used (#8248), so there it runs the prelude's body, as before.
+            Expr::Builtin(Builtin::Paths) if !self.paths && !self.extensions => {
                 self.leaf_code(e, true)?;
                 if let Some(leaf) = self.code.leaves.last_mut() {
-                    leaf.walks = !leaf.path;
+                    debug_assert!(!leaf.path, "a walking `paths` leaf runs over the node");
+                    leaf.walks = true;
                 }
             }
             Expr::Builtin(b) if self.native_builtin(b) => {

@@ -3837,6 +3837,40 @@ fn a_path_walk_with_no_end_is_refused_however_it_is_held_8269() {
     }
 }
 
+/// A walking `paths` leaf (#8357) charges its paths past the 64th key as a `path(f)` does (#8269):
+/// a program that holds them is refused by the walk's charge, as the prelude's `path(..)` was,
+/// and one that holds only what it builds from each (its length) answers as jq 1.7.1 does
+/// (`/usr/bin/jq -nc`: 45150 at 300 levels).
+#[test]
+fn a_walking_paths_leaf_charges_the_paths_it_outputs_8357() {
+    let limits = Limits {
+        collected: 10_000,
+        ..SHIPPED
+    };
+    const DEEP: &str = "def r: if false then r else . end; reduce range(300) as $i (0; [.])";
+    for held in [
+        "[paths | select(length > 0)] | length",
+        "[paths | [.]] | length",
+        "[paths as $p | $p] | length",
+    ] {
+        let filter = format!("{DEEP} | {held}");
+        let capped = probed(limits, 512 << 20, 0, 1 << 20);
+        let (result, by_walk) = walk_answer(capped, &filter);
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|e| e.contains("memory limit exceeded")),
+            "{filter}: {result:?}"
+        );
+        assert!(
+            by_walk,
+            "{filter}: refused by the memory limit, not the walk"
+        );
+    }
+    let filter = format!("{DEEP} | [paths | length] | add");
+    assert_eq!(machine_within(limits, &filter), ok(&["45150"]), "{filter}");
+}
+
 /// The walk's charge falls where its keys say, per `path(f)`: [`WALK`]'s 200 paths wrapped
 /// answer within a bound of exactly their keys past the 64th and are refused within one less (the
 /// walk is checked when its keys pass the bound), and ten walks in a row each answer within it,
@@ -4888,6 +4922,10 @@ fn a_path_generator_is_a_native_leaf_only_where_collected_8248() {
             code.leaves.iter().any(|leaf| leaf.walks)
         });
         assert_eq!(walking, walks, "{filter}");
+        // And the run walks: no leaf buffered the uncollected `paths`.
+        let before = paths_walked();
+        machine(&filter);
+        assert_eq!(paths_walked() > before, walks, "{filter}");
     }
 }
 
@@ -5754,6 +5792,10 @@ fn fast_answers() -> usize {
     FAST_ANSWERS.with(core::cell::Cell::get)
 }
 
+fn paths_walked() -> usize {
+    PATHS_WALKED.with(core::cell::Cell::get)
+}
+
 /// `filter` on the machine with the leaves of a cheap shape answering ([`compile::FastLeaf`]) or
 /// all left to the interpreter, and how many leaves answered fast.
 fn machine_fast(filter: &str, fast: bool) -> (Answer, usize) {
@@ -6214,6 +6256,56 @@ fn transpose_and_contains_of_a_value_answer_without_the_bridge_8356() {
         let (generic, answered) = machine_fast(&filter, false);
         assert_eq!(generic, want, "{filter} without the fast leaves");
         assert_eq!(answered, 0, "{filter}");
+    }
+}
+
+/// The walk builds a path only when its consumer asks for one (#8357): `first(paths)` builds one,
+/// `limit(3; paths)` three, and a walk over a value nested a million levels deep answers its first
+/// path, where a leaf that buffers every path (the bridge's `collect_paths`) refuses past 384
+/// levels. The first three outputs were captured from `/usr/bin/jq` 1.7.1; on the deep value jq
+/// 1.7.1 segfaults (exit 139), as `limitations.md` records.
+#[test]
+fn the_path_walk_builds_only_the_paths_taken_8357() {
+    const R: &str = "def r: if false then r else . end; ";
+    for (filter, want, built) in [
+        ("[range(1000)] | first(paths)", &["[0]"][..], 1),
+        ("[range(1000)] | [limit(3; paths)]", &["[[0],[1],[2]]"], 3),
+        (
+            r#"{"a":[{"b":1}],"c":2} | first(paths | select(length == 3))"#,
+            &[r#"["a",0,"b"]"#],
+            3,
+        ),
+        (
+            "reduce range(1000000) as $i (0; [.]) | first(paths)",
+            &["[0]"],
+            1,
+        ),
+    ] {
+        let filter = format!("{R}{filter}");
+        let before = paths_walked();
+        assert_eq!(machine(&filter), ok(want), "{filter}");
+        assert_eq!(paths_walked() - before, built, "{filter}");
+    }
+}
+
+/// In a program with an extension every native leaf runs on the shipped evaluator over the node
+/// (#8314), which builds every path before the first is used, so an uncollected `paths` there is
+/// no leaf at all: it runs the prelude's body (#8357's review).
+#[test]
+fn paths_with_an_extension_is_no_buffering_leaf_8357() {
+    let filter = "def r: if false then r else . end; [1,[2]] | first(paths), (.[0] | line)";
+    let leaves = with_prelude(|prelude| {
+        let it = Interp::new(prelude);
+        compile::compile(&it, &program(filter)).map(|code| {
+            code.leaves
+                .iter()
+                .filter(|leaf| matches!(leaf.expr, Expr::Builtin(Builtin::Paths)))
+                .count()
+        })
+    });
+    // The machine declines such a program today; were it to take it, `paths` is no leaf.
+    if let Ok(paths_leaves) = leaves {
+        assert_eq!(paths_leaves, 0, "{filter}");
     }
 }
 

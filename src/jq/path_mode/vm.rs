@@ -687,7 +687,14 @@ enum Slot<V = OwnedValue> {
 /// do not restore a slot of `f`'s caller, so the charge is the whole walk's.
 struct Walk {
     outer: Reg,
-    /// The keys past [`FREE_ENTRIES`] of each path `f` has output.
+    charge: WalkCharge,
+}
+
+/// What a path walk's outputs have been charged ([`Vm::charge_walk`], #8269): a `path(f)`'s
+/// ([`Walk`]) or a walking `paths` leaf's ([`PathWalk`], #8357).
+#[derive(Default)]
+pub(super) struct WalkCharge {
+    /// The keys past [`FREE_ENTRIES`] of each path the walk has output.
     keys: usize,
     /// The `keys` past which the next sample is taken.
     next: usize,
@@ -697,6 +704,77 @@ struct Walk {
     /// stands for: the path itself while something but the sample holds it, `None` once nothing
     /// else does (it was dropped then, and nothing can hold it again).
     samples: Vec<(Option<OwnedValue>, usize)>,
+}
+
+/// What [`WalkCharge::charge`] did with a path.
+pub(super) enum Charged {
+    /// Nothing more to do: no sample was due.
+    Quiet,
+    /// It took a sample of the path, its elements' address and length.
+    Sampled((usize, usize)),
+    /// The walk holds more than the bound.
+    Refused,
+    /// A sample found no memory.
+    NoRoom,
+}
+
+impl WalkCharge {
+    /// Charge `path`, of `keys` keys past the 64th, against `bound` ([`Vm::charge_walk`]).
+    fn charge(&mut self, bound: usize, keys: usize, path: &OwnedValue) -> Charged {
+        if self.step == 0 {
+            self.step = (bound / WALK_SAMPLES).max(1);
+        }
+        let before = self.keys;
+        self.keys = self.keys.saturating_add(keys);
+        let crossed = before <= bound && self.keys > bound;
+        if self.keys <= self.next && !crossed {
+            return Charged::Quiet;
+        }
+        // The steps this path stands for, at least one.
+        let steps = (self.keys.saturating_sub(self.next) / self.step).max(1);
+        self.next = self.keys.saturating_add(self.step);
+        let (mut held, mut total, mut kept, mut heaviest) = (0usize, 0usize, 0usize, 0usize);
+        for (sample, weight) in &mut self.samples {
+            if let Some(OwnedValue::Array(items)) = sample {
+                if items.handles() > 1 {
+                    held = held.saturating_add(*weight);
+                    kept += 1;
+                    heaviest = heaviest.max(*weight);
+                } else {
+                    *sample = None;
+                }
+            }
+            total = total.saturating_add(*weight);
+        }
+        if self.samples.len() >= 2 * WALK_SAMPLES {
+            // Every other sample, with as many keys between two.
+            let mut i = 0;
+            self.samples.retain(|_| {
+                i += 1;
+                i % 2 == 0
+            });
+            self.step = self.step.saturating_mul(2);
+        }
+        if self.samples.try_reserve(1).is_err() {
+            return Charged::NoRoom;
+        }
+        self.samples.push((Some(path.clone()), steps));
+        let charged = self.keys;
+        // `held / total` of the walk's keys, the heaviest held sample counted in neither, so that one
+        // held path (the last, kept by a fold) is never a share of the keys.
+        let (held, total) = (held - heaviest, total - heaviest);
+        if charged > bound
+            && kept >= 2
+            && (held as u128) * (charged as u128) > (bound as u128) * (total as u128)
+        {
+            return Charged::Refused;
+        }
+        match path {
+            OwnedValue::Array(items) => Charged::Sampled((items.as_ptr() as usize, items.len())),
+            // patchcov: coverage tolerate-line reason="unreachable: a walk's output is a path, an array"
+            _ => Charged::Quiet,
+        }
+    }
 }
 
 /// A value the machine holds (#7977 step 9): an [`OwnedValue`] on a run over an owned input, or a
@@ -1384,6 +1462,10 @@ pub(super) struct PathWalk {
     stack: Vec<(OwnedValue, usize)>,
     /// The keys from the input to the container on top of `stack`.
     path: Vec<OwnedValue>,
+    /// What its paths past 64 keys have been charged, as a `path(f)`'s are (#8269): a program
+    /// that holds them (`[paths | select(length > 0)]` of a value nested past millions of keys
+    /// in all) is refused past [`Limits::collected`], as the prelude's `path(..)` was.
+    charge: WalkCharge,
 }
 
 impl PathWalk {
@@ -1391,6 +1473,7 @@ impl PathWalk {
         let mut walk = Self {
             stack: alloc::vec![(input, 0)],
             path: Vec::new(),
+            charge: WalkCharge::default(),
         };
         walk.settle();
         walk
@@ -1424,7 +1507,7 @@ impl PathWalk {
             OwnedValue::Array(items) => (OwnedValue::Int(i as i64), items[i].clone()),
             OwnedValue::Object(map) => {
                 let (key, node) = &map.iter_stored().as_slice()[i];
-                let mut key = OwnedValue::String(SharableString::from(key.as_str()));
+                let mut key = OwnedValue::String(key.clone().into());
                 if super::super::eval::has_children(node) {
                     super::super::eval::share_path_component(&mut key);
                 }
@@ -3314,10 +3397,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         let outer = core::mem::replace(&mut self.reg, inner);
         *self.slot(0, s) = Slot::Reg(Box::new(Walk {
             outer,
-            keys: 0,
-            next: 0,
-            step: 0,
-            samples: Vec::new(),
+            charge: WalkCharge::default(),
         }));
         Ok(())
     }
@@ -3378,62 +3458,28 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             // patchcov: coverage tolerate-line reason="unreachable: PATH_END runs only after its own PATH_BEGIN stored the walk"
             return Ok(());
         };
-        if walk.step == 0 {
-            walk.step = (bound / WALK_SAMPLES).max(1);
-        }
-        let before = walk.keys;
-        walk.keys = walk.keys.saturating_add(keys);
-        let crossed = before <= bound && walk.keys > bound;
-        if walk.keys <= walk.next && !crossed {
-            return Ok(());
-        }
-        // The steps this path stands for, at least one.
-        let steps = (walk.keys.saturating_sub(walk.next) / walk.step).max(1);
-        walk.next = walk.keys.saturating_add(walk.step);
-        let (mut held, mut total, mut kept, mut heaviest) = (0usize, 0usize, 0usize, 0usize);
-        for (sample, weight) in &mut walk.samples {
-            if let Some(OwnedValue::Array(items)) = sample {
-                if items.handles() > 1 {
-                    held = held.saturating_add(*weight);
-                    kept += 1;
-                    heaviest = heaviest.max(*weight);
-                } else {
-                    *sample = None;
+        let charged = walk.charge.charge(bound, keys, path);
+        self.charged_walk(charged)
+    }
+
+    /// What [`WalkCharge::charge`] answered: the sample it took is the last
+    /// ([`Self::last_sample`]); a walk past the bound is refused as past the memory limit.
+    fn charged_walk(&mut self, charged: Charged) -> Result<(), Raise> {
+        match charged {
+            Charged::Quiet => Ok(()),
+            Charged::Sampled(last) => {
+                self.last_sample = last;
+                Ok(())
+            }
+            Charged::Refused => {
+                #[cfg(test)]
+                {
+                    self.walk_refused = true;
                 }
+                Err(memory_refusal())
             }
-            total = total.saturating_add(*weight);
+            Charged::NoRoom => Err(memory_refusal()),
         }
-        if walk.samples.len() >= 2 * WALK_SAMPLES {
-            // Every other sample, with as many keys between two.
-            let mut i = 0;
-            walk.samples.retain(|_| {
-                i += 1;
-                i % 2 == 0
-            });
-            walk.step = walk.step.saturating_mul(2);
-        }
-        if walk.samples.try_reserve(1).is_err() {
-            return Err(memory_refusal());
-        }
-        walk.samples.push((Some(path.clone()), steps));
-        let charged = walk.keys;
-        if let OwnedValue::Array(items) = path {
-            self.last_sample = (items.as_ptr() as usize, items.len());
-        }
-        // `held / total` of the walk's keys, the heaviest held sample counted in neither, so that one
-        // held path (the last, kept by a fold) is never a share of the keys.
-        let (held, total) = (held - heaviest, total - heaviest);
-        if charged > bound
-            && kept >= 2
-            && (held as u128) * (charged as u128) > (bound as u128) * (total as u128)
-        {
-            #[cfg(test)]
-            {
-                self.walk_refused = true;
-            }
-            return Err(memory_refusal());
-        }
-        Ok(())
     }
 
     /// An output of the frame at `top`, charged to its loop, or to its owner's.
@@ -4082,6 +4128,36 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         // patchcov: coverage end
     }
 
+    /// The next output of `paths` (#8357) from `walk`, with a fork point that resumes the walk
+    /// when more remain; `Flow::Back` when none does. Each path is built as the shipped `paths`
+    /// builds it (`collect_paths`), and given storage of its own as a native leaf's outputs are
+    /// ([`promote_native`]).
+    fn walk_paths(&mut self, mut walk: Box<PathWalk>, resume: usize) -> Result<Flow, Raise> {
+        let Some(mut path) = walk.next() else {
+            return Ok(Flow::Back);
+        };
+        #[cfg(test)]
+        PATHS_WALKED.with(|n| n.set(n.get() + 1));
+        if self.code.identities {
+            promote_native(&mut path, self.it.key_ids.get());
+        }
+        self.check_leaf(&path)?;
+        // A path past 64 keys is charged as `PATH_END` charges a `path(f)`'s ([`Self::charge_walk`]).
+        if let OwnedValue::Array(items) = &path {
+            if items.len() > FREE_ENTRIES {
+                let charged =
+                    walk.charge
+                        .charge(self.limits.collected, items.len() - FREE_ENTRIES, &path);
+                self.charged_walk(charged)?;
+            }
+        }
+        if walk.more() {
+            self.fork(Kind::Paths { walk, resume })?;
+        }
+        self.push_owned(path)?;
+        Ok(Flow::Next(resume))
+    }
+
     /// [`Self::leaf`] while the register tracks a path (#7977 step 8): the leaf runs from the
     /// register, and each output carries the register it left, which the machine takes up with
     /// it. A register that does not track goes through a leaf unchanged (`Interp` moves only one
@@ -4092,25 +4168,6 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
     /// backstop (#8248).
     #[cold]
     #[inline(never)]
-    /// The next output of `paths` (#8357) from `walk`, with a fork point that resumes the walk
-    /// when more remain; `Flow::Back` when none does. Each path is built as the shipped `paths`
-    /// builds it (`collect_paths`), and given storage of its own as a native leaf's outputs are
-    /// ([`promote_native`]).
-    fn walk_paths(&mut self, mut walk: Box<PathWalk>, resume: usize) -> Result<Flow, Raise> {
-        let Some(mut path) = walk.next() else {
-            return Ok(Flow::Back);
-        };
-        if self.code.identities {
-            promote_native(&mut path, self.it.key_ids.get());
-        }
-        self.check_leaf(&path)?;
-        if walk.more() {
-            self.fork(Kind::Paths { walk, resume })?;
-        }
-        self.push_owned(path)?;
-        Ok(Flow::Next(resume))
-    }
-
     fn tracked_leaf(&mut self, k: u32, pc: usize) -> Result<Flow, Raise> {
         let code = self.code;
         let leaf = &code.leaves[k as usize];
@@ -5316,6 +5373,9 @@ std::thread_local! {
     /// Whether the compiler leaves every leaf to the general path on this thread, so that a test
     /// can ask that no answer changes ([`compile::fast_leaf`]).
     static NO_FAST_LEAVES: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    /// The paths a walking `paths` leaf built on this thread ([`Vm::walk_paths`]), for the tests
+    /// of #8357 that the walk builds a path only when its consumer asks for one.
+    static PATHS_WALKED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

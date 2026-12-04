@@ -196,3 +196,14 @@ fn first_paths_stops_the_walk_8357() -> Result<()> {
     assert_eq!((out.as_str(), err.as_str(), exit), ("[0]\n3\n", "", 0));
     Ok(())
 }
+
+/// Over a value nested a million levels deep, the walk answers its first path, where a leaf that
+/// built every path first refuses past 384 levels (the shipped route's `nesting depth exceeds
+/// limit of the native stack`) and jq 1.7.1 segfaults (exit 139), as `limitations.md` records.
+#[test]
+fn first_paths_of_a_deep_value_answers_8357() -> Result<()> {
+    let program = format!("{DEF}reduce range(1000000) as $i (0; [.]) | first(paths)");
+    let (out, err, exit) = run_jq_full(&["-nc", &program], None)?;
+    assert_eq!((out.as_str(), err.as_str(), exit), ("[0]\n", "", 0));
+    Ok(())
+}
