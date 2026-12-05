@@ -84,6 +84,23 @@ const ROWS: &[(&str, &str)] = &[
         r#"[limit(1; [.a, .b] | ((.[0] | .[], ("B" | stderr)) | .))]"#,
         "[1]",
     ),
+    // A parenthesised stage headed by `.` over a lazy sequence streams the rest of its chain.
+    (r#"[first([.[]] | (. | .[0][], ("B"|stderr)))]"#, "[1]"),
+    (
+        "[first([.[]] | (. | combinations(1000))) | length]",
+        "[1000]",
+    ),
+    ("isempty([.[]] | (. | combinations(1000)))", "false"),
+    (r#"[first([.[]] | ((.) | .[0][], ("B"|stderr)))]"#, "[1]"),
+    (
+        r#"[first([.[]] | (. | (. | .[0][], ("B"|stderr))))]"#,
+        "[1]",
+    ),
+    (
+        r#"[label $o | [.[]] | (. | .[0][], ("B"|stderr)) | ., break $o]"#,
+        "[1]",
+    ),
+    (r#"[limit(1; [.[]] | (. | .[0][], ("B"|stderr)))]"#, "[1]"),
 ];
 
 fn expect(
@@ -151,6 +168,22 @@ fn a_generator_after_a_lazy_value_stops_with_its_consumer_8305() -> Result<()> {
                 )?;
             }
         }
+    }
+    Ok(())
+}
+
+/// A `debug` past the stop is not reached: jq prints one `DEBUG` line, for the element `first`
+/// takes.
+#[test]
+fn a_debug_after_a_parenthesised_identity_head_runs_once_8305() -> Result<()> {
+    let program = "[first([.[]] | (. | .[0][] | debug))]";
+    for program in [program.to_string(), format!("{DEF}{program}")] {
+        let args = ["-c", program.as_str()];
+        assert_eq!(
+            run_jq_full(&args, Some(INPUT))?,
+            ("[1]\n".to_string(), "[\"DEBUG:\",1]\n".to_string(), 0),
+            "{program}"
+        );
     }
     Ok(())
 }

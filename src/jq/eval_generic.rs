@@ -17967,13 +17967,23 @@ fn fold_lazy_seq_stage<'e, S: EvalSemantics, V: DocumentValue>(
                     [only] => only.clone(),
                     many => Expr::Pipe(many.to_vec().into()),
                 };
+                // #8305: a stage that may answer more than once (`(. | .[0][], f)`,
+                // `(. | combinations(n))`) is handed back whole to the streaming caller, which
+                // runs it over the same materialized array; collected here, it ran to its end
+                // before `first`, `limit`, `isempty` or a `break` could stop it.
                 return match seq.materialize_atomic::<S>() {
-                    Ok(owned) => eval_each_owned_collect::<S, V>(
-                        &rest_expr,
-                        &owned,
-                        optional,
-                        Reentry::REBUILT,
-                    ),
+                    Ok(owned) => match handoff {
+                        Some(handoff) if stage_streams_past_lazy::<S>(expr) => {
+                            *handoff = Handoff::Owned(owned);
+                            GenericResult::None
+                        }
+                        _ => eval_each_owned_collect::<S, V>(
+                            &rest_expr,
+                            &owned,
+                            optional,
+                            Reentry::REBUILT,
+                        ),
+                    },
                     Err(Control::Error(e)) => GenericResult::Error(e),
                     Err(Control::Break(label)) => GenericResult::Break(label),
                     Err(Control::Halt(code)) => GenericResult::Halt(code),
