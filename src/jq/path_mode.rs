@@ -3596,10 +3596,16 @@ pub(crate) fn shared_value_code(program: &Expr) -> Option<SharedValueCode> {
     }
 }
 
-/// Note that the re-index bridge asked whether its value shares its parts
-/// ([`CallMachineEvent::BridgeAsked`]).
-pub(crate) fn note_bridge_asked() {
+/// Whether the re-index bridge may ask whether its value shares its parts, noting that it asked
+/// ([`CallMachineEvent::BridgeAsked`]) when it may: only while the machine is on, since only the
+/// machine runs a shared value. With it off the bridge writes as before, without the walk, and
+/// a shipped-evaluators-only run sees no machine event.
+pub(crate) fn bridge_may_ask() -> bool {
+    if !vm::switched_on() {
+        return false;
+    }
     vm::note(CallMachineEvent::BridgeAsked);
+    true
 }
 
 /// [`shared_value_code`]'s answer: code [`run_shared_value`] runs.

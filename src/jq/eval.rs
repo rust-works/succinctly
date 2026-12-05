@@ -16951,7 +16951,9 @@ fn owned_bridge<S: EvalSemantics>(
     let written = {
         let budget = BRIDGE_TEXT_BUDGET_SET.load(core::sync::atomic::Ordering::Relaxed);
         let mut over = |text: usize| {
-            super::path_mode::note_bridge_asked();
+            if !super::path_mode::bridge_may_ask() {
+                return Some(usize::MAX);
+            }
             let cap = if text > budget {
                 u64::MAX
             } else {
