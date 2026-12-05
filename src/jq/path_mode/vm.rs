@@ -2955,6 +2955,14 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                     return Ok(Flow::Next(*t));
                 }
             }
+            Insn::Kinds(kinds, t) => match self.data.top().as_owned() {
+                Some(v) => {
+                    if compile::kind_bit(v) & kinds == 0 {
+                        return Ok(Flow::Back);
+                    }
+                }
+                None => return Ok(Flow::Next(*t)),
+            },
             Insn::SetSlot(s, b) => *self.slot(0, *s) = Slot::Val(V::owned(OwnedValue::Bool(*b))),
             Insn::Backtrack => return Ok(Flow::Back),
             Insn::TryBegin(h) => {
