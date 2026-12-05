@@ -17581,6 +17581,36 @@ fn stream_collected_rest<S: EvalSemantics, V: DocumentValue>(
     })
 }
 
+/// A jq-mode `Partial` that reaches [`fold_pipe_stages_sink`] with `stages` still to run (#8389):
+/// each value of the prefix through the stages, streaming into `sink`, then `control`. A stop
+/// keeps `control` as `pending`, as [`drain_result_generic`] keeps it for a `Partial` it stops in.
+#[cold]
+#[inline(never)]
+fn stream_partial_through_rest<S: EvalSemantics, V: DocumentValue>(
+    prefix: Vec<OwnedValue>,
+    control: Control,
+    stages: &[Expr],
+    optional: bool,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    let mut rest = RestPipe::new(stages);
+    for value in prefix {
+        // #2642: a prefix value is a computed one, never document-backed.
+        match rest.run_owned::<S>(&value, optional, Reentry::REBUILT, &mut |o| {
+            sink.push(GenericItem::Owned(o))
+        }) {
+            Flow::Exhausted => {}
+            Flow::Stopped { pending: None } => {
+                return Flow::Stopped {
+                    pending: Some(control),
+                }
+            }
+            flow => return flow,
+        }
+    }
+    Flow::Escaped(control)
+}
+
 /// A chain whose head nests, flattened (#8305): its innermost head, and every stage after it in
 /// the order the chain runs them (`((.p | .[]) | .id)` is `.p` then `.[] | .id`).
 #[cold]
@@ -19298,6 +19328,23 @@ fn fold_pipe_stages_sink<S: EvalSemantics, V: DocumentValue>(
             // *that* stage. Pinned by
             // `test_first_over_lazy_prefix_applies_every_stage_1565`'s
             // `.[0,1]` row.
+            //
+            // #8389: but not a jq-mode `Partial`. A stage the lazy fold runs to its one output
+            // and then an error (`.[0] | (1, error("x"))`: [`answers_once`] lets an error after
+            // the output through) leaves its value and the error, and the stages after it have
+            // run on neither: they run streaming over the value, so a consumer that stops after
+            // its first output stops them too, as jq does. Folded eagerly, `first(... | (.,
+            // ("B" | stderr)))` printed a `B` jq never reaches. yq mode drops the prefix in the
+            // fold, as yq does.
+            GenericResult::Partial(vs, control) if S::TAG == EvalTag::Jq => {
+                return stream_partial_through_rest::<S, V>(
+                    vs,
+                    control,
+                    &stages[j..],
+                    optional,
+                    sink,
+                );
+            }
             other => {
                 return drain_result_generic(
                     fold_pipe_stages::<S, V>(other, &stages[j..], optional),
