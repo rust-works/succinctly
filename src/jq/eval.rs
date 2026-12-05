@@ -16799,16 +16799,31 @@ fn eval_each_owned_past_front_doors_in<S: EvalSemantics>(
     owned_bridge::<S>(expr, input, optional, reentry, sink)
 }
 
-/// The length of bridge text past which [`owned_bridge`] asks whether its value shares its parts
-/// (#7946). Below it nothing is asked, and the write pays one compare per container for the
-/// limit: a text this long is written and indexed in tens of milliseconds, where jq answers at
-/// once at most a few times faster, so there is little to win. Past it the question is one walk
-/// of the value's distinct nodes ([`OwnedValue::written_and_held_nodes`]), against a write and
-/// an index of at least this many bytes that it saves or the bridge pays anyway.
+/// The length of bridge text past which [`owned_bridge`] first asks whether its value shares its
+/// parts (#7946), with a walk capped at [`BRIDGE_PROBE_NODES`] distinct nodes. Below it nothing is
+/// asked, and the write pays one compare per container for the limit. A value built by sharing
+/// holds a handful of nodes for all its text, so the capped walk answers it at once, and the
+/// write it stops has cost no more than this many bytes of memory (a fold that builds the value
+/// step by step pays it once per step). A value that shares nothing pays the capped walk once,
+/// next to a write and an index of at least this many bytes.
+const BRIDGE_PROBE_TEXT: usize = 256 << 10;
+
+/// The most distinct nodes the walk at [`BRIDGE_PROBE_TEXT`] visits before it gives up and leaves
+/// the question to [`BRIDGE_TEXT_BUDGET`]: a few microseconds, small next to writing and indexing
+/// 256 KiB, and far more nodes than a value built by sharing holds (`[., .]` to depth 28 holds
+/// 29).
+const BRIDGE_PROBE_NODES: u64 = 4096;
+
+/// The length of bridge text past which [`owned_bridge`] asks again, with an uncapped walk of the
+/// value's distinct nodes ([`OwnedValue::written_and_held_nodes`]), for a value that holds more
+/// than [`BRIDGE_PROBE_NODES`] (#7946). A text this long is written and indexed in tens of
+/// milliseconds, so one walk is small next to it, and a value whose distinct nodes are that many
+/// and which still writes [`BRIDGE_SHARING_RATIO`] times them is rare enough that waiting this
+/// long costs little.
 const BRIDGE_TEXT_BUDGET: usize = 16 << 20;
 
 /// [`BRIDGE_TEXT_BUDGET`], unless a test or a fuzz run set another
-/// ([`super::path_mode::set_bridge_text_budget`]).
+/// ([`super::path_mode::set_bridge_text_budget`]); the probe asks at the smaller of the two.
 static BRIDGE_TEXT_BUDGET_SET: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(BRIDGE_TEXT_BUDGET);
 
@@ -16824,34 +16839,60 @@ pub(crate) fn set_bridge_text_budget(bytes: usize) {
 /// at depth 28), so 4x is far from the first and reached two levels into the second.
 const BRIDGE_SHARING_RATIO: u64 = 4;
 
-/// The call machine's code for running `expr` over `input` as it is held instead of through the
-/// bridge (#7946), once the bridge text of `input` has passed [`BRIDGE_TEXT_BUDGET`]: `input`
-/// shares its parts ([`BRIDGE_SHARING_RATIO`]) and the machine can run `expr` alone
-/// ([`super::path_mode::shared_value_code`]).
+/// [`shared_value_ask`]'s answer.
+enum SharedAsk {
+    /// Run this code over the value as it is held (boxed: the code is large, the other answers
+    /// empty).
+    Shared(Box<super::path_mode::SharedValueCode>),
+    /// The capped walk gave up: ask again, uncapped, at [`BRIDGE_TEXT_BUDGET`].
+    Later,
+    /// Write the value out: it does not share its parts, or the machine cannot run `expr` alone.
+    Never,
+}
+
+/// Whether [`owned_bridge`] runs `expr` over `input` as it is held instead of writing it out
+/// (#7946), asked once the bridge text of `input` has passed a limit: when `input` shares its
+/// parts ([`BRIDGE_SHARING_RATIO`]) by a walk of at most `cap` distinct nodes, and the machine can
+/// run `expr` alone ([`super::path_mode::shared_value_code`]).
 ///
-/// jq mode only, for a re-entry that rerooted nothing ([`Reentry::REBUILT`]) outside the embed
-/// table's scope, as the select door and the projection peel are, and never under `?`, whose
-/// suppression is the bridge's evaluator's.
+/// jq mode only, outside the embed table's scope, as the select door and the projection peel are,
+/// and never under `?`, whose suppression is the bridge's evaluator's.
+///
+/// Any re-entry, not only [`Reentry::REBUILT`]: what reaches the machine is `expr` as the bridge
+/// would run it, already rerooted ([`Reentry::reroot`]), and it is self-contained or refused. The
+/// evaluator substitutes every variable bound outside the stage into the expression before the
+/// stage runs ([`substitute_vars`] writes the value's literal), and what is left for a variable it
+/// cannot write as a literal is a `TrackedVar` marker, which [`super::path_mode::shared_value_code`]
+/// refuses, as it refuses a name that does not resolve inside `expr` itself. A fold's step, whose
+/// re-entry ([`Reentry::Proven`]) was proven once for the whole loop, therefore reaches it as a
+/// lone stage does, and that is where a fold that builds a shared value spends its time.
 #[cold]
 #[inline(never)]
-fn shared_value_code<S: EvalSemantics>(
+fn shared_value_ask<S: EvalSemantics>(
     expr: &Expr,
     input: &OwnedValue,
     optional: bool,
-    reentry: Reentry,
-) -> Option<super::path_mode::SharedValueCode> {
-    if S::TAG != EvalTag::Jq
-        || optional
-        || reentry != Reentry::REBUILT
-        || super::eval_generic::embed_table_active()
-    {
-        return None;
+    cap: u64,
+) -> SharedAsk {
+    if S::TAG != EvalTag::Jq || optional || super::eval_generic::embed_table_active() {
+        return SharedAsk::Never;
     }
-    let (written, held) = input.written_and_held_nodes()?;
+    let Some((written, held)) = input.written_and_held_nodes(cap) else {
+        // Past the cap, or past the depth the writer refuses at, where an uncapped walk gives up
+        // too.
+        return if cap == u64::MAX {
+            SharedAsk::Never
+        } else {
+            SharedAsk::Later
+        };
+    };
     if written / BRIDGE_SHARING_RATIO < held {
-        return None;
+        return SharedAsk::Never;
     }
-    super::path_mode::shared_value_code(expr)
+    match super::path_mode::shared_value_code(expr) {
+        Some(code) => SharedAsk::Shared(Box::new(code)),
+        None => SharedAsk::Never,
+    }
 }
 
 /// Run `code` over `input` as it is held, each output to `sink` (#7946): [`owned_bridge`]'s answer
@@ -16908,12 +16949,25 @@ fn owned_bridge<S: EvalSemantics>(
     // runs on the call machine as it is held, where the program lets it.
     let mut shared = None;
     let written = {
-        let mut over = || {
-            shared = shared_value_code::<S>(expr, input, optional, reentry);
-            shared.is_some()
+        let budget = BRIDGE_TEXT_BUDGET_SET.load(core::sync::atomic::Ordering::Relaxed);
+        let mut over = |text: usize| {
+            super::path_mode::note_bridge_asked();
+            let cap = if text > budget {
+                u64::MAX
+            } else {
+                BRIDGE_PROBE_NODES
+            };
+            match shared_value_ask::<S>(expr, input, optional, cap) {
+                SharedAsk::Shared(code) => {
+                    shared = Some(code);
+                    None
+                }
+                SharedAsk::Later => Some(budget),
+                SharedAsk::Never => Some(usize::MAX),
+            }
         };
-        let limit = BRIDGE_TEXT_BUDGET_SET.load(core::sync::atomic::Ordering::Relaxed);
-        input.reindexed_within::<S>(&mut ReindexBudget::new(limit, &mut over))
+        let probe = budget.min(BRIDGE_PROBE_TEXT);
+        input.reindexed_within::<S>(&mut ReindexBudget::new(probe, &mut over))
     };
     // Same round trip, and the same `to_json_for_reindex` reasoning (#561), as
     // `eval_owned_input`.

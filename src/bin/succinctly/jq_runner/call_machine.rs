@@ -206,6 +206,7 @@ fn event_line(event: CallMachineEvent) -> &'static str {
         CallMachineEvent::Switched => "switched",
         CallMachineEvent::GivenBack => "given-back",
         CallMachineEvent::SharedValue => "shared",
+        CallMachineEvent::BridgeAsked => "asked",
     }
 }
 
@@ -216,7 +217,8 @@ fn note_decision(event: CallMachineEvent) {
         CallMachineEvent::OverDocument
         | CallMachineEvent::Switched
         | CallMachineEvent::GivenBack
-        | CallMachineEvent::SharedValue => &DOCUMENT_LOG,
+        | CallMachineEvent::SharedValue
+        | CallMachineEvent::BridgeAsked => &DOCUMENT_LOG,
         _ => &DECISION_LOG,
     };
     let Some(path) = log.get() else {

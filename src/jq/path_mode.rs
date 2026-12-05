@@ -2122,6 +2122,10 @@ pub enum CallMachineEvent {
     /// The re-index bridge ran a part of a shipped-route program on the machine over a value
     /// that shares its parts, rather than write the value out (#7946, [`run_shared_value`]).
     SharedValue,
+    /// The re-index bridge's text passed a limit, and the bridge asked whether its value shares
+    /// its parts (#7946): once at 256 KiB with a capped walk, and again at 16 MiB for a value the
+    /// capped walk could not settle.
+    BridgeAsked,
 }
 
 /// While the call machine is on, have `observer` told of each routing decision and each
@@ -3590,6 +3594,12 @@ pub(crate) fn shared_value_code(program: &Expr) -> Option<SharedValueCode> {
         let _ = program;
         None
     }
+}
+
+/// Note that the re-index bridge asked whether its value shares its parts
+/// ([`CallMachineEvent::BridgeAsked`]).
+pub(crate) fn note_bridge_asked() {
+    vm::note(CallMachineEvent::BridgeAsked);
 }
 
 /// [`shared_value_code`]'s answer: code [`run_shared_value`] runs.

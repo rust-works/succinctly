@@ -5512,7 +5512,7 @@ impl OwnedValue {
     }
 
     /// [`to_json_for_reindex`](Self::to_json_for_reindex) within `budget` (#7946): `Ok(None)`
-    /// when the text passed the budget's limit and its `over` answered `true`, which stops the
+    /// when the text passed one of the budget's limits and its `over` answered `None`, which stops the
     /// write there.
     fn to_json_for_reindex_within<S: EvalSemantics>(
         &self,
@@ -5622,7 +5622,7 @@ impl OwnedValue {
             Self::NumberLiteral(_, literal) => out.push_str(literal),
             Self::Array(arr) => {
                 if out.len() > budget.limit {
-                    budget.passed()?;
+                    budget.passed(out.len())?;
                 }
                 out.push('[');
                 for (i, v) in arr.iter().enumerate() {
@@ -5635,7 +5635,7 @@ impl OwnedValue {
             }
             Self::Object(obj) => {
                 if out.len() > budget.limit {
-                    budget.passed()?;
+                    budget.passed(out.len())?;
                 }
                 out.push('{');
                 for (i, (k, v)) in obj.occurrences().enumerate() {
@@ -5777,7 +5777,7 @@ impl OwnedValue {
     }
 
     /// [`reindexed`](Self::reindexed) within `budget` (#7946): `Ok(None)`, and nothing indexed,
-    /// when the text passed the budget's limit and its `over` answered `true`.
+    /// when the text passed one of the budget's limits and its `over` answered `None`.
     pub(crate) fn reindexed_within<S: EvalSemantics>(
         &self,
         budget: &mut ReindexBudget<'_>,
@@ -5814,7 +5814,10 @@ impl OwnedValue {
     /// [`ObjectMapOf::storage_key`]); one only this tree holds cannot be met twice and is not
     /// remembered. An object's key is not a node here: the measure is a ratio, and keys only
     /// scale both sides alike. The written count saturates.
-    pub(crate) fn written_and_held_nodes(&self) -> Option<(u64, u64)> {
+    ///
+    /// `cap` bounds the walk: it gives up, `None`, once it has met more than `cap` distinct nodes,
+    /// so a large value that shares nothing costs at most `cap` visits however wide or deep it is.
+    pub(crate) fn written_and_held_nodes(&self, cap: u64) -> Option<(u64, u64)> {
         #[derive(PartialEq, Eq, PartialOrd, Ord)]
         enum Key {
             Array(usize, usize, usize),
@@ -5823,6 +5826,14 @@ impl OwnedValue {
         struct Walk {
             seen: alloc::collections::BTreeMap<Key, u64>,
             held: u64,
+            cap: u64,
+        }
+        impl Walk {
+            /// One more distinct node, or `None` past the cap.
+            fn hold(&mut self) -> Option<()> {
+                self.held += 1;
+                (self.held <= self.cap).then_some(())
+            }
         }
         fn walk(value: &OwnedValue, depth: usize, w: &mut Walk) -> Option<u64> {
             check_value_tree_depth(depth).ok()?;
@@ -5843,14 +5854,14 @@ impl OwnedValue {
                     &mut map.occurrences().map(|(_, v)| v),
                 ),
                 _ => {
-                    w.held += 1;
+                    w.hold()?;
                     return Some(1);
                 }
             };
             if let Some(written) = key.as_ref().and_then(|key| w.seen.get(key)) {
                 return Some(*written);
             }
-            w.held += 1;
+            w.hold()?;
             let mut written = 1u64;
             for child in children {
                 written = written.saturating_add(walk(child, depth + 1, w)?);
@@ -5863,6 +5874,7 @@ impl OwnedValue {
         let mut w = Walk {
             seen: alloc::collections::BTreeMap::new(),
             held: 0,
+            cap,
         };
         let written = walk(self, 0, &mut w)?;
         Some((written, w.held))
@@ -6008,11 +6020,12 @@ pub struct ReindexedDoc {
 /// A byte limit on [`OwnedValue::reindexed_within`]'s text (#7946), and what to do past it.
 ///
 /// Below `limit` the writer pays one compare per container. The first container written past it
-/// asks `over` once: `true` stops the write (the caller has a better route for a value that big),
-/// `false` lifts the limit and the write goes on as an unlimited one would.
+/// asks `over` with the text's length so far: `None` stops the write (the caller has a better
+/// route for this value), `Some(next)` moves the limit to `next` (`usize::MAX`: never ask again)
+/// and the write goes on.
 pub(crate) struct ReindexBudget<'a> {
     limit: usize,
-    over: Option<&'a mut dyn FnMut() -> bool>,
+    over: Option<&'a mut dyn FnMut(usize) -> Option<usize>>,
 }
 
 impl<'a> ReindexBudget<'a> {
@@ -6025,24 +6038,23 @@ impl<'a> ReindexBudget<'a> {
     }
 
     /// Ask `over` once the text is longer than `limit` bytes.
-    pub(crate) fn new(limit: usize, over: &'a mut dyn FnMut() -> bool) -> Self {
+    pub(crate) fn new(limit: usize, over: &'a mut dyn FnMut(usize) -> Option<usize>) -> Self {
         Self {
             limit,
             over: Some(over),
         }
     }
 
-    /// The text has passed the limit: ask, once.
+    /// The text, `written` bytes so far, has passed the limit: ask where the next one is.
     #[cold]
     #[inline(never)]
-    fn passed(&mut self) -> Result<(), WriteHalt> {
-        self.limit = usize::MAX;
-        let stop = self.over.take().is_some_and(|over| over());
-        if stop {
-            Err(WriteHalt::Budget)
-        } else {
-            Ok(())
-        }
+    fn passed(&mut self, written: usize) -> Result<(), WriteHalt> {
+        let next = match self.over.as_mut() {
+            Some(over) => over(written).ok_or(WriteHalt::Budget)?,
+            None => usize::MAX,
+        };
+        self.limit = next;
+        Ok(())
     }
 }
 
@@ -7645,6 +7657,41 @@ impl<T: Into<Self>> From<Vec<T>> for OwnedValue {
 
 #[cfg(test)]
 mod tests {
+    /// #7946: the bridge's sharing walk stops past its cap however the value spreads, wide or
+    /// deep, and a value built by sharing is settled far below it, its written count doubling
+    /// with each level while it holds one more node.
+    #[test]
+    fn written_and_held_nodes_stops_at_its_cap_7946() {
+        let wide = OwnedValue::Array(
+            (0..1_000_000i64)
+                .map(OwnedValue::Int)
+                .collect::<Vec<_>>()
+                .into(),
+        );
+        assert_eq!(wide.written_and_held_nodes(4096), None);
+        assert_eq!(
+            wide.written_and_held_nodes(u64::MAX),
+            Some((1_000_001, 1_000_001))
+        );
+        let mut deep = OwnedValue::Null;
+        for _ in 0..300 {
+            let mut items: Vec<OwnedValue> = (0..20i64).map(OwnedValue::Int).collect();
+            items.push(deep);
+            deep = OwnedValue::Array(items.into());
+        }
+        assert_eq!(deep.written_and_held_nodes(4096), None);
+        assert_eq!(
+            deep.written_and_held_nodes(u64::MAX),
+            Some((300 * 21 + 1, 300 * 21 + 1))
+        );
+        let mut dag = OwnedValue::Int(0);
+        for _ in 0..40 {
+            dag = OwnedValue::Array(vec![dag.clone(), dag].into());
+        }
+        // 2^40 leaves and 2^40 - 1 arrays written; 40 arrays and the bottom one's two leaves held.
+        assert_eq!(dag.written_and_held_nodes(4096), Some(((1 << 41) - 1, 42)));
+    }
+
     /// #7287: `parse_i64_exact` is `str::parse::<i64>().ok()` over every spelling a number funnel
     /// hands it: signs, leading zeros, the `i64` bounds and one past them, fractions, exponents,
     /// YAML's spelled integers (`0x1f`, `0o17`, `1_000`, `+5`), the non-finite words and stray
