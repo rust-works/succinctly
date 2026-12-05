@@ -953,6 +953,12 @@ The interpreter's own recorded divergences:
   The same holds on every route, for a key held in a variable (`nan as $v | del(.[$v])`) and for `|= empty` through one (#5245).
   Through a `null` or absent parent jq answers, and so does this: `{"c":null} | nan as $v | del(.c[$v])` is `{"c":null}`.
   A write that produces a value still raises `Cannot set array element at NaN index`, as in jq.
+  `delpaths` keeps a path holding a NaN in the place jq sorts it to, on every route: with more path under it, the NaN is jq's `Cannot index <kind> with number` on a boolean, number, string or object (`true | delpaths([[nan,0]])`, #8310).
+  Which NaN it is decides the rest, because jq groups the sorted paths by `jv_equal`, which is true for one allocation: a NaN parsed from text (`fromjson`, `tonumber`, an input, `--argjson`) equals itself, and one from the `nan` builtin or from arithmetic equals nothing.
+  jq never returns from a builtin NaN that ends its path, or that it meets on an array or a `null`; here such a NaN deletes nothing.
+  A parsed NaN that ends its path is deleted as any number is, as in jq (`{"a":1} | delpaths("[[nan]]"|fromjson)` is `Cannot delete number field of object`), and one met on an array or a `null` names nothing.
+  The runs are jq's, because a parsed NaN keeps its parse instance here: one NaN held in two places is one run (`true | ("nan"|fromjson) as $v | delpaths([[$v],[$v,0]])` is `Cannot delete fields from boolean`), and two parsed separately are two (`true | delpaths("[[nan],[nan,0]]"|fromjson)` is `Cannot index boolean with number`).
+  Deleting a parsed NaN from an array deletes nothing here, as jq 1.7.1 does on Linux x86_64, where `(int)NaN` is out of range; on macOS arm64 jq's `(int)NaN` is 0, so `[1,2] | delpaths("[[nan]]"|fromjson)` is `[2]` there.
 - **A `?` around a function call** (`def opt(f): f?; path(opt(.a))`) formats the index error the `?` then drops: the same answer as jq, at two allocator calls per member that the shipped walker's settled lookup avoids.
 - **A fold in a dynamic path target, beside a builtin the interpreter declines, is refused** ([#5239](https://github.com/rust-works/succinctly/issues/5239)).
   The builtins are the cursor-metadata ones (`line`, `column`, `document_index`, `anchor`, `style`, `line_comment`, `head_comment`, `foot_comment`, `at_offset`, `at_position`) and the path-context ones (`key`, `file_index`, `path`, `parent`); none of them is a jq 1.7.1 builtin, so there is no jq answer for the builtin itself.
