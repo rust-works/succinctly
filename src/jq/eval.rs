@@ -103883,20 +103883,27 @@ fn delete_paths_sorted<S: EvalSemantics>(
     start: usize,
 ) -> Result<OwnedValue, EvalError> {
     let yq_mode = S::TAG == EvalTag::Yq;
-    debug_assert!(
-        paths.iter().all(|p| p.len() > start),
-        "every path in a run is longer than the depth it is grouped at"
-    );
     let mut del_keys: Vec<&OwnedValue> = Vec::new();
     let mut i = 0;
     while i < paths.len() {
-        let key = &paths[i][start];
+        // A run's first path is its shortest, since a prefix sorts before its own extensions --
+        // except where a container key holds a NaN (#8385): the order puts the NaN below itself,
+        // so a longer path can sort first, while the run test finds the two keys one. The shorter
+        // path then reaches the depth it ends at, which jq asserts never happens and aborts on;
+        // the paths before it in this call are walked first, as jq walks them.
+        let Some(key) = paths[i].get(start) else {
+            return Err(EvalError::delpaths_path_ends_inside_its_run());
+        };
         let mut j = i + 1;
-        while j < paths.len() && same_delete_run::<S>(&paths[j][start], key) {
+        // jq reads a shorter path's key as `jv_invalid`, which ends the run.
+        while j < paths.len()
+            && paths[j]
+                .get(start)
+                .is_some_and(|next| same_delete_run::<S>(next, key))
+        {
             j += 1;
         }
-        // The run's first path is its shortest — a prefix sorts before its own
-        // extensions — so this decides the whole run, and a repeated path
+        // The run's first path decides the whole run, as in jq, and a repeated path
         // contributes one key rather than one deletion per mention.
         //
         // A NaN from the `nan` builtin (or from arithmetic) is a run of its own, as in jq,
@@ -103952,14 +103959,28 @@ fn is_unequal_nan_key(key: &OwnedValue) -> bool {
 /// parse instance in its payload bits (#3309), which [`OwnedValue::identical`] compares, so the
 /// runs are jq's. The order alone cannot say it, since `compare_values` puts a NaN before every
 /// NaN, the same instance included (#8310).
+///
+/// The same holds for an array or object key with a NaN somewhere inside it (#8385): jq's
+/// `jv_equal` finds one handle on one container equal to itself before it looks inside, and
+/// compares the contents element by element with the same rule, so `[nan] as $v |
+/// delpaths([[$v],[$v,0]])` is one run in jq and its shorter path deletes the key. The order puts
+/// the NaN first and never answers `Equal`, so such a pair is asked again with jq's `==`
+/// ([`owned_value_eq`], which runs that instance check at every depth). yq mode compares by value
+/// only, so the second question changes nothing there.
 fn same_delete_run<S: EvalSemantics>(next: &OwnedValue, key: &OwnedValue) -> bool {
     match compare_values::<S>(next, key) {
         core::cmp::Ordering::Equal => true,
-        _ => {
-            matches!(key, OwnedValue::NumberLiteral(..))
-                && is_nan_index_key(key)
-                && next.identical(key)
-        }
+        _ => match (next, key) {
+            (OwnedValue::Array(_), OwnedValue::Array(_))
+            | (OwnedValue::Object(_), OwnedValue::Object(_)) => {
+                S::EQUALITY_SHORT_CIRCUITS_ON_IDENTITY && owned_value_eq::<S>(next, key)
+            }
+            _ => {
+                matches!(key, OwnedValue::NumberLiteral(..))
+                    && is_nan_index_key(key)
+                    && next.identical(key)
+            }
+        },
     }
 }
 

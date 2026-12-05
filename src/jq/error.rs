@@ -701,6 +701,19 @@ impl EvalError {
         ))
     }
 
+    /// `delpaths` met a path that ends where a longer path sorted before it, in the same run,
+    /// continues past (#8385). jq 1.7.1 aborts here, on the assertion that every path of a run is
+    /// longer than the depth it is grouped at (`delpaths_sorted`, `jv_aux.c`, exit 134): its run
+    /// test (`jv_equal`) finds one container holding a NaN equal to itself, while its sort puts the
+    /// NaN below itself and so can put the longer path first (`[nan] as $v | [] |
+    /// delpaths([[[$v],$v],[[$v]]])`). succinctly raises this catchable error instead, since
+    /// matching would take the process down (ADR-0018).
+    pub fn delpaths_path_ends_inside_its_run() -> Self {
+        Self::new(
+            "delpaths: a path ends at a key that a longer path sorted before it continues past",
+        )
+    }
+
     /// `SETPATH: expected either a !!str or !!int in the path, found <tag> instead`.
     ///
     /// yq-mode-only, `setpath`'s twin of [`Self::delpaths_rejects_type`] (#1380). Real yq
