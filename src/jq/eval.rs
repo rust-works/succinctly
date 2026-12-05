@@ -49410,7 +49410,7 @@ fn through_slice<E: From<EvalError>>(
             let OwnedValue::Array(items) = sub else {
                 return Err(EvalError::slice_assign_non_array().into());
             };
-            arr.make_vec().splice(range, items);
+            splice_into_slice(arr, range, items);
             // Always `true` past this point, even when `!terminal_write`
             // and `wrote` was `false`: `root` here is already a real Array
             // (this arm only matches an existing one, never a freshly
@@ -103298,7 +103298,7 @@ fn set_value_at_path_impl<S: EvalSemantics, const YQ_SETPATH: bool>(
             else {
                 return Err(EvalError::slice_assign_non_array());
             };
-            arr.make_vec().splice(range, items);
+            splice_into_slice(&mut arr, range, items);
             Ok(OwnedValue::Array(arr))
         }
         // #3506: jq's `setpath` finds a subarray-search key where it wanted an
@@ -103310,6 +103310,24 @@ fn set_value_at_path_impl<S: EvalSemantics, const YQ_SETPATH: bool>(
         // null, booleans and arrays index nothing, in any container.
         _ => Err(EvalError::cannot_index(value.type_name(), key)),
     }
+}
+
+/// Write `items` over `range` of `arr`, as jq's `jv_set` does for a slice key: it moves the
+/// elements past the slice and writes the new ones in place, each through `jv_array_set`, which
+/// copies a shared array first. An empty slice given an empty array writes nothing, so jq keeps the
+/// handle it was given, and `[nan] as $a | $a | (.[0:0] = []) == $a` is `true` there by `jv_equal`'s
+/// identity check, although `nan == nan` is not (#8380). Every other splice writes, and leaves a
+/// new array, as before (`(.[0:1] = $a) == $a` is `false`, #8310).
+///
+/// Every slice write into an existing array splices here: an assignment's update, `setpath`, and
+/// a deletion through a slice (`del(.[0:0][0])`, `delpaths([[{"start":0,"end":0},0]])`), which jq
+/// writes back with the same `jv_set`. Deleting the slice itself is `jv_dels`, which builds a new
+/// array whatever it removes, and does not come here.
+fn splice_into_slice(arr: &mut ArrayVec, range: core::ops::Range<usize>, items: ArrayVec) {
+    if range.is_empty() && items.is_empty() {
+        return;
+    }
+    arr.make_vec().splice(range, items);
 }
 
 /// Copy every anchor's post-write value into each alias slot that was still
@@ -103822,7 +103840,7 @@ fn delete_paths_under<S: EvalSemantics>(
                 let OwnedValue::Array(items) = delete_paths_sorted::<S>(sub, paths, start)? else {
                     unreachable!("deleting from an array yields an array")
                 };
-                arr.make_vec().splice(range, items);
+                splice_into_slice(&mut arr, range, items);
                 Ok(OwnedValue::Array(arr))
             }
             OwnedValue::Int(_) | OwnedValue::Float(_) | OwnedValue::NumberLiteral(..) => {
@@ -105628,7 +105646,7 @@ fn delete_trie_array(
                     else {
                         unreachable!("deleting from an array yields an array")
                     };
-                    arr.make_vec().splice(range, items);
+                    splice_into_slice(arr, range, items);
                 }
             }
         }
