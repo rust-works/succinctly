@@ -1488,9 +1488,12 @@ pub struct Interp<'e> {
 
 /// The capacity, in values, from which a collector's or a leaf buffer's growth is a check point
 /// of the leaf meter ([`Interp::meter_growth`], #8381): a smaller vector's growth is not, so a
-/// collection of a few values pays nothing, and what it holds is seen by the process's sample at
-/// a growth of the vector that holds it.
-const METER_SLOTS: usize = 64;
+/// collection of one to four values (`[$i]`, `[.]` in a fold's step) pays nothing, and what it
+/// holds is seen by the process's sample at a growth of the vector that holds it. From 8, not
+/// 64, since #8395's review: a collector that never reaches 64 values was never metered, so one
+/// nested in another (`[range(40) | [range(60) | tostring * 1000000]]`), or one of a few huge
+/// values (`[range(60) | tostring * 100000000]`), grew to 3 GB against 512 MiB.
+const METER_SLOTS: usize = 8;
 
 /// The bytes of slots a collector's growth adds from which the leaf meter samples the process
 /// before it, whatever the clock says, and refuses a growth that would take the process past the

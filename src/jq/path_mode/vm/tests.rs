@@ -6585,24 +6585,26 @@ fn a_fold_in_a_leaf_reads_the_meter_every_8th_step_8381() {
     }
 }
 
-/// Every growth of a collector of 64 values or more reads the meter once its deadline has passed,
+/// Every growth of a collector of 8 values or more reads the meter once its deadline has passed,
 /// whatever its slots weigh, so the strings or containers its values hold are seen by the
 /// process's sample (#8381): with every deadline passed, `[range(1000)]` samples at its growths
-/// from 64, 128, 256 and 512 values. Before, a growth of less than 1 MiB of slots only counted
-/// down, so a collector of large values (`[range(1e5) | tostring * 100000]`) took tens of
-/// thousands of values before its first sample.
+/// from 8, 16, 32, 64, 128, 256 and 512 values, `[range(60)]` at those from 8, 16 and 32, and
+/// `[range(8)]` never. Before, a growth of less than 1 MiB of slots only counted down, so a
+/// collector of large values (`[range(1e5) | tostring * 100000]`) took tens of thousands of
+/// values before its first sample; and until #8395's review a growth was a check point only from
+/// 64 values, so a collector of 60 large values was never sampled.
 #[test]
 #[cfg(feature = "std")]
-fn every_growth_of_a_large_collector_reads_the_meter_8381() {
+fn every_growth_of_a_collector_from_8_values_reads_the_meter_8381() {
     const R: &str = "def r: if false then r else . end; ";
-    assert_eq!(
-        leaf_samples(&format!("{R}[range(1000)] | length"), "1000", 0),
-        4
-    );
-    assert_eq!(
-        leaf_samples(&format!("{R}[range(64)] | length"), "64", 0),
-        0
-    );
+    for (n, samples) in [(1000, 7), (60, 3), (8, 0)] {
+        let filter = format!("{R}[range({n})] | length");
+        assert_eq!(
+            leaf_samples(&filter, &n.to_string(), 0),
+            samples,
+            "{filter}"
+        );
+    }
 }
 
 /// A growth that adds 1 MiB of slots or more samples the process before it whatever the clock

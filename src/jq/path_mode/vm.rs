@@ -387,7 +387,7 @@ impl Default for Sampler {
 /// takes it off at the end: elsewhere (the library's `Interp` route, a run without a probe) the
 /// interpreter has none, and its deadline ([`meter_due`]) is never reached. With one, the check
 /// points are every 8th step of a `reduce` or `foreach` and every growth of a collector or of a
-/// leaf's buffer of outputs once it holds 64 values or more. Each compares the CPU's counter with
+/// leaf's buffer of outputs once it holds 8 values or more. Each compares the CPU's counter with
 /// the deadline, a millisecond past the last sample, and once it has passed the process's memory
 /// is sampled ([`meter_tick`]); a fold's every 512th step reads the meter whatever the counter
 /// says, and every [`LEAF_BACKSTOP`] reads `Instant` is asked too, so a counter that stalls cannot
