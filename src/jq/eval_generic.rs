@@ -17452,6 +17452,79 @@ fn reads_object_natively(stage: &Expr) -> bool {
     )
 }
 
+/// The rest of an object chain after the head [`fold_lazy_object_stage`] read natively (#8305).
+/// - Streamed (`handoff`), a rest that may answer more than once is handed back, so a consumer
+///   that stops (`first`, `limit`) stops it; any other is folded a stage at a time, jq's order
+///   for single answers.
+/// - Collected, a rest whose stages before the last each answer at most once is folded a stage
+///   at a time, as main folds it: the last stage runs over one value, so nothing interleaves with
+///   its outputs. Any other rest runs here as the stream it is, into the collected answer, so a
+///   `debug`, a `stderr` or an error past a generator fires in jq's order (#8369 review).
+fn object_chain_rest<'e, S: EvalSemantics, V: DocumentValue>(
+    answered: GenericResult<V>,
+    chain: Cow<'e, [Expr]>,
+    optional: bool,
+    handoff: Option<&mut Handoff<'e>>,
+) -> GenericResult<V> {
+    let Some(handoff) = handoff else {
+        return collected_object_rest::<S, V>(answered, &chain, optional);
+    };
+    if !chain.iter().any(stage_streams_past_lazy::<S>) {
+        return fold_pipe_stages::<S, V>(answered, &chain, optional);
+    }
+    *handoff = Handoff::Rest(chain);
+    answered
+}
+
+/// [`object_chain_rest`] collected: whether a stage before the last may answer more than once
+/// (#8305). The last is never asked, so a one-stage rest (`.p | .[]`) costs no question at all.
+#[inline]
+fn collected_object_rest<S: EvalSemantics, V: DocumentValue>(
+    answered: GenericResult<V>,
+    chain: &[Expr],
+    optional: bool,
+) -> GenericResult<V> {
+    let before_last = &chain[..chain.len().saturating_sub(1)];
+    if !before_last.iter().any(stage_streams_past_lazy::<S>) {
+        return fold_pipe_stages::<S, V>(answered, chain, optional);
+    }
+    stream_object_chain_rest::<S, V>(answered, chain, optional)
+}
+
+/// [`object_chain_rest`]'s collected stream: the rest run over the head's answer, its outputs
+/// collected (#8305). Out of line: the common rest (one stage, or single answers) never comes here.
+#[cold]
+#[inline(never)]
+fn stream_object_chain_rest<S: EvalSemantics, V: DocumentValue>(
+    answered: GenericResult<V>,
+    chain: &[Expr],
+    optional: bool,
+) -> GenericResult<V> {
+    collect_drive_generic::<S, V>(|sink| {
+        fold_pipe_stages_sink::<S, V>(answered, chain, optional, sink)
+    })
+}
+
+/// A chain whose head nests, flattened (#8305): its innermost head, and every stage after it in
+/// the order the chain runs them (`((.p | .[]) | .id)` is `.p` then `.[] | .id`).
+#[cold]
+#[inline(never)]
+fn flatten_pipe_head(stages: &[Expr]) -> (&Expr, Vec<Expr>) {
+    let mut rests: Vec<&[Expr]> = vec![&stages[1..]];
+    let mut head = &stages[0];
+    while let Expr::Pipe(inner) = unwrap_paren(head) {
+        rests.push(&inner[1..]);
+        head = &inner[0];
+    }
+    // Innermost rest first: the order the chain runs in.
+    let chain = rests
+        .iter()
+        .rev()
+        .flat_map(|rest| rest.iter().cloned())
+        .collect();
+    (head, chain)
+}
+
 /// The first stage a chain runs (#8305): `stage` itself, or the head of its head when the chain's
 /// heads nest (`((.p | .[]) | .id)` starts with `.p`).
 fn innermost_pipe_head(mut stage: &Expr) -> &Expr {
@@ -17865,52 +17938,32 @@ fn fold_lazy_object_stage<'e, S: EvalSemantics, V: DocumentValue>(
                     .collect(),
             ))
         }
-        // #8305: a chain this arm reads the head of natively and whole (`.k`, `length`, `keys`).
-        // Any other chain takes the fallback below: folded here a stage at a time, each stage
-        // would run to its end before the next, and a `debug` or `stderr` in it would fire out of
-        // jq's order.
+        // yq mode keeps the fold it has always had: the head, then the rest a stage at a time.
+        Expr::Pipe(stages) if !stages.is_empty() && S::TAG != EvalTag::Jq => {
+            let answered = fold_lazy_object_stage::<S, V>(obj, &stages[0], optional, None);
+            fold_pipe_stages::<S, V>(answered, &stages[1..], optional)
+        }
+        // #8305: a chain whose first stage this arm reads natively and whole (`.k`, `length`,
+        // `keys`), its heads nested or not (`((.p | .[]) | .id)` is `.p | .[] | .id`). The head is
+        // read here and never the object (the fallback below materialized it: #8369's
+        // `obj_pipe_iter` went from 125 MB to 654 MB, a collected chain from 55 MB to 428 MB).
+        // The rest is [`object_chain_rest`]'s: one level is the common case, kept to the path
+        // 3434402d6 took (`hand_off_rest`) and main took (collected); nested heads are flattened.
         Expr::Pipe(stages) if stages.first().is_some_and(reads_object_natively) => {
             let answered = fold_lazy_object_stage::<S, V>(obj, &stages[0], optional, None);
-            hand_off_rest::<S, V>(answered, &stages[1..], optional, handoff)
-        }
-        // #8305: streamed, a chain whose head nests (`((.p | .[]) | .id)`) is flattened to the
-        // chain it is (`.p | .[] | .id`), so its innermost head is read natively and the rest
-        // handed back whole, to stream. The fallback would materialize the whole object (#8369's
-        // `obj_pipe_iter`: +190% instructions, 125 MB to 654 MB). Collected, or where no stage of
-        // the rest answers more than once, it takes the fallback as before.
-        Expr::Pipe(stages)
-            if handoff.is_some()
-                && stages
-                    .first()
-                    .is_some_and(|head| matches!(unwrap_paren(head), Expr::Pipe(_)))
-                && reads_object_natively(innermost_pipe_head(&stages[0])) =>
-        {
-            let mut rests: Vec<&'e [Expr]> = vec![&stages[1..]];
-            let mut head = &stages[0];
-            while let Expr::Pipe(inner) = unwrap_paren(head) {
-                rests.push(&inner[1..]);
-                head = &inner[0];
-            }
-            let streams = rests
-                .iter()
-                .any(|rest| rest.iter().any(stage_streams_past_lazy::<S>));
             match handoff {
-                Some(handoff) if streams => {
-                    // Innermost rest first: the order the chain runs in.
-                    let chain: Vec<Expr> = rests
-                        .iter()
-                        .rev()
-                        .flat_map(|rest| rest.iter().cloned())
-                        .collect();
-                    let answered = fold_lazy_object_stage::<S, V>(obj, head, optional, None);
-                    *handoff = Handoff::Rest(Cow::Owned(chain));
-                    answered
-                }
-                handoff => match obj.materialize_atomic::<S>() {
-                    Ok(owned) => hand_off_owned::<S, V>(expr, owned, optional, handoff),
-                    Err(e) => GenericResult::Error(e),
-                },
+                Some(_) => hand_off_rest::<S, V>(answered, &stages[1..], optional, handoff),
+                None => collected_object_rest::<S, V>(answered, &stages[1..], optional),
             }
+        }
+        Expr::Pipe(stages)
+            if stages
+                .first()
+                .is_some_and(|head| reads_object_natively(innermost_pipe_head(head))) =>
+        {
+            let (head, chain) = flatten_pipe_head(stages);
+            let answered = fold_lazy_object_stage::<S, V>(obj, head, optional, None);
+            object_chain_rest::<S, V>(answered, Cow::Owned(chain), optional, handoff)
         }
         // Any other stage reads the object as the owned value it stands for.
         _ => match obj.materialize_atomic::<S>() {
@@ -64023,6 +64076,42 @@ mod tests {
         assert_eq!(
             fold(keys, "keys_unsorted", "combinations(2)"),
             (Kind::Owned, vec![])
+        );
+    }
+
+    /// #8305 re-review: a chain whose first stage the object fold reads natively (`.p`) never
+    /// materializes the object, collected or streamed, its heads nested or not. Materializing it
+    /// decodes `.q`, whose invalid escape raises, so each answer proves `.q` was never read: the
+    /// fallback that materialized it held 7-8x main's memory on a large unused member.
+    #[test]
+    fn an_object_chain_with_a_native_head_never_reads_the_other_members_8305() {
+        let json = br#"{"a":[{"id":1},{"id":2}],"b":"\x"}"#;
+        let values = |vs: &[&str]| Summary::Values(vs.iter().map(|s| (*s).to_string()).collect());
+        for (filter, answer) in [
+            ("[{p: .a, q: .b} | ((.p | .[]) | .id)]", "[1,2]"),
+            ("[{p: .a, q: .b} | (.p | .[] | .id)]", "[1,2]"),
+            (
+                "[{p: .a, q: .b} | (((.p | .[]) | .id) | (., 10))]",
+                "[1,10,2,10]",
+            ),
+            ("[{p: .a, q: .b} | ((.p | length) | . + 1)]", "[3]"),
+            ("[first({p: .a, q: .b} | ((.p | length) | . + 1))]", "[3]"),
+            ("[first({p: .a, q: .b} | ((.p | .[0]) | .id))]", "[1]"),
+            ("[limit(3; {p: .a, q: .b} | ((.p | .[]) | .id))]", "[1,2]"),
+            (
+                "[label $o | {p: .a, q: .b} | ((.p | .[]) | .id) | ., break $o]",
+                "[1]",
+            ),
+        ] {
+            assert_eq!(summarize(json, filter), values(&[answer]), "{filter}");
+        }
+        // The control: a stage that reads the whole object decodes `.q`, and raises.
+        assert!(
+            !matches!(
+                summarize(json, "[{p: .a, q: .b} | {x: .p}]"),
+                Summary::Values(_)
+            ),
+            "materializing the object decodes .q"
         );
     }
 

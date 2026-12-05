@@ -249,6 +249,22 @@ fn a_chain_after_a_constructed_object_fires_its_effects_in_jq_order_8305() -> Re
             "S[\"DEBUG:\",\"S\"]\n[\"DEBUG:\",1]\nS[\"DEBUG:\",\"S\"]\n[\"DEBUG:\",2]\n",
             0,
         ),
+        // A single-level chain whose head is read natively streams its rest too (the #8375
+        // shape, which main folds a stage at a time).
+        (
+            INPUT,
+            "[{p: .a} | (.p | (.[], 5) | debug | .[])]",
+            "",
+            "[\"DEBUG:\",1]\njq: error (at <stdin>:0): Cannot iterate over number (1)\n",
+            5,
+        ),
+        (
+            INPUT,
+            r#"[{p: .a} | (.p | (., ("B"|stderr)) | (., error("x")))]"#,
+            "",
+            "jq: error (at <stdin>:0): x\n",
+            5,
+        ),
         (
             r#"{"a":"s","b":[1]}"#,
             r#"[({q: .b, p: .a} | (.[] | $__loc__.line | debug | error | type)) // "d"]"#,
