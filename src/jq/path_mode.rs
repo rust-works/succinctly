@@ -1487,6 +1487,16 @@ pub struct Interp<'e> {
     meter: Cell<Option<vm::LeafMeter>>,
 }
 
+/// Whether `v` can hold heap of its own: a string or a container, which a leaf's meter weighs by
+/// its estimate ([`Interp::meter_pushed`], #8381).
+#[inline(always)]
+fn holds_heap(v: &OwnedValue) -> bool {
+    matches!(
+        v,
+        OwnedValue::Array(_) | OwnedValue::Object(_) | OwnedValue::String(_)
+    )
+}
+
 /// How a run ended.
 #[derive(Debug)]
 pub enum Outcome {
@@ -3785,15 +3795,14 @@ impl<'e> Interp<'e> {
         }
     }
 
-    /// A check point of a call-machine leaf's memory meter for `v`, a value it now holds
-    /// ([`vm::LeafMeter`], #8381): one, and one more for every 4 KiB a string or a container is
-    /// estimated to hold. A number, a boolean or `null` is one decrement and compare.
+    /// A check point of a call-machine leaf's memory meter for the value just pushed onto
+    /// `held`, the last ([`vm::LeafMeter`], #8381): one, and, when it is a string or a container
+    /// (`heavy`, [`holds_heap`]), one more for every 4 KiB it is estimated to hold. A number, a
+    /// boolean or `null` is one decrement and compare.
     #[inline(always)]
-    fn meter(&self, v: &OwnedValue) -> R {
-        match v {
-            OwnedValue::Array(_) | OwnedValue::Object(_) | OwnedValue::String(_) => {
-                self.meter_heap(v)
-            }
+    fn meter_pushed(&self, heavy: bool, held: &[OwnedValue]) -> R {
+        match held.last() {
+            Some(v) if heavy => self.meter_heap(v),
             _ => self.meter_point(1),
         }
     }
@@ -4510,9 +4519,10 @@ impl<'e> Interp<'e> {
         }
         let mut items = Vec::new();
         self.eval(inner, env, input, reg.clone(), &mut |v, _| {
-            self.meter(&v)?;
+            // Pushed first, so the value is not held aside for the meter's error path.
+            let heavy = holds_heap(&v);
             items.push(v);
-            Ok(())
+            self.meter_pushed(heavy, &items)
         })?;
         sink(OwnedValue::Array(items.into()), reg)
     }

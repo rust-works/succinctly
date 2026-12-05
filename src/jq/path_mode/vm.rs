@@ -3878,12 +3878,13 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 } else {
                     // Uncounted by the machine, as an accumulator is, but grown fallibly and
                     // counted by the leaf's meter (#8381).
-                    it.meter(&v)?;
                     if rest.len() == rest.capacity() && reserve(&mut rest).is_err() {
                         full = true;
                         return Err(Raise::Stop);
                     }
+                    let heavy = holds_heap(&v);
                     rest.push(v);
+                    return it.meter_pushed(heavy, &rest);
                 }
                 Ok(())
             });
