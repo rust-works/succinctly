@@ -2955,6 +2955,14 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                     return Ok(Flow::Next(*t));
                 }
             }
+            Insn::Kinds(kinds, t) => match self.data.top().as_owned() {
+                Some(v) => {
+                    if compile::kind_bit(v) & kinds == 0 {
+                        return Ok(Flow::Back);
+                    }
+                }
+                None => return Ok(Flow::Next(*t)),
+            },
             Insn::SetSlot(s, b) => *self.slot(0, *s) = Slot::Val(V::owned(OwnedValue::Bool(*b))),
             Insn::Backtrack => return Ok(Flow::Back),
             Insn::TryBegin(h) => {
@@ -5304,6 +5312,23 @@ fn decide_if(program: &Expr, mode: EvalTag, wanted: bool) -> Option<Compiled> {
         CallMachineEvent::Declined
     });
     code.map(|code| Compiled {
+        code,
+        keys: hands_out_keys(program),
+        spare: core::cell::Cell::default(),
+        doc_spare: core::cell::Cell::default(),
+    })
+}
+
+/// The machine's code for `program` as a program of its own over a value, outside the router's
+/// rule (#7946): for the re-index bridge's shared values ([`super::shared_value_code`]). Nothing
+/// is noted, since no route was decided: the program's route is the shipped evaluator's.
+#[cold]
+#[inline(never)]
+pub(super) fn compile_for_value(program: &Expr) -> Option<Compiled> {
+    let code = with_prelude(|prelude| {
+        compile::compile(&Interp::in_mode(prelude, EvalTag::Jq), program).ok()
+    })?;
+    Some(Compiled {
         code,
         keys: hands_out_keys(program),
         spare: core::cell::Cell::default(),

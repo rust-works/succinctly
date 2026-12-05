@@ -2119,6 +2119,13 @@ pub enum CallMachineEvent {
     /// A yq-mode run gave its document back to the shipped route, having met a node it would
     /// have read as its owned value (#7977 step 10).
     GivenBack,
+    /// The re-index bridge ran a part of a shipped-route program on the machine over a value
+    /// that shares its parts, rather than write the value out (#7946, [`run_shared_value`]).
+    SharedValue,
+    /// The re-index bridge's text passed a limit, and the bridge asked whether its value shares
+    /// its parts (#7946): once at 256 KiB with a capped walk, and again at 16 MiB for a value the
+    /// capped walk could not settle.
+    BridgeAsked,
 }
 
 /// While the call machine is on, have `observer` told of each routing decision and each
@@ -3144,6 +3151,14 @@ const DOCUMENT_NODES: usize = 4096;
 static DOCUMENT_NODES_LEAST: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(DOCUMENT_NODES);
 
+/// Have the re-index bridge ask whether its value shares its parts once its text passes `bytes`
+/// bytes, where it asks past 16 MiB (#7946): a small value then reaches the shared-value run, for
+/// the tests and the fuzz harness. The CLI sets it from `SUCCINCTLY_DEBUG_BRIDGE_TEXT_BUDGET`.
+#[doc(hidden)]
+pub fn set_bridge_text_budget(bytes: usize) {
+    super::eval::set_bridge_text_budget(bytes);
+}
+
 /// Have the call machine read a document of `nodes` nodes or more through its index (#7977 step
 /// 9), where it reads one of [`DOCUMENT_NODES`] or more: `0` takes every document, so a test or a
 /// fuzz run reaches a run over a document with small inputs. The CLI sets it from
@@ -3520,6 +3535,108 @@ pub(crate) fn run_program(
         None
     };
     run_program_with(program, machine, input, on_value)
+}
+
+/// The call machine's code for `program`, a part of a shipped-route program, to run over a value
+/// the re-index bridge would otherwise write out as text (#7946): `None` where that run could
+/// answer otherwise than the bridge.
+///
+/// The bridge writes its value out and indexes it, which is linear in the text: for a value whose
+/// parts are shared (`reduce range(28) as $i (0; [., .])`) that is the size of the value with
+/// every shared part written again at each place it stands, exponential in the depth, where jq
+/// holds each part once. The machine runs a program over the value as it is held. It is asked
+/// only for a program it runs on its own, as the router would hand it one:
+///
+/// - none of the shipped evaluator's markers or rewrites (`TrackedVar`, `DeferredVar`, `Shared`,
+///   `DefCall`), nor anything else the interpreter declines ([`declined_construct`]): those name
+///   values and definitions of the enclosing program, which the machine does not see;
+/// - every function and `$variable` it calls is defined in it or is jq's ([`resolve_all_jq`]):
+///   one an enclosing program defines, or a named argument, is not seen either;
+/// - no `input`/`inputs`, whose reader is the shipped route's;
+/// - no `label`/`break`, and nothing that can observe jq's label numbering
+///   ([`LabelHints::observes_label_values`]), which counts from the start of the whole program;
+/// - code that never asks a value's identity and reads no succinctly extension: a run that can
+///   would promote the value's identities first ([`Interp::prepare`]), which copies every shared
+///   part and so costs what the bridge does.
+///
+/// And not from inside such a run: a part of it the shipped evaluator answers re-enters the bridge,
+/// which then writes its value out as before.
+///
+/// [`resolve_all_jq`]: super::resolve::resolve_all_jq
+pub(crate) fn shared_value_code(program: &Expr) -> Option<SharedValueCode> {
+    #[cfg(feature = "std")]
+    {
+        if IN_SHARED_VALUE_RUN.with(Cell::get) || !vm::switched_on() || nodes_only() {
+            return None;
+        }
+        let mut labels = LabelHints::default();
+        let foreign = any_subexpr(program, &mut |e| {
+            labels.note(e);
+            matches!(
+                e,
+                Expr::TrackedVar(_)
+                    | Expr::Label { .. }
+                    | Expr::Break(_)
+                    | Expr::Builtin(Builtin::Input | Builtin::Inputs)
+            ) || declined_construct(e).is_some()
+        });
+        if foreign || labels.observes_label_values(program) {
+            return None;
+        }
+        if !super::resolve::resolve_all_jq(&mut program.clone()).is_empty() {
+            return None;
+        }
+        let code = vm::compile_for_value(program)?;
+        (!code.identities() && !code.extensions()).then_some(SharedValueCode(code))
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        let _ = program;
+        None
+    }
+}
+
+/// Note that the re-index bridge asked whether its value shares its parts
+/// ([`CallMachineEvent::BridgeAsked`]).
+pub(crate) fn note_bridge_asked() {
+    vm::note(CallMachineEvent::BridgeAsked);
+}
+
+/// [`shared_value_code`]'s answer: code [`run_shared_value`] runs.
+pub(crate) struct SharedValueCode(vm::Compiled);
+
+#[cfg(feature = "std")]
+std::thread_local! {
+    /// A [`run_shared_value`] is running on this thread.
+    static IN_SHARED_VALUE_RUN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Run `code` ([`shared_value_code`] of `program`) on the value `input` as it is held, handing
+/// each output to `on_value` until it answers `false`. The escape that ended the run, if any, is
+/// the shipped evaluator's `Control`.
+pub(crate) fn run_shared_value(
+    code: &SharedValueCode,
+    input: OwnedValue,
+    on_value: &mut dyn FnMut(OwnedValue) -> bool,
+) -> Option<Control> {
+    #[cfg(feature = "std")]
+    struct Running(bool);
+    #[cfg(feature = "std")]
+    impl Drop for Running {
+        fn drop(&mut self) {
+            IN_SHARED_VALUE_RUN.with(|running| running.set(self.0));
+        }
+    }
+    #[cfg(feature = "std")]
+    let _running = Running(IN_SHARED_VALUE_RUN.with(|running| running.replace(true)));
+    vm::note(CallMachineEvent::SharedValue);
+    with_prelude(|prelude| {
+        let interp = Interp::in_mode(prelude, EvalTag::Jq);
+        // The code asks no identity, so the value keeps the storage it is held with, as a routed
+        // run's document does (`run_program_seeing`).
+        interp.key_ids.set(code.0.hands_out_keys());
+        control_of(vm::run(&interp, &code.0, input, on_value))
+    })
 }
 
 /// [`run_program`] with the machine's code for `program`, if it takes it, already in hand.

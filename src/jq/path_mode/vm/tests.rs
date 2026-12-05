@@ -10,7 +10,7 @@ use alloc::collections::BTreeSet;
 use proptest::prelude::*;
 
 /// Every instruction, by [`compile::insn_name`].
-const INSTRUCTIONS: [&str; 57] = [
+const INSTRUCTIONS: [&str; 58] = [
     "Dup",
     "DupN",
     "Pop",
@@ -26,6 +26,8 @@ const INSTRUCTIONS: [&str; 57] = [
     "Jump",
     "JumpF",
     "JumpIfSet",
+    // jq's type filters over a value (#7946's review).
+    "Kinds",
     "SetSlot",
     "Backtrack",
     "TryBegin",
@@ -79,6 +81,31 @@ const INSTRUCTION_ROWS: &[(&str, &[&str])] = &[
     (
         "def k: key; def r($n): if $n <= 0 then . else r($n - 1) end; 5 as $x | [label $l | r(1) | $x]",
         &["[5]"],
+    ),
+    // Every type filter over every kind of value, natively: `Kinds` (#7946's review).
+    (
+        r#"def r($n): if $n <= 0 then . else r($n - 1) end; [null, true, false, 1, 1.5, nan, "a", [], {}, [1], {"a":null}] | r(1) | [.[] | nulls], [.[] | values], [.[] | booleans], [.[] | numbers], [.[] | strings], [.[] | arrays], [.[] | objects], [.[] | iterables], [.[] | scalars]"#,
+        &[
+            "[null]",
+            r#"[true,false,1,1.5,null,"a",[],{},[1],{"a":null}]"#,
+            "[true,false]",
+            "[1,1.5,null]",
+            r#"["a"]"#,
+            "[[],[1]]",
+            r#"[{},{"a":null}]"#,
+            r#"[[],{},[1],{"a":null}]"#,
+            r#"[null,true,false,1,1.5,null,"a"]"#,
+        ],
+    ),
+    // ... and under a path expression, where the filter keeps the path.
+    (
+        r#"def r($n): if $n <= 0 then . else r($n - 1) end; [{"a":[1,"x",null]}] | r(1) | [paths(numbers)], [path(.. | strings)], [path(..|nulls)], (.[0].a[] |= (numbers |= . + 1))"#,
+        &[
+            r#"[[0,"a",0]]"#,
+            r#"[[0,"a",1]]"#,
+            r#"[[0,"a",2]]"#,
+            r#"[{"a":[2,"x",null]}]"#,
+        ],
     ),
     // `|=` compiled in place (#8248): `ChainPaths` takes a static chain's paths, `GetPath` reads
     // each path's value.
