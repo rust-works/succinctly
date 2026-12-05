@@ -17402,8 +17402,9 @@ enum Handoff<'e> {
     Owned(OwnedValue),
     /// The fold read the head of a chain natively (`.[0]`, `last`, a slice, an object's `.k`) and
     /// the rest of the chain may answer more than once (`.[0][]`, `.a[]`): the fold's answer runs
-    /// through this rest, then the pipe after the stage.
-    Rest(&'e [Expr]),
+    /// through this rest, then the pipe after the stage. Owned only where the fold flattened a
+    /// chain whose heads nest (`((.p | .[]) | .id)`), so the rest is no one slice of the program.
+    Rest(Cow<'e, [Expr]>),
 }
 
 /// A lazy fold's fallback (#8305): `expr` over the owned value the lazy one stands for, collected
@@ -17435,11 +17436,39 @@ fn hand_off_rest<'e, S: EvalSemantics, V: DocumentValue>(
 ) -> GenericResult<V> {
     match handoff {
         Some(handoff) if rest.iter().any(stage_streams_past_lazy::<S>) => {
-            *handoff = Handoff::Rest(rest);
+            *handoff = Handoff::Rest(Cow::Borrowed(rest));
             head
         }
         _ => fold_pipe_stages::<S, V>(head, rest, optional),
     }
+}
+
+/// [`hand_off_rest`] for a chain the fold flattened (#8305), which no slice of the program holds.
+fn hand_off_rest_owned<S: EvalSemantics, V: DocumentValue>(
+    head: GenericResult<V>,
+    rest: Vec<Expr>,
+    optional: bool,
+    handoff: Option<&mut Handoff<'_>>,
+) -> GenericResult<V> {
+    match handoff {
+        Some(handoff) if rest.iter().any(stage_streams_past_lazy::<S>) => {
+            *handoff = Handoff::Rest(Cow::Owned(rest));
+            head
+        }
+        _ => fold_pipe_stages::<S, V>(head, &rest, optional),
+    }
+}
+
+/// The first stage a chain runs (#8305): `stage` itself, or the head of its head when the chain's
+/// heads nest (`((.p | .[]) | .id)` starts with `.p`).
+fn innermost_pipe_head(mut stage: &Expr) -> &Expr {
+    while let Expr::Pipe(inner) = unwrap_paren(stage) {
+        match inner.first() {
+            Some(head) => stage = head,
+            None => break,
+        }
+    }
+    stage
 }
 
 /// A sink that runs the rest of a pipe over each item before handing its outputs on (#8305): what
@@ -17843,20 +17872,41 @@ fn fold_lazy_object_stage<'e, S: EvalSemantics, V: DocumentValue>(
                     .collect(),
             ))
         }
-        // #8305: only a head this arm reads natively and whole (`.k`, `length`, `keys`). A head
-        // that is itself a chain (`((.a | f) | g)`) would fold its own rest eagerly with no
-        // handoff to give it, so such a stage takes the fallback below like any other.
+        // Folded eagerly, a chain reads its head natively and folds its rest, as always.
+        Expr::Pipe(stages) if !stages.is_empty() && handoff.is_none() => {
+            let answered = fold_lazy_object_stage::<S, V>(obj, &stages[0], optional, None);
+            fold_pipe_stages::<S, V>(answered, &stages[1..], optional)
+        }
+        // #8305: streamed, a chain whose head nests (`((.p | .[]) | .id)`) is flattened to the
+        // chain it is (`.p | .[] | .id`), so its innermost head is read natively and the rest
+        // handed back whole. Folding the nested head on its own would fold its rest (`.[]`)
+        // eagerly, and the fallback below would materialize the whole object (#8369's
+        // `obj_pipe_iter`: +190% instructions, 125 MB to 654 MB).
         Expr::Pipe(stages)
-            if matches!(
-                stages.first().map(unwrap_paren),
-                Some(
+            if !stages.is_empty()
+                && matches!(
+                    unwrap_paren(innermost_pipe_head(&stages[0])),
                     Expr::Field(_)
                         | Expr::Builtin(Builtin::Length | Builtin::Keys | Builtin::KeysUnsorted)
-                )
-            ) =>
+                ) =>
         {
-            let answered = fold_lazy_object_stage::<S, V>(obj, &stages[0], optional, None);
-            hand_off_rest::<S, V>(answered, &stages[1..], optional, handoff)
+            let mut rests: Vec<&'e [Expr]> = vec![&stages[1..]];
+            let mut head = &stages[0];
+            while let Expr::Pipe(inner) = unwrap_paren(head) {
+                rests.push(&inner[1..]);
+                head = &inner[0];
+            }
+            let answered = fold_lazy_object_stage::<S, V>(obj, head, optional, None);
+            if let [rest] = rests[..] {
+                return hand_off_rest::<S, V>(answered, rest, optional, handoff);
+            }
+            // Innermost rest first: the order the chain runs in.
+            let chain: Vec<Expr> = rests
+                .iter()
+                .rev()
+                .flat_map(|rest| rest.iter().cloned())
+                .collect();
+            hand_off_rest_owned::<S, V>(answered, chain, optional, handoff)
         }
         // Any other stage reads the object as the owned value it stands for.
         _ => match obj.materialize_atomic::<S>() {
@@ -19137,7 +19187,7 @@ fn fold_pipe_stages_sink<S: EvalSemantics, V: DocumentValue>(
             Handoff::Rest(chain) => {
                 let after = &stages[j + 1..];
                 if after.is_empty() {
-                    return fold_pipe_stages_sink::<S, V>(current, chain, optional, sink);
+                    return fold_pipe_stages_sink::<S, V>(current, &chain, optional, sink);
                 }
                 let mut then = ThenSink::<S, V> {
                     rest: RestPipe::new(after),
@@ -19146,7 +19196,7 @@ fn fold_pipe_stages_sink<S: EvalSemantics, V: DocumentValue>(
                     flow: None,
                     mode: core::marker::PhantomData,
                 };
-                let flow = fold_pipe_stages_sink::<S, V>(current, chain, optional, &mut then);
+                let flow = fold_pipe_stages_sink::<S, V>(current, &chain, optional, &mut then);
                 return then.flow.take().unwrap_or(flow);
             }
         }
@@ -63937,6 +63987,29 @@ mod tests {
         assert_eq!(
             fold(object, "{a: .x, b: .y}", ".a[]"),
             (Kind::Rest(1), vec![json("[1,2]")])
+        );
+        // A chain whose heads nest is flattened: `.a` is read natively and the rest of the whole
+        // chain handed back, never the object (#8369's `obj_pipe_iter` materialized it).
+        for (stage, kind) in [
+            ("((.a | .[]) | tostring)", Kind::Rest(2)),
+            ("(((.a | .[]) | tostring) | length)", Kind::Rest(3)),
+            ("(((.a) | .[]) | tostring)", Kind::Rest(2)),
+        ] {
+            assert_eq!(
+                fold(object, "{a: .x, b: .y}", stage),
+                (kind, vec![json("[1,2]")]),
+                "{{a: .x, b: .y}} | {stage}"
+            );
+        }
+        // Nothing in the flattened rest answers more than once: folded on the spot.
+        assert_eq!(
+            fold(object, "{a: .x, b: .y}", "((.a | length) | . + 1)"),
+            (Kind::Kept, vec![json("3")])
+        );
+        // No native innermost head: the object is handed back, as for any other such stage.
+        assert_eq!(
+            fold(object, "{a: .x, b: .y}", "((.[] | .) | tostring)").0,
+            Kind::Owned
         );
         let keys = r#"{"b":1,"a":2}"#;
         assert_eq!(

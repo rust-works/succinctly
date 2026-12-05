@@ -101,6 +101,24 @@ const ROWS: &[(&str, &str)] = &[
         "[1]",
     ),
     (r#"[limit(1; [.[]] | (. | .[0][], ("B"|stderr)))]"#, "[1]"),
+    // A chain whose heads nest after a constructed object (#8369's `obj_pipe_iter` shape): the
+    // stop still ends the chain, so nothing past the element taken runs, or raises.
+    (
+        r#"[limit(1; {p: .a, q: .b} | ((.p | .[]) | (., ("B"|stderr))))]"#,
+        "[1]",
+    ),
+    (
+        r#"[limit(1; {p: .a} | ((.p | .[]) | if . == 2 then error("past") else . end))]"#,
+        "[1]",
+    ),
+    (
+        r#"[first({p: .a, q: .b} | (((.p | .[]) | . * 10) | (., error("past"))))]"#,
+        "[10]",
+    ),
+    (
+        "[limit(3; {p: .a, q: .b} | ((.p | .[]) | . * 10))]",
+        "[10,20]",
+    ),
 ];
 
 fn expect(
