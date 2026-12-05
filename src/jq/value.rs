@@ -5835,36 +5835,57 @@ impl OwnedValue {
                 (self.held <= self.cap).then_some(())
             }
         }
+        /// A node's written count: a scalar's inline, a container's through [`container`].
         fn walk(value: &OwnedValue, depth: usize, w: &mut Walk) -> Option<u64> {
-            check_value_tree_depth(depth).ok()?;
-            let (key, children): (Option<Key>, &mut dyn Iterator<Item = &OwnedValue>) = match value
-            {
-                OwnedValue::Array(items) => (
-                    items.is_shared().then(|| {
+            match value {
+                OwnedValue::Array(items) => {
+                    let key = items.is_shared().then(|| {
                         let (a, b, c) = items.storage_key();
                         Key::Array(a, b, c)
-                    }),
-                    &mut items.iter(),
-                ),
-                OwnedValue::Object(map) => (
-                    map.is_shared().then(|| {
+                    });
+                    container(key, items.iter(), depth, w)
+                }
+                OwnedValue::Object(map) => {
+                    let key = map.is_shared().then(|| {
                         let (a, b) = map.storage_key();
                         Key::Object(a, b)
-                    }),
-                    &mut map.occurrences().map(|(_, v)| v),
-                ),
+                    });
+                    container(key, map.occurrences().map(|(_, v)| v), depth, w)
+                }
                 _ => {
                     w.hold()?;
-                    return Some(1);
+                    Some(1)
                 }
-            };
+            }
+        }
+        /// A container's written count, remembered under `key` when another handle shares it.
+        /// Its scalar children are counted in its own loop, without a call each.
+        fn container<'v>(
+            key: Option<Key>,
+            children: impl Iterator<Item = &'v OwnedValue>,
+            depth: usize,
+            w: &mut Walk,
+        ) -> Option<u64> {
             if let Some(written) = key.as_ref().and_then(|key| w.seen.get(key)) {
                 return Some(*written);
             }
+            check_value_tree_depth(depth).ok()?;
             w.hold()?;
             let mut written = 1u64;
+            let mut children = children.peekable();
+            if children.peek().is_some() {
+                // The writer checks every node's depth, a scalar's too: past it, it refuses.
+                check_value_tree_depth(depth + 1).ok()?;
+            }
             for child in children {
-                written = written.saturating_add(walk(child, depth + 1, w)?);
+                let n = match child {
+                    OwnedValue::Array(_) | OwnedValue::Object(_) => walk(child, depth + 1, w)?,
+                    _ => {
+                        w.hold()?;
+                        1
+                    }
+                };
+                written = written.saturating_add(n);
             }
             if let Some(key) = key {
                 w.seen.insert(key, written);
