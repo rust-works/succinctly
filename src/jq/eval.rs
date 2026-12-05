@@ -103766,14 +103766,28 @@ fn is_unequal_nan_key(key: &OwnedValue) -> bool {
 /// parse instance in its payload bits (#3309), which [`OwnedValue::identical`] compares, so the
 /// runs are jq's. The order alone cannot say it, since `compare_values` puts a NaN before every
 /// NaN, the same instance included (#8310).
+///
+/// The same holds for an array or object key with a NaN somewhere inside it (#8385): jq's
+/// `jv_equal` finds one handle on one container equal to itself before it looks inside, and
+/// compares the contents element by element with the same rule, so `[nan] as $v |
+/// delpaths([[$v],[$v,0]])` is one run in jq and its shorter path deletes the key. The order puts
+/// the NaN first and never answers `Equal`, so such a pair is asked again with jq's `==`
+/// ([`owned_value_eq`], which runs that instance check at every depth). yq mode compares by value
+/// only, so the second question changes nothing there.
 fn same_delete_run<S: EvalSemantics>(next: &OwnedValue, key: &OwnedValue) -> bool {
     match compare_values::<S>(next, key) {
         core::cmp::Ordering::Equal => true,
-        _ => {
-            matches!(key, OwnedValue::NumberLiteral(..))
-                && is_nan_index_key(key)
-                && next.identical(key)
-        }
+        _ => match (next, key) {
+            (OwnedValue::Array(_), OwnedValue::Array(_))
+            | (OwnedValue::Object(_), OwnedValue::Object(_)) => {
+                S::EQUALITY_SHORT_CIRCUITS_ON_IDENTITY && owned_value_eq::<S>(next, key)
+            }
+            _ => {
+                matches!(key, OwnedValue::NumberLiteral(..))
+                    && is_nan_index_key(key)
+                    && next.identical(key)
+            }
+        },
     }
 }
 
