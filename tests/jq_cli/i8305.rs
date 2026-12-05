@@ -205,3 +205,71 @@ fn a_debug_after_a_parenthesised_identity_head_runs_once_8305() -> Result<()> {
     }
     Ok(())
 }
+
+/// A chain after a constructed object that the lazy fold cannot read the head of natively (a
+/// nested head, `.[]`) runs as the stream it is: each `debug` or `stderr` fires in jq's order
+/// and only for the outputs jq reaches before the error, not a stage at a time (#8369 review).
+/// `(input, program, stdout, stderr, exit)`, each captured from jq 1.7.1 with the input on stdin
+/// without a trailing newline.
+#[test]
+fn a_chain_after_a_constructed_object_fires_its_effects_in_jq_order_8305() -> Result<()> {
+    const ROWS: &[(&str, &str, &str, &str, i32)] = &[
+        (
+            INPUT,
+            "[{p: .a} | ((.p | (.[], 5)) | debug | .[])]",
+            "",
+            "[\"DEBUG:\",1]\njq: error (at <stdin>:0): Cannot iterate over number (1)\n",
+            5,
+        ),
+        (
+            INPUT,
+            "[{p: .a} | (.[] | .[] | debug | error)]",
+            "",
+            "[\"DEBUG:\",1]\njq: error (at <stdin>:0) (not a string): 1\n",
+            5,
+        ),
+        (
+            INPUT,
+            r#"[{p: .a} | ((.p | (.[], 5)) | (., ("B"|stderr)) | error)]"#,
+            "",
+            "jq: error (at <stdin>:0) (not a string): 1\n",
+            5,
+        ),
+        (
+            INPUT,
+            "[limit(-1; {p: .a} | ((.p | (.[], 5)) | debug | .[]))]",
+            "",
+            "[\"DEBUG:\",1]\njq: error (at <stdin>:0): Cannot iterate over number (1)\n",
+            5,
+        ),
+        (
+            INPUT,
+            r#"[{p: .a} | ((.p | .[] | ("S"|stderr), .) | debug)]"#,
+            "[\"S\",1,\"S\",2]\n",
+            "S[\"DEBUG:\",\"S\"]\n[\"DEBUG:\",1]\nS[\"DEBUG:\",\"S\"]\n[\"DEBUG:\",2]\n",
+            0,
+        ),
+        (
+            r#"{"a":"s","b":[1]}"#,
+            r#"[({q: .b, p: .a} | (.[] | $__loc__.line | debug | error | type)) // "d"]"#,
+            "",
+            "[\"DEBUG:\",1]\njq: error (at <stdin>:0) (not a string): 1\n",
+            5,
+        ),
+    ];
+    for &(input, program, stdout, stderr, code) in ROWS {
+        for program in [program.to_string(), format!("{DEF}{program}")] {
+            let args = ["-c", program.as_str()];
+            let want = (stdout.to_string(), stderr.to_string(), code);
+            assert_eq!(run_jq_full(&args, Some(input))?, want, "{program}");
+            if program.starts_with("def") {
+                assert_eq!(
+                    run_jq_shipped(&args, Some(input))?,
+                    want,
+                    "shipped: {program}"
+                );
+            }
+        }
+    }
+    Ok(())
+}

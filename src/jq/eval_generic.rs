@@ -17443,20 +17443,13 @@ fn hand_off_rest<'e, S: EvalSemantics, V: DocumentValue>(
     }
 }
 
-/// [`hand_off_rest`] for a chain the fold flattened (#8305), which no slice of the program holds.
-fn hand_off_rest_owned<S: EvalSemantics, V: DocumentValue>(
-    head: GenericResult<V>,
-    rest: Vec<Expr>,
-    optional: bool,
-    handoff: Option<&mut Handoff<'_>>,
-) -> GenericResult<V> {
-    match handoff {
-        Some(handoff) if rest.iter().any(stage_streams_past_lazy::<S>) => {
-            *handoff = Handoff::Rest(Cow::Owned(rest));
-            head
-        }
-        _ => fold_pipe_stages::<S, V>(head, &rest, optional),
-    }
+/// A stage the lazy object fold reads natively and whole (#8305): `.k`, `length`, `keys`,
+/// `keys_unsorted`.
+fn reads_object_natively(stage: &Expr) -> bool {
+    matches!(
+        unwrap_paren(stage),
+        Expr::Field(_) | Expr::Builtin(Builtin::Length | Builtin::Keys | Builtin::KeysUnsorted)
+    )
 }
 
 /// The first stage a chain runs (#8305): `stage` itself, or the head of its head when the chain's
@@ -17872,23 +17865,25 @@ fn fold_lazy_object_stage<'e, S: EvalSemantics, V: DocumentValue>(
                     .collect(),
             ))
         }
-        // Folded eagerly, a chain reads its head natively and folds its rest, as always.
-        Expr::Pipe(stages) if !stages.is_empty() && handoff.is_none() => {
+        // #8305: a chain this arm reads the head of natively and whole (`.k`, `length`, `keys`).
+        // Any other chain takes the fallback below: folded here a stage at a time, each stage
+        // would run to its end before the next, and a `debug` or `stderr` in it would fire out of
+        // jq's order.
+        Expr::Pipe(stages) if stages.first().is_some_and(reads_object_natively) => {
             let answered = fold_lazy_object_stage::<S, V>(obj, &stages[0], optional, None);
-            fold_pipe_stages::<S, V>(answered, &stages[1..], optional)
+            hand_off_rest::<S, V>(answered, &stages[1..], optional, handoff)
         }
         // #8305: streamed, a chain whose head nests (`((.p | .[]) | .id)`) is flattened to the
         // chain it is (`.p | .[] | .id`), so its innermost head is read natively and the rest
-        // handed back whole. Folding the nested head on its own would fold its rest (`.[]`)
-        // eagerly, and the fallback below would materialize the whole object (#8369's
-        // `obj_pipe_iter`: +190% instructions, 125 MB to 654 MB).
+        // handed back whole, to stream. The fallback would materialize the whole object (#8369's
+        // `obj_pipe_iter`: +190% instructions, 125 MB to 654 MB). Collected, or where no stage of
+        // the rest answers more than once, it takes the fallback as before.
         Expr::Pipe(stages)
-            if !stages.is_empty()
-                && matches!(
-                    unwrap_paren(innermost_pipe_head(&stages[0])),
-                    Expr::Field(_)
-                        | Expr::Builtin(Builtin::Length | Builtin::Keys | Builtin::KeysUnsorted)
-                ) =>
+            if handoff.is_some()
+                && stages
+                    .first()
+                    .is_some_and(|head| matches!(unwrap_paren(head), Expr::Pipe(_)))
+                && reads_object_natively(innermost_pipe_head(&stages[0])) =>
         {
             let mut rests: Vec<&'e [Expr]> = vec![&stages[1..]];
             let mut head = &stages[0];
@@ -17896,17 +17891,26 @@ fn fold_lazy_object_stage<'e, S: EvalSemantics, V: DocumentValue>(
                 rests.push(&inner[1..]);
                 head = &inner[0];
             }
-            let answered = fold_lazy_object_stage::<S, V>(obj, head, optional, None);
-            if let [rest] = rests[..] {
-                return hand_off_rest::<S, V>(answered, rest, optional, handoff);
-            }
-            // Innermost rest first: the order the chain runs in.
-            let chain: Vec<Expr> = rests
+            let streams = rests
                 .iter()
-                .rev()
-                .flat_map(|rest| rest.iter().cloned())
-                .collect();
-            hand_off_rest_owned::<S, V>(answered, chain, optional, handoff)
+                .any(|rest| rest.iter().any(stage_streams_past_lazy::<S>));
+            match handoff {
+                Some(handoff) if streams => {
+                    // Innermost rest first: the order the chain runs in.
+                    let chain: Vec<Expr> = rests
+                        .iter()
+                        .rev()
+                        .flat_map(|rest| rest.iter().cloned())
+                        .collect();
+                    let answered = fold_lazy_object_stage::<S, V>(obj, head, optional, None);
+                    *handoff = Handoff::Rest(Cow::Owned(chain));
+                    answered
+                }
+                handoff => match obj.materialize_atomic::<S>() {
+                    Ok(owned) => hand_off_owned::<S, V>(expr, owned, optional, handoff),
+                    Err(e) => GenericResult::Error(e),
+                },
+            }
         }
         // Any other stage reads the object as the owned value it stands for.
         _ => match obj.materialize_atomic::<S>() {
