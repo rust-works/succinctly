@@ -4,12 +4,12 @@
   "max_pr_growth": 0.01,
   "targets": {
     "aarch64-unknown-linux-gnu": {
-      "bytes": 15932024,
-      "measured": "CI perf-guard ARM64-Linux, ubuntu-24.04-arm, rustc 1.100.0, 044aa8c52 (PR #7395, job 135648800479)"
+      "bytes": 17524608,
+      "measured": "CI perf-guard ARM64-Linux, ubuntu-24.04-arm, rustc 1.100.1, main 865c48371 (run 47545852546, job 145754235274; #8074)"
     },
     "x86_64-unknown-linux-gnu": {
-      "bytes": 19321128,
-      "measured": "CI perf-guard x86_64, ubuntu-26.04, rustc 1.100.0, 044aa8c52 (PR #7395, job 135648800376)"
+      "bytes": 21195936,
+      "measured": "CI perf-guard x86_64, ubuntu-26.04, rustc 1.100.1, main 865c48371 (run 47545852546, job 145754235255; #8072)"
     }
   }
 }
