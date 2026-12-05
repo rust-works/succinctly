@@ -272,6 +272,37 @@ fn stages_over_a_shared_value_answer_as_jq_7946() -> Result<()> {
     check(rows, &format!("{DAG3} | "), Some("0"), true)
 }
 
+/// The type filters over a shared value that holds `null`, `true` and `false` as well, at budget
+/// 0 (#7946's review): each filter keeps its own kinds (`nulls` and `booleans` among them, which
+/// [`DAG3`] cannot tell apart), and as a `paths(f)` condition `nulls` and `false` select nothing.
+#[test]
+fn type_filters_over_a_shared_value_answer_as_jq_7946() -> Result<()> {
+    let producer = r#"reduce range(3) as $i ({"n":null,"t":true,"f":false,"x":1.000,"s":"é","a":[]}; {b: ., a: [., $i, null, false]}) | "#;
+    let rows: &[Row] = &[
+        (
+            "[([.. | nulls] | length), ([.. | booleans] | length), ([.. | values] | length), ([.. | scalars] | length), ([.. | iterables] | length), ([.. | numbers] | length), ([.. | strings] | length), ([.. | arrays] | length), ([.. | objects] | length)]",
+            "[15,23,76,61,30,15,8,15,15]\n",
+            "",
+            0,
+        ),
+        (
+            "[([.. | booleans] | unique), ([.. | nulls] | unique), ([.. | scalars] | unique)]",
+            "[[false,true],[null],[null,false,true,0,1.000,2,\"é\"]]\n",
+            "",
+            0,
+        ),
+        (
+            "[.. | [(nulls|0), (booleans|1), (numbers|2), (strings|3), (arrays|4), (objects|5), (iterables|6), (scalars|7), (values|8)]] | unique",
+            "[[0,7],[1,7,8],[2,7,8],[3,7,8],[4,6,8],[5,6,8]]\n",
+            "",
+            0,
+        ),
+        ("[paths(booleans)] | length", "8\n", "", 0),
+        ("[paths(nulls)]", "[]\n", "", 0),
+    ];
+    check(rows, producer, Some("0"), true)
+}
+
 /// Stages the shared run does not take keep today's bridge: one that reads `input` or breaks out
 /// to a label. A value whose text is under four times its nodes (no sharing to speak of) is
 /// written out even past the budget, and under the default budget a small DAG is too.
