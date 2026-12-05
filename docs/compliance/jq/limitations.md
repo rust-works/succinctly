@@ -13596,6 +13596,7 @@ A slice is a view on its array's storage in jq, so any two equally long slices o
 
 The rule holds for slices, slices of slices, slices bound to variables or nested in arrays and objects at any depth, `x + []`, `null + x`, `first`/`last`/`limit` of a slice, `getpath` with a slice descriptor, and a `reduce` that slices its state.
 Every consumer of `jv_equal` observes it: `==`, `!=`, `unique`, `unique_by`, `group_by`, array `-`, `index`/`indices`/`rindex` with an array argument, `IN`, `any`/`all`, and object equality.
+So does `delpaths`, which groups the paths it deletes into runs of equal keys (#8385): `[1,2] as $a | {"a":1} | try delpaths([[$a[0:1]],[$a[1:2],0]]) catch .` is `"Cannot delete array field of object"` in jq 1.7.1, whose one run deletes the shorter path's key, and `"Cannot index object with array"` here, where the two slices key two runs.
 `bsearch` observes it in 1.7.1 only: 1.8.2 implements it in C with `jv_cmp`, which compares by value.
 Ordering (`<`, `sort`, `min`, `max`, `min_by`), `contains`/`inside` and `tojson` compare by value in all three.
 So does any copy: `map(.)`, `[.[]]`, `[] + x`, `tojson | fromjson`, a write, `del`, `walk`, and a slice starting 65,536 or more elements into its storage, which jq copies (`[range(70000)] | .[65530:65534] == .[65534:65538]` is `true` in jq, `.[65536:65540] == .[65540:65544]` is `false`).
