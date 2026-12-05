@@ -455,6 +455,22 @@ std::thread_local! {
 #[cold]
 #[inline(never)]
 pub(super) fn meter_tick(it: &Interp<'_>) -> Result<(), Raise> {
+    meter_read(it, 0, false)
+}
+
+/// A leaf's collector is about to grow by `extra` bytes of slots, 1 MiB or more
+/// ([`Interp::meter_growth`]): with a meter on, sample the process now, whatever the clock says,
+/// and refuse the run if its memory and the growth pass the limit, as the machine refuses an
+/// accumulator's growth, so a doubling never takes a run from below the limit to twice it.
+#[cold]
+#[inline(never)]
+pub(super) fn meter_growth_sample(it: &Interp<'_>, extra: usize) -> Result<(), Raise> {
+    meter_read(it, extra, true)
+}
+
+/// [`meter_tick`] and [`meter_growth_sample`]: `force` samples without asking the clock, and
+/// `extra` bytes are added to the sample before it is compared with the limit.
+fn meter_read(it: &Interp<'_>, extra: usize, force: bool) -> Result<(), Raise> {
     let Some(mut meter) = it.meter.get() else {
         it.meter_left.set(u32::MAX);
         return Ok(());
@@ -472,7 +488,7 @@ pub(super) fn meter_tick(it: &Interp<'_>) -> Result<(), Raise> {
         }
         let now = ticks::now();
         meter.reads = meter.reads.saturating_sub(1);
-        let counted = now.wrapping_sub(meter.sampled) >= meter.per_ms;
+        let counted = force || now.wrapping_sub(meter.sampled) >= meter.per_ms;
         if !counted && meter.reads > 0 {
             it.meter.set(Some(meter));
             return Ok(());
@@ -516,7 +532,7 @@ pub(super) fn meter_tick(it: &Interp<'_>) -> Result<(), Raise> {
         n.set((ticks, samples + 1, refusals));
     });
     match (probe.sample)() {
-        Some(now) if now > probe.limit => {
+        Some(now) if now.saturating_add(extra) > probe.limit => {
             #[cfg(test)]
             METER_TICKS.with(|n| {
                 let (ticks, samples, refusals) = n.get();
@@ -535,7 +551,7 @@ pub(super) fn meter_tick(it: &Interp<'_>) -> Result<(), Raise> {
 /// entries are theirs, counted when they were built, or shared; what it does not see (a middle
 /// entry, anything two levels down) is the clock's to catch ([`Vm::check_clock`]).
 #[inline(always)]
-pub(super) fn estimate(v: &OwnedValue) -> usize {
+fn estimate(v: &OwnedValue) -> usize {
     match v {
         OwnedValue::Array(items) => {
             let ends = match (items.first(), items.last()) {
@@ -3876,15 +3892,18 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 if first.is_none() {
                     first = Some(v);
                 } else {
-                    // Uncounted by the machine, as an accumulator is, but grown fallibly and
-                    // counted by the leaf's meter (#8381).
-                    if rest.len() == rest.capacity() && reserve(&mut rest).is_err() {
-                        full = true;
-                        return Err(Raise::Stop);
+                    // Uncounted by the machine, as an accumulator is, but grown fallibly, and
+                    // a growth is a check point of the leaf's meter (#8381).
+                    if rest.len() == rest.capacity() {
+                        if rest.capacity() >= METER_SLOTS {
+                            it.meter_growth(rest.capacity())?;
+                        }
+                        if reserve(&mut rest).is_err() {
+                            full = true;
+                            return Err(Raise::Stop);
+                        }
                     }
-                    let heavy = holds_heap(&v);
                     rest.push(v);
-                    return it.meter_pushed(heavy, &rest);
                 }
                 Ok(())
             });

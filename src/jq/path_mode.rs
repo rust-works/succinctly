@@ -1487,19 +1487,11 @@ pub struct Interp<'e> {
     meter: Cell<Option<vm::LeafMeter>>,
 }
 
-/// The scalars a collector or a leaf's buffer takes between two check points of the leaf meter
-/// ([`Interp::meter_pushed`], #8381): a power of two, so the test is a mask.
-const METER_SCALARS: usize = 64;
-
-/// Whether `v` can hold heap of its own: a string or a container, which a leaf's meter weighs by
-/// its estimate ([`Interp::meter_pushed`], #8381).
-#[inline(always)]
-fn holds_heap(v: &OwnedValue) -> bool {
-    matches!(
-        v,
-        OwnedValue::Array(_) | OwnedValue::Object(_) | OwnedValue::String(_)
-    )
-}
+/// The capacity, in values, from which a collector's or a leaf buffer's growth is a check point
+/// of the leaf meter ([`Interp::meter_growth`], #8381): a smaller vector's growth is not, so a
+/// collection of a few values pays nothing, and the values it holds are counted when the vector
+/// that holds it grows.
+const METER_SLOTS: usize = 64;
 
 /// How a run ended.
 #[derive(Debug)]
@@ -3799,33 +3791,25 @@ impl<'e> Interp<'e> {
         }
     }
 
-    /// The leaf meter's check point for the value just pushed onto `held`, its last
-    /// ([`vm::LeafMeter`], #8381). A string or a container (`heavy`, [`holds_heap`]) counts one,
-    /// and one more for every 4 KiB it is estimated to hold, out of line. A number, a boolean or
-    /// `null` counts only as the [`METER_SCALARS`]th since the last, read off the length `held`
-    /// already has in a register: a mask and a branch per push, where a decrement of the shared
-    /// countdown cost `[range(3e6)]` in a leaf 9% more instructions.
-    #[inline(always)]
-    fn meter_pushed(&self, heavy: bool, held: &[OwnedValue]) -> R {
-        if heavy {
-            if let Some(v) = held.last() {
-                return self.meter_heap(v);
-            }
-        }
-        if held.len() % METER_SCALARS == 0 {
-            return self.meter_point(METER_SCALARS as u32);
-        }
-        Ok(())
-    }
-
-    /// [`Self::meter`] for a string or a container: weighed by its estimate, out of line so the
-    /// estimate does not weigh on the loops' registers.
+    /// The leaf meter's check point for a collector or a leaf's buffer that is full at `cap`
+    /// values, [`METER_SLOTS`] or more, and about to double ([`vm::LeafMeter`], #8381). A growth
+    /// that adds 1 MiB of slots or more samples the process ([`vm::meter_growth_sample`]) and is
+    /// refused if the process and the new slots pass the limit; a smaller one counts one, and one
+    /// more for every 4 KiB it adds. A push that does not grow the vector costs nothing, where a
+    /// check at every push cost `[range(3e6)]` in a leaf 7-8% more instructions; what the values
+    /// hold is seen at the next growth, so a run passes the limit by at most what its values
+    /// come to hold between two growths of the collector that holds them.
     #[inline(never)]
-    fn meter_heap(&self, v: &OwnedValue) -> R {
-        let weight = u32::try_from(vm::estimate(v) >> 12)
-            .unwrap_or(u32::MAX)
-            .saturating_add(1);
-        self.meter_point(weight)
+    fn meter_growth(&self, cap: usize) -> R {
+        let added = cap.saturating_mul(core::mem::size_of::<OwnedValue>());
+        if added >= 1 << 20 {
+            return vm::meter_growth_sample(self, added);
+        }
+        self.meter_point(
+            u32::try_from(added >> 12)
+                .unwrap_or(u32::MAX)
+                .saturating_add(1),
+        )
     }
 
     /// Count `weight` check points down, reading the clock when they run out ([`vm::meter_tick`]).
@@ -4530,10 +4514,13 @@ impl<'e> Interp<'e> {
         }
         let mut items = Vec::new();
         self.eval(inner, env, input, reg.clone(), &mut |v, _| {
-            // Pushed first, so the value is not held aside for the meter's error path.
-            let heavy = holds_heap(&v);
+            // A check point of the leaf meter only where the push would grow a large enough
+            // vector (#8381).
+            if items.len() == items.capacity() && items.capacity() >= METER_SLOTS {
+                self.meter_growth(items.capacity())?;
+            }
             items.push(v);
-            self.meter_pushed(heavy, &items)
+            Ok(())
         })?;
         sink(OwnedValue::Array(items.into()), reg)
     }
