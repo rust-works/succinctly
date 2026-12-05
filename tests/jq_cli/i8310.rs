@@ -86,10 +86,10 @@ fn run(program: &str, stdin: &str, arm: Arm, dir: &Path) -> Result<(String, Stri
 }
 
 /// One row: the program, standard input (empty: `-n`), and jq's stdout, stderr and exit status.
-type Row<'a> = (&'a str, &'a str, &'a str, &'a str, i32);
+pub(crate) type Row<'a> = (&'a str, &'a str, &'a str, &'a str, i32);
 
 /// Check each row on every arm and on the shipped evaluators, each against jq.
-fn check(rows: &[Row<'_>]) -> Result<()> {
+pub(crate) fn check(rows: &[Row<'_>]) -> Result<()> {
     let dir = tempfile::tempdir()?;
     for &(program, stdin, want_out, want_err, want_code) in rows {
         let want = (want_out, want_err, want_code);
@@ -394,8 +394,8 @@ fn setpath_on_null_through_a_slice_builds_a_new_array_8310() -> Result<()> {
 
 /// A NaN parsed from text equals itself in jq, so it ends its run of paths and jq returns: one
 /// that ends its path is deleted as any number is, from the container it is in, and one met on a
-/// `null` names nothing. Two separately parsed NaNs, and one bound once and used twice, delete
-/// the same.
+/// `null` names nothing. Runs follow jq's allocations: one NaN held in two places is one run, so
+/// its longer path is never read, and two NaNs parsed separately are two, so it is.
 #[test]
 fn delpaths_deletes_a_parsed_nan_key_as_jq_does_8310() -> Result<()> {
     const OBJECT: &str = "\"Cannot delete number field of object\"\n";
@@ -453,6 +453,20 @@ fn delpaths_deletes_a_parsed_nan_key_as_jq_does_8310() -> Result<()> {
             r#"{"a":null,"b":1} | delpaths("[[\"a\",nan,0],[\"b\"]]"|fromjson)"#,
             "",
             "{\"a\":null}\n",
+            "",
+            0,
+        ),
+        (
+            r#"true | try (("nan"|fromjson) as $v | delpaths([[$v],[$v,0]])) catch ."#,
+            "",
+            "\"Cannot delete fields from boolean\"\n",
+            "",
+            0,
+        ),
+        (
+            r#"true | try delpaths("[[nan],[nan,0]]"|fromjson) catch ."#,
+            "",
+            "\"Cannot index boolean with number\"\n",
             "",
             0,
         ),
