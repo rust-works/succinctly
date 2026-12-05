@@ -1485,6 +1485,10 @@ pub struct Interp<'e> {
     /// The meter of the call-machine run this interpreter evaluates leaves for, if that run has
     /// a memory probe or its source; `None` elsewhere.
     meter: Cell<Option<vm::LeafMeter>>,
+    /// The CPU counter's value from which a fold's step reads the leaf meter's clock
+    /// ([`vm::meter_due`], #8381): the last sample's plus a millisecond, `0` before the first
+    /// read of a run, and `u64::MAX` with no meter on.
+    meter_due: Cell<u64>,
 }
 
 /// The capacity, in values, from which a collector's or a leaf buffer's growth is a check point
@@ -1500,13 +1504,18 @@ const METER_SLOTS: usize = 64;
 /// allocate, where through the countdown it was 256 steps' worth, 2.4 GB against 512 MiB.
 const METER_STEPS: u32 = 8;
 
+/// The steps of a fold in a leaf between two reads of the leaf meter's clock whatever the CPU's
+/// counter says (#8381), so a counter that stalls cannot leave a fold unsampled.
+const METER_BACKSTOP_STEPS: u32 = 512;
+
 /// Count a step of a fold in a leaf ([`METER_STEPS`], #8381): whether it is one that reads the
-/// leaf meter's clock.
+/// leaf meter's clock, every [`METER_STEPS`]th once the CPU's counter has passed the meter's
+/// deadline ([`vm::meter_due`], an inline compare), and every [`METER_BACKSTOP_STEPS`]th.
 #[inline(always)]
-fn fold_step(steps: &Cell<u32>) -> bool {
+fn fold_step(it: &Interp<'_>, steps: &Cell<u32>) -> bool {
     let n = steps.get().wrapping_add(1);
     steps.set(n);
-    n % METER_STEPS == 0
+    n % METER_STEPS == 0 && (n % METER_BACKSTOP_STEPS == 0 || vm::meter_due(it))
 }
 
 /// How a run ended.
@@ -3804,6 +3813,7 @@ impl<'e> Interp<'e> {
             mode,
             meter_left: Cell::new(u32::MAX),
             meter: Cell::new(None),
+            meter_due: Cell::new(u64::MAX),
         }
     }
 
@@ -3828,11 +3838,24 @@ impl<'e> Interp<'e> {
         )
     }
 
-    /// Push `v` onto `items`, a collector that is full at [`METER_SLOTS`] values or more: a check
-    /// point of the leaf meter first ([`Self::meter_growth`], #8381). Out of line, so the
-    /// collector's closure keeps the shape it had before the meter.
+    /// Push `v` onto `items`, a collector that is full (#8381). Out of line, so the collector's
+    /// closure has no growth path; a small collector (`[.]`'s first push) grows here as `push`
+    /// would, and one of [`METER_SLOTS`] values or more is a check point of the leaf meter first
+    /// ([`Self::push_metered`]).
     #[inline(never)]
     fn push_growing(&self, items: &mut Vec<OwnedValue>, v: OwnedValue) -> R {
+        if items.capacity() >= METER_SLOTS {
+            return self.push_metered(items, v);
+        }
+        items.push(v);
+        Ok(())
+    }
+
+    /// [`Self::push_growing`] for a collector of [`METER_SLOTS`] values or more: the leaf meter's
+    /// check point ([`Self::meter_growth`]), then the push. Out of line, so a small collector's
+    /// growth does not save the registers this path needs.
+    #[inline(never)]
+    fn push_metered(&self, items: &mut Vec<OwnedValue>, v: OwnedValue) -> R {
         self.meter_growth(items.capacity())?;
         items.push(v);
         Ok(())
@@ -4540,10 +4563,10 @@ impl<'e> Interp<'e> {
         }
         let mut items = Vec::new();
         self.eval(inner, env, input, reg.clone(), &mut |v, _| {
-            // A full vector of 64 values or more grows out of line, a check point of the leaf
-            // meter (#8381), so a push with room tests what `push` tests and nothing more, and a
-            // small collector's growth (`[.]`'s first push) stays the plain push it was.
-            if items.len() == items.capacity() && items.capacity() >= METER_SLOTS {
+            // A full vector grows out of line, a check point of the leaf meter once it holds 64
+            // values or more (#8381), so a push with room tests what `push` tests and nothing
+            // more: the closure then has no growth path, and no frame to save for one.
+            if items.len() == items.capacity() {
                 return self.push_growing(&mut items, v);
             }
             items.push(v);
@@ -4922,7 +4945,7 @@ impl<'e> Interp<'e> {
                         // this closure, which calls out already, so that the source's closure
                         // stays a tail call with no frame of its own; the state is not weighed,
                         // which would count an appended-to state over and over.
-                        if fold_step(&steps) {
+                        if fold_step(self, &steps) {
                             vm::meter_tick(self)?;
                         }
                         let current = match state.replace(OwnedValue::Null) {
@@ -5137,7 +5160,7 @@ impl<'e> Interp<'e> {
             self.eval(source, env, input.clone(), reg_init, &mut |s, reg_s| {
                 self.destructure(patterns, s, env, reg_s, &mut |env_p, reg_p| {
                     // Every 8th step reads the leaf meter's clock (#8381), as in `reduce`.
-                    if fold_step(&steps) {
+                    if fold_step(self, &steps) {
                         vm::meter_tick(self)?;
                     }
                     let current = state.replace(OwnedValue::Null);

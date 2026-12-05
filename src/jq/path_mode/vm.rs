@@ -468,11 +468,40 @@ pub(super) fn meter_growth_sample(it: &Interp<'_>, extra: usize) -> Result<(), R
     meter_read(it, extra, true)
 }
 
+/// Keep `meter` for the run, and the deadline a fold's step compares the CPU's counter with
+/// ([`meter_due`]): a millisecond past its last sample, once the counter's rate is known.
+#[inline(always)]
+fn store_meter(it: &Interp<'_>, meter: LeafMeter) {
+    #[cfg(feature = "std")]
+    it.meter_due.set(meter.sampled.saturating_add(meter.per_ms));
+    it.meter.set(Some(meter));
+}
+
+/// Whether a fold's step is due to read the leaf meter's clock (#8381): the CPU's counter has
+/// passed the deadline the last read left ([`store_meter`]). An instruction and a compare, so a
+/// fold can ask every 8th step; never with no meter on.
+#[inline(always)]
+pub(super) fn meter_due(it: &Interp<'_>) -> bool {
+    #[cfg(feature = "std")]
+    {
+        ticks::now() >= it.meter_due.get()
+    }
+    // No clock without `std`: a fold's every 8th step reads the meter, which samples.
+    #[cfg(not(feature = "std"))]
+    {
+        it.meter_due.get() != u64::MAX
+    }
+}
+
 /// [`meter_tick`] and [`meter_growth_sample`]: `force` samples without asking the clock, and
 /// `extra` bytes are added to the sample before it is compared with the limit.
 fn meter_read(it: &Interp<'_>, extra: usize, force: bool) -> Result<(), Raise> {
+    // Without `std` there is no clock to bypass: every read samples.
+    #[cfg(not(feature = "std"))]
+    let _ = force;
     let Some(mut meter) = it.meter.get() else {
         it.meter_left.set(u32::MAX);
+        it.meter_due.set(u64::MAX);
         return Ok(());
     };
     it.meter_left.set(METER_EVERY);
@@ -490,7 +519,7 @@ fn meter_read(it: &Interp<'_>, extra: usize, force: bool) -> Result<(), Raise> {
         meter.reads = meter.reads.saturating_sub(1);
         let counted = force || now.wrapping_sub(meter.sampled) >= meter.per_ms;
         if !counted && meter.reads > 0 {
-            it.meter.set(Some(meter));
+            store_meter(it, meter);
             return Ok(());
         }
         meter.reads = LEAF_BACKSTOP;
@@ -500,12 +529,12 @@ fn meter_read(it: &Interp<'_>, extra: usize, force: bool) -> Result<(), Raise> {
             match meter.at {
                 Some(at) if clock.duration_since(at) >= SAMPLE_PERIOD => {}
                 Some(_) => {
-                    it.meter.set(Some(meter));
+                    store_meter(it, meter);
                     return Ok(());
                 }
                 None => {
                     meter.at = Some(clock);
-                    it.meter.set(Some(meter));
+                    store_meter(it, meter);
                     return Ok(());
                 }
             }
@@ -518,12 +547,13 @@ fn meter_read(it: &Interp<'_>, extra: usize, force: bool) -> Result<(), Raise> {
             meter.probe = make();
         }
     }
-    it.meter.set(Some(meter));
+    store_meter(it, meter);
     let Some(probe) = meter.probe else {
         // A source that makes none: the run has no probe, and the leaf counts no further. The
         // meter stays, with neither, so the machine does not ask the source again
         // ([`Vm::resolve_probe`]).
         it.meter_left.set(u32::MAX);
+        it.meter_due.set(u64::MAX);
         return Ok(());
     };
     #[cfg(test)]
@@ -2312,6 +2342,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 self.sampler.left = u32::MAX;
                 // The leaves give it up with the run (#8381).
                 self.it.meter.set(None);
+                self.it.meter_due.set(u64::MAX);
             }
             return None;
         };
@@ -2986,9 +3017,14 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         } else {
             u32::MAX
         });
+        let due = self
+            .it
+            .meter_due
+            .replace(if meter.is_some() { 0 } else { u64::MAX });
         let result = self.exec_loop(input, on_value);
         self.it.meter.set(outer);
         self.it.meter_left.set(left);
+        self.it.meter_due.set(due);
         result
     }
 
