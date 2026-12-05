@@ -4,8 +4,8 @@
 //! The shipped evaluators refuse a zero-argument `def`'s tail loop after 2^20 outputs
 //! (`f/0: maximum outputs exceeded`, #5379), to keep a collector from exhausting memory; jq 1.7.1
 //! has no such bound. `succinctly jq` gives the machine a probe of the process's resident memory
-//! (`/proc/self/statm` on Linux, the larger of the physical footprint and the resident size on
-//! macOS) and a limit computed from the memory available to it, and the machine samples it as it
+//! (`/proc/self/statm` on Linux, the physical footprint plus the pages marked reusable on macOS)
+//! and a limit computed from the memory available to it, and the machine samples it as it
 //! runs, refusing past the limit with
 //! `memory limit exceeded`. So it answers as jq does where the shipped evaluators refuse a loop's
 //! outputs, and refuses in bounded memory where jq grows until its allocation fails. These rows
@@ -248,7 +248,7 @@ fn a_run_of_leaves_the_estimate_cannot_see_is_refused_8064() -> Result<()> {
 /// A document refused at the limit does not end the run (#8064): every later document is still
 /// run, and each either answers as alone or is refused with the memory wording. Which, depends on
 /// the platform and the allocator: the limit is the process's memory as the system reports it,
-/// and an allocator keeps blocks a document freed (macOS's footprint and resident size count
+/// and an allocator keeps blocks a document freed (macOS's footprint counts
 /// them), so a document after one that came close to the limit can be refused at its start
 /// (`docs/compliance/jq/limitations.md`). This pins what Linux and macOS share.
 #[test]

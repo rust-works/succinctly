@@ -174,8 +174,8 @@ const SHIPPED: Limits = Limits {
 /// How a run reads the memory the process holds, and the most it may (#8064).
 ///
 /// The library reads no figure of the process itself: the CLI installs one, sampling its resident
-/// memory (`/proc/self/statm` on Linux, the larger of the physical footprint and the resident
-/// size on macOS) against a limit it computes once per process from the memory available to it.
+/// memory (`/proc/self/statm` on Linux, the physical footprint plus the pages marked reusable on
+/// macOS) against a limit it computes once per process from the memory available to it.
 #[derive(Clone, Copy)]
 pub(super) struct MemoryProbe {
     /// The bytes the process holds now, `None` when they cannot be read.
