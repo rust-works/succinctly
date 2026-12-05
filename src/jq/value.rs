@@ -5809,14 +5809,22 @@ impl OwnedValue {
     /// the first than of the second, and the second is what jq holds. `None` past the value
     /// depth the writer refuses at, where the writer's own refusal answers instead.
     ///
-    /// One walk, linear in the distinct nodes: a container another handle shares is counted
-    /// once and its count remembered by its storage ([`ArrayOf::storage_key`],
+    /// One walk, linear in the distinct nodes. A container another handle shares is counted once
+    /// and its count remembered by its storage ([`ArrayOf::storage_key`],
     /// [`ObjectMapOf::storage_key`]); one only this tree holds cannot be met twice and is not
-    /// remembered. An object's key is not a node here: the measure is a ratio, and keys only
-    /// scale both sides alike. The written count saturates.
+    /// remembered. An array's storage can be shared by windows on it that are different nodes
+    /// (`.[0:2]` and `.[0:1]` of one array), so a shared array's elements are walked once for the
+    /// whole storage, their written counts kept as running sums, and each window's count is the
+    /// sum over its range: an element only that storage holds is not walked again for each window
+    /// (#7946's review: the value `[., 1] | [.[0:2], .[0:1]]` builds when repeated `N` times holds
+    /// about `4N` nodes, and was walked `2^N` times). Every element of the storage counts as held, those outside the window
+    /// included, as jq holds them too; one past the writer's depth refuses here even outside
+    /// the window, which leaves the value to the writer. An object's key is not a node here: the
+    /// measure is a ratio, and keys only scale both sides alike. The written count saturates.
     ///
-    /// `cap` bounds the walk: it gives up, `None`, once it has met more than `cap` distinct nodes,
-    /// so a large value that shares nothing costs at most `cap` visits however wide or deep it is.
+    /// `cap` bounds the walk: it gives up, `None`, once it has made more than `cap` visits (a
+    /// node walked, or a remembered count read for one met again), so a large value costs at most
+    /// `cap` visits however wide or deep it is, or however many times it places one shared part.
     pub(crate) fn written_and_held_nodes(&self, cap: u64) -> Option<(u64, u64)> {
         #[derive(PartialEq, Eq, PartialOrd, Ord)]
         enum Key {
@@ -5825,26 +5833,31 @@ impl OwnedValue {
         }
         struct Walk {
             seen: alloc::collections::BTreeMap<Key, u64>,
+            /// A shared array storage's running sums of its elements' written counts, by its
+            /// address: entry `i` is the sum over the first `i` elements.
+            sums: alloc::collections::BTreeMap<usize, Vec<u64>>,
             held: u64,
+            visits: u64,
             cap: u64,
         }
         impl Walk {
-            /// One more distinct node, or `None` past the cap.
+            /// One more visit, or `None` past the cap.
+            fn visit(&mut self) -> Option<()> {
+                self.visits += 1;
+                (self.visits <= self.cap).then_some(())
+            }
+            /// One more distinct node, visited.
             fn hold(&mut self) -> Option<()> {
                 self.held += 1;
-                (self.held <= self.cap).then_some(())
+                self.visit()
             }
         }
-        /// A node's written count: a scalar's inline, a container's through [`container`].
+        /// A node's written count: a scalar's inline, a container's through [`container`] or
+        /// [`window`].
         fn walk(value: &OwnedValue, depth: usize, w: &mut Walk) -> Option<u64> {
             match value {
-                OwnedValue::Array(items) => {
-                    let key = items.is_shared().then(|| {
-                        let (a, b, c) = items.storage_key();
-                        Key::Array(a, b, c)
-                    });
-                    container(key, items.iter(), depth, w)
-                }
+                OwnedValue::Array(items) if items.is_shared() => window(items, depth, w),
+                OwnedValue::Array(items) => container(None, items.iter(), depth, w),
                 OwnedValue::Object(map) => {
                     let key = map.is_shared().then(|| {
                         let (a, b) = map.storage_key();
@@ -5852,6 +5865,48 @@ impl OwnedValue {
                     });
                     container(key, map.occurrences().map(|(_, v)| v), depth, w)
                 }
+                _ => {
+                    w.hold()?;
+                    Some(1)
+                }
+            }
+        }
+        /// A shared array's written count: its storage's elements walked once, at the first
+        /// window on it met, and each window's count read from the running sums.
+        fn window(items: &ArrayVec, depth: usize, w: &mut Walk) -> Option<u64> {
+            let (addr, start, len) = items.storage_key();
+            let key = Key::Array(addr, start, len);
+            if let Some(written) = w.seen.get(&key) {
+                let written = *written;
+                w.visit()?;
+                return Some(written);
+            }
+            if !w.sums.contains_key(&addr) {
+                check_value_tree_depth(depth).ok()?;
+                let all = items.inner.as_slice();
+                if !all.is_empty() {
+                    check_value_tree_depth(depth + 1).ok()?;
+                }
+                let mut sums = Vec::with_capacity(all.len() + 1);
+                let mut sum = 0u64;
+                sums.push(sum);
+                for child in all {
+                    sum = sum.saturating_add(child_count(child, depth, w)?);
+                    sums.push(sum);
+                }
+                w.sums.insert(addr, sums);
+            }
+            w.hold()?;
+            let sums = &w.sums[&addr];
+            let written = 1u64.saturating_add(sums[start + len] - sums[start]);
+            w.seen.insert(key, written);
+            Some(written)
+        }
+        /// A child's written count: a scalar's inline, without a call.
+        #[inline]
+        fn child_count(child: &OwnedValue, depth: usize, w: &mut Walk) -> Option<u64> {
+            match child {
+                OwnedValue::Array(_) | OwnedValue::Object(_) => walk(child, depth + 1, w),
                 _ => {
                     w.hold()?;
                     Some(1)
@@ -5867,7 +5922,9 @@ impl OwnedValue {
             w: &mut Walk,
         ) -> Option<u64> {
             if let Some(written) = key.as_ref().and_then(|key| w.seen.get(key)) {
-                return Some(*written);
+                let written = *written;
+                w.visit()?;
+                return Some(written);
             }
             check_value_tree_depth(depth).ok()?;
             w.hold()?;
@@ -5878,14 +5935,7 @@ impl OwnedValue {
                 check_value_tree_depth(depth + 1).ok()?;
             }
             for child in children {
-                let n = match child {
-                    OwnedValue::Array(_) | OwnedValue::Object(_) => walk(child, depth + 1, w)?,
-                    _ => {
-                        w.hold()?;
-                        1
-                    }
-                };
-                written = written.saturating_add(n);
+                written = written.saturating_add(child_count(child, depth, w)?);
             }
             if let Some(key) = key {
                 w.seen.insert(key, written);
@@ -5894,7 +5944,9 @@ impl OwnedValue {
         }
         let mut w = Walk {
             seen: alloc::collections::BTreeMap::new(),
+            sums: alloc::collections::BTreeMap::new(),
             held: 0,
+            visits: 0,
             cap,
         };
         let written = walk(self, 0, &mut w)?;
@@ -7679,8 +7731,9 @@ impl<T: Into<Self>> From<Vec<T>> for OwnedValue {
 #[cfg(test)]
 mod tests {
     /// #7946: the bridge's sharing walk stops past its cap however the value spreads, wide or
-    /// deep, and a value built by sharing is settled far below it, its written count doubling
-    /// with each level while it holds one more node.
+    /// deep, or one shared part placed many times, and a value built by sharing is settled far
+    /// below it, its written count doubling with each level while it holds a few more nodes, built
+    /// by placing one part twice or by two windows on one array.
     #[test]
     fn written_and_held_nodes_stops_at_its_cap_7946() {
         let wide = OwnedValue::Array(
@@ -7711,6 +7764,34 @@ mod tests {
         }
         // 2^40 leaves and 2^40 - 1 arrays written; 40 arrays and the bottom one's two leaves held.
         assert_eq!(dag.written_and_held_nodes(4096), Some(((1 << 41) - 1, 42)));
+        // `reduce range(40) as $i (0; [., 1] | [.[0:2], .[0:1]])` (#7946's review): two windows on
+        // one storage are two nodes, and the element they share is walked once, not once per
+        // window. Written: `W(k) = 1 + (1 + W(k-1) + 1) + (1 + W(k-1))`, so `5 * 2^k - 4`. Held,
+        // per level: the outer array, the two windows, the `1`; and the bottom `0`.
+        let mut sliced = OwnedValue::Int(0);
+        for _ in 0..40 {
+            let pair = ArrayVec::from(vec![sliced, OwnedValue::Int(1)]);
+            sliced = OwnedValue::Array(
+                vec![
+                    OwnedValue::Array(pair.slice(0..2)),
+                    OwnedValue::Array(pair.slice(0..1)),
+                ]
+                .into(),
+            );
+        }
+        assert_eq!(
+            sliced.written_and_held_nodes(4096),
+            Some((5 * (1 << 40) - 4, 4 * 40 + 1))
+        );
+        // One shared part placed a million times is a million visits, past the cap, though it
+        // holds two nodes.
+        let one = OwnedValue::Array(vec![OwnedValue::Int(1)].into());
+        let placed = OwnedValue::Array(vec![one; 1_000_000].into());
+        assert_eq!(placed.written_and_held_nodes(4096), None);
+        assert_eq!(
+            placed.written_and_held_nodes(u64::MAX),
+            Some((1 + 2 * 1_000_000, 3))
+        );
     }
 
     /// #7287: `parse_i64_exact` is `str::parse::<i64>().ok()` over every spelling a number funnel
