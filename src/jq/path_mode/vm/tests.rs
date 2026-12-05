@@ -6338,7 +6338,8 @@ fn the_path_walk_lists_the_shipped_paths_8357() {
 
 /// `map(f)` whose `[.[] | f]` is one leaf runs as that leaf (#8352), not as the prelude's
 /// `_sp_map`, whose fork point, backtrack and call of `f` per element cost the machine 1.33x the
-/// shipped route's instructions; an `f` that calls a `def` keeps the prelude's body. Both answer
+/// shipped route's instructions, when its input is a value the code built; an `f` that calls a
+/// `def`, or an input that may be a node of the document, keeps the prelude's body. Both answer
 /// as jq 1.7.1 does (every expected output captured from `/usr/bin/jq`).
 #[test]
 fn map_of_a_leaf_body_is_one_leaf_8352() {
@@ -6377,6 +6378,10 @@ fn map_of_a_leaf_body_is_one_leaf_8352() {
         ("[[1],[2,3]] | map(.[])", ok(&["[1,2,3]"]), true),
         ("[1,2] | map(r(1) + 1)", ok(&["[2,3]"]), false),
         ("[1,2] | map(first(., 9))", ok(&["[1,2]"]), false),
+        // The program's input may be a node of the document, where the body reads each element
+        // in place: the leaf is taken only over a value the code built.
+        ("map(. + 1)", err("Cannot iterate over null (null)"), false),
+        (". as $x | [1] | $x | map(. + 1)", err("Cannot iterate over null (null)"), false),
     ];
     for (filter, want, leaf) in rows {
         let filter = format!("{F}{filter}");

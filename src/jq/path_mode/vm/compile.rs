@@ -3644,8 +3644,13 @@ impl<'e> Compiler<'_, 'e> {
             // `Interp::eval`, where the prelude's body took a fork point, a backtrack and a call
             // of `f` per element on the machine (1.33x the shipped route's instructions for
             // `map(. + 1)`). An `f` that calls a `def`, or holds what no leaf may, keeps the body.
+            // Only over an input known to be a value ([`Self::owned_top`]): over a node of the
+            // document the leaf reads each element through the interpreter, where the body's
+            // `Each` and `BinK` read it in place (the leaf was 1.16-1.20x the body's instructions
+            // on `map(. + 1)` over a file of numbers).
             Expr::Builtin(Builtin::Map(f))
                 if self.wide
+                    && self.owned_top
                     && is_leaf(
                         &map_as_collect(f),
                         Rule {
