@@ -1493,6 +1493,10 @@ pub struct Interp<'e> {
 /// that holds it grows.
 const METER_SLOTS: usize = 64;
 
+/// The steps of a `reduce` or `foreach` in a leaf between two check points of the leaf meter
+/// (#8381), counted in a local so a step pays an increment and a mask.
+const METER_STEPS: u32 = 64;
+
 /// How a run ended.
 #[derive(Debug)]
 pub enum Outcome {
@@ -4895,12 +4899,21 @@ impl<'e> Interp<'e> {
         self.eval(init, env, input, reg, &mut |initial, reg_init| {
             let state = RefCell::new(initial);
             let promoted = Cell::new(false);
+            let mut steps = 0_u32;
             self.eval(
                 source,
                 env,
                 fold_input.take(),
                 reg_init.clone(),
                 &mut |s, reg_s| {
+                    // Every 64th step of the fold is a check point of the leaf meter (#8381),
+                    // counted here before the step so that the step's own result is returned as
+                    // it is: what its update builds is its own collectors' to count, and weighing
+                    // the whole state at a step would count an appended-to state over and over.
+                    steps = steps.wrapping_add(1);
+                    if steps % METER_STEPS == 0 {
+                        self.meter_point(METER_STEPS)?;
+                    }
                     self.destructure(patterns, s, env, reg_s, &mut |env_p, reg_p| {
                         let current = match state.replace(OwnedValue::Null) {
                             OwnedValue::Array(items) if appends => {
@@ -4917,11 +4930,7 @@ impl<'e> Interp<'e> {
                             promoted.set(false);
                             Ok(())
                         })
-                    })?;
-                    // A step of the fold (#8381): one check point, as what its update builds
-                    // is its own collectors' to count, and weighing the whole state at every
-                    // step would count an appended-to state over and over.
-                    self.meter_point(1)
+                    })
                 },
             )?;
             sink(state.into_inner(), reg_init)
@@ -5114,12 +5123,16 @@ impl<'e> Interp<'e> {
     ) -> R {
         self.eval(init, env, input.clone(), reg, &mut |initial, reg_init| {
             let state = RefCell::new(initial);
+            let mut steps = 0_u32;
             self.eval(source, env, input.clone(), reg_init, &mut |s, reg_s| {
+                // Every 64th step is a check point of the leaf meter (#8381), as in `reduce`.
+                steps = steps.wrapping_add(1);
+                if steps % METER_STEPS == 0 {
+                    self.meter_point(METER_STEPS)?;
+                }
                 self.destructure(patterns, s, env, reg_s, &mut |env_p, reg_p| {
                     let current = state.replace(OwnedValue::Null);
                     self.eval(update, &env_p, current, reg_p, &mut |u, reg_u| {
-                        // A step of the fold (#8381), as in `reduce`.
-                        self.meter_point(1)?;
                         *state.borrow_mut() = u.clone();
                         match extract {
                             None => sink(u, reg_u),
