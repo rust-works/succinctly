@@ -87,12 +87,13 @@ fn a_last_record_cut_short_after_a_large_stream_8226() -> Result<()> {
         "\x1e[1,4,\"Unfinished JSON term at EOF at line {}, column 3\",\"break\",\"break\"]\n",
         records + 3
     ));
-    every_route(
+    let in_windows = every_route(
         "i8226",
         dir.path(),
         &["--seq", "-n", "-c", &program],
         &bytes,
         &want,
     )?;
+    assert!(in_windows, "the file and the pipe are read in windows");
     Ok(())
 }
