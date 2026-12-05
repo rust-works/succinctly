@@ -103683,27 +103683,6 @@ fn delete_paths_sorted<S: EvalSemantics>(
         paths.iter().all(|p| p.len() > start),
         "every path in a run is longer than the depth it is grouped at"
     );
-    // #6012: jq reads each key it has more path under with `jv_get`, and a `null` has nothing a
-    // `null`, boolean or array key can name: `null | delpaths([[[1],0]])` is `Cannot index null
-    // with array`. A `null` child never gets that far, because jq skips it before it descends
-    // (`delete_paths_under` returns it as it is), so only a `null` root is asked, here at depth 0;
-    // the first such key in the sorted order jq walks them names the error. yq indexes nothing by
-    // any of them.
-    if start == 0 && !yq_mode && matches!(value, OwnedValue::Null) {
-        if let Some(key) = paths
-            .iter()
-            .filter(|path| path.len() > 1)
-            .map(|path| &path[0])
-            .find(|key| {
-                matches!(
-                    key,
-                    OwnedValue::Null | OwnedValue::Bool(_) | OwnedValue::Array(_)
-                )
-            })
-        {
-            return Err(EvalError::cannot_index("null", key));
-        }
-    }
     let mut del_keys: Vec<&OwnedValue> = Vec::new();
     let mut i = 0;
     while i < paths.len() {
@@ -103724,10 +103703,27 @@ fn delete_paths_sorted<S: EvalSemantics>(
         // boolean with number`); jq loops forever on those two as well, and here they name
         // nothing. A NaN parsed from text ends its run like any other key
         // ([`same_delete_run`]), so jq returns from it, and it is deleted as any number is.
+        //
+        // #6012, #8379: jq reads a key it has more path under with `jv_get`, and a `null` has
+        // nothing a `null`, boolean or array key can name: `null | delpaths([[[1],0]])` is `Cannot
+        // index null with array`. Only a `null` root is asked: jq skips a `null` child before it
+        // descends (`delete_paths_under` returns it as it is). jq asks run by run in sorted order,
+        // so the first such run names the key, and a run whose first path ends at the key deletes
+        // it without reading it: `null | delpaths([[false],[false,1]])` is `null`. yq indexes
+        // nothing by any of them.
         if paths[i].len() == start + 1 {
             if !is_unequal_nan_key(key) {
                 del_keys.push(key);
             }
+        } else if start == 0
+            && !yq_mode
+            && matches!(value, OwnedValue::Null)
+            && matches!(
+                key,
+                OwnedValue::Null | OwnedValue::Bool(_) | OwnedValue::Array(_)
+            )
+        {
+            return Err(EvalError::cannot_index("null", key));
         } else {
             value = delete_paths_under::<S>(value, key, &paths[i..j], start + 1)?;
         }
@@ -103746,10 +103742,12 @@ fn is_unequal_nan_key(key: &OwnedValue) -> bool {
 }
 
 /// Whether `next` continues the run of paths `delpaths` groups under `key` at one depth: jq's
-/// `jv_equal`, which is the value order's equality, except that a NaN parsed from text equals a
-/// NaN of the same spelling. jq's is the same *allocation* (two NaNs parsed separately are two
-/// runs there); the two answers differ only in how many keys one deletion names, and so only
-/// where jq's `(int)NaN` index is the platform's (#8310).
+/// `jv_equal`, which is the value order's equality, except that a NaN parsed from text equals
+/// itself. jq's test is the same *allocation*: one parse, however many places hold it (`$v` used
+/// twice), is one run, and two NaNs parsed separately are two runs. Here a parsed NaN carries its
+/// parse instance in its payload bits (#3309), which [`OwnedValue::identical`] compares, so the
+/// runs are jq's. The order alone cannot say it, since `compare_values` puts a NaN before every
+/// NaN, the same instance included (#8310).
 fn same_delete_run<S: EvalSemantics>(next: &OwnedValue, key: &OwnedValue) -> bool {
     match compare_values::<S>(next, key) {
         core::cmp::Ordering::Equal => true,
