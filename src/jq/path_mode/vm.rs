@@ -376,9 +376,6 @@ impl Default for Sampler {
     }
 }
 
-/// Check points of an `Interp` leaf between two reads of the CPU's counter ([`LeafMeter`]).
-pub(super) const METER_EVERY: u32 = 256;
-
 /// What a leaf's own loops count their check points against (#8381): a leaf is one evaluation on
 /// `Interp::eval`, and a collector, a `reduce` or a `foreach` inside it (`[range(1e9) |
 /// [range(100)]]` in a program the machine takes) runs to its end there, where no check point of
@@ -388,14 +385,15 @@ pub(super) const METER_EVERY: u32 = 256;
 ///
 /// [`Vm::exec`] puts one on its `Interp` for the run when the run has a probe or its source, and
 /// takes it off at the end: elsewhere (the library's `Interp` route, a run without a probe) the
-/// interpreter has none, its countdown starts at `u32::MAX`, and a check point is one decrement
-/// that never runs out ([`meter_tick`] sets it back). With one, every append to a collector, every
-/// state a `reduce` or `foreach` keeps, and every output a leaf buffers counts down, by one and
-/// by one more for every 4 KiB a string or a container is estimated to hold ([`estimate`]), as
-/// the machine's own check points do ([`Vm::check_heap`]); at zero the CPU's counter is read, and
-/// once about a millisecond has passed since the last sample, or every [`LEAF_BACKSTOP`] reads
-/// whatever it says, the process's memory is sampled. Past the limit the leaf raises the memory
-/// bound's refusal, which nothing in the leaf catches (`Raise::Fatal`).
+/// interpreter has none, and its deadline ([`meter_due`]) is never reached. With one, the check
+/// points are every 8th step of a `reduce` or `foreach` and every growth of a collector or of a
+/// leaf's buffer of outputs once it holds 64 values or more. Each compares the CPU's counter with
+/// the deadline, a millisecond past the last sample, and once it has passed the process's memory
+/// is sampled ([`meter_tick`]); a fold's every 512th step reads the meter whatever the counter
+/// says, and every [`LEAF_BACKSTOP`] reads `Instant` is asked too, so a counter that stalls cannot
+/// leave a leaf unsampled. A growth that adds 1 MiB of slots or more samples first, whatever the
+/// clock says ([`meter_growth_sample`]). Past the limit the leaf raises the memory bound's
+/// refusal, which nothing in the leaf catches (`Raise::Fatal`).
 #[derive(Clone, Copy)]
 pub(super) struct LeafMeter {
     /// The run's probe, once made.
@@ -441,6 +439,25 @@ impl LeafMeter {
     }
 }
 
+/// The CPU counter's ticks in about a millisecond for the leaf meter ([`ticks::per_millisecond`]),
+/// or the tests' own ([`METER_PER_MS`]).
+#[cfg(feature = "std")]
+fn meter_per_ms() -> u64 {
+    #[cfg(test)]
+    if let Some(per_ms) = METER_PER_MS.with(Cell::get) {
+        return per_ms;
+    }
+    ticks::per_millisecond()
+}
+
+#[cfg(all(test, feature = "std"))]
+std::thread_local! {
+    /// The leaf meter's millisecond in the CPU's ticks for the tests, in place of the counter's
+    /// own: `0` makes every check point due and every read sample, so a test counts the check
+    /// points a run reaches; a far one makes none due, so only a forced sample samples.
+    pub(super) static METER_PER_MS: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
 #[cfg(test)]
 std::thread_local! {
     /// How many times a leaf's meter ran out ([`meter_tick`]) with a meter on, how many of those
@@ -448,9 +465,9 @@ std::thread_local! {
     pub(super) static METER_TICKS: Cell<(u32, u32, u32)> = const { Cell::new((0, 0, 0)) };
 }
 
-/// A leaf's countdown ran out ([`Interp::meter_point`]): set it again, and with a meter on read
+/// A leaf's check point found the meter's deadline passed ([`meter_due`]): with a meter on read
 /// the CPU's counter and sample the process's memory if it is due, refusing the run past the
-/// limit ([`LeafMeter`]). Without one the countdown is set as far off as it goes, so the
+/// limit ([`LeafMeter`]). Without one the deadline is set as far off as it goes, so the
 /// interpreter outside a run of the machine does nothing more.
 #[cold]
 #[inline(never)]
@@ -500,11 +517,9 @@ fn meter_read(it: &Interp<'_>, extra: usize, force: bool) -> Result<(), Raise> {
     #[cfg(not(feature = "std"))]
     let _ = force;
     let Some(mut meter) = it.meter.get() else {
-        it.meter_left.set(u32::MAX);
         it.meter_due.set(u64::MAX);
         return Ok(());
     };
-    it.meter_left.set(METER_EVERY);
     #[cfg(test)]
     METER_TICKS.with(|n| {
         let (ticks, samples, refusals) = n.get();
@@ -513,7 +528,7 @@ fn meter_read(it: &Interp<'_>, extra: usize, force: bool) -> Result<(), Raise> {
     #[cfg(feature = "std")]
     {
         if meter.per_ms == u64::MAX {
-            meter.per_ms = ticks::per_millisecond();
+            meter.per_ms = meter_per_ms();
         }
         let now = ticks::now();
         meter.reads = meter.reads.saturating_sub(1);
@@ -552,7 +567,6 @@ fn meter_read(it: &Interp<'_>, extra: usize, force: bool) -> Result<(), Raise> {
         // A source that makes none: the run has no probe, and the leaf counts no further. The
         // meter stays, with neither, so the machine does not ask the source again
         // ([`Vm::resolve_probe`]).
-        it.meter_left.set(u32::MAX);
         it.meter_due.set(u64::MAX);
         return Ok(());
     };
@@ -3012,18 +3026,12 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             self.made,
         );
         let outer = self.it.meter.replace(meter);
-        let left = self.it.meter_left.replace(if meter.is_some() {
-            METER_EVERY
-        } else {
-            u32::MAX
-        });
         let due = self
             .it
             .meter_due
             .replace(if meter.is_some() { 0 } else { u64::MAX });
         let result = self.exec_loop(input, on_value);
         self.it.meter.set(outer);
-        self.it.meter_left.set(left);
         self.it.meter_due.set(due);
         result
     }

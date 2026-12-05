@@ -6506,9 +6506,10 @@ fn a_leaf_under_the_memory_limit_answers_as_jq_8381() {
 }
 
 /// The meter is on only while a run of the machine with a probe or its source runs (#8381): a run
-/// without either, and the interpreter's own route, count down from `u32::MAX` and do nothing
-/// else when it runs out, so they never read the clock, never sample and never refuse. A run
-/// puts back the meter it found, so the interpreter has none after it.
+/// without either, and the interpreter's own route, have a deadline that is never reached, and
+/// a check point that finds it passed sets it back and does nothing else, so they never read the
+/// clock, never sample and never refuse. A run puts back the meter it found, so the interpreter
+/// has none after it.
 #[test]
 fn the_leaf_meter_is_off_outside_a_run_with_a_probe_8381() {
     const FILTER: &str = "def r: if false then r else . end; [range(100000) | [range(4)]] | length";
@@ -6516,15 +6517,15 @@ fn the_leaf_meter_is_off_outside_a_run_with_a_probe_8381() {
     with_prelude(|prelude| {
         let it = Interp::new(prelude);
         assert!(it.meter.get().is_none());
-        assert_eq!(it.meter_left.get(), u32::MAX);
-        // The interpreter's route, made to run out at once: it sets the countdown back.
-        it.meter_left.set(1);
+        assert_eq!(it.meter_due.get(), u64::MAX);
+        // The interpreter's route, its deadline made due at once: it sets the deadline back.
+        it.meter_due.set(0);
         METER_TICKS.with(|n| n.set((0, 0, 0)));
         let run = it.run(&program, OwnedValue::Null);
         assert!(matches!(run.outcome, Outcome::Done), "{:?}", run.outcome);
         assert_eq!(METER_TICKS.with(std::cell::Cell::get), (0, 0, 0));
         assert!(it.meter.get().is_none());
-        assert!(it.meter_left.get() > u32::MAX - 1_000_000);
+        assert_eq!(it.meter_due.get(), u64::MAX);
         // A run of the machine without a probe.
         let code = compile::compile(&it, &program).unwrap();
         let mut vm = Vm::new(&it, &code, SHIPPED);
@@ -6542,6 +6543,96 @@ fn the_leaf_meter_is_off_outside_a_run_with_a_probe_8381() {
         vm.exec(OwnedValue::Null, &mut |_| true).unwrap();
         assert!(METER_TICKS.with(std::cell::Cell::get).0 > 0);
         assert!(it.meter.get().is_none());
-        assert!(it.meter_left.get() > u32::MAX - 1_000_000);
+        assert_eq!(it.meter_due.get(), u64::MAX);
     });
+}
+
+/// Run `filter` on the machine with the leaf meter's millisecond set to `per_ms` ticks and a fake
+/// probe that never refuses, check it answers `want`, and say how many times the leaf meter
+/// sampled the process (#8381).
+#[cfg(feature = "std")]
+fn leaf_samples(filter: &str, want: &str, per_ms: u64) -> u32 {
+    METER_PER_MS.with(|cell| cell.set(Some(per_ms)));
+    METER_TICKS.with(|n| n.set((0, 0, 0)));
+    let answer = machine_within(probed(SHIPPED, usize::MAX, 0, 0), filter);
+    METER_PER_MS.with(|cell| cell.set(None));
+    assert_eq!(answer, ok(&[want]), "{filter}");
+    METER_TICKS.with(std::cell::Cell::get).1
+}
+
+/// A fold in a leaf reads the meter every 8th step once its deadline has passed (#8381), so a
+/// fold whose every step allocates much passes the limit by at most what 8 steps or a millisecond
+/// allocate. With every deadline passed, a fold of 4,096 steps that grows nothing samples at
+/// 512 of them; a read every 512th step, the backstop alone, would sample 8 times, and one every
+/// 256th, the meter's first form, 16.
+#[test]
+#[cfg(feature = "std")]
+fn a_fold_in_a_leaf_reads_the_meter_every_8th_step_8381() {
+    const R: &str = "def r: if false then r else . end; ";
+    for (body, want) in [
+        ("reduce range(4096) as $i (0; . + $i)", "8386560"),
+        (
+            "[foreach range(4096) as $i (0; . + 1; empty)] | length",
+            "0",
+        ),
+    ] {
+        let filter = format!("{R}{body}");
+        let samples = leaf_samples(&filter, want, 0);
+        assert!(
+            (512..=520).contains(&samples),
+            "{filter}: {samples} samples"
+        );
+    }
+}
+
+/// Every growth of a collector of 64 values or more reads the meter once its deadline has passed,
+/// whatever its slots weigh, so the strings or containers its values hold are seen by the
+/// process's sample (#8381): with every deadline passed, `[range(1000)]` samples at its growths
+/// from 64, 128, 256 and 512 values. Before, a growth of less than 1 MiB of slots only counted
+/// down, so a collector of large values (`[range(1e5) | tostring * 100000]`) took tens of
+/// thousands of values before its first sample.
+#[test]
+#[cfg(feature = "std")]
+fn every_growth_of_a_large_collector_reads_the_meter_8381() {
+    const R: &str = "def r: if false then r else . end; ";
+    assert_eq!(
+        leaf_samples(&format!("{R}[range(1000)] | length"), "1000", 0),
+        4
+    );
+    assert_eq!(
+        leaf_samples(&format!("{R}[range(64)] | length"), "64", 0),
+        0
+    );
+}
+
+/// A growth that adds 1 MiB of slots or more samples the process before it whatever the clock
+/// says (#8381), and is refused if the process and the new slots pass the limit. With no deadline
+/// ever passed, `[range(100000)]` (32 bytes a slot) samples only before its growths from 32,768
+/// and 65,536 values; and with the process at 1 MiB under a limit of just under 2, the growth from 32,768
+/// values, which would add 1 MiB of slots, is refused, while one of 16,384 values answers.
+#[test]
+#[cfg(feature = "std")]
+fn a_growth_of_a_mebibyte_of_slots_or_more_samples_first_8381() {
+    const R: &str = "def r: if false then r else . end; ";
+    let far = u64::MAX / 2;
+    assert_eq!(
+        leaf_samples(&format!("{R}[range(100000)] | length"), "100000", far),
+        2
+    );
+    assert_eq!(
+        leaf_samples(&format!("{R}[range(30000)] | length"), "30000", far),
+        0
+    );
+    METER_PER_MS.with(|cell| cell.set(Some(far)));
+    let refused_at = machine_within(
+        probed(SHIPPED, (2 << 20) - 1, 1 << 20, 0),
+        &format!("{R}[range(40000)] | length"),
+    );
+    let under = machine_within(
+        probed(SHIPPED, (2 << 20) - 1, 1 << 20, 0),
+        &format!("{R}[range(30000)] | length"),
+    );
+    METER_PER_MS.with(|cell| cell.set(None));
+    assert_eq!(refused_at, refused(0, "memory limit exceeded"));
+    assert_eq!(under, ok(&["30000"]));
 }

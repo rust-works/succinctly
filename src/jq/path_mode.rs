@@ -1477,31 +1477,32 @@ pub struct Interp<'e> {
     /// run in yq mode made it ([`Self::in_mode`]). Read at each per-mode helper (the mode
     /// bridge, [`compare_in`] and the rest).
     mode: EvalTag,
-    /// Check points left before a leaf of the call machine reads its clock ([`vm::LeafMeter`],
-    /// #8381): counted down at every append to a collector, every state a `reduce` or `foreach`
-    /// keeps, and every output a leaf buffers. `u32::MAX` with no meter on, where it never runs
-    /// out in practice and is set back when it does.
-    meter_left: Cell<u32>,
     /// The meter of the call-machine run this interpreter evaluates leaves for, if that run has
     /// a memory probe or its source; `None` elsewhere.
     meter: Cell<Option<vm::LeafMeter>>,
-    /// The CPU counter's value from which a fold's step reads the leaf meter's clock
-    /// ([`vm::meter_due`], #8381): the last sample's plus a millisecond, `0` before the first
-    /// read of a run, and `u64::MAX` with no meter on.
+    /// The CPU counter's value from which a fold's step or a collector's growth reads the leaf
+    /// meter's clock ([`vm::meter_due`], #8381): the last sample's plus a millisecond, `0` before
+    /// the first read of a run, and `u64::MAX` with no meter on.
     meter_due: Cell<u64>,
 }
 
 /// The capacity, in values, from which a collector's or a leaf buffer's growth is a check point
 /// of the leaf meter ([`Interp::meter_growth`], #8381): a smaller vector's growth is not, so a
-/// collection of a few values pays nothing, and the values it holds are counted when the vector
-/// that holds it grows.
+/// collection of a few values pays nothing, and what it holds is seen by the process's sample at
+/// a growth of the vector that holds it.
 const METER_SLOTS: usize = 64;
+
+/// The bytes of slots a collector's growth adds from which the leaf meter samples the process
+/// before it, whatever the clock says, and refuses a growth that would take the process past the
+/// limit ([`Interp::meter_growth`], #8381), as the machine refuses an accumulator's growth.
+const MIB_OF_SLOTS: usize = 1 << 20;
 
 /// The steps of a `reduce` or `foreach` in a leaf between two reads of the leaf meter's clock
 /// (#8381), counted in a local so a step pays an increment and a mask. Each read samples the
 /// process once a millisecond has passed, so a fold whose every step allocates much (a 10 MB
 /// string appended to its state) passes the limit by at most what 8 steps or a millisecond
-/// allocate, where through the countdown it was 256 steps' worth, 2.4 GB against 512 MiB.
+/// allocate, where a read every 256 steps, the meter's first form, let it reach 2.4 GB against
+/// 512 MiB.
 const METER_STEPS: u32 = 8;
 
 /// The steps of a fold in a leaf between two reads of the leaf meter's clock whatever the CPU's
@@ -3811,7 +3812,6 @@ impl<'e> Interp<'e> {
             def_walk: RefCell::new(Vec::new()),
             key_ids: Cell::new(true),
             mode,
-            meter_left: Cell::new(u32::MAX),
             meter: Cell::new(None),
             meter_due: Cell::new(u64::MAX),
         }
@@ -3820,22 +3820,23 @@ impl<'e> Interp<'e> {
     /// The leaf meter's check point for a collector or a leaf's buffer that is full at `cap`
     /// values, [`METER_SLOTS`] or more, and about to double ([`vm::LeafMeter`], #8381). A growth
     /// that adds 1 MiB of slots or more samples the process ([`vm::meter_growth_sample`]) and is
-    /// refused if the process and the new slots pass the limit; a smaller one counts one, and one
-    /// more for every 4 KiB it adds. A push that does not grow the vector costs nothing, where a
-    /// check at every push cost `[range(3e6)]` in a leaf 7-8% more instructions; what the values
-    /// hold is seen at the next growth, so a run passes the limit by at most what its values
-    /// come to hold between two growths of the collector that holds them.
+    /// refused if the process and the new slots pass the limit; a smaller one samples it once the
+    /// CPU's counter has passed the meter's deadline, a millisecond past the last sample
+    /// ([`vm::meter_due`]), whatever its slots weigh, so the strings or containers the values
+    /// hold are seen too. A push that does not grow the vector costs nothing, where a check at
+    /// every push cost `[range(3e6)]` in a leaf 7-8% more instructions; what the values hold is
+    /// seen at a growth, so a collector takes at most as many values again as it held at its last
+    /// sample before the next one can refuse the run.
     #[inline(never)]
     fn meter_growth(&self, cap: usize) -> R {
         let added = cap.saturating_mul(core::mem::size_of::<OwnedValue>());
-        if added >= 1 << 20 {
+        if added >= MIB_OF_SLOTS {
             return vm::meter_growth_sample(self, added);
         }
-        self.meter_point(
-            u32::try_from(added >> 12)
-                .unwrap_or(u32::MAX)
-                .saturating_add(1),
-        )
+        if vm::meter_due(self) {
+            return vm::meter_tick(self);
+        }
+        Ok(())
     }
 
     /// Push `v` onto `items`, a collector that is full (#8381). Out of line, so the collector's
@@ -3858,17 +3859,6 @@ impl<'e> Interp<'e> {
     fn push_metered(&self, items: &mut Vec<OwnedValue>, v: OwnedValue) -> R {
         self.meter_growth(items.capacity())?;
         items.push(v);
-        Ok(())
-    }
-
-    /// Count `weight` check points down, reading the clock when they run out ([`vm::meter_tick`]).
-    #[inline(always)]
-    fn meter_point(&self, weight: u32) -> R {
-        let left = self.meter_left.get();
-        if left <= weight {
-            return vm::meter_tick(self);
-        }
-        self.meter_left.set(left - weight);
         Ok(())
     }
 
