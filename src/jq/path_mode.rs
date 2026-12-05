@@ -4898,8 +4898,10 @@ impl<'e> Interp<'e> {
                             Ok(())
                         })
                     })?;
-                    // The state the step left, which the fold holds on to (#8381).
-                    self.meter(&state.borrow())
+                    // A step of the fold (#8381): one check point, as what its update builds
+                    // is its own collectors' to count, and weighing the whole state at every
+                    // step would count an appended-to state over and over.
+                    self.meter_point(1)
                 },
             )?;
             sink(state.into_inner(), reg_init)
@@ -5096,8 +5098,8 @@ impl<'e> Interp<'e> {
                 self.destructure(patterns, s, env, reg_s, &mut |env_p, reg_p| {
                     let current = state.replace(OwnedValue::Null);
                     self.eval(update, &env_p, current, reg_p, &mut |u, reg_u| {
-                        // The state the step keeps (#8381).
-                        self.meter(&u)?;
+                        // A step of the fold (#8381), as in `reduce`.
+                        self.meter_point(1)?;
                         *state.borrow_mut() = u.clone();
                         match extract {
                             None => sink(u, reg_u),
