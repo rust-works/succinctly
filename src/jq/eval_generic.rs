@@ -1254,16 +1254,15 @@ pub fn to_owned_cursor<S: EvalSemantics, C: DocumentCursor>(
         }
         let mut result = to_owned_cursor_unremembered::<S, C>(cursor);
         if let Ok(value) = &mut result {
-            if doc_memo::note(cursor, value) {
-                settle_memo_now::<S, C>(cursor);
-            }
+            doc_memo::note::<S, C>(cursor, value);
         }
         return result;
     }
     to_owned_cursor_unremembered::<S, C>(cursor)
 }
 
-/// The run's memo just went past [`doc_memo::ENTRIES`] separate subtrees ([`doc_memo::note`]):
+/// The run's memo just went past [`doc_memo::ENTRIES`] separate subtrees ([`doc_memo::note`], which
+/// calls this out of line, so [`to_owned_cursor`]'s own path is what it was before):
 /// switch now, as the run's next look at the memo would (`CursorDocument::settle_memo`), rather
 /// than at the end of the leaf that materialized them (#8360). A leaf that copies every element of
 /// an array (`[.[]]`) registered one entry per element, and each copy scanned the table, so 40,000
@@ -1294,6 +1293,8 @@ fn settle_memo_now<S: EvalSemantics, C: DocumentCursor>(cursor: &C) {
 /// Materialize the document's `root` for the run's memo ([`doc_memo::state`]), afresh when
 /// `reset`; a root that does not decode leaves the run lazy to the end ([`doc_memo::stay_lazy`]).
 fn switch_memo<S: EvalSemantics, C: DocumentCursor>(root: &C, reset: bool) {
+    // What the table holds as the run switches, the most its memo made it hold (#8360).
+    super::path_mode::note_switch_entries(embed_table::len());
     if reset {
         doc_memo::reset_entries();
     }
@@ -13667,8 +13668,8 @@ mod embed_table {
     /// when the body escapes with an error, a `break` or a halt.
     pub struct Guard(usize);
 
-    /// How many entries the table holds, for [`super::doc_memo::entries_on_top`] (#8360).
-    #[cfg(debug_assertions)]
+    /// How many entries the table holds, for [`super::doc_memo::entries_on_top`] and the document
+    /// log's line at a switch (#8360).
     pub(crate) fn len() -> usize {
         TABLE.with(|t| t.borrow().len())
     }
@@ -14039,6 +14040,10 @@ mod embed_table {
 
     pub(crate) fn active() -> bool {
         false
+    }
+
+    pub(crate) fn len() -> usize {
+        0
     }
 
     pub(crate) fn owns_document(_document: usize) -> bool {
@@ -15772,7 +15777,7 @@ fn eval_with_cursor_unscoped<S: EvalSemantics, C: DocumentCursor>(
 /// ([`doc_memo::state`]): one entry then covers every node.
 #[cfg(feature = "std")]
 mod doc_memo {
-    use super::{embed_table, DocumentCursor, OwnedValue};
+    use super::{embed_table, DocumentCursor, EvalSemantics, OwnedValue};
     use alloc::collections::BTreeMap;
     use alloc::vec::Vec;
     use std::cell::{Cell, RefCell};
@@ -16006,11 +16011,11 @@ mod doc_memo {
     /// `value`, just materialized from `cursor`: a container is registered unless a registered
     /// subtree holds it; a string read before is kept, its storage made shared first.
     ///
-    /// Answers whether the entry just registered is past [`ENTRIES`] separate subtrees: the run
-    /// then wants its root ([`state`]) before it materializes anything more (#8360). A leaf that
-    /// copies every element of an array (`[.[]]`) materializes them all before the run asks the
-    /// memo again, and the table, scanned per materialization, grew by one entry per element.
-    pub(crate) fn note<C: DocumentCursor>(cursor: &C, value: &mut OwnedValue) -> bool {
+    /// An entry that takes the memo past [`ENTRIES`] separate subtrees switches the run at once
+    /// ([`super::settle_memo_now`], #8360): a leaf that copies every element of an array (`[.[]]`)
+    /// materializes them all before the run asks the memo again, and the table, scanned per
+    /// materialization, grew by one entry per element.
+    pub(crate) fn note<S: EvalSemantics, C: DocumentCursor>(cursor: &C, value: &mut OwnedValue) {
         if let OwnedValue::String(s) = value {
             let node = cursor.node_id();
             MEMO.with(|m| {
@@ -16034,10 +16039,10 @@ mod doc_memo {
                 s.promote();
                 m.strings.insert(node, OwnedValue::String(s.clone()));
             });
-            return false;
+            return;
         }
         if !matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_)) {
-            return false;
+            return;
         }
         let document = cursor.document_token();
         let node = cursor.node_id();
@@ -16053,14 +16058,14 @@ mod doc_memo {
         });
         if covered {
             charge(document, 1);
-            return false;
+            return;
         }
         let Some(end) = cursor.subtree_end() else {
-            return false;
+            return;
         };
         charge(document, (end + 1).saturating_sub(node) / 2);
         let guard = embed_table::push_descending(node, document, value.clone());
-        MEMO.with(|m| {
+        let crossed = MEMO.with(|m| {
             let mut m = m.borrow_mut();
             let Some(m) = m.as_mut() else { return false };
             // The subtrees inside this one are covered by it from now on.
@@ -16074,7 +16079,10 @@ mod doc_memo {
             }
             m.guards.push(guard);
             !m.root && m.spans.len() > ENTRIES
-        })
+        });
+        if crossed {
+            super::settle_memo_now::<S, C>(cursor);
+        }
     }
 }
 
@@ -16114,8 +16122,10 @@ mod doc_memo {
     pub(crate) fn entries_on_top() -> bool {
         true
     }
-    pub(crate) fn note<C: DocumentCursor>(_cursor: &C, _value: &mut OwnedValue) -> bool {
-        false
+    pub(crate) fn note<S: super::EvalSemantics, C: DocumentCursor>(
+        _cursor: &C,
+        _value: &mut OwnedValue,
+    ) {
     }
 }
 

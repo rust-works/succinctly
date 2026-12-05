@@ -2159,6 +2159,9 @@ pub enum CallMachineEvent {
     /// read or materialized more of it than its share ([`READ_PERMILLE`]), and reads its nodes as
     /// values from then on (#7977 step 9).
     Switched,
+    /// A run about to switch ([`Self::Switched`]) holds this many entries in its embed table: the
+    /// subtrees its memo registered, at most 65 since #8360, and any binding's (#8360).
+    SwitchEntries(usize),
     /// A yq-mode run gave its document back to the shipped route, having met a node it would
     /// have read as its owned value (#7977 step 10).
     GivenBack,
@@ -3266,6 +3269,11 @@ static READ_PERMILLE_SET: core::sync::atomic::AtomicUsize =
 #[doc(hidden)]
 pub fn set_call_machine_read_permille(permille: usize) {
     READ_PERMILLE_SET.store(permille, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Note how many entries a run's embed table holds as it switches ([`CallMachineEvent::SwitchEntries`]).
+pub(crate) fn note_switch_entries(entries: usize) {
+    vm::note(CallMachineEvent::SwitchEntries(entries));
 }
 
 /// Note a run's switch to the materialized document ([`CallMachineEvent::Switched`]).
