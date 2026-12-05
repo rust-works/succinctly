@@ -1254,11 +1254,48 @@ pub fn to_owned_cursor<S: EvalSemantics, C: DocumentCursor>(
         }
         let mut result = to_owned_cursor_unremembered::<S, C>(cursor);
         if let Ok(value) = &mut result {
-            doc_memo::note(cursor, value);
+            if doc_memo::note(cursor, value) {
+                settle_memo_now::<S, C>(cursor);
+            }
         }
         return result;
     }
     to_owned_cursor_unremembered::<S, C>(cursor)
+}
+
+/// The run's memo just went past [`doc_memo::ENTRIES`] separate subtrees ([`doc_memo::note`]):
+/// switch now, as the run's next look at the memo would (`CursorDocument::settle_memo`), rather
+/// than at the end of the leaf that materialized them (#8360). A leaf that copies every element of
+/// an array (`[.[]]`) registered one entry per element, and each copy scanned the table, so 40,000
+/// pairs took 44G instructions, 4x per doubling.
+#[cold]
+fn settle_memo_now<S: EvalSemantics, C: DocumentCursor>(cursor: &C) {
+    let (_, wants) = doc_memo::state(false);
+    let Some(reset) = wants else {
+        return;
+    };
+    if !doc_memo::switches() {
+        doc_memo::stay_lazy();
+        return;
+    }
+    let mut root = *cursor;
+    while let Some(parent) = root.parent() {
+        root = parent;
+    }
+    switch_memo::<S, C>(&root, reset);
+}
+
+/// Materialize the document's `root` for the run's memo ([`doc_memo::state`]), afresh when
+/// `reset`; a root that does not decode leaves the run lazy to the end ([`doc_memo::stay_lazy`]).
+fn switch_memo<S: EvalSemantics, C: DocumentCursor>(root: &C, reset: bool) {
+    if reset {
+        doc_memo::reset_entries();
+    }
+    if to_owned_cursor::<S, _>(root).is_err() {
+        doc_memo::stay_lazy();
+    } else {
+        super::path_mode::note_switched();
+    }
 }
 
 /// [`to_owned_cursor`] without [`doc_memo`]'s note of what it built.
@@ -15753,6 +15790,9 @@ mod doc_memo {
         /// Whether the root was found not to decode ([`stay_lazy`]): the run then never
         /// materializes it for its own sake, and reads the document lazily to the end.
         lazy: bool,
+        /// Whether the run may materialize its root ([`switches`]): `false` for an unpinned run
+        /// (#8315), which stays lazy instead.
+        switches: bool,
     }
 
     std::thread_local! {
@@ -15774,7 +15814,7 @@ mod doc_memo {
         }
     }
 
-    pub(crate) fn enter(document: usize, budget: usize) -> Scope {
+    pub(crate) fn enter(document: usize, budget: usize, switches: bool) -> Scope {
         let previous = MEMO.with(|m| {
             m.borrow_mut().replace(Memo {
                 document,
@@ -15786,6 +15826,7 @@ mod doc_memo {
                 work: 0,
                 budget,
                 lazy: false,
+                switches,
             })
         });
         ACTIVE.with(|a| a.set(true));
@@ -15907,6 +15948,12 @@ mod doc_memo {
         MEMO.with(|m| m.borrow().as_ref().is_some_and(|m| m.root))
     }
 
+    /// Whether the run may materialize its document's root when it wants it ([`state`]), or
+    /// stays lazy instead ([`stay_lazy`]): an unpinned run never switches (#8315).
+    pub(crate) fn switches() -> bool {
+        MEMO.with(|m| m.borrow().as_ref().is_some_and(|m| m.switches))
+    }
+
     /// Count `nodes` materialized of `document`.
     pub(crate) fn charge(document: usize, nodes: usize) {
         MEMO.with(|m| {
@@ -15932,7 +15979,12 @@ mod doc_memo {
 
     /// `value`, just materialized from `cursor`: a container is registered unless a registered
     /// subtree holds it; a string read before is kept, its storage made shared first.
-    pub(crate) fn note<C: DocumentCursor>(cursor: &C, value: &mut OwnedValue) {
+    ///
+    /// Answers whether the entry just registered is past [`ENTRIES`] separate subtrees: the run
+    /// then wants its root ([`state`]) before it materializes anything more (#8360). A leaf that
+    /// copies every element of an array (`[.[]]`) materializes them all before the run asks the
+    /// memo again, and the table, scanned per materialization, grew by one entry per element.
+    pub(crate) fn note<C: DocumentCursor>(cursor: &C, value: &mut OwnedValue) -> bool {
         if let OwnedValue::String(s) = value {
             let node = cursor.node_id();
             MEMO.with(|m| {
@@ -15956,10 +16008,10 @@ mod doc_memo {
                 s.promote();
                 m.strings.insert(node, OwnedValue::String(s.clone()));
             });
-            return;
+            return false;
         }
         if !matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_)) {
-            return;
+            return false;
         }
         let document = cursor.document_token();
         let node = cursor.node_id();
@@ -15975,16 +16027,16 @@ mod doc_memo {
         });
         if covered {
             charge(document, 1);
-            return;
+            return false;
         }
         let Some(end) = cursor.subtree_end() else {
-            return;
+            return false;
         };
         charge(document, (end + 1).saturating_sub(node) / 2);
         let guard = embed_table::push_descending(node, document, value.clone());
         MEMO.with(|m| {
             let mut m = m.borrow_mut();
-            let Some(m) = m.as_mut() else { return };
+            let Some(m) = m.as_mut() else { return false };
             // The subtrees inside this one are covered by it from now on.
             let inside: Vec<usize> = m.spans.range(node..=end).map(|(&s, _)| s).collect();
             for s in inside {
@@ -15995,7 +16047,8 @@ mod doc_memo {
                 m.root = true;
             }
             m.guards.push(guard);
-        });
+            !m.root && m.spans.len() > ENTRIES
+        })
     }
 }
 
@@ -16003,7 +16056,7 @@ mod doc_memo {
 mod doc_memo {
     use super::{DocumentCursor, OwnedValue};
     pub(crate) struct Scope;
-    pub(crate) fn enter(_document: usize, _budget: usize) -> Scope {
+    pub(crate) fn enter(_document: usize, _budget: usize, _switches: bool) -> Scope {
         Scope
     }
     pub(crate) fn suspend() -> Scope {
@@ -16028,7 +16081,12 @@ mod doc_memo {
     pub(crate) fn string_for<C: DocumentCursor>(_cursor: &C) -> Option<OwnedValue> {
         None
     }
-    pub(crate) fn note<C: DocumentCursor>(_cursor: &C, _value: &mut OwnedValue) {}
+    pub(crate) fn switches() -> bool {
+        false
+    }
+    pub(crate) fn note<C: DocumentCursor>(_cursor: &C, _value: &mut OwnedValue) -> bool {
+        false
+    }
 }
 
 /// The document of a cursor, as the call machine reads one through its index (#7977 step 9):
@@ -16148,14 +16206,7 @@ impl<C: DocumentCursor, S: EvalSemantics> CursorDocument<C, S> {
             while let Some(parent) = root.parent() {
                 root = parent;
             }
-            if reset {
-                doc_memo::reset_entries();
-            }
-            if to_owned_cursor::<S, _>(&root).is_err() {
-                doc_memo::stay_lazy();
-            } else {
-                super::path_mode::note_switched();
-            }
+            switch_memo::<S, C>(&root, reset);
             self.whole.set(doc_memo::whole());
         }
         if over_reads || whole {
@@ -16251,7 +16302,7 @@ impl<C: DocumentCursor, S: EvalSemantics> DocNodes for CursorDocument<C, S> {
         self.lazy_only
             .set(S::TAG == EvalTag::Jq && super::path_mode::unpinned_run());
         *self.slots.borrow_mut() = Some(slot_memo::enter(self.token));
-        *self.memo.borrow_mut() = Some(doc_memo::enter(self.token, budget));
+        *self.memo.borrow_mut() = Some(doc_memo::enter(self.token, budget, !self.lazy_only.get()));
     }
 
     #[inline]
@@ -16526,6 +16577,98 @@ fn a_run_that_stays_lazy_remembers_nothing_8251() {
     });
 }
 
+/// The `n`th element of the array `v`.
+#[cfg(all(test, feature = "std"))]
+fn element_8360(v: &OwnedValue, n: usize) -> OwnedValue {
+    match v {
+        OwnedValue::Array(items) => items.get(n).cloned().expect("an element"),
+        other => panic!("an array: {other:?}"),
+    }
+}
+
+/// A leaf that copies every element of an array (`[.[]]`) switches the moment its memo passes
+/// [`doc_memo::ENTRIES`] separate subtrees, not at the end of the leaf (#8360): the table holds at
+/// most that many entries and the root's, where it held one per element, each copy scanned it,
+/// and 40,000 pairs took 44G instructions, 4x per doubling. What the leaf copied after the switch
+/// is the root's own element, and a later read of any element answers the root's.
+#[cfg(all(test, feature = "std"))]
+#[test]
+fn a_leaf_copying_every_element_switches_at_the_limit_8360() {
+    const N: usize = 1000;
+    let pairs: Vec<String> = (0..N).map(|i| format!("[{i},{}]", i + 1)).collect();
+    let text = format!("[{}]", pairs.join(","));
+    with_json_document(&text, |doc| {
+        doc.begin(false);
+        let mut out = Vec::new();
+        let collect = Expr::Array(Box::new(Expr::Iterate));
+        assert!(doc.eval(&collect, doc.root(), &mut out).is_none());
+        let [DocVal::Owned(collected)] = &out[..] else {
+            panic!("one array: {out:?}")
+        };
+        assert!(
+            doc_memo::entries() <= doc_memo::ENTRIES + 1,
+            "{} entries after the leaf",
+            doc_memo::entries()
+        );
+        assert!(doc.whole(), "the run did not materialize its root");
+        let root = doc.owned(doc.root()).expect("the root");
+        let mut node = doc.first_element(doc.root());
+        for i in 0..N {
+            let n = node.expect("an element");
+            let want = format!("[{i},{}]", i + 1);
+            let copied = element_8360(collected, i);
+            assert_eq!(copied.to_json_jq_preserve(), want);
+            let held = element_8360(&root, i);
+            if i > doc_memo::ENTRIES {
+                assert!(copied.shares_storage_with(&held), "element {i} was copied");
+            }
+            let again = doc.owned(n).expect("an element decodes");
+            assert_eq!(again.to_json_jq_preserve(), want);
+            assert!(
+                again.shares_storage_with(&held),
+                "element {i} read again was copied"
+            );
+            node = doc.next_element(doc.root(), n).expect("well formed");
+        }
+        assert!(node.is_none());
+        assert!(doc_memo::entries() <= doc_memo::ENTRIES + 1);
+    });
+}
+
+/// A run that may not switch (an unpinned one, #8315) stays lazy the moment its memo passes
+/// [`doc_memo::ENTRIES`] separate subtrees (#8360): nothing is left in the table, so the copies
+/// after it scan nothing.
+#[cfg(all(test, feature = "std"))]
+#[test]
+fn a_run_that_may_not_switch_stays_lazy_at_the_limit_8360() {
+    use crate::json::JsonIndex;
+    const N: usize = 300;
+    let pairs: Vec<String> = (0..N).map(|i| format!("[{i},{}]", i + 1)).collect();
+    let text = format!("[{}]", pairs.join(","));
+    let index = JsonIndex::build(text.as_bytes());
+    let root = index.root(text.as_bytes());
+    let _scope = doc_memo::enter(root.document_token(), 1 + 3 * N, false);
+    let mut element = root.first_child();
+    let mut i = 0;
+    while let Some(c) = element {
+        let value = to_owned_cursor::<JqSemantics, _>(&c).expect("an element");
+        assert_eq!(value.to_json_jq_preserve(), format!("[{i},{}]", i + 1));
+        if i < doc_memo::ENTRIES {
+            assert_eq!(doc_memo::entries(), i + 1, "element {i} was not remembered");
+        } else {
+            assert_eq!(doc_memo::entries(), 0, "an entry after element {i}");
+            assert!(
+                !doc_memo::active(),
+                "the memo still remembers after element {i}"
+            );
+        }
+        element = c.next_sibling();
+        i += 1;
+    }
+    assert_eq!(i, N);
+    assert!(!doc_memo::whole(), "the run materialized its root");
+}
+
 /// The levels of a chain read inside a registered whole, in either order (#8289): each level is
 /// the climb of the levels above it, and a climb is kept, so the level inside it, or the one
 /// above it, answers from the climb before. Climbing from the entry afresh for each took a number
@@ -16557,7 +16700,7 @@ fn levels_of_a_chain_climb_once_8289() {
         levels.push(next);
     }
     for deepest_first in [true, false] {
-        let _scope = doc_memo::enter(levels[0].document_token(), 100_000);
+        let _scope = doc_memo::enter(levels[0].document_token(), 100_000, true);
         // Level 1 whole registers every level below it: what `. != null` on `.a` read.
         let whole = to_owned_cursor::<JqSemantics, _>(&levels[1]).expect("level 1");
         let before = CLIMB_STEPS.with(core::cell::Cell::get);
