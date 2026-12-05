@@ -1274,6 +1274,12 @@ fn settle_memo_now<S: EvalSemantics, C: DocumentCursor>(cursor: &C) {
     let Some(reset) = wants else {
         return;
     };
+    // The memo's entries are the table's top: nothing a binding pushed sits above them.
+    #[cfg(debug_assertions)]
+    debug_assert!(
+        doc_memo::entries_on_top(),
+        "an embed-table entry above the memo's at its switch"
+    );
     if !doc_memo::switches() {
         doc_memo::stay_lazy();
         return;
@@ -13661,6 +13667,12 @@ mod embed_table {
     /// when the body escapes with an error, a `break` or a halt.
     pub struct Guard(usize);
 
+    /// How many entries the table holds, for [`super::doc_memo::entries_on_top`] (#8360).
+    #[cfg(debug_assertions)]
+    pub(crate) fn len() -> usize {
+        TABLE.with(|t| t.borrow().len())
+    }
+
     impl Guard {
         /// The table's length before this guard's entry was pushed.
         pub(crate) fn mark(&self) -> usize {
@@ -15954,6 +15966,20 @@ mod doc_memo {
         MEMO.with(|m| m.borrow().as_ref().is_some_and(|m| m.switches))
     }
 
+    /// Whether the newest entry of the embed table is the memo's own, or the memo holds none
+    /// (#8360). A switch inside a leaf drops the memo's entries ([`reset_entries`],
+    /// [`stay_lazy`]) or pushes the root above them, and the table's guards truncate it to their
+    /// marks, so an entry some binding pushed above the memo's would be dropped with them.
+    #[cfg(debug_assertions)]
+    pub(crate) fn entries_on_top() -> bool {
+        let top = MEMO.with(|m| {
+            m.borrow()
+                .as_ref()
+                .and_then(|m| m.guards.last().map(embed_table::Guard::mark))
+        });
+        top.map_or(true, |mark| embed_table::len() == mark + 1)
+    }
+
     /// Count `nodes` materialized of `document`.
     pub(crate) fn charge(document: usize, nodes: usize) {
         MEMO.with(|m| {
@@ -16083,6 +16109,10 @@ mod doc_memo {
     }
     pub(crate) fn switches() -> bool {
         false
+    }
+    #[cfg(debug_assertions)]
+    pub(crate) fn entries_on_top() -> bool {
+        true
     }
     pub(crate) fn note<C: DocumentCursor>(_cursor: &C, _value: &mut OwnedValue) -> bool {
         false
