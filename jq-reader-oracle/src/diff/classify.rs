@@ -54,6 +54,9 @@ pub struct Facts {
     /// replaced by a byte that faults there ([`nul_twin`]): what jq does after a fault at the NUL,
     /// where the releases themselves read the NUL as data.
     pub nul_twin: Option<(Transcript, Transcript)>,
+    /// How many items jq 1.7.1's and jq 1.8.2's readers gave over the twin before their first
+    /// parse error, as [`Facts::before_fault`] is over the stream.
+    pub twin_before_fault: [Option<usize>; 2],
 }
 
 /// The verdict on one case.
@@ -822,6 +825,17 @@ pub fn classify(
     }
     if e2_consistent(stream, s, r171, r182, shape, facts) {
         return Class::E2;
+    }
+    // A NUL inside a string is read as the twin's `0x01`, so jq 1.7.1's run over the twin is the
+    // pin's answer through its first fault, and E1's best effort above the floor after it, the
+    // floor judged over the twin too (#7991). The exact-twin check above misses a case whose
+    // later fault is a NUL outside a string: E2 words it `Invalid character`, where the twin's
+    // byte is worded as that byte (seed 1, case 10439).
+    if let Some((t171, t182)) = facts.nul_twin.as_ref() {
+        let [k171, _] = facts.twin_before_fault;
+        if !wrong_value(s, t171, t182, shape) && e1_clean(s, t171, k171, t171, shape.lenient_e1) {
+            return Class::E2;
+        }
     }
     let floor = !wrong_value(s, r171, r182, shape);
     let [k171, k182] = facts.before_fault;
@@ -1671,6 +1685,74 @@ mod tests {
             0,
         );
         assert_ne!(classify(stream, &first, &real, &real, trace, &facts), Class::E2);
+    }
+
+    /// #7991, seed 1 case 10439: a NUL inside a string, then one outside it. The first fault is the
+    /// twin's; the second is E2's `Invalid character` where the twin's `}` is `Unmatched '}'`, and
+    /// jq 1.8.2 differs from both before the first fault, so neither the exact-twin check nor E1
+    /// against a release holds. E1 against the twin's own run does; a value the twin does not print,
+    /// or another first fault, still does not.
+    #[test]
+    fn a_later_e2_fault_after_the_twins_first_is_e1_over_the_twin_7991() {
+        let trace = Shape {
+            trace: true,
+            ..Shape::default()
+        };
+        let stream = b"\"a\x00\" \x00\n2\n";
+        let r171 = tb(
+            b"[\"E\",\"Unfinished string at EOF at line 1, column 2\",\"<stdin>\",1]\n",
+            b"",
+            0,
+        );
+        let r182 = tb(
+            b"[\"E\",\"Invalid string: control characters from U+0000 through U+001F must be escaped at line 1, column 5\",\"<stdin>\",2]\n[\"E\",\"Invalid character at line 1, column 6\",\"<stdin>\",2]\n",
+            b"",
+            0,
+        );
+        let t = tb(
+            b"[\"E\",\"Invalid string: control characters from U+0000 through U+001F must be escaped at line 1, column 4\",\"<stdin>\",1]\n[\"E\",\"Unmatched '}' at line 1, column 6\",\"<stdin>\",1]\n[\"V\",2,\"<stdin>\",2]\n",
+            b"",
+            0,
+        );
+        let facts = Facts {
+            before_fault: [Some(0), Some(0)],
+            nul_twin: Some((t.clone(), t.clone())),
+            twin_before_fault: [Some(0), Some(0)],
+            ..Facts::default()
+        };
+        let s = tb(
+            b"[\"E\",\"Invalid string: control characters from U+0000 through U+001F must be escaped at line 1, column 4\",\"<stdin>\",1]\n[\"E\",\"Invalid character at line 1, column 6\",\"<stdin>\",1]\n[\"V\",2,\"<stdin>\",2]\n",
+            b"",
+            0,
+        );
+        assert_eq!(classify(stream, &s, &r171, &r182, trace, &facts), Class::E2);
+        let without = Facts {
+            twin_before_fault: [None, None],
+            nul_twin: None,
+            ..facts.clone()
+        };
+        assert_ne!(
+            classify(stream, &s, &r171, &r182, trace, &without),
+            Class::E2
+        );
+        let extra = tb(
+            &[&s.stdout[..], b"[\"V\",7,\"<stdin>\",2]\n"].concat(),
+            b"",
+            0,
+        );
+        assert_ne!(
+            classify(stream, &extra, &r171, &r182, trace, &facts),
+            Class::E2
+        );
+        let first = tb(
+            b"[\"E\",\"Invalid character at line 1, column 3\",\"<stdin>\",1]\n[\"V\",2,\"<stdin>\",2]\n",
+            b"",
+            0,
+        );
+        assert_ne!(
+            classify(stream, &first, &r171, &r182, trace, &facts),
+            Class::E2
+        );
     }
 
     #[test]
