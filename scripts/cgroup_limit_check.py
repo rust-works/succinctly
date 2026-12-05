@@ -24,7 +24,9 @@ Each case runs twice:
 Each run also reads `memory.max` from inside the cgroup, so a pass cannot come from a limit that
 was never applied. The binary does not report the limit it computed. That the positive run is
 refused, below the cgroup's limit, while the control is killed at it, is what shows the cgroup term
-decided.
+decided. So that no other term of the limit can refuse first, every case is skipped when half the
+physical memory is below the cgroup's limit, and a case is skipped when `ulimit -v` is set where
+the binary runs.
 
 Needs Linux with cgroup v2, and a user systemd with the memory controller delegated (for
 `systemd`) or a docker daemon the user may reach (for the docker cases). CI does not run it yet.
@@ -62,6 +64,7 @@ INNER = r"""
 cg=$(sed -n 's/^0:://p' /proc/self/cgroup)
 d=/sys/fs/cgroup${cg%/}
 echo "memory.max=$(cat "$d/memory.max" 2>/dev/null)"
+echo "ulimit_v=$(ulimit -v)"
 err=$("$1" jq -nc "$2" 2>&1 >/dev/null)
 echo "rc=$?"
 echo "stderr=$(printf '%s' "$err" | tail -c 200 | tr '\n' ' ')"
@@ -142,6 +145,10 @@ def check(case, binary, limit, control):
     if "memory.max" not in fields:
         print(f"SKIP {label}: the cgroup could not be entered: {err.strip()[-300:]}")
         return 2
+    if fields.get("ulimit_v") != "unlimited":
+        print(f"SKIP {label}: `ulimit -v` is {fields.get('ulimit_v')!r} where the binary runs, "
+              f"so the address-space term could refuse first; {detail}")
+        return 2
     if fields["memory.max"] != str(limit):
         print(f"FAIL {label}: memory.max inside is {fields['memory.max']!r}, not {limit}; {detail}")
         return 1
@@ -175,6 +182,12 @@ def main():
     if not os.path.exists("/sys/fs/cgroup/cgroup.controllers"):
         sys.exit("needs Linux with cgroup v2 (no /sys/fs/cgroup/cgroup.controllers)")
     limit = ARGS.limit_mib << 20
+    physical = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    if physical // 2 < limit:
+        print(f"SKIP all: half the physical memory ({physical // 2}) is below the cgroup limit "
+              f"({limit}), so that term could refuse first")
+        print("incomplete")
+        return 2
     worst = 0
     for case in filter(None, ARGS.cases.split(",")):
         if case not in CASES:

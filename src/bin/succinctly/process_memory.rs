@@ -735,6 +735,36 @@ mod tests {
             ),
             Some(1 << 30)
         );
+        // A v2 path with no directory under the mount: only the mount's root is read, not the
+        // ancestors of a path that is not there (`/a`'s 1 GiB belongs to another cgroup).
+        let root_v2 = "25 1 0:22 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n";
+        assert_eq!(
+            limit(
+                "0::/a/b\n",
+                root_v2,
+                &[
+                    ("/sys/fs/cgroup/a/memory.max", "1073741824\n"),
+                    ("/sys/fs/cgroup/memory.max", "4294967296\n"),
+                ]
+            ),
+            Some(4 << 30)
+        );
+        // A v1 path below the mount's root whose directory is not there: the mount itself is
+        // read.
+        let sub_v1 = "\
+712 700 0:35 /docker/abc /sys/fs/cgroup/memory ro - cgroup cgroup rw,memory
+";
+        assert_eq!(
+            limit(
+                "10:memory:/docker/abc/sub\n",
+                sub_v1,
+                &[(
+                    "/sys/fs/cgroup/memory/memory.stat",
+                    "hierarchical_memory_limit 536870912\n"
+                )]
+            ),
+            Some(512 << 20)
+        );
         // No cgroup files at all (outside Linux, or no controller mounted): no limit.
         assert_eq!(limit("", "", &[]), None);
     }
