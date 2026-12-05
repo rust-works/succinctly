@@ -6452,9 +6452,9 @@ fn a_leaf_that_builds_past_the_memory_limit_is_refused_within_it_8381() {
             answer,
             refused(0, "memory limit exceeded"),
             "{filter}: {:?}",
-            METER_TICKS.with(|n| n.get())
+            METER_TICKS.with(std::cell::Cell::get)
         );
-        let refusals = METER_TICKS.with(|n| n.get()).2;
+        let refusals = METER_TICKS.with(std::cell::Cell::get).2;
         assert_eq!(refusals, 1, "{filter}: the leaf's meter refused it");
     }
 }
@@ -6491,7 +6491,7 @@ fn a_leaf_under_the_memory_limit_answers_as_jq_8381() {
         METER_TICKS.with(|n| n.set((0, 0, 0)));
         let answer = machine_within(probed(SHIPPED, usize::MAX, 0, 0), &filter);
         assert_eq!(answer, ok(&[expected]), "{filter}");
-        let (ticks, _, refusals) = METER_TICKS.with(|n| n.get());
+        let (ticks, _, refusals) = METER_TICKS.with(std::cell::Cell::get);
         assert!(ticks > 0, "{filter}: the leaf's meter counted");
         assert_eq!(refusals, 0, "{filter}");
     }
@@ -6502,7 +6502,7 @@ fn a_leaf_under_the_memory_limit_answers_as_jq_8381() {
         "def r: if false then r else . end; [range(300)] | length",
     );
     assert_eq!(answer, ok(&["300"]));
-    assert_eq!(METER_TICKS.with(|n| n.get()).1, 0);
+    assert_eq!(METER_TICKS.with(std::cell::Cell::get).1, 0);
 }
 
 /// The meter is on only while a run of the machine with a probe or its source runs (#8381): a run
@@ -6522,7 +6522,7 @@ fn the_leaf_meter_is_off_outside_a_run_with_a_probe_8381() {
         METER_TICKS.with(|n| n.set((0, 0, 0)));
         let run = it.run(&program, OwnedValue::Null);
         assert!(matches!(run.outcome, Outcome::Done), "{:?}", run.outcome);
-        assert_eq!(METER_TICKS.with(|n| n.get()), (0, 0, 0));
+        assert_eq!(METER_TICKS.with(std::cell::Cell::get), (0, 0, 0));
         assert!(it.meter.get().is_none());
         assert!(it.meter_left.get() > u32::MAX - 1_000_000);
         // A run of the machine without a probe.
@@ -6535,12 +6535,12 @@ fn the_leaf_meter_is_off_outside_a_run_with_a_probe_8381() {
         })
         .unwrap();
         assert_eq!(outputs, ["100000"]);
-        assert_eq!(METER_TICKS.with(|n| n.get()), (0, 0, 0));
+        assert_eq!(METER_TICKS.with(std::cell::Cell::get), (0, 0, 0));
         // A run with one, which puts back what it found.
         FAKE_MEMORY.with(|cell| cell.set((0, 0, 0)));
         let mut vm = Vm::new(&it, &code, probed(SHIPPED, usize::MAX, 0, 0));
         vm.exec(OwnedValue::Null, &mut |_| true).unwrap();
-        assert!(METER_TICKS.with(|n| n.get()).0 > 0);
+        assert!(METER_TICKS.with(std::cell::Cell::get).0 > 0);
         assert!(it.meter.get().is_none());
         assert!(it.meter_left.get() > u32::MAX - 1_000_000);
     });
