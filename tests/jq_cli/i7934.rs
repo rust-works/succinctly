@@ -178,13 +178,19 @@ fn a_file_that_starts_inside_a_replacement_reads_from_its_first_byte_7934() -> R
 /// Re-pinned by #7966: the NUL is the fault (ADR-0018's E2), `Invalid character` at its own
 /// column, which is counted in the bytes as read: 4,092, where the U+FFFD text would put it at
 /// 4,094. The run stops there with `0` printed, as jq master (fbee8f4) reads it.
+///
+/// The fault's line follows from how many 60,000-byte strings put the file past
+/// [`small_window::MIN_BYTES`], which is the build's: five in a debug build, eighteen in a release
+/// one, where the window is the shipped one (#8168).
 #[test]
 fn a_window_reads_a_nul_past_a_replaced_byte_as_a_fault_in_the_bytes_read_7966() -> Result<()> {
     let mut bytes = Vec::new();
+    let mut strings = 0;
     while bytes.len() < small_window::MIN_BYTES {
         bytes.push(b'"');
         bytes.resize(bytes.len() + 60_000, b'a');
         bytes.extend_from_slice(b"\"\n");
+        strings += 1;
     }
     bytes.extend_from_slice(b"0\n");
     let line = bytes.len();
@@ -206,7 +212,11 @@ fn a_window_reads_a_nul_past_a_replaced_byte_as_a_fault_in_the_bytes_read_7966()
         ),
         (
             "0\n".to_string(),
-            "jq: parse error: Invalid character at line 7, column 4092\n".to_string(),
+            // The strings' lines, then `0`'s, then the NUL's.
+            format!(
+                "jq: parse error: Invalid character at line {}, column 4092\n",
+                strings + 2
+            ),
             Some(5)
         ),
     );
