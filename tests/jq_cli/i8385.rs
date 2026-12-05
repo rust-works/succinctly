@@ -122,6 +122,63 @@ fn delpaths_keeps_unshared_nan_containers_in_separate_runs_8385() -> Result<()> 
     ])
 }
 
+/// Where jq's sort puts the longer of two such paths first, jq 1.7.1 aborts when it walks into the
+/// key and meets the shorter one (`Assertion failed: (jv_array_length(jv_array_get(jv_copy(paths),
+/// i)) > start), function delpaths_sorted`, signal 6). These rows pin succinctly's catchable error
+/// there, the divergence `docs/compliance/jq/limitations.md` records; the last two are jq's own
+/// answers, where it refuses the key before it walks in.
+#[test]
+fn delpaths_raises_where_jq_aborts_on_a_shorter_path_in_its_run_8385() -> Result<()> {
+    const MESSAGE: &str =
+        "delpaths: a path ends at a key that a longer path sorted before it continues past";
+    let caught = format!("{MESSAGE:?}\n");
+    let uncaught = format!("jq: error (at <unknown>): {MESSAGE}\n");
+    check(&[
+        (
+            "[nan] as $v | [] | try delpaths([[[$v],$v],[[$v]]]) catch .",
+            "",
+            &caught,
+            "",
+            0,
+        ),
+        (
+            "[nan] as $v | [[1]] | try delpaths([[$v,0],[$v]]) catch .",
+            "",
+            &caught,
+            "",
+            0,
+        ),
+        (
+            "[nan] as $v | [[[1]]] | try delpaths([[0,$v,0],[0,$v]]) catch .",
+            "",
+            &caught,
+            "",
+            0,
+        ),
+        (
+            "[nan] as $v | [] | delpaths([[[$v],$v],[[$v]]])",
+            "",
+            "",
+            &uncaught,
+            5,
+        ),
+        (
+            "[nan] as $v | null | try delpaths([[$v,0],[$v]]) catch .",
+            "",
+            "\"Cannot index null with array\"\n",
+            "",
+            0,
+        ),
+        (
+            r#"[nan] as $v | {"a":{"b":1}} | try delpaths([["a",$v,0],["a",$v]]) catch ."#,
+            "",
+            "\"Cannot index object with array\"\n",
+            "",
+            0,
+        ),
+    ])
+}
+
 /// The same over a document read from standard input, on the plain route, on the call machine (a
 /// recursive `def` in front) and on the machine reading every document node through its index:
 /// jq holds `[nan]` in one allocation however often it is read. Not on the shipped evaluators,

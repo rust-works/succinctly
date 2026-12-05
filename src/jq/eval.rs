@@ -103697,20 +103697,27 @@ fn delete_paths_sorted<S: EvalSemantics>(
     start: usize,
 ) -> Result<OwnedValue, EvalError> {
     let yq_mode = S::TAG == EvalTag::Yq;
-    debug_assert!(
-        paths.iter().all(|p| p.len() > start),
-        "every path in a run is longer than the depth it is grouped at"
-    );
     let mut del_keys: Vec<&OwnedValue> = Vec::new();
     let mut i = 0;
     while i < paths.len() {
-        let key = &paths[i][start];
+        // A run's first path is its shortest, since a prefix sorts before its own extensions --
+        // except where a container key holds a NaN (#8385): the order puts the NaN below itself,
+        // so a longer path can sort first, while the run test finds the two keys one. The shorter
+        // path then reaches the depth it ends at, which jq asserts never happens and aborts on;
+        // the paths before it in this call are walked first, as jq walks them.
+        let Some(key) = paths[i].get(start) else {
+            return Err(EvalError::delpaths_path_ends_inside_its_run());
+        };
         let mut j = i + 1;
-        while j < paths.len() && same_delete_run::<S>(&paths[j][start], key) {
+        // jq reads a shorter path's key as `jv_invalid`, which ends the run.
+        while j < paths.len()
+            && paths[j]
+                .get(start)
+                .is_some_and(|next| same_delete_run::<S>(next, key))
+        {
             j += 1;
         }
-        // The run's first path is its shortest — a prefix sorts before its own
-        // extensions — so this decides the whole run, and a repeated path
+        // The run's first path decides the whole run, as in jq, and a repeated path
         // contributes one key rather than one deletion per mention.
         //
         // A NaN from the `nan` builtin (or from arithmetic) is a run of its own, as in jq,
