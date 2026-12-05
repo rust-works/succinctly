@@ -209,8 +209,10 @@ fn a_debug_after_a_parenthesised_identity_head_runs_once_8305() -> Result<()> {
 /// A chain after a constructed object that the lazy fold cannot read the head of natively (a
 /// nested head, `.[]`) runs as the stream it is: each `debug` or `stderr` fires in jq's order
 /// and only for the outputs jq reaches before the error, not a stage at a time (#8369 review).
+/// A single-level chain whose head it reads natively does too (#8375), and the chains whose
+/// effects were already in jq's order keep it.
 /// `(input, program, stdout, stderr, exit)`, each captured from jq 1.7.1 with the input on stdin
-/// without a trailing newline.
+/// without a trailing newline; jq answers the same through `-n` and `input` and through `-s`.
 #[test]
 fn a_chain_after_a_constructed_object_fires_its_effects_in_jq_order_8305() -> Result<()> {
     const ROWS: &[(&str, &str, &str, &str, i32)] = &[
@@ -265,6 +267,43 @@ fn a_chain_after_a_constructed_object_fires_its_effects_in_jq_order_8305() -> Re
             "jq: error (at <stdin>:0): x\n",
             5,
         ),
+        // The #8375 family that was already in jq's order: unparenthesised, after a lazy
+        // sequence, under `?`, and a chain whose stages each answer once before the error.
+        (
+            INPUT,
+            "[{p: .a} | .p | (.[], 5) | debug | .[]]",
+            "",
+            "[\"DEBUG:\",1]\njq: error (at <stdin>:0): Cannot iterate over number (1)\n",
+            5,
+        ),
+        (
+            INPUT,
+            "[map(.) | (.[0] | (.[], 5) | debug | .[])]",
+            "",
+            "[\"DEBUG:\",1]\njq: error (at <stdin>:0): Cannot iterate over number (1)\n",
+            5,
+        ),
+        (
+            INPUT,
+            r#"[[.[]] | (first | (., ("B"|stderr)) | (., error("x")))]"#,
+            "",
+            "jq: error (at <stdin>:0): x\n",
+            5,
+        ),
+        (
+            INPUT,
+            "[{p: .a} | (.p | (.[], 5) | debug | .[])?]",
+            "[]\n",
+            "[\"DEBUG:\",1]\n",
+            0,
+        ),
+        (
+            INPUT,
+            "[{p: .a} | (.p | .[] | debug | error)]",
+            "",
+            "[\"DEBUG:\",1]\njq: error (at <stdin>:0) (not a string): 1\n",
+            5,
+        ),
         (
             r#"{"a":"s","b":[1]}"#,
             r#"[({q: .b, p: .a} | (.[] | $__loc__.line | debug | error | type)) // "d"]"#,
@@ -278,6 +317,16 @@ fn a_chain_after_a_constructed_object_fires_its_effects_in_jq_order_8305() -> Re
             let args = ["-c", program.as_str()];
             let want = (stdout.to_string(), stderr.to_string(), code);
             assert_eq!(run_jq_full(&args, Some(input))?, want, "{program}");
+            let read = format!("input | {program}");
+            let n_args = ["-nc", read.as_str()];
+            assert_eq!(
+                run_jq_full(&n_args, Some(input))?,
+                want,
+                "-n input: {program}"
+            );
+            let slurped = format!(".[0] | {program}");
+            let s_args = ["-sc", slurped.as_str()];
+            assert_eq!(run_jq_full(&s_args, Some(input))?, want, "-s: {program}");
             if program.starts_with("def") {
                 assert_eq!(
                     run_jq_shipped(&args, Some(input))?,
