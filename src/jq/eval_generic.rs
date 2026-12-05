@@ -17495,9 +17495,13 @@ fn hand_off_owned<S: EvalSemantics, V: DocumentValue>(
     }
 }
 
-/// The rest of a chain whose head a lazy fold read natively (#8305): folded eagerly as always,
-/// unless the streaming caller asked for a [`Handoff`] and a stage of `rest` may answer more than
-/// once, when `head` is handed back for the caller to run `rest` over.
+/// The rest of a chain whose head a lazy fold read natively (#8305).
+/// - Streamed: when a stage of `rest` may answer more than once, `head` is handed back through
+///   the [`Handoff`] for the caller to run `rest` over; otherwise `rest` is folded a stage at a
+///   time, jq's order for single answers.
+/// - Collected (no [`Handoff`]): [`collected_rest`], so a generator before the last stage streams
+///   and a `debug`, a `stderr` or an error past it fires in jq's order (#8386: `[[.[]] | (.[1] |
+///   (.[], 5) | debug | .[])]` printed every `DEBUG` line before the error).
 fn hand_off_rest<'e, S: EvalSemantics, V: DocumentValue>(
     head: GenericResult<V>,
     rest: &'e [Expr],
@@ -17509,7 +17513,8 @@ fn hand_off_rest<'e, S: EvalSemantics, V: DocumentValue>(
             *handoff = Handoff::Rest(Cow::Borrowed(rest));
             head
         }
-        _ => fold_pipe_stages::<S, V>(head, rest, optional),
+        Some(_) => fold_pipe_stages::<S, V>(head, rest, optional),
+        None => collected_rest::<S, V>(head, rest, optional),
     }
 }
 
@@ -17537,7 +17542,7 @@ fn object_chain_rest<'e, S: EvalSemantics, V: DocumentValue>(
     handoff: Option<&mut Handoff<'e>>,
 ) -> GenericResult<V> {
     let Some(handoff) = handoff else {
-        return collected_object_rest::<S, V>(answered, &chain, optional);
+        return collected_rest::<S, V>(answered, &chain, optional);
     };
     if !chain.iter().any(stage_streams_past_lazy::<S>) {
         return fold_pipe_stages::<S, V>(answered, &chain, optional);
@@ -17546,10 +17551,11 @@ fn object_chain_rest<'e, S: EvalSemantics, V: DocumentValue>(
     answered
 }
 
-/// [`object_chain_rest`] collected: whether a stage before the last may answer more than once
-/// (#8305). The last is never asked, so a one-stage rest (`.p | .[]`) costs no question at all.
+/// The collected rest of a chain whose head a lazy fold read natively ([`object_chain_rest`],
+/// [`hand_off_rest`]): whether a stage before the last may answer more than once (#8305, #8386).
+/// The last is never asked, so a one-stage rest (`.p | .[]`) costs no question at all.
 #[inline]
-fn collected_object_rest<S: EvalSemantics, V: DocumentValue>(
+fn collected_rest<S: EvalSemantics, V: DocumentValue>(
     answered: GenericResult<V>,
     chain: &[Expr],
     optional: bool,
@@ -17558,14 +17564,14 @@ fn collected_object_rest<S: EvalSemantics, V: DocumentValue>(
     if !before_last.iter().any(stage_streams_past_lazy::<S>) {
         return fold_pipe_stages::<S, V>(answered, chain, optional);
     }
-    stream_object_chain_rest::<S, V>(answered, chain, optional)
+    stream_collected_rest::<S, V>(answered, chain, optional)
 }
 
-/// [`object_chain_rest`]'s collected stream: the rest run over the head's answer, its outputs
-/// collected (#8305). Out of line: the common rest (one stage, or single answers) never comes here.
+/// [`collected_rest`]'s stream: the rest run over the head's answer, its outputs collected
+/// (#8305). Out of line: the common rest (one stage, or single answers) never comes here.
 #[cold]
 #[inline(never)]
-fn stream_object_chain_rest<S: EvalSemantics, V: DocumentValue>(
+fn stream_collected_rest<S: EvalSemantics, V: DocumentValue>(
     answered: GenericResult<V>,
     chain: &[Expr],
     optional: bool,
@@ -18023,7 +18029,7 @@ fn fold_lazy_object_stage<'e, S: EvalSemantics, V: DocumentValue>(
             let answered = fold_lazy_object_stage::<S, V>(obj, &stages[0], optional, None);
             match handoff {
                 Some(_) => hand_off_rest::<S, V>(answered, &stages[1..], optional, handoff),
-                None => collected_object_rest::<S, V>(answered, &stages[1..], optional),
+                None => collected_rest::<S, V>(answered, &stages[1..], optional),
             }
         }
         Expr::Pipe(stages)
