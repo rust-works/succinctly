@@ -1,6 +1,6 @@
-//! #8389: under `first`, `limit`, a `label`'s `break` or `isempty`, a stage after a lazy fold
-//! that answered with one output and then an error ran on that output to completion before the
-//! consumer could stop it: `[first([.[]] | (.[0] | (1, error("x"))) | (., ("B"|stderr)))]`
+//! #8389: under `first`, `limit`, a `label`'s `break` or `isempty`, a stage after a lazy fold (a
+//! sequence, a key list or a constructed object) that answered with one output and then an error
+//! ran on that output to completion before the consumer could stop it: `[first([.[]] | (.[0] | (1, error("x"))) | (., ("B"|stderr)))]`
 //! printed a `B` that jq 1.7.1 never reaches. The fold reads `(1, error("x"))` as answering once,
 //! so it ran it to its value and the error, and the stages after it ran eagerly over that. They
 //! now run streaming over the value, so the consumer's stop reaches them.
@@ -23,7 +23,7 @@ const INPUT: &str = "[1,2,3]";
 /// `(program, stdout, stderr, exit)`.
 const ROWS: &[(&str, &str, &str, i32)] = &[
     // The #8389 shapes: a stage after the chain ran on its one output before the consumer
-    // stopped.
+    // stopped, after a lazy sequence, a key list or a constructed object.
     (
         r#"[first([.[]] | (.[0] | (1, error("x"))) | (., ("B"|stderr)))]"#,
         "[1]\n",
@@ -96,7 +96,26 @@ const ROWS: &[(&str, &str, &str, i32)] = &[
         "",
         0,
     ),
-    // Already jq's and kept: nothing stops the stream, or the consumer asks past the output.
+    (
+        r#"[first({p: .} | (.p | (1, error("x"))) | (., ("B"|stderr)))]"#,
+        "[1]\n",
+        "",
+        0,
+    ),
+    (
+        r#"[limit(1; {p: ., q: 2} | (.p | (.[0] | (1, error("x")))) | (., ("B"|stderr)))]"#,
+        "[1]\n",
+        "",
+        0,
+    ),
+    (
+        r#"[first({p: .} | (.p | (1, error("x"))) | debug | (., ("B"|stderr)))]"#,
+        "[1]\n",
+        "[\"DEBUG:\",1]\n",
+        0,
+    ),
+    // Already jq's and kept: nothing stops the stream, the consumer asks past the output, or
+    // the chain is not parenthesised.
     (
         r#"[[.[]] | (.[0] | (1, error("x"))) | (., ("B"|stderr))]"#,
         "",
@@ -120,6 +139,12 @@ const ROWS: &[(&str, &str, &str, i32)] = &[
         "",
         "jq: error (at <stdin>:0): y\n",
         5,
+    ),
+    (
+        r#"[first([.[]] | .[0] | (1, error("x")) | (., ("B"|stderr)))]"#,
+        "[1]\n",
+        "",
+        0,
     ),
 ];
 
