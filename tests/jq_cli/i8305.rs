@@ -66,6 +66,24 @@ const ROWS: &[(&str, &str)] = &[
         "[1]",
     ),
     (r#"[first([.[]] | .[0][] | (., ("B" | stderr)))]"#, "[1]"),
+    // A stage whose head is itself a chain (`((.p | f) | g)`) over a lazy object or sequence
+    // streams too: the object's chain arm reads only a plain head natively.
+    (
+        "[first({p: .a, q: .b} | ((.p | combinations(1000)) | length))]",
+        "[1000]",
+    ),
+    (
+        r#"[first({p: .a, q: .b} | ((.p | (1, ("B" | stderr))) | .))]"#,
+        "[1]",
+    ),
+    (
+        r#"[limit(1; {p: .a, q: .b} | ((.p | .[], ("B" | stderr)) | .))]"#,
+        "[1]",
+    ),
+    (
+        r#"[limit(1; [.a, .b] | ((.[0] | .[], ("B" | stderr)) | .))]"#,
+        "[1]",
+    ),
 ];
 
 fn expect(

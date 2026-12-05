@@ -17843,7 +17843,18 @@ fn fold_lazy_object_stage<'e, S: EvalSemantics, V: DocumentValue>(
                     .collect(),
             ))
         }
-        Expr::Pipe(stages) if !stages.is_empty() => {
+        // #8305: only a head this arm reads natively and whole (`.k`, `length`, `keys`). A head
+        // that is itself a chain (`((.a | f) | g)`) would fold its own rest eagerly with no
+        // handoff to give it, so such a stage takes the fallback below like any other.
+        Expr::Pipe(stages)
+            if matches!(
+                stages.first().map(unwrap_paren),
+                Some(
+                    Expr::Field(_)
+                        | Expr::Builtin(Builtin::Length | Builtin::Keys | Builtin::KeysUnsorted)
+                )
+            ) =>
+        {
             let answered = fold_lazy_object_stage::<S, V>(obj, &stages[0], optional, None);
             hand_off_rest::<S, V>(answered, &stages[1..], optional, handoff)
         }
