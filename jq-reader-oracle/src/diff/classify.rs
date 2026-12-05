@@ -54,6 +54,28 @@ pub struct Facts {
     /// replaced by a byte that faults there ([`nul_twin`]): what jq does after a fault at the NUL,
     /// where the releases themselves read the NUL as data.
     pub nul_twin: Option<(Transcript, Transcript)>,
+    /// How many items jq 1.7.1's and jq 1.8.2's readers gave over the twin before their first
+    /// parse error, as [`Facts::before_fault`] is over the stream.
+    pub twin_before_fault: [Option<usize>; 2],
+    /// jq 1.7.1's last read, the one that reaches the end of the last file, holds an RS
+    /// ([`last_read_holds_rs`]): the ground of #2998's drop under `--seq`.
+    pub last_read_holds_rs: bool,
+}
+
+/// Whether jq 1.7.1's last read of `last` (the last file's bytes, or standard input's) holds an RS.
+/// `fgets` reads a line, or 4,095 bytes of one; the read that sets `is_last` is the one that meets
+/// the end of the file, which a file ending in a newline meets only with an empty read. An RS
+/// that resets the parser without completing a value (nothing pending, or an unfinished container
+/// it drops) makes `jv_parser_next` return an invalid with no message, and in the call that made
+/// that read `jq_util_input_next_input` takes it for "no more input" (#2998), so the stream ends
+/// there under `--seq`. Case 1810: `\x1e0\n[ \x1e"a"`, a NUL, `7 8,1]` ends after `0`.
+pub fn last_read_holds_rs(last: &[u8]) -> bool {
+    let start = last.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    let len = last.len() - start;
+    if len == 0 || len.is_multiple_of(4095) {
+        return false;
+    }
+    last[start + 4095 * ((len - 1) / 4095)..].contains(&0x1e)
 }
 
 /// The verdict on one case.
@@ -742,8 +764,27 @@ pub fn e2_consistent(
     // The values owed: those before the NUL, or exactly what a release prints over the twin (a
     // slurp that a later fault or a file that will not open empties, say).
     let kept = kept_before_nul(s, shape, facts, false)
-        || twin.is_some_and(|(t171, t182)| s.stdout == t171.stdout || s.stdout == t182.stdout);
+        || twin.is_some_and(|(t171, t182)| s.stdout == t171.stdout || s.stdout == t182.stdout)
+        || (shape.seq
+            && facts.last_read_holds_rs
+            && twin.is_some_and(|(t171, t182)| reads_past_the_drop(s, t171, t182, shape)));
     floor && at_nul && status && kept
+}
+
+/// Under `--seq`, the values are jq 1.8.2's over the twin, and jq 1.7.1's over it are a prefix of
+/// them: jq 1.7.1 ended the stream early at an RS with nothing pending that opened its last read
+/// (#2998), which the reader reads past as jq 1.8.2 does (the #7718 exception). `before_nul`, from
+/// jq 1.7.1's reader, owes nothing there (seed 2, case 1810). The caller also requires
+/// [`Facts::last_read_holds_rs`]; which RS of that read resets the parser without a value is not
+/// modelled, so a stream whose last read holds any RS is let through on the prefix alone.
+fn reads_past_the_drop(s: &Transcript, t171: &Transcript, t182: &Transcript, shape: Shape) -> bool {
+    let (got, v182) = (
+        values(&s.stdout, shape, false),
+        values(&t182.stdout, shape, false),
+    );
+    got.len() == v182.len()
+        && starts_with(&got, &v182)
+        && starts_with(&v182, &values(&t171.stdout, shape, false))
 }
 
 /// E2's ground that succinctly does not implement yet (#7966): the NUL is the first fault (no
@@ -822,6 +863,17 @@ pub fn classify(
     }
     if e2_consistent(stream, s, r171, r182, shape, facts) {
         return Class::E2;
+    }
+    // A NUL inside a string is read as the twin's `0x01`, so jq 1.7.1's run over the twin is the
+    // pin's answer through its first fault, and E1's best effort above the floor after it, the
+    // floor judged over the twin too (#7991). The exact-twin check above misses a case whose
+    // later fault is a NUL outside a string: E2 words it `Invalid character`, where the twin's
+    // byte is worded as that byte (seed 1, case 10439).
+    if let Some((t171, t182)) = facts.nul_twin.as_ref() {
+        let [k171, _] = facts.twin_before_fault;
+        if !wrong_value(s, t171, t182, shape) && e1_clean(s, t171, k171, t171, shape.lenient_e1) {
+            return Class::E2;
+        }
     }
     let floor = !wrong_value(s, r171, r182, shape);
     let [k171, k182] = facts.before_fault;
@@ -1671,6 +1723,162 @@ mod tests {
             0,
         );
         assert_ne!(classify(stream, &first, &real, &real, trace, &facts), Class::E2);
+    }
+
+    /// #7991, seed 1 case 10439: a NUL inside a string, then one outside it. The first fault is the
+    /// twin's; the second is E2's `Invalid character` where the twin's `}` is `Unmatched '}'`, and
+    /// jq 1.8.2 differs from both before the first fault, so neither the exact-twin check nor E1
+    /// against a release holds. E1 against the twin's own run does; a value the twin does not print,
+    /// or another first fault, still does not.
+    #[test]
+    fn a_later_e2_fault_after_the_twins_first_is_e1_over_the_twin_7991() {
+        let trace = Shape {
+            trace: true,
+            ..Shape::default()
+        };
+        let stream = b"\"a\x00\" \x00\n2\n";
+        let r171 = tb(
+            b"[\"E\",\"Unfinished string at EOF at line 1, column 2\",\"<stdin>\",1]\n",
+            b"",
+            0,
+        );
+        let r182 = tb(
+            b"[\"E\",\"Invalid string: control characters from U+0000 through U+001F must be escaped at line 1, column 5\",\"<stdin>\",2]\n[\"E\",\"Invalid character at line 1, column 6\",\"<stdin>\",2]\n",
+            b"",
+            0,
+        );
+        let t = tb(
+            b"[\"E\",\"Invalid string: control characters from U+0000 through U+001F must be escaped at line 1, column 4\",\"<stdin>\",1]\n[\"E\",\"Unmatched '}' at line 1, column 6\",\"<stdin>\",1]\n[\"V\",2,\"<stdin>\",2]\n",
+            b"",
+            0,
+        );
+        let facts = Facts {
+            before_fault: [Some(0), Some(0)],
+            nul_twin: Some((t.clone(), t.clone())),
+            twin_before_fault: [Some(0), Some(0)],
+            ..Facts::default()
+        };
+        let s = tb(
+            b"[\"E\",\"Invalid string: control characters from U+0000 through U+001F must be escaped at line 1, column 4\",\"<stdin>\",1]\n[\"E\",\"Invalid character at line 1, column 6\",\"<stdin>\",1]\n[\"V\",2,\"<stdin>\",2]\n",
+            b"",
+            0,
+        );
+        assert_eq!(classify(stream, &s, &r171, &r182, trace, &facts), Class::E2);
+        let without = Facts {
+            twin_before_fault: [None, None],
+            nul_twin: None,
+            ..facts.clone()
+        };
+        assert_ne!(
+            classify(stream, &s, &r171, &r182, trace, &without),
+            Class::E2
+        );
+        let extra = tb(
+            &[&s.stdout[..], b"[\"V\",7,\"<stdin>\",2]\n"].concat(),
+            b"",
+            0,
+        );
+        assert_ne!(
+            classify(stream, &extra, &r171, &r182, trace, &facts),
+            Class::E2
+        );
+        let first = tb(
+            b"[\"E\",\"Invalid character at line 1, column 3\",\"<stdin>\",1]\n[\"V\",2,\"<stdin>\",2]\n",
+            b"",
+            0,
+        );
+        assert_ne!(
+            classify(stream, &first, &r171, &r182, trace, &facts),
+            Class::E2
+        );
+    }
+
+    /// Seed 2, case 1810 (`--seq -n`, captured from jq 1.7.1 and 1.8.2): RS, RS, `""`, NUL, `7`.
+    /// Under this trace (`label $d | ... break $d`), jq 1.7.1 prints nothing over the stream or the
+    /// twin: its first `input` meets the empty record opening its last read (#2998), and the
+    /// program stops at that `break`. The reader reads past that drop
+    /// (#7718), so its values are jq 1.8.2's over the twin. A value jq 1.8.2's twin run does not
+    /// print is still not E2, and without `--seq` there is no drop to read past.
+    #[test]
+    fn under_seq_the_values_owed_read_past_the_2998_drop_1810() {
+        let shape = Shape {
+            trace: true,
+            seq: true,
+            ..Shape::default()
+        };
+        let stream = b"\x1e\x1e\"\"\x007 ";
+        let r171 = tb(b"", b"", 0);
+        let r182 = tb(
+            b"\x1e[\"V\",\"\",\"a.json\",0]\n\x1e[\"E\",\"Invalid numeric literal at line 1, column 7 (need RS to resync)\",\"a.json\",0]\n",
+            b"",
+            0,
+        );
+        let t171 = tb(b"", b"", 0);
+        let t182 = tb(
+            b"\x1e[\"V\",\"\",\"a.json\",0]\n\x1e[\"E\",\"Unmatched '}' at line 1, column 5 (need RS to resync)\",\"a.json\",0]\n\x1e[\"V\",7,\"a.json\",0]\n",
+            b"",
+            0,
+        );
+        let facts = Facts {
+            before_nul: values_before_nul(stream, true).expect("the 1.7.1 reader"),
+            nul_twin: Some((t171, t182)),
+            last_read_holds_rs: last_read_holds_rs(stream),
+            ..Facts::default()
+        };
+        assert!(facts.last_read_holds_rs);
+        let s = tb(
+            b"\x1e[\"V\",\"\",\"a.json\",0]\n\x1e[\"E\",\"Invalid character at line 1, column 5 (need RS to resync)\",\"a.json\",0]\n\x1e[\"V\",7,\"a.json\",0]\n",
+            b"",
+            0,
+        );
+        assert_eq!(classify(stream, &s, &r171, &r182, shape, &facts), Class::E2);
+        let no_seq = Shape {
+            seq: false,
+            ..shape
+        };
+        assert_ne!(
+            classify(stream, &s, &r171, &r182, no_seq, &facts),
+            Class::E2
+        );
+        // Without the drop's ground, a shorter jq 1.7.1 run is not the drop.
+        let no_drop = Facts {
+            last_read_holds_rs: false,
+            ..facts.clone()
+        };
+        assert_ne!(
+            classify(stream, &s, &r171, &r182, shape, &no_drop),
+            Class::E2
+        );
+        let extra = tb(
+            &[&s.stdout[..], b"\x1e[\"V\",8,\"a.json\",0]\n"].concat(),
+            b"",
+            0,
+        );
+        assert_ne!(
+            classify(stream, &extra, &r171, &r182, shape, &facts),
+            Class::E2
+        );
+    }
+
+    #[test]
+    fn the_last_read_is_the_one_that_meets_the_end_of_the_file() {
+        assert!(last_read_holds_rs(b"\x1e\x1e\"\"\x007 "));
+        // Seed 2 case 1810: the RS drops the open `[`.
+        assert!(last_read_holds_rs(b"\x1e0\n[ \x1e\"a\"\x007 8,1]"));
+        assert!(last_read_holds_rs(b"\x1e1\n\x1e[1"));
+        // A file ending in a newline meets its end with an empty read.
+        assert!(!last_read_holds_rs(b"\x1e1\n\x1e[1\n"));
+        assert!(!last_read_holds_rs(b"\x1e1\n [1 2"));
+        assert!(!last_read_holds_rs(b""));
+        // A line longer than a read: its last 4,095-byte piece, or none when it fills its reads.
+        let mut long = vec![b' '; 4095];
+        long.extend_from_slice(b"\x1e1");
+        assert!(last_read_holds_rs(&long));
+        assert!(!last_read_holds_rs(&long[..4095]));
+        let mut early = b"\x1e".to_vec();
+        early.extend_from_slice(&[b' '; 4096]);
+        early.push(b'1');
+        assert!(!last_read_holds_rs(&early));
     }
 
     #[test]

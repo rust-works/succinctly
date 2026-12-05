@@ -154,6 +154,18 @@ pub mod oracle {
     }
 }
 
+/// The bytes jq's last read comes from: the last named file's, or standard input's.
+fn last_read_source(case: &Case) -> Vec<u8> {
+    match case.entry {
+        Entry::Files => case
+            .files
+            .last()
+            .and_then(|f| f.data.clone())
+            .unwrap_or_default(),
+        Entry::StdinFile | Entry::StdinPipe => case.stream(),
+    }
+}
+
 /// `case` with every escape jq's parser rejects made valid in place
 /// ([`classify::escapes_made_valid`]), file by file.
 fn escapes_made_valid(case: &Case) -> Case {
@@ -173,6 +185,44 @@ fn with_stream(case: &Case, stream: &[u8]) -> Case {
         }
     }
     c
+}
+
+/// Both releases' transcripts of `variant`, a rewrite of a case's bytes (its NUL twin, or its
+/// escapes made valid), staged in `dir/sub` and read as if it were the case's own files.
+///
+/// The case's files are staged at `dir/NAME` and the variant's at `dir/sub/NAME`, and a transcript
+/// names a file by the path it was given: the `-n` trace prints `input_filename` and an error
+/// message prints `(at PATH:LINE)`. So the variant's `dir/sub/` is rewritten to `dir/` in its
+/// output, or it could never equal the subject's over a named file (#7991: the twin of a NUL in a
+/// string read by `input` from files never matched, though `succinctly jq` printed jq 1.7.1's
+/// answer over it).
+fn variant(variant: &Case, dir: &Path, sub: &str) -> Result<Variant, String> {
+    let staged = stage(&dir.join(sub), variant).map_err(|e| e.to_string())?;
+    let prefix = |d: &Path| -> Result<(Vec<u8>, Vec<u8>), String> {
+        let raw = format!("{}{}", d.display(), std::path::MAIN_SEPARATOR).into_bytes();
+        let json = reader::json_string(&raw).map_err(|e| e.to_string())?;
+        Ok((raw, json[1..json.len() - 1].to_vec()))
+    };
+    let (from_raw, from_json) = prefix(&dir.join(sub))?;
+    let (to_raw, to_json) = prefix(dir)?;
+    let run = |r| -> Result<(Transcript, Option<usize>), String> {
+        let (mut t, k) = oracle::run(r, variant, &staged).map_err(|e| e.to_string())?;
+        t.stdout = replace(&t.stdout, &from_json, &to_json);
+        t.stderr = replace(&t.stderr, &from_raw, &to_raw);
+        Ok((t, k))
+    };
+    let ((t171, k171), (t182, k182)) = (run(Release::V171)?, run(Release::V182)?);
+    Ok(Variant {
+        transcripts: (t171, t182),
+        before_fault: [k171, k182],
+    })
+}
+
+/// Both releases' run over a variant of a case ([`variant`]).
+struct Variant {
+    transcripts: (Transcript, Transcript),
+    /// How many items each reader gave before its first parse error.
+    before_fault: [Option<usize>; 2],
 }
 
 fn replace(hay: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
@@ -371,27 +421,16 @@ pub fn run_case(cfg: &Config, case: Case, dir: &Path) -> Result<Outcome, String>
     }
     let stream = case.stream();
     let escapes_valid = if classify::bad_escape(&stream) {
-        let valid = escapes_made_valid(&case);
-        let staged = stage(&dir.join("valid"), &valid).map_err(|e| e.to_string())?;
-        let run = |r| oracle::run(r, &valid, &staged).map(|o| o.0);
-        Some((
-            run(Release::V171).map_err(|e| e.to_string())?,
-            run(Release::V182).map_err(|e| e.to_string())?,
-        ))
+        Some(variant(&escapes_made_valid(&case), dir, "valid")?.transcripts)
     } else {
         None
     };
-    let nul_twin = match classify::nul_twin(&stream, case.flags.seq) {
+    let (nul_twin, twin_before_fault) = match classify::nul_twin(&stream, case.flags.seq) {
         Some(twin) => {
-            let twin = with_stream(&case, &twin);
-            let staged = stage(&dir.join("twin"), &twin).map_err(|e| e.to_string())?;
-            let run = |r| oracle::run(r, &twin, &staged).map(|o| o.0);
-            Some((
-                run(Release::V171).map_err(|e| e.to_string())?,
-                run(Release::V182).map_err(|e| e.to_string())?,
-            ))
+            let v = variant(&with_stream(&case, &twin), dir, "twin")?;
+            (Some(v.transcripts), v.before_fault)
         }
-        None => None,
+        None => (None, [None, None]),
     };
     let facts = classify::Facts {
         before_fault: [k171, k182],
@@ -399,6 +438,8 @@ pub fn run_case(cfg: &Config, case: Case, dir: &Path) -> Result<Outcome, String>
             .map_err(|e| e.to_string())?,
         escapes_valid,
         nul_twin,
+        twin_before_fault,
+        last_read_holds_rs: classify::last_read_holds_rs(&last_read_source(&case)),
     };
     let class = classify::classify(&stream, &subject, &jq171, &jq182, shape(&case, cfg), &facts);
     let kind = classify::kind(&subject, &jq171);
@@ -888,6 +929,53 @@ fn table(out: &mut String, label: &str, rows: impl Iterator<Item = (String, Clas
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #7991: a variant staged in a subdirectory reads as the case's own files, so the `-n`
+    /// trace's `input_filename` names the case's paths. Without
+    /// the rewrite a NUL twin over named files never equalled the subject, whatever it printed.
+    #[test]
+    fn a_variant_names_the_case_files_7991() {
+        let tmp =
+            std::env::temp_dir().join(format!("jq-reader-oracle-variant-{}", std::process::id()));
+        // The trace names each input's file; `--seq`'s main loop names the file of a value's
+        // runtime error, which `.` never raises, so the trace is the shape that shows it.
+        for (seq, data) in [
+            (false, b"1\n}\n2\n".to_vec()),
+            (true, b"\x1e1\n\x1e}\n\x1e2\n".to_vec()),
+        ] {
+            let case = Case {
+                index: 0,
+                family: Family::Spike,
+                edge: gen::Edge::Start,
+                flags: gen::Flags::new(true, false, seq),
+                entry: Entry::Files,
+                shape: "given files".into(),
+                files: vec![
+                    gen::File {
+                        name: "f0".into(),
+                        data: Some(data),
+                    },
+                    gen::File {
+                        name: "f1".into(),
+                        data: Some(b"3\n".to_vec()),
+                    },
+                ],
+            };
+            let staged = stage(&tmp, &case).expect("staging");
+            let own = oracle::run(Release::V171, &case, &staged).expect("1.7.1").0;
+            let named = String::from_utf8_lossy(&own.stdout).into_owned()
+                + &String::from_utf8_lossy(&own.stderr);
+            assert!(
+                named.contains(&staged.paths[0]),
+                "the transcript names the file: {named}"
+            );
+            let (v171, _) = variant(&case, &tmp, "twin")
+                .expect("the variant")
+                .transcripts;
+            assert_eq!(v171, own, "seq={seq}");
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn py_bytes_run_length_encodes() {
