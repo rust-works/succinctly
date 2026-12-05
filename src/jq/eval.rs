@@ -103211,10 +103211,15 @@ fn set_value_at_path_impl<S: EvalSemantics, const YQ_SETPATH: bool>(
                     let written =
                         set_value_at_path_impl::<S, YQ_SETPATH>(OwnedValue::Null, rest, new_val)?;
                     SliceBounds::from_descriptor(desc)?;
-                    return match written {
-                        OwnedValue::Array(items) => Ok(OwnedValue::Array(items)),
-                        _ => Err(EvalError::slice_assign_non_array()),
+                    let OwnedValue::Array(items) = written else {
+                        return Err(EvalError::slice_assign_non_array());
                     };
+                    // A new array, as jq's `jv_set` builds one element by element: the value
+                    // written is not the result (`[nan] as $a | null |
+                    // setpath([{"start":1,"end":null}]; $a) == $a` is `false`, #5761).
+                    let mut arr = ArrayVec::new();
+                    arr.make_vec().splice(0..0, items);
+                    return Ok(OwnedValue::Array(arr));
                 }
                 OwnedValue::String(_) => {
                     SliceBounds::from_descriptor(desc)?;

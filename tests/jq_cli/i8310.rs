@@ -357,3 +357,33 @@ fn setpath_writes_past_a_slice_on_null_before_checking_it_8310() -> Result<()> {
         ),
     ])
 }
+
+/// Writing the rest first on a `null` still answers a new array, as jq's `jv_set` builds one
+/// element by element: the array written is not the result, so a NaN in it makes the two
+/// unequal, nested slices or not, while the elements inside are the same handles (#5761).
+#[test]
+fn setpath_on_null_through_a_slice_builds_a_new_array_8310() -> Result<()> {
+    check(&[
+        (
+            r#"[nan] as $a | null | setpath([{"start":0,"end":null}]; $a) == $a"#,
+            "",
+            "false\n",
+            "",
+            0,
+        ),
+        (
+            r#"[nan] as $a | null | setpath([{"start":null,"end":null},{"start":null,"end":null}]; $a) == $a"#,
+            "",
+            "false\n",
+            "",
+            0,
+        ),
+        (
+            r#"[[nan]] as $a | null | setpath([{"start":0,"end":null}]; $a) | .[0] == $a[0]"#,
+            "",
+            "true\n",
+            "",
+            0,
+        ),
+    ])
+}
