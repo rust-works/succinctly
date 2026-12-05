@@ -1493,9 +1493,12 @@ pub struct Interp<'e> {
 /// that holds it grows.
 const METER_SLOTS: usize = 64;
 
-/// The steps of a `reduce` or `foreach` in a leaf between two check points of the leaf meter
-/// (#8381), counted in a local so a step pays an increment and a mask.
-const METER_STEPS: u32 = 64;
+/// The steps of a `reduce` or `foreach` in a leaf between two reads of the leaf meter's clock
+/// (#8381), counted in a local so a step pays an increment and a mask. Each read samples the
+/// process once a millisecond has passed, so a fold whose every step allocates much (a 10 MB
+/// string appended to its state) passes the limit by at most what 8 steps or a millisecond
+/// allocate, where through the countdown it was 256 steps' worth, 2.4 GB against 512 MiB.
+const METER_STEPS: u32 = 8;
 
 /// How a run ended.
 #[derive(Debug)]
@@ -4906,13 +4909,13 @@ impl<'e> Interp<'e> {
                 fold_input.take(),
                 reg_init.clone(),
                 &mut |s, reg_s| {
-                    // Every 64th step of the fold is a check point of the leaf meter (#8381),
-                    // counted here before the step so that the step's own result is returned as
-                    // it is: what its update builds is its own collectors' to count, and weighing
-                    // the whole state at a step would count an appended-to state over and over.
+                    // Every 8th step of the fold reads the leaf meter's clock (#8381), counted
+                    // here before the step so that the step's own result is returned as it is;
+                    // the state is not weighed, which would count an appended-to state over and
+                    // over.
                     steps = steps.wrapping_add(1);
                     if steps % METER_STEPS == 0 {
-                        self.meter_point(METER_STEPS)?;
+                        vm::meter_tick(self)?;
                     }
                     self.destructure(patterns, s, env, reg_s, &mut |env_p, reg_p| {
                         let current = match state.replace(OwnedValue::Null) {
@@ -5125,10 +5128,10 @@ impl<'e> Interp<'e> {
             let state = RefCell::new(initial);
             let mut steps = 0_u32;
             self.eval(source, env, input.clone(), reg_init, &mut |s, reg_s| {
-                // Every 64th step is a check point of the leaf meter (#8381), as in `reduce`.
+                // Every 8th step reads the leaf meter's clock (#8381), as in `reduce`.
                 steps = steps.wrapping_add(1);
                 if steps % METER_STEPS == 0 {
-                    self.meter_point(METER_STEPS)?;
+                    vm::meter_tick(self)?;
                 }
                 self.destructure(patterns, s, env, reg_s, &mut |env_p, reg_p| {
                     let current = state.replace(OwnedValue::Null);
