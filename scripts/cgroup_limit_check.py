@@ -27,15 +27,19 @@ refused, below the cgroup's limit, while the control is killed at it, is what sh
 decided.
 
 Needs Linux with cgroup v2, and a user systemd with the memory controller delegated (for
-`systemd`) or a docker daemon the user may reach (for the docker cases). CI runs none of this:
-GitHub's runners have Docker, but their cgroups carry no memory limit and a failed case can
-take the runner's memory. Usage:
+`systemd`) or a docker daemon the user may reach (for the docker cases). CI does not run it yet.
+GitHub's Ubuntu runners have Docker on cgroup v2, so the docker cases could run there: the limit
+is the container's own, so a failing case is OOM-killed inside its container and does not take the
+runner's memory. A runner has no user systemd manager to delegate memory to, so the `systemd`
+case would report SKIP there. Usage:
 
     scripts/cgroup_limit_check.py --bin target/release/succinctly
     scripts/cgroup_limit_check.py --bin target/release/succinctly --cases docker --image alpine:3.20
 
-The binary must run in the image: a glibc build needs a glibc image at least as new as the build
-host's (`ubuntu:24.04` for an Ubuntu 22.04 build). Images are never pulled (`--pull=never`).
+The binary must run in the image: a glibc build needs a glibc image of the host's architecture at
+least as new as the build host's (`ubuntu:24.04` for an Ubuntu 22.04 build; a cached image of
+another architecture fails with `exec format error`, reported as SKIP). Images are never pulled
+(`--pull=never`).
 Exit status 0 when every case passes, 1 when one fails, 2 when one cannot run.
 """
 
@@ -142,7 +146,7 @@ def check(case, binary, limit, control):
         print(f"FAIL {label}: memory.max inside is {fields['memory.max']!r}, not {limit}; {detail}")
         return 1
     stderr = fields.get("stderr", "")
-    refused = fields.get("rc") == "5" and stderr.endswith("memory limit exceeded ")
+    refused = fields.get("rc") == "5" and stderr.rstrip().endswith("memory limit exceeded")
     killed = fields.get("oom_kill", "0") not in ("", "0") or status in (137, -9) \
         or fields.get("rc") in ("137", None)
     if control:
