@@ -171,6 +171,12 @@ fn records(start: usize, lines: usize) -> Vec<u8> {
 /// two, and a pipe past the 256 KiB a lazy route reads first.
 const SIDE: usize = 6000;
 
+/// [`SIDE`] for the rows that assert the run took a windowed route: the same 6,000 records in a
+/// debug build, and four times as many in a release one (#8168), whose window is the shipped
+/// 256 KiB and not the debug build's 64 KiB ([`small_window::WINDOW`]), so a file of both sides is
+/// still past the four windows the routes take and a pipe past two.
+const WINDOWED_SIDE: usize = small_window::scaled(16 * SIDE);
+
 /// `succinctly jq ARGS` over `input` as a file (`stdin` false) or a pipe, with the small window of a
 /// debug build, `env` set and the windowed routes it took: (stdout, stderr, status, routes).
 fn run_windowed(
@@ -202,10 +208,11 @@ fn run_windowed(
 /// of four windows or more and over a pipe of two, where the stream's fault is read by the model
 /// from its start (by position over a file, by the thread that certifies each window over a pipe),
 /// and a long pipe's or file's lazy route, which reads the broken mark from the front it read. Every
-/// row is jq 1.7.1's (1.8.2 agrees): `printf '\xef\xbf\xbd1\n'` and 12,000 records.
+/// row is jq 1.7.1's (1.8.2 agrees): `printf '\xef\xbf\xbd1\n'` and 12,000 records
+/// (48,000 in a release build, [`WINDOWED_SIDE`]).
 #[test]
 fn a_mark_that_breaks_off_is_malformed_on_the_windowed_and_lazy_routes_7987() -> Result<()> {
-    let input = [&b"\xef\xbf\xbd1\n"[..], &records(0, 2 * SIDE)].concat();
+    let input = [&b"\xef\xbf\xbd1\n"[..], &records(0, 2 * WINDOWED_SIDE)].concat();
     assert!(input.len() >= small_window::MIN_BYTES);
     for stdin in [false, true] {
         let name = if stdin { "<stdin>" } else { "in.json" };
@@ -268,14 +275,14 @@ fn a_mark_that_breaks_off_is_malformed_on_the_windowed_and_lazy_routes_7987() ->
 /// answers (1.8.2 agrees), over a file and over a pipe.
 #[test]
 fn a_substituted_line_in_a_window_is_read_by_the_model_7987() -> Result<()> {
-    let nulls = "null\n".repeat(SIDE);
+    let nulls = "null\n".repeat(WINDOWED_SIDE);
     let rows: [(&[u8], String, String); 2] = [
         (
             b"[\"\xff\",]\n",
             nulls.clone(),
             format!(
                 "jq: parse error: Expected another array element at line {}, column 6\n",
-                SIDE + 1
+                WINDOWED_SIDE + 1
             ),
         ),
         (
@@ -283,12 +290,17 @@ fn a_substituted_line_in_a_window_is_read_by_the_model_7987() -> Result<()> {
             format!("{nulls}\"\u{fffd}\"\n"),
             format!(
                 "jq: parse error: Expected separator between values at line {}, column 15\n",
-                SIDE + 1
+                WINDOWED_SIDE + 1
             ),
         ),
     ];
     for (edge, out, err) in rows {
-        let input = [records(0, SIDE), edge.to_vec(), records(SIDE, SIDE)].concat();
+        let input = [
+            records(0, WINDOWED_SIDE),
+            edge.to_vec(),
+            records(WINDOWED_SIDE, WINDOWED_SIDE),
+        ]
+        .concat();
         for stdin in [false, true] {
             let got = run_windowed(&input, &["-c", ".a?"], stdin, &[])?;
             assert_eq!(
@@ -307,7 +319,7 @@ fn a_substituted_line_in_a_window_is_read_by_the_model_7987() -> Result<()> {
 /// differential's first draft of step 7 printed it twice). jq 1.7.1 (1.8.2 agrees), file and pipe.
 #[test]
 fn a_value_before_a_document_the_next_window_reads_is_read_once_7987() -> Result<()> {
-    let input = [&b"\"a\xe9\" [1,\n2,}\n"[..], &records(0, 2 * SIDE)].concat();
+    let input = [&b"\"a\xe9\" [1,\n2,}\n"[..], &records(0, 2 * WINDOWED_SIDE)].concat();
     for stdin in [false, true] {
         let got = run_windowed(&input, &["-c", "."], stdin, &[])?;
         assert_eq!(
@@ -463,6 +475,11 @@ fn seq_picked(ids: &[usize]) -> String {
         .collect()
 }
 
+/// [`seq_picked`] for the ids [`SEQ_PICK`] picks from `ids`.
+fn seq_picked_from(ids: std::ops::Range<usize>) -> String {
+    seq_picked(&ids.filter(|id| id % 3000 == 0).collect::<Vec<_>>())
+}
+
 /// Step 8: the windowed `--seq` routes (a lone file of 4 KiB or more in a debug build, a pipe past
 /// two windows) read what is not RFC 7464's own framing through the reader model in its `--seq`
 /// mode, from the last sync point before it, and go on with the plain records after it: bytes before
@@ -471,43 +488,52 @@ fn seq_picked(ids: &[usize]) -> String {
 /// and a pipe, and the run took the windowed route.
 #[test]
 fn the_windowed_seq_routes_read_what_is_not_plain_through_the_model_7987() -> Result<()> {
+    const W: usize = WINDOWED_SIDE;
     let middle = [
-        seq_records(0, SIDE),
+        seq_records(0, W),
         b"\x1e} 5\n\x1e{\"a\":1\n\x1e\"a\x1eb\"\n\x1e\"\xff\"\n\x1e1 2\n".to_vec(),
-        seq_records(SIDE, SIDE),
+        seq_records(W, W),
     ]
     .concat();
-    let picked = seq_picked(&[0, 3000, 6000, 9000]);
-    let rows: [(&str, Vec<u8>, String, &str); 4] = [
+    let picked = seq_picked_from(0..2 * W);
+    let rows: [(&str, Vec<u8>, String, String); 4] = [
         (
             "bytes before the first RS",
-            [&b"x\n"[..], &seq_records(0, 2 * SIDE)].concat(),
+            [&b"x\n"[..], &seq_records(0, 2 * W)].concat(),
             picked.clone(),
-            "",
+            String::new(),
         ),
         (
             "a mark that breaks off",
-            [&b"\xef\xbb"[..], &seq_records(0, 2 * SIDE)].concat(),
+            [&b"\xef\xbb"[..], &seq_records(0, 2 * W)].concat(),
             picked.clone(),
-            "",
+            String::new(),
         ),
         (
             "faults in the middle",
             middle,
             format!(
                 "{}\x1e5\n\x1e\"\u{fffd}\"\n\x1e1\n\x1e2\n{}",
-                seq_picked(&[0, 3000]),
-                seq_picked(&[6000, 9000])
+                seq_picked_from(0..W),
+                seq_picked_from(W..2 * W)
             ),
-            "jq: ignoring parse error: Unmatched '}' at line 6001, column 2 (need RS to resync)\n\
-             jq: ignoring parse error: Truncated value at line 6003, column 4\n\
-             jq: ignoring parse error: Invalid numeric literal at line 6003, column 6 (need RS to resync)\n",
+            format!(
+                "jq: ignoring parse error: Unmatched '}}' at line {}, column 2 (need RS to resync)\n\
+                 jq: ignoring parse error: Truncated value at line {}, column 4\n\
+                 jq: ignoring parse error: Invalid numeric literal at line {}, column 6 (need RS to resync)\n",
+                W + 1,
+                W + 3,
+                W + 3
+            ),
         ),
         (
             "no RS at all",
-            records(0, 2 * SIDE),
+            records(0, 2 * W),
             String::new(),
-            "jq: ignoring parse error: Unfinished abandoned text at EOF at line 12001, column 0\n",
+            format!(
+                "jq: ignoring parse error: Unfinished abandoned text at EOF at line {}, column 0\n",
+                2 * W + 1
+            ),
         ),
     ];
     for (name, input, out, err) in rows {
@@ -516,7 +542,7 @@ fn the_windowed_seq_routes_read_what_is_not_plain_through_the_model_7987() -> Re
             let got = run_windowed(&input, &["--seq", "-c", SEQ_PICK], stdin, &[])?;
             assert_eq!(
                 (got.0.as_str(), got.1.as_str(), got.2),
-                (out.as_str(), err, 0),
+                (out.as_str(), err.as_str(), 0),
                 "{name}, stdin {stdin}"
             );
             assert_eq!(got.3, "seq\n", "{name}, stdin {stdin}: the windowed route");
@@ -528,13 +554,13 @@ fn the_windowed_seq_routes_read_what_is_not_plain_through_the_model_7987() -> Re
 /// Step 8: a NUL outside a string in a `--seq` record is a fault at the NUL (ADR-0018's E2), on the
 /// windowed route too, and the reader reads on in the same read, as both releases do after a fault
 /// under `--seq`. This row is `succinctly jq`'s own answer: jq 1.7.1 and 1.8.2 read the NUL into the
-/// token and say `Invalid numeric literal at line 6001, column 7`.
+/// token and say `Invalid numeric literal at line 6001, column 7` (line 24001 in a release build).
 #[test]
 fn a_nul_in_a_seq_record_is_a_fault_at_the_nul_on_the_windowed_route_7987() -> Result<()> {
     let input = [
-        seq_records(0, SIDE),
+        seq_records(0, WINDOWED_SIDE),
         b"\x1e[1,\x002]\n".to_vec(),
-        seq_records(SIDE, SIDE),
+        seq_records(WINDOWED_SIDE, WINDOWED_SIDE),
     ]
     .concat();
     for stdin in [false, true] {
@@ -542,9 +568,13 @@ fn a_nul_in_a_seq_record_is_a_fault_at_the_nul_on_the_windowed_route_7987() -> R
         assert_eq!(
             (got.0.as_str(), got.1.as_str(), got.2),
             (
-                seq_picked(&[0, 3000, 6000, 9000]).as_str(),
-                "jq: ignoring parse error: Invalid character at line 6001, column 5 (need RS to resync)\n\
-                 jq: ignoring parse error: Unmatched ']' at line 6001, column 7 (need RS to resync)\n",
+                seq_picked_from(0..2 * WINDOWED_SIDE).as_str(),
+                format!(
+                    "jq: ignoring parse error: Invalid character at line {line}, column 5 (need RS to resync)\n\
+                     jq: ignoring parse error: Unmatched ']' at line {line}, column 7 (need RS to resync)\n",
+                    line = WINDOWED_SIDE + 1
+                )
+                .as_str(),
                 0
             ),
             "stdin {stdin}"
@@ -564,32 +594,39 @@ type SeqFile = (&'static str, Vec<u8>);
 fn a_seq_list_reads_its_files_through_the_model_7987() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let log = dir.path().join("routes.log");
-    let lists: [(&[SeqFile], String, &str); 2] = [
+    const W: usize = WINDOWED_SIDE;
+    let lists: [(&[SeqFile], String, String); 2] = [
         (
             &[
-                ("a.seq", seq_records(0, SIDE)),
-                ("b.seq", [&b"garbage\n"[..], &seq_records(SIDE, SIDE)].concat()),
-                ("c.seq", seq_records(2 * SIDE, 10)),
+                ("a.seq", seq_records(0, W)),
+                ("b.seq", [&b"garbage\n"[..], &seq_records(W, W)].concat()),
+                ("c.seq", seq_records(2 * W, 10)),
             ],
-            seq_picked(&[0, 3000, 6000, 9000, 12000]),
-            "jq: ignoring parse error: Invalid numeric literal at line 6002, column 0 (need RS to resync)\n",
+            seq_picked_from(0..2 * W + 10),
+            format!(
+                "jq: ignoring parse error: Invalid numeric literal at line {}, column 0 (need RS to resync)\n",
+                W + 2
+            ),
         ),
         (
             &[
-                ("a.seq", seq_records(0, SIDE)),
+                ("a.seq", seq_records(0, W)),
                 (
                     "b.seq",
                     [
-                        seq_records(SIDE, SIDE / 2),
+                        seq_records(W, W / 2),
                         b"\x1e\"x\n".to_vec(),
-                        seq_records(SIDE + SIDE / 2, SIDE / 2),
+                        seq_records(W + W / 2, W / 2),
                     ]
                     .concat(),
                 ),
                 ("c.seq", b"\n\x1e1\n".to_vec()),
             ],
-            format!("{}\x1e1\n", seq_picked(&[0, 3000, 6000, 9000])),
-            "jq: ignoring parse error: Truncated value at line 9002, column 1\n",
+            format!("{}\x1e1\n", seq_picked_from(0..2 * W)),
+            format!(
+                "jq: ignoring parse error: Truncated value at line {}, column 1\n",
+                W + W / 2 + 2
+            ),
         ),
     ];
     for (files, out, err) in lists {
@@ -608,7 +645,7 @@ fn a_seq_list_reads_its_files_through_the_model_7987() -> Result<()> {
         let got = run(dir.path(), &args, b"", &env)?;
         assert_eq!(
             (got.0.as_str(), got.1.as_str(), got.2),
-            (out.as_str(), err, 0)
+            (out.as_str(), err.as_str(), 0)
         );
         assert_eq!(std::fs::read_to_string(&log)?, "seq\n");
     }
