@@ -122,8 +122,8 @@ use super::slice::{
     fold_bounds, literal_component_from_values, slice_str, SliceBound, SliceBounds,
 };
 use super::tail_call::{
-    bind_next, body_is_reusable, pipe_settles_before_last, stage_settles, tail_def, tail_reachable,
-    Tail, TailRounds,
+    answers_once, bind_next, body_is_reusable, pipe_settles_before_last, stage_settles, tail_def,
+    tail_reachable, Tail, TailRounds,
 };
 use super::value::FieldMap;
 use super::value::{
@@ -17397,7 +17397,7 @@ fn fold_pipe_stages<S: EvalSemantics, V: DocumentValue>(
                 fields,
                 sorted,
                 collapse,
-            } => fold_lazy_keys_stage::<S, V>(fields, sorted, collapse, expr, optional),
+            } => fold_lazy_keys_stage::<S, V>(fields, sorted, collapse, expr, optional, None),
             // The array counterpart of `LazyKeys` above
             // (#684): the index range `[0, 1, ..., len-1]` is fully
             // determined by `len` alone, so `length`, `.[]`, `.[n]`,
@@ -17406,7 +17406,7 @@ fn fold_pipe_stages<S: EvalSemantics, V: DocumentValue>(
             // no cursor to point at: array-index "keys" are
             // synthetic, not bytes in the source document).
             GenericResult::LazyIndexRange(len) => {
-                fold_lazy_index_range_stage::<S, V>(len, expr, optional)
+                fold_lazy_index_range_stage::<S, V>(len, expr, optional, None)
             }
             // The composability engine (#724, #725): every further
             // `| map(g)` stage just pushes onto the same chain
@@ -17417,8 +17417,10 @@ fn fold_pipe_stages<S: EvalSemantics, V: DocumentValue>(
             // materializes once (`materialize_atomic`) and hands off
             // to the full evaluator — still one pass, not the
             // original four-pass round trip.
-            GenericResult::LazySeq(seq) => fold_lazy_seq_stage::<S, V>(seq, expr, optional),
-            GenericResult::LazyObject(obj) => fold_lazy_object_stage::<S, V>(obj, expr, optional),
+            GenericResult::LazySeq(seq) => fold_lazy_seq_stage::<S, V>(seq, expr, optional, None),
+            GenericResult::LazyObject(obj) => {
+                fold_lazy_object_stage::<S, V>(obj, expr, optional, None)
+            }
             GenericResult::None => GenericResult::None,
             GenericResult::Error(e) => return GenericResult::Error(e),
             GenericResult::Owned(o) => {
@@ -17445,6 +17447,189 @@ fn fold_pipe_stages<S: EvalSemantics, V: DocumentValue>(
 /// time must not, since the bind has to be live when a later stage raises.
 fn stages_hold_retrying_bind(stages: &[Expr]) -> bool {
     stages.iter().any(contains_retrying_pattern_bind)
+}
+
+/// Whether a stage the lazy fold cannot answer natively has to run streaming over the value it
+/// stands for (#8305): in jq mode, a stage that may answer more than once ([`answers_once`]
+/// refuses it). The fold's fallback ran such a stage through the collecting [`eval_on_owned`],
+/// every output before the consumer could stop it: `first(keys_unsorted | combinations(1000))`
+/// refused a product of 2^1000 rows that jq never builds, and `first(map(.) | (1, ("B" | stderr)))`
+/// printed a `B` jq never reaches. Asked only where the fold has no native arm for the stage
+/// ([`hand_off_owned`], [`hand_off_rest`]), so `first`, `last`, `.[n]`, a slice and `length` keep
+/// reading only what they answer from (#725, #1629, #2168, #2666, #3856, #5654, #7565). yq mode
+/// keeps the fold, whose answer it has always had.
+fn stage_streams_past_lazy<S: EvalSemantics>(stage: &Expr) -> bool {
+    S::TAG == EvalTag::Jq && !answers_once(stage, true)
+}
+
+/// What a lazy stage's fold leaves to [`fold_pipe_stages_sink`] to run streaming (#8305), so a
+/// consumer that stops (`first`, `limit`, a `break`, `isempty`) stops the stage too.
+enum Handoff<'e> {
+    /// The fold answered the stage.
+    None,
+    /// The stage reads the lazy value as the owned value it stands for and may answer more than
+    /// once ([`stage_streams_past_lazy`]): the stage and the pipe after it run over this value.
+    Owned(OwnedValue),
+    /// The fold read the head of a chain natively (`.[0]`, `last`, a slice, an object's `.k`) and
+    /// the rest of the chain may answer more than once (`.[0][]`, `.a[]`): the fold's answer runs
+    /// through this rest, then the pipe after the stage. Owned only where the fold flattened a
+    /// chain whose heads nest (`((.p | .[]) | .id)`), so the rest is no one slice of the program.
+    Rest(Cow<'e, [Expr]>),
+}
+
+/// A lazy fold's fallback (#8305): `expr` over the owned value the lazy one stands for, collected
+/// by [`eval_on_owned`] as always, unless the streaming caller asked for a [`Handoff`] and the
+/// stage may answer more than once.
+fn hand_off_owned<S: EvalSemantics, V: DocumentValue>(
+    expr: &Expr,
+    owned: OwnedValue,
+    optional: bool,
+    handoff: Option<&mut Handoff<'_>>,
+) -> GenericResult<V> {
+    match handoff {
+        Some(handoff) if stage_streams_past_lazy::<S>(expr) => {
+            *handoff = Handoff::Owned(owned);
+            GenericResult::None
+        }
+        _ => eval_on_owned::<S, V>(expr, owned, optional, Reentry::REBUILT),
+    }
+}
+
+/// The rest of a chain whose head a lazy fold read natively (#8305): folded eagerly as always,
+/// unless the streaming caller asked for a [`Handoff`] and a stage of `rest` may answer more than
+/// once, when `head` is handed back for the caller to run `rest` over.
+fn hand_off_rest<'e, S: EvalSemantics, V: DocumentValue>(
+    head: GenericResult<V>,
+    rest: &'e [Expr],
+    optional: bool,
+    handoff: Option<&mut Handoff<'e>>,
+) -> GenericResult<V> {
+    match handoff {
+        Some(handoff) if rest.iter().any(stage_streams_past_lazy::<S>) => {
+            *handoff = Handoff::Rest(Cow::Borrowed(rest));
+            head
+        }
+        _ => fold_pipe_stages::<S, V>(head, rest, optional),
+    }
+}
+
+/// A stage the lazy object fold reads natively and whole (#8305): `.k`, `length`, `keys`,
+/// `keys_unsorted`.
+fn reads_object_natively(stage: &Expr) -> bool {
+    matches!(
+        unwrap_paren(stage),
+        Expr::Field(_) | Expr::Builtin(Builtin::Length | Builtin::Keys | Builtin::KeysUnsorted)
+    )
+}
+
+/// The rest of an object chain after the head [`fold_lazy_object_stage`] read natively (#8305).
+/// - Streamed (`handoff`), a rest that may answer more than once is handed back, so a consumer
+///   that stops (`first`, `limit`) stops it; any other is folded a stage at a time, jq's order
+///   for single answers.
+/// - Collected, a rest whose stages before the last each answer at most once is folded a stage
+///   at a time, as main folds it: the last stage runs over one value, so nothing interleaves with
+///   its outputs. Any other rest runs here as the stream it is, into the collected answer, so a
+///   `debug`, a `stderr` or an error past a generator fires in jq's order (#8369 review).
+fn object_chain_rest<'e, S: EvalSemantics, V: DocumentValue>(
+    answered: GenericResult<V>,
+    chain: Cow<'e, [Expr]>,
+    optional: bool,
+    handoff: Option<&mut Handoff<'e>>,
+) -> GenericResult<V> {
+    let Some(handoff) = handoff else {
+        return collected_object_rest::<S, V>(answered, &chain, optional);
+    };
+    if !chain.iter().any(stage_streams_past_lazy::<S>) {
+        return fold_pipe_stages::<S, V>(answered, &chain, optional);
+    }
+    *handoff = Handoff::Rest(chain);
+    answered
+}
+
+/// [`object_chain_rest`] collected: whether a stage before the last may answer more than once
+/// (#8305). The last is never asked, so a one-stage rest (`.p | .[]`) costs no question at all.
+#[inline]
+fn collected_object_rest<S: EvalSemantics, V: DocumentValue>(
+    answered: GenericResult<V>,
+    chain: &[Expr],
+    optional: bool,
+) -> GenericResult<V> {
+    let before_last = &chain[..chain.len().saturating_sub(1)];
+    if !before_last.iter().any(stage_streams_past_lazy::<S>) {
+        return fold_pipe_stages::<S, V>(answered, chain, optional);
+    }
+    stream_object_chain_rest::<S, V>(answered, chain, optional)
+}
+
+/// [`object_chain_rest`]'s collected stream: the rest run over the head's answer, its outputs
+/// collected (#8305). Out of line: the common rest (one stage, or single answers) never comes here.
+#[cold]
+#[inline(never)]
+fn stream_object_chain_rest<S: EvalSemantics, V: DocumentValue>(
+    answered: GenericResult<V>,
+    chain: &[Expr],
+    optional: bool,
+) -> GenericResult<V> {
+    collect_drive_generic::<S, V>(|sink| {
+        fold_pipe_stages_sink::<S, V>(answered, chain, optional, sink)
+    })
+}
+
+/// A chain whose head nests, flattened (#8305): its innermost head, and every stage after it in
+/// the order the chain runs them (`((.p | .[]) | .id)` is `.p` then `.[] | .id`).
+#[cold]
+#[inline(never)]
+fn flatten_pipe_head(stages: &[Expr]) -> (&Expr, Vec<Expr>) {
+    let mut rests: Vec<&[Expr]> = vec![&stages[1..]];
+    let mut head = &stages[0];
+    while let Expr::Pipe(inner) = unwrap_paren(head) {
+        rests.push(&inner[1..]);
+        head = &inner[0];
+    }
+    // Innermost rest first: the order the chain runs in.
+    let chain = rests
+        .iter()
+        .rev()
+        .flat_map(|rest| rest.iter().cloned())
+        .collect();
+    (head, chain)
+}
+
+/// The first stage a chain runs (#8305): `stage` itself, or the head of its head when the chain's
+/// heads nest (`((.p | .[]) | .id)` starts with `.p`).
+fn innermost_pipe_head(mut stage: &Expr) -> &Expr {
+    while let Expr::Pipe(inner) = unwrap_paren(stage) {
+        match inner.first() {
+            Some(head) => stage = head,
+            None => break,
+        }
+    }
+    stage
+}
+
+/// A sink that runs the rest of a pipe over each item before handing its outputs on (#8305): what
+/// [`fold_pipe_stages_sink`] runs a [`Handoff::Rest`] chain into when more of the pipe follows the
+/// stage. The first outcome other than exhaustion (the consumer's stop, an error) ends the drive
+/// and is kept in `flow`.
+struct ThenSink<'r, 's, S, V: DocumentValue> {
+    rest: RestPipe<'r>,
+    optional: bool,
+    inner: &'s mut dyn Sink<V>,
+    flow: Option<Flow>,
+    mode: core::marker::PhantomData<S>,
+}
+
+impl<S: EvalSemantics, V: DocumentValue> Sink<V> for ThenSink<'_, '_, S, V> {
+    fn push(&mut self, item: GenericItem<V>) -> Demand {
+        match continue_pipe_element_generic::<S, V>(item, &mut self.rest, self.optional, self.inner)
+        {
+            Flow::Exhausted => Demand::Continue,
+            other => {
+                self.flow = Some(other);
+                Demand::Stop
+            }
+        }
+    }
 }
 
 /// Whether the eager fold has to run `stages` as one pipe over `current` (#7337): a lazy value, or
@@ -17492,6 +17677,7 @@ fn fold_lazy_keys_stage<S: EvalSemantics, V: DocumentValue>(
     collapse: bool,
     expr: &Expr,
     optional: bool,
+    handoff: Option<&mut Handoff<'_>>,
 ) -> GenericResult<V> {
     match unwrap_paren(expr) {
         // #1514: the collapse probe used to run in guard
@@ -17697,7 +17883,7 @@ fn fold_lazy_keys_stage<S: EvalSemantics, V: DocumentValue>(
         // collapse rule itself, through `effective_keys`.
         _ => match materialize_lazy_keys::<V, S>(&fields, sorted, collapse) {
             // #2642: the synthesized keys array is never document-backed.
-            Ok(owned) => eval_on_owned::<S, _>(expr, owned, optional, Reentry::REBUILT),
+            Ok(owned) => hand_off_owned::<S, V>(expr, owned, optional, handoff),
             Err(e) => GenericResult::Error(e),
         },
     }
@@ -17711,6 +17897,7 @@ fn fold_lazy_index_range_stage<S: EvalSemantics, V: DocumentValue>(
     len: usize,
     expr: &Expr,
     optional: bool,
+    handoff: Option<&mut Handoff<'_>>,
 ) -> GenericResult<V> {
     match unwrap_paren(expr) {
         Expr::Builtin(Builtin::Length) => GenericResult::Owned(OwnedValue::Int(len as i64)),
@@ -17767,12 +17954,7 @@ fn fold_lazy_index_range_stage<S: EvalSemantics, V: DocumentValue>(
             LazySeq::new(LazySource::IndexRange { next: 0, len }).push_map(f, S::TAG),
         )),
         // #2642: the synthesized index-range array is never document-backed.
-        _ => eval_on_owned::<S, _>(
-            expr,
-            materialize_lazy_index_range(len),
-            optional,
-            Reentry::REBUILT,
-        ),
+        _ => hand_off_owned::<S, V>(expr, materialize_lazy_index_range(len), optional, handoff),
     }
 }
 
@@ -17797,10 +17979,11 @@ fn lazy_object_reads_natively(stage: &Expr) -> bool {
 /// the owned value it stands for, exactly as the eager fold's `Owned` arm does;
 /// the demand-driven fold (`continue_pipe_element_generic`) sends such a stage
 /// through its own `Owned` arm instead, which forwards demand.
-fn fold_lazy_object_stage<S: EvalSemantics, V: DocumentValue>(
+fn fold_lazy_object_stage<'e, S: EvalSemantics, V: DocumentValue>(
     obj: Box<LazyObject<V>>,
-    expr: &Expr,
+    expr: &'e Expr,
     optional: bool,
+    handoff: Option<&mut Handoff<'e>>,
 ) -> GenericResult<V> {
     match unwrap_paren(expr) {
         Expr::Field(name) => match obj.entries.into_iter().find(|(key, _)| key == name) {
@@ -17825,13 +18008,36 @@ fn fold_lazy_object_stage<S: EvalSemantics, V: DocumentValue>(
                     .collect(),
             ))
         }
-        Expr::Pipe(stages) if !stages.is_empty() => {
-            let answered = fold_lazy_object_stage::<S, V>(obj, &stages[0], optional);
+        // yq mode keeps the fold it has always had: the head, then the rest a stage at a time.
+        Expr::Pipe(stages) if !stages.is_empty() && S::TAG != EvalTag::Jq => {
+            let answered = fold_lazy_object_stage::<S, V>(obj, &stages[0], optional, None);
             fold_pipe_stages::<S, V>(answered, &stages[1..], optional)
+        }
+        // #8305: a chain whose first stage this arm reads natively and whole (`.k`, `length`,
+        // `keys`), its heads nested or not (`((.p | .[]) | .id)` is `.p | .[] | .id`). The head is
+        // read here and never the object (the fallback below materialized it: #8369's
+        // `obj_pipe_iter` went from 125 MB to 654 MB, a collected chain from 55 MB to 428 MB).
+        // The rest is [`object_chain_rest`]'s: one level is the common case, kept to the path
+        // 3434402d6 took (`hand_off_rest`) and main took (collected); nested heads are flattened.
+        Expr::Pipe(stages) if stages.first().is_some_and(reads_object_natively) => {
+            let answered = fold_lazy_object_stage::<S, V>(obj, &stages[0], optional, None);
+            match handoff {
+                Some(_) => hand_off_rest::<S, V>(answered, &stages[1..], optional, handoff),
+                None => collected_object_rest::<S, V>(answered, &stages[1..], optional),
+            }
+        }
+        Expr::Pipe(stages)
+            if stages
+                .first()
+                .is_some_and(|head| reads_object_natively(innermost_pipe_head(head))) =>
+        {
+            let (head, chain) = flatten_pipe_head(stages);
+            let answered = fold_lazy_object_stage::<S, V>(obj, head, optional, None);
+            object_chain_rest::<S, V>(answered, Cow::Owned(chain), optional, handoff)
         }
         // Any other stage reads the object as the owned value it stands for.
         _ => match obj.materialize_atomic::<S>() {
-            Ok(owned) => eval_on_owned::<S, V>(expr, owned, optional, Reentry::REBUILT),
+            Ok(owned) => hand_off_owned::<S, V>(expr, owned, optional, handoff),
             Err(e) => GenericResult::Error(e),
         },
     }
@@ -17846,10 +18052,11 @@ fn fold_lazy_object_stage<S: EvalSemantics, V: DocumentValue>(
 /// pull-one-and-stop fast path -- is identical between the eager and
 /// demand-aware callers, since none of them fan out beyond the single `seq`
 /// they were already holding.
-fn fold_lazy_seq_stage<S: EvalSemantics, V: DocumentValue>(
+fn fold_lazy_seq_stage<'e, S: EvalSemantics, V: DocumentValue>(
     mut seq: Box<LazySeq<V>>,
-    expr: &Expr,
+    expr: &'e Expr,
     optional: bool,
+    handoff: Option<&mut Handoff<'e>>,
 ) -> GenericResult<V> {
     // #2575 Phase 2: when `seq` is a still-untouched `LazySource::Cursors`
     // with no `map` stage on top, indexing is exact -- there is no
@@ -17937,13 +18144,23 @@ fn fold_lazy_seq_stage<S: EvalSemantics, V: DocumentValue>(
                     [only] => only.clone(),
                     many => Expr::Pipe(many.to_vec().into()),
                 };
+                // #8305: a stage that may answer more than once (`(. | .[0][], f)`,
+                // `(. | combinations(n))`) is handed back whole to the streaming caller, which
+                // runs it over the same materialized array; collected here, it ran to its end
+                // before `first`, `limit`, `isempty` or a `break` could stop it.
                 return match seq.materialize_atomic::<S>() {
-                    Ok(owned) => eval_each_owned_collect::<S, V>(
-                        &rest_expr,
-                        &owned,
-                        optional,
-                        Reentry::REBUILT,
-                    ),
+                    Ok(owned) => match handoff {
+                        Some(handoff) if stage_streams_past_lazy::<S>(expr) => {
+                            *handoff = Handoff::Owned(owned);
+                            GenericResult::None
+                        }
+                        _ => eval_each_owned_collect::<S, V>(
+                            &rest_expr,
+                            &owned,
+                            optional,
+                            Reentry::REBUILT,
+                        ),
+                    },
                     Err(Control::Error(e)) => GenericResult::Error(e),
                     Err(Control::Break(label)) => GenericResult::Break(label),
                     Err(Control::Halt(code)) => GenericResult::Halt(code),
@@ -17958,8 +18175,8 @@ fn fold_lazy_seq_stage<S: EvalSemantics, V: DocumentValue>(
                 )
             ) {
                 let (head, rest) = stages.split_first().expect("checked by the guard above");
-                let head_result = fold_lazy_seq_stage::<S, V>(seq, head, optional);
-                return fold_pipe_stages::<S, V>(head_result, rest, optional);
+                let head_result = fold_lazy_seq_stage::<S, V>(seq, head, optional, None);
+                return hand_off_rest::<S, V>(head_result, rest, optional, handoff);
             }
         } else if let LazySource::Cursors {
             cursors,
@@ -18120,8 +18337,8 @@ fn fold_lazy_seq_stage<S: EvalSemantics, V: DocumentValue>(
             {
                 let (head, rest) = stages.split_first().expect("checked by the guard above");
                 drop(groups);
-                let head_result = fold_lazy_seq_stage::<S, V>(seq, head, optional);
-                return fold_pipe_stages::<S, V>(head_result, rest, optional);
+                let head_result = fold_lazy_seq_stage::<S, V>(seq, head, optional, None);
+                return hand_off_rest::<S, V>(head_result, rest, optional, handoff);
             }
             _ => {}
         }
@@ -18273,7 +18490,7 @@ fn fold_lazy_seq_stage<S: EvalSemantics, V: DocumentValue>(
         // #2642: the atomic-materialized lazy-seq accumulator is never
         // document-backed.
         _ => match seq.materialize_atomic::<S>() {
-            Ok(owned) => eval_on_owned::<S, _>(expr, owned, optional, Reentry::REBUILT),
+            Ok(owned) => hand_off_owned::<S, V>(expr, owned, optional, handoff),
             Err(Control::Error(e)) => GenericResult::Error(e),
             Err(Control::Break(label)) => GenericResult::Break(label),
             Err(Control::Halt(code)) => GenericResult::Halt(code),
@@ -18950,12 +19167,15 @@ fn fold_pipe_stages_sink<S: EvalSemantics, V: DocumentValue>(
         // next alternative as in jq. The per-stage fold would run the bind to completion first.
         // Forced at the first stage, so nothing it leaves reaches a later stage lazy or as a
         // `ManyOwned` with the bind still to come.
-        if current.is_lazy() && stages_hold_retrying_bind(&stages[j..]) {
-            current = current.materialize_lazy::<S>();
-        }
         let expr = &stages[j];
         let rest = &stages[j + 1..];
         let is_iterate = matches!(unwrap_paren(expr), Expr::Iterate);
+        if current.is_lazy() && stages_hold_retrying_bind(&stages[j..]) {
+            current = current.materialize_lazy::<S>();
+        }
+        // #8305: where a lazy arm below cannot answer the stage natively and the stage may answer
+        // more than once, it hands the stage back (`Handoff`) to run streaming after the match.
+        let mut handoff = Handoff::None;
         current = match current {
             GenericResult::LazyKeys {
                 fields,
@@ -18970,18 +19190,29 @@ fn fold_pipe_stages_sink<S: EvalSemantics, V: DocumentValue>(
                 fields,
                 sorted,
                 collapse,
-            } => fold_lazy_keys_stage::<S, V>(fields, sorted, collapse, expr, optional),
+            } => fold_lazy_keys_stage::<S, V>(
+                fields,
+                sorted,
+                collapse,
+                expr,
+                optional,
+                Some(&mut handoff),
+            ),
             GenericResult::LazyIndexRange(len) if is_iterate => {
                 return each_lazy_index_range_iterate_sink::<S, V>(len, rest, optional, sink);
             }
             GenericResult::LazyIndexRange(len) => {
-                fold_lazy_index_range_stage::<S, V>(len, expr, optional)
+                fold_lazy_index_range_stage::<S, V>(len, expr, optional, Some(&mut handoff))
             }
             GenericResult::LazySeq(seq) if is_iterate => {
                 return each_lazy_seq_iterate_sink::<S, V>(*seq, rest, optional, sink);
             }
-            GenericResult::LazySeq(seq) => fold_lazy_seq_stage::<S, V>(seq, expr, optional),
-            GenericResult::LazyObject(obj) => fold_lazy_object_stage::<S, V>(obj, expr, optional),
+            GenericResult::LazySeq(seq) => {
+                fold_lazy_seq_stage::<S, V>(seq, expr, optional, Some(&mut handoff))
+            }
+            GenericResult::LazyObject(obj) => {
+                fold_lazy_object_stage::<S, V>(obj, expr, optional, Some(&mut handoff))
+            }
             // Resolved to a genuinely single value/cursor -- hand off to the
             // already-correct, arbitrary-length-pipe-aware demand driver
             // rather than re-deriving its cursor-threading logic here
@@ -19068,6 +19299,34 @@ fn fold_pipe_stages_sink<S: EvalSemantics, V: DocumentValue>(
                 );
             }
         };
+        match handoff {
+            Handoff::None => {}
+            // The stage, and the pipe after it, over the owned value the lazy one stands for.
+            Handoff::Owned(owned) => {
+                return RestPipe::new(&stages[j..]).run_owned::<S>(
+                    &owned,
+                    optional,
+                    Reentry::REBUILT,
+                    &mut |o| sink.push(GenericItem::Owned(o)),
+                );
+            }
+            // The chain's rest over the head the fold read, then the pipe after the stage.
+            Handoff::Rest(chain) => {
+                let after = &stages[j + 1..];
+                if after.is_empty() {
+                    return fold_pipe_stages_sink::<S, V>(current, &chain, optional, sink);
+                }
+                let mut then = ThenSink::<S, V> {
+                    rest: RestPipe::new(after),
+                    optional,
+                    inner: sink,
+                    flow: None,
+                    mode: core::marker::PhantomData,
+                };
+                let flow = fold_pipe_stages_sink::<S, V>(current, &chain, optional, &mut then);
+                return then.flow.take().unwrap_or(flow);
+            }
+        }
         j += 1;
     }
 }
@@ -36891,7 +37150,12 @@ fn map_groups_eagerly<S: EvalSemantics, V: DocumentValue>(
             group_construct_count::bump();
         }
         let result = if on_cursors {
-            fold_lazy_seq_stage::<S, V>(Box::new(LazySeq::from_cursors(group.to_vec())), h, false)
+            fold_lazy_seq_stage::<S, V>(
+                Box::new(LazySeq::from_cursors(group.to_vec())),
+                h,
+                false,
+                None,
+            )
         } else if let Some(built) = built {
             GenericResult::Owned(built)
         } else {
@@ -63751,6 +64015,229 @@ mod tests {
         )
     }
 
+    /// #8305: a lazy value (`keys`, `keys_unsorted`, `map(f)`, `[.[]]`) meeting a stage that may
+    /// answer more than once is forced and run on through the streaming route, so a consumer that
+    /// stops (`first`, `limit`, `label`, `isempty`) stops the stage: the fold ran it through the
+    /// collecting evaluator, which refused the 2^1000 rows of `combinations(1000)` that jq never
+    /// builds (and a `?` then turned the refusal into no output). Each answer is jq 1.7.1's.
+    /// #8305: a stage the lazy fold answers natively keeps the fold (no `Handoff`), so `first`,
+    /// `last`, `.[n]`, a slice and an object's `.k` still read only what they answer from; a chain
+    /// whose native head is followed by a generator (`.[0][]`, `.[1:2][]`, `.a[]`) hands back its
+    /// rest after the head, and only a stage with no native arm that may answer more than once
+    /// hands back the owned value. Each answer is jq 1.7.1's for the same program.
+    #[test]
+    fn the_lazy_fold_hands_off_only_where_it_has_no_native_arm_8305() {
+        #[derive(Debug, PartialEq)]
+        enum Kind {
+            Kept,
+            Owned,
+            Rest(usize),
+        }
+        let fold = |doc: &str, lazy: &str, stage: &str| -> (Kind, Vec<String>) {
+            let index = JsonIndex::build(doc.as_bytes());
+            let lazy_expr = parse(lazy).unwrap();
+            let current =
+                eval_with_cursor_using::<JqSemantics, _>(&lazy_expr, index.root(doc.as_bytes()));
+            assert!(current.is_lazy(), "{lazy} over {doc} is lazy");
+            let stage_expr = parse(stage).unwrap();
+            let mut handoff = Handoff::None;
+            let answered: GenericResult<_> = match current {
+                GenericResult::LazyKeys {
+                    fields,
+                    sorted,
+                    collapse,
+                } => fold_lazy_keys_stage::<JqSemantics, _>(
+                    fields,
+                    sorted,
+                    collapse,
+                    &stage_expr,
+                    false,
+                    Some(&mut handoff),
+                ),
+                GenericResult::LazySeq(seq) => fold_lazy_seq_stage::<JqSemantics, _>(
+                    seq,
+                    &stage_expr,
+                    false,
+                    Some(&mut handoff),
+                ),
+                GenericResult::LazyObject(obj) => fold_lazy_object_stage::<JqSemantics, _>(
+                    obj,
+                    &stage_expr,
+                    false,
+                    Some(&mut handoff),
+                ),
+                other => panic!("{lazy}: {other:?}"), // patchcov: coverage tolerate-line reason="unreachable in a passing suite: reports a failed test invariant (#8305)"
+            };
+            let kind = match handoff {
+                Handoff::None => Kind::Kept,
+                Handoff::Owned(_) => Kind::Owned,
+                Handoff::Rest(rest) => Kind::Rest(rest.len()),
+            };
+            let values = answered.collect_owned::<JqSemantics>().unwrap();
+            (kind, values.iter().map(OwnedValue::to_json).collect())
+        };
+        let json = |text: &str| text.to_string();
+        let arrays = "[[1,2],[3,4]]";
+        for lazy in ["[.[]]", "map(.)"] {
+            for (stage, kind, answer) in [
+                ("first", Kind::Kept, vec![json("[1,2]")]),
+                ("last", Kind::Kept, vec![json("[3,4]")]),
+                (".[0]", Kind::Kept, vec![json("[1,2]")]),
+                (".[0] | length", Kind::Kept, vec![json("2")]),
+                ("length", Kind::Kept, vec![json("2")]),
+            ] {
+                assert_eq!(
+                    fold(arrays, lazy, stage),
+                    (kind, answer),
+                    "{lazy} | {stage}"
+                );
+            }
+            // The stage itself is handed back, unrun.
+            assert_eq!(
+                fold(arrays, lazy, "combinations(2)"),
+                (Kind::Owned, vec![]),
+                "{lazy} | combinations(2)"
+            );
+        }
+        // The head is read natively; `[]` is handed back to run over it.
+        assert_eq!(
+            fold(arrays, "[.[]]", ".[0][]"),
+            (Kind::Rest(1), vec![json("[1,2]")])
+        );
+        assert_eq!(
+            fold(arrays, "[.[]]", ".[1:2][]").0,
+            Kind::Rest(1),
+            "[.[]] | .[1:2][]"
+        );
+        let object = r#"{"x":[1,2],"y":3}"#;
+        assert_eq!(
+            fold(object, "{a: .x, b: .y}", ".a"),
+            (Kind::Kept, vec![json("[1,2]")])
+        );
+        assert_eq!(
+            fold(object, "{a: .x, b: .y}", ".a[]"),
+            (Kind::Rest(1), vec![json("[1,2]")])
+        );
+        // A chain whose heads nest is flattened: `.a` is read natively and the rest of the whole
+        // chain handed back, never the object (#8369's `obj_pipe_iter` materialized it).
+        for (stage, kind) in [
+            ("((.a | .[]) | tostring)", Kind::Rest(2)),
+            ("(((.a | .[]) | tostring) | length)", Kind::Rest(3)),
+            ("(((.a) | .[]) | tostring)", Kind::Rest(2)),
+        ] {
+            assert_eq!(
+                fold(object, "{a: .x, b: .y}", stage),
+                (kind, vec![json("[1,2]")]),
+                "{{a: .x, b: .y}} | {stage}"
+            );
+        }
+        // Nothing in the flattened rest answers more than once: folded on the spot.
+        assert_eq!(
+            fold(object, "{a: .x, b: .y}", "((.a | length) | . + 1)"),
+            (Kind::Kept, vec![json("3")])
+        );
+        // No native innermost head: the object is handed back, as for any other such stage.
+        assert_eq!(
+            fold(object, "{a: .x, b: .y}", "((.[] | .) | tostring)").0,
+            Kind::Owned
+        );
+        let keys = r#"{"b":1,"a":2}"#;
+        assert_eq!(
+            fold(keys, "keys_unsorted", "last"),
+            (Kind::Kept, vec![json(r#""a""#)])
+        );
+        assert_eq!(
+            fold(keys, "keys_unsorted", "combinations(2)"),
+            (Kind::Owned, vec![])
+        );
+    }
+
+    /// #8305 re-review: a chain whose first stage the object fold reads natively (`.p`) never
+    /// materializes the object, collected or streamed, its heads nested or not. Materializing it
+    /// decodes `.q`, whose invalid escape raises, so each answer proves `.q` was never read: the
+    /// fallback that materialized it held 7-8x main's memory on a large unused member.
+    #[test]
+    fn an_object_chain_with_a_native_head_never_reads_the_other_members_8305() {
+        let json = br#"{"a":[{"id":1},{"id":2}],"b":"\x"}"#;
+        let values = |vs: &[&str]| Summary::Values(vs.iter().map(|s| (*s).to_string()).collect());
+        for (filter, answer) in [
+            ("[{p: .a, q: .b} | ((.p | .[]) | .id)]", "[1,2]"),
+            ("[{p: .a, q: .b} | (.p | .[] | .id)]", "[1,2]"),
+            (
+                "[{p: .a, q: .b} | (((.p | .[]) | .id) | (., 10))]",
+                "[1,10,2,10]",
+            ),
+            ("[{p: .a, q: .b} | ((.p | length) | . + 1)]", "[3]"),
+            ("[first({p: .a, q: .b} | ((.p | length) | . + 1))]", "[3]"),
+            ("[first({p: .a, q: .b} | ((.p | .[0]) | .id))]", "[1]"),
+            ("[limit(3; {p: .a, q: .b} | ((.p | .[]) | .id))]", "[1,2]"),
+            (
+                "[label $o | {p: .a, q: .b} | ((.p | .[]) | .id) | ., break $o]",
+                "[1]",
+            ),
+        ] {
+            assert_eq!(summarize(json, filter), values(&[answer]), "{filter}");
+        }
+        // The control: a stage that reads the whole object decodes `.q`, and raises.
+        assert!(
+            !matches!(
+                summarize(json, "[{p: .a, q: .b} | {x: .p}]"),
+                Summary::Values(_)
+            ),
+            "materializing the object decodes .q"
+        );
+    }
+
+    #[test]
+    fn a_generator_stage_after_a_lazy_value_stops_with_its_consumer_8305() {
+        let json = br#"{"a":[1,2],"b":[3,4]}"#;
+        let values = |vs: &[&str]| Summary::Values(vs.iter().map(|s| (*s).to_string()).collect());
+        for prefix in ["keys", "keys_unsorted", "[.[]]", "map(.)", "[.[]] | map(.)"] {
+            for (filter, answer) in [
+                (
+                    format!("[limit(2; ({prefix} | combinations(1000)?) // 1) | length]"),
+                    "[1000,1000]",
+                ),
+                (
+                    format!("[limit(2; {prefix} | combinations(1000)) | length]"),
+                    "[1000,1000]",
+                ),
+                (
+                    format!("[first({prefix} | combinations(1000)) | length]"),
+                    "[1000]",
+                ),
+                (
+                    format!("[label $o | {prefix} | combinations(1000) | length, break $o]"),
+                    "[1000]",
+                ),
+                (format!("isempty({prefix} | combinations(1000))"), "false"),
+            ] {
+                assert_eq!(summarize(json, &filter), values(&[answer]), "{filter}");
+            }
+        }
+        // The question the fold's fallback asks (#8305): a stage that answers once is collected as
+        // before, one that may answer more is handed back to stream.
+        assert!(!stage_streams_past_lazy::<JqSemantics>(
+            &crate::jq::parse("length").unwrap()
+        ));
+        assert!(!stage_streams_past_lazy::<JqSemantics>(
+            &crate::jq::parse("map(.)").unwrap()
+        ));
+        for once in ["first", "last", ".[0]", ".[-1]", "map(. + 1) | first"] {
+            assert!(
+                !stage_streams_past_lazy::<JqSemantics>(&crate::jq::parse(once).unwrap()),
+                "{once}"
+            );
+        }
+        assert!(stage_streams_past_lazy::<JqSemantics>(
+            &crate::jq::parse("combinations(2)").unwrap()
+        ));
+        // yq mode keeps the fold whatever the stage.
+        assert!(!stage_streams_past_lazy::<YqSemantics>(
+            &crate::jq::parse("combinations(2)").unwrap()
+        ));
+    }
+
     /// #7337: the eager fold (`eval_generic::eval`, which the CLI's sink route does not reach for
     /// these shapes) runs the stages from a `?//` bind on as one pipe over a lazy sequence or over
     /// the values a nested `.[a:b][]` stage leaves, so a later stage's error retries the bind's
@@ -70572,8 +71059,12 @@ mod tests {
             stageless().materialize_atomic::<JqSemantics>().unwrap(),
             OwnedValue::array_from(vec![OwnedValue::Int(0), OwnedValue::Int(1)])
         );
-        let counted =
-            fold_lazy_seq_stage::<JqSemantics, _>(stageless(), &parse("length").unwrap(), false);
+        let counted = fold_lazy_seq_stage::<JqSemantics, _>(
+            stageless(),
+            &parse("length").unwrap(),
+            false,
+            None,
+        );
         assert_eq!(
             counted.collect_owned::<JqSemantics>().unwrap(),
             vec![OwnedValue::Int(2)]
@@ -70600,7 +71091,7 @@ mod tests {
             seq
         };
         let stage = parse(".[-5]").unwrap();
-        match fold_lazy_seq_stage::<YqSemantics, _>(mixed(), &stage, false) {
+        match fold_lazy_seq_stage::<YqSemantics, _>(mixed(), &stage, false, None) {
             GenericResult::Error(e) => assert!(
                 e.message.contains("-5"),
                 "the message names the index as written: {}",
@@ -70608,7 +71099,7 @@ mod tests {
             ),
             other => panic!("expected a yq error, got {other:?}"), // patchcov: coverage tolerate-line reason="unreachable in a passing suite: reports a failed test invariant (#3856)"
         }
-        let answered = fold_lazy_seq_stage::<JqSemantics, _>(mixed(), &stage, false);
+        let answered = fold_lazy_seq_stage::<JqSemantics, _>(mixed(), &stage, false, None);
         assert_eq!(
             answered.collect_owned::<JqSemantics>().unwrap(),
             vec![OwnedValue::Null]

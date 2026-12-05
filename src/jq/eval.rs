@@ -23398,24 +23398,42 @@ fn eval_try<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 
 /// Evaluate label expression.
 /// `label $name | expr` establishes a scope that can be exited with `break $name`.
+///
+/// The body streams ([`eval_each`], as [`each_label`] runs it), its outputs collected: a `break`
+/// stops every generator before it at the output that reached it, as in jq. Run through
+/// [`eval_single`], each stage of the body ran to its end first, so `[label $o | keys |
+/// combinations(1000) | length, break $o]` refused the 2^1000 rows jq never builds (#8305).
 fn eval_label<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     name: &str,
     body: &Expr,
     value: StandardJson<'a, W>,
     optional: bool,
 ) -> QueryResult<'a, W> {
-    let result = eval_single::<W, S>(body, value, optional);
-    match result {
-        // If we get a Break with matching label, convert to empty output
-        QueryResult::Break(label) if label == name => QueryResult::None,
-        // A matching break that already carries a prefix (#400): emit the
-        // outputs the body produced before breaking, dropping the control —
-        // `label $out | 1,2,break $out,4` is `1`, `2`.
-        QueryResult::Partial(prefix, Control::Break(label)) if label == name => {
-            owned_vec_to_result(prefix)
+    let mut taken: Vec<Item<'a, W>> = Vec::new();
+    let flow = eval_each::<W, S>(body, value, optional, &mut |item| {
+        taken.push(item);
+        Demand::Continue
+    });
+    let result = items_to_result_checked::<_, S>(taken);
+    match flow {
+        // A matching break (#400): emit the outputs the body produced before breaking, dropping
+        // the control -- `label $out | 1,2,break $out,4` is `1`, `2`. They are decoded first, as
+        // the break forced them before: one that does not decode raises (#1832).
+        Flow::Escaped(Control::Break(label)) if label == name => {
+            let mut prefix = Vec::new();
+            match push_owned_values::<_, S>(result, &mut prefix) {
+                Some(control) => partial(prefix, control),
+                None => owned_vec_to_result(prefix),
+            }
         }
-        // Non-matching breaks (bare or `Partial`) propagate up unchanged.
-        other => other,
+        // Non-matching breaks, errors and halts propagate after the outputs before them; a value
+        // that does not decode among those outputs raises first, as it was produced first.
+        Flow::Escaped(control) => {
+            let mut prefix = Vec::new();
+            let control = push_owned_values::<_, S>(result, &mut prefix).unwrap_or(control);
+            partial(prefix, control)
+        }
+        Flow::Exhausted | Flow::Stopped { .. } => result,
     }
 }
 
@@ -168236,6 +168254,44 @@ mod tests {
             }
             other => panic!("expected Partial, got {other:?}"),
         }
+    }
+
+    /// #8305: a collected `label` streams its body, so a `break` stops the generators before it at
+    /// the output that reached it: `combinations(1000)` builds one row, where running each stage
+    /// of the body to its end refused the product. The prefix and the escapes keep their rules:
+    /// a matching break drops the control, another propagates after the outputs before it.
+    /// Every answer is jq 1.7.1's.
+    #[test]
+    fn test_label_body_streams_up_to_its_break_8305() {
+        let json = br#"{"a":[1,2],"b":[3,4]}"#;
+        for filter in [
+            "[label $o | keys | combinations(1000) | length, break $o]",
+            "[label $o | .a | combinations(1000) | length, break $o]",
+        ] {
+            assert_eq!(
+                outputs_and_error(json, filter),
+                (vec![String::from("[1000]")], None),
+                "{filter}"
+            );
+        }
+        assert_eq!(
+            outputs_and_error(
+                json,
+                "[.[] | [label $o | combinations(1000) | length, break $o]] | add"
+            ),
+            (vec![String::from("[1000,1000]")], None)
+        );
+        assert_eq!(
+            outputs_and_error(json, "[label $out | 1, 2, break $out, 4]"),
+            (vec![String::from("[1,2]")], None)
+        );
+        let (values, error) = outputs_and_error(json, r#"label $out | 1, error("x"), 2"#);
+        assert_eq!(values, vec![String::from("1")]);
+        assert!(error.is_some_and(|e| e.starts_with('x')));
+        assert_eq!(
+            outputs_and_error(json, "label $a | label $b | 1, break $a, 2"),
+            (vec![String::from("1")], None)
+        );
     }
 
     #[test]
