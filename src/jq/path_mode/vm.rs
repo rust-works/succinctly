@@ -443,9 +443,9 @@ impl LeafMeter {
 
 #[cfg(test)]
 std::thread_local! {
-    /// How many times a leaf's meter ran out ([`meter_tick`]) with a meter on, and how many of
-    /// those sampled the process, for the tests.
-    pub(super) static METER_TICKS: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+    /// How many times a leaf's meter ran out ([`meter_tick`]) with a meter on, how many of those
+    /// sampled the process, and how many refused the run, for the tests.
+    pub(super) static METER_TICKS: Cell<(u32, u32, u32)> = const { Cell::new((0, 0, 0)) };
 }
 
 /// A leaf's countdown ran out ([`Interp::meter_point`]): set it again, and with a meter on read
@@ -461,7 +461,10 @@ pub(super) fn meter_tick(it: &Interp<'_>) -> Result<(), Raise> {
     };
     it.meter_left.set(METER_EVERY);
     #[cfg(test)]
-    METER_TICKS.with(|n| n.set((n.get().0 + 1, n.get().1)));
+    METER_TICKS.with(|n| {
+        let (ticks, samples, refusals) = n.get();
+        n.set((ticks + 1, samples, refusals));
+    });
     #[cfg(feature = "std")]
     {
         if meter.per_ms == u64::MAX {
@@ -508,9 +511,19 @@ pub(super) fn meter_tick(it: &Interp<'_>) -> Result<(), Raise> {
         return Ok(());
     };
     #[cfg(test)]
-    METER_TICKS.with(|n| n.set((n.get().0, n.get().1 + 1)));
+    METER_TICKS.with(|n| {
+        let (ticks, samples, refusals) = n.get();
+        n.set((ticks, samples + 1, refusals));
+    });
     match (probe.sample)() {
-        Some(now) if now > probe.limit => Err(memory_refusal()),
+        Some(now) if now > probe.limit => {
+            #[cfg(test)]
+            METER_TICKS.with(|n| {
+                let (ticks, samples, refusals) = n.get();
+                n.set((ticks, samples, refusals + 1));
+            });
+            Err(memory_refusal())
+        }
         _ => Ok(()),
     }
 }

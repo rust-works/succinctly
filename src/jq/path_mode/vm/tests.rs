@@ -6419,3 +6419,129 @@ fn map_of_a_leaf_body_is_one_leaf_8352() {
         assert_eq!(!body, leaf, "{filter}");
     }
 }
+
+/// A run of the machine's whose leaf is a collector, a `reduce` or a `foreach` (`R` below makes the
+/// machine take each program, whose body it runs as one leaf on `Interp::eval`) used to build to
+/// its end before the memory limit was read at the leaf's end, so a long one grew past the limit
+/// until the system stopped it (#8381). The leaf's meter samples within it: each is refused
+/// with the memory bound's wording, before its leaf ends, and a `try` or `?` inside the
+/// program does not catch it. The fake probe reads a gigabyte more at each sample against a
+/// limit of one and a half, so the machine's own reads before the leaf (a stack's first growth
+/// reads the memory) pass and a sample within the leaf refuses it; without the meter each program
+/// here builds at most about 200 MB in a test build, and the test fails on the meter's count,
+/// not on the machine's memory.
+#[test]
+#[cfg(feature = "std")]
+fn a_leaf_that_builds_past_the_memory_limit_is_refused_within_it_8381() {
+    const R: &str = "def r: if false then r else . end; ";
+    for body in [
+        "[range(1e6) | [range(4)]] | length",
+        "[range(2000) as $n | [range($n)]] | length",
+        "[range(1e6) | {a: .}] | length",
+        "[foreach range(1e6) as $i (0; .+1; [.])] | length",
+        "reduce range(1e6) as $i ([]; . + [[$i]]) | length",
+        r#"[range(3000) as $n | path(getpath([range($n)|"x"]))] | length"#,
+        r#"try [range(1e6) | [range(4)]] catch "x""#,
+        "[range(1e6) | [range(4)]]? | length",
+        r#"[try (range(1e6) | [range(4)]) catch "x"] | length"#,
+    ] {
+        let filter = format!("{R}{body}");
+        METER_TICKS.with(|n| n.set((0, 0, 0)));
+        let answer = machine_within(probed(SHIPPED, 3 << 29, 0, 1 << 30), &filter);
+        assert_eq!(
+            answer,
+            refused(0, "memory limit exceeded"),
+            "{filter}: {:?}",
+            METER_TICKS.with(|n| n.get())
+        );
+        let refusals = METER_TICKS.with(|n| n.get()).2;
+        assert_eq!(refusals, 1, "{filter}: the leaf's meter refused it");
+    }
+}
+
+/// The same leaves under the limit answer as jq 1.7.1 does (captured with `-nc`), sampled by the
+/// meter as they build, and a leaf too short to last a millisecond samples nothing, as the
+/// machine's own first read of the clock does (#8381).
+#[test]
+#[cfg(feature = "std")]
+fn a_leaf_under_the_memory_limit_answers_as_jq_8381() {
+    const R: &str = "def r: if false then r else . end; ";
+    for (body, expected) in [
+        ("[range(100000) | [range(4)]] | length", "100000"),
+        ("[range(400) as $n | [range($n)]] | length", "400"),
+        ("[range(100000) | {a: .}] | length", "100000"),
+        (
+            "[foreach range(100000) as $i (0; .+1; [.])] | length",
+            "100000",
+        ),
+        (
+            "reduce range(100000) as $i ([]; . + [[$i]]) | length",
+            "100000",
+        ),
+        (
+            r#"[range(300) as $n | path(getpath([range($n)|"x"]))] | length"#,
+            "300",
+        ),
+        (
+            r#"try [range(100000) | [range(4)]] catch "x" | length"#,
+            "100000",
+        ),
+    ] {
+        let filter = format!("{R}{body}");
+        METER_TICKS.with(|n| n.set((0, 0, 0)));
+        let answer = machine_within(probed(SHIPPED, usize::MAX, 0, 0), &filter);
+        assert_eq!(answer, ok(&[expected]), "{filter}");
+        let (ticks, _, refusals) = METER_TICKS.with(|n| n.get());
+        assert!(ticks > 0, "{filter}: the leaf's meter counted");
+        assert_eq!(refusals, 0, "{filter}");
+    }
+    // Too short to last a millisecond: counted, never sampled.
+    METER_TICKS.with(|n| n.set((0, 0, 0)));
+    let answer = machine_within(
+        probed(SHIPPED, usize::MAX, 0, 0),
+        "def r: if false then r else . end; [range(300)] | length",
+    );
+    assert_eq!(answer, ok(&["300"]));
+    assert_eq!(METER_TICKS.with(|n| n.get()).1, 0);
+}
+
+/// The meter is on only while a run of the machine with a probe or its source runs (#8381): a run
+/// without either, and the interpreter's own route, count down from `u32::MAX` and do nothing
+/// else when it runs out, so they never read the clock, never sample and never refuse. A run
+/// puts back the meter it found, so the interpreter has none after it.
+#[test]
+fn the_leaf_meter_is_off_outside_a_run_with_a_probe_8381() {
+    const FILTER: &str = "def r: if false then r else . end; [range(100000) | [range(4)]] | length";
+    let program = program(FILTER);
+    with_prelude(|prelude| {
+        let it = Interp::new(prelude);
+        assert!(it.meter.get().is_none());
+        assert_eq!(it.meter_left.get(), u32::MAX);
+        // The interpreter's route, made to run out at once: it sets the countdown back.
+        it.meter_left.set(1);
+        METER_TICKS.with(|n| n.set((0, 0, 0)));
+        let run = it.run(&program, OwnedValue::Null);
+        assert!(matches!(run.outcome, Outcome::Done), "{:?}", run.outcome);
+        assert_eq!(METER_TICKS.with(|n| n.get()), (0, 0, 0));
+        assert!(it.meter.get().is_none());
+        assert!(it.meter_left.get() > u32::MAX - 1_000_000);
+        // A run of the machine without a probe.
+        let code = compile::compile(&it, &program).unwrap();
+        let mut vm = Vm::new(&it, &code, SHIPPED);
+        let mut outputs = Vec::new();
+        vm.exec(OwnedValue::Null, &mut |v| {
+            outputs.push(v.to_json_jq_preserve());
+            true
+        })
+        .unwrap();
+        assert_eq!(outputs, ["100000"]);
+        assert_eq!(METER_TICKS.with(|n| n.get()), (0, 0, 0));
+        // A run with one, which puts back what it found.
+        FAKE_MEMORY.with(|cell| cell.set((0, 0, 0)));
+        let mut vm = Vm::new(&it, &code, probed(SHIPPED, usize::MAX, 0, 0));
+        vm.exec(OwnedValue::Null, &mut |_| true).unwrap();
+        assert!(METER_TICKS.with(|n| n.get()).0 > 0);
+        assert!(it.meter.get().is_none());
+        assert!(it.meter_left.get() > u32::MAX - 1_000_000);
+    });
+}
