@@ -710,7 +710,10 @@ fn run_jq_shipped_within(
             break status;
         }
         if started.elapsed() >= limit {
-            running.kill()?;
+            // Reaped whatever `kill` answers: it fails only on a child that has already exited,
+            // and `wait` reaps that one too, so no killed child outlives the test. Nothing holds a
+            // pipe to it: its output goes to the files above.
+            let _ = running.kill();
             running.wait()?;
             return Ok((
                 String::new(),
