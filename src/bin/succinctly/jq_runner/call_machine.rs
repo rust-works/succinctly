@@ -197,16 +197,17 @@ fn override_bytes(value: &OsStr) -> Option<usize> {
 
 /// The line [`DECISION_LOG`] (or, for a run over a document, [`DOCUMENT_LOG`]) records `event`
 /// as.
-fn event_line(event: CallMachineEvent) -> &'static str {
+fn event_line(event: CallMachineEvent) -> String {
     match event {
-        CallMachineEvent::Taken => "taken",
-        CallMachineEvent::Declined => "declined",
-        CallMachineEvent::Compiled => "compiled",
-        CallMachineEvent::OverDocument => "document",
-        CallMachineEvent::Switched => "switched",
-        CallMachineEvent::GivenBack => "given-back",
-        CallMachineEvent::SharedValue => "shared",
-        CallMachineEvent::BridgeAsked => "asked",
+        CallMachineEvent::Taken => "taken".into(),
+        CallMachineEvent::Declined => "declined".into(),
+        CallMachineEvent::Compiled => "compiled".into(),
+        CallMachineEvent::OverDocument => "document".into(),
+        CallMachineEvent::Switched => "switched".into(),
+        CallMachineEvent::SwitchEntries(entries) => format!("entries={entries}"),
+        CallMachineEvent::GivenBack => "given-back".into(),
+        CallMachineEvent::SharedValue => "shared".into(),
+        CallMachineEvent::BridgeAsked => "asked".into(),
     }
 }
 
@@ -216,6 +217,7 @@ fn note_decision(event: CallMachineEvent) {
     let log = match event {
         CallMachineEvent::OverDocument
         | CallMachineEvent::Switched
+        | CallMachineEvent::SwitchEntries(_)
         | CallMachineEvent::GivenBack
         | CallMachineEvent::SharedValue
         | CallMachineEvent::BridgeAsked => &DOCUMENT_LOG,
@@ -261,6 +263,10 @@ mod tests {
         assert_eq!(event_line(CallMachineEvent::Compiled), "compiled");
         assert_eq!(event_line(CallMachineEvent::OverDocument), "document");
         assert_eq!(event_line(CallMachineEvent::Switched), "switched");
+        assert_eq!(
+            event_line(CallMachineEvent::SwitchEntries(65)),
+            "entries=65"
+        );
         assert_eq!(event_line(CallMachineEvent::GivenBack), "given-back");
     }
 }
