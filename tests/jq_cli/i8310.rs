@@ -140,7 +140,13 @@ fn delpaths_reads_a_nan_key_as_jq_does_8310() -> Result<()> {
             "jq: error (at <unknown>): Cannot index object with number\n",
             5,
         ),
-        (r#"{"a":true} | delpaths([["a",nan,0]])"#, "", "", BOOLEAN, 5),
+        (
+            r#"{"a":true} | delpaths([["a",nan,0]])"#,
+            "",
+            "",
+            BOOLEAN,
+            5,
+        ),
         // `["a",nan,0]` sorts first whichever way the list is written, so `.a` (a number) is
         // indexed before `.b` (a boolean) is deleted from.
         (
@@ -276,7 +282,13 @@ fn setpath_writes_past_a_slice_on_null_before_checking_it_8310() -> Result<()> {
         ),
         // The rest writes cleanly: the descriptor, then the array check, decide.
         ("null | try setpath([{}]; 9) catch .", "", SLICE, "", 0),
-        (r#"null | try setpath([{}, "a"]; 9) catch ."#, "", SLICE, "", 0),
+        (
+            r#"null | try setpath([{}, "a"]; 9) catch ."#,
+            "",
+            SLICE,
+            "",
+            0,
+        ),
         (
             r#"null | try setpath([{"start":null,"end":null},"a"]; 9) catch ."#,
             "",
@@ -306,7 +318,13 @@ fn setpath_writes_past_a_slice_on_null_before_checking_it_8310() -> Result<()> {
             "",
             0,
         ),
-        (r#""ab" | try setpath([{},null]; 9) catch ."#, "", SLICE, "", 0),
+        (
+            r#""ab" | try setpath([{},null]; 9) catch ."#,
+            "",
+            SLICE,
+            "",
+            0,
+        ),
         // `getpath` and an update through it already read the rest first.
         (
             "null | try getpath([{},null]) catch .",
