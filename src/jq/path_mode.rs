@@ -1477,6 +1477,14 @@ pub struct Interp<'e> {
     /// run in yq mode made it ([`Self::in_mode`]). Read at each per-mode helper (the mode
     /// bridge, [`compare_in`] and the rest).
     mode: EvalTag,
+    /// Check points left before a leaf of the call machine reads its clock ([`vm::LeafMeter`],
+    /// #8381): counted down at every append to a collector, every state a `reduce` or `foreach`
+    /// keeps, and every output a leaf buffers. `u32::MAX` with no meter on, where it never runs
+    /// out in practice and is set back when it does.
+    meter_left: Cell<u32>,
+    /// The meter of the call-machine run this interpreter evaluates leaves for, if that run has
+    /// a memory probe or its source; `None` elsewhere.
+    meter: Cell<Option<vm::LeafMeter>>,
 }
 
 /// How a run ended.
@@ -3772,7 +3780,43 @@ impl<'e> Interp<'e> {
             def_walk: RefCell::new(Vec::new()),
             key_ids: Cell::new(true),
             mode,
+            meter_left: Cell::new(u32::MAX),
+            meter: Cell::new(None),
         }
+    }
+
+    /// A check point of a call-machine leaf's memory meter for `v`, a value it now holds
+    /// ([`vm::LeafMeter`], #8381): one, and one more for every 4 KiB a string or a container is
+    /// estimated to hold. A number, a boolean or `null` is one decrement and compare.
+    #[inline(always)]
+    fn meter(&self, v: &OwnedValue) -> R {
+        match v {
+            OwnedValue::Array(_) | OwnedValue::Object(_) | OwnedValue::String(_) => {
+                self.meter_heap(v)
+            }
+            _ => self.meter_point(1),
+        }
+    }
+
+    /// [`Self::meter`] for a string or a container: weighed by its estimate, out of line so the
+    /// estimate does not weigh on the loops' registers.
+    #[inline(never)]
+    fn meter_heap(&self, v: &OwnedValue) -> R {
+        let weight = u32::try_from(vm::estimate(v) >> 12)
+            .unwrap_or(u32::MAX)
+            .saturating_add(1);
+        self.meter_point(weight)
+    }
+
+    /// Count `weight` check points down, reading the clock when they run out ([`vm::meter_tick`]).
+    #[inline(always)]
+    fn meter_point(&self, weight: u32) -> R {
+        let left = self.meter_left.get();
+        if left <= weight {
+            return vm::meter_tick(self);
+        }
+        self.meter_left.set(left - weight);
+        Ok(())
     }
 
     /// Decide [`Self::key_ids`] for a run of `program`, and give `input`
@@ -4466,6 +4510,7 @@ impl<'e> Interp<'e> {
         }
         let mut items = Vec::new();
         self.eval(inner, env, input, reg.clone(), &mut |v, _| {
+            self.meter(&v)?;
             items.push(v);
             Ok(())
         })?;
@@ -4852,7 +4897,9 @@ impl<'e> Interp<'e> {
                             promoted.set(false);
                             Ok(())
                         })
-                    })
+                    })?;
+                    // The state the step left, which the fold holds on to (#8381).
+                    self.meter(&state.borrow())
                 },
             )?;
             sink(state.into_inner(), reg_init)
@@ -5049,6 +5096,8 @@ impl<'e> Interp<'e> {
                 self.destructure(patterns, s, env, reg_s, &mut |env_p, reg_p| {
                     let current = state.replace(OwnedValue::Null);
                     self.eval(update, &env_p, current, reg_p, &mut |u, reg_u| {
+                        // The state the step keeps (#8381).
+                        self.meter(&u)?;
                         *state.borrow_mut() = u.clone();
                         match extract {
                             None => sink(u, reg_u),
