@@ -3576,6 +3576,17 @@ fn route_takes_programs_that_raise_a_computed_value_into_a_label_8271() {
         // A raising helper handed to a def that runs it inside its own label, through another def.
         "def g(h): first(h); def f: error(.); g(f)",
         "def k(x): first(x); def j(x): k(x); j(error(.))",
+        // A parameter's name bound again in the body: the raised value is not the string the call
+        // passes (#8271 re-review 2).
+        r#"def f($m): . as $m | error($m); [first(.[] | f("x"))]"#,
+        r#"def f(m): . as $m | error($m); [first(.[] | f("x"))]"#,
+        r#"def f($m): reduce . as $m (0; error($m)); [first(.[] | f("x"))]"#,
+        r#"def f($m): foreach . as $m (0; .; error($m)); [first(.[] | f("x"))]"#,
+        r#"def f($m): . as [$m] ?// $m | error($m); [first(.[] | f("x"))]"#,
+        r#"def f($m): . as {a: $m} ?// $m | error($m); [first(.[] | f("x"))]"#,
+        r#"def f(m): def m: .; error(m); [first(.[] | f("x"))]"#,
+        r#"def f(m): def g(m): error(m); g(.); [first(.[] | f("x"))]"#,
+        r#"def f($m): [.[] as $m | error($m)]; [first(f("x"))]"#,
         // `ltrimstr` hands a non-string input back unchanged, and `null + x` is `x`.
         r#"first(error(.a | ltrimstr("x")))"#,
         "first(error(null + .a))",

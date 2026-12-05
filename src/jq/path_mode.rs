@@ -2655,13 +2655,41 @@ impl DefFacts {
 
 impl DefFact {
     fn of(name: &str, params: &[Param], body: &Expr) -> Self {
+        // Every name the body binds again, whatever it binds it to: a `$name` of `as`, of a
+        // destructuring pattern or `?//` alternative, of `reduce`/`foreach`, and a nested `def` or
+        // its parameter. A raised name among them may not be the parameter, so it counts as the
+        // body's own raise (conservative: scope is not followed).
+        let mut rebound: Vec<String> = Vec::new();
+        any_subexpr(body, &mut |e| {
+            match e {
+                Expr::As { var, .. } => rebound.push(var.clone()),
+                Expr::AsPattern { patterns, .. }
+                | Expr::Reduce { patterns, .. }
+                | Expr::Foreach { patterns, .. } => {
+                    for pattern in patterns {
+                        super::eval::collect_pattern_var_names(pattern, &mut rebound);
+                    }
+                }
+                Expr::FuncDef { name, params, .. } => {
+                    rebound.push(name.clone());
+                    rebound.extend(params.iter().map(|p| p.name().to_string()));
+                }
+                _ => {}
+            }
+            false
+        });
         let param_of = |payload: Option<&Expr>| -> Option<usize> {
             let named = match payload.map(super::eval::unwrap_paren) {
                 Some(Expr::Var(var)) => var.trim_start_matches('$'),
                 Some(Expr::FuncCall { name, args, .. }) if args.is_empty() => name.as_str(),
                 _ => return None,
             };
-            params.iter().position(|p| p.name() == named)
+            if rebound.iter().any(|r| r.trim_start_matches('$') == named) {
+                return None;
+            }
+            params
+                .iter()
+                .position(|p| p.name().trim_start_matches('$') == named)
         };
         let mut fact = Self {
             name: name.to_string(),

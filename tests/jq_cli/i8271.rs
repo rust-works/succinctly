@@ -192,6 +192,64 @@ const ROWS: &[Row] = &[
         two: ("[]\n", "jq: error (at <stdin>:1) (not a string): {\"__jq\":0}\n", 5),
         n_input: ("[]\n", "", 0),
     },
+    // A parameter's name bound again in the body (`as`, `reduce`/`foreach`, a destructuring
+    // alternative, a nested `def`): the raised value is not the parameter the call passes.
+    Row {
+        input: r#"[{"__jq":0}]"#,
+        program: r#"def f($m): . as $m | error($m); [first(.[] | f("x"))]"#,
+        one: ("[]\n", "", 0),
+        two: ("[]\n", "jq: error (at <stdin>:1) (not a string): {\"__jq\":0}\n", 5),
+        n_input: ("[]\n", "", 0),
+    },
+    Row {
+        input: r#"[{"__jq":0}]"#,
+        program: r#"def f(m): . as $m | error($m); [first(.[] | f("x"))]"#,
+        one: ("[]\n", "", 0),
+        two: ("[]\n", "jq: error (at <stdin>:1) (not a string): {\"__jq\":0}\n", 5),
+        n_input: ("[]\n", "", 0),
+    },
+    Row {
+        input: r#"[{"__jq":0}]"#,
+        program: r#"def f($m): reduce . as $m (0; error($m)); [first(.[] | f("x"))]"#,
+        one: ("[]\n", "", 0),
+        two: ("[]\n", "jq: error (at <stdin>:1) (not a string): {\"__jq\":0}\n", 5),
+        n_input: ("[]\n", "", 0),
+    },
+    Row {
+        input: r#"[{"__jq":0}]"#,
+        program: r#"def f($m): foreach . as $m (0; .; error($m)); [first(.[] | f("x"))]"#,
+        one: ("[]\n", "", 0),
+        two: ("[]\n", "jq: error (at <stdin>:1) (not a string): {\"__jq\":0}\n", 5),
+        n_input: ("[]\n", "", 0),
+    },
+    Row {
+        input: r#"[{"__jq":0}]"#,
+        program: r#"def f($m): . as [$m] ?// $m | error($m); [first(.[] | f("x"))]"#,
+        one: ("[]\n", "", 0),
+        two: ("[]\n", "jq: error (at <stdin>:1) (not a string): {\"__jq\":0}\n", 5),
+        n_input: ("[]\n", "", 0),
+    },
+    Row {
+        input: r#"[{"__jq":0}]"#,
+        program: r#"def f($m): . as {a: $m} ?// $m | error($m); [first(.[] | f("x"))]"#,
+        one: ("[]\n", "", 0),
+        two: ("[]\n", "jq: error (at <stdin>:1) (not a string): {\"__jq\":0}\n", 5),
+        n_input: ("[]\n", "", 0),
+    },
+    Row {
+        input: r#"[{"__jq":0}]"#,
+        program: r#"def f(m): def m: .; error(m); [first(.[] | f("x"))]"#,
+        one: ("[]\n", "", 0),
+        two: ("[]\n", "jq: error (at <stdin>:1) (not a string): {\"__jq\":0}\n", 5),
+        n_input: ("[]\n", "", 0),
+    },
+    Row {
+        input: r#"[{"__jq":0}]"#,
+        program: r#"def f($m): [.[] as $m | error($m)]; [first(f("x"))]"#,
+        one: ("[]\n", "", 0),
+        two: ("[]\n", "jq: error (at <stdin>:1) (not a string): {\"__jq\":0}\n", 5),
+        n_input: ("[]\n", "", 0),
+    },
 ];
 
 fn check(args: &[&str], input: &str, answer: Answer) -> Result<()> {
