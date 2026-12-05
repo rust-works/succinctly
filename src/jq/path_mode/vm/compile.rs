@@ -462,6 +462,11 @@ pub(super) struct LeafCode {
     /// runs as the shape says, without `Interp::eval`, and gives the general path anything it
     /// does not answer itself.
     pub fast: Option<FastLeaf>,
+    /// `paths` alone, its outputs not collected (#8357): over a value the machine walks it
+    /// itself, one path per resume ([`super::PathWalk`]), where the prelude's
+    /// `path(..) | select(length > 0)` cost 2.3x the shipped route's instructions and a native
+    /// leaf would build every path before the first was used (`first(paths)`).
+    pub walks: bool,
 }
 
 /// A leaf shape that answers over values without `Interp::eval` (#8221). Every case answers one
@@ -498,7 +503,29 @@ pub(super) enum FastLeaf {
     /// not, and which keeps a large array's cost as it was); `reverse` has no bound. What it does
     /// not answer (a non-array, an error) is the general path's.
     Fold(Fold),
+    /// `transpose` alone (#8355), over an owned value, by the shipped builtin's own
+    /// `transpose_owned`, errors included: the prelude's
+    /// `[range(0; map(length) | max // 0) as $i | [.[][$i]]]` cost 8x the shipped route's
+    /// instructions, and the bridge writes the value out and indexes it again.
+    Transpose,
+    /// `contains(N)` (#8356), `N` a constant or one of the leaf's variables, over an owned input
+    /// of `N`'s kind: the shipped `owned_contains`, where `Interp::eval` hands the input to the
+    /// bridge, which wrote it out and indexed it again (3.4x the shipped route's instructions on
+    /// 300,000 numbers). A kind mismatch (the error) and a needle nested past
+    /// [`CONTAINS_FAST_DEPTH`] levels are the general path's.
+    Contains(Needle),
 }
+
+/// The needle of a [`FastLeaf::Contains`].
+pub(super) enum Needle {
+    Const(OwnedValue),
+    /// The leaf's variable at this index.
+    Var(usize),
+}
+
+/// The deepest needle [`FastLeaf::Contains`] takes: `owned_contains` recurses once per level of
+/// the needle and asserts [`MAX_VALUE_TREE_DEPTH`](crate::jq::value::MAX_VALUE_TREE_DEPTH).
+pub(super) const CONTAINS_FAST_DEPTH: usize = 64;
 
 /// Which builtin a [`FastLeaf::Fold`] is.
 #[derive(Clone, Copy)]
@@ -518,8 +545,8 @@ pub(super) enum FastPart {
     Var(usize),
 }
 
-/// The [`FastLeaf`] of leaf body `e`, whose free variables are `vars`.
-fn fast_leaf(e: &Expr, vars: &[(Box<str>, u16, u16)]) -> Option<FastLeaf> {
+/// The [`FastLeaf`] of leaf body `e`, whose free variables are `vars`, in `mode`.
+fn fast_leaf(e: &Expr, vars: &[(Box<str>, u16, u16)], mode: EvalTag) -> Option<FastLeaf> {
     #[cfg(test)]
     if super::NO_FAST_LEAVES.with(core::cell::Cell::get) {
         return None;
@@ -561,6 +588,22 @@ fn fast_leaf(e: &Expr, vars: &[(Box<str>, u16, u16)]) -> Option<FastLeaf> {
         Expr::Builtin(Builtin::Add) => Some(FastLeaf::Fold(Fold::Add)),
         Expr::Builtin(Builtin::Reverse) => Some(FastLeaf::Fold(Fold::Reverse)),
         Expr::Builtin(Builtin::Flatten) => Some(FastLeaf::Fold(Fold::Flatten)),
+        // The machine runs jq mode only; the shipped `transpose` and `contains` have yq rules of
+        // their own.
+        Expr::Builtin(Builtin::Transpose) if mode == EvalTag::Jq => Some(FastLeaf::Transpose),
+        Expr::Builtin(Builtin::Contains(arg)) if mode == EvalTag::Jq => {
+            let needle = match var_of(arg) {
+                Some(i) => Needle::Var(i),
+                None => {
+                    let value = constant_value(mode, arg)?;
+                    if !super::nests_at_most(&value, CONTAINS_FAST_DEPTH) {
+                        return None;
+                    }
+                    Needle::Const(value)
+                }
+            };
+            Some(FastLeaf::Contains(needle))
+        }
         _ => None,
     }
 }
@@ -1562,7 +1605,7 @@ fn native_fold(b: &Builtin) -> bool {
     use Builtin as B;
     let once = |arg: &Expr| at_most_once(arg) && !any_subexpr(arg, &mut needs_the_machine);
     match b {
-        B::Add | B::Reverse | B::Flatten => true,
+        B::Add | B::Reverse | B::Flatten | B::Transpose => true,
         B::Join(arg) | B::FlattenDepth(arg) => once(arg),
         _ => false,
     }
@@ -1665,6 +1708,9 @@ fn over_node(e: &Expr) -> bool {
                 // and 35% fewer instructions). `flatten` and `join` measured no better there.
                 | B::Add
                 | B::Reverse
+                // `transpose` (#8355): the shipped evaluator decodes the node once and transposes
+                // it, where a node promoted for the leaf was materialized into the run's document.
+                | B::Transpose
         ),
         _ => false,
     }
@@ -2531,17 +2577,20 @@ impl<'e> Compiler<'_, 'e> {
         } else {
             Vec::new()
         };
-        // A native leaf has none but the folds (#8336): the rest read their operands as values.
+        // A native leaf has none but the folds (#8336) and `transpose` (#8355): the rest read
+        // their operands as values.
         let fast = if self.staged
             || ext
             || (native
                 && !matches!(
                     e,
-                    Expr::Builtin(Builtin::Add | Builtin::Reverse | Builtin::Flatten)
+                    Expr::Builtin(
+                        Builtin::Add | Builtin::Reverse | Builtin::Flatten | Builtin::Transpose
+                    )
                 )) {
             None
         } else {
-            fast_leaf(&e, &vars)
+            fast_leaf(&e, &vars, self.code.mode)
         };
         self.hands_back |= ext && (self.owned_top || positional.iter().any(|p| *p));
         self.leaf_top = leaf_outputs_values(&e, self.owned_top);
@@ -2558,6 +2607,7 @@ impl<'e> Compiler<'_, 'e> {
             positional,
             ext,
             fast,
+            walks: false,
         });
         let k = (self.code.leaves.len() - 1) as u32;
         let keeps = ext || leaf_keeps_nodes(&self.code.leaves[k as usize].expr);
@@ -3565,6 +3615,19 @@ impl<'e> Compiler<'_, 'e> {
                 self.subexp_end();
                 self.emit(Insn::Swap);
                 self.emit(Insn::Hook(hook));
+            }
+            // `paths` whose outputs are not collected (#8357): one native leaf the machine walks
+            // over its input a path at a time ([`LeafCode::walks`]), as the prelude's
+            // `path(..) | select(length > 0)` streams them, without its interpreted steps. Not in
+            // a program with an extension: every native leaf there runs on the shipped evaluator
+            // over the node ([`LeafCode::path`], #8314), which would build every path before the
+            // first is used (#8248), so there it runs the prelude's body, as before.
+            Expr::Builtin(Builtin::Paths) if !self.paths && !self.extensions => {
+                self.leaf_code(e, true)?;
+                if let Some(leaf) = self.code.leaves.last_mut() {
+                    debug_assert!(!leaf.path, "a walking `paths` leaf runs over the node");
+                    leaf.walks = true;
+                }
             }
             Expr::Builtin(b) if self.native_builtin(b) => {
                 self.leaf_code(e, true)?;

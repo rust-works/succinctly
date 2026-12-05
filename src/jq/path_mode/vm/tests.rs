@@ -3837,6 +3837,40 @@ fn a_path_walk_with_no_end_is_refused_however_it_is_held_8269() {
     }
 }
 
+/// A walking `paths` leaf (#8357) charges its paths past the 64th key as a `path(f)` does (#8269):
+/// a program that holds them is refused by the walk's charge, as the prelude's `path(..)` was,
+/// and one that holds only what it builds from each (its length) answers as jq 1.7.1 does
+/// (`/usr/bin/jq -nc`: 45150 at 300 levels).
+#[test]
+fn a_walking_paths_leaf_charges_the_paths_it_outputs_8357() {
+    let limits = Limits {
+        collected: 10_000,
+        ..SHIPPED
+    };
+    const DEEP: &str = "def r: if false then r else . end; reduce range(300) as $i (0; [.])";
+    for held in [
+        "[paths | select(length > 0)] | length",
+        "[paths | [.]] | length",
+        "[paths as $p | $p] | length",
+    ] {
+        let filter = format!("{DEEP} | {held}");
+        let capped = probed(limits, 512 << 20, 0, 1 << 20);
+        let (result, by_walk) = walk_answer(capped, &filter);
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|e| e.contains("memory limit exceeded")),
+            "{filter}: {result:?}"
+        );
+        assert!(
+            by_walk,
+            "{filter}: refused by the memory limit, not the walk"
+        );
+    }
+    let filter = format!("{DEEP} | [paths | length] | add");
+    assert_eq!(machine_within(limits, &filter), ok(&["45150"]), "{filter}");
+}
+
 /// The walk's charge falls where its keys say, per `path(f)`: [`WALK`]'s 200 paths wrapped
 /// answer within a bound of exactly their keys past the 64th and are refused within one less (the
 /// walk is checked when its keys pass the bound), and ten walks in a row each answer within it,
@@ -4840,20 +4874,40 @@ fn the_path_builtins_run_as_native_leaves_8248() {
 
 /// A path generator is one native leaf only where every output is taken, under a `[...]` or as a
 /// `reduce`'s source (#8248): a leaf runs to its end before its first output is used, so
-/// `first(paths)` would build every path where jq builds one.
+/// `first(paths)` would build every path where jq builds one. `paths` taken one output at a time
+/// is a walking leaf since #8357, which builds each path when it is asked for (`walks`), so
+/// `first(paths)` stops after one; `tostream` so taken still runs its prelude body.
 #[test]
 fn a_path_generator_is_a_native_leaf_only_where_collected_8248() {
     const R: &str = "def r: if false then r else . end; ";
-    for (filter, want, native) in [
+    // (filter, outputs, a leaf runs it, a leaf walks, no path body is compiled)
+    for (filter, want, native, walks, no_body) in [
         (
             "[[1,2],[3]] | [first(paths)], [paths | length]",
             &["[[0]]", "[1,2,2,1,2]"][..],
-            false,
+            true,
+            true,
+            true,
         ),
-        ("[1,[2]] | reduce paths as $p (0; . + 1)", &["3"], true),
+        (
+            "[1,[2]] | reduce paths as $p (0; . + 1)",
+            &["3"],
+            true,
+            false,
+            true,
+        ),
         (
             r#"{"a":[1,{"b":2}],"c":"x"} | first(paths), [limit(2; tostream)]"#,
             &[r#"["a"]"#, r#"[[["a",0],1],[["a",1,"b"],2]]"#],
+            true,
+            true,
+            false,
+        ),
+        (
+            r#"{"a":[1,{"b":2}]} | [limit(2; tostream)]"#,
+            &[r#"[[["a",0],1],[["a",1,"b"],2]]"#],
+            false,
+            false,
             false,
         ),
     ] {
@@ -4861,7 +4915,17 @@ fn a_path_generator_is_a_native_leaf_only_where_collected_8248() {
         assert_eq!(machine(&filter), ok(want), "{filter}");
         let (leaf, bodies, _) = path_code(&filter);
         assert_eq!(leaf, native, "{filter}");
-        assert_eq!(bodies.is_empty(), native, "{filter}: {bodies:?}");
+        assert_eq!(bodies.is_empty(), no_body, "{filter}: {bodies:?}");
+        let walking = with_prelude(|prelude| {
+            let it = Interp::new(prelude);
+            let code = compile::compile(&it, &program(&filter)).expect("compiles");
+            code.leaves.iter().any(|leaf| leaf.walks)
+        });
+        assert_eq!(walking, walks, "{filter}");
+        // And the run walks: no leaf buffered the uncollected `paths`.
+        let before = paths_walked();
+        machine(&filter);
+        assert_eq!(paths_walked() > before, walks, "{filter}");
     }
 }
 
@@ -5728,6 +5792,10 @@ fn fast_answers() -> usize {
     FAST_ANSWERS.with(core::cell::Cell::get)
 }
 
+fn paths_walked() -> usize {
+    PATHS_WALKED.with(core::cell::Cell::get)
+}
+
 /// `filter` on the machine with the leaves of a cheap shape answering ([`compile::FastLeaf`]) or
 /// all left to the interpreter, and how many leaves answered fast.
 fn machine_fast(filter: &str, fast: bool) -> (Answer, usize) {
@@ -6051,5 +6119,219 @@ fn add_and_reverse_of_a_small_value_answer_without_the_bridge_8336() {
         let (generic, answered) = machine_fast(&filter, false);
         assert_eq!(generic, want, "{filter} without the fast leaves");
         assert_eq!(answered, 0, "{filter}");
+    }
+}
+
+/// #8355, #8356, #8357: `transpose` runs as one native leaf instead of the prelude's
+/// `[range(0; map(length) | max // 0) as $i | [.[][$i]]]` (8x the shipped route's instructions),
+/// and `paths` whose outputs are not collected is walked by the machine itself
+/// ([`PathWalk`]) instead of the prelude's `path(..) | select(length > 0)` (2.3x). Collected,
+/// `[paths]` stays the native leaf it was. Every answer was captured from `/usr/bin/jq` 1.7.1.
+#[test]
+fn transpose_and_paths_run_natively_8355() {
+    // Each input array ends in `range(0)`, which adds nothing but keeps the compiler from folding
+    // the whole program to a constant.
+    const R: &str = "def r: if false then r else . end; ";
+    // (filter, answer, whether `paths` is walked)
+    for (filter, want, walks) in [
+        (
+            "[[1,2],[3],range(0)] | transpose",
+            &["[[1,3],[2,null]]"][..],
+            false,
+        ),
+        (
+            r#"{"a":[1],"b":[2,3]} | transpose"#,
+            &["[[1,2],[null,3]]"],
+            false,
+        ),
+        (
+            r#"[1,[2,{"a":null}],range(0)] | paths"#,
+            &["[0]", "[1]", "[1,0]", "[1,1]", r#"[1,1,"a"]"#],
+            true,
+        ),
+        (
+            r#"[[1,[2]],{"a":[3]},range(0)] | [paths | length]"#,
+            &["[1,2,2,3,1,2,3]"],
+            true,
+        ),
+        ("[[1,[2]],[3],range(0)] | first(paths)", &["[0]"], true),
+        ("[[[]],range(0)] | [paths]", &["[[0],[0,0]]"], false),
+    ] {
+        let filter = format!("{R}{filter}");
+        assert_eq!(machine(&filter), ok(want), "{filter}");
+        let (bodies, walked) = with_prelude(|prelude| {
+            let it = Interp::new(prelude);
+            let code = compile::compile(&it, &program(&filter)).expect("compiles");
+            let bodies = ["_sp_transpose", "_sp_paths"]
+                .into_iter()
+                .filter(|name| code.funcs.iter().any(|f| &*f.name == *name))
+                .collect::<Vec<_>>();
+            (bodies, code.leaves.iter().any(|leaf| leaf.walks))
+        });
+        assert!(bodies.is_empty(), "{filter}: {bodies:?}");
+        assert_eq!(walked, walks, "{filter}");
+    }
+}
+
+/// `transpose` and `contains(N)` over a value the run holds answer from the value
+/// ([`compile::FastLeaf::Transpose`], [`compile::FastLeaf::Contains`]), errors included for
+/// `transpose`, where the bridge wrote the value out and indexed it again. Every expected output
+/// was captured from `/usr/bin/jq` 1.7.1; the general path answers the same.
+#[test]
+fn transpose_and_contains_of_a_value_answer_without_the_bridge_8356() {
+    const F: &str = "def r($n): if $n <= 0 then . else r($n - 1) end; ";
+    let err = |m: &str| Answer {
+        outputs: Vec::new(),
+        error: Some(String::from(m)),
+    };
+    let deep_needle = String::from(
+        "(reduce range(70) as $i (0; [.])) as $n | [0] as $a | r(1) | $a | contains($n)",
+    );
+    let rows: Vec<(String, Answer, bool)> = vec![
+        (
+            "[[1,2],[3]] as $a | r(1) | $a | transpose".into(),
+            ok(&["[[1,3],[2,null]]"]),
+            true,
+        ),
+        ("[] as $a | r(1) | $a | transpose".into(), ok(&["[]"]), true),
+        (
+            "[0] as $a | r(1) | $a | transpose".into(),
+            ok(&["[]"]),
+            true,
+        ),
+        (
+            "[1] as $a | r(1) | $a | transpose".into(),
+            err("Cannot index number with number"),
+            true,
+        ),
+        (
+            "[[1],true] as $a | r(1) | $a | transpose".into(),
+            err("boolean (true) has no length"),
+            true,
+        ),
+        (
+            "null as $a | r(1) | $a | transpose".into(),
+            err("Cannot iterate over null (null)"),
+            true,
+        ),
+        (
+            "[1] as $a | r(1) | $a | try transpose catch .".into(),
+            ok(&[r#""Cannot index number with number""#]),
+            true,
+        ),
+        (
+            "[1,5,[1]] as $a | r(1) | $a | contains([5])".into(),
+            ok(&["true"]),
+            true,
+        ),
+        (
+            r#""abc" as $a | r(1) | $a | contains("bd")"#.into(),
+            ok(&["false"]),
+            true,
+        ),
+        (
+            r#"{"a":[1,2],"b":1} as $a | r(1) | $a | contains({"a":[2]})"#.into(),
+            ok(&["true"]),
+            true,
+        ),
+        (
+            "[5] as $n | [1,5] as $a | r(1) | $a | contains($n)".into(),
+            ok(&["true"]),
+            true,
+        ),
+        // The containment error is the general path's.
+        (
+            r#"[1] as $a | r(1) | $a | contains("a")"#.into(),
+            err(r#"array ([1]) and string ("a") cannot have their containment checked"#),
+            false,
+        ),
+        // So is a needle nested past `CONTAINS_FAST_DEPTH`.
+        (deep_needle, ok(&["false"]), false),
+    ];
+    for (filter, want, fast) in rows {
+        let filter = format!("{F}{filter}");
+        let (answer, answered) = machine_fast(&filter, true);
+        assert_eq!(answer, want, "{filter}");
+        assert_eq!(answered > 0, fast, "{filter}");
+        let (generic, answered) = machine_fast(&filter, false);
+        assert_eq!(generic, want, "{filter} without the fast leaves");
+        assert_eq!(answered, 0, "{filter}");
+    }
+}
+
+/// The walk builds a path only when its consumer asks for one (#8357): `first(paths)` builds one,
+/// `limit(3; paths)` three, and a walk over a value nested a million levels deep answers its first
+/// path, where a leaf that buffers every path (the bridge's `collect_paths`) refuses past 384
+/// levels. The first three outputs were captured from `/usr/bin/jq` 1.7.1; on the deep value jq
+/// 1.7.1 segfaults (exit 139), as `limitations.md` records.
+#[test]
+fn the_path_walk_builds_only_the_paths_taken_8357() {
+    const R: &str = "def r: if false then r else . end; ";
+    for (filter, want, built) in [
+        ("[range(1000)] | first(paths)", &["[0]"][..], 1),
+        ("[range(1000)] | [limit(3; paths)]", &["[[0],[1],[2]]"], 3),
+        (
+            r#"{"a":[{"b":1}],"c":2} | first(paths | select(length == 3))"#,
+            &[r#"["a",0,"b"]"#],
+            3,
+        ),
+        (
+            "reduce range(1000000) as $i (0; [.]) | first(paths)",
+            &["[0]"],
+            1,
+        ),
+    ] {
+        let filter = format!("{R}{filter}");
+        let before = paths_walked();
+        assert_eq!(machine(&filter), ok(want), "{filter}");
+        assert_eq!(paths_walked() - before, built, "{filter}");
+    }
+}
+
+/// In a program with an extension every native leaf runs on the shipped evaluator over the node
+/// (#8314), which builds every path before the first is used, so an uncollected `paths` there is
+/// no leaf at all: it runs the prelude's body (#8357's review).
+#[test]
+fn paths_with_an_extension_is_no_buffering_leaf_8357() {
+    let filter = "def r: if false then r else . end; [1,[2]] | first(paths), (.[0] | line)";
+    let leaves = with_prelude(|prelude| {
+        let it = Interp::new(prelude);
+        compile::compile(&it, &program(filter)).map(|code| {
+            code.leaves
+                .iter()
+                .filter(|leaf| matches!(leaf.expr, Expr::Builtin(Builtin::Paths)))
+                .count()
+        })
+    });
+    // The machine declines such a program today; were it to take it, `paths` is no leaf.
+    if let Ok(paths_leaves) = leaves {
+        assert_eq!(paths_leaves, 0, "{filter}");
+    }
+}
+
+/// [`PathWalk`] lists what the shipped `paths` lists, in its order, over values of every shape, and
+/// stops where its consumer stops.
+#[test]
+fn the_path_walk_lists_the_shipped_paths_8357() {
+    for text in [
+        "null",
+        "1",
+        r#""s""#,
+        "[]",
+        "{}",
+        "[[[]]]",
+        r#"[1,[2,[3,[]]],{"a":{"b":null},"":{}}]"#,
+        r#"{"b":2,"a":1,"c":[{"x":1}],"d":{}}"#,
+    ] {
+        let value = constant_value(EvalTag::Jq, &program(text)).expect("a constant");
+        let mut walk = PathWalk::new(value.clone());
+        let mut walked = Vec::new();
+        while walk.more() {
+            walked.push(walk.next().expect("a path while more"));
+        }
+        assert!(walk.next().is_none(), "{text}");
+        let (shipped, end) = delegate_bound(EvalTag::Jq, &program("paths"), Vec::new(), &value);
+        assert!(end.is_none(), "{text}");
+        assert_eq!(walked, shipped, "{text}");
     }
 }

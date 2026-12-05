@@ -94214,7 +94214,7 @@ fn eval_owned_contains_door<S: EvalSemantics>(
 /// kind check of [`containment_kind_mismatch_should_error`], then [`owned_contains`], the bridge's own
 /// search, so the doors and the bridge cannot drift (#7785). `None` where the bridge raises (a kind
 /// mismatch), and in yq mode, whose rules the bridge keeps.
-fn owned_contains_verdict<S: EvalSemantics>(
+pub(crate) fn owned_contains_verdict<S: EvalSemantics>(
     input: &OwnedValue,
     needle: &OwnedValue,
 ) -> Option<OwnedValue> {
@@ -115802,7 +115802,9 @@ const TRANSPOSE_RAGGED_FACTOR: usize = 16;
 /// of more than [`TRANSPOSE_FREE_CELLS`] cells that is also over
 /// [`TRANSPOSE_RAGGED_FACTOR`] times the input -- a divergence from jq (which
 /// would exhaust memory), recorded in `docs/compliance/jq/limitations.md`.
-fn transpose_owned<S: EvalSemantics>(input: &OwnedValue) -> Result<OwnedValue, EvalError> {
+pub(crate) fn transpose_owned<S: EvalSemantics>(
+    input: &OwnedValue,
+) -> Result<OwnedValue, EvalError> {
     let (rows, iterates) = transpose_rows::<S>(input)?;
     if !iterates {
         return Ok(OwnedValue::array());

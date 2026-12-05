@@ -687,7 +687,14 @@ enum Slot<V = OwnedValue> {
 /// do not restore a slot of `f`'s caller, so the charge is the whole walk's.
 struct Walk {
     outer: Reg,
-    /// The keys past [`FREE_ENTRIES`] of each path `f` has output.
+    charge: WalkCharge,
+}
+
+/// What a path walk's outputs have been charged ([`Vm::charge_walk`], #8269): a `path(f)`'s
+/// ([`Walk`]) or a walking `paths` leaf's ([`PathWalk`], #8357).
+#[derive(Default)]
+pub(super) struct WalkCharge {
+    /// The keys past [`FREE_ENTRIES`] of each path the walk has output.
     keys: usize,
     /// The `keys` past which the next sample is taken.
     next: usize,
@@ -697,6 +704,77 @@ struct Walk {
     /// stands for: the path itself while something but the sample holds it, `None` once nothing
     /// else does (it was dropped then, and nothing can hold it again).
     samples: Vec<(Option<OwnedValue>, usize)>,
+}
+
+/// What [`WalkCharge::charge`] did with a path.
+pub(super) enum Charged {
+    /// Nothing more to do: no sample was due.
+    Quiet,
+    /// It took a sample of the path, its elements' address and length.
+    Sampled((usize, usize)),
+    /// The walk holds more than the bound.
+    Refused,
+    /// A sample found no memory.
+    NoRoom,
+}
+
+impl WalkCharge {
+    /// Charge `path`, of `keys` keys past the 64th, against `bound` ([`Vm::charge_walk`]).
+    fn charge(&mut self, bound: usize, keys: usize, path: &OwnedValue) -> Charged {
+        if self.step == 0 {
+            self.step = (bound / WALK_SAMPLES).max(1);
+        }
+        let before = self.keys;
+        self.keys = self.keys.saturating_add(keys);
+        let crossed = before <= bound && self.keys > bound;
+        if self.keys <= self.next && !crossed {
+            return Charged::Quiet;
+        }
+        // The steps this path stands for, at least one.
+        let steps = (self.keys.saturating_sub(self.next) / self.step).max(1);
+        self.next = self.keys.saturating_add(self.step);
+        let (mut held, mut total, mut kept, mut heaviest) = (0usize, 0usize, 0usize, 0usize);
+        for (sample, weight) in &mut self.samples {
+            if let Some(OwnedValue::Array(items)) = sample {
+                if items.handles() > 1 {
+                    held = held.saturating_add(*weight);
+                    kept += 1;
+                    heaviest = heaviest.max(*weight);
+                } else {
+                    *sample = None;
+                }
+            }
+            total = total.saturating_add(*weight);
+        }
+        if self.samples.len() >= 2 * WALK_SAMPLES {
+            // Every other sample, with as many keys between two.
+            let mut i = 0;
+            self.samples.retain(|_| {
+                i += 1;
+                i % 2 == 0
+            });
+            self.step = self.step.saturating_mul(2);
+        }
+        if self.samples.try_reserve(1).is_err() {
+            return Charged::NoRoom;
+        }
+        self.samples.push((Some(path.clone()), steps));
+        let charged = self.keys;
+        // `held / total` of the walk's keys, the heaviest held sample counted in neither, so that one
+        // held path (the last, kept by a fold) is never a share of the keys.
+        let (held, total) = (held - heaviest, total - heaviest);
+        if charged > bound
+            && kept >= 2
+            && (held as u128) * (charged as u128) > (bound as u128) * (total as u128)
+        {
+            return Charged::Refused;
+        }
+        match path {
+            OwnedValue::Array(items) => Charged::Sampled((items.as_ptr() as usize, items.len())),
+            // patchcov: coverage tolerate-line reason="unreachable: a walk's output is a path, an array"
+            _ => Charged::Quiet,
+        }
+    }
 }
 
 /// A value the machine holds (#7977 step 9): an [`OwnedValue`] on a run over an owned input, or a
@@ -915,6 +993,8 @@ enum Kind<V = OwnedValue> {
         end: Option<Raise>,
         resume: usize,
     },
+    /// `paths` over a value (#8357): the next path of the walk, found when resumed.
+    Paths { walk: Box<PathWalk>, resume: usize },
     /// `DESTRUCTURE_ALT`: an error that reaches it, wrapped or not, resumes the next
     /// alternative at the address, the error dropped; a backtrack with no error passes it.
     Alt(usize),
@@ -1371,16 +1451,143 @@ impl LeafView<'_> {
     }
 }
 
+/// `paths` over a value, one path at a time (#8357): jq's `path(..) | select(length > 0)`, every
+/// node's path below the input in pre-order, an array's elements by index and an object's values
+/// in its stored order, as the shipped `collect_paths` lists them. It holds the containers it has
+/// entered, not the paths it has handed out, so a consumer that stops early (`first(paths)`) stops
+/// the walk, and a value nested past the native stack is walked on the heap.
+pub(super) struct PathWalk {
+    /// The containers entered, the input first, each with the index of its next element; none is
+    /// left with no element to visit ([`Self::settle`]).
+    stack: Vec<(OwnedValue, usize)>,
+    /// The keys from the input to the container on top of `stack`.
+    path: Vec<OwnedValue>,
+    /// What its paths past 64 keys have been charged, as a `path(f)`'s are (#8269): a program
+    /// that holds them (`[paths | select(length > 0)]` of a value nested past millions of keys
+    /// in all) is refused past [`Limits::collected`], as the prelude's `path(..)` was.
+    charge: WalkCharge,
+}
+
+impl PathWalk {
+    pub(super) fn new(input: OwnedValue) -> Self {
+        let mut walk = Self {
+            stack: alloc::vec![(input, 0)],
+            path: Vec::new(),
+            charge: WalkCharge::default(),
+        };
+        walk.settle();
+        walk
+    }
+
+    /// Whether another path remains.
+    pub(super) fn more(&self) -> bool {
+        !self.stack.is_empty()
+    }
+
+    /// Leave every container with no element left to visit.
+    fn settle(&mut self) {
+        while let Some((container, next)) = self.stack.last() {
+            if *next < length(container) {
+                return;
+            }
+            self.stack.pop();
+            // The input has no key of its own.
+            if !self.stack.is_empty() {
+                self.path.pop();
+            }
+        }
+    }
+
+    /// The next path, entering its node when the node has elements of its own.
+    pub(super) fn next(&mut self) -> Option<OwnedValue> {
+        let (container, next) = self.stack.last_mut()?;
+        let i = *next;
+        *next += 1;
+        let (key, node) = match container {
+            OwnedValue::Array(items) => (OwnedValue::Int(i as i64), items[i].clone()),
+            OwnedValue::Object(map) => {
+                let (key, node) = &map.iter_stored().as_slice()[i];
+                let mut key = OwnedValue::String(key.clone());
+                if super::super::eval::has_children(node) {
+                    super::super::eval::share_path_component(&mut key);
+                }
+                (key, node.clone())
+            }
+            // patchcov: coverage tolerate-line reason="unreachable: settle leaves only a container with an element to visit"
+            _ => return None,
+        };
+        self.path.push(key);
+        let out = OwnedValue::Array(ArrayVec::from_slice(&self.path));
+        if length(&node) > 0 {
+            self.stack.push((node, 0));
+        } else {
+            self.path.pop();
+            self.settle();
+        }
+        Some(out)
+    }
+}
+
 /// What a leaf of a cheap shape answers over `input` and its variables ([`compile::FastLeaf`],
-/// #8221), or `None` for the general path: `Interp::eval` over the same leaf.
+/// #8221): its value or the error it raises, or `None` for the general path: `Interp::eval` over
+/// the same leaf.
 #[inline]
 fn fast_answer(
     mode: EvalTag,
     fast: &compile::FastLeaf,
     view: &LeafView<'_>,
     input: &OwnedValue,
+) -> Option<Result<OwnedValue, EvalError>> {
+    match fast {
+        // The shipped builtin's own code, so its answer and its errors are the shipped route's
+        // (#8355).
+        compile::FastLeaf::Transpose => {
+            Some(super::super::eval::transpose_owned::<JqSemantics>(input))
+        }
+        compile::FastLeaf::Contains(needle) => {
+            let needle = match needle {
+                compile::Needle::Const(v) => v,
+                compile::Needle::Var(i) => {
+                    let v = view.var_ref(*i)?;
+                    if !nests_at_most(v, compile::CONTAINS_FAST_DEPTH) {
+                        return None;
+                    }
+                    v
+                }
+            };
+            super::super::eval::owned_contains_verdict::<JqSemantics>(input, needle).map(Ok)
+        }
+        other => fast_value(mode, other, view, input).map(Ok),
+    }
+}
+
+/// Whether `v` nests at most `depth` levels of arrays and objects below itself.
+pub(super) fn nests_at_most(v: &OwnedValue, depth: usize) -> bool {
+    let mut stack = alloc::vec![(v, 0usize)];
+    while let Some((v, at)) = stack.pop() {
+        let kids: alloc::boxed::Box<dyn Iterator<Item = &OwnedValue>> = match v {
+            OwnedValue::Array(items) => alloc::boxed::Box::new(items.iter()),
+            OwnedValue::Object(map) => alloc::boxed::Box::new(map.values()),
+            _ => continue,
+        };
+        if at >= depth {
+            return false;
+        }
+        stack.extend(kids.map(|kid| (kid, at + 1)));
+    }
+    true
+}
+
+/// [`fast_answer`] of the shapes that answer a value or leave it to the general path.
+#[inline]
+fn fast_value(
+    mode: EvalTag,
+    fast: &compile::FastLeaf,
+    view: &LeafView<'_>,
+    input: &OwnedValue,
 ) -> Option<OwnedValue> {
     match fast {
+        compile::FastLeaf::Transpose | compile::FastLeaf::Contains(_) => None,
         compile::FastLeaf::Interpolation(parts) => {
             let mut text = String::new();
             for part in parts {
@@ -3190,10 +3397,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         let outer = core::mem::replace(&mut self.reg, inner);
         *self.slot(0, s) = Slot::Reg(Box::new(Walk {
             outer,
-            keys: 0,
-            next: 0,
-            step: 0,
-            samples: Vec::new(),
+            charge: WalkCharge::default(),
         }));
         Ok(())
     }
@@ -3254,62 +3458,28 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             // patchcov: coverage tolerate-line reason="unreachable: PATH_END runs only after its own PATH_BEGIN stored the walk"
             return Ok(());
         };
-        if walk.step == 0 {
-            walk.step = (bound / WALK_SAMPLES).max(1);
-        }
-        let before = walk.keys;
-        walk.keys = walk.keys.saturating_add(keys);
-        let crossed = before <= bound && walk.keys > bound;
-        if walk.keys <= walk.next && !crossed {
-            return Ok(());
-        }
-        // The steps this path stands for, at least one.
-        let steps = (walk.keys.saturating_sub(walk.next) / walk.step).max(1);
-        walk.next = walk.keys.saturating_add(walk.step);
-        let (mut held, mut total, mut kept, mut heaviest) = (0usize, 0usize, 0usize, 0usize);
-        for (sample, weight) in &mut walk.samples {
-            if let Some(OwnedValue::Array(items)) = sample {
-                if items.handles() > 1 {
-                    held = held.saturating_add(*weight);
-                    kept += 1;
-                    heaviest = heaviest.max(*weight);
-                } else {
-                    *sample = None;
+        let charged = walk.charge.charge(bound, keys, path);
+        self.charged_walk(charged)
+    }
+
+    /// What [`WalkCharge::charge`] answered: the sample it took is the last
+    /// ([`Self::last_sample`]); a walk past the bound is refused as past the memory limit.
+    fn charged_walk(&mut self, charged: Charged) -> Result<(), Raise> {
+        match charged {
+            Charged::Quiet => Ok(()),
+            Charged::Sampled(last) => {
+                self.last_sample = last;
+                Ok(())
+            }
+            Charged::Refused => {
+                #[cfg(test)]
+                {
+                    self.walk_refused = true;
                 }
+                Err(memory_refusal())
             }
-            total = total.saturating_add(*weight);
+            Charged::NoRoom => Err(memory_refusal()),
         }
-        if walk.samples.len() >= 2 * WALK_SAMPLES {
-            // Every other sample, with as many keys between two.
-            let mut i = 0;
-            walk.samples.retain(|_| {
-                i += 1;
-                i % 2 == 0
-            });
-            walk.step = walk.step.saturating_mul(2);
-        }
-        if walk.samples.try_reserve(1).is_err() {
-            return Err(memory_refusal());
-        }
-        walk.samples.push((Some(path.clone()), steps));
-        let charged = walk.keys;
-        if let OwnedValue::Array(items) = path {
-            self.last_sample = (items.as_ptr() as usize, items.len());
-        }
-        // `held / total` of the walk's keys, the heaviest held sample counted in neither, so that one
-        // held path (the last, kept by a fold) is never a share of the keys.
-        let (held, total) = (held - heaviest, total - heaviest);
-        if charged > bound
-            && kept >= 2
-            && (held as u128) * (charged as u128) > (bound as u128) * (total as u128)
-        {
-            #[cfg(test)]
-            {
-                self.walk_refused = true;
-            }
-            return Err(memory_refusal());
-        }
-        Ok(())
     }
 
     /// An output of the frame at `top`, charged to its loop, or to its owner's.
@@ -3438,19 +3608,35 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         // (an error, a kept input, a value that is no string) takes the path below.
         // A fold's answer is not promoted as a native leaf's are ([`promote_native`]), so a run
         // that can ask a value's identity takes the general path.
-        let fast = leaf
-            .fast
-            .as_ref()
-            .filter(|f| !(matches!(f, compile::FastLeaf::Fold(_)) && self.code.identities));
+        // So is `transpose`'s, which holds the input's elements in new arrays.
+        let fast = leaf.fast.as_ref().filter(|f| {
+            !(matches!(f, compile::FastLeaf::Fold(_) | compile::FastLeaf::Transpose)
+                && self.code.identities)
+        });
         if let Some(fast) = fast {
-            if let Some(v) = fast_answer(self.code.mode, fast, &view, &input) {
-                #[cfg(test)]
-                FAST_ANSWERS.with(|n| n.set(n.get() + 1));
-                self.check_clock()?;
-                self.check_leaf(&v)?;
-                self.push_owned(v)?;
-                return Ok(Flow::Next(pc + 1));
+            match fast_answer(self.code.mode, fast, &view, &input) {
+                Some(Ok(v)) => {
+                    #[cfg(test)]
+                    FAST_ANSWERS.with(|n| n.set(n.get() + 1));
+                    self.check_clock()?;
+                    self.check_leaf(&v)?;
+                    self.push_owned(v)?;
+                    return Ok(Flow::Next(pc + 1));
+                }
+                // As the bridge raises it ([`delegate_bound`]).
+                Some(Err(e)) => {
+                    #[cfg(test)]
+                    FAST_ANSWERS.with(|n| n.set(n.get() + 1));
+                    self.check_clock()?;
+                    return Err(raise_eval(e));
+                }
+                None => {}
             }
+        }
+        // `paths` alone (#8357): walked here, a path per resume.
+        if leaf.walks {
+            self.check_clock()?;
+            return self.walk_paths(Box::new(PathWalk::new(input)), pc + 1);
         }
         // A native sort leaf over a value (#8311): sorted here, its keys computed on
         // `Interp::eval`, in place of the existing evaluator, which would write the value out and
@@ -3942,6 +4128,36 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         // patchcov: coverage end
     }
 
+    /// The next output of `paths` (#8357) from `walk`, with a fork point that resumes the walk
+    /// when more remain; `Flow::Back` when none does. Each path is built as the shipped `paths`
+    /// builds it (`collect_paths`), and given storage of its own as a native leaf's outputs are
+    /// ([`promote_native`]).
+    fn walk_paths(&mut self, mut walk: Box<PathWalk>, resume: usize) -> Result<Flow, Raise> {
+        let Some(mut path) = walk.next() else {
+            return Ok(Flow::Back);
+        };
+        #[cfg(test)]
+        PATHS_WALKED.with(|n| n.set(n.get() + 1));
+        if self.code.identities {
+            promote_native(&mut path, self.it.key_ids.get());
+        }
+        self.check_leaf(&path)?;
+        // A path past 64 keys is charged as `PATH_END` charges a `path(f)`'s ([`Self::charge_walk`]).
+        if let OwnedValue::Array(items) = &path {
+            if items.len() > FREE_ENTRIES {
+                let charged =
+                    walk.charge
+                        .charge(self.limits.collected, items.len() - FREE_ENTRIES, &path);
+                self.charged_walk(charged)?;
+            }
+        }
+        if walk.more() {
+            self.fork(Kind::Paths { walk, resume })?;
+        }
+        self.push_owned(path)?;
+        Ok(Flow::Next(resume))
+    }
+
     /// [`Self::leaf`] while the register tracks a path (#7977 step 8): the leaf runs from the
     /// register, and each output carries the register it left, which the machine takes up with
     /// it. A register that does not track goes through a leaf unchanged (`Interp` moves only one
@@ -4347,7 +4563,8 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                     | Kind::Range { .. }
                     | Kind::Inputs(_)
                     | Kind::Values { .. }
-                    | Kind::TrackedValues { .. },
+                    | Kind::TrackedValues { .. }
+                    | Kind::Paths { .. },
                     None,
                 ) => break,
                 (_, None) => {}
@@ -4764,6 +4981,14 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                         }
                     }
                 }
+                Kind::Paths { walk, resume } => {
+                    if err.is_none() {
+                        self.check_clock()?;
+                        if let Flow::Next(at) = self.walk_paths(walk, resume)? {
+                            return Ok(Some(at));
+                        }
+                    }
+                }
             }
         }
     }
@@ -5148,6 +5373,9 @@ std::thread_local! {
     /// Whether the compiler leaves every leaf to the general path on this thread, so that a test
     /// can ask that no answer changes ([`compile::fast_leaf`]).
     static NO_FAST_LEAVES: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    /// The paths a walking `paths` leaf built on this thread ([`Vm::walk_paths`]), for the tests
+    /// of #8357 that the walk builds a path only when its consumer asks for one.
+    static PATHS_WALKED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
