@@ -376,6 +376,204 @@ impl Default for Sampler {
     }
 }
 
+/// Check points of an `Interp` leaf between two reads of the CPU's counter ([`LeafMeter`]).
+pub(super) const METER_EVERY: u32 = 256;
+
+/// What a leaf's own loops count their check points against (#8381): a leaf is one evaluation on
+/// `Interp::eval`, and a collector, a `reduce` or a `foreach` inside it (`[range(1e9) |
+/// [range(100)]]` in a program the machine takes) runs to its end there, where no check point of
+/// the machine's and no read of its clock at a leaf's end ([`Vm::check_clock`]) sees what it
+/// builds, so before the meter such a run grew past the memory limit until the system stopped
+/// it.
+///
+/// [`Vm::exec`] puts one on its `Interp` for the run when the run has a probe or its source, and
+/// takes it off at the end: elsewhere (the library's `Interp` route, a run without a probe) the
+/// interpreter has none, its countdown starts at `u32::MAX`, and a check point is one decrement
+/// that never runs out ([`meter_tick`] sets it back). With one, every append to a collector, every
+/// state a `reduce` or `foreach` keeps, and every output a leaf buffers counts down, by one and
+/// by one more for every 4 KiB a string or a container is estimated to hold ([`estimate`]), as
+/// the machine's own check points do ([`Vm::check_heap`]); at zero the CPU's counter is read, and
+/// once about a millisecond has passed since the last sample, or every [`LEAF_BACKSTOP`] reads
+/// whatever it says, the process's memory is sampled. Past the limit the leaf raises the memory
+/// bound's refusal, which nothing in the leaf catches (`Raise::Fatal`).
+#[derive(Clone, Copy)]
+pub(super) struct LeafMeter {
+    /// The run's probe, once made.
+    probe: Option<MemoryProbe>,
+    /// What makes it, while it is not made ([`Limits::lazy`]).
+    lazy: Option<fn() -> Option<MemoryProbe>>,
+    /// The CPU's counter at the last sample, or when the run's machine was made ([`Vm::made`]),
+    /// so a run shorter than about a millisecond samples nothing and makes no probe, as the
+    /// machine's own first read of the clock does ([`Vm::since_made`]).
+    #[cfg(feature = "std")]
+    sampled: u64,
+    /// The counter's ticks in about a millisecond, read at the first expiry; `u64::MAX` until then.
+    #[cfg(feature = "std")]
+    per_ms: u64,
+    /// Reads of the counter left before `Instant` is asked whatever the counter says, so a
+    /// counter that stalls cannot leave a leaf unsampled ([`LEAF_BACKSTOP`]).
+    #[cfg(feature = "std")]
+    reads: u8,
+    /// When `Instant` last started the clock or sampled, for that backstop.
+    #[cfg(feature = "std")]
+    at: Option<std::time::Instant>,
+}
+
+impl LeafMeter {
+    /// The meter of a run within `limits` whose machine was made at the counter's `made`, or
+    /// `None` when the run has no probe and no source.
+    fn of(limits: &Limits, #[cfg(feature = "std")] made: u64) -> Option<Self> {
+        if limits.memory.is_none() && limits.lazy.is_none() {
+            return None;
+        }
+        Some(Self {
+            probe: limits.memory,
+            lazy: limits.lazy,
+            #[cfg(feature = "std")]
+            sampled: made,
+            #[cfg(feature = "std")]
+            per_ms: u64::MAX,
+            #[cfg(feature = "std")]
+            reads: LEAF_BACKSTOP,
+            #[cfg(feature = "std")]
+            at: None,
+        })
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// How many times a leaf's meter ran out ([`meter_tick`]) with a meter on, how many of those
+    /// sampled the process, and how many refused the run, for the tests.
+    pub(super) static METER_TICKS: Cell<(u32, u32, u32)> = const { Cell::new((0, 0, 0)) };
+}
+
+/// A leaf's countdown ran out ([`Interp::meter_point`]): set it again, and with a meter on read
+/// the CPU's counter and sample the process's memory if it is due, refusing the run past the
+/// limit ([`LeafMeter`]). Without one the countdown is set as far off as it goes, so the
+/// interpreter outside a run of the machine does nothing more.
+#[cold]
+#[inline(never)]
+pub(super) fn meter_tick(it: &Interp<'_>) -> Result<(), Raise> {
+    meter_read(it, 0, false)
+}
+
+/// A leaf's collector is about to grow by `extra` bytes of slots, 1 MiB or more
+/// ([`Interp::meter_growth`]): with a meter on, sample the process now, whatever the clock says,
+/// and refuse the run if its memory and the growth pass the limit, as the machine refuses an
+/// accumulator's growth, so a doubling never takes a run from below the limit to twice it.
+#[cold]
+#[inline(never)]
+pub(super) fn meter_growth_sample(it: &Interp<'_>, extra: usize) -> Result<(), Raise> {
+    meter_read(it, extra, true)
+}
+
+/// Keep `meter` for the run, and the deadline a fold's step compares the CPU's counter with
+/// ([`meter_due`]): a millisecond past its last sample, once the counter's rate is known.
+#[inline(always)]
+fn store_meter(it: &Interp<'_>, meter: LeafMeter) {
+    #[cfg(feature = "std")]
+    it.meter_due.set(meter.sampled.saturating_add(meter.per_ms));
+    it.meter.set(Some(meter));
+}
+
+/// Whether a fold's step is due to read the leaf meter's clock (#8381): the CPU's counter has
+/// passed the deadline the last read left ([`store_meter`]). An instruction and a compare, so a
+/// fold can ask every 8th step; never with no meter on.
+#[inline(always)]
+pub(super) fn meter_due(it: &Interp<'_>) -> bool {
+    #[cfg(feature = "std")]
+    {
+        ticks::now() >= it.meter_due.get()
+    }
+    // No clock without `std`: a fold's every 8th step reads the meter, which samples.
+    #[cfg(not(feature = "std"))]
+    {
+        it.meter_due.get() != u64::MAX
+    }
+}
+
+/// [`meter_tick`] and [`meter_growth_sample`]: `force` samples without asking the clock, and
+/// `extra` bytes are added to the sample before it is compared with the limit.
+fn meter_read(it: &Interp<'_>, extra: usize, force: bool) -> Result<(), Raise> {
+    // Without `std` there is no clock to bypass: every read samples.
+    #[cfg(not(feature = "std"))]
+    let _ = force;
+    let Some(mut meter) = it.meter.get() else {
+        it.meter_left.set(u32::MAX);
+        it.meter_due.set(u64::MAX);
+        return Ok(());
+    };
+    it.meter_left.set(METER_EVERY);
+    #[cfg(test)]
+    METER_TICKS.with(|n| {
+        let (ticks, samples, refusals) = n.get();
+        n.set((ticks + 1, samples, refusals));
+    });
+    #[cfg(feature = "std")]
+    {
+        if meter.per_ms == u64::MAX {
+            meter.per_ms = ticks::per_millisecond();
+        }
+        let now = ticks::now();
+        meter.reads = meter.reads.saturating_sub(1);
+        let counted = force || now.wrapping_sub(meter.sampled) >= meter.per_ms;
+        if !counted && meter.reads > 0 {
+            store_meter(it, meter);
+            return Ok(());
+        }
+        meter.reads = LEAF_BACKSTOP;
+        let clock = std::time::Instant::now();
+        if !counted {
+            // The backstop: `Instant` decides, and its first read only starts its clock.
+            match meter.at {
+                Some(at) if clock.duration_since(at) >= SAMPLE_PERIOD => {}
+                Some(_) => {
+                    store_meter(it, meter);
+                    return Ok(());
+                }
+                None => {
+                    meter.at = Some(clock);
+                    store_meter(it, meter);
+                    return Ok(());
+                }
+            }
+        }
+        meter.sampled = now;
+        meter.at = Some(clock);
+    }
+    if meter.probe.is_none() {
+        if let Some(make) = meter.lazy.take() {
+            meter.probe = make();
+        }
+    }
+    store_meter(it, meter);
+    let Some(probe) = meter.probe else {
+        // A source that makes none: the run has no probe, and the leaf counts no further. The
+        // meter stays, with neither, so the machine does not ask the source again
+        // ([`Vm::resolve_probe`]).
+        it.meter_left.set(u32::MAX);
+        it.meter_due.set(u64::MAX);
+        return Ok(());
+    };
+    #[cfg(test)]
+    METER_TICKS.with(|n| {
+        let (ticks, samples, refusals) = n.get();
+        n.set((ticks, samples + 1, refusals));
+    });
+    match (probe.sample)() {
+        Some(now) if now.saturating_add(extra) > probe.limit => {
+            #[cfg(test)]
+            METER_TICKS.with(|n| {
+                let (ticks, samples, refusals) = n.get();
+                n.set((ticks, samples, refusals + 1));
+            });
+            Err(memory_refusal())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// An O(1) estimate of the heap `v` holds, for [`Sampler`]: a string's bytes, a container's
 /// entries at a slot each, and the same of its first and last entries one level down (with an
 /// object's first and last keys), where a value built from an earlier one most often keeps what
@@ -2087,7 +2285,21 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             .take()
             .filter(|_| self.limits.memory.is_none())
         {
-            self.limits.memory = make();
+            // A leaf's meter may have made it already (#8381); one made here is the meter's too,
+            // so the source is asked once.
+            let mut meter = self.it.meter.get();
+            self.limits.memory = match meter.as_mut() {
+                Some(meter) if meter.lazy.is_none() => meter.probe,
+                Some(meter) => {
+                    meter.lazy = None;
+                    meter.probe = make();
+                    meter.probe
+                }
+                None => make(),
+            };
+            if meter.is_some() {
+                self.it.meter.set(meter.filter(|m| m.probe.is_some()));
+            }
             if self.limits.memory.is_none() {
                 self.sampler.left = u32::MAX;
             }
@@ -2128,6 +2340,9 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 self.limits.memory = None;
                 self.limits.lazy = None;
                 self.sampler.left = u32::MAX;
+                // The leaves give it up with the run (#8381).
+                self.it.meter.set(None);
+                self.it.meter_due.set(u64::MAX);
             }
             return None;
         };
@@ -2789,6 +3004,33 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
     /// The dispatch loop (`jq_next`): run from the main function's entry until no fork point is
     /// left, an error reaches the top, or the consumer stops.
     fn exec(&mut self, input: V, on_value: &mut dyn FnMut(V) -> bool) -> R {
+        // The leaves' meter for this run (#8381), and the one an enclosing run had, put back at
+        // the end.
+        let meter = LeafMeter::of(
+            &self.limits,
+            #[cfg(feature = "std")]
+            self.made,
+        );
+        let outer = self.it.meter.replace(meter);
+        let left = self.it.meter_left.replace(if meter.is_some() {
+            METER_EVERY
+        } else {
+            u32::MAX
+        });
+        let due = self
+            .it
+            .meter_due
+            .replace(if meter.is_some() { 0 } else { u64::MAX });
+        let result = self.exec_loop(input, on_value);
+        self.it.meter.set(outer);
+        self.it.meter_left.set(left);
+        self.it.meter_due.set(due);
+        result
+    }
+
+    /// [`Vm::exec`]'s loop.
+    #[inline(always)]
+    fn exec_loop(&mut self, input: V, on_value: &mut dyn FnMut(V) -> bool) -> R {
         let code = self.code;
         let main = &code.funcs[code.main as usize];
         self.push_frame(code.main, -1, (NO_RET, -1), Counts::fresh(code.main))?;
@@ -3679,16 +3921,23 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         let mut first = None;
         let mut rest = Vec::new();
         let mut full = false;
+        let it = self.it;
         let end = self
             .it
             .eval(&leaf.expr, &env, input, Reg::top(), &mut |v, _| {
                 if first.is_none() {
                     first = Some(v);
                 } else {
-                    // Uncounted, as an accumulator is, but grown fallibly.
-                    if rest.len() == rest.capacity() && reserve(&mut rest).is_err() {
-                        full = true;
-                        return Err(Raise::Stop);
+                    // Uncounted by the machine, as an accumulator is, but grown fallibly, and
+                    // a growth is a check point of the leaf's meter (#8381).
+                    if rest.len() == rest.capacity() {
+                        if rest.capacity() >= METER_SLOTS {
+                            it.meter_growth(rest.capacity())?;
+                        }
+                        if reserve(&mut rest).is_err() {
+                            full = true;
+                            return Err(Raise::Stop);
+                        }
                     }
                     rest.push(v);
                 }
