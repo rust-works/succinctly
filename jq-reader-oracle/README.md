@@ -84,8 +84,10 @@ For each case it runs both C readers in-process and the `--subject` binary as `j
       - an RS resets the parser under `--seq`;
       - a leading BOM, or the start of one, is no literal.
 
-      One gap is known: after a lone `0xEF` and a space, jq does not open a string at the next quote, and the
-      model does (seed 1, case 6094).
+      One gap is known: under `--seq`, a malformed BOM (a lone `0xEF`, then a space) makes every later
+      `jv_parser_next` call start with `parser_reset`, so a string still open when a call returns is dropped, and
+      the model keeps it open (seed 1, case 6094: the NUL is outside a string, and jq 1.7.1 over the `}` twin is
+      succinctly's answer but for E2's wording).
   - **`#5308`:** with the subject's echoed strings taken out, the output before jq's escape fault is exact, and the
     values and the exit status are those of jq on the stream with the escapes made valid.
 - **The floor** of all of them is the same: a value neither release prints is a bug. A line that is not JSON is such
