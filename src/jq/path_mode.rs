@@ -1449,12 +1449,16 @@ pub struct Interp<'e> {
     prelude_env: Env<'e>,
     /// One `jv` per constant site, as `LOADK` hands out (keyed by the `Expr`'s
     /// address, which is stable: the interpreter never rewrites the program).
-    /// A path component's key (`Expr::Field`, `Expr::Index`) is one `jv` per
-    /// site too (#7465). A substituted variable (`Expr::TrackedVar`) is one
+    /// A substituted variable (`Expr::TrackedVar`) is one
     /// `jv` too, keyed by its marker, and so is an object constructor's literal key, keyed by its
     /// `ObjectKey`'s address (#7401), which holds no `Expr` inline and so is no
-    /// `Expr`'s address.
+    /// `Expr`'s address. Only an `Expr` that [`constant_value`] can answer is looked up here
+    /// ([`Self::constant`]).
     consts: RefCell<BTreeMap<usize, OwnedValue>>,
+    /// A path component's key (`Expr::Field`, `Expr::Index`): one `jv` per site too (#7465),
+    /// kept apart from [`Self::consts`] so that no reader of a constant by an `Expr`'s address
+    /// can take the key of `.[0]` for the value of `.[0]` (#8352).
+    site_keys: RefCell<BTreeMap<usize, OwnedValue>>,
     next_label: Cell<u64>,
     /// How many jq-function calls are live: the structural backstop under
     /// the native-stack floor, as `MAX_EVAL_FRAMES` is for the shipped
@@ -3762,6 +3766,7 @@ impl<'e> Interp<'e> {
             prelude,
             prelude_env: env,
             consts: RefCell::new(BTreeMap::new()),
+            site_keys: RefCell::new(BTreeMap::new()),
             next_label: Cell::new(0),
             depth: Cell::new(0),
             def_walk: RefCell::new(Vec::new()),
@@ -4157,8 +4162,12 @@ impl<'e> Interp<'e> {
     }
 
     /// `LOADK`: one value per constant site. `None` when `expr` is not
-    /// something jq compiles to a single constant.
+    /// something jq compiles to a single constant: decided by its form before the cache is
+    /// read, as [`Self::consts`] holds values under addresses that are not constants' (#8352).
     fn constant(&self, expr: &'e Expr) -> Option<OwnedValue> {
+        if !may_be_constant(expr) {
+            return None;
+        }
         let key = expr as *const Expr as usize;
         if let Some(value) = self.consts.borrow().get(&key) {
             return Some(value.clone());
@@ -4176,6 +4185,9 @@ impl<'e> Interp<'e> {
             NumberRepr::Int(n) => Some(OwnedValue::Int(n)),
             NumberRepr::Float(f) => Some(OwnedValue::Float(f)),
         };
+        if !may_be_constant(expr) {
+            return None;
+        }
         if let Some(value) = self.consts.borrow().get(&(expr as *const Expr as usize)) {
             return plain(value);
         }
@@ -4186,15 +4198,15 @@ impl<'e> Interp<'e> {
     /// `.[0]`: one `jv` per site, as jq's `gen_index(gen_noop(),
     /// gen_const(k))` loads it with `LOADK` (#7465). So the key read at two
     /// elements is identical (`[.[] | path(.a)[0]] | .[0] as $k | .[1] |
-    /// path($k)` is `[]`), and a step allocates no key. Kept with the
-    /// constants, by the component's address.
+    /// path($k)` is `[]`), and a step allocates no key. Kept in
+    /// [`Self::site_keys`], by the component's address.
     fn site_key(&self, site: &'e Expr, make: impl FnOnce() -> OwnedValue) -> OwnedValue {
         let at = site as *const Expr as usize;
-        if let Some(value) = self.consts.borrow().get(&at) {
+        if let Some(value) = self.site_keys.borrow().get(&at) {
             return value.clone();
         }
         let value = make();
-        self.consts.borrow_mut().insert(at, value.clone());
+        self.site_keys.borrow_mut().insert(at, value.clone());
         value
     }
 
@@ -7347,6 +7359,21 @@ fn literal_value(lit: &Literal) -> Option<OwnedValue> {
     })
 }
 
+/// Whether `expr` has a form [`constant_value`] can answer: the check every read of a constant
+/// by an `Expr`'s address makes first, so a `.[0]` or `.a` is never taken for a constant (#8352).
+fn may_be_constant(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Literal(_)
+            | Expr::Paren(_)
+            | Expr::Loc { .. }
+            | Expr::Array(_)
+            | Expr::Object(_)
+            | Expr::Arithmetic { .. }
+            | Expr::Compare { .. }
+    )
+}
+
 /// What jq compiles to one constant (`LOADK`): a literal, and arrays and
 /// objects of constants that `gen_const_array`/`gen_const_object` fold, and a
 /// binary operator over two constants (`constant_fold`).
@@ -7399,7 +7426,14 @@ fn constant_value(mode: EvalTag, expr: &Expr) -> Option<OwnedValue> {
             let (l, r) = (constant_value(mode, left)?, constant_value(mode, right)?);
             Some(OwnedValue::Bool(compare_in(mode, *op, &l, &r)))
         }
-        _ => None,
+        // Every arm above is a form [`may_be_constant`] names.
+        _ => {
+            debug_assert!(
+                !may_be_constant(expr),
+                "constant_value lacks an arm for a form"
+            );
+            None
+        }
     }
 }
 

@@ -118,3 +118,24 @@ const ROWS: &[(&str, &str, &str, &str, i32)] = &[
 fn number_arithmetic_answers_as_jq_does_8352() -> Result<()> {
     check(ROWS)
 }
+
+/// A path step is no constant (`.[0]`, `.[-1]`, `.a`, `.["a"]`): its key was cached under the
+/// step's address beside the constants, so from the second element on, `. + .[0]` read the key
+/// `0` as a constant `K` (a silent `[null,0]` for `[null,null]`, an error, or the wrong one).
+const PATH_STEP_ROWS: &[(&str, &str, &str, &str, i32)] = &[
+    ("[.[] | . + .[0]]", "[null,null]", "[null,null]\n", "", 0),
+    ("[.[] | . + .[0]]", "[[[1]],[[2]]]", "[[[1],1],[[2],2]]\n", "", 0),
+    ("[.[] | .[1] - .]", "[[1,[2]],[3,[4]]]", "[[2],[4]]\n", "", 0),
+    ("[.[] | try (. + .[0]) catch \"err\"]", "[1,2]", "[\"err\",\"err\"]\n", "", 0),
+    ("[range(3)] | map(try (. + .a) catch .)", "null", "[\"Cannot index number with string \\\"a\\\"\",\"Cannot index number with string \\\"a\\\"\",\"Cannot index number with string \\\"a\\\"\"]\n", "", 0),
+    ("[.[] | try (. * .a) catch \"err\"]", "[1,2,3]", "[\"err\",\"err\",\"err\"]\n", "", 0),
+    ("[.[] | . + .[-1]]", "[null,null]", "[null,null]\n", "", 0),
+    ("[.[] | try (. + .[\"a\"]) catch \"err\"]", "[{\"a\":1},{\"a\":2}]", "[\"err\",\"err\"]\n", "", 0),
+    ("[.[] | .a + .a]", "[{\"a\":[1]},{\"a\":[2]}]", "[[1,1],[2,2]]\n", "", 0),
+    ("[.[] | path(.a | select(. + .b == null))]", "[{\"a\":null},{\"a\":null}]", "[[\"a\"],[\"a\"]]\n", "", 0),
+];
+
+#[test]
+fn a_path_step_is_no_constant_8352() -> Result<()> {
+    check(PATH_STEP_ROWS)
+}
