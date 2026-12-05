@@ -123,38 +123,14 @@ fn physical() -> Option<usize> {
 fn cgroup() -> Option<usize> {
     #[cfg(target_os = "linux")]
     {
-        use std::path::Path;
         let groups = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
         let mounts = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-        if let Some(path) = cgroup_v2_path(&groups) {
-            let (mount, mut rest) = cgroup_mount(&mounts, path, true)
-                .unwrap_or_else(|| (String::from("/sys/fs/cgroup"), String::from(path)));
-            if !Path::new(&format!("{mount}{rest}")).is_dir() {
-                rest.clear();
-            }
-            let least = cgroup_ancestors(&rest)
-                .filter_map(|dir| std::fs::read_to_string(format!("{mount}{dir}/memory.max")).ok())
-                .filter_map(|max| cgroup_bytes(&max))
-                .min();
-            if least.is_some() {
-                return least;
-            }
-        }
-        let path = cgroup_v1_memory_path(&groups).unwrap_or("/");
-        let (mount, rest) = cgroup_mount(&mounts, path, false)
-            .unwrap_or_else(|| (String::from("/sys/fs/cgroup/memory"), String::from(path)));
-        let mut dir = format!("{mount}{rest}");
-        if !Path::new(&dir).is_dir() {
-            dir = mount;
-        }
-        std::fs::read_to_string(format!("{dir}/memory.stat"))
-            .ok()
-            .and_then(|stat| hierarchical_limit(&stat))
-            .or_else(|| {
-                std::fs::read_to_string(format!("{dir}/memory.limit_in_bytes"))
-                    .ok()
-                    .and_then(|max| cgroup_bytes(&max))
-            })
+        cgroup_limit(
+            &groups,
+            &mounts,
+            |file| std::fs::read_to_string(file).ok(),
+            |dir| std::path::Path::new(dir).is_dir(),
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -162,14 +138,57 @@ fn cgroup() -> Option<usize> {
     }
 }
 
+/// [`cgroup`] over the texts of `/proc/self/cgroup` (`groups`) and `/proc/self/mountinfo`
+/// (`mounts`), reading a cgroup file through `read` and asking `is_dir` whether a directory
+/// exists, so each layout can be checked on literal files (#8128).
+///
+/// `/proc/self/cgroup` is never marked deleted here: the kernel appends ` (deleted)` to a v2 path
+/// only for a cgroup that is gone, and a running process's own cgroup cannot be removed (`rmdir`
+/// of a populated cgroup fails), so only an exited task's `/proc/<pid>/cgroup` shows it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn cgroup_limit(
+    groups: &str,
+    mounts: &str,
+    read: impl Fn(&str) -> Option<String>,
+    is_dir: impl Fn(&str) -> bool,
+) -> Option<usize> {
+    if let Some(path) = cgroup_v2_path(groups) {
+        let (mount, mut rest) = cgroup_mount(mounts, path, true)
+            .unwrap_or_else(|| (String::from("/sys/fs/cgroup"), String::from(path)));
+        if !is_dir(&format!("{mount}{rest}")) {
+            rest.clear();
+        }
+        let least = cgroup_ancestors(&rest)
+            .filter_map(|dir| read(&format!("{mount}{dir}/memory.max")))
+            .filter_map(|max| cgroup_bytes(&max))
+            .min();
+        if least.is_some() {
+            return least;
+        }
+    }
+    let path = cgroup_v1_memory_path(groups).unwrap_or("/");
+    let (mount, rest) = cgroup_mount(mounts, path, false)
+        .unwrap_or_else(|| (String::from("/sys/fs/cgroup/memory"), String::from(path)));
+    let mut dir = format!("{mount}{rest}");
+    if !is_dir(&dir) {
+        dir = mount;
+    }
+    read(&format!("{dir}/memory.stat"))
+        .and_then(|stat| hierarchical_limit(&stat))
+        .or_else(|| {
+            read(&format!("{dir}/memory.limit_in_bytes")).and_then(|max| cgroup_bytes(&max))
+        })
+}
+
 /// A `/proc/self/mountinfo` path field as the path it names: the kernel writes a space, tab,
-/// newline or backslash in one as a three-digit octal escape (`\040`). A trailing `\040(deleted)`
-/// is also dropped, defensively: the ` (deleted)` suffix is `d_path`'s, which `/proc/mounts`
-/// uses, and mountinfo's `seq_path_root` is not known to append it, while its root field marks an
-/// unlinked dentry with `//deleted`, which this does not handle (#8064's fifth review).
+/// newline or backslash in one as a three-digit octal escape (`\040`).
+///
+/// No ` (deleted)` suffix is stripped (#8128): that is `d_path`'s, which `/proc/mounts` uses,
+/// while mountinfo prints its mount point through `seq_path_root` (`__d_path`), which appends
+/// nothing, so a mount point ending `\040(deleted)` is a directory with that name. The root field
+/// is another matter: see [`cgroup_mount`].
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn mountinfo_field(field: &str) -> String {
-    let field = field.strip_suffix("\\040(deleted)").unwrap_or(field);
     let bytes = field.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -197,12 +216,21 @@ fn mountinfo_field(field: &str) -> String {
 /// options name the `memory` controller, and the rest of `path` below that mount's root. A mount
 /// whose root is not `path` or an ancestor of it (a container without a cgroup namespace, whose
 /// mount is its own cgroup) leaves no rest: the mount point is the cgroup.
+///
+/// A mount whose root field ends `//deleted` is passed over (#8128): its root is a cgroup that
+/// has been removed, which holds no process and has no children, so it is neither the process's
+/// cgroup nor an ancestor of it. The marker is `dentry_path`'s, which printed a cgroup mount's
+/// root before Linux 4.6; since then `cgroup_show_path` prints it, which never marks it.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn cgroup_mount(mountinfo: &str, path: &str, v2: bool) -> Option<(String, String)> {
     mountinfo.lines().find_map(|line| {
         let (fields, tail) = line.split_once(" - ")?;
         let mut fields = fields.split(' ');
-        let root = mountinfo_field(fields.nth(3)?);
+        let root = fields.nth(3)?;
+        if root.ends_with("//deleted") {
+            return None;
+        }
+        let root = mountinfo_field(root);
         let mount = mountinfo_field(fields.next()?);
         let (root, mount) = (root.as_str(), mount.as_str());
         let mut tail = tail.split(' ');
@@ -488,14 +516,15 @@ mod tests {
         assert_eq!(cgroup_mount("", "/x", true), None);
     }
 
-    /// A mountinfo path field is unescaped (`\040` is a space), and a trailing `\040(deleted)`
-    /// is dropped, before it is matched (#8064's fourth review).
+    /// A mountinfo path field is unescaped (`\040` is a space) before it is matched (#8064's
+    /// fourth review). A trailing `\040(deleted)` is part of the name: mountinfo's mount point is
+    /// `__d_path`'s, which never appends ` (deleted)` (#8128).
     #[test]
     fn mountinfo_fields_are_unescaped_8064() {
         assert_eq!(mountinfo_field("/sys/fs/cgroup"), "/sys/fs/cgroup");
         assert_eq!(mountinfo_field("/a\\040b"), "/a b");
         assert_eq!(mountinfo_field("/t\\011ab\\012nl\\134bs"), "/t\tab\nnl\\bs");
-        assert_eq!(mountinfo_field("/x\\040(deleted)"), "/x");
+        assert_eq!(mountinfo_field("/x\\040(deleted)"), "/x (deleted)");
         assert_eq!(mountinfo_field("/odd\\9"), "/odd\\9");
         assert_eq!(mountinfo_field("/end\\04"), "/end\\04");
         let spaced = "\
@@ -510,8 +539,234 @@ mod tests {
 ";
         assert_eq!(
             cgroup_mount(deleted, "/x", true),
-            Some((String::from("/sys/fs/cgroup"), String::from("/x")))
+            Some((String::from("/sys/fs/cgroup (deleted)"), String::from("/x")))
         );
+    }
+
+    /// A cgroup mount whose root field ends `//deleted` (`dentry_path`'s marker, which a cgroup
+    /// mount's root carried before Linux 4.6) is a removed cgroup, so the lookup passes over it to
+    /// the next mount of the hierarchy, on v2 and v1 alike (#8128).
+    #[test]
+    fn a_mount_of_a_removed_cgroup_is_passed_over_8128() {
+        let v2 = "\
+25 1 0:22 /old//deleted /sys/fs/cgroup/stale rw - cgroup2 cgroup2 rw
+26 1 0:22 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw
+";
+        assert_eq!(
+            cgroup_mount(v2, "/old/x", true),
+            Some((String::from("/sys/fs/cgroup"), String::from("/old/x")))
+        );
+        let v1 = "\
+712 700 0:35 /docker/gone//deleted /sys/fs/cgroup/memory ro - cgroup cgroup rw,memory
+713 700 0:35 /docker/abc /sys/fs/cgroup/memory2 ro - cgroup cgroup rw,memory
+";
+        assert_eq!(
+            cgroup_mount(v1, "/docker/abc", false),
+            Some((String::from("/sys/fs/cgroup/memory2"), String::new()))
+        );
+        // The only mount is a removed cgroup: none is found, and the default places apply.
+        let only = "\
+712 700 0:35 /docker/gone//deleted /sys/fs/cgroup/memory ro - cgroup cgroup rw,memory
+";
+        assert_eq!(cgroup_mount(only, "/docker/gone", false), None);
+        // `//deleted` is a suffix of the root field only, escaped or not: a mount point or a
+        // root that merely contains `deleted` is kept.
+        let named = "\
+41 25 0:41 /deleted /sys/fs/cgroup/deleted rw - cgroup2 cgroup2 rw
+";
+        assert_eq!(
+            cgroup_mount(named, "/deleted/x", true),
+            Some((String::from("/sys/fs/cgroup/deleted"), String::from("/x")))
+        );
+    }
+
+    /// [`cgroup_limit`] over literal `/proc/self/cgroup` and `/proc/self/mountinfo` texts and a
+    /// map of cgroup files, for each layout a Linux host or container presents (#8128).
+    #[test]
+    fn the_cgroup_limit_is_read_in_each_layout_8128() {
+        use std::collections::HashMap;
+        let limit = |groups: &str, mounts: &str, files: &[(&str, &str)]| {
+            let files: HashMap<&str, &str> = files.iter().copied().collect();
+            cgroup_limit(
+                groups,
+                mounts,
+                |file| files.get(file).map(|&text| String::from(text)),
+                |dir| {
+                    files
+                        .keys()
+                        .any(|file| file.strip_prefix(dir).is_some_and(|f| f.starts_with('/')))
+                },
+            )
+        };
+        // v2 on a host: the least `memory.max` of the cgroup and its ancestors.
+        let host_v2 = "25 1 0:22 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw,nsdelegate\n";
+        let groups = "0::/user.slice/u.slice/x.scope\n";
+        assert_eq!(
+            limit(
+                groups,
+                host_v2,
+                &[
+                    (
+                        "/sys/fs/cgroup/user.slice/u.slice/x.scope/memory.max",
+                        "max\n"
+                    ),
+                    (
+                        "/sys/fs/cgroup/user.slice/u.slice/memory.max",
+                        "2147483648\n"
+                    ),
+                    ("/sys/fs/cgroup/user.slice/memory.max", "1073741824\n"),
+                ]
+            ),
+            Some(1 << 30)
+        );
+        assert_eq!(
+            limit(
+                groups,
+                host_v2,
+                &[(
+                    "/sys/fs/cgroup/user.slice/u.slice/x.scope/memory.max",
+                    "max\n"
+                )]
+            ),
+            None
+        );
+        // v2 in a container with its own cgroup namespace (Docker's default on v2): `0::/`, the
+        // container's cgroup mounted at the root.
+        let ns_v2 = "800 790 0:40 / /sys/fs/cgroup ro - cgroup2 cgroup2 rw\n";
+        assert_eq!(
+            limit(
+                "0::/\n",
+                ns_v2,
+                &[("/sys/fs/cgroup/memory.max", "268435456\n")]
+            ),
+            Some(256 << 20)
+        );
+        // A path that is not a directory under the mount (a namespace the path does not match):
+        // the mount's root is read.
+        assert_eq!(
+            limit(
+                "0::/../../elsewhere\n",
+                ns_v2,
+                &[("/sys/fs/cgroup/memory.max", "268435456\n")]
+            ),
+            Some(256 << 20)
+        );
+        // v1 in Docker without a cgroup namespace: the memory mount is the container's cgroup,
+        // whose `hierarchical_memory_limit` is read, else its `memory.limit_in_bytes`.
+        let docker_v1 = "\
+712 700 0:35 /docker/abc /sys/fs/cgroup/memory ro - cgroup cgroup rw,memory
+713 700 0:36 /docker/abc /sys/fs/cgroup/cpu,cpuacct ro - cgroup cgroup rw,cpu,cpuacct
+";
+        let groups_v1 = "11:cpu,cpuacct:/docker/abc\n10:memory:/docker/abc\n";
+        assert_eq!(
+            limit(
+                groups_v1,
+                docker_v1,
+                &[(
+                    "/sys/fs/cgroup/memory/memory.stat",
+                    "cache 0\nhierarchical_memory_limit 536870912\n"
+                )]
+            ),
+            Some(512 << 20)
+        );
+        assert_eq!(
+            limit(
+                groups_v1,
+                docker_v1,
+                &[("/sys/fs/cgroup/memory/memory.limit_in_bytes", "268435456\n")]
+            ),
+            Some(256 << 20)
+        );
+        // Hybrid (systemd's v1 controllers beside a controller-less v2 at `unified`): v2 has no
+        // `memory.max`, so the v1 memory cgroup decides.
+        let hybrid = "\
+30 25 0:26 / /sys/fs/cgroup/unified rw - cgroup2 cgroup2 rw,nsdelegate
+31 25 0:27 / /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory
+";
+        let groups_hybrid =
+            "10:memory:/user.slice\n1:name=systemd:/user.slice/x.scope\n0::/user.slice/x.scope\n";
+        assert_eq!(
+            limit(
+                groups_hybrid,
+                hybrid,
+                &[
+                    (
+                        "/sys/fs/cgroup/unified/user.slice/x.scope/cgroup.procs",
+                        "1\n"
+                    ),
+                    (
+                        "/sys/fs/cgroup/memory/user.slice/memory.stat",
+                        "hierarchical_memory_limit 3221225472\n"
+                    ),
+                ]
+            ),
+            Some(3 << 30)
+        );
+        // A removed cgroup's mount listed first (`//deleted`, before Linux 4.6) is passed over;
+        // read through it, the stale mount's file would have answered 64 MiB.
+        let stale = "\
+24 1 0:22 /old//deleted /sys/fs/cgroup rw - cgroup2 cgroup2 rw
+25 1 0:22 / /sys/fs/cgroup/live rw - cgroup2 cgroup2 rw
+";
+        assert_eq!(
+            limit(
+                "0::/a\n",
+                stale,
+                &[
+                    ("/sys/fs/cgroup/memory.max", "67108864\n"),
+                    ("/sys/fs/cgroup/live/a/memory.max", "1073741824\n"),
+                ]
+            ),
+            Some(1 << 30)
+        );
+        // Escaped spaces in a root and a mount point (`\040`); `/proc/self/cgroup` writes them
+        // as they are.
+        let spaced = "\
+41 25 0:41 /docker/a\\040b /sys/fs/cgroup/my\\040memory rw - cgroup cgroup rw,memory
+";
+        assert_eq!(
+            limit(
+                "10:memory:/docker/a b/c\n",
+                spaced,
+                &[(
+                    "/sys/fs/cgroup/my memory/c/memory.stat",
+                    "hierarchical_memory_limit 1073741824\n"
+                )]
+            ),
+            Some(1 << 30)
+        );
+        // A v2 path with no directory under the mount: only the mount's root is read, not the
+        // ancestors of a path that is not there (`/a`'s 1 GiB belongs to another cgroup).
+        let root_v2 = "25 1 0:22 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n";
+        assert_eq!(
+            limit(
+                "0::/a/b\n",
+                root_v2,
+                &[
+                    ("/sys/fs/cgroup/a/memory.max", "1073741824\n"),
+                    ("/sys/fs/cgroup/memory.max", "4294967296\n"),
+                ]
+            ),
+            Some(4 << 30)
+        );
+        // A v1 path below the mount's root whose directory is not there: the mount itself is
+        // read.
+        let sub_v1 = "\
+712 700 0:35 /docker/abc /sys/fs/cgroup/memory ro - cgroup cgroup rw,memory
+";
+        assert_eq!(
+            limit(
+                "10:memory:/docker/abc/sub\n",
+                sub_v1,
+                &[(
+                    "/sys/fs/cgroup/memory/memory.stat",
+                    "hierarchical_memory_limit 536870912\n"
+                )]
+            ),
+            Some(512 << 20)
+        );
+        // No cgroup files at all (outside Linux, or no controller mounted): no limit.
+        assert_eq!(limit("", "", &[]), None);
     }
 
     /// Where a probe exists, it reads the process: some MiB at least, no more than the machine
