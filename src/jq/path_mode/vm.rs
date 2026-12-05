@@ -995,6 +995,8 @@ enum Kind<V = OwnedValue> {
     },
     /// `paths` over a value (#8357): the next path of the walk, found when resumed.
     Paths { walk: Box<PathWalk>, resume: usize },
+    /// `..` over a value (#7946's review): the next node of the walk, found when resumed.
+    Descend { walk: Box<Descent>, resume: usize },
     /// `DESTRUCTURE_ALT`: an error that reaches it, wrapped or not, resumes the next
     /// alternative at the address, the error dropped; a backtrack with no error passes it.
     Alt(usize),
@@ -1448,6 +1450,38 @@ impl LeafView<'_> {
                 _ => OwnedValue::Null,
             },
         }
+    }
+}
+
+/// `..` over a value, one node at a time after the value itself (#7946's review): jq's
+/// `recurse(.[]?)`, every node below the input in pre-order, each container's elements in the
+/// order `EACH` visits them ([`element`]), so what it hands out is what the prelude's walk handed
+/// out, the same handles. It holds the containers it has entered, so a consumer that stops early
+/// stops the walk, and a value nested past the native stack is walked on the heap.
+pub(super) struct Descent {
+    /// The containers entered, each with the index of its next element; none is left with no
+    /// element to visit.
+    stack: Vec<(OwnedValue, usize)>,
+}
+
+impl Descent {
+    /// Whether another node remains.
+    fn more(&self) -> bool {
+        !self.stack.is_empty()
+    }
+
+    /// The next node, entering it when it has elements of its own.
+    fn next(&mut self) -> Option<OwnedValue> {
+        let (container, next) = self.stack.last_mut()?;
+        let node = element(container, *next);
+        *next += 1;
+        if *next >= length(container) {
+            self.stack.pop();
+        }
+        if length(&node) > 0 {
+            self.stack.push((node.clone(), 0));
+        }
+        Some(node)
     }
 }
 
@@ -2954,6 +2988,22 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 if matches!(self.slot(0, *s), Slot::Val(v) if v.as_owned().is_some_and(truthy)) {
                     return Ok(Flow::Next(*t));
                 }
+            }
+            Insn::Descend(t) => {
+                if self.reg.tracking() || self.data.top().as_owned().is_none() {
+                    return Ok(Flow::Next(*t));
+                }
+                let v = self.pop_owned()?;
+                if length(&v) > 0 {
+                    let walk = Box::new(Descent {
+                        stack: alloc::vec![(v.clone(), 0)],
+                    });
+                    self.fork(Kind::Descend {
+                        walk,
+                        resume: pc + 1,
+                    })?;
+                }
+                self.push_owned(v)?;
             }
             Insn::Kinds(kinds, t) => match self.data.top().as_owned() {
                 Some(v) => {
@@ -4572,7 +4622,8 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                     | Kind::Inputs(_)
                     | Kind::Values { .. }
                     | Kind::TrackedValues { .. }
-                    | Kind::Paths { .. },
+                    | Kind::Paths { .. }
+                    | Kind::Descend { .. },
                     None,
                 ) => break,
                 (_, None) => {}
@@ -4994,6 +5045,18 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                         self.check_clock()?;
                         if let Flow::Next(at) = self.walk_paths(walk, resume)? {
                             return Ok(Some(at));
+                        }
+                    }
+                }
+                Kind::Descend { mut walk, resume } => {
+                    if err.is_none() {
+                        self.check_clock()?;
+                        if let Some(node) = walk.next() {
+                            if walk.more() {
+                                self.fork(Kind::Descend { walk, resume })?;
+                            }
+                            self.push_owned(node)?;
+                            return Ok(Some(resume));
                         }
                     }
                 }

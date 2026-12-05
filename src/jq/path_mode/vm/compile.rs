@@ -108,6 +108,10 @@ pub(super) enum Insn {
     /// instruction backtracks otherwise. A node of the document jumps to the target, the
     /// prelude's definition, which reads it as before.
     Kinds(u8, usize),
+    /// `..` over an owned value (#7946's review): the value, and a fork point that hands out the
+    /// rest of its nodes in jq's order ([`super::Descent`]). A node of the document, or a run
+    /// whose register tracks a path, jumps to the target, the prelude's `recurse(.[]?)`.
+    Descend(usize),
     /// Set a local slot to a boolean.
     SetSlot(u16, bool),
     Backtrack,
@@ -269,6 +273,7 @@ impl Insn {
             | Self::Fork(_)
             | Self::JumpIfSet(..)
             | Self::Kinds(..)
+            | Self::Descend(_)
             | Self::SetSlot(..)
             | Self::Backtrack
             | Self::TryBegin(_)
@@ -324,6 +329,7 @@ pub(super) fn insn_name(insn: &Insn) -> &'static str {
         Insn::JumpF(_) => "JumpF",
         Insn::JumpIfSet(..) => "JumpIfSet",
         Insn::Kinds(..) => "Kinds",
+        Insn::Descend(_) => "Descend",
         Insn::SetSlot(..) => "SetSlot",
         Insn::Backtrack => "Backtrack",
         Insn::TryBegin(_) => "TryBegin",
@@ -2210,6 +2216,7 @@ impl<'e> Compiler<'_, 'e> {
             | Insn::JumpF(t)
             | Insn::JumpIfSet(_, t)
             | Insn::Kinds(_, t)
+            | Insn::Descend(t)
             | Insn::DestructureAlt(t)
             | Insn::TryBegin(Some(t)) => *t = here,
             other => unreachable!("patching {other:?}"),
@@ -2581,6 +2588,25 @@ impl<'e> Compiler<'_, 'e> {
         self.patch(at);
         self.prelude_call(name, &args)?;
         self.patch(kept);
+        Ok(())
+    }
+
+    /// `..` (and `recurse`): [`Insn::Descend`] over an owned value, and the prelude's
+    /// `recurse(.[]?)` over a node of the document or where the register can track a path. The
+    /// prelude ran a call, a fork point, an `EACH_OPT` and a backtrack for each node, which made
+    /// `[..] | length` over a shared value 1.15-1.4x the instructions of writing it out and
+    /// walking the text on the shipped route (#7946's review). Not in a pass that runs no native
+    /// leaf ([`Self::paths`]: its program can ask an identity a native walk does not keep), nor in
+    /// a program with an extension, whose values the shipped route positions.
+    fn descend(&mut self) -> C {
+        if self.code.mode != EvalTag::Jq || self.paths || self.extensions {
+            return self.prelude_call("_sp_recurse", &[]);
+        }
+        let at = self.emit(Insn::Descend(0));
+        let done = self.emit(Insn::Jump(0));
+        self.patch(at);
+        self.prelude_call("_sp_recurse", &[])?;
+        self.patch(done);
         Ok(())
     }
 
@@ -3612,7 +3638,7 @@ impl<'e> Compiler<'_, 'e> {
                 self.prelude_call("_sp_repeat", &[g])?;
                 self.owned_top = self.detaches_here();
             }
-            Expr::RecursiveDescent => self.prelude_call("_sp_recurse", &[])?,
+            Expr::RecursiveDescent => self.descend()?,
             // `def range($x): range(0; $x)` and the bytecoded `range/2`.
             Expr::Range {
                 from,
@@ -3744,6 +3770,8 @@ impl<'e> Compiler<'_, 'e> {
             {
                 self.type_filter(b)?;
             }
+            // `recurse`, which is `..` (#7946's review).
+            Expr::Builtin(Builtin::Recurse) => self.descend()?,
             Expr::Builtin(b) => match prelude_call(b) {
                 Some((name, args)) => {
                     let detached = detaches(b, &args) && self.detaches_here();
