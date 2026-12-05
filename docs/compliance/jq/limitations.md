@@ -953,6 +953,7 @@ The interpreter's own recorded divergences:
   The same holds on every route, for a key held in a variable (`nan as $v | del(.[$v])`) and for `|= empty` through one (#5245).
   Through a `null` or absent parent jq answers, and so does this: `{"c":null} | nan as $v | del(.c[$v])` is `{"c":null}`.
   A write that produces a value still raises `Cannot set array element at NaN index`, as in jq.
+  `delpaths` keeps a path holding a NaN in the place jq sorts it to, on every route: with more path under it, the NaN is jq's `Cannot index <kind> with number` on a boolean, number, string or object (`true | delpaths([[nan,0]])`), and where jq never returns (the NaN ends its path, or meets an array or a `null`) it deletes nothing here (#8310).
 - **A `?` around a function call** (`def opt(f): f?; path(opt(.a))`) formats the index error the `?` then drops: the same answer as jq, at two allocator calls per member that the shipped walker's settled lookup avoids.
 - **A fold in a dynamic path target, beside a builtin the interpreter declines, is refused** ([#5239](https://github.com/rust-works/succinctly/issues/5239)).
   The builtins are the cursor-metadata ones (`line`, `column`, `document_index`, `anchor`, `style`, `line_comment`, `head_comment`, `foot_comment`, `at_offset`, `at_position`) and the path-context ones (`key`, `file_index`, `path`, `parent`); none of them is a jq 1.7.1 builtin, so there is no jq answer for the builtin itself.

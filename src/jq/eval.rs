@@ -113834,7 +113834,9 @@ fn delpaths_one<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 
     // A NaN component is dropped with the path around it, because it names no
     // element at any depth — `resolve_read_index` refuses it, as jq's `jv_get`
-    // does. Leaving it in would do more than waste a walk: since #421,
+    // does. (Only yq mode reaches this: jq mode returned above, and keeps such
+    // a path, since jq indexes a non-container with it, #8310.) Leaving it in
+    // would do more than waste a walk: since #421,
     // `compare_values` orders NaN as strictly less than every number,
     // including another NaN, so two NaN-headed paths would compare `Less`
     // than *each other* simultaneously — a comparator property `sort_by` is
@@ -158167,17 +158169,18 @@ mod tests {
         ]);
     }
 
-    /// A NaN component names no element, so its path is dropped — and dropped
-    /// *whole*, before the sort, because (since #421) `compare_values` orders
-    /// NaN as strictly less than every number, including another NaN. Left
-    /// in, two NaN-headed paths would each compare `Less` than the other — a
-    /// property `sort_by` is entitled to panic on — instead of the pre-#421
-    /// failure mode this test used to describe (NaN comparing `Equal` to
-    /// every sibling and cancelling their deletions).
+    /// A NaN component of an array names no element, so its path deletes
+    /// nothing and costs only itself: it neither cancels a sibling's deletion
+    /// (the pre-#421 failure mode, NaN comparing `Equal` to every sibling) nor
+    /// panics the sort (since #421 `compare_values` orders NaN as less than
+    /// another NaN both ways; `sort_like_jq` makes that pair a tie). Since
+    /// #8310 the path stays in the list in jq's sorted place, because on a
+    /// non-container a NaN with more path under it is jq's index error
+    /// (`tests/jq_cli/i8310.rs`).
     ///
-    /// jq cannot arbitrate either: 1.7.1 loops forever on `delpaths([[nan]])`,
-    /// which is why this is a unit test and not a golden case. What it pins is
-    /// that a path succinctly cannot use costs only itself.
+    /// jq cannot arbitrate these: 1.7.1 loops forever on a NaN that ends its
+    /// path, or that it meets on an array, which is why this is a unit test and
+    /// not a golden case.
     #[test]
     fn test_delpaths_nan_path_does_not_cancel_its_siblings() {
         assert_outcomes(&[
