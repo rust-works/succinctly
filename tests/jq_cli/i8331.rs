@@ -9,9 +9,9 @@
 //! and an object. The expected outputs are jq 1.7.1's (`/usr/bin/jq -nc`).
 
 use anyhow::Result;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use crate::run_jq_shipped;
+use crate::{run_jq_shipped, run_jq_shipped_within};
 
 /// `def f(g; $n)` passing `try (g + (1, error("x"))) catch 0` down a doubly recursive call, with
 /// the depth `n` and the first output past 30.
@@ -22,29 +22,39 @@ fn program(n: u32) -> String {
     )
 }
 
+/// How long one depth may run before its child is killed (#8404). Before #8331 depth 4 took 15.8 s
+/// on an Apple M5 Max release build and depth 5 never answered (killed at a 3 GB memory cap), so
+/// the cost it removed fails here at depth 5 on any machine, by the deadline or by memory, while
+/// every depth of the fixed code answers far inside it. The bound is enforced while the child
+/// runs: the 20 s it replaces was checked after a run ended, so it caught nothing the run's memory
+/// did not catch first, and failed on an instrumented shard sharing its runner (depth 13, 23.4 s).
+const DEPTH_LIMIT: Duration = Duration::from_secs(120);
+
+/// `(depth, jq's answer)`. Depths 12 and 13 are left out of a coverage build (#8404): the
+/// instrumented shard shares its runner with three others, depth 13 took 23.4 s there, and the
+/// regression they guard against already fails at depth 5.
+const DEPTHS: &[(u32, &str)] = &[
+    (4, "32\n"),
+    (5, "80\n"),
+    (6, "192\n"),
+    (8, "1024\n"),
+    (10, "5120\n"),
+    #[cfg(not(coverage))]
+    (12, "24576\n"),
+    #[cfg(not(coverage))]
+    (13, "53248\n"),
+];
+
 /// Depths 4, 5, 6 and 8 answer jq's `32`, `80`, `192` and `1024` on the shipped evaluators
-/// (`run_jq_shipped`, the machine off) in seconds at most, where they took 15.8 s and an
-/// exhausted memory cap before; so do 10, 12 and 13 (`jq` answers each at once).
+/// (`run_jq_shipped_within`, the machine off), where they took 15.8 s and an exhausted memory cap
+/// before; so do 10, 12 and 13 (`jq` answers each at once). Each depth's child is killed at
+/// [`DEPTH_LIMIT`], so the cost #8331 removed fails here at depth 5 within that bound.
 #[test]
 fn a_try_closure_argument_that_raises_late_answers_at_depth_on_the_shipped_evaluators_8331(
 ) -> Result<()> {
-    for (n, want) in [
-        (4, "32\n"),
-        (5, "80\n"),
-        (6, "192\n"),
-        (8, "1024\n"),
-        (10, "5120\n"),
-        (12, "24576\n"),
-        (13, "53248\n"),
-    ] {
-        let started = Instant::now();
-        let (out, err, code) = run_jq_shipped(&["-nc", &program(n)], None)?;
+    for &(n, want) in DEPTHS {
+        let (out, err, code) = run_jq_shipped_within(&["-nc", &program(n)], None, DEPTH_LIMIT)?;
         assert_eq!((out.as_str(), code), (want, 0), "depth {n}: {err}");
-        assert!(
-            started.elapsed() < Duration::from_secs(20),
-            "depth {n} took {:?}",
-            started.elapsed()
-        );
     }
     Ok(())
 }
