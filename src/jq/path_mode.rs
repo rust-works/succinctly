@@ -3828,14 +3828,12 @@ impl<'e> Interp<'e> {
         )
     }
 
-    /// Push `v` onto `items`, a collector that is full: a check point of the leaf meter first
-    /// once it holds [`METER_SLOTS`] values or more ([`Self::meter_growth`], #8381). Out of line,
-    /// so the collector's closure keeps the shape it had before the meter.
+    /// Push `v` onto `items`, a collector that is full at [`METER_SLOTS`] values or more: a check
+    /// point of the leaf meter first ([`Self::meter_growth`], #8381). Out of line, so the
+    /// collector's closure keeps the shape it had before the meter.
     #[inline(never)]
     fn push_growing(&self, items: &mut Vec<OwnedValue>, v: OwnedValue) -> R {
-        if items.capacity() >= METER_SLOTS {
-            self.meter_growth(items.capacity())?;
-        }
+        self.meter_growth(items.capacity())?;
         items.push(v);
         Ok(())
     }
@@ -4542,9 +4540,10 @@ impl<'e> Interp<'e> {
         }
         let mut items = Vec::new();
         self.eval(inner, env, input, reg.clone(), &mut |v, _| {
-            // A full vector grows out of line, a check point of the leaf meter (#8381), so a push
-            // with room tests what `push` tests and nothing more.
-            if items.len() == items.capacity() {
+            // A full vector of 64 values or more grows out of line, a check point of the leaf
+            // meter (#8381), so a push with room tests what `push` tests and nothing more, and a
+            // small collector's growth (`[.]`'s first push) stays the plain push it was.
+            if items.len() == items.capacity() && items.capacity() >= METER_SLOTS {
                 return self.push_growing(&mut items, v);
             }
             items.push(v);
