@@ -13669,6 +13669,24 @@ mod embed_table {
     /// when the body escapes with an error, a `break` or a halt.
     pub struct Guard(usize);
 
+    // The most entries the table has held since [`reset_peak`], for the tests (#8410).
+    #[cfg(test)]
+    std::thread_local! {
+        static PEAK: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Forget the table's most entries so far ([`peak`]).
+    #[cfg(test)]
+    pub(crate) fn reset_peak() {
+        PEAK.with(|p| p.set(0));
+    }
+
+    /// The most entries the table has held since [`reset_peak`] (#8410).
+    #[cfg(test)]
+    pub(crate) fn peak() -> usize {
+        PEAK.with(Cell::get)
+    }
+
     /// How many entries the table holds, for [`super::doc_memo::entries_on_top`] and the document
     /// log's line at a switch (#8360).
     pub(crate) fn len() -> usize {
@@ -13732,6 +13750,8 @@ mod embed_table {
             let mut t = t.borrow_mut();
             let previous = t.len();
             t.push(entry);
+            #[cfg(test)]
+            PEAK.with(|p| p.set(p.get().max(t.len())));
             previous
         });
         ACTIVE.with(|a| a.set(true));
@@ -15818,13 +15838,23 @@ mod doc_memo {
         static ACTIVE: Cell<bool> = const { Cell::new(false) };
     }
 
-    /// While a run over `document` lasts: what [`enter`] answers, dropped with the run.
-    pub(crate) struct Scope(Option<Memo>);
+    /// While a run over `document` lasts: what [`enter`] answers, dropped with the run. It holds
+    /// the memo it set aside and whether that memo was [`active`], and puts both back: a memo that
+    /// went lazy ([`stay_lazy`]) is inactive, and a scope ending inside its run (a leaf that
+    /// [`suspend`]s it) leaves it so. Recomputed from whether a memo is in place, the activity came
+    /// back on for a lazy memo, which then registered every copy the run made in a table no state
+    /// ever answered, and scanned it per copy (#8410).
+    pub(crate) struct Scope(Option<Memo>, bool);
 
     impl Drop for Scope {
         fn drop(&mut self) {
             let memo = MEMO.with(|m| core::mem::replace(&mut *m.borrow_mut(), self.0.take()));
-            ACTIVE.with(|a| a.set(MEMO.with(|m| m.borrow().is_some())));
+            debug_assert_eq!(
+                self.1,
+                MEMO.with(|m| m.borrow().as_ref().is_some_and(|m| !m.lazy)),
+                "a memo is active exactly when it is in place and not lazy"
+            );
+            ACTIVE.with(|a| a.set(self.1));
             if let Some(mut memo) = memo {
                 // Newest first, as the table pops its entries.
                 while memo.guards.pop().is_some() {}
@@ -15847,8 +15877,7 @@ mod doc_memo {
                 switches,
             })
         });
-        ACTIVE.with(|a| a.set(true));
-        Scope(previous)
+        Scope(previous, ACTIVE.with(|a| a.replace(true)))
     }
 
     /// Set the run's memo aside until the answer is dropped (#8296): what is materialized
@@ -15856,8 +15885,7 @@ mod doc_memo {
     /// shipped route. The entries the memo registered stay in the embed table.
     pub(crate) fn suspend() -> Scope {
         let previous = MEMO.with(|m| m.borrow_mut().take());
-        ACTIVE.with(|a| a.set(false));
-        Scope(previous)
+        Scope(previous, ACTIVE.with(|a| a.replace(false)))
     }
 
     #[inline]
@@ -16703,6 +16731,75 @@ fn a_run_that_may_not_switch_stays_lazy_at_the_limit_8360() {
     }
     assert_eq!(i, N);
     assert!(!doc_memo::whole(), "the run materialized its root");
+}
+
+/// Every scope that ends inside a lazy memo's run leaves it inactive (#8410): one that set the
+/// memo aside ([`doc_memo::suspend`], an `eval_alone` leaf) and one that put a run of its own in
+/// place ([`doc_memo::enter`]). Each used to switch the memo back on, and every copy after it
+/// was registered in a table no state answered.
+#[cfg(all(test, feature = "std"))]
+#[test]
+fn a_scope_ending_inside_a_lazy_run_leaves_it_inactive_8410() {
+    use crate::json::JsonIndex;
+    const N: usize = 300;
+    let pairs: Vec<String> = (0..N).map(|i| format!("[{i},{}]", i + 1)).collect();
+    let text = format!("[{}]", pairs.join(","));
+    let index = JsonIndex::build(text.as_bytes());
+    let root = index.root(text.as_bytes());
+    let _scope = doc_memo::enter(root.document_token(), 1 + 3 * N, false);
+    embed_table::reset_peak();
+    let mut element = root.first_child();
+    let mut i = 0;
+    while let Some(c) = element {
+        if i == 100 {
+            drop(doc_memo::suspend());
+            assert!(!doc_memo::active(), "a suspended leaf switched the memo on");
+        }
+        if i == 200 {
+            let inner = doc_memo::enter(root.document_token(), 1 + 3 * N, false);
+            assert!(doc_memo::active(), "the inner run remembers");
+            drop(inner);
+            assert!(!doc_memo::active(), "an inner run switched the memo on");
+        }
+        let value = to_owned_cursor::<JqSemantics, _>(&c).expect("an element");
+        assert_eq!(value.to_json_jq_preserve(), format!("[{i},{}]", i + 1));
+        if i >= doc_memo::ENTRIES {
+            assert_eq!(doc_memo::entries(), 0, "an entry after element {i}");
+        }
+        element = c.next_sibling();
+        i += 1;
+    }
+    assert_eq!(i, N);
+    assert!(embed_table::peak() <= doc_memo::ENTRIES + 1);
+}
+
+/// A memo that went lazy stays inactive after a leaf that set it aside ends (#8410). An unpinned
+/// run (the library's) that copies 70 pairs goes lazy at the 65th; `(.[0] | to_entries)` runs as
+/// a leaf with the memo set aside (`doc_memo::suspend`), and its scope's drop switched the memo
+/// back on, so the 900 pairs copied after it were registered again and each copy scanned them.
+#[cfg(all(test, feature = "std"))]
+#[test]
+fn a_lazy_memo_stays_inactive_after_a_suspended_leaf_8410() {
+    use crate::json::JsonIndex;
+    let pairs: Vec<String> = (0..1000).map(|i| format!("[{i},{}]", i + 1)).collect();
+    let text = format!("[{}]", pairs.join(","));
+    let program = crate::jq::parse(
+        "def d($n): if $n <= 0 then . else d($n - 1) end; \
+         d(1) | [limit(70; .[])] as $a | (.[0] | to_entries) as $p | [limit(900; .[])] | length",
+    )
+    .expect("parses");
+    let index = JsonIndex::build(text.as_bytes());
+    embed_table::reset_peak();
+    let out = eval_with_cursor(&program, index.root(text.as_bytes()))
+        .collect_owned::<JqSemantics>()
+        .expect("answers");
+    let out: Vec<String> = out.iter().map(OwnedValue::to_json_jq_preserve).collect();
+    assert_eq!(out, ["900"]);
+    assert!(
+        embed_table::peak() <= doc_memo::ENTRIES + 1,
+        "the table held {} entries: the lazy memo registered again",
+        embed_table::peak()
+    );
 }
 
 /// The levels of a chain read inside a registered whole, in either order (#8289): each level is
