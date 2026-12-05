@@ -212,6 +212,10 @@ fn deep_dags_past_the_budget_run_shared_7946() -> Result<()> {
 
 /// The issue's recursions at depth 30, and a DAG under a program with a recursive `def`: the call
 /// machine runs these whole, so no bridge is reached; they still answer at once.
+///
+/// A regression guard, not a pin of this change: it passes before it too (#7946's review). It
+/// holds the issue's own programs to answering at once whatever the route, so a change that sent
+/// them back to the bridge would fail here.
 #[test]
 fn deep_recursions_answer_at_once_7946() -> Result<()> {
     let rows: &[Row] = &[
@@ -235,6 +239,13 @@ fn stages_over_a_shared_value_answer_as_jq_7946() -> Result<()> {
     let rows: &[Row] = &[
         (". as $x | 1", "1\n", "", 0),
         ("numbers", "", "", 0),
+        // Every type filter, run natively over a value (#7946's review).
+        (
+            "[.. | [(nulls|0), (booleans|1), (numbers|2), (strings|3), (arrays|4), (objects|5), (iterables|6), (scalars|7), (values|8)]] | unique",
+            "[[2,7,8],[3,7,8],[4,6,8],[5,6,8]]\n",
+            "",
+            0,
+        ),
         ("map_values(type)", "{\"b\":\"object\",\"a\":\"array\"}\n", "", 0),
         ("to_entries | map(.key)", "[\"b\",\"a\"]\n", "", 0),
         ("[paths] | length", "68\n", "", 0),
