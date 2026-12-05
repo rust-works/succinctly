@@ -184171,6 +184171,59 @@ mod tests {
         assert!(!is_alias_sensitive_assign(&expr));
     }
 
+    /// The memo [`write_shape_gate_is_not_exponential_in_def_nesting_2091`] depends on, over a
+    /// chain short enough for any stack: `f1`'s body walks `f0` twice and the second walk is
+    /// answered from the memo.
+    #[test]
+    fn write_shape_gate_answers_a_repeated_body_from_its_memo_2091() {
+        let filter = "def f0: .a = 1; def f1: f0|f0; def f2: f1|f1; f2";
+        assert!(is_alias_sensitive_assign(&parse(filter).expect("parses")));
+        let reshaping = filter.replacen("def f0: .a = 1;", "def f0: map(.);", 1);
+        assert!(!is_alias_sensitive_assign(
+            &parse(&reshaping).expect("parses")
+        ));
+    }
+
+    /// `def f0: .a = 1; def f1: f0|f0; ...; def f40: f39|f39; f40`: every level doubles the
+    /// expansions of the one below it (#2091).
+    fn def_doubling_chain_2091() -> String {
+        let mut filter = String::from("def f0: .a = 1;");
+        let mut prev = String::from("f0");
+        for i in 1..=40 {
+            filter.push_str(&format!(" def f{i}: {prev}|{prev};"));
+            prev = format!("f{i}");
+        }
+        filter.push(' ');
+        filter.push_str(&prev);
+        filter
+    }
+
+    /// Parses [`def_doubling_chain_2091`] and asks the write-shape gate about it, and about the
+    /// same chain with a reshaping leaf.
+    fn ask_the_write_shape_gate_over_the_doubling_chain_2091() {
+        let filter = def_doubling_chain_2091();
+        let expr = parse(&filter).expect("filter should parse");
+        // Every level is a pipe of writes, so the whole thing is one.
+        assert!(is_alias_sensitive_assign(&expr));
+
+        // The same shape with a reshaping leaf must be refused, and just as
+        // cheaply -- a `false` answer walks the same tree.
+        let reshaping = filter.replacen("def f0: .a = 1;", "def f0: map(.);", 1);
+        let expr = parse(&reshaping).expect("filter should parse");
+        assert!(!is_alias_sensitive_assign(&expr));
+    }
+
+    /// Runs `body` on a thread of its own with `stack` bytes of stack, as `name`.
+    fn on_a_stack_of_8015(stack: usize, name: &str, body: fn()) {
+        std::thread::Builder::new()
+            .name(name.to_owned())
+            .stack_size(stack)
+            .spawn(body)
+            .expect("spawn")
+            .join()
+            .expect("the body returns");
+    }
+
     /// **The walk must not be exponential.** `def f1: f0|f0; def f2: f1|f1;
     /// …` doubles the number of expansions per level, so without memoizing a
     /// body's answer the gate is `O(2^n)` in the nesting depth: 24 levels
@@ -184186,45 +184239,122 @@ mod tests {
     /// instrumentation for reasons that have nothing to do with the gate.
     /// 40 levels is ~10^12 expansions unmemoized — this test does not need a
     /// timing assertion to fail, it simply would not finish.
-    /// The memo the test below depends on, over a chain short enough for any stack: `f1`'s body
-    /// walks `f0` twice and the second walk is answered from the memo. The deep test is ignored
-    /// under `cfg(coverage)`, and this one keeps the memo's hit covered there.
+    ///
+    /// It checks running time, not stack depth, so it runs on a thread of 8 MiB (#8010, #8015).
+    /// On a test thread's default 2 MiB the walks of the 40 definitions left it about 3% to
+    /// spare, and the ARM64 Linux coverage shard overflowed on parser changes it has nothing to
+    /// do with. The stack the chain takes has a guard of its own,
+    /// [`the_def_doubling_chain_fits_its_stack_budget_8015`].
     #[test]
-    fn write_shape_gate_answers_a_repeated_body_from_its_memo_2091() {
-        let filter = "def f0: .a = 1; def f1: f0|f0; def f2: f1|f1; f2";
-        assert!(is_alias_sensitive_assign(&parse(filter).expect("parses")));
-        let reshaping = filter.replacen("def f0: .a = 1;", "def f0: map(.);", 1);
-        assert!(!is_alias_sensitive_assign(
-            &parse(&reshaping).expect("parses")
-        ));
+    fn write_shape_gate_is_not_exponential_in_def_nesting_2091() {
+        on_a_stack_of_8015(
+            8 << 20,
+            "the 40-deep def chain",
+            ask_the_write_shape_gate_over_the_doubling_chain_2091,
+        );
     }
 
+    /// The variable that has [`the_def_doubling_chain_fits_its_stack_budget_8015`] run as the
+    /// probe it spawns: the chain on a thread of that many bytes, and nothing else.
+    const STACK_PROBE_ENV_8015: &str = "SUCCINCTLY_TEST_DEF_CHAIN_STACK_BYTES";
+
+    /// The most stack a thread may need to parse [`def_doubling_chain_2091`] and ask the
+    /// write-shape gate about it, the thread's own start included (#8015).
+    ///
+    /// Measured on an M5 Max (aarch64-apple-darwin) as the smallest thread the chain runs on, at
+    /// macOS's 16 KiB granularity: 2,000 KiB in a debug build and in a `cargo llvm-cov` one alike
+    /// (#8015 measured 1,985 KiB there, on the 2,048 KiB a test thread has), and 416 KiB in a
+    /// release one. The ARM64 Linux coverage shard needed more than 2,048 KiB, by an amount no box
+    /// here can measure. The budget is about one and a half times the measurement: a frame that
+    /// grows by a few KiB on one of the walks that recurse once per definition is paid 40 times
+    /// over and still fits, as does a platform whose frames are somewhat larger, and one that
+    /// doubles does not.
+    const DEF_CHAIN_STACK_BUDGET_8015: usize = if cfg!(debug_assertions) {
+        3 << 20
+    } else {
+        640 << 10
+    };
+
+    /// **The stack the 40-deep def chain takes has a budget** (#8015). The walks after the parse
+    /// (the resolver, the def binder, the analyses, the clone and drop of the tree) recurse once
+    /// per definition, so a frame that grows on any of them is paid 40 times over here, and
+    /// [`write_shape_gate_is_not_exponential_in_def_nesting_2091`] used to be the only test to
+    /// see it, by overflowing a test thread's 2 MiB at random as other frames moved.
+    ///
+    /// A thread that overflows aborts the process, so the chain runs in a child: this test binary
+    /// again, as this test, with [`STACK_PROBE_ENV_8015`] naming the thread's size. It runs once
+    /// on [`DEF_CHAIN_STACK_BUDGET_8015`]; only when that overflows does the test search for the
+    /// stack the chain does need, for the failure message.
     #[test]
-    #[cfg_attr(
-        coverage,
-        ignore = "ARM64 Linux coverage frames put its 40-deep def chain past the 2 MiB test stack \
-                  (it needs ~1985 KiB in a coverage-instrumented aarch64 macOS build); it still runs \
-                  in the plain Test legs; see the stack-headroom follow-up linked from #7617"
-    )]
-    fn write_shape_gate_is_not_exponential_in_def_nesting_2091() {
-        let mut filter = String::from("def f0: .a = 1;");
-        let mut prev = String::from("f0");
-        for i in 1..=40 {
-            filter.push_str(&format!(" def f{i}: {prev}|{prev};"));
-            prev = format!("f{i}");
+    fn the_def_doubling_chain_fits_its_stack_budget_8015() {
+        if let Some(bytes) = std::env::var_os(STACK_PROBE_ENV_8015) {
+            let bytes: usize = bytes
+                .to_str()
+                .and_then(|bytes| bytes.parse().ok())
+                .expect("a count of bytes");
+            on_a_stack_of_8015(
+                bytes,
+                "the 40-deep def chain's probe",
+                ask_the_write_shape_gate_over_the_doubling_chain_2091,
+            );
+            return;
         }
-        filter.push(' ');
-        filter.push_str(&prev);
-
-        let expr = parse(&filter).expect("filter should parse");
-        // Every level is a pipe of writes, so the whole thing is one.
-        assert!(is_alias_sensitive_assign(&expr));
-
-        // The same shape with a reshaping leaf must be refused, and just as
-        // cheaply -- a `false` answer walks the same tree.
-        let reshaping = filter.replacen("def f0: .a = 1;", "def f0: map(.);", 1);
-        let expr = parse(&reshaping).expect("filter should parse");
-        assert!(!is_alias_sensitive_assign(&expr));
+        // libtest's names leave the crate out of the module's path. An `--exact` name that
+        // matches nothing runs no test and exits 0, so the child has to say it ran this one.
+        let module = module_path!();
+        let name = format!(
+            "{}::the_def_doubling_chain_fits_its_stack_budget_8015",
+            module.split_once("::").map_or(module, |(_, rest)| rest)
+        );
+        let me = std::env::current_exe().expect("the test binary");
+        let fits = |bytes: usize| -> bool {
+            let out = std::process::Command::new(&me)
+                .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+                .env(STACK_PROBE_ENV_8015, bytes.to_string())
+                .output()
+                .expect("spawn the probe");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if out.status.success() {
+                assert!(
+                    stdout.contains("running 1 test\n") && stdout.contains("1 passed;"),
+                    "the probe did not run exactly one test under the name {name}:\n{stdout}"
+                );
+                return true;
+            }
+            assert!(
+                stderr.contains("has overflowed its stack"),
+                "the probe on {bytes} bytes failed other than by overflowing its stack:\n\
+                 {stdout}\n{stderr}"
+            );
+            false
+        };
+        let budget = DEF_CHAIN_STACK_BUDGET_8015;
+        if fits(budget) {
+            return;
+        }
+        // Over budget: find the stack it does need, in 16 KiB steps (macOS's page), up to 64 MiB.
+        const STEP: usize = 16 * 1024;
+        let (mut short, mut enough) = (0, (64 << 20) / STEP);
+        assert!(
+            fits(enough * STEP),
+            "the 40-deep def chain does not run on 64 MiB of stack"
+        );
+        while enough - short > 1 {
+            let mid = (short + enough) / 2;
+            if fits(mid * STEP) {
+                enough = mid;
+            } else {
+                short = mid;
+            }
+        }
+        panic!(
+            "the 40-deep def chain needs {} KiB of stack, past its budget of {} KiB \
+             (DEF_CHAIN_STACK_BUDGET_8015): a frame on the walks after the parse has grown. \
+             Shrink it (#7069's out-of-line tails), or raise the budget with the new measurement",
+            enough * STEP / 1024,
+            budget / 1024
+        );
     }
 
     /// #2549: `wrap_fresh`'s `unreachable!` catch-all is closed by
