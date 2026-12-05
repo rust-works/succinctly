@@ -103,6 +103,15 @@ pub(super) enum Insn {
     JumpF(usize),
     /// Jump when the local slot holds a truthy value (`//`'s `found`).
     JumpIfSet(u16, usize),
+    /// `[v] -> [v]`, one of jq's type filters (`numbers`, `iterables`, ... : [`type_filter`])
+    /// over an owned `v`: `v` stays when its type is one of the [`kinds`] bits, and the
+    /// instruction backtracks otherwise. A node of the document jumps to the target, the
+    /// prelude's definition, which reads it as before.
+    Kinds(u8, usize),
+    /// `..` over an owned value (#7946's review): the value, and a fork point that hands out the
+    /// rest of its nodes in jq's order ([`super::Descent`]). A node of the document, or a run
+    /// whose register tracks a path, jumps to the target, the prelude's `recurse(.[]?)`.
+    Descend(usize),
     /// Set a local slot to a boolean.
     SetSlot(u16, bool),
     Backtrack,
@@ -263,6 +272,8 @@ impl Insn {
             | Self::InputLineNumber
             | Self::Fork(_)
             | Self::JumpIfSet(..)
+            | Self::Kinds(..)
+            | Self::Descend(_)
             | Self::SetSlot(..)
             | Self::Backtrack
             | Self::TryBegin(_)
@@ -317,6 +328,8 @@ pub(super) fn insn_name(insn: &Insn) -> &'static str {
         Insn::Jump(_) => "Jump",
         Insn::JumpF(_) => "JumpF",
         Insn::JumpIfSet(..) => "JumpIfSet",
+        Insn::Kinds(..) => "Kinds",
+        Insn::Descend(_) => "Descend",
         Insn::SetSlot(..) => "SetSlot",
         Insn::Backtrack => "Backtrack",
         Insn::TryBegin(_) => "TryBegin",
@@ -543,6 +556,51 @@ pub(super) enum FastPart {
     Text(Box<str>),
     /// The leaf's variable at this index.
     Var(usize),
+}
+
+/// The type bits of [`Insn::Kinds`], one per jq type.
+pub(super) mod kinds {
+    pub(in super::super) const NULL: u8 = 1;
+    pub(in super::super) const BOOLEAN: u8 = 1 << 1;
+    pub(in super::super) const NUMBER: u8 = 1 << 2;
+    pub(in super::super) const STRING: u8 = 1 << 3;
+    pub(in super::super) const ARRAY: u8 = 1 << 4;
+    pub(in super::super) const OBJECT: u8 = 1 << 5;
+    pub(in super::super) const SCALAR: u8 = NULL | BOOLEAN | NUMBER | STRING;
+    pub(in super::super) const ITERABLE: u8 = ARRAY | OBJECT;
+}
+
+/// The bit of `v`'s type ([`kinds`]).
+#[inline]
+pub(super) fn kind_bit(v: &OwnedValue) -> u8 {
+    match v.type_name() {
+        "null" => kinds::NULL,
+        "boolean" => kinds::BOOLEAN,
+        "number" => kinds::NUMBER,
+        "string" => kinds::STRING,
+        "array" => kinds::ARRAY,
+        _ => kinds::OBJECT,
+    }
+}
+
+/// The types jq's type filter `b` keeps (its definition in jq 1.7.1's `builtin.jq`: `numbers`
+/// is `select(type == "number")`, `nulls` `select(. == null)`, `values` `select(. != null)`,
+/// `iterables` and `scalars` `select` arrays and objects or neither), or `None` for any other
+/// builtin. `normals` and `finites` test the number itself, so they are not among them.
+fn type_filter(b: &Builtin) -> Option<u8> {
+    use Builtin as B;
+    Some(match b {
+        B::Nulls => kinds::NULL,
+        B::Values => !kinds::NULL & (kinds::SCALAR | kinds::ITERABLE),
+        B::Booleans => kinds::BOOLEAN,
+        B::Numbers => kinds::NUMBER,
+        B::Strings => kinds::STRING,
+        B::Arrays => kinds::ARRAY,
+        B::Objects => kinds::OBJECT,
+        B::Iterables => kinds::ITERABLE,
+        B::Scalars => kinds::SCALAR,
+        _ => return None,
+    })
 }
 
 /// The [`FastLeaf`] of leaf body `e`, whose free variables are `vars`, in `mode`.
@@ -2157,6 +2215,8 @@ impl<'e> Compiler<'_, 'e> {
             | Insn::Jump(t)
             | Insn::JumpF(t)
             | Insn::JumpIfSet(_, t)
+            | Insn::Kinds(_, t)
+            | Insn::Descend(t)
             | Insn::DestructureAlt(t)
             | Insn::TryBegin(Some(t)) => *t = here,
             other => unreachable!("patching {other:?}"),
@@ -2508,6 +2568,46 @@ impl<'e> Compiler<'_, 'e> {
     /// Whether [`Self::detach`] emits here: in a program with an extension, outside the prelude.
     fn detaches_here(&self) -> bool {
         self.extensions && !self.code.funcs[self.cur as usize].prelude
+    }
+
+    /// `b`, a type filter ([`type_filter`]): [`Insn::Kinds`] over an owned value, and the
+    /// prelude's `select(type == ...)` over a node of the document, whose read of the node is the
+    /// shipped evaluator's. jq's own definition of each is `select` of its type (`nulls` and
+    /// `values` compare `.` with `null`), which keeps or drops `.` and its path and raises nothing,
+    /// so over a value the answer is its type alone. The prelude spent two calls, a leaf and a
+    /// type name built as a string on each value, about 3,800 instructions, which made
+    /// `[.. | numbers]` over a shared value 2.8x the instructions of writing it out and walking
+    /// the text on the shipped route (#7946's review).
+    fn type_filter(&mut self, b: &'e Builtin) -> C {
+        let (Some(kinds), Some((name, args))) = (type_filter(b), prelude_call(b)) else {
+            // patchcov: coverage tolerate-line reason="unreachable: the caller matched a type filter"
+            return Err(String::from("not a type filter"));
+        };
+        let at = self.emit(Insn::Kinds(kinds, 0));
+        let kept = self.emit(Insn::Jump(0));
+        self.patch(at);
+        self.prelude_call(name, &args)?;
+        self.patch(kept);
+        Ok(())
+    }
+
+    /// `..` (and `recurse`): [`Insn::Descend`] over an owned value, and the prelude's
+    /// `recurse(.[]?)` over a node of the document or where the register can track a path. The
+    /// prelude ran a call, a fork point, an `EACH_OPT` and a backtrack for each node, which made
+    /// `[..] | length` over a shared value 1.15-1.4x the instructions of writing it out and
+    /// walking the text on the shipped route (#7946's review). Not in a pass that runs no native
+    /// leaf ([`Self::paths`]: its program can ask an identity a native walk does not keep), nor in
+    /// a program with an extension, whose values the shipped route positions.
+    fn descend(&mut self) -> C {
+        if self.code.mode != EvalTag::Jq || self.paths || self.extensions {
+            return self.prelude_call("_sp_recurse", &[]);
+        }
+        let at = self.emit(Insn::Descend(0));
+        let done = self.emit(Insn::Jump(0));
+        self.patch(at);
+        self.prelude_call("_sp_recurse", &[])?;
+        self.patch(done);
+        Ok(())
     }
 
     /// `e` as a [`Insn::Leaf`], its free variables resolved to slots.
@@ -3538,7 +3638,7 @@ impl<'e> Compiler<'_, 'e> {
                 self.prelude_call("_sp_repeat", &[g])?;
                 self.owned_top = self.detaches_here();
             }
-            Expr::RecursiveDescent => self.prelude_call("_sp_recurse", &[])?,
+            Expr::RecursiveDescent => self.descend()?,
             // `def range($x): range(0; $x)` and the bytecoded `range/2`.
             Expr::Range {
                 from,
@@ -3661,6 +3761,17 @@ impl<'e> Compiler<'_, 'e> {
             {
                 self.leaf_over(map_as_collect(f), &[])?;
             }
+            // A type filter over an owned value, natively (#7946's review); a node of the
+            // document still runs the prelude's definition.
+            Expr::Builtin(b)
+                if self.code.mode == EvalTag::Jq
+                    && type_filter(b).is_some()
+                    && !self.detaches_here() =>
+            {
+                self.type_filter(b)?;
+            }
+            // `recurse`, which is `..` (#7946's review).
+            Expr::Builtin(Builtin::Recurse) => self.descend()?,
             Expr::Builtin(b) => match prelude_call(b) {
                 Some((name, args)) => {
                     let detached = detaches(b, &args) && self.detaches_here();

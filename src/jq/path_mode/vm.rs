@@ -1207,6 +1207,8 @@ enum Kind<V = OwnedValue> {
     },
     /// `paths` over a value (#8357): the next path of the walk, found when resumed.
     Paths { walk: Box<PathWalk>, resume: usize },
+    /// `..` over a value (#7946's review): the next node of the walk, found when resumed.
+    Descend { walk: Box<Descent>, resume: usize },
     /// `DESTRUCTURE_ALT`: an error that reaches it, wrapped or not, resumes the next
     /// alternative at the address, the error dropped; a backtrack with no error passes it.
     Alt(usize),
@@ -1660,6 +1662,38 @@ impl LeafView<'_> {
                 _ => OwnedValue::Null,
             },
         }
+    }
+}
+
+/// `..` over a value, one node at a time after the value itself (#7946's review): jq's
+/// `recurse(.[]?)`, every node below the input in pre-order, each container's elements in the
+/// order `EACH` visits them ([`element`]), so what it hands out is what the prelude's walk handed
+/// out, the same handles. It holds the containers it has entered, so a consumer that stops early
+/// stops the walk, and a value nested past the native stack is walked on the heap.
+pub(super) struct Descent {
+    /// The containers entered, each with the index of its next element; none is left with no
+    /// element to visit.
+    stack: Vec<(OwnedValue, usize)>,
+}
+
+impl Descent {
+    /// Whether another node remains.
+    fn more(&self) -> bool {
+        !self.stack.is_empty()
+    }
+
+    /// The next node, entering it when it has elements of its own.
+    fn next(&mut self) -> Option<OwnedValue> {
+        let (container, next) = self.stack.last_mut()?;
+        let node = element(container, *next);
+        *next += 1;
+        if *next >= length(container) {
+            self.stack.pop();
+        }
+        if length(&node) > 0 {
+            self.stack.push((node.clone(), 0));
+        }
+        Some(node)
     }
 }
 
@@ -3205,6 +3239,30 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                     return Ok(Flow::Next(*t));
                 }
             }
+            Insn::Descend(t) => {
+                if self.reg.tracking() || self.data.top().as_owned().is_none() {
+                    return Ok(Flow::Next(*t));
+                }
+                let v = self.pop_owned()?;
+                if length(&v) > 0 {
+                    let walk = Box::new(Descent {
+                        stack: alloc::vec![(v.clone(), 0)],
+                    });
+                    self.fork(Kind::Descend {
+                        walk,
+                        resume: pc + 1,
+                    })?;
+                }
+                self.push_owned(v)?;
+            }
+            Insn::Kinds(kinds, t) => match self.data.top().as_owned() {
+                Some(v) => {
+                    if compile::kind_bit(v) & kinds == 0 {
+                        return Ok(Flow::Back);
+                    }
+                }
+                None => return Ok(Flow::Next(*t)),
+            },
             Insn::SetSlot(s, b) => *self.slot(0, *s) = Slot::Val(V::owned(OwnedValue::Bool(*b))),
             Insn::Backtrack => return Ok(Flow::Back),
             Insn::TryBegin(h) => {
@@ -4821,7 +4879,8 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                     | Kind::Inputs(_)
                     | Kind::Values { .. }
                     | Kind::TrackedValues { .. }
-                    | Kind::Paths { .. },
+                    | Kind::Paths { .. }
+                    | Kind::Descend { .. },
                     None,
                 ) => break,
                 (_, None) => {}
@@ -5246,6 +5305,18 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                         }
                     }
                 }
+                Kind::Descend { mut walk, resume } => {
+                    if err.is_none() {
+                        self.check_clock()?;
+                        if let Some(node) = walk.next() {
+                            if walk.more() {
+                                self.fork(Kind::Descend { walk, resume })?;
+                            }
+                            self.push_owned(node)?;
+                            return Ok(Some(resume));
+                        }
+                    }
+                }
             }
         }
     }
@@ -5561,6 +5632,23 @@ fn decide_if(program: &Expr, mode: EvalTag, wanted: bool) -> Option<Compiled> {
         CallMachineEvent::Declined
     });
     code.map(|code| Compiled {
+        code,
+        keys: hands_out_keys(program),
+        spare: core::cell::Cell::default(),
+        doc_spare: core::cell::Cell::default(),
+    })
+}
+
+/// The machine's code for `program` as a program of its own over a value, outside the router's
+/// rule (#7946): for the re-index bridge's shared values ([`super::shared_value_code`]). Nothing
+/// is noted, since no route was decided: the program's route is the shipped evaluator's.
+#[cold]
+#[inline(never)]
+pub(super) fn compile_for_value(program: &Expr) -> Option<Compiled> {
+    let code = with_prelude(|prelude| {
+        compile::compile(&Interp::in_mode(prelude, EvalTag::Jq), program).ok()
+    })?;
+    Some(Compiled {
         code,
         keys: hands_out_keys(program),
         spare: core::cell::Cell::default(),

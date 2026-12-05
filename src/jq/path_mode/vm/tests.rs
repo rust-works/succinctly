@@ -10,7 +10,7 @@ use alloc::collections::BTreeSet;
 use proptest::prelude::*;
 
 /// Every instruction, by [`compile::insn_name`].
-const INSTRUCTIONS: [&str; 57] = [
+const INSTRUCTIONS: [&str; 59] = [
     "Dup",
     "DupN",
     "Pop",
@@ -26,6 +26,10 @@ const INSTRUCTIONS: [&str; 57] = [
     "Jump",
     "JumpF",
     "JumpIfSet",
+    // jq's type filters over a value (#7946's review).
+    "Kinds",
+    // `..` over a value (#7946's review).
+    "Descend",
     "SetSlot",
     "Backtrack",
     "TryBegin",
@@ -79,6 +83,47 @@ const INSTRUCTION_ROWS: &[(&str, &[&str])] = &[
     (
         "def k: key; def r($n): if $n <= 0 then . else r($n - 1) end; 5 as $x | [label $l | r(1) | $x]",
         &["[5]"],
+    ),
+    // Every type filter over every kind of value, natively: `Kinds` (#7946's review).
+    (
+        r#"def r($n): if $n <= 0 then . else r($n - 1) end; [null, true, false, 1, 1.5, nan, "a", [], {}, [1], {"a":null}] | r(1) | [.[] | nulls], [.[] | values], [.[] | booleans], [.[] | numbers], [.[] | strings], [.[] | arrays], [.[] | objects], [.[] | iterables], [.[] | scalars]"#,
+        &[
+            "[null]",
+            r#"[true,false,1,1.5,null,"a",[],{},[1],{"a":null}]"#,
+            "[true,false]",
+            "[1,1.5,null]",
+            r#"["a"]"#,
+            "[[],[1]]",
+            r#"[{},{"a":null}]"#,
+            r#"[[],{},[1],{"a":null}]"#,
+            r#"[null,true,false,1,1.5,null,"a"]"#,
+        ],
+    ),
+    // `..` and `recurse` over a value, natively: `Descend` (#7946's review); an early stop, and
+    // `path(..)`, which tracks the register and so runs the prelude's walk.
+    (
+        r#"def r($n): if $n <= 0 then . else r($n - 1) end; [{"a":[1,{"b":null}],"c":"x"}, [], {}, 2] | r(1) | [..], [recurse], first(..), [limit(3; ..)], [path(..)], [.. | numbers], ([..] | length), (null | [..]), ([[[1]]] | [.. | length])"#,
+        &[
+            r#"[[{"a":[1,{"b":null}],"c":"x"},[],{},2],{"a":[1,{"b":null}],"c":"x"},[1,{"b":null}],1,{"b":null},null,"x",[],{},2]"#,
+            r#"[[{"a":[1,{"b":null}],"c":"x"},[],{},2],{"a":[1,{"b":null}],"c":"x"},[1,{"b":null}],1,{"b":null},null,"x",[],{},2]"#,
+            r#"[{"a":[1,{"b":null}],"c":"x"},[],{},2]"#,
+            r#"[[{"a":[1,{"b":null}],"c":"x"},[],{},2],{"a":[1,{"b":null}],"c":"x"},[1,{"b":null}]]"#,
+            r#"[[],[0],[0,"a"],[0,"a",0],[0,"a",1],[0,"a",1,"b"],[0,"c"],[1],[2],[3]]"#,
+            "[1,2]",
+            "10",
+            "[null]",
+            "[1,1,1,1]",
+        ],
+    ),
+    // The type filters under a path expression, where each keeps the path.
+    (
+        r#"def r($n): if $n <= 0 then . else r($n - 1) end; [{"a":[1,"x",null]}] | r(1) | [paths(numbers)], [path(.. | strings)], [path(..|nulls)], (.[0].a[] |= (numbers |= . + 1))"#,
+        &[
+            r#"[[0,"a",0]]"#,
+            r#"[[0,"a",1]]"#,
+            r#"[[0,"a",2]]"#,
+            r#"[{"a":[2,"x",null]}]"#,
+        ],
     ),
     // `|=` compiled in place (#8248): `ChainPaths` takes a static chain's paths, `GetPath` reads
     // each path's value.
