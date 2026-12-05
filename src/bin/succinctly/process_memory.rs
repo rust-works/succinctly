@@ -4,12 +4,13 @@
 //!
 //! **What is read.** On Linux the resident set, the second field of `/proc/self/statm` times the
 //! page size, read with `pread` on a descriptor opened once. On macOS the physical footprint
-//! (`proc_pid_rusage`'s `ri_phys_footprint`), the figure the kernel's memory-pressure limits act
-//! on, or the resident size where that is more: the footprint keeps pages the system has
+//! (`TASK_VM_INFO`'s `phys_footprint`), the figure the kernel's memory-pressure limits act on,
+//! plus the pages marked reusable (its `reusable`): the footprint keeps pages the system has
 //! compressed, so a run that has pushed its own memory into the compressor is not read as having
-//! shrunk, and the resident size keeps reused pages the footprint does not count again
-//! ([`apple::footprint`]). Elsewhere nothing is read, so no probe is installed and the machine
-//! keeps the shipped output bound.
+//! shrunk, and the reusable pages are those it drops when an allocator marks them
+//! `MADV_FREE_REUSABLE`, and does not count again if they are written without
+//! `MADV_FREE_REUSE` ([`apple::footprint`], #8130). Elsewhere nothing is read, so no probe is
+//! installed and the machine keeps the shipped output bound.
 //!
 //! **The limit**, computed once per process ([`limit`]), when a run of the machine first samples
 //! (`jq_runner::call_machine` installs it lazily), so a run that ends sooner reads none of this:
@@ -31,7 +32,7 @@
 //!   out of the room by then, so under a cap of C with little else mapped the limit comes to about
 //!   3/16 of C over the resident set then.
 
-#![allow(unsafe_code)] // `sysconf`, `sysctlbyname` and `proc_pid_rusage`, each writing only into a local
+#![allow(unsafe_code)] // `sysconf`, `sysctlbyname` and `task_info`, each writing only into a local
 
 /// The bytes the process holds now, or `None` where they cannot be read.
 pub fn resident() -> Option<usize> {
@@ -364,29 +365,109 @@ mod linux {
 
 #[cfg(target_vendor = "apple")]
 mod apple {
-    /// The physical footprint (`proc_pid_rusage`'s `ri_phys_footprint`), or the resident size
-    /// where that is more, one system call. The footprint keeps compressed pages; the resident
-    /// size keeps the pages of blocks the allocator freed, marked reusable and then reused, which
-    /// the footprint was seen not to count again: a document after one refused at the limit grew
-    /// to 458 MiB resident while every footprint it read stayed under a 256 MiB limit (#8064's
-    /// third review). It also counts the blocks a document freed and the allocator kept, so a
-    /// document after one that came close to the limit can be refused at its start (#8064's
-    /// fourth review, `docs/compliance/jq/limitations.md`).
-    pub(super) fn footprint() -> Option<usize> {
-        // SAFETY: `rusage_info_v2` is plain integers, for which all zeros is a value.
-        let mut info: libc::rusage_info_v2 = unsafe { core::mem::zeroed() };
-        // SAFETY: `RUSAGE_INFO_V2` writes a `rusage_info_v2` into the buffer it is given.
+    /// `<mach/task_info.h>`'s `TASK_VM_INFO` flavor.
+    const TASK_VM_INFO: libc::task_flavor_t = 22;
+
+    extern "C" {
+        /// The task's own port (`<mach/mach_init.h>`'s `mach_task_self()` reads this variable;
+        /// `libc`'s function for it is deprecated in favour of the `mach2` crate).
+        static mach_task_self_: libc::mach_port_t;
+    }
+
+    /// `<mach/task_info.h>`'s `task_vm_info` up to `phys_footprint`, its first revision
+    /// (`TASK_VM_INFO_REV1_COUNT`, 38 words): the kernel fills as much of the structure as the
+    /// count it is given asks for. Every field is a `mach_vm_size_t` but `region_count` and
+    /// `page_size`, so the header's `#pragma pack(4)` places nothing differently from `repr(C)`.
+    #[repr(C)]
+    #[derive(Default)]
+    #[allow(dead_code)] // the fields before `phys_footprint` are read only to place it
+    pub(super) struct TaskVmInfo {
+        virtual_size: u64,
+        region_count: i32,
+        page_size: i32,
+        resident_size: u64,
+        resident_size_peak: u64,
+        device: u64,
+        device_peak: u64,
+        internal: u64,
+        internal_peak: u64,
+        external: u64,
+        external_peak: u64,
+        pub(super) reusable: u64,
+        reusable_peak: u64,
+        purgeable_volatile_pmap: u64,
+        purgeable_volatile_resident: u64,
+        purgeable_volatile_virtual: u64,
+        compressed: u64,
+        compressed_peak: u64,
+        compressed_lifetime: u64,
+        pub(super) phys_footprint: u64,
+    }
+
+    /// `task_info(TASK_VM_INFO)` of this task, one system call, or `None` when it fails.
+    pub(super) fn vm_info() -> Option<TaskVmInfo> {
+        let mut info = TaskVmInfo::default();
+        let mut count = (core::mem::size_of::<TaskVmInfo>()
+            / core::mem::size_of::<libc::natural_t>())
+            as libc::mach_msg_type_number_t;
+        // SAFETY: a variable libSystem sets before `main` and never changes.
+        let task = unsafe { mach_task_self_ };
+        // SAFETY: `TASK_VM_INFO` writes at most `count` words of a `task_vm_info` into `info`,
+        // which is that long and laid out as the header's structure.
         let read = unsafe {
-            libc::proc_pid_rusage(
-                libc::getpid(),
-                libc::RUSAGE_INFO_V2,
+            libc::task_info(
+                task,
+                TASK_VM_INFO,
                 core::ptr::addr_of_mut!(info).cast(),
+                &mut count,
             )
         };
-        if read != 0 {
-            return None;
-        }
-        usize::try_from(info.ri_phys_footprint.max(info.ri_resident_size)).ok()
+        (read == libc::KERN_SUCCESS).then_some(info)
+    }
+
+    /// The figure [`footprint`] reads from a `TASK_VM_INFO`: the physical footprint plus the
+    /// pages marked reusable.
+    pub(super) fn held(info: &TaskVmInfo) -> u64 {
+        info.phys_footprint.saturating_add(info.reusable)
+    }
+
+    /// The physical footprint plus the pages marked reusable, from one `task_info(TASK_VM_INFO)`
+    /// (#8130).
+    ///
+    /// The footprint is the figure the kernel's memory-pressure limits act on, and it keeps the
+    /// pages the system has compressed. It drops a page an allocator marks `MADV_FREE_REUSABLE`
+    /// (moving it to `reusable`), and a page written again without `MADV_FREE_REUSE` stays there:
+    /// it holds data, but the footprint does not count it, `footprint(1)` lists it as
+    /// "Reclaimable" and `vmmap` as resident but not dirty. On an Apple M5 Max (macOS 26.5.2), a
+    /// 256 MiB mapping marked reusable and written again read a footprint of 1.1 MiB, a resident
+    /// size of 257 MiB and 256 MiB reusable. Adding `reusable` counts those pages; it also counts
+    /// pages an allocator marked reusable and has not handed out again, as the resident size did.
+    ///
+    /// Until #8130 the probe read the larger of `proc_pid_rusage`'s footprint and resident size,
+    /// after a document that reused the blocks of one refused at a 256 MiB limit was seen at
+    /// 458-488 MiB resident while every footprint it read stayed under the limit, in 2 of 4 runs
+    /// (#8064's third review). That miss did not reproduce in 24 runs of the binary it was seen
+    /// on nor in 8 of main with a footprint-only probe (macOS 26.5.2): the resident size stayed
+    /// within 3.2 MiB of the footprint throughout, the clean shared pages (`__TEXT`, the dyld
+    /// shared cache) the footprint leaves out and the resident size counts, which made the
+    /// larger of the two refuse about 3 MiB early. macOS's allocator was not seen marking freed
+    /// blocks reusable in any pattern tried (at most 2.4 MiB), so the pages that miss came from
+    /// were most likely ones it marked under memory pressure. Neither figure tells apart a
+    /// reusable page in use from one that is not; this one is also right when some pages are
+    /// compressed and others reused at once, where the larger of the two counted one kind only.
+    ///
+    /// Two things this reading cannot see. Pages moved to a new address (`mach_vm_remap`) are in
+    /// no page table until touched, and both the footprint and the resident size leave them out
+    /// until then; the binary's allocator touches them again (`MADV_WILLNEED`, `large_alloc`).
+    /// And inspecting the process with `vmmap` or `footprint` takes a corpse of it, which shares
+    /// its memory, and `MADV_FREE_REUSABLE` does nothing to shared pages: a run inspected before
+    /// a miss does not miss, so a capture taken to look for one has to be taken at it.
+    ///
+    /// It also counts the blocks a document freed and the allocator kept, so a document after
+    /// one that came close to the limit can be refused at its start (#8064's fourth review,
+    /// `docs/compliance/jq/limitations.md`).
+    pub(super) fn footprint() -> Option<usize> {
+        usize::try_from(held(&vm_info()?)).ok()
     }
 }
 
@@ -787,6 +868,119 @@ mod tests {
         assert!(limit > 0, "{limit}");
         if let Some(physical) = physical() {
             assert!(limit <= physical / 2, "{limit} of {physical}");
+        }
+    }
+
+    /// The macOS figure adds the reusable pages to the footprint, saturating.
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn the_macos_figure_is_the_footprint_plus_the_reusable_pages_8130() {
+        let mut info = apple::TaskVmInfo::default();
+        assert_eq!(apple::held(&info), 0);
+        info.phys_footprint = 300 << 20;
+        info.reusable = 64 << 20;
+        assert_eq!(apple::held(&info), 364 << 20);
+        info.reusable = u64::MAX;
+        assert_eq!(apple::held(&info), u64::MAX);
+    }
+
+    /// On macOS a page marked `MADV_FREE_REUSABLE` and written again without `MADV_FREE_REUSE`
+    /// leaves the footprint but holds data (#8130): the probe still counts a 64 MiB mapping
+    /// touched, marked reusable and touched again, and never reads less than the footprint.
+    /// Run in a process of its own (this test binary, re-run for this one test), where no other
+    /// test allocates or frees meanwhile. Under memory pressure the kernel may compress the
+    /// pages, which the footprint keeps, or reclaim the reusable ones, which the second touch
+    /// faults back as ordinary pages the footprint counts: the probe counts the mapping either
+    /// way, and that the footprint alone missed it is asserted only when the pages stayed
+    /// reusable.
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn the_macos_probe_counts_reused_reusable_pages_8130() {
+        const CHILD: &str = "PROCESS_MEMORY_REUSABLE_CHILD_8130";
+        if std::env::var_os(CHILD).is_none() {
+            // The test's path is taken from the module's, so it follows the module if that moves
+            // (libtest's names leave the crate out); an `--exact` name that matches nothing runs
+            // no test and exits 0, so the child has to say it ran one.
+            let module = module_path!();
+            let name = format!(
+                "{}::the_macos_probe_counts_reused_reusable_pages_8130",
+                module.split_once("::").map_or(module, |(_, rest)| rest)
+            );
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success(),
+                "{text}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                text.contains("running 1 test\n") && text.contains("test result: ok. 1 passed;"),
+                "the child did not run exactly one test under the name {name}:\n{text}"
+            );
+            return;
+        }
+        const LEN: usize = 64 << 20;
+        // What else the process may allocate or free between two reads.
+        const SLACK: u64 = 4 << 20;
+        let read = || apple::vm_info().expect("task_info(TASK_VM_INFO)");
+        let touch = |at: *mut u8| {
+            for offset in (0..LEN).step_by(4096) {
+                // SAFETY: within the mapping made below, which is `LEN` bytes, readable and
+                // writable.
+                unsafe { at.add(offset).write_volatile(1) };
+            }
+        };
+        let before = read();
+        // SAFETY: a fresh private anonymous mapping, used only here and unmapped below.
+        let at = unsafe {
+            libc::mmap(
+                core::ptr::null_mut(),
+                LEN,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(at, libc::MAP_FAILED);
+        let at = at.cast::<u8>();
+        touch(at);
+        let touched = read();
+        // SAFETY: advice on the whole mapping made above; it is written again before it is read.
+        let advised = unsafe { libc::madvise(at.cast(), LEN, libc::MADV_FREE_REUSABLE) };
+        assert_eq!(advised, 0);
+        touch(at);
+        let retouched = read();
+        let probe = resident().expect("a probe on macOS") as u64;
+        // SAFETY: the mapping made above, no longer used.
+        unsafe { libc::munmap(at.cast(), LEN) };
+        for info in [&before, &touched, &retouched] {
+            assert!(apple::held(info) >= info.phys_footprint);
+        }
+        let grown =
+            |info: &apple::TaskVmInfo| apple::held(info).saturating_sub(apple::held(&before));
+        assert!(
+            grown(&touched) + SLACK >= LEN as u64,
+            "touched: {}",
+            grown(&touched)
+        );
+        assert!(
+            grown(&retouched) + SLACK >= LEN as u64,
+            "retouched: {}",
+            grown(&retouched)
+        );
+        assert!(probe + SLACK >= apple::held(&retouched), "{probe}");
+        if retouched.reusable >= before.reusable + LEN as u64 - SLACK {
+            assert!(
+                retouched.phys_footprint < before.phys_footprint + SLACK,
+                "{} {}",
+                retouched.phys_footprint,
+                before.phys_footprint
+            );
         }
     }
 }
