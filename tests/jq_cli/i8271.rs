@@ -250,6 +250,36 @@ const ROWS: &[Row] = &[
         two: ("[]\n", "jq: error (at <stdin>:1) (not a string): {\"__jq\":0}\n", 5),
         n_input: ("[]\n", "", 0),
     },
+    // A `$m` under a bare parameter `m` is not the parameter: a bare parameter binds no `$m`, so
+    // the `$m` raised comes from outside the def.
+    Row {
+        input: r#"[{"__jq":0}]"#,
+        program: r#".[0] as $m | def f(m): error($m); [first(.[] | f("x"))]"#,
+        one: ("[]\n", "", 0),
+        two: ("[]\n", "jq: error (at <stdin>:1) (not a string): {\"__jq\":0}\n", 5),
+        n_input: ("[]\n", "", 0),
+    },
+    Row {
+        input: r#"[[{"__jq":0}]]"#,
+        program: r#".[] as [$m] | def f(m): error($m); [first(f("x"))]"#,
+        one: ("[]\n", "", 0),
+        two: ("[]\n", "jq: error (at <stdin>:1) (not a string): {\"__jq\":0}\n", 5),
+        n_input: ("[]\n", "", 0),
+    },
+    Row {
+        input: r#"[{"__jq":0}]"#,
+        program: r#"def outer($m): def f(m): error($m); [first(f("x"))]; outer(.[0])"#,
+        one: ("[]\n", "", 0),
+        two: ("[]\n", "jq: error (at <stdin>:1) (not a string): {\"__jq\":0}\n", 5),
+        n_input: ("[]\n", "", 0),
+    },
+    Row {
+        input: r#"[{"__jq":0}]"#,
+        program: r#"reduce .[] as $m (null; def f(m): error($m); [first(f("x"))])"#,
+        one: ("[]\n", "", 0),
+        two: ("[]\n", "jq: error (at <stdin>:1) (not a string): {\"__jq\":0}\n", 5),
+        n_input: ("[]\n", "", 0),
+    },
 ];
 
 fn check(args: &[&str], input: &str, answer: Answer) -> Result<()> {

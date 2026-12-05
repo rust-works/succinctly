@@ -3587,6 +3587,11 @@ fn route_takes_programs_that_raise_a_computed_value_into_a_label_8271() {
         r#"def f(m): def m: .; error(m); [first(.[] | f("x"))]"#,
         r#"def f(m): def g(m): error(m); g(.); [first(.[] | f("x"))]"#,
         r#"def f($m): [.[] as $m | error($m)]; [first(f("x"))]"#,
+        // A `$m` under a bare parameter `m` comes from outside the def (#8271 re-review 3).
+        r#".[0] as $m | def f(m): error($m); [first(.[] | f("x"))]"#,
+        r#".[] as [$m] | def f(m): error($m); [first(f("x"))]"#,
+        r#"def outer($m): def f(m): error($m); [first(f("x"))]; outer(.[0])"#,
+        r#"reduce .[] as $m (null; def f(m): error($m); [first(f("x"))])"#,
         // `ltrimstr` hands a non-string input back unchanged, and `null + x` is `x`.
         r#"first(error(.a | ltrimstr("x")))"#,
         "first(error(null + .a))",
@@ -3632,6 +3637,8 @@ fn route_takes_programs_that_raise_a_computed_value_into_a_label_8271() {
         r#"def assert(c; $m): if c then . else error($m) end; first(.[] | assert(.id == 5; "bad"))"#,
         r#"def die($m): error($m); [limit(2; .[] | if .id < 0 then die("neg \(.id)") else . end)]"#,
         "def die: error(.); first(.[]) | die",
+        r#"def f($m): error(m); [first(.[] | f("x"))]"#,
+        r#"def f(m): error(m); [first(.[] | f("x"))]"#,
         // The everyday shapes the #8271 review measured (peak RSS on the interpreter).
         r#"first(.[] | select(.id == 5)) // error("no id " + "5")"#,
         r#"with_entries(if .value == null then error(.key + " is null") else . end)"#,

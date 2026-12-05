@@ -2679,9 +2679,13 @@ impl DefFact {
             false
         });
         let param_of = |payload: Option<&Expr>| -> Option<usize> {
-            let named = match payload.map(super::eval::unwrap_paren) {
-                Some(Expr::Var(var)) => var.trim_start_matches('$'),
-                Some(Expr::FuncCall { name, args, .. }) if args.is_empty() => name.as_str(),
+            // `$m` is bound only by a `$m` parameter (a bare `m` binds no `$m`, so a `$m` under
+            // `def f(m)` comes from outside the def); `m` names either kind.
+            let (named, var) = match payload.map(super::eval::unwrap_paren) {
+                Some(Expr::Var(var)) => (var.trim_start_matches('$'), true),
+                Some(Expr::FuncCall { name, args, .. }) if args.is_empty() => {
+                    (name.as_str(), false)
+                }
                 _ => return None,
             };
             if rebound.iter().any(|r| r.trim_start_matches('$') == named) {
@@ -2689,7 +2693,7 @@ impl DefFact {
             }
             params
                 .iter()
-                .position(|p| p.name().trim_start_matches('$') == named)
+                .position(|p| p.name().trim_start_matches('$') == named && (!var || p.is_dollar()))
         };
         let mut fact = Self {
             name: name.to_string(),
