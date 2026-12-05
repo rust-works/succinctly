@@ -49562,7 +49562,7 @@ fn through_slice<E: From<EvalError>>(
             let OwnedValue::Array(items) = sub else {
                 return Err(EvalError::slice_assign_non_array().into());
             };
-            arr.make_vec().splice(range, items);
+            splice_into_slice(arr, range, items);
             // Always `true` past this point, even when `!terminal_write`
             // and `wrote` was `false`: `root` here is already a real Array
             // (this arm only matches an existing one, never a freshly
@@ -103450,7 +103450,7 @@ fn set_value_at_path_impl<S: EvalSemantics, const YQ_SETPATH: bool>(
             else {
                 return Err(EvalError::slice_assign_non_array());
             };
-            arr.make_vec().splice(range, items);
+            splice_into_slice(&mut arr, range, items);
             Ok(OwnedValue::Array(arr))
         }
         // #3506: jq's `setpath` finds a subarray-search key where it wanted an
@@ -103462,6 +103462,40 @@ fn set_value_at_path_impl<S: EvalSemantics, const YQ_SETPATH: bool>(
         // null, booleans and arrays index nothing, in any container.
         _ => Err(EvalError::cannot_index(value.type_name(), key)),
     }
+}
+
+/// Write `items` over `range` of `arr`, as jq's `jv_set` does for a slice key: it moves the
+/// elements past the slice, cuts a shrinking array with `jv_array_slice`, and writes the new
+/// elements in place, each move and write through `jv_array_set`, which copies a shared array
+/// first. Two splices write nothing, and keep what jq keeps (#8380):
+/// - an empty slice given an empty array: jq hands back the array it was given, so
+///   `[nan] as $a | $a | (.[0:0] = []) == $a` is `true` by `jv_equal`'s identity check, although
+///   `nan == nan` is not;
+/// - the tail from `start > 0` to the end given an empty array: nothing moves, and jq answers
+///   `jv_array_slice(t, 0, start)`, a view on the same storage, so
+///   `[nan,1] as $a | ($a | .[1:] = []) == $a[0:1]` is `true`. `ArrayOf::cut` is that slice: a
+///   view of a shared array (a copy from 65,536 elements in, as jq's), or the array narrowed in
+///   place when nothing else holds it.
+///
+/// Every other splice writes, and leaves a new array, as before: `.[1:2] = []` over three elements
+/// moves one (`false` against `$a[0:2]`), `.[0:] = []` is a fresh `[]`, and `(.[0:1] = $a) == $a`
+/// is `false` (#8310).
+///
+/// Every slice write into an existing array splices here: an assignment's update, `setpath`, and
+/// a deletion through a slice (`del(.[1:][0])`, `delpaths([[{"start":0,"end":0},0]])`), which jq
+/// writes back with the same `jv_set`. Deleting the slice itself is `jv_dels`, which builds a new
+/// array whatever it removes, and does not come here.
+fn splice_into_slice(arr: &mut ArrayVec, range: core::ops::Range<usize>, items: ArrayVec) {
+    if items.is_empty() {
+        if range.is_empty() {
+            return;
+        }
+        if range.start > 0 && range.end == arr.len() {
+            arr.cut(0..range.start);
+            return;
+        }
+    }
+    arr.make_vec().splice(range, items);
 }
 
 /// Copy every anchor's post-write value into each alias slot that was still
@@ -103974,7 +104008,7 @@ fn delete_paths_under<S: EvalSemantics>(
                 let OwnedValue::Array(items) = delete_paths_sorted::<S>(sub, paths, start)? else {
                     unreachable!("deleting from an array yields an array")
                 };
-                arr.make_vec().splice(range, items);
+                splice_into_slice(&mut arr, range, items);
                 Ok(OwnedValue::Array(arr))
             }
             OwnedValue::Int(_) | OwnedValue::Float(_) | OwnedValue::NumberLiteral(..) => {
@@ -105780,7 +105814,7 @@ fn delete_trie_array(
                     else {
                         unreachable!("deleting from an array yields an array")
                     };
-                    arr.make_vec().splice(range, items);
+                    splice_into_slice(arr, range, items);
                 }
             }
         }
