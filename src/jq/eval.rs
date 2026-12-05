@@ -21772,7 +21772,7 @@ fn is_negative_zero_int_literal(value: &OwnedValue) -> bool {
 /// itself because that also feeds ordering (`arith_compare`), `%` and
 /// `range`, which are correct as they stand and read the literal as `Int(0)`
 /// on purpose: jq's `%` casts to `intmax_t`, so `-0` must not reach it.
-fn signed_number_repr<S: EvalSemantics>(value: &OwnedValue) -> Option<NumberRepr> {
+pub(crate) fn signed_number_repr<S: EvalSemantics>(value: &OwnedValue) -> Option<NumberRepr> {
     if S::TAG != EvalTag::Yq {
         division_number_repr(value)
     } else {

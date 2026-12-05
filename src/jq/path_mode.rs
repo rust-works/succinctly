@@ -65,9 +65,10 @@ use super::eval::{
     apply_compare_op, arith_combine, arith_negate, compare_values, definition_zero_for,
     is_tree_descending_f, iterations_refusal, named_depth_refusal, native_stack_exhausted,
     owned_to_string, range_max_exceeded_error, recurse_max_items, recurse_node_cost,
-    recurse_value_size, shared_arg_depth_refusal, with_native_stack_floor_lifted, EvalTag,
-    JqSemantics, LoopCounters, QueryResult, YqSemantics, MAX_EMPTY_REPEAT_ROUNDS, MAX_EVAL_FRAMES,
-    MAX_LOOP_ROUNDS, MAX_RANGE, MAX_RANGE_TOTAL, MAX_REPEAT_ROUNDS, REPEAT_WIDTH_BUDGET,
+    recurse_value_size, shared_arg_depth_refusal, signed_number_repr,
+    with_native_stack_floor_lifted, EvalTag, JqSemantics, LoopCounters, QueryResult, YqSemantics,
+    MAX_EMPTY_REPEAT_ROUNDS, MAX_EVAL_FRAMES, MAX_LOOP_ROUNDS, MAX_RANGE, MAX_RANGE_TOTAL,
+    MAX_REPEAT_ROUNDS, REPEAT_WIDTH_BUDGET,
 };
 use super::expr::{
     ArithOp, Builtin, CompareOp, Expr, Literal, MergeFlags, NumberKey, ObjectKey, Param, Pattern,
@@ -4167,6 +4168,20 @@ impl<'e> Interp<'e> {
         Some(value)
     }
 
+    /// [`Self::constant`] when it is a number, as the plain number jq's arithmetic reads from it
+    /// (a `-0` literal is `-0.0`, [`signed_number_repr`]), taken from the cache without the copy
+    /// and drop of the literal that `constant` makes on each call.
+    fn number_constant(&self, expr: &'e Expr) -> Option<OwnedValue> {
+        let plain = |value: &OwnedValue| match signed_number_repr::<JqSemantics>(value)? {
+            NumberRepr::Int(n) => Some(OwnedValue::Int(n)),
+            NumberRepr::Float(f) => Some(OwnedValue::Float(f)),
+        };
+        if let Some(value) = self.consts.borrow().get(&(expr as *const Expr as usize)) {
+            return plain(value);
+        }
+        plain(&self.constant(expr)?)
+    }
+
     /// The key a path component spells, the `"a"` of `.a` or the `0` of
     /// `.[0]`: one `jv` per site, as jq's `gen_index(gen_noop(),
     /// gen_const(k))` loads it with `LOADK` (#7465). So the key read at two
@@ -4495,7 +4510,8 @@ impl<'e> Interp<'e> {
     /// `expr`, the arithmetic `left op right` with `.` on one side: with a constant `K` on the
     /// other (`. op K`, `K op .`, #8352) neither operand is a generator or reads the register, so
     /// the operator runs on the input and the constant, where [`Self::binop`] would run two
-    /// subexps to find them (about a third of `[.[] | . + 1]`'s instructions); otherwise as
+    /// subexps to find them (about a third of `[.[] | . + 1]`'s instructions), and `+`, `-` or `*`
+    /// on two numbers skips [`combine`]'s copies of both operands (another quarter); otherwise as
     /// [`Self::eval`] runs any arithmetic. Out of line, as `eval`'s frame is on every level.
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
@@ -4511,6 +4527,22 @@ impl<'e> Interp<'e> {
         sink: &mut Sink<'_>,
     ) -> R {
         let mode = self.mode;
+        let input_left = matches!(left, Expr::Identity);
+        if mode == EvalTag::Jq
+            && matches!(op, ArithOp::Add | ArithOp::Sub | ArithOp::Mul(_))
+            && matches!(input, OwnedValue::Int(_) | OwnedValue::Float(_))
+        {
+            if let Some(k) = self.number_constant(if input_left { right } else { left }) {
+                // Two numbers: [`combine`] keeps neither operand and [`fresh`] changes no
+                // number, and `+`, `-` and `*` read a literal as its plain number and cannot
+                // fail on two (`/` and `%` cite a literal's spelling in their errors), so the
+                // operator answers alone, with no copy of either.
+                let (l, r) = if input_left { (input, k) } else { (k, input) };
+                let mut value = arith_combine::<JqSemantics>(op, l, r).map_err(raise_eval)?;
+                promote_built(&mut value);
+                return sink(value, reg);
+            }
+        }
         let value = match (left, right) {
             (Expr::Identity, k) => self.constant(k).map(|k| combine_in(mode, op, &input, &k)),
             (k, _) => self.constant(k).map(|k| combine_in(mode, op, &k, &input)),

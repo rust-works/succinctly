@@ -6372,6 +6372,31 @@ fn map_of_a_leaf_body_is_one_leaf_8352() {
             err("number (5) and number (0.4) cannot be divided (remainder) because the divisor is zero"),
             true,
         ),
+        // A computed number and a constant one: `+`, `-` and `*` read a literal as its plain
+        // number and turn to doubles past `i64`. (A program's `-0` is the #7453 divergence.)
+        ("[range(3)] | map(7 - .)", ok(&["[7,6,5]"]), true),
+        ("[range(2)] | map(. - 1.50)", ok(&["[-1.5,-0.5]"]), true),
+        (
+            "[range(2)] | map(1e1000 - .)",
+            ok(&["[1.7976931348623157e+308,1.7976931348623157e+308]"]),
+            true,
+        ),
+        (
+            "[range(2)] | map(100000000000000000000 * .)",
+            ok(&["[0,1e+20]"]),
+            true,
+        ),
+        (
+            "[pow(2;53), 9223372036854775807 + 0] | map(. + 1)",
+            ok(&["[9007199254740992,9223372036854776000]"]),
+            true,
+        ),
+        (
+            "[range(1;3)] | map(. * 9223372036854775807)",
+            ok(&["[9223372036854776000,18446744073709552000]"]),
+            true,
+        ),
+        ("[range(2)] | map(. / 2)", ok(&["[0,0.5]"]), true),
         ("3 | map(. + 1)", err("Cannot iterate over number (3)"), true),
         ("[1,2,3] | map(select(. != 2) | . * 10)", ok(&["[10,30]"]), false),
         ("[1,2] | map(empty)", ok(&["[]"]), true),
