@@ -5702,12 +5702,15 @@ enum LazySource<V: DocumentValue> {
     /// `f` over each group's cursors (`map_groups_eagerly`), `.[]` yields the groups as cursor
     /// sequences, and a printed result is written from the document -- and a group is decoded
     /// only when something has to hold it as a value (`advance`, `materialize_atomic`).
-    /// `tag` is the mode that decode follows, which `advance` has no type parameter for.
+    /// `decode` is [`decode_group`] in the mode the groups were cut in, chosen where that
+    /// mode is a type parameter, since `advance` has none: holding the mode as a run-time
+    /// tag instead compiled both modes' decode into every `V`, so jq mode's code for a YAML
+    /// document was linked for nothing but this dispatch (#8072).
     Groups {
         cursors: Vec<V::Cursor>,
         ends: Vec<usize>,
         next: usize,
-        tag: EvalTag,
+        decode: GroupDecode<V>,
     },
 }
 
@@ -5825,17 +5828,14 @@ impl<V: DocumentValue> LazySource<V> {
                 cursors,
                 ends,
                 next,
-                tag,
+                decode,
             } => {
                 let Some(&end) = ends.get(*next) else {
                     return Ok(None);
                 };
                 let start = group_start(ends, *next);
                 *next += 1;
-                Some(LazyElem::Owned(decode_group::<V>(
-                    *tag,
-                    &cursors[start..end],
-                )?)) // patchcov: coverage tolerate-line reason="unreachable: collect_cursors_checked decoded every element before the Groups source was built, so a group cannot fail to decode on a pull (#5306)"
+                Some(LazyElem::Owned(decode(&cursors[start..end])?)) // patchcov: coverage tolerate-line reason="unreachable: collect_cursors_checked decoded every element before the Groups source was built, so a group cannot fail to decode on a pull (#5306)"
             }
         })
     }
@@ -5844,10 +5844,62 @@ impl<V: DocumentValue> LazySource<V> {
 /// One deferred `map(f)` stage. `select(g)` composes as a plain pipe stage
 /// evaluating `g` and testing truthiness the same way `Builtin::Select`
 /// already does elsewhere — this design adds no dedicated `select` variant.
-#[derive(Debug, Clone)]
-struct Instruction {
+///
+/// `run` is [`run_stage`] in the mode the stage was pushed in, chosen by
+/// [`LazySeq::push_map_in_place`] where the mode is a type parameter.
+/// `Iterator::next` has none, and holding the mode as a run-time tag
+/// instead made every `V` instantiate both modes' evaluators, linking jq
+/// mode's for a YAML document only through this dispatch (#8072).
+struct Instruction<V: DocumentValue> {
     f: Rc<Expr>,
-    tag: EvalTag,
+    run: StageRun<V>,
+}
+
+/// A [`LazySeq`] stage's evaluation, in one mode: see [`Instruction`].
+type StageRun<V> = fn(&Expr, LazyElem<V>) -> Result<Vec<LazyElem<V>>, Control>;
+
+/// A [`LazySource::Groups`] group's decode, in one mode.
+type GroupDecode<V> = fn(&[<V as DocumentValue>::Cursor]) -> Result<OwnedValue, EvalError>;
+
+// Hand-written: a derive would bound both on `V: Clone`/`V: Debug`, which a
+// function pointer and an `Rc` do not need.
+impl<V: DocumentValue> Clone for Instruction<V> {
+    fn clone(&self) -> Self {
+        Self {
+            f: Rc::clone(&self.f),
+            run: self.run,
+        }
+    }
+}
+
+impl<V: DocumentValue> core::fmt::Debug for Instruction<V> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Instruction")
+            .field("f", &self.f)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Run one stage against one pending item, in mode `S`. `LazyElem::Cursor`
+/// stays inside the generic cursor evaluator — the actual win;
+/// `LazyElem::Owned` bridges through `eval_on_owned`, which reindexes the
+/// one computed/synthetic value (a map-produced value, an
+/// array-`keys_unsorted` index, or an element a `,` array computed beside
+/// its nodes, #3856) -- never the whole document, but as large as that
+/// value is. The materialization the stage's `One`/`Many` output needs
+/// (#2936) follows the same mode.
+fn run_stage<S: EvalSemantics, V: DocumentValue>(
+    f: &Expr,
+    elem: LazyElem<V>,
+) -> Result<Vec<LazyElem<V>>, Control> {
+    let result = match elem {
+        LazyElem::Cursor(c) => eval_single::<S, V>(f, c.value(), false, Some(c)),
+        // #2642: `o` is a synthesized scalar, never document-backed --
+        // `RootWitness::Owned` demotes any `Snapshot` marker `f` carries,
+        // since it cannot be proven to be the same node as `o`.
+        LazyElem::Owned(o) => eval_on_owned::<S, V>(f, o, false, Reentry::REBUILT),
+    };
+    into_lazy_items::<_, S>(result)
 }
 
 /// A composed, not-yet-materialized `map` chain (#724, #725).
@@ -5877,7 +5929,7 @@ pub struct LazySeq<V: DocumentValue> {
     // class #2575's own plan flagged (`[.xs[] | [.id]] | length`-shaped
     // queries): interleaved A/B, +11-16% before this, back inside the
     // control range after.
-    instructions: Option<Rc<Vec<Instruction>>>,
+    instructions: Option<Rc<Vec<Instruction<V>>>>,
     pending: Vec<LazyElem<V>>,
 }
 
@@ -5915,10 +5967,10 @@ impl<V: DocumentValue> LazySeq<V> {
     /// already-boxed `LazySeq` through `&mut` instead of moving it out of
     /// its `Box` (freeing the allocation) only to immediately `Box::new` a
     /// same-size replacement.
-    fn push_map_in_place(&mut self, f: &Expr, tag: EvalTag) {
+    fn push_map_in_place<S: EvalSemantics>(&mut self, f: &Expr) {
         let instr = Instruction {
             f: Rc::new(f.clone()),
-            tag,
+            run: run_stage::<S, V>,
         };
         match &mut self.instructions {
             Some(instructions) => Rc::make_mut(instructions).push(instr),
@@ -5947,8 +5999,8 @@ impl<V: DocumentValue> LazySeq<V> {
 
     /// Builder-style wrapper around [`Self::push_map_in_place`], for the
     /// fresh-construction call sites that chain straight off `LazySeq::new`.
-    fn push_map(mut self, f: &Expr, tag: EvalTag) -> Self {
-        self.push_map_in_place(f, tag);
+    fn push_map<S: EvalSemantics>(mut self, f: &Expr) -> Self {
+        self.push_map_in_place::<S>(f);
         self
     }
 
@@ -5980,12 +6032,12 @@ impl<V: DocumentValue> LazySeq<V> {
 
     /// `group_by`'s groups, `ends` the exclusive end of each in `cursors` (#5306) -- see
     /// [`LazySource::Groups`].
-    fn from_groups(cursors: Vec<V::Cursor>, ends: Vec<usize>, tag: EvalTag) -> Self {
+    fn from_groups<S: EvalSemantics>(cursors: Vec<V::Cursor>, ends: Vec<usize>) -> Self {
         Self::new(LazySource::Groups {
             cursors,
             ends,
             next: 0,
-            tag,
+            decode: decode_group::<S, V>,
         })
     }
 
@@ -6041,54 +6093,20 @@ impl<V: DocumentValue> LazySeq<V> {
         )
     }
 
-    /// Run one `Instruction` against one pending item, re-dispatching to
-    /// whichever `EvalSemantics` the stage was pushed with. `LazyElem::Cursor`
-    /// stays inside the generic cursor evaluator — the actual win;
-    /// `LazyElem::Owned` bridges through `eval_on_owned`, which reindexes the
-    /// one computed/synthetic value (a map-produced value, an
-    /// array-`keys_unsorted` index, or an element a `,` array computed beside
-    /// its nodes, #3856) -- never the whole document, but as large as that
-    /// value is.
-    fn eval_one(instr: &Instruction, elem: LazyElem<V>) -> GenericResult<V> {
-        match (elem, instr.tag) {
-            (LazyElem::Cursor(c), EvalTag::Jq) => {
-                eval_single::<JqSemantics, V>(&instr.f, c.value(), false, Some(c))
-            }
-            (LazyElem::Cursor(c), EvalTag::Yq) => {
-                eval_single::<YqSemantics, V>(&instr.f, c.value(), false, Some(c))
-            }
-            // #2642: `o` is a synthesized scalar, never document-backed --
-            // `RootWitness::Owned` demotes any `Snapshot` marker `instr.f`
-            // carries, since it cannot be proven to be the same node as `o`.
-            (LazyElem::Owned(o), EvalTag::Jq) => {
-                eval_on_owned::<JqSemantics, V>(&instr.f, o, false, Reentry::REBUILT)
-            }
-            (LazyElem::Owned(o), EvalTag::Yq) => {
-                eval_on_owned::<YqSemantics, V>(&instr.f, o, false, Reentry::REBUILT)
-            }
-        }
-    }
-
     /// Fold one source element through every instruction in order, fanning
     /// out via `,`/dropping via `empty` at each stage. Atomic at *this
     /// element's own* granularity: any stage's error/break for this one
     /// element aborts the whole element, mirroring `eval::map_over`'s
     /// per-array-construction atomicity.
     ///
-    /// Mode-less, as `Iterator::next` has to be: a `LazySeq` carries its
-    /// mode at run time, per stage, in `Instruction::tag` (the same way
-    /// `eval_one` dispatches), so the materialization each stage's
-    /// `One`/`Many` output needs (#2936) is dispatched on that tag here.
+    /// Mode-less, as `Iterator::next` has to be: each stage carries its
+    /// mode's evaluation in `Instruction::run`.
     fn fold_one(&self, elem: LazyElem<V>) -> Result<Vec<LazyElem<V>>, Control> {
         let mut items = vec![elem];
         for instr in self.instructions.iter().flat_map(|rc| rc.iter()) {
             let mut next_items = vec_with_capacity(items.len());
             for item in items {
-                let result = Self::eval_one(instr, item);
-                next_items.extend(match instr.tag {
-                    EvalTag::Jq => into_lazy_items::<_, JqSemantics>(result)?,
-                    EvalTag::Yq => into_lazy_items::<_, YqSemantics>(result)?,
-                });
+                next_items.extend((instr.run)(&instr.f, item)?);
             }
             items = next_items;
         }
@@ -6169,10 +6187,10 @@ impl<V: DocumentValue> LazySeq<V> {
                     cursors,
                     ends,
                     next,
-                    tag,
+                    decode,
                 } => {
                     return (*next..ends.len())
-                        .map(|i| decode_group::<V>(*tag, &cursors[group_start(ends, i)..ends[i]]))
+                        .map(|i| decode(&cursors[group_start(ends, i)..ends[i]]))
                         .collect::<Result<Vec<_>, _>>()
                         .map(OwnedValue::array_from)
                         .map_err(Control::Error);
@@ -18092,7 +18110,7 @@ fn fold_lazy_keys_stage<S: EvalSemantics, V: DocumentValue>(
         // into the pull itself (#1514), so no probe runs here
         // either.
         Expr::Builtin(Builtin::Map(f)) if !sorted => GenericResult::LazySeq(Box::new(
-            LazySeq::new(LazySource::keys(fields, collapse)).push_map(f, S::TAG),
+            LazySeq::new(LazySource::keys(fields, collapse)).push_map::<S>(f),
         )),
         // No probe: `materialize_lazy_keys` applies the
         // collapse rule itself, through `effective_keys`.
@@ -18166,7 +18184,7 @@ fn fold_lazy_index_range_stage<S: EvalSemantics, V: DocumentValue>(
         // own `Builtin::Map` arm above. No `!sorted` guard —
         // array "keys" are never sorted.
         Expr::Builtin(Builtin::Map(f)) => GenericResult::LazySeq(Box::new(
-            LazySeq::new(LazySource::IndexRange { next: 0, len }).push_map(f, S::TAG),
+            LazySeq::new(LazySource::IndexRange { next: 0, len }).push_map::<S>(f),
         )),
         // #2642: the synthesized index-range array is never document-backed.
         _ => hand_off_owned::<S, V>(expr, materialize_lazy_index_range(len), optional, handoff),
@@ -18532,11 +18550,7 @@ fn fold_lazy_seq_stage<'e, S: EvalSemantics, V: DocumentValue>(
                     cursors.extend_from_slice(group);
                     ends.push(cursors.len());
                 }
-                return GenericResult::LazySeq(Box::new(LazySeq::from_groups(
-                    cursors,
-                    ends,
-                    S::TAG,
-                )));
+                return GenericResult::LazySeq(Box::new(LazySeq::from_groups::<S>(cursors, ends)));
             }
             // `.[0].name`, `.[-1] | length`: the head is one of the reads above, and what is
             // left of the pipe runs on what it answers.
@@ -18573,14 +18587,14 @@ fn fold_lazy_seq_stage<'e, S: EvalSemantics, V: DocumentValue>(
             if seq.fusing_is_observable::<S>(h) {
                 return match seq.drain_atomic() {
                     Ok(elems) => GenericResult::LazySeq(Box::new(
-                        LazySeq::from_mixed(elems).push_map(h, S::TAG),
+                        LazySeq::from_mixed(elems).push_map::<S>(h),
                     )),
                     Err(Control::Error(e)) => GenericResult::Error(e),
                     Err(Control::Break(label)) => GenericResult::Break(label),
                     Err(Control::Halt(code)) => GenericResult::Halt(code),
                 };
             }
-            seq.push_map_in_place(h, S::TAG);
+            seq.push_map_in_place::<S>(h);
             GenericResult::LazySeq(seq)
         }
 
@@ -36922,7 +36936,7 @@ fn sort_document_numbers<S: EvalSemantics, V: DocumentValue>(
     drop(keys);
     let sorted = core::mem::take(cursors);
     Some(GenericResult::LazySeq(Box::new(match out {
-        NumberSortOut::Groups => LazySeq::from_groups(sorted, ends, S::TAG),
+        NumberSortOut::Groups => LazySeq::from_groups::<S>(sorted, ends),
         _ => LazySeq::from_cursors(sorted),
     })))
 }
@@ -37141,14 +37155,10 @@ fn group_start(ends: &[usize], i: usize) -> usize {
 }
 
 /// One `group_by` group decoded to the owned array it is, under the mode it was cut in.
-fn decode_group<V: DocumentValue>(
-    tag: EvalTag,
+fn decode_group<S: EvalSemantics, V: DocumentValue>(
     group: &[V::Cursor],
 ) -> Result<OwnedValue, EvalError> {
-    let items = match tag {
-        EvalTag::Jq => <V::Cursor as DocumentCursor>::to_owned_values::<JqSemantics>(group)?,
-        EvalTag::Yq => <V::Cursor as DocumentCursor>::to_owned_values::<YqSemantics>(group)?, // patchcov: coverage tolerate-line reason="unreachable: group_by cuts a Groups source in jq mode alone, so its tag is never Yq (#5306)"
-    };
+    let items = <V::Cursor as DocumentCursor>::to_owned_values::<S>(group)?;
     Ok(OwnedValue::array_from(items))
 }
 
@@ -37391,7 +37401,7 @@ fn map_groups_eagerly<S: EvalSemantics, V: DocumentValue>(
         } else if let Some(built) = built {
             GenericResult::Owned(built)
         } else {
-            match decode_group::<V>(S::TAG, group) {
+            match decode_group::<S, V>(group) {
                 // `map(.)` keeps the group as it decoded: a pass through `eval_on_owned` would
                 // only hand the same array back, at the price of indexing it again.
                 Ok(owned) if matches!(unwrap_paren(h), Expr::Identity) => {
@@ -37603,7 +37613,7 @@ fn group_by_array_generic<S: EvalSemantics, V: DocumentValue>(
     if !sorted.is_empty() {
         ends.push(sorted.len());
     }
-    GenericResult::LazySeq(Box::new(LazySeq::from_groups(sorted, ends, S::TAG)))
+    GenericResult::LazySeq(Box::new(LazySeq::from_groups::<S>(sorted, ends)))
 }
 
 /// `sort`/`sort_by`'s ordering step, shared with `unique`/`unique_by`, which
@@ -46584,7 +46594,7 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                     return GenericResult::Error(err);
                 }
                 GenericResult::LazySeq(Box::new(
-                    LazySeq::new(LazySource::Elements(elements, None)).push_map(f, S::TAG),
+                    LazySeq::new(LazySource::Elements(elements, None)).push_map::<S>(f),
                 ))
             } else if let Some(fields) = value.as_object() {
                 // #2594: the zero-field `{,}` has no member for the probe
@@ -46619,7 +46629,7 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                     Ok(Some(plan)) => LazySource::cursors(plan.value_cursors(&fields)),
                     Ok(None) => LazySource::Values(fields),
                 };
-                GenericResult::LazySeq(Box::new(LazySeq::new(source).push_map(f, S::TAG)))
+                GenericResult::LazySeq(Box::new(LazySeq::new(source).push_map::<S>(f)))
             } else if S::TAG == EvalTag::Yq && cursor_is_null(&value, cursor.as_ref()) {
                 // #1907: real yq no-ops a scalar target for `map` entirely
                 // -- `f` never even runs (confirmed live, v4.53.3: `5 |
@@ -65459,13 +65469,12 @@ mod tests {
 
     #[test]
     fn test_generic_lazy_seq_yq_semantics_threaded_725() {
-        // `LazySeq::eval_one` re-dispatches per `Instruction::tag`
-        // (`EvalTag::Jq` vs `EvalTag::Yq`) so yq keeps yq arithmetic
-        // semantics through a lazy `map` chain -- neither tagged arm's
-        // `Yq` branch (`LazyElem::Cursor`+`Yq` for the first stage,
-        // `LazyElem::Owned`+`Yq` for the second, composed stage) was
-        // exercised by any test using `eval_using`/`eval_with_cursor` (both
-        // hardcode `JqSemantics`).
+        // Each `Instruction` carries `run_stage` in the mode it was pushed
+        // in, so yq keeps yq arithmetic semantics through a lazy `map`
+        // chain -- neither of `run_stage::<YqSemantics, _>`'s arms
+        // (`LazyElem::Cursor` for the first stage, `LazyElem::Owned` for
+        // the second, composed stage) was exercised by any test using
+        // `eval_using`/`eval_with_cursor` (both hardcode `JqSemantics`).
         let json = br"[10.5]";
         let index = JsonIndex::build(json);
         let value = index.root(json).value();
