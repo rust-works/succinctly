@@ -3568,6 +3568,14 @@ fn route_takes_programs_that_raise_a_computed_value_into_a_label_8271() {
         "def f: error(.); first(f)",
         // A closure argument may run inside the label of the def it is handed to.
         "def g(h): first(h); g(error(.))",
+        // A helper that raises a computed value, called inside a label.
+        "def die: error(.); first(.[] | die)",
+        r"def assert(c; $m): if c then . else error($m) end; first(.[] | assert(.id == 5; .))",
+        // One call hands the message a value that may be an object, so every call may raise it.
+        r#"def assert(c; $m): if c then . else error($m) end; first(.[] | assert(false; "x")), assert(false; .e)"#,
+        // A raising helper handed to a def that runs it inside its own label, through another def.
+        "def g(h): first(h); def f: error(.); g(f)",
+        "def k(x): first(x); def j(x): k(x); j(error(.))",
         // `ltrimstr` hands a non-string input back unchanged, and `null + x` is `x`.
         r#"first(error(.a | ltrimstr("x")))"#,
         "first(error(null + .a))",
@@ -3606,6 +3614,13 @@ fn route_takes_programs_that_raise_a_computed_value_into_a_label_8271() {
         "first(error(@base64))",
         "first(error(length))",
         "first(error(type))",
+        // An assert/die helper called only where no label is left to stop it, or handed only a
+        // string message (#8271 re-review).
+        r#"def assert(c; $m): if c then . else error($m) end; first(.[] | select(.id == 5)) | assert(.id == 5; "bad")"#,
+        r#"def assert(c; m): if c then . else error(m) end; first(.[] | select(.id == 5)) | assert(.id == 5; "bad")"#,
+        r#"def assert(c; $m): if c then . else error($m) end; first(.[] | assert(.id == 5; "bad"))"#,
+        r#"def die($m): error($m); [limit(2; .[] | if .id < 0 then die("neg \(.id)") else . end)]"#,
+        "def die: error(.); first(.[]) | die",
         // The everyday shapes the #8271 review measured (peak RSS on the interpreter).
         r#"first(.[] | select(.id == 5)) // error("no id " + "5")"#,
         r#"with_entries(if .value == null then error(.key + " is null") else . end)"#,
@@ -3621,7 +3636,9 @@ fn route_takes_programs_that_raise_a_computed_value_into_a_label_8271() {
 
 /// #8271: one program per entry of [`enters_a_builtin_label`], each of which raises a computed
 /// value inside that builtin's label and enters no other, so dropping an entry is caught: the
-/// program then no longer reads as raising into a label. Each names the variant it parses to.
+/// program then no longer reads as raising into a label. Each names the variant it parses to. A
+/// builtin with no argument (`any`, `all`, `from_entries`) holds no raise of its own; its row hands
+/// a raise to a def that enters it, which the routing reads as running the raise inside it.
 #[test]
 fn each_builtin_label_entry_routes_a_computed_raise_8271() {
     for (filter, variant) in [
@@ -3629,8 +3646,8 @@ fn each_builtin_label_entry_routes_a_computed_raise_8271() {
         ("[nth(1; error(.))]", "NthStream"),
         ("[limit(2; error(.))]", "Limit"),
         ("isempty(error(.))", "IsEmpty"),
-        ("def f: error(.); [f] | any", "Any"),
-        ("def f: error(.); [f] | all", "All"),
+        ("def g(h): [h] | any; g(error(.))", "Any"),
+        ("def g(h): [h] | all; g(error(.))", "All"),
         ("any(error(.))", "AnyF"),
         ("all(error(.))", "AllF"),
         ("any(.[]; error(.))", "AnyCond"),
@@ -3639,7 +3656,7 @@ fn each_builtin_label_entry_routes_a_computed_raise_8271() {
         ("IN(.[]; error(.))", "UpperInSrc"),
         ("map_values(error(.))", "MapValues"),
         ("walk(error(.))", "Walk"),
-        ("def f: error(.); [f] | from_entries", "FromEntries"),
+        ("def g(h): [h] | from_entries; g(error(.))", "FromEntries"),
         ("with_entries(error(.))", "WithEntries"),
         (r#"sub("a"; error(.))"#, "Sub"),
         (r#"sub("a"; error(.); "g")"#, "SubFlags"),

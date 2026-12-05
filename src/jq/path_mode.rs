@@ -2516,21 +2516,185 @@ fn never_an_object(expr: &Expr) -> bool {
 
 /// Whether `program` raises a value [`raises_a_computed_value`] reads where a label may stop it
 /// (#8271): inside a `label`'s body or an argument of a builtin that enters one
-/// ([`enters_a_builtin_label`]), or in a `def`'s body or a call's argument, either of which may run
-/// inside one wherever it is called. Asked only of a program that both raises such a value and
-/// enters a label, so the walk is paid by those alone.
+/// ([`enters_a_builtin_label`]), directly or through a call to a `def` that may raise
+/// ([`DefFacts`]); or in an argument handed to a `def` that may run it inside a label of its own.
+/// A raise anywhere else runs where no label is left to stop it: `first(.[] | select(.id == 5)) //
+/// error(.)`, or an `assert` helper called after `first` has returned. Asked only of a program
+/// that both raises such a value and enters a label, so the walks are paid by those alone.
 fn raises_inside_a_label(program: &Expr) -> bool {
+    let facts = DefFacts::of(program);
+    let raises = |e: &Expr| {
+        any_subexpr(e, &mut |inner| {
+            raises_a_computed_value(inner)
+                || matches!(inner, Expr::FuncCall { name, args, .. } if facts.raises(name, args.len()))
+        })
+    };
     any_subexpr(program, &mut |e| match e {
-        Expr::Label { body, .. } | Expr::FuncDef { body, .. } => raises_within(body),
-        Expr::FuncCall { name, args, .. } if name != "error" => args.iter().any(raises_within),
-        Expr::DefCall { args, .. } => args.iter().any(raises_within),
-        _ => enters_a_builtin_label(e) && raises_within(e),
+        Expr::Label { body, .. } => raises(body),
+        Expr::FuncCall { name, args, .. } if name != "error" && !args.is_empty() => {
+            facts.may_enter(name, args.len()) && args.iter().any(&raises)
+        }
+        Expr::DefCall { def, args, .. } if !args.is_empty() => {
+            (facts.may_enter(&def.name, args.len()) || enters_somewhere(&def.body))
+                && args.iter().any(&raises)
+        }
+        _ => enters_a_builtin_label(e) && raises(e),
     })
 }
 
-/// Whether `expr` holds a raise [`raises_a_computed_value`] reads, anywhere inside it.
-fn raises_within(expr: &Expr) -> bool {
-    any_subexpr(expr, &mut raises_a_computed_value)
+/// Whether `expr` enters a label anywhere inside it: its own, or one of `builtin.jq`'s.
+fn enters_somewhere(expr: &Expr) -> bool {
+    any_subexpr(expr, &mut |e| {
+        matches!(e, Expr::Label { .. }) || enters_a_builtin_label(e)
+    })
+}
+
+/// What [`raises_inside_a_label`] knows of a program's `def`s (#8271), by name and arity (two
+/// definitions of one name and arity count together, so a shadowed one only adds): whether a call
+/// may raise a value that may be a label value, and whether it may enter a label.
+///
+/// A `def` may raise when its body raises a computed value other than one of its own parameters,
+/// or calls a `def` that may raise, or raises a parameter (`error($m)`, `error(m)`) that some call
+/// hands a value that may be an object: `def assert(c; $m): if c then . else error($m) end` called
+/// only with a string message never raises a label value. It may enter a label when its body
+/// enters one or calls a `def` that may.
+struct DefFacts {
+    defs: Vec<DefFact>,
+}
+
+struct DefFact {
+    name: String,
+    arity: usize,
+    /// The body raises a computed value that is not one of the parameters.
+    raises_itself: bool,
+    /// The parameters (by position) the body raises.
+    raised_params: Vec<usize>,
+    /// The body enters a label of its own.
+    enters_itself: bool,
+    /// The calls the body makes, by name and arity.
+    calls: Vec<(String, usize)>,
+    /// Whether the definition may raise, and may enter a label (the fixed point).
+    raises: bool,
+    enters: bool,
+}
+
+impl DefFacts {
+    fn of(program: &Expr) -> Self {
+        let mut defs = Vec::new();
+        // For each call by name and arity, which argument positions every call fills with a
+        // value that is never an object.
+        let mut safe_args: BTreeMap<(String, usize), Vec<bool>> = BTreeMap::new();
+        any_subexpr(program, &mut |e| {
+            match e {
+                Expr::FuncDef {
+                    name, params, body, ..
+                } => defs.push(DefFact::of(name, params, body)),
+                Expr::FuncCall { name, args, .. } if !args.is_empty() => {
+                    let safe = safe_args
+                        .entry((name.clone(), args.len()))
+                        .or_insert_with(|| vec![true; args.len()]);
+                    for (slot, arg) in safe.iter_mut().zip(args) {
+                        *slot &= never_an_object(arg);
+                    }
+                }
+                _ => {}
+            }
+            false
+        });
+        for def in &mut defs {
+            let safe = safe_args.get(&(def.name.clone(), def.arity));
+            let unsafe_param = def
+                .raised_params
+                .iter()
+                .any(|&i| safe.is_some_and(|safe| !safe[i]));
+            def.raises = def.raises_itself || unsafe_param;
+            def.enters = def.enters_itself;
+        }
+        let mut facts = Self { defs };
+        loop {
+            let mut changed = false;
+            for i in 0..facts.defs.len() {
+                let (mut raises, mut enters) = (facts.defs[i].raises, facts.defs[i].enters);
+                for (name, arity) in &facts.defs[i].calls {
+                    raises |= facts.raises(name, *arity);
+                    enters |= facts.may_enter_known(name, *arity);
+                }
+                let def = &mut facts.defs[i];
+                if (raises, enters) != (def.raises, def.enters) {
+                    (def.raises, def.enters) = (raises, enters);
+                    changed = true;
+                }
+            }
+            if !changed {
+                return facts;
+            }
+        }
+    }
+
+    /// Whether a call to `name`/`arity` may raise a value that may be a label value.
+    fn raises(&self, name: &str, arity: usize) -> bool {
+        self.defs
+            .iter()
+            .any(|d| d.name == name && d.arity == arity && d.raises)
+    }
+
+    /// Whether a call to `name`/`arity`, a `def` of the program, may enter a label.
+    fn may_enter_known(&self, name: &str, arity: usize) -> bool {
+        self.defs
+            .iter()
+            .any(|d| d.name == name && d.arity == arity && d.enters)
+    }
+
+    /// Whether a call to `name`/`arity` may run an argument inside a label: a `def` of the program
+    /// that may enter one, or a name the program does not define (taken to, conservatively).
+    fn may_enter(&self, name: &str, arity: usize) -> bool {
+        let known = self.defs.iter().any(|d| d.name == name && d.arity == arity);
+        !known || self.may_enter_known(name, arity)
+    }
+}
+
+impl DefFact {
+    fn of(name: &str, params: &[Param], body: &Expr) -> Self {
+        let param_of = |payload: Option<&Expr>| -> Option<usize> {
+            let named = match payload.map(super::eval::unwrap_paren) {
+                Some(Expr::Var(var)) => var.trim_start_matches('$'),
+                Some(Expr::FuncCall { name, args, .. }) if args.is_empty() => name.as_str(),
+                _ => return None,
+            };
+            params.iter().position(|p| p.name() == named)
+        };
+        let mut fact = Self {
+            name: name.to_string(),
+            arity: params.len(),
+            raises_itself: false,
+            raised_params: Vec::new(),
+            enters_itself: false,
+            calls: Vec::new(),
+            raises: false,
+            enters: false,
+        };
+        any_subexpr(body, &mut |e| {
+            if raises_a_computed_value(e) {
+                let payload = match e {
+                    Expr::Error(payload) => payload.as_deref(),
+                    Expr::FuncCall { args, .. } => args.first(),
+                    _ => None,
+                };
+                match param_of(payload) {
+                    Some(i) => fact.raised_params.push(i),
+                    None => fact.raises_itself = true,
+                }
+            }
+            fact.enters_itself |= matches!(e, Expr::Label { .. }) || enters_a_builtin_label(e);
+            if let Expr::FuncCall { name, args, .. } = e {
+                if name != "error" {
+                    fact.calls.push((name.clone(), args.len()));
+                }
+            }
+            false
+        });
+        fact
+    }
 }
 
 /// Whether `expr` enters a label of jq 1.7.1's `builtin.jq` (#8271): `first/1`, `limit/2`,

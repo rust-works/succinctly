@@ -170,6 +170,28 @@ const ROWS: &[Row] = &[
         two: ("[1]\n", "jq: error (at <stdin>:1) (not a string): {\"__jq\":0}\n", 5),
         n_input: ("[1]\n", "", 0),
     },
+    // A helper that raises a computed value, called inside a label (directly or as a closure).
+    Row {
+        input: r#"[{"__jq":0}]"#,
+        program: r"def die: error(.); [first(.[] | die)]",
+        one: ("[]\n", "", 0),
+        two: ("[]\n", "jq: error (at <stdin>:1) (not a string): {\"__jq\":0}\n", 5),
+        n_input: ("[]\n", "", 0),
+    },
+    Row {
+        input: r#"[{"__jq":0}]"#,
+        program: r"def assert(c; $m): if c then . else error($m) end; [first(.[] | assert(false; .))]",
+        one: ("[]\n", "", 0),
+        two: ("[]\n", "jq: error (at <stdin>:1) (not a string): {\"__jq\":0}\n", 5),
+        n_input: ("[]\n", "", 0),
+    },
+    Row {
+        input: r#"[{"__jq":0}]"#,
+        program: r"def g(h): [first(h)]; def f: error(.); g(.[] | f)",
+        one: ("[]\n", "", 0),
+        two: ("[]\n", "jq: error (at <stdin>:1) (not a string): {\"__jq\":0}\n", 5),
+        n_input: ("[]\n", "", 0),
+    },
 ];
 
 fn check(args: &[&str], input: &str, answer: Answer) -> Result<()> {
