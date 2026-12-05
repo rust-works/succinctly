@@ -864,7 +864,7 @@ fn compile_moving<'e>(
     // own text holds a path expression that can ask the identity of a value it did not navigate
     // to ([`asks_identity`]) compiles again without native leaves (#8248). A pass that changes
     // nothing more is the last.
-    let (mut tracks, mut paths) = (false, counts_labels(program));
+    let (mut tracks, mut paths) = (false, counts_labels(program, it.mode));
     loop {
         let (code, saw_paths, saw_tracking) =
             compile_pass(it, program, moves, jumps, leaves, tracks, paths, extensions)?;
@@ -913,7 +913,9 @@ fn extension_gates(it: &Interp<'_>, program: &Expr) -> C {
     if any_subexpr(program, &mut repeats_effect) {
         return Err(String::from("an extension in a program with an effect"));
     }
-    let mut hints = LabelHints::default();
+    // The machine numbers labels as jq does, so a computed raise into one (#8271) runs right
+    // here; only the shapes the shipped route answers otherwise than the machine decline.
+    let mut hints = LabelHints::spelled_only();
     any_subexpr(program, &mut |e| {
         hints.note(e);
         false
@@ -1150,7 +1152,7 @@ fn compile_pass<'e>(
         saw_paths: false,
         saw_path_forms: false,
         saw_effects: false,
-        labels: counts_labels(program),
+        labels: counts_labels(program, it.mode),
         alternatives: any_subexpr(program, &mut |e| {
             matches!(
                 e,
@@ -1356,8 +1358,8 @@ fn is_path_form(e: &Expr) -> bool {
 /// enters no label, so such a program runs none: it compiles as one whose path targets ask an
 /// identity ([`Compiler::paths`]). The machine's own code enters each label jq's does, the in-place
 /// `|=` included ([`Compiler::modify`]).
-fn counts_labels(program: &Expr) -> bool {
-    let mut hints = LabelHints::default();
+fn counts_labels(program: &Expr, mode: EvalTag) -> bool {
+    let mut hints = LabelHints::in_mode(mode);
     any_subexpr(program, &mut |e| {
         hints.note(e);
         false

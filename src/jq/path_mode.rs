@@ -2280,10 +2280,22 @@ struct LabelHints {
     sentinel_noted: bool,
     /// The program holds a `?//` destructuring alternation.
     alternation: bool,
+    /// The program raises with `error` a value it computes or reads, which may then be a label
+    /// value no text of the run spells (#8271): [`raises_a_computed_value`].
+    raises_computed: bool,
+    /// The program enters a label jq's `builtin.jq` enters for it (#8271):
+    /// [`enters_a_builtin_label`].
+    enters_label: bool,
+    /// Leave [`Self::raises_into_a_label`] out: the question of a yq program, whose `error` raises
+    /// no label value ([`Self::in_mode`]), and the call machine's extension gate, which numbers
+    /// labels itself ([`Self::spelled_only`]).
+    computed_off: bool,
 }
 
 impl LabelHints {
     fn note(&mut self, expr: &Expr) {
+        self.raises_computed |= raises_a_computed_value(expr);
+        self.enters_label |= enters_a_builtin_label(expr);
         match expr {
             Expr::Label { .. } => self.label = true,
             Expr::AsPattern { patterns, .. } => self.alternation |= patterns.len() > 1,
@@ -2317,6 +2329,9 @@ impl LabelHints {
     /// - spells `__jq` (a hand-made `error({"__jq": 0})`, or a handler that
     ///   reads `.__jq`), or raises with `error` while an argument's value
     ///   holds it ([`SentinelNote`], #7880);
+    /// - raises with `error` a value it computes or reads from its input while it
+    ///   enters a label, its own or one of `builtin.jq`'s ([`Self::raises_into_a_label`],
+    ///   #8271): `{"__jq": 0}` read from the input is then a `break` as much as written;
     /// - catches a `break` in a `try` whose handler reads its input (`catch
     ///   .`, `catch type`, `catch error`, whose re-raise only the label stops);
     /// - nests a label inside another of the same name, so that a `break` the
@@ -2341,7 +2356,7 @@ impl LabelHints {
     /// program pays only [`Self::note`]'s match, and a pinned run
     /// ([`pin_route`]) not even that.
     fn observes_label_values(&self, program: &Expr) -> bool {
-        if self.sentinel {
+        if self.sentinel || self.raises_into_a_label(program) {
             return true;
         }
         if self.alternation && any_subexpr(program, &mut alternation_in_a_broken_loop) {
@@ -2380,6 +2395,379 @@ impl LabelHints {
             }
             _ => false,
         })
+    }
+}
+
+impl LabelHints {
+    /// Whether the program raises a value it computes or reads with `error` and enters a label
+    /// (#8271). jq's label stops on any error equal to its own value, so `{"__jq": 0}` read from
+    /// the input, or built from pieces that never spell `__jq`, is the `break` of the label numbered
+    /// 0 when such a program raises it: `[label $f | 1, error(.e), 2]` is `[1]` on `{"e":
+    /// {"__jq":0}}`. The shipped evaluator does not number its labels, so it raised the object. A
+    /// program that raises only a string, a number or an object whose keys it writes cannot raise
+    /// a label value it does not spell, nor can one that enters no label be stopped by one.
+    ///
+    /// Only a raise that can run inside a label's extent counts ([`raises_inside_a_label`]): in
+    /// the body of a `label`, in an argument of a builtin that enters one, in a `def`'s body or in
+    /// an argument of a call (either may run inside one). `first(.[] | select(.id == 5)) //
+    /// error(.)` raises after `first` has returned, where no label is left to stop it.
+    fn raises_into_a_label(&self, program: &Expr) -> bool {
+        !self.computed_off
+            && self.raises_computed
+            && (self.label || self.enters_label)
+            && raises_inside_a_label(program)
+    }
+
+    /// The hints for a program of `mode`, before its walk: [`route`] asks of jq-mode programs only,
+    /// the call machine of either.
+    fn in_mode(mode: EvalTag) -> Self {
+        Self {
+            computed_off: mode != EvalTag::Jq,
+            ..Self::default()
+        }
+    }
+
+    /// The hints for the call machine's extension gate (`vm::compile::extension_gates`): only a
+    /// spelled `__jq` and the other shapes [`Self::observes_label_values`] reads count, not a
+    /// computed raise ([`Self::raises_into_a_label`]). The machine numbers labels as jq does, so a
+    /// program that raises a computed value into one runs right there; it is the shipped route,
+    /// where an extension program would go instead, that does not.
+    fn spelled_only() -> Self {
+        Self {
+            computed_off: true,
+            ..Self::default()
+        }
+    }
+}
+
+/// Whether `expr` raises with `error` a value that may be an object with a key the program does
+/// not write (#8271): `error` of its input, or of anything but a string, a number, an array or an
+/// object whose keys are all written. `error` written where a `def error` may shadow it counts as
+/// well, as [`SentinelNote::of`] counts it.
+fn raises_a_computed_value(expr: &Expr) -> bool {
+    match expr {
+        Expr::Error(None) => true,
+        Expr::Error(Some(payload)) => may_be_an_unwritten_object(payload),
+        Expr::FuncCall { name, args, .. } if name == "error" => {
+            args.first().map_or(true, may_be_an_unwritten_object)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `payload` may yield an object with a key the program does not write: anything but a
+/// literal, a value that is never an object ([`never_an_object`]: a string, a number, an array),
+/// or an object whose keys are all literals (a written `__jq` key routes on its own,
+/// [`LabelHints::note`]).
+fn may_be_an_unwritten_object(payload: &Expr) -> bool {
+    match payload {
+        Expr::Literal(_) => false,
+        Expr::Paren(inner) => may_be_an_unwritten_object(inner),
+        Expr::Object(entries) => entries
+            .iter()
+            .any(|entry| !matches!(entry.key, ObjectKey::Literal(_))),
+        _ => !never_an_object(payload),
+    }
+}
+
+/// Whether every output of `expr` is a string, a number, a boolean or an array, never an object
+/// nor `null` (#8271): a literal other than `null`, an interpolated string or a format, an array,
+/// a builtin that answers a string or a number or raises (`tostring`, `tojson`, `type`, `length`,
+/// `ascii_downcase`, `join`, `trim`, ...), a `+` with such an operand, which answers that
+/// operand's kind or raises (`"no id " + $id`, `.key + " is null"`), a pipe whose last stage is
+/// one (`.id | tostring`) and an `if` whose branches both are. `ltrimstr`/`rtrimstr` hand a
+/// non-string input back unchanged, so they do not count.
+fn never_an_object(expr: &Expr) -> bool {
+    use Builtin as B;
+    match expr {
+        Expr::Literal(literal) => !matches!(literal, Literal::Null),
+        Expr::StringInterpolation(_) | Expr::Format(_) | Expr::Array(_) => true,
+        Expr::Paren(inner) => never_an_object(inner),
+        Expr::Pipe(stages) => stages.last().is_some_and(never_an_object),
+        Expr::If {
+            then_branch,
+            else_branch,
+            ..
+        } => never_an_object(then_branch) && never_an_object(else_branch),
+        Expr::Arithmetic {
+            op: ArithOp::Add,
+            left,
+            right,
+            ..
+        } => never_an_object(left) || never_an_object(right),
+        Expr::Builtin(builtin) => matches!(
+            builtin,
+            B::ToString
+                | B::ToJson
+                | B::ToNumber
+                | B::Type
+                | B::Length
+                | B::AsciiDowncase
+                | B::AsciiUpcase
+                | B::Join(_)
+                | B::Implode
+                | B::Trim
+                | B::Ltrim
+                | B::Rtrim
+        ),
+        _ => false,
+    }
+}
+
+/// Whether `program` raises a value [`raises_a_computed_value`] reads where a label may stop it
+/// (#8271): inside a `label`'s body or an argument of a builtin that enters one
+/// ([`enters_a_builtin_label`]), directly or through a call to a `def` that may raise
+/// ([`DefFacts`]); or in an argument handed to a `def` that may run it inside a label of its own.
+/// A raise anywhere else runs where no label is left to stop it: `first(.[] | select(.id == 5)) //
+/// error(.)`, or an `assert` helper called after `first` has returned. Asked only of a program
+/// that both raises such a value and enters a label, so the walks are paid by those alone.
+fn raises_inside_a_label(program: &Expr) -> bool {
+    let facts = DefFacts::of(program);
+    let raises = |e: &Expr| {
+        any_subexpr(e, &mut |inner| {
+            raises_a_computed_value(inner)
+                || matches!(inner, Expr::FuncCall { name, args, .. } if facts.raises(name, args.len()))
+        })
+    };
+    any_subexpr(program, &mut |e| match e {
+        Expr::Label { body, .. } => raises(body),
+        Expr::FuncCall { name, args, .. } if name != "error" && !args.is_empty() => {
+            facts.may_enter(name, args.len()) && args.iter().any(&raises)
+        }
+        Expr::DefCall { def, args, .. } if !args.is_empty() => {
+            (facts.may_enter(&def.name, args.len()) || enters_somewhere(&def.body))
+                && args.iter().any(&raises)
+        }
+        _ => enters_a_builtin_label(e) && raises(e),
+    })
+}
+
+/// Whether `expr` enters a label anywhere inside it: its own, or one of `builtin.jq`'s.
+fn enters_somewhere(expr: &Expr) -> bool {
+    any_subexpr(expr, &mut |e| {
+        matches!(e, Expr::Label { .. }) || enters_a_builtin_label(e)
+    })
+}
+
+/// What [`raises_inside_a_label`] knows of a program's `def`s (#8271), by name and arity (two
+/// definitions of one name and arity count together, so a shadowed one only adds): whether a call
+/// may raise a value that may be a label value, and whether it may enter a label.
+///
+/// A `def` may raise when its body raises a computed value other than one of its own parameters,
+/// or calls a `def` that may raise, or raises a parameter (`error($m)`, `error(m)`) that some call
+/// hands a value that may be an object: `def assert(c; $m): if c then . else error($m) end` called
+/// only with a string message never raises a label value. It may enter a label when its body
+/// enters one or calls a `def` that may.
+struct DefFacts {
+    defs: Vec<DefFact>,
+}
+
+struct DefFact {
+    name: String,
+    arity: usize,
+    /// The body raises a computed value that is not one of the parameters.
+    raises_itself: bool,
+    /// The parameters (by position) the body raises.
+    raised_params: Vec<usize>,
+    /// The body enters a label of its own.
+    enters_itself: bool,
+    /// The calls the body makes, by name and arity.
+    calls: Vec<(String, usize)>,
+    /// Whether the definition may raise, and may enter a label (the fixed point).
+    raises: bool,
+    enters: bool,
+}
+
+impl DefFacts {
+    fn of(program: &Expr) -> Self {
+        let mut defs = Vec::new();
+        // For each call by name and arity, which argument positions every call fills with a
+        // value that is never an object.
+        let mut safe_args: BTreeMap<(String, usize), Vec<bool>> = BTreeMap::new();
+        any_subexpr(program, &mut |e| {
+            match e {
+                Expr::FuncDef {
+                    name, params, body, ..
+                } => defs.push(DefFact::of(name, params, body)),
+                Expr::FuncCall { name, args, .. } if !args.is_empty() => {
+                    let safe = safe_args
+                        .entry((name.clone(), args.len()))
+                        .or_insert_with(|| vec![true; args.len()]);
+                    for (slot, arg) in safe.iter_mut().zip(args) {
+                        *slot &= never_an_object(arg);
+                    }
+                }
+                _ => {}
+            }
+            false
+        });
+        for def in &mut defs {
+            let safe = safe_args.get(&(def.name.clone(), def.arity));
+            let unsafe_param = def
+                .raised_params
+                .iter()
+                .any(|&i| safe.is_some_and(|safe| !safe[i]));
+            def.raises = def.raises_itself || unsafe_param;
+            def.enters = def.enters_itself;
+        }
+        let mut facts = Self { defs };
+        loop {
+            let mut changed = false;
+            for i in 0..facts.defs.len() {
+                let (mut raises, mut enters) = (facts.defs[i].raises, facts.defs[i].enters);
+                for (name, arity) in &facts.defs[i].calls {
+                    raises |= facts.raises(name, *arity);
+                    enters |= facts.may_enter_known(name, *arity);
+                }
+                let def = &mut facts.defs[i];
+                if (raises, enters) != (def.raises, def.enters) {
+                    (def.raises, def.enters) = (raises, enters);
+                    changed = true;
+                }
+            }
+            if !changed {
+                return facts;
+            }
+        }
+    }
+
+    /// Whether a call to `name`/`arity` may raise a value that may be a label value.
+    fn raises(&self, name: &str, arity: usize) -> bool {
+        self.defs
+            .iter()
+            .any(|d| d.name == name && d.arity == arity && d.raises)
+    }
+
+    /// Whether a call to `name`/`arity`, a `def` of the program, may enter a label.
+    fn may_enter_known(&self, name: &str, arity: usize) -> bool {
+        self.defs
+            .iter()
+            .any(|d| d.name == name && d.arity == arity && d.enters)
+    }
+
+    /// Whether a call to `name`/`arity` may run an argument inside a label: a `def` of the program
+    /// that may enter one, or a name the program does not define (taken to, conservatively).
+    fn may_enter(&self, name: &str, arity: usize) -> bool {
+        let known = self.defs.iter().any(|d| d.name == name && d.arity == arity);
+        !known || self.may_enter_known(name, arity)
+    }
+}
+
+impl DefFact {
+    fn of(name: &str, params: &[Param], body: &Expr) -> Self {
+        // Every name the body binds again, whatever it binds it to: a `$name` of `as`, of a
+        // destructuring pattern or `?//` alternative, of `reduce`/`foreach`, and a nested `def` or
+        // its parameter. A raised name among them may not be the parameter, so it counts as the
+        // body's own raise (conservative: scope is not followed).
+        let mut rebound: Vec<String> = Vec::new();
+        any_subexpr(body, &mut |e| {
+            match e {
+                Expr::As { var, .. } => rebound.push(var.clone()),
+                Expr::AsPattern { patterns, .. }
+                | Expr::Reduce { patterns, .. }
+                | Expr::Foreach { patterns, .. } => {
+                    for pattern in patterns {
+                        super::eval::collect_pattern_var_names(pattern, &mut rebound);
+                    }
+                }
+                Expr::FuncDef { name, params, .. } => {
+                    rebound.push(name.clone());
+                    rebound.extend(params.iter().map(|p| p.name().to_string()));
+                }
+                _ => {}
+            }
+            false
+        });
+        let param_of = |payload: Option<&Expr>| -> Option<usize> {
+            // `$m` is bound only by a `$m` parameter (a bare `m` binds no `$m`, so a `$m` under
+            // `def f(m)` comes from outside the def); `m` names either kind.
+            let (named, var) = match payload.map(super::eval::unwrap_paren) {
+                Some(Expr::Var(var)) => (var.trim_start_matches('$'), true),
+                Some(Expr::FuncCall { name, args, .. }) if args.is_empty() => {
+                    (name.as_str(), false)
+                }
+                _ => return None,
+            };
+            if rebound.iter().any(|r| r.trim_start_matches('$') == named) {
+                return None;
+            }
+            params
+                .iter()
+                .position(|p| p.name().trim_start_matches('$') == named && (!var || p.is_dollar()))
+        };
+        let mut fact = Self {
+            name: name.to_string(),
+            arity: params.len(),
+            raises_itself: false,
+            raised_params: Vec::new(),
+            enters_itself: false,
+            calls: Vec::new(),
+            raises: false,
+            enters: false,
+        };
+        any_subexpr(body, &mut |e| {
+            if raises_a_computed_value(e) {
+                let payload = match e {
+                    Expr::Error(payload) => payload.as_deref(),
+                    Expr::FuncCall { args, .. } => args.first(),
+                    _ => None,
+                };
+                match param_of(payload) {
+                    Some(i) => fact.raised_params.push(i),
+                    None => fact.raises_itself = true,
+                }
+            }
+            fact.enters_itself |= matches!(e, Expr::Label { .. }) || enters_a_builtin_label(e);
+            if let Expr::FuncCall { name, args, .. } = e {
+                if name != "error" {
+                    fact.calls.push((name.clone(), args.len()));
+                }
+            }
+            false
+        });
+        fact
+    }
+}
+
+/// Whether `expr` enters a label of jq 1.7.1's `builtin.jq` (#8271): `first/1`, `limit/2`,
+/// `nth/2`, `isempty`, `any`/`all` at every arity and `IN`, which reach `label` through `first`;
+/// `_modify`, so every `|=`, arithmetic update-assignment and `//=`, and `map_values`, `walk`,
+/// `from_entries` and `with_entries` (`.//={}`), and `sub`/`gsub` (`+=`). Each advances jq's one
+/// label counter and stops on an error equal to its own label value. yq's `any_c`/`all_c` are not
+/// here: a yq program raises no label value ([`LabelHints::in_mode`]).
+fn enters_a_builtin_label(expr: &Expr) -> bool {
+    use Builtin as B;
+    match expr {
+        Expr::FirstExpr(_)
+        | Expr::NthExpr { .. }
+        | Expr::Limit { .. }
+        | Expr::Update { .. }
+        | Expr::CompoundAssign { .. }
+        | Expr::AlternativeAssign { .. } => true,
+        Expr::Builtin(builtin) => matches!(
+            builtin,
+            B::FirstStream(_)
+                | B::NthStream(..)
+                | B::Limit(..)
+                | B::IsEmpty(_)
+                | B::Any
+                | B::All
+                | B::AnyF(_)
+                | B::AllF(_)
+                | B::AnyCond(..)
+                | B::AllCond(..)
+                | B::UpperIn(_)
+                | B::UpperInSrc(..)
+                | B::MapValues(_)
+                | B::Walk(_)
+                | B::FromEntries
+                | B::WithEntries(_)
+                | B::Sub(..)
+                | B::SubFlags(..)
+                | B::Gsub(..)
+                | B::GsubFlags(..)
+        ),
+        _ => false,
     }
 }
 
