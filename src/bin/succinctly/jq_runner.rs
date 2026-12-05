@@ -5368,6 +5368,19 @@ pub fn run_jq(args: JqCommand) -> Result<i32> {
     }
 }
 
+/// The most element ids an array index holds before it samples the array
+/// (`jq::set_array_index_cap`, #8354), for the tests that read arrays past it
+/// without building millions of elements; unset, the library's own.
+const ARRAY_INDEX_CAP_ENV: &str = "SUCCINCTLY_DEBUG_ARRAY_INDEX_CAP";
+
+fn configure_array_index_cap() {
+    if let Some(cap) = std::env::var_os(ARRAY_INDEX_CAP_ENV)
+        .and_then(|value| value.to_str()?.trim().parse::<usize>().ok())
+    {
+        jq::set_array_index_cap(cap);
+    }
+}
+
 fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
     // SIGPIPE as the process inherited it, as jq keeps it (#5547, #7732).
     super::sigpipe::restore_inherited();
@@ -5378,6 +5391,7 @@ fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
     INPUT_READ_FAILED.with(|failed| failed.set(false));
     // #7977: the call machine's switch, before anything decides a route.
     call_machine::configure();
+    configure_array_index_cap();
     super::stdin_offset::start_run();
     silence_depth_guard_panic_line();
     args.resolve_positional_args();
