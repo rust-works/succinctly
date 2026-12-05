@@ -23,11 +23,12 @@ fn program(n: u32) -> String {
 }
 
 /// How long one depth may run before its child is killed (#8404). Before #8331 depth 4 took 15.8 s
-/// on an Apple M5 Max release build and depth 5 never answered (killed at a 3 GB memory cap), so
-/// the cost it removed fails here at depth 5 on any machine, by the deadline or by memory, while
-/// every depth of the fixed code answers far inside it. The bound is enforced while the child
-/// runs: the 20 s it replaces was checked after a run ended, so it caught nothing the run's memory
-/// did not catch first, and failed on an instrumented shard sharing its runner (depth 13, 23.4 s).
+/// on an Apple M5 Max release build and about 65 s in this test's debug build on an Apple M5, and
+/// depth 5 was killed at a 3 GB memory cap; with that rule restored this test fails at depth 5, at
+/// this deadline. The fixed code answers every depth in about a second there. The deadline is
+/// enforced while the child runs, so a regression fails here instead of running on: the 20 s bound
+/// it replaces was checked after each run ended, and failed the fixed code on an instrumented shard
+/// sharing its runner with three others (depth 13, 23.4 s).
 const DEPTH_LIMIT: Duration = Duration::from_secs(120);
 
 /// `(depth, jq's answer)`. Depths 12 and 13 are left out of a coverage build (#8404): the
