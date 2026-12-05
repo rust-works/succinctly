@@ -2119,6 +2119,9 @@ pub enum CallMachineEvent {
     /// A yq-mode run gave its document back to the shipped route, having met a node it would
     /// have read as its owned value (#7977 step 10).
     GivenBack,
+    /// The re-index bridge ran a part of a shipped-route program on the machine over a value
+    /// that shares its parts, rather than write the value out (#7946, [`run_shared_value`]).
+    SharedValue,
 }
 
 /// While the call machine is on, have `observer` told of each routing decision and each
@@ -3144,6 +3147,14 @@ const DOCUMENT_NODES: usize = 4096;
 static DOCUMENT_NODES_LEAST: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(DOCUMENT_NODES);
 
+/// Have the re-index bridge ask whether its value shares its parts once its text passes `bytes`
+/// bytes, where it asks past 16 MiB (#7946): a small value then reaches the shared-value run, for
+/// the tests and the fuzz harness. The CLI sets it from `SUCCINCTLY_DEBUG_BRIDGE_TEXT_BUDGET`.
+#[doc(hidden)]
+pub fn set_bridge_text_budget(bytes: usize) {
+    super::eval::set_bridge_text_budget(bytes);
+}
+
 /// Have the call machine read a document of `nodes` nodes or more through its index (#7977 step
 /// 9), where it reads one of [`DOCUMENT_NODES`] or more: `0` takes every document, so a test or a
 /// fuzz run reaches a run over a document with small inputs. The CLI sets it from
@@ -3608,6 +3619,7 @@ pub(crate) fn run_shared_value(
     }
     #[cfg(feature = "std")]
     let _running = Running(IN_SHARED_VALUE_RUN.with(|running| running.replace(true)));
+    vm::note(CallMachineEvent::SharedValue);
     with_prelude(|prelude| {
         let interp = Interp::in_mode(prelude, EvalTag::Jq);
         // The code asks no identity, so the value keeps the storage it is held with, as a routed

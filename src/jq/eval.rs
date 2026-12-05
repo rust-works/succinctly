@@ -16807,6 +16807,16 @@ fn eval_each_owned_past_front_doors_in<S: EvalSemantics>(
 /// an index of at least this many bytes that it saves or the bridge pays anyway.
 const BRIDGE_TEXT_BUDGET: usize = 16 << 20;
 
+/// [`BRIDGE_TEXT_BUDGET`], unless a test or a fuzz run set another
+/// ([`super::path_mode::set_bridge_text_budget`]).
+static BRIDGE_TEXT_BUDGET_SET: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(BRIDGE_TEXT_BUDGET);
+
+/// See [`super::path_mode::set_bridge_text_budget`].
+pub(crate) fn set_bridge_text_budget(bytes: usize) {
+    BRIDGE_TEXT_BUDGET_SET.store(bytes, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// How many times more nodes a value's text must write than the value holds for [`owned_bridge`]
 /// to run its program over the value as it is held (#7946). A tree that shares nothing writes
 /// each node once (1x), and one that places a part a second time here and there stays near it;
@@ -16854,15 +16864,14 @@ fn run_shared_value(
     sink: &mut dyn FnMut(OwnedValue) -> Demand,
 ) -> Flow {
     let mut stopped = false;
-    let control = super::path_mode::run_shared_value(code, input.clone(), &mut |value| {
-        match sink(value) {
+    let control =
+        super::path_mode::run_shared_value(code, input.clone(), &mut |value| match sink(value) {
             Demand::Continue => true,
             Demand::Stop => {
                 stopped = true;
                 false
             }
-        }
-    });
+        });
     match control {
         Some(control) => Flow::Escaped(control),
         None if stopped => Flow::Stopped { pending: None },
@@ -16903,7 +16912,8 @@ fn owned_bridge<S: EvalSemantics>(
             shared = shared_value_code::<S>(expr, input, optional, reentry);
             shared.is_some()
         };
-        input.reindexed_within::<S>(&mut ReindexBudget::new(BRIDGE_TEXT_BUDGET, &mut over))
+        let limit = BRIDGE_TEXT_BUDGET_SET.load(core::sync::atomic::Ordering::Relaxed);
+        input.reindexed_within::<S>(&mut ReindexBudget::new(limit, &mut over))
     };
     // Same round trip, and the same `to_json_for_reindex` reasoning (#561), as
     // `eval_owned_input`.

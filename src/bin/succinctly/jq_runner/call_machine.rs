@@ -56,6 +56,11 @@ const READ_PERMILLE_ENV: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_READ_PERMILLE";
 /// unset, the library's own.
 const READS_PER_NODE_ENV: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_READS_PER_NODE";
 
+/// The length of bridge text past which the re-index bridge asks whether its value shares its
+/// parts (`path_mode::set_bridge_text_budget`, #7946), for the tests and the fuzz harness, which
+/// reach the shared-value run with small values; unset, the library's own (16 MiB).
+const BRIDGE_TEXT_BUDGET_ENV: &str = "SUCCINCTLY_DEBUG_BRIDGE_TEXT_BUDGET";
+
 /// Whether `value`, the content of [`SWITCH_ENV`], turns the machine on for a `succinctly yq` run:
 /// it is on unless the variable is `0` (#7977 step 6 made it the default).
 fn switch_value_on(value: Option<&OsStr>) -> bool {
@@ -102,6 +107,11 @@ fn configure_run(on: bool) {
         .and_then(|value| value.to_str()?.trim().parse::<usize>().ok())
     {
         path_mode::set_call_machine_reads_per_node(n);
+    }
+    if let Some(bytes) = std::env::var_os(BRIDGE_TEXT_BUDGET_ENV)
+        .and_then(|value| value.to_str()?.trim().parse::<usize>().ok())
+    {
+        path_mode::set_bridge_text_budget(bytes);
     }
 }
 
@@ -195,6 +205,7 @@ fn event_line(event: CallMachineEvent) -> &'static str {
         CallMachineEvent::OverDocument => "document",
         CallMachineEvent::Switched => "switched",
         CallMachineEvent::GivenBack => "given-back",
+        CallMachineEvent::SharedValue => "shared",
     }
 }
 
@@ -204,7 +215,8 @@ fn note_decision(event: CallMachineEvent) {
     let log = match event {
         CallMachineEvent::OverDocument
         | CallMachineEvent::Switched
-        | CallMachineEvent::GivenBack => &DOCUMENT_LOG,
+        | CallMachineEvent::GivenBack
+        | CallMachineEvent::SharedValue => &DOCUMENT_LOG,
         _ => &DECISION_LOG,
     };
     let Some(path) = log.get() else {
