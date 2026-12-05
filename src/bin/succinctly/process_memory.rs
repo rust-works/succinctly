@@ -404,12 +404,18 @@ mod apple {
         pub(super) phys_footprint: u64,
     }
 
-    /// `task_info(TASK_VM_INFO)` of this task, one system call, or `None` when it fails.
+    /// The words of a [`TaskVmInfo`], `TASK_VM_INFO_REV1_COUNT`: the count a kernel that fills
+    /// `phys_footprint` answers.
+    const REV1_COUNT: libc::mach_msg_type_number_t = (core::mem::size_of::<TaskVmInfo>()
+        / core::mem::size_of::<libc::natural_t>())
+        as libc::mach_msg_type_number_t;
+
+    /// `task_info(TASK_VM_INFO)` of this task, one system call, or `None` when it fails or the
+    /// kernel fills less than [`REV1_COUNT`] words, which leaves `phys_footprint` 0 (a kernel
+    /// before the first revision).
     pub(super) fn vm_info() -> Option<TaskVmInfo> {
         let mut info = TaskVmInfo::default();
-        let mut count = (core::mem::size_of::<TaskVmInfo>()
-            / core::mem::size_of::<libc::natural_t>())
-            as libc::mach_msg_type_number_t;
+        let mut count = REV1_COUNT;
         // SAFETY: a variable libSystem sets before `main` and never changes.
         let task = unsafe { mach_task_self_ };
         // SAFETY: `TASK_VM_INFO` writes at most `count` words of a `task_vm_info` into `info`,
@@ -422,7 +428,7 @@ mod apple {
                 &mut count,
             )
         };
-        (read == libc::KERN_SUCCESS).then_some(info)
+        (read == libc::KERN_SUCCESS && count >= REV1_COUNT).then_some(info)
     }
 
     /// The figure [`footprint`] reads from a `TASK_VM_INFO`: the physical footprint plus the
@@ -926,7 +932,7 @@ mod tests {
         const LEN: usize = 64 << 20;
         // What else the process may allocate or free between two reads.
         const SLACK: u64 = 4 << 20;
-        let read = || apple::vm_info().expect("task_info(TASK_VM_INFO)");
+        let read_info = || apple::vm_info().expect("task_info(TASK_VM_INFO)");
         let touch = |at: *mut u8| {
             for offset in (0..LEN).step_by(4096) {
                 // SAFETY: within the mapping made below, which is `LEN` bytes, readable and
@@ -934,7 +940,7 @@ mod tests {
                 unsafe { at.add(offset).write_volatile(1) };
             }
         };
-        let before = read();
+        let before = read_info();
         // SAFETY: a fresh private anonymous mapping, used only here and unmapped below.
         let at = unsafe {
             libc::mmap(
@@ -949,18 +955,35 @@ mod tests {
         assert_ne!(at, libc::MAP_FAILED);
         let at = at.cast::<u8>();
         touch(at);
-        let touched = read();
+        let touched = read_info();
         // SAFETY: advice on the whole mapping made above; it is written again before it is read.
         let advised = unsafe { libc::madvise(at.cast(), LEN, libc::MADV_FREE_REUSABLE) };
         assert_eq!(advised, 0);
         touch(at);
-        let retouched = read();
+        let retouched = read_info();
         let probe = resident().expect("a probe on macOS") as u64;
         // SAFETY: the mapping made above, no longer used.
         unsafe { libc::munmap(at.cast(), LEN) };
-        for info in [&before, &touched, &retouched] {
-            assert!(apple::held(info) >= info.phys_footprint);
-        }
+        // The figure is the footprint and more: it read at least the footprint the kernel
+        // reports by itself just before.
+        // SAFETY: `rusage_info_v2` is plain integers, for which all zeros is a value.
+        let mut rusage: libc::rusage_info_v2 = unsafe { core::mem::zeroed() };
+        // SAFETY: `RUSAGE_INFO_V2` writes a `rusage_info_v2` into the buffer it is given.
+        let read = unsafe {
+            libc::proc_pid_rusage(
+                libc::getpid(),
+                libc::RUSAGE_INFO_V2,
+                core::ptr::addr_of_mut!(rusage).cast(),
+            )
+        };
+        assert_eq!(read, 0);
+        let after = read_info();
+        assert!(
+            apple::held(&after) + SLACK >= rusage.ri_phys_footprint,
+            "{} {}",
+            apple::held(&after),
+            rusage.ri_phys_footprint
+        );
         let grown =
             |info: &apple::TaskVmInfo| apple::held(info).saturating_sub(apple::held(&before));
         assert!(
