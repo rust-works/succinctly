@@ -4,9 +4,13 @@
 //! - `delpaths` dropped every path holding a NaN before it deleted anything, so
 //!   `true | delpaths([[nan,0]])` printed `true`. jq keeps the path, sorts it before every other
 //!   number, and reads a NaN it has more path under with `jv_get`, which refuses it on anything
-//!   but an array or a `null` (`Cannot index boolean with number`). A NaN that ends its path, and
-//!   one met on an array or a `null`, never return in jq (it groups paths by equality and a NaN
-//!   equals nothing), so no row here has one.
+//!   but an array or a `null` (`Cannot index boolean with number`). jq groups the sorted paths by
+//!   `jv_equal`, which is true for one allocation, so a NaN from the `nan` builtin (or arithmetic)
+//!   equals nothing: when it ends its path, or is met on an array or a `null`, jq never returns,
+//!   and no row here has one. A NaN parsed from text (`fromjson`, `tonumber`, `--argjson`) equals
+//!   itself, so it ends its run and jq returns: one that ends its path is deleted as any number
+//!   is (`Cannot delete number field of object`), and one met on a `null` names nothing. Deleting
+//!   one from an array depends on the platform's `(int)NaN` in jq, so no row has that either.
 //! - `setpath` checked a slice descriptor on a `null` before the rest of the path. jq's `jv_get`
 //!   reads a `null` through any object key as `null` without looking at it, so the rest is
 //!   written first and its refusal wins: `null | setpath([{},null]; 9)` is
@@ -382,6 +386,81 @@ fn setpath_on_null_through_a_slice_builds_a_new_array_8310() -> Result<()> {
             r#"[[nan]] as $a | null | setpath([{"start":0,"end":null}]; $a) | .[0] == $a[0]"#,
             "",
             "true\n",
+            "",
+            0,
+        ),
+    ])
+}
+
+/// A NaN parsed from text equals itself in jq, so it ends its run of paths and jq returns: one
+/// that ends its path is deleted as any number is, from the container it is in, and one met on a
+/// `null` names nothing. Two separately parsed NaNs, and one bound once and used twice, delete
+/// the same.
+#[test]
+fn delpaths_deletes_a_parsed_nan_key_as_jq_does_8310() -> Result<()> {
+    const OBJECT: &str = "\"Cannot delete number field of object\"\n";
+    check(&[
+        (
+            r#"{"a":1} | delpaths("[[nan]]"|fromjson)"#,
+            "",
+            "",
+            "jq: error (at <unknown>): Cannot delete number field of object\n",
+            5,
+        ),
+        (
+            r#"true | try delpaths("[[nan]]"|fromjson) catch ."#,
+            "",
+            "\"Cannot delete fields from boolean\"\n",
+            "",
+            0,
+        ),
+        (
+            r#""s" | try delpaths("[[nan]]"|fromjson) catch ."#,
+            "",
+            "\"Cannot delete fields from string\"\n",
+            "",
+            0,
+        ),
+        (
+            r#"null | delpaths("[[nan]]"|fromjson)"#,
+            "",
+            "null\n",
+            "",
+            0,
+        ),
+        (
+            r#"{"a":1} | try (("nan"|tonumber) as $v | delpaths([[$v],[$v,0]])) catch ."#,
+            "",
+            OBJECT,
+            "",
+            0,
+        ),
+        (
+            r#"{"a":1} | try delpaths("[[nan],[nan]]"|fromjson) catch ."#,
+            "",
+            OBJECT,
+            "",
+            0,
+        ),
+        (
+            r#"{"a":{"b":1}} | try delpaths("[[\"a\",nan]]"|fromjson) catch ."#,
+            "",
+            OBJECT,
+            "",
+            0,
+        ),
+        (
+            r#"{"a":null,"b":1} | delpaths("[[\"a\",nan,0],[\"b\"]]"|fromjson)"#,
+            "",
+            "{\"a\":null}\n",
+            "",
+            0,
+        ),
+        // A NaN read from the input.
+        (
+            r#"try delpaths("[[nan]]"|fromjson) catch ."#,
+            "{\"a\":1}\n",
+            OBJECT,
             "",
             0,
         ),

@@ -103709,23 +103709,23 @@ fn delete_paths_sorted<S: EvalSemantics>(
     while i < paths.len() {
         let key = &paths[i][start];
         let mut j = i + 1;
-        while j < paths.len()
-            && compare_values::<S>(&paths[j][start], key) == core::cmp::Ordering::Equal
-        {
+        while j < paths.len() && same_delete_run::<S>(&paths[j][start], key) {
             j += 1;
         }
         // The run's first path is its shortest — a prefix sorts before its own
         // extensions — so this decides the whole run, and a repeated path
         // contributes one key rather than one deletion per mention.
         //
-        // A NaN is a run of its own, as in jq, which groups by equality (#8310). One that ends
-        // its path deletes nothing here: jq never returns from it (a key equal to nothing never
-        // ends its run, so jq appends it to the deletions forever). One with more path under it
-        // is read like any other key, which refuses it on anything but an array or a `null`
-        // (`Cannot index boolean with number`); jq loops forever on those two as well, and here
-        // they name nothing.
+        // A NaN from the `nan` builtin (or from arithmetic) is a run of its own, as in jq,
+        // which groups by equality and finds such a NaN equal to nothing (#8310). One that ends
+        // its path deletes nothing here: jq never returns from it (its run never ends, so jq
+        // appends it to the deletions forever). One with more path under it is read like any
+        // other key, which refuses it on anything but an array or a `null` (`Cannot index
+        // boolean with number`); jq loops forever on those two as well, and here they name
+        // nothing. A NaN parsed from text ends its run like any other key
+        // ([`same_delete_run`]), so jq returns from it, and it is deleted as any number is.
         if paths[i].len() == start + 1 {
-            if !is_nan_index_key(key) {
+            if !is_unequal_nan_key(key) {
                 del_keys.push(key);
             }
         } else {
@@ -103734,6 +103734,31 @@ fn delete_paths_sorted<S: EvalSemantics>(
         i = j;
     }
     delete_keys(value, &del_keys, yq_mode)
+}
+
+/// Whether `key` is a NaN jq finds equal to nothing, not even itself: one jq holds as a plain
+/// double (the `nan` builtin, arithmetic), which `delete_paths_sorted` sees as an `OwnedValue::Float`.
+/// A NaN parsed from text (`fromjson`, `tonumber`, an input, `--argjson`) keeps its spelling in a
+/// `NumberLiteral`, as jq keeps it in one allocation, which `jv_equal` finds equal to itself
+/// (#8310).
+fn is_unequal_nan_key(key: &OwnedValue) -> bool {
+    matches!(key, OwnedValue::Float(f) if f.is_nan())
+}
+
+/// Whether `next` continues the run of paths `delpaths` groups under `key` at one depth: jq's
+/// `jv_equal`, which is the value order's equality, except that a NaN parsed from text equals a
+/// NaN of the same spelling. jq's is the same *allocation* (two NaNs parsed separately are two
+/// runs there); the two answers differ only in how many keys one deletion names, and so only
+/// where jq's `(int)NaN` index is the platform's (#8310).
+fn same_delete_run<S: EvalSemantics>(next: &OwnedValue, key: &OwnedValue) -> bool {
+    match compare_values::<S>(next, key) {
+        core::cmp::Ordering::Equal => true,
+        _ => {
+            matches!(key, OwnedValue::NumberLiteral(..))
+                && is_nan_index_key(key)
+                && next.identical(key)
+        }
+    }
 }
 
 /// Recurse into the child of `value` under `key`. A key that names nothing is
@@ -114039,7 +114064,9 @@ fn delpaths_one<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 /// every other number), because jq reads a NaN key it has more path under with
 /// `jv_get`, which refuses it on anything but an array or a `null`:
 /// `true | delpaths([[nan,0]])` is `Cannot index boolean with number` (#8310).
-/// [`delete_paths_sorted`] says what it does at the NaN itself.
+/// [`delete_paths_sorted`] says what it does at the NaN itself, which depends on
+/// where the NaN came from: the `nan` builtin's never ends its run in jq, one
+/// parsed from text does.
 pub(crate) fn delpaths_jq_prepare(paths: OwnedValue) -> Result<ArrayVec, EvalError> {
     let OwnedValue::Array(mut paths) = paths else {
         return Err(EvalError::paths_must_be_array());
