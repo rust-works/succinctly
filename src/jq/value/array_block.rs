@@ -389,6 +389,13 @@ impl<V> Block<V> {
         self.ptr.as_ptr().cast_const().cast::<()>()
     }
 
+    /// The block's address as a number: a key for a walk that meets one block from several
+    /// parents and must count it once (#7946).
+    #[inline]
+    pub(crate) fn addr(&self) -> usize {
+        self.ptr.as_ptr() as usize
+    }
+
     /// Whether two handles are on one block (`Rc::ptr_eq`).
     #[inline]
     pub(crate) fn ptr_eq(&self, other: &Self) -> bool {

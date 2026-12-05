@@ -299,6 +299,18 @@ impl<V: Teardown> ObjectMapOf<V> {
         Rc::strong_count(&self.map) > 1
     }
 
+    /// The node this handle is, as a key: equal for two handles exactly when
+    /// [`ptr_eq`](Self::ptr_eq) holds, so a walk that meets one node from
+    /// several parents can count it once (#7946).
+    #[inline]
+    pub(crate) fn storage_key(&self) -> (usize, usize) {
+        let shadows = self
+            .shadows
+            .as_ref()
+            .map_or(0, |shadows| Rc::as_ptr(shadows) as usize);
+        (Rc::as_ptr(&self.map) as usize, shadows)
+    }
+
     /// A handle on the key at `pos` of the collapsed view that shares its
     /// storage ([`FieldMap::share_key`]), when this handle owns the map
     /// alone: a builder's just-built record, whose next sibling repeats the

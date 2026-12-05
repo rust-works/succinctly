@@ -532,7 +532,7 @@ use super::value::{
     infinite_float_preview_text, int_to_f64, jq_identical, jq_literal_int_to_f64, jq_numeric_cmp,
     numeric_repr_cmp, owned_value_eq, owned_value_eq_at_depth_generic, subarray_indices,
     subarray_positions, window_matches, ArrayVec, NumberRepr, ObjectMap, ObjectMapEntry,
-    ObjectMapOf, OwnedValue, ScalarKind,
+    ObjectMapOf, OwnedValue, ReindexBudget, ScalarKind,
 };
 
 // #7483: a call, a pipe a call leads and an `if` over an owned value, run on the tree.
@@ -16799,6 +16799,77 @@ fn eval_each_owned_past_front_doors_in<S: EvalSemantics>(
     owned_bridge::<S>(expr, input, optional, reentry, sink)
 }
 
+/// The length of bridge text past which [`owned_bridge`] asks whether its value shares its parts
+/// (#7946). Below it nothing is asked, and the write pays one compare per container for the
+/// limit: a text this long is written and indexed in tens of milliseconds, where jq answers at
+/// once at most a few times faster, so there is little to win. Past it the question is one walk
+/// of the value's distinct nodes ([`OwnedValue::written_and_held_nodes`]), against a write and
+/// an index of at least this many bytes that it saves or the bridge pays anyway.
+const BRIDGE_TEXT_BUDGET: usize = 16 << 20;
+
+/// How many times more nodes a value's text must write than the value holds for [`owned_bridge`]
+/// to run its program over the value as it is held (#7946). A tree that shares nothing writes
+/// each node once (1x), and one that places a part a second time here and there stays near it;
+/// a value built by sharing its parts doubles at each level (`[., .]` is 2x per level, so 2^28
+/// at depth 28), so 4x is far from the first and reached two levels into the second.
+const BRIDGE_SHARING_RATIO: u64 = 4;
+
+/// The call machine's code for running `expr` over `input` as it is held instead of through the
+/// bridge (#7946), once the bridge text of `input` has passed [`BRIDGE_TEXT_BUDGET`]: `input`
+/// shares its parts ([`BRIDGE_SHARING_RATIO`]) and the machine can run `expr` alone
+/// ([`super::path_mode::shared_value_code`]).
+///
+/// jq mode only, for a re-entry that rerooted nothing ([`Reentry::REBUILT`]) outside the embed
+/// table's scope, as the select door and the projection peel are, and never under `?`, whose
+/// suppression is the bridge's evaluator's.
+#[cold]
+#[inline(never)]
+fn shared_value_code<S: EvalSemantics>(
+    expr: &Expr,
+    input: &OwnedValue,
+    optional: bool,
+    reentry: Reentry,
+) -> Option<super::path_mode::SharedValueCode> {
+    if S::TAG != EvalTag::Jq
+        || optional
+        || reentry != Reentry::REBUILT
+        || super::eval_generic::embed_table_active()
+    {
+        return None;
+    }
+    let (written, held) = input.written_and_held_nodes()?;
+    if written / BRIDGE_SHARING_RATIO < held {
+        return None;
+    }
+    super::path_mode::shared_value_code(expr)
+}
+
+/// Run `code` over `input` as it is held, each output to `sink` (#7946): [`owned_bridge`]'s answer
+/// for a value that shares its parts.
+#[cold]
+#[inline(never)]
+fn run_shared_value(
+    code: &super::path_mode::SharedValueCode,
+    input: &OwnedValue,
+    sink: &mut dyn FnMut(OwnedValue) -> Demand,
+) -> Flow {
+    let mut stopped = false;
+    let control = super::path_mode::run_shared_value(code, input.clone(), &mut |value| {
+        match sink(value) {
+            Demand::Continue => true,
+            Demand::Stop => {
+                stopped = true;
+                false
+            }
+        }
+    });
+    match control {
+        Some(control) => Flow::Escaped(control),
+        None if stopped => Flow::Stopped { pending: None },
+        None => Flow::Exhausted,
+    }
+}
+
 /// The re-index bridge of [`eval_each_owned_past_front_doors_in`], once every door above it has
 /// declined: `input` written out and indexed, and `expr` run on that document.
 ///
@@ -16824,10 +16895,25 @@ fn owned_bridge<S: EvalSemantics>(
     // demoting rebuilds `expr` whenever it holds a marker at all.
     let expr = reentry.reroot::<S>(expr);
     let expr = expr.as_ref();
+    // #7946: a value whose text is long is asked whether it shares its parts, and one that does
+    // runs on the call machine as it is held, where the program lets it.
+    let mut shared = None;
+    let written = {
+        let mut over = || {
+            shared = shared_value_code::<S>(expr, input, optional, reentry);
+            shared.is_some()
+        };
+        input.reindexed_within::<S>(&mut ReindexBudget::new(BRIDGE_TEXT_BUDGET, &mut over))
+    };
     // Same round trip, and the same `to_json_for_reindex` reasoning (#561), as
     // `eval_owned_input`.
-    let doc = match input.reindexed::<S>() {
-        Ok(doc) => doc,
+    let doc = match written {
+        Ok(Some(doc)) => doc,
+        Ok(None) => match shared {
+            Some(code) => return run_shared_value(&code, input, sink),
+            // patchcov: coverage tolerate-line reason="unreachable: the write stops only when the code was found"
+            None => unreachable!("the bridge's write stops only for a shared value's code"),
+        },
         Err(error) => {
             // #5554: a value too deep to re-index still renders as text.
             return match text_peel_after_refusal::<S>(expr, input, &error) {

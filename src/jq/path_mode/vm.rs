@@ -5311,6 +5311,23 @@ fn decide_if(program: &Expr, mode: EvalTag, wanted: bool) -> Option<Compiled> {
     })
 }
 
+/// The machine's code for `program` as a program of its own over a value, outside the router's
+/// rule (#7946): for the re-index bridge's shared values ([`super::shared_value_code`]). Nothing
+/// is noted, since no route was decided: the program's route is the shipped evaluator's.
+#[cold]
+#[inline(never)]
+pub(super) fn compile_for_value(program: &Expr) -> Option<Compiled> {
+    let code = with_prelude(|prelude| {
+        compile::compile(&Interp::in_mode(prelude, EvalTag::Jq), program).ok()
+    })?;
+    Some(Compiled {
+        code,
+        keys: hands_out_keys(program),
+        spare: core::cell::Cell::default(),
+        doc_spare: core::cell::Cell::default(),
+    })
+}
+
 /// Tell the observer, if one is installed, of a decision, a compilation or a run over a document.
 pub(super) fn note(event: CallMachineEvent) {
     #[cfg(feature = "std")]

@@ -2591,6 +2591,14 @@ impl<V: Teardown> ArrayOf<V> {
         self.inner.strong_count() > 1
     }
 
+    /// The node this handle is, as a key: equal for two handles exactly when
+    /// [`ptr_eq`](Self::ptr_eq) holds, so a walk that meets one node from
+    /// several parents can count it once (#7946).
+    #[inline]
+    pub(crate) fn storage_key(&self) -> (usize, usize, usize) {
+        (self.inner.addr(), self.start, self.len)
+    }
+
     /// How many handles share this storage, this one included.
     #[inline]
     pub fn handles(&self) -> usize {
@@ -5498,8 +5506,24 @@ impl OwnedValue {
     /// pre-flight walk.
     pub fn to_json_for_reindex<S: EvalSemantics>(&self) -> Result<String, EvalError> {
         let mut out = String::new();
-        self.write_json_for_reindex::<S>(&mut out, 0)?;
+        self.write_json_for_reindex::<S>(&mut out, 0, &mut ReindexBudget::unlimited())
+            .map_err(WriteHalt::into_error)?;
         Ok(out)
+    }
+
+    /// [`to_json_for_reindex`](Self::to_json_for_reindex) within `budget` (#7946): `Ok(None)`
+    /// when the text passed the budget's limit and its `over` answered `true`, which stops the
+    /// write there.
+    fn to_json_for_reindex_within<S: EvalSemantics>(
+        &self,
+        budget: &mut ReindexBudget<'_>,
+    ) -> Result<Option<String>, EvalError> {
+        let mut out = String::new();
+        match self.write_json_for_reindex::<S>(&mut out, 0, budget) {
+            Ok(()) => Ok(Some(out)),
+            Err(WriteHalt::Budget) => Ok(None),
+            Err(WriteHalt::Error(error)) => Err(error),
+        }
     }
 
     /// [`to_json_for_reindex`](Self::to_json_for_reindex)'s text, appended to
@@ -5511,11 +5535,15 @@ impl OwnedValue {
     /// of a few hundred bytes, where the allocations are the whole cost). The
     /// bytes are the same as that form wrote; `reindex_text_matches_the_nested_form_3479`
     /// compares the two on every value shape.
+    ///
+    /// `budget` is asked at each container once the text is longer than its limit (#7946);
+    /// below it the cost is that one compare.
     fn write_json_for_reindex<S: EvalSemantics>(
         &self,
         out: &mut String,
         depth: usize,
-    ) -> Result<(), EvalError> {
+        budget: &mut ReindexBudget<'_>,
+    ) -> Result<(), WriteHalt> {
         use core::fmt::Write;
         check_value_tree_depth(depth)?;
         match self {
@@ -5593,16 +5621,22 @@ impl OwnedValue {
             // The bridge must keep the source literal at every length.
             Self::NumberLiteral(_, literal) => out.push_str(literal),
             Self::Array(arr) => {
+                if out.len() > budget.limit {
+                    budget.passed()?;
+                }
                 out.push('[');
                 for (i, v) in arr.iter().enumerate() {
                     if i > 0 {
                         out.push(',');
                     }
-                    v.write_json_for_reindex::<S>(out, depth + 1)?;
+                    v.write_json_for_reindex::<S>(out, depth + 1, budget)?;
                 }
                 out.push(']');
             }
             Self::Object(obj) => {
+                if out.len() > budget.limit {
+                    budget.passed()?;
+                }
                 out.push('{');
                 for (i, (k, v)) in obj.occurrences().enumerate() {
                     if i > 0 {
@@ -5611,7 +5645,7 @@ impl OwnedValue {
                     out.push('"');
                     let _ = write_json_body_jq(out, k);
                     out.push_str("\":");
-                    v.write_json_for_reindex::<S>(out, depth + 1)?;
+                    v.write_json_for_reindex::<S>(out, depth + 1, budget)?;
                 }
                 out.push('}');
             }
@@ -5740,6 +5774,98 @@ impl OwnedValue {
             S::REINDEX_BRIDGE_KEEPS_IDENTITY.then_some(self),
             self.is_scalar_root(),
         )
+    }
+
+    /// [`reindexed`](Self::reindexed) within `budget` (#7946): `Ok(None)`, and nothing indexed,
+    /// when the text passed the budget's limit and its `over` answered `true`.
+    pub(crate) fn reindexed_within<S: EvalSemantics>(
+        &self,
+        budget: &mut ReindexBudget<'_>,
+    ) -> Result<Option<ReindexedDoc>, EvalError> {
+        #[cfg(test)]
+        {
+            reindex_count::bump();
+            if let Self::String(text) = self {
+                reindex_count::bump_string(text.len());
+            }
+            if !self.is_scalar_root() {
+                reindex_count::bump_container();
+            }
+        }
+        let Some(text) = self.to_json_for_reindex_within::<S>(budget)? else {
+            return Ok(None);
+        };
+        ReindexedDoc::new(
+            text,
+            S::REINDEX_BRIDGE_KEEPS_IDENTITY.then_some(self),
+            self.is_scalar_root(),
+        )
+        .map(Some)
+    }
+
+    /// How many nodes this value's text writes out, and how many distinct nodes it holds
+    /// (#7946): a container met from several parents (`[., .]`'s element, `$x` placed twice) is
+    /// written once per parent but held once, so a value that shares its parts has far more of
+    /// the first than of the second, and the second is what jq holds. `None` past the value
+    /// depth the writer refuses at, where the writer's own refusal answers instead.
+    ///
+    /// One walk, linear in the distinct nodes: a container another handle shares is counted
+    /// once and its count remembered by its storage ([`ArrayOf::storage_key`],
+    /// [`ObjectMapOf::storage_key`]); one only this tree holds cannot be met twice and is not
+    /// remembered. An object's key is not a node here: the measure is a ratio, and keys only
+    /// scale both sides alike. The written count saturates.
+    pub(crate) fn written_and_held_nodes(&self) -> Option<(u64, u64)> {
+        #[derive(PartialEq, Eq, PartialOrd, Ord)]
+        enum Key {
+            Array(usize, usize, usize),
+            Object(usize, usize),
+        }
+        struct Walk {
+            seen: alloc::collections::BTreeMap<Key, u64>,
+            held: u64,
+        }
+        fn walk(value: &OwnedValue, depth: usize, w: &mut Walk) -> Option<u64> {
+            check_value_tree_depth(depth).ok()?;
+            let (key, children): (Option<Key>, &mut dyn Iterator<Item = &OwnedValue>) = match value
+            {
+                OwnedValue::Array(items) => (
+                    items.is_shared().then(|| {
+                        let (a, b, c) = items.storage_key();
+                        Key::Array(a, b, c)
+                    }),
+                    &mut items.iter(),
+                ),
+                OwnedValue::Object(map) => (
+                    map.is_shared().then(|| {
+                        let (a, b) = map.storage_key();
+                        Key::Object(a, b)
+                    }),
+                    &mut map.occurrences().map(|(_, v)| v),
+                ),
+                _ => {
+                    w.held += 1;
+                    return Some(1);
+                }
+            };
+            if let Some(written) = key.as_ref().and_then(|key| w.seen.get(key)) {
+                return Some(*written);
+            }
+            w.held += 1;
+            let mut written = 1u64;
+            for child in children {
+                written = written.saturating_add(walk(child, depth + 1, w)?);
+            }
+            if let Some(key) = key {
+                w.seen.insert(key, written);
+            }
+            Some(written)
+        }
+        let mut w = Walk {
+            seen: alloc::collections::BTreeMap::new(),
+            held: 0,
+        };
+        let written = walk(self, 0, &mut w)?;
+        Some((written, w.held))
     }
 
     /// [`reindexed`](Self::reindexed)'s document, spelled as `S` spells it but
@@ -5877,6 +6003,70 @@ pub struct ReindexedDoc {
     /// the text it was just escaped into -- which `-R` would otherwise do
     /// once per line.
     root_string: Option<OwnedValue>,
+}
+
+/// A byte limit on [`OwnedValue::reindexed_within`]'s text (#7946), and what to do past it.
+///
+/// Below `limit` the writer pays one compare per container. The first container written past it
+/// asks `over` once: `true` stops the write (the caller has a better route for a value that big),
+/// `false` lifts the limit and the write goes on as an unlimited one would.
+pub(crate) struct ReindexBudget<'a> {
+    limit: usize,
+    over: Option<&'a mut dyn FnMut() -> bool>,
+}
+
+impl<'a> ReindexBudget<'a> {
+    /// No limit: [`OwnedValue::to_json_for_reindex`]'s.
+    pub(crate) fn unlimited() -> Self {
+        Self {
+            limit: usize::MAX,
+            over: None,
+        }
+    }
+
+    /// Ask `over` once the text is longer than `limit` bytes.
+    pub(crate) fn new(limit: usize, over: &'a mut dyn FnMut() -> bool) -> Self {
+        Self {
+            limit,
+            over: Some(over),
+        }
+    }
+
+    /// The text has passed the limit: ask, once.
+    #[cold]
+    #[inline(never)]
+    fn passed(&mut self) -> Result<(), WriteHalt> {
+        self.limit = usize::MAX;
+        let stop = self.over.take().is_some_and(|over| over());
+        if stop {
+            Err(WriteHalt::Budget)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Why [`OwnedValue::write_json_for_reindex`] stopped: the value's own refusal, or its budget's.
+enum WriteHalt {
+    Error(EvalError),
+    Budget,
+}
+
+impl WriteHalt {
+    /// The error of a write whose budget never stops it.
+    fn into_error(self) -> EvalError {
+        match self {
+            Self::Error(error) => error,
+            // patchcov: coverage tolerate-line reason="unreachable: an unlimited budget never stops a write"
+            Self::Budget => unreachable!("an unlimited budget never stops a write"),
+        }
+    }
+}
+
+impl From<EvalError> for WriteHalt {
+    fn from(error: EvalError) -> Self {
+        Self::Error(error)
+    }
 }
 
 impl ReindexedDoc {
