@@ -745,8 +745,24 @@ pub fn e2_consistent(
     // The values owed: those before the NUL, or exactly what a release prints over the twin (a
     // slurp that a later fault or a file that will not open empties, say).
     let kept = kept_before_nul(s, shape, facts, false)
-        || twin.is_some_and(|(t171, t182)| s.stdout == t171.stdout || s.stdout == t182.stdout);
+        || twin.is_some_and(|(t171, t182)| s.stdout == t171.stdout || s.stdout == t182.stdout)
+        || (shape.seq
+            && twin.is_some_and(|(t171, t182)| reads_past_the_drop(s, t171, t182, shape)));
     floor && at_nul && status && kept
+}
+
+/// Under `--seq`, the values are jq 1.8.2's over the twin, and jq 1.7.1's over it are a prefix of
+/// them: jq 1.7.1 ended the stream early at an RS with nothing pending that opened its last read
+/// (#2998), which the reader reads past as jq 1.8.2 does (the #7718 exception). `before_nul`, from
+/// jq 1.7.1's reader, owes nothing there (seed 2, case 1810: `\x1e\x1e""\x007 `).
+fn reads_past_the_drop(s: &Transcript, t171: &Transcript, t182: &Transcript, shape: Shape) -> bool {
+    let (got, v182) = (
+        values(&s.stdout, shape, false),
+        values(&t182.stdout, shape, false),
+    );
+    got.len() == v182.len()
+        && starts_with(&got, &v182)
+        && starts_with(&v182, &values(&t171.stdout, shape, false))
 }
 
 /// E2's ground that succinctly does not implement yet (#7966): the NUL is the first fault (no
@@ -1751,6 +1767,60 @@ mod tests {
         );
         assert_ne!(
             classify(stream, &first, &r171, &r182, trace, &facts),
+            Class::E2
+        );
+    }
+
+    /// Seed 2, case 1810 (`--seq -n`, captured from jq 1.7.1 and 1.8.2): RS, RS, `""`, NUL, `7`.
+    /// jq 1.7.1 prints nothing over the stream or the twin (#2998); the reader reads past that drop
+    /// (#7718), so its values are jq 1.8.2's over the twin. A value jq 1.8.2's twin run does not
+    /// print is still not E2, and without `--seq` there is no drop to read past.
+    #[test]
+    fn under_seq_the_values_owed_read_past_the_2998_drop_1810() {
+        let shape = Shape {
+            trace: true,
+            seq: true,
+            ..Shape::default()
+        };
+        let stream = b"\x1e\x1e\"\"\x007 ";
+        let r171 = tb(b"", b"", 0);
+        let r182 = tb(
+            b"\x1e[\"V\",\"\",\"a.json\",0]\n\x1e[\"E\",\"Invalid numeric literal at line 1, column 7 (need RS to resync)\",\"a.json\",0]\n",
+            b"",
+            0,
+        );
+        let t171 = tb(b"", b"", 0);
+        let t182 = tb(
+            b"\x1e[\"V\",\"\",\"a.json\",0]\n\x1e[\"E\",\"Unmatched '}' at line 1, column 5 (need RS to resync)\",\"a.json\",0]\n\x1e[\"V\",7,\"a.json\",0]\n",
+            b"",
+            0,
+        );
+        let facts = Facts {
+            before_nul: values_before_nul(stream, true).expect("the 1.7.1 reader"),
+            nul_twin: Some((t171, t182)),
+            ..Facts::default()
+        };
+        let s = tb(
+            b"\x1e[\"V\",\"\",\"a.json\",0]\n\x1e[\"E\",\"Invalid character at line 1, column 5 (need RS to resync)\",\"a.json\",0]\n\x1e[\"V\",7,\"a.json\",0]\n",
+            b"",
+            0,
+        );
+        assert_eq!(classify(stream, &s, &r171, &r182, shape, &facts), Class::E2);
+        let no_seq = Shape {
+            seq: false,
+            ..shape
+        };
+        assert_ne!(
+            classify(stream, &s, &r171, &r182, no_seq, &facts),
+            Class::E2
+        );
+        let extra = tb(
+            &[&s.stdout[..], b"\x1e[\"V\",8,\"a.json\",0]\n"].concat(),
+            b"",
+            0,
+        );
+        assert_ne!(
+            classify(stream, &extra, &r171, &r182, shape, &facts),
             Class::E2
         );
     }
