@@ -154,6 +154,18 @@ pub mod oracle {
     }
 }
 
+/// The bytes jq's last read comes from: the last named file's, or standard input's.
+fn last_read_source(case: &Case) -> Vec<u8> {
+    match case.entry {
+        Entry::Files => case
+            .files
+            .last()
+            .and_then(|f| f.data.clone())
+            .unwrap_or_default(),
+        Entry::StdinFile | Entry::StdinPipe => case.stream(),
+    }
+}
+
 /// `case` with every escape jq's parser rejects made valid in place
 /// ([`classify::escapes_made_valid`]), file by file.
 fn escapes_made_valid(case: &Case) -> Case {
@@ -427,6 +439,7 @@ pub fn run_case(cfg: &Config, case: Case, dir: &Path) -> Result<Outcome, String>
         escapes_valid,
         nul_twin,
         twin_before_fault,
+        last_read_holds_rs: classify::last_read_holds_rs(&last_read_source(&case)),
     };
     let class = classify::classify(&stream, &subject, &jq171, &jq182, shape(&case, cfg), &facts);
     let kind = classify::kind(&subject, &jq171);

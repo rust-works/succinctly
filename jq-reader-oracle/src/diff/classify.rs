@@ -57,6 +57,25 @@ pub struct Facts {
     /// How many items jq 1.7.1's and jq 1.8.2's readers gave over the twin before their first
     /// parse error, as [`Facts::before_fault`] is over the stream.
     pub twin_before_fault: [Option<usize>; 2],
+    /// jq 1.7.1's last read, the one that reaches the end of the last file, holds an RS
+    /// ([`last_read_holds_rs`]): the ground of #2998's drop under `--seq`.
+    pub last_read_holds_rs: bool,
+}
+
+/// Whether jq 1.7.1's last read of `last` (the last file's bytes, or standard input's) holds an RS.
+/// `fgets` reads a line, or 4,095 bytes of one; the read that sets `is_last` is the one that meets
+/// the end of the file, which a file ending in a newline meets only with an empty read. An RS
+/// that resets the parser without completing a value (nothing pending, or an unfinished container
+/// it drops) makes `jv_parser_next` return an invalid with no message, and in the call that made
+/// that read `jq_util_input_next_input` takes it for "no more input" (#2998), so the stream ends
+/// there under `--seq`. Case 1810: `\x1e0\n[ \x1e"a"`, a NUL, `7 8,1]` ends after `0`.
+pub fn last_read_holds_rs(last: &[u8]) -> bool {
+    let start = last.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    let len = last.len() - start;
+    if len == 0 || len.is_multiple_of(4095) {
+        return false;
+    }
+    last[start + 4095 * ((len - 1) / 4095)..].contains(&0x1e)
 }
 
 /// The verdict on one case.
@@ -747,6 +766,7 @@ pub fn e2_consistent(
     let kept = kept_before_nul(s, shape, facts, false)
         || twin.is_some_and(|(t171, t182)| s.stdout == t171.stdout || s.stdout == t182.stdout)
         || (shape.seq
+            && facts.last_read_holds_rs
             && twin.is_some_and(|(t171, t182)| reads_past_the_drop(s, t171, t182, shape)));
     floor && at_nul && status && kept
 }
@@ -754,7 +774,9 @@ pub fn e2_consistent(
 /// Under `--seq`, the values are jq 1.8.2's over the twin, and jq 1.7.1's over it are a prefix of
 /// them: jq 1.7.1 ended the stream early at an RS with nothing pending that opened its last read
 /// (#2998), which the reader reads past as jq 1.8.2 does (the #7718 exception). `before_nul`, from
-/// jq 1.7.1's reader, owes nothing there (seed 2, case 1810: `\x1e\x1e""\x007 `).
+/// jq 1.7.1's reader, owes nothing there (seed 2, case 1810). The caller also requires
+/// [`Facts::last_read_holds_rs`]; which RS of that read resets the parser without a value is not
+/// modelled, so a stream whose last read holds any RS is let through on the prefix alone.
 fn reads_past_the_drop(s: &Transcript, t171: &Transcript, t182: &Transcript, shape: Shape) -> bool {
     let (got, v182) = (
         values(&s.stdout, shape, false),
@@ -1772,7 +1794,9 @@ mod tests {
     }
 
     /// Seed 2, case 1810 (`--seq -n`, captured from jq 1.7.1 and 1.8.2): RS, RS, `""`, NUL, `7`.
-    /// jq 1.7.1 prints nothing over the stream or the twin (#2998); the reader reads past that drop
+    /// Under this trace (`label $d | ... break $d`), jq 1.7.1 prints nothing over the stream or the
+    /// twin: its first `input` meets the empty record opening its last read (#2998), and the
+    /// program stops at that `break`. The reader reads past that drop
     /// (#7718), so its values are jq 1.8.2's over the twin. A value jq 1.8.2's twin run does not
     /// print is still not E2, and without `--seq` there is no drop to read past.
     #[test]
@@ -1798,8 +1822,10 @@ mod tests {
         let facts = Facts {
             before_nul: values_before_nul(stream, true).expect("the 1.7.1 reader"),
             nul_twin: Some((t171, t182)),
+            last_read_holds_rs: last_read_holds_rs(stream),
             ..Facts::default()
         };
+        assert!(facts.last_read_holds_rs);
         let s = tb(
             b"\x1e[\"V\",\"\",\"a.json\",0]\n\x1e[\"E\",\"Invalid character at line 1, column 5 (need RS to resync)\",\"a.json\",0]\n\x1e[\"V\",7,\"a.json\",0]\n",
             b"",
@@ -1814,6 +1840,15 @@ mod tests {
             classify(stream, &s, &r171, &r182, no_seq, &facts),
             Class::E2
         );
+        // Without the drop's ground, a shorter jq 1.7.1 run is not the drop.
+        let no_drop = Facts {
+            last_read_holds_rs: false,
+            ..facts.clone()
+        };
+        assert_ne!(
+            classify(stream, &s, &r171, &r182, shape, &no_drop),
+            Class::E2
+        );
         let extra = tb(
             &[&s.stdout[..], b"\x1e[\"V\",8,\"a.json\",0]\n"].concat(),
             b"",
@@ -1823,6 +1858,27 @@ mod tests {
             classify(stream, &extra, &r171, &r182, shape, &facts),
             Class::E2
         );
+    }
+
+    #[test]
+    fn the_last_read_is_the_one_that_meets_the_end_of_the_file() {
+        assert!(last_read_holds_rs(b"\x1e\x1e\"\"\x007 "));
+        // Seed 2 case 1810: the RS drops the open `[`.
+        assert!(last_read_holds_rs(b"\x1e0\n[ \x1e\"a\"\x007 8,1]"));
+        assert!(last_read_holds_rs(b"\x1e1\n\x1e[1"));
+        // A file ending in a newline meets its end with an empty read.
+        assert!(!last_read_holds_rs(b"\x1e1\n\x1e[1\n"));
+        assert!(!last_read_holds_rs(b"\x1e1\n [1 2"));
+        assert!(!last_read_holds_rs(b""));
+        // A line longer than a read: its last 4,095-byte piece, or none when it fills its reads.
+        let mut long = vec![b' '; 4095];
+        long.extend_from_slice(b"\x1e1");
+        assert!(last_read_holds_rs(&long));
+        assert!(!last_read_holds_rs(&long[..4095]));
+        let mut early = b"\x1e".to_vec();
+        early.extend_from_slice(&[b' '; 4096]);
+        early.push(b'1');
+        assert!(!last_read_holds_rs(&early));
     }
 
     #[test]
