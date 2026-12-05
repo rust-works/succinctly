@@ -103196,74 +103196,80 @@ fn set_value_at_path_impl<S: EvalSemantics, const YQ_SETPATH: bool>(
             // on anything else the refusal names the container, which is why
             // `{"a":1} | setpath([{"foo":1}]; 9)` is `Cannot index object with
             // object` while `"abc"` and `null` report the malformed descriptor.
-            if !matches!(
-                value,
-                OwnedValue::Array(_) | OwnedValue::Null | OwnedValue::String(_)
-            ) {
-                return Err(EvalError::cannot_index(value.type_name(), key));
-            }
-            let bounds = SliceBounds::from_descriptor(desc)?;
-            // jq reads a string slice but will not write one back -- but
-            // that refusal is only correct once the slice itself *is* the
-            // write. A chained path with more path after the slice
-            // (`rest` non-empty) needs *that* continuation's own
-            // navigation to be the answer instead, not this refusal
-            // (#1338, mirroring #1321's identical `terminal_write`
-            // distinction in `through_slice` -- confirmed live:
-            // `"hello" | setpath([{"start":0,"end":1},"b"]; 5)` matches
-            // real jq's "Cannot index string with string \"b\"", not this
-            // refusal).
-            //
-            // A `String` value can never be indexed by any key type in
-            // this function's own dispatch -- every arm below either
-            // narrows to `Object`/`Array`/`Null` or falls to a catch-all
-            // `Err` -- so *every* continuation of a string-sliced target
-            // ends in an error, fully determined by `rest`'s own
-            // structure alone. Found this out by first writing the
-            // obvious version -- read the actual substring, recurse into
-            // it, forward the result -- and having code review catch
-            // that it stack-overflows on a long chain of slice
-            // descriptors (recursion depth scales with `rest.len()`,
-            // unbounded) while also burning O(chain length x string
-            // length) time/memory materializing substrings nothing ever
-            // reads, since every one of them was destined to error
-            // anyway. This walks `rest` with a plain loop instead --
-            // O(remaining slice-descriptor count), no recursion, no
-            // substring ever built -- to find the exact same error the
-            // real read-through-and-recurse would have, without paying
-            // for it.
-            if matches!(value, OwnedValue::String(_)) {
-                if rest.is_empty() {
+            let mut arr = match value {
+                OwnedValue::Array(arr) => arr,
+                // jq reads the child with `jv_get` before recursing, and that reads a `null`
+                // through any object key as `null`, rather than as an empty array and without
+                // looking at the descriptor -- which is what makes
+                // `null | setpath([{"start":0,"end":1},"a"]; 9)` build `{"a":9}` and then fail
+                // the array check. So on a `null` the rest of the path is written first, and the
+                // descriptor is checked only by the `jv_set` that splices the answer back, after
+                // it: the rest's own refusal wins (`null | setpath([{},null]; 9)` is
+                // `Cannot index null with null`, #8310). An array or a string has its descriptor
+                // checked by `jv_get`, before the rest is reached.
+                OwnedValue::Null => {
+                    let written =
+                        set_value_at_path_impl::<S, YQ_SETPATH>(OwnedValue::Null, rest, new_val)?;
+                    SliceBounds::from_descriptor(desc)?;
+                    return match written {
+                        OwnedValue::Array(items) => Ok(OwnedValue::Array(items)),
+                        _ => Err(EvalError::slice_assign_non_array()),
+                    };
+                }
+                OwnedValue::String(_) => {
+                    SliceBounds::from_descriptor(desc)?;
+                    // jq reads a string slice but will not write one back -- but
+                    // that refusal is only correct once the slice itself *is* the
+                    // write. A chained path with more path after the slice
+                    // (`rest` non-empty) needs *that* continuation's own
+                    // navigation to be the answer instead, not this refusal
+                    // (#1338, mirroring #1321's identical `terminal_write`
+                    // distinction in `through_slice` -- confirmed live:
+                    // `"hello" | setpath([{"start":0,"end":1},"b"]; 5)` matches
+                    // real jq's "Cannot index string with string \"b\"", not this
+                    // refusal).
+                    //
+                    // A `String` value can never be indexed by any key type in
+                    // this function's own dispatch -- every arm below either
+                    // narrows to `Object`/`Array`/`Null` or falls to a catch-all
+                    // `Err` -- so *every* continuation of a string-sliced target
+                    // ends in an error, fully determined by `rest`'s own
+                    // structure alone. Found this out by first writing the
+                    // obvious version -- read the actual substring, recurse into
+                    // it, forward the result -- and having code review catch
+                    // that it stack-overflows on a long chain of slice
+                    // descriptors (recursion depth scales with `rest.len()`,
+                    // unbounded) while also burning O(chain length x string
+                    // length) time/memory materializing substrings nothing ever
+                    // reads, since every one of them was destined to error
+                    // anyway. This walks `rest` with a plain loop instead --
+                    // O(remaining slice-descriptor count), no recursion, no
+                    // substring ever built -- to find the exact same error the
+                    // real read-through-and-recurse would have, without paying
+                    // for it.
+                    if rest.is_empty() {
+                        return Err(EvalError::cannot_update_string_slices());
+                    }
+                    for next_key in rest {
+                        let OwnedValue::Object(desc) = next_key else {
+                            return Err(EvalError::cannot_index("string", next_key));
+                        };
+                        // Validates this key's own descriptor exactly as the
+                        // real recursive walk would have, one level deeper --
+                        // a malformed one still errors here, before ever
+                        // reaching the "cannot index a string" question.
+                        SliceBounds::from_descriptor(desc)?;
+                    }
+                    // Every remaining key was itself a well-formed slice
+                    // descriptor with nothing else to disqualify it; the last
+                    // one is a terminal write against the (never-materialized)
+                    // sliced substring.
                     return Err(EvalError::cannot_update_string_slices());
                 }
-                for next_key in rest {
-                    let OwnedValue::Object(desc) = next_key else {
-                        return Err(EvalError::cannot_index("string", next_key));
-                    };
-                    // Validates this key's own descriptor exactly as the
-                    // real recursive walk would have, one level deeper --
-                    // a malformed one still errors here, before ever
-                    // reaching the "cannot index a string" question.
-                    SliceBounds::from_descriptor(desc)?;
-                }
-                // Every remaining key was itself a well-formed slice
-                // descriptor with nothing else to disqualify it; the last
-                // one is a terminal write against the (never-materialized)
-                // sliced substring.
-                return Err(EvalError::cannot_update_string_slices());
-            }
-            // jq reads the child with `jv_get` before recursing, and a `null`
-            // root reads as `null` rather than as an empty array — which is
-            // what makes `null | setpath([{"start":0,"end":1},"a"]; 9)` build
-            // `{"a":9}` and then fail the array check below, as jq does.
-            let (mut arr, sub, range) = match value {
-                OwnedValue::Array(arr) => {
-                    let range = bounds.resolve(arr.len());
-                    let sub = OwnedValue::Array(arr[range.clone()].to_vec().into());
-                    (arr, sub, range)
-                }
-                _ => (ArrayVec::new(), OwnedValue::Null, 0..0),
+                other => return Err(EvalError::cannot_index(other.type_name(), key)),
             };
+            let range = SliceBounds::from_descriptor(desc)?.resolve(arr.len());
+            let sub = OwnedValue::Array(arr[range.clone()].to_vec().into());
             let OwnedValue::Array(items) =
                 set_value_at_path_impl::<S, YQ_SETPATH>(sub, rest, new_val)?
             else {
@@ -103706,8 +103712,17 @@ fn delete_paths_sorted<S: EvalSemantics>(
         // The run's first path is its shortest — a prefix sorts before its own
         // extensions — so this decides the whole run, and a repeated path
         // contributes one key rather than one deletion per mention.
+        //
+        // A NaN is a run of its own, as in jq, which groups by equality (#8310). One that ends
+        // its path deletes nothing here: jq never returns from it (a key equal to nothing never
+        // ends its run, so jq appends it to the deletions forever). One with more path under it
+        // is read like any other key, which refuses it on anything but an array or a `null`
+        // (`Cannot index boolean with number`); jq loops forever on those two as well, and here
+        // they name nothing.
         if paths[i].len() == start + 1 {
-            del_keys.push(key);
+            if !is_nan_index_key(key) {
+                del_keys.push(key);
+            }
         } else {
             value = delete_paths_under::<S>(value, key, &paths[i..j], start + 1)?;
         }
@@ -114008,11 +114023,16 @@ fn delpaths_one<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 }
 
 /// jq mode's `delpaths` argument, validated and ready to apply: every entry
-/// must be an array (checked before anything is deleted), a path holding a
-/// NaN names no element at any depth and is dropped, and the list is sorted
-/// in jq's value order, so the batch applies as one regardless of the order
-/// written. The one definition [`delpaths_one`] and the path-mode
+/// must be an array (checked before anything is deleted), and the list is
+/// sorted in jq's value order, so the batch applies as one regardless of the
+/// order written. The one definition [`delpaths_one`] and the path-mode
 /// interpreter (#5223) share.
+///
+/// A path holding a NaN stays in the list, in the place jq sorts it to (before
+/// every other number), because jq reads a NaN key it has more path under with
+/// `jv_get`, which refuses it on anything but an array or a `null`:
+/// `true | delpaths([[nan,0]])` is `Cannot index boolean with number` (#8310).
+/// [`delete_paths_sorted`] says what it does at the NaN itself.
 pub(crate) fn delpaths_jq_prepare(paths: OwnedValue) -> Result<ArrayVec, EvalError> {
     let OwnedValue::Array(mut paths) = paths else {
         return Err(EvalError::paths_must_be_array());
@@ -114029,12 +114049,14 @@ pub(crate) fn delpaths_jq_prepare(paths: OwnedValue) -> Result<ArrayVec, EvalErr
     {
         return Err(EvalError::path_must_be_array_not(bad.type_name()));
     }
-    // Every path is an array by now (checked above).
-    paths.make_vec().retain(|path| {
-        !matches!(path, OwnedValue::Array(components)
-            if components.iter().any(|key| matches!(key, OwnedValue::Float(f) if f.is_nan())))
-    });
-    paths.sort_by(compare_values::<JqSemantics>);
+    // `sort_like_jq`, not `sort_by`: jq orders a NaN before another NaN both ways, which is no
+    // ordering `[T]::sort_by` may be given; two paths that meet a NaN at the same place are a tie
+    // that keeps the order written.
+    sort_like_jq(
+        &mut paths.make_vec(),
+        compare_values::<JqSemantics>,
+        value_has_nan,
+    );
     Ok(paths)
 }
 
