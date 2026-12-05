@@ -98,7 +98,7 @@
 #![cfg_attr(not(feature = "std"), allow(dead_code))]
 
 #[cfg(not(test))]
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 
 use core::ops::Range;
 
@@ -155,15 +155,15 @@ pub(crate) enum Element<C> {
     Past,
 }
 
-/// No block walked yet ([`Positions::block`]).
+/// No block walked yet ([`Sample::block`]).
 const NO_BLOCK: usize = usize::MAX;
 
 /// Where the first [`count`](Self::count) elements of one array are, for an
 /// [`ElementIndex`] (all of them) and an [`ElementPrefix`] (those its reads
 /// walked past), as the walk that recorded them found them.
 ///
-/// While they fit in [`cap`] ids, the node id of every element (`shift` 0).
-/// Past that, a sample (#8354): the [`DocumentElements::head_id`] of the list
+/// While they fit in [`cap`] ids, the node id of every element. Past that, a
+/// sample (#8354, [`Sample`]): the [`DocumentElements::head_id`] of the list
 /// standing at every `2^shift`-th element, `shift` the least that fits, and a
 /// read walks from the sample before it to its element. The block of `2^shift`
 /// elements a read walked is kept, so a loop over the array in either order
@@ -171,28 +171,45 @@ const NO_BLOCK: usize = usize::MAX;
 /// costs at most `2^shift` steps. A sample is a head id rather than the
 /// element's own id because the walk resumes from a list, and a YAML list
 /// stands at a `-` wrapper its element is not.
+///
+/// Below the cap it is the vector of ids it was before sampling plus one
+/// pointer: the memo moves its entry on every read, and with the sample's
+/// state inline an entry grew from 48 bytes to 96, which cost 2-3% on a loop
+/// of reads of an array of 200,000 to 2,000,000 elements (#8354 review).
 struct Positions {
-    /// log2 of the stride between recorded elements: 0 while each is.
-    shift: u32,
-    /// `shift` 0: the node id of element `k` at `k`. Otherwise the head id of
-    /// the list standing at element `k << shift` at `k`.
+    /// No sample: the node id of element `k` at `k`, every recorded element.
+    /// A sample: the head id of the list standing at element `k << shift` at
+    /// `k`.
     ids: Vec<usize>,
+    /// The sample's state, once the elements outgrew [`cap`].
+    sample: Option<Box<Sample>>,
+}
+
+/// The state of a [`Positions`] past the cap (#8354).
+struct Sample {
+    /// log2 of the stride between recorded elements, at least 1.
+    shift: u32,
     /// The elements recorded.
     count: usize,
-    /// `shift` > 0: the number of the block of `2^shift` elements a read last
-    /// walked ([`NO_BLOCK`] for none), and its elements' node ids.
+    /// The number of the block of `2^shift` elements a read last walked
+    /// ([`NO_BLOCK`] for none), and its elements' node ids.
     block: usize,
     block_ids: Vec<usize>,
 }
 
 impl Positions {
+    /// Empty, recording every `2^shift`-th element.
     fn new(shift: u32) -> Self {
         Self {
-            shift,
             ids: Vec::new(),
-            count: 0,
-            block: NO_BLOCK,
-            block_ids: Vec::new(),
+            sample: (shift > 0).then(|| {
+                Box::new(Sample {
+                    shift,
+                    count: 0,
+                    block: NO_BLOCK,
+                    block_ids: Vec::new(),
+                })
+            }),
         }
     }
 
@@ -203,6 +220,21 @@ impl Positions {
             shift += 1;
         }
         shift
+    }
+
+    /// The elements recorded.
+    #[inline]
+    fn count(&self) -> usize {
+        match &self.sample {
+            None => self.ids.len(),
+            Some(sample) => sample.count,
+        }
+    }
+
+    /// log2 of the stride between recorded elements: 0 while each is.
+    #[cfg(test)]
+    fn shift(&self) -> u32 {
+        self.sample.as_ref().map_or(0, |s| s.shift)
     }
 
     /// The ids it holds, which is what the memo's budget charges: never more
@@ -222,25 +254,30 @@ impl Positions {
     /// id that would not fit is pushed.
     #[inline(always)]
     fn record<E: DocumentElements>(&mut self, whole: &E, at: &E, cursor: &E::Cursor, cap: usize) {
-        if self.shift == 0 && self.ids.len() < cap {
+        if self.sample.is_none() && self.ids.len() < cap {
             push_within(&mut self.ids, cursor.node_id(), cap);
         } else {
             self.record_sampled(whole, at, cap);
         }
-        self.count += 1;
     }
 
-    /// [`record`](Self::record) at a stride, or at the cap.
-    #[inline]
+    /// [`record`](Self::record) past the cap, out of line: below it, the build
+    /// loop holds only the push it held before sampling.
+    #[inline(never)]
     fn record_sampled<E: DocumentElements>(&mut self, whole: &E, at: &E, cap: usize) {
-        if self.shift == 0 {
+        if self.sample.is_none() {
             self.coarsen(whole);
         }
-        if self.count & ((1 << self.shift) - 1) == 0 {
+        let due = |s: &Self| {
+            s.sample
+                .as_ref()
+                .is_some_and(|s| s.count & ((1 << s.shift) - 1) == 0)
+        };
+        if due(self) {
             if self.ids.len() >= cap {
                 self.coarsen(whole);
             }
-            if self.count & ((1 << self.shift) - 1) == 0 {
+            if due(self) {
                 // A list standing at an element has a head; an id that names
                 // no node only sends the reads of its block to the walk.
                 push_within(
@@ -249,6 +286,9 @@ impl Positions {
                     cap,
                 );
             }
+        }
+        if let Some(sample) = &mut self.sample {
+            sample.count += 1;
         }
     }
 
@@ -260,30 +300,40 @@ impl Positions {
     #[cold]
     #[inline(never)]
     fn coarsen<E: DocumentElements>(&mut self, whole: &E) {
-        if self.shift == 0 {
-            self.ids.clear();
-            let mut list = *whole;
-            for k in 0..self.count {
-                if k & 1 == 0 {
-                    self.ids
-                        .push(list.head_id().map_or(usize::MAX, |(id, _)| id));
+        match &mut self.sample {
+            None => {
+                let count = self.ids.len();
+                self.ids.clear();
+                let mut list = *whole;
+                for k in 0..count {
+                    if k & 1 == 0 {
+                        self.ids
+                            .push(list.head_id().map_or(usize::MAX, |(id, _)| id));
+                    }
+                    if let Some((_, rest)) = list.uncons_cursor() {
+                        list = rest;
+                    }
                 }
-                if let Some((_, rest)) = list.uncons_cursor() {
-                    list = rest;
-                }
+                note_walked(count);
+                self.sample = Some(Box::new(Sample {
+                    shift: 1,
+                    count,
+                    block: NO_BLOCK,
+                    block_ids: Vec::new(),
+                }));
             }
-            note_walked(self.count);
-        } else {
-            let mut k = 0usize;
-            self.ids.retain(|_| {
-                k += 1;
-                k & 1 == 1
-            });
+            Some(sample) => {
+                let mut k = 0usize;
+                self.ids.retain(|_| {
+                    k += 1;
+                    k & 1 == 1
+                });
+                sample.shift += 1;
+                sample.block = NO_BLOCK;
+                sample.block_ids = Vec::new();
+            }
         }
         self.ids.shrink_to_fit();
-        self.shift += 1;
-        self.block = NO_BLOCK;
-        self.block_ids = Vec::new();
     }
 
     /// The cursor of recorded element `index` of the array whose whole list
@@ -291,21 +341,53 @@ impl Positions {
     /// (the caller then walks).
     #[inline]
     fn get<E: DocumentElements>(&mut self, whole: &E, index: usize) -> Option<E::Cursor> {
-        let (head, _) = whole.uncons_cursor()?;
-        if self.shift == 0 {
+        match &mut self.sample {
             // Every recorded element has its id: `ids` ends where they do.
-            return head.at_node_id(*self.ids.get(index)?);
+            None => whole.uncons_cursor()?.0.at_node_id(*self.ids.get(index)?),
+            Some(sample) => sample.get(&self.ids, whole, index),
         }
-        self.sampled(whole, &head, index)
     }
 
-    /// [`get`](Self::get) from a sample, out of line: an array this long is
-    /// rare, and the common read stays as small as it was before sampling.
+    /// The cursors of recorded elements `range`, or `None` when the range runs
+    /// past them or an id does not resolve (the caller then walks).
+    fn range<E: DocumentElements>(&self, whole: &E, range: Range<usize>) -> Option<Vec<E::Cursor>> {
+        let Some(sample) = &self.sample else {
+            let (head, _) = whole.uncons_cursor()?;
+            return self
+                .ids
+                .get(range)?
+                .iter()
+                .map(|id| head.at_node_id(*id))
+                .collect();
+        };
+        if range.end > sample.count {
+            return None;
+        }
+        let mut list = whole.at_head_id(*self.ids.get(range.start >> sample.shift)?)?;
+        let skip = range.start & ((1 << sample.shift) - 1);
+        for _ in 0..skip {
+            list = list.uncons_cursor()?.1;
+        }
+        let mut cursors = Vec::with_capacity(range.len());
+        for _ in range.clone() {
+            let (cursor, rest) = list.uncons_cursor()?;
+            cursors.push(cursor);
+            list = rest;
+        }
+        note_walked(skip + range.len());
+        Some(cursors)
+    }
+}
+
+impl Sample {
+    /// [`Positions::get`] from a sample whose head ids are `ids`, out of line:
+    /// an array this long is rare, and the common read stays as small as it
+    /// was before sampling.
     #[inline(never)]
-    fn sampled<E: DocumentElements>(
+    fn get<E: DocumentElements>(
         &mut self,
+        ids: &[usize],
         whole: &E,
-        head: &E::Cursor,
         index: usize,
     ) -> Option<E::Cursor> {
         if index >= self.count {
@@ -323,7 +405,7 @@ impl Positions {
             let start = block << self.shift;
             let end = (start + (1 << self.shift)).min(self.count);
             self.block_ids.reserve_exact(end - start);
-            let mut list = whole.at_head_id(*self.ids.get(block)?)?;
+            let mut list = whole.at_head_id(*ids.get(block)?)?;
             for _ in start..end {
                 let (cursor, rest) = list.uncons_cursor()?;
                 self.block_ids.push(cursor.node_id());
@@ -332,35 +414,10 @@ impl Positions {
             note_walked(end - start);
             self.block = block;
         }
-        head.at_node_id(*self.block_ids.get(at)?)
-    }
-
-    /// The cursors of recorded elements `range`, or `None` when the range runs
-    /// past them or an id does not resolve (the caller then walks).
-    fn range<E: DocumentElements>(&self, whole: &E, range: Range<usize>) -> Option<Vec<E::Cursor>> {
-        if range.end > self.count {
-            return None;
-        }
-        if self.shift == 0 {
-            let (head, _) = whole.uncons_cursor()?;
-            return self.ids[range]
-                .iter()
-                .map(|id| head.at_node_id(*id))
-                .collect();
-        }
-        let mut list = whole.at_head_id(*self.ids.get(range.start >> self.shift)?)?;
-        let skip = range.start & ((1 << self.shift) - 1);
-        for _ in 0..skip {
-            list = list.uncons_cursor()?.1;
-        }
-        let mut cursors = Vec::with_capacity(range.len());
-        for _ in range.clone() {
-            let (cursor, rest) = list.uncons_cursor()?;
-            cursors.push(cursor);
-            list = rest;
-        }
-        note_walked(skip + range.len());
-        Some(cursors)
+        whole
+            .uncons_cursor()?
+            .0
+            .at_node_id(*self.block_ids.get(at)?)
     }
 }
 
@@ -383,8 +440,9 @@ impl ElementIndex {
     /// `cap` elements when the array proves longer than `cap`
     /// ([`Positions::coarsen`]).
     fn build_within<E: DocumentElements>(elements: &E, len: usize, cap: usize) -> Option<Self> {
-        let mut at = Positions::new(Positions::shift_for(len, cap));
-        at.ids.reserve_exact(len.div_ceil(1 << at.shift).min(cap));
+        let shift = Positions::shift_for(len, cap);
+        let mut at = Positions::new(shift);
+        at.ids.reserve_exact(len.div_ceil(1 << shift).min(cap));
         let mut elems = *elements;
         let mut is_first = true;
         let mut last = None;
@@ -397,7 +455,7 @@ impl ElementIndex {
             elems = rest;
             is_first = false;
         }
-        note_walked(at.count);
+        note_walked(at.count());
         if let Some(last) = last {
             if !trailing_element_gap_ok(&last, b']') {
                 return None;
@@ -407,7 +465,7 @@ impl ElementIndex {
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.at.count
+        self.at.count()
     }
 
     /// The ids it holds, for the memo's budget.
@@ -434,7 +492,15 @@ impl ElementIndex {
         elements: &E,
         index: usize,
     ) -> Option<Element<E::Cursor>> {
-        if index >= self.at.count {
+        if self.at.sample.is_none() {
+            // The read of every loop below the cap, as it was before sampling.
+            let (head, _) = elements.uncons_cursor()?;
+            return match self.at.ids.get(index) {
+                Some(id) => head.at_node_id(*id).map(Element::Found),
+                None => Some(Element::Past),
+            };
+        }
+        if index >= self.at.count() {
             return Some(Element::Past);
         }
         self.at.get(elements, index).map(Element::Found)
@@ -459,14 +525,20 @@ fn grow_within(ids: &mut Vec<usize>, cap: usize) {
     ids.reserve_exact(len.max(64).min(cap.saturating_sub(len)).max(1));
 }
 
+/// [`ElementPrefix::frontier`] once the walk has reached the end of the array.
+/// No list has it for its head id: ids are node numbers.
+const COMPLETE: usize = usize::MAX;
+
 /// Where an array's first elements are ([`Positions`]), as element reads
 /// walked them, and the list the walk stopped at (#4162; see the module doc).
 /// Answers element reads only, never a length.
 pub(crate) struct ElementPrefix {
     at: Positions,
     /// The [`DocumentElements::head_id`] of the list after the last recorded
-    /// element, or `None` once the walk has reached the end of the array.
-    frontier: Option<usize>,
+    /// element, or [`COMPLETE`] once the walk has reached the end of the
+    /// array: not an `Option`, which would make the memo's entry, which it
+    /// moves on every read, 8 bytes larger (#8354 review).
+    frontier: usize,
 }
 
 impl ElementPrefix {
@@ -474,12 +546,12 @@ impl ElementPrefix {
     pub(crate) fn new(head: usize) -> Self {
         Self {
             at: Positions::new(0),
-            frontier: Some(head),
+            frontier: head,
         }
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.at.count
+        self.at.count()
     }
 
     /// The ids it holds, for the memo's budget.
@@ -490,7 +562,7 @@ impl ElementPrefix {
     /// Whether the walk has reached the end of the array, so the prefix is
     /// the whole array and every read beyond it is past the end.
     fn is_complete(&self) -> bool {
-        self.frontier.is_none()
+        self.frontier == COMPLETE
     }
 
     /// The cursor of element `index` of the array `elements` heads, extending
@@ -501,17 +573,18 @@ impl ElementPrefix {
         elements: &E,
         index: usize,
     ) -> Option<Element<E::Cursor>> {
-        if index < self.at.count {
+        let count = self.at.count();
+        if index < count {
             return self.at.get(elements, index).map(Element::Found);
         }
-        let Some(frontier) = self.frontier else {
+        if self.is_complete() {
             return Some(Element::Past);
-        };
-        let mut list = elements.at_head_id(frontier)?;
+        }
+        let mut list = elements.at_head_id(self.frontier)?;
         let cap = cap();
-        let mut steps = index + 1 - self.at.count;
+        let mut steps = index + 1 - count;
         let mut last = None;
-        if self.at.shift == 0 {
+        if self.at.sample.is_none() {
             // Every element's id while they fit, as before sampling: the ids
             // move into a local for the walk, so the loop does not store the
             // vector's length back through `self` on every push.
@@ -532,7 +605,6 @@ impl ElementPrefix {
                 walked += 1;
             }
             self.at.ids = ids;
-            self.at.count += walked;
             // The rest, past the cap, through `record`; none when the array
             // ended first.
             steps = if walked < run { 0 } else { steps - walked };
@@ -546,11 +618,11 @@ impl ElementPrefix {
             last = Some(cursor);
             list = rest;
         }
-        if self.at.count > index {
-            self.frontier = list.head_id().map(|(id, _)| id);
+        if self.at.count() > index {
+            self.frontier = list.head_id().map_or(COMPLETE, |(id, _)| id);
             last.map(Element::Found)
         } else {
-            self.frontier = None;
+            self.frontier = COMPLETE;
             Some(Element::Past)
         }
     }
@@ -855,6 +927,13 @@ pub(crate) mod memo {
     fn bloom_of(entries: &[Entry]) -> u64 {
         entries.iter().fold(0, |b, e| b | bit(e.head))
     }
+
+    // Every read moves an entry out of `entries` and back, and the sample's
+    // state held inline doubled an entry from 48 bytes to 96, which cost 2-3%
+    // on loops of reads of arrays below the cap (#8354 review). Past the cap
+    // the state is boxed, so an entry stays the size it had before sampling.
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(core::mem::size_of::<Entry>() <= 48);
 
     #[cfg(test)]
     thread_local! {
@@ -1405,7 +1484,7 @@ mod tests {
                     assert_eq!(index.len(), n, "cap {cap} hint {hint}");
                     assert!(index.held() <= cap, "cap {cap} hint {hint}");
                     let sampled = cap < n;
-                    assert_eq!(index.at.shift > 0, sampled, "cap {cap} hint {hint}");
+                    assert_eq!(index.at.shift() > 0, sampled, "cap {cap} hint {hint}");
                     // Ascending, descending and strided, past the end too.
                     let order = (0..n + 2).chain((0..n + 2).rev()).chain((0..n).step_by(13));
                     for k in order {
@@ -2553,7 +2632,8 @@ mod tests {
                     );
                     assert_eq!(prefix.held(), at.ids.len(), "cap {cap} k {k}");
                     assert!(prefix.held() <= cap, "cap {cap} k {k}");
-                    assert!(at.block_ids.capacity() <= 1 << at.shift, "cap {cap} k {k}");
+                    let block = at.sample.as_ref().map_or(0, |s| s.block_ids.capacity());
+                    assert!(block <= 1 << at.shift(), "cap {cap} k {k}");
                 }
                 for hint in [0, cap, n] {
                     let index = ElementIndex::build_within(&elements, hint, cap).expect("indexes");
