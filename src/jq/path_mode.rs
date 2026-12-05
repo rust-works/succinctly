@@ -65,9 +65,10 @@ use super::eval::{
     apply_compare_op, arith_combine, arith_negate, compare_values, definition_zero_for,
     is_tree_descending_f, iterations_refusal, named_depth_refusal, native_stack_exhausted,
     owned_to_string, range_max_exceeded_error, recurse_max_items, recurse_node_cost,
-    recurse_value_size, shared_arg_depth_refusal, with_native_stack_floor_lifted, EvalTag,
-    JqSemantics, LoopCounters, QueryResult, YqSemantics, MAX_EMPTY_REPEAT_ROUNDS, MAX_EVAL_FRAMES,
-    MAX_LOOP_ROUNDS, MAX_RANGE, MAX_RANGE_TOTAL, MAX_REPEAT_ROUNDS, REPEAT_WIDTH_BUDGET,
+    recurse_value_size, shared_arg_depth_refusal, signed_number_repr,
+    with_native_stack_floor_lifted, EvalTag, JqSemantics, LoopCounters, QueryResult, YqSemantics,
+    MAX_EMPTY_REPEAT_ROUNDS, MAX_EVAL_FRAMES, MAX_LOOP_ROUNDS, MAX_RANGE, MAX_RANGE_TOTAL,
+    MAX_REPEAT_ROUNDS, REPEAT_WIDTH_BUDGET,
 };
 use super::expr::{
     ArithOp, Builtin, CompareOp, Expr, Literal, MergeFlags, NumberKey, ObjectKey, Param, Pattern,
@@ -1448,12 +1449,16 @@ pub struct Interp<'e> {
     prelude_env: Env<'e>,
     /// One `jv` per constant site, as `LOADK` hands out (keyed by the `Expr`'s
     /// address, which is stable: the interpreter never rewrites the program).
-    /// A path component's key (`Expr::Field`, `Expr::Index`) is one `jv` per
-    /// site too (#7465). A substituted variable (`Expr::TrackedVar`) is one
+    /// A substituted variable (`Expr::TrackedVar`) is one
     /// `jv` too, keyed by its marker, and so is an object constructor's literal key, keyed by its
     /// `ObjectKey`'s address (#7401), which holds no `Expr` inline and so is no
-    /// `Expr`'s address.
+    /// `Expr`'s address. Only an `Expr` that [`constant_value`] can answer is looked up here
+    /// ([`Self::constant`]).
     consts: RefCell<BTreeMap<usize, OwnedValue>>,
+    /// A path component's key (`Expr::Field`, `Expr::Index`): one `jv` per site too (#7465),
+    /// kept apart from [`Self::consts`] so that no reader of a constant by an `Expr`'s address
+    /// can take the key of `.[0]` for the value of `.[0]` (#8352).
+    site_keys: RefCell<BTreeMap<usize, OwnedValue>>,
     next_label: Cell<u64>,
     /// How many jq-function calls are live: the structural backstop under
     /// the native-stack floor, as `MAX_EVAL_FRAMES` is for the shipped
@@ -3761,6 +3766,7 @@ impl<'e> Interp<'e> {
             prelude,
             prelude_env: env,
             consts: RefCell::new(BTreeMap::new()),
+            site_keys: RefCell::new(BTreeMap::new()),
             next_label: Cell::new(0),
             depth: Cell::new(0),
             def_walk: RefCell::new(Vec::new()),
@@ -3882,6 +3888,11 @@ impl<'e> Interp<'e> {
             Expr::Arithmetic {
                 op, left, right, ..
             } => {
+                // `. op K` and `K op .`, `K` a constant (#8352): out of line, so this frame,
+                // which every nested `eval` stacks, does not grow.
+                if matches!(**left, Expr::Identity) || matches!(**right, Expr::Identity) {
+                    return self.arith_over_input(expr, *op, left, right, env, input, reg, sink);
+                }
                 if let Some(value) = self.constant(expr) {
                     return sink(value, reg);
                 }
@@ -4151,8 +4162,12 @@ impl<'e> Interp<'e> {
     }
 
     /// `LOADK`: one value per constant site. `None` when `expr` is not
-    /// something jq compiles to a single constant.
+    /// something jq compiles to a single constant: decided by its form before the cache is
+    /// read, as [`Self::consts`] holds values under addresses that are not constants' (#8352).
     fn constant(&self, expr: &'e Expr) -> Option<OwnedValue> {
+        if !may_be_constant(expr) {
+            return None;
+        }
         let key = expr as *const Expr as usize;
         if let Some(value) = self.consts.borrow().get(&key) {
             return Some(value.clone());
@@ -4162,19 +4177,36 @@ impl<'e> Interp<'e> {
         Some(value)
     }
 
+    /// [`Self::constant`] when it is a number, as the plain number jq's arithmetic reads from it
+    /// (a `-0` literal is `-0.0`, [`signed_number_repr`]), taken from the cache without the copy
+    /// and drop of the literal that `constant` makes on each call.
+    fn number_constant(&self, expr: &'e Expr) -> Option<OwnedValue> {
+        let plain = |value: &OwnedValue| match signed_number_repr::<JqSemantics>(value)? {
+            NumberRepr::Int(n) => Some(OwnedValue::Int(n)),
+            NumberRepr::Float(f) => Some(OwnedValue::Float(f)),
+        };
+        if !may_be_constant(expr) {
+            return None;
+        }
+        if let Some(value) = self.consts.borrow().get(&(expr as *const Expr as usize)) {
+            return plain(value);
+        }
+        plain(&self.constant(expr)?)
+    }
+
     /// The key a path component spells, the `"a"` of `.a` or the `0` of
     /// `.[0]`: one `jv` per site, as jq's `gen_index(gen_noop(),
     /// gen_const(k))` loads it with `LOADK` (#7465). So the key read at two
     /// elements is identical (`[.[] | path(.a)[0]] | .[0] as $k | .[1] |
-    /// path($k)` is `[]`), and a step allocates no key. Kept with the
-    /// constants, by the component's address.
+    /// path($k)` is `[]`), and a step allocates no key. Kept in
+    /// [`Self::site_keys`], by the component's address.
     fn site_key(&self, site: &'e Expr, make: impl FnOnce() -> OwnedValue) -> OwnedValue {
         let at = site as *const Expr as usize;
-        if let Some(value) = self.consts.borrow().get(&at) {
+        if let Some(value) = self.site_keys.borrow().get(&at) {
             return value.clone();
         }
         let value = make();
-        self.consts.borrow_mut().insert(at, value.clone());
+        self.site_keys.borrow_mut().insert(at, value.clone());
         value
     }
 
@@ -4485,6 +4517,57 @@ impl<'e> Interp<'e> {
             }
             ObjectKey::Bare => Err(unsupported("a bare object entry (yq only)")), // patchcov: coverage tolerate-line reason="unreachable: a bare object entry is yq syntax, never produced by the jq parser"
         }
+    }
+
+    /// `expr`, the arithmetic `left op right` with `.` on one side: with a constant `K` on the
+    /// other (`. op K`, `K op .`, #8352) neither operand is a generator or reads the register, so
+    /// the operator runs on the input and the constant, where [`Self::binop`] would run two
+    /// subexps to find them (about a third of `[.[] | . + 1]`'s instructions), and `+`, `-` or `*`
+    /// on two numbers skips [`combine`]'s copies of both operands (another quarter); otherwise as
+    /// [`Self::eval`] runs any arithmetic. Out of line, as `eval`'s frame is on every level.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn arith_over_input(
+        &self,
+        expr: &'e Expr,
+        op: ArithOp,
+        left: &'e Expr,
+        right: &'e Expr,
+        env: &Env<'e>,
+        input: OwnedValue,
+        reg: Reg,
+        sink: &mut Sink<'_>,
+    ) -> R {
+        let mode = self.mode;
+        let input_left = matches!(left, Expr::Identity);
+        if mode == EvalTag::Jq
+            && matches!(op, ArithOp::Add | ArithOp::Sub | ArithOp::Mul(_))
+            && matches!(input, OwnedValue::Int(_) | OwnedValue::Float(_))
+        {
+            if let Some(k) = self.number_constant(if input_left { right } else { left }) {
+                // Two numbers: [`combine`] keeps neither operand and [`fresh`] changes no
+                // number, and `+`, `-` and `*` read a literal as its plain number and cannot
+                // fail on two (`/` and `%` cite a literal's spelling in their errors), so the
+                // operator answers alone, with no copy of either.
+                let (l, r) = if input_left { (input, k) } else { (k, input) };
+                let mut value = arith_combine::<JqSemantics>(op, l, r).map_err(raise_eval)?;
+                promote_built(&mut value);
+                return sink(value, reg);
+            }
+        }
+        let value = match (left, right) {
+            (Expr::Identity, k) => self.constant(k).map(|k| combine_in(mode, op, &input, &k)),
+            (k, _) => self.constant(k).map(|k| combine_in(mode, op, &k, &input)),
+        };
+        if let Some(value) = value {
+            return sink(value.map_err(raise_eval)?, reg);
+        }
+        if let Some(value) = self.constant(expr) {
+            return sink(value, reg);
+        }
+        self.binop(left, right, env, &input, &reg, sink, &mut |l, r| {
+            combine_in(mode, op, l, r)
+        })
     }
 
     /// A C binary builtin (`_plus`, `_equal`, ...): both operands are
@@ -7276,6 +7359,21 @@ fn literal_value(lit: &Literal) -> Option<OwnedValue> {
     })
 }
 
+/// Whether `expr` has a form [`constant_value`] can answer: the check every read of a constant
+/// by an `Expr`'s address makes first, so a `.[0]` or `.a` is never taken for a constant (#8352).
+fn may_be_constant(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Literal(_)
+            | Expr::Paren(_)
+            | Expr::Loc { .. }
+            | Expr::Array(_)
+            | Expr::Object(_)
+            | Expr::Arithmetic { .. }
+            | Expr::Compare { .. }
+    )
+}
+
 /// What jq compiles to one constant (`LOADK`): a literal, and arrays and
 /// objects of constants that `gen_const_array`/`gen_const_object` fold, and a
 /// binary operator over two constants (`constant_fold`).
@@ -7328,7 +7426,14 @@ fn constant_value(mode: EvalTag, expr: &Expr) -> Option<OwnedValue> {
             let (l, r) = (constant_value(mode, left)?, constant_value(mode, right)?);
             Some(OwnedValue::Bool(compare_in(mode, *op, &l, &r)))
         }
-        _ => None,
+        // Every arm above is a form [`may_be_constant`] names.
+        _ => {
+            debug_assert!(
+                !may_be_constant(expr),
+                "constant_value lacks an arm for a form"
+            );
+            None
+        }
     }
 }
 

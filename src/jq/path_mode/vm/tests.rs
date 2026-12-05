@@ -6335,3 +6335,87 @@ fn the_path_walk_lists_the_shipped_paths_8357() {
         assert_eq!(walked, shipped, "{text}");
     }
 }
+
+/// `map(f)` whose `[.[] | f]` is one leaf runs as that leaf (#8352), not as the prelude's
+/// `_sp_map`, whose fork point, backtrack and call of `f` per element cost the machine 1.33x the
+/// shipped route's instructions, when its input is a value the code built; an `f` that calls a
+/// `def`, or an input that may be a node of the document, keeps the prelude's body. Both answer
+/// as jq 1.7.1 does (every expected output captured from `/usr/bin/jq`).
+#[test]
+fn map_of_a_leaf_body_is_one_leaf_8352() {
+    const F: &str = "def r($n): if $n <= 0 then . else r($n - 1) end; ";
+    let err = |m: &str| Answer {
+        outputs: Vec::new(),
+        error: Some(String::from(m)),
+    };
+    // (filter, the answer, whether `map` is one leaf)
+    let rows: Vec<(&str, Answer, bool)> = vec![
+        ("[1,2.5] | map(. + 1)", ok(&["[2,3.5]"]), true),
+        ("[1,2] | map(10 / .)", ok(&["[10,5]"]), true),
+        ("[7,-7] | map(. % 3)", ok(&["[1,-1]"]), true),
+        ("[9223372036854775807] | map(. * 2)", ok(&["[18446744073709552000]"]), true),
+        ("[1.0,100000000000000000000] | map(. + 0)", ok(&["[1,1e+20]"]), true),
+        ("[null] | map(. + 1)", ok(&["[1]"]), true),
+        (r#"["ab"] | map(. * 2)"#, ok(&[r#"["abab"]"#]), true),
+        (
+            r#"["a"] | map(. + 1)"#,
+            err(r#"string ("a") and number (1) cannot be added"#),
+            true,
+        ),
+        (
+            "[1] | map(. / 0)",
+            err("number (1) and number (0) cannot be divided because the divisor is zero"),
+            true,
+        ),
+        (
+            "[5] | map(. % 0.4)",
+            err("number (5) and number (0.4) cannot be divided (remainder) because the divisor is zero"),
+            true,
+        ),
+        // A computed number and a constant one: `+`, `-` and `*` read a literal as its plain
+        // number and turn to doubles past `i64`. (A program's `-0` is the #7453 divergence.)
+        ("[range(3)] | map(7 - .)", ok(&["[7,6,5]"]), true),
+        ("[range(2)] | map(. - 1.50)", ok(&["[-1.5,-0.5]"]), true),
+        (
+            "[range(2)] | map(1e1000 - .)",
+            ok(&["[1.7976931348623157e+308,1.7976931348623157e+308]"]),
+            true,
+        ),
+        (
+            "[range(2)] | map(100000000000000000000 * .)",
+            ok(&["[0,1e+20]"]),
+            true,
+        ),
+        (
+            "[pow(2;53), 9223372036854775807 + 0] | map(. + 1)",
+            ok(&["[9007199254740992,9223372036854776000]"]),
+            true,
+        ),
+        (
+            "[range(1;3)] | map(. * 9223372036854775807)",
+            ok(&["[9223372036854776000,18446744073709552000]"]),
+            true,
+        ),
+        ("[range(2)] | map(. / 2)", ok(&["[0,0.5]"]), true),
+        ("3 | map(. + 1)", err("Cannot iterate over number (3)"), true),
+        ("[1,2,3] | map(select(. != 2) | . * 10)", ok(&["[10,30]"]), false),
+        ("[1,2] | map(empty)", ok(&["[]"]), true),
+        ("[[1],[2,3]] | map(.[])", ok(&["[1,2,3]"]), true),
+        ("[1,2] | map(r(1) + 1)", ok(&["[2,3]"]), false),
+        ("[1,2] | map(first(., 9))", ok(&["[1,2]"]), false),
+        // The program's input may be a node of the document, where the body reads each element
+        // in place: the leaf is taken only over a value the code built.
+        ("map(. + 1)", err("Cannot iterate over null (null)"), false),
+        (". as $x | [1] | $x | map(. + 1)", err("Cannot iterate over null (null)"), false),
+    ];
+    for (filter, want, leaf) in rows {
+        let filter = format!("{F}{filter}");
+        assert_eq!(machine(&filter), want, "{filter}");
+        let body = with_prelude(|prelude| {
+            let it = Interp::new(prelude);
+            let code = compile::compile(&it, &program(&filter)).expect("compiles");
+            code.funcs.iter().any(|f| &*f.name == "_sp_map")
+        });
+        assert_eq!(!body, leaf, "{filter}");
+    }
+}
