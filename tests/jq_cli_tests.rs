@@ -706,8 +706,16 @@ fn run_jq_shipped_within(
         .spawn()?;
     let started = std::time::Instant::now();
     let status = loop {
-        if let Some(status) = running.try_wait()? {
-            break status;
+        // A child is not killed when its handle drops, so one whose state cannot be read is killed
+        // and reaped before the error is passed on.
+        match running.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(e) => {
+                let _ = running.kill();
+                let _ = running.wait();
+                return Err(e.into());
+            }
         }
         if started.elapsed() >= limit {
             // Reaped whatever `kill` answers: it fails only on a child that has already exited,
