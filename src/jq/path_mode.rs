@@ -1500,6 +1500,15 @@ const METER_SLOTS: usize = 64;
 /// allocate, where through the countdown it was 256 steps' worth, 2.4 GB against 512 MiB.
 const METER_STEPS: u32 = 8;
 
+/// Count a step of a fold in a leaf ([`METER_STEPS`], #8381): whether it is one that reads the
+/// leaf meter's clock.
+#[inline(always)]
+fn fold_step(steps: &Cell<u32>) -> bool {
+    let n = steps.get().wrapping_add(1);
+    steps.set(n);
+    n % METER_STEPS == 0
+}
+
 /// How a run ended.
 #[derive(Debug)]
 pub enum Outcome {
@@ -4902,22 +4911,21 @@ impl<'e> Interp<'e> {
         self.eval(init, env, input, reg, &mut |initial, reg_init| {
             let state = RefCell::new(initial);
             let promoted = Cell::new(false);
-            let mut steps = 0_u32;
+            let steps = Cell::new(0_u32);
             self.eval(
                 source,
                 env,
                 fold_input.take(),
                 reg_init.clone(),
                 &mut |s, reg_s| {
-                    // Every 8th step of the fold reads the leaf meter's clock (#8381), counted
-                    // here before the step so that the step's own result is returned as it is;
-                    // the state is not weighed, which would count an appended-to state over and
-                    // over.
-                    steps = steps.wrapping_add(1);
-                    if steps % METER_STEPS == 0 {
-                        vm::meter_tick(self)?;
-                    }
                     self.destructure(patterns, s, env, reg_s, &mut |env_p, reg_p| {
+                        // Every 8th step of the fold reads the leaf meter's clock (#8381), in
+                        // this closure, which calls out already, so that the source's closure
+                        // stays a tail call with no frame of its own; the state is not weighed,
+                        // which would count an appended-to state over and over.
+                        if fold_step(&steps) {
+                            vm::meter_tick(self)?;
+                        }
                         let current = match state.replace(OwnedValue::Null) {
                             OwnedValue::Array(items) if appends => {
                                 return self.append_step(update, &env_p, items, reg_p, &state);
@@ -5126,14 +5134,13 @@ impl<'e> Interp<'e> {
     ) -> R {
         self.eval(init, env, input.clone(), reg, &mut |initial, reg_init| {
             let state = RefCell::new(initial);
-            let mut steps = 0_u32;
+            let steps = Cell::new(0_u32);
             self.eval(source, env, input.clone(), reg_init, &mut |s, reg_s| {
-                // Every 8th step reads the leaf meter's clock (#8381), as in `reduce`.
-                steps = steps.wrapping_add(1);
-                if steps % METER_STEPS == 0 {
-                    vm::meter_tick(self)?;
-                }
                 self.destructure(patterns, s, env, reg_s, &mut |env_p, reg_p| {
+                    // Every 8th step reads the leaf meter's clock (#8381), as in `reduce`.
+                    if fold_step(&steps) {
+                        vm::meter_tick(self)?;
+                    }
                     let current = state.replace(OwnedValue::Null);
                     self.eval(update, &env_p, current, reg_p, &mut |u, reg_u| {
                         *state.borrow_mut() = u.clone();
