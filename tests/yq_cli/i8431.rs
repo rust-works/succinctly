@@ -87,6 +87,44 @@ fn an_integer_or_absent_slice_bound_is_unchanged_8431() -> Result<()> {
     Ok(())
 }
 
+/// The open side of a computed slice is no bound at all, not a `null` one: `path`, `key` and
+/// `parent` re-slice each resolved pair on the path-context route, which must not read that side
+/// as a refused `null` (#8437's review). Captured from yq v4.53.3; `key` and `parent` of a slice
+/// print nothing there.
+#[test]
+fn an_open_side_of_a_computed_slice_is_not_a_null_bound_8431() -> Result<()> {
+    for (filter, doc, out) in [
+        (".[(1+0):] | path", "[10,20,30]\n", "[]\n"),
+        ("[.[(1+0):] | path]", "[10,20,30]\n", "[[]]\n"),
+        (".[:(1+1)] | path", "[10,20,30]\n", "[]\n"),
+        ("1 as $x | .[$x:] | path", "[10,20,30]\n", "[]\n"),
+        (".[(1+0):][] | path", "[10,20,30]\n", "[0]\n[1]\n"),
+        (".a[(1+0):] | path", "a: [10,20,30]\n", "[\"a\"]\n"),
+        (".[(1+0):] | key", "[10,20,30]\n", ""),
+        (".[:(1+1)] | key", "[10,20,30]\n", ""),
+        (".[(1+0):] | parent", "[10,20,30]\n", ""),
+        ("1 as $x | .[$x:] | parent", "[10,20,30]\n", ""),
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &["-o=json", "-I=0"])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (out, "", 0),
+            "{filter}"
+        );
+    }
+    // A `null` a bound expression produced is still refused there.
+    for filter in [".[null:] | path", ".[(.[5]):] | path", ".[1:(.[5])] | key"] {
+        let (stdout, stderr, code) =
+            run_yq_stdin_with_stderr(filter, "[10,20,30]\n", &["-o=json", "-I=0"])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            ("", REFUSED, 1),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
+
 /// jq mode reads a `null` bound as an absent one, as jq 1.7.1 does.
 #[test]
 fn jq_mode_keeps_a_null_slice_bound_absent_8431() -> Result<()> {

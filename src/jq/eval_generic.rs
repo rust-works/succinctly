@@ -40604,10 +40604,12 @@ fn path_context_step_computed_slice<S: EvalSemantics, V: DocumentValue>(
                 let stepped = path_context_step_target::<S, V>(target, pos, &mut t);
                 (t, stepped)
             });
+            // An absent side stays absent (#8431): its `null` stands for no bound, which yq mode
+            // refuses when a bound expression produced it (`.[(1+0):] | path` re-slices here).
             let slice = Expr::SliceExpr {
                 target: Box::new(Expr::Identity),
-                start: Some(Box::new(Expr::tracked_value(s.clone()))),
-                end: Some(Box::new(Expr::tracked_value(e.clone()))),
+                start: start.map(|_| Box::new(Expr::tracked_value(s.clone()))),
+                end: end.map(|_| Box::new(Expr::tracked_value(e.clone()))),
             };
             let slice = if bracket_optional {
                 Expr::Optional(Box::new(slice))
