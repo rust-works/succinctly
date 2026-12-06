@@ -128,6 +128,13 @@ consequences are recorded divergences/limitations rather than matches:
   #870).
   A declaration deleted by the same `del` is no such obstacle ([#8444](https://github.com/rust-works/succinctly/issues/8444)): the targets below it are deleted from the shared node first, so over `x: &anc [1, 2]` / `y: *anc`, `del(.x, .y[0])` leaves `y` holding `[2]` and `del(.x, .y[2].q[1:])` leaves it padded to `[1, 2, null]`, as in yq (`-o=json`); the first left `[1, 2]` here before.
   yq's YAML output there is a dangling `y: *anc`, which this tool prints as the value instead.
+  A mapping a `<<` merge lists counts as such a declaration whether or not an alias names it: over `base: &b {k: 1, arr: [1, 2]}` and an `m` that merges `<<: *b` beside `z: 3`, `del(.base, .m.k)` prints `{"m":{"arr":[1,2],"z":3}}`, as yq does.
+  Five neighbouring shapes still differ, as on main, all unfixed residuals.
+  A `del` that reaches one shared node through an iteration deletes from it once, where yq deletes once per position: `del(.[] | .[0])` over `x: &anc [1, 2]` / `y: *anc` is `{"x":[],"y":[]}` in yq and `{"x":[2],"y":[2]}` here ([#8477](https://github.com/rust-works/succinctly/issues/8477)).
+  A `del` that shifts an alias along its sequence and also writes through the anchor leaves the moved alias holding the old value: `del(.x[0], .s[1])` over `x: &a [1, 2]` / `s: [*a, 5, *a, 6]` is `{"x":[2],"s":[[2],[2],6]}` in yq and `{"x":[2],"s":[[2],[1,2],6]}` here ([#8479](https://github.com/rust-works/succinctly/issues/8479)).
+  `del(.. | select(. == 2))` over `x: &anc [1, 2, 3]` / `y: *anc` deletes through `y`, which yq's `..` reaches as an alias node and does not descend: `{"x":[1,3],"y":[1,3]}` in yq, `{"x":[1],"y":[1]}` here ([#8480](https://github.com/rust-works/succinctly/issues/8480)).
+  Deleting an anchored sequence item moves its `&a` onto the item that takes its index in YAML output: `del(.s[0], .s[2][0])` over `s: [&a [1, 2], 5, *a, 6]` prints `s: [&a 5, [2], 6]` ([#8481](https://github.com/rust-works/succinctly/issues/8481)).
+  After the later of two `<<` sources loses a key both hold, yq lists the merged keys with that key after the later source's (`del(.b.k)` over `a: &a {k: 1, arr: [1, 2]}`, `b: &b {k: 2, j: 5}` and `m` merging `<<: [*a, *b]` beside `z: 3` gives `m` as `{"j":5,"k":1,"arr":[1,2],"z":3}`), where this keeps the original order ([#8482](https://github.com/rust-works/succinctly/issues/8482)).
 
 Wherever the redirect declines, the values differ and the identical-value clause drops the
 mark and prints the computed value, rather than emitting `*x` and discarding the write.

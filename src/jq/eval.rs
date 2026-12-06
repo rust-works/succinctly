@@ -2763,6 +2763,11 @@ pub mod alias_identity {
     /// shared node's new value to the alias positions, and the rest go after. The first list only
     /// changes what lies below the deleted anchors, so the second's positions still hold.
     ///
+    /// A mapping a `<<` merge lists is such a node too, whether or not an alias names it
+    /// elsewhere: `del(.base, .m.k)` over `base: &b {k: 1}` / `m: {<<: *b}` removes `k` from the
+    /// node `m` still merges. Linear in the paths and the shared nodes (each looked up by its
+    /// prefixes in a hash set of the deleted positions), as the table's own lookups are.
+    ///
     /// `Err` gives `paths` back when there is nothing to split.
     pub(crate) fn split_below_deleted_anchors(
         paths: Vec<Expr>,
@@ -2773,25 +2778,64 @@ pub mod alias_identity {
             // all of it.
             let steps: Vec<(Vec<OwnedValue>, bool)> =
                 paths.iter().map(|path| leading_steps(path, doc)).collect();
-            let deleted: Vec<&[OwnedValue]> = table
+            // The positions the paths delete outright. Hashed, with the shared nodes below, so
+            // the split is linear in anchors and paths rather than their product.
+            let wholly: std::collections::HashSet<Vec<u8>> = steps
+                .iter()
+                .filter(|(_, whole)| *whole)
+                .filter_map(|(s, _)| position_key(s))
+                .collect();
+            if wholly.is_empty() {
+                return None;
+            }
+            // The nodes several positions share: each anchor with an alias, and each mapping a
+            // `<<` merge lists, which is the parent of its members' homes (a mapping reached only
+            // through `<<` has no alias group).
+            let merged_sources = table.merged.iter().flat_map(|member| {
+                core::iter::once(&member.write_home)
+                    .chain(core::iter::once(&member.render_home))
+                    .chain(member.fallbacks.iter())
+                    .filter_map(|home| home.split_last().map(|(_, source)| source))
+            });
+            let mut deleted = std::collections::HashSet::new();
+            for def in table
                 .groups
                 .iter()
                 .map(|(def, _)| def.as_slice())
-                .filter(|def| {
-                    steps
-                        .iter()
-                        .any(|(s, whole)| *whole && def.starts_with(s.as_slice()))
-                })
-                .collect();
+                .chain(merged_sources)
+            {
+                // Deleted when a path deletes it or a container holding it.
+                let mut key = Vec::new();
+                let mut hit = wholly.contains(&key);
+                for step in def {
+                    if hit || push_step_key(&mut key, step).is_none() {
+                        break;
+                    }
+                    hit = wholly.contains(&key);
+                }
+                if hit {
+                    deleted.extend(position_key(def));
+                }
+            }
             if deleted.is_empty() {
                 return None;
             }
+            // A path is below a deleted node when the node is a proper prefix of its steps, or
+            // the steps themselves when the path goes on past them.
             let below: Vec<bool> = steps
                 .iter()
                 .map(|(s, whole)| {
-                    deleted
-                        .iter()
-                        .any(|def| s.starts_with(def) && (s.len() > def.len() || !*whole))
+                    let mut key = Vec::new();
+                    let prefixes = if *whole { s.len() } else { s.len() + 1 };
+                    for k in 0..prefixes {
+                        if k > 0 && push_step_key(&mut key, &s[k - 1]).is_none() {
+                            return false;
+                        }
+                        if deleted.contains(&key) {
+                            return true;
+                        }
+                    }
+                    false
                 })
                 .collect();
             below.contains(&true).then_some(below)

@@ -515,3 +515,87 @@ fn a_comma_del_that_deletes_the_anchor_keeps_the_alias_writes_8444() -> Result<(
     }
     Ok(())
 }
+
+/// The mapping a `<<` merge lists is a shared node too, whether or not an alias names it elsewhere
+/// (#8444, #8467's review): deleting it keeps the writes the same `del` makes through the merging
+/// mapping's members. Outputs captured from yq v4.53.3.
+#[test]
+fn a_comma_del_that_deletes_a_merge_source_keeps_the_member_writes_8444() -> Result<()> {
+    let merge = "base: &b {k: 1, arr: [1, 2]}\nm:\n  <<: *b\n  z: 3\n";
+    let both = "base: &b {k: 1, arr: [1, 2]}\nm:\n  <<: *b\n  z: 3\nn:\n  <<: *b\n";
+    let listed = "base: &b {k: 1, arr: [1, 2]}\nm:\n  <<: [*b]\n  z: 3\nn: *b\n";
+    let two = "a: &a {k: 1, arr: [1, 2]}\nb: &b {k: 2, j: 5}\nm:\n  <<: [*a, *b]\n  z: 3\n";
+    let inside = "o:\n  base: &b {k: 1, arr: [1, 2]}\nm:\n  <<: *b\n";
+    for (filter, doc, out) in [
+        (
+            "del(.base, .m.arr[3].q[1:])",
+            merge,
+            "{\"m\":{\"k\":1,\"arr\":[1,2,null,null],\"z\":3}}\n",
+        ),
+        (
+            "1 as $i | del(.base, .m.arr[3].q[$i:])",
+            merge,
+            "{\"m\":{\"k\":1,\"arr\":[1,2,null,null],\"z\":3}}\n",
+        ),
+        (
+            "del(.base.arr, .m.arr[3].q[1:])",
+            merge,
+            "{\"base\":{\"k\":1},\"m\":{\"k\":1,\"z\":3}}\n",
+        ),
+        ("del(.base, .m.k)", merge, "{\"m\":{\"arr\":[1,2],\"z\":3}}\n"),
+        ("del(.m.k, .base)", merge, "{\"m\":{\"arr\":[1,2],\"z\":3}}\n"),
+        (
+            "del(.base, .m.arr[0])",
+            merge,
+            "{\"m\":{\"k\":1,\"arr\":[2],\"z\":3}}\n",
+        ),
+        (
+            "del(.base, .m.arr[-1])",
+            merge,
+            "{\"m\":{\"k\":1,\"arr\":[1],\"z\":3}}\n",
+        ),
+        ("del(.base, .m.arr[1:])", merge, "{\"m\":{\"k\":1,\"z\":3}}\n"),
+        ("del(.base, .m.k, .m.z)", merge, "{\"m\":{\"arr\":[1,2]}}\n"),
+        ("del(.base, .m.arr)", merge, "{\"m\":{\"k\":1,\"z\":3}}\n"),
+        ("del(.base.k, .base)", merge, "{\"m\":{\"arr\":[1,2],\"z\":3}}\n"),
+        (
+            "del(.base, .m.k)",
+            both,
+            "{\"m\":{\"arr\":[1,2],\"z\":3},\"n\":{\"arr\":[1,2]}}\n",
+        ),
+        (
+            "del(.base, .m.arr[1:])",
+            both,
+            "{\"m\":{\"k\":1,\"z\":3},\"n\":{\"k\":1}}\n",
+        ),
+        (
+            "del(.base, .m.arr[3].q[1:], .n.arr[0])",
+            listed,
+            "{\"m\":{\"k\":1,\"arr\":[2,null,null],\"z\":3},\"n\":{\"k\":1,\"arr\":[2,null,null]}}\n",
+        ),
+        (
+            "del(.a, .m.arr[0])",
+            two,
+            "{\"b\":{\"k\":2,\"j\":5},\"m\":{\"k\":1,\"j\":5,\"arr\":[2],\"z\":3}}\n",
+        ),
+        (
+            "del(.b, .m.j)",
+            two,
+            "{\"a\":{\"k\":1,\"arr\":[1,2]},\"m\":{\"k\":1,\"arr\":[1,2],\"z\":3}}\n",
+        ),
+        ("del(.o, .m.k)", inside, "{\"m\":{\"arr\":[1,2]}}\n"),
+        (
+            "del(.o.base, .m.arr[0])",
+            inside,
+            "{\"o\":{},\"m\":{\"k\":1,\"arr\":[2]}}\n",
+        ),
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &["-o=json", "-I=0"])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (out, "", 0),
+            "{filter} over {doc:?}"
+        );
+    }
+    Ok(())
+}
