@@ -544,12 +544,27 @@ fn recursive_descent_with_keys_walk(at: usize) -> Result<Expr, ParseError> {
 /// .a[(length - 2):]` is `[2,3]` there, `.a[.k:]` raises `cannot index array with 'k'`, and a
 /// bound that reads a variable sees the binding as jq's would. In yq mode the slice is therefore
 /// a further stage of the chain, `E | .[start:end]`, whose bounds read that stage's input; a
-/// computed index key keeps jq's rule in both modes (`.a[(.k)]` reads the root's `k` in yq too).
+/// computed index key keeps jq's rule in both modes (`.a[(.k)]` reads the root's `k` in yq too),
+/// except that in yq a `.name` step before it starts the traversal it reads ([`push_bracket_from`]).
 fn push_bracket(chain: &mut Vec<Expr>, bracket: Bracket, yq: bool) {
+    push_bracket_from(chain, 0, bracket, yq);
+}
+
+/// [`push_bracket`], with a computed key's target only the chain from `from` on: the stages before
+/// it stay stages of the pipe, so the key reads their output. yq's lexer joins a `.name` step (and a
+/// `.[`) to what precedes it with its `.` operator, which binds looser than a bracket's traversal,
+/// so in `.x.a[K]` the traversal is `.a[K]` over `.x`'s output and `K` reads `.x` (#8439): over
+/// `{x: {a: [5, 6], i: 1}, i: 0}`, `.x.a[.i]` is `6` in yq v4.53.3. jq reads `K` from the chain's
+/// input, so jq mode always passes `from` 0.
+fn push_bracket_from(chain: &mut Vec<Expr>, from: usize, bracket: Bracket, yq: bool) {
     match bracket {
         Bracket::Static(expr) => chain.push(expr),
         Bracket::Dynamic { key, optional } => {
-            let target = Expr::pipe(core::mem::take(chain));
+            let from = from.min(chain.len());
+            let target = match chain.len() - from {
+                0 => Expr::Identity,
+                _ => Expr::pipe(chain.drain(from..).collect()),
+            };
             let node = Expr::index_by(target, key);
             chain.push(if optional { node.optional() } else { node });
         }
@@ -13219,6 +13234,10 @@ impl<'a> Parser<'a> {
         // a `.` operator (`SHORT_PIPE`), which binds looser than a bracket's traversal, so a later
         // bracket's traversal is inside that `.` operator's right side.
         let mut dotted = false;
+        // #8439: where the traversal a computed key belongs to starts, in yq ([`push_bracket_from`]):
+        // the last `.name` step or `.[`, or the term itself.
+        let mut segment = 0;
+        let yq = self.mode == ParserMode::Yq;
 
         loop {
             self.skip_ws();
@@ -13272,7 +13291,10 @@ impl<'a> Parser<'a> {
                                 bracket_start,
                             ));
                         }
-                        push_bracket(&mut chain, bracket, self.mode == ParserMode::Yq);
+                        if yq {
+                            segment = chain.len();
+                        }
+                        push_bracket_from(&mut chain, segment, bracket, yq);
                     } else {
                         let name = match self.parse_quoted_path_step()? {
                             Some(PathStep::Field(name)) => name,
@@ -13284,10 +13306,14 @@ impl<'a> Parser<'a> {
                                 if optional {
                                     self.next();
                                 }
-                                push_bracket(
+                                if yq {
+                                    segment = chain.len();
+                                }
+                                push_bracket_from(
                                     &mut chain,
+                                    segment,
                                     Bracket::Dynamic { key, optional },
-                                    self.mode == ParserMode::Yq,
+                                    yq,
                                 );
                                 dotted = true;
                                 continue;
@@ -13315,6 +13341,9 @@ impl<'a> Parser<'a> {
                             field_expr = Expr::Optional(Box::new(field_expr));
                         }
 
+                        if yq {
+                            segment = chain.len();
+                        }
                         chain.push(field_expr);
                         dotted = true;
                     }
@@ -13332,7 +13361,7 @@ impl<'a> Parser<'a> {
                             // the mark would make of it anyway (the routes that read `[...][]`
                             // keep it), so either ends the run.
                             dotless = false;
-                            push_bracket(&mut chain, bracket, self.mode == ParserMode::Yq);
+                            push_bracket_from(&mut chain, segment, bracket, yq);
                         }
                     }
                 }
