@@ -8055,18 +8055,12 @@ fn query_result_to_generic<V: DocumentValue, S: EvalSemantics>(
 /// (`"1e+19"`), while `.outer.big|parent|.big+0` wrongly *gained* it for a
 /// value the pipe had just computed. Only a value the bridge would have left
 /// alone can safely skip the bridge.
+///
+/// The walk looks at each shared storage once (#8419): a value built by
+/// folding `[., .[0:1]]` thirty times has 2^30 paths through 60 nodes, and
+/// walking every path made `. as $x` take minutes on the shipped evaluators.
 pub(crate) fn reindex_bridge_is_identity(value: &OwnedValue) -> bool {
-    match value {
-        OwnedValue::Float(_) | OwnedValue::Int(_) => true,
-        OwnedValue::NumberLiteral(NumberRepr::Float(f), _) if f.is_nan() => false,
-        OwnedValue::NumberLiteral(_, _) => true,
-        OwnedValue::Array(items) => items.iter().all(reindex_bridge_is_identity),
-        OwnedValue::Object(fields) => fields.values().all(reindex_bridge_is_identity),
-        OwnedValue::Null
-        | OwnedValue::Bool(_)
-        | OwnedValue::SpelledScalar(..)
-        | OwnedValue::String(_) => true,
-    }
+    !value.reaches_nan_literal()
 }
 
 /// Normalize a prefix and its terminator into a `GenericResult` (#400, #494).
