@@ -7960,6 +7960,7 @@ Still diverging, as an unfixed residual of #4139 and not a divergence ADR-0018 p
 does), where this tool leaves the document unchanged and so discards a write yq makes.
 Since #8439 a key lookup that finds nothing reaches the same residual: `.q[.zz] = 1` and `.a[.b] = 1` over a document with neither field are `q: []` and `a: []` in yq and leave the document unchanged here.
 A key that reads the field its bare target creates is not one of these: yq evaluates the target first, its read of the missing field creates the field as `null` in the mapping, and the key reads that `null`, so `.zz[.zz]` is `null` and `.zz[.zz] = 1` writes `zz: {"null": 1}` in both (#8439).
+Its position reads still differ: `.zz[.zz] | key`, `[.zz[.zz] | path]` and `.zz[.zz] | parent` raise `Cannot index null with null` here, as `.zz[null] | key` already did, where yq answers `null`, `[["zz","null"]]` and `{"null": null}`, reading a `null` key as the text `null` (over `m: {k: 1}`, `[.m[null] | path]` is `[["m","null"]]` in yq and raises `Cannot index object with null` here).
 Also still diverging: a slice bound with no output is an error in yq (`.[$nope:]` is `expected to find 1
 number, got 0 instead`) and nothing here (#4197); and `1 as $y | select(false) as $y | $y` is `1` in yq
 and nothing here, because the outer `$y` is not substituted into a body that rebinds the name.
