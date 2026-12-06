@@ -14943,8 +14943,69 @@ fn construct_operand<S: EvalSemantics>(expr: &Expr, input: &OwnedValue) -> Optio
         // #8418: a variable the bind door bound to a window ([`bound_window_expr`]), read as the
         // window: the clone shares its storage, as jq's `[., $a]` holds `$a`'s own view.
         Expr::TrackedVar(marker) if unplaced_untracked_marker(marker) => Some(marker.value.clone()),
+        // #8433: `getpath(P)` of a closed path and a `path(f)` of one path, read over the tree, as
+        // the lone stages are ([`eval_owned_getpath_door`], [`owned_path_door`]). Without them a
+        // construction holding one bridged, which wrote a value whose subtrees share storage out at
+        // its full size: `[path(.[0][1])]` of a fold's doubling state ran out of memory.
+        Expr::Builtin(Builtin::GetPath(path)) => eval_owned_getpath_door::<S>(path, input),
+        Expr::Builtin(Builtin::Path(path_expr)) => match construct_paths::<S>(path_expr, input)? {
+            mut paths if paths.len() == 1 => paths.pop(),
+            _ => None,
+        },
         other => construct_read::<S>(other, input),
     }
+}
+
+/// Every path `path(path_expr)` yields over `input`, resolved over the tree by [`path_over_owned`]
+/// (#8433), for [`construct_operand`] and an array's elements ([`construct_array`]). `None` where
+/// the resolution raises, breaks or halts, so the error and `?` stay the bridge's; where `input` is
+/// not an identity of the bridge; where `path_expr` may have an effect ([`has_no_effect`]), which the
+/// bridge would run again after a decline; and where it reads a variable or holds a marker, whose
+/// node the resolver may ask after against a root this door cannot name ([`owned_path_door`] runs
+/// only from a rebuilt re-entry for that reason). Without one the paths depend on the value alone.
+#[inline(never)]
+fn construct_paths<S: EvalSemantics>(
+    path_expr: &Expr,
+    input: &OwnedValue,
+) -> Option<Vec<OwnedValue>> {
+    if S::TAG != EvalTag::Jq
+        || !has_no_effect(path_expr)
+        || holds_var(path_expr)
+        || holds_marker(path_expr)
+    {
+        return None;
+    }
+    let root = RootWitness::of_owned::<S>(input);
+    match path_over_owned_collect::<S>(path_expr, input, &root, false)? {
+        (paths, None) => Some(paths),
+        (_, Some(_)) => None,
+    }
+}
+
+/// Whether `expr` holds an [`Expr::TrackedVar`] marker of any kind.
+fn holds_marker(expr: &Expr) -> bool {
+    use crate::jq::walk::{search_subexpr, Visit};
+    search_subexpr(expr, &mut |e| match e {
+        Expr::TrackedVar(_) => Visit::Found,
+        _ => Visit::Descend,
+    })
+}
+
+/// One element operand of [`construct_array`] pushed onto `elements`: every path of a `path(f)`
+/// operand (`[path(f)]` collects them, as `[f]` does any generator's outputs, #8433), and the one
+/// value of any other operand [`construct_operand`] answers.
+fn construct_element<S: EvalSemantics>(
+    operand: &Expr,
+    input: &OwnedValue,
+    elements: &mut Vec<OwnedValue>,
+) -> Option<()> {
+    match unwrap_paren(operand) {
+        Expr::Builtin(Builtin::Path(path_expr)) => {
+            elements.extend(construct_paths::<S>(path_expr, input)?);
+        }
+        other => elements.push(construct_operand::<S>(other, input)?),
+    }
+    Some(())
 }
 
 /// Whether `marker` names no document node and no owned position, certifies nothing against a
@@ -14969,13 +15030,27 @@ fn construct_array<S: EvalSemantics>(inner: &Expr, input: &OwnedValue) -> Option
         Expr::Comma(operands) if !operands.is_empty() => {
             let mut elements = vec_with_capacity(operands.len());
             for operand in operands {
-                elements.push(construct_operand::<S>(operand, input)?);
+                construct_element::<S>(operand, input, &mut elements)?;
             }
-            Some(OwnedValue::array_from(elements))
+            Some(exact_array(elements))
         }
-        other => construct_operand::<S>(other, input)
-            .map(|element| OwnedValue::array_from(vec![element])),
+        other => {
+            let mut elements = vec_with_capacity(1);
+            construct_element::<S>(other, input, &mut elements)?;
+            Some(exact_array(elements))
+        }
     }
+}
+
+/// The array of `elements` at its exact size. The array keeps the vector's buffer for its whole life,
+/// so a slot the vector grew past its length is held by every value built: `Vec::new()` and one push
+/// is a capacity of 4, and the single-operand arm built that way held 24 MB more over 400,000
+/// `[.id]` constructions (#8433's review). A `path(f)` operand pushes one element per path, past
+/// the operand count the vector was sized for; every other construction is already exact, and
+/// `shrink_to_fit` leaves it alone.
+fn exact_array(mut elements: Vec<OwnedValue>) -> OwnedValue {
+    elements.shrink_to_fit();
+    OwnedValue::array_from(elements)
 }
 
 #[inline(never)]
@@ -94602,9 +94677,31 @@ fn eval_owned_door_bind<S: EvalSemantics>(expr: &Expr, input: &OwnedValue) -> Op
             substitute_var(body, var, &count)
         }
         Some(_) => return None,
+        // #8433: `. as $x | BODY` whose `BODY` never reads `$x` is `BODY`: the source is one value
+        // that cannot raise, and a binding nothing reads changes nothing. `Expr::As` binds a plain
+        // `$name` only; a destructuring bind is an `Expr::AsPattern`, which keeps its refusal. Without it the bind
+        // bridged whole, and `. as $x | [path(.[0][1])]` over a value whose subtrees share storage
+        // wrote it out at its full size.
+        None if matches!(unwrap_paren(source), Expr::Identity) && !reads_var(body, var) => {
+            return eval_owned_value_doors::<S>(body, input)
+                .or_else(|| eval_owned_closed::<S>(body));
+        }
         None => bound_window_expr::<S>(source, var, body, input)?,
     };
     eval_owned_value_doors::<S>(&body, input).or_else(|| eval_owned_closed::<S>(&body))
+}
+
+/// Whether `$var` is read anywhere under `body`, `Shared` arguments and bound definitions included,
+/// as [`holds_var`] asks of any variable (#8433): in a nested `def` body, a closure argument, a string
+/// interpolation, a computed key or a `?//` alternative alike. Not scope-aware: a `$var` an inner
+/// bind shadows (`. as $x | (1 as $x | $x)`) counts as a read, so the bind door declines there.
+/// `$__loc__` and `$ENV` are their own nodes, never an `Expr::Var`.
+fn reads_var(body: &Expr, var: &str) -> bool {
+    use crate::jq::walk::{search_subexpr, Visit};
+    search_subexpr(body, &mut |e| match e {
+        Expr::Var(name) if name == var => Visit::Found,
+        _ => Visit::Descend,
+    })
 }
 
 /// `BODY` of `SOURCE as $v | BODY` with `$v` bound to the slice [`eval_owned_slice_door`] answers for
@@ -136647,6 +136744,52 @@ mod tests {
         "first | if . == 1 then \"one\" else . end",
         "[.[0], .[1]]",
     ];
+
+    /// #8433's review: an array the construct door builds holds exactly its elements' slots, for the
+    /// array keeps its vector's buffer for its whole life. A one-operand array built from
+    /// `Vec::new()` and one push kept that vector's 4-slot buffer, room for 3 elements beside the
+    /// block's header, so each `[.a]` held two spare 32-byte slots (`[.id]` over 400,000 records
+    /// peaked at 112.5 MB, against 88.1 MB). Two `path(f)` operands of 3 paths each grow the vector
+    /// to 8 slots, which `exact_array`'s `shrink_to_fit` gives back. Read off the capacity, not a
+    /// process's peak, which an allocator's size classes and coverage counters blur.
+    #[test]
+    fn construct_door_builds_each_array_at_its_size_8433() {
+        let input = OwnedValue::object_from([(
+            "a".to_string(),
+            OwnedValue::array_from(vec![
+                OwnedValue::Int(1),
+                OwnedValue::Int(2),
+                OwnedValue::Int(3),
+            ]),
+        )]);
+        for (program, len) in [
+            ("[.a]", 1),
+            ("[.a, .a]", 2),
+            ("[path(.a)]", 1),
+            ("[path(.a[])]", 3),
+            ("[path(.a[]), .a, path(.a[0])]", 5),
+            ("[path(.a[]), path(.a[])]", 6),
+            ("[[.a]]", 1),
+        ] {
+            let built = eval_owned_construct::<JqSemantics>(&parse(program).unwrap(), &input)
+                .unwrap_or_else(|| panic!("{program}: the door declined"));
+            let OwnedValue::Array(array) = &built else {
+                panic!("{program}: {built:?}");
+            };
+            assert_eq!(
+                (array.len(), array.storage_capacity()),
+                (len, len),
+                "{program}"
+            );
+            if let Some(OwnedValue::Array(inner)) = array.first() {
+                assert_eq!(
+                    inner.storage_capacity(),
+                    inner.len(),
+                    "{program}: the inner array"
+                );
+            }
+        }
+    }
 
     /// #7132: under a live #2889 embed table the construct door answers a construction that holds
     /// no container (`[.[0], .[1]]` over numbers), and leaves one that does to the evaluator, which
