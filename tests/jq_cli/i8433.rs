@@ -373,3 +373,27 @@ fn an_undefined_special_variable_behind_a_bind_is_a_compile_error_8433() -> Resu
     }
     Ok(())
 }
+
+/// A one-operand array the construct door builds is held at its size (#8433's review). The door
+/// built it from `Vec::new()` and one push, a capacity of 4 that the array keeps for its life, so a
+/// million `[.a]` peaked above a million `[.a, .a]`, which the door sizes exactly: 316 MB to 284 MB
+/// in a release build, where `main` held 194 MB to 286 MB. The pin compares the two shapes rather
+/// than a size, so it holds in a debug build too.
+#[cfg(unix)]
+#[test]
+fn a_one_operand_array_is_built_at_its_size_8433() -> Result<()> {
+    let peak = |program: &str| -> Result<u64> {
+        let (stderr, code, peak) = super::i8381::run_peak(program, 8 << 30)?;
+        assert_eq!((code, stderr.as_str()), (0, ""), "{program}");
+        Ok(peak)
+    };
+    let one = peak("[range(1000000) | {a:.} | [.a]] | length")?;
+    let two = peak("[range(1000000) | {a:.} | [.a, .a]] | length")?;
+    assert!(
+        one < two,
+        "a million [.a] peaked at {} MB, [.a, .a] at {} MB: a one-element array holds spare slots",
+        one >> 20,
+        two >> 20
+    );
+    Ok(())
+}

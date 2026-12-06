@@ -14967,14 +14967,25 @@ fn construct_array<S: EvalSemantics>(inner: &Expr, input: &OwnedValue) -> Option
             for operand in operands {
                 construct_element::<S>(operand, input, &mut elements)?;
             }
-            Some(OwnedValue::array_from(elements))
+            Some(exact_array(elements))
         }
         other => {
-            let mut elements = Vec::new();
+            let mut elements = vec_with_capacity(1);
             construct_element::<S>(other, input, &mut elements)?;
-            Some(OwnedValue::array_from(elements))
+            Some(exact_array(elements))
         }
     }
+}
+
+/// The array of `elements` at its exact size. The array keeps the vector's buffer for its whole life,
+/// so a slot the vector grew past its length is held by every value built: `Vec::new()` and one push
+/// is a capacity of 4, and the single-operand arm built that way held 24 MB more over 400,000
+/// `[.id]` constructions (#8433's review). A `path(f)` operand pushes one element per path, past
+/// the operand count the vector was sized for; every other construction is already exact, and
+/// `shrink_to_fit` leaves it alone.
+fn exact_array(mut elements: Vec<OwnedValue>) -> OwnedValue {
+    elements.shrink_to_fit();
+    OwnedValue::array_from(elements)
 }
 
 #[inline(never)]
