@@ -15122,6 +15122,16 @@ fn construct_stage(stage: &Expr) -> bool {
         || matches!(stage, Expr::Literal(_) | Expr::Array(_) | Expr::Object(_))
 }
 
+/// Whether one of [`path_stages`]'s stages of `expr` is one `stage` accepts, found without
+/// collecting them.
+fn any_path_stage(expr: &Expr, stage: fn(&Expr) -> bool) -> bool {
+    match unwrap_paren(expr) {
+        Expr::Pipe(stages) => stages.iter().any(|inner| any_path_stage(inner, stage)),
+        Expr::Identity => false,
+        other => stage(other),
+    }
+}
+
 /// The last of [`path_stages`]'s stages of `expr`, found without collecting them: `None` when
 /// every stage is an identity.
 fn last_path_stage(expr: &Expr) -> Option<&Expr> {
@@ -94688,8 +94698,10 @@ fn eval_owned_door_pipe<S: EvalSemantics>(expr: &Expr, input: &OwnedValue) -> Op
 /// the count spliced into `BODY`, which is then a door answer or a closed value (#7132): the eager twin of
 /// the lazy `(.|length) as $n | body` door. jq mode only, like every substitution of a bound value.
 ///
-/// #8418: or a slice the slice door answers (`.[0:1] as $a | [., $a]`), spliced as one shared marker
-/// ([`bound_window_expr`]) so `BODY` reads the window itself, as jq's `$a` is the slice's own view.
+/// #8418: or a slice the slice door answers (`.[0:1] as $a | [., $a]`), and since #8430 one spelled
+/// through a pipe, `first(f)` or `last(f)` ([`bound_window_source`]), spliced by [`bound_window_expr`]:
+/// an array or object as one shared marker, so `BODY` reads the value itself, as jq's `$a` is the
+/// slice's own view.
 fn eval_owned_door_bind<S: EvalSemantics>(expr: &Expr, input: &OwnedValue) -> Option<OwnedValue> {
     if S::TAG != EvalTag::Jq {
         return None;
@@ -94734,28 +94746,57 @@ fn reads_var(body: &Expr, var: &str) -> bool {
     })
 }
 
-/// `BODY` of `SOURCE as $v | BODY` with `$v` bound to the slice [`eval_owned_slice_door`] answers for
-/// `SOURCE` (#8418), or `None` where it declines (a bound that raises, an input that is neither an
-/// array nor a string, a live embed table). An array window is spliced as one shared marker, which
-/// reads as the window and shares its storage, as a `$a` bound to a slice is that slice's own view in
-/// jq; a string, whose equality is its text, as a literal. Spliced as a literal tree, the window was
-/// rebuilt per read, and a fold binding a slice of its state each step
+/// `BODY` of `SOURCE as $v | BODY` with `$v` bound to the one value [`bound_window_source`] answers
+/// for `SOURCE`: a slice (#8418), or one spelled through a pipe, `first(f)` or `last(f)` (#8430). `None`
+/// where it declines (a bound that raises, an input that is neither an array nor a string, a pipe of
+/// static steps, a live embed table). An array or object is spliced as one shared marker, which reads
+/// as the value and shares its storage, as a `$a` bound to a slice is that slice's own view in jq; a
+/// string, number, boolean or null, whose equality is its value, as a literal. Spliced as a literal
+/// tree, the window was rebuilt per read, and a fold binding a slice of its state each step
 /// (`reduce range(30) as $i (0; [., 1] | .[0:1] as $a | [., $a])`) bridged every step, so the
-/// state came back unshared and its text doubled with each one.
+/// state came back unshared and its text doubled with each one (#8418).
 fn bound_window_expr<S: EvalSemantics>(
     source: &Expr,
     var: &str,
     body: &Expr,
     input: &OwnedValue,
 ) -> Option<Expr> {
-    let window = eval_owned_slice_door::<S>(source, input)?;
+    let window = bound_window_source::<S>(source, input)?;
     Some(match window {
-        OwnedValue::Array(_) => {
+        OwnedValue::Array(_) | OwnedValue::Object(_) => {
             let marker = LazyMarker::new(&window, Origin::Untracked, None);
             substitute_var_with(body, var, &window, Some(&marker), false)
         }
         _ => substitute_var(body, var, &window),
     })
+}
+
+/// The one value `SOURCE` of a bind answers from the owned tree, for [`bound_window_expr`]: a slice
+/// ([`eval_owned_slice_door`], #8418), a pipe with a slice, literal or constructor stage, read stage
+/// by stage as a constructor's pipe operand is ([`construct_read`], #8420), or `first(f)` / `last(f)`
+/// of one of those, which is that one value (#8430). `None` declines: a stage that would raise, a pipe
+/// of static steps only (the bind door never took those), and anything under a live #2889 embed table,
+/// whose nodes the read could share. Through a pipe or `first`, every step of a fold binding the
+/// slice (`reduce range(30) as $i (0; [., 1] | (.[0:1] | .) as $a | [., $a])`) went to the bridge: on
+/// the shipped evaluators the state's text doubled with each one, past an 8 GB cap at 30 steps, where
+/// jq answers at once, and the CLI paid the bridge's cost every step (the issue's row, ending in
+/// `. as $x | 1`, ran 297 million instructions at 30 steps on a Ryzen 9 7950X, and 15.4 million read
+/// from the tree).
+fn bound_window_source<S: EvalSemantics>(source: &Expr, input: &OwnedValue) -> Option<OwnedValue> {
+    match unwrap_paren(source) {
+        // Every arm `inner` reaches declines under a live embed table itself.
+        Expr::FirstExpr(inner) | Expr::LastExpr(inner) => bound_window_source::<S>(inner, input),
+        // The shape first, without collecting the stages: a pipe of static steps, the common
+        // source (`(.tags | .[0]) as $a`), declines here at no allocation.
+        Expr::Pipe(_) if any_path_stage(source, construct_stage) => {
+            if super::eval_generic::embed_table_active() {
+                return None;
+            }
+            construct_read::<S>(source, input)
+        }
+        Expr::Pipe(_) => None,
+        _ => eval_owned_slice_door::<S>(source, input),
+    }
 }
 
 /// `if C then A else B end` whose `C` a door settles (`length > 5`) and whose chosen branch is a literal,
