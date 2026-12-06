@@ -880,7 +880,9 @@ yq v4.53.3:
 
 `E[a:b][k]` and `E[a:b] | length` over a computed slice, and (since #4323) over a literal-bounded
 slice (`.[2:][0]`, `.a[2:][0]`, and since #4406 `.a[2:] | length`), read the range's resolved bounds and convert only the
-element they name, in yq mode as in jq mode. A malformed JSON value elsewhere
+element they name, in yq mode as in jq mode.
+Since #8453 so does an index read with navigation after it (`.a[2:] | .[0].id`, `| .[k][j]`).
+A malformed JSON value elsewhere
 in the range (`[1,1.2.3,3]` read as `0 as $i | .[$i:][0]`) therefore does not raise, where the
 slice written out in full (`(.[$i:]) | .[0]`) still does. It is an input-validation posture,
 not an evaluator rule, and the same as `.[0]` and `length`; the table and the reasoning are in

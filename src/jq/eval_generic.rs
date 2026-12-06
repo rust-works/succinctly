@@ -35368,6 +35368,77 @@ fn fusable_slice_read(stages: &[Expr]) -> Option<(&Expr, SliceRead)> {
     is_pure_fusable_slice(slice).then_some((slice, read))
 }
 
+/// The leading `E[a:b]` stage, the index `k` and the navigation after it, when the read after
+/// the slice is a postfix chain that starts with `[k]` (#8453): `E[a:b] | .[k].f.g` or
+/// `E[a:b] | .[k][j]`, a `?` on either stage or on a step looked through as
+/// [`fusable_slice_read`] looks through it. The chain parses as one nested stage, so
+/// [`fusable_slice_read`] does not see its index, and the slice was built to read one element.
+/// Every step after the index must be a field or index step ([`is_navigation_step`]), which
+/// cannot fan out or have an effect, so the fused read may run the steps and then decline.
+/// Static; nothing is evaluated here.
+fn fusable_slice_chain_read(stages: &[Expr]) -> Option<(&Expr, i64, &[Expr])> {
+    let [head, read, ..] = stages else {
+        return None;
+    };
+    fn peel(stage: &Expr) -> &Expr {
+        match stage {
+            Expr::Optional(inner) => inner,
+            other => other,
+        }
+    }
+    let Expr::Pipe(chain) = peel(read) else {
+        return None;
+    };
+    let (index, steps) = chain.as_slice().split_first()?;
+    let Expr::Index { idx, key: None } = peel(index) else {
+        return None;
+    };
+    let slice = peel(head);
+    (!steps.is_empty() && steps.iter().all(is_navigation_step) && is_pure_fusable_slice(slice))
+        .then_some((slice, *idx, steps))
+}
+
+/// Whether `step` is a step of a pure navigation chain (#8453): a field or index read, under a
+/// `?` or not, or a nested chain of them (yq's parser groups a `.name` step with what follows it,
+/// #8048). Over one value such a step answers at most one value and has no effect.
+fn is_navigation_step(step: &Expr) -> bool {
+    match step {
+        Expr::Field(_) | Expr::Index { .. } => true,
+        Expr::Optional(inner) => is_navigation_step(inner),
+        Expr::Pipe(steps) => !steps.is_empty() && steps.iter().all(is_navigation_step),
+        _ => false,
+    }
+}
+
+/// The pipe [`fusable_slice_chain_read`] accepts, answered (#8453): the element `[k]` names,
+/// read from the slice's range as [`try_fused_slice_read`] reads it, then the navigation `steps`
+/// over that element, as the rest of the pipe runs over the element the unchained spelling
+/// `E[a:b] | .[k] | .f` fuses to. Only that element is converted, where the ordinary route built
+/// the whole slice to read one element of it (a 20 MB document's `.a[1:] | .[0].id` peaked at
+/// 272 MB against `.a[1:] | .[0] | .id`'s 71 MB).
+///
+/// `None` declines to the ordinary route, which re-derives whatever error or value that stands
+/// for: anything [`try_fused_slice_read`] declines, and steps that raise (jq's `.[0].id` of a
+/// number), answer nothing (yq's) or answer other than one value. Nothing visible happens before
+/// a decline: the slice is pure by the gate, and a navigation step has no effect. Out of line
+/// for the reason [`fused_slice_pipe_head`] gives.
+#[inline(never)]
+fn fused_slice_chain_read<S: EvalSemantics, V: DocumentValue>(
+    slice: &Expr,
+    k: i64,
+    steps: &[Expr],
+    value: V,
+    cursor: Option<V::Cursor>,
+) -> Option<OwnedValue> {
+    let element = try_fused_slice_read::<S, V>(slice, SliceRead::Index(k), value, cursor)?;
+    match fold_pipe_stages::<S, V>(GenericResult::Owned(element), steps, false) {
+        GenericResult::Owned(owned) => Some(owned),
+        GenericResult::One(value) => to_owned::<S, _>(&value).ok(),
+        GenericResult::OneCursor(cursor) => to_owned_cursor::<S, _>(&cursor).ok(),
+        _ => None,
+    }
+}
+
 /// The one value `bound` produces, or `None` when it produces none, several, or
 /// escapes -- the fused slice's cue to leave the pair to the ordinary route. In yq mode a
 /// bound with none or several values reaches the sink as the count error (#2056), which is
@@ -35619,7 +35690,8 @@ fn fused_slice_window<S: EvalSemantics, V: DocumentValue>(
 /// The fused head of a pipe (#4195): when `exprs` starts with a slice and a read
 /// [`fusable_slice_read`] accepts, and [`try_fused_slice_read`] answers, the read's
 /// value and the stages after it. Since #6692 also a second literal slice
-/// ([`fused_slice_of_slice`]), whose two stages are consumed the same way. Both of `eval.rs`'s
+/// ([`fused_slice_of_slice`]), whose two stages are consumed the same way, and since #8453 an
+/// index read with navigation after it ([`fused_slice_chain_read`]). Both of `eval.rs`'s
 /// pipe drivers and the generic evaluator's two ask here, so this is the one definition of the
 /// shape and of every decline. `None` leaves the whole pipe to the ordinary route.
 ///
@@ -35633,6 +35705,11 @@ pub(crate) fn fused_slice_pipe_head<S: EvalSemantics, V: DocumentValue>(
     cursor: Option<V::Cursor>,
 ) -> Option<(OwnedValue, &[Expr])> {
     let Some((slice, read)) = fusable_slice_read(exprs) else {
+        // #8453: an index read with navigation after it (`.a[1:] | .[0].id`).
+        if let Some((slice, k, steps)) = fusable_slice_chain_read(exprs) {
+            let owned = fused_slice_chain_read::<S, V>(slice, k, steps, value, cursor)?;
+            return Some((owned, &exprs[2..]));
+        }
         // #6692: not a read, but a second slice of the first (`.[$i:][:2]`).
         let owned = fused_slice_of_slice::<S, V>(exprs, value, cursor)?;
         return Some((owned, &exprs[2..]));
@@ -63718,6 +63795,182 @@ mod tests {
             // `.k` of an array raises in yq; the fused read declines and the ordinary route raises.
             assert_eq!(fused(".a[.k:] | length", with_cursor), None);
             assert_eq!(fused(".s[(length - 1):] | length", with_cursor), None);
+        }
+    }
+
+    /// #8453: an index read with navigation after it (`.a[1:] | .[0].id`) parses as one nested
+    /// stage, which the static gate now reads through, in both modes, when every step after the
+    /// index is a field or index step. Any other step keeps today's route.
+    #[test]
+    fn test_fusable_slice_chain_read_gate_8453() {
+        use crate::jq::{parse_with_mode, ParserMode};
+        fn gate(src: &str, mode: ParserMode) -> Option<(i64, usize)> {
+            let Expr::Pipe(stages) = parse_with_mode(src, mode).unwrap() else {
+                return None;
+            };
+            // yq splices a computed-bound slice into the pipe (#8438): ask at the slice stage.
+            let at = stages
+                .iter()
+                .position(Expr::is_yq_bound_slice_stage)
+                .unwrap_or(0);
+            fusable_slice_chain_read(&stages[at..]).map(|(_, k, steps)| (k, steps.len()))
+        }
+        for mode in [ParserMode::Jq, ParserMode::Yq] {
+            for (src, want) in [
+                (".a[1:] | .[0].id", Some((0, 1))),
+                (".a[1:] | .[-2].id", Some((-2, 1))),
+                (".a[1:] | .[0][1]", Some((0, 1))),
+                (".a[1:] | .[0].b.c", Some((0, 2))),
+                (".a[1:]? | .[0].id", Some((0, 1))),
+                (".a[1:] | .[0]?.id", Some((0, 1))),
+                (".a[1:] | .[0].id?", Some((0, 1))),
+                (".a[1:] | .[0][\"id\"]", Some((0, 1))),
+                (".[1:] | .[0].id", Some((0, 1))),
+                (".a[$i:] | .[0].id", Some((0, 1))),
+                (".a[(length - 2):] | .[0].id", Some((0, 1))),
+                // Not an index first, not a pure step after it, or nothing after it.
+                (".a[1:] | .[0]", None),
+                (".a[1:] | .id", None),
+                // the stages after the read are the rest of the pipe
+                (".a[1:] | .[0].id | length", Some((0, 1))),
+                (".a[1:] | .[$k].id", None),
+                (".a[1:] | .[0][]", None),
+                (".a[1:] | .[0][1:]", None),
+                (".a[1:] | .[0].id[]", None),
+                (".a[1:] | .[0] | length", None),
+                // A slice that is not pure.
+                ("(.a, .b)[1:] | .[0].id", None),
+                (".a[]?[1:] | .[0].id", None),
+            ] {
+                let got = gate(src, mode);
+                // `.[0].b.c` may group its steps differently per parser; the count is the
+                // jq parser's.
+                if mode == ParserMode::Yq && src.ends_with(".b.c") {
+                    assert!(got.is_some(), "{src}");
+                    continue;
+                }
+                assert_eq!(got, want, "{src} ({mode:?})");
+            }
+        }
+    }
+
+    /// #8453: the fused head answers the chained read from the slice's range, with or without a
+    /// cursor, as the built slice would; navigation that raises or answers nothing declines to
+    /// the ordinary route, which re-derives the error or the empty answer.
+    #[test]
+    fn test_fused_slice_chain_read_8453() {
+        let json = br#"{"a":[{"id":1},{"id":2,"b":{"c":[7,8]}},{"id":3},5,"s",null,[9,10]],"k":1}"#;
+        let index = JsonIndex::build(json);
+        let root = index.root(json);
+        fn head<S: EvalSemantics, V: DocumentValue>(
+            src: &str,
+            mode: crate::jq::ParserMode,
+            value: V,
+            cursor: Option<V::Cursor>,
+        ) -> Option<OwnedValue> {
+            let Expr::Pipe(stages) = crate::jq::parse_with_mode(src, mode).unwrap() else {
+                panic!("a pipe: {src}"); // patchcov: coverage tolerate-line reason="unreachable: every source below parses to a pipe; the test's own malformed-fixture message (#8453)"
+            };
+            let at = stages
+                .iter()
+                .position(Expr::is_yq_bound_slice_stage)
+                .unwrap_or(0);
+            fused_slice_pipe_head::<S, V>(&stages[at..], value, cursor).map(|(owned, _)| owned)
+        }
+        let jq = |src: &str, with_cursor: bool| {
+            head::<JqSemantics, _>(
+                src,
+                crate::jq::ParserMode::Jq,
+                root.value(),
+                with_cursor.then_some(root),
+            )
+        };
+        let yq = |src: &str, with_cursor: bool| {
+            head::<YqSemantics, _>(
+                src,
+                crate::jq::ParserMode::Yq,
+                root.value(),
+                with_cursor.then_some(root),
+            )
+        };
+        for with_cursor in [true, false] {
+            for fused in [&jq as &dyn Fn(&str, bool) -> Option<OwnedValue>, &yq] {
+                assert_eq!(
+                    fused(".a[1:] | .[0].id", with_cursor),
+                    Some(OwnedValue::Int(2))
+                );
+                assert_eq!(
+                    fused(".a[1:] | .[1].id", with_cursor),
+                    Some(OwnedValue::Int(3))
+                );
+                assert_eq!(
+                    fused(".a[1:] | .[0].b.c[1]", with_cursor),
+                    Some(OwnedValue::Int(8))
+                );
+                assert_eq!(
+                    fused(".a[1:] | .[0].b.c[-1]", with_cursor),
+                    Some(OwnedValue::Int(8))
+                );
+                assert_eq!(
+                    fused(".a[1:] | .[-1][1]", with_cursor),
+                    Some(OwnedValue::Int(10))
+                );
+                assert_eq!(
+                    fused(".a[1:] | .[0]?.id", with_cursor),
+                    Some(OwnedValue::Int(2))
+                );
+                assert_eq!(
+                    fused(".a[1:] | .[0].id?", with_cursor),
+                    Some(OwnedValue::Int(2))
+                );
+                assert_eq!(
+                    fused(".a[1:] | .[1].missing", with_cursor),
+                    Some(OwnedValue::Null)
+                );
+                // past the end, and a `null` element: `null` navigates to `null` in both tools
+                assert_eq!(
+                    fused(".a[1:] | .[50].id", with_cursor),
+                    Some(OwnedValue::Null)
+                );
+                assert_eq!(
+                    fused(".a[1:] | .[4].id", with_cursor),
+                    Some(OwnedValue::Null)
+                );
+                // a field of a number or a string raises in jq and answers nothing in yq; the
+                // ordinary route does either
+                assert_eq!(fused(".a[1:] | .[2].id", with_cursor), None);
+                assert_eq!(fused(".a[1:] | .[3].id", with_cursor), None);
+                assert_eq!(fused(".a[1:] | .[2].id?", with_cursor), None);
+                // a field of an array raises in both
+                assert_eq!(fused(".a[1:] | .[5].id", with_cursor), None);
+                // a target that is not an array is the ordinary route's
+                assert_eq!(fused(".k[1:] | .[0].id", with_cursor), None);
+                assert_eq!(fused(".missing[1:] | .[0].id", with_cursor), None);
+            }
+            // Computed bounds: jq reads them against the input (`.k` is 1), yq against the array
+            // (#8438), here the input itself, whose seven elements make `length - 6` 1.
+            assert_eq!(
+                jq(".a[.k:] | .[0].id", with_cursor),
+                Some(OwnedValue::Int(2))
+            );
+            let array = br#"[{"id":1},{"id":2},3,4,5,6,7]"#;
+            let array_index = JsonIndex::build(array);
+            let array_root = array_index.root(array);
+            assert_eq!(
+                head::<YqSemantics, _>(
+                    ".[(length - 6):] | .[0].id",
+                    crate::jq::ParserMode::Yq,
+                    array_root.value(),
+                    with_cursor.then_some(array_root),
+                ),
+                Some(OwnedValue::Int(2))
+            );
+            // before the slice: `null` in jq, an error in yq (out of range)
+            assert_eq!(
+                jq(".a[1:] | .[-50].id", with_cursor),
+                Some(OwnedValue::Null)
+            );
+            assert_eq!(yq(".a[1:] | .[-50].id", with_cursor), None);
         }
     }
 

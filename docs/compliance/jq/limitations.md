@@ -2001,6 +2001,7 @@ also behind navigation, `.a[2:][0]`, and, since [#4406](https://github.com/rust-
 its own). It used to validate the whole array
 on every read, which cost O(length) per read: 7.9 s for 4,000 reads of a 4,000-element array on an
 M4 Pro, against 7 ms for the computed form.
+Since [#8453](https://github.com/rust-works/succinctly/issues/8453) an index read with navigation after it (`.a[2:] | .[0].id`, `| .[k][j]`, a `?` on a step looked through) converts only the element it names as well, as `.a[2:] | .[0] | .id` already did.
 
 | Filter                         | Input         | jq                      | succinctly                         |
 |--------------------------------|---------------|-------------------------|------------------------------------|
