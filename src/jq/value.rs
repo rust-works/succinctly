@@ -2665,6 +2665,47 @@ impl<V: Teardown + Clone> ArrayOf<V> {
         }
     }
 
+    /// `self.slice(outer).slice(inner)`, as jq's two `jvp_array_slice` calls make it, without
+    /// copying all of `outer` where the first would (#8425). A first slice starting 65,536 or
+    /// more elements into the storage is a copy nothing else holds, and jq's answer is a window
+    /// on it at offset `inner.start`. Copying the whole of `outer` kept it alive behind that
+    /// window: a loop of `.[$i:][:2]` held a tail per iteration, quadratic memory. So the copy
+    /// is cut:
+    ///
+    /// - to `inner`'s elements alone, at offset 0, where no later slice can tell the offset: it
+    ///   is 0 in jq too (`inner.start == 0`), or every later slice of the answer starts below
+    ///   65,536 in both (`inner.end <= 65,536`), so each is a view in both;
+    /// - otherwise to `outer`'s first `inner.end` elements, so the answer keeps jq's offset and a
+    ///   later slice reaching 65,536 into the copy copies, as jq's does
+    ///   (`.[65536:][1:] as $x | $x[65535:65536]` is a fresh array in both).
+    ///
+    /// # Panics
+    ///
+    /// If `outer` is not within the window, or `inner` within `outer`.
+    #[must_use]
+    #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
+    pub fn slice_of_slice(
+        &self,
+        outer: core::ops::Range<usize>,
+        inner: core::ops::Range<usize>,
+    ) -> Self {
+        assert_window_range(&outer, self.len);
+        assert_window_range(&inner, outer.end - outer.start);
+        let viewed = outer.start == outer.end
+            || (outer.start == 0 && outer.end == self.len)
+            || self.start + outer.start < JQ_SLICE_OFFSET_LIMIT;
+        if viewed {
+            return self.slice(outer).slice(inner);
+        }
+        if inner.start == inner.end {
+            return Self::new();
+        }
+        if inner.start == 0 || inner.end <= JQ_SLICE_OFFSET_LIMIT {
+            return Self::from_slice(&self[outer.start + inner.start..outer.start + inner.end]);
+        }
+        Self::from_slice(&self[outer.start..outer.start + inner.end]).slice(inner)
+    }
+
     /// Narrow this array to `range` of its window in place: the fold step's
     /// cut (#5274). A handle that owns its storage alone moves its window
     /// and drops the cut-off tail at once, without copying a kept element,
@@ -13903,6 +13944,96 @@ mod array_window_tests_6659 {
         assert_eq!(values(&stepped), values(&at));
         // The copy starts its own storage: a view of it is a view again.
         assert!(at.slice(1..3).ptr_eq(&at.slice(1..3)));
+    }
+
+    /// #8425: `slice_of_slice` answers as two `slice` calls do, but where the first range is one
+    /// jq copies, the answer holds the second range's elements alone (or the copy up to its end,
+    /// where it starts past 0 and ends past 65,536): the tail copy is not kept alive behind a
+    /// two-element window (a loop of `.[$i:][:2]` held one tail per iteration).
+    #[test]
+    fn a_slice_of_a_copied_slice_holds_only_its_own_elements_8425() {
+        let limit = JQ_SLICE_OFFSET_LIMIT;
+        let len = limit + 1000;
+        let a = ints(0..len as i64);
+        let at = limit as i64;
+        // The first range is a copy in jq: a fresh array of the second range alone.
+        let two = a.slice_of_slice(limit..len, 0..2);
+        assert_eq!(values(&two), [at, at + 1]);
+        assert_eq!(
+            two.inner.len(),
+            2,
+            "the copied tail is not kept behind the window"
+        );
+        assert!(!two.ptr_eq(&a.slice_of_slice(limit..len, 0..2)));
+        let whole = a.slice_of_slice(limit..len, 0..1000);
+        assert_eq!(whole.inner.len(), 1000);
+        assert!(a.slice_of_slice(limit..len, 5..5).is_empty());
+        // The first range is a view: a view at the composed offset, as two `slice` calls make.
+        let below = limit - 1;
+        let view = a.slice_of_slice(below..len, 0..2);
+        assert!(view.ptr_eq(&a.slice(below..below + 2)));
+        assert!(view.ptr_eq(&a.slice(below..len).slice(0..2)));
+        assert!(a.slice_of_slice(0..len, 0..len).ptr_eq(&a));
+        // The composed offset reaches the limit only through the second range: that one copies.
+        let stepped = a.slice_of_slice(below..len, 1..3);
+        assert_eq!(values(&stepped), [at, at + 1]);
+        assert_eq!(stepped.inner.len(), 2);
+        assert!(!stepped.ptr_eq(&a.slice(limit..limit + 2)));
+    }
+
+    /// #8425 review: where the second range of a copied first one ends past 65,536, the answer
+    /// keeps jq's offset `inner.start` on the copy, so a later slice reaching 65,536 into the copy
+    /// is a copy (a fresh node per evaluation), as in jq, not a view.
+    #[test]
+    fn a_slice_of_a_copied_slice_keeps_jqs_offset_past_the_limit_8425() {
+        let limit = JQ_SLICE_OFFSET_LIMIT;
+        let a = ints(0..(2 * limit + 10) as i64);
+        let outer = limit..2 * limit + 10;
+        let later = |a: &ArrayVec| {
+            a.slice_of_slice(outer.clone(), 1..limit + 5)
+                .slice(limit - 1..limit)
+        };
+        assert!(
+            !later(&a).ptr_eq(&later(&a)),
+            "offset 1 + 65,535 copies in jq"
+        );
+        assert_eq!(values(&later(&a)), [(2 * limit) as i64]);
+        // Below the limit a later slice is a view in both, whatever the copy's offset.
+        let x = a.slice_of_slice(outer.clone(), 1..limit);
+        assert!(x
+            .slice(limit - 2..limit - 1)
+            .ptr_eq(&x.slice(limit - 2..limit - 1)));
+        // From offset 0 the inner range alone is kept, and a later slice past the limit copies.
+        let y = a.slice_of_slice(outer.clone(), 0..limit + 5);
+        assert_eq!(y.inner.len(), limit + 5);
+        assert!(!y.slice(limit..limit + 1).ptr_eq(&y.slice(limit..limit + 1)));
+        // Past the limit the copy holds `inner.end` elements, not the whole first range.
+        assert_eq!(
+            a.slice_of_slice(outer.clone(), 1..limit + 5).inner.len(),
+            limit + 5
+        );
+        // The edge of the exact copy: `inner.end` = 65,536 copies the inner range alone, at
+        // offset 0, so 65,535 further on is a view; 65,537 keeps offset 1, and the same slice
+        // reaches 65,536 and copies.
+        let at_limit = a.slice_of_slice(outer.clone(), 1..limit);
+        assert_eq!(at_limit.inner.len(), limit - 1);
+        let just_past = a.slice_of_slice(outer.clone(), 1..limit + 1);
+        assert!(
+            !just_past
+                .slice(limit - 1..limit)
+                .ptr_eq(&just_past.slice(limit - 1..limit)),
+            "offset 1 + 65,535 copies in jq: two slices of one copy are two arrays"
+        );
+        assert_eq!(
+            values(&just_past.slice(limit - 1..limit)),
+            [(2 * limit) as i64]
+        );
+        // A second range starting 65,536 into the copy copies again, at offset 0: its own
+        // slices are views.
+        let far = a.slice_of_slice(outer, limit..limit + 5);
+        assert_eq!(values(&far.slice(0..1)), [(2 * limit) as i64]);
+        assert!(far.slice(0..1).ptr_eq(&far.slice(0..1)));
+        assert!(far.slice(1..2).ptr_eq(&far.slice(1..2)));
     }
 
     #[test]

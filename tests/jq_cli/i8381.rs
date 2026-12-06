@@ -132,7 +132,7 @@ const PEAK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 /// process's peak as often as the child's (#8395's review: a parent holding 300 MB started
 /// `/bin/true` and read 311 to 315 MB).
 #[cfg(unix)]
-fn run_peak(filter: &str, limit: u64) -> Result<(String, i32, u64)> {
+pub(crate) fn run_peak(filter: &str, limit: u64) -> Result<(String, i32, u64)> {
     let dir = tempfile::tempdir()?;
     let answer = dir.path().join("answer");
     let output = Command::new(std::env::current_exe()?)

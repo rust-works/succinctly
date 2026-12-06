@@ -13559,7 +13559,8 @@ is rebuilt (`map(.)`, `sort`, `[] + .`, `[.[]]`) is a new allocation in jq too a
 | `[nan] \| .[0:] == .`                                   | `true` | `true`     |
 | `map(nan) \| . == .` on stdin `[1]`                     | `true` | `true`     |
 | `{a:[nan]} \| .a as $x \| .a \| path($x)`               | `[]`   | `[]`       |
-| `[nan,1] \| .[0:1] == .[0:1]`                           | `true` | `false`    |
+| `[nan,1] \| .[0:1] == .[0:1]`                           | `true` | `true`     |
+| `[nan,1,2] \| .[0:2][0:1] == .[0:1]`                    | `true` | `true`     |
 | `.[0:1] == .[0:1]` on stdin `[NaN,1]`                   | `true` | `true`     |
 | `[nan] \| . as $a \| [$a] \| indices([$a])`             | `[0]`  | `[0]`      |
 
@@ -13594,6 +13595,12 @@ The shortcut fires only where `==` is handed two handles on one storage, so the 
   A container a pattern binds from a value that names no node of the document is spliced as the same kind of marker, wherever the body reads the name other than in an assignment's or arithmetic's operands.
   So `[[nan]] as $a | $a as [$x] | $x == $a[0]` is `true`, as in jq, and `$a as [$x] | $x == [nan]`, a fresh container, stays `false`.
   A name stored or added in place (`.a = $x`, `. + $x`) keeps the literal: the in-place step declines the marker of an `as` binding (#3241, #4005), where a fold's loop variable is shared (above).
+- **Slices.** `.[0:]` and any other full-range slice hand back the array itself, as jq's view does.
+  A partial slice is a view on its array's storage in both (#6659), so `.[0:1] == .[0:1]` over `[NaN,1]` is `true` in both, on stdin and under `-n`.
+  Under `-n` the array is one the program built, which the reindex bridge used to copy the range out of; a slice of it is now a window on the value's storage ([#8413](https://github.com/rust-works/succinctly/issues/8413)).
+  A slice of that window is a window at the composed offset, as jq adds the offsets ([#8425](https://github.com/rust-works/succinctly/issues/8425)), so `[nan,1,2] | .[0:2][0:1] == .[0:1]` is `true` in both.
+  Past 65,536 elements into the storage jq copies the range, and so does succinctly (`ArrayVec::slice`).
+  Two *different* slices of one array are a separate, deliberate divergence that needs no NaN: see the next section.
 
 Still different:
 
@@ -13603,9 +13610,6 @@ Still different:
   The stored member is rebuilt, because the in-place step takes a rebind only as `$r as $s | ASSIGNMENT`, a single assignment under it.
   `.a = $s.items`, `.a += $s.items`, `.[$s.n] = $s.items` and a rebind of a rebind match jq.
   The comparison needs a NaN-bearing container to observe this.
-- **Slices.** `.[0:]` and any other full-range slice hand back the array itself, as jq's view does.
-  A partial slice is a view on its array's storage in both (#6659), so on stdin `.[0:1] == .[0:1]` over `[NaN,1]` is `true` in both; under `-n`, `[nan,1] | .[0:1] == .[0:1]` is still `false` here.
-  Two *different* slices of one array are a separate, deliberate divergence that needs no NaN: see the next section.
 - **`no_std` builds.** The bridge registry is a thread-local, so without `std` every bridge
   read rebuilds, as before, and the bridged rows above answer `false` there.
 

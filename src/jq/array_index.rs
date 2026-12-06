@@ -947,6 +947,27 @@ pub(crate) mod memo {
         WORK.with(Cell::get)
     }
 
+    /// `f`'s index work, left out of the counts `work` reports: for a debug-only check that reads
+    /// what the shipped route does not (#8413's range check of a bridged slice's window), so a test
+    /// pins the shipped route's work in both profiles. Outside the tests, `f()`.
+    ///
+    /// Only the counts are restored, not the memo: what `f` reads still moves an array's entry
+    /// (`Seen` toward a build, or a build itself), so a debug build can answer a later read from
+    /// an index the shipped route would build later or never. Answers are the same either way;
+    /// a test pinning when the index is built must read only arrays `f` does not. Restoring the
+    /// memo would mean cloning its indexes per call, which is the quadratic debug-build cost
+    /// #8413 removed.
+    #[cfg(debug_assertions)]
+    #[inline(always)]
+    pub(crate) fn uncounted<R>(f: impl FnOnce() -> R) -> R {
+        #[cfg(test)]
+        let counted = WORK.with(Cell::get);
+        let result = f();
+        #[cfg(test)]
+        WORK.with(|w| w.set(counted));
+        result
+    }
+
     #[inline(always)]
     fn note_build() {
         #[cfg(test)]
@@ -1346,6 +1367,11 @@ pub(crate) mod memo {
     }
 
     pub(crate) fn note_wide<E: DocumentElements>(_elements: &E, _len: usize) {}
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn uncounted<R>(f: impl FnOnce() -> R) -> R {
+        f()
+    }
 }
 
 #[cfg(test)]

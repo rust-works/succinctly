@@ -35493,17 +35493,44 @@ fn fused_slice_of_slice<S: EvalSemantics, V: DocumentValue>(
     value: V,
     cursor: Option<V::Cursor>,
 ) -> Option<OwnedValue> {
+    let (elements, outer, inner) = fused_slice_of_slice_parts::<S, V>(exprs, value, cursor)?;
+    fused_slice_of_slice_copy::<S, V>(&elements, &outer, &inner)
+}
+
+/// What [`fused_slice_of_slice`] resolves before it copies: the first slice's target, the first
+/// slice's range of it, and the second slice's range of that range. `eval.rs`'s pipe heads take
+/// them for an array the reindex bridge wrote, whose answer is a window on the value's storage
+/// instead of a copy (#8425). `None` declines, as [`fused_slice_of_slice`] does.
+pub(crate) fn fused_slice_of_slice_parts<S: EvalSemantics, V: DocumentValue>(
+    exprs: &[Expr],
+    value: V,
+    cursor: Option<V::Cursor>,
+) -> Option<(
+    V::Elements,
+    core::ops::Range<usize>,
+    core::ops::Range<usize>,
+)> {
     let [first, Expr::Slice { start, end, .. }, ..] = exprs else {
         return None;
     };
     if S::TAG != EvalTag::Jq || !is_pure_fusable_slice(first) {
         return None;
     }
-    let (elements, range) = fused_slice_window::<S, V>(first, value, cursor)?;
-    let inner = SliceBounds::from_literals(*start, *end).resolve(range.len());
-    let from = i64::try_from(range.start + inner.start).ok()?;
-    let to = i64::try_from(range.start + inner.end).ok()?;
-    let items = to_owned_array_slice::<S, V>(&elements, Some(from), Some(to), true).ok()?;
+    let (elements, outer) = fused_slice_window::<S, V>(first, value, cursor)?;
+    let inner = SliceBounds::from_literals(*start, *end).resolve(outer.len());
+    Some((elements, outer, inner))
+}
+
+/// The elements `inner` of `outer` of `elements`, read into a new array: [`fused_slice_of_slice`]'s
+/// answer. `None` declines, as it does.
+pub(crate) fn fused_slice_of_slice_copy<S: EvalSemantics, V: DocumentValue>(
+    elements: &V::Elements,
+    outer: &core::ops::Range<usize>,
+    inner: &core::ops::Range<usize>,
+) -> Option<OwnedValue> {
+    let from = i64::try_from(outer.start + inner.start).ok()?;
+    let to = i64::try_from(outer.start + inner.end).ok()?;
+    let items = to_owned_array_slice::<S, V>(elements, Some(from), Some(to), true).ok()?;
     Some(OwnedValue::array_from(items))
 }
 
