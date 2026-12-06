@@ -14751,8 +14751,19 @@ fn construct_operand<S: EvalSemantics>(expr: &Expr, input: &OwnedValue) -> Optio
         | Expr::SliceExpr { .. }
         | Expr::Try { catch: None, .. }
         | Expr::Optional(_) => eval_owned_slice_door::<S>(expr, input),
+        // #8418: a variable the bind door bound to a window ([`bound_window_expr`]), read as the
+        // window: the clone shares its storage, as jq's `[., $a]` holds `$a`'s own view.
+        Expr::TrackedVar(marker) if unplaced_untracked_marker(marker) => Some(marker.value.clone()),
         other => construct_read(other, input),
     }
+}
+
+/// Whether `marker` names no document node and no owned position, certifies nothing against a
+/// path register and is no fold's shared loop element ([`Origin::Untracked`] with no `node`): the
+/// marker [`bound_window_expr`] splices, which carries nothing of a binding's identity but its
+/// value's storage, so a door may read it by value (#8418).
+fn unplaced_untracked_marker(marker: &Tracked) -> bool {
+    marker.origin == Origin::Untracked && marker.node.is_none() && !marker.fold_share
 }
 
 #[inline(never)]
@@ -94248,6 +94259,9 @@ fn eval_owned_door_pipe<S: EvalSemantics>(expr: &Expr, input: &OwnedValue) -> Op
 /// `SOURCE as $v | BODY` whose `SOURCE` is a count the count door answers (`length as $n | $n + 1`),
 /// the count spliced into `BODY`, which is then a door answer or a closed value (#7132): the eager twin of
 /// the lazy `(.|length) as $n | body` door. jq mode only, like every substitution of a bound value.
+///
+/// #8418: or a slice the slice door answers (`.[0:1] as $a | [., $a]`), spliced as one shared marker
+/// ([`bound_window_expr`]) so `BODY` reads the window itself, as jq's `$a` is the slice's own view.
 fn eval_owned_door_bind<S: EvalSemantics>(expr: &Expr, input: &OwnedValue) -> Option<OwnedValue> {
     if S::TAG != EvalTag::Jq {
         return None;
@@ -94260,12 +94274,38 @@ fn eval_owned_door_bind<S: EvalSemantics>(expr: &Expr, input: &OwnedValue) -> Op
     else {
         return None;
     };
-    let count = eval_owned_count_door::<S>(source, input)?;
-    if !matches!(count, OwnedValue::Int(_) | OwnedValue::Bool(_)) {
-        return None;
-    }
-    let body = substitute_var(body, var, &count);
+    let body = match eval_owned_count_door::<S>(source, input) {
+        Some(count @ (OwnedValue::Int(_) | OwnedValue::Bool(_))) => {
+            substitute_var(body, var, &count)
+        }
+        Some(_) => return None,
+        None => bound_window_expr::<S>(source, var, body, input)?,
+    };
     eval_owned_value_doors::<S>(&body, input).or_else(|| eval_owned_closed::<S>(&body))
+}
+
+/// `BODY` of `SOURCE as $v | BODY` with `$v` bound to the slice [`eval_owned_slice_door`] answers for
+/// `SOURCE` (#8418), or `None` where it declines (a bound that raises, an input that is neither an
+/// array nor a string, a live embed table). An array window is spliced as one shared marker, which
+/// reads as the window and shares its storage, as a `$a` bound to a slice is that slice's own view in
+/// jq; a string, whose equality is its text, as a literal. Spliced as a literal tree, the window was
+/// rebuilt per read, and a fold binding a slice of its state each step
+/// (`reduce range(30) as $i (0; [., 1] | .[0:1] as $a | [., $a])`) bridged every step, so the
+/// state came back unshared and its text doubled with each one.
+fn bound_window_expr<S: EvalSemantics>(
+    source: &Expr,
+    var: &str,
+    body: &Expr,
+    input: &OwnedValue,
+) -> Option<Expr> {
+    let window = eval_owned_slice_door::<S>(source, input)?;
+    Some(match window {
+        OwnedValue::Array(_) => {
+            let marker = LazyMarker::new(&window, Origin::Untracked, None);
+            substitute_var_with(body, var, &window, Some(&marker), false)
+        }
+        _ => substitute_var(body, var, &window),
+    })
 }
 
 /// `if C then A else B end` whose `C` a door settles (`length > 5`) and whose chosen branch is a literal,
