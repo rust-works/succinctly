@@ -42561,18 +42561,35 @@ fn path_context_walked_error_prefix_len(exprs: &[Expr]) -> Option<usize> {
 /// there would be nothing to reproduce here even with a position to answer
 /// from.) Matching this function's own one-directional contract (declining
 /// costs an optimization, never an answer), the shape stays on the bridge.
+///
+/// (#8439) A navigational run that a slice builds part of is walked on its own too, when the stage
+/// after it is neither navigational nor emitting (`.a[1:][0] | parent | length`). The staged
+/// driver keeps a position only while a stage hands on a document node, and a slice builds a new
+/// array, so its elements reached `parent` with no position and yq's answer (the slice) was lost.
+/// A run without a slice keeps the staged route #2574 left it on.
 fn path_context_walked_emitting_prefix_len(exprs: &[Expr]) -> Option<usize> {
     let idx = exprs
         .iter()
         .position(|stage| !path_context_is_navigational(stage))?;
-    if !path_context_is_cursor_walkable(&exprs[idx]) {
+    let len = if path_context_is_cursor_walkable(&exprs[idx]) {
+        idx + 1
+    } else if exprs[..idx].iter().any(stage_builds_a_slice) {
+        idx
+    } else {
+        return None;
+    };
+    if exprs[len..].iter().any(needs_path_context) {
         return None;
     }
-    let rest = &exprs[idx + 1..];
-    if rest.iter().any(needs_path_context) {
-        return None;
-    }
-    Some(idx + 1)
+    Some(len)
+}
+
+/// Whether a navigational stage slices somewhere in it, so what it hands on past the slice is
+/// an element of a built array rather than a document node (#8439).
+fn stage_builds_a_slice(stage: &Expr) -> bool {
+    any_subexpr(stage, &mut |e| {
+        matches!(e, Expr::Slice { .. } | Expr::SliceExpr { .. })
+    })
 }
 
 /// Whether a pipe carrying path context streams cursors end to end: the
@@ -45069,7 +45086,10 @@ fn path_context_absent_split(exprs: &[Expr]) -> Option<(&[Expr], &[Expr], Absent
     if rest.is_empty() || !rest.iter().any(needs_path_context) {
         return None;
     }
-    if !head_passes_through_absent(head) {
+    // #8439: a head that slices hands `rest` an element of a built array, which the staged driver
+    // has no position for either (`.a[1:][] | (parent | length)` answered nothing), so it is walked
+    // as positions too: the walk steps a slice through an owned node and keeps its trail.
+    if !head_passes_through_absent(head) && !head.iter().any(stage_builds_a_slice) {
         return None;
     }
     let route = path_context_absent_rest_route(rest)?;
@@ -45141,8 +45161,12 @@ fn path_context_absent_rest_route(rest: &[Expr]) -> Option<AbsentRestRoute> {
 /// divergence is #2435's, recorded in `docs/compliance/yq/limitations.md`,
 /// and this route reproduces succinctly's side of it rather than changing
 /// it.
+///
+/// `base_cache` holds the last base decoded and its value: a caller that asks for many positions
+/// under one base (the elements of a slice, #8439) decodes it once.
 fn path_context_absent_identity<V: DocumentValue, S: EvalSemantics>(
     pos: &PathContextPos<V>,
+    base_cache: &mut Option<(V::Cursor, Rc<OwnedValue>)>,
 ) -> Result<OwnedIdentity<V>, EvalError> {
     // A position becomes absent by stepping off a real node, and the walk
     // roots itself at one (`path_context_root`), so the ancestor chain
@@ -45179,7 +45203,14 @@ fn path_context_absent_identity<V: DocumentValue, S: EvalSemantics>(
         }
         return Ok(id);
     };
-    let mut parent = Rc::new(to_owned_cursor::<S, _>(&base)?);
+    let mut parent = match base_cache {
+        Some((cached, value)) if cached.same_node(&base) => Rc::clone(value),
+        _ => {
+            let value = Rc::new(to_owned_cursor::<S, _>(&base)?);
+            *base_cache = Some((base, Rc::clone(&value)));
+            value
+        }
+    };
     let mut id = OwnedIdentity::kept(base);
     for (i, link) in below.iter().enumerate() {
         id = id.child(&parent, link.component.clone());
@@ -45883,6 +45914,10 @@ fn try_path_context_absent_sink<S: EvalSemantics, V: DocumentValue>(
     // materialize the node instead of re-rooting the document eagerly.
     let rest_is_cursor_native = !path_context_needs_owned_position(rest);
     let mut downstream_flow = None;
+    // #8439: the deepest live ancestor of the positions a fan-out reaches is mostly one node (`.a`
+    // under `.a[1:][]`), so its owned value is decoded once and shared, not once per position:
+    // that decode is the size of the node, and per position it made the route quadratic.
+    let mut base_cache: Option<(V::Cursor, Rc<OwnedValue>)> = None;
     let stepped = path_context_step_pipe_each::<S, V>(head, &root_pos, &mut |pos| {
         let flow = match &pos.node {
             PathNode::At(c) if rest_is_cursor_native => eval_each_pipe_generic::<S, V>(
@@ -45932,7 +45967,7 @@ fn try_path_context_absent_sink<S: EvalSemantics, V: DocumentValue>(
                         }
                     }
                     AbsentRestRoute::OwnedIdentity => {
-                        match path_context_absent_identity::<V, S>(&pos) {
+                        match path_context_absent_identity::<V, S>(&pos, &mut base_cache) {
                             Ok(id) => eval_owned_identity_pipe::<S, V>(
                                 rest,
                                 Cow::Owned(owned),
@@ -73285,6 +73320,11 @@ mod tests {
         // second ancestor climb it costs is inside noise.
         assert_eq!(split(".a | parent | length"), None);
         assert_eq!(split("parent | length"), Some((1, 1)));
+        // #8439: a run with a slice in it is walked on its own, since the staged driver's next
+        // stage would receive a built array's element and no position to climb from.
+        assert_eq!(split(".a[1:] | .[0] | parent | length"), Some((3, 1)));
+        assert_eq!(split(".a[1:][0] | parent | length"), Some((2, 1)));
+        assert_eq!(split(".a[1:][0] | parent | length | key"), None);
     }
 
     /// What the M2 gate asks: cursors end to end, never a computed tail.
