@@ -9899,13 +9899,12 @@ fn test_yaml_quoted_merge_key_not_tagged_712() -> Result<()> {
 
 #[test]
 fn test_yaml_merge_key_untouched_across_partial_selection_712() -> Result<()> {
-    // Selecting a sub-path that doesn't include the merge key's own anchor
-    // definition still preserves the merge key literally (a "dangling" alias
-    // reference in the printed subtree) - matches real yq's own behavior.
+    // Selecting a sub-path that doesn't include the merge key's own anchor definition writes the
+    // merge resolved (#8492): yq keeps `!!merge <<: *d`, a dangling alias neither tool reads back.
     let input = "default: &d\n  a: 1\nitem:\n  <<: *d\n  b: 2\n";
     let (output, exit_code) = run_yq_stdin(".item", input, &[])?;
     assert_eq!(exit_code, 0);
-    assert_eq!(output, "!!merge <<: *d\nb: 2\n");
+    assert_eq!(output, "a: 1\nb: 2\n");
     Ok(())
 }
 
@@ -29592,10 +29591,10 @@ fn test_yaml_comma_keeps_anchor_marks_1361() -> Result<()> {
     let (via_dom, code) = run_yq_stdin(".[]", input, &["--arg", "z", "1"])?;
     assert_eq!(code, 0);
     assert_eq!(via_dom, "&a {p: 1}\nq:\n  p: 1\n");
-    // The second result keeps its `*a`, as `.[]` and yq print it. The comma streams its branches
-    // (#5283) and so no longer takes the DOM route, which expanded an alias whose `&a` is in
-    // another result (the per-result soundness rule, still pinned by the `-P` row below).
-    assert_eq!(via_iterate, "&a {p: 1}\nq: *a\n");
+    // The comma streams its branches (#5283) and so no longer takes the DOM route; since #8492
+    // the streamed route judges each result on its own too, and writes the node where yq prints
+    // `q: *a` with its `&a` in another result.
+    assert_eq!(via_iterate, "&a {p: 1}\nq: {p: 1}\n");
     for filter in [".x, .y", "(.x, .y)"] {
         let (out, code) = run_yq_stdin(filter, input, &[])?;
         assert_eq!(code, 0, "{filter}");
