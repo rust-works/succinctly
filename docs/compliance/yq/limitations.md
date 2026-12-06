@@ -5532,7 +5532,8 @@ Its bounds are read against the root, and it counts when each one is exactly one
 A bound that gives none, several, `null`, a string or a fractional number is not the stop, and raises or is resolved as it was before.
 A `null` bound raises since [#8431](https://github.com/rust-works/succinctly/issues/8431), as in yq, where it was read as an open bound and the group deleted (`del(.c, .[(null):3])`).
 
-Still different: a computed bound on a slice that follows another (`.[0:1][(1+1):3]`) is not recognised as the stop (the group is deleted as if it were absent), because yq reads that bound against the earlier slice's result.
+Still different: a computed bound on a slice that follows another (`.[0:1][(1+1):3]`) is not recognised as the stop (the group is deleted as if it were absent).
+That bound reads the earlier slice's result, in yq and, since [#8438](https://github.com/rust-works/succinctly/issues/8438), here too, and the stop rule folds only the first slice's bounds against the root.
 A branch that raises before the stop raises with this tool's wording rather than yq's, as everywhere else.
 
 ### `del()` through a slice-run and a field tail: per element, one gap ([#2344](https://github.com/rust-works/succinctly/issues/2344), [#4542](https://github.com/rust-works/succinctly/issues/4542))
