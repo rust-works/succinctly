@@ -171,13 +171,14 @@ fn test_5397_e_a_bound_that_is_not_an_integer_still_raises() -> Result<()> {
     Ok(())
 }
 
-/// A `null` bound is not the stop either. yq raises on it (`strconv.ParseInt: parsing "null"`); this
-/// tool treats it as an open bound and deletes `.c`, as it did before #5397.
+/// A `null` bound is not the stop either: yq raises on it (`strconv.ParseInt: parsing "null"`,
+/// v4.53.3), and since #8431 so does this tool, which read it as an open bound and deleted `.c`.
 #[test]
 fn test_5397_f_a_null_bound_is_not_the_stop() -> Result<()> {
-    let (out, code) = run_yq_stdin("del(.c, .[(null):3])", OBJECT, &["-o=json", "-I=0"])?;
-    assert_eq!(code, 0);
-    assert_eq!(out, "{\"a\":{\"x\":1,\"y\":2},\"b\":6}\n");
+    for filter in ["del(.c, .[(null):3])", "del(.c, .[null:3])"] {
+        let (out, code) = run_yq_stdin(filter, OBJECT, &["-o=json", "-I=0"])?;
+        assert_eq!((out.as_str(), code), ("", 1), "{filter}");
+    }
     Ok(())
 }
 
