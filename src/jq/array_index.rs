@@ -988,7 +988,7 @@ pub(crate) mod memo {
         /// Elements copied out of each array by slices not served from [`Self::whole`] since it
         /// was last read whole (#8432 review), by head id, at most [`ENTRIES`] arrays, the least
         /// recently copied first: once an array's count reaches its length, its next slice reads
-        /// it whole, so a loop of narrow slices copies at most about the array again.
+        /// it whole, so a loop of narrow slices copies at most about one and a half arrays.
         copied: Vec<(usize, usize)>,
     }
 

@@ -205,3 +205,48 @@ fn a_loop_of_slices_of_tails_keeps_no_tail_alive_8432() -> Result<()> {
     }
     Ok(())
 }
+
+/// One pass over an array in disjoint pieces never reads it whole (the #8432 review's second
+/// round): the tally of elements slices copied counts the slices *before* this one, so the last
+/// piece of a single pass, which brings it to the array's length, stays a copy of its range.
+/// Counting the piece itself filled the cache on that last piece and held the whole array read for
+/// nothing: 400,000 objects of eight fields each peaked at 571 MB in a release build where they
+/// peaked at 83 MB before, and took 1.75x as long. Each program here is pinned against a control
+/// that reads the same document and never reaches the length (`.[$i:$i+999]`), with a margin far
+/// below what the array read whole costs (48 MiB at 40,000 such objects in a debug build).
+#[test]
+#[cfg(unix)]
+fn one_pass_of_disjoint_slices_reads_no_array_whole_8432() -> Result<()> {
+    const MARGIN: u64 = 24 << 20;
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("objs.json");
+    let objects: Vec<String> = (0..40_000)
+        .map(|i| {
+            format!(
+                r#"{{"id":{i},"name":"user{i}","email":"user{i}@example.com","tags":["a","b","c"],"score":{i}.5,"active":true,"addr":{{"city":"city{c}","zip":"{z}"}}}}"#,
+                c = i % 100,
+                z = 10_000 + i % 9_000
+            )
+        })
+        .collect();
+    std::fs::write(&input, format!("[{}]", objects.join(",")))?;
+    let peak = |program: &str| -> Result<u64> {
+        let (stderr, code, peak) = super::i8381::run_peak_on(program, Some(&input), 8 << 30)?;
+        assert_eq!((stderr.as_str(), code), ("", 0), "{program}");
+        Ok(peak)
+    };
+    let control = peak("[range(0;length;1000) as $i | .[$i:$i+999] | map(.id) | add] | add")?;
+    for program in [
+        "[range(0;length;1000) as $i | .[$i:$i+1000] | map(.id) | add] | add",
+        "[range(0;length) as $i | .[$i:$i+1] | .[0].id] | add",
+    ] {
+        let held = peak(program)?;
+        assert!(
+            held < control + MARGIN,
+            "{program} peaked at {} MiB, the control at {} MiB",
+            held >> 20,
+            control >> 20
+        );
+    }
+    Ok(())
+}

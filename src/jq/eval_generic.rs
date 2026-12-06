@@ -35032,11 +35032,14 @@ fn slice_one_generic<S: EvalSemantics, V: DocumentValue>(
 /// and a slice of it is a window ([`ArrayVec::slice`](crate::jq::value::ArrayVec::slice), with jq's offsets and its copy from
 /// 65,536). Another array of [`WIDE_ELEMENTS`](crate::jq::array_index::WIDE_ELEMENTS) or more is
 /// read whole, whatever the slice's bounds spell, when the slice holds at least half of it, or
-/// when the elements slices have copied out of it ([`memo::copied`](crate::jq::array_index::memo::copied))
-/// and this slice's would reach its length. Any other slice stays a copy of its range, read by
-/// index, so #6666's loops of narrow slices stay O(range), and copy at most about the array again
-/// before it is read whole; a loop of short tails (`.[$i:]` from the end, `.[-$i:]`) does the same
-/// rather than keeping every tail it copied alive.
+/// when the elements slices have already copied out of it ([`memo::copied`](crate::jq::array_index::memo::copied))
+/// reach its length. Any other slice stays a copy of its range, read by index, so #6666's loops of
+/// narrow slices stay O(range), and copy at most about one and a half arrays before it is read
+/// whole; a loop of short tails (`.[$i:]` from the end, `.[-$i:]`) does the same rather than
+/// keeping every tail it copied alive. The tally counts the slices *before* this one, so one pass
+/// of disjoint chunks (`.[$i:$i+1000]` over the array) never reads it whole: its last chunk
+/// brings the tally to the length, and nothing reads the array again (the #8440 review measured
+/// 83 MB rising to 571 MB on 400,000 objects when the last chunk counted itself).
 ///
 /// `None` leaves the slice to [`to_owned_array_slice`]: a malformed array, or an element that
 /// does not convert, raises (or not) there as it always did.
@@ -35063,9 +35066,7 @@ fn document_array_window<S: EvalSemantics, V: DocumentValue>(
         window,
         |len| bounds.resolve(len),
         |len, range| {
-            len >= WIDE_ELEMENTS
-                && (range.len() * 2 >= len
-                    || memo::copied(elements).saturating_add(range.len()) >= len)
+            len >= WIDE_ELEMENTS && (range.len() * 2 >= len || memo::copied(elements) >= len)
         },
     )
     .ok()?;
