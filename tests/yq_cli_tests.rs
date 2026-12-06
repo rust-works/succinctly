@@ -67077,22 +67077,21 @@ fn test_yq_boolean_null_index_into_an_absent_container_4087() -> Result<()> {
     Ok(())
 }
 
-/// #4087 review: a computed key whose source field is *absent* (`.a[.b]`) is not a `null` key.
-/// Since #8439 the key is read read-only, as yq reads it, so it is no key and the index splats its
-/// target: `.a[.b]` over an absent `a` is nothing and `.x[.b]` over `x: {y: 1}` is `1`, as in yq.
-/// The write `.a[.b] = 1` is an unfixed residual of #4139, not a permitted divergence: yq creates
-/// the absent container (`a: []`), and here the document is unchanged, so yq's write is lost (it
-/// wrote `a: {null: 1}` before #8439). Recorded in `limitations.md`; this pins the current
-/// behaviour so a fix of the residual updates it.
+/// #4087 review: a computed key that is `null` because its source field is *absent* (`.a[.b]`) is
+/// not told apart from a literal `null` key, so it reads as `null` and writes a mapping keyed
+/// `null`, where yq reads `.a[.b]` as the key expression's own context and answers `[]` for the
+/// write (`a: []`). The read of an existing mapping (`.x[.b]`, yq `1`, here `null`) was already
+/// different before #4087; recorded in `limitations.md`, pinned here as the current behaviour.
 #[test]
 fn test_yq_computed_null_key_from_an_absent_field_is_a_known_residual_4087() -> Result<()> {
     let doc = "1: y\n";
     let (out, code) = run_yq_stdin(".a[.b]", doc, &["-o", "json", "-I", "0"])?;
-    assert_eq!((out.as_str(), code), ("", 0));
-    let (out, code) = run_yq_stdin(".x[.b]", "x: {y: 1}\n", &["-o", "json", "-I", "0"])?;
-    assert_eq!((out.as_str(), code), ("1\n", 0));
+    assert_eq!((out.as_str(), code), ("null\n", 0));
     let (out, code) = run_yq_stdin(".a[.b] = 1", doc, &["-o", "json", "-I", "0"])?;
-    assert_eq!((out.as_str(), code), ("{\"1\":\"y\"}\n", 0));
+    assert_eq!(
+        (out.as_str(), code),
+        ("{\"1\":\"y\",\"a\":{\"null\":1}}\n", 0)
+    );
     Ok(())
 }
 

@@ -34089,17 +34089,7 @@ fn eval_index_expr<S: EvalSemantics, V: DocumentValue>(
         Demand::Continue
     };
 
-    // #8439: yq reads the key read-only, so a key lookup that finds nothing is no key, over the
-    // context its target's read may have added a field to.
-    let created = yq_key_context_creating::<S, V>(target, key, &value);
-    let flow = crate::jq::eval::each_yq_index_key::<S, _, _>(&mut sink, |sink| match &created {
-        Some(context) => eval_each_owned::<S>(key, context, false, Reentry::REBUILT, &mut |v| {
-            sink(GenericItem::Owned(v))
-        }),
-        None => {
-            eval_each_generic::<S, V>(key, value.clone(), false, cursor, &mut |item| sink(item))
-        }
-    });
+    let flow = eval_each_generic::<S, V>(key, value.clone(), false, cursor, &mut sink);
 
     // A per-key escape (`escape_generic!`/`ensure_owned!` above) always
     // parks its answer here before stopping the pull -- see `terminal`'s own
@@ -35989,7 +35979,7 @@ fn collect_tostream_generic<S: EvalSemantics, V: DocumentValue>(
             empty_fields_tail_gap_ok(&fields, Some(cursor))?;
             events.push(leaf(
                 current_path,
-                OwnedValue::Object(IndexMap::new().into()),
+                OwnedValue::Object(indexmap::IndexMap::new().into()),
             ));
             return Ok(());
         }
@@ -41626,11 +41616,7 @@ fn path_context_step_computed_index<S: EvalSemantics, V: DocumentValue>(
     // generator's `Flow`.
     let walk_error = StashedEscape::new();
     let key_direct_retry = crate::jq::eval::direct_pattern_retry(key);
-    let mut keys_seen = false;
-    // #8439: yq reads the key read-only, as the value route does
-    // ([`crate::jq::eval::each_yq_index_key`]); the sink is back in `was_read_only`'s scope.
-    let mut on_component = |component: OwnedValue| {
-        keys_seen = true;
+    let components_flow = path_context_component_flow::<S, V>(key, pos, &mut |component| {
         walk_error.begin();
         let _scope = was_read_only.then(yq_read_only_context::enter);
         let (targets, _) = targets.get_or_insert_with(|| {
@@ -41675,35 +41661,9 @@ fn path_context_step_computed_index<S: EvalSemantics, V: DocumentValue>(
             }
         }
         Demand::Continue
-    };
-    let created = match &pos.node {
-        PathNode::At(c) => yq_key_context_creating::<S, V>(target, key, &c.value()),
-        PathNode::Owned(v) => yq_owned_key_context_creating::<S>(target, key, v),
-        PathNode::Absent => None,
-    };
-    let components_flow =
-        crate::jq::eval::each_yq_index_key::<S, _, _>(&mut on_component, |sink| match &created {
-            // A `key`/`path` in the key is this position's constant, as on the other route.
-            Some(context) => match path_context_resolve_at_pos::<S, V>(key, pos) {
-                Ok(key) => eval_each_owned::<S>(&key, context, false, Reentry::REBUILT, sink),
-                Err(e) => Flow::Escaped(Control::Error(e)),
-            },
-            None => path_context_component_flow::<S, V>(key, pos, sink),
-        });
+    });
     if let Some(control) = walk_error.take(&components_flow, key_direct_retry) {
         return Err(control);
-    }
-    // #4139, #8439: a key with no output is no index in yq, so the step reaches every child of the
-    // target (`E[]?`), as the value route's `yq_empty_index_children` does: `.a[.zz] | key` over
-    // `a: [1, 2, 3]` is `0`, `1`, `2`.
-    if !keys_seen && S::TAG == EvalTag::Yq && matches!(components_flow, Flow::Exhausted) {
-        let mut stepped_targets = Vec::new();
-        let stepped = path_context_step_target::<S, V>(target, pos, &mut stepped_targets);
-        let children = Expr::Optional(Box::new(Expr::Iterate));
-        for tpos in &stepped_targets {
-            path_context_step_generic::<S, V>(&children, tpos, out)?;
-        }
-        return stepped.map_err(|c| path_context_component_escape::<S, V>(out, produced_from, c));
     }
     // The key stream's own escape (a `halt` after some keys, #1897) is
     // reported after every position the keys before it reached -- jq's
@@ -41725,96 +41685,6 @@ fn path_context_step_computed_index<S: EvalSemantics, V: DocumentValue>(
             stepped.map_err(|c| path_context_component_escape::<S, V>(out, produced_from, c))
         }
         None => Ok(()),
-    }
-}
-
-/// The context a yq index key reads when its target is a bare field the context lacks (#8439):
-/// that context with the field added as `null`, or `None` to read the context as it is.
-///
-/// yq evaluates the target of `E[K]` first, and its read of a missing key creates the key in the
-/// mapping it reads, as a `null` node at the end; the read-only key then reads that mapping. So
-/// over `a: 1`, `.zz[.zz]` is `null` (the key is that `null`), `.zz[.zz] = 1` writes
-/// `zz: {"null": 1}`, `.zz[(.zz | key)] = 1` writes `zz: {"zz": 1}` and `.zz[length] = 1` counts
-/// two keys, where every other absent key a key reads is no key ([`crate::jq::eval::each_yq_index_key`]).
-/// A `null` context becomes the mapping the read creates (`null | .zz[.zz] = 1` is
-/// `{"zz": {"null": 1}}`).
-/// Only a bare field step does this: `.zz.q[.zz]` and `.x.w[.x.w]` read the key as it is, as in yq.
-/// jq mode reads every key as it is.
-pub(crate) fn yq_key_context_creating<S: EvalSemantics, V: DocumentValue>(
-    target: &Expr,
-    key: &Expr,
-    value: &V,
-) -> Option<OwnedValue> {
-    let name = yq_created_field_name::<S>(target, key)?;
-    if value.is_null() {
-        return with_created_field(OwnedValue::Object(IndexMap::new().into()), name);
-    }
-    let fields = value.as_object()?;
-    if !matches!(
-        crate::jq::key_index::find_cursor_memoized(&fields, name),
-        Ok(None)
-    ) {
-        return None;
-    }
-    with_created_field(to_owned::<S, V>(value).ok()?, name)
-}
-
-/// [`yq_key_context_creating`] over a context already owned.
-pub(crate) fn yq_owned_key_context_creating<S: EvalSemantics>(
-    target: &Expr,
-    key: &Expr,
-    value: &OwnedValue,
-) -> Option<OwnedValue> {
-    let name = yq_created_field_name::<S>(target, key)?;
-    match value {
-        OwnedValue::Object(map) if map.get(name).is_none() => {
-            with_created_field(value.clone(), name)
-        }
-        OwnedValue::Null => with_created_field(OwnedValue::Object(IndexMap::new().into()), name),
-        _ => None,
-    }
-}
-
-/// The field a yq index target is a bare step of, whose read creates it ([`yq_key_context_creating`]),
-/// when `key` may see it. A key built only of other field steps, literals, variables and the
-/// operators over them reads the context as it is, so the copy of the context is not made for it:
-/// `.zz[.yy]` reads no `zz`, where `.zz[.zz]`, `.zz[length]` and `.zz[(.zz | key)]` may.
-fn yq_created_field_name<'t, S: EvalSemantics>(target: &'t Expr, key: &Expr) -> Option<&'t str> {
-    // Under `--eval-all` the key keeps its old reading ([`crate::jq::eval::each_yq_index_key`]).
-    if S::TAG != EvalTag::Yq || yq_documents_together() {
-        return None;
-    }
-    let Expr::Field(name) = strip_parens(target) else {
-        return None;
-    };
-    let may_see = any_subexpr(key, &mut |e| match e {
-        Expr::Field(field) => field == name,
-        Expr::Pipe(_)
-        | Expr::Comma(_)
-        | Expr::Optional(_)
-        | Expr::Paren(_)
-        | Expr::Literal(_)
-        | Expr::Arithmetic { .. }
-        | Expr::Compare { .. }
-        | Expr::And(..)
-        | Expr::Or(..)
-        | Expr::Negate(_)
-        | Expr::Alternative(..)
-        | Expr::Var(_)
-        | Expr::Array(_) => false,
-        _ => true,
-    });
-    may_see.then_some(name.as_str())
-}
-
-/// `value`, an object, with `name` added at its end as `null`.
-fn with_created_field(mut value: OwnedValue, name: &str) -> Option<OwnedValue> {
-    match &mut value {
-        OwnedValue::Object(map) => {
-            map.insert(name.to_string(), OwnedValue::Null);
-            Some(value)
-        }
-        _ => None,
     }
 }
 
