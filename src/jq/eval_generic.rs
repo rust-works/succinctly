@@ -35057,8 +35057,8 @@ fn slice_one_generic<S: EvalSemantics, V: DocumentValue>(
 /// A slice read as a copy of its range made each tail an array of its own, which the window
 /// `[:2]` then kept alive: 2.5 GB at 10,000 elements, where jq peaks at 4 MB.
 ///
-/// The document's scope keeps one array read whole ([`memo::whole`](crate::jq::array_index::memo::whole)),
-/// and a slice of it is a window ([`ArrayVec::slice`](crate::jq::value::ArrayVec::slice), with jq's offsets and its copy from
+/// The document's scope keeps the arrays read whole ([`memo::whole`](crate::jq::array_index::memo::whole);
+/// several when they prove to be read again, #8443), and a slice of one is a window ([`ArrayVec::slice`](crate::jq::value::ArrayVec::slice), with jq's offsets and its copy from
 /// 65,536). Another array of [`WIDE_ELEMENTS`](crate::jq::array_index::WIDE_ELEMENTS) or more is
 /// read whole, whatever the slice's bounds spell, when the slice holds at least half of it, or
 /// when the elements slices have already copied out of it ([`memo::copied`](crate::jq::array_index::memo::copied))
@@ -35111,8 +35111,27 @@ fn document_array_window<S: EvalSemantics, V: DocumentValue>(
         return Some(convert(&cursors[range])?.into());
     }
     let whole = crate::jq::value::ArrayVec::from(convert(&cursors)?);
-    memo::keep_whole(elements, &whole);
+    memo::keep_whole(elements, &whole, array_text_bytes(&cursors));
     Some(whole.slice(range))
+}
+
+/// About how many bytes of document text the elements at `cursors` span (#8451): from the
+/// first's position to the last's, plus the last's share of that. It weighs an array kept whole
+/// by what it holds, which the element count alone does not: an element is an integer or an
+/// object of 1,000 fields. 0 where a position is unknown, which only weighs the array as light.
+fn array_text_bytes<C: DocumentCursor>(cursors: &[C]) -> usize {
+    match (cursors.first(), cursors.last()) {
+        (Some(first), Some(last)) if cursors.len() > 1 => {
+            match (first.text_position(), last.text_position()) {
+                (Some(from), Some(to)) if to > from => {
+                    let span = to - from;
+                    span.saturating_add(span / (cursors.len() - 1))
+                }
+                _ => 0,
+            }
+        }
+        _ => 0,
+    }
 }
 
 /// The owned elements of `elements[start:end]` (#4287), converted in order so

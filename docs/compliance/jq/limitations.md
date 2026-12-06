@@ -8279,12 +8279,19 @@ The loops that held every tail where jq holds none no longer do since [#8432](ht
 A slice of a document array of 64 or more elements is now a window on that array read whole, once per document: at once when the slice holds at least half of it, and otherwise once the elements earlier slices copied out of it reach its length, so a loop of narrow slices copies at most about one and a half arrays before it is read whole.
 One pass over the array in disjoint pieces (`.[$i:$i+1000]`, or `.[$i:$i+1]` per element) never reads it whole, since nothing reads the array after its last piece: over 400,000 objects of eight fields it peaks at 92 MB from standard input, against 88 MB before #8432 and 769 MB in jq 1.7.1.
 Below offset 65,536 every one of those loops peaks at about 8 MB on every route, at 10,000 elements (`tests/jq_cli/i8432.rs`).
-The array read whole is held until the document is done, and one array is held at a time, which costs memory in two shapes.
-A loop that holds slices of two or more arrays in turn replaces one with another in that slot, and reading an array whole restarts the count of the array it replaced, so it keeps every tail as it did before #8432, and somewhat more ([#8443](https://github.com/rust-works/succinctly/issues/8443)).
-`[range(0;3000) as $i | (.a[$i:] as $t | $t[:2]), (.b[$i:] as $u | $u[:2])] | length` over two arrays of 3,000 integers peaks at 549 MB from standard input, against 485 MB before #8432 and 3.4 MB in jq 1.7.1 (Apple M5 Max).
-`[range(0;1500) as $i | .[] | .[-($i+1):] as $t | $t[:2]] | length` over sixteen arrays of 1,500 integers peaks at 1,251 MB, against 1,032 MB before #8432 and 5.3 MB in jq 1.7.1.
-The same slot makes a repeated slice of one array faster: the #8432 review measured 4.3 s falling to 0.5 s.
-And a write to a slice of the array copies it first, since the array read whole shares its storage: `.[1:] | (.[] |= .+1) | length` over 10,000,000 integers peaks at 1,097 MB, against 1,003 MB before #8432 and 1,186 MB in jq 1.7.1.
+The arrays read whole are held until the document is done.
+Since [#8443](https://github.com/rust-works/succinctly/issues/8443) the document keeps every array read whole that proves to be read again, because it is read whole again after being let go.
+It keeps at most 16 of them, holding at most twice the largest one or a floor, whichever is more, counted both in elements (floor 65,536) and in bytes of document text (floor 1 MiB), and lets the least recently used go first.
+The bytes are those of the document text, not of the values read from it, which take a few times more.
+An array read whole is let go when the next one is read unless it has proved to be read again, however often it was sliced meanwhile, so a document of many arrays each sliced in turn holds one at a time, as before #8443.
+A loop that holds slices of several arrays in turn therefore reads each array whole twice and then holds each once.
+`[range(0;3000) as $i | (.a[$i:] as $t | $t[:2]), (.b[$i:] as $u | $u[:2])] | length` over two arrays of 3,000 integers peaks at 7.8 MB from standard input, against 549 MB before #8443, 485 MB before #8432 and 3.4 MB in jq 1.7.1 (Apple M5 Max).
+`[range(0;1500) as $i | .[] | .[-($i+1):] as $t | $t[:2]] | length` over sixteen arrays of 1,500 integers peaks at 13.6 MB, against 1,251 MB, 1,032 MB and 5.3 MB.
+Past those caps such a loop still lets an array go and reads it whole again at each step, as it did before #8443: over seventeen such arrays, or over arrays holding more than the budget in all.
+Within them it holds what it keeps until the document is done: `[range(0;3) as $i | .[] | .[$i:] as $t | $t[:1] | length] | add` over fifteen arrays of 60,000 integers and one of 1,000,000 (13 MB) keeps all of them, peaking at 155 MB against 137 MB before #8443 and 156 MB in jq 1.7.1, in a third fewer instructions.
+Over sixteen arrays of 64 objects of 1,000 fields each (59 MB) the bytes allow two, and the same loop peaks at 121 MB against 109 MB before #8443, and at 236 MB when only the elements were counted (the [#8451](https://github.com/rust-works/succinctly/pull/8451) review).
+A repeated slice of one array is faster for the same reason: the #8432 review measured 4.3 s falling to 0.5 s.
+A write to a slice of an array read whole copies the array first, since the two share storage: `.[1:] | (.[] |= .+1) | length` over 10,000,000 integers peaks at 1,097 MB, against 1,003 MB before #8432 and 1,186 MB in jq 1.7.1.
 
 ### An `--argjson` value costs more to read than the same JSON through `--slurpfile` (#7881)
 
