@@ -94718,14 +94718,45 @@ fn bound_window_expr<S: EvalSemantics>(
     body: &Expr,
     input: &OwnedValue,
 ) -> Option<Expr> {
-    let window = eval_owned_slice_door::<S>(source, input)?;
+    let window = bound_window_source::<S>(source, input)?;
     Some(match window {
-        OwnedValue::Array(_) => {
+        OwnedValue::Array(_) | OwnedValue::Object(_) => {
             let marker = LazyMarker::new(&window, Origin::Untracked, None);
             substitute_var_with(body, var, &window, Some(&marker), false)
         }
         _ => substitute_var(body, var, &window),
     })
+}
+
+/// The one value `SOURCE` of a bind answers from the owned tree, for [`bound_window_expr`]: a slice
+/// ([`eval_owned_slice_door`], #8418), a pipe with a slice, literal or constructor stage, read stage
+/// by stage as a constructor's pipe operand is ([`construct_read`], #8420), or `first(f)` / `last(f)`
+/// of one of those, which is that one value (#8430). `None` declines: a stage that would raise, a pipe
+/// of static steps only (the bind door never took those), and anything under a live #2889 embed table,
+/// whose nodes the read could share. Through a pipe or `first`, the slice bridged every step of a fold
+/// binding it (`reduce range(30) as $i (0; [., 1] | (.[0:1] | .) as $a | [., $a])`), and the state's
+/// text doubled with each one, where jq answers at once.
+fn bound_window_source<S: EvalSemantics>(source: &Expr, input: &OwnedValue) -> Option<OwnedValue> {
+    match unwrap_paren(source) {
+        Expr::FirstExpr(inner) | Expr::LastExpr(inner) => {
+            if super::eval_generic::embed_table_active() {
+                return None;
+            }
+            bound_window_source::<S>(inner, input)
+        }
+        Expr::Pipe(_) => {
+            if super::eval_generic::embed_table_active() {
+                return None;
+            }
+            let mut stages = Vec::new();
+            path_stages(source, &mut stages);
+            if !stages.iter().copied().any(construct_stage) {
+                return None;
+            }
+            construct_read::<S>(source, input)
+        }
+        _ => eval_owned_slice_door::<S>(source, input),
+    }
 }
 
 /// `if C then A else B end` whose `C` a door settles (`length > 5`) and whose chosen branch is a literal,
