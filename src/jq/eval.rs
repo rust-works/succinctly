@@ -105977,6 +105977,23 @@ impl DeleteTrieBuilder {
     }
 }
 
+/// Insert one `del()` path into `builder` after redirecting it through the alias table
+/// ([`alias_identity::redirect_paths`], #1351), which can leave it as it was or turn it into
+/// several paths. With no table installed the path goes in as it is, uncopied.
+fn insert_redirected_del_path(
+    builder: &mut DeleteTrieBuilder,
+    path: &Expr,
+    doc: &OwnedValue,
+    redirect: alias_identity::Redirect,
+) -> Result<(), EvalError> {
+    if !alias_identity::active() {
+        return builder.insert_expr(path);
+    }
+    let mut exprs = vec![path.clone()];
+    alias_identity::redirect_paths(&mut exprs, doc, redirect);
+    exprs.iter().try_for_each(|e| builder.insert_expr(e))
+}
+
 /// Assemble just the resolved branches whose path contains a slice
 /// component, leaving the rest as `None`.
 ///
@@ -107906,16 +107923,27 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     // deletes from the shared node. Assembling the branch to
                     // a flat `Expr` costs the O(depth) #1690 avoided, but only
                     // while an alias table is installed.
-                    None if alias_identity::active() => {
-                        let mut exprs = vec![assemble_one_branch(branch)];
-                        alias_identity::redirect_paths(&mut exprs, &result, del_redirect);
-                        exprs.iter().try_for_each(|e| builder.insert_expr(e))
-                    }
+                    None if alias_identity::active() => insert_redirected_del_path(
+                        &mut builder,
+                        &assemble_one_branch(branch),
+                        &result,
+                        del_redirect,
+                    ),
                     None => builder.insert_branch(&branch.path),
+                    // #8444: a slice branch through an alias position reaches the shared node
+                    // too, as the single-path walk below does, so a comma that pads through
+                    // `y: *x` (`del(.y[2].q[$i:], .x[0])`) pads the anchor and keeps the alias.
                     Some(path) => match yq_del_slice_outcome(path, &result, false) {
-                        YqDelSliceOutcome::DropParent(rewritten) => builder.insert_expr(&rewritten),
+                        YqDelSliceOutcome::DropParent(rewritten) => insert_redirected_del_path(
+                            &mut builder,
+                            &rewritten,
+                            &result,
+                            del_redirect,
+                        ),
                         YqDelSliceOutcome::Noop => Ok(()),
-                        YqDelSliceOutcome::NotApplicable => builder.insert_expr(path),
+                        YqDelSliceOutcome::NotApplicable => {
+                            insert_redirected_del_path(&mut builder, path, &result, del_redirect)
+                        }
                         YqDelSliceOutcome::Error(e) => Err(e),
                     },
                 };

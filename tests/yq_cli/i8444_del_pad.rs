@@ -340,3 +340,85 @@ fn a_padded_del_writes_the_null_slot_8444() -> Result<()> {
     );
     Ok(())
 }
+
+/// A comma of `del()` targets, one of which walks through an alias and ends in a slice, pads and
+/// deletes in the anchor's node, so the alias stays shared (`*anc` in YAML), as in yq.
+#[test]
+fn a_comma_del_through_an_alias_keeps_it_shared_8444() -> Result<()> {
+    let pair = "x: &anc [1, 2]\ny: *anc\n";
+    let nested = "x: &anc [{q: [1, 2]}, 5]\ny: *anc\n";
+    for (filter, doc, out) in [
+        (
+            "1 as $i | del(.y[2].q[$i:], .x[0])",
+            pair,
+            "{\"x\":[2,null],\"y\":[2,null]}\n",
+        ),
+        (
+            "del(.y[2].q[1:], .x[0])",
+            pair,
+            "{\"x\":[2,null],\"y\":[2,null]}\n",
+        ),
+        (
+            "1 as $i | del(.x[0], .y[2].q[$i:])",
+            pair,
+            "{\"x\":[2,null],\"y\":[2,null]}\n",
+        ),
+        (
+            "1 as $i | del(.y[3].q[$i:], .y[0])",
+            pair,
+            "{\"x\":[2,null,null],\"y\":[2,null,null]}\n",
+        ),
+        (
+            "1 as $i | del(.y[2].q[$i:], .z)",
+            pair,
+            "{\"x\":[1,2,null],\"y\":[1,2,null]}\n",
+        ),
+        (
+            "1 as $i | del(.y[0].q[$i:], .x[1])",
+            nested,
+            "{\"x\":[{}],\"y\":[{}]}\n",
+        ),
+        (
+            "1 as $i | del(.y[0].q[$i:], .y[0].r[$i:])",
+            nested,
+            "{\"x\":[{},5],\"y\":[{},5]}\n",
+        ),
+        (
+            "1 as $i | del(.y[0].q[$i:], .x[0].q[0])",
+            nested,
+            "{\"x\":[{},5],\"y\":[{},5]}\n",
+        ),
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &["-o=json", "-I=0"])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (out, "", 0),
+            "{filter}"
+        );
+    }
+    for (filter, doc, out) in [
+        (
+            "1 as $i | del(.y[2].q[$i:], .x[0])",
+            pair,
+            "x: &anc [2, null]\ny: *anc\n",
+        ),
+        (
+            "1 as $i | del(.y[0].q[$i:], .y[0].r[$i:])",
+            nested,
+            "x: &anc [{}, 5]\ny: *anc\n",
+        ),
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (out, "", 0),
+            "{filter}"
+        );
+        let mut file = NamedTempFile::new()?;
+        write!(file, "{doc}")?;
+        let (_, stderr, code) = run_yq_files(filter, &[file.path()], &["-i"])?;
+        assert_eq!(code, 0, "{filter}: {stderr}");
+        assert_eq!(std::fs::read_to_string(file.path())?, out, "{filter} -i");
+    }
+    Ok(())
+}
