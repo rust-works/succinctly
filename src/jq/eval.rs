@@ -136617,6 +136617,52 @@ mod tests {
         "[.[0], .[1]]",
     ];
 
+    /// #8433's review: an array the construct door builds holds exactly its elements' slots, for the
+    /// array keeps its vector's buffer for its whole life. A one-operand array built from
+    /// `Vec::new()` and one push kept that vector's 4-slot buffer, room for 3 elements beside the
+    /// block's header, so each `[.a]` held two spare 32-byte slots (`[.id]` over 400,000 records
+    /// peaked at 112.5 MB, against 88.1 MB). Two `path(f)` operands of 3 paths each grow the vector
+    /// to 8 slots, which `exact_array`'s `shrink_to_fit` gives back. Read off the capacity, not a
+    /// process's peak, which an allocator's size classes and coverage counters blur.
+    #[test]
+    fn construct_door_builds_each_array_at_its_size_8433() {
+        let input = OwnedValue::object_from([(
+            "a".to_string(),
+            OwnedValue::array_from(vec![
+                OwnedValue::Int(1),
+                OwnedValue::Int(2),
+                OwnedValue::Int(3),
+            ]),
+        )]);
+        for (program, len) in [
+            ("[.a]", 1),
+            ("[.a, .a]", 2),
+            ("[path(.a)]", 1),
+            ("[path(.a[])]", 3),
+            ("[path(.a[]), .a, path(.a[0])]", 5),
+            ("[path(.a[]), path(.a[])]", 6),
+            ("[[.a]]", 1),
+        ] {
+            let built = eval_owned_construct::<JqSemantics>(&parse(program).unwrap(), &input)
+                .unwrap_or_else(|| panic!("{program}: the door declined"));
+            let OwnedValue::Array(array) = &built else {
+                panic!("{program}: {built:?}");
+            };
+            assert_eq!(
+                (array.len(), array.storage_capacity()),
+                (len, len),
+                "{program}"
+            );
+            if let Some(OwnedValue::Array(inner)) = array.first() {
+                assert_eq!(
+                    inner.storage_capacity(),
+                    inner.len(),
+                    "{program}: the inner array"
+                );
+            }
+        }
+    }
+
     /// #7132: under a live #2889 embed table the construct door answers a construction that holds
     /// no container (`[.[0], .[1]]` over numbers), and leaves one that does to the evaluator, which
     /// can name the node a binding tracks; with the table gone it answers both. `std` only: without it

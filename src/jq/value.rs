@@ -2535,6 +2535,14 @@ impl<V: Teardown> ArrayOf<V> {
         Self::from_block(array_block::Block::with_capacity(capacity))
     }
 
+    /// Slots the storage behind this array holds: a test reads it to pin
+    /// that an array is built at its size, which a peak RSS cannot do
+    /// deterministically (#8433).
+    #[cfg(test)]
+    pub(crate) fn storage_capacity(&self) -> usize {
+        self.inner.capacity()
+    }
+
     /// The whole of `block` as a window.
     #[inline]
     fn from_block(block: array_block::Block<V>) -> Self {

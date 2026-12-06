@@ -375,10 +375,20 @@ fn an_undefined_special_variable_behind_a_bind_is_a_compile_error_8433() -> Resu
 }
 
 /// A one-operand array the construct door builds is held at its size (#8433's review). The door
-/// built it from `Vec::new()` and one push, a capacity of 4 that the array keeps for its life, so a
-/// million `[.a]` peaked above a million `[.a, .a]`, which the door sizes exactly: 316 MB to 284 MB
-/// in a release build, where `main` held 194 MB to 286 MB. The pin compares the two shapes rather
-/// than a size, so it holds in a debug build too.
+/// built it from `Vec::new()` and one push, a 4-slot buffer the array keeps for its life, so a
+/// million `[.[0]]` over computed one-element arrays peaked above a million two-element `[., .]`.
+/// Built at its size it peaks below them, 26-27 MB under, where the regressed arm peaked 46-94 MB
+/// above (debug builds): on Linux 152 MB against 178 MB (regressed 224 MB), and 153 MB against
+/// 180 MB under `cargo llvm-cov` (regressed 226 MB); on macOS 143 MB against 170 MB (regressed
+/// 266 MB).
+///
+/// The first version of this pin compared `[.a]` and `[.a, .a]` over `{"a": .}` records, and failed
+/// in CI's x86_64 coverage shard at 240 MB against 239 MB. On glibc the million records set that
+/// peak (`{"a": .} | 1` alone peaks at 228 MB in a debug build) and the arrays fit under it, so the
+/// fixed arm (228 MB), the regressed arm (233 MB) and `[.a, .a]` (232 MB) all sat on one plateau.
+/// `[.]` builds no record, and the door does not build `[.]` itself (147 MB on both arms), so the
+/// pin reads `[.[0]]` of it. The capacity itself is pinned exactly by the unit test
+/// `construct_door_builds_each_array_at_its_size_8433` in `src/jq/eval.rs`.
 #[cfg(unix)]
 #[test]
 fn a_one_operand_array_is_built_at_its_size_8433() -> Result<()> {
@@ -387,11 +397,11 @@ fn a_one_operand_array_is_built_at_its_size_8433() -> Result<()> {
         assert_eq!((code, stderr.as_str()), (0, ""), "{program}");
         Ok(peak)
     };
-    let one = peak(r#"[range(1000000) | {"a": .} | [.a]] | length"#)?;
-    let two = peak(r#"[range(1000000) | {"a": .} | [.a, .a]] | length"#)?;
+    let one = peak("[range(1000000) | [.] | [.[0]]] | length")?;
+    let two = peak("[range(1000000) | [., .]] | length")?;
     assert!(
         one < two,
-        "a million [.a] peaked at {} MB, [.a, .a] at {} MB: a one-element array holds spare slots",
+        "a million [.[0]] peaked at {} MB, [., .] at {} MB: a one-element array holds spare slots",
         one >> 20,
         two >> 20
     );
