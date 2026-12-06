@@ -34955,6 +34955,11 @@ fn slice_one_generic<S: EvalSemantics, V: DocumentValue>(
         // `optional && !e.is_decode_failure()` to drift (the exact drift
         // `suppresses`'s own doc comment records happening twice already,
         // #1902 and #1934).
+        if S::TAG == EvalTag::Jq {
+            if let Some(window) = document_array_window::<S, V>(&elements, start, end) {
+                return GenericResult::Owned(OwnedValue::Array(window));
+            }
+        }
         return match to_owned_array_slice::<S, V>(&elements, start, end, strict) {
             Ok(v) => GenericResult::Owned(OwnedValue::array_from(v)),
             Err(e) if suppresses(&e, optional) => GenericResult::None,
@@ -35014,6 +35019,71 @@ fn slice_one_generic<S: EvalSemantics, V: DocumentValue>(
             "object",
         ))
     }
+}
+
+/// A slice of a document array in jq mode, as a window on the array read whole (#8432).
+///
+/// jq's slice is a window on its array's storage (`jvp_array_slice`), so a loop of
+/// `.[$i:] as $t | $t[:2]` over a document holds the document's array and two elements a step.
+/// A slice read as a copy of its range made each tail an array of its own, which the window
+/// `[:2]` then kept alive: 2.5 GB at 10,000 elements, where jq peaks at 4 MB.
+///
+/// The document's scope keeps one array read whole ([`memo::whole`](crate::jq::array_index::memo::whole)),
+/// and a slice of it is a window ([`ArrayVec::slice`](crate::jq::value::ArrayVec::slice), with jq's offsets and its copy from
+/// 65,536). Another array of [`WIDE_ELEMENTS`](crate::jq::array_index::WIDE_ELEMENTS) or more is
+/// read whole, whatever the slice's bounds spell, when the slice holds at least half of it, or
+/// when the elements slices have already copied out of it ([`memo::copied`](crate::jq::array_index::memo::copied))
+/// reach its length. Any other slice stays a copy of its range, read by index, so #6666's loops of
+/// narrow slices stay O(range), and copy at most about one and a half arrays before it is read
+/// whole; a loop of short tails (`.[$i:]` from the end, `.[-$i:]`) does the same rather than
+/// keeping every tail it copied alive. The tally counts the slices *before* this one, so one pass
+/// of disjoint chunks (`.[$i:$i+1000]` over the array) never reads it whole: its last chunk
+/// brings the tally to the length, and nothing reads the array again (the #8440 review measured
+/// 83 MB rising to 571 MB on 400,000 objects when the last chunk counted itself).
+///
+/// `None` leaves the slice to [`to_owned_array_slice`]: a malformed array, or an element that
+/// does not convert, raises (or not) there as it always did.
+#[inline(never)]
+fn document_array_window<S: EvalSemantics, V: DocumentValue>(
+    elements: &V::Elements,
+    start: Option<i64>,
+    end: Option<i64>,
+) -> Option<crate::jq::value::ArrayVec> {
+    use crate::jq::array_index::{self, memo, WIDE_ELEMENTS};
+    let bounds = SliceBounds::from_literals(start, end);
+    if let Some(whole) = memo::whole(elements) {
+        return Some(whole.slice(bounds.resolve(whole.len())));
+    }
+    let window = match (start.unwrap_or(0), end) {
+        (from, Some(to)) if from >= 0 && to >= 0 => Some(
+            usize::try_from(from).unwrap_or(usize::MAX)
+                ..usize::try_from(to.max(from)).unwrap_or(usize::MAX),
+        ),
+        _ => None,
+    };
+    let (cursors, range, every) = array_index::slice_cursors_or_whole(
+        elements,
+        window,
+        |len| bounds.resolve(len),
+        |len, range| {
+            len >= WIDE_ELEMENTS && (range.len() * 2 >= len || memo::copied(elements) >= len)
+        },
+    )
+    .ok()?;
+    let convert = |cursors: &[_]| -> Option<Vec<OwnedValue>> {
+        cursors
+            .iter()
+            .map(to_owned_cursor::<S, _>)
+            .collect::<Result<_, _>>()
+            .ok()
+    };
+    if !every {
+        memo::note_copied(elements, range.len());
+        return Some(convert(&cursors[range])?.into());
+    }
+    let whole = crate::jq::value::ArrayVec::from(convert(&cursors)?);
+    memo::keep_whole(elements, &whole);
+    Some(whole.slice(range))
 }
 
 /// The owned elements of `elements[start:end]` (#4287), converted in order so

@@ -8264,6 +8264,26 @@ The likely cause, which [#7946](https://github.com/rust-works/succinctly/issues/
 #7941 answered one such stage for #7935 (a comma with a `.[]` branch), and #7946 lists shapes it does not reach.
 Open as #7946; no test pins the cost.
 
+### A loop that slices a copied tail again holds every tail, as jq's does (#8432)
+
+`[range(0;length) as $i | .[$i:] as $t | $t[:2]] | length` over an array of 72,000 integers prints `72000` here and in jq 1.7.1, and in both its memory grows quadratically with the length once `$i` reaches 65,536.
+jq's `jvp_array_slice` copies a slice that starts at offset 65,536 or more instead of making it a window on its parent, and the `[:2]` after it is a window that keeps the whole copy alive, so every such tail is held until the array of answers is done.
+Every route here slices as `jvp_array_slice` does, so it holds the same tails jq holds, and below offset 65,536 it holds none.
+At 72,000 elements on an Apple M5 Max the loop peaks at 1,070 MB from standard input, where jq 1.7.1 peaks at 387 MB (2.8x), and at 729 MB from `-n` under a `def` or the path-mode prefix (`([1] | .[(null|.):2] = []) as $qq | `), where jq peaks at 383 MB (1.9x).
+An array element here is an `OwnedValue` of 32 bytes, where jq's `jv` is 16, which accounts for twice jq's memory.
+A program that holds a `def` runs on the call machine since [#8192](https://github.com/rust-works/succinctly/issues/8192); before it, the `def` program ran on the plain route, whose fused slice-of-slice read copies only the inner range, and peaked at 30 MB.
+This is accepted rather than tracked as a gap: the routes slice as jq does, and both the answers and the growth are jq's.
+The loops that held every tail where jq holds none no longer do since [#8432](https://github.com/rust-works/succinctly/issues/8432): on standard input or a file, `(.[$i:])[:2]`, `.[$i:] as $t | $t[:2]` and `2 as $k | .[$i:][:$k]` copied each tail of the document's array, and peaked at about 2.5 GB at 10,000 elements where jq 1.7.1 peaks at 3.7-3.9 MB; so did `.[$i:length] as $t | $t[:2]` (2.5 GB), and tails short at first, `.[$i:]` from the end or `.[-($i+1):]` (650 MB each).
+A slice of a document array of 64 or more elements is now a window on that array read whole, once per document: at once when the slice holds at least half of it, and otherwise once the elements earlier slices copied out of it reach its length, so a loop of narrow slices copies at most about one and a half arrays before it is read whole.
+One pass over the array in disjoint pieces (`.[$i:$i+1000]`, or `.[$i:$i+1]` per element) never reads it whole, since nothing reads the array after its last piece: over 400,000 objects of eight fields it peaks at 92 MB from standard input, against 88 MB before #8432 and 769 MB in jq 1.7.1.
+Below offset 65,536 every one of those loops peaks at about 8 MB on every route, at 10,000 elements (`tests/jq_cli/i8432.rs`).
+The array read whole is held until the document is done, and one array is held at a time, which costs memory in two shapes.
+A loop that holds slices of two or more arrays in turn replaces one with another in that slot, and reading an array whole restarts the count of the array it replaced, so it keeps every tail as it did before #8432, and somewhat more ([#8443](https://github.com/rust-works/succinctly/issues/8443)).
+`[range(0;3000) as $i | (.a[$i:] as $t | $t[:2]), (.b[$i:] as $u | $u[:2])] | length` over two arrays of 3,000 integers peaks at 549 MB from standard input, against 485 MB before #8432 and 3.4 MB in jq 1.7.1 (Apple M5 Max).
+`[range(0;1500) as $i | .[] | .[-($i+1):] as $t | $t[:2]] | length` over sixteen arrays of 1,500 integers peaks at 1,251 MB, against 1,032 MB before #8432 and 5.3 MB in jq 1.7.1.
+The same slot makes a repeated slice of one array faster: the #8432 review measured 4.3 s falling to 0.5 s.
+And a write to a slice of the array copies it first, since the array read whole shares its storage: `.[1:] | (.[] |= .+1) | length` over 10,000,000 integers peaks at 1,097 MB, against 1,003 MB before #8432 and 1,186 MB in jq 1.7.1.
+
 ### An `--argjson` value costs more to read than the same JSON through `--slurpfile` (#7881)
 
 This one is not a difference from jq, which was not measured; it is recorded as [#7881](https://github.com/rust-works/succinctly/issues/7881) states it.
