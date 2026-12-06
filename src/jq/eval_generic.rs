@@ -38278,7 +38278,58 @@ enum PathNode<V: DocumentValue> {
     /// nodes, so a step into it (`.[k]`, `.[]`, a further slice) stands at the original node,
     /// whose comments, position, anchor, alias, tag and style it reads, under the slice's own
     /// index ([`slice_member_child`]). Every other use reads the value, as for any owned node.
-    Owned(Rc<OwnedValue>, Option<Rc<[V::Cursor]>>),
+    Owned(Rc<OwnedValue>, Option<Rc<SliceMembers<V>>>),
+}
+
+/// The element nodes a yq slice of a document sequence holds (#8444), as a view: the source
+/// sequence's element list, the position of the slice's first member in it, and how many members
+/// follow. The slice costs nothing per member until one is read, and a slice of the slice is the
+/// same list with a later start. A cursor per member (`Rc<[V::Cursor]>`) was 32 bytes a member,
+/// collected and then copied, for a walk that reads each member once (+109 MiB at 1.8M members,
+/// #8486's cost table).
+///
+/// `list` stands at the sequence's first element, not the slice's, so a read by position goes
+/// through the sequence's own element memo ([`get_cursor_memoized`](crate::jq::array_index::get_cursor_memoized)),
+/// which is keyed by the list: a loop of `.[k]` reads over the slice is O(1) a read, where
+/// walking from the first member on every read made `.a[1:] | .[range(0; length)] | key` quadratic
+/// (3.6 s at 15,000 members, #8493's review).
+struct SliceMembers<V: DocumentValue> {
+    list: V::Elements,
+    start: usize,
+    len: usize,
+}
+
+impl<V: DocumentValue> SliceMembers<V> {
+    /// The member at `index`, read through the sequence's element memo.
+    fn get(&self, index: usize) -> Option<V::Cursor> {
+        if index >= self.len {
+            return None;
+        }
+        crate::jq::array_index::get_cursor_memoized(&self.list, self.start.checked_add(index)?)
+    }
+
+    /// The members of a slice of this slice that took `range` of them.
+    fn range(&self, range: core::ops::Range<usize>) -> Option<Self> {
+        let len = range.end.checked_sub(range.start)?;
+        if range.end > self.len {
+            return None;
+        }
+        Some(Self {
+            list: self.list,
+            start: self.start.checked_add(range.start)?,
+            len,
+        })
+    }
+
+    /// The list standing at the slice's first member, for a step that reads every member in
+    /// order (`.[]`): one walk to the start, then one step a member.
+    fn first_member_list(&self) -> Option<V::Elements> {
+        let mut list = self.list;
+        for _ in 0..self.start {
+            list = list.uncons_cursor()?.1;
+        }
+        Some(list)
+    }
 }
 
 impl<V: DocumentValue> Clone for PathNode<V> {
@@ -39581,13 +39632,21 @@ fn path_step_owned<S: EvalSemantics, V: DocumentValue, T: StepTrail<V>>(
 ) -> Result<(), EvalError> {
     let (children, control) = owned_nav_children::<S>(expr, value, false);
     let members = match node {
-        PathNode::Owned(_, members) => members.as_ref(),
+        PathNode::Owned(_, members) => members.as_deref(),
         PathNode::At(_) | PathNode::Absent => None,
+    };
+    // `.[]` reaches the members in order: the list is walked once, not read by position per
+    // member. Any other step reads by position ([`SliceMembers::get`]), and walks nothing here.
+    let mut next = match expr {
+        Expr::Iterate => members
+            .and_then(SliceMembers::first_member_list)
+            .map(|list| (0usize, list)),
+        _ => None,
     };
     for (component, child) in children {
         let child = match members {
             Some(members) => {
-                slice_member_child::<V>(expr, value, members, component.as_ref(), child)
+                slice_member_child::<V>(expr, value, members, component.as_ref(), child, &mut next)
             }
             None => PathNode::Owned(Rc::new(child), None),
         };
@@ -39612,26 +39671,38 @@ fn path_step_owned<S: EvalSemantics, V: DocumentValue, T: StepTrail<V>>(
 /// position, anchor, alias, tag and style, and only its key is the slice's (the trail, which the
 /// caller re-keys). Anything else -- a missing index, a key, a slice of a scalar -- is the owned
 /// value, as for any owned node.
+///
+/// `next` is the member the previous call of the same step reached and the list after it, so a
+/// step that names the members in order (`.[]`) walks the list once.
 fn slice_member_child<V: DocumentValue>(
     expr: &Expr,
     slice: &OwnedValue,
-    members: &Rc<[V::Cursor]>,
+    members: &SliceMembers<V>,
     component: Option<&OwnedValue>,
     child: OwnedValue,
+    next: &mut Option<(usize, V::Elements)>,
 ) -> PathNode<V> {
     let len = slice.as_array().map(<[OwnedValue]>::len);
-    if len != Some(members.len()) {
+    if len != Some(members.len) {
         return PathNode::Owned(Rc::new(child), None);
     }
     match (expr, component) {
         (Expr::Index { .. } | Expr::Iterate, Some(OwnedValue::Int(i))) => {
-            match usize::try_from(*i).ok().and_then(|i| members.get(i)) {
-                Some(member) => PathNode::At(*member),
+            let member = usize::try_from(*i).ok().and_then(|i| match next {
+                Some((at, list)) if *at == i && i < members.len => {
+                    let (member, rest) = list.uncons_cursor()?;
+                    *next = Some((i + 1, rest));
+                    Some(member)
+                }
+                _ => members.get(i),
+            });
+            match member {
+                Some(member) => PathNode::At(member),
                 None => PathNode::Owned(Rc::new(child), None),
             }
         }
         (Expr::Slice { start, end, .. }, None) => {
-            let range = crate::jq::slice::literal_slice_range(*start, *end, members.len());
+            let range = crate::jq::slice::literal_slice_range(*start, *end, members.len);
             let sub = slice_members::<V>(members, range, &child);
             PathNode::Owned(Rc::new(child), sub)
         }
@@ -39642,9 +39713,13 @@ fn slice_member_child<V: DocumentValue>(
 /// The element nodes a yq slice of `node` reads from (#8444): a document sequence's elements, or
 /// the members of a slice it is itself a slice of. `None` in jq mode, whose slice is a value, and
 /// for anything that is not a sequence.
+///
+/// `value` is the node's decoded value, whose length is the sequence's: the view is never walked
+/// to count it.
 fn slice_source_members<S: EvalSemantics, V: DocumentValue>(
     node: &PathNode<V>,
-) -> Option<Rc<[V::Cursor]>> {
+    value: &OwnedValue,
+) -> Option<Rc<SliceMembers<V>>> {
     if S::TAG != EvalTag::Yq {
         return None;
     }
@@ -39652,10 +39727,11 @@ fn slice_source_members<S: EvalSemantics, V: DocumentValue>(
         // yq's slice of an alias node is empty, not the anchor's elements, so an alias holds no
         // members to hand out.
         PathNode::At(c) if c.is_alias() => None,
-        PathNode::At(c) => {
-            let elements = c.value().as_array()?;
-            elements.collect_cursors_checked().ok().map(Rc::from)
-        }
+        PathNode::At(c) => Some(Rc::new(SliceMembers {
+            list: c.value().as_array()?,
+            start: 0,
+            len: value.as_array()?.len(),
+        })),
         PathNode::Owned(_, members) => members.clone(),
         PathNode::Absent => None,
     }
@@ -39680,13 +39756,15 @@ fn path_context_at_slice_member<S: EvalSemantics, V: DocumentValue>(
 /// where `child` is not the sequence of exactly those elements (a slice of a string, or bounds the
 /// evaluator resolved differently), which leaves the slice a plain owned value.
 fn slice_members<V: DocumentValue>(
-    source: &Rc<[V::Cursor]>,
+    source: &SliceMembers<V>,
     range: core::ops::Range<usize>,
     child: &OwnedValue,
-) -> Option<Rc<[V::Cursor]>> {
+) -> Option<Rc<SliceMembers<V>>> {
     let items = child.as_array()?;
-    let members = source.get(range)?;
-    (members.len() == items.len()).then(|| Rc::from(members))
+    if range.end.saturating_sub(range.start) != items.len() {
+        return None;
+    }
+    source.range(range).map(Rc::new)
 }
 
 /// The children one literal navigation step (`.a`, `.[i]`, `.[]`, `.[s:e]`)
@@ -40802,14 +40880,14 @@ fn path_context_step_owned_nav<S: EvalSemantics, V: DocumentValue>(
     };
     let (children, control) = owned_nav_children::<S>(expr, &value, false);
     let source = match expr {
-        Expr::Slice { .. } => slice_source_members::<S, V>(&pos.node),
+        Expr::Slice { .. } => slice_source_members::<S, V>(&pos.node, &value),
         _ => None,
     };
     path_context_push_owned_children(pos, children, out, |child| {
         let (Some(source), Expr::Slice { start, end, .. }) = (&source, expr) else {
             return None;
         };
-        let range = crate::jq::slice::literal_slice_range(*start, *end, source.len());
+        let range = crate::jq::slice::literal_slice_range(*start, *end, source.len);
         slice_members::<V>(source, range, child)
     });
     control.map_or(Ok(()), Err)
@@ -40823,7 +40901,7 @@ fn path_context_push_owned_children<V: DocumentValue>(
     pos: &PathContextPos<V>,
     children: Vec<(Option<OwnedValue>, OwnedValue)>,
     out: &mut Vec<PathContextPos<V>>,
-    members: impl Fn(&OwnedValue) -> Option<Rc<[V::Cursor]>>,
+    members: impl Fn(&OwnedValue) -> Option<Rc<SliceMembers<V>>>,
 ) {
     for (component, child) in children {
         let child_members = members(&child);
@@ -41035,7 +41113,7 @@ fn path_context_step_computed_slice<S: EvalSemantics, V: DocumentValue>(
                 };
                 let (values, control) =
                     owned_identity_values::<S>(&slice, &value, false, &RootWitness::Owned);
-                let source = slice_source_members::<S, V>(&tpos.node);
+                let source = slice_source_members::<S, V>(&tpos.node, &value);
                 path_context_push_owned_children(
                     tpos,
                     values.into_iter().map(|v| (component.clone(), v)).collect(),
@@ -41045,7 +41123,7 @@ fn path_context_step_computed_slice<S: EvalSemantics, V: DocumentValue>(
                         let range = computed_slice_range::<S>(
                             start.map(|_| &s),
                             end.map(|_| &e),
-                            source.len(),
+                            source.len,
                         )?;
                         slice_members::<V>(source, range, child)
                     },
