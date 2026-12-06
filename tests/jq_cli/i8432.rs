@@ -14,6 +14,7 @@
 use anyhow::Result;
 
 use super::i8310::check;
+use super::i8475::PATH_MODE_PREFIX;
 
 /// A hundred integers, wide enough (64 elements or more) for a slice to read its array whole.
 const W: &str = "[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100]";
@@ -151,11 +152,6 @@ fn slices_of_an_array_read_whole_answer_as_jq_does_8432() -> Result<()> {
     ])
 }
 
-/// The path-mode prefix: a computed `null` bound makes the write's target dynamic, which the
-/// call machine runs in path mode. A literal `null` bound is static since #8427, so it no longer
-/// reaches that mode (`.[(null|.):2]`, as i8413 spells it).
-const PATH_MODE: &str = "([1] | .[(null|.):2] = []) as $qq | ";
-
 /// The loops keep one array and two elements a step, on every route, from standard input and from
 /// `-n`: at 10,000 elements each peaked at 2.5 GB from standard input before, where jq peaks at
 /// 4 MB, and at 4,000 at 294 MB from `-n` before #8423. The bound is far above what they hold now
@@ -191,7 +187,7 @@ fn a_loop_of_slices_of_tails_keeps_no_tail_alive_8432() -> Result<()> {
         ("range(length-1;-1;-1)", ".[$i:] as $t | $t[:2]", false),
         (FORWARD, ".[-($i+1):] as $t | $t[:2]", false),
     ] {
-        for prefix in ["", "def d: if false then d else . end; ", PATH_MODE] {
+        for prefix in ["", "def d: if false then d else . end; ", PATH_MODE_PREFIX] {
             let stdin = format!("{prefix}[{indices} as $i | {body}] | length");
             within_bound(
                 &stdin,

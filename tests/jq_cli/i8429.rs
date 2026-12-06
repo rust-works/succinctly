@@ -17,6 +17,7 @@ use std::process::Command;
 use anyhow::Result;
 
 use super::i8310::check;
+use super::i8475::PATH_MODE_PREFIX;
 use crate::{spawn_with_signal_retry, succinctly_bin};
 
 /// `last` over a `foreach` whose state shares its subtrees keeps them shared, so N = 30 answers at
@@ -138,11 +139,10 @@ fn last_answers_as_jq_does_8429() -> Result<()> {
 
 /// The issue's rows and their spellings, which bind the result (`. as $x | 1`) or read it, on
 /// `succinctly jq`'s own routes: as given, behind a recursive `def` (the call machine), and behind
-/// a path-mode binding (`([1] | .[null:2] = []) as $qq |`), over standard input `0` and with `-n`.
+/// a path-mode binding ([`PATH_MODE_PREFIX`]), over standard input `0` and with `-n`.
 #[test]
 fn the_issues_rows_answer_at_once_on_every_cli_route_8429() -> Result<()> {
     const D: &str = "def d($n): if $n <= 0 then . else d($n - 1) end; ";
-    const P: &str = "([1] | .[null:2] = []) as $qq | ";
     for (program, stdin, want) in [
         (
             "last(foreach range(30) as $i (.; [., .])) | 1",
@@ -178,7 +178,7 @@ fn the_issues_rows_answer_at_once_on_every_cli_route_8429() -> Result<()> {
         for form in [
             program.to_string(),
             format!("{D}{program}"),
-            format!("{P}{program}"),
+            format!("{PATH_MODE_PREFIX}{program}"),
         ] {
             let (output, code) = spawn_with_signal_retry(
                 || {

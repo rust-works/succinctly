@@ -8,7 +8,7 @@
 //! and an `. as $x | BODY` whose `BODY` never reads `$x` is answered as `BODY`.
 //!
 //! The rows run on every route [`super::i8310::check`] does, and again behind a path-mode binding
-//! (`([1] | .[null:2] = []) as $qq |`). Every expected answer was captured from `/usr/bin/jq` (1.7.1,
+//! ([`PATH_MODE_PREFIX`]). Every expected answer was captured from `/usr/bin/jq` (1.7.1,
 //! macOS arm64) with the same program and input.
 
 use std::process::Command;
@@ -16,17 +16,15 @@ use std::process::Command;
 use anyhow::Result;
 
 use super::i8310::{check, Row};
+use super::i8475::PATH_MODE_PREFIX;
 use crate::{spawn_with_signal_retry, succinctly_bin};
 
-/// A path-mode binding in front, which sends the program down the path-mode route.
-const P: &str = "([1] | .[null:2] = []) as $qq | ";
-
-/// Each row through [`check`], then on `succinctly jq` behind [`P`] (`-n` where the row has no
+/// Each row through [`check`], then on `succinctly jq` behind [`PATH_MODE_PREFIX`] (`-n` where the row has no
 /// input).
 fn check_all(rows: &[Row<'_>]) -> Result<()> {
     check(rows)?;
     for &(program, stdin, want_out, want_err, want_code) in rows {
-        let form = format!("{P}{program}");
+        let form = format!("{PATH_MODE_PREFIX}{program}");
         let (output, code) = spawn_with_signal_retry(
             || {
                 let mut command = Command::new(succinctly_bin());

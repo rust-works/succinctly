@@ -13,7 +13,7 @@
 //! - `limit(n; path(f))` and `first(path(f))`, which collected or bridged every path of `path(..)`.
 //!
 //! The rows run on every route [`super::i8310::check`] does, and again behind a path-mode binding
-//! (`([1] | .[(null|.):2] = []) as $qq |`). Every expected answer was captured from `/usr/bin/jq`
+//! ([`PATH_MODE_PREFIX`]). Every expected answer was captured from `/usr/bin/jq`
 //! (1.7.1, macOS arm64) with the same program and input.
 //!
 //! [`a_path_that_raises_or_stops_answers_at_depth_8448`] is the regression test: before this fix
@@ -29,20 +29,16 @@ use std::time::Duration;
 use anyhow::{anyhow, Result};
 
 use super::i8310::{check, Row, D, LOG, NODES};
+use super::i8475::PATH_MODE_PREFIX;
 use crate::fifo_feed::output_within;
 use crate::{run_jq_shipped_within, spawn_with_signal_retry, succinctly_bin};
 
-/// A path-mode binding in front, which sends the program down the path-mode route. The bound is
-/// computed: a literal one (`.[null:2]`) is folded into the slice and runs like the plain route
-/// (#8475).
-const P: &str = "([1] | .[(null|.):2] = []) as $qq | ";
-
-/// Each row through [`check`], then on `succinctly jq` behind [`P`] (`-n` where the row has no
+/// Each row through [`check`], then on `succinctly jq` behind [`PATH_MODE_PREFIX`] (`-n` where the row has no
 /// input).
 fn check_all(rows: &[Row<'_>]) -> Result<()> {
     check(rows)?;
     for &(program, stdin, want_out, want_err, want_code) in rows {
-        let form = format!("{P}{program}");
+        let form = format!("{PATH_MODE_PREFIX}{program}");
         let (output, code) = spawn_with_signal_retry(
             || {
                 let mut command = Command::new(succinctly_bin());
@@ -99,7 +95,7 @@ fn run_within(program: &str, log: Option<&Path>) -> Result<(String, String, i32)
 }
 
 /// [`check_all`]'s routes for rows under `-n`, each run held to [`DEPTH_LIMIT`]: on the call
-/// machine behind [`D`] (which it must take), on the plain CLI route, behind [`P`], and on the
+/// machine behind [`D`] (which it must take), on the plain CLI route, behind [`PATH_MODE_PREFIX`], and on the
 /// shipped evaluators (`run_jq_shipped_within`, the machine off).
 fn check_all_within(rows: &[Row<'_>]) -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -123,7 +119,7 @@ fn check_all_within(rows: &[Row<'_>]) -> Result<()> {
         assert_eq!(routes, "taken\n", "machine: {program}");
         for (route, form) in [
             ("plain", program.to_string()),
-            ("path mode", format!("{P}{program}")),
+            ("path mode", format!("{PATH_MODE_PREFIX}{program}")),
         ] {
             let (out, err, code) = run_within(&form, None)?;
             assert_eq!((out.as_str(), err.as_str(), code), want, "{route}: {form}");
