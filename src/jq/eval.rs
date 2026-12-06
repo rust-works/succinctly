@@ -46,6 +46,7 @@ use super::document::{
     key_display_string_kind, stream_len, tail_gap_ok, DisplayKeyGuard, DocumentCursor,
     DocumentElements, DocumentFields,
 };
+use super::eval_generic::YqKeyRead;
 use super::glob::yq_match_key;
 #[cfg(feature = "std")]
 use super::input_lines::LineHighs;
@@ -28508,6 +28509,37 @@ pub(crate) fn by_key_scope<S: EvalSemantics>() -> Option<yq_read_only_context::G
     S::READ_ONLY_ABSENT_KEY_IS_EMPTY.then(yq_read_only_context::enter)
 }
 
+/// Run `each`, the enumeration of a computed index key's outputs, in yq's read-only context
+/// (#8439), and `sink`, which indexes the target by each of them, in the scope it was entered from.
+///
+/// yq evaluates the key of `E[K]` through `ReadOnlyClone` (`traverseArrayOperator`), so a key
+/// lookup in `K` that finds nothing is no key at all, and a key stream with none splats the
+/// target (#4139): over `{a: [1, 2, 3]}` `.a[.zz]` is `1`, `2`, `3`, as `.a[select(false)]` is,
+/// and `.a[(.k, .zz)]` indexes by `.k` alone. A key that is there and `null` still raises (`.a[.b]`
+/// over `b: null`), as does an out-of-range array read (`.a[.a[5]]`), which yq auto-creates even
+/// read-only ([`yq_absent_key_read_is_empty`]). The target is evaluated as written: `.zz[.k]`
+/// still reads `.zz` as `null`, unless the key may read the field it creates
+/// ([`super::eval_generic::yq_key_read`]). jq mode runs `each` with `sink` as it is.
+///
+/// Under `--eval-all` over several documents yq reads the key once over the whole document list,
+/// so a key `key`'s text some document reads output from keeps main's reading there, where a lookup
+/// that finds nothing is `null` ([`super::eval_generic::yq_together_index_key_kept`]).
+pub(crate) fn each_yq_index_key<S: EvalSemantics, I, R>(
+    key: &Expr,
+    sink: &mut dyn FnMut(I) -> Demand,
+    each: impl FnOnce(&mut dyn FnMut(I) -> Demand) -> R,
+) -> R {
+    if !S::READ_ONLY_ABSENT_KEY_IS_EMPTY || super::eval_generic::yq_together_index_key_kept(key) {
+        return each(sink);
+    }
+    let previous = yq_read_only_context::active();
+    let _scope = yq_read_only_context::enter();
+    each(&mut |item| {
+        let _restored = yq_read_only_context::restore(previous);
+        sink(item)
+    })
+}
+
 /// Builtin: group_by(f) - group by key function
 fn builtin_group_by<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     f: &Expr,
@@ -41356,7 +41388,18 @@ fn eval_index_expr<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Demand::Continue
     };
 
-    let flow = eval_each::<W, S>(key, value.clone(), false, &mut sink);
+    // #8439: yq reads the key read-only, so a key lookup that finds nothing is no key, over the
+    // context its target's read may have added a field to.
+    let read = super::eval_generic::yq_key_read::<S, _>(target, key, &value);
+    let flow = each_yq_index_key::<S, _, _>(key, &mut sink, |sink| match &read {
+        YqKeyRead::AsIs => eval_each::<W, S>(key, value.clone(), false, sink),
+        YqKeyRead::Rewritten(rewritten) => eval_each::<W, S>(rewritten, value.clone(), false, sink),
+        YqKeyRead::Created(context) => {
+            eval_each_owned::<S>(key, context, false, Reentry::REBUILT, &mut |v| {
+                sink(Item::Owned(v))
+            })
+        }
+    });
 
     // A per-key escape (`escape_with_prefix!` above) always parks its
     // answer here before stopping the pull -- see `terminal`'s own doc
@@ -84489,12 +84532,30 @@ fn resolve_target_for_pair<'a, S: EvalSemantics>(
 /// can tell whether a `?//` retry inside the key superseded a verdict its
 /// sink stashed ([`StashedVerdict::take`]).
 fn drive_index_key<S: EvalSemantics>(
+    target: &Expr,
     key: &Expr,
     value: &OwnedValue,
     trackable: bool,
     sink: &mut dyn FnMut(OwnedValue) -> Demand,
 ) -> Flow {
-    eval_each_owned::<S>(key, value, false, Reentry::at_register(trackable), sink)
+    // #8439: read-only in yq, as the read's key is ([`each_yq_index_key`]), and over the context
+    // the target's read adds its field to ([`super::eval_generic::yq_key_read`]).
+    let read = super::eval_generic::yq_owned_key_read::<S>(target, key, value);
+    each_yq_index_key::<S, _, _>(key, sink, |sink| match &read {
+        YqKeyRead::AsIs => {
+            eval_each_owned::<S>(key, value, false, Reentry::at_register(trackable), sink)
+        }
+        YqKeyRead::Rewritten(rewritten) => eval_each_owned::<S>(
+            rewritten,
+            value,
+            false,
+            Reentry::at_register(trackable),
+            sink,
+        ),
+        YqKeyRead::Created(context) => {
+            eval_each_owned::<S>(key, context, false, Reentry::REBUILT, sink)
+        }
+    })
 }
 
 /// A [`drive_index_key`] generator's own trailing escape, if it ended in one.
@@ -84660,7 +84721,7 @@ fn resolve_index_expr_sink<'a, S: EvalSemantics>(
     // used to be stated twice here and there. The per-pair reservation
     // that used to sit alongside it is gone; nothing accumulates in
     // either resolver any more.
-    let key_flow = drive_index_key::<S>(key, value, trackable, &mut |k| {
+    let key_flow = drive_index_key::<S>(target, key, value, trackable, &mut |k| {
         // #3293: a re-invocation after a stop is a `?//` retry inside `key`;
         // it supersedes whatever the retried-past call decided.
         stash.begin();
