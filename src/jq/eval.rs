@@ -50472,8 +50472,30 @@ fn finish_deferred_update_deletes<S: EvalSemantics>(
     if deletes.paths.is_empty() {
         return Ok(result);
     }
-    let mut paths: Vec<OwnedValue> = deletes
-        .paths
+    delpaths_owned::<S>(result, deletes.paths)
+}
+
+/// `delpaths(paths)` over `result`, each path a list of keys, as jq's `jv_delpaths` runs it: sorted
+/// in jq's order, an empty path deleting everything, and the rest grouped into runs by
+/// [`delete_paths_sorted`]. `paths` is not empty.
+///
+/// A batch with a NaN key sorts in jq mode as `delpaths` itself does ([`delpaths_jq_owned`],
+/// #8412): two paths that meet a NaN at the same place keep the order they were found in, which is
+/// the order jq's sort leaves them in, so a longer path found first through one container holding
+/// a NaN reaches #8385's refusal where jq aborts. Any other batch sorts the same either way, so it
+/// skips that route's per-path scans.
+fn delpaths_owned<S: EvalSemantics>(
+    result: OwnedValue,
+    paths: Vec<Vec<OwnedValue>>,
+) -> Result<OwnedValue, EvalError> {
+    if S::TAG != EvalTag::Yq && paths.iter().flatten().any(value_has_nan) {
+        let paths: Vec<OwnedValue> = paths
+            .into_iter()
+            .map(|path| OwnedValue::Array(path.into()))
+            .collect();
+        return delpaths_jq_owned(result, OwnedValue::Array(paths.into()));
+    }
+    let mut paths: Vec<OwnedValue> = paths
         .into_iter()
         .map(|path| OwnedValue::Array(path.into()))
         .collect();
@@ -51563,9 +51585,21 @@ fn update_path_steps<S: EvalSemantics>(
             // #5245: not for a NaN index, which names nothing to delete or rewrite: a filter with
             // no output leaves the document as it is (jq's `delpaths` on a `null` or absent parent,
             // and the array parent it never returns on); one that writes meets the NaN refusal.
+            //
+            // #8412: with several paths, `_modify` queues each path whose filter has no output and
+            // runs one `delpaths` at the end, so a filter with no output here queues the paths
+            // below the key, as a field or an index does, and `delpaths` answers for them: its
+            // runs reach a shorter path ending at the same key first (`(.[$v], .[$v][0]) |=
+            // empty` is the delete refusal), and a key no shorter path ends at is refused with the
+            // update wording there. A filter that writes still meets the key at once.
             Expr::ArrayKey(key) => {
                 let mut read = index_one_owned::<S>(root, key, false)?
                     .expect("non-optional index yields a value or errors");
+                let nan = is_nan_index_key(key);
+                let mut queue = if nan { None } else { deletes.as_deref_mut() };
+                if let Some(queue) = queue.as_deref_mut() {
+                    queue.enter(OwnedValue::clone(key));
+                }
                 let wrote = update_path_steps::<S>(
                     &mut read,
                     rest,
@@ -51573,12 +51607,12 @@ fn update_path_steps<S: EvalSemantics>(
                     here,
                     scalar_noop,
                     None,
-                    None,
+                    queue,
                 )?;
                 if let Some(deletes) = deletes.as_deref_mut() {
                     deletes.at.truncate(entry_depth);
                 }
-                if !wrote && is_nan_index_key(key) {
+                if !wrote && (nan || deletes.is_some()) {
                     return Ok(false);
                 }
                 return Err(array_key_write_error(
@@ -104928,6 +104962,38 @@ impl DeleteTrie {
     fn skips_doomed_continuation(&self, child: u32, yq_mode: bool) -> bool {
         !yq_mode && self.node(child).terminal
     }
+
+    /// jq mode (#8412): every resolved path that ends at a node, as `delpaths` reads it -- a
+    /// field's name, an index's key, a slice's `{"start","end"}` component. A repeated path is
+    /// listed once, which `delpaths` would also delete once.
+    fn terminal_paths(&self) -> Vec<Vec<OwnedValue>> {
+        let mut paths = Vec::new();
+        let mut pending: Vec<(u32, Vec<OwnedValue>)> = vec![(DELETE_TRIE_ROOT, Vec::new())];
+        while let Some((id, path)) = pending.pop() {
+            let node = self.node(id);
+            if let Some(edges) = node.edges.as_deref() {
+                for (name, &child) in edges.fields.iter() {
+                    let mut next = path.clone();
+                    next.push(OwnedValue::String(name.clone().into()));
+                    pending.push((child, next));
+                }
+                for (step, &child) in edges.indices.iter() {
+                    let mut next = path.clone();
+                    next.push(match *step {
+                        ArrayStep::Index { idx, frac } => array_index_step_key(idx, frac),
+                        ArrayStep::Slice(_, _, component) => {
+                            self.slice_components[component as usize].clone()
+                        }
+                    });
+                    pending.push((child, next));
+                }
+            }
+            if node.terminal {
+                paths.push(path);
+            }
+        }
+        paths
+    }
 }
 
 /// Builds a [`DeleteTrie`] from resolved [`PathBranch`]es, interning each
@@ -104961,6 +105027,15 @@ struct DeleteTrieBuilder {
     /// Whether the trie is for yq mode, which keys array edges by the
     /// truncated index alone (see [`array_index_step`]).
     yq_mode: bool,
+    /// jq mode (#8412): the paths through an array key (`.[$v]` with `$v` an array), set aside
+    /// rather than refused, when [`Self::defer_array_keys`] asked for them. The trie has no edge for
+    /// such a key, and refusing at insertion answered in the order the paths came: jq groups the
+    /// sorted paths into runs by key, so a path ending at the key deletes it before a longer path
+    /// through the same key is walked, and its refusal is the delete one, raised last. A match set
+    /// holding one is deleted as `delpaths` deletes it instead ([`delpaths_owned`]).
+    deferred_array_keys: Option<Vec<Vec<OwnedValue>>>,
+    /// [`Self::child_of`] refused an array key while paths through one are being set aside.
+    met_array_key: bool,
 }
 
 impl DeleteTrieBuilder {
@@ -104975,7 +105050,50 @@ impl DeleteTrieBuilder {
             scratch: Vec::new(),
             slice_ids: BTreeMap::new(),
             yq_mode,
+            deferred_array_keys: None,
+            met_array_key: false,
         }
+    }
+
+    /// Set aside every path through an array key instead of refusing it (#8412): see
+    /// [`Self::deferred_array_keys`].
+    fn defer_array_keys(&mut self) {
+        self.deferred_array_keys = Some(Vec::new());
+    }
+
+    /// Set `path` aside as `delpaths` would read it, when paths through an array key are being set
+    /// aside: `false` when they are not, and `path` is to be refused as before.
+    fn set_aside(&mut self, path: &PathPrefix) -> Result<bool, EvalError> {
+        if self.deferred_array_keys.is_none() {
+            return Ok(false);
+        }
+        let mut steps = Vec::new();
+        for component in components_from_root(path) {
+            flatten_delete_path(
+                &strip_resolved_optional(component.clone()),
+                false,
+                &mut steps,
+            );
+        }
+        let mut value = vec_with_capacity(steps.len());
+        for step in &steps {
+            value.push(match &step.component {
+                Expr::Field(name) => OwnedValue::String(name.clone().into()),
+                Expr::Index { idx, key } => index_component_value(*idx, key.as_ref()),
+                Expr::Slice {
+                    start,
+                    end,
+                    start_key,
+                    end_key,
+                } => slice_component_value(*start, start_key.as_ref(), *end, end_key.as_ref()),
+                Expr::ArrayKey(key) => (**key).clone(),
+                _ => return Err(EvalError::new("cannot use expression as delete target")),
+            });
+        }
+        if let Some(deferred) = &mut self.deferred_array_keys {
+            deferred.push(value);
+        }
+        Ok(true)
     }
 
     /// Get or create the child of `parent` reached by one array step.
@@ -105086,7 +105204,8 @@ impl DeleteTrieBuilder {
             // with the delete wording. (`insert_expr`'s rewritten paths are
             // yq's, which has no such key.)
             Expr::ArrayKey(_) => {
-                return Err(EvalError::cannot_update_field_at_array_index_of_array())
+                self.met_array_key = self.deferred_array_keys.is_some();
+                return Err(EvalError::cannot_update_field_at_array_index_of_array());
             }
             _ => return Err(EvalError::new("cannot use expression as delete target")),
         };
@@ -105247,10 +105366,20 @@ impl DeleteTrieBuilder {
                 if is_nan_index_key(key) {
                     return Ok(());
                 }
+                if self.set_aside(path)? {
+                    return Ok(());
+                }
                 return Err(EvalError::cannot_delete_element_of_array("array"));
             }
         }
-        let Some(id) = self.intern(path)? else {
+        let id = match self.intern(path) {
+            Err(_) if core::mem::take(&mut self.met_array_key) => {
+                self.set_aside(path)?;
+                return Ok(());
+            }
+            interned => interned?,
+        };
+        let Some(id) = id else {
             return Ok(());
         };
         self.mark_terminal(id);
@@ -105320,6 +105449,19 @@ impl DeleteTrieBuilder {
 
     fn finish(self) -> DeleteTrie {
         self.trie
+    }
+
+    /// The trie, or, when a path through an array key was set aside (#8412), every path inserted,
+    /// as `delpaths` would read them.
+    fn finish_or_paths(self) -> Result<DeleteTrie, Vec<Vec<OwnedValue>>> {
+        match self.deferred_array_keys {
+            Some(deferred) if !deferred.is_empty() => {
+                let mut paths = self.trie.terminal_paths();
+                paths.extend(deferred);
+                Err(paths)
+            }
+            _ => Ok(self.trie),
+        }
     }
 }
 
@@ -107189,9 +107331,12 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         }
         other => (other, None),
     };
+    // #8412: a match set with a path through an array key, deleted as `delpaths` deletes it.
+    let mut set_aside: Option<Vec<Vec<OwnedValue>>> = None;
     let trie = match &resolved {
         _ if chains.is_some() => {
             let mut builder = DeleteTrieBuilder::new(false);
+            builder.defer_array_keys();
             // Each chain is released once inserted, so the trie grows into the memory the
             // chains held (#7789); see `DeleteTrieBuilder::memo` for why its keys stay sound.
             let inserted = chains
@@ -107202,7 +107347,13 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             match inserted {
                 Err(_) if optional => return QueryResult::None,
                 Err(e) => return QueryResult::Error(e),
-                Ok(()) => Some(builder.finish()),
+                Ok(()) => match builder.finish_or_paths() {
+                    Ok(trie) => Some(trie),
+                    Err(paths) => {
+                        set_aside = Some(paths);
+                        None
+                    }
+                },
             }
         }
         DelPaths::Branches(branches) if branches.len() > 1 => {
@@ -107269,6 +107420,15 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         }
         _ => None,
     };
+    if let Some(paths) = set_aside {
+        drop(resolved);
+        drop(chains);
+        return match delpaths_owned::<S>(result, paths) {
+            Ok(result) => QueryResult::Owned(result),
+            Err(_) if optional => QueryResult::None,
+            Err(e) => e.into(),
+        };
+    }
     if let Some(trie) = trie {
         // The old `delete_expr_paths_at`'s `path.len() == start` case at
         // `start == 0`: an exhausted path deletes this entire subtree, which
