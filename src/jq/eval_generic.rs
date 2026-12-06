@@ -34089,7 +34089,10 @@ fn eval_index_expr<S: EvalSemantics, V: DocumentValue>(
         Demand::Continue
     };
 
-    let flow = eval_each_generic::<S, V>(key, value.clone(), false, cursor, &mut sink);
+    // #8439: yq reads the key read-only, so a key lookup that finds nothing is no key.
+    let flow = crate::jq::eval::each_yq_index_key::<S, _, _>(&mut sink, |sink| {
+        eval_each_generic::<S, V>(key, value.clone(), false, cursor, &mut |item| sink(item))
+    });
 
     // A per-key escape (`escape_generic!`/`ensure_owned!` above) always
     // parks its answer here before stopping the pull -- see `terminal`'s own
@@ -41616,7 +41619,11 @@ fn path_context_step_computed_index<S: EvalSemantics, V: DocumentValue>(
     // generator's `Flow`.
     let walk_error = StashedEscape::new();
     let key_direct_retry = crate::jq::eval::direct_pattern_retry(key);
-    let components_flow = path_context_component_flow::<S, V>(key, pos, &mut |component| {
+    let mut keys_seen = false;
+    // #8439: yq reads the key read-only, as the value route does
+    // ([`crate::jq::eval::each_yq_index_key`]); the sink is back in `was_read_only`'s scope.
+    let mut on_component = |component: OwnedValue| {
+        keys_seen = true;
         walk_error.begin();
         let _scope = was_read_only.then(yq_read_only_context::enter);
         let (targets, _) = targets.get_or_insert_with(|| {
@@ -41661,9 +41668,25 @@ fn path_context_step_computed_index<S: EvalSemantics, V: DocumentValue>(
             }
         }
         Demand::Continue
-    });
+    };
+    let components_flow =
+        crate::jq::eval::each_yq_index_key::<S, _, _>(&mut on_component, |sink| {
+            path_context_component_flow::<S, V>(key, pos, sink)
+        });
     if let Some(control) = walk_error.take(&components_flow, key_direct_retry) {
         return Err(control);
+    }
+    // #4139, #8439: a key with no output is no index in yq, so the step reaches every child of the
+    // target (`E[]?`), as the value route's `yq_empty_index_children` does: `.a[.zz] | key` over
+    // `a: [1, 2, 3]` is `0`, `1`, `2`.
+    if !keys_seen && S::TAG == EvalTag::Yq && matches!(components_flow, Flow::Exhausted) {
+        let mut stepped_targets = Vec::new();
+        let stepped = path_context_step_target::<S, V>(target, pos, &mut stepped_targets);
+        let children = Expr::Optional(Box::new(Expr::Iterate));
+        for tpos in &stepped_targets {
+            path_context_step_generic::<S, V>(&children, tpos, out)?;
+        }
+        return stepped.map_err(|c| path_context_component_escape::<S, V>(out, produced_from, c));
     }
     // The key stream's own escape (a `halt` after some keys, #1897) is
     // reported after every position the keys before it reached -- jq's
@@ -42397,18 +42420,35 @@ fn path_context_walked_error_prefix_len(exprs: &[Expr]) -> Option<usize> {
 /// there would be nothing to reproduce here even with a position to answer
 /// from.) Matching this function's own one-directional contract (declining
 /// costs an optimization, never an answer), the shape stays on the bridge.
+///
+/// (#8439) A navigational run that a slice builds part of is walked on its own too, when the stage
+/// after it is neither navigational nor emitting (`.a[1:][0] | parent | length`). The staged
+/// driver keeps a position only while a stage hands on a document node, and a slice builds a new
+/// array, so its elements reached `parent` with no position and yq's answer (the slice) was lost.
+/// A run without a slice keeps the staged route #2574 left it on.
 fn path_context_walked_emitting_prefix_len(exprs: &[Expr]) -> Option<usize> {
     let idx = exprs
         .iter()
         .position(|stage| !path_context_is_navigational(stage))?;
-    if !path_context_is_cursor_walkable(&exprs[idx]) {
+    let len = if path_context_is_cursor_walkable(&exprs[idx]) {
+        idx + 1
+    } else if exprs[..idx].iter().any(stage_builds_a_slice) {
+        idx
+    } else {
+        return None;
+    };
+    if exprs[len..].iter().any(needs_path_context) {
         return None;
     }
-    let rest = &exprs[idx + 1..];
-    if rest.iter().any(needs_path_context) {
-        return None;
-    }
-    Some(idx + 1)
+    Some(len)
+}
+
+/// Whether a navigational stage slices somewhere in it, so what it hands on past the slice is
+/// an element of a built array rather than a document node (#8439).
+fn stage_builds_a_slice(stage: &Expr) -> bool {
+    any_subexpr(stage, &mut |e| {
+        matches!(e, Expr::Slice { .. } | Expr::SliceExpr { .. })
+    })
 }
 
 /// Whether a pipe carrying path context streams cursors end to end: the
@@ -44905,7 +44945,10 @@ fn path_context_absent_split(exprs: &[Expr]) -> Option<(&[Expr], &[Expr], Absent
     if rest.is_empty() || !rest.iter().any(needs_path_context) {
         return None;
     }
-    if !head_passes_through_absent(head) {
+    // #8439: a head that slices hands `rest` an element of a built array, which the staged driver
+    // has no position for either (`.a[1:][] | (parent | length)` answered nothing), so it is walked
+    // as positions too: the walk steps a slice through an owned node and keeps its trail.
+    if !head_passes_through_absent(head) && !head.iter().any(stage_builds_a_slice) {
         return None;
     }
     let route = path_context_absent_rest_route(rest)?;
@@ -73050,6 +73093,11 @@ mod tests {
         // second ancestor climb it costs is inside noise.
         assert_eq!(split(".a | parent | length"), None);
         assert_eq!(split("parent | length"), Some((1, 1)));
+        // #8439: a run with a slice in it is walked on its own, since the staged driver's next
+        // stage would receive a built array's element and no position to climb from.
+        assert_eq!(split(".a[1:] | .[0] | parent | length"), Some((3, 1)));
+        assert_eq!(split(".a[1:][0] | parent | length"), Some((2, 1)));
+        assert_eq!(split(".a[1:][0] | parent | length | key"), None);
     }
 
     /// What the M2 gate asks: cursors end to end, never a computed tail.

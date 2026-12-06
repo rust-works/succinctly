@@ -3652,10 +3652,9 @@ residue: a `del()` through such a key on an *explicit* `null` (`d: ~` / `del(.d[
 `null` root) vivifies it to `{}` in yq, as it does to `[null]` for a numeric key (#2323), and leaves
 it `null` here. A boolean or `null` key on a
 scalar target takes the same no-op a numeric key does (`a: 5` / `.a[true] = 1` is unchanged). A
-computed key that is `null` only because its source field is absent (`.a[.b]` with no `b`) is not
-told apart from a literal `null`: it reads as `null` and writes `a: {null: 1}`, where yq answers
-`[]` for the write; this is the key-expression-context difference that already made `.x[.b]` read
-`null` here and the member in yq, and it is pinned by
+computed key whose source field is absent (`.a[.b]` with no `b`) is no key since #8439, as in yq,
+so `.a[.b]` is nothing and `.x[.b]` over `x: {y: 1}` is `1`.
+Its write `.a[.b] = 1` is the empty-index residual of #4139: yq creates `a: []`, and here the document is unchanged; it is pinned by
 `test_yq_computed_null_key_from_an_absent_field_is_a_known_residual_4087`.
 
 ### `=`'s multi-output RHS: real yq takes only the last value, no fan-out
@@ -7949,6 +7948,9 @@ matches (#4139; captured against yq v4.53.3, on any empty operand such as `selec
   therefore rewrites or deletes data, as it does in yq. The children of a scalar are none, so
   `.b[$typo] = 1` over `b: 3` stays a no-op. This holds for a write or `del` through an `as` with
   no source too (`(select(false) as $x | .b) = 9` sets `b`).
+- The index operand is read in yq's read-only context, as `traverseArrayOperator` reads it (`ReadOnlyClone`), so a key lookup in it that finds nothing is no output and the index stands for all children too (#8439).
+  Over `a: [1, 2, 3]`, `.a[.zz]`, `.a[.zz.yy]` and `.a[(.zz | key)]` print `1`, `2`, `3`, `.a[(.k, .zz)]` indexes by `.k` alone, and `=`, `|=`, `del`, `path`, `key` and `parent` take the same keys (`.a[.zz] = 9` is `a: [9, 9, 9]`).
+  A key that is there and `null` (`.a[.b]` over `b: null`) and an out-of-range array read (`.a[.a[5]]`, which yq creates even read-only) are still a `null` key, which raises.
 - `has(E)` with no output is `false`.
 
 jq mode keeps its generator model for all three (no key, no output).
@@ -7958,6 +7960,9 @@ Still diverging: over a `null` or absent operand yq's empty index creates the co
 does), where this tool leaves the document unchanged; a slice bound with no output is an error in yq (`.[$nope:]` is `expected to find 1
 number, got 0 instead`) and nothing here (#4197); and `1 as $y | select(false) as $y | $y` is `1` in yq
 and nothing here, because the outer `$y` is not substituted into a body that rebinds the name.
+yq's read of a missing key creates it in the document being read (the `//` section's residual), so a key that reads the very key its target just created finds `null` there: `.zz[.zz]` is `null` and `.zz[.zz] = 1` writes `zz: {"null": 1}` in yq, where here the key finds nothing, the absent target has no children, and both are nothing (#8439).
+Under `--eval-all` yq reads an index operand once over the whole document list, so each key comes once per document: `yq ea '.a[0]'` over three files holding one array each prints each file's first element three times, where `succinctly yq` reads the key per document and prints it once (#8439).
+The `---` lines between the results of `ea '.a[1:][]'` or `ea '.a[.zz]'` differ from yq's as the section on the `---` between results says (#2427).
 
 `$ENV` and `$ARGS` are not variables of yq's, so here too they are unbound names unless the program binds them: `$ENV.x` prints nothing and `[$ENV, $ARGS] | length` is `0` (#7616).
 Under `--jq-extensions` they are jq's environment object and `{named, positional}` object.

@@ -28300,6 +28300,31 @@ pub(crate) fn by_key_scope<S: EvalSemantics>() -> Option<yq_read_only_context::G
     S::READ_ONLY_ABSENT_KEY_IS_EMPTY.then(yq_read_only_context::enter)
 }
 
+/// Run `each`, the enumeration of a computed index key's outputs, in yq's read-only context
+/// (#8439), and `sink`, which indexes the target by each of them, in the scope it was entered from.
+///
+/// yq evaluates the key of `E[K]` through `ReadOnlyClone` (`traverseArrayOperator`), so a key
+/// lookup in `K` that finds nothing is no key at all, and a key stream with none splats the
+/// target (#4139): over `{a: [1, 2, 3]}` `.a[.zz]` is `1`, `2`, `3`, as `.a[select(false)]` is,
+/// and `.a[(.k, .zz)]` indexes by `.k` alone. A key that is there and `null` still raises (`.a[.b]`
+/// over `b: null`), as does an out-of-range array read (`.a[.a[5]]`), which yq auto-creates even
+/// read-only ([`yq_absent_key_read_is_empty`]). The target is evaluated as written: `.zz[.k]`
+/// still reads `.zz` as `null`. jq mode runs `each` with `sink` as it is.
+pub(crate) fn each_yq_index_key<S: EvalSemantics, I, R>(
+    sink: &mut dyn FnMut(I) -> Demand,
+    each: impl FnOnce(&mut dyn FnMut(I) -> Demand) -> R,
+) -> R {
+    if !S::READ_ONLY_ABSENT_KEY_IS_EMPTY {
+        return each(sink);
+    }
+    let previous = yq_read_only_context::active();
+    let _scope = yq_read_only_context::enter();
+    each(&mut |item| {
+        let _restored = yq_read_only_context::restore(previous);
+        sink(item)
+    })
+}
+
 /// Builtin: group_by(f) - group by key function
 fn builtin_group_by<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     f: &Expr,
@@ -41148,7 +41173,10 @@ fn eval_index_expr<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Demand::Continue
     };
 
-    let flow = eval_each::<W, S>(key, value.clone(), false, &mut sink);
+    // #8439: yq reads the key read-only, so a key lookup that finds nothing is no key.
+    let flow = each_yq_index_key::<S, _, _>(&mut sink, |sink| {
+        eval_each::<W, S>(key, value.clone(), false, sink)
+    });
 
     // A per-key escape (`escape_with_prefix!` above) always parks its
     // answer here before stopping the pull -- see `terminal`'s own doc
@@ -84248,7 +84276,10 @@ fn drive_index_key<S: EvalSemantics>(
     trackable: bool,
     sink: &mut dyn FnMut(OwnedValue) -> Demand,
 ) -> Flow {
-    eval_each_owned::<S>(key, value, false, Reentry::at_register(trackable), sink)
+    // #8439: read-only in yq, as the read's key is ([`each_yq_index_key`]).
+    each_yq_index_key::<S, _, _>(sink, |sink| {
+        eval_each_owned::<S>(key, value, false, Reentry::at_register(trackable), sink)
+    })
 }
 
 /// A [`drive_index_key`] generator's own trailing escape, if it ended in one.
