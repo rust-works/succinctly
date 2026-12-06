@@ -16144,8 +16144,9 @@ mod doc_memo {
 }
 
 /// The document of a cursor, as the call machine reads one through its index (#7977 step 9):
-/// every read of a node is this module's own, jq mode's, as on the shipped route.
-struct CursorDocument<C: DocumentCursor, S: EvalSemantics = JqSemantics> {
+/// every read of a node is this module's own, in mode `S`, as on the shipped route -- jq mode's
+/// for [`machine_over`], the caller's for [`machine_over_yq`] (#7977 step 10).
+struct CursorDocument<C: DocumentCursor, S: EvalSemantics> {
     /// The mode whose shipped evaluator reads the document's nodes (#7977 step 10).
     mode: core::marker::PhantomData<S>,
     /// The node the run starts at; any cursor of the document would do to find a node by its id.
@@ -16890,6 +16891,11 @@ fn machine_over<S: EvalSemantics, C: DocumentCursor>(
     cursor: C,
     on_value: &mut dyn FnMut(GenericResult<C::Value>) -> bool,
 ) -> Result<Option<Control>, usize> {
+    debug_assert_eq!(
+        S::TAG,
+        EvalTag::Jq,
+        "a yq-mode program runs on machine_over_yq"
+    );
     // #3702's slot scans are opened by a run over the document itself (`DocNodes::begin`).
     let doc = CursorDocument::<C, S>::new(cursor);
     super::path_mode::run_program_over(expr, &doc, &mut |v| match v {
@@ -16942,10 +16948,19 @@ fn machine_over_yq<S: EvalSemantics, C: DocumentCursor>(
 ///
 /// A run the machine gave back (#8314) is the shipped route's, as a program the machine does not
 /// take runs.
+///
+/// jq mode only, as [`machine_over`]: `S` is the caller's mode so that a yq-mode caller's branch
+/// that never runs names no jq-mode code (#8072), and a yq-mode program runs on
+/// [`machine_over_yq`].
 pub(crate) fn machine_over_collect<S: EvalSemantics, C: DocumentCursor>(
     expr: &Expr,
     cursor: C,
 ) -> GenericResult<C::Value> {
+    debug_assert_eq!(
+        S::TAG,
+        EvalTag::Jq,
+        "a yq-mode program runs on machine_over_yq"
+    );
     let mut outputs: Vec<GenericResult<C::Value>> = Vec::new();
     match machine_over::<S, C>(expr, cursor, &mut |v| {
         outputs.push(v);
