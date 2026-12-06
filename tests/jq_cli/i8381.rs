@@ -113,10 +113,12 @@ fn a_leaf_within_the_memory_limit_answers_as_jq_8381() -> Result<()> {
 }
 
 /// Where [`peak_child_8381`] finds its request: the file it writes its answer to, beside which
-/// `filter` and `limit` are given in [`PEAK_FILTER_ENV`] and [`PEAK_LIMIT_ENV`].
+/// `filter` and `limit` are given in [`PEAK_FILTER_ENV`] and [`PEAK_LIMIT_ENV`], and the file
+/// the program reads as its standard input, if any, in [`PEAK_INPUT_ENV`] (#8432).
 const PEAK_ANSWER_ENV: &str = "SUCCINCTLY_TEST_PEAK_ANSWER_8381";
 const PEAK_FILTER_ENV: &str = "SUCCINCTLY_TEST_PEAK_FILTER_8381";
 const PEAK_LIMIT_ENV: &str = "SUCCINCTLY_TEST_PEAK_LIMIT_8381";
+const PEAK_INPUT_ENV: &str = "SUCCINCTLY_TEST_PEAK_INPUT_8381";
 
 /// A run that has not ended by then is killed, and the test fails on its exit status.
 const PEAK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
@@ -133,9 +135,21 @@ const PEAK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 /// `/bin/true` and read 311 to 315 MB).
 #[cfg(unix)]
 pub(crate) fn run_peak(filter: &str, limit: u64) -> Result<(String, i32, u64)> {
+    run_peak_on(filter, None, limit)
+}
+
+/// [`run_peak`] of `succinctly jq -c <filter>` reading the file `input` as its standard input
+/// (#8432), or of `succinctly jq -nc <filter>` with none.
+#[cfg(unix)]
+pub(crate) fn run_peak_on(
+    filter: &str,
+    input: Option<&Path>,
+    limit: u64,
+) -> Result<(String, i32, u64)> {
     let dir = tempfile::tempdir()?;
     let answer = dir.path().join("answer");
-    let output = Command::new(std::env::current_exe()?)
+    let mut command = Command::new(std::env::current_exe()?);
+    command
         .args([
             "per_issue::i8381::peak_child_8381",
             "--exact",
@@ -146,8 +160,11 @@ pub(crate) fn run_peak(filter: &str, limit: u64) -> Result<(String, i32, u64)> {
         .env(PEAK_ANSWER_ENV, &answer)
         .env(PEAK_FILTER_ENV, filter)
         .env(PEAK_LIMIT_ENV, limit.to_string())
-        .stdin(std::process::Stdio::null())
-        .output()?;
+        .stdin(std::process::Stdio::null());
+    if let Some(input) = input {
+        command.env(PEAK_INPUT_ENV, input);
+    }
+    let output = command.output()?;
     anyhow::ensure!(
         output.status.success(),
         "the peak's child ended with {:?}: {}{}",
@@ -162,7 +179,8 @@ pub(crate) fn run_peak(filter: &str, limit: u64) -> Result<(String, i32, u64)> {
     Ok((lines.next().unwrap_or_default().to_string(), code, peak))
 }
 
-/// [`run_peak`]'s child: runs `succinctly jq -nc` on the request in its environment, its stderr to
+/// [`run_peak`]'s child: runs `succinctly jq -nc` on the request in its environment (`-c` with the
+/// request's input file as its standard input, when it names one), its stderr to
 /// a file so nothing is read before it is reaped, kills it past [`PEAK_TIMEOUT`], and writes its
 /// exit (or minus the signal that ended it), its peak in bytes (`ru_maxrss`: KiB on Linux, bytes
 /// on macOS) and its stderr to the answer file. Run with no request it does nothing, so a run of
@@ -178,11 +196,15 @@ fn peak_child_8381() -> Result<()> {
     let filter = std::env::var(PEAK_FILTER_ENV)?;
     let limit = std::env::var(PEAK_LIMIT_ENV)?;
     let stderr_path = std::path::PathBuf::from(&answer).with_extension("stderr");
+    let (flags, stdin) = match std::env::var_os(PEAK_INPUT_ENV) {
+        Some(input) => ("-c", std::process::Stdio::from(std::fs::File::open(input)?)),
+        None => ("-nc", std::process::Stdio::null()),
+    };
     let child = Command::new(succinctly_bin())
-        .args(["jq", "-nc", &filter])
+        .args(["jq", flags, &filter])
         .env("LC_ALL", "C")
         .env(MEMORY_LIMIT, limit)
-        .stdin(std::process::Stdio::null())
+        .stdin(stdin)
         .stdout(std::process::Stdio::null())
         .stderr(std::fs::File::create(&stderr_path)?)
         .spawn()?;

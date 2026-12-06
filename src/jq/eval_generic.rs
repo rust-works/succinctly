@@ -34955,6 +34955,11 @@ fn slice_one_generic<S: EvalSemantics, V: DocumentValue>(
         // `optional && !e.is_decode_failure()` to drift (the exact drift
         // `suppresses`'s own doc comment records happening twice already,
         // #1902 and #1934).
+        if S::TAG == EvalTag::Jq {
+            if let Some(window) = document_array_window::<S, V>(&elements, start, end) {
+                return GenericResult::Owned(OwnedValue::Array(window));
+            }
+        }
         return match to_owned_array_slice::<S, V>(&elements, start, end, strict) {
             Ok(v) => GenericResult::Owned(OwnedValue::array_from(v)),
             Err(e) if suppresses(&e, optional) => GenericResult::None,
@@ -35014,6 +35019,59 @@ fn slice_one_generic<S: EvalSemantics, V: DocumentValue>(
             "object",
         ))
     }
+}
+
+/// A slice of a document array in jq mode, as a window on the array read whole (#8432).
+///
+/// jq's slice is a window on its array's storage (`jvp_array_slice`), so a loop of
+/// `.[$i:] as $t | $t[:2]` over a document holds the document's array and two elements a step.
+/// A slice read as a copy of its range made each tail an array of its own, which the window
+/// `[:2]` then kept alive: 2.5 GB at 10,000 elements, where jq peaks at 4 MB.
+///
+/// The document's scope keeps one array read whole ([`memo::whole`](crate::jq::array_index::memo::whole)),
+/// and a slice of it is a window ([`ArrayVec::slice`](crate::jq::value::ArrayVec::slice), with jq's offsets and its copy from
+/// 65,536). Another array is read whole only when the slice's own read passes every element
+/// anyway (its bounds need the length, or an index knows it), the array has
+/// [`WIDE_ELEMENTS`](crate::jq::array_index::WIDE_ELEMENTS) or more, and the slice holds at least
+/// half of it; a narrower slice stays a copy of its range, read by index, so #6666's loops of
+/// narrow slices stay O(range).
+///
+/// `None` leaves the slice to [`to_owned_array_slice`]: a malformed array, or an element that
+/// does not convert, raises (or not) there as it always did.
+#[inline(never)]
+fn document_array_window<S: EvalSemantics, V: DocumentValue>(
+    elements: &V::Elements,
+    start: Option<i64>,
+    end: Option<i64>,
+) -> Option<crate::jq::value::ArrayVec> {
+    use crate::jq::array_index::{self, memo, WIDE_ELEMENTS};
+    let bounds = SliceBounds::from_literals(start, end);
+    if let Some(whole) = memo::whole(elements) {
+        return Some(whole.slice(bounds.resolve(whole.len())));
+    }
+    // Bounds that name a window without the length are read up to its end only, as before.
+    if matches!((start.unwrap_or(0), end), (from, Some(to)) if from >= 0 && to >= 0) {
+        return None;
+    }
+    let (cursors, range, every) = array_index::slice_cursors_or_whole(
+        elements,
+        |len| bounds.resolve(len),
+        |len, range| len >= WIDE_ELEMENTS && range.len() * 2 >= len,
+    )
+    .ok()?;
+    let convert = |cursors: &[_]| -> Option<Vec<OwnedValue>> {
+        cursors
+            .iter()
+            .map(to_owned_cursor::<S, _>)
+            .collect::<Result<_, _>>()
+            .ok()
+    };
+    if !every {
+        return Some(convert(&cursors[range])?.into());
+    }
+    let whole = crate::jq::value::ArrayVec::from(convert(&cursors)?);
+    memo::keep_whole(elements, &whole);
+    Some(whole.slice(range))
 }
 
 /// The owned elements of `elements[start:end]` (#4287), converted in order so
