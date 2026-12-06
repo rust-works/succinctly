@@ -5635,7 +5635,19 @@ reads as a plain `!!str`, and an alias element (`*x`) as the value it names (`ma
 sliced value's tag is *rendered* in YAML output (`- !!str 2` vs `- "2"`) is the missing explicit-tag
 slot, [#1416](https://github.com/rust-works/succinctly/issues/1416).
 That holds for a computed-bound slice.
-A literal-bound slice (`.[1:]`, `.a[:2]`) keeps each element's tag, comment, anchor and quoting (#5429).
+A literal-bound slice (`.[1:]`, `.a[:2]`) keeps each element's tag, comment, anchor and quoting when the slice itself is printed (#5429).
+An element read out of the slice in a pipe that reads only its value is a plain value here, where yq keeps its node: over the `SEQ` document of `tests/yq_cli/i8444_slice_member.rs`, `.a[1:] | .[1] | .` prints `*one # line of alias` in yq and the anchored mapping (`p: 1`) here, and `.a[1:] | .[1] | alias` is `one` in yq and the empty string here ([#8483](https://github.com/rust-works/succinctly/issues/8483)).
+Printing that lone alias as `*one` would name an `&one` the output does not hold, so the CLI's anchor-soundness rule (rule 4(a) above) prints the mapping in its place.
+A write into a slice or a collected sequence (`.a[1:] | .[0] = "w"`) prints every element without its comments, tag or flow style, where yq keeps them ([#8484](https://github.com/rust-works/succinctly/issues/8484)).
+So does an element read out of `reverse`, `sort_by` or a second slice of one (`.a[1:] | reverse | .[0]` is `[3, 4]` and its foot comment in yq, a block sequence here), and `.a[1:] | sort_by(.) | .[0]` is a different element in the two tools ([#8485](https://github.com/rust-works/succinctly/issues/8485)).
+Since [#8444](https://github.com/rust-works/succinctly/issues/8444) a pipe that also reads `key`, `path` or `parent` after a slice that heads it (`.a[1:] | ...`, through nested slices and computed bounds) is the exception: the path-context walk stands at the element's own node, under the slice's index, so `.a[1:] | .[] | [key, tag, line_comment, alias, kind, style, line]` and `.a[1:] | .[] | select(key == 1) | line_comment` read the element's comments, line, anchor, alias, kind, tag and style, and its key and path from the slice, as yq does (`tests/yq_cli/i8444_slice_member.rs`).
+When such a pipe passes the alias element itself on to be printed (`.a[1:] | .[] | select(key == 1)`), it prints as `[.a[]] | .[2]` already did: the mapping, with the alias's line comment below it as a foot comment (`p: 1` / `# line of alias`), where yq prints `*one # line of alias` ([#8483](https://github.com/rust-works/succinctly/issues/8483)).
+Its `to_yaml` is the reference `*one`, the alias node encoding #6901 pins, without the line comment yq writes after it ([#8487](https://github.com/rust-works/succinctly/issues/8487)).
+A slice that does not head the pipe still gives its elements no node: bound to a variable (`.a[1:] as $s | $s | .[] | [key, line]`), passed through `map` or `to_entries`, collected into an array or made by a comma of slices, `line` reads `0` (`1` for a comma of slices), and `.a[1:] | .[] | ([key, line], 5)` reads `[1]` for every element, where yq reads `[0,6]` to `[3,9]` ([#8488](https://github.com/rust-works/succinctly/issues/8488)).
+Below an alias element the path is still built from the slice, where yq's is the anchor's: `.a[1:] | .[1] | .p | [path, line]` is `[["a",0,"p"],4]` in yq and `[["a",1,"p"],4]` here, and a slice of an alias element holds the anchor's elements where yq's is empty (`.l[1:] | .[0][1:]` over `l: [0, *s, 3]` is `[]` in yq and `[2]` here) ([#8489](https://github.com/rust-works/succinctly/issues/8489)).
+Two more shapes of that walk still differ, as on main.
+A stage that reads `parent` beside a node read evaluates over the element's value: `.a[1:] | .[3] | .[] | [path, line, (parent | length)]` reads `line` as `0`, where yq reads `9`.
+A slice of an alias node is empty in yq, and here it holds the anchor's elements in such a pipe: over `c: *arr`, `.c[1:] | .[] | [key, kind]` prints `[]` in yq and a `[key, kind]` pair for each of the four elements the slice takes here.
 
 ### `.[]` over a non-container is now a silent no-op — two residual gaps remain (#2346)
 
