@@ -103,6 +103,59 @@ fn a_slice_of_a_document_array_answers_as_a_window_8432() -> Result<()> {
     ])
 }
 
+/// Two arrays of one document, `{"a":[1..100],"b":[101..200]}`.
+const O: &str = r#"{"a":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100],"b":[101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127,128,129,130,131,132,133,134,135,136,137,138,139,140,141,142,143,144,145,146,147,148,149,150,151,152,153,154,155,156,157,158,159,160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197,198,199,200]}"#;
+
+/// Two arrays of one shape and other values, one per input.
+const ND: &str = "[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100]\n[101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127,128,129,130,131,132,133,134,135,136,137,138,139,140,141,142,143,144,145,146,147,148,149,150,151,152,153,154,155,156,157,158,159,160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197,198,199,200]";
+
+/// The answers around the array a document keeps read whole (#8432 review), captured from
+/// `/usr/bin/jq` 1.7.1: slices of two arrays in turn, which replace each other in the one slot,
+/// with `path($x)` telling a window on the same storage (`"same"`) from a copy; one shape over
+/// two inputs, where a stale array would answer for the second; narrow `.[$i:$i+2]` slices
+/// served from a filled array; the short tails and explicit ends that fill it by the count of
+/// what their slices copied; and jq's copy of a slice at offset 65,536 or more (on storage, so
+/// `.[1:][65535:]` is copied and `.[1:][65534:]` is not) through an array read whole from
+/// standard input.
+#[test]
+fn slices_of_an_array_read_whole_answer_as_jq_does_8432() -> Result<()> {
+    let big = format!(
+        "[{}]",
+        (0..70_003)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    check(&[
+        (r#".a[1:] as $x | .b[1:] as $y | .a[1:] | try (path($x) | "same") catch "copied""#, O, "\"same\"\n", "", 0),
+        (r#".a[1:] as $x | .b[1:] as $y | .b[1:] | try (path($y) | "same") catch "copied""#, O, "\"same\"\n", "", 0),
+        ("[.a[1:], .b[1:], .a[1:], .b[-3:]] | map(length), .[3]", O, "[99,99,99,3]\n[198,199,200]\n", "", 0),
+        ("[range(0;3) as $i | .a[$i:][0], .b[$i:][0]]", O, "[1,101,2,102,3,103]\n", "", 0),
+        ("[range(0;100) as $i | .a[$i:] as $t | .b[$i:] as $u | $t[0] + $u[0]] | .[0], .[99], length", O, "102\n300\n100\n", "", 0),
+        (".[1:] | .[0], .[-1], length", ND, "2\n100\n99\n102\n200\n99\n", "", 0),
+        (r#".[1:] as $x | .[1:] | try (path($x) | "same") catch "copied""#, ND, "\"same\"\n\"same\"\n", "", 0),
+        ("[range(0;length) as $i | .[$i:] as $t | $t[:2]] | .[0], .[99]", ND, "[1,2]\n[100]\n[101,102]\n[200]\n", "", 0),
+        (".[1:] as $t | [range(0;3) as $i | .[$i:$i+2]]", W, "[[1,2],[2,3],[3,4]]\n", "", 0),
+        ("[range(0;length) as $i | .[$i:$i+2]] | .[0], .[50], .[99]", W, "[1,2]\n[51,52]\n[100]\n", "", 0),
+        (r#"[range(0;length) as $i | .[$i:$i+2]] as $n | .[60:62] as $x | .[60:62] | try (path($x) | "same") catch "copied""#, W, "\"same\"\n", "", 0),
+        ("[range(length-1;-1;-1) as $i | .[$i:] as $t | $t[:2]] | .[0], .[99]", W, "[100]\n[1,2]\n", "", 0),
+        ("[range(0;length) as $i | .[-($i+1):] as $t | $t[:2]] | .[0], .[99]", W, "[100]\n[1,2]\n", "", 0),
+        ("[range(0;length) as $i | .[$i:length] as $t | $t[:2]] | .[0], .[99]", W, "[1,2]\n[100]\n", "", 0),
+        (".[1:] | length", &big, "70002\n", "", 0),
+        (r#".[1:] as $w | .[60000:] as $x | .[60000:] | try (path($x) | "same") catch "copied""#, &big, "\"same\"\n", "", 0),
+        (r#".[1:] as $w | .[66000:] as $x | .[66000:] | try (path($x) | "same") catch "copied""#, &big, "\"copied\"\n", "", 0),
+        (r#".[1:] as $w | .[1:][65535:] as $x | .[1:][65535:] | try (path($x) | "same") catch "copied""#, &big, "\"copied\"\n", "", 0),
+        (r#".[1:] as $w | .[1:][65534:] as $x | .[1:][65534:] | try (path($x) | "same") catch "copied""#, &big, "\"same\"\n", "", 0),
+        (r#".[1:] as $w | .[1:][65536:] as $x | .[1:][65536:] | try (path($x) | "same") catch "copied""#, &big, "\"copied\"\n", "", 0),
+        (".[1:] as $w | .[66000:][0], (.[60000:][6000:] | .[0], length), .[-1]", &big, "66000\n66000\n4003\n70002\n", "", 0),
+    ])
+}
+
+/// The path-mode prefix: a computed `null` bound makes the write's target dynamic, which the
+/// call machine runs in path mode. A literal `null` bound is static since #8427, so it no longer
+/// reaches that mode (`.[(null|.):2]`, as i8413 spells it).
+const PATH_MODE: &str = "([1] | .[(null|.):2] = []) as $qq | ";
+
 /// The loops keep one array and two elements a step, on every route, from standard input and from
 /// `-n`: at 10,000 elements each peaked at 2.5 GB from standard input before, where jq peaks at
 /// 4 MB, and at 4,000 at 294 MB from `-n` before #8423. The bound is far above what they hold now
@@ -110,37 +163,43 @@ fn a_slice_of_a_document_array_answers_as_a_window_8432() -> Result<()> {
 /// what one kept tail per step costs. `-n` runs the shorter array because a debug build checks
 /// each bridged slice's range against a fresh copy (#8413), which is quadratic over a loop of
 /// tails: 45-60 s a program at 10,000.
+///
+/// From standard input three more loops are measured, which kept every tail until the #8432
+/// review: a tail spelled with an explicit end, `.[$i:length]` (2.5 GB), and tails short at
+/// first, from the end or by a negative bound (650 MB each); they are read whole once the
+/// elements their slices copied reach the array's length.
 #[test]
 #[cfg(unix)]
 fn a_loop_of_slices_of_tails_keeps_no_tail_alive_8432() -> Result<()> {
     const BOUND: u64 = 100 << 20;
+    const FORWARD: &str = "range(0;length)";
     let dir = tempfile::tempdir()?;
     let input = dir.path().join("in.json");
     let elements: Vec<String> = (0..10_000).map(|i| i.to_string()).collect();
     std::fs::write(&input, format!("[{}]", elements.join(",")))?;
-    for body in [
-        "(.[$i:])[:2]",
-        ".[$i:] as $t | $t[:2]",
-        "2 as $k | .[$i:][:$k]",
-        ".[$i:][:2]",
+    let within_bound = |program: &str, run: (String, i32, u64)| {
+        let (stderr, code, peak) = run;
+        assert_eq!((stderr.as_str(), code), ("", 0), "{program}");
+        assert!(peak < BOUND, "{program} peaked at {} MiB", peak >> 20);
+    };
+    for (indices, body, null_too) in [
+        (FORWARD, "(.[$i:])[:2]", true),
+        (FORWARD, ".[$i:] as $t | $t[:2]", true),
+        (FORWARD, "2 as $k | .[$i:][:$k]", true),
+        (FORWARD, ".[$i:][:2]", true),
+        (FORWARD, ".[$i:length] as $t | $t[:2]", false),
+        ("range(length-1;-1;-1)", ".[$i:] as $t | $t[:2]", false),
+        (FORWARD, ".[-($i+1):] as $t | $t[:2]", false),
     ] {
-        for prefix in [
-            "",
-            "def d: if false then d else . end; ",
-            "([1] | .[null:2] = []) as $qq | ",
-        ] {
-            let stdin = format!("{prefix}[range(0;length) as $i | {body}] | length");
-            let null = format!("{prefix}[range(4000)] | [range(0;length) as $i | {body}] | length");
-            for (program, run) in [
-                (
-                    &stdin,
-                    super::i8381::run_peak_on(&stdin, Some(&input), 8 << 30)?,
-                ),
-                (&null, super::i8381::run_peak(&null, 8 << 30)?),
-            ] {
-                let (stderr, code, peak) = run;
-                assert_eq!((stderr.as_str(), code), ("", 0), "{program}");
-                assert!(peak < BOUND, "{program} peaked at {} MiB", peak >> 20);
+        for prefix in ["", "def d: if false then d else . end; ", PATH_MODE] {
+            let stdin = format!("{prefix}[{indices} as $i | {body}] | length");
+            within_bound(
+                &stdin,
+                super::i8381::run_peak_on(&stdin, Some(&input), 8 << 30)?,
+            );
+            if null_too {
+                let null = format!("{prefix}[range(4000)] | [{indices} as $i | {body}] | length");
+                within_bound(&null, super::i8381::run_peak(&null, 8 << 30)?);
             }
         }
     }

@@ -869,14 +869,20 @@ fn walk_keeping<E: DocumentElements>(
 /// whether they are every element's.
 pub(crate) type CursorsOrWhole<C> = (Vec<C>, Range<usize>, bool);
 
-/// [`slice_cursors`] for a slice whose bounds name no window (#8432): cursors and the range of
-/// them that is the slice, and `true` when they are every element's and `whole` holds for the
-/// length and the slice's range. An indexed array hands out every element's cursors only then,
-/// and the range's otherwise; a walked one keeps every element's either way. The memo is asked
-/// for the length once, as `slice_cursors` asks it: a lookup counts toward building an index, so
-/// a second one could answer where the first did not.
+/// [`slice_cursors`] for a slice of an array that may be read whole (#8432): cursors and the
+/// range of them that is the slice, and `true` when they are every element's because `whole`
+/// holds for the length and the slice's range. `window`, as for `slice_cursors`, is a range the
+/// slice lies within when its bounds name one without the length.
+///
+/// An indexed array hands out every element's cursors only when `whole` holds, and the range's
+/// otherwise. Any other is walked once, keeping `window`'s cursors (every element's without one),
+/// and walked again for every element's when `whole` holds and the first walk kept a window
+/// only; that second walk is paid once per array read whole. The memo is asked for the length
+/// once, as `slice_cursors` asks it: a lookup counts toward building an index, so a second one
+/// could answer where the first did not.
 pub(crate) fn slice_cursors_or_whole<E: DocumentElements>(
     elements: &E,
+    window: Option<Range<usize>>,
     resolve: impl FnOnce(usize) -> Range<usize>,
     whole: impl FnOnce(usize, &Range<usize>) -> bool,
 ) -> Result<CursorsOrWhole<E::Cursor>, EvalError> {
@@ -890,11 +896,37 @@ pub(crate) fn slice_cursors_or_whole<E: DocumentElements>(
             (cursors, all, false)
         });
     }
-    // No window: the walk keeps every element's cursor.
-    let (cursors, len) = walk_keeping(elements, &(0..usize::MAX))?;
+    let keep = window.unwrap_or(0..usize::MAX);
+    let (kept, len) = walk_keeping(elements, &keep)?;
     let range = resolve(len);
-    let every = whole(len, &range);
-    Ok((cursors, range, every))
+    if whole(len, &range) {
+        let cursors = if keep.start == 0 && kept.len() == len {
+            kept
+        } else {
+            cursors_in_range(elements, 0..len)
+        };
+        return Ok((cursors, range, true));
+    }
+    if range.is_empty() {
+        return Ok((Vec::new(), 0..0, false));
+    }
+    let local = range
+        .start
+        .checked_sub(keep.start)
+        .zip(range.end.checked_sub(keep.start))
+        .map(|(from, to)| from..to)
+        .filter(|local| local.end <= kept.len());
+    Ok(match local {
+        Some(local) => (kept, local, false),
+        // A window names a range its bounds resolve within, so the kept cursors cover it.
+        // patchcov: coverage tolerate reason="unreachable: a window names a range its bounds resolve within, so the kept cursors always cover it"
+        None => {
+            debug_assert!(false, "the window {keep:?} does not cover {range:?}");
+            let cursors = cursors_in_range(elements, range);
+            let all = 0..cursors.len();
+            (cursors, all, false)
+        } // patchcov: coverage end
+    })
 }
 
 #[cfg(feature = "std")]
@@ -953,6 +985,11 @@ pub(crate) mod memo {
         /// One array of the document read whole for its slices (#8432): the head id of its
         /// elements' list and the value, whose windows every slice of the array is.
         whole: Option<(usize, ArrayVec)>,
+        /// Elements copied out of each array by slices not served from [`Self::whole`] since it
+        /// was last read whole (#8432 review), by head id, at most [`ENTRIES`] arrays, the least
+        /// recently copied first: once an array's count reaches its length, its next slice reads
+        /// it whole, so a loop of narrow slices copies at most about the array again.
+        copied: Vec<(usize, usize)>,
     }
 
     thread_local! {
@@ -1071,6 +1108,7 @@ pub(crate) mod memo {
                 document,
                 entries: Vec::new(),
                 whole: None,
+                copied: Vec::new(),
             })))
         })
     }
@@ -1103,7 +1141,47 @@ pub(crate) mod memo {
         MEMO.with(|m| {
             if let Some(state) = m.borrow_mut().as_mut().filter(|s| s.document == document) {
                 state.whole = Some((id, items.clone()));
+                state.copied.retain(|&(head, _)| head != id);
             }
+        });
+    }
+
+    /// The elements slices have copied out of the array whose elements are the list `elements`
+    /// since it was last read whole ([`note_copied`]); 0 outside a scope for its document.
+    pub(crate) fn copied<E: DocumentElements>(elements: &E) -> usize {
+        let Some((id, document)) = elements.head_id() else {
+            return 0;
+        };
+        MEMO.with(|m| {
+            m.borrow()
+                .as_ref()
+                .filter(|s| s.document == document)
+                .and_then(|s| s.copied.iter().find(|&&(head, _)| head == id))
+                .map_or(0, |&(_, count)| count)
+        })
+    }
+
+    /// Count `count` more elements copied out of the array whose elements are the list
+    /// `elements` by a slice ([`copied`]).
+    pub(crate) fn note_copied<E: DocumentElements>(elements: &E, count: usize) {
+        let Some((id, document)) = elements.head_id() else {
+            return;
+        };
+        MEMO.with(|m| {
+            let mut m = m.borrow_mut();
+            let Some(state) = m.as_mut().filter(|s| s.document == document) else {
+                return;
+            };
+            let previous = match state.copied.iter().position(|&(head, _)| head == id) {
+                Some(at) => state.copied.remove(at).1,
+                None => {
+                    if state.copied.len() == ENTRIES {
+                        state.copied.remove(0);
+                    }
+                    0
+                }
+            };
+            state.copied.push((id, previous.saturating_add(count)));
         });
     }
 
@@ -1438,6 +1516,12 @@ pub(crate) mod memo {
         _items: &crate::jq::value::ArrayVec,
     ) {
     }
+
+    pub(crate) fn copied<E: DocumentElements>(_elements: &E) -> usize {
+        0
+    }
+
+    pub(crate) fn note_copied<E: DocumentElements>(_elements: &E, _count: usize) {}
 
     pub(crate) fn len<E: DocumentElements>(_elements: &E) -> Option<usize> {
         None

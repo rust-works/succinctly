@@ -35030,11 +35030,13 @@ fn slice_one_generic<S: EvalSemantics, V: DocumentValue>(
 ///
 /// The document's scope keeps one array read whole ([`memo::whole`](crate::jq::array_index::memo::whole)),
 /// and a slice of it is a window ([`ArrayVec::slice`](crate::jq::value::ArrayVec::slice), with jq's offsets and its copy from
-/// 65,536). Another array is read whole only when the slice's own read passes every element
-/// anyway (its bounds need the length, or an index knows it), the array has
-/// [`WIDE_ELEMENTS`](crate::jq::array_index::WIDE_ELEMENTS) or more, and the slice holds at least
-/// half of it; a narrower slice stays a copy of its range, read by index, so #6666's loops of
-/// narrow slices stay O(range).
+/// 65,536). Another array of [`WIDE_ELEMENTS`](crate::jq::array_index::WIDE_ELEMENTS) or more is
+/// read whole, whatever the slice's bounds spell, when the slice holds at least half of it, or
+/// when the elements slices have copied out of it ([`memo::copied`](crate::jq::array_index::memo::copied))
+/// and this slice's would reach its length. Any other slice stays a copy of its range, read by
+/// index, so #6666's loops of narrow slices stay O(range), and copy at most about the array again
+/// before it is read whole; a loop of short tails (`.[$i:]` from the end, `.[-$i:]`) does the same
+/// rather than keeping every tail it copied alive.
 ///
 /// `None` leaves the slice to [`to_owned_array_slice`]: a malformed array, or an element that
 /// does not convert, raises (or not) there as it always did.
@@ -35049,14 +35051,22 @@ fn document_array_window<S: EvalSemantics, V: DocumentValue>(
     if let Some(whole) = memo::whole(elements) {
         return Some(whole.slice(bounds.resolve(whole.len())));
     }
-    // Bounds that name a window without the length are read up to its end only, as before.
-    if matches!((start.unwrap_or(0), end), (from, Some(to)) if from >= 0 && to >= 0) {
-        return None;
-    }
+    let window = match (start.unwrap_or(0), end) {
+        (from, Some(to)) if from >= 0 && to >= 0 => Some(
+            usize::try_from(from).unwrap_or(usize::MAX)
+                ..usize::try_from(to.max(from)).unwrap_or(usize::MAX),
+        ),
+        _ => None,
+    };
     let (cursors, range, every) = array_index::slice_cursors_or_whole(
         elements,
+        window,
         |len| bounds.resolve(len),
-        |len, range| len >= WIDE_ELEMENTS && range.len() * 2 >= len,
+        |len, range| {
+            len >= WIDE_ELEMENTS
+                && (range.len() * 2 >= len
+                    || memo::copied(elements).saturating_add(range.len()) >= len)
+        },
     )
     .ok()?;
     let convert = |cursors: &[_]| -> Option<Vec<OwnedValue>> {
@@ -35067,6 +35077,7 @@ fn document_array_window<S: EvalSemantics, V: DocumentValue>(
             .ok()
     };
     if !every {
+        memo::note_copied(elements, range.len());
         return Some(convert(&cursors[range])?.into());
     }
     let whole = crate::jq::value::ArrayVec::from(convert(&cursors)?);
