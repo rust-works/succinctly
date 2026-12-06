@@ -4312,6 +4312,33 @@ fn nests_within(value: &OwnedValue, levels: usize) -> bool {
 pub(crate) fn bridge_shared_for_value<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
     value: &StandardJson<'_, W>,
 ) -> Option<OwnedValue> {
+    let shared = bridge_source_for_value::<S, W>(value)?;
+    // The check is a second, recursive walk of the value, which the shipped route does not make.
+    // Past the constant that walk is bounded by the native-stack floor (#5554) and its frames are
+    // the widest of any walk here, so on a value the bridge had just handed back whole it spent
+    // the floor and turned the answer into a refusal, in a debug build only and only over the
+    // band of depths the bridge serves and the check cannot walk (#7378). It is made where it
+    // cannot refuse: on a value within the constant.
+    #[cfg(debug_assertions)]
+    if nests_within(&shared, super::value::MAX_VALUE_TREE_DEPTH) {
+        let fresh = to_owned_at_depth::<S, W>(value, None, 0);
+        debug_assert!(
+            fresh
+                .as_ref()
+                .is_ok_and(|fresh| super::value::bridge_round_trip_eq(&shared, fresh)),
+            "#3069: bridge provenance handed back {shared:?} where a fresh walk builds {fresh:?}"
+        );
+    }
+    Some(shared)
+}
+
+/// [`bridge_shared_for_value`] without its debug check that the whole storage is what a fresh walk
+/// builds: for a caller that reads part of it and checks that part itself, as the slice arm
+/// checks its range (#8413). The whole walk per read made a debug build's loop of narrow slices
+/// over a wide array quadratic.
+fn bridge_source_for_value<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
+    value: &StandardJson<'_, W>,
+) -> Option<OwnedValue> {
     use super::value::bridge_provenance;
     if !S::REINDEX_BRIDGE_KEEPS_IDENTITY || !bridge_provenance::active() {
         return None;
@@ -4370,22 +4397,6 @@ pub(crate) fn bridge_shared_for_value<S: EvalSemantics, W: Clone + AsRef<[u64]>>
             "#3069: bridge provenance names a {shared:?} for another kind"
         ); // patchcov: coverage tolerate-line reason="unreachable: a bridge document is its source's serialization, so the node at each recorded position is the recorded kind (#3069)"
         return None; // patchcov: coverage tolerate-line reason="unreachable: see the debug_assert above (#3069)"
-    }
-    // The check is a second, recursive walk of the value, which the shipped route does not make.
-    // Past the constant that walk is bounded by the native-stack floor (#5554) and its frames are
-    // the widest of any walk here, so on a value the bridge had just handed back whole it spent
-    // the floor and turned the answer into a refusal, in a debug build only and only over the
-    // band of depths the bridge serves and the check cannot walk (#7378). It is made where it
-    // cannot refuse: on a value within the constant.
-    #[cfg(debug_assertions)]
-    if nests_within(&shared, super::value::MAX_VALUE_TREE_DEPTH) {
-        let fresh = to_owned_at_depth::<S, W>(value, None, 0);
-        debug_assert!(
-            fresh
-                .as_ref()
-                .is_ok_and(|fresh| super::value::bridge_round_trip_eq(&shared, fresh)),
-            "#3069: bridge provenance handed back {shared:?} where a fresh walk builds {fresh:?}"
-        );
     }
     Some(shared)
 }
@@ -5524,6 +5535,41 @@ fn eval_single<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 // of narrow slices over one array (`range(...) as $i | .[$i:$i+2]`) was
                 // quadratic. `strict`: a delimiter the walk raises on raises here too.
                 //
+                // #8413: an array the reindex bridge wrote from a value is sliced as that value's
+                // storage, a window on it as jq's `jv_array_slice` makes one (`ArrayVec::slice`),
+                // not a fresh copy of the range: two slices naming one window are then one value
+                // (`[nan,1] | .[0:1] == .[0:1]` is `true`, as in jq), where two copies held two
+                // NaNs and were unequal. Two windows at different offsets stay apart
+                // (`ArrayVec::ptr_eq` compares the offset), so #7459's recorded content
+                // comparison holds. The bridge's text is the value's own serialization, so no
+                // element in the range can fail to decode.
+                if S::TAG == EvalTag::Jq {
+                    if let Some(OwnedValue::Array(source)) = bridge_source_for_value::<S, W>(&value)
+                    {
+                        let range = literal_array_slice_range(source.len(), *start, *end);
+                        let window = source.slice(range);
+                        // Provenance's own check, over the range alone (the whole array per slice
+                        // made a loop of slices quadratic in a debug build).
+                        #[cfg(debug_assertions)]
+                        {
+                            let fresh = super::eval_generic::to_owned_array_slice::<
+                                S,
+                                StandardJson<'_, W>,
+                            >(&elements, *start, *end, true);
+                            debug_assert!(
+                                fresh.as_ref().is_ok_and(|fresh| {
+                                    fresh.len() == window.len()
+                                        && fresh.iter().zip(window.iter()).all(|(f, w)| {
+                                            !nests_within(w, super::value::MAX_VALUE_TREE_DEPTH)
+                                                || super::value::bridge_round_trip_eq(w, f)
+                                        })
+                                }),
+                                "#8413: a bridged slice's window {window:?} is not the range {fresh:?}"
+                            );
+                        }
+                        return QueryResult::Owned(OwnedValue::Array(window));
+                    }
+                }
                 // #1932/#2001: `to_owned_array_slice` converts the range's elements in order, so
                 // the first undecodable one raises, and `suppress_or_raise` lets `?` suppress it.
                 let items = match super::eval_generic::to_owned_array_slice::<S, StandardJson<'_, W>>(
@@ -124152,11 +124198,12 @@ mod tests {
         }
     }
 
-    /// #6666: a loop that reads an array the program built by index, or by a narrow slice, answers
-    /// from the element index (#4035) instead of walking the array on every read. The reindex
-    /// bridge builds a document of its own, so the memo is opened for it there: one index is built
-    /// (on the third length lookup) and every later read of the loop is a hit. The slice arm reads
-    /// only its range, so the loop is O(reads), not O(reads x length).
+    /// #6666: a loop that reads an array the program built by index answers from the element index
+    /// (#4035) instead of walking the array on every read. The reindex bridge builds a document of
+    /// its own, so the memo is opened for it there: one index is built (on the third length
+    /// lookup) and every later read of the loop is a hit. A narrow slice reads no element at all
+    /// since #8413: it is a window on the value the bridge wrote ([`ArrayVec::slice`]), so its
+    /// loop builds no index and is O(reads) without one.
     #[cfg(feature = "std")]
     #[test]
     fn a_loop_over_an_owned_array_reads_its_element_index_6666() {
@@ -124164,28 +124211,39 @@ mod tests {
         let input = OwnedValue::array_from((0..2000).map(OwnedValue::Int).collect::<Vec<_>>());
         // The collected forms emit once; the streaming ones emit per iteration, and the scope is
         // set aside around each of those sink calls without losing the index it built.
-        for (filter, expected) in [
-            ("[range(0; length; 2) as $i | .[$i]] | length", vec!["1000"]),
+        // `true`: the loop reads elements by index; `false`: it only slices, which reads none.
+        for (filter, expected, indexed) in [
+            (
+                "[range(0; length; 2) as $i | .[$i]] | length",
+                vec!["1000"],
+                true,
+            ),
             (
                 "[range(0; length; 2) as $i | .[$i:$i+2]] | length",
                 vec!["1000"],
+                false,
             ),
             (
                 "[range(0; length; 2) as $i | .[3:5]] | length",
                 vec!["1000"],
+                false,
             ),
+            // The fused slice read (#4286) reads the one element by index.
             (
                 "[range(0; length; 2) as $i | .[$i:$i+2][1]] | add",
                 vec!["1000000"],
+                true,
             ),
             // Reads past the end are answered by the index too (`Element::Past`): null.
             (
                 "[range(0; length + 10) as $i | .[$i]] | length",
                 vec!["2010"],
+                true,
             ),
             (
                 "range(0; length; 500) as $i | .[$i]",
                 vec!["0", "500", "1000", "1500"],
+                true,
             ),
         ] {
             let expr = parse(filter).unwrap();
@@ -124199,7 +124257,15 @@ mod tests {
             assert!(matches!(flow, Flow::Exhausted), "{filter}");
             assert_eq!(out, expected, "{filter}");
             let (builds, hits) = memo::work();
-            if expected.len() == 1 {
+            // A debug build checks each window against its range read afresh, by index, so there
+            // the slicing loops read the index as the indexed ones do.
+            if !indexed && !cfg!(debug_assertions) {
+                assert_eq!(
+                    (builds - before.0, hits - before.1),
+                    (0, 0),
+                    "{filter}: a slice is a window on the value, which reads no element"
+                );
+            } else if expected.len() == 1 {
                 assert_eq!(builds - before.0, 1, "{filter}: one index for the loop");
                 assert!(
                     hits - before.1 >= 900,

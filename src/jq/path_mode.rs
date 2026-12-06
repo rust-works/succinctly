@@ -387,6 +387,18 @@ fn compare_in(mode: EvalTag, op: CompareOp, l: &OwnedValue, r: &OwnedValue) -> b
     }
 }
 
+/// Whether two sort keys are one group, as `jv_group` cuts its sorted run: jq's `==`
+/// (`jv_equal`), which answers `true` for two handles on one value before it compares any
+/// contents, so an array holding NaN is one group with itself (#8413). The order the run was
+/// sorted by never calls two NaN-holding values equal, identical or not, and cutting on it split
+/// `[nan] as $t | [$t,$t] | unique` in two. yq mode keeps the order's test.
+fn same_group(mode: EvalTag, a: &OwnedValue, b: &OwnedValue) -> bool {
+    match mode {
+        EvalTag::Jq => compare_in(mode, CompareOp::Eq, a, b),
+        EvalTag::Yq => order_in(mode, a, b) == core::cmp::Ordering::Equal,
+    }
+}
+
 /// [`arith_negate`] in `mode`.
 fn negate_in(mode: EvalTag, v: OwnedValue) -> Result<OwnedValue, EvalError> {
     match mode {
@@ -7211,7 +7223,7 @@ fn sort_by_keys(
     let mut key: Option<usize> = None;
     for &i in &order {
         if let Some(k) = key {
-            if order_in(mode, &ks[k], &ks[i]) != core::cmp::Ordering::Equal {
+            if !same_group(mode, &ks[k], &ks[i]) {
                 groups.push(OwnedValue::Array(core::mem::take(&mut current).into()));
                 key = Some(i);
             }
@@ -7228,7 +7240,9 @@ fn sort_by_keys(
 
 /// `unique` of an array as jq 1.7.1 defines it, `group_by(.) | map(.[0])`: the first element of
 /// each run of equal elements, in order (#8311). Each key `[x]` compares as `x` does, so the
-/// elements are their own keys, compared as `[f]` keys are ([`sort_by_keys`]).
+/// elements are their own keys, compared as `[f]` keys are ([`sort_by_keys`]): ordered by
+/// [`compare_key_arrays`](super::eval::compare_key_arrays), and one run while
+/// [`same_group`] holds, jq's `==` with its identity test (#8413).
 fn unique_of(mode: EvalTag, items: &[OwnedValue]) -> OwnedValue {
     let mut order: Vec<usize> = (0..items.len()).collect();
     let key = |i: usize| core::slice::from_ref(&items[i]);
@@ -7244,7 +7258,7 @@ fn unique_of(mode: EvalTag, items: &[OwnedValue]) -> OwnedValue {
     let mut out: Vec<OwnedValue> = Vec::new();
     let mut first: Option<usize> = None;
     for &i in &order {
-        if first.map_or(true, |k| cmp(k, i) != core::cmp::Ordering::Equal) {
+        if first.map_or(true, |k| !same_group(mode, &items[k], &items[i])) {
             first = Some(i);
             out.push(items[i].clone());
         }
