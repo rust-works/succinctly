@@ -681,6 +681,73 @@ fn run_jq_full(args: &[&str], input: Option<&str>) -> Result<(String, String, i3
 /// (at <stdin>:N): ...` over input) and makes the exit status 5. It has no input queue (`input`,
 /// `inputs`).
 fn run_jq_shipped(args: &[&str], input: Option<&str>) -> Result<(String, String, i32)> {
+    let (_dir, mut child, answer) = shipped_child(args, input)?;
+    let output = child.output()?;
+    shipped_answer(output.status, &output.stdout, &output.stderr, &answer)
+}
+
+/// [`run_jq_shipped`] with the child killed once it has run for `limit` (#8404), which then answers
+/// exit status [`SHIPPED_PAST_ITS_DEADLINE`]. For a pin against a cost that grows past any machine's
+/// patience: the run that regressed fails at the deadline instead of running on until it exhausts
+/// the runner's memory, and the bound is checked while the child runs, not after it ends.
+fn run_jq_shipped_within(
+    args: &[&str],
+    input: Option<&str>,
+    limit: std::time::Duration,
+) -> Result<(String, String, i32)> {
+    let (dir, mut child, answer) = shipped_child(args, input)?;
+    // To files, not pipes: nothing reads a pipe while this waits, and a child that fills one would
+    // stall until the deadline.
+    let stdout_path = dir.path().join("stdout");
+    let stderr_path = dir.path().join("stderr");
+    let mut running = child
+        .stdout(std::fs::File::create(&stdout_path)?)
+        .stderr(std::fs::File::create(&stderr_path)?)
+        .spawn()?;
+    let started = std::time::Instant::now();
+    let status = loop {
+        // A child is not killed when its handle drops, so one whose state cannot be read is killed
+        // and reaped before the error is passed on.
+        match running.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(e) => {
+                let _ = running.kill();
+                let _ = running.wait();
+                return Err(e.into());
+            }
+        }
+        if started.elapsed() >= limit {
+            // Reaped whatever `kill` answers: it fails only on a child that has already exited,
+            // and `wait` reaps that one too, so no killed child outlives the test. Nothing holds a
+            // pipe to it: its output goes to the files above.
+            let _ = running.kill();
+            running.wait()?;
+            return Ok((
+                String::new(),
+                format!("the shipped evaluators' child ran past {limit:?} and was killed"),
+                SHIPPED_PAST_ITS_DEADLINE,
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    shipped_answer(
+        status,
+        &std::fs::read(&stdout_path)?,
+        &std::fs::read(&stderr_path)?,
+        &answer,
+    )
+}
+
+/// The exit status [`run_jq_shipped_within`] answers for a child it killed at its deadline.
+const SHIPPED_PAST_ITS_DEADLINE: i32 = -4;
+
+/// [`run_jq_shipped`]'s child, not yet started: the directory holding its request (dropped, it is
+/// removed), the command, and the file the child writes its answer to.
+fn shipped_child(
+    args: &[&str],
+    input: Option<&str>,
+) -> Result<(tempfile::TempDir, Command, std::path::PathBuf)> {
     let dir = tempfile::tempdir()?;
     let answer = dir.path().join("answer.json");
     // In a file, not the environment: an input of a few hundred KB is past what one variable may
@@ -695,7 +762,8 @@ fn run_jq_shipped(args: &[&str], input: Option<&str>) -> Result<(String, String,
         })
         .to_string(),
     )?;
-    let output = Command::new(std::env::current_exe()?)
+    let mut child = Command::new(std::env::current_exe()?);
+    child
         .args([
             "shipped_evaluator_child",
             "--exact",
@@ -704,27 +772,36 @@ fn run_jq_shipped(args: &[&str], input: Option<&str>) -> Result<(String, String,
             "--quiet",
         ])
         .env(SHIPPED_REQUEST_ENV, &request)
-        .stdin(Stdio::null())
-        .output()?;
-    if !output.status.success() {
+        .stdin(Stdio::null());
+    Ok((dir, child, answer))
+}
+
+/// What [`shipped_child`] answered, from how it ended, what it wrote and its answer file.
+fn shipped_answer(
+    status: std::process::ExitStatus,
+    stdout: &[u8],
+    stderr: &[u8],
+    answer: &std::path::Path,
+) -> Result<(String, String, i32)> {
+    if !status.success() {
         // A signal, or a panic in the child: no answer was written.
         return Ok((
             String::new(),
             format!(
                 "the shipped evaluators' child ended with {:?}: {}{}",
-                output.status,
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
+                status,
+                String::from_utf8_lossy(stdout),
+                String::from_utf8_lossy(stderr)
             ),
-            output.status.code().map_or(-1, |_| -2),
+            status.code().map_or(-1, |_| -2),
         ));
     }
-    let answer: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&answer)?)?;
+    let answer: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(answer)?)?;
     // What the program wrote to stderr itself (`debug`, `stderr`), then the errors it was
     // refused with, which `succinctly jq` reports as each document's run ends.
     Ok((
         answer["stdout"].as_str().unwrap_or_default().to_string(),
-        String::from_utf8_lossy(&output.stderr).into_owned()
+        String::from_utf8_lossy(stderr).into_owned()
             + answer["stderr"].as_str().unwrap_or_default(),
         i32::try_from(answer["exit"].as_i64().unwrap_or(-3)).unwrap_or(-3),
     ))
