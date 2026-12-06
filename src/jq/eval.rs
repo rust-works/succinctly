@@ -28310,11 +28310,17 @@ pub(crate) fn by_key_scope<S: EvalSemantics>() -> Option<yq_read_only_context::G
 /// over `b: null`), as does an out-of-range array read (`.a[.a[5]]`), which yq auto-creates even
 /// read-only ([`yq_absent_key_read_is_empty`]). The target is evaluated as written: `.zz[.k]`
 /// still reads `.zz` as `null`. jq mode runs `each` with `sink` as it is.
+///
+/// Under `--eval-all` yq reads the key once over the whole document list, so a key that finds
+/// nothing in one document may find something in another (`ea '.a[.zz] = 9'` over `{a: [1, 2, 3]}`
+/// and `{a: [4, 5], zz: 0}` writes `9` at index `0` of both). Per document, the splat would write
+/// every element of the first, so there the key keeps its old reading, where a lookup that finds
+/// nothing is `null` and indexing an array with it raises rather than writing the wrong elements.
 pub(crate) fn each_yq_index_key<S: EvalSemantics, I, R>(
     sink: &mut dyn FnMut(I) -> Demand,
     each: impl FnOnce(&mut dyn FnMut(I) -> Demand) -> R,
 ) -> R {
-    if !S::READ_ONLY_ABSENT_KEY_IS_EMPTY {
+    if !S::READ_ONLY_ABSENT_KEY_IS_EMPTY || super::eval_generic::yq_documents_together() {
         return each(sink);
     }
     let previous = yq_read_only_context::active();
@@ -41173,9 +41179,14 @@ fn eval_index_expr<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Demand::Continue
     };
 
-    // #8439: yq reads the key read-only, so a key lookup that finds nothing is no key.
-    let flow = each_yq_index_key::<S, _, _>(&mut sink, |sink| {
-        eval_each::<W, S>(key, value.clone(), false, sink)
+    // #8439: yq reads the key read-only, so a key lookup that finds nothing is no key, over the
+    // context its target's read may have added a field to.
+    let created = crate::jq::eval_generic::yq_key_context_creating::<S, _>(target, &value);
+    let flow = each_yq_index_key::<S, _, _>(&mut sink, |sink| match &created {
+        Some(context) => eval_each_owned::<S>(key, context, false, Reentry::REBUILT, &mut |v| {
+            sink(Item::Owned(v))
+        }),
+        None => eval_each::<W, S>(key, value.clone(), false, sink),
     });
 
     // A per-key escape (`escape_with_prefix!` above) always parks its
@@ -84271,14 +84282,18 @@ fn resolve_target_for_pair<'a, S: EvalSemantics>(
 /// can tell whether a `?//` retry inside the key superseded a verdict its
 /// sink stashed ([`StashedVerdict::take`]).
 fn drive_index_key<S: EvalSemantics>(
+    target: &Expr,
     key: &Expr,
     value: &OwnedValue,
     trackable: bool,
     sink: &mut dyn FnMut(OwnedValue) -> Demand,
 ) -> Flow {
-    // #8439: read-only in yq, as the read's key is ([`each_yq_index_key`]).
-    each_yq_index_key::<S, _, _>(sink, |sink| {
-        eval_each_owned::<S>(key, value, false, Reentry::at_register(trackable), sink)
+    // #8439: read-only in yq, as the read's key is ([`each_yq_index_key`]), and over the context
+    // the target's read adds its field to (`crate::jq::eval_generic::yq_key_context_creating`).
+    let created = crate::jq::eval_generic::yq_owned_key_context_creating::<S>(target, value);
+    each_yq_index_key::<S, _, _>(sink, |sink| match &created {
+        Some(context) => eval_each_owned::<S>(key, context, false, Reentry::REBUILT, sink),
+        None => eval_each_owned::<S>(key, value, false, Reentry::at_register(trackable), sink),
     })
 }
 
@@ -84445,7 +84460,7 @@ fn resolve_index_expr_sink<'a, S: EvalSemantics>(
     // used to be stated twice here and there. The per-pair reservation
     // that used to sit alongside it is gone; nothing accumulates in
     // either resolver any more.
-    let key_flow = drive_index_key::<S>(key, value, trackable, &mut |k| {
+    let key_flow = drive_index_key::<S>(target, key, value, trackable, &mut |k| {
         // #3293: a re-invocation after a stop is a `?//` retry inside `key`;
         // it supersedes whatever the retried-past call decided.
         stash.begin();

@@ -8,14 +8,20 @@
 //! - yq reads a computed index key read-only (`traverseArrayOperator` evaluates it through
 //!   `ReadOnlyClone`), so a key lookup in it that finds nothing is no key, and a key with no
 //!   output splats the target: `.a[.zz]` is `1`, `2`, `3`, for reads, `=`, `|=`, `del`, `path`,
-//!   `key` and `parent`. A key that is there and `null` still raises.
+//!   `key` and `parent`. A key that is there and `null` still raises. The target is read first,
+//!   and a bare field target the context lacks is created there, so `.zz[.zz]` reads that `null`.
+//!   Under `--eval-all` yq reads the key over the whole document list, and the key keeps its old
+//!   reading.
 //!
 //! Every yq row was captured from yq v4.53.3 (Homebrew, `-o=json -I=0` unless noted), and the
 //! jq-mode rows from jq 1.7.1.
 
-use anyhow::Result;
+use std::io::Write;
 
-use crate::{run_jq_stdin_with_stderr, run_yq_stdin_with_stderr};
+use anyhow::Result;
+use tempfile::NamedTempFile;
+
+use crate::{run_jq_stdin_with_stderr, run_yq_files, run_yq_stdin_with_stderr};
 
 const DOC: &str = "a: [1, 2, 3]\nb: null\nm: {x: 1, y: 2}\nk: 1\ns: x\n";
 const NESTED: &str = "c: [[1, 2], [3]]\nm: {x: {p: 1}, y: {p: 2}}\nk: 0\n";
@@ -290,11 +296,136 @@ fn jq_mode_keeps_the_null_key_8439() -> Result<()> {
     Ok(())
 }
 
-/// Recorded divergence: yq's read of a missing key creates it in the document it reads, so a key
-/// that reads the very key its target just created finds `null` there (`.zz[.zz]` is `null`, and
-/// `.zz[.zz] = 1` writes `zz: {"null": 1}`). succinctly creates nothing on a read, so the key
-/// finds nothing and splats the absent target, which has no children.
+/// yq evaluates the target of `E[K]` before the key, and its read of a missing field creates the
+/// field in the mapping it reads, so a key that reads the field a bare target just created finds
+/// `null` there, and indexes by it.
 #[test]
-fn a_key_reading_its_own_absent_target_is_no_key_here_8439() -> Result<()> {
-    check(DOC, &[(".zz[.zz]", "")])
+fn a_key_reads_the_field_its_bare_target_creates_8439() -> Result<()> {
+    let doc = "a: 1\nx: {}\nl: [{}, {w: 2}]\nq: 5\n";
+    let with =
+        |tail: &str| format!("{{\"a\":1,\"x\":{{}},\"l\":[{{}},{{\"w\":2}}],\"q\":5{tail}}}\n");
+    check(
+        doc,
+        &[
+            (".zz[.zz]", "null\n"),
+            ("[.zz[.zz]] | length", "1\n"),
+            (".zz[.zz, .zz]", "null\nnull\n"),
+            (".zz[(.zz | key)]", "null\n"),
+            (".zz[length]", "null\n"),
+            (".zz[.zz] = 1", &with(",\"zz\":{\"null\":1}")),
+            (".zz[.zz] |= 1", &with(",\"zz\":{\"null\":1}")),
+            (".zz[.zz] += 1", &with(",\"zz\":{\"null\":1}")),
+            (".zz[(.zz | key)] = 1", &with(",\"zz\":{\"zz\":1}")),
+            (".b[.b] = 1", &with(",\"b\":{\"null\":1}")),
+            (
+                ".zz[length] = 1",
+                &with(",\"zz\":[null,null,null,null,null,1]"),
+            ),
+            (".x | (.w[.w] = 1)", "{\"w\":{\"null\":1}}\n"),
+            (
+                ".l[] |= (.w[.w] = 1)",
+                "{\"a\":1,\"x\":{},\"l\":[{\"w\":{\"null\":1}},{\"w\":2}],\"q\":5}\n",
+            ),
+            ("del(.zz[.zz])", &with("")),
+            (".a[.a] = 1", &with("")),
+            // A target that is not one bare field step creates nothing the key can read.
+            (".x.w[.x.w]", ""),
+            (".zz.q[.zz]", ""),
+            (".zz[.yy]", ""),
+            (".q[.zz]", ""),
+        ],
+    )?;
+    for root in ["null\n", "~\n"] {
+        check(
+            root,
+            &[
+                (".zz[.zz]", "null\n"),
+                (".zz[.zz] = 1", "{\"zz\":{\"null\":1}}\n"),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Under `--eval-all` yq reads the key once over the whole document list (`.a[.zz] = 9` over these
+/// two files is `[9,2,3]` and `[9,5]`), where the per-document splat would write every element of
+/// the first. There a key that finds nothing keeps its old reading, `null`, and indexing an array
+/// with it raises rather than writing the wrong elements (`docs/compliance/yq/limitations.md`).
+/// The collects match yq, whose key there is read per document.
+#[test]
+fn an_index_key_under_eval_all_refuses_rather_than_splatting_8439() -> Result<()> {
+    let files = ["a: [1, 2, 3]\nk: 1\n", "a: [4, 5]\nzz: 0\n"]
+        .iter()
+        .map(|text| {
+            let mut file = NamedTempFile::new()?;
+            write!(file, "{text}")?;
+            Ok(file)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let paths: Vec<&std::path::Path> = files.iter().map(NamedTempFile::path).collect();
+    let args = ["--eval-all", "-o=json", "-I=0"];
+    for filter in [
+        ".a[.zz] = 9",
+        ".a[.k] = 9",
+        ".a[.zz]",
+        ".a[.k] |= . + 1",
+        "del(.a[.zz])",
+    ] {
+        let (stdout, stderr, code) = run_yq_files(filter, &paths, &args)?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            ("", "Error: Cannot index array with null\n", 1),
+            "{filter}"
+        );
+    }
+    for (filter, out) in [
+        ("[.a[.zz]]", "[1,2,3,4]\n"),
+        (
+            "[.a[.zz] | path]",
+            "[[\"a\",0],[\"a\",1],[\"a\",2],[\"a\",0]]\n",
+        ),
+        ("[.a[.zz] | key]", "[0,1,2,0]\n"),
+    ] {
+        let (stdout, stderr, code) = run_yq_files(filter, &paths, &args)?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (out, "", 0),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
+
+/// A position read after a slice is one step per element, not a copy of the sliced sequence per
+/// element: at 20000 elements every shape here takes about a second on a debug build, and the
+/// bound leaves a wide margin for a loaded machine.
+#[test]
+fn a_position_read_after_a_slice_is_linear_8439() -> Result<()> {
+    let n: usize = 20_000;
+    let doc: String = std::iter::once("a:\n".to_string())
+        .chain((0..n).map(|i| format!("  - {{id: {i}, v: [1, 2]}}\n")))
+        .collect();
+    let mut file = NamedTempFile::new()?;
+    write!(file, "{doc}")?;
+    for filter in [
+        ".a[1:][] | (parent | length)",
+        ".a[1:][] | [parent | length]",
+        ".a[1:][] | select((parent | length) > 0) | .id",
+        ".a[1:][] | .id | (parent | length)",
+        ".a | .[1:] | .[] | (parent | length)",
+    ] {
+        let started = std::time::Instant::now();
+        let (stdout, stderr, code) = run_yq_files(filter, &[file.path()], &["-o=json", "-I=0"])?;
+        let elapsed = started.elapsed();
+        assert_eq!(
+            (stdout.lines().count(), code),
+            (n - 1, 0),
+            "{filter}: {stderr}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(30),
+            "{filter} took {elapsed:?}"
+        );
+    }
+    Ok(())
 }

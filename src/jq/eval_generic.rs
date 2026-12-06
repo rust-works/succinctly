@@ -34089,9 +34089,16 @@ fn eval_index_expr<S: EvalSemantics, V: DocumentValue>(
         Demand::Continue
     };
 
-    // #8439: yq reads the key read-only, so a key lookup that finds nothing is no key.
-    let flow = crate::jq::eval::each_yq_index_key::<S, _, _>(&mut sink, |sink| {
-        eval_each_generic::<S, V>(key, value.clone(), false, cursor, &mut |item| sink(item))
+    // #8439: yq reads the key read-only, so a key lookup that finds nothing is no key, over the
+    // context its target's read may have added a field to.
+    let created = yq_key_context_creating::<S, V>(target, &value);
+    let flow = crate::jq::eval::each_yq_index_key::<S, _, _>(&mut sink, |sink| match &created {
+        Some(context) => eval_each_owned::<S>(key, context, false, Reentry::REBUILT, &mut |v| {
+            sink(GenericItem::Owned(v))
+        }),
+        None => {
+            eval_each_generic::<S, V>(key, value.clone(), false, cursor, &mut |item| sink(item))
+        }
     });
 
     // A per-key escape (`escape_generic!`/`ensure_owned!` above) always
@@ -35982,7 +35989,7 @@ fn collect_tostream_generic<S: EvalSemantics, V: DocumentValue>(
             empty_fields_tail_gap_ok(&fields, Some(cursor))?;
             events.push(leaf(
                 current_path,
-                OwnedValue::Object(indexmap::IndexMap::new().into()),
+                OwnedValue::Object(IndexMap::new().into()),
             ));
             return Ok(());
         }
@@ -41669,9 +41676,19 @@ fn path_context_step_computed_index<S: EvalSemantics, V: DocumentValue>(
         }
         Demand::Continue
     };
+    let created = match &pos.node {
+        PathNode::At(c) => yq_key_context_creating::<S, V>(target, &c.value()),
+        PathNode::Owned(v) => yq_owned_key_context_creating::<S>(target, v),
+        PathNode::Absent => None,
+    };
     let components_flow =
-        crate::jq::eval::each_yq_index_key::<S, _, _>(&mut on_component, |sink| {
-            path_context_component_flow::<S, V>(key, pos, sink)
+        crate::jq::eval::each_yq_index_key::<S, _, _>(&mut on_component, |sink| match &created {
+            // A `key`/`path` in the key is this position's constant, as on the other route.
+            Some(context) => match path_context_resolve_at_pos::<S, V>(key, pos) {
+                Ok(key) => eval_each_owned::<S>(&key, context, false, Reentry::REBUILT, sink),
+                Err(e) => Flow::Escaped(Control::Error(e)),
+            },
+            None => path_context_component_flow::<S, V>(key, pos, sink),
         });
     if let Some(control) = walk_error.take(&components_flow, key_direct_retry) {
         return Err(control);
@@ -41708,6 +41725,74 @@ fn path_context_step_computed_index<S: EvalSemantics, V: DocumentValue>(
             stepped.map_err(|c| path_context_component_escape::<S, V>(out, produced_from, c))
         }
         None => Ok(()),
+    }
+}
+
+/// The context a yq index key reads when its target is a bare field the context lacks (#8439):
+/// that context with the field added as `null`, or `None` to read the context as it is.
+///
+/// yq evaluates the target of `E[K]` first, and its read of a missing key creates the key in the
+/// mapping it reads, as a `null` node at the end; the read-only key then reads that mapping. So
+/// over `a: 1`, `.zz[.zz]` is `null` (the key is that `null`), `.zz[.zz] = 1` writes
+/// `zz: {"null": 1}`, `.zz[(.zz | key)] = 1` writes `zz: {"zz": 1}` and `.zz[length] = 1` counts
+/// two keys, where every other absent key a key reads is no key ([`crate::jq::eval::each_yq_index_key`]).
+/// A `null` context becomes the mapping the read creates (`null | .zz[.zz] = 1` is
+/// `{"zz": {"null": 1}}`).
+/// Only a bare field step does this: `.zz.q[.zz]` and `.x.w[.x.w]` read the key as it is, as in yq.
+/// jq mode reads every key as it is.
+pub(crate) fn yq_key_context_creating<S: EvalSemantics, V: DocumentValue>(
+    target: &Expr,
+    value: &V,
+) -> Option<OwnedValue> {
+    let name = yq_created_field_name::<S>(target)?;
+    if value.is_null() {
+        return with_created_field(OwnedValue::Object(IndexMap::new().into()), name);
+    }
+    let fields = value.as_object()?;
+    if !matches!(
+        crate::jq::key_index::find_cursor_memoized(&fields, name),
+        Ok(None)
+    ) {
+        return None;
+    }
+    with_created_field(to_owned::<S, V>(value).ok()?, name)
+}
+
+/// [`yq_key_context_creating`] over a context already owned.
+pub(crate) fn yq_owned_key_context_creating<S: EvalSemantics>(
+    target: &Expr,
+    value: &OwnedValue,
+) -> Option<OwnedValue> {
+    let name = yq_created_field_name::<S>(target)?;
+    match value {
+        OwnedValue::Object(map) if map.get(name).is_none() => {
+            with_created_field(value.clone(), name)
+        }
+        OwnedValue::Null => with_created_field(OwnedValue::Object(IndexMap::new().into()), name),
+        _ => None,
+    }
+}
+
+/// The field a yq index target is a bare step of, whose read creates it ([`yq_key_context_creating`]).
+fn yq_created_field_name<S: EvalSemantics>(target: &Expr) -> Option<&str> {
+    // Under `--eval-all` the key keeps its old reading ([`crate::jq::eval::each_yq_index_key`]).
+    if S::TAG != EvalTag::Yq || yq_documents_together() {
+        return None;
+    }
+    match strip_parens(target) {
+        Expr::Field(name) => Some(name.as_str()),
+        _ => None,
+    }
+}
+
+/// `value`, an object, with `name` added at its end as `null`.
+fn with_created_field(mut value: OwnedValue, name: &str) -> Option<OwnedValue> {
+    match &mut value {
+        OwnedValue::Object(map) => {
+            map.insert(name.to_string(), OwnedValue::Null);
+            Some(value)
+        }
+        _ => None,
     }
 }
 
@@ -45020,8 +45105,12 @@ fn path_context_absent_rest_route(rest: &[Expr]) -> Option<AbsentRestRoute> {
 /// divergence is #2435's, recorded in `docs/compliance/yq/limitations.md`,
 /// and this route reproduces succinctly's side of it rather than changing
 /// it.
+///
+/// `base_cache` holds the last base decoded and its value: a caller that asks for many positions
+/// under one base (the elements of a slice, #8439) decodes it once.
 fn path_context_absent_identity<V: DocumentValue, S: EvalSemantics>(
     pos: &PathContextPos<V>,
+    base_cache: &mut Option<(V::Cursor, Rc<OwnedValue>)>,
 ) -> Result<OwnedIdentity<V>, EvalError> {
     // A position becomes absent by stepping off a real node, and the walk
     // roots itself at one (`path_context_root`), so the ancestor chain
@@ -45058,7 +45147,14 @@ fn path_context_absent_identity<V: DocumentValue, S: EvalSemantics>(
         }
         return Ok(id);
     };
-    let mut parent = Rc::new(to_owned_cursor::<S, _>(&base)?);
+    let mut parent = match base_cache {
+        Some((cached, value)) if cached.same_node(&base) => Rc::clone(value),
+        _ => {
+            let value = Rc::new(to_owned_cursor::<S, _>(&base)?);
+            *base_cache = Some((base, Rc::clone(&value)));
+            value
+        }
+    };
     let mut id = OwnedIdentity::kept(base);
     for (i, link) in below.iter().enumerate() {
         id = id.child(&parent, link.component.clone());
@@ -45762,6 +45858,10 @@ fn try_path_context_absent_sink<S: EvalSemantics, V: DocumentValue>(
     // materialize the node instead of re-rooting the document eagerly.
     let rest_is_cursor_native = !path_context_needs_owned_position(rest);
     let mut downstream_flow = None;
+    // #8439: the deepest live ancestor of the positions a fan-out reaches is mostly one node (`.a`
+    // under `.a[1:][]`), so its owned value is decoded once and shared, not once per position:
+    // that decode is the size of the node, and per position it made the route quadratic.
+    let mut base_cache: Option<(V::Cursor, Rc<OwnedValue>)> = None;
     let stepped = path_context_step_pipe_each::<S, V>(head, &root_pos, &mut |pos| {
         let flow = match &pos.node {
             PathNode::At(c) if rest_is_cursor_native => eval_each_pipe_generic::<S, V>(
@@ -45811,7 +45911,7 @@ fn try_path_context_absent_sink<S: EvalSemantics, V: DocumentValue>(
                         }
                     }
                     AbsentRestRoute::OwnedIdentity => {
-                        match path_context_absent_identity::<V, S>(&pos) {
+                        match path_context_absent_identity::<V, S>(&pos, &mut base_cache) {
                             Ok(id) => eval_owned_identity_pipe::<S, V>(
                                 rest,
                                 Cow::Owned(owned),

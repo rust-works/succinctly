@@ -67080,9 +67080,10 @@ fn test_yq_boolean_null_index_into_an_absent_container_4087() -> Result<()> {
 /// #4087 review: a computed key whose source field is *absent* (`.a[.b]`) is not a `null` key.
 /// Since #8439 the key is read read-only, as yq reads it, so it is no key and the index splats its
 /// target: `.a[.b]` over an absent `a` is nothing and `.x[.b]` over `x: {y: 1}` is `1`, as in yq.
-/// The write `.a[.b] = 1` is the #4139 residual: yq creates the absent container (`a: []`), and
-/// here the document is unchanged (it wrote `a: {null: 1}` before #8439); recorded in
-/// `limitations.md`, pinned here as the current behaviour.
+/// The write `.a[.b] = 1` is an unfixed residual of #4139, not a permitted divergence: yq creates
+/// the absent container (`a: []`), and here the document is unchanged, so yq's write is lost (it
+/// wrote `a: {null: 1}` before #8439). Recorded in `limitations.md`; this pins the current
+/// behaviour so a fix of the residual updates it.
 #[test]
 fn test_yq_computed_null_key_from_an_absent_field_is_a_known_residual_4087() -> Result<()> {
     let doc = "1: y\n";
