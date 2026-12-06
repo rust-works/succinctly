@@ -64,9 +64,10 @@ fn last_of_a_sharing_foreach_answers_at_depth_8429() -> Result<()> {
     ])
 }
 
-/// What `last` answers is unchanged: its last value whatever its type (a `null`, an empty array
-/// and an object among them), the error after the last value, a `break`, and the value itself
-/// rather than a copy (`==` finds a NaN-holding value identical to its source before it compares
+/// What `last` answers is unchanged: its last value whatever its type (a `null`, an empty array,
+/// an object and a `[null]` shaped like the box it is held in among them), the error after the last
+/// value with and without `?`, a `break`, `last` inside `path`, and the value itself rather than a
+/// copy (`==` finds a NaN-holding value identical to its source before it compares
 /// the NaN). `last(empty)` is left out: succinctly answers nothing there, as jq 1.8 does, where
 /// 1.7.1 answers `null` (the `man-last-empty` ledger entry, #7518).
 #[test]
@@ -102,6 +103,26 @@ fn last_answers_as_jq_does_8429() -> Result<()> {
             0,
         ),
         ("try last(1, error(\"x\")) catch .", "", "\"x\"\n", "", 0),
+        ("[last(1, error(\"x\"))?]", "", "[]\n", "", 0),
+        // A last value that looks like the box `last` holds it in.
+        ("[last(1, [null])]", "", "[[null]]\n", "", 0),
+        ("[last([null])]", "", "[[null]]\n", "", 0),
+        // `last` in a path expression: the empty path over `null`, a refusal over an array.
+        ("path(last(range(3) as $i | .[$i]))", "", "[]\n", "", 0),
+        (
+            "[1,2,3] | path(last(range(3) as $i | .[$i]))",
+            "",
+            "",
+            "jq: error (at <unknown>): Invalid path expression with result 3\n",
+            5,
+        ),
+        (
+            "[1,2,3] | try path(last(range(3) as $i | .[$i])) catch .",
+            "",
+            "\"Invalid path expression with result 3\"\n",
+            "",
+            0,
+        ),
         ("last(label $f | 1, 2, break $f, 3)", "", "2\n", "", 0),
         ("[nan] | last(1, .) == .", "", "true\n", "", 0),
         ("{\"a\":[nan]} | last(1, .a) == .a", "", "true\n", "", 0),

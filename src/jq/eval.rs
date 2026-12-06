@@ -98976,17 +98976,8 @@ fn eval_last_expr<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // #8429: the `reduce` first, and its accumulator unboxed here, as
         // `eval_first_or_last_generic` does: the closing `.[]?` as a pipe stage met the owned
         // `[v]` in `eval_owned_pipe`, which wrote it out through the re-index bridge, so a `v`
-        // whose subtrees share storage was spelled out at its full size. `owned_children` is
-        // `.[]?`'s answer on an owned value; a borrowed one still runs the stage, and its one
-        // value is answered as a collection of one.
-        return match eval_single::<W, S>(&reduce, value, optional) {
-            QueryResult::Owned(boxed) => owned_vec_to_result(owned_children(&boxed)),
-            QueryResult::One(v) => match eval_single::<W, S>(&last_unbox(), v, optional) {
-                QueryResult::ManyOwned(vs) => owned_vec_to_result(vs),
-                other => other,
-            },
-            other => other,
-        };
+        // whose subtrees share storage was spelled out at its full size.
+        return last_unbox_result::<W, S>(eval_single::<W, S>(&reduce, value, optional), optional);
     }
     let result = eval_single::<W, S>(expr, value, optional);
     match result.materialize_cursor() {
@@ -99013,6 +99004,39 @@ fn eval_last_expr<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         QueryResult::Partial(_, Control::Error(e)) => QueryResult::Error(e),
         QueryResult::Partial(_, Control::Break(label)) => QueryResult::Break(label),
         QueryResult::Partial(_, Control::Halt(code)) => QueryResult::Halt(code),
+    }
+}
+
+/// [`last_unbox`] over every value of `result`, the answer of [`last_reduce`]'s fold (#8429): an
+/// owned value is unboxed in place with `owned_children` (`.[]?`'s answer on one), and every other
+/// value shape runs the stage, as `eval_first_or_last_generic`'s fallback does, so no shape hands
+/// back the unopened `[v]`. The fold has a literal `null` seed and so one fork, which answers
+/// `Owned` or a control today; the other shapes are a guard. `None` and a bare control pass
+/// through.
+fn last_unbox_result<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    result: QueryResult<'_, W>,
+    optional: bool,
+) -> QueryResult<'_, W> {
+    let children = |boxes: &[OwnedValue]| boxes.iter().flat_map(owned_children).collect::<Vec<_>>();
+    match result.materialize_cursor() {
+        QueryResult::Owned(boxed) => owned_vec_to_result(owned_children(&boxed)),
+        QueryResult::ManyOwned(boxes) => owned_vec_to_result(children(&boxes)),
+        QueryResult::Partial(boxes, control) => partial(children(&boxes), control),
+        // A collection of one is answered as its one value.
+        QueryResult::One(v) => match eval_single::<W, S>(&last_unbox(), v, optional) {
+            QueryResult::ManyOwned(vs) => owned_vec_to_result(vs),
+            QueryResult::Many(mut vs) if vs.len() == 1 => QueryResult::One(vs.remove(0)),
+            other => other,
+        },
+        QueryResult::Many(boxes) => match promote_borrowed::<W, S>(boxes) {
+            Ok(boxes) => owned_vec_to_result(children(&boxes)),
+            Err((boxes, e)) => partial(children(&boxes), Control::Error(e)),
+        },
+        QueryResult::OneCursor(_) => unreachable!("materialize_cursor answers One"),
+        other @ (QueryResult::None
+        | QueryResult::Error(_)
+        | QueryResult::Break(_)
+        | QueryResult::Halt(_)) => other,
     }
 }
 
@@ -190040,6 +190064,65 @@ mod never_identical_tests_5176 {
                 "{source} keeps the collecting route"
             );
         }
+    }
+
+    /// #8429: every value shape of the fold's answer is unboxed, not only `Owned`; `None` and a
+    /// bare control pass through.
+    #[test]
+    fn every_shape_of_the_folds_answer_is_unboxed_8429() {
+        type R = QueryResult<'static, Vec<u64>>;
+        let unbox = |result: R| last_unbox_result::<Vec<u64>, JqSemantics>(result, false);
+        let boxed = |v: i64| OwnedValue::array_from(vec![OwnedValue::Int(v)]);
+        assert!(matches!(
+            unbox(R::Owned(boxed(1))),
+            R::Owned(OwnedValue::Int(1))
+        ));
+        assert!(matches!(unbox(R::Owned(OwnedValue::Null)), R::None));
+        assert!(matches!(
+            unbox(R::ManyOwned(vec![boxed(1), boxed(2)])),
+            R::ManyOwned(vs) if vs == [OwnedValue::Int(1), OwnedValue::Int(2)]
+        ));
+        assert!(matches!(
+            unbox(R::Partial(vec![boxed(3)], Control::Error(EvalError::new("x")))),
+            R::Partial(vs, Control::Error(_)) if vs == [OwnedValue::Int(3)]
+        ));
+        assert!(matches!(
+            unbox(R::Partial(vec![OwnedValue::Null], Control::Break("l".into()))),
+            R::Break(label) if label == "l"
+        ));
+        assert!(matches!(unbox(R::None), R::None));
+        assert!(matches!(unbox(R::Error(EvalError::new("x"))), R::Error(_)));
+        assert!(matches!(unbox(R::Halt(2)), R::Halt(2)));
+    }
+
+    /// #8429: a borrowed answer, one box or several, is unboxed too.
+    #[test]
+    fn a_borrowed_answer_of_the_fold_is_unboxed_8429() {
+        let json = b"[[1],[2]]";
+        let index = crate::json::JsonIndex::build(json);
+        let cursor = index.root(json);
+        let one = |source: &str| {
+            match eval_single::<Vec<u64>, JqSemantics>(
+                &crate::jq::parse(source).unwrap(),
+                cursor.value(),
+                false,
+            )
+            .materialize_cursor()
+            {
+                QueryResult::One(v) => v,
+                other => panic!("{source}: {other:?}"), // patchcov: coverage tolerate-line reason="unreachable in a passing suite: reports a failed test invariant (#8429)"
+            }
+        };
+        let unbox = |result| last_unbox_result::<Vec<u64>, JqSemantics>(result, false);
+        let value = |v: &StandardJson<'_, Vec<u64>>| to_owned::<JqSemantics, _>(v).unwrap();
+        match unbox(QueryResult::One(one(".[0]"))).materialize_cursor() {
+            QueryResult::One(v) => assert_eq!(value(&v), OwnedValue::Int(1)),
+            other => panic!("{other:?}"), // patchcov: coverage tolerate-line reason="unreachable in a passing suite: reports a failed test invariant (#8429)"
+        }
+        assert!(matches!(
+            unbox(QueryResult::Many(vec![one(".[0]"), one(".[1]")])),
+            QueryResult::ManyOwned(vs) if vs == [OwnedValue::Int(1), OwnedValue::Int(2)]
+        ));
     }
 }
 
