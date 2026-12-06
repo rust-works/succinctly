@@ -35082,8 +35082,27 @@ fn document_array_window<S: EvalSemantics, V: DocumentValue>(
         return Some(convert(&cursors[range])?.into());
     }
     let whole = crate::jq::value::ArrayVec::from(convert(&cursors)?);
-    memo::keep_whole(elements, &whole);
+    memo::keep_whole(elements, &whole, array_text_bytes(&cursors));
     Some(whole.slice(range))
+}
+
+/// About how many bytes of document text the elements at `cursors` span (#8451): from the
+/// first's position to the last's, plus the last's share of that. It weighs an array kept whole
+/// by what it holds, which the element count alone does not: an element is an integer or an
+/// object of 1,000 fields. 0 where a position is unknown, which only weighs the array as light.
+fn array_text_bytes<C: DocumentCursor>(cursors: &[C]) -> usize {
+    match (cursors.first(), cursors.last()) {
+        (Some(first), Some(last)) if cursors.len() > 1 => {
+            match (first.text_position(), last.text_position()) {
+                (Some(from), Some(to)) if to > from => {
+                    let span = to - from;
+                    span.saturating_add(span / (cursors.len() - 1))
+                }
+                _ => 0,
+            }
+        }
+        _ => 0,
+    }
 }
 
 /// The owned elements of `elements[start:end]` (#4287), converted in order so

@@ -80,13 +80,14 @@ fn a_loop_over_several_arrays_keeps_no_tail_alive_8443() -> Result<()> {
     Ok(())
 }
 
-/// A document of many arrays each sliced once holds one array read whole at a time, as it did
-/// before #8443: an array read whole and never sliced again is let go when the next one is read.
+/// A document of many arrays each sliced in turn holds one array read whole at a time, as it did
+/// before #8443: an array read whole is let go when the next one is read, however often it was
+/// sliced meanwhile.
 /// Pinned against a control whose narrow slices read no array whole, with a margin far below the
 /// 16 arrays a cache keeping every array read would hold (about 40 MiB in a debug build here).
 #[test]
 #[cfg(unix)]
-fn arrays_each_sliced_once_are_not_all_held_8443() -> Result<()> {
+fn arrays_sliced_in_turn_are_not_all_held_8443() -> Result<()> {
     const MARGIN: u64 = 16 << 20;
     let dir = tempfile::tempdir()?;
     let input = dir.path().join("arrays.json");
@@ -110,13 +111,24 @@ fn arrays_each_sliced_once_are_not_all_held_8443() -> Result<()> {
         Ok(peak)
     };
     let control = peak("[.[] | .[1:2] | map(.id) | add] | add")?;
-    let program = "[.[] | .[1:] | map(.id) | add] | add";
-    let held = peak(program)?;
-    assert!(
-        held < control + MARGIN,
-        "{program} peaked at {} MiB, the control at {} MiB",
-        held >> 20,
-        control >> 20
-    );
+    // Sliced once each; sliced twice each before moving on, which is no loop over several
+    // arrays (the #8451 review: pinning every array a slice was served from held all sixteen of
+    // a 59 MB document, 223 MB against 104); and a loop over sixteen of them, which keeps them
+    // only while they weigh at most twice the largest in document bytes (the elements alone,
+    // 2,000 each, were within the budget). In a release build the last two peaked at 73 MB and
+    // 71 MB against the control's 31 MB before the review's fix, and at 36 MB and 41 MB after.
+    for program in [
+        "[.[] | .[1:] | map(.id) | add] | add",
+        "[.[] | (.[1:] as $t | $t[:1] | length), (.[2:] as $t | $t[:1] | length)] | add",
+        "[range(0;2) as $i | .[range(0;16)] | .[$i:] as $t | $t[:1] | length] | add",
+    ] {
+        let held = peak(program)?;
+        assert!(
+            held < control + MARGIN,
+            "{program} peaked at {} MiB, the control at {} MiB",
+            held >> 20,
+            control >> 20
+        );
+    }
     Ok(())
 }

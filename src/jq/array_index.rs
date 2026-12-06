@@ -1119,11 +1119,12 @@ pub(crate) mod memo {
     }
 
     /// An array read whole for its slices (#8432): the head id of its elements' list, the value,
-    /// and whether it has proved to be read again: a slice served from it since it was kept, or
+    /// the bytes of document text it was read from, and whether it has proved to be read again:
     /// kept again after being let go (#8443).
     struct Kept {
         head: usize,
         items: ArrayVec,
+        bytes: usize,
         again: bool,
     }
 
@@ -1133,20 +1134,27 @@ pub(crate) mod memo {
     /// The most head ids [`keep_whole`] remembers of arrays it let go (#8443).
     const GHOSTS: usize = 2 * WHOLE_ARRAYS;
 
-    /// The least [`whole_budget`] allows.
-    const WHOLE_FLOOR: usize = 1 << 16;
+    /// The least [`whole_budget`] allows, in elements and in bytes of document text.
+    const WHOLE_FLOOR: (usize, usize) = (1 << 16, 1 << 20);
 
-    /// The elements the arrays kept whole may hold between them (#8443), when the longest of them
-    /// is `longest` elements: twice the longest, so what is held stays within a small multiple of
-    /// what one array read whole holds, and at least [`WHOLE_FLOOR`], so a loop over a few arrays
-    /// of modest length keeps them all.
-    fn whole_budget(longest: usize) -> usize {
-        longest.saturating_mul(2).max(WHOLE_FLOOR)
+    /// What the arrays kept whole may hold between them (#8443), in elements and in bytes of
+    /// document text, when the largest of them holds `largest`: twice the largest, so what is
+    /// held stays within a small multiple of what one array read whole holds, and at least
+    /// [`WHOLE_FLOOR`], so a loop over a few arrays of modest size keeps them all. Bytes as well
+    /// as elements, because sixteen arrays of 64 objects of 1,000 fields each are 1,024 elements
+    /// and 59 MB (the #8451 review).
+    fn whole_budget(largest: (usize, usize)) -> (usize, usize) {
+        (
+            largest.0.saturating_mul(2).max(WHOLE_FLOOR.0),
+            largest.1.saturating_mul(2).max(WHOLE_FLOOR.1),
+        )
     }
 
     /// The array whose elements are the list `elements`, read whole by [`keep_whole`] since the
-    /// document's scope opened (#8432), or `None`. A hit makes the array the most recently used,
-    /// and one that has proved to be read again.
+    /// document's scope opened (#8432), or `None`. A hit makes the array the most recently used.
+    /// It does not prove the array is read again: slicing one array twice before moving on
+    /// (`.[] | .[1:], .[2:]`) is not a loop over several, and pinning every such array held all
+    /// sixteen of a 59 MB document at once (223 MB against 104, the #8451 review).
     ///
     /// The scope is the document's evaluation, so the value lives no longer than the document it
     /// was read from.
@@ -1156,8 +1164,7 @@ pub(crate) mod memo {
             let mut m = m.borrow_mut();
             let kept = &mut m.as_mut().filter(|s| s.document == document)?.whole;
             let at = kept.iter().position(|k| k.head == id)?;
-            let mut hit = kept.remove(at);
-            hit.again = true;
+            let hit = kept.remove(at);
             let items = hit.items.clone();
             kept.push(hit);
             Some(items)
@@ -1167,14 +1174,14 @@ pub(crate) mod memo {
     /// Keep `items`, the array whose elements are the list `elements`, for [`whole`] to hand
     /// back, as the most recently used (#8443).
     ///
-    /// An array read whole once and never sliced again is let go when the next one is kept, so a
-    /// document of many arrays each sliced once holds one at a time, as before #8443. One that has
-    /// proved to be read again -- a slice was served from it, or it is kept again after being let
-    /// go, which is a loop that slices several arrays in turn -- stays while at most
-    /// [`WHOLE_ARRAYS`] arrays are kept and they hold at most [`whole_budget`] elements, the
-    /// least recently used let go first. The array just kept always stays. Nothing is kept
-    /// outside a scope for the list's document, or for a list with no identity.
-    pub(crate) fn keep_whole<E: DocumentElements>(elements: &E, items: &ArrayVec) {
+    /// An array read whole once is let go when the next one is kept, so a document of many arrays
+    /// each sliced (once or more) in turn holds one at a time, as before #8443. One that has
+    /// proved to be read again -- kept again after being let go, which is a loop that slices
+    /// several arrays in turn -- stays while at most [`WHOLE_ARRAYS`] arrays are kept and they
+    /// hold at most [`whole_budget`], the least recently used let go first. The array just kept
+    /// always stays. Nothing is kept outside a scope for the list's document, or for a list with
+    /// no identity. `bytes` is the document text `items` was read from.
+    pub(crate) fn keep_whole<E: DocumentElements>(elements: &E, items: &ArrayVec, bytes: usize) {
         let Some((id, document)) = elements.head_id() else {
             return;
         };
@@ -1207,12 +1214,24 @@ pub(crate) mod memo {
             kept.push(Kept {
                 head: id,
                 items: items.clone(),
+                bytes,
                 again,
             });
             loop {
-                let held: usize = kept.iter().map(|k| k.items.len()).sum();
-                let longest = kept.iter().map(|k| k.items.len()).max().unwrap_or(0);
-                if kept.len() == 1 || (kept.len() <= WHOLE_ARRAYS && held <= whole_budget(longest))
+                let size = |k: &Kept| (k.items.len(), k.bytes);
+                let held = kept
+                    .iter()
+                    .map(size)
+                    .fold((0_usize, 0_usize), |(e, b), (ke, kb)| {
+                        (e + ke, b.saturating_add(kb))
+                    });
+                let largest = kept
+                    .iter()
+                    .map(size)
+                    .fold((0, 0), |(e, b), (ke, kb)| (e.max(ke), b.max(kb)));
+                let budget = whole_budget(largest);
+                if kept.len() == 1
+                    || (kept.len() <= WHOLE_ARRAYS && held.0 <= budget.0 && held.1 <= budget.1)
                 {
                     break;
                 }
@@ -1591,6 +1610,7 @@ pub(crate) mod memo {
     pub(crate) fn keep_whole<E: DocumentElements>(
         _elements: &E,
         _items: &crate::jq::value::ArrayVec,
+        _bytes: usize,
     ) {
     }
 
