@@ -326,3 +326,50 @@ fn an_unread_bind_is_answered_as_its_body_8433() -> Result<()> {
         ("[1,2]", ". as [$x] | [$x]", "[1]\n", "", 0),
     ])
 }
+
+/// #8433: `$__prog_args` is no variable jq 1.7.1 defines, so behind an unread bind it is still a
+/// compile error (exit 3), never answered as a body that reads nothing. On the plain route only:
+/// the error echoes the program, so the routes [`check`] adds a `def` to would change its text.
+#[test]
+fn an_undefined_special_variable_behind_a_bind_is_a_compile_error_8433() -> Result<()> {
+    let rows: &[Row<'_>] = &[
+        (
+            ". as $x | [$__prog_args]",
+            "{\"a\":1}",
+            "",
+            "jq: error: $__prog_args is not defined at <top-level>, line 1:\n. as $x | [$__prog_args]           \njq: 1 compile error\n",
+            3,
+        ),
+        (
+            "{\"a\":1} | . as $x | [$__prog_args]",
+            "",
+            "",
+            "jq: error: $__prog_args is not defined at <top-level>, line 1:\n{\"a\":1} | . as $x | [$__prog_args]                     \njq: 1 compile error\n",
+            3,
+        ),
+    ];
+    for &(program, stdin, want_out, want_err, want_code) in rows {
+        let (output, code) = spawn_with_signal_retry(
+            || {
+                let mut command = Command::new(succinctly_bin());
+                command.args(["jq", "-c"]);
+                if stdin.is_empty() {
+                    command.arg("-n");
+                }
+                command.arg(program);
+                command
+            },
+            (!stdin.is_empty()).then_some(stdin.as_bytes()),
+        )?;
+        assert_eq!(
+            (
+                String::from_utf8(output.stdout)?.as_str(),
+                String::from_utf8(output.stderr)?.as_str(),
+                code
+            ),
+            (want_out, want_err, want_code),
+            "{program}"
+        );
+    }
+    Ok(())
+}
