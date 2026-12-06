@@ -3,8 +3,8 @@
 //!
 //! The parser used to keep such a bound as a runtime expression, which made the slice a dynamic
 //! path target. A program holding one anywhere then ran on the path-mode interpreter instead of
-//! the shipped route: it materialized its document first (+18.5% instructions on a 1 MB
-//! document for `([1,2,3] | .[null:2] = []) as $q | ...`, #8413's gate), and refused succinctly's
+//! the shipped route: it materialized its document first (+19.5% instructions on a 1 MB
+//! document for `([1,2,3] | .[null:2] = []) as $q | ...`, #8424's gate), and refused succinctly's
 //! extensions, as the interpreter does.
 //!
 //! The rows run on the call machine, the plain route and the shipped evaluators (`i8310::check`).
