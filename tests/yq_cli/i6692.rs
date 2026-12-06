@@ -48,7 +48,8 @@ fn a_loop_over_a_moving_tail_in_yq_mode_keeps_its_answers_6692() -> Result<()> {
         ("[range(0;3) as $i | .[$i:][-1]]", "[40,40,40]\n", 0),
         ("[range(0;5) as $i | .[$i:][-3]?]", "", 1),
         ("[range(0;3) as $i | .[$i:][-9]]", "", 1),
-        ("[range(0;3) as $i | .[$i:] | first]", "[10,20,30]\n", 0),
+        // yq refuses a bare `first` after a pipe, `--jq-extensions` or not (#8444).
+        ("[range(0;3) as $i | .[$i:] | first]", "", 1),
         ("[range(0;4) as $i | first(.[$i:][0])]", "[]\n", 0),
     ] {
         let args = ["--jq-extensions", "-p", "json", "-o", "json", "-I0"];

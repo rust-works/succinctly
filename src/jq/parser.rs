@@ -821,6 +821,19 @@ fn yq_unary_minus(input: &str, owner: Option<YqMinusOwner>, position: usize) -> 
     ParseError::new(format!("'{name}' expects 2 args but there is 1"), position)
 }
 
+/// yq's refusal of a bare `first` with an operand before it (#8444). yq's `first` takes one
+/// argument (`firstOpType`, `operation.go`, v4.53.3), and its tree builder lets it take none only
+/// when the postfix stack is empty (`createExpressionTree`, `expression_parser.go`). Otherwise
+/// `first` pops the operand just before it, as a `-` with no left operand does ([`yq_unary_minus`]),
+/// and `owner` is the operator left one argument short: `.a | first` is `'|' expects 2 args but
+/// there is 1`. Where nothing stands before it (`first`, `[first]`, `select(first)`,
+/// `first | .a`) there is no owner and `first` is yq's own path step (#3551).
+#[cold]
+#[inline(never)]
+fn yq_bare_first_after_operand(input: &str, owner: YqMinusOwner, position: usize) -> ParseError {
+    yq_unary_minus(input, Some(owner), position)
+}
+
 /// One link of yq's right-folding arithmetic level ([`Parser::parse_yq_arithmetic`]).
 enum YqArithLink {
     Arith(ArithOp),
@@ -2709,7 +2722,8 @@ struct Parser<'a> {
     /// the one yq's tree builder is left short of when a `-` with no left operand turns up
     /// ([`yq_unary_minus`]). yq builds its tree from a postfix stack, so that `-` pops the operand
     /// just before it, and every enclosing operator one further left, until the outermost runs out.
-    /// `None` while no operand stands before the cursor: the `-` itself is short. A string
+    /// `None` while no operand stands before the cursor: the `-` itself is short. A bare `first`
+    /// is refused on the same owner, and only where there is one (#8444). A string
     /// interpolation is a separate parse in yq, so its slot starts from `None` again.
     ///
     /// Set only where it is `None` ([`Self::claim_yq_minus_owner`]), so the outermost claim stands.
@@ -8916,6 +8930,8 @@ impl<'a> Parser<'a> {
                 ]))));
             }
             Ok(Expr::FirstExpr(Box::new(expr)))
+        } else if let (ParserMode::Yq, Some(owner)) = (self.mode, self.yq_minus_owner) {
+            Err(yq_bare_first_after_operand(self.input, owner, start_pos))
         } else {
             Ok(Expr::Builtin(Builtin::First))
         }
@@ -14603,14 +14619,21 @@ impl<'a> Parser<'a> {
         self.skip_ws();
         self.expect('(')?;
         self.skip_ws();
+        // yq's `ireduce` is a two-argument operator whose right side is the `(INIT; UPDATE)` block,
+        // so it is the operator left short when a `-` with no left operand or a bare `first` turns
+        // up anywhere in its arguments (`'ireduce' expects 2 args but there is 1`, v4.53.3; #8444).
+        let claimed = self.claim_yq_minus_owner(YqMinusOwner::Named("ireduce"));
         let init = self.parse_expr()?;
         self.skip_ws();
         if matches!(init, Expr::Comma(_)) {
-            return self.finish_ireduce_union_init();
+            let union = self.finish_ireduce_union_init();
+            self.release_yq_minus_owner(claimed);
+            return union;
         }
         self.expect(';')?;
         self.skip_ws();
         let update = self.parse_ireduce_update()?;
+        self.release_yq_minus_owner(claimed);
         self.expect(')')?;
         let (expr, patterns, update) = bind_ireduce_node_reads(expr, patterns, update);
         Ok(Expr::Reduce {

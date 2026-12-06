@@ -2469,7 +2469,7 @@ nothing, and every write and delete leaves the document untouched. `succinctly y
 of that. It used to drop the write silently on a sequence (`first = 9` stayed `[1,2]`, exit 0)
 and raise on `del(first)`.
 
-Two shapes still differ:
+Three shapes still differ:
 
 - **On a mapping, `first` names the first *key***, and assigning through it renames that key:
   `first = 9` on `{a: 1, b: 2}` is `{"9":1,"b":2}`, `first += 1` is `{"a1":1,"b":2}`, and
@@ -2477,20 +2477,30 @@ Two shapes still differ:
   delete through bare `first` on a mapping is refused (`bare first on a mapping names its first
   key; writing through it (renaming the key) is not supported`) rather than dropped. Reading
   `first` on a mapping is also still `Cannot index object with number`, where yq answers the key.
-  The refusal covers every path-resolving use of `first`, not only writes: in a mixed stream
-  (`(.[] | first) = 5` over `[[1,2],{a: 1}]`) the one mapping element aborts the whole
-  expression with nothing partially applied, where yq renames that key and writes the rest.
+  The refusal covers every path-resolving use of `first`, not only writes.
 - **A comma over `null` or an empty sequence**: `(first, .[1]) = 7` on `null` or `[]` is
   `[7,7]` in yq, because the sibling path creates the sequence `first` then lands on; here it is
   `[null,7]`.
+- **Reading `first` on a scalar, `null` or an empty sequence**: yq answers nothing (`first` over `"x"`, `5`, `null` or `[]`
+  prints nothing, exit 0, and `map(first)` over `["x"]` is `[]`), where `succinctly yq` reads it as jq's `.[0]`: `Cannot index
+  string with number` on a string, and `null` on `null` or `[]`.
+  This is an unfixed residual, not a divergence ADR-0018 permits.
 
 Under `--jq-extensions`, `path(first)` on an empty sequence or `null` yields no path (yq has no
 `path`), where `path(nth(0))` yields `[0]`: bare `first` follows yq's operator there, not jq's
 `.[0]`.
 
-Not changed here: real yq reads bare `first` only at the head of an expression (`.a | first` is
-`'|' expects 2 args but there is 1`), where `succinctly yq` applies it after a pipe as it does in
-jq mode. Bare and argument `last`, which real yq's lexer rejects in every form, are gated behind
+**Resolved ([#8444](https://github.com/rust-works/succinctly/issues/8444)):** a bare `first` with an operand before it is refused, as yq refuses it.
+yq's `first` takes one argument (`firstOpType`, `operation.go`, v4.53.3), and its tree builder (`createExpressionTree`, `expression_parser.go`) lets it take none only when its postfix stack is empty, which is at the head of the expression.
+Anywhere else `first` pops the operand before it, as a `-` with no left operand does (#8048), and the operator that owned that operand is left one argument short: `.a | first` is `'|' expects 2 args but there is 1`, exit 1.
+`succinctly yq` used to read `.a | first` as jq's `first` (`.[0]`); it now names the same operator yq names, for the same positions as #8048's `-`: `'|'` for `.a | first`, `(.a | first)`, `.a | [first]`, `.a | select(first)` and `.[] | first`, `','` for `.a, first` and `{"k": 1, "j": first}`, `':'` for `{"k": first}`, `';'` for `with(.a; first)`, `'ireduce'` inside its arguments, the arithmetic, comparison and assignment operators after them (`'+'`, `'//'`, `'=='`, `'|='`, `'*=+'`), and the traversal before a bracket (`'TRAVERSE_ARRAY'` for `.[first]`, `''` for `.a[first]`, `'.'` for `.a.[first]`).
+Where nothing stands before it, `first` is still yq's path step: `first`, `(first)`, `[first]`, `select(first)`, `map(first)`, `with(first; .)`, `first | length`, `first, 1`, `first = 9` and `del(first)`, and `first(f)` takes its argument anywhere (`.a | first(.)`).
+A string interpolation and `eval`'s text are parsed on their own, so `.a | "\(first)"` and `.a | eval("first")` are accepted in both tools.
+The record that stood here said the difference was "not changed", but no ADR-0018 condition allowed keeping it: yq's answer is a refusal, which is no output yq cannot read back, no corrupted data or discarded write, and no crash, so rule 3's default of matching yq applies.
+`--jq-extensions` does not bring the jq reading back, for #8048's reason: the flag stands for jq surface yq's lexer rejects (#1512), and yq's lexer takes `first`; its tree builder is what refuses.
+Pinned in `tests/yq_cli/i8444_first.rs`.
+
+Bare and argument `last`, which real yq's lexer rejects in every form, are gated behind
 `--jq-extensions` like the rest of the jq-only surface (#3560): ADR-0018 rule 3 makes matching the
 reference the default, and none of rule 4's conditions lets us keep accepting it. Under the flag
 they keep jq's meaning (#1521).
@@ -7889,8 +7899,8 @@ A string interpolation is parsed on its own in yq, so `.a | "\(-.b)"` names `'-'
 `--jq-extensions` does not bring jq's unary minus back: it stands for jq surface yq's lexer rejects (#1512), and yq's lexer takes `-.a` (its tree builder refuses it), so with the flag the refusal is the same.
 A negative number where a value may start (`-1`, `.a | -1`, `1 - -1`, `[.a, -1]`) and a subtraction (`1 -.a`, `.a -(1)`) are unchanged, and `succinctly jq` keeps jq's unary minus (`-(1)` is `-1`, `1 | -.` is `-1`).
 yq lexes the whole filter first, so where the filter also holds a token its lexer rejects (`if -.a then 1 else 2 end`: `lexer: invalid input text`) yq reports that, and so does this parser where it refuses the token before it reaches the `-` (`"if" is not part of yq's syntax`); both exit 1.
-Two positions name a different operator; both exit 1 in both tools.
-Inside `ireduce`'s arguments yq names `'ireduce'` (`.a as $x ireduce (0; -$x)`, `(-$x; 0)`, `(0; . + -$x)`, `(0; . | -$x)`), where `succinctly yq` names the operator inside the argument, or `'-'` when there is none (`'-'`, `'-'`, `'+'`, `'|'` for those four).
+Inside `ireduce`'s arguments both tools name `'ireduce'` (`.a as $x ireduce (0; -$x)`, `(-$x; 0)`, `(0; . + -$x)`, `(0; . | -$x)`), since #8444; before it `succinctly yq` named the operator inside the argument, or `'-'` when there was none.
+One position names a different operator; both exit 1 in both tools.
 A pair group (`{("a": -.b)}`) is read again as a parenthesised expression when one of its pairs fails, so the refusal is that reading's `expected ')', found ':'`, where yq says `':' expects 2 args but there is 1`.
 Pinned in `tests/yq_cli/i8048.rs`.
 
@@ -8788,7 +8798,7 @@ These rows differ:
   A filter that parses the `null` now fails: `from_xml e.xml a.xml` exits 1 with `invalid XML: Encountered chardata [null] outside of XML node`, where yq prints nothing.
   `ea 'del(.a | parent) | del(.)' a.xml b.xml` prints `<a>1</a>`, where yq prints nothing: `ea 'del(.a | parent)'` removes no document here, where yq removes `a.xml`'s, and deleting every document at the next `del(.)` hid that.
   A value made from the `null` prints as `null`, or once for each document: `to_string e.xml a.xml` prints `null` ahead of the text of `a.xml`, `alias e.xml a.xml` prints `null`, `-o=yaml first e.xml e2.xml` prints two, `del(.) // "d"` over `e.xml e2.xml` prints `dd`, `@csv` over them prints `nullnull`, and `ea -o=yaml 'null | del((.))' e.xml a.xml` prints two where yq prints one.
-  For the same reason `from_json` prints `null` ahead of the `EOF` error yq raises with no output, `ea -o=yaml 'split_doc | [del(.)]' a.xml e.xml` prints `[]` twice, and `ea '[.] | .[-1] | first' a.xml e.xml` exits 0 where yq exits 1.
+  For the same reason `from_json` prints `null` ahead of the `EOF` error yq raises with no output and `ea -o=yaml 'split_doc | [del(.)]' a.xml e.xml` prints `[]` twice.
   A write form that is refused here is refused over the `null` too: `-o=csv '. head_comment="h"' e.xml e2.xml` exits 1, and so does `. tag="!!str", .,.` over them.
 - `--front-matter` with an explicit `-p xml` is refused (`--front-matter and --input-format xml are incompatible`), where yq decodes the front matter as XML.
 - yq's warning that `-o auto` defaults to YAML when `-p xml` is explicit is not written.
