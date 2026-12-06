@@ -7971,6 +7971,24 @@ mod tests {
         assert_eq!(visits(&windows), (true, 5, 0));
         let past = OwnedValue::Array(vec![OwnedValue::Array(pair.slice(1..2))].into());
         assert_eq!(visits(&past), (false, 3, 0));
+        // The same windows past the plain walk's budget, so the memo walk answers them from the
+        // block's running counts: a window starting past the literal does not reach it, though
+        // the counts up to its length, and up to the block's end, do; one starting at it does.
+        let padding = OwnedValue::Array(
+            (0..NAN_LITERAL_PLAIN_VISITS as i64)
+                .map(OwnedValue::Int)
+                .collect::<Vec<_>>()
+                .into(),
+        );
+        let block = ArrayVec::from(vec![nan(), OwnedValue::Int(1), OwnedValue::Int(2)]);
+        let padded = |window: ArrayVec| {
+            OwnedValue::Array(vec![padding.clone(), OwnedValue::Array(window)].into())
+        };
+        // The top, the padding and its elements, the window, and the block's three elements.
+        let memo = 1 + (1 + NAN_LITERAL_PLAIN_VISITS as u64) + 1 + 3;
+        assert_eq!(visits(&padded(block.slice(1..2))), (false, gave_up, memo));
+        assert_eq!(visits(&padded(block.slice(1..3))), (false, gave_up, memo));
+        assert_eq!(visits(&padded(block.slice(0..2))), (true, gave_up, memo));
     }
 
     /// #7287: `parse_i64_exact` is `str::parse::<i64>().ok()` over every spelling a number funnel
