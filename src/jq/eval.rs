@@ -188928,7 +188928,7 @@ mod touched_edge_cases_2999 {
             r#"{"a": .v[]}"#,
             r#"{"a": .k?}"#,
             r#"{"a": (.k | select(. == "a"))}"#,
-            r#"{"a": (.v | first)}"#,
+            r#"{"a": first(. == 1)}"#,
             r"{(.v[]): 1}",
             r#"{"a": {"b": empty}}"#,
             r#"{"a": (.x // empty)}"#,
