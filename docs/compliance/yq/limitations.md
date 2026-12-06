@@ -126,6 +126,15 @@ consequences are recorded divergences/limitations rather than matches:
   ahead of the write (`del(.items[0]) | .items[0].n = 9`) leaves them one element off
   ([#2501](https://github.com/rust-works/succinctly/issues/2501), the value-level twin of
   #870).
+  A declaration deleted by the same `del` is no such obstacle ([#8444](https://github.com/rust-works/succinctly/issues/8444)): the targets below it are deleted from the shared node first, so over `x: &anc [1, 2]` / `y: *anc`, `del(.x, .y[0])` leaves `y` holding `[2]` and `del(.x, .y[2].q[1:])` leaves it padded to `[1, 2, null]`, as in yq (`-o=json`); the first left `[1, 2]` here before.
+  yq's YAML output there is a dangling `y: *anc`, which this tool prints as the value instead.
+  A mapping a `<<` merge lists counts as such a declaration whether or not an alias names it: over `base: &b {k: 1, arr: [1, 2]}` and an `m` that merges `<<: *b` beside `z: 3`, `del(.base, .m.k)` prints `{"m":{"arr":[1,2],"z":3}}`, as yq does.
+  Five neighbouring shapes still differ, as on main, all unfixed residuals.
+  A `del` that reaches one shared node through an iteration deletes from it once, where yq deletes once per position: `del(.[] | .[0])` over `x: &anc [1, 2]` / `y: *anc` is `{"x":[],"y":[]}` in yq and `{"x":[2],"y":[2]}` here ([#8477](https://github.com/rust-works/succinctly/issues/8477)).
+  A `del` that shifts an alias along its sequence and also writes through the anchor leaves the moved alias holding the old value: `del(.x[0], .s[1])` over `x: &a [1, 2]` / `s: [*a, 5, *a, 6]` is `{"x":[2],"s":[[2],[2],6]}` in yq and `{"x":[2],"s":[[2],[1,2],6]}` here ([#8479](https://github.com/rust-works/succinctly/issues/8479)).
+  `del(.. | select(. == 2))` over `x: &anc [1, 2, 3]` / `y: *anc` deletes through `y`, which yq's `..` reaches as an alias node and does not descend: `{"x":[1,3],"y":[1,3]}` in yq, `{"x":[1],"y":[1]}` here ([#8480](https://github.com/rust-works/succinctly/issues/8480)).
+  Deleting an anchored sequence item moves its `&a` onto the item that takes its index in YAML output: `del(.s[0], .s[2][0])` over `s: [&a [1, 2], 5, *a, 6]` prints `s: [&a 5, [2], 6]` ([#8481](https://github.com/rust-works/succinctly/issues/8481)).
+  After the later of two `<<` sources loses a key both hold, yq lists the merged keys with that key after the later source's (`del(.b.k)` over `a: &a {k: 1, arr: [1, 2]}`, `b: &b {k: 2, j: 5}` and `m` merging `<<: [*a, *b]` beside `z: 3` gives `m` as `{"j":5,"k":1,"arr":[1,2],"z":3}`), where this keeps the original order ([#8482](https://github.com/rust-works/succinctly/issues/8482)).
 
 Wherever the redirect declines, the values differ and the identical-value clause drops the
 mark and prints the computed value, rather than emitting `*x` and discarding the write.
@@ -5686,11 +5695,15 @@ does not hold (`{"b":1} | del(.a[(0,1):2])`, `{"a":null} | del(.a.b[(0,1):2])`) 
 because the slice resolver, told it is resolving a `del()` target (`yq_delete_context`), checks the target's
 path against the document (`names_document_node`) where a write would have created the key. That check reads
 `.field` and `.[n]` steps (through a `?`) only; a target path with any other step (a slice, a computed key) keeps the
-old answer, the count error. Still different: yq pads a sequence a `del()` target indexes past its end with `null`
-as a side effect (`{"a":[1]} | del(.a[3].b[(0,1):2])` prints `{"a":[1,null,null,null]}`, and `.a[0].b` through an
-empty sequence or a `null` prints `[null]`), which is not reproduced (this prints the document as it was, or still
-raises the count error for the `[0].b` shapes); and a negative index before the start of a sequence raises
-`index [-5] out of range` in yq and the count error here.
+old answer, the count error.
+yq pads a sequence a `del()` target indexes past its end with `null` as a side effect, and since [#8444](https://github.com/rust-works/succinctly/issues/8444) this pads too (not always to the same length: the first residual below), for a computed bound as for a literal one and still without evaluating a bound: `{"a":[1]} | del(.a[3].b[(0,1):2])` prints `{"a":[1,null,null,null]}`, `.a[0].b` through an empty sequence or a `null` prints `[null]`, and `del(.[1].a[error("y"):])` over `[{"a":[1,2]}]` prints `[{"a":[1,2]},null]` in both.
+The walk to the target pads an index into a `null` too, so `{"a":null} | del(.a[2][0].b[error("y"):])` is `{"a":[null,null,[null]]}` in both, where this raised `y`.
+A negative index before the start of a sequence raises `index [-5] out of range` in both.
+Three shapes still differ, all unfixed residuals.
+A slice straight after the index past the end ([#8471](https://github.com/rust-works/succinctly/issues/8471)) deletes the padded slot again in yq, as `del` of that index would, and keeps it here: `{"a":[1]} | del(.a[1][1:])` is `{"a":[1]}` in yq and `{"a":[1,null]}` here, `{"a":[]} | 1 as $i | del(.a[0][$i:])` is `{"a":[]}` in yq and `{"a":[null]}` here, and `del(.[0].a[5][1:])` pads `a` to five elements in yq and six here.
+With a second target in the same `del`, the kept slot holds an empty sequence here: `{"a":[1]} | del(.a[3][1:], .a[0])` is `{"a":[null,null]}` in yq and `{"a":[null,null,[]]}` here.
+A *literal*-bound slice followed by more path (`del(.[1].a[1:][0])`, `del(.[1].a[1:] | .x)`) does not pad here, where yq pads and deletes nothing; the computed-bound spelling pads, as in yq.
+A stage after a computed slice of such a target that raises on no input (`1 as $i | del(.[1].a[$i:] | error("z"))`) raises `z` in yq, whose `error` runs on an empty context, and here pads without raising.
 
 The same three sites keep their *eager* shape in yq mode after
 [#2546](https://github.com/rust-works/succinctly/issues/2546) made jq mode's bound pull
@@ -5718,7 +5731,9 @@ and no longer floors/ceils as jq does (`succinctly jq` still does).
 So does a `null` bound ([#8431](https://github.com/rust-works/succinctly/issues/8431)).
 yq has no absent bound to read it as: `.[null:2]`, `.[~:2]`, `.[Null:2]`, `.[1:null]`, `.[(null):2]`, a computed `.[(.[5]):2]` and `null as $n | .[$n:2]` all raise `strconv.ParseInt: parsing "null": invalid syntax` (or the spelling it was given, `"~"`, `"Null"`), for a read, `=`, `|=` and `del` alike, and neither `?` nor `//` suppresses it.
 `succinctly yq` read such a bound as absent, as jq does, and now raises its usual `Array/string slice indices must be integers`; `succinctly jq` still reads it as absent.
-One case still differs: yq parses the *text* of a scalar tagged `!!null` explicitly, so over `[1, 2, 3, !!null 1]` `.[(.[3]):2]` is `[2]` there, where succinctly sees a `null` and refuses it (it answered `[1,2]` before).
+Two explicitly tagged scalars still differ, and neither is a divergence ADR-0018 permits: both are unfixed residuals.
+yq parses a bound's *text* whatever its tag, so over `[1, 2, 3, !!null 1]` `.[(.[3]):2]` is `[2]` there, where succinctly sees a `null` and refuses it (it answered `[1,2]` before).
+Likewise `.k as $i | .a[$i:]` with `k: !!bool 1` slices from 1 in yq (`[2,3]` over `a: [1, 2, 3]`), where succinctly sees `true` and refuses it ([#8444](https://github.com/rust-works/succinctly/issues/8444)).
 
 A *string* bound is not refused for being a string ([#8444](https://github.com/rust-works/succinctly/issues/8444)).
 yq parses its text like any other bound's, with its own `parseInt` (every `_` dropped, then a `0x`/`0X` or `0o` prefix, a sign, decimal digits), so `.["1":]`, `.["-1":]`, `.["0x1":]`, `"1" as $i | .[$i:]` and a `!!str 1` or quoted `"1"` node slice as the integer, on an array or a string, for a read, `=`, `|=` and `del` alike.
