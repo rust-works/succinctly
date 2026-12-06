@@ -142,10 +142,10 @@ mod yq_xml;
 
 pub use error::{BinOp, Control, ErrorKind, EvalError, EvalErrorPayload};
 pub(crate) use eval::json_truthiness;
-pub(crate) use eval::last_as_reduce;
 pub(crate) use eval::nonfinite_yaml_spelling;
 #[cfg(feature = "std")]
 pub use eval::set_debug_line_renderer;
+pub(crate) use eval::{last_reduce, last_unbox};
 // #5306: `json::light` decodes a `group_by` group with the evaluator's own JSON materializer.
 pub(crate) use eval::to_owned as to_owned_standard_json;
 pub use eval::{

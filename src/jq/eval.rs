@@ -98972,10 +98972,19 @@ fn eval_last_expr<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     value: StandardJson<'a, W>,
     optional: bool,
 ) -> QueryResult<'a, W> {
-    if let Some(fold) = last_as_reduce(expr) {
-        // The closing `.[]?` of the fold answers its one value as a collection of one.
-        return match eval_single::<W, S>(&fold, value, optional) {
-            QueryResult::ManyOwned(vs) => owned_vec_to_result(vs),
+    if let Some(reduce) = last_reduce(expr) {
+        // #8429: the `reduce` first, and its accumulator unboxed here, as
+        // `eval_first_or_last_generic` does: the closing `.[]?` as a pipe stage met the owned
+        // `[v]` in `eval_owned_pipe`, which wrote it out through the re-index bridge, so a `v`
+        // whose subtrees share storage was spelled out at its full size. `owned_children` is
+        // `.[]?`'s answer on an owned value; a borrowed one still runs the stage, and its one
+        // value is answered as a collection of one.
+        return match eval_single::<W, S>(&reduce, value, optional) {
+            QueryResult::Owned(boxed) => owned_vec_to_result(owned_children(&boxed)),
+            QueryResult::One(v) => match eval_single::<W, S>(&last_unbox(), v, optional) {
+                QueryResult::ManyOwned(vs) => owned_vec_to_result(vs),
+                other => other,
+            },
             other => other,
         };
     }
@@ -99017,29 +99026,31 @@ fn eval_last_expr<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 /// jq 1.8 answers nothing for an `f` that yields nothing (#7518, jqlang/jq#3179), which a bare
 /// `reduce f as $x (null; $x)` cannot say: it answers its seed. jq 1.8.2 keeps a flag beside the
 /// last value; here the accumulator is the value boxed in a one-element array (`null` while
-/// nothing arrived), and the closing `.[]?` unboxes it -- or, over the seed `null`, yields
-/// nothing.
+/// nothing arrived), and [`last_unbox`] reads it -- or, over the seed `null`, yields nothing.
+/// The evaluators unbox an owned accumulator themselves rather than run that stage as a pipe's
+/// second half, which sent it through the re-index bridge (#8429).
 ///
 /// `None` for navigation alone (`.[]`, `.a[] | select(.b)`, `..`): its outputs are nodes of the
 /// document, which a collecting `last` holds as cursors -- a pointer each -- where `reduce` would
 /// decode every one it binds; and for `map(g)`, one output that stays lazy. Anything else
 /// computes its values, whether the generator is spelled `range`, a user's `def`, `inputs` or
 /// `splits`, and takes the `reduce` route.
-pub(crate) fn last_as_reduce(f: &Expr) -> Option<Expr> {
+pub(crate) fn last_reduce(f: &Expr) -> Option<Expr> {
     // `map(g)` is one output, a sequence that stays lazy through `last` (#725); there is nothing
     // to stream.
     let one_lazy_output = matches!(unwrap_paren(f), Expr::Builtin(Builtin::Map(_)));
-    (!is_register_navigation(f) && !one_lazy_output).then(|| {
-        Expr::pipe(vec![
-            Expr::Reduce {
-                input: Box::new(f.clone()),
-                patterns: vec![Pattern::Var(String::from(LAST_VAR))],
-                init: Box::new(Expr::Literal(Literal::Null)),
-                update: Box::new(Expr::Array(Box::new(Expr::Var(String::from(LAST_VAR))))),
-            },
-            Expr::Optional(Box::new(Expr::Iterate)),
-        ])
+    (!is_register_navigation(f) && !one_lazy_output).then(|| Expr::Reduce {
+        input: Box::new(f.clone()),
+        patterns: vec![Pattern::Var(String::from(LAST_VAR))],
+        init: Box::new(Expr::Literal(Literal::Null)),
+        update: Box::new(Expr::Array(Box::new(Expr::Var(String::from(LAST_VAR))))),
     })
+}
+
+/// The stage that reads [`last_reduce`]'s accumulator: `.[]?`, which yields `v` from `[v]` and
+/// nothing from `null`.
+pub(crate) fn last_unbox() -> Expr {
+    Expr::Optional(Box::new(Expr::Iterate))
 }
 
 /// The variable `last(f)`'s `reduce` binds. It starts with `%`, which no jq variable name can,
@@ -190010,9 +190021,9 @@ mod never_identical_tests_5176 {
             "last(inputs)",
             "last(splits(\"a\"))",
         ] {
-            let fold = last_as_reduce(&operand(source));
+            let fold = last_reduce(&operand(source));
             assert!(
-                matches!(&fold, Some(Expr::Pipe(stages)) if matches!(stages[0], Expr::Reduce { .. })),
+                matches!(&fold, Some(Expr::Reduce { .. })),
                 "{source}: {fold:?}"
             );
         }
@@ -190025,7 +190036,7 @@ mod never_identical_tests_5176 {
             "last(map(. * 2))",
         ] {
             assert!(
-                last_as_reduce(&operand(source)).is_none(),
+                last_reduce(&operand(source)).is_none(),
                 "{source} keeps the collecting route"
             );
         }
