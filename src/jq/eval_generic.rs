@@ -3277,11 +3277,23 @@ fn yq_type_tag<V: DocumentValue>(value: &V, cursor: Option<V::Cursor>) -> String
 
 /// [`yq_slices_to_empty_sequence`] for a target that may not be a string at all, in yq mode only:
 /// the answer a computed-bound slice needs once its target has left its cursor (#4569).
+///
+/// An alias node of any kind slices to an empty sequence too (#8444): yq's slice reads the alias
+/// node's own content, which is empty, as the literal-bound slice already does (#7111), so
+/// `.k as $i | .c[$i:]` over `c: *x` is `[]` whatever `x` anchors.
 fn yq_scalar_is_not_a_string<S: EvalSemantics, V: DocumentValue>(
     cursor: &V::Cursor,
     value: &V,
 ) -> bool {
-    S::TAG == EvalTag::Yq && value.as_str().is_some() && yq_slices_to_empty_sequence(cursor, value)
+    S::TAG == EvalTag::Yq
+        && (yq_unexploded_alias(cursor)
+            || value.as_str().is_some() && yq_slices_to_empty_sequence(cursor, value))
+}
+
+/// Whether `cursor` is an alias node of a document that has any, the gate every yq-mode reader of
+/// an alias node's own (empty) content takes before it asks the cheaper question second (#7111).
+fn yq_unexploded_alias<C: DocumentCursor>(cursor: &C) -> bool {
+    cursor.document_has_aliases() && cursor.is_alias()
 }
 
 /// Whether yq slices the string-valued scalar at `cursor` to an empty sequence instead of cutting
@@ -20378,9 +20390,7 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
         // its anchor holds. yq's message names the node's tag, and an alias has none.
         Expr::Builtin(Builtin::WithEntries(_))
             if S::TAG == EvalTag::Yq
-                && cursor
-                    .as_ref()
-                    .is_some_and(|c| c.document_has_aliases() && c.is_alias())
+                && cursor.as_ref().is_some_and(yq_unexploded_alias)
                 && alias_refusal::get() =>
         {
             GenericResult::Error(EvalError::new(" has no keys"))
@@ -20393,10 +20403,7 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
         // `explode(.)` has no alias left to read, and the anchor's own position is not an alias.
         Expr::Slice { .. }
         | Expr::Builtin(Builtin::Length | Builtin::Keys | Builtin::KeysUnsorted)
-            if S::TAG == EvalTag::Yq
-                && cursor
-                    .as_ref()
-                    .is_some_and(|c| c.document_has_aliases() && c.is_alias()) =>
+            if S::TAG == EvalTag::Yq && cursor.as_ref().is_some_and(yq_unexploded_alias) =>
         {
             match expr {
                 Expr::Builtin(Builtin::Length) => GenericResult::Owned(OwnedValue::Int(0)),
@@ -35531,15 +35538,22 @@ fn fused_slice_window<S: EvalSemantics, V: DocumentValue>(
     // (#4323) slices the pipe's input itself, with its bounds already folded.
     // What a computed bound reads: the pipe's input, or for yq's chain the array it slices.
     let mut bound_input = (value.clone(), cursor);
+    // #8444: yq slices an alias node's own content, which is empty (#7111); the ordinary route
+    // reads it, so an alias target declines.
+    let alias = |c: &Option<V::Cursor>| {
+        S::TAG == EvalTag::Yq && c.as_ref().is_some_and(yq_unexploded_alias)
+    };
     let (target, computed_bounds, literal_bounds) = match slice {
         Expr::SliceExpr { target, start, end } => {
             let target = match eval_single::<S, V>(target, value.clone(), false, cursor) {
                 GenericResult::One(v) => v,
+                GenericResult::OneCursor(c) if alias(&Some(c)) => return None,
                 GenericResult::OneCursor(c) => c.value(),
                 _ => return None,
             };
             (target, Some((start, end)), (None, None))
         }
+        Expr::Slice { .. } if alias(&cursor) => return None,
         Expr::Slice { start, end, .. } => (value.clone(), None, (*start, *end)),
         // `.a[2:]` as a nested stage (#4406): the pure prefix reads the array, the literal bounds
         // are the slice's own. yq's `.a[$i:]` (#8438) is the same chain with computed bounds,
@@ -35561,6 +35575,9 @@ fn fused_slice_window<S: EvalSemantics, V: DocumentValue>(
                 GenericResult::OneCursor(c) => (c.value(), Some(c)),
                 _ => return None,
             };
+            if alias(&target_cursor) {
+                return None;
+            }
             match bounds {
                 ChainSliceBounds::Literal(start, end) => (target, None, (start, end)),
                 ChainSliceBounds::Computed(start, end) => {
