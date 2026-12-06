@@ -173,6 +173,18 @@ fn is_program_whitespace(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n')
 }
 
+/// Whether `text` is only whitespace (Go's `\s`, as [`Parser::skip_yq_space`] skips it) and `#`
+/// comments, so a `;` before it is the last token before what follows (#8444).
+fn is_yq_space_or_comments(mut text: &str) -> bool {
+    loop {
+        text = text.trim_start_matches([' ', '\t', '\n', '\r', '\x0c']);
+        let Some(comment) = text.strip_prefix('#') else {
+            return text.is_empty();
+        };
+        text = comment.find('\n').map_or("", |at| &comment[at..]);
+    }
+}
+
 /// `?` for the part of an object entry jq's parser recovers from (#7716): an error breaks out of
 /// the block `$label` names with it, for [`Parser::recover_object_entry`], instead of returning.
 macro_rules! entry_try {
@@ -2732,6 +2744,12 @@ struct Parser<'a> {
     /// the [`YqMinusOwner::Token`] its right side claims. A field, not a local, so the recursive
     /// frames that read it stay as they were.
     yq_op_at: usize,
+    /// yq mode (#8444): the offset just past the last `;` token consumed ([`Self::next`]), or `0`
+    /// after a `;` that is no yq operator (a jq-only construct's own separator,
+    /// [`Self::forget_yq_semicolon`]). A `;` in a comment is no token, so [`Self::skip_ws`] steps
+    /// over comments without recording one, and [`Self::claim_yq_semicolon_owner`] reads this
+    /// instead of the text before the cursor.
+    last_semicolon_end: usize,
 }
 
 /// Where one ordinary function call's identifier begins in the filter source
@@ -4294,6 +4312,7 @@ impl<'a> Parser<'a> {
             last_primary_ended_generic_optional: false,
             yq_minus_owner: None,
             yq_op_at: 0,
+            last_semicolon_end: 0,
         }
     }
 
@@ -4312,10 +4331,43 @@ impl<'a> Parser<'a> {
     /// yq mode (#8048): an expression straight after a `;` (a later function argument) is the
     /// right side of yq's `;` operator. Out of line so [`Self::parse_expr`]'s frame, which every
     /// level of nesting pays, gains only the answer.
+    ///
+    /// Only a `;` token counts: nothing but whitespace and comments stands between it and the
+    /// cursor (`with(.a; # c⏎first)`), and a `;` inside a comment (`[ # c;⏎first]`) is none (#8444).
     #[inline(never)]
     fn claim_yq_semicolon_owner(&mut self) -> bool {
-        self.input[..self.pos].trim_end().ends_with(';')
+        let end = self.last_semicolon_end;
+        end != 0
+            && self
+                .input
+                .get(end..self.pos)
+                .is_some_and(is_yq_space_or_comments)
             && self.claim_yq_minus_owner(YqMinusOwner::Named(";"))
+    }
+
+    /// yq mode (#8444): the `;` just consumed separates the arguments of a jq-only construct
+    /// (`reduce`, `foreach`, `limit`, `until`, `while`, `def`), which yq's lexer rejects, so there
+    /// is no yq `;` operator for the next argument to be the right side of.
+    #[inline]
+    fn forget_yq_semicolon(&mut self) {
+        self.last_semicolon_end = 0;
+    }
+
+    /// yq mode (#8444): parse a jq-only syntax form (`reduce`, `foreach`, `limit`, `until`, `while`,
+    /// `repeat`, `try`, `label`, `def`, `if`, all behind `--jq-extensions`) with no owner, as a
+    /// string interpolation's slot is: yq has no tree for it to be part of, so a bare `first` in it
+    /// keeps jq's reading. An operator inside it claims again as usual. A jq-only builtin's
+    /// arguments (`isempty(first)`, `getpath([first])`) are not among them: yq's function arguments
+    /// carry the owner (`.a | select(first)` is refused there), so they inherit it here too.
+    #[inline(never)]
+    fn parse_without_yq_owner(
+        &mut self,
+        parse: fn(&mut Self) -> Result<Expr, ParseError>,
+    ) -> Result<Expr, ParseError> {
+        let outer = self.yq_minus_owner.take();
+        let parsed = parse(self);
+        self.yq_minus_owner = outer;
+        parsed
     }
 
     /// Give back what [`Self::claim_yq_minus_owner`] took, once the right side is parsed.
@@ -4405,6 +4457,9 @@ impl<'a> Parser<'a> {
     fn next(&mut self) -> Option<char> {
         let c = self.peek()?;
         self.pos += c.len_utf8();
+        if c == ';' {
+            self.last_semicolon_end = self.pos;
+        }
         Some(c)
     }
 
@@ -4417,14 +4472,10 @@ impl<'a> Parser<'a> {
                     self.next();
                 }
                 Some('#') => {
-                    // Skip comment until end of line
-                    self.next(); // consume '#'
-                    while let Some(c) = self.peek() {
-                        self.next();
-                        if c == '\n' {
-                            break;
-                        }
-                    }
+                    // Skip the comment to the end of its line. Not through `next`, so a `;` in it
+                    // is no `;` token (#8444).
+                    let rest = &self.input[self.pos..];
+                    self.pos += rest.find('\n').map_or(rest.len(), |at| at + 1);
                 }
                 _ => break,
             }
@@ -7814,7 +7865,7 @@ impl<'a> Parser<'a> {
                     // branch bodies through this same function, and each of
                     // those would otherwise overwrite it back to `true` by
                     // the time this arm's own call returns.
-                    let e = self.parse_if_expr()?;
+                    let e = self.parse_without_yq_owner(Self::parse_if_expr)?;
                     self.last_primary_is_term = false;
                     return Ok(e);
                 } else if self.matches_keyword("try") {
@@ -7831,7 +7882,7 @@ impl<'a> Parser<'a> {
                     // (`self.last_primary_is_term`, already correctly set by
                     // it) instead of letting the shared tail below blindly
                     // overwrite it with `true`.
-                    return self.parse_try_expr();
+                    return self.parse_without_yq_owner(Self::parse_try_expr);
                 } else if self.matches_keyword("error") {
                     self.parse_shadowable_special_form(
                         keyword_start,
@@ -7840,12 +7891,12 @@ impl<'a> Parser<'a> {
                     )
                 } else if self.matches_keyword("reduce") {
                     self.reject_unless_jq_extensions("reduce")?;
-                    let e = self.parse_reduce_expr()?;
+                    let e = self.parse_without_yq_owner(Self::parse_reduce_expr)?;
                     self.last_primary_is_term = false;
                     return Ok(e);
                 } else if self.matches_keyword("foreach") {
                     self.reject_unless_jq_extensions("foreach")?;
-                    let e = self.parse_foreach_expr()?;
+                    let e = self.parse_without_yq_owner(Self::parse_foreach_expr)?;
                     self.last_primary_is_term = false;
                     return Ok(e);
                 } else if self.matches_keyword("JOIN") {
@@ -7853,32 +7904,24 @@ impl<'a> Parser<'a> {
                     self.parse_shadowable_special_form(keyword_start, "JOIN", Self::parse_join_expr)
                 } else if self.matches_keyword("limit") {
                     self.reject_unless_jq_extensions("limit")?;
-                    self.parse_shadowable_special_form(
-                        keyword_start,
-                        "limit",
-                        Self::parse_limit_expr,
-                    )
+                    self.parse_shadowable_special_form(keyword_start, "limit", |p: &mut Self| {
+                        p.parse_without_yq_owner(Self::parse_limit_expr)
+                    })
                 } else if self.matches_keyword("until") {
                     self.reject_unless_jq_extensions("until")?;
-                    self.parse_shadowable_special_form(
-                        keyword_start,
-                        "until",
-                        Self::parse_until_expr,
-                    )
+                    self.parse_shadowable_special_form(keyword_start, "until", |p: &mut Self| {
+                        p.parse_without_yq_owner(Self::parse_until_expr)
+                    })
                 } else if self.matches_keyword("while") {
                     self.reject_unless_jq_extensions("while")?;
-                    self.parse_shadowable_special_form(
-                        keyword_start,
-                        "while",
-                        Self::parse_while_expr,
-                    )
+                    self.parse_shadowable_special_form(keyword_start, "while", |p: &mut Self| {
+                        p.parse_without_yq_owner(Self::parse_while_expr)
+                    })
                 } else if self.matches_keyword("repeat") {
                     self.reject_unless_jq_extensions("repeat")?;
-                    self.parse_shadowable_special_form(
-                        keyword_start,
-                        "repeat",
-                        Self::parse_repeat_expr,
-                    )
+                    self.parse_shadowable_special_form(keyword_start, "repeat", |p: &mut Self| {
+                        p.parse_without_yq_owner(Self::parse_repeat_expr)
+                    })
                 } else if self.mode == ParserMode::Yq && self.matches_keyword("filter") {
                     // #4213: yq's `filter(f)`, i.e. `[.[] | select(f)]`.
                     self.parse_shadowable_special_form(
@@ -8006,10 +8049,10 @@ impl<'a> Parser<'a> {
                 } else if self.matches_keyword("def") {
                     self.reject_unless_jq_extensions("def")?;
                     // Phase 9: Function definition
-                    self.parse_def_expr()
+                    self.parse_without_yq_owner(Self::parse_def_expr)
                 } else if self.matches_keyword("label") {
                     self.reject_unless_jq_extensions("label")?;
-                    self.parse_label_expr()
+                    self.parse_without_yq_owner(Self::parse_label_expr)
                 } else if self.matches_keyword("break") {
                     self.reject_unless_jq_extensions("break")?;
                     self.parse_break_expr()
@@ -8419,6 +8462,7 @@ impl<'a> Parser<'a> {
         let init = self.parse_expr()?;
         self.skip_ws();
         self.expect(';')?;
+        self.forget_yq_semicolon();
         self.skip_ws();
         let update = self.parse_expr()?;
         self.skip_ws();
@@ -8462,6 +8506,7 @@ impl<'a> Parser<'a> {
         let init = self.parse_expr()?;
         self.skip_ws();
         self.expect(';')?;
+        self.forget_yq_semicolon();
         self.skip_ws();
         let update = self.parse_expr()?;
         self.skip_ws();
@@ -8469,6 +8514,7 @@ impl<'a> Parser<'a> {
         // Optional extract expression
         let extract = if self.peek() == Some(';') {
             self.next();
+            self.forget_yq_semicolon();
             self.skip_ws();
             Some(Box::new(self.parse_expr()?))
         } else {
@@ -8513,6 +8559,7 @@ impl<'a> Parser<'a> {
             return self.wrong_arity_call_from_parsed(start_pos, vec![n]);
         }
         self.expect(';')?;
+        self.forget_yq_semicolon();
         self.skip_ws();
         let expr = self.parse_expr()?;
         self.skip_ws();
@@ -8821,6 +8868,7 @@ impl<'a> Parser<'a> {
             return self.wrong_arity_or_expect(start_pos, ';', vec![cond]);
         }
         self.next();
+        self.forget_yq_semicolon();
         self.skip_ws();
         let update = self.parse_expr()?;
         self.skip_ws();
@@ -8857,6 +8905,7 @@ impl<'a> Parser<'a> {
             return self.wrong_arity_or_expect(start_pos, ';', vec![cond]);
         }
         self.next();
+        self.forget_yq_semicolon();
         self.skip_ws();
         let update = self.parse_expr()?;
         self.skip_ws();
@@ -9577,6 +9626,7 @@ impl<'a> Parser<'a> {
 
         // Expect semicolon
         self.expect(';')?;
+        self.forget_yq_semicolon();
         self.skip_ws();
 
         // Parse the rest of the expression where this function is in scope
@@ -14975,6 +15025,7 @@ impl<'a> Parser<'a> {
 
         // Expect semicolon
         self.expect(';')?;
+        self.forget_yq_semicolon();
 
         Ok((name, params, body))
     }
