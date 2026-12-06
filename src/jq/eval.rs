@@ -5547,28 +5547,9 @@ fn eval_single<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     if let Some(OwnedValue::Array(source)) = bridge_source_for_value::<S, W>(&value)
                     {
                         let range = literal_array_slice_range(source.len(), *start, *end);
-                        let window = source.slice(range);
-                        // Provenance's own check, over the range alone (the whole array per slice
-                        // made a loop of slices quadratic in a debug build). Its reads are left out
-                        // of the element index's test counts, which pin the shipped route's work.
+                        let window = source.slice(range.clone());
                         #[cfg(debug_assertions)]
-                        {
-                            let fresh = array_index::memo::uncounted(|| {
-                                super::eval_generic::to_owned_array_slice::<S, StandardJson<'_, W>>(
-                                    &elements, *start, *end, true,
-                                )
-                            });
-                            debug_assert!(
-                                fresh.as_ref().is_ok_and(|fresh| {
-                                    fresh.len() == window.len()
-                                        && fresh.iter().zip(window.iter()).all(|(f, w)| {
-                                            !nests_within(w, super::value::MAX_VALUE_TREE_DEPTH)
-                                                || super::value::bridge_round_trip_eq(w, f)
-                                        })
-                                }),
-                                "#8413: a bridged slice's window {window:?} is not the range {fresh:?}"
-                            );
-                        }
+                        debug_assert_bridged_window::<S, W>(&elements, range, &window, "#8413");
                         return QueryResult::Owned(OwnedValue::Array(window));
                     }
                 }
@@ -13753,6 +13734,104 @@ enum Fused {
     NotAsked,
 }
 
+/// How many elements at each end of a bridged window [`debug_assert_bridged_window`] reads.
+#[cfg(debug_assertions)]
+const BRIDGED_WINDOW_CHECK_SPAN: usize = 16;
+
+/// Provenance's own check on a bridged slice (#8413, #8425): `window`, sliced from the value the
+/// bridge wrote, holds what the document's `elements` hold at `range`. Debug builds only, and its
+/// reads are left out of the element index's test counts, which pin the shipped route's work.
+///
+/// It reads at most [`BRIDGED_WINDOW_CHECK_SPAN`] elements at each end of the range, not the
+/// range: a loop of wide slices (`range(N) as $i | .[$i:]`) copied each one whole and was
+/// quadratic in a debug build, 45-60 s per program at N = 10,000. A window that starts or ends in
+/// the wrong place, or has the wrong length, still fails, and so does one whose storage is not
+/// the document's: its ends hold other values.
+#[cfg(debug_assertions)]
+fn debug_assert_bridged_window<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
+    elements: &JsonElements<'_, W>,
+    range: core::ops::Range<usize>,
+    window: &super::value::ArrayVec,
+    issue: &str,
+) {
+    let len = range.len();
+    let span = BRIDGED_WINDOW_CHECK_SPAN.min(len);
+    debug_assert_eq!(window.len(), len, "{issue}: a bridged window's length");
+    for at in [0, len - span] {
+        let fresh = array_index::memo::uncounted(|| {
+            super::eval_generic::to_owned_array_slice::<S, StandardJson<'_, W>>(
+                elements,
+                i64::try_from(range.start + at).ok(),
+                i64::try_from(range.start + at + span).ok(),
+                true,
+            )
+        });
+        let held = &window[at..at + span];
+        debug_assert!(
+            fresh.as_ref().is_ok_and(|fresh| {
+                fresh.len() == span
+                    && fresh.iter().zip(held).all(|(f, w)| {
+                        !nests_within(w, super::value::MAX_VALUE_TREE_DEPTH)
+                            || super::value::bridge_round_trip_eq(w, f)
+                    })
+            }),
+            "{issue}: a bridged window {held:?} at {at} is not the range {fresh:?}"
+        );
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+mod bridged_window_check_8442 {
+    use super::{debug_assert_bridged_window, JqSemantics, StandardJson};
+    use crate::jq::value::{ArrayVec, OwnedValue};
+    use crate::json::JsonIndex;
+
+    /// Runs the check over `[0, 1, ..., 39]` at `range`, with a window holding `values`.
+    fn check(range: core::ops::Range<usize>, values: core::ops::Range<i64>) {
+        let doc = format!(
+            "[{}]",
+            (0..40).map(|n| n.to_string()).collect::<Vec<_>>().join(",")
+        );
+        let index = JsonIndex::build(doc.as_bytes());
+        let StandardJson::Array(elements) = index.root(doc.as_bytes()).value() else {
+            panic!("an array");
+        };
+        let window = ArrayVec::from(values.map(OwnedValue::Int).collect::<Vec<_>>());
+        debug_assert_bridged_window::<JqSemantics, Vec<u64>>(&elements, range, &window, "#8442");
+    }
+
+    /// The check passes a window that is the range, wider than both ends' reads, narrower than
+    /// one, and empty.
+    #[test]
+    fn a_window_that_is_the_range_passes_8442() {
+        check(3..37, 3..37);
+        check(5..9, 5..9);
+        check(0..40, 0..40);
+        check(7..7, 7..7);
+    }
+
+    /// A window one element off its range has the right length and fails at its ends.
+    #[test]
+    #[should_panic(expected = "#8442: a bridged window")]
+    fn a_window_one_off_its_range_fails_8442() {
+        check(3..37, 4..38);
+    }
+
+    /// A short window one element off its range fails too.
+    #[test]
+    #[should_panic(expected = "#8442: a bridged window")]
+    fn a_short_window_one_off_its_range_fails_8442() {
+        check(5..9, 4..8);
+    }
+
+    /// A window of the wrong length fails before any element is read.
+    #[test]
+    #[should_panic(expected = "#8442: a bridged window's length")]
+    fn a_window_of_the_wrong_length_fails_8442() {
+        check(3..37, 3..36);
+    }
+}
+
 /// The fused slice of a slice (`E[a:b][c:d]`) of an array the reindex bridge wrote from a value
 /// (#8425), for both pipe heads. The fused head copies the second slice's elements out of
 /// the first one's range, which jq never does: its slice of a slice is a window on the same
@@ -13785,27 +13864,13 @@ fn bridged_slice_of_slice<'a, S: EvalSemantics, W: Clone + AsRef<[u64]>>(
         bridge_source_for_value::<S, W>(&StandardJson::Array(elements))
     {
         let window = source.slice_of_slice(outer.clone(), inner.clone());
-        // Provenance's own check, over the range alone, as the slice arm makes it.
         #[cfg(debug_assertions)]
-        {
-            let fresh = array_index::memo::uncounted(|| {
-                super::eval_generic::fused_slice_of_slice_copy::<S, StandardJson<'a, W>>(
-                    &elements, &outer, &inner,
-                )
-            });
-            debug_assert!(
-                fresh.as_ref().is_some_and(|fresh| match fresh {
-                    OwnedValue::Array(fresh) =>
-                        fresh.len() == window.len()
-                            && fresh.iter().zip(window.iter()).all(|(f, w)| {
-                                !nests_within(w, super::value::MAX_VALUE_TREE_DEPTH)
-                                    || super::value::bridge_round_trip_eq(w, f)
-                            }),
-                    _ => false,
-                }),
-                "#8425: a bridged slice of a slice {window:?} is not the range {fresh:?}"
-            );
-        }
+        debug_assert_bridged_window::<S, W>(
+            &elements,
+            outer.start + inner.start..outer.start + inner.end,
+            &window,
+            "#8425",
+        );
         return Fused::Answered(Some(OwnedValue::Array(window)));
     }
     Fused::Answered(super::eval_generic::fused_slice_of_slice_copy::<
