@@ -15806,10 +15806,22 @@ fn static_path_expr(path: &OwnedValue) -> Option<Expr> {
             }
             // A slice component is jq's descriptor object, spelled as the
             // index key it is (`.[{"start":0,"end":1}]`, #3300), which the
-            // write resolves against the real container.
+            // write resolves against the real container. One holding a NaN
+            // keeps its own handle (#8436): `delpaths` groups such keys into
+            // one run only while they are the same allocation, so a rebuilt
+            // literal per path would split `.[$s]` from `.[$s][0]`.
             OwnedValue::Object(_) => Some(Expr::IndexExpr {
                 target: Box::new(Expr::Identity),
-                key: Box::new(owned_to_expr(component)),
+                key: Box::new(if value_has_nan(component) {
+                    Expr::TrackedVar(Rc::new(Tracked {
+                        value: component.clone(),
+                        origin: Origin::Untracked,
+                        node: None,
+                        fold_share: false,
+                    }))
+                } else {
+                    owned_to_expr(component)
+                }),
             }),
             _ => None,
         })
@@ -54193,7 +54205,7 @@ fn key_to_path_component<S: EvalSemantics>(
         OwnedValue::String(s) => Ok(Expr::Field(s.to_string())),
         // #3300: jq's slice descriptor, in path position.
         OwnedValue::Object(desc) if S::TAG != EvalTag::Yq => {
-            descriptor_path_component::<S>(desc, container)
+            descriptor_path_component::<S>(key, desc, container)
         }
         // #3506: jq's subarray search, in path position.
         OwnedValue::Array(_) if subarray_search_applies::<S>(container) => {
@@ -54236,7 +54248,14 @@ fn key_to_path_component<S: EvalSemantics>(
 /// pair is spelled through per-bound keys (keeping a float bound's
 /// spelling, #1326); any other shape -- reordered, extra or missing keys --
 /// is carried whole as [`SliceBoundKey::Verbatim`].
+///
+/// So is a descriptor holding a NaN (#8436), canonical or not, and on `key`'s own handle rather
+/// than a copy: jq's `delpaths` groups the paths it sorts into runs by `jv_equal`, which finds a
+/// NaN-holding key equal only to the same allocation, so `.[$s]` and `.[$s][0]` are one run only
+/// while both components are `$s` itself ([`same_delete_run`]). A copy, or a descriptor rebuilt
+/// from its bounds, is a run of its own.
 fn descriptor_path_component<S: EvalSemantics>(
+    key: &OwnedValue,
     desc: &FieldMap<OwnedValue>,
     container: &OwnedValue,
 ) -> Result<Expr, EvalError> {
@@ -54248,11 +54267,10 @@ fn descriptor_path_component<S: EvalSemantics>(
     let canonical = desc.len() == 2
         && desc.get_index(0).is_some_and(|(k, _)| k == "start")
         && desc.get_index(1).is_some_and(|(k, _)| k == "end");
-    let (start_key, end_key) = if canonical {
+    let (start_key, end_key) = if canonical && !value_has_nan(key) {
         (s.key, e.key)
     } else {
-        let whole = OwnedValue::Object(desc.clone().into());
-        (Some(SliceBoundKey::Verbatim(Box::new(whole))), None)
+        (Some(SliceBoundKey::Verbatim(Box::new(key.clone()))), None)
     };
     Ok(Expr::Slice {
         start,
@@ -105192,8 +105210,14 @@ struct DeleteTrieBuilder {
     /// sorted paths into runs by key, so a path ending at the key deletes it before a longer path
     /// through the same key is walked, and its refusal is the delete one, raised last. A match set
     /// holding one is deleted as `delpaths` deletes it instead ([`delpaths_owned`]).
+    ///
+    /// So are the paths through a slice key holding a NaN (#8436), `.[$s]` with `$s` a
+    /// `{"start":nan,..}` descriptor: `delpaths` groups such a key with itself only by its handle,
+    /// which the trie's slice interning cannot ask (it finds a NaN equal to nothing), and the
+    /// order of the run decides the answer (a longer path sorted first is #8385's refusal).
     deferred_array_keys: Option<Vec<Vec<OwnedValue>>>,
-    /// [`Self::child_of`] refused an array key while paths through one are being set aside.
+    /// [`Self::child_of`] refused an array key, or a slice key holding a NaN, while paths through
+    /// one are being set aside.
     met_array_key: bool,
 }
 
@@ -105340,6 +105364,13 @@ impl DeleteTrieBuilder {
                 start_key,
                 end_key,
             } => {
+                // #8436: set aside rather than interned; see `deferred_array_keys`.
+                if self.deferred_array_keys.is_some()
+                    && matches!(start_key, Some(SliceBoundKey::Verbatim(desc)) if value_has_nan(desc))
+                {
+                    self.met_array_key = true;
+                    return Err(EvalError::new("cannot use expression as delete target"));
+                }
                 let step = self.slice_step(*start, *end, start_key.as_ref(), end_key.as_ref());
                 self.array_child(parent, step, optional)
             }
@@ -117836,7 +117867,7 @@ impl PatternKey<'_> {
                 // #3300: a slice descriptor, as `.[k]`'s own path step
                 // spells it.
                 OwnedValue::Object(desc) if S::TAG != EvalTag::Yq => {
-                    descriptor_path_component::<S>(desc, input)
+                    descriptor_path_component::<S>(key, desc, input)
                 }
                 // #4527: jq's subarray search, as `.[k]`'s own path step spells it
                 // ([`key_to_path_component`], #3506): the key is the component whole, and only an
