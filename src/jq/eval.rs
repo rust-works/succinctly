@@ -84345,6 +84345,39 @@ fn yq_delete_skips_bound_stage<S: EvalSemantics>(
         && input.is_some_and(|input| !names_document_node(input, path))
 }
 
+/// The branch a yq `del()` walk passes on for a slice whose target the document does not hold
+/// (#8444): the target's path extended by an open slice, with no bound evaluated (#4461).
+///
+/// yq's walk to such a target still pads a sequence it indexes past the end with `null`, and runs
+/// the stages after the slice on what it found, so `del(.[1].a[$i:])` over `[{a: [1, 2]}]` is
+/// `[{a: [1, 2]}, null]`, as the literal `del(.[1].a[1:])` already was here. A literal-bounded slice
+/// reaches the delete walk as this same path with its own bounds, which slice nothing on a target
+/// that is not there, so the open slice deletes what it deletes: nothing. `None` where the slice
+/// of the target's value raises, which a literal bound would raise too.
+fn yq_absent_delete_slice<'a, S: EvalSemantics>(
+    path: &Rc<PathPrefix>,
+    target_value: &OwnedValue,
+    optional: bool,
+) -> Option<PathBranch<'a>> {
+    let value = slice_owned_value_read::<S>(target_value, None, None, false).ok()??;
+    let slice = Expr::Slice {
+        start: None,
+        end: None,
+        start_key: None,
+        end_key: None,
+    };
+    let component = if optional {
+        Expr::Optional(Box::new(slice))
+    } else {
+        slice
+    };
+    Some(PathBranch::new(
+        PathPrefix::extend(path, component),
+        Cow::Owned(value),
+        true,
+    ))
+}
+
 /// Whether `path`, followed from `root`, ends at a node a `del()` can reach (#4461).
 ///
 /// A field of a mapping that does not hold it, a field or an index into a scalar, a field of a
@@ -84384,6 +84417,9 @@ fn names_document_node(root: &OwnedValue, path: &PathPrefix) -> bool {
             (Expr::Index { .. }, OwnedValue::Object(_)) | (Expr::Field(_), OwnedValue::Null) => {
                 return false
             }
+            // #8444: an index into a `null` is a node, the `null` a write would create there, and
+            // the walk goes on from it: `.a[2][0].b` over `a: [1]` is no node, as `.a[3].b` is not.
+            (Expr::Index { .. }, OwnedValue::Null) => &padding,
             (Expr::Index { idx, .. }, OwnedValue::Array(items)) => {
                 let len = i64::try_from(items.len()).unwrap_or(i64::MAX);
                 if *idx < -len {
@@ -85282,6 +85318,13 @@ fn resolve_slice_expr_sink<'a, S: EvalSemantics>(
                 .iter()
                 .all(|b| !names_document_node(value, &b.path))
         {
+            for b in &branches {
+                if let Some(branch) = yq_absent_delete_slice::<S>(&b.path, &b.value, optional) {
+                    if sink(branch) == Demand::Stop {
+                        return ResolveFlow::Stopped;
+                    }
+                }
+            }
             return ResolveFlow::Exhausted;
         }
     }
@@ -86754,6 +86797,15 @@ fn resolve_seq_stage<'a, S: EvalSemantics>(
             .get(stage_index)
             .is_some_and(Expr::is_yq_bound_slice_stage);
     if bound_stage && yq_delete_skips_bound_stage::<S>(input, &branch.path) {
+        // #8444: the slice path itself, and not the stages after it. yq's slice finds no node
+        // there, so every later stage runs on nothing and deletes nothing; the walk to the target
+        // still pads (`del(.[1].a[$i:][0])` over `[{a: [1, 2]}]` is `[{a: [1, 2]}, null]`).
+        let optional = matches!(flat[stage_index], Expr::Optional(_));
+        if let Some(slice) = yq_absent_delete_slice::<S>(&branch.path, &branch.value, optional) {
+            if sink(slice) == Demand::Stop {
+                return ResolveFlow::Stopped;
+            }
+        }
         return ResolveFlow::Exhausted;
     }
     if stage_index > last_dynamic {

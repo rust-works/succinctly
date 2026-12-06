@@ -5686,11 +5686,13 @@ does not hold (`{"b":1} | del(.a[(0,1):2])`, `{"a":null} | del(.a.b[(0,1):2])`) 
 because the slice resolver, told it is resolving a `del()` target (`yq_delete_context`), checks the target's
 path against the document (`names_document_node`) where a write would have created the key. That check reads
 `.field` and `.[n]` steps (through a `?`) only; a target path with any other step (a slice, a computed key) keeps the
-old answer, the count error. Still different: yq pads a sequence a `del()` target indexes past its end with `null`
-as a side effect (`{"a":[1]} | del(.a[3].b[(0,1):2])` prints `{"a":[1,null,null,null]}`, and `.a[0].b` through an
-empty sequence or a `null` prints `[null]`), which is not reproduced (this prints the document as it was, or still
-raises the count error for the `[0].b` shapes); and a negative index before the start of a sequence raises
-`index [-5] out of range` in yq and the count error here.
+old answer, the count error.
+yq pads a sequence a `del()` target indexes past its end with `null` as a side effect, and since [#8444](https://github.com/rust-works/succinctly/issues/8444) so does this, for a computed bound as for a literal one and still without evaluating a bound: `{"a":[1]} | del(.a[3].b[(0,1):2])` prints `{"a":[1,null,null,null]}`, `.a[0].b` through an empty sequence or a `null` prints `[null]`, and `del(.[1].a[error("y"):])` over `[{"a":[1,2]}]` prints `[{"a":[1,2]},null]` in both.
+The walk to the target pads an index into a `null` too, so `{"a":null} | del(.a[2][0].b[error("y"):])` is `{"a":[null,null,[null]]}` in both, where this raised `y`.
+A negative index before the start of a sequence raises `index [-5] out of range` in both.
+Two shapes still differ, both unfixed residuals.
+A *literal*-bound slice followed by more path (`del(.[1].a[1:][0])`, `del(.[1].a[1:] | .x)`) does not pad here, where yq pads and deletes nothing; the computed-bound spelling pads, as in yq.
+A stage after a computed slice of such a target that raises on no input (`del(.[1].a[$i:] | error("z"))`) raises `z` in yq, whose `error` runs on an empty context, and here pads without raising.
 
 The same three sites keep their *eager* shape in yq mode after
 [#2546](https://github.com/rust-works/succinctly/issues/2546) made jq mode's bound pull
@@ -5718,7 +5720,9 @@ and no longer floors/ceils as jq does (`succinctly jq` still does).
 So does a `null` bound ([#8431](https://github.com/rust-works/succinctly/issues/8431)).
 yq has no absent bound to read it as: `.[null:2]`, `.[~:2]`, `.[Null:2]`, `.[1:null]`, `.[(null):2]`, a computed `.[(.[5]):2]` and `null as $n | .[$n:2]` all raise `strconv.ParseInt: parsing "null": invalid syntax` (or the spelling it was given, `"~"`, `"Null"`), for a read, `=`, `|=` and `del` alike, and neither `?` nor `//` suppresses it.
 `succinctly yq` read such a bound as absent, as jq does, and now raises its usual `Array/string slice indices must be integers`; `succinctly jq` still reads it as absent.
-One case still differs: yq parses the *text* of a scalar tagged `!!null` explicitly, so over `[1, 2, 3, !!null 1]` `.[(.[3]):2]` is `[2]` there, where succinctly sees a `null` and refuses it (it answered `[1,2]` before).
+Two explicitly tagged scalars still differ, and neither is a divergence ADR-0018 permits: both are unfixed residuals.
+yq parses a bound's *text* whatever its tag, so over `[1, 2, 3, !!null 1]` `.[(.[3]):2]` is `[2]` there, where succinctly sees a `null` and refuses it (it answered `[1,2]` before).
+Likewise `.k as $i | .a[$i:]` with `k: !!bool 1` slices from 1 in yq (`[2,3]` over `a: [1, 2, 3]`), where succinctly sees `true` and refuses it ([#8444](https://github.com/rust-works/succinctly/issues/8444)).
 
 A *string* bound is not refused for being a string ([#8444](https://github.com/rust-works/succinctly/issues/8444)).
 yq parses its text like any other bound's, with its own `parseInt` (every `_` dropped, then a `0x`/`0X` or `0o` prefix, a sign, decimal digits), so `.["1":]`, `.["-1":]`, `.["0x1":]`, `"1" as $i | .[$i:]` and a `!!str 1` or quoted `"1"` node slice as the integer, on an array or a string, for a read, `=`, `|=` and `del` alike.
