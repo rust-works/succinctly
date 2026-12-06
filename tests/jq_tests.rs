@@ -416,12 +416,16 @@ fn test_slice_single_element_stays_array() {
 #[test]
 fn test_full_slice_returns_whole_array() {
     // `.[0:]` names every element, so jq hands back the original value and so do we (the
-    // borrowed fast path); `.[:]` is a syntax error in jq (#4407) and `.[:null]` takes the
-    // owned route.
-    query!(br"[0, 1, 2]", ".[0:]",
-        QueryResult::One(StandardJson::Array(_)) => {}
-    );
-    query!(br"[0, 1, 2]", ".[:null]",
+    // borrowed fast path). `.[:]` is a syntax error in jq (#4407); its spellings `.[:null]`,
+    // `.[null:]` and `.[null:null]` are the same fully open slice since #8424, which reads a
+    // literal `null` bound as an absent one, so they take the borrowed fast path too.
+    for filter in [".[0:]", ".[:null]", ".[null:]", ".[null:null]"] {
+        query!(br"[0, 1, 2]", filter,
+            QueryResult::One(StandardJson::Array(_)) => {}
+        );
+    }
+    // A bound computed at run time, `null` or not, stays a runtime slice: the owned route.
+    query!(br"[0, 1, 2]", ".[:(null | .)]",
         QueryResult::Owned(OwnedValue::Array(_)) => {}
     );
 }
