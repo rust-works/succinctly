@@ -15117,6 +15117,16 @@ fn construct_stage(stage: &Expr) -> bool {
         || matches!(stage, Expr::Literal(_) | Expr::Array(_) | Expr::Object(_))
 }
 
+/// Whether one of [`path_stages`]'s stages of `expr` is one `stage` accepts, found without
+/// collecting them.
+fn any_path_stage(expr: &Expr, stage: fn(&Expr) -> bool) -> bool {
+    match unwrap_paren(expr) {
+        Expr::Pipe(stages) => stages.iter().any(|inner| any_path_stage(inner, stage)),
+        Expr::Identity => false,
+        other => stage(other),
+    }
+}
+
 /// The last of [`path_stages`]'s stages of `expr`, found without collecting them: `None` when
 /// every stage is an identity.
 fn last_path_stage(expr: &Expr) -> Option<&Expr> {
@@ -94744,17 +94754,15 @@ fn bound_window_source<S: EvalSemantics>(source: &Expr, input: &OwnedValue) -> O
             }
             bound_window_source::<S>(inner, input)
         }
-        Expr::Pipe(_) => {
+        // The shape first, without collecting the stages: a pipe of static steps, the common
+        // source (`(.tags | .[0]) as $a`), declines here at no allocation.
+        Expr::Pipe(_) if any_path_stage(source, construct_stage) => {
             if super::eval_generic::embed_table_active() {
-                return None;
-            }
-            let mut stages = Vec::new();
-            path_stages(source, &mut stages);
-            if !stages.iter().copied().any(construct_stage) {
                 return None;
             }
             construct_read::<S>(source, input)
         }
+        Expr::Pipe(_) => None,
         _ => eval_owned_slice_door::<S>(source, input),
     }
 }
