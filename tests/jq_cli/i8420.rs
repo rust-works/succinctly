@@ -1,11 +1,16 @@
-//! #8420: a slice inside a pipe operand of a constructor (`[.[0:1], (. | .[0:1])]`) was a copy on
-//! `succinctly jq`'s default route. #8398 gave a bare slice operand an owned door, a window on the
-//! input's storage, but a pipe operand went to the static-read door, which declined on its slice
-//! stage, so the whole construction bridged and its slices shared nothing with the input. jq reads
-//! both operands as views on one storage with the same offset and length, and `jv_equal` finds two
-//! such views identical before it compares `nan` with `nan`, so `.[0] == .[1]` was `true` in jq 1.7.1
-//! and `false` here. The construct door now reads a pipe operand stage by stage: a slice stage as
-//! the lone `.[a:b]` stage is read, a run of static `.name` / `.[n]` steps as before.
+//! #8420: a constructor operand that is a pipe with a slice stage (`[.[0:1], (. | .[0:1])]`,
+//! `(.[0:2] | .[0:1])`, `[.[0:1]][0]`) had no owned door. #8398 gave a bare slice operand one, a
+//! window on the input's storage, but a pipe operand went to the static-read door, which declined
+//! on its slice stage, so the whole construction went through the re-index bridge: the value was
+//! written out as text and read back, at its full size where its subtrees share storage. A fold
+//! building one each step (`reduce range(30) as $i (0; [., 1] | [.[0:2], (. | .[0:1])]) | 1`) was
+//! killed at a 3 GB cap where jq 1.7.1 answers at once. The construct door now reads a pipe operand
+//! stage by stage: a slice stage as the lone `.[a:b]` stage is read, a run of static `.name` /
+//! `.[n]` steps as before.
+//!
+//! The slices it reads are windows, as jq's views are, so `jv_equal`'s identity holds between them:
+//! the identity rows below hold the door to the answer #8413 gives the bridge's slices
+//! (`tests/jq_cli/i8413.rs` pins the two spellings it shares with the issue there).
 //!
 //! The rows run on every route [`super::i8310::check`] does. Every expected answer was captured from
 //! `/usr/bin/jq` (1.7.1, macOS arm64) with the same program.
@@ -17,15 +22,13 @@ use anyhow::Result;
 use super::i8310::check;
 use crate::{spawn_with_signal_retry, succinctly_bin};
 
-/// The issue's rows and their spellings: a slice behind identity stages on either side, nested
+/// The issue's spellings (its own two rows are #8413's): a slice behind identity stages, nested
 /// parentheses, an object constructor, `?`, an open bound, a slice of a slice, which jq reads as a
 /// view on the same storage at the same offset, a slice read back out of a constructor, and a slice
 /// of a bound array.
 #[test]
 fn a_slice_in_a_pipe_operand_is_the_same_view_as_jq_reads_it_8420() -> Result<()> {
     let rows: Vec<(&str, &str, &str, &str, i32)> = [
-        "[nan,1] | [.[0:1], (. | .[0:1])] | .[0] == .[1]",
-        "[nan,1] | [(. | .[0:1]), (.[0:1] | .)] | .[0] == .[1]",
         "[nan,1] | [.[0:1], (. | . | .[0:1] | .)] | .[0] == .[1]",
         "[nan,1] | {a: .[0:1], b: (. | .[0:1])} | .a == .b",
         "[nan,1] | [.[0:1], ((.) | (.[0:1]))] | .[0] == .[1]",
@@ -178,4 +181,35 @@ fn the_issues_row_over_stdin_answers_as_jq_8420() -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// A fold whose step builds a constructor with a sliced pipe operand keeps the windows it builds,
+/// so N = 30 answers at once, as in jq, on every route the shipped evaluators included. The result
+/// is not printed: its text doubles every step.
+#[test]
+fn a_fold_building_a_sliced_pipe_operand_answers_at_depth_8420() -> Result<()> {
+    check(&[
+        (
+            "reduce range(30) as $i (0; [., 1] | [.[0:2], (. | .[0:1])]) | 1",
+            "",
+            "1\n",
+            "",
+            0,
+        ),
+        (
+            "reduce range(30) as $i (0; [., 1] | [., (.[0:2] | .[0:1])]) | 1",
+            "",
+            "1\n",
+            "",
+            0,
+        ),
+        // The value itself, at a depth small enough to print.
+        (
+            "reduce range(3) as $i (0; [., 1] | [., (.[0:2] | .[0:1])])",
+            "",
+            "[[[[[[0,1],[0]],1],[[[0,1],[0]]]],1],[[[[[0,1],[0]],1],[[[0,1],[0]]]]]]\n",
+            "",
+            0,
+        ),
+    ])
 }
