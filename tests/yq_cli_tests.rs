@@ -31029,15 +31029,15 @@ fn test_length_field_and_index_read_a_nodes_tag_before_its_text_3533() -> Result
 
 /// #3533: the jq-only builtins reach the same null tests, behind
 /// `--jq-extensions`, so there is no yq oracle and what is pinned is jq's own
-/// model (`null | first` is `null`, `"null" | first` is `Cannot index string
+/// model (`null | last` is `null`, `"null" | last` is `Cannot index string
 /// with number`, `null | values` is empty, `"null" | values` is `"null"`),
-/// applied to the node's tag.
+/// applied to the node's tag. Bare `first` after a pipe is refused in yq mode,
+/// with the flag or without it, as yq refuses it (#8444), so `last` stands for both.
 #[test]
 fn test_first_last_and_values_read_a_nodes_tag_before_its_text_3533() -> Result<()> {
     let args = ["-o=json", "-I=0", "--jq-extensions"];
 
     for (doc, filter, want) in [
-        ("a: !!null foo\n", ".a | first", "null"),
         ("a: !!null foo\n", ".a | last", "null"),
         ("a: !!null foo\n", ".a | values", ""),
         ("a: !!null foo\n", ".a | length", "0"),
@@ -31045,7 +31045,7 @@ fn test_first_last_and_values_read_a_nodes_tag_before_its_text_3533() -> Result<
         ("a: !!str null\n", ".a | length", "4"),
         // Untagged scalars keep reading their text.
         ("a: null\n", ".a | values", ""),
-        ("a: null\n", ".a | first", "null"),
+        ("a: null\n", ".a | last", "null"),
         ("a: \"null\"\n", ".a | values", r#""null""#),
     ] {
         let (out, code) = run_yq_stdin(filter, doc, &args)?;
@@ -31054,9 +31054,8 @@ fn test_first_last_and_values_read_a_nodes_tag_before_its_text_3533() -> Result<
     }
 
     for (doc, filter) in [
-        ("a: !!str null\n", ".a | first"),
         ("a: !!str null\n", ".a | last"),
-        ("a: !!str ~\n", ".a | first"),
+        ("a: !!str ~\n", ".a | last"),
     ] {
         let (_out, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &args)?;
         assert_eq!(code, 1, "{doc:?} {filter}: stderr {stderr:?}");
@@ -41386,15 +41385,16 @@ fn test_first_over_lazy_prefix_applies_every_stage_1565() -> Result<()> {
             "a: 1\nb: 2\nc: 3\n",
             "\"3\"\n",
         ),
-        // `OneCursor` arm, via `first` over a `LazyKeys` cons-list walk.
+        // `OneCursor` arm, via `.[0]` over a `LazyKeys` cons-list walk (a bare `first` after a
+        // pipe is refused in yq mode, as yq refuses it, #8444).
         (
-            "limit(1; keys | first | ascii_upcase)",
+            "limit(1; keys | .[0] | ascii_upcase)",
             "a: 1\nb: 2\n",
             "\"A\"\n",
         ),
         // `Owned` arm again, but from a `LazySeq` (`map(f)`) source.
         (
-            "limit(1; map(. + 1) | first | . + 100)",
+            "limit(1; map(. + 1) | .[0] | . + 100)",
             "- 1\n- 2\n- 3\n",
             "102\n",
         ),
@@ -67362,8 +67362,8 @@ fn test_yq_last_is_gated_behind_jq_extensions_3560() -> Result<()> {
     // A mapping key spelled like the keyword is a field name, not the builtin.
     let (out, code) = run_yq_stdin(".last", "last: 7\n", &[])?;
     assert_eq!((out.trim(), code), ("7", 0));
-    // `first` is yq's own operator and stays ungated.
-    let (out, code) = run_yq_stdin(".a | first", "a: [1, 2]\n", &[])?;
+    // `first` is yq's own operator and stays ungated (at the head: after a pipe yq refuses it, #8444).
+    let (out, code) = run_yq_stdin("first", "[1, 2]\n", &[])?;
     assert_eq!((out.trim(), code), ("1", 0));
     // jq mode is a different reference and keeps `last`.
     let (out, _, code) = run_jq_stdin_with_stderr("last", "[1,2]", &["-c"])?;
