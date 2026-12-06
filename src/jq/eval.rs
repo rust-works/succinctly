@@ -13737,30 +13737,79 @@ fn eval_pipe_fused_slice_read<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     exprs: &[Expr],
     value: &StandardJson<'a, W>,
 ) -> Option<OwnedValue> {
-    if slices_a_bridged_window::<S, W>(exprs, value) {
-        return None;
+    if let Fused::Answered(answer) = bridged_slice_of_slice::<S, W>(exprs, value) {
+        return answer;
     }
     super::eval_generic::fused_slice_pipe_head::<S, StandardJson<'a, W>>(exprs, value.clone(), None)
         .map(|(owned, _)| owned)
 }
 
-/// Whether the fused head must decline a slice of a slice (`E[a:b][c:d]`) because its target is an
-/// array the reindex bridge wrote from a value (#8425). The fused head copies the second slice's
-/// elements out of the first one's range, which jq never does: its slice of a slice is a window on
-/// the same storage at the composed offset, so `[nan,1,2] | .[0:2][0:1] == .[0:1]` is `true` there
-/// (`jv_equal` compares handles first) and was `false` here. Declined, the ordinary route slices
-/// the value's storage (#8413's window) and then that window (`ArrayVec::slice` composes the
-/// offsets, as `jvp_array_slice` adds them). One definition for both pipe drivers' heads.
-fn slices_a_bridged_window<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
+/// Whether [`bridged_slice_of_slice`] settled a pipe head.
+enum Fused {
+    /// It answered: the value, or `None` to leave the pipe to the ordinary route, as the fused
+    /// head's own decline does.
+    Answered(Option<OwnedValue>),
+    /// Not its shape: the fused head is asked as before.
+    NotAsked,
+}
+
+/// The fused slice of a slice (`E[a:b][c:d]`) of an array the reindex bridge wrote from a value
+/// (#8425), for both pipe heads. The fused head copies the second slice's elements out of
+/// the first one's range, which jq never does: its slice of a slice is a window on the same
+/// storage at the composed offset, so `[nan,1,2] | .[0:2][0:1] == .[0:1]` is `true` there
+/// (`jv_equal` compares handles first) and was `false` here. This slices the value's storage
+/// instead (`ArrayVec::slice_of_slice`, which copies only the second range where jq's first
+/// slice is a copy, so a loop of `.[$i:][:2]` keeps no tail alive). An array the bridge did not
+/// write, or one it cannot hand back, takes the fused head's copy from the same resolved ranges.
+/// One definition for both pipe drivers' heads; out of line for the reason they are.
+#[inline(never)]
+fn bridged_slice_of_slice<'a, S: EvalSemantics, W: Clone + AsRef<[u64]>>(
     exprs: &[Expr],
-    value: &StandardJson<'_, W>,
-) -> bool {
-    S::TAG == EvalTag::Jq
-        && matches!(exprs.get(1), Some(Expr::Slice { .. }))
-        && matches!(
-            bridge_source_for_value::<S, W>(value),
-            Some(OwnedValue::Array(_))
-        )
+    value: &StandardJson<'a, W>,
+) -> Fused {
+    if S::TAG != EvalTag::Jq
+        || !matches!(exprs.get(1), Some(Expr::Slice { .. }))
+        || !super::value::bridge_provenance::active()
+    {
+        return Fused::NotAsked;
+    }
+    let Some((elements, outer, inner)) = super::eval_generic::fused_slice_of_slice_parts::<
+        S,
+        StandardJson<'a, W>,
+    >(exprs, value.clone(), None) else {
+        return Fused::Answered(None);
+    };
+    if let Some(OwnedValue::Array(source)) =
+        bridge_source_for_value::<S, W>(&StandardJson::Array(elements))
+    {
+        let window = source.slice_of_slice(outer.clone(), inner.clone());
+        // Provenance's own check, over the range alone, as the slice arm makes it.
+        #[cfg(debug_assertions)]
+        {
+            let fresh = array_index::memo::uncounted(|| {
+                super::eval_generic::fused_slice_of_slice_copy::<S, StandardJson<'a, W>>(
+                    &elements, &outer, &inner,
+                )
+            });
+            debug_assert!(
+                fresh.as_ref().is_some_and(|fresh| match fresh {
+                    OwnedValue::Array(fresh) =>
+                        fresh.len() == window.len()
+                            && fresh.iter().zip(window.iter()).all(|(f, w)| {
+                                !nests_within(w, super::value::MAX_VALUE_TREE_DEPTH)
+                                    || super::value::bridge_round_trip_eq(w, f)
+                            }),
+                    _ => false,
+                }),
+                "#8425: a bridged slice of a slice {window:?} is not the range {fresh:?}"
+            );
+        }
+        return Fused::Answered(Some(OwnedValue::Array(window)));
+    }
+    Fused::Answered(super::eval_generic::fused_slice_of_slice_copy::<
+        S,
+        StandardJson<'a, W>,
+    >(&elements, &outer, &inner))
 }
 
 /// [`eval_each_pipe`]'s fused head (#6692): the slice stage and the read after it answered from the
@@ -13777,14 +13826,14 @@ fn eval_each_fused_slice_read<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     optional: bool,
     sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
 ) -> Option<Flow> {
-    if slices_a_bridged_window::<S, W>(exprs, value) {
-        return None;
-    }
-    let (owned, rest) = super::eval_generic::fused_slice_pipe_head::<S, StandardJson<'a, W>>(
-        exprs,
-        value.clone(),
-        None,
-    )?;
+    let (owned, rest) = match bridged_slice_of_slice::<S, W>(exprs, value) {
+        Fused::Answered(answer) => (answer?, &exprs[2..]),
+        Fused::NotAsked => super::eval_generic::fused_slice_pipe_head::<S, StandardJson<'a, W>>(
+            exprs,
+            value.clone(),
+            None,
+        )?,
+    };
     Some(if rest.is_empty() {
         match sink(Item::Owned(owned)) {
             Demand::Continue => Flow::Exhausted,

@@ -191,6 +191,19 @@ fn a_slice_of_a_slice_is_a_window_at_the_composed_offset_8425() -> Result<()> {
             "[range(65537) | nan] | .[65535:65537][0:1] == .[65535:65536]",
             "true\n",
         ),
+        // A first slice jq copies: each evaluation is its own array, and so is its slice.
+        row(
+            "[range(65540) | nan] | .[65536:][0:1] == .[65536:][0:1]",
+            "false\n",
+        ),
+        row(
+            "[range(65540) | nan] | 65536 as $i | .[$i:][0:1] == .[$i:][0:1]",
+            "false\n",
+        ),
+        row(
+            "{a:[nan,1,2]} | 0 as $i | .a[$i:2][0:1] == .a[0:1]",
+            "true\n",
+        ),
     ];
     check(rows)
 }
@@ -240,4 +253,36 @@ fn a_window_through_a_constructor_or_binding_is_one_value_8413() -> Result<()> {
         row("[nan] | [., .] | unique | length", "1\n"),
     ];
     check(rows)
+}
+
+/// Past 65,536 elements into the storage jq copies the first slice of a slice, and the answer
+/// holds only the second slice's elements (#8425's review): when it was a window on the copied
+/// tail, a loop of `.[$i:][:2]` over 72,000 elements kept every tail alive and peaked at 732 MB
+/// (jq 1.7.1, which keeps them too: 383 MB). The size bounds what a regression can take.
+#[cfg(unix)]
+#[test]
+fn a_loop_of_slices_past_the_copy_offset_keeps_no_tail_alive_8425() -> Result<()> {
+    for program in [
+        "[range(72000)] | [range(72000) as $i | .[$i:][:2]] | length",
+        "[range(72000)] | [range(72000) as $i | .[$i:] | .[:2]] | length",
+        "[range(72000)] | [range(72000) as $i | .[$i:][1:3]] | length",
+    ] {
+        let (stderr, code, peak) = super::i8381::run_peak(program, 8 << 30)?;
+        assert_eq!((code, stderr.as_str()), (0, ""), "{program}");
+        assert!(
+            peak < 200 << 20,
+            "{program}: peaked at {} MB, a tail kept behind each answer",
+            peak >> 20
+        );
+    }
+    check(&[
+        row(
+            "[range(72000)] | [range(72000) as $i | .[$i:][:2]] | .[65535:65538]",
+            "[[65535,65536],[65536,65537],[65537,65538]]\n",
+        ),
+        row(
+            "[range(72000)] | [range(72000) as $i | .[$i:][:2]] | length",
+            "72000\n",
+        ),
+    ])
 }
