@@ -14759,9 +14759,13 @@ fn construct_operand<S: EvalSemantics>(expr: &Expr, input: &OwnedValue) -> Optio
 }
 
 /// Whether `marker` names no document node and no owned position, certifies nothing against a
-/// path register and is no fold's shared loop element ([`Origin::Untracked`] with no `node`): the
-/// marker [`bound_window_expr`] splices, which carries nothing of a binding's identity but its
-/// value's storage, so a door may read it by value (#8418).
+/// path register and is no fold's shared loop element ([`Origin::Untracked`] with no `node`), so it
+/// carries nothing of a binding's identity but its value's storage, and a door may read it by value
+/// (#8418). That is every marker of that shape, not only the one [`bound_window_expr`] splices: a
+/// container named argument shared by [`substitute_named_args`] (#5690), a container a value-position
+/// bind keeps its identity with (`(. + [nan]) as $x`, `substitute_bound_var_at`'s
+/// `keep_container_identity`, #3069), and an index key [`owned_to_expr`] would rebuild
+/// ([`owned_index_key_to_expr`], #3943). Each evaluates as its plain value, which the clone shares.
 fn unplaced_untracked_marker(marker: &Tracked) -> bool {
     marker.origin == Origin::Untracked && marker.node.is_none() && !marker.fold_share
 }

@@ -234,3 +234,118 @@ fn a_bound_slice_reads_as_jq_reads_it_8418() -> Result<()> {
         ),
     ])
 }
+
+/// Rows from #8426's review: another source of the marker the construct door reads by value (a
+/// container a value-position bind keeps its identity with), a write through a bound window, string
+/// windows past ASCII and at the whole string, `$a` in a path position (a refusal, as in jq), and
+/// `$a` captured by a nested `def` and read inside `foreach`, `limit` and `reduce`.
+#[test]
+fn a_bound_slice_reads_as_jq_in_the_reviews_rows_8418() -> Result<()> {
+    check(&[
+        (
+            "[1] | (. + [nan]) as $x | {a: $x} | .a == $x",
+            "",
+            "true\n",
+            "",
+            0,
+        ),
+        (
+            "[1] | (. + [nan]) as $x | [., $x] | .[1] == $x",
+            "",
+            "true\n",
+            "",
+            0,
+        ),
+        (
+            "[1,2,3] | .[0:2] as $a | [., ($a | .[2] = 7)]",
+            "",
+            "[[1,2,3],[1,2,7]]\n",
+            "",
+            0,
+        ),
+        (
+            "\"héllo\" | .[1:3] as $s | [$s, ($s|length)]",
+            "",
+            "[\"él\",2]\n",
+            "",
+            0,
+        ),
+        (
+            "\"1\" | .[0:] as $s | [$s, $s+\"1\"]",
+            "",
+            "[\"1\",\"11\"]\n",
+            "",
+            0,
+        ),
+        (
+            "[1,2,3] | .[0:1] as $a | try path($a[0]) catch .",
+            "",
+            "\"Invalid path expression near attempt to access element 0 of [1]\"\n",
+            "",
+            0,
+        ),
+        (
+            "[1,2,3] | .[1:] as $a | def f: [., $a]; f",
+            "",
+            "[[1,2,3],[2,3]]\n",
+            "",
+            0,
+        ),
+        (
+            "[1,2,3] | .[1:] as $a | def f($n): [$n, $a]; f(.[0])",
+            "",
+            "[1,[2,3]]\n",
+            "",
+            0,
+        ),
+        (
+            "[1,2,3] | .[1:] as $a | [foreach range(2) as $i (.; [., $a]; length)]",
+            "",
+            "[2,2]\n",
+            "",
+            0,
+        ),
+        (
+            "[1,2,3] | .[1:] as $a | [limit(2; foreach range(5) as $i (.; [$a, $i]; .))]",
+            "",
+            "[[[2,3],0],[[2,3],1]]\n",
+            "",
+            0,
+        ),
+        (
+            "[1,2,3] | .[0:1] as $a | reduce range(2) as $i (.; [., $a]) | length",
+            "",
+            "2\n",
+            "",
+            0,
+        ),
+    ])
+}
+
+/// The `--argjson` source of the same marker (#5690), on `succinctly jq`'s own routes: as given and
+/// behind a recursive `def`. Not through `i8310::check`, which passes no named arguments.
+#[test]
+fn a_container_named_argument_reads_as_jq_in_a_construction_8418() -> Result<()> {
+    const D: &str = "def d($n): if $n <= 0 then . else d($n - 1) end; ";
+    let program = "[1] | [., $x] | .[1] == $x";
+    for form in [program.to_string(), format!("{D}{program}")] {
+        let (output, code) = spawn_with_signal_retry(
+            || {
+                let mut command = Command::new(succinctly_bin());
+                command.args(["jq", "-nc", "--argjson", "x", "[nan]", &form]);
+                command
+            },
+            None,
+        )?;
+        assert_eq!(
+            (
+                String::from_utf8(output.stdout)?.as_str(),
+                String::from_utf8(output.stderr)?.as_str(),
+                code
+            ),
+            ("true\n", "", 0),
+            "{form}"
+        );
+    }
+    Ok(())
+}
