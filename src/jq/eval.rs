@@ -14742,6 +14742,15 @@ fn construct_operand<S: EvalSemantics>(expr: &Expr, input: &OwnedValue) -> Optio
         Expr::Literal(lit) => Some(literal_to_owned(lit)),
         Expr::Array(inner) => construct_array::<S>(inner, input),
         Expr::Object(entries) => construct_object::<S>(entries, input),
+        // #8398: a slice of the input (`[.[0:2], .[0:1]]`, `{a: ., b: .[0:1]}`), read as the lone
+        // `.[a:b]` stage is ([`eval_owned_slice_door`]): a window on the input's storage, and a
+        // decline wherever the slice would raise or the input is not an array or a string. Without
+        // it the construction bridged, and a fold building one each step wrote its state out and
+        // read it back as a tree sharing nothing, so the state's text doubled every step.
+        Expr::Slice { .. }
+        | Expr::SliceExpr { .. }
+        | Expr::Try { catch: None, .. }
+        | Expr::Optional(_) => eval_owned_slice_door::<S>(expr, input),
         other => construct_read(other, input),
     }
 }
