@@ -17537,6 +17537,35 @@ fn fold_pipe_stages<S: EvalSemantics, V: DocumentValue>(
                 };
             }
         }
+        // #8438: yq's `.a[S:T]` with a computed bound is the pipe `.a | .[S:T]`, so a read after it
+        // (`.a[$i:] | length`, `[0]`) meets the slice here, past the pipe's head, where the fused
+        // read (#4195) is not asked. Asked here for that stage, so the read answers from the
+        // slice's range instead of building the slice: what `E[S:T] | length` did when its slice
+        // was the head. Not when a later stage reads path context, as at the head.
+        if S::TAG == EvalTag::Yq
+            && j + 1 < stages.len()
+            && expr.is_yq_bound_slice_stage()
+            && !stages[j..].iter().any(needs_path_context)
+        {
+            current = match one_value_of(current) {
+                Ok((value, cursor)) => {
+                    match fused_slice_pipe_head::<S, V>(&stages[j..], value.clone(), cursor) {
+                        Some((owned, rest)) => {
+                            return fold_pipe_stages::<S, V>(
+                                GenericResult::Owned(owned),
+                                rest,
+                                optional,
+                            );
+                        }
+                        None => match cursor {
+                            Some(cursor) => GenericResult::OneCursor(cursor),
+                            None => GenericResult::One(value),
+                        },
+                    }
+                }
+                Err(other) => other,
+            };
+        }
         current = match current {
             // The previous stage produced `vs` before terminating in
             // `outer_control` (#400, #494): pipe that prefix through
@@ -63463,31 +63492,47 @@ mod tests {
     }
 
     /// #8438: yq parses `.a[S:T]` with a computed bound to the chain `.a | .[S:T]`, whose bounds
-    /// read the array. The fused read looks through that chain as it does #4406's literal one, so
-    /// `.k as $i | .a[$i:] | length` answers from the range instead of building a slice of the
-    /// whole array (0.17 s and 72 MB against 0.61 s and 304 MB over a 20 MB document). The bounds
-    /// read the array, not the input: `length` is the array's.
+    /// read the array, and splices it into the pipe around it, so `.a[$i:] | length` is the pipe
+    /// `.a | .[$i:] | length`. `fold_pipe_stages` asks the fused read (#4195) at that slice stage,
+    /// past the pipe's head, so the read answers from the range instead of building a slice of the
+    /// whole array (0.17 s and 72 MB against 0.61 s and 304 MB over a 20 MB document); a chain left
+    /// nested (`.a[$i:]` alone, an operand) is read through as #4406's literal one is. Either way
+    /// the bounds read the array, not the input: `length` is the array's.
     #[test]
     fn test_fused_navigated_computed_slice_read_8438() {
         use crate::jq::{parse_with_mode, ParserMode};
-        let pipe = |src: &str| {
-            let Expr::Pipe(stages) = parse_with_mode(src, ParserMode::Yq).unwrap() else {
+        let yq = |src: &str| parse_with_mode(src, ParserMode::Yq).unwrap();
+        // The spliced pipe: its second stage is the bound stage, fusable with the read after it.
+        let spliced = |src: &str| {
+            let Expr::Pipe(stages) = yq(src) else {
                 panic!("a pipe: {src}"); // patchcov: coverage tolerate-line reason="unreachable: every source below parses to a pipe; the test's own malformed-fixture message (#8438)"
             };
-            stages
+            assert!(stages[1].is_yq_bound_slice_stage(), "{src}");
+            fusable_slice_read(&stages[1..]).map(|(_, read)| read)
         };
-        let gate = |src: &str| fusable_slice_read(pipe(src).as_slice()).map(|(_, read)| read);
-        assert_eq!(gate(".a[$i:] | length"), Some(SliceRead::Length));
-        assert_eq!(gate(".a[(length - 2):] | length"), Some(SliceRead::Length));
-        assert_eq!(gate(".a.b[:(.[0])]? | .[0]"), Some(SliceRead::Index(0)));
+        assert_eq!(spliced(".a[$i:] | length"), Some(SliceRead::Length));
+        assert_eq!(
+            spliced(".a[(length - 2):] | .[0]"),
+            Some(SliceRead::Index(0))
+        );
+        assert_eq!(spliced(".a[(.[] | 1):] | length"), None);
+        // A chain left nested, followed by a read: the pair the pipe's head is asked about.
+        let pair = |chain: &str, read: &str| vec![yq(chain), yq(read)];
+        let gate = |chain: &str, read: &str| {
+            fusable_slice_read(pair(chain, read).as_slice()).map(|(_, read)| read)
+        };
+        assert_eq!(gate(".a[$i:]", "length"), Some(SliceRead::Length));
+        assert_eq!(gate(".a[(length - 2):]", "length"), Some(SliceRead::Length));
+        assert_eq!(gate(".a.b[:(.[0])]?", ".[0]"), Some(SliceRead::Index(0)));
         // A prefix or a bound that is not pure keeps the ordinary route.
-        assert_eq!(gate(".a[]?[$i:] | length"), None);
-        assert_eq!(gate(".a[(.[] | 1):] | length"), None);
+        assert_eq!(gate(".a[]?[$i:]", "length"), None);
+        assert_eq!(gate(".a[(.[] | 1):]", "length"), None);
         let json = br#"{"a":[10,20,30,40,50],"b":{"c":[1,2,3]},"k":1,"s":"hello"}"#;
         let index = JsonIndex::build(json);
         let root = index.root(json);
         let fused = |src: &str, with_cursor: bool| {
-            let stages = pipe(src);
+            let (chain, read) = src.split_once(" | ").unwrap();
+            let stages = pair(chain, read);
             let (slice, read) = fusable_slice_read(stages.as_slice()).unwrap();
             try_fused_slice_read::<YqSemantics, _>(
                 slice,

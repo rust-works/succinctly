@@ -8,11 +8,13 @@
 //! `k`). Every row was captured from yq v4.53.3 (Homebrew, `-o=json -I=0`), and the jq-mode rows
 //! from jq 1.7.1, which keeps the whole input as `.`.
 
+use std::io::Write;
 use std::process::Command;
 
 use anyhow::Result;
+use tempfile::NamedTempFile;
 
-use crate::{run_yq_stdin_with_stderr, spawn_with_signal_retry};
+use crate::{run_yq_files, run_yq_stdin_with_stderr, spawn_with_signal_retry};
 
 const MAP: &str = "a: [1, 2, 3]\nb: [4, 5, 6, 7]\nk: 1\ns: hello\nn: 2\n";
 const NESTED: &str = "- [1, 2, 3]\n- [4, 5, 6, 7]\n";
@@ -255,4 +257,46 @@ fn jq_mode_reads_a_slice_bound_against_the_whole_input_8438() -> Result<()> {
         assert_eq!(code, 0, "{filter}");
     }
     Ok(())
+}
+
+/// A write, `del` or `with` through a variable's slice followed by a pipe changes nothing, exit 0,
+/// as in yq: the slice is a fresh array with no place in the document. This raised `Invalid path
+/// expression` while the chain was one nested stage of the pipe (#8441's review). `-i` leaves the
+/// file byte for byte, comments and anchors included, as yq does.
+#[test]
+fn a_write_through_a_variables_slice_changes_nothing_8438() -> Result<()> {
+    let doc = "a: [1,2,3,4]\nk: 1\nj: 1\n";
+    let same = "{\"a\":[1,2,3,4],\"k\":1,\"j\":1}\n";
+    check(&[
+        (".k as $i | .a as $v | ($v[$i:] | .[0]) = 1", doc, same),
+        (".k as $i | .a as $v | ($v[$i:] | .[0]) |= 1", doc, same),
+        (".k as $i | .a as $v | del($v[$i:] | .[0])", doc, same),
+        (
+            ".k as $i | .a as $v | with($v[$i:] | .[0]; . = 1)",
+            doc,
+            same,
+        ),
+    ])?;
+    let text = "# head\na: &x [1, 2, 3, 4] # line\nk: 1\nj: 1\nc: *x\n";
+    for filter in [
+        ".k as $i | .a as $v | ($v[$i:] | .[0]) = 1",
+        ".k as $i | .a as $v | del($v[$i:] | .[0])",
+    ] {
+        let mut file = NamedTempFile::new()?;
+        write!(file, "{text}")?;
+        let (_, stderr, code) = run_yq_files(filter, &[file.path()], &["-i"])?;
+        assert_eq!(code, 0, "{filter}: {stderr}");
+        assert_eq!(std::fs::read_to_string(file.path())?, text, "{filter}");
+    }
+    Ok(())
+}
+
+/// `parent` of a node below a computed slice's element reads that element, as in yq.
+#[test]
+fn parent_below_a_computed_slices_element_8438() -> Result<()> {
+    check(&[(
+        ".k as $i | .b[$i:][0].x | parent | length",
+        "b: [{x: 1}, {x: 2}, {x: 3}]\nk: 1\n",
+        "1\n",
+    )])
 }
