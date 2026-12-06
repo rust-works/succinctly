@@ -5953,6 +5953,113 @@ impl OwnedValue {
         Some((written, w.held))
     }
 
+    /// Whether a NaN-valued number literal is reachable from this value, each shared storage
+    /// looked at once (#8419): a handle that another handle shares is remembered by its
+    /// storage, so a value whose spelled-out tree doubles at every level (`[., .[0:1]]` folded
+    /// N times) costs its distinct nodes, not its 2^N paths. A shared array storage's elements
+    /// are judged once, at the first window on it met, and each window is answered from the
+    /// running count of reaching elements, as #7946's [`written_and_held_nodes`] counts them.
+    ///
+    /// A plain walk, stopping at the first literal found and remembering nothing, is tried first
+    /// for at most [`NAN_LITERAL_PLAIN_VISITS`] nodes: the bridge asks this of every value it
+    /// takes, and remembering a part that another handle holds (`to_entries` shares every value
+    /// it places) cost a map entry per call on values met only once (+1.5% instructions on a
+    /// 200,000-key `with_entries`). Only a value larger than that is walked again with the memo.
+    ///
+    /// [`written_and_held_nodes`]: Self::written_and_held_nodes
+    pub(crate) fn reaches_nan_literal(&self) -> bool {
+        /// The answer, or `None` once `budget` nodes have been visited.
+        fn plain(value: &OwnedValue, budget: &mut usize) -> Option<bool> {
+            #[cfg(test)]
+            NAN_LITERAL_PLAIN_WALK_VISITS.with(|visits| visits.set(visits.get() + 1));
+            *budget = budget.checked_sub(1)?;
+            match value {
+                OwnedValue::NumberLiteral(NumberRepr::Float(f), _) => Some(f.is_nan()),
+                OwnedValue::Array(items) => {
+                    for child in items {
+                        if plain(child, budget)? {
+                            return Some(true);
+                        }
+                    }
+                    Some(false)
+                }
+                OwnedValue::Object(map) => {
+                    for child in map.values() {
+                        if plain(child, budget)? {
+                            return Some(true);
+                        }
+                    }
+                    Some(false)
+                }
+                OwnedValue::Null
+                | OwnedValue::Bool(_)
+                | OwnedValue::Int(_)
+                | OwnedValue::Float(_)
+                | OwnedValue::NumberLiteral(..)
+                | OwnedValue::SpelledScalar(..)
+                | OwnedValue::String(_) => Some(false),
+            }
+        }
+        if let Some(reaches) = plain(self, &mut { NAN_LITERAL_PLAIN_VISITS }) {
+            return reaches;
+        }
+        struct Seen {
+            /// A shared object's verdict, by its storage.
+            objects: alloc::collections::BTreeMap<(usize, usize), bool>,
+            /// A shared array storage's running counts of reaching elements, by its address:
+            /// entry `i` counts the first `i` elements.
+            counts: alloc::collections::BTreeMap<usize, Vec<usize>>,
+        }
+        fn walk(value: &OwnedValue, seen: &mut Seen) -> bool {
+            #[cfg(test)]
+            NAN_LITERAL_WALK_VISITS.with(|visits| visits.set(visits.get() + 1));
+            match value {
+                OwnedValue::NumberLiteral(NumberRepr::Float(f), _) => f.is_nan(),
+                OwnedValue::Array(items) if items.is_shared() => {
+                    let (addr, start, len) = items.storage_key();
+                    if !seen.counts.contains_key(&addr) {
+                        let all = items.inner.as_slice();
+                        let mut counts = Vec::with_capacity(all.len() + 1);
+                        let mut count = 0usize;
+                        counts.push(count);
+                        for child in all {
+                            count += usize::from(walk(child, seen));
+                            counts.push(count);
+                        }
+                        seen.counts.insert(addr, counts);
+                    }
+                    let counts = &seen.counts[&addr];
+                    counts[start + len] != counts[start]
+                }
+                OwnedValue::Array(items) => items.iter().any(|child| walk(child, seen)),
+                OwnedValue::Object(map) if map.is_shared() => {
+                    let key = map.storage_key();
+                    if let Some(&reaches) = seen.objects.get(&key) {
+                        return reaches;
+                    }
+                    let reaches = map.values().any(|child| walk(child, seen));
+                    seen.objects.insert(key, reaches);
+                    reaches
+                }
+                OwnedValue::Object(map) => map.values().any(|child| walk(child, seen)),
+                OwnedValue::Null
+                | OwnedValue::Bool(_)
+                | OwnedValue::Int(_)
+                | OwnedValue::Float(_)
+                | OwnedValue::NumberLiteral(..)
+                | OwnedValue::SpelledScalar(..)
+                | OwnedValue::String(_) => false,
+            }
+        }
+        walk(
+            self,
+            &mut Seen {
+                objects: alloc::collections::BTreeMap::new(),
+                counts: alloc::collections::BTreeMap::new(),
+            },
+        )
+    }
+
     /// [`reindexed`](Self::reindexed)'s document, spelled as `S` spells it but
     /// keeping no provenance -- for a caller that serializes with one mode's
     /// spelling and evaluates under another (`succinctly yq` re-indexes its
@@ -7728,6 +7835,18 @@ impl<T: Into<Self>> From<Vec<T>> for OwnedValue {
     }
 }
 
+/// The most nodes [`OwnedValue::reaches_nan_literal`] visits without remembering any before it
+/// starts again with the memo (#8419).
+const NAN_LITERAL_PLAIN_VISITS: usize = 1 << 16;
+
+#[cfg(test)]
+std::thread_local! {
+    /// The nodes [`OwnedValue::reaches_nan_literal`]'s memo walk has visited on this thread (#8419).
+    static NAN_LITERAL_WALK_VISITS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    /// The nodes its plain walk has visited on this thread.
+    static NAN_LITERAL_PLAIN_WALK_VISITS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
 #[cfg(test)]
 mod tests {
     /// #7946: the bridge's sharing walk stops past its cap however the value spreads, wide or
@@ -7792,6 +7911,84 @@ mod tests {
             placed.written_and_held_nodes(u64::MAX),
             Some((1 + 2 * 1_000_000, 3))
         );
+    }
+
+    /// #8419: [`OwnedValue::reaches_nan_literal`] visits each shared storage once, so a value whose
+    /// spelled-out tree doubles at every level costs its distinct nodes, linear in the depth,
+    /// where a walk of every path visited 2^40 of them: its plain walk gives up at its budget, and
+    /// the memo walk that follows visits a few nodes per level. Two windows on one storage are
+    /// answered from its running counts: the window that leaves the literal out does not reach
+    /// it. A small value is answered by the plain walk alone.
+    #[test]
+    fn reaches_nan_literal_visits_each_shared_storage_once_8419() {
+        /// The answer, the plain walk's visits and the memo walk's.
+        fn visits(value: &OwnedValue) -> (bool, u64, u64) {
+            NAN_LITERAL_PLAIN_WALK_VISITS.with(|visits| visits.set(0));
+            NAN_LITERAL_WALK_VISITS.with(|visits| visits.set(0));
+            let reaches = value.reaches_nan_literal();
+            (
+                reaches,
+                NAN_LITERAL_PLAIN_WALK_VISITS.with(core::cell::Cell::get),
+                NAN_LITERAL_WALK_VISITS.with(core::cell::Cell::get),
+            )
+        }
+        let gave_up = NAN_LITERAL_PLAIN_VISITS as u64 + 1;
+        let nan = || OwnedValue::NumberLiteral(NumberRepr::Float(f64::NAN), ".nan".into());
+        // `reduce range(40) as $i (0; [., 1] | [.[0:2], .[0:1]])`: per level the outer array,
+        // the two windows and the `1` (the second window from the counts), and the bottom `0`.
+        let mut sliced = OwnedValue::Int(0);
+        for _ in 0..40 {
+            let pair = ArrayVec::from(vec![sliced, OwnedValue::Int(1)]);
+            sliced = OwnedValue::Array(
+                vec![
+                    OwnedValue::Array(pair.slice(0..2)),
+                    OwnedValue::Array(pair.slice(0..1)),
+                ]
+                .into(),
+            );
+        }
+        assert_eq!(visits(&sliced), (false, gave_up, 4 * 40 + 1));
+        // The literal placed after it, where the plain walk never gets to.
+        let late = OwnedValue::Array(vec![sliced, nan()].into());
+        assert_eq!(visits(&late), (true, gave_up, 1 + (4 * 40 + 1) + 1));
+        // `[., .]` to depth 40: each level's two places share one storage, walked at the first
+        // and answered from the memo at the second.
+        let mut dag = OwnedValue::Int(0);
+        for _ in 0..40 {
+            dag = OwnedValue::Array(vec![dag.clone(), dag].into());
+        }
+        let late = OwnedValue::Array(vec![dag, nan()].into());
+        assert_eq!(visits(&late), (true, gave_up, 1 + (2 * 40 + 1) + 1));
+        // A window past the literal's element, answered by the plain walk.
+        let pair = ArrayVec::from(vec![nan(), OwnedValue::Int(1)]);
+        let windows = OwnedValue::Array(
+            vec![
+                OwnedValue::Array(pair.slice(1..2)),
+                OwnedValue::Array(pair.slice(0..1)),
+            ]
+            .into(),
+        );
+        assert_eq!(visits(&windows), (true, 5, 0));
+        let past = OwnedValue::Array(vec![OwnedValue::Array(pair.slice(1..2))].into());
+        assert_eq!(visits(&past), (false, 3, 0));
+        // The same windows past the plain walk's budget, so the memo walk answers them from the
+        // block's running counts: a window starting past the literal does not reach it, though
+        // the counts up to its length, and up to the block's end, do; one starting at it does.
+        let padding = OwnedValue::Array(
+            (0..NAN_LITERAL_PLAIN_VISITS as i64)
+                .map(OwnedValue::Int)
+                .collect::<Vec<_>>()
+                .into(),
+        );
+        let block = ArrayVec::from(vec![nan(), OwnedValue::Int(1), OwnedValue::Int(2)]);
+        let padded = |window: ArrayVec| {
+            OwnedValue::Array(vec![padding.clone(), OwnedValue::Array(window)].into())
+        };
+        // The top, the padding and its elements, the window, and the block's three elements.
+        let memo = 1 + (1 + NAN_LITERAL_PLAIN_VISITS as u64) + 1 + 3;
+        assert_eq!(visits(&padded(block.slice(1..2))), (false, gave_up, memo));
+        assert_eq!(visits(&padded(block.slice(1..3))), (false, gave_up, memo));
+        assert_eq!(visits(&padded(block.slice(0..2))), (true, gave_up, memo));
     }
 
     /// #7287: `parse_i64_exact` is `str::parse::<i64>().ok()` over every spelling a number funnel
