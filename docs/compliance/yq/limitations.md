@@ -3651,12 +3651,10 @@ predicate behind the eager and cursor reads and the path component; jq mode keep
 residue: a `del()` through such a key on an *explicit* `null` (`d: ~` / `del(.d[true])`, or a
 `null` root) vivifies it to `{}` in yq, as it does to `[null]` for a numeric key (#2323), and leaves
 it `null` here. A boolean or `null` key on a
-scalar target takes the same no-op a numeric key does (`a: 5` / `.a[true] = 1` is unchanged). A
-computed key that is `null` only because its source field is absent (`.a[.b]` with no `b`) is not
-told apart from a literal `null`: it reads as `null` and writes `a: {null: 1}`, where yq answers
-`[]` for the write; this is the key-expression-context difference that already made `.x[.b]` read
-`null` here and the member in yq, and it is pinned by
-`test_yq_computed_null_key_from_an_absent_field_is_a_known_residual_4087`.
+scalar target takes the same no-op a numeric key does (`a: 5` / `.a[true] = 1` is unchanged).
+A computed key whose source field is absent (`.a[.b]` with no `b`) is no key since #8439, as in yq, so `.a[.b]` is nothing and `.x[.b]` over `x: {y: 1}` is `1`.
+Its write `.a[.b] = 1` is an unfixed residual of #4139 ([#8458](https://github.com/rust-works/succinctly/issues/8458)), not a divergence ADR-0018 permits: yq creates the absent container (`a: []`), as it does for any index with no key over an absent or `null` target, and here the document is unchanged, so a write yq makes is discarded.
+The current behaviour is pinned by `test_yq_computed_null_key_from_an_absent_field_is_a_known_residual_4087`.
 
 ### `=`'s multi-output RHS: real yq takes only the last value, no fan-out
 
@@ -7956,15 +7954,34 @@ matches (#4139; captured against yq v4.53.3, on any empty operand such as `selec
   therefore rewrites or deletes data, as it does in yq. The children of a scalar are none, so
   `.b[$typo] = 1` over `b: 3` stays a no-op. This holds for a write or `del` through an `as` with
   no source too (`(select(false) as $x | .b) = 9` sets `b`).
+- The index operand is read in yq's read-only context, as `traverseArrayOperator` reads it (`ReadOnlyClone`), so a key lookup in it that finds nothing is no output and the index stands for all children too (#8439).
+  Over `a: [1, 2, 3]`, `.a[.zz]`, `.a[.[0]]` and `.a[(.zz | key)]` print `1`, `2`, `3`, `.a[(.k, .zz)]` indexes by `.k` alone, and `=`, `|=`, `del`, `with`, `path`, `key` and `parent` take the same keys (`.a[.zz] = 9` is `a: [9, 9, 9]`).
+  A key that is there and `null` (`.a[.b]` over `b: null`) and an out-of-range array read (`.a[.a[5]]`, which yq creates even read-only) are still a `null` key, which raises.
+  The key reads the context of the traversal's last field step: yq's lexer joins a `.name` step to what precedes it with its `.` operator, which binds looser than the traversal, so `.x.a[.i]` reads `.x`'s `i`, where `.x["a"][.i]` and `(.x.a)[.i]` read the root's, as jq's do.
+  yq reads the target first, and its read of a field the context lacks creates the field there as `null` (a `null` context becomes the mapping), so a key that reads that field finds the `null`: `.zz[.zz]` is `null`, `.zz[.zz] = 1` writes `zz: {"null": 1}`, `.x.zz[(.zz | key)] = 1` writes `zz: {"zz": 1}` under `x`, and `length` and `keys` count the created field (`.c | .w[length] = 1` over `c: {<<: *b, a: [1, 2, 3]}` writes `w: [null, null, null, 1]`, counting the `<<` key as one, as yq's `length` does).
 - `has(E)` with no output is `false`.
 
 jq mode keeps its generator model for all three (no key, no output).
 
-Still diverging: over a `null` or absent operand yq's empty index creates the container
+Still diverging, as an unfixed residual of #4139 ([#8458](https://github.com/rust-works/succinctly/issues/8458)) and not a divergence ADR-0018 permits: over a `null` or absent operand yq's empty index creates the container
 (`.n[$typo] = 1` over `n: null` is `n: []`, as plain `.n[] = 1` is, which `succinctly yq` already
-does), where this tool leaves the document unchanged; a slice bound with no output is an error in yq (`.[$nope:]` is `expected to find 1
+does), where this tool leaves the document unchanged and so discards a write yq makes.
+Since #8439 a key lookup that finds nothing reaches the same residual: over a document with none of these fields, `.q[.zz] = 1`, `.a[.b] = 1`, `.x.w[.x.w] = 1` (with `x` a mapping) and `.zz.q[.zz] = 1` create `q: []`, `a: []`, `w: []` under `x` and `zz: {q: []}` in yq, and leave the document unchanged here.
+A key that reads the field its target creates is not one of these (above), but its position reads still raise as a `null` key's do (#8457): `.zz[.zz] | key` and `[.zz[.zz] | path]` raise `Cannot index null with null` here, where yq answers `null` and `[["zz","null"]]`.
+yq's `=` reads its left side twice, the second time read-only over the document the first read created fields in, and writes at what the second read finds.
+A key that reads the created field's tag, type or length, or reads it with `//`, finds another key the second time, so yq writes nothing there, or writes past it: `.zz[(.zz | tag)] = 1` and `.zz[(.zz | type)] = 1` are `zz: {"!!null": null}`, `.zz[.zz // "d"] = 1` is `zz: {d: null}` and `.zz[(.zz | length)] = 1` is `zz: [null, 1]` in yq.
+Here `=` writes at the key the first read found, as `|=` does in both tools (`zz: {"!!null": 1}`, `zz: {d: 1}` and `zz: [1]`).
+For the first three that is the divergence ADR-0018 permits where matching would discard a write; the last is an unfixed residual ([#8466](https://github.com/rust-works/succinctly/issues/8466)).
+Also still diverging: a slice bound with no output is an error in yq (`.[$nope:]` is `expected to find 1
 number, got 0 instead`) and nothing here (#4197); and `1 as $y | select(false) as $y | $y` is `1` in yq
 and nothing here, because the outer `$y` is not substituted into a body that rebinds the name.
+Under `--eval-all` yq reads an index operand once over the whole document list, so each key comes once per document: `yq ea '.a[0]'` over three files holding one array each prints each file's first element three times, where `succinctly yq` reads the key per document and prints it once.
+For a key that finds nothing in one document and something in another, reading it per document would write the wrong elements: over `{a: [1, 2, 3], k: 1}` and `{a: [4, 5], zz: 0}`, yq's `ea '.a[.zz] = 9'` writes `[9,2,3]` and `[9,5]` and `ea '.a[.k] = 9'` writes `[1,9,3]` and `[4,9]`, where the splat would write all of the first document's elements.
+So over several documents a key that some document reads output from keeps its reading from before #8439, where a lookup that finds nothing is `null`: indexing an array with it raises `Cannot index array with null`, for reads and writes alike (`ea '.a[.zz]'` is `1` and `4` in yq).
+A key that reads nothing in any document splats in each, as yq's does (`ea '.a[.zz] = 9'` over `a: [1, 2, 3]` and `a: [4, 5]` is `[9,9,9]` and `[9,9]`), and over one document `ea` reads the key as a plain run does.
+Whether some document's key reads output is decided before the run, over the contexts the program's stages reach from each document root; a key whose context the program does not spell from the root (in a function's argument or an update's filter) keeps its old reading over several documents.
+Some forms still differ silently, as they did before #8439: over those two documents, `ea '.a[.zz]?'` prints `4` (yq `1` and `4`), and `ea '.zz[.zz] = 1'` writes `zz: {"null": 1}` into the first document, where yq's key also reads the second document's `0` and writes `zz: {"null": 1, "0": 1}`.
+The yq error for a `null` key reads `cannot index array with 'null' (strconv.ParseInt: parsing "null": invalid syntax)`; `succinctly yq` raises `Cannot index array with null`.
 
 `$ENV` and `$ARGS` are not variables of yq's, so here too they are unbound names unless the program binds them: `$ENV.x` prints nothing and `[$ENV, $ARGS] | length` is `0` (#7616).
 Under `--jq-extensions` they are jq's environment object and `{named, positional}` object.
