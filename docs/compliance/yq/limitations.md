@@ -126,6 +126,8 @@ consequences are recorded divergences/limitations rather than matches:
   ahead of the write (`del(.items[0]) | .items[0].n = 9`) leaves them one element off
   ([#2501](https://github.com/rust-works/succinctly/issues/2501), the value-level twin of
   #870).
+  A declaration deleted by the same `del` is no such obstacle ([#8444](https://github.com/rust-works/succinctly/issues/8444)): the targets below it are deleted from the shared node first, so over `x: &anc [1, 2]` / `y: *anc`, `del(.x, .y[0])` leaves `y` holding `[2]` and `del(.x, .y[2].q[1:])` leaves it padded to `[1, 2, null]`, as in yq (`-o=json`); the first left `[1, 2]` here before.
+  yq's YAML output there is a dangling `y: *anc`, which this tool prints as the value instead.
 
 Wherever the redirect declines, the values differ and the identical-value clause drops the
 mark and prints the computed value, rather than emitting `*x` and discarding the write.
@@ -5691,10 +5693,10 @@ yq pads a sequence a `del()` target indexes past its end with `null` as a side e
 The walk to the target pads an index into a `null` too, so `{"a":null} | del(.a[2][0].b[error("y"):])` is `{"a":[null,null,[null]]}` in both, where this raised `y`.
 A negative index before the start of a sequence raises `index [-5] out of range` in both.
 Three shapes still differ, all unfixed residuals.
-A slice straight after the index past the end ([#8471](https://github.com/rust-works/succinctly/issues/8471)) deletes the padded slot again in yq, as `del` of that index would, and keeps it here: `{"a":[1]} | del(.a[1][1:])` is `{"a":[1]}` in yq and `{"a":[1,null]}` here, `{"a":[]} | del(.a[0][$i:])` is `{"a":[]}` in yq and `{"a":[null]}` here, and `del(.[0].a[5][1:])` pads `a` to five elements in yq and six here.
+A slice straight after the index past the end ([#8471](https://github.com/rust-works/succinctly/issues/8471)) deletes the padded slot again in yq, as `del` of that index would, and keeps it here: `{"a":[1]} | del(.a[1][1:])` is `{"a":[1]}` in yq and `{"a":[1,null]}` here, `{"a":[]} | 1 as $i | del(.a[0][$i:])` is `{"a":[]}` in yq and `{"a":[null]}` here, and `del(.[0].a[5][1:])` pads `a` to five elements in yq and six here.
 With a second target in the same `del`, the kept slot holds an empty sequence here: `{"a":[1]} | del(.a[3][1:], .a[0])` is `{"a":[null,null]}` in yq and `{"a":[null,null,[]]}` here.
 A *literal*-bound slice followed by more path (`del(.[1].a[1:][0])`, `del(.[1].a[1:] | .x)`) does not pad here, where yq pads and deletes nothing; the computed-bound spelling pads, as in yq.
-A stage after a computed slice of such a target that raises on no input (`del(.[1].a[$i:] | error("z"))`) raises `z` in yq, whose `error` runs on an empty context, and here pads without raising.
+A stage after a computed slice of such a target that raises on no input (`1 as $i | del(.[1].a[$i:] | error("z"))`) raises `z` in yq, whose `error` runs on an empty context, and here pads without raising.
 
 The same three sites keep their *eager* shape in yq mode after
 [#2546](https://github.com/rust-works/succinctly/issues/2546) made jq mode's bound pull

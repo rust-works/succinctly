@@ -422,3 +422,96 @@ fn a_comma_del_through_an_alias_keeps_it_shared_8444() -> Result<()> {
     }
     Ok(())
 }
+
+/// A comma `del()` that deletes an anchor's position, or a container holding it, and also reaches
+/// below it through an alias deletes from the shared node first, so the alias position keeps that
+/// node with the deletion made, as in yq. The redirected target used to be subsumed by the
+/// anchor's deletion and lost, so `del(.x, .y[0])` kept `y: [1, 2]`. yq's YAML output here is a
+/// dangling `y: *anc` it cannot read back, so its JSON is matched, and the YAML here (stdout and
+/// `-i`) prints the value.
+#[test]
+fn a_comma_del_that_deletes_the_anchor_keeps_the_alias_writes_8444() -> Result<()> {
+    let pair = "x: &anc [1, 2]\ny: *anc\n";
+    let mapping = "x: &anc {k: [1, 2]}\ny: *anc\n";
+    let nested = "x: &anc [[1, 2]]\ny: *anc\n";
+    let inside = "o: {x: &anc [1, 2]}\ny: *anc\n";
+    let two = "x: &out [1, &in [2, 3]]\ny: *out\nz: *in\n";
+    for (filter, doc, out) in [
+        ("del(.x, .y[2].q[1:])", pair, "{\"y\":[1,2,null]}\n"),
+        ("del(.y[2].q[1:], .x)", pair, "{\"y\":[1,2,null]}\n"),
+        (
+            "1 as $i | del(.x, .y[2].q[$i:])",
+            pair,
+            "{\"y\":[1,2,null]}\n",
+        ),
+        (
+            ".x = [7] | del(.x, .y[2].q[1:])",
+            pair,
+            "{\"y\":[7,null,null]}\n",
+        ),
+        (
+            "del(.x, .y[3].q[1:], .y[0])",
+            pair,
+            "{\"y\":[2,null,null]}\n",
+        ),
+        ("del(.x, .y[0])", pair, "{\"y\":[2]}\n"),
+        ("del(.y[0], .x)", pair, "{\"y\":[2]}\n"),
+        ("del(.x, .y[0], .y[1])", pair, "{\"y\":[]}\n"),
+        ("del(.x, .y[-1])", pair, "{\"y\":[1]}\n"),
+        ("del(.x, .y[2])", pair, "{\"y\":[1,2]}\n"),
+        ("del(.x, .y)", pair, "{}\n"),
+        (
+            "del(.x, .y.k[3].q[1:])",
+            mapping,
+            "{\"y\":{\"k\":[1,2,null,null]}}\n",
+        ),
+        ("del(.x, .y.k[0])", mapping, "{\"y\":{\"k\":[2]}}\n"),
+        ("del(.y.k, .x)", mapping, "{\"y\":{}}\n"),
+        (
+            "del(.x, .y[0][3].q[1:])",
+            nested,
+            "{\"y\":[[1,2,null,null]]}\n",
+        ),
+        ("del(.x, .y[0][0])", nested, "{\"y\":[[2]]}\n"),
+        ("del(.o, .y[0])", inside, "{\"y\":[2]}\n"),
+        ("del(.o, .y[2].q[1:])", inside, "{\"y\":[1,2,null]}\n"),
+        ("del(.o.x, .y[1])", inside, "{\"o\":{},\"y\":[1]}\n"),
+        ("del(.x, .z[0])", two, "{\"y\":[1,[3]],\"z\":[3]}\n"),
+        ("del(.x, .y[0])", two, "{\"y\":[[2,3]],\"z\":[2,3]}\n"),
+        ("del(.x, .y[1][0])", two, "{\"y\":[1,[3]],\"z\":[3]}\n"),
+        ("del(.x, .y[1], .z[0])", two, "{\"y\":[1],\"z\":[3]}\n"),
+        (
+            "del(.x[1], .z[0])",
+            two,
+            "{\"x\":[1],\"y\":[1],\"z\":[3]}\n",
+        ),
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &["-o=json", "-I=0"])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (out, "", 0),
+            "{filter} over {doc:?}"
+        );
+    }
+    for (filter, doc, out) in [
+        ("del(.x, .y[0])", pair, "y:\n  - 2\n"),
+        (
+            "del(.x, .y.k[3].q[1:])",
+            mapping,
+            "y:\n  k: [1, 2, null, null]\n",
+        ),
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (out, "", 0),
+            "{filter}"
+        );
+        let mut file = NamedTempFile::new()?;
+        write!(file, "{doc}")?;
+        let (_, stderr, code) = run_yq_files(filter, &[file.path()], &["-i"])?;
+        assert_eq!(code, 0, "{filter}: {stderr}");
+        assert_eq!(std::fs::read_to_string(file.path())?, out, "{filter} -i");
+    }
+    Ok(())
+}

@@ -2753,6 +2753,84 @@ pub mod alias_identity {
         });
     }
 
+    /// Split a comma `del`'s paths, already redirected, in two when one of them deletes an anchor's
+    /// position (or a container holding it) while another reaches below that position (#8444).
+    ///
+    /// yq deletes nodes: `del(.x, .y[0])` over `x: &anc [1, 2]` / `y: *anc` removes the key `x`
+    /// and the shared node's first item, so `y` is left holding `[2]`. Here `.y[0]` was redirected
+    /// to `.x[0]`, which deleting `.x` subsumes, and the mirror then finds no anchor to copy from.
+    /// So the paths below a deleted anchor go first (`Ok`'s first list), the mirror carries the
+    /// shared node's new value to the alias positions, and the rest go after. The first list only
+    /// changes what lies below the deleted anchors, so the second's positions still hold.
+    ///
+    /// `Err` gives `paths` back when there is nothing to split.
+    pub(crate) fn split_below_deleted_anchors(
+        paths: Vec<Expr>,
+        doc: &OwnedValue,
+    ) -> Result<(Vec<Expr>, Vec<Expr>), Vec<Expr>> {
+        let split = with_table(|table| {
+            // Each path's field and index steps up to the first other one, and whether that was
+            // all of it.
+            let steps: Vec<(Vec<OwnedValue>, bool)> =
+                paths.iter().map(|path| leading_steps(path, doc)).collect();
+            let deleted: Vec<&[OwnedValue]> = table
+                .groups
+                .iter()
+                .map(|(def, _)| def.as_slice())
+                .filter(|def| {
+                    steps
+                        .iter()
+                        .any(|(s, whole)| *whole && def.starts_with(s.as_slice()))
+                })
+                .collect();
+            if deleted.is_empty() {
+                return None;
+            }
+            let below: Vec<bool> = steps
+                .iter()
+                .map(|(s, whole)| {
+                    deleted
+                        .iter()
+                        .any(|def| s.starts_with(def) && (s.len() > def.len() || !*whole))
+                })
+                .collect();
+            below.contains(&true).then_some(below)
+        })
+        .flatten();
+        let Some(below) = split else {
+            return Err(paths);
+        };
+        let (first, rest): (Vec<_>, Vec<_>) =
+            paths.into_iter().zip(below).partition(|(_, below)| *below);
+        Ok((
+            first.into_iter().map(|(path, _)| path).collect(),
+            rest.into_iter().map(|(path, _)| path).collect(),
+        ))
+    }
+
+    /// `path`'s leading field and index steps as [`concrete_steps`] spells them, and whether they
+    /// are the whole path.
+    fn leading_steps(path: &Expr, doc: &OwnedValue) -> (Vec<OwnedValue>, bool) {
+        let mut components = Vec::new();
+        push_path_components(&mut components, path);
+        let mut steps: Vec<OwnedValue> = vec_with_capacity(components.len());
+        for component in &components {
+            let step = match unwrap_path_component(component).0 {
+                Expr::Field(name) => OwnedValue::String(name.clone().into()),
+                Expr::Index { idx, .. } if *idx >= 0 => OwnedValue::Int(*idx),
+                Expr::Index { idx, .. } => match get_value_at_path(doc, &steps) {
+                    Some(OwnedValue::Array(arr)) if *idx + arr.len() as i64 >= 0 => {
+                        OwnedValue::Int(*idx + arr.len() as i64)
+                    }
+                    _ => return (steps, false),
+                },
+                _ => return (steps, false),
+            };
+            steps.push(step);
+        }
+        (steps, true)
+    }
+
     /// A path of field and index steps as the values the document walk spells, an index counted
     /// from the end made absolute against `doc`. `None` for a step that names no one slot (a
     /// slice, an iteration).
@@ -3119,6 +3197,14 @@ pub mod alias_identity {
     }
 
     pub(crate) fn redirect_paths(_paths: &mut Vec<Expr>, _doc: &OwnedValue, _opts: Redirect) {}
+
+    /// No anchor is known without a table, so nothing splits.
+    pub(crate) fn split_below_deleted_anchors(
+        paths: Vec<Expr>,
+        _doc: &OwnedValue,
+    ) -> Result<(Vec<Expr>, Vec<Expr>), Vec<Expr>> {
+        Err(paths)
+    }
 
     pub(crate) fn below_alias(_paths: &[Expr], _doc: &OwnedValue) -> Vec<Expr> {
         Vec::new()
@@ -105977,21 +106063,90 @@ impl DeleteTrieBuilder {
     }
 }
 
-/// Insert one `del()` path into `builder` after redirecting it through the alias table
-/// ([`alias_identity::redirect_paths`], #1351), which can leave it as it was or turn it into
-/// several paths. With no table installed the path goes in as it is, uncopied.
-fn insert_redirected_del_path(
-    builder: &mut DeleteTrieBuilder,
-    path: &Expr,
-    doc: &OwnedValue,
-    redirect: alias_identity::Redirect,
-) -> Result<(), EvalError> {
-    if !alias_identity::active() {
-        return builder.insert_expr(path);
+/// Where a comma `del()`'s paths go: into the trie as they are, or, while an alias table is
+/// installed, through [`alias_identity::redirect_paths`] (#1351) into a list, because which anchors
+/// they reach decides the order they are deleted in ([`delete_redirected_paths`], #8444).
+enum DelPathSink {
+    Trie(DeleteTrieBuilder),
+    Redirected(Vec<Expr>),
+}
+
+impl DelPathSink {
+    fn new(yq_mode: bool) -> Self {
+        if alias_identity::active() {
+            Self::Redirected(Vec::new())
+        } else {
+            Self::Trie(DeleteTrieBuilder::new(yq_mode))
+        }
     }
-    let mut exprs = vec![path.clone()];
-    alias_identity::redirect_paths(&mut exprs, doc, redirect);
-    exprs.iter().try_for_each(|e| builder.insert_expr(e))
+
+    /// One path, which the redirect can leave as it was or turn into several.
+    fn insert(
+        &mut self,
+        path: &Expr,
+        doc: &OwnedValue,
+        redirect: alias_identity::Redirect,
+    ) -> Result<(), EvalError> {
+        match self {
+            Self::Trie(builder) => builder.insert_expr(path),
+            Self::Redirected(paths) => {
+                let mut exprs = vec![path.clone()];
+                alias_identity::redirect_paths(&mut exprs, doc, redirect);
+                paths.append(&mut exprs);
+                Ok(())
+            }
+        }
+    }
+
+    /// One resolved branch. The trie takes its chain as it is; a redirect needs the flat `Expr`,
+    /// which costs the O(depth) #1690 avoided, but only while an alias table is installed.
+    fn insert_branch(
+        &mut self,
+        branch: &PathBranch<'_>,
+        doc: &OwnedValue,
+        redirect: alias_identity::Redirect,
+    ) -> Result<(), EvalError> {
+        match self {
+            Self::Trie(builder) => builder.insert_branch(&branch.path),
+            Self::Redirected(_) => self.insert(&assemble_one_branch(branch), doc, redirect),
+        }
+    }
+}
+
+/// Delete a comma `del()`'s redirected paths from `doc` in one trie, then mirror each anchor's new
+/// value to its alias positions (`pre` is the document before the write).
+///
+/// The paths below an anchor that another path deletes are deleted first, with a mirror of their
+/// own, so the alias positions keep the shared node with those deletions made, as in yq:
+/// `del(.x, .y[0])` over `x: &anc [1, 2]` / `y: *anc` leaves `y` holding `[2]` (#8444,
+/// [`alias_identity::split_below_deleted_anchors`]).
+fn delete_redirected_paths(
+    doc: OwnedValue,
+    paths: Vec<Expr>,
+    pre: &OwnedValue,
+    yq_mode: bool,
+) -> Result<OwnedValue, EvalError> {
+    match alias_identity::split_below_deleted_anchors(paths, &doc) {
+        Ok((below, rest)) => {
+            let doc = delete_redirected_paths(doc, below, pre, yq_mode)?;
+            let mid = doc.clone();
+            delete_redirected_paths(doc, rest, &mid, yq_mode)
+        }
+        Err(paths) => {
+            let mut builder = DeleteTrieBuilder::new(yq_mode);
+            paths
+                .iter()
+                .try_for_each(|path| builder.insert_expr(path))?;
+            let trie = builder.finish();
+            // An exhausted path deletes the whole document, as the trie arm of `del_on_owned` says.
+            if trie.root_is_terminal() {
+                return Ok(OwnedValue::Null);
+            }
+            let mut doc = delete_trie_apply(doc, &trie, DELETE_TRIE_ROOT, yq_mode)?;
+            alias_identity::mirror_after_write(pre, &mut doc);
+            Ok(doc)
+        }
+    }
 }
 
 /// Assemble just the resolved branches whose path contains a slice
@@ -107862,6 +108017,8 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     };
     // #8412: a match set with a path through an array key, deleted as `delpaths` deletes it.
     let mut set_aside: Option<Vec<Vec<OwnedValue>>> = None;
+    // #8444: a yq match set redirected through an alias table, deleted by `delete_redirected_paths`.
+    let mut redirected: Option<Vec<Expr>> = None;
     let trie = match &resolved {
         _ if chains.is_some() => {
             let mut builder = DeleteTrieBuilder::new(false);
@@ -107907,7 +108064,7 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 return QueryResult::Owned(result);
             }
 
-            let mut builder = DeleteTrieBuilder::new(S::TAG == EvalTag::Yq);
+            let mut sink = DelPathSink::new(S::TAG == EvalTag::Yq);
             let mut failed = None;
             for (index, branch) in branches.iter().enumerate() {
                 // #1116's chained-scalar-slice rule, generalized by #1219 to
@@ -107920,29 +108077,18 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 // one both stop existing once branches share nodes.
                 let inserted = match slice_paths.get(index).and_then(Option::as_ref) {
                     // #1351: a branch descending through an alias position
-                    // deletes from the shared node. Assembling the branch to
-                    // a flat `Expr` costs the O(depth) #1690 avoided, but only
-                    // while an alias table is installed.
-                    None if alias_identity::active() => insert_redirected_del_path(
-                        &mut builder,
-                        &assemble_one_branch(branch),
-                        &result,
-                        del_redirect,
-                    ),
-                    None => builder.insert_branch(&branch.path),
+                    // deletes from the shared node.
+                    None => sink.insert_branch(branch, &result, del_redirect),
                     // #8444: a slice branch through an alias position reaches the shared node
                     // too, as the single-path walk below does, so a comma that pads through
                     // `y: *x` (`del(.y[2].q[$i:], .x[0])`) pads the anchor and keeps the alias.
                     Some(path) => match yq_del_slice_outcome(path, &result, false) {
-                        YqDelSliceOutcome::DropParent(rewritten) => insert_redirected_del_path(
-                            &mut builder,
-                            &rewritten,
-                            &result,
-                            del_redirect,
-                        ),
+                        YqDelSliceOutcome::DropParent(rewritten) => {
+                            sink.insert(&rewritten, &result, del_redirect)
+                        }
                         YqDelSliceOutcome::Noop => Ok(()),
                         YqDelSliceOutcome::NotApplicable => {
-                            insert_redirected_del_path(&mut builder, path, &result, del_redirect)
+                            sink.insert(path, &result, del_redirect)
                         }
                         YqDelSliceOutcome::Error(e) => Err(e),
                     },
@@ -107952,14 +108098,28 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     break;
                 }
             }
-            match failed {
-                Some(_) if optional => return QueryResult::None,
-                Some(e) => return QueryResult::Error(e),
-                None => Some(builder.finish()),
+            match (failed, sink) {
+                (Some(_), _) if optional => return QueryResult::None,
+                (Some(e), _) => return QueryResult::Error(e),
+                (None, DelPathSink::Trie(builder)) => Some(builder.finish()),
+                (None, DelPathSink::Redirected(paths)) => {
+                    redirected = Some(paths);
+                    None
+                }
             }
         }
         _ => None,
     };
+    if let Some(paths) = redirected {
+        drop(resolved);
+        drop(chains);
+        let pre = del_pre.unwrap_or_else(|| result.clone());
+        return match delete_redirected_paths(result, paths, &pre, S::TAG == EvalTag::Yq) {
+            Ok(result) => QueryResult::Owned(result),
+            Err(_) if optional => QueryResult::None,
+            Err(e) => e.into(),
+        };
+    }
     if let Some(paths) = set_aside {
         drop(resolved);
         drop(chains);
