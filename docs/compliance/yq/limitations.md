@@ -5713,6 +5713,10 @@ accepted (`.[(1.0+1):]` is `.[2:]`). `succinctly yq` raises its usual `Array/str
 indices must be integers` for the first group — again only the message text differs —
 and no longer floors/ceils as jq does (`succinctly jq` still does).
 
+So does a `null` bound ([#8431](https://github.com/rust-works/succinctly/issues/8431)).
+yq has no absent bound to read it as: `.[null:2]`, `.[~:2]`, `.[Null:2]`, `.[1:null]`, `.[(null):2]`, a computed `.[(.[5]):2]` and `null as $n | .[$n:2]` all raise `strconv.ParseInt: parsing "null": invalid syntax` (or the spelling it was given, `"~"`, `"Null"`), for a read, `=`, `|=` and `del` alike, and neither `?` nor `//` suppresses it.
+`succinctly yq` read such a bound as absent, as jq does, and now raises its usual `Array/string slice indices must be integers`; `succinctly jq` still reads it as absent.
+
 A computed integral float is accepted only while yq renders it as plain digits: Go's shortest
 `%g` switches to exponent form at a magnitude of `1e6` (#3970), so `.[(1.0*999999):]` slices
 and `.[(1.0*1000000):]` raises `strconv.ParseInt: parsing "1e+06": invalid syntax` (past `i64`

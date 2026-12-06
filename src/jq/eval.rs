@@ -41853,10 +41853,15 @@ fn yq_computed_float_not_plain_integer(f: f64) -> bool {
 /// shows for some operand spellings past `i64`) it would have been handed over as. Only `Float` is
 /// subject to it: an integer product stays an `Int` (`10000000000*10000000000` slices in yq) and
 /// must keep doing so.
+///
+/// `null` is refused too (#8431): yq has no absent bound to read it as, and hands its text to
+/// `ParseInt` like any other (`.[null:2]`, `.[~:2]`, `.[1:null]`, a computed `.[(.[5]):2]` and
+/// `null as $n | .[$n:2]` all raise `strconv.ParseInt: parsing "null": invalid syntax` in
+/// v4.53.3, reads, writes and `del` alike). jq mode reads a `null` bound as an absent one.
 fn yq_slice_bound_not_integral(v: &OwnedValue) -> bool {
     match v {
         OwnedValue::Float(f) => yq_computed_float_not_plain_integer(*f),
-        OwnedValue::NumberLiteral(NumberRepr::Float(_), _) => true,
+        OwnedValue::NumberLiteral(NumberRepr::Float(_), _) | OwnedValue::Null => true,
         _ => false,
     }
 }
