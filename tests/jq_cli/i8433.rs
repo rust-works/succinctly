@@ -387,8 +387,8 @@ fn a_one_operand_array_is_built_at_its_size_8433() -> Result<()> {
         assert_eq!((code, stderr.as_str()), (0, ""), "{program}");
         Ok(peak)
     };
-    let one = peak("[range(1000000) | {a:.} | [.a]] | length")?;
-    let two = peak("[range(1000000) | {a:.} | [.a, .a]] | length")?;
+    let one = peak(r#"[range(1000000) | {"a": .} | [.a]] | length"#)?;
+    let two = peak(r#"[range(1000000) | {"a": .} | [.a, .a]] | length"#)?;
     assert!(
         one < two,
         "a million [.a] peaked at {} MB, [.a, .a] at {} MB: a one-element array holds spare slots",
