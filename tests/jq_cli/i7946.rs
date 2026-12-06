@@ -122,12 +122,15 @@ fn check_over(
 }
 
 /// The issue's shapes at N=28, where the text written to the bridge would be gigabytes: each
-/// answers at once, as jq does, and runs on the call machine over the shared value.
+/// answers at once, as jq does, and runs on the call machine over the shared value. A bind reads
+/// its `$x` (`. as $x | $x | 1`): since #8433 the bind door answers `. as $x | BODY` whose `BODY`
+/// never reads `$x` as `BODY`, so the issue's `. as $x | 1` no longer reaches the bridge (see
+/// [`unread_binds_answer_without_the_bridge_8433`]).
 #[test]
 fn deep_dags_past_the_budget_run_shared_7946() -> Result<()> {
     let rows: &[Row] = &[
         (
-            "reduce range(28) as $i (0; [., .]) | . as $x | 1",
+            "reduce range(28) as $i (0; [., .]) | . as $x | $x | 1",
             "1\n",
             "",
             0,
@@ -158,19 +161,19 @@ fn deep_dags_past_the_budget_run_shared_7946() -> Result<()> {
             0,
         ),
         (
-            "reduce range(28) as $i (0; [., .]) | .[0] | . as $x | 1",
+            "reduce range(28) as $i (0; [., .]) | .[0] | . as $x | $x | 1",
             "1\n",
             "",
             0,
         ),
         (
-            "reduce range(28) as $i (0; [., .]) | select(true) | . as $x | 1",
+            "reduce range(28) as $i (0; [., .]) | select(true) | . as $x | $x | 1",
             "1\n",
             "",
             0,
         ),
         (
-            r#"reduce range(28) as $i ("a"; {a: ., b: .}) | . as $x | keys"#,
+            r#"reduce range(28) as $i ("a"; {a: ., b: .}) | . as $x | $x | keys"#,
             "[\"a\",\"b\"]\n",
             "",
             0,
@@ -182,7 +185,7 @@ fn deep_dags_past_the_budget_run_shared_7946() -> Result<()> {
             0,
         ),
         (
-            "reduce range(28) as $i (0; [., .]) | . as $x | length",
+            "reduce range(28) as $i (0; [., .]) | . as $x | $x | length",
             "2\n",
             "",
             0,
@@ -208,6 +211,51 @@ fn deep_dags_past_the_budget_run_shared_7946() -> Result<()> {
         ),
     ];
     check(rows, "", None, true)
+}
+
+/// #8433: the issue's binds whose body never reads `$x` are answered by the bind door, with no
+/// bridge and so no shared run, and still at once.
+#[test]
+fn unread_binds_answer_without_the_bridge_8433() -> Result<()> {
+    let rows: &[Row] = &[
+        (
+            "reduce range(28) as $i (0; [., .]) | . as $x | 1",
+            "1\n",
+            "",
+            0,
+        ),
+        (
+            "reduce range(28) as $i (0; [., .]) | .[0] | . as $x | 1",
+            "1\n",
+            "",
+            0,
+        ),
+        (
+            "reduce range(28) as $i (0; [., .]) | select(true) | . as $x | 1",
+            "1\n",
+            "",
+            0,
+        ),
+        (
+            r#"reduce range(28) as $i ("a"; {a: ., b: .}) | . as $x | keys"#,
+            "[\"a\",\"b\"]\n",
+            "",
+            0,
+        ),
+        (
+            "reduce range(28) as $i (0; [., .]) | . as $x | length",
+            "2\n",
+            "",
+            0,
+        ),
+    ];
+    check(rows, "", None, false)?;
+    check(
+        &[(". as $x | 1", "1\n", "", 0)],
+        &format!("{DAG3} | "),
+        Some("0"),
+        false,
+    )
 }
 
 /// The issue's recursions at depth 30, and a DAG under a program with a recursive `def`: the call
@@ -237,7 +285,7 @@ fn deep_recursions_answer_at_once_7946() -> Result<()> {
 #[test]
 fn stages_over_a_shared_value_answer_as_jq_7946() -> Result<()> {
     let rows: &[Row] = &[
-        (". as $x | 1", "1\n", "", 0),
+        (". as $x | $x | 1", "1\n", "", 0),
         ("numbers", "", "", 0),
         // Every type filter, run natively over a value (#7946's review).
         (
