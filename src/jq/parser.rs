@@ -547,7 +547,111 @@ fn recursive_descent_with_keys_walk(at: usize) -> Result<Expr, ParseError> {
 /// computed index key keeps jq's rule in both modes (`.a[(.k)]` reads the root's `k` in yq too),
 /// except that in yq a `.name` step before it starts the traversal it reads ([`push_bracket_from`]).
 fn push_bracket(chain: &mut Vec<Expr>, bracket: Bracket, yq: bool) {
-    push_bracket_from(chain, 0, bracket, yq);
+    push_bracket_from(chain, 0, bracket, yq, &mut Vec::new());
+}
+
+/// The key of a yq traversal `P.f[K]` (or `P.[K]`) whose stages `P` may answer several nodes
+/// (#8439). yq evaluates `.f` over the whole list `P` answers and reads `K` over that list, read
+/// only, then takes the first node's keys and indexes every node's `.f` with them: over
+/// `l: [{a: [1, 2], i: 1}, {a: [3, 4], i: 0}]`, `.l[].a[.i]` is `2 4` in yq v4.53.3, and
+/// `.l[].a[.i] = 9` writes both `a[1]`s. So the key is read over a binding of `P`'s first node,
+/// `first(P) as $c | P | .f[$c | K]`, the binding pushed onto `contexts`. Where `K` may see the
+/// field `.f` creates ([`super::eval_generic::yq_key_may_see`]), the bound node has it too, as
+/// yq's read of `.f` made it: `first((.f |= .)?, .)`.
+///
+/// `P` is run twice, so it must be one that can be ([`yq_runs_twice`]). Any other `P` that may fan
+/// out (a call, `input`) refuses a key that reads its input, rather than reading it per node, which
+/// would index each node with a key yq does not use. A `P` that answers one node at most, and a key that reads no input, keep the
+/// key as it is.
+fn yq_first_node_key(
+    prefix: &[Expr],
+    target: &Expr,
+    key: Expr,
+    contexts: &mut Vec<(String, Expr)>,
+) -> Expr {
+    if !prefix.iter().any(yq_may_answer_several) || super::eval_generic::yq_key_reads_no_input(&key)
+    {
+        return key;
+    }
+    if !prefix.iter().all(yq_runs_twice) {
+        return Expr::Error(Some(Box::new(Expr::Literal(Literal::String(
+            "succinctly yq: an index key after a stage that may answer several nodes reads \
+             yq's first node, which this stage cannot be run again to find"
+                .into(),
+        )))));
+    }
+    let mut first = Expr::FirstExpr(Box::new(Expr::pipe(prefix.to_vec())));
+    let field = match target {
+        Expr::Field(name) => Some(name),
+        Expr::Optional(inner) => match &**inner {
+            Expr::Field(name) => Some(name),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(name) = field.filter(|name| super::eval_generic::yq_key_may_see(&key, name)) {
+        let create = Expr::Update {
+            path: Box::new(Expr::Field(name.clone())),
+            filter: Box::new(Expr::Identity),
+        };
+        let created = Expr::FirstExpr(Box::new(Expr::Comma(vec![
+            Expr::Optional(Box::new(create)),
+            Expr::Identity,
+        ])));
+        first = Expr::pipe(vec![first, created]);
+    }
+    let var = format!("%key context {}", contexts.len());
+    contexts.push((var.clone(), first));
+    Expr::pipe(vec![Expr::Var(var), key])
+}
+
+/// Whether a stage of a yq traversal's prefix may answer more than one node
+/// ([`yq_first_node_key`]): an iteration, a recursive descent, a union, a call or a generator
+/// anywhere in it, except inside a collect or a fold, which answer one value whatever they
+/// collect (`[.x, .v][1]` is one node).
+fn yq_may_answer_several(stage: &Expr) -> bool {
+    use super::walk::{search_subexpr, Visit};
+    search_subexpr(stage, &mut |e: &Expr| match e {
+        Expr::Array(_) | Expr::Reduce { .. } | Expr::FirstExpr(_) | Expr::LastExpr(_) => {
+            Visit::Skip
+        }
+        Expr::Iterate
+        | Expr::RecursiveDescent
+        | Expr::Comma(_)
+        | Expr::FuncCall { .. }
+        | Expr::Foreach { .. }
+        | Expr::Limit { .. }
+        | Expr::Until { .. }
+        | Expr::While { .. }
+        | Expr::Repeat(_)
+        | Expr::Range { .. }
+        | Expr::Builtin(
+            Builtin::Recurse
+            | Builtin::RecurseF(_)
+            | Builtin::RecurseCond(..)
+            | Builtin::RecurseDown
+            | Builtin::Paths
+            | Builtin::PathsFilter(_)
+            | Builtin::LeafPaths
+            | Builtin::Inputs
+            | Builtin::Limit(..)
+            | Builtin::Scan(_)
+            | Builtin::ScanFlags(..)
+            | Builtin::Splits(_)
+            | Builtin::SplitsFlags(..),
+        ) => Visit::Found,
+        _ => Visit::Descend,
+    })
+}
+
+/// Whether a stage of a yq traversal's prefix can be run a second time to the same answer, with
+/// no effect ([`yq_first_node_key`]): nothing under it reads input, writes outside the value, calls
+/// a function or reads the clock ([`crate::jq::eval::has_no_effect`]).
+fn yq_runs_twice(stage: &Expr) -> bool {
+    crate::jq::eval::has_no_effect(stage)
+        && !crate::jq::walk::any_subexpr(stage, &mut |e| {
+            matches!(e, Expr::Builtin(Builtin::Now | Builtin::InputFilename))
+        })
 }
 
 /// [`push_bracket`], with a computed key's target only the chain from `from` on: the stages before
@@ -556,14 +660,99 @@ fn push_bracket(chain: &mut Vec<Expr>, bracket: Bracket, yq: bool) {
 /// so in `.x.a[K]` the traversal is `.a[K]` over `.x`'s output and `K` reads `.x` (#8439): over
 /// `{x: {a: [5, 6], i: 1}, i: 0}`, `.x.a[.i]` is `6` in yq v4.53.3. jq reads `K` from the chain's
 /// input, so jq mode always passes `from` 0.
-fn push_bracket_from(chain: &mut Vec<Expr>, from: usize, bracket: Bracket, yq: bool) {
+///
+/// When the stages before `from` may answer several nodes, yq reads `K` once, over the first of
+/// them, and indexes every node with its keys ([`yq_first_node_key`]); `contexts` collects the
+/// bindings that reading needs, for the caller to wrap the finished chain in.
+/// Whether a yq computed key is parsed as it was before #8439: its target the whole chain before
+/// the bracket, read over the chain's input, with no first-node binding ([`yq_first_node_key`]).
+///
+/// yq reads a key over the whole context list, which under `--eval-all` over several documents is
+/// every document's nodes; reading it per document, over the context of the last field step or the
+/// first node of each document's own fan-out, can index one document by a key yq takes from
+/// another, so such a run keeps main's reading (#8497). The CLI re-parses the program inside this
+/// scope, and the evaluator holds it over the run, for `eval`'s text.
+#[cfg(any(feature = "std", test))]
+pub(crate) mod yq_main_key_reading {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) fn active() -> bool {
+        ACTIVE.with(Cell::get)
+    }
+
+    /// Restores the previous setting when dropped.
+    pub struct Guard(bool);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTIVE.with(|active| active.set(self.0));
+        }
+    }
+
+    pub(crate) fn enter(on: bool) -> Guard {
+        Guard(ACTIVE.with(|active| active.replace(on)))
+    }
+}
+
+#[cfg(not(any(feature = "std", test)))]
+pub(crate) mod yq_main_key_reading {
+    pub(crate) fn active() -> bool {
+        false
+    }
+
+    pub struct Guard;
+
+    pub(crate) fn enter(_on: bool) -> Guard {
+        Guard
+    }
+}
+
+/// The scope [`enter_yq_main_key_reading_scope`] opens; dropping it closes the scope.
+pub struct YqMainKeyReadingScope(#[allow(dead_code)] yq_main_key_reading::Guard);
+
+/// Parse yq computed keys as before #8439 while the returned scope lives, when `on`.
+///
+/// Each key's target is then the whole chain before its bracket, with no first-node binding. It is
+/// for a program run under `--eval-all` over several documents, where yq reads every key over the
+/// whole document list (#8497).
+pub fn enter_yq_main_key_reading_scope(on: bool) -> YqMainKeyReadingScope {
+    YqMainKeyReadingScope(yq_main_key_reading::enter(on))
+}
+
+fn push_bracket_from(
+    chain: &mut Vec<Expr>,
+    from: usize,
+    bracket: Bracket,
+    yq: bool,
+    contexts: &mut Vec<(String, Expr)>,
+) {
     match bracket {
         Bracket::Static(expr) => chain.push(expr),
         Bracket::Dynamic { key, optional } => {
-            let from = from.min(chain.len());
+            // A key that reads no input reads the same over any context, so it keeps the whole
+            // chain as its target, as main did: no pipe stage per traversal.
+            // Under `--eval-all` over several documents the key reads as it did before #8439
+            // ([`yq_main_key_reading`]): over the chain's input, with no first-node binding.
+            let from = if yq
+                && (yq_main_key_reading::active()
+                    || crate::jq::eval_generic::yq_key_reads_no_input(&key))
+            {
+                0
+            } else {
+                from.min(chain.len())
+            };
             let target = match chain.len() - from {
                 0 => Expr::Identity,
                 _ => Expr::pipe(chain.drain(from..).collect()),
+            };
+            let key = if yq && from > 0 {
+                yq_first_node_key(&chain[..from], &target, key, contexts)
+            } else {
+                key
             };
             let node = Expr::index_by(target, key);
             chain.push(if optional { node.optional() } else { node });
@@ -13238,6 +13427,8 @@ impl<'a> Parser<'a> {
         // the last `.name` step or `.[`, or the term itself.
         let mut segment = 0;
         let yq = self.mode == ParserMode::Yq;
+        // #8439: the first-node bindings a key after a fan-out reads ([`yq_first_node_key`]).
+        let mut contexts: Vec<(String, Expr)> = Vec::new();
 
         loop {
             self.skip_ws();
@@ -13294,7 +13485,7 @@ impl<'a> Parser<'a> {
                         if yq {
                             segment = chain.len();
                         }
-                        push_bracket_from(&mut chain, segment, bracket, yq);
+                        push_bracket_from(&mut chain, segment, bracket, yq, &mut contexts);
                     } else {
                         let name = match self.parse_quoted_path_step()? {
                             Some(PathStep::Field(name)) => name,
@@ -13314,6 +13505,7 @@ impl<'a> Parser<'a> {
                                     segment,
                                     Bracket::Dynamic { key, optional },
                                     yq,
+                                    &mut contexts,
                                 );
                                 dotted = true;
                                 continue;
@@ -13361,7 +13553,7 @@ impl<'a> Parser<'a> {
                             // the mark would make of it anyway (the routes that read `[...][]`
                             // keep it), so either ends the run.
                             dotless = false;
-                            push_bracket_from(&mut chain, segment, bracket, yq);
+                            push_bracket_from(&mut chain, segment, bracket, yq, &mut contexts);
                         }
                     }
                 }
@@ -13373,6 +13565,14 @@ impl<'a> Parser<'a> {
             expr = chain.pop().unwrap();
         } else {
             expr = Expr::Pipe(chain.into());
+        }
+        // The first binding is the outermost: a later one's prefix may read it.
+        for (var, first) in contexts.into_iter().rev() {
+            expr = Expr::As {
+                expr: Box::new(first),
+                var,
+                body: Box::new(expr),
+            };
         }
 
         Ok(expr)

@@ -19079,7 +19079,7 @@ fn input_free_collect(expr: &Expr) -> bool {
 /// start are, or a generator (`range`, `limit`, `first`, ...) of them. Conservative: anything else,
 /// a builtin or a call included, reads `.` as far as this says. Bounded by the parser's nesting
 /// limit, as [`closed_expr_shape`] is.
-fn reads_no_input(expr: &Expr) -> bool {
+pub(crate) fn reads_no_input(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(_) | Expr::Loc { .. } | Expr::Env | Expr::Var(_) | Expr::Break(_) => true,
         Expr::TrackedVar(marker) => marker.fold_share,
@@ -28889,14 +28889,13 @@ pub(crate) fn by_key_scope<S: EvalSemantics>() -> Option<yq_read_only_context::G
 /// ([`super::eval_generic::yq_key_read`]). jq mode runs `each` with `sink` as it is.
 ///
 /// Under `--eval-all` over several documents yq reads the key once over the whole document list,
-/// so a key `key`'s text some document reads output from keeps main's reading there, where a lookup
-/// that finds nothing is `null` ([`super::eval_generic::yq_together_index_key_kept`]).
+/// so every key keeps main's reading there, where a lookup that finds nothing is `null`
+/// ([`super::eval_generic::yq_together_index_keys_kept`]).
 pub(crate) fn each_yq_index_key<S: EvalSemantics, I, R>(
-    key: &Expr,
     sink: &mut dyn FnMut(I) -> Demand,
     each: impl FnOnce(&mut dyn FnMut(I) -> Demand) -> R,
 ) -> R {
-    if !S::READ_ONLY_ABSENT_KEY_IS_EMPTY || super::eval_generic::yq_together_index_key_kept(key) {
+    if !S::READ_ONLY_ABSENT_KEY_IS_EMPTY || super::eval_generic::yq_together_index_keys_kept() {
         return each(sink);
     }
     let previous = yq_read_only_context::active();
@@ -41758,11 +41757,11 @@ fn eval_index_expr<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // #8439: yq reads the key read-only, so a key lookup that finds nothing is no key, over the
     // context its target's read may have added a field to.
     let read = super::eval_generic::yq_key_read::<S, _>(target, key, &value);
-    let flow = each_yq_index_key::<S, _, _>(key, &mut sink, |sink| match &read {
+    let flow = each_yq_index_key::<S, _, _>(&mut sink, |sink| match &read {
         YqKeyRead::AsIs => eval_each::<W, S>(key, value.clone(), false, sink),
         YqKeyRead::Rewritten(rewritten) => eval_each::<W, S>(rewritten, value.clone(), false, sink),
         YqKeyRead::Created(context) => {
-            eval_each_owned::<S>(key, context, false, Reentry::REBUILT, &mut |v| {
+            super::eval_generic::yq_each_created_key::<S>(key, context, &mut |v| {
                 sink(Item::Owned(v))
             })
         }
@@ -84944,7 +84943,7 @@ fn drive_index_key<S: EvalSemantics>(
     // #8439: read-only in yq, as the read's key is ([`each_yq_index_key`]), and over the context
     // the target's read adds its field to ([`super::eval_generic::yq_key_read`]).
     let read = super::eval_generic::yq_owned_key_read::<S>(target, key, value);
-    each_yq_index_key::<S, _, _>(key, sink, |sink| match &read {
+    each_yq_index_key::<S, _, _>(sink, |sink| match &read {
         YqKeyRead::AsIs => {
             eval_each_owned::<S>(key, value, false, Reentry::at_register(trackable), sink)
         }
@@ -84956,7 +84955,7 @@ fn drive_index_key<S: EvalSemantics>(
             sink,
         ),
         YqKeyRead::Created(context) => {
-            eval_each_owned::<S>(key, context, false, Reentry::REBUILT, sink)
+            super::eval_generic::yq_each_created_key::<S>(key, context, sink)
         }
     })
 }

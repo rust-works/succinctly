@@ -16231,6 +16231,27 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             program = spelled;
         }
     }
+    // #8439, #8497: `--eval-all` over several documents reads computed keys as before #8439, so it
+    // runs the program parsed that way, kept here when that reading differs, and given every step
+    // the program is given below. Parsed once already, so this reading cannot fail either.
+    let mut several_documents_program = if args.eval_all {
+        let _reading = jq::enter_yq_main_key_reading_scope(true);
+        let spelled = (keys_print_as_yq && spells_a_null)
+            .then(|| jq::parse_program_spelling_yq_tilde_keys(&filter_str, args.jq_extensions).ok())
+            .flatten();
+        let parsed = match spelled {
+            Some(spelled) => spelled,
+            None => jq::parse_program_with_mode_and_extensions(
+                &filter_str,
+                jq::ParserMode::Yq,
+                args.jq_extensions,
+            )
+            .map_err(|e| anyhow::anyhow!("parse error: {e}"))?,
+        };
+        (parsed.expr != program.expr).then_some(parsed)
+    } else {
+        None
+    };
 
     // #8162: whether an empty XML input is a document in this run, decided before any is read.
     let xml_null_is_document = string_format == Some(TranscodedInput::Xml)
@@ -16257,6 +16278,9 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         all_vars.push(("ARGS", &args_value));
     }
     program.expr = jq::substitute_vars(&program.expr, all_vars.iter().copied());
+    if let Some(several) = &mut several_documents_program {
+        several.expr = jq::substitute_vars(&several.expr, all_vars.iter().copied());
+    }
 
     // #1473: same compile-time function resolution the jq runner does, before
     // any document is read.
@@ -16286,6 +16310,11 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     // needs revisiting alongside it.
     if let Err(unresolved) = jq::resolve_func_calls(&mut program.expr) {
         anyhow::bail!("{unresolved}");
+    }
+    if let Some(several) = &mut several_documents_program {
+        if let Err(unresolved) = jq::resolve_func_calls(&mut several.expr) {
+            anyhow::bail!("{unresolved}");
+        }
     }
     // #8174: decided on the program as written, before the `-o` encoder is piped on.
     let _alias_refusal = jq::enter_alias_refusal_scope(&program.expr);
@@ -16327,6 +16356,10 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         if args.split_exp.is_some() {
             split_encoder = Some(encode);
         } else {
+            if let Some(several) = &mut several_documents_program {
+                let expr = core::mem::replace(&mut several.expr, Expr::Identity);
+                several.expr = Expr::Pipe(vec![expr, encode.clone()].into());
+            }
             program.expr = Expr::Pipe(vec![program.expr, encode].into());
         }
     }
@@ -16497,6 +16530,11 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         )?;
         if gathered.1.is_none() {
             let all_docs = eval_all_documents(&gathered.0, args.document)?;
+            if all_docs.len() > 1 {
+                if let Some(several) = several_documents_program.take() {
+                    program = several;
+                }
+            }
             // #8234: every document skips the right side, so none reads the list. A source with an
             // anchor or an alias keeps the list route: the write there follows the alias table,
             // which this check does not install (a byte scan, as `eval_all_documents_with_trees`).
@@ -17778,6 +17816,11 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             Some(results) => results,
             None => {
                 let all_docs = eval_all_documents(&input_sources, args.document)?;
+                if all_docs.len() > 1 {
+                    if let Some(several) = several_documents_program.take() {
+                        program = several;
+                    }
+                }
                 let _positions = source_positions::enter(&program.expr, &input_sources);
                 let _names = eval_all_names_scope();
                 let _shared_nodes = eval_all_shared_nodes_scope(&program.expr, &input_sources);

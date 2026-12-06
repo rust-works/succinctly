@@ -30484,8 +30484,11 @@ pub(crate) fn eval_yq_documents_together<S: EvalSemantics, C: DocumentCursor>(
     let cur = core::cell::Cell::new(YqContextTag::default());
     let mut items: Vec<GenericItem<C::Value>> = Vec::new();
     let _list = document_list::enter(inputs.as_ptr().cast());
-    // #8439: the index keys that keep main's reading over these documents.
-    let _kept = together_index_keys::enter(together_kept_index_keys::<S, C>(expr, documents));
+    // #8439, #8497: over several documents every index key keeps main's reading, and so does the
+    // text `eval` parses.
+    let several = S::TAG == EvalTag::Yq && documents.len() > 1;
+    let _kept = together_index_keys::enter(several);
+    let _reading = crate::jq::parser::yq_main_key_reading::enter(several);
     let flow = eval_yq_context_pipe::<S, C::Value>(&flat, &inputs, false, &cur, &mut |item| {
         items.push(item);
         Demand::Continue
@@ -34130,19 +34133,15 @@ fn eval_index_expr<S: EvalSemantics, V: DocumentValue>(
     // #8439: yq reads the key read-only, so a key lookup that finds nothing is no key, over the
     // context its target's read may have added a field to ([`yq_key_read`]).
     let read = yq_key_read::<S, V>(target, key, &value);
-    let flow = crate::jq::eval::each_yq_index_key::<S, _, _>(key, &mut sink, |sink| match &read {
+    let flow = crate::jq::eval::each_yq_index_key::<S, _, _>(&mut sink, |sink| match &read {
         YqKeyRead::AsIs => {
             eval_each_generic::<S, V>(key, value.clone(), false, cursor, &mut |item| sink(item))
         }
         YqKeyRead::Rewritten(rewritten) => {
-            eval_each_generic::<S, V>(rewritten, value.clone(), false, cursor, &mut |item| {
-                sink(item)
-            })
+            yq_each_rewritten_key::<S, V>(rewritten, &value, cursor, sink)
         }
         YqKeyRead::Created(context) => {
-            eval_each_owned::<S>(key, context, false, Reentry::REBUILT, &mut |v| {
-                sink(GenericItem::Owned(v))
-            })
+            yq_each_created_key::<S>(key, context, &mut |v| sink(GenericItem::Owned(v)))
         }
     });
 
@@ -42156,14 +42155,14 @@ fn path_context_step_computed_index<S: EvalSemantics, V: DocumentValue>(
         PathNode::Absent => yq_owned_key_read::<S>(target, key, &OwnedValue::Null),
     };
     let components_flow =
-        crate::jq::eval::each_yq_index_key::<S, _, _>(key, &mut on_component, |sink| match &read {
+        crate::jq::eval::each_yq_index_key::<S, _, _>(&mut on_component, |sink| match &read {
             YqKeyRead::AsIs => path_context_component_flow::<S, V>(key, pos, sink),
             YqKeyRead::Rewritten(rewritten) => {
                 path_context_component_flow::<S, V>(rewritten, pos, sink)
             }
             // A `key`/`path` in the key is this position's constant, as on the other routes.
             YqKeyRead::Created(context) => match path_context_resolve_at_pos::<S, V>(key, pos) {
-                Ok(key) => eval_each_owned::<S>(&key, context, false, Reentry::REBUILT, sink),
+                Ok(key) => yq_each_created_key::<S>(&key, context, sink),
                 Err(e) => Flow::Escaped(Control::Error(e)),
             },
         });
@@ -42172,8 +42171,13 @@ fn path_context_step_computed_index<S: EvalSemantics, V: DocumentValue>(
     }
     // #4139, #8439: a key with no output is no index in yq, so the step reaches every child of the
     // target (`E[]?`), as the value route's `yq_empty_index_children` does: `.a[.zz] | key` over
-    // `a: [1, 2, 3]` is `0`, `1`, `2`.
-    if !keys_seen && S::TAG == EvalTag::Yq && matches!(components_flow, Flow::Exhausted) {
+    // `a: [1, 2, 3]` is `0`, `1`, `2`. Not under `--eval-all` over several documents, which keeps
+    // main's reading ([`together_index_keys`]).
+    if !keys_seen
+        && S::TAG == EvalTag::Yq
+        && !together_index_keys::keeps()
+        && matches!(components_flow, Flow::Exhausted)
+    {
         let mut stepped_targets = Vec::new();
         let stepped = path_context_step_target::<S, V>(target, pos, &mut stepped_targets);
         let children = Expr::Optional(Box::new(Expr::Iterate));
@@ -42211,7 +42215,7 @@ pub(crate) enum YqKeyRead {
     AsIs,
     /// The context as it is, through this key, which reads it as the context with the created
     /// field ([`yq_created_key`]).
-    Rewritten(Expr),
+    Rewritten(Rc<Expr>),
     /// This value in place of the context: the context with the created field.
     Created(OwnedValue),
 }
@@ -42229,14 +42233,17 @@ pub(crate) enum YqKeyRead {
 /// field in the context its key reads as well. A target that is not one bare field step creates
 /// nothing the key reads. jq mode reads every key as it is.
 ///
-/// A key [`yq_created_key`] can rewrite (`length`, `keys`, field steps and the operators over
-/// them) reads the context in place, uncopied: a key over a large mapping read once per element
-/// stays linear. Any other key reads a copy.
+/// A key [`yq_created_key`] can rewrite (`length`, `keys`, `has`, field steps and the operators
+/// over them) reads the context in place, uncopied. Any other key reads a copy, made once for a
+/// mapping of the document however many times a loop reads a key over it
+/// ([`crate::jq::key_index::memo::created_field`]), so a key over a large mapping read once per
+/// element stays linear; so does the walk that finds the field absent.
 pub(crate) fn yq_key_read<S: EvalSemantics, V: DocumentValue>(
     target: &Expr,
     key: &Expr,
     value: &V,
 ) -> YqKeyRead {
+    use crate::jq::key_index::memo;
     let Some(name) = yq_created_field_name::<S>(target, key) else {
         return YqKeyRead::AsIs;
     };
@@ -42246,19 +42253,167 @@ pub(crate) fn yq_key_read<S: EvalSemantics, V: DocumentValue>(
     let Some(fields) = value.as_object() else {
         return YqKeyRead::AsIs;
     };
-    if !matches!(
-        crate::jq::key_index::find_cursor_memoized(&fields, name),
-        Ok(None)
-    ) {
+    let (absent, built) = memo::created_field(&fields, name).unwrap_or_else(|| {
+        let absent = matches!(
+            crate::jq::key_index::find_cursor_memoized(&fields, name),
+            Ok(None)
+        );
+        memo::note_created_field(&fields, name, absent, None);
+        (absent, None)
+    });
+    if !absent {
         return YqKeyRead::AsIs;
     }
-    if let Some(key) = yq_created_key(key, name) {
+    if let Some(key) = yq_created_key_cached(key, name) {
         return YqKeyRead::Rewritten(key);
     }
+    if let Some(context) = built {
+        return YqKeyRead::Created(context);
+    }
     match to_owned::<S, V>(value) {
-        Ok(owned) => yq_key_read_created(owned, name),
+        Ok(owned) => {
+            let read = yq_key_read_created(owned, name);
+            if let YqKeyRead::Created(context) = &read {
+                memo::note_created_field(&fields, name, true, Some(context.clone()));
+            }
+            read
+        }
         Err(_) => YqKeyRead::AsIs,
     }
+}
+
+/// A key read over the context [`yq_key_read`] built with the created field
+/// ([`YqKeyRead::Created`]).
+///
+/// A key that reads nothing but its input -- no variable, no effect, no clock -- answers the same
+/// every time it is read over one built mapping, so its answers are kept with the mapping and
+/// replayed: a loop reading `.zz[(.zz | key)]` once per element evaluates the key once, where
+/// each evaluation of a key that needs positions rebuilds the context as a document, a pass over
+/// the whole mapping (#8439).
+pub(crate) fn yq_each_created_key<S: EvalSemantics>(
+    key: &Expr,
+    context: &OwnedValue,
+    sink: &mut dyn FnMut(OwnedValue) -> Demand,
+) -> Flow {
+    use crate::jq::key_index::memo;
+    /// Answers kept at most; a key answering more is evaluated each time.
+    const KEPT: usize = 16;
+    if !yq_created_key_replays(key) {
+        return eval_each_owned::<S>(key, context, false, Reentry::REBUILT, sink);
+    }
+    if let Some(outputs) = memo::created_key_outputs(context, key) {
+        for output in outputs {
+            if matches!(sink(output), Demand::Stop) {
+                return Flow::Stopped { pending: None };
+            }
+        }
+        return Flow::Exhausted;
+    }
+    let mut outputs = Vec::new();
+    let mut whole = true;
+    let flow = eval_each_owned::<S>(key, context, false, Reentry::REBUILT, &mut |output| {
+        if outputs.len() < KEPT {
+            outputs.push(output.clone());
+        } else {
+            whole = false;
+        }
+        sink(output)
+    });
+    if whole && matches!(flow, Flow::Exhausted) {
+        memo::note_created_key_outputs(context, key, outputs);
+    }
+    flow
+}
+
+/// A key [`yq_created_key`] rewrote to read the context in place ([`YqKeyRead::Rewritten`]),
+/// over `value`, the mapping.
+///
+/// Its answers are kept with the mapping when they are scalars and the key reads nothing but its
+/// input ([`yq_created_key_replays`]), and replayed while the same rewrite is read over the same
+/// mapping: `.zz[length]` read once per element of a loop counts the mapping once, where the
+/// rewritten `length + 1` cost more per element than the `length` it replaced (#8439).
+fn yq_each_rewritten_key<S: EvalSemantics, V: DocumentValue>(
+    rewritten: &Rc<Expr>,
+    value: &V,
+    cursor: Option<V::Cursor>,
+    sink: &mut dyn FnMut(GenericItem<V>) -> Demand,
+) -> Flow {
+    use crate::jq::key_index::memo;
+    /// Answers kept at most; a key answering more is evaluated each time.
+    const KEPT: usize = 16;
+    let fields = if yq_created_key_replays(rewritten) {
+        value.as_object()
+    } else {
+        None
+    };
+    let Some(fields) = fields else {
+        return eval_each_generic::<S, V>(rewritten, value.clone(), false, cursor, &mut |item| {
+            sink(item)
+        });
+    };
+    if let Some(answers) = memo::rewritten_key_answers(&fields, rewritten) {
+        for answer in answers.iter() {
+            if matches!(sink(GenericItem::Owned(answer.clone())), Demand::Stop) {
+                return Flow::Stopped { pending: None };
+            }
+        }
+        return Flow::Exhausted;
+    }
+    let mut answers = Vec::new();
+    let mut whole = true;
+    let flow = eval_each_generic::<S, V>(
+        rewritten,
+        value.clone(),
+        false,
+        cursor,
+        &mut |item: GenericItem<V>| {
+            if whole {
+                let answer = match &item {
+                    GenericItem::Owned(v)
+                        if !matches!(v, OwnedValue::Array(_) | OwnedValue::Object(_)) =>
+                    {
+                        Some(v.clone())
+                    }
+                    GenericItem::One(v) | GenericItem::OneCursorValue(_, v) if !v.is_iterable() => {
+                        to_owned::<S, V>(v).ok()
+                    }
+                    GenericItem::OneCursor(c) => {
+                        let v = c.value();
+                        if v.is_iterable() {
+                            None
+                        } else {
+                            to_owned::<S, V>(&v).ok()
+                        }
+                    }
+                    _ => None,
+                };
+                match answer {
+                    Some(answer) if answers.len() < KEPT => answers.push(answer),
+                    _ => whole = false,
+                }
+            }
+            sink(item)
+        },
+    );
+    if whole && matches!(flow, Flow::Exhausted) {
+        memo::note_rewritten_key_answers(&fields, rewritten, answers.into());
+    }
+    flow
+}
+
+/// Whether [`yq_each_created_key`] may replay `key`'s answers: nothing under it reads a variable,
+/// the clock, the input file's name or anything outside the value, or calls a function.
+fn yq_created_key_replays(key: &Expr) -> bool {
+    crate::jq::eval::has_no_effect(key)
+        && !crate::jq::walk::any_subexpr(key, &mut |e| {
+            matches!(
+                e,
+                Expr::Var(_)
+                    | Expr::TrackedVar(_)
+                    | Expr::DeferredVar(_)
+                    | Expr::Builtin(Builtin::Now | Builtin::InputFilename)
+            )
+        })
 }
 
 /// [`yq_key_read`] over a context already owned.
@@ -42271,22 +42426,22 @@ pub(crate) fn yq_owned_key_read<S: EvalSemantics>(
         return YqKeyRead::AsIs;
     };
     match value {
-        OwnedValue::Object(map) if map.get(name).is_none() => match yq_created_key(key, name) {
-            Some(key) => YqKeyRead::Rewritten(key),
-            None => yq_key_read_created(value.clone(), name),
-        },
+        OwnedValue::Object(map) if map.get(name).is_none() => {
+            match yq_created_key_cached(key, name) {
+                Some(key) => YqKeyRead::Rewritten(key),
+                None => yq_key_read_created(value.clone(), name),
+            }
+        }
         OwnedValue::Null => yq_key_read_created(OwnedValue::Object(IndexMap::new().into()), name),
         _ => YqKeyRead::AsIs,
     }
 }
 
 /// The field a yq index target is a bare step of, whose read creates it ([`yq_key_read`]), when
-/// `key` may see it. A key built only of other field steps, literals, variables and the operators
-/// over them reads the context as it is, so nothing is made for it: `.zz[.yy]` reads no `zz`,
-/// where `.zz[.zz]`, `.zz[length]` and `.zz[(.zz | key)]` may. Under `--eval-all` a key some
-/// document reads output from keeps main's reading ([`together_index_keys`]), without the field.
+/// `key` may see it ([`yq_key_may_see`]). Under `--eval-all` over several documents a key keeps
+/// main's reading ([`together_index_keys`]), without the field.
 fn yq_created_field_name<'t, S: EvalSemantics>(target: &'t Expr, key: &Expr) -> Option<&'t str> {
-    if S::TAG != EvalTag::Yq || together_index_keys::keeps(key) {
+    if S::TAG != EvalTag::Yq {
         return None;
     }
     let name = match strip_parens(target) {
@@ -42297,7 +42452,19 @@ fn yq_created_field_name<'t, S: EvalSemantics>(target: &'t Expr, key: &Expr) -> 
         },
         _ => return None,
     };
-    let may_see = any_subexpr(key, &mut |e| match e {
+    (yq_key_may_see(key, name) && !together_index_keys::keeps()).then_some(name.as_str())
+}
+
+/// Whether a yq index key may see the field `name` its target's read creates in the context
+/// ([`yq_key_read`]). A key that reads no input (`$i | tostring`, `env(HOME)`) does not, and nor
+/// does one built only of other field steps, literals, variables and the operators over them:
+/// `.zz[.yy]` reads no `zz`, where `.zz[.zz]`, `.zz[length]`, `.zz[has("zz")]` and
+/// `.zz[(.zz | key)]` may.
+pub(crate) fn yq_key_may_see(key: &Expr, name: &str) -> bool {
+    if yq_key_reads_no_input(key) {
+        return false;
+    }
+    any_subexpr(key, &mut |e| match e {
         Expr::Field(field) => field == name,
         Expr::Pipe(_)
         | Expr::Comma(_)
@@ -42313,8 +42480,44 @@ fn yq_created_field_name<'t, S: EvalSemantics>(target: &'t Expr, key: &Expr) -> 
         | Expr::Var(_)
         | Expr::Array(_) => false,
         _ => true,
-    });
-    may_see.then_some(name.as_str())
+    })
+}
+
+/// Whether a yq index key reads nothing of its input ([`super::eval::reads_no_input`]), counting
+/// yq's `env(NAME)` and `strenv(NAME)` too.
+pub(crate) fn yq_key_reads_no_input(key: &Expr) -> bool {
+    match key {
+        Expr::Builtin(Builtin::EnvObject(_) | Builtin::StrEnv(_)) => true,
+        Expr::Pipe(stages) => stages.first().is_some_and(yq_key_reads_no_input),
+        Expr::Paren(inner) => yq_key_reads_no_input(inner),
+        _ => super::eval::reads_no_input(key),
+    }
+}
+
+/// [`yq_created_key`] for the last key and field it was asked about, remembered: a loop reads the
+/// same key over and over, and the rewrite is the same each time.
+fn yq_created_key_cached(key: &Expr, name: &str) -> Option<Rc<Expr>> {
+    #[cfg(feature = "std")]
+    {
+        type Last = Option<(Expr, String, Option<Rc<Expr>>)>;
+        std::thread_local! {
+            static LAST: core::cell::RefCell<Last> = const { core::cell::RefCell::new(None) };
+        }
+        let hit = LAST.with(|last| {
+            last.borrow()
+                .as_ref()
+                .filter(|(k, n, _)| n == name && k == key)
+                .map(|(_, _, rewritten)| rewritten.clone())
+        });
+        if let Some(rewritten) = hit {
+            return rewritten;
+        }
+        let rewritten = yq_created_key(key, name).map(Rc::new);
+        LAST.with(|last| *last.borrow_mut() = Some((key.clone(), name.into(), rewritten.clone())));
+        rewritten
+    }
+    #[cfg(not(feature = "std"))]
+    yq_created_key(key, name).map(Rc::new)
 }
 
 /// `value`, an object, with `name` added at its end as `null`, as the key's context.
@@ -42330,11 +42533,12 @@ fn yq_key_read_created(mut value: OwnedValue, name: &str) -> YqKeyRead {
 
 /// `key` rewritten to read its context as that context with `name` added at its end as `null`
 /// ([`yq_key_read`]), so that the context is read in place: `.name` is that `null`, `length` is
-/// one more and `keys` ends with `name` (`keys | length` is `length` one more, which builds no
-/// keys), every other field step, literal and variable reads as it is, and the operators over
-/// them, a collect, a union and the first stage of a pipe are rewritten through. `None` for any
-/// other key, and for a pipe whose later stage reads a position the `null` would not have: the
-/// caller answers those over a copy.
+/// one more, `keys` ends with `name` (`keys | length` is `length` one more, which builds no
+/// keys) and `has("name")` is `true`; every other field step, literal and variable reads as it
+/// is, and the operators over them, a collect, a union and the first stage of a pipe are
+/// rewritten through. `None` for any other key, and for a pipe with a stage that reads a position
+/// (`.b | parent | .name`), which can reach the context again where the `null` is not: the caller
+/// answers those over a copy.
 fn yq_created_key(key: &Expr, name: &str) -> Option<Expr> {
     let each = |e: &Expr| yq_created_key(e, name).map(Box::new);
     Some(match key {
@@ -42348,6 +42552,25 @@ fn yq_created_key(key: &Expr, name: &str) -> Option<Expr> {
             key.clone(),
             Expr::Array(Box::new(Expr::Literal(Literal::String(name.into())))),
         ),
+        Expr::Builtin(Builtin::Has(arg)) => match &**arg {
+            Expr::Literal(Literal::String(field)) if field.as_str() == name => {
+                Expr::Literal(Literal::Bool(true))
+            }
+            Expr::Literal(_) => key.clone(),
+            // `if K == "name" then true else has(K) end`
+            _ => {
+                let arg = yq_created_key(arg, name)?;
+                Expr::If {
+                    cond: Box::new(Expr::Compare {
+                        op: CompareOp::Eq,
+                        left: Box::new(arg.clone()),
+                        right: Box::new(Expr::Literal(Literal::String(name.into()))),
+                    }),
+                    then_branch: Box::new(Expr::Literal(Literal::Bool(true))),
+                    else_branch: Box::new(Expr::Builtin(Builtin::Has(Box::new(arg)))),
+                }
+            }
+        },
         Expr::Optional(inner) => Expr::Optional(each(inner)?),
         Expr::Paren(inner) => Expr::Paren(each(inner)?),
         Expr::Array(inner) => Expr::Array(each(inner)?),
@@ -42370,6 +42593,9 @@ fn yq_created_key(key: &Expr, name: &str) -> Option<Expr> {
                 .collect::<Option<Vec<_>>>()?,
         ),
         Expr::Pipe(stages) => {
+            if stages.iter().any(needs_path_context) {
+                return None;
+            }
             let (first, rest) = stages.split_first()?;
             // `keys | length` and `keys[i]` read the keys without building them; so do their
             // rewrites.
@@ -42381,9 +42607,6 @@ fn yq_created_key(key: &Expr, name: &str) -> Option<Expr> {
                 ));
             }
             let rewritten = yq_created_key(first, name)?;
-            if rewritten != *first && rest.iter().any(needs_path_context) {
-                return None;
-            }
             Expr::pipe(
                 core::iter::once(rewritten)
                     .chain(rest.iter().cloned())
@@ -42413,10 +42636,10 @@ fn yq_created_keys_read<'r>(
         [Expr::Builtin(Builtin::Length), after @ ..] => {
             Some((Expr::arithmetic(ArithOp::Add, length(), int(1)), after))
         }
-        // The created key is the last: `keys[-1]` is it, and `keys[-k]` is the context's
-        // `keys[-(k - 1)]`.
+        // The created key is the last: `keys[-1]` is it. A further `keys[-k]` is left to the
+        // `keys + ["name"]` rewrite, whose out-of-range error counts the created key as yq's does.
         [Expr::Index { idx: -1, key: None }, after @ ..] => Some((name(), after)),
-        [Expr::Index { idx, key: None }, after @ ..] if *idx < 0 => Some((index(idx + 1), after)),
+        [Expr::Index { idx, key: None }, ..] if *idx < 0 => None,
         // `keys[i] // if length == i then "name" else null end`: the context is a mapping, so
         // its keys are strings and `//` passes any of them, and the keys are counted only past
         // the context's own.
@@ -42439,222 +42662,61 @@ fn yq_created_keys_read<'r>(
     }
 }
 
-/// The computed index keys of an `--eval-all` program over several documents that keep main's
-/// reading (#8439).
+/// Whether the `--eval-all` run under way is over several documents, where a yq index key keeps
+/// main's reading (#8439, #8497).
 ///
-/// yq reads an index key once over the whole document list (`traverseArrayOperator` evaluates it
-/// over the list its traversal sees), so a key that finds nothing in one document may find
-/// something in another: over `{a: [1, 2, 3], k: 1}` and `{a: [4, 5], zz: 0}`, yq's
-/// `ea '.a[.zz] = 9'` writes `9` at index `0` of both. Read per document, the first document's key
-/// would find nothing and the splat would write every element of it. So when some document's key
-/// reads output, a key keeps main's reading, where a lookup that finds nothing is `null` and
-/// indexing an array with it raises, rather than writing the wrong elements; a key that reads
-/// nothing in every document splats in each, as yq's does. [`eval_yq_documents_together`] decides
-/// this before the run ([`together_kept_index_keys`]) and holds the keys here for the run; a key
-/// is told by its text.
+/// yq reads an index key once over the whole context list, which there holds every document's
+/// nodes, and indexes every node with the first node's keys: over `{a: [1, 2, 3], k: 1}` and
+/// `{a: [4, 5], zz: 0}`, yq's `ea '.a[.zz] = 9'` writes `9` at index `0` of both. Read per
+/// document under the rules #8439 brings to a plain run (a lookup that finds nothing is no key, and
+/// no key splats the target; a key may see the field its target creates), the first document's
+/// key would find nothing and the splat would write every element of it. So such a run reads every
+/// key as main did, where a lookup that finds nothing is `null`; the parser keeps main's reading
+/// there too ([`crate::jq::parser::yq_main_key_reading`]). [`eval_yq_documents_together`] holds it
+/// for the run.
 #[cfg(any(feature = "std", test))]
 mod together_index_keys {
-    use crate::jq::expr::Expr;
-    use std::cell::RefCell;
+    use std::cell::Cell;
 
     thread_local! {
-        static CURRENT: RefCell<Option<Vec<Expr>>> = const { RefCell::new(None) };
+        static ACTIVE: Cell<bool> = const { Cell::new(false) };
     }
 
-    pub(crate) fn keeps(key: &Expr) -> bool {
-        CURRENT.with(|current| {
-            current
-                .borrow()
-                .as_ref()
-                .is_some_and(|keys| keys.iter().any(|kept| kept == key))
-        })
+    pub(crate) fn keeps() -> bool {
+        ACTIVE.with(Cell::get)
     }
 
-    /// Restores the previous keys when dropped.
-    pub struct Guard(Option<Vec<Expr>>);
+    /// Restores the previous setting when dropped.
+    pub struct Guard(bool);
 
     impl Drop for Guard {
         fn drop(&mut self) {
-            let previous = self.0.take();
-            CURRENT.with(|current| *current.borrow_mut() = previous);
+            ACTIVE.with(|active| active.set(self.0));
         }
     }
 
-    pub(crate) fn enter(keys: Option<Vec<Expr>>) -> Guard {
-        Guard(CURRENT.with(|current| current.replace(keys)))
+    pub(crate) fn enter(on: bool) -> Guard {
+        Guard(ACTIVE.with(|active| active.replace(on)))
     }
 }
 
 #[cfg(not(any(feature = "std", test)))]
 mod together_index_keys {
-    use crate::jq::expr::Expr;
-    use alloc::vec::Vec;
-
-    pub(crate) fn keeps(_key: &Expr) -> bool {
+    pub(crate) fn keeps() -> bool {
         false
     }
 
     pub struct Guard;
 
-    pub(crate) fn enter(_keys: Option<Vec<Expr>>) -> Guard {
+    pub(crate) fn enter(_on: bool) -> Guard {
         Guard
     }
 }
 
-/// Whether a yq index key keeps main's reading under `--eval-all` ([`together_index_keys`]).
-pub(crate) fn yq_together_index_key_kept(key: &Expr) -> bool {
-    together_index_keys::keeps(key)
-}
-
-/// One computed index key of an `--eval-all` program, with the stages that reach the context it
-/// reads from a document root when the program spells them ([`together_kept_index_keys`]).
-struct TogetherIndexSite {
-    reach: Option<Vec<Expr>>,
-    target: Expr,
-    key: Expr,
-}
-
-/// Every computed index key of `expr`, with what reaches its context from `reach`
-/// ([`TogetherIndexSite`]): a pipe's stages before it, an assignment's or `del`'s path at the
-/// context the assignment reads. A key elsewhere (in a function's argument, an update's filter)
-/// has no reach.
-fn together_index_sites(expr: &Expr, reach: Option<&[Expr]>, out: &mut Vec<TogetherIndexSite>) {
-    match expr {
-        Expr::IndexExpr { target, key } => {
-            out.push(TogetherIndexSite {
-                reach: reach.map(<[Expr]>::to_vec),
-                target: (**target).clone(),
-                key: (**key).clone(),
-            });
-            together_index_sites(target, reach, out);
-            together_index_sites(key, reach, out);
-        }
-        Expr::Pipe(stages) => {
-            let mut stage_reach = reach.map(<[Expr]>::to_vec);
-            for stage in stages {
-                together_index_sites(stage, stage_reach.as_deref(), out);
-                stage_reach = match stage_reach {
-                    Some(mut prefix) if !update_order_is_seen(stage) => {
-                        prefix.push(stage.clone());
-                        Some(prefix)
-                    }
-                    _ => None,
-                };
-            }
-        }
-        Expr::Paren(inner) | Expr::Optional(inner) => together_index_sites(inner, reach, out),
-        Expr::Comma(items) => {
-            for item in items {
-                together_index_sites(item, reach, out);
-            }
-        }
-        Expr::Assign { path, value }
-        | Expr::AlternativeAssign { path, value }
-        | Expr::CompoundAssign { path, value, .. } => {
-            together_index_sites(path, reach, out);
-            together_index_sites(value, reach, out);
-        }
-        Expr::Update { path, filter } => {
-            together_index_sites(path, reach, out);
-            together_index_sites(filter, None, out);
-        }
-        Expr::Builtin(Builtin::Del(path)) => together_index_sites(path, reach, out),
-        other => {
-            any_subexpr(other, &mut |e| {
-                if let Expr::IndexExpr { target, key } = e {
-                    out.push(TogetherIndexSite {
-                        reach: None,
-                        target: (**target).clone(),
-                        key: (**key).clone(),
-                    });
-                }
-                false
-            });
-        }
-    }
-}
-
-/// The keys [`together_index_keys`] holds for `expr` over `documents`, or `None` for a list of at
-/// most one document, where yq's key reads only that document.
-///
-/// A key some document's context reads output from is kept, as is one whose context the program
-/// does not spell from the root (inside a function's argument, an update's filter), whose
-/// contexts in the other documents are not known here, and one whose probe raises. The probe
-/// reads each document's contexts through the stages that reach them, and the key over each the
-/// way the run reads it ([`yq_owned_key_read`], read-only).
-fn together_kept_index_keys<S: EvalSemantics, C: DocumentCursor>(
-    expr: &Expr,
-    documents: &[YqDocument<C>],
-) -> Option<Vec<Expr>> {
-    if S::TAG != EvalTag::Yq || documents.len() < 2 {
-        return None;
-    }
-    let mut sites = Vec::new();
-    together_index_sites(expr, Some(&[]), &mut sites);
-    if sites.is_empty() {
-        return None;
-    }
-    let mut kept: Vec<Expr> = Vec::new();
-    for site in &sites {
-        if kept.contains(&site.key) {
-            continue;
-        }
-        let reads = match &site.reach {
-            None => true,
-            Some(reach) => {
-                let reach = match reach.len() {
-                    0 => Expr::Identity,
-                    _ => Expr::pipe(reach.clone()),
-                };
-                documents.iter().any(|document| {
-                    together_key_reads_output::<S>(&reach, &site.target, &site.key, &document.value)
-                })
-            }
-        };
-        if reads {
-            kept.push(site.key.clone());
-        }
-    }
-    Some(kept)
-}
-
-/// Whether `key` reads any output, or raises, over a context `reach` reaches in `document`
-/// ([`together_kept_index_keys`]).
-fn together_key_reads_output<S: EvalSemantics>(
-    reach: &Expr,
-    target: &Expr,
-    key: &Expr,
-    document: &OwnedValue,
-) -> bool {
-    let mut reads = false;
-    let flow = eval_each_owned::<S>(reach, document, false, Reentry::REBUILT, &mut |context| {
-        let _scope = yq_read_only_context::enter();
-        let read = yq_owned_key_read::<S>(target, key, &context);
-        let mut found = |_: OwnedValue| {
-            reads = true;
-            Demand::Stop
-        };
-        let flow = match &read {
-            YqKeyRead::AsIs => {
-                eval_each_owned::<S>(key, &context, false, Reentry::REBUILT, &mut found)
-            }
-            YqKeyRead::Rewritten(rewritten) => {
-                eval_each_owned::<S>(rewritten, &context, false, Reentry::REBUILT, &mut found)
-            }
-            YqKeyRead::Created(created) => {
-                eval_each_owned::<S>(key, created, false, Reentry::REBUILT, &mut found)
-            }
-        };
-        if matches!(flow, Flow::Escaped(_)) {
-            reads = true;
-        }
-        if reads {
-            Demand::Stop
-        } else {
-            Demand::Continue
-        }
-    });
-    reads || matches!(flow, Flow::Escaped(_))
+/// Whether yq index keys keep main's reading, under `--eval-all` over several documents
+/// ([`together_index_keys`]).
+pub(crate) fn yq_together_index_keys_kept() -> bool {
+    together_index_keys::keeps()
 }
 
 /// Every value a computed component takes at `pos` (#2471), pulled lazily

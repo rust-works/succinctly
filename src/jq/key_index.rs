@@ -348,6 +348,10 @@ pub(crate) mod memo {
     use std::cell::{Cell, RefCell};
 
     use super::{DocumentCursor, DocumentFields, EvalError, KeyIndex, MAX_INDEXED_MEMBERS};
+    use alloc::rc::Rc;
+
+    use crate::jq::expr::Expr;
+    use crate::jq::value::OwnedValue;
 
     /// Objects remembered at once, indexed or not. Least recently used first.
     const ENTRIES: usize = 16;
@@ -378,6 +382,27 @@ pub(crate) mod memo {
     struct State {
         document: usize,
         entries: Vec<Entry>,
+        /// The last mapping a yq index key asked about its target's field ([`created_field`]),
+        /// boxed so a scope that never reads such a key carries one pointer for it.
+        created: Option<alloc::boxed::Box<Created>>,
+    }
+
+    /// What a yq index key whose target is a bare field step learned about the mapping it reads
+    /// (#8439): the mapping, by the node of its first key, the field, whether the mapping lacks
+    /// it, and the mapping with the field added at its end, once a key needed that built. A key
+    /// read once per element of a loop over one mapping asks about the same mapping every time,
+    /// so it walks the mapping and copies it once, not once per element.
+    struct Created {
+        head: usize,
+        name: alloc::string::String,
+        absent: bool,
+        context: Option<OwnedValue>,
+        /// A key read over `context` and everything it answered, for a key whose answer depends
+        /// on nothing but its input ([`note_created_key_outputs`]).
+        outputs: Option<(Expr, Vec<OwnedValue>)>,
+        /// A rewritten key read over the mapping in place, by identity, and everything it
+        /// answered ([`note_rewritten_key_answers`]).
+        answers: Option<(Rc<Expr>, Rc<[OwnedValue]>)>,
     }
 
     thread_local! {
@@ -457,6 +482,7 @@ pub(crate) mod memo {
             Guard(Restore::Previous(m.replace(State {
                 document,
                 entries: Vec::new(),
+                created: None,
             })))
         })
     }
@@ -557,6 +583,131 @@ pub(crate) mod memo {
         }
     }
 
+    /// What this evaluation last learned about `fields` and its field `name` for a yq index key
+    /// ([`Created`]): whether the mapping lacks the field, and the mapping with it added, if that
+    /// was built. `None` when it asked about another mapping or field, outside a scope for the
+    /// mapping's document, and for a mapping with no key.
+    pub(crate) fn created_field<F: DocumentFields>(
+        fields: &F,
+        name: &str,
+    ) -> Option<(bool, Option<OwnedValue>)> {
+        let head = fields.head_key_cursor()?;
+        let (id, document) = (head.node_id(), head.document_token());
+        MEMO.with(|m| {
+            let m = m.borrow();
+            let created = m
+                .as_ref()
+                .filter(|s| s.document == document)?
+                .created
+                .as_ref()?;
+            (created.head == id && created.name == name)
+                .then(|| (created.absent, created.context.clone()))
+        })
+    }
+
+    /// Remember [`created_field`]'s answer for `fields` and `name`, in place of the last one.
+    pub(crate) fn note_created_field<F: DocumentFields>(
+        fields: &F,
+        name: &str,
+        absent: bool,
+        context: Option<OwnedValue>,
+    ) {
+        let Some(head) = fields.head_key_cursor() else {
+            return;
+        };
+        let (id, document) = (head.node_id(), head.document_token());
+        MEMO.with(|m| {
+            if let Some(state) = m.borrow_mut().as_mut().filter(|s| s.document == document) {
+                state.created = Some(alloc::boxed::Box::new(Created {
+                    head: id,
+                    name: name.into(),
+                    absent,
+                    context,
+                    outputs: None,
+                    answers: None,
+                }));
+            }
+        });
+    }
+
+    /// What `key` answered over `context`, when [`note_created_key_outputs`] recorded it for the
+    /// mapping [`created_field`] last built, `context` being that mapping itself (not a copy).
+    pub(crate) fn created_key_outputs(context: &OwnedValue, key: &Expr) -> Option<Vec<OwnedValue>> {
+        MEMO.with(|m| {
+            let m = m.borrow();
+            let created = m.as_ref()?.created.as_ref()?;
+            let (held, outputs) = created.outputs.as_ref()?;
+            (same_context(created, context) && held == key).then(|| outputs.clone())
+        })
+    }
+
+    /// Remember that `key` answered `outputs` over `context`, the mapping [`created_field`] last
+    /// built: a key that reads nothing but its input answers the same over it every time, so a
+    /// loop reading the key once per element evaluates it once (#8439).
+    pub(crate) fn note_created_key_outputs(
+        context: &OwnedValue,
+        key: &Expr,
+        outputs: Vec<OwnedValue>,
+    ) {
+        MEMO.with(|m| {
+            let mut m = m.borrow_mut();
+            let Some(created) = m.as_mut().and_then(|s| s.created.as_mut()) else {
+                return;
+            };
+            if same_context(created, context) {
+                created.outputs = Some((key.clone(), outputs));
+            }
+        });
+    }
+
+    /// What the rewritten key `key` answered over `fields`, when [`note_rewritten_key_answers`]
+    /// recorded it for that mapping, the one [`created_field`] last asked about.
+    pub(crate) fn rewritten_key_answers<F: DocumentFields>(
+        fields: &F,
+        key: &Rc<Expr>,
+    ) -> Option<Rc<[OwnedValue]>> {
+        let head = fields.head_key_cursor()?;
+        let (id, document) = (head.node_id(), head.document_token());
+        MEMO.with(|m| {
+            let m = m.borrow();
+            let state = m.as_ref().filter(|s| s.document == document)?;
+            let created = state.created.as_ref().filter(|c| c.head == id)?;
+            let (held, answers) = created.answers.as_ref()?;
+            Rc::ptr_eq(held, key).then(|| answers.clone())
+        })
+    }
+
+    /// Remember that the rewritten key `key` answered `answers` over `fields`, the mapping
+    /// [`created_field`] last asked about: a key that reads nothing but its input answers the same
+    /// over it every time (#8439).
+    pub(crate) fn note_rewritten_key_answers<F: DocumentFields>(
+        fields: &F,
+        key: &Rc<Expr>,
+        answers: Rc<[OwnedValue]>,
+    ) {
+        let Some(head) = fields.head_key_cursor() else {
+            return;
+        };
+        let (id, document) = (head.node_id(), head.document_token());
+        MEMO.with(|m| {
+            let mut m = m.borrow_mut();
+            let Some(state) = m.as_mut().filter(|s| s.document == document) else {
+                return;
+            };
+            if let Some(created) = state.created.as_mut().filter(|c| c.head == id) {
+                created.answers = Some((key.clone(), answers));
+            }
+        });
+    }
+
+    /// Whether `context` is the mapping `created` holds, by identity.
+    fn same_context(created: &Created, context: &OwnedValue) -> bool {
+        matches!(
+            (&created.context, context),
+            (Some(OwnedValue::Object(held)), OwnedValue::Object(given)) if held.ptr_eq(given)
+        )
+    }
+
     /// Remember that a walk of `fields` was wide, so the next lookup of the
     /// same list builds an index.
     pub(crate) fn note_wide<F: DocumentFields>(fields: &F) {
@@ -632,6 +783,49 @@ pub(crate) mod memo {
     }
 
     pub(crate) fn note_wide<F: DocumentFields>(_fields: &F) {}
+
+    pub(crate) fn created_field<F: DocumentFields>(
+        _fields: &F,
+        _name: &str,
+    ) -> Option<(bool, Option<crate::jq::value::OwnedValue>)> {
+        None
+    }
+
+    pub(crate) fn note_created_field<F: DocumentFields>(
+        _fields: &F,
+        _name: &str,
+        _absent: bool,
+        _context: Option<crate::jq::value::OwnedValue>,
+    ) {
+    }
+
+    pub(crate) fn created_key_outputs(
+        _context: &crate::jq::value::OwnedValue,
+        _key: &crate::jq::expr::Expr,
+    ) -> Option<alloc::vec::Vec<crate::jq::value::OwnedValue>> {
+        None
+    }
+
+    pub(crate) fn note_created_key_outputs(
+        _context: &crate::jq::value::OwnedValue,
+        _key: &crate::jq::expr::Expr,
+        _outputs: alloc::vec::Vec<crate::jq::value::OwnedValue>,
+    ) {
+    }
+
+    pub(crate) fn rewritten_key_answers<F: DocumentFields>(
+        _fields: &F,
+        _key: &alloc::rc::Rc<crate::jq::expr::Expr>,
+    ) -> Option<alloc::rc::Rc<[crate::jq::value::OwnedValue]>> {
+        None
+    }
+
+    pub(crate) fn note_rewritten_key_answers<F: DocumentFields>(
+        _fields: &F,
+        _key: &alloc::rc::Rc<crate::jq::expr::Expr>,
+        _answers: alloc::rc::Rc<[crate::jq::value::OwnedValue]>,
+    ) {
+    }
 }
 
 #[cfg(test)]

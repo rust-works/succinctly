@@ -428,10 +428,11 @@ fn check_files(texts: &[&str], args: &[&str], rows: &[(&str, &str, &str, i32)]) 
     Ok(())
 }
 
-/// Under `--eval-all` over one document, or over several in none of which the key reads anything,
-/// the key splats as it does in yq.
+/// Under `--eval-all` over one document the key splats as it does in yq. Over several documents
+/// every key reads as main's did (#8497), so a lookup that finds nothing is `null` even where no
+/// document finds anything (yq splats `.a[.zz] = 9` over these two into `[9,9,9]` and `[9,9]`).
 #[test]
-fn an_index_key_under_eval_all_splats_where_yq_does_8439() -> Result<()> {
+fn an_index_key_under_eval_all_splats_over_one_document_8439() -> Result<()> {
     let args = ["--eval-all", "-o=json", "-I=0"];
     check_files(
         &["a: [1, 2, 3]\nk: 1\n"],
@@ -461,10 +462,25 @@ fn an_index_key_under_eval_all_splats_where_yq_does_8439() -> Result<()> {
         &["a: [1, 2, 3]\n", "a: [4, 5]\n"],
         &args,
         &[
-            (".a[.zz]", "1\n2\n3\n4\n5\n", "", 0),
-            (".a[.zz] = 9", "{\"a\":[9,9,9]}\n{\"a\":[9,9]}\n", "", 0),
-            ("del(.a[.zz])", "{\"a\":[]}\n{\"a\":[]}\n", "", 0),
-            (".a[(.k, .zz)]", "1\n2\n3\n4\n5\n", "", 0),
+            (".a[.zz]", "", "Error: Cannot index array with null\n", 1),
+            (
+                ".a[.zz] = 9",
+                "",
+                "Error: Cannot index array with null\n",
+                1,
+            ),
+            (
+                "del(.a[.zz])",
+                "",
+                "Error: Cannot index array with null\n",
+                1,
+            ),
+            (
+                ".a[(.k, .zz)]",
+                "",
+                "Error: Cannot index array with null\n",
+                1,
+            ),
             ("[.a[.zz]]", "[1,2,3,4,5]\n", "", 0),
             (
                 ".zz[.zz] = 1",
@@ -478,9 +494,9 @@ fn an_index_key_under_eval_all_splats_where_yq_does_8439() -> Result<()> {
 
 /// Under `--eval-all` over several documents yq reads the key once over the whole document list
 /// (`.a[.zz] = 9` over these two files is `[9,2,3]` and `[9,5]`), where the per-document splat would
-/// write every element of the first. There a key some document reads output from keeps main's
-/// reading, `null` for a lookup that finds nothing, and indexing an array with it raises rather
-/// than writing the wrong elements (`docs/compliance/yq/limitations.md`). Without `--eval-all`
+/// write every element of the first. There every key keeps main's reading (#8497), `null` for a
+/// lookup that finds nothing, and indexing an array with it raises rather than writing the wrong
+/// elements (`docs/compliance/yq/limitations.md`). Without `--eval-all`
 /// each document reads its own key, as in yq.
 #[test]
 fn an_index_key_under_eval_all_refuses_rather_than_splatting_8439() -> Result<()> {
@@ -492,14 +508,10 @@ fn an_index_key_under_eval_all_refuses_rather_than_splatting_8439() -> Result<()
         (".a[.zz]", "", refused, 1),
         (".a[.k] |= . + 1", "", refused, 1),
         ("del(.a[.zz])", "", refused, 1),
-        // A collect and a path read take every document's key, as yq's do.
+        // A collect reads every document's key, as yq's does; a path read is main's (yq
+        // `[["a",0],["a",1],["a",2],["a",0]]`).
         ("[.a[.zz]]", "[1,2,3,4]\n", "", 0),
-        (
-            "[.a[.zz] | path]",
-            "[[\"a\",0],[\"a\",1],[\"a\",2],[\"a\",0]]\n",
-            "",
-            0,
-        ),
+        ("[.a[.zz] | path]", "[[\"a\",0]]\n", "", 0),
         // Recorded: the `?` drops the first document's refusal (yq `1` and `4`).
         (".a[.zz]?", "4\n", "", 0),
     ];
@@ -538,6 +550,159 @@ fn an_index_key_under_eval_all_refuses_rather_than_splatting_8439() -> Result<()
         &["-o=json", "-I=0"],
         &plain,
     )
+}
+
+/// Under `--eval-all` over several documents yq reads every index key over the first node of the
+/// whole document list (over `E1` and `E2`, `.l[].a[.i] = 9` writes `E2`'s `[5,9]` and `[7,9]` by
+/// `E1`'s `i: 1`, and `ea '.l[].a[.i]'` is `2 4 6 8`), where a key read per document, as #8439
+/// reads it in a plain run, would index one document by its own key and write the wrong elements.
+/// So such a run reads every key as main did (#8497), whatever the files' order and whether the
+/// documents share a file: these rows are main's answers. Over one document `ea` is a plain run,
+/// and without `--eval-all` each document is its own run, as in yq.
+#[test]
+fn a_key_under_eval_all_over_several_documents_reads_as_main_did_8439() -> Result<()> {
+    const E1: &str = "l: [{a: [1, 2], i: 1}, {a: [3, 4], i: 0}]\n";
+    const E2: &str = "l: [{a: [5, 6], i: 0}, {a: [7, 8]}]\n";
+    const E3: &str = "l: [{a: [5, 6]}, {a: [7, 8]}]\n";
+    const H1: &str = "x: {a: [5, 6], i: 1}\ni: 0\n";
+    const H4: &str = "x: {a: [7, 8], i: 0}\n";
+    let ea = ["--eval-all", "-o=json", "-I=0"];
+    check_files(
+        &[E1, E2],
+        &ea,
+        &[
+            (".l[].a[.i] = 9", "", "Error: Cannot index array with null\n", 1),
+            (".l[].a[.i] |= 9", "", "Error: Cannot index array with null\n", 1),
+            ("del(.l[].a[.i])", "", "Error: Cannot index array with null\n", 1),
+            (".l[].a[.i]", "", "Error: Cannot index array with null\n", 1),
+            ("with(.l[].a[.i]; . = 9)", "", "Error: Cannot index array with null\n", 1),
+            ("[.l[].a[.i]]", "[1,2,3,4,5,6,7,8]\n", "", 0),
+            ("[.l[].a[.i] = 9]", "[{\"l\":[{\"a\":[9,9],\"i\":1},{\"a\":[9,9],\"i\":0}]},{\"l\":[{\"a\":[9,9],\"i\":0},{\"a\":[9,9]}]}]\n", "", 0),
+            (".l[0].a[.i] = 9", "", "Error: Cannot index array with null\n", 1),
+            (".l[0].a[.i]", "", "Error: Cannot index array with null\n", 1),
+            ("eval(\".l[].a[.i] = 9\")", "", "Error: Cannot index array with null\n", 1),
+            ("eval(\".l[].a[.i]\")", "", "Error: Cannot index array with null\n", 1),
+            ("[.l[].a[.i]] as $v | $v", "[1,2,3,4]\n[5,6,7,8]\n", "", 0),
+            ("select(.l[].a[.i] == 2)", "{\"l\":[{\"a\":[1,2],\"i\":1},{\"a\":[3,4],\"i\":0}]}\n", "", 0),
+            ("{\"y\": .l[].a[.i]}", "", "Error: Cannot index array with null\n", 1),
+            ("with(.l; .[].a[.i] = 9)", "", "Error: Cannot index array with string \"i\"\n", 1),
+            (". as $d | $d.l[].a[.i]", "", "Error: Cannot index array with null\n", 1),
+            (".l as $l | $l[].a[.i]", "", "Error: Cannot index array with null\n", 1),
+            (".l[].a[.l[0].i] = 9", "{\"l\":[{\"a\":[1,9],\"i\":1},{\"a\":[3,9],\"i\":0}]}\n{\"l\":[{\"a\":[9,6],\"i\":0},{\"a\":[9,8]}]}\n", "", 0),
+            (".l[].a[0] = 9", "{\"l\":[{\"a\":[9,2],\"i\":1},{\"a\":[9,4],\"i\":0}]}\n{\"l\":[{\"a\":[9,6],\"i\":0},{\"a\":[9,8]}]}\n", "", 0),
+        ],
+    )?;
+    check_files(
+        &[E2, E1],
+        &ea,
+        &[
+            (
+                ".l[].a[.i] = 9",
+                "",
+                "Error: Cannot index array with null\n",
+                1,
+            ),
+            (
+                "del(.l[].a[.i])",
+                "",
+                "Error: Cannot index array with null\n",
+                1,
+            ),
+            ("[.l[].a[.i]]", "[5,6,7,8,1,2,3,4]\n", "", 0),
+        ],
+    )?;
+    check_files(
+        &[E1, E3],
+        &ea,
+        &[
+            (
+                ".l[].a[.i] = 9",
+                "",
+                "Error: Cannot index array with null\n",
+                1,
+            ),
+            (
+                "del(.l[].a[.i])",
+                "",
+                "Error: Cannot index array with null\n",
+                1,
+            ),
+        ],
+    )?;
+    check_files(
+        &[E3, E1],
+        &ea,
+        &[(
+            "del(.l[].a[.i])",
+            "",
+            "Error: Cannot index array with null\n",
+            1,
+        )],
+    )?;
+    // Two documents of one file are the same list.
+    check_files(
+        &["- {a: [1, 2], i: 1}\n- {a: [3, 4], i: 0}\n---\n- {a: [5, 6], i: 0}\n- {a: [7, 8]}\n"],
+        &ea,
+        &[
+            (
+                ".[] |= (.[].a[.i] = 9)",
+                "",
+                "Error: Cannot index array with string \"a\"\n",
+                1,
+            ),
+            (
+                ".[].a[.i] = 9",
+                "",
+                "Error: Cannot index array with string \"i\"\n",
+                1,
+            ),
+        ],
+    )?;
+    // One node per document: the key reads the chain's input, as main's did.
+    check_files(
+        &[H1, H4],
+        &ea,
+        &[
+            (
+                ".x.a[.i] = 9",
+                "",
+                "Error: Cannot index array with null\n",
+                1,
+            ),
+            (
+                "del(.x.a[.i])",
+                "",
+                "Error: Cannot index array with null\n",
+                1,
+            ),
+            (".x.a[.i]", "", "Error: Cannot index array with null\n", 1),
+        ],
+    )?;
+    // One document under `--eval-all` is a plain run.
+    check_files(&[E1], &ea, &[(".l[].a[.i]", "2\n4\n", "", 0)])?;
+    check_files(&[H1], &ea, &[(".x.a[.i]", "6\n", "", 0)])?;
+    // Without `--eval-all` each document is its own run, in yq as here.
+    let plain = ["-o=json", "-I=0"];
+    check_files(
+        &[E1, E2],
+        &plain,
+        &[
+            (".l[].a[.i]", "2\n4\n5\n7\n", "", 0),
+            (
+                ".l[].a[.i] = 9",
+                "{\"l\":[{\"a\":[1,9],\"i\":1},{\"a\":[3,9],\"i\":0}]}\n{\"l\":[{\"a\":[9,6],\"i\":0},{\"a\":[9,8]}]}\n",
+                "",
+                0,
+            ),
+            (
+                "del(.l[].a[.i])",
+                "{\"l\":[{\"a\":[1],\"i\":1},{\"a\":[3],\"i\":0}]}\n{\"l\":[{\"a\":[6],\"i\":0},{\"a\":[8]}]}\n",
+                "",
+                0,
+            ),
+        ],
+    )?;
+    check_files(&[H1, H4], &plain, &[(".x.a[.i]", "6\n7\n", "", 0)])
 }
 
 /// jq mode reads the key as jq does: from the chain's input, an absent key is `null`, and `null`
@@ -611,4 +776,185 @@ fn an_index_key_into_a_variable_keeps_the_node_8439() -> Result<()> {
             ),
         ],
     )
+}
+
+/// yq evaluates a traversal over the whole list of nodes the stages before it answer, reads the
+/// key once over that list, read-only, and indexes every node's target with the first node's
+/// keys: `.l[].a[.i]` reads the first element's `i` for every element.
+#[test]
+fn a_key_after_a_fan_out_reads_the_first_node_8439() -> Result<()> {
+    let doc =
+        "l: [{a: [1, 2], i: 1}, {a: [3, 4], i: 0}, {a: [5, 6], i: 1}]\nm: [{}, {w: [7, 8]}]\n\
+               s: [1, {a: [1, 2], i: 1}]\nx: {a: [5, 6], i: 1}\ny: {a: [7, 8], i: 0}\ni: 0\n";
+    let rest =
+        ",\"m\":[{},{\"w\":[7,8]}],\"s\":[1,{\"a\":[1,2],\"i\":1}],\"x\":{\"a\":[5,6],\"i\":1},\
+                \"y\":{\"a\":[7,8],\"i\":0},\"i\":0}\n";
+    let with_l = |l: &str| format!("{{\"l\":{l}{rest}");
+    check(
+        doc,
+        &[
+            (".l[].a[.i]", "2\n4\n6\n"),
+            (".l[]?.a[.i]", "2\n4\n6\n"),
+            (".l[1:][].a[.i]", "3\n5\n"),
+            (".l[].a[(.i, 0)]", "2\n1\n4\n3\n6\n5\n"),
+            ("[.l[].a[.zz]]", "[1,2,3,4,5,6]\n"),
+            (
+                "[.l[].a[.i] | path]",
+                "[[\"l\",0,\"a\",1],[\"l\",1,\"a\",1],[\"l\",2,\"a\",1]]\n",
+            ),
+            ("[.l[].a[.i] | key]", "[1,1,1]\n"),
+            ("[.l[].a[.i] | parent]", "[[1,2],[3,4],[5,6]]\n"),
+            ("[.s[].a[.i]]", "[1,2]\n"),
+            ("[.m[].w[length]]", "[null,8]\n"),
+            (
+                ".l[].a[.i] = 9",
+                &with_l("[{\"a\":[1,9],\"i\":1},{\"a\":[3,9],\"i\":0},{\"a\":[5,9],\"i\":1}]"),
+            ),
+            (
+                ".l[].a[.i] |= . + 10",
+                &with_l("[{\"a\":[1,12],\"i\":1},{\"a\":[3,14],\"i\":0},{\"a\":[5,16],\"i\":1}]"),
+            ),
+            (
+                "del(.l[].a[.i])",
+                &with_l("[{\"a\":[1],\"i\":1},{\"a\":[3],\"i\":0},{\"a\":[5],\"i\":1}]"),
+            ),
+            (
+                ".m[].w[length] = 1",
+                "{\"l\":[{\"a\":[1,2],\"i\":1},{\"a\":[3,4],\"i\":0},{\"a\":[5,6],\"i\":1}],\
+                 \"m\":[{\"w\":[null,1]},{\"w\":[7,1]}],\"s\":[1,{\"a\":[1,2],\"i\":1}],\
+                 \"x\":{\"a\":[5,6],\"i\":1},\"y\":{\"a\":[7,8],\"i\":0},\"i\":0}\n",
+            ),
+            (
+                "(.x, .y).a[.i] = 0",
+                "{\"l\":[{\"a\":[1,2],\"i\":1},{\"a\":[3,4],\"i\":0},{\"a\":[5,6],\"i\":1}],\
+                 \"m\":[{},{\"w\":[7,8]}],\"s\":[1,{\"a\":[1,2],\"i\":1}],\
+                 \"x\":{\"a\":[5,0],\"i\":1},\"y\":{\"a\":[7,0],\"i\":0},\"i\":0}\n",
+            ),
+            // A prefix with no effect runs twice, `select` included.
+            ("[(.l[] | select(.i >= 0)).a[.i]]", "[2,4,6]\n"),
+            ("[(.l[] | select(.i == 0), .x).a[.i]]", "[3,5]\n"),
+            // One node before the traversal: its own key, as before.
+            ("[.x, .y][1].a[.i]", "7\n"),
+            ("{\"a\": [3, 4], \"i\": 1}.a[.i]", "4\n"),
+            ("[.l[] | select(.i == 1)] | .[1].a[.i]", "6\n"),
+        ],
+    )?;
+    // A prefix that calls a function cannot be run again, so a key that reads its input raises
+    // rather than reading each node's own (yq has no `def`; succinctly's own extension surface).
+    for filter in ["def f: .l[]; (f).a[.i]", "def f: .; [(.l[] | f).a[.i]]"] {
+        let (stdout, stderr, code) =
+            run_yq_stdin_with_stderr(filter, doc, &["--jq-extensions", "-o=json", "-I=0"])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (
+                "",
+                "Error: succinctly yq: an index key after a stage that may answer several nodes \
+                 reads yq's first node, which this stage cannot be run again to find\n",
+                1
+            ),
+            "{filter}"
+        );
+    }
+    // A key that reads no input needs no first node.
+    let (stdout, stderr, code) = run_yq_stdin_with_stderr(
+        "def f: .l[]; [(f).a[0]]",
+        doc,
+        &["--jq-extensions", "-o=json", "-I=0"],
+    )?;
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("[1,3,5]\n", "", 0)
+    );
+    Ok(())
+}
+
+/// A key that reaches the context again through `parent` reads the field the target created
+/// there, and a key built on `has` sees it too.
+#[test]
+fn a_key_that_reaches_the_context_again_reads_the_created_field_8439() -> Result<()> {
+    let doc = "b: 1\na: 2\n";
+    let with = |zz: &str| format!("{{\"b\":1,\"a\":2,\"zz\":{zz}}}\n");
+    check(
+        doc,
+        &[
+            (".zz[(.b | parent | .zz)] = 1", &with("{\"null\":1}")),
+            (".zz[(.b | parent | .zz)] |= 1", &with("{\"null\":1}")),
+            (".zz[(.b | parent | .zz)] += 1", &with("{\"null\":1}")),
+            (".zz[(.a | parent).zz] = 1", &with("{\"null\":1}")),
+            ("[.zz[(.b | parent | .zz)]]", "[null]\n"),
+            (".zz[(.zz | key)] = 1", &with("{\"zz\":1}")),
+            (".zz[has(\"zz\")] = 1", &with("{\"true\":1}")),
+            (".zz[has(\"b\")] = 1", &with("{\"true\":1}")),
+            (".zz[has(\"q\")] = 1", &with("{\"false\":1}")),
+            ("[.zz[has(\"zz\")]]", "[null]\n"),
+            (".zz[to_entries | length] = 1", &with("[null,null,null,1]")),
+            (".zz[keys[-3]] = 1", &with("{\"b\":1}")),
+            (".zz[keys[-2]] = 1", &with("{\"a\":1}")),
+        ],
+    )?;
+    // The created key counts in an out-of-range read's error too.
+    let (stdout, stderr, code) =
+        run_yq_stdin_with_stderr(".zz[keys[-4]] = 1", doc, &["-o=json", "-I=0"])?;
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("", "Error: index [-4] out of range, array size is 3\n", 1)
+    );
+    Ok(())
+}
+
+/// A key read in place, or over a copy, is kept with the mapping it was read over and read again
+/// over another: two mappings of different sizes in one run answer their own key counts.
+#[test]
+fn a_kept_key_is_read_again_over_another_mapping_8439() -> Result<()> {
+    check(
+        "l: [{a: 1}, {a: 1, b: 2}, {a: 1}]\n",
+        &[
+            (
+                "[.l[0].zz[keys[]], .l[1].zz[keys[]], .l[0].zz[keys[]]] | length",
+                "7\n",
+            ),
+            (
+                "[.l[0].zz[(.zz | key)], .l[1].zz[(keys[] | select(. != \"zz\"))], \
+                 .l[0].zz[(keys[] | select(. != \"zz\"))]] | length",
+                "4\n",
+            ),
+            (
+                "[.l[0].zz[to_entries[] | .key], .l[1].zz[to_entries[] | .key]] | length",
+                "5\n",
+            ),
+        ],
+    )
+}
+
+/// A key that reads the created field over a large mapping, once per element of a loop over it,
+/// reads one copy of the mapping (or none), and evaluates a key that reads only its input once: at
+/// 20000 elements each shape here takes about a second on a debug build, where a copy per element
+/// took minutes.
+#[test]
+fn a_created_field_key_read_in_a_loop_is_linear_8439() -> Result<()> {
+    let n: usize = 20_000;
+    let doc: String = std::iter::once("k0: 1\nk1: 2\na:\n".to_string())
+        .chain((0..n).map(|i| format!("  - {i}\n")))
+        .collect();
+    let mut file = NamedTempFile::new()?;
+    write!(file, "{doc}")?;
+    for filter in [
+        ".a[] as $i | .zz[has(\"zz\")]",
+        ".a[] as $i | .zz[(.zz | key)]",
+        ".a[] as $i | .zz[(.zz | parent | length)]",
+        ".a[] as $i | .zz[(.[] | select(. == 1))]",
+        ".a[] as $i | .zz[to_entries | length]",
+        ".a[] as $i | .zz[$i | tostring]",
+        ".a[] as $i | .zz[length]",
+    ] {
+        let started = std::time::Instant::now();
+        let (stdout, stderr, code) = run_yq_files(filter, &[file.path()], &["-o=json", "-I=0"])?;
+        let elapsed = started.elapsed();
+        assert_eq!((stdout.lines().count(), code), (n, 0), "{filter}: {stderr}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(30),
+            "{filter} took {elapsed:?}"
+        );
+    }
+    Ok(())
 }
