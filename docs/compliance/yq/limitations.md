@@ -8239,6 +8239,8 @@ Since [#8444](https://github.com/rust-works/succinctly/issues/8444) that include
 A `del` whose path ends in a slice of an alias removes the alias position, as yq does: `del(.c[0:1])` and `.k as $i | del(.c[$i:])` over `c: *x` delete `c` and leave the anchor's `x` alone (`tests/yq_cli/i8444_alias.rs`).
 A path that goes on below the slice (`del(.c[1:][0])`, `.c[1:][0] = 9`) leaves the document unchanged in both.
 A slice `del` of the anchor's own position deletes it in both, and the soundness rule then writes the value at each alias (`del(.a[1:])` over `a: &s [1, 2, 3]` / `b: *s` prints `b: [1, 2, 3]` in block style here, and `b: *s` with no `&s` in yq), as `del(.a)` does.
+Where the alias is an element of a sequence and not its last, such a `del` removes the right element but shifts the comments, anchors and aliases of the elements after it onto the wrong ones, and `-i` writes the file that way ([#8461](https://github.com/rust-works/succinctly/issues/8461)).
+That is not specific to aliases: any `del` whose path ends in a slice of a sequence element (`del(.s[0][0:])`) does it, on main too, because the comment side-tree never counts such a `del` as removing a slot.
 `explode(.)` leaves no alias and the anchor's own position is not one, so both keep answering from the value, as in yq.
 `tests/yq_cli/i7111.rs` pins 62 rows captured from yq v4.53.3 and 7 refusals, on a sequence, a mapping, a scalar, an empty sequence and an alias inside a sequence.
 These still read the anchored value here, where yq reads the alias node:
