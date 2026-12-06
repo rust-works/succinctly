@@ -13758,8 +13758,10 @@ enum Fused {
 /// the first one's range, which jq never does: its slice of a slice is a window on the same
 /// storage at the composed offset, so `[nan,1,2] | .[0:2][0:1] == .[0:1]` is `true` there
 /// (`jv_equal` compares handles first) and was `false` here. This slices the value's storage
-/// instead (`ArrayVec::slice_of_slice`, which copies only the second range where jq's first
-/// slice is a copy, so a loop of `.[$i:][:2]` keeps no tail alive). An array the bridge did not
+/// instead (`ArrayVec::slice_of_slice`: where jq's first slice is a copy, it copies the second
+/// range alone, or the first range up to the second's end where the second starts past 0 and
+/// ends past 65,536, to keep jq's offset on the copy; so a loop of `.[$i:][:2]` keeps no tail
+/// alive). An array the bridge did not
 /// write, or one it cannot hand back, takes the fused head's copy from the same resolved ranges.
 /// One definition for both pipe drivers' heads; out of line for the reason they are.
 #[inline(never)]

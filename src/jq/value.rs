@@ -13947,8 +13947,9 @@ mod array_window_tests_6659 {
     }
 
     /// #8425: `slice_of_slice` answers as two `slice` calls do, but where the first range is one
-    /// jq copies, the answer holds only the second range's elements: the tail copy is not kept
-    /// alive behind a two-element window (a loop of `.[$i:][:2]` held one tail per iteration).
+    /// jq copies, the answer holds the second range's elements alone (or the copy up to its end,
+    /// where it starts past 0 and ends past 65,536): the tail copy is not kept alive behind a
+    /// two-element window (a loop of `.[$i:][:2]` held one tail per iteration).
     #[test]
     fn a_slice_of_a_copied_slice_holds_only_its_own_elements_8425() {
         let limit = JQ_SLICE_OFFSET_LIMIT;
@@ -14007,7 +14008,32 @@ mod array_window_tests_6659 {
         assert_eq!(y.inner.len(), limit + 5);
         assert!(!y.slice(limit..limit + 1).ptr_eq(&y.slice(limit..limit + 1)));
         // Past the limit the copy holds `inner.end` elements, not the whole first range.
-        assert_eq!(a.slice_of_slice(outer, 1..limit + 5).inner.len(), limit + 5);
+        assert_eq!(
+            a.slice_of_slice(outer.clone(), 1..limit + 5).inner.len(),
+            limit + 5
+        );
+        // The edge of the exact copy: `inner.end` = 65,536 copies the inner range alone, at
+        // offset 0, so 65,535 further on is a view; 65,537 keeps offset 1, and the same slice
+        // reaches 65,536 and copies.
+        let at_limit = a.slice_of_slice(outer.clone(), 1..limit);
+        assert_eq!(at_limit.inner.len(), limit - 1);
+        let just_past = a.slice_of_slice(outer.clone(), 1..limit + 1);
+        assert!(
+            !just_past
+                .slice(limit - 1..limit)
+                .ptr_eq(&just_past.slice(limit - 1..limit)),
+            "offset 1 + 65,535 copies in jq: two slices of one copy are two arrays"
+        );
+        assert_eq!(
+            values(&just_past.slice(limit - 1..limit)),
+            [(2 * limit) as i64]
+        );
+        // A second range starting 65,536 into the copy copies again, at offset 0: its own
+        // slices are views.
+        let far = a.slice_of_slice(outer, limit..limit + 5);
+        assert_eq!(values(&far.slice(0..1)), [(2 * limit) as i64]);
+        assert!(far.slice(0..1).ptr_eq(&far.slice(0..1)));
+        assert!(far.slice(1..2).ptr_eq(&far.slice(1..2)));
     }
 
     #[test]

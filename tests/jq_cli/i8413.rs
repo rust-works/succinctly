@@ -4,7 +4,7 @@
 //!
 //! - **`unique`, `unique_by` and `group_by` on the path-mode interpreter.** That interpreter is
 //!   the call machine's route, and the plain route's for a program holding a dynamic path target,
-//!   such as a slice store with a `null` bound (`.[null:2] = []`, a computed-bound slice).
+//!   such as a slice store with a computed `null` bound (`.[(null|.):2] = []`).
 //!   It cut the sorted run into groups by the sort order, which never calls two NaN-holding
 //!   values equal, so `[nan] as $t | [$t,$t] | unique` kept both.
 //!   jq's `jv_group` cuts by `jv_equal`.
@@ -63,34 +63,34 @@ fn unique_and_group_by_see_one_value_through_two_handles_8413() -> Result<()> {
     check(rows)
 }
 
-/// A slice store with a `null` bound anywhere in the program sends the plain route to the
-/// path-mode interpreter, whose `unique` and `group_by` these rows reach.
+/// A slice store with a computed `null` bound anywhere in the program sends the plain route to
+/// the path-mode interpreter, whose `unique` and `group_by` these rows reach.
 #[test]
 fn a_null_slice_bound_elsewhere_keeps_unique_identity_8413() -> Result<()> {
     let rows: &[Row<'_>] = &[
         (
-            "[nan] as $t | ([1] | .[null:2] = []) as $q | [$t,$t] | unique | length",
+            "[nan] as $t | ([1] | .[(null|.):2] = []) as $q | [$t,$t] | unique | length",
             "",
             "1\n",
             "",
             0,
         ),
         (
-            "[nan] as $t | ([1] | .[null:2] = []) as $q | [$t,$t] | group_by(.) | length",
+            "[nan] as $t | ([1] | .[(null|.):2] = []) as $q | [$t,$t] | group_by(.) | length",
             "",
             "1\n",
             "",
             0,
         ),
         (
-            "[nan] as $t | [$t,$t] | unique | length, ([1] | .[1:null] |= .)",
+            "[nan] as $t | [$t,$t] | unique | length, ([1] | .[1:(null|.)] |= .)",
             "",
             "1\n[1]\n",
             "",
             0,
         ),
         (
-            "[nan] as $t | [$t,$t] | unique | length, ([1] | del(.[null:2]))",
+            "[nan] as $t | [$t,$t] | unique | length, ([1] | del(.[(null|.):2]))",
             "",
             "1\n[]\n",
             "",
@@ -222,6 +222,21 @@ fn a_slice_of_a_slice_is_a_window_at_the_composed_offset_8425() -> Result<()> {
             "[range(140000)|nan] | .[65536:][1:] as $x | $x[65534:65535] == $x[65534:65535]",
             "true\n",
         ),
+        // The edge of the exact copy: a second range ending at 65,536 is copied alone, one
+        // ending at 65,537 keeps offset 1, so 65,535 further on reaches 65,536 and copies.
+        row(
+            "[range(140000)|nan] | .[65536:][1:65537] as $x | $x[65535:65536] == $x[65535:65536]",
+            "false\n",
+        ),
+        row(
+            "[range(140000)|nan] | .[65536:][1:65536] as $x | $x[65534:65535] == $x[65534:65535]",
+            "true\n",
+        ),
+        // A second range starting at 65,536 into the copy is a copy again, at offset 0.
+        row(
+            "[range(140000)|nan] | .[65536:][65536:] as $x | [$x[0:1]==$x[0:1], $x[1:2]==$x[1:2]]",
+            "[true,true]\n",
+        ),
         row(
             "[range(140000)|nan] | .[65535:][0:1] == .[65535:][0:1]",
             "true\n",
@@ -286,7 +301,8 @@ fn a_window_through_a_constructor_or_binding_is_one_value_8413() -> Result<()> {
 }
 
 /// Past 65,536 elements into the storage jq copies the first slice of a slice, and the answer
-/// holds only the second slice's elements (#8425's review): when it was a window on the copied
+/// holds the second slice's elements alone, or the copy up to the second slice's end where that
+/// slice starts past 0 and ends past 65,536 (#8425's review): when it was a window on the copied
 /// tail, a loop of `.[$i:][:2]` over 72,000 elements kept every tail alive and peaked at 732 MB
 /// (jq 1.7.1, which keeps them too: 383 MB). The size bounds what a regression can take.
 #[cfg(unix)]
