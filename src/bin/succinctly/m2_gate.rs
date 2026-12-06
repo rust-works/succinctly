@@ -13,7 +13,7 @@
 //! construction rather than by convention.
 
 use succinctly::jq::eval_generic::{
-    path_context_pipe_streams_cursors, recurse_cond_streams_cursors,
+    path_context_pipe_streams_cursors, recurse_cond_streams_cursors, slice_iterate_fuses,
 };
 use succinctly::jq::{Builtin, Expr, Literal, MetaSlot};
 
@@ -39,6 +39,18 @@ use succinctly::jq::{Builtin, Expr, Literal, MetaSlot};
 /// - String interpolation
 /// - Variables and function calls
 pub fn can_use_m2_streaming(expr: &Expr) -> bool {
+    streams(expr, false)
+}
+
+/// [`can_use_m2_streaming`] for `succinctly yq`, which also streams a slice's element nodes under
+/// `.[]` ([`pipe_streams_each_stage`], #8444). jq's slice is a value, so jq mode keeps the DOM path
+/// for it, whose number formatting a jq-side stream of owned values does not have.
+pub fn can_use_m2_streaming_yq(expr: &Expr) -> bool {
+    streams(expr, true)
+}
+
+/// The one recursion behind both gates; `yq` admits the yq-only shapes.
+fn streams(expr: &Expr, yq: bool) -> bool {
     match expr {
         // Core M2 expressions
         Expr::Identity => true,
@@ -56,14 +68,14 @@ pub fn can_use_m2_streaming(expr: &Expr) -> bool {
         // the walk declines, or takes only the head of, stays on the DOM
         // path exactly as before.
         Expr::Pipe(exprs) => {
-            path_context_pipe_streams_cursors(exprs) || exprs.iter().all(can_use_m2_streaming)
+            path_context_pipe_streams_cursors(exprs) || pipe_streams_each_stage(exprs, yq)
         }
 
         // Optional variants
-        Expr::Optional(inner) => can_use_m2_streaming(inner),
+        Expr::Optional(inner) => streams(inner, yq),
 
         // Parentheses don't affect streamability
-        Expr::Paren(inner) => can_use_m2_streaming(inner),
+        Expr::Paren(inner) => streams(inner, yq),
 
         // first(f)/last(f) (both AST spellings the parser produces, see
         // `Expr::FirstExpr`/`LastExpr` doc comments) thread a cursor through
@@ -79,9 +91,9 @@ pub fn can_use_m2_streaming(expr: &Expr) -> bool {
         // eligible cases (rather than the DOM path's unconditional
         // `to_owned()`) is also what keeps duplicate mapping keys intact for
         // these shapes, matching `.[0]` on the same input (#631).
-        Expr::FirstExpr(inner) | Expr::LastExpr(inner) => can_use_m2_streaming(inner),
+        Expr::FirstExpr(inner) | Expr::LastExpr(inner) => streams(inner, yq),
         Expr::Builtin(Builtin::FirstStream(inner) | Builtin::LastStream(inner)) => {
-            can_use_m2_streaming(inner)
+            streams(inner, yq)
         }
 
         // Same reasoning as `FirstExpr`/`LastExpr` above, now that #1607
@@ -101,7 +113,7 @@ pub fn can_use_m2_streaming(expr: &Expr) -> bool {
         // never streamed.
         Expr::Limit { n: _, expr }
         | Expr::NthExpr { n: _, expr }
-        | Expr::Builtin(Builtin::NthStream(_, expr)) => can_use_m2_streaming(expr),
+        | Expr::Builtin(Builtin::NthStream(_, expr)) => streams(expr, yq),
         Expr::IndexExpr { .. } => true,
 
         // `select(...)` never changes position - a truthy output is always
@@ -168,7 +180,7 @@ pub fn can_use_m2_streaming(expr: &Expr) -> bool {
         // for a *computed*, not source-literal, number). So `map(.)`,
         // `map(.name)`, `map(.a.b)` and `map(select(...))` stream;
         // `map(.+1)` and `map(length)` keep the DOM path exactly as before.
-        Expr::Builtin(Builtin::Map(f)) => can_use_m2_streaming(f),
+        Expr::Builtin(Builtin::Map(f)) => streams(f, yq),
 
         // `..` answers each node as its own live cursor (spine 2416, #2428),
         // the same shape `.[]` streams. Without an arm here the DOM path's
@@ -188,6 +200,17 @@ pub fn can_use_m2_streaming(expr: &Expr) -> bool {
         // Everything else requires OwnedValue
         _ => false,
     }
+}
+
+/// Whether every stage of a pipe streams. A stage that ends in a slice streams when `.[]` follows
+/// it (#8444): `.a[1:] | .[]` and `.a[1:][]` answer the slice's element nodes as live cursors
+/// (`fused_slice_iterate_head` in `eval_generic.rs`), the shape `.a | .[]` streams. The slice alone
+/// stays on the DOM path, which keeps its elements' presentation through the replay (#5429).
+fn pipe_streams_each_stage(exprs: &[Expr], yq: bool) -> bool {
+    exprs.iter().enumerate().all(|(i, stage)| {
+        streams(stage, yq)
+            || (yq && matches!(exprs.get(i + 1), Some(Expr::Iterate)) && slice_iterate_fuses(stage))
+    })
 }
 
 /// Whether `expr` is an array that holds nothing but the document's own nodes (yq only, #3475):
@@ -531,6 +554,46 @@ mod tests {
         "[.a.b[01]]",
         ".users[0x0] | [.[]]",
     ];
+
+    /// #8444: yq streams a slice followed by `.[]` (the slice's element nodes), in both the chain
+    /// and the pipe spelling and with computed bounds; the slice alone, and a slice whose result
+    /// `.[]` does not read next, keep the DOM path. jq's gate is unchanged for all of them.
+    #[test]
+    fn test_slice_then_iterate_streams_in_yq_only_8444() {
+        let parse = |f: &str| {
+            succinctly::jq::parse_program_with_mode_and_extensions(
+                f,
+                succinctly::jq::ParserMode::Yq,
+                false,
+            )
+            .expect("parses")
+            .expr
+        };
+        for f in [
+            ".a[1:][]",
+            ".a[1:] | .[]",
+            ".a[:-1][] | .b",
+            ".[1:] | .[]",
+            ".a | .[1:] | .[]",
+            ".a[.n:][]",
+            ".a | .[1:length] | .[]",
+        ] {
+            let expr = parse(f);
+            assert!(can_use_m2_streaming_yq(&expr), "{f}: {expr:?}");
+            assert!(!can_use_m2_streaming(&expr), "{f}: jq's gate is unchanged");
+        }
+        for f in [
+            ".a[1:]",
+            ".a[1:] | .b",
+            ".a[1:] | length",
+            ".a[1:] | .[0]",
+            "(.a[1:] | .[]) + 1",
+            // `.[]?` is `Optional(Iterate)`, which the fused iterate does not take.
+            ".a[1:][]?",
+        ] {
+            assert!(!can_use_m2_streaming_yq(&parse(f)), "{f}");
+        }
+    }
 
     /// #3475: yq streams an array whose every element is a node of the document, and keeps every
     /// other array on the DOM route. jq's own gate is unchanged: it never sees these shapes.

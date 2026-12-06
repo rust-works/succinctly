@@ -17549,6 +17549,32 @@ fn fold_pipe_stages<S: EvalSemantics, V: DocumentValue>(
                 };
             }
         }
+        // #8444: yq's `.a[1:][]` is the chain `.a | .[1:] | .[]` as one stage, and `.a[$i:] | .[]`
+        // the pipe `.a | .[$i:] | .[]`, so the slice meets its `.[]` here, past the pipe's head.
+        // Iterated as the slice's element nodes, as at the head ([`fused_slice_iterate_fold`]).
+        if S::TAG == EvalTag::Yq
+            && matches!(stages.get(j + 1), Some(Expr::Iterate))
+            && is_slice_head(expr)
+            && !stages[j..].iter().any(needs_path_context)
+        {
+            current = match one_value_of(current) {
+                Ok((value, cursor)) => {
+                    match fused_slice_iterate_fold::<S, V>(
+                        &stages[j..],
+                        value.clone(),
+                        cursor,
+                        optional,
+                    ) {
+                        Some(done) => return done,
+                        None => match cursor {
+                            Some(cursor) => GenericResult::OneCursor(cursor),
+                            None => GenericResult::One(value),
+                        },
+                    }
+                }
+                Err(other) => other,
+            };
+        }
         // #8438: yq's `.a[S:T]` with a computed bound is the pipe `.a | .[S:T]`, so a read after it
         // (`.a[$i:] | length`, `[0]`) meets the slice here, past the pipe's head, where the fused
         // read (#4195) is not asked. Asked here for that stage, so the read answers from the
@@ -20286,6 +20312,11 @@ fn eval_single_pipe_stages<S: EvalSemantics, V: DocumentValue>(
     // instead of building the slice. Not for a pipe that reads path context: its
     // routing above (and the staged fallback below) needs the slice's own stage.
     if !needs_path && exprs.first().is_some_and(is_slice_head) {
+        // #8444: yq's `E[a:b] | .[]`, the slice's element nodes.
+        if let Some(done) = fused_slice_iterate_fold::<S, V>(exprs, value.clone(), cursor, optional)
+        {
+            return done;
+        }
         if let Some((owned, rest)) = fused_slice_pipe_head::<S, V>(exprs, value.clone(), cursor) {
             return fold_pipe_stages::<S, V>(GenericResult::Owned(owned), rest, optional);
         }
@@ -27519,6 +27550,12 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
 
     // #4195, #4288: the sink route's twin of the fusion in `eval_single_pipe`.
     if !needs_path && !optional && exprs.first().is_some_and(is_slice_head) {
+        // #8444: yq's `E[a:b] | .[]`, each of the slice's element nodes driven through the rest.
+        if let Some(flow) =
+            fused_slice_iterate_sink::<S, V>(exprs, value.clone(), cursor, optional, sink)
+        {
+            return flow;
+        }
         if let Some((owned, rest)) = fused_slice_pipe_head::<S, V>(exprs, value.clone(), cursor) {
             return finish_fused_slice_pipe::<S, V>(owned, rest, optional, sink);
         }
@@ -35604,6 +35641,26 @@ fn fused_slice_window<S: EvalSemantics, V: DocumentValue>(
     value: V,
     cursor: Option<V::Cursor>,
 ) -> Option<(V::Elements, core::ops::Range<usize>)> {
+    let (elements, start, end) = fused_slice_target::<S, V>(slice, value, cursor)?;
+    let len = crate::jq::array_index::len_checked_memoized(&elements).ok()?;
+    // #6984: a bound with a fractional part below zero folds against `len`, as `parse_slice` does.
+    let (start, end) = fold_bounds(start, end, || Some(len));
+    // #6257: the walk above sees no gap in an array with no element (`[,]`, #2594), which the
+    // ordinary route checks and raises; an empty array has nothing to fuse.
+    if len == 0 {
+        return None;
+    }
+    let range = SliceBounds::from_literals(start, end).resolve(len);
+    Some((elements, range))
+}
+
+/// [`fused_slice_window`] before the length: the array a fused slice stage reads and the slice's
+/// bounds, unresolved. `None` declines, with nothing visible done before it.
+fn fused_slice_target<S: EvalSemantics, V: DocumentValue>(
+    slice: &Expr,
+    value: V,
+    cursor: Option<V::Cursor>,
+) -> Option<(V::Elements, Option<SliceBound>, Option<SliceBound>)> {
     // The target first: it is the cheapest thing to rule out, so a string, `null`
     // or object target declines before either bound is evaluated. A literal-bounded slice
     // (#4323) slices the pipe's input itself, with its bounds already folded.
@@ -35675,16 +35732,7 @@ fn fused_slice_window<S: EvalSemantics, V: DocumentValue>(
             literal_bounds.1.map(SliceBound::int),
         ),
     };
-    let len = crate::jq::array_index::len_checked_memoized(&elements).ok()?;
-    // #6984: a bound with a fractional part below zero folds against `len`, as `parse_slice` does.
-    let (start, end) = fold_bounds(start, end, || Some(len));
-    // #6257: the walk above sees no gap in an array with no element (`[,]`, #2594), which the
-    // ordinary route checks and raises; an empty array has nothing to fuse.
-    if len == 0 {
-        return None;
-    }
-    let range = SliceBounds::from_literals(start, end).resolve(len);
-    Some((elements, range))
+    Some((elements, start, end))
 }
 
 /// The fused head of a pipe (#4195): when `exprs` starts with a slice and a read
@@ -35716,6 +35764,127 @@ pub(crate) fn fused_slice_pipe_head<S: EvalSemantics, V: DocumentValue>(
     };
     let owned = try_fused_slice_read::<S, V>(slice, read, value, cursor)?;
     Some((owned, &exprs[2..]))
+}
+
+/// Whether `stage` is a slice `fused_slice_iterate_head` may fuse with the `.[]` after it (#8444).
+///
+/// That is a literal-bounded slice, a computed one over a pure target with pure bounds, or one at
+/// the end of a pure path (`.a[1:]`). The M2 streaming gate admits `stage | .[]` on this test, so a
+/// stage it admits either fuses, answering live element cursors, or declines on a target that
+/// gives `.[]` no element to print (an alias, a scalar, an empty sequence) or on an error.
+pub fn slice_iterate_fuses(stage: &Expr) -> bool {
+    is_pure_fusable_slice(stage)
+}
+
+/// yq's `E[a:b] | .[]` and `E[a:b][]` (#8444): the element nodes the slice covers, and the stages
+/// after the `.[]`. A yq slice is a new sequence of the original element nodes, so `.[]` over it
+/// answers those nodes, as `E | .[]` answers them over the whole sequence; read from the slice's
+/// resolved range, nothing is converted. The ordinary route built the slice as an owned array
+/// and iterated its copies, which lost each element's comments, style and anchors and peaked at
+/// about a kilobyte per element.
+///
+/// yq mode only: jq's slice is a value, and a jq element is a value either way. `None` declines
+/// to the ordinary route, which re-derives whatever error or value that stands for: anything
+/// [`fused_slice_window`] declines (an alias target among them), and a gap between elements
+/// that `.[]`'s own check raises. Nothing visible happens before a decline: the slice is pure by
+/// the gate. Out of line for the reason [`fused_slice_pipe_head`] gives.
+#[inline(never)]
+fn fused_slice_iterate_head<S: EvalSemantics, V: DocumentValue>(
+    exprs: &[Expr],
+    value: V,
+    cursor: Option<V::Cursor>,
+) -> Option<(Vec<V::Cursor>, &[Expr])> {
+    if S::TAG != EvalTag::Yq {
+        return None;
+    }
+    let [head, Expr::Iterate, ..] = exprs else {
+        return None;
+    };
+    if !is_pure_fusable_slice(head) {
+        return None;
+    }
+    let (elements, start, end) = fused_slice_target::<S, V>(head, value, cursor)?;
+    // #6257: an array with no element has nothing to fuse, and `[,]`'s gap is the ordinary
+    // route's to raise (#2594).
+    elements.uncons_cursor()?;
+    // One checked walk, as the ordinary route's `to_owned_array_slice` makes, keeping only the
+    // cursors of the window non-negative integer bounds name; other bounds need the length, and
+    // the walk keeps every cursor. Collecting every cursor first built 1.8M of them for
+    // `.a[:1][]` over a 1.8M-element sequence.
+    let window = match (start, end) {
+        (start, Some(end))
+            if !start.is_some_and(SliceBound::has_fraction) && !end.has_fraction() =>
+        {
+            let from = start.map_or(0, SliceBound::rounded);
+            let to = end.rounded();
+            (from >= 0 && to >= 0).then(|| {
+                usize::try_from(from).unwrap_or(usize::MAX)
+                    ..usize::try_from(to.max(from)).unwrap_or(usize::MAX)
+            })
+        }
+        _ => None,
+    };
+    let (mut cursors, range) = crate::jq::array_index::slice_cursors(&elements, window, |len| {
+        // #6984: a bound with a fractional part below zero folds against `len`.
+        let (start, end) = fold_bounds(start, end, || Some(len));
+        SliceBounds::from_literals(start, end).resolve(len)
+    })
+    .ok()?;
+    cursors.truncate(range.end);
+    cursors.drain(..range.start);
+    Some((cursors, &exprs[2..]))
+}
+
+/// [`fused_slice_iterate_head`]'s element nodes run through the stages after the `.[]`, for the
+/// value route's pipe driver: nothing for an empty range, as `.[]` over an empty sequence. `None`
+/// declines, as the head does. Out of line for the reason [`fused_slice_pipe_head`] gives.
+#[inline(never)]
+fn fused_slice_iterate_fold<S: EvalSemantics, V: DocumentValue>(
+    exprs: &[Expr],
+    value: V,
+    cursor: Option<V::Cursor>,
+    optional: bool,
+) -> Option<GenericResult<V>> {
+    let (cursors, rest) = fused_slice_iterate_head::<S, V>(exprs, value, cursor)?;
+    let head = if cursors.is_empty() {
+        GenericResult::None
+    } else {
+        GenericResult::ManyCursor(cursors)
+    };
+    Some(fold_pipe_stages::<S, V>(head, rest, optional))
+}
+
+/// [`fused_slice_iterate_fold`] for the sink route: each element node driven through the stages
+/// after the `.[]` in turn, as `.[]` over the sequence drives them.
+///
+/// With no stage after the `.[]` each node is pushed as the node itself, as `.[]`'s own arm
+/// (`each_lazy_array_iterate_sink`) pushes it. Driven through an empty rest it would reach the
+/// sink with its decoded value beside it, which a consumer may print from the value: a `!!str 7`
+/// element came out of `1 as $i | .a[1:][]` and `.a[1:][] // 0` as the number `7` under
+/// `-o=json`, where `.a | .[]` prints `"7"`.
+#[inline(never)]
+fn fused_slice_iterate_sink<S: EvalSemantics, V: DocumentValue>(
+    exprs: &[Expr],
+    value: V,
+    cursor: Option<V::Cursor>,
+    optional: bool,
+    sink: &mut dyn Sink<V>,
+) -> Option<Flow> {
+    let (cursors, rest) = fused_slice_iterate_head::<S, V>(exprs, value, cursor)?;
+    if rest.is_empty() {
+        for c in cursors {
+            if sink.push(GenericItem::OneCursor(c)) == Demand::Stop {
+                return Some(Flow::Stopped { pending: None });
+            }
+        }
+        return Some(Flow::Exhausted);
+    }
+    Some(drive_pipe_elements_generic::<S, V>(
+        cursors.into_iter().map(|c| Ok(GenericItem::OneCursor(c))),
+        rest,
+        optional,
+        sink,
+    ))
 }
 
 /// `E[a:b][c:d]` for a literal second slice (#6692): the first slice's resolved range, then the

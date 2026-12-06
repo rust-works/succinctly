@@ -47,7 +47,7 @@ use succinctly::yaml::{
 };
 
 use super::m2_gate::{
-    can_use_m2_streaming, eval_all_key_rename_per_document, eval_all_matches_per_document,
+    can_use_m2_streaming_yq, eval_all_key_rename_per_document, eval_all_matches_per_document,
     is_array_of_nodes,
 };
 use super::{FrontMatterMode, InputFormat, OnError, OutputFormat, YqCommand};
@@ -16564,7 +16564,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     // path already does, so M2 no longer needs to be disabled for JSON
     // input at all: it now gets *both* correct numbers and duplicate-key
     // preservation, matching real yq on both counts.
-    let is_m2_streamable = can_use_m2_streaming(&program.expr);
+    let is_m2_streamable = can_use_m2_streaming_yq(&program.expr);
     // #3475: an array of the document's own nodes (`[.users[] | select(.age > 30)]`) streams from
     // their cursors too, to stdout: the DOM route copied the whole sequence into an owned value
     // and a comment tree first. `--inplace` and `--slurp` keep their own gates. `--sort-keys`
@@ -16578,8 +16578,11 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     // that `.` echoes (#2645). Stdout only: the in-place and slurp gates keep theirs. `-C` (#808,
     // `ColorSink::Colored`) and `-0` (`NulCheckedSink`, one result at a time) stream like any other
     // query, so neither flag sends a comma back to the DOM route (#5414).
-    let comma_branches = top_level_comma_branches(&program.expr)
-        .filter(|branches| branches.iter().all(|branch| can_use_m2_streaming(branch)));
+    let comma_branches = top_level_comma_branches(&program.expr).filter(|branches| {
+        branches
+            .iter()
+            .all(|branch| can_use_m2_streaming_yq(branch))
+    });
     let is_m2_streamable_comma = comma_branches.is_some();
     // What each `stream_cursor!` evaluates and streams, in order: the branches of a streamed
     // comma, each as a query of its own (a node keeps what its cursor carries), else the query.
@@ -19314,6 +19317,7 @@ fn write_in_place(path: &Path, bytes: &[u8]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::m2_gate::can_use_m2_streaming;
     use super::*;
 
     /// #7028: yq's test for "the name already has an extension" is `\.[a-zA-Z0-9]+$`, not
