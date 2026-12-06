@@ -32352,11 +32352,24 @@ fn eval_first_or_last_generic<S: EvalSemantics, V: DocumentValue>(
     // outer boundary, not anything here.
     // #5377: a generator that makes its values runs as the `reduce` jq defines `last` by, which
     // holds one at a time.
-    if let Some(fold) = crate::jq::last_as_reduce(inner) {
-        // The closing `.[]?` of the fold answers its one value as a collection of one.
-        return match eval_single::<S, V>(&fold, value, optional, cursor) {
-            GenericResult::ManyOwned(vs) => owned_vec_to_generic_result(vs),
-            other => other,
+    if let Some(reduce) = crate::jq::last_reduce(inner) {
+        // #8429: the `reduce` first, and its accumulator unboxed here where it is an owned `[v]`
+        // (`v`) or `null` (nothing), the two answers the closing `.[]?` gives it. As the second
+        // stage of a pipe, `.[]?` met the owned accumulator in `eval_on_owned_over`, which has no
+        // door for it, so the bridge wrote `[v]` out as text and indexed it: a `v` whose subtrees
+        // share storage was spelled out at its full size there, and `last(foreach range(30) as $i
+        // (.; [., .]))` ran out of memory where the same fold spelled with `reduce` answers at
+        // once. Any other answer runs the closing stage as before, and its one value is answered as
+        // a collection of one.
+        return match eval_single::<S, V>(&reduce, value, optional, cursor) {
+            GenericResult::Owned(OwnedValue::Array(boxed)) if boxed.len() == 1 => {
+                GenericResult::Owned(boxed[0].clone())
+            }
+            GenericResult::Owned(OwnedValue::Null) => GenericResult::None,
+            other => match fold_pipe_stages::<S, V>(other, &[crate::jq::last_unbox()], optional) {
+                GenericResult::ManyOwned(vs) => owned_vec_to_generic_result(vs),
+                other => other,
+            },
         };
     }
     match eval_single::<S, V>(inner, value, optional, cursor) {

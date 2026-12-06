@@ -99050,12 +99050,12 @@ fn eval_last_expr<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     value: StandardJson<'a, W>,
     optional: bool,
 ) -> QueryResult<'a, W> {
-    if let Some(fold) = last_as_reduce(expr) {
-        // The closing `.[]?` of the fold answers its one value as a collection of one.
-        return match eval_single::<W, S>(&fold, value, optional) {
-            QueryResult::ManyOwned(vs) => owned_vec_to_result(vs),
-            other => other,
-        };
+    if let Some(reduce) = last_reduce(expr) {
+        // #8429: the `reduce` first, and its accumulator unboxed here, as
+        // `eval_first_or_last_generic` does: the closing `.[]?` as a pipe stage met the owned
+        // `[v]` in `eval_owned_pipe`, which wrote it out through the re-index bridge, so a `v`
+        // whose subtrees share storage was spelled out at its full size.
+        return last_unbox_result::<W, S>(eval_single::<W, S>(&reduce, value, optional), optional);
     }
     let result = eval_single::<W, S>(expr, value, optional);
     match result.materialize_cursor() {
@@ -99085,6 +99085,39 @@ fn eval_last_expr<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
 }
 
+/// [`last_unbox`] over every value of `result`, the answer of [`last_reduce`]'s fold (#8429): an
+/// owned value is unboxed in place with `owned_children` (`.[]?`'s answer on one), and every other
+/// value shape runs the stage, as `eval_first_or_last_generic`'s fallback does, so no shape hands
+/// back the unopened `[v]`. The fold has a literal `null` seed and so one fork, which answers
+/// `Owned` or a control today; the other shapes are a guard. `None` and a bare control pass
+/// through.
+fn last_unbox_result<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    result: QueryResult<'_, W>,
+    optional: bool,
+) -> QueryResult<'_, W> {
+    let children = |boxes: &[OwnedValue]| boxes.iter().flat_map(owned_children).collect::<Vec<_>>();
+    match result.materialize_cursor() {
+        QueryResult::Owned(boxed) => owned_vec_to_result(owned_children(&boxed)),
+        QueryResult::ManyOwned(boxes) => owned_vec_to_result(children(&boxes)),
+        QueryResult::Partial(boxes, control) => partial(children(&boxes), control),
+        // A collection of one is answered as its one value.
+        QueryResult::One(v) => match eval_single::<W, S>(&last_unbox(), v, optional) {
+            QueryResult::ManyOwned(vs) => owned_vec_to_result(vs),
+            QueryResult::Many(mut vs) if vs.len() == 1 => QueryResult::One(vs.remove(0)),
+            other => other,
+        },
+        QueryResult::Many(boxes) => match promote_borrowed::<W, S>(boxes) {
+            Ok(boxes) => owned_vec_to_result(children(&boxes)),
+            Err((boxes, e)) => partial(children(&boxes), Control::Error(e)),
+        },
+        QueryResult::OneCursor(_) => unreachable!("materialize_cursor answers One"),
+        other @ (QueryResult::None
+        | QueryResult::Error(_)
+        | QueryResult::Break(_)
+        | QueryResult::Halt(_)) => other,
+    }
+}
+
 /// `last(f)` as a fold over `f`'s outputs, when `f` makes the values it emits (#5377). jq's
 /// `reduce` holds one value at a time and streams its source, `range` included, so
 /// `last(range(30000000) * 2)` stays flat where collecting the generator first held every value
@@ -99095,29 +99128,31 @@ fn eval_last_expr<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 /// jq 1.8 answers nothing for an `f` that yields nothing (#7518, jqlang/jq#3179), which a bare
 /// `reduce f as $x (null; $x)` cannot say: it answers its seed. jq 1.8.2 keeps a flag beside the
 /// last value; here the accumulator is the value boxed in a one-element array (`null` while
-/// nothing arrived), and the closing `.[]?` unboxes it -- or, over the seed `null`, yields
-/// nothing.
+/// nothing arrived), and [`last_unbox`] reads it -- or, over the seed `null`, yields nothing.
+/// The evaluators unbox an owned accumulator themselves rather than run that stage as a pipe's
+/// second half, which sent it through the re-index bridge (#8429).
 ///
 /// `None` for navigation alone (`.[]`, `.a[] | select(.b)`, `..`): its outputs are nodes of the
 /// document, which a collecting `last` holds as cursors -- a pointer each -- where `reduce` would
 /// decode every one it binds; and for `map(g)`, one output that stays lazy. Anything else
 /// computes its values, whether the generator is spelled `range`, a user's `def`, `inputs` or
 /// `splits`, and takes the `reduce` route.
-pub(crate) fn last_as_reduce(f: &Expr) -> Option<Expr> {
+pub(crate) fn last_reduce(f: &Expr) -> Option<Expr> {
     // `map(g)` is one output, a sequence that stays lazy through `last` (#725); there is nothing
     // to stream.
     let one_lazy_output = matches!(unwrap_paren(f), Expr::Builtin(Builtin::Map(_)));
-    (!is_register_navigation(f) && !one_lazy_output).then(|| {
-        Expr::pipe(vec![
-            Expr::Reduce {
-                input: Box::new(f.clone()),
-                patterns: vec![Pattern::Var(String::from(LAST_VAR))],
-                init: Box::new(Expr::Literal(Literal::Null)),
-                update: Box::new(Expr::Array(Box::new(Expr::Var(String::from(LAST_VAR))))),
-            },
-            Expr::Optional(Box::new(Expr::Iterate)),
-        ])
+    (!is_register_navigation(f) && !one_lazy_output).then(|| Expr::Reduce {
+        input: Box::new(f.clone()),
+        patterns: vec![Pattern::Var(String::from(LAST_VAR))],
+        init: Box::new(Expr::Literal(Literal::Null)),
+        update: Box::new(Expr::Array(Box::new(Expr::Var(String::from(LAST_VAR))))),
     })
+}
+
+/// The stage that reads [`last_reduce`]'s accumulator: `.[]?`, which yields `v` from `[v]` and
+/// nothing from `null`.
+pub(crate) fn last_unbox() -> Expr {
+    Expr::Optional(Box::new(Expr::Iterate))
 }
 
 /// The variable `last(f)`'s `reduce` binds. It starts with `%`, which no jq variable name can,
@@ -190218,9 +190253,9 @@ mod never_identical_tests_5176 {
             "last(inputs)",
             "last(splits(\"a\"))",
         ] {
-            let fold = last_as_reduce(&operand(source));
+            let fold = last_reduce(&operand(source));
             assert!(
-                matches!(&fold, Some(Expr::Pipe(stages)) if matches!(stages[0], Expr::Reduce { .. })),
+                matches!(&fold, Some(Expr::Reduce { .. })),
                 "{source}: {fold:?}"
             );
         }
@@ -190233,10 +190268,69 @@ mod never_identical_tests_5176 {
             "last(map(. * 2))",
         ] {
             assert!(
-                last_as_reduce(&operand(source)).is_none(),
+                last_reduce(&operand(source)).is_none(),
                 "{source} keeps the collecting route"
             );
         }
+    }
+
+    /// #8429: every value shape of the fold's answer is unboxed, not only `Owned`; `None` and a
+    /// bare control pass through.
+    #[test]
+    fn every_shape_of_the_folds_answer_is_unboxed_8429() {
+        type R = QueryResult<'static, Vec<u64>>;
+        let unbox = |result: R| last_unbox_result::<Vec<u64>, JqSemantics>(result, false);
+        let boxed = |v: i64| OwnedValue::array_from(vec![OwnedValue::Int(v)]);
+        assert!(matches!(
+            unbox(R::Owned(boxed(1))),
+            R::Owned(OwnedValue::Int(1))
+        ));
+        assert!(matches!(unbox(R::Owned(OwnedValue::Null)), R::None));
+        assert!(matches!(
+            unbox(R::ManyOwned(vec![boxed(1), boxed(2)])),
+            R::ManyOwned(vs) if vs == [OwnedValue::Int(1), OwnedValue::Int(2)]
+        ));
+        assert!(matches!(
+            unbox(R::Partial(vec![boxed(3)], Control::Error(EvalError::new("x")))),
+            R::Partial(vs, Control::Error(_)) if vs == [OwnedValue::Int(3)]
+        ));
+        assert!(matches!(
+            unbox(R::Partial(vec![OwnedValue::Null], Control::Break("l".into()))),
+            R::Break(label) if label == "l"
+        ));
+        assert!(matches!(unbox(R::None), R::None));
+        assert!(matches!(unbox(R::Error(EvalError::new("x"))), R::Error(_)));
+        assert!(matches!(unbox(R::Halt(2)), R::Halt(2)));
+    }
+
+    /// #8429: a borrowed answer, one box or several, is unboxed too.
+    #[test]
+    fn a_borrowed_answer_of_the_fold_is_unboxed_8429() {
+        let json = b"[[1],[2]]";
+        let index = crate::json::JsonIndex::build(json);
+        let cursor = index.root(json);
+        let one = |source: &str| {
+            match eval_single::<Vec<u64>, JqSemantics>(
+                &crate::jq::parse(source).unwrap(),
+                cursor.value(),
+                false,
+            )
+            .materialize_cursor()
+            {
+                QueryResult::One(v) => v,
+                other => panic!("{source}: {other:?}"), // patchcov: coverage tolerate-line reason="unreachable in a passing suite: reports a failed test invariant (#8429)"
+            }
+        };
+        let unbox = |result| last_unbox_result::<Vec<u64>, JqSemantics>(result, false);
+        let value = |v: &StandardJson<'_, Vec<u64>>| to_owned::<JqSemantics, _>(v).unwrap();
+        match unbox(QueryResult::One(one(".[0]"))).materialize_cursor() {
+            QueryResult::One(v) => assert_eq!(value(&v), OwnedValue::Int(1)),
+            other => panic!("{other:?}"), // patchcov: coverage tolerate-line reason="unreachable in a passing suite: reports a failed test invariant (#8429)"
+        }
+        assert!(matches!(
+            unbox(QueryResult::Many(vec![one(".[0]"), one(".[1]")])),
+            QueryResult::ManyOwned(vs) if vs == [OwnedValue::Int(1), OwnedValue::Int(2)]
+        ));
     }
 }
 
