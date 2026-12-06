@@ -2398,8 +2398,13 @@ pub mod alias_identity {
             }
             i += 1;
             // Reaching here with `i == components.len()` means every component
-            // was static, so the whole path names one concrete position.
-            let is_proper_prefix = i < components.len();
+            // was static, so the whole path names one concrete position. A path that goes on
+            // only by slicing ends here too (#8444): yq's slice of a node is a copy that keeps the
+            // node's own path, so `del(.a[1:])` over `a: *s` deletes `a`, the alias position,
+            // where a path that passes through the alias deletes in the anchor.
+            let is_proper_prefix = components[i..]
+                .iter()
+                .any(|c| !matches!(unwrap_path_component(c).0, Expr::Slice { .. }));
             // A merged member is the source's node whether the path goes on or ends here: yq
             // writes `.item.x = 5` into the anchor, where `.b = 5` over an alias rebinds (#6785).
             if let Some(member) = table
@@ -184474,6 +184479,29 @@ mod tests {
             // Paths off the alias positions are untouched.
             assert_eq!(redirected(".a.p", &doc, THROUGH), vec![vec!["a", "p"]]);
             assert_eq!(redirected(".zzz.p", &doc, THROUGH), vec![vec!["zzz", "p"]]);
+        }
+
+        /// #8444: a path that goes on from an alias only by slicing ends at the alias, as yq's
+        /// slice keeps the sliced node's own path: `del(.a[1:])` over `a: *x` deletes `a`.
+        #[test]
+        fn a_trailing_slice_ends_at_the_alias_8444() {
+            // x: &s [1, 2, 3] / a: *s
+            let _guard = alias_identity::enter(alias_identity::AliasTable::from_groups(vec![(
+                path(&["x"]),
+                vec![path(&["a"])],
+            )]));
+            let doc = json(r#"{"x":[1,2,3],"a":[1,2,3]}"#);
+            let head = |filter: &str| -> Vec<String> {
+                redirected(filter, &doc, THROUGH)
+                    .into_iter()
+                    .map(|steps| steps[0].clone())
+                    .collect()
+            };
+            assert_eq!(head(".a[1:]"), vec!["a"]);
+            assert_eq!(head(".a[1:][0:]"), vec!["a"]);
+            assert_eq!(head(".a[1:]?"), vec!["a"]);
+            // An index goes on through the alias to the anchor's node.
+            assert_eq!(redirected(".a[1]", &doc, THROUGH), vec![vec!["x", "1"]]);
         }
 
         #[test]

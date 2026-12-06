@@ -8235,14 +8235,16 @@ into a `!!null`-tagged collection, where yq stops at the `scalar` (`[.. | kind]`
 An unexploded alias is a node of its own kind in yq, with no content.
 Indexing, iteration and a field read through it to the anchored value, but `length` answers `0`, a slice answers `[]` and `keys` is refused (`cannot get keys of , keys only works for maps and arrays`), whether the anchor holds a sequence, a mapping or a scalar.
 `succinctly yq` follows that where the value is still read from the document: `.c | length`, `.c[0:1]`, `.c | .[1:]`, `.n | keys`, `[.c] | .[0] | length`, `.c as $v | $v | length`, `.c | select(length == 0)`, `[.[] | length]`, `map(length)` and `.. | length` over the root.
+Since [#8444](https://github.com/rust-works/succinctly/issues/8444) that includes a slice with computed bounds (`.k as $i | .c[$i:]`, `.c[(length - 1):]`), the reads after a slice (`.c[1:] | length`, `.c[1:][0]`, `.c | (.[0:1] | length)`), and an alias inside a sequence (`[.l[] | .[1:] | length]`).
+A `del` whose path ends in a slice of an alias removes the alias position, as yq does: `del(.c[0:1])` and `.k as $i | del(.c[$i:])` over `c: *x` delete `c` and leave the anchor's `x` alone (`tests/yq_cli/i8444_alias.rs`).
+A path that goes on below the slice (`del(.c[1:][0])`, `.c[1:][0] = 9`) leaves the document unchanged in both.
+A slice `del` of the anchor's own position deletes it in both, and the soundness rule then writes the value at each alias (`del(.a[1:])` over `a: &s [1, 2, 3]` / `b: *s` prints `b: [1, 2, 3]` in block style here, and `b: *s` with no `&s` in yq), as `del(.a)` does.
 `explode(.)` leaves no alias and the anchor's own position is not one, so both keep answering from the value, as in yq.
 `tests/yq_cli/i7111.rs` pins 62 rows captured from yq v4.53.3 and 7 refusals, on a sequence, a mapping, a scalar, an empty sequence and an alias inside a sequence.
 These still read the anchored value here, where yq reads the alias node:
 - a copy of the alias that the filter makes: the right side of an assignment (`.d = (.c | length)` is `2` here and `0` in yq, `.d = .c[0:1]` is `[5]` and `[]`), `.c |= length`, `to_entries | map(.value | length)`, `map_values(length)`, `[.c, .n] | map(length)` and `{"k": .c} | .k | length`;
-- a paren-grouped pipe on the alias, `.c | (.[0:1] | length)` (`1` here, `0` in yq);
-- `--eval-all` / `ea` (and `--slurp`), which evaluate on owned values: `.c | length` is `2` here and `0` in yq, while the slice (`[]`) agrees;
+- `--eval-all` / `ea` (and `--slurp`), which evaluate on owned values: `.c | length` is `2` here and `0` in yq, and so is a slice whose bound is a variable (`.k as $i | .c[$i:]` is `[6]` here and `[]` in yq), while a literal slice (`[]`) agrees;
 - the wording of the `keys` refusal: `null (null) has no keys` here, `cannot get keys of , keys only works for maps and arrays` in yq (both exit 1);
-- `del(.c[0:1])`, where yq removes the alias position and this removes from the shared sequence;
 - every other operator that reads the alias node's own content, which yq refuses or answers from the anchor's name: `first`, `sort`, `reverse`, `unique`, `flatten`, `to_entries`, `any`, `all`, `join`, `contains`, `pick` and `has` on an alias to a collection, and on an alias to a scalar `upcase`, `downcase`, `trim`, `test`, `split` and `sub` (`.t | upcase` is `"Z"` in yq when `t: *z` and `z: &z hello`: the anchor's name, not its value).
 `with_entries` is refused since #8174, within the limits of the next section.
 
