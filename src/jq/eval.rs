@@ -98269,6 +98269,13 @@ fn literal_pattern_keys(entries: &[PatternEntry]) -> Option<Vec<String>> {
 /// counts here, so `.[$r.name] += ($r | f)` keeps its literal operands and a comparison
 /// hidden behind that call keeps the rebuilt ones (NaN-bearing containers only), while
 /// a whole read on the right-hand side is [`loop_var_can_reach_output`]'s.
+///
+/// A target whose key reads a loop variable ([`loop_var_is_target_key`]) counts too
+/// (#8450): jq's write runs the paths through `delpaths`, which groups them by a container
+/// key's handle as `del`'s (a builtin, so counted above) does, so `(.[$s], .[$t][0]) |=
+/// empty` needs `$t`'s own storage, and `.[$r.n][0]` the storage of `$r`'s member. The
+/// shared splice still splices a scalar field alone, so `.[$r.name] += 1` substitutes the
+/// same literal key it did.
 fn loop_var_can_be_compared(expr: &Expr, names: &[String]) -> bool {
     fn is_equality(e: &Expr) -> bool {
         matches!(
@@ -98284,7 +98291,9 @@ fn loop_var_can_be_compared(expr: &Expr, names: &[String]) -> bool {
             if is_equality(e) {
                 Visit::Found
             } else if is_assignment_expr(e) {
-                if any_subexpr(e, &mut |n| is_equality(n)) {
+                if any_subexpr(e, &mut |n| is_equality(n))
+                    || write_target(e).is_some_and(|target| loop_var_is_target_key(target, names))
+                {
                     Visit::Found
                 } else {
                     Visit::Skip
@@ -98306,6 +98315,18 @@ fn loop_var_can_be_compared(expr: &Expr, names: &[String]) -> bool {
                 Visit::Descend
             }
         })
+}
+
+/// Whether an assignment's `target` indexes by a key that reads one of `names` (`.[$t]`,
+/// `.[$t][0]`, `.[$r.n]`, `.[$r[0]]`), a key whose handle jq's write compares when it groups
+/// the paths ([`loop_var_can_be_compared`], #8450). Only a container binding is spliced by
+/// that question's answer, and a scalar field of one is still spliced alone, so a scalar key
+/// (`.[$k] += 1`, `.[$r.name] += 1`) costs nothing.
+fn loop_var_is_target_key(target: &Expr, names: &[String]) -> bool {
+    any_subexpr(
+        target,
+        &mut |n| matches!(n, Expr::IndexExpr { key, .. } if mentions_any_name(key, names)),
+    )
 }
 
 /// Whether `expr` can read one of `names` as a path step: inside the argument
@@ -118867,6 +118888,11 @@ pub(crate) fn each_pattern_binding_set_at<S: EvalSemantics, C: DocumentCursor>(
 /// builtin or call in the body: a body such as `.x = $t | has("zz")` then marked `$t` and
 /// declined the in-place step for a read it makes by value.
 ///
+/// An assignment's *target* is the exception (#8450): a name read there is a path key
+/// (`(.[$t], .[$t][0]) |= empty`), whose storage jq's write compares by identity when it
+/// sorts and deletes the paths, as `del`'s does. Only a container key reaches this
+/// question, and no in-place step writes through one.
+///
 /// Asked only of a container, per binding, so a destructuring of scalars (the common
 /// `. as [$k, $v]`) never walks `body`.
 fn destructured_variable_shares_identity(body: &Expr, name: &str) -> bool {
@@ -118874,9 +118900,26 @@ fn destructured_variable_shares_identity(body: &Expr, name: &str) -> bool {
     search_subexpr(body, &mut |e| match e {
         Expr::Var(v) if v == name => Visit::Found,
         Expr::Arithmetic { .. } => in_place_operand(e, &names),
-        _ if is_assignment_expr(e) => in_place_operand(e, &names),
+        _ if is_assignment_expr(e) => match write_target(e) {
+            Some(target) if mentions_any_name(target, &names) => Visit::Found,
+            _ => in_place_operand(e, &names),
+        },
         _ => Visit::Descend,
     })
+}
+
+/// Whether any binding of one destructuring is a container that [`substitute_destructured_bindings`]
+/// would splice as its own storage (#8450): the question a route that otherwise substitutes every
+/// binding by value in one pass asks first, so a destructuring of scalars keeps that pass.
+pub(crate) fn destructure_shares_identity<S: EvalSemantics>(
+    body: &Expr,
+    bindings: &[(String, OwnedValue)],
+) -> bool {
+    S::EQUALITY_SHORT_CIRCUITS_ON_IDENTITY
+        && bindings.iter().any(|(name, value)| {
+            matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_))
+                && destructured_variable_shares_identity(body, name)
+        })
 }
 
 /// An assignment or arithmetic node of [`destructured_variable_shares_identity`]'s walk:
@@ -126062,7 +126105,8 @@ mod tests {
     }
 
     /// #5539: a destructured container is spliced as a sharing marker only where the body reads
-    /// the name outside an assignment's or arithmetic's operands, or compares it there. A read
+    /// the name outside an assignment's or arithmetic's operands, or in an assignment's target
+    /// (#8450), or compares it there. A read
     /// there keeps the in-place step (`fold_assign_step_copies_nothing_3138`) whatever else the
     /// body calls, and a body that never reads the name has nothing to share.
     #[test]
@@ -126084,6 +126128,12 @@ mod tests {
             ".a = ($x == $x)",
             ". + ($x == $x | if . then 1 else 0 end)",
             "$x as $y | $y",
+            // #8450: a key in an assignment's target, which the write compares by identity.
+            "(.[$x], .[$x][0]) |= empty",
+            ".[$x] = 1",
+            ".[$x] += 1",
+            ".a[$x] //= 1",
+            "del(.[$x])",
         ] {
             assert!(gate(body), "{body} reads $x where identity can be seen");
         }
@@ -126108,7 +126158,8 @@ mod tests {
     /// #3896: a fold shares its container loop variables' storage only where its
     /// UPDATE or EXTRACT both reads one and can compare it by value, or (#5516) can
     /// hand it out of the step, and never in yq mode. An assignment's path and a
-    /// field read (`$r.score`) share nothing unless they hold a `==`/`!=`; an
+    /// field read (`$r.score`) share nothing unless they hold a `==`/`!=`, or the path's key
+    /// reads the variable (#8450); an
     /// assignment's right-hand side and arithmetic that read the variable whole
     /// (#5540) do, and run in place (`fold_stores_of_a_container_loop_variable_copy_nothing_5540`).
     #[test]
@@ -126193,6 +126244,14 @@ mod tests {
             "reduce . as $a (null; try (if error($a) then 1 else 0 end) catch .)",
             "reduce . as $a (null; try (error($a) as $x | 1) catch .)",
             "reduce . as $a (null; try (($a | error) + 1) catch .)",
+            // #8450: the variable itself as a key of a write's target, which jq groups by handle.
+            "reduce . as [$t] (.; (.[$s], .[$t][0]) |= empty)",
+            "reduce . as $t (.; .[$t] = 1)",
+            "reduce . as $t (.; .a[($t)] += 1)",
+            "foreach . as {a: $t} (.; .[$t] //= 1)",
+            "reduce .[] as $r ({}; .[$r.name] = 1)",
+            "reduce .[] as $r ({}; .x[$r.name] += 1)",
+            "reduce . as $r (.; (.[$s], .[$r[0]][0]) |= empty)",
         ] {
             assert!(
                 gate::<JqSemantics>(src),
@@ -126209,9 +126268,6 @@ mod tests {
             // A comparison that never reads a loop variable.
             "reduce . as $a (0; . == 1)",
             "reduce . as $a (0; $b == $b)",
-            // An assignment's path runs by value, as a key.
-            "reduce .[] as $r ({}; .[$r.name] = 1)",
-            "reduce .[] as $r ({}; .x[$r.name] += 1)",
             // #5516: an `if` condition, `and` and `or` answer a boolean.
             "reduce . as $a (null; if $a then 1 else 0 end)",
             "reduce . as $a (null; $a and true)",

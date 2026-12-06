@@ -53867,15 +53867,33 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 let ended = StashedVerdict::<Flow>::new();
                 let walk = each_pattern_binding_set::<S>(pattern, &bound, false, &mut |bindings| {
                     ended.begin();
-                    let substituted = substitute_vars(
-                        body,
-                        as_var_refs(bindings).chain(
-                            names
+                    // #8450: a container the body can compare or hand on is spliced as the
+                    // storage it is, as on the value route (#5539); rebuilt from literals,
+                    // `.s as $s | [.s] as [$t] | del(.[$s], .[$t][0])` gave `$t` a NaN of its
+                    // own, and jq's write tells the two keys apart.
+                    let substituted =
+                        if crate::jq::eval::destructure_shares_identity::<S>(body, bindings) {
+                            let bindings: Vec<crate::jq::eval::NodeBinding> = bindings
                                 .iter()
-                                .filter(|name| !bindings.iter().any(|(n, _)| n == *name))
-                                .map(|name| (name.as_str(), &null)),
-                        ),
-                    );
+                                .map(|(name, value)| (name.clone(), value.clone(), None))
+                                .collect();
+                            crate::jq::eval::substitute_destructured_bindings::<S>(
+                                body,
+                                &bindings,
+                                &names,
+                                |_, _| {},
+                            )
+                        } else {
+                            substitute_vars(
+                                body,
+                                as_var_refs(bindings).chain(
+                                    names
+                                        .iter()
+                                        .filter(|name| !bindings.iter().any(|(n, _)| n == *name))
+                                        .map(|name| (name.as_str(), &null)),
+                                ),
+                            )
+                        };
                     match eval_owned_identity_spliced::<S, V>(
                         &substituted,
                         rest,
