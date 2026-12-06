@@ -36,8 +36,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::eval::{
     apply_compare_op, arith_combine, contains_retrying_pattern_bind, is_pure_navigation,
-    pattern_alternatives_var_names, try_compare_op, yields_at_most_one_value, EvalError,
-    EvalSemantics, JqSemantics, YqSemantics,
+    pattern_alternatives_var_names, try_compare_op, yields_at_most_one_value, yq_parse_int64,
+    EvalError, EvalSemantics, JqSemantics, YqSemantics,
 };
 use super::eval_generic::{yq_has_flat_built_once_stage, yq_once_wrapper_body};
 use super::expr::{
@@ -5625,8 +5625,11 @@ impl<'a> Parser<'a> {
     fn finish_slice(start: Option<Expr>, end: Option<Expr>, yq: bool) -> Bracket {
         let absent = |bound: Option<Expr>| bound.filter(|b| yq || !Self::is_null_literal_key(b));
         let (start, end) = (absent(start), absent(end));
-        let fold =
-            |bound: &Expr| Self::fold_slice_bound(bound).filter(|(_, key)| !(yq && key.is_some()));
+        let fold = |bound: &Expr| {
+            Self::fold_slice_bound(bound)
+                .filter(|(_, key)| !(yq && key.is_some()))
+                .or_else(|| yq.then(|| Self::yq_string_slice_bound(bound)).flatten())
+        };
         let start_folded = start.as_ref().and_then(fold);
         let end_folded = end.as_ref().and_then(fold);
         let start_dynamic = start.is_some() && start_folded.is_none();
@@ -6014,6 +6017,21 @@ impl<'a> Parser<'a> {
     fn fold_slice_bound(key: &Expr) -> Option<(i64, Option<NumberKey>)> {
         match Self::fold_index_key(key)? {
             Expr::Index { idx, key } => Some((idx, key)),
+            _ => None,
+        }
+    }
+
+    /// A literal string slice bound yq reads as an integer, in yq mode (#8444): yq hands a bound's
+    /// text to its `parseInt` whatever the node's tag, so `.a["1":]` is `.a[1:]` and takes its
+    /// static route (the alias, comment and anchor rules of the literal slice included). A string
+    /// `parseInt` refuses (`"x"`, `"1.5"`) stays a runtime bound, which raises when it is reached.
+    fn yq_string_slice_bound(bound: &Expr) -> Option<(i64, Option<NumberKey>)> {
+        let mut bound = bound;
+        while let Expr::Paren(inner) = bound {
+            bound = inner;
+        }
+        match bound {
+            Expr::Literal(Literal::String(text)) => Some((yq_parse_int64(text)?, None)),
             _ => None,
         }
     }
@@ -20794,6 +20812,37 @@ mod tests {
             panic!("the reads were not bound");
         };
         assert_eq!(vars.len(), 3);
+    }
+
+    /// #8444: in yq mode a literal string bound yq's `parseInt` reads folds into the static slice
+    /// its integer would, so `.a["1":]` and `.a[1:]` are one program; a refused one, and every
+    /// string in jq mode, stays a runtime bound.
+    #[test]
+    fn a_numeric_string_slice_bound_folds_in_yq_mode_8444() {
+        let yq = |src: &str| parse_with_mode(src, ParserMode::Yq).expect(src);
+        for (string, number) in [
+            (".a[\"1\":]", ".a[1:]"),
+            (".a[(\"1\"):]", ".a[1:]"),
+            (".a[:\"2\"]", ".a[:2]"),
+            (".a[\"0\":\"2\"]", ".a[0:2]"),
+            (".a[\"-1\":]", ".a[-1:]"),
+            (".a[\"0x1\":]", ".a[1:]"),
+            (".[\"1\":]", ".[1:]"),
+        ] {
+            assert_eq!(yq(string), yq(number), "{string}");
+        }
+        let static_slice = |e: &Expr| {
+            let mut found = false;
+            super::super::walk::any_subexpr(e, &mut |x| {
+                found |= matches!(x, Expr::Slice { .. });
+                false
+            });
+            found
+        };
+        for src in [".a[\"x\":]", ".a[\"1.5\":]", ".a[\"\":]"] {
+            assert!(!static_slice(&yq(src)), "{src}");
+        }
+        assert!(!static_slice(&parse(".a[\"1\":]").unwrap()));
     }
 
     #[test]

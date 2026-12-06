@@ -73,6 +73,45 @@ fn a_numeric_string_slice_bound_slices_8444() -> Result<()> {
     Ok(())
 }
 
+/// A literal string bound takes the literal integer's route (#8455's review): a slice of an alias
+/// is empty, and the slice keeps its elements' comments and anchor marks, as `.a[1:]` does.
+#[test]
+fn a_literal_numeric_string_bound_is_the_literal_integer_8444() -> Result<()> {
+    let alias = "x: &x [1, 2, 3]\ny: *x\n";
+    for (filter, out) in [
+        (".y[\"1\":]", "[]\n"),
+        (".y[\"1\":][0]", "null\n"),
+        (".y[1:]", "[]\n"),
+    ] {
+        assert_eq!(
+            yq_json(filter, alias)?,
+            (out.into(), String::new(), 0),
+            "{filter}"
+        );
+    }
+    let marked = "a:\n  - 1 # one\n  - &t 2 # two\n  - *t\n";
+    for filter in [".a[\"1\":]", ".a[1:]"] {
+        assert_eq!(
+            run_yq_stdin_with_stderr(filter, marked, &[])?,
+            ("- &t 2 # two\n- *t\n".into(), String::new(), 0),
+            "{filter}"
+        );
+    }
+    // `path` names the numeric descriptor, as for the integer (`--jq-extensions`).
+    for filter in ["path(.a[\"1\":])", "path(.a[1:])"] {
+        assert_eq!(
+            run_yq_stdin_with_stderr(filter, NESTED, &["--jq-extensions", "-o=json", "-I=0"])?,
+            (
+                "[\"a\",{\"start\":1,\"end\":null}]\n".into(),
+                String::new(),
+                0
+            ),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
+
 /// A write or `del` through such a slice does what it does through an integer one in yq: `del`
 /// removes the sliced node, and `=` and `|=` leave the document as it was.
 #[test]
