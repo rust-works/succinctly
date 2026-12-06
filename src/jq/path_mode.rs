@@ -4539,6 +4539,27 @@ impl<'e> Interp<'e> {
                     target: Box::new(Expr::Identity),
                     key: Box::new(Expr::tracked_value(key.clone())),
                 };
+                // #8448: in jq a get that raises reads nothing of an array or object but its kind
+                // (`Cannot index array with string "a"`), so the existing evaluator is handed an
+                // empty one of that kind. Handed the container, it wrote it out and indexed it
+                // again to build the error: at its full size over shared subtrees, where
+                // `def d: ...; [path(.[0].a)]` and `[path(.[0].a?)]` over a fold's doubling state
+                // were killed at a 3 GB cap. An array key reads the array (`indices`), and stays.
+                let stand_in;
+                let container = match (container, key) {
+                    (
+                        OwnedValue::Array(_),
+                        OwnedValue::String(_) | OwnedValue::Bool(_) | OwnedValue::Null,
+                    ) if self.mode == EvalTag::Jq => {
+                        stand_in = OwnedValue::array_from(Vec::new());
+                        &stand_in
+                    }
+                    (OwnedValue::Object(_), _) if self.mode == EvalTag::Jq => {
+                        stand_in = OwnedValue::Object(ObjectMap::new());
+                        &stand_in
+                    }
+                    _ => container,
+                };
                 let (outputs, control) = delegate_eval(self.mode, &expr, container);
                 if let Some(control) = control {
                     return Err(control_raise(control));

@@ -30,11 +30,11 @@ use anyhow::Result;
 
 use crate::{run_jq_shipped, spawn_with_signal_retry, succinctly_bin};
 
-const LOG: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_LOG";
-const NODES: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_DOCUMENT_NODES";
+pub(crate) const LOG: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_LOG";
+pub(crate) const NODES: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_DOCUMENT_NODES";
 
 /// A recursive `def`, which sends the program to the call machine.
-const D: &str = "def d($n): if $n <= 0 then . else d($n - 1) end; ";
+pub(crate) const D: &str = "def d($n): if $n <= 0 then . else d($n - 1) end; ";
 
 /// How a run is switched.
 #[derive(Clone, Copy, Debug, PartialEq)]
