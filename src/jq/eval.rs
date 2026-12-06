@@ -14878,7 +14878,7 @@ fn construct_operand<S: EvalSemantics>(expr: &Expr, input: &OwnedValue) -> Optio
         // #8418: a variable the bind door bound to a window ([`bound_window_expr`]), read as the
         // window: the clone shares its storage, as jq's `[., $a]` holds `$a`'s own view.
         Expr::TrackedVar(marker) if unplaced_untracked_marker(marker) => Some(marker.value.clone()),
-        other => construct_read(other, input),
+        other => construct_read::<S>(other, input),
     }
 }
 
@@ -14930,10 +14930,51 @@ fn construct_object<S: EvalSemantics>(
 }
 
 #[inline(never)]
-fn construct_read(expr: &Expr, input: &OwnedValue) -> Option<OwnedValue> {
+fn construct_read<S: EvalSemantics>(expr: &Expr, input: &OwnedValue) -> Option<OwnedValue> {
     let mut stages = Vec::new();
     path_stages(expr, &mut stages);
-    owned_static_read(&stages, input).cloned()
+    if !stages.iter().copied().any(construct_stage) {
+        return owned_static_read(&stages, input).cloned();
+    }
+    // #8420: a pipe operand with a slice or a constructor among its stages (`(. | .[0:1])`,
+    // `(.[1:] | .[0:1])`, `[.[0:1]][0]`), read stage by stage: each such stage as the operand it is
+    // ([`construct_operand`]: a slice is a window on the storage it reads), each run of static steps
+    // as above, and the whole operand declines where one stage does. It declined at the slice
+    // stage, so the construction bridged: the input was written out as text and read back, at its
+    // full size where its subtrees share storage, and a fold building such a construction each step
+    // (`reduce range(30) as $i (0; [., 1] | [.[0:2], (. | .[0:1])])`) ran out of memory where jq
+    // answers at once. Read here, the slices are windows on the input's storage, as jq's views are.
+    let mut current: Option<OwnedValue> = None;
+    let mut rest = stages.as_slice();
+    while let [first, ..] = rest {
+        let at = current.as_ref().unwrap_or(input);
+        let next = if construct_stage(first) {
+            rest = &rest[1..];
+            construct_operand::<S>(first, at)?
+        } else {
+            let run = rest
+                .iter()
+                .position(|stage| construct_stage(stage))
+                .unwrap_or(rest.len());
+            let read = owned_static_read(&rest[..run], at)?.clone();
+            rest = &rest[run..];
+            read
+        };
+        current = Some(next);
+    }
+    current
+}
+
+/// Whether a stage of a pipe operand is one [`construct_operand`] answers itself rather than a
+/// static step: a literal, a constructor, or a slice (under `?` too). A stage of no such shape sends
+/// it to [`construct_read`], so the two cannot call each other without end.
+fn construct_stage(stage: &Expr) -> bool {
+    let inner = match stage {
+        Expr::Try { expr, catch: None } | Expr::Optional(expr) => unwrap_paren(expr),
+        other => other,
+    };
+    matches!(inner, Expr::Slice { .. } | Expr::SliceExpr { .. })
+        || matches!(stage, Expr::Literal(_) | Expr::Array(_) | Expr::Object(_))
 }
 
 /// The last of [`path_stages`]'s stages of `expr`, found without collecting them: `None` when
