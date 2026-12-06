@@ -8278,7 +8278,7 @@ A slice of a document array of 64 or more elements is now a window on that array
 One pass over the array in disjoint pieces (`.[$i:$i+1000]`, or `.[$i:$i+1]` per element) never reads it whole, since nothing reads the array after its last piece: over 400,000 objects of eight fields it peaks at 92 MB from standard input, against 88 MB before #8432 and 769 MB in jq 1.7.1.
 Below offset 65,536 every one of those loops peaks at about 8 MB on every route, at 10,000 elements (`tests/jq_cli/i8432.rs`).
 The array read whole is held until the document is done, and one array is held at a time, which costs memory in two shapes.
-A loop that holds slices of two or more arrays in turn replaces one with another in that slot, and reading an array whole restarts the count of the array it replaced, so it keeps every tail as it did before #8432, and somewhat more.
+A loop that holds slices of two or more arrays in turn replaces one with another in that slot, and reading an array whole restarts the count of the array it replaced, so it keeps every tail as it did before #8432, and somewhat more ([#8443](https://github.com/rust-works/succinctly/issues/8443)).
 `[range(0;3000) as $i | (.a[$i:] as $t | $t[:2]), (.b[$i:] as $u | $u[:2])] | length` over two arrays of 3,000 integers peaks at 549 MB from standard input, against 485 MB before #8432 and 3.4 MB in jq 1.7.1 (Apple M5 Max).
 `[range(0;1500) as $i | .[] | .[-($i+1):] as $t | $t[:2]] | length` over sixteen arrays of 1,500 integers peaks at 1,251 MB, against 1,032 MB before #8432 and 5.3 MB in jq 1.7.1.
 The same slot makes a repeated slice of one array faster: the #8432 review measured 4.3 s falling to 0.5 s.
