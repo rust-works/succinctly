@@ -5530,6 +5530,7 @@ rule above, over an object, array, string, number or `null` root alike. (A branc
 A bare root slice whose bounds are computed (`.[(1+1):3]`, `.[:(.b)]`, `.[(.b):3][0:1]`) is the stop too ([#5397](https://github.com/rust-works/succinctly/issues/5397)).
 Its bounds are read against the root, and it counts when each one is exactly one integer, which is what yq's `ParseInt` takes.
 A bound that gives none, several, `null`, a string or a fractional number is not the stop, and raises or is resolved as it was before.
+A `null` bound raises since [#8431](https://github.com/rust-works/succinctly/issues/8431), as in yq, where it was read as an open bound and the group deleted (`del(.c, .[(null):3])`).
 
 Still different: a computed bound on a slice that follows another (`.[0:1][(1+1):3]`) is not recognised as the stop (the group is deleted as if it were absent), because yq reads that bound against the earlier slice's result.
 A branch that raises before the stop raises with this tool's wording rather than yq's, as everywhere else.
@@ -5712,6 +5713,11 @@ included), while a float that is integral *by computation* renders as an integer
 accepted (`.[(1.0+1):]` is `.[2:]`). `succinctly yq` raises its usual `Array/string slice
 indices must be integers` for the first group — again only the message text differs —
 and no longer floors/ceils as jq does (`succinctly jq` still does).
+
+So does a `null` bound ([#8431](https://github.com/rust-works/succinctly/issues/8431)).
+yq has no absent bound to read it as: `.[null:2]`, `.[~:2]`, `.[Null:2]`, `.[1:null]`, `.[(null):2]`, a computed `.[(.[5]):2]` and `null as $n | .[$n:2]` all raise `strconv.ParseInt: parsing "null": invalid syntax` (or the spelling it was given, `"~"`, `"Null"`), for a read, `=`, `|=` and `del` alike, and neither `?` nor `//` suppresses it.
+`succinctly yq` read such a bound as absent, as jq does, and now raises its usual `Array/string slice indices must be integers`; `succinctly jq` still reads it as absent.
+One case still differs: yq parses the *text* of a scalar tagged `!!null` explicitly, so over `[1, 2, 3, !!null 1]` `.[(.[3]):2]` is `[2]` there, where succinctly sees a `null` and refuses it (it answered `[1,2]` before).
 
 A computed integral float is accepted only while yq renders it as plain digits: Go's shortest
 `%g` switches to exponent form at a magnitude of `1e6` (#3970), so `.[(1.0*999999):]` slices
