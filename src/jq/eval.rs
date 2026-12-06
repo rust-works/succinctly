@@ -42009,10 +42009,31 @@ pub(crate) fn owned_bound_to_i64_for<S: EvalSemantics>(
     v: &OwnedValue,
     round: fn(f64) -> f64,
 ) -> ComputedSliceBound {
-    if S::TAG == EvalTag::Yq && yq_slice_bound_not_integral(v) {
-        return Err(EvalError::slice_indices_not_integers());
+    if S::TAG == EvalTag::Yq {
+        if let OwnedValue::String(text) = v {
+            return owned_bound_to_slice_bound(&yq_string_slice_bound(text)?, round);
+        }
+        if yq_slice_bound_not_integral(v) {
+            return Err(EvalError::slice_indices_not_integers());
+        }
     }
     owned_bound_to_slice_bound(v, round)
+}
+
+/// A string slice bound in yq mode (#8444): the integer yq's `parseInt` reads from its text, or the
+/// refusal of a string it cannot read.
+///
+/// yq hands every bound's scalar text to `parseInt` whatever its tag (`getSliceNumber`,
+/// `pkg/yqlib/operator_slice.go`), so `.["1":]`, `"1" as $i | .[$i:]`, `"-1"`, `"0x1"`, `"1_0"`
+/// and a `!!str 1` node slice as `1`, `-1`, `1` and `10` would, on an array or a string, for a
+/// read, `=` and `del` alike (yq v4.53.3). Text `parseInt` refuses (`"1.5"`, `"x"`, `""`, `" 1"`)
+/// raises; yq's own words are `strconv.ParseInt: parsing "x": invalid syntax`, and this raises the
+/// `Array/string slice indices must be integers` every other refused bound raises here, as
+/// `docs/compliance/yq/limitations.md` records. jq mode refuses every string bound.
+fn yq_string_slice_bound(text: &str) -> Result<OwnedValue, EvalError> {
+    yq_parse_int64(text)
+        .map(OwnedValue::Int)
+        .ok_or_else(EvalError::slice_indices_not_integers)
 }
 
 /// Whether a computed float is text `strconv.ParseInt` refuses: not finite, fractional, or of the
@@ -85391,6 +85412,10 @@ fn drive_slice_bound<S: EvalSemantics>(
         }
         let mut resolved = vec_with_capacity(values.len());
         for raw in values {
+            let raw = match raw {
+                OwnedValue::String(text) => yq_string_slice_bound(&text)?,
+                raw => raw,
+            };
             if yq_slice_bound_not_integral(&raw) {
                 return Err(EvalError::slice_indices_not_integers().into());
             }
