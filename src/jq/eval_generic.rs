@@ -15785,7 +15785,7 @@ fn eval_with_cursor_unscoped<S: EvalSemantics, C: DocumentCursor>(
     if S::TAG == EvalTag::Jq {
         let _handed = super::path_mode::handed_scope();
         match super::path_mode::route(expr) {
-            Route::Interpreter => return machine_over_collect(expr, cursor),
+            Route::Interpreter => return machine_over_collect::<S, C>(expr, cursor),
             Route::Refused(e) => return GenericResult::Error(e),
             Route::Shipped => {}
         }
@@ -16172,8 +16172,9 @@ mod doc_memo {
 }
 
 /// The document of a cursor, as the call machine reads one through its index (#7977 step 9):
-/// every read of a node is this module's own, jq mode's, as on the shipped route.
-struct CursorDocument<C: DocumentCursor, S: EvalSemantics = JqSemantics> {
+/// every read of a node is this module's own, in mode `S`, as on the shipped route -- jq mode's
+/// for [`machine_over`], the caller's for [`machine_over_yq`] (#7977 step 10).
+struct CursorDocument<C: DocumentCursor, S: EvalSemantics> {
     /// The mode whose shipped evaluator reads the document's nodes (#7977 step 10).
     mode: core::marker::PhantomData<S>,
     /// The node the run starts at; any cursor of the document would do to find a node by its id.
@@ -16978,13 +16979,22 @@ fn a_walk_through_the_nodes_stays_on_the_index_8299() {
 ///
 /// `Err` with the outputs it handed on when the machine gave the document back to the shipped
 /// route (#8314, [`super::path_mode::HandedBack`]): the caller runs the shipped route over it.
-fn machine_over<C: DocumentCursor>(
+///
+/// `S` is the caller's mode, and only jq mode reaches here: every caller tests `S::TAG` first.
+/// Naming `JqSemantics` instead made a yq-mode caller's branch that never runs instantiate jq
+/// mode's evaluator over its document type, a whole copy of it in an unoptimized build (#8072).
+fn machine_over<S: EvalSemantics, C: DocumentCursor>(
     expr: &Expr,
     cursor: C,
     on_value: &mut dyn FnMut(GenericResult<C::Value>) -> bool,
 ) -> Result<Option<Control>, usize> {
+    debug_assert_eq!(
+        S::TAG,
+        EvalTag::Jq,
+        "a yq-mode program runs on machine_over_yq"
+    );
     // #3702's slot scans are opened by a run over the document itself (`DocNodes::begin`).
-    let doc = CursorDocument::<_, JqSemantics>::new(cursor);
+    let doc = CursorDocument::<C, S>::new(cursor);
     super::path_mode::run_program_over(expr, &doc, &mut |v| match v {
         DocVal::Owned(v) => on_value(GenericResult::Owned(v)),
         DocVal::Node(node) => match doc.cursor(node) {
@@ -17035,17 +17045,26 @@ fn machine_over_yq<S: EvalSemantics, C: DocumentCursor>(
 ///
 /// A run the machine gave back (#8314) is the shipped route's, as a program the machine does not
 /// take runs.
-pub(crate) fn machine_over_collect<C: DocumentCursor>(
+///
+/// jq mode only, as [`machine_over`]: `S` is the caller's mode so that a yq-mode caller's branch
+/// that never runs names no jq-mode code (#8072), and a yq-mode program runs on
+/// [`machine_over_yq`].
+pub(crate) fn machine_over_collect<S: EvalSemantics, C: DocumentCursor>(
     expr: &Expr,
     cursor: C,
 ) -> GenericResult<C::Value> {
+    debug_assert_eq!(
+        S::TAG,
+        EvalTag::Jq,
+        "a yq-mode program runs on machine_over_yq"
+    );
     let mut outputs: Vec<GenericResult<C::Value>> = Vec::new();
-    match machine_over(expr, cursor, &mut |v| {
+    match machine_over::<S, C>(expr, cursor, &mut |v| {
         outputs.push(v);
         true
     }) {
-        Ok(control) => collect_machine_outputs::<JqSemantics, _>(outputs, control),
-        Err(_) => eval_with_cursor_shipped::<JqSemantics, C>(expr, cursor),
+        Ok(control) => collect_machine_outputs::<S, _>(outputs, control),
+        Err(_) => eval_with_cursor_shipped::<S, C>(expr, cursor),
     }
 }
 
@@ -17368,7 +17387,7 @@ fn eval_each_with_cursor_unscoped<S: EvalSemantics, C: DocumentCursor>(
             Route::Interpreter => {
                 // A run the machine gave back (#8314) is the shipped route's from the start, its
                 // first outputs, which the machine handed on already, skipped.
-                let mut skip = match machine_over(expr, cursor, on_value) {
+                let mut skip = match machine_over::<S, C>(expr, cursor, on_value) {
                     Ok(control) => return control,
                     Err(handed) => handed,
                 };

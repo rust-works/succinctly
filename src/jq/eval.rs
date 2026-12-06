@@ -43499,9 +43499,9 @@ fn eval_full_routed<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         if matches!(route, super::path_mode::Route::Interpreter)
             && super::path_mode::machine_handed(expr)
         {
-            return match generic_to_query_result::<W, S>(super::eval_generic::machine_over_collect(
-                expr, cursor,
-            )) {
+            return match generic_to_query_result::<W, S>(
+                super::eval_generic::machine_over_collect::<S, _>(expr, cursor),
+            ) {
                 QueryResult::OneCursor(c) => QueryResult::One(c.value()),
                 other => other,
             };
