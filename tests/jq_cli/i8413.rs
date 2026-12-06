@@ -13,6 +13,9 @@
 //!   It is now a window on the value's storage, as jq's `jv_array_slice` makes one.
 //!   Two windows at different offsets stay apart, so #7459's recorded content comparison holds
 //!   (`tests/jq_cli/i7459.rs`).
+//! - **A slice of such a slice** (`.[0:2][0:1]`, #8425) was copied out of the first one's range
+//!   by the fused slice-of-slice read. It is now a window at the composed offset, as jq's
+//!   `jvp_array_slice` adds the offsets.
 //!
 //! Each row runs on the call machine, on the plain route and on the shipped evaluators
 //! ([`check`]). Every expected answer was captured from `/usr/bin/jq` (1.7.1, macOS arm64).
@@ -151,6 +154,90 @@ fn two_slices_of_one_window_are_one_value_8413() -> Result<()> {
             "",
             0,
         ),
+    ];
+    check(rows)
+}
+
+fn row<'a>(program: &'a str, out: &'a str) -> Row<'a> {
+    (program, "", out, "", 0)
+}
+
+/// #8425: a slice of a slice of a value the program built is a window at the composed offset,
+/// however the two are spelled; past 65,536 elements into the storage both copy.
+#[test]
+fn a_slice_of_a_slice_is_a_window_at_the_composed_offset_8425() -> Result<()> {
+    let rows: &[Row<'_>] = &[
+        row("[nan,1,2] | .[0:2][0:1] == .[0:2][0:1]", "true\n"),
+        row("[nan,1,2] | .[0:2][0:1] == .[0:1]", "true\n"),
+        row(
+            "[1,nan,2] | (.[1:3] | .[0:1]) == (.[1:3] | .[0:1])",
+            "true\n",
+        ),
+        row(
+            "[1,nan,2] | [.[1:3][0:1], .[1:3][0:1]] | unique | length",
+            "1\n",
+        ),
+        row("[nan,1,2] | .[0:2][0:1][0:1] == .[0:1]", "true\n"),
+        row("[nan,1,2] | .[0:3][0:2] == .[0:2]", "true\n"),
+        row("[nan,1,2] | .[0:2][0:1] as $a | .[0:1] == $a", "true\n"),
+        row("[nan,1,2] | 0 as $i | .[$i:2][0:1] == .[0:1]", "true\n"),
+        row("[nan,1,2] | 0 as $i | .[0:2][$i:1] == .[0:1]", "true\n"),
+        // The composed offset reaches 65,536 only through the second slice: jq copies that one.
+        row(
+            "[range(65537) | nan] | .[65535:65537][1:2] == .[65536:65537]",
+            "false\n",
+        ),
+        row(
+            "[range(65537) | nan] | .[65535:65537][0:1] == .[65535:65536]",
+            "true\n",
+        ),
+    ];
+    check(rows)
+}
+
+/// A write after a slice was taken leaves the held slice where it was: the write copies the
+/// storage (a second handle holds it), so the slice no longer names a window of the result.
+#[test]
+fn a_write_after_a_window_leaves_the_held_slice_apart_8413() -> Result<()> {
+    let rows: &[Row<'_>] = &[
+        row(
+            "[nan,1] | .[0:1] as $s | (.[0] = 5) | [., $s, ($s == .[0:1])]",
+            "[[5,1],[null],false]\n",
+        ),
+        row(
+            "[nan,1] | .[0:1] as $s | (.[0:1] |= .) | $s == .[0:1]",
+            "false\n",
+        ),
+        row(
+            "[nan,1] | .[0:1] as $s | del(.[1]) | .[0:1] == $s",
+            "false\n",
+        ),
+        row(
+            "[nan] as $t | [$t, ($t|.[0] |= .)] | unique | length",
+            "2\n",
+        ),
+    ];
+    check(rows)
+}
+
+/// A window handed through a constructor, `first`, `limit`, a destructuring or a rebinding is
+/// still the one window.
+#[test]
+fn a_window_through_a_constructor_or_binding_is_one_value_8413() -> Result<()> {
+    let rows: &[Row<'_>] = &[
+        row("[nan,1] | first([.[0:1], .[0:1]]) | .[0]==.[1]", "true\n"),
+        row(
+            "[nan,1] | [limit(1; [.[0:1], .[0:1]])] | .[0] | .[0]==.[1]",
+            "true\n",
+        ),
+        row("[nan,1] | [[.[0:1], .[0:1]] | .[]] | .[0]==.[1]", "true\n"),
+        row("[nan,1] | [.[0:1], .[0:1]] as [$x,$y] | $x==$y", "true\n"),
+        row(
+            "[nan,1] | . as $a | [.[0:1], ($a | .[0:1])] | .[0]==.[1]",
+            "true\n",
+        ),
+        row("[nan] | [., .] | group_by(.) | length", "1\n"),
+        row("[nan] | [., .] | unique | length", "1\n"),
     ];
     check(rows)
 }

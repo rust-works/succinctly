@@ -5549,13 +5549,15 @@ fn eval_single<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                         let range = literal_array_slice_range(source.len(), *start, *end);
                         let window = source.slice(range);
                         // Provenance's own check, over the range alone (the whole array per slice
-                        // made a loop of slices quadratic in a debug build).
+                        // made a loop of slices quadratic in a debug build). Its reads are left out
+                        // of the element index's test counts, which pin the shipped route's work.
                         #[cfg(debug_assertions)]
                         {
-                            let fresh = super::eval_generic::to_owned_array_slice::<
-                                S,
-                                StandardJson<'_, W>,
-                            >(&elements, *start, *end, true);
+                            let fresh = array_index::memo::uncounted(|| {
+                                super::eval_generic::to_owned_array_slice::<S, StandardJson<'_, W>>(
+                                    &elements, *start, *end, true,
+                                )
+                            });
                             debug_assert!(
                                 fresh.as_ref().is_ok_and(|fresh| {
                                     fresh.len() == window.len()
@@ -13735,8 +13737,30 @@ fn eval_pipe_fused_slice_read<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     exprs: &[Expr],
     value: &StandardJson<'a, W>,
 ) -> Option<OwnedValue> {
+    if slices_a_bridged_window::<S, W>(exprs, value) {
+        return None;
+    }
     super::eval_generic::fused_slice_pipe_head::<S, StandardJson<'a, W>>(exprs, value.clone(), None)
         .map(|(owned, _)| owned)
+}
+
+/// Whether the fused head must decline a slice of a slice (`E[a:b][c:d]`) because its target is an
+/// array the reindex bridge wrote from a value (#8425). The fused head copies the second slice's
+/// elements out of the first one's range, which jq never does: its slice of a slice is a window on
+/// the same storage at the composed offset, so `[nan,1,2] | .[0:2][0:1] == .[0:1]` is `true` there
+/// (`jv_equal` compares handles first) and was `false` here. Declined, the ordinary route slices
+/// the value's storage (#8413's window) and then that window (`ArrayVec::slice` composes the
+/// offsets, as `jvp_array_slice` adds them). One definition for both pipe drivers' heads.
+fn slices_a_bridged_window<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
+    exprs: &[Expr],
+    value: &StandardJson<'_, W>,
+) -> bool {
+    S::TAG == EvalTag::Jq
+        && matches!(exprs.get(1), Some(Expr::Slice { .. }))
+        && matches!(
+            bridge_source_for_value::<S, W>(value),
+            Some(OwnedValue::Array(_))
+        )
 }
 
 /// [`eval_each_pipe`]'s fused head (#6692): the slice stage and the read after it answered from the
@@ -13753,6 +13777,9 @@ fn eval_each_fused_slice_read<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     optional: bool,
     sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
 ) -> Option<Flow> {
+    if slices_a_bridged_window::<S, W>(exprs, value) {
+        return None;
+    }
     let (owned, rest) = super::eval_generic::fused_slice_pipe_head::<S, StandardJson<'a, W>>(
         exprs,
         value.clone(),
@@ -124257,9 +124284,9 @@ mod tests {
             assert!(matches!(flow, Flow::Exhausted), "{filter}");
             assert_eq!(out, expected, "{filter}");
             let (builds, hits) = memo::work();
-            // A debug build checks each window against its range read afresh, by index, so there
-            // the slicing loops read the index as the indexed ones do.
-            if !indexed && !cfg!(debug_assertions) {
+            // A debug build also checks each window against its range read afresh, by index, but
+            // outside these counts (`memo::uncounted`), so this holds in both profiles.
+            if !indexed {
                 assert_eq!(
                     (builds - before.0, hits - before.1),
                     (0, 0),

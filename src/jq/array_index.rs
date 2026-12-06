@@ -947,6 +947,19 @@ pub(crate) mod memo {
         WORK.with(Cell::get)
     }
 
+    /// `f`'s index work, left out of the counts `work` reports: for a debug-only check that reads
+    /// what the shipped route does not (#8413's range check of a bridged slice's window), so a test
+    /// pins the shipped route's work in both profiles. Outside the tests, `f()`.
+    #[inline(always)]
+    pub(crate) fn uncounted<R>(f: impl FnOnce() -> R) -> R {
+        #[cfg(test)]
+        let counted = WORK.with(Cell::get);
+        let result = f();
+        #[cfg(test)]
+        WORK.with(|w| w.set(counted));
+        result
+    }
+
     #[inline(always)]
     fn note_build() {
         #[cfg(test)]
@@ -1346,6 +1359,10 @@ pub(crate) mod memo {
     }
 
     pub(crate) fn note_wide<E: DocumentElements>(_elements: &E, _len: usize) {}
+
+    pub(crate) fn uncounted<R>(f: impl FnOnce() -> R) -> R {
+        f()
+    }
 }
 
 #[cfg(test)]
