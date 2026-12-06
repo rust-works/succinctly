@@ -5720,6 +5720,12 @@ yq has no absent bound to read it as: `.[null:2]`, `.[~:2]`, `.[Null:2]`, `.[1:n
 `succinctly yq` read such a bound as absent, as jq does, and now raises its usual `Array/string slice indices must be integers`; `succinctly jq` still reads it as absent.
 One case still differs: yq parses the *text* of a scalar tagged `!!null` explicitly, so over `[1, 2, 3, !!null 1]` `.[(.[3]):2]` is `[2]` there, where succinctly sees a `null` and refuses it (it answered `[1,2]` before).
 
+A *string* bound is not refused for being a string ([#8444](https://github.com/rust-works/succinctly/issues/8444)).
+yq parses its text like any other bound's, with its own `parseInt` (every `_` dropped, then a `0x`/`0X` or `0o` prefix, a sign, decimal digits), so `.["1":]`, `.["-1":]`, `.["0x1":]`, `"1" as $i | .[$i:]` and a `!!str 1` or quoted `"1"` node slice as the integer, on an array or a string, for a read, `=`, `|=` and `del` alike.
+`succinctly yq` refused every string bound, and now reads one the same way (`tests/yq_cli/i8444.rs`).
+Text `parseInt` refuses (`"1.5"`, `"1.0"`, `"x"`, `""`, `" 1"`, `"0b1"`, `"-0x1"`, past `i64`) still raises the usual `Array/string slice indices must be integers`, where yq's words are `strconv.ParseInt: parsing "x": invalid syntax` or `value out of range`.
+`succinctly jq` refuses every string bound, as jq does.
+
 A computed integral float is accepted only while yq renders it as plain digits: Go's shortest
 `%g` switches to exponent form at a magnitude of `1e6` (#3970), so `.[(1.0*999999):]` slices
 and `.[(1.0*1000000):]` raises `strconv.ParseInt: parsing "1e+06": invalid syntax` (past `i64`
