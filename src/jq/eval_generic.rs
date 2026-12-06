@@ -2792,7 +2792,7 @@ fn swallowed_path_leaf<S: EvalSemantics, V: DocumentValue>(
                 Some(Ok(()))
             }
         }
-        PathNode::Owned(value)
+        PathNode::Owned(value, _)
             if if iterates {
                 crate::jq::eval::is_owned_scalar(value)
             } else {
@@ -2801,7 +2801,7 @@ fn swallowed_path_leaf<S: EvalSemantics, V: DocumentValue>(
         {
             Some(Ok(()))
         }
-        PathNode::Owned(_) | PathNode::Absent => None,
+        PathNode::Owned(..) | PathNode::Absent => None,
     }
 }
 
@@ -23574,7 +23574,7 @@ fn each_recurse_cursor_generic<S: EvalSemantics, V: DocumentValue>(
             &mut |_, child, _| {
                 match child {
                     PathNode::At(c) => pending.push(c),
-                    PathNode::Absent | PathNode::Owned(_) => unreachable!("live children only"), // patchcov: coverage tolerate-line reason="unreachable: a step from a live node emits only live children (#3023)"
+                    PathNode::Absent | PathNode::Owned(..) => unreachable!("live children only"), // patchcov: coverage tolerate-line reason="unreachable: a step from a live node emits only live children (#3023)"
                 }
                 Demand::Continue
             },
@@ -38272,7 +38272,13 @@ enum PathNode<V: DocumentValue> {
     /// navigation inside it descends the owned value with the same component
     /// rules the owned identity pipe applies ([`owned_nav_children`]), and
     /// `parent` climbs back through the ancestors as for any other node.
-    Owned(Rc<OwnedValue>),
+    ///
+    /// The second field is set for a yq slice of a document sequence (#8444): the element nodes
+    /// the slice holds, in order. yq's slice is a new sequence whose members are the original
+    /// nodes, so a step into it (`.[k]`, `.[]`, a further slice) stands at the original node,
+    /// whose comments, position, anchor, alias, tag and style it reads, under the slice's own
+    /// index ([`slice_member_child`]). Every other use reads the value, as for any owned node.
+    Owned(Rc<OwnedValue>, Option<Rc<[V::Cursor]>>),
 }
 
 impl<V: DocumentValue> Clone for PathNode<V> {
@@ -38280,7 +38286,7 @@ impl<V: DocumentValue> Clone for PathNode<V> {
         match self {
             Self::At(c) => Self::At(*c),
             Self::Absent => Self::Absent,
-            Self::Owned(v) => Self::Owned(Rc::clone(v)),
+            Self::Owned(v, members) => Self::Owned(Rc::clone(v), members.clone()),
         }
     }
 }
@@ -38295,7 +38301,7 @@ fn path_node_type_name<V: DocumentValue>(node: &PathNode<V>) -> &'static str {
             tagged_type_name(&v, Some(*c))
         }
         PathNode::Absent => "null",
-        PathNode::Owned(v) => v.type_name(),
+        PathNode::Owned(v, _) => v.type_name(),
     }
 }
 
@@ -38936,7 +38942,7 @@ fn path_field_step_generic<S: EvalSemantics, V: DocumentValue, T: StepTrail<V>>(
     let mut located = None;
     let next = match node {
         PathNode::Absent => PathNode::Absent,
-        PathNode::Owned(_) => unreachable!("owned nodes step through path_step_owned"), // patchcov: coverage tolerate-line reason="unreachable: both step dispatchers route owned nodes to path_step_owned before calling this cursor helper (#3022)"
+        PathNode::Owned(..) => unreachable!("owned nodes step through path_step_owned"), // patchcov: coverage tolerate-line reason="unreachable: both step dispatchers route owned nodes to path_step_owned before calling this cursor helper (#3022)"
         PathNode::At(c) => {
             let v = c.value();
             if cursor_is_null(&v, Some(c)) {
@@ -39015,7 +39021,7 @@ fn path_index_step_generic<S: EvalSemantics, V: DocumentValue, T: StepTrail<V>>(
     let mut component = index_component_value(idx, key);
     let next = match node {
         PathNode::Absent => PathNode::Absent,
-        PathNode::Owned(_) => unreachable!("owned nodes step through path_step_owned"), // patchcov: coverage tolerate-line reason="unreachable: both step dispatchers route owned nodes to path_step_owned before calling this cursor helper (#3022)"
+        PathNode::Owned(..) => unreachable!("owned nodes step through path_step_owned"), // patchcov: coverage tolerate-line reason="unreachable: both step dispatchers route owned nodes to path_step_owned before calling this cursor helper (#3022)"
         PathNode::At(c) => {
             let v = c.value();
             if cursor_is_null(&v, Some(c)) {
@@ -39117,7 +39123,7 @@ fn path_iterate_step_generic<S: EvalSemantics, V: DocumentValue, T: StepTrail<V>
             EvalTag::Jq,
             &OwnedValue::Null,
         )),
-        PathNode::Owned(_) => unreachable!("owned nodes step through path_step_owned"), // patchcov: coverage tolerate-line reason="unreachable: both step dispatchers route owned nodes to path_step_owned before calling this cursor helper (#3022)"
+        PathNode::Owned(..) => unreachable!("owned nodes step through path_step_owned"), // patchcov: coverage tolerate-line reason="unreachable: both step dispatchers route owned nodes to path_step_owned before calling this cursor helper (#3022)"
         PathNode::At(c) => {
             let v = c.value();
             // #5000: yq's `..` walks a mapping's own `Content` -- the entries it
@@ -39274,7 +39280,7 @@ fn path_step_each_generic<S: EvalSemantics, V: DocumentValue, T: StepTrail<V>>(
     // An owned node has no cursor to navigate, so it keeps its own walk;
     // that one is bounded by the owned value already in memory, and
     // collecting it changes no asymptotics.
-    if let PathNode::Owned(v) = node {
+    if let PathNode::Owned(v, _) = node {
         let mut out = Vec::new();
         path_step_owned::<S, V, T>(expr, node, v, path, &mut out)?;
         for (trail, child) in out {
@@ -39318,7 +39324,7 @@ fn path_step_generic<S: EvalSemantics, V: DocumentValue, T: StepTrail<V>>(
     // A slice's result is such a node (#6265), so the cursor arms below never
     // see one.
     if let (
-        PathNode::Owned(v),
+        PathNode::Owned(v, _),
         Expr::Field(_) | Expr::Index { .. } | Expr::Iterate | Expr::Slice { .. },
     ) = (node, expr)
     {
@@ -39344,7 +39350,7 @@ fn path_step_generic<S: EvalSemantics, V: DocumentValue, T: StepTrail<V>>(
             let child = match node {
                 PathNode::At(cursor) => path_slice_child::<S, V>(expr, *cursor)?,
                 // An absent node is `null`, whose slice is `null`; an owned one stepped above.
-                PathNode::Absent | PathNode::Owned(_) => PathNode::Absent,
+                PathNode::Absent | PathNode::Owned(..) => PathNode::Absent,
             };
             let component =
                 slice_component_value(*start, start_key.as_ref(), *end, end_key.as_ref());
@@ -39430,9 +39436,9 @@ fn path_slice_child<S: EvalSemantics, V: DocumentValue>(
         GenericResult::OneCursor(child) => Ok(PathNode::At(child)),
         // Before `into_owned`, which reads a failed result as no value at all.
         GenericResult::Error(e) | GenericResult::Partial(_, Control::Error(e)) => Err(e),
-        result => Ok(result
-            .into_owned::<S>()?
-            .map_or(PathNode::Absent, |value| PathNode::Owned(Rc::new(value)))),
+        result => Ok(result.into_owned::<S>()?.map_or(PathNode::Absent, |value| {
+            PathNode::Owned(Rc::new(value), None)
+        })),
     }
 }
 
@@ -39574,12 +39580,22 @@ fn path_step_owned<S: EvalSemantics, V: DocumentValue, T: StepTrail<V>>(
     out: &mut Vec<(T, PathNode<V>)>,
 ) -> Result<(), EvalError> {
     let (children, control) = owned_nav_children::<S>(expr, value, false);
+    let members = match node {
+        PathNode::Owned(_, members) => members.as_ref(),
+        PathNode::At(_) | PathNode::Absent => None,
+    };
     for (component, child) in children {
+        let child = match members {
+            Some(members) => {
+                slice_member_child::<V>(expr, value, members, component.as_ref(), child)
+            }
+            None => PathNode::Owned(Rc::new(child), None),
+        };
         let next_path = match component {
             Some(component) => path.extend_from(component, node),
             None => path.clone(),
         };
-        out.push((next_path, PathNode::Owned(Rc::new(child))));
+        out.push((next_path, child));
     }
     match control {
         None => Ok(()),
@@ -39588,6 +39604,89 @@ fn path_step_owned<S: EvalSemantics, V: DocumentValue, T: StepTrail<V>>(
             unreachable!("literal navigation over an owned value cannot break or halt: {other:?}")
         }
     }
+}
+
+/// The node a step into a yq slice stands at (#8444): the slice's member under the index the step
+/// named, which is the original element node, or a further slice's members for a slice of the
+/// slice. yq's slice is a new sequence holding the original nodes, so a member keeps its comments,
+/// position, anchor, alias, tag and style, and only its key is the slice's (the trail, which the
+/// caller re-keys). Anything else -- a missing index, a key, a slice of a scalar -- is the owned
+/// value, as for any owned node.
+fn slice_member_child<V: DocumentValue>(
+    expr: &Expr,
+    slice: &OwnedValue,
+    members: &Rc<[V::Cursor]>,
+    component: Option<&OwnedValue>,
+    child: OwnedValue,
+) -> PathNode<V> {
+    let len = slice.as_array().map(<[OwnedValue]>::len);
+    if len != Some(members.len()) {
+        return PathNode::Owned(Rc::new(child), None);
+    }
+    match (expr, component) {
+        (Expr::Index { .. } | Expr::Iterate, Some(OwnedValue::Int(i))) => {
+            match usize::try_from(*i).ok().and_then(|i| members.get(i)) {
+                Some(member) => PathNode::At(*member),
+                None => PathNode::Owned(Rc::new(child), None),
+            }
+        }
+        (Expr::Slice { start, end, .. }, None) => {
+            let range = crate::jq::slice::literal_slice_range(*start, *end, members.len());
+            let sub = slice_members::<V>(members, range, &child);
+            PathNode::Owned(Rc::new(child), sub)
+        }
+        _ => PathNode::Owned(Rc::new(child), None),
+    }
+}
+
+/// The element nodes a yq slice of `node` reads from (#8444): a document sequence's elements, or
+/// the members of a slice it is itself a slice of. `None` in jq mode, whose slice is a value, and
+/// for anything that is not a sequence.
+fn slice_source_members<S: EvalSemantics, V: DocumentValue>(
+    node: &PathNode<V>,
+) -> Option<Rc<[V::Cursor]>> {
+    if S::TAG != EvalTag::Yq {
+        return None;
+    }
+    match node {
+        // yq's slice of an alias node is empty, not the anchor's elements, so an alias holds no
+        // members to hand out.
+        PathNode::At(c) if c.is_alias() => None,
+        PathNode::At(c) => {
+            let elements = c.value().as_array()?;
+            elements.collect_cursors_checked().ok().map(Rc::from)
+        }
+        PathNode::Owned(_, members) => members.clone(),
+        PathNode::Absent => None,
+    }
+}
+
+/// Whether `pos` stands at a member of a yq slice or below one (#8444): its node is the original
+/// element's cursor (or a node inside it), but its position is under the slice, which only the
+/// trail holds. Climbing from the cursor would answer the element's own place in the document
+/// (`.a[1:] | .[0] | key` is `0` in yq, where the element's own index is `1`).
+fn path_context_at_slice_member<S: EvalSemantics, V: DocumentValue>(
+    pos: &PathContextPos<V>,
+) -> bool {
+    S::TAG == EvalTag::Yq
+        && matches!(pos.node, PathNode::At(_))
+        && pos
+            .trail
+            .links()
+            .any(|link| matches!(link.from, PathNode::Owned(_, Some(_))))
+}
+
+/// The members of the slice `child`, which took `range` of `source`'s elements (#8444). `None`
+/// where `child` is not the sequence of exactly those elements (a slice of a string, or bounds the
+/// evaluator resolved differently), which leaves the slice a plain owned value.
+fn slice_members<V: DocumentValue>(
+    source: &Rc<[V::Cursor]>,
+    range: core::ops::Range<usize>,
+    child: &OwnedValue,
+) -> Option<Rc<[V::Cursor]>> {
+    let items = child.as_array()?;
+    let members = source.get(range)?;
+    (members.len() == items.len()).then(|| Rc::from(members))
 }
 
 /// The children one literal navigation step (`.a`, `.[i]`, `.[]`, `.[s:e]`)
@@ -40052,7 +40151,7 @@ fn path_context_emit_node<V: DocumentValue>(node: &PathNode<V>) -> GenericItem<V
     match node {
         PathNode::At(c) => GenericItem::OneCursor(*c),
         PathNode::Absent => GenericItem::Owned(OwnedValue::Null),
-        PathNode::Owned(v) => GenericItem::Owned((**v).clone()),
+        PathNode::Owned(v, _) => GenericItem::Owned((**v).clone()),
     }
 }
 
@@ -40308,14 +40407,14 @@ fn path_context_step_generic<S: EvalSemantics, V: DocumentValue>(
             // document is all `bind_origin_cursor` reads from its anchor.
             let live = |n: &PathNode<V>| match n {
                 PathNode::At(c) => Some(*c),
-                PathNode::Absent | PathNode::Owned(_) => None,
+                PathNode::Absent | PathNode::Owned(..) => None,
             };
             let anchor =
                 live(&pos.node).or_else(|| pos.trail.links().find_map(|link| live(&link.from)));
             match anchor.and_then(|a| bind_origin_cursor(&var.node, &a)) {
                 Some(c) => out.push(path_context_root_for::<S, V>(c)?),
                 None => out.push(PathContextPos {
-                    node: PathNode::Owned(Rc::new(var.value.clone())),
+                    node: PathNode::Owned(Rc::new(var.value.clone()), None),
                     trail: PathContextTrail::root(),
                     at_key: false,
                 }),
@@ -40668,7 +40767,7 @@ fn path_context_step_generic<S: EvalSemantics, V: DocumentValue>(
             let (values, control) = path_context_component_values::<S, V>(expr, pos);
             for v in values {
                 out.push(PathContextPos {
-                    node: PathNode::Owned(Rc::new(v)),
+                    node: PathNode::Owned(Rc::new(v), None),
                     trail: pos.trail.clone(),
                     at_key: false,
                 });
@@ -40699,23 +40798,36 @@ fn path_context_step_owned_nav<S: EvalSemantics, V: DocumentValue>(
     let value: Rc<OwnedValue> = match &pos.node {
         PathNode::At(c) => Rc::new(to_owned_cursor::<S, _>(c).map_err(Control::Error)?),
         PathNode::Absent => Rc::new(OwnedValue::Null),
-        PathNode::Owned(v) => Rc::clone(v),
+        PathNode::Owned(v, _) => Rc::clone(v),
     };
     let (children, control) = owned_nav_children::<S>(expr, &value, false);
-    path_context_push_owned_children(pos, children, out);
+    let source = match expr {
+        Expr::Slice { .. } => slice_source_members::<S, V>(&pos.node),
+        _ => None,
+    };
+    path_context_push_owned_children(pos, children, out, |child| {
+        let (Some(source), Expr::Slice { start, end, .. }) = (&source, expr) else {
+            return None;
+        };
+        let range = crate::jq::slice::literal_slice_range(*start, *end, source.len());
+        slice_members::<V>(source, range, child)
+    });
     control.map_or(Ok(()), Err)
 }
 
 /// Push the owned children of `pos` as positions: a child reached by a
 /// component stands one level below `pos`, a child that kept the position
-/// (yq's slice) stands where `pos` stood, with the same ancestors.
+/// (yq's slice) stands where `pos` stood, with the same ancestors. `members`
+/// names the element nodes a yq slice child holds (#8444).
 fn path_context_push_owned_children<V: DocumentValue>(
     pos: &PathContextPos<V>,
     children: Vec<(Option<OwnedValue>, OwnedValue)>,
     out: &mut Vec<PathContextPos<V>>,
+    members: impl Fn(&OwnedValue) -> Option<Rc<[V::Cursor]>>,
 ) {
     for (component, child) in children {
-        let node = PathNode::Owned(Rc::new(child));
+        let child_members = members(&child);
+        let node = PathNode::Owned(Rc::new(child), child_members);
         match component {
             Some(component) => out.push(PathContextPos {
                 node,
@@ -40799,6 +40911,25 @@ fn path_context_component_each_bound<S: EvalSemantics, V: DocumentValue>(
             Demand::Stop => Flow::Stopped { pending: None },
         },
     }
+}
+
+/// The element range a computed slice with these bound values takes of `len` elements (#8444),
+/// read, rounded and folded as the evaluator does in this mode; `None` for a bound the slice
+/// itself refuses.
+fn computed_slice_range<S: EvalSemantics>(
+    start: Option<&OwnedValue>,
+    end: Option<&OwnedValue>,
+    len: usize,
+) -> Option<core::ops::Range<usize>> {
+    let bound = |v: Option<&OwnedValue>, round: fn(f64) -> f64| match v {
+        Some(v) => crate::jq::eval::owned_bound_to_i64_for::<S>(v, round).ok(),
+        None => Some(None),
+    };
+    let (start, end) =
+        crate::jq::slice::fold_bounds(bound(start, f64::floor)?, bound(end, f64::ceil)?, || {
+            Some(len)
+        });
+    Some(crate::jq::slice::literal_slice_range(start, end, len))
 }
 
 fn path_context_step_computed_slice<S: EvalSemantics, V: DocumentValue>(
@@ -40900,14 +41031,24 @@ fn path_context_step_computed_slice<S: EvalSemantics, V: DocumentValue>(
                         Err(e) => return walk_error.stop(Control::Error(e)),
                     },
                     PathNode::Absent => Rc::new(OwnedValue::Null),
-                    PathNode::Owned(v) => Rc::clone(v),
+                    PathNode::Owned(v, _) => Rc::clone(v),
                 };
                 let (values, control) =
                     owned_identity_values::<S>(&slice, &value, false, &RootWitness::Owned);
+                let source = slice_source_members::<S, V>(&tpos.node);
                 path_context_push_owned_children(
                     tpos,
                     values.into_iter().map(|v| (component.clone(), v)).collect(),
                     out,
+                    |child| {
+                        let source = source.as_ref()?;
+                        let range = computed_slice_range::<S>(
+                            start.map(|_| &s),
+                            end.map(|_| &e),
+                            source.len(),
+                        )?;
+                        slice_members::<V>(source, range, child)
+                    },
                 );
                 if let Some(control) = control {
                     return walk_error.stop(control);
@@ -41316,7 +41457,7 @@ fn path_context_getpath_walk_one<S: EvalSemantics, V: DocumentValue>(
                             Rc::new(to_owned_cursor::<S, _>(c).map_err(Control::Error)?)
                         }
                         PathNode::Absent => Rc::new(OwnedValue::Null),
-                        PathNode::Owned(v) => Rc::clone(v),
+                        PathNode::Owned(v, _) => Rc::clone(v),
                     };
                     let segment = Expr::Builtin(Builtin::GetPath(Box::new(Expr::tracked_value(
                         OwnedValue::array_from(vec![component.clone()]),
@@ -41330,6 +41471,7 @@ fn path_context_getpath_walk_one<S: EvalSemantics, V: DocumentValue>(
                             .map(|v| (Some(component.clone()), v))
                             .collect(),
                         &mut next,
+                        |_| None,
                     );
                     if let Some(control) = control {
                         return Err(control);
@@ -41586,7 +41728,7 @@ fn path_context_try_handler<S: EvalSemantics, V: DocumentValue>(
         owned_identity_values::<S>(&resolved, payload, false, &RootWitness::Owned);
     for v in values {
         out.push(PathContextPos {
-            node: PathNode::Owned(Rc::new(v)),
+            node: PathNode::Owned(Rc::new(v), None),
             trail: pos.trail.clone(),
             at_key: false,
         });
@@ -41771,7 +41913,7 @@ fn path_context_step_target<S: EvalSemantics, V: DocumentValue>(
     let (values, control) = path_context_component_values::<S, V>(target, pos);
     for value in values {
         out.push(PathContextPos {
-            node: PathNode::Owned(Rc::new(value)),
+            node: PathNode::Owned(Rc::new(value), None),
             trail: PathContextTrail::root(),
             at_key: false,
         });
@@ -41997,9 +42139,9 @@ fn path_context_component_flow<S: EvalSemantics, V: DocumentValue>(
         // `Absent` evaluates the component against the `null` it holds; an
         // `Owned` node against its own value -- the only difference between
         // the two arms.
-        PathNode::Absent | PathNode::Owned(_) => {
+        PathNode::Absent | PathNode::Owned(..) => {
             let value: &OwnedValue = match &pos.node {
-                PathNode::Owned(v) => v,
+                PathNode::Owned(v, _) => v,
                 _ => &OwnedValue::Null,
             };
             eval_each_owned::<S>(&expr, value, false, Reentry::REBUILT, sink)
@@ -42064,7 +42206,7 @@ fn path_context_step_spelled_key<S: EvalSemantics, V: DocumentValue>(
         }
         // An owned node is a value the query built, which steps through `path_step_owned`'s own
         // owned evaluation of the bracket; an absent one has no member to name.
-        PathNode::Owned(_) | PathNode::Absent => return None,
+        PathNode::Owned(..) | PathNode::Absent => return None,
     };
     if !present {
         out.push(PathContextPos {
@@ -42169,7 +42311,7 @@ fn path_context_emitting_value<S: EvalSemantics, V: DocumentValue>(
                         None => Ok(owned(OwnedValue::Int(*i))),
                     }
                 }
-                PathNode::Absent | PathNode::Owned(_) => Ok(owned(OwnedValue::Int(*i))),
+                PathNode::Absent | PathNode::Owned(..) => Ok(owned(OwnedValue::Int(*i))),
             },
             Some(OwnedValue::Int(i)) if *i < 0 => match &pos.node {
                 PathNode::At(c) => Ok(cursor_key(c)?.and_then(owned)),
@@ -42202,7 +42344,7 @@ fn path_context_emitting_value<S: EvalSemantics, V: DocumentValue>(
                         None => GenericItem::Owned(OwnedValue::String(key.clone())),
                     },
                 },
-                PathNode::Absent | PathNode::Owned(_) => {
+                PathNode::Absent | PathNode::Owned(..) => {
                     GenericItem::Owned(OwnedValue::String(key.clone()))
                 }
             })),
@@ -42461,7 +42603,7 @@ fn is_iterate_then_key<V: DocumentValue>(
 /// [`is_iterate_then_key`] must agree with for the fused walk to be the same walk.
 fn is_literal_navigation<V: DocumentValue>(expr: &Expr, pos: &PathContextPos<V>) -> bool {
     matches!(expr, Expr::Field(_) | Expr::Index { .. } | Expr::Iterate)
-        && !matches!(pos.node, PathNode::Owned(_))
+        && !matches!(pos.node, PathNode::Owned(..))
 }
 
 /// `.[] | key` from `pos` (#2789): each child's `key` is emitted from the key node the iteration
@@ -45253,13 +45395,27 @@ fn path_context_absent_identity<V: DocumentValue, S: EvalSemantics>(
     //
     // The links below the deepest live ancestor, root first: the first one
     // was taken from that ancestor, and the rest hang under it.
+    //
+    // #8444: a yq slice's members are live nodes standing at the slice's positions, so a live
+    // ancestor below a slice is no base: its own place in the document is not the position. The
+    // base is the deepest live ancestor above every slice, and a member below it is taken as its
+    // value, as the owned slice it stands in would be.
+    let mut slices_above = pos
+        .trail
+        .links()
+        .filter(|link| matches!(link.from, PathNode::Owned(_, Some(_))))
+        .count();
     let mut below: Vec<&PathContextStep<V>> = Vec::new();
     let mut base = None;
     for link in pos.trail.links() {
         below.push(link);
-        if let PathNode::At(c) = link.from {
-            base = Some(c);
-            break;
+        match link.from {
+            PathNode::Owned(_, Some(_)) => slices_above -= 1,
+            PathNode::At(c) if slices_above == 0 => {
+                base = Some(c);
+                break;
+            }
+            _ => {}
         }
     }
     below.reverse();
@@ -45272,9 +45428,10 @@ fn path_context_absent_identity<V: DocumentValue, S: EvalSemantics>(
         let mut id = OwnedIdentity::detached();
         for link in &below {
             let parent = match &link.from {
-                PathNode::Owned(v) => Rc::clone(v),
+                PathNode::Owned(v, _) => Rc::clone(v),
                 PathNode::Absent => Rc::new(OwnedValue::Null),
-                PathNode::At(_) => unreachable!("a live ancestor was searched for above"),
+                // A slice member (#8444): the only live node the search above passes over.
+                PathNode::At(c) => Rc::new(to_owned_cursor::<S, _>(c)?),
             };
             id = id.child(&parent, link.component.clone());
         }
@@ -45295,8 +45452,9 @@ fn path_context_absent_identity<V: DocumentValue, S: EvalSemantics>(
         // array a slice built) is the parent value its own children hang
         // under; everything else below the base is absent, which is `null`.
         parent = match below.get(i + 1).map(|next| &next.from) {
-            Some(PathNode::Owned(v)) => Rc::clone(v),
-            Some(PathNode::At(_)) => unreachable!("a live ancestor above the deepest live one"),
+            Some(PathNode::Owned(v, _)) => Rc::clone(v),
+            // A slice member (#8444): the only live node the search above passes over.
+            Some(PathNode::At(c)) => Rc::new(to_owned_cursor::<S, _>(c)?),
             Some(PathNode::Absent) | None => Rc::new(OwnedValue::Null),
         };
     }
@@ -45997,6 +46155,45 @@ fn try_path_context_absent_sink<S: EvalSemantics, V: DocumentValue>(
     let mut base_cache: Option<(V::Cursor, Rc<OwnedValue>)> = None;
     let stepped = path_context_step_pipe_each::<S, V>(head, &root_pos, &mut |pos| {
         let flow = match &pos.node {
+            // #8444: a slice member reads its node from the cursor and its position from the
+            // trail, so `key`/`path` become the trail's constants before the cursor runs `rest`,
+            // and a `rest` that needs more of the position runs over the member's value at the
+            // trail's identity, as an owned node would.
+            PathNode::At(c) if path_context_at_slice_member::<S, V>(&pos) => {
+                // Only the constants route is resolved: the resolver asserts
+                // that `parent` has an ancestor source, which the identity
+                // route's `rest` (`parent | length`) has no use for.
+                let constants = match route {
+                    AbsentRestRoute::Constants if rest_is_cursor_native => {
+                        Some(path_context_resolve_absent_stages::<S, V>(rest, &pos))
+                    }
+                    _ => None,
+                };
+                match constants {
+                    Some(Ok(Expr::Pipe(resolved))) => eval_each_pipe_generic::<S, V>(
+                        RestTail::unowned(&resolved),
+                        None,
+                        c.value(),
+                        false,
+                        Some(*c),
+                        sink,
+                    ),
+                    Some(Err(e)) => Flow::Escaped(Control::Error(e)),
+                    _ => match (
+                        to_owned_cursor::<S, _>(c),
+                        path_context_absent_identity::<V, S>(&pos, &mut base_cache),
+                    ) {
+                        (Ok(value), Ok(id)) => eval_owned_identity_pipe::<S, V>(
+                            rest,
+                            Cow::Owned(value),
+                            id,
+                            false,
+                            sink,
+                        ),
+                        (Err(e), _) | (_, Err(e)) => Flow::Escaped(Control::Error(e)),
+                    },
+                }
+            }
             PathNode::At(c) if rest_is_cursor_native => eval_each_pipe_generic::<S, V>(
                 RestTail::unowned(rest),
                 None,
@@ -46019,9 +46216,9 @@ fn try_path_context_absent_sink<S: EvalSemantics, V: DocumentValue>(
             // is answered exactly as an absent one, over its own value
             // instead of `null` -- its position is the same shape, the
             // deepest live ancestor plus the components taken past it.
-            PathNode::Absent | PathNode::Owned(_) => {
+            PathNode::Absent | PathNode::Owned(..) => {
                 let owned: OwnedValue = match &pos.node {
-                    PathNode::Owned(v) => (**v).clone(),
+                    PathNode::Owned(v, _) => (**v).clone(),
                     _ => OwnedValue::Null,
                 };
                 match route {
@@ -74502,8 +74699,8 @@ mod tests {
         });
         // Owned nodes: a scalar settles (it was decoded when it was built), a
         // container and an absent node are stepped.
-        let owned_scalar: Node<'_> = PathNode::Owned(Rc::new(OwnedValue::Int(1)));
-        let owned_container: Node<'_> = PathNode::Owned(Rc::new(OwnedValue::array()));
+        let owned_scalar: Node<'_> = PathNode::Owned(Rc::new(OwnedValue::Int(1)), None);
+        let owned_container: Node<'_> = PathNode::Owned(Rc::new(OwnedValue::array()), None);
         let absent: Node<'_> = PathNode::Absent;
         assert!(matches!(
             settle::<JqSemantics>(&owned_scalar, &iterate, None),
@@ -74562,7 +74759,7 @@ mod tests {
             assert_eq!(settles(&container, ".[0]", None), (false, false));
         }
         // Owned: a non-null scalar settles, null and a container are stepped.
-        let owned = |value: OwnedValue| -> Node<'_> { PathNode::Owned(Rc::new(value)) };
+        let owned = |value: OwnedValue| -> Node<'_> { PathNode::Owned(Rc::new(value), None) };
         assert_eq!(
             settles(&owned(OwnedValue::Int(1)), ".a", None),
             (true, false)
@@ -74693,9 +74890,12 @@ mod tests {
     #[test]
     fn path_context_owned_step_adapters_preserve_prefix_and_stop_3022() {
         type Json = crate::json::StandardJson<'static, Vec<u64>>;
-        let node = PathNode::<Json>::Owned(Rc::new(OwnedValue::Array(
-            vec![OwnedValue::Int(10), OwnedValue::Int(20)].into(),
-        )));
+        let node = PathNode::<Json>::Owned(
+            Rc::new(OwnedValue::Array(
+                vec![OwnedValue::Int(10), OwnedValue::Int(20)].into(),
+            )),
+            None,
+        );
         let trail = PathContextTrail::root();
         let mut collected = Vec::new();
         path_step_generic::<JqSemantics, Json, _>(
@@ -74708,7 +74908,7 @@ mod tests {
         .unwrap();
         let snapshot = |trail: PathContextTrail<Json>, node: PathNode<Json>| {
             let value = match node {
-                PathNode::Owned(value) => (*value).clone(),
+                PathNode::Owned(value, _) => (*value).clone(),
                 _ => panic!("owned navigation must return owned values"), // patchcov: coverage tolerate-line reason="unreachable in a passing suite: this panic reports a failed test invariant (#3022)"
             };
             (trail.to_vec(), value)
@@ -74750,7 +74950,7 @@ mod tests {
     fn path_context_empty_pipe_preserves_position_and_demand_3022() {
         type Json = crate::json::StandardJson<'static, Vec<u64>>;
         let pos = PathContextPos::<Json> {
-            node: PathNode::Owned(Rc::new(OwnedValue::Int(7))),
+            node: PathNode::Owned(Rc::new(OwnedValue::Int(7)), None),
             trail: PathContextTrail::root(),
             at_key: true,
         };
@@ -74766,7 +74966,7 @@ mod tests {
                     assert!(reached.at_key);
                     assert_eq!(reached.trail.depth(), 0);
                     assert!(
-                        matches!(&reached.node, PathNode::Owned(v) if **v == OwnedValue::Int(7))
+                        matches!(&reached.node, PathNode::Owned(v, _) if **v == OwnedValue::Int(7))
                     );
                     values.push(reached.trail.to_vec());
                     if stop {
@@ -77508,9 +77708,12 @@ mod tests {
         ));
 
         let owned = PathContextPos::<crate::json::StandardJson<'_, Vec<u64>>> {
-            node: PathNode::Owned(Rc::new(OwnedValue::Array(
-                vec![OwnedValue::Int(10), OwnedValue::Int(20)].into(),
-            ))),
+            node: PathNode::Owned(
+                Rc::new(OwnedValue::Array(
+                    vec![OwnedValue::Int(10), OwnedValue::Int(20)].into(),
+                )),
+                None,
+            ),
             trail: PathContextTrail::root(),
             at_key: false,
         };
@@ -77522,7 +77725,7 @@ mod tests {
             });
         assert!(matches!(owned_result, Ok(Demand::Continue)));
         assert_eq!(owned_positions.len(), 1);
-        assert!(matches!(owned_positions[0].node, PathNode::Owned(_)));
+        assert!(matches!(owned_positions[0].node, PathNode::Owned(..)));
     }
 
     #[test]
@@ -77561,7 +77764,7 @@ mod tests {
     fn path_context_literal_field_stream_keeps_owned_and_absent_rules_3022() {
         type Json = crate::json::StandardJson<'static, Vec<u64>>;
         let owned = PathContextPos::<Json> {
-            node: PathNode::Owned(Rc::new(OwnedValue::Null)),
+            node: PathNode::Owned(Rc::new(OwnedValue::Null), None),
             trail: PathContextTrail::root(),
             at_key: false,
         };
@@ -77576,7 +77779,7 @@ mod tests {
         );
         assert!(matches!(result, Ok(Demand::Continue)));
         assert_eq!(reached.len(), 1);
-        assert!(matches!(reached[0].node, PathNode::Owned(_)));
+        assert!(matches!(reached[0].node, PathNode::Owned(..)));
 
         let absent = PathContextPos::<Json> {
             node: PathNode::Absent,
