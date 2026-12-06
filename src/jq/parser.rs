@@ -561,6 +561,20 @@ fn push_bracket(chain: &mut Vec<Expr>, bracket: Bracket, yq: bool) {
     }
 }
 
+/// Adds `stage` to the stages of a pipe. In yq mode a postfix chain holding a computed-bound slice
+/// ([`push_bracket`], #8438) is spliced in stage by stage, so `.a[$i:] | length` is the pipe
+/// `.a | .[$i:] | length`, as `.a | .[$i:] | length` is: the cursor routes read a pipe's stages
+/// flat, and the chain nested as one stage sent the whole program to the owned route, which
+/// materialises the document.
+fn push_pipe_stage(stages: &mut Vec<Expr>, stage: Expr, yq: bool) {
+    match stage {
+        Expr::Pipe(chain) if yq && chain.iter().any(Expr::is_yq_bound_slice_stage) => {
+            stages.extend(chain.iter().cloned());
+        }
+        stage => stages.push(stage),
+    }
+}
+
 /// Whether the brackets written right after `term` are marked as yq's dotless traversal (#8053,
 /// [`Expr::yq_dotless_bracket_of`]): after a collection, an object, a variable, or parentheses
 /// around a literal, a union, a binding, a collection, an object or a variable. Not after a path or
@@ -14759,7 +14773,9 @@ impl<'a> Parser<'a> {
             return Ok(first);
         }
 
-        let mut exprs = vec![first];
+        let yq = self.mode == ParserMode::Yq;
+        let mut exprs = Vec::new();
+        push_pipe_stage(&mut exprs, first, yq);
         let claimed = self.claim_yq_minus_owner(YqMinusOwner::Named("|"));
 
         while self.peek() == Some('|') {
@@ -14768,7 +14784,7 @@ impl<'a> Parser<'a> {
             let start = self.pos;
             let stage = self.parse_binding()?;
             let stage = self.is_key_after(&exprs, start, stage);
-            exprs.push(stage);
+            push_pipe_stage(&mut exprs, stage, yq);
             self.skip_ws();
         }
         self.release_yq_minus_owner(claimed);
@@ -15504,6 +15520,45 @@ mod tests {
         }
     }
     use super::*;
+
+    /// #8438: a computed-bound slice followed by more stages parses to the flat pipe its spelled-out
+    /// form does, so the cursor routes take it as they take that form. Nested as one stage, it
+    /// sent `.k as $i | .a[$i:] | length` over a 20 MB document to the owned route (0.28 s and
+    /// 72 MB became 0.8 s and 278 MB). With no stage after it, the chain stays as it was built.
+    #[test]
+    fn a_computed_bound_slice_is_spliced_into_its_pipe_8438() {
+        let yq = |src: &str| parse_with_mode(src, ParserMode::Yq).expect(src);
+        for (chained, flat) in [
+            (
+                ".k as $i | .a[$i:] | length",
+                ".k as $i | .a | .[$i:] | length",
+            ),
+            (
+                ".a[(1 + 0 * length):] | length",
+                ".a | .[(1 + 0 * length):] | length",
+            ),
+            (".a[.k:]? | length", ".a | .[.k:]? | length"),
+            (
+                ".a[:(length - 1)].c | length",
+                ".a | .[:(length - 1)] | .c | length",
+            ),
+            (
+                ".k as $i | length | .a[$i:]",
+                ".k as $i | length | .a | .[$i:]",
+            ),
+            (
+                ".k as $i | .a[$i:][.j:] | length",
+                ".k as $i | .a | .[$i:] | .[.j:] | length",
+            ),
+        ] {
+            assert_eq!(yq(chained), yq(flat), "{chained}");
+        }
+        // Alone, and in jq mode, nothing is spliced.
+        assert!(matches!(yq(".a[.k:]"), Expr::Pipe(stages) if stages.len() == 2));
+        let jq = parse_with_mode(".a[.k:] | length", ParserMode::Jq).expect("jq");
+        assert!(matches!(&jq, Expr::Pipe(stages) if stages.len() == 2
+            && matches!(&stages[0], Expr::SliceExpr { target, .. } if **target == Expr::Field("a".into()))));
+    }
 
     /// #8100: [`is_yq_map_over_the_list`] reads back exactly the shape the list-walk rewrite of a
     /// `map` builds, and no plain `map`.
