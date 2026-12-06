@@ -82132,7 +82132,7 @@ fn resolve_catch_sink<'a, S: EvalSemantics>(
             Demand::Stop => ResolveFlow::Stopped,
         };
     };
-    resolve_seq_stage::<S>(&flat, last, 0, seed, &frame, keep, sink)
+    resolve_seq_stage::<S>(&flat, last, 0, seed, &frame, keep, None, sink)
 }
 
 /// Shared "defer the escape, queue what's left" step for `recurse`'s two
@@ -84107,6 +84107,27 @@ fn untrackable_branch_escape(
     } else {
         Some(EvalError::invalid_path_expression_near_access(near, target_value).into())
     }
+}
+
+/// Whether a yq `del()` walk passes a bound stage by at `path`, a position of the pipe's `input`
+/// the document does not hold (#4461, #8438).
+fn yq_delete_skips_bound_stage<S: EvalSemantics>(
+    input: Option<&OwnedValue>,
+    path: &PathPrefix,
+) -> bool {
+    S::TAG == EvalTag::Yq
+        && yq_delete_context::active()
+        && input.is_some_and(|input| !names_document_node(input, path))
+}
+
+/// Whether `stage` is a slice whose bounds read its own input: the stage the yq parser makes of
+/// `E[S:T]` (#8438), `.[S:T]` with an identity target, optional or not.
+fn is_yq_bound_stage(stage: &Expr) -> bool {
+    let mut stage = stage;
+    while let Expr::Optional(inner) = stage {
+        stage = inner;
+    }
+    matches!(stage, Expr::SliceExpr { target, .. } if matches!(**target, Expr::Identity))
 }
 
 /// Whether `path`, followed from `root`, ends at a node a `del()` can reach (#4461).
@@ -86477,7 +86498,13 @@ fn resolve_seq_from_seed<'a, S: EvalSemantics>(
         };
     };
 
-    resolve_seq_stage::<S>(&flat, last_dynamic, 0, seed, frame, keep, sink)
+    // The pipe's own input, for a `del()` walk's #4461 rule at a yq bound stage (#8438): only where
+    // the seed is that input itself, at the pipe's root.
+    let input = match &seed.value {
+        Cow::Borrowed(input) if seed.path.depth() == 0 => Some(*input),
+        _ => None,
+    };
+    resolve_seq_stage::<S>(&flat, last_dynamic, 0, seed, frame, keep, input, sink)
 }
 
 /// Thread one branch through `flat[stage_index..]` and the static tail,
@@ -86487,6 +86514,7 @@ fn resolve_seq_from_seed<'a, S: EvalSemantics>(
 /// immediately handed to the *next* stage, so a `Demand::Stop` from anywhere
 /// downstream (a bounded consumer, or an escape) reaches this stage's own
 /// producer before it is asked for another value.
+#[allow(clippy::too_many_arguments)]
 fn resolve_seq_stage<'a, S: EvalSemantics>(
     flat: &[Expr],
     last_dynamic: usize,
@@ -86494,8 +86522,19 @@ fn resolve_seq_stage<'a, S: EvalSemantics>(
     branch: PathBranch<'a>,
     frame: &Frame,
     keep: Keep,
+    input: Option<&OwnedValue>,
     sink: &mut dyn FnMut(PathBranch<'a>) -> Demand,
 ) -> ResolveFlow {
+    // #4461 at a yq bound stage (#8438): yq reads a slice's bounds against the value it slices, so
+    // the yq parser makes `E[S:T]` the stage `E | .[S:T]`, and the target the slice resolver would
+    // ask first is the stage's input. A `del()` of a position the document does not hold looks at
+    // no bound there, not to count it and not to evaluate it; the branch's path names it against
+    // the pipe's input.
+    let bound_stage =
+        stage_index <= last_dynamic && flat.get(stage_index).is_some_and(is_yq_bound_stage);
+    if bound_stage && yq_delete_skips_bound_stage::<S>(input, &branch.path) {
+        return ResolveFlow::Exhausted;
+    }
     if stage_index > last_dynamic {
         // #3267: the static tail is navigation this pipe's stages never
         // see, so a guessed refusal of `branch` has to be made uncatchable
@@ -87004,6 +87043,7 @@ fn resolve_seq_stage<'a, S: EvalSemantics>(
             placed,
             &frame.with_register_loss(register_loss),
             keep,
+            input,
             sink,
         ) {
             ResolveFlow::Exhausted => Demand::Continue,

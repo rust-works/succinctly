@@ -184,6 +184,34 @@ fn a_computed_slice_keeps_its_paths_8438() -> Result<()> {
     ])
 }
 
+/// `del()` of a position the document does not hold looks at no bound, now that the slice is a
+/// stage of its own (#4461's rule): the bound is neither counted nor evaluated, in yq and here,
+/// however the slice is spelled. A held position still counts it.
+#[test]
+fn a_delete_of_an_absent_position_reads_no_bound_8438() -> Result<()> {
+    let absent = "{\"b\":1}\n";
+    check(&[
+        ("del(.a[(0,1):2])", "b: 1\n", absent),
+        ("del(.a | .[(0,1):2])", "b: 1\n", absent),
+        ("del(.a[error(\"y\"):2])", "b: 1\n", absent),
+        ("del(.a | .[error(\"y\"):2])", "b: 1\n", absent),
+        (".a as $x | del(.a[(0,1):2])", "b: 1\n", absent),
+        ("del(.[][(length - 1):])", "[[1, 2], [3]]\n", "[]\n"),
+    ])?;
+    for (filter, doc) in [
+        ("del(.a[(0,1):2])", "a: [1, 2, 3]\n"),
+        ("del(.a[(0,1):2])", "a: null\n"),
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &["-o=json", "-I=0"])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            ("", "Error: expected to find 1 number, got 2 instead\n", 1),
+            "{filter} on {doc}"
+        );
+    }
+    Ok(())
+}
+
 /// A computed index key keeps reading the expression's input in yq, as yq does.
 #[test]
 fn a_computed_index_key_still_reads_the_whole_input_8438() -> Result<()> {
