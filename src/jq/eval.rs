@@ -84120,6 +84120,16 @@ fn yq_delete_skips_bound_stage<S: EvalSemantics>(
         && input.is_some_and(|input| !names_document_node(input, path))
 }
 
+/// Whether `stage` is a slice whose bounds read its own input: the stage the yq parser makes of
+/// `E[S:T]` (#8438), `.[S:T]` with an identity target, optional or not.
+fn is_yq_bound_stage(stage: &Expr) -> bool {
+    let mut stage = stage;
+    while let Expr::Optional(inner) = stage {
+        stage = inner;
+    }
+    matches!(stage, Expr::SliceExpr { target, .. } if matches!(**target, Expr::Identity))
+}
+
 /// Whether `path`, followed from `root`, ends at a node a `del()` can reach (#4461).
 ///
 /// A field of a mapping that does not hold it, a field or an index into a scalar, a field of a
@@ -86520,10 +86530,8 @@ fn resolve_seq_stage<'a, S: EvalSemantics>(
     // ask first is the stage's input. A `del()` of a position the document does not hold looks at
     // no bound there, not to count it and not to evaluate it; the branch's path names it against
     // the pipe's input.
-    let bound_stage = stage_index <= last_dynamic
-        && flat
-            .get(stage_index)
-            .is_some_and(Expr::is_yq_bound_slice_stage);
+    let bound_stage =
+        stage_index <= last_dynamic && flat.get(stage_index).is_some_and(is_yq_bound_stage);
     if bound_stage && yq_delete_skips_bound_stage::<S>(input, &branch.path) {
         return ResolveFlow::Exhausted;
     }

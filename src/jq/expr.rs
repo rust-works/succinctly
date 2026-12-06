@@ -4919,16 +4919,6 @@ impl Expr {
         }
     }
 
-    /// Whether this is a slice whose bounds read its own input: the stage the yq parser makes of
-    /// `E[S:T]` (#8438), `.[S:T]` with an identity target, optional or not.
-    pub fn is_yq_bound_slice_stage(&self) -> bool {
-        let mut stage = self;
-        while let Self::Optional(inner) = stage {
-            stage = inner;
-        }
-        matches!(stage, Self::SliceExpr { target, .. } if matches!(**target, Self::Identity))
-    }
-
     /// Make this expression optional.
     pub fn optional(self) -> Self {
         Self::Optional(Box::new(self))
