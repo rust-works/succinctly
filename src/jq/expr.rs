@@ -458,6 +458,9 @@ pub enum Expr {
     /// this variant carries its own `target` instead of flattening into
     /// [`Expr::Pipe`]. `S` is evaluated outer, `T` middle, `E` inner.
     ///
+    /// yq evaluates the bounds against `E`'s output instead (#8438), so the yq parser builds
+    /// `E | .[S:T]`: this variant with an [`Expr::Identity`] target, as a stage of the chain.
+    ///
     /// A bound that fully folds to a constant never reaches here: the parser
     /// keeps producing a static [`Expr::Slice`] whenever *both* present
     /// bounds are constant (#1326), so the existing fast paths are untouched.

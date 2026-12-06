@@ -158,6 +158,32 @@ fn a_bound_naming_a_field_of_the_sliced_array_raises_8438() -> Result<()> {
     Ok(())
 }
 
+/// `path`, `key` and `parent` of a computed-bound slice and of its elements, on the path-context
+/// route, which re-slices each resolved pair.
+#[test]
+fn a_computed_slice_keeps_its_paths_8438() -> Result<()> {
+    check(&[
+        (".a[(length - 2):] | path", MAP, "[\"a\"]\n"),
+        (
+            "[.a[(length - 2):][] | path]",
+            MAP,
+            "[[\"a\",0],[\"a\",1]]\n",
+        ),
+        (".a[(length - 2):][0] | path", MAP, "[\"a\",0]\n"),
+        (".k as $i | .a[$i:] | path", MAP, "[\"a\"]\n"),
+        (".a[1:][(length - 1):] | path", MAP, "[\"a\"]\n"),
+        (".a[(.[0]):] | key", MAP, "\"a\"\n"),
+        ("[.a[(length - 2):][] | key]", MAP, "[0,1]\n"),
+        ("[.a[(length - 2):][] | parent]", MAP, "[[2,3],[2,3]]\n"),
+        (
+            "[.[][(length - 2):][] | path]",
+            NESTED,
+            "[[0,0],[0,1],[1,0],[1,1]]\n",
+        ),
+        (".[1][(.[0] - 4):] | path", NESTED, "[1]\n"),
+    ])
+}
+
 /// A computed index key keeps reading the expression's input in yq, as yq does.
 #[test]
 fn a_computed_index_key_still_reads_the_whole_input_8438() -> Result<()> {
