@@ -35028,8 +35028,8 @@ fn slice_one_generic<S: EvalSemantics, V: DocumentValue>(
 /// A slice read as a copy of its range made each tail an array of its own, which the window
 /// `[:2]` then kept alive: 2.5 GB at 10,000 elements, where jq peaks at 4 MB.
 ///
-/// The document's scope keeps one array read whole ([`memo::whole`](crate::jq::array_index::memo::whole)),
-/// and a slice of it is a window ([`ArrayVec::slice`](crate::jq::value::ArrayVec::slice), with jq's offsets and its copy from
+/// The document's scope keeps the arrays read whole ([`memo::whole`](crate::jq::array_index::memo::whole);
+/// several when they prove to be read again, #8443), and a slice of one is a window ([`ArrayVec::slice`](crate::jq::value::ArrayVec::slice), with jq's offsets and its copy from
 /// 65,536). Another array of [`WIDE_ELEMENTS`](crate::jq::array_index::WIDE_ELEMENTS) or more is
 /// read whole, whatever the slice's bounds spell, when the slice holds at least half of it, or
 /// when the elements slices have already copied out of it ([`memo::copied`](crate::jq::array_index::memo::copied))

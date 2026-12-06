@@ -982,9 +982,13 @@ pub(crate) mod memo {
     struct State {
         document: usize,
         entries: Vec<Entry>,
-        /// One array of the document read whole for its slices (#8432): the head id of its
-        /// elements' list and the value, whose windows every slice of the array is.
-        whole: Option<(usize, ArrayVec)>,
+        /// The arrays of the document read whole for their slices (#8432), least recently used
+        /// first: the head id of each one's elements' list, the value, whose windows every slice
+        /// of the array is, and whether the array has proved to be read again ([`keep_whole`]).
+        whole: Vec<Kept>,
+        /// The head ids of arrays let go from [`Self::whole`] (#8443), at most [`GHOSTS`], the
+        /// least recently let go first: one read whole again is a loop over several arrays.
+        ghosts: Vec<usize>,
         /// Elements copied out of each array by slices not served from [`Self::whole`] since it
         /// was last read whole (#8432 review), by head id, at most [`ENTRIES`] arrays, the least
         /// recently copied first: once an array's count reaches its length, its next slice reads
@@ -1107,42 +1111,115 @@ pub(crate) mod memo {
             Guard(Restore::Previous(m.replace(State {
                 document,
                 entries: Vec::new(),
-                whole: None,
+                whole: Vec::new(),
+                ghosts: Vec::new(),
                 copied: Vec::new(),
             })))
         })
     }
 
+    /// An array read whole for its slices (#8432): the head id of its elements' list, the value,
+    /// and whether it has proved to be read again: a slice served from it since it was kept, or
+    /// kept again after being let go (#8443).
+    struct Kept {
+        head: usize,
+        items: ArrayVec,
+        again: bool,
+    }
+
+    /// The most arrays [`keep_whole`] keeps at once (#8443).
+    const WHOLE_ARRAYS: usize = 16;
+
+    /// The most head ids [`keep_whole`] remembers of arrays it let go (#8443).
+    const GHOSTS: usize = 2 * WHOLE_ARRAYS;
+
+    /// The least [`whole_budget`] allows.
+    const WHOLE_FLOOR: usize = 1 << 16;
+
+    /// The elements the arrays kept whole may hold between them (#8443), when the longest of them
+    /// is `longest` elements: twice the longest, so what is held stays within a small multiple of
+    /// what one array read whole holds, and at least [`WHOLE_FLOOR`], so a loop over a few arrays
+    /// of modest length keeps them all.
+    fn whole_budget(longest: usize) -> usize {
+        longest.saturating_mul(2).max(WHOLE_FLOOR)
+    }
+
     /// The array whose elements are the list `elements`, read whole by [`keep_whole`] since the
-    /// document's scope opened (#8432), or `None`.
+    /// document's scope opened (#8432), or `None`. A hit makes the array the most recently used,
+    /// and one that has proved to be read again.
     ///
     /// The scope is the document's evaluation, so the value lives no longer than the document it
-    /// was read from, and only one array is kept at a time: keeping another replaces it.
+    /// was read from.
     pub(crate) fn whole<E: DocumentElements>(elements: &E) -> Option<ArrayVec> {
         let (id, document) = elements.head_id()?;
         MEMO.with(|m| {
-            let m = m.borrow();
-            let (head, items) = m
-                .as_ref()
-                .filter(|s| s.document == document)?
-                .whole
-                .as_ref()?;
-            (*head == id).then(|| items.clone())
+            let mut m = m.borrow_mut();
+            let kept = &mut m.as_mut().filter(|s| s.document == document)?.whole;
+            let at = kept.iter().position(|k| k.head == id)?;
+            let mut hit = kept.remove(at);
+            hit.again = true;
+            let items = hit.items.clone();
+            kept.push(hit);
+            Some(items)
         })
     }
 
     /// Keep `items`, the array whose elements are the list `elements`, for [`whole`] to hand
-    /// back, in place of any array kept before. Nothing is kept outside a scope for the list's
-    /// document, or for a list with no identity.
+    /// back, as the most recently used (#8443).
+    ///
+    /// An array read whole once and never sliced again is let go when the next one is kept, so a
+    /// document of many arrays each sliced once holds one at a time, as before #8443. One that has
+    /// proved to be read again -- a slice was served from it, or it is kept again after being let
+    /// go, which is a loop that slices several arrays in turn -- stays while at most
+    /// [`WHOLE_ARRAYS`] arrays are kept and they hold at most [`whole_budget`] elements, the
+    /// least recently used let go first. The array just kept always stays. Nothing is kept
+    /// outside a scope for the list's document, or for a list with no identity.
     pub(crate) fn keep_whole<E: DocumentElements>(elements: &E, items: &ArrayVec) {
         let Some((id, document)) = elements.head_id() else {
             return;
         };
         MEMO.with(|m| {
-            if let Some(state) = m.borrow_mut().as_mut().filter(|s| s.document == document) {
-                state.whole = Some((id, items.clone()));
-                state.copied.retain(|&(head, _)| head != id);
+            let mut m = m.borrow_mut();
+            let Some(state) = m.as_mut().filter(|s| s.document == document) else {
+                return;
+            };
+            let again = match state.ghosts.iter().position(|&head| head == id) {
+                Some(at) => {
+                    state.ghosts.remove(at);
+                    true
+                }
+                None => false,
+            };
+            let let_go = |head: usize, ghosts: &mut Vec<usize>| {
+                if ghosts.len() == GHOSTS {
+                    ghosts.remove(0);
+                }
+                ghosts.push(head);
+            };
+            let mut kept = core::mem::take(&mut state.whole);
+            kept.retain(|k| {
+                let stays = k.head != id && k.again;
+                if !stays && k.head != id {
+                    let_go(k.head, &mut state.ghosts);
+                }
+                stays
+            });
+            kept.push(Kept {
+                head: id,
+                items: items.clone(),
+                again,
+            });
+            loop {
+                let held: usize = kept.iter().map(|k| k.items.len()).sum();
+                let longest = kept.iter().map(|k| k.items.len()).max().unwrap_or(0);
+                if kept.len() == 1 || (kept.len() <= WHOLE_ARRAYS && held <= whole_budget(longest))
+                {
+                    break;
+                }
+                let_go(kept.remove(0).head, &mut state.ghosts);
             }
+            state.whole = kept;
+            state.copied.retain(|&(head, _)| head != id);
         });
     }
 
