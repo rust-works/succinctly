@@ -2,11 +2,12 @@
 //! on the input's storage, but only a bare slice: a slice spelled through a pipe (`(.[0:1] | .)`,
 //! `(. | .[0:1])`, `([.[0:1]] | .[0])`) or under `first` / `last` declined, so the bind went through
 //! the re-index bridge, which wrote the value out as text and read it back as a tree sharing nothing
-//! with it. A fold binding one each step doubled its state's text every step:
-//! `reduce range(28) as $i (0; [., 1] | (.[0:1] | .) as $a | [., $a]) | . as $x | 1` was killed at a
-//! 2 GB cap where jq 1.7.1 answers at once. The bind door now reads such a source as a constructor's
-//! pipe operand is read (#8420's stage-by-stage read), and `first(f)` / `last(f)` of one as that one
-//! value.
+//! with it. On the shipped evaluators a fold binding one each step doubled its state's text every
+//! step, and `reduce range(30) as $i (0; [., 1] | (.[0:1] | .) as $a | [., $a]) | 1` was killed at
+//! an 8 GB cap where jq 1.7.1 answers at once. `succinctly jq` answered it already, plain and on the
+//! call machine (since #8428), at a cost that grew with every step. The bind door now reads such a
+//! source as a constructor's pipe operand is read (#8420's stage-by-stage read), and `first(f)` /
+//! `last(f)` of one as that one value.
 //!
 //! The rows run on every route [`super::i8310::check`] does, except those that bind the fold's
 //! result at N = 30 (see [`the_issues_rows_answer_at_once_on_the_cli_8430`]). Every expected answer
@@ -22,7 +23,9 @@ use crate::{spawn_with_signal_retry, succinctly_bin};
 
 /// A fold whose step binds a slice of its state through a pipe, `first` or `last` and builds with
 /// it keeps the windows it builds, so N = 30 answers at once, as in jq, on every route the shipped
-/// evaluators included. The result is not printed: its text doubles every step.
+/// evaluators included. The result is not printed: its text doubles every step. This is the test
+/// that guards the door, through the shipped evaluators: before #8430 the CLI routes answered these
+/// rows, and the shipped evaluators were killed at an 8 GB cap.
 #[test]
 fn a_slice_bound_through_a_pipe_or_first_answers_at_depth_8430() -> Result<()> {
     check(&[
@@ -95,7 +98,8 @@ fn a_slice_bound_through_a_pipe_or_first_answers_at_depth_8430() -> Result<()> {
 /// The issue's rows, which bind the fold's result (`. as $x | 1`), on `succinctly jq`'s own routes:
 /// as given, and behind a recursive `def`, which the call machine takes. Not on the shipped
 /// evaluators (`run_jq_shipped`), where a bind of a value that shares its subtrees as this one does
-/// costs the size of the tree it spells out, 2^N (#8419).
+/// costs the size of the tree it spells out, 2^N (#8419). These rows answered on the CLI before
+/// #8430 too (since #8428), so they pin the answer; the depth test above pins the door.
 #[test]
 fn the_issues_rows_answer_at_once_on_the_cli_8430() -> Result<()> {
     const D: &str = "def d($n): if $n <= 0 then . else d($n - 1) end; ";
@@ -131,7 +135,7 @@ fn the_issues_rows_answer_at_once_on_the_cli_8430() -> Result<()> {
 /// same storage (over a literal, since the shipped evaluators' child reads strict JSON), a string's
 /// and a `null`'s slices, a refusal and its `?` and `try`, a pipe that ends in a static read, a
 /// literal or a constructor, `first` of a generator and of nothing, a destructuring bind, and a
-/// nested bind.
+/// nested bind. Every row held before #8430 as well: it pins that the door answers as the bridge did.
 #[test]
 fn a_slice_bound_through_a_pipe_or_first_reads_as_jq_8430() -> Result<()> {
     check(&[
