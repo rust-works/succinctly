@@ -41181,7 +41181,7 @@ fn eval_index_expr<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 
     // #8439: yq reads the key read-only, so a key lookup that finds nothing is no key, over the
     // context its target's read may have added a field to.
-    let created = crate::jq::eval_generic::yq_key_context_creating::<S, _>(target, &value);
+    let created = crate::jq::eval_generic::yq_key_context_creating::<S, _>(target, key, &value);
     let flow = each_yq_index_key::<S, _, _>(&mut sink, |sink| match &created {
         Some(context) => eval_each_owned::<S>(key, context, false, Reentry::REBUILT, &mut |v| {
             sink(Item::Owned(v))
@@ -84290,7 +84290,7 @@ fn drive_index_key<S: EvalSemantics>(
 ) -> Flow {
     // #8439: read-only in yq, as the read's key is ([`each_yq_index_key`]), and over the context
     // the target's read adds its field to (`crate::jq::eval_generic::yq_key_context_creating`).
-    let created = crate::jq::eval_generic::yq_owned_key_context_creating::<S>(target, value);
+    let created = crate::jq::eval_generic::yq_owned_key_context_creating::<S>(target, key, value);
     each_yq_index_key::<S, _, _>(sink, |sink| match &created {
         Some(context) => eval_each_owned::<S>(key, context, false, Reentry::REBUILT, sink),
         None => eval_each_owned::<S>(key, value, false, Reentry::at_register(trackable), sink),
