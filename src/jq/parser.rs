@@ -5616,7 +5616,15 @@ impl<'a> Parser<'a> {
     /// not fold: real yq hands its text to `strconv.ParseInt` at evaluation
     /// time and refuses it, so it stays a runtime bound where the pull
     /// helpers can raise (an unreached branch must not).
+    ///
+    /// #8424: in jq mode a literal `null` bound (`.[null:2]`, `.[(null):2]`) is an absent one. jq's
+    /// grammar compiles an absent bound as the constant `null` (`.[:2]` is `.[null:2]` there), so
+    /// the two spellings are one program, `path` and every update included. Left as a runtime
+    /// bound, it made the slice a dynamic path target, and a program holding one anywhere ran on
+    /// the path-mode interpreter instead of the shipped route.
     fn finish_slice(start: Option<Expr>, end: Option<Expr>, yq: bool) -> Bracket {
+        let absent = |bound: Option<Expr>| bound.filter(|b| yq || !Self::is_null_literal_key(b));
+        let (start, end) = (absent(start), absent(end));
         let fold =
             |bound: &Expr| Self::fold_slice_bound(bound).filter(|(_, key)| !(yq && key.is_some()));
         let start_folded = start.as_ref().and_then(fold);
@@ -5981,8 +5989,9 @@ impl<'a> Parser<'a> {
         Expr::spelled_int_key(key).is_some()
     }
 
-    /// Whether a bracket key is yq's null literal, seen through parens (#8107). Such a key took one
-    /// null token, so it is spelled other than `null` (`~`, `Null`) exactly when it took one of
+    /// Whether a bracket key is the null literal, seen through parens: yq's (#8107), or a jq slice
+    /// bound, which [`Self::finish_slice`] reads as absent (#8424). A yq key took one null token,
+    /// so it is spelled other than `null` (`~`, `Null`) exactly when it took one of
     /// [`Self::spelled_nulls`].
     fn is_null_literal_key(key: &Expr) -> bool {
         let mut key = key;
@@ -18138,6 +18147,41 @@ mod tests {
             parse(".[:$b]").unwrap(),
             Expr::slice_by(Expr::Identity, None, Some(Expr::Var("b".into())))
         );
+    }
+
+    /// #8424: a literal `null` slice bound is an absent one in jq mode, seen through parens, so the
+    /// slice is the static `Expr::Slice` the absent spelling builds, not a runtime
+    /// `Expr::SliceExpr` (a dynamic path target). A bound that is not a literal stays a runtime
+    /// one, and so does every `null` bound in yq mode, whose lexer decides its own spellings.
+    #[test]
+    fn a_null_slice_bound_folds_to_an_absent_one_8424() {
+        for (spelled, absent) in [
+            (".[null:2]", ".[:2]"),
+            (".[(null):2]", ".[:2]"),
+            (".[1:null]", ".[1:]"),
+            (".[null:-1]", ".[:-1]"),
+            (".a[null:2]", ".a[:2]"),
+            (".[null:2]?", ".[:2]?"),
+        ] {
+            assert_eq!(
+                parse(spelled).unwrap(),
+                parse(absent).unwrap(),
+                "`{spelled}`"
+            );
+        }
+        assert_eq!(parse(".[null:null]").unwrap(), Expr::slice(None, None));
+        assert!(matches!(
+            parse(".[null:$b]").unwrap(),
+            Expr::SliceExpr {
+                start: None,
+                end: Some(_),
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_with_mode(".[null:2]", ParserMode::Yq).unwrap(),
+            Expr::SliceExpr { .. }
+        ));
     }
 
     /// #1035: a negative float/exponent index or slice bound still folds to

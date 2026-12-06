@@ -128828,11 +128828,15 @@ mod tests {
     /// function's own new `Err` branch can't actually fire through that
     /// bridge in practice -- same shape #1932/#1755 established for this
     /// bug family already.
+    ///
+    /// The start bound is `(null | .)`, which stays a runtime bound: a literal `null` bound is an
+    /// absent one since #8424, and `.[null:null]` is the fully-open `Expr::Slice`, whose fast path
+    /// hands the array back undecoded as `.[0:]` does.
     #[test]
     fn test_slice_expr_raises_on_element_decode_failure_1943() {
         query!(
             &b"[1,2,\"\xff\xfe\",4]"[..],
-            ".[null:null]",
+            ".[(null | .):null]",
             QueryResult::Error(e) if e.is_decode_failure() => {
                 assert!(e.message.contains("invalid UTF-8"), "message: {}", e.message);
             }
@@ -128840,7 +128844,7 @@ mod tests {
         // Positive control: valid data through the same arm is unaffected.
         query!(
             br#"[1,2,"ok",4]"#,
-            ".[null:null]",
+            ".[(null | .):null]",
             QueryResult::Owned(OwnedValue::Array(v)) => {
                 assert_eq!(
                     v,
