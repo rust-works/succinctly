@@ -526,12 +526,27 @@ fn recursive_descent_with_keys_walk(at: usize) -> Result<Expr, ParseError> {
 /// evaluated against the chain's *input* — `.a[.k]` reads `.k` from the chain
 /// input, not from `.a`. A dynamic slice bound is the same rule applied to
 /// `.a[.k1:.k2]`.
-fn push_bracket(chain: &mut Vec<Expr>, bracket: Bracket) {
+///
+/// yq evaluates a slice's bounds against the value being sliced instead (#8438): its
+/// `TRAVERSE_ARRAY` hands each bound the traversed node as `.`, so `{a: [1,2,3]} |
+/// .a[(length - 2):]` is `[2,3]` there, `.a[.k:]` raises `cannot index array with 'k'`, and a
+/// bound that reads a variable sees the binding as jq's would. In yq mode the slice is therefore
+/// a further stage of the chain, `E | .[start:end]`, whose bounds read that stage's input; a
+/// computed index key keeps jq's rule in both modes (`.a[(.k)]` reads the root's `k` in yq too).
+fn push_bracket(chain: &mut Vec<Expr>, bracket: Bracket, yq: bool) {
     match bracket {
         Bracket::Static(expr) => chain.push(expr),
         Bracket::Dynamic { key, optional } => {
             let target = Expr::pipe(core::mem::take(chain));
             let node = Expr::index_by(target, key);
+            chain.push(if optional { node.optional() } else { node });
+        }
+        Bracket::DynamicSlice {
+            start,
+            end,
+            optional,
+        } if yq => {
+            let node = Expr::slice_by(Expr::Identity, start, end);
             chain.push(if optional { node.optional() } else { node });
         }
         Bracket::DynamicSlice {
@@ -7556,7 +7571,7 @@ impl<'a> Parser<'a> {
                 if self.peek() == Some('[') && !yq_gap {
                     let bracket = self.parse_index_bracket_with_optional("TRAVERSE_ARRAY")?;
                     let mut chain = vec![Expr::Identity];
-                    push_bracket(&mut chain, bracket);
+                    push_bracket(&mut chain, bracket, self.mode == ParserMode::Yq);
                     let first = match chain.len() {
                         // A static bracket leaves `[Identity, elem]`; the
                         // Identity is redundant as a chain head.
@@ -13158,7 +13173,7 @@ impl<'a> Parser<'a> {
                                 bracket_start,
                             ));
                         }
-                        push_bracket(&mut chain, bracket);
+                        push_bracket(&mut chain, bracket, self.mode == ParserMode::Yq);
                     } else {
                         let name = match self.parse_quoted_path_step()? {
                             Some(PathStep::Field(name)) => name,
@@ -13170,7 +13185,11 @@ impl<'a> Parser<'a> {
                                 if optional {
                                     self.next();
                                 }
-                                push_bracket(&mut chain, Bracket::Dynamic { key, optional });
+                                push_bracket(
+                                    &mut chain,
+                                    Bracket::Dynamic { key, optional },
+                                    self.mode == ParserMode::Yq,
+                                );
                                 dotted = true;
                                 continue;
                             }
@@ -13214,7 +13233,7 @@ impl<'a> Parser<'a> {
                             // the mark would make of it anyway (the routes that read `[...][]`
                             // keep it), so either ends the run.
                             dotless = false;
-                            push_bracket(&mut chain, bracket);
+                            push_bracket(&mut chain, bracket, self.mode == ParserMode::Yq);
                         }
                     }
                 }
