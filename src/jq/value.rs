@@ -2666,11 +2666,18 @@ impl<V: Teardown + Clone> ArrayOf<V> {
     }
 
     /// `self.slice(outer).slice(inner)`, as jq's two `jvp_array_slice` calls make it, without
-    /// copying `outer` where the first would (#8425). A first slice starting 65,536 or more
-    /// elements into the storage is a copy nothing else holds, so jq's answer is a slice of a
-    /// fresh array, which a fresh array of `inner`'s elements cannot be told from. Copying the
-    /// whole of `outer` instead kept it alive behind the second slice's window: a loop of
-    /// `.[$i:][:2]` held a tail per iteration, quadratic memory.
+    /// copying all of `outer` where the first would (#8425). A first slice starting 65,536 or
+    /// more elements into the storage is a copy nothing else holds, and jq's answer is a window
+    /// on it at offset `inner.start`. Copying the whole of `outer` kept it alive behind that
+    /// window: a loop of `.[$i:][:2]` held a tail per iteration, quadratic memory. So the copy
+    /// is cut:
+    ///
+    /// - to `inner`'s elements alone, at offset 0, where no later slice can tell the offset: it
+    ///   is 0 in jq too (`inner.start == 0`), or every later slice of the answer starts below
+    ///   65,536 in both (`inner.end <= 65,536`), so each is a view in both;
+    /// - otherwise to `outer`'s first `inner.end` elements, so the answer keeps jq's offset and a
+    ///   later slice reaching 65,536 into the copy copies, as jq's does
+    ///   (`.[65536:][1:] as $x | $x[65535:65536]` is a fresh array in both).
     ///
     /// # Panics
     ///
@@ -2693,7 +2700,10 @@ impl<V: Teardown + Clone> ArrayOf<V> {
         if inner.start == inner.end {
             return Self::new();
         }
-        Self::from_slice(&self[outer.start + inner.start..outer.start + inner.end])
+        if inner.start == 0 || inner.end <= JQ_SLICE_OFFSET_LIMIT {
+            return Self::from_slice(&self[outer.start + inner.start..outer.start + inner.end]);
+        }
+        Self::from_slice(&self[outer.start..outer.start + inner.end]).slice(inner)
     }
 
     /// Narrow this array to `range` of its window in place: the fold step's
@@ -13968,6 +13978,36 @@ mod array_window_tests_6659 {
         assert_eq!(values(&stepped), [at, at + 1]);
         assert_eq!(stepped.inner.len(), 2);
         assert!(!stepped.ptr_eq(&a.slice(limit..limit + 2)));
+    }
+
+    /// #8425 review: where the second range of a copied first one ends past 65,536, the answer
+    /// keeps jq's offset `inner.start` on the copy, so a later slice reaching 65,536 into the copy
+    /// is a copy (a fresh node per evaluation), as in jq, not a view.
+    #[test]
+    fn a_slice_of_a_copied_slice_keeps_jqs_offset_past_the_limit_8425() {
+        let limit = JQ_SLICE_OFFSET_LIMIT;
+        let a = ints(0..(2 * limit + 10) as i64);
+        let outer = limit..2 * limit + 10;
+        let later = |a: &ArrayVec| {
+            a.slice_of_slice(outer.clone(), 1..limit + 5)
+                .slice(limit - 1..limit)
+        };
+        assert!(
+            !later(&a).ptr_eq(&later(&a)),
+            "offset 1 + 65,535 copies in jq"
+        );
+        assert_eq!(values(&later(&a)), [(2 * limit) as i64]);
+        // Below the limit a later slice is a view in both, whatever the copy's offset.
+        let x = a.slice_of_slice(outer.clone(), 1..limit);
+        assert!(x
+            .slice(limit - 2..limit - 1)
+            .ptr_eq(&x.slice(limit - 2..limit - 1)));
+        // From offset 0 the inner range alone is kept, and a later slice past the limit copies.
+        let y = a.slice_of_slice(outer.clone(), 0..limit + 5);
+        assert_eq!(y.inner.len(), limit + 5);
+        assert!(!y.slice(limit..limit + 1).ptr_eq(&y.slice(limit..limit + 1)));
+        // Past the limit the copy holds `inner.end` elements, not the whole first range.
+        assert_eq!(a.slice_of_slice(outer, 1..limit + 5).inner.len(), limit + 5);
     }
 
     #[test]

@@ -204,6 +204,36 @@ fn a_slice_of_a_slice_is_a_window_at_the_composed_offset_8425() -> Result<()> {
             "{a:[nan,1,2]} | 0 as $i | .a[$i:2][0:1] == .a[0:1]",
             "true\n",
         ),
+        // A slice of a copied slice sits at jq's offset on the copy, so a later slice reaching
+        // 65,536 into the copy copies (`false`), and one below it is a view (`true`).
+        row(
+            "[range(140000)|nan] | .[65536:][1:] as $x | $x[65535:65536] == $x[65535:65536]",
+            "false\n",
+        ),
+        row(
+            "[range(140000)|nan] | [.[65536:][1:]] | .[0][65535:65536] == .[0][65535:65536]",
+            "false\n",
+        ),
+        row(
+            "[range(140000)|nan] | 65536 as $i | .[$i:][1:] as $x | $x[65535:65536] == $x[65535:65536]",
+            "false\n",
+        ),
+        row(
+            "[range(140000)|nan] | .[65536:][1:] as $x | $x[65534:65535] == $x[65534:65535]",
+            "true\n",
+        ),
+        row(
+            "[range(140000)|nan] | .[65535:][0:1] == .[65535:][0:1]",
+            "true\n",
+        ),
+        row(
+            "[range(140000)|nan] | .[65535:][1:] as $x | $x[65534:65535] == $x[65534:65535]",
+            "true\n",
+        ),
+        row(
+            "[range(140000)|nan] | .[65536:][0:] as $x | $x[65535:65536] == $x[65535:65536]",
+            "true\n",
+        ),
     ];
     check(rows)
 }

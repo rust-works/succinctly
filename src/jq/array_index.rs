@@ -957,6 +957,7 @@ pub(crate) mod memo {
     /// a test pinning when the index is built must read only arrays `f` does not. Restoring the
     /// memo would mean cloning its indexes per call, which is the quadratic debug-build cost
     /// #8413 removed.
+    #[cfg(debug_assertions)]
     #[inline(always)]
     pub(crate) fn uncounted<R>(f: impl FnOnce() -> R) -> R {
         #[cfg(test)]
@@ -1367,6 +1368,7 @@ pub(crate) mod memo {
 
     pub(crate) fn note_wide<E: DocumentElements>(_elements: &E, _len: usize) {}
 
+    #[cfg(debug_assertions)]
     pub(crate) fn uncounted<R>(f: impl FnOnce() -> R) -> R {
         f()
     }
