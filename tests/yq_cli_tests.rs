@@ -10898,9 +10898,10 @@ fn test_yaml_explicit_tag_resolves_in_computed_key_and_slice_bound_903() -> Resu
     assert_eq!(code, 0);
     assert_eq!(matched.trim(), "matched");
 
+    // #8438: a slice bound reads the sliced array, so the tagged bound is an element of it.
     let (sliced, code) = run_yq_stdin(
-        ".arr[.k:3]",
-        "k: !!int \"1\"\narr: [10, 20, 30, 40]\n",
+        ".arr[(.[3]):3]",
+        "arr: [10, 20, 30, !!int \"1\"]\n",
         &["-o=json", "-I=0"],
     )?;
     assert_eq!(code, 0);
@@ -30443,10 +30444,14 @@ fn test_object_slice_owned_target_1102() -> Result<()> {
 /// succinctly's own two syntactic forms of the same operation must behave
 /// the same way once their bounds resolve to the same values, matching
 /// #1065's own established precedent of testing both forms.
+///
+/// #8438: yq reads a slice's bounds against the value it slices, so `.data[.from:.to]` reads
+/// `.from` from `.data` and raises (`strconv.ParseInt: parsing "null"` in yq v4.53.3); the bounds
+/// come in through variables instead, which is the same object slice with computed bounds.
 #[test]
 fn test_object_slice_computed_bounds_1102() -> Result<()> {
     let (out, code) = run_yq_stdin(
-        ".items[] | .data[.from:.to]",
+        ".items[] | .from as $f | .to as $t | .data[$f:$t]",
         r#"{"items":[{"data":{"a":1,"b":2,"c":3},"from":0,"to":2}]}"#,
         &["-o", "json", "-I0"],
     )?;
