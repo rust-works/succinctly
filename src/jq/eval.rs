@@ -15169,6 +15169,13 @@ enum StreamDoor {
 /// where the door reads nothing: yq mode, another shape, and an embed table up, since an output may
 /// be a node of `input` a binding tracks (#7132). [`eval_each_owned`]'s lazy route and
 /// [`eval_owned_input`]'s eager one both ask it before their bridges.
+///
+/// `None` over a scalar too: the bridge writes a scalar out at its own small size, so the door has
+/// nothing to save there and would only add its own reading to a stage the bridge runs at once.
+/// A fold step's input-free operand reaches here over `null` on every step
+/// (`reduce range(800) as $t ([]; . + [$t | tostring | split("")])`, the perf guard's
+/// `fold_append`), where reading `[$t | tostring | split("")]` stage by stage cost 11% more
+/// instructions than bridging it (#8508's CI).
 #[cold]
 #[inline(never)]
 fn owned_stream_door<S: EvalSemantics>(
@@ -15177,6 +15184,9 @@ fn owned_stream_door<S: EvalSemantics>(
     optional: bool,
     sink: &mut dyn FnMut(OwnedValue) -> Demand,
 ) -> Option<StreamDoor> {
+    if !matches!(input, OwnedValue::Array(_) | OwnedValue::Object(_)) {
+        return None;
+    }
     let shape = lone_door_shape(expr).unwrap_or(expr);
     if S::TAG != EvalTag::Jq
         || !(matches!(shape, Expr::Array(_)) || stream_stage(shape))

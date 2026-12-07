@@ -121,9 +121,9 @@ fn the_rows_answer_on_the_document_route_too_5554() -> Result<()> {
 #[test]
 fn a_walk_past_the_native_stack_floor_refuses_at_exit_5_5554() -> Result<()> {
     for filter in [
-        // The re-index bridge (a generator element keeps it: `[., 1]` is answered off the tree,
-        // #6620), and a walk of its own.
-        format!("{PAST_THE_FLOOR} | [., (1, 2)] | length"),
+        // The re-index bridge (a generator element no door reads keeps it: `[., 1]` is answered off
+        // the tree, #6620, and `[., (1, 2)]` too since #8468), and a walk of its own.
+        format!("{PAST_THE_FLOOR} | [., ((1, 2) as $x | $x)] | length"),
         format!("{PAST_THE_FLOOR} | flatten"),
         // #6620: a constructor of reads answers off the tree, and the walk after it is what refuses.
         format!("{PAST_THE_FLOOR} | [., .] | flatten"),
@@ -131,8 +131,8 @@ fn a_walk_past_the_native_stack_floor_refuses_at_exit_5_5554() -> Result<()> {
         format!("{PAST_THE_FLOOR} as $v | reduce $v as $x (0; if $x then 1 else 2 end)"),
         // A resource limit (#2132's table, #3261's row): no spelling of `try` absorbs it.
         format!("try ({PAST_THE_FLOOR} | flatten) catch 0"),
-        format!("[{PAST_THE_FLOOR} | [., (1, 2)]?] | length"),
-        format!("[try ({PAST_THE_FLOOR} | [., (1, 2)])] | length"),
+        format!("[{PAST_THE_FLOOR} | [., ((1, 2) as $x | $x)]?] | length"),
+        format!("[try ({PAST_THE_FLOOR} | [., ((1, 2) as $x | $x)])] | length"),
     ] {
         let (stdout, stderr, code) = run_jq_full(&["-nc", &filter], None)?;
         assert_eq!(code, 5, "{filter}: {stderr}");
@@ -150,6 +150,9 @@ fn a_walk_past_the_native_stack_floor_refuses_at_exit_5_5554() -> Result<()> {
         // #6620: and a constructor of reads builds from the tree without walking the value it holds.
         (format!("{PAST_THE_FLOOR} | [., 1] | length"), "2\n"),
         (format!("{PAST_THE_FLOOR} | [., .] | length"), "2\n"),
+        // #8468: a generator element is read off the tree too. jq 1.7.1 crashes on this value
+        // (SIGSEGV, as on every row here); it answers `3` at a depth it survives.
+        (format!("{PAST_THE_FLOOR} | [., (1, 2)] | length"), "3\n"),
     ] {
         let (stdout, stderr, code) = run_jq_full(&["-nc", &filter], None)?;
         assert_eq!(
