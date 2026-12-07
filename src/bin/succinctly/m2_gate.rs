@@ -220,11 +220,14 @@ fn pipe_streams_each_stage(exprs: &[Expr], yq: bool) -> bool {
 
 /// Whether `next`, the stage after a slice, reads the slice's elements as nodes when the slice
 /// fuses: `.[]` (#8444), or an index read (#8515) -- `.[k]`, `.[k]?`, `.[$k]` and a chain that
-/// starts with one (`.[0].id`).
+/// starts with one (`.[0].id`). A computed key is taken only when it reads no input, as the fused
+/// read takes it (`fusable_slice_closed_index`): `.[.k]` keeps the DOM path.
 fn reads_one_element(next: &Expr) -> bool {
     match next {
         Expr::Iterate | Expr::Index { key: None, .. } => true,
-        Expr::IndexExpr { target, .. } => matches!(**target, Expr::Identity),
+        Expr::IndexExpr { target, key } => {
+            matches!(**target, Expr::Identity) && succinctly::jq::path_mode::is_input_free(key)
+        }
         Expr::Optional(inner) => matches!(**inner, Expr::Index { key: None, .. }),
         Expr::Pipe(chain) => matches!(chain.first(), Some(Expr::Index { key: None, .. })),
         _ => false,
@@ -651,7 +654,13 @@ mod tests {
             assert!(can_use_m2_streaming_yq(&expr), "{f}: {expr:?}");
             assert!(!can_use_m2_streaming(&expr), "{f}: jq's gate is unchanged");
         }
-        for f in [".a[1:] | .b", ".a[1:] | .[0:1]", "(.a[1:] | .[0]) + 1"] {
+        // `.[.k]` reads the input for its key, which the fused read declines.
+        for f in [
+            ".a[1:] | .b",
+            ".a[1:] | .[0:1]",
+            "(.a[1:] | .[0]) + 1",
+            ".a[1:] | .[.k]",
+        ] {
             assert!(!can_use_m2_streaming_yq(&parse(f)), "{f}");
         }
     }

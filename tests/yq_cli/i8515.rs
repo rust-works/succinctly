@@ -311,3 +311,41 @@ fn a_write_from_a_slice_of_an_alias_copies_no_presentation_8515() -> Result<()> 
     }
     Ok(())
 }
+
+/// A string that does not decode has no type to answer: `type` and `tag` raise its decode failure,
+/// in the slice spelling and the plain index alike, where both answered `!!null` and
+/// `select(type == "!!null")` picked the string (#8515's review). yq rejects the whole document
+/// when it loads it (`found unknown escape character`, `found invalid Unicode character escape
+/// code`); `kind` and `style`, which the node answers without decoding, still answer.
+#[test]
+fn a_string_that_does_not_decode_has_no_type_8515() -> Result<()> {
+    let bad_escape = "k: 1\na:\n  - 0\n  - \"\\q\"\n  - [1, \"\\q\"]\n  - 3\n";
+    let surrogate = "a: [0, \"\\ud800\", 2]\n";
+    let json = ["-o=json", "-I=0"];
+    for doc in [bad_escape, surrogate] {
+        for read in [
+            "type",
+            "tag",
+            "[tag, kind, line]",
+            "select(type == \"!!null\") | \"isnull\"",
+            "select(tag == \"!!null\") | \"isnull\"",
+            "tag == \"!!str\"",
+        ] {
+            let plain = run_yq_stdin_with_stderr(&format!(".a[1] | {read}"), doc, &json)?;
+            assert_eq!(plain.0, "", "{read}");
+            assert!(plain.1.starts_with("Error: "), "{read}: {}", plain.1);
+            assert_eq!(plain.2, 1, "{read}");
+            for spelling in [".a[1:] | .[0]", ".a[1:][0]", ".a | .[1:] | .[0]"] {
+                let sliced = run_yq_stdin_with_stderr(&format!("{spelling} | {read}"), doc, &json)?;
+                assert_eq!(sliced, plain, "{spelling} | {read}");
+            }
+        }
+        let (stdout, stderr, code) =
+            run_yq_stdin_with_stderr(".a[1:] | .[0] | [kind, style]", doc, &json)?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            ("[\"scalar\",\"double\"]\n", "", 0)
+        );
+    }
+    Ok(())
+}

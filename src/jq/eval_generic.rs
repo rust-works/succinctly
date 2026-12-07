@@ -3239,9 +3239,35 @@ fn document_value_type_tag<V: DocumentValue>(value: &V) -> &'static str {
 /// (non-cursor) implementation already had this exact limitation; this
 /// function only *adds* the cursor-aware case, which real yq always has.
 fn yq_type_tag<V: DocumentValue>(value: &V, cursor: Option<V::Cursor>) -> String {
+    yq_node_tag(value, cursor).unwrap_or_else(|| document_value_type_tag(value).to_string())
+}
+
+/// [`yq_type_tag`] as `type` and `tag` answer it: a value with no tag of its node's own that does
+/// not decode (`"\q"`, `"\ud800"`, a malformed number) raises its decode failure, as reading its
+/// value does, where [`document_value_type_tag`] has no type to give it and answers `!!null`. yq
+/// rejects such a document when it loads it; answering `!!null` let `select(type == "!!null")`
+/// pick a string (#8515's review). An alias's `""` and an explicit tag are the node's own and need
+/// no decoding, so they still answer. The callers that only name the type in a message keep
+/// [`yq_type_tag`]: the error they build is the one to report.
+fn yq_type_tag_read<V: DocumentValue>(
+    value: &V,
+    cursor: Option<V::Cursor>,
+) -> Result<String, EvalError> {
+    if let Some(tag) = yq_node_tag(value, cursor) {
+        return Ok(tag);
+    }
+    match scalar_decode_error(value) {
+        Some(error) => Err(error),
+        None => Ok(document_value_type_tag(value).to_string()),
+    }
+}
+
+/// The tag `cursor`'s node gives itself (an alias's `""`, an explicit tag, a plain `<<`'s
+/// `!!merge`, a plain timestamp), or `None` when the tag is resolved from the value.
+fn yq_node_tag<V: DocumentValue>(value: &V, cursor: Option<V::Cursor>) -> Option<String> {
     if let Some(c) = cursor {
         if c.is_alias() {
-            return String::new();
+            return Some(String::new());
         }
         // `.map(str::to_string)` inside the closure, not chained outside
         // it: `c` is a local `V::Cursor`, so a `&str` returned through
@@ -3262,25 +3288,27 @@ fn yq_type_tag<V: DocumentValue>(value: &V, cursor: Option<V::Cursor>) -> String
             // A verbatim tag is reported as what it spells, a core one in its `!!` form
             // (`!<tag:yaml.org,2002:binary>` is `!!binary`, `!<!foo>` is `!foo`), as yq reports it
             // (#5836).
-            return match tag
-                .strip_prefix("!<")
-                .and_then(|rest| rest.strip_suffix('>'))
-            {
-                Some(spelled) => match spelled.strip_prefix("tag:yaml.org,2002:") {
-                    Some(core) => format!("!!{core}"),
-                    None => spelled.to_string(),
+            return Some(
+                match tag
+                    .strip_prefix("!<")
+                    .and_then(|rest| rest.strip_suffix('>'))
+                {
+                    Some(spelled) => match spelled.strip_prefix("tag:yaml.org,2002:") {
+                        Some(core) => format!("!!{core}"),
+                        None => spelled.to_string(),
+                    },
+                    None => tag.to_string(),
                 },
-                None => tag.to_string(),
-            };
+            );
         }
         if let Some(tag) = plain_merge_tag(&c, value) {
-            return tag.to_string();
+            return Some(tag.to_string());
         }
         if plain_timestamp(&c, value) {
-            return "!!timestamp".to_string();
+            return Some("!!timestamp".to_string());
         }
     }
-    document_value_type_tag(value).to_string()
+    None
 }
 
 /// [`yq_slices_to_empty_sequence`] for a target that may not be a string at all, in yq mode only:
@@ -23587,7 +23615,8 @@ fn direct_cond_verdict_with<S: EvalSemantics, V: DocumentValue>(
                     .as_ref()?
             } else {
                 let type_name = if S::TAG == EvalTag::Yq {
-                    yq_type_tag(&node, Some(*cursor))
+                    // A value that does not decode raises on the general route.
+                    yq_type_tag_read(&node, Some(*cursor)).ok()?
                 } else if node.is_error() {
                     // A malformed keyword token raises on the general route (#3035).
                     return None;
@@ -48540,9 +48569,10 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
         // matrix. `Builtin::Tag`'s own arm just below reuses the identical
         // function, so the two stay consistent with each other (real yq's
         // own `type` is a plain alias of `tag`).
-        Builtin::Type if S::TAG == EvalTag::Yq => {
-            GenericResult::Owned(OwnedValue::String(yq_type_tag(&value, cursor).into()))
-        }
+        Builtin::Type if S::TAG == EvalTag::Yq => match yq_type_tag_read(&value, cursor) {
+            Ok(tag) => GenericResult::Owned(OwnedValue::String(tag.into())),
+            Err(error) => GenericResult::Error(error),
+        },
         Builtin::Type => {
             // #3035: a malformed keyword token (`nullx`, `truex`,
             // `falsey`, or a truncated `nul`/`tru`/`fals`) decodes to
@@ -48570,9 +48600,10 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
         // fallback below, which reindexes to JSON and loses cursor/tag
         // info entirely) is what left `tag` wrong for a custom `!mytag` in
         // the first place. See `yq_type_tag`'s own doc comment.
-        Builtin::Tag => {
-            GenericResult::Owned(OwnedValue::String(yq_type_tag(&value, cursor).into()))
-        }
+        Builtin::Tag => match yq_type_tag_read(&value, cursor) {
+            Ok(tag) => GenericResult::Owned(OwnedValue::String(tag.into())),
+            Err(error) => GenericResult::Error(error),
+        },
 
         Builtin::Length => {
             if cursor_is_null(&value, cursor.as_ref()) {

@@ -41336,13 +41336,14 @@ fn test_map_over_empty_container_757() -> Result<()> {
 
 /// #757: routing `map` through the M2 path also moves it onto that path's
 /// existing multi-document separator convention. `produces_output()` answers
-/// `true` for a not-yet-drained `LazySeq` (as it already does for `Error`),
-/// so a `---` is written ahead of a document whose `map` then fails and emits
-/// nothing. That is a pre-existing M2 quirk, not one this change introduced --
-/// the already-streaming `.a.b` behaves identically on the same shape, while
-/// the DOM path (`-P`) suppresses the separator for both. Pinned here so the
-/// two paths' divergence is visible and a later fix has to update a test
-/// rather than silently change output.
+/// `true` for a not-yet-drained `LazySeq`, so a `---` is written ahead of a
+/// document whose `map` then fails and emits nothing. That is a pre-existing
+/// M2 quirk, not one this change introduced, while the DOM path (`-P`)
+/// suppresses the separator. Pinned here so the two paths' divergence is
+/// visible and a later fix has to update a test rather than silently change
+/// output. A result that is an error outright writes no separator since #8522,
+/// so the already-streaming `.a.b` now prints what yq and the DOM path print;
+/// the lazy result that fails while it streams is the rest of #8522.
 #[test]
 fn test_map_multidoc_separator_matches_other_m2_expressions_757() -> Result<()> {
     // #2482: an array target, not a scalar (`a: 5` no longer errors here in
@@ -41353,9 +41354,10 @@ fn test_map_multidoc_separator_matches_other_m2_expressions_757() -> Result<()> 
     assert_eq!(map_out, "- 1\n---\n");
     assert_eq!(code, 1);
 
-    // The pre-existing M2 expression, same shape, same trailing separator.
+    // The pre-existing M2 expression, same shape: its result is an error outright, so no
+    // separator is written ahead of it (#8522), as yq writes none.
     let (nav_out, _, code) = run_yq_stdin_with_stderr(".a.b", "a: {b: 1}\n---\na: [1, 2]\n", &[])?;
-    assert_eq!(nav_out, "1\n---\n");
+    assert_eq!(nav_out, "1\n");
     assert_eq!(code, 1);
 
     // The DOM path suppresses it, for `map` and navigation alike.

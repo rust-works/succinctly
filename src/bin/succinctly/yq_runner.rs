@@ -17170,11 +17170,11 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                         } else {
                             $doc_streamed
                         };
-                        // A comma that failed in a branch prints the diagnostic and nothing else, not even a
-                        // document separator ahead of it (#5283); one expression keeps its own rule.
-                        let produces_output = result.produces_output()
-                            && !((is_m2_streamable_comma || streams_nodes)
-                                && result.is_failure());
+                        // A result that fails prints the diagnostic and nothing else, not even a document
+                        // separator ahead of it: a comma's failed branch (#5283), and a document whose one
+                        // result raises, where yq stops the run with no `---` after the last document it
+                        // printed (#8522).
+                        let produces_output = result.produces_output() && !result.is_failure();
                         doc_has_output |= produces_output;
                         // `produces_output` is an exhaustive match on
                         // `GenericResult`, not a hand-maintained exclusion
