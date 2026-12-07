@@ -576,6 +576,18 @@ fn word_min_excess_unrolled(word: u64) -> (i8, i16) {
     (min_clamped, total)
 }
 
+/// Exact maximum prefix excess of `word` (over bits `0..64`, including `0` before bit 0).
+///
+/// Also exact for a partial word of `bits` (`1..=64`) low bits whose high `64 - bits` bits are
+/// zero: flipping every bit turns opens into closes and vice versa, so the maximum prefix excess
+/// of `word` equals `-min_excess(!word)`, and the trailing `1`s in `!word` only raise its running
+/// excess and never lower its minimum (#8345).
+#[inline]
+fn word_max_excess(word: u64) -> i64 {
+    let (min_neg, _) = word_min_excess_unrolled(!word);
+    -i64::from(min_neg)
+}
+
 /// Build L0 index (per-word min excess and total excess).
 ///
 /// Uses the unrolled scalar optimization which provides ~17-21% speedup
@@ -3070,6 +3082,113 @@ impl<W: AsRef<[u64]>, S: SelectSupport> BalancedParens<W, S> {
         let close = self.find_close(p)?;
         Some((close - p) / 2)
     }
+
+    /// The height of the subtree rooted at open parenthesis `p`, capped at `cap` (#8345).
+    ///
+    /// `0` for a leaf `()` (no children), else one more than the tallest child: mathematically
+    /// equal to the maximum prefix excess over `(p + 1)..find_close(p)`, since `find_close(p)`
+    /// guarantees that interior range is balanced. Scans word by word, skipping any word whose
+    /// popcount cannot raise the running maximum, handling alternating open/close runs without a
+    /// table lookup, and using the byte excess tables otherwise.
+    ///
+    /// Returns `None` if `p` is out of bounds, is not an open parenthesis, or has no matching
+    /// close parenthesis.
+    pub fn subtree_height_capped(&self, p: usize, cap: usize) -> Option<usize> {
+        if !self.is_open(p) {
+            return None;
+        }
+        let close = self.find_close(p)?;
+        if cap == 0 || close <= p + 1 {
+            return Some(0);
+        }
+
+        let start = p + 1;
+        let end = close;
+        let cap_i64 = i64::try_from(cap).unwrap_or(i64::MAX);
+        let words = self.words.as_ref();
+
+        let first_word = start / 64;
+        let start_bit = start % 64;
+        let last_word = (end - 1) / 64;
+        let end_bit = ((end - 1) % 64) + 1;
+
+        let mut excess = 0i64;
+        let mut max_excess = 0i64;
+
+        // Process one masked word of `bits` (1..=64) low bits (high `64 - bits` bits are 0).
+        // Returns `true` if `max_excess` reached `cap_i64`.
+        #[inline(always)]
+        fn step_word(
+            word: u64,
+            bits: usize,
+            cap_i64: i64,
+            excess: &mut i64,
+            max_excess: &mut i64,
+        ) -> bool {
+            let opens = i64::from(word.count_ones());
+            if *excess + opens > *max_excess {
+                // With no adjacent `11` pair, prefix excess over `0..bits` never rises above
+                // `word & 1` (1 when bit 0 is an open, 0 when bit 0 is a close): every wide run
+                // of scalar leaves `()()()...` settles in two bit ops with no table lookups.
+                let word_max = if (word & (word >> 1)) == 0 {
+                    (word & 1) as i64
+                } else {
+                    word_max_excess(word)
+                };
+                let peak = *excess + word_max;
+                if peak > *max_excess {
+                    *max_excess = peak;
+                    if *max_excess >= cap_i64 {
+                        return true;
+                    }
+                }
+            }
+            *excess += 2 * opens - bits as i64;
+            false
+        }
+
+        if first_word == last_word {
+            let bits = end - start;
+            let mask = if bits == 64 {
+                u64::MAX
+            } else {
+                (1u64 << bits) - 1
+            };
+            let word = (words[first_word] >> start_bit) & mask;
+            if step_word(word, bits, cap_i64, &mut excess, &mut max_excess) {
+                return Some(cap);
+            }
+            return Some(max_excess as usize);
+        }
+
+        {
+            let bits = 64 - start_bit;
+            let word = words[first_word] >> start_bit;
+            if step_word(word, bits, cap_i64, &mut excess, &mut max_excess) {
+                return Some(cap);
+            }
+        }
+
+        for &word in &words[first_word + 1..last_word] {
+            if step_word(word, 64, cap_i64, &mut excess, &mut max_excess) {
+                return Some(cap);
+            }
+        }
+
+        {
+            let mask = if end_bit == 64 {
+                u64::MAX
+            } else {
+                (1u64 << end_bit) - 1
+            };
+            let word = words[last_word] & mask;
+            if step_word(word, end_bit, cap_i64, &mut excess, &mut max_excess) {
+                return Some(cap);
+            }
+        }
+
+        Some(max_excess as usize)
+    }
 }
 
 #[cfg(test)]
@@ -5474,6 +5593,204 @@ mod max_excess_tests {
                     max > bound as i64,
                     "len {len}, bound {bound}, max {max}"
                 );
+            }
+        }
+    }
+
+    fn walk_subtree_height(tree: &BalancedParens<Vec<u64>>, p: usize, cap: usize) -> usize {
+        if cap == 0 {
+            return 0;
+        }
+        let mut tallest = 0;
+        let mut child = tree.first_child(p);
+        while let Some(c) = child {
+            tallest = tallest.max(1 + walk_subtree_height(tree, c, cap - 1));
+            if tallest >= cap {
+                return cap;
+            }
+            child = tree.next_sibling(c);
+        }
+        tallest
+    }
+
+    #[test]
+    fn subtree_height_capped_handles_boundaries_and_word_edges_8345() {
+        // Empty BP, non-open positions, out-of-bounds, and unclosed opens return None.
+        assert_eq!(bp("").subtree_height_capped(0, 10), None);
+        let leaf = bp("()");
+        for cap in [0, 1, 10, usize::MAX] {
+            assert_eq!(leaf.subtree_height_capped(0, cap), Some(0));
+        }
+        assert_eq!(leaf.subtree_height_capped(1, 10), None);
+        assert_eq!(leaf.subtree_height_capped(2, 10), None);
+
+        let unclosed = bp("((()(");
+        assert_eq!(unclosed.subtree_height_capped(0, 10), None);
+        assert_eq!(unclosed.subtree_height_capped(1, 10), None);
+        assert_eq!(unclosed.subtree_height_capped(2, 10), Some(0));
+        assert_eq!(unclosed.subtree_height_capped(4, 10), None);
+
+        // Nested chains across 64-bit word boundaries and MAX_NESTING_DEPTH.
+        for depth in [1usize, 2, 62, 63, 64, 65, 66, 127, 128, 129, 255, 256, 257] {
+            let nest = format!("{}{}", "(".repeat(depth), ")".repeat(depth));
+            let tree = bp(&nest);
+            let h = depth - 1;
+            assert_eq!(tree.subtree_height_capped(0, 0), Some(0), "depth {depth}");
+            if h > 0 {
+                assert_eq!(
+                    tree.subtree_height_capped(0, h - 1),
+                    Some(h - 1),
+                    "depth {depth}"
+                );
+            }
+            assert_eq!(tree.subtree_height_capped(0, h), Some(h), "depth {depth}");
+            assert_eq!(
+                tree.subtree_height_capped(0, h + 1),
+                Some(h),
+                "depth {depth}"
+            );
+            assert_eq!(
+                tree.subtree_height_capped(0, usize::MAX),
+                Some(h),
+                "depth {depth}"
+            );
+        }
+
+        // Exact 64-bit interior (start_bit == 0, end_bit == 64):
+        // prefix of 31 pairs (62 bits) + '(' at 62 + '(' at 63 -> interior 64..128 (64 bits, same word)
+        // and interior 64..256 (192 bits, 3 full words).
+        let prefix = format!("{}((", "()".repeat(31)); // len 64, open at 63
+        let same_word_64 = format!("{prefix}{}))", "()".repeat(32));
+        let tree_64 = bp(&same_word_64);
+        assert_eq!(tree_64.find_close(63), Some(128));
+        assert_eq!(tree_64.subtree_height_capped(63, 10), Some(1));
+        assert_eq!(tree_64.subtree_height_capped(63, 1), Some(1));
+
+        let multi_word_192 = format!("{prefix}{}))", "()".repeat(96));
+        let tree_192 = bp(&multi_word_192);
+        assert_eq!(tree_192.find_close(63), Some(256));
+        assert_eq!(tree_192.subtree_height_capped(63, 10), Some(1));
+        assert_eq!(tree_192.subtree_height_capped(63, 1), Some(1));
+
+        // Subtree embedded at every bit offset 0..64: single-word, two-word straddle, and
+        // multi-word with interior full words, hitting cap in first, interior, and last words.
+        for offset in 0..64 {
+            let pad = "(".repeat(offset);
+            let close_pad = ")".repeat(offset);
+            // Wide flat alternating run + deep tail (exercises alternating fast path + word_max_excess).
+            let flat_then_deep = format!(
+                "{pad}({}{}{}){close_pad}",
+                "()".repeat(70),
+                "(".repeat(12),
+                ")".repeat(12),
+            );
+            let tree = bp(&flat_then_deep);
+            assert_eq!(
+                tree.subtree_height_capped(offset, 20),
+                Some(12),
+                "flat_then_deep offset {offset}"
+            );
+            assert_eq!(
+                tree.subtree_height_capped(offset, 5),
+                Some(5),
+                "flat_then_deep capped offset {offset}"
+            );
+
+            // Deep head + wide flat tail (exercises popcount skip once max_excess > excess + opens).
+            let deep_then_flat = format!(
+                "{pad}({}{}{}){close_pad}",
+                "(".repeat(40),
+                ")".repeat(40),
+                "()".repeat(100),
+            );
+            let tree = bp(&deep_then_flat);
+            assert_eq!(
+                tree.subtree_height_capped(offset, 50),
+                Some(40),
+                "deep_then_flat offset {offset}"
+            );
+            assert_eq!(
+                tree.subtree_height_capped(offset, 40),
+                Some(40),
+                "deep_then_flat exact cap offset {offset}"
+            );
+            assert_eq!(
+                tree.subtree_height_capped(offset, 10),
+                Some(10),
+                "deep_then_flat early cap offset {offset}"
+            );
+        }
+    }
+
+    #[test]
+    fn subtree_height_capped_agrees_with_tree_walk_8345() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let next_rand = |s: &mut u64| -> u64 {
+            *s ^= *s << 13;
+            *s ^= *s >> 7;
+            *s ^= *s << 17;
+            *s
+        };
+
+        // 250 balanced random trees + 250 arbitrary random bitstrings (which contain closed subtrees).
+        for case in 0..500 {
+            let parens = if case < 250 {
+                // Random valid Dyck word of 2*n parentheses (up to 350 pairs = 700 bits).
+                let pairs = (next_rand(&mut state) % 350) as usize;
+                let mut s = String::with_capacity(2 * pairs);
+                let mut opened = 0usize;
+                let mut closed = 0usize;
+                while opened < pairs || closed < pairs {
+                    let can_open = opened < pairs;
+                    let can_close = closed < opened;
+                    let open = match (can_open, can_close) {
+                        (true, false) => true,
+                        (false, true) => false,
+                        (true, true) => next_rand(&mut state) & 1 == 0,
+                        (false, false) => unreachable!(),
+                    };
+                    if open {
+                        s.push('(');
+                        opened += 1;
+                    } else {
+                        s.push(')');
+                        closed += 1;
+                    }
+                }
+                s
+            } else {
+                let len = (next_rand(&mut state) % 700) as usize;
+                let bias = 3 + (next_rand(&mut state) % 4);
+                (0..len)
+                    .map(|_| {
+                        if next_rand(&mut state) % 8 < bias {
+                            '('
+                        } else {
+                            ')'
+                        }
+                    })
+                    .collect()
+            };
+            let tree = bp(&parens);
+            // Sample up to 32 open positions per tree (always including 0 and positions near word boundaries).
+            for p in 0..tree.len() {
+                if !tree.is_open(p) {
+                    continue;
+                }
+                if p > 8 && p % 17 != 0 && (p % 64) > 2 && (p % 64) < 62 {
+                    continue;
+                }
+                if tree.find_close(p).is_none() {
+                    assert_eq!(tree.subtree_height_capped(p, 256), None);
+                    continue;
+                }
+                for cap in [0, 1, 2, 5, 16, 64, 256, usize::MAX] {
+                    assert_eq!(
+                        tree.subtree_height_capped(p, cap),
+                        Some(walk_subtree_height(&tree, p, cap)),
+                        "case {case}, p {p}, cap {cap}"
+                    );
+                }
             }
         }
     }

@@ -15510,14 +15510,27 @@ fn embed_lazy<S: EvalSemantics, C: DocumentCursor>(cursor: &C) -> embed_table::L
 /// check when `d + height < MAX_NESTING_DEPTH` (and, a scalar leaf being no check of the walk's
 /// since #6631, also when it is one level more); a height at `cap` already fails that for every
 /// `d >= 1`, so the recursion stops there.
+///
+/// Uses [`DocumentCursor::subtree_height`] (word-wise balanced-parentheses excess scan, #8345)
+/// when the cursor provides one, falling back to a `first_child`/`next_sibling` walk otherwise.
 fn cursor_height<C: DocumentCursor>(cursor: &C, cap: usize) -> usize {
+    if let Some(height) = cursor.subtree_height(cap) {
+        return height;
+    }
+    cursor_height_walk(cursor, cap)
+}
+
+/// Fallback per-node `first_child`/`next_sibling` walk for [`cursor_height`], used when
+/// [`DocumentCursor::subtree_height`] returns `None` (a format without a BP tree or an unclosed
+/// node) and as the differential oracle in tests (#8345).
+fn cursor_height_walk<C: DocumentCursor>(cursor: &C, cap: usize) -> usize {
     if cap == 0 {
         return 0;
     }
     let mut tallest = 0;
     let mut child = cursor.first_child();
     while let Some(c) = child {
-        tallest = tallest.max(1 + cursor_height(&c, cap - 1));
+        tallest = tallest.max(1 + cursor_height_walk(&c, cap - 1));
         if tallest >= cap {
             return cap;
         }
@@ -17030,6 +17043,142 @@ fn a_run_leaves_a_handle_on_what_it_registered_8289() {
         let member = map.get("a").expect("a");
         assert!(held[0].shares_storage_with(member), "a handle, not a copy");
     });
+}
+
+/// [`cursor_height`] (via [`DocumentCursor::subtree_height`]'s word-wise BP excess scan) agrees
+/// with [`cursor_height_walk`] on every node of diverse JSON and YAML documents, across caps up
+/// to and past [`MAX_NESTING_DEPTH`], and falls back to the walk on an unclosed BP node (#8345).
+#[cfg(all(test, feature = "std"))]
+#[test]
+fn cursor_height_agrees_with_walk_for_json_and_yaml_8345() {
+    use crate::json::JsonIndex;
+    use crate::yaml::YamlIndex;
+
+    fn check_all_nodes<C: DocumentCursor>(root: C) {
+        let caps = [0, 1, 2, 3, 10, 64, MAX_NESTING_DEPTH, usize::MAX];
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            for cap in caps {
+                assert_eq!(
+                    cursor_height(&node, cap),
+                    cursor_height_walk(&node, cap),
+                    "node {} cap {cap}",
+                    node.node_id()
+                );
+            }
+            let mut child = node.first_child();
+            while let Some(c) = child {
+                stack.push(c);
+                child = c.next_sibling();
+            }
+        }
+    }
+
+    // Wide array spanning multiple 64-bit BP words, nested objects, scalars, empty containers,
+    // duplicate keys, and a chain deep enough to cross MAX_NESTING_DEPTH.
+    let wide = format!(
+        r#"{{"wide":[{}],"empty":{{}},"empty_arr":[],"dup":1,"dup":[2,[3,[4]]]}}"#,
+        (0..300)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let deep = format!(
+        "{}1{}",
+        "[".repeat(MAX_NESTING_DEPTH + 4),
+        "]".repeat(MAX_NESTING_DEPTH + 4)
+    );
+    let mut chain = String::from("null");
+    for level in (0..16).rev() {
+        let nums: Vec<String> = (1..200).map(|n| n.to_string()).collect();
+        chain = format!(r#"{{"p":[{level},{}],"a":{chain}}}"#, nums.join(","));
+    }
+    for doc in [
+        "null",
+        "42",
+        "[]",
+        "{}",
+        "[1]",
+        r#"{"a":1}"#,
+        r#"{"a":[1,{"b":[]},true,null,"x"]}"#,
+        &wide,
+        &deep,
+        &chain,
+    ] {
+        let bytes = doc.as_bytes();
+        let index = JsonIndex::build(bytes);
+        check_all_nodes(index.root(bytes));
+    }
+
+    // A non-open BP position (e.g., the close paren of `[]`) returns `None` from
+    // `subtree_height`, exercising `cursor_height`'s fallback to `cursor_height_walk`.
+    let empty_arr = b"[]";
+    let empty_index = JsonIndex::build(empty_arr);
+    let close_cursor = crate::json::light::JsonCursor::from_bp_position(&empty_index, empty_arr, 1);
+    assert_eq!(close_cursor.subtree_height(MAX_NESTING_DEPTH), None);
+    assert_eq!(cursor_height(&close_cursor, MAX_NESTING_DEPTH), 0);
+    assert_eq!(
+        cursor_height(&close_cursor, MAX_NESTING_DEPTH),
+        cursor_height_walk(&close_cursor, MAX_NESTING_DEPTH)
+    );
+
+    // Unclosed JSON input still agrees with the walk.
+    let unclosed = b"[[[";
+    let unclosed_index = JsonIndex::build(unclosed);
+    check_all_nodes(unclosed_index.root(unclosed));
+
+    // YAML documents: block & flow sequences/mappings, anchors, aliases, merge keys, scalars,
+    // empty containers, multi-document streams, and wide sequences.
+    let wide_yaml_items: String = (0..150).map(|i| format!("  - {i}\n")).collect();
+    let wide_yaml = format!("a: &anchor\n  x: 1\n  y: [2, 3, {{z: 4}}]\nb:\n  <<: *anchor\n  alias: *anchor\nwide:\n{wide_yaml_items}");
+    for doc in [
+        "scalar\n",
+        "[]\n",
+        "{}\n",
+        "- 1\n- 2\n",
+        "a: 1\nb:\n  c:\n    - d\n    - [e, f]\n",
+        "---\n- 1\n---\n{a: [2, 3]}\n",
+        &wide_yaml,
+    ] {
+        let bytes = doc.as_bytes();
+        let index = YamlIndex::build(bytes).expect("valid yaml");
+        check_all_nodes(index.root(bytes));
+    }
+}
+
+/// Exact [`MAX_NESTING_DEPTH`] boundary for [`embed_shared_nested`] (#8345, #3179):
+/// a bound subtree of height `h` embedded at `depth` is reused when `depth + h < MAX_NESTING_DEPTH`
+/// and declined when `depth + h == MAX_NESTING_DEPTH`.
+#[cfg(all(test, feature = "std"))]
+#[test]
+fn embed_shared_nested_exact_depth_boundary_8345() {
+    use crate::json::JsonIndex;
+
+    // `{"a": [[[...]]]}` where `.a` is `n` empty-innermost nested arrays:
+    // `[` * n + `]` * n has height `n - 1` (`[]` has height 0, `[[]]` has height 1, ...).
+    // Embedded at `depth = 1` (inside root `{a: ...}`):
+    // - n = MAX_NESTING_DEPTH - 1 => height = MAX_NESTING_DEPTH - 2 => depth + height = MAX_NESTING_DEPTH - 1 < MAX_NESTING_DEPTH => reused
+    // - n = MAX_NESTING_DEPTH     => height = MAX_NESTING_DEPTH - 1 => depth + height = MAX_NESTING_DEPTH     => declined
+    for (n, expect_reused) in [(MAX_NESTING_DEPTH - 1, true), (MAX_NESTING_DEPTH, false)] {
+        let doc = format!(r#"{{"a":{}{}}}"#, "[".repeat(n), "]".repeat(n));
+        let bytes = doc.as_bytes();
+        let index = JsonIndex::build(bytes);
+        let root = index.root(bytes);
+        let child = root
+            .first_child()
+            .and_then(|k| k.next_sibling())
+            .expect(".a");
+        assert_eq!(cursor_height(&child, MAX_NESTING_DEPTH), n - 1);
+
+        let bound = to_owned_cursor::<JqSemantics, _>(&child).expect("child fits");
+        let _guard = embed_table::push(child.node_id(), child.document_token(), bound.clone());
+        let nested = [child.node_id()];
+        let reused = embed_shared_nested::<_, BuildOwned>(&child, 1, &nested);
+        assert_eq!(reused.is_some(), expect_reused, "n={n}");
+        if let Some(val) = reused {
+            assert!(val.shares_storage_with(&bound), "n={n}");
+        }
+    }
 }
 
 /// A run reads its share of the document and switches only when it reads nodes again and again

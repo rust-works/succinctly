@@ -449,6 +449,15 @@ pub trait DocumentCursor: Sized + Copy + Clone {
         None // patchcov: coverage tolerate-line reason="unreachable: every implementor overrides this (JSON since #3179, YAML since #2784), so the default is only what a future format without one would answer"
     }
 
+    /// The height of this node's subtree in the [`first_child`](Self::first_child)/
+    /// [`next_sibling`](Self::next_sibling) tree, capped at `cap` (#8345): `0` for a leaf
+    /// (a node with no children), else one more than the tallest child. `None` where the
+    /// format cannot answer cheaply (or the node's subtree is unclosed); the caller falls
+    /// back to walking children.
+    fn subtree_height(&self, _cap: usize) -> Option<usize> {
+        None // patchcov: coverage tolerate-line reason="unreachable: every implementor overrides this (JSON and YAML, #8345), so the default is only what a future format without a BP tree would answer"
+    }
+
     /// Check if this cursor points to a container (array or object) **with
     /// children**.
     ///
