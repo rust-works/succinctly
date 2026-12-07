@@ -68739,8 +68739,11 @@ fn test_computed_slice_key_and_owned_read_match_the_unfused_spelling_4286() -> R
 /// the slice, in yq mode as in jq mode. The rows marked yq v4.53.3 are that tool's own answers; the
 /// out-of-range negative index is the one place yq raises where jq answers `null`, so the fusion
 /// has to leave it to the ordinary route. The unfused spelling (the slice in parentheses) is the
-/// slice-then-read evaluation the fused form must equal, including for a document that carries
-/// comments, anchors and a repeated key, which an owned copy flattens.
+/// slice-then-read evaluation the fused form must equal in value, including for a document that
+/// carries comments, anchors and a repeated key. Compared as JSON: the fused read answers the
+/// element's own node in yq mode (#8515), and the parenthesised slice still builds a copy, which
+/// prints without the node's anchor and style (`tests/yq_cli/i8515.rs` pins the fused side's
+/// YAML against yq).
 #[test]
 fn test_fused_slice_read_matches_the_slice_then_read_spelling_4195() -> Result<()> {
     // yq v4.53.3
@@ -68797,6 +68800,7 @@ fn test_fused_slice_read_matches_the_slice_then_read_spelling_4195() -> Result<(
         ("[$z]", "| .[$z]"),
     ];
     let prelude = "1 as $i | 2 as $j | -2 as $neg | null as $z | ";
+    let as_json = ["-o", "json", "-I", "0"];
     for doc in docs {
         for target in [".", ".k"] {
             for bound in bounds {
@@ -68804,8 +68808,8 @@ fn test_fused_slice_read_matches_the_slice_then_read_spelling_4195() -> Result<(
                     let fused = format!("{prelude}{target}[{bound}]{fused_read}");
                     let unfused = format!("{prelude}({target}[{bound}]) {unfused_read}");
                     assert_eq!(
-                        run_yq_stdin(&fused, doc, &[])?,
-                        run_yq_stdin(&unfused, doc, &[])?,
+                        run_yq_stdin(&fused, doc, &as_json)?,
+                        run_yq_stdin(&unfused, doc, &as_json)?,
                         "{doc:?}: {fused}"
                     );
                 }

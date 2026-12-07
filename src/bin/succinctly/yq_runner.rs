@@ -7712,6 +7712,75 @@ fn may_name_a_node(value: &Expr) -> bool {
     }
 }
 
+/// `path` with each slice component and the index after it folded into the index of the element
+/// they name (#8515): `path(.a[1:] | .[0])` is jq's `["a", {"start": 1, "end": null}, 0]`, and yq's
+/// slice is a sequence of the original element nodes, so the element read is the node `.a[1]`,
+/// which [`static_read_of`] copies as it copies `.c = .a[1]`. A slice of a slice narrows the
+/// window it reads from. `None` when the path holds no slice, and when a slice is not followed by
+/// an index that lands inside it (an index past the slice reads no node; a slice at the end of the
+/// path is a new sequence, not a node), a bound is not an integer, or the slice is not of a sequence.
+fn path_through_slices(path: &OwnedValue, root: &OwnedValue) -> Option<OwnedValue> {
+    let OwnedValue::Array(steps) = path else {
+        return None; // patchcov: coverage tolerate-line reason="unreachable: `path` is the raw output of `path(..)`, always an array (see `meta_path_from_value`)"
+    };
+    if !steps
+        .iter()
+        .any(|step| matches!(step, OwnedValue::Object(_)))
+    {
+        return None;
+    }
+    let int = |v: &OwnedValue| match v {
+        OwnedValue::Int(i) | OwnedValue::NumberLiteral(NumberRepr::Int(i), _) => Some(*i),
+        _ => None,
+    };
+    let mut out: Vec<OwnedValue> = Vec::with_capacity(steps.len());
+    let mut window: Option<std::ops::Range<usize>> = None;
+    for step in steps {
+        if let OwnedValue::Object(bounds) = step {
+            let within = match window.take() {
+                Some(window) => window,
+                None => {
+                    let at = meta_path_from_value(
+                        &OwnedValue::Array(out.iter().cloned().collect()),
+                        root,
+                    )?;
+                    let OwnedValue::Array(items) = owned_value_at(root, &at)? else {
+                        return None;
+                    };
+                    0..items.len()
+                }
+            };
+            let bound = |name: &str| match bounds.get(name) {
+                Some(OwnedValue::Null) => Some(None),
+                Some(v) => int(v).map(Some),
+                None => None,
+            };
+            let range = jq::literal_slice_range(bound("start")?, bound("end")?, within.len());
+            window = Some(within.start + range.start..within.start + range.end);
+            continue;
+        }
+        match window.take() {
+            None => out.push(step.clone()),
+            Some(window) => {
+                let k = int(step)?;
+                let position = if k >= 0 {
+                    usize::try_from(k).ok().filter(|&k| k < window.len())?
+                } else {
+                    window
+                        .len()
+                        .checked_sub(usize::try_from(k.unsigned_abs()).ok()?)?
+                };
+                out.push(OwnedValue::Int(
+                    i64::try_from(window.start + position).ok()?,
+                ));
+            }
+        }
+    }
+    window
+        .is_none()
+        .then(|| OwnedValue::Array(out.into_iter().collect()))
+}
+
 /// The static navigation to the one node `value_expr` evaluates to over `root`, or `None`.
 fn static_read_of(value_expr: &Expr, root: &OwnedValue) -> Option<Expr> {
     let asked = Expr::Builtin(Builtin::Path(Box::new(value_expr.clone())));
@@ -7719,7 +7788,8 @@ fn static_read_of(value_expr: &Expr, root: &OwnedValue) -> Option<Expr> {
     let [path] = paths.as_slice() else {
         return None;
     };
-    let steps = meta_path_from_value(path, root)?;
+    let folded = path_through_slices(path, root);
+    let steps = meta_path_from_value(folded.as_ref().unwrap_or(path), root)?;
     if steps.is_empty() {
         return None;
     }
