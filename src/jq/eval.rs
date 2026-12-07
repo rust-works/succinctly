@@ -15144,122 +15144,65 @@ fn lone_door_shape(expr: &Expr) -> Option<&Expr> {
     })
 }
 
-/// `first(path(f))` and `limit(n; path(f))` as the lone stage (#8448), resolved over the tree and
-/// stopped at the `n`-th path, as a construction's element of that shape is ([`construct_element`]):
-/// the paths, then the error that ended the resolution, if any, unless the stage runs under `?`.
-/// Without it the stage went to the re-index bridge, which wrote the input out at its full size
-/// before resolving one path: `first(path(..))` of a fold whose subtrees share storage was killed at
-/// a 3 GB cap where jq 1.7.1 answers `[]` at once.
-fn eval_owned_path_limit_door<S: EvalSemantics>(
+/// What [`owned_stream_door`] did with a stage it read (#8468).
+enum StreamDoor {
+    /// The stage is answered, each of its outputs already handed to the sink.
+    Answered(Flow),
+    /// The stage is the bridge's after all, met past `emitted` outputs already handed to the sink:
+    /// an operand no arm reads over this input. The bridge runs the stage from the start and drops
+    /// that many outputs, which are the same values: every stage the door reads has no effect, and
+    /// what it answers is what the bridge answers.
+    Declined { emitted: usize },
+}
+
+/// A lone stage or pipe that [`construct_each`] reads past a plain operand ([`stream_stage`]), or an
+/// array construction, answered over the tree just before the re-index bridge, which every other
+/// door has declined by then (#8468): `try ([path(.[0].a)] | length) catch .`, `getpath([0,"a"])`
+/// and `first(path(..)) | length` of a fold whose subtrees share storage each wrote it out at its
+/// full size and were killed at a 3 GB cap where jq 1.7.1 answers at once. It is the one door for
+/// a lone `first(f)` and `limit(n; f)` too, which #8448 answered at the front doors for a `path(f)`.
+///
+/// Each output goes to `sink` as it is read, and the read stops when `sink` asks it to, so `(1,2) |
+/// repeat(.)` streams and `first(f)` runs `f` to its first output, as jq does: #8508's review found
+/// that collecting the outputs first ran an endless generator out of memory. The error that ends
+/// the outputs is the stage's, unless the stage runs under `?`, where the door declines. `None`
+/// where the door reads nothing: yq mode, another shape, and an embed table up, since an output may
+/// be a node of `input` a binding tracks (#7132). [`eval_each_owned`]'s lazy route and
+/// [`eval_owned_input`]'s eager one both ask it before their bridges.
+#[cold]
+#[inline(never)]
+fn owned_stream_door<S: EvalSemantics>(
     expr: &Expr,
     input: &OwnedValue,
     optional: bool,
     sink: &mut dyn FnMut(OwnedValue) -> Demand,
-) -> Option<Flow> {
-    if S::TAG != EvalTag::Jq {
-        return None;
-    }
-    let shape = lone_door_shape(expr)?;
-    if !matches!(shape, Expr::Limit { .. } | Expr::FirstExpr(_)) {
-        return None;
-    }
-    let mut paths = Vec::new();
-    let raised = match construct_element::<S>(shape, input, &mut paths) {
-        Ok(()) => None,
-        Err(ConstructStop::Raised(e)) if !optional => Some(e),
-        Err(_) => return None,
-    };
-    for path in paths {
-        if let Demand::Stop = sink(path) {
-            return Some(Flow::Stopped { pending: None });
-        }
-    }
-    Some(raised.map_or(Flow::Exhausted, |e| Flow::Escaped(Control::Error(e))))
-}
-
-/// A lone stage, or a pipe, that [`construct_element`] reads where it reads more than a plain
-/// operand ([`stream_stage`], [`stream_head`]), answered over the tree just before the re-index
-/// bridge, which every other door has declined by then (#8468): `try ([path(.[0].a)] | length) catch
-/// .`, `getpath([0,"a"])` and `first(path(..)) | length` of a fold whose subtrees share storage each
-/// wrote it out at its full size and were killed at a 3 GB cap where jq 1.7.1 answers at once. Its
-/// outputs, then the error that ended them unless the stage runs under `?`, which declines as the
-/// lone `first`/`limit` door does ([`eval_owned_path_limit_door`]). Under an embed table it
-/// declines: an output may be a node of `input` a binding tracks (#7132). [`eval_each_owned`]'s
-/// lazy route and [`eval_owned_input`]'s eager one both ask it before their bridges.
-#[cold]
-#[inline(never)]
-fn owned_stream_door_collect<S: EvalSemantics>(
-    expr: &Expr,
-    input: &OwnedValue,
-    optional: bool,
-) -> Option<(Vec<OwnedValue>, Option<Control>)> {
+) -> Option<StreamDoor> {
     let shape = lone_door_shape(expr).unwrap_or(expr);
-    let array = matches!(shape, Expr::Array(_));
     if S::TAG != EvalTag::Jq
-        || !(array || stream_stage(shape) || stream_head(shape))
+        || !(matches!(shape, Expr::Array(_)) || stream_stage(shape))
         || super::eval_generic::embed_table_active()
     {
         return None;
     }
-    let mut outputs = Vec::new();
-    let read = match shape {
-        Expr::Array(inner) => {
-            construct_wide_array::<S>(inner, input).map(|built| outputs.push(built))
+    let mut emitted = 0;
+    let read = {
+        let mut each = |value: OwnedValue| {
+            emitted += 1;
+            Ok::<_, ConstructStop>(sink(value))
+        };
+        match shape {
+            Expr::Array(inner) => construct_array::<S>(inner, input, true).and_then(&mut each),
+            _ => construct_each::<S>(shape, input, &mut each),
         }
-        _ => construct_element::<S>(shape, input, &mut outputs),
     };
-    match read {
-        Ok(()) => Some((outputs, None)),
-        Err(ConstructStop::Raised(e)) if !optional => Some((outputs, Some(Control::Error(e)))),
-        Err(_) => None,
-    }
-}
-
-/// An array construction the construct door declined, read again at the bridge (#8468): an element
-/// operand that is a pipe [`construct_read`] does not read is read stage by stage
-/// ([`construct_stages`]), its rest on the evaluator over each output where no arm reads it.
-/// `[.[0] | to_entries | length]` of a fold whose subtrees share storage bridged the whole fold, as
-/// the construct door reads a pipe only as a chain of static steps and slices. Only here, where
-/// every other door has declined: the construct door itself stays the narrow one it was.
-fn construct_wide_array<S: EvalSemantics>(
-    inner: &Expr,
-    input: &OwnedValue,
-) -> Result<OwnedValue, ConstructStop> {
-    let operands = match unwrap_paren(inner) {
-        Expr::Comma(operands) if !operands.is_empty() => operands.as_slice(),
-        Expr::Comma(_) => return Err(ConstructStop::Bridge),
-        other => core::slice::from_ref(other),
-    };
-    let mut elements = Vec::new();
-    for operand in operands {
-        let start = elements.len();
-        match construct_element::<S>(operand, input, &mut elements) {
-            Err(ConstructStop::Bridge) if matches!(unwrap_paren(operand), Expr::Pipe(_)) => {
-                elements.truncate(start);
-                let mut stages = Vec::new();
-                path_stages(operand, &mut stages);
-                construct_stages::<S>(&stages, input, &mut elements)?;
-            }
-            read => read?,
+    Some(match read {
+        Ok(Demand::Continue) => StreamDoor::Answered(Flow::Exhausted),
+        Ok(Demand::Stop) => StreamDoor::Answered(Flow::Stopped { pending: None }),
+        Err(ConstructStop::Raised(e)) if !optional => {
+            StreamDoor::Answered(Flow::Escaped(Control::Error(e)))
         }
-    }
-    Ok(exact_array(elements))
-}
-
-/// [`owned_stream_door_collect`] for [`eval_each_owned`], each output handed to `sink`.
-fn eval_owned_stream_door<S: EvalSemantics>(
-    expr: &Expr,
-    input: &OwnedValue,
-    optional: bool,
-    sink: &mut dyn FnMut(OwnedValue) -> Demand,
-) -> Option<Flow> {
-    let (outputs, control) = owned_stream_door_collect::<S>(expr, input, optional)?;
-    for output in outputs {
-        if let Demand::Stop = sink(output) {
-            return Some(Flow::Stopped { pending: None });
-        }
-    }
-    Some(control.map_or(Flow::Exhausted, Flow::Escaped))
+        Err(_) => StreamDoor::Declined { emitted },
+    })
 }
 
 /// One operand of [`eval_owned_construct`]: a dispatch only, with one `#[inline(never)]` function
@@ -15271,7 +15214,7 @@ fn construct_operand<S: EvalSemantics>(
     let bridge = |answer: Option<OwnedValue>| answer.ok_or(ConstructStop::Bridge);
     match unwrap_paren(expr) {
         Expr::Literal(lit) => Ok(literal_to_owned(lit)),
-        Expr::Array(inner) => construct_array::<S>(inner, input),
+        Expr::Array(inner) => construct_array::<S>(inner, input, false),
         Expr::Object(entries) => construct_object::<S>(entries, input),
         // #8398: a slice of the input (`[.[0:2], .[0:1]]`, `{a: ., b: .[0:1]}`), read as the lone
         // `.[a:b]` stage is ([`eval_owned_slice_door`]): a window on the input's storage, and a
@@ -15328,14 +15271,8 @@ fn construct_getpath<S: EvalSemantics>(
 }
 
 /// Every path `path(path_expr)` yields over `input`, up to `limit` of them, resolved over the tree by
-/// [`path_over_owned`] (#8433) and pushed onto `paths`, for [`construct_operand`] and an array's
-/// elements ([`construct_array`]). An error the resolution raises is [`ConstructStop::Raised`], with
-/// the paths before it already pushed (#8448); a `break` or `halt` declines, as do an `input` that is
-/// not an identity of the bridge, a `path_expr` that may have an effect ([`has_no_effect`]), which
-/// the bridge would run again after a decline, and one that reads a variable or holds a marker,
-/// whose node the resolver may ask after against a root this door cannot name ([`owned_path_door`]
-/// runs only from a rebuilt re-entry for that reason). Without one the paths depend on the value
-/// alone. The resolution stops at the `limit`-th path, as `limit(n; path(f))` stops `f` (#8448).
+/// [`path_over_owned`] (#8433) and pushed onto `paths`, for [`construct_operand`]'s lone path and
+/// [`resolves_no_path`]: [`stream_paths`] collected, stopped at the `limit`-th path.
 #[inline(never)]
 fn construct_paths<S: EvalSemantics>(
     path_expr: &Expr,
@@ -15346,32 +15283,33 @@ fn construct_paths<S: EvalSemantics>(
     if limit == 0 {
         return Err(ConstructStop::Bridge);
     }
-    let mut taken = 0;
     stream_paths::<S>(path_expr, input, &mut |path| {
         paths.push(path);
-        taken += 1;
-        Ok(if taken < limit {
+        Ok(if paths.len() < limit {
             Demand::Continue
         } else {
             Demand::Stop
         })
     })
+    .map(|_| ())
 }
 
-/// [`construct_paths`] with each path handed to `each` as it is resolved, which may stop the
-/// resolution ([`Demand::Stop`]) or end it with its own [`ConstructStop`] (#8468): `path(..) | .,
-/// break $out` under its `label` reads one path of a value whose subtrees share storage, where
-/// collecting every path first walked all of them. The declines are [`construct_paths`]'s.
+/// Each path `path(path_expr)` yields over `input`, resolved over the tree by [`path_over_owned`]
+/// (#8433) and handed to `each` as it is resolved, which may stop the resolution ([`Demand::Stop`],
+/// answered back) or end it with a [`ConstructStop`] of its own (#8468): `path(..) | ., break $out`
+/// under its `label` reads one path of a value whose subtrees share storage, where collecting every
+/// path first walked all of them. An error the resolution raises is [`ConstructStop::Raised`], after
+/// the paths before it (#8448). A `break` or `halt` declines, as do an `input` that is not an
+/// identity of the bridge, a `path_expr` that may have an effect ([`has_no_effect`]), which the
+/// bridge would run again after a decline, and one that reads a variable or holds a marker, whose
+/// node the resolver may ask after against a root this door cannot name ([`owned_path_door`] runs
+/// only from a rebuilt re-entry for that reason). Without one the paths depend on the value alone.
 fn stream_paths<S: EvalSemantics>(
     path_expr: &Expr,
     input: &OwnedValue,
-    each: &mut dyn FnMut(OwnedValue) -> Result<Demand, ConstructStop>,
-) -> Result<(), ConstructStop> {
-    if S::TAG != EvalTag::Jq
-        || !has_no_effect(path_expr)
-        || holds_var(path_expr)
-        || holds_marker(path_expr)
-    {
+    each: &mut Each<'_>,
+) -> Result<Demand, ConstructStop> {
+    if S::TAG != EvalTag::Jq || !paths_may_resolve(path_expr) {
         return Err(ConstructStop::Bridge);
     }
     let root = RootWitness::of_owned::<S>(input);
@@ -15393,8 +15331,21 @@ fn stream_paths<S: EvalSemantics>(
     if let Some(stop) = stopped {
         return Err(stop);
     }
+    demand_of_flow(flow)
+}
+
+/// Whether [`stream_paths`] may resolve `path(path_expr)` at all, told from its shape: no effect, no
+/// variable and no marker.
+fn paths_may_resolve(path_expr: &Expr) -> bool {
+    has_no_effect(path_expr) && !holds_var(path_expr) && !holds_marker(path_expr)
+}
+
+/// A read's [`Flow`] as the door's answer: run out, stopped at its consumer's asking, or ended by an
+/// error, which is the operand's; any other escape is the bridge's.
+fn demand_of_flow(flow: Flow) -> Result<Demand, ConstructStop> {
     match flow {
-        Flow::Exhausted | Flow::Stopped { .. } => Ok(()),
+        Flow::Exhausted => Ok(Demand::Continue),
+        Flow::Stopped { .. } => Ok(Demand::Stop),
         Flow::Escaped(Control::Error(e)) => Err(ConstructStop::Raised(e)),
         Flow::Escaped(_) => Err(ConstructStop::Bridge),
     }
@@ -15409,98 +15360,74 @@ fn holds_marker(expr: &Expr) -> bool {
     })
 }
 
-/// One element operand of [`construct_array`] pushed onto `elements`: every path of a `path(f)`
-/// operand (`[path(f)]` collects them, as `[f]` does any generator's outputs, #8433), the first `n`
-/// of a `limit(n; path(f))` or `first(path(f))` (#8448: the resolution stops there, where collecting
-/// `path(..)` walked the whole value), and the one value of any other operand [`construct_operand`]
-/// answers. A `try` around a `path(f)` or `getpath(P)` keeps the paths before an error and pushes its
-/// handler's one value of the error's payload, or nothing under `?` (#8448), as jq's `try` emits the
-/// body's outputs and then the handler's.
-///
-/// #8468 reads more of jq's control flow around those operands, each as jq 1.7.1 defines it, since
-/// any shape no arm reads sent the whole construction, or the lone stage
-/// ([`eval_owned_stream_door`]), to the re-index bridge, which wrote a value whose subtrees share
-/// storage out at its full size:
-///
-/// - `try B catch H` and `B?` around any operand read here, with a handler read here too
-///   (`catch error` raises the payload again); a `break` crossing one declines, since jq catches it
-///   as its label's value;
-/// - `limit(n; f)` with any count read here, each output of it taken in turn
-///   ([`classify_limit_n`]), and `first(f)` and `isempty(f)` of any operand read here;
-/// - a comma, `empty`, `error` and `error(m)` of a scalar, and `label $name` with the `break $name`
-///   inside it;
-/// - a pipe headed by one of those shapes ([`construct_stages`]);
-/// - `E as $x | ...` (and a destructuring `?//` chain), `E // D`, `any(E; c)`, and `reduce`/`foreach`
-///   over `E` from a literal, where `E` raises before its first output, so they raise its error and
-///   run nothing else.
-fn construct_element<S: EvalSemantics>(
-    operand: &Expr,
-    input: &OwnedValue,
-    elements: &mut Vec<OwnedValue>,
-) -> Result<(), ConstructStop> {
-    match unwrap_paren(operand) {
-        Expr::Builtin(Builtin::Path(path_expr)) => {
-            construct_paths::<S>(path_expr, input, elements, usize::MAX)
+/// The consumer of [`construct_each`]'s outputs: each value in turn, answering whether to read on
+/// ([`Demand::Stop`] ends the read, with no more of the operand run) or ending the read with a
+/// [`ConstructStop`] of its own (#8468).
+type Each<'a> = dyn FnMut(OwnedValue) -> Result<Demand, ConstructStop> + 'a;
+
+/// The shape [`construct_each`] reads an element operand as (#8468). It is the one definition of
+/// the shapes the door reads: [`stream_stage`], which says which stages are offered to the door,
+/// and [`declines_at_once`] read it too, where #8508's review found a second list of the shapes
+/// that had drifted from the arms (every `reduce` and every `del` offered, one pattern from a
+/// literal and a `?` path read).
+enum Element<'e> {
+    /// `path(f)`: each path in turn ([`stream_paths`]).
+    Paths(&'e Expr),
+    /// `limit(n; f)` ([`construct_limit`]).
+    Limit(&'e Expr, &'e Expr),
+    /// `first(f)`.
+    First(&'e Expr),
+    /// `isempty(f)`.
+    IsEmpty(&'e Expr),
+    /// `try B catch H`, and `B?` (no handler), but not a slice under `?`, which is
+    /// [`construct_operand`]'s ([`eval_owned_slice_door`]).
+    Try(&'e Expr, Option<&'e Expr>),
+    /// `a, b, ...`.
+    Comma(&'e [Expr]),
+    /// `empty`.
+    Empty,
+    /// `del(f)` of a path ending in `?`, which hands its input back where `f` names nothing
+    /// ([`del_of_no_path`]).
+    Del(&'e Expr),
+    /// `error` (raising its input) and `error(m)`.
+    Error(Option<&'e Expr>),
+    /// `label $name | body`.
+    Label(&'e str, &'e Expr),
+    /// `break $name`.
+    Break(&'e str),
+    /// A pipe whose first stage is one of these shapes ([`stream_head`]), read stage by stage.
+    Stages(&'e Expr),
+    /// `E as $x | ...`, a `?//` chain, `E // D`, `any(E; c)`, and a `reduce` or `foreach` of one
+    /// pattern over `E` from a literal: read only where `E` raises before its first output, when the
+    /// whole raises that error and runs nothing else.
+    RaisesFirst(&'e Expr),
+    /// Any other operand: its one value, [`construct_operand`]'s.
+    Operand(&'e Expr),
+}
+
+/// [`Element`]'s reading of `operand`.
+fn element_shape(operand: &Expr) -> Element<'_> {
+    let operand = unwrap_paren(operand);
+    match operand {
+        Expr::Builtin(Builtin::Path(path_expr)) => Element::Paths(path_expr),
+        Expr::Limit { n, expr } => Element::Limit(n, expr),
+        Expr::FirstExpr(f) => Element::First(f),
+        Expr::Builtin(Builtin::IsEmpty(f)) => Element::IsEmpty(f),
+        Expr::Try { expr: body, catch } if !construct_stage(operand) => {
+            Element::Try(body, catch.as_deref())
         }
-        Expr::Limit { n, expr } => construct_limit::<S>(n, expr, input, elements),
-        Expr::FirstExpr(expr) => construct_first::<S>(expr, input, elements, 1),
-        Expr::Builtin(Builtin::IsEmpty(expr)) => {
-            let mut first = Vec::new();
-            construct_first::<S>(expr, input, &mut first, 1)?;
-            elements.push(OwnedValue::Bool(first.is_empty()));
-            Ok(())
-        }
-        // A slice under `?` stays [`construct_operand`]'s ([`eval_owned_slice_door`]).
-        Expr::Try { expr: body, .. } | Expr::Optional(body)
-            if !construct_stage(unwrap_paren(operand)) =>
-        {
-            let catch = match unwrap_paren(operand) {
-                Expr::Try { catch, .. } => catch.as_deref(),
-                _ => None,
-            };
-            match construct_element::<S>(body, input, elements) {
-                Err(ConstructStop::Raised(e)) if !e.is_uncatchable_at_value_position() => {
-                    match catch {
-                        Some(handler) => construct_element::<S>(handler, &e.payload(), elements),
-                        None => Ok(()),
-                    }
-                }
-                // jq's `try` catches a `break` as its label's value (`{"__jq":0}`).
-                Err(ConstructStop::Break(_)) => Err(ConstructStop::Bridge),
-                other => other,
-            }
-        }
-        Expr::Comma(operands) => {
-            for operand in operands {
-                construct_element::<S>(operand, input, elements)?;
-            }
-            Ok(())
-        }
-        Expr::Builtin(Builtin::Empty) => Ok(()),
-        // `del(f)` of a `?` path that names nothing hands its input back ([`del_of_no_path`]), so
-        // `del(.[0].a?) | length` reads its rest over the input itself.
-        Expr::Builtin(Builtin::Del(target)) => {
-            if !del_of_no_path::<S>(target, input) {
-                return Err(ConstructStop::Bridge);
-            }
-            elements.push(input.clone());
-            Ok(())
-        }
-        Expr::Error(message) => Err(construct_error::<S>(message.as_deref(), input)),
-        Expr::Label { name, body } => match construct_element::<S>(body, input, elements) {
-            Err(ConstructStop::Break(label)) if label == *name => Ok(()),
-            other => other,
-        },
-        Expr::Break(name) => Err(ConstructStop::Break(name.clone())),
-        Expr::Pipe(_) if stream_head(operand) => {
-            let mut stages = Vec::new();
-            path_stages(operand, &mut stages);
-            construct_stages::<S>(&stages, input, elements)
-        }
+        Expr::Optional(body) if !construct_stage(operand) => Element::Try(body, None),
+        Expr::Comma(operands) => Element::Comma(operands),
+        Expr::Builtin(Builtin::Empty) => Element::Empty,
+        Expr::Builtin(Builtin::Del(target)) if del_may_name_nothing(target) => Element::Del(target),
+        Expr::Error(message) => Element::Error(message.as_deref()),
+        Expr::Label { name, body } => Element::Label(name, body),
+        Expr::Break(name) => Element::Break(name),
+        Expr::Pipe(_) if stream_head(operand) => Element::Stages(operand),
         Expr::As { expr: source, .. }
         | Expr::AsPattern { expr: source, .. }
         | Expr::Alternative(source, _)
-        | Expr::Builtin(Builtin::AnyCond(source, _)) => construct_raises_first::<S>(source, input),
+        | Expr::Builtin(Builtin::AnyCond(source, _)) => Element::RaisesFirst(source),
         Expr::Reduce {
             input: source,
             patterns,
@@ -15513,74 +15440,244 @@ fn construct_element<S: EvalSemantics>(
             init,
             ..
         } if patterns.len() == 1 && matches!(unwrap_paren(init), Expr::Literal(_)) => {
-            construct_raises_first::<S>(source, input)
+            Element::RaisesFirst(source)
         }
-        other => {
-            elements.push(construct_operand::<S>(other, input)?);
-            Ok(())
+        other => Element::Operand(other),
+    }
+}
+
+/// One element operand of [`construct_array`] pushed onto `elements`: [`construct_each`]'s outputs,
+/// all of them, and a plain operand's one value without the consumer around it.
+fn construct_element<S: EvalSemantics>(
+    operand: &Expr,
+    input: &OwnedValue,
+    elements: &mut Vec<OwnedValue>,
+) -> Result<(), ConstructStop> {
+    if let Element::Operand(operand) = element_shape(operand) {
+        elements.push(construct_operand::<S>(operand, input)?);
+        return Ok(());
+    }
+    construct_each::<S>(operand, input, &mut |value| {
+        elements.push(value);
+        Ok(Demand::Continue)
+    })
+    .map(|_| ())
+}
+
+/// The outputs of an element operand over `input`, each handed to `each` as it is read, in jq's
+/// order; the read stops where `each` asks it to, with no more of the operand run, as jq's
+/// backtracking stops there (#8508's review: `first((1,2) | repeat(.))` must not run `repeat` to its
+/// end). Every path of a `path(f)` (`[path(f)]` collects them, as `[f]` does any generator's outputs,
+/// #8433), and the one value of any operand [`construct_operand`] answers.
+///
+/// #8468 reads jq's control flow around those operands, each as jq 1.7.1 defines it, since any shape
+/// no arm reads sent the whole construction, or the lone stage ([`owned_stream_door`]), to the
+/// re-index bridge, which wrote a value whose subtrees share storage out at its full size:
+///
+/// - `try B catch H` and `B?` around any operand read here, with a handler read here too
+///   (`catch error` raises the payload again), the outputs of `B` before its error kept; a `break`
+///   crossing one declines, since jq catches it as its label's value;
+/// - `limit(n; f)` with any count read here, each output of it taken in turn
+///   ([`classify_limit_n`]), and `first(f)` and `isempty(f)` of any operand read here;
+/// - a comma, `empty`, `error` and `error(m)` of a scalar, and `label $name` with the `break $name`
+///   inside it;
+/// - a pipe headed by one of those shapes ([`construct_stages`]);
+/// - `E as $x | ...` (and a destructuring `?//` chain), `E // D`, `any(E; c)`, and `reduce`/`foreach`
+///   over `E` from a literal, where `E` raises before its first output, so they raise its error and
+///   run nothing else.
+///
+/// An error or `break` that `each` raises is the consumer's, raised past every `try` and `label` the
+/// operand holds ([`tunnel`]), as jq raises an error of a later stage of a pipe.
+fn construct_each<S: EvalSemantics>(
+    operand: &Expr,
+    input: &OwnedValue,
+    each: &mut Each<'_>,
+) -> Result<Demand, ConstructStop> {
+    match element_shape(operand) {
+        Element::Paths(path_expr) => stream_paths::<S>(path_expr, input, each),
+        Element::Limit(n, f) => construct_limit::<S>(n, f, input, each),
+        Element::First(f) => construct_first::<S>(f, input, 1, each),
+        Element::IsEmpty(f) => {
+            let empty = !construct_any::<S>(f, input)?;
+            each(OwnedValue::Bool(empty))
         }
+        Element::Try(body, catch) => {
+            match tunnel(each, |inner| construct_each::<S>(body, input, inner))? {
+                Err(ConstructStop::Raised(e)) if !e.is_uncatchable_at_value_position() => {
+                    match catch {
+                        Some(handler) => construct_each::<S>(handler, &e.payload(), each),
+                        None => Ok(Demand::Continue),
+                    }
+                }
+                // jq's `try` catches a `break` as its label's value (`{"__jq":0}`).
+                Err(ConstructStop::Break(_)) => Err(ConstructStop::Bridge),
+                read => read,
+            }
+        }
+        Element::Comma(operands) => {
+            // An operand no arm reads over any input is met once the ones before it have run out,
+            // so the comma gives up before running them: `(path(..), (.[0] + 1)) | f` walked every
+            // path before the decline (#8508's review), and the bridge walked them again.
+            if operands.iter().skip(1).any(declines_at_once) {
+                return Err(ConstructStop::Bridge);
+            }
+            for operand in operands {
+                if let Demand::Stop = construct_each::<S>(operand, input, each)? {
+                    return Ok(Demand::Stop);
+                }
+            }
+            Ok(Demand::Continue)
+        }
+        Element::Empty => Ok(Demand::Continue),
+        // `del(f)` of a `?` path that names nothing hands its input back ([`del_of_no_path`]), so
+        // `del(.[0].a?) | length` reads its rest over the input itself.
+        Element::Del(target) => {
+            if !resolves_no_path::<S>(target, input) {
+                return Err(ConstructStop::Bridge);
+            }
+            each(input.clone())
+        }
+        Element::Error(message) => Err(construct_error::<S>(message, input)),
+        Element::Label(name, body) => {
+            match tunnel(each, |inner| construct_each::<S>(body, input, inner))? {
+                Err(ConstructStop::Break(label)) if label == name => Ok(Demand::Continue),
+                read => read,
+            }
+        }
+        Element::Break(name) => Err(ConstructStop::Break(name.to_string())),
+        Element::Stages(pipe) => {
+            let mut stages = Vec::new();
+            path_stages(pipe, &mut stages);
+            construct_stages::<S>(&stages, input, each)
+        }
+        Element::RaisesFirst(source) => match construct_any::<S>(source, input) {
+            Err(ConstructStop::Raised(e)) => Err(ConstructStop::Raised(e)),
+            _ => Err(ConstructStop::Bridge),
+        },
+        Element::Operand(operand) => each(construct_operand::<S>(operand, input)?),
+    }
+}
+
+/// `body` run with `each` as its consumer, its own ending apart from the consumer's (#8468): the
+/// outer `Err` is an error or `break` `each` raised, which `body` stopped at, and the inner result
+/// is `body`'s. A `try` or `label` of the operand acts on the inner one only, as jq's `try` does not
+/// catch an error a later stage of the pipe raises, and a `break` there names a label outside it.
+fn tunnel(
+    each: &mut Each<'_>,
+    body: impl FnOnce(&mut Each<'_>) -> Result<Demand, ConstructStop>,
+) -> Result<Result<Demand, ConstructStop>, ConstructStop> {
+    let mut raised = None;
+    let read = body(&mut |value| match each(value) {
+        Err(stop) => {
+            raised = Some(stop);
+            Ok(Demand::Stop)
+        }
+        demand => demand,
+    });
+    match raised {
+        Some(stop) => Err(stop),
+        None => Ok(read),
+    }
+}
+
+/// Whether [`construct_each`] declines `operand` over every input before it runs any of it (#8508's
+/// review): an operand [`construct_operand`] reads only through [`construct_read`], whose first stage
+/// that is not a static step is no stage it reads either (`.[0] + 1`, `length`, `$__loc__`), or a
+/// `path(f)` [`stream_paths`] never resolves. Static steps never raise there, so nothing comes
+/// before the decline. `false` is no promise: an operand may still decline over some input.
+/// `an_operand_that_declines_at_once_declines_on_every_input_8468` pins the claim.
+fn declines_at_once(operand: &Expr) -> bool {
+    match element_shape(operand) {
+        Element::Paths(path_expr) => !paths_may_resolve(path_expr),
+        Element::Operand(operand) => match operand {
+            Expr::Literal(_)
+            | Expr::Array(_)
+            | Expr::Object(_)
+            | Expr::Slice { .. }
+            | Expr::SliceExpr { .. }
+            | Expr::Try { .. }
+            | Expr::Optional(_)
+            | Expr::TrackedVar(_)
+            | Expr::Builtin(Builtin::GetPath(_) | Builtin::Path(_)) => false,
+            other => {
+                let mut stages = Vec::new();
+                path_stages(other, &mut stages);
+                stages
+                    .iter()
+                    .find(|stage| static_step(stage).is_none())
+                    .is_some_and(|stage| !construct_stage(stage))
+            }
+        },
+        _ => false,
     }
 }
 
 /// `limit(n; f)` as jq 1.7.1 defines it (#8468): `n` is read over the same input, and `f` is run
-/// once for each of its outputs, taking what [`classify_limit_n`] says that count takes. A count jq
-/// cannot subtract `1` from (a string, array or object) raises on `f`'s first output, as jq's
-/// `foreach` does, and `f`'s own error comes first. An error the count raises comes after the
-/// outputs of the counts before it.
+/// once for each of its outputs, taking what [`classify_limit_n`] says that count takes, and no more
+/// of it. A count jq cannot subtract `1` from (a string, array or object) raises on `f`'s first
+/// output, as jq's `foreach` does, and `f`'s own error comes first. An error the count raises comes
+/// after the outputs of the counts before it.
 fn construct_limit<S: EvalSemantics>(
     n: &Expr,
     f: &Expr,
     input: &OwnedValue,
-    elements: &mut Vec<OwnedValue>,
-) -> Result<(), ConstructStop> {
-    let mut counts = Vec::new();
-    let counted = construct_element::<S>(n, input, &mut counts);
-    if let Err(ConstructStop::Bridge | ConstructStop::Break(_)) = counted {
-        return counted;
-    }
-    for count in counts {
-        match classify_limit_n::<S>(count) {
-            LimitN::Take(0) => {}
-            LimitN::Take(n) => construct_first::<S>(f, input, elements, n)?,
-            LimitN::Unlimited => construct_element::<S>(f, input, elements)?,
-            LimitN::Raise(e) => {
-                let mut first = Vec::new();
-                construct_first::<S>(f, input, &mut first, 1)?;
-                if !first.is_empty() {
-                    return Err(ConstructStop::Raised(e));
-                }
+    each: &mut Each<'_>,
+) -> Result<Demand, ConstructStop> {
+    construct_each::<S>(n, input, &mut |count| match classify_limit_n::<S>(count) {
+        LimitN::Take(take) => construct_first::<S>(f, input, take, each),
+        LimitN::Unlimited => construct_each::<S>(f, input, each),
+        LimitN::Raise(e) => {
+            if construct_any::<S>(f, input)? {
+                Err(ConstructStop::Raised(e))
+            } else {
+                Ok(Demand::Continue)
             }
         }
-    }
-    counted
+    })
 }
 
-/// The first `n` outputs of `f` pushed onto `elements` (#8468): a `path(f)` stops its resolution at
-/// the `n`-th path; any other operand read here is read whole and cut, and an error or `break` after
-/// its `n`-th output is one jq never reaches.
+/// The first `n` outputs of `f` handed to `each` (#8468), and `f` stopped there, so an error or
+/// `break` past its `n`-th output is one jq never reaches, and an endless `f` ends. `Stop` only where
+/// `each` asked for it.
 fn construct_first<S: EvalSemantics>(
     f: &Expr,
     input: &OwnedValue,
-    elements: &mut Vec<OwnedValue>,
     n: usize,
-) -> Result<(), ConstructStop> {
+    each: &mut Each<'_>,
+) -> Result<Demand, ConstructStop> {
     if n == 0 {
-        return Ok(());
+        return Ok(Demand::Continue);
     }
-    if let Expr::Builtin(Builtin::Path(path_expr)) = unwrap_paren(f) {
-        return construct_paths::<S>(path_expr, input, elements, n);
-    }
-    let start = elements.len();
-    let read = construct_element::<S>(f, input, elements);
-    match read {
-        Ok(()) | Err(ConstructStop::Raised(_) | ConstructStop::Break(_))
-            if elements.len() - start >= n =>
-        {
-            elements.truncate(start + n);
-            Ok(())
+    let mut left = n;
+    let mut stopped = false;
+    construct_each::<S>(f, input, &mut |value| {
+        left = left.saturating_sub(1);
+        if let Demand::Stop = each(value)? {
+            stopped = true;
+            return Ok(Demand::Stop);
         }
-        other => other,
-    }
+        Ok(if left == 0 {
+            Demand::Stop
+        } else {
+            Demand::Continue
+        })
+    })?;
+    Ok(if stopped {
+        Demand::Stop
+    } else {
+        Demand::Continue
+    })
+}
+
+/// Whether `f` has an output over `input`, with `f` run to its first one at most (#8468): an error
+/// before it is `f`'s.
+fn construct_any<S: EvalSemantics>(f: &Expr, input: &OwnedValue) -> Result<bool, ConstructStop> {
+    let mut any = false;
+    construct_each::<S>(f, input, &mut |_| {
+        any = true;
+        Ok(Demand::Stop)
+    })?;
+    Ok(any)
 }
 
 /// The error `error` (`message` `None`, raising `input`) or `error(m)` (raising `m`'s first output)
@@ -15592,11 +15689,14 @@ fn construct_error<S: EvalSemantics>(message: Option<&Expr>, input: &OwnedValue)
     let payload = match message {
         None => input.clone(),
         Some(message) => {
-            let mut first = Vec::new();
-            if let Err(stop) = construct_first::<S>(message, input, &mut first, 1) {
+            let mut first = None;
+            if let Err(stop) = construct_each::<S>(message, input, &mut |value| {
+                first = Some(value);
+                Ok(Demand::Stop)
+            }) {
                 return stop;
             }
-            match first.pop() {
+            match first {
                 Some(payload) => payload,
                 None => return ConstructStop::Bridge,
             }
@@ -15608,22 +15708,8 @@ fn construct_error<S: EvalSemantics>(message: Option<&Expr>, input: &OwnedValue)
     ConstructStop::Raised(EvalError::from_value_with(S::TAG, payload))
 }
 
-/// The error a wrapper of `source` raises when `source` raises before its first output (#8468): jq
-/// evaluates `source` first, so the wrapper raises that error and runs nothing else. Anything else
-/// declines.
-fn construct_raises_first<S: EvalSemantics>(
-    source: &Expr,
-    input: &OwnedValue,
-) -> Result<(), ConstructStop> {
-    let mut first = Vec::new();
-    match construct_first::<S>(source, input, &mut first, 1) {
-        Err(ConstructStop::Raised(e)) => Err(ConstructStop::Raised(e)),
-        _ => Err(ConstructStop::Bridge),
-    }
-}
-
 /// Whether `expr` is a pipe whose first stage is a [`stream_stage`] (#8468): one of
-/// [`construct_element`]'s own shapes, which [`construct_read`] does not read stage by stage.
+/// [`construct_each`]'s own shapes, which [`construct_read`] does not read stage by stage.
 fn stream_head(expr: &Expr) -> bool {
     let Expr::Pipe(stages) = unwrap_paren(expr) else {
         return false;
@@ -15641,98 +15727,37 @@ fn stream_head(expr: &Expr) -> bool {
     stream_stage(first)
 }
 
-/// Whether `stage` is one of the shapes #8468 has [`construct_element`] read beyond a plain operand:
-/// a path generator, `limit`, `first`, `isempty`, `getpath`, a `try` or `?` not around a slice (a
-/// slice under `?` is [`construct_operand`]'s), a comma, `empty`, `error`, a `label`, a `del` of a
-/// `?` path, or a binding, alternative, `any` or fold over a source that may raise first.
+/// Whether `stage` is one [`construct_each`] reads past a plain operand ([`element_shape`] is not
+/// [`Element::Operand`]), or a `getpath`, whose error a lone stage carries out of the door (#8468).
 fn stream_stage(stage: &Expr) -> bool {
-    match stage {
-        Expr::Try { .. } | Expr::Optional(_) => !construct_stage(stage),
-        Expr::Builtin(
-            Builtin::Path(_)
-            | Builtin::GetPath(_)
-            | Builtin::IsEmpty(_)
-            | Builtin::Empty
-            | Builtin::Del(_)
-            | Builtin::AnyCond(..),
-        )
-        | Expr::Limit { .. }
-        | Expr::FirstExpr(_)
-        | Expr::Comma(_)
-        | Expr::Error(_)
-        | Expr::Label { .. }
-        | Expr::As { .. }
-        | Expr::AsPattern { .. }
-        | Expr::Alternative(..)
-        | Expr::Reduce { .. }
-        | Expr::Foreach { .. } => true,
-        _ => false,
-    }
+    matches!(unwrap_paren(stage), Expr::Builtin(Builtin::GetPath(_)))
+        || !matches!(element_shape(stage), Element::Operand(_))
 }
 
-/// The outputs of a pipe of `stages` over `input` pushed onto `elements` (#8468): each output of the
-/// first stage runs the rest, in order, as jq's backtracking does, and an error or `break` the rest
-/// raises ends the pipe before the first stage's next output. A `path(f)` first stage is resolved
-/// one path at a time ([`stream_paths`]), so a `break` after its first path reads no more of it.
+/// The outputs of a pipe of `stages` over `input`, each handed to `each` (#8468): each output of the
+/// first stage runs the rest, in order, as jq's backtracking does, so an error or `break` the rest
+/// raises ends the pipe before the first stage's next output, and a `path(f)` first stage is
+/// resolved one path at a time ([`stream_paths`]): a `break` after its first path reads no more of
+/// it.
 ///
-/// A rest no arm of [`construct_element`] reads runs on the evaluator over that output
-/// ([`construct_rest_on_evaluator`]), which is small here: a path, or a value a door built.
+/// A rest the evaluator can run over each output without telling apart running it from not running
+/// it, should the door decline later and the bridge run the whole stage again (no effect, no
+/// variable or marker, whose binding the evaluator would need, and no `label` or `break`, whose
+/// labels this door matches by name), runs there ([`construct_on_evaluator`]); its input is small
+/// here, a path or a value a door built, and the evaluator's own doors read a large one. Any other
+/// rest is read here, stage by stage.
 fn construct_stages<S: EvalSemantics>(
     stages: &[&Expr],
     input: &OwnedValue,
-    elements: &mut Vec<OwnedValue>,
-) -> Result<(), ConstructStop> {
+    each: &mut Each<'_>,
+) -> Result<Demand, ConstructStop> {
     let [head, rest @ ..] = stages else {
-        elements.push(input.clone());
-        return Ok(());
+        return each(input.clone());
     };
     if rest.is_empty() {
-        return construct_element::<S>(head, input, elements);
+        return construct_each::<S>(head, input, each);
     }
-    if let Expr::Builtin(Builtin::Path(path_expr)) = unwrap_paren(head) {
-        return stream_paths::<S>(path_expr, input, &mut |path| {
-            construct_rest::<S>(rest, &path, elements).map(|()| Demand::Continue)
-        });
-    }
-    let mut outputs = Vec::new();
-    let head_read = construct_element::<S>(head, input, &mut outputs);
-    if let Err(ConstructStop::Bridge) = head_read {
-        return head_read;
-    }
-    for output in &outputs {
-        construct_rest::<S>(rest, output, elements)?;
-    }
-    head_read
-}
-
-/// [`construct_stages`]'s `rest` over one output `value`: read by [`construct_element`]'s arms, or,
-/// where they decline, by the evaluator ([`construct_rest_on_evaluator`]).
-fn construct_rest<S: EvalSemantics>(
-    rest: &[&Expr],
-    value: &OwnedValue,
-    elements: &mut Vec<OwnedValue>,
-) -> Result<(), ConstructStop> {
-    let start = elements.len();
-    match construct_stages::<S>(rest, value, elements) {
-        Err(ConstructStop::Bridge) => {
-            elements.truncate(start);
-            construct_rest_on_evaluator::<S>(rest, value, elements)
-        }
-        other => other,
-    }
-}
-
-/// `rest` run on [`eval_each_owned`] over `value`, its outputs pushed onto `elements` (#8468): only
-/// where running it there cannot be told from not running it, should the door decline later and the
-/// bridge run the whole stage again: no effect ([`has_no_effect`]), no variable or marker, whose
-/// binding the evaluator would need, and no `label` or `break`, whose labels this door matches by
-/// name.
-fn construct_rest_on_evaluator<S: EvalSemantics>(
-    rest: &[&Expr],
-    value: &OwnedValue,
-    elements: &mut Vec<OwnedValue>,
-) -> Result<(), ConstructStop> {
-    let alone = |stage: &Expr| {
+    let alone = |stage: &&Expr| {
         has_no_effect(stage)
             && !holds_var(stage)
             && !holds_marker(stage)
@@ -15740,22 +15765,45 @@ fn construct_rest_on_evaluator<S: EvalSemantics>(
                 matches!(e, Expr::Label { .. } | Expr::Break(_))
             })
     };
-    if !rest.iter().all(|stage| alone(stage)) {
-        return Err(ConstructStop::Bridge);
+    if !rest.iter().all(alone) {
+        return construct_each::<S>(head, input, &mut |output| {
+            construct_stages::<S>(rest, &output, each)
+        });
     }
     let rest: Expr = match rest {
         [only] => (*only).clone(),
         _ => Expr::Pipe(rest.iter().map(|stage| (*stage).clone()).collect()),
     };
-    let flow = eval_each_owned::<S>(&rest, value, false, Reentry::REBUILT, &mut |output| {
-        elements.push(output);
-        Demand::Continue
-    });
-    match flow {
-        Flow::Exhausted | Flow::Stopped { .. } => Ok(()),
-        Flow::Escaped(Control::Error(e)) => Err(ConstructStop::Raised(e)),
-        Flow::Escaped(_) => Err(ConstructStop::Bridge),
+    construct_each::<S>(head, input, &mut |output| {
+        construct_on_evaluator::<S>(&rest, &output, each)
+    })
+}
+
+/// `rest` run on [`eval_each_owned`] over `value`, each output handed to `each`, and the run stopped
+/// where `each` asks (#8468).
+fn construct_on_evaluator<S: EvalSemantics>(
+    rest: &Expr,
+    value: &OwnedValue,
+    each: &mut Each<'_>,
+) -> Result<Demand, ConstructStop> {
+    let mut stopped = None;
+    let flow = eval_each_owned::<S>(
+        rest,
+        value,
+        false,
+        Reentry::REBUILT,
+        &mut |output| match each(output) {
+            Ok(demand) => demand,
+            Err(stop) => {
+                stopped = Some(stop);
+                Demand::Stop
+            }
+        },
+    );
+    if let Some(stop) = stopped {
+        return Err(stop);
     }
+    demand_of_flow(flow)
 }
 
 /// Whether `marker` names no document node and no owned position, certifies nothing against a
@@ -15770,29 +15818,43 @@ fn unplaced_untracked_marker(marker: &Tracked) -> bool {
     marker.origin == Origin::Untracked && marker.node.is_none() && !marker.fold_share
 }
 
+/// `[a, b, ...]` and `[f]` over `input`: each element operand's outputs, in order (#6620:
+/// `[.id, .name]`, each operand one output; #8433 and #8468: a `path(f)` or any shape
+/// [`construct_each`] reads pushes all of its outputs, so `[]` is the empty array).
+///
+/// `wide` is the lone door's ([`owned_stream_door`]), at the bridge, where every other door has
+/// declined: an element operand that is a pipe [`construct_read`] does not read is read stage by
+/// stage there ([`construct_stages`]), its rest on the evaluator over each output.
+/// `[.[0] | to_entries | length]` of a fold whose subtrees share storage bridged the whole fold, as
+/// [`construct_read`] reads a pipe only as a chain of static steps and slices (#8468). The construct
+/// door ahead of the other doors stays the narrow one it was.
 #[inline(never)]
 fn construct_array<S: EvalSemantics>(
     inner: &Expr,
     input: &OwnedValue,
+    wide: bool,
 ) -> Result<OwnedValue, ConstructStop> {
-    match unwrap_paren(inner) {
-        // #6620: `[.id, .name]`. Each operand is one output (a literal, a static read, or a
-        // container built from those), so the array has an element per operand, in order. A comma
-        // inside an operand is a generator, which `construct_operand` declines. `[]` is a comma of
-        // none and stays the bridge's.
-        Expr::Comma(operands) if !operands.is_empty() => {
-            let mut elements = vec_with_capacity(operands.len());
-            for operand in operands {
-                construct_element::<S>(operand, input, &mut elements)?;
+    let operands = match unwrap_paren(inner) {
+        Expr::Comma(operands) => operands.as_slice(),
+        other => core::slice::from_ref(other),
+    };
+    let mut elements = vec_with_capacity(operands.len());
+    for operand in operands {
+        match construct_element::<S>(operand, input, &mut elements) {
+            Err(ConstructStop::Bridge)
+                if wide && matches!(element_shape(operand), Element::Operand(Expr::Pipe(_))) =>
+            {
+                let mut stages = Vec::new();
+                path_stages(operand, &mut stages);
+                construct_stages::<S>(&stages, input, &mut |value| {
+                    elements.push(value);
+                    Ok(Demand::Continue)
+                })?;
             }
-            Ok(exact_array(elements))
-        }
-        other => {
-            let mut elements = vec_with_capacity(1);
-            construct_element::<S>(other, input, &mut elements)?;
-            Ok(exact_array(elements))
+            read => read?,
         }
     }
+    Ok(exact_array(elements))
 }
 
 /// The array of `elements` at its exact size. The array keeps the vector's buffer for its whole life,
@@ -16018,10 +16080,15 @@ pub(crate) fn fixed_path_del<S: EvalSemantics>(
 /// Only a path that ends in a `?` is resolved here, so the common `del`, whose path names something,
 /// pays one shape test.
 fn del_of_no_path<S: EvalSemantics>(target: &Expr, input: &OwnedValue) -> bool {
+    del_may_name_nothing(target) && resolves_no_path::<S>(target, input)
+}
+
+/// [`del_of_no_path`]'s shape test: the path of `del(target)` ends in a `?`.
+fn del_may_name_nothing(target: &Expr) -> bool {
     matches!(
         last_path_stage(target),
         Some(Expr::Optional(_) | Expr::Try { catch: None, .. })
-    ) && resolves_no_path::<S>(target, input)
+    )
 }
 
 /// [`del_of_no_path`]'s resolution, once the shape is known to ask it.
@@ -17139,10 +17206,6 @@ pub(crate) fn eval_each_owned_front_doors<S: EvalSemantics>(
         }
         _ => {}
     }
-    // #8448: `first(path(f))` and `limit(n; path(f))` stop the resolution at their last path.
-    if let Some(flow) = eval_owned_path_limit_door::<S>(expr, input, optional, sink) {
-        return Some(flow);
-    }
     // #6620: `keys` and `has(K)` of an owned container are a fresh array or boolean.
     if let Some(answer) = eval_owned_container_key_door::<S>(expr, input) {
         return Some(match sink(answer) {
@@ -17956,9 +18019,22 @@ fn eval_each_owned_past_front_doors_in<S: EvalSemantics>(
         return flow;
     }
     // #8468: a `try`, `label`, `limit`, `first` or `getpath` stage (or a pipe one leads) that the
-    // construct door's reading of jq's control flow answers over the tree.
-    if let Some(flow) = eval_owned_stream_door::<S>(expr, input, optional, sink) {
-        return flow;
+    // construct door's reading of jq's control flow answers over the tree, streamed to `sink`.
+    match owned_stream_door::<S>(expr, input, optional, sink) {
+        Some(StreamDoor::Answered(flow)) => return flow,
+        // Past outputs `sink` already has: the bridge, not the caller's route, runs the stage again
+        // and drops as many, since a route of the caller's would hand them to `sink` a second time.
+        Some(StreamDoor::Declined { emitted }) if emitted > 0 => {
+            let mut skip = emitted;
+            return owned_bridge::<S>(expr, input, optional, reentry, &mut |value| {
+                if skip > 0 {
+                    skip -= 1;
+                    return Demand::Continue;
+                }
+                sink(value)
+            });
+        }
+        _ => {}
     }
     // #5764: no door answers this program, and the caller has a route that reads it better than
     // the bridge below. Before the reroot, which only the bridge needs.
@@ -95511,12 +95587,17 @@ fn eval_owned_input<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     if let Some(answer) = owned_del_answer::<W, S>(expr, input, optional) {
         return answer;
     }
-    // #8468: see `eval_each_owned_past_front_doors_in`.
-    if let Some((values, control)) = owned_stream_door_collect::<S>(expr, input, optional) {
-        return match control {
-            Some(control) => partial(values, control),
-            None => owned_vec_to_result(values),
-        };
+    // #8468: see `eval_each_owned_past_front_doors_in`. Collected, as every answer here is: a
+    // decline leaves nothing behind, since nothing has left this function yet.
+    let mut values = Vec::new();
+    let door = owned_stream_door::<S>(expr, input, optional, &mut |value| {
+        values.push(value);
+        Demand::Continue
+    });
+    match door {
+        Some(StreamDoor::Answered(Flow::Escaped(control))) => return partial(values, control),
+        Some(StreamDoor::Answered(_)) => return owned_vec_to_result(values),
+        _ => {}
     }
     // After the fast path on purpose: it never reaches a resolver, and
     // demoting rebuilds `expr` whenever it holds a marker at all.
@@ -125219,8 +125300,9 @@ mod tests {
     /// step (the closed pipe's stage) and in a body that reads once per output (the read door), where
     /// it wrote the whole bound array out and indexed it again for every read: linear per read,
     /// quadratic over the run. `reindex_count` counts every serialize-and-index of an `OwnedValue`. A
-    /// path that raises still takes the bridge once per read, so the counter is not one that reads
-    /// zero for everything.
+    /// path that raises under `?` is read in place too (#8468), and one under a handler the tree
+    /// cannot answer still takes the bridge once per read, so the counter is not one that reads zero
+    /// for everything.
     #[test]
     fn getpath_of_a_bound_container_reads_in_place_7721() {
         use crate::jq::value::reindex_count;
@@ -163287,6 +163369,61 @@ mod tests {
             }
         }
         assert!(taken > 300, "the matrix must reach the door: {taken}");
+    }
+
+    /// #8508's review: [`declines_at_once`] claims a decline only where [`construct_each`] declines
+    /// over every input with no output before it, so a comma that gives up on its account gives up
+    /// no answer the door would have given, and it is not so narrow that it claims nothing.
+    #[test]
+    fn an_operand_that_declines_at_once_declines_on_every_input_8468() {
+        let mut values = vec![
+            OwnedValue::array_from(vec![OwnedValue::Int(1), OwnedValue::Null]),
+            OwnedValue::object_from([("a".to_string(), OwnedValue::Int(1))]),
+        ];
+        values.extend(pure_value_matrix());
+        for src in [
+            "length",
+            ".[0] + 1",
+            ".a | length",
+            ".a.b | tostring",
+            "$__loc__",
+            "(.[0] | keys)",
+            "path(input)",
+        ] {
+            let expr = parse(src).unwrap();
+            assert!(declines_at_once(&expr), "{src} should be claimed");
+            for value in &values {
+                let mut outputs = 0;
+                let read = construct_each::<JqSemantics>(&expr, value, &mut |_| {
+                    outputs += 1;
+                    Ok(Demand::Continue)
+                });
+                assert!(
+                    matches!(read, Err(ConstructStop::Bridge)) && outputs == 0,
+                    "{src} on {value:?} did not decline at once"
+                );
+            }
+        }
+        for src in [
+            ".a",
+            ".[0]",
+            "1",
+            "[.a]",
+            "{a: .a}",
+            ".[0:1]",
+            ".[0:1]?",
+            "path(..)",
+            "getpath([0])",
+            "error(\"x\")",
+            "[path(.[0].a)] | length",
+            "first(path(..))",
+            "(1, length)",
+        ] {
+            assert!(
+                !declines_at_once(&parse(src).unwrap()),
+                "{src} should not be claimed"
+            );
+        }
     }
 
     /// #6620: [`eval_owned_container_key_door`] answers what the reindex bridge answers for `keys` and

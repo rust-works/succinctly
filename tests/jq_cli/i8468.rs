@@ -19,12 +19,21 @@
 //! [`a_raising_or_stopped_stage_answers_at_depth_8468`] is the regression test.
 //! [`a_raising_or_stopped_stage_reads_as_jq_8468`] runs the same control flow over a small value,
 //! where nothing is large: a fidelity guard on what the new reading of `try`, `label`, `limit`,
-//! `first`, `isempty`, `error` and the pipes answers.
+//! `first`, `isempty`, `error` and the pipes answers. [`an_endless_generator_stops_where_jq_does_8468`]
+//! and [`an_endless_stage_streams_8468`] pin that the door reads no further than jq does (#8508's
+//! review).
 
-use anyhow::Result;
+use std::io::{BufRead, BufReader};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
-use super::i8310::Row;
+use anyhow::{anyhow, Result};
+
+use super::i8310::{Row, D};
 use super::i8448::check_all_within;
+use super::i8475::PATH_MODE_PREFIX;
+use crate::succinctly_bin;
 
 /// The two states every row at depth reads: folds whose steps share their subtrees, so their text
 /// doubles every step while their trees grow by a node or two.
@@ -167,6 +176,11 @@ fn a_raising_or_stopped_stage_answers_at_depth_8468() -> Result<()> {
         ),
         ("del(.[0].a?) | length", "2\n", "", 0),
         ("[.[0] | to_entries | length]", "[2]\n", "", 0),
+        // #8508's review: the pipe inside the `first` or `limit`, which reads each path's rest as it
+        // comes and stops at the count.
+        ("[first(path(..) | length)]", "[0]\n", "", 0),
+        ("[limit(2; path(..) | length)]", "[0,1]\n", "", 0),
+        ("[limit(1; path(..), error(\"x\"))]", "[[]]\n", "", 0),
     ];
     let programs: Vec<String> = FOLDS
         .iter()
@@ -411,4 +425,111 @@ fn a_raising_or_stopped_stage_reads_as_jq_8468() -> Result<()> {
         .map(|(&(_, out, err, code), program)| (program.as_str(), "", out, err, code))
         .collect();
     check_all_within(&rows)
+}
+
+/// #8508's review: the door ran a generator to its end before it handed on an output, so a stage
+/// whose generator never ends, or ends after 10^8 outputs, aborted on a 2 GB allocation (or took
+/// seconds and hundreds of MB) where jq 1.7.1, and the bridge before the door, stop at the outputs
+/// they need: `first`, `limit`, `isempty`, `any`, `as`, `label`/`break` and `try` around an endless
+/// `repeat`. Each row runs on every route of [`check_all_within`], held to its deadline, so a run
+/// that collects fails there. Every answer was captured from `/usr/bin/jq` 1.7.1.
+#[test]
+fn an_endless_generator_stops_where_jq_does_8468() -> Result<()> {
+    const ROWS: &[(&str, &str, &str, i32)] = &[
+        ("[1] | first((1,2) | repeat(.))", "1\n", "", 0),
+        ("[1] | [limit(3; (1,2) | repeat(.))]", "[1,1,1]\n", "", 0),
+        ("[1] | isempty((1,2) | repeat(.))", "false\n", "", 0),
+        ("[1] | any((1,2) | repeat(.); . == 1)", "true\n", "", 0),
+        ("[1] | first(path(.) | repeat(1))", "1\n", "", 0),
+        (
+            "[1] | ((1,2) | repeat(.)) as $x | $x | ., error(\"stop\")",
+            "1\n",
+            "jq: error (at <unknown>): stop\n",
+            5,
+        ),
+        (
+            "reduce range(2) as $_ (0; [., .]) | first((1,2) | repeat(.))",
+            "1\n",
+            "",
+            0,
+        ),
+        ("[1] | first((1,2) | range(1e8))", "0\n", "", 0),
+        (
+            "[1] | [label $out | (1,2) | repeat(.) | ., break $out]",
+            "[1]\n",
+            "",
+            0,
+        ),
+        (
+            "[1] | [limit(2; (1, error(\"x\")) | repeat(.))]",
+            "[1,1]\n",
+            "",
+            0,
+        ),
+        (
+            "[1] | try first((1,2) | repeat(error(\"y\"))) catch .",
+            "\"y\"\n",
+            "",
+            0,
+        ),
+        ("[1] | isempty(path(..) | repeat(.))", "false\n", "", 0),
+        (
+            "[1] | [limit(3; label $a | (1,2) | repeat(.))]",
+            "[1,1,1]\n",
+            "",
+            0,
+        ),
+        (
+            "[1] | [try ((1,2) | repeat(.) | if . == 1 then error(\"z\") else . end) catch .]",
+            "[\"z\"]\n",
+            "",
+            0,
+        ),
+    ];
+    let rows: Vec<Row<'_>> = ROWS
+        .iter()
+        .map(|&(program, out, err, code)| (program, "", out, err, code))
+        .collect();
+    check_all_within(&rows)
+}
+
+/// How long [`an_endless_stage_streams_8468`] waits for its first lines.
+const STREAM_LIMIT: Duration = Duration::from_secs(30);
+
+/// #8508's review: a lone endless stage the door reads streams its outputs, as jq 1.7.1 does
+/// (`jq -nc '[1] | (1,2) | repeat(.)' | head -3` prints `1` three times); the door collected them
+/// first and aborted with nothing printed. The first three lines are read off a pipe on the plain,
+/// `def` and path-mode routes, and the run is then killed.
+#[test]
+fn an_endless_stage_streams_8468() -> Result<()> {
+    const PROGRAM: &str = "[1] | (1,2) | repeat(.)";
+    for form in [
+        PROGRAM.to_string(),
+        format!("{D}{PROGRAM}"),
+        format!("{PATH_MODE_PREFIX}{PROGRAM}"),
+    ] {
+        let mut child = Command::new(succinctly_bin())
+            .args(["jq", "-nc", &form])
+            .env("LC_ALL", "C")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let stdout = child.stdout.take().expect("piped");
+        let (send, receive) = mpsc::channel();
+        std::thread::spawn(move || {
+            let lines: Vec<String> = BufReader::new(stdout)
+                .lines()
+                .take(3)
+                .map_while(std::io::Result::ok)
+                .collect();
+            let _ = send.send(lines);
+        });
+        let lines = receive.recv_timeout(STREAM_LIMIT);
+        // Killed and reaped whatever the read gave: the run never ends by itself.
+        let _ = child.kill();
+        let _ = child.wait();
+        let lines = lines.map_err(|_| anyhow!("no three lines within {STREAM_LIMIT:?}: {form}"))?;
+        assert_eq!(lines, ["1", "1", "1"], "{form}");
+    }
+    Ok(())
 }
