@@ -6227,16 +6227,21 @@ fn merge_key_field<'a, W: AsRef<[u64]>>(
     replaced: Option<&BTreeSet<String>>,
     memo: &mut IterationSources<'a, W>,
 ) -> bool {
+    // #8444: a `<<` holding an alias to a node that is not a mapping is written as that node in YAML
+    // (`!!merge <<: [{p: 1}, 5]`), which yq reads back as a `<<` written in place and leaves out of
+    // its JSON. The JSON rendering leaves it out whole too, so `-o=json` prints what reading the YAML
+    // output back prints; yq itself refuses the alias form (#8510). The other views merge what they
+    // can (`*m` of `[*m, *n]`), so the views differ.
+    let names_mappings = merge_value_aliases_name_mappings(field.value_cursor);
+    if view == MergeView::JsonRendering && !names_mappings {
+        return true;
+    }
     let (views_differ, contributed) =
         merge_field_into(entries, positions, field.value_cursor, view, replaced, memo);
     if contributed {
-        return views_differ;
+        return views_differ || !names_mappings;
     }
-    // #8444: yq's JSON encoder drops a `<<` written in place, but refuses one whose alias names no
-    // mapping. Such a `<<` stays an entry here, as in the rendering, rather than vanishing.
-    if view == MergeView::Rendering
-        || (view == MergeView::JsonRendering && merge_value_holds_alias(field.value_cursor))
-    {
+    if view == MergeView::Rendering {
         upsert_field(
             entries,
             positions,
@@ -6832,27 +6837,18 @@ fn merges_from_outside_result<W: AsRef<[u64]>>(
     })
 }
 
-/// Whether a `<<` value is an alias or a sequence holding one (#8444).
-fn merge_value_holds_alias<W: AsRef<[u64]>>(value: YamlCursor<'_, W>) -> bool {
-    if value.is_alias() {
-        return true;
-    }
-    let MergeNode::Sequence(mut items) = classify_merge_node(value) else {
-        return false;
-    };
-    while let Some((item, rest)) = items.uncons_cursor() {
-        if item.is_alias() {
-            return true;
-        }
-        items = rest;
-    }
-    false
-}
-
 /// Whether every alias a `<<` field of the mapping holds (the value itself, or an element of a `<<`
 /// sequence) names a mapping (#8444). One that names a scalar, a sequence or nothing merges no
 /// member, so a mapping resolved through it would lose the `<<` entry without a trace.
 fn merge_aliases_name_mappings<W: AsRef<[u64]>>(fields: &YamlFields<'_, W>) -> bool {
+    fields.clone().all(|field| {
+        !is_merge_key_value(&field.key()) || merge_value_aliases_name_mappings(field.value_cursor())
+    })
+}
+
+/// Whether every alias in a `<<` value (the value itself, or an element of a `<<` sequence) names a
+/// mapping (#8444).
+fn merge_value_aliases_name_mappings<W: AsRef<[u64]>>(value: YamlCursor<'_, W>) -> bool {
     let names_mapping = |cursor: YamlCursor<'_, W>| {
         !cursor.is_alias()
             || matches!(
@@ -6861,25 +6857,19 @@ fn merge_aliases_name_mappings<W: AsRef<[u64]>>(fields: &YamlFields<'_, W>) -> b
                     if matches!(classify_merge_node(target), MergeNode::Mapping)
             )
     };
-    fields.clone().all(|field| {
-        if !is_merge_key_value(&field.key()) {
-            return true;
+    if value.is_alias() {
+        return names_mapping(value);
+    }
+    let MergeNode::Sequence(mut items) = classify_merge_node(value) else {
+        return true;
+    };
+    while let Some((item, rest)) = items.uncons_cursor() {
+        if !names_mapping(item) {
+            return false;
         }
-        let value = field.value_cursor();
-        if value.is_alias() {
-            return names_mapping(value);
-        }
-        let MergeNode::Sequence(mut items) = classify_merge_node(value) else {
-            return true;
-        };
-        while let Some((item, rest)) = items.uncons_cursor() {
-            if !names_mapping(item) {
-                return false;
-            }
-            items = rest;
-        }
-        true
-    })
+        items = rest;
+    }
+    true
 }
 
 /// Is this key's already-decoded value YAML's merge key?
