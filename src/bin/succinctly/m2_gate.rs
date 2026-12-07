@@ -204,13 +204,25 @@ fn streams(expr: &Expr, yq: bool) -> bool {
 
 /// Whether every stage of a pipe streams. A stage that ends in a slice streams when `.[]` follows
 /// it (#8444): `.a[1:] | .[]` and `.a[1:][]` answer the slice's element nodes as live cursors
-/// (`fused_slice_iterate_head` in `eval_generic.rs`), the shape `.a | .[]` streams. The slice alone
-/// stays on the DOM path, which keeps its elements' presentation through the replay (#5429).
+/// (`fused_slice_iterate_head` in `eval_generic.rs`), the shape `.a | .[]` streams. A slice that
+/// is the whole query is [`is_slice_of_nodes`]'s; inside a pipe it stays on the DOM path.
 fn pipe_streams_each_stage(exprs: &[Expr], yq: bool) -> bool {
     exprs.iter().enumerate().all(|(i, stage)| {
         streams(stage, yq)
             || (yq && matches!(exprs.get(i + 1), Some(Expr::Iterate)) && slice_iterate_fuses(stage))
     })
+}
+
+/// Whether `expr` is a slice alone that yq answers as the sequence of the element nodes it covers
+/// (yq only, #8444): `.a[1:]`, `.[1:]`, `.a[:-1]`, `.a[$i:]`. The caller streams it as that sequence
+/// (`eval_yq_slice_of_nodes`), whose writer renders each element from its own node, comments and
+/// anchors included, where the DOM route copied the whole slice and replayed its elements'
+/// presentation onto the copy (#5429). Only as the whole query, so nothing reads the sequence
+/// after it. A slice `eval_yq_slice_of_nodes` declines (of an alias, a string, `null`) is
+/// evaluated by the generic evaluator instead, and its result is printed through the same
+/// streaming writers.
+pub fn is_slice_of_nodes(expr: &Expr) -> bool {
+    slice_iterate_fuses(expr)
 }
 
 /// Whether `expr` is an array that holds nothing but the document's own nodes (yq only, #3475):
@@ -592,6 +604,44 @@ mod tests {
             ".a[1:][]?",
         ] {
             assert!(!can_use_m2_streaming_yq(&parse(f)), "{f}");
+        }
+    }
+
+    /// #8444 step 2b: a slice alone is a sequence of the document's nodes in yq, as the whole
+    /// query only; one a stage reads next, or one inside an expression, is not.
+    #[test]
+    fn test_slice_alone_is_a_sequence_of_nodes_8444() {
+        let parse = |f: &str| {
+            succinctly::jq::parse_program_with_mode_and_extensions(
+                f,
+                succinctly::jq::ParserMode::Yq,
+                false,
+            )
+            .expect("parses")
+            .expr
+        };
+        for f in [
+            ".a[1:]",
+            ".[1:]",
+            ".a[:-1]",
+            ".a.b[2:3]",
+            ".a[$i:]",
+            ".a[1:]?",
+        ] {
+            assert!(is_slice_of_nodes(&parse(f)), "{f}: {:?}", parse(f));
+        }
+        for f in [
+            ".a",
+            ".a[1:][]",
+            ".a[1:] | .b",
+            ".a[1:] | length",
+            ".x | .a[1:]",
+            "[.a[1:]]",
+            ".a[1:], .b",
+            ".a[1:][1:]",
+            "map(.[1:])",
+        ] {
+            assert!(!is_slice_of_nodes(&parse(f)), "{f}");
         }
     }
 

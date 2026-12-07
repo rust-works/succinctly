@@ -70,6 +70,10 @@ mod alias_floor {
     pub(super) struct Floor {
         /// The result root's bp position (0: none set).
         root: usize,
+        /// Where the result ends when it is a run of a sequence's elements rather than one node
+        /// (yq's slice alone, #8444): the close of the run's last element. `None` for one node,
+        /// which ends at its own close.
+        end: Option<usize>,
         /// The anchor names on nodes inside the result, read once, when first needed.
         inside: Option<HashSet<String>>,
         /// The name given to each node from outside the result, by its bp position.
@@ -96,6 +100,23 @@ mod alias_floor {
                 ..Floor::default()
             })
         })
+    }
+
+    /// [`enter`] for a result that is a run of one sequence's elements (#8444): it starts at the
+    /// first element's bp position and ends at `end`, the close of the last.
+    pub(super) fn enter_run(floor: usize, end: usize) -> Floor {
+        FLOOR.with(|f| {
+            f.replace(Floor {
+                root: floor,
+                end: Some(end),
+                ..Floor::default()
+            })
+        })
+    }
+
+    /// The end [`enter_run`] set, if any.
+    pub(super) fn end() -> Option<usize> {
+        FLOOR.with(|f| f.borrow().end)
     }
 
     pub(super) fn leave(previous: Floor) {
@@ -155,6 +176,14 @@ mod alias_floor {
         Floor
     }
 
+    pub(super) fn enter_run(_floor: usize, _end: usize) -> Floor {
+        Floor
+    }
+
+    pub(super) fn end() -> Option<usize> {
+        None
+    }
+
     pub(super) fn leave(_previous: Floor) {}
 
     pub(super) fn named(_target: usize) -> Option<alloc::rc::Rc<str>> {
@@ -183,6 +212,21 @@ impl AliasFloorGuard {
                 .index
                 .has_aliases()
                 .then(|| alias_floor::enter(root.bp_pos)),
+        }
+    }
+
+    /// [`Self::enter`] for a result that is the run of one sequence's elements from `first` to
+    /// `last` (yq's slice alone, #8444): an alias whose anchor lies before `first` is outside it.
+    fn enter_run<W: AsRef<[u64]>>(first: &YamlCursor<'_, W>, last: &YamlCursor<'_, W>) -> Self {
+        Self {
+            previous: first.index.has_aliases().then(|| {
+                let end = first
+                    .index
+                    .bp()
+                    .find_close(last.bp_pos)
+                    .unwrap_or(last.bp_pos);
+                alias_floor::enter_run(first.bp_pos, end)
+            }),
         }
     }
 }
@@ -2030,8 +2074,11 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                 // #8492: unless a `<<` merges a node the result does not hold. `<<: *b` would name
                 // an anchor the output lacks, and the node in its place (`<<: {x: 1}`) is not read
                 // as a merge by yq or here, so the mapping is written with the merge resolved, as
-                // the fields `-o=json` lists, so that the text reads back as that value.
-                if merges_from_outside_result(self, &fields) {
+                // the fields `-o=json` lists, so that the text reads back as that value. A `<<` with
+                // an alias to a node that is not a mapping merges nothing to resolve to, so the
+                // mapping keeps its own fields and the `<<` entry is written as the node (#8444).
+                if merges_from_outside_result(self, &fields) && merge_aliases_name_mappings(&fields)
+                {
                     if let YamlValue::Mapping(merged) = self.value() {
                         fields = merged.rendered_for_json();
                     }
@@ -2659,9 +2706,13 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                         .find_close(target.bp_pos)
                         .is_some_and(|close| index.has_alias_between(target.bp_pos, close));
                     if holds_aliases {
+                        // A slice's run of elements (#8444) ends at its last element's close.
+                        let run_end = alias_floor::end();
                         if let Some(name) =
                             alias_floor::give_name(anchor_name, target.bp_pos, || {
-                                let end = index.bp().find_close(floor).unwrap_or(floor);
+                                let end = run_end
+                                    .or_else(|| index.bp().find_close(floor))
+                                    .unwrap_or(floor);
                                 index.anchor_names_between(floor, end).collect()
                             })
                         {
@@ -6176,10 +6227,19 @@ fn merge_key_field<'a, W: AsRef<[u64]>>(
     replaced: Option<&BTreeSet<String>>,
     memo: &mut IterationSources<'a, W>,
 ) -> bool {
+    // #8444: a `<<` holding an alias to a node that is not a mapping is written as that node in YAML
+    // (`!!merge <<: [{p: 1}, 5]`), which yq reads back as a `<<` written in place and leaves out of
+    // its JSON. The JSON rendering leaves it out whole too, so `-o=json` prints what reading the YAML
+    // output back prints; yq itself refuses the alias form (#8510). The other views merge what they
+    // can (`*m` of `[*m, *n]`), so the views differ.
+    let names_mappings = merge_value_aliases_name_mappings(field.value_cursor);
+    if view == MergeView::JsonRendering && !names_mappings {
+        return true;
+    }
     let (views_differ, contributed) =
         merge_field_into(entries, positions, field.value_cursor, view, replaced, memo);
     if contributed {
-        return views_differ;
+        return views_differ || !names_mappings;
     }
     if view == MergeView::Rendering {
         upsert_field(
@@ -6775,6 +6835,41 @@ fn merges_from_outside_result<W: AsRef<[u64]>>(
         }
         false
     })
+}
+
+/// Whether every alias a `<<` field of the mapping holds (the value itself, or an element of a `<<`
+/// sequence) names a mapping (#8444). One that names a scalar, a sequence or nothing merges no
+/// member, so a mapping resolved through it would lose the `<<` entry without a trace.
+fn merge_aliases_name_mappings<W: AsRef<[u64]>>(fields: &YamlFields<'_, W>) -> bool {
+    fields.clone().all(|field| {
+        !is_merge_key_value(&field.key()) || merge_value_aliases_name_mappings(field.value_cursor())
+    })
+}
+
+/// Whether every alias in a `<<` value (the value itself, or an element of a `<<` sequence) names a
+/// mapping (#8444).
+fn merge_value_aliases_name_mappings<W: AsRef<[u64]>>(value: YamlCursor<'_, W>) -> bool {
+    let names_mapping = |cursor: YamlCursor<'_, W>| {
+        !cursor.is_alias()
+            || matches!(
+                cursor.value(),
+                YamlValue::Alias { target: Some(target), .. }
+                    if matches!(classify_merge_node(target), MergeNode::Mapping)
+            )
+    };
+    if value.is_alias() {
+        return names_mapping(value);
+    }
+    let MergeNode::Sequence(mut items) = classify_merge_node(value) else {
+        return true;
+    };
+    while let Some((item, rest)) = items.uncons_cursor() {
+        if !names_mapping(item) {
+            return false;
+        }
+        items = rest;
+    }
+    true
 }
 
 /// Is this key's already-decoded value YAML's merge key?
@@ -10088,6 +10183,21 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
             sort_keys,
             true,
         )
+    }
+
+    /// The run is the result whose aliases the alias floor judges (#8444, #8492): one whose
+    /// anchor lies before the first element is written as the node it names.
+    fn stream_slice_yaml<Out: core::fmt::Write>(
+        cursors: &[Self],
+        out: &mut Out,
+        indent: IndentSpec,
+        sort_keys: bool,
+    ) -> StreamResult {
+        let _alias_floor = cursors
+            .first()
+            .zip(cursors.last())
+            .map(|(first, last)| AliasFloorGuard::enter_run(first, last));
+        Self::stream_sequence_yaml(cursors, out, indent, sort_keys)
     }
 
     #[inline]
