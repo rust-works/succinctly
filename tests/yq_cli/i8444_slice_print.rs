@@ -109,3 +109,93 @@ fn a_slice_yq_cannot_write_as_json_prints_nothing_8444() -> Result<()> {
     }
     Ok(())
 }
+
+/// A `<<` whose alias names a node that is not a mapping merges nothing (#8444, review of #8509).
+/// yq v4.53.3 prints the entry as written (`!!merge <<: *o`) and refuses it under `-o=json` with
+/// `can only use merge anchors with maps (!!map) or sequences (!!seq) of maps, but got sequence
+/// containing !!int` (`!!seq` for a sequence). The anchor lies outside each result, so the entry is
+/// written as the node `*o` names (rule 4(a), #8492) rather than resolved, which dropped it: on
+/// `.a`, `.a[1]` and `.a[1:]` alike. Under `-o=json` it stays an entry, `"<<"` with the node's
+/// value, where yq refuses it.
+#[test]
+fn a_merge_of_a_node_that_is_not_a_mapping_keeps_its_entry_8444() -> Result<()> {
+    for (anchored, node, json) in [
+        ("5", "5", "5"),
+        ("[1, 2]", "[1, 2]", "[1,2]"),
+        ("[{p: 1}, 2]", "[{p: 1}, 2]", "[{\"p\":1},2]"),
+    ] {
+        let doc = format!("o: &o {anchored}\na:\n  - 0\n  - <<: *o\n    z: 3\n");
+        for (filter, out, value) in [
+            (
+                ".a",
+                format!("- 0\n- !!merge <<: {node}\n  z: 3\n"),
+                format!("[0,{{\"<<\":{json},\"z\":3}}]\n"),
+            ),
+            (
+                ".a[1:]",
+                format!("- !!merge <<: {node}\n  z: 3\n"),
+                format!("[{{\"<<\":{json},\"z\":3}}]\n"),
+            ),
+            (
+                ".a[1]",
+                format!("!!merge <<: {node}\nz: 3\n"),
+                format!("{{\"<<\":{json},\"z\":3}}\n"),
+            ),
+        ] {
+            let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, &doc, &[])?;
+            assert_eq!(
+                (stdout.as_str(), stderr.as_str(), code),
+                (out.as_str(), "", 0),
+                "{anchored} {filter}"
+            );
+            let (stdout, stderr, code) =
+                run_yq_stdin_with_stderr(filter, &doc, &["-o=json", "-I=0"])?;
+            assert_eq!(
+                (stdout.as_str(), stderr.as_str(), code),
+                (value.as_str(), "", 0),
+                "{anchored} {filter} -o=json"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A `<<` sequence of aliases that names a mapping and a scalar (#8444, review of #8509). yq v4.53.3
+/// prints `!!merge <<: [*m, *n]` and refuses `-o=json` with `... but got sequence containing !!int`.
+/// The YAML writers keep the entry, written as the nodes the aliases name; `-o=json` merges the
+/// mapping and leaves the scalar out, as `[.a[]]` does (#8510).
+#[test]
+fn a_merge_sequence_naming_a_scalar_keeps_its_entry_in_yaml_8444() -> Result<()> {
+    let doc = "m: &m {p: 1}\nn: &n 5\na:\n  - 0\n  - <<: [*m, *n]\n    z: 3\n";
+    for (filter, out, value) in [
+        (
+            ".a",
+            "- 0\n- !!merge <<: [{p: 1}, 5]\n  z: 3\n",
+            "[0,{\"p\":1,\"z\":3}]\n",
+        ),
+        (
+            ".a[1:]",
+            "- !!merge <<: [{p: 1}, 5]\n  z: 3\n",
+            "[{\"p\":1,\"z\":3}]\n",
+        ),
+        (
+            ".a[1]",
+            "!!merge <<: [{p: 1}, 5]\nz: 3\n",
+            "{\"p\":1,\"z\":3}\n",
+        ),
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (out, "", 0),
+            "{filter}"
+        );
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &["-o=json", "-I=0"])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (value, "", 0),
+            "{filter} -o=json"
+        );
+    }
+    Ok(())
+}

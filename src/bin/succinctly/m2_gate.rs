@@ -218,7 +218,9 @@ fn pipe_streams_each_stage(exprs: &[Expr], yq: bool) -> bool {
 /// (`eval_yq_slice_of_nodes`), whose writer renders each element from its own node, comments and
 /// anchors included, where the DOM route copied the whole slice and replayed its elements'
 /// presentation onto the copy (#5429). Only as the whole query, so nothing reads the sequence
-/// after it; a slice the evaluator declines (an alias, a string, `null`) is evaluated as before.
+/// after it. A slice `eval_yq_slice_of_nodes` declines (of an alias, a string, `null`) is
+/// evaluated by the generic evaluator instead, and its result is printed through the same
+/// streaming writers.
 pub fn is_slice_of_nodes(expr: &Expr) -> bool {
     slice_iterate_fuses(expr)
 }

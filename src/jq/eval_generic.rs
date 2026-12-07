@@ -11157,6 +11157,25 @@ impl<V: DocumentValue> GenericResult<V> {
 
         let mut stats = StreamStats::default();
 
+        // #8444: yq's slice alone prints nothing when its JSON encoder refuses an element (`.inf`,
+        // an integer past `i64`), as the DOM route's copy did, so the sequence is written whole or
+        // not at all. The failure still ends the run, as yq's does: `truncated` is the writers'
+        // stop, though nothing of this sequence was written.
+        if let Some(cursors) = self.streamable_slice() {
+            let mut whole = String::new();
+            match V::Cursor::stream_sequence_json(cursors, &mut whole, indent, sort_keys, numbers) {
+                Ok(()) => out.write_str(&whole)?,
+                Err(crate::jq::stream::StreamFailure::Decode(e)) => {
+                    stats.error = Some(stream_error(&e));
+                    stats.truncated = true;
+                    return Ok(stats);
+                }
+                Err(crate::jq::stream::StreamFailure::Fmt) => return Err(core::fmt::Error),
+            }
+            on_value(out)?;
+            return Ok(StreamStats::one_sequence());
+        }
+
         match self {
             Self::One(v) => {
                 // Convert to owned for streaming. A decode failure takes the
@@ -11278,33 +11297,6 @@ impl<V: DocumentValue> GenericResult<V> {
             // keys, comments, anchors and flow style through `map` the way
             // `.[]` already does — see `can_use_m2_streaming`'s `Builtin::Map`
             // arm (yq_runner.rs) for what actually routes a query here.
-            // #8444: yq's slice alone prints nothing when its JSON encoder refuses an element
-            // (`.inf`, an integer past `i64`), as the DOM route's copy did, so the sequence is
-            // written whole or not at all. The failure still ends the run, as yq's does:
-            // `truncated` is the writers' stop, though nothing of this sequence was written. Its
-            // cursors are borrowed: with no stage on the sequence, draining a copy of it yields
-            // them unchanged.
-            Self::LazySeq(seq)
-                if seq.slice_cursors().is_some() && V::Cursor::supports_sequence_streaming() =>
-            {
-                let cursors = seq.slice_cursors().unwrap_or_default();
-                let mut whole = String::new();
-                match V::Cursor::stream_sequence_json(
-                    cursors, &mut whole, indent, sort_keys, numbers,
-                ) {
-                    Ok(()) => out.write_str(&whole)?,
-                    Err(crate::jq::stream::StreamFailure::Decode(e)) => {
-                        stats.error = Some(stream_error(&e));
-                        stats.truncated = true;
-                        return Ok(stats);
-                    }
-                    Err(crate::jq::stream::StreamFailure::Fmt) => return Err(core::fmt::Error),
-                }
-                on_value(out)?;
-                stats.count = 1;
-                stats.last_was_falsy = false;
-                stats.any_truthy = true;
-            }
             Self::LazySeq(seq) => match seq.clone().drain_atomic() {
                 Ok(items) => {
                     let owned = match sequence_streamable_cursors(&items) {
@@ -11437,6 +11429,15 @@ impl<V: DocumentValue> GenericResult<V> {
         Ok(stats)
     }
 
+    /// The borrowed element cursors of a slice alone (#8444), when its format streams a sequence
+    /// from cursors: a `LazySeq` with no stage on it, so draining a copy would yield them unchanged.
+    fn streamable_slice(&self) -> Option<&[V::Cursor]> {
+        match self {
+            Self::LazySeq(seq) if V::Cursor::supports_sequence_streaming() => seq.slice_cursors(),
+            _ => None,
+        }
+    }
+
     /// Check if this result produces a single streamable cursor result.
     ///
     /// This is used to detect if M2 streaming can be applied for navigation queries.
@@ -11477,6 +11478,17 @@ impl<V: DocumentValue> GenericResult<V> {
         use crate::jq::stream::{StreamStats, StreamableValue};
 
         let mut stats = StreamStats::default();
+
+        // #8444: yq's slice alone is a run of one sequence's elements, written from their nodes,
+        // as `stream_json` writes it above.
+        if let Some(cursors) = self.streamable_slice() {
+            if let Err(e) = V::Cursor::stream_slice_yaml(cursors, out, indent, sort_keys) {
+                absorb_stream_failure(e, &mut stats)?;
+                return Ok(stats);
+            }
+            on_value(out)?;
+            return Ok(StreamStats::one_sequence());
+        }
 
         match self {
             Self::One(v) => {
@@ -11597,21 +11609,6 @@ impl<V: DocumentValue> GenericResult<V> {
             // Same atomicity and cursor-streaming reasoning as
             // `stream_json`'s `LazySeq` arm above — read it there; this is
             // the identical shape with the YAML writers substituted.
-            // #8444: yq's slice alone is a run of one sequence's elements, whose cursors are
-            // borrowed, as `stream_json`'s arm above borrows them.
-            Self::LazySeq(seq)
-                if seq.slice_cursors().is_some() && V::Cursor::supports_sequence_streaming() =>
-            {
-                let cursors = seq.slice_cursors().unwrap_or_default();
-                if let Err(e) = V::Cursor::stream_slice_yaml(cursors, out, indent, sort_keys) {
-                    absorb_stream_failure(e, &mut stats)?;
-                    return Ok(stats);
-                }
-                on_value(out)?;
-                stats.count = 1;
-                stats.last_was_falsy = false;
-                stats.any_truthy = true;
-            }
             Self::LazySeq(seq) => match seq.clone().drain_atomic() {
                 Ok(items) => {
                     let owned = match sequence_streamable_cursors(&items) {

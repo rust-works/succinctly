@@ -137,6 +137,17 @@ pub struct StreamStats {
     pub truncated: bool,
 }
 
+impl StreamStats {
+    /// One truthy value written: a sequence, which is never falsy (#8444).
+    pub(crate) fn one_sequence() -> Self {
+        Self {
+            count: 1,
+            any_truthy: true,
+            ..Self::default()
+        }
+    }
+}
+
 /// An uncaught evaluation error surfaced by a streaming operation.
 ///
 /// Carries just enough to reproduce jq's diagnostic without borrowing from the
