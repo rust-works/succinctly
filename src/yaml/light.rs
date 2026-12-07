@@ -70,6 +70,10 @@ mod alias_floor {
     pub(super) struct Floor {
         /// The result root's bp position (0: none set).
         root: usize,
+        /// Where the result ends when it is a run of a sequence's elements rather than one node
+        /// (yq's slice alone, #8444): the close of the run's last element. `None` for one node,
+        /// which ends at its own close.
+        end: Option<usize>,
         /// The anchor names on nodes inside the result, read once, when first needed.
         inside: Option<HashSet<String>>,
         /// The name given to each node from outside the result, by its bp position.
@@ -96,6 +100,23 @@ mod alias_floor {
                 ..Floor::default()
             })
         })
+    }
+
+    /// [`enter`] for a result that is a run of one sequence's elements (#8444): it starts at the
+    /// first element's bp position and ends at `end`, the close of the last.
+    pub(super) fn enter_run(floor: usize, end: usize) -> Floor {
+        FLOOR.with(|f| {
+            f.replace(Floor {
+                root: floor,
+                end: Some(end),
+                ..Floor::default()
+            })
+        })
+    }
+
+    /// The end [`enter_run`] set, if any.
+    pub(super) fn end() -> Option<usize> {
+        FLOOR.with(|f| f.borrow().end)
     }
 
     pub(super) fn leave(previous: Floor) {
@@ -155,6 +176,14 @@ mod alias_floor {
         Floor
     }
 
+    pub(super) fn enter_run(_floor: usize, _end: usize) -> Floor {
+        Floor
+    }
+
+    pub(super) fn end() -> Option<usize> {
+        None
+    }
+
     pub(super) fn leave(_previous: Floor) {}
 
     pub(super) fn named(_target: usize) -> Option<alloc::rc::Rc<str>> {
@@ -183,6 +212,21 @@ impl AliasFloorGuard {
                 .index
                 .has_aliases()
                 .then(|| alias_floor::enter(root.bp_pos)),
+        }
+    }
+
+    /// [`Self::enter`] for a result that is the run of one sequence's elements from `first` to
+    /// `last` (yq's slice alone, #8444): an alias whose anchor lies before `first` is outside it.
+    fn enter_run<W: AsRef<[u64]>>(first: &YamlCursor<'_, W>, last: &YamlCursor<'_, W>) -> Self {
+        Self {
+            previous: first.index.has_aliases().then(|| {
+                let end = first
+                    .index
+                    .bp()
+                    .find_close(last.bp_pos)
+                    .unwrap_or(last.bp_pos);
+                alias_floor::enter_run(first.bp_pos, end)
+            }),
         }
     }
 }
@@ -2659,9 +2703,13 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                         .find_close(target.bp_pos)
                         .is_some_and(|close| index.has_alias_between(target.bp_pos, close));
                     if holds_aliases {
+                        // A slice's run of elements (#8444) ends at its last element's close.
+                        let run_end = alias_floor::end();
                         if let Some(name) =
                             alias_floor::give_name(anchor_name, target.bp_pos, || {
-                                let end = index.bp().find_close(floor).unwrap_or(floor);
+                                let end = run_end
+                                    .or_else(|| index.bp().find_close(floor))
+                                    .unwrap_or(floor);
                                 index.anchor_names_between(floor, end).collect()
                             })
                         {
@@ -10088,6 +10136,21 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
             sort_keys,
             true,
         )
+    }
+
+    /// The run is the result whose aliases the alias floor judges (#8444, #8492): one whose
+    /// anchor lies before the first element is written as the node it names.
+    fn stream_slice_yaml<Out: core::fmt::Write>(
+        cursors: &[Self],
+        out: &mut Out,
+        indent: IndentSpec,
+        sort_keys: bool,
+    ) -> StreamResult {
+        let _alias_floor = cursors
+            .first()
+            .zip(cursors.last())
+            .map(|(first, last)| AliasFloorGuard::enter_run(first, last));
+        Self::stream_sequence_yaml(cursors, out, indent, sort_keys)
     }
 
     #[inline]

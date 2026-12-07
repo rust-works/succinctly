@@ -19,11 +19,11 @@ use succinctly::jq::document::{
 use succinctly::jq::escape::AsciiEscapeWriter;
 use succinctly::jq::eval_generic::{
     check_nesting_depth, depth_guard_panic_message, eval_each_with_cursor_using,
-    eval_with_cursor_using, is_quoted_string_style, to_owned as generic_to_owned,
-    to_owned_cursor as generic_to_owned_cursor, to_owned_with_comments,
-    to_owned_with_comments_pruned, to_owned_yaml_cursor, validate_cursor, AnchorMark, CommentTree,
-    GenericResult, LazyElem, NodeMeta, ObjectBuilder, SilentKind, KEY_STYLE_STRING,
-    VALUE_STYLE_STRING,
+    eval_with_cursor_using, eval_yq_slice_of_nodes, is_quoted_string_style,
+    to_owned as generic_to_owned, to_owned_cursor as generic_to_owned_cursor,
+    to_owned_with_comments, to_owned_with_comments_pruned, to_owned_yaml_cursor, validate_cursor,
+    AnchorMark, CommentTree, GenericResult, LazyElem, NodeMeta, ObjectBuilder, SilentKind,
+    KEY_STYLE_STRING, VALUE_STYLE_STRING,
 };
 use succinctly::jq::stream::StreamFailure;
 use succinctly::jq::{
@@ -48,7 +48,7 @@ use succinctly::yaml::{
 
 use super::m2_gate::{
     can_use_m2_streaming_yq, eval_all_key_rename_per_document, eval_all_matches_per_document,
-    is_array_of_nodes,
+    is_array_of_nodes, is_slice_of_nodes,
 };
 use super::{FrontMatterMode, InputFormat, OnError, OutputFormat, YqCommand};
 use crate::cli::front_matter;
@@ -15657,6 +15657,16 @@ impl<V: DocumentValue> Iterator for BranchResults<V> {
 /// its to report and there is nothing here to validate.
 fn validated_array_of_nodes<V: DocumentValue>(result: GenericResult<V>) -> GenericResult<V> {
     if let GenericResult::LazySeq(seq) = &result {
+        // #8444: a slice's cursors are read in place, where a drained copy holds them again.
+        if let Some(nodes) = seq.slice_cursors() {
+            if let Some(error) = nodes
+                .iter()
+                .find_map(|node| validate_cursor::<YqSemantics, _>(node).err())
+            {
+                return GenericResult::Error(error);
+            }
+            return result;
+        }
         if let Ok(items) = seq.as_ref().clone().drain_atomic() {
             for item in &items {
                 if let LazyElem::Cursor(node) = item {
@@ -15683,6 +15693,13 @@ fn stream_branch_results<C: DocumentCursor + Copy>(
     validate_nodes: bool,
 ) -> BranchResults<C::Value> {
     let eval = |branch: &Expr| {
+        // #8444: a slice alone is the sequence of its element nodes, and atomic like an array of
+        // nodes (#3475), so each is checked before the first byte is written.
+        if validate_nodes {
+            if let Some(nodes) = eval_yq_slice_of_nodes(branch, cursor) {
+                return validated_array_of_nodes(nodes);
+            }
+        }
         let result =
             discard_yq_partial_prefix(eval_with_cursor_using::<YqSemantics, _>(branch, cursor));
         // #3475: an array of nodes reads its elements for the first time while they stream, and an
@@ -16609,6 +16626,12 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     // sorts a flow mapping in the streamers and not on the DOM route, so it keeps the DOM route
     // for every document rather than only those without a comment.
     let streams_array_of_nodes = !args.sort_keys && is_array_of_nodes(&program.expr);
+    // #8444: a slice alone (`.a[1:]`) streams as the sequence of the element nodes it covers, to
+    // stdout, under the same conditions: the DOM route copied the slice and replayed its
+    // elements' presentation. Each node is checked before the first byte, as for an array of
+    // nodes, so the flag that asks for that check covers both.
+    let streams_slice_of_nodes = !args.sort_keys && is_slice_of_nodes(&program.expr);
+    let streams_nodes = streams_array_of_nodes || streams_slice_of_nodes;
     // #5283: a query that is itself a `,` of M2-streamable branches streams too. The evaluator
     // already answers one as the nodes its branches name (`eval_comma_generic`, #1361), and the
     // DOM route they used to take rebuilt each as an `IndexMap`, collapsing a duplicate mapping
@@ -16781,7 +16804,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     // even without `-r`), so `can_yaml_fast_path` never had this gap.
     let can_stream_json_output_style =
         !output_config.raw_output && (output_config.compact || can_stream_pretty_or_colored);
-    let can_json_fast_path = (is_m2_streamable || streams_array_of_nodes || is_m2_streamable_comma)
+    let can_json_fast_path = (is_m2_streamable || streams_nodes || is_m2_streamable_comma)
         && can_stream_json_output_style
         && output_config.output_format == OutputFormat::Json
         && !args.null_input
@@ -16802,7 +16825,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     // `-P` never reached its own style-clearing DOM route when combined
     // with `-I0` -- confirmed live, `-I0 -P` on flow-style input left it
     // as flow instead of expanding to block style the way real yq does.
-    let can_yaml_fast_path = (is_m2_streamable || streams_array_of_nodes || is_m2_streamable_comma)
+    let can_yaml_fast_path = (is_m2_streamable || streams_nodes || is_m2_streamable_comma)
         && can_stream_pretty_or_colored
         && output_config.output_format == OutputFormat::Yaml
         && !args.null_input
@@ -17041,7 +17064,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                     // first that produces output may write the document's `---`.
                     let mut doc_has_output = false;
                     let branch_results =
-                        stream_branch_results(&stream_branches, $cursor, streams_array_of_nodes);
+                        stream_branch_results(&stream_branches, $cursor, streams_nodes);
                     for result in branch_results {
                         // A throwaway flag once the document has output: `emit_yaml_doc_separator` sets it.
                         let mut comma_dummy = false;
@@ -17053,7 +17076,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                         // A comma that failed in a branch prints the diagnostic and nothing else, not even a
                         // document separator ahead of it (#5283); one expression keeps its own rule.
                         let produces_output = result.produces_output()
-                            && !((is_m2_streamable_comma || streams_array_of_nodes)
+                            && !((is_m2_streamable_comma || streams_nodes)
                                 && result.is_failure());
                         doc_has_output |= produces_output;
                         // `produces_output` is an exhaustive match on
@@ -17237,7 +17260,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                     // preceding `stream_json` itself.
                     // #5283: see the YAML arm above.
                     let branch_results =
-                        stream_branch_results(&stream_branches, $cursor, streams_array_of_nodes);
+                        stream_branch_results(&stream_branches, $cursor, streams_nodes);
                     for result in branch_results {
                         let stats = stream_maybe_colored(
                             $writer,

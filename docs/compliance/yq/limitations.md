@@ -5650,6 +5650,10 @@ sliced value's tag is *rendered* in YAML output (`- !!str 2` vs `- "2"`) is the 
 slot, [#1416](https://github.com/rust-works/succinctly/issues/1416).
 That holds for a computed-bound slice.
 A literal-bound slice (`.[1:]`, `.a[:2]`) keeps each element's tag, comment, anchor and quoting when the slice itself is printed (#5429).
+Since [#8444](https://github.com/rust-works/succinctly/issues/8444), a slice that is the whole query, with literal or computed bounds (`.a[1:]`, `.a[:-1]`, `.[1:]`, `.a[(length - 2):]`), is printed from the element nodes it covers, through the writer `.a` prints a sequence with, as yq prints it (`tests/yq_cli/i8444_slice_print.rs`).
+The comments the copy dropped now print: a foot comment on an element (`# f0` and the blank line after it), the sequence's foot comment when the slice reaches its last element (`# foot a`), and the comment below a sequence that is the document (`# doc foot` after `.[1:]`).
+An alias in such a slice whose anchor lies before it is written as the node it names, in flow style (`- {x: 1, y: 2}` for `- *b`), where yq writes `*b`, which neither tool can read back (rule 4(a) above, #8492); a merge whose anchor the slice holds stays `!!merge <<: *m`, as in yq, where the copy resolved it.
+Under `-o=json` an integer past 64 bits in such a slice stops with yq's own `strconv.ParseInt` error, where the copy printed it as a float (`9223372036854776000.0`).
 Since [#8444](https://github.com/rust-works/succinctly/issues/8444), `.[]` over a slice (`.a[1:] | .[]`, `.a[1:][]`, `.[1:][]`, `.a[1:3] | .[]`, `.a | .[1:][]`, `.a[1:][] // 0`, `1 as $i | .a[$i:][]`) yields the element nodes themselves, as `.a | .[]` does, and prints them as `.a | .[]` prints its elements: with their line comments, tags, anchors, quoting and flow style, as in yq.
 Over `a: [1, "two", {k: v}, [3], 'four']`, `.a[1:] | .[]` prints `{k: v}` and `[3]`, where it printed a block mapping and a block sequence; over a sequence with `!custom {k: v}` and `~` elements it prints both as written, where it printed `k: v` and `null`.
 A pipe that reads `tag`, `alias`, `line`, `kind`, `style` or a comment after that `.[]` (`.a[1:][] | alias`) now reads each element's node, as yq does, under `-o=json` as well.
@@ -6154,9 +6158,9 @@ other and with real yq.
 call sites — any read through a real YAML document).
 Most filters that build a value out of document nodes keep the node's tag, as yq does:
 `map(.)`, `[.a]`, `[.a, .b]`, `{"k": .a}`, `to_entries`, `with_entries(.)` over a mapping, `sort`, `reverse`, `unique` and `. + []` over a sequence.
-So does a sequence built from nodes ([#5429](https://github.com/rust-works/succinctly/issues/5429)): `[.[]]`, `[.[] | select(...)]`, `[(.a, .b)]`, `[.a] + [.b]`, a literal-bound slice (`.[1:]`, `.a[:2]`), `flatten`, `flatten(n)` and `map_values(f)`, so `[.Outputs[]]` over a CloudFormation template prints `Value: !Ref Bucket`.
+So does a sequence built from nodes ([#5429](https://github.com/rust-works/succinctly/issues/5429)): `[.[]]`, `[.[] | select(...)]`, `[(.a, .b)]`, `[.a] + [.b]`, a literal-bound slice (`.[1:]`, `.a[:2]`) and, since #8444, any slice that is the whole query, `flatten`, `flatten(n)` and `map_values(f)`, so `[.Outputs[]]` over a CloudFormation template prints `Value: !Ref Bucket`.
 A custom tag is still lost when the value leaves cursor tracking on one of the routes
-[#5429](https://github.com/rust-works/succinctly/issues/5429) still lists (a variable, `.a as $x | [$x]`; a further stage after a construction, `[.a] | .`; an iterating operand inside one, `[.a[].b] + [.c]`; a computed slice bound; `map_values(select(...))`), on `with_entries(.)` over a sequence, on most filters under `--eval-all` ([#4380](https://github.com/rust-works/succinctly/issues/4380)), and in a `load()`ed document that a construction wraps or a write follows ([#5439](https://github.com/rust-works/succinctly/issues/5439)).
+[#5429](https://github.com/rust-works/succinctly/issues/5429) still lists (a variable, `.a as $x | [$x]`; a further stage after a construction, `[.a] | .`; an iterating operand inside one, `[.a[].b] + [.c]`; a computed slice bound in a slice that is not the whole query; `map_values(select(...))`), on `with_entries(.)` over a sequence, on most filters under `--eval-all` ([#4380](https://github.com/rust-works/succinctly/issues/4380)), and in a `load()`ed document that a construction wraps or a write follows ([#5439](https://github.com/rust-works/succinctly/issues/5439)).
 The tag is lost there together with the node's comment, anchor and quoting, because those routes keep none of a node's presentation.
 Input that is not YAML carries no tag to lose.
 This is not a regression from this fix: `tag`'s own prior, unconditional (non-cursor) implementation
@@ -7568,7 +7572,7 @@ comments onto the next entry, `b: {c: 1}` / `d: 3 # floated` / `# own`; succinct
 floated one on `b`'s line and drops the other), and a key whose value is
 `null`.
 A node's tag and quoting style are lost only on the routes that rebuild a sequence or mapping from document nodes and keep none of its presentation, which
-[#5429](https://github.com/rust-works/succinctly/issues/5429) still tracks (a variable, a further stage after a construction, an iterating operand inside one, a computed slice bound, `map_values(select(...))`).
+[#5429](https://github.com/rust-works/succinctly/issues/5429) still tracks (a variable, a further stage after a construction, an iterating operand inside one, a computed slice bound in a slice that is not the whole query, `map_values(select(...))`).
 `-o=json` output is unaffected, since neither appears in JSON.
 An object slice is the one case that stays a recorded divergence: yq prints the source mapping's `!!map` and the key's quoting on the sequence it returns (`{"a":1,"b":2} | yq
 '.[0:2]'` is `!!map\n- "a"\n- 1` on real yq, plain `- a\n- 1` on succinctly; [#1102](https://github.com/rust-works/succinctly/issues/1102), [#1416](https://github.com/rust-works/succinctly/issues/1416)).

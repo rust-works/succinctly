@@ -1336,6 +1336,20 @@ pub trait DocumentCursor: Sized + Copy + Clone {
         Err(StreamFailure::Fmt)
     }
 
+    /// [`stream_sequence_yaml`](Self::stream_sequence_yaml) for `cursors` that are a run of one
+    /// sequence's elements, in order, with none between them left out: yq's slice alone
+    /// (`.a[1:]`, #8444). A YAML cursor keeps an alias whose anchor the run holds and writes the
+    /// node in place of one whose anchor lies outside it, as it does for a single node's result
+    /// (#8492). The default is the plain sequence writer.
+    fn stream_slice_yaml<W: core::fmt::Write>(
+        cursors: &[Self],
+        out: &mut W,
+        indent: IndentSpec,
+        sort_keys: bool,
+    ) -> StreamResult {
+        Self::stream_sequence_yaml(cursors, out, indent, sort_keys)
+    }
+
     /// Check if the value at this cursor is falsy (null or false).
     ///
     /// Used for `--exit-status` flag handling without requiring full

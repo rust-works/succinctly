@@ -2359,6 +2359,14 @@ fn to_owned_cursor_at_depth_holed<
         if let Some(owned) = scalar_override(cursor, &value) {
             return Ok(B::scalar(owned));
         }
+        // #8444: a walk that keeps nothing only asks whether the scalar fails, and of everything
+        // below only `scalar_to_owned`'s last two arms can: a string that does not decode and a
+        // value the index could not classify. One that is neither succeeds whatever the tag and
+        // the type, so the classification (a decode per question asked) is skipped; one that is
+        // either takes the full path, which decides as it always did.
+        if !B::KEEPS_MEMBERS && value.string_decode_error().is_none() && !value.is_error() {
+            return Ok(B::scalar(OwnedValue::Null));
+        }
         // An applicable explicit tag resolves from the raw text and so can
         // succeed where a plain decode would not; only the untagged fallback
         // can raise.
@@ -5694,6 +5702,12 @@ enum LazySource<V: DocumentValue> {
         /// Kept on this variant rather than on `LazySeq` so the struct's
         /// pinned size (`test_lazyseq_size_is_pinned_1973`) does not grow.
         may_repeat: bool,
+        /// Whether the cursors are a run of one sequence's elements, in order, with none between
+        /// them left out: yq's slice alone (`.a[1:]`, #8444). Its YAML writer may then keep an
+        /// alias whose anchor lies in the run and expand one whose anchor does not
+        /// (`DocumentCursor::stream_slice_yaml`). `false` for every other producer, including a
+        /// slice of a `LazySeq`, whose cursors need not be adjacent in the document.
+        slice: bool,
     },
     /// The jq-mode `,` array's answer when some element is a computed value
     /// and another a container node, `[., 1]`/`[.users, null]` (#3856): the
@@ -5772,6 +5786,7 @@ impl<V: DocumentValue> LazySource<V> {
             cursors,
             next: 0,
             may_repeat: false,
+            slice: false,
         }
     }
     /// Pull one element forward, storing "the rest" back into `self`. Once a
@@ -6039,7 +6054,34 @@ impl<V: DocumentValue> LazySeq<V> {
             cursors,
             next: 0,
             may_repeat: true,
+            slice: false,
         })
+    }
+
+    /// [`Self::from_cursors`] for the elements yq's slice alone covers (#8444), a run of one
+    /// sequence's elements in order -- see [`LazySource::Cursors`]'s `slice`.
+    fn from_slice_cursors(cursors: Vec<V::Cursor>) -> Self {
+        Self::new(LazySource::Cursors {
+            cursors,
+            next: 0,
+            may_repeat: false,
+            slice: true,
+        })
+    }
+
+    /// The cursors of yq's slice alone (#8444) while its sequence is untouched (no stage on it and
+    /// no element taken from it), which a reader may borrow instead of draining a copy: with no
+    /// stage, the elements are exactly these nodes.
+    pub fn slice_cursors(&self) -> Option<&[V::Cursor]> {
+        match &self.source {
+            LazySource::Cursors {
+                cursors,
+                next: 0,
+                slice: true,
+                ..
+            } if self.instructions.is_none() && self.pending.is_empty() => Some(cursors),
+            _ => None,
+        }
     }
 
     /// `group_by`'s groups, `ends` the exclusive end of each in `cursors` (#5306) -- see
@@ -6175,6 +6217,7 @@ impl<V: DocumentValue> LazySeq<V> {
                     cursors,
                     next,
                     may_repeat,
+                    ..
                 } => {
                     let remaining = &cursors[*next..];
                     // #3477: only the `,` producer can name a node twice
@@ -11235,6 +11278,33 @@ impl<V: DocumentValue> GenericResult<V> {
             // keys, comments, anchors and flow style through `map` the way
             // `.[]` already does — see `can_use_m2_streaming`'s `Builtin::Map`
             // arm (yq_runner.rs) for what actually routes a query here.
+            // #8444: yq's slice alone prints nothing when its JSON encoder refuses an element
+            // (`.inf`, an integer past `i64`), as the DOM route's copy did, so the sequence is
+            // written whole or not at all. The failure still ends the run, as yq's does:
+            // `truncated` is the writers' stop, though nothing of this sequence was written. Its
+            // cursors are borrowed: with no stage on the sequence, draining a copy of it yields
+            // them unchanged.
+            Self::LazySeq(seq)
+                if seq.slice_cursors().is_some() && V::Cursor::supports_sequence_streaming() =>
+            {
+                let cursors = seq.slice_cursors().unwrap_or_default();
+                let mut whole = String::new();
+                match V::Cursor::stream_sequence_json(
+                    cursors, &mut whole, indent, sort_keys, numbers,
+                ) {
+                    Ok(()) => out.write_str(&whole)?,
+                    Err(crate::jq::stream::StreamFailure::Decode(e)) => {
+                        stats.error = Some(stream_error(&e));
+                        stats.truncated = true;
+                        return Ok(stats);
+                    }
+                    Err(crate::jq::stream::StreamFailure::Fmt) => return Err(core::fmt::Error),
+                }
+                on_value(out)?;
+                stats.count = 1;
+                stats.last_was_falsy = false;
+                stats.any_truthy = true;
+            }
             Self::LazySeq(seq) => match seq.clone().drain_atomic() {
                 Ok(items) => {
                     let owned = match sequence_streamable_cursors(&items) {
@@ -11527,6 +11597,21 @@ impl<V: DocumentValue> GenericResult<V> {
             // Same atomicity and cursor-streaming reasoning as
             // `stream_json`'s `LazySeq` arm above — read it there; this is
             // the identical shape with the YAML writers substituted.
+            // #8444: yq's slice alone is a run of one sequence's elements, whose cursors are
+            // borrowed, as `stream_json`'s arm above borrows them.
+            Self::LazySeq(seq)
+                if seq.slice_cursors().is_some() && V::Cursor::supports_sequence_streaming() =>
+            {
+                let cursors = seq.slice_cursors().unwrap_or_default();
+                if let Err(e) = V::Cursor::stream_slice_yaml(cursors, out, indent, sort_keys) {
+                    absorb_stream_failure(e, &mut stats)?;
+                    return Ok(stats);
+                }
+                on_value(out)?;
+                stats.count = 1;
+                stats.last_was_falsy = false;
+                stats.any_truthy = true;
+            }
             Self::LazySeq(seq) => match seq.clone().drain_atomic() {
                 Ok(items) => {
                     let owned = match sequence_streamable_cursors(&items) {
@@ -18592,6 +18677,7 @@ fn fold_lazy_seq_stage<'e, S: EvalSemantics, V: DocumentValue>(
             cursors,
             next,
             may_repeat,
+            ..
         } = &seq.source
         {
             let remaining = &cursors[*next..];
@@ -35821,6 +35907,21 @@ fn fused_slice_iterate_head<S: EvalSemantics, V: DocumentValue>(
     if !is_pure_fusable_slice(head) {
         return None;
     }
+    let cursors = fused_slice_cursors::<S, V>(head, value, cursor)?;
+    Some((cursors, &exprs[2..]))
+}
+
+/// The element nodes the slice `head` covers, in order, read from its resolved range without
+/// converting any (#8444): what [`fused_slice_iterate_head`] answers before the stages after the
+/// `.[]`, and what [`eval_yq_slice_of_nodes`] answers as a sequence. `head` passed
+/// [`is_pure_fusable_slice`]. `None` declines, as [`fused_slice_window`] does, and on an array
+/// with no element, whose gap the ordinary route raises (`[,]`, #2594) and which has nothing to
+/// fuse.
+fn fused_slice_cursors<S: EvalSemantics, V: DocumentValue>(
+    head: &Expr,
+    value: V,
+    cursor: Option<V::Cursor>,
+) -> Option<Vec<V::Cursor>> {
     let (elements, start, end) = fused_slice_target::<S, V>(head, value, cursor)?;
     // #6257: an array with no element has nothing to fuse, and `[,]`'s gap is the ordinary
     // route's to raise (#2594).
@@ -35850,7 +35951,34 @@ fn fused_slice_iterate_head<S: EvalSemantics, V: DocumentValue>(
     .ok()?;
     cursors.truncate(range.end);
     cursors.drain(..range.start);
-    Some((cursors, &exprs[2..]))
+    Some(cursors)
+}
+
+/// yq's slice alone, `E[a:b]` (#8444): the sequence of the element nodes it covers.
+///
+/// The answer is a `LazySeq` of their cursors, which the streaming writers render one live node
+/// at a time with its comments, style and anchors, as they render `E` itself: a yq slice is a new
+/// sequence of the original element nodes. The ordinary route built it as an owned array and
+/// replayed the elements' presentation onto it (#5429), at about a kilobyte per element.
+///
+/// The sequence is marked as a run of one sequence's elements, so its YAML writer keeps an alias
+/// whose anchor the run holds and writes the node in place of one whose anchor it does not
+/// ([`DocumentCursor::stream_slice_yaml`]). `None` declines to the ordinary route, with nothing
+/// visible done: any `slice` that is not a pure fusable slice, and anything the fused slice read
+/// declines (an alias target, which yq reads as empty; a target that is not a readable sequence;
+/// an empty sequence; a malformed one).
+pub fn eval_yq_slice_of_nodes<C: DocumentCursor>(
+    slice: &Expr,
+    cursor: C,
+) -> Option<GenericResult<C::Value>> {
+    if !is_pure_fusable_slice(slice) {
+        return None;
+    }
+    let cursors =
+        fused_slice_cursors::<YqSemantics, C::Value>(slice, cursor.value(), Some(cursor))?;
+    Some(GenericResult::LazySeq(Box::new(
+        LazySeq::from_slice_cursors(cursors),
+    )))
 }
 
 /// [`fused_slice_iterate_head`]'s element nodes run through the stages after the `.[]`, for the
