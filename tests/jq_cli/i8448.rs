@@ -97,7 +97,7 @@ fn run_within(program: &str, log: Option<&Path>) -> Result<(String, String, i32)
 /// [`check_all`]'s routes for rows under `-n`, each run held to [`DEPTH_LIMIT`]: on the call
 /// machine behind [`D`] (which it must take), on the plain CLI route, behind [`PATH_MODE_PREFIX`], and on the
 /// shipped evaluators (`run_jq_shipped_within`, the machine off).
-fn check_all_within(rows: &[Row<'_>]) -> Result<()> {
+pub(crate) fn check_all_within(rows: &[Row<'_>]) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let log = dir.path().join("decisions.log");
     for &(program, stdin, want_out, want_err, want_code) in rows {
