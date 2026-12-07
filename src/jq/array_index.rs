@@ -87,6 +87,15 @@
 //! answer for the reason a prefix cannot: a read from a sample is the walk's
 //! own steps, resumed from the list [`DocumentElements::at_head_id`] rebuilds.
 //!
+//! When two or more wide arrays together exceed the budget (whether each is
+//! sampled past the cap or exact above half of it), the memo coarsens the
+//! largest active index or prefix (doubling its stride, and turning an exact
+//! one into a stride-2 sample if needed) instead of retiring older ones to
+//! walk for good (#8373). A single large array keeps its full [`cap`]
+//! resolution; up to four large arrays share the budget cleanly, and retirement
+//! happens only when the slot limit is reached or every active entry is already
+//! down to one id.
+//!
 //! # Scope
 //!
 //! The memo lives only inside an evaluation's scope ([`memo::enter`], opened
@@ -292,6 +301,38 @@ impl Positions {
         }
     }
 
+    /// Double the stride of an already-sampled [`Positions`] without walking
+    /// the document: keeps every other sample and frees the room they no
+    /// longer use (#8373).
+    fn coarsen_sampled(ids: &mut Vec<usize>, sample: &mut Sample) {
+        let mut k = 0usize;
+        ids.retain(|_| {
+            k += 1;
+            k & 1 == 1
+        });
+        sample.shift += 1;
+        sample.block = NO_BLOCK;
+        sample.block_ids = Vec::new();
+        ids.shrink_to_fit();
+    }
+
+    /// Double the stride to free ids for another array in the memo (#8373).
+    /// An already-sampled index drops every other sample in place; an exact
+    /// index rebuilds its list at `head` from `document_elements` so even
+    /// elements' list head ids can be recorded (a YAML element's id is not its
+    /// list's head). Returns `false` only if `head` does not resolve.
+    fn coarsen_in_memo<E: DocumentElements>(&mut self, document_elements: &E, head: usize) -> bool {
+        if let Some(sample) = &mut self.sample {
+            Self::coarsen_sampled(&mut self.ids, sample);
+            return true;
+        }
+        let Some(whole) = document_elements.at_head_id(head) else {
+            return false; // patchcov: coverage tolerate-line reason="defensive: every entry in the scope came from a head_id of this document"
+        };
+        self.coarsen(&whole);
+        true
+    }
+
     /// Double the stride: keep every other sample, or, from every element's
     /// own id, walk the recorded elements again for the heads of the even
     /// ones (a YAML element's id is not its list's head). The second happens
@@ -321,19 +362,10 @@ impl Positions {
                     block: NO_BLOCK,
                     block_ids: Vec::new(),
                 }));
+                self.ids.shrink_to_fit();
             }
-            Some(sample) => {
-                let mut k = 0usize;
-                self.ids.retain(|_| {
-                    k += 1;
-                    k & 1 == 1
-                });
-                sample.shift += 1;
-                sample.block = NO_BLOCK;
-                sample.block_ids = Vec::new();
-            }
+            Some(sample) => Self::coarsen_sampled(&mut self.ids, sample),
         }
-        self.ids.shrink_to_fit();
     }
 
     /// The cursor of recorded element `index` of the array whose whole list
@@ -431,6 +463,7 @@ impl ElementIndex {
     /// anything but plainly well-formed (see the module doc: a refusal sends
     /// the caller to the walk, which says what is wrong). The checks are
     /// [`DocumentElements::len_checked`]'s, in the same order.
+    #[cfg(test)]
     pub(crate) fn build<E: DocumentElements>(elements: &E, len: usize) -> Option<Self> {
         Self::build_within(elements, len, cap())
     }
@@ -439,8 +472,23 @@ impl ElementIndex {
     /// size the ids: a wrong guess costs a reallocation, or a second walk of
     /// `cap` elements when the array proves longer than `cap`
     /// ([`Positions::coarsen`]).
+    #[cfg(test)]
     fn build_within<E: DocumentElements>(elements: &E, len: usize, cap: usize) -> Option<Self> {
-        let shift = Positions::shift_for(len, cap);
+        Self::build_with_shift(elements, len, Positions::shift_for(len, cap), cap)
+    }
+
+    /// Index the elements `elements` still holds starting at `shift` (at least
+    /// `Positions::shift_for(len, cap)`), so an array built alongside other
+    /// active indexes in the memo can start at its shared stride without first
+    /// allocating at a finer one (#8373). Returns `None` when the array is
+    /// anything but plainly well-formed (the checks are
+    /// [`DocumentElements::len_checked`]'s, in the same order).
+    fn build_with_shift<E: DocumentElements>(
+        elements: &E,
+        len: usize,
+        shift: u32,
+        cap: usize,
+    ) -> Option<Self> {
         let mut at = Positions::new(shift);
         at.ids.reserve_exact(len.div_ceil(1 << shift).min(cap));
         let mut elems = *elements;
@@ -933,7 +981,7 @@ pub(crate) fn slice_cursors_or_whole<E: DocumentElements>(
 pub(crate) mod memo {
     use std::cell::{Cell, RefCell};
 
-    use super::{DocumentElements, ElementIndex, ElementPrefix, Read, WIDE_ELEMENTS};
+    use super::{DocumentElements, ElementIndex, ElementPrefix, Positions, Read, WIDE_ELEMENTS};
     use crate::jq::value::ArrayVec;
 
     /// Arrays remembered at once, indexed or not. Least recently used first.
@@ -1033,6 +1081,23 @@ pub(crate) mod memo {
     #[cfg(test)]
     pub(crate) fn work() -> (usize, usize) {
         WORK.with(Cell::get)
+    }
+
+    /// `(active_entries, total_held_ids)` in the live scope, for the tests
+    /// that pin how multiple arrays share the memo's budget (#8373).
+    #[cfg(test)]
+    pub(crate) fn budget_state() -> (usize, usize) {
+        MEMO.with(|m| {
+            m.borrow().as_ref().map_or((0, 0), |s| {
+                s.entries.iter().fold((0, 0), |(c, h), e| {
+                    if e.is_active() {
+                        (c + 1, h + e.held())
+                    } else {
+                        (c, h)
+                    }
+                })
+            })
+        })
     }
 
     /// `f`'s index work, left out of the counts `work` reports: for a debug-only check that reads
@@ -1368,6 +1433,7 @@ pub(crate) mod memo {
             let state = m.as_mut().filter(|s| s.document == document)?;
             let at = state.entries.iter().position(|e| e.head == id)?;
             let mut entry = state.entries.remove(at);
+            let mut built = false;
             match entry.kind {
                 Kind::Seen {
                     lookups,
@@ -1381,11 +1447,16 @@ pub(crate) mod memo {
                             reads,
                         };
                     } else {
-                        make_room(&mut state.entries, 1, 0);
-                        entry.kind = match ElementIndex::build(elements, len) {
+                        let shift = prepare_build(&mut state.entries, elements, len);
+                        entry.kind = match ElementIndex::build_with_shift(
+                            elements,
+                            len,
+                            shift,
+                            super::cap(),
+                        ) {
                             Some(index) => {
                                 note_build();
-                                make_room(&mut state.entries, 1, index.held());
+                                built = true;
                                 Kind::Indexed(index)
                             }
                             None => Kind::Refused, // patchcov: coverage tolerate-line reason="defensive: an array registers only after a walk that succeeded, and the build makes that walk's checks, so it never refuses one"
@@ -1413,6 +1484,9 @@ pub(crate) mod memo {
                 _ => None,
             };
             state.entries.push(entry);
+            if built {
+                make_room(&mut state.entries, elements);
+            }
             found
         })
     }
@@ -1453,9 +1527,12 @@ pub(crate) mod memo {
                     state.entries.push(entry);
                     return Read::Walk;
                 }
-                // Room is made below, for what the extension records.
+                // Free an excess slot before extending; budget coarsening runs
+                // below once the extension's held id count is known.
+                retire_excess_slots(&mut state.entries, 1);
                 entry.kind = Kind::Prefix(ElementPrefix::new(id));
             }
+            let mut extended = false;
             let found = match &mut entry.kind {
                 Kind::Indexed(ix) => ix.get(elements, index),
                 Kind::Prefix(prefix) if index < prefix.len() || prefix.is_complete() => {
@@ -1465,12 +1542,15 @@ pub(crate) mod memo {
                     let found = prefix.get(elements, index);
                     // Charged for what it holds now, not for `index`, which a
                     // read past the end of a short array overstates.
-                    make_room(&mut state.entries, 1, prefix.held());
+                    extended = true;
                     found
                 }
                 Kind::Seen { .. } | Kind::Refused => None,
             };
             state.entries.push(entry);
+            if extended {
+                make_room(&mut state.entries, elements);
+            }
             match found {
                 Some(element) => {
                     note_hit();
@@ -1481,25 +1561,32 @@ pub(crate) mod memo {
         })
     }
 
-    /// Retire the least recently used indexes (to [`Kind::Refused`]) and
-    /// prefixes (to `Seen` with [`NO_PREFIX`], so the length route can still
-    /// index the array) until `incoming` more of `elements` elements fit both
-    /// the count and the element budget.
-    fn make_room(entries: &mut [Entry], incoming: usize, elements: usize) {
-        let (mut count, mut held) = entries.iter().fold((0, 0), |(c, n), e| match &e.kind {
-            Kind::Indexed(ix) => (c + 1, n + ix.held()),
-            Kind::Prefix(p) => (c + 1, n + p.held()),
-            _ => (c, n),
-        });
-        // Oldest first; the loop ends without room only when a single index
-        // holds more ids than the whole budget, which the cap on the ids of
-        // one (equal to the budget, and all a sample is charged) rules out.
-        let budget = super::cap();
-        for entry in entries.iter_mut() {
-            if count + incoming <= INDEXES && held + elements <= budget {
-                return;
+    impl Entry {
+        fn is_active(&self) -> bool {
+            matches!(self.kind, Kind::Indexed(_) | Kind::Prefix(_))
+        }
+
+        fn held(&self) -> usize {
+            match &self.kind {
+                Kind::Indexed(ix) => ix.held(),
+                Kind::Prefix(p) => p.held(),
+                Kind::Seen { .. } | Kind::Refused => 0,
             }
-            let (size, retired) = match &entry.kind {
+        }
+
+        fn positions_mut(&mut self) -> Option<&mut Positions> {
+            match &mut self.kind {
+                Kind::Indexed(ix) => Some(&mut ix.at),
+                Kind::Prefix(p) => Some(&mut p.at),
+                Kind::Seen { .. } | Kind::Refused => None, // patchcov: coverage tolerate-line reason="defensive: callers only coarsen active entries with held() > 1"
+            }
+        }
+
+        /// Retire an active entry: an index becomes [`Kind::Refused`] and a
+        /// prefix becomes `Seen` with [`NO_PREFIX`] (so the length route can
+        /// still index the array). Returns the number of ids freed.
+        fn retire(&mut self) -> usize {
+            let (size, retired) = match &self.kind {
                 Kind::Indexed(ix) => (ix.held(), Kind::Refused),
                 Kind::Prefix(p) => (
                     p.held(),
@@ -1509,11 +1596,104 @@ pub(crate) mod memo {
                         reads: NO_PREFIX,
                     },
                 ),
-                Kind::Seen { .. } | Kind::Refused => continue,
+                Kind::Seen { .. } | Kind::Refused => return 0, // patchcov: coverage tolerate-line reason="defensive: callers only retire active entries"
             };
-            entry.kind = retired;
-            count -= 1;
-            held -= size;
+            self.kind = retired;
+            size
+        }
+    }
+
+    /// Retire the least recently used active entries until `incoming` more
+    /// fit within [`INDEXES`].
+    fn retire_excess_slots(entries: &mut [Entry], incoming: usize) {
+        let mut count = entries.iter().filter(|e| e.is_active()).count();
+        for entry in entries.iter_mut() {
+            if count + incoming <= INDEXES {
+                return;
+            }
+            if entry.is_active() {
+                entry.retire();
+                count -= 1;
+            }
+        }
+    }
+
+    /// Coarsen the active entry in `entries` holding the most ids (more than
+    /// one; oldest first on a tie), or retire the oldest active entry when
+    /// every active entry is already down to one id (#8373). Returns the
+    /// number of ids freed, or `None` if no active entry remains.
+    fn free_one_step<E: DocumentElements>(entries: &mut [Entry], elements: &E) -> Option<usize> {
+        let best = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.held() > 1)
+            .max_by(|(i, a), (j, b)| a.held().cmp(&b.held()).then(j.cmp(i)))
+            .map(|(i, e)| (i, e.held()));
+
+        if let Some((at, before)) = best {
+            let head = entries[at].head;
+            if entries[at]
+                .positions_mut()
+                .is_some_and(|p| p.coarsen_in_memo(elements, head))
+            {
+                return Some(before - entries[at].held());
+            }
+            return Some(entries[at].retire()); // patchcov: coverage tolerate-line reason="defensive: coarsen_in_memo only fails if an entry's head_id no longer resolves"
+        }
+        let oldest = entries.iter().position(Entry::is_active)?;
+        Some(entries[oldest].retire())
+    }
+
+    /// Free an excess slot, then choose the initial stride for a new index of
+    /// `len` elements and coarsen (or, at tiny caps, retire) existing entries
+    /// until they fit in [`cap`] together (#8373).
+    ///
+    /// On a tie with the incoming (not-yet-built) index, raising its stride
+    /// goes first: that costs nothing and avoids re-walking an exact existing
+    /// index or reallocating its ids.
+    fn prepare_build<E: DocumentElements>(entries: &mut [Entry], elements: &E, len: usize) -> u32 {
+        retire_excess_slots(entries, 1);
+
+        let budget = super::cap();
+        let mut shift = Positions::shift_for(len, budget);
+        let mut in_held = len.div_ceil(1 << shift);
+        let mut held: usize = entries.iter().map(Entry::held).sum();
+
+        while held + in_held > budget {
+            let max_existing = entries
+                .iter()
+                .map(Entry::held)
+                .filter(|&h| h > 1)
+                .max()
+                .unwrap_or(0);
+            if in_held > 1 && in_held >= max_existing {
+                shift += 1;
+                in_held = len.div_ceil(1 << shift);
+                continue;
+            }
+            let Some(freed) = free_one_step(entries, elements) else {
+                break; // patchcov: coverage tolerate-line reason="defensive: in_held <= budget, so freeing all existing entries always fits"
+            };
+            held -= freed;
+        }
+        shift
+    }
+
+    /// Keep at most [`INDEXES`] active entries and at most [`cap`] ids across
+    /// them (#8373): excess slots retire the oldest active entries; over the
+    /// id budget, coarsen the largest active entry (oldest first on a tie),
+    /// retiring the oldest only when every active entry is already down to one
+    /// id.
+    fn make_room<E: DocumentElements>(entries: &mut [Entry], elements: &E) {
+        retire_excess_slots(entries, 0);
+
+        let budget = super::cap();
+        let mut held: usize = entries.iter().map(Entry::held).sum();
+        while held > budget {
+            let Some(freed) = free_one_step(entries, elements) else {
+                break; // patchcov: coverage tolerate-line reason="defensive: held > budget >= 1 implies at least one active entry"
+            };
+            held -= freed;
         }
     }
 
@@ -3056,6 +3236,341 @@ mod tests {
                 Ok(3000)
             );
             assert_eq!(memo::work().1 - hits, 1, "a's index still answers");
+        }
+
+        /// #8373: two arrays past the cap, read in alternation, coarsen to
+        /// share the budget instead of retiring the older one to walk for good.
+        /// At `lower_cap(40)`, 2,000 interleaved reads of two 1,000-element
+        /// arrays previously walked 1,505,509 steps (vs ~6,000 for one array).
+        #[test]
+        fn two_arrays_past_the_cap_read_in_alternation_walk_linear_steps_8373() {
+            let _cap = lower_cap(40);
+            let n = 1000;
+            let doc = format!("[{},{}]", wide_array(n), wide_array(n));
+            let index = JsonIndex::build(doc.as_bytes());
+            let root = index.root(doc.as_bytes());
+            let outer = root.value().as_array().expect("an array document");
+            let arrays: Vec<_> = outer
+                .collect_values()
+                .iter()
+                .map(|v| v.as_array().expect("an inner array"))
+                .collect();
+            let expected: Vec<Vec<_>> = arrays
+                .iter()
+                .map(|a| (0..n).map(|k| shown(a.get_cursor(k))).collect())
+                .collect();
+
+            // Measure one array alone first so we pin both single-array
+            // unchanged resolution and two-array linear scaling against it.
+            let single_steps = {
+                let _scope = memo::enter(root.document_token());
+                let before = walked();
+                for k in (0..n).rev() {
+                    assert_eq!(value_read(&arrays[0], k), expected[0][k]);
+                }
+                assert_eq!(
+                    memo::budget_state(),
+                    (1, 32),
+                    "single array keeps its full shift=5, 32-id resolution"
+                );
+                walked() - before
+            };
+
+            let _scope = memo::enter(root.document_token());
+            let builds = memo::work().0;
+            for (name, order) in [
+                ("descending", (0..n).rev().collect::<Vec<_>>()),
+                ("ascending", (0..n).collect()),
+                ("strided", (0..n).step_by(7).rev().collect()),
+            ] {
+                let before = walked();
+                for k in order {
+                    assert_eq!(value_read(&arrays[0], k), expected[0][k], "{name} a[{k}]");
+                    assert_eq!(value_read(&arrays[1], k), expected[1][k], "{name} b[{k}]");
+                }
+                let steps = walked() - before;
+                assert!(
+                    steps <= 2 * single_steps + n,
+                    "{name}: {steps} steps for 2*{n} reads (single={single_steps})"
+                );
+            }
+            assert_eq!(memo::work().0 - builds, 2, "both arrays built once");
+            let (active, held) = memo::budget_state();
+            assert_eq!(active, 2, "neither array retired");
+            assert!(held <= 40, "held {held} exceeds budget 40");
+
+            // Out-of-bounds and slice reads on both coarsened indexes agree
+            // with the walk.
+            for (i, a) in arrays.iter().enumerate() {
+                assert_eq!(get_cursor_memoized(a, n).map(|c| c.node_id()), None);
+                let slice: Vec<_> = cursors_in_range(a, 17..45)
+                    .iter()
+                    .map(|c| Some(c.node_id()))
+                    .collect();
+                assert_eq!(slice, expected[i][17..45], "slice of array {i}");
+            }
+        }
+
+        /// #8373: two arrays below the cap whose combined exact indexes exceed
+        /// it (like two 1.2M-element arrays at 2^21) coarsen into sampled
+        /// indexes instead of retiring the older one. Covers both one-sided
+        /// coarsening (600 + 600 at cap 1000) and coarsening an already-built
+        /// exact index (900 + 900 at cap 1000, and cap == len at cap 100).
+        #[test]
+        fn two_arrays_below_cap_summing_over_budget_coarsen_not_retire_8373() {
+            for (cap, n) in [(1000, 600), (1000, 900), (100, 100)] {
+                let _cap = lower_cap(cap);
+                let doc = format!("[{},{}]", wide_array(n), wide_array(n));
+                let index = JsonIndex::build(doc.as_bytes());
+                let root = index.root(doc.as_bytes());
+                let _scope = memo::enter(root.document_token());
+                let outer = root.value().as_array().expect("an array document");
+                let arrays: Vec<_> = outer
+                    .collect_values()
+                    .iter()
+                    .map(|v| v.as_array().expect("an inner array"))
+                    .collect();
+                let expected: Vec<Vec<_>> = arrays
+                    .iter()
+                    .map(|a| (0..n).map(|k| shown(a.get_cursor(k))).collect())
+                    .collect();
+
+                let builds = memo::work().0;
+                let before = walked();
+                for k in (0..n).rev() {
+                    assert_eq!(
+                        value_read(&arrays[0], k),
+                        expected[0][k],
+                        "cap {cap} n {n} a[{k}]"
+                    );
+                    assert_eq!(
+                        value_read(&arrays[1], k),
+                        expected[1][k],
+                        "cap {cap} n {n} b[{k}]"
+                    );
+                }
+                let steps = walked() - before;
+                assert_eq!(
+                    memo::work().0 - builds,
+                    2,
+                    "cap {cap} n {n}: both built once"
+                );
+                let (active, held) = memo::budget_state();
+                assert_eq!(active, 2, "cap {cap} n {n}: neither retired");
+                assert!(held <= cap, "cap {cap} n {n}: held {held} > cap");
+                assert!(
+                    steps <= 16 * n,
+                    "cap {cap} n {n}: {steps} steps for 2*{n} reads"
+                );
+            }
+        }
+
+        /// #8373: coarsening an exact YAML sequence index from another sequence
+        /// in the same document must rebuild the older sequence's `-` wrapper
+        /// head ids, not its resolved element ids.
+        #[test]
+        fn two_yaml_sequences_coarsen_exact_to_sampled_in_alternation_8373() {
+            let _cap = lower_cap(200);
+            let items = [
+                "  - a\n",
+                "  -\n    k: 1\n    j: 2\n",
+                "  - [1, 2]\n",
+                "  - |\n    text\n",
+                "  - # note\n    m: 3\n",
+            ];
+            let n = 180;
+            let seq: String = (0..n).map(|i| items[i % items.len()]).collect();
+            let yaml = format!("a:\n{seq}b:\n{seq}");
+            let index = crate::yaml::YamlIndex::build(yaml.as_bytes()).expect("valid YAML");
+            let root = index.root(yaml.as_bytes());
+            let map = root
+                .first_child()
+                .expect("document content")
+                .value()
+                .as_object()
+                .expect("a mapping");
+            let a = map.find("a").expect("a").as_array().expect("sequence a");
+            let b = map.find("b").expect("b").as_array().expect("sequence b");
+            let expected_a: Vec<_> = (0..n).map(|k| shown(a.get_cursor(k))).collect();
+            let expected_b: Vec<_> = (0..n).map(|k| shown(b.get_cursor(k))).collect();
+
+            let _scope = memo::enter(root.document_token());
+            let builds = memo::work().0;
+            for k in (0..n).rev().chain((0..n).step_by(5)) {
+                assert_eq!(value_read(&a, k), expected_a[k], "a[{k}]");
+                assert_eq!(value_read(&b, k), expected_b[k], "b[{k}]");
+            }
+            assert_eq!(memo::work().0 - builds, 2);
+            let (active, held) = memo::budget_state();
+            assert_eq!(active, 2, "both YAML sequences stayed indexed");
+            assert!(held <= 200, "held {held} > 200");
+        }
+
+        /// #8373: three and four large arrays read in alternation share the
+        /// budget (up to the 4-slot limit) without retiring one another.
+        #[test]
+        fn three_and_four_arrays_past_the_cap_share_budget_in_alternation_8373() {
+            let _cap = lower_cap(40);
+            let n = 1000;
+            for count in [3usize, 4] {
+                let doc = format!("[{}]", vec![wide_array(n); count].join(","));
+                let index = JsonIndex::build(doc.as_bytes());
+                let root = index.root(doc.as_bytes());
+                let _scope = memo::enter(root.document_token());
+                let outer = root.value().as_array().expect("an array document");
+                let arrays: Vec<_> = outer
+                    .collect_values()
+                    .iter()
+                    .map(|v| v.as_array().expect("an inner array"))
+                    .collect();
+                let expected: Vec<Vec<_>> = arrays
+                    .iter()
+                    .map(|a| (0..n).map(|k| shown(a.get_cursor(k))).collect())
+                    .collect();
+
+                let builds = memo::work().0;
+                let before = walked();
+                for k in (0..n).rev() {
+                    for i in 0..count {
+                        assert_eq!(
+                            value_read(&arrays[i], k),
+                            expected[i][k],
+                            "{count} arrays: [{i}][{k}]"
+                        );
+                    }
+                }
+                let steps = walked() - before;
+                assert_eq!(memo::work().0 - builds, count);
+                let (active, held) = memo::budget_state();
+                assert_eq!(active, count, "all {count} arrays stay indexed");
+                assert!(held <= 40, "held {held} > 40");
+                assert!(
+                    steps <= count * 8 * n,
+                    "{count} arrays: {steps} steps for {count}*{n} reads"
+                );
+            }
+        }
+
+        /// #8373: interleaved path-context prefix reads (no length lookups)
+        /// across two arrays coarsen to share the budget, both past the cap
+        /// and when two exact prefixes together exceed it.
+        #[test]
+        fn interleaved_prefixes_coarsen_to_share_budget_8373() {
+            for (cap, n) in [(40, 1000), (1000, 900)] {
+                let _cap = lower_cap(cap);
+                let doc = format!("[{},{}]", wide_array(n), wide_array(n));
+                let index = JsonIndex::build(doc.as_bytes());
+                let root = index.root(doc.as_bytes());
+                let outer = root.value().as_array().expect("an array document");
+                let arrays: Vec<_> = outer
+                    .collect_values()
+                    .iter()
+                    .map(|v| v.as_array().expect("an inner array"))
+                    .collect();
+                let expected: Vec<Vec<_>> = arrays
+                    .iter()
+                    .map(|a| (0..n).map(|k| shown(a.get_cursor(k))).collect())
+                    .collect();
+
+                for (name, order) in [
+                    ("descending", (0..n).rev().collect::<Vec<_>>()),
+                    ("ascending", (0..n).collect()),
+                ] {
+                    let _scope = memo::enter(root.document_token());
+                    let before_walked = walked();
+                    let before_recorded = recorded();
+                    for k in order {
+                        assert_eq!(
+                            shown(get_cursor_memoized(&arrays[0], k)),
+                            expected[0][k],
+                            "cap {cap} {name} a[{k}]"
+                        );
+                        assert_eq!(
+                            shown(get_cursor_memoized(&arrays[1], k)),
+                            expected[1][k],
+                            "cap {cap} {name} b[{k}]"
+                        );
+                    }
+                    let (active, held) = memo::budget_state();
+                    assert_eq!(active, 2, "cap {cap} {name}: both prefixes stay active");
+                    assert!(held <= cap, "cap {cap} {name}: held {held} > {cap}");
+                    let steps = walked() - before_walked;
+                    let rec = recorded() - before_recorded;
+                    assert!(steps <= 16 * n, "cap {cap} {name}: {steps} walked steps");
+                    assert!(rec <= 2 * n, "cap {cap} {name}: {rec} recorded elements");
+                }
+            }
+        }
+
+        /// #8373: when the cap is too small for every active array to hold even
+        /// one id (e.g. cap=1 with 2 arrays, or cap=2 with 3 arrays), the memo
+        /// coarsens down to 1 id per array first and only then retires the
+        /// oldest active entry.
+        #[test]
+        fn tiny_cap_retires_only_when_every_active_entry_is_at_one_id_8373() {
+            let n = 100;
+            let doc = format!("[{}]", vec![wide_array(n); 3].join(","));
+            let index = JsonIndex::build(doc.as_bytes());
+            let root = index.root(doc.as_bytes());
+            let outer = root.value().as_array().expect("an array document");
+            let arrays: Vec<_> = outer
+                .collect_values()
+                .iter()
+                .map(|v| v.as_array().expect("an inner array"))
+                .collect();
+            let expected: Vec<Vec<_>> = arrays
+                .iter()
+                .map(|a| (0..n).map(|k| shown(a.get_cursor(k))).collect())
+                .collect();
+
+            // cap = 2: two arrays both fit at 1 id each; a third retires the first.
+            {
+                let _cap = lower_cap(2);
+                let _scope = memo::enter(root.document_token());
+                for round in 0..4 {
+                    assert_eq!(value_read(&arrays[0], round), expected[0][round]);
+                    assert_eq!(value_read(&arrays[1], round), expected[1][round]);
+                }
+                assert_eq!(memo::budget_state(), (2, 2), "both fit at 1 id each");
+                for (round, &want) in expected[2].iter().enumerate().take(4) {
+                    assert_eq!(value_read(&arrays[2], round), want);
+                }
+                assert_eq!(memo::budget_state(), (2, 2), "third retires the first");
+                // Retired first array still answers accurately by walking.
+                assert_eq!(value_read(&arrays[0], 50), expected[0][50]);
+            }
+
+            // cap = 1: two arrays cannot both hold 1 id, so the first retires.
+            {
+                let _cap = lower_cap(1);
+                let _scope = memo::enter(root.document_token());
+                for (round, &want) in expected[0].iter().enumerate().take(4) {
+                    assert_eq!(value_read(&arrays[0], round), want);
+                }
+                assert_eq!(memo::budget_state(), (1, 1));
+                for (round, &want) in expected[1].iter().enumerate().take(4) {
+                    assert_eq!(value_read(&arrays[1], round), want);
+                }
+                assert_eq!(memo::budget_state(), (1, 1));
+                assert_eq!(value_read(&arrays[0], 50), expected[0][50]);
+                assert_eq!(value_read(&arrays[1], 50), expected[1][50]);
+            }
+
+            // cap = 1 on the prefix route as well.
+            {
+                let _cap = lower_cap(1);
+                let _scope = memo::enter(root.document_token());
+                for k in [80, 75, 70] {
+                    assert_eq!(shown(get_cursor_memoized(&arrays[0], k)), expected[0][k]);
+                }
+                assert_eq!(memo::budget_state(), (1, 1));
+                for k in [80, 75, 70] {
+                    assert_eq!(shown(get_cursor_memoized(&arrays[1], k)), expected[1][k]);
+                }
+                assert_eq!(memo::budget_state(), (1, 1));
+                assert_eq!(shown(get_cursor_memoized(&arrays[0], 50)), expected[0][50]);
+                assert_eq!(shown(get_cursor_memoized(&arrays[1], 50)), expected[1][50]);
+            }
         }
     }
 }
