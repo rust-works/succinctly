@@ -1,0 +1,1 @@
+- **serde_json is bumped from 1.0.154 to 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650** ("Deserializing RawValue from Map skips JSON validation" and "Parsing Value from untrusted input can overflow stack").
