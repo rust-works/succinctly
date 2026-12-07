@@ -118,18 +118,18 @@ fn an_index_out_of_the_slice_is_null_or_raises_8515() -> Result<()> {
     Ok(())
 }
 
-/// Printed, the element is its node with its comments, anchor and style, as `.a[1]` is.
+/// Printed, the element is its node with its comments, anchor and style, as `.a[1]` is, and
+/// takes the route `.a[1]` takes. yq also prints the head and foot comments around the mapping;
+/// the streaming route drops those for `.a[1]` too (#8498), so the rows pin agreement with
+/// `.a[1]` and the part both routes print.
 #[test]
 fn an_element_of_a_slice_prints_as_its_node_8515() -> Result<()> {
+    let (direct, _, _) = run_yq_stdin_with_stderr(".a[1]", DOC, &[])?;
+    assert!(direct.contains("&one {p: 1} # line of one\n"), "{direct}");
     for (filter, expected) in [
-        (
-            ".a[1:] | .[0]",
-            "# head of one\n&one {p: 1} # line of one\n# foot of one\n",
-        ),
-        (
-            ".a[1:][0]",
-            "# head of one\n&one {p: 1} # line of one\n# foot of one\n",
-        ),
+        (".a[1:] | .[0]", direct.as_str()),
+        (".a[1:][0]", direct.as_str()),
+        (".a | .[1:] | .[0]", direct.as_str()),
         (".a[1:][1]", "7\n"),
         (".a[1:] | .[2]", "dq\n"),
     ] {
@@ -141,12 +141,43 @@ fn an_element_of_a_slice_prints_as_its_node_8515() -> Result<()> {
         );
     }
     // yq prints `*one`, whose anchor is not in the output, which neither tool reads back: the
-    // element is written as its value (rule 4(a), #8500). This spelling prints through the route
-    // that prints `.a[4]` under `-P` the same way, an alias root as its value.
-    let (direct, stderr, code) = run_yq_stdin_with_stderr(".a[1:] | .[-1]", DOC, &[])?;
-    assert_eq!((direct.as_str(), stderr.as_str(), code), ("p: 1\n", "", 0));
-    let (plain, _, _) = run_yq_stdin_with_stderr(".a[4]", DOC, &["-P"])?;
-    assert_eq!(direct, plain);
+    // element is written as its node, as `.a[4]` writes the same alias node (rule 4(a), #8492).
+    // The chain, the pipe and a computed index print it alike. Under a variable binding the
+    // element prints as the same read without the slice does (`.k as $i | .a[$i + 3]`).
+    for (filter, without_slice) in [
+        (".a[1:] | .[-1]", ".a[4]"),
+        (".a[1:][-1]", ".a[4]"),
+        (".a[1:][3]", ".a[4]"),
+        (".k as $i | .a[1:] | .[$i + 2]", ".k as $i | .a[$i + 3]"),
+    ] {
+        let (plain, _, _) = run_yq_stdin_with_stderr(without_slice, DOC, &[])?;
+        let (direct, stderr, code) = run_yq_stdin_with_stderr(filter, DOC, &[])?;
+        assert_eq!(
+            (direct.as_str(), stderr.as_str(), code),
+            (plain.as_str(), "", 0),
+            "{filter}"
+        );
+    }
+    let (plain, _, _) = run_yq_stdin_with_stderr(".a[4]", DOC, &[])?;
+    assert_eq!(plain, "{p: 1} # line of one\n");
+    Ok(())
+}
+
+/// The element is not checked before it is read, as `.a[1]`'s is not: an element that does not
+/// decode answers what `.a[1]` answers. yq rejects the document when it loads it; these rows pin
+/// only the agreement of the two spellings.
+#[test]
+fn an_element_that_does_not_decode_reads_as_the_plain_index_8515() -> Result<()> {
+    let doc = "a: [0, [1, \"\\q\"]]\n";
+    for (filter, without_slice) in [
+        (".a[1:] | .[0] | length", ".a[1] | length"),
+        (".a[1:][0] | length", ".a[1] | length"),
+        (".a[1:] | .[0] | .[0]", ".a[1] | .[0]"),
+    ] {
+        let expected = run_yq_stdin_with_stderr(without_slice, doc, &[])?;
+        let actual = run_yq_stdin_with_stderr(filter, doc, &[])?;
+        assert_eq!(actual, expected, "{filter}");
+    }
     Ok(())
 }
 
@@ -226,6 +257,56 @@ fn an_element_of_a_slice_written_in_place_keeps_its_presentation_8515() -> Resul
             (stdout.as_str(), stderr.as_str(), code),
             (read_back.as_str(), "", 0),
             "{filter}"
+        );
+    }
+    Ok(())
+}
+
+/// A sequence that is an alias, with elements whose styles and comments differ (#8518 review).
+const ALIAS_DOC: &str =
+    "k: 1\nn: 2\na: &s\n  - x # c0\n  - 'x' # c1\n  - \"x\" # c2\n  - x # c3\nb: *s\nc: z\n";
+
+/// yq slices an alias node's own content, which is empty, so an element read out of it is no
+/// node, under `--eval-all` too, where the document is a copy with the alias expanded.
+#[test]
+fn an_element_of_a_slice_of_an_alias_is_no_node_under_eval_all_8515() -> Result<()> {
+    for filter in [
+        ".b[1:][0] | [line, line_comment, document_index]",
+        ".b[1:] | .[0] | [line, line_comment, document_index]",
+        ".b | .[1:] | .[0] | [line, line_comment, document_index]",
+        ".k as $i | .b[1:] | .[$i] | [line, line_comment, document_index]",
+        ".b[1:][(1 + 1)] | [line, line_comment, document_index]",
+    ] {
+        let (stdout, stderr, code) =
+            run_yq_stdin_with_stderr(filter, ALIAS_DOC, &["ea", "-o=json", "-I=0"])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            ("[0,\"\",0]\n", "", 0),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
+
+/// `=` copies no presentation from a slice of an alias: yq's slice of it names no node. (yq writes
+/// `c: null`, where succinctly still writes the anchor's value, a gap of the write route.)
+#[test]
+fn a_write_from_a_slice_of_an_alias_copies_no_presentation_8515() -> Result<()> {
+    for filter in [
+        ".c = (.b[1:] | .[0])",
+        ".c = (.b[1:][1])",
+        ".c = (.b[-2:] | .[0])",
+        ".c = (.b | .[1:] | .[0])",
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, ALIAS_DOC, &[])?;
+        assert_eq!((stderr.as_str(), code), ("", 0), "{filter}");
+        let c = stdout
+            .lines()
+            .find(|line| line.starts_with("c:"))
+            .unwrap_or("");
+        assert!(
+            !c.contains('#') && !c.contains('\'') && !c.contains('"'),
+            "{filter}: {c}"
         );
     }
     Ok(())

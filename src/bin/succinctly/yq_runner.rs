@@ -7673,21 +7673,25 @@ fn copy_alias_marks(src: &CommentTree, dst: &mut CommentTree) {
 /// answer for an operand that is already a static read, for a construction (`[.b]`, a node of its
 /// own), for several results or several paths, and for a path that does not hold the value the
 /// operand evaluates to.
-fn resolve_computed_assign_value(expr: &Expr, root: &OwnedValue) -> Option<Expr> {
+fn resolve_computed_assign_value(
+    expr: &Expr,
+    root: &OwnedValue,
+    tree: &CommentTree,
+) -> Option<Expr> {
     match expr {
         Expr::Assign { path, value } => {
             if static_nav_steps(value).is_some() || !may_name_a_node(value) {
                 return None;
             }
-            let read = static_read_of(value, root)?;
+            let read = static_read_of(value, root, tree)?;
             Some(Expr::Assign {
                 path: path.clone(),
                 value: Box::new(read),
             })
         }
-        Expr::Paren(inner) => resolve_computed_assign_value(inner, root).map(Expr::paren),
+        Expr::Paren(inner) => resolve_computed_assign_value(inner, root, tree).map(Expr::paren),
         Expr::Pipe(stages) => {
-            let resolved = resolve_computed_assign_value(stages.first()?, root)?;
+            let resolved = resolve_computed_assign_value(stages.first()?, root, tree)?;
             let mut stages = stages.to_vec();
             stages[0] = resolved;
             Some(Expr::pipe(stages))
@@ -7719,7 +7723,15 @@ fn may_name_a_node(value: &Expr) -> bool {
 /// window it reads from. `None` when the path holds no slice, and when a slice is not followed by
 /// an index that lands inside it (an index past the slice reads no node; a slice at the end of the
 /// path is a new sequence, not a node), a bound is not an integer, or the slice is not of a sequence.
-fn path_through_slices(path: &OwnedValue, root: &OwnedValue) -> Option<OwnedValue> {
+///
+/// `None` too for a slice of an alias, which `tree` marks: yq slices the alias node's own content,
+/// which is empty, so the read names no node, where `root` has the alias expanded into its anchor's
+/// sequence and would name one of the anchor's elements.
+fn path_through_slices(
+    path: &OwnedValue,
+    root: &OwnedValue,
+    tree: &CommentTree,
+) -> Option<OwnedValue> {
     let OwnedValue::Array(steps) = path else {
         return None; // patchcov: coverage tolerate-line reason="unreachable: `path` is the raw output of `path(..)`, always an array (see `meta_path_from_value`)"
     };
@@ -7747,6 +7759,18 @@ fn path_through_slices(path: &OwnedValue, root: &OwnedValue) -> Option<OwnedValu
                     let OwnedValue::Array(items) = owned_value_at(root, &at)? else {
                         return None;
                     };
+                    let steps: Vec<TreeStep<'_>> = at
+                        .iter()
+                        .map(|step| match step {
+                            MetaPathStep::Key(key) => TreeStep::Key(key.as_str()),
+                            MetaPathStep::Index(i) => TreeStep::Index(*i),
+                        })
+                        .collect();
+                    if comment_tree_at_path(tree, &steps)
+                        .map_or(true, |node| node.alias_name().is_some())
+                    {
+                        return None;
+                    }
                     0..items.len()
                 }
             };
@@ -7781,14 +7805,15 @@ fn path_through_slices(path: &OwnedValue, root: &OwnedValue) -> Option<OwnedValu
         .then(|| OwnedValue::Array(out.into_iter().collect()))
 }
 
-/// The static navigation to the one node `value_expr` evaluates to over `root`, or `None`.
-fn static_read_of(value_expr: &Expr, root: &OwnedValue) -> Option<Expr> {
+/// The static navigation to the one node `value_expr` evaluates to over `root`, or `None`. `tree` is
+/// `root`'s comment tree, which still marks the aliases `root` has expanded.
+fn static_read_of(value_expr: &Expr, root: &OwnedValue, tree: &CommentTree) -> Option<Expr> {
     let asked = Expr::Builtin(Builtin::Path(Box::new(value_expr.clone())));
     let paths = evaluate_input_quiet(root, &asked)?;
     let [path] = paths.as_slice() else {
         return None;
     };
-    let folded = path_through_slices(path, root);
+    let folded = path_through_slices(path, root, tree);
     let steps = meta_path_from_value(folded.as_ref().unwrap_or(path), root)?;
     if steps.is_empty() {
         return None;
@@ -12801,7 +12826,9 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // is resolved: a later one reads what an earlier one wrote.
     let resolved_value = presentation_sync_ctx
         .as_ref()
-        .and_then(|(pristine_value, _)| resolve_computed_assign_value(expr, pristine_value));
+        .and_then(|(pristine_value, pristine)| {
+            resolve_computed_assign_value(expr, pristine_value, pristine)
+        });
     let pass_expr = resolved_value.as_ref().unwrap_or(expr);
     // Copy the source's trailing comment and flow style through a plain assignment from a static
     // read (#5249). It comes before the alias pass below and carries no anchor mark of its own,

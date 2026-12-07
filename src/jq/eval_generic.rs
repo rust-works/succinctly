@@ -35472,13 +35472,16 @@ fn is_fusable_index_target(target: &Expr) -> bool {
 }
 
 /// Whether a stage past a yq pipe's head is a slice of its input that [`fold_pipe_stages`] asks the
-/// fused read about: a computed bound (#8438) or a literal one (#8515), bare or under a postfix `?`.
+/// fused read about: a computed bound (#8438) or a literal one (#8515), bare or under postfix `?`s.
+/// It peels every `?` as [`Expr::is_yq_bound_slice_stage`] does; [`is_slice_head`], and the fused
+/// read behind both, look through one, so a stage under two (`.[1:]??`) is asked and then declines
+/// to the ordinary route. `mid_pipe_slice_stage_agrees_with_the_head_gates_8515` pins this.
 fn is_mid_pipe_slice_stage(stage: &Expr) -> bool {
     let mut slice = stage;
     while let Expr::Optional(inner) = slice {
         slice = inner;
     }
-    stage.is_yq_bound_slice_stage() || matches!(slice, Expr::Slice { .. })
+    matches!(slice, Expr::Slice { .. }) || slice.is_yq_bound_slice_stage()
 }
 
 /// Whether a pipe's first stage is a slice, computed or literal-bounded (#4323), bare or under a
@@ -35555,19 +35558,12 @@ fn fusable_slice_chain_read(stages: &[Expr]) -> Option<(&Expr, i64, &[Expr])> {
 }
 
 /// The leading `E[a:b]` stage and the key of a computed index read after it, `E[a:b] | .[$k]`
-/// (#8515), when the key reads no input: a literal or a variable, or negation and arithmetic of
-/// them. Such a key is the same value over the slice as over the pipe's input, which
-/// [`fused_slice_index_node`] evaluates it against for the chain spelling `E[a:b][$k]`. A `?` on
-/// the slice stage is looked through, as [`fusable_slice_read`] looks through it. Static.
+/// (#8515), when the key reads no input ([`is_input_free`](super::path_mode::is_input_free)). Such a
+/// key is the same value over the slice as over the pipe's input, which [`fused_slice_index_node`]
+/// evaluates it against for the chain spelling `E[a:b][$k]`; a key that fans out or is not an
+/// integer, it declines. A `?` on the slice stage is looked through, as [`fusable_slice_read`]
+/// looks through it. Static.
 fn fusable_slice_closed_index(stages: &[Expr]) -> Option<(&Expr, &Expr)> {
-    fn closed(key: &Expr) -> bool {
-        match key {
-            Expr::Literal(_) | Expr::Var(_) | Expr::TrackedVar(_) => true,
-            Expr::Paren(inner) | Expr::Negate(inner) => closed(inner),
-            Expr::Arithmetic { left, right, .. } => closed(left) && closed(right),
-            _ => false,
-        }
-    }
     let [head, Expr::IndexExpr { target, key }, ..] = stages else {
         return None;
     };
@@ -35575,8 +35571,10 @@ fn fusable_slice_closed_index(stages: &[Expr]) -> Option<(&Expr, &Expr)> {
         Expr::Optional(inner) => inner.as_ref(),
         other => other,
     };
-    (matches!(**target, Expr::Identity) && closed(key) && is_pure_fusable_slice(slice))
-        .then_some((slice, key.as_ref()))
+    (matches!(**target, Expr::Identity)
+        && super::path_mode::is_input_free(key)
+        && is_pure_fusable_slice(slice))
+    .then_some((slice, key.as_ref()))
 }
 
 /// Whether `step` is a step of a pure navigation chain (#8453): a field or index read, under a
@@ -35676,8 +35674,16 @@ fn single_slice_bound<S: EvalSemantics, V: DocumentValue>(
 ///
 /// In yq mode an element is answered as its own node (#8515): yq's slice is a new sequence of the
 /// original element nodes, so `E[a:b][k]` is the node `E[k']` is, with its line, column,
-/// comments, anchor, style and tag. It is still converted first, so an element that does not
-/// convert declines to the ordinary route as before, which raises.
+/// comments, anchor, style and tag. It is not converted or checked first: `E[k']` is not, and
+/// the node is then read, printed or converted exactly as `E[k']`'s is, so an element that does
+/// not decode raises where `E[k']` raises (`a: [0, [1, "\q"]]`: `.a[1:] | .[0] | length` is
+/// `2`, as `.a[1] | length` is). Checking it ([`validate_cursor`]) walked the whole element
+/// once more: `.a[1:] | .[0]` over a 600,000-key element read 17% more instructions than `.a[1]`.
+///
+/// Not under `--eval-all`'s reindexed stand-in of a document ([`reindexed_stand_in`]), which
+/// expanded every alias: there a slice of an alias would read the anchor's element, whose
+/// position the source resolver answers, where yq's slice of an alias is empty. The element is
+/// answered as a value there, as before #8515.
 fn try_fused_slice_read_node<S: EvalSemantics, V: DocumentValue>(
     slice: &Expr,
     read: SliceRead,
@@ -35694,14 +35700,22 @@ fn try_fused_slice_read_node<S: EvalSemantics, V: DocumentValue>(
         SliceLanding::Value(owned) => Some(GenericResult::Owned(owned)),
         SliceLanding::Element(position) => {
             let cursor = crate::jq::array_index::get_cursor_memoized(&elements, position)?;
-            let owned = to_owned_cursor::<S, _>(&cursor).ok()?;
-            Some(if S::TAG == EvalTag::Yq {
-                GenericResult::OneCursor(cursor)
-            } else {
-                GenericResult::Owned(owned)
-            })
+            if S::TAG == EvalTag::Yq && !reindexed_stand_in(&cursor) {
+                return Some(GenericResult::OneCursor(cursor));
+            }
+            to_owned_cursor::<S, _>(&cursor)
+                .ok()
+                .map(GenericResult::Owned)
         }
     }
+}
+
+/// Whether `cursor` stands in a document `--eval-all` reindexed from its value, whose nodes the
+/// source-position resolver answers for (#4646, [`register_source_document`]). The value had every
+/// alias expanded, so an alias of the source is a copy of its anchor's node there, and nothing
+/// says it was an alias.
+fn reindexed_stand_in<C: DocumentCursor>(cursor: &C) -> bool {
+    source_positions::document_of(cursor.document_token()).is_some()
 }
 
 /// [`try_fused_slice_read_node`]'s answer as a value: what the callers that hold values only, and
@@ -64982,6 +64996,49 @@ mod tests {
         assert_eq!(
             try_fused_slice_read::<YqSemantics, _>(slice, read, root.value(), Some(root)),
             Some(OwnedValue::Int(3))
+        );
+    }
+
+    /// #8515: the stages [`is_mid_pipe_slice_stage`] asks the fused read about past a pipe's head
+    /// are the slices of the input the fused read answers at the head, under at most one `?`;
+    /// under two, the mid-pipe gate asks and the fused read declines. A stage that is no slice is
+    /// not asked.
+    #[test]
+    fn mid_pipe_slice_stage_agrees_with_the_head_gates_8515() {
+        let json = b"[10,20,30]";
+        let index = JsonIndex::build(json);
+        let root = index.root(json);
+        for (src, mid, head) in [
+            (".[1:]", true, true),
+            (".[1:]?", true, true),
+            (".[length - 2:]", true, true),
+            (".[length - 2:]?", true, true),
+            (".a", false, false),
+            (".[1]", false, false),
+        ] {
+            let stage = crate::jq::parse_with_mode(src, crate::jq::ParserMode::Yq).unwrap();
+            assert_eq!(is_mid_pipe_slice_stage(&stage), mid, "{src}");
+            if mid {
+                let pair = [stage.clone(), Expr::index(0)];
+                let read =
+                    fused_slice_pipe_head_result::<YqSemantics, _>(&pair, root.value(), Some(root));
+                assert_eq!(read.is_some(), head, "{src}");
+            }
+        }
+        // Under two `?`s the mid-pipe gate asks, as `is_yq_bound_slice_stage` does, and the fused
+        // read, which looks through one, declines.
+        let slice = Expr::Slice {
+            start: Some(1),
+            end: None,
+            start_key: None,
+            end_key: None,
+        };
+        let twice = slice.optional().optional();
+        assert!(is_mid_pipe_slice_stage(&twice));
+        let pair = [twice, Expr::index(0)];
+        assert!(
+            fused_slice_pipe_head_result::<YqSemantics, _>(&pair, root.value(), Some(root))
+                .is_none()
         );
     }
 
