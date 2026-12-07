@@ -757,6 +757,23 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
             .map(alloc::string::String::as_str)
     }
 
+    /// Whether an alias lies strictly between two BP positions: one inside the node that opens at
+    /// `open` and closes at `close`.
+    pub(crate) fn has_alias_between(&self, open: usize, close: usize) -> bool {
+        open < close && self.aliases.range(open + 1..close).next().is_some()
+    }
+
+    /// The anchor names on nodes whose BP positions lie in `open..=close`.
+    pub(crate) fn anchor_names_between(
+        &self,
+        open: usize,
+        close: usize,
+    ) -> impl Iterator<Item = &str> + '_ {
+        self.bp_to_anchor
+            .range(open..=close)
+            .map(|(_, name)| name.as_str())
+    }
+
     /// Get the explicit source tag for a BP position (`"!!str"`, `"!custom"`,
     /// `"!<tag:example.com,2000:foo>"`, etc.).
     ///

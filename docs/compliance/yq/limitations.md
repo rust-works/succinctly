@@ -77,6 +77,22 @@ $ printf 'a: &x 1\nb: *x\n' | succinctly yq 'del(.a)'
 b: 1
 ```
 
+The streamed route applies the same rule to a result that holds an alias but not its anchor ([#8492](https://github.com/rust-works/succinctly/issues/8492)).
+Over `b: &b {x: 1, y: 2}` / `a: [{<<: *b, z: 3}]` written in block style, `.a | .[]`, `.a[0]` and `.a` print `!!merge <<: *b` in yq, which neither tool reads back (`unknown anchor 'b' referenced`).
+succinctly writes that mapping with the merge resolved, as the fields `-o=json` lists (`x: 1`, `y: 2`, `z: 3`), which is also what its DOM route (`-P`, `[.a[]]`) writes for a merge through aliases.
+Writing the merged node in place, `<<: {x: 1, y: 2}`, would not do: yq does not read a merge from a mapping written in place, and succinctly reads it as yq does.
+Any other such alias is written as the node it names, in flow style: `.a[0]` over `x: &x 1` / `a: [{q: *x, r: 2}]` prints `q: 1` and `r: 2` where yq prints `q: *x`, and a lone `*x` naming `&x {p: *y}` prints `{p: 1}`.
+A node written in place of an alias, or merged in from outside the result, carries none of the anchors inside it: over `src: &s {b: &n [old]}` / `res: {first: &n [new], e: *s, use: *n}`, `.res` prints `e: {b: [old]}`, since a copied `&n [old]` would capture the result's `use: *n`, which names `&n [new]`.
+A node that holds aliases of its own is written with its anchor, and a later alias to it in the same result as `*name` again (`.a[0]` over `y: &y {p: 1}` / `x: &x [*y, *y]` / `a: [[*x, *x]]` prints `[&x [{p: 1}, {p: 1}], *x]`), so that a chain of merges naming each link twice ([#7224](https://github.com/rust-works/succinctly/issues/7224)) is written once per link rather than 2^depth times, in each document of a stream.
+When a node inside the result, or another node written this way, already has that anchor name, the node takes that name with the first free suffix, `x3__1`, which both tools read back: over a chain `x0: &x0 [0]` to `x3: &x3 [*x2, *x2]` and `res: [*x3, &x0 v0, ..., &x3 v3]`, `.res` prints `&x3__1 [&x2__1 [&x1__1 [[0], [0]], *x1__1], *x2__1]` first.
+A key alias is written as the key it names (`key: 1` for `*k : 1`, `.c` over `b: &a xy` / `c: {z: 1, *a : 2}` prints `xy: 2`).
+In yq's default reading a merged source's own `<<` is copied in as data: `.a` over `base: &base {p: 1, q: 2}` / `nested: &nested {<<: *base, n: 5}` / `a: {<<: *nested, p: 7}` lists `"<<": {"p": 1, "q": 2}` under `-o=json`, in yq and in succinctly.
+No YAML text reads back as that, since both tools read a `<<` key as a merge, so succinctly writes `!!merge <<: {p: 1, q: 2}`, a merge written in place that both tools read as merging nothing, and the rest of the value reads back.
+Each result is judged on its own, as `enforce_anchor_soundness` judges each result: `.a | .[]` over `a: [&b {x: 1}, {<<: *b, z: 3}]` prints the second result with its merge resolved, where yq prints `!!merge <<: *b` after the first result's `&b {x: 1}`.
+The branches of a comma are results of their own too: `.x, .y` and `.[]` over `x: &a {p: 1}` / `y: {q: *a}` print `&a {p: 1}` then `q: {p: 1}`, where yq (and succinctly before #8492) print `q: *a` for the second.
+A result can be split off (`--split-exp`, `split_doc`) or piped on by itself, so a `*a` whose `&a` is in another result is not sound either.
+`.a`, which holds both nodes, keeps `*b` as yq does.
+
 The identical-value clause is also the backstop for alias *node identity*
 ([#1351](https://github.com/rust-works/succinctly/issues/1351)). Real yq treats `&x`/`*x` as
 one node: a write whose path passes *through* an alias and continues (`.b.p = 9` on `b: *x`)

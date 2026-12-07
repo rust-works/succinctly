@@ -42,6 +42,159 @@ use super::scalar::{
 use super::{starts_inline_seq_entry, starts_seq_entry};
 use crate::text::stream_region::{RegionGuard, StreamRegion};
 
+/// Where the result being streamed as YAML starts (#8492): the bp position of its root node, or 0
+/// while no result has set one. An alias whose anchor lies before it names a node the result does
+/// not contain, so `*name` there could not be read back (`unknown anchor`); the writer writes the
+/// node instead, and a node written from before the floor carries none of its own anchors (they
+/// could re-declare a name the result uses: `&n [old]` inside the copy would capture a later
+/// `*n` meant for the result's `&n [new]`). A thread's own value, since results are streamed on
+/// several threads at once in tests. Without `std` there is no thread-local, and every alias is
+/// written as `*name`.
+///
+/// It also records the nodes outside the result that this result has written with an anchor
+/// (`&name {...}`): a later alias to one is written as `*name` again, so a chain of nodes that each
+/// name the last twice (#7224) is written once per link, not 2^depth times. Each such node gets
+/// a name of its own, which no node inside the result has: its anchor's name when that is free,
+/// else the name with the first free `__1`, `__2`, ... suffix. Falling back to no anchor instead
+/// made a chain whose names the result re-declares exponential again.
+#[cfg(any(test, feature = "std"))]
+mod alias_floor {
+    use std::cell::RefCell;
+    use std::collections::{HashMap, HashSet};
+    use std::format;
+    use std::rc::Rc;
+    use std::string::String;
+
+    /// One result's state: see the module doc.
+    #[derive(Default)]
+    pub(super) struct Floor {
+        /// The result root's bp position (0: none set).
+        root: usize,
+        /// The anchor names on nodes inside the result, read once, when first needed.
+        inside: Option<HashSet<String>>,
+        /// The name given to each node from outside the result, by its bp position.
+        given: HashMap<usize, Rc<str>>,
+        /// The names in `given`.
+        taken: HashSet<Rc<str>>,
+        /// For a name whose suffixed forms were tried, the next suffix to try.
+        next_suffix: HashMap<String, usize>,
+    }
+
+    std::thread_local! {
+        static FLOOR: RefCell<Floor> = RefCell::new(Floor::default());
+    }
+
+    pub(super) fn get() -> usize {
+        FLOOR.with(|f| f.borrow().root)
+    }
+
+    /// Starts a result at `floor`, returning the state it replaces.
+    pub(super) fn enter(floor: usize) -> Floor {
+        FLOOR.with(|f| {
+            f.replace(Floor {
+                root: floor,
+                ..Floor::default()
+            })
+        })
+    }
+
+    pub(super) fn leave(previous: Floor) {
+        FLOOR.with(|f| f.replace(previous));
+    }
+
+    /// The name the node at `target` was written with in this result, so `*name` names it.
+    pub(super) fn named(target: usize) -> Option<Rc<str>> {
+        FLOOR.with(|f| f.borrow().given.get(&target).cloned())
+    }
+
+    /// Gives the node at `target`, whose anchor is `name`, a name no node inside the result has
+    /// (`inside` lists those, and is read once per result) and no other outside node was given:
+    /// `name` itself when it is free, else `name__k` for the first free `k`. The name is taken
+    /// before the node is written, so a node copied inside it cannot take it as well.
+    pub(super) fn give_name<'n>(
+        name: &str,
+        target: usize,
+        inside: impl FnOnce() -> std::vec::Vec<&'n str>,
+    ) -> Option<Rc<str>> {
+        FLOOR.with(|f| {
+            let mut f = f.borrow_mut();
+            let f = &mut *f;
+            let inside = f
+                .inside
+                .get_or_insert_with(|| inside().into_iter().map(String::from).collect());
+            let free = |n: &str| !inside.contains(n) && !f.taken.contains(n);
+            let given: Rc<str> = if free(name) {
+                Rc::from(name)
+            } else {
+                let k = f.next_suffix.entry(String::from(name)).or_insert(1);
+                loop {
+                    let candidate = format!("{name}__{k}");
+                    *k += 1;
+                    if free(&candidate) {
+                        break Rc::from(candidate);
+                    }
+                }
+            };
+            f.taken.insert(Rc::clone(&given));
+            f.given.insert(target, Rc::clone(&given));
+            Some(given)
+        })
+    }
+}
+
+#[cfg(not(any(test, feature = "std")))]
+mod alias_floor {
+    #[derive(Default)]
+    pub(super) struct Floor;
+
+    pub(super) fn get() -> usize {
+        0
+    }
+
+    pub(super) fn enter(_floor: usize) -> Floor {
+        Floor
+    }
+
+    pub(super) fn leave(_previous: Floor) {}
+
+    pub(super) fn named(_target: usize) -> Option<alloc::rc::Rc<str>> {
+        None
+    }
+
+    pub(super) fn give_name<'n>(
+        _name: &str,
+        _target: usize,
+        _inside: impl FnOnce() -> alloc::vec::Vec<&'n str>,
+    ) -> Option<alloc::rc::Rc<str>> {
+        None
+    }
+}
+
+/// Sets the [`alias_floor`] to one result's root while it streams, and puts back the one it
+/// replaced (#8492). A document with no alias sets nothing.
+struct AliasFloorGuard {
+    previous: Option<alias_floor::Floor>,
+}
+
+impl AliasFloorGuard {
+    fn enter<W: AsRef<[u64]>>(root: &YamlCursor<'_, W>) -> Self {
+        Self {
+            previous: root
+                .index
+                .has_aliases()
+                .then(|| alias_floor::enter(root.bp_pos)),
+        }
+    }
+}
+
+impl Drop for AliasFloorGuard {
+    fn drop(&mut self) {
+        if let Some(previous) = self.previous.take() {
+            alias_floor::leave(previous);
+        }
+    }
+}
+
 // ============================================================================
 // YamlCursor: Position in the YAML structure
 // ============================================================================
@@ -1271,6 +1424,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         // calls below, rather than relying on `stream_yaml_value`'s
         // `Mapping` arm to notice on every recursive call (#835).
         let self_ = self.resolve_bare_seq_item();
+        let _alias_floor = AliasFloorGuard::enter(&self_);
         self_.write_leading_anchor(out)?;
         self_.stream_yaml_value(out, "", indent.width, indent.unit, sort_keys, false)
     }
@@ -1357,6 +1511,8 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         // side-effect-free computation earlier so its kind is known before
         // deciding whether to print the head at all.
         let resolved = self_.resolve_alias_target_cursor().unwrap_or(self_);
+        // #8492: the result is the node printed, the alias's target for an alias root.
+        let _alias_floor = AliasFloorGuard::enter(&resolved);
         let value = resolved.value();
         let is_collection_root = matches!(value, YamlValue::Mapping(_) | YamlValue::Sequence(_));
         let mut dash_comment: Option<String> = None;
@@ -1574,6 +1730,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         // Multiple documents or not at root - output as-is. See
         // `stream_yaml` (#835): resolve once, reuse for both calls.
         let self_ = self.resolve_bare_seq_item();
+        let _alias_floor = AliasFloorGuard::enter(&self_);
         self_.write_leading_anchor(out)?;
         self_.stream_yaml_value(out, "", indent.width, indent.unit, sort_keys, false)
     }
@@ -1869,12 +2026,21 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                 // key rather than silently expanding it (issue #712) — merge
                 // resolution stays reserved for field *lookup* (`find`,
                 // `keys()`, ...), which still goes through `from_mapping_cursor`.
-                let fields = YamlFields::raw(self.first_child());
+                let mut fields = YamlFields::raw(self.first_child());
+                // #8492: unless a `<<` merges a node the result does not hold. `<<: *b` would name
+                // an anchor the output lacks, and the node in its place (`<<: {x: 1}`) is not read
+                // as a merge by yq or here, so the mapping is written with the merge resolved, as
+                // the fields `-o=json` lists, so that the text reads back as that value.
+                if merges_from_outside_result(self, &fields) {
+                    if let YamlValue::Mapping(merged) = self.value() {
+                        fields = merged.rendered_for_json();
+                    }
+                }
                 if fields.is_empty() {
                     return Ok(out.write_str("{}")?);
                 }
                 if indent_spaces == 0 || (!known_not_flow && self.style() == "flow") {
-                    let mut items: Vec<_> = fields.into_iter().collect();
+                    let mut items: Vec<_> = fields.collect();
                     if sort_keys {
                         let mut keyed: Vec<_> = items
                             .into_iter()
@@ -1952,7 +2118,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                 } else {
                     // Block style
                     let mut first = true;
-                    let mut items: Vec<_> = fields.into_iter().collect();
+                    let mut items: Vec<_> = fields.collect();
                     if sort_keys {
                         let mut keyed: Vec<_> = items
                             .into_iter()
@@ -2469,7 +2635,43 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                     Ok(())
                 }
             }
-            YamlValue::Alias { anchor_name, .. } => {
+            YamlValue::Alias {
+                anchor_name,
+                target,
+            } => {
+                // #8492: an alias whose anchor is not in the result names a node the output does
+                // not hold, so the node is written in its place, in flow style, which fits any
+                // position an alias does (`- *x`, `k: *x`, the value of a `<<` merge key). yq
+                // writes `*name`, which neither tool can read back (rule 4(a)).
+                let floor = alias_floor::get();
+                if let Some(target) = target.filter(|t| t.bp_pos < floor) {
+                    // A node holding aliases of its own is written once with an anchor and named
+                    // by later aliases in the result: a chain of nodes naming the last twice
+                    // would otherwise be written 2^depth times (#7224). The anchor is a name the
+                    // result does not use (`give_name`): its own, or that name with a suffix.
+                    if let Some(name) = alias_floor::named(target.bp_pos) {
+                        out.write_char('*')?;
+                        return Ok(out.write_str(&name)?);
+                    }
+                    let index = target.index;
+                    let holds_aliases = index
+                        .bp()
+                        .find_close(target.bp_pos)
+                        .is_some_and(|close| index.has_alias_between(target.bp_pos, close));
+                    if holds_aliases {
+                        if let Some(name) =
+                            alias_floor::give_name(anchor_name, target.bp_pos, || {
+                                let end = index.bp().find_close(floor).unwrap_or(floor);
+                                index.anchor_names_between(floor, end).collect()
+                            })
+                        {
+                            out.write_char('&')?;
+                            out.write_str(&name)?;
+                            out.write_char(' ')?;
+                        }
+                    }
+                    return target.stream_yaml_value(out, "", 0, unit, sort_keys, false);
+                }
                 // Preserve the alias literally rather than resolving to the
                 // target's value — an unmodified/re-serialized document must
                 // keep `*name` verbatim, matching real yq (issue #712).
@@ -2876,7 +3078,10 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
     /// impl and `resolve_bare_seq_item`'s doc comment for the full list.
     #[inline]
     pub fn anchor(&self) -> Option<&str> {
-        self.index.get_anchor_name(self.bp_pos)
+        let anchor = self.index.get_anchor_name(self.bp_pos)?;
+        // #8492: a node streamed from before the result's root is a copy written in place of an
+        // alias, and carries no anchor of its own ([`alias_floor`]).
+        (self.bp_pos >= alias_floor::get()).then_some(anchor)
     }
 
     /// Get the explicit YAML tag written on this node in the source
@@ -6532,6 +6737,44 @@ fn upsert_field<'a, W: AsRef<[u64]>>(
 /// escapes or folding to decode.
 pub(crate) fn is_plain_merge_scalar(s: &YamlString<'_>) -> bool {
     matches!(s, YamlString::Unquoted { .. }) && s.raw_bytes() == b"<<"
+}
+
+/// Whether a `<<` field of `mapping` merges an aliased node that lies before the result being
+/// streamed (#8492, [`alias_floor`]): the alias itself, or one in a `<<` sequence. Nothing is read
+/// when no result has set a floor (the document has no alias) or the text holds no `<<`.
+fn merges_from_outside_result<W: AsRef<[u64]>>(
+    mapping: &YamlCursor<'_, W>,
+    fields: &YamlFields<'_, W>,
+) -> bool {
+    let floor = alias_floor::get();
+    if floor == 0 || !mapping.index.may_have_merge_keys(mapping.text) {
+        return false;
+    }
+    let outside = |cursor: YamlCursor<'_, W>| {
+        cursor
+            .index
+            .get_alias_target(cursor.bp_pos)
+            .is_some_and(|target| target < floor)
+    };
+    fields.clone().any(|field| {
+        if !is_merge_key_value(&field.key()) {
+            return false;
+        }
+        let value = field.value_cursor();
+        if outside(value) {
+            return true;
+        }
+        let YamlValue::Sequence(mut items) = value.value() else {
+            return false;
+        };
+        while let Some((item, rest)) = items.uncons_cursor() {
+            if outside(item) {
+                return true;
+            }
+            items = rest;
+        }
+        false
+    })
 }
 
 /// Is this key's already-decoded value YAML's merge key?
@@ -10908,25 +11151,35 @@ fn write_yaml_field_key<W: AsRef<[u64]>, Out: core::fmt::Write>(
     // #5469: an alias used as a key stays an alias, as a value does (#712). yq writes a space
     // before the `:` in block context (`*a : 1`), where a `:` straight after the name would read
     // as part of it, and none in flow context (`{*a: 1}`).
-    if let Some(name) = field.key_cursor().alias() {
-        out.write_char('*')?;
-        out.write_str(name)?;
-        if !flow {
-            out.write_char(' ')?;
+    let mut key_cursor = field.key_cursor();
+    if let Some(name) = key_cursor.alias() {
+        // #8492: a key alias whose anchor is not in the result is written as the key it names, as
+        // a value alias is (`stream_yaml_value_at`'s `Alias` arm), without that key's anchor.
+        match key_cursor
+            .index
+            .get_alias_target(key_cursor.bp_pos)
+            .filter(|&target| target < alias_floor::get())
+        {
+            Some(target) => key_cursor = YamlCursor::new(key_cursor.index, key_cursor.text, target),
+            None => {
+                out.write_char('*')?;
+                out.write_str(name)?;
+                if !flow {
+                    out.write_char(' ')?;
+                }
+                return Ok(());
+            }
         }
-        return Ok(());
-    }
-    if let Some(anchor) = field.key_cursor().anchor() {
+    } else if let Some(anchor) = key_cursor.anchor() {
         out.write_char('&')?;
         out.write_str(anchor)?;
         out.write_char(' ')?;
     }
-    let key = field.key();
+    let key = key_cursor.value();
     if let YamlValue::String(s) = &key {
-        // #2619: `field.key_cursor().value()` is `key`, already matched
-        // `String` just above -- `field.key_cursor()` returns a `Copy` of
-        // the same cursor, so `None` skips a second resolve.
-        if let Some(tag) = field.key_cursor().explicit_tag_at(None) {
+        // #2619: `key_cursor.value()` is `key`, already matched `String` just above, so `None`
+        // skips a second resolve.
+        if let Some(tag) = key_cursor.explicit_tag_at(None) {
             out.write_str(tag)?;
             out.write_char(' ')?;
         } else if matches!(s, YamlString::Unquoted { .. })
@@ -10947,7 +11200,7 @@ fn write_yaml_field_key<W: AsRef<[u64]>, Out: core::fmt::Write>(
         stream_yaml_string_value(
             out,
             s,
-            field.key_cursor().index.canonicalize_numbers(),
+            key_cursor.index.canonicalize_numbers(),
             Undecodable::PreserveEmpty,
             None,
             flow,

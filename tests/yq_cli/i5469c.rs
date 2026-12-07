@@ -1,8 +1,8 @@
 //! #5469: an alias used as a mapping key (`*a : 2`) stays an alias, where it used to be printed
 //! as the anchor's text (`xy: 2`). yq writes a space before a block mapping's `:` and none in a
 //! flow mapping (`{*a: 1}`). The streaming route and the DOM route (a write, `-P`) both keep it,
-//! and on a write the alias is held to the anchor-soundness rules a value alias is: a key alias
-//! whose anchor is no longer written before it, or no longer holds the key's text, is printed as
+//! and both hold it to the anchor-soundness rules a value alias is held to: a key alias whose
+//! anchor is not written before it (`.c`, #8492), or no longer holds the key's text, is printed as
 //! that text. The matching rows were captured from yq v4.53.3; the divergences are recorded in
 //! `docs/compliance/yq/limitations.md`.
 
@@ -49,9 +49,10 @@ const ROWS: &[(&str, &[&str], &str)] = &[
         &["-P"],
         "b: &a xy\nc:\n  z: 1\n  *a : 2\ne:\n  *a : 1\n  k: *a\n",
     ),
-    // The streaming route writes a subtree's aliases as yq does, a key's as a value's.
-    (".c", &[], "z: 1\n*a : 2\n"),
-    (".e", &[], "{*a: 1, k: *a}\n"),
+    // #8492: a subtree that does not hold `&a` writes the key and the value it names, where yq
+    // prints `*a : 2`, which neither tool reads back (rule 4(a)).
+    (".c", &[], "z: 1\nxy: 2\n"),
+    (".e", &[], "{xy: 1, k: xy}\n"),
     // JSON output resolves it.
     (
         ".",

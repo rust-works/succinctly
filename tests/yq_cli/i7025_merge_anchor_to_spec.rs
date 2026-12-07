@@ -377,18 +377,82 @@ const ROWS: &[(usize, bool, &str, &str, &str, i32)] = &[
     (3, false, ".foobarList.a", "yaml", "foo_a\n", 0),
 ];
 
+/// #8492: the `-o yaml` rows of [`ROWS`] where yq writes an alias whose anchor its output does not
+/// hold (`{!!merge <<: *nested, p: 7}` with no `&nested`), which neither tool reads back. succinctly
+/// writes the node in its place and a merge of one resolved, as `-o json` lists it (rule 4(a),
+/// limitations.md). In the default reading a merged source's own `<<` is copied in as data, which no
+/// text reads back as; it is written `!!merge <<: {p: 1, q: 2}`. (document, flag, filter,
+/// succinctly's stdout).
+#[rustfmt::skip]
+const UNSOUND_IN_YQ: &[(usize, bool, &str, &str)] = &[
+    (0, true, ".a", "{q: 2, n: 5, p: 7}\n"),
+    (0, false, ".a", "{!!merge <<: {p: 1, q: 2}, n: 5, p: 7}\n"),
+    (0, true, ".b", "{z: 0, p: 1, q: 9, r: 30}\n"),
+    (0, false, ".b", "{z: 0, p: 1, q: 20, r: 30}\n"),
+    (0, true, ".c", "{p: 1, q: 2, n: 5, r: 30}\n"),
+    (0, false, ".c", "{q: 20, r: 30, !!merge <<: {p: 1, q: 2}, n: 5}\n"),
+    (0, true, ".i", "{w: 1, r: 30, p: 1, q: 0}\n"),
+    (0, false, ".i", "{w: 1, p: 1, q: 0, r: 30}\n"),
+    (1, true, ".e", "{y: 4, x: 1}\n"),
+    (1, false, ".e", "{y: 2, x: 1}\n"),
+    (1, true, ".f", "{x: 1, y: 2, z: 30}\n"),
+    (1, false, ".f", "{y: 2, z: 30, x: 1}\n"),
+    (1, true, ".h", "{w: 0, z: 30, x: 1, y: 9}\n"),
+    (1, false, ".h", "{w: 0, x: 1, y: 9, z: 30}\n"),
+    (2, true, ".t0", "{a: 23, e: 5}\n"),
+    (2, false, ".t0", "{a: 23, e: 5}\n"),
+    (2, true, ".t1", "{c: 24, c: 82, a: 76, d: 31, b: 61}\n"),
+    (2, false, ".t1", "{c: 50, a: 76, !!merge <<: {a: 2}, d: 31, b: 61}\n"),
+    (2, true, ".t2", "{e: 51, b: 46, a: 76, d: 31, c: 93}\n"),
+    (2, false, ".t2", "{e: 51, c: 93, b: 46, a: 2, !!merge <<: {a: 2}, d: 31}\n"),
+    (2, true, ".t3", "{c: 50, b: 46, a: 76, d: 31, z: 1, e: 5}\n"),
+    (2, false, ".t3", "{c: 50, b: 46, a: 23, !!merge <<: {a: 2}, d: 31, e: 5}\n"),
+    (2, true, ".t4", "x: 1\na: 23\ne: 5\nnested:\n  c: 50\n  b: 46\n  d: 31\n  a: 0\n"),
+    (2, false, ".t4", "x: 1\na: 23\ne: 5\nnested:\n  c: 50\n  b: 46\n  !!merge <<: {a: 2}\n  d: 31\n  a: 0\n"),
+    (2, true, ".t4[]", "23\n5\n1\nc: 50\nb: 46\nd: 31\na: 0\n"),
+    (2, false, ".t4[]", "1\n23\n5\nc: 50\nb: 46\n!!merge <<: {a: 2}\nd: 31\na: 0\n"),
+    (2, true, ".seq", "- a: 2\n  k: 1\n- {k: 2, a: 23, e: 5}\n"),
+    (2, false, ".seq", "- a: 2\n  k: 1\n- {k: 2, a: 23, e: 5}\n"),
+    (2, true, ".seq[0]", "a: 2\nk: 1\n"),
+    (2, false, ".seq[0]", "a: 2\nk: 1\n"),
+    (2, true, ".seq[1]", "{k: 2, a: 23, e: 5}\n"),
+    (2, false, ".seq[1]", "{k: 2, a: 23, e: 5}\n"),
+    (3, true, ".foobar", "c: foobar_c\na: foo_a\nthing: foobar_thing\n"),
+    (3, false, ".foobar", "c: foo_c\na: foo_a\nthing: foobar_thing\n"),
+    (3, true, ".foobarList", "b: foobarList_b\na: foo_a\nthing: foo_thing\nc: foobarList_c\n"),
+    (3, false, ".foobarList", "b: bar_b\nthing: foo_thing\nc: foobarList_c\na: foo_a\n"),
+];
+
+/// What succinctly prints for a row of [`ROWS`]: yq's stdout, or the [`UNSOUND_IN_YQ`] one.
+fn expected_yaml<'a>(doc: usize, flag: bool, filter: &str, format: &str, yq: &'a str) -> &'a str {
+    UNSOUND_IN_YQ
+        .iter()
+        .find(|row| format == "yaml" && (row.0, row.1, row.2) == (doc, flag, filter))
+        .map_or(yq, |row| row.3)
+}
+
 #[test]
 fn merge_keys_read_as_yq_does_under_the_spec_flag_7025() -> Result<()> {
+    let mut wrong = Vec::new();
     for (doc, flag, filter, format, stdout, status) in ROWS {
         let mut args = vec!["-o", format, "-I", "2"];
         if *flag {
             args.push("--yaml-fix-merge-anchor-to-spec");
         }
         let (out, code) = run_yq_stdin(filter, DOCS[*doc], &args)?;
-        assert_eq!(
-            (out.as_str(), code),
-            (*stdout, *status),
-            "{filter} (document {doc}, flag {flag}, -o {format})"
+        let want = expected_yaml(*doc, *flag, filter, format, stdout);
+        if (out.as_str(), code) != (want, *status) {
+            wrong.push(format!(
+                "({doc}, {flag}, {filter:?}, {format}): {out:?} {code}, want {want:?} {status}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    for (doc, flag, filter, _) in UNSOUND_IN_YQ {
+        assert!(
+            ROWS.iter()
+                .any(|row| (row.0, row.1, row.2, row.3) == (*doc, *flag, *filter, "yaml")),
+            "{filter} (document {doc}, flag {flag}) is no `-o yaml` row"
         );
     }
     Ok(())
@@ -454,14 +518,22 @@ const QUOTED_ROWS: &[(&str, &str, &str, i32)] = &[
 #[test]
 fn a_quoted_merge_key_is_a_plain_key_under_the_spec_flag_7025() -> Result<()> {
     let doc = "a: &a {x: 1}\nt: {\"<<\": *a, y: 2}\nu: {<<: *a, \"<<\": {z: 3}, y: 2}\n";
+    let mut wrong = Vec::new();
     for (filter, format, stdout, status) in QUOTED_ROWS {
         let args = ["-o", format, "-I", "2", "--yaml-fix-merge-anchor-to-spec"];
         let (out, code) = run_yq_stdin(filter, doc, &args)?;
-        assert_eq!(
-            (out.as_str(), code),
-            (*stdout, *status),
-            "{filter} (-o {format})"
-        );
+        // #8492: yq writes `*a` with no `&a` in its output; succinctly writes the node (rule 4(a)).
+        let want = match (*filter, *format) {
+            (".t", "yaml") => "{\"<<\": {x: 1}, y: 2}\n",
+            (".u", "yaml") => "{x: 1, \"<<\": {z: 3}, y: 2}\n",
+            _ => *stdout,
+        };
+        if (out.as_str(), code) != (want, *status) {
+            wrong.push(format!(
+                "({filter:?}, {format}): {out:?} {code}, want {want:?} {status}"
+            ));
+        }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }

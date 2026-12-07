@@ -67,9 +67,6 @@ const ORACLE_ROWS: &[(&str, &str, &[&str], &str)] = &[
         &["-p=json", "-o=json", "-I0"],
         "{\"a\":1,\"a\":2,\"b\":[1.5,2]}\n[1.5,2]\n",
     ),
-    // An alias keeps its `*`, as `.[]` and yq print it.
-    (ALIAS, ".x, .y", &[], "&a {p: 1}\nq: *a\n"),
-    (ALIAS, ".zz, .y", &[], "null\nq: *a\n"),
 ];
 
 #[test]
@@ -78,6 +75,21 @@ fn test_a_top_level_comma_streams_each_branch_5283() -> Result<()> {
         let (out, code) = run_yq_stdin(filter, doc, args)?;
         assert_eq!(code, 0, "{filter} {args:?}");
         assert_eq!(out, *expected, "{filter} {args:?}");
+    }
+    Ok(())
+}
+
+/// #8492: a branch's alias whose anchor is in another branch's result, or in none, is written as
+/// the node it names, where yq prints `q: *a` (rule 4(a) in `docs/compliance/yq/limitations.md`):
+/// each result is judged on its own, as the DOM route judges it.
+#[test]
+fn test_an_alias_whose_anchor_is_in_another_branch_is_written_as_its_node_8492() -> Result<()> {
+    for (filter, expected) in [
+        (".x, .y", "&a {p: 1}\nq: {p: 1}\n"),
+        (".zz, .y", "null\nq: {p: 1}\n"),
+    ] {
+        let (out, code) = run_yq_stdin(filter, ALIAS, &[])?;
+        assert_eq!((out.as_str(), code), (expected, 0), "{filter}");
     }
     Ok(())
 }
