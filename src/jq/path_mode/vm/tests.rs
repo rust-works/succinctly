@@ -6505,8 +6505,8 @@ fn a_leaf_that_builds_past_the_memory_limit_is_refused_within_it_8381() {
 }
 
 /// The same leaves under the limit answer as jq 1.7.1 does (captured with `-nc`), sampled by the
-/// meter as they build, and a leaf too short to last a millisecond samples nothing, as the
-/// machine's own first read of the clock does (#8381).
+/// meter as they build, and a leaf shorter than the meter's millisecond counts without sampling,
+/// as the machine's own first read of the clock does (#8381, #8499).
 #[test]
 #[cfg(feature = "std")]
 fn a_leaf_under_the_memory_limit_answers_as_jq_8381() {
@@ -6540,14 +6540,15 @@ fn a_leaf_under_the_memory_limit_answers_as_jq_8381() {
         assert!(ticks > 0, "{filter}: the leaf's meter counted");
         assert_eq!(refusals, 0, "{filter}");
     }
-    // Too short to last a millisecond: counted, never sampled.
-    METER_TICKS.with(|n| n.set((0, 0, 0)));
-    let answer = machine_within(
-        probed(SHIPPED, usize::MAX, 0, 0),
-        "def r: if false then r else . end; [range(300)] | length",
-    );
-    assert_eq!(answer, ok(&["300"]));
-    assert_eq!(METER_TICKS.with(std::cell::Cell::get).1, 0);
+    // Shorter than the meter's millisecond: counted at the first check point, never sampled; past
+    // it: counted and sampled at every growth from 8 values (driven via `METER_PER_MS` rather than
+    // wall-clock time, #8499).
+    let short = format!("{R}[range(300)] | length");
+    let far = u64::MAX / 2;
+    assert_eq!(leaf_samples(&short, "300", far), 0);
+    assert_eq!(METER_TICKS.with(std::cell::Cell::get), (1, 0, 0));
+    assert_eq!(leaf_samples(&short, "300", 0), 6);
+    assert_eq!(METER_TICKS.with(std::cell::Cell::get), (6, 6, 0));
 }
 
 /// The meter is on only while a run of the machine with a probe or its source runs (#8381): a run
