@@ -313,6 +313,7 @@ Both of those were narrowings of a validation walk, and both left the answer dep
 names of one node. #2692 removed the walk instead, so neither the container/scalar
 distinction nor the alias/anchor one has any observable consequence left. Nothing that
 raised for a *reading* reason stopped raising — `.a`, `.b[0]` and every write still do.
+`type` and `tag` of a string that does not decode raise its decode failure too, as reading it does: they answered `!!null` until #8515's review, which let `select(type == "!!null")` pick the string ([#8518](https://github.com/rust-works/succinctly/pull/8518)).
 
 `and`/`or` are no longer special here either. A bare `.b and true` used to be distinguished
 from `.b | (true and true)` because `.b` as a direct operand needs path context and so ran

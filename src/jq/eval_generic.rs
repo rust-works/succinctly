@@ -3239,9 +3239,35 @@ fn document_value_type_tag<V: DocumentValue>(value: &V) -> &'static str {
 /// (non-cursor) implementation already had this exact limitation; this
 /// function only *adds* the cursor-aware case, which real yq always has.
 fn yq_type_tag<V: DocumentValue>(value: &V, cursor: Option<V::Cursor>) -> String {
+    yq_node_tag(value, cursor).unwrap_or_else(|| document_value_type_tag(value).to_string())
+}
+
+/// [`yq_type_tag`] as `type` and `tag` answer it: a value with no tag of its node's own that does
+/// not decode (`"\q"`, `"\ud800"`, a malformed number) raises its decode failure, as reading its
+/// value does, where [`document_value_type_tag`] has no type to give it and answers `!!null`. yq
+/// rejects such a document when it loads it; answering `!!null` let `select(type == "!!null")`
+/// pick a string (#8515's review). An alias's `""` and an explicit tag are the node's own and need
+/// no decoding, so they still answer. The callers that only name the type in a message keep
+/// [`yq_type_tag`]: the error they build is the one to report.
+fn yq_type_tag_read<V: DocumentValue>(
+    value: &V,
+    cursor: Option<V::Cursor>,
+) -> Result<String, EvalError> {
+    if let Some(tag) = yq_node_tag(value, cursor) {
+        return Ok(tag);
+    }
+    match scalar_decode_error(value) {
+        Some(error) => Err(error),
+        None => Ok(document_value_type_tag(value).to_string()),
+    }
+}
+
+/// The tag `cursor`'s node gives itself (an alias's `""`, an explicit tag, a plain `<<`'s
+/// `!!merge`, a plain timestamp), or `None` when the tag is resolved from the value.
+fn yq_node_tag<V: DocumentValue>(value: &V, cursor: Option<V::Cursor>) -> Option<String> {
     if let Some(c) = cursor {
         if c.is_alias() {
-            return String::new();
+            return Some(String::new());
         }
         // `.map(str::to_string)` inside the closure, not chained outside
         // it: `c` is a local `V::Cursor`, so a `&str` returned through
@@ -3262,25 +3288,27 @@ fn yq_type_tag<V: DocumentValue>(value: &V, cursor: Option<V::Cursor>) -> String
             // A verbatim tag is reported as what it spells, a core one in its `!!` form
             // (`!<tag:yaml.org,2002:binary>` is `!!binary`, `!<!foo>` is `!foo`), as yq reports it
             // (#5836).
-            return match tag
-                .strip_prefix("!<")
-                .and_then(|rest| rest.strip_suffix('>'))
-            {
-                Some(spelled) => match spelled.strip_prefix("tag:yaml.org,2002:") {
-                    Some(core) => format!("!!{core}"),
-                    None => spelled.to_string(),
+            return Some(
+                match tag
+                    .strip_prefix("!<")
+                    .and_then(|rest| rest.strip_suffix('>'))
+                {
+                    Some(spelled) => match spelled.strip_prefix("tag:yaml.org,2002:") {
+                        Some(core) => format!("!!{core}"),
+                        None => spelled.to_string(),
+                    },
+                    None => tag.to_string(),
                 },
-                None => tag.to_string(),
-            };
+            );
         }
         if let Some(tag) = plain_merge_tag(&c, value) {
-            return tag.to_string();
+            return Some(tag.to_string());
         }
         if plain_timestamp(&c, value) {
-            return "!!timestamp".to_string();
+            return Some("!!timestamp".to_string());
         }
     }
-    document_value_type_tag(value).to_string()
+    None
 }
 
 /// [`yq_slices_to_empty_sequence`] for a target that may not be a string at all, in yq mode only:
@@ -17661,21 +17689,20 @@ fn fold_pipe_stages<S: EvalSemantics, V: DocumentValue>(
         // (`.a[$i:] | length`, `[0]`) meets the slice here, past the pipe's head, where the fused
         // read (#4195) is not asked. Asked here for that stage, so the read answers from the
         // slice's range instead of building the slice: what `E[S:T] | length` did when its slice
-        // was the head. Not when a later stage reads path context, as at the head.
+        // was the head. Not when a later stage reads path context, as at the head. A literal slice
+        // meets its read here too when the chain is the whole pipe (`.a[1:][0]` is the pipe
+        // `.a | .[1:] | .[0]`), so its element is the node it is at the head (#8515).
         if S::TAG == EvalTag::Yq
             && j + 1 < stages.len()
-            && expr.is_yq_bound_slice_stage()
+            && is_mid_pipe_slice_stage(expr)
             && !stages[j..].iter().any(needs_path_context)
         {
             current = match one_value_of(current) {
                 Ok((value, cursor)) => {
-                    match fused_slice_pipe_head::<S, V>(&stages[j..], value.clone(), cursor) {
-                        Some((owned, rest)) => {
-                            return fold_pipe_stages::<S, V>(
-                                GenericResult::Owned(owned),
-                                rest,
-                                optional,
-                            );
+                    match fused_slice_pipe_head_result::<S, V>(&stages[j..], value.clone(), cursor)
+                    {
+                        Some((head, rest)) => {
+                            return fold_pipe_stages::<S, V>(head, rest, optional);
                         }
                         None => match cursor {
                             Some(cursor) => GenericResult::OneCursor(cursor),
@@ -20400,8 +20427,10 @@ fn eval_single_pipe_stages<S: EvalSemantics, V: DocumentValue>(
         {
             return done;
         }
-        if let Some((owned, rest)) = fused_slice_pipe_head::<S, V>(exprs, value.clone(), cursor) {
-            return fold_pipe_stages::<S, V>(GenericResult::Owned(owned), rest, optional);
+        if let Some((head, rest)) =
+            fused_slice_pipe_head_result::<S, V>(exprs, value.clone(), cursor)
+        {
+            return fold_pipe_stages::<S, V>(head, rest, optional);
         }
     }
 
@@ -20831,8 +20860,10 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
             // #4317, #4323, #4406: `E[a:b][$k]` (computed or literal bounds, the literal one also behind
             // navigation, `.a[2:][$k]`) reads the slice's resolved range, as the `[k]` pipe form does.
             if is_fusable_index_target(target) {
-                if let Some(owned) = fused_slice_index::<S, V>(target, key, value.clone(), cursor) {
-                    return GenericResult::Owned(owned);
+                if let Some(head) =
+                    fused_slice_index_node::<S, V>(target, key, value.clone(), cursor)
+                {
+                    return head;
                 }
             }
             eval_index_expr::<S, V>(target, key, value, optional, cursor)
@@ -22873,8 +22904,11 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
         Expr::IndexExpr { target, key } if streams_escaped_generator_prefix::<S>() => {
             // #4317, #4323: the sink route's twin of the fusion in `eval_single`.
             if is_fusable_index_target(target) {
-                if let Some(owned) = fused_slice_index::<S, V>(target, key, value.clone(), cursor) {
-                    return push_one_generic(GenericItem::Owned(owned), sink);
+                if let Some(item) =
+                    fused_slice_index_node::<S, V>(target, key, value.clone(), cursor)
+                        .and_then(fused_read_item)
+                {
+                    return push_one_generic(item, sink);
                 }
             }
             each_index_expr_generic::<S, V>(target, key, value, optional, cursor, sink)
@@ -23581,7 +23615,8 @@ fn direct_cond_verdict_with<S: EvalSemantics, V: DocumentValue>(
                     .as_ref()?
             } else {
                 let type_name = if S::TAG == EvalTag::Yq {
-                    yq_type_tag(&node, Some(*cursor))
+                    // A value that does not decode raises on the general route.
+                    yq_type_tag_read(&node, Some(*cursor)).ok()?
                 } else if node.is_error() {
                     // A malformed keyword token raises on the general route (#3035).
                     return None;
@@ -27639,8 +27674,10 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
         {
             return flow;
         }
-        if let Some((owned, rest)) = fused_slice_pipe_head::<S, V>(exprs, value.clone(), cursor) {
-            return finish_fused_slice_pipe::<S, V>(owned, rest, optional, sink);
+        if let Some((head, rest)) =
+            fused_slice_pipe_head_result::<S, V>(exprs, value.clone(), cursor)
+        {
+            return finish_fused_slice_pipe::<S, V>(head, rest, optional, sink);
         }
     }
 
@@ -35392,7 +35429,7 @@ fn is_pure_slice_operand(expr: &Expr) -> bool {
 /// Whether `slice` is a slice a fused read may evaluate and then decline: a literal-bounded one
 /// (#4323), whose target is the input and whose bounds are folded integers, or a computed one
 /// over a pure target with pure bounds. `false` for any other expression. The one definition
-/// behind [`fusable_slice_read`] and [`fused_slice_index`].
+/// behind [`fusable_slice_read`] and [`fused_slice_index_node`].
 fn is_pure_fusable_slice(slice: &Expr) -> bool {
     match slice {
         Expr::SliceExpr { target, start, end } => {
@@ -35455,12 +35492,25 @@ fn navigated_slice(expr: &Expr) -> Option<(&[Expr], ChainSliceBounds<'_>)> {
     (!prefix.is_empty() && prefix.iter().all(is_pure_slice_operand)).then_some((prefix, bounds))
 }
 
-/// Whether the target of an `IndexExpr` is a slice [`fused_slice_index`] may read (#4317, #4323,
+/// Whether the target of an `IndexExpr` is a slice [`fused_slice_index_node`] may read (#4317, #4323,
 /// #4406): computed or literal-bounded, or a literal one behind a pure path. The one definition
 /// behind both `IndexExpr` arms, the value route and the sink route.
 fn is_fusable_index_target(target: &Expr) -> bool {
     matches!(target, Expr::SliceExpr { .. } | Expr::Slice { .. })
         || navigated_slice(target).is_some()
+}
+
+/// Whether a stage past a yq pipe's head is a slice of its input that [`fold_pipe_stages`] asks the
+/// fused read about: a computed bound (#8438) or a literal one (#8515), bare or under postfix `?`s.
+/// It peels every `?` as [`Expr::is_yq_bound_slice_stage`] does; [`is_slice_head`], and the fused
+/// read behind both, look through one, so a stage under two (`.[1:]??`) is asked and then declines
+/// to the ordinary route. `mid_pipe_slice_stage_agrees_with_the_head_gates_8515` pins this.
+fn is_mid_pipe_slice_stage(stage: &Expr) -> bool {
+    let mut slice = stage;
+    while let Expr::Optional(inner) = slice {
+        slice = inner;
+    }
+    matches!(slice, Expr::Slice { .. }) || slice.is_yq_bound_slice_stage()
 }
 
 /// Whether a pipe's first stage is a slice, computed or literal-bounded (#4323), bare or under a
@@ -35536,6 +35586,26 @@ fn fusable_slice_chain_read(stages: &[Expr]) -> Option<(&Expr, i64, &[Expr])> {
         .then_some((slice, *idx, steps))
 }
 
+/// The leading `E[a:b]` stage and the key of a computed index read after it, `E[a:b] | .[$k]`
+/// (#8515), when the key reads no input ([`is_input_free`](super::path_mode::is_input_free)). Such a
+/// key is the same value over the slice as over the pipe's input, which [`fused_slice_index_node`]
+/// evaluates it against for the chain spelling `E[a:b][$k]`; a key that fans out or is not an
+/// integer, it declines. A `?` on the slice stage is looked through, as [`fusable_slice_read`]
+/// looks through it. Static.
+fn fusable_slice_closed_index(stages: &[Expr]) -> Option<(&Expr, &Expr)> {
+    let [head, Expr::IndexExpr { target, key }, ..] = stages else {
+        return None;
+    };
+    let slice = match head {
+        Expr::Optional(inner) => inner.as_ref(),
+        other => other,
+    };
+    (matches!(**target, Expr::Identity)
+        && super::path_mode::is_input_free(key)
+        && is_pure_fusable_slice(slice))
+    .then_some((slice, key.as_ref()))
+}
+
 /// Whether `step` is a step of a pure navigation chain (#8453): a field or index read, under a
 /// `?` or not, or a nested chain of them (yq's parser groups a `.name` step with what follows it,
 /// #8048). Over one value such a step answers at most one value and has no effect.
@@ -35549,14 +35619,14 @@ fn is_navigation_step(step: &Expr) -> bool {
 }
 
 /// The pipe [`fusable_slice_chain_read`] accepts, answered (#8453): the element `[k]` names,
-/// read from the slice's range as [`try_fused_slice_read`] reads it, then the navigation `steps`
+/// read from the slice's range as [`try_fused_slice_read_node`] reads it, then the navigation `steps`
 /// over that element, as the rest of the pipe runs over the element the unchained spelling
 /// `E[a:b] | .[k] | .f` fuses to. Only that element is converted, where the ordinary route built
 /// the whole slice to read one element of it (a 20 MB document's `.a[1:] | .[0].id` peaked at
 /// 272 MB against `.a[1:] | .[0] | .id`'s 71 MB).
 ///
 /// `None` declines to the ordinary route, which re-derives whatever error or value that stands
-/// for: anything [`try_fused_slice_read`] declines, and steps that raise (jq's `.[0].id` of a
+/// for: anything [`try_fused_slice_read_node`] declines, and steps that raise (jq's `.[0].id` of a
 /// number), answer nothing (yq's) or answer other than one value. Nothing visible happens before
 /// a decline: the slice is pure by the gate, and a navigation step has no effect. Out of line
 /// for the reason [`fused_slice_pipe_head`] gives.
@@ -35567,12 +35637,19 @@ fn fused_slice_chain_read<S: EvalSemantics, V: DocumentValue>(
     steps: &[Expr],
     value: V,
     cursor: Option<V::Cursor>,
-) -> Option<OwnedValue> {
-    let element = try_fused_slice_read::<S, V>(slice, SliceRead::Index(k), value, cursor)?;
-    match fold_pipe_stages::<S, V>(GenericResult::Owned(element), steps, false) {
-        GenericResult::Owned(owned) => Some(owned),
-        GenericResult::One(value) => to_owned::<S, _>(&value).ok(),
-        GenericResult::OneCursor(cursor) => to_owned_cursor::<S, _>(&cursor).ok(),
+) -> Option<GenericResult<V>> {
+    let element = try_fused_slice_read_node::<S, V>(slice, SliceRead::Index(k), value, cursor)?;
+    match fold_pipe_stages::<S, V>(element, steps, false) {
+        GenericResult::Owned(owned) => Some(GenericResult::Owned(owned)),
+        GenericResult::One(value) => to_owned::<S, _>(&value).ok().map(GenericResult::Owned),
+        // #8515: yq's element is its own node (see `try_fused_slice_read_node`), and a step below it
+        // reads a node of it, which converts because the element did.
+        GenericResult::OneCursor(cursor) if S::TAG == EvalTag::Yq => {
+            Some(GenericResult::OneCursor(cursor))
+        }
+        GenericResult::OneCursor(cursor) => to_owned_cursor::<S, _>(&cursor)
+            .ok()
+            .map(GenericResult::Owned),
         _ => None,
     }
 }
@@ -35623,12 +35700,25 @@ fn single_slice_bound<S: EvalSemantics, V: DocumentValue>(
 /// and the same per-element `to_owned_cursor` (the cursor carries the explicit tag a bare value has lost, #4328) that `to_owned_array_slice` ends in. What
 /// differs is only the elements the read does not name, which are not
 /// converted -- the way `.[k]` and `length` never look inside a sibling.
-fn try_fused_slice_read<S: EvalSemantics, V: DocumentValue>(
+///
+/// In yq mode an element is answered as its own node (#8515): yq's slice is a new sequence of the
+/// original element nodes, so `E[a:b][k]` is the node `E[k']` is, with its line, column,
+/// comments, anchor, style and tag. It is not converted or checked first: `E[k']` is not, and
+/// the node is then read, printed or converted exactly as `E[k']`'s is, so an element that does
+/// not decode raises where `E[k']` raises (`a: [0, [1, "\q"]]`: `.a[1:] | .[0] | length` is
+/// `2`, as `.a[1] | length` is). Checking it ([`validate_cursor`]) walked the whole element
+/// once more: `.a[1:] | .[0]` over a 600,000-key element read 17% more instructions than `.a[1]`.
+///
+/// Not under `--eval-all`'s reindexed stand-in of a document ([`reindexed_stand_in`]), which
+/// expanded every alias: there a slice of an alias would read the anchor's element, whose
+/// position the source resolver answers, where yq's slice of an alias is empty. The element is
+/// answered as a value there, as before #8515.
+fn try_fused_slice_read_node<S: EvalSemantics, V: DocumentValue>(
     slice: &Expr,
     read: SliceRead,
     value: V,
     cursor: Option<V::Cursor>,
-) -> Option<OwnedValue> {
+) -> Option<GenericResult<V>> {
     // jq's `first` is `.[0]` and `last` is `.[-1]`; yq's are other builtins. Decided before
     // anything is evaluated, so yq pays nothing for the decline.
     if matches!(read, SliceRead::First | SliceRead::Last) && S::TAG != EvalTag::Jq {
@@ -35636,12 +35726,38 @@ fn try_fused_slice_read<S: EvalSemantics, V: DocumentValue>(
     }
     let (elements, range) = fused_slice_window::<S, V>(slice, value, cursor)?;
     match fused_slice_landing::<S>(read, &range)? {
-        SliceLanding::Value(owned) => Some(owned),
+        SliceLanding::Value(owned) => Some(GenericResult::Owned(owned)),
         SliceLanding::Element(position) => {
             let cursor = crate::jq::array_index::get_cursor_memoized(&elements, position)?;
-            to_owned_cursor::<S, _>(&cursor).ok()
+            if S::TAG == EvalTag::Yq && !reindexed_stand_in(&cursor) {
+                return Some(GenericResult::OneCursor(cursor));
+            }
+            to_owned_cursor::<S, _>(&cursor)
+                .ok()
+                .map(GenericResult::Owned)
         }
     }
+}
+
+/// Whether `cursor` stands in a document `--eval-all` reindexed from its value, whose nodes the
+/// source-position resolver answers for (#4646, [`register_source_document`]). The value had every
+/// alias expanded, so an alias of the source is a copy of its anchor's node there, and nothing
+/// says it was an alias.
+fn reindexed_stand_in<C: DocumentCursor>(cursor: &C) -> bool {
+    source_positions::document_of(cursor.document_token()).is_some()
+}
+
+/// [`try_fused_slice_read_node`]'s answer as a value: what the callers that hold values only, and
+/// jq mode, read.
+#[cfg(test)]
+fn try_fused_slice_read<S: EvalSemantics, V: DocumentValue>(
+    slice: &Expr,
+    read: SliceRead,
+    value: V,
+    cursor: Option<V::Cursor>,
+) -> Option<OwnedValue> {
+    try_fused_slice_read_node::<S, V>(slice, read, value, cursor)
+        .and_then(fused_read_to_owned::<S, V>)
 }
 
 /// What a fused slice read answers once the slice's range is known (#4195, #4286).
@@ -35654,7 +35770,7 @@ enum SliceLanding {
 }
 
 /// Where `read` lands in the slice `range` covers, shared by the cursor read
-/// ([`try_fused_slice_read`]) and the owned one ([`eval_owned_fused_slice_read`]) so the two
+/// ([`try_fused_slice_read_node`]) and the owned one ([`eval_owned_fused_slice_read`]) so the two
 /// cannot disagree. `None` declines: a yq index below the slice, which yq raises on and the
 /// ordinary route reproduces.
 fn fused_slice_landing<S: EvalSemantics>(
@@ -35680,7 +35796,7 @@ fn fused_slice_landing<S: EvalSemantics>(
     Some(SliceLanding::Element(range.start + resolved as usize))
 }
 
-/// [`try_fused_slice_read`] over an owned value (#4286): `$a | .[$i:][0]` for an `$a` that is an
+/// [`try_fused_slice_read_node`] over an owned value (#4286): `$a | .[$i:][0]` for an `$a` that is an
 /// owned array (a constructed or `map(...)` result), without writing the whole array out and
 /// indexing it again for the bridge, as `.[$i]` already is not.
 ///
@@ -35736,7 +35852,7 @@ pub(crate) fn eval_owned_fused_slice_read<S: EvalSemantics>(
 
 /// The array a fused slice stage reads and the range of it the slice covers (#4195): the
 /// front half every fused read shares. `slice` is the `E[a:b]` stage; `None` is a decline, as
-/// for [`try_fused_slice_read`], with nothing visible done before it.
+/// for [`try_fused_slice_read_node`], with nothing visible done before it.
 fn fused_slice_window<S: EvalSemantics, V: DocumentValue>(
     slice: &Expr,
     value: V,
@@ -35837,7 +35953,7 @@ fn fused_slice_target<S: EvalSemantics, V: DocumentValue>(
 }
 
 /// The fused head of a pipe (#4195): when `exprs` starts with a slice and a read
-/// [`fusable_slice_read`] accepts, and [`try_fused_slice_read`] answers, the read's
+/// [`fusable_slice_read`] accepts, and [`try_fused_slice_read_node`] answers, the read's
 /// value and the stages after it. Since #6692 also a second literal slice
 /// ([`fused_slice_of_slice`]), whose two stages are consumed the same way, and since #8453 an
 /// index read with navigation after it ([`fused_slice_chain_read`]). Both of `eval.rs`'s
@@ -35853,18 +35969,52 @@ pub(crate) fn fused_slice_pipe_head<S: EvalSemantics, V: DocumentValue>(
     value: V,
     cursor: Option<V::Cursor>,
 ) -> Option<(OwnedValue, &[Expr])> {
+    let (head, rest) = fused_slice_pipe_head_result::<S, V>(exprs, value, cursor)?;
+    Some((fused_read_to_owned::<S, V>(head)?, rest))
+}
+
+/// [`fused_slice_pipe_head`] for the generic evaluator's pipes, which take a yq element as its
+/// own node (#8515, see [`try_fused_slice_read_node`]): the read's answer as one `Owned`, `One` or
+/// `OneCursor` result.
+#[inline(never)]
+fn fused_slice_pipe_head_result<S: EvalSemantics, V: DocumentValue>(
+    exprs: &[Expr],
+    value: V,
+    cursor: Option<V::Cursor>,
+) -> Option<(GenericResult<V>, &[Expr])> {
     let Some((slice, read)) = fusable_slice_read(exprs) else {
         // #8453: an index read with navigation after it (`.a[1:] | .[0].id`).
         if let Some((slice, k, steps)) = fusable_slice_chain_read(exprs) {
-            let owned = fused_slice_chain_read::<S, V>(slice, k, steps, value, cursor)?;
-            return Some((owned, &exprs[2..]));
+            let head = fused_slice_chain_read::<S, V>(slice, k, steps, value, cursor)?;
+            return Some((head, &exprs[2..]));
+        }
+        // #8515: a computed index in the pipe spelling (`.a[1:] | .[$i]`), as the chain spelling
+        // `.a[1:][$i]` reads it.
+        if S::TAG == EvalTag::Yq {
+            if let Some((slice, key)) = fusable_slice_closed_index(exprs) {
+                let head = fused_slice_index_node::<S, V>(slice, key, value, cursor)?;
+                return Some((head, &exprs[2..]));
+            }
         }
         // #6692: not a read, but a second slice of the first (`.[$i:][:2]`).
         let owned = fused_slice_of_slice::<S, V>(exprs, value, cursor)?;
-        return Some((owned, &exprs[2..]));
+        return Some((GenericResult::Owned(owned), &exprs[2..]));
     };
-    let owned = try_fused_slice_read::<S, V>(slice, read, value, cursor)?;
-    Some((owned, &exprs[2..]))
+    let head = try_fused_slice_read_node::<S, V>(slice, read, value, cursor)?;
+    Some((head, &exprs[2..]))
+}
+
+/// A fused slice read's answer as an owned value, for the callers that hold values only. `None`
+/// for a node that does not convert, which the read has already ruled out (#8515).
+fn fused_read_to_owned<S: EvalSemantics, V: DocumentValue>(
+    head: GenericResult<V>,
+) -> Option<OwnedValue> {
+    match head {
+        GenericResult::Owned(owned) => Some(owned),
+        GenericResult::One(value) => to_owned::<S, _>(&value).ok(),
+        GenericResult::OneCursor(cursor) => to_owned_cursor::<S, _>(&cursor).ok(),
+        _ => None, // patchcov: coverage tolerate-line reason="unreachable: a fused read answers one Owned, One or OneCursor result (#8515)"
+    }
 }
 
 /// Whether `stage` is a slice `fused_slice_iterate_head` may fuse with the `.[]` after it (#8444).
@@ -36095,16 +36245,16 @@ pub(crate) fn fused_slice_of_slice_copy<S: EvalSemantics, V: DocumentValue>(
 ///
 /// Fused only for a pure slice ([`is_pure_fusable_slice`]) and a pure `key` that
 /// yields exactly one integer-valued number; a string, `null`, fractional or non-number key, a
-/// key that fails or fans out, and everything [`try_fused_slice_read`] declines leave the pair
+/// key that fails or fans out, and everything [`try_fused_slice_read_node`] declines leave the pair
 /// to the ordinary route, which re-derives whatever error or value that stands for. Nothing
 /// visible happens before a decline. Out of line for the reason [`fused_slice_pipe_head`] gives.
 #[inline(never)]
-fn fused_slice_index<S: EvalSemantics, V: DocumentValue>(
+fn fused_slice_index_node<S: EvalSemantics, V: DocumentValue>(
     slice: &Expr,
     key: &Expr,
     value: V,
     cursor: Option<V::Cursor>,
-) -> Option<OwnedValue> {
+) -> Option<GenericResult<V>> {
     if !(is_pure_fusable_slice(slice) && is_pure_slice_operand(key)) {
         return None;
     }
@@ -36125,7 +36275,18 @@ fn fused_slice_index<S: EvalSemantics, V: DocumentValue>(
         }
         _ => return None,
     };
-    try_fused_slice_read::<S, V>(slice, SliceRead::Index(k), value, cursor)
+    try_fused_slice_read_node::<S, V>(slice, SliceRead::Index(k), value, cursor)
+}
+
+/// [`fused_slice_index_node`]'s answer as a value.
+#[cfg(test)]
+fn fused_slice_index<S: EvalSemantics, V: DocumentValue>(
+    slice: &Expr,
+    key: &Expr,
+    value: V,
+    cursor: Option<V::Cursor>,
+) -> Option<OwnedValue> {
+    fused_slice_index_node::<S, V>(slice, key, value, cursor).and_then(fused_read_to_owned::<S, V>)
 }
 
 /// A pipe that reads the key of a computed-slice element and nothing else of the path (#4286,
@@ -36249,7 +36410,7 @@ fn apply_field_steps(
 /// the position on unchanged and `key` ends it, so a `tostring` after the `key` renders the
 /// number.
 ///
-/// Like [`try_fused_slice_read`], the elements the read does not name are not converted.
+/// Like [`try_fused_slice_read_node`], the elements the read does not name are not converted.
 /// Out of line for the reason [`fused_slice_pipe_head`] gives.
 #[inline(never)]
 fn try_fused_slice_key<S: EvalSemantics, V: DocumentValue>(
@@ -36291,6 +36452,17 @@ fn try_fused_slice_key<S: EvalSemantics, V: DocumentValue>(
     Some(answer)
 }
 
+/// A fused slice read's answer as the one item a sink takes: the element's node in yq mode
+/// (#8515), a value otherwise.
+fn fused_read_item<V: DocumentValue>(head: GenericResult<V>) -> Option<GenericItem<V>> {
+    match head {
+        GenericResult::Owned(owned) => Some(GenericItem::Owned(owned)),
+        GenericResult::One(value) => Some(GenericItem::One(value)),
+        GenericResult::OneCursor(cursor) => Some(GenericItem::OneCursor(cursor)),
+        _ => None, // patchcov: coverage tolerate-line reason="unreachable: a fused read answers one Owned, One or OneCursor result (#8515)"
+    }
+}
+
 /// Hand a fused slice read's value to the rest of a pipe on the sink route (#4195), as
 /// the slice's single output would have been. The driver in `eval_each_pipe_generic`
 /// forwards the downstream flow unchanged for a first stage that cannot retry, and a
@@ -36298,12 +36470,14 @@ fn try_fused_slice_key<S: EvalSemantics, V: DocumentValue>(
 /// for the reason [`fused_slice_pipe_head`] gives.
 #[inline(never)]
 fn finish_fused_slice_pipe<S: EvalSemantics, V: DocumentValue>(
-    owned: OwnedValue,
+    head: GenericResult<V>,
     rest: &[Expr],
     optional: bool,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
-    let item = GenericItem::Owned(owned);
+    let Some(item) = fused_read_item(head) else {
+        return Flow::Exhausted; // patchcov: coverage tolerate-line reason="unreachable: a fused read answers one Owned, One or OneCursor result (#8515)"
+    };
     if rest.is_empty() {
         return push_one_generic(item, sink);
     }
@@ -48395,9 +48569,10 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
         // matrix. `Builtin::Tag`'s own arm just below reuses the identical
         // function, so the two stay consistent with each other (real yq's
         // own `type` is a plain alias of `tag`).
-        Builtin::Type if S::TAG == EvalTag::Yq => {
-            GenericResult::Owned(OwnedValue::String(yq_type_tag(&value, cursor).into()))
-        }
+        Builtin::Type if S::TAG == EvalTag::Yq => match yq_type_tag_read(&value, cursor) {
+            Ok(tag) => GenericResult::Owned(OwnedValue::String(tag.into())),
+            Err(error) => GenericResult::Error(error),
+        },
         Builtin::Type => {
             // #3035: a malformed keyword token (`nullx`, `truex`,
             // `falsey`, or a truncated `nul`/`tru`/`fals`) decodes to
@@ -48425,9 +48600,10 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
         // fallback below, which reindexes to JSON and loses cursor/tag
         // info entirely) is what left `tag` wrong for a custom `!mytag` in
         // the first place. See `yq_type_tag`'s own doc comment.
-        Builtin::Tag => {
-            GenericResult::Owned(OwnedValue::String(yq_type_tag(&value, cursor).into()))
-        }
+        Builtin::Tag => match yq_type_tag_read(&value, cursor) {
+            Ok(tag) => GenericResult::Owned(OwnedValue::String(tag.into())),
+            Err(error) => GenericResult::Error(error),
+        },
 
         Builtin::Length => {
             if cursor_is_null(&value, cursor.as_ref()) {
@@ -64851,6 +65027,49 @@ mod tests {
         assert_eq!(
             try_fused_slice_read::<YqSemantics, _>(slice, read, root.value(), Some(root)),
             Some(OwnedValue::Int(3))
+        );
+    }
+
+    /// #8515: the stages [`is_mid_pipe_slice_stage`] asks the fused read about past a pipe's head
+    /// are the slices of the input the fused read answers at the head, under at most one `?`;
+    /// under two, the mid-pipe gate asks and the fused read declines. A stage that is no slice is
+    /// not asked.
+    #[test]
+    fn mid_pipe_slice_stage_agrees_with_the_head_gates_8515() {
+        let json = b"[10,20,30]";
+        let index = JsonIndex::build(json);
+        let root = index.root(json);
+        for (src, mid, head) in [
+            (".[1:]", true, true),
+            (".[1:]?", true, true),
+            (".[length - 2:]", true, true),
+            (".[length - 2:]?", true, true),
+            (".a", false, false),
+            (".[1]", false, false),
+        ] {
+            let stage = crate::jq::parse_with_mode(src, crate::jq::ParserMode::Yq).unwrap();
+            assert_eq!(is_mid_pipe_slice_stage(&stage), mid, "{src}");
+            if mid {
+                let pair = [stage.clone(), Expr::index(0)];
+                let read =
+                    fused_slice_pipe_head_result::<YqSemantics, _>(&pair, root.value(), Some(root));
+                assert_eq!(read.is_some(), head, "{src}");
+            }
+        }
+        // Under two `?`s the mid-pipe gate asks, as `is_yq_bound_slice_stage` does, and the fused
+        // read, which looks through one, declines.
+        let slice = Expr::Slice {
+            start: Some(1),
+            end: None,
+            start_key: None,
+            end_key: None,
+        };
+        let twice = slice.optional().optional();
+        assert!(is_mid_pipe_slice_stage(&twice));
+        let pair = [twice, Expr::index(0)];
+        assert!(
+            fused_slice_pipe_head_result::<YqSemantics, _>(&pair, root.value(), Some(root))
+                .is_none()
         );
     }
 

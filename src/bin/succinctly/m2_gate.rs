@@ -204,13 +204,34 @@ fn streams(expr: &Expr, yq: bool) -> bool {
 
 /// Whether every stage of a pipe streams. A stage that ends in a slice streams when `.[]` follows
 /// it (#8444): `.a[1:] | .[]` and `.a[1:][]` answer the slice's element nodes as live cursors
-/// (`fused_slice_iterate_head` in `eval_generic.rs`), the shape `.a | .[]` streams. A slice that
-/// is the whole query is [`is_slice_of_nodes`]'s; inside a pipe it stays on the DOM path.
+/// (`fused_slice_iterate_head` in `eval_generic.rs`), the shape `.a | .[]` streams. So does one an
+/// index read follows (#8515, [`reads_one_element`]): `.a[1:] | .[0]`, `.a[1:][0]` and
+/// `.a[1:] | .[$i]` answer the element's node (`try_fused_slice_read_node`), the shape `.a[1]`
+/// streams, and the DOM path copied it with its comment tree. A read the fused read declines
+/// answers `null` or raises: the slice of an alias, a scalar or `null`, an index before the slice.
+/// A slice that is the whole query is [`is_slice_of_nodes`]'s; inside a pipe before any other
+/// stage it stays on the DOM path.
 fn pipe_streams_each_stage(exprs: &[Expr], yq: bool) -> bool {
     exprs.iter().enumerate().all(|(i, stage)| {
         streams(stage, yq)
-            || (yq && matches!(exprs.get(i + 1), Some(Expr::Iterate)) && slice_iterate_fuses(stage))
+            || (yq && exprs.get(i + 1).is_some_and(reads_one_element) && slice_iterate_fuses(stage))
     })
+}
+
+/// Whether `next`, the stage after a slice, reads the slice's elements as nodes when the slice
+/// fuses: `.[]` (#8444), or an index read (#8515) -- `.[k]`, `.[k]?`, `.[$k]` and a chain that
+/// starts with one (`.[0].id`). A computed key is taken only when it reads no input, as the fused
+/// read takes it (`fusable_slice_closed_index`): `.[.k]` keeps the DOM path.
+fn reads_one_element(next: &Expr) -> bool {
+    match next {
+        Expr::Iterate | Expr::Index { key: None, .. } => true,
+        Expr::IndexExpr { target, key } => {
+            matches!(**target, Expr::Identity) && succinctly::jq::path_mode::is_input_free(key)
+        }
+        Expr::Optional(inner) => matches!(**inner, Expr::Index { key: None, .. }),
+        Expr::Pipe(chain) => matches!(chain.first(), Some(Expr::Index { key: None, .. })),
+        _ => false,
+    }
 }
 
 /// Whether `expr` is a slice alone that yq answers as the sequence of the element nodes it covers
@@ -598,10 +619,47 @@ mod tests {
             ".a[1:]",
             ".a[1:] | .b",
             ".a[1:] | length",
-            ".a[1:] | .[0]",
             "(.a[1:] | .[]) + 1",
             // `.[]?` is `Optional(Iterate)`, which the fused iterate does not take.
             ".a[1:][]?",
+        ] {
+            assert!(!can_use_m2_streaming_yq(&parse(f)), "{f}");
+        }
+    }
+
+    /// #8515: yq streams a slice an index read follows, as it streams `.a[1]`: the fused read
+    /// answers the element's node. jq's gate is unchanged, and a stage after the slice that reads
+    /// no element keeps the DOM path.
+    #[test]
+    fn test_slice_then_index_streams_in_yq_only_8515() {
+        let parse = |f: &str| {
+            succinctly::jq::parse_program_with_mode_and_extensions(
+                f,
+                succinctly::jq::ParserMode::Yq,
+                false,
+            )
+            .expect("parses")
+            .expr
+        };
+        for f in [
+            ".a[1:] | .[0]",
+            ".a[1:][0]",
+            ".a | .[1:] | .[0]",
+            ".a[1:] | .[-1]",
+            ".a[1:] | .[0]?",
+            ".a[1:] | .[0].b",
+            ".a[1:] | .[1 + 1]",
+        ] {
+            let expr = parse(f);
+            assert!(can_use_m2_streaming_yq(&expr), "{f}: {expr:?}");
+            assert!(!can_use_m2_streaming(&expr), "{f}: jq's gate is unchanged");
+        }
+        // `.[.k]` reads the input for its key, which the fused read declines.
+        for f in [
+            ".a[1:] | .b",
+            ".a[1:] | .[0:1]",
+            "(.a[1:] | .[0]) + 1",
+            ".a[1:] | .[.k]",
         ] {
             assert!(!can_use_m2_streaming_yq(&parse(f)), "{f}");
         }

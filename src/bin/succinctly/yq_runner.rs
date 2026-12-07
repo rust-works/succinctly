@@ -7673,21 +7673,25 @@ fn copy_alias_marks(src: &CommentTree, dst: &mut CommentTree) {
 /// answer for an operand that is already a static read, for a construction (`[.b]`, a node of its
 /// own), for several results or several paths, and for a path that does not hold the value the
 /// operand evaluates to.
-fn resolve_computed_assign_value(expr: &Expr, root: &OwnedValue) -> Option<Expr> {
+fn resolve_computed_assign_value(
+    expr: &Expr,
+    root: &OwnedValue,
+    tree: &CommentTree,
+) -> Option<Expr> {
     match expr {
         Expr::Assign { path, value } => {
             if static_nav_steps(value).is_some() || !may_name_a_node(value) {
                 return None;
             }
-            let read = static_read_of(value, root)?;
+            let read = static_read_of(value, root, tree)?;
             Some(Expr::Assign {
                 path: path.clone(),
                 value: Box::new(read),
             })
         }
-        Expr::Paren(inner) => resolve_computed_assign_value(inner, root).map(Expr::paren),
+        Expr::Paren(inner) => resolve_computed_assign_value(inner, root, tree).map(Expr::paren),
         Expr::Pipe(stages) => {
-            let resolved = resolve_computed_assign_value(stages.first()?, root)?;
+            let resolved = resolve_computed_assign_value(stages.first()?, root, tree)?;
             let mut stages = stages.to_vec();
             stages[0] = resolved;
             Some(Expr::pipe(stages))
@@ -7712,14 +7716,105 @@ fn may_name_a_node(value: &Expr) -> bool {
     }
 }
 
-/// The static navigation to the one node `value_expr` evaluates to over `root`, or `None`.
-fn static_read_of(value_expr: &Expr, root: &OwnedValue) -> Option<Expr> {
+/// `path` with each slice component and the index after it folded into the index of the element
+/// they name (#8515): `path(.a[1:] | .[0])` is jq's `["a", {"start": 1, "end": null}, 0]`, and yq's
+/// slice is a sequence of the original element nodes, so the element read is the node `.a[1]`,
+/// which [`static_read_of`] copies as it copies `.c = .a[1]`. A slice of a slice narrows the
+/// window it reads from. `None` when the path holds no slice, and when a slice is not followed by
+/// an index that lands inside it (an index past the slice reads no node; a slice at the end of the
+/// path is a new sequence, not a node), a bound is not an integer, or the slice is not of a sequence.
+///
+/// `None` too for a slice of an alias, which `tree` marks: yq slices the alias node's own content,
+/// which is empty, so the read names no node, where `root` has the alias expanded into its anchor's
+/// sequence and would name one of the anchor's elements.
+fn path_through_slices(
+    path: &OwnedValue,
+    root: &OwnedValue,
+    tree: &CommentTree,
+) -> Option<OwnedValue> {
+    let OwnedValue::Array(steps) = path else {
+        return None; // patchcov: coverage tolerate-line reason="unreachable: `path` is the raw output of `path(..)`, always an array (see `meta_path_from_value`)"
+    };
+    if !steps
+        .iter()
+        .any(|step| matches!(step, OwnedValue::Object(_)))
+    {
+        return None;
+    }
+    let int = |v: &OwnedValue| match v {
+        OwnedValue::Int(i) | OwnedValue::NumberLiteral(NumberRepr::Int(i), _) => Some(*i),
+        _ => None,
+    };
+    let mut out: Vec<OwnedValue> = Vec::with_capacity(steps.len());
+    let mut window: Option<std::ops::Range<usize>> = None;
+    for step in steps {
+        if let OwnedValue::Object(bounds) = step {
+            let within = match window.take() {
+                Some(window) => window,
+                None => {
+                    let at = meta_path_from_value(
+                        &OwnedValue::Array(out.iter().cloned().collect()),
+                        root,
+                    )?;
+                    let OwnedValue::Array(items) = owned_value_at(root, &at)? else {
+                        return None;
+                    };
+                    let steps: Vec<TreeStep<'_>> = at
+                        .iter()
+                        .map(|step| match step {
+                            MetaPathStep::Key(key) => TreeStep::Key(key.as_str()),
+                            MetaPathStep::Index(i) => TreeStep::Index(*i),
+                        })
+                        .collect();
+                    if comment_tree_at_path(tree, &steps)
+                        .map_or(true, |node| node.alias_name().is_some())
+                    {
+                        return None;
+                    }
+                    0..items.len()
+                }
+            };
+            let bound = |name: &str| match bounds.get(name) {
+                Some(OwnedValue::Null) => Some(None),
+                Some(v) => int(v).map(Some),
+                None => None,
+            };
+            let range = jq::literal_slice_range(bound("start")?, bound("end")?, within.len());
+            window = Some(within.start + range.start..within.start + range.end);
+            continue;
+        }
+        match window.take() {
+            None => out.push(step.clone()),
+            Some(window) => {
+                let k = int(step)?;
+                let position = if k >= 0 {
+                    usize::try_from(k).ok().filter(|&k| k < window.len())?
+                } else {
+                    window
+                        .len()
+                        .checked_sub(usize::try_from(k.unsigned_abs()).ok()?)?
+                };
+                out.push(OwnedValue::Int(
+                    i64::try_from(window.start + position).ok()?,
+                ));
+            }
+        }
+    }
+    window
+        .is_none()
+        .then(|| OwnedValue::Array(out.into_iter().collect()))
+}
+
+/// The static navigation to the one node `value_expr` evaluates to over `root`, or `None`. `tree` is
+/// `root`'s comment tree, which still marks the aliases `root` has expanded.
+fn static_read_of(value_expr: &Expr, root: &OwnedValue, tree: &CommentTree) -> Option<Expr> {
     let asked = Expr::Builtin(Builtin::Path(Box::new(value_expr.clone())));
     let paths = evaluate_input_quiet(root, &asked)?;
     let [path] = paths.as_slice() else {
         return None;
     };
-    let steps = meta_path_from_value(path, root)?;
+    let folded = path_through_slices(path, root, tree);
+    let steps = meta_path_from_value(folded.as_ref().unwrap_or(path), root)?;
     if steps.is_empty() {
         return None;
     }
@@ -12731,7 +12826,9 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // is resolved: a later one reads what an earlier one wrote.
     let resolved_value = presentation_sync_ctx
         .as_ref()
-        .and_then(|(pristine_value, _)| resolve_computed_assign_value(expr, pristine_value));
+        .and_then(|(pristine_value, pristine)| {
+            resolve_computed_assign_value(expr, pristine_value, pristine)
+        });
     let pass_expr = resolved_value.as_ref().unwrap_or(expr);
     // Copy the source's trailing comment and flow style through a plain assignment from a static
     // read (#5249). It comes before the alias pass below and carries no anchor mark of its own,
@@ -17073,11 +17170,11 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                         } else {
                             $doc_streamed
                         };
-                        // A comma that failed in a branch prints the diagnostic and nothing else, not even a
-                        // document separator ahead of it (#5283); one expression keeps its own rule.
-                        let produces_output = result.produces_output()
-                            && !((is_m2_streamable_comma || streams_nodes)
-                                && result.is_failure());
+                        // A result that fails prints the diagnostic and nothing else, not even a document
+                        // separator ahead of it: a comma's failed branch (#5283), and a document whose one
+                        // result raises, where yq stops the run with no `---` after the last document it
+                        // printed (#8522).
+                        let produces_output = result.produces_output() && !result.is_failure();
                         doc_has_output |= produces_output;
                         // `produces_output` is an exhaustive match on
                         // `GenericResult`, not a hand-maintained exclusion
