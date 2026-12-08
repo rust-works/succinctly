@@ -14152,8 +14152,6 @@ fn hand_on_seq_pipe_tail(args: &JqCommand) -> bool {
     };
     crate::cli::jq_seq_reader::seed_token_byte(tail.token_byte);
     crate::cli::jq_seq_reader::seed_line_base(tail.line_base);
-    // #7260: a file read to its end that held no RS is handed on as no bytes and where it ended.
-    HANDED_ON_NO_RS_END.with(|end| end.set(tail.no_rs_end));
     let stream = tail.stream;
     let named = get_input_files(args);
     if let [path] = named.as_slice() {
@@ -19010,11 +19008,6 @@ fn walked_seq_sources(
             || (files.is_empty() && PROGRAM_HALTS.with(std::cell::Cell::get)))
         || lazy_route_forced_off()
         || window::whole_file_forced()
-        // #7889: a file with no RS that the windowed route scanned to its end is handed on as no
-        // bytes and the place it ended (`HANDED_ON_NO_RS_END`), which only the route that reads the
-        // stream whole answers (`seq_no_rs_byte_position`): a walk of the empty stream would name
-        // line 1, column 0.
-        || HANDED_ON_NO_RS_END.with(|end| end.get().is_some())
     {
         return None;
     }
@@ -21235,12 +21228,6 @@ fn seq_no_rs_byte_warning(raw_bytes: &[(Option<usize>, Vec<u8>)]) -> Option<Stri
 /// there is no source at all. [`seq_no_rs_byte_warning`] words it as the warning a non-`-n` run
 /// prints; `-n` with `input`/`inputs` raises it as an error instead (#5636).
 fn seq_no_rs_byte_position(raw_bytes: &[(Option<usize>, Vec<u8>)]) -> Option<(usize, usize)> {
-    // #7260: a `--seq` file the windowed route read to its end without holding it, and found no RS
-    // jq sees in, is handed on as an empty stream with the position its scan found.
-    if let Some(position) = HANDED_ON_NO_RS_END.with(std::cell::Cell::take) {
-        debug_assert!(raw_bytes.iter().all(|(_, raw)| raw.is_empty()));
-        return Some(position);
-    }
     if raw_bytes.is_empty() {
         return None;
     }
@@ -21254,14 +21241,6 @@ fn seq_no_rs_byte_position(raw_bytes: &[(Option<usize>, Vec<u8>)]) -> Option<(us
         scan.feed(raw, true)?;
     }
     Some(scan.position())
-}
-
-thread_local! {
-    /// The position [`seq_no_rs_byte_position`] answers for the next stream it is asked about: one
-    /// the windowed `--seq` route scanned to its end without holding it, and found no RS in, which it
-    /// hands on as no bytes (#7260, `window::WindowedFile::hand_on_seq_tail`).
-    static HANDED_ON_NO_RS_END: std::cell::Cell<Option<(usize, usize)>> =
-        const { std::cell::Cell::new(None) };
 }
 
 /// Validate that the DSV delimiter is acceptable.
