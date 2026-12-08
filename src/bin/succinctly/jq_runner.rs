@@ -15818,12 +15818,16 @@ fn read_json_tail(
     let mut past_fault = false;
     loop {
         let mut segment = &raw[offset..];
-        // #7470, #7611: past a fault, only through the next fault. The parse below names the
-        // fault with jq's parser model over these same bytes, which a `lossy` text does not hold
-        // (the model reads the bytes jq read), so that one is read whole.
-        if past_fault && cx.lossy.is_none() {
+        // #7470, #7611, #8399: past a fault, only through the next fault. Cutting `segment` (the
+        // substituted UTF-8 text) bounds the prefix parse and splitter on `lossy` texts too, where
+        // a trailing cut UTF-8 sequence otherwise left every resumed read walking to EOF; `read`
+        // below still hands jq's parser model the original bytes from `offset` (stopping at its own
+        // first fault), so the fault message and column remain jq's.
+        if past_fault {
             segment = &segment[..fault_cut(segment.as_bytes(), cx.stream)];
         }
+        #[cfg(test)]
+        READ_JSON_TAIL_SEGMENT_BYTES.with(|n| n.set(n.get() + segment.len()));
         let seg_pos = (!cx.stream).then(|| {
             place = (
                 offset,
@@ -16364,6 +16368,8 @@ thread_local! {
     /// Test-only: how many faults in a source with no file after it jq's reader model declined, leaving
     /// them to the eager reader ([`lazy_scan_on`]; a lone stream's are not counted).
     static LAST_SOURCE_DECLINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Test-only: total bytes of `segment` passed to the prefix parse and splitter in [`read_json_tail`] (#8399).
+    static READ_JSON_TAIL_SEGMENT_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// How much of a file [`check_file_text`] reads at a time.
@@ -35001,6 +35007,67 @@ mod tests {
             "{out:?}"
         );
         assert!(!sink.hit());
+    }
+
+    /// #8399: a lossy text (such as many parse faults ending in a cut UTF-8 sequence) still cuts
+    /// each resumed segment at the next fault in [`read_json_tail`], so total bytes scanned across
+    /// all segments stay linear in the text length rather than quadratic in the number of faults.
+    #[test]
+    fn read_json_tail_cuts_lossy_segments_past_a_fault_8399() {
+        let faults_count = 4_000;
+        let mut original = Vec::with_capacity(faults_count * 3 + 2);
+        for _ in 0..faults_count {
+            original.extend_from_slice(b"\x1e0\n");
+        }
+        original.extend_from_slice(b"\xe2\x82");
+
+        let (raw, edits) =
+            succinctly::jq::utf8_document::substitute_invalid_utf8_jq_document_mapped(&original);
+        let lossy = LossySource::new(original, edits);
+        let cx = TailContext {
+            stream: false,
+            file_start: (1, 0),
+            src: 0,
+            seam: &Seam::NONE,
+            lossy: Some(&lossy),
+            ends_stream: true,
+            lines_before: 0,
+            stop_at_fault: false,
+        };
+        let (mut values, mut ends, mut errors) = (Vec::new(), Vec::new(), Vec::new());
+        let mut first_fault = None;
+
+        READ_JSON_TAIL_SEGMENT_BYTES.with(|n| n.set(0));
+        read_json_tail(
+            &raw,
+            0,
+            &cx,
+            &mut values,
+            &mut ends,
+            &mut errors,
+            &mut first_fault,
+        )
+        .expect("read_json_tail succeeds");
+        let scanned = READ_JSON_TAIL_SEGMENT_BYTES.with(std::cell::Cell::get);
+
+        assert_eq!(values.len(), 0);
+        assert_eq!(errors.len(), faults_count + 1);
+        assert_eq!(
+            errors[0].1.error.message,
+            "Invalid numeric literal at line 2, column 0"
+        );
+        assert_eq!(
+            errors[1].1.error.message,
+            "Invalid numeric literal at line 3, column 0"
+        );
+        // Iteration 0 sees the full text once; each subsequent iteration sees only its 3-byte fault
+        // segment, so total segment bytes are ~2 * raw.len() (quadratic would be ~24 MB here).
+        let len = raw.len();
+        let bound = 3 * len;
+        assert!(
+            scanned <= bound,
+            "expected <= {bound} segment bytes, got {scanned} for raw.len() = {len}"
+        );
     }
 }
 
