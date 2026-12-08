@@ -21778,10 +21778,9 @@ fn evaluate_input_streaming_via(
     // What `OwnedRoute::WhereAnswered` did (#6620).
     let outcome = std::cell::Cell::new(DoorOutcome::NotAsked);
     // Hands one answer to the writer: `None` is nothing to write (genuinely no value, or a failure
-    // this call already reported to `sink`, the same "report and keep going" contract the eager
-    // path's own arms followed, #355). No depth gate: this runner writes under jq's conventions, whose
-    // writers print what lies past jq's print depth as `<skipped: too deep>`, so a value built past
-    // the tree ceiling is printed as jq prints it and never refused here (#5554).
+    // or halt the caller stops the generator on). No depth gate: this runner writes under jq's
+    // conventions, whose writers print what lies past jq's print depth as `<skipped: too deep>`, so
+    // a value built past the tree ceiling is printed as jq prints it and never refused here (#5554).
     let mut deliver = |sink: &mut ErrorSink, item: Option<OwnedValue>| -> bool {
         match item {
             None => true,
@@ -21855,8 +21854,13 @@ fn evaluate_input_streaming_via(
             expr,
             cursor,
             &mut |result| {
+                // Mirror `evaluate_bytes_streaming`: a conversion failure (#5785) or `halt`/
+                // `halt_error` (#8534) inside a lazy item stops the generator once any value
+                // produced before it is delivered, without counting what `on_value` reports.
+                let reports_before = sink.report_count();
                 let item = materialize_stream_item(result, sink, at);
-                deliver(sink, item)
+                let stopped = sink.report_count() != reports_before || sink.halted().is_some();
+                deliver(sink, item) && !stopped
             },
         )
     }));
@@ -22426,13 +22430,14 @@ fn evaluate_bytes_streaming<'a>(
         expr,
         cursor,
         &mut |result| {
-            // A failure of the result itself ends the generator once what converted before it is
-            // written: jq abandons the input at its first uncaught error (#5785). The conversion
-            // reports it to `sink`, so the count moving across that call is the signal; what
-            // `on_value` reports afterwards is not.
+            // A failure or halt of the result itself ends the generator once what converted before
+            // it is written: jq abandons the input at its first uncaught error (#5785) and halts
+            // immediately on `halt`/`halt_error` (#8534). Conversion errors bump `report_count`
+            // and `halt`/`halt_error` sets `sink.halted()`, so checking both across that call is
+            // the signal; what `on_value` reports afterwards is not.
             let reports_before = sink.report_count();
             let values = generic_result_to_jq_values(result, cursor, at, sink);
-            let failed = sink.report_count() != reports_before;
+            let stopped = sink.report_count() != reports_before || sink.halted().is_some();
             for value in values {
                 match on_value(sink, value) {
                     Ok(true) => {}
@@ -22443,7 +22448,7 @@ fn evaluate_bytes_streaming<'a>(
                     }
                 }
             }
-            !failed
+            !stopped
         },
     );
     // Reported *before* any write error is surfaced, for the reason

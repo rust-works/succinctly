@@ -78,6 +78,15 @@ fn run_jq_shipped_reports_failing_map_and_lazy_escapes_8365() -> Result<()> {
             0,
         ),
         ("-c", "map(halt)", Some("[1]"), "", "", 0),
+        // A halt inside a lazy `map` stops later comma arms (`99` is never emitted), matching jq 1.7.1 (#8534).
+        (
+            "-c",
+            "42, map(if . == 2 then halt_error(3) else . end), 99",
+            Some("[1,2]"),
+            "42\n",
+            "2\n",
+            3,
+        ),
     ];
 
     for (flag, program, input, stdout, stderr, exit) in cases {
@@ -88,14 +97,5 @@ fn run_jq_shipped_reports_failing_map_and_lazy_escapes_8365() -> Result<()> {
         let cli = run_jq_full(&args, input)?;
         assert_eq!(cli, want, "run_jq_full: {args:?} on {input:?}");
     }
-
-    // A halt inside a lazy `map` stops later comma arms (`99` is never emitted), matching jq 1.7.1.
-    assert_eq!(
-        run_jq_shipped(
-            &["-c", "42, map(if . == 2 then halt_error(3) else . end), 99"],
-            Some("[1,2]"),
-        )?,
-        ("42\n".to_string(), "2\n".to_string(), 3),
-    );
     Ok(())
 }
