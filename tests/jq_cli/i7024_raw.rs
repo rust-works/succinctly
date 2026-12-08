@@ -4,6 +4,9 @@
 //! the same bytes read whole: the pipe named as `/dev/stdin`, which the windowed routes decline (it names
 //! a descriptor the run already holds), so stdout, stderr (with that name read as `<stdin>`) and the exit
 //! status are the whole-file route's.
+//!
+//! In a debug build the streams are a sixteenth of the size and the binary's window is 64 KiB
+//! (`small_window`, #7376); a release build runs the same rows over the shipped window.
 
 #![cfg(unix)]
 
@@ -12,10 +15,10 @@ use std::process::{Command, Stdio};
 
 use anyhow::Result;
 
-use crate::fifo_feed::spawn_jq_deadline;
+use crate::small_window::{self, scaled, spawn_jq as spawn_jq_deadline, WINDOW};
 
-const LINES: usize = 60_000;
-const MIN: usize = 4 * 1024 * 1024;
+const LINES: usize = scaled(60_000);
+const MIN: usize = small_window::MIN_BYTES;
 
 fn lines(count: usize) -> Vec<String> {
     (0..count)
@@ -85,12 +88,14 @@ fn same_on_file(
     let mut file = tempfile::tempfile()?;
     file.write_all(bytes)?;
     file.seek(SeekFrom::Start(offset as u64))?;
-    let output = Command::new(env!("CARGO_BIN_EXE_succinctly"))
-        .arg("jq")
-        .args(args)
-        .env("LC_ALL", "C")
-        .stdin(Stdio::from(file.try_clone()?))
-        .output()?;
+    let output = small_window::apply(
+        Command::new(env!("CARGO_BIN_EXE_succinctly"))
+            .arg("jq")
+            .args(args)
+            .env("LC_ALL", "C")
+            .stdin(Stdio::from(file.try_clone()?)),
+    )
+    .output()?;
     let got = (
         String::from_utf8_lossy(&output.stdout).into_owned(),
         String::from_utf8_lossy(&output.stderr).into_owned(),
@@ -105,36 +110,43 @@ fn same_on_file(
     Ok((got, file.stream_position()?))
 }
 
-const ROWS: [&[&str]; 7] = [
-    &["-R", "."],
-    &["-R", "select(endswith(\"9}\")) | length"],
-    &["-nR", "[inputs] | length"],
-    &["-nR", "first(inputs)"],
-    &["-nR", "input, input | .[0:12]"],
-    &["-R", "-e", "select(startswith(\"{\\\"id\\\":59999,\"))"],
-    &["-rR", "select(test(\"user 4[0-9]{4}\\\"\")) | .[0:20]"],
-];
+fn rows() -> Vec<Vec<String>> {
+    vec![
+        vec!["-R".into(), ".".into()],
+        vec!["-R".into(), "select(endswith(\"9}\")) | length".into()],
+        vec!["-nR".into(), "[inputs] | length".into()],
+        vec!["-nR".into(), "first(inputs)".into()],
+        vec!["-nR".into(), "input, input | .[0:12]".into()],
+        vec![
+            "-R".into(),
+            "-e".into(),
+            format!("select(startswith(\"{{\\\"id\\\":{},\"))", LINES - 1),
+        ],
+        vec![
+            "-rR".into(),
+            "select(test(\"user [0-9]*50\\\"\")) | .[0:20]".into(),
+        ],
+    ]
+}
 
 #[test]
 fn raw_lines_on_a_pipe_read_as_the_whole_stream_does_7024() -> Result<()> {
     let clean = join(&lines(LINES));
-    assert!(clean.len() > MIN + 1024 * 1024);
-    for args in ROWS {
-        let (out, err, status) = same_on_pipe(args, &clean)?;
+    assert!(clean.len() > MIN + WINDOW);
+    for row in rows() {
+        let args: Vec<&str> = row.iter().map(String::as_str).collect();
+        let (out, err, status) = same_on_pipe(&args, &clean)?;
         assert_eq!((err.as_str(), status), ("", 0), "{args:?}");
         assert!(!out.is_empty(), "{args:?} reads something");
     }
     let (out, _, _) = same_on_pipe(&["-nR", "[inputs] | length"], &clean)?;
     assert_eq!(out, format!("{LINES}\n"));
     // The line a runtime error names.
-    let (_, err, _) = same_on_pipe(
-        &[
-            "-R",
-            "if startswith(\"{\\\"id\\\":30000,\") then error(\"boom\") else empty end",
-        ],
-        &clean,
-    )?;
-    assert_eq!(err, "jq: error (at <stdin>:30001): boom\n");
+    let mid = LINES / 2;
+    let boom =
+        format!("if startswith(\"{{\\\"id\\\":{mid},\") then error(\"boom\") else empty end");
+    let (_, err, _) = same_on_pipe(&["-R", &boom], &clean)?;
+    assert_eq!(err, format!("jq: error (at <stdin>:{}): boom\n", mid + 1));
     // The name a line read from standard input has: jq 1.7.1 answers `"<stdin>"` here, and so does the
     // reference, whose `/dev/stdin` is read back as that name.
     let (out, _, _) = same_on_pipe(&["-nR", "input | input_filename"], &clean)?;
@@ -162,14 +174,14 @@ fn raw_lines_on_a_pipe_keep_every_line_edge_7024() -> Result<()> {
             .collect::<Vec<_>>()
             .join(&b"\r\n"[..]),
     );
-    for near in [100, MIN + 100_000] {
+    for near in [100, MIN + scaled(100_000)] {
         let mut invalid = clean.clone();
         invalid.splice(near..near, *b"\xff\xfe");
         cases.push(invalid);
     }
     cases.push(clean[..clean.len() - 1].to_vec());
     let mut long = clean.clone();
-    long.splice(MIN + 77..MIN + 77, vec![b'x'; 2 * 1024 * 1024]);
+    long.splice(MIN + 77..MIN + 77, vec![b'x'; 2 * WINDOW]);
     cases.push(long);
     let mut longer = vec![b'y'; MIN + 4096];
     longer.push(b'\n');
@@ -184,13 +196,23 @@ fn raw_lines_on_a_pipe_keep_every_line_edge_7024() -> Result<()> {
     Ok(())
 }
 
-/// A pipe under 4 MiB is read whole, as before: the probe hands what it read to that route. One of
-/// exactly 4 MiB and one a byte either side read the same.
+/// A pipe under one window is read whole, as before: the probe hands what it read to that route. One of
+/// exactly the threshold and one a byte either side read the same.
 #[test]
 fn a_short_raw_pipe_and_the_threshold_read_the_same_7024() -> Result<()> {
     let clean = join(&lines(LINES));
     let line_end = |near: usize| clean[..near].iter().rposition(|&b| b == b'\n').unwrap() + 1;
-    for len in [10_000, line_end(MIN), MIN - 1, MIN, MIN + 1] {
+    for len in [
+        scaled(10_000).max(1_000),
+        line_end(WINDOW),
+        WINDOW - 1,
+        WINDOW,
+        WINDOW + 1,
+        line_end(MIN),
+        MIN - 1,
+        MIN,
+        MIN + 1,
+    ] {
         for args in [
             &["-nR", "[inputs] | length"][..],
             &["-R", "select(endswith(\"0}\")) | .[0:9]"],
@@ -206,14 +228,12 @@ fn a_short_raw_pipe_and_the_threshold_read_the_same_7024() -> Result<()> {
 #[test]
 fn a_redirected_file_reads_its_lines_from_its_offset_7024() -> Result<()> {
     let clean = join(&lines(LINES));
-    let line_start = clean[..1_000_000]
-        .iter()
-        .rposition(|&b| b == b'\n')
-        .unwrap()
-        + 1;
+    let line_start = clean[..WINDOW].iter().rposition(|&b| b == b'\n').unwrap() + 1;
+    let all_rows = rows();
     for offset in [0, line_start, line_start + 17] {
-        for args in ROWS {
-            let ((_, err, status), _) = same_on_file(args, &clean, offset)?;
+        for row in &all_rows {
+            let args: Vec<&str> = row.iter().map(String::as_str).collect();
+            let ((_, err, status), _) = same_on_file(&args, &clean, offset)?;
             assert_eq!((err.as_str(), status), ("", 0), "{args:?} at {offset}");
         }
         let (_, left) = same_on_file(&["-nR", "[inputs] | length"], &clean, offset)?;
@@ -255,11 +275,13 @@ fn a_stdin_not_open_for_reading_reads_as_empty_at_every_size_7024() -> Result<()
         stdins.push(("pipe write end", Stdio::from(writer)));
         let mut answers = Vec::new();
         for (name, stdin) in stdins {
-            let output = Command::new(env!("CARGO_BIN_EXE_succinctly"))
-                .arg("jq")
-                .args(args)
-                .stdin(stdin)
-                .output()?;
+            let output = small_window::apply(
+                Command::new(env!("CARGO_BIN_EXE_succinctly"))
+                    .arg("jq")
+                    .args(args)
+                    .stdin(stdin),
+            )
+            .output()?;
             answers.push((
                 name,
                 String::from_utf8_lossy(&output.stdout).into_owned(),

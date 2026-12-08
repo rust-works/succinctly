@@ -5,19 +5,18 @@
 //! keeps the route that walks it whole, and the rows for those pin that the gate does not vouch for
 //! one it should not.
 //!
-//! The files are over 4 MiB (the smallest the route takes); `windowed_seq_file_takes_only_framed_streams_7082`
-//! in `jq_runner.rs` pins which runs take it.
+//! The files are over four windows (4 MiB on the 1 MiB window this file was written for, 256 KiB
+//! on the 64 KiB debug window via `small_window`, #7376; a release build runs the shipped 256 KiB
+//! window); `windowed_seq_file_takes_only_framed_streams_7082` in `jq_runner.rs` pins which runs
+//! take it.
 
 use anyhow::Result;
 
-// On Unix the run is held to `fifo_feed`'s deadline, which `spawn_jq` has not (#7314).
-#[cfg(unix)]
-use crate::fifo_feed::spawn_jq_deadline as spawn_jq;
-#[cfg(not(unix))]
-use crate::spawn_jq;
+use crate::small_window::{self, scaled, spawn_jq};
 
-/// How many records the fixtures have: about 6.8 MiB, well over the 4 MiB the route takes.
-const RECORDS: usize = 60_000;
+/// How many records the fixtures have: about 6.8 MiB on the 1 MiB window, scaled with
+/// `small_window` so every build stays well over four windows.
+const RECORDS: usize = scaled(60_000);
 
 fn record(i: usize) -> String {
     format!(
@@ -44,7 +43,7 @@ fn clean() -> Vec<u8> {
 /// The run over `bytes` as a file and as stdin, compared; the file's stdout, stderr and status.
 fn same_as_stdin(bytes: &[u8], args: &[&str]) -> Result<(Vec<u8>, String, Option<i32>)> {
     assert!(
-        bytes.len() > 4 * 1024 * 1024,
+        bytes.len() > small_window::MIN_BYTES,
         "the file must be over the windowed route's minimum"
     );
     let dir = tempfile::tempdir()?;
@@ -68,12 +67,14 @@ fn same_as_stdin(bytes: &[u8], args: &[&str]) -> Result<(Vec<u8>, String, Option
     assert_eq!(file_status, stdin_status, "{args:?}: exit status");
     // The same file redirected onto standard input is the stream too (#7024's shape), read from a
     // duplicate of descriptor 0 by position.
-    let redirected = std::process::Command::new(env!("CARGO_BIN_EXE_succinctly"))
-        .arg("jq")
-        .args(args)
-        .env("LC_ALL", "C")
-        .stdin(std::process::Stdio::from(std::fs::File::open(&path)?))
-        .output()?;
+    let redirected = small_window::apply(
+        std::process::Command::new(env!("CARGO_BIN_EXE_succinctly"))
+            .arg("jq")
+            .args(args)
+            .env("LC_ALL", "C")
+            .stdin(std::process::Stdio::from(std::fs::File::open(&path)?)),
+    )
+    .output()?;
     assert!(
         redirected.stdout == stdin.stdout,
         "{args:?}: stdout differs on a redirected file"
@@ -94,11 +95,15 @@ fn same_as_stdin(bytes: &[u8], args: &[&str]) -> Result<(Vec<u8>, String, Option
 #[test]
 fn a_framed_file_reads_as_its_bytes_on_stdin_do_7082() -> Result<()> {
     let bytes = clean();
+    let mod_id = format!("select(.id % {} == 0) | .id", RECORDS / 8 + 1);
+    let mod_name = format!("select(.id % {} == 0) | .name", RECORDS / 6 + 1);
+    let tail = format!("select(.id > {})", RECORDS - 10);
+    let last = format!("select(.id == {}) | .name", RECORDS - 1);
     for args in [
-        &["--seq", "-c", "select(.id % 7919 == 0) | .id"][..],
-        &["--seq", "-r", "select(.id % 9973 == 0) | .name"],
-        &["--seq", "-c", "select(.id > 59990)"],
-        &["--seq", "-e", "select(.id == 59999) | .name"],
+        &["--seq", "-c", mod_id.as_str()][..],
+        &["--seq", "-r", mod_name.as_str()],
+        &["--seq", "-c", tail.as_str()],
+        &["--seq", "-e", last.as_str()],
         &["--seq", "-c", ".tags | length", "--arg", "x", "1"],
         &["--seq", "."],
     ] {
@@ -133,27 +138,20 @@ fn a_framed_file_reads_as_its_bytes_on_stdin_do_7082() -> Result<()> {
 #[test]
 fn the_line_a_runtime_error_names_is_the_records_7082() -> Result<()> {
     let bytes = clean();
-    let (out, err, status) = same_as_stdin(
-        &bytes,
-        &[
-            "--seq",
-            "-c",
-            "if .id == 30000 then error(\"boom\") else empty end",
-        ],
-    )?;
+    let mid = RECORDS / 2;
+    let boom = format!("if .id == {mid} then error(\"boom\") else empty end");
+    let (out, err, status) = same_as_stdin(&bytes, &["--seq", "-c", &boom])?;
     assert!(out.is_empty(), "the error draws no output");
-    assert_eq!(err, "jq: error (at <stdin>:30001): boom\n");
+    assert_eq!(err, format!("jq: error (at <stdin>:{}): boom\n", mid + 1));
     // (jq 1.7.1 exits 0 here too: the error is not the last thing the run saw.)
     assert_eq!(status, Some(0));
-    let (out, _, _) = same_as_stdin(
-        &bytes,
-        &[
-            "--seq",
-            "-c",
-            "select(.id % 20000 == 7) | input_line_number",
-        ],
-    )?;
-    assert_eq!(out, b"\x1e8\n\x1e20008\n\x1e40008\n");
+    let step = RECORDS / 3;
+    let pick = format!("select(.id % {step} == 7) | input_line_number");
+    let (out, _, _) = same_as_stdin(&bytes, &["--seq", "-c", &pick])?;
+    assert_eq!(
+        out,
+        format!("\x1e8\n\x1e{}\n\x1e{}\n", step + 8, 2 * step + 8).into_bytes()
+    );
     Ok(())
 }
 
@@ -162,7 +160,8 @@ fn the_line_a_runtime_error_names_is_the_records_7082() -> Result<()> {
 #[test]
 fn a_stream_that_is_not_framed_keeps_the_route_that_walks_it_7082() -> Result<()> {
     let records: Vec<String> = (0..RECORDS).map(record).collect();
-    let args = ["--seq", "-c", "select(.id % 20000 == 0) | .id"];
+    let pick = format!("select(.id % {} == 0) | .id", RECORDS / 3);
+    let args = ["--seq", "-c", pick.as_str()];
     let mut cases: Vec<(&str, Vec<u8>)> = Vec::new();
 
     // A record the strict validator turns down, in the middle and at the end.
@@ -200,9 +199,10 @@ fn a_stream_that_is_not_framed_keeps_the_route_that_walks_it_7082() -> Result<()
     bom.extend(clean());
     cases.push(("a BOM", bom));
     let mut invalid = clean();
+    let needle = format!("user {}", RECORDS * 2 / 3).into_bytes();
     let at = invalid
-        .windows(10)
-        .position(|w| w == b"user 40000")
+        .windows(needle.len())
+        .position(|w| w == needle.as_slice())
         .unwrap();
     invalid.insert(at, 0xff);
     cases.push(("invalid UTF-8", invalid));
@@ -219,27 +219,37 @@ fn a_stream_that_is_not_framed_keeps_the_route_that_walks_it_7082() -> Result<()
     Ok(())
 }
 
-/// A record longer than a window, among small ones, is found whole.
+/// A record longer than several windows, among small ones, is found whole.
 #[test]
 fn records_that_span_windows_are_found_whole_7082() -> Result<()> {
-    // One record over a window (1 MiB) long, among small ones.
-    let big = format!(
-        "[{}]",
-        (0..400_000)
-            .map(|n| n.to_string())
-            .collect::<Vec<_>>()
-            .join(",")
+    // One record over nine windows long (so a file reads the rest whole under MAX_READ_WHOLE_WINDOWS
+    // and a pipe grows past four windows, matching the ~2.7 MiB / 256 KiB ratio).
+    let mut big = String::from("[");
+    let mut n = 0usize;
+    let target = 9 * small_window::WINDOW + 4096;
+    while big.len() < target {
+        if n > 0 {
+            big.push(',');
+        }
+        big.push_str(&n.to_string());
+        n += 1;
+    }
+    big.push(']');
+    assert!(
+        big.len() > 9 * small_window::WINDOW,
+        "big record must span more than nine windows"
     );
-    let mut records: Vec<String> = (0..30_000).map(record).collect();
-    records.insert(15_000, big);
+    let count = scaled(30_000);
+    let mut records: Vec<String> = (0..count).map(record).collect();
+    records.insert(count / 2, big);
     let bytes = framed(&records);
+    let pick = format!(
+        "select(type == \"object\" and .id % {} == 0) | .id",
+        count / 3 + 1
+    );
     for args in [
         &["--seq", "-c", "select(type == \"array\") | length"][..],
-        &[
-            "--seq",
-            "-c",
-            "select(type == \"object\" and .id % 10007 == 0) | .id",
-        ],
+        &["--seq", "-c", pick.as_str()],
     ] {
         let (out, err, status) = same_as_stdin(&bytes, args)?;
         assert_eq!((err.as_str(), status), ("", Some(0)), "{args:?}");

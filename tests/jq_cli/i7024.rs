@@ -5,7 +5,10 @@
 //! too since #7024's pipe slice (`i7024_pipe.rs`), so the pipe here is named `/dev/stdin`, which keeps
 //! it on the whole-file route.
 //!
-//! A terminal and a stdin under 4 MiB take the route they always did.
+//! A terminal and a stdin under four windows take the route they always did.
+//!
+//! In a debug build the files are a sixteenth of the size and the binary's window is 64 KiB
+//! (`small_window`, #7376); a release build runs the same rows over the shipped window.
 
 #![cfg(unix)]
 
@@ -14,9 +17,9 @@ use std::process::{Command, Stdio};
 
 use anyhow::Result;
 
-use crate::fifo_feed::spawn_jq_deadline;
+use crate::small_window::{self, scaled, spawn_jq as spawn_jq_deadline};
 
-const LINES: usize = 60_000;
+const LINES: usize = scaled(60_000);
 
 fn lines(count: usize) -> Vec<String> {
     (0..count)
@@ -40,12 +43,14 @@ fn with_stdin_file(args: &[&str], bytes: &[u8], offset: u64) -> Result<(Vec<u8>,
     let mut file = tempfile::tempfile()?;
     file.write_all(bytes)?;
     file.seek(SeekFrom::Start(offset))?;
-    let output = Command::new(env!("CARGO_BIN_EXE_succinctly"))
-        .arg("jq")
-        .args(args)
-        .env("LC_ALL", "C")
-        .stdin(Stdio::from(file))
-        .output()?;
+    let output = small_window::apply(
+        Command::new(env!("CARGO_BIN_EXE_succinctly"))
+            .arg("jq")
+            .args(args)
+            .env("LC_ALL", "C")
+            .stdin(Stdio::from(file)),
+    )
+    .output()?;
     Ok((
         output.stdout,
         output.stderr,
@@ -68,7 +73,7 @@ fn with_stdin_pipe(args: &[&str], bytes: &[u8], offset: usize) -> Result<(Vec<u8
 
 fn same(args: &[&str], bytes: &[u8], offset: usize) -> Result<(String, String, i32)> {
     assert!(
-        bytes.len() - offset > 4 * 1024 * 1024,
+        bytes.len() - offset > small_window::MIN_BYTES,
         "the file must be over the windowed route's minimum"
     );
     let file = with_stdin_file(args, bytes, offset as u64)?;
@@ -95,10 +100,13 @@ fn same(args: &[&str], bytes: &[u8], offset: usize) -> Result<(String, String, i
 #[test]
 fn a_redirected_file_reads_as_a_pipe_does_7024() -> Result<()> {
     let clean = join(&lines(LINES));
+    let mod_id = format!("select(.id % {} == 0) | .id", LINES / 8 + 1);
+    let mod_name = format!("select(.id % {} == 0) | .name", LINES / 6 + 1);
+    let last = format!("select(.id == {}) | .name", LINES - 1);
     for args in [
-        &["-c", "select(.id % 7919 == 0) | .id"][..],
-        &["-r", "select(.id % 9973 == 0) | .name"],
-        &["-e", "select(.id == 59999) | .name"],
+        &["-c", mod_id.as_str()][..],
+        &["-r", mod_name.as_str()],
+        &["-e", last.as_str()],
         &["-c", "select(.id == 3) | [input_filename, .id]"],
     ] {
         let (out, err, status) = same(args, &clean, 0)?;
@@ -106,38 +114,54 @@ fn a_redirected_file_reads_as_a_pipe_does_7024() -> Result<()> {
         assert!(!out.is_empty(), "{args:?} selects something");
     }
     // The line a runtime error names.
-    let (out, err, _) = same(
-        &["-c", "if .id == 30000 then error(\"boom\") else empty end"],
-        &clean,
-        0,
-    )?;
+    let mid = LINES / 2;
+    let boom = format!("if .id == {mid} then error(\"boom\") else empty end");
+    let (out, err, _) = same(&["-c", &boom], &clean, 0)?;
     assert_eq!(
         (out.as_str(), err.as_str()),
-        ("", "jq: error (at <stdin>:30001): boom\n")
+        (
+            "",
+            format!("jq: error (at <stdin>:{}): boom\n", mid + 1).as_str()
+        )
     );
     // A fault, worded from the stream's first bytes read again from the file.
     let mut faulty = lines(LINES);
-    faulty[30_000] = "}".to_string();
-    let (out, err, _) = same(&["-c", "select(.id % 10000 == 0) | .id"], &join(&faulty), 0)?;
-    assert_eq!(out, "0\n10000\n20000\n");
+    faulty[mid] = "}".to_string();
+    let step = LINES / 6;
+    let pick = format!("select(.id % {step} == 0) | .id");
+    let (out, err, _) = same(&["-c", &pick], &join(&faulty), 0)?;
+    assert_eq!(
+        out,
+        (0..mid)
+            .step_by(step)
+            .map(|n| format!("{n}\n"))
+            .collect::<String>()
+    );
     assert_eq!(
         err,
-        "jq: parse error: Unmatched '}' at line 30001, column 1\n"
+        format!(
+            "jq: parse error: Unmatched '}}' at line {}, column 1\n",
+            mid + 1
+        )
     );
     // A BOM, bytes that are not UTF-8, and a document the stream ends inside.
     let mut bom = b"\xef\xbb\xbf".to_vec();
     bom.extend(&clean);
     same(&["-c", "select(.id == 0) | .name"], &bom, 0)?;
+    let two_thirds = LINES * 2 / 3;
     let mut invalid = clean.clone();
+    let needle = format!("user {two_thirds}").into_bytes();
     let at = invalid
-        .windows(10)
-        .position(|w| w == b"user 40000")
+        .windows(needle.len())
+        .position(|w| w == needle.as_slice())
         .unwrap();
     invalid.insert(at, 0xff);
-    same(&["-c", "select(.id == 40000) | .name"], &invalid, 0)?;
+    let pick_invalid = format!("select(.id == {two_thirds}) | .name");
+    same(&["-c", &pick_invalid], &invalid, 0)?;
     let mut cut = clean.clone();
     cut.extend_from_slice(b"{\"id\":1,");
-    same(&["-c", "select(.id == 59999) | .id"], &cut, 0)?;
+    let pick_last = format!("select(.id == {}) | .id", LINES - 1);
+    same(&["-c", &pick_last], &cut, 0)?;
     Ok(())
 }
 
@@ -145,35 +169,34 @@ fn a_redirected_file_reads_as_a_pipe_does_7024() -> Result<()> {
 /// what is left, and a fault's line and column count from there.
 #[test]
 fn a_redirected_file_starts_at_its_offset_7024() -> Result<()> {
+    let at = LINES * 2 / 3;
+    let step = LINES / 3;
     let mut faulty = lines(LINES);
-    faulty[40_000] = "}".to_string();
+    faulty[at] = "}".to_string();
     let bytes = join(&faulty);
     // Offsets at a line start, in the middle of a line and in the middle of a document's string.
     let line_start = bytes
         .iter()
-        .take(1_000_000)
+        .take(scaled(1_000_000))
         .rposition(|&b| b == b'\n')
         .unwrap()
         + 1;
-    // At a line start the stream is whole documents and ends at the stray `}`: line 40001 less the lines before.
-    let (out, err, status) = same(
-        &["-c", "select(.id % 20000 == 0) | .id"],
-        &bytes,
-        line_start,
-    )?;
+    let pick = format!("select(.id % {step} == 0) | .id");
+    // At a line start the stream is whole documents and ends at the stray `}`: line `at + 1` less the lines before.
+    let (out, err, status) = same(&["-c", &pick], &bytes, line_start)?;
     let skipped = bytes[..line_start].iter().filter(|&&b| b == b'\n').count();
-    assert_eq!(out, "20000\n");
+    assert_eq!(out, format!("{step}\n"));
     assert_eq!(
         err,
         format!(
             "jq: parse error: Unmatched '}}' at line {}, column 1\n",
-            40_001 - skipped
+            at + 1 - skipped
         )
     );
     assert_ne!(status, 0);
     // Mid-line and mid-string, the stream starts inside a document: whatever the pipe says, the file says.
     for offset in [line_start + 17, 3] {
-        let (_, err, status) = same(&["-c", "select(.id % 20000 == 0) | .id"], &bytes, offset)?;
+        let (_, err, status) = same(&["-c", &pick], &bytes, offset)?;
         assert_ne!(status, 0, "offset {offset}");
         assert!(!err.is_empty(), "offset {offset}");
     }
@@ -188,11 +211,13 @@ fn a_stdin_that_is_also_stdout_is_read_whole_7024() -> Result<()> {
     let mut file = tempfile::tempfile()?;
     file.write_all(&bytes)?;
     file.seek(SeekFrom::Start(0))?;
-    let output = Command::new(env!("CARGO_BIN_EXE_succinctly"))
-        .args(["jq", "-c", "."])
-        .stdin(Stdio::from(file.try_clone()?))
-        .stdout(Stdio::from(file.try_clone()?))
-        .output()?;
+    let output = small_window::apply(
+        Command::new(env!("CARGO_BIN_EXE_succinctly"))
+            .args(["jq", "-c", "."])
+            .stdin(Stdio::from(file.try_clone()?))
+            .stdout(Stdio::from(file.try_clone()?)),
+    )
+    .output()?;
     assert!(output.status.success(), "{:?}", output.status);
     assert_eq!(String::from_utf8_lossy(&output.stderr), "");
     let (expected, _) = spawn_jq_deadline(&["-c", "."], Some(&bytes))?;

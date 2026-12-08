@@ -4,6 +4,9 @@
 //! reader met them, and the rest of the stream is not held. Every row is checked against the same
 //! bytes read whole (behind a named pipe, which the windowed routes decline, or on a pipe named `-`),
 //! and pinned to jq 1.7.1's own output.
+//!
+//! In a debug build the files are a sixteenth of the size and the binary's window is 64 KiB
+//! (`small_window`, #7376); a release build runs the same rows over the shipped window.
 
 #![cfg(unix)]
 
@@ -13,11 +16,13 @@ use std::process::Command;
 use anyhow::Result;
 
 use crate::fifo_feed::{self, Feed};
+use crate::small_window::{self, scaled};
 
 type Run = (String, String, i32);
 
-/// How many records the fixtures have: about 6.5 MiB, well over the 4 MiB a file needs to be windowed.
-const RECORDS: usize = 60_000;
+/// How many records the fixtures have: about 6.5 MiB on the 1 MiB window, scaled with
+/// `small_window` so every build stays well over four windows.
+const RECORDS: usize = scaled(60_000);
 
 /// A record cut short by the RS of the next one (the benchmark's `json-seq-bad-first` shape).
 const CUT: &str = "\x1e{\"id\":-1,\"name\":\"cut\n";
@@ -75,11 +80,13 @@ fn shown(output: &std::process::Output, operand: Option<&std::path::Path>) -> Ru
 /// `succinctly jq ARGS OPERAND` with stdin null, fed by `feeds` and held to their deadline (#7304).
 fn jq(args: &[&str], operand: &std::path::Path, feeds: &[Feed]) -> Result<Run> {
     let output = fifo_feed::output(
-        Command::new(env!("CARGO_BIN_EXE_succinctly"))
-            .arg("jq")
-            .args(args)
-            .arg(operand)
-            .env("LC_ALL", "C"),
+        small_window::apply(
+            Command::new(env!("CARGO_BIN_EXE_succinctly"))
+                .arg("jq")
+                .args(args)
+                .arg(operand)
+                .env("LC_ALL", "C"),
+        ),
         feeds,
     )?;
     Ok(shown(&output, Some(operand)))
@@ -88,7 +95,10 @@ fn jq(args: &[&str], operand: &std::path::Path, feeds: &[Feed]) -> Result<Run> {
 /// `succinctly jq ARGS FILE` over `bytes` in a named file (the windowed route) and behind a named pipe
 /// (the route that reads it whole): the run, once the two are checked to be one.
 fn named(args: &[&str], bytes: &[u8]) -> Result<Run> {
-    assert!(bytes.len() > 4 * 1024 * 1024, "the file must be windowed");
+    assert!(
+        bytes.len() > small_window::MIN_BYTES,
+        "the file must be windowed"
+    );
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("f.seq");
     std::fs::File::create(&path)?.write_all(bytes)?;
@@ -106,6 +116,7 @@ fn piped(args: &[&str], bytes: &[u8]) -> Result<Run> {
     let run = |dash: bool| -> Result<Run> {
         let mut command = Command::new(env!("CARGO_BIN_EXE_succinctly"));
         command.arg("jq").args(args).env("LC_ALL", "C");
+        small_window::apply(&mut command);
         if dash {
             command.arg("-");
         }
@@ -122,11 +133,12 @@ fn piped(args: &[&str], bytes: &[u8]) -> Result<Run> {
 fn a_seq_stream_whose_first_record_is_cut_reads_every_record_7322() -> Result<()> {
     let stream = format!("{CUT}{}", records(0..RECORDS)).into_bytes();
     let warning = "jq: ignoring parse error: Truncated value at line 2, column 1\n";
+    let last = format!("\x1e{}\n", RECORDS - 1);
     for run in [named, piped] {
         let (out, err, status) = run(&["--seq", "-c", ".id?"], &stream)?;
         assert_eq!((err.as_str(), status), (warning, 0));
         assert_eq!(out.lines().count(), RECORDS);
-        assert!(out.starts_with("\x1e0\n") && out.ends_with("\x1e59999\n"));
+        assert!(out.starts_with("\x1e0\n") && out.ends_with(&last));
         let (out, err, status) = run(ODD, &stream)?;
         assert_eq!((out.as_str(), err.as_str(), status), ("", warning, 0));
     }
@@ -139,19 +151,36 @@ fn a_seq_stream_whose_first_record_is_cut_reads_every_record_7322() -> Result<()
 /// `"bu"` before it, #7525), and the number cut short by an RS is a warning.
 #[test]
 fn a_seq_stream_carries_on_after_stretches_in_its_middle_7322() -> Result<()> {
+    let a = RECORDS / 3;
+    let b = 2 * RECORDS / 3;
     let stream = format!(
         "{}{CUT}{}{MIXED}{}",
-        records(0..20_000),
-        records(20_000..40_000),
-        records(40_000..RECORDS)
+        records(0..a),
+        records(a..b),
+        records(b..RECORDS)
     )
     .into_bytes();
     let warnings = [
-        "jq: ignoring parse error: Truncated value at line 20002, column 1\n",
-        "jq: ignoring parse error: Unmatched '}' at line 40002, column 2 (need RS to resync)\n",
-        "jq: ignoring parse error: Expected another array element at line 40004, column 5 (need RS to resync)\n",
-        "jq: ignoring parse error: Invalid numeric literal at line 40007, column 0 (need RS to resync)\n",
-        "jq: ignoring parse error: Potentially truncated top-level numeric value at line 40007, column 3\n",
+        format!(
+            "jq: ignoring parse error: Truncated value at line {}, column 1\n",
+            a + 2
+        ),
+        format!(
+            "jq: ignoring parse error: Unmatched '}}' at line {}, column 2 (need RS to resync)\n",
+            b + 2
+        ),
+        format!(
+            "jq: ignoring parse error: Expected another array element at line {}, column 5 (need RS to resync)\n",
+            b + 4
+        ),
+        format!(
+            "jq: ignoring parse error: Invalid numeric literal at line {}, column 0 (need RS to resync)\n",
+            b + 7
+        ),
+        format!(
+            "jq: ignoring parse error: Potentially truncated top-level numeric value at line {}, column 3\n",
+            b + 7
+        ),
     ];
     for (run, name) in [(named as fn(_, _) -> _, "<file>"), (piped, "<stdin>")] {
         let (out, err, status) = run(ODD, &stream)?;
@@ -159,19 +188,22 @@ fn a_seq_stream_carries_on_after_stretches_in_its_middle_7322() -> Result<()> {
         assert_eq!((err, status), (warnings.concat(), 0));
         let (out, err, status) = run(NUMBERS, &stream)?;
         let errors = format!(
-            "jq: error (at {name}:40002): n\njq: error (at {name}:40003): n\njq: error (at {name}:40003): n\n"
+            "jq: error (at {name}:{}): n\njq: error (at {name}:{}): n\njq: error (at {name}:{}): n\n",
+            b + 2,
+            b + 3,
+            b + 3
         );
         assert_eq!(
             (out.as_str(), err, status),
             (
                 "",
                 [
-                    warnings[0],
-                    warnings[1],
+                    warnings[0].as_str(),
+                    warnings[1].as_str(),
                     errors.as_str(),
-                    warnings[2],
-                    warnings[3],
-                    warnings[4]
+                    warnings[2].as_str(),
+                    warnings[3].as_str(),
+                    warnings[4].as_str(),
                 ]
                 .concat(),
                 0
@@ -189,38 +221,48 @@ fn a_seq_stream_carries_on_after_stretches_in_its_middle_7322() -> Result<()> {
 /// by the last token ("Invalid numeric literal" after `nan`). jq 1.7.1's output.
 #[test]
 fn a_seq_stream_is_handed_on_after_stretches_it_carried_on_past_7322() -> Result<()> {
+    let a = RECORDS / 2;
+    let b = RECORDS * 3 / 4;
     let stream = format!(
         "{CUT}{}{MIXED}{}{NOT_JSON}{}",
-        records(0..30_000),
-        records(30_000..45_000),
-        records(45_000..RECORDS)
+        records(0..a),
+        records(a..b),
+        records(b..RECORDS)
     )
     .into_bytes();
+    let expected_err = format!(
+        "jq: ignoring parse error: Truncated value at line 2, column 1\n\
+         jq: ignoring parse error: Unmatched '}}' at line {}, column 2 (need RS to resync)\n\
+         jq: ignoring parse error: Expected another array element at line {}, column 5 (need RS to resync)\n\
+         jq: ignoring parse error: Invalid numeric literal at line {}, column 0 (need RS to resync)\n\
+         jq: ignoring parse error: Potentially truncated top-level numeric value at line {}, column 3\n\
+         jq: ignoring parse error: Invalid numeric literal at line {}, column 0 (need RS to resync)\n",
+        a + 2,
+        a + 4,
+        a + 7,
+        a + 7,
+        b + 9
+    );
     for (run, name) in [(named as fn(_, _) -> _, "<file>"), (piped, "<stdin>")] {
         let (out, err, status) = run(ODD, &stream)?;
         assert_eq!(out, "\x1e5\n\x1e1\n\x1e2\n\x1e\"bu\"\n\x1enull\n");
-        assert_eq!(
-            (err.as_str(), status),
-            (
-                "jq: ignoring parse error: Truncated value at line 2, column 1\n\
-                 jq: ignoring parse error: Unmatched '}' at line 30002, column 2 (need RS to resync)\n\
-                 jq: ignoring parse error: Expected another array element at line 30004, column 5 (need RS to resync)\n\
-                 jq: ignoring parse error: Invalid numeric literal at line 30007, column 0 (need RS to resync)\n\
-                 jq: ignoring parse error: Potentially truncated top-level numeric value at line 30007, column 3\n\
-                 jq: ignoring parse error: Invalid numeric literal at line 45009, column 0 (need RS to resync)\n",
-                0
-            )
-        );
+        assert_eq!((err.as_str(), status), (expected_err.as_str(), 0));
         let (_, err, status) = run(NUMBERS, &stream)?;
         assert_eq!(status, 0);
         assert!(
             err.ends_with(&format!(
-                "jq: error (at {name}:30003): n\n\
-                 jq: ignoring parse error: Expected another array element at line 30004, column 5 (need RS to resync)\n\
-                 jq: ignoring parse error: Invalid numeric literal at line 30007, column 0 (need RS to resync)\n\
-                 jq: ignoring parse error: Potentially truncated top-level numeric value at line 30007, column 3\n\
-                 jq: error (at {name}:45007): n\n\
-                 jq: ignoring parse error: Invalid numeric literal at line 45009, column 0 (need RS to resync)\n"
+                "jq: error (at {name}:{}): n\n\
+                 jq: ignoring parse error: Expected another array element at line {}, column 5 (need RS to resync)\n\
+                 jq: ignoring parse error: Invalid numeric literal at line {}, column 0 (need RS to resync)\n\
+                 jq: ignoring parse error: Potentially truncated top-level numeric value at line {}, column 3\n\
+                 jq: error (at {name}:{}): n\n\
+                 jq: ignoring parse error: Invalid numeric literal at line {}, column 0 (need RS to resync)\n",
+                a + 3,
+                a + 4,
+                a + 7,
+                a + 7,
+                b + 7,
+                b + 9
             )),
             "{err}"
         );
@@ -232,7 +274,8 @@ fn a_seq_stream_is_handed_on_after_stretches_it_carried_on_past_7322() -> Result
 /// the stretch's first value leaves the warnings after it unsaid, as in jq 1.7.1.
 #[test]
 fn a_run_that_halts_in_a_stretch_prints_no_later_warning_7322() -> Result<()> {
-    let stream = format!("{}{MIXED}{}", records(0..30_000), records(30_000..RECORDS)).into_bytes();
+    let mid = RECORDS / 2;
+    let stream = format!("{}{MIXED}{}", records(0..mid), records(mid..RECORDS)).into_bytes();
     let (out, err, status) = named(
         &[
             "--seq",
@@ -244,7 +287,11 @@ fn a_run_that_halts_in_a_stretch_prints_no_later_warning_7322() -> Result<()> {
         (out.as_str(), err.as_str(), status),
         (
             "",
-            "jq: ignoring parse error: Unmatched '}' at line 30001, column 2 (need RS to resync)\nstop\n",
+            format!(
+                "jq: ignoring parse error: Unmatched '}}' at line {}, column 2 (need RS to resync)\nstop\n",
+                mid + 1
+            )
+            .as_str(),
             5
         )
     );

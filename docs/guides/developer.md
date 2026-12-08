@@ -205,11 +205,13 @@ the shipped 256 KiB window over a fixture a quarter of that size in `cargo test 
 tests compare the windowed route with the one that reads the input whole, so one that stops
 reaching the route still passes: assert the fixture is at least `small_window::MIN_BYTES`, and
 when converting an existing test compare the lines of `src/bin/succinctly/jq_runner/window.rs` and
-`jq_runner.rs` it executes before and after. Eight files are converted (`i7024_many_files`,
-`i7024_raw_many_files`, `i7164`, `i7197`, `i7262`, `i7266`, `i7277`, `i7279`). The rest are not,
-some on purpose: `i6920`, `i7023`, `i7024`, `i7024_files`, `i7024_pipe`, `i7024_raw`, `i7082`,
-`i7322` and `i7341` among them still run the shipped window in a debug build, so `cargo test` runs
-each route's shipped constants end to end.
+`jq_runner.rs` it executes before and after. Eighteen legacy multi-MiB windowed-route files are
+converted (`i6920`, `i7024`, `i7024_many_files`, `i7024_pipe`, `i7024_raw`, `i7024_raw_files`,
+`i7024_raw_many_files`, `i7082`, `i7164`, `i7197`, `i7218`, `i7221`, `i7262`, `i7266`, `i7277`,
+`i7279`, `i7322`, `i7341`). The rest are not, on purpose: `i7023`, `i7024_files`,
+`i7024_inputs_files`, `i7217`, `i7223`, `i7260_streams`, `i7294`, `i7376`, `i7446`, `i7448`,
+`i7449`, `i7480`, `i7522`, `i7554`, `i7750` and `i7753` among them still run the shipped window in
+a debug build, so `cargo test` runs each route's shipped constants end to end.
 
 The windowed routes' differential fuzz, `scripts/jq-windowed-file-fuzz.py`, needs an oracle that reads the
 input whole however the gates change, so `SUCCINCTLY_DEBUG_JQ_WHOLE_FILE=1` (any non-empty value but `0`) has

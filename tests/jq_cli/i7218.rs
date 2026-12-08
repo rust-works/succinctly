@@ -2,6 +2,9 @@
 //! time when every file is plain `RS value LF` records ending in an LF, and whole otherwise. Every row
 //! is what the same files give when the route declines them (they are handed over as named pipes):
 //! stdout, stderr and the exit status, each file's name made one.
+//!
+//! In a debug build the files are a sixteenth of the size and the binary's window is 64 KiB
+//! (`small_window`, #7376); a release build runs the same rows over the shipped window.
 
 #![cfg(unix)]
 
@@ -11,12 +14,17 @@ use std::process::Command;
 use anyhow::Result;
 
 use crate::fifo_feed::{self, Feed};
+use crate::small_window::{self, scaled};
 
 type Run = (String, String, i32);
 
+/// Records in each of the three files: scaled with `small_window` so every build stays well over
+/// four windows and each file spans more than two windows.
+const EACH: usize = scaled(22_000);
+
 fn records(from: usize, count: usize) -> Vec<u8> {
     (from..from + count)
-        .flat_map(|i| format!("\x1e{{\"id\":{i},\"pad\":\"{}\"}}\n", "x".repeat(90)).into_bytes())
+        .flat_map(|i| format!("\x1e{{\"id\":{i},\"pad\":\"{}\"}}\n", "x".repeat(120)).into_bytes())
         .collect()
 }
 
@@ -37,11 +45,13 @@ fn both(args: &[&str], files: &[Vec<u8>]) -> Result<(Run, Run)> {
     // The pipes, and the deadline the run is held to, are `fifo_feed`'s (#7304).
     let run = |operands: &[std::path::PathBuf], feeds: &[Feed]| -> Result<Run> {
         let output = fifo_feed::output(
-            Command::new(env!("CARGO_BIN_EXE_succinctly"))
-                .arg("jq")
-                .args(args)
-                .args(operands)
-                .env("LC_ALL", "C"),
+            small_window::apply(
+                Command::new(env!("CARGO_BIN_EXE_succinctly"))
+                    .arg("jq")
+                    .args(args)
+                    .args(operands)
+                    .env("LC_ALL", "C"),
+            ),
             feeds,
         )?;
         let name = |bytes: &[u8]| {
@@ -68,10 +78,14 @@ fn same(args: &[&str], files: &[Vec<u8>]) -> Result<Run> {
     Ok(windowed)
 }
 
-/// 4.5 MiB of records in three files, framed.
+/// Over four windows of records in three files (4.5 MiB on the 1 MiB window), framed.
 fn framed() -> Vec<Vec<u8>> {
-    let each = 16_000;
-    (0..3).map(|n| records(n * each, each)).collect()
+    let files: Vec<Vec<u8>> = (0..3).map(|n| records(n * EACH, EACH)).collect();
+    assert!(
+        files.iter().map(Vec::len).sum::<usize>() > small_window::MIN_BYTES + 4096,
+        "the files must be windowed"
+    );
+    files
 }
 
 #[test]

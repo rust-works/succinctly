@@ -3,6 +3,9 @@
 //! the files from the first that is not are handed to the route that reads them whole, which reads them as jq's
 //! reader does after the files before. Every row is what the same files give when the route declines them (they
 //! are handed over as named pipes): stdout, stderr and the exit status, each file's name made one.
+//!
+//! In a debug build the files are a sixteenth of the size and the binary's window is 64 KiB
+//! (`small_window`, #7376); a release build runs the same rows over the shipped window.
 
 #![cfg(unix)]
 
@@ -12,11 +15,18 @@ use std::process::Command;
 use anyhow::Result;
 
 use crate::fifo_feed::{self, Feed};
+use crate::small_window::{self, scaled};
 
 type Run = (String, String, i32);
 
 /// More than the 32 files the run holds open from the start.
 const FILES: usize = 40;
+
+/// Records in each file: scaled with `small_window` so every build stays over four windows, with
+/// one file past the 64 KiB prepass chunk (`PREPASS_CHUNK`) so the tail prepass branch stays covered.
+const EACH: usize = scaled(1_000);
+const BIG_FILE: usize = 20;
+const BIG_EACH: usize = 700;
 
 fn records(from: usize, count: usize) -> Vec<u8> {
     (from..from + count)
@@ -41,11 +51,13 @@ fn both(args: &[&str], files: &[Vec<u8>]) -> Result<(Run, Run)> {
     // The pipes, and the deadline the run is held to, are `fifo_feed`'s (#7304).
     let run = |operands: &[std::path::PathBuf], feeds: &[Feed]| -> Result<Run> {
         let output = fifo_feed::output(
-            Command::new(env!("CARGO_BIN_EXE_succinctly"))
-                .arg("jq")
-                .args(args)
-                .args(operands)
-                .env("LC_ALL", "C"),
+            small_window::apply(
+                Command::new(env!("CARGO_BIN_EXE_succinctly"))
+                    .arg("jq")
+                    .args(args)
+                    .args(operands)
+                    .env("LC_ALL", "C"),
+            ),
             feeds,
         )?;
         let name = |bytes: &[u8]| {
@@ -72,15 +84,32 @@ fn same(name: &str, args: &[&str], files: &[Vec<u8>]) -> Result<Run> {
     Ok(windowed)
 }
 
-/// 4.4 MiB of records in 40 files, framed.
+/// Over four windows of records in 40 files (with file [`BIG_FILE`] past 64 KiB), framed.
 fn framed() -> Vec<Vec<u8>> {
-    let each = 1_000;
-    (0..FILES).map(|n| records(n * each, each)).collect()
+    let mut next_id = 0usize;
+    let files: Vec<Vec<u8>> = (0..FILES)
+        .map(|n| {
+            let count = if n == BIG_FILE { BIG_EACH } else { EACH };
+            let bytes = records(next_id, count);
+            next_id += count;
+            bytes
+        })
+        .collect();
+    assert!(
+        files.iter().map(Vec::len).sum::<usize>() > small_window::MIN_BYTES + 4096,
+        "the files must be windowed"
+    );
+    assert!(
+        files[BIG_FILE].len() > 64 << 10,
+        "one file must exceed the 64 KiB prepass chunk"
+    );
+    files
 }
 
 #[test]
 fn many_framed_seq_files_give_what_the_whole_route_gives_7221() -> Result<()> {
     let files = framed();
+    let total = (FILES - 1) * EACH + BIG_EACH;
     // Programs that leave the run on the route that reads in windows: `input_line_number` takes it to the
     // one that reads the files whole.
     for args in [
@@ -89,7 +118,7 @@ fn many_framed_seq_files_give_what_the_whole_route_gives_7221() -> Result<()> {
     ] {
         let (out, err, code) = same("framed", args, &files)?;
         assert_eq!((err.as_str(), code), ("", 0), "{args:?}");
-        assert_eq!(out.lines().count(), FILES * 1_000, "{args:?}");
+        assert_eq!(out.lines().count(), total, "{args:?}");
     }
     Ok(())
 }
