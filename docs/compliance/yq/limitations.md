@@ -8476,8 +8476,10 @@ So `[.. | alias]` over `a: &x {p: 1}` / `b: *x` / `c: &y 2` is `["", "", "1", "x
 It is yq-mode only: jq has no `alias`, and `succinctly jq alias` is `alias/0 is not defined` as in jq 1.7.1.
 Rows over a plain document, a 25-spelling scalar table, `select(alias != "")` in a read, a write and a `del`, and a two-document stream match yq v4.53.3.
 Where the node is an owned copy rather than a node of the document (the value inside `|=`, `with_entries(.value |= alias)`, a slice, a computed value), the evaluator holds no alias mark and no source spelling.
-There `~` answers `""` where yq answers `~`, an alias node answers the text of its target where yq answers the anchor's name (`.[] |= alias` over `a: &x 5` / `b: *x` is `b: "5"`, yq `b: x`), a number answers its canonical text (`1.50` is `1.5`), and an empty value (`a:`) written through `|=` answers `"null"` where yq answers `""`.
+There `~` answers `""` where yq answers `~`, an alias node answers the text of its target where yq answers the anchor's name (`.[] |= alias` over `a: &x 5` / `b: *x` is `b: "5"`, yq `b: x`), a number answers its canonical text (`1.50` is `1.5`), and an empty node (`a:`, a bare `-`) written through `|=` answers `"null"` where yq answers `""`.
+A plain read of an empty node answers `""` as yq does (#8494); routes that read copies (`sort`, `sort_keys`, `flatten`, `to_entries`, `explode`, `map_values`, `*` merges, `with` and `eval-all` among them) can answer `"null"` for one.
 An absent key and a computed `null` answer `"null"`, as in yq.
+The result of `+` or `-` still reads its left operand's node, so `alias` answers that operand's text (`""` for an empty one) ([#8560](https://github.com/rust-works/succinctly/issues/8560)).
 `-p=json` input prints a number as the source wrote it (`1.50`, `1e3`) where yq prints the canonical form (`1.5`, `1000`).
 `.[] | select(alias != "")` prints the resolved target of an alias node where yq prints `*x`, the read-route alias echo tracked with the alias-mark family (#2505, #5249).
 Under `--jq-extensions`, `path(...)` and `paths(...)` run with no cursor, so they cannot see an alias node (`paths(alias != "")` lists every scalar), as they cannot see an `anchor`; no yq oracle exists for that surface.

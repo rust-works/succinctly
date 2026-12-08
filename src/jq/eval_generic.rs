@@ -48357,7 +48357,7 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
         // (`*name`, whose own value the cursor has resolved away), and for any other scalar its
         // text as written (`1.50`, `0x1F`, `~`, a quoted or block scalar decoded), which is what
         // the operator returns whether or not the node is an alias. A mapping, a sequence and an
-        // empty value have no text.
+        // empty node (`a:`, a bare `-`, `? k`, an empty document) have no text.
         Builtin::Alias => {
             let text = match cursor.and_then(|c| c.alias().map(str::to_string)) {
                 Some(name) => name,
@@ -48370,8 +48370,18 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                     .or_else(|| value.as_i64().map(|n| n.to_string()))
                     .or_else(|| value.as_bool().map(|b| b.to_string()))
                     // An absent key (`.b | alias`) and a computed null are a `null` node, whose
-                    // `Value` is `null`; a cursor on an empty value (`a:`) is the empty string.
-                    .or_else(|| value.is_null().then(|| String::from("null")))
+                    // `Value` is `null`. A cursor on an empty node answers `""`: `a:` as the
+                    // string above, and the nodes with no text at all (a bare `-`, `? k`, an
+                    // empty document, `!!null` alone) here (#8494).
+                    .or_else(|| {
+                        let empty_node = || {
+                            cursor.is_some_and(|c| {
+                                c.plain_scalar_source(&value)
+                                    .is_some_and(|text| text.is_empty())
+                            })
+                        };
+                        (value.is_null() && !empty_node()).then(|| String::from("null"))
+                    })
                     .unwrap_or_default(),
             };
             GenericResult::Owned(OwnedValue::String(text.into()))
