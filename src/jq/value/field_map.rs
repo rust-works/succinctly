@@ -331,6 +331,18 @@ impl<V> FieldMap<V> {
         }
     }
 
+    /// Drop any hash index and return the backing field list for iterative
+    /// teardown (#8129). Leaves the map unindexed even if more than
+    /// [`SMALL_FIELDS`] entries remain, so only call on a map about to be
+    /// emptied and dropped.
+    pub(super) fn teardown_entries_mut(&mut self) -> &mut Vec<Field<V>> {
+        if let Repr::Large(large) = &mut self.0 {
+            let entries = core::mem::take(&mut large.entries);
+            self.0 = Repr::Small(entries);
+        }
+        self.entries_mut()
+    }
+
     /// The hash index, when the map has one (the tests' view of the shape).
     #[cfg(test)]
     fn index(&self) -> Option<&FieldIndex> {

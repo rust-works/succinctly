@@ -2382,8 +2382,26 @@ macro_rules! note_forced_copy {
     };
 }
 
+/// Outcome of one step in iterative container teardown (#8129).
+#[doc(hidden)]
+pub enum TeardownStep<V> {
+    /// No unique container child remains; the container now holds only empty
+    /// or shared storage and can be dropped without recursing.
+    Done,
+    /// `0` is the container's last unique container child; the container now
+    /// holds only empty or shared storage and can be dropped immediately
+    /// before descending into the child (tail call).
+    Tail(V),
+    /// `0` is the next unique container child to descend into, and at least
+    /// one more unique container child remains in the container. If the caller
+    /// passed `Some(parent)`, it was stored in the slot the child just vacated
+    /// without allocating.
+    Descend(V),
+}
+
 /// How a container's `Drop` takes a deeply nested value apart without
-/// recursing once per level (#5782).
+/// recursing once per level (#5782) and without allocating a heap worklist
+/// (#8129).
 ///
 /// [`ArrayOf`] and [`ObjectMapOf`] drop through this trait: a value built
 /// millions of levels deep (`reduce range(10000000) as $i ([]; .[0] = .)`)
@@ -2392,16 +2410,17 @@ macro_rules! note_forced_copy {
 /// so every other instantiation compiles the teardown away.
 ///
 /// Not part of the supported API: `#[doc(hidden)]`, and
-/// [`detach_children`](Self::detach_children) empties the value it is called
-/// on, which is only correct for a value that is about to be dropped.
+/// [`teardown_step`](Self::teardown_step) mutates and empties the value it is
+/// called on, which is only correct for a value that is about to be dropped.
 #[doc(hidden)]
 pub trait Teardown: Sized {
     /// Whether dropping a container of `Self` runs the iterative teardown.
     const ITERATIVE: bool = false;
 
     /// Whether `self` is a container this handle is the last holder of the
-    /// storage of (the map, or a repeated key's side list), so that taking
-    /// it apart moves children out of storage nothing else reads.
+    /// storage of (the array block, the map, or a repeated key's side list),
+    /// so that taking it apart moves children out of storage nothing else
+    /// reads.
     #[inline]
     fn is_unique_container(&self) -> bool {
         false
@@ -2414,23 +2433,22 @@ pub trait Teardown: Sized {
         false
     }
 
-    /// If `self` is a non-empty container, take it out of its parent, leaving
-    /// a scalar behind: a container this handle is the last holder of goes
-    /// onto `work`, any other is dropped on the spot (which only releases one
-    /// handle), so the parent then drops without recursing into either. A
-    /// scalar is left alone for the parent's ordinary drop glue.
+    /// Take one step of iterative teardown on `self`: drop scalars, empty
+    /// containers, and shared handles inline, and return the next unique
+    /// container child to visit. When another unique container child still
+    /// remains in `self`, take `parent` (if `Some`) and store it in the slot
+    /// the returned child just vacated without allocating.
     #[inline]
-    fn detach(&mut self, work: &mut Vec<Self>) {
-        let _ = work;
+    fn teardown_step(&mut self, parent: &mut Option<Self>) -> TeardownStep<Self> {
+        let _ = parent;
+        TeardownStep::Done
     }
 
-    /// [`detach`](Self::detach) every child of `self`, in order: a handle
-    /// released here may leave a later sibling on the same child as its last
-    /// holder. What is left of storage `self` owns alone is then dropped
-    /// (nothing in it recurses), so dropping `self` afterwards does no work.
+    /// Pop the parent link stored in `self` by an earlier
+    /// [`teardown_step`](Self::teardown_step).
     #[inline]
-    fn detach_children(&mut self, work: &mut Vec<Self>) {
-        let _ = work;
+    fn teardown_pop_parent(&mut self) -> Option<Self> {
+        None
     }
 }
 
@@ -2622,20 +2640,42 @@ impl<V: Teardown> ArrayOf<V> {
         inner.get_mut().map(|vec| (vec, start, len))
     }
 
-    /// [`Teardown::detach`] every element, if this handle owns them alone,
-    /// then drop what is left (scalars and empty containers, none of which
-    /// recurses), so the array's own `Drop` finds it empty. Elements outside
-    /// the window are this storage's too, and are taken apart with the rest.
-    fn detach_into(&mut self, work: &mut Vec<V>) {
-        if let Some((mut vec, start, len)) = self.unique_parts() {
-            // Zeroed first: a child's release can run a destructor.
-            *start = 0;
-            *len = 0;
-            for child in vec.iter_mut() {
-                child.detach(work);
+    /// Take one step of iterative teardown (#5782, #8129): drop scalars,
+    /// empty containers, and shared handles inline, and store `parent` in the
+    /// slot just vacated when another unique container child remains (no
+    /// allocation). Elements outside the window are this storage's too, and
+    /// are taken apart with the rest.
+    fn teardown_step(&mut self, parent: &mut Option<V>) -> TeardownStep<V> {
+        let Some((mut vec, start, len)) = self.unique_parts() else {
+            return TeardownStep::Done;
+        };
+        // Zeroed first: a child's release can run a destructor.
+        *start = 0;
+        *len = 0;
+        while let Some(child) = vec.pop() {
+            if !child.is_unique_container() {
+                continue;
             }
-            vec.clear();
+            while vec.last().is_some_and(|v| !v.is_unique_container()) {
+                drop(vec.pop());
+            }
+            if vec.is_empty() {
+                return TeardownStep::Tail(child);
+            }
+            if let Some(prev) = parent.take() {
+                // `vec` just popped `child`, so it has spare capacity for the
+                // parent link without allocating.
+                vec.push(prev);
+            }
+            return TeardownStep::Descend(child);
         }
+        TeardownStep::Done
+    }
+
+    /// Pop the parent link stored in this array by [`teardown_step`](Self::teardown_step).
+    fn teardown_pop_parent(&mut self) -> Option<V> {
+        let (mut vec, _, _) = self.unique_parts()?;
+        vec.pop()
     }
 }
 
@@ -3135,14 +3175,14 @@ impl<V: Teardown + Clone> From<ArrayOf<V>> for Vec<V> {
 }
 
 /// Dropping a unique array more than `drop_depth`'s limit of container
-/// drops deep tears the rest of the subtree down on a heap worklist (#5782),
-/// so a value millions of levels deep drops in bounded native stack; a
-/// shallower one drops its elements through the ordinary drop glue, inside
-/// one level of the count. On the worklist each element that is a container
-/// is swapped for a scalar in place and in order: a handle that was one of
-/// several on the same child is released first, which leaves the next as
-/// the last holder, so a diamond-shaped value (`[S, S]` per level) is torn
-/// down as well.
+/// drops deep tears the rest of the subtree down iteratively without
+/// allocating (#5782, #8129), so a value millions of levels deep drops in
+/// bounded native stack and zero extra heap; a shallower one drops its
+/// elements through the ordinary drop glue, inside one level of the count.
+/// During iterative teardown each element is popped in place: a handle that
+/// was one of several on the same child is released first, which leaves the
+/// next as the last holder, so a diamond-shaped value (`[S, S]` per level)
+/// is torn down as well.
 ///
 /// Within the limit the level wraps the release of the `Rc` itself, so the
 /// elements are dropped by the block's `drop_slow` -- the one out-of-line call per
@@ -3183,14 +3223,15 @@ impl<V: Teardown> Drop for ArrayOf<V> {
 pub(crate) mod drop_depth {
     //! How many container drops are running on this thread's stack, so that
     //! a drop recurses through the ordinary drop glue while the value is
-    //! shallow and takes the rest of a deep one apart on a worklist (#5782).
+    //! shallow and takes the rest of a deep one apart iteratively in place
+    //! (#5782, #8129).
     //!
     //! A container drop that is still within [`LIMIT`] levels releases its
     //! storage, and so its children, inside a level of this count, and pays
     //! nothing per child; only a drop past it reaches
-    //! [`tear_down`](super::tear_down).
+    //! [`tear_down_value`](super::tear_down_value).
     //! Scanning every unique container's children for a container instead
-    //! (and tearing down on a worklist whenever one turned up) cost +2% to
+    //! (and tearing down iteratively whenever one turned up) cost +2% to
     //! +11% wall-clock on a 7950X; this costs two thread-local accesses per
     //! unique container. `no_std` has no `thread_local!`, so there every
     //! unique container still scans.
@@ -3246,21 +3287,55 @@ impl<V: Teardown> ArrayOf<V> {
     #[cold]
     #[inline(never)]
     fn tear_down_cold(&mut self) {
-        let mut work = Vec::new();
-        self.detach_into(&mut work);
-        tear_down(work);
+        if let Some((mut vec, start, len)) = self.unique_parts() {
+            *start = 0;
+            *len = 0;
+            while let Some(child) = vec.pop() {
+                if child.is_unique_container() {
+                    tear_down_value(child);
+                }
+            }
+        }
     }
 }
 
-/// Take apart every container on `work`, and every unique container found
-/// below them, on the worklist itself. Out of line: only a drop past the
-/// depth limit reaches it (without `std`, a value that holds a unique
-/// container), so a shallow drop stays small.
+/// Take apart `current` and every unique container reachable from it without
+/// recursing and without allocating a heap worklist (#5782, #8129).
+///
+/// Uses intrusive parent pointers (Schorr-Waite): whenever a container has
+/// more than one unique container child left, the previous `parent` is stored
+/// in the slot just vacated by popping the next child (which already has
+/// capacity, so nothing allocates). When a container has only one unique
+/// container child left, it is dropped immediately and teardown tail-calls
+/// into that child. Out of line: only a drop past the depth limit reaches it
+/// (without `std`, a value that holds a unique container), so a shallow drop
+/// stays small.
 #[cold]
 #[inline(never)]
-pub(crate) fn tear_down<V: Teardown>(mut work: Vec<V>) {
-    while let Some(mut value) = work.pop() {
-        value.detach_children(&mut work);
+pub(crate) fn tear_down_value<V: Teardown>(mut current: V) {
+    let mut parent: Option<V> = None;
+    let mut parent_depth: usize = 0;
+    loop {
+        match current.teardown_step(&mut parent) {
+            TeardownStep::Descend(child) => {
+                parent = Some(current);
+                parent_depth += 1;
+                current = child;
+            }
+            TeardownStep::Tail(child) => {
+                current = child;
+            }
+            TeardownStep::Done => {
+                let Some(mut up) = parent.take() else {
+                    break;
+                };
+                parent_depth -= 1;
+                if parent_depth > 0 {
+                    parent = up.teardown_pop_parent();
+                }
+                current = up;
+            }
+        }
     }
 }
 
@@ -4001,7 +4076,7 @@ impl Teardown for OwnedValue {
     #[inline]
     fn is_unique_container(&self) -> bool {
         match self {
-            Self::Array(items) => !items.is_shared() && !items.is_empty(),
+            Self::Array(items) => !items.is_shared() && !items.inner.is_empty(),
             Self::Object(map) => map.is_detachable(),
             _ => false,
         }
@@ -4010,27 +4085,27 @@ impl Teardown for OwnedValue {
     #[inline]
     fn is_nonempty_container(&self) -> bool {
         match self {
-            Self::Array(items) => !items.is_empty(),
+            Self::Array(items) => !items.inner.is_empty(),
             Self::Object(map) => map.has_entries(),
             _ => false,
         }
     }
 
     #[inline]
-    fn detach(&mut self, work: &mut Vec<Self>) {
-        if self.is_nonempty_container() {
-            let taken = core::mem::replace(self, Self::Null);
-            if taken.is_unique_container() {
-                work.push(taken);
-            }
+    fn teardown_step(&mut self, parent: &mut Option<Self>) -> TeardownStep<Self> {
+        match self {
+            Self::Array(items) => items.teardown_step(parent),
+            Self::Object(map) => map.teardown_step(parent),
+            _ => TeardownStep::Done,
         }
     }
 
-    fn detach_children(&mut self, work: &mut Vec<Self>) {
+    #[inline]
+    fn teardown_pop_parent(&mut self) -> Option<Self> {
         match self {
-            Self::Array(items) => items.detach_into(work),
-            Self::Object(map) => map.detach_into(work),
-            _ => {}
+            Self::Array(items) => items.teardown_pop_parent(),
+            Self::Object(map) => map.teardown_pop_parent(),
+            _ => None,
         }
     }
 }
@@ -13698,12 +13773,14 @@ mod tests {
     #[test]
     fn an_element_type_without_the_teardown_leaves_the_default_methods_inert_5782() {
         let mut plain = Plain;
-        let mut work = Vec::new();
+        let mut parent = None;
         assert!(!plain.is_unique_container());
         assert!(!plain.is_nonempty_container());
-        plain.detach(&mut work);
-        plain.detach_children(&mut work);
-        assert_eq!(work.len(), 0);
+        assert!(matches!(
+            plain.teardown_step(&mut parent),
+            TeardownStep::Done
+        ));
+        assert!(plain.teardown_pop_parent().is_none());
         drop(ArrayOf::from(vec![Plain, Plain]));
     }
 
@@ -13712,16 +13789,23 @@ mod tests {
     /// handle that still holds them.
     #[test]
     fn detaching_a_scalar_or_a_shared_array_changes_nothing_5782() {
-        let mut work = Vec::new();
+        let mut parent = None;
         let mut scalar = OwnedValue::Int(1);
         assert!(!scalar.is_unique_container());
-        scalar.detach_children(&mut work);
+        assert!(matches!(
+            scalar.teardown_step(&mut parent),
+            TeardownStep::Done
+        ));
+        assert!(scalar.teardown_pop_parent().is_none());
         assert_eq!(scalar, OwnedValue::Int(1));
 
         let mut first = ArrayVec::from(vec![linear_array_nest(2)]);
         let second = first.clone();
-        first.detach_into(&mut work);
-        assert_eq!(work.len(), 0);
+        assert!(matches!(
+            first.teardown_step(&mut parent),
+            TeardownStep::Done
+        ));
+        assert!(first.teardown_pop_parent().is_none());
         assert_eq!(first, second);
     }
 
@@ -13743,35 +13827,40 @@ mod tests {
         drop(object);
     }
 
-    /// Detaching a unique container's children leaves it empty, side list
-    /// included, so its own drop on the worklist returns at once instead of
-    /// scanning the scalars it had left a second time.
+    /// Stepping a unique container with a single unique container child
+    /// tail-calls into that child and leaves the container empty, side list
+    /// included, so its own drop returns at once instead of scanning scalars
+    /// a second time.
     #[test]
     fn detaching_children_leaves_a_unique_container_empty_5782() {
-        let mut work = Vec::new();
+        let mut parent = None;
         let mut array = OwnedValue::array_from(vec![
             OwnedValue::Int(1),
             linear_array_nest(2),
             OwnedValue::array(),
         ]);
-        array.detach_children(&mut work);
-        assert_eq!(work.len(), 1, "only the non-empty container is queued");
+        assert!(
+            matches!(array.teardown_step(&mut parent), TeardownStep::Tail(_)),
+            "single unique non-empty container child tail-calls"
+        );
         assert_eq!(array, OwnedValue::array());
 
         let mut map = ObjectMap::new();
         map.insert("k".to_string(), nest_object_5782(2));
         map.push_occurrence("k".to_string(), OwnedValue::Int(2));
         let mut object = OwnedValue::Object(map);
-        work.clear();
-        object.detach_children(&mut work);
-        assert_eq!(work.len(), 1);
+        assert!(matches!(
+            object.teardown_step(&mut parent),
+            TeardownStep::Tail(_)
+        ));
         let map = object.as_object_mut().expect("an object");
         assert!(!map.has_entries(), "map and side list both dropped");
     }
 
     /// The drop-depth count is given back however a drop ends: within the
-    /// limit, past it on the worklist, or started with every level already
-    /// taken, when the whole value goes onto the worklist from its root.
+    /// limit, past it in iterative teardown, or started with every level
+    /// already taken, when the whole value tears down iteratively from its
+    /// root.
     #[test]
     #[cfg(feature = "std")]
     fn the_drop_depth_count_is_restored_after_every_drop_5782() {
@@ -13814,6 +13903,364 @@ mod tests {
         )]));
         let entries: Vec<_> = map.into_iter().collect();
         assert_eq!(entries.len(), 1);
+    }
+
+    /// Deep branching spines (`[[$x], .]`, `[., [$x]]`, `[[$x], ., [$x]]`,
+    /// objects, large indexed objects, shadows, wide arrays, balanced trees,
+    /// windows, and shared DAGs) tear down iteratively without allocating a
+    /// heap worklist and without leaking any leaf (#8129).
+    #[test]
+    fn dropping_deep_branching_trees_releases_every_leaf_without_overflow_8129() {
+        let sentinel = OwnedValue::array_from(vec![OwnedValue::Int(0)]);
+        let leaf = || OwnedValue::array_from(vec![sentinel.clone()]);
+        let handles = || match &sentinel {
+            OwnedValue::Array(arr) => arr.handles(),
+            _ => unreachable!(),
+        };
+
+        // Right-leaning (`[[leaf], .]`), left-leaning (`[., [leaf]]`),
+        // middle (`[[leaf], ., [leaf]]`), and alternating container spines.
+        let mut right = OwnedValue::Null;
+        let mut left = OwnedValue::Null;
+        let mut middle = OwnedValue::Null;
+        let mut alternating = OwnedValue::Null;
+        for level in 0..DEEP_5782 {
+            right = OwnedValue::array_from(vec![leaf(), right]);
+            left = OwnedValue::array_from(vec![left, leaf()]);
+            middle = OwnedValue::array_from(vec![leaf(), middle, leaf()]);
+            alternating = if level % 2 == 0 {
+                OwnedValue::array_from(vec![leaf(), alternating])
+            } else {
+                OwnedValue::array_from(vec![alternating, leaf()])
+            };
+        }
+        drop(right);
+        drop(left);
+        drop(middle);
+        drop(alternating);
+        assert_eq!(handles(), 1, "every array-spine leaf was released");
+
+        // Deep object spines (right-leaning, left-leaning, large >16 fields).
+        let mut obj_right = OwnedValue::Null;
+        let mut obj_left = OwnedValue::Null;
+        for _ in 0..DEEP_5782 {
+            obj_right =
+                OwnedValue::object_from([("a".to_string(), leaf()), ("b".to_string(), obj_right)]);
+            obj_left =
+                OwnedValue::object_from([("a".to_string(), obj_left), ("b".to_string(), leaf())]);
+        }
+        drop(obj_right);
+        drop(obj_left);
+        assert_eq!(handles(), 1, "every small-object-spine leaf was released");
+
+        let mut large_obj = OwnedValue::Null;
+        for _ in 0..4_000 {
+            let mut map = ObjectMap::new();
+            for i in 0..=field_map::SMALL_FIELDS {
+                map.insert(format!("k{i}"), OwnedValue::Int(i as i64));
+            }
+            map.insert("leaf".to_string(), leaf());
+            map.insert("next".to_string(), large_obj);
+            large_obj = OwnedValue::Object(map);
+        }
+        drop(large_obj);
+        assert_eq!(handles(), 1, "every large-object-spine leaf was released");
+
+        // Deep object spine carrying multiple container shadows AND a container map entry.
+        let mut shadowed = OwnedValue::Null;
+        for _ in 0..20_000 {
+            let mut map = ObjectMap::new();
+            map.insert("k".to_string(), leaf());
+            map.push_occurrence("k".to_string(), shadowed);
+            map.push_occurrence("k".to_string(), leaf());
+            shadowed = OwnedValue::Object(map);
+        }
+        drop(shadowed);
+        assert_eq!(handles(), 1, "every shadowed-object leaf was released");
+
+        // Wide array of containers and a balanced binary tree past `drop_depth::LIMIT`.
+        let wide: Vec<OwnedValue> = (0..50_000).map(|_| leaf()).collect();
+        let mut nested_wide = OwnedValue::array_from(wide);
+        fn make_balanced(depth: usize, leaf: &impl Fn() -> OwnedValue) -> OwnedValue {
+            if depth == 0 {
+                leaf()
+            } else {
+                OwnedValue::array_from(vec![
+                    make_balanced(depth - 1, leaf),
+                    make_balanced(depth - 1, leaf),
+                ])
+            }
+        }
+        let mut nested_balanced = make_balanced(13, &leaf);
+        for _ in 0..300 {
+            nested_wide = OwnedValue::array_from(vec![nested_wide]);
+            nested_balanced = OwnedValue::array_from(vec![nested_balanced]);
+        }
+        drop(nested_wide);
+        drop(nested_balanced);
+        assert_eq!(
+            handles(),
+            1,
+            "every wide-array and balanced-tree leaf was released"
+        );
+
+        // Sliced array windows whose hidden elements outside the window hold deep unique chains.
+        let mut windowed = OwnedValue::Null;
+        for _ in 0..4_000 {
+            let arr = ArrayVec::from(vec![leaf(), windowed, leaf()]).slice(1..2);
+            windowed = OwnedValue::Array(arr);
+        }
+        drop(windowed);
+        assert_eq!(handles(), 1, "every hidden window element was released");
+
+        // Shared DAGs where a trailing non-unique handle releases its refcount
+        // and leaves an earlier sibling (or a descendant) as the last owner.
+        let mut dag = OwnedValue::Null;
+        for _ in 0..4_000 {
+            let shared = OwnedValue::array_from(vec![leaf(), dag]);
+            dag = OwnedValue::array_from(vec![shared.clone(), shared, leaf()]);
+        }
+        drop(dag);
+
+        let mut cross = OwnedValue::Null;
+        for _ in 0..4_000 {
+            let shared = OwnedValue::array_from(vec![leaf(), cross]);
+            let child = OwnedValue::array_from(vec![shared.clone()]);
+            cross = OwnedValue::array_from(vec![shared, child]);
+        }
+        drop(cross);
+        assert_eq!(handles(), 1, "every shared-DAG leaf was released");
+
+        // Deep chain where each outer object shares its `shadows` side list
+        // with the previous object stored inside its own `map` (`outer = prev.clone();
+        // outer.insert("k", prev)`). Releasing the shared `shadows` handle up
+        // front in `ObjectMapOf::tear_down_cold` ensures `prev` becomes the
+        // last owner and tears the chain down iteratively instead of leaving
+        // `outer.shadows` unique for recursive field drop glue.
+        let build_shared_shadows_chain = |depth: usize| {
+            let mut prev = ObjectMap::new();
+            prev.insert("s".to_string(), leaf());
+            prev.push_occurrence("s".to_string(), OwnedValue::Int(0));
+            for _ in 0..depth {
+                let mut outer = prev.clone();
+                outer.insert("k".to_string(), OwnedValue::Object(prev));
+                prev = outer;
+            }
+            OwnedValue::Object(prev)
+        };
+        drop(build_shared_shadows_chain(10_000));
+        // Also with alternating fresh shadows so `outer.shadows` holds the deep
+        // previous object while shared with `prev` inside `outer.map` (hits
+        // `ObjectMapOf::tear_down_cold` directly on a root past `drop_depth::LIMIT`).
+        let build_nested_shared_shadows = |depth: usize| {
+            let mut prev = ObjectMap::new();
+            prev.insert("s".to_string(), leaf());
+            prev.push_occurrence("s".to_string(), OwnedValue::Int(0));
+            for _ in 0..depth {
+                let mut next = ObjectMap::new();
+                next.insert("s".to_string(), OwnedValue::Object(prev));
+                next.push_occurrence("s".to_string(), leaf());
+                let mut outer = next.clone();
+                outer.insert("k".to_string(), OwnedValue::Object(next));
+                prev = outer;
+            }
+            OwnedValue::Object(prev)
+        };
+        drop(build_nested_shared_shadows(10_000));
+        #[cfg(feature = "std")]
+        {
+            let held: Vec<_> = core::iter::from_fn(drop_depth::enter).collect();
+            drop(build_nested_shared_shadows(10_000));
+            drop(held);
+        }
+        assert_eq!(handles(), 1, "every shared-shadows-chain leaf was released");
+    }
+
+    /// Intrusive parent links store the parent in the slot just vacated by the
+    /// popped child without growing storage capacity, and handle every
+    /// `ObjectMap` combination of unique/shared map and shadows (#8129).
+    #[test]
+    fn teardown_step_reuses_vacated_slots_without_reallocating_8129() {
+        let leaf = || OwnedValue::array_from(vec![OwnedValue::Int(1)]);
+
+        // Exact-capacity 2-element array: storing `parent` in the vacated slot
+        // must not reallocate its block.
+        let arr = ArrayVec::from_array([leaf(), leaf()]);
+        let cap_before = arr.storage_capacity();
+        let mut parent = Some(OwnedValue::array_from(vec![OwnedValue::Int(99)]));
+        let mut val = OwnedValue::Array(arr);
+        assert!(val.is_nonempty_container());
+        assert!(matches!(
+            val.teardown_step(&mut parent),
+            TeardownStep::Descend(_)
+        ));
+        assert!(parent.is_none(), "parent link was stored in the array");
+        let cap_after = match &val {
+            OwnedValue::Array(arr) => arr.storage_capacity(),
+            _ => unreachable!(),
+        };
+        assert_eq!(cap_after, cap_before, "storing parent did not reallocate");
+        let popped = val.teardown_pop_parent().expect("stored parent");
+        assert_eq!(popped, OwnedValue::array_from(vec![OwnedValue::Int(99)]));
+        assert!(matches!(
+            val.teardown_step(&mut parent),
+            TeardownStep::Tail(_)
+        ));
+
+        // Array with only scalars returns `Done`.
+        let mut scalars = OwnedValue::array_from(vec![OwnedValue::Int(1), OwnedValue::Null]);
+        assert!(matches!(
+            scalars.teardown_step(&mut parent),
+            TeardownStep::Done
+        ));
+
+        // Object with unique shadows (1 unique shadow + trailing Live) and
+        // unique map (1 unique entry): with `parent = Some`, the shadow list
+        // keeps `parent` and `teardown_pop_parent` pops it and clears shadows;
+        // with `parent = None`, shadows are cleared immediately.
+        let make_shadowed = || {
+            let mut map = ObjectMap::new();
+            map.insert("k".to_string(), leaf());
+            map.push_occurrence("k".to_string(), leaf());
+            OwnedValue::Object(map)
+        };
+        let mut obj_with_parent = make_shadowed();
+        assert!(obj_with_parent.is_nonempty_container());
+        let mut p = Some(leaf());
+        assert!(matches!(
+            obj_with_parent.teardown_step(&mut p),
+            TeardownStep::Descend(_)
+        ));
+        assert!(p.is_none());
+        assert!(obj_with_parent.teardown_pop_parent().is_some());
+        assert!(matches!(
+            obj_with_parent.teardown_step(&mut p),
+            TeardownStep::Tail(_)
+        ));
+
+        let mut obj_no_parent = make_shadowed();
+        let mut none = None;
+        assert!(matches!(
+            obj_no_parent.teardown_step(&mut none),
+            TeardownStep::Descend(_)
+        ));
+        assert!(matches!(
+            obj_no_parent.teardown_step(&mut none),
+            TeardownStep::Tail(_)
+        ));
+
+        // Object with unique shadows and a *shared* map (`collapse` on a clone
+        // releases its shadow handle while keeping the map shared): tail-calls
+        // into the shadow and leaves the shared map untouched.
+        let mut uniq_shadow_shared_map = ObjectMap::new();
+        uniq_shadow_shared_map.insert("k".to_string(), leaf());
+        uniq_shadow_shared_map.push_occurrence("k".to_string(), leaf());
+        let mut collapsed = uniq_shadow_shared_map.clone();
+        collapsed.collapse();
+        let mut obj_us_sm = OwnedValue::Object(uniq_shadow_shared_map);
+        assert!(matches!(
+            obj_us_sm.teardown_step(&mut none),
+            TeardownStep::Tail(_)
+        ));
+        drop(obj_us_sm);
+        assert_eq!(collapsed.get("k"), Some(&leaf()));
+        drop(collapsed);
+
+        // Object with *shared* shadows and a unique map (`get_mut` on a clone
+        // unshares the map while keeping shadows shared): drops the shared
+        // shadow handle up front and steps the unique map.
+        let mut base = ObjectMap::new();
+        base.insert("k".to_string(), leaf());
+        base.push_occurrence("k".to_string(), leaf());
+        let mut shared_shadow_uniq_map = base.clone();
+        *shared_shadow_uniq_map.get_mut("k").expect("k") = leaf();
+        let mut obj_ss_um = OwnedValue::Object(shared_shadow_uniq_map);
+        assert!(matches!(
+            obj_ss_um.teardown_step(&mut none),
+            TeardownStep::Tail(_)
+        ));
+        drop(obj_ss_um);
+        drop(base);
+
+        // Object with non-unique shadow + unique map entry: drains shadows and
+        // steps into map.
+        let mut map2 = ObjectMap::new();
+        map2.insert("k".to_string(), OwnedValue::Int(1));
+        map2.push_occurrence("k".to_string(), leaf());
+        let mut obj2 = OwnedValue::Object(map2);
+        assert!(matches!(
+            obj2.teardown_step(&mut none),
+            TeardownStep::Tail(_)
+        ));
+
+        // Object with multiple unique shadows + `parent = Some` (leaves
+        // `shadows` non-empty after `teardown_pop_parent`).
+        let mut map3 = ObjectMap::new();
+        map3.insert("k".to_string(), leaf());
+        map3.push_occurrence("k".to_string(), leaf());
+        map3.push_occurrence("k".to_string(), OwnedValue::Int(0));
+        let mut obj3 = OwnedValue::Object(map3);
+        let mut p3 = Some(leaf());
+        assert!(matches!(
+            obj3.teardown_step(&mut p3),
+            TeardownStep::Descend(_)
+        ));
+        assert!(obj3.teardown_pop_parent().is_some());
+        drop(obj3);
+
+        // Object with a scalar shadow *before* a unique shadow (so
+        // `pop_trailing_non_unique_shadows` pops `Int(5)` and stops at the
+        // earlier unique `leaf()`).
+        let mut map4 = ObjectMap::new();
+        map4.insert("k".to_string(), leaf());
+        map4.push_occurrence("k".to_string(), OwnedValue::Int(5));
+        map4.push_occurrence("k".to_string(), leaf());
+        map4.push_occurrence("k".to_string(), leaf());
+        let mut obj4 = OwnedValue::Object(map4);
+        assert!(matches!(
+            obj4.teardown_step(&mut none),
+            TeardownStep::Descend(_)
+        ));
+        drop(obj4);
+
+        // Fully shared object returns `Done` / `None`, and unique scalar-only
+        // object returns `Done`; `teardown_pop_parent` on a `Live`-topped
+        // shadow order returns `None`.
+        let mut map5 = ObjectMap::new();
+        map5.insert("a".to_string(), OwnedValue::Int(1));
+        map5.push_occurrence("a".to_string(), OwnedValue::Int(2));
+        let map5_clone = map5.clone();
+        let mut shared_obj = OwnedValue::Object(map5);
+        assert!(matches!(
+            shared_obj.teardown_step(&mut none),
+            TeardownStep::Done
+        ));
+        assert!(shared_obj.teardown_pop_parent().is_none());
+        drop(shared_obj);
+        let mut live_top = OwnedValue::Object(map5_clone);
+        assert!(live_top.teardown_pop_parent().is_none());
+        assert!(matches!(
+            live_top.teardown_step(&mut none),
+            TeardownStep::Done
+        ));
+        assert!(!OwnedValue::Int(0).is_nonempty_container());
+
+        // Root `ObjectMapOf::tear_down_cold` with both shadows and map entries
+        // (unique and scalar) forced past `drop_depth::LIMIT`.
+        #[cfg(feature = "std")]
+        {
+            let held: Vec<_> = core::iter::from_fn(drop_depth::enter).collect();
+            let mut root_map = ObjectMap::new();
+            root_map.insert("a".to_string(), leaf());
+            root_map.push_occurrence("a".to_string(), OwnedValue::Int(1));
+            root_map.push_occurrence("a".to_string(), leaf());
+            root_map.insert("b".to_string(), OwnedValue::Int(2));
+            root_map.insert("c".to_string(), leaf());
+            drop(root_map);
+            let root_arr = ArrayVec::from(vec![OwnedValue::Int(1), leaf(), OwnedValue::Null]);
+            drop(root_arr);
+            drop(held);
+        }
     }
 
     /// Releasing a container releases each handle it holds exactly once, on
@@ -13866,7 +14313,7 @@ mod tests {
         check(&wrap_array);
         check(&wrap_object);
 
-        // Past the depth limit the container is torn down on the worklist
+        // Past the depth limit the container is torn down iteratively in place
         // and then released, empty.
         #[cfg(feature = "std")]
         {

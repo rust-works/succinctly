@@ -427,25 +427,109 @@ impl<V: Teardown> ObjectMapOf<V> {
         self.shadows.as_mut().and_then(Rc::get_mut)
     }
 
-    /// [`Teardown::detach`] every value the map holds and every repeated
-    /// key's earlier entry, wherever this handle owns the storage alone, then
-    /// drop what is left of that storage (scalars and empty containers, none
-    /// of which recurses), so the object's own `Drop` finds nothing to do.
-    pub(super) fn detach_into(&mut self, work: &mut Vec<V>) {
-        if let Some(map) = self.unique_map() {
-            for child in map.values_mut() {
-                child.detach(work);
+    /// Drop trailing `Live` slots and non-unique shadows from `order`.
+    fn pop_trailing_non_unique_shadows(order: &mut Vec<Occurrence<V>>) {
+        while let Some(last) = order.last() {
+            if matches!(last, Occurrence::Shadow(_, v) if v.is_unique_container()) {
+                break;
             }
-            map.clear();
+            drop(order.pop());
         }
-        if let Some(shadows) = self.unique_shadows() {
-            for entry in &mut shadows.order {
-                if let Occurrence::Shadow(_, child) = entry {
-                    child.detach(work);
+    }
+
+    /// Drop trailing non-unique entries from `entries`.
+    fn pop_trailing_non_unique_entries(entries: &mut Vec<(SharableString, V)>) {
+        while entries
+            .last()
+            .is_some_and(|(_, v)| !v.is_unique_container())
+        {
+            drop(entries.pop());
+        }
+    }
+
+    /// Take one step of iterative teardown (#5782, #8129): drop scalars,
+    /// empty containers, and shared handles inline, and store `parent` in the
+    /// slot just vacated when another unique container child remains (no
+    /// allocation). When no unique container child remains, leave the object
+    /// with only empty or shared storage so dropping it afterwards does no
+    /// work.
+    pub(super) fn teardown_step(&mut self, parent: &mut Option<V>) -> super::TeardownStep<V> {
+        let Self { map, shadows } = self;
+        // Release a shared side list up front (refcount decrement only, no
+        // recursion) so `shadows.is_some()` below uniquely marks a side list we
+        // own and may store the parent link in.
+        if shadows.as_ref().is_some_and(|s| Rc::strong_count(s) > 1) {
+            *shadows = None;
+        }
+        if let Some(side) = shadows.as_mut().and_then(Rc::get_mut) {
+            side.live_pos = Vec::new();
+            while let Some(entry) = side.order.pop() {
+                let Occurrence::Shadow(_, child) = entry else {
+                    continue;
+                };
+                if !child.is_unique_container() {
+                    continue;
                 }
+                Self::pop_trailing_non_unique_shadows(&mut side.order);
+                let has_more = if !side.order.is_empty() {
+                    true
+                } else if let Some(fields) = Rc::get_mut(map) {
+                    let entries = fields.teardown_entries_mut();
+                    Self::pop_trailing_non_unique_entries(entries);
+                    !entries.is_empty()
+                } else {
+                    false
+                };
+                if !has_more {
+                    *shadows = None;
+                    return super::TeardownStep::Tail(child);
+                }
+                if let Some(prev) = parent.take() {
+                    // `side.order` just popped `entry`, so it has spare
+                    // capacity for the parent link without allocating.
+                    side.order.push(Occurrence::Shadow(String::new(), prev));
+                } else if side.order.is_empty() {
+                    *shadows = None;
+                }
+                return super::TeardownStep::Descend(child);
             }
-            self.shadows = None;
+            *shadows = None;
         }
+        if let Some(fields) = Rc::get_mut(map) {
+            let entries = fields.teardown_entries_mut();
+            while let Some((_, child)) = entries.pop() {
+                if !child.is_unique_container() {
+                    continue;
+                }
+                Self::pop_trailing_non_unique_entries(entries);
+                if entries.is_empty() {
+                    return super::TeardownStep::Tail(child);
+                }
+                if let Some(prev) = parent.take() {
+                    // `entries` just popped a field, so it has spare capacity
+                    // for the parent link without allocating.
+                    entries.push((SharableString::new(), prev));
+                }
+                return super::TeardownStep::Descend(child);
+            }
+        }
+        super::TeardownStep::Done
+    }
+
+    /// Pop the parent link stored in this object by [`teardown_step`](Self::teardown_step).
+    pub(super) fn teardown_pop_parent(&mut self) -> Option<V> {
+        if let Some(side) = self.unique_shadows() {
+            let entry = side.order.pop();
+            if side.order.is_empty() {
+                self.shadows = None;
+            }
+            return match entry {
+                Some(Occurrence::Shadow(_, v)) => Some(v),
+                _ => None,
+            };
+        }
+        let (_, prev) = self.unique_map()?.teardown_entries_mut().pop()?;
+        Some(prev)
     }
 
     /// Whether the map or the side list holds anything.
@@ -455,7 +539,7 @@ impl<V: Teardown> ObjectMapOf<V> {
     }
 
     /// Whether this handle is the last holder of the map (and the map is not
-    /// empty) or of the side list, so that [`detach_into`](Self::detach_into)
+    /// empty) or of the side list, so that [`teardown_step`](Self::teardown_step)
     /// has storage to take values out of.
     pub(super) fn is_detachable(&self) -> bool {
         let map = !self.is_shared() && !self.map.is_empty();
@@ -468,10 +552,9 @@ impl<V: Teardown> ObjectMapOf<V> {
 }
 
 /// Dropping a unique object past the depth limit tears the rest of the
-/// subtree down on a heap worklist (#5782); see [`ArrayOf`](super::ArrayOf)'s
-/// `Drop` and `drop_depth`. On the worklist the values are visited in order
-/// and only containers are swapped out, so siblings that share a child are
-/// released before the last one is judged.
+/// subtree down iteratively without allocating (#5782, #8129); see
+/// [`ArrayOf`](super::ArrayOf)'s `Drop` and `drop_depth`. Non-unique handles
+/// are released before the last handle on a shared child is judged.
 ///
 /// Within the limit the level wraps the release of the map's `Rc` (and the
 /// side list's) itself, so the values are dropped by `Rc::drop_slow` and no
@@ -495,7 +578,7 @@ impl<V: Teardown> Drop for ObjectMapOf<V> {
             }
             #[cfg(not(feature = "std"))]
             {
-                let holds_container = self.shadows.is_some()
+                let holds_container = self.unique_shadows().is_some()
                     || self
                         .unique_map()
                         .is_some_and(|map| map.values().any(V::is_nonempty_container));
@@ -519,9 +602,36 @@ impl<V: Teardown> ObjectMapOf<V> {
     #[cold]
     #[inline(never)]
     fn tear_down_cold(&mut self) {
-        let mut work = Vec::new();
-        self.detach_into(&mut work);
-        super::tear_down(work);
+        // Release a shared side list up front (refcount decrement only, no
+        // recursion) so a child inside `map` that holds the other handle on
+        // the same side list becomes its last owner and tears it down
+        // iteratively rather than leaving `self.shadows` unique for drop glue.
+        if self
+            .shadows
+            .as_ref()
+            .is_some_and(|s| Rc::strong_count(s) > 1)
+        {
+            self.shadows = None;
+        }
+        if let Some(side) = self.unique_shadows() {
+            side.live_pos = Vec::new();
+            while let Some(entry) = side.order.pop() {
+                if let Occurrence::Shadow(_, child) = entry {
+                    if child.is_unique_container() {
+                        super::tear_down_value(child);
+                    }
+                }
+            }
+            self.shadows = None;
+        }
+        if let Some(map) = self.unique_map() {
+            let entries = map.teardown_entries_mut();
+            while let Some((_, child)) = entries.pop() {
+                if child.is_unique_container() {
+                    super::tear_down_value(child);
+                }
+            }
+        }
     }
 }
 
