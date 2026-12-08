@@ -6919,3 +6919,211 @@ fn a_growth_of_a_mebibyte_of_slots_or_more_samples_first_8381() {
     assert_eq!(refused_at, refused(0, "memory limit exceeded"));
     assert_eq!(under, ok(&["30000"]));
 }
+
+/// #8364: `reverse` joins the longest chainable prefix of following pipe stages into one native
+/// leaf over a document node (`over_node`), so the shipped evaluator keeps `reverse`'s lazy cursor
+/// sequence across `| length`, `| .[0]`, `| .[:5]`, and `| .[0] | r` instead of materializing
+/// every element at the leaf boundary. Over an owned array, `reverse | length` answers from the
+/// array's length (`Fold::ReverseLength`) and other leaf tails (`reverse | .[0]`, `reverse | .[:2]`)
+/// reverse and evaluate the tail without the bridge (`SortKind::Reverse`).
+#[test]
+fn reverse_chains_stay_one_native_leaf_and_match_jq_8364() {
+    const R: &str = "def r: if false then r else . end; ";
+    let shape = |filter: &str| {
+        with_prelude(|prelude| {
+            let it = Interp::new(prelude);
+            let code = compile::compile(&it, &program(filter)).expect("compiles");
+            let leaf = code
+                .leaves
+                .iter()
+                .find(|leaf| leaf.native)
+                .expect("native leaf");
+            (
+                matches!(leaf.expr, Expr::Pipe(_)),
+                leaf.path,
+                leaf.sorts.is_some(),
+                matches!(
+                    leaf.fast,
+                    Some(compile::FastLeaf::Fold(compile::Fold::ReverseLength))
+                ),
+            )
+        })
+    };
+    for (filter, want) in [
+        // `reverse | length` fuses with `path = true`, `sorts = Some`, and `Fold::ReverseLength`.
+        ("reverse | length", (true, true, true, true)),
+        // `reverse | .[0]` and `reverse | .[:2]` fuse with `path = true`, `sorts = Some`.
+        ("reverse | .[0]", (true, true, true, false)),
+        ("reverse | .[:2]", (true, true, true, false)),
+        // Prefix chaining stops before a machine call (`r`), generator (`.[]`), or non-leaf stage
+        // (`map`, `select`, `reverse`) so fused `reverse` chains always stay off the bridge over
+        // owned values.
+        ("reverse | length | r", (true, true, true, true)),
+        ("reverse | .[0] | r", (true, true, true, false)),
+        ("reverse | .[0] | .[]", (true, true, true, false)),
+        ("reverse | map(. + 1) | .[0]", (false, true, false, false)),
+        (
+            "reverse | select(length > 0) | length",
+            (false, true, false, false),
+        ),
+        ("reverse | reverse | length", (false, true, false, false)),
+        // `sort_by` with a non-leaf tail still fuses and hits `sort_leaf -> None`.
+        ("sort_by(.) | map(. + 1)", (true, true, false, false)),
+    ] {
+        let full = format!("{R}{filter}");
+        assert_eq!(shape(&full), want, "{filter}");
+    }
+
+    // Over a document node vs over a materialized copy: every shape agrees on arrays, nested
+    // containers, empty arrays, free variables in fused tails, empty/error tails, and non-array
+    // inputs (including jq's error messages).
+    let docs = [
+        "[10,20,30,40]",
+        "[]",
+        r#"[{"a":1},{"a":2}]"#,
+        "[[1,2],[3],[4,5,6]]",
+        "null",
+        r#""""#,
+        "0",
+        "{}",
+        r#""abc""#,
+        "1",
+        r#"{"a":1}"#,
+        "true",
+    ];
+    for doc in docs {
+        for body in [
+            "reverse | length",
+            "reverse | .[0]",
+            "reverse | .[-1]",
+            "reverse | .[:2]",
+            "reverse | length | r",
+            "reverse | .[0] | r",
+            "reverse | reverse | length",
+            "reverse | empty",
+            "reverse | .a",
+            "reverse | .a?",
+            ". as $x | reverse | . + $x",
+        ] {
+            let filter = format!("{R}{body}");
+            let owned = over_owned(&filter, doc);
+            let read = over_document(&filter, doc).expect("reads document");
+            assert_eq!(read, owned, "{doc} | {body}");
+        }
+    }
+
+    // Over owned values: `reverse | length` answers via `Fold::ReverseLength` with `fast = true`,
+    // and via `SortKind::Reverse` with `fast = false`; `reverse | .[0]` and other leaf tails
+    // answer via `SortKind::Reverse` on arrays and fall back to the shipped evaluator on
+    // non-arrays.
+    let err = |m: &str| Answer {
+        outputs: Vec::new(),
+        error: Some(String::from(m)),
+    };
+    for (filter, want, fast) in [
+        (
+            "[1,2,3] as $a | r | $a | reverse | length",
+            ok(&["3"]),
+            true,
+        ),
+        ("[] as $a | r | $a | reverse | length", ok(&["0"]), true),
+        ("null as $a | r | $a | reverse | length", ok(&["0"]), false),
+        (
+            r#""abc" as $a | r | $a | reverse | length"#,
+            err("Cannot index string with number"),
+            false,
+        ),
+        (
+            "true as $a | r | $a | reverse | length",
+            err("boolean (true) has no length"),
+            false,
+        ),
+        (
+            "[10,20,30] as $a | r | $a | reverse | .[0]",
+            ok(&["30"]),
+            false,
+        ),
+        (
+            "[10,20,30] as $a | r | $a | reverse | .[:2]",
+            ok(&["[30,20]"]),
+            false,
+        ),
+        ("null as $a | r | $a | reverse | .[0]", ok(&["null"]), false),
+        (
+            r#"{"a":1} as $a | r | $a | reverse | .[0]"#,
+            err("Cannot index object with number"),
+            false,
+        ),
+        ("[1,2,3] as $a | r | $a | reverse | empty", ok(&[]), false),
+        (
+            r#""abc" as $a | r | $a | reverse | empty"#,
+            err("Cannot index string with number"),
+            false,
+        ),
+        (
+            "[1,2,3] as $a | r | $a | reverse | .a",
+            err(r#"Cannot index array with string "a""#),
+            false,
+        ),
+        ("[1,2,3] as $a | r | $a | reverse | .a?", ok(&[]), false),
+        (
+            "[1,2,3] as $x | r | $x | reverse | . + $x",
+            ok(&["[3,2,1,1,2,3]"]),
+            false,
+        ),
+    ] {
+        let full = format!("{R}{filter}");
+        let (answer, answered) = machine_fast(&full, true);
+        assert_eq!(answer, want, "{filter}");
+        assert_eq!(answered > 0, fast, "{filter}");
+        let (generic, answered) = machine_fast(&full, false);
+        assert_eq!(generic, want, "{filter} without fast leaves");
+        assert_eq!(answered, 0, "{filter}");
+    }
+
+    // With `code.identities == true` (a static `path(.a)` elsewhere in the program), `FastLeaf`
+    // skips `Fold::ReverseLength` and `SortKind::Reverse` handles both `reverse | length` and
+    // `reverse | .[0]` with `promote_native`.
+    for (body, want) in [
+        (
+            "(if false then path(.a) else empty end), ([1,2,3] as $a | r | $a | reverse | length)",
+            "3",
+        ),
+        (
+            "(if false then path(.a) else empty end), ([10,20,30] as $a | r | $a | reverse | .[0])",
+            "30",
+        ),
+    ] {
+        let full = format!("{R}{body}");
+        with_prelude(|prelude| {
+            let it = Interp::new(prelude);
+            let code = compile::compile(&it, &program(&full)).expect("compiles");
+            assert!(code.identities, "expected code.identities for {body}");
+            assert!(
+                code.leaves
+                    .iter()
+                    .any(|leaf| leaf.native && leaf.sorts.is_some()),
+                "expected native SortLeaf for {body}"
+            );
+        });
+        assert_eq!(machine(&full), ok(&[want]), "{body}");
+    }
+
+    // Deeply nested owned arrays (>384 levels) and shared DAGs (2^30 leaves if serialized) never
+    // fall through to the JSON re-index bridge across any `reverse` pipeline.
+    for (prefix, want) in [
+        ("reduce range(500) as $i (0; [.])", "1"),
+        ("[1] | reduce range(30) as $_ (.; [., .])", "2"),
+    ] {
+        for tail in [
+            "reverse | length",
+            "reverse | .[0] | length",
+            "reverse | reverse | length",
+            "reverse | select(length > 0) | length",
+            "reverse | map(.) | length",
+        ] {
+            let full = format!("{R}{prefix} | {tail}");
+            assert_eq!(machine(&full), ok(&[want]), "{prefix} | {tail}");
+        }
+    }
+}

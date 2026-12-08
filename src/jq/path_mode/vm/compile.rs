@@ -540,11 +540,14 @@ pub(super) enum Needle {
 /// the needle and asserts [`MAX_VALUE_TREE_DEPTH`](crate::jq::value::MAX_VALUE_TREE_DEPTH).
 pub(super) const CONTAINS_FAST_DEPTH: usize = 64;
 
-/// Which builtin a [`FastLeaf::Fold`] is.
+/// Which builtin (or short chain) a [`FastLeaf::Fold`] is.
 #[derive(Clone, Copy)]
 pub(super) enum Fold {
     Add,
     Reverse,
+    /// `reverse | length` over an owned array (#8364): reversing an array keeps its length, so
+    /// the chain answers without copying the array or calling `Interp::eval`.
+    ReverseLength,
     Flatten,
 }
 
@@ -603,6 +606,21 @@ fn type_filter(b: &Builtin) -> Option<u8> {
     })
 }
 
+/// Whether `e` is the two-stage chain `reverse | length` (#8364).
+fn is_reverse_length(e: &Expr) -> bool {
+    matches!(
+        e,
+        Expr::Pipe(stages)
+            if matches!(
+                stages.as_slice(),
+                [
+                    Expr::Builtin(Builtin::Reverse),
+                    Expr::Builtin(Builtin::Length)
+                ]
+            )
+    )
+}
+
 /// The [`FastLeaf`] of leaf body `e`, whose free variables are `vars`, in `mode`.
 fn fast_leaf(e: &Expr, vars: &[(Box<str>, u16, u16)], mode: EvalTag) -> Option<FastLeaf> {
     #[cfg(test)]
@@ -645,6 +663,7 @@ fn fast_leaf(e: &Expr, vars: &[(Box<str>, u16, u16)], mode: EvalTag) -> Option<F
         }),
         Expr::Builtin(Builtin::Add) => Some(FastLeaf::Fold(Fold::Add)),
         Expr::Builtin(Builtin::Reverse) => Some(FastLeaf::Fold(Fold::Reverse)),
+        e if is_reverse_length(e) => Some(FastLeaf::Fold(Fold::ReverseLength)),
         Expr::Builtin(Builtin::Flatten) => Some(FastLeaf::Fold(Fold::Flatten)),
         // The machine runs jq mode only; the shipped `transpose` and `contains` have yq rules of
         // their own.
@@ -666,18 +685,26 @@ fn fast_leaf(e: &Expr, vars: &[(Box<str>, u16, u16)], mode: EvalTag) -> Option<F
     }
 }
 
-/// How a native sort leaf runs over a value ([`LeafCode::sorts`]): `unique` of an array is
-/// `path_mode::unique_of`; a closure builtin computes its keys, `[.[] | [f]]`, on
-/// `Interp::eval` (one leaf: no call, no prelude builtin) and runs its helper on them
-/// ([`Insn::Hook`]'s), `unique_by` keeping each group's first element; a sort chain
-/// ([`Compiler::sort_chain`]) then runs its later stages on `Interp::eval` too.
+/// How a native sort or reverse leaf runs over a value ([`LeafCode::sorts`]): `unique` of an
+/// array is `path_mode::unique_of`, `reverse` of an array reverses its elements without the bridge
+/// (#8364), and a closure builtin computes its keys, `[.[] | [f]]`, on `Interp::eval` (one leaf:
+/// no call, no prelude builtin) and runs its helper on them ([`Insn::Hook`]'s), `unique_by`
+/// keeping each group's first element; a chain ([`Compiler::chain_len`]) then runs its later
+/// stages on `Interp::eval` too.
+pub(super) enum SortKind {
+    Unique,
+    Reverse,
+    By {
+        keys: Expr,
+        hook: Hook,
+        /// `unique_by`: the first element of each group.
+        firsts: bool,
+    },
+}
+
 pub(super) struct SortLeaf {
-    /// The keys, `None` for `unique`.
-    pub keys: Option<Expr>,
-    pub hook: Hook,
-    /// `unique_by`: the first element of each group.
-    pub firsts: bool,
-    /// A sort chain's stages after the sort, one leaf.
+    pub kind: SortKind,
+    /// A chain's stages after the head, one leaf.
     pub rest: Option<Expr>,
 }
 
@@ -1676,30 +1703,32 @@ fn native_fold(b: &Builtin) -> bool {
     }
 }
 
-/// How the native leaf `e` runs over a value when it is a sort builtin alone or a sort chain
-/// ([`SortLeaf`]): `unique`, or a closure builtin whose keys are one leaf under `rule`, with the
-/// chain's later stages one leaf too.
+/// How the native leaf `e` runs over a value when it is a sort builtin alone or a sort/reverse
+/// chain ([`SortLeaf`]): `unique`, `reverse` in a chain (#8364), or a closure builtin whose keys
+/// are one leaf under `rule`, with the chain's later stages one leaf too.
 fn sort_leaf(e: &Expr, rule: Rule) -> Option<SortLeaf> {
     use Builtin as B;
     let (f, hook, firsts) = match e {
         Expr::Builtin(B::Unique) => {
             return Some(SortLeaf {
-                keys: None,
-                hook: Hook::GroupBy,
-                firsts: true,
+                kind: SortKind::Unique,
                 rest: None,
             })
         }
-        // A sort chain: the sort, then its later stages when they are one leaf.
+        // A sort or reverse chain: the head, then its later stages when they are one leaf.
         Expr::Pipe(stages) => {
-            let (sort, rest) = stages.split_first()?;
+            let (head, rest) = stages.split_first()?;
             let rest = Expr::pipe(rest.to_vec());
             if !is_leaf(&rest, rule) {
                 return None;
             }
-            return sort_leaf(sort, rule).map(|head| SortLeaf {
+            let kind = match head {
+                Expr::Builtin(B::Reverse) => SortKind::Reverse,
+                other => sort_leaf(other, rule)?.kind,
+            };
+            return Some(SortLeaf {
+                kind,
                 rest: Some(rest),
-                ..head
             });
         }
         Expr::Builtin(B::SortBy(f)) => (f, Hook::SortBy, false),
@@ -1711,9 +1740,7 @@ fn sort_leaf(e: &Expr, rule: Rule) -> Option<SortLeaf> {
     };
     let keys = keys_of(f);
     is_leaf(&keys, rule).then_some(SortLeaf {
-        keys: Some(keys),
-        hook,
-        firsts,
+        kind: SortKind::By { keys, hook, firsts },
         rest: None,
     })
 }
@@ -1739,8 +1766,8 @@ fn over_node(e: &Expr) -> bool {
     use Builtin as B;
     match e {
         Expr::Paren(inner) | Expr::Array(inner) => over_node(inner),
-        // A sort chain ([`Compiler::sort_chain`]): the shipped evaluator over the node runs it
-        // whole, the stages after the sort over its cursors, as the shipped route does.
+        // A sort or reverse chain ([`Compiler::chain_len`]): the shipped evaluator over the node
+        // runs it whole, the stages after the head over its cursors, as the shipped route does.
         Expr::Pipe(stages) => stages.first().is_some_and(over_node),
         Expr::Reduce { input, .. } => matches!(
             strip(input),
@@ -2684,8 +2711,8 @@ impl<'e> Compiler<'_, 'e> {
         } else {
             Vec::new()
         };
-        // A native leaf has none but the folds (#8336) and `transpose` (#8355): the rest read
-        // their operands as values.
+        // A native leaf has none but the folds (#8336), `transpose` (#8355), and a
+        // `reverse | length` chain (#8364): the rest read their operands as values.
         let fast = if self.staged
             || ext
             || (native
@@ -2694,7 +2721,9 @@ impl<'e> Compiler<'_, 'e> {
                     Expr::Builtin(
                         Builtin::Add | Builtin::Reverse | Builtin::Flatten | Builtin::Transpose
                     )
-                )) {
+                )
+                && !is_reverse_length(&e))
+        {
             None
         } else {
             fast_leaf(&e, &vars, self.code.mode)
@@ -3165,15 +3194,26 @@ impl<'e> Compiler<'_, 'e> {
             Expr::Paren(inner) => self.expr(inner)?,
             Expr::Pipe(stages) => {
                 let last = stages.len().saturating_sub(1);
-                for (i, s) in stages.iter().enumerate() {
-                    if i < last && self.sort_chain(s, &stages[i + 1..]) {
-                        self.leaf_code_over(Expr::pipe(stages[i..].to_vec()), &[], true)?;
-                        break;
+                let mut i = 0;
+                while i < stages.len() {
+                    let s = &stages[i];
+                    if i < last {
+                        let len = self.chain_len(s, &stages[i + 1..]);
+                        if len > 0 {
+                            self.leaf_code_over(
+                                Expr::pipe(stages[i..i + 1 + len].to_vec()),
+                                &[],
+                                true,
+                            )?;
+                            i += 1 + len;
+                            continue;
+                        }
                     }
                     self.expr(s)?;
                     if i < last {
                         self.settle_bounded(s);
                     }
+                    i += 1;
                 }
             }
             Expr::Comma(items) => match items.split_last() {
@@ -3975,32 +4015,54 @@ impl<'e> Compiler<'_, 'e> {
         Ok(())
     }
 
-    /// Whether `sort`, a stage of a pipe, and `rest`, the stages after it, run as one native leaf
-    /// (#8311): `sort` is `sort_by(f)` or `group_by(f)` that runs natively ([`native_sort`]), and
-    /// every stage of `rest` holds nothing only the machine runs ([`needs_the_machine`]) and no
-    /// path form, and answers at most once by its form ([`at_most_once`]). Such a builtin answers
-    /// every element of its input, which the machine would materialize from the document to hold
-    /// the output, where the shipped evaluator sorts the node's cursors and the stages after it
-    /// read only what they use (`sort_by(.age) | .[0].id`), as the shipped route runs
-    /// them ([`over_node`]). The chain answers at most once, so running it to its end first
-    /// changes nothing. The stages after it are not compiled on their own, so a variable whose
-    /// last read is in them is not dropped early ([`LastUse`]): it is held until its scope ends.
-    fn sort_chain(&self, sort: &Expr, rest: &[Expr]) -> bool {
-        let sorts = matches!(
-            sort,
-            Expr::Builtin(b @ (Builtin::SortBy(_) | Builtin::GroupBy(_))) if self.native_builtin(b)
-        );
-        sorts
-            && !self.staged
-            && rest.iter().all(|stage| {
-                // No leaf holds what a `?//` alternative's key stores as `STOREVN` (#8309).
-                if self.undo && any_subexpr(stage, &mut stores_as_storevn) {
-                    return false;
+    /// How many stages of `rest` after `head` join `head` in one native leaf (#8311, #8364):
+    /// `head` is `sort_by(f)`, `group_by(f)` or `reverse` that runs natively ([`native_builtin`]),
+    /// and each chained stage holds nothing only the machine runs ([`needs_the_machine`]) and no
+    /// path form, and answers at most once by its form ([`at_most_once`]). Such a builtin produces
+    /// a lazy cursor sequence over a document node, which the machine would materialize whole at
+    /// the leaf boundary, where the shipped evaluator keeps the sequence lazy so the stages after
+    /// it read only what they use (`sort_by(.age) | .[0].id`, `reverse | length`, `reverse | .[0]`),
+    /// as the shipped route runs them ([`over_node`]). `sort_by` and `group_by` join only the
+    /// whole tail of the pipe (otherwise their keys run as one leaf and the helper as an
+    /// [`Insn::Hook`]); `reverse` joins the longest prefix whose stages are also one leaf
+    /// ([`is_leaf`]), so every fused `reverse` chain has a [`SortLeaf`] over an owned array and
+    /// never falls through to the re-index bridge on deep or shared values. Each stage answers at
+    /// most once, so running the chain to its end first changes nothing. The stages after `head`
+    /// are not compiled on their own, so a variable whose last read is in them is not dropped
+    /// early ([`LastUse`]): it is held until its scope ends.
+    fn chain_len(&self, head: &Expr, rest: &[Expr]) -> usize {
+        if self.staged {
+            return 0;
+        }
+        match head {
+            Expr::Builtin(b @ (Builtin::SortBy(_) | Builtin::GroupBy(_)))
+                if self.native_builtin(b) =>
+            {
+                if rest.iter().all(|stage| self.chain_stage(stage)) {
+                    rest.len()
+                } else {
+                    0
                 }
-                at_most_once(stage)
-                    && !any_subexpr(stage, &mut needs_the_machine)
-                    && !any_subexpr(stage, &mut is_path_form)
-            })
+            }
+            Expr::Builtin(b @ Builtin::Reverse) if self.native_builtin(b) => {
+                let rule = self.rule();
+                rest.iter()
+                    .take_while(|stage| self.chain_stage(stage) && is_leaf(stage, rule))
+                    .count()
+            }
+            _ => 0,
+        }
+    }
+
+    /// Whether `stage` may join a native sort or reverse chain ([`Self::chain_len`]).
+    fn chain_stage(&self, stage: &Expr) -> bool {
+        // No leaf holds what a `?//` alternative's key stores as `STOREVN` (#8309).
+        if self.undo && any_subexpr(stage, &mut stores_as_storevn) {
+            return false;
+        }
+        at_most_once(stage)
+            && !any_subexpr(stage, &mut needs_the_machine)
+            && !any_subexpr(stage, &mut is_path_form)
     }
 
     /// Whether `map([f])`, the keys of `sort_by(f)` or `group_by(f)`, is one leaf ([`keys_of`]).
