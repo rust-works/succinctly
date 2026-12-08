@@ -6151,6 +6151,14 @@ impl<V: DocumentValue> LazySeq<V> {
             )
     }
 
+    /// Whether this sequence has deferred `map(f)` stages still to run (#8367).
+    ///
+    /// Only deferred stages can evaluate user code and raise a `break`; a
+    /// stage-free sequence (nodes, mixed values, groups) cannot.
+    fn has_stages(&self) -> bool {
+        self.instructions.is_some()
+    }
+
     /// The groups still to hand out, as slices of the cursors they cut, when this is a
     /// `LazySource::Groups` with no `map` stage on top and nothing buffered (#5306): the
     /// shape `group_by(f)` answers. Every node in it was validated when the groups were cut,
@@ -24613,12 +24621,43 @@ fn push_checked_lazy_item<V: DocumentValue, S: EvalSemantics>(
     }
 }
 
+/// Forces any staged [`GenericItem::LazySeq`] *before* it leaves a `label`
+/// boundary (#8367).
+///
+/// A `LazySeq` with buffered `map(f)` stages defers running `f` until a
+/// consumer drains it. If that sequence escapes [`each_label_generic`]
+/// unforced, a `break $name` inside `f` only surfaces later (in `stream_json`
+/// or an outer `try`), after this `label` has already exited — turning a clean
+/// break into `break $name not in label` or letting an outer `try` catch it.
+/// Draining via [`LazySeq::drain_atomic`] evaluates the stages while this
+/// `label` is still active and preserves live document cursors via
+/// [`LazySeq::from_mixed`]. Stage-free sequences and every other
+/// [`GenericItem`] variant cannot raise a `break` and pass through untouched.
+fn push_checked_lazy_item_for_label<V: DocumentValue>(
+    lazy_fault: &StashedEscape,
+    item: GenericItem<V>,
+    sink: &mut dyn Sink<V>,
+) -> Demand {
+    lazy_fault.begin();
+    match item {
+        GenericItem::LazySeq(seq) if seq.has_stages() => match seq.drain_atomic() {
+            Ok(elems) => sink.push(GenericItem::LazySeq(Box::new(LazySeq::from_mixed(elems)))),
+            Err(control) => lazy_fault.stop(control),
+        },
+        other => sink.push(other),
+    }
+}
+
 /// Lazy twin of `eval::each_label` (#1596): pushes `body`'s outputs straight
 /// to `sink`, then -- only on a bare `Flow::Escaped(Control::Break(name))`
 /// matching this label, whose contract guarantees every prior output was
 /// already delivered -- swallows it. Every other outcome -- a non-matching
 /// break, a bare or trailing `Error`/`Halt`, `Exhausted`, or a satisfied
 /// `Stopped` -- propagates unchanged.
+///
+/// #8367: wraps `sink` in [`push_checked_lazy_item_for_label`] so a staged
+/// `LazySeq` (from `map(f)`) cannot escape this `label` with an unexecuted
+/// `break` still deferred inside its stage list.
 fn each_label_generic<S: EvalSemantics, V: DocumentValue>(
     name: &str,
     body: &Expr,
@@ -24627,7 +24666,12 @@ fn each_label_generic<S: EvalSemantics, V: DocumentValue>(
     cursor: Option<V::Cursor>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
-    match eval_each_generic::<S, V>(body, value, optional, cursor, sink) {
+    let lazy_fault = StashedEscape::new();
+    let flow = eval_each_generic::<S, V>(body, value, optional, cursor, &mut |item| {
+        push_checked_lazy_item_for_label(&lazy_fault, item, sink)
+    });
+    let flow = lazy_fault.resume(flow, crate::jq::eval::direct_pattern_retry(body));
+    match flow {
         Flow::Escaped(Control::Break(label)) if label == name => Flow::Exhausted,
         other => other,
     }
