@@ -154,6 +154,19 @@ pub mod oracle {
     }
 }
 
+/// The files jq reads separately: each existing file for [`Entry::Files`], or the whole stream as
+/// one input for standard input.
+fn read_sources<'a>(case: &'a Case, stream: &'a [u8]) -> Vec<&'a [u8]> {
+    match case.entry {
+        Entry::Files => case
+            .files
+            .iter()
+            .filter_map(|f| f.data.as_deref())
+            .collect(),
+        Entry::StdinFile | Entry::StdinPipe => vec![stream],
+    }
+}
+
 /// The bytes jq's last read comes from: the last named file's, or standard input's.
 fn last_read_source(case: &Case) -> Vec<u8> {
     match case.entry {
@@ -420,12 +433,17 @@ pub fn run_case(cfg: &Config, case: Case, dir: &Path) -> Result<Outcome, String>
         }
     }
     let stream = case.stream();
+    let files = read_sources(&case, &stream);
+    let file_lens = match case.entry {
+        Entry::Files => files.iter().map(|f| f.len()).collect(),
+        Entry::StdinFile | Entry::StdinPipe => Vec::new(),
+    };
     let escapes_valid = if classify::bad_escape(&stream) {
         Some(variant(&escapes_made_valid(&case), dir, "valid")?.transcripts)
     } else {
         None
     };
-    let (nul_twin, twin_before_fault) = match classify::nul_twin(&stream, case.flags.seq) {
+    let (nul_twin, twin_before_fault) = match classify::nul_twin_in(&files, case.flags.seq) {
         Some(twin) => {
             let v = variant(&with_stream(&case, &twin), dir, "twin")?;
             (Some(v.transcripts), v.before_fault)
@@ -434,12 +452,13 @@ pub fn run_case(cfg: &Config, case: Case, dir: &Path) -> Result<Outcome, String>
     };
     let facts = classify::Facts {
         before_fault: [k171, k182],
-        before_nul: classify::values_before_nul(&stream, case.flags.seq)
+        before_nul: classify::values_before_nul_in(&files, case.flags.seq)
             .map_err(|e| e.to_string())?,
         escapes_valid,
         nul_twin,
         twin_before_fault,
         last_read_holds_rs: classify::last_read_holds_rs(&last_read_source(&case)),
+        file_lens,
     };
     let class = classify::classify(&stream, &subject, &jq171, &jq182, shape(&case, cfg), &facts);
     let kind = classify::kind(&subject, &jq171);

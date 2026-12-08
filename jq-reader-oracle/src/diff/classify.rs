@@ -60,6 +60,27 @@ pub struct Facts {
     /// jq 1.7.1's last read, the one that reaches the end of the last file, holds an RS
     /// ([`last_read_holds_rs`]): the ground of #2998's drop under `--seq`.
     pub last_read_holds_rs: bool,
+    /// Byte lengths of the files jq reads separately (`Entry::Files`), summing to `stream.len()`.
+    /// Empty means `stream` is read as one input (a single file or standard input).
+    pub file_lens: Vec<usize>,
+}
+
+/// Split `stream` into the per-file slices jq reads separately (`Facts::file_lens`).
+fn stream_files<'a>(stream: &'a [u8], file_lens: &[usize]) -> Vec<&'a [u8]> {
+    if file_lens.is_empty() {
+        return vec![stream];
+    }
+    let mut out = Vec::with_capacity(file_lens.len());
+    let mut at = 0;
+    for &len in file_lens {
+        let end = (at + len).min(stream.len());
+        out.push(&stream[at..end]);
+        at = end;
+    }
+    if at < stream.len() {
+        out.push(&stream[at..]);
+    }
+    out
 }
 
 /// Whether jq 1.7.1's last read of `last` (the last file's bytes, or standard input's) holds an RS.
@@ -500,101 +521,192 @@ fn literal_ok(token: &[u8]) -> bool {
     matches!(r.next(), Ok(Some(Item::Value(_)))) && matches!(r.next(), Ok(None))
 }
 
-/// How many of the stream's first bytes are a BOM or the start of one.
-fn bom_prefix_len(stream: &[u8]) -> usize {
-    b"\xef\xbb\xbf"
-        .iter()
-        .zip(stream)
-        .take_while(|(a, b)| a == b)
-        .count()
+/// How many of `files`' leading bytes (concatenated) are a BOM or the start of one, together with
+/// their total byte length.
+fn bom_prefix_len_in(files: &[&[u8]]) -> (usize, usize) {
+    let mut total = 0usize;
+    let mut matched = 0usize;
+    let mut matching = true;
+    for &f in files {
+        total += f.len();
+        if matching {
+            for &b in f {
+                if matched < 3 && b == b"\xef\xbb\xbf"[matched] {
+                    matched += 1;
+                } else {
+                    matching = false;
+                    break;
+                }
+            }
+        }
+    }
+    (matched, total)
 }
 
-/// Every NUL that jq's tokenizer would see outside a string, with the files read as one stream (jq's
-/// parser never learns where a file ends), each with the byte that jq's parser rejects at that same
-/// position: `]` where the innermost open container is an object, `}` anywhere else.
+/// Every NUL that jq's tokenizer would see outside a string across `files`, each with its byte
+/// index in the concatenated stream and the byte that jq's parser rejects at that same position:
+/// `]` where the innermost open container is an object, `}` anywhere else.
 ///
-/// The model is jq's string state plus two of its fault rules:
+/// The model is jq's string state plus the fault and reset rules that move it:
 /// - a quote that ends an invalid literal (`a"`) is consumed by that literal's fault and opens no
 ///   string, where one after a valid literal (`1"`, `true"`) does (captured from jq 1.7.1 and 1.8.2
 ///   under `--seq`);
 /// - a fault resets the parser, so the containers open before a NUL are forgotten after it;
-/// - under `--seq` an RS resets it too, inside a string or not (jq abandons the text before it).
+/// - under `--seq` an RS resets it too, inside a string or not (jq abandons the text before it);
+/// - under `--seq`, a malformed BOM (1 or 2 BOM bytes followed by a non-BOM byte) leaves
+///   `bom_strip_position == 0xff` forever, so every later `jv_parser_next` call starts with
+///   `parser_reset` (`jv_parse.c:731-746, 770-775`). Any string, container, or literal left open
+///   when a call returns — at every jq 1.7.1 `fgets(buf, 4096, f)` boundary (a newline, 4,095
+///   bytes without one, or end of file) and after every completed value or fault — is dropped
+///   (#8401).
 ///
 /// A leading BOM, or the start of one, is the parser's BOM state, not literal bytes.
-fn nuls_outside(stream: &[u8], seq: bool) -> Vec<(usize, u8)> {
+fn nuls_outside_in(files: &[&[u8]], seq: bool) -> Vec<(usize, u8)> {
     let mut out = Vec::new();
     let mut open = Vec::new();
     let mut token = Vec::new();
     let mut st = 0; // 0 normal, 1 string, 2 escape
-    // jq's parser takes a leading BOM, or the start of one, off the stream before it tokenizes.
-    let bom = bom_prefix_len(stream);
-    for (i, &b) in stream.iter().enumerate().skip(bom) {
-        if seq && b == 0x1e {
-            st = 0;
-            open.clear();
-            token.clear();
-            continue;
-        }
-        match st {
-            0 => {
-                if b == 0 {
-                    let twin = if open.last() == Some(&b'{') { b']' } else { b'}' };
-                    out.push((i, twin));
+                    // jq's parser takes a leading BOM, or the start of one, off the stream before it tokenizes.
+    let (bom, total) = bom_prefix_len_in(files);
+    let bom_reset = seq && (bom == 1 || bom == 2) && bom < total;
+    let mut base = 0usize;
+    for &file in files {
+        let mut pos = 0usize;
+        while pos < file.len() {
+            let chunk_end = if bom_reset {
+                let limit = (pos + 4095).min(file.len());
+                match file[pos..limit].iter().position(|&b| b == b'\n') {
+                    Some(nl) => pos + nl + 1,
+                    None => limit,
+                }
+            } else {
+                file.len()
+            };
+            if bom_reset {
+                st = 0;
+                open.clear();
+                token.clear();
+            }
+            for (offset, &b) in file[pos..chunk_end].iter().enumerate() {
+                let i = base + pos + offset;
+                if i < bom {
+                    continue;
+                }
+                if seq && b == 0x1e {
+                    st = 0;
                     open.clear();
                     token.clear();
-                } else if b == b'"' {
-                    let faults = !token.is_empty() && !literal_ok(&token);
-                    token.clear();
-                    if faults {
-                        open.clear();
-                    } else {
-                        st = 1;
-                    }
-                } else if literal_byte(b) {
-                    token.push(b);
-                } else {
-                    token.clear();
-                    match b {
-                        b'[' | b'{' => open.push(b),
-                        b']' | b'}' => {
-                            open.pop();
+                    continue;
+                }
+                match st {
+                    0 => {
+                        if b == 0 {
+                            let twin = if open.last() == Some(&b'{') {
+                                b']'
+                            } else {
+                                b'}'
+                            };
+                            out.push((i, twin));
+                            open.clear();
+                            token.clear();
+                        } else if b == b'"' {
+                            let had_token = !token.is_empty();
+                            let ok = !had_token || literal_ok(&token);
+                            token.clear();
+                            if !ok {
+                                open.clear();
+                            } else if !(bom_reset && had_token && open.is_empty()) {
+                                // A top-level valid literal before `"` finishes a value and
+                                // returns from `jv_parser_next`; under `bom_reset`, the next call
+                                // runs `parser_reset` and drops the string the `"` opened.
+                                st = 1;
+                            }
+                        } else if literal_byte(b) {
+                            token.push(b);
+                        } else {
+                            let had_token = !token.is_empty();
+                            let literal_faults = had_token && bom_reset && !literal_ok(&token);
+                            let literal_done =
+                                had_token && bom_reset && open.is_empty() && !literal_faults;
+                            token.clear();
+                            if literal_faults {
+                                open.clear();
+                            } else {
+                                match b {
+                                    b'[' | b'{' => {
+                                        if !literal_done {
+                                            open.push(b);
+                                        }
+                                    }
+                                    b']' | b'}' => {
+                                        let matches = matches!(
+                                            (open.last(), b),
+                                            (Some(b'['), b']') | (Some(b'{'), b'}')
+                                        );
+                                        if bom_reset && !matches {
+                                            open.clear();
+                                        } else {
+                                            open.pop();
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
-                        _ => {}
                     }
+                    1 if b == b'\\' => st = 2,
+                    1 if b == b'"' => st = 0,
+                    2 => st = 1,
+                    _ => {}
                 }
             }
-            1 if b == b'\\' => st = 2,
-            1 if b == b'"' => st = 0,
-            2 => st = 1,
-            _ => {}
+            pos = chunk_end;
         }
+        base += file.len();
     }
     out
 }
 
-/// The first NUL outside a string ([`nuls_outside`]): its index, and its line and column as jq's
-/// parser counts them (a line's first byte is column 1; a leading BOM is not counted).
-fn nul_outside(stream: &[u8], seq: bool) -> Option<(usize, (u64, u64))> {
-    let i = nuls_outside(stream, seq).first()?.0;
+/// The first NUL outside a string ([`nuls_outside_in`]): its index in the concatenated stream, and
+/// its line and column as jq's parser counts them (a line's first byte is column 1; a leading BOM
+/// is not counted).
+fn nul_outside_in(files: &[&[u8]], seq: bool) -> Option<(usize, (u64, u64))> {
+    let i = nuls_outside_in(files, seq).first()?.0;
     // A leading BOM, or the start of one, is not counted (jq 1.7.1 and 1.8.2: `\xef}` faults at
     // line 1, column 1).
-    let pre = &stream[bom_prefix_len(stream)..i];
-    let line = pre.iter().filter(|&&b| b == b'\n').count() as u64 + 1;
-    let col = match pre.iter().rposition(|&b| b == b'\n') {
-        Some(nl) => pre.len() - nl - 1,
-        None => pre.len(),
-    } as u64;
+    let (bom, _) = bom_prefix_len_in(files);
+    let mut line = 1u64;
+    let mut col = 0u64;
+    let mut base = 0usize;
+    'outer: for &file in files {
+        for (offset, &b) in file.iter().enumerate() {
+            let idx = base + offset;
+            if idx >= i {
+                break 'outer;
+            }
+            if idx < bom {
+                continue;
+            }
+            if b == b'\n' {
+                line += 1;
+                col = 0;
+            } else {
+                col += 1;
+            }
+        }
+        base += file.len();
+    }
     Some((i, (line, col + 1)))
 }
 
-/// E2's trigger: a NUL that jq's tokenizer would see outside a string (`nul_outside`).
+/// E2's trigger: a NUL that jq's tokenizer would see outside a string (`nul_outside_in`).
 pub fn nul_outside_string(stream: &[u8], seq: bool) -> bool {
-    nul_outside(stream, seq).is_some()
+    nul_outside_in(&[stream], seq).is_some()
 }
 
 /// The stream as E2 reads it, for the releases to run: every NUL outside a string
-/// ([`nuls_outside`]) replaced by a byte that jq's parser rejects at that same position, and every
-/// NUL inside one by `0x01`, another control character.
+/// ([`nuls_outside_in`]) replaced by a byte that jq's parser rejects at that same position, and
+/// every NUL inside one by `0x01`, another control character.
 /// - **Outside a string:** jq master's NUL rule (jqlang/jq#3606) gives the column such a byte gives,
 ///   on every shape captured for #7966 (`1\0`, `[1\0x`, `true\0`, `tr\0ue`, `[[1]1\0]`). So the
 ///   releases' run over the twin is jq's answer after a fault at each NUL: E2's floor for what
@@ -603,15 +715,23 @@ pub fn nul_outside_string(stream: &[u8], seq: bool) -> bool {
 ///   So jq 1.7.1's run over the twin is the pin's answer for it.
 ///
 /// `None` without a NUL.
-pub fn nul_twin(stream: &[u8], seq: bool) -> Option<Vec<u8>> {
-    if !stream.contains(&0) {
+pub fn nul_twin_in(files: &[&[u8]], seq: bool) -> Option<Vec<u8>> {
+    if !files.iter().any(|f| f.contains(&0)) {
         return None;
     }
-    let mut twin: Vec<u8> = stream.iter().map(|&b| if b == 0 { 1 } else { b }).collect();
-    for (at, byte) in nuls_outside(stream, seq) {
+    let mut twin: Vec<u8> = files
+        .iter()
+        .flat_map(|f| f.iter().map(|&b| if b == 0 { 1 } else { b }))
+        .collect();
+    for (at, byte) in nuls_outside_in(files, seq) {
         twin[at] = byte;
     }
     Some(twin)
+}
+
+/// [`nul_twin_in`] for a single file or standard input.
+pub fn nul_twin(stream: &[u8], seq: bool) -> Option<Vec<u8>> {
+    nul_twin_in(&[stream], seq)
 }
 
 /// A byte jq's tokenizer adds to a literal (a number, `true`, ...): anything but whitespace, a
@@ -626,30 +746,54 @@ fn literal_byte(b: u8) -> bool {
 /// What jq 1.7.1's reader gives from the bytes wholly before the first NUL outside a string, up to
 /// its first parse error, as `jq -c` prints each value. A literal the NUL ends is not one of them:
 /// E2 makes the NUL a parse error, so there is no NUL-ended number. `None` without such a NUL.
-pub fn values_before_nul(stream: &[u8], seq: bool) -> crate::reader::Result<Option<Vec<Vec<u8>>>> {
+pub fn values_before_nul_in(
+    files: &[&[u8]],
+    seq: bool,
+) -> crate::reader::Result<Option<Vec<Vec<u8>>>> {
     use crate::reader::{Item, Opts, PortReader, Reader, Release, Source, PARSE_SEQ};
-    let Some((i, _)) = nul_outside(stream, seq) else {
+    let Some((i, _)) = nul_outside_in(files, seq) else {
         return Ok(None);
     };
+    let stream: Vec<u8> = files.iter().flat_map(|f| f.iter().copied()).collect();
     let mut end = i;
     while end > 0 && literal_byte(stream[end - 1]) {
         end -= 1;
+    }
+    let mut sources = Vec::new();
+    let mut left = end;
+    for (idx, &f) in files.iter().enumerate() {
+        let take = left.min(f.len());
+        sources.push(Source {
+            name: format!("before-nul-{idx}"),
+            data: Some(f[..take].to_vec()),
+        });
+        left -= take;
+        if left == 0 {
+            break;
+        }
+    }
+    if sources.is_empty() {
+        sources.push(Source {
+            name: "before-nul".into(),
+            data: Some(Vec::new()),
+        });
     }
     let opts = Opts {
         flags: if seq { PARSE_SEQ } else { 0 },
         raw: false,
         slurp: false,
     };
-    let source = Source {
-        name: "before-nul".into(),
-        data: Some(stream[..end].to_vec()),
-    };
-    let mut r = PortReader::new(Release::V171, opts, vec![source])?;
+    let mut r = PortReader::new(Release::V171, opts, sources)?;
     let mut out = Vec::new();
     while let Some(Item::Value(v)) = r.next()? {
         out.push(v);
     }
     Ok(Some(out))
+}
+
+/// [`values_before_nul_in`] for a single file or standard input.
+pub fn values_before_nul(stream: &[u8], seq: bool) -> crate::reader::Result<Option<Vec<Vec<u8>>>> {
+    values_before_nul_in(&[stream], seq)
 }
 
 fn position(msg: &[u8]) -> Option<(u64, u64)> {
@@ -734,7 +878,8 @@ pub fn e2_consistent(
     shape: Shape,
     facts: &Facts,
 ) -> bool {
-    let Some((_, npos)) = nul_outside(stream, shape.seq) else {
+    let files = stream_files(stream, &facts.file_lens);
+    let Some((_, npos)) = nul_outside_in(&files, shape.seq) else {
         return false;
     };
     // What follows a fault is E1's best effort. Its floor is the releases' answer, over the stream
@@ -800,7 +945,8 @@ fn e2_pending(
     shape: Shape,
     facts: &Facts,
 ) -> bool {
-    let Some((_, npos)) = nul_outside(stream, shape.seq) else {
+    let files = stream_files(stream, &facts.file_lens);
+    let Some((_, npos)) = nul_outside_in(&files, shape.seq) else {
         return false;
     };
     if [r171, r182].iter().any(|r| fault_before_nul(r, npos)) {
@@ -1650,7 +1796,10 @@ mod tests {
         // `]` inside an object, `}` anywhere else; only the first NUL outside a string.
         assert_eq!(nul_twin(b"1\x00", false), Some(b"1}".to_vec()));
         assert_eq!(nul_twin(b"[1\x00x,2]", false), Some(b"[1}x,2]".to_vec()));
-        assert_eq!(nul_twin(b"{\"a\":1\x00}", false), Some(b"{\"a\":1]}".to_vec()));
+        assert_eq!(
+            nul_twin(b"{\"a\":1\x00}", false),
+            Some(b"{\"a\":1]}".to_vec())
+        );
         assert_eq!(nul_twin(b"[{}\x00]", false), Some(b"[{}}]".to_vec()));
         assert_eq!(
             nul_twin(b"\"{\\\"\x00\" \x00", false),
@@ -1663,7 +1812,10 @@ mod tests {
             nul_twin(b"\x1ea\"\x00\"\"\n", true),
             Some(b"\x1ea\"}\"\"\n".to_vec())
         );
-        assert_eq!(nul_twin(b"\x1e1\"\x00\"\n", true), Some(b"\x1e1\"\x01\"\n".to_vec()));
+        assert_eq!(
+            nul_twin(b"\x1e1\"\x00\"\n", true),
+            Some(b"\x1e1\"\x01\"\n".to_vec())
+        );
         // Every NUL outside a string, and a fault forgets the open containers.
         assert_eq!(
             nul_twin(b"\x1e\x00\x00\"\"\n", true),
@@ -1675,7 +1827,10 @@ mod tests {
             nul_twin(b"\"\x1e\"\"\x00\"3\n", true),
             Some(b"\"\x1e\"\"}\"3\n".to_vec())
         );
-        assert_eq!(nul_twin(b"\xef\x00\"9\n", true), Some(b"\xef}\"9\n".to_vec()));
+        assert_eq!(
+            nul_twin(b"\xef\x00\"9\n", true),
+            Some(b"\xef}\"9\n".to_vec())
+        );
         // A leading BOM is no literal: the quote after it opens a string.
         assert_eq!(
             nul_twin(b"\xef\xbb\xbf\"\"\x00", false),
@@ -1695,7 +1850,11 @@ mod tests {
             ..Shape::default()
         };
         let stream = b"\"a\x00\" }\n2\n";
-        let real = tb(b"[\"E\",\"Invalid string at line 1, column 4\",\"<stdin>\",1]\n", b"", 0);
+        let real = tb(
+            b"[\"E\",\"Invalid string at line 1, column 4\",\"<stdin>\",1]\n",
+            b"",
+            0,
+        );
         let t = tb(
             b"[\"E\",\"Invalid string at line 1, column 4\",\"<stdin>\",1]\n[\"E\",\"Unmatched '}' at line 1, column 6\",\"<stdin>\",1]\n[\"V\",2,\"<stdin>\",2]\n",
             b"",
@@ -1710,19 +1869,28 @@ mod tests {
             b"",
             0,
         );
-        assert_eq!(classify(stream, &later, &real, &real, trace, &facts), Class::E2);
+        assert_eq!(
+            classify(stream, &later, &real, &real, trace, &facts),
+            Class::E2
+        );
         let extra = tb(
             b"[\"E\",\"Invalid string at line 1, column 4\",\"<stdin>\",1]\n[\"V\",7,\"<stdin>\",1]\n[\"V\",2,\"<stdin>\",2]\n",
             b"",
             0,
         );
-        assert_ne!(classify(stream, &extra, &real, &real, trace, &facts), Class::E2);
+        assert_ne!(
+            classify(stream, &extra, &real, &real, trace, &facts),
+            Class::E2
+        );
         let first = tb(
             b"[\"E\",\"Invalid string at line 1, column 5\",\"<stdin>\",1]\n[\"V\",2,\"<stdin>\",2]\n",
             b"",
             0,
         );
-        assert_ne!(classify(stream, &first, &real, &real, trace, &facts), Class::E2);
+        assert_ne!(
+            classify(stream, &first, &real, &real, trace, &facts),
+            Class::E2
+        );
     }
 
     /// #7991, seed 1 case 10439: a NUL inside a string, then one outside it. The first fault is the
@@ -1918,5 +2086,150 @@ mod tests {
         // A value the twin does not print either is still a bug.
         let s8 = tb(b"\x1e8\n", &s.stderr, 0);
         assert_eq!(classify(stream, &s8, &r, &r, seq, &with), Class::BugAgree);
+    }
+
+    /// #8401, seed 1 case 6094 (`--seq -s` over three files): a malformed BOM leaves
+    /// `bom_strip_position == 0xff`, so every later `jv_parser_next` call starts with
+    /// `parser_reset`. The string opened in `a.json` is dropped at the read boundary, so the NUL
+    /// in `b.json` is outside a string (twin `}`), and `succinctly jq` matches E2.
+    #[test]
+    fn malformed_bom_under_seq_resets_across_reads_8401() {
+        let a: &[u8] = b"\xef \"\\u00";
+        let m: &[u8] = b"\n";
+        let b: &[u8] = b"00\x00\" 9\n";
+        let files = [a, m, b];
+        let stream: Vec<u8> = files.iter().flat_map(|f| f.iter().copied()).collect();
+        assert_eq!(nuls_outside_in(&files, true), vec![(10, b'}')]);
+        assert_eq!(nul_outside_in(&files, true), Some((10, (2, 3))));
+        assert_eq!(
+            nul_twin_in(&files, true),
+            Some(b"\xef \"\\u00\n00}\" 9\n".to_vec())
+        );
+
+        let shape = Shape {
+            slurp: true,
+            seq: true,
+            ..Shape::default()
+        };
+        let r = tb(b"\x1e[0,9]\n", b"", 0);
+        let twin = tb(
+            b"\x1e[]\n",
+            b"jq: ignoring parse error: Unmatched '}' at line 2, column 3 (need RS to resync)\n",
+            0,
+        );
+        let s = tb(
+            b"\x1e[]\n",
+            b"jq: ignoring parse error: Invalid character at line 2, column 3 (need RS to resync)\n",
+            0,
+        );
+        let facts = Facts {
+            before_nul: values_before_nul_in(&files, true).expect("the 1.7.1 reader"),
+            nul_twin: Some((twin.clone(), twin)),
+            twin_before_fault: [Some(0), Some(0)],
+            file_lens: files.iter().map(|f| f.len()).collect(),
+            ..Facts::default()
+        };
+        assert_eq!(classify(&stream, &s, &r, &r, shape, &facts), Class::E2);
+
+        // Control with no BOM: the string stays open across `a.json`/`m.json`/`b.json`, so the
+        // NUL is inside the string and gets the `0x01` twin.
+        let no_bom: [&[u8]; 3] = [b"\"\\u00", b"\n", b"00\x00\" 9\n"];
+        assert_eq!(nuls_outside_in(&no_bom, true), Vec::new());
+        assert_eq!(
+            nul_twin_in(&no_bom, true),
+            Some(b"\"\\u00\n00\x01\" 9\n".to_vec())
+        );
+
+        // Non-`--seq` mode is unchanged (a malformed BOM faults before scanning, no read resets).
+        assert_eq!(nuls_outside_in(&files, false), Vec::new());
+        assert_eq!(
+            nul_twin_in(&files, false),
+            Some(b"\xef \"\\u00\n00\x01\" 9\n".to_vec())
+        );
+    }
+
+    #[test]
+    fn malformed_bom_reset_boundaries_and_bom_variants_8401() {
+        // 2-byte malformed BOM (`\xef\xbb` + non-`\xbf`): same reset under `--seq`.
+        assert_eq!(
+            nul_twin(b"\xef\xbb \"a\nb\x00\"\n", true),
+            Some(b"\xef\xbb \"a\nb}\"\n".to_vec())
+        );
+        // Split 2-byte malformed BOM across files, no newline before the NUL.
+        let split_bom: [&[u8]; 4] = [b"\xef", b"\xbb", b" \"a", b"b\x00\"\n"];
+        assert_eq!(nuls_outside_in(&split_bom, true), vec![(6, b'}')]);
+        assert_eq!(
+            nul_twin_in(&split_bom, true),
+            Some(b"\xef\xbb \"ab}\"\n".to_vec())
+        );
+
+        // Valid 3-byte BOM (`\xef\xbb\xbf`): no malformed-BOM reset; string stays open across
+        // files and newlines.
+        let valid_bom: [&[u8]; 3] = [b"\xef\xbb\xbf\x1e\"a", b"\n", b"b\x00\"\n"];
+        assert_eq!(nuls_outside_in(&valid_bom, true), Vec::new());
+        assert_eq!(
+            nul_twin_in(&valid_bom, true),
+            Some(b"\xef\xbb\xbf\x1e\"a\nb\x01\"\n".to_vec())
+        );
+
+        // File seam with no newline: separate files cut `fgets`, concatenated stdin does not.
+        let seam: [&[u8]; 2] = [b"\xef \"a", b"b\x00\"\n"];
+        assert_eq!(nuls_outside_in(&seam, true), vec![(5, b'}')]);
+        assert_eq!(nul_twin_in(&seam, true), Some(b"\xef \"ab}\"\n".to_vec()));
+        assert_eq!(nuls_outside_in(&[b"\xef \"ab\x00\"\n"], true), Vec::new());
+        assert_eq!(
+            nul_twin(b"\xef \"ab\x00\"\n", true),
+            Some(b"\xef \"ab\x01\"\n".to_vec())
+        );
+
+        // Escape state dropped at a file seam: the quote opening the second file starts a string.
+        let esc_seam: [&[u8]; 2] = [b"\xef \"\\", b"\"\x00\"\n"];
+        assert_eq!(nuls_outside_in(&esc_seam, true), Vec::new());
+        assert_eq!(
+            nul_twin_in(&esc_seam, true),
+            Some(b"\xef \"\\\"\x01\"\n".to_vec())
+        );
+
+        // 4,095-byte no-newline `fgets` boundary (counting from raw byte 0, including the BOM
+        // prefix byte): byte 4,094 stays in the string; byte 4,095 starts the next read after
+        // `parser_reset`, outside the string.
+        let mut at_4094 = b"\xef \"a".to_vec();
+        at_4094.resize(4094, b'x');
+        at_4094.extend_from_slice(b"\x00\"\n");
+        assert_eq!(nuls_outside_in(&[&at_4094], true), Vec::new());
+        assert_eq!(nul_twin(&at_4094, true).expect("has NUL")[4094], 1);
+
+        let mut at_4095 = b"\xef \"a".to_vec();
+        at_4095.resize(4095, b'x');
+        at_4095.extend_from_slice(b"\x00\"\n");
+        assert_eq!(nuls_outside_in(&[&at_4095], true), vec![(4095, b'}')]);
+        assert_eq!(nul_twin(&at_4095, true).expect("has NUL")[4095], b'}');
+
+        // Open object container is dropped across a read boundary (`}` twin, not `]`), but kept
+        // on the same read (`]` twin).
+        assert_eq!(
+            nul_twin_in(&[b"\xef {\"a\":1", b"\x00}\n"], true),
+            Some(b"\xef {\"a\":1}}\n".to_vec())
+        );
+        assert_eq!(
+            nul_twin(b"\xef {\"a\":1\x00}\n", true),
+            Some(b"\xef {\"a\":1]}\n".to_vec())
+        );
+
+        // Mid-read completed top-level literal before `"` or `{`: `jv_parser_next` returns the
+        // value, and the next call resets the parser, dropping the quote or `{`.
+        assert_eq!(
+            nul_twin(b"\xef 1\"a\x00\"\n", true),
+            Some(b"\xef 1\"a}\"\n".to_vec())
+        );
+        assert_eq!(
+            nul_twin(b"\xef 1{\x00\n", true),
+            Some(b"\xef 1{}\n".to_vec())
+        );
+        // Inside an open array, `1` does not complete a top-level value, so `"` stays open.
+        assert_eq!(
+            nul_twin(b"\xef [1\"a\x00\"]\n", true),
+            Some(b"\xef [1\"a\x01\"]\n".to_vec())
+        );
     }
 }

@@ -87,18 +87,18 @@ For each case it runs both C readers in-process and the `--subject` binary as `j
       prefix alone: a reader bug that prints jq 1.8.2's twin values where jq 1.7.1's should end early there
       would read as E2.
     - **Both twin rules rest on the string-state model below.** A NUL put on the wrong side of a quote gets the
-      wrong twin, and the rules then judge against the wrong run: a correct answer can read as a bug (6094,
-      #8401), and an answer that happens to equal the wrong twin's run would pass.
-    - **Where a NUL is** is found with jq's string state plus the fault rules that move it (`nuls_outside`):
+      wrong twin, and the rules then judge against the wrong run: a correct answer can read as a bug, and an
+      answer that happens to equal the wrong twin's run would pass.
+    - **Where a NUL is** is found with jq's string state plus the fault and reset rules that move it
+      (`nuls_outside_in`):
       - a quote that ends an invalid literal opens no string;
       - a fault forgets the open containers;
       - an RS resets the parser under `--seq`;
-      - a leading BOM, or the start of one, is no literal.
-
-      One gap is known: under `--seq`, a malformed BOM (a lone `0xEF`, then a space) makes every later
-      `jv_parser_next` call start with `parser_reset`, so a string still open when a call returns is dropped, and
-      the model keeps it open (seed 1, case 6094: the NUL is outside a string, and jq 1.7.1 over the `}` twin is
-      succinctly's answer but for E2's wording; #8401).
+      - a leading BOM, or the start of one, is no literal;
+      - under `--seq`, a malformed BOM (1 or 2 BOM bytes followed by a non-BOM byte) leaves `bom_strip_position` at
+        `0xff`, so every later `jv_parser_next` call starts with `parser_reset`, dropping any open string, container,
+        or literal at every `fgets` read boundary (a newline, 4,095 bytes without one, or end of file) and after every
+        completed value or fault (#8401).
   - **`#5308`:** with the subject's echoed strings taken out, the output before jq's escape fault is exact, and the
     values and the exit status are those of jq on the stream with the escapes made valid.
 - **The floor** of all of them is the same: a value neither release prints is a bug. A line that is not JSON is such
