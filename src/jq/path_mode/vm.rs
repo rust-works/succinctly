@@ -1804,20 +1804,71 @@ fn fast_answer(
 }
 
 /// Whether `v` nests at most `depth` levels of arrays and objects below itself.
+///
+/// Memoizes each shared container by its storage key (#8391) so a shared DAG of depth <= `depth`
+/// is visited once per distinct container rather than once per path (`2^depth`).
 pub(super) fn nests_at_most(v: &OwnedValue, depth: usize) -> bool {
-    let mut stack = alloc::vec![(v, 0usize)];
-    while let Some((v, at)) = stack.pop() {
-        let kids: alloc::boxed::Box<dyn Iterator<Item = &OwnedValue>> = match v {
-            OwnedValue::Array(items) => alloc::boxed::Box::new(items.iter()),
-            OwnedValue::Object(map) => alloc::boxed::Box::new(map.values()),
-            _ => continue,
-        };
-        if at >= depth {
-            return false;
-        }
-        stack.extend(kids.map(|kid| (kid, at + 1)));
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    enum Key {
+        Array(usize, usize, usize),
+        Object(usize, usize),
     }
-    true
+    enum Kids<'a> {
+        Array(&'a [OwnedValue]),
+        Object(&'a FieldMap<OwnedValue>),
+    }
+    fn height(
+        v: &OwnedValue,
+        at: usize,
+        limit: usize,
+        memo: &mut alloc::collections::BTreeMap<Key, usize>,
+    ) -> Option<usize> {
+        let (key, kids) = match v {
+            OwnedValue::Array(items) => (
+                items.is_shared().then(|| {
+                    let (a, b, c) = items.storage_key();
+                    Key::Array(a, b, c)
+                }),
+                Kids::Array(items),
+            ),
+            OwnedValue::Object(map) => (
+                map.is_shared().then(|| {
+                    let (a, b) = map.storage_key();
+                    Key::Object(a, b)
+                }),
+                Kids::Object(map),
+            ),
+            _ => return Some(0),
+        };
+        if let Some(key) = &key {
+            if let Some(&h) = memo.get(key) {
+                return (at + h <= limit).then_some(h);
+            }
+        }
+        if at >= limit {
+            return None;
+        }
+        let mut max_child = 0usize;
+        match kids {
+            Kids::Array(items) => {
+                for kid in items {
+                    max_child = max_child.max(height(kid, at + 1, limit, memo)?);
+                }
+            }
+            Kids::Object(map) => {
+                for kid in map.values() {
+                    max_child = max_child.max(height(kid, at + 1, limit, memo)?);
+                }
+            }
+        }
+        let h = 1 + max_child;
+        if let Some(key) = key {
+            memo.insert(key, h);
+        }
+        Some(h)
+    }
+    let mut memo = alloc::collections::BTreeMap::new();
+    height(v, 0, depth, &mut memo).is_some()
 }
 
 /// [`fast_answer`] of the shapes that answer a value or leave it to the general path.
@@ -5637,7 +5688,7 @@ fn decide_if(program: &Expr, mode: EvalTag, wanted: bool) -> Option<Compiled> {
 #[inline(never)]
 pub(super) fn compile_for_value(program: &Expr) -> Option<Compiled> {
     let code = with_prelude(|prelude| {
-        compile::compile(&Interp::in_mode(prelude, EvalTag::Jq), program).ok()
+        compile::compile_for_value(&Interp::in_mode(prelude, EvalTag::Jq), program).ok()
     })?;
     Some(Compiled {
         code,

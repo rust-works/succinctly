@@ -900,12 +900,24 @@ struct Compiler<'c, 'e> {
     /// nodes that hold a call the machine runs only those whose code is every mode's
     /// ([`Compiler::staged_leaf`]); it declines the rest.
     staged: bool,
+    /// Compiling for the re-index bridge's shared-value run ([`super::compile_for_value`], #8391):
+    /// no builtin compiles as a native leaf that delegates back to the shipped evaluator (which
+    /// would write the shared value out as JSON with no budget), and `Expr::TrackedVar` compiles
+    /// directly as an owned constant without copying shared subtrees.
+    shared: bool,
 }
 
 /// Compile `program`, or say why the machine declines it.
 pub(super) fn compile<'e>(it: &Interp<'e>, program: &'e Expr) -> Result<Code, String> {
     super::note(super::super::CallMachineEvent::Compiled);
-    compile_moving(it, program, true, true, true)
+    compile_moving(it, program, true, true, true, false)
+}
+
+/// Compile `program` to run over a shared value as it is held (#7946, #8391): every prelude
+/// builtin runs on the machine's own bytecode instead of delegating back to the shipped evaluator.
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
+pub(super) fn compile_for_value<'e>(it: &Interp<'e>, program: &'e Expr) -> Result<Code, String> {
+    compile_moving(it, program, true, true, true, true)
 }
 
 /// [`compile`] with or without last-use moves (`moves: false`: every read a `Load`, no `Kill`),
@@ -920,15 +932,17 @@ pub(super) fn compile_built<'e>(
     jumps: bool,
     leaves: bool,
 ) -> Result<Code, String> {
-    compile_moving(it, program, moves, jumps, leaves)
+    compile_moving(it, program, moves, jumps, leaves, false)
 }
 
+#[allow(clippy::fn_params_excessive_bools)]
 fn compile_moving<'e>(
     it: &Interp<'e>,
     program: &'e Expr,
     moves: bool,
     jumps: bool,
     leaves: bool,
+    shared: bool,
 ) -> Result<Code, String> {
     if any_subexpr(program, &mut declined_anywhere) {
         return Err(String::from("a form the machine does not run"));
@@ -951,8 +965,9 @@ fn compile_moving<'e>(
     // nothing more is the last.
     let (mut tracks, mut paths) = (false, counts_labels(program, it.mode));
     loop {
-        let (code, saw_paths, saw_tracking) =
-            compile_pass(it, program, moves, jumps, leaves, tracks, paths, extensions)?;
+        let (code, saw_paths, saw_tracking) = compile_pass(
+            it, program, moves, jumps, leaves, tracks, paths, extensions, shared,
+        )?;
         if (paths || !saw_paths) && (tracks || !saw_tracking) {
             // A leaf reads an extension on the shipped evaluator over a node of the document
             // (#8314), so the run reads its document through the index whatever it holds: a path
@@ -1194,6 +1209,7 @@ fn compile_pass<'e>(
     tracks: bool,
     paths: bool,
     extensions: bool,
+    shared: bool,
 ) -> Result<(Code, bool, bool), String> {
     let mut c = Compiler {
         it,
@@ -1257,6 +1273,7 @@ fn compile_pass<'e>(
             let rules = Rules::of_mode(it.mode);
             !rules.native_operators() || !rules.depth_first()
         },
+        shared,
     };
     let main = c.new_func("", 0, 0, Vec::new());
     c.pending.push((main, Body::Main(program), Vec::new()));
@@ -1381,6 +1398,9 @@ struct Rule {
     /// where jq's `STOREVN`s change what a `//`, `reduce` or `foreach` answers, so the machine
     /// runs each itself and none is in a leaf.
     undo: bool,
+    /// Compiling for [`compile_for_value`] (#8391): `Expr::TrackedVar` is kept out of `Interp`
+    /// leaves so it compiles to [`Insn::Const`] without promoting identities.
+    shared: bool,
 }
 
 /// The path forms (#7977 step 8): `path(f)` and the builtins jq defines over it (`paths`,
@@ -1892,6 +1912,20 @@ fn blocked_in_leaf(e: &Expr, collected: bool, rule: Rule) -> bool {
         Expr::Alternative(..) | Expr::Reduce { .. } | Expr::Foreach { .. } if rule.undo => {
             Visit::Found
         }
+        // #8391: in `compile_for_value`, `Expr::TrackedVar` compiles directly to `Insn::Const`
+        // rather than entering `Interp::eval`, whose `promote_identities` would copy shared DAGs.
+        Expr::TrackedVar(_) if rule.shared => Visit::Found,
+        // #8391: in `compile_for_value`, keep `getpath` and static-chain assignments out of
+        // `Interp` leaves (`is_path_form` in a non-native leaf would set `code.identities` and
+        // cause `shared_value_code` to decline the program).
+        Expr::Builtin(Builtin::GetPath(_)) if rule.shared && !rule.tracks => Visit::Found,
+        e if rule.shared
+            && !rule.tracks
+            && is_assignment(e)
+            && assigned_path(e).is_some_and(|p| static_chain(p).is_some()) =>
+        {
+            Visit::Found
+        }
         Expr::Iterate => {
             if collected {
                 Visit::Descend
@@ -2108,6 +2142,26 @@ fn static_chain(p: &Expr) -> Option<Chain> {
     Some(Chain { keys, each })
 }
 
+/// A single static path chain or a comma of static path chains (e.g. `.a, .b`), for `del`/`pick`
+/// in [`compile_for_value`] (#8391).
+fn static_chains(p: &Expr) -> Option<Vec<Chain>> {
+    fn collect(e: &Expr, out: &mut Vec<Chain>) -> bool {
+        match e {
+            Expr::Paren(inner) => collect(inner, out),
+            Expr::Comma(items) => !items.is_empty() && items.iter().all(|item| collect(item, out)),
+            other => match static_chain(other) {
+                Some(chain) => {
+                    out.push(chain);
+                    true
+                }
+                None => false,
+            },
+        }
+    }
+    let mut out = Vec::new();
+    collect(p, &mut out).then_some(out)
+}
+
 /// Names a leaf binds inside itself, and the names it reads.
 fn leaf_names(e: &Expr) -> (Vec<String>, Vec<String>) {
     let mut inside: Vec<String> = Vec::new();
@@ -2206,6 +2260,7 @@ impl<'e> Compiler<'_, 'e> {
             wide: self.wide,
             tracks: self.tracks,
             undo: self.undo,
+            shared: self.shared,
         }
     }
 
@@ -3155,6 +3210,7 @@ impl<'e> Compiler<'_, 'e> {
     /// ([`native_regex`], [`native_path`], [`native_sort`]) in this pass.
     fn native_builtin(&self, b: &Builtin) -> bool {
         !self.paths
+            && !self.shared
             && (native_regex(b) || native_path(b, false) || native_sort(b, false) || native_fold(b))
     }
 
@@ -3192,6 +3248,10 @@ impl<'e> Compiler<'_, 'e> {
             _ if self.staged && self.staged_leaf(e)? => self.leaf_code(e, false)?,
             Expr::Identity => {}
             Expr::Paren(inner) => self.expr(inner)?,
+            Expr::TrackedVar(tracked) if self.shared => {
+                let k = self.konst(tracked.value.clone());
+                self.emit(Insn::Const(k));
+            }
             Expr::Pipe(stages) => {
                 let last = stages.len().saturating_sub(1);
                 let mut i = 0;
@@ -3363,7 +3423,9 @@ impl<'e> Compiler<'_, 'e> {
             // `[R]` of a native regex builtin is one native leaf too, as the shipped evaluator
             // collects it, rather than a fork point and a backtrack per match (#7977 step 7), and
             // so is `[G]` of a path generator (`[paths]`, `[tostream]`, #8248).
-            Expr::Array(inner) if self.wide && !self.paths && collects_native(inner) => {
+            Expr::Array(inner)
+                if self.wide && !self.paths && !self.shared && collects_native(inner) =>
+            {
                 self.leaf_code(e, true)?;
             }
             // A `reduce` over a native path generator whose patterns, init and update hold nothing
@@ -3374,6 +3436,7 @@ impl<'e> Compiler<'_, 'e> {
                 if self.wide
                     && !self.staged
                     && !self.paths
+                    && !self.shared
                     && collects_native(source)
                     && over_node(e)
                     && self.folds_in_a_leaf(e)
@@ -3406,7 +3469,7 @@ impl<'e> Compiler<'_, 'e> {
                 self.emit(Insn::DupN);
                 // A `reduce` takes every output of its source, so a path generator there is one
                 // native leaf, as under a `[...]` (#8248).
-                if self.wide && !self.paths && collects_native(source) {
+                if self.wide && !self.paths && !self.shared && collects_native(source) {
                     self.leaf_code(source, true)?;
                 } else {
                     self.expr(source)?;
@@ -3720,6 +3783,12 @@ impl<'e> Compiler<'_, 'e> {
                 self.emit(Insn::Swap);
                 self.emit(Insn::SetPath);
             }
+            Expr::Builtin(Builtin::GetPath(path)) if self.shared && !self.tracks => {
+                self.emit(Insn::Dup);
+                self.subexp(path)?;
+                self.emit(Insn::Swap);
+                self.emit(Insn::GetPath);
+            }
             // `PATH_BEGIN; f; PATH_END`, when `f` is not one leaf (#7977 step 8).
             Expr::Builtin(Builtin::Path(f)) if !is_leaf(e, self.rule()) => {
                 let s = self.slot()?;
@@ -3749,7 +3818,7 @@ impl<'e> Compiler<'_, 'e> {
             // whole from them; over a value, written out and indexed again for the existing
             // evaluator (the bridge).
             Expr::Builtin(b @ (Builtin::SortBy(f) | Builtin::GroupBy(f)))
-                if self.native_builtin(b) && self.keys_leaf(f) =>
+                if !self.paths && native_sort(b, false) && self.keys_leaf(f) =>
             {
                 let hook = if matches!(b, Builtin::SortBy(_)) {
                     Hook::SortBy
@@ -3778,6 +3847,92 @@ impl<'e> Compiler<'_, 'e> {
             }
             Expr::Builtin(b) if self.native_builtin(b) => {
                 self.leaf_code(e, true)?;
+            }
+            // #8391: in `compile_for_value` (`self.shared`), `del(p)` and `pick(p)` over static
+            // path chain(s) compile with `ChainPaths` directly instead of calling
+            // `_sp_del`/`_sp_pick` (whose `path(f)` closure parameter would emit `PathBegin` and
+            // set `code.identities`), so `shared_value_code` accepts them without delegating back
+            // to the re-index bridge.
+            Expr::Builtin(Builtin::Del(f))
+                if self.shared && !self.paths && static_chains(f).is_some() =>
+            {
+                const DELETED: &str = "%del_paths";
+                let mut chains = static_chains(f).expect("checked above");
+                let dels = self.slot()?;
+                if chains.len() == 1 {
+                    self.code.chains.push(chains.pop().expect("len == 1"));
+                    let k =
+                        u32::try_from(self.code.chains.len() - 1).map_err(|_| "too many chains")?;
+                    self.emit(Insn::Dup);
+                    self.emit(Insn::ChainPaths(k));
+                    self.emit(Insn::Store(dels));
+                } else {
+                    let input = self.slot()?;
+                    let acc = self.slot()?;
+                    self.emit(Insn::Dup);
+                    self.emit(Insn::Store(input));
+                    self.emit(Insn::NewAcc(acc));
+                    for chain in chains {
+                        self.code.chains.push(chain);
+                        let k = u32::try_from(self.code.chains.len() - 1)
+                            .map_err(|_| "too many chains")?;
+                        self.emit(Insn::Load(0, input));
+                        self.emit(Insn::ChainPaths(k));
+                        let next = self.emit(Insn::Fork(0));
+                        self.emit(Insn::Each(false));
+                        self.emit(Insn::Append(acc));
+                        self.emit(Insn::Backtrack);
+                        self.patch(next);
+                    }
+                    self.emit(Insn::LoadAcc(acc));
+                    self.emit(Insn::Dup);
+                    self.emit(Insn::Store(dels));
+                    self.emit(Insn::LoadMove(0, input));
+                }
+                let delete = Expr::Builtin(Builtin::DelPaths(Box::new(Expr::Var(String::from(
+                    DELETED,
+                )))));
+                self.leaf_code_over(delete, &[(String::from(DELETED), dels)], false)?;
+                self.emit(Insn::Kill(dels));
+            }
+            Expr::Builtin(Builtin::Pick(f))
+                if self.shared && !self.paths && static_chains(f).is_some() =>
+            {
+                let chains = static_chains(f).expect("checked above");
+                let input = self.slot()?;
+                let acc = self.slot()?;
+                let at = self.slot()?;
+                self.emit(Insn::Dup);
+                self.emit(Insn::Store(input));
+                self.emit(Insn::Dup);
+                let null = self.konst(OwnedValue::Null);
+                self.emit(Insn::Const(null));
+                self.emit(Insn::Store(acc));
+                for chain in chains {
+                    self.code.chains.push(chain);
+                    let k =
+                        u32::try_from(self.code.chains.len() - 1).map_err(|_| "too many chains")?;
+                    self.emit(Insn::Load(0, input));
+                    self.emit(Insn::ChainPaths(k));
+                    let done = self.emit(Insn::Fork(0));
+                    self.emit(Insn::Each(false));
+                    self.emit(Insn::Dup);
+                    self.emit(Insn::Store(at));
+                    self.emit(Insn::Dup);
+                    self.emit(Insn::Load(0, input));
+                    self.emit(Insn::GetPath);
+                    self.emit(Insn::Dup);
+                    self.emit(Insn::Load(0, at));
+                    self.emit(Insn::Dup);
+                    self.emit(Insn::LoadMove(0, acc));
+                    self.emit(Insn::SetPath);
+                    self.emit(Insn::Store(acc));
+                    self.emit(Insn::Backtrack);
+                    self.patch(done);
+                }
+                self.emit(Insn::LoadMove(0, acc));
+                self.emit(Insn::Kill(input));
+                self.emit(Insn::Kill(at));
             }
             // `map(f)` whose `[.[] | f]` is one leaf (#8352): jq defines `map(f)` as
             // `[.[] | f]`, so it runs as that collect does when written out, one pass of
@@ -3840,6 +3995,34 @@ impl<'e> Compiler<'_, 'e> {
             // The assignments (#7977 step 8), as jq's parser spells them: `p = v` is
             // `_assign(p; v)` and `p |= u` is `_modify(p; u)`, prelude bodies the machine runs;
             // one that can be a leaf is one.
+            Expr::Assign { path, value }
+                if self.shared && !self.paths && static_chain(path).is_some() =>
+            {
+                let chain = static_chain(path).expect("checked above");
+                let val = self.slot()?;
+                let acc = self.slot()?;
+                self.emit(Insn::Dup);
+                self.subexp(value)?;
+                self.emit(Insn::Store(val));
+                self.emit(Insn::Dup);
+                self.emit(Insn::Store(acc));
+                self.code.chains.push(chain);
+                let k = u32::try_from(self.code.chains.len() - 1).map_err(|_| "too many chains")?;
+                self.emit(Insn::ChainPaths(k));
+                let done = self.emit(Insn::Fork(0));
+                self.emit(Insn::Each(false));
+                self.emit(Insn::Dup);
+                self.emit(Insn::Load(0, val));
+                self.emit(Insn::Swap);
+                self.emit(Insn::Dup);
+                self.emit(Insn::LoadMove(0, acc));
+                self.emit(Insn::SetPath);
+                self.emit(Insn::Store(acc));
+                self.emit(Insn::Backtrack);
+                self.patch(done);
+                self.emit(Insn::LoadMove(0, acc));
+                self.emit(Insn::Kill(val));
+            }
             Expr::Assign { path, value } if !is_leaf(e, self.rule()) => {
                 self.prelude_call("_sp_assign", &[path, value])?;
             }
@@ -3855,6 +4038,32 @@ impl<'e> Compiler<'_, 'e> {
             Expr::Update { path, filter } if !is_leaf(e, self.rule()) => {
                 self.prelude_call("_sp_modify", &[path, filter])?;
             }
+            Expr::CompoundAssign { op, path, value }
+                if self.shared
+                    && !self.paths
+                    && !self.alternatives
+                    && static_chain(path).is_some() =>
+            {
+                let arith_op = match op {
+                    AssignOp::Add => ArithOp::Add,
+                    AssignOp::Sub => ArithOp::Sub,
+                    AssignOp::Mul(flags) => ArithOp::Mul(*flags),
+                    AssignOp::Div => ArithOp::Div,
+                    AssignOp::Mod => ArithOp::Mod,
+                };
+                let rhs = self.slot()?;
+                self.emit(Insn::Dup);
+                self.subexp(value)?;
+                self.emit(Insn::Store(rhs));
+                self.modify_with(path, |c| {
+                    c.emit(Insn::Dup);
+                    c.emit(Insn::Load(0, rhs));
+                    c.emit(Insn::Swap);
+                    c.emit(Insn::Bin(arith_op));
+                    Ok(())
+                })?;
+                self.emit(Insn::Kill(rhs));
+            }
             Expr::CompoundAssign { op, path, value } if !is_leaf(e, self.rule()) => {
                 let name = match op {
                     AssignOp::Add => "_sp_upd_add",
@@ -3864,6 +4073,27 @@ impl<'e> Compiler<'_, 'e> {
                     AssignOp::Mod => "_sp_upd_mod",
                 };
                 self.update_with(name, path, value)?;
+            }
+            Expr::AlternativeAssign { path, value }
+                if self.shared
+                    && !self.paths
+                    && !self.alternatives
+                    && static_chain(path).is_some() =>
+            {
+                let rhs = self.slot()?;
+                self.emit(Insn::Dup);
+                self.subexp(value)?;
+                self.emit(Insn::Store(rhs));
+                self.modify_with(path, |c| {
+                    c.emit(Insn::Dup);
+                    let use_rhs = c.emit(Insn::JumpF(0));
+                    let end = c.emit(Insn::Jump(0));
+                    c.patch(use_rhs);
+                    c.emit(Insn::Load(0, rhs));
+                    c.patch(end);
+                    Ok(())
+                })?;
+                self.emit(Insn::Kill(rhs));
             }
             Expr::AlternativeAssign { path, value } if !is_leaf(e, self.rule()) => {
                 self.update_with("_sp_upd_alt", path, value)?;
@@ -4134,6 +4364,10 @@ impl<'e> Compiler<'_, 'e> {
     /// runs, `getpath` raises before the label, and an error or a `break` out of `filter` leaves
     /// the fold. `[in] -> [out]`.
     fn modify(&mut self, path: &'e Expr, filter: &'e Expr) -> C {
+        self.modify_with(path, |c| c.expr(filter))
+    }
+
+    fn modify_with(&mut self, path: &'e Expr, emit_filter: impl FnOnce(&mut Self) -> C) -> C {
         const DELETED: &str = "%modify_deleted";
         let value = self.slot()?;
         let deleted = self.slot()?;
@@ -4175,7 +4409,7 @@ impl<'e> Compiler<'_, 'e> {
         // A prelude label, as `_sp_modify`'s is: it can stop a `repeat` in `filter`.
         self.emit(Insn::Label(label, true));
         let none = self.emit(Insn::Fork(0));
-        self.expr(filter)?;
+        emit_filter(self)?;
         // `setpath($p; $v)` on the value, moved out of its slot so a write reuses its storage.
         self.emit(Insn::Dup);
         self.emit(Insn::Load(0, at));

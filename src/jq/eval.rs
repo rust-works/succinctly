@@ -18421,7 +18421,8 @@ fn has_direct_owned_builtin_head(expr: &Expr) -> bool {
         Expr::As {
             expr: source, body, ..
         } if matches!(source.as_ref(), Expr::TrackedVar(_)) => has_direct_owned_builtin_head(body),
-        Expr::Format(FormatType::Csv | FormatType::Tsv | FormatType::Sh) | Expr::Builtin(_) => true,
+        Expr::Format(FormatType::Csv | FormatType::Tsv | FormatType::Sh | FormatType::Base64d)
+        | Expr::Builtin(_) => true,
         _ => false,
     }
 }
@@ -18465,7 +18466,9 @@ fn eval_owned_direct_builtin_inner<S: EvalSemantics>(
             let substituted = substitute_var_tracked(body, var, &tracked.value);
             eval_owned_direct_builtin_inner::<S>(&substituted, input, reentry, sink)
         }
-        Expr::Format(fmt @ (FormatType::Csv | FormatType::Tsv | FormatType::Sh)) => {
+        Expr::Format(
+            fmt @ (FormatType::Csv | FormatType::Tsv | FormatType::Sh | FormatType::Base64d),
+        ) => {
             let res = format_owned::<S>(fmt, input, false).map(|s| OwnedValue::String(s.into()));
             Some(flow_from_owned_result(res, sink))
         }
@@ -18574,9 +18577,10 @@ enum SharedAsk {
 /// Any re-entry, not only [`Reentry::REBUILT`]: what reaches the machine is `expr` as the bridge
 /// would run it, already rerooted ([`Reentry::reroot`]), and it is self-contained or refused. The
 /// evaluator substitutes every variable bound outside the stage into the expression before the
-/// stage runs ([`substitute_vars`] writes the value's literal), and what is left for a variable it
-/// cannot write as a literal is a `TrackedVar` marker, which [`super::path_mode::shared_value_code`]
-/// refuses, as it refuses a name that does not resolve inside `expr` itself. A fold's step, whose
+/// stage runs ([`substitute_vars`] writes the value's literal, or a `TrackedVar` holding its
+/// `OwnedValue` directly, which [`super::path_mode::shared_value_code`] compiles as a constant
+/// without promoting identities, #8391); a name that does not resolve inside `expr` itself is
+/// still refused. A fold's step, whose
 /// re-entry ([`Reentry::Proven`]) was proven once for the whole loop, therefore reaches it as a
 /// lone stage does, and that is where a fold that builds a shared value spends its time.
 #[cold]
@@ -32223,6 +32227,16 @@ fn format_base64d<S: EvalSemantics>(
         return Ok(owned_string_from_decoded_bytes::<S>(result));
     }
 
+    // #8391: an array or object's JSON starts with `[` or `{`, which is never valid base64, so
+    // it always fails on byte 0 with a 14-byte truncated string preview. Building the preview via
+    // `dump_truncated_with` avoids serializing a shared DAG exponentially while producing the
+    // exact byte-for-byte error message jq 1.7.1 prints.
+    if matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_)) {
+        let preview = super::error::dump_truncated_with(S::TAG, value);
+        return Err(EvalError::base64_invalid_data(&OwnedValue::String(
+            preview.into(),
+        )));
+    }
     let s = match value {
         OwnedValue::String(s) => String::clone(s),
         _ => owned_to_string::<S>(value),
@@ -112234,7 +112248,7 @@ fn jq_wall_clock_secs(
 /// undefined behaviour; it saturates on arm64 and the year then wrapped,
 /// #3083) and read NaN as 0. The first field returned is the civil year
 /// (`tm_year + 1900`); the others are the `struct tm` fields as stored.
-fn broken_down_array_fields(arr: &[OwnedValue]) -> Option<[i64; 8]> {
+pub(crate) fn broken_down_array_fields(arr: &[OwnedValue]) -> Option<[i64; 8]> {
     let mut fields = [0i64; 8];
     for (i, (slot, element)) in fields.iter_mut().zip(arr).enumerate() {
         let offset = if i == 0 { 1900 } else { 0 };

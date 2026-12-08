@@ -7127,3 +7127,437 @@ fn reverse_chains_stay_one_native_leaf_and_match_jq_8364() {
         }
     }
 }
+
+/// Build a depth-`n` shared array DAG (`reduce range(n) as $i ({}; [., $i, .])`) directly.
+fn shared_array_dag_8391(depth: usize) -> OwnedValue {
+    let mut v = OwnedValue::Object(ObjectMap::new());
+    for i in 0..depth {
+        v = OwnedValue::array_from(alloc::vec![v.clone(), OwnedValue::Int(i as i64), v]);
+    }
+    v
+}
+
+/// Build a depth-`n` shared object DAG (`reduce range(n) as $i (1.5; {a: ., b: [., $i]})`) directly.
+fn shared_object_dag_8391(depth: usize) -> OwnedValue {
+    let mut v = OwnedValue::Float(1.5);
+    for i in 0..depth {
+        let mut map = FieldMap::new();
+        map.insert(String::from("a"), v.clone());
+        map.insert(
+            String::from("b"),
+            OwnedValue::array_from(alloc::vec![v, OwnedValue::Int(i as i64)]),
+        );
+        v = OwnedValue::Object(map.into());
+    }
+    v
+}
+
+/// #8391: `compile_for_value` never emits a native-delegating leaf (except `paths`'s walking leaf)
+/// and keeps `code.identities == false` for every builtin that used to delegate back to the
+/// re-index bridge over a shared DAG.
+#[test]
+fn compile_for_value_runs_delegated_builtins_without_native_leaves_8391() {
+    for filter in [
+        "indices(1)",
+        "index(1)",
+        "rindex(1)",
+        "to_entries | .[0].key",
+        "from_entries",
+        "with_entries(.) | length",
+        r#"with_entries(.key |= "x_" + .) | keys"#,
+        r#"with_entries(.key += "_y") | keys"#,
+        "with_entries(.value //= 0) | keys",
+        "with_entries(.value = 1) | .a",
+        "map_values(type)",
+        "del(.a) | keys",
+        "del(.a, .b) | keys",
+        "pick(.a) | keys",
+        "pick(.a, .b) | keys",
+        "first(paths(numbers))",
+        "first(leaf_paths)",
+        "[paths] | length",
+        "sort_by(type) | map(type)",
+        "group_by(type) | map(length)",
+        "unique_by(type) | map(type)",
+        "min_by(type) | type",
+        "max_by(type) | type",
+        "reverse | length",
+        "flatten(1) | length",
+        "bsearch(1)",
+        "inside([1])",
+    ] {
+        with_prelude(|prelude| {
+            let it = Interp::new(prelude);
+            let expr = program(filter);
+            let code =
+                compile::compile_for_value(&it, &expr).unwrap_or_else(|e| panic!("{filter}: {e}"));
+            assert!(
+                !code.identities,
+                "{filter}: compile_for_value must keep identities == false"
+            );
+            assert!(
+                code.leaves.iter().all(|leaf| !leaf.native || leaf.walks),
+                "{filter}: compile_for_value must not emit native-delegating leaves"
+            );
+        });
+    }
+}
+
+/// #8391: `nests_at_most` memoizes shared containers so a depth-30 DAG is checked in O(depth)
+/// visits instead of 2^30, and agrees with exact nesting depth at every boundary.
+#[test]
+fn nests_at_most_memoizes_shared_dags_8391() {
+    assert!(nests_at_most(&OwnedValue::Int(1), 0));
+    assert!(!nests_at_most(&OwnedValue::array_from(Vec::new()), 0));
+    assert!(nests_at_most(&OwnedValue::array_from(Vec::new()), 1));
+
+    // Depth-30 array DAG has height 31 (30 arrays + 1 leaf `{}`).
+    let arr_dag = shared_array_dag_8391(30);
+    assert!(!nests_at_most(&arr_dag, 30));
+    assert!(nests_at_most(&arr_dag, 31));
+    assert!(nests_at_most(&arr_dag, compile::CONTAINS_FAST_DEPTH));
+
+    // Depth-30 object DAG adds 2 nesting levels per step (`{a: prev, b: [prev, i]}` -> array +
+    // object), so its height is 60 (still within `CONTAINS_FAST_DEPTH = 64`).
+    let obj_dag = shared_object_dag_8391(30);
+    assert!(!nests_at_most(&obj_dag, 59));
+    assert!(nests_at_most(&obj_dag, 60));
+    assert!(nests_at_most(&obj_dag, compile::CONTAINS_FAST_DEPTH));
+
+    // Asymmetric shared DAG (`let s = [1]; [s, [s]]`): `s` is met first at depth 1 (height 1,
+    // fits within limit 2) and then again at depth 2 (1 + 2 = 3 > 2, must reject at limit 2 and
+    // accept at limit 3).
+    let s = OwnedValue::array_from(alloc::vec![OwnedValue::Int(1)]);
+    let asym = OwnedValue::array_from(alloc::vec![
+        s.clone(),
+        OwnedValue::array_from(alloc::vec![s]),
+    ]);
+    assert!(!nests_at_most(&asym, 2));
+    assert!(nests_at_most(&asym, 3));
+}
+
+/// #8391: `compile_for_value` compiles `Expr::TrackedVar` as `Insn::Const` directly without
+/// promoting identities, so a depth-30 shared DAG bound in a `TrackedVar` runs in O(1).
+#[test]
+fn compile_for_value_runs_tracked_var_without_copying_shared_dag_8391() {
+    let dag = shared_array_dag_8391(30);
+    let expr = Expr::As {
+        expr: Box::new(Expr::tracked_value(dag.clone())),
+        var: String::from("x"),
+        body: Box::new(
+            super::super::super::parser::parse("[indices($x[0]), indices([$x[0]])]")
+                .expect("parses"),
+        ),
+    };
+    with_prelude(|prelude| {
+        let it = Interp::new(prelude);
+        let code = compile::compile_for_value(&it, &expr).expect("compiles");
+        assert!(!code.identities);
+        let mut out = Vec::new();
+        let mut vm = Vm::new(&it, &code, SHIPPED);
+        vm.exec(dag, &mut |v| {
+            out.push(v);
+            true
+        })
+        .expect("runs");
+        assert_eq!(
+            out,
+            alloc::vec![OwnedValue::array_from(alloc::vec![
+                OwnedValue::array_from(Vec::new()),
+                OwnedValue::array_from(alloc::vec![OwnedValue::Int(0), OwnedValue::Int(2)]),
+            ])]
+        );
+    });
+}
+
+/// #8391: C builtins in `emit_c_builtin` and `Interp::jv_get` answer directly over a depth-30
+/// shared DAG without delegating the DAG to `eval_owned_input_bridge`.
+#[test]
+fn delegated_c_builtins_and_jv_get_answer_directly_over_shared_dags_8391() {
+    let arr_dag = shared_array_dag_8391(30);
+    let obj_dag = shared_object_dag_8391(30);
+
+    let run_on = |filter: &str, input: &OwnedValue| -> Answer {
+        with_prelude(|prelude| {
+            let it = Interp::new(prelude);
+            let expr = program(filter);
+            let code = compile::compile_for_value(&it, &expr).expect("compiles");
+            let mut out = Vec::new();
+            let mut vm = Vm::new(&it, &code, SHIPPED);
+            let res = vm.exec(input.clone(), &mut |v| {
+                out.push(v.to_json());
+                true
+            });
+            Answer {
+                outputs: out,
+                error: res.err().map(|r| match r {
+                    Raise::Error(e) | Raise::Fatal(e) => e.to_string(),
+                    other => alloc::format!("{other:?}"),
+                }),
+            }
+        })
+    };
+
+    // Array DAG queries.
+    for (filter, want) in [
+        ("indices(1)", &["[]"][..]),
+        ("indices(29)", &["[1]"]),
+        ("index(29)", &["1"]),
+        ("rindex(29)", &["1"]),
+        (".[[29]]", &["[1]"]),
+        ("keys", &["[0,1,2]"]),
+        ("keys_unsorted", &["[0,1,2]"]),
+        ("has(1)", &["true"]),
+        ("has(9)", &["false"]),
+        ("has(-1)", &["false"]),
+        ("has(1.9)", &["true"]),
+        ("contains([29])", &["true"]),
+        ("inside([1])", &["false"]),
+        (
+            "[isnull, isboolean, isnumber, isstring, isarray, isobject]",
+            &["[false,false,false,false,true,false]"],
+        ),
+        (
+            "[isinfinite, isnan, isnormal, isfinite]",
+            &["[false,false,false,false]"],
+        ),
+        ("pow(2; 3)", &["8"]),
+        ("atan2(0; 1)", &["0"]),
+        ("fma(2; 3; 4)", &["10"]),
+        ("env | type", &[r#""object""#]),
+        ("infinite | isinfinite", &["true"]),
+        ("nan | isnan", &["true"]),
+        ("null", &["null"]),
+        ("now | type", &[r#""number""#]),
+        ("[2024,0,1,0,0,0,0,0,.] | mktime", &["1704067200"]),
+        (
+            r#"[2024,0,1,0,0,0,0,0,.] | strftime("%Y-%m-%d")"#,
+            &[r#""2024-01-01""#],
+        ),
+        (
+            r#"[2024,0,1,0,0,0,0,0,.] | strflocaltime("%Y") | type"#,
+            &[r#""string""#],
+        ),
+        (
+            r#"try has("a") catch ."#,
+            &[r#""Cannot check whether array has a string key""#],
+        ),
+        (
+            "try contains({}) catch . | startswith(\"array (\")",
+            &["true"],
+        ),
+        (
+            "try inside({}) catch . | startswith(\"object ({}) and array (\")",
+            &["true"],
+        ),
+        (
+            r#"try startswith("a") catch ."#,
+            &[r#""startswith() requires string inputs""#],
+        ),
+        (
+            r#"try endswith("a") catch ."#,
+            &[r#""endswith() requires string inputs""#],
+        ),
+        (
+            r#"try split(",") catch ."#,
+            &[r#""split input and separator must be strings""#],
+        ),
+        ("try trim catch .", &[r#""trim input must be a string""#]),
+        ("try ltrim catch .", &[r#""trim input must be a string""#]),
+        ("try rtrim catch .", &[r#""trim input must be a string""#]),
+        (
+            "try toboolean catch . | endswith(\"cannot be parsed as a boolean\")",
+            &["true"],
+        ),
+        (
+            "try setpath(1; 2) catch .",
+            &[r#""Path must be specified as an array""#],
+        ),
+        (
+            "try gmtime catch .",
+            &[r#""gmtime() requires numeric inputs""#],
+        ),
+        (
+            "try localtime catch .",
+            &[r#""localtime() requires numeric inputs""#],
+        ),
+        (
+            "try mktime catch .",
+            &[r#""mktime requires parsed datetime inputs""#],
+        ),
+        (
+            r#"try strftime("%Y") catch ."#,
+            &[r#""strftime/1 requires parsed datetime inputs""#],
+        ),
+        (
+            "try strftime(1) catch .",
+            &[r#""strftime/1 requires a string format""#],
+        ),
+        (
+            "try strflocaltime(1) catch .",
+            &[r#""strflocaltime/1 requires a string format""#],
+        ),
+        (
+            r#"try strptime("%Y") catch ."#,
+            &[r#""strptime/1 requires string inputs and arguments""#],
+        ),
+        (
+            "try modulemeta catch .",
+            &[r#""modulemeta input module name must be a string""#],
+        ),
+        (
+            r#"try format("bad") catch ."#,
+            &[r#""bad is not a valid format""#],
+        ),
+        (
+            r#"try format("csv") catch . | endswith("is not valid in a csv row")"#,
+            &["true"],
+        ),
+        (
+            r#"try format("tsv") catch . | endswith("is not valid in a csv row")"#,
+            &["true"],
+        ),
+        (
+            r#"try format("sh") catch . | endswith("can not be escaped for shell")"#,
+            &["true"],
+        ),
+        (
+            r#"try format("base64d") catch . | endswith("is not valid base64 data")"#,
+            &["true"],
+        ),
+        (
+            r#"try @csv catch . | endswith("is not valid in a csv row")"#,
+            &["true"],
+        ),
+        (
+            r#"try @tsv catch . | endswith("is not valid in a csv row")"#,
+            &["true"],
+        ),
+        (
+            r#"try @sh catch . | endswith("can not be escaped for shell")"#,
+            &["true"],
+        ),
+        (
+            r#"try @base64d catch . | endswith("is not valid base64 data")"#,
+            &["true"],
+        ),
+        (
+            r#"try halt_error("x") catch . | endswith("halt_error/1: number required")"#,
+            &["true"],
+        ),
+        (
+            "try pow(.; 2) catch . | endswith(\"number required\")",
+            &["true"],
+        ),
+        (
+            r#"try .[{"start":"x"}] catch ."#,
+            &[r#""Array/string slice indices must be integers""#],
+        ),
+        (
+            ". as $k | try {}[$k] catch .",
+            &[r#""Cannot index object with array""#],
+        ),
+    ] {
+        assert_eq!(run_on(filter, &arr_dag), ok(want), "arr: {filter}");
+    }
+
+    // Object DAG queries.
+    for (filter, want) in [
+        ("to_entries | .[0].key", &[r#""a""#]),
+        ("with_entries(.) | length", &["2"]),
+        (
+            r#"with_entries(.key |= "x_" + .) | keys"#,
+            &[r#"["x_a","x_b"]"#],
+        ),
+        (
+            r#"with_entries(.key += "_y") | keys"#,
+            &[r#"["a_y","b_y"]"#],
+        ),
+        ("with_entries(.value //= 0) | keys", &[r#"["a","b"]"#]),
+        ("with_entries(.value = 1) | .a", &["1"]),
+        ("del(.a) | keys", &[r#"["b"]"#]),
+        ("del(.a, .b) | keys", &["[]"]),
+        ("del((.a, .b)) | keys", &["[]"]),
+        ("pick(.a) | keys", &[r#"["a"]"#]),
+        ("pick(.a, .b) | keys", &[r#"["a","b"]"#]),
+        ("pick((.a, .b)) | keys", &[r#"["a","b"]"#]),
+        ("map_values(type)", &[r#"{"a":"object","b":"array"}"#]),
+        ("has(\"a\")", &["true"]),
+        ("has(\"z\")", &["false"]),
+        (
+            "try has(1) catch .",
+            &[r#""Cannot check whether object has a number key""#],
+        ),
+        (
+            "try sort catch . | endswith(\"cannot be sorted, as it is not an array\")",
+            &["true"],
+        ),
+        (
+            "try min catch . | endswith(\"cannot be iterated over\")",
+            &["true"],
+        ),
+        (
+            "try max catch . | endswith(\"cannot be iterated over\")",
+            &["true"],
+        ),
+        ("try mktime catch .", &[r#""mktime requires array inputs""#]),
+        (
+            r#"try strftime("%Y") catch ."#,
+            &[r#""strftime/1 requires parsed datetime inputs""#],
+        ),
+        (
+            "try strftime(1) catch .",
+            &[r#""strftime/1 requires parsed datetime inputs""#],
+        ),
+        (
+            r#"try format("csv") catch . | endswith("cannot be csv-formatted, only array")"#,
+            &["true"],
+        ),
+        (
+            r#"try @csv catch . | endswith("cannot be csv-formatted, only array")"#,
+            &["true"],
+        ),
+        (
+            r#"try @base64d catch . | endswith("is not valid base64 data")"#,
+            &["true"],
+        ),
+        (
+            r#"try format("base64d") catch . | endswith("is not valid base64 data")"#,
+            &["true"],
+        ),
+        (
+            ". as $k | try {}[$k] catch .",
+            &[r#""Cannot index object with object""#],
+        ),
+    ] {
+        assert_eq!(run_on(filter, &obj_dag), ok(want), "obj: {filter}");
+    }
+
+    // Compound assignments (-=, *=, /=, %=), alternative assignment (//= on falsy null/false),
+    // non-static del/pick fallback in `static_chains`, and format(...) success + fallthrough arms.
+    for (filter, want) in [
+        (
+            "{a: 10, b: null, c: false} | (.a -= 3 | .a *= 4 | .a /= 2 | .a %= 5 | .b //= 7 | .c //= 9)",
+            &[r#"{"a":4,"b":7,"c":9}"#][..],
+        ),
+        (
+            r#"[1, 2] | [@csv, @tsv, @sh, format("csv"), format("tsv"), format("sh")]"#,
+            &[r#"["1,2","1\t2","1 2","1,2","1\t2","1 2"]"#],
+        ),
+        (
+            r#""aGVsbG8=" | [@base64d, format("base64d")]"#,
+            &[r#"["hello","hello"]"#],
+        ),
+        (
+            r#""a b" | [format("text"), format("json"), format("uri"), format("html"), format("base64")]"#,
+            &[r#"["a b","\"a b\"","a%20b","a b","YSBi"]"#],
+        ),
+        (r#"{"a":1,"b":2} | del(.a?)"#, &[r#"{"b":2}"#]),
+        (
+            r#"[{"a":1,"b":2}] | pick(.[] | .a)"#,
+            &[r#"[{"a":1}]"#],
+        ),
+    ] {
+        assert_eq!(run_on(filter, &OwnedValue::Null), ok(want), "misc: {filter}");
+    }
+}
