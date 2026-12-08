@@ -68,7 +68,8 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 /// outputs, which hold values the program builds (they grow fallibly, so a failed allocation is
 /// a refusal too). What a run holds in all is bounded by the memory limit ([`Limits::memory`],
 /// #8064) where a caller installed a probe, and what a path-tracking program's collectors hold, and
-/// the paths its walks output that it still holds, by [`Limits::collected`] (#8241, #8269).
+/// the paths the run's walks output that it still holds, by [`Limits::collected`] (#8241, #8269,
+/// #8382).
 const BUDGET: usize = 1 << 30;
 
 /// The entries of a collected array that [`Limits::collected`] does not charge (#8241): a path of
@@ -84,9 +85,9 @@ const FREE_ENTRIES: usize = 64;
 /// memory limit only at half the machine's memory, which such a walk fills at gigabytes a second.
 const COLLECTED_ENTRIES: usize = 1 << 26;
 
-/// The samples a path walk keeps of its outputs per [`Limits::collected`] keys it outputs, past the
-/// 64th of each path ([`Vm::charge_walk`], #8269): it keeps up to twice as many, and halves them,
-/// doubling the keys between two, when it has.
+/// The samples a run keeps of its path walks' outputs per [`Limits::collected`] keys they output,
+/// past the 64th of each path ([`Vm::charge_walk`], #8269, #8382): it keeps up to twice as many,
+/// and halves them, doubling the keys between two, when it has.
 const WALK_SAMPLES: usize = 32;
 
 /// A frame's `rounds` in a `repeat` loop a consumer can stop (`limit`, `first`), which the
@@ -145,8 +146,8 @@ struct Limits {
     range: usize,
     /// The entries past [`FREE_ENTRIES`] a run's collectors may hold in code that tracks paths
     /// ([`COLLECTED_ENTRIES`], or [`super::set_call_machine_collected_entries`]'s, #8241), and the
-    /// keys past the 64th of each path that the paths one `path(f)` has output and the program
-    /// still holds may come to ([`Vm::charge_walk`], #8269).
+    /// keys past the 64th of each path that the paths the run's walks have output and the program
+    /// still holds may come to ([`Vm::charge_walk`], #8269, #8382).
     collected: usize,
     /// The process's memory and its limit, when a caller installed a probe
     /// ([`super::set_call_machine_memory`], #8064). With one, the run is refused once the
@@ -885,27 +886,23 @@ struct Closure {
     frame: isize,
 }
 
-/// A frame's slot: a variable's value, a closure parameter, a `[...]` accumulator, or what a
-/// `path(f)` keeps while `f` runs ([`compile::Insn::PathBegin`], [`Walk`]).
+/// A frame's slot: a variable's value, a closure parameter, a `[...]` accumulator, or the path
+/// register a `path(f)` keeps while `f` runs ([`compile::Insn::PathBegin`]).
 enum Slot<V = OwnedValue> {
     Val(V),
     Clo(Closure),
     Acc(Vec<OwnedValue>),
-    Reg(Box<Walk>),
+    Reg(Box<Reg>),
 }
 
-/// What a `path(f)` keeps in its slot while `f` runs: the register it restores when `f` answers,
-/// and what `f`'s outputs have been charged ([`Vm::charge_walk`], #8269). Fork points inside `f`
-/// do not restore a slot of `f`'s caller, so the charge is the whole walk's.
-struct Walk {
-    outer: Reg,
-    charge: WalkCharge,
-}
-
-/// What a path walk's outputs have been charged ([`Vm::charge_walk`], #8269): a `path(f)`'s
-/// ([`Walk`]) or a walking `paths` leaf's ([`PathWalk`], #8357).
+/// What a run's path walks have been charged together ([`Vm::charge_walk`], #8269, #8357, #8382):
+/// every `path(f)` (`PATH_END`) and every walking `paths` leaf ([`PathWalk`]) adds its paths past
+/// 64 keys here, so a walk with no end made of many `path(f)` or `paths` calls is charged as one.
+/// Kept on [`Vm`], never in [`Spare`], so a fresh or restarted run starts at zero, a program that
+/// runs no walk past 64 keys allocates nothing, and at most `2 * WALK_SAMPLES` (64) handles live
+/// on [`Vm`] and drop with it.
 #[derive(Default)]
-pub(super) struct WalkCharge {
+struct WalkCharge {
     /// The keys past [`FREE_ENTRIES`] of each path the walk has output.
     keys: usize,
     /// The `keys` past which the next sample is taken.
@@ -919,7 +916,7 @@ pub(super) struct WalkCharge {
 }
 
 /// What [`WalkCharge::charge`] did with a path.
-pub(super) enum Charged {
+enum Charged {
     /// Nothing more to do: no sample was due.
     Quiet,
     /// It took a sample of the path, its elements' address and length.
@@ -1292,6 +1289,10 @@ struct Vm<'c, 'e, V: MValue = OwnedValue> {
     /// The elements' address and the length of the path [`Vm::charge_walk`] sampled last, which
     /// a collector that takes it next is charged for although the sample shares it.
     last_sample: (usize, usize),
+    /// What this run's path walks (`path(f)` and walking `paths` leaves) have been charged
+    /// together ([`Vm::charge_walk`], #8269, #8357, #8382). Not kept in [`Spare`], so every run
+    /// (and every restarted run) starts fresh and drops its samples when it ends.
+    walk: WalkCharge,
     /// The entries of [`Vm::charges`] the charge bookkeeping examined, for the test that pins it
     /// at O(1) per operation (#8241): any search it does must count what it reads here.
     #[cfg(test)]
@@ -1708,10 +1709,6 @@ pub(super) struct PathWalk {
     stack: Vec<(OwnedValue, usize)>,
     /// The keys from the input to the container on top of `stack`.
     path: Vec<OwnedValue>,
-    /// What its paths past 64 keys have been charged, as a `path(f)`'s are (#8269): a program
-    /// that holds them (`[paths | select(length > 0)]` of a value nested past millions of keys
-    /// in all) is refused past [`Limits::collected`], as the prelude's `path(..)` was.
-    charge: WalkCharge,
 }
 
 impl PathWalk {
@@ -1719,7 +1716,6 @@ impl PathWalk {
         let mut walk = Self {
             stack: alloc::vec![(input, 0)],
             path: Vec::new(),
-            charge: WalkCharge::default(),
         };
         walk.settle();
         walk
@@ -1957,11 +1953,7 @@ pub(super) fn run<'e>(
     input: OwnedValue,
     on_value: &mut dyn FnMut(OwnedValue) -> bool,
 ) -> R {
-    let limits = Limits {
-        collected: COLLECTED.load(Ordering::Relaxed),
-        ..run_limits()
-    };
-    run_within(limits, it, program, input, on_value)
+    run_within(run_limits(), it, program, input, on_value)
 }
 
 /// The bounds of a run: [`SHIPPED`]'s, with the process's memory probe where a caller installed
@@ -1988,6 +1980,7 @@ fn run_limits() -> Limits {
     };
     Limits {
         bytes,
+        collected: COLLECTED.load(Ordering::Relaxed),
         memory,
         lazy: pending.then_some(make_probe as fn() -> Option<MemoryProbe>),
         ..SHIPPED
@@ -2122,6 +2115,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             restart: Cell::new(false),
             last_charged: (0, 0),
             last_sample: (0, 0),
+            walk: WalkCharge::default(),
             #[cfg(test)]
             charge_reads: 0,
             #[cfg(test)]
@@ -3703,10 +3697,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             nest: 0,
         };
         let outer = core::mem::replace(&mut self.reg, inner);
-        *self.slot(0, s) = Slot::Reg(Box::new(Walk {
-            outer,
-            charge: WalkCharge::default(),
-        }));
+        *self.slot(0, s) = Slot::Reg(Box::new(outer));
         Ok(())
     }
 
@@ -3727,46 +3718,43 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             .as_ref()
             .map_or(OwnedValue::Null, PathList::to_array);
         self.reg = match self.slot(0, s) {
-            Slot::Reg(walk) => walk.outer.clone(),
+            Slot::Reg(outer) => (**outer).clone(),
             // patchcov: coverage tolerate-line reason="unreachable: PATH_END runs only after its own PATH_BEGIN stored the register"
             _ => Reg::top(),
         };
         if keys > FREE_ENTRIES {
-            self.charge_walk(s, keys - FREE_ENTRIES, &path)?;
+            self.charge_walk(keys - FREE_ENTRIES, &path)?;
         }
         self.push_owned(path)
     }
 
-    /// Charge `path`, an output of the `path(f)` whose [`Walk`] is in slot `s`, of `keys` keys past
-    /// the 64th, and refuse the walk as past the memory limit ([`memory_refusal`]) once the keys of
-    /// the paths it has output that the program still holds come to more than
-    /// [`Limits::collected`] (#8269).
+    /// Charge `path`, an output of a `path(f)` or a walking `paths` leaf, of `keys` keys past the
+    /// 64th, against the run's single [`Vm::walk`], and refuse the run as past the memory limit
+    /// ([`memory_refusal`]) once the keys of the paths its walks have output that the program
+    /// still holds come to more than [`Limits::collected`] (#8269, #8382).
     ///
     /// A path walk with no end outputs paths a key longer each time, O(n²) keys after n outputs,
     /// and whatever holds them holds that much: a collector ([`Vm::charge_collected`]), but also
-    /// a fork point inside the collector's body, a variable, a `reduce` state or an array that
-    /// wraps each path. Which of its outputs are still held is read from samples, a path every
+    /// a fork point inside the collector's body, a variable, a `reduce` state, an array that
+    /// wraps each path, or many `path(f)` or `paths` calls across the run (`def g(p): path(p),
+    /// g(p|.x); [g(.)|[.]]`). Which outputs are still held is read from samples, a path every
     /// [`WALK_SAMPLES`]th of the bound's keys: a sample nothing else holds is dropped, and the
-    /// share of the samples still held, of the keys the walk has output, is what it holds. So a walk
-    /// that holds nothing it output (`[limit(n; path(w)) | length]`, or a string it builds from
-    /// each, `| "y" * length`) is not refused, as jq 1.7.1 answers it, whatever else the program
-    /// holds. What it builds from a path that is not the path (`tostring`, its keys one by one, `$p
-    /// + [k]`) is not the path's, and is bounded by the memory limit alone.
+    /// share of the samples still held, of the keys the run's walks have output, is what it holds.
+    /// So walks that hold nothing they output (`[limit(n; path(w)) | length]`, `[g(.) | length]`,
+    /// or a string built from each, `| "y" * length`) are not refused, as jq 1.7.1 answers them,
+    /// whatever else the program holds. What it builds from a path that is not the path
+    /// (`tostring`, its keys one by one, `$p + [k]`) is not the path's, and is bounded by the
+    /// memory limit alone.
     ///
-    /// The check is made at each sample and when the keys first pass the bound, so a walk that
+    /// The check is made at each sample and when the keys first pass the bound, so a run that
     /// holds every path is refused at the first path past it. The newest sample, which the walk is
     /// still outputting, is not counted, and nor is the heaviest held one, in the held share or the
     /// whole, so a program that holds only the last of its paths (`reduce path(w) as $p (null; $p)`)
     /// is never refused.
     #[cold]
     #[inline(never)]
-    fn charge_walk(&mut self, s: u16, keys: usize, path: &OwnedValue) -> Result<(), Raise> {
-        let bound = self.limits.collected;
-        let Slot::Reg(walk) = self.slot(0, s) else {
-            // patchcov: coverage tolerate-line reason="unreachable: PATH_END runs only after its own PATH_BEGIN stored the walk"
-            return Ok(());
-        };
-        let charged = walk.charge.charge(bound, keys, path);
+    fn charge_walk(&mut self, keys: usize, path: &OwnedValue) -> Result<(), Raise> {
+        let charged = self.walk.charge(self.limits.collected, keys, path);
         self.charged_walk(charged)
     }
 
@@ -4460,10 +4448,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         // A path past 64 keys is charged as `PATH_END` charges a `path(f)`'s ([`Self::charge_walk`]).
         if let OwnedValue::Array(items) = &path {
             if items.len() > FREE_ENTRIES {
-                let charged =
-                    walk.charge
-                        .charge(self.limits.collected, items.len() - FREE_ENTRIES, &path);
-                self.charged_walk(charged)?;
+                self.charge_walk(items.len() - FREE_ENTRIES, &path)?;
             }
         }
         if walk.more() {

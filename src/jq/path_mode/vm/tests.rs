@@ -3916,12 +3916,12 @@ fn a_walking_paths_leaf_charges_the_paths_it_outputs_8357() {
     assert_eq!(machine_within(limits, &filter), ok(&["45150"]), "{filter}");
 }
 
-/// The walk's charge falls where its keys say, per `path(f)`: [`WALK`]'s 200 paths wrapped
-/// answer within a bound of exactly their keys past the 64th and are refused within one less (the
-/// walk is checked when its keys pass the bound), and ten walks in a row each answer within it,
-/// as each `path(f)` starts its own charge. Each form answers as jq 1.7.1 does within the bound
-/// (`/usr/bin/jq -nc`). What a program builds from each path, a string or its keys one by one,
-/// is not the path, and is not charged at all.
+/// The walk's charge falls where its keys say: [`WALK`]'s 200 paths wrapped answer within a bound
+/// of exactly their keys past the 64th and are refused within one less (the charge is checked when
+/// the keys pass the bound), and ten walks in a row that each drop their result still answer within
+/// it, since only one walk's paths are held at once (#8269, #8382). Each form answers as jq 1.7.1
+/// does within the bound (`/usr/bin/jq -nc`). What a program builds from each path, a string or its
+/// keys one by one, is not the path, and is not charged at all.
 #[test]
 fn the_walk_charge_falls_where_its_keys_say_8269() {
     let charge = walk_charge(200);
@@ -4033,6 +4033,238 @@ fn a_walk_that_holds_none_of_its_paths_is_not_refused_8269() {
             "{filter}"
         );
     }
+}
+
+/// #8382: a run counts all its path walks (`path(f)` and walking `paths` leaves) together on one
+/// run-wide `WalkCharge`, so a walk with no end made of many `path(f)` calls, or several walks
+/// held at once, is refused by the walk charge uncatchably with the memory bound's wording.
+#[test]
+fn many_path_calls_holding_paths_are_charged_together_8382() {
+    let limits = Limits {
+        collected: 10_000,
+        ..SHIPPED
+    };
+    const G_CLOSURE: &str = "def g(p): path(p), g(p|.x); ";
+    const G_INDEX: &str =
+        "def r: if false then r else . end; def g($n): path(r | getpath([range($n)|\"x\"])), g($n+1); ";
+    for walk in [
+        format!("{G_CLOSURE}[g(.) | [.]] | length"),
+        format!("{G_CLOSURE}[g(.) as $p | $p] | length"),
+        format!("{G_INDEX}[g(0) | [.]] | length"),
+        format!("{G_INDEX}[g(0) as $p | $p] | length"),
+    ] {
+        for filter in [walk.clone(), format!(r#"try ({walk}) catch "caught""#)] {
+            let capped = probed(limits, 512 << 20, 0, 1 << 20);
+            let (result, by_walk) = walk_answer(capped, &filter);
+            assert!(
+                result
+                    .as_ref()
+                    .is_err_and(|e| e.contains("memory limit exceeded")),
+                "{filter}: {result:?}"
+            );
+            assert!(
+                by_walk,
+                "{filter}: refused by the memory limit, not the walk"
+            );
+        }
+    }
+    // Two separate walks held at once are charged together: each has walk_charge(150) = 3655 keys
+    // past the 64th (7310 together), so they answer at 7310 and are refused by the walk at 5000.
+    let pair = format!(
+        "{G_INDEX}[limit(150; g(0)) | [.]] as $a | [limit(150; g(0)) | [.]] as $b | \
+         ($a | length) + ($b | length)"
+    );
+    let each = walk_charge(150);
+    assert_eq!(
+        machine_within(
+            Limits {
+                collected: 2 * each,
+                ..SHIPPED
+            },
+            &pair
+        ),
+        ok(&["300"])
+    );
+    let (result, by_walk) = walk_answer(
+        probed(
+            Limits {
+                collected: 5_000,
+                ..SHIPPED
+            },
+            512 << 20,
+            0,
+            1 << 20,
+        ),
+        &pair,
+    );
+    assert!(
+        result
+            .as_ref()
+            .is_err_and(|e| e.contains("memory limit exceeded")),
+        "{pair}: {result:?}"
+    );
+    assert!(by_walk, "{pair}: refused by the memory limit, not the walk");
+
+    // Multiple walking `paths` leaves held at once are charged together as well: five walks of a
+    // 150-level chain come to 5 * 3655 = 18275 keys past the 64th.
+    let multi_paths = "def r: if false then r else . end; \
+         reduce range(150) as $i (0; [.]) | [range(5) as $i | paths | [.]] | length";
+    let (result, by_walk) = walk_answer(probed(limits, 512 << 20, 0, 1 << 20), multi_paths);
+    assert!(
+        result
+            .as_ref()
+            .is_err_and(|e| e.contains("memory limit exceeded")),
+        "{multi_paths}: {result:?}"
+    );
+    assert!(
+        by_walk,
+        "{multi_paths}: refused by the memory limit, not the walk"
+    );
+}
+
+/// #8382: many `path(f)` or `paths` calls past the bound that hold none of their path arrays
+/// still answer as jq 1.7.1 does (`/usr/bin/jq -nc`), and `[g(0) | tostring]` stays out of the
+/// walk charge (bounded by the memory limit alone).
+#[test]
+fn many_path_calls_holding_nothing_are_not_refused_8382() {
+    let limits = Limits {
+        collected: 10_000,
+        ..SHIPPED
+    };
+    const G_CLOSURE: &str = "def g(p): path(p), g(p|.x); ";
+    const G_INDEX: &str =
+        "def r: if false then r else . end; def g($n): path(r | getpath([range($n)|\"x\"])), g($n+1); ";
+    for (filter, want) in [
+        (
+            format!("{G_CLOSURE}[limit(500; g(.)) | length] | add"),
+            "124750",
+        ),
+        (
+            format!("{G_INDEX}[limit(600; g(0)) | length] | add"),
+            "179700",
+        ),
+        (
+            format!("{G_INDEX}[limit(600; g(0)) | tostring] | map(length) | add"),
+            "719401",
+        ),
+        (
+            format!("{G_INDEX}reduce limit(600; g(0)) as $p (null; $p) | length"),
+            "599",
+        ),
+        (
+            format!(r#"{G_INDEX}[limit(600; g(0)) | "y" * (5000 + length)] | length"#),
+            "600",
+        ),
+        (
+            "def r: if false then r else . end; \
+             reduce range(150) as $i (0; [.]) | [range(20) as $i | paths | length] | add"
+                .to_string(),
+            "226500",
+        ),
+    ] {
+        assert_eq!(machine_within(limits, &filter), ok(&[want]), "{filter}");
+    }
+}
+
+/// #8382: nested `path(...)` keeps each `PATH_BEGIN`'s register independent and charges inner and
+/// outer outputs once each without double-counting; `Vm::walk` retains at most `2 * WALK_SAMPLES`
+/// (64) samples, drops them on `into_spare`, starts fresh on a new/restarted `Vm`, and allocates
+/// nothing when a run reads a document through its index without deep path walks.
+#[test]
+fn nested_paths_and_vm_walk_lifecycle_8382() {
+    let limits = Limits {
+        collected: 10_000,
+        ..SHIPPED
+    };
+    const NEST: &str =
+        "def r: if false then r else . end; def nest($n): path((path(r | getpath([range($n)|\"x\"])) as $inner | \
+         r | getpath([range($n)|\"x\"]))), nest($n+1); ";
+    // Unbounded nested paths holding outer arrays are refused by the walk charge.
+    let (result, by_walk) = walk_answer(
+        probed(limits, 512 << 20, 0, 1 << 20),
+        &format!("{NEST}[nest(0) | [.]] | length"),
+    );
+    assert!(
+        result
+            .as_ref()
+            .is_err_and(|e| e.contains("memory limit exceeded")),
+        "nested unbounded: {result:?}"
+    );
+    assert!(by_walk, "nested unbounded: refused by memory, not walk");
+    // Bounded nested paths holding only the outer 200 paths (9180 keys <= 10_000) answer as jq
+    // 1.7.1 does, since the dropped inner paths are discarded by sampling.
+    assert_eq!(
+        machine_within(
+            limits,
+            &format!("{NEST}[limit(200; nest(0)) | [.]] | length")
+        ),
+        ok(&["200"])
+    );
+    // Bounded nested paths holding neither inner nor outer answer well past the bound.
+    assert_eq!(
+        machine_within(
+            limits,
+            &format!("{NEST}[limit(500; nest(0)) | length] | add")
+        ),
+        ok(&["124750"])
+    );
+    // An outer `path(...)` whose subexpression holds an inner walk refuses when unbounded and
+    // keeps its outer register intact when bounded.
+    let (result, by_walk) = walk_answer(
+        probed(limits, 512 << 20, 0, 1 << 20),
+        "def w: ., (.x | w); path([path(w) | [.]] as $held | .x)",
+    );
+    assert!(
+        result
+            .as_ref()
+            .is_err_and(|e| e.contains("memory limit exceeded")),
+        "outer path holding inner walk: {result:?}"
+    );
+    assert!(by_walk, "outer path holding inner walk: refused by memory");
+    assert_eq!(
+        machine_within(
+            limits,
+            "def w: ., (.x | w); path([limit(200; path(w)) | [.]] as $held | .x)"
+        ),
+        ok(&[r#"["x"]"#])
+    );
+
+    // Sample retention is capped at 2 * WALK_SAMPLES (64) and reset across `into_spare` /
+    // `with_spare` (restarted or next-document run).
+    let filter =
+        "def r: if false then r else . end; def g($n): path(r | getpath([range($n)|\"x\"])), g($n+1); \
+         [limit(600; g(0)) | length] | add";
+    let prog = program(filter);
+    with_prelude(|prelude| {
+        let it = Interp::new(prelude);
+        let code = compile::compile(&it, &prog).expect("compiles");
+        let mut vm = Vm::new(&it, &code, limits);
+        assert!(vm.exec(OwnedValue::Null, &mut |_| true).is_ok());
+        assert!(vm.walk.keys > limits.collected);
+        assert!(vm.walk.samples.len() <= 2 * WALK_SAMPLES);
+        let spare = vm.into_spare();
+        let vm2 = Vm::with_spare(&it, &code, limits, spare, None);
+        assert_eq!(vm2.walk.keys, 0);
+        assert_eq!(vm2.walk.step, 0);
+        assert_eq!(vm2.walk.samples.len(), 0);
+        assert_eq!(vm2.walk.samples.capacity(), 0);
+    });
+
+    // A program that reads documents through their index (`Compiled::reads_documents`) and runs no
+    // deep walk leaves `Vm::walk` untouched with zero heap allocation.
+    let doc_prog = decide(&program(
+        "def r($n): if $n == 0 then . else r($n - 1) end; r(1)",
+    ))
+    .expect("takes");
+    assert!(doc_prog.reads_documents());
+    with_prelude(|prelude| {
+        let it = Interp::new(prelude);
+        let mut vm = Vm::new(&it, &doc_prog.code, limits);
+        assert!(vm.exec(OwnedValue::Int(42), &mut |_| true).is_ok());
+        assert_eq!(vm.walk.keys, 0);
+        assert_eq!(vm.walk.step, 0);
+        assert_eq!(vm.walk.samples.capacity(), 0);
+    });
 }
 
 /// With a probe no loop is refused for its outputs: past the shipped output bound a loop answers
