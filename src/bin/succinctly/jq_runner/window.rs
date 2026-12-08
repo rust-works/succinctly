@@ -229,11 +229,6 @@ const MAX_READ_WHOLE_WINDOWS: usize = 16;
 /// The record separator of a `--seq` stream.
 const RS: u8 = 0x1e;
 
-/// The most bytes a scan of jq's reads leaves unread at the end of a piece: less than one read
-/// ([`crate::cli::jq_reader_profile::JQ_READER`]'s `read_len`), so a piece with this much room
-/// past what is left always reads on (#7260).
-const JQ_READ_CARRY: usize = crate::cli::jq_reader_profile::JQ_READER.read_len;
-
 /// Reads each RS byte of `bytes` as a space (#7082).
 fn blank_rs_bytes(bytes: &mut [u8]) {
     for b in bytes {
@@ -517,7 +512,7 @@ pub(super) struct WindowedFile {
     /// stream from the first that is not is handed on ([`SeqGate`]).
     seq_gate: Option<SeqGate>,
     /// The gate's stream is the run's only source ([`Self::from_seq_pipe`]), whose tail goes to the
-    /// route that reads a stream whole, not a file of a `--seq` list (#7260, [`Self::no_rs_end`]).
+    /// route that reads a stream whole, not a file of a `--seq` list (#7260).
     lone_seq: bool,
     /// The warnings of the stretches the gate resumed after (#7322) that no window has handed out
     /// yet, in order, each with where in `buf` jq's reader met it ([`Window::notes`]).
@@ -1719,11 +1714,6 @@ pub(super) struct SeqTail {
     /// #7260: the line breaks before the tail that `stream`'s front does not hold
     /// ([`crate::cli::jq_seq_reader::resumed_front_counted`]), which the walks of it are seeded with.
     pub line_base: usize,
-    /// #7260: a regular file that does not open with an RS, read to its end and found to hold no RS jq
-    /// sees, is not handed on as its bytes (`stream` is empty): this is the line and column jq's
-    /// reader stands at at its end, where it reports `Unfinished abandoned text at EOF`, which is all
-    /// the route that reads a stream whole would make of it.
-    pub no_rs_end: Option<(usize, usize)>,
 }
 
 /// Where a `--seq` pipe leaves its [`SeqTail`] for the run, which takes it once the windows are out.
@@ -1733,7 +1723,7 @@ pub(super) type SeqTailSlot = Rc<std::cell::RefCell<Option<SeqTail>>>;
 /// `RS value LF` records ending in an LF, judged on the handle the run opened when it reached it. The
 /// windows before it were run, and that file and the ones after it are the whole-file route's, read
 /// as jq's reader reads them after the files before.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(super) struct SeqFilesTail {
     /// The file's position among the files named.
     pub index: usize,
@@ -1757,14 +1747,6 @@ pub(super) struct SeqFront {
     /// The failure of a read of the file, which ended it there.
     pub error: Option<io::Error>,
 }
-
-impl PartialEq for SeqFront {
-    fn eq(&self, other: &Self) -> bool {
-        self.stream == other.stream && self.error.is_some() == other.error.is_some()
-    }
-}
-
-impl Eq for SeqFront {}
 
 /// Where a `--seq` list of files opened by path leaves its [`SeqFilesTail`] for the run (#7221).
 pub(super) type SeqFilesTailSlot = Rc<std::cell::RefCell<Option<SeqFilesTail>>>;
@@ -1802,8 +1784,6 @@ struct SeqGate {
     checked: usize,
     /// Where the search for the RS that closes the record at `checked` goes on from.
     search_from: usize,
-    /// The stream's first byte was an RS.
-    opened: bool,
     /// What the records certified so far left at index 1 of jq's token buffer.
     token_byte: Option<u8>,
     /// `buf[..lines_at]` holds `lines` line breaks: the line a stretch starts on is counted on from
@@ -1884,7 +1864,6 @@ impl SeqGate {
         Self {
             checked: 0,
             search_from: 0,
-            opened: false,
             token_byte: None,
             lines_at: 0,
             lines: 0,
@@ -1947,7 +1926,6 @@ impl SeqGate {
             if !PlainRecords::record_ok(&buf[self.checked + 1..end], PlainGuards::ALL) {
                 return GateStep::Model(self.checked);
             }
-            self.opened = true;
             self.checked = end;
             self.search_from = end + 1;
             self.model.at_checked = None;
@@ -2227,23 +2205,6 @@ impl WindowedFile {
     /// `hand_on_seq_files_tail`), as a runtime error names the line in its own file.
     fn hand_on_seq_tail(&mut self, at: usize) -> usize {
         use std::io::Seek;
-        if let Some(end) = self.no_rs_end(at) {
-            self.buf.truncate(at);
-            self.buf.shrink_to_fit();
-            self.eof = true;
-            let gate = self
-                .seq_gate
-                .as_ref()
-                .expect("only a --seq source's gate hands a tail on");
-            *gate.slot.borrow_mut() = Some(SeqTail {
-                stream: Vec::new(),
-                error: None,
-                token_byte: gate.token_byte,
-                line_base: 0,
-                no_rs_end: Some(end),
-            });
-            return at;
-        }
         let lines = self.lines_before + count_newlines(&self.buf[..at]);
         let left = if self.eof {
             0
@@ -2295,67 +2256,8 @@ impl WindowedFile {
             error,
             token_byte: gate.token_byte,
             line_base,
-            no_rs_end: None,
         });
         at
-    }
-
-    /// #7260: where jq's reader stands at the end of a regular file whose stream does not open with an
-    /// RS (the gate hands it on at `at`, its first byte), read to its end a piece at a time, when it
-    /// holds no RS jq sees ([`crate::cli::jq_seq_reader::NoRsScan`]): jq prints only `Unfinished
-    /// abandoned text at EOF` there, so the route that reads a stream whole need not be handed all of
-    /// it (78 MB held for a 70 MB file). `None` for any other stream, which is then read from where
-    /// it was, as before: a pipe, which cannot be read again; a stream an RS or a malformed BOM turns
-    /// up in, or whose read fails, which the file is put back for (it is seeked to where the scan
-    /// began).
-    fn no_rs_end(&self, at: usize) -> Option<(usize, usize)> {
-        use std::io::{Seek, SeekFrom};
-        /// How much of the file a read of the scan takes.
-        const PIECE: usize = 64 << 10;
-        let gate = self.seq_gate.as_ref()?;
-        if !self.lone_seq || at != 0 || gate.opened || self.read_error.is_some() {
-            return None;
-        }
-        let mut file = &*self.file;
-        if !file.metadata().ok()?.is_file() {
-            return None;
-        }
-        let start = file.stream_position().ok()?;
-        let mut scan = crate::cli::jq_seq_reader::NoRsScan::default();
-        let mut piece = Vec::with_capacity(PIECE.max(self.buf.len()) + JQ_READ_CARRY);
-        piece.extend_from_slice(&self.buf);
-        // What the gate read first is judged before anything more is read: a stream that has an RS
-        // near its front (one led by a line break) is handed on with nothing read past it to put back.
-        let read = scan.feed(&piece, self.eof)?;
-        if self.eof {
-            return Some(scan.position());
-        }
-        piece.drain(..read);
-        let mut eof = false;
-        let found = loop {
-            if !eof {
-                let room = piece.capacity() - piece.len();
-                match file.take(room as u64).read_to_end(&mut piece) {
-                    // A short read is the file's end, as a read of it to its end finds it.
-                    Ok(read) => eof = read < room,
-                    // patchcov: coverage tolerate-line reason="untestable: a read that fails after the file opened"
-                    Err(_) => break false,
-                }
-            }
-            let Some(read) = scan.feed(&piece, eof) else {
-                break false;
-            };
-            if eof {
-                break true;
-            }
-            piece.drain(..read);
-        };
-        if found {
-            return Some(scan.position());
-        }
-        // patchcov: coverage tolerate-line reason="defensive: a regular file that was read can be seeked"
-        file.seek(SeekFrom::Start(start)).ok()?;
-        None
     }
 
     /// A pipe on standard input, from what a first read of it took (`front`, which ended in `error` if
@@ -6409,6 +6311,101 @@ mod stream_tests {
             }
         }
         assert!(compared > 150 && handed_on > 0, "{compared} {handed_on}");
+    }
+
+    /// #8214: `read_seq_by_model` returns `SeqModelStep::Decline` -> `hand_on_seq_tail` when a
+    /// non-last file of a multi-file `--seq` list reaches EOF with a value still open across the
+    /// file seam (container, string, or bare literal), populating `SeqFilesTail::front` with the
+    /// un-handed-out remainder behind the resumed front. A lone `--seq` stream (`files == 1`)
+    /// never reaches that decline, including when it ends inside an open value or holds no RS.
+    #[cfg(unix)]
+    #[test]
+    fn seq_model_declines_on_open_value_across_file_seam_8214() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let plain = b"\x1e1\n\x1e2\n";
+        struct Case {
+            name: &'static str,
+            suffix: &'static [u8],
+            second: &'static [u8],
+            want_front: &'static [u8],
+        }
+        let cases = [
+            Case {
+                name: "open object no newline",
+                suffix: b"\x1e}x\n\x1e{\"open\":",
+                second: b"1}\n",
+                want_front: b"\x1e\n\n\x1e}x\n\x1e{\"open\":",
+            },
+            Case {
+                name: "open object with newline",
+                suffix: b"\x1e}x\n\x1e{\"open\":\n",
+                second: b"1}\n",
+                want_front: b"\x1e\n\n\x1e}x\n\x1e{\"open\":\n",
+            },
+            Case {
+                name: "open string",
+                suffix: b"\x1e\"hello",
+                second: b" world\"\n",
+                want_front: b"\x1e\n\n\x1e\"hello",
+            },
+            Case {
+                name: "open number",
+                suffix: b"\x1e42",
+                second: b"3\n",
+                want_front: b"\x1e\n\n\x1e42",
+            },
+        ];
+        for Case {
+            name,
+            suffix,
+            second,
+            want_front,
+        } in cases
+        {
+            let first = [plain.as_slice(), suffix].concat();
+            let named = named_files(dir.path(), &[first, second.to_vec()]);
+            let slot = SeqFilesTailSlot::default();
+            let mut reader = WindowedFiles::named(&named, 4096)
+                .blanking_rs()
+                .certifying_seq_files(Rc::clone(&slot));
+            let mut values = 0usize;
+            while let Some((index, window)) =
+                reader.next_window_noting(&mut |_, _| {}).expect("reads")
+            {
+                assert_eq!(index, 0, "{name}");
+                values += window.values.len();
+            }
+            assert_eq!(values, 2, "{name}: plain prefix ran before decline");
+            let tail = slot
+                .borrow_mut()
+                .take()
+                .expect("open value across file seam declines and hands on");
+            assert_eq!(tail.index, 0, "{name}");
+            assert_eq!(tail.lines, 0, "{name}");
+            let front = tail.front.expect("declined mid-file carries SeqFront");
+            assert!(front.error.is_none(), "{name}");
+            assert_eq!(front.stream, want_front, "{name}");
+        }
+        // Single-source `--seq` streams (`files == 1`) never reach the seam decline.
+        for (name, stream) in [
+            (
+                "lone open object",
+                [plain.as_slice(), b"\x1e}x\n\x1e{\"open\":"].concat(),
+            ),
+            ("lone no rs", b"abandoned text\nwithout rs".to_vec()),
+        ] {
+            let mut file = tempfile::tempfile().expect("a temp file");
+            file.write_all(&stream).expect("written");
+            file.rewind().expect("rewound");
+            let slot = SeqTailSlot::default();
+            let mut reader =
+                WindowedFile::from_seq_pipe(Rc::new(file), Vec::new(), 4096, Rc::clone(&slot));
+            while reader.next_window().expect("reads").is_some() {}
+            assert!(
+                slot.borrow().is_none(),
+                "{name}: lone stream never declines"
+            );
+        }
     }
 
     /// #7221: the byte a file's plain records leave at index 1 of jq's token buffer is
