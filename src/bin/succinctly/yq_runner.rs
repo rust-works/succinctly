@@ -5622,17 +5622,18 @@ fn chained_write_stages<'e>(
         // A spelled key (#7999) needs the document each stage reads, which this plan does not
         // hold: it is the slot of its value, as before #7999, and a stage that finds a mapping
         // there cannot be applied, so the chain is reconciled whole.
+        let as_slots = |steps: Vec<PathStep>| {
+            steps
+                .into_iter()
+                .map(|step| match step {
+                    PathStep::Spelled(idx, _) => PathStep::Index(idx),
+                    other => other,
+                })
+                .collect::<Vec<_>>()
+        };
         let static_path = |path: &Expr| {
             let mut steps = Vec::new();
-            static_path_steps(path, &mut steps).then(|| {
-                steps
-                    .into_iter()
-                    .map(|step| match step {
-                        PathStep::Spelled(idx, _) => PathStep::Index(idx),
-                        other => other,
-                    })
-                    .collect::<Vec<_>>()
-            })
+            static_path_steps(path, &mut steps).then(|| as_slots(steps))
         };
         let literal = |value: &Expr| evaluate_input_quiet(&OwnedValue::Null, value);
         match strip_parens(stage) {
@@ -5664,7 +5665,14 @@ fn chained_write_stages<'e>(
                 let [value] = <[OwnedValue; 1]>::try_from(literal(value)?).ok()?;
                 stages.push(ChainStage::Add(static_path(path)?, value, stage));
             }
-            Expr::Builtin(Builtin::Del(path)) => stages.push(ChainStage::Del(static_path(path)?)),
+            Expr::Builtin(Builtin::Del(path)) => {
+                // #8461: as `collect_write_targets` reads it.
+                let removed = match del_slice_run_prefix(path) {
+                    Some(prefix) => as_slots(prefix),
+                    None => static_path(path)?,
+                };
+                stages.push(ChainStage::Del(removed));
+            }
             _ => return None,
         }
     }

@@ -52,6 +52,25 @@ fn a_del_of_a_slice_keeps_each_survivors_comment_8461() -> Result<()> {
     )
 }
 
+/// A chain that writes one node twice is reconciled a stage at a time, which reads the slice
+/// delete the same way.
+#[test]
+fn a_del_of_a_slice_in_a_chain_of_writes_keeps_the_copied_comment_8461() -> Result<()> {
+    assert_rows(
+        MAPS,
+        &[
+            (
+                "del(.s[1][0:]) | .s[1] = .s[0]",
+                "s:\n  - {a: 1} # c0\n  - {a: 1} # c0\n",
+            ),
+            (
+                ".s[0] = .s[1] | del(.s[1][0:])",
+                "s:\n  - {a: 2} # c1\n  - {a: 3} # c2\n",
+            ),
+        ],
+    )
+}
+
 /// Head comments follow their element too.
 #[test]
 fn a_del_of_a_slice_keeps_each_survivors_head_comment_8461() -> Result<()> {
