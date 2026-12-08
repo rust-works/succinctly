@@ -2035,6 +2035,17 @@ pub fn alternation_slot_names(program: &Expr) -> Vec<String> {
 /// is 1 GiB of the machine's own state, where the shipped evaluators had only the thread's stack,
 /// whose overflow ends the process.
 ///
+/// **Shared subtrees.** With the machine on (the default), a value whose subtrees share storage
+/// (such as `reduce range(N) as $i (0; [., 1] | [.[0:2], .[0:1]])`) that reaches the shipped
+/// evaluators' JSON re-index bridge is handed to the call machine, which runs over the value as
+/// held without spelling it out (#7946). Turning the machine off (`set_call_machine(false)`)
+/// routes those values through the shipped evaluators' JSON re-index bridge instead, where binding
+/// or reading a value with shared subtrees writes it out as JSON at its spelled-out size — `2^N`
+/// for that fold, exponential in sharing depth — before re-indexing it (#8419). This is a
+/// trade-off of the library opt-out rather than a reference divergence from jq, since jq has no
+/// such switch and the default call-machine route handles such values without spelling them out,
+/// as jq 1.7.1 does.
+///
 /// ```
 /// use succinctly::jq::{eval, parse, set_call_machine, JqSemantics, OwnedValue, QueryResult};
 /// use succinctly::json::JsonIndex;
