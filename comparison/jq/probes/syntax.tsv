@@ -602,6 +602,7 @@ man-number-literal-eq-neighbour	manual-types	["-n", "-c", "100000000000000000000
 man-number-literal-lt-neighbour	manual-types	["-n", "-c", "100000000000000000000 < 100000000000000000001"]	-
 man-number-literal-trailing-zeros	manual-types	["-n", "-c", "[1.000, 1.10, 1E2, 0.10]"]	-
 man-number-literal-neg-zero	manual-types	["-n", "-c", "[-0, -0.0, 0e5]"]	-
+man-number-literal-input-neg-zero	manual-types	["-c", "[(-.a), (-.b), (.b | -.), (.c | map(-.))]"]	"{\"a\":0.0,\"b\":0,\"c\":[0]}"
 man-number-literal-unique	manual-types	["-n", "-c", "[1, 1.0, 1.00]|unique"]	-
 man-number-literal-group	manual-types	["-n", "-c", "[1, 1.0]|group_by(.)|length"]	-
 man-number-literal-tostring	manual-types	["-n", "-c", "[1.000, 1e2]|map(tostring)"]	-
