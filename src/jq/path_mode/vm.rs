@@ -1865,6 +1865,7 @@ fn fast_value(
                 compile::Fold::Reverse => Some(OwnedValue::array_from(
                     items.iter().rev().cloned().collect(),
                 )),
+                compile::Fold::ReverseLength => Some(OwnedValue::Int(items.len() as i64)),
                 _ if items.len() > compile::FOLD_FAST_ELEMENTS => None,
                 // `reduce .[] as $x (null; . + $x)`, the prelude's `add` and the machine's own `+`.
                 compile::Fold::Add => {
@@ -4020,19 +4021,24 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         Ok(Flow::Next(pc + 1))
     }
 
-    /// A native sort leaf over a value ([`compile::SortLeaf`], #8311): `unique` of an array, or a
-    /// closure builtin's helper over its keys, `[.[] | [f]]`, computed on `Interp::eval` (an
-    /// error there is `map([f])`'s); `None` for `unique` of anything else, which the existing
-    /// evaluator answers.
+    /// A native sort or reverse leaf over a value ([`compile::SortLeaf`], #8311, #8364): `unique`
+    /// of an array, `reverse` of an array in a chain, or a closure builtin's helper over its keys,
+    /// `[.[] | [f]]`, computed on `Interp::eval` (an error there is `map([f])`'s); `None` for
+    /// `unique` or `reverse` of anything else, which the existing evaluator answers.
     fn sort_value(
         &self,
         sort: &compile::SortLeaf,
         view: &LeafView<'_>,
         input: &OwnedValue,
     ) -> Result<Option<OwnedValue>, Raise> {
-        let Some(keys) = &sort.keys else {
-            return Ok(match input {
-                OwnedValue::Array(items) => Some(unique_of(self.code.mode, items)),
+        let compile::SortKind::By { keys, hook, firsts } = &sort.kind else {
+            return Ok(match (&sort.kind, input) {
+                (compile::SortKind::Unique, OwnedValue::Array(items)) => {
+                    Some(unique_of(self.code.mode, items))
+                }
+                (compile::SortKind::Reverse, OwnedValue::Array(items)) => Some(
+                    OwnedValue::array_from(items.iter().rev().cloned().collect()),
+                ),
                 _ => None,
             });
         };
@@ -4045,8 +4051,8 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             })?;
         // patchcov: coverage tolerate-line reason="unreachable: `[...]` answers once or raises"
         let keys = got.ok_or_else(|| unsupported("the keys answered nothing"))?;
-        let v = sort.hook.over(self.code.mode, input, &keys)?;
-        if !sort.firsts {
+        let v = hook.over(self.code.mode, input, &keys)?;
+        if !*firsts {
             return Ok(Some(v));
         }
         let OwnedValue::Array(groups) = &v else {
