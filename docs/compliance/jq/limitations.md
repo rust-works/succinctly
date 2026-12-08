@@ -7611,6 +7611,7 @@ That bound is 2^29 elements (index `INT_MAX >> 2`), the one jq 1.8 puts on `jv_a
 jq 1.7.1 has no sentence to match: it answers the first by mapping about 4 GB and is killed by SIGSEGV on the second.
 `succinctly yq` keeps `Cannot grow array to <n> elements` for the same bound, since the mode decides and yq has no sentence to copy (it allocates until the host kills it).
 The refusals that are not about the bound (a reservation the allocator cannot make) keep that wording in both modes.
+Since [#8370](https://github.com/rust-works/succinctly/issues/8370), `Cannot grow array to <n> elements` is tagged `ErrorKind::ResourceLimit` and uncatchable by `?`, `try`/`catch`, and `?//` (including inline `.a[536870912]? = 1` in yq mode); `succinctly jq`'s `Array index too large` stays catchable because it reproduces jq 1.8.2's own runtime error.
 The indexes between it and 1.7.1's crash (536,870,912 to 1,073,741,823 are the ones observed) are answered by 1.7.1 and refused here: 1.7.1 maps pages it never touches, where succinctly writes every null it pads, so `.[1073741823] = 1` would be a 17 GB write (ADR-0018 rule 4(c), the host process).
 Even at the bound a write is 8.6 GB, so a host with less memory than that can still be taken down by an index below it.
 Pinned by `tests/jq_cli/i5500.rs` and `tests/jq_cli/i7536.rs`; the same bound applies to `succinctly yq` (`tests/yq_cli/i7536.rs`).
@@ -7689,7 +7690,7 @@ yq's own grammar at all: the query shape needed to test this doesn't exist there
 opposed to existing and having been tested clean. A large *document-sourced* array of
 literal keys could in principle still reach comparable scale in yq; that variant wasn't
 pursued within this issue's scope. Either way, the guard converts a host-process crash into
-a catchable error uniformly in both modes, with no cap-specific divergence to record in
+an uncatchable `ErrorKind::ResourceLimit` refusal (#8370) uniformly in both modes, with no cap-specific divergence to record in
 [yq Limitations](../yq/limitations.md).
 
 `combinations`/`combinations(n)` (#1669) have the identical shape a third time, at three
@@ -7725,9 +7726,24 @@ combinations((9223372036854775807, 9223372036854775807, 3))` aborted a debug bui
 of which the allocation guards above touch, since they all assume an already-summed,
 already-valid `n`. Real jq hangs on this exact shape rather than erroring (confirmed live,
 `timeout 10 jq -c 'combinations((9223372036854775807, 9223372036854775807, 3))' <<< '[1]'`
-against the pinned jq 1.7.1 binary), so refusing with a catchable error is the same
-"would take the host process down" exception as the rest of this entry, not a new kind of
-divergence.
+against the pinned jq 1.7.1 binary), so refusing with an uncatchable `ErrorKind::ResourceLimit`
+error (#8370) is the same "would take the host process down" exception as the rest of this entry,
+not a new kind of divergence.
+
+**All succinctly-only capacity/OOM guards in this section are uncatchable (#8370).**
+Every refusal above that stands in for "jq would exhaust memory or abort" — `Cannot allocate ... for combinations`,
+`combinations(n): n's arity overflowed while summing multiple outputs`, `Cannot allocate ... for a computed-index expansion`,
+`Cannot repeat string to <n> bytes`, `Cannot grow array to <n> elements`, and `transpose: maximum output size exceeded` —
+raises as `ErrorKind::ResourceLimit` (`src/jq/error.rs`), checked through the same unified predicate
+(`EvalError::is_uncatchable_at_value_position` / `EvalError::is_uncatchable`) across the shipped evaluators, the path-mode
+interpreter, and the call machine.
+Before #8370, the allocation guards raised plain `EvalError::new(...)`, so `[[combinations(1000)]?] | length` silently answered
+`0` and `try [combinations(1000)] catch "c"` answered `"c"` at exit 0; both now fail loudly at exit 5 with the refusal on stderr.
+Genuine reference runtime errors — jq 1.8.2's `Array index too large` (`try ([] | .[536870912] = 1) catch .`) and yq v4.53.3's
+10 MiB string-repeat cap (`result of repeating string ... would exceed 10485760 bytes`) — remain catchable, as does any user
+`error(...)` carrying identical text, and early-stopping consumers (`first(combinations(1000))?`, `[limit(2; combinations(1000)?)]`)
+never reach the guard and keep succeeding.
+Pinned by `tests/jq_cli/i8370.rs` and `tests/yq_cli/i8370.rs`.
 
 ## A document of 4 GiB or more (#7425, #7537)
 
@@ -13057,16 +13073,21 @@ this is a genuine, if narrower, instance of the same divergence. (At the
   [#2131](https://github.com/rust-works/succinctly/issues/2131). **Fixed**,
   and since #7731 a range past `2^53` walks jq's doubles: see the next section.
 
-### Every resource cap is uncatchable by `?`/`try`/`catch` (#2132) -- shared by the six cap sections
+### Every resource cap and capacity guard is uncatchable by `?`/`try`/`catch` (#2132, #8370) -- shared by the cap and OOM-guard sections
 
-The evaluator-imposed caps documented in this file -- `range`'s `MAX_RANGE_TOTAL` (#2089, #5292, above; the `MAX_RANGE` of a non-numeric one),
+The evaluator-imposed caps and capacity/OOM guards documented in this file -- `range`'s `MAX_RANGE_TOTAL` (#2089, #5292, above; the `MAX_RANGE` of a non-numeric one),
 `while`/`until`'s `MAX_LOOP_ROUNDS` and `WHILE_UNTIL_MAX_STEPS` (#534/#2087/#5292), `reduce`/`foreach`'s
 `REDUCE_FOREACH_MAX_STEPS` (#695/#2079), `repeat`'s `MAX_ITERATIONS` (#2014), `recurse(f)`'s
-`RECURSE_MAX_ITEMS` (#3716, which ended the walk silently until then), and a recursive
-`def` past `MAX_EVAL_FRAMES` (#1371), or a tail-recursive one past `MAX_LOOP_ROUNDS` or `MAX_LOOP_OUTPUTS` (#5379) -- raise as `ErrorKind::ResourceLimit`
+`RECURSE_MAX_ITEMS` (#3716, which ended the walk silently until then), a recursive
+`def` past `MAX_EVAL_FRAMES` (#1371), a tail-recursive one past `MAX_LOOP_ROUNDS` or `MAX_LOOP_OUTPUTS` (#5379),
+`transpose`'s output cap (#3950), the call machine's `memory limit exceeded` (#8241), yq's `eval` nesting limit (#6081),
+and succinctly's own OOM/allocation refusals (`Cannot allocate ... for combinations`, `combinations(n): n's arity overflowed ...`,
+`Cannot allocate ... for a computed-index expansion`, `Cannot repeat string to <n> bytes`, and `Cannot grow array to <n> elements`, #8370) -- raise as `ErrorKind::ResourceLimit`
 (`src/jq/error.rs`), which every catch boundary treats exactly like a decode failure: never
 suppressed by `?`, never handed to `catch`, and never a reason for `?//` to try the next
-destructuring alternative. Before #2132 they were plain errors, and the catch swallowed them:
+destructuring alternative.
+Genuine reference runtime errors (`Array index too large` from jq 1.8.2, and yq v4.53.3's 10 MiB string-repeat cap) stay catchable.
+Before #2132 (and before #8370 for the allocation guards) they were plain errors, and the catch swallowed them:
 
 ```console
 $ echo null | jq -c '[range(100001)?] | length'            # jq 1.7.1 -- no cap at all

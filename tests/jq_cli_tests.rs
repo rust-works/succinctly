@@ -49903,13 +49903,13 @@ fn test_jq_combinations_n_arity_sum_overflow_does_not_abort_1720() -> Result<()>
     Ok(())
 }
 
-/// #1720 review: a trailing `?` at the call site catches the new overflow
-/// error the same way it already catches #1669's sibling allocation-guard
-/// errors (`EvalError::new`, not specially marked uncatchable) -- suppressed
-/// to no output rather than propagating, consistent behavior across every
-/// guard this function raises.
+/// #1720 / #8370: a trailing `?` at the call site must NOT swallow the
+/// overflow refusal — since #8370, succinctly's own capacity/OOM guards (this
+/// overflow refusal and #1669's sibling allocation-guard errors alike) are
+/// tagged `ErrorKind::ResourceLimit` and uncatchable by `?`/`try`/`catch`/`?//`,
+/// so a resource limit never turns silently into empty output.
 #[test]
-fn test_jq_combinations_n_arity_sum_overflow_caught_by_optional_1720() -> Result<()> {
+fn test_jq_combinations_n_arity_sum_overflow_not_caught_by_optional_1720() -> Result<()> {
     let (stdout, stderr, code) = run_jq_full(
         &[
             "-c",
@@ -49918,7 +49918,8 @@ fn test_jq_combinations_n_arity_sum_overflow_caught_by_optional_1720() -> Result
         Some("[1]"),
     )?;
     assert_eq!(stdout, "", "stderr: {stderr:?}");
-    assert_eq!(code, 0, "stderr: {stderr:?}");
+    assert!(stderr.contains("arity overflowed"), "stderr: {stderr:?}");
+    assert_eq!(code, 5, "stderr: {stderr:?}");
     Ok(())
 }
 

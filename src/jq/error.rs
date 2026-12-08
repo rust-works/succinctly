@@ -96,12 +96,14 @@ pub enum ErrorKind {
     /// See [`EvalError::is_untracked_navigation_error`] -- ordinarily
     /// catchable, with one narrow bare-postfix-`?` exception.
     UntrackedNavigation,
-    /// See [`EvalError::is_resource_limit`] -- always uncatchable (#2132).
+    /// See [`EvalError::is_resource_limit`] -- always uncatchable (#2132, #8370).
     /// An evaluator-imposed cap (`MAX_RANGE_TOTAL`, `MAX_LOOP_ROUNDS`,
     /// `WHILE_UNTIL_MAX_STEPS`,
     /// `REDUCE_FOREACH_MAX_STEPS`, `repeat`'s `MAX_ITERATIONS`,
-    /// `MAX_EVAL_FRAMES`) that has no jq counterpart, so no `?`/`try` can
-    /// have been written to expect it.
+    /// `MAX_EVAL_FRAMES`, `transpose`'s output cap, `eval`'s nesting limit,
+    /// and succinctly's own OOM/capacity guards for `combinations`,
+    /// computed-index expansion, string repetition, and array growth) that has
+    /// no jq counterpart, so no `?`/`try` can have been written to expect it.
     ResourceLimit,
     /// See [`EvalError::is_guessed_path_refusal`] -- always uncatchable, in
     /// path and value position alike (#3267).
@@ -1441,11 +1443,14 @@ impl EvalError {
         matches!(self.value, EvalErrorPayload::Kind(ErrorKind::DecodeFailure))
     }
 
-    /// An evaluator-imposed resource cap was exceeded (#2132): `range`'s
-    /// `MAX_RANGE_TOTAL`, `while`/`until`'s `MAX_LOOP_ROUNDS` and
-    /// `WHILE_UNTIL_MAX_STEPS`,
-    /// `reduce`/`foreach`'s `REDUCE_FOREACH_MAX_STEPS`, `repeat`'s
-    /// `MAX_ITERATIONS`, or a recursive `def` past `MAX_EVAL_FRAMES`.
+    /// An evaluator-imposed resource cap or capacity guard was exceeded (#2132,
+    /// #8370): `range`'s `MAX_RANGE_TOTAL`, `while`/`until`'s `MAX_LOOP_ROUNDS`
+    /// and `WHILE_UNTIL_MAX_STEPS`, `reduce`/`foreach`'s
+    /// `REDUCE_FOREACH_MAX_STEPS`, `repeat`'s `MAX_ITERATIONS`, a recursive
+    /// `def` past `MAX_EVAL_FRAMES`, `transpose`'s output cap, `eval`'s
+    /// nesting limit, or succinctly's own OOM/allocation refusals (`combinations`
+    /// / `combinations(n)`, computed-index expansion, jq-mode string repetition,
+    /// and `cannot_grow_array`).
     ///
     /// These are succinctly's own limits with no jq counterpart --
     /// `[range(100001)?] | length` is `100001` in jq 1.7.1, which has no cap
