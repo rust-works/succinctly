@@ -4219,6 +4219,55 @@ fn static_path_steps_each(expr: &Expr, each: bool, out: &mut Vec<PathStep>) -> b
     }
 }
 
+/// The path whose key or slot `del(lhs)` removes when `lhs` ends in a run of slices (#8461), or
+/// `None` for any other `lhs`.
+///
+/// yq's `del(X[S:T])`, and any longer run (`X[S:T][U:V]`, `X | .[S:T]`), removes `X` itself rather
+/// than the sliced elements (`yq_del_slice_outcome` in the evaluator, #1116/#1219), so the
+/// reconcile has to see a `del` of `X`: without it a sequence's later elements keep the comments
+/// and anchors of the slot they moved into.
+///
+/// `None` also for a run with nothing in front of it (`del(.[0:1])` is a no-op in yq) and for a
+/// prefix that is not static. A computed bound may produce no value and so delete nothing. In a
+/// sequence the reconcile notices that from the length it gets back, but a mapping key it would
+/// take for removed and written again, so a computed bound is read only after an index.
+fn del_slice_run_prefix(lhs: &Expr) -> Option<Vec<PathStep>> {
+    fn leaves<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
+        match expr {
+            Expr::Paren(inner) | Expr::Optional(inner) => leaves(inner, out),
+            Expr::Pipe(stages) => stages.iter().for_each(|s| leaves(s, out)),
+            other => out.push(other),
+        }
+    }
+    let mut steps = Vec::new();
+    leaves(lhs, &mut steps);
+    let mut cut = steps.len();
+    let mut computed = false;
+    while let Some(last) = steps[..cut].last() {
+        match last {
+            Expr::Slice { .. } => {}
+            // The yq parser's `E[S:T]` with a computed bound: `E | .[S:T]` (#8438).
+            Expr::SliceExpr { target, .. } if matches!(**target, Expr::Identity) => {
+                computed = true;
+            }
+            _ => break,
+        }
+        cut -= 1;
+    }
+    if cut == steps.len() {
+        return None;
+    }
+    let mut path = Vec::new();
+    if !steps[..cut].iter().all(|s| static_path_steps(s, &mut path)) {
+        return None;
+    }
+    match path.last() {
+        Some(PathStep::Index(_)) => Some(path),
+        Some(_) if !computed => Some(path),
+        _ => None,
+    }
+}
+
 /// `expr` without its enclosing parentheses.
 fn strip_parens(expr: &Expr) -> &Expr {
     match expr {
@@ -4767,8 +4816,14 @@ fn collect_write_targets(expr: &Expr, doc: Option<&OwnedValue>) -> Option<Vec<Wr
                 // #7236: a write of a closed literal reaches every member `.[]` yields, and each
                 // gets the node a literal builds. Nothing else is read through `.[]` here.
                 let each = kind == WriteKind::Set && fresh;
-                if !static_path_steps_each(lhs, each, &mut path) {
-                    return false;
+                // #8461: a `del` that ends at a slice removes the node the slice was taken from.
+                match (kind == WriteKind::Del)
+                    .then(|| del_slice_run_prefix(lhs))
+                    .flatten()
+                {
+                    Some(prefix) => path = prefix,
+                    None if static_path_steps_each(lhs, each, &mut path) => {}
+                    None => return false,
                 }
                 out.push(WriteTarget {
                     path,
@@ -5567,17 +5622,18 @@ fn chained_write_stages<'e>(
         // A spelled key (#7999) needs the document each stage reads, which this plan does not
         // hold: it is the slot of its value, as before #7999, and a stage that finds a mapping
         // there cannot be applied, so the chain is reconciled whole.
+        let as_slots = |steps: Vec<PathStep>| {
+            steps
+                .into_iter()
+                .map(|step| match step {
+                    PathStep::Spelled(idx, _) => PathStep::Index(idx),
+                    other => other,
+                })
+                .collect::<Vec<_>>()
+        };
         let static_path = |path: &Expr| {
             let mut steps = Vec::new();
-            static_path_steps(path, &mut steps).then(|| {
-                steps
-                    .into_iter()
-                    .map(|step| match step {
-                        PathStep::Spelled(idx, _) => PathStep::Index(idx),
-                        other => other,
-                    })
-                    .collect::<Vec<_>>()
-            })
+            static_path_steps(path, &mut steps).then(|| as_slots(steps))
         };
         let literal = |value: &Expr| evaluate_input_quiet(&OwnedValue::Null, value);
         match strip_parens(stage) {
@@ -5609,7 +5665,14 @@ fn chained_write_stages<'e>(
                 let [value] = <[OwnedValue; 1]>::try_from(literal(value)?).ok()?;
                 stages.push(ChainStage::Add(static_path(path)?, value, stage));
             }
-            Expr::Builtin(Builtin::Del(path)) => stages.push(ChainStage::Del(static_path(path)?)),
+            Expr::Builtin(Builtin::Del(path)) => {
+                // #8461: as `collect_write_targets` reads it.
+                let removed = match del_slice_run_prefix(path) {
+                    Some(prefix) => as_slots(prefix),
+                    None => static_path(path)?,
+                };
+                stages.push(ChainStage::Del(removed));
+            }
             _ => return None,
         }
     }
@@ -21985,6 +22048,46 @@ mod tests {
         // whole, even though `is_alias_sensitive_assign` would not let one
         // reach here today.
         assert_eq!(targets_of(&Expr::Field("a".into())), None);
+    }
+
+    /// #8461: a `del` ending in slices targets the node the slices were taken from; the other
+    /// shapes stay unresolved.
+    #[test]
+    fn collect_write_targets_reads_a_del_of_a_slice_as_a_del_of_the_sliced_node_8461() {
+        let paths = |program: &str| -> Option<Vec<Vec<PathStep>>> {
+            let expr = jq::parse_with_mode(program, jq::ParserMode::Yq).unwrap();
+            collect_write_targets(&expr, None).map(|ts| ts.into_iter().map(|t| t.path).collect())
+        };
+        let s0 = vec![PathStep::Key("s".into()), PathStep::Index(0)];
+        for program in [
+            "del(.s[0][0:])",
+            "del(.s[0][0:][1:2])",
+            "del(.s[0] | .[0:])",
+            "del(.s[0][(length - 1):])",
+        ] {
+            assert_eq!(paths(program), Some(vec![s0.clone()]), "{program}");
+        }
+        assert_eq!(
+            paths("del(.a.b[0:])"),
+            Some(vec![vec![
+                PathStep::Key("a".into()),
+                PathStep::Key("b".into())
+            ]])
+        );
+        for program in [
+            // Nothing in front of the slice: yq deletes nothing.
+            "del(.[0:])",
+            // A computed bound under a mapping key may delete nothing.
+            "del(.a.b[(length - 1):])",
+            // The run is not the end of the path, or its prefix is not static.
+            "del(.s[0:][0])",
+            "del(.s[0:][0][1:])",
+            "del(.s[][0:])",
+            // Only `del` reads a slice this way.
+            ".s[0][0:] = [1]",
+        ] {
+            assert_eq!(paths(program), None, "{program}");
+        }
     }
 
     /// #7236: `.[]` is a path step only for a write of a closed literal, which builds the node each
