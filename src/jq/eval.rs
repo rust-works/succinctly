@@ -99811,57 +99811,282 @@ fn literal_pattern_keys(entries: &[PatternEntry]) -> Option<Vec<String>> {
 /// empty` needs `$t`'s own storage, and `.[$r.n][0]` the storage of `$r`'s member. The
 /// shared splice still splices a scalar field alone, so `.[$r.name] += 1` substitutes the
 /// same literal key it did.
+///
+/// The same holds when the loop variable (or a member of it) is rebound by an inner `as`,
+/// destructuring pattern or nested fold before an `|=` update or `del` whose target key reads
+/// the rebound name (`$r.n as $n | (.[$s], .[$n][0]) |= empty`, `$r as {n: $n}`, `$r as $q`,
+/// #8473), or before a nested index read inside a target key (`.[.[$n][0]] = 9`). A plain
+/// `=`/`+=`/`//=` target key on a rebound name (`$r.name as $n | .[$n] = 1`,
+/// `$r as {name: $n} | .[$n] = 1`, `reduce $r.tags[] as $t (.; .[$t] += 1)`) stays unshared,
+/// keeping the `#3138`/`#5761` in-place fold shapes unchanged.
 fn loop_var_can_be_compared(expr: &Expr, names: &[String]) -> bool {
-    fn is_equality(e: &Expr) -> bool {
-        matches!(
-            e,
-            Expr::Compare {
-                op: CompareOp::Eq | CompareOp::Ne,
-                ..
-            }
-        )
+    mentions_any_name(expr, names) && loop_var_can_be_compared_in(expr, names, &[], false)
+}
+
+fn is_equality(e: &Expr) -> bool {
+    matches!(
+        e,
+        Expr::Compare {
+            op: CompareOp::Eq | CompareOp::Ne,
+            ..
+        }
+    )
+}
+
+/// Update `(names, bound)` across a binder whose source mentions a tracked name iff
+/// `source_mentions` (#8473). Any name in `shadowed` leaves `names` (it no longer names the
+/// outer loop variable directly) and leaves `bound` unless `source_mentions` adds it there.
+fn rebind_scope(
+    source_mentions: bool,
+    shadowed: &[String],
+    names: &[String],
+    bound: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let body_names: Vec<String> = names
+        .iter()
+        .filter(|n| !shadowed.iter().any(|s| s == *n))
+        .cloned()
+        .collect();
+    let mut body_bound: Vec<String> = bound
+        .iter()
+        .filter(|n| !shadowed.iter().any(|s| s == *n))
+        .cloned()
+        .collect();
+    if source_mentions {
+        body_bound.extend(shadowed.iter().cloned());
     }
-    mentions_any_name(expr, names)
-        && search_subexpr(expr, &mut |e| {
-            if is_equality(e) {
+    (body_names, body_bound)
+}
+
+fn filter_dollar_shadowed(params: &[Param], list: &[String]) -> Vec<String> {
+    list.iter()
+        .filter(|n| !params_bind_dollar(params, n))
+        .cloned()
+        .collect()
+}
+
+fn loop_var_can_be_compared_in(
+    expr: &Expr,
+    names: &[String],
+    bound: &[String],
+    inside_assign: bool,
+) -> bool {
+    if names.is_empty() && bound.is_empty() {
+        return false;
+    }
+    let visit = |found: bool| if found { Visit::Found } else { Visit::Skip };
+    let through_binder =
+        |sources: &[&Expr], patterns: &[Pattern], bodies: &[Option<&Expr>]| -> bool {
+            let source_compares = sources
+                .iter()
+                .any(|s| loop_var_can_be_compared_in(s, names, bound, inside_assign))
+                || patterns.iter().any(|p| {
+                    any_pattern_key(p, &mut |k| {
+                        loop_var_can_be_compared_in(k, names, bound, inside_assign)
+                    })
+                });
+            if source_compares {
+                return true;
+            }
+            let mentions =
+                mentions_any_name(sources[0], names) || mentions_any_name(sources[0], bound);
+            let pvars = pattern_alternatives_var_names(patterns);
+            let (body_names, body_bound) = rebind_scope(mentions, &pvars, names, bound);
+            bodies.iter().flatten().any(|body| {
+                loop_var_can_be_compared_in(body, &body_names, &body_bound, inside_assign)
+            })
+        };
+    search_subexpr(expr, &mut |e| match e {
+        _ if is_equality(e) => Visit::Found,
+        Expr::Assign { path, value: rhs }
+        | Expr::CompoundAssign {
+            path, value: rhs, ..
+        }
+        | Expr::AlternativeAssign { path, value: rhs }
+        | Expr::Update { path, filter: rhs } => {
+            if loop_var_is_target_key(path, names, bound, matches!(e, Expr::Update { .. })) {
                 Visit::Found
-            } else if is_assignment_expr(e) {
-                if any_subexpr(e, &mut |n| is_equality(n))
-                    || write_target(e).is_some_and(|target| loop_var_is_target_key(target, names))
-                {
-                    Visit::Found
-                } else {
-                    Visit::Skip
-                }
-            } else if matches!(
-                e,
-                // Array subtraction (`[$a, $a] - [$a]`) runs `jv_equal` too.
-                Expr::Arithmetic {
-                    op: ArithOp::Sub,
-                    ..
-                } | Expr::Builtin(_)
-                    | Expr::FuncCall { .. }
-                    | Expr::NamespacedCall { .. }
-                    | Expr::DefCall { .. }
-                    | Expr::Shared(_)
-            ) {
+            } else {
+                visit(
+                    loop_var_can_be_compared_in(path, names, bound, true)
+                        || loop_var_can_be_compared_in(rhs, names, bound, true),
+                )
+            }
+        }
+        // MetaAssign exists in yq mode only, where the gate is false.
+        _ if is_assignment_expr(e) => Visit::Skip,
+        Expr::Builtin(Builtin::Del(path)) if inside_assign => {
+            if loop_var_is_target_key(path, names, bound, true) {
                 Visit::Found
             } else {
                 Visit::Descend
             }
-        })
+        }
+        Expr::Builtin(Builtin::DelPaths(paths)) if inside_assign => {
+            if mentions_any_name(paths, names) || mentions_any_name(paths, bound) {
+                Visit::Found
+            } else {
+                Visit::Descend
+            }
+        }
+        Expr::As {
+            expr: source,
+            var,
+            body,
+        } => visit(through_binder(
+            &[source],
+            &[Pattern::Var(var.clone())],
+            &[Some(body)],
+        )),
+        Expr::AsPattern {
+            expr: source,
+            patterns,
+            body,
+        } => visit(through_binder(&[source], patterns, &[Some(body)])),
+        Expr::Reduce {
+            input,
+            patterns,
+            init,
+            update,
+        } => visit(through_binder(&[input, init], patterns, &[Some(update)])),
+        Expr::Foreach {
+            input,
+            patterns,
+            init,
+            update,
+            extract,
+        } => visit(through_binder(
+            &[input, init],
+            patterns,
+            &[Some(update), extract.as_deref()],
+        )),
+        Expr::FuncDef {
+            params, body, then, ..
+        } => {
+            if loop_var_can_be_compared_in(then, names, bound, inside_assign) {
+                return Visit::Found;
+            }
+            let body_names = filter_dollar_shadowed(params, names);
+            let body_bound = filter_dollar_shadowed(params, bound);
+            visit(loop_var_can_be_compared_in(
+                body,
+                &body_names,
+                &body_bound,
+                inside_assign,
+            ))
+        }
+        // Array subtraction (`[$a, $a] - [$a]`) runs `jv_equal` too.
+        Expr::Arithmetic {
+            op: ArithOp::Sub, ..
+        }
+        | Expr::Builtin(_)
+        | Expr::FuncCall { .. }
+        | Expr::NamespacedCall { .. }
+        | Expr::DefCall { .. }
+        | Expr::Shared(_)
+            if !inside_assign =>
+        {
+            Visit::Found
+        }
+        _ => Visit::Descend,
+    })
 }
 
 /// Whether an assignment's `target` indexes by a key that reads one of `names` (`.[$t]`,
-/// `.[$t][0]`, `.[$r.n]`, `.[$r[0]]`), a key whose handle jq's write compares when it groups
-/// the paths ([`loop_var_can_be_compared`], #8450). Only a container binding is spliced by
-/// that question's answer, and a scalar field of one is still spliced alone, so a scalar key
-/// (`.[$k] += 1`, `.[$r.name] += 1`) costs nothing.
-fn loop_var_is_target_key(target: &Expr, names: &[String]) -> bool {
-    any_subexpr(
-        target,
-        &mut |n| matches!(n, Expr::IndexExpr { key, .. } if mentions_any_name(key, names)),
-    )
+/// `.[$t][0]`, `.[$r.n]`, `.[$r[0]]`), or — when `include_bound` is set (an `|=` update or
+/// `del`, which can run `delpaths` and group paths by key handle, #8473) — one of `bound`
+/// (names bound from the loop variable by an enclosing or in-target binder). Only a container
+/// binding is spliced by [`loop_var_can_be_compared`]'s answer, and a scalar field of one is
+/// still spliced alone, so a scalar key (`.[$k] += 1`, `.[$r.name] += 1`) costs nothing.
+fn loop_var_is_target_key(
+    target: &Expr,
+    names: &[String],
+    bound: &[String],
+    include_bound: bool,
+) -> bool {
+    if names.is_empty() && bound.is_empty() {
+        return false;
+    }
+    let visit = |found: bool| if found { Visit::Found } else { Visit::Skip };
+    let through_binder =
+        |source: &Expr, patterns: &[Pattern], init: Option<&Expr>, bodies: &[Option<&Expr>]| {
+            if loop_var_is_target_key(source, names, bound, true)
+                || patterns.iter().any(|p| {
+                    any_pattern_key(p, &mut |k| loop_var_is_target_key(k, names, bound, true))
+                })
+                || init.is_some_and(|i| loop_var_is_target_key(i, names, bound, include_bound))
+            {
+                return true;
+            }
+            let mentions = mentions_any_name(source, names) || mentions_any_name(source, bound);
+            let pvars = pattern_alternatives_var_names(patterns);
+            let (body_names, body_bound) = rebind_scope(mentions, &pvars, names, bound);
+            bodies
+                .iter()
+                .flatten()
+                .any(|body| loop_var_is_target_key(body, &body_names, &body_bound, include_bound))
+        };
+    search_subexpr(target, &mut |n| match n {
+        Expr::IndexExpr { target: base, key } => {
+            if mentions_any_name(key, names) || (include_bound && mentions_any_name(key, bound)) {
+                Visit::Found
+            } else {
+                // Inside `key`, any nested `IndexExpr` is a read (subarray search compares
+                // container keys by handle), so `bound` counts there even under `=` (#8473).
+                visit(
+                    loop_var_is_target_key(base, names, bound, include_bound)
+                        || loop_var_is_target_key(key, names, bound, true),
+                )
+            }
+        }
+        Expr::SliceExpr {
+            target: base,
+            start,
+            end,
+        } => visit(
+            loop_var_is_target_key(base, names, bound, include_bound)
+                || start
+                    .as_deref()
+                    .is_some_and(|s| loop_var_is_target_key(s, names, bound, true))
+                || end
+                    .as_deref()
+                    .is_some_and(|e| loop_var_is_target_key(e, names, bound, true)),
+        ),
+        Expr::As {
+            expr: source,
+            var,
+            body,
+        } => visit(through_binder(
+            source,
+            &[Pattern::Var(var.clone())],
+            None,
+            &[Some(body)],
+        )),
+        Expr::AsPattern {
+            expr: source,
+            patterns,
+            body,
+        } => visit(through_binder(source, patterns, None, &[Some(body)])),
+        Expr::Reduce {
+            input,
+            patterns,
+            init,
+            update,
+        } => visit(through_binder(input, patterns, Some(init), &[Some(update)])),
+        Expr::Foreach {
+            input,
+            patterns,
+            init,
+            update,
+            extract,
+        } => visit(through_binder(
+            input,
+            patterns,
+            Some(init),
+            &[Some(update), extract.as_deref()],
+        )),
+        _ => Visit::Descend,
+    })
 }
 
 /// Whether `expr` can read one of `names` as a path step: inside the argument
@@ -128033,6 +128258,42 @@ mod tests {
             "reduce .[] as $r ({}; .[$r.name] = 1)",
             "reduce .[] as $r ({}; .x[$r.name] += 1)",
             "reduce . as $r (.; (.[$s], .[$r[0]][0]) |= empty)",
+            // #8473: the variable (or a member) rebound before an `|=` target key, `del`, or
+            // nested index read inside a target key.
+            "reduce . as $r (.; $r.n as $n | (.[$s], .[$n][0]) |= empty)",
+            "reduce . as $r (.; $r as {n: $n} | (.[$s], .[$n][0]) |= empty)",
+            "reduce . as $r (.; $r as [$n] | (.[$s], .[$n][0]) |= empty)",
+            "reduce . as $r (.; $r as {n: $n} ?// [$n] | (.[$s], .[$n][0]) |= empty)",
+            "reduce . as $r (.; $r as $q | (.[$s], .[$q.n][0]) |= empty)",
+            "reduce . as $r (.; $r as $a | $a.n as $b | (.[$s], .[$b][0]) |= empty)",
+            "reduce . as $r (.; $r.n as $r | (.[$s], .[$r][0]) |= empty)",
+            "reduce . as $r (.; $r.n as $n | 1 as $r | (.[$s], .[$n][0]) |= empty)",
+            "foreach . as $r (.; $r.n as $n | (.[$s], .[$n][0]) |= empty)",
+            "foreach . as $r (0; 1; $r.n as $n | (.[$s], .[$n][0]) |= empty)",
+            "reduce . as $r (.; reduce $r.tags[] as $t (.; (.[$s], .[$t][0]) |= empty))",
+            "reduce . as $r (.; foreach $r.tags[] as $t (.; (.[$s], .[$t][0]) |= empty; .))",
+            "reduce . as $r (.; foreach $r.tags[] as $t (0; 1; (.[$s], .[$t][0]) |= empty))",
+            "reduce . as $r (.; (.[$s], ($r.n as $n | .[$n][0])) |= empty)",
+            "reduce . as $r (.; (.[$s], ($r as {n: $n} | .[$n][0])) |= empty)",
+            "reduce . as $r (.; (.[$s], (reduce $r.tags[] as $t (.; .[$t][0]))) |= empty)",
+            "reduce . as $r (.; (.[$s], (foreach $r.tags[] as $t (.; .[$t][0]; .))) |= empty)",
+            "reduce . as $r (.; (.[$s], (foreach $r.tags[] as $t (0; 1; .[$t][0]))) |= empty)",
+            "reduce . as $r (.; $r as $q | .a |= ((.[$s], .[$q.n][0]) |= empty))",
+            "reduce . as $r (.; $r as $q | .a = del(.[$s], .[$q.n][0]))",
+            "reduce . as $r (.; $r as $q | .a = delpaths([[$s], [$q.n, 0]]))",
+            "reduce . as $r (.; $r.n as $n | .[.[$n][0]] = 9)",
+            "reduce . as $r (.; $r.n as $n | .[.[$n][0]:1] = [9])",
+            "reduce . as $r (.; $r.n as $n | .[0:.[$n][0]] = [9])",
+            "reduce . as $r (.; (.[$r][0] as $i | .[$i]) = 9)",
+            "reduce . as $r (.; $r.n as $n | (.[$n][0] as $i | .[$i]) = 9)",
+            "reduce . as $r (.; $r.n as $n | (. as {([\"a\",\"b\"][([$s] | .[$n][0]) // 1]): $i} | .[$i]) = 9)",
+            "reduce . as $r (.; (reduce 1 as $t (.[$r]; .)) |= empty)",
+            "reduce . as $r (.; $r.n as $n | (reduce 1 as $t (.[$n]; .)) |= empty)",
+            "reduce . as $r (.; $r as {($r == 1): $n} | 1)",
+            "reduce . as $r (.; ($r == 1) as $n | 1)",
+            "reduce . as [$r, $t] (.; 1 as $r | (.[$s], .[$t][0]) |= empty)",
+            "reduce . as $r (0; def f(r): $r == 1; 1)",
+            "reduce . as $r (0; $r.n as $n | 1 as $r | def f(n): $n == 1; 1)",
         ] {
             assert!(
                 gate::<JqSemantics>(src),
@@ -128061,6 +128322,20 @@ mod tests {
             "reduce .[] as $r ({}; $r as {name: $n} | .[$n] = 1)",
             "reduce .[] as $r ({}; reduce $r.tags[] as $t (.; .[$t] += 1))",
             "reduce .[] as $r ({}; foreach $r.tags[] as $t (.; .[$t] = 1; .))",
+            // #8473: an inner binder that shadows the loop variable (or its rebind) without
+            // reading it does not trigger sharing.
+            "reduce . as $r (.; 1 as $r | (.[$s], .[$r][0]) |= empty)",
+            "reduce . as $r (.; 1 as [$r] | (.[$s], .[$r][0]) |= empty)",
+            "reduce . as $r (.; $r.n as $n | 1 as $n | (.[$s], .[$n][0]) |= empty)",
+            "reduce . as $r (.; 1 as $r | $r == $r)",
+            "reduce . as $r (0; def f($r): $r == $r; 1)",
+            "reduce . as $r (0; $r.n as $n | 1 as $r | def f($n): $n == 1; 1)",
+            "reduce . as $r (.; $r.n as $n | .a = del(.b))",
+            "reduce . as $r (.; $r.n as $n | .a = delpaths([[\"b\"]]))",
+            "reduce . as $r (.; $r.n as $n | .[0:1] = [9])",
+            "reduce . as $r (.; (1 as $r | .[$r][0]) |= empty)",
+            "reduce . as $r (.; (reduce 1 as $r (.; .[$r][0])) |= empty)",
+            "reduce . as $r (.; (foreach 1 as $r (.; .[$r][0]; .)) |= empty)",
         ] {
             assert!(
                 !gate::<JqSemantics>(src),
