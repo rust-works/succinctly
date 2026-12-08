@@ -107745,6 +107745,156 @@ fn delete_redirected_paths(
     }
 }
 
+/// One element of the container path [`yq_del_front_counted_paths`] keys padded lengths by.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum YqDelSeg {
+    Field(String),
+    Index(usize),
+}
+
+/// Whether `component`, as a step with more path after it, can name an array element some other
+/// way than by its index from the front: a negative index, or a string spelling an integer.
+fn yq_del_step_may_respell(component: &Expr) -> bool {
+    match component {
+        Expr::Index { idx, key: None } => *idx < 0,
+        Expr::Field(name) => yq_field_name_as_index::<YqSemantics>(name).is_some(),
+        Expr::Pipe(steps) => steps.iter().any(yq_del_step_may_respell),
+        Expr::Paren(inner) | Expr::Optional(inner) => yq_del_step_may_respell(inner),
+        _ => false,
+    }
+}
+
+/// yq mode (#8552): where some branch of a comma `del()` reaches *through* an element it does not
+/// name by its index from the front (`.s[-3][0]`, `.s["0"][0]`), each branch's path with every
+/// such index counted from the front, `None` for a branch with none; an empty `Vec` when no
+/// branch needs it.
+///
+/// yq reads every path into a node before it deletes any, so `.s[-3][0]` and `.s[0][1]` on three
+/// elements reach into one element. [`DeleteTrie`] keys an edge by the step as written, which
+/// made them two, the second walked after the first had shortened the element under it
+/// (`del(.s[-3][0], .s[0][0][0])` removed one element too many).
+///
+/// A negative index counts from the length at the moment its path is read, which an earlier path
+/// past the end has already padded (`del(.s[3], .s[-1][0])` reaches into the fourth), so the
+/// branches are read in order. Last steps are counted too: merged paths pad in another order than
+/// they were read in, which would change what a negative one names.
+///
+/// Also an empty `Vec`, leaving every path as written: where an index is out of range when read
+/// (the apply walk raises there), where a branch holds a slice, which has rules of its own, and
+/// where a path pads while aliases are shared.
+fn yq_del_front_counted_paths<S: EvalSemantics>(
+    branches: &[PathBranch<'_>],
+    slice_paths: &[Option<Expr>],
+    doc: &OwnedValue,
+) -> Vec<Option<Expr>> {
+    if S::TAG != EvalTag::Yq || slice_paths.iter().any(Option::is_some) {
+        return Vec::new();
+    }
+    // Pointer-memoized like `del_branch_slice_paths`, so a deep shared chain is walked once.
+    let mut memo: BTreeMap<usize, bool> = BTreeMap::new();
+    let mut respells = |branch: &PathBranch<'_>| {
+        let PathPrefix::Node { parent, .. } = &*branch.path else {
+            return false;
+        };
+        let mut pending = Vec::new();
+        let mut cur = parent;
+        let mut found = loop {
+            let key = Rc::as_ptr(cur) as usize;
+            if let Some(&known) = memo.get(&key) {
+                break known;
+            }
+            match &**cur {
+                PathPrefix::Root => break false,
+                PathPrefix::Node {
+                    parent, component, ..
+                } => {
+                    pending.push((key, component));
+                    cur = parent;
+                }
+            }
+        };
+        while let Some((key, component)) = pending.pop() {
+            found |= yq_del_step_may_respell(component);
+            memo.insert(key, found);
+        }
+        found
+    };
+    if !branches.iter().any(&mut respells) {
+        return Vec::new();
+    }
+
+    // The length a path past the end has padded each array to, by where the array is.
+    let mut padded: BTreeMap<Vec<YqDelSeg>, usize> = BTreeMap::new();
+    let mut counted = vec_with_capacity(branches.len());
+    // One branch's steps at a time: held together they are quadratic in a deep match set.
+    let mut steps: Vec<DeleteStep> = Vec::new();
+    for branch in branches {
+        steps.clear();
+        flatten_delete_path(&assemble_one_branch(branch), false, &mut steps);
+        let mut rewritten: Option<Vec<Expr>> = None;
+        let mut at = doc;
+        let mut container: Vec<YqDelSeg> = Vec::new();
+        for (i, step) in steps.iter().enumerate() {
+            let (idx, respelled) = match (&step.component, at) {
+                (Expr::Index { idx, key: None }, OwnedValue::Array(_) | OwnedValue::Null) => {
+                    (*idx, *idx < 0)
+                }
+                (Expr::Field(name), OwnedValue::Array(_)) => {
+                    match yq_field_name_as_index::<YqSemantics>(name) {
+                        Some(idx) => (idx, true),
+                        None => break,
+                    }
+                }
+                (Expr::Field(name), OwnedValue::Object(fields)) => {
+                    let Some(next) = fields.get(name.as_str()) else {
+                        break;
+                    };
+                    at = next;
+                    container.push(YqDelSeg::Field(name.clone()));
+                    continue;
+                }
+                _ => break,
+            };
+            let held = match at {
+                OwnedValue::Array(items) => items.len(),
+                _ => 0,
+            };
+            let len = padded.get(&container).map_or(held, |&len| len.max(held));
+            let slot = match usize::try_from(idx) {
+                Ok(slot) => {
+                    if slot >= len {
+                        padded.insert(container.clone(), slot.saturating_add(1));
+                    }
+                    slot
+                }
+                Err(_) => match array_slot(len, idx) {
+                    Some(slot) => slot,
+                    None => return Vec::new(),
+                },
+            };
+            if respelled {
+                let Ok(idx) = i64::try_from(slot) else {
+                    return Vec::new();
+                };
+                rewritten.get_or_insert_with(|| {
+                    steps.iter().map(|step| step.component.clone()).collect()
+                })[i] = Expr::Index { idx, key: None };
+            }
+            at = match at {
+                OwnedValue::Array(items) => items.get(slot).unwrap_or(&OwnedValue::Null),
+                _ => &OwnedValue::Null,
+            };
+            container.push(YqDelSeg::Index(slot));
+        }
+        counted.push(rewritten.map(flatten_components));
+    }
+    // Padding through an alias pads the node it shares, which these lengths do not follow.
+    if alias_identity::active() && !padded.is_empty() {
+        return Vec::new();
+    }
+    counted
+}
+
 /// Assemble just the resolved branches whose path contains a slice
 /// component, leaving the rest as `None`.
 ///
@@ -109660,6 +109810,10 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 return QueryResult::Owned(result);
             }
 
+            // #8552: yq's paths name nodes, so a middle step is merged by the element it names.
+            let mut front_counted =
+                yq_del_front_counted_paths::<S>(branches, &slice_paths, &result);
+
             let mut sink = DelPathSink::new(S::TAG == EvalTag::Yq);
             let mut failed = None;
             for (index, branch) in branches.iter().enumerate() {
@@ -109674,7 +109828,10 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 let inserted = match slice_paths.get(index).and_then(Option::as_ref) {
                     // #1351: a branch descending through an alias position
                     // deletes from the shared node.
-                    None => sink.insert_branch(branch, &result, del_redirect),
+                    None => match front_counted.get_mut(index).and_then(Option::take) {
+                        Some(path) => sink.insert(&path, &result, del_redirect),
+                        None => sink.insert_branch(branch, &result, del_redirect),
+                    },
                     // #8444: a slice branch through an alias position reaches the shared node
                     // too, as the single-path walk below does, so a comma that pads through
                     // `y: *x` (`del(.y[2].q[$i:], .x[0])`) pads the anchor and keeps the alias.
