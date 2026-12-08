@@ -6563,13 +6563,14 @@ impl<'e> Interp<'e> {
         let generated = input.clone();
         let state = RefCell::new(input);
         let mut deletions: Vec<OwnedValue> = Vec::new();
+        let mut deletions_null = false;
         self.paths_then_writes(paths, env, generated, &reg, &mut |path| {
             let OwnedValue::Array(keys) = &path else {
                 return Err(unsupported("a path that is not an array")); // patchcov: coverage tolerate-line reason="unreachable: path() emits arrays only"
             };
-            let current = self.getpath_value(&state.borrow(), keys)?;
             let label = self.next_label.get();
             self.next_label.set(label + 1);
+            let current = self.getpath_value(&state.borrow(), keys)?;
             let mut wrote = false;
             let result = update(self, current, &mut |u| {
                 let before = state.replace(OwnedValue::Null);
@@ -6580,10 +6581,23 @@ impl<'e> Interp<'e> {
             });
             match result {
                 Err(Raise::Break(id)) if id == label => Ok(()),
+                Err(Raise::Error(e)) if is_label_payload(&e, label) => {
+                    // `_modify`'s `label $out` stops on an error equal to its own
+                    // value (`{"__jq": label}`), so this `reduce` step produces no
+                    // output and the fold state `[doc, dels]` becomes `null`: both
+                    // halves are `null` (`dels` stays `null` until a later step
+                    // deletes a path, else the closing `delpaths` raises
+                    // `Paths must be specified as an array`) (#8371).
+                    *state.borrow_mut() = OwnedValue::Null;
+                    deletions.clear();
+                    deletions_null = true;
+                    Ok(())
+                }
                 Ok(()) => {
                     // No `?//` can have caught the `break`, so no output was
                     // written: the path is deleted.
                     debug_assert!(!wrote, "a write without its break");
+                    deletions_null = false;
                     deletions.push(path.clone());
                     Ok(())
                 }
@@ -6591,6 +6605,9 @@ impl<'e> Interp<'e> {
             }
         })?;
         let state = state.into_inner();
+        if deletions_null {
+            return Err(Raise::Error(EvalError::paths_must_be_array()));
+        }
         let result = if deletions.is_empty() {
             state
         } else {

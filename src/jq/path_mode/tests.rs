@@ -3856,3 +3856,59 @@ fn sentinel_note_reads_argument_values_only_for_a_program_that_raises_7880() {
     );
     assert!(refusal(&refused).is_some());
 }
+
+/// #8371: `Interp::modify_native` catches an update error equal to its own `_modify` label value
+/// (`{"__jq": N}`, jq equality), resetting the fold state `[doc, deletions]` to `null`. Every
+/// expected answer was captured from `/usr/bin/jq` 1.7.1.
+#[test]
+fn modify_native_stops_on_own_label_value_8371() {
+    on_big_stack(|| {
+        check(&[
+            (
+                r#"{"a":1,"b":2}"#,
+                r#".a |= error({"__jq":0})"#,
+                err(&[], "Paths must be specified as an array"),
+            ),
+            (
+                r#"{"a":1,"b":2,"e":{"__jq":0.0}}"#,
+                ".e as $e | .a |= error($e)",
+                err(&[], "Paths must be specified as an array"),
+            ),
+            (
+                r#"{"a":1,"b":2}"#,
+                r#"try (.a |= error({"__jq":0})) catch ."#,
+                ok(&[r#""Paths must be specified as an array""#]),
+            ),
+            (
+                r#"{"a":1,"b":2}"#,
+                r#"(.a, .b) |= if . == 1 then error({"__jq":0}) else empty end"#,
+                ok(&["null"]),
+            ),
+            (
+                r#"{"a":1,"b":2}"#,
+                r#"(.a, .b) |= if . == 2 then error({"__jq":1}) else . + 1 end"#,
+                err(&[], "Paths must be specified as an array"),
+            ),
+            (
+                r#"{"a":1,"b":2}"#,
+                r#"(.a, .b) |= if . == 2 then error({"__jq":0}) else . + 1 end"#,
+                err(&[], r#"{"__jq":0}"#),
+            ),
+            (
+                r#"{"a":1,"b":2}"#,
+                r#"label $x | try (.a |= error({"__jq":1})) catch ."#,
+                ok(&[r#""Paths must be specified as an array""#]),
+            ),
+            (
+                r#"{"a":{"b":1}}"#,
+                r"try ((.a, .a.b) |= 1) catch (label $x | try break $x catch .)",
+                ok(&[r#"{"__jq":2}"#]),
+            ),
+            (
+                r#"{"a":1,"b":2,"c":3}"#,
+                r#"(.a, .b, .c) |= (label $k | (try break $k catch .).__jq as $n | if $n == 1 then error({"__jq":0}) elif $n == 3 then empty else 42 end)"#,
+                ok(&[r#"{"c":42}"#]),
+            ),
+        ]);
+    });
+}
