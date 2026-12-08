@@ -41,8 +41,8 @@ use indexmap::IndexMap;
 
 use super::array_index;
 use super::document::{
-    effective_fields, effective_fields_checked, effective_fields_checked_iter, effective_keys,
-    effective_len_checked, effective_value_cursors_checked, key_display_string,
+    checked_cursors_key, effective_fields, effective_fields_checked, effective_fields_checked_iter,
+    effective_keys, effective_len_checked, effective_value_cursors_checked, key_display_string,
     key_display_string_kind, stream_len, tail_gap_ok, DisplayKeyGuard, DocumentCursor,
     DocumentElements, DocumentFields,
 };
@@ -4722,23 +4722,30 @@ fn to_owned_at_depth<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
             // #2262: same reasoning as the array arm's own `last_elem`
             // above.
             let mut last_field: Option<JsonCursor<'_, W>> = None;
-            // #1803: `DocumentFields::uncons`, not the inherent
-            // `JsonFields::uncons` -- the trait's own impl (`json::light`)
-            // builds its `DocumentField` from exactly the four accessors
-            // this loop already called by hand (`key`/`value`/`key_cursor`/
-            // `value_cursor`), so nothing extra is resolved, and it is what
-            // lets this walk share `checked_key` with its generic siblings
-            // instead of hand-copying their checks a third time.
-            while let Some((field, rest)) = DocumentFields::uncons(&f) {
+            // #1803/#8350: `DocumentFields::uncons_cursors`, so this walk
+            // shares `checked_cursors_key` with its generic siblings without
+            // building the 152-byte `DocumentField`.
+            while let Some((key_cursor, value_cursor, rest)) = DocumentFields::uncons_cursors(&f) {
                 // #1734/#1677/#2262: key resolution and delimiter checks in
-                // one shared call -- see `DocumentField::checked_key`. This
+                // one shared call -- see `checked_cursors_key`. This
                 // function had none of the delimiter half before #2262.
-                let key = field.checked_key(&f, map.map(), &mut guard, is_first)?;
+                let key_value = key_cursor.value();
+                let field_value = value_cursor.value();
+                let key = checked_cursors_key(
+                    &key_value,
+                    &key_cursor,
+                    Some(&field_value),
+                    &value_cursor,
+                    &f,
+                    map.map(),
+                    &mut guard,
+                    is_first,
+                )?;
                 map.push::<S>(
                     key,
-                    to_owned_at_depth::<S, W>(&field.value, Some(&field.value_cursor), depth + 1)?,
+                    to_owned_at_depth::<S, W>(&field_value, Some(&value_cursor), depth + 1)?,
                 );
-                last_field = Some(field.value_cursor);
+                last_field = Some(value_cursor);
                 f = rest;
                 is_first = false;
             }
@@ -120111,9 +120118,10 @@ fn object_member_cursor<C: DocumentCursor>(cur: &C, name: &str) -> Option<C> {
     let value = cur.value();
     let mut fields = super::document::DocumentValue::as_object(&value)?;
     let mut found = None;
-    while let Some((field, rest)) = fields.uncons() {
-        if key_display_string(&field.key)? == name {
-            found = Some(field.value_cursor);
+    while let Some((key_cursor, value_cursor, rest)) = fields.uncons_cursors() {
+        let key_value = key_cursor.value();
+        if key_display_string(&key_value)? == name {
+            found = Some(value_cursor);
         }
         fields = rest;
     }

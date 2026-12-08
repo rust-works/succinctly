@@ -46,12 +46,13 @@ use super::deferred_bind::{
     deferred_bind_cursor, deferred_bind_reads, mentions_var, DeferredReads,
 };
 use super::document::{
-    checked_member_key, child_tail_gap_ok, collapsed_fields_if, container_tail_gap_ok,
-    effective_fields_checked, effective_fields_checked_iter, effective_fields_with_raw_last,
-    effective_len_checked, effective_value_cursors_checked, empty_elements_tail_gap_ok,
-    empty_fields_tail_gap_ok, key_delimiter_ok, key_display_string, key_display_string_kind,
-    key_hash, key_is_malformed, raw_walk_len, repeat_plan_checked, resolve_display_key, stream_len,
-    tail_gap_ok, trailing_element_gap_ok, value_delimiter_ok, DisplayKeyGuard, DistinctKeyCursors,
+    checked_cursors_key, checked_cursors_key_lazy, checked_member_key, child_tail_gap_ok,
+    collapsed_fields_if, container_tail_gap_ok, effective_fields_checked,
+    effective_fields_checked_iter, effective_fields_with_raw_last, effective_len_checked,
+    effective_value_cursors_checked, empty_elements_tail_gap_ok, empty_fields_tail_gap_ok,
+    key_delimiter_ok, key_display_string, key_display_string_kind, key_hash, key_is_malformed,
+    raw_walk_len, repeat_plan_checked, resolve_display_key, stream_len, tail_gap_ok,
+    trailing_element_gap_ok, value_delimiter_ok, DisplayKeyGuard, DistinctKeyCursors,
     DocumentCursor, DocumentElements, DocumentFields, DocumentValue, EffectiveFields, IndentSpec,
     JsonConvention, LazyKeyLedger,
 };
@@ -811,13 +812,24 @@ fn to_owned_checked_at_depth<S: EvalSemantics, V: DocumentValue>(
         let mut f = fields;
         let mut is_first = true;
         let mut last_field: Option<V::Cursor> = None;
-        while let Some((field, rest)) = f.uncons() {
-            let key = field.checked_key(&f, map.map(), &mut guard, is_first)?;
+        while let Some((key_cursor, value_cursor, rest)) = f.uncons_cursors() {
+            let key_value = key_cursor.value();
+            let field_value = value_cursor.value();
+            let key = checked_cursors_key(
+                &key_value,
+                &key_cursor,
+                Some(&field_value),
+                &value_cursor,
+                &f,
+                map.map(),
+                &mut guard,
+                is_first,
+            )?;
             map.push::<S>(
                 key,
-                to_owned_checked_at_depth::<S, _>(&field.value, depth + 1)?,
+                to_owned_checked_at_depth::<S, _>(&field_value, depth + 1)?,
             );
-            last_field = Some(field.value_cursor);
+            last_field = Some(value_cursor);
             f = rest;
             is_first = false;
         }
@@ -1052,16 +1064,27 @@ fn to_owned_at_depth<S: EvalSemantics, V: DocumentValue>(
         // field, `{"a":1,}`) has something to check from -- mirrors
         // `to_owned_cursor_at_depth`'s own `last_field` (#2243).
         let mut last_field: Option<V::Cursor> = None;
-        while let Some((field, rest)) = f.uncons() {
-            // #1803: the #1642 key resolution and the #1677 delimiter
-            // checks, as the one shared definition -- see
-            // `DocumentField::checked_key` for which fault raises and why.
-            let key = field.checked_key(&f, map.map(), &mut guard, is_first)?;
+        while let Some((key_cursor, value_cursor, rest)) = f.uncons_cursors() {
+            // #1803/#8350: the #1642 key resolution and the #1677 delimiter
+            // checks, as the one shared definition -- read off the cursors so
+            // the walk avoids building `DocumentField`.
+            let key_value = key_cursor.value();
+            let field_value = value_cursor.value();
+            let key = checked_cursors_key(
+                &key_value,
+                &key_cursor,
+                Some(&field_value),
+                &value_cursor,
+                &f,
+                map.map(),
+                &mut guard,
+                is_first,
+            )?;
             map.push::<S>(
                 key,
-                to_owned_at_depth::<S, _>(&field.value, Some(&field.value_cursor), depth + 1)?,
+                to_owned_at_depth::<S, _>(&field_value, Some(&value_cursor), depth + 1)?,
             );
-            last_field = Some(field.value_cursor);
+            last_field = Some(value_cursor);
             f = rest;
             is_first = false;
         }
@@ -2224,19 +2247,37 @@ fn to_owned_cursor_at_depth_holed<
             })?;
             return Ok(B::object(map));
         }
-        while let Some((field, rest)) = f.uncons() {
+        while let Some((key_cursor, value_cursor, rest)) = f.uncons_cursors() {
             // Same key and delimiter handling as `to_owned_at_depth` above,
-            // and since #1803 literally the same call -- these two
-            // conversions were copies of each other, and a fix that moved
-            // only one would leave the cursor and value domains disagreeing
-            // about whether a document is valid.
+            // and since #1803 literally the same shared rule (#8350: read off
+            // the cursors so JSON never builds `DocumentField` or decodes the
+            // value twice before `walk_member`).
+            let key_value = key_cursor.value();
             let key = if B::KEEPS_MEMBERS {
-                field.checked_key(&f, map.map(), &mut guard, is_first)?
+                checked_cursors_key(
+                    &key_value,
+                    &key_cursor,
+                    None,
+                    &value_cursor,
+                    &f,
+                    map.map(),
+                    &mut guard,
+                    is_first,
+                )?
             } else {
-                field.checked_key_lazy(&f, || value.as_object_rendered(), consumed, &mut ledger)?;
+                checked_cursors_key_lazy(
+                    &key_value,
+                    &key_cursor,
+                    None,
+                    &value_cursor,
+                    &f,
+                    || value.as_object_rendered(),
+                    consumed,
+                    &mut ledger,
+                )?;
                 String::new()
             };
-            let standing = hole.standing(&field.value_cursor);
+            let standing = hole.standing(&value_cursor);
             if H::ACTIVE {
                 // A hole is a `null` in a walk that keeps its members, whose keys this reads.
                 debug_assert!(B::KEEPS_MEMBERS);
@@ -2255,8 +2296,9 @@ fn to_owned_cursor_at_depth_holed<
             let child = walk_member::<S, _, B, H>(
                 hole,
                 standing,
-                &field.value_cursor,
-                C::REUSE_FIELD_VALUE.then_some(field.value),
+                &value_cursor,
+                (C::REUSE_FIELD_VALUE && standing != HoleStanding::Target)
+                    .then(|| value_cursor.value()),
                 0,
                 depth + 1,
                 check_depth,
@@ -2271,7 +2313,7 @@ fn to_owned_cursor_at_depth_holed<
                 if map.map().contains_key(&key) {
                     watched.retain(|(_, k)| !matches!(k, OwnedValue::String(k) if *k == key));
                 }
-                let node = field.value_cursor.node_id();
+                let node = value_cursor.node_id();
                 if nested.contains(&node) {
                     watched.push((node, OwnedValue::String(key.clone().into())));
                 }
@@ -2279,7 +2321,7 @@ fn to_owned_cursor_at_depth_holed<
             if B::KEEPS_MEMBERS {
                 map.push::<S>(key, child);
             }
-            last_field = Some(field.value_cursor);
+            last_field = Some(value_cursor);
             f = rest;
             is_first = false;
             consumed += 1;
@@ -4960,13 +5002,13 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
         // something to check from -- mirrors `to_owned_at_depth`'s own
         // `last_field`.
         let mut last_field: Option<V::Cursor> = None;
-        while let Some((field, rest)) = f.uncons() {
+        while let Some((key_cursor, value_cursor, rest)) = f.uncons_cursors() {
             // #2513: such a field is a copy of the source's own, so its subtree is an alias
             // expansion as far as `&anchor` declarations are concerned (#2500): the source
             // already declares them where it is written.
             let field_under_alias = child_under_alias
                 || own_subtree.is_some_and(|(start, end)| {
-                    let Some(parent) = field.value_cursor.document_parent() else {
+                    let Some(parent) = value_cursor.document_parent() else {
                         return false;
                     };
                     if let Some((id, verdict)) =
@@ -4979,34 +5021,45 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
                     copied_parent = Some((parent.node_id(), verdict));
                     verdict
                 });
-            // #2405: same #1247/#1642 key resolution and #1677 key/value
+            // #2405/#8350: same #1247/#1642 key resolution and #1677 key/value
             // delimiter checks as `to_owned_at_depth`, via the one shared
-            // `DocumentField::checked_key` definition -- this walk used to
-            // omit the delimiter half entirely (see the removed STYLE-0013
-            // marker this replaced), unreachable only because its sole
-            // production caller (`yq_runner.rs`) is YAML-only, where every
-            // check below is a trait-default no-op. `to_owned_with_comments`
-            // is `pub`, so a future JSON-typed caller silently inherited a
-            // walk that accepted `{"a" 1}` -- closing that latent gap.
-            let key = field.checked_key(&f, map.map(), &mut guard, is_first)?;
+            // `checked_cursors_key` definition -- this walk used to omit the
+            // delimiter half entirely (see the removed STYLE-0013 marker this
+            // replaced), unreachable only because its sole production caller
+            // (`yq_runner.rs`) is YAML-only, where every check below is a
+            // trait-default no-op. `to_owned_with_comments` is `pub`, so a
+            // future JSON-typed caller silently inherited a walk that accepted
+            // `{"a" 1}` -- closing that latent gap.
+            let key_value = key_cursor.value();
+            let field_value = value_cursor.value();
+            let key = checked_cursors_key(
+                &key_value,
+                &key_cursor,
+                Some(&field_value),
+                &value_cursor,
+                &f,
+                map.map(),
+                &mut guard,
+                is_first,
+            )?;
             // `skip_own_head_foot: true` -- standalone head/foot comments on
             // a mapping entry live on its *key* node, not its value (#798
             // PR2, #2795 PR B review) -- see `DocumentCursor::head_comment`'s
             // own doc comment. The generic read the recursive call would
-            // otherwise do against `field.value_cursor` is guaranteed empty
+            // otherwise do against `value_cursor` is guaranteed empty
             // here and immediately overwritten by the key's own read below,
             // so skipping it saves two wasted `BTreeMap` probes per field.
             let (v, mut c) = to_owned_with_comments_at_depth::<_, S>(
-                &field.value,
-                Some(&field.value_cursor),
+                &field_value,
+                Some(&value_cursor),
                 depth + 1,
                 field_under_alias,
                 HeadFootRead::SkippedForMappingValue,
                 silent,
             )?;
-            if field.key_cursor.document_has_standalone_comments() {
-                let field_head = field.key_cursor.head_comment_raw();
-                let field_foot = field.key_cursor.foot_comment_raw();
+            if key_cursor.document_has_standalone_comments() {
+                let field_head = key_cursor.head_comment_raw();
+                let field_foot = key_cursor.foot_comment_raw();
                 if !field_head.is_empty() || !field_foot.is_empty() {
                     *c.meta_mut() = c.meta().with_head_foot(field_head, field_foot);
                 }
@@ -5045,7 +5098,7 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
             // onto it from an earlier anchor's deferred value, then its own -- stored
             // newline-joined, the shape a `line_comment = "a\nb"` write stores.
             let key_comment = {
-                let mut comments = DocumentCursor::line_comments_raw(&field.key_cursor).into_iter();
+                let mut comments = DocumentCursor::line_comments_raw(&key_cursor).into_iter();
                 comments.next().map(|first| {
                     comments.fold(first, |mut joined, next| {
                         joined.push('\n');
@@ -5055,21 +5108,21 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
                 })
             };
             let value_absent = key_comment.is_some()
-                && field.value.is_null()
-                && field.value.as_str().map_or(true, |s| s.is_empty());
+                && field_value.is_null()
+                && field_value.as_str().map_or(true, |s| s.is_empty());
             // #2598: a key's own `&anchor`, unless this subtree is an alias
             // expansion, where it is the anchor target's own mark copied onto
             // this position (#2500's rule for a value's `Declares`).
             let key_anchor = if field_under_alias {
                 None
             } else {
-                DocumentCursor::anchor(&field.key_cursor).map(str::to_string)
+                DocumentCursor::anchor(&key_cursor).map(str::to_string)
             };
             // #4088: the key's own explicit tag, on the same terms as its anchor.
             let key_tag = if field_under_alias {
                 None
             } else {
-                DocumentCursor::explicit_tag_of_non_alias(&field.key_cursor).map(str::to_string)
+                DocumentCursor::explicit_tag_of_non_alias(&key_cursor).map(str::to_string)
             };
             // #5469: an alias used as the key, on the same terms as its anchor. The entries are
             // keyed by text, so an alias that repeats an earlier key of this mapping (`&k key: 1`
@@ -5077,14 +5130,14 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
             let key_alias = if field_under_alias || key_comment_map.contains_key(&key) {
                 None
             } else {
-                DocumentCursor::alias(&field.key_cursor).map(str::to_string)
+                DocumentCursor::alias(&key_cursor).map(str::to_string)
             };
             // #5813: an alias key has no quoting of its own; the anchor's node holds it, and
             // `*a : 1` printed as its text (`"true": 1`) must still read back as a string.
             let key_style = if key_alias.is_some() {
-                field.key_cursor.alias_target_style()
+                key_cursor.alias_target_style()
             } else {
-                kept_style(&field.key_cursor, KEY_STYLE_STRING)
+                kept_style(&key_cursor, KEY_STYLE_STRING)
             };
             if let Some(meta) = KeyMeta::with_alias(
                 key_comment,
@@ -5096,7 +5149,7 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
             ) {
                 key_comment_map.insert(key, meta);
             }
-            last_field = Some(field.value_cursor);
+            last_field = Some(value_cursor);
             f = rest;
             is_first = false;
         }
@@ -5843,11 +5896,11 @@ impl<V: DocumentValue> LazySource<V> {
                 Some(LazyElem::Cursor(cursor))
             }
             Self::Values(fields) => {
-                let Some((field, rest)) = fields.uncons() else {
+                let Some((_, value_cursor, rest)) = fields.uncons_cursors() else {
                     return Ok(None);
                 };
                 *fields = rest;
-                Some(LazyElem::Cursor(field.value_cursor))
+                Some(LazyElem::Cursor(value_cursor))
             }
             Self::Keys(keys) => match keys.next() {
                 Some((key, cursor)) => {
@@ -6676,9 +6729,10 @@ fn collect_props_comments<C: DocumentCursor>(
     }
     let value = cursor.value();
     if let Some(mut fields) = value.as_object() {
-        while let Some((field, rest)) = fields.uncons() {
+        while let Some((key_cursor, value_cursor, rest)) = fields.uncons_cursors() {
             fields = rest;
-            let Some(key) = field.key_str() else {
+            let key_value = key_cursor.value();
+            let Some(key) = key_value.key_string() else {
                 continue;
             };
             let path = if prefix.is_empty() {
@@ -6686,12 +6740,12 @@ fn collect_props_comments<C: DocumentCursor>(
             } else {
                 format!("{prefix}.{key}")
             };
-            if is_container(&field.value_cursor.value()) {
-                collect_props_comments(&field.value_cursor, &path, array_brackets, out, depth + 1);
+            if is_container(&value_cursor.value()) {
+                collect_props_comments(&value_cursor, &path, array_brackets, out, depth + 1);
             } else {
                 let mut comment = String::new();
-                own_comment(&field.key_cursor, &mut comment);
-                own_comment(&field.value_cursor, &mut comment);
+                own_comment(&key_cursor, &mut comment);
+                own_comment(&value_cursor, &mut comment);
                 insert_comment(out, path, comment);
             }
         }
@@ -6736,15 +6790,16 @@ fn collect_encoder_comments<C: DocumentCursor>(cursor: &C, depth: usize) -> Enco
     let value = cursor.value();
     let members = if let Some(mut fields) = value.as_object() {
         let mut entries = Vec::new();
-        while let Some((field, rest)) = fields.uncons() {
+        while let Some((key_cursor, value_cursor, rest)) = fields.uncons_cursors() {
             fields = rest;
-            let Some(key) = field.key_str() else {
+            let key_value = key_cursor.value();
+            let Some(key) = key_value.key_string() else {
                 continue;
             };
             entries.push(EncoderEntry {
                 key: key.into_owned(),
-                key_comments: encoder_node_comments(&field.key_cursor),
-                value: collect_encoder_comments(&field.value_cursor, depth + 1),
+                key_comments: encoder_node_comments(&key_cursor),
+                value: collect_encoder_comments(&value_cursor, depth + 1),
             });
         }
         EncoderMembers::Map(entries)
@@ -6833,10 +6888,12 @@ fn respell_by_cursor<C: DocumentCursor>(value: &mut OwnedValue, cursor: &C, dept
         OwnedValue::Object(entries) => {
             let mut cursors = Vec::new();
             let mut fields = cursor.value().as_object();
-            while let Some((field, rest)) = fields.and_then(|f| f.uncons()) {
+            while let Some((key_cursor, value_cursor, rest)) =
+                fields.and_then(|f| f.uncons_cursors())
+            {
                 fields = Some(rest);
-                if let Some(key) = field.key_str() {
-                    cursors.push((key.into_owned(), field.value_cursor));
+                if let Some(key) = key_cursor.value().key_string() {
+                    cursors.push((key.into_owned(), value_cursor));
                 }
             }
             for (index, (key, entry)) in entries.iter_mut().enumerate() {
@@ -9227,10 +9284,10 @@ fn push_generic_document_validation_error<C: DocumentCursor>(
                         if let Some(prefix) = value.as_object() {
                             let mut p = prefix;
                             for _ in 0..index {
-                                let Some((earlier, rest)) = p.uncons() else {
+                                let Some((earlier_key, _, rest)) = p.uncons_key() else {
                                     break;
                                 };
-                                match resolve_display_key(&earlier.key, &map, &mut guard) {
+                                match resolve_display_key(&earlier_key, &map, &mut guard) {
                                     Ok(Some(key)) => {
                                         map.insert(key, ());
                                     }
@@ -12776,10 +12833,10 @@ fn remember_children_paths<S: EvalSemantics, C: DocumentCursor>(
     if let Some(fields) = value.as_object() {
         let retype = S::TAG == EvalTag::Yq;
         let mut rest = fields;
-        while let Some((field, next)) = rest.uncons() {
+        while let Some((key_cursor, value_cursor, next)) = rest.uncons_cursors() {
             rest = next;
-            let (key_id, value_id) = (field.key_cursor.node_id(), field.value_cursor.node_id());
-            let step = match member_slot(field.key_cursor, true) {
+            let (key_id, value_id) = (key_cursor.node_id(), value_cursor.node_id());
+            let step = match member_slot(key_cursor, true) {
                 Some(CursorSlot::Value { key, key_cursor }) => {
                     member_step(retype_member_key(retype, key, &key_cursor))
                 }
@@ -15299,10 +15356,11 @@ fn anchor_step<C: DocumentCursor>(
     if let Some(fields) = value.as_object() {
         let mut f = fields;
         let mut found: Option<String> = None;
-        while let Some((field, rest)) = f.uncons() {
-            let key = key_display_string(&field.key)?;
+        while let Some((key_cursor, value_cursor, rest)) = f.uncons_cursors() {
+            let key_value = key_cursor.value();
+            let key = key_display_string(&key_value)?;
             match &found {
-                None if field.value_cursor.node_id() == child => found = Some(key.into_owned()),
+                None if value_cursor.node_id() == child => found = Some(key.into_owned()),
                 Some(k) if *k == key => return None,
                 _ => {}
             }
@@ -18469,16 +18527,19 @@ fn fold_lazy_keys_stage<S: EvalSemantics, V: DocumentValue>(
                 let mut current = fields;
                 let mut found = None;
                 let mut i = 0usize;
-                while let Some((field, rest)) = current.uncons() {
+                while let Some((key_cursor, _, rest)) = current.uncons_cursors() {
                     if i == target {
-                        found = Some((field.key, field.key_cursor));
+                        found = Some(key_cursor);
                         break;
                     }
                     current = rest;
                     i += 1;
                 }
                 match found {
-                    Some((key, c)) => key_element::<V>(&key, c),
+                    Some(c) => {
+                        let key = c.value();
+                        key_element::<V>(&key, c)
+                    }
                     None => GenericResult::Owned(OwnedValue::Null),
                 }
             }
@@ -18492,8 +18553,11 @@ fn fold_lazy_keys_stage<S: EvalSemantics, V: DocumentValue>(
         // be genuinely O(1) (#1514/#1599), and a #1194 check would cost
         // strictly more than the answer itself. See
         // `docs/compliance/jq/limitations.md`.
-        Expr::Builtin(Builtin::First) if !sorted => match fields.uncons() {
-            Some((field, _)) => key_element::<V>(&field.key, field.key_cursor),
+        Expr::Builtin(Builtin::First) if !sorted => match fields.uncons_cursors() {
+            Some((key_cursor, _, _)) => {
+                let key = key_cursor.value();
+                key_element::<V>(&key, key_cursor)
+            }
             None => GenericResult::Owned(OwnedValue::Null),
         },
         // The other positional arm: the last field *is*
@@ -31160,15 +31224,24 @@ fn project_object_members<C: DocumentCursor, S: EvalSemantics>(
     let mut f = members;
     let mut consumed = 0usize;
     let mut last_field: Option<C> = None;
-    while let Some((field, rest)) = f.uncons() {
-        field.checked_key_lazy(&f, || value.as_object_rendered(), consumed, &mut ledger)?;
-        let wanted = field
-            .key
+    while let Some((key_cursor, value_cursor, rest)) = f.uncons_cursors() {
+        let key_value = key_cursor.value();
+        checked_cursors_key_lazy(
+            &key_value,
+            &key_cursor,
+            None,
+            &value_cursor,
+            &f,
+            || value.as_object_rendered(),
+            consumed,
+            &mut ledger,
+        )?;
+        let wanted = key_value
             .display_key_kind()
             .and_then(|(key, _)| fields.iter().position(|name| *name == *key));
         if let Some(slot) = wanted {
             let child = walk_child::<S, _, BuildOwned>(
-                &field.value_cursor,
+                &value_cursor,
                 None,
                 0,
                 1,
@@ -31182,7 +31255,7 @@ fn project_object_members<C: DocumentCursor, S: EvalSemantics>(
                 None => found.push((slot, child)),
             }
         }
-        last_field = Some(field.value_cursor);
+        last_field = Some(value_cursor);
         f = rest;
         consumed += 1;
     }
@@ -45179,14 +45252,14 @@ fn member_slot_resumable<C: DocumentCursor>(
     };
     let mut scanned = 0i64;
     let mut f = all.clone();
-    while let Some((field, rest)) = f.uncons() {
+    while let Some((key_cursor, value_cursor, rest)) = f.uncons_cursors() {
         slot_memo::note_scanned();
-        let is_value = field.value_cursor.same_node(c);
-        if is_value || field.key_cursor.same_node(c) {
+        let is_value = value_cursor.same_node(c);
+        if is_value || key_cursor.same_node(c) {
             if scanned >= SLOT_MEMO_MIN_SCAN {
-                remember_member(document, parent_id, &field.value_cursor, None);
+                remember_member(document, parent_id, &value_cursor, None);
             }
-            return Ok(Some(slot_of(field.key_cursor, is_value)?));
+            return Ok(Some(slot_of(key_cursor, is_value)?));
         }
         scanned += 1;
         f = rest;
@@ -48246,7 +48319,7 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
             && needs_path_context(f)
             && !crate::jq::eval::needs_path_context_outside_errors(f)
             && (value.as_object().is_some_and(|m| !m.is_empty())
-                || value.as_array().is_some_and(|a| a.uncons().is_some()))
+                || value.as_array().is_some_and(|a| !a.is_empty()))
         {
             let collected = Expr::array(Expr::pipe(vec![Expr::Iterate, f.clone()]));
             return eval_single::<S, V>(&collected, value, optional, cursor);
