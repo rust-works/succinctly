@@ -131,6 +131,12 @@ const ROWS: &[(&str, &str, &str)] = &[
         r#"delpaths([["arr", 0]]) | setpath(["arr", 1]; "Z")"#,
         "arr:\n  - \"b\" # cb\n  - Z # cc\n  - d # cd\n  - e # ce\n",
     ),
+    // #8481: one `del` whose comma branches renumber each other's array.
+    (
+        OBJS,
+        "del(.arr[0], .arr[1].x)",
+        "arr:\n  - y: 4\n  - x: 5 # c2\n    y: 6 # y2\n",
+    ),
 ];
 
 #[test]
@@ -162,13 +168,6 @@ fn what_the_stage_order_does_not_resolve_is_pinned_2512() -> Result<()> {
             r#".arr[5] = "Z" | del(.arr[0])"#,
             "arr:\n  - b # ca\n  - \"c\" # cb\n  - d # cc\n  - e # cd\n  - Z # ce\n",
             "arr:\n  - \"b\" # cb\n  - c # cc\n  - d # cd\n  - e # ce\n  - Z\n",
-        ),
-        // One `del` whose comma branches renumber each other's array.
-        (
-            OBJS,
-            "del(.arr[0], .arr[1].x)",
-            "arr:\n  - y: 4 # y0\n  - x: 5 # c1\n    y: 6\n",
-            "arr:\n  - y: 4\n  - x: 5 # c2\n    y: 6 # y2\n",
         ),
     ];
     for (doc, filter, ours, _yq) in rows {

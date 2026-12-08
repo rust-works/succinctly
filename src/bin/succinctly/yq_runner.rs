@@ -5004,7 +5004,7 @@ fn collect_write_targets(expr: &Expr, doc: Option<&OwnedValue>) -> Option<Vec<Wr
         return None;
     }
     resolve_spelled_steps(&mut out, doc);
-    resolve_stage_order(out)
+    resolve_stage_order(out, doc)
 }
 
 /// Turn every [`PathStep::Spelled`] of `targets` into the step it names in `doc`, the document the
@@ -5052,6 +5052,49 @@ fn resolve_spelled_steps(targets: &mut [WriteTarget], doc: Option<&OwnedValue>) 
     }
 }
 
+/// Turn the negative indexes of `targets` into the slots they name (#8481):
+/// [`resolve_stage_order`] compares and shifts slots, which an index counted from the end does
+/// not name.
+///
+/// All of them or none, since it compares paths step by step, and `.s[-1]` resolved in one path
+/// would no longer match `.s[-1]` left in another. And only where each is in a `del` of the first
+/// stage, which reads `doc` as it is: a later stage reads what the earlier ones made of it. Nor
+/// where a path indexes past the end of a sequence, which pads it, so that a negative index after
+/// it counts from the longer one.
+fn resolve_negative_steps(targets: &mut [WriteTarget], doc: Option<&OwnedValue>) {
+    let Some(doc) = doc else {
+        return;
+    };
+    let mut slots = Vec::new();
+    for (i, target) in targets.iter().enumerate() {
+        for (p, step) in target.path.iter().enumerate() {
+            let PathStep::Index(idx) = step else {
+                continue;
+            };
+            let items = match read_owned_at(doc, &target.path[..p]) {
+                Some(OwnedValue::Array(items)) => Some(items.len()),
+                _ => None,
+            };
+            if *idx >= 0 {
+                if items.is_some_and(|len| resolve_index(*idx, len).is_none()) {
+                    return;
+                }
+                continue;
+            }
+            if target.stage != 0 || target.kind != WriteKind::Del {
+                return;
+            }
+            let Some(slot) = items.and_then(|len| resolve_index(*idx, len)) else {
+                return;
+            };
+            slots.push((i, p, slot as i64));
+        }
+    }
+    for (i, p, slot) in slots {
+        targets[i].path[p] = PathStep::Index(slot);
+    }
+}
+
 /// Whether `target` removes an array slot, renumbering the ones after it.
 fn renumbers_array(target: &WriteTarget) -> bool {
     target.kind == WriteKind::Del && matches!(target.path.last(), Some(PathStep::Index(_)))
@@ -5074,12 +5117,14 @@ type StageRemovals = (Vec<PathStep>, Vec<i64>);
 
 /// Carry `path` across one stage of `del`s. Forward, `path` is read before the stage and comes
 /// back as it reads after it (or [`Shifted::Removed`] if the stage removed the node); backward,
-/// the reverse. Each removal is matched against the path as given, so the stage's removals act
-/// together, as `del(.arr[0], .arr[2])` does.
+/// the reverse. A stage's removals act together, as `del(.arr[0], .arr[2])` does, and each names
+/// its array as it was before the stage. So forward each is matched against the path as given;
+/// backward against the path restored so far, which needs `stage` ordered shallowest array first.
 fn shift_through_stage(path: &[PathStep], stage: &[StageRemovals], backward: bool) -> Shifted {
     let mut shifted = path.to_vec();
     for (array, removed) in stage {
-        if path.len() <= array.len() || path[..array.len()] != **array {
+        let before = if backward { &shifted[..] } else { path };
+        if path.len() <= array.len() || before[..array.len()] != **array {
             continue;
         }
         let PathStep::Index(slot) = &path[array.len()] else {
@@ -5120,12 +5165,22 @@ fn shift_through_stage(path: &[PathStep], stage: &[StageRemovals], backward: boo
 /// a later stage removes needs no target (it is gone from the result), so its targets are
 /// dropped.
 ///
+/// One stage's `del`s may nest (`del(.a[0], .a[1].b[0])`, #8481): they all name nodes of the
+/// array as it was, so a deeper target is carried across its own stage's removals as across a
+/// later stage's, and one the stage removes the whole of is dropped.
+///
 /// Pipes whose `del`s touch no array another write reaches are returned untouched. Declined
-/// (leaving the positional walk): a negative index into a renumbered array, and a stage whose
-/// `del`s nest (`del(.a[0], .a[1].b[0])`), where one removal renumbers the array another is
-/// written against. A write past the end of the array is resolved but still prints the old way:
-/// the array it makes is longer than the survivors [`array_sources`] predicts.
-fn resolve_stage_order(out: Vec<WriteTarget>) -> Option<Vec<WriteTarget>> {
+/// (leaving the positional walk), where [`resolve_negative_steps`] leaves a negative index: a
+/// renumbering `del` that has one, and any pipe with nesting `del`s that holds one. A write past
+/// the end of the array is resolved but still prints the old way: the array it makes is longer
+/// than the survivors [`array_sources`] predicts.
+fn resolve_stage_order(
+    mut out: Vec<WriteTarget>,
+    doc: Option<&OwnedValue>,
+) -> Option<Vec<WriteTarget>> {
+    if out.len() > 1 && out.iter().any(renumbers_array) {
+        resolve_negative_steps(&mut out, doc);
+    }
     // `d` renumbers `t` when `t` goes through the array `d` removes a slot of. Deletions of the
     // same array in one stage are exempt: `array_sources` removes them as one set, which is what
     // `del(.arr[0], .arr[2])` means.
@@ -5136,9 +5191,8 @@ fn resolve_stage_order(out: Vec<WriteTarget>) -> Option<Vec<WriteTarget>> {
             && !(t.stage == d.stage && t.kind == WriteKind::Del && t.path.len() == array.len() + 1)
     };
     // One pass over the `del`/target pairs: whether any is renumbered at all, whether one stage's
-    // removals renumber each other's arrays (they act together, which that breaks), and whether
-    // the renumbering `del` has a negative index (which slot it removes depends on a length this
-    // walk does not know).
+    // `del`s nest, and whether the renumbering `del` has a negative index (which slot it removes
+    // depends on a length `doc` could not give).
     let (mut related, mut nested, mut negative) = (false, false, false);
     for (di, d) in out.iter().enumerate().filter(|(_, d)| renumbers_array(d)) {
         for (_, t) in out.iter().enumerate().filter(|(ti, _)| *ti != di) {
@@ -5152,7 +5206,13 @@ fn resolve_stage_order(out: Vec<WriteTarget>) -> Option<Vec<WriteTarget>> {
     if !related {
         return Some(out);
     }
-    if nested || negative {
+    // A nesting stage moves nodes that a negative step elsewhere may name without matching it.
+    let counts_from_end = |t: &WriteTarget| {
+        t.path
+            .iter()
+            .any(|step| matches!(step, PathStep::Index(slot) if *slot < 0))
+    };
+    if negative || (nested && out.iter().any(counts_from_end)) {
         return None;
     }
 
@@ -5171,20 +5231,23 @@ fn resolve_stage_order(out: Vec<WriteTarget>) -> Option<Vec<WriteTarget>> {
             None => removals.push((array.to_vec(), vec![*slot])),
         }
     }
-    for removed in stages.values_mut().flatten().map(|(_, removed)| removed) {
-        removed.sort_unstable();
-        removed.dedup();
+    for removals in stages.values_mut() {
+        removals.sort_by_key(|(array, _)| array.len());
+        for (_, removed) in removals {
+            removed.sort_unstable();
+            removed.dedup();
+        }
     }
 
     let mut resolved = Vec::with_capacity(out.len());
     'targets: for target in out {
         let renumbers = renumbers_array(&target);
-        // Everything that is descended into reads as the result does: carried forward across the
-        // stages after this one. A `del`'s own last index is the exception, and keeps the slot of
-        // the array it was removed from.
+        // Everything that is descended into reads as the result does: carried forward across this
+        // stage and the ones after it. A `del`'s own last index is the exception, and keeps the
+        // slot of the array it was removed from.
         let steps = target.path.len() - usize::from(renumbers);
         let mut path = target.path[..steps].to_vec();
-        for (_, stage) in stages.range(target.stage + 1..) {
+        for (_, stage) in stages.range(target.stage..) {
             match shift_through_stage(&path, stage, false) {
                 Shifted::Path(shifted) => path = shifted,
                 Shifted::Removed => continue 'targets,
@@ -22568,24 +22631,13 @@ mod tests {
         );
     }
 
-    /// What a negative index names depends on a length the walk does not
-    /// know, and a stage whose `del`s renumber each other's arrays is not one
-    /// the walk resolves either: both stay declined (#2512).
+    /// What a negative index names depends on a length, which the walk does not
+    /// know without a document: it stays declined (#2512).
     #[test]
     fn collect_write_targets_declines_what_it_cannot_order_2512() {
         let del = |e: Expr| Expr::Builtin(Builtin::Del(Box::new(e)));
         let arr_idx = |i: i64| {
             Expr::Pipe(vec![Expr::Field("arr".into()), Expr::Index { idx: i, key: None }].into())
-        };
-        let arr_idx_key = |i: i64| {
-            Expr::Pipe(
-                vec![
-                    Expr::Field("arr".into()),
-                    Expr::Index { idx: i, key: None },
-                    Expr::Field("k".into()),
-                ]
-                .into(),
-            )
         };
         let set = |p: Expr| Expr::Assign {
             path: Box::new(p),
@@ -22615,8 +22667,80 @@ mod tests {
             Expr::Pipe(vec![Expr::Field("b".into()), Expr::Index { idx: i, key: None }].into())
         };
         assert!(targets_of(&pipe(vec![del(arr_idx(-1)), del(other(0)), set(other(1))])).is_some());
-        // One `del` of a single stage writing into an array another removes a slot of.
-        assert!(targets_of(&del(Expr::Comma(vec![arr_idx(0), arr_idx_key(1)]))).is_none());
+    }
+
+    /// #8481: one `del`'s paths all name the document as it was, so a path that goes through an
+    /// array another of them removes a slot of is carried to where its node ends up, and one
+    /// through a removed node is dropped. A negative index is the slot the document gives it.
+    #[test]
+    fn collect_write_targets_orders_the_paths_of_one_del_8481() {
+        let mut fields = IndexMap::new();
+        let one = |n: i64| OwnedValue::array_from(vec![OwnedValue::Int(n)]);
+        fields.insert(
+            "arr".to_string(),
+            OwnedValue::array_from(vec![one(1), one(2), one(3), one(4)]),
+        );
+        let doc = OwnedValue::Object(fields.into());
+        let paths = |program: &str, doc: Option<&OwnedValue>| -> Option<Vec<Vec<i64>>> {
+            let expr = jq::parse_with_mode(program, jq::ParserMode::Yq).unwrap();
+            collect_write_targets(&expr, doc).map(|targets| {
+                targets
+                    .into_iter()
+                    .map(|t| {
+                        t.path
+                            .into_iter()
+                            .filter_map(|step| match step {
+                                PathStep::Index(n) => Some(n),
+                                _ => None,
+                            })
+                            .collect()
+                    })
+                    .collect()
+            })
+        };
+        for (program, expected) in [
+            // The removed slot keeps its pristine index, the deeper path moves with its node.
+            ("del(.arr[0], .arr[2][0])", vec![vec![0], vec![1, 0]]),
+            ("del(.arr[2][0], .arr[0])", vec![vec![1, 0], vec![0]]),
+            // Through a node the same `del` removes: nothing left to reconcile.
+            ("del(.arr[1], .arr[1][0])", vec![vec![1]]),
+            // A later stage reads the array the whole `del` left: its slot 0 was slot 1, and
+            // the node edited by the first stage moves up again.
+            (
+                "del(.arr[0], .arr[2][0]) | del(.arr[0])",
+                vec![vec![0], vec![0, 0], vec![1]],
+            ),
+        ] {
+            assert_eq!(paths(program, None), Some(expected), "{program}");
+        }
+        // With no document to say how long the array is, a negative index stays one.
+        assert_eq!(paths("del(.arr[0], .arr[-1][0])", None), None);
+        assert_eq!(
+            paths("del(.arr[0], .arr[-1][0])", Some(&doc)),
+            Some(vec![vec![0], vec![2, 0]])
+        );
+        assert_eq!(
+            paths("del(.arr[-4], .arr[2][-1])", Some(&doc)),
+            Some(vec![vec![0], vec![1, 0]])
+        );
+        // A path past the end pads the array, and a negative index after it counts from there.
+        assert_eq!(
+            paths("del(.arr[9], .arr[-1], .arr[0][0])", Some(&doc)),
+            None
+        );
+        // Past the front of the array, the index names no slot.
+        assert_eq!(paths("del(.arr[-9], .arr[2][0])", Some(&doc)), None);
+        // Only a first stage `del` reads `doc` as it is, and one negative index left over
+        // leaves them all, so the same spelling keeps matching itself.
+        assert_eq!(
+            paths(".arr[9] = 1 | del(.arr[-1], .arr[0][0])", Some(&doc)),
+            None
+        );
+        // Left negative, the second `del`'s slot 1 still matches and was slot 2.
+        assert_eq!(
+            paths("del(.arr[-1][0]) | del(.arr[-1][1])", Some(&doc)),
+            Some(vec![vec![-1, 0], vec![-1, 2]])
+        );
     }
 
     /// `collect_write_targets` must follow exactly the wrappers
