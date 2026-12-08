@@ -1,0 +1,3 @@
+category = "newer-than-primary"
+reason = "jq 1.8 keeps a number literal's digits and spelling in `length` (jqlang/jq#3275), so `[-1.50,1.0,1e3,100000000000000000001] | map(length)` is `[1.50,1.0,1E+3,100000000000000000001]`; jq 1.7.1 takes `fabs` of the double and prints `[1.5,1,1000,1e+20]`. succinctly follows 1.8.2 (docs/compliance/jq/limitations.md, #7534, #8366)."
+issue = "8366"

@@ -13379,13 +13379,13 @@ The `length` half of the fix, jqlang/jq#3275, is adopted by #7534 (next section)
 jq 1.7.1's `length` of a number is `fabs` of its double, so `-100000000000000000001 | length` is `1e+20`, `1E-400 | length` is `0`, `1E1000 | length` is `1.7976931348623157e+308` and `1.50 | length` is `1.5`.
 jq 1.8.0 fixed it with the negation fix above: "Preserve numerical precision on unary negation, `abs/0`, `length/0`" in NEWS.md, [jqlang/jq#3275](https://github.com/jqlang/jq/pull/3275) ("Preserve numerical precision on `length/0`") for `length`.
 `jv_number_abs` takes `decNumberAbs` of a literal's decimal, so the result is a literal: it keeps every digit and prints as written (`100000000000000000001`, `1E-400`, `1E+1000`, `1.50`, `1.0`, `0.00001` for `1e-5`), and a zero of either sign is a positive zero with its spelling kept (`-0 | length` is `0`, `-0.0 | length` is `0.0`).
-`succinctly jq` follows jq 1.8.2, because it is the same upstream fix as the negation above, so the difference from the pinned 1.7.1 stands as newer than primary.
+`succinctly jq` follows jq 1.8.2, because it is the same upstream fix as the negation above, so the difference from the pinned 1.7.1 stands as newer than primary (the ledger's `syntax:man-number-literal-doc-length`, #8366).
 It holds for every number that carries its literal: an input document, `-s`, `inputs`, `--argjson`, `--slurpfile` and a program literal, on both evaluators (`jq_literal_length`, which negates a negative literal with `jq_negated_literal`).
 A computed number keeps the double's answer (`(1 + 0.5) | length` is `1.5`, `(100000000000000000001 * 1) | length` is `1e+20`), and so do NaN, the computed infinities and every non-number, in which both jq releases agree.
 A parsed `Infinity` is a literal (#7469, below), so its `length` is one as well, as in jq 1.8.2.
 `abs` needs nothing of its own: jq defines it as `if . < 0 then -. else . end`, so it keeps a literal through the negation above, and `-0 | abs` stays `-0` where `-0 | length` is `0`, in both.
 `succinctly yq` is unchanged: yq's `length` of a number measures its text.
-Pinned by `tests/jq_cli/i7534.rs`, whose rows were captured from jq 1.8.2 (`/opt/homebrew/bin/jq`).
+Pinned by `tests/jq_cli/i7534.rs` (captured from jq 1.8.2, `/opt/homebrew/bin/jq`) and `tests/jq_cli/i8366.rs`.
 
 ```console
 $ echo '-100000000000000000001 1E-400 1.50 -0.0' | jq-1.7.1 -c length   # 1e+20 0 1.5 0
