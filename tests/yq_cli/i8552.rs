@@ -91,3 +91,20 @@ fn two_spellings_through_an_alias_reach_the_shared_node_8552() -> Result<()> {
     assert_eq!((out.as_str(), code), ("s: [&a [[], [3]], 4, *a]\n", 0));
     Ok(())
 }
+
+/// Padding through an alias pads the shared node, so the index after it is out of range, as in
+/// yq. The paths are left as written there, rather than counted against the unpadded lengths.
+#[test]
+fn padding_through_an_alias_leaves_the_paths_as_written_8552() -> Result<()> {
+    let (_, err, code) = run_yq_stdin_with_stderr(
+        "del(.s[-1][3], .s[-3][-1][-1])",
+        "s: [&a [[{\"0\": 1}, [2, 3]]], [[[4, 5]]], *a]\n",
+        &[],
+    )?;
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("index [-1] out of range, array size is 0"),
+        "{err}"
+    );
+    Ok(())
+}
