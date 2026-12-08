@@ -899,10 +899,10 @@ fn shipped_evaluator_child() -> Result<()> {
 /// `input`, through the generic evaluator's cursor entry, which `succinctly jq` runs a document
 /// through, with every output written compactly.
 fn shipped_evaluate(program: &str, null_input: bool, input: Option<&str>) -> (String, String, i32) {
-    use succinctly::jq::eval_generic::{eval_each_with_cursor_using, GenericResult};
+    use succinctly::jq::eval_generic::eval_each_with_cursor_using;
     use succinctly::jq::{
-        parse_program_with_extra_shadowable_defs_all, resolve_all_jq, JqSemantics, OwnedValue,
-        ParserMode,
+        parse_program_with_extra_shadowable_defs_all, resolve_all_jq, Control, JqSemantics,
+        OwnedValue, ParserMode,
     };
     use succinctly::json::JsonIndex;
     // As `succinctly jq` prepares its filter: parsed in jq mode, every call resolved.
@@ -957,58 +957,44 @@ fn shipped_evaluate(program: &str, null_input: bool, input: Option<&str>) -> (St
             other => format!("jq: error (at {at}) (not a string): {}\n", other.to_json()),
         };
         let mut halted = None;
+        let mut record_control = |control: Control| match control {
+            Control::Error(e) => {
+                stderr.push_str(&report(e));
+                exit = 5;
+            }
+            Control::Halt(code) => {
+                halted.get_or_insert_with(|| code.max(0));
+            }
+            Control::Break(label) => {
+                stderr.push_str(&format!(
+                    "jq: error (at {at}): break ${label} not in label\n"
+                ));
+                exit = 5;
+            }
+        };
         let control = eval_each_with_cursor_using::<JqSemantics, _>(
             &expr,
             index.root(bytes),
             &mut |result| {
-                let values: Vec<Result<String, succinctly::jq::EvalError>> = match result {
-                    GenericResult::Error(e) => vec![Err(e)],
-                    GenericResult::Halt(code) => {
-                        halted = Some(code);
-                        return false;
-                    }
-                    GenericResult::Partial(values, control) => {
-                        let mut values: Vec<_> = values.iter().map(|v| Ok(v.to_json())).collect();
-                        match control {
-                            succinctly::jq::Control::Error(e) => values.push(Err(e)),
-                            succinctly::jq::Control::Halt(code) => halted = Some(code),
-                            succinctly::jq::Control::Break(_) => values
-                                .push(Err(succinctly::jq::EvalError::new(String::from("break")))),
-                        }
-                        values
-                    }
-                    other => match other.collect_owned::<JqSemantics>() {
-                        Ok(values) => values.iter().map(|v| Ok(v.to_json())).collect(),
-                        Err(e) => vec![Err(e)],
-                    },
+                // `collect_owned` swallows a non-decode escape from a lazy sequence (`map(. / 0)`)
+                // as an empty list (#8365); keep the escape and report it as `succinctly jq` does.
+                let (values, escape) = match result.collect_owned_with_escape::<JqSemantics>() {
+                    Ok((values, escape)) => (values, escape),
+                    Err(e) => (Vec::new(), Some(Control::Error(e))),
                 };
                 for value in values {
-                    match value {
-                        Ok(json) => {
-                            stdout.push_str(&json);
-                            stdout.push('\n');
-                        }
-                        Err(e) => {
-                            stderr.push_str(&report(e));
-                            exit = 5;
-                            return false;
-                        }
-                    }
+                    stdout.push_str(&value.to_json());
+                    stdout.push('\n');
                 }
-                halted.is_none()
+                if let Some(escape) = escape {
+                    record_control(escape);
+                    return false;
+                }
+                true
             },
         );
-        match control {
-            Some(succinctly::jq::Control::Error(e)) => {
-                stderr.push_str(&report(e));
-                exit = 5;
-            }
-            Some(succinctly::jq::Control::Halt(code)) => halted = Some(code),
-            Some(succinctly::jq::Control::Break(_)) => {
-                stderr.push_str(&format!("jq: error (at {at}): break\n"));
-                exit = 5;
-            }
-            None => {}
+        if let Some(control) = control {
+            record_control(control);
         }
         if let Some(code) = halted {
             return (stdout, stderr, code);
