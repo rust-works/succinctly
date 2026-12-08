@@ -9656,6 +9656,13 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
         self.index.bp().find_close(self.bp_pos)
     }
 
+    /// Maximum relative excess over this node's balanced-parentheses range, matching a
+    /// `first_child`/`next_sibling` walk (#8345).
+    #[inline]
+    fn subtree_height(&self, cap: usize) -> Option<usize> {
+        self.index.bp().subtree_height_capped(self.bp_pos, cap)
+    }
+
     #[inline]
     fn value(&self) -> Self::Value {
         YamlCursor::value(self)
