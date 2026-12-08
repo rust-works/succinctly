@@ -176,3 +176,99 @@ fn more_than_32_files_are_read_at_the_shipped_window_7376() -> Result<()> {
     assert_eq!(run(&["-R", "length"])?, (lengths, String::new(), 0));
     Ok(())
 }
+
+/// `--seq` over more than 32 files, `--seq` over a stdin pipe, and `-R` over a stdin pipe at the
+/// shipped 256 KiB window, in any build (#7376): `i7221`, `i7164`, `i7277`, `i7322` and `i7024_raw`
+/// all run on the small window in a debug build, so without this row `cargo test` would not run
+/// those three routes' shipped constants end to end.
+#[cfg(unix)]
+#[test]
+fn seq_and_raw_routes_run_at_the_shipped_window_7376() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let log = dir.path().join("route.log");
+
+    // 1. `--seq` over 40 regular files, past the shipped 1 MiB minimum.
+    let mut big = String::new();
+    let mut lines = 0usize;
+    while big.len() < (1 << 20) + 4096 {
+        big.push_str(&format!(
+            "\x1e{{\"id\":{lines},\"pad\":\"{}\"}}\n",
+            "x".repeat(80)
+        ));
+        lines += 1;
+    }
+    let mut paths = Vec::with_capacity(40);
+    let first = dir.path().join("f00.seq");
+    std::fs::write(&first, &big)?;
+    paths.push(first);
+    for n in 1..40 {
+        let path = dir.path().join(format!("f{n:02}.seq"));
+        std::fs::write(&path, format!("\x1e{{\"id\":-{n}}}\n"))?;
+        paths.push(path);
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_succinctly"))
+        .args(["jq", "--seq", "-c", ".id"])
+        .args(&paths)
+        .env("LC_ALL", "C")
+        .env_remove(small_window::ENV)
+        .env("SUCCINCTLY_DEBUG_JQ_ROUTE_LOG", &log)
+        .output()?;
+    let want_ids: String = (0..lines)
+        .map(|i| format!("\x1e{i}\n"))
+        .chain((1..40).map(|n| format!("\x1e-{n}\n")))
+        .collect();
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), want_ids);
+    assert_eq!(std::fs::read_to_string(&log)?, "seq\n");
+
+    // 2. `--seq` over a stdin pipe past the shipped 512 KiB (2 * 256 KiB) minimum.
+    std::fs::write(&log, "")?;
+    let mut seq_pipe = String::new();
+    let mut seq_count = 0usize;
+    while seq_pipe.len() < (512 << 10) + 4096 {
+        seq_pipe.push_str(&format!(
+            "\x1e{{\"id\":{seq_count},\"pad\":\"{}\"}}\n",
+            "x".repeat(80)
+        ));
+        seq_count += 1;
+    }
+    let (output, status) = crate::fifo_feed::spawn_jq_deadline_with(
+        &["--seq", "-c", ".id"],
+        Some(seq_pipe.as_bytes()),
+        |cmd| {
+            cmd.env_remove(small_window::ENV)
+                .env("SUCCINCTLY_DEBUG_JQ_ROUTE_LOG", &log);
+        },
+    )?;
+    let want_seq: String = (0..seq_count).map(|i| format!("\x1e{i}\n")).collect();
+    assert_eq!(status, 0);
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), want_seq);
+    assert_eq!(std::fs::read_to_string(&log)?, "seq\n");
+
+    // 3. `-R` over a stdin pipe past the shipped 256 KiB minimum.
+    std::fs::write(&log, "")?;
+    let mut raw_pipe = String::new();
+    let mut raw_count = 0usize;
+    while raw_pipe.len() < (256 << 10) + 4096 {
+        raw_pipe.push_str(&format!("line {raw_count} {}\n", "x".repeat(80)));
+        raw_count += 1;
+    }
+    let (output, status) = crate::fifo_feed::spawn_jq_deadline_with(
+        &["-nR", "[inputs] | length"],
+        Some(raw_pipe.as_bytes()),
+        |cmd| {
+            cmd.env_remove(small_window::ENV)
+                .env("SUCCINCTLY_DEBUG_JQ_ROUTE_LOG", &log);
+        },
+    )?;
+    assert_eq!(status, 0);
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("{raw_count}\n")
+    );
+    assert_eq!(std::fs::read_to_string(&log)?, "raw\n");
+    Ok(())
+}

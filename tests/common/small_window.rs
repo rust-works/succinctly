@@ -63,7 +63,8 @@ pub fn apply(command: &mut Command) -> &mut Command {
 }
 
 /// `succinctly jq ARGS` with [`WINDOW`], `stdin_input` on an anonymous pipe when `Some`, held to
-/// `fifo_feed`'s deadline: `fifo_feed::spawn_jq_deadline` for a converted test.
+/// `fifo_feed`'s deadline on Unix: `fifo_feed::spawn_jq_deadline` / `crate::spawn_jq` for a
+/// converted test.
 #[cfg(unix)]
 pub fn spawn_jq(
     args: &[&str],
@@ -72,4 +73,20 @@ pub fn spawn_jq(
     crate::fifo_feed::spawn_jq_deadline_with(args, stdin_input, |command| {
         apply(command);
     })
+}
+
+#[cfg(not(unix))]
+pub fn spawn_jq(
+    args: &[&str],
+    stdin_input: Option<&[u8]>,
+) -> anyhow::Result<(std::process::Output, i32)> {
+    crate::spawn_with_signal_retry(
+        || {
+            let mut command = Command::new(crate::succinctly_bin());
+            command.arg("jq").args(args).env("LC_ALL", "C");
+            apply(&mut command);
+            command
+        },
+        stdin_input,
+    )
 }
