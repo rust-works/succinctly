@@ -4054,7 +4054,10 @@ fn many_path_calls_holding_paths_are_charged_together_8382() {
         format!("{G_INDEX}[g(0) as $p | $p] | length"),
     ] {
         for filter in [walk.clone(), format!(r#"try ({walk}) catch "caught""#)] {
-            let capped = probed(limits, 512 << 20, 0, 1 << 20);
+            // Under `no_std`, `LeafMeter` has no clock and samples on every growth of
+            // `[range($n)|"x"]`, so use 32 KiB/sample (16,384 samples before the 512 MiB safety
+            // backstop trips) rather than 1 MiB/sample.
+            let capped = probed(limits, 512 << 20, 0, 1 << 15);
             let (result, by_walk) = walk_answer(capped, &filter);
             assert!(
                 result
@@ -4093,7 +4096,7 @@ fn many_path_calls_holding_paths_are_charged_together_8382() {
             },
             512 << 20,
             0,
-            1 << 20,
+            1 << 15,
         ),
         &pair,
     );
@@ -4181,7 +4184,7 @@ fn nested_paths_and_vm_walk_lifecycle_8382() {
          r | getpath([range($n)|\"x\"]))), nest($n+1); ";
     // Unbounded nested paths holding outer arrays are refused by the walk charge.
     let (result, by_walk) = walk_answer(
-        probed(limits, 512 << 20, 0, 1 << 20),
+        probed(limits, 512 << 20, 0, 1 << 15),
         &format!("{NEST}[nest(0) | [.]] | length"),
     );
     assert!(
