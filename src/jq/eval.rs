@@ -18433,6 +18433,12 @@ fn eval_owned_direct_builtin_inner<S: EvalSemantics>(
     sink: &mut dyn FnMut(OwnedValue) -> Demand,
 ) -> Option<Flow> {
     match unwrap_paren(expr) {
+        // #3692/#3673: every door under `eval_each_owned_past_front_doors` must read a bare stage
+        // and a single-stage `Expr::Pipe([only])` alike.
+        Expr::Pipe(stages) => match stages.as_slice() {
+            [only] => eval_owned_direct_builtin_inner::<S>(only, input, reentry, sink),
+            _ => None,
+        },
         // jq's `E?` is `try E catch empty`: catches both catchable errors and `break $label`,
         // while preserving `halt`/`halt_error` and uncatchable errors.
         Expr::Optional(inner) => {
