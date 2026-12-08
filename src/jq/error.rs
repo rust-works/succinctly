@@ -2600,4 +2600,116 @@ mod tests {
         // message-asserting test stays valid.
         assert_eq!(capped.message, user.message);
     }
+
+    /// #8392: streaming `dump_truncated_at` (`PreviewSink`) matches full-dump-then-truncate
+    /// byte-for-byte across exact boundaries, multi-byte UTF-8, escapes, numbers with literals,
+    /// empty containers, and nested arrays/objects in both jq and yq modes.
+    #[test]
+    fn dump_truncated_matches_full_dump_then_truncate_across_edge_cases_8392() {
+        let full_then_trunc = |tag: EvalTag, v: &OwnedValue, budget: usize, keep: usize| {
+            let mut full = String::new();
+            let _ = stream_value_preview(tag, v, &mut full);
+            if full.len() <= budget {
+                return full;
+            }
+            let cut = floor_char_boundary(&full, keep, 0);
+            full.truncate(cut);
+            full.push_str("...");
+            full
+        };
+
+        let mut nested_obj = super::super::value::ObjectMap::new();
+        nested_obj.insert(
+            "k".to_string(),
+            OwnedValue::array_from(vec![s("abc"), OwnedValue::Int(12345)]),
+        );
+        nested_obj.insert("z".to_string(), OwnedValue::Bool(true));
+
+        let lit_num =
+            OwnedValue::NumberLiteral(super::super::value::NumberRepr::Float(1.0), "1.000".into());
+        let long_lit = OwnedValue::NumberLiteral(
+            super::super::value::NumberRepr::Float(1.2345678901234567),
+            "1.2345678901234567890".into(),
+        );
+
+        let cases = [
+            OwnedValue::Null,
+            OwnedValue::Bool(true),
+            OwnedValue::Bool(false),
+            OwnedValue::Int(0),
+            OwnedValue::Int(-1234567890123456),
+            OwnedValue::Float(1.5),
+            lit_num,
+            long_lit,
+            OwnedValue::array(),
+            OwnedValue::Object(super::super::value::ObjectMap::new()),
+            s(""),
+            s("abcdefghijkl"),                 // 14 bytes (exact narrow budget)
+            s("abcdefghijklm"),                // 15 bytes (1 past narrow budget)
+            s("abcdefghijklmnopqrstuvwxyz0"),  // 29 bytes (exact wide budget)
+            s("abcdefghijklmnopqrstuvwxyz01"), // 30 bytes (1 past wide budget)
+            s("ααααααααα"),                    // 2-byte UTF-8 on boundary
+            s("ああああああああああああ"),     // 3-byte UTF-8 split at narrow & wide
+            s("a😀😀😀😀😀😀😀😀"),            // 4-byte UTF-8 split at narrow & wide
+            s("abcdefghi\"x"),                 // quote escape straddling byte 11
+            s("abcdefghij\nx"),                // \n escape straddling byte 11
+            s("abcdefg\u{0000}x"),             // \u0000 escape straddling byte 11
+            s("a\x08\x0c\t\r\n\\\"end0123456789"),
+            OwnedValue::array_from(vec![
+                OwnedValue::Int(1),
+                OwnedValue::Int(2),
+                OwnedValue::Int(3),
+                OwnedValue::Int(4),
+                OwnedValue::Int(5),
+                OwnedValue::Int(6),
+            ]),
+            OwnedValue::Object(nested_obj),
+        ];
+
+        for tag in [EvalTag::Jq, EvalTag::Yq] {
+            for value in &cases {
+                assert_eq!(
+                    dump_truncated_with(tag, value),
+                    full_then_trunc(tag, value, DUMP_BUDGET, DUMP_KEEP),
+                    "narrow mismatch for {tag:?}: {value:?}"
+                );
+                assert_eq!(
+                    dump_truncated_wide_with(tag, value),
+                    full_then_trunc(tag, value, DUMP_BUDGET_WIDE, DUMP_KEEP_WIDE),
+                    "wide mismatch for {tag:?}: {value:?}"
+                );
+            }
+        }
+    }
+
+    /// #8392: `dump_truncated_with` and `dump_truncated_wide_with` stop at the preview budget on
+    /// both an exponential 2^30 shared DAG and a 10,000-deep nested array without blowing up
+    /// memory or stack.
+    #[test]
+    fn dump_truncated_bounds_shared_dag_and_deep_nesting_8392() {
+        let mut dag =
+            OwnedValue::NumberLiteral(super::super::value::NumberRepr::Float(1.0), "1.000".into());
+        for i in 0..30 {
+            dag = OwnedValue::array_from(vec![dag.clone(), OwnedValue::Int(i), dag]);
+        }
+        assert_eq!(dump_truncated_with(EvalTag::Jq, &dag), "[[[[[[[[[[[...");
+        assert_eq!(
+            dump_truncated_wide_with(EvalTag::Jq, &dag),
+            "[[[[[[[[[[[[[[[[[[[[[[[[[[..."
+        );
+
+        let mut deep = OwnedValue::Int(1);
+        for _ in 0..10_000 {
+            deep = OwnedValue::array_from(vec![deep]);
+        }
+        assert_eq!(dump_truncated_with(EvalTag::Jq, &deep), "[[[[[[[[[[[...");
+        assert_eq!(
+            dump_truncated_wide_with(EvalTag::Jq, &deep),
+            "[[[[[[[[[[[[[[[[[[[[[[[[[[..."
+        );
+        // Unwind iteratively so dropping 10,000 nested arrays cannot overflow a small test stack.
+        while let OwnedValue::Array(arr) = deep {
+            deep = arr.into_iter().next().unwrap_or(OwnedValue::Null);
+        }
+    }
 }

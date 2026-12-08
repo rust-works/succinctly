@@ -18046,6 +18046,13 @@ fn eval_each_owned_past_front_doors_in<S: EvalSemantics>(
         }
         _ => {}
     }
+    // #8392: direct owned evaluation for builtins that would otherwise write a shared DAG out
+    // through the reindex bridge only to fail on its type or first incompatible element (`add`,
+    // `join`, regex builtins on non-strings, `implode`, `explode`, `tonumber`, `fromjson`,
+    // `utf8bytelength`, unary math on non-numbers, `@csv`/`@tsv`/`@sh`).
+    if let Some(flow) = eval_owned_direct_builtin::<S>(expr, input, optional, reentry, sink) {
+        return flow;
+    }
     // #5764: no door answers this program, and the caller has a route that reads it better than
     // the bridge below. Before the reroot, which only the bridge needs.
     if let Some(declined) = declined {
@@ -18053,6 +18060,450 @@ fn eval_each_owned_past_front_doors_in<S: EvalSemantics>(
         return Flow::Exhausted;
     }
     owned_bridge::<S>(expr, input, optional, reentry, sink)
+}
+
+/// What [`reindexed_or_shared`] settled on for an owned bridge entry: a throwaway reindexed
+/// document, compiled call-machine code for a shared value (#7946), or a reindex refusal error.
+enum ReindexOutcome {
+    Doc(Box<super::value::ReindexedDoc>),
+    Shared(Box<super::path_mode::SharedValueCode>),
+    Err(EvalError),
+}
+
+/// Write `input` out for the reindex bridge, switching to the call machine when `input` shares
+/// its parts past the text probe (#7946). Shared by [`owned_bridge`] and
+/// [`eval_owned_input_bridge`] (#8392).
+fn reindexed_or_shared<S: EvalSemantics>(
+    expr: &Expr,
+    input: &OwnedValue,
+    optional: bool,
+) -> ReindexOutcome {
+    let mut shared = None;
+    let written = {
+        let budget = BRIDGE_TEXT_BUDGET_SET.load(core::sync::atomic::Ordering::Relaxed);
+        let mut over = |text: usize| {
+            if !super::path_mode::bridge_may_ask() {
+                return Some(usize::MAX);
+            }
+            let cap = if text > budget {
+                u64::MAX
+            } else {
+                BRIDGE_PROBE_NODES
+            };
+            match shared_value_ask::<S>(expr, input, optional, cap) {
+                SharedAsk::Shared(code) => {
+                    shared = Some(code);
+                    None
+                }
+                SharedAsk::Later => Some(budget),
+                SharedAsk::Never => Some(usize::MAX),
+            }
+        };
+        let probe = budget.min(BRIDGE_PROBE_TEXT);
+        input.reindexed_within::<S>(&mut ReindexBudget::new(probe, &mut over))
+    };
+    match written {
+        Ok(Some(doc)) => ReindexOutcome::Doc(Box::new(doc)),
+        Ok(None) => match shared {
+            Some(code) => ReindexOutcome::Shared(code),
+            // patchcov: coverage tolerate-line reason="unreachable: the write stops only when the code was found"
+            None => unreachable!("the bridge's write stops only for a shared value's code"),
+        },
+        Err(error) => ReindexOutcome::Err(error),
+    }
+}
+
+/// Answer `add` directly over an owned value, without writing it through the reindex bridge
+/// (#8392): matches [`builtin_add`] on arrays, objects, and scalars, and raises truncated errors
+/// via [`arith_add`] in constant time and memory even on an exponential shared DAG.
+fn add_owned<S: EvalSemantics>(input: &OwnedValue) -> Result<OwnedValue, EvalError> {
+    match input {
+        OwnedValue::Array(items) => {
+            let mut iter = items.iter();
+            let Some(first) = iter.next() else {
+                return Ok(OwnedValue::Null);
+            };
+            iter.try_fold(first.clone(), |acc, item| arith_add::<S>(acc, item.clone()))
+        }
+        OwnedValue::Object(map) => {
+            let mut iter = map.values();
+            let Some(first) = iter.next() else {
+                return Ok(OwnedValue::Null);
+            };
+            iter.try_fold(first.clone(), |acc, item| arith_add::<S>(acc, item.clone()))
+        }
+        _ => Err(EvalError::cannot_iterate_with(S::TAG, input)),
+    }
+}
+
+/// Answer `implode` directly over an owned value without reindexing (#8392): mirrors
+/// Answer `implode` directly over an owned value without reindexing (#8392): mirrors
+/// [`builtin_implode`], failing immediately on the first non-numeric or NaN element.
+fn implode_owned(input: &OwnedValue) -> Result<OwnedValue, EvalError> {
+    let OwnedValue::Array(items) = input else {
+        return Err(EvalError::new("implode input must be an array"));
+    };
+    let mut result = String::new();
+    for elem in items {
+        let codepoint = match elem {
+            OwnedValue::Int(i) | OwnedValue::NumberLiteral(NumberRepr::Int(i), _) => *i,
+            OwnedValue::Float(f) | OwnedValue::NumberLiteral(NumberRepr::Float(f), _)
+                if !f.is_nan() =>
+            {
+                *f as i64
+            }
+            _ => return Err(EvalError::cannot_be_imploded(elem)),
+        };
+        result.push(implode_codepoint(codepoint));
+    }
+    Ok(OwnedValue::String(result.into()))
+}
+
+/// Emit one owned result or propagate its error.
+fn flow_from_owned_result(
+    result: Result<OwnedValue, EvalError>,
+    sink: &mut dyn FnMut(OwnedValue) -> Demand,
+) -> Flow {
+    match result {
+        Ok(v) => match sink(v) {
+            Demand::Continue => Flow::Exhausted,
+            Demand::Stop => Flow::Stopped { pending: None },
+        },
+        Err(e) => Flow::Escaped(Control::Error(e)),
+    }
+}
+
+/// Finalize an `eval_each_owned` driver that may record an inner escape.
+fn finish_owned_flow(flow: Flow, inner_escape: Option<Control>) -> Flow {
+    match inner_escape {
+        Some(control) => Flow::Escaped(control),
+        None => flow,
+    }
+}
+
+/// Answer `join(sep)` over an owned value in jq mode without reindexing (#8392), matching
+/// [`builtin_join`]: `parts` are collected lazily up to the first container only once `sep`
+/// yields its first value.
+fn join_owned<S: EvalSemantics>(
+    sep_expr: &Expr,
+    input: &OwnedValue,
+    reentry: Reentry,
+    sink: &mut dyn FnMut(OwnedValue) -> Demand,
+) -> Flow {
+    let mut parts: Option<Result<Vec<OwnedValue>, EvalError>> = None;
+    let mut inner_escape: Option<Control> = None;
+    let flow = eval_each_owned::<S>(sep_expr, input, false, reentry, &mut |sep| {
+        let parts = parts.get_or_insert_with(|| match input {
+            OwnedValue::Array(items) => {
+                collect_jq_join_parts_until_first_container(items.iter().cloned().map(Ok))
+            }
+            OwnedValue::Object(map) => {
+                collect_jq_join_parts_until_first_container(map.values().cloned().map(Ok))
+            }
+            _ => Err(EvalError::cannot_iterate_with(S::TAG, input)),
+        });
+        let joined = match parts {
+            Ok(parts) => join_jq_parts_with_separator::<S>(parts, sep),
+            Err(e) => Err(e.clone()),
+        };
+        match joined {
+            Ok(v) => sink(v),
+            Err(e) => {
+                inner_escape = Some(Control::Error(e));
+                Demand::Stop
+            }
+        }
+    });
+    finish_owned_flow(flow, inner_escape)
+}
+
+/// Evaluate `arg_expr` on `input` only until its first output, without reindexing `input`
+/// (#8392). Returns `Ok(Some(v))` on first value, `Ok(None)` when empty, or `Err(control)` on
+/// escape.
+#[cfg(feature = "regex")]
+fn first_owned_arg<S: EvalSemantics>(
+    arg_expr: &Expr,
+    input: &OwnedValue,
+    reentry: Reentry,
+) -> Result<Option<OwnedValue>, Control> {
+    let mut first = None;
+    let flow = eval_each_owned::<S>(arg_expr, input, false, reentry, &mut |v| {
+        first = Some(v);
+        Demand::Stop
+    });
+    if let Some(v) = first {
+        return Ok(Some(v));
+    }
+    match flow {
+        Flow::Escaped(control) => Err(control),
+        Flow::Exhausted | Flow::Stopped { .. } => Ok(None),
+    }
+}
+
+/// Owned counterpart of [`unsplit_non_string`] (#7560, #8392).
+#[cfg(feature = "regex")]
+fn unsplit_non_string_owned(value: &OwnedValue) -> Result<OwnedValue, EvalError> {
+    match value.type_name() {
+        "boolean" => Err(EvalError::has_no_length(value)),
+        container @ ("number" | "object") => {
+            Err(EvalError::cannot_index_with_type(container, "object"))
+        }
+        _ => Ok(value.clone()),
+    }
+}
+
+/// Answer a jq regex builtin over a non-string owned value without reindexing (#8392):
+/// reproduces jq 1.7.1's exact argument evaluation order (including backtracking over the outer
+/// generator when the inner argument is empty), `"g" + flags` / `flags + "g"` check, empty-flags
+/// unsplit rule (#7560), and `cannot be matched` / `not a string or array` wording.
+#[cfg(feature = "regex")]
+fn eval_owned_non_string_regex<S: EvalSemantics>(
+    builtin: &Builtin,
+    input: &OwnedValue,
+    reentry: Reentry,
+    sink: &mut dyn FnMut(OwnedValue) -> Demand,
+) -> Option<Flow> {
+    match builtin {
+        Builtin::Splits(re) | Builtin::Scan(re) | Builtin::Sub(re, _) | Builtin::Gsub(re, _) => {
+            let flow = match first_owned_arg::<S>(re, input, reentry) {
+                Ok(Some(_)) => Flow::Escaped(Control::Error(EvalError::cannot_be_matched(input))),
+                Ok(None) => Flow::Exhausted,
+                Err(control) => Flow::Escaped(control),
+            };
+            Some(flow)
+        }
+        Builtin::Test(re) | Builtin::Match(re) | Builtin::Capture(re) => {
+            let flow = match first_owned_arg::<S>(re, input, reentry) {
+                Ok(Some(val)) => {
+                    let err = match &val {
+                        OwnedValue::String(_) => EvalError::cannot_be_matched(input),
+                        OwnedValue::Array(arr) if !arr.is_empty() => {
+                            EvalError::cannot_be_matched(input)
+                        }
+                        _ => EvalError::not_string_or_array(val.type_name()),
+                    };
+                    Flow::Escaped(Control::Error(err))
+                }
+                Ok(None) => Flow::Exhausted,
+                Err(control) => Flow::Escaped(control),
+            };
+            Some(flow)
+        }
+        Builtin::TestFlags(re, flags)
+        | Builtin::MatchFlags(re, flags)
+        | Builtin::CaptureFlags(re, flags) => {
+            // jq's `test`/`match`/`capture` force `flags` before `re` (#942) and backtrack to
+            // later `flags` outputs when `re` yields nothing.
+            let mut inner_escape: Option<Control> = None;
+            let flow =
+                eval_each_owned::<S>(
+                    flags,
+                    input,
+                    false,
+                    reentry,
+                    &mut |_| match first_owned_arg::<S>(re, input, reentry) {
+                        Ok(None) => Demand::Continue,
+                        Ok(Some(_)) => {
+                            inner_escape =
+                                Some(Control::Error(EvalError::cannot_be_matched(input)));
+                            Demand::Stop
+                        }
+                        Err(control) => {
+                            inner_escape = Some(control);
+                            Demand::Stop
+                        }
+                    },
+                );
+            Some(finish_owned_flow(flow, inner_escape))
+        }
+        Builtin::ScanFlags(re, flags)
+        | Builtin::SubFlags(re, _, flags)
+        | Builtin::GsubFlags(re, _, flags) => {
+            let mut inner_escape: Option<Control> = None;
+            let flow =
+                eval_each_owned::<S>(
+                    re,
+                    input,
+                    false,
+                    reentry,
+                    &mut |_| match first_owned_arg::<S>(flags, input, reentry) {
+                        Ok(None) => Demand::Continue,
+                        Err(control) => {
+                            inner_escape = Some(control);
+                            Demand::Stop
+                        }
+                        Ok(Some(flag_val)) => {
+                            let flag_check = match builtin {
+                                Builtin::ScanFlags(..) => {
+                                    arith_add::<S>(OwnedValue::string("g"), flag_val)
+                                }
+                                Builtin::GsubFlags(..) => {
+                                    arith_add::<S>(flag_val, OwnedValue::string("g"))
+                                }
+                                _ => Ok(flag_val),
+                            };
+                            let err = match flag_check {
+                                Ok(_) => EvalError::cannot_be_matched(input),
+                                Err(e) => e,
+                            };
+                            inner_escape = Some(Control::Error(err));
+                            Demand::Stop
+                        }
+                    },
+                );
+            Some(finish_owned_flow(flow, inner_escape))
+        }
+        Builtin::SplitsFlags(re, flags) | Builtin::SplitRegex(re, flags) => {
+            let wrap_array = matches!(builtin, Builtin::SplitRegex(..));
+            let mut inner_escape: Option<Control> = None;
+            let flow =
+                eval_each_owned::<S>(
+                    re,
+                    input,
+                    false,
+                    reentry,
+                    &mut |_| match first_owned_arg::<S>(flags, input, reentry) {
+                        Ok(Some(flag_val)) => {
+                            let err = match arith_add::<S>(OwnedValue::string("g"), flag_val) {
+                                Ok(_) => EvalError::cannot_be_matched(input),
+                                Err(e) => e,
+                            };
+                            inner_escape = Some(Control::Error(err));
+                            Demand::Stop
+                        }
+                        Err(control) => {
+                            inner_escape = Some(control);
+                            Demand::Stop
+                        }
+                        Ok(None) => match unsplit_non_string_owned(input) {
+                            Ok(piece) => {
+                                let out = if wrap_array {
+                                    OwnedValue::array_from(vec![piece])
+                                } else {
+                                    piece
+                                };
+                                sink(out)
+                            }
+                            Err(e) => {
+                                inner_escape = Some(Control::Error(e));
+                                Demand::Stop
+                            }
+                        },
+                    },
+                );
+            Some(finish_owned_flow(flow, inner_escape))
+        }
+        _ => None,
+    }
+}
+
+/// Answer jq builtins directly over an owned value without writing it through the reindex bridge
+/// (#8392): avoids serializing an exponential shared DAG just to produce a truncated error
+/// message (or an in-place fold error).
+#[inline(never)]
+fn eval_owned_direct_builtin<S: EvalSemantics>(
+    expr: &Expr,
+    input: &OwnedValue,
+    optional: bool,
+    reentry: Reentry,
+    sink: &mut dyn FnMut(OwnedValue) -> Demand,
+) -> Option<Flow> {
+    if S::TAG != EvalTag::Jq || optional || super::eval_generic::embed_table_active() {
+        return None;
+    }
+    eval_owned_direct_builtin_inner::<S>(expr, input, reentry, sink)
+}
+
+/// Whether `expr` (after peeling `delegate_bound`'s `TrackedVar` bindings) has a head that
+/// [`eval_owned_direct_builtin_inner`] may answer, checked before allocating a substitution.
+fn has_direct_owned_builtin_head(expr: &Expr) -> bool {
+    match unwrap_paren(expr) {
+        Expr::As {
+            expr: source, body, ..
+        } if matches!(source.as_ref(), Expr::TrackedVar(_)) => has_direct_owned_builtin_head(body),
+        Expr::Format(FormatType::Csv | FormatType::Tsv | FormatType::Sh) | Expr::Builtin(_) => true,
+        _ => false,
+    }
+}
+
+fn eval_owned_direct_builtin_inner<S: EvalSemantics>(
+    expr: &Expr,
+    input: &OwnedValue,
+    reentry: Reentry,
+    sink: &mut dyn FnMut(OwnedValue) -> Demand,
+) -> Option<Flow> {
+    match unwrap_paren(expr) {
+        // jq's `E?` is `try E catch empty`: catches both catchable errors and `break $label`,
+        // while preserving `halt`/`halt_error` and uncatchable errors.
+        Expr::Optional(inner) => {
+            let flow = eval_owned_direct_builtin_inner::<S>(inner, input, reentry, sink)?;
+            Some(match flow {
+                Flow::Escaped(Control::Error(e)) if !e.is_uncatchable_at_value_position() => {
+                    Flow::Exhausted
+                }
+                Flow::Escaped(Control::Break(_)) => Flow::Exhausted,
+                other => other,
+            })
+        }
+        Expr::As {
+            expr: source,
+            var,
+            body,
+        } if matches!(source.as_ref(), Expr::TrackedVar(_))
+            && has_direct_owned_builtin_head(body) =>
+        {
+            let Expr::TrackedVar(tracked) = source.as_ref() else {
+                // patchcov: coverage tolerate-line reason="unreachable: guard above matched Expr::TrackedVar"
+                unreachable!("matched Expr::TrackedVar in guard")
+            };
+            let substituted = substitute_var_tracked(body, var, &tracked.value);
+            eval_owned_direct_builtin_inner::<S>(&substituted, input, reentry, sink)
+        }
+        Expr::Format(fmt @ (FormatType::Csv | FormatType::Tsv | FormatType::Sh)) => {
+            let res = format_owned::<S>(fmt, input, false).map(|s| OwnedValue::String(s.into()));
+            Some(flow_from_owned_result(res, sink))
+        }
+        Expr::Builtin(b) => match b {
+            Builtin::Add => Some(flow_from_owned_result(add_owned::<S>(input), sink)),
+            Builtin::Join(sep) => Some(join_owned::<S>(sep, input, reentry, sink)),
+            Builtin::Implode => Some(flow_from_owned_result(implode_owned(input), sink)),
+            Builtin::Utf8ByteLength if !matches!(input, OwnedValue::String(_)) => Some(
+                Flow::Escaped(Control::Error(EvalError::no_utf8_byte_length(input))),
+            ),
+            Builtin::ToNumber
+                if !matches!(
+                    input,
+                    OwnedValue::String(_)
+                        | OwnedValue::Int(_)
+                        | OwnedValue::Float(_)
+                        | OwnedValue::NumberLiteral(..)
+                ) =>
+            {
+                Some(Flow::Escaped(Control::Error(
+                    EvalError::cannot_parse_as_number(input),
+                )))
+            }
+            Builtin::FromJson if !matches!(input, OwnedValue::String(_)) => Some(Flow::Escaped(
+                Control::Error(EvalError::only_strings_can_be_parsed(input)),
+            )),
+            Builtin::Explode | Builtin::AsciiDowncase | Builtin::AsciiUpcase
+                if !matches!(input, OwnedValue::String(_)) =>
+            {
+                Some(Flow::Escaped(Control::Error(EvalError::new(
+                    "explode input must be a string",
+                ))))
+            }
+            b if is_unary_math_builtin(b) && !input.is_number() => Some(Flow::Escaped(
+                Control::Error(EvalError::number_required(input)),
+            )),
+            #[cfg(feature = "regex")]
+            other if !matches!(input, OwnedValue::String(_)) => {
+                eval_owned_non_string_regex::<S>(other, input, reentry, sink)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// The length of bridge text past which [`owned_bridge`] first asks whether its value shares its
@@ -18203,40 +18654,10 @@ fn owned_bridge<S: EvalSemantics>(
     let expr = expr.as_ref();
     // #7946: a value whose text is long is asked whether it shares its parts, and one that does
     // runs on the call machine as it is held, where the program lets it.
-    let mut shared = None;
-    let written = {
-        let budget = BRIDGE_TEXT_BUDGET_SET.load(core::sync::atomic::Ordering::Relaxed);
-        let mut over = |text: usize| {
-            if !super::path_mode::bridge_may_ask() {
-                return Some(usize::MAX);
-            }
-            let cap = if text > budget {
-                u64::MAX
-            } else {
-                BRIDGE_PROBE_NODES
-            };
-            match shared_value_ask::<S>(expr, input, optional, cap) {
-                SharedAsk::Shared(code) => {
-                    shared = Some(code);
-                    None
-                }
-                SharedAsk::Later => Some(budget),
-                SharedAsk::Never => Some(usize::MAX),
-            }
-        };
-        let probe = budget.min(BRIDGE_PROBE_TEXT);
-        input.reindexed_within::<S>(&mut ReindexBudget::new(probe, &mut over))
-    };
-    // Same round trip, and the same `to_json_for_reindex` reasoning (#561), as
-    // `eval_owned_input`.
-    let doc = match written {
-        Ok(Some(doc)) => doc,
-        Ok(None) => match shared {
-            Some(code) => return run_shared_value(&code, input, sink),
-            // patchcov: coverage tolerate-line reason="unreachable: the write stops only when the code was found"
-            None => unreachable!("the bridge's write stops only for a shared value's code"),
-        },
-        Err(error) => {
+    let doc = match reindexed_or_shared::<S>(expr, input, optional) {
+        ReindexOutcome::Doc(doc) => doc,
+        ReindexOutcome::Shared(code) => return run_shared_value(&code, input, sink),
+        ReindexOutcome::Err(error) => {
             // #5554: a value too deep to re-index still renders as text.
             return match text_peel_after_refusal::<S>(expr, input, &error) {
                 Some((text, None)) => match sink(text) {
@@ -28785,22 +29206,26 @@ fn join_parts_with_separator<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // it actually accumulates -- a String/scalar clone, not the
         // `to_owned_lossy`/`to_json()` decode `collect_join_parts` already paid
         // once, up front.
-        JoinParts::Jq(parts) => {
-            let result = parts.iter().try_fold(None, |acc, part| {
-                let left = match acc {
-                    None => OwnedValue::String(String::new().into()),
-                    Some(a) => arith_add::<S>(a, sep.clone())?,
-                };
-                Ok(Some(arith_add::<S>(left, part.clone())?))
-            });
-            match result {
-                Ok(acc) => {
-                    QueryResult::Owned(acc.unwrap_or(OwnedValue::String(String::new().into())))
-                }
-                Err(e) => QueryResult::Error(e),
-            }
-        }
+        JoinParts::Jq(parts) => match join_jq_parts_with_separator::<S>(parts, sep) {
+            Ok(v) => QueryResult::Owned(v),
+            Err(e) => QueryResult::Error(e),
+        },
     }
+}
+
+/// Fold jq join parts with `sep`, shared by [`join_parts_with_separator`] and [`join_owned`].
+fn join_jq_parts_with_separator<S: EvalSemantics>(
+    parts: &[OwnedValue],
+    sep: OwnedValue,
+) -> Result<OwnedValue, EvalError> {
+    let acc = parts.iter().try_fold(None, |acc, part| {
+        let left = match acc {
+            None => OwnedValue::String(String::new().into()),
+            Some(a) => arith_add::<S>(a, sep.clone())?,
+        };
+        Ok(Some(arith_add::<S>(left, part.clone())?))
+    })?;
+    Ok(acc.unwrap_or_else(|| OwnedValue::String(String::new().into())))
 }
 
 /// Builtin: contains(b) - check if input contains b
@@ -95609,6 +96034,19 @@ fn eval_owned_input<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Some(StreamDoor::Answered(_)) => return owned_vec_to_result(values),
         _ => {}
     }
+    // #8392: see `eval_each_owned_past_front_doors_in`.
+    let mut direct_values = Vec::new();
+    if let Some(flow) =
+        eval_owned_direct_builtin::<S>(expr, input, optional, reentry, &mut |value| {
+            direct_values.push(value);
+            Demand::Continue
+        })
+    {
+        return match flow {
+            Flow::Escaped(control) => partial(direct_values, control),
+            Flow::Exhausted | Flow::Stopped { .. } => owned_vec_to_result(direct_values),
+        };
+    }
     // After the fast path on purpose: it never reaches a resolver, and
     // demoting rebuilds `expr` whenever it holds a marker at all.
     eval_owned_input_bridge::<W, S>(&reentry.reroot::<S>(expr), input, optional)
@@ -96468,14 +96906,25 @@ fn eval_owned_input_bridge<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             return answer;
         }
     }
-    // Serialize and reparse to obtain a document the evaluator can index into.
+    // Serialize and reparse to obtain a document the evaluator can index into, switching to the
+    // call machine when `input` shares its parts past the text probe (#7946, #8392).
     //
     // `to_json_for_reindex` (not `to_json`): this round-trip is purely
     // internal, so an overflowed `NumberLiteral`/`Float` must keep its
     // ±Infinity rather than being silently substituted with "null" (#561).
-    let doc = match input.reindexed::<S>() {
-        Ok(doc) => doc,
-        Err(e) => {
+    let doc = match reindexed_or_shared::<S>(expr, input, optional) {
+        ReindexOutcome::Doc(doc) => doc,
+        ReindexOutcome::Shared(code) => {
+            let mut values = Vec::new();
+            return match run_shared_value(&code, input, &mut |value| {
+                values.push(value);
+                Demand::Continue
+            }) {
+                Flow::Escaped(control) => partial(values, control),
+                Flow::Exhausted | Flow::Stopped { .. } => owned_vec_to_result(values),
+            };
+        }
+        ReindexOutcome::Err(e) => {
             // #5554: a value too deep to re-index still renders as text.
             return match text_peel_after_refusal::<S>(expr, input, &e) {
                 Some((text, None)) => QueryResult::Owned(text),

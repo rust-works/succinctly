@@ -7948,6 +7948,12 @@ fn match_impl_over(
     reg: &Reg,
     sink: &mut Sink<'_>,
 ) -> R {
+    // jq's `f_match` rejects a non-string input before inspecting `re`/`mode`/`test` (#5309).
+    // Raising here avoids delegating a shared container through the reindex bridge (#8392).
+    #[cfg(feature = "regex")]
+    if tag == EvalTag::Jq && !matches!(input, OwnedValue::String(_)) {
+        return Err(raise_eval(EvalError::cannot_be_matched(input)));
+    }
     let (re_arg, mode_arg) = (
         Box::new(Expr::tracked_value(re.clone())),
         Box::new(Expr::tracked_value(mode.clone())),
