@@ -102090,9 +102090,6 @@ fn range_batch_int(
     first_value: Option<&OwnedValue>,
     max_len: usize,
 ) -> (Vec<OwnedValue>, Option<i64>) {
-    let mut values: Vec<OwnedValue> = Vec::new();
-    let mut resume: Option<i64> = None;
-
     // #3103 review: see `range_batch_f64`'s identical guard for the
     // rationale -- nothing downstream cross-checks `first_value` against
     // `from`.
@@ -102100,10 +102097,23 @@ fn range_batch_int(
         first_value.map_or(true, |v| matches!(v, OwnedValue::NumberLiteral(..))),
         "range's first_value override must be a NumberLiteral, got {first_value:?}"
     );
+    if max_len == 0 {
+        let has_more = (step > 0 && from < to) || (step < 0 && from > to);
+        return (Vec::new(), has_more.then_some(from));
+    }
+
     let mut first_value = first_value;
     let mut next_value = |i: i64| first_value.take().cloned().unwrap_or(OwnedValue::Int(i));
 
-    if step > 0 {
+    if step > 0 && from < to {
+        // #8307: exact count `ceil((to - from) / step)` in `u64` without overflow.
+        // Because every emitted value lies in `[from, to) ⊆ [i64::MIN, i64::MAX]`,
+        // `checked_add` can only overflow *after* pushing the last element in `[from, to)`,
+        // so the loop always pushes exactly `cap` elements.
+        let count = 1 + (from.abs_diff(to) - 1) / (step as u64);
+        let cap = count.min(max_len as u64) as usize;
+        let mut values: Vec<OwnedValue> = vec_with_capacity(cap);
+        let mut resume: Option<i64> = None;
         let mut i = from;
         while i < to {
             values.push(next_value(i));
@@ -102142,7 +102152,14 @@ fn range_batch_int(
             };
             i = next;
         }
-    } else if step < 0 {
+        debug_assert_eq!(values.len(), cap);
+        (values, resume)
+    } else if step < 0 && from > to {
+        // Mirror of the ascending arm: `step.unsigned_abs()` handles `i64::MIN`.
+        let count = 1 + (from.abs_diff(to) - 1) / step.unsigned_abs();
+        let cap = count.min(max_len as u64) as usize;
+        let mut values: Vec<OwnedValue> = vec_with_capacity(cap);
+        let mut resume: Option<i64> = None;
         let mut i = from;
         while i > to {
             values.push(next_value(i));
@@ -102157,9 +102174,103 @@ fn range_batch_int(
             };
             i = next;
         }
+        debug_assert_eq!(values.len(), cap);
+        (values, resume)
+    } else {
+        (Vec::new(), None)
     }
+}
 
-    (values, resume)
+/// Estimated element count for one `range_batch_f64` batch (#8307), clamped to
+/// `max_len`. Exact for empty, integer, power-of-two, non-finite, and stalled
+/// walks; returns `0` for any empty batch so `vec_with_capacity(0)` allocates
+/// nothing.
+fn range_batch_f64_cap(
+    from: f64,
+    to: f64,
+    step: f64,
+    ascending: bool,
+    implicit_step: bool,
+    max_len: usize,
+) -> usize {
+    if max_len == 0 {
+        return 0;
+    }
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+    let continues = |i: f64| {
+        if ascending {
+            if implicit_step {
+                !(i >= to)
+            } else {
+                cmp_f64(i, to) == core::cmp::Ordering::Less
+            }
+        } else {
+            cmp_f64(i, to) == core::cmp::Ordering::Greater
+        }
+    };
+    if !continues(from) {
+        return 0;
+    }
+    if max_len == 1 {
+        return 1;
+    }
+    let next = from + step;
+    if !continues(next) {
+        return 1;
+    }
+    // Non-finite `step` (NaN, ±inf): `next` is already a fixed point, so since
+    // `continues(next)` holds, the loop runs for the entire batch.
+    // Non-finite `from` (NaN, ±inf) with finite `step`, `to` NaN, or ULP stall
+    // (`from + step == from`): the loop likewise runs to `max_len`.
+    if !step.is_finite() || !from.is_finite() || to.is_nan() || next == from {
+        return max_len;
+    }
+    // `from` and `step` are finite and non-zero, `continues(from)` and
+    // `continues(next)` both hold, `next != from`, and `to` is non-NaN.
+    // If `to` is infinite (`+inf` ascending or `-inf` descending), the loop
+    // emits values up to `±f64::MAX` and stops once `i + step` overflows to `to`.
+    let (bound, inclusive) = if to.is_infinite() {
+        (if ascending { f64::MAX } else { -f64::MAX }, true)
+    } else {
+        (to, false)
+    };
+    let diff = bound - from;
+    let est = if diff.is_finite() {
+        diff / step
+    } else {
+        bound / step - from / step
+    };
+    if est >= max_len as f64 {
+        return max_len;
+    }
+    let n = est as usize;
+    let count = if inclusive || (n as f64) < est {
+        n + 1
+    } else {
+        n
+    };
+    count.clamp(2, max_len)
+}
+
+/// Cold tail reservation for `range_batch_f64` when repeated floating-point
+/// addition drifts below `to` past `ceil((to - from) / step)` (e.g.
+/// `range(0; 1; 0.1)` pushes 11 values while `ceil(1.0 / 0.1) == 10`). Bounds
+/// growth to the remaining estimate within `max_len` rather than letting
+/// `Vec::push` double past `max_len`.
+#[cold]
+#[inline(never)]
+fn reserve_range_batch_f64_tail(
+    values: &mut Vec<OwnedValue>,
+    cur: f64,
+    to: f64,
+    step: f64,
+    ascending: bool,
+    implicit_step: bool,
+    max_len: usize,
+) {
+    let rem = max_len - values.len();
+    let extra = range_batch_f64_cap(cur, to, step, ascending, implicit_step, rem);
+    let _ = values.try_reserve_exact(extra);
 }
 
 /// Helper to generate range values over floats, in batches of [`MAX_RANGE`] --
@@ -102309,16 +102420,42 @@ fn range_batch_f64(
     // only changes the 3-arg shape, same as #3102's bound fix.
     match cmp_f64(step, 0.0) {
         core::cmp::Ordering::Greater => {
+            let cap = range_batch_f64_cap(from, to, step, true, implicit_step, max_len);
+            values = vec_with_capacity(cap);
             let mut i = from;
             while continue_ascending(i) && values.len() < max_len {
+                if values.len() == values.capacity() {
+                    reserve_range_batch_f64_tail(
+                        &mut values,
+                        i,
+                        to,
+                        step,
+                        true,
+                        implicit_step,
+                        max_len,
+                    );
+                }
                 values.push(next_value(i));
                 i += step;
             }
             resume = continue_ascending(i).then_some(i);
         }
         core::cmp::Ordering::Less => {
+            let cap = range_batch_f64_cap(from, to, step, false, implicit_step, max_len);
+            values = vec_with_capacity(cap);
             let mut i = from;
             while continue_descending(i) && values.len() < max_len {
+                if values.len() == values.capacity() {
+                    reserve_range_batch_f64_tail(
+                        &mut values,
+                        i,
+                        to,
+                        step,
+                        false,
+                        implicit_step,
+                        max_len,
+                    );
+                }
                 values.push(next_value(i));
                 i += step;
             }
@@ -130492,6 +130629,233 @@ mod tests {
                     .collect::<Vec<_>>()
             );
         }
+    }
+
+    /// #8307: `range_batch_int` pre-sizes its batch to the exact final length
+    /// (clamped to `max_len`) and allocates nothing (`capacity() == 0`) for an
+    /// empty batch, across normal, negative-step, capped, and `i64`-extreme
+    /// overflow-truncated walks.
+    #[test]
+    fn test_range_batch_int_presized_8307() {
+        // Empty batches allocate nothing.
+        for (from, to, step, max_len) in [
+            (0, 10, 0, MAX_RANGE),
+            (5, 5, 0, MAX_RANGE),
+            (10, 0, 0, MAX_RANGE),
+            (5, 5, 1, MAX_RANGE),
+            (10, 5, 1, MAX_RANGE),
+            (i64::MAX, i64::MAX, 1, MAX_RANGE),
+            (5, 5, -1, MAX_RANGE),
+            (5, 10, -1, MAX_RANGE),
+            (i64::MIN, i64::MIN, -1, MAX_RANGE),
+            (i64::MIN, i64::MAX, i64::MIN, MAX_RANGE),
+        ] {
+            let (batch, resume) = range_batch_int(from, to, step, None, max_len);
+            assert!(batch.is_empty(), "({from}, {to}, {step}, {max_len})");
+            assert_eq!(batch.capacity(), 0, "({from}, {to}, {step}, {max_len})");
+            assert_eq!(resume, None, "({from}, {to}, {step}, {max_len})");
+        }
+
+        // `max_len == 0` allocates nothing and preserves resume when non-empty.
+        let (b, r) = range_batch_int(0, 5, 1, None, 0);
+        assert_eq!((b.len(), b.capacity(), r), (0, 0, Some(0)));
+        let (b, r) = range_batch_int(5, 0, -1, None, 0);
+        assert_eq!((b.len(), b.capacity(), r), (0, 0, Some(5)));
+        let (b, r) = range_batch_int(5, 5, 1, None, 0);
+        assert_eq!((b.len(), b.capacity(), r), (0, 0, None));
+
+        // Exact sizing across normal, non-multiple, negative, capped, and
+        // `i64::MIN`/`i64::MAX` overflow-truncated walks.
+        for (from, to, step, max_len, expected_len, expected_resume) in [
+            (0, 10, 1, MAX_RANGE, 10, None),
+            (0, 10, 2, MAX_RANGE, 5, None),
+            (0, 10, 3, MAX_RANGE, 4, None),
+            (10, 0, -1, MAX_RANGE, 10, None),
+            (10, 0, -2, MAX_RANGE, 5, None),
+            (10, 0, -3, MAX_RANGE, 4, None),
+            (0, 100, 1, 1, 1, Some(1)),
+            (0, 100, 1, 7, 7, Some(7)),
+            (0, 100_000, 1, MAX_RANGE, MAX_RANGE, None),
+            (0, 100_001, 1, MAX_RANGE, MAX_RANGE, Some(100_000)),
+            (i64::MIN, i64::MAX, i64::MAX, MAX_RANGE, 3, None),
+            (i64::MAX, i64::MIN, i64::MIN, MAX_RANGE, 2, None),
+            (0, i64::MIN, i64::MIN, MAX_RANGE, 1, None),
+            (i64::MIN, i64::MAX, 1, 64, 64, Some(i64::MIN + 64)),
+            (i64::MAX, i64::MIN, -1, 64, 64, Some(i64::MAX - 64)),
+            (i64::MAX - 5, i64::MAX - 3, 20, MAX_RANGE, 1, None),
+            (i64::MIN + 50, i64::MIN, -100, MAX_RANGE, 1, None),
+            (0, i64::MAX, 92_234_642_714_974, MAX_RANGE, MAX_RANGE, None),
+        ] {
+            let (batch, resume) = range_batch_int(from, to, step, None, max_len);
+            assert_eq!(
+                (batch.len(), batch.capacity(), resume),
+                (expected_len, expected_len, expected_resume),
+                "({from}, {to}, {step}, {max_len})"
+            );
+        }
+
+        // Multi-batch walk and `first`-style single-batch early stop.
+        let mut batch_caps = Vec::new();
+        let end = each_range_batches::<JqSemantics>(
+            RangeNum::Int(0),
+            RangeNum::Int(250_000),
+            RangeNum::Int(1),
+            true,
+            None,
+            MAX_RANGE_TOTAL,
+            &mut |batch| {
+                assert_eq!(batch.capacity(), batch.len());
+                batch_caps.push(batch.capacity());
+                Demand::Continue
+            },
+        );
+        assert_eq!(end, RangeEnd::Exhausted);
+        assert_eq!(batch_caps, [100_000, 100_000, 50_000]);
+
+        let mut stopped_batches = 0usize;
+        let end = each_range_batches::<JqSemantics>(
+            RangeNum::Int(0),
+            RangeNum::Int(1 << 50),
+            RangeNum::Int(1),
+            true,
+            None,
+            MAX_RANGE_TOTAL,
+            &mut |batch| {
+                stopped_batches += 1;
+                assert_eq!(batch.len(), MAX_RANGE);
+                assert_eq!(batch.capacity(), MAX_RANGE);
+                Demand::Stop
+            },
+        );
+        assert_eq!((stopped_batches, end), (1, RangeEnd::Stopped));
+    }
+
+    /// #8307: `range_batch_f64` pre-sizes its batch (allocating nothing for
+    /// empty ranges, exact for binary-exact, non-finite, stalled, and capped
+    /// ranges, and bounded within `max_len` under fractional addition drift).
+    #[test]
+    fn test_range_batch_f64_presized_8307() {
+        let min_sub = f64::from_bits(1);
+
+        // Empty batches allocate nothing.
+        for (from, to, step, implicit_step, max_len) in [
+            (0.0, 10.0, 0.0, false, MAX_RANGE),
+            (0.0, 10.0, -0.0, false, MAX_RANGE),
+            (5.0, 5.0, 1.0, false, MAX_RANGE),
+            (10.0, 5.0, 1.0, true, MAX_RANGE),
+            (5.0, 10.0, -1.0, false, MAX_RANGE),
+            (0.0, 5.0, f64::NAN, false, MAX_RANGE),
+            (f64::NAN, 0.0, f64::NAN, false, MAX_RANGE),
+            (f64::NAN, -3.0, -1.0, false, MAX_RANGE),
+            (0.0, f64::NAN, 1.0, false, MAX_RANGE),
+            (
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::INFINITY,
+                false,
+                MAX_RANGE,
+            ),
+        ] {
+            let (batch, resume) = range_batch_f64(from, to, step, implicit_step, None, max_len);
+            assert!(batch.is_empty(), "({from}, {to}, {step}, {implicit_step})");
+            assert_eq!(
+                batch.capacity(),
+                0,
+                "({from}, {to}, {step}, {implicit_step})"
+            );
+            assert!(resume.is_none(), "({from}, {to}, {step}, {implicit_step})");
+        }
+
+        // `max_len == 0` allocates nothing.
+        let (b, r) = range_batch_f64(0.0, 5.0, 1.0, false, None, 0);
+        assert_eq!((b.len(), b.capacity(), r), (0, 0, Some(0.0)));
+        let (b, r) = range_batch_f64(5.0, 0.0, -1.0, false, None, 0);
+        assert_eq!((b.len(), b.capacity(), r), (0, 0, Some(5.0)));
+
+        // Exact capacity == len across binary-exact, single-step, capped,
+        // overflow-diff, subnormal, ULP-stalled, NaN, and ±Inf walks.
+        for (from, to, step, implicit_step, max_len, expected_len) in [
+            (0.0, 10.0, 1.0, false, MAX_RANGE, 10),
+            (0.0, 10.0, 1.0, true, MAX_RANGE, 10),
+            (0.5, 5.0, 0.5, false, MAX_RANGE, 9),
+            (10.0, 0.0, -0.5, false, MAX_RANGE, 20),
+            (0.0, 1.0, 10.0, false, MAX_RANGE, 1),
+            (10.0, 0.0, -20.0, false, MAX_RANGE, 1),
+            (0.0, 10.0, 1.0, false, 1, 1),
+            (0.0, 1e18, 1.0, true, 128, 128),
+            // ULP stall (`from + step == from`): loops to `max_len`.
+            (1e18, 0.0, -1.0, false, 128, 128),
+            (1e20, 1e20 + 16_384.0, 1000.0, false, 64, 64),
+            // `to - from` overflows `f64`, handled via `bound / step - from / step`.
+            (-1e308, 1e308, 1e308, false, MAX_RANGE, 2),
+            (1e308, -1e308, -1e308, false, MAX_RANGE, 2),
+            // Subnormals.
+            (0.0, 10.0 * min_sub, min_sub, false, MAX_RANGE, 10),
+            (0.0, f64::MIN_POSITIVE, min_sub, false, 32, 32),
+            // Non-finite `step`.
+            (5.0, 0.0, f64::NAN, false, MAX_RANGE, 1),
+            (0.0, 10.0, f64::INFINITY, false, MAX_RANGE, 1),
+            (f64::NEG_INFINITY, 10.0, f64::INFINITY, false, 16, 16),
+            (10.0, 0.0, f64::NEG_INFINITY, false, MAX_RANGE, 1),
+            (f64::INFINITY, 0.0, f64::NEG_INFINITY, false, MAX_RANGE, 1),
+            (10.0, f64::NAN, f64::NEG_INFINITY, false, 16, 16),
+            // Non-finite `from` with finite `step`.
+            (f64::NAN, 3.0, 1.0, false, 16, 16),
+            (f64::NEG_INFINITY, 0.0, 1.0, false, 16, 16),
+            (f64::INFINITY, 0.0, -1.0, false, 16, 16),
+            // `to` NaN with finite `from` and `step`.
+            (0.0, f64::NAN, 1.0, true, 16, 16),
+            (0.0, f64::NAN, -1.0, false, 16, 16),
+            // `to` infinite with finite `from` and `step`.
+            (0.0, f64::INFINITY, 1.0, true, 64, 64),
+            (0.0, f64::INFINITY, 1e308, false, MAX_RANGE, 2),
+            (f64::MAX, f64::INFINITY, f64::MAX, false, MAX_RANGE, 1),
+            (-f64::MAX, f64::INFINITY, f64::MAX, false, MAX_RANGE, 3),
+            (0.0, f64::NEG_INFINITY, -1e308, false, MAX_RANGE, 2),
+        ] {
+            let (batch, _) = range_batch_f64(from, to, step, implicit_step, None, max_len);
+            assert_eq!(
+                (batch.len(), batch.capacity()),
+                (expected_len, expected_len),
+                "({from}, {to}, {step}, {implicit_step}, {max_len})"
+            );
+        }
+
+        // Fractional addition drift: `range(0; 1; 0.1)` pushes 11 values while
+        // `ceil(1.0 / 0.1) == 10` (and likewise descending `range(0; -1; -0.1)`
+        // and `range(0; 900; 0.01)` pushing 90,001). The cold tail reservation
+        // keeps `capacity() == len()` and never doubles past `max_len`.
+        for (from, to, step, expected_len) in [
+            (0.0, 1.0, 0.1, 11),
+            (0.0, -1.0, -0.1, 11),
+            (0.0, 1.0, 0.3, 4),
+            (0.0, 900.0, 0.01, 90_001),
+        ] {
+            let (batch, resume) = range_batch_f64(from, to, step, false, None, MAX_RANGE);
+            assert_eq!(
+                (batch.len(), batch.capacity(), resume),
+                (expected_len, expected_len, None),
+                "({from}, {to}, {step})"
+            );
+        }
+
+        // `first(range(1e18))`-style float walk stops after a single pre-sized batch.
+        let mut stopped_batches = 0usize;
+        let end = each_range_batches::<JqSemantics>(
+            RangeNum::Float(0.0),
+            RangeNum::Float(1e18),
+            RangeNum::Float(1.0),
+            true,
+            None,
+            MAX_RANGE_TOTAL,
+            &mut |batch| {
+                stopped_batches += 1;
+                assert_eq!(batch.len(), MAX_RANGE);
+                assert_eq!(batch.capacity(), MAX_RANGE);
+                Demand::Stop
+            },
+        );
+        assert_eq!((stopped_batches, end), (1, RangeEnd::Stopped));
     }
 
     /// #2131/#2219 end to end through the full `each_range`/`emit` dispatch: a range within
