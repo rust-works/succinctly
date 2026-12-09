@@ -185,15 +185,18 @@ fn a_comment_ending_in_a_semicolon_is_no_owner_in_a_script_8444() -> Result<()> 
 
 /// Under `--jq-extensions`, a jq-only syntax form yq's lexer rejects (`reduce`, `foreach`, `limit`,
 /// `until`, `while`, `try`, `def`, `label`, `if`) has no yq tree, so it starts with no owner and a
-/// bare `first` in it keeps jq's reading (`.[0]`), as on main. An operator inside it still claims
+/// bare `first` in it is accepted, and reads as yq's operator since #8464 (`null | first` is empty,
+/// not jq's `null`). An operator inside it still claims
 /// as usual, a jq-only builtin's argument (`isempty(first)`) carries the owner as any function
 /// argument does in yq, and a yq operator in front of `first` is still refused: the flag does not
 /// bring back jq's `X | first`.
 #[test]
-fn jq_only_constructs_keep_jqs_first_under_jq_extensions_8444() -> Result<()> {
+fn jq_only_constructs_take_yqs_first_under_jq_extensions_8444() -> Result<()> {
     let args = ["-o=json", "-I=0", "--jq-extensions", "--"];
     for (filter, want) in [
-        ("reduce .[] as $x (null; first)", "null\n"),
+        // `first` on a `null` is empty in yq mode whatever the construct around it (#8464: the
+        // mode decides), where jq's `null | first` is `null`.
+        ("reduce .[] as $x (null; first)", ""),
         ("foreach .[] as $x (0; $x; first)", "1\n3\n"),
         ("[limit(1; first)]", "[[1,2]]\n"),
         (".[] | try first", "1\n3\n"),

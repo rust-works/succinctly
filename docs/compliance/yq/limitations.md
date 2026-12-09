@@ -2510,14 +2510,19 @@ Three shapes still differ:
   `del(first)` is `{"b":2}`. There is no path component for a key rename here, so every write and
   delete through bare `first` on a mapping is refused (`bare first on a mapping names its first
   key; writing through it (renaming the key) is not supported`) rather than dropped. Reading
-  `first` on a mapping is also still `Cannot index object with number`, where yq answers the key.
+  `first` on a mapping answers its first key, as yq does (#8464).
   The refusal covers every path-resolving use of `first`, not only writes.
 - **A comma over `null` or an empty sequence**: `(first, .[1]) = 7` on `null` or `[]` is
   `[7,7]` in yq, because the sibling path creates the sequence `first` then lands on; here it is
   `[null,7]`.
-- **Reading `first` on a scalar, `null` or an empty sequence**: yq answers nothing, exit 0, for `first` over `"x"`, `5`, `null` or `[]`, and `map(first)` over `["x"]` is `[]`.
-  `succinctly yq` reads it as jq's `.[0]`: `Cannot index string with number` on a string, `Cannot index number with number` on a number, and `null` on `null` or `[]`.
-  This is an unfixed residual, not a divergence ADR-0018 permits.
+- **Reading `first`** follows yq's operator since #8464: a non-empty sequence answers its element 0, a mapping its first key as a string, and a scalar, `null`, `[]` and `{}` answer nothing, exit 0 (`map(first)` over `["x"]` is `[]`).
+  It used to read as jq's `.[0]`: `Cannot index string with number` on a string and `null` on `null` or `[]`.
+  Five differences remain around it.
+  The first key is a plain string here, so `first | is_key` over a mapping is `false`, where yq's key node answers `true`.
+  The wording of `first | keys` and `first | to_entries` over a mapping differs (`string ("a") has no keys`, where yq says `cannot get keys of !!str, keys only works for maps and arrays`).
+  Over several documents, the `---` before a result that a later `first` computes follows the per-run rule of the section above.
+  `(first) | path` and `[(first) | key]` over a mapping answer `[0]`, where yq answers `["a"]` and `[]`: the first key is read as a value with no node behind it.
+  A mapping whose first key is a collection (`{? [1]: x}`, `{? {q: 1}: x}`) answers that key stringified, so `[[1]]` and `{}` where yq answers `[1]` and `{"q":1}`.
 
 Under `--jq-extensions`, `path(first)` on an empty sequence or `null` yields no path (yq has no
 `path`), where `path(nth(0))` yields `[0]`: bare `first` follows yq's operator there, not jq's
