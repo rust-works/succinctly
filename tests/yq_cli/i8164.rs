@@ -568,13 +568,13 @@ const OVER_NODES: &[(&str, &str, &str)] = &[
     (
         ".a[] | .c line_comment = (.d // error(\"x\")) | (.c, .d)",
         EVERY_D,
-        "1\n---\n2\n---\nx\n---\ny\n",
+        "1\n2\nx\ny\n",
     ),
     // yq: `- 1 # x` / `- 2 # x`.
     (
         ".a[] | .c line_comment = (.d // error(\"x\")) | [.c]",
         EVERY_D,
-        "- 1\n---\n- 2\n",
+        "- 1\n- 2\n",
     ),
 ];
 
