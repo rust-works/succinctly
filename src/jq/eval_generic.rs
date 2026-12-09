@@ -84,18 +84,18 @@ use super::eval::{
     slice_object_as_yq_children, slice_owned_value_read_computed, sort_like_jq,
     stop_with_downstream, stop_with_error, stop_with_escape, streams_escaped_generator_prefix,
     streams_unbounded, substitute_bound_var_from, substitute_deferred_var, substitute_vars,
-    suppresses, tonumber_from_str, tostring_owned, tostring_owned_styled, try_compare_op,
-    try_handler_root, vec_with_capacity, yq_absent_key_read_is_empty, yq_assign_rhs_document,
-    yq_bool_null_key_into_null, yq_construction_key, yq_dedup_key, yq_empty_context_reemit,
-    yq_empty_input_reemit, yq_empty_left_skips_right, yq_empty_operand_output,
-    yq_field_index_on_scalar_is_empty, yq_first_of_each_key, yq_index_key_is_numeric,
-    yq_literal_index_text, yq_mapping_index_text, yq_negative_index_check, yq_negative_index_error,
-    yq_numeric_index_on_object_is_null, yq_pipe_may_reemit, yq_read_only_context, yq_scalar_text,
-    yq_sort_by, yq_stage_can_reemit, yq_stage_can_reemit_in, yq_together_rhs, BinaryFanoutRules,
-    ComputedSliceBound, Control, Demand, EmptyOperandOp, EvalError, EvalSemantics, EvalTag, Flow,
-    JqSemantics, LimitN, PathTrail, QueryResult, RangeEnd, RangeNum, Reentry, RestPipe, RestTail,
-    RootWitness, SliceTargetKind, StashedEscape, StashedVerdict, YqSemantics,
-    DEFERRED_BIND_UNRESOLVED, MAX_RANGE_TOTAL,
+    suppresses, tonumber_from_str, tostring_owned, tostring_owned_styled, tostring_text,
+    try_compare_op, try_handler_root, vec_with_capacity, yq_absent_key_read_is_empty,
+    yq_assign_rhs_document, yq_bool_null_key_into_null, yq_construction_key, yq_dedup_key,
+    yq_empty_context_reemit, yq_empty_input_reemit, yq_empty_left_skips_right,
+    yq_empty_operand_output, yq_field_index_on_scalar_is_empty, yq_first_of_each_key,
+    yq_index_key_is_numeric, yq_literal_index_text, yq_mapping_index_text, yq_negative_index_check,
+    yq_negative_index_error, yq_numeric_index_on_object_is_null, yq_pipe_may_reemit,
+    yq_read_only_context, yq_scalar_text, yq_sort_by, yq_stage_can_reemit, yq_stage_can_reemit_in,
+    yq_together_rhs, BinaryFanoutRules, ComputedSliceBound, Control, Demand, EmptyOperandOp,
+    EvalError, EvalSemantics, EvalTag, Flow, JqSemantics, LimitN, PathTrail, QueryResult, RangeEnd,
+    RangeNum, Reentry, RestPipe, RestTail, RootWitness, SliceTargetKind, StashedEscape,
+    StashedVerdict, YqSemantics, DEFERRED_BIND_UNRESOLVED, MAX_RANGE_TOTAL,
 };
 use super::eval::{
     collect_tostream_events, share_path_component, yq_yaml_unwrapped_text, LoopAbort,
@@ -49389,6 +49389,16 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                 None => value
                     .as_str()
                     .map(Cow::into_owned)
+                    // A number the filter computed and the bridge re-indexed holds a token, not
+                    // its text (#8560): `.a * 2 | alias` read `3e0e0` and `.h + 1` over `h: 0x10`
+                    // a spelling token; `tostring` renders it.
+                    .or_else(|| {
+                        value
+                            .is_number()
+                            .then(|| to_owned::<S, _>(&value).ok()) // STYLE-0012: falls back to the number's text below
+                            .flatten()
+                            .map(|owned| tostring_text::<S>(&owned, false))
+                    })
                     .or_else(|| value.number_text().map(Cow::into_owned))
                     .or_else(|| value.as_i64().map(|n| n.to_string()))
                     .or_else(|| value.as_bool().map(|b| b.to_string()))
@@ -56069,6 +56079,19 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
             (S::TAG == EvalTag::Yq)
                 .then(|| owned_identity_live_node(&id, node_getter_meta_bit(builtin)))
                 .flatten()
+                // `alias` answers the node's `Value` (#8560): a value a stage rebuilt
+                // (`.a + 1 | alias` is `"6"`) is read from the value, and only an alias node keeps
+                // its name there (`.b + 1 | alias` over `b: *x` is `"x"`). A `null` result keeps
+                // the node's answer too: yq's `null + X` is a copy of `X`'s node, so `.n + .n`
+                // over `n:` is `""` and `.t + .t` over `t: ~` is `"~"` (a literal `null` on the
+                // right, `.g + null`, is `"null"` there and `""` here: recorded). The anchor and
+                // the other getters keep the node's own answer.
+                .filter(|node| {
+                    !matches!(builtin, Builtin::Alias)
+                        || id.exact
+                        || node.alias().is_some()
+                        || matches!(&*value, OwnedValue::Null)
+                })
         };
         if let Some(c) = owned_identity_live_key_node(&id).or_else(kept_node) {
             let outputs = eval_builtin::<S, V>(builtin, c.value(), optional, Some(c));

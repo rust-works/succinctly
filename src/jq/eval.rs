@@ -26226,7 +26226,7 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // YAML metadata functions (yq)
         Builtin::Tag => builtin_tag::<W>(value),
         Builtin::Anchor => builtin_anchor::<W>(),
-        Builtin::Alias => builtin_alias::<W>(value),
+        Builtin::Alias => builtin_alias::<W, S>(value),
         Builtin::Style => builtin_style::<W>(),
         Builtin::Kind => builtin_kind::<W>(value),
         Builtin::Line => builtin_line::<W>(),
@@ -120374,15 +120374,23 @@ fn builtin_style<'a, W: Clone + AsRef<[u64]>>() -> QueryResult<'a, W> {
 /// value is the canonical text of what it holds (`1.50` is `"1.5"` once typed). The cursor route
 /// in `src/jq/eval_generic.rs` answers the alias name and the text as written for a YAML
 /// document.
-fn builtin_alias<W: Clone + AsRef<[u64]>>(value: StandardJson<'_, W>) -> QueryResult<'_, W> {
+fn builtin_alias<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    value: StandardJson<'_, W>,
+) -> QueryResult<'_, W> {
     let text = match &value {
         StandardJson::String(_) => {
             crate::jq::document::DocumentValue::as_str(&value).map(Cow::into_owned)
         }
         StandardJson::Bool(b) => Some(b.to_string()),
         StandardJson::Null => Some(String::from("null")),
-        StandardJson::Number(_) => crate::jq::document::DocumentValue::number_text(&value)
-            .map(Cow::into_owned)
+        // A number the filter computed and the bridge re-indexed holds a token, not its text
+        // (#8560); `tostring` renders it.
+        StandardJson::Number(_) => to_owned::<S, _>(&value)
+            .ok()
+            .map(|owned| tostring_text::<S>(&owned, false))
+            .or_else(|| {
+                crate::jq::document::DocumentValue::number_text(&value).map(Cow::into_owned)
+            })
             .or_else(|| crate::jq::document::DocumentValue::as_i64(&value).map(|n| n.to_string())),
         _ => None,
     };
