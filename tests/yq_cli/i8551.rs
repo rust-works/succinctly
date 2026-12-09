@@ -13,6 +13,7 @@ use anyhow::Result;
 use crate::run_yq_stdin;
 
 const FLAT: &str = "a:\n  - 1 # c1\n  - 2 # c2\n  - 3 # c3\n  - 4 # c4\nb: 5\n";
+const SIX: &str = "a:\n  - 1 # c1\n  - 2 # c2\n  - 3 # c3\n  - 4 # c4\n  - 5 # c5\n  - 6 # c6\n";
 const NESTED: &str = "a:\n  - [1, 2] # c0\n  - [3, 4] # c1\n  - [5, 6] # c2\nb: 3\n";
 
 fn assert_rows(doc: &str, rows: &[(&str, &str)]) -> Result<()> {
@@ -41,6 +42,26 @@ fn a_slot_named_twice_removes_a_slot_per_mention_8551() -> Result<()> {
                 "del(.a[3], .a[3], .a[3])",
                 "a:\n  - 1 # c1\n  - 2 # c2\n  - 3 # c3\nb: 5\n",
             ),
+        ],
+    )
+}
+
+/// yq deletes the nodes it matched last mention first, so the order the repeats are written in
+/// decides which slots go.
+#[test]
+fn the_mentions_are_applied_last_first_8551() -> Result<()> {
+    assert_rows(
+        SIX,
+        &[
+            (
+                "del(.a[1], .a[0], .a[1], .a[1])",
+                "a:\n  - 4 # c4\n  - 6 # c6\n",
+            ),
+            (
+                "del(.a[1], .a[1], .a[0], .a[1])",
+                "a:\n  - 3 # c3\n  - 6 # c6\n",
+            ),
+            ("del(.a[3], .a[1], .a[2], .a[0], .a[1])", "a:\n  - 6 # c6\n"),
         ],
     )
 }

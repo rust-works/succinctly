@@ -5353,10 +5353,10 @@ fn descend_index<'t>(targets: &[RelTarget<'t>], index: usize, len: usize) -> Vec
 /// before the run (#8551).
 ///
 /// yq removes a slot per *mention*, not per distinct slot, because it deletes the nodes it matched
-/// one by one at the index each node's key holds. A live node's key is its current index, which
-/// every earlier removal has renumbered, so naming it removes it. A node already removed keeps the
+/// one by one, last mention first, at the index each node's key holds. A live node's key is its
+/// current index, which every earlier removal has renumbered, so naming it removes it. A node already removed keeps the
 /// index it had when it went, and names whatever sits there now: `del(.a[0], .a[0])` removes the
-/// first two elements, `del(.a[1], .a[1], .a[0])` the first three. An index past the end removes
+/// first two elements, `del(.a[0], .a[1], .a[1])` the first three. An index past the end removes
 /// nothing. `mentions` are in evaluation order, already counted from the start.
 ///
 /// Mentions that name distinct slots are the set they name, whatever their order, so those return
@@ -5381,12 +5381,12 @@ where
         .collect()
 }
 
-/// [`effective_removals`]' walk: delete in mention order at each node's key. `gone` holds the
+/// [`effective_removals`]' walk: delete last mention first at each node's key. `gone` holds the
 /// slots removed so far, ascending, and `stale` the key each of them had when it went.
 fn removed_slots_by_key(mentions: &[usize]) -> Vec<usize> {
     let mut gone: Vec<usize> = Vec::new();
     let mut stale: HashMap<usize, usize> = HashMap::new();
-    for &mention in mentions {
+    for &mention in mentions.iter().rev() {
         let before = gone.partition_point(|g| *g < mention);
         let index = match gone.get(before) {
             Some(g) if *g == mention => stale[&mention],
