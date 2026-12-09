@@ -790,10 +790,13 @@ pub(super) struct Code {
 }
 
 /// A `|=` target that can raise only before its first path (#8248): constant field and index
-/// steps (`keys`), then at most one `.[]` (`each`: `Some(optional)`).
+/// steps (`keys`), then at most one `.[]` (`each`: `Some(optional)`), then, in a `|=` target
+/// only ([`update_chain`], #8358), more constant steps (`rest`), which each element's path ends
+/// with.
 pub(super) struct Chain {
     pub keys: Vec<OwnedValue>,
     pub each: Option<bool>,
+    pub rest: Vec<OwnedValue>,
 }
 
 /// A name in scope at compile time, with the function that owns its slot.
@@ -1880,12 +1883,25 @@ fn keys_of(f: &Expr) -> Expr {
 /// `map_values` and the `*_entries`), alone or collected, or a `reduce` over a path generator.
 /// The shipped evaluator over the node is the work the shipped route does, where the
 /// value promoted for the bridge was written out and indexed again (12-35% of `walk`'s and
-/// `[tostream]`'s run). A path generator alone and `del` keep the materialized document and the
-/// bridge: there the owned evaluator over the reindexed copy beat the shipped one over the
-/// document, and the machine's run was the faster one.
+/// `[tostream]`'s run). `del` keeps the materialized document and the bridge: there the owned
+/// evaluator over the reindexed copy beat the shipped one over the document, and the machine's
+/// run was the faster one. A collected path generator (`[paths]`) did too, by about 5% of its
+/// instructions, for 1.47x the shipped route's peak memory, the document's tree and its bridge
+/// text held beside the paths (#8358); it runs over the node.
 fn over_node(e: &Expr) -> bool {
     use Builtin as B;
     match e {
+        // A collected path generator (#8358): over the materialized root, the run held the
+        // document's tree and the bridge's text of it beside the paths, 1.47x the shipped
+        // route's peak memory. Over the node it is the shipped route's walk.
+        Expr::Array(inner)
+            if matches!(
+                strip(inner),
+                Expr::Builtin(B::Paths | B::PathsFilter(_) | B::LeafPaths)
+            ) =>
+        {
+            true
+        }
         Expr::Paren(inner) | Expr::Array(inner) => over_node(inner),
         // A sort or reverse chain ([`Compiler::chain_len`]): the shipped evaluator over the node
         // runs it whole, the stages after the head over its cursors, as the shipped route does.
@@ -2240,7 +2256,73 @@ fn static_chain(p: &Expr) -> Option<Chain> {
     if each.is_none() && !step(end, &mut keys) {
         return None;
     }
-    Some(Chain { keys, each })
+    Some(Chain {
+        keys,
+        each,
+        rest: Vec::new(),
+    })
+}
+
+/// The path target `p` of a `|=` as a [`Chain`] whose `.[]` may stand mid-chain (#8358):
+/// constant field and index steps, at most one `.[]` or `.[]?`, then more constant steps
+/// (`.users[].score`). [`static_chain`]'s targets, and these, which it declines.
+///
+/// The steps after the `.[]` can raise, once per element (`.score` of a number). jq's
+/// `_modify` generates the element's path lazily, so it raises as it generates that path, after
+/// the update of every earlier element, and before its own `getpath`. Here every path is
+/// taken at once without those steps' checks, and the fold's `getpath` of the element's path
+/// runs them, at the same point in the fold, with the same `jv_get` and so the same error: the
+/// element it reads is the input's own, since the earlier writes went to other elements (their
+/// paths differ at the `.[]`), and deletions wait for the end of the fold. A step that does not
+/// raise (`.score` of an object or `null`) answers the path jq's `path(f)` answers.
+fn update_chain(p: &Expr) -> Option<Chain> {
+    fn flatten<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+        match e {
+            Expr::Paren(inner) => flatten(inner, out),
+            Expr::Pipe(stages) => stages.iter().for_each(|stage| flatten(stage, out)),
+            other => out.push(other),
+        }
+    }
+    fn step(e: &Expr, keys: &mut Vec<OwnedValue>) -> bool {
+        match e {
+            Expr::Identity => true,
+            Expr::Field(k) => {
+                keys.push(string(k));
+                true
+            }
+            Expr::Index { idx, key: None } => {
+                keys.push(OwnedValue::Int(*idx));
+                true
+            }
+            _ => false,
+        }
+    }
+    if let Some(chain) = static_chain(p) {
+        return Some(chain);
+    }
+    let mut atoms = Vec::new();
+    flatten(p, &mut atoms);
+    let at = atoms
+        .iter()
+        .position(|e| matches!(e, Expr::Iterate | Expr::Optional(_)))?;
+    let each = match atoms[at] {
+        Expr::Iterate => false,
+        Expr::Optional(inner) if matches!(**inner, Expr::Iterate) => true,
+        _ => return None,
+    };
+    let mut keys = Vec::new();
+    if !atoms[..at].iter().all(|e| step(e, &mut keys)) {
+        return None;
+    }
+    let mut rest = Vec::new();
+    if !atoms[at + 1..].iter().all(|e| step(e, &mut rest)) {
+        return None;
+    }
+    Some(Chain {
+        keys,
+        each: Some(each),
+        rest,
+    })
 }
 
 /// A single static path chain or a comma of static path chains (e.g. `.a, .b`), for `del`/`pick`
@@ -4571,7 +4653,7 @@ impl<'e> Compiler<'_, 'e> {
         self.emit(Insn::Dup);
         self.emit(Insn::Store(value));
         self.emit(Insn::NewAcc(deleted));
-        let done = if let Some(chain) = static_chain(path) {
+        let done = if let Some(chain) = update_chain(path) {
             // Every path at once, by one instruction that takes the input with it, so the value
             // is the only holder of its container when the first write comes, and nothing tracks
             // a path or asks an identity.

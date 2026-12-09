@@ -5307,6 +5307,178 @@ fn an_update_compiles_in_place_8248() {
     assert!(update <= map + 16, "{update} steps against map's {map}");
 }
 
+/// #8358: a `|=` whose target has its `.[]` mid-chain (`.a[].b`) takes its paths from
+/// `ChainPaths` too ([`compile::update_chain`]), so the code tracks no path and asks no identity,
+/// and a run over a document does not promote it (7 MiB of a 1.6 MB users document, 1.27-1.38x
+/// the shipped route's peak memory). The steps after the `.[]` raise at the element's
+/// `getpath`, where jq's lazy `path(f)` raises them, after the earlier elements' updates: first,
+/// middle and last positions; a `null` element or a missing field is created; a `.b?` or a
+/// slice is no constant step and keeps the tracked fold. Each row is jq 1.7.1's answer
+/// (`/usr/bin/jq`, 1.7.1-apple).
+#[test]
+fn a_mid_chain_iterate_update_asks_no_identity_8358() {
+    const R: &str = "def r: if false then r else . end; ";
+    fn err(outputs: &[&str], error: &str) -> Answer {
+        Answer {
+            error: Some(error.to_string()),
+            ..ok(outputs)
+        }
+    }
+    let num_b = "Cannot index number with string \"b\"";
+    let rows: &[(&str, Answer, Option<bool>)] = &[
+        (
+            r#"{"a":[{"b":1},{"b":2}]} | .a[].b |= r + 1"#,
+            ok(&[r#"{"a":[{"b":2},{"b":3}]}"#]),
+            Some(true),
+        ),
+        (
+            r#"{"a":[{"b":1},{"b":2},{"b":3}]} | .a[].b |= (r | empty)"#,
+            ok(&[r#"{"a":[{},{},{}]}"#]),
+            Some(true),
+        ),
+        (
+            r#"{"a":[{"b":1},{"b":2},{"b":3}]} | .a[].b |= (r | select(. != 2))"#,
+            ok(&[r#"{"a":[{"b":1},{},{"b":3}]}"#]),
+            Some(true),
+        ),
+        (
+            r#"{"a":{"x":{"b":1},"y":{"b":2}}} | .a[].b |= (r | empty)"#,
+            ok(&[r#"{"a":{"x":{},"y":{}}}"#]),
+            Some(true),
+        ),
+        (
+            r#"{"a":[1,2,3,4,5]} | .a[] |= (r | select(. % 2 == 0))"#,
+            ok(&[r#"{"a":[2,4]}"#]),
+            Some(true),
+        ),
+        // The trailing step raises at the first, a middle and the last element.
+        (
+            r#"{"a":[5,{"b":1},{"b":2}]} | .a[].b |= r + 1"#,
+            err(&[], num_b),
+            Some(true),
+        ),
+        (
+            r#"{"a":[{"b":1},"s",{"b":2}]} | .a[].b |= r + 1"#,
+            err(&[], "Cannot index string with string \"b\""),
+            Some(true),
+        ),
+        (
+            r#"{"a":[{"b":1},{"b":2},7]} | .a[].b |= r + 1"#,
+            err(&[], num_b),
+            Some(true),
+        ),
+        // `f`'s own error at an earlier element comes first; the step's at a later one before
+        // `f` runs there.
+        (
+            r#"{"a":[{"b":1},{"b":2}]} | try (.a[].b |= (r | error("e"))) catch ."#,
+            ok(&[r#""e""#]),
+            Some(true),
+        ),
+        (
+            r#"{"a":[{"b":1},{"b":2}]} | try (.a[].b |= (r | error)) catch ."#,
+            ok(&["1"]),
+            Some(true),
+        ),
+        (
+            r#"{"a":[{"b":1},5,{"b":2}]} | try (.a[].b |= (r | if . == 1 then . else error("y") end)) catch ."#,
+            ok(&[r#""Cannot index number with string \"b\"""#]),
+            Some(true),
+        ),
+        // `.[]?` stops only the `.[]`'s own error.
+        (
+            r#"{"a":[{"b":1},7]} | .a[]?.b |= r + 1"#,
+            err(&[], num_b),
+            Some(true),
+        ),
+        (r#"{"a":5} | .a[]?.b |= r + 1"#, ok(&[r#"{"a":5}"#]), Some(true)),
+        // A `.b?` is no constant step: the tracked fold, as before.
+        (
+            r#"{"a":[{"b":1},7]} | .a[].b? |= r + 1"#,
+            ok(&[r#"{"a":[{"b":2},7]}"#]),
+            Some(false),
+        ),
+        (
+            r#"{"a":[null,{},{"c":2}]} | .a[].b |= (r | 1)"#,
+            ok(&[r#"{"a":[{"b":1},{"b":1},{"c":2,"b":1}]}"#]),
+            Some(true),
+        ),
+        (
+            r#"{"a":{"x":{"b":1},"y":null}} | .a[].b |= (r | 3)"#,
+            ok(&[r#"{"a":{"x":{"b":3},"y":{"b":3}}}"#]),
+            Some(true),
+        ),
+        (
+            r#"{"a":[{"b":1},{"b":2}]} | .a[].b |= (r | (., . + 10))"#,
+            ok(&[r#"{"a":[{"b":1},{"b":2}]}"#]),
+            Some(true),
+        ),
+        (
+            r#"{"a":[{"b":5}]} | .a[].b.c |= (r | 1)"#,
+            err(&[], "Cannot index number with string \"c\""),
+            Some(true),
+        ),
+        (
+            r#"{"a":[[1,2],[3]]} | .a[][0] |= (r | 9)"#,
+            ok(&[r#"{"a":[[9,2],[9]]}"#]),
+            Some(true),
+        ),
+        (
+            r#"{"a":[[1,2],[]]} | .a[][-1] |= (r | 9)"#,
+            err(&[], "Out of bounds negative array index"),
+            Some(true),
+        ),
+        (
+            r#"{"a":[[{"b":0}]]} | .a[0][].b |= (r | 1)"#,
+            ok(&[r#"{"a":[[{"b":1}]]}"#]),
+            Some(true),
+        ),
+        (
+            r#"{"a":[{"b":[1,2]}]} | .a[].b[1:] |= (r | 9)"#,
+            err(
+                &[],
+                "A slice of an array can only be assigned another array",
+            ),
+            Some(false),
+        ),
+        // A path form in `f` tracks again, and the document is promoted for it.
+        (
+            r#"{"a":[{"b":{"c":1}}]} | .a[].b |= (r | [path(..)])"#,
+            ok(&[r#"{"a":[{"b":[[],["c"]]}]}"#]),
+            None,
+        ),
+        // The arithmetic and alternative updates keep the prelude's fold.
+        (
+            r#"{"a":[{"b":1},{"b":2}]} | .a[].b += (r | 1)"#,
+            ok(&[r#"{"a":[{"b":2},{"b":3}]}"#]),
+            Some(false),
+        ),
+        (
+            r#"{"a":[{"b":1},5]} | .a[].b -= (r | 1)"#,
+            err(&[], num_b),
+            Some(false),
+        ),
+        (
+            r#"{"a":[{"b":null},{"b":false},{"b":3},null]} | .a[].b //= (r | 9)"#,
+            ok(&[r#"{"a":[{"b":9},{"b":9},{"b":3},{"b":9}]}"#]),
+            Some(false),
+        ),
+    ];
+    for (filter, want, chained) in rows {
+        let filter = format!("{R}{filter}");
+        assert_eq!(&machine(&filter), want, "{filter}");
+        let Some(chained) = *chained else {
+            assert!(path_code(&filter).2, "{filter} tracks `path(..)`");
+            continue;
+        };
+        let own = own_instructions(&filter);
+        assert_eq!(own.contains("ChainPaths"), chained, "{filter}: {own:?}");
+        if chained {
+            assert!(!own.contains("PathBegin"), "{filter}: {own:?}");
+            assert!(!path_code(&filter).2, "{filter} asks an identity");
+        }
+    }
+}
+
 /// A run asks a value's identity only where its code tracks a path, or one of its leaves runs a
 /// path form on `Interp::eval` (#8248): elsewhere the document is not promoted, and a native
 /// leaf's outputs are not either. Where it does, a native leaf's outputs are, so a static path

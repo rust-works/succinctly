@@ -3641,8 +3641,19 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 for key in &chain.keys {
                     value = self.it.jv_get(&value, key)?;
                 }
+                // An element's path ends with the steps after the `.[]` (#8358), which the fold's
+                // `getpath` checks as it reaches the element ([`compile::update_chain`]).
                 let path = |last: Option<OwnedValue>| {
-                    OwnedValue::Array(chain.keys.iter().cloned().chain(last).collect())
+                    let rest = last.is_some().then_some(chain.rest.iter().cloned());
+                    OwnedValue::Array(
+                        chain
+                            .keys
+                            .iter()
+                            .cloned()
+                            .chain(last)
+                            .chain(rest.into_iter().flatten())
+                            .collect(),
+                    )
                 };
                 let paths: Vec<OwnedValue> = match (chain.each, &value) {
                     (None, _) => vec![path(None)],
