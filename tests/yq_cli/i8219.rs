@@ -353,3 +353,27 @@ fn null_input_split_exp_is_no_match_8219() -> Result<()> {
     );
     Ok(())
 }
+
+/// `-p=json -e -i` over a bare JSON `null` document: literal slices (including `?` and parens)
+/// must still route through the cursor null-slice marker rather than `eval_owned_scalar_fast`,
+/// exiting 1 with `no matches found` and leaving the file untouched (#8219, #8598).
+#[test]
+fn json_null_slice_in_place_is_no_match_8219() -> Result<()> {
+    for expr in [".[0:]", ".[0:]?", "(.[0:])", ".[1:2]"] {
+        let got = run(
+            &["-p=json", "-e", "-i", expr, "f.json"],
+            &[("f.json", "null\n")],
+        )?;
+        assert_eq!(
+            (got.code, got.stdout.as_str(), got.stderr.as_str()),
+            (Some(1), "", NO_MATCH),
+            "{expr}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(got.dir.path().join("f.json"))?,
+            "null\n",
+            "{expr}"
+        );
+    }
+    Ok(())
+}

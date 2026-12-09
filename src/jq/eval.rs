@@ -45441,7 +45441,9 @@ pub fn eval_owned_scalar_fast<S: EvalSemantics>(
     expr: &Expr,
     input: &OwnedValue,
 ) -> Option<QueryResult<'static, Vec<u64>>> {
-    if matches!(input, OwnedValue::Array(_) | OwnedValue::Object(_)) {
+    if matches!(input, OwnedValue::Array(_) | OwnedValue::Object(_))
+        || (S::TAG == EvalTag::Yq && matches!(input, OwnedValue::Null) && yq_slice_marks_null())
+    {
         return None;
     }
     Some(match eval_owned_fast_path::<S>(expr, input, false)? {
@@ -93893,17 +93895,7 @@ pub(crate) fn eval_owned_fast_path<S: EvalSemantics>(
         }
         // #8598: optional or parenthesized field/index/slice (`$x[1]?`, `$x.a?`, `$x[1:2]?`,
         // `(.[1])?`) unwraps to the same direct read with `optional` folded in.
-        Expr::Optional(_) | Expr::Paren(_) => {
-            let (inner, saw_optional) = super::eval_generic::strip_parens_and_optional(expr);
-            if matches!(
-                inner,
-                Expr::Field(_) | Expr::Index { .. } | Expr::Slice { .. }
-            ) {
-                eval_owned_fast_path::<S>(inner, input, optional || saw_optional)
-            } else {
-                None
-            }
-        }
+        Expr::Optional(_) | Expr::Paren(_) => eval_owned_direct_read::<S>(expr, input, optional),
         // A string is handed back as it is, the same handle, as
         // `tostring_owned` does on the other routes (#3191) -- borrowed
         // here, so only a string is cloned, never a container to render.
@@ -93940,6 +93932,27 @@ pub(crate) fn eval_owned_fast_path<S: EvalSemantics>(
                 Err(_) if optional => Some(Ok(None)),
                 Err(e) => Some(Err(e)),
             }
+        }
+        _ => None,
+    }
+}
+
+/// Evaluate a single key, index or literal-slice read (`Expr::Field`, `Expr::Index`,
+/// `Expr::Slice`) directly against an owned value (#8588, #8598), returning `None` for any other
+/// shape. Enclosing `Expr::Paren` and `Expr::Optional` wrappers are peeled first, folding any `?`
+/// into `optional`.
+#[inline]
+pub(crate) fn eval_owned_direct_read<S: EvalSemantics>(
+    expr: &Expr,
+    input: &OwnedValue,
+    optional: bool,
+) -> Option<Result<Option<OwnedValue>, EvalError>> {
+    let (inner, saw_optional) = super::eval_generic::strip_parens_and_optional(expr);
+    let optional = optional || saw_optional;
+    match inner {
+        Expr::Field(_) | Expr::Index { .. } => eval_owned_navigation::<S>(inner, input, optional),
+        Expr::Slice { start, end, .. } => {
+            Some(slice_owned_value_read::<S>(input, *start, *end, optional))
         }
         _ => None,
     }
@@ -139263,10 +139276,10 @@ mod tests {
         }
     }
 
-    /// #6258: a literal-bound slice of an owned array or string is cut in place by
+    /// #6258, #8598: a literal-bound slice of an owned value is answered directly by
     /// `eval_owned_fast_path`, where it used to bridge (write the value out as JSON, index it, decode
-    /// the kept part). The bridge is the oracle: every bound shape over elements of each number
-    /// representation, nested containers, and strings, in both modes.
+    /// the kept part). The bridge is the oracle: every bound shape over arrays, strings, `null`,
+    /// numbers and objects, in both modes.
     #[test]
     fn a_literal_slice_of_an_owned_value_agrees_with_the_bridge_6258() {
         let numbers = || {
@@ -139328,15 +139341,8 @@ mod tests {
                                 )),
                             )
                         };
-                        // A target the fast path declines keeps the bridge, which is what it is
-                        // compared with.
-                        let Some(direct) = direct else {
-                            assert!(
-                                !matches!(input, OwnedValue::Array(_) | OwnedValue::String(_)),
-                                "{mode:?}: {source} on {input:?} must be answered"
-                            );
-                            continue;
-                        };
+                        // #8598: every target kind is answered directly by `slice_owned_value_read`.
+                        let direct = direct.expect("eval_owned_fast_path must answer Expr::Slice");
                         let direct = match direct {
                             Ok(Some(value)) => (vec![value.to_json()], "ok".to_string()),
                             Ok(None) => (Vec::new(), "ok".to_string()),
@@ -139380,6 +139386,9 @@ mod tests {
             OwnedValue::Bool(true),
         ];
         let sources = [
+            "(.[1])",
+            "(.a)",
+            "(.[1:2])",
             ".[1]?",
             ".[-1]?",
             ".[-5]?",
@@ -139414,9 +139423,7 @@ mod tests {
                                 )),
                             )
                         };
-                        let direct = direct.unwrap_or_else(|| {
-                            panic!("{mode:?} optional={optional}: {source} on {input:?} must be answered")
-                        });
+                        let direct = direct.expect("eval_owned_fast_path must answer");
                         let direct = match direct {
                             Ok(Some(value)) => (vec![value.to_json()], "ok".to_string()),
                             Ok(None) => (Vec::new(), "ok".to_string()),

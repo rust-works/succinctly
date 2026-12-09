@@ -7678,20 +7678,12 @@ fn eval_on_owned_over<S: EvalSemantics, V: DocumentValue>(
     // allocates a fresh string as `jv_string_sized` does). Where the round trip below wrote the
     // whole bound value out and indexed it again for every read, making `. as $x | [.[] | $x[1]]`,
     // `$x[1]?` and `$x[1:2]` quadratic on the call machine.
-    let (inner, saw_optional) = strip_parens_and_optional(expr);
-    if matches!(
-        inner,
-        Expr::Field(_) | Expr::Index { .. } | Expr::Slice { .. }
-    ) {
-        if let Some(result) =
-            crate::jq::eval::eval_owned_fast_path::<S>(inner, &owned, optional || saw_optional)
-        {
-            return match result {
-                Ok(Some(value)) => GenericResult::Owned(value),
-                Ok(None) => GenericResult::None,
-                Err(error) => GenericResult::Error(error),
-            };
-        }
+    if let Some(result) = crate::jq::eval::eval_owned_direct_read::<S>(expr, &owned, optional) {
+        return match result {
+            Ok(Some(value)) => GenericResult::Owned(value),
+            Ok(None) => GenericResult::None,
+            Err(error) => GenericResult::Error(error),
+        };
     }
     if !embed_table_active()
         && ((!S::REINDEX_BRIDGE_KEEPS_IDENTITY && dom_roots::active())
