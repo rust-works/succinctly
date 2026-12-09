@@ -16749,6 +16749,9 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     }
     let mut eval_all_pregathered: Option<(Vec<GatheredSource>, Option<i32>)> = None;
     let mut eval_all_results: Option<Vec<OwnedValue>> = None;
+    // #8506: how many documents the list route read, so its printer knows whether a `---` can mark a
+    // change of document.
+    let mut eval_all_document_count: Option<usize> = None;
     let mut eval_all_per_document = false;
     // #8234: a lone write whose right side is no literal answers each document on its own where
     // yq reads that right side in none of them (the documents are checked once read, below).
@@ -16777,6 +16780,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         )?;
         if gathered.1.is_none() {
             let all_docs = eval_all_documents(&gathered.0, args.document)?;
+            eval_all_document_count = Some(all_docs.len());
             if all_docs.len() > 1 {
                 if let Some(several) = several_documents_program.take() {
                     program = several;
@@ -18072,6 +18076,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             Some(results) => results,
             None => {
                 let all_docs = eval_all_documents(&input_sources, args.document)?;
+                eval_all_document_count = Some(all_docs.len());
                 if all_docs.len() > 1 {
                     if let Some(several) = several_documents_program.take() {
                         program = several;
@@ -18128,11 +18133,22 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         })
         .flatten();
         let mut split_doc_state = SplitDocState::new(has_split_doc);
+        // #8506: yq prints `---` between two results when the document they come from changes, not
+        // between any two results. An owned result does not say which document it came from, so a
+        // run over at most one document, where no result can change it, prints none (`.a | .[] | . + 1`
+        // over `a: [1, 2]` is `2` / `3`). Over several documents the separator stays between every pair
+        // of results.
+        let several_documents = results.len() > 1
+            && !has_split_doc
+            && match eval_all_document_count {
+                Some(count) => count,
+                None => eval_all_documents(&input_sources, args.document)?.len(),
+            } > 1;
         for (i, result) in results.iter().enumerate() {
             let wants_doc_separator = !has_split_doc
                 && output_config.output_format == OutputFormat::Yaml
                 && !output_config.no_doc
-                && results.len() > 1;
+                && several_documents;
             let mut doc_streamed = i > 0;
             let separator = if has_split_doc {
                 // The filter explicitly marks its outputs as separate
