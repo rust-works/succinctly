@@ -1925,7 +1925,6 @@ impl LeafView<'_> {
     }
 }
 
-/// `..` over a value, one node at a time after the value itself (#7946's review): jq's
 /// Open `.[]` / `.[]?` level in a lazy [`ChainWalk`] (#8358).
 struct ChainFrame {
     /// Index in `Chain::steps` of the [`ChainStep::Each`] that opened this frame.
@@ -1990,6 +1989,7 @@ impl ChainWalk {
                 (OwnedValue::Array(items), OwnedValue::Int(_)) => {
                     array_index(items.len(), key).map_or(&NULL, |i| &items[i])
                 }
+                // patchcov: coverage tolerate-line reason="unreachable: resume_frame only navigates prefixes of existing containers"
                 _ => &NULL,
             };
         }
@@ -2021,45 +2021,27 @@ impl ChainWalk {
     }
 
     fn resume_frame<'a>(&mut self, root: &'a OwnedValue) -> Option<(usize, &'a OwnedValue)> {
-        while let Some(frame) = self.frames.last_mut() {
-            let next_key = match &mut frame.keys {
-                ChainKeys::Array { next, len } => {
-                    if *next < *len {
-                        let i = *next;
-                        *next += 1;
-                        Some(OwnedValue::Int(i as i64))
-                    } else {
-                        None
-                    }
-                }
-                ChainKeys::Object { keys, next } => {
-                    if *next < keys.len() {
-                        let k = core::mem::replace(&mut keys[*next], OwnedValue::Null);
-                        *next += 1;
-                        Some(k)
-                    } else {
-                        None
-                    }
-                }
-            };
-            if let Some(key) = next_key {
-                let step = frame.step + 1;
-                let path_len = frame.path_len;
-                let exhausted = match &frame.keys {
-                    ChainKeys::Array { next, len } => *next >= *len,
-                    ChainKeys::Object { keys, next } => *next >= keys.len(),
-                };
-                if exhausted {
-                    self.frames.pop();
-                }
-                self.path.truncate(path_len);
-                self.path.push(key);
-                let cur = Self::navigate_prefix(root, &self.path);
-                return Some((step, cur));
+        let frame = self.frames.last_mut()?;
+        let (key, exhausted) = match &mut frame.keys {
+            ChainKeys::Array { next, len } => {
+                let i = *next;
+                *next += 1;
+                (OwnedValue::Int(i as i64), *next >= *len)
             }
+            ChainKeys::Object { keys, next } => {
+                let k = core::mem::replace(&mut keys[*next], OwnedValue::Null);
+                *next += 1;
+                (k, *next >= keys.len())
+            }
+        };
+        let step = frame.step + 1;
+        let path_len = frame.path_len;
+        if exhausted {
             self.frames.pop();
         }
-        None
+        self.path.truncate(path_len);
+        self.path.push(key);
+        Some((step, Self::navigate_prefix(root, &self.path)))
     }
 
     /// Advance to the next path (and leaf value when `want_leaf` is true).
@@ -2073,10 +2055,9 @@ impl ChainWalk {
         let (mut step_idx, mut cur) = if !self.started {
             self.started = true;
             (0usize, root)
-        } else if let Some(resumed) = self.resume_frame(root) {
-            resumed
         } else {
-            return Ok(None);
+            self.resume_frame(root)
+                .expect("Kind::Chain is only forked when frames is non-empty")
         };
         loop {
             if step_idx == steps.len() {
@@ -2084,22 +2065,12 @@ impl ChainWalk {
                 let leaf = want_leaf.then(|| cur.clone());
                 return Ok(Some((path, leaf)));
             }
-            match &steps[step_idx] {
+            let Some(next) = (match &steps[step_idx] {
                 ChainStep::Key { key, optional } => {
-                    match Self::lookup_key(it, cur, key, *optional)? {
-                        Some(next_cur) => {
-                            self.path.push(key.clone());
-                            cur = next_cur;
-                            step_idx += 1;
-                        }
-                        None => match self.resume_frame(root) {
-                            Some((s, c)) => {
-                                step_idx = s;
-                                cur = c;
-                            }
-                            None => return Ok(None),
-                        },
-                    }
+                    Self::lookup_key(it, cur, key, *optional)?.map(|next_cur| {
+                        self.path.push(key.clone());
+                        (step_idx + 1, next_cur)
+                    })
                 }
                 ChainStep::Each { optional } => match cur {
                     OwnedValue::Array(items) if !items.is_empty() => {
@@ -2113,8 +2084,7 @@ impl ChainWalk {
                                 keys: ChainKeys::Array { next: 1, len },
                             });
                         }
-                        cur = &items[0];
-                        step_idx += 1;
+                        Some((step_idx + 1, &items[0]))
                     }
                     OwnedValue::Object(map) if !map.is_empty() => {
                         let path_len = self.path.len();
@@ -2132,23 +2102,10 @@ impl ChainWalk {
                                 },
                             });
                         }
-                        cur = first_val;
-                        step_idx += 1;
+                        Some((step_idx + 1, first_val))
                     }
-                    OwnedValue::Array(_) | OwnedValue::Object(_) => match self.resume_frame(root) {
-                        Some((s, c)) => {
-                            step_idx = s;
-                            cur = c;
-                        }
-                        None => return Ok(None),
-                    },
-                    _ if *optional => match self.resume_frame(root) {
-                        Some((s, c)) => {
-                            step_idx = s;
-                            cur = c;
-                        }
-                        None => return Ok(None),
-                    },
+                    OwnedValue::Array(_) | OwnedValue::Object(_) => None,
+                    _ if *optional => None,
                     _ => {
                         return Err(
                             match it.each(cur.clone(), Reg::top(), false, &mut |_, _| Ok(())) {
@@ -2159,11 +2116,22 @@ impl ChainWalk {
                         );
                     }
                 },
-            }
+            }) else {
+                match self.resume_frame(root) {
+                    Some((s, c)) => {
+                        step_idx = s;
+                        cur = c;
+                        continue;
+                    }
+                    None => return Ok(None),
+                }
+            };
+            (step_idx, cur) = next;
         }
     }
 }
 
+/// `..` over a value, one node at a time after the value itself (#7946's review): jq's
 /// `recurse(.[]?)`, every node below the input in pre-order, each container's elements in the
 /// order `EACH` visits them ([`element`]), so what it hands out is what the prelude's walk handed
 /// out, the same handles. It holds the containers it has entered, so a consumer that stops early
