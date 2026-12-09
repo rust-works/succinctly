@@ -18140,10 +18140,8 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         // of results.
         let several_documents = results.len() > 1
             && !has_split_doc
-            && match eval_all_document_count {
-                Some(count) => count,
-                None => eval_all_documents(&input_sources, args.document)?.len(),
-            } > 1;
+            // Both routes to here count the documents they read; none counted keeps the separator.
+            && eval_all_document_count.map_or(true, |count| count > 1);
         for (i, result) in results.iter().enumerate() {
             let wants_doc_separator = !has_split_doc
                 && output_config.output_format == OutputFormat::Yaml
