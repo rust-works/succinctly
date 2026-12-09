@@ -187,6 +187,12 @@ pub(super) enum Insn {
     /// errors jq's `INDEX` and `EACH` ones, raised before any path is answered (#8248). The
     /// array is iterated, never collected, so it is not charged to the collected bound (#8241).
     ChainPaths(u32),
+    /// `path(t)` of a `|=` target `t` ([`update_chain`]) as a generator: `[in] -> [path]`, one
+    /// path per element, made as the fold reaches the element and dropped after it, as jq's
+    /// `reduce path(t) as $p` makes them (#8358's review). It keeps the elements' indices or the
+    /// object's keys, never the container, and moves its input out of the block the fold's fork
+    /// point protects, so the value being written is the only holder of its container.
+    ChainEach(u32),
     /// `CALL_BUILTIN` of `getpath` outside a tracked path: `[path, in] -> [in's value at path]`,
     /// `null` where the path runs out of the value (#8248, [`Compiler::modify`]).
     GetPath,
@@ -294,6 +300,7 @@ impl Insn {
             | Self::SetPath
             | Self::GetPath
             | Self::ChainPaths(_)
+            | Self::ChainEach(_)
             | Self::MatchImpl
             | Self::Hook(_)
             | Self::Call { .. }
@@ -362,6 +369,7 @@ pub(super) fn insn_name(insn: &Insn) -> &'static str {
         Insn::SetPath => "SetPath",
         Insn::GetPath => "GetPath",
         Insn::ChainPaths(_) => "ChainPaths",
+        Insn::ChainEach(_) => "ChainEach",
         Insn::MatchImpl => "MatchImpl",
         Insn::Hook(_) => "Hook",
         Insn::Call { .. } => "Call",
@@ -2269,12 +2277,13 @@ fn static_chain(p: &Expr) -> Option<Chain> {
 ///
 /// The steps after the `.[]` can raise, once per element (`.score` of a number). jq's
 /// `_modify` generates the element's path lazily, so it raises as it generates that path, after
-/// the update of every earlier element, and before its own `getpath`. Here every path is
-/// taken at once without those steps' checks, and the fold's `getpath` of the element's path
-/// runs them, at the same point in the fold, with the same `jv_get` and so the same error: the
-/// element it reads is the input's own, since the earlier writes went to other elements (their
-/// paths differ at the `.[]`), and deletions wait for the end of the fold. A step that does not
-/// raise (`.score` of an object or `null`) answers the path jq's `path(f)` answers.
+/// the update of every earlier element, and before its own `getpath`. Here
+/// [`Insn::ChainEach`] makes each element's path from the input's indices or keys, without
+/// those steps' checks, and the fold's `getpath` of the element's path runs them, at the same
+/// point in the fold, with the same `jv_get` and so the same error: the element it reads is the
+/// input's own, since the earlier writes went to other elements (their paths differ at the
+/// `.[]`), and deletions wait for the end of the fold. A step that does not raise (`.score` of
+/// an object or `null`) answers the path jq's `path(f)` answers.
 fn update_chain(p: &Expr) -> Option<Chain> {
     fn flatten<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
         match e {
@@ -4654,14 +4663,15 @@ impl<'e> Compiler<'_, 'e> {
         self.emit(Insn::Store(value));
         self.emit(Insn::NewAcc(deleted));
         let done = if let Some(chain) = update_chain(path) {
-            // Every path at once, by one instruction that takes the input with it, so the value
-            // is the only holder of its container when the first write comes, and nothing tracks
-            // a path or asks an identity.
+            // The paths one at a time, by one instruction that moves the input out, so the value
+            // is the only holder of its container when the first write comes, nothing tracks a
+            // path or asks an identity, and no path outlives its element's step (#8358's review:
+            // the list of every path cost 60-120 B an element, 1.40x the tracked fold's peak on
+            // `.[][0] |= f` over a million one-element arrays).
             self.code.chains.push(chain);
             let k = u32::try_from(self.code.chains.len() - 1).map_err(|_| "too many chains")?;
-            self.emit(Insn::ChainPaths(k));
             let done = self.emit(Insn::Fork(0));
-            self.emit(Insn::Each(false));
+            self.emit(Insn::ChainEach(k));
             self.emit(Insn::Dup);
             self.emit(Insn::Store(at));
             done

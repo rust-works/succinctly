@@ -1178,6 +1178,12 @@ enum Kind<V = OwnedValue> {
         members: alloc::vec::IntoIter<usize>,
         resume: usize,
     },
+    /// [`Insn::ChainEach`]: the next element's index or key, its path made when resumed.
+    ChainEach {
+        chain: u32,
+        source: ChainSource,
+        resume: usize,
+    },
     /// `RANGE`: the next number, and how many it has produced.
     Range {
         cur: f64,
@@ -1449,6 +1455,52 @@ fn range_by_start(value: OwnedValue) -> OwnedValue {
             OwnedValue::Int(i)
         }
         other => other,
+    }
+}
+
+/// The path of a [`compile::Chain`]'s element `last` (none: the chain has no `.[]`): its
+/// constant steps, the element's index or key, then the steps after the `.[]` (#8358), which the
+/// fold's `getpath` checks as it reaches the element ([`compile::update_chain`]). Collected with
+/// an exact size, so the array holds no spare slot (#8358's review: one path of `.a[]` took four
+/// slots, +13% peak on a million elements).
+fn chain_path(chain: &compile::Chain, last: Option<OwnedValue>) -> OwnedValue {
+    let rest: &[OwnedValue] = if last.is_some() { &chain.rest } else { &[] };
+    OwnedValue::Array(
+        chain
+            .keys
+            .iter()
+            .cloned()
+            .chain(last)
+            .chain(rest.iter().cloned())
+            .collect(),
+    )
+}
+
+/// What [`Insn::ChainEach`] keeps of the container it iterates: an array's length, or an
+/// object's keys in their stored order, never the container itself.
+enum ChainSource {
+    Indices { next: usize, len: usize },
+    Keys(alloc::vec::IntoIter<OwnedValue>),
+}
+
+impl ChainSource {
+    /// The next element's index or key.
+    fn next(&mut self) -> Option<OwnedValue> {
+        match self {
+            Self::Indices { next, len } => (*next < *len).then(|| {
+                *next += 1;
+                OwnedValue::Int((*next - 1) as i64)
+            }),
+            Self::Keys(keys) => keys.next(),
+        }
+    }
+
+    /// Whether every element has been handed out.
+    fn is_done(&self) -> bool {
+        match self {
+            Self::Indices { next, len } => next >= len,
+            Self::Keys(keys) => keys.len() == 0,
+        }
     }
 }
 
@@ -3641,20 +3693,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 for key in &chain.keys {
                     value = self.it.jv_get(&value, key)?;
                 }
-                // An element's path ends with the steps after the `.[]` (#8358), which the fold's
-                // `getpath` checks as it reaches the element ([`compile::update_chain`]).
-                let path = |last: Option<OwnedValue>| {
-                    let rest = last.is_some().then_some(chain.rest.iter().cloned());
-                    OwnedValue::Array(
-                        chain
-                            .keys
-                            .iter()
-                            .cloned()
-                            .chain(last)
-                            .chain(rest.into_iter().flatten())
-                            .collect(),
-                    )
-                };
+                let path = |last: Option<OwnedValue>| chain_path(chain, last);
                 let paths: Vec<OwnedValue> = match (chain.each, &value) {
                     (None, _) => vec![path(None)],
                     (Some(_), OwnedValue::Object(map)) => map
@@ -3675,6 +3714,54 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                     }
                 };
                 self.push_owned(OwnedValue::Array(paths.into_iter().collect()))?;
+            }
+            Insn::ChainEach(k) => {
+                let code = self.code;
+                let chain = &code.chains[*k as usize];
+                // Moved out of the block the fold's fork point protects, where a copy would share
+                // the container the fold writes (a path form: the value is owned, as above).
+                let v = self.data.pop_n();
+                let mut value = self.promote(v)?;
+                for key in &chain.keys {
+                    value = self.it.jv_get(&value, key)?;
+                }
+                let mut source = match (chain.each, &value) {
+                    (None, _) => {
+                        self.push_owned(chain_path(chain, None))?;
+                        return Ok(Flow::Next(pc + 1));
+                    }
+                    (Some(_), OwnedValue::Object(map)) => ChainSource::Keys(
+                        map.iter_stored()
+                            .map(|(key, _)| object_key(key))
+                            .collect::<Vec<_>>()
+                            .into_iter(),
+                    ),
+                    (Some(_), OwnedValue::Array(items)) => ChainSource::Indices {
+                        next: 0,
+                        len: items.len(),
+                    },
+                    (Some(true), _) => return Ok(Flow::Back),
+                    (Some(false), _) => {
+                        return Err(
+                            match self.it.each(value, Reg::top(), false, &mut |_, _| Ok(())) {
+                                Err(raise) => raise,
+                                Ok(()) => unsupported("iterate answered"),
+                            },
+                        );
+                    }
+                };
+                drop(value);
+                let Some(first) = source.next() else {
+                    return Ok(Flow::Back);
+                };
+                if !source.is_done() {
+                    self.fork(Kind::ChainEach {
+                        chain: *k,
+                        source,
+                        resume: pc + 1,
+                    })?;
+                }
+                self.push_owned(chain_path(chain, Some(first)))?;
             }
             // Only `Compiler::modify` emits it, where no path is tracked.
             Insn::GetPath => {
@@ -4982,6 +5069,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                     Kind::Each { .. }
                     | Kind::EachNode { .. }
                     | Kind::EachMembers { .. }
+                    | Kind::ChainEach { .. }
                     | Kind::Range { .. }
                     | Kind::Inputs(_)
                     | Kind::Values { .. }
@@ -5332,6 +5420,27 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                                 Ok(()) => return Ok(Some(resume)),
                                 Err(raise) => err = Some(raise),
                             }
+                        }
+                    }
+                }
+                Kind::ChainEach {
+                    chain,
+                    mut source,
+                    resume,
+                } => {
+                    if err.is_none() {
+                        if let Some(last) = source.next() {
+                            let code = self.code;
+                            let path = chain_path(&code.chains[chain as usize], Some(last));
+                            if !source.is_done() {
+                                self.fork(Kind::ChainEach {
+                                    chain,
+                                    source,
+                                    resume,
+                                })?;
+                            }
+                            self.push_owned(path)?;
+                            return Ok(Some(resume));
                         }
                     }
                 }

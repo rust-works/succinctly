@@ -10,7 +10,7 @@ use alloc::collections::BTreeSet;
 use proptest::prelude::*;
 
 /// Every instruction, by [`compile::insn_name`].
-const INSTRUCTIONS: [&str; 59] = [
+const INSTRUCTIONS: [&str; 60] = [
     "Dup",
     "DupN",
     "Pop",
@@ -63,6 +63,7 @@ const INSTRUCTIONS: [&str; 59] = [
     "SetPath",
     "GetPath",
     "ChainPaths",
+    "ChainEach",
     "MatchImpl",
     "Hook",
     "Call",
@@ -125,8 +126,8 @@ const INSTRUCTION_ROWS: &[(&str, &[&str])] = &[
             r#"[{"a":[2,"x",null]}]"#,
         ],
     ),
-    // `|=` compiled in place (#8248): `ChainPaths` takes a static chain's paths, `GetPath` reads
-    // each path's value.
+    // `|=` compiled in place (#8248): `ChainEach` makes a chain's paths one at a time (#8358),
+    // `GetPath` reads each path's value.
     (
         r#"def r($n): if $n <= 0 then . else r($n - 1) end; {"a":[1,2]} | .a[] |= r(1) + 1"#,
         &[r#"{"a":[2,3]}"#],
@@ -497,6 +498,25 @@ fn every_instruction_runs_as_jq_7977() {
             "{filter}"
         );
     }
+    // `ChainPaths`, the static chains' paths at once, compiles only for the re-index bridge's
+    // shared-value run (`del`, `pick` and `=` there, #8391). jq 1.7.1's answer.
+    with_prelude(|prelude| {
+        let it = Interp::new(prelude);
+        let filter = r#"{"a":[1,2],"b":{"c":3}} | [del(.a[]), pick(.b.c), (.a[] = 9)]"#;
+        let code = compile::compile_for_value(&it, &program(filter), &[]).expect("compiles");
+        let mut out = Vec::new();
+        Vm::new(&it, &code, SHIPPED)
+            .exec(OwnedValue::Null, &mut |v| {
+                out.push(v.to_json());
+                true
+            })
+            .expect("runs");
+        assert_eq!(
+            out,
+            [r#"[{"a":[],"b":{"c":3}},{"b":{"c":3}},{"a":[9,9],"b":{"c":3}}]"#],
+            "{filter}"
+        );
+    });
     // `INSTRUCTIONS` is every name `compile::insn_name` can return, read from its own source:
     // a variant named there and missing here fails, as one missing from both cannot compile.
     let source = include_str!("compile.rs");
@@ -5308,7 +5328,7 @@ fn an_update_compiles_in_place_8248() {
 }
 
 /// #8358: a `|=` whose target has its `.[]` mid-chain (`.a[].b`) takes its paths from
-/// `ChainPaths` too ([`compile::update_chain`]), so the code tracks no path and asks no identity,
+/// `ChainEach` too ([`compile::update_chain`]), so the code tracks no path and asks no identity,
 /// and a run over a document does not promote it (7 MiB of a 1.6 MB users document, 1.27-1.38x
 /// the shipped route's peak memory). The steps after the `.[]` raise at the element's
 /// `getpath`, where jq's lazy `path(f)` raises them, after the earlier elements' updates: first,
@@ -5329,6 +5349,33 @@ fn a_mid_chain_iterate_update_asks_no_identity_8358() {
         (
             r#"{"a":[{"b":1},{"b":2}]} | .a[].b |= r + 1"#,
             ok(&[r#"{"a":[{"b":2},{"b":3}]}"#]),
+            Some(true),
+        ),
+        // The paths are made one at a time from the input (#8358's review), which every other
+        // holder of the input still sees whole: a later branch, a caught error's, a variable.
+        (
+            r#"{"a":[{"b":1},{"b":2}]} | [(.a[].b |= r + 1), .]"#,
+            ok(&[r#"[{"a":[{"b":2},{"b":3}]},{"a":[{"b":1},{"b":2}]}]"#]),
+            Some(true),
+        ),
+        (
+            r#"{"a":[{"b":1},{"b":2}]} | [(try (.a[].b |= (r | error("x"))) catch .), .]"#,
+            ok(&[r#"["x",{"a":[{"b":1},{"b":2}]}]"#]),
+            Some(true),
+        ),
+        (
+            r#"{"a":[{"b":1},{"b":2}]} | [.a[].b |= (r | (., . * 10))], .a"#,
+            ok(&[r#"[{"a":[{"b":1},{"b":2}]}]"#, r#"[{"b":1},{"b":2}]"#]),
+            Some(true),
+        ),
+        (
+            r#"{"a":{"x":{"b":1},"y":{"b":2}}} | [(.a[].b |= (r | empty)), .]"#,
+            ok(&[r#"[{"a":{"x":{},"y":{}}},{"a":{"x":{"b":1},"y":{"b":2}}}]"#]),
+            Some(true),
+        ),
+        (
+            r#"{"a":[{"b":1}]} | .a as $x | (.a[].b |= r + 1) | [., $x]"#,
+            ok(&[r#"[{"a":[{"b":2}]},[{"b":1}]]"#]),
             Some(true),
         ),
         (
@@ -5482,7 +5529,7 @@ fn a_mid_chain_iterate_update_asks_no_identity_8358() {
             continue;
         };
         let own = own_instructions(&filter);
-        assert_eq!(own.contains("ChainPaths"), chained, "{filter}: {own:?}");
+        assert_eq!(own.contains("ChainEach"), chained, "{filter}: {own:?}");
         if chained {
             assert!(!own.contains("PathBegin"), "{filter}: {own:?}");
             assert!(!path_code(&filter).2, "{filter} asks an identity");
@@ -5514,7 +5561,7 @@ fn a_run_asks_identities_only_where_a_path_is_tracked_8248() {
             true,
         ),
         (
-            // A static chain's `|=`, in place: its paths come from `ChainPaths`, which asks no
+            // A static chain's `|=`, in place: its paths come from `ChainEach`, which asks no
             // identity.
             r#"{"a":"x"} | walk(.) | .a |= r + "y""#,
             &[r#"{"a":"xy"}"#],
