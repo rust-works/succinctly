@@ -40859,18 +40859,17 @@ impl<'p> RestTail<'p> {
     /// when available (#8394).
     #[inline]
     pub(crate) fn first_call_head_settles(self, jq: bool) -> bool {
-        let Some(first) = self.stages.first() else {
-            return false;
-        };
-        if !crate::jq::tail_call::could_hold_call(first) {
-            return false;
-        }
-        if let Some(owner) = self.owner {
-            if !pipe_holds_call_on_spine(owner) {
+        self.stages.first().is_some_and(|first| {
+            if !crate::jq::tail_call::could_hold_call(first) {
                 return false;
             }
-        }
-        crate::jq::tail_call::call_head_settles(first, jq)
+            if let Some(owner) = self.owner {
+                if !pipe_holds_call_on_spine(owner) {
+                    return false;
+                }
+            }
+            crate::jq::tail_call::call_head_settles(first, jq)
+        })
     }
 
     /// The tail after its first stage.

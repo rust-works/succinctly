@@ -18305,7 +18305,7 @@ fn object_chain_rest<S: EvalSemantics, V: DocumentValue>(
     let Some(handoff) = handoff else {
         return collected_rest::<S, V>(answered, RestTail::unowned(&chain), optional);
     };
-    if !chain.iter().any(stage_streams_past_lazy::<S>) {
+    if !rest_streams::<S>(RestTail::unowned(&chain)) {
         return fold_pipe_stages::<S, V>(answered, &chain, optional);
     }
     *handoff = Handoff::Rest(HandoffRest::Owned(chain));

@@ -2183,12 +2183,13 @@ impl PipeFlags {
         answer
     }
 
-    /// Copies every settled `false` among the inheritable flags into `target`.
+    /// Copies every settled `false` among the inheritable flags into a fresh `target`.
     #[inline(always)]
     fn inherit_false_into(&self, target: &Self) {
+        debug_assert_eq!(target.0.get(), 0);
         let bits = self.0.get();
         let settled_false = (bits & Self::INHERITABLE_KNOWN_MASK) & !(bits >> 1);
-        target.0.set(target.0.get() | settled_false);
+        target.0.set(settled_false);
     }
 }
 
