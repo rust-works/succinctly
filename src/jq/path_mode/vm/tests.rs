@@ -9322,3 +9322,66 @@ fn static_chain_compound_assign_skips_identities_and_matches_jq_8572() {
         assert_eq!(out, vec![expected], "{stage}");
     }
 }
+
+/// [`touch_pages`] touches one byte per page across the slice, including the trailing byte when
+/// `bytes - 1` does not land on a page stride, skips sub-page / empty / ZST slices, and is sound
+/// on enums with padding or inactive variant bytes such as [`OwnedValue`] (#8567).
+#[test]
+fn touch_pages_covers_every_page_boundary_8567() {
+    assert_eq!(touch_pages::<u8>(&[], 64), 0);
+    assert_eq!(touch_pages::<()>(&[(); 1024], 64), 0);
+    assert_eq!(touch_pages(&[0u8; 63], 64), 0);
+
+    // Exact page size (64 bytes): offset 0 and last byte 63 (covers an unaligned slice straddling
+    // two pages).
+    assert_eq!(touch_pages(&[1u8; 64], 64), 2);
+    // `bytes - 1 == 64`, a multiple of `page_size`: loop hits 0 and 64, trailing check skipped.
+    assert_eq!(touch_pages(&[1u8; 65], 64), 2);
+    // Multiple pages with and without trailing remainder.
+    assert_eq!(touch_pages(&[2u8; 128], 64), 3);
+    assert_eq!(touch_pages(&[2u8; 129], 64), 3);
+    assert_eq!(touch_pages(&[2u8; 199], 64), 5);
+
+    // Sound on padded / enum values (`OwnedValue::Null` has inactive payload bytes) at the real
+    // Apple page size.
+    let per_page = APPLE_PAGE_SIZE / core::mem::size_of::<OwnedValue>() + 1;
+    let vals: Vec<OwnedValue> = (0..per_page * 3)
+        .map(|i| {
+            if i % 2 == 0 {
+                OwnedValue::Null
+            } else {
+                OwnedValue::Int(i as i64)
+            }
+        })
+        .collect();
+    assert!(touch_pages(&vals, APPLE_PAGE_SIZE) >= 3);
+}
+
+/// [`move_to_capacity`] grows vectors across multiple Apple-page boundaries while preserving all
+/// elements, both when extending in place and when sibling allocations force relocation (#8567).
+#[test]
+fn move_to_capacity_preserves_elements_across_large_growths_8567() {
+    let mut a: Vec<OwnedValue> = Vec::new();
+    let mut b: Vec<OwnedValue> = Vec::new();
+    let target = (APPLE_PAGE_SIZE / core::mem::size_of::<OwnedValue>()) * 16 + 7;
+    for i in 0..target {
+        if a.len() == a.capacity() {
+            let want = a.capacity().saturating_mul(2).max(4);
+            assert_eq!(move_to_capacity(&mut a, want), Ok(()));
+            assert!(a.capacity() >= want);
+        }
+        a.push(OwnedValue::Int(i as i64));
+        if b.len() == b.capacity() {
+            let want = b.capacity().saturating_mul(2).max(4);
+            assert_eq!(move_to_capacity(&mut b, want), Ok(()));
+            assert!(b.capacity() >= want);
+        }
+        b.push(OwnedValue::Int(-(i as i64)));
+    }
+    assert_eq!(a.len(), target);
+    assert_eq!(b.len(), target);
+    for i in 0..target {
+        assert_eq!(a[i], OwnedValue::Int(i as i64));
+        assert_eq!(b[i], OwnedValue::Int(-(i as i64)));
+    }
+}
