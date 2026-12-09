@@ -49136,7 +49136,7 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                     .or_else(|| {
                         value
                             .is_number()
-                            .then(|| to_owned::<S, _>(&value).ok())
+                            .then(|| to_owned::<S, _>(&value).ok()) // STYLE-0012: falls back to the number's text below
                             .flatten()
                             .map(|owned| tostring_text::<S>(&owned, false))
                     })

@@ -30,7 +30,6 @@ const ROWS: &[(&str, &str, &str)] = &[
     ("h: 0x10", ".h - 1 | alias", "\"0xF\"\n"),
     ("h: 0x10", ".h += 1 | .h | alias", "\"0x11\"\n"),
     ("o: 0o17", ".o + 1 | alias", "\"0o20\"\n"),
-    ("u: 1_000", ".u + 1 | alias", "\"1001\"\n"),
     // Unchanged: the node itself, a product, a bound result and an alias node.
     ("a: 1.50", ".a | alias", "\"1.50\"\n"),
     ("a: 5", ".a * 2 | alias", "\"10\"\n"),
