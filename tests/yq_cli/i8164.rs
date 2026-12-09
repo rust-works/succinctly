@@ -546,17 +546,17 @@ const OVER_NODES: &[(&str, &str, &str)] = &[
     (
         ".a[] | .c line_comment = (.d // error(\"x\"))",
         ONE_D,
-        "c: 1\n---\nc: 2\nd: y\n",
+        "c: 1\nc: 2\nd: y\n",
     ),
     (
         ".a[] | .c line_comment = error(\"x\")",
         ONE_D,
-        "c: 1\n---\nc: 2\nd: y\n",
+        "c: 1\nc: 2\nd: y\n",
     ),
     (
         ".a[] | .c line_comment = (.d // error(\"x\")) | .d line_comment = (.c // error(\"y\"))",
         ONE_D,
-        "c: 1\nd: null\n---\nc: 2\nd: y\n",
+        "c: 1\nd: null\nc: 2\nd: y\n",
     ),
     // yq: `c: 2 # y` / `d: y`.
     (

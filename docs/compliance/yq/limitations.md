@@ -1342,6 +1342,9 @@ Where yq's index differs between the results of one filter, or depends on the va
   `.. | alias` over `a: 1` / `---` / `a: 2` is an empty line, `1`, an empty line, `---`, `2` in yq, and puts the separator before the second document's empty line here.
 - Any stage outside the list above (`del`, `sort_keys`, `select` after a construction it cannot see through, `$x`, `reduce`, ...) keeps the separator, whatever yq builds there.
 - yq never updates the file index it compares against (point 1), so every result from a file other than the first printed result's is separated, both of `.name, .name`'s second-file results above included; here only a document's first result is.
+- Under `--eval-all` the results are one list and an owned result does not say which document it came from.
+  A run that read one document prints no `---` between its results, as yq does (#8506: `.a | .[] | . + 1` over `a: [1, 2]` is `2` / `3`).
+  A run over several documents separates every pair of results, where yq separates only where the document changes (`.a | .[] | . + 1` over `a: [1, 2]` / `---` / `a: [5, 6]` is `2` / `3` / `---` / `6` / `7` in yq, and `2` / `---` / `3` / `---` / `6` / `---` / `7` here).
 
 Closing those needs per-node document provenance threaded from the evaluator to the printer, tracked on [#2427](https://github.com/rust-works/succinctly/issues/2427).
 
