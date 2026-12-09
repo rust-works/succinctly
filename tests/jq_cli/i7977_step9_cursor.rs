@@ -139,6 +139,9 @@ fn a_routed_program_reads_a_large_document_through_its_index_7977() -> Result<()
             format!("{F}first(.users[] | f(0) | select(.score > 900)) | .id"),
             "25\n",
         ),
+        // #8363 / #8358: unpredicated `[paths]` runs over the document cursor (`over_node`)
+        // without materializing the document root.
+        (format!("{F}[paths] | length"), "4403\n"),
     ];
     for (program, want) in rows {
         let (out, err, code, runs) = run(program, &file, dir.path())?;
@@ -163,8 +166,7 @@ fn a_path_form_or_a_small_document_is_materialized_7977() -> Result<()> {
     let small = dir.path().join("small.json");
     std::fs::write(&small, "{\"users\":[{\"id\":1},{\"id\":2}]}\n")?;
     for (program, file, want) in [
-        (format!("{F}[paths] | length"), &file, "4403\n"),
-        // A native path leaf (#8248) is a path form too: its paths name the value it is handed.
+        // A path form the machine runs itself (`path(..)`, `del`) still materializes the document.
         (format!("{F}[path(..)] | length"), &file, "4404\n"),
         (
             format!("{F}del(.users[0]) | .users | length"),
