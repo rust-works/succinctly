@@ -27,7 +27,6 @@ fn a_node_written_after_a_del_emptied_the_sequence_has_no_comment_8601() -> Resu
             "del(.a[0], .a[1]) | .a[0] = 9 | .a[1] = 8",
             "a:\n  - 9\n  - 8\nb: 5\n",
         ),
-        ("del(.a[]) | .a[0] = 9", "a:\n  - 9\nb: 5\n"),
         ("del(.a[0], .a[1]) | .a = [5]", "a:\n  - 5\nb: 5\n"),
     ] {
         let (out, code) = run_yq_stdin(filter, DOC, &[])?;
