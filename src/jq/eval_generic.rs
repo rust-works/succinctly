@@ -1356,8 +1356,9 @@ enum EmbedStart {
 }
 
 /// The embed-table half of [`to_owned_cursor_unremembered`], shared with
-/// [`plain_read_unbound`] so the two cannot disagree on when a plain read is allowed. Inline: it is
-/// on the path of every [`to_owned_cursor`], where the table is almost never live.
+/// [`transpose_of_document`] so the two cannot disagree on when a bound value is shared or a
+/// plain read is allowed. Inline: it is on the path of every [`to_owned_cursor`], where the table
+/// is almost never live.
 #[inline]
 fn embed_start<S: EvalSemantics, C: DocumentCursor>(cursor: &C) -> EmbedStart {
     if !embed_table::live() {
@@ -1381,19 +1382,6 @@ fn embed_start<S: EvalSemantics, C: DocumentCursor>(cursor: &C) -> EmbedStart {
             fill_lazy: false,
         },
     }
-}
-
-/// Whether [`to_owned_cursor`] would build `cursor`'s node with its own plain one-pass read
-/// (#6125): jq mode, no binding in scope holds the node, the embed table names no bound node
-/// inside it, and no deferred bind waits to keep what is built. Every value that read builds is
-/// then fresh, so a read that builds something else from the same text (`transpose`, #8583)
-/// loses no identity a binding could observe.
-fn plain_read_unbound<S: EvalSemantics, C: DocumentCursor>(cursor: &C) -> bool {
-    S::TAG == EvalTag::Jq
-        && matches!(
-            embed_start::<S, _>(cursor),
-            EmbedStart::Build { nested, fill_lazy: false } if nested.is_empty()
-        )
 }
 
 /// [`to_owned_cursor`] without [`doc_memo`]'s note of what it built.
@@ -1435,7 +1423,8 @@ fn to_owned_cursor_unremembered<S: EvalSemantics, C: DocumentCursor>(
     // #6125: a container of plain RFC 8259 JSON is read in one pass over its own text, which
     // builds what the walk below builds without a rank and a select per node. Not where a
     // binding is in scope (the walk shares what a bound node already holds) and not in yq mode.
-    // [`plain_read_unbound`] is this same condition, for the `transpose` read (#8583).
+    // [`transpose_of_document`] checks this same [`embed_start`] condition for its plain read
+    // (#8583) and transposes [`EmbedStart::Shared`] by reference (#8587).
     if S::TAG == EvalTag::Jq && nested.is_empty() && !fill_lazy {
         if let Some(plain) = cursor.plain_owned_jq() {
             return Ok(plain);
@@ -38651,6 +38640,26 @@ pub(crate) mod transpose_read_count {
     }
 }
 
+/// How many times [`transpose_of_document`] transposed a bound node's shared [`OwnedValue`]
+/// directly via [`crate::jq::eval::transpose_owned`] on this thread (#8587), instead of
+/// reserializing and re-indexing it through the bridge. `cfg(test)` only.
+#[cfg(test)]
+pub(crate) mod transpose_shared_count {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn bump() {
+        COUNT.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(crate) fn get() -> usize {
+        COUNT.with(Cell::get)
+    }
+}
+
 /// How many times [`add_cursors_generic`] ran on this thread, so a test can assert that
 /// `[.[]] | add` takes it (#7290): the `_` arm it replaced answers the same. `cfg(test)` only.
 #[cfg(test)]
@@ -48803,12 +48812,16 @@ fn map_values_of_document_object<S: EvalSemantics, V: DocumentValue>(
     Some(map_values_of_fields::<S, V>(f, &fields, cursor))
 }
 
-/// jq's `transpose` over a document (#8362): streams a plain RFC 8259 JSON array of arrays (or
-/// `null` rows) straight into the transposed columns without building intermediate row vectors or
-/// a throwaway `ReindexedDoc`; anything else (a non-array, a non-array/non-null row, an object,
-/// malformed JSON, a leniency, deep nesting, a ragged input past `transpose`'s cap, or YAML)
-/// materializes once and transposes by move, preserving every `#1755`/`#2262`/`#3950`/`#8370`
-/// diagnostic without round-tripping through JSON.
+/// jq's `transpose` over a document (#8362, #8583, #8587):
+/// - when a binding already holds this node's `OwnedValue` (`EmbedStart::Shared`), transposes it
+///   by reference (`transpose_owned`) without reserializing or re-indexing, keeping the binding's
+///   rows intact and preserving every `#2889`/`#3179` cell identity;
+/// - otherwise streams a plain RFC 8259 JSON array of arrays (or `null` rows) straight into the
+///   transposed columns without building intermediate row vectors or a throwaway `ReindexedDoc`;
+/// - anything else (a non-array, a non-array/non-null row, an object, malformed JSON, a leniency,
+///   deep nesting, a ragged input past `transpose`'s cap, or YAML) materializes once and
+///   transposes by move (or takes the bridge when a binding is in scope), preserving every
+///   `#1755`/`#2262`/`#3950`/`#8370` diagnostic without round-tripping through JSON.
 ///
 /// Out of line, so that its locals do not join `eval_builtin_in`'s frame.
 #[inline(never)]
@@ -48820,29 +48833,49 @@ fn transpose_of_document<S: EvalSemantics, V: DocumentValue>(
     if S::TAG != EvalTag::Jq {
         return None;
     }
-    // #8583: the read runs wherever the bridge's own one-pass read of its input would
-    // ([`plain_read_unbound`]), a binding in scope included: there the bridge too builds fresh
-    // values from the same text, so no identity a binding could observe is lost.
-    if let Some(c) = cursor.filter(|c| plain_read_unbound::<S, _>(*c)) {
-        if let Some(transposed) = c.plain_transpose_jq() {
+    let result = match cursor.map(embed_start::<S, _>) {
+        // #8587: a binding already holds this node's `OwnedValue`; transpose it by reference
+        // (`transpose_owned`, leaving the binding's rows intact) instead of round-tripping through
+        // the re-index bridge. Every cell's `Rc` is cloned into fresh column arrays so #2889/#3179
+        // identities inside the rows survive, and every decode/delimiter error was already raised
+        // when the binding materialized the value.
+        Some(EmbedStart::Shared(shared)) => {
             #[cfg(test)]
-            transpose_read_count::bump();
-            return Some(GenericResult::Owned(transposed));
+            transpose_shared_count::bump();
+            crate::jq::eval::transpose_owned::<S>(&shared)
         }
-    }
-    // With a binding in scope, a declined read takes the bridge, which shares what a bound node
-    // already holds.
-    if embed_table::live() {
-        return None;
-    }
-    // STYLE-0012: `to_owned_with_cursor` raises only unsuppressible materialization/decode
-    // errors, so `optional` never suppresses them here (routing through `suppresses` would be
-    // dead code).
-    let owned = match to_owned_with_cursor::<V, S>(value, cursor.copied()) {
-        Ok(v) => v,
-        Err(e) => return Some(GenericResult::Error(e)),
+        other => {
+            // #8583, #8587: the plain read runs whenever no binding holds this node's value yet
+            // and the embed table names no bound node inside it. That includes a pending deferred
+            // bind (`fill_lazy: true`), whose value has not been materialized yet and carries no
+            // #2889 identity: streaming straight into columns avoids materializing the bound rows
+            // only to transpose them.
+            if matches!(
+                other,
+                Some(EmbedStart::Build { ref nested, .. }) if nested.is_empty()
+            ) {
+                if let Some(transposed) = cursor.and_then(DocumentCursor::plain_transpose_jq) {
+                    #[cfg(test)]
+                    transpose_read_count::bump();
+                    return Some(GenericResult::Owned(transposed));
+                }
+            }
+            // With a binding in scope, a declined read takes the bridge, which shares what a bound
+            // node already holds.
+            if embed_table::live() {
+                return None;
+            }
+            // STYLE-0012: `to_owned_with_cursor` raises only unsuppressible materialization/decode
+            // errors, so `optional` never suppresses them here (routing through `suppresses` would
+            // be dead code).
+            let owned = match to_owned_with_cursor::<V, S>(value, cursor.copied()) {
+                Ok(v) => v,
+                Err(e) => return Some(GenericResult::Error(e)),
+            };
+            crate::jq::eval::transpose_into_owned::<S>(owned)
+        }
     };
-    Some(match crate::jq::eval::transpose_into_owned::<S>(owned) {
+    Some(match result {
         Ok(transposed) => GenericResult::Owned(transposed),
         Err(e) if suppresses(&e, optional) => GenericResult::None,
         Err(e) => GenericResult::Error(e),
@@ -57885,11 +57918,14 @@ mod tests {
                 ".a[0][1] as $x | (.a | transpose) | [.[][] | . == $x]",
                 usize::from(!cfg!(feature = "std")),
             ),
-            // It holds the rows themselves: the bridge shares the bound value. Without `std` the
-            // embed table is compiled out and nothing is shared, so the read runs there.
+            // A pending deferred bind holds no materialized value yet (#8587), so the plain read
+            // still streams straight into columns; an eager bind already holds the rows, so #8587
+            // transposes the bound value by reference instead of taking the plain read (without
+            // `std` the embed table is compiled out, so the plain read runs there).
+            (rows, ".a as $x | (.a | transpose), $x", 1),
             (
                 rows,
-                ".a as $x | (.a | transpose), $x",
+                ".a as $x | (.a | transpose), (1 | $x)",
                 usize::from(!cfg!(feature = "std")),
             ),
             // A fold's `$x` is an owned value, with no node to read (#8569).
@@ -57911,6 +57947,185 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #8587: when a binding in scope already holds a document node's value (`EmbedStart::Shared`),
+    /// `transpose_of_document` transposes that value directly by reference (`transpose_owned`)
+    /// without falling back to the re-index bridge, leaving the binding's rows intact and matching
+    /// the bridge on every answer and error.
+    #[test]
+    fn transpose_of_a_bound_document_node_uses_shared_value_8587() {
+        type V<'a> = crate::json::light::StandardJson<'a, Vec<u64>>;
+        fn shown<S: EvalSemantics>(result: GenericResult<V<'_>>) -> String {
+            match result {
+                GenericResult::Error(e) => format!("error: {}", e.message),
+                other => other
+                    .collect_owned::<S>()
+                    .expect("no lazy error")
+                    .iter()
+                    .map(OwnedValue::to_json)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            }
+        }
+        let run = |json: &[u8], filter: &str, via_bridge: bool| -> (String, usize, usize, usize) {
+            let expr = crate::jq::parse(filter).unwrap();
+            let index = JsonIndex::build(json);
+            let root = index.root(json);
+            let shared_before = transpose_shared_count::get();
+            let reads_before = transpose_read_count::get();
+            let reindex_before = crate::jq::value::reindex_count::get();
+            let result = if via_bridge {
+                bridge_to_full_evaluator::<JqSemantics, V<'_>>(
+                    &expr,
+                    root.value(),
+                    Some(root),
+                    false,
+                )
+            } else {
+                eval_with_cursor_using::<JqSemantics, _>(&expr, root)
+            };
+            (
+                shown::<JqSemantics>(result),
+                transpose_shared_count::get() - shared_before,
+                transpose_read_count::get() - reads_before,
+                crate::jq::value::reindex_count::get() - reindex_before,
+            )
+        };
+
+        let shared_hit = usize::from(cfg!(feature = "std"));
+        let rows = br#"{"b":[1],"a":[[1,2],[3,4]]}"#;
+        let nested = br#"{"a":[[{"k":1},{"k":2}],[{"k":3},{"k":4}]]}"#;
+        let obj = br#"{"a":{"x":[1,2],"y":[3,4]}}"#;
+        let literals = br#"{"a":[[1.000,1e1000],[100000000000000000001,-0]]}"#;
+
+        for (json, filter, want_shared, want_reindexes) in [
+            // Eager bindings (body declined by `deferred_bind_reads`): `.a` is already in
+            // `embed_table::TABLE`, so `embed_start` answers `Shared(value)` -> `transpose_owned`.
+            (
+                &rows[..],
+                ".a as $x | (.a | transpose | length), (1 | $x | length)",
+                shared_hit,
+                0,
+            ),
+            (rows, ".a as $x | (.a | transpose), (1 | $x)", shared_hit, 0),
+            (
+                nested,
+                ".a as $x | (.a | transpose), (1 | $x)",
+                shared_hit,
+                0,
+            ),
+            (obj, ".a as $x | (.a | transpose), (1 | $x)", shared_hit, 0),
+            (
+                br#"{"a":[]}"#,
+                ".a as $x | (.a | transpose), $x",
+                shared_hit,
+                0,
+            ),
+            (
+                br#"{"a":{}}"#,
+                ".a as $x | (.a | transpose), $x",
+                shared_hit,
+                0,
+            ),
+            (
+                literals,
+                ".a as $x | (.a | transpose), (1 | $x)",
+                shared_hit,
+                0,
+            ),
+            // Deferred bind already filled before `transpose`: `LazyHit::Filled` hits `Shared`.
+            (
+                rows,
+                ".a as $x | ($x == .b), (.a | transpose)",
+                shared_hit,
+                0,
+            ),
+            // Pending deferred bind (not yet materialized): takes the plain read, 0 reindexes.
+            (
+                rows,
+                ".a as $x | (.a | transpose | length), ($x | length)",
+                0,
+                0,
+            ),
+            // Error cases on an eager bound node: shared route fires, zero reindexes, same errors.
+            (
+                br#"{"a":[[1,2],"ab"]}"#,
+                ".a as $x | (.a | transpose), (1 | $x)",
+                shared_hit,
+                0,
+            ),
+            (
+                br#"{"a":[true]}"#,
+                ".a as $x | (.a | transpose), (1 | $x)",
+                shared_hit,
+                0,
+            ),
+            (
+                br#"{"a":[[1],{"k":1}]}"#,
+                ".a as $x | (.a | transpose), (1 | $x)",
+                shared_hit,
+                0,
+            ),
+            (
+                br#"{"a":[[1,2],"ab"]}"#,
+                ".a as $x | try (.a | transpose) catch ., (1 | $x)",
+                shared_hit,
+                0,
+            ),
+            (
+                br#"{"a":[true]}"#,
+                ".a as $x | (.a | transpose?), (1 | $x)",
+                shared_hit,
+                0,
+            ),
+            // Sibling / child bindings do NOT hit `Shared` (they take #8583's plain read).
+            (rows, ".b as $x | (.a | transpose), $x", 0, 0),
+            (rows, ".a[0] as $x | (.a | transpose), $x", 0, 0),
+        ] {
+            let text = String::from_utf8_lossy(json);
+            let (native, shared, reads, reindexes) = run(json, filter, false);
+            let (bridged, _, _, _) = run(json, filter, true);
+            assert_eq!(native, bridged, "{filter} over {text}");
+            assert_eq!(
+                shared, want_shared,
+                "{filter} over {text} (reads={reads}, reindexes={reindexes})"
+            );
+            assert_eq!(reindexes, want_reindexes, "{filter} over {text}");
+        }
+
+        // Direct `optional: true` check on `transpose_of_document` with a bound failing node:
+        // catchable errors suppress to `None`, while yq mode declines.
+        #[cfg(feature = "std")]
+        {
+            let index = JsonIndex::build(br#"{"a":[true]}"#);
+            let root = index.root(br#"{"a":[true]}"#);
+            let a_cursor = root.first_child().unwrap().next_sibling().unwrap();
+            let origin = BindOrigin::Node {
+                node: a_cursor.node_id(),
+                document: a_cursor.document_token(),
+            };
+            let mut bound = to_owned_cursor::<JqSemantics, _>(&a_cursor).unwrap();
+            let _guard =
+                embed_table_push::<JqSemantics>(Some(&origin), &mut bound).expect("array bind");
+            let shared_before = transpose_shared_count::get();
+            let suppressed = transpose_of_document::<JqSemantics, V<'_>>(
+                &a_cursor.value(),
+                true,
+                Some(&a_cursor),
+            );
+            assert!(matches!(suppressed, Some(GenericResult::None)));
+            assert_eq!(transpose_shared_count::get() - shared_before, 1);
+
+            // yq mode declines even when a jq binding is in scope.
+            let yq = transpose_of_document::<YqSemantics, V<'_>>(
+                &a_cursor.value(),
+                false,
+                Some(&a_cursor),
+            );
+            assert!(yq.is_none());
+            assert_eq!(transpose_shared_count::get() - shared_before, 1);
+        }
     }
 
     /// #7306: a key filter with an effect writes nothing before a malformed gap's error: the gaps
