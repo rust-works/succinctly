@@ -23900,9 +23900,11 @@ pub(super) fn arith_mul<S: EvalSemantics>(
 /// reaches this — it just keeps running rather than answering promptly
 /// (`"ab" * 1e30` was still running after several seconds, never observed
 /// to terminate one way or the other) — so there is no wording to
-/// reproduce here. See `docs/compliance/jq/limitations.md`.
+/// reproduce here. Tagged [`ErrorKind::ResourceLimit`] (#8370) so `?`/
+/// `try`/`catch`/`?//` never swallow a capacity refusal into a silent
+/// answer. See `docs/compliance/jq/limitations.md`.
 fn cannot_repeat_string(total: u128) -> EvalError {
-    EvalError::new(format!("Cannot repeat string to {total} bytes"))
+    EvalError::resource_limit(format!("Cannot repeat string to {total} bytes"))
 }
 
 /// Real yq v4.53.3's own wording for its `MAX_STRING_REPEAT_BYTES` cap,
@@ -42223,7 +42225,7 @@ pub(crate) fn string_with_capacity(len: usize) -> String {
 }
 
 pub(crate) fn cannot_reserve_cross_product(factors: &[usize]) -> EvalError {
-    EvalError::new(format!(
+    EvalError::resource_limit(format!(
         "Cannot allocate {} elements for a computed-index expansion",
         format_product(factors)
     ))
@@ -42245,7 +42247,7 @@ fn checked_combinations_len(base: usize, n: usize) -> Option<usize> {
 }
 
 fn cannot_allocate_combinations(base: usize, n: usize) -> EvalError {
-    EvalError::new(format!(
+    EvalError::resource_limit(format!(
         "Cannot allocate {base}^{n} elements for combinations"
     ))
 }
@@ -42258,15 +42260,18 @@ fn cannot_allocate_combinations(base: usize, n: usize) -> EvalError {
 /// row, regardless of what `base^n` computes to; `base <= 1` makes that
 /// exponent permanently `1` while `n` remains unbounded, #1669 review).
 fn cannot_allocate_combinations_count(n: usize) -> EvalError {
-    EvalError::new(format!("Cannot allocate {n} elements for combinations"))
+    EvalError::resource_limit(format!("Cannot allocate {n} elements for combinations"))
 }
 
 /// Distinct from both of the above: those blame a *valid* `n` that is too
 /// large to allocate for; this fires earlier, while summing `n`'s own
 /// per-output arities together, before there is a valid `n` to blame at all
-/// (#1720).
+/// (#1720). Tagged [`ErrorKind::ResourceLimit`] (#8370) like the allocation
+/// guards above so `?`/`try`/`catch`/`?//` never swallow it.
 fn combinations_arity_overflow() -> EvalError {
-    EvalError::new("combinations(n): n's arity overflowed while summing multiple outputs")
+    EvalError::resource_limit(
+        "combinations(n): n's arity overflowed while summing multiple outputs",
+    )
 }
 
 /// Evaluate `E[K]` — indexing by a computed key.
@@ -50264,7 +50269,15 @@ fn set_path<S: EvalSemantics>(
                 // a string slice at all (#1303) — `.a[0:1]? = 9` on
                 // `{"a":[1,2,3]}` still raises "A slice of an array can only
                 // be assigned another array" in real jq, confirmed live.
-                Err(e) if e.is_write_time_application_error() => Err(e),
+                // Uncatchable resource limits (e.g. `cannot_grow_array` in yq
+                // mode, #8370) pass through here too rather than silently
+                // turning a refused write into a no-op.
+                Err(e)
+                    if e.is_write_time_application_error()
+                        || e.is_uncatchable_at_value_position() =>
+                {
+                    Err(e)
+                }
                 Err(_) => Ok(()), // Silently succeed for optional
             }
         }
@@ -105640,9 +105653,12 @@ fn resolve_setpath_index(key: &OwnedValue, len: usize, yq_mode: bool) -> Result<
 /// on the allocation), so there is no wording to reproduce — see
 /// `docs/compliance/jq/limitations.md`. It is also what `succinctly yq` says for
 /// a length past [`MAX_PADDED_ARRAY_LEN`] ([`array_too_large`]): yq has no
-/// sentence either.
+/// sentence either. Tagged [`ErrorKind::ResourceLimit`] (#8370) so `?`/`try`/
+/// `catch`/`?//` never swallow a capacity refusal; jq mode's `Array index too
+/// large` in [`array_too_large`] stays catchable because it reproduces jq 1.8.2's
+/// own runtime error (#7536).
 fn cannot_grow_array(len: u64) -> EvalError {
-    EvalError::new(format!("Cannot grow array to {len} elements"))
+    EvalError::resource_limit(format!("Cannot grow array to {len} elements"))
 }
 
 /// The refusal for an index write past [`MAX_PADDED_ARRAY_LEN`] (a length of `len`).
@@ -105681,8 +105697,8 @@ fn check_paddable_len(len: usize, yq_mode: bool) -> Result<(), EvalError> {
     }
 }
 
-/// Pad `arr` with nulls until `index` is a valid element, reporting a failure
-/// the caller can catch.
+/// Pad `arr` with nulls until `index` is a valid element, refusing an
+/// absurd or unallocatable length instead of panicking.
 ///
 /// The length is taken from the document — `setpath([n]; v)` writes element `n`
 /// of an array it grows to fit — so an absurd `n` asks for an absurd
@@ -105690,8 +105706,10 @@ fn check_paddable_len(len: usize, yq_mode: bool) -> Result<(), EvalError> {
 /// which for a library means taking the embedder down with it: `null |
 /// setpath([1e30]; 9)` wants 9.2e18 elements. jq has no sentence to reproduce
 /// here because jq does not survive the same filter either (it dies on the
-/// allocation), so this is succinctly's own wording, except for a length past the bound,
-/// which `succinctly jq` words as jq 1.8.2 does ([`array_too_large`]).
+/// allocation), so this is succinctly's own wording (`cannot_grow_array`,
+/// tagged `ErrorKind::ResourceLimit` and uncatchable since #8370), except for
+/// a length past the bound in `succinctly jq`, which words it as jq 1.8.2's
+/// catchable `Array index too large` ([`array_too_large`]).
 ///
 /// Only the impossible and the absurd are refused: a length past
 /// [`MAX_PADDED_ARRAY_LEN`], or one that does not fit in memory. Every shorter
@@ -106291,9 +106309,9 @@ fn setpath_write<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics, const YQ_SETPATH
             QueryResult::Owned(result)
         }
         // An optional context swallows the refusal, as it does for every other builtin here --
-        // except yq's negative-index error, which `?` never hides.
-        Err(e) if optional && !e.is_yq_negative_index_error() => QueryResult::None,
-        Err(e) => e.into(),
+        // except uncatchable errors (yq's negative-index error, resource limits, decode failures;
+        // #106, #8370).
+        Err(e) => suppress_or_raise(e, optional),
     }
 }
 
@@ -115313,7 +115331,7 @@ fn with_eval_depth<T>(body: impl FnOnce() -> T) -> Result<T, EvalError> {
     });
     let _leave = Leave;
     if depth > EVAL_NESTING_LIMIT {
-        return Err(EvalError::new(format!(
+        return Err(EvalError::resource_limit(format!(
             "eval: expressions nest more than {EVAL_NESTING_LIMIT} deep"
         )));
     }
@@ -116225,14 +116243,13 @@ fn combinations_n_rows<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // #1720: two or more large per-output arities can overflow this
         // running sum before `n` itself is even fully computed -- a
         // different failure point from the allocation guards, which all
-        // assume an already-valid `n`. `EvalError::new` (not gated by the
-        // local `optional` flag, same as the allocation guards): confirmed
-        // live that a trailing `?` at the call site still catches it --
+        // assume an already-valid `n`. Tagged `ErrorKind::ResourceLimit`
+        // (#8370), like the allocation guards, so `?`/`try`/`catch`/`?//`
+        // never swallow this capacity refusal into a silent answer --
         // `optional` only short-circuits `range_num`'s own type-check errors
-        // above, not a capacity failure like this one. Real jq hangs
-        // indefinitely on this exact shape rather than erroring (confirmed
-        // live, ADR-0018) -- raising here instead is the documented "would
-        // take the host process down" exception.
+        // above. Real jq hangs indefinitely on this exact shape rather than
+        // erroring (confirmed live, ADR-0018) -- raising here instead is the
+        // documented "would take the host process down" exception.
         let Some(next) = n.checked_add(arity) else {
             return Err(QueryResult::Error(combinations_arity_overflow()));
         };
@@ -116392,7 +116409,7 @@ fn mixed_radix_combinations(
 /// rather than one base raised to a power, so it names the product
 /// directly instead of `base^n`.
 fn cannot_allocate_cartesian_product(lens: &[usize]) -> EvalError {
-    EvalError::new(format!(
+    EvalError::resource_limit(format!(
         "Cannot allocate {} elements for combinations",
         format_product(lens)
     ))
@@ -194644,6 +194661,175 @@ mod del_reader_rewrite_allowlist_8020 {
                 other => panic!("{stage}: {other:?}"),
             };
             assert!(!yq_owned_navigation_is_exact(&stage_expr), "{stage}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod capacity_refusals_uncatchable_8370 {
+    use super::*;
+
+    /// #8370: succinctly's own OOM/capacity-guard refusals carry `ErrorKind::ResourceLimit` so
+    /// `?`/`try`/`catch`/`?//` never turn a resource cap into a silent answer, while genuine
+    /// reference errors (`Array index too large` in jq 1.8.2, yq's 10 MiB string-repeat cap)
+    /// stay catchable.
+    #[test]
+    fn capacity_refusals_are_tagged_resource_limit_8370() {
+        for err in [
+            cannot_repeat_string(100),
+            cannot_reserve_cross_product(&[100, 200]),
+            cannot_allocate_combinations(2, 1000),
+            cannot_allocate_combinations_count(536_870_913),
+            combinations_arity_overflow(),
+            cannot_allocate_cartesian_product(&[100_000, 100_000, 100_000, 100_000]),
+            cannot_grow_array(536_870_913),
+            array_too_large(536_870_913, true),
+        ] {
+            assert!(err.is_resource_limit(), "{err:?}");
+            assert!(err.is_uncatchable(), "{err:?}");
+            assert!(err.is_uncatchable_at_value_position(), "{err:?}");
+        }
+
+        for err in [
+            array_too_large(536_870_913, false),
+            string_repeat_would_exceed_cap(2, 5_242_881, 10_485_760),
+        ] {
+            assert!(!err.is_resource_limit(), "{err:?}");
+            assert!(!err.is_uncatchable(), "{err:?}");
+            assert!(!err.is_uncatchable_at_value_position(), "{err:?}");
+        }
+    }
+
+    /// #8370: `set_path`'s `Expr::Optional` arm and `setpath_write` both propagate uncatchable
+    /// resource limits (such as yq's `cannot_grow_array`) instead of silently turning the refused
+    /// write into a no-op, while still suppressing ordinary navigation mismatches.
+    #[test]
+    fn set_path_optional_propagates_uncatchable_resource_limit_8370() {
+        let mut arr = OwnedValue::array();
+        let huge_index = Expr::Optional(Box::new(Expr::Index {
+            idx: MAX_PADDED_ARRAY_LEN as i64,
+            key: None,
+        }));
+        let err = set_path::<YqSemantics>(
+            &mut arr,
+            &huge_index,
+            OwnedValue::Int(1),
+            ScalarNoop::Off,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.is_resource_limit(), "{err:?}");
+        assert!(err.message.contains("Cannot grow array"), "{err:?}");
+
+        let mut scalar = OwnedValue::Int(1);
+        let optional_field = Expr::Optional(Box::new(Expr::Field("a".into())));
+        assert!(set_path::<JqSemantics>(
+            &mut scalar,
+            &optional_field,
+            OwnedValue::Int(2),
+            ScalarNoop::Off,
+            false,
+        )
+        .is_ok());
+
+        let index = crate::json::JsonIndex::build(b"[]");
+        let root = index.root(b"[]").value();
+        let huge_path =
+            crate::jq::ArrayOf::from(vec![OwnedValue::Int(MAX_PADDED_ARRAY_LEN as i64)]);
+        let yq_res = setpath_write::<Vec<u64>, YqSemantics, true>(
+            &root,
+            huge_path,
+            OwnedValue::Int(1),
+            true,
+        );
+        assert!(
+            matches!(
+                &yq_res,
+                QueryResult::Error(e)
+                    if e.is_resource_limit() && e.message.contains("Cannot grow array")
+            ),
+            "expected ResourceLimit from setpath_write with optional=true, got {yq_res:?}"
+        );
+    }
+
+    /// #8370: `eval()`'s nesting limit is a succinctly-only stack guard (`with_eval_depth`), so it
+    /// raises as an uncatchable `ErrorKind::ResourceLimit` past `EVAL_NESTING_LIMIT` while
+    /// succeeding at `EVAL_NESTING_LIMIT`.
+    #[cfg(feature = "std")]
+    #[test]
+    fn eval_nesting_limit_is_tagged_resource_limit_8370() {
+        fn nest(remaining: u32) -> Result<(), EvalError> {
+            with_eval_depth(|| {
+                if remaining == 0 {
+                    Ok(())
+                } else {
+                    nest(remaining - 1)
+                }
+            })?
+        }
+        assert!(nest(EVAL_NESTING_LIMIT - 1).is_ok());
+        let err = nest(EVAL_NESTING_LIMIT).unwrap_err();
+        assert!(err.is_resource_limit(), "{err:?}");
+        assert!(err.is_uncatchable(), "{err:?}");
+        assert!(err.is_uncatchable_at_value_position(), "{err:?}");
+        assert!(
+            err.message.contains("eval: expressions nest more than"),
+            "{err:?}"
+        );
+    }
+
+    /// #8370: `eval.rs` and `eval_generic.rs` both refuse `combinations(1000)` and huge string
+    /// repetition through `?` and `try ... catch`.
+    #[test]
+    fn eval_and_eval_generic_do_not_catch_capacity_refusals_8370() {
+        for (input, filter, needle) in [
+            (
+                &b"[1,2]"[..],
+                "[[combinations(1000)]?] | length",
+                "Cannot allocate 2^1000 elements for combinations",
+            ),
+            (
+                &b"[1,2]"[..],
+                r#"try [combinations(1000)] catch "c""#,
+                "Cannot allocate 2^1000 elements for combinations",
+            ),
+            (
+                &b"[1]"[..],
+                "combinations(4294967297)?",
+                "Cannot allocate 4294967297 elements for combinations",
+            ),
+            (
+                &b"[1]"[..],
+                r#"try combinations((9223372036854775807, 9223372036854775807, 3)) catch "c""#,
+                "arity overflowed",
+            ),
+            (&b"null"[..], r#"("ab" * 1e30)?"#, "Cannot repeat string to"),
+            (
+                &b"null"[..],
+                r#"try ("ab" * 1e30) catch "c""#,
+                "Cannot repeat string to",
+            ),
+        ] {
+            let expr = crate::jq::parse(filter).unwrap();
+            let index = crate::json::JsonIndex::build(input);
+            let cursor = index.root(input);
+            let result = eval::<Vec<u64>, JqSemantics>(&expr, cursor);
+            assert!(
+                matches!(
+                    &result,
+                    QueryResult::Error(e) if e.is_resource_limit() && e.message.contains(needle)
+                ),
+                "{filter}: expected ResourceLimit error from eval, got {result:?}"
+            );
+            let generic = crate::jq::eval_generic::eval_with_cursor(&expr, cursor);
+            assert!(
+                matches!(
+                    &generic,
+                    crate::jq::eval_generic::GenericResult::Error(e)
+                        if e.is_resource_limit() && e.message.contains(needle)
+                ),
+                "{filter}: expected ResourceLimit error from eval_generic, got {generic:?}"
+            );
         }
     }
 }

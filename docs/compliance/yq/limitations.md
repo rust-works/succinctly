@@ -8591,7 +8591,7 @@ These differ:
   `succinctly yq --jq-extensions 'eval("paths")'` prints the paths, where yq refuses `paths` in both positions.
   This is an extension (ADR-0018 rule 5), off by default, and a nested `eval` carries the flag on.
 - **Expressions nest 32 deep.**
-  A stored expression that evaluates itself (`s: "eval(.s)"`) runs yq out of stack, and stops here with `eval: expressions nest more than 32 deep` (ADR-0018 rule 4, a crash).
+  A stored expression that evaluates itself (`s: "eval(.s)"`) runs yq out of stack, and stops here with `eval: expressions nest more than 32 deep` (ADR-0018 rule 4, a crash; tagged `ErrorKind::ResourceLimit` since #8370, so `?` and `try`/`catch` under `--jq-extensions` do not swallow it).
 - **The text of the error for an expression that does not parse differs.**
   yq says `bad expression - probably missing close bracket on (` or reports the lexer's message; both fail with exit 1.
 - **`is_key` answers from the spelling of the program.**
