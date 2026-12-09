@@ -5958,7 +5958,10 @@ fn doc_code(filter: &str) -> (bool, usize) {
         let code = compile::compile(&it, &program(filter)).expect("compiles");
         (
             code.paths,
-            code.leaves.iter().filter(|leaf| leaf.path).count(),
+            code.leaves
+                .iter()
+                .filter(|leaf| leaf.path || leaf.walks.is_some())
+                .count(),
         )
     })
 }
@@ -5992,17 +5995,19 @@ fn a_program_whose_path_forms_are_native_leaves_reads_its_document_8296() {
         ),
         ("reduce leaf_paths as $p ([]; . + [$p | length]) | r", true),
         ("walk(.) | .a, .n | r", true),
+        // #8363 / #8358: bare `paths` streams via `DocPathWalk` and `[paths]`/`[leaf_paths]` run
+        // `collect_paths_generic` over the node without materializing the document root.
+        ("reduce paths as $p (.; setpath($p; r))", true),
+        ("[paths] | r", true),
+        ("[leaf_paths] | r", true),
+        ("walk(.) | [paths] | r", true),
         // A path form the machine runs: the document is materialized, as before.
         ("walk(.) | .n |= r", false),
         ("walk(r)", false),
         ("[paths(r | true)]", false),
-        ("reduce paths as $p (.; setpath($p; r))", false),
         ("[path(.a[0])] | r", false),
-        ("[paths] | r", false),
         ("[paths(type == \"number\")] | r", false),
-        ("[leaf_paths] | r", false),
         ("del(.a[0], .s) | r", false),
-        ("walk(.) | [paths] | r", false),
         // `fromstream`'s prelude body runs `getpath` and `setpath` on the machine.
         ("[.b | tostream] as $s | fromstream($s[]) | r", false),
     ] {
@@ -8516,4 +8521,159 @@ fn fast_int_bin_cmp_and_call_arities_8349() {
         machine("def f($n): if $n <= 0 then . else f($n - 1) + 1 end; [(10, 20) | f(2)]"),
         ok(&["[12,22]"])
     );
+}
+
+/// #8363: `paths` and `leaf_paths` over a document stream through [`DocPathWalk`] without
+/// materializing the document root (`doc.whole() == false`), stop early for `first`/`limit`, and
+/// match the materialized `PathWalk` on nested arrays, objects, empty containers, and duplicate keys.
+#[test]
+fn doc_path_walk_streams_over_document_without_materializing_8363() {
+    const R: &str = "def r: if false then r else . end; ";
+    for (filter, text, expected_walked) in [
+        ("paths", DOCUMENT, None),
+        ("leaf_paths", DOCUMENT, None),
+        ("paths | length", DOCUMENT, None),
+        ("leaf_paths | length", DOCUMENT, None),
+        ("first(paths)", DOCUMENT, Some(1)),
+        ("[limit(3; paths)]", DOCUMENT, Some(3)),
+        ("first(leaf_paths)", DOCUMENT, Some(1)),
+        ("[limit(3; leaf_paths)]", DOCUMENT, Some(3)),
+        ("paths", "null", Some(0)),
+        ("leaf_paths", "null", Some(1)),
+        ("paths", "[]", Some(0)),
+        ("leaf_paths", "[]", Some(1)),
+        ("paths", "{}", Some(0)),
+        ("leaf_paths", "{}", Some(1)),
+        ("paths", r#"{"a":[1,2],"a":3,"b":4,"b":[5]}"#, None),
+        ("leaf_paths", r#"{"a":[1,2],"a":3,"b":4,"b":[5]}"#, None),
+        ("paths", "[[], [1, []], {}]", None),
+        ("leaf_paths", "[[], [1, []], {}]", None),
+    ] {
+        let full = format!("{R}{filter}");
+        let owned = over_owned(&full, text);
+        let before = paths_walked();
+        let prog = program(&full);
+        let doc_answer = with_prelude(|prelude| {
+            let it = Interp::new(prelude);
+            let code = compile::compile(&it, &prog).expect("compiles");
+            assert!(!code.paths, "{full} must read documents through the index");
+            super::super::super::eval_generic::with_json_document(text, |doc| {
+                doc.begin(false);
+                let mut outputs = Vec::new();
+                let mut vm: Vm<'_, '_, DocVal> =
+                    Vm::with_spare(&it, &code, SHIPPED, Spare::default(), Some(doc));
+                let result = vm.exec(DocVal::Node(doc.root()), &mut |v| {
+                    let v = match v {
+                        DocVal::Owned(v) => v,
+                        DocVal::Node(n) => doc.owned(n).expect("node decodes"),
+                    };
+                    outputs.push(v.to_json_jq_preserve());
+                    true
+                });
+                assert!(!doc.whole(), "{full} on {text} materialized root");
+                assert!(!vm.restart.get(), "{full} on {text} restarted");
+                Answer {
+                    outputs,
+                    error: answer_error(&full, result),
+                }
+            })
+        });
+        assert_eq!(doc_answer, owned, "{full} on {text}");
+        if let Some(want_walked) = expected_walked {
+            assert_eq!(
+                paths_walked() - before,
+                want_walked,
+                "{full} walked unexpected count"
+            );
+        }
+    }
+}
+
+/// #8363: [`DocPathWalk`] rejects malformed container delimiters and undecodable/malformed object
+/// keys just as `collect_paths_generic` does.
+#[test]
+fn doc_path_walk_rejects_malformed_containers_8363() {
+    const R: &str = "def r: if false then r else . end; ";
+    for (filter, bad) in [
+        ("paths", "[,]"),
+        ("leaf_paths", "[,]"),
+        ("paths", "{,}"),
+        ("leaf_paths", "{,}"),
+        ("paths", "[,1]"),
+        ("paths", "[1,,2]"),
+        ("leaf_paths", "[1,,2]"),
+        ("paths", "[1,2,]"),
+        ("paths", r#"{"a":1,"b"}"#),
+        ("leaf_paths", r#"{"a":1,"b"}"#),
+        ("paths", r#"{"a":1,,}"#),
+        ("paths", r#"{"a":{,}}"#),
+        ("leaf_paths", r#"{"a":[[,]]}"#),
+    ] {
+        let full = format!("{R}{filter}");
+        let ans = over_document(&full, bad).expect("runs over document");
+        assert!(
+            ans.error.is_some(),
+            "{full} on {bad} should error, got {ans:?}"
+        );
+    }
+}
+
+/// #8363: [`compile::FastLeaf::Length`] answers directly on every `OwnedValue` kind (matching the
+/// interpreter on null, strings, containers, exact/large ints, floats, `-0.0`, NaN, Inf,
+/// `NumberLiteral` spelling preservation #8366, and boolean errors).
+#[test]
+fn fast_leaf_length_agrees_with_interpreter_8363() {
+    const R: &str = "def r: if false then r else . end; ";
+    for filter in [
+        "null | length",
+        r#""" | length"#,
+        r#""hello" | length"#,
+        r#""é🎉" | length"#,
+        "[] | length",
+        "[1,2,3] | length",
+        "{} | length",
+        r#"{"a":1,"b":2} | length"#,
+        "0 | length",
+        "-42 | length",
+        "9007199254740993 | length",
+        "-9007199254740993 | length",
+        "(-9223372036854775807 - 1) | length",
+        "-1.50 | length",
+        "1.0 | length",
+        "1e3 | length",
+        "-100000000000000000001 | length",
+        "-0.0 | length",
+        "nan | length",
+        "infinite | length",
+        "(infinite | -.) | length",
+        "true | length",
+        "false | length",
+        "try (true | length) catch .",
+        "[range(10)] | paths | length",
+    ] {
+        let full = format!("{R}{filter}");
+        let (got, used) = machine_fast(&full, true);
+        let (slow, _) = machine_fast(&full, false);
+        assert_eq!(got, slow, "{full}");
+        assert!(used > 0, "{full} did not take FastLeaf::Length");
+    }
+}
+
+/// #8358: `[paths] | length` and `[leaf_paths] | length` run over documents via `over_node`
+/// without materializing the root, and over owned values (e.g. after `walk(.)`) via
+/// `eval_owned_direct_builtin` without writing through the reindex bridge.
+#[test]
+fn collected_paths_over_document_and_owned_8358() {
+    const R: &str = "def r: if false then r else . end; ";
+    for filter in [
+        "[paths] | length",
+        "[leaf_paths] | length",
+        "walk(.) | [paths] | length",
+        "walk(.) | [leaf_paths] | length",
+    ] {
+        let full = format!("{R}{filter}");
+        let owned = over_owned(&full, DOCUMENT);
+        let read = over_document(&full, DOCUMENT).expect("reads document");
+        assert_eq!(read, owned, "{full}");
+    }
 }

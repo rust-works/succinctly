@@ -18454,6 +18454,10 @@ fn has_direct_owned_builtin_head(expr: &Expr) -> bool {
         } if matches!(source.as_ref(), Expr::TrackedVar(_)) => has_direct_owned_builtin_head(body),
         Expr::Format(FormatType::Csv | FormatType::Tsv | FormatType::Sh | FormatType::Base64d)
         | Expr::Builtin(_) => true,
+        Expr::Array(inner) => matches!(
+            unwrap_paren(inner),
+            Expr::Builtin(Builtin::Paths | Builtin::LeafPaths)
+        ),
         _ => false,
     }
 }
@@ -18503,6 +18507,27 @@ fn eval_owned_direct_builtin_inner<S: EvalSemantics>(
             let res = format_owned::<S>(fmt, input, false).map(|s| OwnedValue::String(s.into()));
             Some(flow_from_owned_result(res, sink))
         }
+        // #8358: `[paths]` and `[leaf_paths]` directly over `&OwnedValue` without re-serializing
+        // `input` through `write_json_for_reindex`. Falls back to `None` if `input` is a compact
+        // shared DAG (`BRIDGE_SHARING_RATIO`) so `shared_value_ask` enforces VM memory bounds.
+        Expr::Array(inner)
+            if matches!(
+                unwrap_paren(inner),
+                Expr::Builtin(Builtin::Paths | Builtin::LeafPaths)
+            ) =>
+        {
+            let leaves_only = matches!(unwrap_paren(inner), Expr::Builtin(Builtin::LeafPaths));
+            let mut paths = Vec::new();
+            let mut current_path = Vec::new();
+            match collect_paths_owned_direct(input, leaves_only, &mut current_path, &mut paths) {
+                Ok(true) => Some(flow_from_owned_result(
+                    Ok(OwnedValue::Array(paths.into())),
+                    sink,
+                )),
+                Ok(false) => None,
+                Err(e) => Some(Flow::Escaped(Control::Error(e))),
+            }
+        }
         Expr::Builtin(b) => match b {
             Builtin::Add => Some(flow_from_owned_result(add_owned::<S>(input), sink)),
             Builtin::Join(sep) => Some(join_owned::<S>(sep, input, reentry, sink)),
@@ -18545,6 +18570,128 @@ fn eval_owned_direct_builtin_inner<S: EvalSemantics>(
         },
         _ => None,
     }
+}
+
+/// Direct owned `collect_paths` / `collect_leaf_paths` for [`eval_owned_direct_builtin_inner`]
+/// (#8358): walks `root` directly without writing it through `write_json_for_reindex`.
+///
+/// Guards nesting depth with [`super::eval_generic::guard_path_walk_depth`] and mirrors
+/// `owned_bridge`'s two-tier sharing probe: a capped probe (`BRIDGE_PROBE_NODES`) at 4096 paths,
+/// and if `root` holds more than `BRIDGE_PROBE_NODES` distinct nodes (`Deferred`), an uncapped
+/// probe (`u64::MAX`) at 65,536 paths so a shared DAG hidden behind a wide unshared sibling
+/// (e.g. `[[range(5000)], DAG20]`) still returns `Ok(false)` and falls through to `owned_bridge` ->
+/// `shared_value_ask` instead of expanding 2^N paths unguarded.
+fn collect_paths_owned_direct(
+    root: &OwnedValue,
+    leaves_only: bool,
+    current_path: &mut Vec<OwnedValue>,
+    paths: &mut Vec<OwnedValue>,
+) -> Result<bool, EvalError> {
+    const SHARE_CHECK_AT: usize = 4096;
+    const SHARE_UNCAPPED_AT: usize = 65_536;
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ShareProbe {
+        Unchecked,
+        Deferred,
+        Done,
+    }
+    fn walk(
+        root: &OwnedValue,
+        value: &OwnedValue,
+        leaves_only: bool,
+        current_path: &mut Vec<OwnedValue>,
+        paths: &mut Vec<OwnedValue>,
+        probe: &mut ShareProbe,
+    ) -> Result<bool, EvalError> {
+        super::eval_generic::guard_path_walk_depth(current_path.len())?;
+        match *probe {
+            ShareProbe::Unchecked if paths.len() >= SHARE_CHECK_AT => {
+                match root.written_and_held_nodes(BRIDGE_PROBE_NODES) {
+                    Some((written, held)) => {
+                        if written / BRIDGE_SHARING_RATIO >= held {
+                            return Ok(false);
+                        }
+                        *probe = ShareProbe::Done;
+                    }
+                    None => {
+                        *probe = ShareProbe::Deferred;
+                    }
+                }
+            }
+            ShareProbe::Deferred if paths.len() >= SHARE_UNCAPPED_AT => {
+                *probe = ShareProbe::Done;
+                match root.written_and_held_nodes(u64::MAX) {
+                    Some((written, held)) if written / BRIDGE_SHARING_RATIO < held => {}
+                    _ => return Ok(false),
+                }
+            }
+            _ => {}
+        }
+        match value {
+            OwnedValue::Object(entries) => {
+                if entries.is_empty() {
+                    if leaves_only {
+                        paths.push(OwnedValue::Array(crate::jq::ArrayVec::from_slice(
+                            &current_path[..],
+                        )));
+                    }
+                    return Ok(true);
+                }
+                for (key, val) in entries.iter_stored() {
+                    let mut component = OwnedValue::String(key.clone());
+                    if has_children(val) {
+                        share_path_component(&mut component);
+                    }
+                    current_path.push(component);
+                    if !leaves_only {
+                        paths.push(OwnedValue::Array(crate::jq::ArrayVec::from_slice(
+                            &current_path[..],
+                        )));
+                    }
+                    if !walk(root, val, leaves_only, current_path, paths, probe)? {
+                        current_path.pop();
+                        return Ok(false);
+                    }
+                    current_path.pop();
+                }
+                Ok(true)
+            }
+            OwnedValue::Array(arr) => {
+                if arr.is_empty() {
+                    if leaves_only {
+                        paths.push(OwnedValue::Array(crate::jq::ArrayVec::from_slice(
+                            &current_path[..],
+                        )));
+                    }
+                    return Ok(true);
+                }
+                for (i, val) in arr.iter().enumerate() {
+                    current_path.push(OwnedValue::Int(i as i64));
+                    if !leaves_only {
+                        paths.push(OwnedValue::Array(crate::jq::ArrayVec::from_slice(
+                            &current_path[..],
+                        )));
+                    }
+                    if !walk(root, val, leaves_only, current_path, paths, probe)? {
+                        current_path.pop();
+                        return Ok(false);
+                    }
+                    current_path.pop();
+                }
+                Ok(true)
+            }
+            _ => {
+                if leaves_only {
+                    paths.push(OwnedValue::Array(crate::jq::ArrayVec::from_slice(
+                        &current_path[..],
+                    )));
+                }
+                Ok(true)
+            }
+        }
+    }
+    let mut probe = ShareProbe::Unchecked;
+    walk(root, root, leaves_only, current_path, paths, &mut probe)
 }
 
 /// The length of bridge text past which [`owned_bridge`] first asks whether its value shares its
@@ -195163,5 +195310,139 @@ mod capacity_refusals_uncatchable_8370 {
                 "{filter}: expected ResourceLimit error from eval_generic, got {generic:?}"
             );
         }
+    }
+
+    /// #8358: `eval_owned_direct_builtin` on `[paths]`/`[leaf_paths]` handles `TrackedVar`
+    /// wrappers, rejects nesting past `MAX_PATH_WALK_DEPTH`, and falls back (`None`) on shared
+    /// DAGs both below and above `BRIDGE_PROBE_NODES` distinct nodes (two-tier probe).
+    #[test]
+    fn eval_owned_direct_paths_coverage_and_two_tier_probe_8358() {
+        let paths_arr = Expr::Array(Box::new(Expr::Builtin(Builtin::Paths)));
+        let leaf_paths_arr = Expr::Array(Box::new(Expr::Builtin(Builtin::LeafPaths)));
+
+        // (a) TrackedVar wrapper around `[paths]` exercises `has_direct_owned_builtin_head`.
+        let wrapped = Expr::As {
+            expr: Box::new(Expr::tracked_value(OwnedValue::Int(1))),
+            var: String::from("x"),
+            body: Box::new(paths_arr.clone()),
+        };
+        let mut obj = indexmap::IndexMap::new();
+        obj.insert(String::from("a"), OwnedValue::Int(1));
+        obj.insert(String::from("empty"), OwnedValue::Array(ArrayVec::new()));
+        let sample = OwnedValue::Object(obj.into());
+        let mut out = Vec::new();
+        let flow = eval_owned_direct_builtin::<JqSemantics>(
+            &wrapped,
+            &sample,
+            false,
+            Reentry::REBUILT,
+            &mut |v| {
+                out.push(v);
+                Demand::Continue
+            },
+        );
+        assert!(matches!(flow, Some(Flow::Exhausted)));
+        assert_eq!(out.len(), 1);
+
+        // Build a compact shared binary DAG of depth `d` (2^(d+1) - 1 nodes spelled out).
+        let make_dag = |depth: usize| {
+            let mut v = OwnedValue::Int(0);
+            for _ in 0..depth {
+                v = OwnedValue::Array(ArrayVec::from_array([v.clone(), v]));
+            }
+            v
+        };
+
+        // (b1) Shared DAG >= 4096 paths in an Array root -> capped probe returns `None` (`Ok(false)`).
+        let dag_arr = make_dag(14);
+        assert!(eval_owned_direct_builtin::<JqSemantics>(
+            &paths_arr,
+            &dag_arr,
+            false,
+            Reentry::REBUILT,
+            &mut |_| Demand::Continue,
+        )
+        .is_none());
+
+        // (b2) Shared DAG >= 4096 paths nested inside an Object root -> propagates `Ok(false)`
+        // through the Object arm as well.
+        let mut dag_obj_map = indexmap::IndexMap::new();
+        dag_obj_map.insert(String::from("d"), dag_arr);
+        let dag_obj = OwnedValue::Object(dag_obj_map.into());
+        assert!(eval_owned_direct_builtin::<JqSemantics>(
+            &leaf_paths_arr,
+            &dag_obj,
+            false,
+            Reentry::REBUILT,
+            &mut |_| Demand::Continue,
+        )
+        .is_none());
+
+        // (b3) Shared DAG hidden behind 5,000 unshared distinct nodes -> capped probe hits cap
+        // (`Deferred`), uncapped probe at 65,536 paths detects sharing and returns `None`.
+        let wide: Vec<OwnedValue> = (0..5000).map(OwnedValue::Int).collect();
+        let wide_and_dag = OwnedValue::Array(ArrayVec::from_array([
+            OwnedValue::Array(wide.into()),
+            make_dag(18),
+        ]));
+        assert!(eval_owned_direct_builtin::<JqSemantics>(
+            &paths_arr,
+            &wide_and_dag,
+            false,
+            Reentry::REBUILT,
+            &mut |_| Demand::Continue,
+        )
+        .is_none());
+
+        // (b4) Genuine unshared 70,000-element array -> `Deferred` -> uncapped probe confirms
+        // no sharing (`Done`) -> answers directly.
+        let unshared: Vec<OwnedValue> = (0..70_000).map(OwnedValue::Int).collect();
+        let unshared_val = OwnedValue::Array(unshared.into());
+        let mut unshared_out = Vec::new();
+        let flow = eval_owned_direct_builtin::<JqSemantics>(
+            &paths_arr,
+            &unshared_val,
+            false,
+            Reentry::REBUILT,
+            &mut |v| {
+                unshared_out.push(v);
+                Demand::Continue
+            },
+        );
+        assert!(matches!(flow, Some(Flow::Exhausted)));
+        assert!(matches!(&unshared_out[..], [OwnedValue::Array(items)] if items.len() == 70_000));
+
+        // (b5) Mildly shared (2x) value with <= `BRIDGE_PROBE_NODES` distinct nodes and >= 4096
+        // paths -> capped probe returns `Some` below `BRIDGE_SHARING_RATIO` (`*probe = Done`) and
+        // answers directly.
+        let half = OwnedValue::Array((0..2100).map(OwnedValue::Int).collect::<Vec<_>>().into());
+        let mild = OwnedValue::Array(ArrayVec::from_array([half.clone(), half]));
+        let mut mild_out = Vec::new();
+        let flow = eval_owned_direct_builtin::<JqSemantics>(
+            &paths_arr,
+            &mild,
+            false,
+            Reentry::REBUILT,
+            &mut |v| {
+                mild_out.push(v);
+                Demand::Continue
+            },
+        );
+        assert!(matches!(flow, Some(Flow::Exhausted)));
+        assert!(matches!(&mild_out[..], [OwnedValue::Array(items)] if items.len() == 4202));
+
+        // (c) Nesting past `MAX_PATH_WALK_DEPTH` returns `Flow::Escaped(Control::Error(_))`.
+        let mut deep = OwnedValue::Int(0);
+        for _ in 0..400 {
+            deep = OwnedValue::Array(ArrayVec::from_array([deep]));
+        }
+        let flow = eval_owned_direct_builtin::<JqSemantics>(
+            &paths_arr,
+            &deep,
+            false,
+            Reentry::REBUILT,
+            &mut |_| Demand::Continue,
+        );
+        assert!(matches!(flow, Some(Flow::Escaped(Control::Error(_)))));
     }
 }

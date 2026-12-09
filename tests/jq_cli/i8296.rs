@@ -117,9 +117,9 @@ fn native_path_builtins_read_the_document_through_its_index_8296() -> Result<()>
             "[[[\"users\",0,\"id\"],0],[[\"users\",0,\"name\"],\"u0\"],[[\"users\",0,\"score\"],0]]\n",
             1,
         ),
-        // A path generator alone and `del` keep the materialized document: their bridge beat the
-        // shipped route.
-        ("[paths] | length", "4404\n", 0),
+        // Unpredicated `[paths]` reads the document through its index (#8363, #8358); predicated
+        // `paths(f)` and `del` still keep the materialized document.
+        ("[paths] | length", "4404\n", 1),
         (
             r#"[paths(type == "number")] | .[0:2]"#,
             "[[\"users\",0,\"id\"],[\"users\",0,\"score\"]]\n",

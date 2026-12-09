@@ -16909,6 +16909,75 @@ impl<C: DocumentCursor, S: EvalSemantics> DocNodes for CursorDocument<C, S> {
         }
     }
 
+    fn path_array_first(&self, node: usize) -> Result<Option<(usize, NodeKind)>, EvalError> {
+        let c = self.cursor(node)?;
+        let Some(elements) = c.value().as_array() else {
+            // patchcov: coverage tolerate-line reason="unreachable: caller checked NodeKind::Array"
+            return Ok(None);
+        };
+        match elements.uncons_cursor() {
+            Some((first, _)) => self.check_path_element(node, &first, true).map(Some),
+            None => {
+                empty_elements_tail_gap_ok(&elements, Some(&c))?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn path_array_next(
+        &self,
+        node: usize,
+        elem: usize,
+    ) -> Result<Option<(usize, NodeKind)>, EvalError> {
+        let c = self.cursor(elem)?;
+        match c.next_element() {
+            Some(next) => self.check_path_element(node, &next, false).map(Some),
+            None if trailing_element_gap_ok(&c, b']') => Ok(None),
+            None => Err(self.malformed_elements(node)),
+        }
+    }
+
+    fn path_object_fields(
+        &self,
+        node: usize,
+        out: &mut Vec<(OwnedValue, usize, NodeKind)>,
+    ) -> Result<(), EvalError> {
+        let c = self.cursor(node)?;
+        let Some(fields) = c.value().as_object_rendered() else {
+            // patchcov: coverage tolerate-line reason="unreachable: caller checked NodeKind::Object"
+            return Ok(());
+        };
+        let checked = effective_fields_checked(&fields, S::COLLAPSE_DUPLICATE_KEYS)?;
+        if checked.is_empty() {
+            empty_fields_tail_gap_ok(&fields, Some(&c))?;
+            return Ok(());
+        }
+        if out.try_reserve(checked.len()).is_err() {
+            // patchcov: coverage tolerate-line reason="unreachable: checked already allocated at least as many field entries"
+            return Err(cannot_reserve_cross_product(&[checked.len()]));
+        }
+        for field in checked {
+            let Some(key) = key_display_string(&field.key) else {
+                // patchcov: coverage tolerate-line reason="unreachable: effective_fields_checked already rejected malformed keys"
+                return Err(fields.malformed_member_error());
+            };
+            // `DocPathWalk` is only compiled in jq mode (`!self.staged`).
+            debug_assert_ne!(S::TAG, EvalTag::Yq);
+            let mut component = OwnedValue::String(key.into_owned().into());
+            let kind = match field.value.type_name() {
+                "object" => NodeKind::Object,
+                "array" => NodeKind::Array,
+                _ => NodeKind::Scalar,
+            };
+            // #7260: every path beneath a container repeats this key.
+            if field.value.is_iterable() {
+                share_path_component(&mut component);
+            }
+            out.push((component, field.value_cursor.node_id(), kind));
+        }
+        Ok(())
+    }
+
     fn eval(&self, expr: &Expr, node: usize, out: &mut Vec<DocVal>) -> Option<Control> {
         self.eval_remembering(expr, node, out, true)
     }
@@ -16919,6 +16988,42 @@ impl<C: DocumentCursor, S: EvalSemantics> DocNodes for CursorDocument<C, S> {
 }
 
 impl<C: DocumentCursor, S: EvalSemantics> CursorDocument<C, S> {
+    /// Resolve `elem`'s [`NodeKind`] and check its array delimiter gap in one `text_position()`
+    /// lookup for JSON (`C::HAS_DELIMITER_CHECKS`), avoiding a second `rank1`+`ib_select1` and
+    /// skipping scalar literal decoding during `paths`/`leaf_paths` walks (#8363).
+    #[inline]
+    fn check_path_element(
+        &self,
+        array_node: usize,
+        elem: &C,
+        is_first: bool,
+    ) -> Result<(usize, NodeKind), EvalError> {
+        if C::HAS_DELIMITER_CHECKS {
+            let kind = match elem.text_position() {
+                Some(pos) => {
+                    if !elem.element_gap_ok_at(pos, is_first) {
+                        return Err(self.malformed_elements(array_node));
+                    }
+                    match elem.doc_text().get(pos) {
+                        Some(b'{') => NodeKind::Object,
+                        Some(b'[') => NodeKind::Array,
+                        _ => NodeKind::Scalar,
+                    }
+                }
+                // patchcov: coverage tolerate-line reason="unreachable: valid JSON cursors always resolve a text position"
+                None => NodeKind::Scalar,
+            };
+            Ok((elem.node_id(), kind))
+        } else {
+            let kind = match elem.value().type_name() {
+                "object" => NodeKind::Object,
+                "array" => NodeKind::Array,
+                _ => NodeKind::Scalar,
+            };
+            Ok((elem.node_id(), kind))
+        }
+    }
+
     /// [`DocNodes::eval`], or [`DocNodes::eval_alone`] (`remember: false`, the memo set aside
     /// while the leaf runs, [`doc_memo::suspend`]).
     fn eval_remembering(
@@ -17024,6 +17129,32 @@ pub(crate) fn with_json_document<R>(text: &str, f: impl FnOnce(&dyn DocNodes) ->
     let root = index.root(text.as_bytes());
     let _slots = slot_memo::enter(root.document_token());
     f(&CursorDocument::<_, JqSemantics>::new(root))
+}
+
+/// #8363: `DocNodes::path_array_first` / `path_array_next` / `path_object_fields` over a non-JSON
+/// cursor (`!C::HAS_DELIMITER_CHECKS`, YAML) classify scalar, array, and object children.
+#[cfg(test)]
+#[test]
+fn cursor_document_path_walk_helpers_cover_yaml_8363() {
+    let bytes = b"- scalar\n- [1]\n- {k: v}\n";
+    let index = crate::yaml::YamlIndex::build(bytes).expect("valid yaml");
+    let root = index.root(bytes).first_child().expect("yaml document root");
+    let _slots = slot_memo::enter(root.document_token());
+    let doc = CursorDocument::<_, JqSemantics>::new(root);
+    let seq = doc.root();
+    let (e0, k0) = doc.path_array_first(seq).expect("first").expect("elem 0");
+    assert_eq!(k0, NodeKind::Scalar);
+    let (e1, k1) = doc.path_array_next(seq, e0).expect("next").expect("elem 1");
+    assert_eq!(k1, NodeKind::Array);
+    let (e2, k2) = doc.path_array_next(seq, e1).expect("next").expect("elem 2");
+    assert_eq!(k2, NodeKind::Object);
+    assert!(doc.path_array_next(seq, e2).expect("end").is_none());
+
+    let mut fields = Vec::new();
+    doc.path_object_fields(e2, &mut fields).expect("fields");
+    assert_eq!(fields.len(), 1);
+    assert_eq!(fields[0].0, OwnedValue::String("k".into()));
+    assert_eq!(fields[0].2, NodeKind::Scalar);
 }
 
 /// A run that stays lazy on a document that does not decode remembers nothing more of it (#8251's
