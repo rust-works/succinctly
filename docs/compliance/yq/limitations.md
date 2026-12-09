@@ -2517,10 +2517,12 @@ Three shapes still differ:
   `[null,7]`.
 - **Reading `first`** follows yq's operator since #8464: a non-empty sequence answers its element 0, a mapping its first key as a string, and a scalar, `null`, `[]` and `{}` answer nothing, exit 0 (`map(first)` over `["x"]` is `[]`).
   It used to read as jq's `.[0]`: `Cannot index string with number` on a string and `null` on `null` or `[]`.
-  Three differences remain around it.
+  Five differences remain around it.
   The first key is a plain string here, so `first | is_key` over a mapping is `false`, where yq's key node answers `true`.
   The wording of `first | keys` and `first | to_entries` over a mapping differs (`string ("a") has no keys`, where yq says `cannot get keys of !!str, keys only works for maps and arrays`).
   Over several documents, the `---` before a result that a later `first` computes follows the per-run rule of the section above.
+  `(first) | path` and `[(first) | key]` over a mapping answer `[0]`, where yq answers `["a"]` and `[]`: the first key is read as a value with no node behind it.
+  A mapping whose first key is a collection (`{? [1]: x}`, `{? {q: 1}: x}`) answers that key stringified, so `[[1]]` and `{}` where yq answers `[1]` and `{"q":1}`.
 
 Under `--jq-extensions`, `path(first)` on an empty sequence or `null` yields no path (yq has no
 `path`), where `path(nth(0))` yields `[0]`: bare `first` follows yq's operator there, not jq's
