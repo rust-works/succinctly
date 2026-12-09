@@ -7840,3 +7840,195 @@ fn shared_value_code_handles_labels_inputs_and_leaf_paths_8533() {
         );
     }
 }
+
+/// #8408, #8377: `[...]` collectors and `map(f)` over a potential document node fuse with their
+/// longest chainable prefix of following pipe stages into one over-node leaf (`path = true`,
+/// `native = false`, `owned_expr` lowered for `map`/`select`/`first`/`last`). Over a document
+/// node, `doc.eval_alone` keeps the `LazySeq` lazy across `length`, `.[0]`, `.[:k]`, `first`,
+/// `last`, and chained `map(g)`. Over an owned value, `Interp::eval` runs the lowered expression
+/// directly without the re-index bridge or `_sp_map`.
+#[test]
+fn array_and_map_chains_fuse_over_document_nodes_and_match_jq_8408_8377() {
+    const R: &str = "def r: if false then r else . end; ";
+    let shape = |filter: &str| {
+        with_prelude(|prelude| {
+            let it = Interp::new(prelude);
+            let code = compile::compile(&it, &program(filter)).expect("compiles");
+            let fused = code
+                .leaves
+                .iter()
+                .find(|leaf| leaf.path && !leaf.native && matches!(leaf.expr, Expr::Pipe(_)));
+            (
+                fused.is_some(),
+                fused.is_some_and(|leaf| leaf.owned_expr.is_some()),
+                code.funcs.iter().any(|f| &*f.name == "_sp_map"),
+            )
+        })
+    };
+    for (filter, want) in [
+        // `[.[]]` chains: pure `Interp::eval` (no lowering needed) except when `first`/`last`/`map`/`select` appear.
+        ("[.[]] | length", (true, false, false)),
+        ("[.[]] | .[0]", (true, false, false)),
+        ("[.[]] | .[:2]", (true, false, false)),
+        ("[.[]] | first", (true, true, false)),
+        ("[.[]] | last", (true, true, false)),
+        ("[.[]] | map(. + 1) | length", (true, true, false)),
+        ("[.[] | select(. > 0)] | length", (true, true, false)),
+        ("[.[]] | length | r", (true, false, false)),
+        ("[.[]] | .[0] | r", (true, false, false)),
+        // `map(f)` chains: fused into one over-node leaf with `owned_expr` lowered and no `_sp_map`.
+        ("map(. + 1) | length", (true, true, false)),
+        ("map(. + 1) | .[0]", (true, true, false)),
+        ("map(. + 1) | .[:2]", (true, true, false)),
+        ("map(. + 1) | first", (true, true, false)),
+        ("map(. + 1) | last", (true, true, false)),
+        ("map(.) | length", (true, true, false)),
+        ("map(. + 1) | map(. * 2) | length", (true, true, false)),
+        ("map(select(. > 0)) | length", (true, true, false)),
+        ("map(. + 1) | length | r", (true, true, false)),
+        // Standalone `map(. + 1)` over a potential document node stays `_sp_map` (#8352).
+        ("map(. + 1)", (false, false, true)),
+        // Non-chainable heads/tails stay unfused:
+        // - `break` inside `map` (#8367)
+        (
+            "label $out | map(if . == 2 then break $out else . end) | length",
+            (false, false, true),
+        ),
+        // - call inside `map`
+        ("map(r) | length", (false, false, true)),
+        // - generator after `[.[]]`
+        ("[.[]] | .[]", (false, false, false)),
+        // - `as` binding does not fuse (keeps `#8251` memo sharing on `[.[]] as $x | .[7]`)
+        ("[.[]] as $x | .[7]", (false, false, false)),
+        // - input-free array constructor does not fuse as a document lazy chain
+        (". as $x | [1, 2, $x] | length", (false, false, false)),
+    ] {
+        let full = format!("{R}{filter}");
+        assert_eq!(shape(&full), want, "{filter}");
+    }
+
+    // Over a document node vs over a materialized copy: every shape agrees on arrays, nested
+    // containers, objects, empty containers, free variables, empty/error tails, and non-iterable
+    // inputs (including jq's error messages).
+    let docs = [
+        "[10,20,30,40]",
+        "[]",
+        r#"[{"a":1},{"a":2}]"#,
+        "[[1,2],[3],[4,5,6]]",
+        r#"{"a":1,"b":2}"#,
+        "{}",
+        "null",
+        "1",
+        r#""abc""#,
+        "true",
+    ];
+    for doc in docs {
+        for body in [
+            "[.[]] | length",
+            "[.[]] | .[0]",
+            "[.[]] | .[-1]",
+            "[.[]] | .[:2]",
+            "[.[]] | first",
+            "[.[]] | last",
+            "[.[]] | length | r",
+            "[.[]] | .[0] | r",
+            "[.[]] | empty",
+            "[.[]] | .a",
+            "[.[]] | .a?",
+            "[.[] | select(. != null)] | length",
+            "[.[]] | map(.) | length",
+            ". as $x | [.[]] | . + [$x]",
+            "map(.) | length",
+            "map(.) | .[0]",
+            "map(.) | .[-1]",
+            "map(.) | .[:2]",
+            "map(.) | first",
+            "map(.) | last",
+            "map(.) | map(.) | length",
+            "map(select(. != null)) | length",
+            "map(.) | length | r",
+            "map(.) | empty",
+            "map(.) | .a",
+            "map(.) | .a?",
+            ". as $x | map(.) | . + [$x]",
+        ] {
+            let filter = format!("{R}{body}");
+            let owned = over_owned(&filter, doc);
+            let read = over_document(&filter, doc).expect("reads document");
+            assert_eq!(read, owned, "{doc} | {body}");
+        }
+    }
+
+    // Deeply nested owned arrays (>384 levels) and shared DAGs (2^30 leaves if serialized) never
+    // fall through to the JSON re-index bridge across fused `[...]` and `map(...)` chains.
+    for (prefix, want) in [
+        ("reduce range(500) as $i (0; [.])", "1"),
+        ("[1] | reduce range(30) as $_ (.; [., .])", "2"),
+    ] {
+        for tail in [
+            "[.[]] | length",
+            "[.[]] | .[0] | length",
+            "map(.) | length",
+            "map(.) | map(.) | length",
+            "map(.) | first | length",
+            "map(.) | last | length",
+        ] {
+            // Route through `def f` so `owned_top == false` inside `f`, exercising the fused
+            // `lazy_chain_leaf` owned-value path directly on deep and shared inputs.
+            let full = format!("{R}def f: {tail}; {prefix} | f");
+            assert_eq!(machine(&full), ok(&[want]), "{prefix} | {tail}");
+        }
+    }
+}
+
+/// #8408: after a mid-loop memo switch materializes the root array during `[.[]] as $x | ...`,
+/// `to_owned_all_cursors`'s post-switch sequential fast path still hands out the exact same shared
+/// `Rc` containers as `root` (#8251), including mixed arrays containing strings.
+#[cfg(feature = "std")]
+#[test]
+fn post_switch_to_owned_all_cursors_preserves_sharing_8408() {
+    let mut text = String::from("[");
+    for i in 0..200usize {
+        if i > 0 {
+            text.push(',');
+        }
+        use core::fmt::Write;
+        if i == 100 {
+            let _ = write!(text, r#""mid""#);
+        } else if i == 101 {
+            let _ = write!(text, "{i}");
+        } else {
+            let _ = write!(text, "[{i},{}]", i + 1);
+        }
+    }
+    text.push(']');
+
+    let filter = "def r: if false then r else . end; [.[]] as $x | r | [$x[0], .[0], $x[150], .[150], $x[100], .[100], $x[101], .[101]]";
+    let read = over_document(filter, &text).expect("reads document");
+    let owned = over_owned(filter, &text);
+    assert_eq!(read, owned);
+
+    // Verify pointer identity (`jv_identical`) between a post-switch element (index 150) produced
+    // by `to_owned_all_cursors`'s sequential fast path and the materialized root's own element.
+    super::super::super::eval_generic::with_json_document(&text, |doc| {
+        doc.begin(false);
+        let mut out = Vec::new();
+        assert!(doc
+            .eval(&Expr::array(Expr::Iterate), doc.root(), &mut out)
+            .is_none());
+        assert!(doc.whole(), "expected mid-loop switch to materialize root");
+        let [DocVal::Owned(OwnedValue::Array(elems))] = &out[..] else {
+            panic!("expected owned array from [.[]]: {out:?}");
+        };
+        let OwnedValue::Array(root_elems) = doc.owned(doc.root()).expect("root") else {
+            panic!("expected root array");
+        };
+        assert_eq!(elems.len(), 200);
+        assert!(
+            jv_identical(&elems[150], &root_elems[150]),
+            "post-switch element 150 must share storage with root.[150]"
+        );
+        assert_eq!(elems[100], root_elems[100]);
+        assert_eq!(elems[101], root_elems[101]);
+    });
+}

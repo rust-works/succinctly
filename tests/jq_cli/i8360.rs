@@ -55,8 +55,12 @@ fn run_logged(program: &str, file: &Path, dir: &Path) -> Result<(String, Vec<Str
 }
 
 /// 3,000 `[N,N+1]` pairs collected on the machine (the recursive `def` routes the program there)
-/// answer as jq does and switch to the materialized document once, with at most 65 entries in the
-/// embed table: the memo switched after the leaf before, holding one entry per pair (3,000).
+/// answer as jq does:
+/// - when the collector must materialize (`as $x`, or piped into a `def` call), it switches to the
+///   materialized document once, with at most 65 entries in the embed table (the memo switched
+///   after the leaf before #8360, holding one entry per pair: 3,000);
+/// - when the collector is followed by a chainable consumer (`| length`, `| .[k]`), #8408 keeps
+///   the sequence lazy over the document without materializing or switching at all.
 #[test]
 fn collecting_every_container_of_an_array_switches_at_65_entries_8360() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -65,10 +69,10 @@ fn collecting_every_container_of_an_array_switches_at_65_entries_8360() -> Resul
     std::fs::write(&file, format!("[{}]", pairs.join(",")))?;
     let def = "def d($n): if $n <= 0 then . else d($n - 1) end; ";
     for (program, want) in [
-        ("[.[]] | length", "3000\n"),
-        ("[.[]] | .[2999]", "[2999,3000]\n"),
-        ("[.[] | .] | .[0]", "[0,1]\n"),
-        (". as $x | [.[]] | length", "3000\n"),
+        ("[.[]] as $x | ($x | length)", "3000\n"),
+        ("[.[]] as $x | .[2999]", "[2999,3000]\n"),
+        ("[.[] | .] as $x | $x[0]", "[0,1]\n"),
+        ("[.[]] | d(0) | length", "3000\n"),
     ] {
         let (out, log) = run_logged(&format!("{def}{program}"), &file, dir.path())?;
         assert_eq!(out, want, "{program}");
@@ -91,6 +95,21 @@ fn collecting_every_container_of_an_array_switches_at_65_entries_8360() -> Resul
             "{program}: the table held {} entries at the switch: the memo registered one per \
              element again",
             entries[0]
+        );
+    }
+    // #8408: chainable `[...]` collectors stay lazy over the document and never switch.
+    for (program, want) in [
+        ("[.[]] | length", "3000\n"),
+        ("[.[]] | .[2999]", "[2999,3000]\n"),
+        ("[.[] | .] | .[0]", "[0,1]\n"),
+        (". as $x | [.[]] | length", "3000\n"),
+    ] {
+        let (out, log) = run_logged(&format!("{def}{program}"), &file, dir.path())?;
+        assert_eq!(out, want, "{program}");
+        assert_eq!(
+            log.iter().filter(|l| *l == "switched").count(),
+            0,
+            "{program}: expected lazy chain without memo switch: {log:?}"
         );
     }
     Ok(())

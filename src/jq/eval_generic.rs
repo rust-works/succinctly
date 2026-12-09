@@ -1265,8 +1265,25 @@ pub fn to_owned_cursor<S: EvalSemantics, C: DocumentCursor>(
     // #7977 step 9: inside a call machine run over this document, what is built here is
     // remembered, so every later materialization of it, or of a node inside it, shares it.
     if S::TAG == EvalTag::Jq && doc_memo::active() {
+        let doc = cursor.document_token();
+        if doc_memo::is_whole_doc(doc) {
+            // Once the whole root is in `embed_table`, every container in `doc` is already
+            // covered and `m.work` is no longer consulted (`doc_memo::state`). Skip the BTreeMap
+            // span lookup and `charge`; only strings still share via `doc_memo` (#8408).
+            if cursor.is_container() || cursor.value().type_name() != "string" {
+                return to_owned_cursor_unremembered::<S, C>(cursor);
+            }
+            if let Some(shared) = doc_memo::string_for(cursor) {
+                return Ok(shared);
+            }
+            let mut result = to_owned_cursor_unremembered::<S, C>(cursor);
+            if let Ok(value) = &mut result {
+                doc_memo::note(cursor, value);
+            }
+            return result;
+        }
         if !cursor.is_container() {
-            doc_memo::charge(cursor.document_token(), 1);
+            doc_memo::charge(doc, 1);
             // A number, a boolean or `null` is as cheap to build as to look up.
             if cursor.value().type_name() != "string" {
                 return to_owned_cursor_unremembered::<S, C>(cursor);
@@ -1424,7 +1441,59 @@ pub fn to_owned_all<'a, S: EvalSemantics, V: DocumentValue + 'a>(
 pub fn to_owned_all_cursors<'a, S: EvalSemantics, C: DocumentCursor + 'a>(
     cursors: impl IntoIterator<Item = &'a C>,
 ) -> Result<Vec<OwnedValue>, EvalError> {
-    cursors.into_iter().map(to_owned_cursor::<S, _>).collect()
+    let iter = cursors.into_iter();
+    if S::TAG != EvalTag::Jq || !doc_memo::active() {
+        return iter.map(to_owned_cursor::<S, _>).collect();
+    }
+    let mut out = vec_with_capacity(iter.size_hint().0);
+    // After a mid-loop switch materializes the whole root array into `embed_table`, direct
+    // sequential children of that root can be cloned straight from the root's `OwnedValue::Array`
+    // instead of climbing `embed_descendant_shared` -> `cursor_parent_and_slot` per element
+    // (#8408).
+    let mut run: Option<(usize, OwnedValue, C, usize)> = None;
+    let mut tried_latch = false;
+    for cursor in iter {
+        if let Some((doc, root_val, prev, next_idx)) = &mut run {
+            if cursor.document_token() == *doc
+                && prev
+                    .next_sibling()
+                    .is_some_and(|s| s.node_id() == cursor.node_id())
+            {
+                if let OwnedValue::Array(items) = root_val {
+                    if let Some(elem) = items.get(*next_idx) {
+                        let val = if cursor.is_container() || !matches!(elem, OwnedValue::String(_))
+                        {
+                            elem.clone()
+                        } else {
+                            to_owned_cursor::<S, _>(cursor)?
+                        };
+                        out.push(val);
+                        *prev = *cursor;
+                        *next_idx += 1;
+                        continue;
+                    }
+                }
+            }
+            run = None;
+        }
+        let val = to_owned_cursor::<S, _>(cursor)?;
+        out.push(val);
+        let doc = cursor.document_token();
+        if !tried_latch && doc_memo::is_whole_doc(doc) && cursor.materializes_members_one_to_one() {
+            tried_latch = true;
+            if let Some((root_id, root_val)) = embed_table::sole_descending_array(doc) {
+                if let Ok(Some((parent, CursorSlot::Element(idx)))) = cursor_parent_and_slot(cursor)
+                {
+                    if parent.node_id() == root_id {
+                        if let Ok(idx) = usize::try_from(idx) {
+                            run = Some((doc, root_val, *cursor, idx + 1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// [`to_owned_all_cursors`], except that a container node named more than
@@ -14083,6 +14152,29 @@ mod embed_table {
         })
     }
 
+    /// If the table holds only a single descending array entry for `document` (no other bindings
+    /// and no lazy entries), return its `(node_id, array)` so [`super::to_owned_all_cursors`] can
+    /// clone direct sequential children without climbing per element (#8408).
+    pub(crate) fn sole_descending_array(document: usize) -> Option<(usize, OwnedValue)> {
+        if LAZY.with(|l| !l.borrow().is_empty()) {
+            return None;
+        }
+        TABLE.with(|t| {
+            let t = t.borrow();
+            if t.len() != 1 {
+                return None;
+            }
+            let e = &t[0];
+            if !e.descends || e.document != document {
+                return None;
+            }
+            match e.value.as_ref()? {
+                val @ OwnedValue::Array(_) => Some((e.node, val.clone())),
+                _ => None,
+            }
+        })
+    }
+
     /// Whether the members of `(parent, document)` spell distinct keys,
     /// `compute`d once and remembered while a descending entry lives (#3897).
     pub(crate) fn distinct_keys(
@@ -14336,6 +14428,10 @@ mod embed_table {
     ) {
     }
     pub(crate) fn descending_for(_node: usize, _document: usize) -> Option<OwnedValue> {
+        None
+    }
+
+    pub(crate) fn sole_descending_array(_document: usize) -> Option<(usize, OwnedValue)> {
         None
     }
 
@@ -16049,6 +16145,7 @@ mod doc_memo {
     std::thread_local! {
         static MEMO: RefCell<Option<Memo>> = const { RefCell::new(None) };
         static ACTIVE: Cell<bool> = const { Cell::new(false) };
+        static WHOLE_DOC: Cell<Option<usize>> = const { Cell::new(None) };
     }
 
     /// While a run over `document` lasts: what [`enter`] answers, dropped with the run. It holds
@@ -16057,7 +16154,7 @@ mod doc_memo {
     /// [`suspend`]s it) leaves it so. Recomputed from whether a memo is in place, the activity came
     /// back on for a lazy memo, which then registered every copy the run made in a table no state
     /// ever answered, and scanned it per copy (#8410).
-    pub(crate) struct Scope(Option<Memo>, bool);
+    pub(crate) struct Scope(Option<Memo>, bool, Option<usize>);
 
     impl Drop for Scope {
         fn drop(&mut self) {
@@ -16067,7 +16164,18 @@ mod doc_memo {
                 MEMO.with(|m| m.borrow().as_ref().is_some_and(|m| !m.lazy)),
                 "a memo is active exactly when it is in place and not lazy"
             );
+            debug_assert_eq!(
+                self.2,
+                MEMO.with(|m| {
+                    m.borrow()
+                        .as_ref()
+                        .filter(|m| m.root && !m.lazy)
+                        .map(|m| m.document)
+                }),
+                "WHOLE_DOC matches the restored memo's root state"
+            );
             ACTIVE.with(|a| a.set(self.1));
+            WHOLE_DOC.with(|w| w.set(self.2));
             if let Some(mut memo) = memo {
                 // Newest first, as the table pops its entries.
                 while memo.guards.pop().is_some() {}
@@ -16090,7 +16198,11 @@ mod doc_memo {
                 switches,
             })
         });
-        Scope(previous, ACTIVE.with(|a| a.replace(true)))
+        Scope(
+            previous,
+            ACTIVE.with(|a| a.replace(true)),
+            WHOLE_DOC.with(|w| w.replace(None)),
+        )
     }
 
     /// Set the run's memo aside until the answer is dropped (#8296): what is materialized
@@ -16098,12 +16210,22 @@ mod doc_memo {
     /// shipped route. The entries the memo registered stay in the embed table.
     pub(crate) fn suspend() -> Scope {
         let previous = MEMO.with(|m| m.borrow_mut().take());
-        Scope(previous, ACTIVE.with(|a| a.replace(false)))
+        Scope(
+            previous,
+            ACTIVE.with(|a| a.replace(false)),
+            WHOLE_DOC.with(|w| w.replace(None)),
+        )
     }
 
     #[inline]
     pub(crate) fn active() -> bool {
         ACTIVE.with(Cell::get)
+    }
+
+    /// Whether the active memo already holds the whole root of `document` (#8408).
+    #[inline]
+    pub(crate) fn is_whole_doc(document: usize) -> bool {
+        WHOLE_DOC.with(Cell::get) == Some(document)
     }
 
     /// Drop every registered subtree, before the root is materialized in their place: built
@@ -16179,6 +16301,7 @@ mod doc_memo {
         // Newest first, as the table pops its entries.
         while guards.pop().is_some() {}
         ACTIVE.with(|a| a.set(false));
+        WHOLE_DOC.with(|w| w.set(None));
     }
 
     /// An array holding every subtree the run registered, so that its holder is a handle on all
@@ -16318,6 +16441,7 @@ mod doc_memo {
             m.spans.insert(node, end);
             if cursor.parent().is_none() {
                 m.root = true;
+                WHOLE_DOC.with(|w| w.set(Some(document)));
             }
             m.guards.push(guard);
             !m.root && m.spans.len() > ENTRIES
@@ -16341,6 +16465,10 @@ mod doc_memo {
     pub(crate) fn charge(_document: usize, _nodes: usize) {}
     #[inline]
     pub(crate) fn active() -> bool {
+        false
+    }
+    #[inline]
+    pub(crate) fn is_whole_doc(_document: usize) -> bool {
         false
     }
     pub(crate) fn state(_over_reads: bool) -> (bool, Option<bool>) {

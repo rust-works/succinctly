@@ -4068,27 +4068,26 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         let mut rest = Vec::new();
         let mut full = false;
         let it = self.it;
-        let end = self
-            .it
-            .eval(&leaf.expr, &env, input, Reg::top(), &mut |v, _| {
-                if first.is_none() {
-                    first = Some(v);
-                } else {
-                    // Uncounted by the machine, as an accumulator is, but grown fallibly, and
-                    // a growth is a check point of the leaf's meter (#8381).
-                    if rest.len() == rest.capacity() {
-                        if rest.capacity() >= METER_SLOTS {
-                            it.meter_growth(rest.capacity())?;
-                        }
-                        if reserve(&mut rest).is_err() {
-                            full = true;
-                            return Err(Raise::Stop);
-                        }
+        let body = leaf.owned_expr.as_ref().unwrap_or(&leaf.expr);
+        let end = self.it.eval(body, &env, input, Reg::top(), &mut |v, _| {
+            if first.is_none() {
+                first = Some(v);
+            } else {
+                // Uncounted by the machine, as an accumulator is, but grown fallibly, and
+                // a growth is a check point of the leaf's meter (#8381).
+                if rest.len() == rest.capacity() {
+                    if rest.capacity() >= METER_SLOTS {
+                        it.meter_growth(rest.capacity())?;
                     }
-                    rest.push(v);
+                    if reserve(&mut rest).is_err() {
+                        full = true;
+                        return Err(Raise::Stop);
+                    }
                 }
-                Ok(())
-            });
+                rest.push(v);
+            }
+            Ok(())
+        });
         if full {
             return Err(self.current_def());
         }
@@ -4578,9 +4577,10 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         let mut first = None;
         let mut rest = Vec::new();
         let mut full = false;
+        let body = leaf.owned_expr.as_ref().unwrap_or(&leaf.expr);
         let end = self
             .it
-            .eval(&leaf.expr, &env, input, self.reg.clone(), &mut |v, r| {
+            .eval(body, &env, input, self.reg.clone(), &mut |v, r| {
                 if first.is_none() {
                     first = Some((v, r));
                 } else {
