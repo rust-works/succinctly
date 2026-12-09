@@ -537,6 +537,11 @@ pub(crate) fn is_input_free(expr: &Expr) -> bool {
             then_branch,
             else_branch,
         } => is_input_free(cond) && is_input_free(then_branch) && is_input_free(else_branch),
+        Expr::Range { from, to, step } => {
+            is_input_free(from)
+                && to.as_deref().map_or(true, is_input_free)
+                && step.as_deref().map_or(true, is_input_free)
+        }
         _ => false,
     }
 }
