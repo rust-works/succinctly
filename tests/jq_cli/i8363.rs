@@ -293,3 +293,92 @@ fn doc_path_walk_enforces_collected_bound_8363() -> Result<()> {
 
     Ok(())
 }
+
+/// #8363 review: `FastLeaf::Length` must stay disabled when `Code::identities` is true so
+/// `NumberLiteral` results keep exact `jv_identical` identity semantics (fresh identity for
+/// positive `1.50`, promoted identity for negative `-1.50`).
+#[test]
+fn fast_leaf_length_preserves_number_literal_identity_8363() -> Result<()> {
+    for (program, input, want_exit, want_out) in [
+        (
+            "(.a | length) as $x | path(.a | $x)",
+            r#"{"a":1.50}"#,
+            5,
+            "",
+        ),
+        (
+            "(.a | length) as $x | [$x] | path(.[0] | $x)",
+            r#"{"a":-1.50}"#,
+            0,
+            "[0]\n",
+        ),
+        (
+            "(.a | length) as $x | [$x] | path(.[0] | $x)",
+            r#"{"a":1.50}"#,
+            0,
+            "[0]\n",
+        ),
+    ] {
+        let with_def = format!("{DEF}{program}");
+        let (out, err, code) = run_jq_full(&["-c", &with_def], Some(input))?;
+        assert_eq!(
+            (out.as_str(), code),
+            (want_out, want_exit),
+            "machine: {program} on {input}, stderr={err:?}"
+        );
+        if want_exit == 5 {
+            assert!(
+                err.contains("Invalid path expression"),
+                "machine: {program} on {input}, stderr={err:?}"
+            );
+        }
+        let shipped = run_jq_shipped(&["-c", &with_def], Some(input))?;
+        assert_eq!((out, err, code), shipped, "parity: {program} on {input}");
+    }
+    Ok(())
+}
+
+/// #8358 review: `collect_paths_owned_direct` uses a two-tier sharing probe so a shared DAG
+/// hidden behind > `BRIDGE_PROBE_NODES` unshared distinct nodes (`[[range(5000)], DAG]`) still
+/// falls back to `owned_bridge` -> `shared_value_ask` and is refused at the memory limit instead
+/// of expanding 2^N paths unguarded.
+#[test]
+fn shared_dag_behind_wide_sibling_respects_memory_limit_8358() -> Result<()> {
+    const BRIDGE_BUDGET: &str = "SUCCINCTLY_DEBUG_BRIDGE_TEXT_BUDGET";
+    for (program, budget) in [
+        (
+            "[[range(5000)], (reduce range(20) as $i (0; [., .]))] | [paths] | length",
+            Some("0"),
+        ),
+        (
+            "def r: if false then r else . end; [[range(5000)], (reduce range(20) as $i (0; [., .]))] | [paths] | length",
+            Some("0"),
+        ),
+        (
+            "def r: if false then r else . end; [[range(5000)], (reduce range(30) as $i (0; [., .]))] | [paths] | length",
+            None,
+        ),
+    ] {
+        let (output, exit) = spawn_with_signal_retry(
+            || {
+                let mut cmd = Command::new(succinctly_bin());
+                cmd.args(["jq", "-nc", program])
+                    .env("LC_ALL", "C")
+                    .env(MEMORY_LIMIT, (16_u64 << 20).to_string());
+                if let Some(b) = budget {
+                    cmd.env(BRIDGE_BUDGET, b);
+                }
+                cmd
+            },
+            None,
+        )?;
+        assert_eq!(exit, 5, "{program}");
+        assert_eq!(String::from_utf8(output.stdout)?, "", "{program}");
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(
+            stderr.contains("memory limit exceeded"),
+            "{program}: stderr={stderr:?}"
+        );
+    }
+    Ok(())
+}

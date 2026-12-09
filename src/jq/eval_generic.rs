@@ -16930,7 +16930,7 @@ impl<C: DocumentCursor, S: EvalSemantics> DocNodes for CursorDocument<C, S> {
         elem: usize,
     ) -> Result<Option<(usize, NodeKind)>, EvalError> {
         let c = self.cursor(elem)?;
-        match c.next_sibling() {
+        match c.next_element() {
             Some(next) => self.check_path_element(node, &next, false).map(Some),
             None if trailing_element_gap_ok(&c, b']') => Ok(None),
             None => Err(self.malformed_elements(node)),
@@ -16961,11 +16961,9 @@ impl<C: DocumentCursor, S: EvalSemantics> DocNodes for CursorDocument<C, S> {
                 // patchcov: coverage tolerate-line reason="unreachable: effective_fields_checked already rejected malformed keys"
                 return Err(fields.malformed_member_error());
             };
-            let mut component = if S::TAG == EvalTag::Yq {
-                yq_path_component(key, &field.key_cursor)
-            } else {
-                OwnedValue::String(key.into_owned().into())
-            };
+            // `DocPathWalk` is only compiled in jq mode (`!self.staged`).
+            debug_assert_ne!(S::TAG, EvalTag::Yq);
+            let mut component = OwnedValue::String(key.into_owned().into());
             let kind = match field.value.type_name() {
                 "object" => NodeKind::Object,
                 "array" => NodeKind::Array,
@@ -17012,6 +17010,7 @@ impl<C: DocumentCursor, S: EvalSemantics> CursorDocument<C, S> {
                         _ => NodeKind::Scalar,
                     }
                 }
+                // patchcov: coverage tolerate-line reason="unreachable: valid JSON cursors always resolve a text position"
                 None => NodeKind::Scalar,
             };
             Ok((elem.node_id(), kind))
@@ -17130,6 +17129,32 @@ pub(crate) fn with_json_document<R>(text: &str, f: impl FnOnce(&dyn DocNodes) ->
     let root = index.root(text.as_bytes());
     let _slots = slot_memo::enter(root.document_token());
     f(&CursorDocument::<_, JqSemantics>::new(root))
+}
+
+/// #8363: `DocNodes::path_array_first` / `path_array_next` / `path_object_fields` over a non-JSON
+/// cursor (`!C::HAS_DELIMITER_CHECKS`, YAML) classify scalar, array, and object children.
+#[cfg(test)]
+#[test]
+fn cursor_document_path_walk_helpers_cover_yaml_8363() {
+    let bytes = b"- scalar\n- [1]\n- {k: v}\n";
+    let index = crate::yaml::YamlIndex::build(bytes).expect("valid yaml");
+    let root = index.root(bytes).first_child().expect("yaml document root");
+    let _slots = slot_memo::enter(root.document_token());
+    let doc = CursorDocument::<_, JqSemantics>::new(root);
+    let seq = doc.root();
+    let (e0, k0) = doc.path_array_first(seq).expect("first").expect("elem 0");
+    assert_eq!(k0, NodeKind::Scalar);
+    let (e1, k1) = doc.path_array_next(seq, e0).expect("next").expect("elem 1");
+    assert_eq!(k1, NodeKind::Array);
+    let (e2, k2) = doc.path_array_next(seq, e1).expect("next").expect("elem 2");
+    assert_eq!(k2, NodeKind::Object);
+    assert!(doc.path_array_next(seq, e2).expect("end").is_none());
+
+    let mut fields = Vec::new();
+    doc.path_object_fields(e2, &mut fields).expect("fields");
+    assert_eq!(fields.len(), 1);
+    assert_eq!(fields[0].0, OwnedValue::String("k".into()));
+    assert_eq!(fields[0].2, NodeKind::Scalar);
 }
 
 /// A run that stays lazy on a document that does not decode remembers nothing more of it (#8251's

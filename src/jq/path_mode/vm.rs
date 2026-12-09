@@ -2192,9 +2192,10 @@ impl DocPathWalk {
                     next, prev, index, ..
                 }) => {
                     let Some((elem, kind)) = next.take() else {
-                        // patchcov: coverage tolerate-line reason="unreachable: settle always resolves pending array siblings"
+                        // patchcov: coverage tolerate reason="unreachable: settle always resolves pending array siblings"
                         self.settle(doc)?;
                         continue;
+                        // patchcov: coverage end
                     };
                     let i = *index;
                     *index += 1;
@@ -2247,17 +2248,19 @@ fn fast_answer(
             OwnedValue::String(s) => FastAnswer::Hit(Ok(OwnedValue::Int(s.chars().count() as i64))),
             OwnedValue::Array(items) => FastAnswer::Hit(Ok(OwnedValue::Int(items.len() as i64))),
             OwnedValue::Object(map) => FastAnswer::Hit(Ok(OwnedValue::Int(map.len() as i64))),
-            OwnedValue::Int(i) => FastAnswer::Hit(Ok(
-                super::super::eval::numeric_length_owned::<JqSemantics>(OwnedValue::Int(*i)),
-            )),
+            OwnedValue::Int(i) => FastAnswer::Hit(Ok(super::super::eval::numeric_length_owned::<
+                JqSemantics,
+            >(OwnedValue::Int(*i)))),
             OwnedValue::Float(f) => FastAnswer::Hit(Ok(OwnedValue::Float(f.abs()))),
             OwnedValue::NumberLiteral(..) => {
                 match super::super::eval::jq_literal_length(input.clone()) {
                     Some(v) => FastAnswer::Hit(Ok(v)),
+                    // patchcov: coverage tolerate-line reason="fallback for non-negatable or NaN NumberLiteral"
                     None => FastAnswer::Miss(input),
                 }
             }
             OwnedValue::Bool(_) => FastAnswer::Hit(Err(EvalError::has_no_length(&input))),
+            // patchcov: coverage tolerate-line reason="unreachable: FastLeaf::Length is only compiled in jq mode, which produces no SpelledScalar"
             OwnedValue::SpelledScalar(..) => FastAnswer::Miss(input),
         },
         // The shipped builtin's own code, moving uniquely owned rows (#8355, #8362).
@@ -4658,10 +4661,16 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         // (an error, a kept input, a value that is no string) takes the path below.
         // A fold's answer is not promoted as a native leaf's are ([`promote_native`]), so a run
         // that can ask a value's identity takes the general path.
-        // So is `transpose`'s, which holds the input's elements in new arrays.
+        // So are `transpose`'s (which holds the input's elements in new arrays) and `length`'s
+        // (which can return a `NumberLiteral` that must get a fresh identity via `promote_native`
+        // rather than sharing or missing the input's identity).
         let fast = leaf.fast.as_ref().filter(|f| {
-            !(matches!(f, compile::FastLeaf::Fold(_) | compile::FastLeaf::Transpose)
-                && self.code.identities)
+            !(matches!(
+                f,
+                compile::FastLeaf::Fold(_)
+                    | compile::FastLeaf::Transpose
+                    | compile::FastLeaf::Length
+            ) && self.code.identities)
         });
         let input = if let Some(fast) = fast {
             match fast_answer(self.code.mode, fast, &view, input) {
@@ -5249,14 +5258,14 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             // patchcov: coverage tolerate-line reason="unreachable: only a run over a document holds a node"
             return Err(unsupported("a node without its document"));
         };
-        let Some(mut path) = walk.next(doc).map_err(|e| self.doc_raise(e))? else {
+        let Some(path) = walk.next(doc).map_err(|e| self.doc_raise(e))? else {
             return Ok(Flow::Back);
         };
         #[cfg(test)]
         PATHS_WALKED.with(|n| n.set(n.get() + 1));
-        if self.code.identities {
-            promote_native(&mut path, self.it.key_ids.get());
-        }
+        // A run over a document asks no identity (`Compiled::reads_documents`), so a walking
+        // `paths`/`leaf_paths` leaf's outputs need none of their own (`promote_native`).
+        debug_assert!(!self.code.identities);
         self.check_leaf(&path)?;
         // A path past 64 keys is charged as `PATH_END` charges a `path(f)`'s ([`Self::charge_walk`]).
         if let OwnedValue::Array(items) = &path {
