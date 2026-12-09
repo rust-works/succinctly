@@ -7085,6 +7085,8 @@ fn scan_anchor_soundness<'v, 'c>(
             if !unresolvable
                 .origin
                 .and_then(|origin| origin.keeps(name, |was| reads_as_before(was, value)))
+                // #8285: a kept alias still needs an anchor emitted before it, which `-S` can undo.
+                .map(|kept| kept && declared.contains_key(name.as_str()))
                 .unwrap_or_else(
                     || matches!(declared.get(name.as_str()), Some(d) if d.identical(value)),
                 ) =>
@@ -7117,6 +7119,8 @@ fn scan_anchor_soundness<'v, 'c>(
                         let reads = |was: &OwnedValue| Declared::Node(was).reads_as_key(k);
                         origin.keeps(name, reads)
                     });
+                    // #8285: as for a node's alias, a kept one needs a declaration before it.
+                    let keeps = keeps.map(|kept| kept && declared.contains_key(name));
                     if !keeps.unwrap_or_else(
                         || matches!(declared.get(name), Some(d) if d.reads_as_key(k)),
                     ) {
