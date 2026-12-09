@@ -16909,6 +16909,77 @@ impl<C: DocumentCursor, S: EvalSemantics> DocNodes for CursorDocument<C, S> {
         }
     }
 
+    fn path_array_first(&self, node: usize) -> Result<Option<(usize, NodeKind)>, EvalError> {
+        let c = self.cursor(node)?;
+        let Some(elements) = c.value().as_array() else {
+            // patchcov: coverage tolerate-line reason="unreachable: caller checked NodeKind::Array"
+            return Ok(None);
+        };
+        match elements.uncons_cursor() {
+            Some((first, _)) => self.check_path_element(node, &first, true).map(Some),
+            None => {
+                empty_elements_tail_gap_ok(&elements, Some(&c))?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn path_array_next(
+        &self,
+        node: usize,
+        elem: usize,
+    ) -> Result<Option<(usize, NodeKind)>, EvalError> {
+        let c = self.cursor(elem)?;
+        match c.next_sibling() {
+            Some(next) => self.check_path_element(node, &next, false).map(Some),
+            None if trailing_element_gap_ok(&c, b']') => Ok(None),
+            None => Err(self.malformed_elements(node)),
+        }
+    }
+
+    fn path_object_fields(
+        &self,
+        node: usize,
+        out: &mut Vec<(OwnedValue, usize, NodeKind)>,
+    ) -> Result<(), EvalError> {
+        let c = self.cursor(node)?;
+        let Some(fields) = c.value().as_object_rendered() else {
+            // patchcov: coverage tolerate-line reason="unreachable: caller checked NodeKind::Object"
+            return Ok(());
+        };
+        let checked = effective_fields_checked(&fields, S::COLLAPSE_DUPLICATE_KEYS)?;
+        if checked.is_empty() {
+            empty_fields_tail_gap_ok(&fields, Some(&c))?;
+            return Ok(());
+        }
+        if out.try_reserve(checked.len()).is_err() {
+            // patchcov: coverage tolerate-line reason="unreachable: checked already allocated at least as many field entries"
+            return Err(cannot_reserve_cross_product(&[checked.len()]));
+        }
+        for field in checked {
+            let Some(key) = key_display_string(&field.key) else {
+                // patchcov: coverage tolerate-line reason="unreachable: effective_fields_checked already rejected malformed keys"
+                return Err(fields.malformed_member_error());
+            };
+            let mut component = if S::TAG == EvalTag::Yq {
+                yq_path_component(key, &field.key_cursor)
+            } else {
+                OwnedValue::String(key.into_owned().into())
+            };
+            let kind = match field.value.type_name() {
+                "object" => NodeKind::Object,
+                "array" => NodeKind::Array,
+                _ => NodeKind::Scalar,
+            };
+            // #7260: every path beneath a container repeats this key.
+            if field.value.is_iterable() {
+                share_path_component(&mut component);
+            }
+            out.push((component, field.value_cursor.node_id(), kind));
+        }
+        Ok(())
+    }
+
     fn eval(&self, expr: &Expr, node: usize, out: &mut Vec<DocVal>) -> Option<Control> {
         self.eval_remembering(expr, node, out, true)
     }
@@ -16919,6 +16990,41 @@ impl<C: DocumentCursor, S: EvalSemantics> DocNodes for CursorDocument<C, S> {
 }
 
 impl<C: DocumentCursor, S: EvalSemantics> CursorDocument<C, S> {
+    /// Resolve `elem`'s [`NodeKind`] and check its array delimiter gap in one `text_position()`
+    /// lookup for JSON (`C::HAS_DELIMITER_CHECKS`), avoiding a second `rank1`+`ib_select1` and
+    /// skipping scalar literal decoding during `paths`/`leaf_paths` walks (#8363).
+    #[inline]
+    fn check_path_element(
+        &self,
+        array_node: usize,
+        elem: &C,
+        is_first: bool,
+    ) -> Result<(usize, NodeKind), EvalError> {
+        if C::HAS_DELIMITER_CHECKS {
+            let kind = match elem.text_position() {
+                Some(pos) => {
+                    if !elem.element_gap_ok_at(pos, is_first) {
+                        return Err(self.malformed_elements(array_node));
+                    }
+                    match elem.doc_text().get(pos) {
+                        Some(b'{') => NodeKind::Object,
+                        Some(b'[') => NodeKind::Array,
+                        _ => NodeKind::Scalar,
+                    }
+                }
+                None => NodeKind::Scalar,
+            };
+            Ok((elem.node_id(), kind))
+        } else {
+            let kind = match elem.value().type_name() {
+                "object" => NodeKind::Object,
+                "array" => NodeKind::Array,
+                _ => NodeKind::Scalar,
+            };
+            Ok((elem.node_id(), kind))
+        }
+    }
+
     /// [`DocNodes::eval`], or [`DocNodes::eval_alone`] (`remember: false`, the memo set aside
     /// while the leaf runs, [`doc_memo::suspend`]).
     fn eval_remembering(

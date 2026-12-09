@@ -1454,6 +1454,12 @@ enum Kind<V = OwnedValue> {
     },
     /// `paths` over a value (#8357): the next path of the walk, found when resumed.
     Paths { walk: Box<PathWalk>, resume: usize },
+    /// `paths` / `leaf_paths` over a document node (#8363): the next path of the walk through the
+    /// document's index, found when resumed.
+    DocPaths {
+        walk: Box<DocPathWalk>,
+        resume: usize,
+    },
     /// `..` over a value (#7946's review): the next node of the walk, found when resumed.
     Descend { walk: Box<Descent>, resume: usize },
     /// `DESTRUCTURE_ALT`: an error that reaches it, wrapped or not, resumes the next
@@ -2024,22 +2030,29 @@ impl PathWalk {
             let (container, next) = self.stack.last_mut()?;
             let i = *next;
             *next += 1;
-            let (key, node) = match container {
-                OwnedValue::Array(items) => (OwnedValue::Int(i as i64), items[i].clone()),
+            let (key, child) = match container {
+                OwnedValue::Array(items) => {
+                    let node = &items[i];
+                    let child = (length(node) > 0).then(|| node.clone());
+                    (OwnedValue::Int(i as i64), child)
+                }
                 OwnedValue::Object(map) => {
                     let (key, node) = &map.iter_stored().as_slice()[i];
                     let mut key = OwnedValue::String(key.clone());
-                    if super::super::eval::has_children(node) {
+                    let child = if length(node) > 0 {
                         super::super::eval::share_path_component(&mut key);
-                    }
-                    (key, node.clone())
+                        Some(node.clone())
+                    } else {
+                        None
+                    };
+                    (key, child)
                 }
                 // patchcov: coverage tolerate-line reason="unreachable: settle leaves only a container with an element to visit"
                 _ => return None,
             };
             self.path.push(key);
-            if length(&node) > 0 {
-                self.stack.push((node, 0));
+            if let Some(child) = child {
+                self.stack.push((child, 0));
                 if self.leaves {
                     continue;
                 }
@@ -2049,6 +2062,164 @@ impl PathWalk {
             self.path.pop();
             self.settle();
             return Some(out);
+        }
+    }
+}
+
+/// One entered container frame of [`DocPathWalk`] (#8363).
+enum DocFrame {
+    /// An array node whose next element to visit is `next` (with its [`NodeKind`]), at `index`.
+    /// Once a container element is entered, `next` is `None` and `prev` holds that element's node
+    /// id so [`DocPathWalk::settle`] steps to the following sibling when the child container finishes.
+    Array {
+        node: usize,
+        next: Option<(usize, NodeKind)>,
+        prev: usize,
+        index: usize,
+    },
+    /// An object node whose effective `(key, value_node, kind)` entries were validated once on entry.
+    Object {
+        fields: Vec<(OwnedValue, usize, NodeKind)>,
+        next: usize,
+    },
+}
+
+/// `paths` and `leaf_paths` streamed directly over a document's index ([`DocNodes`], #8363),
+/// one path per resume, without materializing the document root first. Matches `collect_paths_generic`
+/// on delimiter checks, empty-container gaps (`[,]`/`{,}`), and duplicate-key collapsing.
+pub(super) struct DocPathWalk {
+    stack: Vec<DocFrame>,
+    path: Vec<OwnedValue>,
+    leaves: bool,
+    root_leaf: bool,
+}
+
+impl DocPathWalk {
+    pub(super) fn new(doc: &dyn DocNodes, root: usize, leaves: bool) -> Result<Self, EvalError> {
+        let mut walk = Self {
+            stack: Vec::new(),
+            path: Vec::new(),
+            leaves,
+            root_leaf: false,
+        };
+        let kind = doc.kind(root);
+        let entered = walk.enter(doc, root, kind)?;
+        if !entered && leaves {
+            walk.root_leaf = true;
+        }
+        Ok(walk)
+    }
+
+    pub(super) fn more(&self) -> bool {
+        self.root_leaf || !self.stack.is_empty()
+    }
+
+    /// Enter `node` (known to have `kind`) if it is a non-empty container, pushing its frame onto
+    /// `self.stack` and returning `Ok(true)`. Returns `Ok(false)` for a scalar or a genuinely empty
+    /// container after checking its empty-container gap.
+    fn enter(
+        &mut self,
+        doc: &dyn DocNodes,
+        node: usize,
+        kind: NodeKind,
+    ) -> Result<bool, EvalError> {
+        match kind {
+            NodeKind::Scalar => Ok(false),
+            NodeKind::Array => match doc.path_array_first(node)? {
+                Some((first, first_kind)) => {
+                    self.stack.push(DocFrame::Array {
+                        node,
+                        next: Some((first, first_kind)),
+                        prev: 0,
+                        index: 0,
+                    });
+                    Ok(true)
+                }
+                None => Ok(false),
+            },
+            NodeKind::Object => {
+                let mut fields = Vec::new();
+                doc.path_object_fields(node, &mut fields)?;
+                if fields.is_empty() {
+                    return Ok(false);
+                }
+                self.stack.push(DocFrame::Object { fields, next: 0 });
+                Ok(true)
+            }
+        }
+    }
+
+    /// Leave every exhausted container frame and resolve any pending array sibling step so the top
+    /// frame (if any) always holds a ready child.
+    fn settle(&mut self, doc: &dyn DocNodes) -> Result<(), EvalError> {
+        loop {
+            match self.stack.last_mut() {
+                None => return Ok(()),
+                Some(DocFrame::Object { fields, next }) => {
+                    if *next < fields.len() {
+                        return Ok(());
+                    }
+                }
+                Some(DocFrame::Array {
+                    node, next, prev, ..
+                }) => {
+                    if next.is_some() {
+                        return Ok(());
+                    }
+                    if let Some(elem) = doc.path_array_next(*node, *prev)? {
+                        *next = Some(elem);
+                        return Ok(());
+                    }
+                }
+            }
+            self.stack.pop();
+            if !self.stack.is_empty() {
+                self.path.pop();
+            }
+        }
+    }
+
+    /// The next path, entering its node when the node is a non-empty container.
+    pub(super) fn next(&mut self, doc: &dyn DocNodes) -> Result<Option<OwnedValue>, EvalError> {
+        if self.root_leaf {
+            self.root_leaf = false;
+            return Ok(Some(OwnedValue::Array(ArrayVec::new())));
+        }
+        loop {
+            let (key, child_node, child_kind) = match self.stack.last_mut() {
+                None => return Ok(None),
+                Some(DocFrame::Array {
+                    next, prev, index, ..
+                }) => {
+                    let Some((elem, kind)) = next.take() else {
+                        // patchcov: coverage tolerate-line reason="unreachable: settle always resolves pending array siblings"
+                        self.settle(doc)?;
+                        continue;
+                    };
+                    let i = *index;
+                    *index += 1;
+                    *prev = elem;
+                    (OwnedValue::Int(i as i64), elem, kind)
+                }
+                Some(DocFrame::Object { fields, next }) => {
+                    let i = *next;
+                    *next += 1;
+                    let (key, val_node, val_kind) = &mut fields[i];
+                    let key = core::mem::replace(key, OwnedValue::Null);
+                    (key, *val_node, *val_kind)
+                }
+            };
+            self.path.push(key);
+            if self.enter(doc, child_node, child_kind)? {
+                if self.leaves {
+                    continue;
+                }
+                return Ok(Some(OwnedValue::Array(ArrayVec::from_slice(&self.path))));
+            }
+            let out = OwnedValue::Array(ArrayVec::from_slice(&self.path));
+            self.path.pop();
+            self.settle(doc)?;
+            return Ok(Some(out));
         }
     }
 }
@@ -2071,6 +2242,24 @@ fn fast_answer(
     input: OwnedValue,
 ) -> FastAnswer {
     match fast {
+        compile::FastLeaf::Length => match &input {
+            OwnedValue::Null => FastAnswer::Hit(Ok(OwnedValue::Int(0))),
+            OwnedValue::String(s) => FastAnswer::Hit(Ok(OwnedValue::Int(s.chars().count() as i64))),
+            OwnedValue::Array(items) => FastAnswer::Hit(Ok(OwnedValue::Int(items.len() as i64))),
+            OwnedValue::Object(map) => FastAnswer::Hit(Ok(OwnedValue::Int(map.len() as i64))),
+            OwnedValue::Int(i) => FastAnswer::Hit(Ok(
+                super::super::eval::numeric_length_owned::<JqSemantics>(OwnedValue::Int(*i)),
+            )),
+            OwnedValue::Float(f) => FastAnswer::Hit(Ok(OwnedValue::Float(f.abs()))),
+            OwnedValue::NumberLiteral(..) => {
+                match super::super::eval::jq_literal_length(input.clone()) {
+                    Some(v) => FastAnswer::Hit(Ok(v)),
+                    None => FastAnswer::Miss(input),
+                }
+            }
+            OwnedValue::Bool(_) => FastAnswer::Hit(Err(EvalError::has_no_length(&input))),
+            OwnedValue::SpelledScalar(..) => FastAnswer::Miss(input),
+        },
         // The shipped builtin's own code, moving uniquely owned rows (#8355, #8362).
         compile::FastLeaf::Transpose => FastAnswer::Hit(
             super::super::eval::transpose_into_owned::<JqSemantics>(input),
@@ -2173,7 +2362,9 @@ fn fast_value(
     input: &OwnedValue,
 ) -> Option<OwnedValue> {
     match fast {
-        compile::FastLeaf::Transpose | compile::FastLeaf::Contains(_) => None,
+        compile::FastLeaf::Length
+        | compile::FastLeaf::Transpose
+        | compile::FastLeaf::Contains(_) => None,
         compile::FastLeaf::Interpolation(parts) => {
             let mut text = String::new();
             for part in parts {
@@ -4428,6 +4619,14 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 } else if leaf.shipped {
                     // yq mode: the shipped evaluator over the node, as the shipped route runs it.
                     return self.doc_leaf(k, node, pc);
+                } else if let Some(kind) = leaf
+                    .walks
+                    .filter(|_| !self.doc.is_some_and(DocNodes::whole))
+                {
+                    // `paths` and `leaf_paths` over a document node (#8363): stream directly over
+                    // the index without materializing the document root first.
+                    self.check_clock()?;
+                    return self.doc_walk_paths(node, kind, pc + 1);
                 } else if (leaf.path || leaf.lazy_chain) && !self.switched()? {
                     // A native path builtin (#8296) or fused lazy `[...]` / `map(f)` chain
                     // (#8377, #8408) over a node runs on the shipped evaluator over the node
@@ -5018,6 +5217,55 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         }
         if walk.more() {
             self.fork(Kind::Paths { walk, resume })?;
+        }
+        self.push_owned(path)?;
+        Ok(Flow::Next(resume))
+    }
+
+    /// Start a cursor-backed `paths` / `leaf_paths` walk over `node` (#8363).
+    fn doc_walk_paths(
+        &mut self,
+        node: usize,
+        kind: compile::WalkPaths,
+        resume: usize,
+    ) -> Result<Flow, Raise> {
+        let Some(doc) = self.doc else {
+            // patchcov: coverage tolerate-line reason="unreachable: only a run over a document holds a node"
+            return Err(unsupported("a node without its document"));
+        };
+        let leaves = matches!(kind, compile::WalkPaths::Leaves);
+        let walk = DocPathWalk::new(doc, node, leaves).map_err(|e| self.doc_raise(e))?;
+        self.step_doc_walk_paths(Box::new(walk), resume)
+    }
+
+    /// The next output of a cursor-backed `paths` / `leaf_paths` walk (#8363), with a fork point
+    /// that resumes the walk when more remain; `Flow::Back` when none does.
+    fn step_doc_walk_paths(
+        &mut self,
+        mut walk: Box<DocPathWalk>,
+        resume: usize,
+    ) -> Result<Flow, Raise> {
+        let Some(doc) = self.doc else {
+            // patchcov: coverage tolerate-line reason="unreachable: only a run over a document holds a node"
+            return Err(unsupported("a node without its document"));
+        };
+        let Some(mut path) = walk.next(doc).map_err(|e| self.doc_raise(e))? else {
+            return Ok(Flow::Back);
+        };
+        #[cfg(test)]
+        PATHS_WALKED.with(|n| n.set(n.get() + 1));
+        if self.code.identities {
+            promote_native(&mut path, self.it.key_ids.get());
+        }
+        self.check_leaf(&path)?;
+        // A path past 64 keys is charged as `PATH_END` charges a `path(f)`'s ([`Self::charge_walk`]).
+        if let OwnedValue::Array(items) = &path {
+            if items.len() > FREE_ENTRIES {
+                self.charge_walk(items.len() - FREE_ENTRIES, &path)?;
+            }
+        }
+        if walk.more() {
+            self.fork(Kind::DocPaths { walk, resume })?;
         }
         self.push_owned(path)?;
         Ok(Flow::Next(resume))
@@ -5619,6 +5867,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                     | Kind::Values { .. }
                     | Kind::TrackedValues { .. }
                     | Kind::Paths { .. }
+                    | Kind::DocPaths { .. }
                     | Kind::Descend { .. },
                     None,
                 ) => break,
@@ -6040,6 +6289,14 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                     if err.is_none() {
                         self.check_clock()?;
                         if let Flow::Next(at) = self.walk_paths(walk, resume)? {
+                            return Ok(Some(at));
+                        }
+                    }
+                }
+                Kind::DocPaths { walk, resume } => {
+                    if err.is_none() {
+                        self.check_clock()?;
+                        if let Flow::Next(at) = self.step_doc_walk_paths(walk, resume)? {
                             return Ok(Some(at));
                         }
                     }

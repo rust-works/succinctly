@@ -3204,6 +3204,25 @@ pub(crate) trait DocNodes {
     /// The element after `elem` of the array `node`, as the shipped `.[]` steps to it:
     /// `Ok(None)` past the last, or the error it raises at a malformed gap there.
     fn next_element(&self, node: usize, elem: usize) -> Result<Option<usize>, EvalError>;
+    /// `paths` / `leaf_paths` over an array node (#8363): the first element `(node_id, kind)`,
+    /// checking leading and empty-container gaps (`[,1]`, `[,]`). Does not count reads toward the
+    /// root-materialization threshold.
+    fn path_array_first(&self, node: usize) -> Result<Option<(usize, NodeKind)>, EvalError>;
+    /// `paths` / `leaf_paths` over an array node (#8363): the element after `elem`
+    /// `(node_id, kind)`, checking inter-element and trailing gaps (`[1,,2]`, `[1,]`).
+    fn path_array_next(
+        &self,
+        node: usize,
+        elem: usize,
+    ) -> Result<Option<(usize, NodeKind)>, EvalError>;
+    /// `paths` / `leaf_paths` over an object node (#8363): its effective `(key, value_node, kind)`
+    /// entries in document order (collapsing duplicate keys in jq mode, checking every member and
+    /// `{,}` gap, and sharing keys above containers as `collect_paths_generic` does).
+    fn path_object_fields(
+        &self,
+        node: usize,
+        out: &mut Vec<(OwnedValue, usize, NodeKind)>,
+    ) -> Result<(), EvalError>;
     /// The materialized root, once the run materialized it ([`Self::whole`]), and the end of what
     /// the run remembers of the document ([`Self::begin`]), so that the run that takes it holds
     /// the only handle to it.

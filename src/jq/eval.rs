@@ -18454,6 +18454,10 @@ fn has_direct_owned_builtin_head(expr: &Expr) -> bool {
         } if matches!(source.as_ref(), Expr::TrackedVar(_)) => has_direct_owned_builtin_head(body),
         Expr::Format(FormatType::Csv | FormatType::Tsv | FormatType::Sh | FormatType::Base64d)
         | Expr::Builtin(_) => true,
+        Expr::Array(inner) => matches!(
+            unwrap_paren(inner),
+            Expr::Builtin(Builtin::Paths | Builtin::LeafPaths)
+        ),
         _ => false,
     }
 }
@@ -18503,6 +18507,27 @@ fn eval_owned_direct_builtin_inner<S: EvalSemantics>(
             let res = format_owned::<S>(fmt, input, false).map(|s| OwnedValue::String(s.into()));
             Some(flow_from_owned_result(res, sink))
         }
+        // #8358: `[paths]` and `[leaf_paths]` directly over `&OwnedValue` without re-serializing
+        // `input` through `write_json_for_reindex`. Falls back to `None` if `input` is a compact
+        // shared DAG (`BRIDGE_SHARING_RATIO`) so `shared_value_ask` enforces VM memory bounds.
+        Expr::Array(inner)
+            if matches!(
+                unwrap_paren(inner),
+                Expr::Builtin(Builtin::Paths | Builtin::LeafPaths)
+            ) =>
+        {
+            let leaves_only = matches!(unwrap_paren(inner), Expr::Builtin(Builtin::LeafPaths));
+            let mut paths = Vec::new();
+            let mut current_path = Vec::new();
+            match collect_paths_owned_direct(input, leaves_only, &mut current_path, &mut paths) {
+                Ok(true) => Some(flow_from_owned_result(
+                    Ok(OwnedValue::Array(paths.into())),
+                    sink,
+                )),
+                Ok(false) => None,
+                Err(e) => Some(Flow::Escaped(Control::Error(e))),
+            }
+        }
         Expr::Builtin(b) => match b {
             Builtin::Add => Some(flow_from_owned_result(add_owned::<S>(input), sink)),
             Builtin::Join(sep) => Some(join_owned::<S>(sep, input, reentry, sink)),
@@ -18545,6 +18570,111 @@ fn eval_owned_direct_builtin_inner<S: EvalSemantics>(
         },
         _ => None,
     }
+}
+
+/// Direct owned `collect_paths` / `collect_leaf_paths` for [`eval_owned_direct_builtin_inner`]
+/// (#8358): walks `root` directly without writing it through `write_json_for_reindex`.
+///
+/// Guards nesting depth with [`super::eval_generic::guard_path_walk_depth`] and probes
+/// [`OwnedValue::written_and_held_nodes`] once if the output reaches 4096 paths so a compact
+/// shared DAG (e.g. `DAG30`, #8533) returns `Ok(false)` and falls through to `owned_bridge` ->
+/// `shared_value_ask` instead of expanding 2^N paths unguarded.
+fn collect_paths_owned_direct(
+    root: &OwnedValue,
+    leaves_only: bool,
+    current_path: &mut Vec<OwnedValue>,
+    paths: &mut Vec<OwnedValue>,
+) -> Result<bool, EvalError> {
+    const SHARE_CHECK_AT: usize = 4096;
+    fn walk(
+        root: &OwnedValue,
+        value: &OwnedValue,
+        leaves_only: bool,
+        current_path: &mut Vec<OwnedValue>,
+        paths: &mut Vec<OwnedValue>,
+        checked_sharing: &mut bool,
+    ) -> Result<bool, EvalError> {
+        super::eval_generic::guard_path_walk_depth(current_path.len())?;
+        if !*checked_sharing && paths.len() >= SHARE_CHECK_AT {
+            *checked_sharing = true;
+            if let Some((written, held)) = root.written_and_held_nodes(BRIDGE_PROBE_NODES) {
+                if written / BRIDGE_SHARING_RATIO >= held {
+                    return Ok(false);
+                }
+            }
+        }
+        match value {
+            OwnedValue::Object(entries) => {
+                if entries.is_empty() {
+                    if leaves_only {
+                        paths.push(OwnedValue::Array(crate::jq::ArrayVec::from_slice(
+                            &current_path[..],
+                        )));
+                    }
+                    return Ok(true);
+                }
+                for (key, val) in entries.iter_stored() {
+                    let mut component = OwnedValue::String(key.clone());
+                    if has_children(val) {
+                        share_path_component(&mut component);
+                    }
+                    current_path.push(component);
+                    if !leaves_only {
+                        paths.push(OwnedValue::Array(crate::jq::ArrayVec::from_slice(
+                            &current_path[..],
+                        )));
+                    }
+                    if !walk(root, val, leaves_only, current_path, paths, checked_sharing)? {
+                        current_path.pop();
+                        return Ok(false);
+                    }
+                    current_path.pop();
+                }
+                Ok(true)
+            }
+            OwnedValue::Array(arr) => {
+                if arr.is_empty() {
+                    if leaves_only {
+                        paths.push(OwnedValue::Array(crate::jq::ArrayVec::from_slice(
+                            &current_path[..],
+                        )));
+                    }
+                    return Ok(true);
+                }
+                for (i, val) in arr.iter().enumerate() {
+                    current_path.push(OwnedValue::Int(i as i64));
+                    if !leaves_only {
+                        paths.push(OwnedValue::Array(crate::jq::ArrayVec::from_slice(
+                            &current_path[..],
+                        )));
+                    }
+                    if !walk(root, val, leaves_only, current_path, paths, checked_sharing)? {
+                        current_path.pop();
+                        return Ok(false);
+                    }
+                    current_path.pop();
+                }
+                Ok(true)
+            }
+            _ => {
+                if leaves_only {
+                    paths.push(OwnedValue::Array(crate::jq::ArrayVec::from_slice(
+                        &current_path[..],
+                    )));
+                }
+                Ok(true)
+            }
+        }
+    }
+    let mut checked_sharing = false;
+    walk(
+        root,
+        root,
+        leaves_only,
+        current_path,
+        paths,
+        &mut checked_sharing,
+    )
 }
 
 /// The length of bridge text past which [`owned_bridge`] first asks whether its value shares its

@@ -550,6 +550,9 @@ pub(super) enum FastLeaf {
     /// 300,000 numbers). A kind mismatch (the error) and a needle nested past
     /// [`CONTAINS_FAST_DEPTH`] levels are the general path's.
     Contains(Needle),
+    /// `length` alone (#8363), over an owned value in jq mode: avoids entering `Interp::eval` ->
+    /// `emit_c_builtin` on every output of a stream such as `paths | length`.
+    Length,
 }
 
 /// The needle of a [`FastLeaf::Contains`].
@@ -688,8 +691,9 @@ fn fast_leaf(e: &Expr, vars: &[(Box<str>, u16, u16)], mode: EvalTag) -> Option<F
         Expr::Builtin(Builtin::Reverse) => Some(FastLeaf::Fold(Fold::Reverse)),
         e if is_reverse_length(e) => Some(FastLeaf::Fold(Fold::ReverseLength)),
         Expr::Builtin(Builtin::Flatten) => Some(FastLeaf::Fold(Fold::Flatten)),
-        // The machine runs jq mode only; the shipped `transpose` and `contains` have yq rules of
-        // their own.
+        // The machine runs jq mode only; the shipped `transpose`, `contains`, and `length` have yq
+        // rules of their own.
+        Expr::Builtin(Builtin::Length) if mode == EvalTag::Jq => Some(FastLeaf::Length),
         Expr::Builtin(Builtin::Transpose) if mode == EvalTag::Jq => Some(FastLeaf::Transpose),
         Expr::Builtin(Builtin::Contains(arg)) if mode == EvalTag::Jq => {
             let needle = match var_of(arg) {
@@ -1888,7 +1892,14 @@ fn keys_of(f: &Expr) -> Expr {
 fn over_node(e: &Expr) -> bool {
     use Builtin as B;
     match e {
-        Expr::Paren(inner) | Expr::Array(inner) => over_node(inner),
+        Expr::Paren(inner) => over_node(inner),
+        // `[paths]` and `[leaf_paths]` (#8358, #8363): the shipped evaluator over the node runs
+        // `collect_paths_generic` directly over the cursor without materializing the document root
+        // or writing it out through the reindex bridge. Bare `paths`/`leaf_paths` stay off
+        // `over_node` so they stream via `DocPathWalk` (`LeafCode::walks`).
+        Expr::Array(inner) => {
+            matches!(strip(inner), Expr::Builtin(B::Paths | B::LeafPaths)) || over_node(inner)
+        }
         // A sort or reverse chain ([`Compiler::chain_len`]): the shipped evaluator over the node
         // runs it whole, the stages after the head over its cursors, as the shipped route does.
         Expr::Pipe(stages) => stages.first().is_some_and(over_node),
@@ -2826,12 +2837,25 @@ impl<'e> Compiler<'_, 'e> {
     /// [`Self::leaf_code`] of `e`, a copy that may read the operand variables `operands`
     /// ([`Self::leaf_over`]).
     fn leaf_code_over(&mut self, e: Expr, operands: &[(String, u16)], native: bool) -> C {
+        self.leaf_code_with(e, operands, native, None)
+    }
+
+    /// [`Self::leaf_code_over`] with an optional streaming path-walk kind (`paths` / `leaf_paths`,
+    /// #8357, #8363).
+    fn leaf_code_with(
+        &mut self,
+        e: Expr,
+        operands: &[(String, u16)],
+        native: bool,
+        walks: Option<WalkPaths>,
+    ) -> C {
         let ext = !self.staged && any_subexpr(&e, &mut is_extension);
-        // A path form in a leaf counts ([`Code::paths`]) unless the leaf runs it over a node: in a
-        // program with an extension every native leaf does (#8314), as the run never materializes
+        // A path form in a leaf counts ([`Code::paths`]) unless the leaf runs it over a node
+        // (`path`) or streams paths directly over the node (`walks`, #8363): in a program with an
+        // extension every native leaf runs over the node (#8314), as the run never materializes
         // its document.
-        let path = native && !self.staged && (over_node(&e) || self.extensions);
-        if !path {
+        let path = native && !self.staged && walks.is_none() && (over_node(&e) || self.extensions);
+        if !path && walks.is_none() {
             self.saw_path_forms |= any_subexpr(&e, &mut is_path_form);
         }
         let (inside, read) = leaf_names(&e);
@@ -2907,7 +2931,7 @@ impl<'e> Compiler<'_, 'e> {
             positional,
             ext,
             fast,
-            walks: None,
+            walks,
         });
         let k = (self.code.leaves.len() - 1) as u32;
         let keeps = ext || leaf_keeps_nodes(&self.code.leaves[k as usize].expr);
@@ -3346,9 +3370,15 @@ impl<'e> Compiler<'_, 'e> {
             return Ok(());
         }
         // A path form the machine runs ([`Code::paths`]); one a native leaf runs is the shipped
-        // evaluator's, over the node or the value it is handed, as the shipped route
-        // runs it (#8296).
-        if is_path_form(e) && !matches!(e, Expr::Builtin(b) if self.native_builtin(b)) {
+        // evaluator's, over the node or the value it is handed, as the shipped route runs it
+        // (#8296), and bare `paths`/`leaf_paths` walks the document cursor directly (#8363).
+        if is_path_form(e)
+            && !matches!(e, Expr::Builtin(b) if self.native_builtin(b))
+            && !(!self.staged
+                && !self.paths
+                && !self.extensions
+                && matches!(e, Expr::Builtin(Builtin::Paths | Builtin::LeafPaths)))
+        {
             self.saw_path_forms = true;
         }
         match e {
@@ -3961,18 +3991,14 @@ impl<'e> Compiler<'_, 'e> {
             // over the node ([`LeafCode::path`], #8314), which would build every path before the
             // first is used (#8248), so there it runs the prelude's body, as before.
             Expr::Builtin(Builtin::Paths | Builtin::LeafPaths)
-                if !self.paths && !self.extensions =>
+                if !self.staged && !self.paths && !self.extensions =>
             {
                 let kind = if matches!(e, Expr::Builtin(Builtin::LeafPaths)) {
                     WalkPaths::Leaves
                 } else {
                     WalkPaths::All
                 };
-                self.leaf_code(e, true)?;
-                if let Some(leaf) = self.code.leaves.last_mut() {
-                    debug_assert!(!leaf.path, "a walking `paths` leaf runs over the node");
-                    leaf.walks = Some(kind);
-                }
+                self.leaf_code_with(e.clone(), &[], true, Some(kind))?;
             }
             Expr::Builtin(b) if self.native_builtin(b) => {
                 self.leaf_code(e, true)?;
