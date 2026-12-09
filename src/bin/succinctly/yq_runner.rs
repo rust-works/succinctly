@@ -7085,14 +7085,14 @@ fn scan_anchor_soundness<'v, 'c>(
         // direction -- `Int(1) == Float(1.0)` -- and this gate is asking
         // "would these render the same", not "are these jq-equal".
         Some(AnchorMark::Aliases(name))
-            if !unresolvable
+            if !match unresolvable
                 .origin
                 .and_then(|origin| origin.keeps(name, |was| reads_as_before(was, value)))
+            {
                 // #8285: a kept alias still needs an anchor emitted before it, which `-S` can undo.
-                .map(|kept| kept && declared.contains_key(name.as_str()))
-                .unwrap_or_else(
-                    || matches!(declared.get(name.as_str()), Some(d) if d.identical(value)),
-                ) =>
+                Some(kept) => kept && declared.contains_key(name.as_str()),
+                None => matches!(declared.get(name.as_str()), Some(d) if d.identical(value)),
+            } =>
         {
             unresolvable.nodes.push(path.clone());
         }
