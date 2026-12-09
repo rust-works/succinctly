@@ -1885,7 +1885,7 @@ pub trait DocumentFields: Sized + Clone {
     type Value: DocumentValue;
 
     /// The cursor type.
-    type Cursor: DocumentCursor;
+    type Cursor: DocumentCursor<Value = Self::Value>;
 
     /// Whether these fields are a merge-resolved view of a YAML mapping (#6723): some of the values
     /// they list sit in another node (a `<<` source's anchor), not under the mapping itself. Only a
@@ -2292,7 +2292,7 @@ pub trait DocumentFields: Sized + Clone {
     fn len(&self) -> usize {
         let mut count = 0;
         let mut fields = self.clone();
-        while let Some((_, rest)) = fields.uncons() {
+        while let Some((_, _, rest)) = fields.uncons_cursors() {
             count += 1;
             fields = rest;
         }
@@ -2304,20 +2304,21 @@ pub trait DocumentFields: Sized + Clone {
         let mut keys = Vec::new();
         let mut fields = self.clone();
         let mut is_first = true;
-        while let Some((field, rest)) = fields.uncons() {
+        while let Some((key_cursor, value_cursor, rest)) = fields.uncons_cursors() {
             // A key that will not *decode* (#1247/#1385) is preserved via
             // its raw source span rather than raised on (#1642) -- `keys`
             // must agree with `length`/`keys_unsorted`/`.` on whether such
             // a key is present. A key that will not stringify at *all* is a
             // different, structural fault the format's grammar never
             // allowed (#1194) and still raises.
-            let Some(key) = key_display_string(&field.key) else {
+            let key_value = key_cursor.value();
+            let Some(key) = key_display_string(&key_value) else {
                 return Err(fields.malformed_member_error());
             };
-            // #1677: this walk already resolved both the key and the value
-            // (`uncons` does), so both checks reuse an existing decode
-            // rather than deriving a new position.
-            if !field.delimiters_ok::<Self>(is_first) {
+            // #1677/#8350: check both delimiters from the cursors without
+            // materializing the field's value into a `DocumentField`.
+            if !member_delimiters_ok::<Self>(&key_value, &key_cursor, None, &value_cursor, is_first)
+            {
                 return Err(fields.malformed_member_error());
             }
             keys.push(key.into_owned());
@@ -3927,9 +3928,9 @@ impl<C: Copy> RepeatPlan<C> {
         let mut out = Vec::new();
         let mut walk = fields.clone();
         let mut at = 0usize;
-        while let Some((field, rest)) = walk.uncons() {
+        while let Some((_, value_cursor, rest)) = walk.uncons_cursors() {
             match self.fate(at) {
-                FieldFate::Unchanged => out.push(field.value_cursor),
+                FieldFate::Unchanged => out.push(value_cursor),
                 FieldFate::Value(cursor) => out.push(cursor),
                 FieldFate::Dropped => {}
             }
@@ -4070,7 +4071,8 @@ fn plan_repeats<F: DocumentFields, E>(
     let mut awaiting_next = false;
     let mut walk = fields.clone();
     let mut at = 0usize;
-    while let Some((key, key_cursor, rest)) = walk.uncons_key() {
+    while let Some((key_cursor, value_cursor, rest)) = walk.uncons_cursors() {
+        let key = key_cursor.value();
         // This key's position, when the step before it asked for it; a step
         // here reuses it.
         let mut key_at = None;
@@ -4082,30 +4084,25 @@ fn plan_repeats<F: DocumentFields, E>(
             }
         }
         if let Some(name) = collapsing_key(&key, shared, every_key, &hash_of) {
-            // `uncons` meets the same field `uncons_key` just did, so it is
-            // not `None` on the object the walk above accepted.
-            if let Some((field, _)) = walk.uncons() {
-                let value = field.value_cursor;
-                if let Some(of) = position_of {
-                    match (key_at.or_else(|| of(&key_cursor)), of(&value)) {
-                        (Some(key), Some(value)) => spans.push(StepSpan {
-                            key,
-                            value,
-                            next: StepSpan::LAST,
-                        }),
-                        _ => position_of = None, // patchcov: coverage tolerate-line reason="unreachable for JSON, the one caller: every cursor of a text-backed index has a position; kept so a format without one keeps no spans (#7346)"
-                    }
-                    awaiting_next = position_of.is_some();
-                    // Too many steps to be worth their spans: stop asking.
-                    if StepSpan::dense(spans.len(), at + 1, false) {
-                        position_of = None;
-                        awaiting_next = false;
-                        spans = Vec::new();
-                    }
+            if let Some(of) = position_of {
+                match (key_at.or_else(|| of(&key_cursor)), of(&value_cursor)) {
+                    (Some(key), Some(value)) => spans.push(StepSpan {
+                        key,
+                        value,
+                        next: StepSpan::LAST,
+                    }),
+                    _ => position_of = None, // patchcov: coverage tolerate-line reason="unreachable for JSON, the one caller: every cursor of a text-backed index has a position; kept so a format without one keeps no spans (#7346)"
                 }
-                if let Some(replaced) = plan.field(at, name, value) {
-                    shadowed(&replaced)?;
+                awaiting_next = position_of.is_some();
+                // Too many steps to be worth their spans: stop asking.
+                if StepSpan::dense(spans.len(), at + 1, false) {
+                    position_of = None;
+                    awaiting_next = false;
+                    spans = Vec::new();
                 }
+            }
+            if let Some(replaced) = plan.field(at, name, value_cursor) {
+                shadowed(&replaced)?;
             }
         }
         at += 1;
@@ -4617,20 +4614,21 @@ pub fn effective_value_cursors_checked<F: DocumentFields>(
     let mut batch: Vec<F::Value> = Vec::new();
     let mut walk = fields.clone();
     let mut is_first = true;
-    while let Some((field, rest)) = walk.uncons() {
-        if key_is_malformed(&field.key) {
+    while let Some((key_cursor, value_cursor, rest)) = walk.uncons_cursors() {
+        let key = key_cursor.value();
+        if key_is_malformed(&key) {
             return Err(walk.malformed_member_error());
         }
-        if !field.delimiters_ok::<F>(is_first) {
+        if !member_delimiters_ok::<F>(&key, &key_cursor, None, &value_cursor, is_first) {
             return Err(walk.malformed_member_error());
         }
-        out.push(field.value_cursor);
+        out.push(value_cursor);
         if collapse {
             if out.len() == 1 {
                 // A lone field repeats nothing, so its key is hashed only once a second arrives.
-                first_key = Some(field.key);
+                first_key = Some(key);
             } else if out.len() <= SMALL_OBJECT_FIELDS {
-                for key in first_key.take().iter().chain(core::iter::once(&field.key)) {
+                for key in first_key.take().iter().chain(core::iter::once(&key)) {
                     if let Some(hash) = collapse_key_hash_of(key, collections_as_empty) {
                         small[small_len] = hash;
                         small_len += 1;
@@ -4641,7 +4639,7 @@ pub fn effective_value_cursors_checked<F: DocumentFields>(
                     batch.reserve_exact(KEY_HASH_BATCH);
                     hashes.extend_from_slice(&small[..small_len]);
                 }
-                batch.push(field.key);
+                batch.push(key);
                 if batch.len() == KEY_HASH_BATCH {
                     hashes.extend(
                         batch
@@ -5532,8 +5530,13 @@ impl<V: DocumentValue, C: DocumentCursor> DocumentField<V, C> {
     where
         F: DocumentFields<Value = V, Cursor = C>,
     {
-        key_delimiter_ok::<F>(&self.key, &self.key_cursor, is_first)
-            && value_delimiter_ok::<F>(Some(&self.value), &self.value_cursor)
+        member_delimiters_ok::<F>(
+            &self.key,
+            &self.key_cursor,
+            Some(&self.value),
+            &self.value_cursor,
+            is_first,
+        )
     }
 
     /// Resolves this member's display key and validates the delimiters
@@ -5585,11 +5588,16 @@ impl<V: DocumentValue, C: DocumentCursor> DocumentField<V, C> {
     where
         F: DocumentFields<Value = V, Cursor = C>,
     {
-        let key = checked_member_key(&self.key, fields, map, guard)?;
-        if !self.delimiters_ok::<F>(is_first) {
-            return Err(fields.malformed_member_error());
-        }
-        Ok(key)
+        checked_cursors_key(
+            &self.key,
+            &self.key_cursor,
+            Some(&self.value),
+            &self.value_cursor,
+            fields,
+            map,
+            guard,
+            is_first,
+        )
     }
 
     /// [`checked_key`](Self::checked_key) for a walk that keeps no members
@@ -5614,12 +5622,78 @@ impl<V: DocumentValue, C: DocumentCursor> DocumentField<V, C> {
     where
         F: DocumentFields<Value = V, Cursor = C>,
     {
-        ledger.admit(&self.key, first, consumed, fields)?;
-        if !self.delimiters_ok::<F>(consumed == 0) {
-            return Err(fields.malformed_member_error());
-        }
-        Ok(())
+        checked_cursors_key_lazy(
+            &self.key,
+            &self.key_cursor,
+            Some(&self.value),
+            &self.value_cursor,
+            fields,
+            first,
+            consumed,
+            ledger,
+        )
     }
+}
+
+/// [`DocumentField::delimiters_ok`] for a walk holding cursors
+/// ([`DocumentFields::uncons_cursors`]) rather than a [`DocumentField`] (#8350).
+#[inline]
+pub fn member_delimiters_ok<F: DocumentFields>(
+    key: &F::Value,
+    key_cursor: &F::Cursor,
+    value: Option<&F::Value>,
+    value_cursor: &F::Cursor,
+    is_first: bool,
+) -> bool {
+    key_delimiter_ok::<F>(key, key_cursor, is_first) && value_delimiter_ok::<F>(value, value_cursor)
+}
+
+/// [`DocumentField::checked_key`] for a walk holding cursors
+/// ([`DocumentFields::uncons_cursors`]) rather than a [`DocumentField`] (#8350).
+#[inline]
+#[allow(clippy::too_many_arguments)] // STYLE-0004: mirrors `DocumentField::checked_key` unpacked onto cursors so callers avoid building the 152-byte `DocumentField` (#8350)
+pub fn checked_cursors_key<F, M: KeyedMap + ?Sized>(
+    key: &F::Value,
+    key_cursor: &F::Cursor,
+    value: Option<&F::Value>,
+    value_cursor: &F::Cursor,
+    fields: &F,
+    map: &M,
+    guard: &mut DisplayKeyGuard,
+    is_first: bool,
+) -> Result<String, EvalError>
+where
+    F: DocumentFields,
+{
+    let resolved = checked_member_key(key, fields, map, guard)?;
+    if !member_delimiters_ok::<F>(key, key_cursor, value, value_cursor, is_first) {
+        return Err(fields.malformed_member_error());
+    }
+    Ok(resolved)
+}
+
+/// [`DocumentField::checked_key_lazy`] for a walk holding cursors
+/// ([`DocumentFields::uncons_cursors`]) rather than a [`DocumentField`] (#8350).
+#[inline]
+#[allow(clippy::too_many_arguments)] // STYLE-0004: mirrors `DocumentField::checked_key_lazy` unpacked onto cursors so callers avoid building the 152-byte `DocumentField` (#8350)
+pub fn checked_cursors_key_lazy<F>(
+    key: &F::Value,
+    key_cursor: &F::Cursor,
+    value: Option<&F::Value>,
+    value_cursor: &F::Cursor,
+    fields: &F,
+    first: impl FnOnce() -> Option<F>,
+    consumed: usize,
+    ledger: &mut LazyKeyLedger,
+) -> Result<(), EvalError>
+where
+    F: DocumentFields,
+{
+    ledger.admit(key, first, consumed, fields)?;
+    if !member_delimiters_ok::<F>(key, key_cursor, value, value_cursor, consumed == 0) {
+        return Err(fields.malformed_member_error());
+    }
+    Ok(())
 }
 
 /// The key half of [`DocumentField::checked_key`], with no delimiter check.
@@ -5689,13 +5763,14 @@ impl LazyKeyLedger {
             let mut replayed = 0usize;
             // The list holds this member and whatever follows it, so it never
             // runs out before `consumed` members have been replayed.
-            while let Some((member, rest)) = earlier.as_ref().and_then(F::uncons) {
+            while let Some((key_cursor, _, rest)) = earlier.as_ref().and_then(F::uncons_cursors) {
                 if replayed == consumed {
                     break;
                 }
                 // Every earlier key was clean (else this would have seeded
                 // then), so none needs the guard.
-                if let Some((clean, _)) = member.key.display_key_kind() {
+                let key = key_cursor.value();
+                if let Some((clean, _)) = key.display_key_kind() {
                     self.map.insert(clean.into_owned(), ());
                 }
                 earlier = Some(rest);
@@ -5716,7 +5791,7 @@ pub trait DocumentElements: Sized + Copy + Clone {
     type Value: DocumentValue;
 
     /// The cursor type.
-    type Cursor: DocumentCursor;
+    type Cursor: DocumentCursor<Value = Self::Value>;
 
     /// Get the first element and remaining elements.
     fn uncons(&self) -> Option<(Self::Value, Self)>;
@@ -7586,6 +7661,286 @@ mod shadowed_value_tests {
             if let Some(first) = first {
                 assert_eq!(kept[0].value.as_i64(), Some(first), "{doc}: the last value");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod cursors_validation_tests {
+    use alloc::string::String;
+    use indexmap::IndexMap;
+
+    use super::{
+        checked_cursors_key, checked_cursors_key_lazy, effective_value_cursors_checked,
+        member_delimiters_ok, repeat_plan_checked, DisplayKeyGuard, DocumentCursor, DocumentFields,
+        DocumentValue, LazyKeyLedger,
+    };
+    use crate::json::light::JsonFields;
+    use crate::json::JsonIndex;
+    use crate::yaml::{YamlFields, YamlIndex};
+
+    /// #8350: `checked_cursors_key`, `checked_cursors_key_lazy`, and `member_delimiters_ok`
+    /// agree with `DocumentField::checked_key`, `DocumentField::checked_key_lazy`, and
+    /// `DocumentField::delimiters_ok` across valid and malformed JSON objects (missing `:`,
+    /// missing/doubled `,`, non-string key, colliding undecodable keys, duplicate keys).
+    #[test]
+    fn cursor_helpers_agree_with_document_field_on_json_8350() {
+        let docs: [&[u8]; 10] = [
+            br#"{"a":1,"b":[1,2],"c":{"d":"x"}}"#,
+            br#"{"\u0061":1,"a\nb":2,"a":3}"#,
+            br"{}",
+            br#"{"a" 1,"b":2}"#,
+            br#"{"a":1 "b":2}"#,
+            br#"{"a":1,,"b":2}"#,
+            br#"{,"a":1}"#,
+            br"{123:1}",
+            br#"{"a":1,"\ud800":2,"\ud800":3}"#,
+            br#"{"a":1,"\q":2,"\q":3}"#,
+        ];
+        for doc in docs {
+            let index = JsonIndex::build(doc);
+            let root = index.root(doc);
+            let fields = root.value().as_object().expect("fixture is an object");
+
+            // Eager checked_key vs checked_cursors_key (both with value = Some and None).
+            let mut f_field = fields;
+            let mut f_cur = fields;
+            let mut map_a: IndexMap<String, ()> = IndexMap::new();
+            let mut map_b: IndexMap<String, ()> = IndexMap::new();
+            let mut map_c: IndexMap<String, ()> = IndexMap::new();
+            let mut guard_a = DisplayKeyGuard::default();
+            let mut guard_b = DisplayKeyGuard::default();
+            let mut guard_c = DisplayKeyGuard::default();
+            let mut ledger_a = LazyKeyLedger::default();
+            let mut ledger_b = LazyKeyLedger::default();
+            let mut is_first = true;
+            let mut consumed = 0usize;
+
+            while let (Some((field, rest_a)), Some((kc, vc, rest_b))) =
+                (DocumentFields::uncons(&f_field), f_cur.uncons_cursors())
+            {
+                let k = kc.value();
+                let v = vc.value();
+                assert_eq!(
+                    field.delimiters_ok::<JsonFields<'_, Vec<u64>>>(is_first),
+                    member_delimiters_ok::<JsonFields<'_, Vec<u64>>>(
+                        &k,
+                        &kc,
+                        Some(&v),
+                        &vc,
+                        is_first
+                    ),
+                    "{}",
+                    String::from_utf8_lossy(doc)
+                );
+                assert_eq!(
+                    field.delimiters_ok::<JsonFields<'_, Vec<u64>>>(is_first),
+                    member_delimiters_ok::<JsonFields<'_, Vec<u64>>>(&k, &kc, None, &vc, is_first),
+                    "{}",
+                    String::from_utf8_lossy(doc)
+                );
+
+                let res_field = field
+                    .checked_key(&f_field, &map_a, &mut guard_a, is_first)
+                    .map_err(|e| e.message);
+                let res_cur_val = checked_cursors_key(
+                    &k,
+                    &kc,
+                    Some(&v),
+                    &vc,
+                    &f_cur,
+                    &map_b,
+                    &mut guard_b,
+                    is_first,
+                )
+                .map_err(|e| e.message);
+                let res_cur_none =
+                    checked_cursors_key(&k, &kc, None, &vc, &f_cur, &map_c, &mut guard_c, is_first)
+                        .map_err(|e| e.message);
+                assert_eq!(res_field, res_cur_val, "{}", String::from_utf8_lossy(doc));
+                assert_eq!(res_field, res_cur_none, "{}", String::from_utf8_lossy(doc));
+
+                let lazy_field = field
+                    .checked_key_lazy(&f_field, || Some(fields), consumed, &mut ledger_a)
+                    .map_err(|e| e.message);
+                let lazy_cur = checked_cursors_key_lazy(
+                    &k,
+                    &kc,
+                    None,
+                    &vc,
+                    &f_cur,
+                    || Some(fields),
+                    consumed,
+                    &mut ledger_b,
+                )
+                .map_err(|e| e.message);
+                assert_eq!(lazy_field, lazy_cur, "{}", String::from_utf8_lossy(doc));
+
+                if let Ok(key) = res_field {
+                    map_a.insert(key.clone(), ());
+                    map_b.insert(key.clone(), ());
+                    map_c.insert(key, ());
+                }
+                f_field = rest_a;
+                f_cur = rest_b;
+                is_first = false;
+                consumed += 1;
+            }
+            assert!(
+                DocumentFields::uncons(&f_field).is_none() && f_cur.uncons_cursors().is_none(),
+                "walks ended out of lockstep: {}",
+                String::from_utf8_lossy(doc)
+            );
+            assert_eq!(DocumentFields::len(&fields), consumed);
+        }
+
+        // `effective_value_cursors_checked` and `DocumentFields::keys` reject malformed delimiters.
+        for bad in [
+            br#"{"a" 1}"#.as_slice(),
+            br#"{"a":1 "b":2}"#.as_slice(),
+            br#"{"a":1,,"b":2}"#.as_slice(),
+            br"{123:1}".as_slice(),
+        ] {
+            let index = JsonIndex::build(bad);
+            let fields = index.root(bad).value().as_object().expect("object");
+            assert!(
+                effective_value_cursors_checked(&fields, true, false).is_err(),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+            assert!(
+                DocumentFields::keys(&fields).is_err(),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+    }
+
+    /// #8350: `checked_cursors_key`, `checked_cursors_key_lazy`, `DocumentFields::len`,
+    /// `DocumentFields::keys`, `RepeatPlan::value_cursors`, and `effective_value_cursors_checked`
+    /// agree across YAML mappings (plain, anchors/aliases, merge keys, complex keys, duplicates).
+    #[test]
+    fn cursor_helpers_agree_with_document_field_on_yaml_8350() {
+        let docs = [
+            "a: 1\nb: [1, 2]\nc: {d: x}\n",
+            "a: &x {k: 1}\nb: *x\nc: &y 2\nd: *y\n",
+            "base: &b {a: 1, b: 2}\nm:\n  <<: *b\n  b: 3\n  c: 4\n",
+            "? [1, 2]\n: v\n? {k: 1}\n: w\nz: 0\n",
+            "a: 1\nb: 2\na: 3\n",
+            "{}\n",
+        ];
+        for doc in docs {
+            let index = YamlIndex::build(doc.as_bytes()).expect("valid yaml");
+            let root = index
+                .root(doc.as_bytes())
+                .first_child()
+                .expect("document content");
+            let mut visited_mappings = 0usize;
+            let mut stack = alloc::vec![root];
+            while let Some(c) = stack.pop() {
+                let value = c.value();
+                let Some(fields) = value.as_object() else {
+                    continue;
+                };
+                visited_mappings += 1;
+                let mut f_field = fields.clone();
+                let mut f_cur = fields.clone();
+                let mut map_a: IndexMap<String, ()> = IndexMap::new();
+                let mut map_b: IndexMap<String, ()> = IndexMap::new();
+                let mut guard_a = DisplayKeyGuard::default();
+                let mut guard_b = DisplayKeyGuard::default();
+                let mut ledger_a = LazyKeyLedger::default();
+                let mut ledger_b = LazyKeyLedger::default();
+                let mut is_first = true;
+                let mut consumed = 0usize;
+
+                while let (Some((field, rest_a)), Some((kc, vc, rest_b))) =
+                    (DocumentFields::uncons(&f_field), f_cur.uncons_cursors())
+                {
+                    let k = kc.value();
+                    let v = vc.value();
+                    assert_eq!(
+                        field.delimiters_ok::<YamlFields<'_, Vec<u64>>>(is_first),
+                        member_delimiters_ok::<YamlFields<'_, Vec<u64>>>(
+                            &k,
+                            &kc,
+                            Some(&v),
+                            &vc,
+                            is_first
+                        ),
+                        "{doc:?}"
+                    );
+                    let res_a = field
+                        .checked_key(&f_field, &map_a, &mut guard_a, is_first)
+                        .map_err(|e| e.message);
+                    let res_b = checked_cursors_key(
+                        &k,
+                        &kc,
+                        None,
+                        &vc,
+                        &f_cur,
+                        &map_b,
+                        &mut guard_b,
+                        is_first,
+                    )
+                    .map_err(|e| e.message);
+                    assert_eq!(res_a, res_b, "{doc:?}");
+
+                    let lazy_a = field
+                        .checked_key_lazy(
+                            &f_field,
+                            || Some(fields.clone()),
+                            consumed,
+                            &mut ledger_a,
+                        )
+                        .map_err(|e| e.message);
+                    let lazy_b = checked_cursors_key_lazy(
+                        &k,
+                        &kc,
+                        None,
+                        &vc,
+                        &f_cur,
+                        || Some(fields.clone()),
+                        consumed,
+                        &mut ledger_b,
+                    )
+                    .map_err(|e| e.message);
+                    assert_eq!(lazy_a, lazy_b, "{doc:?}");
+
+                    if let Ok(key) = res_a {
+                        map_a.insert(key.clone(), ());
+                        map_b.insert(key, ());
+                    }
+                    stack.push(vc);
+                    f_field = rest_a;
+                    f_cur = rest_b;
+                    is_first = false;
+                    consumed += 1;
+                }
+                assert!(
+                    DocumentFields::uncons(&f_field).is_none() && f_cur.uncons_cursors().is_none(),
+                    "walks ended out of lockstep: {doc:?}"
+                );
+                assert_eq!(DocumentFields::len(&fields), consumed, "{doc:?}");
+                assert_eq!(
+                    DocumentFields::keys(&fields).expect("keys").len(),
+                    consumed,
+                    "{doc:?}"
+                );
+                if let Some(plan) = repeat_plan_checked(&fields, true, false).expect("plan") {
+                    let planned = plan.value_cursors(&fields);
+                    let direct = effective_value_cursors_checked(&fields, true, false)
+                        .expect("effective cursors");
+                    assert_eq!(planned.len(), direct.len(), "{doc:?}");
+                    for (a, b) in planned.iter().zip(direct.iter()) {
+                        assert!(a.same_node(b), "{doc:?}");
+                    }
+                }
+            }
+            assert!(
+                visited_mappings > 0,
+                "YAML fixture must exercise at least one mapping: {doc:?}"
+            );
         }
     }
 }

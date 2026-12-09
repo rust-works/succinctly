@@ -13,8 +13,8 @@ use std::io::{BufWriter, IsTerminal, Read, Write};
 use std::path::Path;
 
 use succinctly::jq::document::{
-    effective_keys, resolve_display_key, tail_gap_ok, DisplayKeyGuard, DocumentCursor,
-    DocumentElements, DocumentFields, DocumentValue, IndentSpec, JsonConvention,
+    checked_cursors_key, effective_keys, resolve_display_key, tail_gap_ok, DisplayKeyGuard,
+    DocumentCursor, DocumentElements, DocumentFields, DocumentValue, IndentSpec, JsonConvention,
 };
 use succinctly::jq::escape::AsciiEscapeWriter;
 use succinctly::jq::eval_generic::{
@@ -2913,28 +2913,35 @@ fn to_owned_canonicalizing_numbers_at_depth<V: DocumentValue>(
         // `eval_generic::to_owned_cursor_at_depth`'s own `last_field`
         // (#2243).
         let mut last_field: Option<V::Cursor> = None;
-        while let Some((field, rest)) = f.uncons() {
-            // #1803: `DocumentField::checked_key` -- the key resolution
+        while let Some((key_cursor, value_cursor, rest)) = f.uncons_cursors() {
+            // #1803/#8350: `checked_cursors_key` -- the key resolution
             // (#1642/#1194) and the `,`/`:` delimiter checks (#1677) as one
-            // shared definition, which is exactly what this site needed. It
-            // is the walk that has fallen behind twice: #1975 found it
-            // dropping undecodable keys *and* missing the delimiter checks
-            // its `eval_generic::to_owned_at_depth` sibling had always had,
-            // so `--input-format json --slurp`/`--eval-all`/`--inplace` (the
+            // shared definition, without building `DocumentField`. It is the
+            // walk that has fallen behind twice: #1975 found it dropping
+            // undecodable keys *and* missing the delimiter checks its
+            // `eval_generic::to_owned_at_depth` sibling had always had, so
+            // `--input-format json --slurp`/`--eval-all`/`--inplace` (the
             // only callers of `parse_input`, hence of this function)
             // silently accepted `{"a" 1, "b": 2}` when every other route
             // into the evaluator correctly raised.
-            let key = field.checked_key(&f, map.map(), &mut guard, is_first)?;
+            let key_value = key_cursor.value();
+            let field_value = value_cursor.value();
+            let key = checked_cursors_key(
+                &key_value,
+                &key_cursor,
+                Some(&field_value),
+                &value_cursor,
+                &f,
+                map.map(),
+                &mut guard,
+                is_first,
+            )?;
             // yq keeps a repeated mapping key's earlier entry (ADR-0027, #1344).
             map.push::<YqSemantics>(
                 key,
-                to_owned_canonicalizing_numbers_at_depth(
-                    &field.value,
-                    &field.value_cursor,
-                    depth + 1,
-                )?,
+                to_owned_canonicalizing_numbers_at_depth(&field_value, &value_cursor, depth + 1)?,
             );
-            last_field = Some(field.value_cursor);
+            last_field = Some(value_cursor);
             f = rest;
             is_first = false;
         }

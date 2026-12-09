@@ -146,7 +146,11 @@ const AUDITED: &[&str] = &[
 /// and it is exactly as obliged to check its tail as one that does not.
 const MEMBER_VALIDATION: &[&str] = &[
     "checked_key",
+    "checked_key_lazy",
+    "checked_cursors_key",
+    "checked_cursors_key_lazy",
     "delimiters_ok",
+    "member_delimiters_ok",
     "resolve_display_key",
     "key_delimiter_ok",
     "value_delimiter_ok",
@@ -186,7 +190,7 @@ const TAIL_PRIMITIVES: &[&str] = &[
 /// document's children one at a time" -- the walk shape the tail rule keys
 /// on.
 ///
-/// `uncons`/`uncons_cursor`/`uncons_key` are the three cursor-domain
+/// `uncons`/`uncons_cursor`/`uncons_cursors`/`uncons_key` are the four cursor-domain
 /// spellings; `children`/`cursor_iter` are the two iterator-domain ones.
 ///
 /// A `for x in <collection bound earlier>` loop is **out of scope**, and this
@@ -206,6 +210,7 @@ const TAIL_PRIMITIVES: &[&str] = &[
 const WALK_METHODS: &[&str] = &[
     "uncons",
     "uncons_cursor",
+    "uncons_cursors",
     "uncons_key",
     "children",
     "cursor_iter",
