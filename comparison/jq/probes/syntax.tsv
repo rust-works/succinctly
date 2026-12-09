@@ -612,6 +612,7 @@ man-number-literal-doc-sort	manual-types	["-c", "sort"]	"[100000000000000000001,
 man-number-literal-doc-add	manual-types	["-c", "add"]	"[100000000000000000000, 1]"
 man-number-literal-doc-min	manual-types	["-c", "min"]	"[100000000000000000001, 100000000000000000000]"
 man-number-literal-doc-eq	manual-types	["-c", ".[0] == .[1]"]	"[100000000000000000000, 100000000000000000001]"
+man-number-literal-doc-length	manual-types	["-c", "map(length)"]	"[-1.50,1.0,1e3,100000000000000000001]"
 man-number-double-sum	manual-types	["-n", "-c", "0.1 + 0.2"]	-
 man-number-double-large-int	manual-types	["-n", "-c", "9007199254740993 + 0"]	-
 man-number-double-mul-big	manual-types	["-n", "-c", "1e308 * 10"]	-
