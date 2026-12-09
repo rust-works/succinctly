@@ -18424,7 +18424,70 @@ enum Handoff<'e> {
     /// the rest of the chain may answer more than once (`.[0][]`, `.a[]`): the fold's answer runs
     /// through this rest, then the pipe after the stage. Owned only where the fold flattened a
     /// chain whose heads nest (`((.p | .[]) | .id)`), so the rest is no one slice of the program.
-    Rest(Cow<'e, [Expr]>),
+    Rest(HandoffRest<'e>),
+}
+
+/// The remaining stages of a chain handed back through [`Handoff::Rest`] (#8394): either a
+/// borrowed [`RestTail`] that keeps its owning [`PipeStages`] (and its cached flags), or an owned
+/// `Vec<Expr>` flattened from nested heads.
+enum HandoffRest<'e> {
+    Tail(RestTail<'e>),
+    Owned(Vec<Expr>),
+}
+
+impl HandoffRest<'_> {
+    #[inline]
+    fn as_tail(&self) -> RestTail<'_> {
+        match self {
+            Self::Tail(tail) => *tail,
+            Self::Owned(stages) => RestTail::unowned(stages),
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.as_tail().stages().len()
+    }
+}
+
+/// Whether any stage of `rest` may answer more than once in jq mode, remembered on the owning
+/// [`PipeStages`] when `rest` is `owner[1..]` (#8394).
+#[inline]
+fn rest_streams<S: EvalSemantics>(rest: RestTail<'_>) -> bool {
+    if S::TAG != EvalTag::Jq || rest.stages().is_empty() {
+        return false;
+    }
+    match rest.owner() {
+        Some(owner) if owner.len() == rest.stages().len() + 1 => owner.rest_streams_or_init(|s| {
+            s[1..]
+                .iter()
+                .any(|stage| !crate::jq::tail_call::answers_once(stage, true))
+        }),
+        _ => rest.stages().iter().any(stage_streams_past_lazy::<S>),
+    }
+}
+
+/// Whether any stage of `rest` before its last may answer more than once in jq mode, remembered on
+/// the owning [`PipeStages`] when `rest` is `owner[1..]` (#8394).
+#[inline]
+fn rest_streams_before_last<S: EvalSemantics>(rest: RestTail<'_>) -> bool {
+    if S::TAG != EvalTag::Jq || rest.stages().len() <= 1 {
+        return false;
+    }
+    match rest.owner() {
+        Some(owner) if owner.len() == rest.stages().len() + 1 => owner
+            .rest_streams_before_last_or_init(|s| {
+                s[1..s.len() - 1]
+                    .iter()
+                    .any(|stage| !crate::jq::tail_call::answers_once(stage, true))
+            }),
+        _ => {
+            let stages = rest.stages();
+            stages[..stages.len() - 1]
+                .iter()
+                .any(stage_streams_past_lazy::<S>)
+        }
+    }
 }
 
 /// A lazy fold's fallback (#8305): `expr` over the owned value the lazy one stands for, collected
@@ -18454,16 +18517,16 @@ fn hand_off_owned<S: EvalSemantics, V: DocumentValue>(
 ///   (.[], 5) | debug | .[])]` printed every `DEBUG` line before the error).
 fn hand_off_rest<'e, S: EvalSemantics, V: DocumentValue>(
     head: GenericResult<V>,
-    rest: &'e [Expr],
+    rest: RestTail<'e>,
     optional: bool,
     handoff: Option<&mut Handoff<'e>>,
 ) -> GenericResult<V> {
     match handoff {
-        Some(handoff) if rest.iter().any(stage_streams_past_lazy::<S>) => {
-            *handoff = Handoff::Rest(Cow::Borrowed(rest));
+        Some(handoff) if rest_streams::<S>(rest) => {
+            *handoff = Handoff::Rest(HandoffRest::Tail(rest));
             head
         }
-        Some(_) => fold_pipe_stages::<S, V>(head, rest, optional),
+        Some(_) => fold_pipe_stages::<S, V>(head, rest.stages(), optional),
         None => collected_rest::<S, V>(head, rest, optional),
     }
 }
@@ -18485,19 +18548,19 @@ fn reads_object_natively(stage: &Expr) -> bool {
 ///   at a time, as main folds it: the last stage runs over one value, so nothing interleaves with
 ///   its outputs. Any other rest runs here as the stream it is, into the collected answer, so a
 ///   `debug`, a `stderr` or an error past a generator fires in jq's order (#8369 review).
-fn object_chain_rest<'e, S: EvalSemantics, V: DocumentValue>(
+fn object_chain_rest<S: EvalSemantics, V: DocumentValue>(
     answered: GenericResult<V>,
-    chain: Cow<'e, [Expr]>,
+    chain: Vec<Expr>,
     optional: bool,
-    handoff: Option<&mut Handoff<'e>>,
+    handoff: Option<&mut Handoff<'_>>,
 ) -> GenericResult<V> {
     let Some(handoff) = handoff else {
-        return collected_rest::<S, V>(answered, &chain, optional);
+        return collected_rest::<S, V>(answered, RestTail::unowned(&chain), optional);
     };
-    if !chain.iter().any(stage_streams_past_lazy::<S>) {
+    if !rest_streams::<S>(RestTail::unowned(&chain)) {
         return fold_pipe_stages::<S, V>(answered, &chain, optional);
     }
-    *handoff = Handoff::Rest(chain);
+    *handoff = Handoff::Rest(HandoffRest::Owned(chain));
     answered
 }
 
@@ -18507,27 +18570,34 @@ fn object_chain_rest<'e, S: EvalSemantics, V: DocumentValue>(
 #[inline]
 fn collected_rest<S: EvalSemantics, V: DocumentValue>(
     answered: GenericResult<V>,
-    chain: &[Expr],
+    rest: RestTail<'_>,
     optional: bool,
 ) -> GenericResult<V> {
-    let before_last = &chain[..chain.len().saturating_sub(1)];
-    if !before_last.iter().any(stage_streams_past_lazy::<S>) {
-        return fold_pipe_stages::<S, V>(answered, chain, optional);
+    if !rest_streams_before_last::<S>(rest) {
+        return fold_pipe_stages::<S, V>(answered, rest.stages(), optional);
     }
-    stream_collected_rest::<S, V>(answered, chain, optional)
+    stream_collected_rest::<S, V>(answered, rest, optional)
 }
 
 /// [`collected_rest`]'s stream: the rest run over the head's answer, its outputs collected
-/// (#8305). Out of line: the common rest (one stage, or single answers) never comes here.
-#[cold]
-#[inline(never)]
+/// (#8305, #8394). Not `#[cold]`: a per-record collected chain with a generating rest runs here
+/// once per record, and enters `eval_each_pipe_generic` / `RestPipe` directly with `rest`'s owner
+/// intact so the pipe's cached flags are reused.
 fn stream_collected_rest<S: EvalSemantics, V: DocumentValue>(
     answered: GenericResult<V>,
-    chain: &[Expr],
+    rest: RestTail<'_>,
     optional: bool,
 ) -> GenericResult<V> {
-    collect_drive_generic::<S, V>(|sink| {
-        fold_pipe_stages_sink::<S, V>(answered, chain, optional, sink)
+    collect_drive_generic::<S, V>(|sink| match answered {
+        GenericResult::OneCursor(c) => {
+            eval_each_pipe_generic::<S, V>(rest, None, c.value(), optional, Some(c), sink)
+        }
+        GenericResult::Owned(o) => {
+            RestPipe::of_tail(rest).run_owned::<S>(&o, optional, Reentry::REBUILT, &mut |o| {
+                sink.push(GenericItem::Owned(o))
+            })
+        }
+        other => fold_pipe_stages_sink::<S, V>(other, rest, optional, sink),
     })
 }
 
@@ -18607,8 +18677,13 @@ struct ThenSink<'r, 's, S, V: DocumentValue> {
 
 impl<S: EvalSemantics, V: DocumentValue> Sink<V> for ThenSink<'_, '_, S, V> {
     fn push(&mut self, item: GenericItem<V>) -> Demand {
-        match continue_pipe_element_generic::<S, V>(item, &mut self.rest, self.optional, self.inner)
-        {
+        match continue_pipe_element_generic::<S, V>(
+            item,
+            &mut self.rest,
+            None,
+            self.optional,
+            self.inner,
+        ) {
             Flow::Exhausted => Demand::Continue,
             other => {
                 self.flow = Some(other);
@@ -19013,9 +19088,10 @@ fn fold_lazy_object_stage<'e, S: EvalSemantics, V: DocumentValue>(
         // 3434402d6 took (`hand_off_rest`) and main took (collected); nested heads are flattened.
         Expr::Pipe(stages) if stages.first().is_some_and(reads_object_natively) => {
             let answered = fold_lazy_object_stage::<S, V>(obj, &stages[0], optional, None);
+            let rest = RestTail::whole(stages).rest();
             match handoff {
-                Some(_) => hand_off_rest::<S, V>(answered, &stages[1..], optional, handoff),
-                None => collected_rest::<S, V>(answered, &stages[1..], optional),
+                Some(_) => hand_off_rest::<S, V>(answered, rest, optional, handoff),
+                None => collected_rest::<S, V>(answered, rest, optional),
             }
         }
         Expr::Pipe(stages)
@@ -19025,7 +19101,7 @@ fn fold_lazy_object_stage<'e, S: EvalSemantics, V: DocumentValue>(
         {
             let (head, chain) = flatten_pipe_head(stages);
             let answered = fold_lazy_object_stage::<S, V>(obj, head, optional, None);
-            object_chain_rest::<S, V>(answered, Cow::Owned(chain), optional, handoff)
+            object_chain_rest::<S, V>(answered, chain, optional, handoff)
         }
         // Any other stage reads the object as the owned value it stands for.
         _ => match obj.materialize_atomic::<S>() {
@@ -19166,7 +19242,8 @@ fn fold_lazy_seq_stage<'e, S: EvalSemantics, V: DocumentValue>(
                         | Expr::Slice { .. }
                 )
             ) {
-                let (head, rest) = stages.split_first().expect("checked by the guard above");
+                let head = &stages[0];
+                let rest = RestTail::whole(stages).rest();
                 let head_result = fold_lazy_seq_stage::<S, V>(seq, head, optional, None);
                 return hand_off_rest::<S, V>(head_result, rest, optional, handoff);
             }
@@ -19324,7 +19401,8 @@ fn fold_lazy_seq_stage<'e, S: EvalSemantics, V: DocumentValue>(
                     )
                 ) =>
             {
-                let (head, rest) = stages.split_first().expect("checked by the guard above");
+                let head = &stages[0];
+                let rest = RestTail::whole(stages).rest();
                 drop(groups);
                 let head_result = fold_lazy_seq_stage::<S, V>(seq, head, optional, None);
                 return hand_off_rest::<S, V>(head_result, rest, optional, handoff);
@@ -19504,10 +19582,13 @@ fn drive_pipe_elements_generic<S: EvalSemantics, V: DocumentValue>(
     // One `RestPipe` for the whole drive, so an owned copy is built on the
     // first `Owned` element and reused by every element after it (#1598).
     let mut rest = RestPipe::new(rest);
+    let needs_path = Some(rest.tail().needs_path_context());
     for element in elements {
         match element {
             Ok(item) => {
-                match continue_pipe_element_generic::<S, V>(item, &mut rest, optional, sink) {
+                match continue_pipe_element_generic::<S, V>(
+                    item, &mut rest, needs_path, optional, sink,
+                ) {
                     Flow::Exhausted => continue,
                     other => return other,
                 }
@@ -20141,10 +20222,11 @@ pub(crate) fn owned_identity_bind_door_collect<S: EvalSemantics>(
 
 fn fold_pipe_stages_sink<S: EvalSemantics, V: DocumentValue>(
     mut current: GenericResult<V>,
-    stages: &[Expr],
+    tail: RestTail<'_>,
     optional: bool,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
+    let stages = tail.stages();
     let mut j = 0usize;
     loop {
         if j == stages.len() {
@@ -20159,7 +20241,7 @@ fn fold_pipe_stages_sink<S: EvalSemantics, V: DocumentValue>(
         let expr = &stages[j];
         let rest = &stages[j + 1..];
         let is_iterate = matches!(unwrap_paren(expr), Expr::Iterate);
-        if current.is_lazy() && stages_hold_retrying_bind(&stages[j..]) {
+        if current.is_lazy() && tail.slice_from(j).holds_retrying_pattern_bind() {
             current = current.materialize_lazy::<S>();
         }
         // #8305: where a lazy arm below cannot answer the stage natively and the stage may answer
@@ -20207,7 +20289,7 @@ fn fold_pipe_stages_sink<S: EvalSemantics, V: DocumentValue>(
             // rather than re-deriving its cursor-threading logic here
             // (#1503).
             //
-            // These three hand off `&stages[j..]`, NOT `rest`: `current` is
+            // These three hand off `tail.slice_from(j)`, NOT `rest`: `current` is
             // the value *entering* `stages[j]`, since only the lazy arms
             // above consume `expr` (they are the arms that assign back to
             // `current` and fall through to `j += 1`). Handing off `rest`
@@ -20218,7 +20300,7 @@ fn fold_pipe_stages_sink<S: EvalSemantics, V: DocumentValue>(
             // `test_first_over_lazy_prefix_applies_every_stage_1565`.
             GenericResult::One(v) => {
                 return eval_each_pipe_generic::<S, V>(
-                    RestTail::unowned(&stages[j..]),
+                    tail.slice_from(j),
                     None,
                     v,
                     optional,
@@ -20229,7 +20311,7 @@ fn fold_pipe_stages_sink<S: EvalSemantics, V: DocumentValue>(
             }
             GenericResult::OneCursor(c) => {
                 return eval_each_pipe_generic::<S, V>(
-                    RestTail::unowned(&stages[j..]),
+                    tail.slice_from(j),
                     None,
                     c.value(),
                     optional,
@@ -20249,7 +20331,7 @@ fn fold_pipe_stages_sink<S: EvalSemantics, V: DocumentValue>(
                 };
                 // #2642: `o` is a computed intermediate value, never
                 // document-backed.
-                return RestPipe::new(&stages[j..]).run_owned::<S>(
+                return RestPipe::of_tail(tail.slice_from(j)).run_owned::<S>(
                     &o,
                     optional,
                     Reentry::REBUILT,
@@ -20309,7 +20391,7 @@ fn fold_pipe_stages_sink<S: EvalSemantics, V: DocumentValue>(
             Handoff::None => {}
             // The stage, and the pipe after it, over the owned value the lazy one stands for.
             Handoff::Owned(owned) => {
-                return RestPipe::new(&stages[j..]).run_owned::<S>(
+                return RestPipe::of_tail(tail.slice_from(j)).run_owned::<S>(
                     &owned,
                     optional,
                     Reentry::REBUILT,
@@ -20318,18 +20400,19 @@ fn fold_pipe_stages_sink<S: EvalSemantics, V: DocumentValue>(
             }
             // The chain's rest over the head the fold read, then the pipe after the stage.
             Handoff::Rest(chain) => {
-                let after = &stages[j + 1..];
-                if after.is_empty() {
-                    return fold_pipe_stages_sink::<S, V>(current, &chain, optional, sink);
+                let after = tail.slice_from(j + 1);
+                if after.stages().is_empty() {
+                    return fold_pipe_stages_sink::<S, V>(current, chain.as_tail(), optional, sink);
                 }
                 let mut then = ThenSink::<S, V> {
-                    rest: RestPipe::new(after),
+                    rest: RestPipe::of_tail(after),
                     optional,
                     inner: sink,
                     flow: None,
                     mode: core::marker::PhantomData,
                 };
-                let flow = fold_pipe_stages_sink::<S, V>(current, &chain, optional, &mut then);
+                let flow =
+                    fold_pipe_stages_sink::<S, V>(current, chain.as_tail(), optional, &mut then);
                 return then.flow.take().unwrap_or(flow);
             }
         }
@@ -24328,19 +24411,45 @@ fn each_repeat_generic<S: EvalSemantics, V: DocumentValue>(
 /// dispatch below. A `LazyObject` item (#4044) *is* produced per element, by
 /// `.users[] | {u: .}`: a stage that reads it natively folds the same way, and
 /// any other stage takes its owned object through the `Owned` arm.
+/// Continue a single document value/cursor through `rest` (#8394): when in jq mode, path context
+/// is already known absent, and only one stage remains, dispatch straight to [`eval_each_generic`]
+/// without re-entering [`eval_each_pipe_generic`].
+#[inline(always)]
+fn continue_pipe_value_generic<S: EvalSemantics, V: DocumentValue>(
+    rest: &RestPipe<'_>,
+    needs_path: Option<bool>,
+    value: V,
+    optional: bool,
+    cursor: Option<V::Cursor>,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    match rest.stages() {
+        [only] if S::TAG == EvalTag::Jq && needs_path == Some(false) => {
+            eval_each_generic::<S, V>(only, value, optional, cursor, sink)
+        }
+        _ => eval_each_pipe_generic::<S, V>(rest.tail(), needs_path, value, optional, cursor, sink),
+    }
+}
+
 fn continue_pipe_element_generic<S: EvalSemantics, V: DocumentValue>(
     item: GenericItem<V>,
     rest: &mut RestPipe<'_>,
+    needs_path: Option<bool>,
     optional: bool,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
     match item {
         GenericItem::One(v) => {
-            eval_each_pipe_generic::<S, V>(rest.tail(), None, v, optional, None, sink)
+            continue_pipe_value_generic::<S, V>(rest, needs_path, v, optional, None, sink)
         }
-        GenericItem::OneCursor(c) => {
-            eval_each_pipe_generic::<S, V>(rest.tail(), None, c.value(), optional, Some(c), sink)
-        }
+        GenericItem::OneCursor(c) => continue_pipe_value_generic::<S, V>(
+            rest,
+            needs_path,
+            c.value(),
+            optional,
+            Some(c),
+            sink,
+        ),
         // Same as the `OneCursor` arm above, minus the `c.value()` resolve
         // -- `v` was already decoded by whoever built this item (#1609), so
         // re-deriving it here would just repeat that work.
@@ -24370,7 +24479,7 @@ fn continue_pipe_element_generic<S: EvalSemantics, V: DocumentValue>(
                     }
                 }
             }
-            eval_each_pipe_generic::<S, V>(rest.tail(), None, v, optional, Some(c), sink)
+            continue_pipe_value_generic::<S, V>(rest, needs_path, v, optional, Some(c), sink)
         }
         // #2543: this is the call site a plain top-level pipe
         // (`EXPR | tostring`/`EXPR | @json`/...) actually reaches --
@@ -24404,7 +24513,7 @@ fn continue_pipe_element_generic<S: EvalSemantics, V: DocumentValue>(
             {
                 return fold_pipe_stages_sink::<S, V>(
                     GenericResult::LazyObject(obj),
-                    rest.stages(),
+                    rest.tail(),
                     optional,
                     sink,
                 );
@@ -24413,6 +24522,7 @@ fn continue_pipe_element_generic<S: EvalSemantics, V: DocumentValue>(
                 Ok(owned) => continue_pipe_element_generic::<S, V>(
                     GenericItem::Owned(owned),
                     rest,
+                    needs_path,
                     optional,
                     sink,
                 ),
@@ -24428,12 +24538,7 @@ fn continue_pipe_element_generic<S: EvalSemantics, V: DocumentValue>(
             // as reachable only once per pulled element, so it is not a
             // per-element clone today; #1611 tracks folding it in if that
             // ever changes.
-            fold_pipe_stages_sink::<S, V>(
-                generic_item_to_result(item),
-                rest.stages(),
-                optional,
-                sink,
-            )
+            fold_pipe_stages_sink::<S, V>(generic_item_to_result(item), rest.tail(), optional, sink)
         }
     }
 }
@@ -28267,13 +28372,20 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
     // `LazySeq` is the one that can raise an ordinary, retryable error.
     // Forcing is atomic, as jq's `map` is -- a bounded consumer behind it gets
     // the whole sequence, but only for a pipe whose source holds a `?//`.
-    let force_lazy = crate::jq::eval::contains_retrying_pattern_bind(first);
+    let rest_needs_path = (!needs_path).then_some(false);
+    let force_lazy = tail.first_holds_retrying_pattern_bind();
     let upstream = {
         let mut driver = forward_budget(outer_budget, |item: GenericItem<V>| -> Demand {
             let mut run = |item: GenericItem<V>, snk: &mut dyn Sink<V>| -> Flow {
                 match identity_from_first {
                     Some(_) if key_stage && matches!(item, GenericItem::OneCursor(_)) => {
-                        continue_pipe_element_generic::<S, V>(item, &mut rest, optional, &mut *snk)
+                        continue_pipe_element_generic::<S, V>(
+                            item,
+                            &mut rest,
+                            rest_needs_path,
+                            optional,
+                            &mut *snk,
+                        )
                     }
                     Some(c) => match owned_identity_materialize::<V, S>(item) {
                         Ok(o) => {
@@ -28290,9 +28402,13 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
                         }
                         Err(control) => Flow::Escaped(control),
                     },
-                    None => {
-                        continue_pipe_element_generic::<S, V>(item, &mut rest, optional, &mut *snk)
-                    }
+                    None => continue_pipe_element_generic::<S, V>(
+                        item,
+                        &mut rest,
+                        rest_needs_path,
+                        optional,
+                        &mut *snk,
+                    ),
                 }
             };
             let flow = if force_lazy {
@@ -28332,7 +28448,7 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
             }
         });
         // #7460: `eval_each_pipe`'s rule, for a call that settles.
-        if S::TAG == EvalTag::Jq && crate::jq::tail_call::call_head_settles(first, true) {
+        if S::TAG == EvalTag::Jq && tail.first_call_head_settles(true) {
             settle_then_replay(
                 |collect| {
                     eval_each_generic::<S, V>(first, value, optional, cursor, &mut |item| {
@@ -28755,7 +28871,7 @@ fn run_yq_stages_bare<S: EvalSemantics, V: DocumentValue>(
     if rest.stages().is_empty() {
         return push_one_generic(item.to_generic_item(), sink);
     }
-    continue_pipe_element_generic::<S, V>(item.to_generic_item(), rest, optional, sink)
+    continue_pipe_element_generic::<S, V>(item.to_generic_item(), rest, None, optional, sink)
 }
 
 /// Materialize the outputs of `stages` over a whole context list.
@@ -37000,7 +37116,7 @@ fn finish_fused_slice_pipe<S: EvalSemantics, V: DocumentValue>(
         return push_one_generic(item, sink);
     }
     let flow =
-        continue_pipe_element_generic::<S, V>(item, &mut RestPipe::new(rest), optional, sink);
+        continue_pipe_element_generic::<S, V>(item, &mut RestPipe::new(rest), None, optional, sink);
     if let Flow::Escaped(control) = &flow {
         mark_nonretryable_escape(control);
     }
@@ -44492,10 +44608,17 @@ fn collect_drive_generic<S: EvalSemantics, V: DocumentValue>(
         Demand::Continue
     });
     match (collected, flow) {
-        // #7260: a run that kept one kind of output answers from its own vector, as
-        // `items_to_generic_result` answers for the items it would have been.
+        // #7260, #8394: a single cursor/owned output stays inline with no heap allocation; a run
+        // that kept one kind of output answers from its own vector, as `items_to_generic_result`
+        // answers for the items it would have been.
         (Collected::Empty, Flow::Exhausted | Flow::Stopped { pending: None }) => {
             GenericResult::None
+        }
+        (Collected::OneCursor(c), Flow::Exhausted | Flow::Stopped { pending: None }) => {
+            GenericResult::OneCursor(c)
+        }
+        (Collected::OneOwned(v), Flow::Exhausted | Flow::Stopped { pending: None }) => {
+            GenericResult::Owned(v)
         }
         (Collected::Cursors(cursors), Flow::Exhausted | Flow::Stopped { pending: None }) => {
             cursor_vec_to_generic_result(cursors)
@@ -44507,14 +44630,18 @@ fn collect_drive_generic<S: EvalSemantics, V: DocumentValue>(
     }
 }
 
-/// What [`collect_each_generic`] has collected (#7260): while every output is a document node, or
-/// every output a computed value, the bare cursors or values, and the items otherwise. A
-/// `GenericItem` is 72 bytes where a cursor is 32 and a value 32, so `[..]` held 72 bytes a node,
-/// and a cursor vector made from it in place kept that allocation (9 MiB for the 124,000 nodes of a
-/// 1 MB document). The answer is the one the items give: [`items_to_generic_result`] makes a run of
-/// cursors the cursor result, and a run of values the values, each as it is.
+/// What [`collect_each_generic`] has collected (#7260, #8394): a single cursor or owned value
+/// stays inline without allocating; on a second value of the same kind it promotes to a `Vec`
+/// pre-sized to 4 (avoiding an immediate cap-1 -> cap-4 realloc on 2-output records). Mixed kinds
+/// fall back to `GenericItem`s. A `GenericItem` is 72 bytes where a cursor is 32 and a value 32,
+/// so `[..]` held 72 bytes a node, and a cursor vector made from it in place kept that allocation
+/// (9 MiB for the 124,000 nodes of a 1 MB document). The answer is the one the items give:
+/// [`items_to_generic_result`] makes a run of cursors the cursor result, and a run of values the
+/// values, each as it is.
 enum Collected<V: DocumentValue> {
     Empty,
+    OneCursor(V::Cursor),
+    OneOwned(OwnedValue),
     Cursors(Vec<V::Cursor>),
     Owned(Vec<OwnedValue>),
     Items(Vec<GenericItem<V>>),
@@ -44524,11 +44651,24 @@ impl<V: DocumentValue> Collected<V> {
     #[inline]
     fn push(&mut self, item: GenericItem<V>) {
         match (&mut *self, item) {
+            (Self::Empty, GenericItem::OneCursor(c)) => *self = Self::OneCursor(c),
+            (Self::Empty, GenericItem::Owned(v)) => *self = Self::OneOwned(v),
             (Self::Cursors(cursors), GenericItem::OneCursor(c)) => cursors.push(c),
             (Self::Owned(values), GenericItem::Owned(v)) => values.push(v),
             (Self::Items(items), item) => items.push(item),
-            (Self::Empty, GenericItem::OneCursor(c)) => *self = Self::Cursors(alloc::vec![c]),
-            (Self::Empty, GenericItem::Owned(v)) => *self = Self::Owned(alloc::vec![v]),
+            (Self::OneCursor(first), GenericItem::OneCursor(c)) => {
+                let mut cursors = vec_with_capacity(4);
+                cursors.push(*first);
+                cursors.push(c);
+                *self = Self::Cursors(cursors);
+            }
+            (Self::OneOwned(first), GenericItem::Owned(v)) => {
+                let first = core::mem::replace(first, OwnedValue::Null);
+                let mut values = vec_with_capacity(4);
+                values.push(first);
+                values.push(v);
+                *self = Self::Owned(values);
+            }
             (_, item) => self.push_other(item),
         }
     }
@@ -44545,6 +44685,8 @@ impl<V: DocumentValue> Collected<V> {
     fn into_items(self) -> Vec<GenericItem<V>> {
         match self {
             Self::Empty => Vec::new(),
+            Self::OneCursor(c) => alloc::vec![GenericItem::OneCursor(c)],
+            Self::OneOwned(v) => alloc::vec![GenericItem::Owned(v)],
             Self::Cursors(cursors) => cursors.into_iter().map(GenericItem::OneCursor).collect(),
             Self::Owned(values) => values.into_iter().map(GenericItem::Owned).collect(),
             Self::Items(items) => items,
@@ -46398,7 +46540,8 @@ fn try_path_context_walk_sink<S: EvalSemantics, V: DocumentValue>(
         }
         // Same driver shape as `eval_each_pipe_generic`'s own: a downstream
         // stop or escape ends the walk, and is what the caller sees.
-        match continue_pipe_element_generic::<S, V>(item, &mut rest_pipe, false, sink) {
+        match continue_pipe_element_generic::<S, V>(item, &mut rest_pipe, Some(false), false, sink)
+        {
             Flow::Exhausted => Demand::Continue,
             other => stop_with_downstream(&mut downstream, other),
         }
@@ -67151,6 +67294,205 @@ mod tests {
         ));
     }
 
+    /// #8394: `Collected` keeps single-cursor and single-owned results inline without heap
+    /// allocation, promotes to a pre-sized `Vec` on a second output of the same kind, and converts
+    /// cleanly to `Items` on mixed kinds or escapes.
+    #[test]
+    fn collected_inline_single_states_and_promotion_8394() {
+        type V<'a> = crate::json::light::StandardJson<'a, Vec<u64>>;
+        let json = b"[10, 20, 30]";
+        let index = JsonIndex::build(json);
+        let root = index.root(json);
+        let c0 = root.first_child().unwrap();
+        let c1 = c0.next_sibling().unwrap();
+        let c2 = c1.next_sibling().unwrap();
+
+        // Single owned -> GenericResult::Owned
+        let single_owned = collect_drive_generic::<JqSemantics, V<'_>>(|sink| {
+            let _ = sink.push(GenericItem::Owned(OwnedValue::Int(1)));
+            Flow::Exhausted
+        });
+        assert!(matches!(
+            single_owned,
+            GenericResult::Owned(OwnedValue::Int(1))
+        ));
+
+        // Two+ owned -> GenericResult::ManyOwned (promoted from OneOwned with capacity >= 4)
+        let mut owned_acc = Collected::<V<'_>>::Empty;
+        owned_acc.push(GenericItem::Owned(OwnedValue::Int(1)));
+        assert!(matches!(owned_acc, Collected::OneOwned(_)));
+        owned_acc.push(GenericItem::Owned(OwnedValue::Int(2)));
+        match &owned_acc {
+            Collected::Owned(vs) => {
+                assert_eq!(vs.len(), 2);
+                assert!(vs.capacity() >= 4, "promoted Vec must pre-size to >= 4");
+            }
+            _ => panic!("expected Collected::Owned after 2nd owned push"), // patchcov: coverage tolerate-line reason="unreachable in a passing test"
+        }
+        owned_acc.push(GenericItem::Owned(OwnedValue::Int(3)));
+        assert_eq!(owned_acc.into_items().len(), 3);
+
+        // Single cursor -> GenericResult::OneCursor
+        let single_cursor = collect_drive_generic::<JqSemantics, V<'_>>(|sink| {
+            let _ = sink.push(GenericItem::OneCursor(c0));
+            Flow::Exhausted
+        });
+        assert!(matches!(single_cursor, GenericResult::OneCursor(_)));
+
+        // Two+ cursors -> GenericResult::ManyCursor (promoted from OneCursor with capacity >= 4)
+        let mut cursor_acc = Collected::<V<'_>>::Empty;
+        cursor_acc.push(GenericItem::OneCursor(c0));
+        assert!(matches!(cursor_acc, Collected::OneCursor(_)));
+        cursor_acc.push(GenericItem::OneCursor(c1));
+        match &cursor_acc {
+            Collected::Cursors(cs) => {
+                assert_eq!(cs.len(), 2);
+                assert!(cs.capacity() >= 4, "promoted Vec must pre-size to >= 4");
+            }
+            _ => panic!("expected Collected::Cursors after 2nd cursor push"), // patchcov: coverage tolerate-line reason="unreachable in a passing test"
+        }
+        cursor_acc.push(GenericItem::OneCursor(c2));
+        assert_eq!(cursor_acc.into_items().len(), 3);
+
+        // Mixed kind after OneOwned / OneCursor transitions cleanly via `push_other` -> `Items`.
+        let mut mixed_from_owned = Collected::<V<'_>>::Empty;
+        mixed_from_owned.push(GenericItem::Owned(OwnedValue::Int(1)));
+        mixed_from_owned.push(GenericItem::OneCursor(c0));
+        assert!(matches!(mixed_from_owned, Collected::Items(ref v) if v.len() == 2));
+
+        let mut mixed_from_cursor = Collected::<V<'_>>::Empty;
+        mixed_from_cursor.push(GenericItem::OneCursor(c0));
+        mixed_from_cursor.push(GenericItem::Owned(OwnedValue::Int(1)));
+        assert!(matches!(mixed_from_cursor, Collected::Items(ref v) if v.len() == 2));
+
+        // Escape after single inline item produces Partial with that prefix.
+        let escaped_owned = collect_drive_generic::<JqSemantics, V<'_>>(|sink| {
+            let _ = sink.push(GenericItem::Owned(OwnedValue::Int(7)));
+            Flow::Escaped(Control::Error(EvalError::new("boom")))
+        });
+        assert!(matches!(
+            escaped_owned,
+            GenericResult::Partial(ref vs, Control::Error(_)) if vs == &[OwnedValue::Int(7)]
+        ));
+        let escaped_cursor = collect_drive_generic::<JqSemantics, V<'_>>(|sink| {
+            let _ = sink.push(GenericItem::OneCursor(c0));
+            Flow::Escaped(Control::Error(EvalError::new("boom")))
+        });
+        assert!(matches!(
+            escaped_cursor,
+            GenericResult::Partial(ref vs, Control::Error(_)) if vs == &[OwnedValue::Int(10)]
+        ));
+    }
+
+    /// #8394: a collected chain after a lazy sequence caches its streaming decision and pipe flags
+    /// on the owning `PipeStages` once per compiled query instead of re-walking per record, across
+    /// generating rests (`seq_small_idx_gen`), non-generating rests (`seq_small_last_rest2`),
+    /// owned/slice heads, and streaming `Handoff::Rest`.
+    #[test]
+    fn collected_rest_caches_streaming_and_pipe_flags_on_owner_8394() {
+        let json = br#"[{"tags":["a","b"]},{"tags":["c","d"]}]"#;
+        let index = JsonIndex::build(json);
+
+        // 1. `seq_small_idx_gen` shape: generating rest streams and caches all owner flags.
+        let gen_expr =
+            crate::jq::parse(r#"[.[] | [.tags[]] | (.[0] | (., "x") | ascii_upcase)]"#).unwrap();
+        let out = eval_with_cursor(&gen_expr, index.root(json))
+            .collect_owned::<JqSemantics>()
+            .unwrap();
+        let rendered: Vec<String> = out.iter().map(OwnedValue::to_json).collect();
+        assert_eq!(rendered, vec![r#"["A","X","C","X"]"#]);
+        let mut found_gen = 0;
+        crate::jq::walk::any_subexpr(&gen_expr, &mut |e| {
+            if let Expr::Pipe(stages) = e {
+                if stages.len() == 3 && matches!(stages[0], Expr::Index { idx: 0, key: None }) {
+                    found_gen += 1;
+                    assert!(
+                        stages.rest_streams_before_last_or_init(|_| unreachable!("cached true"))
+                    );
+                    assert!(!stages.needs_path_context_or_init(|_| unreachable!("cached false")));
+                    assert!(!stages.holds_call_on_spine_or_init(|_| unreachable!("cached false")));
+                }
+            }
+            false
+        });
+        assert_eq!(found_gen, 1);
+
+        // 2. `seq_small_last_rest2` shape: non-generating two-stage rest caches `false`.
+        let rest2_expr =
+            crate::jq::parse("[.[] | [.tags[]] | (last | ascii_upcase | length)]").unwrap();
+        let out = eval_with_cursor(&rest2_expr, index.root(json))
+            .collect_owned::<JqSemantics>()
+            .unwrap();
+        let rendered: Vec<String> = out.iter().map(OwnedValue::to_json).collect();
+        assert_eq!(rendered, vec!["[1,1]"]);
+        let mut found_rest2 = 0;
+        crate::jq::walk::any_subexpr(&rest2_expr, &mut |e| {
+            if let Expr::Pipe(stages) = e {
+                if stages.len() == 3 && matches!(stages[0], Expr::Builtin(Builtin::Last)) {
+                    found_rest2 += 1;
+                    assert!(
+                        !stages.rest_streams_before_last_or_init(|_| unreachable!("cached false"))
+                    );
+                }
+            }
+            false
+        });
+        assert_eq!(found_rest2, 1);
+
+        // 3. Streaming handoff caches `rest_streams` on the owning `PipeStages`.
+        let stream_expr =
+            crate::jq::parse("first([.[]] | (.[0] | (.tags[] | ascii_upcase)))").unwrap();
+        let out = eval_with_cursor(&stream_expr, index.root(json))
+            .collect_owned::<JqSemantics>()
+            .unwrap();
+        let rendered: Vec<String> = out.iter().map(OwnedValue::to_json).collect();
+        assert_eq!(rendered, vec![r#""A""#]);
+        let mut found_stream = 0;
+        crate::jq::walk::any_subexpr(&stream_expr, &mut |e| {
+            if let Expr::Pipe(stages) = e {
+                if stages.len() == 2 && matches!(stages[0], Expr::Index { idx: 0, key: None }) {
+                    found_stream += 1;
+                    assert!(stages.rest_streams_or_init(|_| unreachable!("cached true")));
+                }
+            }
+            false
+        });
+        assert_eq!(found_stream, 1);
+
+        // 4. Owned head (`null` from out-of-bounds index) and LazySeq head (slice) entering
+        // `stream_collected_rest`, plus retrying pattern bind caching when `?//` is parsed.
+        let values = |vs: &[&str]| Summary::Values(vs.iter().map(|s| (*s).to_string()).collect());
+        assert_eq!(
+            summarize(json, r#"[[.[]] | (.[99] | (., "x") | tostring)]"#),
+            values(&[r#"["null","x"]"#])
+        );
+        assert_eq!(
+            summarize(json, "[[.[]] | (.[0:1] | (.[], 5) | type)]"),
+            values(&[r#"["object","number"]"#])
+        );
+        // Parse a `?//` so `ALTERNATIVE_BIND_PARSED` is true, then verify non-retrying pipes cache
+        // `holds_retrying_pattern_bind == false` while a retrying pipe still works.
+        assert_eq!(summarize(b"1", ". as [$x] ?// $x | $x"), values(&["1"]));
+        let after_retry =
+            crate::jq::parse(r#"[.[] | [.tags[]] | (.[0] | (., "x") | ascii_upcase)]"#).unwrap();
+        let out = eval_with_cursor(&after_retry, index.root(json))
+            .collect_owned::<JqSemantics>()
+            .unwrap();
+        assert_eq!(
+            out.iter().map(OwnedValue::to_json).collect::<Vec<_>>(),
+            vec![r#"["A","X","C","X"]"#]
+        );
+        crate::jq::walk::any_subexpr(&after_retry, &mut |e| {
+            if let Expr::Pipe(stages) = e {
+                if stages.len() == 3 && matches!(stages[0], Expr::Index { idx: 0, key: None }) {
+                    assert!(!stages
+                        .holds_retrying_pattern_bind_or_init(|_| unreachable!("cached false")));
+                }
+            }
+            false
+        });
+    }
+
     /// #7337: the eager fold (`eval_generic::eval`, which the CLI's sink route does not reach for
     /// these shapes) runs the stages from a `?//` bind on as one pipe over a lazy sequence or over
     /// the values a nested `.[a:b][]` stage leaves, so a later stage's error retries the bind's
@@ -73060,8 +73402,8 @@ mod tests {
     }
 
     /// #5714: the string door of #5691 is reached from both of its call sites, and each is pinned
-    /// on its own. `ascii_downcase` makes the string an owned value and is the one crossing each
-    /// row still pays (the baseline of 1); a site that loses or shadows the door pays a second.
+    /// on its own. `ascii_downcase` makes the string an owned value (without reindexing since
+    /// #8394, so the baseline is 0); a site that loses or shadows the door pays a reindex.
     ///
     /// A lone last stage is answered by `eval_each_owned_front_doors`; an array construction is
     /// entered through `eval_on_owned_over`, which has its own call. Disabling one site moves only
@@ -73081,7 +73423,7 @@ mod tests {
             let (out, reindexes) = outputs_and_reindexes(doc, query);
             assert_eq!(out, [want], "{query}");
             assert_eq!(
-                reindexes, 1,
+                reindexes, 0,
                 "{query}: the front doors lost the string door"
             );
         }
@@ -73093,7 +73435,7 @@ mod tests {
             let (out, reindexes) = outputs_and_reindexes(doc, query);
             assert_eq!(out, [want], "{query}");
             assert_eq!(
-                reindexes, 1,
+                reindexes, 0,
                 "{query}: eval_on_owned_over lost the string door"
             );
         }
@@ -73102,7 +73444,7 @@ mod tests {
     /// #5816: `ltrimstr`, `rtrimstr`, `tostring` and `. + "lit"` of an owned string step to their
     /// string without writing it out and indexing it again, as a lone stage and as the head of a
     /// pipe whose rest then runs on the string. `ascii_downcase` makes the string an owned value
-    /// and is the one crossing each row still pays, so a row is pinned to 1: a lost door shows as 2.
+    /// (without reindexing since #8394, so a row is pinned to 0: a lost door shows as 1).
     #[test]
     fn test_string_stage_doors_need_no_second_reindex_5816() {
         let doc = r#"{"s":"H\u00e9llo"}"#;
@@ -73125,14 +73467,14 @@ mod tests {
         ] {
             let (out, reindexes) = outputs_and_reindexes(doc, query);
             assert_eq!(out, [want], "{query}");
-            assert_eq!(reindexes, 1, "{query}: the string stage door was lost");
+            assert_eq!(reindexes, 0, "{query}: the string stage door was lost");
         }
     }
 
     /// #5816: `test`, `index`, `rindex` and `inside` of a string literal read the owned string, from
     /// both owned entries and from an operand, so none of them writes it out and indexes it again.
-    /// `ascii_downcase` makes the string an owned value and is the one crossing each row still
-    /// pays, so a row is pinned to 1 and not 0: a lost door shows as 2.
+    /// `ascii_downcase` makes the string an owned value (without reindexing since #8394, so a row
+    /// is pinned to 0: a lost door shows as 1).
     #[cfg(all(feature = "std", feature = "regex"))]
     #[test]
     fn test_string_search_builtins_need_no_second_reindex_5816() {
@@ -73153,7 +73495,7 @@ mod tests {
         ] {
             let (out, reindexes) = outputs_and_reindexes(doc, query);
             assert_eq!(out, [want], "{query}");
-            assert_eq!(reindexes, 1, "{query}: the string door was lost");
+            assert_eq!(reindexes, 0, "{query}: the string door was lost");
         }
     }
 

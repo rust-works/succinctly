@@ -5568,6 +5568,24 @@ pub(crate) fn pipe_holds_bind(stages: &PipeStages) -> bool {
     })
 }
 
+/// Whether the stages of a pipe hold a retrying destructuring bind (`?//`),
+/// remembered on the pipe (#8394).
+pub(crate) fn pipe_holds_retrying_pattern_bind(stages: &PipeStages) -> bool {
+    stages.holds_retrying_pattern_bind_or_init(|stages| {
+        stages.iter().any(contains_retrying_pattern_bind)
+    })
+}
+
+/// Whether any stage of a pipe holds a call on its spine (`tail_call::may_hold_call`),
+/// remembered on the pipe (#8394).
+pub(crate) fn pipe_holds_call_on_spine(stages: &PipeStages) -> bool {
+    stages.holds_call_on_spine_or_init(|stages| {
+        stages
+            .iter()
+            .any(|s| crate::jq::tail_call::may_hold_call(s, crate::jq::tail_call::SPINE_DEPTH))
+    })
+}
+
 /// Whether a stage before the last of a pipe may have an effect, remembered on
 /// the pipe (#4293).
 ///
@@ -14610,6 +14628,12 @@ pub(crate) fn eval_owned_string_stage<S: EvalSemantics>(
             })
         }
         Expr::Builtin(Builtin::ToString) => Some(input.clone()),
+        Expr::Builtin(Builtin::AsciiUpcase) => {
+            Some(OwnedValue::String(text.to_ascii_uppercase().into()))
+        }
+        Expr::Builtin(Builtin::AsciiDowncase) => {
+            Some(OwnedValue::String(text.to_ascii_lowercase().into()))
+        }
         Expr::Arithmetic {
             op: ArithOp::Add,
             left,
@@ -40781,6 +40805,19 @@ impl<'p> RestTail<'p> {
         self.stages
     }
 
+    /// The owning pipe, when this tail came from one (#8394).
+    pub(crate) fn owner(self) -> Option<&'p PipeStages> {
+        self.owner
+    }
+
+    /// The suffix of this tail starting at `from`, keeping its owner (#8394).
+    pub(crate) fn slice_from(self, from: usize) -> Self {
+        Self {
+            stages: &self.stages[from..],
+            owner: self.owner,
+        }
+    }
+
     /// Whether any of these stages needs path context. The owner remembers the
     /// answer for all of its stages (#3886); none of a pipe's stages needing it
     /// means no tail of it does, so only a pipe that has one walks a tail.
@@ -40789,6 +40826,52 @@ impl<'p> RestTail<'p> {
             Some(owner) if !pipe_needs_path_context(owner) => false,
             _ => self.stages.iter().any(needs_path_context),
         }
+    }
+
+    /// Whether any of these stages holds a retrying destructuring bind (`?//`),
+    /// using the owner's cached memo when available (#8394).
+    pub(crate) fn holds_retrying_pattern_bind(self) -> bool {
+        if !ALTERNATIVE_BIND_PARSED.load(core::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        match self.owner {
+            Some(owner) if !pipe_holds_retrying_pattern_bind(owner) => false,
+            _ => self.stages.iter().any(contains_retrying_pattern_bind),
+        }
+    }
+
+    /// Whether the first stage of this tail holds a retrying destructuring bind (`?//`),
+    /// using the owner's cached memo when available (#8394).
+    #[inline]
+    pub(crate) fn first_holds_retrying_pattern_bind(self) -> bool {
+        if !ALTERNATIVE_BIND_PARSED.load(core::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        match self.owner {
+            Some(owner) if !pipe_holds_retrying_pattern_bind(owner) => false,
+            _ => self
+                .stages
+                .first()
+                .is_some_and(contains_retrying_pattern_bind),
+        }
+    }
+
+    /// Whether the first stage of this tail is a call head that settles
+    /// (`tail_call::call_head_settles`), using the owner's cached spine-call memo
+    /// when available (#8394).
+    #[inline]
+    pub(crate) fn first_call_head_settles(self, jq: bool) -> bool {
+        self.stages.first().is_some_and(|first| {
+            if !crate::jq::tail_call::could_hold_call(first) {
+                return false;
+            }
+            if let Some(owner) = self.owner {
+                if !pipe_holds_call_on_spine(owner) {
+                    return false;
+                }
+            }
+            crate::jq::tail_call::call_head_settles(first, jq)
+        })
     }
 
     /// The tail after its first stage.
@@ -139995,6 +140078,8 @@ mod tests {
             "abczzz",
             "zzz",
             "a\n",
+            "AbC\u{df}Z",
+            "HELLO_123",
         ];
         let shapes = [
             "ltrimstr(\"z\")",
@@ -140012,6 +140097,10 @@ mod tests {
             "rtrimstr(\"a\\n\")",
             "rtrimstr(\"\\n\")",
             "tostring",
+            "ascii_upcase",
+            "(ascii_upcase)",
+            "ascii_downcase",
+            "(ascii_downcase)",
             ". + \"x\"",
             ". + \"\"",
             ". + \"\u{e9}\"",
@@ -140054,7 +140143,7 @@ mod tests {
             ". - \"x\"",
             ". * \"x\"",
             "length",
-            "ascii_downcase",
+            "explode",
         ] {
             let expr = parse(src).unwrap();
             assert!(
@@ -140071,6 +140160,8 @@ mod tests {
                 "ltrimstr(\"a\")",
                 "rtrimstr(\"a\")",
                 "tostring",
+                "ascii_upcase",
+                "ascii_downcase",
                 ". + \"a\"",
             ] {
                 let expr = parse(src).unwrap();
