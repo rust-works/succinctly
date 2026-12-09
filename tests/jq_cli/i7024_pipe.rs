@@ -3,14 +3,17 @@
 //! it. Every row is checked against the same bytes read whole: the pipe named as `/dev/stdin`, which
 //! the windowed routes decline (it names a descriptor the run already holds), so stdout, stderr (with
 //! that name read as `<stdin>`) and the exit status are the whole-file route's.
+//!
+//! In a debug build the streams are a sixteenth of the size and the binary's window is 64 KiB
+//! (`small_window`, #7376); a release build runs the same rows over the shipped window.
 
 #![cfg(unix)]
 
 use anyhow::Result;
 
-use crate::fifo_feed::spawn_jq_deadline;
+use crate::small_window::{self, scaled, spawn_jq as spawn_jq_deadline, WINDOW};
 
-const LINES: usize = 60_000;
+const LINES: usize = scaled(60_000);
 
 fn lines(count: usize) -> Vec<String> {
     (0..count)
@@ -56,22 +59,23 @@ fn same(args: &[&str], bytes: &[u8]) -> Result<(String, String, i32)> {
 #[test]
 fn a_pipe_reads_as_the_whole_stream_does_7024() -> Result<()> {
     let clean = join(&lines(LINES));
-    assert!(clean.len() > 4 * 1024 * 1024 + 1024 * 1024);
+    assert!(clean.len() > small_window::MIN_BYTES + WINDOW);
+    let mod_name = format!("select(.id % {} == 0) | .name", LINES / 6 + 1);
+    let last = format!("select(.id == {}) | .name", LINES - 1);
     for args in [
         &["-c", "."][..],
-        &["-r", "select(.id % 9973 == 0) | .name"],
+        &["-r", mod_name.as_str()],
         &["-c", "select(.score > 990) | .id"],
-        &["-e", "select(.id == 59999) | .name"],
+        &["-e", last.as_str()],
         &["-e", ".id == 0"],
     ] {
         same(args, &clean)?;
     }
     // The line a runtime error names.
-    let (_, err, _) = same(
-        &["-c", "if .id == 30000 then error(\"boom\") else empty end"],
-        &clean,
-    )?;
-    assert_eq!(err, "jq: error (at <stdin>:30001): boom\n");
+    let mid = LINES / 2;
+    let boom = format!("if .id == {mid} then error(\"boom\") else empty end");
+    let (_, err, _) = same(&["-c", &boom], &clean)?;
+    assert_eq!(err, format!("jq: error (at <stdin>:{}): boom\n", mid + 1));
     // A BOM at the front.
     let mut bom = b"\xef\xbb\xbf".to_vec();
     bom.extend(&clean);
@@ -84,13 +88,15 @@ fn a_pipe_reads_as_the_whole_stream_does_7024() -> Result<()> {
 /// is gone by the time the fault is worded.
 #[test]
 fn a_pipe_words_the_first_fault_after_its_window_is_gone_7024() -> Result<()> {
+    let step = LINES / 3;
+    let pick_name = format!("select(.id % {step} == 0) | .name");
     // A fault in a member `.name` never reads, then a stream that ends inside a document.
     let mut early = lines(LINES);
     early[1] = "{\"id\":1,\"name\":\"user 1\",\"tags\":[1 2]}".to_string();
     let mut early = join(&early);
     early.extend_from_slice(b"{\"id\":");
-    let (out, err, status) = same(&["-r", "select(.id % 20000 == 0) | .name"], &early)?;
-    assert_eq!(out, "user 0\nuser 20000\nuser 40000\n");
+    let (out, err, status) = same(&["-r", &pick_name], &early)?;
+    assert_eq!(out, format!("user 0\nuser {step}\nuser {}\n", 2 * step));
     assert_eq!(
         err,
         "jq: parse error: Expected separator between values at line 2, column 36\n"
@@ -101,12 +107,14 @@ fn a_pipe_words_the_first_fault_after_its_window_is_gone_7024() -> Result<()> {
     assert_eq!(out.lines().count(), 1);
     assert!(err.contains("at line 2, column 36"), "{err}");
     // A fault late in the stream, and one at its end only.
+    let late_at = LINES * 5 / 6;
     let mut late = lines(LINES);
-    late[50_000] = "{\"id\":50000,\"name\":\"x\",\"k\" 1}".to_string();
-    same(&["-r", "select(.id % 20000 == 0) | .name"], &join(&late))?;
+    late[late_at] = format!("{{\"id\":{late_at},\"name\":\"x\",\"k\" 1}}");
+    same(&["-r", &pick_name], &join(&late))?;
     let mut cut = join(&lines(LINES));
     cut.extend_from_slice(b"{\"id\":1,");
-    let (_, err, _) = same(&["-c", "select(.id == 59999) | .id"], &cut)?;
+    let pick_last = format!("select(.id == {}) | .id", LINES - 1);
+    let (_, err, _) = same(&["-c", &pick_last], &cut)?;
     assert!(err.contains("at EOF"), "{err}");
     Ok(())
 }
@@ -115,37 +123,56 @@ fn a_pipe_words_the_first_fault_after_its_window_is_gone_7024() -> Result<()> {
 /// them, not past their substitution; and a document past jq's depth limit is refused where jq refuses it.
 #[test]
 fn a_pipe_counts_a_fault_in_the_bytes_as_read_7024() -> Result<()> {
+    let step = LINES / 3;
+    let pick_id = format!("select(.id % {step} == 0) | .id");
+    let utf8_at = LINES * 2 / 3;
     let mut bytes = join(&lines(LINES));
-    let at = bytes.windows(10).position(|w| w == b"user 40000").unwrap();
+    let needle = format!("user {utf8_at}").into_bytes();
+    let at = bytes
+        .windows(needle.len())
+        .position(|w| w == needle.as_slice())
+        .unwrap();
     bytes.splice(at..at, *b"\xff\xfe\xfd");
-    same(&["-c", "select(.id == 40000) | .name"], &bytes)?;
+    let pick_utf8 = format!("select(.id == {utf8_at}) | .name");
+    same(&["-c", &pick_utf8], &bytes)?;
+    let out_at = LINES * 3 / 4;
     let mut outside = lines(LINES);
-    outside[45_000] = "{\"id\":45000,\"name\":\"n\",\"v\":\u{0}\u{1}}".to_string();
+    outside[out_at] = format!("{{\"id\":{out_at},\"name\":\"n\",\"v\":\u{0}\u{1}}}");
     let mut outside = join(&outside);
     let at = outside.windows(5).position(|w| w == b"\"v\":\0").unwrap() + 4;
     outside.splice(at..at + 2, *b"\xff\xff");
-    let (_, err, _) = same(&["-c", "select(.id % 20000 == 0) | .id"], &outside)?;
-    assert!(err.contains("line 45001"), "{err}");
+    let (_, err, _) = same(&["-c", &pick_id], &outside)?;
+    assert!(err.contains(&format!("line {}", out_at + 1)), "{err}");
+    let deep_at = LINES / 2;
     let mut deep = lines(LINES);
-    deep[30_000] = format!(
-        "{{\"id\":30000,\"d\":{}{}}}",
+    deep[deep_at] = format!(
+        "{{\"id\":{deep_at},\"d\":{}{}}}",
         "[".repeat(300),
         "]".repeat(300)
     );
-    let (_, err, _) = same(&["-c", "select(.id % 20000 == 0) | .id"], &join(&deep))?;
+    let (_, err, _) = same(&["-c", &pick_id], &join(&deep))?;
     assert!(err.contains("Exceeds depth limit for parsing"), "{err}");
     Ok(())
 }
 
-/// A pipe under 4 MiB is read whole, as before: the probe hands what it read to that route. One of
-/// exactly 4 MiB and one a byte over read the same.
+/// A pipe under two windows is read whole, as before: the probe hands what it read to that route. One of
+/// exactly the threshold and one a byte either side read the same.
 #[test]
 fn a_short_pipe_and_the_threshold_read_the_same_7024() -> Result<()> {
-    const MIN: usize = 4 * 1024 * 1024;
+    const MIN: usize = 2 * WINDOW;
     let clean = join(&lines(LINES));
     let line_end = |near: usize| clean[..near].iter().rposition(|&b| b == b'\n').unwrap() + 1;
-    for len in [10_000, line_end(MIN), MIN - 1, MIN, MIN + 1] {
-        let (_, _, status) = same(&["-c", "select(.id % 9000 == 0) | .id"], &clean[..len])?;
+    let step = LINES / 7;
+    let pick = format!("select(.id % {step} == 0) | .id");
+    for len in [
+        scaled(10_000).max(1_000),
+        line_end(MIN),
+        MIN - 1,
+        MIN,
+        MIN + 1,
+        small_window::MIN_BYTES,
+    ] {
+        let (_, _, status) = same(&["-c", &pick], &clean[..len])?;
         // A cut that is not at a line end leaves a document open at the end of the stream.
         assert_eq!(status == 0, clean[len - 1] == b'\n', "length {len}");
     }

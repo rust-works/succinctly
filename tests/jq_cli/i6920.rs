@@ -4,20 +4,18 @@
 //! dropped are counted, so every row here is what the same bytes give on stdin, which the whole-file
 //! route reads: stdout, stderr (with the file's name for stdin's) and the exit status.
 //!
-//! The files are over 4 MiB (the smallest the route takes). `windowed_plain_file_takes_only_a_lone_regular_file_6920`
-//! in `jq_runner.rs` pins which runs take it.
+//! The files are over four windows (4 MiB on the 1 MiB window this file was written for, 256 KiB on
+//! the 64 KiB debug window via `small_window`, #7376; a release build runs the shipped 256 KiB
+//! window). `windowed_plain_file_takes_only_a_lone_regular_file_6920` in `jq_runner.rs` pins which
+//! runs take it.
 
 use anyhow::Result;
 
-// On Unix the run is held to `fifo_feed`'s deadline, which `spawn_jq` has not (#7314).
-#[cfg(unix)]
-use crate::fifo_feed::spawn_jq_deadline as spawn_jq;
-#[cfg(not(unix))]
-use crate::spawn_jq;
+use crate::small_window::{self, scaled, spawn_jq};
 
-/// How many lines the fixtures have: about 6.6 MiB, well over the 4 MiB the route takes, so the
-/// route's minimum can move a little without the tests quietly reading whole files.
-const LINES: usize = 60_000;
+/// How many lines the fixtures have: about 6.6 MiB on the 1 MiB window, scaled with `small_window`
+/// so every build stays well over four windows.
+const LINES: usize = scaled(60_000);
 
 /// `count` lines of `{"id":N,"name":"user N",...}`.
 fn lines(count: usize) -> Vec<String> {
@@ -40,7 +38,7 @@ fn join(lines: &[String]) -> Vec<u8> {
 /// The run over `bytes` as a file and as stdin, compared; the stdout and stderr of the file's run.
 fn same_as_stdin(bytes: &[u8], args: &[&str]) -> Result<(String, String, i32)> {
     assert!(
-        bytes.len() > 4 * 1024 * 1024,
+        bytes.len() > small_window::MIN_BYTES,
         "the file must be over the windowed route's minimum"
     );
     let dir = tempfile::tempdir()?;
@@ -71,11 +69,15 @@ fn same_as_stdin(bytes: &[u8], args: &[&str]) -> Result<(String, String, i32)> {
 #[test]
 fn a_clean_file_reads_as_its_bytes_on_stdin_do_6920() -> Result<()> {
     let bytes = join(&lines(LINES));
+    let mod_id = format!("select(.id % {} == 0) | .id", LINES / 8 + 1);
+    let mod_name = format!("select(.id % {} == 0) | .name", LINES / 6 + 1);
+    let tail = format!("select(.id > {})", LINES - 10);
+    let last = format!("select(.id == {}) | .name", LINES - 1);
     for args in [
-        &["-c", "select(.id % 7919 == 0) | .id"][..],
-        &["-r", "select(.id % 9973 == 0) | .name"],
-        &["-c", "select(.id > 59990)"],
-        &["-e", "select(.id == 59999) | .name"],
+        &["-c", mod_id.as_str()][..],
+        &["-r", mod_name.as_str()],
+        &["-c", tail.as_str()],
+        &["-e", last.as_str()],
         &["-c", ".tags | length", "--arg", "x", "1"],
     ] {
         let (out, err, status) = same_as_stdin(&bytes, args)?;
@@ -86,36 +88,34 @@ fn a_clean_file_reads_as_its_bytes_on_stdin_do_6920() -> Result<()> {
     let (out, _, status) = same_as_stdin(&bytes, &["-c", "."])?;
     assert_eq!(status, 0);
     assert_eq!(out.lines().count(), LINES);
-    assert!(out.ends_with("\"score\":999}\n"));
+    assert!(out.ends_with(&format!("\"score\":{}}}\n", (LINES - 1) % 1000)));
     Ok(())
 }
 
 #[test]
 fn a_runtime_error_names_the_line_it_is_on_6920() -> Result<()> {
     let bytes = join(&lines(LINES));
+    let mid = LINES / 2;
+    let boom = format!("if .id == {mid} then error(\"boom\") else empty end");
     // The error names jq's line: the count through the read that completes the document.
-    let (out, err, status) = same_as_stdin(
-        &bytes,
-        &["-c", "if .id == 30000 then error(\"boom\") else empty end"],
-    )?;
+    let (out, err, status) = same_as_stdin(&bytes, &["-c", &boom])?;
     assert_eq!(
         (out.as_str(), err.as_str()),
-        ("", "jq: error (at <stdin>:30001): boom\n")
+        (
+            "",
+            format!("jq: error (at <stdin>:{}): boom\n", mid + 1).as_str()
+        )
     );
     let _ = status;
     // Many errors, on lines in several windows.
-    let (_, err, status) = same_as_stdin(
-        &bytes,
-        &[
-            "-c",
-            "if .id % 9000 == 0 and .id > 0 then error(\"boom\") else empty end",
-        ],
-    )?;
+    let step = LINES / 7;
+    let many = format!("if .id % {step} == 0 and .id > 0 then error(\"boom\") else empty end");
+    let (_, err, status) = same_as_stdin(&bytes, &["-c", &many])?;
     let _ = status;
     assert_eq!(
         err.lines().collect::<Vec<_>>(),
-        [9000, 18000, 27000, 36000, 45000, 54000]
-            .iter()
+        (step..LINES)
+            .step_by(step)
             .map(|n| format!("jq: error (at <stdin>:{}): boom", n + 1))
             .collect::<Vec<_>>()
     );
@@ -124,13 +124,25 @@ fn a_runtime_error_names_the_line_it_is_on_6920() -> Result<()> {
 
 #[test]
 fn a_fault_after_many_documents_is_worded_as_jq_words_it_6920() -> Result<()> {
+    let mid_at = LINES / 2;
+    let step = LINES / 6;
     let mut mid = lines(LINES);
-    mid[30_000] = "}".to_string();
-    let (out, err, status) = same_as_stdin(&join(&mid), &["-c", "select(.id % 10000 == 0) | .id"])?;
-    assert_eq!(out, "0\n10000\n20000\n");
+    mid[mid_at] = "}".to_string();
+    let pick = format!("select(.id % {step} == 0) | .id");
+    let (out, err, status) = same_as_stdin(&join(&mid), &["-c", &pick])?;
+    assert_eq!(
+        out,
+        (0..mid_at)
+            .step_by(step)
+            .map(|n| format!("{n}\n"))
+            .collect::<String>()
+    );
     assert_eq!(
         err,
-        "jq: parse error: Unmatched '}' at line 30001, column 1\n"
+        format!(
+            "jq: parse error: Unmatched '}}' at line {}, column 1\n",
+            mid_at + 1
+        )
     );
     assert_ne!(status, 0);
 
@@ -138,19 +150,18 @@ fn a_fault_after_many_documents_is_worded_as_jq_words_it_6920() -> Result<()> {
     let mut eof = lines(LINES);
     eof.push("{\"id\":1,".to_string());
     let bytes = join(&eof);
-    let (out, err, status) = same_as_stdin(
-        &bytes[..bytes.len() - 1],
-        &["-c", "select(.id == 59999) | .id"],
-    )?;
-    assert_eq!(out, "59999\n");
+    let last_filter = format!("select(.id == {}) | .id", LINES - 1);
+    let (out, err, status) = same_as_stdin(&bytes[..bytes.len() - 1], &["-c", &last_filter])?;
+    assert_eq!(out, format!("{}\n", LINES - 1));
     assert!(err.contains("Unfinished JSON term"), "{err:?}");
     assert_eq!(status, 5);
 
     // A number the fault's own byte completes is never read.
     let mut bare = lines(LINES);
-    bare[30_000] = "12}".to_string();
-    let (out, err, status) = same_as_stdin(&join(&bare), &["-c", "select(.id == 29999) | .id"])?;
-    assert_eq!(out, "29999\n");
+    bare[mid_at] = "12}".to_string();
+    let before_mid = format!("select(.id == {}) | .id", mid_at - 1);
+    let (out, err, status) = same_as_stdin(&join(&bare), &["-c", &before_mid])?;
+    assert_eq!(out, format!("{}\n", mid_at - 1));
     assert!(err.contains("Unmatched '}'"), "{err:?}");
     assert_eq!(status, 5);
     // The `12` itself is never read: no document of the stream is a number.
@@ -167,12 +178,9 @@ fn a_bom_and_bytes_that_are_not_utf8_read_as_they_do_whole_6920() -> Result<()> 
     assert_eq!((out.as_str(), status), ("\"user 0\"\n", 0));
 
     let mut bytes = join(&lines(LINES));
+    let (l1, l2, l3) = (LINES / 6, LINES * 5 / 12, LINES * 2 / 3);
     // A lone 0xff inside a string, a truncated multi-byte character and a stray byte, in three windows.
-    for (line, patch) in [
-        (10_000usize, &b"\xff"[..]),
-        (25_000, b"\xe2\x82"),
-        (40_000, b"\xc3"),
-    ] {
+    for (line, patch) in [(l1, &b"\xff"[..]), (l2, b"\xe2\x82"), (l3, b"\xc3")] {
         let needle = format!("\"user {line}\"").into_bytes();
         let at = bytes
             .windows(needle.len())
@@ -183,18 +191,13 @@ fn a_bom_and_bytes_that_are_not_utf8_read_as_they_do_whole_6920() -> Result<()> 
         patched.extend_from_slice(&bytes[at + 1..]);
         bytes = patched;
     }
-    let (out, err, status) = same_as_stdin(
-        &bytes,
-        &[
-            "-c",
-            "select(.id == 10000 or .id == 25000 or .id == 40000) | .name",
-        ],
-    )?;
+    let pick = format!("select(.id == {l1} or .id == {l2} or .id == {l3}) | .name");
+    let (out, err, status) = same_as_stdin(&bytes, &["-c", &pick])?;
     assert_eq!(status, 0, "{err:?}");
     // Each run of invalid bytes inside a string becomes one U+FFFD, in three different windows.
     assert_eq!(
         out,
-        "\"\u{fffd}user 10000\"\n\"\u{fffd}user 25000\"\n\"\u{fffd}user 40000\"\n"
+        format!("\"\u{fffd}user {l1}\"\n\"\u{fffd}user {l2}\"\n\"\u{fffd}user {l3}\"\n")
     );
 
     // Invalid bytes early, and a refusal late: the depth message is worded from the file as jq's
@@ -216,31 +219,52 @@ fn a_bom_and_bytes_that_are_not_utf8_read_as_they_do_whole_6920() -> Result<()> 
 
 #[test]
 fn documents_that_span_lines_and_share_them_read_as_they_do_whole_6920() -> Result<()> {
-    // Pretty-printed documents: a window must not cut one in two.
-    let pretty: Vec<u8> = (0..110_000)
-        .map(|i| format!("{{\n  \"id\": {i},\n  \"tags\": [\n    1,\n    2\n  ]\n}}\n"))
-        .collect::<String>()
-        .into_bytes();
-    let (out, err, status) = same_as_stdin(&pretty, &["-c", "select(.id % 20000 == 0) | .id"])?;
-    assert_eq!(
-        (out.as_str(), err.as_str(), status),
-        ("0\n20000\n40000\n60000\n80000\n100000\n", "", 0)
-    );
-    // One line holding every document.
-    let one_line: Vec<u8> = (0..450_000)
-        .map(|i| format!("{{\"id\":{i}}} "))
-        .collect::<String>()
-        .into_bytes();
-    let (out, _, status) = same_as_stdin(&one_line, &["-c", "select(.id == 449999) | .id"])?;
-    assert_eq!((out.as_str(), status), ("449999\n", 0));
-    // One document bigger than a window, between two small ones.
-    let mut big = b"{\"first\":1}\n[".to_vec();
-    big.extend(
-        (0..1_200_000)
-            .map(|i| format!("{i},"))
+    // Pretty-printed documents: a window must not cut one in two. Leading spaces shift record
+    // boundaries so the probe's first block ends inside a multi-line object (#7376).
+    let pretty_count = scaled(110_000);
+    let mut pretty = b"               ".to_vec();
+    pretty.extend(
+        (0..pretty_count)
+            .map(|i| format!("{{\n  \"id\": {i},\n  \"tags\": [\n    1,\n    2\n  ]\n}}\n"))
             .collect::<String>()
             .into_bytes(),
     );
+    let pretty_step = pretty_count / 5;
+    let pick_pretty = format!("select(.id % {pretty_step} == 0) | .id");
+    let (out, err, status) = same_as_stdin(&pretty, &["-c", &pick_pretty])?;
+    assert_eq!(
+        (out.as_str(), err.as_str(), status),
+        (
+            (0..pretty_count)
+                .step_by(pretty_step)
+                .map(|n| format!("{n}\n"))
+                .collect::<String>()
+                .as_str(),
+            "",
+            0
+        )
+    );
+    // One line holding every document.
+    let one_count = scaled(450_000);
+    let one_line: Vec<u8> = (0..one_count)
+        .map(|i| format!("{{\"id\":{i}}} "))
+        .collect::<String>()
+        .into_bytes();
+    let last_one = format!("select(.id == {}) | .id", one_count - 1);
+    let (out, _, status) = same_as_stdin(&one_line, &["-c", &last_one])?;
+    assert_eq!(
+        (out.as_str(), status),
+        (format!("{}\n", one_count - 1).as_str(), 0)
+    );
+    // One document bigger than eight windows, between two small ones (so the reader grows to the
+    // eight-window cap and then reads the rest of the file once).
+    let mut big = b"{\"first\":1}\n[".to_vec();
+    let mut count = 0usize;
+    let target = 8 * small_window::WINDOW + 4096;
+    while big.len() < target {
+        big.extend_from_slice(format!("{count},").as_bytes());
+        count += 1;
+    }
     big.extend_from_slice(b"0]\n{\"last\":2}\n");
     let (out, _, status) = same_as_stdin(
         &big,
@@ -248,24 +272,28 @@ fn documents_that_span_lines_and_share_them_read_as_they_do_whole_6920() -> Resu
     )?;
     assert_eq!(
         (out.as_str(), status),
-        ("{\"first\":1}\n1200001\n{\"last\":2}\n", 0)
+        (
+            format!("{{\"first\":1}}\n{}\n{{\"last\":2}}\n", count + 1).as_str(),
+            0
+        )
     );
     Ok(())
 }
 
 #[test]
 fn a_document_past_the_depth_limit_is_refused_where_it_is_6920() -> Result<()> {
+    let mid = LINES / 2;
     let mut deep = lines(LINES);
-    deep[30_000] = format!("{}{}", "[".repeat(10_000), "]".repeat(10_000));
+    deep[mid] = format!("{}{}", "[".repeat(10_000), "]".repeat(10_000));
     let (out, err, status) = same_as_stdin(&join(&deep), &["-c", "select(.id) | .id"])?;
     assert!(
         out.starts_with("0\n1\n2\n"),
         "{:?}",
         &out[..out.len().min(20)]
     );
-    assert_eq!(out.lines().count(), 30_000);
+    assert_eq!(out.lines().count(), mid);
     assert!(err.contains("Exceeds depth limit"), "{err:?}");
-    assert!(err.contains("at line 30001"), "{err:?}");
+    assert!(err.contains(&format!("at line {}", mid + 1)), "{err:?}");
     assert_ne!(status, 0);
     Ok(())
 }
@@ -305,15 +333,19 @@ fn a_named_pipe_still_delivers_its_bytes_6920() -> Result<()> {
 #[cfg(unix)]
 #[test]
 fn dev_stdin_reads_as_stdin_does_6920() -> Result<()> {
+    let at = LINES / 3;
+    let step = LINES / 6;
     let mut with_fault = lines(LINES);
-    with_fault[20_000] = "}".to_string();
+    with_fault[at] = "}".to_string();
     let bytes = join(&with_fault);
-    let args = ["-c", "select(.id % 10000 == 0) | .id"];
+    let pick = format!("select(.id % {step} == 0) | .id");
+    let args = ["-c", pick.as_str()];
     let (plain, plain_status) = spawn_jq(&args, Some(&bytes))?;
     let (aliased, aliased_status) = spawn_jq(&[args[0], args[1], "/dev/stdin"], Some(&bytes))?;
     assert_eq!(plain.stdout, aliased.stdout);
     assert_eq!(plain_status, aliased_status);
-    assert!(String::from_utf8_lossy(&aliased.stderr).contains("Unmatched '}' at line 20001"));
+    assert!(String::from_utf8_lossy(&aliased.stderr)
+        .contains(&format!("Unmatched '}}' at line {}", at + 1)));
     Ok(())
 }
 
@@ -321,24 +353,21 @@ fn dev_stdin_reads_as_stdin_does_6920() -> Result<()> {
 /// reader neither searches it again after every read nor holds more than it did.
 #[test]
 fn a_minified_document_reads_as_it_does_whole_6920() -> Result<()> {
+    let count = scaled(100_000);
+    let step = count / 10;
     let one_line = format!(
         "{{\"users\":[{}]}}",
-        (0..100_000)
+        (0..count)
             .map(|n| format!("{{\"id\":{n},\"name\":\"user {n}\",\"tags\":[\"a\",\"b\"]}}"))
             .collect::<Vec<_>>()
             .join(",")
     );
-    let (out, err, status) = same_as_stdin(
-        one_line.as_bytes(),
-        &["-c", ".users | map(select(.id % 10000 == 0) | .id)"],
-    )?;
+    let pick = format!(".users | map(select(.id % {step} == 0) | .id)");
+    let (out, err, status) = same_as_stdin(one_line.as_bytes(), &["-c", &pick])?;
+    let want: Vec<String> = (0..count).step_by(step).map(|n| n.to_string()).collect();
     assert_eq!(
         (out.as_str(), err.as_str(), status),
-        (
-            "[0,10000,20000,30000,40000,50000,60000,70000,80000,90000]\n",
-            "",
-            0
-        )
+        (format!("[{}]\n", want.join(",")).as_str(), "", 0)
     );
     Ok(())
 }

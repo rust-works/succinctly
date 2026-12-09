@@ -4,6 +4,9 @@
 //! whole. Every row is checked against the same files behind named pipes (the route that reads them
 //! whole) and pinned to jq 1.7.1's own output: jq's reader counts the lines it warns at over the whole
 //! stream, and names a runtime error's line in its file.
+//!
+//! In a debug build the files are a sixteenth of the size and the binary's window is 64 KiB
+//! (`small_window`, #7376); a release build runs the same rows over the shipped window.
 
 #![cfg(unix)]
 
@@ -13,8 +16,13 @@ use std::process::Command;
 use anyhow::Result;
 
 use crate::fifo_feed::{self, Feed};
+use crate::small_window::{self, scaled};
 
 type Run = (String, String, i32);
+
+/// One sixteenth of each fixture (5,000 records on the 1 MiB window), scaled with `small_window`
+/// so every fixture stays well over four windows.
+const UNIT: usize = scaled(5_000);
 
 /// A record cut short by the RS of the next one.
 const CUT: &str = "\x1e{\"id\":-1,\"name\":\"cut\n";
@@ -56,12 +64,14 @@ fn records(range: std::ops::Range<usize>) -> String {
 /// `succinctly jq ARGS NAMES...`, run in `dir`, fed by `feeds` (#7304).
 fn jq(args: &[&str], dir: &Path, names: &[&str], feeds: &[Feed]) -> Result<Run> {
     let output = fifo_feed::output(
-        Command::new(env!("CARGO_BIN_EXE_succinctly"))
-            .arg("jq")
-            .args(args)
-            .args(names)
-            .current_dir(dir)
-            .env("LC_ALL", "C"),
+        small_window::apply(
+            Command::new(env!("CARGO_BIN_EXE_succinctly"))
+                .arg("jq")
+                .args(args)
+                .args(names)
+                .current_dir(dir)
+                .env("LC_ALL", "C"),
+        ),
         feeds,
     )?;
     Ok((
@@ -76,7 +86,10 @@ fn jq(args: &[&str], dir: &Path, names: &[&str], feeds: &[Feed]) -> Result<Run> 
 /// are checked to be one.
 fn several(args: &[&str], files: &[(&str, String)]) -> Result<Run> {
     let total: usize = files.iter().map(|(_, text)| text.len()).sum();
-    assert!(total > 4 * 1024 * 1024, "the files must be windowed");
+    assert!(
+        total > small_window::MIN_BYTES,
+        "the files must be windowed"
+    );
     let dir = tempfile::tempdir()?;
     let (regular, piped) = (dir.path().join("f"), dir.path().join("p"));
     std::fs::create_dir(&regular)?;
@@ -98,50 +111,71 @@ fn several(args: &[&str], files: &[(&str, String)]) -> Result<Run> {
 #[test]
 fn a_file_with_stretches_among_plain_files_is_read_by_its_own_gate_7341() -> Result<()> {
     let files = [
-        ("a.seq", records(0..25_000)),
+        ("a.seq", records(0..5 * UNIT)),
         (
             "b-mid.seq",
             format!(
                 "{}{CUT}{}{MIXED}{}{NAN}{}",
-                records(25_000..35_000),
-                records(35_000..45_000),
-                records(45_000..50_000),
-                records(50_000..55_000)
+                records(5 * UNIT..7 * UNIT),
+                records(7 * UNIT..9 * UNIT),
+                records(9 * UNIT..10 * UNIT),
+                records(10 * UNIT..11 * UNIT)
             ),
         ),
-        ("c.seq", records(55_000..80_000)),
+        ("c.seq", records(11 * UNIT..16 * UNIT)),
     ];
     let warnings = [
-        "jq: ignoring parse error: Truncated value at line 35002, column 1\n",
-        "jq: ignoring parse error: Unmatched '}' at line 45002, column 2 (need RS to resync)\n",
-        "jq: ignoring parse error: Expected another array element at line 45004, column 5 (need RS to resync)\n",
-        "jq: ignoring parse error: Invalid numeric literal at line 45007, column 0 (need RS to resync)\n",
-        "jq: ignoring parse error: Potentially truncated top-level numeric value at line 45007, column 3\n",
+        format!(
+            "jq: ignoring parse error: Truncated value at line {}, column 1\n",
+            7 * UNIT + 2
+        ),
+        format!(
+            "jq: ignoring parse error: Unmatched '}}' at line {}, column 2 (need RS to resync)\n",
+            9 * UNIT + 2
+        ),
+        format!(
+            "jq: ignoring parse error: Expected another array element at line {}, column 5 (need RS to resync)\n",
+            9 * UNIT + 4
+        ),
+        format!(
+            "jq: ignoring parse error: Invalid numeric literal at line {}, column 0 (need RS to resync)\n",
+            9 * UNIT + 7
+        ),
+        format!(
+            "jq: ignoring parse error: Potentially truncated top-level numeric value at line {}, column 3\n",
+            9 * UNIT + 7
+        ),
     ];
     let (out, err, status) = several(ODD, &files)?;
     assert_eq!(out, "\x1e5\n\x1e1\n\x1e2\n\x1e\"bu\"\n\x1enull\n");
     assert_eq!((err, status), (warnings.concat(), 0));
     let (out, err, status) = several(NUMBERS, &files)?;
-    let errors = "jq: error (at b-mid.seq:20002): n\njq: error (at b-mid.seq:20003): n\njq: error (at b-mid.seq:20003): n\n";
+    let errors = format!(
+        "jq: error (at b-mid.seq:{}): n\njq: error (at b-mid.seq:{}): n\njq: error (at b-mid.seq:{}): n\n",
+        4 * UNIT + 2,
+        4 * UNIT + 3,
+        4 * UNIT + 3
+    );
+    let nan_error = format!("jq: error (at b-mid.seq:{}): n\n", 5 * UNIT + 7);
     assert_eq!(
         (out.as_str(), err, status),
         (
             "",
             [
-                warnings[0],
-                warnings[1],
-                errors,
-                warnings[2],
-                warnings[3],
-                warnings[4],
-                "jq: error (at b-mid.seq:25007): n\n",
+                warnings[0].as_str(),
+                warnings[1].as_str(),
+                errors.as_str(),
+                warnings[2].as_str(),
+                warnings[3].as_str(),
+                warnings[4].as_str(),
+                nan_error.as_str(),
             ]
             .concat(),
             0
         )
     );
     let (out, _, _) = several(&["--seq", "-c", ".id?"], &files)?;
-    assert_eq!(out.lines().count(), 80_000);
+    assert_eq!(out.lines().count(), 16 * UNIT);
     Ok(())
 }
 
@@ -151,42 +185,46 @@ fn a_file_with_stretches_among_plain_files_is_read_by_its_own_gate_7341() -> Res
 #[test]
 fn two_gated_files_in_a_row_count_the_streams_lines_7341() -> Result<()> {
     let files = [
-        ("a.seq", records(0..25_000)),
+        ("a.seq", records(0..5 * UNIT)),
         (
             "b-mid.seq",
             format!(
                 "{}{CUT}{}{MIXED}{}{NAN}{}",
-                records(25_000..35_000),
-                records(35_000..45_000),
-                records(45_000..50_000),
-                records(50_000..55_000)
+                records(5 * UNIT..7 * UNIT),
+                records(7 * UNIT..9 * UNIT),
+                records(9 * UNIT..10 * UNIT),
+                records(10 * UNIT..11 * UNIT)
             ),
         ),
         (
             "b2.seq",
             format!(
                 "{}{CUT}{}{NAN}{}",
-                records(55_000..60_000),
-                records(60_000..65_000),
-                records(65_000..70_000)
+                records(11 * UNIT..12 * UNIT),
+                records(12 * UNIT..13 * UNIT),
+                records(13 * UNIT..14 * UNIT)
             ),
         ),
-        ("c2.seq", records(70_000..80_000)),
+        ("c2.seq", records(14 * UNIT..16 * UNIT)),
     ];
     let (out, err, status) = several(ODD, &files)?;
     assert_eq!(out, "\x1e5\n\x1e1\n\x1e2\n\x1e\"bu\"\n\x1enull\n\x1enull\n");
     assert_eq!(status, 0);
     assert!(
-        err.ends_with(
-            "at line 45007, column 3\njq: ignoring parse error: Truncated value at line 60009, column 1\n"
-        ),
+        err.ends_with(&format!(
+            "at line {}, column 3\njq: ignoring parse error: Truncated value at line {}, column 1\n",
+            9 * UNIT + 7,
+            12 * UNIT + 9
+        )),
         "{err}"
     );
     let (_, err, _) = several(NUMBERS, &files)?;
     assert!(
-        err.ends_with(
-            "jq: ignoring parse error: Truncated value at line 60009, column 1\njq: error (at b2.seq:10002): n\n"
-        ),
+        err.ends_with(&format!(
+            "jq: ignoring parse error: Truncated value at line {}, column 1\njq: error (at b2.seq:{}): n\n",
+            12 * UNIT + 9,
+            2 * UNIT + 2
+        )),
         "{err}"
     );
     Ok(())
@@ -198,28 +236,33 @@ fn two_gated_files_in_a_row_count_the_streams_lines_7341() -> Result<()> {
 #[test]
 fn a_stretch_into_the_next_file_hands_on_the_rest_of_its_file_7341() -> Result<()> {
     let files = [
-        ("a.seq", records(0..25_000)),
-        ("b-tail.seq", format!("{}{TAIL}", records(25_000..55_000))),
-        ("c.seq", records(55_000..80_000)),
+        ("a.seq", records(0..5 * UNIT)),
+        (
+            "b-tail.seq",
+            format!("{}{TAIL}", records(5 * UNIT..11 * UNIT)),
+        ),
+        ("c.seq", records(11 * UNIT..16 * UNIT)),
     ];
-    let warning =
-        "jq: ignoring parse error: Potentially truncated top-level numeric value at line 55002, column 5\n";
+    let warning = format!(
+        "jq: ignoring parse error: Potentially truncated top-level numeric value at line {}, column 5\n",
+        11 * UNIT + 2
+    );
     let (out, err, status) = several(ODD, &files)?;
     assert_eq!(
         (out.as_str(), err.as_str(), status),
-        ("\x1e2\n", warning, 0)
+        ("\x1e2\n", warning.as_str(), 0)
     );
     let (out, err, status) = several(NUMBERS, &files)?;
     assert_eq!(
         (out.as_str(), err, status),
         (
             "",
-            format!("jq: error (at b-tail.seq:30001): n\n{warning}"),
+            format!("jq: error (at b-tail.seq:{}): n\n{warning}", 6 * UNIT + 1),
             0
         )
     );
     let (out, _, _) = several(&["--seq", "-c", ".id?"], &files)?;
-    assert_eq!(out.lines().count(), 80_000);
+    assert_eq!(out.lines().count(), 16 * UNIT);
     Ok(())
 }
 
@@ -229,18 +272,21 @@ fn a_stretch_into_the_next_file_hands_on_the_rest_of_its_file_7341() -> Result<(
 #[test]
 fn a_first_file_with_a_stretch_and_one_that_does_not_open_with_an_rs_7341() -> Result<()> {
     let first = [
-        ("b-first.seq", format!("{NAN}{}", records(25_000..55_000))),
-        ("a.seq", records(0..25_000)),
-        ("c.seq", records(55_000..80_000)),
+        (
+            "b-first.seq",
+            format!("{NAN}{}", records(5 * UNIT..11 * UNIT)),
+        ),
+        ("a.seq", records(0..5 * UNIT)),
+        ("c.seq", records(11 * UNIT..16 * UNIT)),
     ];
     let (out, err, status) = several(ODD, &first)?;
     assert_eq!((out.as_str(), err.as_str(), status), ("\x1enull\n", "", 0));
     let (_, err, _) = several(NUMBERS, &first)?;
     assert_eq!(err, "jq: error (at b-first.seq:1): n\n");
     let no_rs = [
-        ("a.seq", records(0..25_000)),
-        ("b-nors.seq", format!("7\n{}", records(25_000..55_000))),
-        ("c.seq", records(55_000..80_000)),
+        ("a.seq", records(0..5 * UNIT)),
+        ("b-nors.seq", format!("7\n{}", records(5 * UNIT..11 * UNIT))),
+        ("c.seq", records(11 * UNIT..16 * UNIT)),
     ];
     let (out, err, status) = several(ODD, &no_rs)?;
     assert_eq!((out.as_str(), err.as_str(), status), ("\x1e7\n", "", 0));
