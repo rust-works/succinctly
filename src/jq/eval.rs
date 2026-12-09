@@ -93884,15 +93884,25 @@ pub(crate) fn eval_owned_fast_path<S: EvalSemantics>(
         Expr::Identity | Expr::Field(_) | Expr::Index { .. } => {
             eval_owned_navigation::<S>(expr, input, optional)
         }
-        // #6258: a slice with literal bounds of an owned array or string is a cut of the value, as
-        // the computed spelling and the fold step already read it. Through the bridge each call
-        // wrote the whole value out as JSON, indexed it and decoded the kept part: 1.9 s and
-        // 1.2 GB for `. as $a | [range(100) | $a[:2]]` over 200,000 integers. Any other target
-        // (null, an object, a scalar) keeps the bridge's answer and its error text.
-        Expr::Slice { start, end, .. }
-            if matches!(input, OwnedValue::Array(_) | OwnedValue::String(_)) =>
-        {
+        // #6258, #8598: a slice with literal bounds of an owned value is answered directly by
+        // `slice_owned_value_read` (whose `ArrayOf::slice` matches jq's `jvp_array_slice` and the
+        // bridge's #8413 window identity, and which handles strings, null, yq objects/scalars and
+        // jq's type error / `?` suppression without writing the value out as JSON).
+        Expr::Slice { start, end, .. } => {
             Some(slice_owned_value_read::<S>(input, *start, *end, optional))
+        }
+        // #8598: optional or parenthesized field/index/slice (`$x[1]?`, `$x.a?`, `$x[1:2]?`,
+        // `(.[1])?`) unwraps to the same direct read with `optional` folded in.
+        Expr::Optional(_) | Expr::Paren(_) => {
+            let (inner, saw_optional) = super::eval_generic::strip_parens_and_optional(expr);
+            if matches!(
+                inner,
+                Expr::Field(_) | Expr::Index { .. } | Expr::Slice { .. }
+            ) {
+                eval_owned_fast_path::<S>(inner, input, optional || saw_optional)
+            } else {
+                None
+            }
         }
         // A string is handed back as it is, the same handle, as
         // `tostring_owned` does on the other routes (#3191) -- borrowed
@@ -139346,6 +139356,91 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// #8598: `eval_owned_fast_path` answers optional and parenthesized field, index and literal
+    /// slice reads (`$x[1]?`, `$x.a?`, `(.[1])?`, `$x[1:2]`, `$x[1:2]?`) across all value types
+    /// (including `null`, objects, numbers and booleans) with the exact same answers and errors
+    /// as the reindex bridge in both jq and yq modes, and declines non-navigation optionals.
+    #[test]
+    fn eval_owned_fast_path_optional_and_slice_agree_with_bridge_8598() {
+        let inputs = [
+            OwnedValue::array_from(vec![
+                OwnedValue::Int(10),
+                OwnedValue::from_number_literal::<JqSemantics>("1.00"),
+                OwnedValue::object_from([("k".to_string(), OwnedValue::Int(7))]),
+            ]),
+            OwnedValue::array(),
+            OwnedValue::object_from([("a".to_string(), OwnedValue::Int(1))]),
+            OwnedValue::string("éàü😀"),
+            OwnedValue::Null,
+            OwnedValue::Int(5),
+            OwnedValue::Float(2.5),
+            OwnedValue::Bool(true),
+        ];
+        let sources = [
+            ".[1]?",
+            ".[-1]?",
+            ".[-5]?",
+            ".a?",
+            "(.[1])?",
+            "(.[1]?)",
+            ".[1]??",
+            ".[1:2]",
+            ".[1:2]?",
+            "(.[1:2])?",
+            ".[:2]?",
+            ".[-2:]?",
+            ".[2:1]?",
+        ];
+        for source in sources {
+            let expr = parse(source).unwrap();
+            for input in &inputs {
+                for optional in [false, true] {
+                    for mode in [EvalTag::Jq, EvalTag::Yq] {
+                        let (direct, bridge) = if mode == EvalTag::Jq {
+                            (
+                                eval_owned_fast_path::<JqSemantics>(&expr, input, optional),
+                                normalize(eval_owned_input_bridge::<Vec<u64>, JqSemantics>(
+                                    &expr, input, optional,
+                                )),
+                            )
+                        } else {
+                            (
+                                eval_owned_fast_path::<YqSemantics>(&expr, input, optional),
+                                normalize(eval_owned_input_bridge::<Vec<u64>, YqSemantics>(
+                                    &expr, input, optional,
+                                )),
+                            )
+                        };
+                        let direct = direct.unwrap_or_else(|| {
+                            panic!("{mode:?} optional={optional}: {source} on {input:?} must be answered")
+                        });
+                        let direct = match direct {
+                            Ok(Some(value)) => (vec![value.to_json()], "ok".to_string()),
+                            Ok(None) => (Vec::new(), "ok".to_string()),
+                            Err(error) => (Vec::new(), format!("error:{}", error.message)),
+                        };
+                        let bridge = (
+                            bridge.0.iter().map(OwnedValue::to_json).collect::<Vec<_>>(),
+                            bridge.1,
+                        );
+                        assert_eq!(
+                            direct, bridge,
+                            "{mode:?} optional={optional}: {source} on {input:?}"
+                        );
+                    }
+                }
+            }
+        }
+        // Optional or parenthesized non-navigation shapes still decline to the bridge.
+        for declined in ["keys?", "(keys)", "(keys?)"] {
+            let expr = parse(declined).unwrap();
+            assert!(
+                eval_owned_fast_path::<JqSemantics>(&expr, &inputs[0], false).is_none(),
+                "{declined} must decline"
+            );
         }
     }
 

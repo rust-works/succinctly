@@ -7670,13 +7670,22 @@ fn eval_on_owned_over<S: EvalSemantics, V: DocumentValue>(
     // The expression is checked for a shape the fast path answers first: a stage outside its
     // grammar (a constructor, `as`, a `select` or `if` the arm above declined) would pay a failed
     // walk per value and then bridge anyway, 1-6% slower than not trying (measured).
-    // #8588: a read of one key or index of a bound container (`$x[1]`, `$x.a`) is a lookup in the
-    // tree, with the #2889 embed table live too: the element is cloned out of the tree it lives in,
-    // which keeps its storage (and so the identity jq keeps), where the round trip below wrote the
-    // whole bound value out and indexed it again for every read. On the call machine that made
-    // `. as $x | [.[] | $x[1]]` quadratic in the elements.
-    if matches!(strip_parens(expr), Expr::Field(_) | Expr::Index { .. }) {
-        if let Some(result) = crate::jq::eval::eval_owned_fast_path::<S>(expr, &owned, optional) {
+    // #8588, #8598: a read of one key, index or literal slice of a bound container (`$x[1]`,
+    // `$x.a`, `$x[1]?`, `$x[1:2]`, `$x[1:2]?`) is answered from the tree, with the #2889 embed
+    // table live too: a key or index clones the element out of the tree (keeping its storage and
+    // so the identity jq keeps), and a literal slice cuts via `slice_owned_value_read` (whose
+    // `ArrayOf::slice` matches jq's `jvp_array_slice` and the bridge's #8413 window identity, and
+    // allocates a fresh string as `jv_string_sized` does). Where the round trip below wrote the
+    // whole bound value out and indexed it again for every read, making `. as $x | [.[] | $x[1]]`,
+    // `$x[1]?` and `$x[1:2]` quadratic on the call machine.
+    let (inner, saw_optional) = strip_parens_and_optional(expr);
+    if matches!(
+        inner,
+        Expr::Field(_) | Expr::Index { .. } | Expr::Slice { .. }
+    ) {
+        if let Some(result) =
+            crate::jq::eval::eval_owned_fast_path::<S>(inner, &owned, optional || saw_optional)
+        {
             return match result {
                 Ok(Some(value)) => GenericResult::Owned(value),
                 Ok(None) => GenericResult::None,
@@ -52507,6 +52516,22 @@ pub(super) fn strip_parens(mut expr: &Expr) -> &Expr {
     expr
 }
 
+/// Peel any enclosing `Expr::Paren` and `Expr::Optional` wrappers off `expr`, returning the inner
+/// expression and whether at least one `Expr::Optional` was stripped (#8598).
+pub(super) fn strip_parens_and_optional(mut expr: &Expr) -> (&Expr, bool) {
+    let mut saw_optional = false;
+    loop {
+        match expr {
+            Expr::Paren(inner) => expr = inner,
+            Expr::Optional(inner) => {
+                saw_optional = true;
+                expr = inner;
+            }
+            _ => return (expr, saw_optional),
+        }
+    }
+}
+
 /// Navigation the owned identity pipe performs itself, so it can name the
 /// component each step takes. `Iterate` fans out, so it is navigation here
 /// but not an *operand* (see [`owned_identity_operand_supported`]).
@@ -59971,6 +59996,117 @@ mod tests {
         let suppressed =
             eval_on_owned::<JqSemantics, V<'_>>(&transpose, bad_row, true, Reentry::REBUILT);
         assert!(matches!(suppressed, GenericResult::None), "{suppressed:?}");
+    }
+
+    #[test]
+    fn eval_on_owned_optional_and_slice_bypass_embed_table_8598() {
+        type V<'a> = crate::json::StandardJson<'a, Vec<u64>>;
+        let opt_idx = crate::jq::parse(".[1]?").unwrap();
+        let paren_opt_field = crate::jq::parse("(.a)?").unwrap();
+        let slice = crate::jq::parse(".[1:2]").unwrap();
+        let opt_slice = crate::jq::parse(".[1:2]?").unwrap();
+        let neg_opt_idx = crate::jq::parse(".[-5]?").unwrap();
+
+        let (inner, saw) = strip_parens_and_optional(&paren_opt_field);
+        assert!(saw && matches!(inner, Expr::Field(k) if k == "a"));
+        let (inner, saw) = strip_parens_and_optional(&slice);
+        assert!(!saw && matches!(inner, Expr::Slice { .. }));
+
+        #[cfg_attr(not(feature = "std"), allow(unused_mut))]
+        let mut arr = OwnedValue::array_from(vec![
+            OwnedValue::Int(10),
+            OwnedValue::Int(20),
+            OwnedValue::Int(30),
+        ]);
+        let obj = OwnedValue::object_from([("a".to_string(), OwnedValue::Int(7))]);
+
+        #[cfg(feature = "std")]
+        let _guard = {
+            let origin = BindOrigin::Node {
+                node: 1,
+                document: 9,
+            };
+            let g =
+                embed_table_push::<JqSemantics>(Some(&origin), &mut arr).expect("a container bind");
+            assert!(embed_table_active());
+            g
+        };
+
+        #[cfg(feature = "std")]
+        let before = crate::jq::value::reindex_count::get();
+
+        // Ok(Some): optional index, slice, and optional slice on array; optional field on object.
+        let r = eval_on_owned::<JqSemantics, V<'_>>(&opt_idx, arr.clone(), false, Reentry::REBUILT);
+        assert!(
+            matches!(r, GenericResult::Owned(OwnedValue::Int(20))),
+            "{r:?}"
+        );
+        let r = eval_on_owned::<JqSemantics, V<'_>>(&slice, arr.clone(), false, Reentry::REBUILT);
+        assert!(
+            matches!(r, GenericResult::Owned(ref v) if v.to_json() == "[20]"),
+            "{r:?}"
+        );
+        let r =
+            eval_on_owned::<JqSemantics, V<'_>>(&opt_slice, arr.clone(), false, Reentry::REBUILT);
+        assert!(
+            matches!(r, GenericResult::Owned(ref v) if v.to_json() == "[20]"),
+            "{r:?}"
+        );
+        let r = eval_on_owned::<JqSemantics, V<'_>>(
+            &paren_opt_field,
+            obj.clone(),
+            false,
+            Reentry::REBUILT,
+        );
+        assert!(
+            matches!(r, GenericResult::Owned(OwnedValue::Int(7))),
+            "{r:?}"
+        );
+
+        // Ok(None): optional index/slice on object, optional field on array.
+        let r = eval_on_owned::<JqSemantics, V<'_>>(&opt_idx, obj.clone(), false, Reentry::REBUILT);
+        assert!(matches!(r, GenericResult::None), "{r:?}");
+        let r =
+            eval_on_owned::<JqSemantics, V<'_>>(&opt_slice, obj.clone(), false, Reentry::REBUILT);
+        assert!(matches!(r, GenericResult::None), "{r:?}");
+        let r = eval_on_owned::<JqSemantics, V<'_>>(
+            &paren_opt_field,
+            arr.clone(),
+            false,
+            Reentry::REBUILT,
+        );
+        assert!(matches!(r, GenericResult::None), "{r:?}");
+
+        // Err: non-optional slice on object in jq mode, and uncatchable negative index in yq mode.
+        let r = eval_on_owned::<JqSemantics, V<'_>>(&slice, obj.clone(), false, Reentry::REBUILT);
+        assert!(matches!(r, GenericResult::Error(_)), "{r:?}");
+        let r =
+            eval_on_owned::<YqSemantics, V<'_>>(&neg_opt_idx, arr.clone(), false, Reentry::REBUILT);
+        assert!(matches!(r, GenericResult::Error(_)), "{r:?}");
+
+        // yq mode object slice and scalar slice answered without reindexing.
+        let r = eval_on_owned::<YqSemantics, V<'_>>(&slice, obj, false, Reentry::REBUILT);
+        assert!(
+            matches!(r, GenericResult::Owned(ref v) if v.to_json() == "[7]"),
+            "{r:?}"
+        );
+        let r = eval_on_owned::<YqSemantics, V<'_>>(
+            &opt_slice,
+            OwnedValue::Null,
+            false,
+            Reentry::REBUILT,
+        );
+        assert!(
+            matches!(r, GenericResult::Owned(ref v) if v.to_json() == "[]"),
+            "{r:?}"
+        );
+
+        #[cfg(feature = "std")]
+        assert_eq!(
+            crate::jq::value::reindex_count::get(),
+            before,
+            "optional/slice reads must not serialize and reindex"
+        );
     }
 
     fn round_trips_unchanged<S: EvalSemantics>(value: &OwnedValue) -> bool {
