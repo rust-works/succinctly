@@ -6940,7 +6940,9 @@ struct Unresolvable<'v> {
 /// A loaded document is an owned copy, so a write to an anchor (`load("f") | .b = 2` over
 /// `b: &a 1` / `c: *a`) does not reach its aliases, and the `c: *a` main prints there, as yq does,
 /// is kept: the node the alias stands on still holds what it read as. An alias whose own node a
-/// write changed (`.c = 2`, `.c.d = 2`) is dropped. An alias of a name no alias of those trees used is judged by the three
+/// write changed (`.c = 2`, `.c.d = 2`) is dropped, and so is one with no declaration of its name
+/// emitted before it (`-S` sorts it above its anchor, `pick`/`del` leave the anchor out or after it,
+/// #8285). An alias of a name no alias of those trees used is judged by the three
 /// rules of [`enforce_anchor_soundness`]. Where a name is declared twice, in those trees or in the
 /// output, an alias need not stand for the anchor whose value it matches, and there is no origin.
 struct ReplayOrigin {
@@ -7029,8 +7031,9 @@ impl ReplayOrigin {
     }
 
     /// Whether the alias `*name` stays where it reads as `reads` (true for a value it read as when
-    /// it was read), wherever its anchor is written (main and yq keep an alias `-S` or a reorder
-    /// moves before it); `None` where the three rules decide.
+    /// it was read), wherever its anchor is written; `None` where the three rules decide. The caller
+    /// still drops it where no declaration of the name is emitted before it (#8285): main and yq
+    /// keep such an alias, and print YAML that does not parse.
     fn keeps(&self, name: &str, reads: impl Fn(&OwnedValue) -> bool) -> Option<bool> {
         Some(self.was.get(name)?.iter().any(reads))
     }

@@ -47,3 +47,24 @@ fn a_loaded_alias_sorted_above_its_anchor_is_written_as_its_value_8285() -> Resu
     }
     Ok(())
 }
+
+/// An alias the replay keeps loses its mark where no anchor is written before it: the anchor was
+/// picked away, or sorts after it. Each printed text reads back.
+#[test]
+fn a_loaded_alias_with_no_anchor_before_it_prints_its_value_8285() -> Result<()> {
+    let dir = TempDir::new()?;
+    std::fs::write(dir.path().join("f.yaml"), "b: &a 1\nc: *a\n")?;
+    for (filter, printed) in [
+        ("load(\"f.yaml\") | pick([\"c\"])", "c: 1\n"),
+        ("load(\"f.yaml\") | pick([\"c\", \"b\"])", "c: 1\nb: &a 1\n"),
+        ("load(\"f.yaml\") | del(.b)", "c: 1\n"),
+    ] {
+        let (out, _, ok) = run(&dir, &["-n", filter])?;
+        assert!(ok, "{filter}");
+        assert_eq!(out, printed, "{filter}");
+        std::fs::write(dir.path().join("printed.yaml"), &out)?;
+        let (_, stderr, ok) = run(&dir, &["-o", "json", ".", "printed.yaml"])?;
+        assert!(ok, "{filter}: {out:?} does not read back: {stderr}");
+    }
+    Ok(())
+}
