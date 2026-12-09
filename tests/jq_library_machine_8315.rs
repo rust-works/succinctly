@@ -347,8 +347,15 @@ fn a_recursive_program_answers_the_documents_nodes_through_every_entry_8315() {
             &["7"],
             true,
         ),
+        // A collected path generator runs over the node, as the shipped route does (#8358).
         (
             r#"def f: if type == "object" then .a | f else . end; [paths] as $p | f"#,
+            r#"{"a":{"a":"x"}}"#,
+            &[r#""x""#],
+            true,
+        ),
+        (
+            r#"def f: if type == "object" then .a | f else . end; [path(..)] as $p | f"#,
             r#"{"a":{"a":"x"}}"#,
             &[r#""x""#],
             false,
