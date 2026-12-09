@@ -6940,7 +6940,9 @@ struct Unresolvable<'v> {
 /// A loaded document is an owned copy, so a write to an anchor (`load("f") | .b = 2` over
 /// `b: &a 1` / `c: *a`) does not reach its aliases, and the `c: *a` main prints there, as yq does,
 /// is kept: the node the alias stands on still holds what it read as. An alias whose own node a
-/// write changed (`.c = 2`, `.c.d = 2`) is dropped. An alias of a name no alias of those trees used is judged by the three
+/// write changed (`.c = 2`, `.c.d = 2`) is dropped, and so is one with no declaration of its name
+/// emitted before it (`-S` sorts it above its anchor, `pick`/`del` leave the anchor out or after it,
+/// #8285). An alias of a name no alias of those trees used is judged by the three
 /// rules of [`enforce_anchor_soundness`]. Where a name is declared twice, in those trees or in the
 /// output, an alias need not stand for the anchor whose value it matches, and there is no origin.
 struct ReplayOrigin {
@@ -7029,8 +7031,9 @@ impl ReplayOrigin {
     }
 
     /// Whether the alias `*name` stays where it reads as `reads` (true for a value it read as when
-    /// it was read), wherever its anchor is written (main and yq keep an alias `-S` or a reorder
-    /// moves before it); `None` where the three rules decide.
+    /// it was read), wherever its anchor is written; `None` where the three rules decide. The caller
+    /// still drops it where no declaration of the name is emitted before it (#8285): main and yq
+    /// keep such an alias, and print YAML that does not parse.
     fn keeps(&self, name: &str, reads: impl Fn(&OwnedValue) -> bool) -> Option<bool> {
         Some(self.was.get(name)?.iter().any(reads))
     }
@@ -7082,12 +7085,14 @@ fn scan_anchor_soundness<'v, 'c>(
         // direction -- `Int(1) == Float(1.0)` -- and this gate is asking
         // "would these render the same", not "are these jq-equal".
         Some(AnchorMark::Aliases(name))
-            if !unresolvable
+            if !match unresolvable
                 .origin
                 .and_then(|origin| origin.keeps(name, |was| reads_as_before(was, value)))
-                .unwrap_or_else(
-                    || matches!(declared.get(name.as_str()), Some(d) if d.identical(value)),
-                ) =>
+            {
+                // #8285: a kept alias still needs an anchor emitted before it, which `-S` can undo.
+                Some(kept) => kept && declared.contains_key(name.as_str()),
+                None => matches!(declared.get(name.as_str()), Some(d) if d.identical(value)),
+            } =>
         {
             unresolvable.nodes.push(path.clone());
         }
@@ -7117,6 +7122,8 @@ fn scan_anchor_soundness<'v, 'c>(
                         let reads = |was: &OwnedValue| Declared::Node(was).reads_as_key(k);
                         origin.keeps(name, reads)
                     });
+                    // #8285: as for a node's alias, a kept one needs a declaration before it.
+                    let keeps = keeps.map(|kept| kept && declared.contains_key(name));
                     if !keeps.unwrap_or_else(
                         || matches!(declared.get(name), Some(d) if d.reads_as_key(k)),
                     ) {
