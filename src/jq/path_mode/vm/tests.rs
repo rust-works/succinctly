@@ -5446,6 +5446,11 @@ fn a_mid_chain_iterate_update_asks_no_identity_8358() {
             ),
             Some(false),
         ),
+        (
+            r#"{"a":[{"b":1}]} | .a[].b |= (r | $__loc__)"#,
+            ok(&[r#"{"a":[{"b":{"file":"<top-level>","line":1}}]}"#]),
+            Some(true),
+        ),
         // A path form in `f` tracks again, and the document is promoted for it.
         (
             r#"{"a":[{"b":{"c":1}}]} | .a[].b |= (r | [path(..)])"#,
