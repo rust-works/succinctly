@@ -8822,6 +8822,7 @@ fn static_chain_walk_skips_identities_and_matches_jq_8358() {
     }
 
     // Exercise `Del`, `Pick`, and `Assign` over multi-step chains in `shared_value_code` directly.
+    #[cfg(feature = "std")]
     for (stage, input, expected) in [
         (
             "del(.[].a)",

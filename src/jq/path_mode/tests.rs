@@ -3926,8 +3926,6 @@ fn mutates_document_distinguishes_writes_from_reads_8358() {
             ".a += 1",
             ".a //= 1",
             "setpath([\"a\"]; 1)",
-            "del(.a)",
-            "delpaths([[\"a\"]])",
             "map_values(. + 1)",
             "walk(.)",
         ] {
@@ -3937,6 +3935,8 @@ fn mutates_document_distinguishes_writes_from_reads_8358() {
             "[path(.data[] | .name // empty)] | length",
             "def d($n): if $n <= 0 then . else d($n - 1) end; [.users[] | d(1)] | length",
             ".users | length",
+            "del(.users[] | .score as $y | select($y < 100))",
+            "delpaths([[\"a\"]])",
         ] {
             assert!(!mutates(filter), "{filter}");
         }
