@@ -183,10 +183,13 @@ pub(super) enum Insn {
     /// `CALL_BUILTIN` of `setpath`: `[value, path, in] -> [in']`, the input moved in, so a
     /// uniquely held container is written in place.
     SetPath,
-    /// `[path(t)]` of a static chain `t` ([`Chain`], [`Code::chains`]): `[in] -> [paths]`, its
-    /// errors jq's `INDEX` and `EACH` ones, raised before any path is answered (#8248). The
-    /// array is iterated, never collected, so it is not charged to the collected bound (#8241).
-    ChainPaths(u32),
+    /// Walk a static linear path chain ([`Chain`], [`Code::chains`]) lazily against the value in
+    /// local slot `.1` (#8248, #8358): pops a placeholder slot from the data stack, then yields
+    /// each path of the chain one at a time via a [`super::Kind::Chain`] fork point without
+    /// pinning any container or tracking a path register. When `.2 != NO_SLOT`, stores the path
+    /// array in local slot `.2` and pushes the leaf value at that path; when `.2 == NO_SLOT`,
+    /// pushes the path array itself.
+    ChainWalk(u32, u16, u16),
     /// `CALL_BUILTIN` of `getpath` outside a tracked path: `[path, in] -> [in's value at path]`,
     /// `null` where the path runs out of the value (#8248, [`Compiler::modify`]).
     GetPath,
@@ -295,7 +298,7 @@ impl Insn {
             | Self::Raise
             | Self::SetPath
             | Self::GetPath
-            | Self::ChainPaths(_)
+            | Self::ChainWalk(..)
             | Self::MatchImpl
             | Self::Hook(_)
             | Self::Call { .. }
@@ -363,7 +366,7 @@ pub(super) fn insn_name(insn: &Insn) -> &'static str {
         Insn::Raise => "Raise",
         Insn::SetPath => "SetPath",
         Insn::GetPath => "GetPath",
-        Insn::ChainPaths(_) => "ChainPaths",
+        Insn::ChainWalk(..) => "ChainWalk",
         Insn::MatchImpl => "MatchImpl",
         Insn::Hook(_) => "Hook",
         Insn::Call { .. } => "Call",
@@ -758,7 +761,7 @@ pub(super) struct Code {
     /// or a leaf runs a path form on `Interp::eval`, which tracks inside the leaf. A document
     /// is promoted for code that can (#8248).
     pub identities: bool,
-    /// The static chains [`Insn::ChainPaths`] resolves.
+    /// The static chains [`Insn::ChainWalk`] resolves.
     pub chains: Vec<Chain>,
     /// Whether the program reaches a path form ([`is_path_form`]) the machine runs, in its own
     /// text or in a prelude body it runs: one that can ask a value's identity, so a run over a
@@ -795,11 +798,21 @@ pub(super) struct Code {
     pub outer_labels: u16,
 }
 
-/// A `|=` target that can raise only before its first path (#8248): constant field and index
-/// steps (`keys`), then at most one `.[]` (`each`: `Some(optional)`).
+/// Sentinel for [`Insn::ChainWalk`]'s third operand: push the path array itself rather than
+/// storing it in a slot and pushing the leaf value.
+pub(super) const NO_SLOT: u16 = u16::MAX;
+
+/// One step of a static linear path chain ([`Chain`], #8358): constant field/index navigation or
+/// iteration, with optional `?`.
+pub(super) enum ChainStep {
+    Key { key: OwnedValue, optional: bool },
+    Each { optional: bool },
+}
+
+/// A static linear path chain ([`static_chain`], #8248, #8358): constant field/index steps and
+/// `.[]`/`.[]?` iterations in any order (e.g. `.users[].score`, `.a[].b[].c`, `.a[]?.b?`).
 pub(super) struct Chain {
-    pub keys: Vec<OwnedValue>,
-    pub each: Option<bool>,
+    pub steps: Vec<ChainStep>,
 }
 
 /// A name in scope at compile time, with the function that owns its slot.
@@ -2210,50 +2223,69 @@ fn operand_var(i: usize) -> String {
     format!("%operand{i}")
 }
 
-/// The path target `p` of a `|=` as a [`Chain`], when it is one: constant field and index steps,
-/// then at most one `.[]` or `.[]?` at the end. Such a target can raise only before its first
-/// path, so its paths can all be taken before the fold starts ([`Compiler::modify`]): `.[]`
-/// raises nothing once it has answered, and every error and every write comes in the order the
-/// lazy fold has.
+/// A static linear path chain as a [`Chain`]: constant field and integer-index steps and `.[]` /
+/// `.[]?` iterations in any order (#8248, #8358). Walked lazily by [`Insn::ChainWalk`] so errors
+/// fire in jq's lazy element order, containers stay uniquely owned for in-place `SetPath`, and no
+/// path register or value identity (`jv_identical`) is ever needed.
+///
+/// Only single-step `?` (`.a?`, `.[0]?`, `.[]?`, `.?`, or nested `?` / `(...)` around one) is
+/// folded into a step's `optional` flag; `(.a.b)?` is `try (.a.b)`, which stops an enclosing
+/// iteration on error rather than skipping one element, so it is declined here.
 fn static_chain(p: &Expr) -> Option<Chain> {
-    fn step(e: &Expr, keys: &mut Vec<OwnedValue>) -> bool {
+    fn collect_optional(e: &Expr, steps: &mut Vec<ChainStep>) -> bool {
         match e {
             Expr::Identity => true,
             Expr::Field(k) => {
-                keys.push(string(k));
+                steps.push(ChainStep::Key {
+                    key: string(k),
+                    optional: true,
+                });
                 true
             }
             Expr::Index { idx, key: None } => {
-                keys.push(OwnedValue::Int(*idx));
+                steps.push(ChainStep::Key {
+                    key: OwnedValue::Int(*idx),
+                    optional: true,
+                });
                 true
             }
-            Expr::Paren(inner) => step(inner, keys),
-            Expr::Pipe(stages) => stages.iter().all(|stage| step(stage, keys)),
+            Expr::Iterate => {
+                steps.push(ChainStep::Each { optional: true });
+                true
+            }
+            Expr::Paren(inner) | Expr::Optional(inner) => collect_optional(inner, steps),
             _ => false,
         }
     }
-    fn each(e: &Expr) -> Option<bool> {
+    fn collect(e: &Expr, steps: &mut Vec<ChainStep>) -> bool {
         match e {
-            Expr::Iterate => Some(false),
-            Expr::Optional(inner) if matches!(**inner, Expr::Iterate) => Some(true),
-            Expr::Paren(inner) => each(inner),
-            _ => None,
+            Expr::Identity => true,
+            Expr::Field(k) => {
+                steps.push(ChainStep::Key {
+                    key: string(k),
+                    optional: false,
+                });
+                true
+            }
+            Expr::Index { idx, key: None } => {
+                steps.push(ChainStep::Key {
+                    key: OwnedValue::Int(*idx),
+                    optional: false,
+                });
+                true
+            }
+            Expr::Iterate => {
+                steps.push(ChainStep::Each { optional: false });
+                true
+            }
+            Expr::Optional(inner) => collect_optional(inner, steps),
+            Expr::Paren(inner) => collect(inner, steps),
+            Expr::Pipe(stages) => stages.iter().all(|stage| collect(stage, steps)),
+            _ => false,
         }
     }
-    let mut keys = Vec::new();
-    let stages: &[Expr] = match p {
-        Expr::Pipe(stages) => stages,
-        other => core::slice::from_ref(other),
-    };
-    let (end, init) = stages.split_last()?;
-    if !init.iter().all(|stage| step(stage, &mut keys)) {
-        return None;
-    }
-    let each = each(end);
-    if each.is_none() && !step(end, &mut keys) {
-        return None;
-    }
-    Some(Chain { keys, each })
+    let mut steps = Vec::new();
+    collect(p, &mut steps).then_some(Chain { steps })
 }
 
 /// A single static path chain or a comma of static path chains (e.g. `.a, .b`), for `del`/`pick`
@@ -4004,7 +4036,7 @@ impl<'e> Compiler<'_, 'e> {
                 self.leaf_code(e, true)?;
             }
             // #8391: in `compile_for_value` (`self.shared`), `del(p)` and `pick(p)` over static
-            // path chain(s) compile with `ChainPaths` directly instead of calling
+            // path chain(s) compile with `ChainWalk` directly instead of calling
             // `_sp_del`/`_sp_pick` (whose `path(f)` closure parameter would emit `PathBegin` and
             // set `code.identities`), so `shared_value_code` accepts them without delegating back
             // to the re-index bridge.
@@ -4012,38 +4044,27 @@ impl<'e> Compiler<'_, 'e> {
                 if self.shared && !self.paths && static_chains(f).is_some() =>
             {
                 const DELETED: &str = "%del_paths";
-                let mut chains = static_chains(f).expect("checked above");
+                let chains = static_chains(f).expect("checked above");
+                let input = self.slot()?;
+                let acc = self.slot()?;
                 let dels = self.slot()?;
-                if chains.len() == 1 {
-                    self.code.chains.push(chains.pop().expect("len == 1"));
+                self.emit(Insn::Dup);
+                self.emit(Insn::Store(input));
+                self.emit(Insn::NewAcc(acc));
+                for chain in chains {
+                    self.code.chains.push(chain);
                     let k =
                         u32::try_from(self.code.chains.len() - 1).map_err(|_| "too many chains")?;
-                    self.emit(Insn::Dup);
-                    self.emit(Insn::ChainPaths(k));
-                    self.emit(Insn::Store(dels));
-                } else {
-                    let input = self.slot()?;
-                    let acc = self.slot()?;
-                    self.emit(Insn::Dup);
-                    self.emit(Insn::Store(input));
-                    self.emit(Insn::NewAcc(acc));
-                    for chain in chains {
-                        self.code.chains.push(chain);
-                        let k = u32::try_from(self.code.chains.len() - 1)
-                            .map_err(|_| "too many chains")?;
-                        self.emit(Insn::Load(0, input));
-                        self.emit(Insn::ChainPaths(k));
-                        let next = self.emit(Insn::Fork(0));
-                        self.emit(Insn::Each(false));
-                        self.emit(Insn::Append(acc));
-                        self.emit(Insn::Backtrack);
-                        self.patch(next);
-                    }
-                    self.emit(Insn::LoadAcc(acc));
-                    self.emit(Insn::Dup);
-                    self.emit(Insn::Store(dels));
-                    self.emit(Insn::LoadMove(0, input));
+                    let next = self.emit(Insn::Fork(0));
+                    self.emit(Insn::ChainWalk(k, input, NO_SLOT));
+                    self.emit(Insn::Append(acc));
+                    self.emit(Insn::Backtrack);
+                    self.patch(next);
                 }
+                self.emit(Insn::LoadAcc(acc));
+                self.emit(Insn::Dup);
+                self.emit(Insn::Store(dels));
+                self.emit(Insn::LoadMove(0, input));
                 let delete = Expr::Builtin(Builtin::DelPaths(Box::new(Expr::Var(String::from(
                     DELETED,
                 )))));
@@ -4067,15 +4088,8 @@ impl<'e> Compiler<'_, 'e> {
                     self.code.chains.push(chain);
                     let k =
                         u32::try_from(self.code.chains.len() - 1).map_err(|_| "too many chains")?;
-                    self.emit(Insn::Load(0, input));
-                    self.emit(Insn::ChainPaths(k));
                     let done = self.emit(Insn::Fork(0));
-                    self.emit(Insn::Each(false));
-                    self.emit(Insn::Dup);
-                    self.emit(Insn::Store(at));
-                    self.emit(Insn::Dup);
-                    self.emit(Insn::Load(0, input));
-                    self.emit(Insn::GetPath);
+                    self.emit(Insn::ChainWalk(k, input, at));
                     self.emit(Insn::Dup);
                     self.emit(Insn::Load(0, at));
                     self.emit(Insn::Dup);
@@ -4161,11 +4175,12 @@ impl<'e> Compiler<'_, 'e> {
                 self.emit(Insn::Store(val));
                 self.emit(Insn::Dup);
                 self.emit(Insn::Store(acc));
+                let null = self.konst(OwnedValue::Null);
+                self.emit(Insn::Const(null));
                 self.code.chains.push(chain);
                 let k = u32::try_from(self.code.chains.len() - 1).map_err(|_| "too many chains")?;
-                self.emit(Insn::ChainPaths(k));
                 let done = self.emit(Insn::Fork(0));
-                self.emit(Insn::Each(false));
+                self.emit(Insn::ChainWalk(k, acc, NO_SLOT));
                 self.emit(Insn::Dup);
                 self.emit(Insn::Load(0, val));
                 self.emit(Insn::Swap);
@@ -4600,16 +4615,16 @@ impl<'e> Compiler<'_, 'e> {
         self.emit(Insn::Store(value));
         self.emit(Insn::NewAcc(deleted));
         let done = if let Some(chain) = static_chain(path) {
-            // Every path at once, by one instruction that takes the input with it, so the value
-            // is the only holder of its container when the first write comes, and nothing tracks
-            // a path or asks an identity.
+            // Walk the chain lazily against `value` without holding an extra handle on the input
+            // or any iterated container (#8358): `Const(null)` drops the stack's copy so `value`
+            // stays uniquely owned for in-place `SetPath`, errors fire in jq's lazy element order,
+            // and nothing tracks a path or asks an identity.
+            let null = self.konst(OwnedValue::Null);
+            self.emit(Insn::Const(null));
             self.code.chains.push(chain);
             let k = u32::try_from(self.code.chains.len() - 1).map_err(|_| "too many chains")?;
-            self.emit(Insn::ChainPaths(k));
             let done = self.emit(Insn::Fork(0));
-            self.emit(Insn::Each(false));
-            self.emit(Insn::Dup);
-            self.emit(Insn::Store(at));
+            self.emit(Insn::ChainWalk(k, value, at));
             done
         } else {
             let done = self.emit(Insn::Fork(0));
@@ -4621,12 +4636,13 @@ impl<'e> Compiler<'_, 'e> {
             self.emit(Insn::PathEnd(reg));
             self.emit(Insn::Store(at));
             self.emit(Insn::Load(0, at));
+            // `getpath($p)` of the value so far.
+            self.emit(Insn::Dup);
+            self.emit(Insn::Load(0, value));
+            self.emit(Insn::GetPath);
             done
         };
-        // `getpath($p)` of the value so far, then `label $out | (filter | ., break $out), ...`.
-        self.emit(Insn::Dup);
-        self.emit(Insn::Load(0, value));
-        self.emit(Insn::GetPath);
+        // `label $out | (filter | ., break $out), ...`.
         // A prelude label, as `_sp_modify`'s is: it can stop a `repeat` in `filter`.
         self.emit(Insn::Label(label, true));
         let none = self.emit(Insn::Fork(0));

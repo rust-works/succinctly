@@ -258,6 +258,30 @@ fn descends(expr: &Expr) -> bool {
     )
 }
 
+/// Whether `program` contains an in-place update form (`|=`, `=`, `+=`..., `//=`, `setpath`,
+/// `map_values`, `walk`, #8358): holding an extra [`kept_document`] handle on the document would
+/// keep every ancestor container's refcount above 1 and force `Rc::make_mut` copy-on-write copies
+/// of every mutated container across the document, doubling peak RSS.
+///
+/// `del` / `delpaths` are intentionally excluded: a dynamic `del(.users[] | .score as $y |
+/// select($y < 100))` runs `promote_identities` over the whole document and removes matched
+/// entries from the enclosing array once at the end without mutating surviving element objects,
+/// so dropping `kept_document` there forces tearing down all promoted `Rc` blocks (+13-19%
+/// instructions on `users_del_bound_select`, #7697).
+#[cfg(feature = "std")]
+pub(crate) fn mutates_document(program: &Expr) -> bool {
+    any_subexpr(program, &mut |e| {
+        matches!(
+            e,
+            Expr::Assign { .. }
+                | Expr::Update { .. }
+                | Expr::CompoundAssign { .. }
+                | Expr::AlternativeAssign { .. }
+                | Expr::Builtin(Builtin::SetPath(..) | Builtin::MapValues(_) | Builtin::Walk(_))
+        )
+    })
+}
+
 /// Whether `expr` holds a node `node` answers for, looking into the prelude definitions it
 /// calls through `prelude_reaches` (the walk behind [`reaches_a_key`] and [`reaches_a_descent`]).
 /// Generic over `node`, so that each walk tests its nodes inline: [`hands_out_keys`] runs once

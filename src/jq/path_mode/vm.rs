@@ -55,7 +55,7 @@ mod rules;
 mod ticks;
 
 use super::super::walk::any_pattern_key;
-use compile::{ArgSpec, Callee, Code, Insn, Tail, NO_LEVEL};
+use compile::{ArgSpec, Callee, ChainStep, Code, Insn, Tail, NO_LEVEL, NO_SLOT};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// The byte budget of the control state ([`Vm::bytes`]): the capacity of the data, frame, slot
@@ -1460,6 +1460,9 @@ enum Kind<V = OwnedValue> {
         walk: Box<DocPathWalk>,
         resume: usize,
     },
+    /// Static linear path chain walk (#8358): the next path of [`compile::Insn::ChainWalk`],
+    /// found lazily against the source slot without pinning any container.
+    Chain { walk: Box<ChainWalk>, resume: usize },
     /// `..` over a value (#7946's review): the next node of the walk, found when resumed.
     Descend { walk: Box<Descent>, resume: usize },
     /// `DESTRUCTURE_ALT`: an error that reaches it, wrapped or not, resumes the next
@@ -1918,6 +1921,212 @@ impl LeafView<'_> {
                 Slot::Val(DocVal::Node(n)) => doc.owned(*n).unwrap_or(OwnedValue::Null),
                 _ => OwnedValue::Null,
             },
+        }
+    }
+}
+
+/// Open `.[]` / `.[]?` level in a lazy [`ChainWalk`] (#8358).
+struct ChainFrame {
+    /// Index in `Chain::steps` of the [`ChainStep::Each`] that opened this frame.
+    step: usize,
+    /// Length of `ChainWalk::path` before this frame pushed its key.
+    path_len: usize,
+    /// Remaining keys to iterate for this container.
+    keys: ChainKeys,
+}
+
+/// Remaining keys of one [`ChainFrame`]: an array needs only a cursor (`next..len`), holding no
+/// handle on the array or its elements; an object holds only its remaining keys.
+enum ChainKeys {
+    Array { next: usize, len: usize },
+    Object { keys: Vec<OwnedValue>, next: usize },
+}
+
+/// Lazy walker for [`compile::Insn::ChainWalk`] (#8358): yields each path (and optionally the leaf
+/// value at it) of a [`compile::Chain`] one at a time against the value in `value_slot`, holding
+/// no extra `Rc` on any container so `SetPath` mutates uniquely-owned trees in place and errors
+/// fire in jq's lazy element order.
+pub(super) struct ChainWalk {
+    /// Index into `Code::chains`.
+    chain: u32,
+    /// Absolute index of the source value slot in [`Vm::slots`].
+    value_slot: usize,
+    /// Absolute index of the path-destination slot in [`Vm::slots`], or `usize::MAX` to push the
+    /// path array itself.
+    at_slot: usize,
+    /// Current path prefix.
+    path: Vec<OwnedValue>,
+    /// Open `Each` frames, innermost on top; empty iff no further paths can remain.
+    frames: Vec<ChainFrame>,
+    /// Whether the first step has started.
+    started: bool,
+}
+
+impl ChainWalk {
+    fn new(chain: u32, value_slot: usize, at_slot: usize, depth: usize) -> Self {
+        Self {
+            chain,
+            value_slot,
+            at_slot,
+            path: Vec::with_capacity(depth),
+            frames: Vec::new(),
+            started: false,
+        }
+    }
+
+    fn more(&self) -> bool {
+        !self.frames.is_empty()
+    }
+
+    fn navigate_prefix<'a>(root: &'a OwnedValue, path: &[OwnedValue]) -> &'a OwnedValue {
+        const NULL: OwnedValue = OwnedValue::Null;
+        let mut cur = root;
+        for key in path {
+            cur = match (cur, key) {
+                (OwnedValue::Object(map), OwnedValue::String(k)) => {
+                    map.get(k.as_str()).unwrap_or(&NULL)
+                }
+                (OwnedValue::Array(items), OwnedValue::Int(_)) => {
+                    array_index(items.len(), key).map_or(&NULL, |i| &items[i])
+                }
+                // patchcov: coverage tolerate-line reason="unreachable: resume_frame only navigates prefixes of existing containers"
+                _ => &NULL,
+            };
+        }
+        cur
+    }
+
+    fn lookup_key<'a>(
+        it: &Interp<'_>,
+        cur: &'a OwnedValue,
+        key: &OwnedValue,
+        optional: bool,
+    ) -> Result<Option<&'a OwnedValue>, Raise> {
+        const NULL: OwnedValue = OwnedValue::Null;
+        match (cur, key) {
+            (OwnedValue::Object(map), OwnedValue::String(k)) => {
+                Ok(Some(map.get(k.as_str()).unwrap_or(&NULL)))
+            }
+            (OwnedValue::Array(items), OwnedValue::Int(_)) => Ok(Some(
+                array_index(items.len(), key).map_or(&NULL, |i| &items[i]),
+            )),
+            (OwnedValue::Null, OwnedValue::String(_) | OwnedValue::Int(_)) => Ok(Some(&NULL)),
+            _ if optional => Ok(None),
+            _ => match it.jv_get(cur, key) {
+                Err(raise) => Err(raise),
+                // patchcov: coverage tolerate-line reason="unreachable: non-object/array/null lookup by string or integer always raises in jv_get"
+                Ok(_) => Err(unsupported("static chain key lookup answered")),
+            },
+        }
+    }
+
+    fn resume_frame<'a>(&mut self, root: &'a OwnedValue) -> Option<(usize, &'a OwnedValue)> {
+        let frame = self.frames.last_mut()?;
+        let (key, exhausted) = match &mut frame.keys {
+            ChainKeys::Array { next, len } => {
+                let i = *next;
+                *next += 1;
+                (OwnedValue::Int(i as i64), *next >= *len)
+            }
+            ChainKeys::Object { keys, next } => {
+                let k = core::mem::replace(&mut keys[*next], OwnedValue::Null);
+                *next += 1;
+                (k, *next >= keys.len())
+            }
+        };
+        let step = frame.step + 1;
+        let path_len = frame.path_len;
+        if exhausted {
+            self.frames.pop();
+        }
+        self.path.truncate(path_len);
+        self.path.push(key);
+        Some((step, Self::navigate_prefix(root, &self.path)))
+    }
+
+    /// Advance to the next path (and leaf value when `want_leaf` is true).
+    fn next_item(
+        &mut self,
+        it: &Interp<'_>,
+        steps: &[ChainStep],
+        root: &OwnedValue,
+        want_leaf: bool,
+    ) -> Result<Option<(OwnedValue, Option<OwnedValue>)>, Raise> {
+        let (mut step_idx, mut cur) = if !self.started {
+            self.started = true;
+            (0usize, root)
+        } else {
+            self.resume_frame(root)
+                .expect("Kind::Chain is only forked when frames is non-empty")
+        };
+        loop {
+            if step_idx == steps.len() {
+                let path = OwnedValue::Array(self.path.iter().cloned().collect());
+                let leaf = want_leaf.then(|| cur.clone());
+                return Ok(Some((path, leaf)));
+            }
+            let Some(next) = (match &steps[step_idx] {
+                ChainStep::Key { key, optional } => {
+                    Self::lookup_key(it, cur, key, *optional)?.map(|next_cur| {
+                        self.path.push(key.clone());
+                        (step_idx + 1, next_cur)
+                    })
+                }
+                ChainStep::Each { optional } => match cur {
+                    OwnedValue::Array(items) if !items.is_empty() => {
+                        let path_len = self.path.len();
+                        let len = items.len();
+                        self.path.push(OwnedValue::Int(0));
+                        if len > 1 {
+                            self.frames.push(ChainFrame {
+                                step: step_idx,
+                                path_len,
+                                keys: ChainKeys::Array { next: 1, len },
+                            });
+                        }
+                        Some((step_idx + 1, &items[0]))
+                    }
+                    OwnedValue::Object(map) if !map.is_empty() => {
+                        let path_len = self.path.len();
+                        let mut iter = map.iter_stored();
+                        let (first_key, first_val) = iter.next().expect("non-empty object");
+                        self.path.push(object_key(first_key));
+                        let rest_keys: Vec<OwnedValue> = iter.map(|(k, _)| object_key(k)).collect();
+                        if !rest_keys.is_empty() {
+                            self.frames.push(ChainFrame {
+                                step: step_idx,
+                                path_len,
+                                keys: ChainKeys::Object {
+                                    keys: rest_keys,
+                                    next: 0,
+                                },
+                            });
+                        }
+                        Some((step_idx + 1, first_val))
+                    }
+                    OwnedValue::Array(_) | OwnedValue::Object(_) => None,
+                    _ if *optional => None,
+                    _ => {
+                        return Err(
+                            match it.each(cur.clone(), Reg::top(), false, &mut |_, _| Ok(())) {
+                                Err(raise) => raise,
+                                // patchcov: coverage tolerate-line reason="unreachable: non-array/object iterate always raises"
+                                Ok(()) => unsupported("iterate answered"),
+                            },
+                        );
+                    }
+                },
+            }) else {
+                match self.resume_frame(root) {
+                    Some((s, c)) => {
+                        step_idx = s;
+                        cur = c;
+                        continue;
+                    }
+                    None => return Ok(None),
+                }
+            };
+            (step_idx, cur) = next;
         }
     }
 }
@@ -3953,7 +4162,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 return Err(Raise::Error(EvalError::from_value(v)));
             }
             Insn::SetPath => self.step_set_path()?,
-            Insn::ChainPaths(k) => self.step_chain_paths(*k)?,
+            Insn::ChainWalk(k, src, at) => return self.step_chain_walk(*k, *src, *at, pc),
             // Only `Compiler::modify` emits it, where no path is tracked.
             Insn::GetPath => self.step_get_path()?,
             Insn::MatchImpl => self.step_match_impl()?,
@@ -4307,38 +4516,17 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
     }
 
     #[inline(never)]
-    fn step_chain_paths(&mut self, k: u32) -> Result<(), Raise> {
-        let code = self.code;
-        let chain = &code.chains[k as usize];
-        // A path form: a run over a document runs none, so the value is owned.
-        let mut value = self.pop_owned()?;
-        for key in &chain.keys {
-            value = self.it.jv_get(&value, key)?;
-        }
-        let path = |last: Option<OwnedValue>| {
-            OwnedValue::Array(chain.keys.iter().cloned().chain(last).collect())
+    fn step_chain_walk(&mut self, k: u32, src: u16, at: u16, pc: usize) -> Result<Flow, Raise> {
+        self.data.pop();
+        let value_slot = self.slot_at(0, src);
+        let at_slot = if at == NO_SLOT {
+            usize::MAX
+        } else {
+            self.slot_at(0, at)
         };
-        let paths: Vec<OwnedValue> = match (chain.each, &value) {
-            (None, _) => vec![path(None)],
-            (Some(_), OwnedValue::Object(map)) => map
-                .iter_stored()
-                .map(|(key, _)| path(Some(object_key(key))))
-                .collect(),
-            (Some(_), OwnedValue::Array(items)) => (0..items.len())
-                .map(|i| path(Some(OwnedValue::Int(i as i64))))
-                .collect(),
-            (Some(true), _) => Vec::new(),
-            (Some(false), _) => {
-                return Err(
-                    match self.it.each(value, Reg::top(), false, &mut |_, _| Ok(())) {
-                        Err(raise) => raise,
-                        // patchcov: coverage tolerate-line reason="unreachable: non-container iterate always raises"
-                        Ok(()) => unsupported("iterate answered"),
-                    },
-                );
-            }
-        };
-        self.push_owned(OwnedValue::Array(paths.into_iter().collect()))
+        let depth = self.code.chains[k as usize].steps.len();
+        let walk = Box::new(ChainWalk::new(k, value_slot, at_slot, depth));
+        self.step_chain(walk, pc + 1)
     }
 
     #[inline(never)]
@@ -5204,6 +5392,39 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         // patchcov: coverage end
     }
 
+    /// Advance a lazy static-chain walk ([`ChainWalk`], #8358), pushing a [`Kind::Chain`] fork
+    /// point when further paths remain.
+    fn step_chain(&mut self, mut walk: Box<ChainWalk>, resume: usize) -> Result<Flow, Raise> {
+        let steps = &self.code.chains[walk.chain as usize].steps;
+        let want_leaf = walk.at_slot != usize::MAX;
+        let next = {
+            let Some(root) = self.slots.get(walk.value_slot).and_then(|slot| match slot {
+                Slot::Val(v) => v.as_owned(),
+                _ => None,
+            }) else {
+                // patchcov: coverage tolerate-line reason="unreachable: ChainWalk only runs over an owned value slot"
+                return Err(unsupported("chain walk over non-owned value"));
+            };
+            walk.next_item(self.it, steps, root, want_leaf)?
+        };
+        let Some((path, leaf)) = next else {
+            return Ok(Flow::Back);
+        };
+        let at_slot = walk.at_slot;
+        if walk.more() {
+            self.fork(Kind::Chain { walk, resume })?;
+        }
+        if let Some(leaf) = leaf {
+            if let Some(slot) = self.slots.get_mut(at_slot) {
+                *slot = Slot::Val(V::owned(path));
+            }
+            self.push_owned(leaf)?;
+        } else {
+            self.push_owned(path)?;
+        }
+        Ok(Flow::Next(resume))
+    }
+
     /// The next output of `paths` (#8357) from `walk`, with a fork point that resumes the walk
     /// when more remain; `Flow::Back` when none does. Each path is built as the shipped `paths`
     /// builds it (`collect_paths`), and given storage of its own as a native leaf's outputs are
@@ -5392,10 +5613,13 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
     }
 
     /// A document `input` or `inputs` read, as the shipped `input` hands one to a leaf
-    /// (`emit_c_builtin`): its keys get storage of their own as the run's input's do
-    /// (`promote_identities`, #7401, #7489), and it is held from here on, as what a leaf built.
+    /// (`emit_c_builtin`): its identities are promoted only when the code can ask one
+    /// ([`Code::identities`], #7401, #7489, #8358), and it is held from here on, as what a leaf
+    /// built.
     fn read_document(&mut self, mut doc: OwnedValue) -> Result<OwnedValue, Raise> {
-        doc.promote_identities(self.it.key_ids.get());
+        if self.code.identities {
+            doc.promote_identities(self.it.key_ids.get());
+        }
         self.check_leaf(&doc)?;
         Ok(doc)
     }
@@ -5877,6 +6101,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                     | Kind::TrackedValues { .. }
                     | Kind::Paths { .. }
                     | Kind::DocPaths { .. }
+                    | Kind::Chain { .. }
                     | Kind::Descend { .. },
                     None,
                 ) => break,
@@ -6307,6 +6532,18 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                         self.check_clock()?;
                         if let Flow::Next(at) = self.step_doc_walk_paths(walk, resume)? {
                             return Ok(Some(at));
+                        }
+                    }
+                }
+                Kind::Chain { walk, resume } => {
+                    if err.is_none() {
+                        self.check_clock()?;
+                        match self.step_chain(walk, resume) {
+                            Ok(Flow::Next(at)) => return Ok(Some(at)),
+                            Ok(Flow::Back) => {}
+                            // patchcov: coverage tolerate-line reason="unreachable: step_chain never returns Flow::Stop"
+                            Ok(Flow::Stop) => return Ok(None),
+                            Err(raise) => err = Some(raise),
                         }
                     }
                 }

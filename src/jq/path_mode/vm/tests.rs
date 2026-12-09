@@ -62,7 +62,7 @@ const INSTRUCTIONS: [&str; 59] = [
     "Raise",
     "SetPath",
     "GetPath",
-    "ChainPaths",
+    "ChainWalk",
     "MatchImpl",
     "Hook",
     "Call",
@@ -125,8 +125,7 @@ const INSTRUCTION_ROWS: &[(&str, &[&str])] = &[
             r#"[{"a":[2,"x",null]}]"#,
         ],
     ),
-    // `|=` compiled in place (#8248): `ChainPaths` takes a static chain's paths, `GetPath` reads
-    // each path's value.
+    // `|=` compiled in place (#8248, #8358): `ChainWalk` walks a static chain's paths lazily.
     (
         r#"def r($n): if $n <= 0 then . else r($n - 1) end; {"a":[1,2]} | .a[] |= r(1) + 1"#,
         &[r#"{"a":[2,3]}"#],
@@ -5337,7 +5336,7 @@ fn a_run_asks_identities_only_where_a_path_is_tracked_8248() {
             true,
         ),
         (
-            // A static chain's `|=`, in place: its paths come from `ChainPaths`, which asks no
+            // A static chain's `|=`, in place: its paths come from `ChainWalk`, which asks no
             // identity.
             r#"{"a":"x"} | walk(.) | .a |= r + "y""#,
             &[r#"{"a":"xy"}"#],
@@ -8675,5 +8674,190 @@ fn collected_paths_over_document_and_owned_8358() {
         let owned = over_owned(&full, DOCUMENT);
         let read = over_document(&full, DOCUMENT).expect("reads document");
         assert_eq!(read, owned, "{full}");
+    }
+}
+
+/// #8358: `static_chain` and lazy [`Insn::ChainWalk`] handle mid-chain `.[]`/`.[]?`, nested
+/// fan-outs, per-step optionals, and negative indices without emitting `PathBegin`, setting
+/// `Code::identities`, or pinning iterated containers.
+#[test]
+fn static_chain_walk_skips_identities_and_matches_jq_8358() {
+    const D: &str = "def d($n): if $n <= 0 then . else d($n - 1) end; ";
+    // Programs whose `|=` target is a static linear chain must not track paths or promote
+    // document identities (`code.identities == false`).
+    for (filter, identities) in [
+        (
+            "{users:[{score:1},{score:2}]} | .users[].score |= d(1) + 1 | .users | length",
+            false,
+        ),
+        ("{a:[{b:[{c:1}]}]} | .a[].b[].c |= d(1) + 1", false),
+        ("[{score:1},42,{score:3}] | .[].score? |= d(1) + 1", false),
+        ("{a:42} | .a[]?.b? |= d(1) + 1", false),
+        ("[[{s:1}],[{s:10}]] | .[-1][].s |= d(1) + 1", false),
+        ("[[1,2],[3,4]] | .[][-1] |= d(1) + 1", false),
+        ("41 | . |= d(1) + 1", false),
+        ("41 | .? |= d(1) + 1", false),
+        ("{a:1} | .a?? |= d(1) + 1", false),
+        // `(.a.b)?` is `try (.a.b)`, NOT `.a? | .b?`: it must decline `static_chain` so an error
+        // stops an enclosing iteration instead of skipping one element.
+        ("[{score:1},42,{score:3}] | (.[].score)? |= d(1) + 1", true),
+        // Non-static target keeps tracking and identities.
+        (
+            "{users:[{score:1}]} | (.users[] | select(.score > 0) | .score) |= d(1) + 1",
+            true,
+        ),
+    ] {
+        let full = format!("{D}{filter}");
+        assert_eq!(path_code(&full).2, identities, "{filter}");
+    }
+    #[cfg(feature = "regex")]
+    {
+        let email = format!(
+            r#"{D}{{users:[{{email:"a@example.com"}}]}} | .users[].email |= (sub("@example"; "@d") | d(0)) | .users | length"#
+        );
+        assert!(!path_code(&email).2, "email_sub must not ask identities");
+    }
+
+    // Functional equivalence across arrays, objects, nested fan-outs, empty containers,
+    // deletions, multi-output RHS, negative indices, optionals, and lazy error ordering.
+    for (filter, want) in [
+        (
+            "{users:[{score:1},{score:2}]} | .users[].score |= d(1) + 1",
+            ok(&[r#"{"users":[{"score":2},{"score":3}]}"#]),
+        ),
+        (
+            "{a:[{b:[{c:1},{c:2}]},{b:[]},{b:[{c:3}]}]} | .a[].b[].c |= d(1) + 1",
+            ok(&[r#"{"a":[{"b":[{"c":2},{"c":3}]},{"b":[]},{"b":[{"c":4}]}]}"#]),
+        ),
+        (
+            "{x:{s:1},y:{s:2}} | .[].s |= d(1) + 1",
+            ok(&[r#"{"x":{"s":2},"y":{"s":3}}"#]),
+        ),
+        (
+            "{x:{a:1},y:{},z:{b:2}} | .[].a |= d(1)",
+            ok(&[r#"{"x":{"a":1},"y":{"a":null},"z":{"b":2,"a":null}}"#]),
+        ),
+        (
+            "{x:{},y:{}} | .[][] |= d(1) + 1",
+            ok(&[r#"{"x":{},"y":{}}"#]),
+        ),
+        (
+            "[{score:1},{score:2}] | .[].score |= if . == 1 then empty else d(1) + 1 end",
+            ok(&[r#"[{},{"score":3}]"#]),
+        ),
+        (
+            "[{score:1},{score:2}] | .[].score |= (d(1) + 1, d(1) + 2)",
+            ok(&[r#"[{"score":2},{"score":3}]"#]),
+        ),
+        (
+            "[[{s:1}],[{s:10},{s:20}]] | .[-1][].s |= d(1) + 1",
+            ok(&[r#"[[{"s":1}],[{"s":11},{"s":21}]]"#]),
+        ),
+        (
+            "[[1,2],[3,4]] | .[][-1] |= d(1) + 1",
+            ok(&["[[1,3],[3,5]]"]),
+        ),
+        ("[[1,2],[3,4]] | .[][-1] |= empty", ok(&["[[1],[3]]"])),
+        (
+            "[{score:1},42,{score:3}] | .[].score? |= d(1) + 1",
+            ok(&[r#"[{"score":2},42,{"score":4}]"#]),
+        ),
+        (
+            "[{score:1},42] | .[].score? |= d(1) + 1",
+            ok(&[r#"[{"score":2},42]"#]),
+        ),
+        (
+            "[{b:[1]},{b:[]}] | .[].b[] |= d(1) + 1",
+            ok(&[r#"[{"b":[2]},{"b":[]}]"#]),
+        ),
+        ("[42,[1,2]] | .[][]? |= d(1) + 1", ok(&["[42,[2,3]]"])),
+        (
+            "[{score:1},42,{score:3}] | (.[].score)? |= d(1) + 1",
+            ok(&[r#"[{"score":2},42,{"score":3}]"#]),
+        ),
+        ("{a:42} | .a[]?.b? |= d(1) + 1", ok(&[r#"{"a":42}"#])),
+        ("{a:1} | .[0]? |= d(1) + 1", ok(&[r#"{"a":1}"#])),
+        ("null | .a.b |= d(1) + 1", ok(&[r#"{"a":{"b":1}}"#])),
+        ("41 | . |= d(1) + 1", ok(&["42"])),
+        ("41 | . |= empty", ok(&["null"])),
+        // Lazy error ordering: RHS error on element 0 fires before element 1 (`42`) is indexed.
+        (
+            r#"[{score:1},42] | .[].score |= error("boom")"#,
+            Answer {
+                outputs: Vec::new(),
+                error: Some(String::from("boom")),
+            },
+        ),
+        // Non-optional error on element 1 is raised and catchable by an enclosing `try`.
+        (
+            "[{score:1},42] | .[].score |= d(1) + 1",
+            Answer {
+                outputs: Vec::new(),
+                error: Some(String::from(r#"Cannot index number with string "score""#)),
+            },
+        ),
+        (
+            "[{score:1},42] | try (.[].score |= d(1) + 1) catch .",
+            ok(&[r#""Cannot index number with string \"score\"""#]),
+        ),
+        (
+            "42 | .[] |= d(1)",
+            Answer {
+                outputs: Vec::new(),
+                error: Some(String::from("Cannot iterate over number (42)")),
+            },
+        ),
+        // `ChainWalk` over `shared_value_code` (`del`, `pick`, `=`) with mid-chain `.[]`.
+        (
+            "[{a:1,b:2},{a:3,b:4}] | del(.[].a) | d(0)",
+            ok(&[r#"[{"b":2},{"b":4}]"#]),
+        ),
+        (
+            "[{a:1,b:2},{a:3,b:4}] | pick(.[].a) | d(0)",
+            ok(&[r#"[{"a":1},{"a":3}]"#]),
+        ),
+    ] {
+        let full = format!("{D}{filter}");
+        assert_eq!(machine(&full), want, "{filter}");
+    }
+
+    // Exercise `Del`, `Pick`, and `Assign` over multi-step chains in `shared_value_code` directly.
+    #[cfg(feature = "std")]
+    for (stage, input, expected) in [
+        (
+            "del(.[].a)",
+            r#"[{"a":1,"b":2},{"a":3,"b":4}]"#,
+            r#"[{"b":2},{"b":4}]"#,
+        ),
+        (
+            "del(.[].a, .[].c)",
+            r#"[{"a":1,"b":2,"c":3},{"a":4,"b":5,"c":6}]"#,
+            r#"[{"b":2},{"b":5}]"#,
+        ),
+        (
+            "pick(.[].a)",
+            r#"[{"a":1,"b":2},{"a":3,"b":4}]"#,
+            r#"[{"a":1},{"a":3}]"#,
+        ),
+        (
+            ".users[].score = 99",
+            r#"{"users":[{"score":1},{"score":2}]}"#,
+            r#"{"users":[{"score":99},{"score":99}]}"#,
+        ),
+    ] {
+        let expr = crate::jq::parse(stage).expect("parses");
+        let code = super::super::shared_value_code(&expr).expect("accepted as shared value code");
+        let index = crate::json::JsonIndex::build(input.as_bytes());
+        let val = crate::jq::eval::to_owned::<crate::jq::eval::JqSemantics, _>(
+            &index.root(input.as_bytes()).value(),
+        )
+        .expect("doc");
+        let mut out = Vec::new();
+        let ctrl = super::super::run_shared_value(&code, val, &mut |v| {
+            out.push(v.to_json_jq_preserve());
+            true
+        });
+        assert!(ctrl.is_none(), "{stage}");
+        assert_eq!(out, vec![expected], "{stage}");
     }
 }
