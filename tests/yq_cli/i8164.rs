@@ -536,27 +536,27 @@ const OVER_NODES: &[(&str, &str, &str)] = &[
         ONE_D,
         "2\n",
     ),
-    // yq: `c: 1 # x` / `d: x` / `c: 2 # x` / `d: y`, one document.
+    // yq: `c: 1 # x` / `d: x` / `c: 2 # x` / `d: y`, one document: no `---` between the results since #8506.
     (
         ".a[] | .c line_comment = (.d // error(\"x\"))",
         EVERY_D,
-        "c: 1\nd: x\n---\nc: 2\nd: y\n",
+        "c: 1\nd: x\nc: 2\nd: y\n",
     ),
     // yq raises `x` and keeps the file, here and in the next two rows.
     (
         ".a[] | .c line_comment = (.d // error(\"x\"))",
         ONE_D,
-        "c: 1\n---\nc: 2\nd: y\n",
+        "c: 1\nc: 2\nd: y\n",
     ),
     (
         ".a[] | .c line_comment = error(\"x\")",
         ONE_D,
-        "c: 1\n---\nc: 2\nd: y\n",
+        "c: 1\nc: 2\nd: y\n",
     ),
     (
         ".a[] | .c line_comment = (.d // error(\"x\")) | .d line_comment = (.c // error(\"y\"))",
         ONE_D,
-        "c: 1\nd: null\n---\nc: 2\nd: y\n",
+        "c: 1\nd: null\nc: 2\nd: y\n",
     ),
     // yq: `c: 2 # y` / `d: y`.
     (
@@ -568,13 +568,13 @@ const OVER_NODES: &[(&str, &str, &str)] = &[
     (
         ".a[] | .c line_comment = (.d // error(\"x\")) | (.c, .d)",
         EVERY_D,
-        "1\n---\n2\n---\nx\n---\ny\n",
+        "1\n2\nx\ny\n",
     ),
     // yq: `- 1 # x` / `- 2 # x`.
     (
         ".a[] | .c line_comment = (.d // error(\"x\")) | [.c]",
         EVERY_D,
-        "- 1\n---\n- 2\n",
+        "- 1\n- 2\n",
     ),
 ];
 

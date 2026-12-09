@@ -286,7 +286,8 @@ fn an_in_place_write_over_an_empty_list_keeps_the_file_8180() -> Result<()> {
 
 /// Over a list that has nodes a write behind stages that keep the list empty runs per node, as it
 /// did before #8180, under `--eval-all` (the walk now owns the pipe from the first of those
-/// stages): these answer as main does. yq prints `2` / `3` with no `---` for the first and
+/// stages): these answer as main does. yq prints `2` / `3` with no `---` for the first (so does this
+/// binary since #8506) and
 /// `b: 3 # 3` for the second (#4380: a write over nodes is not applied under `--eval-all`).
 #[test]
 fn a_write_behind_such_stages_over_nodes_answers_as_before_8180() -> Result<()> {
@@ -294,7 +295,7 @@ fn a_write_behind_such_stages_over_nodes_answers_as_before_8180() -> Result<()> 
     for (filter, expected) in [
         (
             ".z[] | .b |= . + 1 | .b line_comment = (.b // error(\"x\")) | .b",
-            "2\n---\n3\n",
+            "2\n3\n",
         ),
         (
             ".z[] | select(.b == 2) | .b |= . + 1 | .b line_comment = (.b // error(\"x\"))",
