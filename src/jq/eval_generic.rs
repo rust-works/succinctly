@@ -47914,9 +47914,11 @@ fn transpose_of_document<S: EvalSemantics, V: DocumentValue>(
             return Some(GenericResult::Owned(transposed));
         }
     }
+    // STYLE-0012: `to_owned_with_cursor` raises only unsuppressible materialization/decode
+    // errors, so `optional` never suppresses them here (routing through `suppresses` would be
+    // dead code).
     let owned = match to_owned_with_cursor::<V, S>(value, cursor.copied()) {
         Ok(v) => v,
-        Err(e) if suppresses(&e, optional) => return Some(GenericResult::None),
         Err(e) => return Some(GenericResult::Error(e)),
     };
     Some(match crate::jq::eval::transpose_into_owned::<S>(owned) {
@@ -58874,6 +58876,35 @@ mod tests {
         assert!(matches!(result, GenericResult::Error(_)), "{result:?}");
         let result = eval_on_owned::<JqSemantics, V<'_>>(&raising, array, true, Reentry::REBUILT);
         assert!(matches!(result, GenericResult::None), "{result:?}");
+    }
+
+    #[test]
+    fn eval_on_owned_transpose_handles_ok_and_errors_8362() {
+        type V<'a> = crate::json::StandardJson<'a, Vec<u64>>;
+        let transpose = crate::jq::parse("transpose").unwrap();
+        let matrix = OwnedValue::array_from(vec![
+            OwnedValue::array_from(vec![OwnedValue::Int(1), OwnedValue::Int(2)]),
+            OwnedValue::array_from(vec![OwnedValue::Int(3)]),
+        ]);
+        let ok = eval_on_owned::<JqSemantics, V<'_>>(&transpose, matrix, false, Reentry::REBUILT);
+        assert!(
+            matches!(ok, GenericResult::Owned(ref v) if v.to_json() == "[[1,3],[2,null]]"),
+            "{ok:?}"
+        );
+        let bad_row = OwnedValue::array_from(vec![
+            OwnedValue::array_from(vec![OwnedValue::Int(1)]),
+            OwnedValue::String("ab".into()),
+        ]);
+        let err = eval_on_owned::<JqSemantics, V<'_>>(
+            &transpose,
+            bad_row.clone(),
+            false,
+            Reentry::REBUILT,
+        );
+        assert!(matches!(err, GenericResult::Error(_)), "{err:?}");
+        let suppressed =
+            eval_on_owned::<JqSemantics, V<'_>>(&transpose, bad_row, true, Reentry::REBUILT);
+        assert!(matches!(suppressed, GenericResult::None), "{suppressed:?}");
     }
 
     fn round_trips_unchanged<S: EvalSemantics>(value: &OwnedValue) -> bool {

@@ -212,6 +212,21 @@ const PARITY_ROWS: &[(&str, &str, &str, &str, i32)] = &[
         "",
         0,
     ),
+    (r#"[[1],"ab"] | transpose?"#, "null", "", "", 0),
+    (
+        r#"[[1],"ab"] | transpose"#,
+        "null",
+        "",
+        "jq: error (at <stdin>:0): Cannot index string with number\n",
+        5,
+    ),
+    (
+        "[null,[1,2]] | transpose",
+        "null",
+        "[[null,1],[null,2]]\n",
+        "",
+        0,
+    ),
 ];
 
 #[test]
@@ -272,7 +287,13 @@ fn streaming_transpose_malformed_and_ragged_refusal_8362() -> Result<()> {
     let empties = vec!["[]"; 2000].join(",");
     let wide_first = format!("[[{zeros}],{empties}]");
     let wide_last = format!("[{empties},[{zeros}]]");
-    for ragged in [&wide_first, &wide_last] {
+    // Boundary case: row 0 + 1023 empty rows sits at TRANSPOSE_FREE_CELLS (1024 * 1024), and the
+    // final full-width row crosses the cap (1024 * 1025 > 1_048_576 while 16 * (2048 + 1025) is
+    // far smaller) without adding a column or padding a short row.
+    let zeros_1024 = vec!["0"; 1024].join(",");
+    let empties_1023 = vec!["[]"; 1023].join(",");
+    let full_width_cross = format!("[[{zeros_1024}],{empties_1023},[{zeros_1024}]]");
+    for ragged in [&wide_first, &wide_last, &full_width_cross] {
         for prog in [
             "transpose | length",
             "transpose?",
@@ -283,6 +304,14 @@ fn streaming_transpose_malformed_and_ragged_refusal_8362() -> Result<()> {
             assert!(
                 err.contains("transpose: maximum output size exceeded"),
                 "shipped stdin {prog}: {err:?}"
+            );
+
+            let with_def = format!("{DEF}{prog}");
+            let (out, err, code) = run_jq_full(&["-c", &with_def], Some(ragged))?;
+            assert_eq!(code, 5, "machine stdin {prog}: out={out:?} err={err:?}");
+            assert!(
+                err.contains("transpose: maximum output size exceeded"),
+                "machine stdin {prog}: {err:?}"
             );
 
             let ((out, err, code), _) = run_file(prog, ragged, false)?;

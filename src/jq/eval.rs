@@ -118931,6 +118931,9 @@ pub(crate) fn transpose_owned<S: EvalSemantics>(
 pub(crate) fn transpose_into_owned<S: EvalSemantics>(
     input: OwnedValue,
 ) -> Result<OwnedValue, EvalError> {
+    if !matches!(&input, OwnedValue::Array(arr) if !arr.is_shared()) {
+        return transpose_owned::<S>(&input);
+    }
     let width = {
         let (rows, iterates) = transpose_rows::<S>(&input)?;
         if !iterates {
@@ -118939,11 +118942,9 @@ pub(crate) fn transpose_into_owned<S: EvalSemantics>(
         validate_transpose_rows(&rows)?
     };
     let OwnedValue::Array(arr) = input else {
-        return transpose_owned::<S>(&input);
+        // patchcov: coverage tolerate-line reason="unreachable: guard above matched uniquely owned OwnedValue::Array"
+        unreachable!("guard above matched OwnedValue::Array")
     };
-    if arr.is_shared() {
-        return transpose_owned::<S>(&OwnedValue::Array(arr));
-    }
     let rows = arr.into_vec();
     let row_count = rows.len();
     let mut columns: Vec<Vec<OwnedValue>> = vec_with_capacity(width);

@@ -708,10 +708,10 @@ impl<'a> Reader<'a> {
                 _ => return None,
             }
             row_count = next_row_count;
+            if transpose_exceeds_cap(columns.len(), row_count, held) {
+                return None;
+            }
             if col_idx < columns.len() {
-                if transpose_exceeds_cap(columns.len(), row_count, held) {
-                    return None;
-                }
                 for col in &mut columns[col_idx..] {
                     col.push(OwnedValue::Null);
                 }
@@ -1368,6 +1368,12 @@ mod tests {
         let empties = alloc::vec!["[]"; 2000].join(",");
         let ragged_long_first = alloc::format!("[[{zeros}],{empties}]");
         let ragged_empty_first = alloc::format!("[{empties},[{zeros}]]");
+        // Crosses TRANSPOSE_FREE_CELLS (1024 * 1024 = 1_048_576) on an exact full-width final row
+        // (1024 * 1025 = 1_049_600 > 1_048_576 while 16 * (2048 + 1025) = 49_168).
+        let zeros_1024 = alloc::vec!["0"; 1024].join(",");
+        let empties_1023 = alloc::vec!["[]"; 1023].join(",");
+        let ragged_full_width_cross =
+            alloc::format!("[[{zeros_1024}],{empties_1023},[{zeros_1024}]]");
         for text in [
             "null",
             "5",
@@ -1378,6 +1384,7 @@ mod tests {
             "[[1],true]",
             r#"[[1],"ab"]"#,
             r#"[{"a":1},[2]]"#,
+            "[[1 2]]",
             "[[1,,2]]",
             "[[1,2,]]",
             "[[1,2],]",
@@ -1388,6 +1395,7 @@ mod tests {
             &deep,
             &ragged_long_first,
             &ragged_empty_first,
+            &ragged_full_width_cross,
         ] {
             check(text, false);
         }
