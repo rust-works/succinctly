@@ -365,6 +365,13 @@ pub trait DocumentCursor: Sized + Copy + Clone {
         None
     }
 
+    /// jq mode's transposed [`OwnedValue`] of the array this cursor stands on, streamed straight
+    /// into column vectors in one pass over plain RFC 8259 JSON, or `None` for the caller's
+    /// general route to decide (#8362).
+    fn plain_transpose_jq(&self) -> Option<OwnedValue> {
+        None
+    }
+
     /// Whether one scan of this node's text certifies it well formed, so that
     /// [`validate_cursor`](super::eval_generic::validate_cursor) started `depth` levels down would
     /// accept it (#6199, #3909): no malformed member or delimiter, no scalar that fails to decode,
