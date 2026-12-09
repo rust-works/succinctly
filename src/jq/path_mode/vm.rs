@@ -3766,6 +3766,18 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 None => return Ok(Flow::Next(*t)),
             },
             Insn::SetSlot(s, b) => set_slot_val(self.slot(0, *s), V::owned(OwnedValue::Bool(*b))),
+            Insn::Count(s) => {
+                self.data.drop_top();
+                let slot = self.slot(0, *s);
+                let n = match &*slot {
+                    Slot::Val(v) => match v.as_owned() {
+                        Some(OwnedValue::Int(n)) => *n,
+                        _ => 0,
+                    },
+                    _ => 0,
+                };
+                set_slot_val(slot, V::owned(OwnedValue::Int(n.saturating_add(1))));
+            }
             Insn::Backtrack => return Ok(Flow::Back),
             Insn::TryBegin(h) => {
                 let handler = h.map_or(Handler::None, Handler::Code);

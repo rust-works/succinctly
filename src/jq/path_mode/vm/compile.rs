@@ -25,6 +25,7 @@
 //! The compiler is also the router's decliner: a program it returns `Err` for runs on the
 //! shipped routes, so what the machine runs has one definition.
 
+use super::super::super::eval::expr_is_inert;
 use super::super::super::expr::{AssignOp, ObjectEntry};
 use super::super::*;
 use super::rules::Rules;
@@ -150,6 +151,9 @@ pub(super) enum Insn {
     Append(u16),
     /// `[x] -> [array]`, moving the accumulator out.
     LoadAcc(u16),
+    /// `[v] -> []`, one more in the count the local slot holds, an integer (`map(f) | length`
+    /// as a fold, #8377).
+    Count(u16),
     /// `[r, l] -> [l op r]`.
     Bin(ArithOp),
     /// `[r, l] -> [l op r]`.
@@ -289,6 +293,7 @@ impl Insn {
             | Self::NewAcc(_)
             | Self::Append(_)
             | Self::LoadAcc(_)
+            | Self::Count(_)
             | Self::Index
             | Self::IndexK(_)
             | Self::Insert
@@ -348,6 +353,7 @@ pub(super) fn insn_name(insn: &Insn) -> &'static str {
         Insn::NewAcc(_) => "NewAcc",
         Insn::Append(_) => "Append",
         Insn::LoadAcc(_) => "LoadAcc",
+        Insn::Count(_) => "Count",
         Insn::Bin(_) => "Bin",
         Insn::Cmp(_) => "Cmp",
         Insn::BinK(..) => "BinK",
@@ -494,6 +500,16 @@ pub(super) struct LeafCode {
     /// `path(..)` bodies cost 2.3x the shipped route's instructions (and set [`Code::identities`])
     /// and a native leaf would build every path before the first was used (`first(paths)`).
     pub walks: Option<WalkPaths>,
+}
+
+/// What the stage after a `map(f)` keeps of the array, when it is one the machine folds without
+/// building it ([`Compiler::map_fold`], #8377): its length, its first element (`first`, `.[0]`)
+/// or its last (`last`, `.[-1]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MapFold {
+    Count,
+    First,
+    Last,
 }
 
 /// Which paths a walking leaf yields ([`LeafCode::walks`], #8357, #8533).
@@ -3397,6 +3413,19 @@ impl<'e> Compiler<'_, 'e> {
                 while i < stages.len() {
                     let s = &stages[i];
                     if i < last {
+                        if let Some((f, fold)) = self.map_fold(s, &stages[i + 1..]) {
+                            self.map_fold_code(f, fold)?;
+                            // Neither stage went through `expr_here`, whose end drops what a
+                            // last read in it leaves dead (`$x` in `map(. + $x[0])`).
+                            self.kills_after(s);
+                            self.kills_after(&stages[i + 1]);
+                            self.settle_bounded(s);
+                            if i + 1 < last {
+                                self.settle_bounded(&stages[i + 1]);
+                            }
+                            i += 2;
+                            continue;
+                        }
                         let len = self.chain_len(s, &stages[i + 1..]);
                         if len > 0 {
                             let chain = &stages[i..i + 1 + len];
@@ -3404,6 +3433,11 @@ impl<'e> Compiler<'_, 'e> {
                                 self.lazy_chain_leaf(chain)?;
                             } else {
                                 self.leaf_code_over(Expr::pipe(chain.to_vec()), &[], true)?;
+                            }
+                            // The chain is one leaf built from copies of its stages, none of which
+                            // went through `expr_here` (#8580).
+                            for stage in chain {
+                                self.kills_within(stage);
                             }
                             i += 1 + len;
                             continue;
@@ -3531,7 +3565,11 @@ impl<'e> Compiler<'_, 'e> {
                 Expr::Iterate => {
                     self.emit(Insn::Each(true));
                 }
-                _ if is_leaf(e, self.rule()) => self.leaf(e)?,
+                _ if is_leaf(e, self.rule()) => {
+                    self.leaf(e)?;
+                    // The operand's own nodes ran in the leaf, not through `expr_here` (#8580).
+                    self.kills_within(inner);
+                }
                 // `gen_index_opt`: only the get's own error is dropped.
                 Expr::IndexExpr { target, key } if constructs(e, self.rule()) => {
                     self.index_expr(target, key, true)?;
@@ -4263,12 +4301,39 @@ impl<'e> Compiler<'_, 'e> {
             }
             _ => self.leaf(e)?,
         }
+        self.kills_after(e);
+        Ok(())
+    }
+
+    /// Drop the variables whose last read is in `e` ([`LastUse`]), now that `e`'s code has run:
+    /// at the end of [`Self::expr_here`], and after any node compiled without it (the
+    /// [`Self::map_fold`] pair, #8377).
+    fn kills_after(&mut self, e: &Expr) {
         if let Some(slots) = self.kills.get(&(e as *const Expr as usize)) {
             for s in slots.clone() {
                 self.emit(Insn::Kill(s));
             }
         }
-        Ok(())
+    }
+
+    /// [`Self::kills_after`] for `e` and every node inside it, after `e` ran as one leaf
+    /// (#8580): [`LastUse`] walks into a pipe's stages and an `Optional`'s operand, so it may have
+    /// put a variable's death on a node inside a leaf, which no `expr_here` reaches. Every read in
+    /// the leaf is done when it ends, and a leaf is call-free, so the only slots killed are those
+    /// of variables bound outside it.
+    fn kills_within(&mut self, e: &Expr) {
+        let mut nodes = Vec::new();
+        any_subexpr(e, &mut |n| {
+            nodes.push(n as *const Expr as usize);
+            false
+        });
+        for at in nodes {
+            if let Some(slots) = self.kills.get(&at) {
+                for s in slots.clone() {
+                    self.emit(Insn::Kill(s));
+                }
+            }
+        }
     }
 
     /// In a staged mode ([`Compiler::staged`]): whether `e` is one leaf on the shipped
@@ -4409,16 +4474,19 @@ impl<'e> Compiler<'_, 'e> {
     /// or mapped sequence over a document node, which the machine would materialize whole at the
     /// leaf boundary (or collect eagerly via `_sp_map`), where the shipped evaluator keeps the
     /// sequence lazy so the stages after it read only what they use (`sort_by(.age) | .[0].id`,
-    /// `reverse | length`, `[.[]] | length`, `map(. + 1) | length`, `map(. + 1) | .[0]`), as the
+    /// `reverse | length`, `[.[]] | length`, `map(. + 1) | .[:5]`, `map(.) | .[0]`), as the
     /// shipped route runs them ([`over_node`]). `sort_by` and `group_by` join only the whole tail
     /// of the pipe (otherwise their keys run as one leaf and the helper as an [`Insn::Hook`]);
     /// `reverse` joins the longest prefix whose stages are also one leaf ([`is_leaf`]), so every
     /// fused `reverse` chain has a [`SortLeaf`] over an owned array; and `[...]` / `map(f)` join
     /// the longest prefix whose lowered stages ([`lower_for_owned`]) are one leaf, so over an
     /// owned value `Interp::eval` runs the chain directly without the re-index bridge. Each stage
-    /// answers at most once, so running the chain to its end first changes nothing. The stages
-    /// after `head` are not compiled on their own, so a variable whose last read is in them is not
-    /// dropped early ([`LastUse`]): it is held until its scope ends.
+    /// answers at most once, so running the chain to its end first changes nothing. A `map` chain
+    /// ends before a `first` or `.[0]` that would pull one element of a sequence whose `map`
+    /// stages can raise or have an effect: jq builds the array first, so it runs every element
+    /// (#8582; [`Self::map_fold`] runs `map(f) | first` as jq does). The stages are compiled as
+    /// one leaf, so the deaths [`LastUse`] put inside them are emitted after it
+    /// ([`Self::kills_within`], #8580).
     fn chain_len(&self, head: &Expr, rest: &[Expr]) -> usize {
         if self.staged {
             return 0;
@@ -4441,9 +4509,38 @@ impl<'e> Compiler<'_, 'e> {
             }
             _ if self.lazy_chain_head(head) => {
                 let rule = self.rule();
+                // Whether the sequence the stages so far leave holds a `map` stage that can raise
+                // or have an effect (`LazySeq::fusing_is_observable`'s rule, #7565): then a
+                // stage that pulls one element and stops (`first`, `.[0]`,
+                // `fold_lazy_seq_stage`'s pull-one arm, #725) would skip the later elements' `f`,
+                // where jq builds the whole array first (#8582). The chain ends before it.
+                let mut observable = match strip(head) {
+                    Expr::Builtin(Builtin::Map(f)) => !expr_is_inert(f, false),
+                    _ => false,
+                };
                 rest.iter()
                     .take_while(|stage| {
-                        self.chain_stage(stage) && is_leaf(&lower_for_owned(stage), rule)
+                        if !(self.chain_stage(stage) && is_leaf(&lower_for_owned(stage), rule)) {
+                            return false;
+                        }
+                        match strip(stage) {
+                            Expr::Builtin(Builtin::Map(g)) => {
+                                observable |= !expr_is_inert(g, false);
+                                true
+                            }
+                            Expr::Builtin(Builtin::First) | Expr::Index { idx: 0, key: None } => {
+                                !observable
+                            }
+                            // Any other stage reads the whole sequence (`length`, `.[k]`, `last`,
+                            // a slice) or what it was materialized into, so what follows it reads
+                            // no `map` stage; one that holds a `map` itself is not read here.
+                            other => {
+                                observable = false;
+                                !any_subexpr(other, &mut |n| {
+                                    matches!(n, Expr::Builtin(Builtin::Map(_)))
+                                })
+                            }
+                        }
                     })
                     .count()
             }
@@ -4502,6 +4599,93 @@ impl<'e> Compiler<'_, 'e> {
         leaf.lazy_chain = true;
         leaf.owned_expr = owned_expr;
         self.owned_top = last_outputs_value;
+        Ok(())
+    }
+
+    /// `map(f)` over a node of the document followed by `length`, `first`/`.[0]` or `last`/`.[-1]`
+    /// (#8377): `f` and the stage after it, when the machine runs the pair as a fold over
+    /// `.[] | f` that keeps only what the stage reads of the array ([`Self::map_fold_code`]).
+    /// jq builds the array (`[.[] | f]`) and then reads it, and those stages neither raise nor
+    /// have an effect over an array, so running `f` on every element in order and keeping a count
+    /// or one output answers what jq answers, with every effect and error of `f` in jq's order:
+    /// unlike the shipped route's lazy `first` (#725), no element is skipped. Not over a value
+    /// ([`Self::owned_top`]), where `map` is one leaf when its `[.[] | f]` is one (#8352) and
+    /// otherwise still builds the array through the prelude's body (`map(d(0)) | length` after
+    /// `[range(n)]`, #8571); not where the register tracks a path or a `?//` pattern stores, not
+    /// in yq mode, and not in a program with an extension. `map(f) | first` with an inert `f`
+    /// ([`expr_is_inert`]) is left to the lazy chain, which reads one element (#8408): nothing
+    /// the others would do is observable. The fold runs before [`Self::chain_len`] sees the pair
+    /// (#8582), so a `first` after an `f` that can raise never takes the lazy route.
+    fn map_fold(&self, head: &'e Expr, rest: &[Expr]) -> Option<(&'e Expr, MapFold)> {
+        if self.staged
+            || self.tracks
+            || self.shared
+            || self.undo
+            || self.extensions
+            || self.owned_top
+        {
+            return None;
+        }
+        let Expr::Builtin(Builtin::Map(f)) = head else {
+            return None;
+        };
+        let fold = match strip(rest.first()?) {
+            Expr::Builtin(Builtin::Length) => MapFold::Count,
+            Expr::Builtin(Builtin::First) | Expr::Index { idx: 0, key: None } => MapFold::First,
+            Expr::Builtin(Builtin::Last) | Expr::Index { idx: -1, key: None } => MapFold::Last,
+            _ => return None,
+        };
+        // An `f` that can neither raise nor have an effect: skipping the elements after the
+        // first is unobservable, and the lazy chain ([`Self::chain_len`], #8408) reads one.
+        if fold == MapFold::First && expr_is_inert(f, false) && self.chain_len(head, rest) > 0 {
+            return None;
+        }
+        Some((f, fold))
+    }
+
+    /// The fold [`Self::map_fold`] chose: `gen_collect`'s loop over `.[] | f` (a fork point,
+    /// `Each`, `f` inline), each output counted ([`Insn::Count`]) or kept in a slot rather than
+    /// appended to an accumulator, the slot's value the answer: `[in] -> [out]`.
+    fn map_fold_code(&mut self, f: &'e Expr, fold: MapFold) -> C {
+        let acc = self.slot()?;
+        let init = self.konst(match fold {
+            MapFold::Count => OwnedValue::Int(0),
+            MapFold::First | MapFold::Last => OwnedValue::Null,
+        });
+        self.emit(Insn::Dup);
+        self.emit(Insn::Const(init));
+        self.emit(Insn::Store(acc));
+        let found = match fold {
+            MapFold::First => {
+                let s = self.slot()?;
+                self.emit(Insn::SetSlot(s, false));
+                Some(s)
+            }
+            MapFold::Count | MapFold::Last => None,
+        };
+        let done = self.emit(Insn::Fork(0));
+        self.emit(Insn::Each(false));
+        self.expr(f)?;
+        match (fold, found) {
+            (MapFold::Count, _) => {
+                self.emit(Insn::Count(acc));
+            }
+            (MapFold::First, Some(found)) => {
+                let kept = self.emit(Insn::JumpIfSet(found, 0));
+                self.emit(Insn::Store(acc));
+                self.emit(Insn::SetSlot(found, true));
+                self.emit(Insn::Backtrack);
+                self.patch(kept);
+                self.emit(Insn::Pop);
+            }
+            _ => {
+                self.emit(Insn::Store(acc));
+            }
+        }
+        self.emit(Insn::Backtrack);
+        self.code.collects.push(self.here());
+        self.patch(done);
+        self.emit(Insn::LoadMove(0, acc));
         Ok(())
     }
 
