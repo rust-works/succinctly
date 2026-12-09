@@ -55810,6 +55810,13 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
             (S::TAG == EvalTag::Yq)
                 .then(|| owned_identity_live_node(&id, node_getter_meta_bit(builtin)))
                 .flatten()
+                // `alias` answers the node's `Value` (#8560): a value a stage rebuilt
+                // (`.a + 1 | alias` is `"6"`) is read from the value, and only an alias node keeps
+                // its name there (`.b + 1 | alias` over `b: *x` is `"x"`). The anchor and the other
+                // getters keep the node's own answer.
+                .filter(|node| {
+                    !matches!(builtin, Builtin::Alias) || id.exact || node.alias().is_some()
+                })
         };
         if let Some(c) = owned_identity_live_key_node(&id).or_else(kept_node) {
             let outputs = eval_builtin::<S, V>(builtin, c.value(), optional, Some(c));
