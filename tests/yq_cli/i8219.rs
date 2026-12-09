@@ -313,7 +313,7 @@ fn eval_all_keeps_the_match_8219() -> Result<()> {
             &["ea", "-e", ".a[0:], .b", "f.yaml"],
             &[("f.yaml", "a: !foo ~\nb: ~\n")],
             0,
-            "[]\n---\nnull\n",
+            "[]\nnull\n",
         ),
         (
             &["ea", "-o=csv", "-e", ".a[:0]", "f.yaml"],

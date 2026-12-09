@@ -536,11 +536,11 @@ const OVER_NODES: &[(&str, &str, &str)] = &[
         ONE_D,
         "2\n",
     ),
-    // yq: `c: 1 # x` / `d: x` / `c: 2 # x` / `d: y`, one document.
+    // yq: `c: 1 # x` / `d: x` / `c: 2 # x` / `d: y`, one document: no `---` between the results since #8506.
     (
         ".a[] | .c line_comment = (.d // error(\"x\"))",
         EVERY_D,
-        "c: 1\nd: x\n---\nc: 2\nd: y\n",
+        "c: 1\nd: x\nc: 2\nd: y\n",
     ),
     // yq raises `x` and keeps the file, here and in the next two rows.
     (
