@@ -1112,7 +1112,7 @@ mod tests {
             ("[[1,2],[3,4]]", "[[1,3],[2,4]]"),
             ("[[1],[2,3],[]]", "[[1,2,null],[null,3,null]]"),
             ("[null,[1,2],null]", "[[null,1,null],[null,2,null]]"),
-            (" [ [ 1.000 , 1e1000 ] ,\n [ \"a\\u00e9\" , {\"k\":[1]} ] ] ", "[[1.000,\"a\u00e9\"],[1e1000,{\"k\":[1]}]]"),
+            (" [ [ 1.000 , 1e1000 ] ,\n [ \"a\\u00e9\" , {\"k\":[1]} ] ] ", "[[1.000,\"aé\"],[1e1000,{\"k\":[1]}]]"),
         ] {
             let (value, nodes) = transpose_plain_at(text.as_bytes(), text.find('[').unwrap())
                 .unwrap_or_else(|| panic!("declined {text:?}"));
