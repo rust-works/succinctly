@@ -2010,6 +2010,33 @@ fn native_path(b: &Builtin, collected: bool) -> bool {
 /// under a `[...]`, or in a `reduce`'s source or update, inside the leaf. There every output is
 /// taken, so running the subtree to its end on `Interp::eval` is the work jq does, where
 /// buffering the outputs of `first(range(1e9))` would not be.
+/// Where `stages`, run after `head` as one sequence by the shipped evaluator, would let a `first`
+/// or `.[0]` pull one element after a `map` stage (`head` included) that can raise or have an
+/// effect ([`expr_is_inert`], #7565's rule), skipping the later elements' `f` where jq builds the
+/// whole array first (#8582): that stage's index. A stage that reads the whole sequence
+/// (`length`, `.[k]`, a slice) clears the state, and a stage holding such a `map` inside it
+/// counts as one. A chain ([`Compiler::chain_len`]) ends before it.
+fn observable_pull(head: &Expr, stages: &[Expr]) -> Option<usize> {
+    let observable_map =
+        |n: &Expr| matches!(n, Expr::Builtin(Builtin::Map(g)) if !expr_is_inert(g, false));
+    let mut observable = observable_map(strip(head));
+    for (at, stage) in stages.iter().enumerate() {
+        match strip(stage) {
+            Expr::Builtin(Builtin::Map(g)) => observable |= !expr_is_inert(g, false),
+            Expr::Builtin(Builtin::First) | Expr::Index { idx: 0, key: None } if observable => {
+                return Some(at);
+            }
+            other => {
+                if any_subexpr(other, &mut |n| observable_map(n)) {
+                    return Some(at);
+                }
+                observable = false;
+            }
+        }
+    }
+    None
+}
+
 fn is_leaf(e: &Expr, rule: Rule) -> bool {
     if blocked_in_leaf(e, false, rule) {
         return false;
@@ -4484,8 +4511,9 @@ impl<'e> Compiler<'_, 'e> {
     /// answers at most once, so running the chain to its end first changes nothing. A `map` chain
     /// ends before a `first` or `.[0]` that would pull one element of a sequence whose `map`
     /// stages can raise or have an effect: jq builds the array first, so it runs every element
-    /// (#8582; [`Self::map_fold`] runs `map(f) | first` as jq does). The stages are compiled as
-    /// one leaf, so the deaths [`LastUse`] put inside them are emitted after it
+    /// (#8582; [`Self::map_fold`] runs `map(f) | first` as jq does). A `sort_by` tail that would
+    /// do so is not joined at all ([`observable_pull`]). The stages are compiled
+    /// as one leaf, so the deaths [`LastUse`] put inside them are emitted after it
     /// ([`Self::kills_within`], #8580).
     fn chain_len(&self, head: &Expr, rest: &[Expr]) -> usize {
         if self.staged {
@@ -4495,7 +4523,12 @@ impl<'e> Compiler<'_, 'e> {
             Expr::Builtin(b @ (Builtin::SortBy(_) | Builtin::GroupBy(_)))
                 if self.native_builtin(b) =>
             {
-                if rest.iter().all(|stage| self.chain_stage(stage)) {
+                // A `sort_by` leaf hands its sorted array to the shipped evaluator, whose `map`
+                // is lazy: the same rule as a `map` chain's below (#8582). `group_by`'s stages
+                // read groups it built eagerly.
+                if rest.iter().all(|stage| self.chain_stage(stage))
+                    && !(matches!(b, Builtin::SortBy(_)) && observable_pull(head, rest).is_some())
+                {
                     rest.len()
                 } else {
                     0
@@ -4509,40 +4542,21 @@ impl<'e> Compiler<'_, 'e> {
             }
             _ if self.lazy_chain_head(head) => {
                 let rule = self.rule();
-                // Whether the sequence the stages so far leave holds a `map` stage that can raise
-                // or have an effect (`LazySeq::fusing_is_observable`'s rule, #7565): then a
-                // stage that pulls one element and stops (`first`, `.[0]`,
-                // `fold_lazy_seq_stage`'s pull-one arm, #725) would skip the later elements' `f`,
-                // where jq builds the whole array first (#8582). The chain ends before it.
-                let mut observable = match strip(head) {
-                    Expr::Builtin(Builtin::Map(f)) => !expr_is_inert(f, false),
-                    _ => false,
-                };
-                rest.iter()
+                // A stage that holds a `map` of its own is not read here; one that would pull
+                // one element past a `map` that can raise or have an effect ends the chain
+                // ([`observable_pull`], #8582).
+                let joins = rest
+                    .iter()
                     .take_while(|stage| {
-                        if !(self.chain_stage(stage) && is_leaf(&lower_for_owned(stage), rule)) {
-                            return false;
-                        }
-                        match strip(stage) {
-                            Expr::Builtin(Builtin::Map(g)) => {
-                                observable |= !expr_is_inert(g, false);
-                                true
-                            }
-                            Expr::Builtin(Builtin::First) | Expr::Index { idx: 0, key: None } => {
-                                !observable
-                            }
-                            // Any other stage reads the whole sequence (`length`, `.[k]`, `last`,
-                            // a slice) or what it was materialized into, so what follows it reads
-                            // no `map` stage; one that holds a `map` itself is not read here.
-                            other => {
-                                observable = false;
-                                !any_subexpr(other, &mut |n| {
+                        self.chain_stage(stage)
+                            && is_leaf(&lower_for_owned(stage), rule)
+                            && (matches!(strip(stage), Expr::Builtin(Builtin::Map(_)))
+                                || !any_subexpr(stage, &mut |n| {
                                     matches!(n, Expr::Builtin(Builtin::Map(_)))
-                                })
-                            }
-                        }
+                                }))
                     })
-                    .count()
+                    .count();
+                observable_pull(head, rest).map_or(joins, |at| joins.min(at))
             }
             _ => 0,
         }

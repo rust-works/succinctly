@@ -6871,6 +6871,72 @@ fn map_then_length_first_or_last_is_a_fold_8582() {
         })
     });
     assert!(sort_chain, "sort_by(f) | .[0] | . + 1 is one leaf");
+    // A `sort_by` tail is joined only when no `first` or `.[0]` in it would pull one element past
+    // a `map` that can raise or have an effect (#8582): the leaf's sorted array reaches the
+    // shipped evaluator, whose `map` is lazy. `group_by`'s stages read groups built eagerly.
+    let sort_joined = |filter: &str| {
+        with_prelude(|prelude| {
+            let it = Interp::new(prelude);
+            let code = compile::compile(&it, &program(&format!("{F}{filter}"))).expect("compiles");
+            code.leaves.iter().any(|leaf| {
+                matches!(&leaf.expr, Expr::Pipe(stages)
+                    if matches!(stages.first(),
+                        Some(Expr::Builtin(Builtin::SortBy(_) | Builtin::GroupBy(_)))))
+            })
+        })
+    };
+    for (filter, joined, want) in [
+        (
+            r#"[2,1,"x"] | sort_by(.) | map(. + 1) | first"#,
+            false,
+            None,
+        ),
+        (r#"[2,1,"x"] | sort_by(.) | map(. + 1) | .[0]"#, false, None),
+        (
+            r#"[2,1,"x"] | sort_by(.) | map(. + 1) | map(.) | first"#,
+            false,
+            None,
+        ),
+        (
+            r#"[2,1,"x"] | sort_by(.) | (map(. + 1) | first)"#,
+            false,
+            None,
+        ),
+        (
+            r#"[2,1,"x"] | sort_by(.) | map(.) | first"#,
+            true,
+            Some("1"),
+        ),
+        // A slice reads every element first, so what follows it may stop early.
+        (
+            r#"[2,1,"x"] | sort_by(.) | map(. + 1) | .[:1] | first"#,
+            true,
+            None,
+        ),
+        (
+            "[2,1,3] | sort_by(.) | map(. + 1) | length",
+            true,
+            Some("3"),
+        ),
+        ("[2,1,3] | sort_by(.) | .[0]", true, Some("1")),
+        (
+            "[2,1,3] | group_by(.) | map(length) | first",
+            true,
+            Some("1"),
+        ),
+    ] {
+        let full = format!("{F}{filter}");
+        let answer = machine(&full);
+        match want {
+            Some(out) => assert_eq!(answer, ok(&[out]), "{filter}"),
+            None => assert_eq!(
+                answer,
+                err(r#"string ("x") and number (1) cannot be added"#),
+                "{filter}"
+            ),
+        }
+        assert_eq!(sort_joined(filter), joined, "{filter}");
+    }
     // A fused `map` chain stops before a `first` or `.[0]` that would pull one element of a
     // sequence whose `map` stages can raise or have an effect (#8582): how many stages the lazy
     // chain's leaf holds.
