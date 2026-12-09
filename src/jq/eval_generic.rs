@@ -1346,6 +1346,54 @@ fn switch_memo<S: EvalSemantics, C: DocumentCursor>(root: &C, reset: bool) {
     }
 }
 
+/// What the #2889 embed table says about the node [`to_owned_cursor`] is about to build.
+enum EmbedStart {
+    /// A binding in scope already holds this node's value: answer it, `Rc` and all.
+    Shared(OwnedValue),
+    /// Build the node; `nested` names the bound nodes below it, and `fill_lazy` asks that the
+    /// value built be kept for a deferred bind (#4036).
+    Build { nested: Vec<usize>, fill_lazy: bool },
+}
+
+/// The embed-table half of [`to_owned_cursor_unremembered`], shared with
+/// [`plain_read_unbound`] so the two cannot disagree on when a plain read is allowed.
+fn embed_start<S: EvalSemantics, C: DocumentCursor>(cursor: &C) -> EmbedStart {
+    if !embed_table::live() {
+        return EmbedStart::Build {
+            nested: Vec::new(),
+            fill_lazy: false,
+        };
+    }
+    let (shared, nested) = embed_at_or_within::<S, _>(cursor);
+    if let Some(shared) = shared {
+        return EmbedStart::Shared(shared);
+    }
+    match embed_lazy::<S, _>(cursor) {
+        embed_table::LazyHit::Filled(shared) => EmbedStart::Shared(shared),
+        embed_table::LazyHit::Pending => EmbedStart::Build {
+            nested,
+            fill_lazy: true,
+        },
+        embed_table::LazyHit::Absent => EmbedStart::Build {
+            nested,
+            fill_lazy: false,
+        },
+    }
+}
+
+/// Whether [`to_owned_cursor`] would build `cursor`'s node with its own plain one-pass read
+/// (#6125): jq mode, no binding in scope holds the node, the embed table names no bound node
+/// inside it, and no deferred bind waits to keep what is built. Every value that read builds is
+/// then fresh, so a read that builds something else from the same text (`transpose`, #8583)
+/// loses no identity a binding could observe.
+fn plain_read_unbound<S: EvalSemantics, C: DocumentCursor>(cursor: &C) -> bool {
+    S::TAG == EvalTag::Jq
+        && matches!(
+            embed_start::<S, _>(cursor),
+            EmbedStart::Build { nested, fill_lazy: false } if nested.is_empty()
+        )
+}
+
 /// [`to_owned_cursor`] without [`doc_memo`]'s note of what it built.
 fn to_owned_cursor_unremembered<S: EvalSemantics, C: DocumentCursor>(
     cursor: &C,
@@ -1378,23 +1426,14 @@ fn to_owned_cursor_unremembered<S: EvalSemantics, C: DocumentCursor>(
     //
     // #4036: `live()` is `active()` plus the lazy entries of deferred binds, so
     // it is still the one load that gates everything below.
-    let mut nested = Vec::new();
-    let mut fill_lazy = false;
-    if embed_table::live() {
-        let (shared, inside) = embed_at_or_within::<S, _>(cursor);
-        if let Some(shared) = shared {
-            return Ok(shared);
-        }
-        nested = inside;
-        match embed_lazy::<S, _>(cursor) {
-            embed_table::LazyHit::Filled(shared) => return Ok(shared),
-            embed_table::LazyHit::Pending => fill_lazy = true,
-            embed_table::LazyHit::Absent => {}
-        }
-    }
+    let (nested, fill_lazy) = match embed_start::<S, _>(cursor) {
+        EmbedStart::Shared(shared) => return Ok(shared),
+        EmbedStart::Build { nested, fill_lazy } => (nested, fill_lazy),
+    };
     // #6125: a container of plain RFC 8259 JSON is read in one pass over its own text, which
     // builds what the walk below builds without a rank and a select per node. Not where a
     // binding is in scope (the walk shares what a bound node already holds) and not in yq mode.
+    // [`plain_read_unbound`] is this same condition, for the `transpose` read (#8583).
     if S::TAG == EvalTag::Jq && nested.is_empty() && !fill_lazy {
         if let Some(plain) = cursor.plain_owned_jq() {
             return Ok(plain);
@@ -38257,6 +38296,26 @@ fn add_cursors_generic<S: EvalSemantics, V: DocumentValue>(
     fold.finish()
 }
 
+/// How many times [`transpose_of_document`] answered from [`DocumentCursor::plain_transpose_jq`]
+/// on this thread, so a test can assert that a document's `transpose` takes that read (#8583):
+/// the routes it stands in for answer the same, at more than twice the peak. `cfg(test)` only.
+#[cfg(test)]
+pub(crate) mod transpose_read_count {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn bump() {
+        COUNT.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(crate) fn get() -> usize {
+        COUNT.with(Cell::get)
+    }
+}
+
 /// How many times [`add_cursors_generic`] ran on this thread, so a test can assert that
 /// `[.[]] | add` takes it (#7290): the `_` arm it replaced answers the same. `cfg(test)` only.
 #[cfg(test)]
@@ -48423,13 +48482,23 @@ fn transpose_of_document<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
     cursor: Option<&V::Cursor>,
 ) -> Option<GenericResult<V>> {
-    if S::TAG != EvalTag::Jq || embed_table::live() {
+    if S::TAG != EvalTag::Jq {
         return None;
     }
-    if let Some(c) = cursor {
+    // #8583: the read runs wherever the bridge's own one-pass read of its input would
+    // ([`plain_read_unbound`]), a binding in scope included: there the bridge too builds fresh
+    // values from the same text, so no identity a binding could observe is lost.
+    if let Some(c) = cursor.filter(|c| plain_read_unbound::<S, _>(*c)) {
         if let Some(transposed) = c.plain_transpose_jq() {
+            #[cfg(test)]
+            transpose_read_count::bump();
             return Some(GenericResult::Owned(transposed));
         }
+    }
+    // With a binding in scope, a declined read takes the bridge, which shares what a bound node
+    // already holds.
+    if embed_table::live() {
+        return None;
     }
     // STYLE-0012: `to_owned_with_cursor` raises only unsuppressible materialization/decode
     // errors, so `optional` never suppresses them here (routing through `suppresses` would be
@@ -57362,6 +57431,93 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// #8583: a document's `transpose` takes the plain read into columns, and answers what the
+    /// bridge answers. Outputs alone cannot pin it, since the other routes answer the same; the
+    /// read count can, so a silent stop of the fast path fails here.
+    #[test]
+    fn transpose_of_a_document_takes_the_plain_read_8583() {
+        type V<'a> = crate::json::light::StandardJson<'a, Vec<u64>>;
+        fn shown<S: EvalSemantics>(result: GenericResult<V<'_>>) -> String {
+            match result {
+                GenericResult::Error(e) | GenericResult::Partial(_, Control::Error(e)) => {
+                    format!("error: {}", e.message)
+                }
+                other => other.collect_owned::<S>().map_or_else(
+                    |e| format!("error: {}", e.message),
+                    |values| {
+                        values
+                            .iter()
+                            .map(OwnedValue::to_json)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    },
+                ),
+            }
+        }
+        let run = |json: &[u8], filter: &str, via_bridge: bool| -> (String, usize) {
+            let expr = crate::jq::parse(filter).unwrap();
+            let index = JsonIndex::build(json);
+            let root = index.root(json);
+            let before = transpose_read_count::get();
+            let result = if via_bridge {
+                bridge_to_full_evaluator::<JqSemantics, V<'_>>(
+                    &expr,
+                    root.value(),
+                    Some(root),
+                    false,
+                )
+            } else {
+                eval_with_cursor_using::<JqSemantics, _>(&expr, root)
+            };
+            (
+                shown::<JqSemantics>(result),
+                transpose_read_count::get() - before,
+            )
+        };
+        let rows = br#"{"a":[[1,2],null,[3]],"b":[[1],[2,3,4]],"c":[1,2]}"#;
+        let mut wrong = Vec::new();
+        for (json, filter, reads) in [
+            (&b"[[1,2],[3,4]]"[..], "transpose", 1),
+            (b"[[1,2],null,[3]]", "transpose", 1),
+            (b"[[],null]", "transpose", 1),
+            (rows, ".a | transpose", 1),
+            (rows, "[.a, .b | transpose]", 2),
+            (rows, "def f: transpose; .b | f", 1),
+            // A binding in scope: the read runs where the bridge's own plain read would. It
+            // holds a sibling, an ancestor, or a deferred bind's node inside the rows (which the
+            // table names only once it is built).
+            (rows, ".a as $x | .b | transpose", 1),
+            (rows, ".a as $x | (.b | transpose), $x", 1),
+            (rows, ". as $x | (.a | transpose), $x", 1),
+            (rows, ".a[0] as $x | (.a | transpose), $x", 1),
+            // It holds the rows themselves: the bridge shares the bound value. Without `std` the
+            // embed table is compiled out and nothing is shared, so the read runs there.
+            (
+                rows,
+                ".a as $x | (.a | transpose), $x",
+                usize::from(!cfg!(feature = "std")),
+            ),
+            // A fold's `$x` is an owned value, with no node to read (#8569).
+            (rows, "reduce .b as $x (null; $x | transpose)", 0),
+            // Declined: `[]` has no children, so the index does not call it a container, and the
+            // rest are the bridge's to raise.
+            (b"[]", "transpose", 0),
+            (b"[[1],\"x\"]", "transpose", 0),
+            (b"[[1,,2]]", "transpose", 0),
+            (rows, ".c | transpose", 0),
+            (rows, "transpose", 0),
+        ] {
+            let text = String::from_utf8_lossy(json);
+            let (native, taken) = run(json, filter, false);
+            let (bridged, _) = run(json, filter, true);
+            assert_eq!(native, bridged, "{filter} over {text}");
+            if taken != reads {
+                wrong.push(format!("{filter} over {text}: {taken} reads, want {reads}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// #7306: a key filter with an effect writes nothing before a malformed gap's error: the gaps

@@ -15545,4 +15545,66 @@ mod tests {
             assert!(members > 0 || doc == br"{}");
         }
     }
+
+    /// #8583: `plain_transpose_jq` answers the columns on an indexed array of rows, at the root and
+    /// below it, and declines where the general route raises or the text is not plain. The
+    /// `json_fast` tests call the read on text alone; this one goes through a real index, so its
+    /// `subtree_size` check against the read's node count is exercised too.
+    #[test]
+    fn plain_transpose_reads_an_indexed_node_8583() {
+        use crate::jq::document::DocumentCursor;
+        let plain = |text: &str| {
+            crate::jq::parse_plain_at(text.as_bytes(), 0)
+                .unwrap()
+                .0
+                .to_json()
+        };
+        // (document, the node's path, columns): at each step, the first child and then that many
+        // next siblings.
+        let answers: [(&[u8], &[usize], &str); 5] = [
+            (b"[[1,2],null,[3]]", &[], "[[1,null,3],[2,null,null]]"),
+            (b"[[1],[2,3,4]]", &[], "[[1,2],[null,3],[null,4]]"),
+            (b"[[],null]", &[], "[]"),
+            // `.a` of an object: its first child is the key, the next one the value.
+            (br#"{"a":[[1],[2,3]],"b":0}"#, &[1], "[[1,2],[null,3]]"),
+            (b"[5,[[1,2]]]", &[1], "[[1],[2]]"),
+        ];
+        fn node<'a>(root: JsonCursor<'a>, path: &[usize]) -> JsonCursor<'a> {
+            let mut at = root;
+            for &step in path {
+                at = at.first_child().unwrap();
+                for _ in 0..step {
+                    at = at.next_sibling().unwrap();
+                }
+            }
+            at
+        }
+        for (doc, path, want) in answers {
+            let index = JsonIndex::build(doc);
+            let at = node(index.root(doc), path);
+            let text = String::from_utf8_lossy(doc);
+            let columns = at
+                .plain_transpose_jq()
+                .unwrap_or_else(|| panic!("declined {text}")); // patchcov: coverage tolerate-line reason="unreachable in a passing suite by design: a panic-message argument (#8583)"
+            assert_eq!(columns.to_json(), plain(want), "{text}");
+        }
+        // `[]` is childless, so not a container to the index: the general route answers `[]`.
+        for doc in [
+            &b"[]"[..],
+            b"[[1],\"x\"]",
+            b"[[1],{\"a\":1}]",
+            b"[[1,,2]]",
+            b"[[1 2]]",
+            br#"{"a":[1]}"#,
+            b"[1,2]",
+            b"7",
+        ] {
+            let index = JsonIndex::build(doc);
+            assert!(
+                index.root(doc).plain_transpose_jq().is_none(),
+                "{}",
+                String::from_utf8_lossy(doc) // patchcov: coverage tolerate-line reason="unreachable in a passing suite by design: a panic-message argument (#8583)"
+            );
+        }
+    }
 }
