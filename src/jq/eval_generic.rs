@@ -1356,7 +1356,9 @@ enum EmbedStart {
 }
 
 /// The embed-table half of [`to_owned_cursor_unremembered`], shared with
-/// [`plain_read_unbound`] so the two cannot disagree on when a plain read is allowed.
+/// [`plain_read_unbound`] so the two cannot disagree on when a plain read is allowed. Inline: it is
+/// on the path of every [`to_owned_cursor`], where the table is almost never live.
+#[inline]
 fn embed_start<S: EvalSemantics, C: DocumentCursor>(cursor: &C) -> EmbedStart {
     if !embed_table::live() {
         return EmbedStart::Build {
@@ -57492,6 +57494,13 @@ mod tests {
             (rows, ".a as $x | (.b | transpose), $x", 1),
             (rows, ". as $x | (.a | transpose), $x", 1),
             (rows, ".a[0] as $x | (.a | transpose), $x", 1),
+            // A bound node inside the rows, which the table names: the bridge shares it. Without
+            // `std`, as below, nothing is shared.
+            (
+                br#"{"b":[1],"a":[[{"k":1},{"k":1}],[{"k":1}]]}"#,
+                ".a[0][1] as $x | (.a | transpose) | [.[][] | . == $x]",
+                usize::from(!cfg!(feature = "std")),
+            ),
             // It holds the rows themselves: the bridge shares the bound value. Without `std` the
             // embed table is compiled out and nothing is shared, so the read runs there.
             (
