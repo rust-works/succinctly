@@ -73,6 +73,7 @@ fn collecting_every_container_of_an_array_switches_at_65_entries_8360() -> Resul
         ("[.[]] as $x | .[2999]", "[2999,3000]\n"),
         ("[.[] | .] as $x | $x[0]", "[0,1]\n"),
         ("[.[]] | d(0) | length", "3000\n"),
+        (". as $x | [.[]] | d(0) | length", "3000\n"),
     ] {
         let (out, log) = run_logged(&format!("{def}{program}"), &file, dir.path())?;
         assert_eq!(out, want, "{program}");

@@ -14161,11 +14161,11 @@ mod embed_table {
         }
         TABLE.with(|t| {
             let t = t.borrow();
-            if t.len() != 1 {
+            let [e] = t.as_slice() else {
                 return None;
-            }
-            let e = &t[0];
+            };
             if !e.descends || e.document != document {
+                // patchcov: coverage tolerate-line reason="unreachable: caller checks doc_memo::is_whole_doc(document), so the sole table entry is document's own descending root"
                 return None;
             }
             match e.value.as_ref()? {
@@ -16237,6 +16237,7 @@ mod doc_memo {
             let Some(m) = m.as_mut() else {
                 return Vec::new();
             };
+            debug_assert!(!m.root, "reset_entries called after root was materialized");
             m.spans.clear();
             core::mem::take(&mut m.guards)
         });

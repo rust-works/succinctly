@@ -3963,10 +3963,12 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 } else if leaf.shipped {
                     // yq mode: the shipped evaluator over the node, as the shipped route runs it.
                     return self.doc_leaf(k, node, pc);
-                } else if leaf.path && !self.switched()? {
-                    // A native path builtin over a node runs on the shipped evaluator over the
-                    // node (#8296), which builds what it reads as the shipped route
-                    // does; promoted first, the bridge wrote the value out and indexed it again.
+                } else if (leaf.path || leaf.lazy_chain) && !self.switched()? {
+                    // A native path builtin (#8296) or fused lazy `[...]` / `map(f)` chain
+                    // (#8377, #8408) over a node runs on the shipped evaluator over the node
+                    // ahead of `leaf.slices` (`doc_leaf` suspends `doc_memo` only for `leaf.path`,
+                    // and keeps `doc_memo` active for `leaf.lazy_chain` so materialized containers
+                    // preserve #8251 sharing and #8360 switching).
                     return self.doc_leaf(k, node, pc);
                 } else if leaf.native || leaf.slices || self.switched()? {
                     self.node_owned(node)?

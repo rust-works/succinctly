@@ -463,6 +463,12 @@ pub(super) struct LeafCode {
     /// ([`super::DocNodes::eval_alone`]), rather than promoted and written out for the bridge to
     /// index again.
     pub path: bool,
+    /// Whether this leaf is a fused lazy `[...]` or `map(f)` chain over a potential document node
+    /// (#8377, #8408): over a document node before a memo switch, it enters `doc_leaf` ahead of
+    /// [`Self::slices`] and runs `doc.eval` (with `path = false`, keeping `doc_memo` active so
+    /// materialized containers preserve #8251 sharing and #8360 switching), while over an owned
+    /// value it runs [`Self::owned_expr`] on `Interp::eval`.
+    pub lazy_chain: bool,
     /// A native sort builtin alone ([`native_sort`], #8311): over a node of the document it runs
     /// as [`Self::path`] says, and over a value as [`SortLeaf`] says, where the existing evaluator
     /// would write the value out and index it again first (the bridge).
@@ -2894,6 +2900,7 @@ impl<'e> Compiler<'_, 'e> {
             single,
             shipped: self.staged,
             path,
+            lazy_chain: false,
             sorts: sorting,
             positional,
             ext,
@@ -3360,11 +3367,11 @@ impl<'e> Compiler<'_, 'e> {
                     if i < last {
                         let len = self.chain_len(s, &stages[i + 1..]);
                         if len > 0 {
-                            let pipe = Expr::pipe(stages[i..i + 1 + len].to_vec());
+                            let chain = &stages[i..i + 1 + len];
                             if self.lazy_chain_head(s) {
-                                self.lazy_chain_leaf(pipe)?;
+                                self.lazy_chain_leaf(chain)?;
                             } else {
-                                self.leaf_code_over(pipe, &[], true)?;
+                                self.leaf_code_over(Expr::pipe(chain.to_vec()), &[], true)?;
                             }
                             i += 1 + len;
                             continue;
@@ -4446,27 +4453,25 @@ impl<'e> Compiler<'_, 'e> {
         }
     }
 
-    /// Emit a fused lazy `[...]` / `map(f)` chain as one leaf (#8377, #8408): `path = true` so
-    /// over a document node `doc_leaf` runs `pipe` on the shipped evaluator (`eval_alone`, keeping
-    /// `LazySeq` lazy across `length`, `.[0]`, `.[:k]`, `first`, `last`, `map(g)`), and
-    /// `native = false` with `owned_expr` lowered so over an owned value `Interp::eval` runs it
-    /// directly without the re-index bridge.
-    fn lazy_chain_leaf(&mut self, pipe: Expr) -> C {
+    /// Emit a fused lazy `[...]` / `map(f)` chain as one leaf (#8377, #8408): `lazy_chain = true`
+    /// (with `path = false`) so over a document node `doc_leaf` runs `stages` on `doc.eval`
+    /// (keeping `LazySeq` lazy while `doc_memo` stays active so materialized containers preserve
+    /// #8251 sharing and #8360 switching), and `native = false` with `owned_expr` lowered so over
+    /// an owned value `Interp::eval` runs it directly without the re-index bridge.
+    fn lazy_chain_leaf(&mut self, stages: &[Expr]) -> C {
+        let last_outputs_value = stages
+            .last()
+            .is_some_and(|stage| leaf_outputs_values(stage, false));
+        let pipe = Expr::pipe(stages.to_vec());
         let lowered = lower_for_owned(&pipe);
         let owned_expr = (lowered != pipe).then_some(lowered);
-        let last_outputs_value = match &pipe {
-            Expr::Pipe(stages) => stages
-                .last()
-                .is_some_and(|stage| leaf_outputs_values(stage, false)),
-            _ => false,
-        };
         self.leaf_code_over(pipe, &[], false)?;
         let leaf = self
             .code
             .leaves
             .last_mut()
             .expect("leaf_code_over just pushed a leaf");
-        leaf.path = true;
+        leaf.lazy_chain = true;
         leaf.owned_expr = owned_expr;
         self.owned_top = last_outputs_value;
         Ok(())
