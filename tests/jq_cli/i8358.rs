@@ -19,21 +19,24 @@ const DEF: &str = "def d($n): if $n <= 0 then . else d($n - 1) end; ";
 
 const DOCUMENT_LOG: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_DOCUMENT_LOG";
 
-/// Run `succinctly jq -c <program> <file>` with `text` as the file and every document read through
-/// its index when the program allows it: `(stdout, stderr, exit, document log)`.
-fn run_over_file(program: &str, text: &str) -> Result<(String, String, i32, String)> {
+/// Run `succinctly jq -c <program> <file>` with `text` as the file, a `small` document read through
+/// its index too when the program allows it: `(stdout, stderr, exit, document log)`.
+fn run_over_file(program: &str, text: &str, small: bool) -> Result<(String, String, i32, String)> {
     let dir = tempfile::tempdir()?;
     let file = dir.path().join("in.json");
     let log = dir.path().join("documents.log");
     std::fs::write(&file, text)?;
-    let output = Command::new(succinctly_bin())
+    let mut command = Command::new(succinctly_bin());
+    command
         .args(["jq", "-c", program])
         .arg(&file)
         .env("LC_ALL", "C")
-        .env("SUCCINCTLY_DEBUG_CALL_MACHINE_DOCUMENT_NODES", "0")
         .env(DOCUMENT_LOG, &log)
-        .stdin(Stdio::null())
-        .output()?;
+        .stdin(Stdio::null());
+    if small {
+        command.env("SUCCINCTLY_DEBUG_CALL_MACHINE_DOCUMENT_NODES", "0");
+    }
+    let output = command.output()?;
     Ok((
         String::from_utf8(output.stdout)?,
         String::from_utf8(output.stderr)?,
@@ -44,41 +47,49 @@ fn run_over_file(program: &str, text: &str) -> Result<(String, String, i32, Stri
 
 const USERS: &str = r#"{"users":[{"id":1,"name":"a","email":"a@example.com","score":10},{"id":2,"name":"b","email":"b@example.com","score":20}]}"#;
 
-/// A collected path generator runs over the document read through its index, with jq's answer.
+/// A document of `n` users past the machine's 4,096-node floor, so the CLI's own route reads it
+/// through its index.
+fn users(n: usize) -> String {
+    let users: Vec<String> = (0..n)
+        .map(|i| {
+            format!(
+                r#"{{"id":{i},"name":"u{i}","email":"u{i}@example.com","score":{}}}"#,
+                i * 10
+            )
+        })
+        .collect();
+    format!(r#"{{"users":[{}]}}"#, users.join(","))
+}
+
+/// A collected path generator runs over the document read through its index, to the end of the
+/// run (the document is never materialized), with jq's answer.
 #[test]
 fn a_collected_paths_runs_over_the_document_8358() -> Result<()> {
+    let text = users(1000);
     for (program, want) in [
-        ("[paths] | length", "11\n"),
-        (
-            "[paths]",
-            r#"[["users"],["users",0],["users",0,"id"],["users",0,"name"],["users",0,"email"],["users",0,"score"],["users",1],["users",1,"id"],["users",1,"name"],["users",1,"email"],["users",1,"score"]]"#,
-        ),
-        (
-            "[paths(type == \"number\")]",
-            r#"[["users",0,"id"],["users",0,"score"],["users",1,"id"],["users",1,"score"]]"#,
-        ),
+        ("[paths] | length", "5001\n"),
+        ("[paths(type == \"number\")] | length", "2000\n"),
     ] {
         let program = format!("{DEF}{program}");
-        let (stdout, stderr, code, log) = run_over_file(&program, USERS)?;
-        let want = if want.ends_with('\n') {
-            want.to_string()
-        } else {
-            format!("{want}\n")
-        };
+        let (stdout, stderr, code, log) = run_over_file(&program, &text, false)?;
+        assert_eq!((stdout.as_str(), code), (want, 0), "{program}: {stderr}");
         assert_eq!(
-            (stdout.as_str(), code),
-            (want.as_str(), 0),
-            "{program}: {stderr}"
-        );
-        assert!(
-            log.lines().any(|line| line == "document"),
-            "{program} read its document through the index: {log:?}"
-        );
-        assert!(
-            !log.lines().any(|line| line == "switched"),
-            "{program} kept to the index: {log:?}"
+            log, "document\n",
+            "{program} read its document through the index"
         );
     }
+    // A small document read through its index all the same answers the paths themselves.
+    let program = format!("{DEF}[paths]");
+    let (stdout, stderr, code, log) = run_over_file(&program, USERS, true)?;
+    assert_eq!(
+        (stdout.as_str(), code),
+        (
+            "[[\"users\"],[\"users\",0],[\"users\",0,\"id\"],[\"users\",0,\"name\"],[\"users\",0,\"email\"],[\"users\",0,\"score\"],[\"users\",1],[\"users\",1,\"id\"],[\"users\",1,\"name\"],[\"users\",1,\"email\"],[\"users\",1,\"score\"]]\n",
+            0
+        ),
+        "{program}: {stderr}"
+    );
+    assert!(log.starts_with("document\n"), "{program}: {log:?}");
     Ok(())
 }
 
@@ -140,7 +151,7 @@ fn a_mid_chain_update_over_a_file_answers_as_jq_8358() -> Result<()> {
     ];
     for (program, input, want, want_err, want_code) in rows {
         let program = format!("{DEF}{program}");
-        let (stdout, stderr, code, _) = run_over_file(&program, input)?;
+        let (stdout, stderr, code, _) = run_over_file(&program, input, true)?;
         assert_eq!(
             (stdout.as_str(), code),
             (*want, *want_code),

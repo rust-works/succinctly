@@ -5,8 +5,9 @@
 //! leaves that build from their input (`walk`, `tostream`, `pick`, `map_values`, the `*_entries`)
 //! now reads its document through the index (#7977 step 9), and each such leaf runs on the shipped
 //! evaluator over the node, as the shipped route runs it; a `reduce` over `paths(f)` whose body
-//! calls no `def` is one such leaf, folding each path as it is produced. `[paths]` and `del` keep
-//! the materialized document, where the machine was already the faster.
+//! calls no `def` is one such leaf, folding each path as it is produced. `del` keeps the
+//! materialized document, where the machine was already the faster; `[paths]` did too until
+//! #8358, for 1.47x the shipped route's peak memory.
 //!
 //! Each row's expected output was captured from `/usr/bin/jq` (1.7.1, macOS arm64) with `-c` over
 //! [`document`]'s text. Each is checked against the document log (one run over the document,
@@ -117,13 +118,13 @@ fn native_path_builtins_read_the_document_through_its_index_8296() -> Result<()>
             "[[[\"users\",0,\"id\"],0],[[\"users\",0,\"name\"],\"u0\"],[[\"users\",0,\"score\"],0]]\n",
             1,
         ),
-        // A path generator alone and `del` keep the materialized document: their bridge beat the
-        // shipped route.
-        ("[paths] | length", "4404\n", 0),
+        // A collected path generator reads the document too since #8358: its bridge beat the
+        // shipped route by about 5% for 1.47x its peak memory.
+        ("[paths] | length", "4404\n", 1),
         (
             r#"[paths(type == "number")] | .[0:2]"#,
             "[[\"users\",0,\"id\"],[\"users\",0,\"score\"]]\n",
-            0,
+            1,
         ),
         ("pick(.users[].id) | .users | length", "400\n", 1),
         (

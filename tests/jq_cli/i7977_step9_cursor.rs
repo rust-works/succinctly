@@ -88,6 +88,8 @@ fn a_routed_program_reads_a_large_document_through_its_index_7977() -> Result<()
         // an object, so it reads one member.
         (format!("{S}s"), "0\n"),
         (format!("{S}.users | s"), "79800\n"),
+        // A collected path generator runs over the node (#8358).
+        (format!("{F}[paths] | length"), "4403\n"),
         (
             format!("{F}[.users[] | f(1) | select(.flag) | .id] | length"),
             "134\n",
@@ -163,7 +165,6 @@ fn a_path_form_or_a_small_document_is_materialized_7977() -> Result<()> {
     let small = dir.path().join("small.json");
     std::fs::write(&small, "{\"users\":[{\"id\":1},{\"id\":2}]}\n")?;
     for (program, file, want) in [
-        (format!("{F}[paths] | length"), &file, "4403\n"),
         // A native path leaf (#8248) is a path form too: its paths name the value it is handed.
         (format!("{F}[path(..)] | length"), &file, "4404\n"),
         (

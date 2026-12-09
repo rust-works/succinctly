@@ -5377,7 +5377,9 @@ fn a_mid_chain_iterate_update_asks_no_identity_8358() {
         (
             r#"{"a":[{"b":1},{"b":2}]} | try (.a[].b |= (r | error)) catch ."#,
             ok(&["1"]),
-            Some(true),
+            // `error/0` can raise a label's value, so the program counts labels and runs the
+            // prelude's `_modify` (`counts_labels`).
+            None,
         ),
         (
             r#"{"a":[{"b":1},5,{"b":2}]} | try (.a[].b |= (r | if . == 1 then . else error("y") end)) catch ."#,
@@ -5390,7 +5392,11 @@ fn a_mid_chain_iterate_update_asks_no_identity_8358() {
             err(&[], num_b),
             Some(true),
         ),
-        (r#"{"a":5} | .a[]?.b |= r + 1"#, ok(&[r#"{"a":5}"#]), Some(true)),
+        (
+            r#"{"a":5} | .a[]?.b |= r + 1"#,
+            ok(&[r#"{"a":5}"#]),
+            Some(true),
+        ),
         // A `.b?` is no constant step: the tracked fold, as before.
         (
             r#"{"a":[{"b":1},7]} | .a[].b? |= r + 1"#,
@@ -5467,7 +5473,7 @@ fn a_mid_chain_iterate_update_asks_no_identity_8358() {
         let filter = format!("{R}{filter}");
         assert_eq!(&machine(&filter), want, "{filter}");
         let Some(chained) = *chained else {
-            assert!(path_code(&filter).2, "{filter} tracks `path(..)`");
+            assert!(path_code(&filter).2, "{filter} tracks a path");
             continue;
         };
         let own = own_instructions(&filter);
@@ -6136,7 +6142,8 @@ fn doc_code(filter: &str) -> (bool, usize) {
 /// (`eval_owned_input_bridge`), 12-35% of `walk`'s and `[tostream]`'s run. Each row answers over
 /// the document as over its materialized copy. A path form the machine runs itself (an `|=`, a
 /// call in the closure, which runs the prelude body), a path generator alone and `del` (whose
-/// bridge beat the shipped route) still materialize the document.
+/// bridge beat the shipped route) still materialize the document; a collected path generator
+/// (`[paths]`, `[leaf_paths]`) reads it since #8358.
 #[test]
 fn a_program_whose_path_forms_are_native_leaves_reads_its_document_8296() {
     const R: &str = "def r: if false then r else . end; ";
@@ -6158,17 +6165,18 @@ fn a_program_whose_path_forms_are_native_leaves_reads_its_document_8296() {
         ),
         ("reduce leaf_paths as $p ([]; . + [$p | length]) | r", true),
         ("walk(.) | .a, .n | r", true),
+        // A collected path generator runs over the node (#8358).
+        ("[paths] | r", true),
+        ("[paths(type == \"number\")] | r", true),
+        ("[leaf_paths] | r", true),
+        ("walk(.) | [paths] | r", true),
         // A path form the machine runs: the document is materialized, as before.
         ("walk(.) | .n |= r", false),
         ("walk(r)", false),
         ("[paths(r | true)]", false),
         ("reduce paths as $p (.; setpath($p; r))", false),
         ("[path(.a[0])] | r", false),
-        ("[paths] | r", false),
-        ("[paths(type == \"number\")] | r", false),
-        ("[leaf_paths] | r", false),
         ("del(.a[0], .s) | r", false),
-        ("walk(.) | [paths] | r", false),
         // `fromstream`'s prelude body runs `getpath` and `setpath` on the machine.
         ("[.b | tostream] as $s | fromstream($s[]) | r", false),
     ] {
