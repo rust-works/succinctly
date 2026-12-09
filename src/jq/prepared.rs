@@ -61,7 +61,7 @@ use super::value::OwnedValue;
 /// # Example
 ///
 /// ```
-/// use succinctly::jq::{parse, prepare, JqSemantics, OwnedValue, QueryResult};
+/// use succinctly::jq::{parse, prepare, JqSemantics, QueryResult};
 /// use succinctly::json::JsonIndex;
 ///
 /// let expr = parse(r#"def f: if type == "object" then .a | f else . end; f"#).unwrap();
@@ -92,7 +92,7 @@ pub struct Prepared<'expr> {
 /// # Example
 ///
 /// ```
-/// use succinctly::jq::{parse, prepare, JqSemantics, OwnedValue, QueryResult};
+/// use succinctly::jq::{parse, prepare, JqSemantics, QueryResult};
 /// use succinctly::json::JsonIndex;
 ///
 /// let expr = parse("def f($n): if $n == 0 then . else f($n - 1) end; f(5)").unwrap();
@@ -335,10 +335,10 @@ mod tests {
         let label_prepared = prepare(&label_expr);
         let null_index = JsonIndex::build(b"null");
         for _ in 0..3 {
-            match label_prepared.eval::<Vec<u64>, JqSemantics>(null_index.root(b"null")) {
-                QueryResult::Owned(v) => assert_eq!(v.to_json(), r#"[{"__jq":0}]"#),
-                other => panic!("{other:?}"),
-            }
+            assert!(matches!(
+                label_prepared.eval::<Vec<u64>, JqSemantics>(null_index.root(b"null")),
+                QueryResult::Owned(v) if v.to_json() == r#"[{"__jq":0}]"#
+            ));
         }
 
         // YqSemantics works too.

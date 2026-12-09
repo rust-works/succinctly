@@ -5,6 +5,7 @@
 //! Tests that flip the process-wide `set_call_machine` switch or install the process-wide
 //! call-machine observer take [`SWITCH`] for their whole body, and so does every other test here.
 
+#[cfg(feature = "std")]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -12,9 +13,12 @@ use succinctly::jq::eval_generic::{
     eval_each_with_cursor_using, eval_with_cursor_prechecked, eval_with_cursor_using, GenericResult,
 };
 use succinctly::jq::{
-    eval, eval_full, eval_full_prechecked, eval_lenient, eval_owned_with_file_index, parse,
-    parse_plain, parse_with_mode, prepare, set_call_machine, substitute_named_args, Control,
-    JqSemantics, OwnedValue, ParserMode, QueryResult, YqSemantics,
+    eval, eval_owned_with_file_index, parse, parse_plain, prepare, set_call_machine,
+    substitute_named_args, Control, JqSemantics, OwnedValue, QueryResult,
+};
+#[cfg(feature = "std")]
+use succinctly::jq::{
+    eval_full, eval_full_prechecked, eval_lenient, parse_with_mode, ParserMode, YqSemantics,
 };
 use succinctly::json::{JsonIndex, StandardJson};
 
@@ -299,27 +303,48 @@ fn prepared_parity_rows() {
         );
 
         // 4. eval_full
+        // Under `no_std`, free `eval_full` lacks the `machine_handed` thread-local (ADR-0032
+        // #8315 amendment) and materializes recursive programs, whereas `Prepared::eval_full`
+        // keeps per-handle route state and still returns borrowed nodes.
+        let prep_full =
+            from_query(prepared.eval_full::<Vec<u64>, JqSemantics>(doc_index.root(doc_json)));
+        #[cfg(feature = "std")]
         assert_eq!(
-            from_query(prepared.eval_full::<Vec<u64>, JqSemantics>(doc_index.root(doc_json))),
+            prep_full,
             from_query(eval_full::<Vec<u64>, JqSemantics>(
                 &expr,
                 doc_index.root(doc_json)
             )),
             "eval_full: {program}"
         );
+        #[cfg(not(feature = "std"))]
+        assert_eq!(
+            prep_full,
+            from_query(prepared.eval::<Vec<u64>, JqSemantics>(doc_index.root(doc_json))),
+            "eval_full (no_std): {program}"
+        );
 
         // 5. eval_lenient
-        let free_lenient: Vec<String> =
-            eval_lenient::<Vec<u64>, JqSemantics>(&expr, doc_index.root(doc_json))
-                .iter()
-                .map(|v| owned(v).to_json())
-                .collect();
+        // Under `no_std`, free `eval_lenient` lacks the `with_nodes_only` thread-local;
+        // `Prepared::eval_lenient` declines the call machine via its per-handle fallback route.
         let prep_lenient: Vec<String> = prepared
             .eval_lenient::<Vec<u64>, JqSemantics>(doc_index.root(doc_json))
             .iter()
             .map(|v| owned(v).to_json())
             .collect();
-        assert_eq!(prep_lenient, free_lenient, "eval_lenient: {program}");
+        #[cfg(feature = "std")]
+        {
+            let free_lenient: Vec<String> =
+                eval_lenient::<Vec<u64>, JqSemantics>(&expr, doc_index.root(doc_json))
+                    .iter()
+                    .map(|v| owned(v).to_json())
+                    .collect();
+            assert_eq!(prep_lenient, free_lenient, "eval_lenient: {program}");
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let _ = prep_lenient;
+        }
 
         // 6. eval_owned_with_file_index
         assert_eq!(
@@ -335,14 +360,20 @@ fn prepared_parity_rows() {
         );
 
         // 7. eval_value (eval_generic::eval)
+        let prep_val = from_generic(prepared.eval_value(doc_index.root(doc_json).value()));
+        #[cfg(feature = "std")]
         assert_eq!(
-            from_generic(prepared.eval_value(doc_index.root(doc_json).value())),
+            prep_val,
             from_generic(succinctly::jq::eval_generic::eval(
                 &expr,
                 doc_index.root(doc_json).value()
             )),
             "eval_value: {program}"
         );
+        #[cfg(not(feature = "std"))]
+        {
+            let _ = prep_val;
+        }
     }
 }
 
@@ -607,7 +638,13 @@ fn prepared_enforces_parse_depth_and_supports_prechecked_8322() {
         .eval_lenient::<Vec<u64>, JqSemantics>(index.root(json))
         .is_empty());
 
-    // Prechecked entries read lazily through the index and return borrowed `1`.
+    // Prechecked entries read lazily through the index and return borrowed `1`, even under
+    // `no_std` (where free `eval_full_prechecked` lacks `machine_handed` and materializes).
+    assert_eq!(
+        from_query(prepared.eval_full_prechecked::<Vec<u64>, JqSemantics>(index.root(json))),
+        (vec!["1".to_string()], true)
+    );
+    #[cfg(feature = "std")]
     assert_eq!(
         from_query(prepared.eval_full_prechecked::<Vec<u64>, JqSemantics>(index.root(json))),
         from_query(eval_full_prechecked::<Vec<u64>, JqSemantics>(
