@@ -8492,7 +8492,9 @@ Where the node is an owned copy rather than a node of the document (the value in
 There `~` answers `""` where yq answers `~`, an alias node answers the text of its target where yq answers the anchor's name (`.[] |= alias` over `a: &x 5` / `b: *x` is `b: "5"`, yq `b: x`), a number answers its canonical text (`1.50` is `1.5`), and an empty node (`a:`, a bare `-`) written through `|=` answers `"null"` where yq answers `""`.
 A plain read of an empty node answers `""` as yq does (#8494); routes that read copies (`sort`, `sort_keys`, `flatten`, `to_entries`, `explode`, `map_values`, `*` merges, `with` and `eval-all` among them) can answer `"null"` for one.
 An absent key and a computed `null` answer `"null"`, as in yq.
-The result of `+` or `-` still reads its left operand's node, so `alias` answers that operand's text (`""` for an empty one) ([#8560](https://github.com/rust-works/succinctly/issues/8560)).
+The result of `+`, `-`, `+=` or `-=` answers its own text (`.a + 1 | alias` over `a: 5` is `"6"`), and keeps the left operand's name when that is an alias node ([#8560](https://github.com/rust-works/succinctly/issues/8560)).
+A `null` result still reads the left operand's node, as yq's `null + X` is a copy of `X`'s node: `.n + .n` over `n:` is `""` and `.t + .t` over `t: ~` is `"~"`, as in yq.
+A literal `null` on the right (`.g + null` over `g:`) answers `""` where yq answers `"null"`: the value alone does not say which node the `null` came from.
 `-p=json` input prints a number as the source wrote it (`1.50`, `1e3`) where yq prints the canonical form (`1.5`, `1000`).
 `.[] | select(alias != "")` prints the resolved target of an alias node where yq prints `*x`, the read-route alias echo tracked with the alias-mark family (#2505, #5249).
 Under `--jq-extensions`, `path(...)` and `paths(...)` run with no cursor, so they cannot see an alias node (`paths(alias != "")` lists every scalar), as they cannot see an `anchor`; no yq oracle exists for that surface.

@@ -120240,12 +120240,9 @@ fn builtin_alias<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         StandardJson::Null => Some(String::from("null")),
         // A number the filter computed and the bridge re-indexed holds a token, not its text
         // (#8560); `tostring` renders it.
-        StandardJson::Number(_) => crate::jq::document::DocumentValue::bridge_computed_int(&value)
-            .map(|n| n.to_string())
-            .or_else(|| {
-                crate::jq::document::DocumentValue::bridge_computed_float(&value)
-                    .map(|f| tostring_text::<S>(&OwnedValue::Float(f), false))
-            })
+        StandardJson::Number(_) => to_owned::<S, _>(&value)
+            .ok()
+            .map(|owned| tostring_text::<S>(&owned, false))
             .or_else(|| {
                 crate::jq::document::DocumentValue::number_text(&value).map(Cow::into_owned)
             })

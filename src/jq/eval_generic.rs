@@ -49131,12 +49131,14 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                     .as_str()
                     .map(Cow::into_owned)
                     // A number the filter computed and the bridge re-indexed holds a token, not
-                    // its text (#8560): `.a * 2 | alias` read `3e0e0`; `tostring` renders it.
-                    .or_else(|| value.bridge_computed_int().map(|i| i.to_string()))
+                    // its text (#8560): `.a * 2 | alias` read `3e0e0` and `.h + 1` over `h: 0x10`
+                    // a spelling token; `tostring` renders it.
                     .or_else(|| {
                         value
-                            .bridge_computed_float()
-                            .map(|f| tostring_text::<S>(&OwnedValue::Float(f), false))
+                            .is_number()
+                            .then(|| to_owned::<S, _>(&value).ok())
+                            .flatten()
+                            .map(|owned| tostring_text::<S>(&owned, false))
                     })
                     .or_else(|| value.number_text().map(Cow::into_owned))
                     .or_else(|| value.as_i64().map(|n| n.to_string()))
@@ -55820,10 +55822,16 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 .flatten()
                 // `alias` answers the node's `Value` (#8560): a value a stage rebuilt
                 // (`.a + 1 | alias` is `"6"`) is read from the value, and only an alias node keeps
-                // its name there (`.b + 1 | alias` over `b: *x` is `"x"`). The anchor and the other
-                // getters keep the node's own answer.
+                // its name there (`.b + 1 | alias` over `b: *x` is `"x"`). A `null` result keeps
+                // the node's answer too: yq's `null + X` is a copy of `X`'s node, so `.n + .n`
+                // over `n:` is `""` and `.t + .t` over `t: ~` is `"~"` (a literal `null` on the
+                // right, `.g + null`, is `"null"` there and `""` here: recorded). The anchor and
+                // the other getters keep the node's own answer.
                 .filter(|node| {
-                    !matches!(builtin, Builtin::Alias) || id.exact || node.alias().is_some()
+                    !matches!(builtin, Builtin::Alias)
+                        || id.exact
+                        || node.alias().is_some()
+                        || matches!(&*value, OwnedValue::Null)
                 })
         };
         if let Some(c) = owned_identity_live_key_node(&id).or_else(kept_node) {
