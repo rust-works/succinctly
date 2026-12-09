@@ -154,6 +154,19 @@ pub(super) enum Insn {
     /// `[v] -> []`, one more in the count the local slot holds, an integer (`map(f) | length`
     /// as a fold, #8377).
     Count(u16),
+    /// `[v] -> []`, fold `v` into the running `+` accumulator in slot `.0`, recording the first
+    /// catchable `+` error in slot `.1` so `f` still runs on every element before it is raised
+    /// (`map(f) | add` as a fold, #8571).
+    FoldAdd(u16, u16),
+    /// `[v] -> []`, keep output index `.2` (0-based) in slot `.0` using the output counter in
+    /// slot `.1` (`map(f) | .[k]` for constant `k > 0`, #8571).
+    FoldNth(u16, u16, i64),
+    /// `[v] -> []`, push `v` into the bounded ring buffer of size `.1` in slot `.0`
+    /// (`map(f) | .[-n]` for `2 <= n <= MAP_FOLD_NEG_MAX`, #8571).
+    FoldLastNth(u16, u16),
+    /// `[x] -> [out]`, move the oldest entry out of slot `.0`'s ring buffer when it holds `.1`
+    /// entries, or `null` otherwise (`map(f) | .[-n]`, #8571).
+    LoadLastNth(u16, u16),
     /// `[r, l] -> [l op r]`.
     Bin(ArithOp),
     /// `[r, l] -> [l op r]`.
@@ -297,6 +310,10 @@ impl Insn {
             | Self::Append(_)
             | Self::LoadAcc(_)
             | Self::Count(_)
+            | Self::FoldAdd(..)
+            | Self::FoldNth(..)
+            | Self::FoldLastNth(..)
+            | Self::LoadLastNth(..)
             | Self::Index
             | Self::IndexK(_)
             | Self::Insert
@@ -357,6 +374,10 @@ pub(super) fn insn_name(insn: &Insn) -> &'static str {
         Insn::Append(_) => "Append",
         Insn::LoadAcc(_) => "LoadAcc",
         Insn::Count(_) => "Count",
+        Insn::FoldAdd(..) => "FoldAdd",
+        Insn::FoldNth(..) => "FoldNth",
+        Insn::FoldLastNth(..) => "FoldLastNth",
+        Insn::LoadLastNth(..) => "LoadLastNth",
         Insn::Bin(_) => "Bin",
         Insn::Cmp(_) => "Cmp",
         Insn::BinK(..) => "BinK",
@@ -505,14 +526,22 @@ pub(super) struct LeafCode {
     pub walks: Option<WalkPaths>,
 }
 
+/// The largest `|k|` for negative `.[k]` that [`Compiler::map_fold`] keeps in a bounded ring
+/// buffer instead of materializing the array (#8571).
+const MAP_FOLD_NEG_MAX: usize = 64;
+
 /// What the stage after a `map(f)` keeps of the array, when it is one the machine folds without
-/// building it ([`Compiler::map_fold`], #8377): its length, its first element (`first`, `.[0]`)
-/// or its last (`last`, `.[-1]`).
+/// building it ([`Compiler::map_fold`], #8377, #8571): its length, its `+` sum (`add`), its first
+/// element (`first`, `.[0]`), its last (`last`, `.[-1]`), a constant non-negative index `.[k]`,
+/// or a bounded negative index `.[-n]` (`2 <= n <= MAP_FOLD_NEG_MAX`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MapFold {
     Count,
+    Add,
     First,
     Last,
+    Nth(i64),
+    LastNth(usize),
 }
 
 /// Which paths a walking leaf yields ([`LeafCode::walks`], #8357, #8533).
@@ -2032,6 +2061,43 @@ fn native_path(b: &Builtin, collected: bool) -> bool {
 /// whole array first (#8582): that stage's index. A stage that reads the whole sequence
 /// (`length`, `.[k]`, a slice) clears the state, and a stage holding such a `map` inside it
 /// counts as one. A chain ([`Compiler::chain_len`]) ends before it.
+/// The [`MapFold`] a single stripped stage represents, when it is a foldable `map(f)` consumer
+/// (#8377, #8571).
+fn fold_of_stage(stage: &Expr) -> Option<MapFold> {
+    match strip(stage) {
+        Expr::Builtin(Builtin::Length) => Some(MapFold::Count),
+        Expr::Builtin(Builtin::Add) => Some(MapFold::Add),
+        Expr::Builtin(Builtin::First) | Expr::Index { idx: 0, key: None } => Some(MapFold::First),
+        Expr::Builtin(Builtin::Last) | Expr::Index { idx: -1, key: None } => Some(MapFold::Last),
+        Expr::Index { idx, key: None } if *idx > 0 => Some(MapFold::Nth(*idx)),
+        Expr::Index { idx, key: None } if *idx < -1 && *idx >= -(MAP_FOLD_NEG_MAX as i64) => {
+            Some(MapFold::LastNth((-*idx) as usize))
+        }
+        _ => None,
+    }
+}
+
+/// Peel a leading foldable consumer (`length`, `add`, `first`, `last`, `.[k]`) off `stage`,
+/// unwrapping parentheses and compound `Expr::Pipe` stages (such as `.[0].x` or `.[2].x.y`),
+/// returning the fold and any trailing stages to run on its result in order (#8571).
+fn peel_map_fold(stage: &Expr) -> Option<(MapFold, Vec<&Expr>)> {
+    fn go<'e>(e: &'e Expr, tail: &mut Vec<&'e Expr>) -> Option<MapFold> {
+        if let Some(fold) = fold_of_stage(e) {
+            return Some(fold);
+        }
+        let Expr::Pipe(stages) = strip(e) else {
+            return None;
+        };
+        let (first, rest) = stages.split_first()?;
+        let fold = go(first, tail)?;
+        tail.extend(rest.iter());
+        Some(fold)
+    }
+    let mut tail = Vec::new();
+    let fold = go(stage, &mut tail)?;
+    Some((fold, tail))
+}
+
 fn observable_pull(head: &Expr, stages: &[Expr]) -> Option<usize> {
     let observable_map =
         |n: &Expr| matches!(n, Expr::Builtin(Builtin::Map(g)) if !expr_is_inert(g, false));
@@ -2039,7 +2105,7 @@ fn observable_pull(head: &Expr, stages: &[Expr]) -> Option<usize> {
     for (at, stage) in stages.iter().enumerate() {
         match strip(stage) {
             Expr::Builtin(Builtin::Map(g)) => observable |= !expr_is_inert(g, false),
-            Expr::Builtin(Builtin::First) | Expr::Index { idx: 0, key: None } if observable => {
+            _ if observable && matches!(peel_map_fold(stage), Some((MapFold::First, _))) => {
                 return Some(at);
             }
             other => {
@@ -3489,15 +3555,26 @@ impl<'e> Compiler<'_, 'e> {
                 while i < stages.len() {
                     let s = &stages[i];
                     if i < last {
-                        if let Some((f, fold)) = self.map_fold(s, &stages[i + 1..]) {
+                        if let Some((f, fold, tail)) = self.map_fold(s, &stages[i + 1..]) {
                             self.map_fold_code(f, fold)?;
                             // Neither stage went through `expr_here`, whose end drops what a
-                            // last read in it leaves dead (`$x` in `map(. + $x[0])`).
-                            self.kills_after(s);
-                            self.kills_after(&stages[i + 1]);
+                            // last read in it leaves dead (`$x` in `(map(. + $x[0]))`).
+                            // `LastUse` walks through `Paren`, putting the kill on the inner
+                            // `map(f)` node itself.
+                            self.kills_after(strip(s));
                             self.settle_bounded(s);
-                            if i + 1 < last {
-                                self.settle_bounded(&stages[i + 1]);
+                            if tail.is_empty() {
+                                if i + 1 < last {
+                                    self.settle_bounded(&stages[i + 1]);
+                                }
+                            } else {
+                                let tail_last = tail.len() - 1;
+                                for (j, t) in tail.iter().enumerate() {
+                                    self.expr(t)?;
+                                    if j < tail_last || i + 1 < last {
+                                        self.settle_bounded(t);
+                                    }
+                                }
                             }
                             i += 2;
                             continue;
@@ -4661,73 +4738,86 @@ impl<'e> Compiler<'_, 'e> {
         Ok(())
     }
 
-    /// `map(f)` over a node of the document followed by `length`, `first`/`.[0]` or `last`/`.[-1]`
-    /// (#8377): `f` and the stage after it, when the machine runs the pair as a fold over
-    /// `.[] | f` that keeps only what the stage reads of the array ([`Self::map_fold_code`]).
-    /// jq builds the array (`[.[] | f]`) and then reads it, and those stages neither raise nor
-    /// have an effect over an array, so running `f` on every element in order and keeping a count
-    /// or one output answers what jq answers, with every effect and error of `f` in jq's order:
-    /// unlike the shipped route's lazy `first` (#725), no element is skipped. Not over a value
-    /// ([`Self::owned_top`]), where `map` is one leaf when its `[.[] | f]` is one (#8352) and
-    /// otherwise still builds the array through the prelude's body (`map(d(0)) | length` after
-    /// `[range(n)]`, #8571); not where the register tracks a path or a `?//` pattern stores, not
-    /// in yq mode, and not in a program with an extension. `map(f) | first` with an inert `f`
-    /// ([`expr_is_inert`]) is left to the lazy chain, which reads one element (#8408): nothing
-    /// the others would do is observable. The fold runs before [`Self::chain_len`] sees the pair
-    /// (#8582), so a `first` after an `f` that can raise never takes the lazy route.
-    fn map_fold(&self, head: &'e Expr, rest: &[Expr]) -> Option<(&'e Expr, MapFold)> {
-        if self.staged
-            || self.tracks
-            || self.shared
-            || self.undo
-            || self.extensions
-            || self.owned_top
-        {
+    /// `map(f)` (including parenthesized heads `(map(f))` and owned-value inputs) followed by
+    /// `length`, `add`, `first`/`.[0]`, `last`/`.[-1]`, constant `.[k]` (`k > 0` or
+    /// `-MAP_FOLD_NEG_MAX <= k < -1`), or a compound stage starting with one (such as `.[0].x` or
+    /// `.[2].x.y`) (#8377, #8571): `f`, the fold, and any peeled trailing stages, when the
+    /// machine runs the pair as a fold over `.[] | f` that keeps only what the stage reads of the
+    /// array ([`Self::map_fold_code`]).
+    ///
+    /// jq builds the array (`[.[] | f]`) and then reads it, so running `f` on every element in
+    /// order and keeping a count, sum, single element, or bounded trailing ring answers what jq
+    /// answers, with every effect and error of `f` in jq's order: unlike the shipped route's lazy
+    /// `first` (#725), no element is skipped, and for `add` the first catchable `+` error is
+    /// deferred until the walk finishes so a later error, `break`, `halt` or effect in `f` takes
+    /// precedence as in jq 1.7.1. Not where the register tracks a path or a `?//` pattern stores,
+    /// not in `compile_for_value`, not in yq mode, and not in a program with an extension.
+    /// `map(f) | first` (or `.[0]` / `.[0].x`) with an inert `f` ([`expr_is_inert`]) over a
+    /// potential document node is left to the lazy chain, which reads one element (#8408):
+    /// nothing the others would do is observable. The fold runs before [`Self::chain_len`] sees
+    /// the pair (#8582), so a `first` after an `f` that can raise never takes the lazy route.
+    fn map_fold(
+        &self,
+        head: &'e Expr,
+        rest: &'e [Expr],
+    ) -> Option<(&'e Expr, MapFold, Vec<&'e Expr>)> {
+        if self.staged || self.tracks || self.shared || self.undo || self.extensions {
             return None;
         }
-        let Expr::Builtin(Builtin::Map(f)) = head else {
+        let Expr::Builtin(Builtin::Map(f)) = strip(head) else {
             return None;
         };
-        let fold = match strip(rest.first()?) {
-            Expr::Builtin(Builtin::Length) => MapFold::Count,
-            Expr::Builtin(Builtin::First) | Expr::Index { idx: 0, key: None } => MapFold::First,
-            Expr::Builtin(Builtin::Last) | Expr::Index { idx: -1, key: None } => MapFold::Last,
-            _ => return None,
-        };
+        let (fold, tail) = peel_map_fold(rest.first()?)?;
         // An `f` that can neither raise nor have an effect: skipping the elements after the
         // first is unobservable, and the lazy chain ([`Self::chain_len`], #8408) reads one.
         if fold == MapFold::First && expr_is_inert(f, false) && self.chain_len(head, rest) > 0 {
             return None;
         }
-        Some((f, fold))
+        Some((f, fold, tail))
     }
 
     /// The fold [`Self::map_fold`] chose: `gen_collect`'s loop over `.[] | f` (a fork point,
-    /// `Each`, `f` inline), each output counted ([`Insn::Count`]) or kept in a slot rather than
-    /// appended to an accumulator, the slot's value the answer: `[in] -> [out]`.
+    /// `Each`, `f` inline), each output counted ([`Insn::Count`]), summed ([`Insn::FoldAdd`]),
+    /// kept in a slot or pushed into a bounded ring buffer ([`Insn::FoldLastNth`]) rather than
+    /// appended to an accumulator, the folded value the answer: `[in] -> [out]`.
     fn map_fold_code(&mut self, f: &'e Expr, fold: MapFold) -> C {
         let acc = self.slot()?;
         let init = self.konst(match fold {
             MapFold::Count => OwnedValue::Int(0),
-            MapFold::First | MapFold::Last => OwnedValue::Null,
+            MapFold::Add
+            | MapFold::First
+            | MapFold::Last
+            | MapFold::Nth(_)
+            | MapFold::LastNth(_) => OwnedValue::Null,
         });
         self.emit(Insn::Dup);
         self.emit(Insn::Const(init));
         self.emit(Insn::Store(acc));
-        let found = match fold {
-            MapFold::First => {
+        let aux = match fold {
+            MapFold::First | MapFold::Add => {
                 let s = self.slot()?;
                 self.emit(Insn::SetSlot(s, false));
                 Some(s)
             }
-            MapFold::Count | MapFold::Last => None,
+            MapFold::Nth(_) => {
+                let s = self.slot()?;
+                let zero = self.konst(OwnedValue::Int(0));
+                self.emit(Insn::Dup);
+                self.emit(Insn::Const(zero));
+                self.emit(Insn::Store(s));
+                Some(s)
+            }
+            MapFold::Count | MapFold::Last | MapFold::LastNth(_) => None,
         };
         let done = self.emit(Insn::Fork(0));
         self.emit(Insn::Each(false));
         self.expr(f)?;
-        match (fold, found) {
+        match (fold, aux) {
             (MapFold::Count, _) => {
                 self.emit(Insn::Count(acc));
+            }
+            (MapFold::Add, Some(err)) => {
+                self.emit(Insn::FoldAdd(acc, err));
             }
             (MapFold::First, Some(found)) => {
                 let kept = self.emit(Insn::JumpIfSet(found, 0));
@@ -4737,6 +4827,12 @@ impl<'e> Compiler<'_, 'e> {
                 self.patch(kept);
                 self.emit(Insn::Pop);
             }
+            (MapFold::Nth(k), Some(count)) => {
+                self.emit(Insn::FoldNth(acc, count, k));
+            }
+            (MapFold::LastNth(n), _) => {
+                self.emit(Insn::FoldLastNth(acc, n as u16));
+            }
             _ => {
                 self.emit(Insn::Store(acc));
             }
@@ -4744,7 +4840,23 @@ impl<'e> Compiler<'_, 'e> {
         self.emit(Insn::Backtrack);
         self.code.collects.push(self.here());
         self.patch(done);
-        self.emit(Insn::LoadMove(0, acc));
+        match (fold, aux) {
+            (MapFold::Add, Some(err)) => {
+                let failed = self.emit(Insn::JumpIfSet(err, 0));
+                self.emit(Insn::LoadMove(0, acc));
+                let end = self.emit(Insn::Jump(0));
+                self.patch(failed);
+                self.emit(Insn::LoadMove(0, err));
+                self.emit(Insn::Raise);
+                self.patch(end);
+            }
+            (MapFold::LastNth(n), _) => {
+                self.emit(Insn::LoadLastNth(acc, n as u16));
+            }
+            _ => {
+                self.emit(Insn::LoadMove(0, acc));
+            }
+        }
         Ok(())
     }
 

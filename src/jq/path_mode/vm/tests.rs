@@ -10,7 +10,7 @@ use alloc::collections::BTreeSet;
 use proptest::prelude::*;
 
 /// Every instruction, by [`compile::insn_name`].
-const INSTRUCTIONS: [&str; 60] = [
+const INSTRUCTIONS: [&str; 64] = [
     "Dup",
     "DupN",
     "Pop",
@@ -32,6 +32,10 @@ const INSTRUCTIONS: [&str; 60] = [
     "Descend",
     "SetSlot",
     "Count",
+    "FoldAdd",
+    "FoldNth",
+    "FoldLastNth",
+    "LoadLastNth",
     "Backtrack",
     "TryBegin",
     "TryEnd",
@@ -83,6 +87,20 @@ const INSTRUCTION_ROWS: &[(&str, &[&str])] = &[
     (
         "def r($n): if $n <= 0 then . else r($n - 1) end; [1,2,3] as $a | $a | map(., .) | length",
         &["6"],
+    ),
+    // `map(f) | add`, `.[k]` (`k > 0`) and `.[-n]` (`2 <= n <= 64`) as folds: `FoldAdd`,
+    // `FoldNth`, `FoldLastNth`, `LoadLastNth` (#8571).
+    (
+        "def r($n): if $n <= 0 then . else r($n - 1) end; [1,2,3] | map(. + 1) | add",
+        &["9"],
+    ),
+    (
+        "def r($n): if $n <= 0 then . else r($n - 1) end; [10,20,30] | map(. + 1) | .[1]",
+        &["21"],
+    ),
+    (
+        "def r($n): if $n <= 0 then . else r($n - 1) end; [10,20,30,40] | map(. + 1) | .[-2]",
+        &["31"],
     ),
     // A program that reads an extension (#8314, here in a `def` it never calls) takes its
     // program's own `label` body and its variables' values as values: `Own`, `OwnSlot`.
@@ -6764,8 +6782,9 @@ fn map_then_length_first_or_last_is_a_fold_8582() {
             ok(&["2"]),
             true,
         ),
-        ("[1,2,3] as $a | $a | map(. + 1) | .[1]", ok(&["3"]), false),
-        ("[1,2,3] | map(. + 1) | length", ok(&["3"]), false),
+        // `.[k]` (`k > 0`) and owned-value inputs also fold (#8571); standalone `map` still does not.
+        ("[1,2,3] as $a | $a | map(. + 1) | .[1]", ok(&["3"]), true),
+        ("[1,2,3] | map(. + 1) | length", ok(&["3"]), true),
         ("[1,2,3] as $a | $a | map(. + 1)", ok(&["[2,3,4]"]), false),
         // An inert `f` under `first`/`.[0]`: nothing skipped is observable, so the lazy chain
         // reads one element; under `length` or `last` the fold still runs.
@@ -8169,12 +8188,17 @@ fn array_and_map_chains_fuse_over_document_nodes_and_match_jq_8408_8377() {
         ),
         // - call inside `map`
         ("map(r) | length", (false, false, false)),
-        // - and with any other consumer they run the prelude's `map`
+        // - `.[1]` also folds (#8571), while a non-fold consumer (`.[:2]`) runs the prelude's `map`
         (
             "label $out | map(if . == 2 then break $out else . end) | .[1]",
+            (false, false, false),
+        ),
+        ("map(r) | .[1]", (false, false, false)),
+        (
+            "label $out | map(if . == 2 then break $out else . end) | .[:2]",
             (false, false, true),
         ),
-        ("map(r) | .[1]", (false, false, true)),
+        ("map(r) | .[:2]", (false, false, true)),
         // - generator after `[.[]]`
         ("[.[]] | .[]", (false, false, false)),
         // - `as` binding does not fuse (keeps `#8251` memo sharing on `[.[]] as $x | .[7]`)
@@ -9588,5 +9612,270 @@ fn last_use_kills_survive_fused_and_staged_leaves_8580() {
                 "Kill ({kill_pos}) must precede trailing allocation Leaf ({last_leaf_pos}) in {filter}"
             );
         });
+    }
+}
+
+/// #8571: `Compiler::map_fold` extends to `add` (with deferred catchable `+` error so `f` runs
+/// on every element in order), constant `.[k]` (`k > 0` and `-64 <= k < -1` via a bounded ring
+/// buffer, with larger negative indices falling back cleanly), parenthesized heads `(map(f))`,
+/// compound postfix stages (`map(f) | .[k].x` / `.[k].x.y`), and owned-value inputs (`owned_top`).
+#[test]
+fn map_fold_extensions_add_index_paren_compound_and_owned_8571() {
+    const F: &str = "def r($n): if $n <= 0 then . else r($n - 1) end; ";
+    let err = |msg: &str| Answer {
+        outputs: Vec::new(),
+        error: Some(String::from(msg)),
+    };
+    let compiles_as_fold = |filter: &str| {
+        with_prelude(|prelude| {
+            let it = Interp::new(prelude);
+            let code = compile::compile(&it, &program(&format!("{F}{filter}"))).expect("compiles");
+            let body = code.funcs.iter().any(|f| &*f.name == "_sp_map");
+            let acc = code.insns.iter().any(|i| matches!(i, Insn::NewAcc(_)));
+            let each = code.insns.iter().any(|i| matches!(i, Insn::Each(_)));
+            !body && !acc && each
+        })
+    };
+
+    // 1. All 5 extended shapes fold and match jq 1.7.1 answers.
+    let owned_rows: &[(&str, Answer, bool)] = &[
+        // `map(f) | add`
+        ("[1,2,3] | map(. + 1) | add", ok(&["9"]), true),
+        ("[] | map(. + 1) | add", ok(&["null"]), true),
+        ("[false] | map(.) | add", ok(&["false"]), true),
+        ("[false,null] | map(.) | add", ok(&["false"]), true),
+        ("[null,false] | map(.) | add", ok(&["false"]), true),
+        ("[1,null,2] | map(.) | add", ok(&["3"]), true),
+        ("[1.5,2.5] | map(.) | add", ok(&["4"]), true),
+        ("[0 * -1] | map(.) | add", ok(&["-0"]), true),
+        ("[0, (0 * -1)] | map(.) | add", ok(&["0"]), true),
+        ("[0 * -1, 0 * -1] | map(.) | add", ok(&["-0"]), true),
+        (r#"["a","b","c"] | map(.) | add"#, ok(&[r#""abc""#]), true),
+        ("[1,2,3] | map([.]) | add", ok(&["[1,2,3]"]), true),
+        ("[1,2,3] | map({a: .}) | add", ok(&[r#"{"a":3}"#]), true),
+        ("[1,2] | map(., . * 10) | add", ok(&["33"]), true),
+        ("[1,2,3] | map(empty) | add", ok(&["null"]), true),
+        (
+            r#"[1,"a",3] | map(if . == 3 then error("x") else . end) | add"#,
+            err("x"),
+            true,
+        ),
+        (
+            r#"[1,"a",3] | map(.) | add"#,
+            err(r#"number (1) and string ("a") cannot be added"#),
+            true,
+        ),
+        (
+            r#"["a",1,true] | map(.) | add"#,
+            err(r#"string ("a") and number (1) cannot be added"#),
+            true,
+        ),
+        (
+            r#"label $f | [1,"a",3] | map(if . == 3 then break $f else . end) | add"#,
+            ok(&[]),
+            true,
+        ),
+        (
+            r#"try ([1,"a",3] | map(.) | add) catch ."#,
+            ok(&[r#""number (1) and string (\"a\") cannot be added""#]),
+            true,
+        ),
+        (
+            "def add: 99; [1,2,3] | map(. + 1) | add",
+            ok(&["99"]),
+            false,
+        ),
+        // `map(f) | .[k]` for positive `k > 0` and negative `-64 <= k < -1`
+        ("[10,20,30,40] | map(. + 1) | .[2]", ok(&["31"]), true),
+        ("[10,20,30,40] | map(. + 1) | .[10]", ok(&["null"]), true),
+        ("[] | map(. + 1) | .[2]", ok(&["null"]), true),
+        ("[10,20,30,40] | map(. + 1) | .[-2]", ok(&["31"]), true),
+        ("[10,20,30,40] | map(. + 1) | .[-4]", ok(&["11"]), true),
+        ("[10,20,30,40] | map(. + 1) | .[-5]", ok(&["null"]), true),
+        ("[] | map(. + 1) | .[-2]", ok(&["null"]), true),
+        ("[1,2,3] | map(., . * 10) | .[3]", ok(&["20"]), true),
+        ("[1,2,3] | map(., . * 10) | .[-3]", ok(&["20"]), true),
+        (
+            r#"[1,2,3,4] | map(if . == 4 then error("late") else . end) | .[1]"#,
+            err("late"),
+            true,
+        ),
+        (
+            r#"[1,2,3,4] | map(if . == 4 then error("late") else . end) | .[-2]"#,
+            err("late"),
+            true,
+        ),
+        // Larger negative indices (`|k| > 64`) fall back cleanly without folding.
+        ("[10,20,30,40] | map(. + 1) | .[-64]", ok(&["null"]), true),
+        ("[10,20,30,40] | map(. + 1) | .[-65]", ok(&["null"]), false),
+        (
+            "[10,20,30,40] | map(. + 1) | .[-1000000000]",
+            ok(&["null"]),
+            false,
+        ),
+        // Parenthesized head
+        ("[1,2,3] | (map(. + 1)) | length", ok(&["3"]), true),
+        ("[1,2,3] | ((map(. + 1))) | first", ok(&["2"]), true),
+        ("[10,20,30] | (map(. + 1)) | .[2]", ok(&["31"]), true),
+        ("[10,20,30] | (map(. + 1)) | .[-2]", ok(&["21"]), true),
+        ("[1,2,3] | (map(. + 1)) | add", ok(&["9"]), true),
+        ("[10,20,30] | (map(. + 1))[1]", ok(&["21"]), true),
+        // Compound `.[k].x` and `.[k].x.y`
+        ("[10,20,30] | map({x: (. + 1)}) | .[0].x", ok(&["11"]), true),
+        ("[10,20,30] | map({x: (. + 1)}) | .[2].x", ok(&["31"]), true),
+        (
+            "[10,20,30] | map({x: (. + 1)}) | .[-1].x",
+            ok(&["31"]),
+            true,
+        ),
+        (
+            "[10,20,30] | map({x: (. + 1)}) | .[-2].x",
+            ok(&["21"]),
+            true,
+        ),
+        (
+            "[10,20,30] | map({x: {y: (. + 1)}}) | .[1].x.y",
+            ok(&["21"]),
+            true,
+        ),
+        (
+            "[10,20,30] | (map({x: (. + 1)})) | ((.[0]).x)",
+            ok(&["11"]),
+            true,
+        ),
+        (
+            r#"[1,2,3] | map(if . == 2 then error("e") else . end) | .[0].x"#,
+            err("e"),
+            true,
+        ),
+        // Owned-value inputs (`owned_top`), including `[range(N)] | map(r(0)) | length`
+        ("[range(10)] | map(r(0)) | length", ok(&["10"]), true),
+        ("[range(5)] | map(r(0) + 1) | add", ok(&["15"]), true),
+        ("[range(5)] | map(. + 1) | .[3]", ok(&["4"]), true),
+        ("[range(5)] | map(. + 1) | .[-3]", ok(&["3"]), true),
+        (
+            "5 | map(. + 1) | add",
+            err("Cannot iterate over number (5)"),
+            true,
+        ),
+        (
+            "5 | map(. + 1) | .[2]",
+            err("Cannot iterate over number (5)"),
+            true,
+        ),
+        (
+            "5 | map(. + 1) | .[-2]",
+            err("Cannot iterate over number (5)"),
+            true,
+        ),
+        // Re-entering a fold via backtracking resets all fold slots cleanly.
+        (
+            "([1,2,3,4], [5,6]) | map(. + 1) | .[-3]",
+            ok(&["3", "null"]),
+            true,
+        ),
+        (
+            r#"([1,"a"], [3,4]) | try (map(.) | add) catch ."#,
+            ok(&[r#""number (1) and string (\"a\") cannot be added""#, "7"]),
+            true,
+        ),
+    ];
+    for (filter, want, folds) in owned_rows {
+        let full = format!("{F}{filter}");
+        assert_eq!(machine(&full), *want, "{filter}");
+        assert_eq!(compiles_as_fold(filter), *folds, "{filter}");
+    }
+
+    // 2. Document-node runs (`Vm<DocVal>`), including `DocVal::Node` null/number/literal paths
+    // in `FoldAdd`, `FoldNth`, and `FoldLastNth`.
+    for (filter, doc, want) in [
+        ("map(.) | add", "[1,2,3]", ok(&["6"])),
+        ("map(. + 1) | add", "[1,2,3]", ok(&["9"])),
+        ("map(.) | add", "[null,1,2]", ok(&["3"])),
+        (
+            "map(if . == 2 then . + 0 else . end) | add",
+            "[null,1,2]",
+            ok(&["3"]),
+        ),
+        ("map(.) | add", "[1,null,2]", ok(&["3"])),
+        ("map(.) | add", "[1.000,null]", ok(&["1.000"])),
+        ("map(.) | add", "[null,1.000]", ok(&["1.000"])),
+        ("map(.) | add", "[1.000,0]", ok(&["1"])),
+        ("map(.) | add", "[-0]", ok(&["-0"])),
+        ("map(.) | add", "[0,-0]", ok(&["0"])),
+        ("map(.) | add", "[-0,-0]", ok(&["-0"])),
+        ("map(.) | add", r#"["a","b","c"]"#, ok(&[r#""abc""#])),
+        (
+            "map(.) | add",
+            r#"[1,"a",3]"#,
+            err(r#"number (1) and string ("a") cannot be added"#),
+        ),
+        ("map(.) | .[1]", "[1,1.000,3]", ok(&["1.000"])),
+        ("map(.) | .[-2]", "[1,1.000,3]", ok(&["1.000"])),
+        ("map(.) | .[-2]", "[1]", ok(&["null"])),
+        ("map(.) | .[-2]", "[]", ok(&["null"])),
+        ("(map(. + 1)) | length", "[1,2,3]", ok(&["3"])),
+        ("map({x: (. + 1)}) | .[0].x", "[10,20,30]", ok(&["11"])),
+        (
+            "sort_by(.) | map(. + 1) | .[0].x",
+            r#"[2,1,"x"]"#,
+            err(r#"string ("x") and number (1) cannot be added"#),
+        ),
+    ] {
+        let full = format!("{F}{filter}");
+        assert_eq!(over_document(&full, doc), Some(want), "{filter} on {doc}");
+    }
+
+    // 3. `LastUse` kills are preserved (no #8580 leak) for parenthesized heads, `add`, `.[k]`,
+    // `.[-k]`, and compound `.[k].x` (both when `$x` dies in `map` and when `$x` also reads in
+    // the peeled tail).
+    let kills = |filter: &str| {
+        with_prelude(|prelude| {
+            let it = Interp::new(prelude);
+            let code = compile::compile(&it, &program(filter)).expect("compiles");
+            code.insns
+                .iter()
+                .filter(|i| matches!(i, Insn::Kill(_) | Insn::LoadLast(..)))
+                .count()
+        })
+    };
+    for (fold_expr, control_expr, want) in [
+        (
+            "(map(. + $x[0])) | length | . + 1",
+            "(map(. + $x[0])) | . | length | . + 1",
+            "4",
+        ),
+        (
+            "((map(. + $x[0]))) | add | . + 1",
+            "((map(. + $x[0]))) | . | add | . + 1",
+            "22",
+        ),
+        (
+            "map(. + $x[0]) | .[1] | . + 1",
+            "map(. + $x[0]) | . | .[1] | . + 1",
+            "8",
+        ),
+        (
+            "map(. + $x[0]) | .[-2] | . + 1",
+            "map(. + $x[0]) | . | .[-2] | . + 1",
+            "8",
+        ),
+        (
+            "(map({x: (. + $x[0])})) | .[0].x | . + 1",
+            "(map({x: (. + $x[0])})) | . | .[0].x | . + 1",
+            "7",
+        ),
+        (
+            "map({x: (. + $x[0])}) | (.[0] | .x + $x[0]) | . + 1",
+            "map({x: (. + $x[0])}) | (., empty) | (.[0] | .x + $x[0]) | . + 1",
+            "12",
+        ),
+    ] {
+        let fold = format!("{F}[1,2,3] as $a | [5] as $x | $a | {fold_expr}");
+        let control = format!("{F}[1,2,3] as $a | [5] as $x | $a | {control_expr}");
+        assert_eq!(machine(&fold), ok(&[want]), "{fold}");
+        assert_eq!(machine(&control), ok(&[want]), "{control}");
+        assert!(kills(&control) > 0, "{control}");
+        assert_eq!(kills(&fold), kills(&control), "{fold}");
     }
 }

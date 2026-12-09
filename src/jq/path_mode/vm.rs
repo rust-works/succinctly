@@ -932,12 +932,20 @@ struct Closure {
     frame: isize,
 }
 
-/// A frame's slot: a variable's value, a closure parameter, a `[...]` accumulator, or the path
-/// register a `path(f)` keeps while `f` runs ([`compile::Insn::PathBegin`]).
+/// Bounded ring buffer of the last `n` values kept by `map(f) | .[-n]` ([`Slot::Ring`], #8571).
+struct Ring<V> {
+    buf: Vec<V>,
+    head: usize,
+}
+
+/// A frame's slot: a variable's value, a closure parameter, a `[...]` accumulator, a bounded ring
+/// buffer for `map(f) | .[-n]`, or the path register a `path(f)` keeps while `f` runs
+/// ([`compile::Insn::PathBegin`]).
 enum Slot<V = OwnedValue> {
     Val(V),
     Clo(Closure),
     Acc(Vec<OwnedValue>),
+    Ring(Box<Ring<V>>),
     Reg(Box<Reg>),
 }
 
@@ -4037,6 +4045,55 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 };
                 set_slot_val(slot, V::owned(OwnedValue::Int(n.saturating_add(1))));
             }
+            Insn::FoldAdd(acc, err) => {
+                let acc_at = self.slot_at(0, *acc);
+                let err_at = self.slot_at(0, *err);
+                if let (Slot::Val(e), Slot::Val(a), Some(ro)) = (
+                    &self.slots[err_at],
+                    &self.slots[acc_at],
+                    self.data.top().as_owned(),
+                ) {
+                    if matches!(e.as_owned(), Some(OwnedValue::Bool(false))) {
+                        if let Some(lo) = a.as_owned() {
+                            if let Some(res) = fast_jq_bin(ArithOp::Add, lo, ro) {
+                                self.data.drop_top();
+                                if let Slot::Val(a) = &mut self.slots[acc_at] {
+                                    if let Some(OwnedValue::Int(n)) = a.as_owned_mut() {
+                                        *n = res;
+                                        return Ok(next);
+                                    }
+                                }
+                                set_slot_val(
+                                    &mut self.slots[acc_at],
+                                    V::owned(OwnedValue::Int(res)),
+                                );
+                                return Ok(next);
+                            }
+                        }
+                    }
+                }
+                let v = self.data.pop();
+                self.step_fold_add_slow(acc_at, err_at, v)?;
+            }
+            Insn::FoldNth(acc, count, k) => {
+                if let Slot::Val(v) = self.slot(0, *count) {
+                    if let Some(OwnedValue::Int(n)) = v.as_owned_mut() {
+                        if *n < 0 {
+                            self.data.drop_top();
+                        } else if *n < *k {
+                            *n += 1;
+                            self.data.drop_top();
+                        } else {
+                            *n = -1;
+                            let top = self.data.pop();
+                            set_slot_val(self.slot(0, *acc), top);
+                            self.check_memory()?;
+                        }
+                    }
+                }
+            }
+            Insn::FoldLastNth(s, n) => self.step_fold_last_nth(*s, *n as usize)?,
+            Insn::LoadLastNth(s, n) => self.step_load_last_nth(*s, *n as usize)?,
             Insn::Backtrack => return Ok(Flow::Back),
             Insn::TryBegin(h) => {
                 let handler = h.map_or(Handler::None, Handler::Code);
@@ -4398,6 +4455,88 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         };
         self.check_built(&val)?;
         self.push_owned(val)
+    }
+
+    #[inline(never)]
+    fn step_fold_add_slow(&mut self, acc_at: usize, err_at: usize, v: V) -> Result<(), Raise> {
+        if matches!(&self.slots[err_at], Slot::Val(e) if e.as_owned().is_some_and(truthy)) {
+            v.drop_fast();
+            return Ok(());
+        }
+        if matches!(&self.slots[acc_at], Slot::Val(a) if matches!(a.as_owned(), Some(OwnedValue::Null)))
+        {
+            set_slot_val(&mut self.slots[acc_at], v);
+            return self.check_memory();
+        }
+        let right = self.promote(v)?;
+        if matches!(right, OwnedValue::Null) {
+            return Ok(());
+        }
+        let Slot::Val(acc) = core::mem::replace(&mut self.slots[acc_at], Slot::Val(V::null()))
+        else {
+            // patchcov: coverage tolerate-line reason="unreachable: FoldAdd's accumulator slot is always Slot::Val"
+            return Ok(());
+        };
+        let left = self.promote(acc)?;
+        if matches!(left, OwnedValue::Null) {
+            set_slot_val(&mut self.slots[acc_at], V::owned(right));
+            return self.check_memory();
+        }
+        if let Some(res) = fast_jq_bin(ArithOp::Add, &left, &right) {
+            left.drop_fast();
+            right.drop_fast();
+            set_slot_val(&mut self.slots[acc_at], V::owned(OwnedValue::Int(res)));
+            return Ok(());
+        }
+        let added = if adds_owned(ArithOp::Add, &left) {
+            add_owned(left, &right)
+        } else {
+            combine(ArithOp::Add, &left, &right)
+        };
+        match added {
+            Ok(val) => {
+                self.check_built(&val)?;
+                set_slot_val(&mut self.slots[acc_at], V::owned(val));
+                Ok(())
+            }
+            Err(e) => {
+                set_slot_val(&mut self.slots[err_at], V::owned(e.payload()));
+                Ok(())
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn step_fold_last_nth(&mut self, slot: u16, n: usize) -> Result<(), Raise> {
+        let v = self.data.pop();
+        let at = self.slot_at(0, slot);
+        if let Slot::Ring(ring) = &mut self.slots[at] {
+            if ring.buf.len() < n {
+                ring.buf.push(v);
+            } else {
+                let old = core::mem::replace(&mut ring.buf[ring.head], v);
+                old.drop_fast();
+                ring.head += 1;
+                if ring.head == n {
+                    ring.head = 0;
+                }
+            }
+        } else {
+            let mut buf = Vec::with_capacity(n);
+            buf.push(v);
+            self.slots[at] = Slot::Ring(Box::new(Ring { buf, head: 0 }));
+        }
+        self.check_memory()
+    }
+
+    #[inline(never)]
+    fn step_load_last_nth(&mut self, slot: u16, n: usize) -> Result<(), Raise> {
+        let at = self.slot_at(0, slot);
+        let val = match core::mem::replace(&mut self.slots[at], Slot::Val(V::null())) {
+            Slot::Ring(mut ring) if ring.buf.len() == n => ring.buf.swap_remove(ring.head),
+            _ => V::null(),
+        };
+        self.replace_top(val)
     }
 
     #[inline(never)]
