@@ -3635,11 +3635,17 @@ pub(crate) fn run_program(
 ///   live state of the enclosing program, which the machine does not see; `TrackedVar` carries its
 ///   own `OwnedValue`, which `compile_for_value` compiles directly to `Insn::Const` without
 ///   promoting identities (#8391);
-/// - every function and `$variable` it calls is defined in it or is jq's ([`resolve_all_jq`]):
-///   one an enclosing program defines, or a named argument, is not seen either;
-/// - no `input`/`inputs`, whose reader is the shipped route's;
-/// - no `label`/`break`, and nothing that can observe jq's label numbering
-///   ([`LabelHints::observes_label_values`]), which counts from the start of the whole program;
+/// - every function and `$variable` it calls is defined in it or is jq's ([`resolve_all`]):
+///   one an enclosing program defines, or a named argument, is not seen either (`resolve_all`, not
+///   `resolve_all_jq`, so an outer `break` in `main` cannot hide an outer `break` or unresolved
+///   name inside a local `def`, #8533);
+/// - `input`/`inputs` read the same thread-local queue as the shipped route (`Insn::Input` /
+///   `Insn::Inputs`, #8533);
+/// - `label`/`break` are allowed (including breaks to enclosing outer labels outside the stage,
+///   which are pre-bound in `main`'s first slots and mapped back to `Control::Break(name)` on
+///   escape, #8533) as long as nothing can observe jq's label numbering
+///   ([`LabelHints::observes_label_values`]), which counts from the start of the whole program,
+///   and no inner label shadows an enclosing outer label;
 /// - code that never asks a value's identity and reads no succinctly extension: a run that can
 ///   would promote the value's identities first ([`Interp::prepare`]), which copies every shared
 ///   part and so costs what the bridge does.
@@ -3647,7 +3653,7 @@ pub(crate) fn run_program(
 /// And not from inside such a run: a part of it the shipped evaluator answers re-enters the bridge,
 /// which then writes its value out as before.
 ///
-/// [`resolve_all_jq`]: super::resolve::resolve_all_jq
+/// [`resolve_all`]: super::resolve::resolve_all
 pub(crate) fn shared_value_code(program: &Expr) -> Option<SharedValueCode> {
     #[cfg(feature = "std")]
     {
@@ -3657,21 +3663,38 @@ pub(crate) fn shared_value_code(program: &Expr) -> Option<SharedValueCode> {
         let mut labels = LabelHints::default();
         let foreign = any_subexpr(program, &mut |e| {
             labels.note(e);
-            matches!(
-                e,
-                Expr::Label { .. }
-                    | Expr::Break(_)
-                    | Expr::Builtin(Builtin::Input | Builtin::Inputs)
-            ) || declined_construct(e).is_some()
+            declined_construct(e).is_some()
         });
-        if foreign || labels.observes_label_values(program) {
+        if foreign {
             return None;
         }
-        if !super::resolve::resolve_all_jq(&mut program.clone()).is_empty() {
+        let mut outer_labels: Vec<String> = Vec::new();
+        for err in super::resolve::resolve_all(&mut program.clone()) {
+            match err {
+                super::resolve::ResolveError::Break(u) => {
+                    if !outer_labels.contains(&u.name) {
+                        outer_labels.push(u.name);
+                    }
+                }
+                _ => return None,
+            }
+        }
+        if !outer_labels.is_empty() {
+            labels.label = true;
+            if labels.raises_computed
+                || any_subexpr(
+                    program,
+                    &mut |e| matches!(e, Expr::Label { name, .. } if outer_labels.contains(name)),
+                )
+            {
+                return None;
+            }
+        }
+        if labels.observes_label_values(program) {
             return None;
         }
-        let code = vm::compile_for_value(program)?;
-        (!code.identities() && !code.extensions()).then_some(SharedValueCode(code))
+        let code = vm::compile_for_value(program, &outer_labels)?;
+        (!code.identities() && !code.extensions()).then_some(SharedValueCode { code, outer_labels })
     }
     #[cfg(not(feature = "std"))]
     {
@@ -3692,8 +3715,12 @@ pub(crate) fn bridge_may_ask() -> bool {
     true
 }
 
-/// [`shared_value_code`]'s answer: code [`run_shared_value`] runs.
-pub(crate) struct SharedValueCode(vm::Compiled);
+/// [`shared_value_code`]'s answer: code [`run_shared_value`] runs, together with the names of any
+/// enclosing outer labels (`0..outer_labels.len()`) pre-bound in `main`'s first slots (#8533).
+pub(crate) struct SharedValueCode {
+    code: vm::Compiled,
+    outer_labels: Vec<String>,
+}
 
 #[cfg(feature = "std")]
 std::thread_local! {
@@ -3722,10 +3749,19 @@ pub(crate) fn run_shared_value(
     vm::note(CallMachineEvent::SharedValue);
     with_prelude(|prelude| {
         let interp = Interp::in_mode(prelude, EvalTag::Jq);
+        // Reserve ids `0..outer_labels.len()` for enclosing labels outside this stage (#8533), so
+        // inner `label`s never collide with them and an escaping `Raise::Break(id)` maps back to
+        // `Control::Break(name)`.
+        interp.next_label.set(code.outer_labels.len() as u64);
         // The code asks no identity, so the value keeps the storage it is held with, as a routed
         // run's document does (`run_program_seeing`).
-        interp.key_ids.set(code.0.hands_out_keys());
-        control_of(vm::run(&interp, &code.0, input, on_value))
+        interp.key_ids.set(code.code.hands_out_keys());
+        match vm::run(&interp, &code.code, input, on_value) {
+            Err(Raise::Break(id)) if (id as usize) < code.outer_labels.len() => {
+                Some(Control::Break(code.outer_labels[id as usize].clone()))
+            }
+            other => control_of(other),
+        }
     })
 }
 

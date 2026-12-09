@@ -1709,6 +1709,11 @@ pub(super) struct PathWalk {
     stack: Vec<(OwnedValue, usize)>,
     /// The keys from the input to the container on top of `stack`.
     path: Vec<OwnedValue>,
+    /// Whether to yield only childless nodes (`leaf_paths`, #8533) rather than every non-root
+    /// node (`paths`, #8357).
+    leaves: bool,
+    /// Pending root leaf `[]` when `leaves` is true and the input itself is childless.
+    root_leaf: bool,
 }
 
 impl PathWalk {
@@ -1716,14 +1721,33 @@ impl PathWalk {
         let mut walk = Self {
             stack: alloc::vec![(input, 0)],
             path: Vec::new(),
+            leaves: false,
+            root_leaf: false,
         };
         walk.settle();
         walk
     }
 
+    pub(super) fn leaves(input: OwnedValue) -> Self {
+        if length(&input) == 0 {
+            return Self {
+                stack: Vec::new(),
+                path: Vec::new(),
+                leaves: true,
+                root_leaf: true,
+            };
+        }
+        Self {
+            stack: alloc::vec![(input, 0)],
+            path: Vec::new(),
+            leaves: true,
+            root_leaf: false,
+        }
+    }
+
     /// Whether another path remains.
     pub(super) fn more(&self) -> bool {
-        !self.stack.is_empty()
+        self.root_leaf || !self.stack.is_empty()
     }
 
     /// Leave every container with no element left to visit.
@@ -1742,31 +1766,40 @@ impl PathWalk {
 
     /// The next path, entering its node when the node has elements of its own.
     pub(super) fn next(&mut self) -> Option<OwnedValue> {
-        let (container, next) = self.stack.last_mut()?;
-        let i = *next;
-        *next += 1;
-        let (key, node) = match container {
-            OwnedValue::Array(items) => (OwnedValue::Int(i as i64), items[i].clone()),
-            OwnedValue::Object(map) => {
-                let (key, node) = &map.iter_stored().as_slice()[i];
-                let mut key = OwnedValue::String(key.clone());
-                if super::super::eval::has_children(node) {
-                    super::super::eval::share_path_component(&mut key);
+        if self.root_leaf {
+            self.root_leaf = false;
+            return Some(OwnedValue::Array(ArrayVec::new()));
+        }
+        loop {
+            let (container, next) = self.stack.last_mut()?;
+            let i = *next;
+            *next += 1;
+            let (key, node) = match container {
+                OwnedValue::Array(items) => (OwnedValue::Int(i as i64), items[i].clone()),
+                OwnedValue::Object(map) => {
+                    let (key, node) = &map.iter_stored().as_slice()[i];
+                    let mut key = OwnedValue::String(key.clone());
+                    if super::super::eval::has_children(node) {
+                        super::super::eval::share_path_component(&mut key);
+                    }
+                    (key, node.clone())
                 }
-                (key, node.clone())
+                // patchcov: coverage tolerate-line reason="unreachable: settle leaves only a container with an element to visit"
+                _ => return None,
+            };
+            self.path.push(key);
+            if length(&node) > 0 {
+                self.stack.push((node, 0));
+                if self.leaves {
+                    continue;
+                }
+                return Some(OwnedValue::Array(ArrayVec::from_slice(&self.path)));
             }
-            // patchcov: coverage tolerate-line reason="unreachable: settle leaves only a container with an element to visit"
-            _ => return None,
-        };
-        self.path.push(key);
-        let out = OwnedValue::Array(ArrayVec::from_slice(&self.path));
-        if length(&node) > 0 {
-            self.stack.push((node, 0));
-        } else {
+            let out = OwnedValue::Array(ArrayVec::from_slice(&self.path));
             self.path.pop();
             self.settle();
+            return Some(out);
         }
-        Some(out)
     }
 }
 
@@ -3122,7 +3155,10 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         let code = self.code;
         let main = &code.funcs[code.main as usize];
         self.push_frame(code.main, -1, (NO_RET, -1), Counts::fresh(code.main))?;
-        for _ in 0..main.nslots {
+        for id in 0..code.outer_labels {
+            self.push_slot(Slot::Val(V::owned(OwnedValue::Int(i64::from(id)))))?;
+        }
+        for _ in code.outer_labels..main.nslots {
             self.push_slot(Slot::Val(V::null()))?;
         }
         self.push(input)?;
@@ -3981,10 +4017,14 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 None => {}
             }
         }
-        // `paths` alone (#8357): walked here, a path per resume.
-        if leaf.walks {
+        // `paths` and `leaf_paths` alone (#8357, #8533): walked here, a path per resume.
+        if let Some(kind) = leaf.walks {
             self.check_clock()?;
-            return self.walk_paths(Box::new(PathWalk::new(input)), pc + 1);
+            let walk = match kind {
+                compile::WalkPaths::All => PathWalk::new(input),
+                compile::WalkPaths::Leaves => PathWalk::leaves(input),
+            };
+            return self.walk_paths(Box::new(walk), pc + 1);
         }
         // A native sort leaf over a value (#8311): sorted here, its keys computed on
         // `Interp::eval`, in place of the existing evaluator, which would write the value out and
@@ -5686,9 +5726,14 @@ fn decide_if(program: &Expr, mode: EvalTag, wanted: bool) -> Option<Compiled> {
 /// is noted, since no route was decided: the program's route is the shipped evaluator's.
 #[cold]
 #[inline(never)]
-pub(super) fn compile_for_value(program: &Expr) -> Option<Compiled> {
+pub(super) fn compile_for_value(program: &Expr, outer_labels: &[String]) -> Option<Compiled> {
     let code = with_prelude(|prelude| {
-        compile::compile_for_value(&Interp::in_mode(prelude, EvalTag::Jq), program).ok()
+        compile::compile_for_value(
+            &Interp::in_mode(prelude, EvalTag::Jq),
+            program,
+            outer_labels,
+        )
+        .ok()
     })?;
     Some(Compiled {
         code,

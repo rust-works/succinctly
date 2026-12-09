@@ -475,11 +475,20 @@ pub(super) struct LeafCode {
     /// runs as the shape says, without `Interp::eval`, and gives the general path anything it
     /// does not answer itself.
     pub fast: Option<FastLeaf>,
-    /// `paths` alone, its outputs not collected (#8357): over a value the machine walks it
-    /// itself, one path per resume ([`super::PathWalk`]), where the prelude's
-    /// `path(..) | select(length > 0)` cost 2.3x the shipped route's instructions and a native
-    /// leaf would build every path before the first was used (`first(paths)`).
-    pub walks: bool,
+    /// `paths` or `leaf_paths` alone, its outputs not collected (#8357, #8533): over a value the
+    /// machine walks it itself, one path per resume ([`super::PathWalk`]), where the prelude's
+    /// `path(..)` bodies cost 2.3x the shipped route's instructions (and set [`Code::identities`])
+    /// and a native leaf would build every path before the first was used (`first(paths)`).
+    pub walks: Option<WalkPaths>,
+}
+
+/// Which paths a walking leaf yields ([`LeafCode::walks`], #8357, #8533).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WalkPaths {
+    /// Every non-root path (`paths`).
+    All,
+    /// Only childless nodes, including the root when childless (`leaf_paths`).
+    Leaves,
 }
 
 /// A leaf shape that answers over values without `Interp::eval` (#8221). Every case answers one
@@ -761,6 +770,11 @@ pub(super) struct Code {
     /// owned value it gives the document back to the shipped route (`Vm::node_owned`). Every
     /// leaf is then [`LeafCode::shipped`].
     pub keeps_nodes: bool,
+    /// Labels bound outside `main` (#8533): `main`'s slots `0..outer_labels` are pre-seeded with
+    /// label ids `0..outer_labels` and no `Handler::Label` catches them, so a `break` to one
+    /// unwinds out of `vm::run` with `Raise::Break(id)` for the bridge to map back to
+    /// `Control::Break(name)`. Zero on every routed run.
+    pub outer_labels: u16,
 }
 
 /// A `|=` target that can raise only before its first path (#8248): constant field and index
@@ -905,19 +919,27 @@ struct Compiler<'c, 'e> {
     /// would write the shared value out as JSON with no budget), and `Expr::TrackedVar` compiles
     /// directly as an owned constant without copying shared subtrees.
     shared: bool,
+    /// Enclosing labels outside `program` (#8533), pre-bound in `main`'s first slots.
+    outer_labels: &'e [String],
 }
 
 /// Compile `program`, or say why the machine declines it.
 pub(super) fn compile<'e>(it: &Interp<'e>, program: &'e Expr) -> Result<Code, String> {
     super::note(super::super::CallMachineEvent::Compiled);
-    compile_moving(it, program, true, true, true, false)
+    compile_with(it, program, true, true, true, false, &[], true)
 }
 
-/// Compile `program` to run over a shared value as it is held (#7946, #8391): every prelude
-/// builtin runs on the machine's own bytecode instead of delegating back to the shipped evaluator.
+/// Compile `program` as a bridge stage over a shared value as it is held (#7946, #8391, #8533):
+/// every prelude builtin runs on the machine's own bytecode instead of delegating back to the
+/// shipped evaluator, `outer_labels` are pre-bound in `main`'s first slots, and label counting is
+/// off (the caller has already verified `program` does not observe jq's label numbering).
 #[cfg_attr(not(feature = "std"), allow(dead_code))]
-pub(super) fn compile_for_value<'e>(it: &Interp<'e>, program: &'e Expr) -> Result<Code, String> {
-    compile_moving(it, program, true, true, true, true)
+pub(super) fn compile_for_value<'e>(
+    it: &Interp<'e>,
+    program: &'e Expr,
+    outer_labels: &'e [String],
+) -> Result<Code, String> {
+    compile_with(it, program, true, true, true, true, outer_labels, false)
 }
 
 /// [`compile`] with or without last-use moves (`moves: false`: every read a `Load`, no `Kill`),
@@ -932,17 +954,19 @@ pub(super) fn compile_built<'e>(
     jumps: bool,
     leaves: bool,
 ) -> Result<Code, String> {
-    compile_moving(it, program, moves, jumps, leaves, false)
+    compile_with(it, program, moves, jumps, leaves, false, &[], true)
 }
 
-#[allow(clippy::fn_params_excessive_bools)]
-fn compile_moving<'e>(
+#[allow(clippy::fn_params_excessive_bools, clippy::too_many_arguments)]
+fn compile_with<'e>(
     it: &Interp<'e>,
     program: &'e Expr,
     moves: bool,
     jumps: bool,
     leaves: bool,
     shared: bool,
+    outer_labels: &'e [String],
+    count_labels: bool,
 ) -> Result<Code, String> {
     if any_subexpr(program, &mut declined_anywhere) {
         return Err(String::from("a form the machine does not run"));
@@ -963,10 +987,21 @@ fn compile_moving<'e>(
     // own text holds a path expression that can ask the identity of a value it did not navigate
     // to ([`asks_identity`]) compiles again without native leaves (#8248). A pass that changes
     // nothing more is the last.
-    let (mut tracks, mut paths) = (false, counts_labels(program, it.mode));
+    let labels = count_labels && counts_labels(program, it.mode);
+    let (mut tracks, mut paths) = (false, labels);
     loop {
         let (code, saw_paths, saw_tracking) = compile_pass(
-            it, program, moves, jumps, leaves, tracks, paths, extensions, shared,
+            it,
+            program,
+            moves,
+            jumps,
+            leaves,
+            tracks,
+            paths,
+            extensions,
+            shared,
+            labels,
+            outer_labels,
         )?;
         if (paths || !saw_paths) && (tracks || !saw_tracking) {
             // A leaf reads an extension on the shipped evaluator over a node of the document
@@ -1210,7 +1245,11 @@ fn compile_pass<'e>(
     paths: bool,
     extensions: bool,
     shared: bool,
+    labels: bool,
+    outer_labels: &'e [String],
 ) -> Result<(Code, bool, bool), String> {
+    let outer_label_count =
+        u16::try_from(outer_labels.len()).map_err(|_| String::from("too many labels"))?;
     let mut c = Compiler {
         it,
         code: Code {
@@ -1233,6 +1272,7 @@ fn compile_pass<'e>(
                 let rules = Rules::of_mode(it.mode);
                 !rules.native_operators() || !rules.depth_first()
             },
+            outer_labels: outer_label_count,
         },
         pending: Vec::new(),
         deferred: BTreeMap::new(),
@@ -1253,7 +1293,7 @@ fn compile_pass<'e>(
         saw_paths: false,
         saw_path_forms: false,
         saw_effects: false,
-        labels: counts_labels(program, it.mode),
+        labels,
         alternatives: any_subexpr(program, &mut |e| {
             matches!(
                 e,
@@ -1274,6 +1314,7 @@ fn compile_pass<'e>(
             !rules.native_operators() || !rules.depth_first()
         },
         shared,
+        outer_labels,
     };
     let main = c.new_func("", 0, 0, Vec::new());
     c.pending.push((main, Body::Main(program), Vec::new()));
@@ -1669,6 +1710,31 @@ fn needs_the_machine(e: &Expr) -> bool {
                 || is_dynamic_path_target(e)
                 || super::needs_alternation_slots(e)
         }
+    }
+}
+
+/// Whether `e` can exit a `reduce` before its source finishes (`break`, `error`, `halt*`, or a
+/// call whose body may do so) (#8533): a `reduce` whose patterns or update can exit early must
+/// stream its source rather than running `collects_native(source)` eagerly to completion.
+fn exits_early(e: &Expr) -> bool {
+    matches!(
+        e,
+        Expr::Break(_)
+            | Expr::Error(_)
+            | Expr::FuncCall { .. }
+            | Expr::Builtin(Builtin::Halt | Builtin::HaltError | Builtin::HaltErrorCode(_))
+    )
+}
+
+/// Whether `p` holds a computed key that can exit a `reduce` early ([`exits_early`], #8533).
+fn pattern_exits_early(p: &Pattern) -> bool {
+    match p {
+        Pattern::Var(_) => false,
+        Pattern::Array(items) => items.iter().any(pattern_exits_early),
+        Pattern::Object(entries) => entries.iter().any(|entry| {
+            matches!(&entry.key, ObjectKey::Expr(k) if any_subexpr(k, &mut exits_early))
+                || pattern_exits_early(&entry.pattern)
+        }),
     }
 }
 
@@ -2340,6 +2406,10 @@ impl<'e> Compiler<'_, 'e> {
         self.owned_top = false;
         match body {
             Body::Main(e) => {
+                for name in self.outer_labels {
+                    let s = self.slot()?;
+                    self.scope.push(Entry::Label(name.as_str(), f, s));
+                }
                 self.saw_paths |= any_subexpr(e, &mut asks_identity);
                 // In jq mode its path forms count as the machine compiles them ([`Self::expr`],
                 // [`Self::leaf_code_over`]): one inside a native leaf does not (#8296). A staged
@@ -2798,7 +2868,7 @@ impl<'e> Compiler<'_, 'e> {
             positional,
             ext,
             fast,
-            walks: false,
+            walks: None,
         });
         let k = (self.code.leaves.len() - 1) as u32;
         let keeps = ext || leaf_keeps_nodes(&self.code.leaves[k as usize].expr);
@@ -3468,8 +3538,20 @@ impl<'e> Compiler<'_, 'e> {
                 let f = self.emit(Insn::Fork(0));
                 self.emit(Insn::DupN);
                 // A `reduce` takes every output of its source, so a path generator there is one
-                // native leaf, as under a `[...]` (#8248).
-                if self.wide && !self.paths && !self.shared && collects_native(source) {
+                // native leaf, as under a `[...]` (#8248), unless compiling for a shared value
+                // (#8391), its patterns or update can exit early, or `source` streams via
+                // [`super::PathWalk`] (`paths`, `leaf_paths`, #8533).
+                if self.wide
+                    && !self.paths
+                    && !self.shared
+                    && collects_native(source)
+                    && !matches!(
+                        strip(source),
+                        Expr::Builtin(Builtin::Paths | Builtin::LeafPaths)
+                    )
+                    && !patterns.iter().any(pattern_exits_early)
+                    && !any_subexpr(update, &mut exits_early)
+                {
                     self.leaf_code(source, true)?;
                 } else {
                     self.expr(source)?;
@@ -3832,17 +3914,24 @@ impl<'e> Compiler<'_, 'e> {
                 self.emit(Insn::Swap);
                 self.emit(Insn::Hook(hook));
             }
-            // `paths` whose outputs are not collected (#8357): one native leaf the machine walks
-            // over its input a path at a time ([`LeafCode::walks`]), as the prelude's
-            // `path(..) | select(length > 0)` streams them, without its interpreted steps. Not in
-            // a program with an extension: every native leaf there runs on the shipped evaluator
+            // `paths` and `leaf_paths` whose outputs are not collected (#8357, #8533): one native
+            // leaf the machine walks over its input a path at a time ([`LeafCode::walks`]), as the
+            // prelude's `path(..)` bodies stream them, without their interpreted steps. Not in a
+            // program with an extension: every native leaf there runs on the shipped evaluator
             // over the node ([`LeafCode::path`], #8314), which would build every path before the
             // first is used (#8248), so there it runs the prelude's body, as before.
-            Expr::Builtin(Builtin::Paths) if !self.paths && !self.extensions => {
+            Expr::Builtin(Builtin::Paths | Builtin::LeafPaths)
+                if !self.paths && !self.extensions =>
+            {
+                let kind = if matches!(e, Expr::Builtin(Builtin::LeafPaths)) {
+                    WalkPaths::Leaves
+                } else {
+                    WalkPaths::All
+                };
                 self.leaf_code(e, true)?;
                 if let Some(leaf) = self.code.leaves.last_mut() {
                     debug_assert!(!leaf.path, "a walking `paths` leaf runs over the node");
-                    leaf.walks = true;
+                    leaf.walks = Some(kind);
                 }
             }
             Expr::Builtin(b) if self.native_builtin(b) => {

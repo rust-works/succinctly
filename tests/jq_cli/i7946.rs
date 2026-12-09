@@ -351,14 +351,16 @@ fn type_filters_over_a_shared_value_answer_as_jq_7946() -> Result<()> {
     check(rows, producer, Some("0"), true)
 }
 
-/// Stages the shared run does not take keep today's bridge: one that reads `input` or breaks out
-/// to a label. A value whose text is under four times its nodes (no sharing to speak of) is
-/// written out even past the budget, and under the default budget a small DAG is too.
+/// Stages the shared run does not take keep today's bridge: one whose path form asks a value's
+/// identity (`path(...)`) or that reads a succinctly extension (`key`). (`input` and `label`/
+/// `break` moved onto the shared run in #8533.) A value whose text is under four times its nodes
+/// (no sharing to speak of) is written out even past the budget, and under the default budget a
+/// small DAG is too.
 #[test]
 fn the_bridge_keeps_what_the_shared_run_does_not_take_7946() -> Result<()> {
     let rows: &[Row] = &[
-        ("[., input]", "", "jq: error (at <stdin>:0): break\n", 5),
-        (". as $x | label $f | ($x | length, break $f)", "2\n", "", 0),
+        (". as $x | [1] | path(.[0])", "[0]\n", "", 0),
+        (". as $x | key", "", "", 0),
     ];
     check(rows, &format!("{DAG3} | "), Some("0"), false)?;
     let unshared: &[Row] = &[("[range(10) | [.]] | . as $x | length", "10\n", "", 0)];
@@ -377,9 +379,8 @@ fn the_bridge_keeps_what_the_shared_run_does_not_take_7946() -> Result<()> {
 
 /// A fold's step that reads a name bound outside it runs shared with the name's value: the
 /// evaluator writes an outer `$v` and the loop's `$i` into the step as literals before it runs, and
-/// `$__loc__` is the program's own. A step that reads `input` stays on the bridge, so it reads the
-/// queue the program's other reads share (a wrongly taken step would answer without the inputs, or
-/// refuse).
+/// `$__loc__` is the program's own. Since #8533, a step that reads `input` also runs shared over
+/// the same queue the program's other reads share.
 #[test]
 fn fold_steps_reading_outer_names_7946() -> Result<()> {
     let rows: &[Row] = &[
@@ -416,6 +417,6 @@ fn fold_steps_reading_outer_names_7946() -> Result<()> {
         "",
         Some("0"),
         Some("1 2 3 4 5 6 7 8 9 10 11 12 13"),
-        false,
+        true,
     )
 }

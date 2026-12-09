@@ -5199,7 +5199,7 @@ fn a_path_generator_is_a_native_leaf_only_where_collected_8248() {
         let walking = with_prelude(|prelude| {
             let it = Interp::new(prelude);
             let code = compile::compile(&it, &program(&filter)).expect("compiles");
-            code.leaves.iter().any(|leaf| leaf.walks)
+            code.leaves.iter().any(|leaf| leaf.walks.is_some())
         });
         assert_eq!(walking, walks, "{filter}");
         // And the run walks: no leaf buffered the uncollected `paths`.
@@ -6446,7 +6446,7 @@ fn transpose_and_paths_run_natively_8355() {
                 .into_iter()
                 .filter(|name| code.funcs.iter().any(|f| &*f.name == *name))
                 .collect::<Vec<_>>();
-            (bodies, code.leaves.iter().any(|leaf| leaf.walks))
+            (bodies, code.leaves.iter().any(|leaf| leaf.walks.is_some()))
         });
         assert!(bodies.is_empty(), "{filter}: {bodies:?}");
         assert_eq!(walked, walks, "{filter}");
@@ -7189,14 +7189,16 @@ fn compile_for_value_runs_delegated_builtins_without_native_leaves_8391() {
         with_prelude(|prelude| {
             let it = Interp::new(prelude);
             let expr = program(filter);
-            let code =
-                compile::compile_for_value(&it, &expr).unwrap_or_else(|e| panic!("{filter}: {e}"));
+            let code = compile::compile_for_value(&it, &expr, &[])
+                .unwrap_or_else(|e| panic!("{filter}: {e}"));
             assert!(
                 !code.identities,
                 "{filter}: compile_for_value must keep identities == false"
             );
             assert!(
-                code.leaves.iter().all(|leaf| !leaf.native || leaf.walks),
+                code.leaves
+                    .iter()
+                    .all(|leaf| !leaf.native || leaf.walks.is_some()),
                 "{filter}: compile_for_value must not emit native-delegating leaves"
             );
         });
@@ -7251,7 +7253,7 @@ fn compile_for_value_runs_tracked_var_without_copying_shared_dag_8391() {
     };
     with_prelude(|prelude| {
         let it = Interp::new(prelude);
-        let code = compile::compile_for_value(&it, &expr).expect("compiles");
+        let code = compile::compile_for_value(&it, &expr, &[]).expect("compiles");
         assert!(!code.identities);
         let mut out = Vec::new();
         let mut vm = Vm::new(&it, &code, SHIPPED);
@@ -7281,7 +7283,7 @@ fn delegated_c_builtins_and_jv_get_answer_directly_over_shared_dags_8391() {
         with_prelude(|prelude| {
             let it = Interp::new(prelude);
             let expr = program(filter);
-            let code = compile::compile_for_value(&it, &expr).expect("compiles");
+            let code = compile::compile_for_value(&it, &expr, &[]).expect("compiles");
             let mut out = Vec::new();
             let mut vm = Vm::new(&it, &code, SHIPPED);
             let res = vm.exec(input.clone(), &mut |v| {
@@ -7559,5 +7561,282 @@ fn delegated_c_builtins_and_jv_get_answer_directly_over_shared_dags_8391() {
         ),
     ] {
         assert_eq!(run_on(filter, &OwnedValue::Null), ok(want), "misc: {filter}");
+    }
+}
+
+/// [`PathWalk::leaves`] lists what the shipped `leaf_paths` lists, in its order, over scalars,
+/// empty containers and nested mixed values, and `first(leaf_paths)` walks only one leaf (#8533).
+#[test]
+fn the_leaf_path_walk_lists_the_shipped_leaf_paths_8533() {
+    for (doc, want) in [
+        ("null", &["[]"][..]),
+        ("1", &["[]"]),
+        ("true", &["[]"]),
+        (r#""x""#, &["[]"]),
+        ("[]", &["[]"]),
+        ("{}", &["[]"]),
+        ("[1,[2,3]]", &["[0]", "[1,0]", "[1,1]"]),
+        (r#"{"a":null,"b":1}"#, &[r#"["a"]"#, r#"["b"]"#]),
+        (r#"{"a":[],"b":{}}"#, &[r#"["a"]"#, r#"["b"]"#]),
+        ("[[[]]]", &["[0,0]"]),
+        ("[1,[[],{\"a\":2}]]", &["[0]", "[1,0]", r#"[1,1,"a"]"#]),
+        (
+            r#"{"a":[{"b":1},{"c":[2,3]}],"d":null}"#,
+            &[
+                r#"["a",0,"b"]"#,
+                r#"["a",1,"c",0]"#,
+                r#"["a",1,"c",1]"#,
+                r#"["d"]"#,
+            ],
+        ),
+    ] {
+        let value = constant_value(EvalTag::Jq, &program(doc)).expect("a constant");
+        let mut walk = PathWalk::leaves(value.clone());
+        let mut got = Vec::new();
+        while walk.more() {
+            got.push(walk.next().expect("a path while more"));
+        }
+        assert!(walk.next().is_none(), "{doc}");
+        let got_json: Vec<String> = got.iter().map(OwnedValue::to_json).collect();
+        assert_eq!(got_json, want, "{doc}");
+        let (shipped, end) =
+            delegate_bound(EvalTag::Jq, &program("leaf_paths"), Vec::new(), &value);
+        assert!(end.is_none(), "{doc}");
+        assert_eq!(got, shipped, "{doc}");
+    }
+
+    // Streaming `first(leaf_paths)` walks only the first leaf and compiles to a walking leaf
+    // without setting `identities` (#8533).
+    const R: &str = "def r: if false then r else . end; ";
+    let filter = format!(r#"{R}{{"a":[{{"b":1}},{{"c":[2,3]}}],"d":null}} | first(leaf_paths)"#);
+    let before = paths_walked();
+    let run = machine(&filter);
+    assert_eq!(run, ok(&[r#"["a",0,"b"]"#]));
+    assert_eq!(paths_walked() - before, 1);
+    with_prelude(|prelude| {
+        let it = Interp::new(prelude);
+        let code = compile::compile(&it, &program(&filter)).expect("compiles");
+        assert!(!code.identities);
+        assert!(code
+            .leaves
+            .iter()
+            .any(|leaf| leaf.walks == Some(compile::WalkPaths::Leaves)));
+    });
+}
+
+/// [`shared_value_code`] accepts `label`/`break` (both inner and outer labels), `input`/`inputs`,
+/// and `leaf_paths` while still declining label-value observers, same-name shadowing, computed
+/// errors under outer labels, identity-asking path forms, extensions and unresolved names (#8533).
+#[test]
+#[cfg(feature = "std")]
+fn shared_value_code_handles_labels_inputs_and_leaf_paths_8533() {
+    use super::super::super::eval::Control;
+
+    let parse_stage = |filter: &str| {
+        super::super::super::parser::parse(filter).unwrap_or_else(|e| panic!("{filter}: {e:?}"))
+    };
+    let run = |filter: &str, input: OwnedValue| -> (Vec<String>, Option<Control>) {
+        let expr = parse_stage(filter);
+        let code = super::super::shared_value_code(&expr)
+            .unwrap_or_else(|| panic!("expected shared_value_code to accept: {filter}"));
+        let mut out = Vec::new();
+        let ctrl = super::super::run_shared_value(&code, input, &mut |v| {
+            out.push(v.to_json());
+            true
+        });
+        (out, ctrl)
+    };
+
+    // Inner label/break runs cleanly.
+    let (out, ctrl) = run(
+        "label $out | (. as $x | 1), break $out, 2",
+        OwnedValue::Int(0),
+    );
+    assert_eq!(out, vec!["1"]);
+    assert!(ctrl.is_none());
+
+    // Outer label break unwinds out of the shared-value run as `Control::Break(name)`.
+    let (out, ctrl) = run("(. as $x | 1), break $out, 2", OwnedValue::Int(0));
+    assert_eq!(out, vec!["1"]);
+    assert!(matches!(ctrl, Some(Control::Break(ref n)) if n == "out"));
+
+    // Multiple outer labels preserve which outer label was broken to.
+    let (out, ctrl) = run(
+        "(. as $x | 1), (if . == 0 then break $b else break $a end)",
+        OwnedValue::Int(0),
+    );
+    assert_eq!(out, vec!["1"]);
+    assert!(matches!(ctrl, Some(Control::Break(ref n)) if n == "b"));
+    let (out, ctrl) = run(
+        "(. as $x | 1), (if . == 0 then break $b else break $a end)",
+        OwnedValue::Int(1),
+    );
+    assert_eq!(out, vec!["1"]);
+    assert!(matches!(ctrl, Some(Control::Break(ref n)) if n == "a"));
+
+    // Inner label does not collide with outer label ids: `break $in` stops locally while
+    // `break $out` escapes to the caller.
+    let (out, ctrl) = run(
+        "(label $in | (. as $x | 1), break $in, 2), 3, break $out, 4",
+        OwnedValue::Int(0),
+    );
+    assert_eq!(out, vec!["1", "3"]);
+    assert!(matches!(ctrl, Some(Control::Break(ref n)) if n == "out"));
+
+    let (out, ctrl) = run(
+        "label $in | (. as $x | 1), break $out, 2",
+        OwnedValue::Int(0),
+    );
+    assert_eq!(out, vec!["1"]);
+    assert!(matches!(ctrl, Some(Control::Break(ref n)) if n == "out"));
+
+    // `break $out` closed over by a local `def` still escapes cleanly.
+    let (out, ctrl) = run("def f: break $out; (. as $x | 1), f, 2", OwnedValue::Int(0));
+    assert_eq!(out, vec!["1"]);
+    assert!(matches!(ctrl, Some(Control::Break(ref n)) if n == "out"));
+
+    // Outer break inside a local `def` alongside another outer break in `main` (`resolve_all`
+    // must surface both instead of `resolve_all_jq` hiding the `def`'s break, #8533).
+    let (out, ctrl) = run("def f: break $a; f, break $b", OwnedValue::Int(0));
+    assert_eq!(out, Vec::<String>::new());
+    assert!(matches!(ctrl, Some(Control::Break(ref n)) if n == "a"));
+
+    // Duplicate breaks to the same outer label deduplicate into one slot (#8533).
+    let (out, ctrl) = run(
+        "if . == 0 then break $out else 1, break $out end",
+        OwnedValue::Int(0),
+    );
+    assert_eq!(out, Vec::<String>::new());
+    assert!(matches!(ctrl, Some(Control::Break(ref n)) if n == "out"));
+    let (out, ctrl) = run(
+        "if . == 0 then break $out else 1, break $out end",
+        OwnedValue::Int(1),
+    );
+    assert_eq!(out, vec!["1"]);
+    assert!(matches!(ctrl, Some(Control::Break(ref n)) if n == "out"));
+
+    // `try ... catch "caught"` with a handler that ignores `.` catches an outer break.
+    let (out, ctrl) = run(
+        r#"try ((. as $x | 1), break $out) catch "caught""#,
+        OwnedValue::Int(0),
+    );
+    assert_eq!(out, vec!["1", r#""caught""#]);
+    assert!(ctrl.is_none());
+
+    // `input` at EOF raises jq's `"break"` error; `inputs` yields nothing when queue is empty.
+    let (out, ctrl) = run(". as $x | [1, input]", OwnedValue::Int(0));
+    assert_eq!(out, Vec::<String>::new());
+    assert!(matches!(ctrl, Some(Control::Error(ref e)) if e.message == "break"));
+    let (out, ctrl) = run(". as $x | [1, inputs]", OwnedValue::Int(0));
+    assert_eq!(out, vec!["[1]"]);
+    assert!(ctrl.is_none());
+
+    // `leaf_paths` walks natively without promoting identities.
+    let (out, ctrl) = run(". as $x | [1] | leaf_paths", OwnedValue::Int(0));
+    assert_eq!(out, vec!["[0]"]);
+    assert!(ctrl.is_none());
+
+    // Label + `leaf_paths` together also stays identity-free because label counting is off.
+    let (out, ctrl) = run(
+        "label $out | (. as $x | [1] | leaf_paths), break $out",
+        OwnedValue::Int(0),
+    );
+    assert_eq!(out, vec!["[0]"]);
+    assert!(ctrl.is_none());
+
+    // `reduce` over `paths` / `leaf_paths` with an early `break` (in update or pattern) streams
+    // via `PathWalk` rather than collecting all paths eagerly (#8533).
+    for filter in [
+        "label $out | reduce leaf_paths as $p (0; break $out)",
+        "label $out | reduce paths as $p (0; break $out)",
+        "label $out | reduce leaf_paths as [$i] (0; break $out)",
+        "label $out | reduce leaf_paths as [{(break $out): $v}] (0; .)",
+    ] {
+        let (out, ctrl) = run(filter, OwnedValue::array_from(vec![OwnedValue::Int(1)]));
+        assert_eq!(out, Vec::<String>::new(), "{filter}");
+        assert!(ctrl.is_none(), "{filter}");
+    }
+
+    // `reduce` over a native path/regex generator (`paths(f)`, `match`) whose update or pattern
+    // can exit early must stream rather than running the generator eagerly (#8533), while a
+    // non-exiting fold still answers identically.
+    const R: &str = "def r: if false then r else . end; ";
+    for filter in [
+        r#"[1, 2] | label $out | reduce paths(if . == 2 then error("boom") else true end) as $p (0; break $out)"#,
+        r#"[1, 2] | label $out | reduce paths(if . == 2 then error("boom") else true end) as [{(break $out): $v}] (0; .)"#,
+        r#"[1, 2] | label $out | reduce paths(if . == 2 then error("boom") else true end) as [$i] (0; break $out)"#,
+    ] {
+        assert_eq!(machine(&format!("{R}{filter}")), ok(&[]), "{filter}");
+    }
+    if cfg!(feature = "regex") {
+        let (out, ctrl) = run(
+            r#"label $out | reduce match("a"; "g") as {offset: $o} (0; break $out)"#,
+            OwnedValue::String("aaa".into()),
+        );
+        assert_eq!(out, Vec::<String>::new());
+        assert!(ctrl.is_none());
+        let (out, ctrl) = run(
+            r#"label $out | reduce match("a"; "g") as {(break $out): $o} (0; .)"#,
+            OwnedValue::String("aaa".into()),
+        );
+        assert_eq!(out, Vec::<String>::new());
+        assert!(ctrl.is_none());
+        let (out, ctrl) = run(
+            r#"label $out | reduce match("a"; "g") as {offset: $o} (0; . + 1)"#,
+            OwnedValue::String("aaa".into()),
+        );
+        assert_eq!(out, vec!["3"]);
+        assert!(ctrl.is_none());
+        let (out, ctrl) = run(
+            r#"label $out | reduce match("a"; "g") as [$x] ?// {offset: $o} (0; . + 1)"#,
+            OwnedValue::String("aaa".into()),
+        );
+        assert_eq!(out, vec!["3"]);
+        assert!(ctrl.is_none());
+        // Routed (non-shared, `self.shared == false`, `self.paths == false`) `reduce` over
+        // `match` exercises `pattern_exits_early` (`Pattern::Array`, `Pattern::Object`) and
+        // `exits_early` directly (#8533).
+        assert_eq!(
+            machine(&format!(
+                r#"{R}"aaa" | reduce match("a"; "g") as [$x] ?// {{offset: $o}} (0; . + 1) | r"#
+            )),
+            ok(&["3"])
+        );
+        assert_eq!(
+            machine(&format!(
+                r#"{R}"aaa" | try (reduce match("a"; "g") as {{(error("stop")): $o}} (0; .)) catch . | r"#
+            )),
+            ok(&[r#""stop""#])
+        );
+        assert_eq!(
+            machine(&format!(
+                r#"{R}"aaa" | try (reduce match("a"; "g") as {{offset: $o}} (0; error("stop"))) catch . | r"#
+            )),
+            ok(&[r#""stop""#])
+        );
+    }
+
+    // Cases that must remain declined.
+    for declined in [
+        // Observes label values via `catch .` (both inner and outer labels).
+        "label $out | try break $out catch .",
+        "try ((. as $x | 1), break $out) catch .",
+        // Same-name inner label shadows an enclosing outer label.
+        "(label $out | 1), break $out",
+        // Computed `error(.)` inside an outer label's extent could forge a label sentinel.
+        "(. as $x | error(.)), break $out",
+        // Unresolved variable or function call (including inside a `def` when `main` also breaks).
+        ". as $x | $outer_var",
+        ". as $x | outer_fn",
+        "def f: outer_fn; f, break $b",
+        // Asks a value's identity (`path(...)`) or reads a cursor extension (`key`).
+        ". as $x | [1] | path(.[0])",
+        ". as $x | key",
+    ] {
+        let expr = parse_stage(declined);
+        assert!(
+            super::super::shared_value_code(&expr).is_none(),
+            "expected shared_value_code to decline: {declined}"
+        );
     }
 }
