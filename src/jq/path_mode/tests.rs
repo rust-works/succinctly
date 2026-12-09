@@ -3912,3 +3912,33 @@ fn modify_native_stops_on_own_label_value_8371() {
         ]);
     });
 }
+
+/// #8358: `mutates_document` identifies programs that mutate containers in place so the CLI does
+/// not hold a second `kept_document` handle that would force copy-on-write copies.
+#[cfg(feature = "std")]
+#[test]
+fn mutates_document_distinguishes_writes_from_reads_8358() {
+    on_big_stack(|| {
+        let mutates = |filter: &str| mutates_document(&compile(filter).expect("compiles"));
+        for filter in [
+            "def d($n): if $n <= 0 then . else d($n - 1) end; .users[].score |= d(1) + 1 | .users | length",
+            ".a = 1",
+            ".a += 1",
+            ".a //= 1",
+            "setpath([\"a\"]; 1)",
+            "del(.a)",
+            "delpaths([[\"a\"]])",
+            "map_values(. + 1)",
+            "walk(.)",
+        ] {
+            assert!(mutates(filter), "{filter}");
+        }
+        for filter in [
+            "[path(.data[] | .name // empty)] | length",
+            "def d($n): if $n <= 0 then . else d($n - 1) end; [.users[] | d(1)] | length",
+            ".users | length",
+        ] {
+            assert!(!mutates(filter), "{filter}");
+        }
+    });
+}
