@@ -193,11 +193,13 @@ fn array_chains_over_large_file_match_shipped_8408() -> Result<()> {
             "machine: {filter}"
         );
 
+        // The program without the `def`, which the shipped evaluators run:
+        // `SUCCINCTLY_CALL_MACHINE=0` no longer turns the machine off in jq mode (#7977 step 11),
+        // so it compared the machine with itself (#8582).
         let shipped = std::process::Command::new(crate::succinctly_bin())
-            .args(["jq", "-c", &with_def])
+            .args(["jq", "-c", filter])
             .arg(&path)
             .env("LC_ALL", "C")
-            .env("SUCCINCTLY_CALL_MACHINE", "0")
             .output()?;
         assert_eq!(shipped.status.code(), Some(0), "shipped: {filter}");
         assert_eq!(
@@ -209,9 +211,11 @@ fn array_chains_over_large_file_match_shipped_8408() -> Result<()> {
     Ok(())
 }
 
-/// Malformed JSON arrays match the shipped route on both owned and over-document paths.
+/// Over malformed JSON arrays the machine answers jq's parse error, and over document nodes it
+/// answers as the shipped route does (#8582: the "shipped" side is the program without the
+/// `def`, since `SUCCINCTLY_CALL_MACHINE=0` no longer turns the machine off in jq mode).
 #[test]
-fn array_chains_over_malformed_json_match_shipped_8408() -> Result<()> {
+fn array_chains_over_malformed_json_match_jq_or_the_shipped_route_8408() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let run =
         |program: &str, path: &std::path::Path, extra_env: Option<(&str, &str)>| -> Result<_> {
@@ -227,26 +231,53 @@ fn array_chains_over_malformed_json_match_shipped_8408() -> Result<()> {
                 String::from_utf8(out.stderr)?,
             ))
         };
-    for (name, content) in [
-        ("comma", "[,]"),
-        ("trailing", "[1,2,]"),
-        ("bad_mid", "[1,tru,3]"),
-        ("bad_last", "[1,2,tru]"),
-        ("bad_first", "[tru,2,3]"),
+    // jq 1.7.1's answer to every filter below over each input (captured with the `def`).
+    for (name, content, jq_error) in [
+        (
+            "comma",
+            "[,]",
+            "Expected value before ',' at line 1, column 2",
+        ),
+        (
+            "trailing",
+            "[1,2,]",
+            "Expected another array element at line 1, column 6",
+        ),
+        (
+            "bad_mid",
+            "[1,tru,3]",
+            "Invalid literal at line 1, column 7",
+        ),
+        (
+            "bad_last",
+            "[1,2,tru]",
+            "Invalid literal at line 1, column 9",
+        ),
+        (
+            "bad_first",
+            "[tru,2,3]",
+            "Invalid literal at line 1, column 5",
+        ),
     ] {
+        let jq = (
+            Some(5),
+            String::new(),
+            format!("jq: parse error: {jq_error}\n"),
+        );
         let path = dir.path().join(format!("{name}.json"));
         std::fs::write(&path, content)?;
         for filter in ["[.[]] | length", "[.[]] | .[0]", "[.[]] | .[:2]"] {
             let with_def = format!("{DEF}{filter}");
+            // A document this small is read whole, so the machine reports jq's parse error.
             let machine_owned = run(&with_def, &path, None)?;
-            let shipped_owned = run(&with_def, &path, Some(("SUCCINCTLY_CALL_MACHINE", "0")))?;
-            assert_eq!(machine_owned, shipped_owned, "owned: {name} | {filter}");
+            assert_eq!(machine_owned, jq, "owned: {name} | {filter}");
 
             let machine_doc = run(
                 &with_def,
                 &path,
                 Some(("SUCCINCTLY_DEBUG_CALL_MACHINE_DOCUMENT_NODES", "0")),
             )?;
+            // Over document nodes the machine reads the document as the shipped route does.
             let shipped_doc = run(filter, &path, None)?;
             assert_eq!(machine_doc, shipped_doc, "doc: {name} | {filter}");
         }

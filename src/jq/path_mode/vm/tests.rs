@@ -10,7 +10,7 @@ use alloc::collections::BTreeSet;
 use proptest::prelude::*;
 
 /// Every instruction, by [`compile::insn_name`].
-const INSTRUCTIONS: [&str; 59] = [
+const INSTRUCTIONS: [&str; 60] = [
     "Dup",
     "DupN",
     "Pop",
@@ -31,6 +31,7 @@ const INSTRUCTIONS: [&str; 59] = [
     // `..` over a value (#7946's review).
     "Descend",
     "SetSlot",
+    "Count",
     "Backtrack",
     "TryBegin",
     "TryEnd",
@@ -78,6 +79,11 @@ const INSTRUCTIONS: [&str; 59] = [
 
 /// Programs that between them compile to every instruction, with jq's outputs.
 const INSTRUCTION_ROWS: &[(&str, &[&str])] = &[
+    // `map(f) | length` over an input that may be a node, as a fold: `Count` (#8377).
+    (
+        "def r($n): if $n <= 0 then . else r($n - 1) end; [1,2,3] as $a | $a | map(., .) | length",
+        &["6"],
+    ),
     // A program that reads an extension (#8314, here in a `def` it never calls) takes its
     // program's own `label` body and its variables' values as values: `Own`, `OwnSlot`.
     (
@@ -6710,6 +6716,258 @@ fn map_of_a_leaf_body_is_one_leaf_8352() {
     }
 }
 
+/// `map(f) | length`, `| first` / `.[0]` and `| last` / `.[-1]` over an input that may be a node
+/// of the document fold `.[] | f` without building the array (#8377, #8582): no `_sp_map` body
+/// and no accumulator, `f` run on every element in order, so a later element's error is raised as
+/// jq raises it. Over a value the code built `map` stays one leaf (#8352), and any other stage
+/// after it reads the array; an inert `f` under `first`/`.[0]` is the lazy chain's (#8408). Every
+/// expected answer captured from `/usr/bin/jq` 1.7.1.
+#[test]
+fn map_then_length_first_or_last_is_a_fold_8582() {
+    const F: &str = "def r($n): if $n <= 0 then . else r($n - 1) end; ";
+    let err = |m: &str| Answer {
+        outputs: Vec::new(),
+        error: Some(String::from(m)),
+    };
+    // (filter, the answer, whether it folds)
+    let rows: Vec<(&str, Answer, bool)> = vec![
+        ("[1,2,3] as $a | $a | map(. + 1) | length", ok(&["3"]), true),
+        ("[1,2,3] as $a | $a | map(. + 1) | .[0]", ok(&["2"]), true),
+        ("[1,2,3] as $a | $a | map(. + 1) | first", ok(&["2"]), true),
+        ("[1,2,3] as $a | $a | map(. + 1) | last", ok(&["4"]), true),
+        ("[1,2,3] as $a | $a | map(. + 1) | .[-1]", ok(&["4"]), true),
+        ("[1,2,3] as $a | $a | map(., .) | length", ok(&["6"]), true),
+        // `empty` is inert: under `.[0]` the lazy chain reads it (below), under `last` it folds.
+        (
+            "[1,2,3] as $a | $a | map(empty) | .[0]",
+            ok(&["null"]),
+            false,
+        ),
+        (
+            "[1,2,3] as $a | $a | map(empty) | last",
+            ok(&["null"]),
+            true,
+        ),
+        ("[1,2,3] as $a | $a | map(r(1)) | .[0]", ok(&["1"]), true),
+        (
+            r#"[1,"x",3] as $a | $a | map(. + 1) | .[0]"#,
+            err(r#"string ("x") and number (1) cannot be added"#),
+            true,
+        ),
+        (
+            "map(. + 1) | length",
+            err("Cannot iterate over null (null)"),
+            true,
+        ),
+        (
+            r#"{"a":1,"b":2} as $a | $a | map(. + 1) | length"#,
+            ok(&["2"]),
+            true,
+        ),
+        ("[1,2,3] as $a | $a | map(. + 1) | .[1]", ok(&["3"]), false),
+        ("[1,2,3] | map(. + 1) | length", ok(&["3"]), false),
+        ("[1,2,3] as $a | $a | map(. + 1)", ok(&["[2,3,4]"]), false),
+        // An inert `f` under `first`/`.[0]`: nothing skipped is observable, so the lazy chain
+        // reads one element; under `length` or `last` the fold still runs.
+        ("[1,2,3] as $a | $a | map(.) | .[0]", ok(&["1"]), false),
+        ("[1,2,3] as $a | $a | map(.) | first", ok(&["1"]), false),
+        ("[1,2,3] as $a | $a | map(.) | length", ok(&["3"]), true),
+        ("[1,2,3] as $a | $a | map(.) | last", ok(&["3"]), true),
+        // A program's own `length`, `first`, `last` or `map` is not the builtin: no fold, and
+        // the answer is the definition's.
+        (
+            "def length: 5; [1,2,3] as $a | $a | map(. + 1) | length",
+            ok(&["5"]),
+            false,
+        ),
+        (
+            r#"def first: "F"; [1,2,3] as $a | $a | map(. + 1) | first"#,
+            ok(&[r#""F""#]),
+            false,
+        ),
+        (
+            r#"def last: "L"; [1,2,3] as $a | $a | map(. + 1) | last"#,
+            ok(&[r#""L""#]),
+            false,
+        ),
+        (
+            "def map(f): [.[] | f, 0]; [1,2,3] as $a | $a | map(. + 1) | length",
+            ok(&["6"]),
+            false,
+        ),
+        (
+            "def map(f): [.[] | f, 0]; [1,2,3] as $a | $a | map(. + 1) | .[-1]",
+            ok(&["0"]),
+            false,
+        ),
+    ];
+    for (filter, want, folds) in rows {
+        let filter = format!("{F}{filter}");
+        assert_eq!(machine(&filter), want, "{filter}");
+        // A fold is the machine's own `Each` with no `_sp_map` body and no accumulator; a `map`
+        // that is one leaf has no `Each` of its own.
+        let (body, acc, each) = with_prelude(|prelude| {
+            let it = Interp::new(prelude);
+            let code = compile::compile(&it, &program(&filter)).expect("compiles");
+            (
+                code.funcs.iter().any(|f| &*f.name == "_sp_map"),
+                code.insns.iter().any(|i| matches!(i, Insn::NewAcc(_))),
+                code.insns.iter().any(|i| matches!(i, Insn::Each(_))),
+            )
+        });
+        assert_eq!(!body && !acc && each, folds, "{filter}");
+    }
+    // A variable whose last read is in `f` dies after the fold, as it does after the `map` the
+    // fold replaces (`. | length` keeps the array): the `Kill` [`LastUse`] puts on the `map`
+    // node is emitted though the node never goes through `expr_here`. Without it `$x` was held
+    // to the end of its scope.
+    let kills = |filter: &str| {
+        with_prelude(|prelude| {
+            let it = Interp::new(prelude);
+            let code = compile::compile(&it, &program(filter)).expect("compiles");
+            code.insns
+                .iter()
+                .filter(|i| matches!(i, Insn::Kill(_)))
+                .count()
+        })
+    };
+    for (stage, want) in [("length", "4"), ("first", "7"), ("last", "9")] {
+        let fold = format!("{F}[1,2,3] as $a | [5] as $x | $a | map(. + $x[0]) | {stage} | . + 1");
+        let control =
+            format!("{F}[1,2,3] as $a | [5] as $x | $a | map(. + $x[0]) | . | {stage} | . + 1");
+        assert_eq!(machine(&fold), ok(&[want]), "{fold}");
+        assert_eq!(machine(&control), ok(&[want]), "{control}");
+        assert!(kills(&control) > 0, "{control}");
+        assert_eq!(kills(&fold), kills(&control), "{fold}");
+    }
+    // The same for the other nodes compiled as one leaf without `expr_here` (#8580): a native sort
+    // chain, whose `sort_by(f)` and later stages are one leaf, and an `Optional` that is one leaf,
+    // whose operand holds the read. Each control is the same read where nothing fuses.
+    for (fused, control, want) in [
+        (
+            "sort_by(. + $x[0]) | .[0] | . + 1",
+            "sort_by(. + $x[0]) | (.[0], empty) | . + 1",
+            "2",
+        ),
+        ("(.[$x[0] - 5])? | . + 1", "try (.[$x[0] - 5]) | . + 1", "2"),
+    ] {
+        let fused = format!("{F}[1,2,3] as $a | [5] as $x | $a | {fused}");
+        let control = format!("{F}[1,2,3] as $a | [5] as $x | $a | {control}");
+        assert_eq!(machine(&fused), ok(&[want]), "{fused}");
+        assert_eq!(machine(&control), ok(&[want]), "{control}");
+        assert!(kills(&control) > 0, "{control}");
+        assert_eq!(kills(&fused), kills(&control), "{fused}");
+    }
+    // The sort chain above is one leaf (so the pin reads the branch it names).
+    let sort_chain = with_prelude(|prelude| {
+        let it = Interp::new(prelude);
+        let filter =
+            format!("{F}[1,2,3] as $a | [5] as $x | $a | sort_by(. + $x[0]) | .[0] | . + 1");
+        let code = compile::compile(&it, &program(&filter)).expect("compiles");
+        code.leaves.iter().any(|leaf| {
+            matches!(&leaf.expr, Expr::Pipe(stages)
+                if matches!(stages.first(), Some(Expr::Builtin(Builtin::SortBy(_)))))
+        })
+    });
+    assert!(sort_chain, "sort_by(f) | .[0] | . + 1 is one leaf");
+    // A `sort_by` tail is joined only when no `first` or `.[0]` in it would pull one element past
+    // a `map` that can raise or have an effect (#8582): the leaf's sorted array reaches the
+    // shipped evaluator, whose `map` is lazy. `group_by`'s stages read groups built eagerly.
+    let sort_joined = |filter: &str| {
+        with_prelude(|prelude| {
+            let it = Interp::new(prelude);
+            let code = compile::compile(&it, &program(&format!("{F}{filter}"))).expect("compiles");
+            code.leaves.iter().any(|leaf| {
+                matches!(&leaf.expr, Expr::Pipe(stages)
+                    if matches!(stages.first(),
+                        Some(Expr::Builtin(Builtin::SortBy(_) | Builtin::GroupBy(_)))))
+            })
+        })
+    };
+    for (filter, joined, want) in [
+        (
+            r#"[2,1,"x"] | sort_by(.) | map(. + 1) | first"#,
+            false,
+            None,
+        ),
+        (r#"[2,1,"x"] | sort_by(.) | map(. + 1) | .[0]"#, false, None),
+        (
+            r#"[2,1,"x"] | sort_by(.) | map(. + 1) | map(.) | first"#,
+            false,
+            None,
+        ),
+        (
+            r#"[2,1,"x"] | sort_by(.) | (map(. + 1) | first)"#,
+            false,
+            None,
+        ),
+        (
+            r#"[2,1,"x"] | sort_by(.) | map(.) | first"#,
+            true,
+            Some("1"),
+        ),
+        // A slice reads every element first, so what follows it may stop early.
+        (
+            r#"[2,1,"x"] | sort_by(.) | map(. + 1) | .[:1] | first"#,
+            true,
+            None,
+        ),
+        (
+            "[2,1,3] | sort_by(.) | map(. + 1) | length",
+            true,
+            Some("3"),
+        ),
+        ("[2,1,3] | sort_by(.) | .[0]", true, Some("1")),
+        (
+            "[2,1,3] | group_by(.) | map(length) | first",
+            true,
+            Some("1"),
+        ),
+    ] {
+        let full = format!("{F}{filter}");
+        let answer = machine(&full);
+        match want {
+            Some(out) => assert_eq!(answer, ok(&[out]), "{filter}"),
+            None => assert_eq!(
+                answer,
+                err(r#"string ("x") and number (1) cannot be added"#),
+                "{filter}"
+            ),
+        }
+        assert_eq!(sort_joined(filter), joined, "{filter}");
+    }
+    // A fused `map` chain stops before a `first` or `.[0]` that would pull one element of a
+    // sequence whose `map` stages can raise or have an effect (#8582): how many stages the lazy
+    // chain's leaf holds.
+    let chained = |filter: &str| {
+        with_prelude(|prelude| {
+            let it = Interp::new(prelude);
+            let code = compile::compile(&it, &program(&format!("{F}{filter}"))).expect("compiles");
+            code.leaves
+                .iter()
+                .find(|leaf| leaf.lazy_chain)
+                .map(|leaf| match &leaf.expr {
+                    Expr::Pipe(stages) => stages.len(),
+                    _ => 1,
+                })
+        })
+    };
+    for (filter, want) in [
+        ("map(.) | .[0]", Some(2)),
+        ("map(.) | map(.) | first", Some(3)),
+        ("map(. + 1) | map(. * 2) | .[0]", Some(2)),
+        ("map(.) | map(. + 1) | first", Some(2)),
+        ("map(. + 1) | map(.) | .[0]", Some(2)),
+        ("map(. + 1) | .[:2] | .[0]", Some(3)),
+        ("map(. + 1) | map(. * 2) | length", Some(3)),
+        ("[.[]] | .[0]", Some(2)),
+        ("[.[]] | map(. + 1) | first", Some(2)),
+        ("[.[]] | map(.) | first", Some(3)),
+    ] {
+        assert_eq!(chained(filter), want, "{filter}");
+    }
+}
+
 /// A run of the machine's whose leaf is a collector, a `reduce` or a `foreach` (`R` below makes the
 /// machine take each program, whose body it runs as one leaf on `Interp::eval`) used to build to
 /// its end before the memory limit was read at the leaf's end, so a long one grew past the limit
@@ -7887,26 +8145,36 @@ fn array_and_map_chains_fuse_over_document_nodes_and_match_jq_8408_8377() {
         ("[.[]] | length | r", (true, false, false)),
         ("[.[]] | .[0] | r", (true, false, false)),
         // `map(f)` chains: fused into one over-node leaf with `owned_expr` lowered and no `_sp_map`.
-        ("map(. + 1) | length", (true, true, false)),
-        ("map(. + 1) | .[0]", (true, true, false)),
         ("map(. + 1) | .[:2]", (true, true, false)),
-        ("map(. + 1) | first", (true, true, false)),
-        ("map(. + 1) | last", (true, true, false)),
-        ("map(.) | length", (true, true, false)),
-        ("map((. + 1)) | length", (true, true, false)),
+        ("map(.) | .[0]", (true, true, false)),
+        ("map(.) | first", (true, true, false)),
         ("map(. + 1) | map(. * 2) | length", (true, true, false)),
-        ("map(select(. > 0)) | length", (true, true, false)),
-        ("map(. + 1) | length | r", (true, true, false)),
+        // `map(f)` then `length`, `first`/`.[0]` or `last`/`.[-1]` is the machine's own fold
+        // (#8582): no leaf, no `_sp_map`. An inert `f` under `first`/`.[0]` stays lazy (above).
+        ("map(. + 1) | length", (false, false, false)),
+        ("map(. + 1) | .[0]", (false, false, false)),
+        ("map(. + 1) | first", (false, false, false)),
+        ("map(. + 1) | last", (false, false, false)),
+        ("map(.) | length", (false, false, false)),
+        ("map((. + 1)) | length", (false, false, false)),
+        ("map(select(. > 0)) | length", (false, false, false)),
+        ("map(. + 1) | length | r", (false, false, false)),
         // Standalone `map(. + 1)` over a potential document node stays `_sp_map` (#8352).
         ("map(. + 1)", (false, false, true)),
-        // Non-chainable heads/tails stay unfused:
+        // Non-chainable heads stay out of the lazy chain, and before `length` they fold (#8582):
         // - `break` inside `map` (#8367)
         (
             "label $out | map(if . == 2 then break $out else . end) | length",
-            (false, false, true),
+            (false, false, false),
         ),
         // - call inside `map`
-        ("map(r) | length", (false, false, true)),
+        ("map(r) | length", (false, false, false)),
+        // - and with any other consumer they run the prelude's `map`
+        (
+            "label $out | map(if . == 2 then break $out else . end) | .[1]",
+            (false, false, true),
+        ),
+        ("map(r) | .[1]", (false, false, true)),
         // - generator after `[.[]]`
         ("[.[]] | .[]", (false, false, false)),
         // - `as` binding does not fuse (keeps `#8251` memo sharing on `[.[]] as $x | .[7]`)
@@ -7955,6 +8223,10 @@ fn array_and_map_chains_fuse_over_document_nodes_and_match_jq_8408_8377() {
             "[.[]] | map(.) | length",
             ". as $x | [.[]] | . + [$x]",
             "map(.) | length",
+            "label $out | map(if . == 20 then break $out else . end) | length",
+            "label $out | map(if . == 20 then break $out else . end) | first",
+            "map(r) | length",
+            "map(r) | last",
             "map((. + 1)?) | length",
             "map(.) | .[0]",
             "map(.) | .[-1]",
@@ -8154,7 +8426,7 @@ fn post_switch_to_owned_all_cursors_preserves_sharing_8408() {
 
 /// #8408, #8377: fused lazy chains keep `doc_memo` active (`doc.eval`, NOT `doc.eval_alone`), so
 /// any containers materialized inside a fused chain (`([.[]] | .[:1])`, `([.settings] | .[:1])`,
-/// `(map(.) | last)`) preserve #8251 pointer-sharing (`jv_identical`) with later reads of the same
+/// `(map(.) | first)`) preserve #8251 pointer-sharing (`jv_identical`) with later reads of the same
 /// document nodes, and repeated reads in a loop share one copy instead of allocating per round.
 #[cfg(feature = "std")]
 #[test]
@@ -8204,10 +8476,12 @@ fn lazy_chains_keep_doc_memo_sharing_and_memory_bound_8408_8377() {
         "([.settings] | .[:1]) as $a | ($a[0], .settings) must share .settings"
     );
 
-    let (a, b) = run_pair("[[1,2],[3,4]]", "(map(.) | last) as $a | ($a, .[-1])");
+    // `map(.) | first`, not `| last`: `last` is the machine's fold since #8582, and an inert `f`
+    // under `first` is what keeps a `map` in the lazy chain.
+    let (a, b) = run_pair("[[1,2],[3,4]]", "(map(.) | first) as $a | ($a, .[0])");
     assert!(
         jv_identical(&a, &b),
-        "(map(.) | last) as $a | ($a, .[-1]) must share the last element"
+        "(map(.) | first) as $a | ($a, .[0]) must share the first element"
     );
 
     // 3,000 iterations collecting `([.settings] | .[:1])` over a 2,000-member `.settings` must
