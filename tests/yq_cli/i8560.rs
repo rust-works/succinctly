@@ -25,6 +25,9 @@ const ROWS: &[(&str, &str, &str)] = &[
     // Unchanged: the node itself, a product, a bound result and an alias node.
     ("a: 1.50", ".a | alias", "\"1.50\"\n"),
     ("a: 5", ".a * 2 | alias", "\"10\"\n"),
+    // A computed float or integer is its `tostring`, not the bridge's token (`3e0e0`).
+    ("a: 1.50", ".a * 2 | alias", "\"3\"\n"),
+    ("a: 1.50", "(.a + 1) as $x | $x | alias", "\"2.5\"\n"),
     ("a: 5", "(.a + 1) as $x | $x | alias", "\"6\"\n"),
     ("a: &x 5\nb: *x", ".b | alias", "\"x\"\n"),
     ("a: &x 5\nb: *x", ".b + 1 | alias", "\"x\"\n"),
