@@ -256,6 +256,7 @@ fn a_node_read_many_times_is_held_once_7977() -> Result<()> {
     for program in [
         format!("{d}[.users[] as $u | .settings | d(0)] | length"),
         format!("{d}[.users[] as $u | {{id: $u.id, settings: .settings}} | d(0)] | length"),
+        format!("{d}[range(3000) as $_ | ([.settings] | .[:1]) | d(0)] | length"),
     ] {
         let (out, err, code) = run_limited(&program, &file, "100000000")?;
         assert_eq!(

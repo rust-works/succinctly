@@ -431,6 +431,12 @@ fn prelude_loop(name: &str) -> Option<&'static str> {
 /// address, which the copy keeps stable for as long as the code lives.
 pub(super) struct LeafCode {
     pub expr: Expr,
+    /// When `Some`, an equivalent `Interp::eval`-runnable lowering of [`Self::expr`] used when
+    /// this leaf runs over an owned value (`map`/`select`/`first`/`last` lowered to `[.[] | ...]`,
+    /// `if ... then . else empty end`, `.[0]`, `.[-1]`), while [`Self::expr`] keeps the original
+    /// builtins so `doc_leaf` over a document node stays on the shipped evaluator's `LazySeq`
+    /// fast paths (#8377, #8408).
+    pub owned_expr: Option<Expr>,
     /// The free variables the leaf reads: name and `(level, index)`.
     pub vars: Vec<(Box<str>, u16, u16)>,
     /// A regex or path builtin the existing evaluator runs whole, its free variables bound
@@ -457,6 +463,12 @@ pub(super) struct LeafCode {
     /// ([`super::DocNodes::eval_alone`]), rather than promoted and written out for the bridge to
     /// index again.
     pub path: bool,
+    /// Whether this leaf is a fused lazy `[...]` or `map(f)` chain over a potential document node
+    /// (#8377, #8408): over a document node before a memo switch, it enters `doc_leaf` ahead of
+    /// [`Self::slices`] and runs `doc.eval` (with `path = false`, keeping `doc_memo` active so
+    /// materialized containers preserve #8251 sharing and #8360 switching), while over an owned
+    /// value it runs [`Self::owned_expr`] on `Interp::eval`.
+    pub lazy_chain: bool,
     /// A native sort builtin alone ([`native_sort`], #8311): over a node of the document it runs
     /// as [`Self::path`] says, and over a value as [`SortLeaf`] says, where the existing evaluator
     /// would write the value out and index it again first (the bridge).
@@ -1563,6 +1575,27 @@ fn map_as_collect(f: &Expr) -> Expr {
     Expr::array(Expr::pipe(alloc::vec![Expr::Iterate, f.clone()]))
 }
 
+/// Lower a lazy-chain expression (`map(f)`, `select(f)`, `first`, `last`) into an equivalent
+/// `Interp::eval`-runnable expression for the owned-value path (#8377, #8408), keeping
+/// [`LeafCode::expr`] unlowered so `doc_leaf` over a document node stays on the shipped
+/// evaluator's `LazySeq` fast paths.
+fn lower_for_owned(e: &Expr) -> Expr {
+    match e {
+        Expr::Paren(inner) => Expr::Paren(Box::new(lower_for_owned(inner))),
+        Expr::Pipe(stages) => Expr::Pipe(stages.iter().map(lower_for_owned).collect()),
+        Expr::Array(inner) => Expr::Array(Box::new(lower_for_owned(inner))),
+        Expr::Builtin(Builtin::Map(f)) => map_as_collect(&lower_for_owned(f)),
+        Expr::Builtin(Builtin::Select(f)) => Expr::If {
+            cond: Box::new(lower_for_owned(f)),
+            then_branch: Box::new(Expr::Identity),
+            else_branch: Box::new(Expr::Builtin(Builtin::Empty)),
+        },
+        Expr::Builtin(Builtin::First) => Expr::Index { idx: 0, key: None },
+        Expr::Builtin(Builtin::Last) => Expr::Index { idx: -1, key: None },
+        other => other.clone(),
+    }
+}
+
 /// The path expression of an assignment.
 fn assigned_path(e: &Expr) -> Option<&Expr> {
     match e {
@@ -1640,6 +1673,7 @@ fn at_most_once(e: &Expr) -> bool {
             then_branch,
             else_branch,
         } => at_most_once(cond) && at_most_once(then_branch) && at_most_once(else_branch),
+        Expr::Builtin(B::Map(_)) => true,
         Expr::Builtin(b) => {
             matches!(
                 b,
@@ -1651,7 +1685,8 @@ fn at_most_once(e: &Expr) -> bool {
                     | B::Has(_)
                     | B::Select(_)
                     | B::Empty
-                    | B::Map(_)
+                    | B::First
+                    | B::Last
                     | B::MapValues(_)
                     | B::Add
                     | B::AsciiDowncase
@@ -2857,6 +2892,7 @@ impl<'e> Compiler<'_, 'e> {
         self.leaf_top = leaf_outputs_values(&e, self.owned_top);
         self.code.leaves.push(LeafCode {
             expr: e,
+            owned_expr: None,
             vars,
             native,
             input_free,
@@ -2864,6 +2900,7 @@ impl<'e> Compiler<'_, 'e> {
             single,
             shipped: self.staged,
             path,
+            lazy_chain: false,
             sorts: sorting,
             positional,
             ext,
@@ -3330,11 +3367,12 @@ impl<'e> Compiler<'_, 'e> {
                     if i < last {
                         let len = self.chain_len(s, &stages[i + 1..]);
                         if len > 0 {
-                            self.leaf_code_over(
-                                Expr::pipe(stages[i..i + 1 + len].to_vec()),
-                                &[],
-                                true,
-                            )?;
+                            let chain = &stages[i..i + 1 + len];
+                            if self.lazy_chain_head(s) {
+                                self.lazy_chain_leaf(chain)?;
+                            } else {
+                                self.leaf_code_over(Expr::pipe(chain.to_vec()), &[], true)?;
+                            }
                             i += 1 + len;
                             continue;
                         }
@@ -4334,21 +4372,25 @@ impl<'e> Compiler<'_, 'e> {
         Ok(())
     }
 
-    /// How many stages of `rest` after `head` join `head` in one native leaf (#8311, #8364):
-    /// `head` is `sort_by(f)`, `group_by(f)` or `reverse` that runs natively ([`native_builtin`]),
-    /// and each chained stage holds nothing only the machine runs ([`needs_the_machine`]) and no
-    /// path form, and answers at most once by its form ([`at_most_once`]). Such a builtin produces
-    /// a lazy cursor sequence over a document node, which the machine would materialize whole at
-    /// the leaf boundary, where the shipped evaluator keeps the sequence lazy so the stages after
-    /// it read only what they use (`sort_by(.age) | .[0].id`, `reverse | length`, `reverse | .[0]`),
-    /// as the shipped route runs them ([`over_node`]). `sort_by` and `group_by` join only the
-    /// whole tail of the pipe (otherwise their keys run as one leaf and the helper as an
-    /// [`Insn::Hook`]); `reverse` joins the longest prefix whose stages are also one leaf
-    /// ([`is_leaf`]), so every fused `reverse` chain has a [`SortLeaf`] over an owned array and
-    /// never falls through to the re-index bridge on deep or shared values. Each stage answers at
-    /// most once, so running the chain to its end first changes nothing. The stages after `head`
-    /// are not compiled on their own, so a variable whose last read is in them is not dropped
-    /// early ([`LastUse`]): it is held until its scope ends.
+    /// How many stages of `rest` after `head` join `head` in one leaf (#8311, #8364, #8377,
+    /// #8408): `head` is `sort_by(f)`, `group_by(f)` or `reverse` that runs natively
+    /// ([`native_builtin`]), or an input-reading `[...]` collector (`Expr::Array`) or `map(f)`
+    /// ([`Self::lazy_chain_head`]) over a potential document node (`!self.owned_top`), and each
+    /// chained stage holds nothing only the machine runs ([`needs_the_machine`]) and no path form,
+    /// and answers at most once by its form ([`at_most_once`]). Such a head produces a lazy cursor
+    /// or mapped sequence over a document node, which the machine would materialize whole at the
+    /// leaf boundary (or collect eagerly via `_sp_map`), where the shipped evaluator keeps the
+    /// sequence lazy so the stages after it read only what they use (`sort_by(.age) | .[0].id`,
+    /// `reverse | length`, `[.[]] | length`, `map(. + 1) | length`, `map(. + 1) | .[0]`), as the
+    /// shipped route runs them ([`over_node`]). `sort_by` and `group_by` join only the whole tail
+    /// of the pipe (otherwise their keys run as one leaf and the helper as an [`Insn::Hook`]);
+    /// `reverse` joins the longest prefix whose stages are also one leaf ([`is_leaf`]), so every
+    /// fused `reverse` chain has a [`SortLeaf`] over an owned array; and `[...]` / `map(f)` join
+    /// the longest prefix whose lowered stages ([`lower_for_owned`]) are one leaf, so over an
+    /// owned value `Interp::eval` runs the chain directly without the re-index bridge. Each stage
+    /// answers at most once, so running the chain to its end first changes nothing. The stages
+    /// after `head` are not compiled on their own, so a variable whose last read is in them is not
+    /// dropped early ([`LastUse`]): it is held until its scope ends.
     fn chain_len(&self, head: &Expr, rest: &[Expr]) -> usize {
         if self.staged {
             return 0;
@@ -4369,8 +4411,70 @@ impl<'e> Compiler<'_, 'e> {
                     .take_while(|stage| self.chain_stage(stage) && is_leaf(stage, rule))
                     .count()
             }
+            _ if self.lazy_chain_head(head) => {
+                let rule = self.rule();
+                rest.iter()
+                    .take_while(|stage| {
+                        self.chain_stage(stage) && is_leaf(&lower_for_owned(stage), rule)
+                    })
+                    .count()
+            }
             _ => 0,
         }
+    }
+
+    /// Whether `head` may start a fused lazy `[...]` or `map(f)` chain over a potential document
+    /// node ([`Self::chain_len`], #8377, #8408).
+    fn lazy_chain_head(&self, head: &Expr) -> bool {
+        if !self.wide
+            || self.staged
+            || self.paths
+            || self.shared
+            || self.extensions
+            || self.owned_top
+        {
+            return false;
+        }
+        if self.undo && any_subexpr(head, &mut stores_as_storevn) {
+            return false;
+        }
+        match head {
+            Expr::Array(_) if !is_input_free(head) => {
+                !any_subexpr(head, &mut needs_the_machine)
+                    && !any_subexpr(head, &mut is_path_form)
+                    && is_leaf(&lower_for_owned(head), self.rule())
+            }
+            Expr::Builtin(Builtin::Map(f)) => {
+                !any_subexpr(f, &mut needs_the_machine)
+                    && !any_subexpr(f, &mut is_path_form)
+                    && is_leaf(&lower_for_owned(head), self.rule())
+            }
+            _ => false,
+        }
+    }
+
+    /// Emit a fused lazy `[...]` / `map(f)` chain as one leaf (#8377, #8408): `lazy_chain = true`
+    /// (with `path = false`) so over a document node `doc_leaf` runs `stages` on `doc.eval`
+    /// (keeping `LazySeq` lazy while `doc_memo` stays active so materialized containers preserve
+    /// #8251 sharing and #8360 switching), and `native = false` with `owned_expr` lowered so over
+    /// an owned value `Interp::eval` runs it directly without the re-index bridge.
+    fn lazy_chain_leaf(&mut self, stages: &[Expr]) -> C {
+        let last_outputs_value = stages
+            .last()
+            .is_some_and(|stage| leaf_outputs_values(stage, false));
+        let pipe = Expr::pipe(stages.to_vec());
+        let lowered = lower_for_owned(&pipe);
+        let owned_expr = (lowered != pipe).then_some(lowered);
+        self.leaf_code_over(pipe, &[], false)?;
+        let leaf = self
+            .code
+            .leaves
+            .last_mut()
+            .expect("leaf_code_over just pushed a leaf");
+        leaf.lazy_chain = true;
+        leaf.owned_expr = owned_expr;
+        self.owned_top = last_outputs_value;
+        Ok(())
     }
 
     /// Whether `stage` may join a native sort or reverse chain ([`Self::chain_len`]).
