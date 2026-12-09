@@ -5223,6 +5223,7 @@ fn resolve_stage_order(
         return None;
     }
 
+    let out = expand_repeated_dels(out);
     let mut stages: BTreeMap<usize, Vec<StageRemovals>> = BTreeMap::new();
     for d in out.iter().filter(|d| renumbers_array(d)) {
         let Some((PathStep::Index(slot), array)) = d.path.split_last() else {
@@ -5241,8 +5242,7 @@ fn resolve_stage_order(
     for removals in stages.values_mut() {
         removals.sort_by_key(|(array, _)| array.len());
         for (_, removed) in removals {
-            removed.sort_unstable();
-            removed.dedup();
+            *removed = effective_removals(removed);
         }
     }
 
@@ -5274,6 +5274,74 @@ fn resolve_stage_order(
         resolved.push(WriteTarget { path, ..target });
     }
     Some(resolved)
+}
+
+/// The array and the non-negative slot a `del` target removes.
+fn del_slot(d: &WriteTarget) -> Option<(&[PathStep], usize)> {
+    match d.path.split_last() {
+        Some((PathStep::Index(slot), array)) if renumbers_array(d) && *slot >= 0 => {
+            Some((array, *slot as usize))
+        }
+        _ => None,
+    }
+}
+
+/// Replace the `del`s of one stage that name a slot of one array more than once by one `del` per
+/// slot they remove (#8551): `del(.a[0], .a[0])` removes the first two elements, so it is
+/// `del(.a[0], .a[1])` as far as the walk across stages is concerned. Left as written, each
+/// mention would be carried back to the pristine array on its own and name the same slot twice,
+/// where the stage's second removal is the slot after the first in the array the stage read.
+fn expand_repeated_dels(out: Vec<WriteTarget>) -> Vec<WriteTarget> {
+    type Group = (usize, Vec<PathStep>, Vec<usize>);
+    let mut groups: Vec<Group> = Vec::new();
+    for d in &out {
+        let Some((array, slot)) = del_slot(d) else {
+            continue;
+        };
+        match groups
+            .iter_mut()
+            .find(|(stage, a, _)| *stage == d.stage && a == array)
+        {
+            Some((_, _, slots)) => slots.push(slot),
+            None => groups.push((d.stage, array.to_vec(), vec![slot])),
+        }
+    }
+    // The groups that repeat a slot, with the slots they remove. The others pass through.
+    let mut expanded: Vec<(usize, Vec<PathStep>, Vec<usize>)> = groups
+        .into_iter()
+        .filter_map(|(stage, array, slots)| {
+            let mut distinct = slots.clone();
+            distinct.sort_unstable();
+            distinct.dedup();
+            (distinct.len() < slots.len()).then(|| (stage, array, effective_removals(&slots)))
+        })
+        .collect();
+    if expanded.is_empty() {
+        return out;
+    }
+    let mut resolved = Vec::with_capacity(out.len());
+    for d in out {
+        let Some((array, _)) = del_slot(&d) else {
+            resolved.push(d);
+            continue;
+        };
+        let Some((.., removed)) = expanded
+            .iter_mut()
+            .find(|(stage, a, _)| *stage == d.stage && a == array)
+        else {
+            resolved.push(d);
+            continue;
+        };
+        // The group's first mention stands for every slot it removes; the others are dropped.
+        for slot in std::mem::take(removed) {
+            let mut one = d.clone();
+            if let Some(last) = one.path.last_mut() {
+                *last = PathStep::Index(slot as i64);
+            }
+            resolved.push(one);
+        }
+    }
+    resolved
 }
 
 /// A write path, relative to the node currently being reconciled, paired
@@ -5348,6 +5416,60 @@ fn descend_index<'t>(targets: &[RelTarget<'t>], index: usize, len: usize) -> Vec
             },
         )
         .collect()
+}
+
+/// The slots a run of `del`s on one array removed, ascending, each named by the index it had
+/// before the run (#8551).
+///
+/// yq removes a slot per *mention*, not per distinct slot, because it deletes the nodes it matched
+/// one by one, last mention first, at the index each node's key holds. A live node's key is its
+/// current index, which every earlier removal has renumbered, so naming it removes it. A node already removed keeps the
+/// index it had when it went, and names whatever sits there now: `del(.a[0], .a[0])` removes the
+/// first two elements, `del(.a[0], .a[1], .a[1])` the first three. An index past the end removes
+/// nothing. `mentions` are in evaluation order, already counted from the start.
+///
+/// Mentions that name distinct slots are the set they name, whatever their order, so those return
+/// without the walk that a repeat needs.
+fn effective_removals<T: Copy + TryInto<usize>>(mentions: &[T]) -> Vec<T>
+where
+    usize: TryInto<T>,
+{
+    let slots: Vec<usize> = mentions
+        .iter()
+        .filter_map(|m| (*m).try_into().ok())
+        .collect();
+    let mut distinct = slots.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    if distinct.len() < slots.len() {
+        distinct = removed_slots_by_key(&slots);
+    }
+    distinct
+        .into_iter()
+        .filter_map(|slot| slot.try_into().ok())
+        .collect()
+}
+
+/// [`effective_removals`]' walk: delete last mention first at each node's key. `gone` holds the
+/// slots removed so far, ascending, and `stale` the key each of them had when it went.
+fn removed_slots_by_key(mentions: &[usize]) -> Vec<usize> {
+    let mut gone: Vec<usize> = Vec::new();
+    let mut stale: HashMap<usize, usize> = HashMap::new();
+    for &mention in mentions.iter().rev() {
+        let before = gone.partition_point(|g| *g < mention);
+        let index = match gone.get(before) {
+            Some(g) if *g == mention => stale[&mention],
+            _ => mention - before,
+        };
+        // The slot that holds `index` now: step over each removed slot at or before it.
+        let slot = gone
+            .iter()
+            .fold(index, |slot, g| if *g <= slot { slot + 1 } else { slot });
+        let at = gone.partition_point(|g| *g < slot);
+        gone.insert(at, slot);
+        stale.insert(slot, index);
+    }
+    gone
 }
 
 /// Decide which pristine slot each result slot of an array actually came
@@ -5427,8 +5549,7 @@ fn array_sources(
         })
         .collect();
     if !removed.is_empty() {
-        removed.sort_unstable();
-        removed.dedup();
+        removed = effective_removals(&removed);
         let survivors: Vec<usize> = (0..p_items.len())
             .filter(|i| !removed.contains(i))
             .collect();
