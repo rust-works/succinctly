@@ -1473,6 +1473,9 @@ struct Rule {
     /// Compiling for [`compile_for_value`] (#8391): `Expr::TrackedVar` is kept out of `Interp`
     /// leaves so it compiles to [`Insn::Const`] without promoting identities.
     shared: bool,
+    /// Static-chain compound arithmetic and alternative updates (`+=`, `-=`, `*=`, `/=`, `%=`,
+    /// `//=`) compile inline via [`Insn::ChainWalk`] instead of entering `Interp` leaves (#8572).
+    inline_compound: bool,
 }
 
 /// The path forms (#7977 step 8): `path(f)` and the builtins jq defines over it (`paths`,
@@ -2053,6 +2056,13 @@ fn blocked_in_leaf(e: &Expr, collected: bool, rule: Rule) -> bool {
         {
             Visit::Found
         }
+        // #8572: keep static-chain compound and alternative assignments out of `Interp` leaves so
+        // they lower to `ChainWalk` without setting `code.identities`.
+        Expr::CompoundAssign { path, .. } | Expr::AlternativeAssign { path, .. }
+            if rule.inline_compound && !rule.tracks && static_chain(path).is_some() =>
+        {
+            Visit::Found
+        }
         Expr::Iterate => {
             if collected {
                 Visit::Descend
@@ -2407,6 +2417,7 @@ impl<'e> Compiler<'_, 'e> {
             tracks: self.tracks,
             undo: self.undo,
             shared: self.shared,
+            inline_compound: !self.staged && !self.paths && !self.alternatives,
         }
     }
 
@@ -4209,11 +4220,9 @@ impl<'e> Compiler<'_, 'e> {
                 self.prelude_call("_sp_modify", &[path, filter])?;
             }
             Expr::CompoundAssign { op, path, value }
-                if self.shared
-                    && !self.paths
-                    && !self.alternatives
-                    && static_chain(path).is_some() =>
+                if !self.paths && !self.alternatives && static_chain(path).is_some() =>
             {
+                let chain = static_chain(path).expect("checked above");
                 let arith_op = match op {
                     AssignOp::Add => ArithOp::Add,
                     AssignOp::Sub => ArithOp::Sub,
@@ -4221,18 +4230,7 @@ impl<'e> Compiler<'_, 'e> {
                     AssignOp::Div => ArithOp::Div,
                     AssignOp::Mod => ArithOp::Mod,
                 };
-                let rhs = self.slot()?;
-                self.emit(Insn::Dup);
-                self.subexp(value)?;
-                self.emit(Insn::Store(rhs));
-                self.modify_with(path, |c| {
-                    c.emit(Insn::Dup);
-                    c.emit(Insn::Load(0, rhs));
-                    c.emit(Insn::Swap);
-                    c.emit(Insn::Bin(arith_op));
-                    Ok(())
-                })?;
-                self.emit(Insn::Kill(rhs));
+                self.compound_chain(chain, value, Some(arith_op))?;
             }
             Expr::CompoundAssign { op, path, value } if !is_leaf(e, self.rule()) => {
                 let name = match op {
@@ -4245,25 +4243,10 @@ impl<'e> Compiler<'_, 'e> {
                 self.update_with(name, path, value)?;
             }
             Expr::AlternativeAssign { path, value }
-                if self.shared
-                    && !self.paths
-                    && !self.alternatives
-                    && static_chain(path).is_some() =>
+                if !self.paths && !self.alternatives && static_chain(path).is_some() =>
             {
-                let rhs = self.slot()?;
-                self.emit(Insn::Dup);
-                self.subexp(value)?;
-                self.emit(Insn::Store(rhs));
-                self.modify_with(path, |c| {
-                    c.emit(Insn::Dup);
-                    let use_rhs = c.emit(Insn::JumpF(0));
-                    let end = c.emit(Insn::Jump(0));
-                    c.patch(use_rhs);
-                    c.emit(Insn::Load(0, rhs));
-                    c.patch(end);
-                    Ok(())
-                })?;
-                self.emit(Insn::Kill(rhs));
+                let chain = static_chain(path).expect("checked above");
+                self.compound_chain(chain, value, None)?;
             }
             Expr::AlternativeAssign { path, value } if !is_leaf(e, self.rule()) => {
                 self.update_with("_sp_upd_alt", path, value)?;
@@ -4588,6 +4571,73 @@ impl<'e> Compiler<'_, 'e> {
         Ok(())
     }
 
+    /// Static-chain compound arithmetic (`+=`, `-=`, `*=`, `/=`, `%=`) or alternative (`//=`)
+    /// update (#8391, #8572): evaluate `value` once against the outer input (or inline a constant
+    /// RHS without a slot), then walk `chain` lazily with [`Insn::ChainWalk`] without emitting
+    /// `PathBegin`, setting [`Code::identities`], or allocating per-element `Label`/`Fork`/`Break`
+    /// or deletion state (`leaf op rhs` and `leaf // rhs` always yield one value or raise).
+    fn compound_chain(&mut self, chain: Chain, value: &'e Expr, op: Option<ArithOp>) -> C {
+        let rhs_const = self.it.constant(value).map(|v| self.konst(v));
+        let rhs_slot = if rhs_const.is_some() {
+            None
+        } else {
+            let s = self.slot()?;
+            self.emit(Insn::Dup);
+            self.subexp(value)?;
+            self.emit(Insn::Store(s));
+            Some(s)
+        };
+        let acc = self.slot()?;
+        let at = self.slot()?;
+        self.emit(Insn::Dup);
+        self.emit(Insn::Store(acc));
+        let null = self.konst(OwnedValue::Null);
+        self.emit(Insn::Const(null));
+        self.code.chains.push(chain);
+        let k = u32::try_from(self.code.chains.len() - 1).map_err(|_| "too many chains")?;
+        let done = self.emit(Insn::Fork(0));
+        self.emit(Insn::ChainWalk(k, acc, at));
+        match op {
+            Some(arith_op) => {
+                if let Some(rhs_k) = rhs_const {
+                    self.emit(Insn::BinK(arith_op, rhs_k));
+                } else {
+                    let rhs = rhs_slot.expect("non-constant rhs stored in slot");
+                    self.emit(Insn::Dup);
+                    self.emit(Insn::Load(0, rhs));
+                    self.emit(Insn::Swap);
+                    self.emit(Insn::Bin(arith_op));
+                }
+            }
+            None => {
+                self.emit(Insn::Dup);
+                let use_rhs = self.emit(Insn::JumpF(0));
+                self.emit(Insn::Backtrack);
+                self.patch(use_rhs);
+                if let Some(rhs_k) = rhs_const {
+                    self.emit(Insn::Const(rhs_k));
+                } else {
+                    let rhs = rhs_slot.expect("non-constant rhs stored in slot");
+                    self.emit(Insn::Load(0, rhs));
+                }
+            }
+        }
+        self.emit(Insn::Dup);
+        self.emit(Insn::Load(0, at));
+        self.emit(Insn::Dup);
+        self.emit(Insn::LoadMove(0, acc));
+        self.emit(Insn::SetPath);
+        self.emit(Insn::Store(acc));
+        self.emit(Insn::Backtrack);
+        self.patch(done);
+        self.emit(Insn::LoadMove(0, acc));
+        self.emit(Insn::Kill(at));
+        if let Some(rhs) = rhs_slot {
+            self.emit(Insn::Kill(rhs));
+        }
+        Ok(())
+    }
+
     /// `path |= filter` as the prelude's `_sp_modify` answers it, compiled in place where no
     /// `|=` runs while the register tracks (#8248). `_sp_modify` folds over `path(path)` a pair
     /// `[value, deletions]`: for each path it reads the value there, runs `filter` on it under a
@@ -4600,10 +4650,6 @@ impl<'e> Compiler<'_, 'e> {
     /// runs, `getpath` raises before the label, and an error or a `break` out of `filter` leaves
     /// the fold. `[in] -> [out]`.
     fn modify(&mut self, path: &'e Expr, filter: &'e Expr) -> C {
-        self.modify_with(path, |c| c.expr(filter))
-    }
-
-    fn modify_with(&mut self, path: &'e Expr, emit_filter: impl FnOnce(&mut Self) -> C) -> C {
         const DELETED: &str = "%modify_deleted";
         let value = self.slot()?;
         let deleted = self.slot()?;
@@ -4646,7 +4692,7 @@ impl<'e> Compiler<'_, 'e> {
         // A prelude label, as `_sp_modify`'s is: it can stop a `repeat` in `filter`.
         self.emit(Insn::Label(label, true));
         let none = self.emit(Insn::Fork(0));
-        emit_filter(self)?;
+        self.expr(filter)?;
         // `setpath($p; $v)` on the value, moved out of its slot so a write reuses its storage.
         self.emit(Insn::Dup);
         self.emit(Insn::Load(0, at));
