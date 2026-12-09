@@ -195412,6 +195412,25 @@ mod capacity_refusals_uncatchable_8370 {
         assert!(matches!(flow, Some(Flow::Exhausted)));
         assert!(matches!(&unshared_out[..], [OwnedValue::Array(items)] if items.len() == 70_000));
 
+        // (b5) Mildly shared (2x) value with <= `BRIDGE_PROBE_NODES` distinct nodes and >= 4096
+        // paths -> capped probe returns `Some` below `BRIDGE_SHARING_RATIO` (`*probe = Done`) and
+        // answers directly.
+        let half = OwnedValue::Array((0..2100).map(OwnedValue::Int).collect::<Vec<_>>().into());
+        let mild = OwnedValue::Array(ArrayVec::from_array([half.clone(), half]));
+        let mut mild_out = Vec::new();
+        let flow = eval_owned_direct_builtin::<JqSemantics>(
+            &paths_arr,
+            &mild,
+            false,
+            Reentry::REBUILT,
+            &mut |v| {
+                mild_out.push(v);
+                Demand::Continue
+            },
+        );
+        assert!(matches!(flow, Some(Flow::Exhausted)));
+        assert!(matches!(&mild_out[..], [OwnedValue::Array(items)] if items.len() == 4202));
+
         // (c) Nesting past `MAX_PATH_WALK_DEPTH` returns `Flow::Escaped(Control::Error(_))`.
         let mut deep = OwnedValue::Int(0);
         for _ in 0..400 {
