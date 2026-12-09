@@ -5276,6 +5276,16 @@ fn resolve_stage_order(
     Some(resolved)
 }
 
+/// The array and the non-negative slot a `del` target removes.
+fn del_slot(d: &WriteTarget) -> Option<(&[PathStep], usize)> {
+    match d.path.split_last() {
+        Some((PathStep::Index(slot), array)) if renumbers_array(d) && *slot >= 0 => {
+            Some((array, *slot as usize))
+        }
+        _ => None,
+    }
+}
+
 /// Replace the `del`s of one stage that name a slot of one array more than once by one `del` per
 /// slot they remove (#8551): `del(.a[0], .a[0])` removes the first two elements, so it is
 /// `del(.a[0], .a[1])` as far as the walk across stages is concerned. Left as written, each
@@ -5283,15 +5293,9 @@ fn resolve_stage_order(
 /// where the stage's second removal is the slot after the first in the array the stage read.
 fn expand_repeated_dels(out: Vec<WriteTarget>) -> Vec<WriteTarget> {
     type Group = (usize, Vec<PathStep>, Vec<usize>);
-    let key = |d: &WriteTarget| match d.path.split_last() {
-        Some((PathStep::Index(slot), array)) if renumbers_array(d) && *slot >= 0 => {
-            Some((array, *slot as usize))
-        }
-        _ => None,
-    };
     let mut groups: Vec<Group> = Vec::new();
     for d in &out {
-        let Some((array, slot)) = key(d) else {
+        let Some((array, slot)) = del_slot(d) else {
             continue;
         };
         match groups
@@ -5317,7 +5321,7 @@ fn expand_repeated_dels(out: Vec<WriteTarget>) -> Vec<WriteTarget> {
     }
     let mut resolved = Vec::with_capacity(out.len());
     for d in out {
-        let Some((array, _)) = key(&d) else {
+        let Some((array, _)) = del_slot(&d) else {
             resolved.push(d);
             continue;
         };
