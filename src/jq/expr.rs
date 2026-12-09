@@ -2109,15 +2109,93 @@ impl core::fmt::Debug for ArithSettleMemo {
 /// tail copy or view also starts knowing where its last stateful stage is,
 /// which is exact for a tail (`tail_copy`). A pipe built from
 /// a chain block or a split tail (`PipeStages::build_chain`) starts empty.
+/// Bit-packed `Option<bool>` memos on [`PipeStages`] (#8394).
+///
+/// Each flag occupies two bits: `known` (`1 << (slot * 2)`) and `value` (`1 << (slot * 2 + 1)`).
+/// Up to 16 boolean memos fit in one `u32` (4 bytes), keeping `size_of::<Expr>()` pinned (#1401)
+/// and letting [`PipeStages::inherit_settled`] copy every settled `false` in one bitwise step.
+#[derive(Default)]
+struct PipeFlags(core::cell::Cell<u32>);
+
+impl PipeFlags {
+    const NEEDS_PATH_CONTEXT: u32 = 0;
+    const EFFECT_BEFORE_LAST: u32 = 1;
+    const HOLDS_TRACKED_VAR: u32 = 2;
+    const HOLDS_RESOLVER_NODE: u32 = 3;
+    const HOLDS_BIND: u32 = 4;
+    const HOLDS_VAR: u32 = 5;
+    const HOLDS_RETRYING_PATTERN_BIND: u32 = 6;
+    const HOLDS_CALL_ON_SPINE: u32 = 7;
+    const REST_STREAMS_BEFORE_LAST: u32 = 8;
+    const REST_STREAMS: u32 = 9;
+
+    /// Known-bit mask of every flag whose settled `false` holds for any contiguous sub-slice
+    /// (and for [`PipeStages::split_state_tail`]'s `[Shared(prefix), ...]` split).
+    const INHERITABLE_KNOWN_MASK: u32 = Self::known_bit(Self::NEEDS_PATH_CONTEXT)
+        | Self::known_bit(Self::EFFECT_BEFORE_LAST)
+        | Self::known_bit(Self::HOLDS_TRACKED_VAR)
+        | Self::known_bit(Self::HOLDS_RESOLVER_NODE)
+        | Self::known_bit(Self::HOLDS_BIND)
+        | Self::known_bit(Self::HOLDS_VAR)
+        | Self::known_bit(Self::HOLDS_RETRYING_PATTERN_BIND)
+        | Self::known_bit(Self::HOLDS_CALL_ON_SPINE)
+        | Self::known_bit(Self::REST_STREAMS_BEFORE_LAST)
+        | Self::known_bit(Self::REST_STREAMS);
+
+    #[inline(always)]
+    const fn known_bit(slot: u32) -> u32 {
+        1u32 << (slot * 2)
+    }
+
+    #[inline(always)]
+    const fn value_bit(slot: u32) -> u32 {
+        1u32 << (slot * 2 + 1)
+    }
+
+    #[inline(always)]
+    fn get(&self, slot: u32) -> Option<bool> {
+        let bits = self.0.get();
+        if bits & Self::known_bit(slot) != 0 {
+            Some(bits & Self::value_bit(slot) != 0)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    fn set(&self, slot: u32, value: bool) {
+        let mut bits = self.0.get() | Self::known_bit(slot);
+        if value {
+            bits |= Self::value_bit(slot);
+        } else {
+            bits &= !Self::value_bit(slot);
+        }
+        self.0.set(bits);
+    }
+
+    #[inline]
+    fn get_or_init(&self, slot: u32, compute: impl FnOnce() -> bool) -> bool {
+        if let Some(known) = self.get(slot) {
+            return known;
+        }
+        let answer = compute();
+        self.set(slot, answer);
+        answer
+    }
+
+    /// Copies every settled `false` among the inheritable flags into `target`.
+    #[inline(always)]
+    fn inherit_false_into(&self, target: &Self) {
+        let bits = self.0.get();
+        let settled_false = (bits & Self::INHERITABLE_KNOWN_MASK) & !(bits >> 1);
+        target.0.set(target.0.get() | settled_false);
+    }
+}
+
 #[derive(Default)]
 pub struct PipeStages {
     storage: Storage,
-    needs_path_context: core::cell::Cell<Option<bool>>,
-    effect_before_last: core::cell::Cell<Option<bool>>,
-    holds_tracked_var: core::cell::Cell<Option<bool>>,
-    holds_resolver_node: core::cell::Cell<Option<bool>>,
-    holds_bind: core::cell::Cell<Option<bool>>,
-    holds_var: core::cell::Cell<Option<bool>>,
+    flags: PipeFlags,
     /// How many stages lead up to and include the last that holds evaluation
     /// state (#3148, #5488), 0 when none does: a tail starting at or past it
     /// holds none and is handed on as a view of its stages. A position rather
@@ -2807,18 +2885,7 @@ impl PipeStages {
     /// Sets in `copy`, a pipe of a subset of these stages, every `false` this
     /// pipe has settled (see [`Self::copy_of`]).
     fn inherit_settled(&self, copy: &Self) {
-        for (settled, inherited) in [
-            (&self.needs_path_context, &copy.needs_path_context),
-            (&self.effect_before_last, &copy.effect_before_last),
-            (&self.holds_tracked_var, &copy.holds_tracked_var),
-            (&self.holds_resolver_node, &copy.holds_resolver_node),
-            (&self.holds_bind, &copy.holds_bind),
-            (&self.holds_var, &copy.holds_var),
-        ] {
-            if settled.get() == Some(false) {
-                inherited.set(Some(false));
-            }
-        }
+        self.flags.inherit_false_into(&copy.flags);
         if self.state_end.get() == Some(0) {
             copy.state_end.set(Some(0));
         }
@@ -3012,7 +3079,8 @@ impl PipeStages {
         &self,
         classify: impl FnOnce(&[Expr]) -> bool,
     ) -> bool {
-        memo(&self.needs_path_context, || classify(self))
+        self.flags
+            .get_or_init(PipeFlags::NEEDS_PATH_CONTEXT, || classify(self))
     }
 
     /// Whether a stage before the last may have an effect, computing it with
@@ -3021,14 +3089,16 @@ impl PipeStages {
         &self,
         classify: impl FnOnce(&[Expr]) -> bool,
     ) -> bool {
-        memo(&self.effect_before_last, || classify(self))
+        self.flags
+            .get_or_init(PipeFlags::EFFECT_BEFORE_LAST, || classify(self))
     }
 
     /// Whether an `Expr::TrackedVar` is somewhere in the stages, computing it
     /// with `classify` on the first call (#5404). Without one a re-entry has no
     /// marker to rewrite.
     pub(crate) fn holds_tracked_var_or_init(&self, classify: impl FnOnce(&[Expr]) -> bool) -> bool {
-        memo(&self.holds_tracked_var, || classify(self))
+        self.flags
+            .get_or_init(PipeFlags::HOLDS_TRACKED_VAR, || classify(self))
     }
 
     /// Whether a node that can start a resolver invocation is somewhere in the
@@ -3038,7 +3108,8 @@ impl PipeStages {
         &self,
         classify: impl FnOnce(&[Expr]) -> bool,
     ) -> bool {
-        memo(&self.holds_resolver_node, || classify(self))
+        self.flags
+            .get_or_init(PipeFlags::HOLDS_RESOLVER_NODE, || classify(self))
     }
 
     /// Whether an `Expr::As` is somewhere in the stages, computing it with
@@ -3046,14 +3117,54 @@ impl PipeStages {
     /// a resolver; a destructuring bind is an `Expr::AsPattern`, which this
     /// does not cover.
     pub(crate) fn holds_bind_or_init(&self, classify: impl FnOnce(&[Expr]) -> bool) -> bool {
-        memo(&self.holds_bind, || classify(self))
+        self.flags
+            .get_or_init(PipeFlags::HOLDS_BIND, || classify(self))
     }
 
     /// Whether an `Expr::Var` is somewhere in the stages, computing it with
     /// `classify` on the first call (#5424). Without one a substitution of a
     /// variable rebuilds the pipe stage for stage.
     pub(crate) fn holds_var_or_init(&self, classify: impl FnOnce(&[Expr]) -> bool) -> bool {
-        memo(&self.holds_var, || classify(self))
+        self.flags
+            .get_or_init(PipeFlags::HOLDS_VAR, || classify(self))
+    }
+
+    /// Whether a retrying destructuring bind (`?//`) is somewhere in the stages,
+    /// computing it with `classify` on the first call (#8394).
+    pub(crate) fn holds_retrying_pattern_bind_or_init(
+        &self,
+        classify: impl FnOnce(&[Expr]) -> bool,
+    ) -> bool {
+        self.flags
+            .get_or_init(PipeFlags::HOLDS_RETRYING_PATTERN_BIND, || classify(self))
+    }
+
+    /// Whether any stage holds a call on its spine (`tail_call::may_hold_call`),
+    /// computing it with `classify` on the first call (#8394).
+    pub(crate) fn holds_call_on_spine_or_init(
+        &self,
+        classify: impl FnOnce(&[Expr]) -> bool,
+    ) -> bool {
+        self.flags
+            .get_or_init(PipeFlags::HOLDS_CALL_ON_SPINE, || classify(self))
+    }
+
+    /// Whether any stage strictly between the head and the last (`stages[1..len - 1]`)
+    /// may answer more than once in jq mode, computing it with `classify` on the first
+    /// call (#8394). Used by `collected_rest` so streaming is decided once per pipe.
+    pub(crate) fn rest_streams_before_last_or_init(
+        &self,
+        classify: impl FnOnce(&[Expr]) -> bool,
+    ) -> bool {
+        self.flags
+            .get_or_init(PipeFlags::REST_STREAMS_BEFORE_LAST, || classify(self))
+    }
+
+    /// Whether any stage after the head (`stages[1..]`) may answer more than once in
+    /// jq mode, computing it with `classify` on the first call (#8394).
+    pub(crate) fn rest_streams_or_init(&self, classify: impl FnOnce(&[Expr]) -> bool) -> bool {
+        self.flags
+            .get_or_init(PipeFlags::REST_STREAMS, || classify(self))
     }
 
     /// How many stages lead up to and include the last that holds evaluation
@@ -3135,14 +3246,7 @@ impl From<Vec<Expr>> for PipeStages {
     fn from(stages: Vec<Expr>) -> Self {
         Self {
             storage: Storage::Own(stages),
-            needs_path_context: core::cell::Cell::new(None),
-            effect_before_last: core::cell::Cell::new(None),
-            holds_tracked_var: core::cell::Cell::new(None),
-            holds_resolver_node: core::cell::Cell::new(None),
-            holds_bind: core::cell::Cell::new(None),
-            holds_var: core::cell::Cell::new(None),
-            state_end: core::cell::Cell::new(None),
-            tails: TailState::default(),
+            ..Self::default()
         }
     }
 }
@@ -6903,5 +7007,42 @@ mod tests {
                 "the cache must not affect Debug output ({label})"
             );
         }
+    }
+
+    /// #8394: bit-packed `PipeFlags` keeps every flag independent, inherits settled `false`s
+    /// (and never `true`s) onto tail copies/views, and resets on clone or `make_mut`.
+    #[test]
+    fn pipe_flags_packed_memos_stay_independent_and_inherit_false_8394() {
+        let mut pipe = PipeStages::from(vec![Expr::Identity; 4]);
+        // Settling each new flag to `true` must not leak into any other slot.
+        assert!(pipe.holds_retrying_pattern_bind_or_init(|_| true));
+        assert!(pipe.holds_retrying_pattern_bind_or_init(|_| unreachable!("memoized")));
+        assert!(!pipe.holds_call_on_spine_or_init(|_| false));
+        assert!(!pipe.rest_streams_before_last_or_init(|_| false));
+        assert!(pipe.rest_streams_or_init(|_| true));
+        assert!(pipe.rest_streams_or_init(|_| unreachable!("memoized")));
+        // Independent from the earlier slots.
+        assert!(!pipe.needs_path_context_or_init(|_| false));
+        assert!(pipe.holds_bind_or_init(|_| true));
+        // A tail copy inherits settled `false`s and leaves `true`s unset.
+        let copy = pipe.tail_copy(1, |_| 0, |_| 0);
+        assert!(!copy.holds_call_on_spine_or_init(|_| unreachable!("inherited false")));
+        assert!(!copy.rest_streams_before_last_or_init(|_| unreachable!("inherited false")));
+        assert!(!copy.needs_path_context_or_init(|_| unreachable!("inherited false")));
+        assert!(
+            !copy.holds_retrying_pattern_bind_or_init(|_| false),
+            "true is not inherited"
+        );
+        assert!(
+            !copy.rest_streams_or_init(|_| false),
+            "true is not inherited"
+        );
+        // Clone and `make_mut` start fresh.
+        let cloned = pipe.clone();
+        assert!(!cloned.holds_retrying_pattern_bind_or_init(|_| false));
+        assert!(cloned.holds_call_on_spine_or_init(|_| true));
+        pipe.make_mut().push(Expr::Identity);
+        assert!(!pipe.holds_retrying_pattern_bind_or_init(|_| false));
+        assert!(pipe.rest_streams_before_last_or_init(|_| true));
     }
 }

@@ -818,7 +818,7 @@ pub(crate) fn may_hold_call(expr: &Expr, depth: u32) -> bool {
 
 /// Whether `expr` is a call or one of the forms [`may_hold_call`] looks through.
 #[inline(always)]
-fn could_hold_call(expr: &Expr) -> bool {
+pub(crate) fn could_hold_call(expr: &Expr) -> bool {
     matches!(
         expr,
         Expr::DefCall { .. }
