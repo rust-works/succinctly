@@ -45,7 +45,7 @@ const ROWS: &[(&str, &str, &str)] = &[
 #[test]
 fn an_index_read_of_a_bound_node_answers_as_before_8588() -> Result<()> {
     for (program, input, expected) in ROWS {
-        for prog in [program.to_string(), format!("{DEF}{program}")] {
+        for prog in [(*program).to_string(), format!("{DEF}{program}")] {
             let (stdout, stderr, code) = run_jq_full(&["-c", &prog], Some(input))?;
             if *expected == "jq: error" {
                 assert_eq!(code, 5, "{prog}: {stderr}");
