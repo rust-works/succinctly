@@ -1621,7 +1621,7 @@ pub fn run_compiled(program: &Expr, input: OwnedValue) -> Run {
 }
 
 /// How `succinctly jq` runs a program ([`route`]).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) enum Route {
     /// Through this interpreter: the program holds a dynamic path target, or observes jq's label
     /// values; or, with the call machine on ([`set_call_machine`]), the machine takes it, and
@@ -1706,6 +1706,158 @@ fn holds_extension(program: &Expr) -> bool {
     any_subexpr(program, &mut |e| {
         matches!(declined_construct(e), Some(Declined::Extension(_)))
     })
+}
+
+/// The route and compiled call-machine code decided once for a program
+/// ([`crate::jq::prepare`], #8322).
+///
+/// Holds both:
+/// - `machine`: the call machine's compiled code when the machine was on at prepare time and took
+///   the program;
+/// - `fallback`: the route without the call machine, used by entries that decline the machine
+///   (`eval_lenient`, `eval_value`) and whenever [`set_call_machine`] is turned off after
+///   preparing.
+#[derive(Clone)]
+pub(crate) struct PreparedRoute {
+    machine: Option<Rc<vm::Compiled>>,
+    fallback: Route,
+}
+
+/// Opaque borrowed handle to pre-compiled call-machine code inside a [`PreparedRoute`].
+#[derive(Clone, Copy)]
+pub(crate) struct PreparedMachine<'a>(&'a Rc<vm::Compiled>);
+
+/// How a prepared jq-mode evaluation dispatches a program ([`PreparedRoute`]).
+pub(crate) enum PreparedDispatch<'a> {
+    /// Run on the call machine with pre-compiled code.
+    Machine(PreparedMachine<'a>),
+    /// Run on the path-mode interpreter without the call machine.
+    Interpreter,
+    /// Run on the shipped evaluator.
+    Shipped,
+    /// Refuse before running (a dynamic path target alongside a succinctly extension).
+    Refused(&'a EvalError),
+}
+
+impl PreparedRoute {
+    /// The compiled call-machine code if this handle compiled one and the machine is still on.
+    #[inline]
+    fn active_machine(&self) -> Option<&Rc<vm::Compiled>> {
+        if vm::switched_on() {
+            self.machine.as_ref()
+        } else {
+            None
+        }
+    }
+
+    /// How a jq-mode evaluation over a document runs this prepared program.
+    #[inline]
+    pub(crate) fn dispatch_document(&self) -> PreparedDispatch<'_> {
+        if let Some(code) = self.active_machine() {
+            return PreparedDispatch::Machine(PreparedMachine(code));
+        }
+        self.dispatch_fallback()
+    }
+
+    /// How a jq-mode evaluation over an already-materialized value runs this prepared program
+    /// (`eval_owned_with_file_index`): a program the machine took that reads a succinctly
+    /// extension takes the shipped route over a value ([`over_value`], #8314).
+    #[inline]
+    pub(crate) fn dispatch_over_value(&self) -> PreparedDispatch<'_> {
+        if let Some(code) = self.active_machine() {
+            return if code.extensions() {
+                PreparedDispatch::Shipped
+            } else {
+                PreparedDispatch::Machine(PreparedMachine(code))
+            };
+        }
+        self.dispatch_fallback()
+    }
+
+    /// How an entry that declines the call machine (`eval_lenient`, `eval_value`) runs this
+    /// prepared program.
+    #[inline]
+    pub(crate) fn dispatch_fallback(&self) -> PreparedDispatch<'_> {
+        match &self.fallback {
+            Route::Interpreter => PreparedDispatch::Interpreter,
+            Route::Shipped => PreparedDispatch::Shipped,
+            Route::Refused(e) => PreparedDispatch::Refused(e),
+        }
+    }
+
+    /// The route without the call machine.
+    #[inline]
+    pub(crate) fn fallback(&self) -> &Route {
+        &self.fallback
+    }
+
+    /// Short description of the prepared route for [`core::fmt::Debug`].
+    pub(crate) fn debug_route(&self) -> &'static str {
+        if self.machine.is_some() {
+            "CallMachine"
+        } else {
+            match self.fallback {
+                Route::Interpreter => "Interpreter",
+                Route::Shipped => "Shipped",
+                Route::Refused(_) => "Refused",
+            }
+        }
+    }
+}
+
+/// Decide `program`'s route and compile its call-machine code once for a [`crate::jq::Prepared`]
+/// handle (#8322).
+///
+/// Unlike [`pin_route`], nothing is stored in a thread-local slot: the returned [`PreparedRoute`]
+/// owns its `Rc<vm::Compiled>` and its non-machine fallback route so multiple prepared handles
+/// can be evaluated side by side without interfering with one another.
+pub(crate) fn prepare_route(program: &Expr) -> PreparedRoute {
+    let mut dynamic = false;
+    let mut extension = None;
+    let mut labels = LabelHints::default();
+    let mut wants = vm::Wants::default();
+    let shipped_only = any_subexpr(program, &mut |e| {
+        dynamic |= is_dynamic_path_target(e);
+        wants.note(e);
+        labels.note(e);
+        match declined_construct(e) {
+            Some(Declined::Extension(name)) => {
+                extension.get_or_insert(name);
+                false
+            }
+            Some(Declined::ShippedOnly) => true,
+            None => false,
+        }
+    });
+    if shipped_only {
+        return PreparedRoute {
+            machine: None,
+            fallback: Route::Shipped,
+        };
+    }
+    let machine = if vm::switched_on() {
+        vm::decide_noted(program, wants).map(Rc::new)
+    } else {
+        None
+    };
+    let fallback = if !dynamic {
+        if extension.is_none() && labels.observes_label_values(program) {
+            Route::Interpreter
+        } else {
+            Route::Shipped
+        }
+    } else {
+        extension
+            .map(|name| {
+                format!(
+                    "{name} is not supported in a program whose path expression does more than navigate"
+                )
+            })
+            .map_or(Route::Interpreter, |message| {
+                Route::Refused(EvalError::new(message))
+            })
+    };
+    PreparedRoute { machine, fallback }
 }
 
 /// [`route`] decided afresh: the walk a run whose program [`pin_route`] did not
@@ -3449,10 +3601,36 @@ pub(crate) fn run_program_over(
     } else {
         None
     };
-    if let Some(machine) = machine.as_ref().filter(|m| m.extensions()) {
-        return run_extensions_over(program, machine, doc, on_value);
+    let pinned = pinned_route(program).is_some();
+    run_program_over_inner(program, machine.as_ref(), doc, on_value, pinned)
+}
+
+/// [`run_program_over`] for a [`crate::jq::Prepared`] handle (#8322): uses the pre-compiled
+/// `machine` (`None` for the path-mode interpreter) with library rules (#8315, #8320):
+/// - reads the document through its index at any size and never switches to a materialized root;
+/// - starts label numbering at 0 and neither reads nor writes the thread-local label counter.
+pub(crate) fn run_prepared_over(
+    program: &Expr,
+    machine: Option<PreparedMachine<'_>>,
+    doc: &dyn DocNodes,
+    on_value: &mut dyn FnMut(DocVal) -> bool,
+) -> Result<Option<Control>, HandedBack> {
+    run_program_over_inner(program, machine.map(|m| m.0), doc, on_value, false)
+}
+
+fn run_program_over_inner(
+    program: &Expr,
+    machine: Option<&Rc<vm::Compiled>>,
+    doc: &dyn DocNodes,
+    on_value: &mut dyn FnMut(DocVal) -> bool,
+    pinned: bool,
+) -> Result<Option<Control>, HandedBack> {
+    if let Some(machine) = machine.filter(|m| m.extensions()) {
+        return run_extensions_over(program, machine, doc, on_value, pinned);
     }
-    Ok(run_program_over_with(program, machine, doc, on_value))
+    Ok(run_program_over_with(
+        program, machine, doc, on_value, pinned,
+    ))
 }
 
 /// A call machine run over a document gave it back to the shipped route after handing on this
@@ -3466,6 +3644,7 @@ fn run_extensions_over(
     machine: &Rc<vm::Compiled>,
     doc: &dyn DocNodes,
     on_value: &mut dyn FnMut(DocVal) -> bool,
+    pinned: bool,
 ) -> Result<Option<Control>, HandedBack> {
     vm::note(CallMachineEvent::OverDocument);
     doc.begin(true);
@@ -3473,14 +3652,18 @@ fn run_extensions_over(
     let mut emitted = 0usize;
     let control = with_prelude(|prelude| {
         let interp = Interp::new(prelude);
-        interp.next_label.set(LabelNumbers::resume(program));
+        interp.next_label.set(if pinned {
+            LabelNumbers::resume(program)
+        } else {
+            0
+        });
         interp.key_ids.set(machine.hands_out_keys());
         let mut counting = |v: DocVal| {
             emitted += 1;
             on_value(v)
         };
         let result = vm::run_over(&interp, machine, doc, &mut counting, &mut restart);
-        if !restart {
+        if pinned && !restart {
             LabelNumbers::keep(program, interp.next_label.get());
         }
         control_of(result)
@@ -3496,15 +3679,15 @@ fn run_extensions_over(
 /// machine's code for it, if it takes it, in hand.
 fn run_program_over_with(
     program: &Expr,
-    machine: Option<Rc<vm::Compiled>>,
+    machine: Option<&Rc<vm::Compiled>>,
     doc: &dyn DocNodes,
     on_value: &mut dyn FnMut(DocVal) -> bool,
+    pinned: bool,
 ) -> Option<Control> {
     // A run whose route is pinned (the CLI) reads a document of [`DOCUMENT_NODES`] or more through
-    // its index; an unpinned one (an in-process caller) reads every document so, so that a node it
+    // its index; an unpinned or prepared library run reads every document so, so that a node it
     // answers is a node of the document, which the library's entries hand back borrowed, as the
-    // shipped route does (#8315).
-    let pinned = pinned_route(program).is_some();
+    // shipped route does (#8315, #8322).
     let least = if pinned {
         DOCUMENT_NODES_LEAST.load(core::sync::atomic::Ordering::Relaxed)
     } else {
@@ -3513,7 +3696,7 @@ fn run_program_over_with(
     // Counted only for a program that would read the document, and only when its length does not
     // already say it is small: each count is a match of the root's parenthesis, paid per NDJSON
     // record before #8288.
-    let reads = machine.as_ref().filter(|m| {
+    let reads = machine.filter(|m| {
         m.reads_documents()
             && (least == 0 || !doc.small(least) && doc.nodes().is_some_and(|n| n >= least))
     });
@@ -3534,12 +3717,16 @@ fn run_program_over_with(
         let mut restart = false;
         let control = with_prelude(|prelude| {
             let interp = Interp::new(prelude);
-            interp.next_label.set(LabelNumbers::resume(program));
+            interp.next_label.set(if pinned {
+                LabelNumbers::resume(program)
+            } else {
+                0
+            });
             // The identities a node promoted to an owned value gets (`Vm::node_owned`): those
             // the document's tree would have had.
             interp.key_ids.set(machine.hands_out_keys());
             let result = vm::run_over(&interp, machine, doc, on_value, &mut restart);
-            if !restart {
+            if pinned && !restart {
                 LabelNumbers::keep(program, interp.next_label.get());
             }
             control_of(result)
@@ -3565,13 +3752,21 @@ fn run_program_over_with(
         // machine's document is: freed here it cost a fifth of the run.
         #[cfg(feature = "std")]
         if keep {
-            return kept_document::run(program, Some(machine.clone()), input, &mut |v| {
-                on_value(DocVal::Owned(v))
-            });
+            return kept_document::run(
+                program,
+                Some(machine),
+                input,
+                &mut |v| on_value(DocVal::Owned(v)),
+                pinned,
+            );
         }
-        return run_program_with(program, Some(machine.clone()), input, &mut |v| {
-            on_value(DocVal::Owned(v))
-        });
+        return run_program_with(
+            program,
+            Some(machine),
+            input,
+            &mut |v| on_value(DocVal::Owned(v)),
+            pinned,
+        );
     }
     // One that cannot be decoded (a lone surrogate, or nesting past the materializer's 256
     // levels) raises the decode error, as jq rejects that document when it parses it (#5233).
@@ -3579,7 +3774,13 @@ fn run_program_over_with(
         Ok(input) => input,
         Err(e) => return Some(Control::Error(e)),
     };
-    run_program_with(program, machine, input, &mut |v| on_value(DocVal::Owned(v)))
+    run_program_with(
+        program,
+        machine,
+        input,
+        &mut |v| on_value(DocVal::Owned(v)),
+        pinned,
+    )
 }
 
 /// A yq-mode run of the call machine gave its document back to the shipped route ([`run_yq_over`]).
@@ -3664,7 +3865,19 @@ pub(crate) fn run_program(
     } else {
         None
     };
-    run_program_with(program, machine, input, on_value)
+    let pinned = pinned_route(program).is_some();
+    run_program_with(program, machine.as_ref(), input, on_value, pinned)
+}
+
+/// [`run_program`] for a [`crate::jq::Prepared`] handle (#8322): uses the pre-compiled `machine`
+/// (`None` for the path-mode interpreter) with library label numbering (starts at 0, #8320).
+pub(crate) fn run_prepared_program(
+    program: &Expr,
+    machine: Option<PreparedMachine<'_>>,
+    input: OwnedValue,
+    on_value: &mut dyn FnMut(OwnedValue) -> bool,
+) -> Option<Control> {
+    run_program_with(program, machine.map(|m| m.0), input, on_value, false)
 }
 
 /// The call machine's code for `program`, a part of a shipped-route program, to run over a value
@@ -3815,15 +4028,16 @@ pub(crate) fn run_shared_value(
 /// [`run_program`] with the machine's code for `program`, if it takes it, already in hand.
 fn run_program_with(
     program: &Expr,
-    machine: Option<Rc<vm::Compiled>>,
+    machine: Option<&Rc<vm::Compiled>>,
     input: OwnedValue,
     on_value: &mut dyn FnMut(OwnedValue) -> bool,
+    pinned: bool,
 ) -> Option<Control> {
     #[cfg(feature = "std")]
     if kept_document::requested() {
-        return kept_document::run(program, machine, input, on_value);
+        return kept_document::run(program, machine, input, on_value, pinned);
     }
-    run_program_seeing(program, machine, input, on_value, |_| {})
+    run_program_seeing(program, machine, input, on_value, |_| {}, pinned)
 }
 
 /// [`run_program`], showing `see` the document once its identities are promoted, before the
@@ -3831,18 +4045,21 @@ fn run_program_with(
 #[inline(always)]
 fn run_program_seeing(
     program: &Expr,
-    machine: Option<Rc<vm::Compiled>>,
+    machine: Option<&Rc<vm::Compiled>>,
     input: OwnedValue,
     on_value: &mut dyn FnMut(OwnedValue) -> bool,
     see: impl FnOnce(&OwnedValue),
+    pinned: bool,
 ) -> Option<Control> {
     with_prelude(|prelude| {
         // The run's `Interp` takes the mode the code was compiled in (#7977 step 10).
-        let mode = machine
-            .as_ref()
-            .map_or(EvalTag::Jq, |machine| machine.mode());
+        let mode = machine.map_or(EvalTag::Jq, |machine| machine.mode());
         let interp = Interp::in_mode(prelude, mode);
-        interp.next_label.set(LabelNumbers::resume(program));
+        interp.next_label.set(if pinned {
+            LabelNumbers::resume(program)
+        } else {
+            0
+        });
         let mut input = input;
         // The call machine's code knows the answer of `prepare`'s walk of the program, so a
         // document of a routed run does not walk it again (#7977 step 5). Code that never asks
@@ -3850,7 +4067,7 @@ fn run_program_seeing(
         // document with the storage it was read with (#8248): promoting it costs an allocation
         // per string, and per key where keys are handed out, which on `walk` was a large part
         // of the run.
-        match &machine {
+        match machine {
             Some(machine) if machine.identities() => {
                 interp.prepare_keys(machine.hands_out_keys(), &mut input);
             }
@@ -3858,7 +4075,7 @@ fn run_program_seeing(
             None => interp.prepare(program, &mut input),
         }
         see(&input);
-        let result = if let Some(machine) = &machine {
+        let result = if let Some(machine) = machine {
             vm::run(&interp, machine, input, on_value)
         } else {
             interp.eval(program, &Env::default(), input, Reg::top(), &mut |v, _| {
@@ -3869,7 +4086,9 @@ fn run_program_seeing(
                 }
             })
         };
-        LabelNumbers::keep(program, interp.next_label.get());
+        if pinned {
+            LabelNumbers::keep(program, interp.next_label.get());
+        }
         control_of(result)
     })
 }
@@ -3943,14 +4162,22 @@ pub(crate) mod kept_document {
     #[inline(never)]
     pub(super) fn run(
         program: &super::Expr,
-        machine: Option<super::Rc<super::vm::Compiled>>,
+        machine: Option<&super::Rc<super::vm::Compiled>>,
         input: OwnedValue,
         on_value: &mut dyn FnMut(OwnedValue) -> bool,
+        pinned: bool,
     ) -> Option<super::Control> {
         let mut kept = None;
-        let control = super::run_program_seeing(program, machine, input, on_value, |document| {
-            kept = Some(document.clone());
-        });
+        let control = super::run_program_seeing(
+            program,
+            machine,
+            input,
+            on_value,
+            |document| {
+                kept = Some(document.clone());
+            },
+            pinned,
+        );
         LEFT.with(|left| *left.borrow_mut() = kept);
         control
     }

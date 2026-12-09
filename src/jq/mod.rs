@@ -123,6 +123,7 @@ mod parser;
 // `succinctly dev jq-path-mode` and its own tests.
 #[doc(hidden)]
 pub mod path_mode;
+mod prepared;
 pub mod resolve;
 mod shell_nfkd;
 mod slice;
@@ -166,6 +167,8 @@ pub use eval::{
 };
 // #8315: the call machine is on by default in the library too; this is its opt-out.
 pub use path_mode::set_call_machine;
+// #8322: a run-scoped handle so a caller evaluating one program many times compiles it once.
+pub use prepared::{prepare, Prepared};
 // #8354: the CLI's tests sample small arrays through it.
 #[doc(hidden)]
 pub use array_index::set_cap as set_array_index_cap;
