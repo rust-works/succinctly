@@ -157,7 +157,7 @@ fn json_fast_arrays_preserve_jq_parity_across_sizes_and_loaders_8568() -> Result
         want_big
     );
 
-    // `--slurpfile` exercises `parse_plain_stream` (`in_array: true`) across array sizes.
+    // `--slurpfile` exercises `parse_plain_stream` across small exact-inline and large external arrays.
     let mut file = NamedTempFile::new()?;
     std::io::Write::write_all(
         &mut file,

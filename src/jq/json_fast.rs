@@ -81,9 +81,10 @@ pub fn parse_plain_stream(text: &str) -> Option<Vec<OwnedValue>> {
         at: 0,
         nodes: 0,
         scratch: Vec::new(),
-        // A stream of records is an array's elements: each document's arrays are exact-sized
-        // and reuse `scratch` rather than keeping its geometric slack (#8568).
-        in_array: true,
+        // Small arrays (< 16 KiB) in stream documents still slice out exact inline blocks and
+        // reuse `scratch`; large top-level stream arrays (>= 16 KiB) hand `scratch` over
+        // zero-copy without a 2x peak RSS copy or retaining `scratch` idle (#8568).
+        in_array: false,
     };
     let mut values: Vec<OwnedValue> = Vec::new();
     // A stream of records is an array's elements to the sizing and the key sharing (#7260).
@@ -408,8 +409,8 @@ struct Reader<'a> {
     /// out into an exact-sized [`ArrayVec`] at `]` without per-array `Vec` growth reallocs or
     /// power-of-two capacity slack.
     scratch: Vec<OwnedValue>,
-    /// Whether the reader is currently inside an enclosing array (or stream). Only an outermost
-    /// large array may take `scratch` directly as an external block without copying.
+    /// Whether the reader is currently inside an enclosing array. Only an outermost large array
+    /// may take `scratch` directly as an external block without copying.
     in_array: bool,
 }
 
@@ -1486,7 +1487,8 @@ mod tests {
     #[test]
     fn arrays_have_exact_block_capacity_8568() {
         let elem_size = core::mem::size_of::<OwnedValue>();
-        let header_size = 3 * core::mem::size_of::<usize>();
+        let elem_align = core::mem::align_of::<OwnedValue>();
+        let header_size = (3 * core::mem::size_of::<usize>() + elem_align - 1) & !(elem_align - 1);
         let make_int_array = |n: usize| {
             let body: String = (0..n)
                 .map(|i| alloc::format!("{i}"))
@@ -1495,16 +1497,33 @@ mod tests {
             alloc::format!("[{body}]")
         };
         let assert_exact = |value: &OwnedValue, expected_len: usize, label: &str| {
-            let OwnedValue::Array(arr) = value else {
-                panic!("{label}: expected an array");
-            };
-            assert_eq!(arr.len(), expected_len, "{label}: len");
-            assert_eq!(arr.storage_capacity(), expected_len, "{label}: capacity");
-            assert_eq!(
-                arr.storage_inline_bytes(),
-                Some(header_size + expected_len * elem_size),
-                "{label}: inline bytes"
+            assert!(
+                matches!(value, OwnedValue::Array(_)),
+                "{label}: expected an array"
             );
+            if let OwnedValue::Array(arr) = value {
+                assert_eq!(arr.len(), expected_len, "{label}: len");
+                assert_eq!(arr.storage_capacity(), expected_len, "{label}: capacity");
+                assert_eq!(
+                    arr.storage_inline_bytes(),
+                    Some(header_size + expected_len * elem_size),
+                    "{label}: inline bytes"
+                );
+            }
+        };
+        let assert_external = |value: &OwnedValue, expected_len: usize, label: &str| {
+            assert!(
+                matches!(value, OwnedValue::Array(_)),
+                "{label}: expected an array"
+            );
+            if let OwnedValue::Array(arr) = value {
+                assert_eq!(arr.len(), expected_len, "{label}: len");
+                assert_eq!(
+                    arr.storage_inline_bytes(),
+                    None,
+                    "{label}: stays external without copying"
+                );
+            }
         };
 
         // Standalone arrays via `parse_plain`, `parse_plain_at`, and `parse_plain_stream`.
@@ -1559,20 +1578,33 @@ mod tests {
         let big_n = ARRAY_EXTERNAL_MIN_BYTES / elem_size + 100;
         let big_text = make_int_array(big_n);
         let big = parse_plain(&big_text).expect("big outer");
-        let OwnedValue::Array(big_arr) = &big else {
-            panic!("expected an array");
-        };
-        assert_eq!(big_arr.len(), big_n);
-        assert_eq!(
-            big_arr.storage_inline_bytes(),
-            None,
-            "large outermost array stays external without copying"
-        );
+        assert_external(&big, big_n, "large outermost array");
 
-        // In a stream (`in_array: true`), even a large array is exact-sized inline so `scratch`
-        // stays reusable across documents without retaining geometric slack.
-        let big_stream = parse_plain_stream(&big_text).expect("big stream");
-        assert_exact(&big_stream[0], big_n, "large stream doc");
+        // In a stream (`in_array: false`), small arrays (< 16 KiB) stay exact inline while large
+        // top-level arrays (>= 16 KiB) hand `scratch` over zero-copy as external blocks without
+        // leaving a huge scratch buffer idle for subsequent documents.
+        let mixed_stream_text = alloc::format!("[1,2,3]\n{big_text}\n[4,5,6,7,8]\n");
+        let mixed_stream = parse_plain_stream(&mixed_stream_text).expect("mixed stream");
+        assert_eq!(mixed_stream.len(), 3);
+        assert_exact(&mixed_stream[0], 3, "stream small before big");
+        assert_external(&mixed_stream[1], big_n, "stream large top-level array");
+        assert_exact(&mixed_stream[2], 5, "stream small after big");
+
+        // A large array nested inside an outer array (`in_array: true`) slices out an exact inline
+        // block rather than taking the outer array's scratch buffer.
+        let nested_big_text = alloc::format!("[{big_text},[1,2,3]]");
+        let nested_big = parse_plain(&nested_big_text).expect("nested big");
+        assert_exact(&nested_big, 2, "outer around nested big");
+        assert_exact(
+            &nested_big.as_array().unwrap()[0],
+            big_n,
+            "nested big stays exact inline",
+        );
+        assert_exact(
+            &nested_big.as_array().unwrap()[1],
+            3,
+            "sibling after nested big",
+        );
 
         // Large outermost array whose `scratch` was grown past 2x its length by a huge inner array
         // falls back to `array_from_tail` instead of keeping the oversized scratch buffer.
@@ -1624,13 +1656,13 @@ mod tests {
         // Sibling key sharing still spans the 1st -> 2nd -> 3rd -> 4th element transitions.
         let text = r#"[{"k":1},{"k":2},{"k":3},{"k":4}]"#;
         let v = parse_plain(text).expect("plain");
-        let OwnedValue::Array(arr) = &v else {
-            panic!("expected an array");
-        };
-        assert_eq!(arr.storage_capacity(), 4);
-        let k0 = keys_of(&arr[0])[0];
-        for i in 1..4 {
-            assert!(k0.ptr_eq(keys_of(&arr[i])[0]), "element {i} shares key");
+        assert!(matches!(v, OwnedValue::Array(_)));
+        if let OwnedValue::Array(arr) = &v {
+            assert_eq!(arr.storage_capacity(), 4);
+            let k0 = keys_of(&arr[0])[0];
+            for i in 1..4 {
+                assert!(k0.ptr_eq(keys_of(&arr[i])[0]), "element {i} shares key");
+            }
         }
     }
 }
