@@ -5241,8 +5241,7 @@ fn resolve_stage_order(
     for removals in stages.values_mut() {
         removals.sort_by_key(|(array, _)| array.len());
         for (_, removed) in removals {
-            removed.sort_unstable();
-            removed.dedup();
+            *removed = effective_removals(removed);
         }
     }
 
@@ -5350,6 +5349,60 @@ fn descend_index<'t>(targets: &[RelTarget<'t>], index: usize, len: usize) -> Vec
         .collect()
 }
 
+/// The slots a run of `del`s on one array removed, ascending, each named by the index it had
+/// before the run (#8551).
+///
+/// yq removes a slot per *mention*, not per distinct slot, because it deletes the nodes it matched
+/// one by one at the index each node's key holds. A live node's key is its current index, which
+/// every earlier removal has renumbered, so naming it removes it. A node already removed keeps the
+/// index it had when it went, and names whatever sits there now: `del(.a[0], .a[0])` removes the
+/// first two elements, `del(.a[1], .a[1], .a[0])` the first three. An index past the end removes
+/// nothing. `mentions` are in evaluation order, already counted from the start.
+///
+/// Mentions that name distinct slots are the set they name, whatever their order, so those return
+/// without the walk that a repeat needs.
+fn effective_removals<T: Copy + TryInto<usize>>(mentions: &[T]) -> Vec<T>
+where
+    usize: TryInto<T>,
+{
+    let slots: Vec<usize> = mentions
+        .iter()
+        .filter_map(|m| (*m).try_into().ok())
+        .collect();
+    let mut distinct = slots.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    if distinct.len() < slots.len() {
+        distinct = removed_slots_by_key(&slots);
+    }
+    distinct
+        .into_iter()
+        .filter_map(|slot| slot.try_into().ok())
+        .collect()
+}
+
+/// [`effective_removals`]' walk: delete in mention order at each node's key. `gone` holds the
+/// slots removed so far, ascending, and `stale` the key each of them had when it went.
+fn removed_slots_by_key(mentions: &[usize]) -> Vec<usize> {
+    let mut gone: Vec<usize> = Vec::new();
+    let mut stale: HashMap<usize, usize> = HashMap::new();
+    for &mention in mentions {
+        let before = gone.partition_point(|g| *g < mention);
+        let index = match gone.get(before) {
+            Some(g) if *g == mention => stale[&mention],
+            _ => mention - before,
+        };
+        // The slot that holds `index` now: step over each removed slot at or before it.
+        let slot = gone
+            .iter()
+            .fold(index, |slot, g| if *g <= slot { slot + 1 } else { slot });
+        let at = gone.partition_point(|g| *g < slot);
+        gone.insert(at, slot);
+        stale.insert(slot, index);
+    }
+    gone
+}
+
 /// Decide which pristine slot each result slot of an array actually came
 /// from (#870), given the writes that landed on this array.
 ///
@@ -5427,8 +5480,7 @@ fn array_sources(
         })
         .collect();
     if !removed.is_empty() {
-        removed.sort_unstable();
-        removed.dedup();
+        removed = effective_removals(&removed);
         let survivors: Vec<usize> = (0..p_items.len())
             .filter(|i| !removed.contains(i))
             .collect();
