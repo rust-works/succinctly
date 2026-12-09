@@ -1615,27 +1615,77 @@ fn reserve<T>(items: &mut Vec<T>) -> Result<(), ()> {
     move_to_capacity(items, want)
 }
 
+/// The hardware page size on Apple platforms: 16 KiB on Apple Silicon (ARM64) and 4 KiB on
+/// Intel (x86_64).
+#[cfg(any(target_vendor = "apple", test))]
+const APPLE_PAGE_SIZE: usize = if cfg!(target_arch = "aarch64") {
+    16 * 1024
+} else {
+    4 * 1024
+};
+
+/// Read one byte from each `page_size`-byte page overlapped by `slice` with volatile loads of
+/// `MaybeUninit<u8>`.
+///
+/// On macOS, a large moving `realloc` remaps the old pages into the new mapping lazily via
+/// `vm_copy`, dropping them from `TASK_VM_INFO`'s `phys_footprint` (and `resident_size`) until
+/// faulted in the new mapping (#8064, #8567). Reading one byte per page faults the existing
+/// physical pages back into the new mapping's page tables immediately — restoring accurate
+/// footprint accounting without allocating a second physical copy of the buffer.
+///
+/// Uses `MaybeUninit<u8>` so touching padding or inactive enum bytes inside `T` is sound.
+#[cfg(any(target_vendor = "apple", test))]
+#[allow(unsafe_code)]
+// volatile byte reads strictly within `slice`'s live allocation
+// `MaybeUninit<u8>` is a 1-byte `#[repr(transparent)]` union; using it instead of `u8` keeps
+// touching padding or inactive enum bytes inside `T` sound.
+#[allow(clippy::volatile_composites)]
+fn touch_pages<T>(slice: &[T], page_size: usize) -> usize {
+    debug_assert!(page_size > 0);
+    let bytes = core::mem::size_of_val(slice);
+    if bytes < page_size {
+        return 0;
+    }
+    let base = slice.as_ptr().cast::<core::mem::MaybeUninit<u8>>();
+    let mut touched = 0usize;
+    let mut off = 0usize;
+    while off < bytes {
+        // SAFETY: `off < bytes == size_of_val(slice)`, so `base.add(off)` lies within `slice`'s
+        // live allocation; reading `MaybeUninit<u8>` imposes no validity invariant.
+        let _ = unsafe { core::ptr::read_volatile(base.add(off)) };
+        touched += 1;
+        off = off.saturating_add(page_size);
+    }
+    // Also touch the last byte so an unaligned allocation straddling a page boundary cannot leave
+    // its final partial page untouched.
+    if (bytes - 1) % page_size != 0 {
+        // SAFETY: `bytes >= page_size >= 1`, so `bytes - 1 < bytes` is in bounds.
+        let _ = unsafe { core::ptr::read_volatile(base.add(bytes - 1)) };
+        touched += 1;
+    }
+    touched
+}
+
 /// Give `v` room for `want` elements, fallibly.
 ///
-/// On macOS not by `realloc`: a large `realloc` there maps the old pages into the new block
-/// lazily, and the process's footprint does not count them until they are next read, so the
-/// memory bound read too little while the machine's own stacks and accumulators grew, and the run
-/// passed its limit by up to a fifth when the refusal's unwinding read them (#8064). Moving the
-/// elements into a new block writes them, so the footprint counts what the vector holds as soon as
-/// it holds it; the copy costs a page fault per page the old block held, once per doubling. On
-/// Linux a large `realloc` moves the pages (`mremap`), and the resident set counts them as it
-/// moves them, so the vector is grown in place.
+/// Grows by `realloc` (`Vec::try_reserve_exact`) on every platform so the old and new blocks are
+/// not held physically live at once (#8567). On macOS, when a large `realloc` moves the buffer to
+/// a new address, the allocator remaps the old pages lazily (`vm_copy`) and the kernel's physical
+/// footprint stops counting them until they are faulted there, which let a runaway collector pass
+/// its memory limit by up to a fifth on unwind (#8064). Touching one byte per page of the moved
+/// prefix when the pointer changes faults the existing physical pages back into the footprint
+/// immediately with zero extra physical memory. On Linux a large `realloc` moves the pages
+/// (`mremap`) and the resident set keeps counting them.
 fn move_to_capacity<T>(v: &mut Vec<T>, want: usize) -> Result<(), ()> {
-    if cfg!(target_vendor = "apple") {
-        let mut grown = Vec::new();
-        grown.try_reserve_exact(want).map_err(|_| ())?;
-        grown.append(v);
-        *v = grown;
-        Ok(())
-    } else {
-        v.try_reserve_exact(want.saturating_sub(v.len()))
-            .map_err(|_| ())
+    #[cfg(target_vendor = "apple")]
+    let old_ptr = v.as_ptr();
+    v.try_reserve_exact(want.saturating_sub(v.len()))
+        .map_err(|_| ())?;
+    #[cfg(target_vendor = "apple")]
+    if v.as_ptr() != old_ptr {
+        let _ = touch_pages(v.as_slice(), APPLE_PAGE_SIZE);
     }
+    Ok(())
 }
 
 /// `INDEX`'s `path_intact` failure: `Invalid path expression near attempt to access element ..`.
@@ -3551,14 +3601,14 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
     }
 
     /// Whether the process has room, under [`Limits::memory`]'s limit, for a vector of `old`
-    /// bytes to grow: its elements are moved into the new block while the old one is still held,
-    /// so for that moment the process holds `old` bytes more (#8064). Asked of every growth of a
-    /// stack or an accumulator, which can move the process's memory by more than any one check
-    /// point does: it reads the memory unless the last sample is recent and leaves room for the
-    /// growth by the check points' own rule ([`Vm::fits_last_sample`], #8282). An accumulator's
-    /// refusal is the memory bound's (`memory`), with its wording; a control stack's is a deep
-    /// recursion's, with the recursion wording, as past the control-state budget, unless the
-    /// process was past the limit before the stack grew.
+    /// bytes to grow: doubling adds `old` bytes of new capacity (which an allocator that copies
+    /// holds beside the old block, and which a collector's appends then fill, #8064, #8567). Asked
+    /// of every growth of a stack or an accumulator, which can move the process's memory by more
+    /// than any one check point does: it reads the memory unless the last sample is recent and
+    /// leaves room for the growth by the check points' own rule ([`Vm::fits_last_sample`], #8282).
+    /// An accumulator's refusal is the memory bound's (`memory`), with its wording; a control
+    /// stack's is a deep recursion's, with the recursion wording, as past the control-state
+    /// budget, unless the process was past the limit before the stack grew.
     #[cold]
     #[inline(never)]
     fn growth_fits(&mut self, old: usize, memory: bool) -> bool {
