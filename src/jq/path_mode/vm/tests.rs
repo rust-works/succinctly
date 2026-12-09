@@ -9135,3 +9135,190 @@ fn static_chain_walk_skips_identities_and_matches_jq_8358() {
         assert_eq!(out, vec![expected], "{stage}");
     }
 }
+
+/// #8572: compound arithmetic (`+=`, `-=`, `*=`, `/=`, `%=`) and alternative (`//=`) updates over
+/// static linear chains compile via [`Insn::ChainWalk`] without emitting `PathBegin` or setting
+/// `Code::identities`, whether the RHS is a constant, outer field, multi-output generator, or
+/// call, and inside collectors (`[...]`) and `shared_value_code`.
+#[test]
+fn static_chain_compound_assign_skips_identities_and_matches_jq_8572() {
+    const D: &str = "def d($n): if $n <= 0 then . else d($n - 1) end; ";
+    for (filter, identities) in [
+        (
+            "{users:[{score:1},{score:2}]} | .users[].score += 1 | .users | length",
+            false,
+        ),
+        ("{users:[{score:1}]} | .users[].score += (1 | d(1))", false),
+        ("{users:[{score:1}]} | .users[].score -= 1", false),
+        ("{users:[{score:1}]} | .users[].score -= (1 | d(1))", false),
+        ("{users:[{score:2}]} | .users[].score *= 3", false),
+        ("{users:[{score:2}]} | .users[].score *= (3 | d(1))", false),
+        ("{users:[{score:6}]} | .users[].score /= 2", false),
+        ("{users:[{score:6}]} | .users[].score /= (2 | d(1))", false),
+        ("{users:[{score:7}]} | .users[].score %= 3", false),
+        ("{users:[{score:7}]} | .users[].score %= (3 | d(1))", false),
+        ("{users:[{score:null}]} | .users[].score //= 9", false),
+        (
+            "{users:[{score:null}]} | .users[].score //= (9 | d(1))",
+            false,
+        ),
+        ("{users:[{score:1}]} | [.users[].score += 1]", false),
+        ("{users:[{score:null}]} | [.users[].score //= 9]", false),
+        ("[{b:1},42,{b:3}] | .[].b? -= 1", false),
+        ("41 | . += 1", false),
+        ("null | . //= 9", false),
+        // `(.a[].b)?` is `try (.a[].b)`, NOT `.a[]? | .b?`: declines `static_chain`.
+        ("[{b:1},42,{b:3}] | (.[].b)? -= 1", true),
+        // Non-static target keeps tracking and identities.
+        (
+            "{users:[{score:1}]} | (.users[] | select(.score > 0) | .score) += 1",
+            true,
+        ),
+        // `?//` program keeps prelude `_sp_upd_*` semantics.
+        ("[1] as [$x] ?// [$y] | {a:[{b:1}]} | .a[].b += $x", true),
+    ] {
+        let full = format!("{D}{filter}");
+        assert_eq!(path_code(&full).2, identities, "{filter}");
+    }
+
+    for (filter, want) in [
+        (
+            "{a:[{b:10},{b:20}]} | .a[].b += (1, 2)",
+            ok(&[
+                r#"{"a":[{"b":11},{"b":21}]}"#,
+                r#"{"a":[{"b":12},{"b":22}]}"#,
+            ]),
+        ),
+        (
+            "{x:10,a:[{b:1},{b:2}]} | .a[].b += .x",
+            ok(&[r#"{"x":10,"a":[{"b":11},{"b":12}]}"#]),
+        ),
+        (
+            "{a:[{b:10},{b:20}]} | .a[].b -= (1, 2)",
+            ok(&[r#"{"a":[{"b":9},{"b":19}]}"#, r#"{"a":[{"b":8},{"b":18}]}"#]),
+        ),
+        (
+            "{a:[{b:10},{b:20}]} | .a[].b *= (2, 3)",
+            ok(&[
+                r#"{"a":[{"b":20},{"b":40}]}"#,
+                r#"{"a":[{"b":30},{"b":60}]}"#,
+            ]),
+        ),
+        (
+            "{a:[{b:10},{b:20}]} | .a[].b /= (2, 5)",
+            ok(&[r#"{"a":[{"b":5},{"b":10}]}"#, r#"{"a":[{"b":2},{"b":4}]}"#]),
+        ),
+        (
+            "{a:[{b:10},{b:20}]} | .a[].b %= (3, 4)",
+            ok(&[r#"{"a":[{"b":1},{"b":2}]}"#, r#"{"a":[{"b":2},{"b":0}]}"#]),
+        ),
+        (
+            r#"{a:[{b:null},{b:false},{b:0},{b:""},{b:5}]} | .a[].b //= (1, 2)"#,
+            ok(&[
+                r#"{"a":[{"b":1},{"b":1},{"b":0},{"b":""},{"b":5}]}"#,
+                r#"{"a":[{"b":2},{"b":2},{"b":0},{"b":""},{"b":5}]}"#,
+            ]),
+        ),
+        (
+            "{a:[{b:10},{b:20}]} | .a[].b //= (1, 2)",
+            ok(&[
+                r#"{"a":[{"b":10},{"b":20}]}"#,
+                r#"{"a":[{"b":10},{"b":20}]}"#,
+            ]),
+        ),
+        ("{a:[]} | .a[].b += empty", ok(&[])),
+        ("{a:[5]} | .a[].b += empty", ok(&[])),
+        ("{a:[5]} | .a[].b //= empty", ok(&[])),
+        (
+            r#"{a:[5]} | .a[].b += error("rhs")"#,
+            Answer {
+                outputs: Vec::new(),
+                error: Some(String::from("rhs")),
+            },
+        ),
+        (
+            r#"{a:[{b:1},5]} | .a[].b += (1, error("rhs2"))"#,
+            Answer {
+                outputs: Vec::new(),
+                error: Some(String::from(r#"Cannot index number with string "b""#)),
+            },
+        ),
+        (
+            "{a:[{b:1},5,{b:3}]} | .a[].b? -= 1",
+            ok(&[r#"{"a":[{"b":0},5,{"b":2}]}"#]),
+        ),
+        (
+            "{a:[{b:1},5,{b:3}]} | (.a[].b)? -= 1",
+            ok(&[r#"{"a":[{"b":0},5,{"b":3}]}"#]),
+        ),
+        ("{a:[0,1,-1]} | .a[] *= -1", ok(&[r#"{"a":[-0,-1,1]}"#])),
+        (
+            "{a:[{b:1},{b:2}]} | (.a[].b += 1) | [., path(.a[].b)]",
+            ok(&[r#"[{"a":[{"b":2},{"b":3}]},["a",0,"b"],["a",1,"b"]]"#]),
+        ),
+    ] {
+        let full = format!("{D}{filter}");
+        assert_eq!(machine(&full), want, "{filter}");
+    }
+
+    // Exercise all 6 compound/alternative operators (constant and non-constant RHS) in
+    // `shared_value_code` directly.
+    #[cfg(feature = "std")]
+    for (stage, input, expected) in [
+        (
+            ".users[].score += 1",
+            r#"{"users":[{"score":1},{"score":2}]}"#,
+            r#"{"users":[{"score":2},{"score":3}]}"#,
+        ),
+        (
+            ".users[].score += .dx",
+            r#"{"dx":5,"users":[{"score":1},{"score":2}]}"#,
+            r#"{"dx":5,"users":[{"score":6},{"score":7}]}"#,
+        ),
+        (
+            ".users[].score -= 1",
+            r#"{"users":[{"score":10},{"score":20}]}"#,
+            r#"{"users":[{"score":9},{"score":19}]}"#,
+        ),
+        (
+            ".users[].score *= 3",
+            r#"{"users":[{"score":2},{"score":4}]}"#,
+            r#"{"users":[{"score":6},{"score":12}]}"#,
+        ),
+        (
+            ".users[].score /= 2",
+            r#"{"users":[{"score":10},{"score":20}]}"#,
+            r#"{"users":[{"score":5},{"score":10}]}"#,
+        ),
+        (
+            ".users[].score %= 3",
+            r#"{"users":[{"score":10},{"score":20}]}"#,
+            r#"{"users":[{"score":1},{"score":2}]}"#,
+        ),
+        (
+            ".users[].score //= 9",
+            r#"{"users":[{"score":null},{"score":false},{"score":0}]}"#,
+            r#"{"users":[{"score":9},{"score":9},{"score":0}]}"#,
+        ),
+        (
+            ".users[].score //= .fallback",
+            r#"{"fallback":7,"users":[{"score":null},{"score":0}]}"#,
+            r#"{"fallback":7,"users":[{"score":7},{"score":0}]}"#,
+        ),
+    ] {
+        let expr = crate::jq::parse(stage).expect("parses");
+        let code = super::super::shared_value_code(&expr).expect("accepted as shared value code");
+        let index = crate::json::JsonIndex::build(input.as_bytes());
+        let val = crate::jq::eval::to_owned::<crate::jq::eval::JqSemantics, _>(
+            &index.root(input.as_bytes()).value(),
+        )
+        .expect("doc");
+        let mut out = Vec::new();
+        let ctrl = super::super::run_shared_value(&code, val, &mut |v| {
+            out.push(v.to_json_jq_preserve());
+            true
+        });
+        assert!(ctrl.is_none(), "{stage}");
+        assert_eq!(out, vec![expected], "{stage}");
+    }
+}
