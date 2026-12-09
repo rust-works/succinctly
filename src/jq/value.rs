@@ -2521,6 +2521,7 @@ pub type ArrayVec = ArrayOf<OwnedValue>;
 type ArrayInnerOf<V> = ManuallyDrop<array_block::Block<V>>;
 
 pub use array_block::ArrayReserveError;
+pub(crate) use array_block::EXTERNAL_MIN_BYTES as ARRAY_EXTERNAL_MIN_BYTES;
 
 /// The offset at which jq stops making a slice a view: `jv.offset` is 16
 /// bits, so `jvp_array_slice` copies a range starting this many elements or
@@ -2561,6 +2562,12 @@ impl<V: Teardown> ArrayOf<V> {
         self.inner.capacity()
     }
 
+    /// Bytes of the inline block behind this array, or `None` if external (#8568).
+    #[cfg(test)]
+    pub(crate) fn storage_inline_bytes(&self) -> Option<usize> {
+        self.inner.inline_bytes()
+    }
+
     /// The whole of `block` as a window.
     #[inline]
     fn from_block(block: array_block::Block<V>) -> Self {
@@ -2578,6 +2585,13 @@ impl<V: Teardown> ArrayOf<V> {
     #[inline]
     pub fn from_array<const N: usize>(items: [V; N]) -> Self {
         Self::from_block(array_block::Block::from_array(items))
+    }
+
+    /// An array of `vec[start..]` at its exact size, leaving `vec` truncated
+    /// to `start` with its buffer intact for reuse (#8568).
+    #[inline]
+    pub(crate) fn from_vec_tail(vec: &mut Vec<V>, start: usize) -> Self {
+        Self::from_block(array_block::Block::from_vec_tail(vec, start))
     }
 
     /// Take this handle's block out of a wrapper whose `Drop` will not run.
@@ -4767,6 +4781,13 @@ impl OwnedValue {
     /// Create an array from a vector of values.
     pub fn array_from(values: Vec<Self>) -> Self {
         Self::Array(values.into())
+    }
+
+    /// Create an exact-sized array from `values[start..]`, leaving `values`
+    /// truncated to `start` (#8568).
+    #[inline]
+    pub(crate) fn array_from_tail(values: &mut Vec<Self>, start: usize) -> Self {
+        Self::Array(ArrayVec::from_vec_tail(values, start))
     }
 
     /// Create an empty object.

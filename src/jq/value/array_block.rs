@@ -87,7 +87,7 @@ const EXTERNAL: usize = usize::MAX;
 /// few cache lines; above it, it would be a copy of the whole array (a
 /// 100 MB `[.numbers[] | floor]` moved 320 MB, +1.9% wall-clock on a Ryzen 9
 /// 7950X), and one more 40-byte block per large array costs nothing.
-const EXTERNAL_MIN_BYTES: usize = 16 * 1024;
+pub(crate) const EXTERNAL_MIN_BYTES: usize = 16 * 1024;
 
 /// A block whose elements live in a `Vec`'s buffer elsewhere: the header,
 /// then that buffer and its capacity.
@@ -286,6 +286,26 @@ impl<V> Block<V> {
         block
     }
 
+    /// A block of `vec[start..]`, moved out at its exact size, leaving `vec`
+    /// truncated to `start` with its buffer intact for reuse (#8568).
+    #[inline]
+    pub(crate) fn from_vec_tail(vec: &mut Vec<V>, start: usize) -> Self {
+        assert!(start <= vec.len());
+        let len = vec.len() - start;
+        let mut block = Self::with_capacity(len);
+        // SAFETY: `start <= vec.len()`, so `vec.as_ptr().add(start)` points to
+        // `len` initialized elements, and `block` is a fresh inline block with
+        // `len` free slots. Moving them in and shrinking `vec`'s length to
+        // `start` transfers ownership without running destructors or freeing
+        // `vec`'s buffer.
+        unsafe {
+            ptr::copy_nonoverlapping(vec.as_ptr().add(start), block.elements(), len);
+            vec.set_len(start);
+            block.header_mut().len = len;
+        }
+        block
+    }
+
     /// A block of clones of `items`, exactly sized.
     #[inline]
     pub(crate) fn from_slice(items: &[V]) -> Self
@@ -381,6 +401,12 @@ impl<V> Block<V> {
                 .add(elements_offset::<V>())
                 .cast::<V>()
         }
+    }
+
+    /// The block's allocation size in bytes if inline, or `None` if external.
+    #[cfg(test)]
+    pub(crate) fn inline_bytes(&self) -> Option<usize> {
+        (!self.is_external()).then(|| self.header().bytes)
     }
 
     /// The block's address, for identity.
@@ -1242,5 +1268,71 @@ mod tests {
         assert_eq!(elements_offset::<[u64; 4]>(), 24);
         assert_eq!(block_layout::<[u64; 4]>(2).unwrap().size(), 24 + 64);
         assert!(block_layout::<[u64; 4]>(usize::MAX).is_none());
+    }
+
+    #[test]
+    fn from_vec_tail_moves_exact_slice_and_keeps_buffer_for_reuse_8568() {
+        let drops = Rc::new(Cell::new(0));
+        let mut scratch: Vec<Counted> = Vec::with_capacity(16);
+        for _ in 0..7 {
+            scratch.push(Counted(drops.clone()));
+        }
+        let buf_ptr = scratch.as_ptr();
+        let buf_cap = scratch.capacity();
+
+        // Slice the last 4 elements into an exact-sized inline block; prefix stays intact.
+        let tail = Block::from_vec_tail(&mut scratch, 3);
+        assert_eq!(tail.len(), 4);
+        assert_eq!(tail.capacity(), 4);
+        assert_eq!(
+            tail.inline_bytes(),
+            Some(elements_offset::<Counted>() + 4 * mem::size_of::<Counted>())
+        );
+        assert_eq!(scratch.len(), 3);
+        assert_eq!(scratch.capacity(), buf_cap);
+        assert_eq!(scratch.as_ptr(), buf_ptr, "scratch buffer stays in place");
+        assert_eq!(
+            drops.get(),
+            0,
+            "moving transfers ownership without dropping"
+        );
+
+        // Empty tail at the end of scratch produces a 0-slot inline block.
+        let empty = Block::from_vec_tail(&mut scratch, 3);
+        assert!(empty.is_empty());
+        assert_eq!(empty.capacity(), 0);
+        assert_eq!(empty.inline_bytes(), Some(elements_offset::<Counted>()));
+        assert_eq!(scratch.len(), 3);
+
+        // Reuse the same buffer for another push and slice from 0.
+        scratch.push(Counted(drops.clone()));
+        assert_eq!(scratch.as_ptr(), buf_ptr);
+        let all = Block::from_vec_tail(&mut scratch, 0);
+        assert_eq!(all.len(), 4);
+        assert_eq!(all.capacity(), 4);
+        assert!(scratch.is_empty());
+        assert_eq!(scratch.capacity(), buf_cap);
+        assert_eq!(drops.get(), 0);
+
+        drop(tail);
+        assert_eq!(drops.get(), 4);
+        drop(empty);
+        assert_eq!(drops.get(), 4);
+        drop(all);
+        assert_eq!(drops.get(), 8);
+        drop(scratch);
+        assert_eq!(drops.get(), 8);
+
+        // External blocks report `None` from `inline_bytes`.
+        let big_n = EXTERNAL_MIN_BYTES / mem::size_of::<i64>() + 1;
+        let big = Block::from_vec((0..big_n as i64).collect());
+        assert_eq!(big.inline_bytes(), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "start <= vec.len()")]
+    fn from_vec_tail_panics_when_start_exceeds_len_8568() {
+        let mut v = vec![1_i64, 2];
+        let _ = Block::from_vec_tail(&mut v, 3);
     }
 }
