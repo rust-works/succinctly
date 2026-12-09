@@ -7670,6 +7670,20 @@ fn eval_on_owned_over<S: EvalSemantics, V: DocumentValue>(
     // The expression is checked for a shape the fast path answers first: a stage outside its
     // grammar (a constructor, `as`, a `select` or `if` the arm above declined) would pay a failed
     // walk per value and then bridge anyway, 1-6% slower than not trying (measured).
+    // #8588: a read of one key or index of a bound container (`$x[1]`, `$x.a`) is a lookup in the
+    // tree, with the #2889 embed table live too: the element is cloned out of the tree it lives in,
+    // which keeps its storage (and so the identity jq keeps), where the round trip below wrote the
+    // whole bound value out and indexed it again for every read. On the call machine that made
+    // `. as $x | [.[] | $x[1]]` quadratic in the elements.
+    if matches!(strip_parens(expr), Expr::Field(_) | Expr::Index { .. }) {
+        if let Some(result) = crate::jq::eval::eval_owned_fast_path::<S>(expr, &owned, optional) {
+            return match result {
+                Ok(Some(value)) => GenericResult::Owned(value),
+                Ok(None) => GenericResult::None,
+                Err(error) => GenericResult::Error(error),
+            };
+        }
+    }
     if !embed_table_active()
         && ((!S::REINDEX_BRIDGE_KEEPS_IDENTITY && dom_roots::active())
             || ((plain || container) && owned_fast_path_may_answer(expr)))
