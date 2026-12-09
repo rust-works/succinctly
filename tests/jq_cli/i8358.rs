@@ -3,8 +3,9 @@
 //!
 //! `[paths]` (and `[paths(f)]`, `[leaf_paths]`) now runs over the document's node, as the shipped
 //! route runs it, instead of over the materialized document written out again for the bridge;
-//! the document log shows the run read the document through its index. The `|=` takes its paths
-//! at once (`ChainPaths`) instead of tracking them, so nothing promotes the document. Each row's
+//! the document log shows the run read the document through its index. The `|=` makes its paths
+//! one element at a time (`ChainEach`) instead of tracking them, so nothing promotes the
+//! document. Each row's
 //! answer, error and input-queue effect is jq 1.7.1's (`/usr/bin/jq`, 1.7.1-apple), the error
 //! of a trailing step coming at its element after the earlier elements' updates.
 
@@ -90,6 +91,36 @@ fn a_collected_paths_runs_over_the_document_8358() -> Result<()> {
         "{program}: {stderr}"
     );
     assert!(log.starts_with("document\n"), "{program}: {log:?}");
+    Ok(())
+}
+
+/// A collected `paths` over a document holding a malformed literal answers as the shipped route
+/// does, since both read it through the index and neither decodes the literal: the users document
+/// with `,"bad":tru` in its 501st record, which jq 1.7.1 rejects with `Invalid literal at line 1,
+/// column 32143` and exit 5. Before #8358 the machine materialized the document and rejected it
+/// too; the divergence is the shipped route's "caught when it is read" one (limitations.md).
+#[test]
+fn a_collected_paths_over_a_malformed_literal_answers_as_the_shipped_route_8358() -> Result<()> {
+    let text = users(1000).replacen(r#""score":5000}"#, r#""score":5000,"bad":tru}"#, 1);
+    assert!(text.contains("tru}"), "the literal is in the document");
+    let machine = run_over_file(&format!("{DEF}[paths] | length"), &text, false)?;
+    let shipped = run_over_file("[paths] | length", &text, false)?;
+    assert_eq!(
+        (machine.0.as_str(), machine.2),
+        ("5002\n", 0),
+        "{}",
+        machine.1
+    );
+    assert_eq!(
+        (shipped.0.as_str(), shipped.2),
+        ("5002\n", 0),
+        "{}",
+        shipped.1
+    );
+    assert_eq!(
+        machine.3, "document\n",
+        "the machine read the document through its index"
+    );
     Ok(())
 }
 
