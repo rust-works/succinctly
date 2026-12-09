@@ -691,6 +691,7 @@ impl<T> Stack<T> {
 
     /// `stack_push`: write above both the top and the watermark, so no protected block is
     /// overwritten.
+    #[inline(always)]
     fn push(&mut self, value: T) {
         let at = self.index.max(self.limit) + 1;
         let block = Block {
@@ -698,26 +699,39 @@ impl<T> Stack<T> {
             next: self.index as i32,
         };
         let u = at as usize;
+        if u == self.data.len() {
+            self.data.push(block);
+        } else {
+            self.push_overwrite(u, block);
+        }
+        self.index = at;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_overwrite(&mut self, u: usize, block: Block<T>) {
         if u < self.data.len() {
             self.data[u] = block;
         } else {
             self.data.push(block);
         }
-        self.index = at;
     }
 
     /// Whether [`Stack::push`] has room within the charged capacity, so without growing.
+    #[inline(always)]
     fn has_room(&self) -> bool {
         ((self.index.max(self.limit) + 1) as usize) < self.cap
     }
 
     /// Whether the top block is above the watermark: no fork point reaches it.
+    #[inline(always)]
     fn top_free(&self) -> bool {
         self.index > self.limit
     }
 
     /// `stack_save`: protect every block up to the top, and return what [`Stack::restore`]
     /// resets to.
+    #[inline(always)]
     fn save(&mut self) -> (isize, isize) {
         let saved = (self.index, self.limit);
         if self.index > self.limit {
@@ -727,6 +741,7 @@ impl<T> Stack<T> {
     }
 
     /// `stack_restore`: back to a fork point's saved `(index, limit)`.
+    #[inline]
     fn restore(&mut self, (index, limit): (isize, isize)) {
         self.index = index;
         self.limit = limit;
@@ -737,11 +752,13 @@ impl<T> Stack<T> {
 
 impl<V: MValue> Stack<V> {
     /// The top value, read where it is.
+    #[inline(always)]
     fn top(&self) -> &V {
         &self.data[self.index as usize].value
     }
 
     /// jq's `stack_pop`: moved out above the watermark, copied at or below it.
+    #[inline(always)]
     fn pop(&mut self) -> V {
         let i = self.index as usize;
         let free = self.top_free();
@@ -753,15 +770,47 @@ impl<V: MValue> Stack<V> {
                     return block.value;
                 }
             }
-            let value = core::mem::replace(&mut self.data[i].value, V::null());
-            self.data.truncate(i);
-            value
+            self.pop_truncate(i)
         } else {
-            self.data[i].value.clone()
+            self.data[i].value.clone_fast()
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn pop_truncate(&mut self, i: usize) -> V {
+        let value = core::mem::replace(&mut self.data[i].value, V::null());
+        self.data.truncate(i);
+        value
+    }
+
+    /// Pop and discard the top value: above the watermark it is popped and dropped without
+    /// calling out-of-line drop glue for copy-only scalars; at or below it the index simply steps
+    /// down without cloning the protected value.
+    #[inline(always)]
+    fn drop_top(&mut self) {
+        let i = self.index as usize;
+        let free = self.top_free();
+        self.index = self.data[i].next as isize;
+        if free {
+            if i + 1 == self.data.len() {
+                if let Some(block) = self.data.pop() {
+                    block.value.drop_fast();
+                    return;
+                }
+            }
+            self.drop_top_truncate(i);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drop_top_truncate(&mut self, i: usize) {
+        self.data.truncate(i);
+    }
+
     /// jq's `stack_popn`: moved out either way, `null` left in a protected block.
+    #[inline]
     fn pop_n(&mut self) -> V {
         let i = self.index as usize;
         let free = self.top_free();
@@ -1002,6 +1051,8 @@ trait MValue: Clone {
     fn owned(v: OwnedValue) -> Self;
     /// The value if it is owned, `None` for a node.
     fn as_owned(&self) -> Option<&OwnedValue>;
+    /// Mutable reference to the owned value, `None` for a node.
+    fn as_owned_mut(&mut self) -> Option<&mut OwnedValue>;
     /// The node's id, `None` for an owned value. Asked only under [`MValue::DOC`], so a run over
     /// an owned input compiles no branch for a node: a `Result` of the two, whose `Ok` shares
     /// `OwnedValue`'s tag (a niche), left the check in that run's code (#7977 step 9).
@@ -1018,6 +1069,145 @@ trait MValue: Clone {
     fn of_node(node: usize) -> Self;
     /// What [`DocNodes::single`] answered, as a value: only a run over a document asks.
     fn from_doc(value: DocVal) -> Self;
+    /// Inline clone fast path for copy-only scalars (`Null`/`Bool`/`Int`/`Float`/`Node`),
+    /// deferring heap-backed variants to an out-of-line helper so hot stack/slot ops avoid
+    /// calling `OwnedValue::clone` on plain numbers and booleans (#8349).
+    fn clone_fast(&self) -> Self;
+    /// Like [`MValue::clone_fast`], promoting an unshared string longer than 32 bytes to
+    /// refcounted storage before cloning when `promote` is set (programs that never query
+    /// `jv_identical`), so repeated reads of a constructed string stay O(1).
+    fn clone_share(&mut self, promote: bool) -> Self;
+    /// Drop `self`, eliding the out-of-line `drop_in_place` call for copy-only scalars
+    /// (`Null`/`Bool`/`Int`/`Float`/`Node`).
+    fn drop_fast(self);
+}
+
+#[inline(never)]
+fn clone_owned_slow(v: &OwnedValue) -> OwnedValue {
+    v.clone()
+}
+
+#[inline(never)]
+fn clone_owned_share_slow(v: &mut OwnedValue, promote: bool) -> OwnedValue {
+    if promote {
+        if let OwnedValue::String(s) = v {
+            if !s.is_shared() && s.len() > 32 {
+                s.promote();
+            }
+        }
+    }
+    v.clone()
+}
+
+#[inline(never)]
+fn drop_owned_slow(v: OwnedValue) {
+    drop(v);
+}
+
+#[inline(always)]
+fn drop_slot_fast<V: MValue>(slot: Slot<V>) {
+    match slot {
+        Slot::Val(v) => v.drop_fast(),
+        Slot::Clo(_) => {}
+        other => drop_slot_slow(other),
+    }
+}
+
+#[inline(never)]
+fn drop_slot_slow<V: MValue>(slot: Slot<V>) {
+    drop(slot);
+}
+
+#[inline(always)]
+fn set_slot_val<V: MValue>(slot: &mut Slot<V>, val: V) {
+    let old = core::mem::replace(slot, Slot::Val(val));
+    drop_slot_fast(old);
+}
+
+#[inline(always)]
+fn truncate_slots_fast<V: MValue>(slots: &mut Vec<Slot<V>>, to: usize) {
+    let len = slots.len();
+    if len == to {
+        return;
+    }
+    if len == to + 1 {
+        if let Some(slot) = slots.pop() {
+            drop_slot_fast(slot);
+            return;
+        }
+    }
+    truncate_slots_slow(slots, to);
+}
+
+#[inline(never)]
+fn truncate_slots_slow<V: MValue>(slots: &mut Vec<Slot<V>>, to: usize) {
+    while slots.len() > to {
+        if let Some(slot) = slots.pop() {
+            drop_slot_fast(slot);
+        }
+    }
+}
+
+/// Extract an exact-`f64`-range integer (`|n| <= 2^53`, excluding `-0` literals) for jq-mode
+/// inline `+`/`-`/`*` fast paths (#8349). Values outside `[-2^53, 2^53]` or `-0` literals fall
+/// back to `combine_in` so jq's always-`f64` rounding and `-0.0` preservation match 1.7.1.
+#[inline(always)]
+fn jq_exact_int(v: &OwnedValue) -> Option<i64> {
+    match v {
+        OwnedValue::Int(n) if n.unsigned_abs() <= (1u64 << 53) => Some(*n),
+        OwnedValue::NumberLiteral(NumberRepr::Int(n), text)
+            if n.unsigned_abs() <= (1u64 << 53) && (*n != 0 || !text.starts_with('-')) =>
+        {
+            Some(*n)
+        }
+        _ => None,
+    }
+}
+
+/// Extract an exact-`f64`-range integer (`|n| <= 2^53`) for jq-mode inline comparisons (#8349).
+#[inline(always)]
+fn jq_cmp_int(v: &OwnedValue) -> Option<i64> {
+    match v {
+        OwnedValue::Int(n) | OwnedValue::NumberLiteral(NumberRepr::Int(n), _)
+            if n.unsigned_abs() <= (1u64 << 53) =>
+        {
+            Some(*n)
+        }
+        _ => None,
+    }
+}
+
+/// Inline jq-mode `(Int, Int)` fast path for `+`, `-`, `*` when both operands and the result
+/// stay within `f64`'s exact-integer range `[-2^53, 2^53]`. Returns `None` on overflow,
+/// out-of-range operands, `-0` literals, or non-integer operands so `combine_in` handles them.
+#[inline(always)]
+fn fast_jq_bin(op: ArithOp, l: &OwnedValue, r: &OwnedValue) -> Option<i64> {
+    let a = jq_exact_int(l)?;
+    let b = jq_exact_int(r)?;
+    let res = match op {
+        // |a|, |b| <= 2^53 so a + b and a - b cannot overflow i64.
+        ArithOp::Add => a + b,
+        ArithOp::Sub => a - b,
+        ArithOp::Mul(_) => a.checked_mul(b)?,
+        _ => return None,
+    };
+    (res.unsigned_abs() <= (1u64 << 53)).then_some(res)
+}
+
+/// Inline jq-mode `(Int, Int)` fast path for `==`, `!=`, `<`, `<=`, `>`, `>=` when both operands
+/// are integers within `[-2^53, 2^53]`.
+#[inline(always)]
+fn fast_jq_cmp(op: CompareOp, l: &OwnedValue, r: &OwnedValue) -> Option<bool> {
+    let a = jq_cmp_int(l)?;
+    let b = jq_cmp_int(r)?;
+    Some(match op {
+        CompareOp::Eq => a == b,
+        CompareOp::Ne => a != b,
+        CompareOp::Lt => a < b,
+        CompareOp::Le => a <= b,
+        CompareOp::Gt => a > b,
+        CompareOp::Ge => a >= b,
+    })
 }
 
 impl MValue for OwnedValue {
@@ -1032,6 +1222,10 @@ impl MValue for OwnedValue {
     }
     #[inline(always)]
     fn as_owned(&self) -> Option<&OwnedValue> {
+        Some(self)
+    }
+    #[inline(always)]
+    fn as_owned_mut(&mut self) -> Option<&mut OwnedValue> {
         Some(self)
     }
     #[inline(always)]
@@ -1070,6 +1264,33 @@ impl MValue for OwnedValue {
         }
     }
     // patchcov: coverage end
+    #[inline(always)]
+    fn clone_fast(&self) -> Self {
+        match self {
+            Self::Null => Self::Null,
+            Self::Bool(b) => Self::Bool(*b),
+            Self::Int(n) => Self::Int(*n),
+            Self::Float(f) => Self::Float(*f),
+            other => clone_owned_slow(other),
+        }
+    }
+    #[inline(always)]
+    fn clone_share(&mut self, promote: bool) -> Self {
+        match self {
+            Self::Null => Self::Null,
+            Self::Bool(b) => Self::Bool(*b),
+            Self::Int(n) => Self::Int(*n),
+            Self::Float(f) => Self::Float(*f),
+            other => clone_owned_share_slow(other, promote),
+        }
+    }
+    #[inline(always)]
+    fn drop_fast(self) {
+        match self {
+            Self::Null | Self::Bool(_) | Self::Int(_) | Self::Float(_) => {}
+            other => drop_owned_slow(other),
+        }
+    }
 }
 
 impl MValue for DocVal {
@@ -1084,6 +1305,13 @@ impl MValue for DocVal {
     }
     #[inline(always)]
     fn as_owned(&self) -> Option<&OwnedValue> {
+        match self {
+            Self::Owned(v) => Some(v),
+            Self::Node(_) => None,
+        }
+    }
+    #[inline(always)]
+    fn as_owned_mut(&mut self) -> Option<&mut OwnedValue> {
         match self {
             Self::Owned(v) => Some(v),
             Self::Node(_) => None,
@@ -1125,6 +1353,27 @@ impl MValue for DocVal {
     #[inline(always)]
     fn from_doc(value: DocVal) -> Self {
         value
+    }
+    #[inline(always)]
+    fn clone_fast(&self) -> Self {
+        match self {
+            Self::Node(n) => Self::Node(*n),
+            Self::Owned(v) => Self::Owned(v.clone_fast()),
+        }
+    }
+    #[inline(always)]
+    fn clone_share(&mut self, promote: bool) -> Self {
+        match self {
+            Self::Node(n) => Self::Node(*n),
+            Self::Owned(v) => Self::Owned(v.clone_share(promote)),
+        }
+    }
+    #[inline(always)]
+    fn drop_fast(self) {
+        match self {
+            Self::Node(_) => {}
+            Self::Owned(v) => v.drop_fast(),
+        }
     }
 }
 
@@ -2577,6 +2826,21 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         Ok(())
     }
 
+    /// Replace the top value of the data stack in place when it sits above the fork watermark at
+    /// the top of the vector (zero capacity check, zero push/pop, inline scalar drop), falling
+    /// back to `drop_top` + `push` when a fork point protects it (#8349).
+    #[inline(always)]
+    fn replace_top(&mut self, value: V) -> Result<(), Raise> {
+        let i = self.data.index as usize;
+        if self.data.top_free() && i + 1 == self.data.data.len() {
+            let old = core::mem::replace(&mut self.data.data[i].value, value);
+            old.drop_fast();
+            return Ok(());
+        }
+        self.data.drop_top();
+        self.push(value)
+    }
+
     /// [`Vm::push`] of an owned value.
     #[inline(always)]
     fn push_owned(&mut self, value: OwnedValue) -> Result<(), Raise> {
@@ -3043,7 +3307,17 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
     }
 
     /// `frame_get_level`: the frame `level` static links out from the current one.
+    #[inline(always)]
     fn frame_at(&self, level: u16) -> isize {
+        match level {
+            0 => self.frames.index,
+            1 => self.frames.data[self.frames.index as usize].value.env as isize,
+            _ => self.frame_at_outer(level),
+        }
+    }
+
+    #[inline(never)]
+    fn frame_at_outer(&self, level: u16) -> isize {
         let mut f = self.frames.index;
         for _ in 0..level {
             f = self.frames.data[f as usize].value.env as isize;
@@ -3053,26 +3327,30 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
 
     /// The slots watermark: every slot below it belongs to a frame a live fork point can
     /// resume into. Fork points save non-decreasing slot heights, so the top one is the most.
+    #[inline(always)]
     fn watermark(&self) -> usize {
         self.forks.last().map_or(0, |f| f.slots)
     }
 
     /// The index in [`Vm::slots`] of slot `idx` of the frame `level` links out.
+    #[inline(always)]
     fn slot_at(&self, level: u16, idx: u16) -> usize {
         let f = self.frame_at(level);
         self.frames.data[f as usize].value.base as usize + idx as usize
     }
 
+    #[inline(always)]
     fn slot(&mut self, level: u16, idx: u16) -> &mut Slot<V> {
-        let f = self.frame_at(level);
-        let base = self.frames.data[f as usize].value.base as usize;
-        &mut self.slots[base + idx as usize]
+        let at = self.slot_at(level, idx);
+        &mut self.slots[at]
     }
 
     /// `LOADV`: a copy of the variable at `(level, idx)`.
+    #[inline(always)]
     fn value(&mut self, level: u16, idx: u16) -> V {
+        let promote = !self.code.identities;
         match self.slot(level, idx) {
-            Slot::Val(v) => v.clone(),
+            Slot::Val(v) => v.clone_share(promote),
             _ => V::null(),
         }
     }
@@ -3112,7 +3390,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         if fr.exit < 0 {
             self.frames.index = self.frames.data[i].next as isize;
             if free {
-                self.slots.truncate(fr.base as usize);
+                truncate_slots_fast(&mut self.slots, fr.base as usize);
                 self.frames.data.truncate(i);
             }
         } else {
@@ -3122,8 +3400,10 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 // first of them holds the lowest slots of the frames being dropped.
                 let keep = (self.frames.index.max(self.frames.limit) + 1) as usize;
                 if keep < self.frames.data.len() {
-                    self.slots
-                        .truncate(self.frames.data[keep].value.base as usize);
+                    truncate_slots_fast(
+                        &mut self.slots,
+                        self.frames.data[keep].value.base as usize,
+                    );
                     self.frames.data.truncate(keep);
                 }
             }
@@ -3200,6 +3480,11 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
     }
 
     /// Run the instruction at `pc`. An `Err` is a raise, which [`Vm::backtrack`] unwinds.
+    ///
+    /// Marked `#[inline(always)]` into [`Vm::exec_loop`] with the heavier/less-frequent arms
+    /// outlined into `#[inline(never)]` helpers so hot instructions dispatch without a call or
+    /// `Result<Flow, Raise>` stack traffic (#8349).
+    #[inline(always)]
     fn step(&mut self, pc: usize, on_value: &mut dyn FnMut(V) -> bool) -> Result<Flow, Raise> {
         let code = self.code;
         let next = Flow::Next(pc + 1);
@@ -3210,118 +3495,63 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         });
         match &code.insns[pc] {
             Insn::Dup => {
-                let v = self.data.pop();
-                self.push(v.clone())?;
-                self.push(v)?;
+                let i = self.data.index as usize;
+                if self.data.top_free() {
+                    let v = self.data.data[i].value.clone_share(!code.identities);
+                    self.push(v)?;
+                } else {
+                    // A fork point protects block `i`; push both copies above the watermark so a
+                    // later `DupN` (e.g. `reduce`) cannot overwrite the protected block with `null`.
+                    let v = self.data.pop();
+                    self.push(v.clone_fast())?;
+                    self.push(v)?;
+                }
             }
             Insn::DupN => {
                 let v = self.data.pop_n();
-                self.push(v.clone())?;
+                self.push(v.clone_fast())?;
                 self.push(v)?;
             }
             Insn::Pop => {
-                self.data.pop();
+                self.data.drop_top();
             }
             Insn::Swap => {
-                let a = self.data.pop();
-                let b = self.data.pop();
-                self.push(a)?;
-                self.push(b)?;
+                let a_idx = self.data.index as usize;
+                let b_idx = self.data.data[a_idx].next as isize;
+                if self.data.index > self.data.limit && b_idx > self.data.limit {
+                    let (lo, hi) = self.data.data.split_at_mut(a_idx);
+                    core::mem::swap(&mut lo[b_idx as usize].value, &mut hi[0].value);
+                } else {
+                    let a = self.data.pop();
+                    let b = self.data.pop();
+                    self.push(a)?;
+                    self.push(b)?;
+                }
             }
             Insn::Const(k) => {
-                self.data.pop();
-                self.push_owned(code.consts[*k as usize].clone())?;
+                self.replace_top(V::owned(code.consts[*k as usize].clone_fast()))?;
             }
             Insn::Leaf(k) => return self.leaf(*k, pc),
-            Insn::Each(opt) => {
-                let c = self.data.pop();
-                if let Some(node) = self.doc_node(&c)? {
-                    return self.each_node(node, *opt, pc);
-                }
-                let c = self.promote(c)?;
-                if !self.reg.intact(&c) {
-                    // `path_intact` first, raising under `EACH_OPT` too (#7977 step 8).
-                    return Err(raise_msg(EvalError::invalid_path_expression_near_iterate(
-                        &c,
-                    )));
-                }
-                if !matches!(c, OwnedValue::Array(_) | OwnedValue::Object(_)) {
-                    if *opt {
-                        return Ok(Flow::Back);
-                    }
-                    return Err(
-                        match self.it.each(c, Reg::top(), false, &mut |_, _| Ok(())) {
-                            Err(raise) => raise,
-                            Ok(()) => unsupported("iterate answered"),
-                        },
-                    );
-                }
-                let n = length(&c);
-                if n == 0 {
-                    return Ok(Flow::Back);
-                }
-                let first = element(&c, 0);
-                let key = self.reg.tracking().then(|| self.element_key(&c, 0));
-                if n > 1 {
-                    self.fork(Kind::Each {
-                        container: c,
-                        next: 1,
-                        resume: pc + 1,
-                    })?;
-                }
-                if let Some(key) = key {
-                    // `path_append` after `stack_save`, as on a resumption.
-                    self.track(key, first.clone());
-                }
-                self.push_owned(first)?;
-            }
-            Insn::Range => {
-                let max = self.pop_owned()?;
-                let start = self.pop_owned()?;
-                let (Some(cur), Some(hi)) = (number_f64(&start), number_f64(&max)) else {
-                    return Err(Raise::Error(EvalError::new("Range bounds must be numeric")));
-                };
-                if cur >= hi {
-                    return Ok(Flow::Back);
-                }
-                if cur + 1.0 < hi || (cur + 1.0).is_nan() || hi.is_nan() {
-                    self.fork(Kind::Range {
-                        cur: cur + 1.0,
-                        max: hi,
-                        made: 1,
-                        resume: pc + 1,
-                    })?;
-                }
-                if self.reg.tracking() {
-                    // `RANGE` hands out its start value itself first: a path expression whose
-                    // start navigated to a number (`path(range(.a; 3))`) answers its path for it
-                    // (#7977 step 8), as `Interp`'s `range` does.
-                    self.push_owned(start)?;
-                } else {
-                    self.push_owned(range_start(start, &max))?;
-                }
-            }
+            Insn::Each(opt) => return self.step_each(*opt, pc),
+            Insn::Range => return self.step_range(pc),
             // The input builtins (#7977 step 7) read the queue the CLI seeded through the reads
             // the shipped evaluators make, so the machine reads what they would, in jq's order.
-            Insn::Input => {
-                self.data.pop();
-                let doc = super::super::eval::read_input().map_err(raise_eval)?;
-                let doc = self.read_document(doc)?;
-                self.push_owned(doc)?;
-            }
+            Insn::Input => self.step_input()?,
             Insn::Inputs => {
-                self.data.pop();
+                self.data.drop_top();
                 return self.next_input(pc + 1);
             }
             Insn::InputLineNumber => {
-                self.data.pop();
-                self.push_owned(OwnedValue::Int(super::super::eval::input_line_number()))?;
+                self.replace_top(V::owned(OwnedValue::Int(
+                    super::super::eval::input_line_number(),
+                )))?;
             }
             Insn::Fork(t) => self.fork(Kind::Branch(*t))?,
             Insn::Jump(t) => return Ok(Flow::Next(*t)),
             Insn::JumpF(t) => {
-                let v = self.data.pop();
-                if !self.truthy(&v)? {
+                let b = self.truthy(self.data.top())?;
+                self.data.drop_top();
+                if !b {
                     return Ok(Flow::Next(*t));
                 }
             }
@@ -3331,22 +3561,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                     return Ok(Flow::Next(*t));
                 }
             }
-            Insn::Descend(t) => {
-                if self.reg.tracking() || self.data.top().as_owned().is_none() {
-                    return Ok(Flow::Next(*t));
-                }
-                let v = self.pop_owned()?;
-                if length(&v) > 0 {
-                    let walk = Box::new(Descent {
-                        stack: alloc::vec![(v.clone(), 0)],
-                    });
-                    self.fork(Kind::Descend {
-                        walk,
-                        resume: pc + 1,
-                    })?;
-                }
-                self.push_owned(v)?;
-            }
+            Insn::Descend(t) => return self.step_descend(*t, pc),
             Insn::Kinds(kinds, t) => match self.data.top().as_owned() {
                 Some(v) => {
                     if compile::kind_bit(v) & kinds == 0 {
@@ -3355,7 +3570,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 }
                 None => return Ok(Flow::Next(*t)),
             },
-            Insn::SetSlot(s, b) => *self.slot(0, *s) = Slot::Val(V::owned(OwnedValue::Bool(*b))),
+            Insn::SetSlot(s, b) => set_slot_val(self.slot(0, *s), V::owned(OwnedValue::Bool(*b))),
             Insn::Backtrack => return Ok(Flow::Back),
             Insn::TryBegin(h) => {
                 let handler = h.map_or(Handler::None, Handler::Code);
@@ -3365,7 +3580,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             Insn::Label(s, stops) => {
                 let id = self.it.next_label.get();
                 self.it.next_label.set(id + 1);
-                *self.slot(0, *s) = Slot::Val(V::owned(OwnedValue::Int(id as i64)));
+                set_slot_val(self.slot(0, *s), V::owned(OwnedValue::Int(id as i64)));
                 self.fork(Kind::Try(Handler::Label { id, stops: *stops }))?;
             }
             Insn::Break(level, idx) => {
@@ -3377,7 +3592,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             }
             Insn::Store(s) => {
                 let v = self.data.pop();
-                *self.slot(0, *s) = Slot::Val(v);
+                set_slot_val(self.slot(0, *s), v);
                 // A binding, or a `reduce`'s or `foreach`'s state, is held from here on.
                 self.check_memory()?;
             }
@@ -3385,38 +3600,36 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 let v = self.data.pop();
                 let at = self.slot_at(0, *s);
                 self.fork(Kind::Unbind(at))?;
-                self.slots[at] = Slot::Val(v);
+                set_slot_val(&mut self.slots[at], v);
                 self.check_memory()?;
             }
             Insn::DestructureAlt(t) => self.fork(Kind::Alt(*t))?,
             Insn::Load(level, idx) => {
-                self.data.pop();
                 let v = self.value(*level, *idx);
-                self.push(v)?;
+                self.replace_top(v)?;
             }
             Insn::LoadMove(level, idx) => {
-                self.data.pop();
                 let v = match self.slot(*level, *idx) {
                     Slot::Val(v) => core::mem::replace(v, V::null()),
                     _ => V::null(),
                 };
-                self.push(v)?;
+                self.replace_top(v)?;
             }
             Insn::LoadLast(level, idx) => {
-                self.data.pop();
                 let at = self.slot_at(*level, *idx);
                 let free = at >= self.watermark();
+                let promote = !code.identities;
                 let v = match &mut self.slots[at] {
                     Slot::Val(v) if free => core::mem::replace(v, V::null()),
-                    Slot::Val(v) => v.clone(),
+                    Slot::Val(v) => v.clone_share(promote),
                     _ => V::null(),
                 };
-                self.push(v)?;
+                self.replace_top(v)?;
             }
             Insn::Kill(s) => {
                 let at = self.slot_at(0, *s);
                 if at >= self.watermark() {
-                    self.slots[at] = Slot::Val(V::null());
+                    set_slot_val(&mut self.slots[at], V::null());
                 }
             }
             Insn::NewAcc(s) => {
@@ -3432,7 +3645,6 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 self.append(at, v)?;
             }
             Insn::LoadAcc(s) => {
-                self.data.pop();
                 let at = self.slot_at(0, *s);
                 let items = match &mut self.slots[at] {
                     Slot::Acc(items) => core::mem::take(items),
@@ -3441,46 +3653,79 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 if self.collected != 0 {
                     self.drop_charge(at);
                 }
-                self.push_owned(OwnedValue::Array(items.into()))?;
+                self.replace_top(V::owned(OwnedValue::Array(items.into())))?;
             }
             Insn::Bin(op) => {
-                let l = self.pop_owned()?;
-                let r = self.pop_owned()?;
-                let v = if code.mode == EvalTag::Jq && adds_owned(*op, &l) {
-                    add_owned(l, &r)
-                } else {
-                    combine_in(code.mode, *op, &l, &r)
+                let l = self.data.pop();
+                if code.mode == EvalTag::Jq {
+                    if let (Some(lo), Some(ro)) = (l.as_owned(), self.data.top().as_owned()) {
+                        if let Some(res) = fast_jq_bin(*op, lo, ro) {
+                            l.drop_fast();
+                            self.replace_top(V::owned(OwnedValue::Int(res)))?;
+                            return Ok(next);
+                        }
+                    }
                 }
-                .map_err(raise_eval)?;
-                self.check_built(&v)?;
-                self.push_owned(v)?;
+                self.step_bin_slow(*op, l)?;
             }
             Insn::Cmp(op) => {
-                let l = self.pop_owned()?;
-                let r = self.pop_owned()?;
-                self.push_owned(OwnedValue::Bool(compare_in(code.mode, *op, &l, &r)))?;
+                let l = self.data.pop();
+                if code.mode == EvalTag::Jq {
+                    if let (Some(lo), Some(ro)) = (l.as_owned(), self.data.top().as_owned()) {
+                        if let Some(b) = fast_jq_cmp(*op, lo, ro) {
+                            l.drop_fast();
+                            self.replace_top(V::owned(OwnedValue::Bool(b)))?;
+                            return Ok(next);
+                        }
+                    }
+                }
+                self.step_cmp_slow(*op, l)?;
             }
             Insn::BinK(op, k) => {
-                let l = self.pop_owned()?;
-                let r = &code.consts[*k as usize];
-                let v = if code.mode == EvalTag::Jq && adds_owned(*op, &l) {
-                    add_owned(l, r)
-                } else {
-                    combine_in(code.mode, *op, &l, r)
+                if code.mode == EvalTag::Jq {
+                    let r = &code.consts[*k as usize];
+                    if let Some(l) = self.data.top().as_owned() {
+                        if let Some(res) = fast_jq_bin(*op, l, r) {
+                            let i = self.data.index as usize;
+                            if self.data.top_free() && i + 1 == self.data.data.len() {
+                                if let Some(OwnedValue::Int(n)) =
+                                    self.data.data[i].value.as_owned_mut()
+                                {
+                                    *n = res;
+                                    return Ok(next);
+                                }
+                            }
+                            self.replace_top(V::owned(OwnedValue::Int(res)))?;
+                            return Ok(next);
+                        }
+                    }
                 }
-                .map_err(raise_eval)?;
-                self.check_built(&v)?;
-                self.push_owned(v)?;
+                self.step_bin_k_slow(*op, *k)?;
             }
             Insn::CmpK(op, k) => {
-                let l = self.pop_owned()?;
-                let r = &code.consts[*k as usize];
-                self.push_owned(OwnedValue::Bool(compare_in(code.mode, *op, &l, r)))?;
+                if code.mode == EvalTag::Jq {
+                    let r = &code.consts[*k as usize];
+                    if let Some(l) = self.data.top().as_owned() {
+                        if let Some(b) = fast_jq_cmp(*op, l, r) {
+                            let i = self.data.index as usize;
+                            if self.data.top_free() && i + 1 == self.data.data.len() {
+                                if let Some(slot @ OwnedValue::Int(_)) =
+                                    self.data.data[i].value.as_owned_mut()
+                                {
+                                    *slot = OwnedValue::Bool(b);
+                                    return Ok(next);
+                                }
+                            }
+                            self.replace_top(V::owned(OwnedValue::Bool(b)))?;
+                            return Ok(next);
+                        }
+                    }
+                }
+                self.step_cmp_k_slow(*op, *k)?;
             }
             Insn::ToBool => {
-                let v = self.data.pop();
-                let b = self.truthy(&v)?;
-                self.push_owned(OwnedValue::Bool(b))?;
+                let b = self.truthy(self.data.top())?;
+                self.replace_top(V::owned(OwnedValue::Bool(b)))?;
             }
             Insn::Own => {
                 let v = self.pop_owned()?;
@@ -3490,224 +3735,34 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 let at = self.slot_at(*level, *idx);
                 if let Slot::Val(v) = &self.slots[at] {
                     if v.node().is_some() {
-                        let owned = self.promote(v.clone())?;
-                        self.slots[at] = Slot::Val(V::owned(owned));
+                        let owned = self.promote(v.clone_fast())?;
+                        set_slot_val(&mut self.slots[at], V::owned(owned));
                     }
                 }
             }
             Insn::Not => {
-                let v = self.data.pop();
-                let b = self.truthy(&v)?;
-                self.push_owned(OwnedValue::Bool(!b))?;
+                let b = self.truthy(self.data.top())?;
+                self.replace_top(V::owned(OwnedValue::Bool(!b)))?;
             }
-            Insn::Negate => {
-                let v = self.pop_owned()?;
-                // `_negate` answers a fresh value, as `Interp`'s does.
-                let negated = negate_in(code.mode, v.clone()).map_err(raise_eval)?;
-                self.push_owned(fresh(negated, &[&v]))?;
-            }
-            Insn::Index => {
-                let k = self.pop_owned()?;
-                let c = self.data.pop();
-                if let Some(node) = self.doc_node(&c)? {
-                    let v = self.index_node(node, &k)?;
-                    self.push(v)?;
-                    return Ok(next);
-                }
-                let c = self.promote(c)?;
-                let v = if self.reg.tracking() {
-                    self.tracked_index(c, k)?
-                } else {
-                    self.it.jv_get(&c, &k)?
-                };
-                self.push_owned(v)?;
-            }
-            Insn::IndexK(k) => {
-                let key = &code.consts[*k as usize];
-                let c = self.data.pop();
-                if let Some(node) = self.doc_node(&c)? {
-                    let v = self.index_node(node, key)?;
-                    self.push(v)?;
-                    return Ok(next);
-                }
-                let c = self.promote(c)?;
-                let v = if self.reg.tracking() {
-                    self.tracked_index(c, key.clone())?
-                } else {
-                    self.it.jv_get(&c, key)?
-                };
-                self.push_owned(v)?;
-            }
-            Insn::IndexOpt => {
-                let k = self.pop_owned()?;
-                let c = self.data.pop();
-                if let Some(node) = self.doc_node(&c)? {
-                    // `INDEX_OPT` drops the get's own error, as below.
-                    return match self.index_node(node, &k) {
-                        Ok(v) => {
-                            self.push(v)?;
-                            Ok(next)
-                        }
-                        Err(Raise::Error(_)) => Ok(Flow::Back),
-                        Err(other) => Err(other),
-                    };
-                }
-                let c = self.promote(c)?;
-                if !self.reg.intact(&c) {
-                    // `path_intact` raises under `INDEX_OPT` too.
-                    return Err(index_not_intact(&k, &c));
-                }
-                match self.it.jv_get(&c, &k) {
-                    Ok(v) => {
-                        if self.reg.tracking() {
-                            self.track(k, v.clone());
-                        }
-                        self.push_owned(v)?;
-                    }
-                    // `INDEX_OPT` drops the get's own error, never an escape raised past every
-                    // handler.
-                    Err(Raise::Error(_)) => return Ok(Flow::Back),
-                    Err(other) => return Err(other),
-                }
-            }
+            Insn::Negate => self.step_negate()?,
+            Insn::Index => self.step_index()?,
+            Insn::IndexK(k) => self.step_index_k(*k)?,
+            Insn::IndexOpt => return self.step_index_opt(pc),
             Insn::SubexpBegin => self.reg.nest += 1,
             Insn::SubexpEnd => self.reg.nest -= 1,
             Insn::PathBegin(s) => self.path_begin(*s)?,
             Insn::PathEnd(s) => self.path_end(*s)?,
-            Insn::Insert => {
-                let input = self.data.pop();
-                let v = self.pop_owned()?;
-                let k = self.pop_owned()?;
-                let object = self.pop_owned()?;
-                let OwnedValue::String(mut name) = k else {
-                    return Err(raise_msg(EvalError::cannot_use_as_object_key(&k)));
-                };
-                let OwnedValue::Object(mut map) = object else {
-                    return Err(unsupported("an object constructor over a non-object"));
-                };
-                // `jv_object_set` stores the key `jv` itself, as the leaf's constructor does
-                // (#7401); an object a live fork point still reaches was popped as a copy, which
-                // the insert copies first (`jv_object_set` on a shared object).
-                name.promote();
-                map.insert_shared(name, v);
-                let built = OwnedValue::Object(map);
-                self.check_built(&built)?;
-                self.push_owned(built)?;
-                self.push(input)?;
-            }
+            Insn::Insert => self.step_insert()?,
             Insn::Raise => {
                 let v = self.pop_owned()?;
                 return Err(Raise::Error(EvalError::from_value(v)));
             }
-            Insn::SetPath => {
-                let input = self.pop_owned()?;
-                let path = self.pop_owned()?;
-                let value = self.pop_owned()?;
-                let written = match &path {
-                    OwnedValue::Array(keys) => {
-                        set_path_in(code.mode, input, keys, value).map_err(raise_eval)?
-                    }
-                    _ => {
-                        // Not an array: the leaf evaluator's own answer (its error).
-                        let call = Builtin::SetPath(
-                            Box::new(Expr::tracked_value(path.clone())),
-                            Box::new(Expr::tracked_value(value.clone())),
-                        );
-                        let mut out = None;
-                        emit_c_builtin(
-                            code.mode,
-                            &Expr::Builtin(call.clone()),
-                            &call,
-                            &input,
-                            &[path, value],
-                            &Reg::top(),
-                            true,
-                            &mut |v, _| {
-                                out.get_or_insert(v);
-                                Ok(())
-                            },
-                        )?;
-                        out.ok_or_else(|| unsupported("setpath answered nothing"))?
-                    }
-                };
-                self.check_built(&written)?;
-                self.push_owned(written)?;
-            }
-            Insn::ChainPaths(k) => {
-                let code = self.code;
-                let chain = &code.chains[*k as usize];
-                // A path form: a run over a document runs none, so the value is owned.
-                let mut value = self.pop_owned()?;
-                for key in &chain.keys {
-                    value = self.it.jv_get(&value, key)?;
-                }
-                let path = |last: Option<OwnedValue>| {
-                    OwnedValue::Array(chain.keys.iter().cloned().chain(last).collect())
-                };
-                let paths: Vec<OwnedValue> = match (chain.each, &value) {
-                    (None, _) => vec![path(None)],
-                    (Some(_), OwnedValue::Object(map)) => map
-                        .iter_stored()
-                        .map(|(key, _)| path(Some(object_key(key))))
-                        .collect(),
-                    (Some(_), OwnedValue::Array(items)) => (0..items.len())
-                        .map(|i| path(Some(OwnedValue::Int(i as i64))))
-                        .collect(),
-                    (Some(true), _) => Vec::new(),
-                    (Some(false), _) => {
-                        return Err(
-                            match self.it.each(value, Reg::top(), false, &mut |_, _| Ok(())) {
-                                Err(raise) => raise,
-                                Ok(()) => unsupported("iterate answered"),
-                            },
-                        );
-                    }
-                };
-                self.push_owned(OwnedValue::Array(paths.into_iter().collect()))?;
-            }
+            Insn::SetPath => self.step_set_path()?,
+            Insn::ChainPaths(k) => self.step_chain_paths(*k)?,
             // Only `Compiler::modify` emits it, where no path is tracked.
-            Insn::GetPath => {
-                let input = self.pop_owned()?;
-                let path = self.pop_owned()?;
-                let OwnedValue::Array(keys) = &path else {
-                    return Err(raise_msg(EvalError::path_must_be_array()));
-                };
-                let mut value = input;
-                for key in &**keys {
-                    value = self.it.jv_get(&value, key)?;
-                }
-                self.push_owned(value)?;
-            }
-            Insn::MatchImpl => {
-                let input = self.pop_owned()?;
-                let re = self.pop_owned()?;
-                let mode = self.pop_owned()?;
-                let test = self.pop_owned()?;
-                let mut out = None;
-                match_impl_over(
-                    code.mode,
-                    &input,
-                    &re,
-                    &mode,
-                    &test,
-                    &Reg::top(),
-                    &mut |v, _| {
-                        out.get_or_insert(v);
-                        Ok(())
-                    },
-                )?;
-                // patchcov: coverage tolerate-line reason="unreachable: test/2 and [match/2] answer once or raise"
-                let v = out.ok_or_else(|| unsupported("_match_impl answered nothing"))?;
-                self.check_built(&v)?;
-                self.push_owned(v)?;
-            }
-            Insn::Hook(hook) => {
-                let input = self.pop_owned()?;
-                let a = self.pop_owned()?;
-                let v = hook.over(code.mode, &input, &a)?;
-                self.check_built(&v)?;
-                self.push_owned(v)?;
-            }
+            Insn::GetPath => self.step_get_path()?,
+            Insn::MatchImpl => self.step_match_impl()?,
+            Insn::Hook(hook) => self.step_hook(*hook)?,
             Insn::Call {
                 callee,
                 args,
@@ -3717,8 +3772,9 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             Insn::TailJump {
                 func,
                 level,
+                nargs,
                 crossing,
-            } => return self.tail_jump(pc, *func, *level, *crossing),
+            } => return self.tail_jump(pc, *func, *level, *nargs, *crossing),
             Insn::Ret => {
                 // Outputs are counted in a loop's frames (and charged to an owner's), where a
                 // bound can apply; a frame of an ordinary call that is not yet a loop counts none.
@@ -3738,6 +3794,398 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             }
         }
         Ok(next)
+    }
+
+    #[inline(never)]
+    fn step_each(&mut self, opt: bool, pc: usize) -> Result<Flow, Raise> {
+        let c = self.data.pop();
+        if let Some(node) = self.doc_node(&c)? {
+            return self.each_node(node, opt, pc);
+        }
+        let c = self.promote(c)?;
+        if !self.reg.intact(&c) {
+            // `path_intact` first, raising under `EACH_OPT` too (#7977 step 8).
+            return Err(raise_msg(EvalError::invalid_path_expression_near_iterate(
+                &c,
+            )));
+        }
+        if !matches!(c, OwnedValue::Array(_) | OwnedValue::Object(_)) {
+            if opt {
+                return Ok(Flow::Back);
+            }
+            return Err(
+                match self.it.each(c, Reg::top(), false, &mut |_, _| Ok(())) {
+                    Err(raise) => raise,
+                    Ok(()) => unsupported("iterate answered"),
+                },
+            );
+        }
+        let n = length(&c);
+        if n == 0 {
+            return Ok(Flow::Back);
+        }
+        let first = element(&c, 0);
+        let key = self.reg.tracking().then(|| self.element_key(&c, 0));
+        if n > 1 {
+            self.fork(Kind::Each {
+                container: c,
+                next: 1,
+                resume: pc + 1,
+            })?;
+        }
+        if let Some(key) = key {
+            // `path_append` after `stack_save`, as on a resumption.
+            self.track(key, first.clone());
+        }
+        self.push_owned(first)?;
+        Ok(Flow::Next(pc + 1))
+    }
+
+    #[inline(never)]
+    fn step_range(&mut self, pc: usize) -> Result<Flow, Raise> {
+        let max = self.pop_owned()?;
+        let start = self.pop_owned()?;
+        let (Some(cur), Some(hi)) = (number_f64(&start), number_f64(&max)) else {
+            return Err(Raise::Error(EvalError::new("Range bounds must be numeric")));
+        };
+        if cur >= hi {
+            return Ok(Flow::Back);
+        }
+        if cur + 1.0 < hi || (cur + 1.0).is_nan() || hi.is_nan() {
+            self.fork(Kind::Range {
+                cur: cur + 1.0,
+                max: hi,
+                made: 1,
+                resume: pc + 1,
+            })?;
+        }
+        if self.reg.tracking() {
+            // `RANGE` hands out its start value itself first: a path expression whose
+            // start navigated to a number (`path(range(.a; 3))`) answers its path for it
+            // (#7977 step 8), as `Interp`'s `range` does.
+            self.push_owned(start)?;
+        } else {
+            self.push_owned(range_start(start, &max))?;
+        }
+        Ok(Flow::Next(pc + 1))
+    }
+
+    #[inline(never)]
+    fn step_input(&mut self) -> Result<(), Raise> {
+        self.data.drop_top();
+        let doc = super::super::eval::read_input().map_err(raise_eval)?;
+        let doc = self.read_document(doc)?;
+        self.push_owned(doc)
+    }
+
+    #[inline(never)]
+    fn step_descend(&mut self, t: usize, pc: usize) -> Result<Flow, Raise> {
+        if self.reg.tracking() || self.data.top().as_owned().is_none() {
+            return Ok(Flow::Next(t));
+        }
+        let v = self.pop_owned()?;
+        if length(&v) > 0 {
+            let walk = Box::new(Descent {
+                stack: alloc::vec![(v.clone(), 0)],
+            });
+            self.fork(Kind::Descend {
+                walk,
+                resume: pc + 1,
+            })?;
+        }
+        self.push_owned(v)?;
+        Ok(Flow::Next(pc + 1))
+    }
+
+    #[inline(never)]
+    fn step_bin_slow(&mut self, op: ArithOp, left: V) -> Result<(), Raise> {
+        let code = self.code;
+        let left = self.promote(left)?;
+        let right = self.pop_owned()?;
+        let val = if code.mode == EvalTag::Jq && op == ArithOp::Add && !code.identities {
+            match (left, right) {
+                (OwnedValue::String(mut lhs), OwnedValue::String(rhs)) => {
+                    let out = if !lhs.is_aliased() {
+                        lhs.push_str(&rhs);
+                        OwnedValue::String(lhs)
+                    } else {
+                        let mut joined = String::with_capacity(lhs.len().saturating_add(rhs.len()));
+                        joined.push_str(&lhs);
+                        joined.push_str(&rhs);
+                        OwnedValue::String(joined.into())
+                    };
+                    self.check_heap(&out)?;
+                    return self.push_owned(out);
+                }
+                (left, right) => if adds_owned(op, &left) {
+                    add_owned(left, &right)
+                } else {
+                    combine_in(code.mode, op, &left, &right)
+                }
+                .map_err(raise_eval)?,
+            }
+        } else if code.mode == EvalTag::Jq && adds_owned(op, &left) {
+            add_owned(left, &right).map_err(raise_eval)?
+        } else {
+            combine_in(code.mode, op, &left, &right).map_err(raise_eval)?
+        };
+        self.check_built(&val)?;
+        self.push_owned(val)
+    }
+
+    #[inline(never)]
+    fn step_cmp_slow(&mut self, op: CompareOp, l: V) -> Result<(), Raise> {
+        let l = self.promote(l)?;
+        let r = self.pop_owned()?;
+        self.push_owned(OwnedValue::Bool(compare_in(self.code.mode, op, &l, &r)))
+    }
+
+    #[inline(never)]
+    fn step_bin_k_slow(&mut self, op: ArithOp, k: u32) -> Result<(), Raise> {
+        let code = self.code;
+        let l = self.pop_owned()?;
+        let r = &code.consts[k as usize];
+        let v = if code.mode == EvalTag::Jq && adds_owned(op, &l) {
+            add_owned(l, r)
+        } else {
+            combine_in(code.mode, op, &l, r)
+        }
+        .map_err(raise_eval)?;
+        self.check_built(&v)?;
+        self.push_owned(v)
+    }
+
+    #[inline(never)]
+    fn step_cmp_k_slow(&mut self, op: CompareOp, k: u32) -> Result<(), Raise> {
+        let code = self.code;
+        let l = self.pop_owned()?;
+        let r = &code.consts[k as usize];
+        self.push_owned(OwnedValue::Bool(compare_in(code.mode, op, &l, r)))
+    }
+
+    #[inline(never)]
+    fn step_negate(&mut self) -> Result<(), Raise> {
+        let code = self.code;
+        let v = self.pop_owned()?;
+        // `_negate` answers a fresh value, as `Interp`'s does.
+        let out = if code.identities {
+            let negated = negate_in(code.mode, v.clone()).map_err(raise_eval)?;
+            fresh(negated, &[&v])
+        } else {
+            negate_in(code.mode, v).map_err(raise_eval)?
+        };
+        self.push_owned(out)
+    }
+
+    #[inline(never)]
+    fn step_index(&mut self) -> Result<(), Raise> {
+        let k = self.pop_owned()?;
+        let c = self.data.pop();
+        if let Some(node) = self.doc_node(&c)? {
+            let v = self.index_node(node, &k)?;
+            return self.push(v);
+        }
+        let c = self.promote(c)?;
+        let v = if self.reg.tracking() {
+            self.tracked_index(c, k)?
+        } else {
+            self.it.jv_get(&c, &k)?
+        };
+        self.push_owned(v)
+    }
+
+    #[inline(never)]
+    fn step_index_k(&mut self, k: u32) -> Result<(), Raise> {
+        let key = &self.code.consts[k as usize];
+        let c = self.data.pop();
+        if let Some(node) = self.doc_node(&c)? {
+            let v = self.index_node(node, key)?;
+            return self.push(v);
+        }
+        let c = self.promote(c)?;
+        let v = if self.reg.tracking() {
+            self.tracked_index(c, key.clone())?
+        } else {
+            self.it.jv_get(&c, key)?
+        };
+        self.push_owned(v)
+    }
+
+    #[inline(never)]
+    fn step_index_opt(&mut self, pc: usize) -> Result<Flow, Raise> {
+        let k = self.pop_owned()?;
+        let c = self.data.pop();
+        if let Some(node) = self.doc_node(&c)? {
+            // `INDEX_OPT` drops the get's own error, as below.
+            return match self.index_node(node, &k) {
+                Ok(v) => {
+                    self.push(v)?;
+                    Ok(Flow::Next(pc + 1))
+                }
+                Err(Raise::Error(_)) => Ok(Flow::Back),
+                Err(other) => Err(other),
+            };
+        }
+        let c = self.promote(c)?;
+        if !self.reg.intact(&c) {
+            // `path_intact` raises under `INDEX_OPT` too.
+            return Err(index_not_intact(&k, &c));
+        }
+        match self.it.jv_get(&c, &k) {
+            Ok(v) => {
+                if self.reg.tracking() {
+                    self.track(k, v.clone());
+                }
+                self.push_owned(v)?;
+                Ok(Flow::Next(pc + 1))
+            }
+            // `INDEX_OPT` drops the get's own error, never an escape raised past every
+            // handler.
+            Err(Raise::Error(_)) => Ok(Flow::Back),
+            Err(other) => Err(other),
+        }
+    }
+
+    #[inline(never)]
+    fn step_insert(&mut self) -> Result<(), Raise> {
+        let input = self.data.pop();
+        let v = self.pop_owned()?;
+        let k = self.pop_owned()?;
+        let object = self.pop_owned()?;
+        let OwnedValue::String(mut name) = k else {
+            return Err(raise_msg(EvalError::cannot_use_as_object_key(&k)));
+        };
+        let OwnedValue::Object(mut map) = object else {
+            return Err(unsupported("an object constructor over a non-object"));
+        };
+        // `jv_object_set` stores the key `jv` itself, as the leaf's constructor does
+        // (#7401); an object a live fork point still reaches was popped as a copy, which
+        // the insert copies first (`jv_object_set` on a shared object).
+        name.promote();
+        map.insert_shared(name, v);
+        let built = OwnedValue::Object(map);
+        self.check_built(&built)?;
+        self.push_owned(built)?;
+        self.push(input)
+    }
+
+    #[inline(never)]
+    fn step_set_path(&mut self) -> Result<(), Raise> {
+        let code = self.code;
+        let input = self.pop_owned()?;
+        let path = self.pop_owned()?;
+        let value = self.pop_owned()?;
+        let written = match &path {
+            OwnedValue::Array(keys) => {
+                set_path_in(code.mode, input, keys, value).map_err(raise_eval)?
+            }
+            _ => {
+                // Not an array: the leaf evaluator's own answer (its error).
+                let call = Builtin::SetPath(
+                    Box::new(Expr::tracked_value(path.clone())),
+                    Box::new(Expr::tracked_value(value.clone())),
+                );
+                let mut out = None;
+                emit_c_builtin(
+                    code.mode,
+                    &Expr::Builtin(call.clone()),
+                    &call,
+                    &input,
+                    &[path, value],
+                    &Reg::top(),
+                    true,
+                    &mut |v, _| {
+                        out.get_or_insert(v);
+                        Ok(())
+                    },
+                )?;
+                out.ok_or_else(|| unsupported("setpath answered nothing"))?
+            }
+        };
+        self.check_built(&written)?;
+        self.push_owned(written)
+    }
+
+    #[inline(never)]
+    fn step_chain_paths(&mut self, k: u32) -> Result<(), Raise> {
+        let code = self.code;
+        let chain = &code.chains[k as usize];
+        // A path form: a run over a document runs none, so the value is owned.
+        let mut value = self.pop_owned()?;
+        for key in &chain.keys {
+            value = self.it.jv_get(&value, key)?;
+        }
+        let path = |last: Option<OwnedValue>| {
+            OwnedValue::Array(chain.keys.iter().cloned().chain(last).collect())
+        };
+        let paths: Vec<OwnedValue> = match (chain.each, &value) {
+            (None, _) => vec![path(None)],
+            (Some(_), OwnedValue::Object(map)) => map
+                .iter_stored()
+                .map(|(key, _)| path(Some(object_key(key))))
+                .collect(),
+            (Some(_), OwnedValue::Array(items)) => (0..items.len())
+                .map(|i| path(Some(OwnedValue::Int(i as i64))))
+                .collect(),
+            (Some(true), _) => Vec::new(),
+            (Some(false), _) => {
+                return Err(
+                    match self.it.each(value, Reg::top(), false, &mut |_, _| Ok(())) {
+                        Err(raise) => raise,
+                        Ok(()) => unsupported("iterate answered"),
+                    },
+                );
+            }
+        };
+        self.push_owned(OwnedValue::Array(paths.into_iter().collect()))
+    }
+
+    #[inline(never)]
+    fn step_get_path(&mut self) -> Result<(), Raise> {
+        let input = self.pop_owned()?;
+        let path = self.pop_owned()?;
+        let OwnedValue::Array(keys) = &path else {
+            return Err(raise_msg(EvalError::path_must_be_array()));
+        };
+        let mut value = input;
+        for key in &**keys {
+            value = self.it.jv_get(&value, key)?;
+        }
+        self.push_owned(value)
+    }
+
+    #[inline(never)]
+    fn step_match_impl(&mut self) -> Result<(), Raise> {
+        let input = self.pop_owned()?;
+        let re = self.pop_owned()?;
+        let mode = self.pop_owned()?;
+        let test = self.pop_owned()?;
+        let mut out = None;
+        match_impl_over(
+            self.code.mode,
+            &input,
+            &re,
+            &mode,
+            &test,
+            &Reg::top(),
+            &mut |v, _| {
+                out.get_or_insert(v);
+                Ok(())
+            },
+        )?;
+        // patchcov: coverage tolerate-line reason="unreachable: test/2 and [match/2] answer once or raise"
+        let v = out.ok_or_else(|| unsupported("_match_impl answered nothing"))?;
+        self.check_built(&v)?;
+        self.push_owned(v)
+    }
+
+    #[inline(never)]
+    fn step_hook(&mut self, hook: Hook) -> Result<(), Raise> {
+        let input = self.pop_owned()?;
+        let a = self.pop_owned()?;
+        let v = hook.over(self.code.mode, &input, &a)?;
+        self.check_built(&v)?;
+        self.push_owned(v)
     }
 
     /// `INDEX` while the register tracks a path (#7977 step 8): `path_intact` on the container,
@@ -4688,6 +5136,85 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         Ok(doc)
     }
 
+    /// Fast path for popping `[..., arg0, input] -> [..., input]` and returning `arg0` in place
+    /// when both top blocks are free, adjacent, and at the top of `self.data` (#8349).
+    #[inline(always)]
+    fn try_pop_one_value_arg(&mut self) -> Option<V> {
+        let a_idx = self.data.index;
+        let b_idx = self.data.data[a_idx as usize].next as isize;
+        if a_idx > self.data.limit
+            && b_idx > self.data.limit
+            && b_idx + 1 == a_idx
+            && (a_idx as usize) + 1 == self.data.data.len()
+            && (self.data.data[b_idx as usize].next as isize).max(self.data.limit) + 1 == b_idx
+        {
+            let block = self.data.data.pop()?;
+            self.data.index = b_idx;
+            Some(core::mem::replace(
+                &mut self.data.data[b_idx as usize].value,
+                block.value,
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Resolve one argument specification into a slot, reading from `self.data` / `cur`.
+    #[inline(always)]
+    fn eval_arg_spec(
+        &mut self,
+        spec: ArgSpec,
+        cur: isize,
+        tracking: bool,
+    ) -> Result<Slot<V>, Raise> {
+        Ok(match spec {
+            ArgSpec::Value => Slot::Val(self.data.pop()),
+            ArgSpec::RangeStart if tracking => Slot::Val(self.data.pop()),
+            ArgSpec::RangeStart => {
+                let start = self.pop_owned()?;
+                Slot::Val(V::owned(range_by_start(start)))
+            }
+            ArgSpec::Lambda(l) => Slot::Clo(Closure {
+                func: l,
+                frame: cur,
+            }),
+            ArgSpec::Ref { level, idx } => match self.slot(level, idx) {
+                Slot::Clo(c) => Slot::Clo(*c),
+                _ => return Err(unsupported("a parameter slot without a closure")),
+            },
+        })
+    }
+
+    /// Compute the `(ret, exit)` link of a call's new frame, popping the caller's frame for
+    /// `Tail::Pop`.
+    #[inline(always)]
+    fn call_link(&mut self, pc: usize, cur: isize, caller: FrameRec, tail: Tail) -> (u32, i32) {
+        match tail {
+            Tail::No => {
+                // The compiler declines a program of `u32::MAX` instructions or more.
+                ((pc + 1) as u32, -1)
+            }
+            Tail::Pop => {
+                // `TAIL_CALL_JQ`: the frame goes before its successor comes; nothing the new
+                // frame holds refers to it. Only that frame goes: the callee may close over the
+                // one below it, which an `exit` would return past.
+                if !self.frames.top_free() && !self.forks.is_empty() {
+                    self.drop_dead_forks();
+                }
+                let exit = self.exit_of_top();
+                (self.pop_top_frame().ret, exit)
+            }
+            Tail::Keep => {
+                let exit = if caller.exit >= 0 {
+                    caller.exit
+                } else {
+                    self.frames.data[cur as usize].next
+                };
+                (caller.ret, exit)
+            }
+        }
+    }
+
     /// `CALL_JQ` / `TAIL_CALL_JQ`: bind the arguments into a new frame and jump to the
     /// callee's entry. A tail call pops the caller's frame first (it holds nothing the callee
     /// refers to, [`compile`]'s `mark_tails`), so a tail loop runs in constant frames. A tail call
@@ -4704,7 +5231,6 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         crossing: bool,
     ) -> Result<Flow, Raise> {
         let code = self.code;
-        let input = self.data.pop();
         let cur = self.frames.index;
         let (func, env) = match callee {
             Callee::Def { func, level } => (
@@ -4721,7 +5247,8 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             },
         };
         let f = &code.funcs[func as usize];
-        if !self.room_for_call(f.nslots as usize) {
+        let nslots = f.nslots as usize;
+        if !self.room_for_call(nslots) {
             return Err(self.call_refusal(func));
         }
         let caller = self.frames.data[cur as usize].value;
@@ -4753,55 +5280,102 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 None => return Ok(Flow::Back),
             }
         };
+        if args.is_empty() {
+            let link = self.call_link(pc, cur, caller, tail);
+            let base = self.slots.len() as u32;
+            self.frames.push(FrameRec {
+                func,
+                counts,
+                ret: link.0,
+                exit: link.1,
+                env: env as i32,
+                base,
+            });
+            for _ in 0..nslots {
+                self.slots.push(Slot::Val(V::null()));
+            }
+            let i = self.data.index;
+            let next = self.data.data[i as usize].next as isize;
+            if self.data.data.len() != i as usize + 1 || next.max(self.data.limit) + 1 != i {
+                let input = self.data.pop();
+                self.push(input)?;
+            }
+            return Ok(Flow::Next(f.entry));
+        }
+        if matches!(args, [ArgSpec::Value]) {
+            let link = self.call_link(pc, cur, caller, tail);
+            if let Some(arg0) = self.try_pop_one_value_arg() {
+                let base = self.slots.len() as u32;
+                self.frames.push(FrameRec {
+                    func,
+                    counts,
+                    ret: link.0,
+                    exit: link.1,
+                    env: env as i32,
+                    base,
+                });
+                self.slots.push(Slot::Val(arg0));
+                for _ in 1..nslots {
+                    self.slots.push(Slot::Val(V::null()));
+                }
+                return Ok(Flow::Next(f.entry));
+            }
+            let input = self.data.pop();
+            let arg0 = self.data.pop();
+            let base = self.slots.len() as u32;
+            self.frames.push(FrameRec {
+                func,
+                counts,
+                ret: link.0,
+                exit: link.1,
+                env: env as i32,
+                base,
+            });
+            self.slots.push(Slot::Val(arg0));
+            for _ in 1..nslots {
+                self.slots.push(Slot::Val(V::null()));
+            }
+            self.push(input)?;
+            return Ok(Flow::Next(f.entry));
+        }
+        let input = self.data.pop();
+        let tracking = self.reg.tracking();
+        if args.len() <= 4 {
+            let mut small: [Option<Slot<V>>; 4] = [None, None, None, None];
+            for (idx, &spec) in args.iter().enumerate().rev() {
+                small[idx] = Some(self.eval_arg_spec(spec, cur, tracking)?);
+            }
+            let link = self.call_link(pc, cur, caller, tail);
+            let base = self.slots.len() as u32;
+            self.frames.push(FrameRec {
+                func,
+                counts,
+                ret: link.0,
+                exit: link.1,
+                env: env as i32,
+                base,
+            });
+            for slot in &mut small[..args.len()] {
+                if let Some(s) = slot.take() {
+                    self.slots.push(s);
+                }
+            }
+            for _ in args.len()..nslots {
+                self.slots.push(Slot::Val(V::null()));
+            }
+            self.push(input)?;
+            return Ok(Flow::Next(f.entry));
+        }
         // The arguments, last first: values come off the data stack.
         let mut scratch = core::mem::take(&mut self.scratch);
         scratch.clear();
         // `range/3` hands out `$from` itself first: while a path is tracked it stays the value the
         // caller computed, so a start that navigated to a number keeps its identity, as
         // `RANGE`'s does (#7977 step 8).
-        let tracking = self.reg.tracking();
-        for spec in args.iter().rev() {
-            scratch.push(match *spec {
-                ArgSpec::Value => Slot::Val(self.data.pop()),
-                ArgSpec::RangeStart if tracking => Slot::Val(self.data.pop()),
-                ArgSpec::RangeStart => {
-                    let start = self.pop_owned()?;
-                    Slot::Val(V::owned(range_by_start(start)))
-                }
-                ArgSpec::Lambda(l) => Slot::Clo(Closure {
-                    func: l,
-                    frame: cur,
-                }),
-                ArgSpec::Ref { level, idx } => match self.slot(level, idx) {
-                    Slot::Clo(c) => Slot::Clo(*c),
-                    _ => return Err(unsupported("a parameter slot without a closure")),
-                },
-            });
+        for &spec in args.iter().rev() {
+            scratch.push(self.eval_arg_spec(spec, cur, tracking)?);
         }
-        let link = match tail {
-            Tail::No => {
-                // The compiler declines a program of `u32::MAX` instructions or more.
-                ((pc + 1) as u32, -1)
-            }
-            Tail::Pop => {
-                // `TAIL_CALL_JQ`: the frame goes before its successor comes; nothing the new
-                // frame holds refers to it. Only that frame goes: the callee may close over the
-                // one below it, which an `exit` would return past.
-                if !self.frames.top_free() && !self.forks.is_empty() {
-                    self.drop_dead_forks();
-                }
-                let exit = self.exit_of_top();
-                (self.pop_top_frame().ret, exit)
-            }
-            Tail::Keep => {
-                let exit = if caller.exit >= 0 {
-                    caller.exit
-                } else {
-                    self.frames.data[cur as usize].next
-                };
-                (caller.ret, exit)
-            }
-        };
+        let link = self.call_link(pc, cur, caller, tail);
         // `room_for_call` made room for the frame and its slots, so these pushes do not grow.
         let base = self.slots.len() as u32;
         self.frames.push(FrameRec {
@@ -4815,7 +5389,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         while let Some(slot) = scratch.pop() {
             self.slots.push(slot);
         }
-        for _ in args.len()..f.nslots as usize {
+        for _ in args.len()..nslots {
             self.slots.push(Slot::Val(V::null()));
         }
         self.scratch = scratch;
@@ -4824,26 +5398,53 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         Ok(Flow::Next(f.entry))
     }
 
-    /// [`Insn::TailJump`]: the self tail call of a zero-argument definition that makes no closure
-    /// over its frame (#7977 step 4). When the call is the next round of the loop (as `call`'s
-    /// self tail call reads it: counted, below the cap) and, once the dead fork points are
-    /// dropped as `call` drops them, no fork point protects the frame, the round runs in the
-    /// frame it is in: the state is the one `call` would reach by popping the frame and pushing
-    /// its successor in the same place (the same function, static link, return address, `exit`
-    /// and slot base, the loop's counts a round on, the slots fresh, the input on top), without
-    /// building it. Anything else is `call`'s `Tail::Pop` call, which keeps the frame a fork
-    /// point protects, and counts or refuses a round past the cap. A jump that `crossing` a stage
-    /// is a segment of the loop rather than a round, as `call` counts it (#8060).
+    #[cold]
+    #[inline(never)]
+    fn tail_jump_fallback(
+        &mut self,
+        pc: usize,
+        func: u32,
+        level: u16,
+        nargs: u16,
+        crossing: bool,
+    ) -> Result<Flow, Raise> {
+        const VALUE_ARGS: [ArgSpec; 16] = [ArgSpec::Value; 16];
+        let n = nargs as usize;
+        if n <= VALUE_ARGS.len() {
+            self.call(
+                pc,
+                Callee::Def { func, level },
+                &VALUE_ARGS[..n],
+                Tail::Pop,
+                crossing,
+            )
+        } else {
+            let args = alloc::vec![ArgSpec::Value; n];
+            self.call(pc, Callee::Def { func, level }, &args, Tail::Pop, crossing)
+        }
+    }
+
+    /// [`Insn::TailJump`]: a self tail call whose arguments (if any) are all passed by value, in
+    /// a definition that makes no closure over its frame (#7977 step 4, #8349). When the call is
+    /// the next round of the loop (as `call`'s self tail call reads it: counted, below the cap)
+    /// and, once the dead fork points are dropped as `call` drops them, no fork point protects
+    /// the frame, the round runs in the frame it is in: the state is the one `call` would reach
+    /// by popping the frame and pushing its successor in the same place (the same function,
+    /// static link, return address, `exit` and slot base, the loop's counts a round on, the
+    /// value argument slots overwritten and extra locals reset to `null`, the input on top),
+    /// without building a new frame. Anything else is `call`'s `Tail::Pop` call, which keeps the
+    /// frame a fork point protects, and counts or refuses a round past the cap. A jump that
+    /// `crossing` a stage is a segment of the loop rather than a round, as `call` counts it
+    /// (#8060).
     #[inline(always)]
     fn tail_jump(
         &mut self,
         pc: usize,
         func: u32,
         level: u16,
+        nargs: u16,
         crossing: bool,
     ) -> Result<Flow, Raise> {
-        let call =
-            |vm: &mut Self| vm.call(pc, Callee::Def { func, level }, &[], Tail::Pop, crossing);
         let code = self.code;
         let f = &code.funcs[func as usize];
         let nslots = f.nslots as usize;
@@ -4865,38 +5466,72 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 rounds >= self.limits.rounds
             }
         {
-            return call(self);
+            return self.tail_jump_fallback(pc, func, level, nargs, crossing);
         }
         if !self.frames.top_free() {
             if !self.forks.is_empty() {
                 self.drop_dead_forks();
             }
             if !self.frames.top_free() {
-                return call(self);
+                return self.tail_jump_fallback(pc, func, level, nargs, crossing);
             }
         }
         // `call` would push the successor at `max(index, limit) + 1` once the frame is popped:
         // here, unless the frame sits above a gap the stack left.
         let below = self.frames.data[top].next as isize;
         if (below.max(self.frames.limit) + 1) as usize != top {
-            return call(self);
+            return self.tail_jump_fallback(pc, func, level, nargs, crossing);
         }
-        self.frames.data.truncate(top + 1);
+        if self.frames.data.len() != top + 1 {
+            self.frames.data.truncate(top + 1);
+        }
         self.frames.data[top].value.counts = if crossing {
             fr.counts.next_segment(fr.counts.segments + 1)
         } else {
             fr.counts.next_round(rounds + 1)
         };
-        self.slots.truncate(fr.base as usize);
-        for _ in 0..nslots {
-            self.slots.push(Slot::Val(V::null()));
+        let base = fr.base as usize;
+        let end = base + nslots;
+        if self.slots.len() > end {
+            truncate_slots_fast(&mut self.slots, end);
         }
-        // The input, which `call` pops and pushes again: where it is already when nothing lies
-        // above it and it lies where the push would put it.
-        let i = self.data.index;
-        let next = self.data.data[i as usize].next as isize;
-        if self.data.data.len() != i as usize + 1 || next.max(self.data.limit) + 1 != i {
+        let n = nargs as usize;
+        if n == 0 {
+            for i in 0..nslots {
+                set_slot_val(&mut self.slots[base + i], V::null());
+            }
+            // The input, which `call` pops and pushes again: where it is already when nothing lies
+            // above it and it lies where the push would put it.
+            let i = self.data.index;
+            let next = self.data.data[i as usize].next as isize;
+            if self.data.data.len() != i as usize + 1 || next.max(self.data.limit) + 1 != i {
+                let input = self.data.pop();
+                self.push(input)?;
+            }
+        } else if n == 1 {
+            if let Some(arg0) = self.try_pop_one_value_arg() {
+                set_slot_val(&mut self.slots[base], arg0);
+                for i in 1..nslots {
+                    set_slot_val(&mut self.slots[base + i], V::null());
+                }
+            } else {
+                let input = self.data.pop();
+                let arg0 = self.data.pop();
+                set_slot_val(&mut self.slots[base], arg0);
+                for i in 1..nslots {
+                    set_slot_val(&mut self.slots[base + i], V::null());
+                }
+                self.push(input)?;
+            }
+        } else {
             let input = self.data.pop();
+            for i in (0..n).rev() {
+                let v = self.data.pop();
+                set_slot_val(&mut self.slots[base + i], v);
+            }
+            for i in n..nslots {
+                set_slot_val(&mut self.slots[base + i], V::null());
+            }
             self.push(input)?;
         }
         Ok(Flow::Next(f.entry))
@@ -5039,7 +5674,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         let fr = self.frames.data[i].value;
         self.frames.index = self.frames.data[i].next as isize;
         if free {
-            self.slots.truncate(fr.base as usize);
+            truncate_slots_fast(&mut self.slots, fr.base as usize);
             self.frames.data.truncate(i);
         }
         fr
