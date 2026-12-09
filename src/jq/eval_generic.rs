@@ -50062,6 +50062,34 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
             },
         ),
 
+        // #8464: yq's bare `first` is its own operator, not jq's `.[0]`: a non-empty sequence answers
+        // its element 0, a mapping its first key, and anything else nothing.
+        Builtin::First if S::TAG == EvalTag::Yq => {
+            if let Some(elements) = value.as_array() {
+                if let Err(err) = empty_elements_tail_gap_ok(&elements, cursor.as_ref()) {
+                    return GenericResult::Error(err);
+                }
+                if <V::Cursor as DocumentCursor>::HAS_DELIMITER_CHECKS {
+                    if let Err(err) = crate::jq::array_index::len_checked_memoized(&elements) {
+                        return GenericResult::Error(err);
+                    }
+                }
+                match elements.get_cursor(0) {
+                    Some(c) => GenericResult::OneCursor(c),
+                    None => GenericResult::None,
+                }
+            } else if let Some(fields) = value.as_object_listed() {
+                match fields.uncons_cursors() {
+                    Some((key_cursor, _, _)) => {
+                        let key = key_cursor.value();
+                        key_element::<V>(&key, key_cursor)
+                    }
+                    None => GenericResult::None,
+                }
+            } else {
+                GenericResult::None
+            }
+        }
         Builtin::First => {
             // jq: first == .[0], so [] and null both yield null
             if let Some(elements) = value.as_array() {

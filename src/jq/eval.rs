@@ -25838,6 +25838,8 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Builtin::Inside(b) => builtin_inside::<W, S>(b, value, optional),
 
         // Phase 5: Array Functions
+        // #8464: yq's bare `first` is its own operator, not jq's `.[0]`.
+        Builtin::First if S::TAG == EvalTag::Yq => builtin_first_yq::<W, S>(value),
         Builtin::First => builtin_first::<W>(value, optional),
         Builtin::Last => builtin_last::<W, S>(value, optional),
         Builtin::Nth(n) => builtin_nth::<W, S>(n, value, optional),
@@ -29518,6 +29520,36 @@ fn builtin_first<W: Clone + AsRef<[u64]>>(
         _ => scalar_fallback(&value, optional, || {
             EvalError::cannot_index_with_type(type_name(&value), "number")
         }),
+    }
+}
+
+/// yq's bare `first` read (#8464, `firstOpType`, v4.53.3): a non-empty sequence answers its element
+/// 0, a mapping its first key as a string, and anything else (a scalar, `null`, `[]`, `{}`) nothing.
+/// Not jq's `def first: .[0];`, which answers `null` for `null` and `[]` and raises on a scalar.
+fn builtin_first_yq<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    value: StandardJson<'_, W>,
+) -> QueryResult<'_, W> {
+    match value {
+        StandardJson::Array(elements) => {
+            // The `.[0]` length walk (#7554), as `builtin_first` makes it.
+            if let Err(err) = count_elements(elements) {
+                return QueryResult::Error(err);
+            }
+            match elements.get(0) {
+                Some(v) => QueryResult::One(v),
+                None => QueryResult::None,
+            }
+        }
+        StandardJson::Object(fields) => match effective_keys(&fields, S::COLLAPSE_DUPLICATE_KEYS) {
+            Ok(keys) => keys
+                .into_iter()
+                .next()
+                .map_or(QueryResult::None, |key| {
+                    QueryResult::Owned(OwnedValue::string(key))
+                }),
+            Err(e) => QueryResult::Error(e),
+        },
+        _ => QueryResult::None,
     }
 }
 
