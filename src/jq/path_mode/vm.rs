@@ -1477,7 +1477,9 @@ fn chain_path(chain: &compile::Chain, last: Option<OwnedValue>) -> OwnedValue {
 }
 
 /// What [`Insn::ChainEach`] keeps of the container it iterates: an array's length, or an
-/// object's keys in their stored order, never the container itself.
+/// object's keys in their stored order, never the container itself. `Keys` holds every key of an
+/// object at the `.[]` up front: over an object of a million keys the run peaked at 340 MB, 4%
+/// above the shipped route's 326 MB and under main's 414 MB (#8358's review, Apple M4 Pro).
 enum ChainSource {
     Indices { next: usize, len: usize },
     Keys(alloc::vec::IntoIter<OwnedValue>),

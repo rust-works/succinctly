@@ -5537,6 +5537,32 @@ fn a_mid_chain_iterate_update_asks_no_identity_8358() {
     }
 }
 
+/// #8358's review: `ChainEach` moves its input out of the block the fold's fork point protects
+/// (`pop_n`), so the value a `|=` writes is the only holder of its container and no write
+/// copies it. Taken by `pop`, which clones, every answer would be the same, but the first write
+/// would copy the whole container, and a mid-chain target every element too (main's route, 2.3x
+/// the shipped route's peak over a million numbers). jq 1.7.1's answers.
+#[test]
+fn a_chain_update_writes_its_input_in_place_8358() {
+    const R: &str = "def r: if false then r else . end; ";
+    for (filter, want) in [
+        (
+            "[range(1000)] | .[] |= r + 1 | length, .[999]",
+            &["1000", "1000"][..],
+        ),
+        (
+            "{\"a\":[range(1000) | {b: .}]} | .a[].b |= r + 1 | (.a | length), .a[999]",
+            &["1000", r#"{"b":1000}"#],
+        ),
+    ] {
+        let filter = format!("{R}{filter}");
+        assert!(own_instructions(&filter).contains("ChainEach"), "{filter}");
+        let (answer, copies) = copies(&filter);
+        assert_eq!(answer, ok(want), "{filter}");
+        assert_eq!(copies, 0, "{filter}: {copies} forced copies");
+    }
+}
+
 /// A run asks a value's identity only where its code tracks a path, or one of its leaves runs a
 /// path form on `Interp::eval` (#8248): elsewhere the document is not promoted, and a native
 /// leaf's outputs are not either. Where it does, a native leaf's outputs are, so a static path
