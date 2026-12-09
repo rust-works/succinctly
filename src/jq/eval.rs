@@ -29541,12 +29541,9 @@ fn builtin_first_yq<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             }
         }
         StandardJson::Object(fields) => match effective_keys(&fields, S::COLLAPSE_DUPLICATE_KEYS) {
-            Ok(keys) => keys
-                .into_iter()
-                .next()
-                .map_or(QueryResult::None, |key| {
-                    QueryResult::Owned(OwnedValue::string(key))
-                }),
+            Ok(keys) => keys.into_iter().next().map_or(QueryResult::None, |key| {
+                QueryResult::Owned(OwnedValue::string(key))
+            }),
             Err(e) => QueryResult::Error(e),
         },
         _ => QueryResult::None,
