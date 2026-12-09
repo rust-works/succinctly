@@ -3066,9 +3066,15 @@ fn a_zero_argument_self_tail_call_compiles_to_a_jump_7977() {
             false,
             "3",
         ),
-        // Arguments: not a zero-argument definition.
+        // Value-argument self tail calls also compile to `TailJump` (#8349); closure-argument
+        // self tail calls do not.
         (
             "def f($n): if $n < 3 then f($n + 1) else $n end; f(0)",
+            true,
+            "3",
+        ),
+        (
+            "def f(g): if . < 3 then g | f(g) else . end; 0 | f(. + 1)",
             false,
             "3",
         ),
@@ -8260,4 +8266,254 @@ fn lazy_chains_keep_doc_memo_sharing_and_memory_bound_8408_8377() {
             "3,000 rounds of ([.settings] | .[:1]) must share one .settings copy"
         );
     });
+}
+
+/// Value-argument self tail calls compile to [`Insn::TailJump`] and match `jumps: false`
+/// (`Vm::call`) across 1-arg, multi-arg, extra-local, outer-env, live-fork backtracking, and
+/// segment-limit refusal shapes (#8349). Closure-argument self tail calls stay `Insn::Call`.
+#[test]
+fn value_arg_tail_jump_with_and_without_live_forks_8349() {
+    for (filter, want_jump, want) in [
+        // 1-arg value self tail call (the #8349 tail ladder).
+        (
+            "def t($n): if $n <= 0 then 0 else t($n - 1) end; 0 | t(100)",
+            true,
+            "0",
+        ),
+        // 1-arg with an extra local slot that must be reset per round.
+        (
+            "def t($n): ($n * 2) as $tmp | if $n <= 0 then $tmp else t($n - 1) end; 0 | t(10)",
+            true,
+            "0",
+        ),
+        // Multi-arg (2, 3, and 5 value args) exercising the N-arg TailJump loop.
+        (
+            "def t($n; $acc): if $n <= 0 then $acc else t($n - 1; $acc + $n) end; 0 | t(10; 0)",
+            true,
+            "55",
+        ),
+        (
+            "def t($a; $b; $c): if $a <= 0 then $b + $c else t($a - 1; $b + 1; $c + 2) end; 0 | t(5; 0; 0)",
+            true,
+            "15",
+        ),
+        (
+            "def t($a; $b; $c; $d; $e): if $a <= 0 then [$b,$c,$d,$e] else t($a - 1; $b + 1; $c + 2; $d + 3; $e + 4) end; 0 | t(3; 0; 0; 0; 0)",
+            true,
+            "[3,6,9,12]",
+        ),
+        // Outer lexical environment preserved across value-arg TailJump.
+        (
+            "def outer($k): def t($n): if $n <= 0 then $k else t($n - 1) end; t(5); 0 | outer(42)",
+            true,
+            "42",
+        ),
+        // Live fork in the argument expression: backtracking must preserve the caller's `$n`.
+        (
+            "def f($n): if $n <= 0 then $n else f($n - 1, $n - 2) end; [0 | f(4)]",
+            true,
+            "[0,-1,0,0,-1,0,-1,0]",
+        ),
+        // Live fork across 2-arg value TailJump.
+        (
+            "def f($a; $b): if $b <= 0 then $a else f(($a + 1, $a + 10); $b - 1) end; [0 | f(0; 3)]",
+            true,
+            "[3,12,12,21,12,21,21,30]",
+        ),
+        // Streaming output before value-arg self tail call (fork above tail jump).
+        (
+            "def f($n): if $n <= 0 then $n else $n, f($n - 1) end; [0 | f(4)]",
+            true,
+            "[4,3,2,1,0]",
+        ),
+        // Dead fork in the argument expression: `drop_dead_forks` leaves `data.len()` / gaps
+        // so `try_pop_one_value_arg()` returns `None` and the fallback path + truncation run.
+        (
+            "def f($n): if $n <= 0 then 0 else f(($n - 1, empty)) end; 0 | f(3)",
+            true,
+            "0",
+        ),
+        // Dead fork with extra local slot reset on `n == 1` fallback path.
+        (
+            "def f($n): ($n + 1) as $tmp | if $n <= 0 then $tmp else f(($n - 1, empty)) end; 0 | f(3)",
+            true,
+            "1",
+        ),
+        // 9-arg value self tail call with dead and live forks: exercises `tail_jump_fallback`
+        // `n > 8` (`alloc::vec![ArgSpec::Value; n]`) and `Vm::call` `args.len() > 4` (`self.scratch`).
+        (
+            "def f($a;$b;$c;$d;$e;$f;$g;$h;$i): if $a <= 0 then $b+$c+$d+$e+$f+$g+$h+$i \
+             else f(($a - 1, empty);$b+1;$c+1;$d+1;$e+1;$f+1;$g+1;$h+1;$i+1) end; \
+             [0 | f(2;0;0;0;0;0;0;0;0)]",
+            true,
+            "[16]",
+        ),
+        (
+            "def f($a;$b;$c;$d;$e;$f;$g;$h;$i): if $a <= 0 then $b+$c+$d+$e+$f+$g+$h+$i \
+             else f(($a - 1, $a - 2);$b+1;$c+1;$d+1;$e+1;$f+1;$g+1;$h+1;$i+1) end; \
+             [0 | f(2;0;0;0;0;0;0;0;0)]",
+            true,
+            "[16,16,8]",
+        ),
+        // Closure-arg and mixed value+closure self tail calls must NOT compile to TailJump.
+        (
+            "def f($n; g): if $n <= 0 then . else g | f($n - 1; g) end; 0 | f(3; . + 1)",
+            false,
+            "3",
+        ),
+        (
+            "def f($n): if $n <= 0 then 0 else n | f($n - 1) end; 0 | f(3)",
+            false,
+            "0",
+        ),
+    ] {
+        assert_eq!(jumps(filter), want_jump, "{filter}");
+        let jumped = machine(filter);
+        let called = machine_built(
+            SHIPPED,
+            filter,
+            Build {
+                jumps: false,
+                ..Build::SHIPPED
+            },
+        );
+        assert_eq!(jumped, ok(&[want]), "{filter}");
+        assert_eq!(jumped, called.expect("compiles"), "jump vs call mismatch: {filter}");
+    }
+
+    // Segment limit refusal on a value-arg TailJump must match `jumps: false` identically.
+    let limits = small(1 << 20, 40, 40);
+    for n in [39, 40, 41, 42] {
+        let filter = format!("def t($n): if $n <= 0 then 0 else t($n - 1) end; 0 | t({n})");
+        let jumped = machine_built(limits, &filter, Build::SHIPPED);
+        let called = machine_built(
+            limits,
+            &filter,
+            Build {
+                jumps: false,
+                ..Build::SHIPPED
+            },
+        );
+        assert_eq!(jumped, called, "{filter}");
+    }
+}
+
+/// Inline jq-mode `(Int, Int)` fast paths for `Bin`/`BinK`/`Cmp`/`CmpK`, string concatenation
+/// without path tracking, and multi-arity `Vm::call` fast paths match jq 1.7.1 on boundary,
+/// overflow, `-0`, `NumberLiteral`, mixed-type, and binary-tree shapes (#8349).
+#[test]
+fn fast_int_bin_cmp_and_call_arities_8349() {
+    // Prefix with a recursive def so every expression runs through the call machine.
+    let wrap =
+        |body: &str| format!("def _r($n): if $n <= 0 then . else _r($n - 1) end; _r(1) | {body}");
+
+    // Integer overflow and 2^53 boundary fallback in BinK and Bin (verified against /usr/bin/jq 1.7.1).
+    let arith = wrap(
+        "[9223372036854775807 + 1, -9223372036854775808 - 1, \
+         9007199254740992 + 1, -9007199254740992 - 1, \
+         9007199254740995 - 9007199254740994, \
+         1000000000 * 1000000000]",
+    );
+    assert_eq!(
+        machine(&arith),
+        ok(&[
+            "[9223372036854776000,-9223372036854776000,9007199254740992,-9007199254740992,2,1e+18]"
+        ])
+    );
+    // `-0` NumberLiteral from JSON input preserves `-0` under `. + .` (falls back from fast_jq_bin).
+    let neg_zero = run_forced(
+        &program(&wrap(". + .")),
+        OwnedValue::NumberLiteral(NumberRepr::Int(0), "-0".into()),
+        true,
+    )
+    .expect("compiles");
+    assert_eq!(
+        neg_zero
+            .outputs
+            .iter()
+            .map(OwnedValue::to_json)
+            .collect::<Vec<_>>(),
+        vec!["-0"]
+    );
+
+    // `0 * negative` and `negative * 0` must preserve `-0` (both BinK and Bin, #3440/#8349).
+    let mul_neg_zero = wrap(
+        "[0 * -1, (-1) * 0, (0 as $z | -1 as $m | $z * $m, $m * $z), \
+         (try (1 / (0 * -1)) catch .)]",
+    );
+    assert_eq!(
+        machine(&mul_neg_zero),
+        ok(&[
+            r#"[-0,-0,-0,-0,"number (1) and number (-0) cannot be divided because the divisor is zero"]"#
+        ])
+    );
+
+    // Same boundary cases via dynamic (non-constant) Bin operands (`$a + $b`, `$a - $b`, `$a * $b`).
+    let dyn_arith = wrap(
+        "(9007199254740992 as $hi | 1 as $one | 1000000000 as $g | \
+         [$hi + $one, (-$hi) - $one, $g * $g, (10 as $x | 3 as $y | $x + $y, $x - $y, $x * $y)])",
+    );
+    assert_eq!(
+        machine(&dyn_arith),
+        ok(&["[9007199254740992,-9007199254740992,1e+18,13,7,30]"])
+    );
+
+    // Cmp and CmpK across Int, Float, NumberLiteral (> 2^53), String, Null, and -0.
+    let cmps = wrap(
+        "[1 == 1.0, 1 != 1.0, 1 < 1.5, 1 <= 1.0, 1 > \"a\", 1 < \"a\", 0 > null, -0 == 0, \
+         869389897822472001 < 869389897822472004.9, 9007199254740995 == 9007199254740994]",
+    );
+    assert_eq!(
+        machine(&cmps),
+        ok(&["[true,false,true,true,false,true,true,true,true,false]"])
+    );
+    let dyn_cmps = wrap(
+        "(1 as $a | 2 as $b | 1.0 as $f | \"x\" as $s | \
+         [$a == $a, $a != $b, $a < $b, $a <= $b, $b > $a, $b >= $a, $a == $f, $a < $s])",
+    );
+    assert_eq!(
+        machine(&dyn_cmps),
+        ok(&["[true,true,true,true,true,true,true,true]"])
+    );
+
+    // Binary tree ladder (non-tail 1-arg call + string Bin(Add)), repeated reads of a built
+    // string, and aliased promoted string concatenation (`len > 32`, `lhs.is_aliased() == true`).
+    assert_eq!(
+        machine(
+            "def t($n): if $n <= 0 then \"a\" else t($n - 1) + t($n - 1) end; 0 | t(8) | length"
+        ),
+        ok(&["256"])
+    );
+    assert_eq!(
+        machine("def t($n): if $n <= 0 then \"a\" else t($n - 1) + t($n - 1) end; 0 | t(7) as $s | [$s, $s, $s] | map(length)"),
+        ok(&["[128,128,128]"])
+    );
+    assert_eq!(
+        machine("def t($n): if $n <= 0 then \"a\" else t($n - 1) + t($n - 1) end; 0 | t(7) as $s | [$s, $s + $s] | map(length)"),
+        ok(&["[128,256]"])
+    );
+
+    // Non-tail calls across 0, 1, 2, 3, 4, and 5 arguments (all `Vm::call` arity branches),
+    // including with live forks protecting the data stack.
+    assert_eq!(
+        machine("def f: if . <= 0 then 1 else (. - 1 | f) + 1 end; 4 | f"),
+        ok(&["5"])
+    );
+    assert_eq!(
+        machine("def f($a; $b): if $a <= 0 then $b else f($a - 1; $b + 1) + 0 end; 0 | f(3; 10)"),
+        ok(&["13"])
+    );
+    assert_eq!(
+        machine("def f($a; $b; $c; $d): if $a <= 0 then $b+$c+$d else f($a - 1; $b+1; $c+2; $d+3) + 0 end; 0 | f(2; 0; 0; 0)"),
+        ok(&["12"])
+    );
+    assert_eq!(
+        machine("def f($a; $b; $c; $d; $e): if $a <= 0 then $b+$c+$d+$e else f($a - 1; $b+1; $c+2; $d+3; $e+4) + 0 end; 0 | f(2; 0; 0; 0; 0)"),
+        ok(&["20"])
+    );
+    // Live fork protecting the data stack during 1-arg non-tail call (fallback path of try_pop_one_value_arg).
+    assert_eq!(
+        machine("def f($n): if $n <= 0 then . else f($n - 1) + 1 end; [(10, 20) | f(2)]"),
+        ok(&["[12,22]"])
+    );
 }

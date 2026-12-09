@@ -206,14 +206,16 @@ pub(super) enum Insn {
         tail: Tail,
         crossing: bool,
     },
-    /// A self tail call of a zero-argument definition that makes no closure over its frame
-    /// (gojq's `opjump` case of `optimizeTailRec`, #7977 step 4): `[in] -> [out]`. It is the
-    /// `Tail::Pop` call of `Callee::Def { func, level }` in every respect but one: where no fork
-    /// point protects the frame, the next round reuses it, back at the function's entry
-    /// ([`super::Vm::tail_jump`]).
+    /// A self tail call of a definition whose parameters (if any) are all passed by value and
+    /// that makes no closure over its frame (gojq's `opjump` case of `optimizeTailRec`, #7977
+    /// step 4, #8349): `[v1 .. vn, in] -> [out]`. It is the `Tail::Pop` call of
+    /// `Callee::Def { func, level }` with `nargs` [`ArgSpec::Value`] arguments in every respect
+    /// but one: where no fork point protects the frame, the next round reuses it, back at the
+    /// function's entry ([`super::Vm::tail_jump`]).
     TailJump {
         func: u32,
         level: u16,
+        nargs: u16,
         crossing: bool,
     },
     /// `RET`.
@@ -3699,7 +3701,7 @@ impl<'e> Compiler<'_, 'e> {
                     let level = owner.map_or(NO_LEVEL, |o| self.level(o));
                     let args: Vec<&'e Expr> = args.iter().collect();
                     self.call_func(Callee::Def { func, level }, func, &args)?;
-                    if func == self.cur && args.is_empty() {
+                    if func == self.cur {
                         self.self_calls.push(self.here() - 1);
                     }
                 }
@@ -4655,11 +4657,11 @@ impl<'e> Compiler<'_, 'e> {
     }
 
     /// `tail_call_analyze`: a call followed by `RET` (through jumps) that holds no closure over
-    /// the current frame, callee included, becomes a tail call. A self tail call of a
-    /// zero-argument definition that makes no closure over its frame, neither a closure argument
-    /// nor a `def` of its own, becomes a [`Insn::TailJump`] (gojq's `optimizeTailRec`): nothing
-    /// a closure holds can then refer to the frame the next round reuses, and what a fork point
-    /// holds the machine checks as it jumps.
+    /// the current frame, callee included, becomes a tail call. A self tail call whose arguments
+    /// (if any) are all passed by value, in a definition that makes no closure over its frame,
+    /// neither a closure argument nor a `def` of its own, becomes a [`Insn::TailJump`] (gojq's
+    /// `optimizeTailRec`, #8349): nothing a closure holds can then refer to the frame the next
+    /// round reuses, and what a fork point holds the machine checks as it jumps.
     fn mark_tails(&mut self) {
         for pc in 0..self.code.insns.len() {
             let Insn::Call { callee, args, .. } = &self.code.insns[pc] else {
@@ -4686,17 +4688,25 @@ impl<'e> Compiler<'_, 'e> {
             if !ret {
                 continue;
             }
-            let jump = match self.code.insns[pc] {
+            let jump = match &self.code.insns[pc] {
                 Insn::Call {
                     callee: Callee::Def { func, level },
+                    args,
                     crossing,
                     ..
-                } if self.jumps && !closes_here && self.self_calls.binary_search(&pc).is_ok() => {
-                    let f = &self.code.funcs[func as usize];
-                    (!f.binds && !f.lends).then_some(Insn::TailJump {
-                        func,
-                        level,
-                        crossing,
+                } if self.jumps
+                    && !closes_here
+                    && self.self_calls.binary_search(&pc).is_ok()
+                    && args.iter().all(|a| matches!(a, ArgSpec::Value)) =>
+                {
+                    let f = &self.code.funcs[*func as usize];
+                    u16::try_from(args.len()).ok().and_then(|nargs| {
+                        (!f.binds && !f.lends).then_some(Insn::TailJump {
+                            func: *func,
+                            level: *level,
+                            nargs,
+                            crossing: *crossing,
+                        })
                     })
                 }
                 _ => None,
