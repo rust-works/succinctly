@@ -45589,6 +45589,143 @@ fn path_mode_query<'a, W: Clone + AsRef<[u64]>>(
     }
 }
 
+/// [`path_mode_query`] for a [`crate::jq::Prepared`] handle (#8322).
+fn path_mode_query_prepared<'a, W: Clone + AsRef<[u64]>>(
+    expr: &Expr,
+    machine: Option<super::path_mode::PreparedMachine<'_>>,
+    input: OwnedValue,
+) -> QueryResult<'a, W> {
+    let mut outputs = Vec::new();
+    match super::path_mode::run_prepared_program(expr, machine, input, &mut |v| {
+        outputs.push(v);
+        true
+    }) {
+        None => owned_vec_to_result(outputs),
+        Some(control) => partial(outputs, control),
+    }
+}
+
+/// [`eval`] for a [`crate::jq::Prepared`] handle (#8322).
+pub(crate) fn eval_prepared_document<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    expr: &Expr,
+    route: &super::path_mode::PreparedRoute,
+    reads_var_in_path: bool,
+    allow_machine: bool,
+    cursor: JsonCursor<'a, W>,
+) -> QueryResult<'a, W> {
+    if let Some(fault) = super::eval_generic::jq_document_depth_fault::<S, _>(&cursor) {
+        return QueryResult::Error(fault);
+    }
+    if matches!(expr, Expr::Identity) {
+        return QueryResult::OneCursor(cursor);
+    }
+    contain_depth_panic(move || {
+        match generic_to_query_result::<_, S>(
+            super::eval_generic::eval_prepared_with_cursor_prechecked::<S, _>(
+                expr,
+                route,
+                reads_var_in_path,
+                allow_machine,
+                cursor,
+            ),
+        ) {
+            QueryResult::OneCursor(c) => QueryResult::One(c.value()),
+            other => other,
+        }
+    })
+}
+
+/// [`eval_full`] for a [`crate::jq::Prepared`] handle (#8322).
+pub(crate) fn eval_prepared_full<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    expr: &Expr,
+    route: &super::path_mode::PreparedRoute,
+    cursor: JsonCursor<'a, W>,
+) -> QueryResult<'a, W> {
+    if let Some(fault) = super::eval_generic::jq_document_depth_fault::<S, _>(&cursor) {
+        return QueryResult::Error(fault);
+    }
+    eval_prepared_full_prechecked::<W, S>(expr, route, cursor)
+}
+
+/// [`eval_full_prechecked`] for a [`crate::jq::Prepared`] handle (#8322).
+pub(crate) fn eval_prepared_full_prechecked<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    expr: &Expr,
+    route: &super::path_mode::PreparedRoute,
+    cursor: JsonCursor<'a, W>,
+) -> QueryResult<'a, W> {
+    contain_depth_panic(move || eval_prepared_full_routed::<W, S>(expr, route, cursor))
+}
+
+fn eval_prepared_full_routed<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    expr: &Expr,
+    route: &super::path_mode::PreparedRoute,
+    cursor: JsonCursor<'a, W>,
+) -> QueryResult<'a, W> {
+    if S::TAG == EvalTag::Jq && !matches!(expr, Expr::Identity) {
+        match route.dispatch_document() {
+            super::path_mode::PreparedDispatch::Machine(code) => {
+                return match generic_to_query_result::<W, S>(
+                    super::eval_generic::machine_over_collect_prepared::<S, _>(
+                        expr,
+                        Some(code),
+                        cursor,
+                    ),
+                ) {
+                    QueryResult::OneCursor(c) => QueryResult::One(c.value()),
+                    other => other,
+                };
+            }
+            super::path_mode::PreparedDispatch::Interpreter => {
+                return match super::eval_generic::to_owned_cursor::<S, _>(&cursor) {
+                    Ok(input) => path_mode_query_prepared(expr, None, input),
+                    Err(e) => QueryResult::Error(e),
+                };
+            }
+            super::path_mode::PreparedDispatch::Refused(e) => {
+                return QueryResult::Error(e.clone());
+            }
+            super::path_mode::PreparedDispatch::Shipped => {}
+        }
+    }
+    eval_full_unrouted::<W, S>(expr, cursor)
+}
+
+/// [`eval_lenient`] for a [`crate::jq::Prepared`] handle (#8322).
+pub(crate) fn eval_prepared_lenient<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    expr: &Expr,
+    route: &super::path_mode::PreparedRoute,
+    reads_var_in_path: bool,
+    cursor: JsonCursor<'a, W>,
+) -> Vec<StandardJson<'a, W>> {
+    query_result_to_lenient(super::path_mode::with_nodes_only(|| {
+        eval_prepared_document::<W, S>(expr, route, reads_var_in_path, false, cursor)
+    }))
+}
+
+/// [`eval_owned_with_file_index`] for a [`crate::jq::Prepared`] handle (#8322).
+pub(crate) fn eval_prepared_owned_with_file_index<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    expr: &Expr,
+    route: &super::path_mode::PreparedRoute,
+    input: &OwnedValue,
+    file_origin: &[usize],
+) -> QueryResult<'a, W> {
+    if S::TAG == EvalTag::Jq {
+        match route.dispatch_over_value() {
+            super::path_mode::PreparedDispatch::Machine(code) => {
+                return path_mode_query_prepared(expr, Some(code), input.clone());
+            }
+            super::path_mode::PreparedDispatch::Interpreter => {
+                return path_mode_query_prepared(expr, None, input.clone());
+            }
+            super::path_mode::PreparedDispatch::Refused(e) => {
+                return QueryResult::Error(e.clone());
+            }
+            super::path_mode::PreparedDispatch::Shipped => {}
+        }
+    }
+    eval_owned_unrouted::<W, S>(expr, input, file_origin)
+}
+
 /// The generic evaluator's result in this evaluator's shape (spine 2416,
 /// phase 3). Lazy variants are materialized first; a cursor stays a cursor
 /// where [`QueryResult`] can hold one, and a batch of cursors becomes their
@@ -45641,6 +45778,16 @@ pub fn eval_lenient<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     expr: &Expr,
     cursor: JsonCursor<'a, W>,
 ) -> Vec<StandardJson<'a, W>> {
+    // The call machine declines a program whose run would answer the document's nodes as owned
+    // values, which this result cannot carry (#8315).
+    query_result_to_lenient(super::path_mode::with_nodes_only(|| {
+        eval::<W, S>(expr, cursor)
+    }))
+}
+
+fn query_result_to_lenient<W: Clone + AsRef<[u64]>>(
+    result: QueryResult<'_, W>,
+) -> Vec<StandardJson<'_, W>> {
     fn borrowed<'v, V: Clone + AsRef<[u64]>>(v: &OwnedValue) -> Option<StandardJson<'v, V>> {
         match v {
             OwnedValue::Null => Some(StandardJson::Null),
@@ -45648,9 +45795,7 @@ pub fn eval_lenient<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             _ => None,
         }
     }
-    // The call machine declines a program whose run would answer the document's nodes as owned
-    // values, which this result cannot carry (#8315).
-    match super::path_mode::with_nodes_only(|| eval::<W, S>(expr, cursor)) {
+    match result {
         QueryResult::One(v) => vec![v],
         QueryResult::OneCursor(c) => vec![c.value()],
         QueryResult::Many(vs) => vs,

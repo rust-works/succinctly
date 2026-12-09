@@ -12129,6 +12129,56 @@ fn path_mode_collect<V: DocumentValue>(expr: &Expr, owned: OwnedValue) -> Generi
     }
 }
 
+/// [`path_mode_collect`] for a [`crate::jq::Prepared`] handle (#8322).
+fn path_mode_collect_prepared<V: DocumentValue>(
+    expr: &Expr,
+    machine: Option<super::path_mode::PreparedMachine<'_>>,
+    owned: OwnedValue,
+) -> GenericResult<V> {
+    let mut outputs = Vec::new();
+    match super::path_mode::run_prepared_program(expr, machine, owned, &mut |v| {
+        outputs.push(v);
+        true
+    }) {
+        None => owned_vec_to_generic_result(outputs),
+        Some(control) => partial_generic(outputs, control),
+    }
+}
+
+/// [`eval_using`] for a [`crate::jq::Prepared`] handle (#8322): declines the call machine just as
+/// [`eval_using`] does (`with_nodes_only`), using the pre-decided non-machine fallback route.
+pub(crate) fn eval_prepared_value_using<S: EvalSemantics, V: DocumentValue>(
+    expr: &Expr,
+    route: &super::path_mode::PreparedRoute,
+    reads_var_in_path: bool,
+    value: V,
+) -> GenericResult<V> {
+    let run = || {
+        with_anchor_scope_known::<S, _>(reads_var_in_path, || {
+            if S::TAG == EvalTag::Jq {
+                match route.fallback() {
+                    Route::Interpreter => {
+                        let owned = owned_or_err!(to_owned_with_cursor::<_, S>(&value, None));
+                        return path_mode_collect_prepared::<V>(expr, None, owned);
+                    }
+                    Route::Refused(e) => return GenericResult::Error(e.clone()),
+                    Route::Shipped => {}
+                }
+            }
+            if takes_input_queue_bridge(expr) {
+                let owned = owned_or_err!(to_owned_with_cursor::<_, S>(&value, None));
+                return eval_each_owned_collect::<S, V>(expr, &owned, false, Reentry::REBUILT);
+            }
+            eval_single::<S, V>(expr, value, false, None)
+        })
+    };
+    if S::TAG == EvalTag::Jq {
+        super::path_mode::with_nodes_only(run)
+    } else {
+        run()
+    }
+}
+
 /// Whether `expr` should be handed to `eval.rs`'s demand-driven evaluator
 /// instead of this module's eager `eval_single` (#1504).
 ///
@@ -15315,6 +15365,29 @@ fn with_anchor_scope<S: EvalSemantics, R>(expr: &Expr, f: impl FnOnce() -> R) ->
     f()
 }
 
+/// [`with_anchor_scope`] when `reads_var_in_path` was computed once by [`crate::jq::prepare`]
+/// (#8322).
+fn with_anchor_scope_known<S: EvalSemantics, R>(
+    reads_var_in_path: bool,
+    f: impl FnOnce() -> R,
+) -> R {
+    if anchor_scope::get() != AnchorScope::Unknown {
+        return f();
+    }
+    let scope = if S::TAG == EvalTag::Jq && reads_var_in_path {
+        AnchorScope::On
+    } else {
+        AnchorScope::Off
+    };
+    let _scope = anchor_scope::enter(scope);
+    f()
+}
+
+/// Whether `expr` reads a variable in a path position, computed once by [`crate::jq::prepare`].
+pub(crate) fn expr_reads_variable_in_path_position(expr: &Expr) -> bool {
+    reads_variable_in_path_position(expr)
+}
+
 /// Whether `expr` holds a variable, or a call (whose definition may read
 /// one), inside the argument a resolver runs in path mode: `path(f)`,
 /// `del(f)`, `pick(f)` and every assignment's target (#3134). A marker is
@@ -16068,6 +16141,76 @@ fn eval_comma_generic<S: EvalSemantics, V: DocumentValue>(
         1 => GenericResult::OneCursor(held.remove(0)),
         _ => GenericResult::ManyCursor(held),
     }
+}
+
+/// [`eval_with_cursor_prechecked`] for a [`crate::jq::Prepared`] handle (#8322): uses the
+/// pre-decided `route` (or its non-machine fallback when `allow_machine` is `false`, as for
+/// `eval_lenient`) without re-walking `expr` or re-compiling the call machine.
+pub(crate) fn eval_prepared_with_cursor_prechecked<S: EvalSemantics, C: DocumentCursor>(
+    expr: &Expr,
+    route: &super::path_mode::PreparedRoute,
+    reads_var_in_path: bool,
+    allow_machine: bool,
+    cursor: C,
+) -> GenericResult<C::Value> {
+    with_anchor_scope_known::<S, _>(reads_var_in_path, || {
+        if S::TAG == EvalTag::Jq {
+            let dispatch = if allow_machine {
+                route.dispatch_document()
+            } else {
+                route.dispatch_fallback()
+            };
+            match dispatch {
+                super::path_mode::PreparedDispatch::Machine(code) => {
+                    return machine_over_collect_prepared::<S, C>(expr, Some(code), cursor);
+                }
+                super::path_mode::PreparedDispatch::Interpreter => {
+                    return machine_over_collect_prepared::<S, C>(expr, None, cursor);
+                }
+                super::path_mode::PreparedDispatch::Refused(e) => {
+                    return GenericResult::Error(e.clone());
+                }
+                super::path_mode::PreparedDispatch::Shipped => {}
+            }
+        }
+        eval_with_cursor_shipped::<S, C>(expr, cursor)
+    })
+}
+
+/// [`eval_each_with_cursor_prechecked`] for a [`crate::jq::Prepared`] handle (#8322).
+pub(crate) fn eval_prepared_each_with_cursor_prechecked<S: EvalSemantics, C: DocumentCursor>(
+    expr: &Expr,
+    route: &super::path_mode::PreparedRoute,
+    reads_var_in_path: bool,
+    cursor: C,
+    on_value: &mut dyn FnMut(GenericResult<C::Value>) -> bool,
+) -> Option<Control> {
+    with_anchor_scope_known::<S, _>(reads_var_in_path, || {
+        if S::TAG == EvalTag::Jq {
+            let machine = match route.dispatch_document() {
+                super::path_mode::PreparedDispatch::Machine(code) => Some(code),
+                super::path_mode::PreparedDispatch::Interpreter => None,
+                super::path_mode::PreparedDispatch::Refused(e) => {
+                    return Some(Control::Error(e.clone()));
+                }
+                super::path_mode::PreparedDispatch::Shipped => {
+                    return eval_each_with_cursor_shipped::<S, C>(expr, cursor, on_value);
+                }
+            };
+            let mut skip = match machine_over_prepared::<S, C>(expr, machine, cursor, on_value) {
+                Ok(control) => return control,
+                Err(handed) => handed,
+            };
+            return eval_each_with_cursor_shipped::<S, C>(expr, cursor, &mut |v| {
+                if skip > 0 {
+                    skip -= 1;
+                    return true;
+                }
+                on_value(v)
+            });
+        }
+        eval_each_with_cursor_shipped::<S, C>(expr, cursor, on_value)
+    })
 }
 
 /// [`eval_with_cursor_using`] inside the anchor scope it opens (#3134).
@@ -17849,6 +17992,30 @@ fn machine_over<S: EvalSemantics, C: DocumentCursor>(
     .map_err(|handed| handed.0)
 }
 
+/// [`machine_over`] for a [`crate::jq::Prepared`] handle (#8322).
+fn machine_over_prepared<S: EvalSemantics, C: DocumentCursor>(
+    expr: &Expr,
+    machine: Option<super::path_mode::PreparedMachine<'_>>,
+    cursor: C,
+    on_value: &mut dyn FnMut(GenericResult<C::Value>) -> bool,
+) -> Result<Option<Control>, usize> {
+    debug_assert_eq!(
+        S::TAG,
+        EvalTag::Jq,
+        "a yq-mode program runs on machine_over_yq"
+    );
+    let doc = CursorDocument::<C, S>::new(cursor);
+    super::path_mode::run_prepared_over(expr, machine, &doc, &mut |v| match v {
+        DocVal::Owned(v) => on_value(GenericResult::Owned(v)),
+        DocVal::Node(node) => match doc.cursor(node) {
+            Ok(c) => on_value(GenericResult::OneCursor(c)),
+            // patchcov: coverage tolerate-line reason="unreachable: the machine holds only ids it read from this document"
+            Err(e) => on_value(GenericResult::Error(e)),
+        },
+    })
+    .map_err(|handed| handed.0)
+}
+
 /// A yq-mode program pinned to the call machine (#7977 step 10) over the document `cursor` is
 /// of, read through its index in yq mode, each output handed to `on_value` once the run ends:
 /// `Ok` with the escape that ended it, or [`GivenBack`](super::path_mode::GivenBack) when the
@@ -17903,6 +18070,27 @@ pub(crate) fn machine_over_collect<S: EvalSemantics, C: DocumentCursor>(
     );
     let mut outputs: Vec<GenericResult<C::Value>> = Vec::new();
     match machine_over::<S, C>(expr, cursor, &mut |v| {
+        outputs.push(v);
+        true
+    }) {
+        Ok(control) => collect_machine_outputs::<S, _>(outputs, control),
+        Err(_) => eval_with_cursor_shipped::<S, C>(expr, cursor),
+    }
+}
+
+/// [`machine_over_collect`] for a [`crate::jq::Prepared`] handle (#8322).
+pub(crate) fn machine_over_collect_prepared<S: EvalSemantics, C: DocumentCursor>(
+    expr: &Expr,
+    machine: Option<super::path_mode::PreparedMachine<'_>>,
+    cursor: C,
+) -> GenericResult<C::Value> {
+    debug_assert_eq!(
+        S::TAG,
+        EvalTag::Jq,
+        "a yq-mode program runs on machine_over_yq"
+    );
+    let mut outputs: Vec<GenericResult<C::Value>> = Vec::new();
+    match machine_over_prepared::<S, C>(expr, machine, cursor, &mut |v| {
         outputs.push(v);
         true
     }) {
