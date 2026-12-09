@@ -117,6 +117,140 @@ pub(crate) fn parse_plain_at(bytes: &[u8], start: usize) -> Option<(OwnedValue, 
     Some((value, reader.nodes - 1))
 }
 
+/// `transpose` of the array at `bytes[start]`, read from its text straight into the columns, and
+/// the node count [`parse_plain_at`] answers for the array (#8362); `None` for the caller's
+/// general route to decide, which materializes the array and transposes that.
+///
+/// The general route holds every row as an owned array and copies each cell into its column, so
+/// its peak is the input three times over (rows, cells, columns); this holds the columns and the
+/// cells only. It answers only where the general route cannot raise: the text is plain RFC 8259
+/// JSON as [`parse_plain_at`] reads it (so `to_owned` has no delimiter or decode error to
+/// report, #1755, #2262) and every row is an array or `null` (so `length` and `.[$i]` raise
+/// nothing, [`transpose_owned`](super::eval::transpose_owned)), and the output is within the
+/// size bound (a refusal is the general route's to word). An object input, a row of any other
+/// type, a leniency, a repeated key in a cell or a cell nested deeper than
+/// [`PLAIN_END_MAX_DEPTH`] are the general route's.
+///
+/// Two passes over the text: the first counts the rows and each row's cells without building
+/// anything, so each column is allocated once at its final length; the second reads the cells
+/// into the columns, each cell built as the general route builds it.
+pub(crate) fn transpose_plain_at(bytes: &[u8], start: usize) -> Option<(OwnedValue, usize)> {
+    if bytes.get(start) != Some(&b'[') {
+        return None;
+    }
+    // Pass 1: the shape.
+    let mut skip = Skip {
+        bytes,
+        at: start + 1,
+    };
+    let (mut rows, mut width, mut held) = (0usize, 0usize, 0usize);
+    skip.space();
+    if bytes.get(skip.at) == Some(&b']') {
+        return Some((OwnedValue::array(), 0));
+    }
+    loop {
+        skip.space();
+        match *bytes.get(skip.at)? {
+            b'n' => skip.word(b"null")?,
+            b'[' => {
+                skip.at += 1;
+                skip.space();
+                let mut len = 0usize;
+                if bytes.get(skip.at) == Some(&b']') {
+                    skip.at += 1;
+                } else {
+                    loop {
+                        skip.space();
+                        skip.value(2)?;
+                        len += 1;
+                        skip.space();
+                        match *bytes.get(skip.at)? {
+                            b',' => skip.at += 1,
+                            b']' => {
+                                skip.at += 1;
+                                break;
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+                width = width.max(len);
+                held += len;
+            }
+            _ => return None,
+        }
+        rows += 1;
+        skip.space();
+        match *bytes.get(skip.at)? {
+            b',' => skip.at += 1,
+            b']' => break,
+            _ => return None,
+        }
+    }
+    if !super::eval::transpose_size_allowed(width, rows, held) {
+        return None;
+    }
+    // Pass 2: the cells, each into its column. One spare slot per column is the room its block
+    // header takes, so the column becomes its array without a reallocation.
+    let mut columns: Vec<Vec<OwnedValue>> =
+        (0..width).map(|_| Vec::with_capacity(rows + 1)).collect();
+    let mut reader = Reader {
+        text: None,
+        bytes,
+        at: start + 1,
+        nodes: 1,
+    };
+    loop {
+        reader.space();
+        reader.nodes += 1;
+        let mut filled = 0;
+        if reader.bytes.get(reader.at) == Some(&b'n') {
+            reader.literal(b"null", OwnedValue::Null)?;
+        } else {
+            reader.at += 1;
+            reader.space();
+            if reader.bytes.get(reader.at) == Some(&b']') {
+                reader.at += 1;
+            } else {
+                loop {
+                    reader.space();
+                    let column = columns.get_mut(filled)?;
+                    let prev = column.last_mut();
+                    let capacity = prev.as_deref().and_then(object_len).unwrap_or(0);
+                    let cell = reader.value_sized(2, capacity, prev)?;
+                    column.push(cell);
+                    filled += 1;
+                    reader.space();
+                    match *reader.bytes.get(reader.at)? {
+                        b',' => reader.at += 1,
+                        b']' => {
+                            reader.at += 1;
+                            break;
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+        }
+        for column in &mut columns[filled..] {
+            column.push(OwnedValue::Null);
+        }
+        reader.space();
+        match *reader.bytes.get(reader.at)? {
+            b',' => reader.at += 1,
+            b']' => break,
+            _ => return None,
+        }
+    }
+    let nodes = reader.nodes - 1;
+    if width == 0 {
+        // No row has a cell, so `range(0; 0)` yields nothing (`[[], null]` is `[]`).
+        return Some((OwnedValue::array(), nodes));
+    }
+    let columns = columns.into_iter().map(OwnedValue::array_from).collect();
+    Some((OwnedValue::array_from(columns), nodes))
+}
+
 /// How deep [`plain_value_end`] follows a value; deeper is the caller's general route's.
 ///
 /// Below every ceiling a parser the stream loaders cross-check against has (serde's 128 levels,
@@ -958,6 +1092,109 @@ mod tests {
         // Past the end, and on a byte that starts no value.
         assert!(parse_plain_at(b"[1]", 3).is_none());
         assert!(parse_plain_at(b"[1]", 2).is_none());
+    }
+
+    /// `transpose` the general route's way: the whole array materialized, then transposed.
+    fn transpose_slow(text: &str) -> Result<OwnedValue, crate::jq::eval::EvalError> {
+        let owned = parse_complete_json_indexed(text.as_bytes()).expect("a document");
+        crate::jq::eval::transpose_owned::<JqSemantics>(&owned)
+    }
+
+    /// #8362: the read into columns answers what materializing and transposing answers, counts
+    /// the nodes [`parse_plain_at`] counts, and declines wherever the general route could raise or
+    /// refuse, or the text is not plain.
+    #[test]
+    fn transpose_reads_rows_into_columns_8362() {
+        for (text, want) in [
+            ("[]", "[]"),
+            ("[[],null,[]]", "[]"),
+            ("[null]", "[]"),
+            ("[[1,2],[3,4]]", "[[1,3],[2,4]]"),
+            ("[[1],[2,3],[]]", "[[1,2,null],[null,3,null]]"),
+            ("[null,[1,2],null]", "[[null,1,null],[null,2,null]]"),
+            (" [ [ 1.000 , 1e1000 ] ,\n [ \"a\\u00e9\" , {\"k\":[1]} ] ] ", "[[1.000,\"a\u00e9\"],[1e1000,{\"k\":[1]}]]"),
+        ] {
+            let (value, nodes) = transpose_plain_at(text.as_bytes(), text.find('[').unwrap())
+                .unwrap_or_else(|| panic!("declined {text:?}"));
+            assert_eq!(value, transpose_slow(text).unwrap(), "{text:?}");
+            assert_eq!(value.to_json(), parse_plain(want).unwrap().to_json(), "{text:?}");
+            let start = text.find('[').unwrap();
+            assert_eq!(nodes, parse_plain_at(text.as_bytes(), start).unwrap().1, "{text:?}");
+        }
+        let ragged = format!("[{}[{}]]", "[],".repeat(2000), vec!["1"; 2000].join(","));
+        for bad in [
+            r#"{"a":[1],"b":[2]}"#,
+            "[[1,,2]]",
+            "[[1,2,]]",
+            "[[,1]]",
+            "[[1],,[2]]",
+            "[[1],[2],]",
+            "[[1,2],3]",
+            r#"[[1],"ab"]"#,
+            "[true]",
+            r#"[[1],{"a":1}]"#,
+            "[[007]]",
+            "[[nan]]",
+            r#"[["\ud800"]]"#,
+            r#"[[{"a":1,"a":2}]]"#,
+            "[nullx]",
+            "[[1]",
+            ragged.as_str(),
+        ] {
+            assert!(transpose_plain_at(bad.as_bytes(), 0).is_none(), "accepted {bad:?}");
+        }
+        assert!(transpose_plain_at(b"[[\"a\xff\"]]", 0).is_none());
+    }
+
+    /// #8362: over generated arrays of rows, the read into columns declines or answers what the
+    /// general route answers, and it answers most of the plain ones.
+    #[test]
+    fn generated_rows_transpose_as_the_general_route_does_8362() {
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let cells = [
+            "1", "-0", "2.50", "1e999", "null", "true", "\"s\"", "\"\\ud83d\\ude00\"", "[1,[2]]",
+            r#"{"a":1,"b":[null]}"#, r#"{"a":2,"b":[]}"#, "{}", "[]", "007", "nan", r#"{"a":1,"a":2}"#,
+        ];
+        let (mut answered, mut plain) = (0, 0);
+        for _ in 0..5_000 {
+            let mut text = String::from("[");
+            for r in 0..next() % 6 {
+                if r > 0 {
+                    text.push(',');
+                }
+                match next() % 12 {
+                    0 => text.push_str("null"),
+                    1 => text.push_str(["1", "\"ab\"", "{}", "true"][(next() % 4) as usize]),
+                    _ => {
+                        text.push('[');
+                        for c in 0..next() % 5 {
+                            if c > 0 {
+                                text.push(',');
+                            }
+                            text.push_str(cells[(next() % cells.len() as u64) as usize]);
+                        }
+                        text.push(']');
+                    }
+                }
+            }
+            text.push(']');
+            let fast = transpose_plain_at(text.as_bytes(), 0);
+            if parse_plain(&text).is_some() {
+                plain += 1;
+            }
+            if let Some((value, nodes)) = fast {
+                answered += 1;
+                assert_eq!(Ok(value), transpose_slow(&text).map_err(|_| ()), "{text:?}");
+                assert_eq!(nodes, parse_plain_at(text.as_bytes(), 0).unwrap().1, "{text:?}");
+            }
+        }
+        assert!(answered > 1_000 && answered <= plain, "answered {answered} of {plain} plain");
     }
 
     /// #6614: a record tree of 40 nodes nested in a chain is 80 levels (an object and its array

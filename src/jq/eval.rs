@@ -119005,6 +119005,14 @@ const TRANSPOSE_FREE_CELLS: usize = 1 << 20;
 /// refuses (#3950), see [`transpose_owned`].
 const TRANSPOSE_RAGGED_FACTOR: usize = 16;
 
+/// Whether `transpose` builds its output of `width` columns over `rows` rows, which hold `held`
+/// cells between them, rather than refuse it (#3950): see [`transpose_owned`]. The one bound both
+/// it and the plain-text read (`json_fast::transpose_plain_at`, #8362) apply.
+pub(crate) fn transpose_size_allowed(width: usize, rows: usize, held: usize) -> bool {
+    width.saturating_mul(rows)
+        <= TRANSPOSE_FREE_CELLS.max(TRANSPOSE_RAGGED_FACTOR.saturating_mul(held.saturating_add(rows)))
+}
+
 /// `transpose` of an already-materialized value (#3950), see
 /// [`builtin_transpose`]. Raises a resource limit rather than build an output
 /// of more than [`TRANSPOSE_FREE_CELLS`] cells that is also over
@@ -119042,8 +119050,7 @@ pub(crate) fn transpose_owned<S: EvalSemantics>(
     // few hundred KB), and would exhaust the host. A rectangular input is exactly
     // as big as its output and a modestly ragged one is allowed
     // `TRANSPOSE_RAGGED_FACTOR` times that; a small input may take any shape.
-    let cells = width.saturating_mul(rows.len());
-    if cells > TRANSPOSE_FREE_CELLS.max(TRANSPOSE_RAGGED_FACTOR.saturating_mul(held + rows.len())) {
+    if !transpose_size_allowed(width, rows.len(), held) {
         return Err(EvalError::resource_limit(
             "transpose: maximum output size exceeded",
         ));

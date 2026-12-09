@@ -5255,6 +5255,16 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for JsonCursor<'a, W> {
         (self.index.bp().subtree_size(self.bp_pos)? == nodes).then_some(value)
     }
 
+    fn plain_transpose_jq(&self) -> Option<OwnedValue> {
+        if !self.is_container() {
+            return None;
+        }
+        let (value, nodes) =
+            crate::jq::transpose_plain_at(self.text, self.text_position()?)?;
+        // As `plain_owned_jq`: the read holds only where the index nests the array as the text does.
+        (self.index.bp().subtree_size(self.bp_pos)? == nodes).then_some(value)
+    }
+
     #[inline]
     fn same_node(&self, other: &Self) -> bool {
         self.bp_pos == other.bp_pos

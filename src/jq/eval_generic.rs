@@ -49888,6 +49888,20 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
             }
         }
 
+        // #8362: `transpose` of an array of plain JSON rows, read from the node's text straight into
+        // the columns. The bridge below converts the whole array to an `OwnedValue`, writes it out
+        // as JSON and indexes that, and `builtin_transpose` then copies every cell into its column:
+        // the rows, their cells twice over and the written copy at the peak (604 MB for 1.5M pairs
+        // on a 7950X). The read declines wherever the bridge could raise or refuse, so every error
+        // stays the bridge's. jq mode only, and not with the #2889 embed table live (as
+        // `to_owned_cursor`'s own plain read), where a cell may be a bound node's own value.
+        Builtin::Transpose if S::TAG == EvalTag::Jq && !embed_table::live() => {
+            if let Some(columns) = cursor.as_ref().and_then(DocumentCursor::plain_transpose_jq) {
+                return GenericResult::Owned(columns);
+            }
+            bridge_to_full_evaluator::<S, _>(&builtin_expr(whole, builtin), value, cursor, optional)
+        }
+
         // The single-element half of the same family. `min`/`max` answer one
         // of the input's own elements, so the winner is returned as a bare
         // `OneCursor` -- the same shape `eval_first_or_last_generic` already
