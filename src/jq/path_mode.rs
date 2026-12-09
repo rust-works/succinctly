@@ -71,8 +71,8 @@ use super::eval::{
     MAX_REPEAT_ROUNDS, REPEAT_WIDTH_BUDGET,
 };
 use super::expr::{
-    ArithOp, Builtin, CompareOp, Expr, Literal, MergeFlags, NumberKey, ObjectKey, Param, Pattern,
-    SliceBoundKey, StringPart,
+    ArithOp, Builtin, CompareOp, Expr, FormatType, Literal, MergeFlags, NumberKey, ObjectKey,
+    Param, Pattern, SliceBoundKey, StringPart,
 };
 use super::parser::parse;
 use super::tail_call::{
@@ -1271,6 +1271,12 @@ def _sp_recurse_down: recurse;
 /// The [`PRELUDE`] definitions the call machine runs in another spelling (#7977 step 7), which
 /// [`Prelude::machine_find`] answers in place of the originals.
 ///
+/// `_sp_from_entries` replaces jq's trailing `.//={}` with `// {}`, and `_sp_paths/1` /
+/// `_sp_leaf_paths` walk via `paths` (`PathWalk`) and `getpath` instead of `path(..)` (#8391):
+/// each produces identical outputs while avoiding `PathBegin` (so `code.identities` stays `false`
+/// for `compile_for_value` over shared DAGs; when label numbering is observed, `compile.rs` still
+/// selects [`PRELUDE`]).
+///
 /// `sub/3` folds its state with `.result[$ix] += $gap + $inserts[$ix]` and `.previous = ...`,
 /// path forms the machine does not run yet (they need the path register, #7977 step 8), and the
 /// fold costs several machine instructions over cloned values per match (#8232). Written as
@@ -1288,7 +1294,10 @@ def _sp_recurse_down: recurse;
 /// input that is not a string, a bad pattern or flag) comes first, as in jq, whose `_match_impl`
 /// takes every match before the fold starts. No match, or none with a replacement, answers `$in`,
 /// through the `//` as in jq. Everything else is [`PRELUDE`]'s text.
-const MACHINE_PRELUDE: &str = r"
+const MACHINE_PRELUDE: &str = r#"
+def _sp_from_entries: map({(.key // .Key // .name // .Name): (if has("value") then .value else .Value end)}) | add // {};
+def _sp_paths(node_filter): (select(node_filter) | empty), (. as $in | paths as $p | ($in | getpath($p) | select(node_filter)) | $p);
+def _sp_leaf_paths: (select(type != "object" and type != "array" or length == 0) | []), paths(type != "object" and type != "array" or length == 0);
 def _sp_sub($re; s; $flags):
    . as $in
    | [match($re; $flags)] as $sp_edits
@@ -1302,7 +1311,7 @@ def _sp_sub($re; s; $flags):
        | [$in, $sp_edits, .] | _sp_hook_sub_splice(null) | .[] )
       // $in;
 .
-";
+"#;
 
 /// The [`PRELUDE`], one definition per entry, parsed on its first call (#5858),
 /// plus the few one-off expressions the interpreter needs a stable `&Expr` for.
@@ -3621,9 +3630,11 @@ pub(crate) fn run_program(
 /// holds each part once. The machine runs a program over the value as it is held. It is asked
 /// only for a program it runs on its own, as the router would hand it one:
 ///
-/// - none of the shipped evaluator's markers or rewrites (`TrackedVar`, `DeferredVar`, `Shared`,
-///   `DefCall`), nor anything else the interpreter declines ([`declined_construct`]): those name
-///   values and definitions of the enclosing program, which the machine does not see;
+/// - none of the shipped evaluator's non-value rewrites (`DeferredVar`, `Shared`, `DefCall`),
+///   nor anything else the interpreter declines ([`declined_construct`]): those name definitions or
+///   live state of the enclosing program, which the machine does not see; `TrackedVar` carries its
+///   own `OwnedValue`, which `compile_for_value` compiles directly to `Insn::Const` without
+///   promoting identities (#8391);
 /// - every function and `$variable` it calls is defined in it or is jq's ([`resolve_all_jq`]):
 ///   one an enclosing program defines, or a named argument, is not seen either;
 /// - no `input`/`inputs`, whose reader is the shipped route's;
@@ -3648,8 +3659,7 @@ pub(crate) fn shared_value_code(program: &Expr) -> Option<SharedValueCode> {
             labels.note(e);
             matches!(
                 e,
-                Expr::TrackedVar(_)
-                    | Expr::Label { .. }
+                Expr::Label { .. }
                     | Expr::Break(_)
                     | Expr::Builtin(Builtin::Input | Builtin::Inputs)
             ) || declined_construct(e).is_some()
@@ -4188,7 +4198,16 @@ impl<'e> Interp<'e> {
             Expr::StringInterpolation(parts) => self.interpolate(parts, env, &input, &reg, sink),
             // `@text` is `f_tostring`, which returns a string input itself.
             Expr::Format(format) if format_keeps_input(format, &input) => sink(input, reg),
-            Expr::Format(_) | Expr::Env => emit_delegated(self.mode, expr, &input, &[], &reg, sink),
+            // #8391: answer `@csv`/`@tsv`/`@sh`/`@base64d` directly over `OwnedValue` in jq mode
+            // so a shared container DAG is never serialized through `delegate_eval`. Outlined so
+            // `Interp::eval`'s debug stack frame does not grow (#5379).
+            Expr::Format(
+                fmt @ (FormatType::Csv | FormatType::Tsv | FormatType::Sh | FormatType::Base64d),
+            ) if self.mode == EvalTag::Jq => emit_direct_format(fmt, &input, reg, sink),
+            Expr::Format(_) => emit_delegated(self.mode, expr, &input, &[], &reg, sink),
+            // `env` never reads its input (#8391): delegating with `null` avoids bridging a shared
+            // container just to discard it.
+            Expr::Env => emit_delegated(self.mode, expr, &OwnedValue::Null, &[], &reg, sink),
             // #7843: `inside(xs)` as the parser binds a generator `xs` for the value evaluators
             // (#7474, #3487), `xs as $v | inside($v)`. jq's `def inside(xs): . as $x | xs |
             // contains($x);` runs `xs` as a path expression, not as a subexp, so the call runs as
@@ -4545,22 +4564,24 @@ impl<'e> Interp<'e> {
                 // whole array is the array, a range from offset 65,536 is copied).
                 Ok(OwnedValue::Array(items.slice(start..end)))
             }
+            // `jv_array_indexes` (#8391): subarray search over the owned array directly, avoiding
+            // writing a shared DAG out through the re-index bridge.
+            (OwnedValue::Array(hay), OwnedValue::Array(needle)) if self.mode == EvalTag::Jq => {
+                Ok(super::value::subarray_indices::<JqSemantics>(hay, needle))
+            }
             _ => {
-                let expr = Expr::IndexExpr {
-                    target: Box::new(Expr::Identity),
-                    key: Box::new(Expr::tracked_value(key.clone())),
-                };
-                // #8448: in jq a get that raises reads nothing of an array or object but its kind
-                // (`Cannot index array with string "a"`), so the existing evaluator is handed an
-                // empty one of that kind. Handed the container, it wrote it out and indexed it
-                // again to build the error: at its full size over shared subtrees, where
-                // `def d: ...; [path(.[0].a)]` and `[path(.[0].a?)]` over a fold's doubling state
-                // were killed at a 3 GB cap. An array key reads the array (`indices`), and stays.
+                // #8448, #8391: in jq a get that raises reads nothing of an array or object (nor
+                // of an array/object key, since valid `(Array, Array)` and slice lookups matched
+                // above) beyond its kind, so the existing evaluator is handed an empty stand-in
+                // rather than serializing a shared DAG.
                 let stand_in;
                 let container = match (container, key) {
                     (
                         OwnedValue::Array(_),
-                        OwnedValue::String(_) | OwnedValue::Bool(_) | OwnedValue::Null,
+                        OwnedValue::String(_)
+                        | OwnedValue::Bool(_)
+                        | OwnedValue::Null
+                        | OwnedValue::Object(_),
                     ) if self.mode == EvalTag::Jq => {
                         stand_in = OwnedValue::array_from(Vec::new());
                         &stand_in
@@ -4570,6 +4591,22 @@ impl<'e> Interp<'e> {
                         &stand_in
                     }
                     _ => container,
+                };
+                let key_stand_in;
+                let key = match key {
+                    OwnedValue::Array(_) if self.mode == EvalTag::Jq => {
+                        key_stand_in = OwnedValue::array_from(Vec::new());
+                        &key_stand_in
+                    }
+                    OwnedValue::Object(_) if self.mode == EvalTag::Jq => {
+                        key_stand_in = OwnedValue::Object(ObjectMap::new());
+                        &key_stand_in
+                    }
+                    _ => key,
+                };
+                let expr = Expr::IndexExpr {
+                    target: Box::new(Expr::Identity),
+                    key: Box::new(Expr::tracked_value(key.clone())),
                 };
                 let (outputs, control) = delegate_eval(self.mode, &expr, container);
                 if let Some(control) = control {
@@ -7890,6 +7927,185 @@ fn emit_c_builtin(
             let keys: Vec<OwnedValue> = keys.into_iter().map(object_key).collect();
             return sink(OwnedValue::Array(keys.into()), reg.clone());
         }
+        (Builtin::Keys | Builtin::KeysUnsorted, [], OwnedValue::Array(items)) => {
+            let keys: Vec<OwnedValue> = (0..items.len())
+                .map(|i| OwnedValue::Int(i as i64))
+                .collect();
+            return sink(OwnedValue::Array(keys.into()), reg.clone());
+        }
+        (Builtin::IsNull, [], _) => {
+            return sink(
+                OwnedValue::Bool(matches!(input, OwnedValue::Null)),
+                reg.clone(),
+            );
+        }
+        (Builtin::IsBoolean, [], _) => {
+            return sink(
+                OwnedValue::Bool(matches!(input, OwnedValue::Bool(_))),
+                reg.clone(),
+            );
+        }
+        (Builtin::IsNumber, [], _) => {
+            return sink(OwnedValue::Bool(input.is_number()), reg.clone());
+        }
+        (Builtin::IsString, [], _) => {
+            return sink(
+                OwnedValue::Bool(matches!(input, OwnedValue::String(_))),
+                reg.clone(),
+            );
+        }
+        (Builtin::IsArray, [], _) => {
+            return sink(
+                OwnedValue::Bool(matches!(input, OwnedValue::Array(_))),
+                reg.clone(),
+            );
+        }
+        (Builtin::IsObject, [], _) => {
+            return sink(
+                OwnedValue::Bool(matches!(input, OwnedValue::Object(_))),
+                reg.clone(),
+            );
+        }
+        (Builtin::IsInfinite | Builtin::IsNan | Builtin::IsNormal, [], _) if !input.is_number() => {
+            return sink(OwnedValue::Bool(false), reg.clone());
+        }
+        (Builtin::Has(_), [key], OwnedValue::Object(map)) => {
+            return match key {
+                OwnedValue::String(k) => {
+                    sink(OwnedValue::Bool(map.contains_key(k.as_str())), reg.clone())
+                }
+                other => Err(raise_eval(EvalError::cannot_check_has(
+                    "object",
+                    other.type_name(),
+                ))),
+            };
+        }
+        (Builtin::Has(_), [key], OwnedValue::Array(items)) => {
+            return if key.is_number() {
+                let in_bounds = super::eval::numeric_key_to_array_index::<JqSemantics>(key)
+                    .is_some_and(|idx| {
+                        super::eval::index_in_array_bounds::<JqSemantics>(idx, items.len() as i64)
+                    });
+                sink(OwnedValue::Bool(in_bounds), reg.clone())
+            } else {
+                Err(raise_eval(EvalError::cannot_check_has(
+                    "array",
+                    key.type_name(),
+                )))
+            };
+        }
+        (Builtin::Contains(_), [needle], _) => {
+            return match super::eval::owned_contains_verdict::<JqSemantics>(input, needle) {
+                Some(v) => sink(v, reg.clone()),
+                None => Err(raise_eval(EvalError::containment_check(input, needle))),
+            };
+        }
+        (Builtin::Sort, [], _) if !matches!(input, OwnedValue::Array(_)) => {
+            return Err(raise_eval(EvalError::cannot_be_sorted(input)));
+        }
+        (Builtin::Min | Builtin::Max, [], _) if !matches!(input, OwnedValue::Array(_)) => {
+            return Err(raise_eval(EvalError::pair_cannot_be_iterated(input, input)));
+        }
+        (Builtin::Startswith(_), [arg], _)
+            if !matches!(input, OwnedValue::String(_)) || !matches!(arg, OwnedValue::String(_)) =>
+        {
+            return Err(raise_eval(EvalError::new(
+                "startswith() requires string inputs",
+            )));
+        }
+        (Builtin::Endswith(_), [arg], _)
+            if !matches!(input, OwnedValue::String(_)) || !matches!(arg, OwnedValue::String(_)) =>
+        {
+            return Err(raise_eval(EvalError::new(
+                "endswith() requires string inputs",
+            )));
+        }
+        (Builtin::Split(_), [arg], _)
+            if !matches!(input, OwnedValue::String(_)) || !matches!(arg, OwnedValue::String(_)) =>
+        {
+            return Err(raise_eval(EvalError::new(
+                "split input and separator must be strings",
+            )));
+        }
+        (Builtin::Trim | Builtin::Ltrim | Builtin::Rtrim, [], _)
+            if !matches!(input, OwnedValue::String(_)) =>
+        {
+            return Err(raise_eval(EvalError::new("trim input must be a string")));
+        }
+        (Builtin::ToBoolean, [], _)
+            if !matches!(input, OwnedValue::Bool(_) | OwnedValue::String(_)) =>
+        {
+            return Err(raise_eval(EvalError::cannot_parse_as_boolean(input)));
+        }
+        (Builtin::Gmtime, [], _) if !input.is_number() => {
+            return Err(raise_eval(EvalError::datetime_requires_number("gmtime")));
+        }
+        (Builtin::Localtime, [], _) if !input.is_number() => {
+            return Err(raise_eval(EvalError::datetime_requires_number("localtime")));
+        }
+        (Builtin::Mktime, [], _) if !matches!(input, OwnedValue::Array(_)) => {
+            return Err(raise_eval(EvalError::mktime_requires_array()));
+        }
+        (Builtin::Mktime, [], OwnedValue::Array(items))
+            if super::eval::broken_down_array_fields(items).is_none() =>
+        {
+            return Err(raise_eval(EvalError::mktime_requires_parsed_datetime()));
+        }
+        (Builtin::Strftime(_) | Builtin::Strflocaltime(_), [fmt], _) => {
+            let name = if matches!(builtin, Builtin::Strflocaltime(_)) {
+                "strflocaltime"
+            } else {
+                "strftime"
+            };
+            match input {
+                OwnedValue::NumberLiteral(..) | OwnedValue::Int(_) | OwnedValue::Float(_) => {}
+                OwnedValue::Array(items) => {
+                    if !matches!(fmt, OwnedValue::String(_)) {
+                        return Err(raise_eval(EvalError::requires_string_format(name)));
+                    }
+                    if super::eval::broken_down_array_fields(items).is_none() {
+                        return Err(raise_eval(EvalError::requires_parsed_datetime_inputs(name)));
+                    }
+                }
+                _ => {
+                    return Err(raise_eval(EvalError::requires_parsed_datetime_inputs(name)));
+                }
+            }
+        }
+        (Builtin::Strptime(_), [arg], _)
+            if !matches!(input, OwnedValue::String(_)) || !matches!(arg, OwnedValue::String(_)) =>
+        {
+            return Err(raise_eval(EvalError::strptime_requires_string()));
+        }
+        (Builtin::ModuleMeta, [], _) if !matches!(input, OwnedValue::String(_)) => {
+            return Err(raise_eval(EvalError::new(
+                "modulemeta input module name must be a string",
+            )));
+        }
+        (Builtin::FormatNamed(_), [name], _) => match name {
+            OwnedValue::String(s) if matches!(s.as_str(), "csv" | "tsv" | "sh" | "base64d") => {
+                let fmt = match s.as_str() {
+                    "csv" => FormatType::Csv,
+                    "tsv" => FormatType::Tsv,
+                    "sh" => FormatType::Sh,
+                    _ => FormatType::Base64d,
+                };
+                let text = super::eval::format_owned::<JqSemantics>(&fmt, input, false)
+                    .map_err(raise_eval)?;
+                return sink(string(&text), reg.clone());
+            }
+            OwnedValue::String(s)
+                if matches!(s.as_str(), "text" | "json" | "html" | "uri" | "base64") => {}
+            _ => return Err(raise_eval(EvalError::not_a_valid_format(name))),
+        },
+        (Builtin::HaltErrorCode(_), [code], _) if !code.is_number() => {
+            return Err(raise_eval(EvalError::halt_error_number_required(input)));
+        }
+        (Builtin::Pow(..) | Builtin::Atan2(..) | Builtin::Libm2(..) | Builtin::Libm3(..), _, _) => {
+            if let Some(bad) = args.iter().find(|arg| !arg.is_number()) {
+                return Err(raise_eval(EvalError::number_required(bad)));
+            }
+        }
         _ => {}
     }
     // `setpath`/`delpaths` write natively, with copy-on-write: the input is
@@ -7903,6 +8119,9 @@ fn emit_c_builtin(
                     .map_err(raise_eval)?;
             return sink(written, reg.clone());
         }
+        (Builtin::SetPath(..), [_, _]) => {
+            return Err(raise_eval(EvalError::path_must_be_array()));
+        }
         (Builtin::DelPaths(_), [paths]) => {
             let deleted =
                 super::eval::delpaths_jq_owned(input.clone(), paths.clone()).map_err(raise_eval)?;
@@ -7910,7 +8129,40 @@ fn emit_c_builtin(
         }
         _ => {}
     }
-    let (outputs, control) = delegate_eval(tag, expr, input);
+    // #8391: builtins that ignore `.` (or datetime builtins that only read the first 8 numeric
+    // slots of an array) never need a shared container input written out by `delegate_eval`.
+    let trimmed_input;
+    let delegate_input = match (builtin, input) {
+        (
+            Builtin::Pow(..)
+            | Builtin::Atan2(..)
+            | Builtin::Libm2(..)
+            | Builtin::Libm3(..)
+            | Builtin::Infinite
+            | Builtin::Nan
+            | Builtin::Now
+            | Builtin::NullLit
+            | Builtin::Env
+            | Builtin::Builtins
+            | Builtin::Input
+            | Builtin::InputLineNumber
+            | Builtin::InputFilename
+            | Builtin::GetSearchList
+            | Builtin::GetJqOrigin
+            | Builtin::GetProgOrigin
+            | Builtin::Halt,
+            _,
+        ) => &OwnedValue::Null,
+        (
+            Builtin::Mktime | Builtin::Strftime(_) | Builtin::Strflocaltime(_),
+            OwnedValue::Array(items),
+        ) if items.len() > 8 => {
+            trimmed_input = OwnedValue::array_from(items[..8].to_vec());
+            &trimmed_input
+        }
+        _ => input,
+    };
+    let (outputs, control) = delegate_eval(tag, expr, delegate_input);
     let mut inputs: Vec<&OwnedValue> = Vec::with_capacity(args.len() + 1);
     inputs.push(input);
     inputs.extend(args);
@@ -7936,6 +8188,14 @@ fn emit_c_builtin(
         Some(control) => Err(control_raise(control)),
         None => Ok(()),
     }
+}
+
+/// Emit `@csv`/`@tsv`/`@sh`/`@base64d` in jq mode directly over `OwnedValue` (#8391), outlined
+/// out of [`Interp::eval`] so its recursive debug stack frame stays lean.
+#[inline(never)]
+fn emit_direct_format(fmt: &FormatType, input: &OwnedValue, reg: Reg, sink: &mut Sink<'_>) -> R {
+    let text = super::eval::format_owned::<JqSemantics>(fmt, input, false).map_err(raise_eval)?;
+    sink(string(&text), reg)
 }
 
 /// Emit what the existing evaluator answers for `expr` on `input`, each
