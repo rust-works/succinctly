@@ -24,7 +24,7 @@ use alloc::vec::Vec;
 
 use super::eval::{transpose_exceeds_cap, JqSemantics};
 use super::eval_generic::{ObjectBuilder, SiblingShape};
-use super::value::{ObjectMap, OwnedValue, SharableString};
+use super::value::{ArrayVec, ObjectMap, OwnedValue, SharableString, ARRAY_EXTERNAL_MIN_BYTES};
 
 /// Deeper than this the general route decides (it enforces the document nesting ceilings and
 /// words the refusal).
@@ -58,6 +58,8 @@ pub(crate) fn parse_plain_sized(text: &str, capacity: usize) -> Option<OwnedValu
         bytes: text.as_bytes(),
         at: 0,
         nodes: 0,
+        scratch: Vec::new(),
+        in_array: false,
     };
     reader.space();
     let value = reader.value_sized(0, capacity, None)?;
@@ -78,6 +80,10 @@ pub fn parse_plain_stream(text: &str) -> Option<Vec<OwnedValue>> {
         bytes: text.as_bytes(),
         at: 0,
         nodes: 0,
+        scratch: Vec::new(),
+        // A stream of records is an array's elements: each document's arrays are exact-sized
+        // and reuse `scratch` rather than keeping its geometric slack (#8568).
+        in_array: true,
     };
     let mut values: Vec<OwnedValue> = Vec::new();
     // A stream of records is an array's elements to the sizing and the key sharing (#7260).
@@ -112,6 +118,8 @@ pub(crate) fn parse_plain_at(bytes: &[u8], start: usize) -> Option<(OwnedValue, 
         bytes,
         at: start,
         nodes: 0,
+        scratch: Vec::new(),
+        in_array: false,
     };
     let value = reader.value(0)?;
     Some((value, reader.nodes - 1))
@@ -138,6 +146,8 @@ pub(crate) fn parse_plain_transpose_at(
         bytes,
         at: start,
         nodes: 0,
+        scratch: Vec::new(),
+        in_array: true,
     };
     let value = reader.transpose_array(subtree_nodes)?;
     Some((value, reader.nodes - 1))
@@ -394,6 +404,13 @@ struct Reader<'a> {
     at: usize,
     /// The values and keys read so far: the nodes a semi-index holds for them.
     nodes: usize,
+    /// Reusable element stack for arrays of 3+ elements (#8568): nested arrays slice their tail
+    /// out into an exact-sized [`ArrayVec`] at `]` without per-array `Vec` growth reallocs or
+    /// power-of-two capacity slack.
+    scratch: Vec<OwnedValue>,
+    /// Whether the reader is currently inside an enclosing array (or stream). Only an outermost
+    /// large array may take `scratch` directly as an external block without copying.
+    in_array: bool,
 }
 
 impl<'a> Reader<'a> {
@@ -609,24 +626,86 @@ impl<'a> Reader<'a> {
     fn array(&mut self, depth: usize) -> Option<OwnedValue> {
         self.at += 1;
         self.space();
-        let mut items = Vec::new();
         if self.bytes.get(self.at) == Some(&b']') {
             self.at += 1;
-            return Some(OwnedValue::array_from(items));
+            return Some(OwnedValue::array());
         }
+        let was_in_array = self.in_array;
+        self.in_array = true;
+        // Fast path for 1- and 2-element arrays (#8568): build an exact block straight from stack
+        // locals without touching `self.scratch`, avoiding both pow2 slack and scratch allocs for
+        // small single-document reads (`fromjson`, small `"tags"` arrays, `[i, i+1]` pairs).
+        let mut first = self.value(depth + 1)?;
+        self.space();
+        match *self.bytes.get(self.at)? {
+            b']' => {
+                self.at += 1;
+                self.in_array = was_in_array;
+                return Some(OwnedValue::Array(ArrayVec::from_array([first])));
+            }
+            b',' => self.at += 1,
+            _ => return None,
+        }
+        self.space();
+        let second = self.value_sized(depth + 1, 0, Some(&mut first))?;
+        self.space();
+        match *self.bytes.get(self.at)? {
+            b']' => {
+                self.at += 1;
+                self.in_array = was_in_array;
+                return Some(OwnedValue::Array(ArrayVec::from_array([first, second])));
+            }
+            b',' => self.at += 1,
+            _ => return None,
+        }
+        let out = self.array_many(depth, first, second, !was_in_array);
+        self.in_array = was_in_array;
+        out
+    }
+
+    /// Reads the remainder of an array with 3 or more elements onto `self.scratch`, then builds an
+    /// exact-sized block from `scratch[start..]` at `]` (#8568).
+    ///
+    /// Keeps the most recent element in a local (`prev`) until the next element is read so
+    /// `value_sized` can borrow `&mut prev` for sibling key sharing while mutating `self.scratch`.
+    fn array_many(
+        &mut self,
+        depth: usize,
+        first: OwnedValue,
+        mut prev: OwnedValue,
+        is_outer: bool,
+    ) -> Option<OwnedValue> {
+        let start = self.scratch.len();
         let mut siblings = SiblingShape::default();
+        siblings.push(object_len(&first), 0);
+        siblings.push(object_len(&prev), 0);
+        self.scratch.push(first);
         loop {
             self.space();
             let capacity = siblings.capacity();
-            let item = self.value_sized(depth + 1, capacity, items.last_mut())?;
+            let item = self.value_sized(depth + 1, capacity, Some(&mut prev))?;
             siblings.push(object_len(&item), capacity);
-            items.push(item);
+            self.scratch.push(prev);
+            prev = item;
             self.space();
             match *self.bytes.get(self.at)? {
                 b',' => self.at += 1,
                 b']' => {
                     self.at += 1;
-                    return Some(OwnedValue::array_from(items));
+                    self.scratch.push(prev);
+                    let len = self.scratch.len() - start;
+                    // For a large outermost array whose scratch buffer is not over-allocated by a
+                    // giant inner array, hand `scratch` over as an external block without copying,
+                    // avoiding a transient 2x peak RSS spike on large flat/outer arrays.
+                    if is_outer
+                        && len.saturating_mul(core::mem::size_of::<OwnedValue>())
+                            >= ARRAY_EXTERNAL_MIN_BYTES
+                        && self.scratch.capacity() <= len.saturating_mul(2)
+                    {
+                        debug_assert_eq!(start, 0);
+                        return Some(OwnedValue::array_from(core::mem::take(&mut self.scratch)));
+                    }
+                    return Some(OwnedValue::array_from_tail(&mut self.scratch, start));
                 }
                 _ => return None,
             }
@@ -1398,6 +1477,160 @@ mod tests {
             &ragged_full_width_cross,
         ] {
             check(text, false);
+        }
+    }
+
+    /// #8568: arrays read by `json_fast` are built at their exact block capacity (24 + 32n bytes
+    /// inline) across 0, 1, 2, 3, 5, and 300 elements, both standalone and nested, without keeping
+    /// power-of-two `Vec` growth slack.
+    #[test]
+    fn arrays_have_exact_block_capacity_8568() {
+        let elem_size = core::mem::size_of::<OwnedValue>();
+        let header_size = 3 * core::mem::size_of::<usize>();
+        let make_int_array = |n: usize| {
+            let body: String = (0..n)
+                .map(|i| alloc::format!("{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            alloc::format!("[{body}]")
+        };
+        let assert_exact = |value: &OwnedValue, expected_len: usize, label: &str| {
+            let OwnedValue::Array(arr) = value else {
+                panic!("{label}: expected an array");
+            };
+            assert_eq!(arr.len(), expected_len, "{label}: len");
+            assert_eq!(arr.storage_capacity(), expected_len, "{label}: capacity");
+            assert_eq!(
+                arr.storage_inline_bytes(),
+                Some(header_size + expected_len * elem_size),
+                "{label}: inline bytes"
+            );
+        };
+
+        // Standalone arrays via `parse_plain`, `parse_plain_at`, and `parse_plain_stream`.
+        for n in [0, 1, 2, 3, 5, 300] {
+            let text = make_int_array(n);
+            let label = alloc::format!("standalone len={n}");
+            let v = parse_plain(&text).expect("plain");
+            assert_exact(&v, n, &label);
+            assert!(agrees(&text), "{label}: agrees");
+
+            let (v_at, _) = parse_plain_at(text.as_bytes(), 0).expect("plain_at");
+            assert_exact(&v_at, n, &alloc::format!("parse_plain_at len={n}"));
+
+            let stream = parse_plain_stream(&text).expect("plain_stream");
+            assert_eq!(stream.len(), 1);
+            assert_exact(&stream[0], n, &alloc::format!("parse_plain_stream len={n}"));
+        }
+
+        // Nested arrays of every tested length inside an outer array: every inner row and the
+        // outer array itself are exact-sized inline blocks.
+        let nested_lens = [0, 1, 2, 3, 5, 300, 2, 1, 0, 5];
+        let nested_text = alloc::format!(
+            "[{}]",
+            nested_lens
+                .iter()
+                .map(|&n| make_int_array(n))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let nested = parse_plain(&nested_text).expect("nested");
+        assert_exact(&nested, nested_lens.len(), "outer nested");
+        let outer_arr = nested.as_array().unwrap();
+        for (i, &n) in nested_lens.iter().enumerate() {
+            assert_exact(&outer_arr[i], n, &alloc::format!("nested[{i}] len={n}"));
+        }
+        assert!(agrees(&nested_text));
+
+        // Nested arrays inside objects inside an outer array (including 2-cell pairs).
+        let obj_nested = r#"[{"tags":[],"pair":[1,2],"tri":[1,2,3]},{"tags":["a"],"pair":[3,4],"tri":[4,5,6,7,8]}]"#;
+        let v = parse_plain(obj_nested).expect("obj_nested");
+        assert_exact(&v, 2, "outer obj array");
+        let rows = v.as_array().unwrap();
+        assert_exact(&rows[0].as_object().unwrap()["tags"], 0, "row0 tags");
+        assert_exact(&rows[0].as_object().unwrap()["pair"], 2, "row0 pair");
+        assert_exact(&rows[0].as_object().unwrap()["tri"], 3, "row0 tri");
+        assert_exact(&rows[1].as_object().unwrap()["tags"], 1, "row1 tags");
+        assert_exact(&rows[1].as_object().unwrap()["pair"], 2, "row1 pair");
+        assert_exact(&rows[1].as_object().unwrap()["tri"], 5, "row1 tri");
+
+        // Large outermost array (>= ARRAY_EXTERNAL_MIN_BYTES) hands `scratch` over directly as an
+        // external block without copying.
+        let big_n = ARRAY_EXTERNAL_MIN_BYTES / elem_size + 100;
+        let big_text = make_int_array(big_n);
+        let big = parse_plain(&big_text).expect("big outer");
+        let OwnedValue::Array(big_arr) = &big else {
+            panic!("expected an array");
+        };
+        assert_eq!(big_arr.len(), big_n);
+        assert_eq!(
+            big_arr.storage_inline_bytes(),
+            None,
+            "large outermost array stays external without copying"
+        );
+
+        // In a stream (`in_array: true`), even a large array is exact-sized inline so `scratch`
+        // stays reusable across documents without retaining geometric slack.
+        let big_stream = parse_plain_stream(&big_text).expect("big stream");
+        assert_exact(&big_stream[0], big_n, "large stream doc");
+
+        // Large outermost array whose `scratch` was grown past 2x its length by a huge inner array
+        // falls back to `array_from_tail` instead of keeping the oversized scratch buffer.
+        let outer_n = ARRAY_EXTERNAL_MIN_BYTES / elem_size + 8; // 520 elements (16640 B >= 16384 B)
+        let huge_inner_n = outer_n * 4; // grows scratch capacity to >= 2048 > 2 * 520
+        let mut parts = Vec::with_capacity(outer_n);
+        parts.push(make_int_array(huge_inner_n));
+        for i in 1..outer_n {
+            parts.push(alloc::format!("{i}"));
+        }
+        let skewed_text = alloc::format!("[{}]", parts.join(","));
+        let skewed = parse_plain(&skewed_text).expect("skewed outer");
+        assert_exact(&skewed, outer_n, "skewed outer falls back to exact inline");
+        assert_exact(
+            &skewed.as_array().unwrap()[0],
+            huge_inner_n,
+            "huge inner array is exact inline",
+        );
+    }
+
+    /// #8568: malformed and truncated arrays at 1, 2, 3+, and nested positions decline cleanly
+    /// without leaking or leaving partial state.
+    #[test]
+    fn truncated_and_malformed_arrays_decline_cleanly_8568() {
+        for bad in [
+            "[",
+            "[1",
+            "[1 x]",
+            "[1,",
+            "[1,2",
+            "[1,2 x]",
+            "[1,2,",
+            "[1,2,3",
+            "[1,2,3 x]",
+            "[1,2,3,",
+            "[1,2,3,4,5,",
+            "[[1,2,3,4,5],[6,7,8,9,",
+            "[[1,2,3],[4,5,6] x]",
+            "[[1,2],[3,4,5],[6,7,nan]]",
+        ] {
+            assert!(parse_plain(bad).is_none(), "accepted {bad:?}");
+            assert!(
+                parse_plain_at(bad.as_bytes(), 0).is_none(),
+                "accepted {bad:?}"
+            );
+            assert!(parse_plain_stream(bad).is_none(), "accepted {bad:?}");
+        }
+
+        // Sibling key sharing still spans the 1st -> 2nd -> 3rd -> 4th element transitions.
+        let text = r#"[{"k":1},{"k":2},{"k":3},{"k":4}]"#;
+        let v = parse_plain(text).expect("plain");
+        let OwnedValue::Array(arr) = &v else {
+            panic!("expected an array");
+        };
+        assert_eq!(arr.storage_capacity(), 4);
+        let k0 = keys_of(&arr[0])[0];
+        for i in 1..4 {
+            assert!(k0.ptr_eq(keys_of(&arr[i])[0]), "element {i} shares key");
         }
     }
 }
