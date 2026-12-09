@@ -5223,6 +5223,7 @@ fn resolve_stage_order(
         return None;
     }
 
+    let out = expand_repeated_dels(out);
     let mut stages: BTreeMap<usize, Vec<StageRemovals>> = BTreeMap::new();
     for d in out.iter().filter(|d| renumbers_array(d)) {
         let Some((PathStep::Index(slot), array)) = d.path.split_last() else {
@@ -5273,6 +5274,70 @@ fn resolve_stage_order(
         resolved.push(WriteTarget { path, ..target });
     }
     Some(resolved)
+}
+
+/// Replace the `del`s of one stage that name a slot of one array more than once by one `del` per
+/// slot they remove (#8551): `del(.a[0], .a[0])` removes the first two elements, so it is
+/// `del(.a[0], .a[1])` as far as the walk across stages is concerned. Left as written, each
+/// mention would be carried back to the pristine array on its own and name the same slot twice,
+/// where the stage's second removal is the slot after the first in the array the stage read.
+fn expand_repeated_dels(out: Vec<WriteTarget>) -> Vec<WriteTarget> {
+    type Group = (usize, Vec<PathStep>, Vec<usize>);
+    let key = |d: &WriteTarget| match d.path.split_last() {
+        Some((PathStep::Index(slot), array)) if renumbers_array(d) && *slot >= 0 => {
+            Some((array, *slot as usize))
+        }
+        _ => None,
+    };
+    let mut groups: Vec<Group> = Vec::new();
+    for d in &out {
+        let Some((array, slot)) = key(d) else {
+            continue;
+        };
+        match groups
+            .iter_mut()
+            .find(|(stage, a, _)| *stage == d.stage && a == array)
+        {
+            Some((_, _, slots)) => slots.push(slot),
+            None => groups.push((d.stage, array.to_vec(), vec![slot])),
+        }
+    }
+    // The groups that repeat a slot, with the slots they remove. The others pass through.
+    let mut expanded: Vec<(usize, Vec<PathStep>, Vec<usize>)> = groups
+        .into_iter()
+        .filter_map(|(stage, array, slots)| {
+            let mut distinct = slots.clone();
+            distinct.sort_unstable();
+            distinct.dedup();
+            (distinct.len() < slots.len()).then(|| (stage, array, effective_removals(&slots)))
+        })
+        .collect();
+    if expanded.is_empty() {
+        return out;
+    }
+    let mut resolved = Vec::with_capacity(out.len());
+    for d in out {
+        let Some((array, _)) = key(&d) else {
+            resolved.push(d);
+            continue;
+        };
+        let Some((.., removed)) = expanded
+            .iter_mut()
+            .find(|(stage, a, _)| *stage == d.stage && a == array)
+        else {
+            resolved.push(d);
+            continue;
+        };
+        // The group's first mention stands for every slot it removes; the others are dropped.
+        for slot in std::mem::take(removed) {
+            let mut one = d.clone();
+            if let Some(last) = one.path.last_mut() {
+                *last = PathStep::Index(slot as i64);
+            }
+            resolved.push(one);
+        }
+    }
+    resolved
 }
 
 /// A write path, relative to the node currently being reconciled, paired
