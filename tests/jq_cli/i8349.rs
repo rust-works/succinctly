@@ -60,5 +60,29 @@ fn recursive_tail_and_tree_ladders_match_jq_8349() -> Result<()> {
         )
     );
 
+    let neg_zero = run_jq_full(
+        &[
+            "-nc",
+            "def r($n): if $n <= 0 then . else r($n - 1) end; \
+             r(1) | [0 * -1, (-1) * 0, (0 as $z | -1 as $m | $z * $m, $m * $z)]",
+        ],
+        None,
+    )?;
+    assert_eq!(neg_zero, ("[-0,-0,-0,-0]\n".to_string(), String::new(), 0));
+
+    let div_neg_zero = run_jq_full(
+        &[
+            "-nc",
+            "def r($n): if $n <= 0 then . else r($n - 1) end; r(1) | 1 / (0 * -1)",
+        ],
+        None,
+    )?;
+    assert_eq!(div_neg_zero.2, 5);
+    assert!(
+        div_neg_zero.1.contains("number (-0) cannot be divided"),
+        "expected -0 in divisor error, got: {:?}",
+        div_neg_zero.1
+    );
+
     Ok(())
 }

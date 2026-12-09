@@ -710,11 +710,8 @@ impl<T> Stack<T> {
     #[cold]
     #[inline(never)]
     fn push_overwrite(&mut self, u: usize, block: Block<T>) {
-        if u < self.data.len() {
-            self.data[u] = block;
-        } else {
-            self.data.push(block);
-        }
+        debug_assert!(u < self.data.len());
+        self.data[u] = block;
     }
 
     /// Whether [`Stack::push`] has room within the charged capacity, so without growing.
@@ -1179,7 +1176,8 @@ fn jq_cmp_int(v: &OwnedValue) -> Option<i64> {
 
 /// Inline jq-mode `(Int, Int)` fast path for `+`, `-`, `*` when both operands and the result
 /// stay within `f64`'s exact-integer range `[-2^53, 2^53]`. Returns `None` on overflow,
-/// out-of-range operands, `-0` literals, or non-integer operands so `combine_in` handles them.
+/// out-of-range operands, `-0` literals, `0 * negative` / `negative * 0` (which must yield
+/// `-0.0` per jq 1.7.1), or non-integer operands so `combine_in` handles them.
 #[inline(always)]
 fn fast_jq_bin(op: ArithOp, l: &OwnedValue, r: &OwnedValue) -> Option<i64> {
     let a = jq_exact_int(l)?;
@@ -1188,6 +1186,8 @@ fn fast_jq_bin(op: ArithOp, l: &OwnedValue, r: &OwnedValue) -> Option<i64> {
         // |a|, |b| <= 2^53 so a + b and a - b cannot overflow i64.
         ArithOp::Add => a + b,
         ArithOp::Sub => a - b,
+        // `0 * -1` and `-1 * 0` produce `-0.0` in jq 1.7.1 (#3440).
+        ArithOp::Mul(_) if (a == 0 || b == 0) && (a < 0) != (b < 0) => return None,
         ArithOp::Mul(_) => a.checked_mul(b)?,
         _ => return None,
     };
@@ -1314,6 +1314,7 @@ impl MValue for DocVal {
     fn as_owned_mut(&mut self) -> Option<&mut OwnedValue> {
         match self {
             Self::Owned(v) => Some(v),
+            // patchcov: coverage tolerate-line reason="unreachable: callers check as_owned().is_some() first"
             Self::Node(_) => None,
         }
     }
@@ -3816,6 +3817,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             return Err(
                 match self.it.each(c, Reg::top(), false, &mut |_, _| Ok(())) {
                     Err(raise) => raise,
+                    // patchcov: coverage tolerate-line reason="unreachable: non-container iterate always raises"
                     Ok(()) => unsupported("iterate answered"),
                 },
             );
@@ -4056,6 +4058,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             return Err(raise_msg(EvalError::cannot_use_as_object_key(&k)));
         };
         let OwnedValue::Object(mut map) = object else {
+            // patchcov: coverage tolerate-line reason="unreachable: compiler only emits Insert over an object"
             return Err(unsupported("an object constructor over a non-object"));
         };
         // `jv_object_set` stores the key `jv` itself, as the leaf's constructor does
@@ -4095,10 +4098,13 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                     &Reg::top(),
                     true,
                     &mut |v, _| {
+                        // patchcov: coverage tolerate-line reason="unreachable: setpath with non-array path always raises"
                         out.get_or_insert(v);
+                        // patchcov: coverage tolerate-line reason="unreachable: setpath with non-array path always raises"
                         Ok(())
                     },
                 )?;
+                // patchcov: coverage tolerate-line reason="unreachable: setpath with non-array path always raises"
                 out.ok_or_else(|| unsupported("setpath answered nothing"))?
             }
         };
@@ -4132,6 +4138,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 return Err(
                     match self.it.each(value, Reg::top(), false, &mut |_, _| Ok(())) {
                         Err(raise) => raise,
+                        // patchcov: coverage tolerate-line reason="unreachable: non-container iterate always raises"
                         Ok(()) => unsupported("iterate answered"),
                     },
                 );
@@ -5180,6 +5187,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             }),
             ArgSpec::Ref { level, idx } => match self.slot(level, idx) {
                 Slot::Clo(c) => Slot::Clo(*c),
+                // patchcov: coverage tolerate-line reason="unreachable: compiler only emits Ref for closure parameter slots"
                 _ => return Err(unsupported("a parameter slot without a closure")),
             },
         })
@@ -5408,7 +5416,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         nargs: u16,
         crossing: bool,
     ) -> Result<Flow, Raise> {
-        const VALUE_ARGS: [ArgSpec; 16] = [ArgSpec::Value; 16];
+        const VALUE_ARGS: [ArgSpec; 8] = [ArgSpec::Value; 8];
         let n = nargs as usize;
         if n <= VALUE_ARGS.len() {
             self.call(

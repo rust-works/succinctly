@@ -8326,6 +8326,35 @@ fn value_arg_tail_jump_with_and_without_live_forks_8349() {
             true,
             "[4,3,2,1,0]",
         ),
+        // Dead fork in the argument expression: `drop_dead_forks` leaves `data.len()` / gaps
+        // so `try_pop_one_value_arg()` returns `None` and the fallback path + truncation run.
+        (
+            "def f($n): if $n <= 0 then 0 else f(($n - 1, empty)) end; 0 | f(3)",
+            true,
+            "0",
+        ),
+        // Dead fork with extra local slot reset on `n == 1` fallback path.
+        (
+            "def f($n): ($n + 1) as $tmp | if $n <= 0 then $tmp else f(($n - 1, empty)) end; 0 | f(3)",
+            true,
+            "1",
+        ),
+        // 9-arg value self tail call with dead and live forks: exercises `tail_jump_fallback`
+        // `n > 8` (`alloc::vec![ArgSpec::Value; n]`) and `Vm::call` `args.len() > 4` (`self.scratch`).
+        (
+            "def f($a;$b;$c;$d;$e;$f;$g;$h;$i): if $a <= 0 then $b+$c+$d+$e+$f+$g+$h+$i \
+             else f(($a - 1, empty);$b+1;$c+1;$d+1;$e+1;$f+1;$g+1;$h+1;$i+1) end; \
+             [0 | f(2;0;0;0;0;0;0;0;0)]",
+            true,
+            "[16]",
+        ),
+        (
+            "def f($a;$b;$c;$d;$e;$f;$g;$h;$i): if $a <= 0 then $b+$c+$d+$e+$f+$g+$h+$i \
+             else f(($a - 1, $a - 2);$b+1;$c+1;$d+1;$e+1;$f+1;$g+1;$h+1;$i+1) end; \
+             [0 | f(2;0;0;0;0;0;0;0;0)]",
+            true,
+            "[16,16,8]",
+        ),
         // Closure-arg and mixed value+closure self tail calls must NOT compile to TailJump.
         (
             "def f($n; g): if $n <= 0 then . else g | f($n - 1; g) end; 0 | f(3; . + 1)",
@@ -8407,6 +8436,18 @@ fn fast_int_bin_cmp_and_call_arities_8349() {
         vec!["-0"]
     );
 
+    // `0 * negative` and `negative * 0` must preserve `-0` (both BinK and Bin, #3440/#8349).
+    let mul_neg_zero = wrap(
+        "[0 * -1, (-1) * 0, (0 as $z | -1 as $m | $z * $m, $m * $z), \
+         (try (1 / (0 * -1)) catch .)]",
+    );
+    assert_eq!(
+        machine(&mul_neg_zero),
+        ok(&[
+            r#"[-0,-0,-0,-0,"number (1) and number (-0) cannot be divided because the divisor is zero"]"#
+        ])
+    );
+
     // Same boundary cases via dynamic (non-constant) Bin operands (`$a + $b`, `$a - $b`, `$a * $b`).
     let dyn_arith = wrap(
         "(9007199254740992 as $hi | 1 as $one | 1000000000 as $g | \
@@ -8435,7 +8476,8 @@ fn fast_int_bin_cmp_and_call_arities_8349() {
         ok(&["[true,true,true,true,true,true,true,true]"])
     );
 
-    // Binary tree ladder (non-tail 1-arg call + string Bin(Add)) and repeated reads of a built string.
+    // Binary tree ladder (non-tail 1-arg call + string Bin(Add)), repeated reads of a built
+    // string, and aliased promoted string concatenation (`len > 32`, `lhs.is_aliased() == true`).
     assert_eq!(
         machine(
             "def t($n): if $n <= 0 then \"a\" else t($n - 1) + t($n - 1) end; 0 | t(8) | length"
@@ -8445,6 +8487,10 @@ fn fast_int_bin_cmp_and_call_arities_8349() {
     assert_eq!(
         machine("def t($n): if $n <= 0 then \"a\" else t($n - 1) + t($n - 1) end; 0 | t(7) as $s | [$s, $s, $s] | map(length)"),
         ok(&["[128,128,128]"])
+    );
+    assert_eq!(
+        machine("def t($n): if $n <= 0 then \"a\" else t($n - 1) + t($n - 1) end; 0 | t(7) as $s | [$s, $s + $s] | map(length)"),
+        ok(&["[128,256]"])
     );
 
     // Non-tail calls across 0, 1, 2, 3, 4, and 5 arguments (all `Vm::call` arity branches),
