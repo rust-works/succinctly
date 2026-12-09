@@ -1803,36 +1803,46 @@ impl PathWalk {
     }
 }
 
+/// Outcome of [`fast_answer`]: either the answered value/error (consuming `input` when a shape
+/// moves from it, #8362) or the untouched `input` handed back for the general path.
+enum FastAnswer {
+    Hit(Result<OwnedValue, EvalError>),
+    Miss(OwnedValue),
+}
+
 /// What a leaf of a cheap shape answers over `input` and its variables ([`compile::FastLeaf`],
-/// #8221): its value or the error it raises, or `None` for the general path: `Interp::eval` over
-/// the same leaf.
+/// #8221): its value or the error it raises, or [`FastAnswer::Miss`] for the general path:
+/// `Interp::eval` over the same leaf.
 #[inline]
 fn fast_answer(
     mode: EvalTag,
     fast: &compile::FastLeaf,
     view: &LeafView<'_>,
-    input: &OwnedValue,
-) -> Option<Result<OwnedValue, EvalError>> {
+    input: OwnedValue,
+) -> FastAnswer {
     match fast {
-        // The shipped builtin's own code, so its answer and its errors are the shipped route's
-        // (#8355).
-        compile::FastLeaf::Transpose => {
-            Some(super::super::eval::transpose_owned::<JqSemantics>(input))
-        }
+        // The shipped builtin's own code, moving uniquely owned rows (#8355, #8362).
+        compile::FastLeaf::Transpose => FastAnswer::Hit(
+            super::super::eval::transpose_into_owned::<JqSemantics>(input),
+        ),
         compile::FastLeaf::Contains(needle) => {
-            let needle = match needle {
-                compile::Needle::Const(v) => v,
-                compile::Needle::Var(i) => {
-                    let v = view.var_ref(*i)?;
-                    if !nests_at_most(v, compile::CONTAINS_FAST_DEPTH) {
-                        return None;
-                    }
-                    v
-                }
+            let Some(needle) = (match needle {
+                compile::Needle::Const(v) => Some(v),
+                compile::Needle::Var(i) => view
+                    .var_ref(*i)
+                    .filter(|v| nests_at_most(v, compile::CONTAINS_FAST_DEPTH)),
+            }) else {
+                return FastAnswer::Miss(input);
             };
-            super::super::eval::owned_contains_verdict::<JqSemantics>(input, needle).map(Ok)
+            match super::super::eval::owned_contains_verdict::<JqSemantics>(&input, needle) {
+                Some(v) => FastAnswer::Hit(Ok(v)),
+                None => FastAnswer::Miss(input),
+            }
         }
-        other => fast_value(mode, other, view, input).map(Ok),
+        other => match fast_value(mode, other, view, &input) {
+            Some(v) => FastAnswer::Hit(Ok(v)),
+            None => FastAnswer::Miss(input),
+        },
     }
 }
 
@@ -3997,9 +4007,9 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             !(matches!(f, compile::FastLeaf::Fold(_) | compile::FastLeaf::Transpose)
                 && self.code.identities)
         });
-        if let Some(fast) = fast {
-            match fast_answer(self.code.mode, fast, &view, &input) {
-                Some(Ok(v)) => {
+        let input = if let Some(fast) = fast {
+            match fast_answer(self.code.mode, fast, &view, input) {
+                FastAnswer::Hit(Ok(v)) => {
                     #[cfg(test)]
                     FAST_ANSWERS.with(|n| n.set(n.get() + 1));
                     self.check_clock()?;
@@ -4008,15 +4018,17 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                     return Ok(Flow::Next(pc + 1));
                 }
                 // As the bridge raises it ([`delegate_bound`]).
-                Some(Err(e)) => {
+                FastAnswer::Hit(Err(e)) => {
                     #[cfg(test)]
                     FAST_ANSWERS.with(|n| n.set(n.get() + 1));
                     self.check_clock()?;
                     return Err(raise_eval(e));
                 }
-                None => {}
+                FastAnswer::Miss(input) => input,
             }
-        }
+        } else {
+            input
+        };
         // `paths` and `leaf_paths` alone (#8357, #8533): walked here, a path per resume.
         if let Some(kind) = leaf.walks {
             self.check_clock()?;

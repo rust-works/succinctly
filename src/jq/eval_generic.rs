@@ -7526,10 +7526,17 @@ fn eval_on_owned_over<S: EvalSemantics, V: DocumentValue>(
         crate::jq::eval::OwnedStep::Declined(owned) => owned,
     };
     if !embed_table_active() {
+        if matches!(strip_parens(expr), Expr::Builtin(Builtin::Transpose)) {
+            return match crate::jq::eval::transpose_into_owned::<S>(owned) {
+                Ok(value) => GenericResult::Owned(value),
+                Err(error) if suppresses(&error, optional) => GenericResult::None,
+                Err(error) => GenericResult::Error(error),
+            };
+        }
         if let Some(result) = crate::jq::eval::eval_owned_reindex_free::<S>(expr, &owned) {
             return match result {
                 Ok(value) => GenericResult::Owned(value),
-                Err(_) if optional => GenericResult::None,
+                Err(error) if suppresses(&error, optional) => GenericResult::None,
                 Err(error) => GenericResult::Error(error),
             };
         }
@@ -48130,6 +48137,42 @@ fn map_values_of_document_object<S: EvalSemantics, V: DocumentValue>(
     Some(map_values_of_fields::<S, V>(f, &fields, cursor))
 }
 
+/// jq's `transpose` over a document (#8362): streams a plain RFC 8259 JSON array of arrays (or
+/// `null` rows) straight into the transposed columns without building intermediate row vectors or
+/// a throwaway `ReindexedDoc`; anything else (a non-array, a non-array/non-null row, an object,
+/// malformed JSON, a leniency, deep nesting, a ragged input past `transpose`'s cap, or YAML)
+/// materializes once and transposes by move, preserving every `#1755`/`#2262`/`#3950`/`#8370`
+/// diagnostic without round-tripping through JSON.
+///
+/// Out of line, so that its locals do not join `eval_builtin_in`'s frame.
+#[inline(never)]
+fn transpose_of_document<S: EvalSemantics, V: DocumentValue>(
+    value: &V,
+    optional: bool,
+    cursor: Option<&V::Cursor>,
+) -> Option<GenericResult<V>> {
+    if S::TAG != EvalTag::Jq || embed_table::live() {
+        return None;
+    }
+    if let Some(c) = cursor {
+        if let Some(transposed) = c.plain_transpose_jq() {
+            return Some(GenericResult::Owned(transposed));
+        }
+    }
+    // STYLE-0012: `to_owned_with_cursor` raises only unsuppressible materialization/decode
+    // errors, so `optional` never suppresses them here (routing through `suppresses` would be
+    // dead code).
+    let owned = match to_owned_with_cursor::<V, S>(value, cursor.copied()) {
+        Ok(v) => v,
+        Err(e) => return Some(GenericResult::Error(e)),
+    };
+    Some(match crate::jq::eval::transpose_into_owned::<S>(owned) {
+        Ok(transposed) => GenericResult::Owned(transposed),
+        Err(e) if suppresses(&e, optional) => GenericResult::None,
+        Err(e) => GenericResult::Error(e),
+    })
+}
+
 /// [`map_values_of_document_object`] once it has taken the object.
 fn map_values_of_fields<S: EvalSemantics, V: DocumentValue>(
     f: &Expr,
@@ -50844,6 +50887,15 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                     optional,
                     cursor.as_ref(),
                 ) {
+                    return answer;
+                }
+            }
+            // #8362: jq's `transpose` over a document streams plain RFC 8259 arrays of arrays
+            // straight into columns without materializing row vectors or a throwaway `ReindexedDoc`.
+            if matches!(builtin, Builtin::Transpose) {
+                if let Some(answer) =
+                    transpose_of_document::<S, V>(&value, optional, cursor.as_ref())
+                {
                     return answer;
                 }
             }
@@ -59069,6 +59121,35 @@ mod tests {
         assert!(matches!(result, GenericResult::Error(_)), "{result:?}");
         let result = eval_on_owned::<JqSemantics, V<'_>>(&raising, array, true, Reentry::REBUILT);
         assert!(matches!(result, GenericResult::None), "{result:?}");
+    }
+
+    #[test]
+    fn eval_on_owned_transpose_handles_ok_and_errors_8362() {
+        type V<'a> = crate::json::StandardJson<'a, Vec<u64>>;
+        let transpose = crate::jq::parse("transpose").unwrap();
+        let matrix = OwnedValue::array_from(vec![
+            OwnedValue::array_from(vec![OwnedValue::Int(1), OwnedValue::Int(2)]),
+            OwnedValue::array_from(vec![OwnedValue::Int(3)]),
+        ]);
+        let ok = eval_on_owned::<JqSemantics, V<'_>>(&transpose, matrix, false, Reentry::REBUILT);
+        assert!(
+            matches!(ok, GenericResult::Owned(ref v) if v.to_json() == "[[1,3],[2,null]]"),
+            "{ok:?}"
+        );
+        let bad_row = OwnedValue::array_from(vec![
+            OwnedValue::array_from(vec![OwnedValue::Int(1)]),
+            OwnedValue::String("ab".into()),
+        ]);
+        let err = eval_on_owned::<JqSemantics, V<'_>>(
+            &transpose,
+            bad_row.clone(),
+            false,
+            Reentry::REBUILT,
+        );
+        assert!(matches!(err, GenericResult::Error(_)), "{err:?}");
+        let suppressed =
+            eval_on_owned::<JqSemantics, V<'_>>(&transpose, bad_row, true, Reentry::REBUILT);
+        assert!(matches!(suppressed, GenericResult::None), "{suppressed:?}");
     }
 
     fn round_trips_unchanged<S: EvalSemantics>(value: &OwnedValue) -> bool {

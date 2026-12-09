@@ -22,7 +22,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::eval::JqSemantics;
+use super::eval::{transpose_exceeds_cap, JqSemantics};
 use super::eval_generic::{ObjectBuilder, SiblingShape};
 use super::value::{ObjectMap, OwnedValue, SharableString};
 
@@ -116,6 +116,35 @@ pub(crate) fn parse_plain_at(bytes: &[u8], start: usize) -> Option<(OwnedValue, 
     let value = reader.value(0)?;
     Some((value, reader.nodes - 1))
 }
+
+/// The transposed [`OwnedValue`] of a plain RFC 8259 JSON array of arrays (or `null` rows) that
+/// starts at `bytes[start]`, and how many nodes the semi-index holds under it (values and object
+/// keys, not the outer array itself); `None` when it is anything else (a non-array, a row that is
+/// neither an array nor `null`, a leniency, a repeated key, a lone surrogate, deep nesting, or a
+/// ragged input whose output exceeds `transpose`'s cap), for the caller's general route to decide
+/// (#8362).
+///
+/// Streams row elements straight into the transposed column vectors in one pass without building
+/// any intermediate row vectors. `subtree_nodes` is the semi-index's `subtree_size` for the outer
+/// array, used to pre-size column vectors on uniform matrices after [`UNIFORM_PROBE_ROWS`] uniform
+/// rows.
+pub(crate) fn parse_plain_transpose_at(
+    bytes: &[u8],
+    start: usize,
+    subtree_nodes: usize,
+) -> Option<(OwnedValue, usize)> {
+    let mut reader = Reader {
+        text: None,
+        bytes,
+        at: start,
+        nodes: 0,
+    };
+    let value = reader.transpose_array(subtree_nodes)?;
+    Some((value, reader.nodes - 1))
+}
+
+/// Uniform rows observed before pre-sizing column vectors from `subtree_nodes` (#8362).
+const UNIFORM_PROBE_ROWS: usize = 4;
 
 /// How deep [`plain_value_end`] follows a value; deeper is the caller's general route's.
 ///
@@ -602,6 +631,132 @@ impl<'a> Reader<'a> {
                 _ => return None,
             }
         }
+    }
+
+    /// Stream a plain RFC 8259 JSON array of arrays (or `null` rows) directly into its transposed
+    /// columns (#8362). Declines (`None`) on any other row type, any syntax/decode issue, deep
+    /// nesting, or ragged expansion past [`transpose_exceeds_cap`], leaving the general route to
+    /// produce the exact jq result or error.
+    fn transpose_array(&mut self, subtree_nodes: usize) -> Option<OwnedValue> {
+        self.nodes += 1;
+        if *self.bytes.get(self.at)? != b'[' {
+            return None;
+        }
+        self.at += 1;
+        self.space();
+        if self.bytes.get(self.at) == Some(&b']') {
+            self.at += 1;
+            return Some(OwnedValue::array());
+        }
+        let mut columns: Vec<Vec<OwnedValue>> = Vec::new();
+        let mut row_count = 0usize;
+        let mut held = 0usize;
+        let mut uniform_nodes = 0usize;
+        let mut uniform_width = 0usize;
+        let mut uniform = true;
+        let mut presized = false;
+        loop {
+            self.space();
+            let row_idx = row_count;
+            let next_row_count = row_idx + 1;
+            let row_nodes_before = self.nodes;
+            let mut col_idx = 0usize;
+            match *self.bytes.get(self.at)? {
+                b'n' => {
+                    self.nodes += 1;
+                    self.literal(b"null", OwnedValue::Null)?;
+                }
+                b'[' => {
+                    self.nodes += 1;
+                    self.at += 1;
+                    self.space();
+                    if self.bytes.get(self.at) == Some(&b']') {
+                        self.at += 1;
+                    } else {
+                        loop {
+                            self.space();
+                            let prev = columns.get_mut(col_idx).and_then(|c| c.last_mut());
+                            let cap = prev.as_deref().and_then(object_len).unwrap_or(0);
+                            // Outer array is depth 0, row array is depth 1, element is depth 2.
+                            let elem = self.value_sized(2, cap, prev)?;
+                            held = held.saturating_add(1);
+                            if col_idx == columns.len() {
+                                if transpose_exceeds_cap(col_idx + 1, next_row_count, held) {
+                                    return None;
+                                }
+                                let mut col = Vec::new();
+                                col.try_reserve(next_row_count).ok()?;
+                                col.resize(row_idx, OwnedValue::Null);
+                                col.push(elem);
+                                columns.push(col);
+                            } else {
+                                columns[col_idx].push(elem);
+                            }
+                            col_idx += 1;
+                            self.space();
+                            match *self.bytes.get(self.at)? {
+                                b',' => self.at += 1,
+                                b']' => {
+                                    self.at += 1;
+                                    break;
+                                }
+                                _ => return None,
+                            }
+                        }
+                    }
+                }
+                _ => return None,
+            }
+            row_count = next_row_count;
+            if transpose_exceeds_cap(columns.len(), row_count, held) {
+                return None;
+            }
+            if col_idx < columns.len() {
+                for col in &mut columns[col_idx..] {
+                    col.push(OwnedValue::Null);
+                }
+            }
+            let row_nodes = self.nodes - row_nodes_before;
+            if row_count == 1 {
+                uniform_nodes = row_nodes;
+                uniform_width = col_idx;
+            } else if uniform && !presized {
+                if row_nodes != uniform_nodes || col_idx != uniform_width {
+                    uniform = false;
+                } else if row_count == UNIFORM_PROBE_ROWS
+                    && uniform_width > 0
+                    && uniform_nodes > uniform_width
+                {
+                    let est_rows = subtree_nodes / uniform_nodes;
+                    if est_rows > row_count {
+                        let extra = est_rows - row_count;
+                        for col in &mut columns {
+                            col.try_reserve_exact(extra).ok()?;
+                        }
+                        presized = true;
+                    }
+                }
+            }
+            self.space();
+            match *self.bytes.get(self.at)? {
+                b',' => self.at += 1,
+                b']' => {
+                    self.at += 1;
+                    break;
+                }
+                _ => return None,
+            }
+        }
+        debug_assert!(!transpose_exceeds_cap(columns.len(), row_count, held));
+        if presized {
+            for col in &mut columns {
+                if col.capacity() > row_count.saturating_mul(2) {
+                    col.shrink_to_fit();
+                }
+            }
+        }
+        let out: Vec<OwnedValue> = columns.into_iter().map(OwnedValue::array_from).collect();
+        Some(OwnedValue::array_from(out))
     }
 
     fn object(
@@ -1139,5 +1294,110 @@ mod tests {
             accepted > 3_000,
             "the sweep must reach the reader: {accepted}"
         );
+    }
+
+    /// #8362: `parse_plain_transpose_at` agrees with `parse_complete_json_indexed` +
+    /// `transpose_owned` on every input it accepts, and declines malformed JSON, non-array/non-null
+    /// rows, repeated keys, lone surrogates, deep nesting, and over-cap ragged matrices.
+    #[test]
+    fn parse_plain_transpose_agrees_with_general_route_8362() {
+        use crate::jq::document::DocumentCursor;
+        use crate::jq::eval::transpose_owned;
+        use crate::json::JsonIndex;
+
+        let check = |text: &str, expect_some: bool| {
+            let bytes = text.as_bytes();
+            let index = JsonIndex::build(bytes);
+            let root = index.root(bytes);
+            let subtree = index.bp().subtree_size(0).unwrap_or(0);
+            let got = parse_plain_transpose_at(bytes, 0, subtree);
+            assert_eq!(
+                got.is_some(),
+                expect_some,
+                "acceptance mismatch on {text:?}"
+            );
+            if let Some((fast, nodes)) = got {
+                assert_eq!(nodes, subtree, "node count mismatch on {text:?}");
+                let owned = parse_complete_json_indexed(bytes).expect("general parse");
+                let slow = transpose_owned::<JqSemantics>(&owned).expect("general transpose");
+                assert_eq!(fast.to_json(), slow.to_json(), "json differs on {text:?}");
+                assert_eq!(fast, slow, "value differs on {text:?}");
+                assert_eq!(
+                    root.plain_transpose_jq().as_ref(),
+                    if root.is_container() {
+                        Some(&fast)
+                    } else {
+                        None
+                    },
+                    "cursor plain_transpose_jq mismatch on {text:?}"
+                );
+            }
+        };
+
+        // Accepted plain matrices: empty, uniform, ragged (both directions), null rows, objects.
+        for text in [
+            "[]",
+            "[[]]",
+            "[[],[]]",
+            "[null]",
+            "[[1,2],[3,4]]",
+            "[[1,2],[3]]",
+            "[[1],[2,3],[]]",
+            "[[1,2,3],[4],[5,6]]",
+            "[null,[1,2]]",
+            "[[1,2],null]",
+            "[[1,2],[3,4],[5,6],[7,8],[9,10]]",
+            r#"[[{"id":1,"name":"a"},{"x":1}],[{"id":2,"name":"b"},{"x":2}]]"#,
+            r#"[[1,2.5,-0.0,1e10],[true,false,"hi\n\u0041\ud83d\ude00",{"k":[]}]]"#,
+        ] {
+            check(text, true);
+        }
+
+        // Uniform prefix followed by a huge object (exercises presize + shrink_to_fit).
+        let big_obj: String = (0..64)
+            .map(|i| alloc::format!("\"k{i}\":{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let skewed = alloc::format!("[[1],[2],[3],[4],[{{{big_obj}}}]]");
+        check(&skewed, true);
+
+        // Declined: non-arrays, non-array/non-null rows, malformed JSON, surrogates, dup keys,
+        // deep nesting, and over-cap ragged inputs.
+        let deep = alloc::format!("{}{}", "[".repeat(MAX_DEPTH + 1), "]".repeat(MAX_DEPTH + 1));
+        let zeros = alloc::vec!["0"; 2000].join(",");
+        let empties = alloc::vec!["[]"; 2000].join(",");
+        let ragged_long_first = alloc::format!("[[{zeros}],{empties}]");
+        let ragged_empty_first = alloc::format!("[{empties},[{zeros}]]");
+        // Crosses TRANSPOSE_FREE_CELLS (1024 * 1024 = 1_048_576) on an exact full-width final row
+        // (1024 * 1025 = 1_049_600 > 1_048_576 while 16 * (2048 + 1025) = 49_168).
+        let zeros_1024 = alloc::vec!["0"; 1024].join(",");
+        let empties_1023 = alloc::vec!["[]"; 1023].join(",");
+        let ragged_full_width_cross =
+            alloc::format!("[[{zeros_1024}],{empties_1023},[{zeros_1024}]]");
+        for text in [
+            "null",
+            "5",
+            "{}",
+            r#"{"a":[1,2],"b":[3]}"#,
+            "[0]",
+            "[1]",
+            "[[1],true]",
+            r#"[[1],"ab"]"#,
+            r#"[{"a":1},[2]]"#,
+            "[[1 2]]",
+            "[[1,,2]]",
+            "[[1,2,]]",
+            "[[1,2],]",
+            "[[1,2] [3,4]]",
+            "[[007]]",
+            r#"[["\ud800"]]"#,
+            r#"[[{"a":1,"a":2}]]"#,
+            &deep,
+            &ragged_long_first,
+            &ragged_empty_first,
+            &ragged_full_width_cross,
+        ] {
+            check(text, false);
+        }
     }
 }

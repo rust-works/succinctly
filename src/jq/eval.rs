@@ -18019,7 +18019,7 @@ fn eval_each_owned_past_front_doors_in<S: EvalSemantics>(
                     Demand::Continue => Flow::Exhausted,
                     Demand::Stop => Flow::Stopped { pending: None },
                 },
-                Err(_) if optional => Flow::Exhausted,
+                Err(error) if suppresses(&error, optional) => Flow::Exhausted,
                 Err(error) => Flow::Escaped(Control::Error(error)),
             };
         }
@@ -18483,6 +18483,7 @@ fn eval_owned_direct_builtin_inner<S: EvalSemantics>(
             Builtin::Add => Some(flow_from_owned_result(add_owned::<S>(input), sink)),
             Builtin::Join(sep) => Some(join_owned::<S>(sep, input, reentry, sink)),
             Builtin::Implode => Some(flow_from_owned_result(implode_owned(input), sink)),
+            Builtin::Transpose => Some(flow_from_owned_result(transpose_owned::<S>(input), sink)),
             Builtin::Utf8ByteLength if !matches!(input, OwnedValue::String(_)) => Some(
                 Flow::Escaped(Control::Error(EvalError::no_utf8_byte_length(input))),
             ),
@@ -19637,6 +19638,7 @@ pub(crate) fn eval_owned_reindex_free<S: EvalSemantics>(
             Some(Ok(current))
         }
         Expr::Builtin(Builtin::ToEntries) => owned_to_entries(input).map(Ok),
+        Expr::Builtin(Builtin::Transpose) => Some(transpose_owned::<S>(input)),
         Expr::Builtin(Builtin::FromEntries) => {
             let entries: Vec<OwnedValue> = match input {
                 OwnedValue::Array(items) => items.iter().cloned().collect(),
@@ -19720,7 +19722,7 @@ fn owned_to_entries(input: &OwnedValue) -> Option<OwnedValue> {
 fn owned_step_shape(expr: &Expr) -> bool {
     match expr {
         Expr::Paren(inner) => owned_step_shape(inner),
-        Expr::Builtin(Builtin::ToEntries | Builtin::FromEntries) => true,
+        Expr::Builtin(Builtin::ToEntries | Builtin::FromEntries | Builtin::Transpose) => true,
         _ if is_owned_assign(expr) => owned_assign_shape(expr),
         _ => false,
     }
@@ -118992,7 +118994,7 @@ fn builtin_transpose<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // #2327: the materialization and the transposition both go through
     // `optional`, as every sibling does.
     let owned = to_owned_or_suppress!(&value, optional);
-    match transpose_owned::<S>(&owned) {
+    match transpose_into_owned::<S>(owned) {
         Ok(transposed) => QueryResult::Owned(transposed),
         Err(e) => suppress_or_raise(e, optional),
     }
@@ -119004,6 +119006,53 @@ const TRANSPOSE_FREE_CELLS: usize = 1 << 20;
 /// How many times the cells the input holds `transpose` may build before it
 /// refuses (#3950), see [`transpose_owned`].
 const TRANSPOSE_RAGGED_FACTOR: usize = 16;
+
+/// Whether a `width x rows` transpose output from `held` input cells exceeds
+/// `transpose`'s ragged-expansion cap (#3950, #8362).
+///
+/// jq builds `width x rows` cells, which a ragged input makes far larger than
+/// the input (one 100k-cell row among 100k empty ones is ~10^10 cells from a
+/// few hundred KB), and would exhaust the host. A rectangular input is exactly
+/// as big as its output and a modestly ragged one is allowed
+/// [`TRANSPOSE_RAGGED_FACTOR`] times that; a small input may take any shape.
+#[inline]
+pub(crate) fn transpose_exceeds_cap(width: usize, rows: usize, held: usize) -> bool {
+    let cells = width.saturating_mul(rows);
+    cells
+        > TRANSPOSE_FREE_CELLS
+            .max(TRANSPOSE_RAGGED_FACTOR.saturating_mul(held.saturating_add(rows)))
+}
+
+/// Validate every row of `rows` for `transpose`, returning the output column
+/// width on success or the first indexing/cap error (#3950, #8362).
+fn validate_transpose_rows(rows: &[&OwnedValue]) -> Result<usize, EvalError> {
+    // The first `$i` runs `.[$i]` over every row in order, so the first row
+    // that cannot be indexed by a number raises -- before any column is built,
+    // and whatever its own length was.
+    let mut width = 0usize;
+    let mut held = 0usize;
+    for row in rows {
+        match row {
+            OwnedValue::Array(cells) => {
+                width = width.max(cells.len());
+                held = held.saturating_add(cells.len());
+            }
+            OwnedValue::Null => {}
+            other => {
+                return Err(EvalError::cannot_index(
+                    other.type_name(),
+                    &OwnedValue::Int(0),
+                ));
+            }
+        }
+    }
+    if transpose_exceeds_cap(width, rows.len(), held) {
+        return Err(EvalError::resource_limit(
+            "transpose: maximum output size exceeded",
+        ));
+    }
+    Ok(width)
+}
 
 /// `transpose` of an already-materialized value (#3950), see
 /// [`builtin_transpose`]. Raises a resource limit rather than build an output
@@ -119017,37 +119066,7 @@ pub(crate) fn transpose_owned<S: EvalSemantics>(
     if !iterates {
         return Ok(OwnedValue::array());
     }
-    // The first `$i` runs `.[$i]` over every row in order, so the first row
-    // that cannot be indexed by a number raises -- before any column is built,
-    // and whatever its own length was.
-    let mut width = 0;
-    let mut held = 0usize;
-    for row in &rows {
-        match row {
-            OwnedValue::Array(cells) => {
-                width = width.max(cells.len());
-                held = held.saturating_add(cells.len());
-            }
-            OwnedValue::Null => {}
-            other => {
-                return Err(EvalError::cannot_index(
-                    other.type_name(),
-                    &OwnedValue::Int(0),
-                ))
-            }
-        }
-    }
-    // jq builds `width x rows` cells, which a ragged input makes far larger than
-    // the input (one 100k-cell row among 100k empty ones is ~10^10 cells from a
-    // few hundred KB), and would exhaust the host. A rectangular input is exactly
-    // as big as its output and a modestly ragged one is allowed
-    // `TRANSPOSE_RAGGED_FACTOR` times that; a small input may take any shape.
-    let cells = width.saturating_mul(rows.len());
-    if cells > TRANSPOSE_FREE_CELLS.max(TRANSPOSE_RAGGED_FACTOR.saturating_mul(held + rows.len())) {
-        return Err(EvalError::resource_limit(
-            "transpose: maximum output size exceeded",
-        ));
-    }
+    let width = validate_transpose_rows(&rows)?;
     let mut columns = vec_with_capacity(width);
     for i in 0..width {
         let column: Vec<OwnedValue> = rows
@@ -119060,6 +119079,63 @@ pub(crate) fn transpose_owned<S: EvalSemantics>(
         columns.push(OwnedValue::array_from(column));
     }
     Ok(OwnedValue::array_from(columns))
+}
+
+/// [`transpose_owned`] taking ownership of `input` (#8362): when the outer
+/// array (and each inner row) is uniquely owned, moves cells straight into the
+/// output columns and drops each row vector as it goes instead of deep-cloning
+/// every element while keeping the whole input alive.
+pub(crate) fn transpose_into_owned<S: EvalSemantics>(
+    input: OwnedValue,
+) -> Result<OwnedValue, EvalError> {
+    if !matches!(&input, OwnedValue::Array(arr) if !arr.is_shared()) {
+        return transpose_owned::<S>(&input);
+    }
+    let width = {
+        let (rows, iterates) = transpose_rows::<S>(&input)?;
+        if !iterates {
+            return Ok(OwnedValue::array());
+        }
+        validate_transpose_rows(&rows)?
+    };
+    let OwnedValue::Array(arr) = input else {
+        // patchcov: coverage tolerate-line reason="unreachable: guard above matched uniquely owned OwnedValue::Array"
+        unreachable!("guard above matched OwnedValue::Array")
+    };
+    let rows = arr.into_vec();
+    let row_count = rows.len();
+    let mut columns: Vec<Vec<OwnedValue>> = vec_with_capacity(width);
+    for _ in 0..width {
+        columns.push(vec_with_capacity(row_count));
+    }
+    for row in rows {
+        match row {
+            OwnedValue::Array(cells) => {
+                let len = cells.len();
+                if !cells.is_shared() {
+                    for (col, cell) in columns.iter_mut().zip(cells.into_vec()) {
+                        col.push(cell);
+                    }
+                } else {
+                    for (col, cell) in columns.iter_mut().zip(cells.iter()) {
+                        col.push(cell.clone());
+                    }
+                }
+                for col in &mut columns[len..] {
+                    col.push(OwnedValue::Null);
+                }
+            }
+            OwnedValue::Null => {
+                for col in &mut columns {
+                    col.push(OwnedValue::Null);
+                }
+            }
+            // patchcov: coverage tolerate-line reason="unreachable: validate_transpose_rows above accepted only Array and Null rows"
+            _ => unreachable!("validate_transpose_rows accepted only Array and Null"),
+        }
+    }
+    let out: Vec<OwnedValue> = columns.into_iter().map(OwnedValue::array_from).collect();
+    Ok(OwnedValue::array_from(out))
 }
 
 /// Builtin: bsearch(x) - binary search for x in sorted array
