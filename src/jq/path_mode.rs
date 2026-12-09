@@ -3256,13 +3256,17 @@ pub fn set_call_machine_document_nodes(nodes: usize) {
 /// node reached, the run pays the reads it made and one materialization, as the materializing
 /// machine pays the materialization.
 ///
-/// A sweep of the share after #8288 cut a read's cost (instructions against the materializing
-/// machine, Apple M5 Max): a run that never switches is cheaper on the walks that read every node
-/// (0.85-0.93), but not on one that reads a few fields of every record (1.02-1.03), and a program
-/// that reads one part again and again pays for every read (1.53 collecting a 2,000-member object
-/// 3,000 times); a share from 20 to 500 is worse than 2 on every walk (up to 1.45), as it reads
-/// more before it switches, and 1 switches `limit(3; .[])` in a loop (3.4).
-const READ_PERMILLE: usize = 2;
+/// Ski-rental break-even (#8337): materializing a document costs about 550 instructions per node
+/// (~4.1G instructions on 70.9 MB `users` of ~7.5M nodes on both Ryzen 9 7950X and Apple M4 Pro),
+/// while a marginal index re-read costs roughly 4.2k-8.5k instructions (`C_mat / C_read` ≈ 0.065,
+/// about 60-65 per 1,000 nodes). The earlier 2‰ share was chosen before #8299 kept walks on the
+/// index; on a 70 MB document it switched after 15k reads (paying full materialization for a 60k-
+/// read loop: 1.90-1.92x instructions and 5x RSS), and on 10 MB `users` it switched `limit(3; .[])`
+/// in a 3,000-iteration loop (3.18-3.80x). At 60‰, a short loop over a large document stays lazy
+/// (1.06-1.08x instructions and 1.01x RSS at 70 MB; 1.22-1.28x on `limit(3; .[])` at 10 MB), while
+/// a re-read loop on a 1 MB-class document (~140k nodes, share ~8.4k reads) still switches and
+/// keeps its win, and any longer loop switches once lazy spend matches materialization cost.
+const READ_PERMILLE: usize = 60;
 
 /// How many reads of the document through its index a run makes for each node it reached, before
 /// it counts as one that reads nodes again and again and switches (#8299). A walk reads each node

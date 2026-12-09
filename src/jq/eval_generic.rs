@@ -16366,6 +16366,66 @@ mod doc_memo {
     }
 }
 
+/// Number of fixed BP-position slices tracked by [`FreshTracker`] (#8337).
+/// 64 slices divide the document's BP span into 64 equal ranges using a single right-shift, so an
+/// outlier read near EOF (e.g. `.meta` before walking `.users[]`) touches only one slice while the
+/// remaining 63 slices still count every node reached by a forward or reverse walk.
+const FRESH_SLICES: usize = 64;
+
+/// `log2(FRESH_SLICES)`: shift offset so the document's BP span maps into `0..FRESH_SLICES`.
+const FRESH_SLICE_BITS: u32 = 6;
+
+/// Tracks distinct document nodes reached through the index in O(1) time and fixed stack space
+/// (zero heap allocations, `no_std`-compatible) by keeping `(min, max)` node-id watermarks per
+/// BP-position slice (#8337).
+///
+/// - A forward walk strictly advances `max` in every slice (`fresh` grows by 1 per node).
+/// - A reverse walk strictly lowers `min` in every slice (`fresh` grows by 1 per node).
+/// - An out-of-order read (e.g. `.meta` at the end of a document before walking `.users[]`)
+///   touches only its own 1/64th slice; the other 63 slices count the walk normally.
+/// - A hot re-read loop (1 node, `limit(3; .[])`, or a 1,000-record cycle) establishes `[min, max]`
+///   on its first pass and stays inside those bounds on every later pass, so `fresh` stops growing
+///   and `reads > reads_per_node * fresh` triggers once the share is passed.
+struct FreshTracker {
+    root_id: usize,
+    shift: u32,
+    /// `(min, max)` node id seen in each slice; `(usize::MAX, 0)` means no node seen yet.
+    slices: [(usize, usize); FRESH_SLICES],
+}
+
+impl FreshTracker {
+    fn new(root_id: usize, bp_span: usize) -> Self {
+        let max_rel = bp_span.saturating_sub(1);
+        let bits = usize::BITS - max_rel.leading_zeros();
+        let shift = bits.saturating_sub(FRESH_SLICE_BITS);
+        Self {
+            root_id,
+            shift,
+            slices: [(usize::MAX, 0); FRESH_SLICES],
+        }
+    }
+
+    #[inline]
+    fn note(&mut self, node: usize) -> bool {
+        let rel = node.saturating_sub(self.root_id);
+        let idx = (rel >> self.shift).min(FRESH_SLICES - 1);
+        let (min, max) = &mut self.slices[idx];
+        if *min > *max {
+            *min = node;
+            *max = node;
+            true
+        } else if node < *min {
+            *min = node;
+            true
+        } else if node > *max {
+            *max = node;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// The document of a cursor, as the call machine reads one through its index (#7977 step 9):
 /// every read of a node is this module's own, in mode `S`, as on the shipped route -- jq mode's
 /// for [`machine_over`], the caller's for [`machine_over_yq`] (#7977 step 10).
@@ -16392,11 +16452,11 @@ struct CursorDocument<C: DocumentCursor, S: EvalSemantics> {
     /// ([`super::path_mode::read_limit`]); `usize::MAX` before [`DocNodes::begin`] and once the
     /// memo has answered for the share (the root materialized, or found not to decode).
     read_limit: core::cell::Cell<usize>,
-    /// The furthest node the run has read, by id: a read of a node past it reaches a node for the
-    /// first time ([`Self::fresh`]).
-    furthest: core::cell::Cell<usize>,
-    /// The reads of a node past the furthest one read before it: the nodes the run has reached
-    /// through the index for the first time ([`Self::count_read`]).
+    /// Per-slice `(min, max)` node-id watermarks estimating distinct nodes reached through the
+    /// index ([`FreshTracker`], #8337). Left `None` before [`DocNodes::begin`] (so small NDJSON
+    /// records pay no array initialization) and when `read_limit == usize::MAX`.
+    fresh_tracker: core::cell::RefCell<Option<FreshTracker>>,
+    /// Distinct nodes estimated reached through the index ([`Self::note_node`]).
     fresh: core::cell::Cell<usize>,
     /// Whether the run has materialized the document's root ([`DocNodes::whole`]), as the memo
     /// said when it was last asked: every materialization of the run is followed by a
@@ -16419,22 +16479,32 @@ impl<C: DocumentCursor, S: EvalSemantics> CursorDocument<C, S> {
             reads: core::cell::Cell::new(0),
             read_limit: core::cell::Cell::new(usize::MAX),
             lazy_only: core::cell::Cell::new(false),
-            furthest: core::cell::Cell::new(0),
+            fresh_tracker: core::cell::RefCell::new(None),
             fresh: core::cell::Cell::new(0),
             whole: core::cell::Cell::new(false),
         }
     }
 
-    /// Count a read of `node` through the index ([`Self::count_reads`]), and a node reached for
-    /// the first time (past the furthest read before it, which a walk through the document does
-    /// at every step) toward [`Self::fresh`]: a run that reads nodes again and again reads far
-    /// more than it reaches (#8299).
+    /// Update the per-slice distinct-node watermarks for `node` and increment [`Self::fresh`] when
+    /// `node` expands its slice's range (#8337).
+    #[inline]
+    fn note_node(&self, node: usize) {
+        if let Some(tracker) = self.fresh_tracker.borrow_mut().as_mut() {
+            if tracker.note(node) {
+                self.fresh.set(self.fresh.get() + 1);
+            }
+        }
+    }
+
+    /// Count a read of `node` through the index ([`Self::count_reads`]), and update
+    /// [`Self::fresh`] if `node` expands its slice's watermark: a run that reads nodes again and
+    /// again reads far more than it reaches (#8299, #8337).
     #[inline]
     fn count_read(&self, node: usize) {
-        if node > self.furthest.get() {
-            self.furthest.set(node);
-            self.fresh.set(self.fresh.get() + 1);
+        if self.read_limit.get() == usize::MAX {
+            return;
         }
+        self.note_node(node);
         self.count_reads(1);
     }
 
@@ -16557,7 +16627,7 @@ impl<C: DocumentCursor, S: EvalSemantics> DocNodes for CursorDocument<C, S> {
             // no read share and keeps no memo of what it builds: the shipped route's reads.
             self.read_limit.set(usize::MAX);
             self.reads.set(0);
-            self.furthest.set(self.root.node_id());
+            *self.fresh_tracker.borrow_mut() = None;
             self.fresh.set(0);
             self.whole.set(false);
             self.lazy_only.set(true);
@@ -16568,13 +16638,23 @@ impl<C: DocumentCursor, S: EvalSemantics> DocNodes for CursorDocument<C, S> {
         let budget = self.nodes().unwrap_or(usize::MAX);
         // A yq-mode run never materializes the document (#7977 step 10): a node it would read as
         // its value gives the document back to the shipped route instead.
-        self.read_limit.set(if S::TAG == EvalTag::Jq {
+        let limit = if S::TAG == EvalTag::Jq {
             super::path_mode::read_limit(budget)
         } else {
             usize::MAX
-        });
+        };
+        self.read_limit.set(limit);
         self.reads.set(0);
-        self.furthest.set(self.root.node_id());
+        *self.fresh_tracker.borrow_mut() = if limit < usize::MAX {
+            let root_id = self.root.node_id();
+            let bp_span = self
+                .root
+                .subtree_end()
+                .map_or(0, |end| end.saturating_sub(root_id).saturating_add(1));
+            Some(FreshTracker::new(root_id, bp_span))
+        } else {
+            None
+        };
         self.fresh.set(0);
         self.whole.set(false);
         self.lazy_only
@@ -16740,12 +16820,11 @@ impl<C: DocumentCursor, S: EvalSemantics> CursorDocument<C, S> {
         };
         // A leaf may have materialized what the memo counts, so the memo is asked whatever the
         // reads come to.
-        if node > self.furthest.get() {
-            self.furthest.set(node);
-            self.fresh.set(self.fresh.get() + 1);
+        if self.read_limit.get() < usize::MAX {
+            self.note_node(node);
+            self.reads
+                .set(self.reads.get().saturating_add(1 + elements));
         }
-        self.reads
-            .set(self.reads.get().saturating_add(1 + elements));
         self.settle_memo();
         match flow {
             Flow::Exhausted => control,
@@ -17248,19 +17327,21 @@ fn embed_shared_nested_exact_depth_boundary_8345() {
 }
 
 /// A run reads its share of the document and switches only when it reads nodes again and again
-/// (#8299): reading `.users` of the root 16 times, a node it reached once, stays within
-/// [`super::path_mode::reads_per_node`], and the 17th passes it.
+/// (#8299, #8337): both [`super::path_mode::read_limit`] and [`super::path_mode::reads_per_node`]
+/// must be passed. On a 153-node document (share 9 < 16), reading `.users` 16 times stays on the
+/// index and the 17th switches; on a 3,003-node document (share 180 > 16), reading `.users` 180
+/// times stays on the index and the 181st switches.
 #[cfg(all(test, feature = "std"))]
 #[test]
 fn a_run_that_reads_one_node_again_and_again_switches_8299() {
-    let records: Vec<String> = (0..1000).map(|i| format!(r#"{{"id":{i}}}"#)).collect();
-    let text = format!(r#"{{"users":[{}]}}"#, records.join(","));
-    with_json_document(&text, |doc| {
+    let small_records: Vec<String> = (0..50).map(|i| format!(r#"{{"id":{i}}}"#)).collect();
+    let small_text = format!(r#"{{"users":[{}]}}"#, small_records.join(","));
+    with_json_document(&small_text, |doc| {
         doc.begin(false);
-        // 3,003 nodes: a share of 6 reads.
+        // 153 nodes: a 60‰ share of 9 reads (< reads_per_node = 16).
         assert_eq!(
             super::path_mode::read_limit(doc.nodes().expect("counted")),
-            6
+            9
         );
         let users = Expr::Field("users".into());
         for _ in 0..super::path_mode::reads_per_node() {
@@ -17269,17 +17350,44 @@ fn a_run_that_reads_one_node_again_and_again_switches_8299() {
                 Some(Ok(DocVal::Node(_)))
             ));
         }
-        assert!(!doc.whole(), "switched on reads of one node");
+        assert!(!doc.whole(), "switched within reads_per_node of one node");
         assert!(matches!(
             doc.single(&users, doc.root()),
             Some(Ok(DocVal::Node(_)))
         ));
-        assert!(doc.whole(), "one read past the reads of a node");
+        assert!(doc.whole(), "one read past reads_per_node");
+    });
+
+    let records: Vec<String> = (0..1000).map(|i| format!(r#"{{"id":{i}}}"#)).collect();
+    let text = format!(r#"{{"users":[{}]}}"#, records.join(","));
+    with_json_document(&text, |doc| {
+        doc.begin(false);
+        // 3,003 nodes: a 60‰ share of 180 reads (> reads_per_node = 16).
+        let limit = super::path_mode::read_limit(doc.nodes().expect("counted"));
+        assert_eq!(limit, 180);
+        let users = Expr::Field("users".into());
+        for _ in 0..limit {
+            assert!(matches!(
+                doc.single(&users, doc.root()),
+                Some(Ok(DocVal::Node(_)))
+            ));
+        }
+        assert!(!doc.whole(), "switched at or below read_limit");
+        assert!(matches!(
+            doc.single(&users, doc.root()),
+            Some(Ok(DocVal::Node(_)))
+        ));
+        assert!(doc.whole(), "one read past read_limit");
+        // A later read after switching exercises the settled `read_limit == usize::MAX` fast path.
+        assert!(matches!(
+            doc.single(&users, doc.root()),
+            Some(Ok(DocVal::Node(_)))
+        ));
     });
 }
 
 /// A walk that reads each node a few times and moves on never switches, whatever its share
-/// (#8299): 3,000 reads of 1,001 nodes (the share is 6) leave the document on the index.
+/// (#8299): 3,000 reads of 1,001 nodes (the share is 180) leave the document on the index.
 #[cfg(all(test, feature = "std"))]
 #[test]
 fn a_walk_through_the_nodes_stays_on_the_index_8299() {
@@ -17301,6 +17409,143 @@ fn a_walk_through_the_nodes_stays_on_the_index_8299() {
         }
         assert!(!doc.whole(), "switched on a walk");
     });
+}
+
+/// A fixed-work re-read cycle switches on a small document (where materialization is cheap) and
+/// stays lazy on a large document (where materialization costs more than the loop, #8337).
+#[cfg(all(test, feature = "std"))]
+#[test]
+fn a_reread_cycle_switches_on_small_doc_and_stays_lazy_on_large_doc_8337() {
+    for (record_count, expect_switch) in [(1_000usize, true), (10_000usize, false)] {
+        let records: Vec<String> = (0..record_count)
+            .map(|i| format!(r#"{{"id":{i}}}"#))
+            .collect();
+        let text = format!(r#"{{"users":[{}]}}"#, records.join(","));
+        let index = crate::json::JsonIndex::build(text.as_bytes());
+        let root = index.root(text.as_bytes());
+        let users_cursor = root
+            .first_child()
+            .and_then(|k| k.next_sibling())
+            .expect("users array");
+        let mut hot = Vec::new();
+        let mut cur = users_cursor.first_child();
+        while let Some(c) = cur {
+            if hot.len() == 20 {
+                break;
+            }
+            hot.push(c.node_id());
+            cur = c.next_sibling();
+        }
+        assert_eq!(hot.len(), 20);
+
+        let _slots = slot_memo::enter(root.document_token());
+        let doc = CursorDocument::<_, JqSemantics>::new(root);
+        doc.begin(false);
+        let id = Expr::Field("id".into());
+        // 25 passes over 20 distinct records = 500 reads (> 16 * 20 = 320).
+        // 3,003 nodes -> share 180 (< 500, switches); 30,003 nodes -> share 1,800 (>= 500, lazy).
+        for _ in 0..25 {
+            for &node in &hot {
+                assert!(doc.single(&id, node).is_some());
+            }
+        }
+        assert_eq!(
+            doc.whole(),
+            expect_switch,
+            "record_count={record_count}, expect_switch={expect_switch}"
+        );
+    }
+}
+
+/// Reading a field near the end of the document (e.g. `.meta`) before walking `.users[]` must not
+/// pin distinct-node tracking at EOF and falsely trigger the read-share switch (#8337).
+#[cfg(all(test, feature = "std"))]
+#[test]
+fn a_meta_first_walk_stays_on_the_index_8337() {
+    let records: Vec<String> = (0..3000).map(|i| format!(r#"{{"id":{i}}}"#)).collect();
+    let text = format!(
+        r#"{{"users":[{}],"meta":{{"version":1}}}}"#,
+        records.join(",")
+    );
+    with_json_document(&text, |doc| {
+        doc.begin(false);
+        // Touch `.meta` near EOF first (would pin a single `furthest` watermark).
+        assert!(matches!(
+            doc.single(&Expr::Field("meta".into()), doc.root()),
+            Some(Ok(DocVal::Node(_)))
+        ));
+        let users = match doc.single(&Expr::Field("users".into()), doc.root()) {
+            Some(Ok(DocVal::Node(n))) => n,
+            other => panic!("{other:?}"),
+        };
+        let type_of = Expr::Builtin(Builtin::Type);
+        let mut elem = doc.first_element(users);
+        while let Some(node) = elem {
+            for _ in 0..2 {
+                assert!(doc.single(&type_of, node).is_some());
+            }
+            elem = doc.next_element(users, node).expect("a gap");
+        }
+        assert!(!doc.whole(), "switched on a .meta-first walk");
+    });
+}
+
+/// Walking nodes in reverse order (from EOF toward root) must count each distinct node as fresh
+/// and stay on the index rather than tripping the read-share switch (#8337).
+#[cfg(all(test, feature = "std"))]
+#[test]
+fn a_reverse_walk_stays_on_the_index_8337() {
+    let records: Vec<String> = (0..3000).map(|i| format!(r#"{{"id":{i}}}"#)).collect();
+    let text = format!(r#"{{"users":[{}]}}"#, records.join(","));
+    let index = crate::json::JsonIndex::build(text.as_bytes());
+    let root = index.root(text.as_bytes());
+    let users_cursor = root
+        .first_child()
+        .and_then(|k| k.next_sibling())
+        .expect("users array");
+    let mut ids = Vec::new();
+    let mut cur = users_cursor.first_child();
+    while let Some(c) = cur {
+        ids.push(c.node_id());
+        cur = c.next_sibling();
+    }
+    assert_eq!(ids.len(), 3000);
+
+    let _slots = slot_memo::enter(root.document_token());
+    let doc = CursorDocument::<_, JqSemantics>::new(root);
+    doc.begin(false);
+    let id = Expr::Field("id".into());
+    let type_of = Expr::Builtin(Builtin::Type);
+    // 6,000 reads in reverse order (share is 540): must stay lazy.
+    for &node in ids.iter().rev() {
+        assert!(doc.single(&type_of, node).is_some());
+        assert!(doc.single(&id, node).is_some());
+    }
+    assert!(!doc.whole(), "switched on a reverse walk");
+}
+
+/// [`FreshTracker`] handles empty/tiny spans, root node 0, monotonic forward and reverse walks,
+/// and repeated reads inside established slice bounds (#8337).
+#[cfg(all(test, feature = "std"))]
+#[test]
+fn fresh_tracker_handles_edge_cases_8337() {
+    // Zero and unit spans never panic and track distinct vs repeated reads of root 0.
+    for span in [0, 1, 2, 64, 65, 100_000] {
+        let mut t = FreshTracker::new(0, span);
+        assert!(t.note(0), "first visit to root 0 (span={span})");
+        assert!(!t.note(0), "repeat visit to root 0 (span={span})");
+    }
+    // Forward, reverse, and inside-range reads within one slice (`span = 10_000` -> `shift = 8`,
+    // slice size 256; relative offsets 290..=390 all map to slice 1).
+    let mut t = FreshTracker::new(10, 10_000);
+    assert!(t.note(350));
+    assert!(t.note(400)); // > max
+    assert!(t.note(300)); // < min
+    assert!(!t.note(375)); // inside [300, 400]
+    assert!(!t.note(300)); // equal to min
+    assert!(!t.note(400)); // equal to max
+    assert!(t.note(usize::MAX)); // clamped safely to last slice
+    assert!(!t.note(usize::MAX));
 }
 
 /// Run `expr`, a program [`super::path_mode::route`] hands the path-mode route, over `cursor`'s
