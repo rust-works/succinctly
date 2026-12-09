@@ -895,8 +895,8 @@ struct Compiler<'c, 'e> {
     undo: bool,
     /// The slots the current function has used so far.
     nslots: u16,
-    /// `Var` nodes, by address, that are their binding's last read.
-    last: BTreeSet<usize>,
+    /// `Var` nodes, by address, that are their binding's last read, with that binding's local slot.
+    last: BTreeMap<usize, u16>,
     /// Nodes, by address, after which these local slots are dead.
     kills: BTreeMap<usize, Vec<u16>>,
     /// Whether last reads move ([`LastUse`]); off only in a test.
@@ -1328,7 +1328,7 @@ fn compile_pass<'e>(
         scope: Vec::new(),
         undo: false,
         nslots: 0,
-        last: BTreeSet::new(),
+        last: BTreeMap::new(),
         kills: BTreeMap::new(),
         moves,
         self_calls: Vec::new(),
@@ -3469,8 +3469,14 @@ impl<'e> Compiler<'_, 'e> {
         }
         match e {
             // A mode the machine's operator code does not follow (#7977 step 10): a call-free
-            // subtree is one leaf, run by the shipped evaluator in the mode.
-            _ if self.staged && self.staged_leaf(e)? => self.leaf_code(e, false)?,
+            // subtree is one leaf, run by the shipped evaluator in the mode. `LastUse` walks
+            // into pipes, operators and control forms inside it, so emit every death or last
+            // read in the subtree once the leaf has run (#8580).
+            _ if self.staged && self.staged_leaf(e)? => {
+                self.leaf_code(e, false)?;
+                self.kills_within(e);
+                return Ok(());
+            }
             Expr::Identity => {}
             Expr::Paren(inner) => self.expr(inner)?,
             Expr::TrackedVar(tracked) if self.shared => {
@@ -3643,9 +3649,11 @@ impl<'e> Compiler<'_, 'e> {
                 // `gen_index_opt`: only the get's own error is dropped.
                 Expr::IndexExpr { target, key } if constructs(e, self.rule()) => {
                     self.index_expr(target, key, true)?;
+                    self.kills_after(inner);
                 }
                 Expr::SliceExpr { target, start, end } if constructs(e, self.rule()) => {
                     self.slice_expr(target, start.as_deref(), end.as_deref(), true)?;
+                    self.kills_after(inner);
                 }
                 _ => self.try_(inner, None)?,
             },
@@ -3893,7 +3901,7 @@ impl<'e> Compiler<'_, 'e> {
                 if self.extensions && !self.code.funcs[self.cur as usize].prelude {
                     self.emit(Insn::OwnSlot(level, idx));
                 }
-                if level == 0 && self.last.contains(&(e as *const Expr as usize)) {
+                if level == 0 && self.last.contains_key(&(e as *const Expr as usize)) {
                     self.emit(Insn::LoadLast(level, idx));
                 } else {
                     self.emit(Insn::Load(level, idx));
@@ -4341,23 +4349,56 @@ impl<'e> Compiler<'_, 'e> {
         }
     }
 
-    /// [`Self::kills_after`] for `e` and every node inside it, after `e` ran as one leaf
-    /// (#8580): [`LastUse`] walks into a pipe's stages and an `Optional`'s operand, so it may have
-    /// put a variable's death on a node inside a leaf, which no `expr_here` reaches. Every read in
-    /// the leaf is done when it ends, and a leaf is call-free, so the only slots killed are those
-    /// of variables bound outside it.
-    fn kills_within(&mut self, e: &Expr) {
-        let mut nodes = Vec::new();
+    /// Whether `e` or any node inside it holds a last-use death ([`Self::kills`] or
+    /// [`Self::last`]) that [`Self::kills_within`] will emit once the leaf ends (#8580).
+    fn has_kills_within(&self, e: &Expr) -> bool {
         any_subexpr(e, &mut |n| {
-            nodes.push(n as *const Expr as usize);
-            false
-        });
-        for at in nodes {
-            if let Some(slots) = self.kills.get(&at) {
-                for s in slots.clone() {
-                    self.emit(Insn::Kill(s));
+            let at = n as *const Expr as usize;
+            self.kills.contains_key(&at) || self.last.contains_key(&at)
+        })
+    }
+
+    /// Prefix of `rest` before a stage that ignores the chain's output ([`is_input_free`]) once an
+    /// earlier stage in the chain already finished a variable's last read (#8580): fusing that
+    /// stage into the same leaf would hold the dead variable alive across it (e.g.
+    /// `sort_by(. + $x[0]) | .[0] | [range(3000000)] | length`).
+    fn kill_cut(&self, head: &Expr, rest: &[Expr]) -> usize {
+        let mut dead = self.has_kills_within(head);
+        for (i, stage) in rest.iter().enumerate() {
+            if dead && is_input_free(stage) {
+                return i;
+            }
+            dead |= self.has_kills_within(stage);
+        }
+        rest.len()
+    }
+
+    /// [`Self::kills_after`] for `e` and every node inside it, after `e` ran as one leaf
+    /// (#8580): [`LastUse`] walks into a pipe's stages, an `Optional`'s operand, and a staged
+    /// leaf's subtrees, so it may have put a variable's death (`kills`) or last bare read
+    /// (`last`) on a node inside a leaf, which no `expr_here` reaches. Every read in the leaf
+    /// is done when it ends, and a leaf is call-free, so the only slots killed are those of
+    /// variables bound outside it.
+    fn kills_within(&mut self, e: &Expr) {
+        let mut slots = Vec::new();
+        any_subexpr(e, &mut |n| {
+            let at = n as *const Expr as usize;
+            if let Some(dead) = self.kills.get(&at) {
+                for &s in dead {
+                    if !slots.contains(&s) {
+                        slots.push(s);
+                    }
                 }
             }
+            if let Some(&s) = self.last.get(&at) {
+                if !slots.contains(&s) {
+                    slots.push(s);
+                }
+            }
+            false
+        });
+        for s in slots {
+            self.emit(Insn::Kill(s));
         }
     }
 
@@ -4471,7 +4512,9 @@ impl<'e> Compiler<'_, 'e> {
         if live.excluded {
             return;
         }
-        self.last.extend(live.last);
+        for at in live.last {
+            self.last.insert(at, slot);
+        }
         for at in live.kills {
             self.kills.entry(at).or_default().push(slot);
         }
@@ -4515,6 +4558,10 @@ impl<'e> Compiler<'_, 'e> {
     /// ([`Self::kills_within`], #8580).
     fn chain_len(&self, head: &Expr, rest: &[Expr]) -> usize {
         if self.staged {
+            return 0;
+        }
+        let rest = &rest[..self.kill_cut(head, rest)];
+        if rest.is_empty() {
             return 0;
         }
         match head {
@@ -5111,7 +5158,7 @@ impl LastUse<'_> {
                 expr: source,
                 var,
                 body,
-            } => {
+            } if !is_bound_inside(var, body) => {
                 let rb = if var == self.name {
                     false
                 } else {

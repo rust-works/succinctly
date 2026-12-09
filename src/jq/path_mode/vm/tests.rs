@@ -9385,3 +9385,208 @@ fn move_to_capacity_preserves_elements_across_large_growths_8567() {
         assert_eq!(b[i], OwnedValue::Int(-(i as i64)));
     }
 }
+
+#[test]
+fn last_use_kills_survive_fused_and_staged_leaves_8580() {
+    const D: &str = "def d($n): if $n <= 0 then . else d($n - 1) end; ";
+    let main_kills = |code: &Code| {
+        let entry = code.funcs[code.main as usize].entry;
+        let end = code
+            .funcs
+            .iter()
+            .map(|f| f.entry)
+            .filter(|&e| e > entry)
+            .min()
+            .unwrap_or(code.insns.len());
+        code.insns[entry..end]
+            .iter()
+            .filter(|i| matches!(i, Insn::Kill(_)))
+            .count()
+    };
+    let jq_kills = |filter: &str| {
+        with_prelude(|prelude| {
+            let it = Interp::new(prelude);
+            let code = compile::compile(&it, &program(filter)).expect("compiles");
+            main_kills(&code)
+        })
+    };
+    let yq_kills_and_run = |filter: &str| {
+        let expr = yq_program(filter);
+        with_prelude(|prelude| {
+            let it = Interp::in_mode(prelude, EvalTag::Yq);
+            let code = compile::compile(&it, &expr)
+                .unwrap_or_else(|e| panic!("yq compiles `{filter}`: {e}"));
+            let kills = main_kills(&code);
+            let mut outputs = Vec::new();
+            let mut vm = Vm::new(&it, &code, SHIPPED);
+            vm.exec(OwnedValue::Null, &mut |v| {
+                outputs.push(v.to_json_jq_preserve());
+                true
+            })
+            .expect("yq runs");
+            (kills, outputs)
+        })
+    };
+
+    // 1. Staged leaves in yq mode (`self.staged && self.staged_leaf(e)?`):
+    //    `LastUse` walks into pipes, operators and control forms inside a call-free subtree, so
+    //    `kills_within` emits every death (`kills`) and last bare read (`last`) once the leaf has
+    //    run, deduplicating slots across branches.
+    const YD: &str = "def d($n): if $n <= 0 then . else d($n - 1) end; ";
+    for (body, want, expected_kills) in [
+        // Multi-stage pipe inside a staged leaf (`kills` on `map` + `last` on `$x` inside `$x[0]`).
+        (
+            "[1 | d(0)] | . as $x | (.[:1] | map(. + $x[0]) | length) | d(0)",
+            vec!["1"],
+            1,
+        ),
+        // Arithmetic staged leaf with `$x[0]` (`Pipe([Var("x"), Index(0)])` -> `self.last`).
+        ("[1 | d(0)] | . as $x | ($x[0] + 1) | d(0)", vec!["2"], 1),
+        // Bare `$x` inside a staged leaf (`self.last`).
+        (
+            "[1 | d(0)] | . as $x | (. | ($x | length)) | d(0)",
+            vec!["1"],
+            1,
+        ),
+        // Duplicate `self.kills` across `if` branches in one staged leaf: emit one `Kill`, not two.
+        (
+            "[1 | d(0)] | . as $x | (if . then map(. + $x[0]) else map(. + $x[0]) end) | d(0)",
+            vec!["[2]"],
+            1,
+        ),
+        // Duplicate `self.last` across `if` branches in one staged leaf: emit one `Kill`, not two.
+        (
+            "[1 | d(0)] | . as $x | (if . then $x else $x end) | d(0)",
+            vec!["[1]"],
+            1,
+        ),
+        // Variable still live after the staged leaf: not killed until the later read.
+        (
+            "[1 | d(0)] | . as $x | ($x[0] + 1) | (. + $x[0]) | d(0)",
+            vec!["3"],
+            1,
+        ),
+        // Sibling comma branch after a staged leaf: watermark protects `$x` while fork is live.
+        (
+            "[1 | d(0)] | . as $x | (($x[0] + 1), ($x[0] | d(0)))",
+            vec!["2", "1"],
+            2,
+        ),
+    ] {
+        let filter = format!("{YD}{body}");
+        let (kills, outputs) = yq_kills_and_run(&filter);
+        assert_eq!(outputs, want, "{filter}");
+        assert_eq!(kills, expected_kills, "{filter}");
+    }
+
+    // 2. Bare `$x` / `$x[0]` (`self.last`) inside jq `Optional` leaves and `chain_len` stages.
+    for (body, want, expected_kills) in [
+        ("($x[0])? | . + 1", ok(&["6"]), 1),
+        ("($x)? | length", ok(&["2"]), 1),
+        ("($x + [7])? | length", ok(&["3"]), 1),
+        // Duplicate `self.last` across `if` branches in an `Optional` leaf: emit one `Kill`.
+        ("(if . then $x else $x end)? | length", ok(&["2"]), 1),
+        // Duplicate `self.kills` across `if` branches in an `Optional` leaf: emit one `Kill`.
+        (
+            "(if . then (.[$x[0] - 5]) else (.[$x[0] - 5]) end)? | . + 1",
+            ok(&["2"]),
+            1,
+        ),
+        // `chain_len` stages (`reverse`, `sort_by`, `group_by`, `map` and `[...]` lazy chains)
+        // with both bare `$x` (`self.last`) and inner expressions (`self.kills`).
+        ("(reverse | ($x | length)) | . + 1", ok(&["3"]), 1),
+        ("(sort_by(.) | ($x | length)) | . + 1", ok(&["3"]), 1),
+        ("(group_by(.) | ($x | length)) | . + 1", ok(&["3"]), 1),
+        ("(map(.) | ($x | length)) | . + 1", ok(&["3"]), 1),
+        ("([.[]] | ($x | length)) | . + 1", ok(&["3"]), 1),
+        ("(sort_by(. + $x[0]) | .[0]) | . + 1", ok(&["2"]), 1),
+        ("(group_by(. + $x[0]) | length) | . + 1", ok(&["4"]), 1),
+        ("(reverse | map(. + $x[0]) | length) | . + 1", ok(&["4"]), 1),
+        // Live after `Optional` leaf or protected by sibling comma fork: `$x` stays intact.
+        ("($x[0])? | . + $x[1]", ok(&["11"]), 0),
+        ("(($x[0])?, $x[1])", ok(&["5", "6"]), 1),
+        (
+            "((reverse | ($x | length)), ($x | length))",
+            ok(&["2", "2"]),
+            1,
+        ),
+    ] {
+        let filter = format!("{D}[1,2,3] as $a | [5,6] as $x | $a | {body}");
+        assert_eq!(machine(&filter), want, "{filter}");
+        assert_eq!(jq_kills(&filter), expected_kills, "{filter}");
+    }
+
+    // 3. `Optional(IndexExpr)` and `Optional(SliceExpr)` compiled via `constructs` (`index_expr`
+    //    / `slice_expr`): `LastUse` puts the kill on `inner`, which does not go through
+    //    `expr_here`.
+    for (body, want, expected_kills) in [
+        ("$x[0 | d(0)]? | . + 1", ok(&["6"]), 1),
+        ("$x[0 | d(0)]? | . + $x[1]", ok(&["11"]), 0),
+        ("($x[0 | d(0)]?, $x[1])", ok(&["5", "6"]), 1),
+        ("1 as $n | $x[0:($n | d(0))]? | length", ok(&["1"]), 2),
+    ] {
+        let filter = format!("{D}[1,2,3] as $a | [5,6] as $x | $a | {body}");
+        assert_eq!(machine(&filter), want, "{filter}");
+        assert_eq!(jq_kills(&filter), expected_kills, "{filter}");
+    }
+
+    // 4. `inside(...)` (`Expr::As` with `is_bound_inside`): `LastUse` must treat it as opaque so
+    //    both the leaf form (`inside($x)`) and the non-leaf `_sp_inside` form
+    //    (`inside([$x[0 | d(0)]])`, whose argument compiles as a `Body::Lambda`) emit the `Kill`
+    //    in the outer frame rather than dropping it or emitting a wrong-frame `Kill` in the
+    //    lambda.
+    for (body, want, expected_kills) in [
+        ("[5] | inside($x)", ok(&["true"]), 1),
+        ("[5] | inside($x[0:1])", ok(&["true"]), 1),
+        ("[5] | inside([$x[0 | d(0)]])", ok(&["true"]), 1),
+        (
+            "([5] | inside([$x[0 | d(0)]]), $x[1])",
+            ok(&["true", "6"]),
+            1,
+        ),
+    ] {
+        let filter = format!("{D}[1,2,3] as $a | [5,6] as $x | $a | {body}");
+        assert_eq!(machine(&filter), want, "{filter}");
+        assert_eq!(jq_kills(&filter), expected_kills, "{filter}");
+    }
+
+    // 5. `kill_cut` in `chain_len`: once an earlier stage in a chain finishes a variable's last
+    //    read, stop before an input-free stage (`[range(3)]`) so `Kill` runs before the new
+    //    allocation instead of holding the dead variable inside one fused leaf.
+    for body in [
+        "sort_by(. + $x[0]) | .[0] | [range(3)] | length",
+        "sort_by(. + $x[0]) | [range(3)] | length",
+        "group_by(. + $x[0]) | .[0] | [range(3)] | length",
+        "reverse | ($x | length) | [range(3)] | length",
+        "map(. + $x[0]) | .[:1] | [range(3)] | length",
+        "[.[] + $x[0]] | .[0] | [range(3)] | length",
+    ] {
+        let filter = format!("{D}[1,2,3] as $a | [5,6] as $x | $a | {body}");
+        assert_eq!(machine(&filter), ok(&["3"]), "{filter}");
+        with_prelude(|prelude| {
+            let it = Interp::new(prelude);
+            let code = compile::compile(&it, &program(&filter)).expect("compiles");
+            let entry = code.funcs[code.main as usize].entry;
+            let end = code
+                .funcs
+                .iter()
+                .map(|f| f.entry)
+                .filter(|&e| e > entry)
+                .min()
+                .unwrap_or(code.insns.len());
+            let body_insns = &code.insns[entry..end];
+            let kill_pos = body_insns
+                .iter()
+                .position(|i| matches!(i, Insn::Kill(_)))
+                .unwrap_or_else(|| panic!("expected Kill in {filter}"));
+            let last_leaf_pos = body_insns
+                .iter()
+                .rposition(|i| matches!(i, Insn::Leaf(_)))
+                .unwrap_or_else(|| panic!("expected trailing Leaf in {filter}"));
+            assert!(
+                kill_pos < last_leaf_pos,
+                "Kill ({kill_pos}) must precede trailing allocation Leaf ({last_leaf_pos}) in {filter}"
+            );
+        });
+    }
+}
