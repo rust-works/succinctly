@@ -193,7 +193,9 @@ fn a_comment_ending_in_a_semicolon_is_no_owner_in_a_script_8444() -> Result<()> 
 fn jq_only_constructs_keep_jqs_first_under_jq_extensions_8444() -> Result<()> {
     let args = ["-o=json", "-I=0", "--jq-extensions", "--"];
     for (filter, want) in [
-        ("reduce .[] as $x (null; first)", "null\n"),
+        // `first` on a `null` is empty in yq mode whatever the construct around it (#8464: the
+        // mode decides), where jq's `null | first` is `null`.
+        ("reduce .[] as $x (null; first)", ""),
         ("foreach .[] as $x (0; $x; first)", "1\n3\n"),
         ("[limit(1; first)]", "[[1,2]]\n"),
         (".[] | try first", "1\n3\n"),
