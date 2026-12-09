@@ -1112,14 +1112,25 @@ mod tests {
             ("[[1,2],[3,4]]", "[[1,3],[2,4]]"),
             ("[[1],[2,3],[]]", "[[1,2,null],[null,3,null]]"),
             ("[null,[1,2],null]", "[[null,1,null],[null,2,null]]"),
-            (" [ [ 1.000 , 1e1000 ] ,\n [ \"a\\u00e9\" , {\"k\":[1]} ] ] ", "[[1.000,\"aé\"],[1e1000,{\"k\":[1]}]]"),
+            (
+                " [ [ 1.000 , 1e1000 ] ,\n [ \"a\\u00e9\" , {\"k\":[1]} ] ] ",
+                "[[1.000,\"aé\"],[1e1000,{\"k\":[1]}]]",
+            ),
         ] {
             let (value, nodes) = transpose_plain_at(text.as_bytes(), text.find('[').unwrap())
                 .unwrap_or_else(|| panic!("declined {text:?}"));
             assert_eq!(value, transpose_slow(text).unwrap(), "{text:?}");
-            assert_eq!(value.to_json(), parse_plain(want).unwrap().to_json(), "{text:?}");
+            assert_eq!(
+                value.to_json(),
+                parse_plain(want).unwrap().to_json(),
+                "{text:?}"
+            );
             let start = text.find('[').unwrap();
-            assert_eq!(nodes, parse_plain_at(text.as_bytes(), start).unwrap().1, "{text:?}");
+            assert_eq!(
+                nodes,
+                parse_plain_at(text.as_bytes(), start).unwrap().1,
+                "{text:?}"
+            );
         }
         let ragged = format!("[{}[{}]]", "[],".repeat(2000), vec!["1"; 2000].join(","));
         for bad in [
@@ -1141,7 +1152,10 @@ mod tests {
             "[[1]",
             ragged.as_str(),
         ] {
-            assert!(transpose_plain_at(bad.as_bytes(), 0).is_none(), "accepted {bad:?}");
+            assert!(
+                transpose_plain_at(bad.as_bytes(), 0).is_none(),
+                "accepted {bad:?}"
+            );
         }
         assert!(transpose_plain_at(b"[[\"a\xff\"]]", 0).is_none());
     }
@@ -1158,8 +1172,22 @@ mod tests {
             state
         };
         let cells = [
-            "1", "-0", "2.50", "1e999", "null", "true", "\"s\"", "\"\\ud83d\\ude00\"", "[1,[2]]",
-            r#"{"a":1,"b":[null]}"#, r#"{"a":2,"b":[]}"#, "{}", "[]", "007", "nan", r#"{"a":1,"a":2}"#,
+            "1",
+            "-0",
+            "2.50",
+            "1e999",
+            "null",
+            "true",
+            "\"s\"",
+            "\"\\ud83d\\ude00\"",
+            "[1,[2]]",
+            r#"{"a":1,"b":[null]}"#,
+            r#"{"a":2,"b":[]}"#,
+            "{}",
+            "[]",
+            "007",
+            "nan",
+            r#"{"a":1,"a":2}"#,
         ];
         let (mut answered, mut plain) = (0, 0);
         for _ in 0..5_000 {
@@ -1191,10 +1219,17 @@ mod tests {
             if let Some((value, nodes)) = fast {
                 answered += 1;
                 assert_eq!(Ok(value), transpose_slow(&text).map_err(|_| ()), "{text:?}");
-                assert_eq!(nodes, parse_plain_at(text.as_bytes(), 0).unwrap().1, "{text:?}");
+                assert_eq!(
+                    nodes,
+                    parse_plain_at(text.as_bytes(), 0).unwrap().1,
+                    "{text:?}"
+                );
             }
         }
-        assert!(answered > 1_000 && answered <= plain, "answered {answered} of {plain} plain");
+        assert!(
+            answered > 1_000 && answered <= plain,
+            "answered {answered} of {plain} plain"
+        );
     }
 
     /// #6614: a record tree of 40 nodes nested in a chain is 80 levels (an object and its array

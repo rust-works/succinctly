@@ -119010,7 +119010,8 @@ const TRANSPOSE_RAGGED_FACTOR: usize = 16;
 /// it and the plain-text read (`json_fast::transpose_plain_at`, #8362) apply.
 pub(crate) fn transpose_size_allowed(width: usize, rows: usize, held: usize) -> bool {
     width.saturating_mul(rows)
-        <= TRANSPOSE_FREE_CELLS.max(TRANSPOSE_RAGGED_FACTOR.saturating_mul(held.saturating_add(rows)))
+        <= TRANSPOSE_FREE_CELLS
+            .max(TRANSPOSE_RAGGED_FACTOR.saturating_mul(held.saturating_add(rows)))
 }
 
 /// `transpose` of an already-materialized value (#3950), see
