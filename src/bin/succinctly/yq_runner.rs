@@ -5561,6 +5561,11 @@ fn array_sources(
         if survivors.len() == r_items.len() {
             return survivors.into_iter().map(Some).collect();
         }
+        // Nothing survived, so every element now here was made after the `del`s (`del(.a[0],
+        // .a[1]) | .a[0] = 9`, #8601): none has a pristine counterpart to inherit a comment from.
+        if survivors.is_empty() {
+            return vec![None; r_items.len()];
+        }
     }
 
     (0..r_items.len()).map(Some).collect()
