@@ -216,27 +216,37 @@ mod backend_jiff {
         })
     }
 
+    /// Go's `platformZoneSources` on Unix, searched in this order for a `TZ` that is not a path.
+    const GO_ZONE_DIRS: [&str; 4] = [
+        "/usr/share/zoneinfo",
+        "/usr/share/lib/zoneinfo",
+        "/usr/lib/locale/TZ",
+        "/etc/zoneinfo",
+    ];
+
     /// Go's `time.Local` (#7618), read once per process as [`system`] is.
     fn go_system() -> &'static TimeZone {
         static ZONE: OnceLock<TimeZone> = OnceLock::new();
         ZONE.get_or_init(|| match std::env::var_os("TZ") {
             None => TimeZone::system(),
-            Some(tz) => from_go_tz(&tz, std::ffi::OsStr::new("/usr/share/zoneinfo")),
+            Some(tz) => from_go_tz(&tz, &GO_ZONE_DIRS.map(std::ffi::OsStr::new)),
         })
     }
 
     /// The zone Go's `initLocal` makes of a `TZ` that is set (#7618): one leading `:` is dropped,
-    /// then an empty value and `UTC` are UTC, and anything else is the TZif file [`zone_file`]
-    /// opens, else UTC. Unlike libc ([`from_tz`]), Go reads no POSIX string, so `JST-9` and
+    /// then an empty value and `UTC` are UTC, and anything else is the first TZif file
+    /// [`zone_file`] opens under `dirs`, else UTC. Unlike libc ([`from_tz`]), Go reads no POSIX string, so `JST-9` and
     /// `EST5EDT4` are UTC, and it does not read `TZDIR`.
-    fn from_go_tz(tz: &std::ffi::OsStr, dir: &std::ffi::OsStr) -> TimeZone {
+    fn from_go_tz(tz: &std::ffi::OsStr, dirs: &[&std::ffi::OsStr]) -> TimeZone {
         use std::os::unix::ffi::OsStrExt;
         let bytes = tz.as_bytes();
         let name = std::ffi::OsStr::from_bytes(bytes.strip_prefix(b":").unwrap_or(bytes));
         if name.is_empty() || name == "UTC" {
             return TimeZone::UTC;
         }
-        zone_file(name, dir).unwrap_or(TimeZone::UTC)
+        dirs.iter()
+            .find_map(|dir| zone_file(name, dir))
+            .unwrap_or(TimeZone::UTC)
     }
 
     pub(super) fn go_local_at(utc_secs: i64) -> LocalZone {
@@ -845,9 +855,11 @@ mod backend_jiff {
             std::fs::write(dir.path().join("XYZ+3"), &tokyo).expect("written");
             // `UTC` is UTC before any file of that name is looked for.
             std::fs::write(dir.path().join("UTC"), &tokyo).expect("written");
-            let root = dir.path().as_os_str();
+            // The zones are found in the second directory, past one that has none.
+            let empty = tempfile::tempdir().expect("tempdir");
+            let dirs = [empty.path().as_os_str(), dir.path().as_os_str()];
             let at = |tz: &str| {
-                let zone = zone_in(&from_go_tz(OsStr::new(tz), root), 1_700_000_000);
+                let zone = zone_in(&from_go_tz(OsStr::new(tz), &dirs), 1_700_000_000);
                 (zone.offset_secs, zone.name)
             };
             let jst = (9 * 3600, "JST".to_string());
