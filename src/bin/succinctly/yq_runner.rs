@@ -9449,9 +9449,10 @@ fn resolve_metadata_write_targets_in<W: AsRef<[u64]> + Clone>(
             }
         },
         write => {
-            let decline_empty = wrapped && !is_del(write);
+            let deleting = is_del(write);
+            let decline_empty = wrapped && !deleting;
             retarget_write(write, &mut |target| {
-                cursor_metadata_target(cursor, target, defs, decline_empty)
+                cursor_metadata_target(cursor, target, defs, decline_empty, deleting)
             })
         }
     }
@@ -9479,12 +9480,19 @@ fn resolve_metadata_write_targets_in<W: AsRef<[u64]> + Clone>(
 /// A target whose paths cannot be resolved (an error, or a key that is not a string or an
 /// integer) refuses too: run as written, its selection would keep nodes yq leaves.
 ///
+/// A key that is not there has no node, and so an empty `path`, which as a target is the root:
+/// `(select(line == 1) | .hit) = 1` replaced the document with `1` (#8621). Where there is such an
+/// answer, the document is asked for the navigation as far as its last selection and the keys and
+/// indexes after it are appended. Where that cannot be done, a `del()` skips the missing answers and
+/// a write refuses; over merge keys both refuse.
+///
 /// `defs` are the definitions the write is below, outermost first: the query runs inside them.
 fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
     cursor: YamlCursor<'_, W>,
     target: &Expr,
     defs: &[&Expr],
     decline_empty: bool,
+    deleting: bool,
 ) -> Option<Expr> {
     fn flatten<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
         match strip_parens(expr) {
@@ -9500,7 +9508,8 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
         let members = members
             .iter()
             .map(|member| {
-                let resolved = cursor_metadata_target(cursor, member, defs, decline_empty);
+                let resolved =
+                    cursor_metadata_target(cursor, member, defs, decline_empty, deleting);
                 changed |= resolved.is_some();
                 resolved.unwrap_or_else(|| member.clone())
             })
@@ -9630,42 +9639,106 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
     if !navigates_and_filters_only(&navigation_expr) {
         return refusal("a target that selects by node metadata must navigate and filter only");
     }
-    let query = Expr::Pipe(vec![navigation_expr, Expr::Builtin(Builtin::PathNoArg)].into());
-    // Inside the definitions the write is below, each a copy of its `def` around the query.
-    let query = defs.iter().rev().fold(query, |query, def| {
-        let mut def = (*def).clone();
-        if let Expr::FuncDef { then, bound, .. } = &mut def {
-            **then = query;
-            *bound = succinctly::jq::FuncDefBound::default();
-        } // patchcov: coverage tolerate-line reason="unreachable: resolve_metadata_write_targets_in pushes only FuncDef nodes into defs"
-        def
-    });
-    let mut scratch = ErrorSink::default();
-    let results = evaluate_yaml_cursor_core(
-        cursor,
-        &query,
-        &mut scratch,
-        false,
-        false,
-        false,
-        CoreRoute::inner(None),
-    );
-    // A selection the cursor cannot finish (`select(style == "" or (. - 1) > 0)` over a string, an
-    // error in yq too) is not run as written instead: the owned value would answer its metadata
-    // reads with their defaults and keep nodes yq leaves, which a write then overwrites.
+    // The `path` of each output of `stages`, as the literal navigation to it. A selection the cursor
+    // cannot finish (`select(style == "" or (. - 1) > 0)` over a string, an error in yq too) is not
+    // run as written instead: the owned value would answer its metadata reads with their defaults
+    // and keep nodes yq leaves, which a write then overwrites.
+    let paths_of = |stages: &[&Expr]| -> Option<Vec<Expr>> {
+        let selection = Expr::pipe(stages.iter().map(|stage| (*stage).clone()).collect());
+        let query = Expr::Pipe(vec![selection, Expr::Builtin(Builtin::PathNoArg)].into());
+        // Inside the definitions the write is below, each a copy of its `def` around the query.
+        let query = defs.iter().rev().fold(query, |query, def| {
+            let mut def = (*def).clone();
+            if let Expr::FuncDef { then, bound, .. } = &mut def {
+                **then = query;
+                *bound = succinctly::jq::FuncDefBound::default();
+            } // patchcov: coverage tolerate-line reason="unreachable: resolve_metadata_write_targets_in pushes only FuncDef nodes into defs"
+            def
+        });
+        let mut scratch = ErrorSink::default();
+        let results = evaluate_yaml_cursor_core(
+            cursor,
+            &query,
+            &mut scratch,
+            false,
+            false,
+            false,
+            CoreRoute::inner(None),
+        )
+        .ok()?;
+        if scratch.hit() {
+            return None;
+        }
+        results
+            .iter()
+            .map(|(path, _)| navigation_for(path))
+            .collect()
+    };
     let unresolved = "the selection could not be resolved on the document";
-    let Ok(results) = results else {
+    let Some(mut results) = paths_of(navigation) else {
         return refusal(unresolved);
     };
-    if scratch.hit() {
-        return refusal(unresolved);
+    // A key that is not there has no node, and so an empty `path`, which as a target is the root
+    // (#8621). Whether an empty path among `found`, the paths of `stages`, is such a missing node:
+    // one from stages that step down is. A comma can mix those with stages that answer the root
+    // (`(., .x)`), so the ways through the commas that answer the root are asked on their own,
+    // and any empty path past what they account for is a missing node.
+    let has_missing = |stages: &[&Expr], found: &[Expr]| {
+        let roots = |found: &[Expr]| {
+            found
+                .iter()
+                .filter(|at| matches!(at, Expr::Identity))
+                .count()
+        };
+        let answers_root = |stages: &[&Expr]| stages.iter().all(|stage| may_answer_root(stage));
+        if roots(found) == 0 || answers_root(stages) {
+            return false;
+        }
+        comma_alternatives(stages).map_or(true, |ways| {
+            let accounted: usize = ways
+                .iter()
+                .filter(|way| answers_root(way))
+                .map(|way| paths_of(way).map_or(0, |found| roots(&found)))
+                .sum();
+            roots(found) > accounted
+        })
+    };
+    let mut appended: &[&Expr] = &[];
+    if has_missing(navigation, &results) {
+        // Ask for the paths of the selection alone, and append the keys and indexes after the
+        // last selection as written. `None` where those paths are not known.
+        let split = navigation
+            .iter()
+            .rposition(|stage| !is_key_or_index(stage))
+            .map_or(0, |at| at + 1);
+        let (selection, plain_steps) = navigation.split_at(split);
+        // `..` and `.[]` report a wrong path for the value of a merge key.
+        let over_merge_keys = selection.iter().any(|stage| {
+            jq::walk::any_subexpr(stage, &mut |e| {
+                matches!(
+                    e,
+                    Expr::Iterate | Expr::RecursiveDescent | Expr::RecursiveDescentWithKeys
+                )
+            })
+        }) && succinctly::yaml::may_hold_merge_keys(cursor);
+        let selected = (filters && !plain_steps.is_empty() && !over_merge_keys)
+            .then(|| paths_of(selection))
+            .flatten()
+            .filter(|selected| !has_missing(selection, selected));
+        match selected {
+            Some(selected) => {
+                results = selected;
+                appended = plain_steps;
+            }
+            None if deleting && !over_merge_keys => {
+                results.retain(|at| !matches!(at, Expr::Identity));
+            }
+            None => return refusal("a target that selects a missing node by node metadata"),
+        }
     }
     let mut matched = Vec::with_capacity(results.len());
-    for (path, _) in &results {
-        let Some(at) = navigation_for(path) else {
-            return refusal(unresolved);
-        };
-        let at_root = matches!(at, Expr::Identity);
+    for at in results {
+        let at_root = matches!(at, Expr::Identity) && appended.is_empty();
         // The root has no key, and a reader's answer at the root has none either: a tail with
         // `key` answers nothing there.
         if at_root
@@ -9675,10 +9748,11 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
         {
             continue;
         }
-        let mut member: Vec<Expr> = Vec::with_capacity(tail.len() + 1);
-        if !at_root || tail.is_empty() {
+        let mut member: Vec<Expr> = Vec::with_capacity(appended.len() + tail.len() + 1);
+        if !matches!(at, Expr::Identity) || (at_root && tail.is_empty()) {
             member.push(at);
         }
+        member.extend(appended.iter().map(|stage| (*stage).clone()));
         member.extend(tail.iter().map(|stage| (*stage).clone()));
         matched.push(Expr::pipe(member));
     }
@@ -9695,6 +9769,54 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
         1 => matched.remove(0),
         _ => Expr::Paren(Box::new(Expr::Comma(matched))),
     })
+}
+
+/// The ways through the commas of `stages`, each a plain run of stages: `. | (.a, .b)` is
+/// `. | .a` and `. | .b`. `None` past a few dozen.
+fn comma_alternatives<'e>(stages: &[&'e Expr]) -> Option<Vec<Vec<&'e Expr>>> {
+    const MOST: usize = 32;
+    let mut ways: Vec<Vec<&Expr>> = vec![Vec::new()];
+    for stage in stages {
+        let next: Vec<Vec<&Expr>> = match strip_parens(stage) {
+            Expr::Comma(items) => {
+                let mut next = Vec::new();
+                for item in items {
+                    next.extend(comma_alternatives(&[item])?);
+                }
+                next
+            }
+            Expr::Pipe(inner) => comma_alternatives(&inner.iter().collect::<Vec<_>>())?,
+            _ => vec![vec![*stage]],
+        };
+        if ways.len().checked_mul(next.len())? > MOST {
+            return None;
+        }
+        ways = ways
+            .iter()
+            .flat_map(|way| next.iter().map(move |rest| [&way[..], &rest[..]].concat()))
+            .collect();
+    }
+    Some(ways)
+}
+
+/// Whether `stage` is one key or index step, `?` included.
+fn is_key_or_index(stage: &Expr) -> bool {
+    match strip_parens(stage) {
+        Expr::Field(_) | Expr::Index { .. } => true,
+        Expr::Optional(inner) => is_key_or_index(inner),
+        _ => false,
+    }
+}
+
+/// Whether every output of a stage of a [`navigates_and_filters_only`] target can be the node it
+/// is given.
+fn may_answer_root(stage: &Expr) -> bool {
+    match strip_parens(stage) {
+        Expr::Identity | Expr::RecursiveDescent | Expr::Builtin(Builtin::Select(_)) => true,
+        Expr::Pipe(stages) => stages.iter().all(may_answer_root),
+        Expr::Comma(items) => items.iter().all(may_answer_root),
+        _ => false,
+    }
 }
 
 /// Whether `write` is a `del()`.
