@@ -209,6 +209,16 @@ fn moved_past_front_doors<S: EvalSemantics>(
         OwnedStep::Handled(Err(error)) => return Flow::Escaped(Control::Error(error)),
         OwnedStep::Declined(input) => input,
     };
+    let input = match step_owned_transpose_pipe::<S>(core::slice::from_ref(expr), input, optional) {
+        TransposePipeStep::Declined(input) => input,
+        TransposePipeStep::Finished(flow) => return flow,
+        TransposePipeStep::Stepped { value, remaining } => {
+            if remaining.is_empty() {
+                return emit_one(value, sink);
+            }
+            return RestPipe::new(remaining).run_moved::<S>(value, optional, checked, sink);
+        }
+    };
     let input = if door_shape(expr) && door_open::<S>(expr, checked) {
         match door::<S>(expr, input, optional, sink) {
             Ok(flow) => return flow,
@@ -1088,6 +1098,31 @@ pub(super) mod tests {
                 "{program}: the closed door re-indexed {bridged_reindexes} times"
             );
             assert!(reindexes <= 4, "{program}: {reindexes} re-indexes over {steps} steps");
+        }
+    }
+
+    /// #8569: `moved_past_front_doors` consumes a uniquely owned call result directly into
+    /// `transpose_into_owned` (bare, followed by more stages, `transpose?`, and error) instead of
+    /// borrowing and re-indexing it.
+    #[test]
+    fn owned_call_pipe_moves_into_transpose_8569() {
+        // `f` builds a fresh (uniquely owned) array so `call_pipe` hands it by move to
+        // `RestPipe::run_moved` -> `moved_past_front_doors` -> `step_owned_transpose_pipe`.
+        for (program, want_moves) in [
+            ("def f: [[1,2],[3,4]]; f | transpose", 1),
+            ("def f: [[1,2],[3,4]]; f | (transpose | length)", 1),
+            ("def f: [1]; f | transpose?", 0),
+            ("def f: [1]; f | transpose", 0),
+        ] {
+            let bridged = run(program, &OwnedValue::Null, false);
+            let moves_before = transpose_move_count::get();
+            let reindexes_before = crate::jq::value::reindex_count::get();
+            let answered = run(program, &OwnedValue::Null, true);
+            let moves = transpose_move_count::get() - moves_before;
+            let reindexes = crate::jq::value::reindex_count::get() - reindexes_before;
+            assert_eq!(answered, bridged, "{program}");
+            assert_eq!(moves, want_moves, "{program}: moves={moves}");
+            assert_eq!(reindexes, 0, "{program}: reindexes={reindexes}");
         }
     }
 }

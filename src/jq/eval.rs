@@ -13769,9 +13769,29 @@ fn eval_each_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 // (#820: an eager fallback here silently drained inputs a
                 // downstream sink never asked for).
                 Item::Owned(v) => {
-                    rest_pipe.run_owned::<S>(&v, optional, Reentry::REBUILT, &mut |o| {
-                        sink(Item::Owned(o))
-                    })
+                    match step_owned_transpose_pipe::<S>(rest_pipe.stages(), v, optional) {
+                        TransposePipeStep::Declined(v) => {
+                            rest_pipe.run_owned::<S>(&v, optional, Reentry::REBUILT, &mut |o| {
+                                sink(Item::Owned(o))
+                            })
+                        }
+                        TransposePipeStep::Finished(flow) => flow,
+                        TransposePipeStep::Stepped { value, remaining } => {
+                            if remaining.is_empty() {
+                                match sink(Item::Owned(value)) {
+                                    Demand::Continue => Flow::Exhausted,
+                                    Demand::Stop => Flow::Stopped { pending: None },
+                                }
+                            } else {
+                                RestPipe::new(remaining).run_owned::<S>(
+                                    &value,
+                                    optional,
+                                    Reentry::REBUILT,
+                                    &mut |o| sink(Item::Owned(o)),
+                                )
+                            }
+                        }
+                    }
                 }
             };
             match flow {
@@ -19318,6 +19338,11 @@ pub(crate) fn try_eval_owned_step<S: EvalSemantics>(expr: &Expr, state: OwnedVal
             other => return OwnedStep::Declined(other),
         }
     }
+    if !super::eval_generic::embed_table_active()
+        && matches!(unwrap_paren(expr), Expr::Builtin(Builtin::Transpose))
+    {
+        return OwnedStep::Handled(transpose_into_owned::<S>(state));
+    }
     match eval_owned_reindex_free::<S>(expr, &state) {
         Some(result) => OwnedStep::Handled(result),
         None => OwnedStep::Declined(state),
@@ -19800,10 +19825,19 @@ pub(crate) fn eval_owned_reindex_free<S: EvalSemantics>(
         Expr::Paren(inner) => eval_owned_reindex_free::<S>(inner, input),
         Expr::Pipe(stages) if !stages.is_empty() && stages.iter().all(owned_step_shape) => {
             let mut current = input.clone();
-            for stage in stages {
-                current = match eval_owned_reindex_free::<S>(stage, &current)? {
-                    Ok(value) => value,
-                    Err(error) => return Some(Err(error)),
+            for (idx, stage) in stages.iter().enumerate() {
+                current = if idx > 0
+                    && matches!(unwrap_paren(stage), Expr::Builtin(Builtin::Transpose))
+                {
+                    match transpose_into_owned::<S>(current) {
+                        Ok(value) => value,
+                        Err(error) => return Some(Err(error)),
+                    }
+                } else {
+                    match eval_owned_reindex_free::<S>(stage, &current)? {
+                        Ok(value) => value,
+                        Err(error) => return Some(Err(error)),
+                    }
                 };
             }
             Some(Ok(current))
@@ -93551,12 +93585,80 @@ fn try_reduce_step_alternatives<S: EvalSemantics>(
     patterns: &[Pattern],
     all_var_names: &[String],
     update: FoldOperand<'_>,
-    input_val: &OwnedValue,
+    input_val: OwnedValue,
     acc_input: OwnedValue,
     optional: bool,
     mark_loop_vars: LoopVarSplice,
     budget: &mut FoldBudget<'_>,
 ) -> (OwnedValue, Option<Control>) {
+    // #8569: when a single plain-variable `reduce` runs `$x | transpose...` and `$x` is never
+    // read again in the rest of UPDATE, consume `input_val` by move directly instead of cloning it
+    // into `bindings` and `substitute_fold_step`'s `TrackedVar` (which pinned strong > 1 and
+    // forced `transpose_into_owned` to fall back to cell-by-cell cloning).
+    if let [Pattern::Var(var_name)] = patterns {
+        if !update.inert
+            && mark_loop_vars != LoopVarSplice::Path
+            && !super::eval_generic::embed_table_active()
+        {
+            let (update_expr, _) = update.against::<S>(&acc_input);
+            if let Expr::Pipe(stages) = unwrap_paren(update_expr) {
+                if let [first, rest @ ..] = skip_identity_stages(stages) {
+                    if matches!(unwrap_paren(first), Expr::Var(v) if v == var_name)
+                        && peel_transpose_head(rest).is_some()
+                        && !rest
+                            .iter()
+                            .any(|stage| mentions_any_name(stage, all_var_names))
+                    {
+                        if let Some(control) = budget.charge_step("reduce") {
+                            return (acc_input, Some(control));
+                        }
+                        // Old accumulator is unread by `$x | REST`; release it before allocating
+                        // the transposed columns.
+                        drop(acc_input);
+                        return match step_owned_transpose_pipe::<S>(rest, input_val, optional) {
+                            TransposePipeStep::Stepped {
+                                value,
+                                remaining: [],
+                            } => (value, None),
+                            TransposePipeStep::Stepped { value, remaining } => {
+                                let mut last_val: Option<OwnedValue> = None;
+                                let flow = RestPipe::new(remaining).run_owned::<S>(
+                                    &value,
+                                    optional,
+                                    Reentry::REBUILT,
+                                    &mut |v| {
+                                        last_val = Some(v);
+                                        Demand::Continue
+                                    },
+                                );
+                                let state = last_val.unwrap_or(OwnedValue::Null);
+                                match flow {
+                                    Flow::Exhausted => (state, None),
+                                    // patchcov: coverage tolerate-line reason="unreachable: sink above always returns Demand::Continue"
+                                    Flow::Stopped { .. } => unreachable!(
+                                        "on_update above always answers Demand::Continue"
+                                    ),
+                                    Flow::Escaped(control) => (state, Some(control)),
+                                }
+                            }
+                            TransposePipeStep::Finished(Flow::Exhausted) => {
+                                (OwnedValue::Null, None)
+                            }
+                            TransposePipeStep::Finished(Flow::Escaped(control)) => {
+                                (OwnedValue::Null, Some(control))
+                            }
+                            // patchcov: coverage tolerate-line reason="unreachable: peel_transpose_head matched rest above and step_owned_transpose_pipe never returns Stopped"
+                            TransposePipeStep::Declined(_)
+                            | TransposePipeStep::Finished(Flow::Stopped { .. }) => {
+                                unreachable!("peel_transpose_head matched rest above")
+                            }
+                        };
+                    }
+                }
+            }
+        }
+    }
+    let input_val = &input_val;
     let last_idx = patterns.len() - 1;
     let invert_dedup = patterns.len() > 1;
     let mut state = acc_input;
@@ -101130,7 +101232,7 @@ pub(crate) fn reduce_forks<S: EvalSemantics>(
                 patterns,
                 all_var_names,
                 update,
-                &input_val,
+                input_val,
                 step_acc,
                 optional,
                 mark,
@@ -119508,60 +119610,225 @@ pub(crate) fn transpose_owned<S: EvalSemantics>(
     Ok(OwnedValue::array_from(columns))
 }
 
-/// [`transpose_owned`] taking ownership of `input` (#8362): when the outer
-/// array (and each inner row) is uniquely owned, moves cells straight into the
-/// output columns and drops each row vector as it goes instead of deep-cloning
-/// every element while keeping the whole input alive.
+/// How many times [`transpose_into_owned`] took its uniquely-owned move path on this thread
+/// (#8569), so tests can pin that owned routes move rows instead of falling back to
+/// [`transpose_owned`]'s cell-cloning path.
+#[cfg(test)]
+pub(crate) mod transpose_move_count {
+    use core::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn bump() {
+        COUNT.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(crate) fn get() -> usize {
+        COUNT.with(Cell::get)
+    }
+}
+
+/// Outcome of [`step_owned_transpose_pipe`] (#8569).
+pub(crate) enum TransposePipeStep<'a> {
+    /// `stages` does not begin with `transpose` (or its tail reads path context); input returned
+    /// untouched.
+    Declined(OwnedValue),
+    /// One or more leading `transpose`/`transpose?` stages ran by consuming the owned input;
+    /// `remaining` (already stripped of leading `.` identity stages) is what remains to run on
+    /// `value`.
+    Stepped {
+        value: OwnedValue,
+        remaining: &'a [Expr],
+    },
+    /// A `transpose` stage failed (or was suppressed by `?`).
+    Finished(Flow),
+}
+
+/// If `stages` (after skipping leading `.` identity stages and unwrapping a single parenthesized
+/// pipe) begins with `transpose` or `transpose?` and no remaining stage reads path context,
+/// returns `(is_optional_head, remaining_stages)` (#8569).
+pub(crate) fn peel_transpose_head(mut stages: &[Expr]) -> Option<(bool, &[Expr])> {
+    loop {
+        let [first, rest @ ..] = skip_identity_stages(stages) else {
+            return None;
+        };
+        match unwrap_paren(first) {
+            Expr::Pipe(inner) if rest.is_empty() => {
+                stages = inner.as_slice();
+            }
+            Expr::Builtin(Builtin::Transpose) => {
+                return (!rest.iter().any(needs_path_context)).then_some((false, rest));
+            }
+            Expr::Optional(inner)
+                if matches!(unwrap_paren(inner), Expr::Builtin(Builtin::Transpose)) =>
+            {
+                return (!rest.iter().any(needs_path_context)).then_some((true, rest));
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Consume `value` through one or more leading `transpose`/`transpose?` stages of `stages` via
+/// [`transpose_into_owned`] (#8569), leaving any remaining stages to run on the transposed result.
+pub(crate) fn step_owned_transpose_pipe<S: EvalSemantics>(
+    stages: &[Expr],
+    value: OwnedValue,
+    optional: bool,
+) -> TransposePipeStep<'_> {
+    let Some((mut stage_opt, mut rest)) = peel_transpose_head(stages) else {
+        return TransposePipeStep::Declined(value);
+    };
+    let mut current = value;
+    loop {
+        current = match transpose_into_owned::<S>(current) {
+            Ok(v) => v,
+            Err(e) if suppresses(&e, optional || stage_opt) => {
+                return TransposePipeStep::Finished(Flow::Exhausted);
+            }
+            Err(e) => {
+                return TransposePipeStep::Finished(Flow::Escaped(Control::Error(e)));
+            }
+        };
+        match peel_transpose_head(rest) {
+            Some((next_opt, next_rest)) => {
+                stage_opt = next_opt;
+                rest = next_rest;
+            }
+            None => break,
+        }
+    }
+    TransposePipeStep::Stepped {
+        value: current,
+        remaining: skip_identity_stages(rest),
+    }
+}
+
+/// Validate an array's rows for [`transpose_into_owned`] directly over the slice without
+/// allocating an intermediate `Vec<&OwnedValue>` (#8569): preserves [`transpose_rows`]'s
+/// `map(length) | max` error precedence, then [`validate_transpose_rows`]'s indexing and cap
+/// checks. Returns `Ok(0)` when the output is empty (`[]`), else `Ok(width)` with `width >= 1`.
+fn validate_transpose_array_rows<S: EvalSemantics>(
+    rows: &[OwnedValue],
+) -> Result<usize, EvalError> {
+    let mut positive = false;
+    let mut real = false;
+    for row in rows {
+        match owned_value_jq_length::<S>(row)? {
+            OwnedValue::Int(len) => {
+                real = true;
+                positive |= len > 0;
+            }
+            OwnedValue::Float(len) => {
+                real |= !len.is_nan();
+                positive |= len > 0.0;
+            }
+            // patchcov: coverage tolerate-line reason="unreachable: owned_value_jq_length only ever returns Int or Float"
+            _ => unreachable!("owned_value_jq_length only ever returns Int or Float"),
+        }
+    }
+    if !(positive || (!rows.is_empty() && !real)) {
+        return Ok(0);
+    }
+    let mut width = 0usize;
+    let mut held = 0usize;
+    for row in rows {
+        match row {
+            OwnedValue::Array(cells) => {
+                width = width.max(cells.len());
+                held = held.saturating_add(cells.len());
+            }
+            OwnedValue::Null => {}
+            other => {
+                return Err(EvalError::cannot_index(
+                    other.type_name(),
+                    &OwnedValue::Int(0),
+                ));
+            }
+        }
+    }
+    if transpose_exceeds_cap(width, rows.len(), held) {
+        return Err(EvalError::resource_limit(
+            "transpose: maximum output size exceeded",
+        ));
+    }
+    Ok(width)
+}
+
+/// [`transpose_owned`] taking ownership of `input` (#8362, #8569): when the outer
+/// array (and each inner row) is uniquely owned, reuses the outer array's own buffer
+/// in place for column 0, moves remaining cells straight into `width - 1` preallocated
+/// columns, and drops each row block as it goes instead of deep-cloning every element
+/// while keeping the whole input alive.
 pub(crate) fn transpose_into_owned<S: EvalSemantics>(
     input: OwnedValue,
 ) -> Result<OwnedValue, EvalError> {
-    if !matches!(&input, OwnedValue::Array(arr) if !arr.is_shared()) {
-        return transpose_owned::<S>(&input);
-    }
-    let width = {
-        let (rows, iterates) = transpose_rows::<S>(&input)?;
-        if !iterates {
-            return Ok(OwnedValue::array());
-        }
-        validate_transpose_rows(&rows)?
+    let width = match &input {
+        OwnedValue::Array(arr) if !arr.is_shared() => validate_transpose_array_rows::<S>(arr)?,
+        _ => return transpose_owned::<S>(&input),
     };
+    if width == 0 {
+        return Ok(OwnedValue::array());
+    }
+    #[cfg(test)]
+    transpose_move_count::bump();
     let OwnedValue::Array(arr) = input else {
         // patchcov: coverage tolerate-line reason="unreachable: guard above matched uniquely owned OwnedValue::Array"
         unreachable!("guard above matched OwnedValue::Array")
     };
-    let rows = arr.into_vec();
-    let row_count = rows.len();
-    let mut columns: Vec<Vec<OwnedValue>> = vec_with_capacity(width);
-    for _ in 0..width {
-        columns.push(vec_with_capacity(row_count));
+    // Reuse the outer array's buffer as column 0 (O(1) unwrap for >= 16 KiB external blocks),
+    // saving one full `row_count`-element allocation and `row_count` pushes (#8569).
+    let mut col0 = arr.into_vec();
+    let row_count = col0.len();
+    let mut extra_cols: Vec<Vec<OwnedValue>> = vec_with_capacity(width - 1);
+    for _ in 1..width {
+        extra_cols.push(vec_with_capacity(row_count));
     }
-    for row in rows {
+    for slot in &mut col0 {
+        let row = core::mem::replace(slot, OwnedValue::Null);
         match row {
-            OwnedValue::Array(cells) => {
+            OwnedValue::Array(mut cells) => {
                 let len = cells.len();
                 if !cells.is_shared() {
-                    for (col, cell) in columns.iter_mut().zip(cells.into_vec()) {
-                        col.push(cell);
+                    // Move cells directly out of the unique row block (no `into_vec` realloc/copy)
+                    // and drop the emptied block immediately at the end of this iteration.
+                    let mut iter = cells.iter_mut();
+                    if let Some(first) = iter.next() {
+                        *slot = core::mem::replace(first, OwnedValue::Null);
+                    }
+                    for (col, cell) in extra_cols.iter_mut().zip(iter) {
+                        col.push(core::mem::replace(cell, OwnedValue::Null));
                     }
                 } else {
-                    for (col, cell) in columns.iter_mut().zip(cells.iter()) {
+                    let mut iter = cells.iter();
+                    if let Some(first) = iter.next() {
+                        *slot = first.clone();
+                    }
+                    for (col, cell) in extra_cols.iter_mut().zip(iter) {
                         col.push(cell.clone());
                     }
                 }
-                for col in &mut columns[len..] {
+                let filled_extra = len.saturating_sub(1);
+                for col in &mut extra_cols[filled_extra..] {
                     col.push(OwnedValue::Null);
                 }
             }
             OwnedValue::Null => {
-                for col in &mut columns {
+                for col in &mut extra_cols {
                     col.push(OwnedValue::Null);
                 }
             }
-            // patchcov: coverage tolerate-line reason="unreachable: validate_transpose_rows above accepted only Array and Null rows"
-            _ => unreachable!("validate_transpose_rows accepted only Array and Null"),
+            // patchcov: coverage tolerate-line reason="unreachable: validate_transpose_array_rows above accepted only Array and Null rows"
+            _ => unreachable!("validate_transpose_array_rows accepted only Array and Null"),
         }
     }
-    let out: Vec<OwnedValue> = columns.into_iter().map(OwnedValue::array_from).collect();
+    let mut out = vec_with_capacity(width);
+    out.push(OwnedValue::array_from(col0));
+    for col in extra_cols {
+        out.push(OwnedValue::array_from(col));
+    }
     Ok(OwnedValue::array_from(out))
 }
 
@@ -195728,5 +195995,301 @@ mod capacity_refusals_uncatchable_8370 {
             &mut |_| Demand::Continue,
         );
         assert!(matches!(flow, Some(Flow::Escaped(Control::Error(_)))));
+    }
+
+    /// #8569: `transpose_into_owned`, `peel_transpose_head`, `step_owned_transpose_pipe`,
+    /// `try_eval_owned_step`, `eval_owned_reindex_free`, `eval_each_pipe`, and
+    /// `try_reduce_step_alternatives` consume uniquely owned inputs directly without cloning
+    /// cells or round-tripping through the re-index bridge.
+    #[test]
+    fn owned_transpose_move_paths_and_edges_8569() {
+        let matrix = || {
+            OwnedValue::array_from(vec![
+                OwnedValue::array_from(vec![OwnedValue::Int(1), OwnedValue::Int(2)]),
+                OwnedValue::array_from(vec![OwnedValue::Int(3), OwnedValue::Int(4)]),
+            ])
+        };
+
+        // (1) `transpose_into_owned`: unique outer + unique rows (width 2), single-column
+        // (width 1, zero extra_cols), ragged with empty/null/shared rows, empty output,
+        // float/NaN length edge cases, length error precedence, non-array row error, cap error,
+        // and shared outer fallback.
+        let moves_before = transpose_move_count::get();
+        let got = transpose_into_owned::<JqSemantics>(matrix()).unwrap();
+        assert_eq!(got.to_json(), "[[1,3],[2,4]]");
+        assert_eq!(transpose_move_count::get() - moves_before, 1);
+
+        // Single-column matrix (`width == 1`) reuses `col0` with no extra column allocations.
+        let col1 = OwnedValue::array_from(vec![
+            OwnedValue::array_from(vec![OwnedValue::Int(10)]),
+            OwnedValue::Null,
+            OwnedValue::array(),
+        ]);
+        let got = transpose_into_owned::<JqSemantics>(col1).unwrap();
+        assert_eq!(got.to_json(), "[[10,null,null]]");
+
+        // Shared inner rows (both non-empty and empty) alongside unique and null rows.
+        let shared_row = OwnedValue::array_from(vec![OwnedValue::Int(7), OwnedValue::Int(8)]);
+        let shared_empty = OwnedValue::array();
+        let mixed = OwnedValue::array_from(vec![
+            shared_row.clone(),
+            shared_empty.clone(),
+            OwnedValue::array_from(vec![OwnedValue::Int(9)]),
+            OwnedValue::Null,
+        ]);
+        let got = transpose_into_owned::<JqSemantics>(mixed).unwrap();
+        assert_eq!(got.to_json(), "[[7,null,9,null],[8,null,null,null]]");
+        assert_eq!(shared_row.to_json(), "[7,8]");
+        assert_eq!(shared_empty.to_json(), "[]");
+
+        // Shared outer array falls back to `transpose_owned` without bumping `transpose_move_count`.
+        let outer_shared = matrix();
+        let outer_keep = outer_shared.clone();
+        let before = transpose_move_count::get();
+        let got = transpose_into_owned::<JqSemantics>(outer_shared).unwrap();
+        assert_eq!(got.to_json(), "[[1,3],[2,4]]");
+        assert_eq!(transpose_move_count::get() - before, 0);
+        assert_eq!(outer_keep.to_json(), "[[1,2],[3,4]]");
+
+        // Empty output (`[]`, `[[], null]`, `[0.0]`) returns `[]` without bumping move count.
+        for empty_case in [
+            OwnedValue::array(),
+            OwnedValue::array_from(vec![OwnedValue::array(), OwnedValue::Null]),
+            OwnedValue::array_from(vec![OwnedValue::Float(0.0)]),
+        ] {
+            let before = transpose_move_count::get();
+            assert_eq!(
+                transpose_into_owned::<JqSemantics>(empty_case)
+                    .unwrap()
+                    .to_json(),
+                "[]"
+            );
+            assert_eq!(transpose_move_count::get() - before, 0);
+        }
+
+        // Float/NaN lengths and error precedence in `validate_transpose_array_rows`.
+        assert!(
+            transpose_into_owned::<JqSemantics>(OwnedValue::array_from(vec![OwnedValue::Float(
+                1.5
+            )]))
+            .unwrap_err()
+            .message
+            .contains("Cannot index number with number")
+        );
+        assert!(
+            transpose_into_owned::<JqSemantics>(OwnedValue::array_from(vec![OwnedValue::Float(
+                f64::NAN
+            )]))
+            .unwrap_err()
+            .message
+            .contains("Cannot index number with number")
+        );
+        assert!(
+            transpose_into_owned::<JqSemantics>(OwnedValue::array_from(vec![
+                OwnedValue::array(),
+                OwnedValue::Bool(true),
+            ]))
+            .unwrap_err()
+            .message
+            .contains("boolean (true) has no length")
+        );
+
+        // Ragged expansion cap error.
+        let mut ragged = vec![OwnedValue::array_from(vec![OwnedValue::Int(0); 2000])];
+        for _ in 1..2000 {
+            ragged.push(OwnedValue::array());
+        }
+        let cap_err =
+            transpose_into_owned::<JqSemantics>(OwnedValue::array_from(ragged)).unwrap_err();
+        assert!(cap_err.message.contains("maximum output size exceeded"));
+
+        // (2) `peel_transpose_head` & `step_owned_transpose_pipe`.
+        assert!(peel_transpose_head(&[]).is_none());
+        assert!(peel_transpose_head(&[Expr::Identity]).is_none());
+        let nested = crate::jq::parse("(transpose | length)").unwrap();
+        let (is_opt, rem) = peel_transpose_head(core::slice::from_ref(&nested)).unwrap();
+        assert!(!is_opt);
+        assert_eq!(rem.len(), 1);
+        let yq_path = Expr::Pipe(
+            vec![
+                Expr::Builtin(Builtin::Transpose),
+                Expr::Builtin(Builtin::Key),
+            ]
+            .into(),
+        );
+        assert!(peel_transpose_head(core::slice::from_ref(&yq_path)).is_none());
+
+        // Chained `transpose | transpose` moves twice in one `step_owned_transpose_pipe`.
+        let chained = crate::jq::parse("transpose | transpose").unwrap();
+        let before = transpose_move_count::get();
+        match step_owned_transpose_pipe::<JqSemantics>(
+            core::slice::from_ref(&chained),
+            matrix(),
+            false,
+        ) {
+            TransposePipeStep::Stepped { value, remaining } => {
+                assert_eq!(remaining, []);
+                assert_eq!(value.to_json(), "[[1,2],[3,4]]");
+            }
+            _ => panic!("expected Stepped"),
+        }
+        assert_eq!(transpose_move_count::get() - before, 2);
+
+        // `transpose?` suppresses catchable error; non-optional raises.
+        let opt_t = crate::jq::parse("transpose?").unwrap();
+        assert!(matches!(
+            step_owned_transpose_pipe::<JqSemantics>(
+                core::slice::from_ref(&opt_t),
+                OwnedValue::array_from(vec![OwnedValue::Int(1)]),
+                false,
+            ),
+            TransposePipeStep::Finished(Flow::Exhausted)
+        ));
+        let plain_t = crate::jq::parse("transpose").unwrap();
+        assert!(matches!(
+            step_owned_transpose_pipe::<JqSemantics>(
+                core::slice::from_ref(&plain_t),
+                OwnedValue::array_from(vec![OwnedValue::Int(1)]),
+                false,
+            ),
+            TransposePipeStep::Finished(Flow::Escaped(Control::Error(_)))
+        ));
+
+        // (3) `try_eval_owned_step` moves uniquely owned `state` into `transpose_into_owned`.
+        let before = transpose_move_count::get();
+        match try_eval_owned_step::<JqSemantics>(&plain_t, matrix()) {
+            OwnedStep::Handled(Ok(v)) => assert_eq!(v.to_json(), "[[1,3],[2,4]]"),
+            _ => panic!("expected Handled(Ok)"),
+        }
+        assert_eq!(transpose_move_count::get() - before, 1);
+
+        // (4) `eval_owned_reindex_free` moves `current` on `idx > 0 && Transpose` (ok & err).
+        let pipe_tt = crate::jq::parse("transpose | transpose").unwrap();
+        let before = transpose_move_count::get();
+        let m = matrix();
+        let res = eval_owned_reindex_free::<JqSemantics>(&pipe_tt, &m)
+            .unwrap()
+            .unwrap();
+        assert_eq!(res.to_json(), "[[1,2],[3,4]]");
+        assert_eq!(transpose_move_count::get() - before, 1);
+
+        let pipe_fe_t = crate::jq::parse("from_entries | transpose").unwrap();
+        let bad_entries = OwnedValue::array_from(vec![OwnedValue::entry(
+            OwnedValue::String("a".into()),
+            OwnedValue::Int(1),
+        )]);
+        assert!(
+            eval_owned_reindex_free::<JqSemantics>(&pipe_fe_t, &bad_entries)
+                .unwrap()
+                .is_err()
+        );
+
+        // (5) `eval_each_pipe`'s `Item::Owned` arm (empty remaining, non-empty remaining,
+        // `Demand::Stop`, and error).
+        let index = crate::json::JsonIndex::build(b"null");
+        let root = index.root(b"null");
+        let run_eval_each = |filter: &str, stop_first: bool| -> (Vec<String>, bool) {
+            let expr = crate::jq::parse(filter).unwrap();
+            let mut out = Vec::new();
+            let flow = eval_each::<_, JqSemantics>(&expr, root.value(), false, &mut |item| {
+                let owned = match item {
+                    Item::Owned(o) => o,
+                    Item::Borrowed(v) => to_owned::<JqSemantics, _>(&v).unwrap(),
+                };
+                out.push(owned.to_json());
+                if stop_first {
+                    Demand::Stop
+                } else {
+                    Demand::Continue
+                }
+            });
+            (out, matches!(flow, Flow::Escaped(_)))
+        };
+        assert_eq!(
+            run_eval_each("([[1,2],[3,4]], [[5,6],[7,8]]) | transpose", true),
+            (vec!["[[1,3],[2,4]]".into()], false)
+        );
+        assert_eq!(
+            run_eval_each("[[1,2],[3,4]] | transpose | length", false),
+            (vec!["2".into()], false)
+        );
+        assert_eq!(run_eval_each("[1] | transpose?", false), (vec![], false));
+        assert!(run_eval_each("[1] | transpose", false).1);
+
+        // (6) `try_reduce_step_alternatives` fast-move path (empty remaining, non-empty
+        // remaining with 1/0/many/err, suppressed `?`, transpose error, and exhausted budget).
+        let patterns = vec![Pattern::Var("x".to_string())];
+        let all_vars = vec!["x".to_string()];
+        let run_reduce_step = |upd_src: &str,
+                               input_val: OwnedValue,
+                               optional: bool,
+                               budget_rem: usize,
+                               metered: bool|
+         -> (String, Option<String>) {
+            let upd = crate::jq::parse(upd_src).unwrap();
+            let hoisted = demote_for_reentry(&upd, &RootWitness::Owned);
+            let operand = FoldOperand::new::<JqSemantics>(&upd, &hoisted);
+            let mut shared = budget_rem;
+            let mut budget = FoldBudget::for_fork(&mut shared, !metered);
+            let (acc, ctrl) = try_reduce_step_alternatives::<JqSemantics>(
+                &patterns,
+                &all_vars,
+                operand,
+                input_val,
+                OwnedValue::Int(99),
+                optional,
+                LoopVarSplice::Shared,
+                &mut budget,
+            );
+            (acc.to_json(), ctrl.map(|c| format!("{c:?}")))
+        };
+        let before = transpose_move_count::get();
+        assert_eq!(
+            run_reduce_step("$x | transpose", matrix(), false, 10, false),
+            ("[[1,3],[2,4]]".into(), None)
+        );
+        assert_eq!(transpose_move_count::get() - before, 1);
+        assert_eq!(
+            run_reduce_step("$x | transpose | length", matrix(), false, 10, false),
+            ("2".into(), None)
+        );
+        assert_eq!(
+            run_reduce_step("$x | transpose | empty", matrix(), false, 10, false),
+            ("null".into(), None)
+        );
+        assert_eq!(
+            run_reduce_step("$x | transpose | .[]", matrix(), false, 10, false),
+            ("[2,4]".into(), None)
+        );
+        let (_, ctrl) = run_reduce_step(
+            "$x | transpose | error(\"boom\")",
+            matrix(),
+            false,
+            10,
+            false,
+        );
+        assert!(ctrl.is_some());
+        assert_eq!(
+            run_reduce_step(
+                "$x | transpose?",
+                OwnedValue::array_from(vec![OwnedValue::Int(1)]),
+                false,
+                10,
+                false,
+            ),
+            ("null".into(), None)
+        );
+        let (_, ctrl) = run_reduce_step(
+            "$x | transpose",
+            OwnedValue::array_from(vec![OwnedValue::Int(1)]),
+            false,
+            10,
+            false,
+        );
+        assert!(ctrl.is_some());
+        // Exhausted budget preserves the incoming accumulator untouched.
+        let (acc, ctrl) = run_reduce_step("$x | transpose", matrix(), false, 0, true);
+        assert_eq!(acc, "99");
+        assert!(ctrl.is_some());
     }
 }

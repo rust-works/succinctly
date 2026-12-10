@@ -7624,14 +7624,34 @@ fn eval_on_owned_over<S: EvalSemantics, V: DocumentValue>(
         crate::jq::eval::OwnedStep::Handled(Err(error)) => return GenericResult::Error(error),
         crate::jq::eval::OwnedStep::Declined(owned) => owned,
     };
-    if !embed_table_active() {
-        if matches!(strip_parens(expr), Expr::Builtin(Builtin::Transpose)) {
-            return match crate::jq::eval::transpose_into_owned::<S>(owned) {
-                Ok(value) => GenericResult::Owned(value),
-                Err(error) if suppresses(&error, optional) => GenericResult::None,
-                Err(error) => GenericResult::Error(error),
-            };
-        }
+    let owned = if !embed_table_active() {
+        let owned = match crate::jq::eval::step_owned_transpose_pipe::<S>(
+            core::slice::from_ref(expr),
+            owned,
+            optional,
+        ) {
+            crate::jq::eval::TransposePipeStep::Declined(owned) => owned,
+            crate::jq::eval::TransposePipeStep::Finished(Flow::Exhausted) => {
+                return GenericResult::None;
+            }
+            crate::jq::eval::TransposePipeStep::Finished(Flow::Escaped(Control::Error(error))) => {
+                return GenericResult::Error(error);
+            }
+            // patchcov: coverage tolerate-line reason="unreachable: step_owned_transpose_pipe returns only Exhausted or Escaped(Error)"
+            crate::jq::eval::TransposePipeStep::Finished(_) => {
+                unreachable!("step_owned_transpose_pipe only returns Exhausted or Error")
+            }
+            crate::jq::eval::TransposePipeStep::Stepped { value, remaining } => {
+                if remaining.is_empty() {
+                    return GenericResult::Owned(value);
+                }
+                let rest_expr = match remaining {
+                    [only] => only.clone(),
+                    many => Expr::Pipe(many.to_vec().into()),
+                };
+                return eval_on_owned::<S, V>(&rest_expr, value, optional, Reentry::REBUILT);
+            }
+        };
         if let Some(result) = crate::jq::eval::eval_owned_reindex_free::<S>(expr, &owned) {
             return match result {
                 Ok(value) => GenericResult::Owned(value),
@@ -7639,7 +7659,10 @@ fn eval_on_owned_over<S: EvalSemantics, V: DocumentValue>(
                 Err(error) => GenericResult::Error(error),
             };
         }
-    }
+        owned
+    } else {
+        owned
+    };
     // #3479: on `succinctly yq`'s DOM route, which reaches this bridge once
     // per `-R` line, the shapes `eval_owned_fast_path` answers against the
     // tree (`.a`, `.[0]`, `. + <literal>`, `tostring`, ...) skip the round
@@ -20521,6 +20544,46 @@ fn try_owned_format_or_tostring_bypass<S: EvalSemantics, V: DocumentValue>(
     }
 }
 
+/// Continue piping an owned intermediate value `o` through `rest` on the generic streaming route
+/// (#2543, #8569): consumes `o` by value for a trailing `tostring`/`@format` or any leading
+/// `transpose`/`transpose?` stage(s) before falling back to [`RestPipe::run_owned`].
+fn continue_owned_pipe_generic<S: EvalSemantics, V: DocumentValue>(
+    rest: &mut RestPipe<'_>,
+    o: OwnedValue,
+    optional: bool,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    let o = match try_owned_format_or_tostring_bypass::<S, V>(rest.stages(), o, optional, sink) {
+        Ok(flow) => return flow,
+        Err(o) => o,
+    };
+    let o = match crate::jq::eval::step_owned_transpose_pipe::<S>(rest.stages(), o, optional) {
+        crate::jq::eval::TransposePipeStep::Declined(o) => o,
+        crate::jq::eval::TransposePipeStep::Finished(flow) => return flow,
+        crate::jq::eval::TransposePipeStep::Stepped { value, remaining } => {
+            if remaining.is_empty() {
+                return push_one_generic(GenericItem::Owned(value), sink);
+            }
+            let value =
+                match try_owned_format_or_tostring_bypass::<S, V>(remaining, value, optional, sink)
+                {
+                    Ok(flow) => return flow,
+                    Err(v) => v,
+                };
+            return RestPipe::new(remaining).run_owned::<S>(
+                &value,
+                optional,
+                Reentry::REBUILT,
+                &mut |v| sink.push(GenericItem::Owned(v)),
+            );
+        }
+    };
+    // #2642: `o` is a computed intermediate value, never document-backed.
+    rest.run_owned::<S>(&o, optional, Reentry::REBUILT, &mut |o| {
+        sink.push(GenericItem::Owned(o))
+    })
+}
+
 /// Whether `remaining` is exactly the one stage [`try_owned_format_or_tostring_bypass`]
 /// takes (`tostring` or an `@format`), so a caller that would have to build an
 /// owned value to offer it can first ask whether the offer can be accepted (#2789).
@@ -20813,22 +20876,11 @@ fn fold_pipe_stages_sink<S: EvalSemantics, V: DocumentValue>(
                 );
             }
             GenericResult::Owned(o) => {
-                let o = match try_owned_format_or_tostring_bypass::<S, V>(
-                    &stages[j..],
+                return continue_owned_pipe_generic::<S, V>(
+                    &mut RestPipe::of_tail(tail.slice_from(j)),
                     o,
                     optional,
                     sink,
-                ) {
-                    Ok(flow) => return flow,
-                    Err(o) => o,
-                };
-                // #2642: `o` is a computed intermediate value, never
-                // document-backed.
-                return RestPipe::of_tail(tail.slice_from(j)).run_owned::<S>(
-                    &o,
-                    optional,
-                    Reentry::REBUILT,
-                    &mut |o| sink.push(GenericItem::Owned(o)),
                 );
             }
             // Nothing further to fold; push (or don't) and stop, same as
@@ -24980,19 +25032,7 @@ fn continue_pipe_element_generic<S: EvalSemantics, V: DocumentValue>(
         // `LazyKeys`/`LazyIndexRange`/`LazySeq`/`LazyObject` item elsewhere in
         // this function. See `try_owned_format_or_tostring_bypass`'s own doc
         // comment for the full rationale.
-        GenericItem::Owned(o) => {
-            let o =
-                match try_owned_format_or_tostring_bypass::<S, V>(rest.stages(), o, optional, sink)
-                {
-                    Ok(flow) => return flow,
-                    Err(o) => o,
-                };
-            // #2642: `o` is a computed intermediate value, never
-            // document-backed.
-            rest.run_owned::<S>(&o, optional, Reentry::REBUILT, &mut |o| {
-                sink.push(GenericItem::Owned(o))
-            })
-        }
+        GenericItem::Owned(o) => continue_owned_pipe_generic::<S, V>(rest, o, optional, sink),
         // #4044: only a stage that reads the object without walking its nodes
         // is answered here; any other stage (and an empty rest, which writes it)
         // takes the owned object through the arm above, exactly as before the
@@ -58143,6 +58183,181 @@ mod tests {
             assert!(yq.is_none());
             assert_eq!(transpose_shared_count::get() - shared_before, 1);
         }
+    }
+
+    /// #8569: owned inputs reaching `transpose` via `input`/`inputs`, `reduce . as $x (null; $x |
+    /// transpose)`, computed arrays (`map(.)`, `[range(...) | ...]`), and `eval_on_owned` move
+    /// uniquely owned rows through `transpose_into_owned` without re-indexing or deep-cloning.
+    #[test]
+    fn owned_transpose_moves_without_reindexing_8569() {
+        type V<'a> = crate::json::light::StandardJson<'a, Vec<u64>>;
+        let run = |json: &[u8], filter: &str| -> (Result<Vec<String>, String>, usize, usize) {
+            let expr = crate::jq::parse(filter).unwrap();
+            let index = JsonIndex::build(json);
+            let root = index.root(json);
+            let moves_before = crate::jq::eval::transpose_move_count::get();
+            let reindexes_before = crate::jq::value::reindex_count::get();
+            let mut out = Vec::new();
+            let flow = eval_each_generic::<JqSemantics, _>(
+                &expr,
+                root.value(),
+                false,
+                Some(root),
+                &mut |item| {
+                    let owned = generic_item_into_owned::<V<'_>, JqSemantics>(item).unwrap();
+                    out.push(owned.to_json());
+                    Demand::Continue
+                },
+            );
+            let moves = crate::jq::eval::transpose_move_count::get() - moves_before;
+            let reindexes = crate::jq::value::reindex_count::get() - reindexes_before;
+            let res = match flow {
+                Flow::Exhausted | Flow::Stopped { .. } => Ok(out),
+                Flow::Escaped(Control::Error(e)) => Err(e.message),
+                Flow::Escaped(other) => Err(format!("{other:?}")),
+            };
+            (res, moves, reindexes)
+        };
+
+        // `reduce . as $x (null; $x | transpose)` routes move uniquely owned rows with 0 reindexes.
+        for (json, filter, want, want_moves) in [
+            (
+                &b"[[1,2],[3,4]]"[..],
+                "reduce . as $x (null; $x | transpose) | length",
+                "2",
+                1,
+            ),
+            (
+                &b"[[1,2],[3,4]]"[..],
+                "reduce . as $x (null; $x | transpose | length)",
+                "2",
+                1,
+            ),
+            (
+                &b"[[1,2],[3,4]]"[..],
+                "reduce . as $x (null; $x | transpose | transpose) | length",
+                "2",
+                2,
+            ),
+            (
+                &b"[[1,2],[3,4]]"[..],
+                "reduce . as $x (null; $x | transpose | tostring)",
+                "\"[[1,3],[2,4]]\"",
+                1,
+            ),
+            (&b"[[1,2],[3,4]]"[..], "map(.) | transpose | length", "2", 1),
+            (
+                &b"[[1,2],[3,4]]"[..],
+                "map(.) | transpose | transpose | length",
+                "2",
+                2,
+            ),
+            (
+                &b"[[1,2],[3,4]]"[..],
+                "reduce range(1) as $_ (.; transpose) | length",
+                "2",
+                1,
+            ),
+        ] {
+            let (res, moves, reindexes) = run(json, filter);
+            assert_eq!(res.unwrap(), vec![want.to_string()], "{filter}");
+            assert_eq!(moves, want_moves, "{filter}: moves={moves}");
+            assert_eq!(reindexes, 0, "{filter}: reindexes={reindexes}");
+        }
+
+        // Pipe-computed arrays: `transpose` adds 0 reindexes over building the array itself.
+        let (_, _, floor_reindexes) = run(b"null", "[range(3) | [., . + 1]] | length");
+        for (filter, want) in [
+            ("[range(3) | [., . + 1]] | transpose | length", "2"),
+            (
+                "[range(3) | [., . + 1]] | transpose | tostring",
+                "\"[[0,1,2],[1,2,3]]\"",
+            ),
+            ("[range(3) | [., . + 1]] | (transpose | length)", "2"),
+            ("[range(3) | [., . + 1]] | transpose", "[[0,1,2],[1,2,3]]"),
+        ] {
+            let (res, moves, reindexes) = run(b"null", filter);
+            assert_eq!(res.unwrap(), vec![want.to_string()], "{filter}");
+            assert_eq!(moves, 1, "{filter}: moves={moves}");
+            assert_eq!(
+                reindexes, floor_reindexes,
+                "{filter}: reindexes={reindexes} (floor={floor_reindexes})"
+            );
+        }
+
+        // `input | transpose | ...` moves uniquely owned input documents without re-indexing them
+        // (`Builtin::Input` itself bridges its `null` ambient input once to `eval::builtin_input`,
+        // so `transpose` adds 0 reindexes over `input | length`).
+        #[cfg(feature = "std")]
+        {
+            let floor_doc = crate::jq::parse_plain_sized("[[1,2],[3,4]]", 0).unwrap();
+            crate::jq::seed_remaining_inputs(vec![(floor_doc, 0, 1)], None);
+            let (_, _, input_floor_reindexes) = run(b"null", "input | length");
+            for (filter, doc, want, want_moves) in [
+                ("input | transpose | length", "[[1,2],[3,4]]", "2", 1),
+                ("input | (transpose | length)", "[[1,2],[3,4]]", "2", 1),
+                ("input | transpose", "[[1,2],[3,4]]", "[[1,3],[2,4]]", 1),
+                (
+                    "input | transpose | tostring",
+                    "[[1,2],[3,4]]",
+                    "\"[[1,3],[2,4]]\"",
+                    1,
+                ),
+                (
+                    "input | transpose | transpose | length",
+                    "[[1,2],[3,4]]",
+                    "2",
+                    2,
+                ),
+            ] {
+                let parsed_doc = crate::jq::parse_plain_sized(doc, 0).unwrap();
+                crate::jq::seed_remaining_inputs(vec![(parsed_doc, 0, 1)], None);
+                let (res, moves, reindexes) = run(b"null", filter);
+                assert_eq!(res.unwrap(), vec![want.to_string()], "{filter}");
+                assert_eq!(moves, want_moves, "{filter}");
+                assert_eq!(reindexes, input_floor_reindexes, "{filter}");
+            }
+            // Error and `?` suppression through `continue_owned_pipe_generic`.
+            let bad = crate::jq::parse_plain_sized("[1]", 0).unwrap();
+            crate::jq::seed_remaining_inputs(vec![(bad, 0, 1)], None);
+            let (res, _, reindexes) = run(b"null", "input | transpose?");
+            assert_eq!(res.unwrap(), Vec::<String>::new());
+            assert_eq!(reindexes, input_floor_reindexes);
+
+            let bad = crate::jq::parse_plain_sized("[1]", 0).unwrap();
+            crate::jq::seed_remaining_inputs(vec![(bad, 0, 1)], None);
+            let (res, _, reindexes) = run(b"null", "input | transpose | length");
+            assert!(res.unwrap_err().contains("Cannot index number with number"));
+            assert_eq!(reindexes, input_floor_reindexes);
+        }
+
+        // Direct `eval_on_owned` with `Pipe([Transpose, ...])` (1 remaining stage, 2+ remaining
+        // stages, optional error suppression, and non-optional error).
+        let matrix = || {
+            OwnedValue::array_from(vec![
+                OwnedValue::array_from(vec![OwnedValue::Int(1), OwnedValue::Int(2)]),
+                OwnedValue::array_from(vec![OwnedValue::Int(3), OwnedValue::Int(4)]),
+            ])
+        };
+        let one_tail = crate::jq::parse("transpose | length").unwrap();
+        let before = crate::jq::eval::transpose_move_count::get();
+        let got = eval_on_owned::<JqSemantics, V<'_>>(&one_tail, matrix(), false, Reentry::REBUILT);
+        assert!(matches!(got, GenericResult::Owned(OwnedValue::Int(2))));
+        assert_eq!(crate::jq::eval::transpose_move_count::get() - before, 1);
+
+        let two_tail = crate::jq::parse("transpose | length | tostring").unwrap();
+        let got = eval_on_owned::<JqSemantics, V<'_>>(&two_tail, matrix(), false, Reentry::REBUILT);
+        assert!(matches!(got, GenericResult::Owned(OwnedValue::String(s)) if &*s == "2"));
+
+        let bad_row = OwnedValue::array_from(vec![OwnedValue::Int(1)]);
+        let opt_t = crate::jq::parse("transpose? | length").unwrap();
+        let got =
+            eval_on_owned::<JqSemantics, V<'_>>(&opt_t, bad_row.clone(), false, Reentry::REBUILT);
+        assert!(matches!(got, GenericResult::None));
+
+        let err_t = crate::jq::parse("transpose | length").unwrap();
+        let got = eval_on_owned::<JqSemantics, V<'_>>(&err_t, bad_row, false, Reentry::REBUILT);
+        assert!(matches!(got, GenericResult::Error(_)));
     }
 
     /// #7306: a key filter with an effect writes nothing before a malformed gap's error: the gaps
