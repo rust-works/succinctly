@@ -3559,7 +3559,12 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         // Front matter is not marked as slurped (`YamlIndex::mark_slurped_header`), but its header
         // is set aside as any other's unless a byte-order mark came first, which this index cannot
         // tell from a text with none.
-        if self.index.yq_reads_header() && yq_header_holds_all(&self.text[..end], true) {
+        // Only the first document can be all header: every later one has a document before it.
+        // Asking that first also keeps a stream of many empty documents from rescanning its head.
+        if self.index.yq_reads_header()
+            && self.index.bp().first_child(0) == Some(self.bp_pos)
+            && yq_header_holds_all(&self.text[..end], true)
+        {
             return Some((0, 0));
         }
         let line = if end >= self.text.len() {
