@@ -5548,6 +5548,34 @@ fn removed_slots_by_key(mentions: &[usize]) -> Vec<usize> {
     gone
 }
 
+/// Whether the `del`s among `targets` removed every one of the `len` slots of a sequence (#8605): it
+/// was empty at the moment a later write gave it a child, which yq's emitter then writes as a block
+/// (`a: [x] | del(.a[0]) | .a[0] = 9` prints `- 9`), as it does a sequence that was empty to begin
+/// with ([`grown_container_meta`]).
+fn emptied_by_dels(len: usize, targets: &[RelTarget<'_>]) -> bool {
+    if len == 0 {
+        return false;
+    }
+    if targets
+        .iter()
+        .any(|(steps, kind, ..)| *kind == WriteKind::Del && matches!(steps, [PathStep::Each]))
+    {
+        return true;
+    }
+    let mentions: Vec<usize> = targets
+        .iter()
+        .filter_map(|(steps, kind, ..)| match (steps, kind) {
+            ([PathStep::Index(n)], WriteKind::Del) => resolve_index(*n, len),
+            _ => None,
+        })
+        .collect();
+    effective_removals(&mentions)
+        .into_iter()
+        .filter(|slot| *slot < len)
+        .count()
+        == len
+}
+
 /// Decide which pristine slot each result slot of an array actually came
 /// from (#870), given the writes that landed on this array.
 ///
@@ -6371,7 +6399,9 @@ fn reconcile_presentation_at_depth(
         (OwnedValue::Array(p_items), OwnedValue::Array(r_items)) => {
             let own_meta = grown_container_meta(
                 pristine_tree.meta(),
-                p_items.is_empty() && !r_items.is_empty() && !has_copy_here(targets),
+                (p_items.is_empty() || emptied_by_dels(p_items.len(), targets))
+                    && !r_items.is_empty()
+                    && !has_copy_here(targets),
             );
             // #870: which pristine slot each result slot really came from —
             // identity unless a write at this node moved things.
