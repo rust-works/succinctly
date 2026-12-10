@@ -71055,7 +71055,7 @@ mod tests {
         );
         assert_eq!(
             preamble_of(b"---\n\t\n# c\na: 1\n").as_deref(),
-            Some("---\n# \t\n"),
+            Some("---\n# \t\n# c\n"),
             "a line of blanks after the marker is `# ` and the line"
         );
         assert_eq!(
