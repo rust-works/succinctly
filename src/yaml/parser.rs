@@ -617,6 +617,8 @@ struct Parser<'a, const HAS_CR: bool> {
     /// Current depth of recursively-parsed constructs, capped at
     /// [`MAX_NESTING_DEPTH`] to bound call-stack growth
     nesting_depth: usize,
+    /// How many flow collections are open: inside one, a `:` can end an alias name (#8687).
+    flow_depth: usize,
 
     /// One flag per `bp_to_text_end` slot, set for block sequence-item wrapper nodes.
     ///
@@ -839,6 +841,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             pending_explicit_key_empty: false,
             pending_explicit_key_below: Vec::new(),
             nesting_depth: 0,
+            flow_depth: 0,
             json_strict: false,
             yq_mode: false,
             properties_end: usize::MAX,
@@ -7552,7 +7555,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             } else {
                 let is_alias = self.input[i] == b'*';
                 let name_start = i + 1;
-                let name_end = simd::parse_anchor_name(self.input, name_start);
+                let name_end = if is_alias {
+                    self.alias_name_end(name_start)
+                } else {
+                    simd::parse_anchor_name(self.input, name_start)
+                };
                 if name_end == name_start {
                     // Empty name - not a valid anchor/alias; let the real parse
                     // report it.
@@ -8051,7 +8058,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// Parse a flow sequence: `[item1, item2, ...]`
     fn parse_flow_sequence(&mut self) -> Result<(), YamlError> {
         self.enter_nested()?;
+        self.flow_depth += 1;
         let result = self.parse_flow_sequence_inner();
+        self.flow_depth -= 1;
         self.nesting_depth -= 1;
         result
     }
@@ -8207,7 +8216,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// Parse a flow mapping: `{key: value, ...}`
     fn parse_flow_mapping(&mut self) -> Result<(), YamlError> {
         self.enter_nested()?;
+        self.flow_depth += 1;
         let result = self.parse_flow_mapping_inner();
+        self.flow_depth -= 1;
         self.nesting_depth -= 1;
         result
     }
@@ -9844,10 +9855,23 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// Parse an anchor name (characters after `&` or `*`).
     /// Valid anchor names: `[a-zA-Z0-9_-]+` (YAML 1.2 compliant)
     fn parse_anchor_name(&mut self) -> Result<String, YamlError> {
-        let start = self.pos;
-
         // Use SIMD to find the end of the anchor name (P4 optimization)
-        let end = simd::parse_anchor_name(self.input, start);
+        self.take_name(simd::parse_anchor_name(self.input, self.pos))
+    }
+
+    /// Where the alias name at `start` ends, in the context the parser is in.
+    fn alias_name_end(&self, start: usize) -> usize {
+        if self.flow_depth == 0 {
+            return simd::parse_anchor_name(self.input, start);
+        }
+        simd::parse_flow_alias_name(self.input, start, |name| {
+            core::str::from_utf8(name).is_ok_and(|name| self.anchors.contains_key(name))
+        })
+    }
+
+    /// Consume the name running from the cursor to `end`.
+    fn take_name(&mut self, end: usize) -> Result<String, YamlError> {
+        let start = self.pos;
         self.pos = end;
 
         if self.pos == start {
@@ -9947,8 +9971,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         // Offset of the `*`, so an unresolved alias can point at itself.
         let alias_start = self.pos;
         self.advance();
-        // Alias names follow the anchor-name rules.
-        let name = self.parse_anchor_name()?;
+        // Alias names follow the anchor-name rules, ending at a `:` in a flow collection (#8687).
+        let name = self.take_name(self.alias_name_end(self.pos))?;
         // An anchor/tag scanned for this same (already-open) key node just
         // above means the property was meant for this alias - invalid, since
         // an alias node carries no properties of its own (#1374).
@@ -9985,7 +10009,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             // Offset of the `*`, so the error points at the alias itself.
             let alias_start = self.pos;
             self.advance();
-            let name = self.parse_anchor_name()?;
+            let name = self.take_name(self.alias_name_end(self.pos))?;
             return Err(YamlError::PropertyOnAlias {
                 offset: alias_start,
                 name,
@@ -10003,7 +10027,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         self.advance();
 
         // Parse anchor name
-        let name = self.parse_anchor_name()?;
+        let name = self.take_name(self.alias_name_end(self.pos))?;
 
         // Resolve alias to anchor at parse time
         // This ensures we get the anchor definition that was active at this point

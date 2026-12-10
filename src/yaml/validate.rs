@@ -1179,7 +1179,13 @@ impl<'a> Validator<'a> {
                     self.check_after_anchor()?;
                 }
                 Some(b'*') => {
-                    self.scan_alias(true)?;
+                    // #8687: in key position the loader may end the name at a `:`. As a pair's
+                    // value that `:` has no place, and the whole name is looked up.
+                    if colon_seen {
+                        self.scan_alias(true)?;
+                    } else {
+                        self.scan_flow_key_alias()?;
+                    }
                     expect_item = false;
                 }
                 Some(b'"') => {
@@ -1340,6 +1346,22 @@ impl<'a> Validator<'a> {
             Some(b'*') => Err(self.error(YamlValidationErrorKind::AnchorOnAlias)),
             _ => Ok(()),
         }
+    }
+
+    /// [`Self::scan_alias`] for an alias that may be a flow pair's key (#8687).
+    fn scan_flow_key_alias(&mut self) -> Result<(), YamlValidationError> {
+        let start = self.offset + 1;
+        let end = super::simd::parse_flow_alias_name(self.input, start, |name| {
+            self.anchors.iter().any(|&(s, e)| &self.input[s..e] == name)
+        });
+        if end > start && !self.anchor_in_scope(start, end) {
+            let name = String::from_utf8_lossy(&self.input[start..end]).into_owned();
+            return Err(self.error(YamlValidationErrorKind::UnknownAnchor { name }));
+        }
+        self.advance(); // `*`
+        self.column += end - start;
+        self.offset = end;
+        Ok(())
     }
 
     /// Consume an anchor or alias token — the `&`/`*` sigil and its name — and
