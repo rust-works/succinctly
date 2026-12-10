@@ -1221,7 +1221,8 @@ fn robust_section(s: &mut String, r: &Results) {
     let _ = writeln!(s, "\n## F. Robustness and resource limits\n");
     let _ = writeln!(
         s,
-        "Each probe has a 10 s deadline. Class: `ok`, `error` (non-zero exit), `crash` (signal or panic), \
+        "Each probe has a 10 s deadline for succinctly (and 10 s for jq unless `robust.tsv` grants a \
+         longer reference deadline). Class: `ok`, `error` (non-zero exit), `crash` (signal or panic), \
          `timeout`. Stdout and exit status must match jq's; a crash or hang of succinctly is listed \
          even when jq does the same.\n"
     );
@@ -1248,9 +1249,12 @@ fn robust_rows(
 ) {
     let _ = writeln!(s, "\n| Probe | jq | succinctly | Ledger |");
     let _ = writeln!(s, "|-------|----|-------------|--------|");
-    let cls = |c: robust::Class, exit: Option<i32>, ms: f64| {
-        let e = exit.map_or_else(|| "signal".into(), |e| e.to_string());
-        format!("{c:?} {e} ({ms:.0} ms)").to_lowercase()
+    let cls = |c: robust::Class, exit: Option<i32>, ms: f64| match c {
+        robust::Class::Timeout => format!("timeout ({ms:.0} ms)"),
+        _ => {
+            let e = exit.map_or_else(|| "signal".into(), |e| e.to_string());
+            format!("{c:?} {e} ({ms:.0} ms)").to_lowercase()
+        }
     };
     for x in rows.iter().filter(|x| x.is_ledgered()) {
         let id = format!("robust:{}", x.id);
@@ -1259,9 +1263,14 @@ fn robust_rows(
             .filter(|m| m.id == id)
             .map(|m| format!("**{}**; ", m.what()))
             .collect();
+        let ref_note = if x.reference_timed_out_alone() {
+            "reference did not finish; "
+        } else {
+            ""
+        };
         let _ = writeln!(
             s,
-            "| `{}` | {} | {} | {moved}{} |",
+            "| `{}` | {} | {} | {moved}{ref_note}{} |",
             x.id,
             cls(x.reference, x.reference_exit, x.reference_ms),
             cls(x.subject, x.subject_exit, x.subject_ms),
@@ -1888,6 +1897,51 @@ mod syntax_tests {
             said.contains("| **subject class `crash`, expected `error`**; to-triage: the parser"),
             "{said}"
         );
+    }
+
+    /// A reference-only timeout formats as `timeout (N ms)` (not `timeout signal`) and marks the
+    /// ledger column with `reference did not finish;`; when both tools time out, only `timeout`
+    /// is printed without that prefix (#8304).
+    #[test]
+    fn a_reference_only_timeout_is_marked_distinctly_in_robust_rows() {
+        let ref_only = robust::Row {
+            id: "regex-gsub-large".into(),
+            area: "regex".into(),
+            matches: false,
+            reference: robust::Class::Timeout,
+            subject: robust::Class::Ok,
+            reference_exit: None,
+            subject_exit: Some(0),
+            reference_ms: 10002.0,
+            subject_ms: 17.0,
+        };
+        let both = robust::Row {
+            id: "recursion-depth-100000".into(),
+            area: "recursion".into(),
+            matches: true,
+            reference: robust::Class::Timeout,
+            subject: robust::Class::Timeout,
+            reference_exit: None,
+            subject_exit: None,
+            reference_ms: 10001.0,
+            subject_ms: 10005.0,
+        };
+        let known = [entry("robust:recursion-depth-100000")];
+        let mut out = String::new();
+        robust_rows(&mut out, &[ref_only, both], &known, &[]);
+        assert!(
+            out.contains(
+                "| `regex-gsub-large` | timeout (10002 ms) | ok 0 (17 ms) | reference did not finish; **unlisted** |"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "| `recursion-depth-100000` | timeout (10001 ms) | timeout (10005 ms) | to-triage: the parser"
+            ),
+            "{out}"
+        );
+        assert!(!out.contains("timeout signal"), "{out}");
     }
 
     fn entry(id: &str) -> ledger::Entry {

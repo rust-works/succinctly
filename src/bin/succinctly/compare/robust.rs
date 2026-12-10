@@ -7,7 +7,7 @@
 //! would be megabytes on disk (deep nesting, a 10 MB string, a million keys)
 //! are generated here from a `@gen:` spec rather than checked in.
 
-use super::exec::{exec_within, Exec};
+use super::exec::{exec_within, Exec, DEADLINE};
 use super::harness::Tool;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,10 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
 
-const DEADLINE: Duration = Duration::from_secs(10);
+/// Default per-probe deadline for both tools. Subject runs always use this
+/// deadline; a probe in `robust.tsv` may set a longer reference deadline when
+/// the reference is known to run near 10 s (#8304).
+pub const SUBJECT_DEADLINE: Duration = DEADLINE;
 
 #[derive(Debug, Clone)]
 pub struct Probe {
@@ -26,6 +29,9 @@ pub struct Probe {
     /// `head` pipes the tool into `head -n1` to exercise SIGPIPE handling;
     /// `ulimit-v:<KiB>` caps its address space (Linux; elsewhere the probe is a no-op).
     pub wrap: Option<String>,
+    /// Optional per-probe deadline for the reference tool (`None` uses [`SUBJECT_DEADLINE`]).
+    /// Subject runs always stay on [`SUBJECT_DEADLINE`] (#8304).
+    pub reference_deadline: Option<Duration>,
 }
 
 /// Expand a `@gen:<kind>:<n>` stdin spec.
@@ -53,8 +59,9 @@ pub fn generate(spec: &str) -> Result<String> {
     })
 }
 
-/// `id<TAB>area<TAB>args-as-JSON-array<TAB>stdin<TAB>wrap`, stdin being `-`,
-/// a JSON string, or a `@gen:` spec; `wrap` is `-` or `head`.
+/// `id<TAB>area<TAB>args-as-JSON-array<TAB>stdin<TAB>wrap[<TAB>ref-deadline-secs]`, stdin being
+/// `-`, a JSON string, or a `@gen:` spec; `wrap` is `-`, `head`, or `ulimit-v:<KiB>`; optional
+/// column 6 is `-` or a positive integer number of seconds for the reference's deadline (#8304).
 pub fn parse_probes(text: &str) -> Result<Vec<Probe>> {
     let mut out = vec![];
     for (n, line) in text.lines().enumerate() {
@@ -62,14 +69,32 @@ pub fn parse_probes(text: &str) -> Result<Vec<Probe>> {
             continue;
         }
         let c: Vec<&str> = line.split('\t').collect();
-        if c.len() != 5 {
-            bail!("robust line {}: expected 5 tab-separated columns", n + 1);
+        if !(5..=6).contains(&c.len()) {
+            bail!(
+                "robust line {}: expected 5 or 6 tab-separated columns",
+                n + 1
+            );
         }
         let stdin = match c[3] {
             "-" => String::new(),
             s if s.starts_with("@gen:") => generate(s)?,
             s => {
                 serde_json::from_str(s).with_context(|| format!("robust line {}: stdin", n + 1))?
+            }
+        };
+        let reference_deadline = match c.get(5).copied() {
+            None | Some("-") => None,
+            Some(s) => {
+                let secs: u64 = s
+                    .parse()
+                    .with_context(|| format!("robust line {}: reference deadline", n + 1))?;
+                if secs == 0 {
+                    bail!(
+                        "robust line {}: reference deadline must be at least 1 s",
+                        n + 1
+                    );
+                }
+                Some(Duration::from_secs(secs))
             }
         };
         out.push(Probe {
@@ -79,6 +104,7 @@ pub fn parse_probes(text: &str) -> Result<Vec<Probe>> {
                 .with_context(|| format!("robust line {}: args", n + 1))?,
             stdin,
             wrap: (c[4] != "-").then(|| c[4].to_string()),
+            reference_deadline,
         });
     }
     Ok(out)
@@ -144,6 +170,13 @@ impl Row {
     pub fn is_ledgered(&self) -> bool {
         !self.matches || matches!(self.subject, Class::Crash | Class::Timeout)
     }
+
+    /// Whether only the reference hit its deadline while succinctly finished: the reference did
+    /// not answer in time to compare against, rather than succinctly disagreeing with an answer
+    /// (#8304).
+    pub fn reference_timed_out_alone(&self) -> bool {
+        self.reference == Class::Timeout && self.subject != Class::Timeout
+    }
 }
 
 fn wrapped(tool: &Tool, wrap: Option<&str>) -> Tool {
@@ -181,10 +214,10 @@ fn wrapped(tool: &Tool, wrap: Option<&str>) -> Tool {
     }
 }
 
-fn timed(tool: &Tool, p: &Probe, cwd: &Path) -> Result<(Exec, f64)> {
+fn timed(tool: &Tool, p: &Probe, cwd: &Path, deadline: Duration) -> Result<(Exec, f64)> {
     let t = wrapped(tool, p.wrap.as_deref());
     let start = std::time::Instant::now();
-    let e = exec_within(&t, &p.args, &p.stdin, cwd, DEADLINE)?;
+    let e = exec_within(&t, &p.args, &p.stdin, cwd, deadline)?;
     Ok((e, start.elapsed().as_secs_f64() * 1e3))
 }
 
@@ -196,13 +229,25 @@ pub fn run(
     only: Option<&BTreeSet<String>>,
     cwd: &Path,
 ) -> Result<Vec<Row>> {
+    run_with_subject_deadline(reference, subject, probes, only, cwd, SUBJECT_DEADLINE)
+}
+
+fn run_with_subject_deadline(
+    reference: &Tool,
+    subject: &Tool,
+    probes: &[Probe],
+    only: Option<&BTreeSet<String>>,
+    cwd: &Path,
+    subject_deadline: Duration,
+) -> Result<Vec<Row>> {
     let mut rows = vec![];
     for p in probes {
         if only.is_some_and(|s| !s.contains(&p.id)) {
             continue;
         }
-        let (r, rms) = timed(reference, p, cwd)?;
-        let (s, sms) = timed(subject, p, cwd)?;
+        let ref_deadline = p.reference_deadline.unwrap_or(subject_deadline);
+        let (r, rms) = timed(reference, p, cwd, ref_deadline)?;
+        let (s, sms) = timed(subject, p, cwd, subject_deadline)?;
         rows.push(Row {
             id: p.id.clone(),
             area: p.area.clone(),
@@ -273,8 +318,129 @@ mod tests {
     #[test]
     fn the_checked_in_probes_parse() {
         let text = include_str!("../../../../comparison/jq/probes/robust.tsv");
-        assert!(parse_probes(text).unwrap().len() >= 30);
+        let probes = parse_probes(text).unwrap();
+        assert!(probes.len() >= 30);
+        let many = probes
+            .iter()
+            .find(|p| p.id == "regex-many-matches")
+            .expect("regex-many-matches");
+        assert_eq!(many.reference_deadline, Some(Duration::from_secs(30)));
+        let gsub = probes
+            .iter()
+            .find(|p| p.id == "regex-gsub-large")
+            .expect("regex-gsub-large");
+        assert_eq!(gsub.reference_deadline, None);
         assert!(parse_probes("a\tb\n").is_err());
+    }
+
+    #[test]
+    fn parse_probes_accepts_optional_reference_deadline_column_and_rejects_bad_values() {
+        let ok = parse_probes(
+            "p1\tx\t[]\t-\t-\n\
+             p2\tx\t[]\t-\t-\t-\n\
+             p3\tx\t[]\t-\t-\t30\n",
+        )
+        .unwrap();
+        assert_eq!(ok[0].reference_deadline, None);
+        assert_eq!(ok[1].reference_deadline, None);
+        assert_eq!(ok[2].reference_deadline, Some(Duration::from_secs(30)));
+        for bad in [
+            "a\tb\t[]\t-\t-\t0\n",
+            "a\tb\t[]\t-\t-\tnope\n",
+            "a\tb\t[]\t-\t-\t-5\n",
+            "a\tb\t[]\t-\t-\t30\textra\n",
+        ] {
+            assert!(parse_probes(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// A per-probe reference deadline lets a slow reference finish and agree, without relaxing
+    /// the subject's own deadline; a reference-only timeout is distinguished from both timing out
+    /// (#8304).
+    #[test]
+    fn per_probe_reference_deadline_governs_reference_only_and_classifies_timeouts() {
+        let cwd = Path::new(".");
+        let subject_deadline = Duration::from_millis(120);
+        let fast = sh("echo 1");
+        let slow = sh("sleep 0.3; echo 1");
+        let mut probe = parse_probes("p\tregex\t[]\t-\t-\n").unwrap().pop().unwrap();
+
+        // Without a per-probe override the slow reference hits the default deadline while the fast
+        // subject finishes: reference-only timeout.
+        let ref_to = run_with_subject_deadline(
+            &slow,
+            &fast,
+            std::slice::from_ref(&probe),
+            None,
+            cwd,
+            subject_deadline,
+        )
+        .unwrap();
+        assert!(!ref_to[0].matches);
+        assert_eq!(
+            (ref_to[0].reference, ref_to[0].subject),
+            (Class::Timeout, Class::Ok)
+        );
+        assert!(ref_to[0].reference_timed_out_alone());
+        assert!(ref_to[0].is_ledgered());
+
+        // With a longer reference deadline the same slow reference finishes and matches.
+        probe.reference_deadline = Some(Duration::from_millis(1500));
+        let ref_ok = run_with_subject_deadline(
+            &slow,
+            &fast,
+            std::slice::from_ref(&probe),
+            None,
+            cwd,
+            subject_deadline,
+        )
+        .unwrap();
+        assert!(ref_ok[0].matches);
+        assert_eq!(
+            (ref_ok[0].reference, ref_ok[0].subject),
+            (Class::Ok, Class::Ok)
+        );
+        assert!(!ref_ok[0].reference_timed_out_alone());
+        assert!(!ref_ok[0].is_ledgered());
+
+        // The per-probe reference deadline must NOT relax succinctly's deadline: a slow subject
+        // still times out at `subject_deadline`.
+        let subj_to = run_with_subject_deadline(
+            &fast,
+            &slow,
+            std::slice::from_ref(&probe),
+            None,
+            cwd,
+            subject_deadline,
+        )
+        .unwrap();
+        assert!(!subj_to[0].matches);
+        assert_eq!(
+            (subj_to[0].reference, subj_to[0].subject),
+            (Class::Ok, Class::Timeout)
+        );
+        assert!(!subj_to[0].reference_timed_out_alone());
+        assert!(subj_to[0].is_ledgered());
+
+        // When both tools time out, the row matches, is NOT a reference-only timeout, and is still
+        // ledgered because succinctly hung.
+        probe.reference_deadline = None;
+        let both_to = run_with_subject_deadline(
+            &slow,
+            &slow,
+            std::slice::from_ref(&probe),
+            None,
+            cwd,
+            subject_deadline,
+        )
+        .unwrap();
+        assert!(both_to[0].matches);
+        assert_eq!(
+            (both_to[0].reference, both_to[0].subject),
+            (Class::Timeout, Class::Timeout)
+        );
+        assert!(!both_to[0].reference_timed_out_alone());
+        assert!(both_to[0].is_ledgered());
     }
 
     fn sh(script: &str) -> Tool {

@@ -45,7 +45,7 @@ An id says that a row differs, not how each tool ends, so a row can change under
 entry: `mem-limit-64m-string` went from an exit status to death by a signal between two runs and
 nothing reported it (#7891). A `robust` entry can therefore state the class it accepts for each
 tool, in the words the robustness dimension uses (`ok`, `error` for a non-zero exit, `crash` for
-a signal or a panic, `timeout` for the 10 s deadline):
+a signal or a panic, `timeout` for the probe's deadline, 10 s by default or the per-probe reference deadline in `probes/robust.tsv`):
 
 ```toml
 subject_class = "error"                                # one class
