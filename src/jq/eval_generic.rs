@@ -7245,6 +7245,12 @@ fn yq_node_yaml_text<S: EvalSemantics, C: DocumentCursor>(
     if alias.is_none() && !container && (!scalar_nodes || super::eval::yq_unwraps_scalars()) {
         return None;
     }
+    // Past the width the cursor writer models (go-yaml clamps there) a container keeps the owned
+    // text. A scalar or alias has no nesting to indent, and a block scalar is written at 2.
+    if container && indent > 9 {
+        return None;
+    }
+    let indent = if indent > 9 { 2 } else { indent };
     let mut text = String::new();
     // A node that is not a document's content carries its own standalone head and foot comments,
     // which the node encoded alone prints. The writer prints a container sequence item's itself
@@ -22305,8 +22311,7 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
             if S::TAG == EvalTag::Yq =>
         {
             let owned = owned_or_suppress!(to_owned_with_cursor::<_, S>(&value, cursor), optional);
-            // `to_yaml(N)` takes the indent as yq's encoder reads it; past the width the cursor
-            // writer models (go-yaml clamps there) the owned text stays.
+            // `to_yaml(N)` takes the indent as yq's encoder reads it.
             let indent = match format_type {
                 FormatType::YqYaml(n) => crate::jq::stream::yq_to_yaml_indent_width(*n),
                 _ => 2,
@@ -22315,7 +22320,7 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
             // is still `*name` (the unwrapped root is the alias node), which the node writer gives.
             let unwrapped = yq_yaml_unwrapped_text(&owned).is_some()
                 && !cursor.as_ref().is_some_and(DocumentCursor::is_alias);
-            let node_text = if indent <= 9 && !unwrapped {
+            let node_text = if !unwrapped {
                 yq_node_yaml_text::<S, _>(cursor.as_ref(), &owned, indent, true)
             } else {
                 None

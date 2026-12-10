@@ -49,6 +49,16 @@ const WRAPPED: &[(&str, &str, &str)] = &[
     ("- &x \"q\"\n", ".[0] | @yaml", "\"&x \\\"q\\\"\\n\"\n"),
     ("a: &x \"q\" # c\n", ".a | tostring", "\"q\"\n"),
     ("a: &x 1\n", ".a | tostring", "\"1\"\n"),
+    // A later document's head comment, and one behind a byte-order mark.
+    (
+        "x\n---\n# h\ny\n",
+        ". | to_yaml",
+        "\"x\\n\"\n\"# h\\ny\\n\"\n",
+    ),
+    ("\u{feff}# h\ny\n", ". | to_yaml", "\"# h\\ny\\n\"\n"),
+    // A width past what a collection is indented by still writes the node.
+    ("a: &x \"q\"\n", ".a | to_yaml(10)", "\"&x \\\"q\\\"\\n\"\n"),
+    ("a: &x |\n  t\n", ".a | to_yaml(12)", "\"&x |\\n  t\\n\"\n"),
 ];
 
 /// (document, filter, stdout under the default YAML output).

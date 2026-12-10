@@ -1720,13 +1720,14 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
     }
 
     /// What stands above a document's own content: the header yq slurps off the first document,
-    /// then its leading comment block. Behind a byte-order mark no header holds the first
-    /// document's leading block, so a scalar root there drops its head as a later document's does
-    /// (#7084).
+    /// then its leading comment block. `keep_head` writes that block wherever the document stands;
+    /// without it only the first document writes it, and not behind a byte-order mark, where no
+    /// header holds the block and a printed scalar root drops it as a later document's does
+    /// (#7084). A printed collection keeps it, and so does an encoded scalar (#8662).
     fn write_document_head<Out: core::fmt::Write>(
         &self,
         out: &mut Out,
-        is_collection_root: bool,
+        keep_head: bool,
     ) -> core::fmt::Result {
         let is_first_document = self.bp_pos == FIRST_DOCUMENT_BP;
         if is_first_document {
@@ -1734,7 +1735,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
             let _region = RegionGuard::enter(StreamRegion::LeadingContent);
             write_yq_header(out, self.text, self.index)?;
         }
-        if (is_first_document && !self.index.after_bom()) || is_collection_root {
+        if (is_first_document && !self.index.after_bom()) || keep_head {
             self.write_head_comments_at(out, "", self.bp_pos)?;
         }
         Ok(())
@@ -10065,7 +10066,7 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
         let node = self.resolve_bare_seq_item();
         let mut head = String::new();
         if node.is_document_content() {
-            node.write_document_head(&mut head, false).ok()?;
+            node.write_document_head(&mut head, true).ok()?;
         }
         let child_indent = indent.unit.to_string().repeat(indent.width);
         let mut value = String::new();
