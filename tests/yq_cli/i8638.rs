@@ -61,9 +61,24 @@ fn a_bad_merge_key_before_a_later_one_is_the_one_named() -> Result<()> {
 }
 
 #[test]
-fn an_alias_value_is_followed_once() -> Result<()> {
-    // A cycle through an ordinary field's alias ends rather than looping.
-    let (_, _, code) = run_yq_stdin_with_stderr(".", "a: &a {y: *a, k: 1}\n", SPEC)?;
-    assert!(code == 0 || code == 1 || code == 2, "exit code {code}");
+fn what_an_alias_names_is_not_walked_from_an_ordinary_field() -> Result<()> {
+    // yq writes `y`'s value without merging it, so only the mapping's own `<<` is named.
+    for input in [
+        "b: &m {<<: true}\na: {y: *m, <<: 1.5}\n",
+        "b: &m {<<: true}\na: {y: [*m], <<: 1.5}\n",
+    ] {
+        refused(input, "!!float")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_bad_merge_key_inside_a_complex_key_comes_first() -> Result<()> {
+    for input in [
+        "a: {? {x: {<<: true}} : 1, <<: 1.5}\n",
+        "a: {? [{<<: true}] : 1, <<: 1.5}\n",
+    ] {
+        refused(input, "!!bool")?;
+    }
     Ok(())
 }

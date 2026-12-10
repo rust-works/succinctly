@@ -6922,26 +6922,18 @@ fn first_refused_merge_source<W: AsRef<[u64]>>(
         }
         Some(node)
     }
-    /// The tag refused inside an ordinary field's value, under the spec flag: a mapping's own and
-    /// nested `<<` entries, or those of a sequence's elements, in document order. An alias is
-    /// followed once (`walked`), so a cycle ends.
+    /// The tag refused inside an ordinary field's key or value, under the spec flag: a mapping's own
+    /// and nested `<<` entries, or those of a sequence's elements, in document order. An alias is
+    /// not followed: yq's encoder writes what an alias names without merging it, so a bad `<<` only
+    /// the alias reaches is not refused there (#8638).
     fn plain_value<W: AsRef<[u64]>>(
-        value: YamlCursor<'_, W>,
+        node: YamlCursor<'_, W>,
         spec: bool,
         walked: &mut alloc::collections::BTreeSet<usize>,
     ) -> Option<String> {
-        if !spec {
+        if !spec || node.is_alias() {
             return None;
         }
-        let node = if value.is_alias() {
-            let node = named(value)?;
-            if !walked.insert(node.bp_pos) {
-                return None;
-            }
-            node
-        } else {
-            value
-        };
         match classify_merge_node(node) {
             MergeNode::Mapping => first_refused_merge_source(node, spec, walked),
             MergeNode::Sequence(mut items) => {
@@ -7000,10 +6992,12 @@ fn first_refused_merge_source<W: AsRef<[u64]>>(
             is_merge_key_value(&key)
         };
         if !merges {
-            // yq's encoder reaches an ordinary field's value before a later `<<` of this mapping, so
-            // a refusal inside it is the one named (#8638).
-            if let Some(tag) = plain_value(field.value_cursor(), spec, walked) {
-                return Some(tag);
+            // yq's encoder reaches an ordinary field's key and value before a later `<<` of this
+            // mapping, so a refusal inside them is the one named (#8638).
+            let found = plain_value(field.key_cursor, spec, walked)
+                .or_else(|| plain_value(field.value_cursor(), spec, walked));
+            if found.is_some() {
+                return found;
             }
             continue;
         }
