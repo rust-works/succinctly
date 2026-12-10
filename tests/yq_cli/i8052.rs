@@ -53,6 +53,19 @@ const ROWS: &[(&str, &str)] = &[
         r#".b | map((select(key == "x") | select(. > 5) | 1), (select(key == "q") | 2))"#,
         r"[1,2]",
     ),
+    // A literal whose own prefix matched a member is not built again; a later one still is.
+    (
+        r#".b | map((select(key == "x") | 1 | select(. > 5)), key)"#,
+        r#"["x","y"]"#,
+    ),
+    (
+        r#".b | map((select(key == "x") | 1 | select(. > 5) | 2), key)"#,
+        r#"[2,"x","y"]"#,
+    ),
+    (
+        r#".b | map((select(key == "x") | 1 | select(. > 5)), (select(key == "q") | 2))"#,
+        r"[2]",
+    ),
     // An `as` body is a pipe of its own per binding: a literal after an emptied stage runs once.
     (r#".b | map(. as $v | select(key == "x") | 3)"#, r"[3,3]"),
     (r#".b | map(. as $v | select(key == "q") | 3)"#, r"[3,3]"),
