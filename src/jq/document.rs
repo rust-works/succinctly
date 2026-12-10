@@ -935,6 +935,13 @@ pub trait DocumentCursor: Sized + Copy + Clone {
         false
     }
 
+    /// Whether this cursor is an element of a sequence in a document that holds comments, whose
+    /// head and foot comments [`Self::stream_yaml_as_document`] writes for a container (#8498).
+    /// `false` for formats with no comments.
+    fn is_sequence_item_with_comments(&self) -> bool {
+        false
+    }
+
     /// Whether the document holds a comment anywhere -- a line, head or foot comment, or a
     /// header line yq reads as one -- so a writer that would look for comments node by node can
     /// skip the walk on a document without any (#6922). `false` for formats with no comments.

@@ -1577,6 +1577,16 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         let value = resolved.value();
         let is_collection_root = matches!(value, YamlValue::Mapping(_) | YamlValue::Sequence(_));
         let mut dash_comment: Option<String> = None;
+        // #8498: a collection that is a sequence item keeps the item's head and foot comments when
+        // it is printed as its own result; a scalar item's are dropped, as yq drops them. Held as
+        // the wrapper's and the item's own positions: the comments stay on an alias item.
+        let item = if !is_document && is_collection_root {
+            self_
+                .sequence_item_wrapper()
+                .map(|wrapper| (wrapper.bp_pos, self_.bp_pos))
+        } else {
+            None
+        };
         if is_document {
             if is_first_document {
                 // #5416: yq keeps this header apart from the document, so a colorizer must too.
@@ -1589,6 +1599,9 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                 self_.write_head_comments_at(out, "", self_.bp_pos)?;
             }
         } else if is_collection_root {
+            if let Some((wrapper_bp, item_bp)) = item {
+                self_.write_item_head_comments_at(out, "", wrapper_bp, item_bp)?;
+            }
             // #4256: a container that is a bare-dash item's value prints the comment after its
             // dash as a head line (`.a[1]` on `- # own` / `  c: 2` is `# own` / `c: 2` in yq);
             // a scalar item's comment is dropped, as yq drops it.
@@ -1704,6 +1717,8 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                 // #5416: yq adds these to the text it colors, in grey of its own.
                 let _region = RegionGuard::enter(StreamRegion::TrailingContent);
                 self_.write_foot_comments_at(out, "", self_.bp_pos)?;
+            } else if let Some((wrapper_bp, item_bp)) = item {
+                self_.write_item_foot_comments_at(out, "", wrapper_bp, item_bp)?;
             }
         }
         Ok(())
@@ -10022,6 +10037,12 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
     #[inline]
     fn is_first_document_content(&self) -> bool {
         self.bp_pos == FIRST_DOCUMENT_BP && YamlCursor::is_document_content(self)
+    }
+
+    fn is_sequence_item_with_comments(&self) -> bool {
+        self.resolve_bare_seq_item()
+            .sequence_item_wrapper()
+            .is_some()
     }
 
     fn style_less(&self) -> bool {

@@ -7242,10 +7242,11 @@ fn yq_node_yaml_text<S: EvalSemantics, C: DocumentCursor>(
         return None;
     }
     let mut text = String::new();
-    // A node that is not a document's content (a sequence item) carries its own standalone head
-    // and foot comments, which the document writer leaves to the document (a navigated result
-    // prints without them); the node encoded alone prints them.
-    let own_lines = !cursor.is_document_content();
+    // A node that is not a document's content carries its own standalone head and foot comments,
+    // which the node encoded alone prints. The writer prints a container sequence item's itself
+    // (#8498), so only an alias item's and a node outside a sequence are written here.
+    let own_lines = !cursor.is_document_content()
+        && (alias.is_some() || !cursor.is_sequence_item_with_comments());
     if own_lines {
         for line in cursor.head_comment_raw() {
             text.push_str(&line);
