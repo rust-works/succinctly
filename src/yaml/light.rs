@@ -6350,9 +6350,8 @@ const COMPLEX_KEY_CONTENT_MAX_NODES: usize = 64;
 /// by, and one nested in a sequence key must not be compared by content when
 /// the same mapping at the root is not.
 ///
-/// Rendered from the key's own value, not its cursor: for a sequence key the
-/// cursor is a wrapper that renders one level too deep (`[[1]]`), which is
-/// harmless because it is the same for every key.
+/// Rendered from the collection itself, not from the node a flow collection key
+/// stands inside: an alias key names the collection (#8684).
 fn complex_key_content<W: AsRef<[u64]>>(key: &YamlCursor<'_, W>) -> Option<String> {
     fn sequence<W: AsRef<[u64]>>(
         elements: YamlElements<'_, W>,
@@ -6419,7 +6418,7 @@ fn complex_key_content<W: AsRef<[u64]>>(key: &YamlCursor<'_, W>) -> Option<Strin
 
     let mut rendered = String::new();
     let mut budget = COMPLEX_KEY_CONTENT_MAX_NODES;
-    let rendered_ok = match key.value() {
+    let rendered_ok = match key_collection(*key).unwrap_or(*key).value() {
         YamlValue::Sequence(elements) => sequence(elements, &mut rendered, 0, &mut budget),
         // An alias used as a key (`*k : v`) is the key it names, so two uses
         // of one anchor are one key.
@@ -6805,7 +6804,8 @@ fn upsert_field<'a, W: AsRef<[u64]>>(
                     target: Some(target),
                     ..
                 } => target.bp_pos,
-                _ => key.bp_pos,
+                // The collection, which is the node an alias names (#8684).
+                _ => key_collection(key).map_or(key.bp_pos, |collection| collection.bp_pos),
             })
         };
         match positions.by_identity.get(&identity) {
@@ -11464,6 +11464,41 @@ fn compact_yaml_indent(indent: &str) -> String {
     next
 }
 
+/// The collection a mapping key is, if it is one: a block collection is the key
+/// node itself, and a flow collection stands inside a node of its own.
+fn key_collection<W: AsRef<[u64]>>(own_key: YamlCursor<'_, W>) -> Option<YamlCursor<'_, W>> {
+    let content = if own_key.is_container() {
+        Some(own_key)
+    } else {
+        own_key.first_child().filter(YamlCursor::is_container)
+    };
+    content.filter(|key| !key.is_alias())
+}
+
+/// A collection key's properties as written (`&a !!seq`). They sit on the key's
+/// own node, or on the collection inside it.
+fn key_collection_properties<W: AsRef<[u64]>>(
+    own_key: YamlCursor<'_, W>,
+    collection: YamlCursor<'_, W>,
+) -> String {
+    let anchor = own_key.anchor().or_else(|| collection.anchor());
+    let tag = own_key
+        .explicit_tag_at(None)
+        .or_else(|| collection.explicit_tag_at(None));
+    let mut properties = String::new();
+    if let Some(anchor) = anchor {
+        properties.push('&');
+        properties.push_str(anchor);
+    }
+    if let Some(tag) = tag {
+        if !properties.is_empty() {
+            properties.push(' ');
+        }
+        properties.push_str(tag);
+    }
+    properties
+}
+
 /// Write a mapping field's key.
 ///
 /// A key anchor (`&k key: 1`) is written first, mirroring
@@ -11484,6 +11519,28 @@ fn write_yaml_field_key<W: AsRef<[u64]>, Out: core::fmt::Write>(
     field: YamlField<'_, W>,
     flow: bool,
 ) -> StreamResult {
+    // #8684: a collection key in a flow mapping is `? [a] : v`, or `&k []: v` when it is empty, as
+    // in yq. Its text is empty, which would be written as `""`, and an alias to its anchor would
+    // then read back as that. A block mapping's collection key is `write_yaml_block_field_key`'s.
+    if flow {
+        let own_key = field.key_cursor();
+        if let Some(collection) = key_collection(own_key) {
+            let properties = key_collection_properties(own_key, collection);
+            let empty = collection.first_child().is_none();
+            if !empty {
+                out.write_str("? ")?;
+            }
+            if !properties.is_empty() {
+                out.write_str(&properties)?;
+                out.write_char(' ')?;
+            }
+            collection.stream_yaml_value(out, "", 0, ' ', false, false)?;
+            if !empty {
+                out.write_char(' ')?;
+            }
+            return Ok(());
+        }
+    }
     // #5469: an alias used as a key stays an alias, as a value does (#712). yq writes a space
     // before the `:` in block context (`*a : 1`), where a `:` straight after the name would read
     // as part of it, and none in flow context (`{*a: 1}`).
@@ -11566,30 +11623,8 @@ fn write_yaml_block_field_key<W: AsRef<[u64]>, Out: core::fmt::Write>(
     // `? ` and with its lines one step in, as yq writes it. The text of such a key is empty, which
     // `write_yaml_field_key` would write as `""`.
     let own_key = field.key_cursor();
-    // A block collection is the key node itself; a flow collection stands inside a node of its own.
-    let key_content = if own_key.is_container() {
-        Some(own_key)
-    } else {
-        own_key.first_child().filter(YamlCursor::is_container)
-    };
-    if let Some(key_cursor) = key_content.filter(|key| !key.is_alias()) {
-        // The properties sit on the key's own node, or on the collection inside it (a flow key).
-        let anchor = own_key.anchor().or_else(|| key_cursor.anchor());
-        let tag = own_key
-            .explicit_tag_at(None)
-            .or_else(|| key_cursor.explicit_tag_at(None));
-        // The properties as written (`&a !!seq`), with a blank after them where more follows.
-        let mut properties = String::new();
-        if let Some(anchor) = anchor {
-            properties.push('&');
-            properties.push_str(anchor);
-        }
-        if let Some(tag) = tag {
-            if !properties.is_empty() {
-                properties.push(' ');
-            }
-            properties.push_str(tag);
-        }
+    if let Some(key_cursor) = key_collection(own_key) {
+        let properties = key_collection_properties(own_key, key_cursor);
         // An empty `[]` or `{}` is a simple key, which yq writes without the `? `.
         if key_cursor.first_child().is_none() {
             if !properties.is_empty() {
@@ -15829,7 +15864,8 @@ mod tests {
             .root(yaml)
             .stream_yaml_document(&mut out, IndentSpec::COMPACT, true)
             .unwrap();
-        assert_eq!(out, "{\"\": v, k: hello}");
+        // #8684: the collection key is written as one, as yq writes it in a flow mapping.
+        assert_eq!(out, "{? {a: 1} : v, k: hello}");
     }
 
     #[test]
@@ -15844,7 +15880,7 @@ mod tests {
             .root(yaml)
             .stream_yaml_document(&mut out, IndentSpec::COMPACT, false)
             .unwrap();
-        assert_eq!(out, "{k: hello, \"\": v}");
+        assert_eq!(out, "{k: hello, ? {a: 1} : v}");
     }
 
     #[test]

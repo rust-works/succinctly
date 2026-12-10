@@ -15927,7 +15927,8 @@ fn test_flow_keyed_mapping_is_not_reported_as_flow_style_1188() -> Result<()> {
     // #6496: written as the explicit key it is, as yq writes it.
     assert_eq!((code, out.as_str()), (0, "? [a, b]\n: value\nz: 1\n"));
     let (out, code) = run_yq_stdin(".", "{[a]: v}\n", &[])?;
-    assert_eq!((code, out.as_str()), (0, "{\"\": v}\n"));
+    // #8684: and inside a flow mapping, the explicit flow form.
+    assert_eq!((code, out.as_str()), (0, "{? [a] : v}\n"));
     let (out, code) = run_yq_stdin(".", "k: [a, b]\nm: {c: 1}\n", &[])?;
     assert_eq!((code, out.as_str()), (0, "k: [a, b]\nm: {c: 1}\n"));
     Ok(())

@@ -751,9 +751,19 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
     /// This is equivalent to yq's `alias` function.
     #[inline]
     pub fn get_alias_anchor_name(&self, bp_pos: usize) -> Option<&str> {
-        let target_bp_pos = self.aliases.get(&bp_pos)?;
+        let target_bp_pos = *self.aliases.get(&bp_pos)?;
+        self.anchor_name_of_target(target_bp_pos)
+    }
+
+    /// The name an alias to `target_bp_pos` is written with.
+    ///
+    /// A flow collection used as a mapping key is wrapped in a key node, and the
+    /// `&name` is recorded on that wrapper while an alias points at the
+    /// collection, which opens just after it (#8684).
+    fn anchor_name_of_target(&self, target_bp_pos: usize) -> Option<&str> {
         self.bp_to_anchor
-            .get(target_bp_pos)
+            .get(&target_bp_pos)
+            .or_else(|| self.bp_to_anchor.get(&target_bp_pos.checked_sub(1)?))
             .map(alloc::string::String::as_str)
     }
 
@@ -963,10 +973,9 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
                 return Err(YamlError::AliasCycle {
                     offset: self.bp_to_text_pos(alias_bp).unwrap_or(0),
                     name: self
-                        .bp_to_anchor
-                        .get(&target_bp)
-                        .cloned()
-                        .unwrap_or_default(),
+                        .anchor_name_of_target(target_bp)
+                        .unwrap_or_default()
+                        .into(),
                 });
             }
         }

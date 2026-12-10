@@ -3929,7 +3929,7 @@ An empty `[]` or `{}` key is written `[]: v`, a simple key.
 A collection key under a compact sequence entry starts its value, and its own first line, at the column its continuation lines stand at (`: - v` under `-I=4`), and on a line of its own when there is no room for a blank (`-I=3`), as yq does ([#6738](https://github.com/rust-works/succinctly/issues/6738)).
 A value's comment on the `:` line of a collection key moves to the end of its text in yq (`: x # c`) and is dropped here.
 A comment on the `?` line above a block collection key (`? # c` / `  - p`) is written at the end of the key's first line in yq (`? - p # c`) and is dropped here.
-A flow mapping that holds a collection key (`{[a]: v}`) still writes `{"": v}` where yq writes `{? [a] : v}`: the flow writer has no explicit-key form for it.
+A flow mapping that holds a collection key is written with the explicit form, `{? [a] : v}`, and an empty collection key without it (`{[]: v}`), as yq does ([#8684](https://github.com/rust-works/succinctly/issues/8684)).
 The routes that build an owned value still write the key as `""`, since the key is a string by then ([#6547](https://github.com/rust-works/succinctly/issues/6547)): `-P`, `keys`, `to_entries`, `sort_keys(.)`, `. as $x | $x` and a write.
 `[.]` is one of them only for a document with a comment or an alias; otherwise it is an array of nodes (next paragraph) and writes the key node.
 
