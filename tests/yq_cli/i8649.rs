@@ -24,7 +24,7 @@ fn a_truncating_read_of_a_map_raises_a_later_error_8649() -> Result<()> {
 }
 
 #[test]
-fn a_map_that_cannot_raise_still_answers_8649() -> Result<()> {
+fn a_map_whose_elements_all_succeed_still_answers_8649() -> Result<()> {
     for (filter, expected) in [
         ("map(.) | .[0]", "1\n"),
         ("map(. - 1) | .[0]", "0\n"),
