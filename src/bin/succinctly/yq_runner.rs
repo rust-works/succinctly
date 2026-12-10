@@ -5556,12 +5556,6 @@ fn emptied_by_dels(len: usize, targets: &[RelTarget<'_>]) -> bool {
     if len == 0 {
         return false;
     }
-    if targets
-        .iter()
-        .any(|(steps, kind, ..)| *kind == WriteKind::Del && matches!(steps, [PathStep::Each]))
-    {
-        return true;
-    }
     let mentions: Vec<usize> = targets
         .iter()
         .filter_map(|(steps, kind, ..)| match (steps, kind) {

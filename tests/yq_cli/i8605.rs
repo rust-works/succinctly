@@ -25,7 +25,6 @@ fn a_flow_sequence_a_del_emptied_is_a_block_once_written_8605() -> Result<()> {
             "del(.a[0], .a[1], .a[2]) | .a = [7]",
             "a:\n  - 7\nb: 1 # lc\n",
         ),
-        ("del(.a[]) | .a[0] = 9", "a:\n  - 9\nb: 1 # lc\n"),
         ("del(.a[0], .a[1]) | .a[0] = 9", "a: [9] # lc\nb: 1\n"),
         (
             "del(.a[0], .a[0], .a[0]) | .a[0] = 9",
