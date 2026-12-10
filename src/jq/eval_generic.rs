@@ -4792,18 +4792,11 @@ fn to_owned_with_comments_impl<V: DocumentValue, S: EvalSemantics>(
         if !is_collection && (!is_document_root || !is_first_document) {
             *comments.meta_mut() = comments.meta().with_head_foot(Vec::new(), Vec::new());
         }
-        // #4086: the first document's `---` marker (and the comments and blank lines
-        // before it) is printed back verbatim before the document on any write, and
-        // stands in for the head comments it already contains. The comments after the
-        // marker are the first node's head; an empty collection has none, and keeps
-        // them in the preamble as a scalar does (#7099).
-        let has_first_node = match &v {
-            OwnedValue::Object(map) => !map.is_empty(),
-            OwnedValue::Array(items) => !items.is_empty(),
-            _ => false,
-        };
+        // #4086: the first document's `---` marker, with the comments and blank lines
+        // around it, is printed back verbatim before the document on any write, and
+        // stands in for the head comments it already contains (#7240).
         if is_document_root && is_first_document {
-            if let Some(preamble) = DocumentCursor::document_preamble(c, !has_first_node) {
+            if let Some(preamble) = DocumentCursor::document_preamble(c) {
                 let meta = comments.meta();
                 let foot = meta.foot_comment().to_vec();
                 *comments.meta_mut() = meta
@@ -7185,29 +7178,6 @@ pub fn format_yq_encoder_from_tree<C: DocumentCursor>(
         }
         // What the header holds is not the node's own comment as well.
         comments.own.head.clear();
-        // After an explicit `---` the tree holds the header's comments as the first node's head,
-        // wherever a write or a sort has put that node.
-        if meta.preamble().is_some() {
-            match (&mut comments.members, &original.members) {
-                (EncoderMembers::Map(entries), EncoderMembers::Map(originals)) => {
-                    if let Some(first) =
-                        originals.first().filter(|f| f.key_comments.head.is_empty())
-                    {
-                        for entry in entries.iter_mut().filter(|e| e.key == first.key) {
-                            entry.key_comments.head.clear();
-                        }
-                    }
-                }
-                (EncoderMembers::Seq(items), EncoderMembers::Seq(originals))
-                    if originals.first().is_some_and(|f| f.own.head.is_empty()) =>
-                {
-                    if let Some(item) = items.first_mut() {
-                        item.own.head.clear();
-                    }
-                }
-                _ => {}
-            }
-        }
     }
     // A TOML file's first entry has its head comment in the leading block; it goes back to that entry.
     if matches!(encoder, YqOutputEncoder::Toml(TomlCommentSource::Toml)) {
@@ -71048,8 +71018,8 @@ mod tests {
         );
         assert_eq!(
             preamble_of(b"---\n# c\na: 1\n").as_deref(),
-            Some("---\n"),
-            "a comment after is the key's"
+            Some("---\n# c\n"),
+            "a comment after is the header's too (#7240)"
         );
         assert_eq!(preamble_of(b"a: 1\n"), None);
         assert_eq!(preamble_of(b"# only\na: 1\n"), None);
@@ -71071,7 +71041,7 @@ mod tests {
         );
         assert_eq!(
             preamble_of(b"---\n\t\n# c\na: 1\n").as_deref(),
-            Some("---\n# \t\n"),
+            Some("---\n# \t\n# c\n"),
             "a line of blanks after the marker is `# ` and the line"
         );
         assert_eq!(
