@@ -360,9 +360,9 @@ mod tests {
     #[test]
     fn per_probe_reference_deadline_governs_reference_only_and_classifies_timeouts() {
         let cwd = Path::new(".");
-        let subject_deadline = Duration::from_millis(120);
+        let subject_deadline = Duration::from_millis(300);
         let fast = sh("echo 1");
-        let slow = sh("sleep 0.3; echo 1");
+        let slow = sh("sleep 0.7; echo 1");
         let mut probe = parse_probes("p\tregex\t[]\t-\t-\n").unwrap().pop().unwrap();
 
         // Without a per-probe override the slow reference hits the default deadline while the fast
@@ -385,7 +385,7 @@ mod tests {
         assert!(ref_to[0].is_ledgered());
 
         // With a longer reference deadline the same slow reference finishes and matches.
-        probe.reference_deadline = Some(Duration::from_millis(1500));
+        probe.reference_deadline = Some(Duration::from_secs(3));
         let ref_ok = run_with_subject_deadline(
             &slow,
             &fast,
