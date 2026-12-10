@@ -1725,13 +1725,14 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
     /// to fold into and keeps the ordinary terminator (verified: `a: 1\n---\n`
     /// prints `a: 1\n---\n\n` in real yq, the blank line coming from the
     /// terminator alone) -- `bp_pos == FIRST_DOCUMENT_BP` is what tells the
-    /// two apart.
+    /// two apart. A first document with no header at all (`%TAG ! t:` /
+    /// `---`, a lone `&a`, or any text behind a byte-order mark, #5357) has
+    /// nothing to supply the line break and keeps the terminator too (#8664).
     pub fn is_header_only_document(&self) -> bool {
         let self_ = self.resolve_bare_seq_item();
-        // After a byte-order mark there is no header to carry the line break (#5357).
         self_.is_document_content()
-            && !self_.index.after_bom()
             && self_.bp_pos == FIRST_DOCUMENT_BP
+            && self_.header_end() > 0
             && matches!(
                 self_.resolve_alias_target_cursor().unwrap_or(self_).value(),
                 YamlValue::Null
