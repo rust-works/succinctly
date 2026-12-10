@@ -8277,7 +8277,9 @@ that is `--- 42` also loses the marker and the blanks after it from its columns 
 `line`/`column` builtins renumber (`yq_position_preamble`).
 
 A `--- # c` line is header too where yq preprocesses one, with the line it takes with it (#8615).
-Still different ([#8618](https://github.com/rust-works/succinctly/issues/8618)): that line is counted under `--front-matter`; an input that is header and nothing else is `[0,0]` in yq and the end of the text here (`--- # c` / `&b [1]` is `[1,15]`);
+Front matter follows the same rule, and `--eval-all` applies it to the first file only, as yq does (#8618).
+Still different ([#8618](https://github.com/rust-works/succinctly/issues/8618)): an input that is header and nothing else is `[0,0]` in yq and the end of the text here (`--- # c` / `&b [1]` is `[1,15]`);
+a file converted from another format (`-p toml`, `xml`, `props`, `csv`, `ini`) is `[0,0]` in yq and the position in the converted text here;
 an empty document after the first (`a: 1` / `---`) is `[3,1]` in yq and `[2,5]` here; and a leading U+0085 break is counted by yq and not here.
 Only a `%YA..` directive is slurped, as in the printed header: `%TAG` is content.
 The renumbering lives in the `DocumentCursor` impl that only the `line`/`column` builtins call; `succinctly jq` never holds

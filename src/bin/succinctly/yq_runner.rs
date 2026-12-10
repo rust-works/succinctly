@@ -1598,12 +1598,14 @@ fn build_yq_source(
     } else {
         YamlIndex::build_yq(bytes)
     }?;
-    if !had_bom
-        && transcoded_input().is_none()
-        && HEADER_PREPROCESS.load(std::sync::atomic::Ordering::Relaxed)
-        && !FRONT_MATTER_RUN.load(std::sync::atomic::Ordering::Relaxed)
-    {
-        index.mark_slurped_header();
+    if !had_bom && transcoded_input().is_none() {
+        if HEADER_PREPROCESS.load(std::sync::atomic::Ordering::Relaxed)
+            && !FRONT_MATTER_AFTER_BOM.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            index.mark_slurped_header();
+        } else {
+            index.mark_unslurped_positions();
+        }
     }
     // #7031: the text a `-p props` run reads records the quoting its transcode chose, where yq's
     // properties nodes have none.
@@ -2680,6 +2682,7 @@ fn apply_front_matter(
     // there is no refusal here and the source's name is not needed.
     let _ = name;
     let fm = front_matter::split_front_matter(&raw_bytes, had_bom);
+    FRONT_MATTER_AFTER_BOM.store(had_bom, std::sync::atomic::Ordering::Relaxed);
     // yq reads the front matter as a file of its own, so the break after its leading `--- text`
     // line is lost as at the top of any input (#6276, #8253: `--- x` / `yyy` is `"xyyy"`), except
     // after a byte-order mark, which yq keeps in it, and under `--header-preprocess=false`.
@@ -16413,16 +16416,14 @@ fn unescape_lua_option(text: &str) -> String {
 /// one of its decoder's preferences.
 static HEADER_PREPROCESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-/// Whether the run has `--front-matter`, whose text [`build_yq_source`] does not mark as having a
-/// preprocessed header: after a byte-order mark yq reads it with none (#8615).
-static FRONT_MATTER_RUN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether the front matter read last came after a byte-order mark. yq then reads it with no header
+/// to preprocess, so [`build_yq_source`] counts its `line`s from its first line (#8615, #8618).
+static FRONT_MATTER_AFTER_BOM: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     HEADER_PREPROCESS.store(args.header_preprocess, std::sync::atomic::Ordering::Relaxed);
-    FRONT_MATTER_RUN.store(
-        args.front_matter.is_some(),
-        std::sync::atomic::Ordering::Relaxed,
-    );
+    FRONT_MATTER_AFTER_BOM.store(false, std::sync::atomic::Ordering::Relaxed);
     // #7025: yq's `--string-interpolation` is a process-wide setting of its lexer.
     succinctly::jq::set_yq_string_interpolation(args.string_interpolation);
     // #7025: yq's `--yaml-fix-merge-anchor-to-spec` is a process-wide setting of its traversal.

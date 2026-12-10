@@ -499,9 +499,17 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
 
     /// Records that the text was read as yq reads a YAML input whose leading header it
     /// preprocesses (`--header-preprocess`), which a `line` number depends on (#8615). Not for
-    /// front matter, a text read after a byte-order mark or a transcoded input.
+    /// a text read after a byte-order mark or a transcoded input.
     pub fn mark_slurped_header(&mut self) {
         self.slurped_header = true;
+    }
+
+    /// Records that yq reads this text with no header to preprocess (front matter after a
+    /// byte-order mark, or under `--header-preprocess=false`), so `line` and `column` count every
+    /// line of it (#8618). Call it before the first `line` is asked for.
+    pub fn mark_unslurped_positions(&mut self) {
+        // A later call cannot change a measured preamble, and no caller makes one.
+        let _ = self.yq_preamble.set((0, 0));
     }
 
     /// Whether [`Self::mark_slurped_header`] was called on this index.

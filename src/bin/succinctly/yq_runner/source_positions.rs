@@ -129,7 +129,14 @@ impl Source {
         let node = loaded.resolve(root, document, path)?;
         // The key of a member is the sibling before its value, in both indexed formats.
         let node = if at_key { node.prev_sibling()? } else { node };
-        Some((node.line(), node.column()))
+        // yq slurps a header off the first file of an `--eval-all` run only (#8154), so only that
+        // file's lines are counted from its first content line, as the streaming route counts
+        // them (the trait's `line`, not the cursor's own editor line, #8618).
+        if self.file == 0 {
+            Some((DocumentCursor::line(&node), DocumentCursor::column(&node)))
+        } else {
+            Some((node.line(), node.column()))
+        }
     }
 }
 
