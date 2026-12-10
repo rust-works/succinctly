@@ -22,6 +22,9 @@
 //!   offset; an IANA name or an unset `TZ` is UTC.
 //! - `no_std`: UTC.
 //!
+//! yq's date functions read the zone through [`GoLocal`] instead, which reads `TZ`
+//! as Go does (#7618): a zone file or UTC, never a POSIX string.
+//!
 //! The labels are the *true* ones, not jq 1.7.1's: that jq labels a
 //! daylight-time instant with its zone's standard offset and abbreviation (and
 //! on glibc prints `+0000` for `%z` in every zone); jq 1.8.2 prints the true
@@ -107,12 +110,14 @@ pub(crate) fn tzname() -> [Option<String>; 2] {
     backend::tzname()
 }
 
-/// Go's `time.Local` for [`super::go_time`]: this module's zone, whatever its backend.
+/// Go's `time.Local` for [`super::go_time`], the zone yq's date functions read: the system zone
+/// when `TZ` is unset, else the zone file `TZ` names, else UTC (#7618). The backends without a
+/// zone database answer UTC.
 pub(crate) struct GoLocal;
 
 impl super::go_time::Location for GoLocal {
     fn lookup(&self, unix: i64) -> (String, i64) {
-        let zone = at_instant(unix);
+        let zone = backend::go_local_at(unix);
         (zone.name, zone.offset_secs)
     }
 
@@ -122,11 +127,11 @@ impl super::go_time::Location for GoLocal {
     /// offset wins; otherwise any zone of that name does.
     fn lookup_name(&self, name: &str, unix: i64) -> Option<i64> {
         const HALF_YEAR: i64 = 182 * 86_400;
-        let candidates = [unix, unix - HALF_YEAR, unix + HALF_YEAR].map(at_instant);
+        let candidates = [unix, unix - HALF_YEAR, unix + HALF_YEAR].map(backend::go_local_at);
         let named = || candidates.iter().filter(|zone| zone.name == name);
         named()
             .find_map(|zone| {
-                let in_effect = at_instant(unix - zone.offset_secs);
+                let in_effect = backend::go_local_at(unix - zone.offset_secs);
                 (in_effect.name == name).then_some(in_effect.offset_secs)
             })
             .or_else(|| named().next().map(|zone| zone.offset_secs))
@@ -151,6 +156,10 @@ mod backend_utc {
     }
 
     pub(super) fn zone_at(_utc_secs: i64) -> LocalZone {
+        LocalZone::utc()
+    }
+
+    pub(super) fn go_local_at(_utc_secs: i64) -> LocalZone {
         LocalZone::utc()
     }
 
@@ -205,6 +214,33 @@ mod backend_jiff {
             None => TimeZone::system(),
             Some(tz) => from_tz(&tz, zoneinfo_dir().as_os_str()),
         })
+    }
+
+    /// Go's `time.Local` (#7618), read once per process as [`system`] is.
+    fn go_system() -> &'static TimeZone {
+        static ZONE: OnceLock<TimeZone> = OnceLock::new();
+        ZONE.get_or_init(|| match std::env::var_os("TZ") {
+            None => TimeZone::system(),
+            Some(tz) => from_go_tz(&tz, std::ffi::OsStr::new("/usr/share/zoneinfo")),
+        })
+    }
+
+    /// The zone Go's `initLocal` makes of a `TZ` that is set (#7618): one leading `:` is dropped,
+    /// then an empty value and `UTC` are UTC, and anything else is the TZif file [`zone_file`]
+    /// opens, else UTC. Unlike libc ([`from_tz`]), Go reads no POSIX string, so `JST-9` and
+    /// `EST5EDT4` are UTC, and it does not read `TZDIR`.
+    fn from_go_tz(tz: &std::ffi::OsStr, dir: &std::ffi::OsStr) -> TimeZone {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = tz.as_bytes();
+        let name = std::ffi::OsStr::from_bytes(bytes.strip_prefix(b":").unwrap_or(bytes));
+        if name.is_empty() || name == "UTC" {
+            return TimeZone::UTC;
+        }
+        zone_file(name, dir).unwrap_or(TimeZone::UTC)
+    }
+
+    pub(super) fn go_local_at(utc_secs: i64) -> LocalZone {
+        zone_in(go_system(), utc_secs)
     }
 
     /// The directory a `TZ` that is not a path is a file of: `$TZDIR` where glibc reads it (Linux;
@@ -613,8 +649,8 @@ mod backend_jiff {
     #[cfg(test)]
     mod tests {
         use super::{
-            canonical_posix, from_tz, is_rule_less_posix, offset_in, tzname_in, wall_clock_in,
-            with_default_rule, zone_in, TimeZone,
+            canonical_posix, from_go_tz, from_tz, is_rule_less_posix, offset_in, tzname_in,
+            wall_clock_in, with_default_rule, zone_in, TimeZone,
         };
 
         /// New York's rule as a POSIX string: needs no tz database on the
@@ -794,6 +830,49 @@ mod backend_jiff {
             }
         }
 
+        /// #7618: Go reads `TZ` as a zone file or else UTC: no POSIX string, whether it comes
+        /// with a rule or not, and a file of such a name is still the file.
+        #[test]
+        fn go_reads_a_tz_as_a_zone_file_or_utc_7618() {
+            use std::ffi::OsStr;
+            let system = std::path::Path::new("/usr/share/zoneinfo");
+            let Ok(tokyo) = std::fs::read(system.join("Asia/Tokyo")) else {
+                return;
+            };
+            let dir = tempfile::tempdir().expect("tempdir");
+            std::fs::create_dir(dir.path().join("Asia")).expect("created");
+            std::fs::write(dir.path().join("Asia/Tokyo"), &tokyo).expect("written");
+            std::fs::write(dir.path().join("XYZ+3"), &tokyo).expect("written");
+            // `UTC` is UTC before any file of that name is looked for.
+            std::fs::write(dir.path().join("UTC"), &tokyo).expect("written");
+            let root = dir.path().as_os_str();
+            let at = |tz: &str| {
+                let zone = zone_in(&from_go_tz(OsStr::new(tz), root), 1_700_000_000);
+                (zone.offset_secs, zone.name)
+            };
+            let jst = (9 * 3600, "JST".to_string());
+            for tz in ["Asia/Tokyo", ":Asia/Tokyo", "Asia//Tokyo", "XYZ+3"] {
+                assert_eq!(at(tz), jst, "{tz}");
+            }
+            let path = dir.path().join("Asia/Tokyo");
+            assert_eq!(at(path.to_str().expect("a UTF-8 path")), jst);
+            for tz in [
+                "",
+                ":",
+                "UTC",
+                ":UTC",
+                "JST-9",
+                ":JST-9",
+                "<+09>-9",
+                "EST5EDT4",
+                "Asia",
+                "Nowhere/City",
+                "::Asia/Tokyo",
+            ] {
+                assert_eq!(at(tz), (0, "UTC".to_string()), "{tz}");
+            }
+        }
+
         /// #7486: `TZ` is a tz file under the zoneinfo directory (or at a path) before it is a POSIX
         /// string, as libc's `tzset` reads it, with the path the file system resolves: a doubled
         /// slash or a `.` step opens the same file, one leading `:` is dropped, and a name no file
@@ -903,6 +982,11 @@ mod backend_posix {
 
     pub(super) fn zone_at(_utc_secs: i64) -> LocalZone {
         current()
+    }
+
+    /// Go reads no POSIX string, the one thing this backend reads (#7618).
+    pub(super) fn go_local_at(_utc_secs: i64) -> LocalZone {
+        LocalZone::utc()
     }
 
     pub(super) fn named_at(_name: &str, _utc_secs: i64) -> Option<LocalZone> {
