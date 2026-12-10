@@ -45,6 +45,6 @@ fn eval_all_counts_lines_from_the_first_content_line_8505() -> Result<()> {
 fn eval_all_line_of_a_sequence_item_under_a_header_8505() -> Result<()> {
     let input = "# doc head\na:\n  # h0\n  - x0 # l0\n  # f0\n\n  # h1\n  - x1 # l1\n";
     let (out, code) = run_yq_stdin(".a | .[] | line", input, &["--eval-all"])?;
-    assert_eq!((out.as_str(), code), ("3\n---\n7\n", 0));
+    assert_eq!((out.as_str(), code), ("3\n7\n", 0));
     Ok(())
 }
