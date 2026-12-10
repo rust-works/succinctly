@@ -650,6 +650,7 @@ multi-document stream the documents on either side of the offending one are stil
 evaluated and printed (#1817, #2304). `tests/yq_cli_tests.rs` pins this
 (`test_deep_block_yaml_*_1817`). Streamed shapes that never materialize the document
 (`.`, `.[]`, `keys`, `length`, `map(.)`) have no ceiling at all.
+A slice alone and an array of nodes (`.a[1:]`, `[.a[]]`) check their elements before writing them, and since #8513 that check goes past 256 while it has used less than an eighth of the CLI's stack.
 
 ### Expression nesting ceiling on a chain of comparisons — rule 4(c)
 

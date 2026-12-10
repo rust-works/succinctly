@@ -21,9 +21,9 @@ use succinctly::jq::eval_generic::{
     check_nesting_depth, depth_guard_panic_message, eval_each_with_cursor_using,
     eval_with_cursor_using, eval_yq_slice_of_nodes, is_quoted_string_style,
     to_owned as generic_to_owned, to_owned_cursor as generic_to_owned_cursor,
-    to_owned_with_comments, to_owned_with_comments_pruned, to_owned_yaml_cursor, validate_cursor,
-    AnchorMark, CommentTree, GenericResult, LazyElem, NodeMeta, ObjectBuilder, SilentKind,
-    KEY_STYLE_STRING, VALUE_STYLE_STRING,
+    to_owned_with_comments, to_owned_with_comments_pruned, to_owned_yaml_cursor,
+    validate_streamed_cursor, AnchorMark, CommentTree, GenericResult, LazyElem, NodeMeta,
+    ObjectBuilder, SilentKind, KEY_STYLE_STRING, VALUE_STYLE_STRING,
 };
 use succinctly::jq::stream::StreamFailure;
 use succinctly::jq::{
@@ -16265,7 +16265,8 @@ impl<V: DocumentValue> Iterator for BranchResults<V> {
 /// The streamers write each node as they read it, so a scalar that fails to decode (`"x\q"`), a
 /// complex key that collides with another after its display form, or a node past the depth limit
 /// would be found with the array already half written. The owned route this replaces found all
-/// three before it wrote a byte; [`validate_cursor`] is that walk, instantiated to build nothing.
+/// three before it wrote a byte; [`validate_streamed_cursor`] is that walk, instantiated to build nothing, which goes past the
+/// evaluator's depth limit while the stack has room (#8513).
 /// Every element of an [`is_array_of_nodes`] array is a cursor of a `from_cursors` source, so
 /// gathering them copies pointers (the `select` ran while the array was built). Were that to fail,
 /// the streamer gathers the same elements the same way before it writes a byte, so the failure is
@@ -16276,7 +16277,7 @@ fn validated_array_of_nodes<V: DocumentValue>(result: GenericResult<V>) -> Gener
         if let Some(nodes) = seq.slice_cursors() {
             if let Some(error) = nodes
                 .iter()
-                .find_map(|node| validate_cursor::<YqSemantics, _>(node).err())
+                .find_map(|node| validate_streamed_cursor::<YqSemantics, _>(node).err())
             {
                 return GenericResult::Error(error);
             }
@@ -16285,7 +16286,7 @@ fn validated_array_of_nodes<V: DocumentValue>(result: GenericResult<V>) -> Gener
         if let Ok(items) = seq.as_ref().clone().drain_atomic() {
             for item in &items {
                 if let LazyElem::Cursor(node) = item {
-                    if let Err(error) = validate_cursor::<YqSemantics, _>(node) {
+                    if let Err(error) = validate_streamed_cursor::<YqSemantics, _>(node) {
                         return GenericResult::Error(error);
                     }
                 }
