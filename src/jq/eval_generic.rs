@@ -1838,8 +1838,9 @@ pub fn validate_cursor<S: EvalSemantics, C: DocumentCursor>(cursor: &C) -> Resul
     result
 }
 
-/// [`validate_cursor`] for a value about to be streamed rather than materialized (#8513). The
-/// streaming writers have no depth limit, so on a thread with a registered stack
+/// [`validate_cursor`] for a value about to be streamed rather than materialized (#8513).
+///
+/// The streaming writers have no depth limit, so on a thread with a registered stack
 /// ([`with_stack_budget`](super::with_stack_budget)) the walk goes past [`MAX_NESTING_DEPTH`]
 /// while it has used little of that stack, leaving the rest for the writers; without one it stops
 /// there, as [`validate_cursor`] does. A refusal past the ceiling still names the ceiling.
