@@ -6922,7 +6922,7 @@ fn first_refused_merge_source<W: AsRef<[u64]>>(
         }
         Some(node)
     }
-    /// The tag refused inside an ordinary field's key or value, under the spec flag: a mapping's own
+    /// The tag refused inside an ordinary field's value, under the spec flag: a mapping's own
     /// and nested `<<` entries, or those of a sequence's elements, in document order. An alias is
     /// not followed: yq's encoder writes what an alias names without merging it, so a bad `<<` only
     /// the alias reaches is not refused there (#8638).
@@ -6992,12 +6992,10 @@ fn first_refused_merge_source<W: AsRef<[u64]>>(
             is_merge_key_value(&key)
         };
         if !merges {
-            // yq's encoder reaches an ordinary field's key and value before a later `<<` of this
-            // mapping, so a refusal inside them is the one named (#8638).
-            let found = plain_value(field.key_cursor, spec, walked)
-                .or_else(|| plain_value(field.value_cursor(), spec, walked));
-            if found.is_some() {
-                return found;
+            // yq's encoder reaches an ordinary field's value before a later `<<` of this mapping, so
+            // a refusal inside it is the one named (#8638). A complex key is not walked.
+            if let Some(tag) = plain_value(field.value_cursor(), spec, walked) {
+                return Some(tag);
             }
             continue;
         }

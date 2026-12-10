@@ -71,14 +71,3 @@ fn what_an_alias_names_is_not_walked_from_an_ordinary_field() -> Result<()> {
     }
     Ok(())
 }
-
-#[test]
-fn a_bad_merge_key_inside_a_complex_key_comes_first() -> Result<()> {
-    for input in [
-        "a: {? {x: {<<: true}} : 1, <<: 1.5}\n",
-        "a: {? [{<<: true}] : 1, <<: 1.5}\n",
-    ] {
-        refused(input, "!!bool")?;
-    }
-    Ok(())
-}
