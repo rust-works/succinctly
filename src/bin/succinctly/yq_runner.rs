@@ -5423,7 +5423,7 @@ fn redirect_targets_through_aliases(
 /// A write path, relative to the node currently being reconciled, paired
 /// with what the write did there and whether its value was constructed
 /// outright (#870).
-type RelTarget<'t> = (&'t [PathStep], WriteKind, bool, bool, bool);
+type RelTarget<'t> = (&'t [PathStep], WriteKind, bool, bool, bool, usize);
 
 /// Turn a jq index (possibly negative) into a slot of a `len`-element
 /// container, matching `numeric_key_to_index`'s from-the-end convention.
@@ -5457,7 +5457,7 @@ fn has_fresh_set_here(targets: &[RelTarget<'_>]) -> bool {
 fn has_copy_here(targets: &[RelTarget<'_>]) -> bool {
     targets
         .iter()
-        .any(|(steps, kind, _, copies, _)| steps.is_empty() && *kind == WriteKind::Set && *copies)
+        .any(|(steps, kind, _, copies, ..)| steps.is_empty() && *kind == WriteKind::Set && *copies)
 }
 
 /// Narrow `targets` to those descending through object key `key`, dropping
@@ -5466,11 +5466,13 @@ fn descend_key<'t>(targets: &[RelTarget<'t>], key: &str) -> Vec<RelTarget<'t>> {
     targets
         .iter()
         .filter_map(
-            |(steps, kind, fresh, copies, appends)| match steps.split_first() {
+            |(steps, kind, fresh, copies, appends, stage)| match steps.split_first() {
                 Some((PathStep::Key(k), rest)) if k == key => {
-                    Some((rest, *kind, *fresh, *copies, *appends))
+                    Some((rest, *kind, *fresh, *copies, *appends, *stage))
                 }
-                Some((PathStep::Each, rest)) => Some((rest, *kind, *fresh, *copies, *appends)),
+                Some((PathStep::Each, rest)) => {
+                    Some((rest, *kind, *fresh, *copies, *appends, *stage))
+                }
                 _ => None,
             },
         )
@@ -5483,11 +5485,13 @@ fn descend_index<'t>(targets: &[RelTarget<'t>], index: usize, len: usize) -> Vec
     targets
         .iter()
         .filter_map(
-            |(steps, kind, fresh, copies, appends)| match steps.split_first() {
+            |(steps, kind, fresh, copies, appends, stage)| match steps.split_first() {
                 Some((PathStep::Index(n), rest)) if resolve_index(*n, len) == Some(index) => {
-                    Some((rest, *kind, *fresh, *copies, *appends))
+                    Some((rest, *kind, *fresh, *copies, *appends, *stage))
                 }
-                Some((PathStep::Each, rest)) => Some((rest, *kind, *fresh, *copies, *appends)),
+                Some((PathStep::Each, rest)) => {
+                    Some((rest, *kind, *fresh, *copies, *appends, *stage))
+                }
                 _ => None,
             },
         )
@@ -5546,6 +5550,48 @@ fn removed_slots_by_key(mentions: &[usize]) -> Vec<usize> {
         stale.insert(slot, index);
     }
     gone
+}
+
+/// Whether the `del`s among `targets` removed every one of the `len` slots of a sequence (#8605): it
+/// was empty at the moment a later write gave it a child, which yq's emitter then writes as a block
+/// (`a: [x] | del(.a[0]) | .a[0] = 9` prints `- 9`), as it does a sequence that was empty to begin
+/// with ([`grown_container_meta`]).
+fn emptied_by_dels(len: usize, targets: &[RelTarget<'_>]) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let mut last_stage = 0;
+    let mentions: Vec<usize> = targets
+        .iter()
+        .filter_map(|(steps, kind, .., stage)| match (steps, kind) {
+            ([PathStep::Index(n)], WriteKind::Del) => {
+                last_stage = last_stage.max(*stage);
+                resolve_index(*n, len)
+            }
+            _ => None,
+        })
+        .collect();
+    let emptied = effective_removals(&mentions)
+        .into_iter()
+        .filter(|slot| *slot < len)
+        .count()
+        == len;
+    // Only a write after the last of those `del`s gives an empty sequence a child. One before it
+    // (`.a[1] = 5 | del(.a[0])`, `.a += "z" | del(.a[0])`) may have made the sequence longer, which
+    // the `del`s then shortened: it keeps what it was. A write's slot has been renumbered across
+    // the later `del`s by now ([`resolve_stage_order`]), so the slot cannot say whether it
+    // reached past the end; any write into the sequence before the last `del` is taken to have.
+    let grew_before =
+        targets.iter().any(
+            |(steps, kind, _, _, appends, stage)| match (steps.first(), kind) {
+                (_, WriteKind::Del) => false,
+                (None | Some(PathStep::Index(_) | PathStep::Each), _) => {
+                    *stage < last_stage || *appends
+                }
+                _ => false,
+            },
+        );
+    emptied && !grew_before
 }
 
 /// Decide which pristine slot each result slot of an array actually came
@@ -5641,7 +5687,7 @@ fn array_sources(
         // .a[1]) | .a[0] = 9`, #8601): none has a pristine counterpart to inherit a comment from.
         // An append is the exception: it writes the quote style of the sequence's first element
         // (#7070), which the positional fallback reads off the pristine slot.
-        if survivors.is_empty() && !targets.iter().any(|(.., appends)| *appends) {
+        if survivors.is_empty() && !targets.iter().any(|(_, _, _, _, appends, _)| *appends) {
             return vec![None; r_items.len()];
         }
     }
@@ -5852,7 +5898,16 @@ fn reconcile_presentation(
 ) -> CommentTree {
     let relative: Vec<RelTarget<'_>> = targets
         .iter()
-        .map(|t| (t.path.as_slice(), t.kind, t.fresh, t.copies, t.appends))
+        .map(|t| {
+            (
+                t.path.as_slice(),
+                t.kind,
+                t.fresh,
+                t.copies,
+                t.appends,
+                t.stage,
+            )
+        })
         .collect();
     reconcile_presentation_at_depth(pristine_value, pristine_tree, result_value, &relative, 0)
 }
@@ -6075,7 +6130,7 @@ fn reconcile_stage_in_place(
                     .path
                     .get(path.len()..)
                     .filter(|_| t.path.starts_with(path))?;
-                Some((rest, t.kind, t.fresh, t.copies, t.appends))
+                Some((rest, t.kind, t.fresh, t.copies, t.appends, t.stage))
             })
             .collect::<Option<_>>()?;
         *node = reconcile_presentation_at_depth(old, node, new, &relative, steps.len());
@@ -6371,7 +6426,9 @@ fn reconcile_presentation_at_depth(
         (OwnedValue::Array(p_items), OwnedValue::Array(r_items)) => {
             let own_meta = grown_container_meta(
                 pristine_tree.meta(),
-                p_items.is_empty() && !r_items.is_empty() && !has_copy_here(targets),
+                (p_items.is_empty() || emptied_by_dels(p_items.len(), targets))
+                    && !r_items.is_empty()
+                    && !has_copy_here(targets),
             );
             // #870: which pristine slot each result slot really came from —
             // identity unless a write at this node moved things.
@@ -6382,7 +6439,7 @@ fn reconcile_presentation_at_depth(
             // Every write of the pipe that appended one accounts for one element past the old end.
             let appenders = targets
                 .iter()
-                .filter(|(steps, kind, _, _, appends)| {
+                .filter(|(steps, kind, _, _, appends, _)| {
                     steps.is_empty() && *kind == WriteKind::Set && *appends
                 })
                 .count();
@@ -22603,7 +22660,7 @@ mod tests {
         let pristine = [OwnedValue::Int(1), OwnedValue::Int(2), OwnedValue::Int(3)];
         let result = [OwnedValue::Int(2), OwnedValue::Int(3), OwnedValue::Int(9)];
         let steps = [PathStep::Index(0)];
-        let targets = [(&steps[..], WriteKind::Del, false, false, false)];
+        let targets = [(&steps[..], WriteKind::Del, false, false, false, 0)];
         assert_eq!(
             array_sources(&pristine, &result, &targets),
             vec![Some(0), Some(1), Some(2)]
