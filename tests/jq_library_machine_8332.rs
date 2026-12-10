@@ -802,3 +802,91 @@ fn yq_mode_eval_lenient_runs_once_without_the_machine_8332() {
         "the control reports no run"
     );
 }
+
+/// `eval_lenient`'s second runs while [`eval_lenient_reruns_only_where_a_node_was_copied_8332`]
+/// counts them.
+#[cfg(feature = "std")]
+static RERUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(feature = "std")]
+fn count_rerun(event: succinctly::jq::path_mode::CallMachineEvent) {
+    if event == succinctly::jq::path_mode::CallMachineEvent::LenientRerun {
+        RERUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// `eval_lenient` runs a program again without the machine only where the machine's run answered
+/// an owned value it cannot carry *and* copied a node of the document on the way (#8332). A run
+/// that copied none (a number computed from nodes it only read: `length`, arithmetic on two
+/// numbers) answers owned only what the shipped route answers owned, and its answer, empty, stands
+/// with no second run; a run that copied a node into an array, an object or a variable, or added
+/// `null` to it, runs again, and the second run's answer, borrowed, is the one returned. So does a
+/// run whose leaf over a node built a container of the node's members (`sort`, `to_entries`:
+/// `Vm::note_built`), which the run indexes into, and a run whose outputs mix a node with a built
+/// value (`collect_machine_outputs`), which holds the node owned. jq 1.7.1 answers `8`, `1`, `3`,
+/// `"x"`, `[1,{"b":2}]`, `{"b":2}`, `1`, `{"c":true}`, `[2,3]` and `{"k":[2,3]}` then `null`;
+/// lenient carries only the borrowed ones, on either route.
+#[cfg(feature = "std")]
+#[test]
+fn eval_lenient_reruns_only_where_a_node_was_copied_8332() {
+    use std::sync::atomic::Ordering;
+    use succinctly::jq::path_mode::observe_call_machine;
+    let _switch = switch();
+    let _on = MachineOn;
+    let d = "def d($n): if $n == 0 then 0 else d($n - 1) + 1 end; ";
+    let f = r#"def f: if type == "object" then .a | f else . end; "#;
+    // (program, document, reruns per entry, the answer where it is pinned)
+    let h = "def h($n): if $n <= 0 then . else h($n - 1) end; ";
+    let doc = r#"{"a":"x","b":[1,"y",{"c":true}],"o":{"k":[2,3]}}"#;
+    let rows: [(String, &str, usize, Option<&[&str]>); 10] = [
+        (
+            format!("{d}.a | d(3) + .[0]"),
+            r#"{"a":[5,6]}"#,
+            0,
+            Some(&[]),
+        ),
+        (format!("{f}f | length"), r#"{"a":{"a":"x"}}"#, 0, Some(&[])),
+        (format!("{G}.a | g(1) | . + 1"), r#"{"a":2}"#, 0, Some(&[])),
+        (
+            format!("{f}[f] | .[0]"),
+            r#"{"a":{"a":"x"}}"#,
+            1,
+            Some(&[r#""x""#]),
+        ),
+        (
+            format!("{G}.a | g(2) as $x | {{k: $x}} | .k"),
+            r#"{"a":[1,{"b":2}]}"#,
+            1,
+            None,
+        ),
+        (
+            format!("{G}.a | g(1) | . + null"),
+            r#"{"a":{"b":2}}"#,
+            1,
+            None,
+        ),
+        (format!("{h}h(1) | .b | sort | .[0]"), doc, 1, Some(&["1"])),
+        (format!("{h}h(1) | .b | sort | .[2]"), doc, 1, None),
+        (format!("{h}h(1) | .o | to_entries[0].value"), doc, 1, None),
+        (format!("{h}h(1) | (.o, null)"), doc, 1, None),
+    ];
+    for (program, json, reruns, want) in &rows {
+        set_call_machine(false);
+        let off = lenient_entries(program, json.as_bytes());
+        set_call_machine(true);
+        RERUNS.store(0, Ordering::Relaxed);
+        observe_call_machine(Some(count_rerun));
+        let on = lenient_entries(program, json.as_bytes());
+        observe_call_machine(None);
+        assert_eq!(
+            RERUNS.load(Ordering::Relaxed),
+            2 * reruns,
+            "second runs through both entries: {program}"
+        );
+        assert_eq!(on, off, "machine on against off: {program}");
+        assert_eq!(on[0], on[1], "twin: {program}");
+        if let Some(want) = want {
+            assert_eq!(on[0], *want, "{program}");
+        }
+    }
+}

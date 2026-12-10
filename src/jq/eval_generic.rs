@@ -17011,13 +17011,25 @@ impl<C: DocumentCursor, S: EvalSemantics> CursorDocument<C, S> {
     }
 
     /// `c`, a cursor a leaf answered, as a value of the run: its node, or its owned value when
-    /// it is not of this document.
+    /// it is not of this document, which the run then holds as a copy
+    /// ([`super::path_mode::note_copied`], #8332).
     fn value_of(&self, c: &C) -> Result<DocVal, EvalError> {
         if c.document_token() == self.token {
             Ok(DocVal::Node(c.node_id()))
         } else {
+            // Conservative: no known input reaches this branch (#8332 probe).
+            super::path_mode::note_copied();
             to_owned_cursor::<S, _>(c).map(DocVal::Owned)
         }
+    }
+
+    /// `v`, a value a leaf answered borrowed but with no node to name, as the owned copy the run
+    /// holds of it ([`super::path_mode::note_copied`], #8332): the shipped route hands it on
+    /// borrowed.
+    fn copy_of(v: &C::Value) -> Result<DocVal, EvalError> {
+        // Conservative: no known input reaches this (#8332 probe).
+        super::path_mode::note_copied();
+        to_owned::<S, _>(v).map(DocVal::Owned)
     }
 }
 
@@ -17139,7 +17151,7 @@ impl<C: DocumentCursor, S: EvalSemantics> DocNodes for CursorDocument<C, S> {
         let answer = match eval_single::<S, C::Value>(expr, c.value(), false, Some(c)) {
             GenericResult::OneCursor(c) => self.value_of(&c),
             GenericResult::Owned(v) => Ok(DocVal::Owned(v)),
-            GenericResult::One(v) => to_owned::<S, _>(&v).map(DocVal::Owned),
+            GenericResult::One(v) => Self::copy_of(&v),
             GenericResult::Error(e) => Err(e),
             // patchcov: coverage tolerate-line reason="unreachable: the machine asks only a field, an index, type or length, each one output or an error in jq mode"
             _ => return None,
@@ -17387,13 +17399,11 @@ impl<C: DocumentCursor, S: EvalSemantics> CursorDocument<C, S> {
     ) -> Option<Control> {
         // As `fold_generic_owned_values`, keeping a node a node.
         match result {
-            GenericResult::One(v) => {
-                out.push(DocVal::Owned(push_or_control!(to_owned::<S, _>(&v))));
-            }
+            GenericResult::One(v) => out.push(push_or_control!(Self::copy_of(&v))),
             GenericResult::OneCursor(c) => out.push(push_or_control!(self.value_of(&c))),
             GenericResult::Many(vs) => {
                 for v in &vs {
-                    out.push(DocVal::Owned(push_or_control!(to_owned::<S, _>(v))));
+                    out.push(push_or_control!(Self::copy_of(v)));
                 }
             }
             GenericResult::ManyCursor(cs) => {
@@ -18282,6 +18292,13 @@ fn collect_machine_outputs<S: EvalSemantics, V: DocumentValue>(
             1 => GenericResult::OneCursor(nodes.remove(0)),
             _ => GenericResult::ManyCursor(nodes),
         };
+    }
+    if outputs
+        .iter()
+        .any(|v| matches!(v, GenericResult::OneCursor(_)))
+    {
+        // A node among owned values is answered owned too ([`super::path_mode::note_copied`]).
+        super::path_mode::note_copied();
     }
     let mut owned = Vec::new();
     for v in outputs {

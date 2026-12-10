@@ -208,6 +208,7 @@ fn event_line(event: CallMachineEvent) -> String {
         CallMachineEvent::GivenBack => "given-back".into(),
         CallMachineEvent::SharedValue => "shared".into(),
         CallMachineEvent::BridgeAsked => "asked".into(),
+        CallMachineEvent::LenientRerun => "lenient-rerun".into(),
     }
 }
 
@@ -268,5 +269,6 @@ mod tests {
             "entries=65"
         );
         assert_eq!(event_line(CallMachineEvent::GivenBack), "given-back");
+        assert_eq!(event_line(CallMachineEvent::LenientRerun), "lenient-rerun");
     }
 }

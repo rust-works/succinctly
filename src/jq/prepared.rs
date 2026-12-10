@@ -55,8 +55,9 @@ use super::value::OwnedValue;
 /// - **Lenient and value entries (#8332):** [`Prepared::eval_lenient`] and
 ///   [`Prepared::eval_value`] / [`Prepared::eval_value_using`] take the call machine as
 ///   [`crate::jq::eval_lenient`] and [`crate::jq::eval_generic::eval`] do: lenient runs a program
-///   again without the machine where the machine answered an owned value its result cannot carry,
-///   and from the start for a program with an effect; the value entry runs the machine over the
+///   again without the machine where the machine answered an owned value its result cannot carry
+///   after copying a node of the document into a value, and from the start for a program with an
+///   effect; the value entry runs the machine over the
 ///   node its value is, or over the copy of a JSON scalar, and runs every other value (a list
 ///   advanced by `uncons`, a YAML value) and a program that reads one of succinctly's extensions as
 ///   before, without the machine. In yq mode neither consults the machine.
@@ -151,7 +152,8 @@ impl<'expr> Prepared<'expr> {
     /// document values (plus `null` and booleans).
     ///
     /// Matches [`crate::jq::eval_lenient`]: the call machine first, and the route without it where
-    /// the machine answered an owned value other than `null` or a boolean (#8332).
+    /// the machine answered an owned value other than `null` or a boolean after copying a node of
+    /// the document (#8332).
     pub fn eval_lenient<'doc, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         &self,
         cursor: JsonCursor<'doc, W>,

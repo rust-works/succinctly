@@ -46301,9 +46301,11 @@ fn eval_prepared_full_routed<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 /// - A program the call machine took runs there first, unless a second run would repeat one of
 ///   its effects ([`PreparedRoute::dispatch_lenient`](super::path_mode::PreparedRoute::dispatch_lenient)).
 /// - Where that run answers an owned value this result cannot carry (anything but `null` and a
-///   boolean, [`lenient_drops`]), the program runs again on the route without the machine, as
-///   every program ran here before #8332 (`with_nodes_only`), and that run is the answer: the
-///   shipped route may hand back borrowed a node the machine answered owned (`[f] | .[0]`).
+///   boolean, [`lenient_drops`]) and copied a node of the document into a value on the way
+///   ([`super::path_mode::note_copied`]), the program runs again on the route without the machine,
+///   as every program ran here before #8332 (`with_nodes_only`), and that run is the answer: the
+///   shipped route may hand back borrowed a node the machine answered owned (`[f] | .[0]`). A run
+///   that copied no node answers owned only what the shipped route answers owned, and stands.
 pub(crate) fn eval_prepared_lenient<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     expr: &Expr,
     route: &super::path_mode::PreparedRoute,
@@ -46314,10 +46316,14 @@ pub(crate) fn eval_prepared_lenient<'a, W: Clone + AsRef<[u64]>, S: EvalSemantic
     // read no jq-mode dispatch, so a first run would be the shipped one, run twice.
     let first = route.dispatch_lenient();
     if S::TAG == EvalTag::Jq && matches!(first, super::path_mode::PreparedDispatch::Machine(_)) {
-        let result = eval_prepared_document::<W, S>(expr, first, reads_var_in_path, cursor);
-        if !lenient_drops(&result) {
+        let (result, copied) = super::path_mode::copies_nodes(|| {
+            eval_prepared_document::<W, S>(expr, first, reads_var_in_path, cursor)
+        });
+        // An owned output of a run that copied no node is one the shipped route answers owned too.
+        if !copied || !lenient_drops(&result) {
             return query_result_to_lenient(result);
         }
+        super::path_mode::note_lenient_rerun();
     }
     query_result_to_lenient(super::path_mode::with_nodes_only(|| {
         eval_prepared_document::<W, S>(expr, route.dispatch_fallback(), reads_var_in_path, cursor)
@@ -46404,8 +46410,12 @@ fn generic_to_query_result<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 /// answers as jq does instead of being refused. The machine can answer a node of the document as
 /// an owned value ([`eval`]'s `# Recursion`: one that passed through a constructor or a variable,
 /// `[f] | .[0]`), which this result cannot carry; where its run answers an owned value other than
-/// `null` or a boolean, the program runs again on the route without the machine, as every program
-/// ran here from #8315 to #8332, and that run's answer is returned. A program with an effect a
+/// `null` or a boolean, having copied a node of the document into a value on the way (promoted it
+/// other than to compare it or to add it to a number, materialized the document, or taken a
+/// container a leaf built over it), the program runs again on the route without the machine, as
+/// every program ran here from #8315 to #8332, and that run's answer is returned. A run that
+/// copied no node answers owned only values the shipped route answers owned too, so its answer
+/// stands. A program with an effect a
 /// second run would repeat (`debug`, `stderr`, `input`, `halt`, ...) runs on that route from the
 /// start, so its effect happens once. A program the machine does not take runs as before, and so
 /// does every program in yq mode, once, without the machine.
