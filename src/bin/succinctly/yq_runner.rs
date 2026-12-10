@@ -9806,9 +9806,6 @@ fn is_key_or_index(stage: &Expr) -> bool {
 fn may_answer_root(stage: &Expr) -> bool {
     match strip_parens(stage) {
         Expr::Identity | Expr::RecursiveDescent | Expr::Builtin(Builtin::Select(_)) => true,
-        Expr::Optional(inner) | Expr::FirstExpr(inner) | Expr::LastExpr(inner) => {
-            may_answer_root(inner)
-        }
         Expr::Pipe(stages) => stages.iter().all(may_answer_root),
         Expr::Comma(items) => items.iter().all(may_answer_root),
         _ => false,

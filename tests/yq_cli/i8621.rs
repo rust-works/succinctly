@@ -105,7 +105,25 @@ fn a_comma_that_answers_the_root_is_not_a_missing_node() -> Result<()> {
         r#"{"z":0,"m":2,"x":{"p":1,"t":1},"s":["a",{"q":2}],"t":1}"#,
     )?;
     check(
+        r#"with(((.x | .p), .) | select(kind == "map"); .t = 1)"#,
+        r#"{"z":0,"m":2,"x":{"p":1},"s":["a",{"q":2}],"t":1}"#,
+    )?;
+    check(
+        "(select(line == 1) | .hit?) = 9",
+        r#"{"z":0,"m":2,"x":{"p":1},"s":["a",{"q":2}],"hit":9}"#,
+    )?;
+    check(
         r#"((.x, .) | select(kind == "map") | .t) = 1"#,
         r#"{"z":0,"m":2,"x":{"p":1,"t":1},"s":["a",{"q":2}],"t":1}"#,
     )
+}
+
+/// Past 32 ways through its commas a target that answers the root is refused (yq writes it).
+#[test]
+fn a_very_wide_comma_is_refused() -> Result<()> {
+    let filter = "((., .m, .m, .m, .m, .m) | (., .x, ., ., ., ., .) | select(line == 1)) = 9";
+    let (out, err, code) = run_yq_stdin_with_stderr(filter, DOC, &[])?;
+    assert_eq!((out.as_str(), code), ("", 1));
+    assert!(err.contains("missing node"), "{err}");
+    Ok(())
 }
