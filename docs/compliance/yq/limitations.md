@@ -8271,11 +8271,18 @@ that is `--- 42` also loses the marker and the blanks after it from its columns 
 `[1,1]`). `yq-locate`, `at_offset` and the library's `YamlCursor::line` keep the editor line; only the
 `line`/`column` builtins renumber (`yq_position_preamble`).
 
-Still different (#4548): `--- # c` / `&b [1]` is `[0,0]` in yq (the comment on the marker line), `[2,1]` here; a
-second `---` straight after the first (`---` / `--- 5`) is `[1,1]` in yq and `[1,5]` here; and a document with
-lone-CR line breaks is `[0,0]` in yq. Only a `%YA..` directive is slurped, as in the printed header: `%TAG` is content.
+Still different: `--- # c` / `&b [1]` is `[0,0]` in yq (the comment on the marker line), `[1,15]` here.
+Only a `%YA..` directive is slurped, as in the printed header: `%TAG` is content.
 The renumbering lives in the `DocumentCursor` impl that only the `line`/`column` builtins call; `succinctly jq` never holds
 a `YamlCursor`.
+
+**A lone `\r` in the header is not matched, on purpose (#4548).**
+yq splits its header on `\n` only, so a header line (a comment, `%YAML` or `---`) holding a lone `\r` takes everything up to the next `\n` as header text.
+For `# c\rk: 1\nm: 2` yq v4.53.3 reads `{"m":2}`: the `k: 1` line is gone, so `.k` is `[0,0]` and `.m` is on line 1.
+A file with no `\n` at all is `null` in yq.
+succinctly reads a lone `\r` as a line break, as YAML does, and keeps `k: 1` (positions `[1,1]`, `.k` `[1,4]`, `.m` `[2,4]`).
+Matching would discard the document's data, which ADR-0018 lets succinctly decline.
+A lone `\r` on a content line matches yq.
 
 `column` counts characters, as yq does ([#4364](https://github.com/rust-works/succinctly/issues/4364)):
 `é: [1]` is `[1,4]`, where it used to read `[1,5]` (the byte column). A character is a Unicode scalar
