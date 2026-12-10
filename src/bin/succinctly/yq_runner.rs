@@ -5359,7 +5359,7 @@ fn redirect_targets_through_aliases(
         return targets;
     }
     let as_value = |step: &PathStep| match step {
-        PathStep::Key(name) => Some(OwnedValue::String(name.clone())),
+        PathStep::Key(name) => Some(OwnedValue::String(name.clone().into())),
         PathStep::Index(slot) => Some(OwnedValue::Int(*slot)),
         _ => None,
     };
