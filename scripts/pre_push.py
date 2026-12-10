@@ -338,6 +338,7 @@ NOT_MIRRORED = (
     (r"^cargo check --manifest-path fuzz/", "compiles the separate fuzz crate; CI-only"),
     (r"^cargo check --locked (--lib|--features cli,simd,regex,serde)$", "ci.yml's MSRV job, run with the `rust-version` toolchain, which a dev machine need not have; `rustup toolchain install <rust-version> --profile minimal`, then the same commands as `cargo +<rust-version> check ...`, reproduce it"),
     (r"^\./scripts/sync-[\w-]+\.sh", "golden and corpus drift checks need the pinned yq/jq/corpus tooling CI installs"),
+    (r"^\./scripts/ci-apt-install\.sh", "installs apt packages on the CI runner with retries (#8651); scripts/test_ci_apt_install.py, run by the script-tests gate, is the local check"),
     (r"^\./scripts/gh-release-download\.sh", "fetches a pinned tool onto the CI runner (#6652); scripts/test_ci_release_downloads.py, run by the script-tests gate, is the local check"),
     (r"^python3 scripts/perf-guard\.py", "needs valgrind and a release binary on Linux"),
     (r"^python3 scripts/binary_size\.py check", "needs the fat-LTO release binary (minutes), a base binary to compare with, and a budget that is CI's own measurement (#7390); scripts/test_binary_size.py, run by the script-tests gate, is the local check"),
