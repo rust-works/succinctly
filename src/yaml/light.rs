@@ -12544,8 +12544,13 @@ fn yq_header_len(text: &[u8]) -> (usize, bool) {
     while pos < text.len() {
         let rest = &text[pos..];
         // #8617: yq reads its header in `\n`-terminated lines, so a blank line ending in a lone `\r`
-        // with content after it is the document's, not the header's.
-        if (pos == 0 || text[pos - 1] == b'\n') && opens_content_after_lone_cr(rest) {
+        // with content after it is the document's, not the header's. A header with a lone `\r`
+        // ahead of a `---` is left whole: cutting it exposes how a `\r` inside a marker line is
+        // printed, which differs from yq on routes that match it today (#8634).
+        if (pos == 0 || text[pos - 1] == b'\n')
+            && opens_content_after_lone_cr(rest)
+            && !text[..pos].windows(4).any(|w| w == b"\r---")
+        {
             return (pos, false);
         }
         // Whether this line is header-shaped decides in at most the length
@@ -12631,11 +12636,16 @@ fn write_yq_header_with_markers<W: AsRef<[u64]>, Out: core::fmt::Write>(
     write_yq_header_spelling_markers(out, text, index, doc_markers, "---")
 }
 
-/// Whether `line` opens with a `---` marker that nothing but blanks follows on its `\n` line.
+/// Whether `line` opens with a `---` marker that only blanks and at most one `\r` follow before
+/// its `\n`: a longer run of `\r` is read as breaks by the writer below, not as one line.
 fn is_bare_marker_start(line: &str) -> bool {
-    let line = line.split('\n').next().unwrap_or(line);
-    line.strip_prefix("---")
-        .is_some_and(|after| after.trim_matches([' ', '\t', '\r']).is_empty())
+    let Some((first, _)) = line.split_once('\n') else {
+        return false;
+    };
+    let first = first.strip_suffix('\r').unwrap_or(first);
+    first
+        .strip_prefix("---")
+        .is_some_and(|after| after.trim_matches([' ', '\t']).is_empty())
 }
 
 /// [`write_yq_header_with_markers`] spelling a bare `---` line as `marker`: yq's own text for it is
@@ -12661,7 +12671,11 @@ fn write_yq_header_spelling_markers<W: AsRef<[u64]>, Out: core::fmt::Write>(
         // a lone `\r` among them: `\r---` and ` \r---` are the line `---`.
         if pos == 0 || header.as_bytes()[pos - 1] == b'\n' {
             let blanks = rest.len() - rest.trim_start_matches([' ', '\t', '\r']).len();
-            if rest.as_bytes()[..blanks].contains(&b'\r') && is_bare_marker_start(&rest[blanks..]) {
+            // The marker follows the `\r` at once: a blank between them is left as it is.
+            if blanks > 0
+                && rest.as_bytes()[blanks - 1] == b'\r'
+                && is_bare_marker_start(&rest[blanks..])
+            {
                 pos += blanks;
                 continue;
             }

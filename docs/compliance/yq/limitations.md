@@ -8292,7 +8292,9 @@ Matching would discard the document's data, which ADR-0018 lets succinctly decli
 A `---` line is different: `---\r# c` / `k: 1` loses `k: 1` here as it does in yq (the header's lost line break, #6276, above).
 A blank line ending in a lone `\r` with content after it (`\rk: 1`) is the document's first line in yq, and `line` counts it here too.
 The header printed back ends before it, as in yq ([#8617](https://github.com/rust-works/succinctly/issues/8617)).
-A lone `\r` ahead of a `---` marker line is trimmed with the line's other blanks, as in yq (`\r---` prints `---`; [#8634](https://github.com/rust-works/succinctly/issues/8634)).
+A lone `\r` right ahead of a `---` marker line is trimmed with the line's other blanks, as in yq (`\r---` prints `---`; [#8634](https://github.com/rust-works/succinctly/issues/8634)).
+A header holding such a `\r---` is still not cut before a following blank line ending in a lone `\r`, so `\r---` / `\rk: 1` prints that `\r` line, where yq prints none.
+A `\r` between a blank and the marker (`\r ---`) or after it (`---\r\r`) is not trimmed either.
 
 `column` counts characters, as yq does ([#4364](https://github.com/rust-works/succinctly/issues/4364)):
 `é: [1]` is `[1,4]`, where it used to read `[1,5]` (the byte column). A character is a Unicode scalar
