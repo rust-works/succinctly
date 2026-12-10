@@ -89,4 +89,3 @@ fn a_nested_mapping_appended_to_a_sequence_keeps_its_inner_comments_8629() -> Re
         ],
     )
 }
-
