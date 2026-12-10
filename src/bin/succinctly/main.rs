@@ -1827,6 +1827,21 @@ pub struct YqCommand {
     )]
     pub yaml_compact_seq_indent: bool,
 
+    /// yq's `--debug-node-info`: print a description of each result's node (kind, style, anchor,
+    /// tag, comments, value, line and column) instead of the result (#7025). A value the filter
+    /// computes has no node, so it is described by its value alone. Writes, `-i`, `--split-exp`
+    /// and input other than YAML or JSON are refused.
+    #[arg(
+        long = "debug-node-info",
+        overrides_with = "debug_node_info",
+        value_parser = parse_go_bool,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        default_value = "false"
+    )]
+    pub debug_node_info: bool,
+
     /// yq's `--yaml-fix-merge-anchor-to-spec`: read a `<<` by the YAML merge-key spec. An own key
     /// beats a merged one wherever the `<<` is written, and of the sources of `<<: [*a, *b]` the
     /// earlier-listed wins; without the flag yq (and so `succinctly yq`) lets the last write win
