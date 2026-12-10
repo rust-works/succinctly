@@ -102,9 +102,18 @@ fn run_with_budget(
 fn shared_value_label_break_at_n30_8533() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let cases = [
-        // Issue #8533 row 1: inner `label`/`break` inside the bridge stage.
+        // Issue #8533 row 1: since #8514 `Element::As` answers `(. as $x | 1)` off the owned tree
+        // with no bridge or shared run; the `. as $x | $x | 1` rows below still exercise the
+        // shared-value call-machine `label`/`break` path.
         (
             format!("{DAG30} | label $out | (. as $x | 1), break $out"),
+            "1\n",
+            "",
+            0,
+            false,
+        ),
+        (
+            format!("{DAG30} | label $out | (. as $x | $x | 1), break $out"),
             "1\n",
             "",
             0,
@@ -112,7 +121,7 @@ fn shared_value_label_break_at_n30_8533() -> Result<()> {
         ),
         // Inner `label`/`break` skips trailing comma arm.
         (
-            format!("{DAG30} | label $out | (. as $x | 1), break $out, 2"),
+            format!("{DAG30} | label $out | (. as $x | $x | 1), break $out, 2"),
             "1\n",
             "",
             0,
@@ -121,7 +130,7 @@ fn shared_value_label_break_at_n30_8533() -> Result<()> {
         // Outer `label $out` enclosing the fold; `break $out` inside the bridge stage unwinds
         // out of the shared-value run and stops the outer `, 2`.
         (
-            format!("label $out | ({DAG30} | (. as $x | 1), break $out), 2"),
+            format!("label $out | ({DAG30} | (. as $x | $x | 1), break $out), 2"),
             "1\n",
             "",
             0,
@@ -130,14 +139,14 @@ fn shared_value_label_break_at_n30_8533() -> Result<()> {
         // Nested outer labels: breaking to `$a` skips both `2` and `3`, while breaking to `$b`
         // stops `$b` (skipping `2`) and still yields `3`.
         (
-            format!("label $a | (label $b | ({DAG30} | (. as $x | 1), break $a), 2), 3"),
+            format!("label $a | (label $b | ({DAG30} | (. as $x | $x | 1), break $a), 2), 3"),
             "1\n",
             "",
             0,
             true,
         ),
         (
-            format!("label $a | (label $b | ({DAG30} | (. as $x | 1), break $b), 2), 3"),
+            format!("label $a | (label $b | ({DAG30} | (. as $x | $x | 1), break $b), 2), 3"),
             "1\n3\n",
             "",
             0,
@@ -146,7 +155,7 @@ fn shared_value_label_break_at_n30_8533() -> Result<()> {
         // Outer `label $out` + inner `label $in` in the same bridge stage: no id collision.
         (
             format!(
-                "label $out | {DAG30} | (. as $x | 1), (label $in | 2, break $in, 3), 4, break $out, 5"
+                "label $out | {DAG30} | (. as $x | $x | 1), (label $in | 2, break $in, 3), 4, break $out, 5"
             ),
             "1\n2\n4\n",
             "",
@@ -155,21 +164,25 @@ fn shared_value_label_break_at_n30_8533() -> Result<()> {
         ),
         // `try ... catch` + `break` with handlers that ignore `.` (and `?` / `catch empty`).
         (
-            format!("label $out | {DAG30} | (try ((. as $x | 1), break $out) catch \"caught\"), 2"),
+            format!(
+                "label $out | {DAG30} | (try ((. as $x | $x | 1), break $out) catch \"caught\"), 2"
+            ),
             "1\n\"caught\"\n2\n",
             "",
             0,
             true,
         ),
         (
-            format!("label $out | {DAG30} | (try ((. as $x | 1), break $out) catch empty), 2"),
+            format!(
+                "label $out | {DAG30} | (try ((. as $x | $x | 1), break $out) catch empty), 2"
+            ),
             "1\n2\n",
             "",
             0,
             true,
         ),
         (
-            format!("label $out | {DAG30} | ((. as $x | 1), break $out)?, 2"),
+            format!("label $out | {DAG30} | ((. as $x | $x | 1), break $out)?, 2"),
             "1\n2\n",
             "",
             0,
@@ -186,14 +199,14 @@ fn shared_value_label_break_at_n30_8533() -> Result<()> {
         ),
         // `first` and `limit` wrapping `label`/`break` over a shared value.
         (
-            format!("first({DAG30} | label $out | (. as $x | 1), 2, break $out)"),
+            format!("first({DAG30} | label $out | (. as $x | $x | 1), 2, break $out)"),
             "1\n",
             "",
             0,
             true,
         ),
         (
-            format!("limit(2; {DAG30} | label $out | (. as $x | 1), 2, 3, break $out)"),
+            format!("limit(2; {DAG30} | label $out | (. as $x | $x | 1), 2, 3, break $out)"),
             "1\n2\n",
             "",
             0,
@@ -203,7 +216,7 @@ fn shared_value_label_break_at_n30_8533() -> Result<()> {
         // collects both labels so the stage compiles and runs shared, #8533).
         (
             format!(
-                "label $a | (label $b | ({DAG30} | . as $x | (def f: break $a; f, break $b)), 88), 99"
+                "label $a | (label $b | ({DAG30} | . as $x | $x | (def f: break $a; f, break $b)), 88), 99"
             ),
             "",
             "",
@@ -213,7 +226,7 @@ fn shared_value_label_break_at_n30_8533() -> Result<()> {
         // Duplicate breaks to the same outer label inside one shared-value stage.
         (
             format!(
-                "label $out | ({DAG30} | if . == 0 then break $out else (. as $x | 1), break $out end), 99"
+                "label $out | ({DAG30} | if . == 0 then break $out else (. as $x | $x | 1), break $out end), 99"
             ),
             "1\n",
             "",

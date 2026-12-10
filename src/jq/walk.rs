@@ -1898,10 +1898,16 @@ pub fn reads_ambient_value(expr: &Expr) -> bool {
         // survive being wrapped in one -- `[foreach (1,2) as $x (0; . + $x)]`
         // and `(1 | .) | .a` are closed for exactly the reasons their
         // unwrapped forms are.
-        Expr::Paren(inner) | Expr::Array(inner) | Expr::Optional(inner) => {
-            reads_ambient_value(inner)
-        }
+        Expr::Paren(inner)
+        | Expr::Array(inner)
+        | Expr::Optional(inner)
+        | Expr::Label { body: inner, .. } => reads_ambient_value(inner),
         Expr::Comma(branches) => branches.iter().any(reads_ambient_value),
+        // #8514: `try body catch handler` runs `body` on the ambient `.`, and `handler` with `.`
+        // rebound to the caught error value, so `handler`'s own `.` never reads the document.
+        Expr::Try { expr: body, catch } => {
+            reads_ambient_value(body) || catch.as_deref().is_some_and(stage_escapes_own_input)
+        }
 
         // #2794: `any(gen; cond)`/`all(gen; cond)` evaluate `cond` with `.`
         // rebound to each output of `gen` -- real jq desugars both to
@@ -3567,6 +3573,30 @@ mod tests {
                     "seed {seed}"
                 );
             }
+        }
+    }
+
+    /// #8514: `label $a | body` preserves `reads_ambient_value(body)`'s recursive refinement, and
+    /// `try body catch handler` treats `handler`'s `.` as rebound to the caught error payload.
+    #[test]
+    fn reads_ambient_value_refines_label_and_try_8514() {
+        for closed in [
+            "label $a | 1, break $a",
+            "[label $a | reduce (1, break $a) as $x (0; . + $x)]",
+            "[label $a | foreach (1, break $a) as $x (0; . + $x)]",
+            "try error(\"a\") catch (if . == \"a\" then \"yes\" else \"no\" end)",
+            "try (reduce (1, 2) as $x (0; error(\"r\"))) catch .",
+        ] {
+            let expr = parse(closed).unwrap();
+            assert!(!reads_ambient_value(&expr), "{closed} should be closed");
+        }
+        for reading in [
+            "label $a | ., break $a",
+            "try .a catch .",
+            "try error(\"a\") catch path(.)",
+        ] {
+            let expr = parse(reading).unwrap();
+            assert!(reads_ambient_value(&expr), "{reading} should read ambient");
         }
     }
 }
