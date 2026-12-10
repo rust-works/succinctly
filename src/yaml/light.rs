@@ -10286,10 +10286,11 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
                     _ => false,
                 };
             // #8635: the first document's leading block is slurped off as one header and printed verbatim, so
-            // the blank lines in it stay under indented content too. Only where the indent follows a `\n`: yq reads
-            // its header in `\n`-terminated lines, so a lone `\r` ahead of the indent is not part of it (#4548).
+            // the blank lines in it stay under indented content too, behind an anchor or a tag as well. Only
+            // where the node's line follows a `\n`: yq reads its header in `\n`-terminated lines, so a line a
+            // lone `\r` ends is not part of it (#4548).
             let indented_under_header = in_header
-                && self.text[..pos].iter().rfind(|&&b| b != b' ' && b != b'\t') == Some(&b'\n');
+                && self.text[..pos].iter().rfind(|&&b| b == b'\n' || b == b'\r') == Some(&b'\n');
             if (at_column_zero || indented_under_header)
                 && !lines.is_empty()
                 && !blank_line_before(self.text, first_start as usize)

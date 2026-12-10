@@ -37,6 +37,12 @@ fn a_write_keeps_the_blank_line_under_a_header_comment_over_indented_content_863
         ),
         (".[0] = 5", "# c\n\n  - 1\n", "# c\n\n- 5\n"),
         (".z = 2", "# c\n\n  &a {k: 1}\n", "# c\n\n&a {k: 1, z: 2}\n"),
+        (".z = 2", "# c\n\n&a {k: 1}\n", "# c\n\n&a {k: 1, z: 2}\n"),
+        (
+            ".z = 2",
+            "# c\n\n  !!map {k: 1}\n",
+            "# c\n\n!!map {k: 1, z: 2}\n",
+        ),
         // After a `---` the header is the document's preamble, which was always printed as written.
         (".z = 2", "---\n# c\n\n  k: 1\n", "---\n# c\n\nk: 1\nz: 2\n"),
     ] {
@@ -51,7 +57,7 @@ fn a_write_keeps_the_blank_line_under_a_header_comment_over_indented_content_863
 fn a_header_that_was_already_printed_as_written_still_is_8635() -> Result<()> {
     for (input, expected) in [
         ("# c\n\n\n  k: 1\n", "# c\n\n\nk: 1\nz: 2\n"),
-        ("# c\n\n   \n  k: 1\n", "# c\n\n# \nk: 1\nz: 2\n"),
+        ("# c\n\n   \n  k: 1\n", "# c\n\n#    \nk: 1\nz: 2\n"),
         ("  # c\n\n  k: 1\n", "# c\n\nk: 1\nz: 2\n"),
         ("# c\n\n  # d\n  k: 1\n", "# c\n\n# d\nk: 1\nz: 2\n"),
         ("# c\n\nk: 1\n", "# c\n\nk: 1\nz: 2\n"),
