@@ -160,12 +160,13 @@ fn presentation_is_unchanged_8111() -> Result<()> {
     Ok(())
 }
 
-/// Kept once per value: a pipe that reads where a node stands. yq answers `[0,1,2,0,0,0]`.
+/// A pipe that reads where a node stands is branch-major too since #8052, on the owned identity
+/// route: yq answers `[0,1,2,0,0,0]`.
 #[test]
-fn a_pipe_that_reads_a_position_keeps_its_order_8111() -> Result<()> {
+fn a_pipe_that_reads_a_position_is_branch_major_8052() -> Result<()> {
     let (stdout, _, code) =
         run_yq_stdin_with_stderr(".x | sort | [.[] | (key, 0)]", X, &["-o", "json", "-I0"])?;
-    assert_eq!((stdout.as_str(), code), ("[0,0,1,0,2,0]\n", 0));
+    assert_eq!((stdout.as_str(), code), ("[0,1,2,0,0,0]\n", 0));
     Ok(())
 }
 
