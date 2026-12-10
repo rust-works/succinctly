@@ -10067,7 +10067,7 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
         if node.is_document_content() {
             node.write_document_head(&mut head, false).ok()?;
         }
-        let child_indent: String = core::iter::repeat(indent.unit).take(indent.width).collect();
+        let child_indent = indent.unit.to_string().repeat(indent.width);
         let mut value = String::new();
         let comment_placed = write_deferred_value_with_header_comment(
             &mut value,
