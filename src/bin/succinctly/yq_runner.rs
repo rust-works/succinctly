@@ -5576,17 +5576,21 @@ fn emptied_by_dels(len: usize, targets: &[RelTarget<'_>]) -> bool {
         .filter(|slot| *slot < len)
         .count()
         == len;
-    // Only a write after the last of those `del`s gives an empty sequence a child: one before it
-    // (`.a[1] = 5 | del(.a[0])`, `.a += "z" | del(.a[0])`) leaves the sequence it was.
+    // Only a write after the last of those `del`s gives an empty sequence a child. One before it
+    // (`.a[1] = 5 | del(.a[0])`, `.a += "z" | del(.a[0])`) may have made the sequence longer, which
+    // the `del`s then shortened: it keeps what it was. A write's slot has been renumbered across
+    // the later `del`s by now ([`resolve_stage_order`]), so the slot cannot say whether it
+    // reached past the end; any write into the sequence before the last `del` is taken to have.
     let grew_before =
-        targets
-            .iter()
-            .any(|(steps, kind, _, _, appends, stage)| match (steps, kind) {
+        targets.iter().any(
+            |(steps, kind, _, _, appends, stage)| match (steps.first(), kind) {
                 (_, WriteKind::Del) => false,
-                ([], _) => *stage < last_stage || *appends,
-                ([PathStep::Index(n)], _) => *stage < last_stage && *n >= len as i64,
+                (None | Some(PathStep::Index(_) | PathStep::Each), _) => {
+                    *stage < last_stage || *appends
+                }
                 _ => false,
-            });
+            },
+        );
     emptied && !grew_before
 }
 

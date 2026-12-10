@@ -45,3 +45,36 @@ fn a_flow_sequence_a_del_emptied_is_a_block_once_written_8605() -> Result<()> {
     }
     Ok(())
 }
+
+/// A write before the `del`s that may have lengthened the sequence leaves it the flow sequence it
+/// was: it never was empty when the later write came.
+#[test]
+fn a_write_before_the_dels_leaves_a_flow_sequence_flow_8605() -> Result<()> {
+    for (doc, filter, expected) in [
+        ("a: [x]\nb: 1\n", ".a[1] = 9 | del(.a[0])", "a: [9]\nb: 1\n"),
+        (
+            "a: [x, y]\nb: 1\n",
+            ".a[2] = 9 | del(.a[0], .a[1])",
+            "a: [9]\nb: 1\n",
+        ),
+        (
+            "a: [x, y, z]\nb: 1\n",
+            ".a[5] = 9 | del(.a[0], .a[1], .a[2])",
+            "a: [null, null, 9]\nb: 1\n",
+        ),
+        (
+            "m:\n  a: [x, y]\n",
+            ".m.a[3] = 9 | del(.m.a[0], .m.a[1])",
+            "m:\n  a: [null, 9]\n",
+        ),
+        (
+            "a: [x, y, z]\nb: 1\n",
+            "del(.a[0], .a[1]) | .a[0] = 9 | .a[3] = 1 | del(.a[0])",
+            "a: [null, null, 1]\nb: 1\n",
+        ),
+    ] {
+        let (out, code) = run_yq_stdin(filter, doc, &[])?;
+        assert_eq!((out.as_str(), code), (expected, 0), "`{filter}`");
+    }
+    Ok(())
+}
