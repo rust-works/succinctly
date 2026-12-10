@@ -16,6 +16,38 @@ type Row = (&'static str, &'static [&'static str], &'static str);
 
 const ROWS: &[Row] = &[
     (
+        r"",
+        &["-n", r#"{"a":{"b":1}}"#],
+        r#"kind: MappingNode
+tag: '!!map'
+content:
+    - kind: ScalarNode
+      tag: '!!str'
+      value: a
+    - kind: MappingNode
+      tag: '!!map'
+      content:
+        - kind: ScalarNode
+          tag: '!!str'
+          value: b
+        - kind: ScalarNode
+          tag: '!!int'
+          value: "1"
+
+"#,
+    ),
+    (
+        "a: 1:5\n",
+        &[".a"],
+        r#"kind: ScalarNode
+tag: '!!str'
+value: "1:5"
+line: 1
+column: 4
+
+"#,
+    ),
+    (
         r#"a: &x 1 # lc
 # head
 b: [*x, "q"]
