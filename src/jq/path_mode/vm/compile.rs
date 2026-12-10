@@ -257,6 +257,9 @@ pub(super) enum Insn {
     /// `INDEX_OPT`: `[c, k] -> [c[k]]`, or a backtrack when the get raises; `path_intact`'s error
     /// is raised all the same.
     IndexOpt,
+    /// `type == "<lit>"` / `type != "<lit>"` (#8643): `[v] -> [bool]`, testing `v`'s type bit
+    /// against `mask` (inverted when `negate` is true) without allocating a type-name `String`.
+    IsType(u8, bool),
 }
 
 impl Insn {
@@ -276,6 +279,7 @@ impl Insn {
             | Self::Cmp(_)
             | Self::BinK(..)
             | Self::CmpK(..)
+            | Self::IsType(..)
             | Self::ToBool
             | Self::Not
             | Self::Negate
@@ -404,6 +408,7 @@ pub(super) fn insn_name(insn: &Insn) -> &'static str {
         Insn::PathBegin(_) => "PathBegin",
         Insn::PathEnd(_) => "PathEnd",
         Insn::IndexOpt => "IndexOpt",
+        Insn::IsType(..) => "IsType",
     }
 }
 
@@ -650,13 +655,20 @@ pub(super) mod kinds {
 /// The bit of `v`'s type ([`kinds`]).
 #[inline]
 pub(super) fn kind_bit(v: &OwnedValue) -> u8 {
-    match v.type_name() {
+    type_name_bit(v.type_name())
+}
+
+/// The [`kinds`] bit for jq type name `name`, or `0` for any other string (#8643).
+#[inline]
+pub(crate) fn type_name_bit(name: &str) -> u8 {
+    match name {
         "null" => kinds::NULL,
         "boolean" => kinds::BOOLEAN,
         "number" => kinds::NUMBER,
         "string" => kinds::STRING,
         "array" => kinds::ARRAY,
-        _ => kinds::OBJECT,
+        "object" => kinds::OBJECT,
+        _ => 0,
     }
 }
 
@@ -836,6 +848,11 @@ pub(super) struct Code {
     /// owned value it gives the document back to the shipped route (`Vm::node_owned`). Every
     /// leaf is then [`LeafCode::shipped`].
     pub keeps_nodes: bool,
+    /// Whether every output of `main` in jq mode is guaranteed to be an owned value on the
+    /// shipped evaluator too ([`expr_always_owns`], #8643): an array/object constructor, literal,
+    /// interpolation, format, comparison, or verified always-owned builtin. `eval_lenient` uses
+    /// this to skip its second run even when an intermediate constructor promoted document nodes.
+    pub owns_output: bool,
     /// Labels bound outside `main` (#8533): `main`'s slots `0..outer_labels` are pre-seeded with
     /// label ids `0..outer_labels` and no `Handler::Label` catches them, so a `break` to one
     /// unwinds out of `vm::run` with `Raise::Break(id)` for the bridge to map back to
@@ -897,8 +914,8 @@ enum Body<'e> {
 /// A compile step: `Err` says why the machine declines the program.
 type C = Result<(), String>;
 
-struct Compiler<'c, 'e> {
-    it: &'c Interp<'e>,
+struct Compiler<'e> {
+    prelude_defs: &'e Prelude,
     code: Code,
     /// Functions still to compile, with the scope each sees.
     pending: Vec<(u32, Body<'e>, Vec<Entry<'e>>)>,
@@ -909,7 +926,7 @@ struct Compiler<'c, 'e> {
     /// def of a module that depends on another carries forwarding stubs to the linked defs it
     /// names (`def g: <NUL>link:<id>::g;`), and the link run keeps only the defs some reached
     /// body names, so the stubs of a def the program never calls name nothing.
-    deferred: BTreeMap<u32, (Body<'e>, Vec<Entry<'e>>)>,
+    deferred: Vec<(u32, Body<'e>, Vec<Entry<'e>>)>,
     /// The prelude definitions compiled so far, by name, arity and the loop name their nested
     /// definitions take when it is not their own (`range/3`'s `while`).
     prelude: BTreeMap<(&'e str, usize, Option<&'static str>), u32>,
@@ -999,10 +1016,54 @@ struct Compiler<'c, 'e> {
     outer_labels: &'e [String],
 }
 
+/// Facts the router's single walk of `program` already gathered (#8643), so unpinned library
+/// compilation does not repeat those AST walks.
+#[derive(Clone, Copy)]
+pub(in super::super) struct CompileHints {
+    pub extensions: bool,
+    pub dynamic: bool,
+    pub alternatives: bool,
+    pub labels: bool,
+}
+
 /// Compile `program`, or say why the machine declines it.
 pub(super) fn compile<'e>(it: &Interp<'e>, program: &'e Expr) -> Result<Code, String> {
     super::note(super::super::CallMachineEvent::Compiled);
-    compile_with(it, program, true, true, true, false, &[], true)
+    compile_with(
+        it.prelude,
+        it.mode,
+        program,
+        true,
+        true,
+        true,
+        false,
+        &[],
+        true,
+        None,
+    )
+}
+
+/// [`compile`] with facts the router's walk already gathered (#8643), taking `prelude` and `mode`
+/// directly without building an [`Interp`] (avoids allocating `Rc<Frame::Prelude>` per compile).
+pub(super) fn compile_noted<'e>(
+    prelude: &'e Prelude,
+    mode: EvalTag,
+    program: &'e Expr,
+    hints: CompileHints,
+) -> Result<Code, String> {
+    super::note(super::super::CallMachineEvent::Compiled);
+    compile_with(
+        prelude,
+        mode,
+        program,
+        true,
+        true,
+        true,
+        false,
+        &[],
+        true,
+        Some(hints),
+    )
 }
 
 /// Compile `program` as a bridge stage over a shared value as it is held (#7946, #8391, #8533):
@@ -1015,7 +1076,18 @@ pub(super) fn compile_for_value<'e>(
     program: &'e Expr,
     outer_labels: &'e [String],
 ) -> Result<Code, String> {
-    compile_with(it, program, true, true, true, true, outer_labels, false)
+    compile_with(
+        it.prelude,
+        it.mode,
+        program,
+        true,
+        true,
+        true,
+        true,
+        outer_labels,
+        false,
+        None,
+    )
 }
 
 /// [`compile`] with or without last-use moves (`moves: false`: every read a `Load`, no `Kill`),
@@ -1030,12 +1102,24 @@ pub(super) fn compile_built<'e>(
     jumps: bool,
     leaves: bool,
 ) -> Result<Code, String> {
-    compile_with(it, program, moves, jumps, leaves, false, &[], true)
+    compile_with(
+        it.prelude,
+        it.mode,
+        program,
+        moves,
+        jumps,
+        leaves,
+        false,
+        &[],
+        true,
+        None,
+    )
 }
 
 #[allow(clippy::fn_params_excessive_bools, clippy::too_many_arguments)]
 fn compile_with<'e>(
-    it: &Interp<'e>,
+    prelude: &'e Prelude,
+    mode: EvalTag,
     program: &'e Expr,
     moves: bool,
     jumps: bool,
@@ -1043,18 +1127,20 @@ fn compile_with<'e>(
     shared: bool,
     outer_labels: &'e [String],
     count_labels: bool,
+    hints: Option<CompileHints>,
 ) -> Result<Code, String> {
-    if any_subexpr(program, &mut declined_anywhere) {
+    if hints.is_none() && any_subexpr(program, &mut declined_anywhere) {
         return Err(String::from("a form the machine does not run"));
     }
-    let extensions = any_subexpr(program, &mut is_extension);
+    let extensions =
+        hints.map_or_else(|| any_subexpr(program, &mut is_extension), |h| h.extensions);
     if extensions {
-        extension_gates(it, program)?;
+        extension_gates(mode, program)?;
     }
     // A mode whose pipes collect a stage before the next one runs (yq) runs an effect at another
     // moment than the machine's depth-first code, and its consumers that stop early drive the
     // body otherwise: such a program keeps the shipped route.
-    if !Rules::of_mode(it.mode).depth_first() && any_subexpr(program, &mut repeats_effect) {
+    if !Rules::of_mode(mode).depth_first() && any_subexpr(program, &mut repeats_effect) {
         return Err(String::from("an effect in a mode that collects each stage"));
     }
     // A first pass compiles as if no path were tracked, which is all a program without a path
@@ -1063,11 +1149,12 @@ fn compile_with<'e>(
     // own text holds a path expression that can ask the identity of a value it did not navigate
     // to ([`asks_identity`]) compiles again without native leaves (#8248). A pass that changes
     // nothing more is the last.
-    let labels = count_labels && counts_labels(program, it.mode);
+    let labels = count_labels && hints.map_or_else(|| counts_labels(program, mode), |h| h.labels);
     let (mut tracks, mut paths) = (false, labels);
     loop {
         let (code, saw_paths, saw_tracking) = compile_pass(
-            it,
+            prelude,
+            mode,
             program,
             moves,
             jumps,
@@ -1078,6 +1165,7 @@ fn compile_with<'e>(
             shared,
             labels,
             outer_labels,
+            hints,
         )?;
         if (paths || !saw_paths) && (tracks || !saw_tracking) {
             // A leaf reads an extension on the shipped evaluator over a node of the document
@@ -1115,8 +1203,8 @@ fn compile_with<'e>(
 ///   the value (`.[] | f(0) | (key, line)` and `(key, [line])` read `line` as `0`, as does a `line`
 ///   in a later stage after one that can hand on a value), and no rule narrower than the whole
 ///   program was found to follow it exactly.
-fn extension_gates(it: &Interp<'_>, program: &Expr) -> C {
-    if !Rules::of_mode(it.mode).depth_first() || !Rules::of_mode(it.mode).native_operators() {
+fn extension_gates(mode: EvalTag, program: &Expr) -> C {
+    if !Rules::of_mode(mode).depth_first() || !Rules::of_mode(mode).native_operators() {
         return Err(String::from(
             "an extension in a mode that collects each stage",
         ));
@@ -1308,11 +1396,55 @@ fn var_reads_position(e: &Expr, name: &str) -> bool {
     all > values
 }
 
+/// Whether every output of `e` in jq mode is guaranteed to be an owned (never borrowed) value on
+/// the shipped evaluator too (#8643): an array/object constructor, literal, string interpolation,
+/// format, comparison, or verified always-owned builtin (`length`, `type`, `tostring`, `tojson`,
+/// `keys`, `keys_unsorted`, `utf8bytelength`).
+///
+/// Shadowed builtins are parsed as `Expr::FuncCall` (with `builtin_fallback`), never bare
+/// `Expr::Builtin`, so a user `def length: .;` returns `false` here.
+fn expr_always_owns(e: &Expr) -> bool {
+    match e {
+        Expr::Paren(inner) | Expr::Optional(inner) => expr_always_owns(inner),
+        Expr::FuncDef { then, .. } => expr_always_owns(then),
+        Expr::As { body, .. } | Expr::AsPattern { body, .. } | Expr::Label { body, .. } => {
+            expr_always_owns(body)
+        }
+        Expr::Pipe(stages) => stages.last().is_some_and(expr_always_owns),
+        Expr::Comma(items) => !items.is_empty() && items.iter().all(expr_always_owns),
+        Expr::If {
+            then_branch,
+            else_branch,
+            ..
+        } => expr_always_owns(then_branch) && expr_always_owns(else_branch),
+        Expr::Try { expr, catch } => {
+            expr_always_owns(expr) && catch.as_deref().map_or(true, expr_always_owns)
+        }
+        Expr::Array(_)
+        | Expr::Object(_)
+        | Expr::Literal(_)
+        | Expr::StringInterpolation(_)
+        | Expr::Format(_)
+        | Expr::Compare { .. } => true,
+        Expr::Builtin(
+            Builtin::Length
+            | Builtin::Type
+            | Builtin::ToString
+            | Builtin::ToJson
+            | Builtin::Keys
+            | Builtin::KeysUnsorted
+            | Builtin::Utf8ByteLength,
+        ) => true,
+        _ => false,
+    }
+}
+
 /// One pass of [`compile_moving`]: the code, whether it reaches a path form, and whether it
 /// emitted a [`Insn::PathBegin`].
 #[allow(clippy::fn_params_excessive_bools, clippy::too_many_arguments)]
 fn compile_pass<'e>(
-    it: &Interp<'e>,
+    prelude_defs: &'e Prelude,
+    mode: EvalTag,
     program: &'e Expr,
     moves: bool,
     jumps: bool,
@@ -1323,14 +1455,17 @@ fn compile_pass<'e>(
     shared: bool,
     labels: bool,
     outer_labels: &'e [String],
+    hints: Option<CompileHints>,
 ) -> Result<(Code, bool, bool), String> {
     let outer_label_count =
         u16::try_from(outer_labels.len()).map_err(|_| String::from("too many labels"))?;
+    let rules = Rules::of_mode(mode);
+    let staged = !rules.native_operators() || !rules.depth_first();
     let mut c = Compiler {
-        it,
+        prelude_defs,
         code: Code {
-            insns: Vec::new(),
-            funcs: Vec::new(),
+            insns: Vec::with_capacity(32),
+            funcs: Vec::with_capacity(4),
             consts: Vec::new(),
             leaves: Vec::new(),
             main: 0,
@@ -1342,16 +1477,14 @@ fn compile_pass<'e>(
             chains: Vec::new(),
             paths: false,
             effects: false,
-            mode: it.mode,
+            mode,
             extensions,
-            keeps_nodes: {
-                let rules = Rules::of_mode(it.mode);
-                !rules.native_operators() || !rules.depth_first()
-            },
+            keeps_nodes: staged,
+            owns_output: mode == EvalTag::Jq && expr_always_owns(program),
             outer_labels: outer_label_count,
         },
         pending: Vec::new(),
-        deferred: BTreeMap::new(),
+        deferred: Vec::new(),
         prelude: BTreeMap::new(),
         cur: 0,
         scope: Vec::new(),
@@ -1366,36 +1499,39 @@ fn compile_pass<'e>(
         flat: true,
         tracks,
         paths,
-        saw_paths: false,
+        saw_paths: hints.is_some_and(|h| h.dynamic),
         saw_path_forms: false,
         saw_effects: false,
         labels,
-        alternatives: any_subexpr(program, &mut |e| {
-            matches!(
-                e,
-                Expr::AsPattern { patterns, .. }
-                    | Expr::Reduce { patterns, .. }
-                    | Expr::Foreach { patterns, .. }
-                    if patterns.len() > 1
-            )
-        }),
+        alternatives: hints.map_or_else(
+            || {
+                any_subexpr(program, &mut |e| {
+                    matches!(
+                        e,
+                        Expr::AsPattern { patterns, .. }
+                            | Expr::Reduce { patterns, .. }
+                            | Expr::Foreach { patterns, .. }
+                            if patterns.len() > 1
+                    )
+                })
+            },
+            |h| h.alternatives,
+        ),
         saw_tracking: false,
-        rules: Rules::of_mode(it.mode),
+        rules,
         extensions,
         owned_top: false,
         leaf_top: false,
         hands_back: false,
-        staged: {
-            let rules = Rules::of_mode(it.mode);
-            !rules.native_operators() || !rules.depth_first()
-        },
+        staged,
         shared,
         outer_labels,
     };
     let main = c.new_func("", 0, 0, Vec::new());
     c.pending.push((main, Body::Main(program), Vec::new()));
+    let hints_given = hints.is_some();
     while let Some((f, body, scope)) = c.pending.pop() {
-        c.func(f, body, scope)?;
+        c.func(f, body, scope, hints_given)?;
     }
     if c.code.funcs.len() >= 1 << super::ENTRY_BITS {
         // A frame names its loop's entry in that many bits.
@@ -1418,7 +1554,7 @@ fn compile_pass<'e>(
         .code
         .leaves
         .iter()
-        .any(|leaf| !leaf.native && any_subexpr(&leaf.expr, &mut is_path_form));
+        .any(|leaf| !leaf.native && !leaf.single && any_subexpr(&leaf.expr, &mut is_path_form));
     Ok((c.code, c.saw_paths, c.saw_tracking))
 }
 
@@ -2424,7 +2560,7 @@ fn leaf_names(e: &Expr) -> (Vec<String>, Vec<String>) {
     (inside, read)
 }
 
-impl<'e> Compiler<'_, 'e> {
+impl<'e> Compiler<'e> {
     /// A new function, to be given its entry and slots when it is compiled.
     fn new_func(
         &mut self,
@@ -2464,6 +2600,7 @@ impl<'e> Compiler<'_, 'e> {
             | Insn::Cmp(_)
             | Insn::BinK(..)
             | Insn::CmpK(..)
+            | Insn::IsType(..)
             | Insn::ToBool
             | Insn::Not
             | Insn::Negate
@@ -2569,7 +2706,7 @@ impl<'e> Compiler<'_, 'e> {
     }
 
     /// Compile function `f`'s body, ending in `RET`.
-    fn func(&mut self, f: u32, body: Body<'e>, scope: Vec<Entry<'e>>) -> C {
+    fn func(&mut self, f: u32, body: Body<'e>, scope: Vec<Entry<'e>>, hints_given: bool) -> C {
         self.cur = f;
         self.scope = scope;
         self.undo = false;
@@ -2583,7 +2720,9 @@ impl<'e> Compiler<'_, 'e> {
                     let s = self.slot()?;
                     self.scope.push(Entry::Label(name.as_str(), f, s));
                 }
-                self.saw_paths |= any_subexpr(e, &mut asks_identity);
+                if !hints_given {
+                    self.saw_paths |= any_subexpr(e, &mut asks_identity);
+                }
                 // In jq mode its path forms count as the machine compiles them ([`Self::expr`],
                 // [`Self::leaf_code_over`]): one inside a native leaf does not (#8296). A staged
                 // mode's count every one in its text, as before.
@@ -2596,13 +2735,21 @@ impl<'e> Compiler<'_, 'e> {
             // A closure argument is part of a body already looked at.
             Body::Lambda(e) => self.expr(e)?,
             Body::Def(params, body) => {
-                if any_subexpr(body, &mut declined_anywhere) {
-                    return Err(String::from("a prelude body holding a declined form"));
+                if self.code.funcs[f as usize].prelude {
+                    if any_subexpr(body, &mut declined_anywhere) {
+                        return Err(String::from("a prelude body holding a declined form"));
+                    }
+                    self.saw_effects |= any_subexpr(body, &mut repeats_effect);
                 }
-                self.saw_path_forms |= any_subexpr(body, &mut is_path_form);
-                self.saw_effects |= any_subexpr(body, &mut repeats_effect);
-                self.code.funcs[f as usize].binds =
-                    any_subexpr(body, &mut |e| matches!(e, Expr::FuncDef { .. }));
+                let mut binds = false;
+                let mut has_path = false;
+                any_subexpr(body, &mut |e| {
+                    binds |= matches!(e, Expr::FuncDef { .. });
+                    has_path |= is_path_form(e);
+                    binds && has_path
+                });
+                self.saw_path_forms |= has_path;
+                self.code.funcs[f as usize].binds = binds;
                 self.nslots = u16::try_from(params.len()).map_err(|_| "too many parameters")?;
                 let value = self.code.funcs[f as usize].value_params.clone();
                 let mut binds = Vec::new();
@@ -2682,8 +2829,9 @@ impl<'e> Compiler<'_, 'e> {
     /// Queue the program's `def` `func` for compiling, if no call has reached it before
     /// ([`Self::deferred`]).
     fn reach(&mut self, func: u32) {
-        if let Some((body, scope)) = self.deferred.remove(&func) {
-            self.pending.push((func, body, scope));
+        if let Some(pos) = self.deferred.iter().rposition(|(f, _, _)| *f == func) {
+            let (f, body, scope) = self.deferred.swap_remove(pos);
+            self.pending.push((f, body, scope));
         }
     }
 
@@ -2830,7 +2978,7 @@ impl<'e> Compiler<'_, 'e> {
         arity: usize,
         tag: Option<&'static str>,
     ) -> Result<u32, String> {
-        let prelude: &'e Prelude = self.it.prelude;
+        let prelude: &'e Prelude = self.prelude_defs;
         let def = if self.labels {
             prelude.find(name, arity)
         } else {
@@ -2974,6 +3122,50 @@ impl<'e> Compiler<'_, 'e> {
         native: bool,
         walks: Option<WalkPaths>,
     ) -> C {
+        // Fast path for bare single-node leaves (`.field`, `.[i]`, `type`, `length`, #8643):
+        // none holds an extension, path form, variable, slice, or sort, so skip all 6 AST walks.
+        if !native
+            && !self.staged
+            && walks.is_none()
+            && matches!(
+                e,
+                Expr::Field(_)
+                    | Expr::Index { key: None, .. }
+                    | Expr::Builtin(Builtin::Type | Builtin::Length)
+            )
+        {
+            #[cfg(test)]
+            let fast_allowed = !super::NO_FAST_LEAVES.with(core::cell::Cell::get);
+            #[cfg(not(test))]
+            let fast_allowed = true;
+            let is_type_or_len = matches!(e, Expr::Builtin(Builtin::Type | Builtin::Length));
+            let fast = (fast_allowed && matches!(e, Expr::Builtin(Builtin::Length)))
+                .then_some(FastLeaf::Length);
+            self.leaf_top = if is_type_or_len { true } else { self.owned_top };
+            self.code.leaves.push(LeafCode {
+                expr: e,
+                owned_expr: None,
+                vars: Vec::new(),
+                native: false,
+                input_free: false,
+                slices: false,
+                single: true,
+                shipped: false,
+                path: false,
+                lazy_chain: false,
+                sorts: None,
+                positional: Vec::new(),
+                ext: false,
+                fast,
+                walks: None,
+            });
+            let k = (self.code.leaves.len() - 1) as u32;
+            self.emit(Insn::Leaf(k));
+            if is_type_or_len {
+                self.detach();
+            }
+            return Ok(());
+        }
         let ext = !self.staged && any_subexpr(&e, &mut is_extension);
         // A path form in a leaf counts ([`Code::paths`]) unless the leaf runs it over a node
         // (`path`) or streams paths directly over the node (`walks`, #8363): in a program with an
@@ -3414,7 +3606,7 @@ impl<'e> Compiler<'_, 'e> {
     /// error and one output, so running it first or not at all is the same, and its input is not
     /// copied for it.
     fn binop(&mut self, left: &'e Expr, right: &'e Expr, op: Insn) -> C {
-        if let Some(value) = self.it.constant(right) {
+        if let Some(value) = constant_value(self.code.mode, right) {
             let fused = match op {
                 Insn::Bin(op) => Insn::BinK(op, self.konst(value)),
                 Insn::Cmp(op) => Insn::CmpK(op, self.konst(value)),
@@ -3488,7 +3680,7 @@ impl<'e> Compiler<'_, 'e> {
 
     /// [`Self::expr`], with [`Self::undo`] as it stands for `e`.
     fn expr_here(&mut self, e: &'e Expr) -> C {
-        if let Some(value) = self.it.constant(e) {
+        if let Some(value) = constant_value(self.code.mode, e) {
             let k = self.konst(value);
             self.emit(Insn::Const(k));
             self.flat &= scalar_literal(e);
@@ -3605,7 +3797,24 @@ impl<'e> Compiler<'_, 'e> {
             Expr::Arithmetic {
                 op, left, right, ..
             } => self.binop(left, right, Insn::Bin(*op))?,
-            Expr::Compare { op, left, right } => self.binop(left, right, Insn::Cmp(*op))?,
+            Expr::Compare { op, left, right } => {
+                let type_lit = if !self.staged && matches!(op, CompareOp::Eq | CompareOp::Ne) {
+                    match (strip(left), strip(right)) {
+                        (Expr::Builtin(Builtin::Type), Expr::Literal(Literal::String(s)))
+                        | (Expr::Literal(Literal::String(s)), Expr::Builtin(Builtin::Type)) => {
+                            Some(s.as_str())
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(name) = type_lit {
+                    self.emit(Insn::IsType(type_name_bit(name), *op == CompareOp::Ne));
+                } else {
+                    self.binop(left, right, Insn::Cmp(*op))?;
+                }
+            }
             Expr::And(lhs, rhs) => {
                 self.emit(Insn::Dup);
                 self.expr(lhs)?;
@@ -3883,7 +4092,7 @@ impl<'e> Compiler<'_, 'e> {
                 self.scope
                     .push(Entry::Def(name, params.len(), f, Some(self.cur)));
                 self.deferred
-                    .insert(f, (Body::Def(params, body), self.scope.clone()));
+                    .push((f, Body::Def(params, body), self.scope.clone()));
                 self.expr(then)?;
                 self.scope.pop();
             }
@@ -4117,6 +4326,9 @@ impl<'e> Compiler<'_, 'e> {
             }
             Expr::Builtin(Builtin::Empty) => {
                 self.emit(Insn::Backtrack);
+            }
+            Expr::Builtin(Builtin::Length) if !self.staged => {
+                self.leaf_code(e, false)?;
             }
             // The input builtins (#7977 step 7): the reads the shipped evaluators make, run at
             // the point jq runs them, never inside a leaf ([`blocks_leaf`]).
@@ -4382,6 +4594,9 @@ impl<'e> Compiler<'_, 'e> {
                     .ok_or_else(|| format!("${name} is not bound"))?;
                 self.emit(Insn::LoadMove(level, idx));
             }
+            Expr::Field(_) | Expr::Index { key: None, .. } if !self.staged => {
+                self.leaf_code(e, false)?;
+            }
             _ => self.leaf(e)?,
         }
         self.kills_after(e);
@@ -4413,6 +4628,9 @@ impl<'e> Compiler<'_, 'e> {
     /// stage into the same leaf would hold the dead variable alive across it (e.g.
     /// `sort_by(. + $x[0]) | .[0] | [range(3000000)] | length`).
     fn kill_cut(&self, head: &Expr, rest: &[Expr]) -> usize {
+        if self.kills.is_empty() && self.last.is_empty() {
+            return rest.len();
+        }
         let mut dead = self.has_kills_within(head);
         for (i, stage) in rest.iter().enumerate() {
             if dead && is_input_free(stage) {
@@ -4430,6 +4648,9 @@ impl<'e> Compiler<'_, 'e> {
     /// is done when it ends, and a leaf is call-free, so the only slots killed are those of
     /// variables bound outside it.
     fn kills_within(&mut self, e: &Expr) {
+        if self.kills.is_empty() && self.last.is_empty() {
+            return;
+        }
         let mut slots = Vec::new();
         any_subexpr(e, &mut |n| {
             let at = n as *const Expr as usize;
@@ -4903,7 +5124,7 @@ impl<'e> Compiler<'_, 'e> {
     /// `PathBegin`, setting [`Code::identities`], or allocating per-element `Label`/`Fork`/`Break`
     /// or deletion state (`leaf op rhs` and `leaf // rhs` always yield one value or raise).
     fn compound_chain(&mut self, chain: Chain, value: &'e Expr, op: Option<ArithOp>) -> C {
-        let rhs_const = self.it.constant(value).map(|v| self.konst(v));
+        let rhs_const = constant_value(self.code.mode, value).map(|v| self.konst(v));
         let rhs_slot = if rhs_const.is_some() {
             None
         } else {

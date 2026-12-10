@@ -46459,15 +46459,20 @@ pub(crate) fn eval_prepared_lenient<'a, W: Clone + AsRef<[u64]>, S: EvalSemantic
     // yq mode decides nothing about the machine here and runs once, as before #8332: its entries
     // read no jq-mode dispatch, so a first run would be the shipped one, run twice.
     let first = route.dispatch_lenient();
-    if S::TAG == EvalTag::Jq && matches!(first, super::path_mode::PreparedDispatch::Machine(_)) {
-        let (result, copied) = super::path_mode::copies_nodes(|| {
-            eval_prepared_document::<W, S>(expr, first, reads_var_in_path, cursor)
-        });
-        // An owned output of a run that copied no node is one the shipped route answers owned too.
-        if !copied || !lenient_drops(&result) {
-            return query_result_to_lenient(result);
+    if S::TAG == EvalTag::Jq {
+        if let super::path_mode::PreparedDispatch::Machine(code) = first {
+            let (result, copied) = super::path_mode::copies_nodes(|| {
+                eval_prepared_document::<W, S>(expr, first, reads_var_in_path, cursor)
+            });
+            // An owned output of a run that copied no node, a program whose top-level form always
+            // builds an owned value on the shipped route too, or a result holding a computed
+            // `OwnedValue::Int` (every JSON document number materializes as
+            // `OwnedValue::NumberLiteral`) stands without a second run (#8332, #8643).
+            if !copied || code.owns_output() || !lenient_may_borrow(&result) {
+                return query_result_to_lenient(result);
+            }
+            super::path_mode::note_lenient_rerun();
         }
-        super::path_mode::note_lenient_rerun();
     }
     query_result_to_lenient(super::path_mode::with_nodes_only(|| {
         eval_prepared_document::<W, S>(expr, route.dispatch_fallback(), reads_var_in_path, cursor)
@@ -46594,13 +46599,21 @@ fn lenient_owned<'v, V: Clone + AsRef<[u64]>>(v: &OwnedValue) -> Option<Standard
     }
 }
 
-/// Whether [`query_result_to_lenient`] drops an output of `result` for being owned (#8332): an
-/// owned value other than `null` and a boolean. An error, a halt and a partial result drop every
-/// output whatever they are, so they do not count.
-fn lenient_drops<W: Clone + AsRef<[u64]>>(result: &QueryResult<'_, W>) -> bool {
+/// Whether [`query_result_to_lenient`] drops an output of `result` for being owned *and* the
+/// shipped route could still borrow every output of `result` (#8332, #8643): an owned value other
+/// than `null` and a boolean, with no computed `OwnedValue::Int` in the result (every JSON
+/// document number materializes as `OwnedValue::NumberLiteral`, and `query_result_to_lenient` is
+/// all-or-nothing on `ManyOwned`, so one computed integer rules out a borrowed answer). An error,
+/// a halt and a partial result drop every output whatever they are, so they do not count.
+fn lenient_may_borrow<W: Clone + AsRef<[u64]>>(result: &QueryResult<'_, W>) -> bool {
     match result {
-        QueryResult::Owned(v) => lenient_owned::<W>(v).is_none(),
-        QueryResult::ManyOwned(vs) => vs.iter().any(|v| lenient_owned::<W>(v).is_none()),
+        QueryResult::Owned(v) => {
+            lenient_owned::<W>(v).is_none() && !matches!(v, OwnedValue::Int(_))
+        }
+        QueryResult::ManyOwned(vs) => {
+            vs.iter().any(|v| lenient_owned::<W>(v).is_none())
+                && !vs.iter().any(|v| matches!(v, OwnedValue::Int(_)))
+        }
         _ => false,
     }
 }

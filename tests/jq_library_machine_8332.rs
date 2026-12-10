@@ -890,3 +890,183 @@ fn eval_lenient_reruns_only_where_a_node_was_copied_8332() {
         }
     }
 }
+
+/// Walk-shaped programs that collect document nodes into an array only to emit a newly built
+/// container or derived value (`length`, `add`, `tostring`, `{n: ...}`, `if`/`try`/`?`/`label`,
+/// or a stream containing a computed integer) do not rerun `eval_lenient` (#8643), while programs
+/// that extract a copied node (`[.pad | f] | .[0]`) or shadow a builtin (`def length: .;`,
+/// `def type: .;`) still rerun and return the shipped route's borrowed node.
+#[cfg(feature = "std")]
+#[test]
+fn eval_lenient_skips_rerun_for_walk_and_owned_outputs_8643() {
+    use std::sync::atomic::Ordering;
+    use succinctly::jq::path_mode::observe_call_machine;
+    let _switch = switch();
+    on_a_budgeted_thread(|| {
+        let _on = MachineOn;
+        let w = r#"def f: if type == "array" then .[] | f else . end; "#;
+        let doc = r#"{"a":"x","b":[1,"y",{"c":true}],"pad":[1,[2,3],4]}"#;
+        let rows: [(String, usize, Option<&[&str]>); 16] = [
+            (format!("{w}[.pad | f] | length"), 0, Some(&[])),
+            (format!("{w}[.pad | f]"), 0, Some(&[])),
+            (format!("{w}[.pad | f] | add"), 0, Some(&[])),
+            (format!("{w}[.pad | f] | tostring"), 0, Some(&[])),
+            (format!("{w}{{n: ([.pad | f] | length)}}"), 0, Some(&[])),
+            (format!("{w}([.pad | f] | length), .a"), 0, Some(&[])),
+            (
+                format!("{w}if true then [.pad | f] else [.pad | f] | length end"),
+                0,
+                Some(&[]),
+            ),
+            (
+                format!(r#"{w}try ([.pad | f] | length) catch "err""#),
+                0,
+                Some(&[]),
+            ),
+            (format!("{w}([.pad | f] | length)?"), 0, Some(&[])),
+            (
+                format!("{w}. as $x | label $l | ([.pad | f], [.pad | f] | length)"),
+                0,
+                Some(&[]),
+            ),
+            (
+                format!(r#"{w}. as {{a: $a}} | "\([.pad | f] | length)""#),
+                0,
+                Some(&[]),
+            ),
+            (format!("{w}[.pad | f] | @json"), 0, Some(&[])),
+            (format!("{w}([.pad | f] | length) == 4"), 0, Some(&["true"])),
+            // Extracting a node from the collected array still reruns and borrows.
+            (format!("{w}[.pad | f] | .[0]"), 1, Some(&["1"])),
+            // Shadowing a builtin must not skip the rerun.
+            (
+                format!("{w}def length: .; [.pad | f] | .[0] | length"),
+                1,
+                Some(&["1"]),
+            ),
+            (
+                format!("{G}def type: .; [.a | g(1)] | .[0] | type"),
+                1,
+                Some(&[r#""x""#]),
+            ),
+        ];
+        for (program, reruns, want) in &rows {
+            set_call_machine(false);
+            let off = lenient_entries(program, doc.as_bytes());
+            set_call_machine(true);
+            RERUNS.store(0, Ordering::Relaxed);
+            observe_call_machine(Some(count_rerun));
+            let on = lenient_entries(program, doc.as_bytes());
+            observe_call_machine(None);
+            assert_eq!(
+                RERUNS.load(Ordering::Relaxed),
+                2 * reruns,
+                "second runs through both entries: {program}"
+            );
+            assert_eq!(on, off, "machine on against off: {program}");
+            assert_eq!(on[0], on[1], "twin: {program}");
+            if let Some(want) = want {
+                assert_eq!(on[0], *want, "{program}");
+            }
+        }
+    });
+}
+
+/// Differential regression matrix for #8643: lenient JSON number spellings, every shadowed
+/// builtin in `expr_always_owns` (plus `_equal` and `format`), and `if`/`elif`/`try`/`catch`/
+/// `//`/`label`/`break`/comma combinations agree between call machine on and off in
+/// `eval_lenient`, and dropping a `Prepared` program from a thread-local at thread exit does not
+/// panic when recycling `Spare` buffers.
+#[cfg(feature = "std")]
+#[test]
+fn eval_lenient_differential_edge_cases_and_tls_drop_8643() {
+    let _switch = switch();
+    on_a_budgeted_thread(|| {
+        let _on = MachineOn;
+        let w = r#"def f: if type == "array" then .[] | f else . end; "#;
+
+        // Lenient JSON numbers must still materialize as `NumberLiteral` (or `Float`), never
+        // `OwnedValue::Int`, so extracting a copied node still reruns and borrows identically.
+        let lenient_docs: [&[u8]; 8] = [
+            b"[007]", b"[-007]", b"[+5]", b"[5.]", b"[.5]", b"[1e2]", b"[1.2.3]", b"[nan]",
+        ];
+        let lenient_progs = [
+            format!("{w}[f] | .[0]"),
+            format!("{w}[f] | length"),
+            format!("{w}([f] | .[0]), null"),
+            format!("{w}([f] | length), .[0]"),
+        ];
+        for doc in lenient_docs {
+            for prog in &lenient_progs {
+                set_call_machine(false);
+                let off = lenient_entries(prog, doc);
+                set_call_machine(true);
+                let on = lenient_entries(prog, doc);
+                assert_eq!(
+                    on,
+                    off,
+                    "lenient doc {:?} prog {prog}",
+                    core::str::from_utf8(doc)
+                );
+                assert_eq!(on[0], on[1]);
+            }
+        }
+
+        // Shadowing any builtin listed in `expr_always_owns`, plus operator/format shadowing and
+        // control-flow forms that can yield a borrowed node on one branch.
+        let doc = br#"{"a":"x","n":7,"arr":[1,[2,3],4],"t":true}"#;
+        let edge_progs = [
+            format!("{G}def length: .; [.a | g(1)] | .[0] | length"),
+            format!("{G}def type: .; [.a | g(1)] | .[0] | type"),
+            format!("{G}def tostring: .; [.a | g(1)] | .[0] | tostring"),
+            format!("{G}def tojson: .; [.a | g(1)] | .[0] | tojson"),
+            format!("{G}def keys: .; [.a | g(1)] | .[0] | keys"),
+            format!("{G}def keys_unsorted: .; [.a | g(1)] | .[0] | keys_unsorted"),
+            format!("{G}def utf8bytelength: .; [.a | g(1)] | .[0] | utf8bytelength"),
+            format!("{G}def _equal: .[0]; [[.a | g(1)] | .[0], 1] | (.[0] == .[1])"),
+            format!("{G}def format($x): .; [.a | g(1)] | .[0] | @json"),
+            format!(
+                "{w}if false then [.arr | f] | length elif true then [.arr | f] | .[0] else 0 end"
+            ),
+            format!(
+                "{w}if false then [.arr | f] | length elif false then 0 else [.arr | f] | .[0] end"
+            ),
+            format!("{w}try ([.arr | f] | .[0] | error) catch ."),
+            format!("{w}try ([.arr | f] | error) catch [.arr | f] | .[0]"),
+            format!("{w}([.arr | f] | .[0]) // 0"),
+            format!("{w}false // ([.arr | f] | .[0])"),
+            format!("{w}label $out | (([.arr | f] | .[0]), break $out)"),
+            format!("{w}label $out | (([.arr | f] | length), break $out)"),
+            format!("{w}([.arr | f] | .[0]), .a"),
+            format!("{w}.a, ([.arr | f] | length)"),
+        ];
+        for prog in &edge_progs {
+            set_call_machine(false);
+            let off = lenient_entries(prog, doc);
+            set_call_machine(true);
+            let on = lenient_entries(prog, doc);
+            assert_eq!(on, off, "edge prog {prog}");
+            assert_eq!(on[0], on[1], "edge twin {prog}");
+        }
+    });
+
+    // Dropping a `Prepared` holding a `Compiled` from a thread-local during thread teardown must
+    // never panic if TLS `Spare` pools have already been destroyed.
+    std::thread::spawn(|| {
+        std::thread_local! {
+            static HELD: std::cell::RefCell<Option<succinctly::jq::Prepared<'static>>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let expr: &'static _ = Box::leak(Box::new(
+            parse(r#"def f: if type == "array" then .[] | f else . end; [.[] | f] | length"#)
+                .expect("parse"),
+        ));
+        let prepared = succinctly::jq::prepare(expr);
+        let doc = b"[1,[2,3],4]";
+        let idx = JsonIndex::build(doc);
+        let _ = prepared.eval::<_, JqSemantics>(idx.root(doc));
+        HELD.with(|cell| *cell.borrow_mut() = Some(prepared));
+    })
+    .join()
+    .expect("thread teardown with TLS-held Prepared must not panic");
+}

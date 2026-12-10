@@ -1680,7 +1680,10 @@ pub(crate) fn route(program: &Expr) -> Route {
 /// value would stand at a position it does not carry (`Vm::give_back`), which over a value is
 /// everywhere.
 pub(crate) fn route_over_value(program: &Expr) -> Route {
-    over_value(program, route(program))
+    match pinned_route(program) {
+        Some(route) => over_value(program, route),
+        None => route_walked(program, LabelHints::default(), &mut None, true, true),
+    }
 }
 
 /// [`route_over_value`] of a route already decided for `program`: for an entry that runs a program
@@ -1731,6 +1734,15 @@ pub(crate) struct PreparedRoute {
 /// Opaque borrowed handle to pre-compiled call-machine code inside a [`PreparedRoute`].
 #[derive(Clone, Copy)]
 pub(crate) struct PreparedMachine<'a>(&'a Rc<vm::Compiled>);
+
+impl PreparedMachine<'_> {
+    /// Whether every output of this program is guaranteed to be an owned value on the shipped
+    /// evaluator too (#8643).
+    #[inline]
+    pub(crate) fn owns_output(&self) -> bool {
+        self.0.owns_output()
+    }
+}
 
 /// How a prepared jq-mode evaluation dispatches a program ([`PreparedRoute`]).
 #[derive(Clone, Copy)]
@@ -1849,7 +1861,13 @@ pub(crate) fn prepare_route(program: &Expr) -> PreparedRoute {
         };
     }
     let machine = if vm::switched_on() {
-        vm::decide_noted(program, wants).map(Rc::new)
+        let hints = vm::CompileHints {
+            extensions: extension.is_some(),
+            dynamic,
+            alternatives: wants.chains(),
+            labels: labels.label || labels.observes_label_values(program),
+        };
+        vm::decide_noted(program, wants, hints).map(Rc::new)
     } else {
         None
     };
@@ -1876,7 +1894,7 @@ pub(crate) fn prepare_route(program: &Expr) -> PreparedRoute {
 /// [`route`] decided afresh: the walk a run whose program [`pin_route`] did not
 /// pin makes per document.
 fn route_unpinned(program: &Expr) -> Route {
-    route_walked(program, LabelHints::default(), &mut None, true)
+    route_walked(program, LabelHints::default(), &mut None, true, false)
 }
 
 /// [`route_unpinned`]'s walk, starting from `labels`: a caller that already
@@ -1886,12 +1904,15 @@ fn route_unpinned(program: &Expr) -> Route {
 /// A program the call machine takes (#7977) leaves its compiled code in
 /// `machine`, for [`pin`] to keep for the run. For a caller that pins nothing
 /// (`unpinned`), it is handed to that call's run instead ([`JUST_DECIDED`],
-/// #8315), so the call compiles the program once.
+/// #8315), so the call compiles the program once. When `over_value` is true
+/// ([`route_over_value`], #8643), an extension program declines the machine
+/// without compiling or re-walking `program`.
 fn route_walked(
     program: &Expr,
     mut labels: LabelHints,
     machine: &mut Option<Rc<vm::Compiled>>,
     unpinned: bool,
+    over_value: bool,
 ) -> Route {
     // One walk of the program: the entries ask once per document. It ends at
     // the first node the shipped route keeps, whatever else the program holds.
@@ -1928,11 +1949,18 @@ fn route_walked(
     // ([`route_over_value`]).
     if vm::switched_on() {
         // `eval_lenient`'s second run, after the machine answered a value its result cannot hold,
-        // declines the machine (#8315, #8332): without compiling the program.
-        if unpinned && nodes_only() {
+        // declines the machine (#8315, #8332), and an over-value run declines an extension program
+        // (#8314, #8643): without compiling the program.
+        if (unpinned && nodes_only()) || (over_value && extension.is_some()) {
             vm::note(CallMachineEvent::Declined);
         } else {
-            *machine = vm::decide_noted(program, wants).map(Rc::new);
+            let hints = vm::CompileHints {
+                extensions: extension.is_some(),
+                dynamic,
+                alternatives: wants.chains(),
+                labels: labels.label || labels.observes_label_values(program),
+            };
+            *machine = vm::decide_noted(program, wants, hints).map(Rc::new);
             if unpinned {
                 hand_to_run(program, machine.as_ref());
             }
@@ -2485,7 +2513,7 @@ pub fn observe_call_machine(observer: Option<fn(CallMachineEvent)>) {
 /// program is not pinned (the CLI reports [`refusal`] and runs nothing).
 pub fn pin_route(program: &Expr) -> RoutePin {
     let mut machine = None;
-    let route = route_walked(program, LabelHints::default(), &mut machine, false);
+    let route = route_walked(program, LabelHints::default(), &mut machine, false, false);
     pin(program, &route, machine)
 }
 
@@ -2505,7 +2533,7 @@ pub fn pin_route_noted(program: &Expr, note: SentinelNote) -> Result<RoutePin, S
         ..LabelHints::default()
     };
     let mut machine = None;
-    match route_walked(program, labels, &mut machine, false) {
+    match route_walked(program, labels, &mut machine, false, false) {
         Route::Refused(error) => Err(error.message),
         route => Ok(pin(program, &route, machine)),
     }
@@ -3433,6 +3461,9 @@ pub(crate) trait DocNodes {
     fn whole(&self) -> bool;
     /// What `node` is.
     fn kind(&self, node: usize) -> NodeKind;
+    /// jq's type-kind bit ([`type_name_bit`]) of `node`, checking malformed scalar tokens as
+    /// `type` does and counting the read, without allocating a type-name `String` (#8643).
+    fn type_bit(&self, node: usize) -> Result<u8, EvalError>;
     /// The owned value of `node`, as materializing the document builds it (jq mode).
     fn owned(&self, node: usize) -> Result<OwnedValue, EvalError>;
     /// Whether `node` decodes, its error if not: what materializing it would raise, asked without
@@ -8139,17 +8170,17 @@ fn constant_value(mode: EvalTag, expr: &Expr) -> Option<OwnedValue> {
             map.promote_keys();
             Some(OwnedValue::Object(map.into()))
         }
-        Expr::Array(inner) => {
-            let elements: Vec<&Expr> = match &**inner {
-                Expr::Comma(items) => items.iter().collect(),
-                single => vec![single],
-            };
-            let values: Option<Vec<OwnedValue>> = elements
-                .into_iter()
-                .map(|e| constant_value(mode, e))
-                .collect();
-            Some(OwnedValue::Array(values?.into()))
-        }
+        Expr::Array(inner) => match &**inner {
+            Expr::Comma(items) => {
+                let values: Option<Vec<OwnedValue>> =
+                    items.iter().map(|e| constant_value(mode, e)).collect();
+                Some(OwnedValue::Array(values?.into()))
+            }
+            single => {
+                let v = constant_value(mode, single)?;
+                Some(OwnedValue::Array(vec![v].into()))
+            }
+        },
         Expr::Object(entries) => {
             let mut built: FieldMap<OwnedValue> = FieldMap::new();
             for entry in entries {
@@ -8765,6 +8796,7 @@ fn variant_name(expr: &Expr) -> String {
         .to_string()
 }
 
+pub(crate) use vm::type_name_bit;
 mod vm;
 
 #[cfg(test)]

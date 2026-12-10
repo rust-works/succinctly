@@ -10,7 +10,7 @@ use alloc::collections::BTreeSet;
 use proptest::prelude::*;
 
 /// Every instruction, by [`compile::insn_name`].
-const INSTRUCTIONS: [&str; 64] = [
+const INSTRUCTIONS: [&str; 65] = [
     "Dup",
     "DupN",
     "Pop",
@@ -79,6 +79,7 @@ const INSTRUCTIONS: [&str; 64] = [
     "PathBegin",
     "PathEnd",
     "IndexOpt",
+    "IsType",
 ];
 
 /// Programs that between them compile to every instruction, with jq's outputs.
@@ -87,6 +88,11 @@ const INSTRUCTION_ROWS: &[(&str, &[&str])] = &[
     (
         "def r($n): if $n <= 0 then . else r($n - 1) end; [1,2,3] as $a | $a | map(., .) | length",
         &["6"],
+    ),
+    // `type == "<lit>"` / `type != "<lit>"` directly: `IsType` (#8643).
+    (
+        r#"def f: if type == "array" then .[] | f else . end; [[1, [2, 3], 4] | f] | length, ([1, "a", null] | map(type != "number"))"#,
+        &["4", "[false,true,true]"],
     ),
     // `map(f) | add`, `.[k]` (`k > 0`) and `.[-n]` (`2 <= n <= 64`) as folds: `FoldAdd`,
     // `FoldNth`, `FoldLastNth`, `LoadLastNth` (#8571).
@@ -9876,4 +9882,103 @@ fn map_fold_extensions_add_index_paren_compound_and_owned_8571() {
         assert!(kills(&control) > 0, "{control}");
         assert_eq!(kills(&fold), kills(&control), "{fold}");
     }
+}
+
+/// `type == "<lit>"` and `type != "<lit>"` (in either operand order) compile to [`Insn::IsType`]
+/// over both owned values and document nodes without allocating a type-name string (#8643),
+/// matching `type` on all six JSON kinds, unknown names, malformed scalars, whole-materialized
+/// documents, and shadowed `def type`.
+#[test]
+fn is_type_matches_builtin_type_over_owned_and_document_nodes_8643() {
+    use crate::jq::{eval, JqSemantics, QueryResult};
+    use crate::json::JsonIndex;
+
+    let doc = br#"[null, true, false, 1, "s", [2, 3], {"a": 4}]"#;
+    let idx = JsonIndex::build(doc);
+
+    let filter = r#"def f($n): if $n == 0 then . else f($n - 1) end;
+        [
+            (.[] | f(1) | type == "null"),
+            (.[] | f(1) | "boolean" == type),
+            (.[] | f(1) | type == "number"),
+            (.[] | f(1) | type == "string"),
+            (.[] | f(1) | type == "array"),
+            (.[] | f(1) | "object" == type),
+            (.[] | f(1) | type == "bogus"),
+            (.[] | f(1) | type != "array"),
+            (.[] | f(1) | "bogus" != type)
+        ]"#;
+    // Verify `IsType` is emitted (and no `Leaf` for `type`).
+    with_prelude(|prelude| {
+        let it = Interp::new(prelude);
+        let code = compile::compile(&it, &program(filter)).expect("compiles");
+        assert!(
+            code.insns.iter().any(|i| matches!(i, Insn::IsType(..))),
+            "expected Insn::IsType"
+        );
+        assert!(
+            !code
+                .leaves
+                .iter()
+                .any(|l| matches!(l.expr, Expr::Builtin(Builtin::Type))),
+            "unexpected Builtin::Type leaf"
+        );
+    });
+
+    // Owned path vs document path agree.
+    let owned_filter = format!(r#"[null, true, false, 1, "s", [2, 3], {{"a": 4}}] | {filter}"#);
+    let owned_ans = machine(&owned_filter);
+    assert!(owned_ans.error.is_none(), "{owned_ans:?}");
+
+    let expr = program(filter);
+    let doc_res = eval::<_, JqSemantics>(&expr, idx.root(doc));
+    let QueryResult::Owned(doc_val) = doc_res else {
+        panic!("expected owned array output, got {doc_res:?}");
+    };
+    assert_eq!(owned_ans.outputs, vec![doc_val.to_json()]);
+
+    // Malformed scalar token must raise the same decode error as `type`.
+    let bad = b"[truex]";
+    let bad_idx = JsonIndex::build(bad);
+    let bad_filter =
+        r#"def f($n): if $n == 0 then . else f($n - 1) end; f(1) | .[0] | type == "array""#;
+    let bad_res = eval::<_, JqSemantics>(&program(bad_filter), bad_idx.root(bad));
+    assert!(
+        matches!(bad_res, QueryResult::Error(_)),
+        "malformed scalar should error on IsType, got {bad_res:?}"
+    );
+
+    // Shadowed `def type` must NOT compile to `IsType`.
+    let shadowed = r#"def type: "array"; def f($n): if $n == 0 then . else f($n - 1) end; f(1) | type == "array""#;
+    let shadowed_res = eval::<_, JqSemantics>(&program(shadowed), idx.root(doc));
+    assert_eq!(
+        match shadowed_res {
+            QueryResult::Owned(v) => v.to_json(),
+            other => panic!("unexpected {other:?}"),
+        },
+        "true"
+    );
+
+    // Whole-materialized document (`doc.whole() == true`) after forcing a switch:
+    // place `f(1)` immediately before `type == "null"` so `Insn::IsType` runs on the node.
+    let force_whole = r#"def f($n): if $n == 0 then . else f($n - 1) end;
+        . as $r | [range(200) | $r | .[0] | f(1) | type == "null"] | length"#;
+    let whole_expr = program(force_whole);
+    with_prelude(|prelude| {
+        let it = Interp::new(prelude);
+        let code = compile::compile(&it, &whole_expr).expect("compiles");
+        assert!(
+            code.insns.iter().any(|i| matches!(i, Insn::IsType(..))),
+            "expected Insn::IsType in force_whole"
+        );
+    });
+    let _pin = super::super::pin_route(&whole_expr);
+    let whole_res = eval::<_, JqSemantics>(&whole_expr, idx.root(doc));
+    assert_eq!(
+        match whole_res {
+            QueryResult::Owned(v) => v.to_json(),
+            other => panic!("unexpected {other:?}"),
+        },
+        "200"
+    );
 }

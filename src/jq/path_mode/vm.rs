@@ -55,6 +55,8 @@ mod rules;
 mod ticks;
 
 use super::super::walk::any_pattern_key;
+pub(crate) use compile::type_name_bit;
+pub(super) use compile::CompileHints;
 use compile::{ArgSpec, Callee, ChainStep, Code, Insn, Tail, NO_LEVEL, NO_SLOT};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -2743,6 +2745,12 @@ impl Compiled {
         self.code.mode
     }
 
+    /// Whether every output of `main` is guaranteed to be an owned value on the shipped evaluator
+    /// too ([`compile::Code::owns_output`], #8643).
+    pub(super) fn owns_output(&self) -> bool {
+        self.code.owns_output
+    }
+
     /// Whether the program holds one of succinctly's extensions ([`Code::extensions`], #8314): it
     /// runs over every document read through its index, and only there.
     pub(super) fn extensions(&self) -> bool {
@@ -2817,6 +2825,61 @@ fn run_limits() -> Limits {
     }
 }
 
+#[cfg(feature = "std")]
+std::thread_local! {
+    /// Pooled empty stack buffers recycled across unpinned library calls (#8643): an unpinned
+    /// `Compiled` starts with empty `spare`/`doc_spare` cells and drops after one call, so
+    /// without this every unpinned call allocated and freed all VM stack `Vec`s.
+    static TLS_OWN_SPARE: core::cell::Cell<Spare> = core::cell::Cell::new(Spare::default());
+    static TLS_DOC_SPARE: core::cell::Cell<Spare<DocVal>> =
+        core::cell::Cell::new(Spare::default());
+}
+
+#[cfg(feature = "std")]
+impl Drop for Compiled {
+    fn drop(&mut self) {
+        let doc = self.doc_spare.get_mut();
+        if doc.data.capacity() > 0 {
+            let taken = core::mem::take(doc);
+            let _ = TLS_DOC_SPARE.try_with(|cell| {
+                let mut prev = cell.take();
+                if prev.data.capacity() < taken.data.capacity() {
+                    prev = taken;
+                }
+                cell.set(prev);
+            });
+        }
+        let own = self.spare.get_mut();
+        if own.data.capacity() > 0 {
+            let taken = core::mem::take(own);
+            let _ = TLS_OWN_SPARE.try_with(|cell| {
+                let mut prev = cell.take();
+                if prev.data.capacity() < taken.data.capacity() {
+                    prev = taken;
+                }
+                cell.set(prev);
+            });
+        }
+    }
+}
+
+/// Borrow pooled empty stack buffers from `tls` into `spare` when `spare` has none, keeping
+/// `spare.sampler` intact (tests can seed `sampler` before the first run).
+#[cfg(feature = "std")]
+fn take_tls_spare<V>(
+    spare: &mut Spare<V>,
+    tls: &'static std::thread::LocalKey<core::cell::Cell<Spare<V>>>,
+) {
+    if spare.data.capacity() == 0 {
+        if let Ok(mut pooled) = tls.try_with(core::cell::Cell::take) {
+            if pooled.data.capacity() > 0 {
+                pooled.sampler = spare.sampler;
+                *spare = pooled;
+            }
+        }
+    }
+}
+
 /// [`run`] within `limits`.
 fn run_within<'e>(
     limits: Limits,
@@ -2827,7 +2890,10 @@ fn run_within<'e>(
 ) -> R {
     // The vectors an earlier document of the run left, if no other run of this code holds them
     // (a nested one starts empty).
-    let spare = program.spare.take();
+    #[allow(unused_mut)]
+    let mut spare = program.spare.take();
+    #[cfg(feature = "std")]
+    take_tls_spare(&mut spare, &TLS_OWN_SPARE);
     let mut vm = Vm::with_spare(it, &program.code, limits, spare, None);
     let result = vm.exec(input, on_value);
     program.spare.set(vm.into_spare());
@@ -2849,7 +2915,10 @@ pub(super) fn run_over<'e>(
 ) -> R {
     debug_assert!(program.reads_documents());
     let limits = run_limits();
-    let spare = program.doc_spare.take();
+    #[allow(unused_mut)]
+    let mut spare = program.doc_spare.take();
+    #[cfg(feature = "std")]
+    take_tls_spare(&mut spare, &TLS_DOC_SPARE);
     let mut vm = Vm::with_spare(it, &program.code, limits, spare, Some(doc));
     let result = vm.exec(DocVal::Node(doc.root()), on_value);
     *restart = vm.restart.get();
@@ -2955,7 +3024,11 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             #[cfg(test)]
             walk_refused: false,
             #[cfg(feature = "std")]
-            made: ticks::now(),
+            made: if limits.memory.is_some() || limits.lazy.is_some() {
+                ticks::now()
+            } else {
+                0
+            },
             #[cfg(test)]
             steps: 0,
             #[cfg(test)]
@@ -3483,6 +3556,28 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 self.copied.set(was);
                 Ok(truthy(&owned?))
             }
+        }
+    }
+
+    /// jq's type-kind bit of the document node on top of the data stack ([`Insn::IsType`], #8643).
+    #[inline]
+    fn node_type_bit(&self) -> Result<u8, Raise> {
+        let Some(node) = self.data.top().node() else {
+            // patchcov: coverage tolerate-line reason="unreachable: the caller asks only of a node"
+            return Ok(0);
+        };
+        let Some(doc) = self.doc else {
+            // patchcov: coverage tolerate-line reason="unreachable: only a run over a document holds a node"
+            return Err(unsupported("a node without its document"));
+        };
+        if doc.whole() {
+            let was = self.copied.get();
+            let owned = self.node_owned(node);
+            // Read for its type name only ([`Self::promote_read`]).
+            self.copied.set(was);
+            Ok(compile::kind_bit(&owned?))
+        } else {
+            doc.type_bit(node).map_err(|e| self.doc_raise(e))
         }
     }
 
@@ -4298,6 +4393,13 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                     }
                 }
                 self.step_cmp_k_slow(*op, *k)?;
+            }
+            Insn::IsType(mask, neg) => {
+                let bit = match self.data.top().as_owned() {
+                    Some(v) => compile::kind_bit(v),
+                    None => self.node_type_bit()?,
+                };
+                self.replace_top(V::owned(OwnedValue::Bool((bit & *mask != 0) ^ *neg)))?;
             }
             Insn::ToBool => {
                 let b = self.truthy(self.data.top())?;
@@ -6888,6 +6990,12 @@ impl Wants {
             _ => {}
         }
     }
+
+    /// Whether the walk saw any `?//` destructuring alternation chain (#8643).
+    #[inline]
+    pub(super) fn chains(self) -> bool {
+        self.chains
+    }
 }
 
 /// Whether `program` holds a `?//` chain (a pattern with alternatives, in `as`, `reduce` or
@@ -7120,12 +7228,13 @@ pub(super) fn decide(program: &Expr) -> Option<Compiled> {
 #[cold]
 #[inline(never)]
 pub(super) fn decide_in(program: &Expr, mode: EvalTag) -> Option<Compiled> {
-    decide_if(program, mode, wanted(program, mode))
+    decide_if(program, mode, wanted(program, mode), None)
 }
 
-/// [`decide`] for a program whose walk noted `wants` ([`Wants`], #8315): [`wanted`]'s two walks
-/// run only for what the program holds, and a program that holds neither is declined at once.
-pub(super) fn decide_noted(program: &Expr, wants: Wants) -> Option<Compiled> {
+/// [`decide`] for a program whose walk noted `wants` ([`Wants`], #8315) and `hints`
+/// ([`CompileHints`], #8643): [`wanted`]'s two walks run only for what the program holds, and a
+/// program that holds neither is declined at once.
+pub(super) fn decide_noted(program: &Expr, wants: Wants, hints: CompileHints) -> Option<Compiled> {
     if !wants.defs && !wants.chains {
         note(CallMachineEvent::Declined);
         return None;
@@ -7135,15 +7244,24 @@ pub(super) fn decide_noted(program: &Expr, wants: Wants) -> Option<Compiled> {
         EvalTag::Jq,
         (wants.defs && self_recursive(program))
             || (wants.chains && reads_alternation_slot(program)),
+        Some(hints),
     )
 }
 
 /// [`decide_in`], `wanted` already asked.
 #[cold]
 #[inline(never)]
-fn decide_if(program: &Expr, mode: EvalTag, wanted: bool) -> Option<Compiled> {
+fn decide_if(
+    program: &Expr,
+    mode: EvalTag,
+    wanted: bool,
+    hints: Option<CompileHints>,
+) -> Option<Compiled> {
     let code = if wanted {
-        with_prelude(|prelude| compile::compile(&Interp::in_mode(prelude, mode), program).ok())
+        with_prelude(|prelude| match hints {
+            Some(h) => compile::compile_noted(prelude, mode, program, h).ok(),
+            None => compile::compile(&Interp::in_mode(prelude, mode), program).ok(),
+        })
     } else {
         None
     };
