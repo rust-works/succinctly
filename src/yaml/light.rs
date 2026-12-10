@@ -10306,8 +10306,19 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
                 {
                     0
                 } else {
-                    let end = self.blank_lines_end(last_end as usize, pos);
-                    blank_lines_between(self.text, last_end as usize, end)
+                    let from = last_end as usize;
+                    let mut end = self.blank_lines_end(from, pos);
+                    // An anchor or tag on a line ahead of the node ends the blank lines under the
+                    // block: its own line is not one of them (#8635).
+                    if let Some(at) = self.text[from..end]
+                        .iter()
+                        .position(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+                    {
+                        if matches!(self.text[from + at], b'&' | b'!') {
+                            end = from + at;
+                        }
+                    }
+                    blank_lines_between(self.text, from, end)
                 };
                 for _ in 0..blanks {
                     lines.push(String::new());

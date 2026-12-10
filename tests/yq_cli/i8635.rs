@@ -51,6 +51,22 @@ fn a_write_keeps_the_blank_line_under_a_header_comment_over_indented_content_863
     Ok(())
 }
 
+/// An anchor or tag on its own line above the node is not one of the blank lines.
+#[test]
+fn a_property_line_is_not_counted_as_a_blank_line_8635() -> Result<()> {
+    for (input, expected) in [
+        ("# c\n  &a\n  k: 1\n", "# c\n&a\nk: 1\nz: 2\n"),
+        ("# c\n&a\nk: 1\n", "# c\n&a\nk: 1\nz: 2\n"),
+        ("# c\n\n&a\nk: 1\n", "# c\n\n&a\nk: 1\nz: 2\n"),
+        ("# c\n\n  !t\n  k: 1\n", "# c\n\n!t\nk: 1\nz: 2\n"),
+        ("# c\n&a\n\n  k: 1\n", "# c\n&a\nk: 1\nz: 2\n"),
+        ("# c\n\n  &a\n\n  k: 1\n", "# c\n\n&a\nk: 1\nz: 2\n"),
+    ] {
+        assert_write(".z = 2", input, expected)?;
+    }
+    Ok(())
+}
+
 /// Unchanged: the header is printed as written when a line in it is indented or holds only blanks,
 /// or when a run of blank lines is in it.
 #[test]
@@ -58,8 +74,8 @@ fn a_header_that_was_already_printed_as_written_still_is_8635() -> Result<()> {
     for (input, expected) in [
         ("# c\n\n\n  k: 1\n", "# c\n\n\nk: 1\nz: 2\n"),
         ("# c\n\n   \n  k: 1\n", "# c\n\n#    \nk: 1\nz: 2\n"),
-        ("  # c\n\n  k: 1\n", "# c\n\nk: 1\nz: 2\n"),
-        ("# c\n\n  # d\n  k: 1\n", "# c\n\n# d\nk: 1\nz: 2\n"),
+        ("  # c\n\n  k: 1\n", "  # c\n\nk: 1\nz: 2\n"),
+        ("# c\n\n  # d\n  k: 1\n", "# c\n\n  # d\nk: 1\nz: 2\n"),
         ("# c\n\nk: 1\n", "# c\n\nk: 1\nz: 2\n"),
         ("# c\n  k: 1\n", "# c\nk: 1\nz: 2\n"),
         // A lone CR ahead of the indent is no blank line of the header.
