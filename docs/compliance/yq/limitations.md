@@ -8281,6 +8281,7 @@ An empty document is where go-yaml marks it, at the start of the token after it:
 A document that no token marks is `[0,0]`: the one yq makes up for a stream that holds none, and one whose text up to its end is header that yq sets aside (`---` / `# c`, and `--- # c` / `&b [1]`, whose second line the comment takes with it).
 `--eval-all` sets aside the header of its first file only, so a later file counts every line, as an input after a byte-order mark does.
 Still different ([#8665](https://github.com/rust-works/succinctly/issues/8665)): a front matter that is all header after a byte-order mark is `[0,0]` here, where yq reads it with no header (`<BOM>---` / `# c` / `---` is `[3,1]`), because the extraction does not tell the index about the mark.
+For the same reason a front matter's lines are numbered as if yq always set its header aside, and with no `--- # c` line in it: `--- # c` / `# d` / `z: 0` is `[[1,1],[1,4]]` in yq and `[[2,1],[2,4]]` here, and after a byte-order mark or under `--header-preprocess=false` yq counts every line (`<BOM>---` / `z: 0` is `[[2,1],[2,4]]` there and `[[1,1],[1,4]]` here).
 A leading U+0085 break is counted by yq and not here.
 Only a `%YA..` directive is slurped, as in the printed header: `%TAG` is content.
 The renumbering lives in the `DocumentCursor` impl that only the `line`/`column` builtins call; `succinctly jq` never holds
