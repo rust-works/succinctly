@@ -8455,6 +8455,8 @@ That is pinned by `tests/yq_cli/i6901.rs`.
 What is left is a value with no node to read: `[.a] | to_yaml` over `a: {b: 1}` is `- b: 1` here and `- {b: 1}` in yq, and so is a node behind a write (`.z = 1 | .a | to_yaml`), one read back out of a constructor (`{"k": .a} | .k | to_yaml`), and one behind `with_entries`, `sort`, `reverse`, `unique`, `pick` or an array `+`, which yq reorders or copies in place and so leaves in its source style.
 A string at the top level of `@yaml` or `to_yaml` is its own text while `--unwrapScalar` holds, which is the default ([#5836](https://github.com/rust-works/succinctly/issues/5836), `tests/yq_cli/i5836.rs`).
 yq's encoder unwraps a scalar root.
+With `--unwrapScalar` off, `@yaml` and `to_yaml` of a scalar node write it as it was written, anchor, tag, quoting, block style and comments included ([#8662](https://github.com/rust-works/succinctly/issues/8662), `tests/yq_cli/i8662.rs`).
+Two differences remain: a comment on its own line above a value that sits below its key (`a:` / `  # h` / `  x`) is not written, and under `--unwrapScalar` a `~`, `Null` or `TRUE` node is respelled (`null`, `true`) where yq keeps the text.
 So `"<<" | @yaml` is `<<`, `"1"` is `1`, `"- x"` is `- x` and `"x\ny"` is two lines.
 go-yaml would quote each of them, and they were quoted here.
 A string node that is an alias is still `*name`, as the unwrapped root is the alias node.
