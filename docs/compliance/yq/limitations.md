@@ -8271,8 +8271,9 @@ that is `--- 42` also loses the marker and the blanks after it from its columns 
 `[1,1]`). `yq-locate`, `at_offset` and the library's `YamlCursor::line` keep the editor line; only the
 `line`/`column` builtins renumber (`yq_position_preamble`).
 
-A `--- # c` line is header too, with the line it takes with it, and an input that is header and nothing else is `[0,0]` (#8615).
-Still different ([#8618](https://github.com/rust-works/succinctly/issues/8618)): an empty document after the first (`a: 1` / `---`) is `[3,1]` in yq and `[2,5]` here, and a leading U+0085 break is counted by yq and not here.
+A `--- # c` line is header too where yq preprocesses one, with the line it takes with it (#8615).
+Still different ([#8618](https://github.com/rust-works/succinctly/issues/8618)): that line is counted under `--front-matter`; an input that is header and nothing else is `[0,0]` in yq and the end of the text here (`--- # c` / `&b [1]` is `[1,15]`);
+an empty document after the first (`a: 1` / `---`) is `[3,1]` in yq and `[2,5]` here; and a leading U+0085 break is counted by yq and not here.
 Only a `%YA..` directive is slurped, as in the printed header: `%TAG` is content.
 The renumbering lives in the `DocumentCursor` impl that only the `line`/`column` builtins call; `succinctly jq` never holds
 a `YamlCursor`.

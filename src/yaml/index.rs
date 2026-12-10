@@ -133,6 +133,9 @@ pub struct YamlIndex<W = Vec<u64>> {
     /// by [`Self::build_yq_after_bom`]: there is no header, so a first document with no content
     /// prints as a document of its own, not as the header's line break. Off by default.
     after_bom: bool,
+    /// Whether the text was read with yq's header preprocessing, set by
+    /// [`Self::mark_slurped_header`]. Off by default.
+    slurped_header: bool,
     /// Whether any node carries a standalone head/foot comment (#2795).
     /// The streaming emitter consults this once per node before looking up
     /// either list, so a comment-free document -- the common case, and the
@@ -296,6 +299,7 @@ impl YamlIndex<Vec<u64>> {
             merge_rendering_aliases_only: false,
             synthesized_empty: false,
             after_bom: false,
+            slurped_header: false,
             yq_header: OnceCell::new(),
             text_is_ascii: OnceCell::new(),
             may_have_merge_keys: OnceCell::new(),
@@ -378,6 +382,7 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
             merge_rendering_aliases_only: false,
             synthesized_empty: false,
             after_bom: false,
+            slurped_header: false,
             yq_header: OnceCell::new(),
             text_is_ascii: OnceCell::new(),
             may_have_merge_keys: OnceCell::new(),
@@ -490,6 +495,19 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
     /// reads from is not a blank line of the input, which a write would otherwise print above its result.
     pub fn mark_synthesized_empty(&mut self) {
         self.synthesized_empty = true;
+    }
+
+    /// Records that the text was read as yq reads a YAML input whose leading header it
+    /// preprocesses (`--header-preprocess`), which a `line` number depends on (#8615). Not for
+    /// front matter, a text read after a byte-order mark or a transcoded input.
+    pub fn mark_slurped_header(&mut self) {
+        self.slurped_header = true;
+    }
+
+    /// Whether [`Self::mark_slurped_header`] was called on this index.
+    #[inline]
+    pub(crate) fn slurped_header(&self) -> bool {
+        self.slurped_header
     }
 
     /// Whether the text was built by [`Self::build_yq_after_bom`].
