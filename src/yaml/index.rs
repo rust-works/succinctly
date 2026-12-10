@@ -19,6 +19,7 @@ use crate::util::broadword::select_in_word;
 use super::advance_positions::{build_cumulative_rank, OpenPositions};
 use super::end_positions::EndPositions;
 use super::error::YamlError;
+use super::parser::EmptyDocument;
 use super::light::YamlCursor;
 use super::parser::{
     build_semi_index, build_semi_index_json_strict, build_semi_index_yq,
@@ -79,10 +80,9 @@ pub struct YamlIndex<W = Vec<u64>> {
     /// `&anchor`/`!tag` token (#2712). Only `line`/`column` read it; every
     /// navigation and streaming path keeps using `open_positions` (the value).
     property_starts: BTreeMap<usize, usize>,
-    /// BP position of an empty document's null → `Some` byte offset of the token that ends the
-    /// document, or `None` for the one made up for a stream that holds none (#8618). Only
+    /// BP position of an empty document's null → where yq places it (#8618). Only
     /// `succinctly yq`'s `line`/`column` read it; see [`Self::empty_document_end`].
-    empty_documents: BTreeMap<usize, Option<usize>>,
+    empty_documents: BTreeMap<usize, EmptyDocument>,
     /// Text offset of the `|`/`>` of every block scalar that holds NEL, LS or PS, sorted (#6369).
     /// go-yaml ends a line at those as at `\n`, so such a scalar is read line by line with them as
     /// breaks; every other block scalar is read as before, and almost every document lists none.
@@ -845,12 +845,10 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
         self.property_starts.get(&bp_pos).copied()
     }
 
-    /// Where the empty document whose null is at `bp_pos` ends (#8618): `Some(Some(offset))` of
-    /// the token after it (the next `---`, a `...`, a directive, or the end of the text),
-    /// `Some(None)` for the null document of a stream that holds none, and `None` for any other
-    /// node. The null itself sits at the end of the text, which is no place yq numbers.
+    /// Where yq places the empty document whose null is at `bp_pos` (#8618), or `None` for any
+    /// other node. The null itself sits at the end of the text, which is no place yq numbers.
     #[inline]
-    pub(crate) fn empty_document_end(&self, bp_pos: usize) -> Option<Option<usize>> {
+    pub(crate) fn empty_document_end(&self, bp_pos: usize) -> Option<EmptyDocument> {
         self.empty_documents.get(&bp_pos).copied()
     }
 

@@ -3553,7 +3553,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         if self.index.property_start(self.bp_pos).is_some() {
             return None;
         }
-        let Some(end) = end else {
+        let super::parser::EmptyDocument::EndsAt(end) = end else {
             return Some((0, 0));
         };
         // Front matter is not marked as slurped (`YamlIndex::mark_slurped_header`), but its header

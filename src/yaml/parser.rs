@@ -282,13 +282,23 @@ pub struct SemiIndex {
     pub property_starts: BTreeMap<usize, usize>,
     /// BP position of an empty document's null → where yq places it (#8618). See the `Parser`
     /// field of the same name.
-    pub empty_documents: BTreeMap<usize, Option<usize>>,
+    pub empty_documents: BTreeMap<usize, EmptyDocument>,
     /// Head/line/foot comments, keyed by the BP position of the node they
     /// attach to. See [`NodeComments`].
     pub comments: BTreeMap<usize, NodeComments>,
     /// Text offset of the `|`/`>` of every block scalar that holds NEL, LS or PS (#6369), sorted.
     /// Almost always empty. See the `Parser` field of the same name.
     pub unicode_block_scalars: Vec<usize>,
+}
+
+/// Where yq's `line` and `column` place the null of an empty document (#8618).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmptyDocument {
+    /// The byte offset of the token that ends it: the next `---`, a `...`, a directive, or the end
+    /// of the text, where go-yaml marks an empty document's scalar.
+    EndsAt(usize),
+    /// The document made up for a stream that holds none, which no token marks: `[0,0]`.
+    MadeUp,
 }
 
 /// Maximum nesting depth for recursively-parsed constructs (flow collections
@@ -394,12 +404,12 @@ struct Parser<'a, const HAS_CR: bool> {
     property_starts: BTreeMap<usize, usize>,
     /// bp_pos of the null [`Self::end_document`] gives an empty document → where yq's `line` and
     /// `column` place it (#8618). go-yaml marks an empty document's scalar at the start of the token
-    /// after it, so this is `Some` byte offset of that token: the next `---`, a `...`, a directive, or
-    /// the end of the text. `None` is the document made up for a stream that holds none
-    /// ([`Self::make_up_document`]), which yq makes up too and numbers `[0,0]`. Like
+    /// after it, so this is the byte offset of that token: the next `---`, a `...`, a directive, or
+    /// the end of the text. The document made up for a stream that holds none
+    /// ([`Self::make_up_document`]) is one yq makes up too, and numbers `[0,0]`. Like
     /// `property_starts`, only `line`/`column` read it; the null itself is written at the end of the
     /// text, where no node decodes from.
-    empty_documents: BTreeMap<usize, Option<usize>>,
+    empty_documents: BTreeMap<usize, EmptyDocument>,
     /// Text offset of the `|`/`>` of every block scalar that holds NEL, LS or PS, or that one of them
     /// ends the dedent line of (#6369): go-yaml reads those scalars line by line with the three as
     /// breaks, which the decoder does only for a scalar listed here. In source order.
@@ -4227,7 +4237,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         // write, would have advanced it already.
         if self.bp_pos == self.document_start_bp_pos {
             // Every caller stands on the token that ends the document, or at the end of the text.
-            self.empty_documents.insert(self.bp_pos, Some(self.pos));
+            self.empty_documents
+                .insert(self.bp_pos, EmptyDocument::EndsAt(self.pos));
             self.write_bp_open_at(self.input.len());
             self.write_bp_close();
         }
@@ -10651,7 +10662,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         self.start_document();
         self.end_document();
         self.empty_documents
-            .insert(self.document_start_bp_pos, None);
+            .insert(self.document_start_bp_pos, EmptyDocument::MadeUp);
     }
 
     /// Whether `input[..at]` ends in nothing but spaces and tabs back to the start of its line.
