@@ -12,8 +12,26 @@ cargo build --release --features cli,simd,regex,serde,bench-runner
 diverges: the stale half of the `Ledger drift` CI job in about a minute, without the 1.8.2 build (#5585). With no pinned
 1.7.1 build it uses `/usr/bin/jq` when that reports `jq-1.7.1` or `jq-1.7.1-<vendor>` (macOS: `jq-1.7.1-apple`) and says
 so, because a vendor build can disagree with the pinned one on libm-dependent entries. It skips `since-secondary` entries,
-entries for another OS and the perf and operational dimensions, names each skip, and cannot find an unlisted divergence:
-that half stays in CI.
+entries for another OS and the perf and operational dimensions, names each skip, and cannot find an unlisted divergence.
+
+`--allow-system-jq` enables that same `/usr/bin/jq` fallback on a dimension run (refused with `--write-docs`,
+`--write-summary` and `--verify` so committed reports always use the pinned build, #7613). `scripts/pre-push.sh`'s
+`ledger-unlisted` gate runs the fast deterministic dimensions on `src/jq/`, `src/json/`, `src/bin/succinctly/jq_*` and
+`comparison/jq/` changes (~15 s on Apple Silicon) to catch unlisted and stale divergences before pushing, while the full
+CI `Ledger drift` command adds `fuzz` and `robustness`:
+
+```bash
+# Fast local unlisted + stale gate (what scripts/pre-push.sh runs as `ledger-unlisted`):
+./target/release/succinctly dev compare jq --quick --allow-system-jq \
+  --dimension smoke --dimension features --dimension cli \
+  --dimension input --dimension differential --out .ai/scratch/pre-push-ledger-unlisted
+
+# Full CI `Ledger drift` set (adds grammar fuzzing and robustness; add --allow-system-jq without a pinned 1.7.1 build):
+./target/release/succinctly dev compare jq --quick \
+  --dimension smoke --dimension features --dimension cli \
+  --dimension differential --dimension fuzz --dimension input --dimension robustness \
+  --out .ai/scratch/ledger-drift
+```
 
 Writes `env.json`, `results.json` (schema-versioned) and `report.md` to `data/compare/<run_id>/`.
 Reproducing the committed per-platform reports (what makes a run valid, running every platform at one commit, the

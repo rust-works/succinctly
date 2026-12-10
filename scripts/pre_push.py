@@ -51,6 +51,16 @@ LEDGER_PATHS = (
     "Cargo.lock",
     "scripts/compare-jq-build.sh",
 )
+# Paths whose changes can introduce an unlisted jq divergence (#7613): the jq engine, JSON
+# indexing/validation, the jq CLI runner and its sub-modules, and the comparison probes/ledger.
+# A subset of LEDGER_PATHS: runs the fast deterministic dimensions (~15 s on Apple Silicon) before
+# `ledger-only` (~58 s) so a new divergence fails locally instead of waiting for CI's `Ledger drift`.
+LEDGER_UNLISTED_PATHS = (
+    "src/jq/*",
+    "src/json/*",
+    "src/bin/succinctly/jq_*",
+    "comparison/jq/*",
+)
 RUST_PATHS = ("*.rs", "Cargo.toml", "Cargo.lock", "rust-toolchain*", "clippy.toml", ".cargo/*")
 
 # What can leave `fuzz/Cargo.lock`, `bench-compare/Cargo.lock` or `jq-reader-oracle/Cargo.lock`
@@ -182,6 +192,23 @@ GATES = (
         cost=2,
     ),
     Gate(
+        "ledger-unlisted",
+        "fast",
+        (
+            f"cargo build --release --features {RELEASE_FEATURES}",
+            "{target}/release/succinctly dev compare jq --quick --allow-system-jq "
+            "--dimension smoke --dimension features --dimension cli "
+            "--dimension input --dimension differential "
+            "--out .ai/scratch/pre-push-ledger-unlisted",
+        ),
+        (
+            rf"^cargo build --release --features {re.escape(RELEASE_FEATURES)}$",
+            r"^\./target/release/succinctly dev compare jq --quick",
+        ),
+        paths=LEDGER_UNLISTED_PATHS,
+        cost=3,
+    ),
+    Gate(
         "ledger-only",
         "fast",
         (
@@ -193,7 +220,7 @@ GATES = (
             r"^\./target/release/succinctly dev compare jq --quick",
         ),
         paths=LEDGER_PATHS,
-        cost=3,
+        cost=4,
     ),
     Gate(
         "clippy",
@@ -201,7 +228,7 @@ GATES = (
         ("cargo clippy --all-targets --all-features -- -D warnings",),
         (r"^cargo clippy --all-targets --all-features -- -D warnings$",),
         paths=RUST_PATHS,
-        cost=4,
+        cost=5,
     ),
     Gate(
         "clippy-simd-backends",
@@ -211,7 +238,7 @@ GATES = (
         ),
         (r'^cargo clippy --all-targets --features "\$CLIPPY_CORE_FEATURES" -- -D warnings$',),
         paths=RUST_PATHS,
-        cost=4,
+        cost=5,
     ),
     Gate(
         "clippy-arm-broadword",
@@ -221,7 +248,7 @@ GATES = (
         ),
         (r'^cargo clippy --all-targets --features "\$CLIPPY_ARM_BROADWORD_FEATURES" -- -D warnings$',),
         paths=RUST_PATHS,
-        cost=4,
+        cost=5,
         arch=("aarch64", "arm64"),
     ),
     Gate(
@@ -232,7 +259,7 @@ GATES = (
         ),
         (r'^cargo doc --no-deps --features "\$CLIPPY_ARM_BROADWORD_FEATURES"$',),
         paths=RUST_PATHS,
-        cost=4,
+        cost=5,
         env={"RUSTDOCFLAGS": "-D warnings"},
         arch=("aarch64", "arm64"),
     ),
@@ -242,7 +269,7 @@ GATES = (
         ("cargo doc --no-deps --all-features",),
         (r"^cargo doc --no-deps --all-features$",),
         paths=RUST_PATHS,
-        cost=4,
+        cost=5,
         env={"RUSTDOCFLAGS": "-D warnings"},
     ),
     Gate(
@@ -253,7 +280,7 @@ GATES = (
         ),
         (r'^cargo doc --no-deps --features "\$CLIPPY_CORE_FEATURES"$',),
         paths=RUST_PATHS,
-        cost=4,
+        cost=5,
         env={"RUSTDOCFLAGS": "-D warnings"},
     ),
     # #8324: the `Test (macOS ARM64) (simd)` leg also lints and documents with the macOS cfgs on. Its
@@ -269,7 +296,7 @@ GATES = (
         ),
         (r'^cargo doc --no-deps --features "\$CLIPPY_CORE_FEATURES" --bin succinctly$',),
         paths=RUST_PATHS,
-        cost=4,
+        cost=5,
         env={"RUSTDOCFLAGS": "-D warnings"},
     ),
     Gate(
@@ -278,7 +305,7 @@ GATES = (
         ("python3 scripts/crate_size.py check --verify --features cli",),
         (r"^python3 scripts/crate_size\.py check --verify --features cli$",),
         paths=("src/*", "Cargo.toml", "Cargo.lock", "README.md", "LICENSE", "scripts/crate_size.py"),
-        cost=4,
+        cost=5,
     ),
     Gate(
         "windows-check",
@@ -290,7 +317,7 @@ GATES = (
         ),
         (rf"^{re.escape(WINDOWS_CHECK)}$",),
         paths=RUST_PATHS,
-        cost=4,
+        cost=5,
         env={"RUSTFLAGS": f"{WINDOWS_RUSTFLAGS} -D warnings"},
     ),
     Gate(
@@ -299,7 +326,7 @@ GATES = (
         ("cargo test --no-default-features",),
         (r"^cargo test --no-default-features --verbose$",),
         paths=RUST_PATHS,
-        cost=5,
+        cost=6,
     ),
 )
 
@@ -322,7 +349,7 @@ NOT_MIRRORED = (
     (r"^python3 scripts/cancel_stale_merge_group_runs\.py$", "not a gate: cancels runs of destroyed merge groups with a token (cancel-stale-merge-groups.yml, #7552); `--dry-run` lists them, and scripts/test_cancel_stale_merge_group_runs.py, run by the script-tests gate, is the local check"),
     (r"^python3 scripts/changelog\.py check-pr","needs the PR's title, body and labels"),
     (r"^python3 scripts/coverage-(shards|fit-comment)\.py", "the instrumented coverage run and its PR comment (coverage.yml) need cargo-llvm-cov and patchcov; scripts/test_coverage_shards.py is the local check"),
-    (r"^\./target/release/succinctly dev compare jq", "the full report (compare-jq.yml); the ledger-fed subset is the ledger-only gate"),
+    (r"^\./target/release/succinctly dev compare jq", "the full report (compare-jq.yml); the local gates are ledger-unlisted and ledger-only"),
 )
 
 PREFIXES = re.compile(
