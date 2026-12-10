@@ -45190,12 +45190,9 @@ pub(crate) fn is_yq_scalar_slice_assign_path(path_expr: &Expr) -> bool {
 /// but not including, the trailing slice) to delete instead, when this rule
 /// applies — `None` when it doesn't: a bare slice (`del(.[0:1])`, handled
 /// separately by `builtin_del`'s own bare-root no-op gate, untouched by
-/// this), no trailing slice at all, or the prefix doesn't navigate to
-/// anything (a missing field/out-of-range index — `{"b":1} | del(.a[0:2])`
-/// stays a no-op, matching real yq, since `navigate_read_only` already
-/// returns `None` for an absent step and this function defers to
-/// `delete_at_path`'s own already-correct del()-through-absent handling
-/// rather than duplicating it here).
+/// this), or no trailing slice at all. A prefix the document does not hold is
+/// dropped like any other (#8471): `{"b":1} | del(.a[0:2])` stays a no-op
+/// because deleting a field that is not there does nothing.
 ///
 /// #1162 removed the earlier `is_yq_slice_empty_container_scalar` type gate
 /// here entirely: live-verifying every `OwnedValue` shape (scalar, array,
@@ -45265,9 +45262,8 @@ enum YqDelSliceOutcome {
 ///   `del(.a[1:3][0:2][0:1])`) and the residual prefix before that run is
 ///   itself slice-free and non-empty: [`YqDelSliceOutcome::DropParent`],
 ///   same target a single trailing slice already resolves to (#1162) --
-///   whatever the residual prefix navigates to (a `navigate_read_only`
-///   *existence* check only, not a type check, per #1162) is what gets
-///   dropped.
+///   whatever the residual prefix navigates to is what gets dropped, with
+///   no type check on it (#1162).
 /// - the residual prefix before the trailing run is empty (no leading
 ///   `Field`/`Index` at all, e.g. `del(.[1:3][0:1])` on the root value
 ///   itself) or itself contains another slice elsewhere
@@ -45553,7 +45549,7 @@ fn yq_del_walk_error(current: &OwnedValue, steps: &[DeleteStep]) -> Option<EvalE
     }
 }
 
-/// Read-only navigation used by [`yq_del_slice_outcome`]'s prefix peek: does
+/// Read-only navigation for an update that skips absent paths: does
 /// every step of `steps` resolve, through `root`, to an existing value?
 /// Unlike [`set_path_steps`], never autovivifies (a peek must not create
 /// structure the caller's own real walker would otherwise leave untouched).
@@ -45564,8 +45560,8 @@ fn yq_del_walk_error(current: &OwnedValue, steps: &[DeleteStep]) -> Option<EvalE
 /// apart from a merely-absent step (autovivifies and keeps going) for its
 /// own pre-RHS-evaluation check. #1920 replaced that function -- and its
 /// own inner twin `assign_path_all_noop` -- with `PathAssignOutcome`/
-/// `yq_assign_classify`, leaving `yq_del_slice_outcome` as the only caller
-/// here. It never needed the distinction to begin with (`del()`'s own
+/// `yq_assign_classify`, leaving `del()`'s slice rule as the only caller,
+/// which no longer asks (#8471). That rule never needed the distinction (`del()`'s own
 /// scalar-root behavior is a separate, unscoped gap — #1411): it already
 /// folded `HitScalar` back into "this rule doesn't apply", same as it
 /// always treated a missing/absent step. A plain `bool` is enough now; the
@@ -45580,8 +45576,8 @@ fn yq_del_walk_error(current: &OwnedValue, steps: &[DeleteStep]) -> Option<EvalE
 /// mutates and autovivifies), so unifying them is a real redesign, not a
 /// mechanical extraction. If a future `Field`/`Index` arm gains a new
 /// container-mismatch case (or `OwnedValue` gains a variant) in one walker,
-/// mirror it here too — a drift would make `yq_del_slice_outcome` disagree
-/// with what the real write does.
+/// mirror it here too — a drift would make a skipped path disagree with
+/// what the real write does.
 fn navigate_read_only(root: &OwnedValue, steps: &[Expr]) -> bool {
     navigate_owned_value(root, steps).is_some()
 }
@@ -110249,12 +110245,10 @@ fn rewrite_yq_del_comma_leaves(
                                 new_branches.push(rewritten);
                             }
                         }
-                        // A `Noop`-classified branch is inert *regardless*
-                        // of what `root` actually contains: every `Noop`
-                        // return in `yq_del_slice_outcome` happens before
-                        // its own `navigate_read_only` call, so the
-                        // classification is pure syntax, decidable without
-                        // ever touching the document. Drop it from the
+                        // A `Noop`-classified branch deletes nothing and,
+                        // against this `root`, pads nothing either (a walk
+                        // that would pad answers `DropParent` instead,
+                        // #8471). Drop it from the
                         // comma group entirely here, rather than leaving
                         // its raw, still-slice-bearing branch in place --
                         // `resolve_dynamic_indexes`'s navigation has no

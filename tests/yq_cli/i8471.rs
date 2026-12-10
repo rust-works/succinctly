@@ -73,6 +73,12 @@ fn a_path_that_goes_on_past_the_slice_pads_and_deletes_nothing_8471() -> Result<
         // Nothing is padded where the walk stays inside the document, or never reaches a sequence.
         ("del(.a[1:][0])", "a: [1]\n", r#"{"a":[1]}"#),
         ("del(.a[3][1:][0])", "b: 1\n", r#"{"b":1}"#),
+        // An integer key under a numeric index is not sliced.
+        (
+            "del(.a[1][1:])",
+            "a: {1: [1, 2, 3]}\n",
+            r#"{"a":{"1":[1,2,3]}}"#,
+        ),
         // A numeric index on a mapping is its member, which is left as it was.
         (
             "del(.[0][1:][0])",

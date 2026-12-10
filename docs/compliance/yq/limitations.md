@@ -5790,7 +5790,9 @@ yq pads a sequence a `del()` target indexes past its end with `null` as a side e
 The walk to the target pads an index into a `null` too, so `{"a":null} | del(.a[2][0].b[error("y"):])` is `{"a":[null,null,[null]]}` in both, where this raised `y`.
 A negative index before the start of a sequence raises `index [-5] out of range` in both.
 A slice straight after such an index deletes the padded slot again, as `del` of that index does (`{"a":[1]} | del(.a[3][1:])` is `{"a":[1,null,null]}` in both), and a path that goes on past the slice pads and deletes nothing, since [#8471](https://github.com/rust-works/succinctly/issues/8471).
-Two shapes still differ, both unfixed residuals.
+A mapping reached by a numeric index is not padded or deleted through: `del(.a[1][1:])` leaves `a: {1: [1, 2, 3]}` alone as yq does, and leaves the string key `a: {"1": [1, 2, 3]}` alone too, where yq removes the member ([#4749](https://github.com/rust-works/succinctly/issues/4749)).
+A path that goes on past the slice does not pad where it reaches the sequence through a string index (`del(.a."3"[1:][0])`) or through a mapping member (`del(.a[1][3][1:][0])`).
+Two more shapes still differ, both unfixed residuals.
 A stage after the slice that produces no path (`del(.a[3][1:] | select(false))`, `1 as $i | del(.a[3][$i:][])`) leaves the sequence unpadded here, where yq pads it to the index + 1 ([#8675](https://github.com/rust-works/succinctly/issues/8675)).
 A stage after a computed slice of such a target that raises on no input (`1 as $i | del(.[1].a[$i:] | error("z"))`) raises `z` in yq, whose `error` runs on an empty context, and here pads without raising.
 
