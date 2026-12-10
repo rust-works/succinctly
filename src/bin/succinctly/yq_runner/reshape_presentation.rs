@@ -2421,13 +2421,17 @@ fn merge_tree(
         (deep, lv, result, rv)
     {
         // #8629: a mapping appended to a sequence (`[9] + .`) is one more item of the left node. It
-        // is not the document, whose header (the `---` and the comments above it) stays with the
-        // document: yq prints the sequence with none.
+        // is not the document, whose header (the `---` and the comments above it) and head comment stay
+        // with the document: yq prints the sequence with none.
         if out.len() != l.len() + 1 {
             return Some(rt.clone());
         }
         let mut appended = rt.clone();
-        *appended.meta_mut() = rt.meta().with_preamble(None);
+        *appended.meta_mut() = rt.meta().with_preamble(None).with_head_foot_of(
+            Vec::new(),
+            rt.meta().foot_comment().to_vec(),
+            rt.meta(),
+        );
         let children = (0..l.len())
             .map(|i| lt.at_index(i).clone())
             .chain(core::iter::once(appended))
