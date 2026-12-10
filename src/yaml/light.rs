@@ -199,6 +199,105 @@ mod alias_floor {
     }
 }
 
+/// The lowest bp position yq's JSON encoder has exploded in the document being written, kept while
+/// a [`JsonResultRun`] is held (#8669).
+///
+/// yq explodes each result in place as it writes it: an alias becomes a copy of the node it names
+/// *as that node stands*. A node no result has reached still holds its `<<` entries, which the copy
+/// writes as ordinary members, unmerged and unrefused. One that an earlier result reached has been
+/// merged. Without `std`, or with no run held, each result is judged by its own root.
+#[cfg(any(test, feature = "std"))]
+mod json_exploded {
+    use core::cell::Cell;
+
+    std::thread_local! {
+        static LOWEST: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn replace(lowest: Option<usize>) -> Option<usize> {
+        LOWEST.with(|cell| cell.replace(lowest))
+    }
+
+    /// Everything from `from` on has been exploded, whichever result did it.
+    pub(super) fn lower(from: usize) {
+        LOWEST.with(|cell| {
+            if let Some(lowest) = cell.get() {
+                cell.set(Some(lowest.min(from)));
+            }
+        });
+    }
+
+    /// The floor for a result rooted at `root`. `in_place` is a node of the document, which later
+    /// results then find exploded; an element of a constructed sequence is a copy, and is not.
+    pub(super) fn floor(root: usize, in_place: bool) -> usize {
+        LOWEST.with(|cell| match cell.get() {
+            Some(lowest) => {
+                let floor = lowest.min(root);
+                if in_place {
+                    cell.set(Some(floor));
+                }
+                floor
+            }
+            None => root,
+        })
+    }
+}
+
+#[cfg(not(any(test, feature = "std")))]
+mod json_exploded {
+    pub(super) fn replace(_lowest: Option<usize>) -> Option<usize> {
+        None
+    }
+
+    pub(super) fn floor(root: usize, _in_place: bool) -> usize {
+        root
+    }
+
+    pub(super) fn lower(_from: usize) {}
+}
+
+/// What the JSON writer knows about the node it is on (#8669).
+#[derive(Clone, Copy)]
+struct JsonWalk {
+    /// Where the nodes yq has exploded start. A merge written on the way lowers it.
+    floor: usize,
+    /// Whether the node was reached through an alias.
+    aliased: bool,
+}
+
+impl JsonWalk {
+    fn new(floor: usize) -> Self {
+        Self {
+            floor,
+            aliased: false,
+        }
+    }
+}
+
+/// Held by a caller that writes several results of one document as JSON, so that a later result
+/// sees the nodes an earlier one wrote as yq does (#8669). One run per document.
+#[doc(hidden)]
+#[must_use]
+pub struct JsonResultRun {
+    previous: Option<usize>,
+}
+
+impl JsonResultRun {
+    /// Starts a document's results, putting the enclosing run back on drop.
+    pub fn enter() -> Self {
+        Self {
+            // Nothing printed yet.
+            previous: json_exploded::replace(Some(usize::MAX)),
+        }
+    }
+}
+
+impl Drop for JsonResultRun {
+    fn drop(&mut self) {
+        json_exploded::replace(self.previous);
+    }
+}
+
 /// Sets the [`alias_floor`] to one result's root while it streams, and puts back the one it
 /// replaced (#8492). A document with no alias sets nothing.
 struct AliasFloorGuard {
@@ -1423,7 +1522,8 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         indent: IndentSpec,
         sort_keys: bool,
     ) -> StreamResult {
-        self.stream_json_value(out, 0, indent.width, indent.unit, sort_keys)
+        let mut walk = JsonWalk::new(json_exploded::floor(self.bp_pos, true));
+        self.stream_json_value(out, 0, indent.width, indent.unit, sort_keys, &mut walk)
     }
 
     /// Stream YAML as JSON, unwrapping single documents (matches yq behavior).
@@ -1454,6 +1554,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                             indent.width,
                             indent.unit,
                             sort_keys,
+                            &mut JsonWalk::new(first_cursor.bp_pos),
                         );
                     }
                 }
@@ -1461,7 +1562,8 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         }
 
         // Multiple documents or not at root - output as-is
-        self.stream_json_value(out, 0, indent.width, indent.unit, sort_keys)
+        let mut walk = JsonWalk::new(self.bp_pos);
+        self.stream_json_value(out, 0, indent.width, indent.unit, sort_keys, &mut walk)
     }
 
     /// Stream this cursor's value as YAML.
@@ -2773,6 +2875,8 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
     /// safety gain; `test_m2_streaming_lazyseq_streams_past_materialization_ceiling_2187`
     /// pins the behaviour.
     #[inline(always)]
+    ///
+    /// A node reached through an alias and lying before `walk.floor` is written as it is (#8669).
     fn stream_json_value<Out: core::fmt::Write>(
         &self,
         out: &mut Out,
@@ -2780,11 +2884,12 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         indent_spaces: usize,
         unit: char,
         sort_keys: bool,
+        walk: &mut JsonWalk,
     ) -> StreamResult {
         // #6867: every level a non-finite scalar's failure passes through adds yq's own wrap, so
         // the message carries one per node from the scalar up to the written root. Nothing runs
         // on the success path.
-        self.stream_json_node(out, current_indent, indent_spaces, unit, sort_keys)
+        self.stream_json_node(out, current_indent, indent_spaces, unit, sort_keys, walk)
             .map_err(wrap_non_finite_marshal_failure)
     }
 
@@ -2795,6 +2900,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         indent_spaces: usize,
         unit: char,
         sort_keys: bool,
+        walk: &mut JsonWalk,
     ) -> StreamResult {
         match self.value() {
             YamlValue::Null => Ok(out.write_str("null")?),
@@ -2878,16 +2984,28 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                 }
             }
             YamlValue::Mapping(fields) => {
-                // The views of a merged mapping differ whenever one of its `<<` aliases names no
-                // mapping, so an ordinary merge is not looked at twice.
-                if matches!(fields.inner, FieldsInner::Merged { views_differ, .. }
-                    if views_differ || merge_anchor_to_spec())
-                    && self.index.merge_rendering_aliases_only()
-                {
-                    reject_merge_alias_to_non_mapping(*self)?;
-                }
-                // #4983: a mapping renders through yq's rendering expansion, not the iteration one.
-                let fields = fields.rendered_for_json();
+                let fields = if walk.aliased && self.bp_pos < walk.floor {
+                    // #8669: its `<<` entries are members like any other.
+                    YamlFields::raw(self.resolve_bare_seq_item().first_child())
+                } else {
+                    // The views of a merged mapping differ whenever one of its `<<` aliases names
+                    // no mapping, so an ordinary merge is not looked at twice.
+                    if matches!(fields.inner, FieldsInner::Merged { views_differ, .. }
+                        if views_differ || merge_anchor_to_spec())
+                        && self.index.merge_rendering_aliases_only()
+                    {
+                        reject_merge_alias_to_non_mapping(*self)?;
+                    }
+                    if matches!(fields.inner, FieldsInner::Merged { .. })
+                        && self.index.has_aliases()
+                        && !merge_anchor_to_spec()
+                    {
+                        lower_exploded_floor_for_merges(self, &mut walk.floor);
+                    }
+                    // #4983: a mapping renders through yq's rendering expansion, not the iteration
+                    // one.
+                    fields.rendered_for_json()
+                };
                 if fields.is_empty() {
                     return Ok(out.write_str("{}")?);
                 }
@@ -2938,6 +3056,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                         indent_spaces,
                         unit,
                         sort_keys,
+                        walk,
                     )?;
                 }
                 if indent_spaces > 0 {
@@ -2973,7 +3092,14 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                     // Recurse via the cursor, not the extracted `YamlValue`:
                     // an element's own tag lives on its cursor's `bp_pos`,
                     // which a bare `YamlValue` has already lost (#224).
-                    cursor.stream_json_value(out, next_indent, indent_spaces, unit, sort_keys)?;
+                    cursor.stream_json_value(
+                        out,
+                        next_indent,
+                        indent_spaces,
+                        unit,
+                        sort_keys,
+                        walk,
+                    )?;
                 }
                 if indent_spaces > 0 {
                     out.write_char('\n')?;
@@ -2990,13 +3116,22 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                 // The node, not `stream_json_value`: the alias and its target are one node to yq's
                 // encoder, so the target adds no marshal-failure wrap of its own (#6867).
                 match target.and_then(|t| t.resolve_alias_target_cursor()) {
-                    Some(resolved) => resolved.stream_json_node(
-                        out,
-                        current_indent,
-                        indent_spaces,
-                        unit,
-                        sort_keys,
-                    ),
+                    Some(resolved) => {
+                        // #8669: what the alias names is written as it is where no result has
+                        // reached it. A merge written inside it still lowers the floor for the
+                        // nodes after the alias.
+                        let outer = core::mem::replace(&mut walk.aliased, true);
+                        let written = resolved.stream_json_node(
+                            out,
+                            current_indent,
+                            indent_spaces,
+                            unit,
+                            sort_keys,
+                            walk,
+                        );
+                        walk.aliased = outer;
+                        written
+                    }
                     None => Ok(out.write_str("null")?),
                 }
             }
@@ -6869,6 +7004,41 @@ fn merges_from_outside_result<W: AsRef<[u64]>>(
         }
         false
     })
+}
+
+/// yq merges `<<: *s` by exploding each of `s`'s values where it stands, so what lies inside `s` is
+/// exploded from then on, though `s` itself is not (#8669). Lowers `floor` to just past each node a
+/// `<<` of `mapping` names. Under `--yaml-fix-merge-anchor-to-spec` yq merges copies, and nothing is
+/// lowered.
+#[cold]
+#[inline(never)]
+fn lower_exploded_floor_for_merges<W: AsRef<[u64]>>(
+    mapping: &YamlCursor<'_, W>,
+    floor: &mut usize,
+) {
+    let mut lower = |source: YamlCursor<'_, W>| {
+        if !source.is_alias() {
+            return;
+        }
+        if let Some(named) = source.resolve_alias_target_cursor() {
+            *floor = (*floor).min(named.bp_pos + 1);
+            json_exploded::lower(named.bp_pos + 1);
+        }
+    };
+    for field in YamlFields::raw(mapping.resolve_bare_seq_item().first_child()) {
+        if !is_merge_key_value(&field.key()) {
+            continue;
+        }
+        let value = field.value_cursor();
+        if value.is_alias() {
+            lower(value);
+        } else if let MergeNode::Sequence(mut items) = classify_merge_node(value) {
+            while let Some((item, rest)) = items.uncons_cursor() {
+                lower(item.resolve_bare_seq_item());
+                items = rest;
+            }
+        }
+    }
 }
 
 /// yq's JSON encoder refuses a mapping whose own `<<` holds an alias that names a node which is not
@@ -12981,8 +13151,9 @@ where
             write_yaml_indent(out, next_indent, unit)?;
         }
         // The sequence is a node of its own in yq's encoder, one more level of wrap (#6867).
+        let mut walk = JsonWalk::new(json_exploded::floor(cursor.bp_pos, false));
         cursor
-            .stream_json_value(out, next_indent, indent_spaces, unit, sort_keys)
+            .stream_json_value(out, next_indent, indent_spaces, unit, sort_keys, &mut walk)
             .map_err(wrap_non_finite_marshal_failure)?;
     }
     if indent_spaces > 0 {

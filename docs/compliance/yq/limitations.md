@@ -5676,7 +5676,12 @@ An element that merges an anchor declared before the slice (`- <<: *b` / `  z: 3
 A `<<` whose alias names a node that is not a mapping (`<<: *o` over `o: &o 5`, `o: &o ~` or `o: &o [1, 2]`), or a `<<` sequence holding such an alias (`<<: [*m, *n]` over `m: &m {p: 1}` and `n: &n 5`), merges nothing here; `.a`, `.a[1]`, `.a[1:]` and `.a[1:][]` write that entry as the node it names (`!!merge <<: 5`, `!!merge <<: [{p: 1}, 5]`), where yq writes `!!merge <<: *o`, and where `.a`, `.a[1]` and `.a[1:][]` dropped it before #8444.
 Under `-o=json` a mapping written from the document with such a `<<` raises yq's `can only use merge anchors with maps (!!map) or sequences (!!seq) of maps` error, naming the same node ([#8510](https://github.com/rust-works/succinctly/issues/8510)); it left the whole `<<` out before.
 Streamed output stops at that mapping, with the text before it already written, where yq writes none of the document.
-yq does not refuse a mapping reached through an alias (`.a` over `b: &b {<<: *o}` / `a: *b` is `{"<<":5}` there); it is refused here too.
+An alias to a node the output has not printed is written as that node is, with no merge and no refusal, as yq writes it: `.a` over `b: &b {<<: *o}` / `a: *b` is `{"<<":5}` ([#8669](https://github.com/rust-works/succinctly/issues/8669)).
+yq decides this by what it has already exploded in place, which `succinctly yq` follows as the lowest node printed so far in the document, so a few shapes differ.
+Printing one node twice (`.a, .a`) merges the second copy in yq and writes both as they are here.
+So does merging one source twice where it holds a `<<` sequence of aliases: yq writes those merged the second time round.
+A node lying between two printed results that neither of them holds is merged here, where yq writes it as it is.
+And the routes that build their output (`tojson`, `{"z": .a}`, a write) still merge through an alias (`.a | tojson` over `s: &s {<<: {k: 1}}` / `a: {y: *s}` holds `"y": {"k": 1}` or `"y": {}`, where yq's holds `"<<": {"k": 1}`).
 A result the filter builds or copies (`.a, 7`, `{"r": .a}`, a write, `tojson`, `@json`, `to_entries`) still prints the `<<` as a key (`{"<<":5,"z":3}`), where yq raises the error.
 `-o=props` and the other encoders of owned values print the node the alias names, where yq's raise the same error.
 `[.a[]]` still prints `[*m, *n]` in YAML with the merge resolved and the `5` left out (`- p: 1` / `  z: 3`, the owned writer), while its `-o=json` raises the error (#8510).
