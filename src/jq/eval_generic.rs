@@ -41743,6 +41743,18 @@ fn path_context_is_navigational_at(expr: &Expr, unfolded: u8) -> bool {
             else_branch,
         } => path_context_component_walkable(cond) && nav(then_branch) && nav(else_branch),
         Expr::Label { body, .. } => nav(body),
+        // #8623: `select(cond)` hands its own node on for each truthy output of `cond` (once, if
+        // any is, in yq), so the position it leaves is the one it was given: `select(true) | .hit |
+        // path` is `["hit"]`, where the stage that cut the walk answered `[]`. A condition that
+        // itself reads the position (`select(key == "b")`) stays a stage of the rest, which the
+        // absent split resolves against the position it reaches, and so does one that reads a
+        // node's metadata (`select(style == "")`, `select(alias == "x")`): those keep the routes
+        // the writes through them (#8621) were built on.
+        Expr::Builtin(Builtin::Select(cond)) => {
+            !needs_path_context(cond)
+                && !any_subexpr(cond, &mut |e| node_metadata_getter(e).is_some())
+                && path_context_component_walkable(cond)
+        }
         Expr::Break(_) | Expr::Builtin(Builtin::Empty | Builtin::Halt | Builtin::HaltError) => true,
         Expr::Builtin(Builtin::HaltErrorCode(code)) => path_context_component_walkable(code),
         Expr::Error(msg) => msg.as_deref().map_or(true, path_context_component_walkable),
@@ -42447,6 +42459,25 @@ fn path_context_step_generic<S: EvalSemantics, V: DocumentValue>(
                     Ok(()) => Demand::Continue,
                     Err(control) => walk_error.stop(control),
                 }
+            });
+            path_context_count_walk_result::<S, V>(walk_error, flow, cond, out, produced_from)
+        }
+        // #8623: `select(cond)` keeps `pos` for each truthy output of `cond`, `cond` pulled one
+        // value at a time as `if`'s is; under `S::SELECT_EMITS_ONCE_IF_ANY_TRUTHY` (yq, #1613)
+        // once, however many are truthy, with `cond` still walked to the end.
+        Expr::Builtin(Builtin::Select(cond)) => {
+            let produced_from = out.len();
+            let walk_error = StashedEscape::new();
+            let mut truthy = 0usize;
+            let flow = path_context_component_flow::<S, V>(cond, pos, &mut |c| {
+                walk_error.begin();
+                if c.is_truthy() {
+                    if !S::SELECT_EMITS_ONCE_IF_ANY_TRUTHY || truthy == 0 {
+                        out.push(pos.clone());
+                    }
+                    truthy += 1;
+                }
+                Demand::Continue
             });
             path_context_count_walk_result::<S, V>(walk_error, flow, cond, out, produced_from)
         }
@@ -77182,8 +77213,13 @@ mod tests {
         // (`n` is evaluated at the position like a bracket's component).
         assert!(walkable(".a | parent(1 + 1)"));
         // Shapes the walk does not model at all.
-        assert!(!walkable(".a | select(true) | key"));
         assert!(!walkable(".a | key | tostring"));
+        // #8623: `select(cond)` hands its own node on, so a condition that reads no position is a
+        // navigational stage...
+        assert!(walkable(".a | select(true) | key"));
+        assert!(walkable("select(.z == 0) | .m | path"));
+        // ...and one that reads the position stays a stage of the rest.
+        assert!(!walkable(".a | select(key == \"a\") | key"));
     }
 
     /// The split behind both routes: whole pipe, head only, or nothing.
@@ -77419,7 +77455,7 @@ mod tests {
         // positions and resolves the rest's `key`/`path`/`file_index`
         // against whichever one it reaches.
         assert!(!eager(".a.b | select(key == \"b\")"));
-        assert!(!eager(".a | select(true) | key"));
+        assert!(!eager(".a | select(key == \"a\") | key"));
         assert!(!eager(".a.b | if key == \"b\" then 1 else 2 end"));
         // `.a.b | key | tostring` has no row here either, as of #2149: the
         // *walk* now takes `key`/`path` followed by a `rest` needing no
@@ -77461,7 +77497,7 @@ mod tests {
         // identity half wherever that route *is* the one that runs.
         assert!(eager(".a.b | [path, parent]"));
         assert!(eager(".a.b | [path, parent(2)]"));
-        assert!(!eager(".a.b | select(true) | .c | key"));
+        assert!(!eager(".a.b | select(key == \"b\") | .c | key"));
         assert!(!eager(".a.b | select(parent != null) | key"));
         assert!(!eager(".a.b | tostring | parent | key"));
         // The third shape was the exit condition's residue ADR-0021 records:
@@ -77950,7 +77986,13 @@ mod tests {
             split(".a.b | select(key == \"b\")"),
             Some((1, 1, Constants))
         );
-        assert_eq!(split(".a | select(true) | key"), Some((1, 2, Constants)));
+        // #8623: a `select` whose condition reads no position is navigation, so the walk takes this
+        // pipe end to end and the split has nothing to do.
+        assert_eq!(split(".a | select(true) | key"), None);
+        assert_eq!(
+            split(".a | select(key == \"a\") | key"),
+            Some((1, 2, Constants))
+        );
         assert_eq!(
             split(".a.b.c | if key == \"c\" then 1 else 2 end"),
             Some((1, 1, Constants))
@@ -77983,7 +78025,7 @@ mod tests {
         // position the constants describe -- is still the owned identity
         // pipe's.
         assert_eq!(
-            split(".a.b | select(true) | .c | key"),
+            split(".a.b | select(key == \"b\") | .c | key"),
             Some((1, 3, OwnedIdentity))
         );
         // `rest` would take the eager evaluator, which would materialize a
@@ -78048,18 +78090,20 @@ mod tests {
         use AbsentRestRoute::{Constants, OwnedIdentity};
         // The control: a label with no handler, so the constant route.
         assert_eq!(
-            split("def g: 1; .a.b | select(true) | (label $o | .) | select(key == \"b\")"),
+            split("def g: 1; .a.b | select(key == \"b\") | (label $o | .) | select(key == \"b\")"),
             Some((1, 3, Constants))
         );
         // The same label with a `def error:` in scope is `try BODY catch error`.
         // The handler is inert (`.` computes nothing), and still not admitted.
         assert_eq!(
-            split("def error: .; .a.b | select(true) | (label $o | .) | select(key == \"b\")"),
+            split(
+                "def error: .; .a.b | select(key == \"b\") | (label $o | .) | select(key == \"b\")"
+            ),
             Some((1, 3, OwnedIdentity))
         );
         // A handler written out is the same shape without the rewrite.
         assert_eq!(
-            split(".a.b | select(true) | (try . catch .) | select(key == \"b\")"),
+            split(".a.b | select(key == \"b\") | (try . catch .) | select(key == \"b\")"),
             Some((1, 3, OwnedIdentity))
         );
     }
