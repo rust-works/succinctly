@@ -45,3 +45,20 @@ fn a_select_of_several_truthy_outputs_passes_the_node_once_8623() -> Result<()> 
         ("[select((false, true)) | .m | path]", "[[\"m\"]]\n"),
     ])
 }
+
+/// An error raised by a later output of the condition is raised even after a truthy one, and the
+/// condition's `or` short-circuit still avoids it.
+#[test]
+fn an_error_in_the_condition_is_raised_after_a_truthy_output_8623() -> Result<()> {
+    for filter in [
+        r#"[select((true, error("x"))) | .m | path]"#,
+        r#"select((true, error("x"))) | .m | path"#,
+        r#"[select((false, error("x"))) | .m | path]"#,
+        r#"[select((true, true, error("x"))) | .m | path]"#,
+        r#"first(select((true, error("x"))) | .m | path)"#,
+    ] {
+        let (out, code) = run_yq_stdin(filter, DOC, &["-o=json", "-I=0"])?;
+        assert_eq!((out.as_str(), code), ("", 1), "`{filter}`");
+    }
+    assert_rows(&[(r#"select(.z == 0 or error("x")) | .m | path"#, "[\"m\"]\n")])
+}
