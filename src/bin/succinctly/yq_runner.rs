@@ -5423,7 +5423,7 @@ fn redirect_targets_through_aliases(
 /// A write path, relative to the node currently being reconciled, paired
 /// with what the write did there and whether its value was constructed
 /// outright (#870).
-type RelTarget<'t> = (&'t [PathStep], WriteKind, bool, bool, bool);
+type RelTarget<'t> = (&'t [PathStep], WriteKind, bool, bool, bool, usize);
 
 /// Turn a jq index (possibly negative) into a slot of a `len`-element
 /// container, matching `numeric_key_to_index`'s from-the-end convention.
@@ -5457,7 +5457,7 @@ fn has_fresh_set_here(targets: &[RelTarget<'_>]) -> bool {
 fn has_copy_here(targets: &[RelTarget<'_>]) -> bool {
     targets
         .iter()
-        .any(|(steps, kind, _, copies, _)| steps.is_empty() && *kind == WriteKind::Set && *copies)
+        .any(|(steps, kind, _, copies, ..)| steps.is_empty() && *kind == WriteKind::Set && *copies)
 }
 
 /// Narrow `targets` to those descending through object key `key`, dropping
@@ -5466,11 +5466,13 @@ fn descend_key<'t>(targets: &[RelTarget<'t>], key: &str) -> Vec<RelTarget<'t>> {
     targets
         .iter()
         .filter_map(
-            |(steps, kind, fresh, copies, appends)| match steps.split_first() {
+            |(steps, kind, fresh, copies, appends, stage)| match steps.split_first() {
                 Some((PathStep::Key(k), rest)) if k == key => {
-                    Some((rest, *kind, *fresh, *copies, *appends))
+                    Some((rest, *kind, *fresh, *copies, *appends, *stage))
                 }
-                Some((PathStep::Each, rest)) => Some((rest, *kind, *fresh, *copies, *appends)),
+                Some((PathStep::Each, rest)) => {
+                    Some((rest, *kind, *fresh, *copies, *appends, *stage))
+                }
                 _ => None,
             },
         )
@@ -5483,11 +5485,13 @@ fn descend_index<'t>(targets: &[RelTarget<'t>], index: usize, len: usize) -> Vec
     targets
         .iter()
         .filter_map(
-            |(steps, kind, fresh, copies, appends)| match steps.split_first() {
+            |(steps, kind, fresh, copies, appends, stage)| match steps.split_first() {
                 Some((PathStep::Index(n), rest)) if resolve_index(*n, len) == Some(index) => {
-                    Some((rest, *kind, *fresh, *copies, *appends))
+                    Some((rest, *kind, *fresh, *copies, *appends, *stage))
                 }
-                Some((PathStep::Each, rest)) => Some((rest, *kind, *fresh, *copies, *appends)),
+                Some((PathStep::Each, rest)) => {
+                    Some((rest, *kind, *fresh, *copies, *appends, *stage))
+                }
                 _ => None,
             },
         )
@@ -5556,18 +5560,34 @@ fn emptied_by_dels(len: usize, targets: &[RelTarget<'_>]) -> bool {
     if len == 0 {
         return false;
     }
+    let mut last_stage = 0;
     let mentions: Vec<usize> = targets
         .iter()
-        .filter_map(|(steps, kind, ..)| match (steps, kind) {
-            ([PathStep::Index(n)], WriteKind::Del) => resolve_index(*n, len),
+        .filter_map(|(steps, kind, .., stage)| match (steps, kind) {
+            ([PathStep::Index(n)], WriteKind::Del) => {
+                last_stage = last_stage.max(*stage);
+                resolve_index(*n, len)
+            }
             _ => None,
         })
         .collect();
-    effective_removals(&mentions)
+    let emptied = effective_removals(&mentions)
         .into_iter()
         .filter(|slot| *slot < len)
         .count()
-        == len
+        == len;
+    // Only a write after the last of those `del`s gives an empty sequence a child: one before it
+    // (`.a[1] = 5 | del(.a[0])`, `.a += "z" | del(.a[0])`) leaves the sequence it was.
+    let grew_before =
+        targets
+            .iter()
+            .any(|(steps, kind, _, _, appends, stage)| match (steps, kind) {
+                (_, WriteKind::Del) => false,
+                ([], _) => *stage < last_stage || *appends,
+                ([PathStep::Index(n)], _) => *stage < last_stage && *n >= len as i64,
+                _ => false,
+            });
+    emptied && !grew_before
 }
 
 /// Decide which pristine slot each result slot of an array actually came
@@ -5663,7 +5683,7 @@ fn array_sources(
         // .a[1]) | .a[0] = 9`, #8601): none has a pristine counterpart to inherit a comment from.
         // An append is the exception: it writes the quote style of the sequence's first element
         // (#7070), which the positional fallback reads off the pristine slot.
-        if survivors.is_empty() && !targets.iter().any(|(.., appends)| *appends) {
+        if survivors.is_empty() && !targets.iter().any(|(_, _, _, _, appends, _)| *appends) {
             return vec![None; r_items.len()];
         }
     }
@@ -5874,7 +5894,16 @@ fn reconcile_presentation(
 ) -> CommentTree {
     let relative: Vec<RelTarget<'_>> = targets
         .iter()
-        .map(|t| (t.path.as_slice(), t.kind, t.fresh, t.copies, t.appends))
+        .map(|t| {
+            (
+                t.path.as_slice(),
+                t.kind,
+                t.fresh,
+                t.copies,
+                t.appends,
+                t.stage,
+            )
+        })
         .collect();
     reconcile_presentation_at_depth(pristine_value, pristine_tree, result_value, &relative, 0)
 }
@@ -6097,7 +6126,7 @@ fn reconcile_stage_in_place(
                     .path
                     .get(path.len()..)
                     .filter(|_| t.path.starts_with(path))?;
-                Some((rest, t.kind, t.fresh, t.copies, t.appends))
+                Some((rest, t.kind, t.fresh, t.copies, t.appends, t.stage))
             })
             .collect::<Option<_>>()?;
         *node = reconcile_presentation_at_depth(old, node, new, &relative, steps.len());
@@ -6406,7 +6435,7 @@ fn reconcile_presentation_at_depth(
             // Every write of the pipe that appended one accounts for one element past the old end.
             let appenders = targets
                 .iter()
-                .filter(|(steps, kind, _, _, appends)| {
+                .filter(|(steps, kind, _, _, appends, _)| {
                     steps.is_empty() && *kind == WriteKind::Set && *appends
                 })
                 .count();
