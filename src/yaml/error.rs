@@ -102,18 +102,6 @@ pub enum YamlError {
         name: String,
     },
 
-    /// Tag not supported - kept for backwards compatibility but no longer used.
-    ///
-    /// Returned by 0.7.0 and earlier for a `!` tag. Removal is planned for 0.9.0.
-    #[deprecated(
-        since = "0.8.0",
-        note = "tags are resolved since #224, so this is never returned; to be removed in 0.9.0"
-    )]
-    TagNotSupported {
-        /// Byte offset of the `!`
-        offset: usize,
-    },
-
     /// Malformed tag syntax (e.g. an unterminated verbatim `!<...>` tag).
     ///
     /// A bare `!` alone is the YAML 1.2 non-specific tag and is valid, not an
@@ -239,11 +227,6 @@ impl fmt::Display for YamlError {
                     f,
                     "alias '*{name}' at offset {offset} cannot carry an anchor or tag (an alias node has no node properties)"
                 )
-            }
-            #[allow(deprecated)]
-            // STYLE-0004: Display arm for a deprecated error variant kept for back-compat
-            Self::TagNotSupported { offset } => {
-                write!(f, "tags (!) not supported at offset {offset}")
             }
             Self::InvalidTag { offset, reason } => {
                 write!(f, "invalid tag at offset {offset}: {reason}")
@@ -409,13 +392,6 @@ mod tests {
             err.to_string(),
             "unknown anchor 'nope' referenced at offset 3"
         );
-    }
-
-    #[test]
-    #[allow(deprecated)] // STYLE-0004: test intentionally exercises a deprecated variant's Display arm
-    fn test_tag_not_supported_display() {
-        let err = YamlError::TagNotSupported { offset: 8 };
-        assert_eq!(err.to_string(), "tags (!) not supported at offset 8");
     }
 
     #[test]
