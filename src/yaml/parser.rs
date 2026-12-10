@@ -4291,18 +4291,19 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// does (#6419): `a: 1` / `%TAG !e! w` / `---` / `b: 2` is two documents, whatever the document held (a mapping
     /// or sequence, a value still to come, a property without its node, a block scalar) and what follows must be a
     /// `---`. The cursor is on the `%`. Behind yq's leading `---` the directive belongs to the head, and the
-    /// document goes on as `---` / `---` does (#6349).
+    /// document goes on as `---` / `---` does (#6349). The head ends at the first directive that is
+    /// not `%YAML`: its `---` is the one go-yaml reads the document from, so the next one starts
+    /// another document, and so does a directive after it (#8664).
     fn directive_ends_document(&mut self) -> Result<(), YamlError> {
         let in_head = self.documents_started == 1
             && self.bp_pos == self.document_start_bp_pos
-            && self.only_yq_header_lines_since(self.leading_run_from);
+            && self.only_yq_header_lines_before_cursor();
         if in_head {
             self.skip_directive_run(true)?;
-            self.leading_run_from = self.pos;
             if !self.is_document_start() {
                 return Err(self.err_directive_without_document_start());
             }
-            return Ok(());
+            return self.fold_head_marker();
         }
         self.end_document();
         self.skip_directives()?;
@@ -10514,19 +10515,14 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             if self.is_document_start() {
                 // #6349: a marker while the first document has written nothing (only comments and
                 // blank lines since its own `---`) is more of yq's header, not another document.
+                // A directive other than `%YAML` ends the header (#8664).
                 if self.yq_mode
                     && self.in_document
                     && self.documents_started == 1
                     && self.bp_pos == self.document_start_bp_pos
-                    && self.only_yq_header_lines_since(self.leading_run_from)
+                    && self.only_yq_header_lines_before_cursor()
                 {
-                    self.skip_document_marker();
-                    self.leading_run_from = self.pos;
-                    if self.has_content_on_line() {
-                        self.parse_inline_document_value()?;
-                    } else {
-                        self.skip_newlines();
-                    }
+                    self.fold_head_marker()?;
                     continue;
                 }
                 self.end_document();
@@ -10558,6 +10554,19 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             self.parse_document_line()?;
         }
 
+        Ok(())
+    }
+
+    /// Take the `---` at the cursor as more of the first document's head: the document goes on after
+    /// it (#6349).
+    fn fold_head_marker(&mut self) -> Result<(), YamlError> {
+        self.skip_document_marker();
+        self.leading_run_from = self.pos;
+        if self.has_content_on_line() {
+            self.parse_inline_document_value()?;
+        } else {
+            self.skip_newlines();
+        }
         Ok(())
     }
 
