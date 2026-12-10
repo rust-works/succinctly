@@ -4237,8 +4237,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         // write, would have advanced it already.
         if self.bp_pos == self.document_start_bp_pos {
             // Every caller stands on the token that ends the document, or at the end of the text.
-            self.empty_documents
-                .insert(self.bp_pos, EmptyDocument::EndsAt(self.pos));
+            // Only `succinctly yq` numbers it, so the spec-mode parse keeps no entry.
+            if self.yq_mode {
+                self.empty_documents
+                    .insert(self.bp_pos, EmptyDocument::EndsAt(self.pos));
+            }
             self.write_bp_open_at(self.input.len());
             self.write_bp_close();
         }
@@ -10661,8 +10664,10 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     fn make_up_document(&mut self) {
         self.start_document();
         self.end_document();
-        self.empty_documents
-            .insert(self.document_start_bp_pos, EmptyDocument::MadeUp);
+        if self.yq_mode {
+            self.empty_documents
+                .insert(self.document_start_bp_pos, EmptyDocument::MadeUp);
+        }
     }
 
     /// Whether `input[..at]` ends in nothing but spaces and tabs back to the start of its line.

@@ -533,8 +533,13 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
     /// parse and the printing stay [`Self::build_yq`]'s. Call once right after building, before any
     /// cursor reads a position.
     pub fn mark_read_without_header(&mut self) {
-        // A position read before this would have measured the preamble already.
-        let _ = self.yq_preamble.set((0, 0));
+        // A position read before this would have measured the preamble already; a text read after
+        // a byte-order mark has it at `(0, 0)` from the start.
+        let fresh = self.yq_preamble.set((0, 0)).is_ok();
+        debug_assert!(
+            fresh || self.yq_preamble.get() == Some(&(0, 0)),
+            "mark_read_without_header after a position was read"
+        );
         self.read_without_header = true;
     }
 
