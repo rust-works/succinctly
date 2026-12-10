@@ -12721,7 +12721,10 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         pristine_override.is_none()
             && (is_alias_sensitive_assign(inner)
                 || reshape_presentation::needed(inner)
-                || reshape_presentation::navigation_construction(inner))
+                || reshape_presentation::navigation_construction(inner)
+                // #8629: a `reverse`, `unique` or `unique_by` of the document's own sequence keeps
+                // the header the encoder writes, as `sort` does.
+                || matches!(split_reorder_read(inner), Some((None, _))))
     }) {
         let results = evaluate_yaml_cursor_core(
             cursor,

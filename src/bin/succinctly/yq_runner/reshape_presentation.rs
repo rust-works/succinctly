@@ -2417,6 +2417,22 @@ fn merge_tree(
     } else if flags.only_new && *lv != OwnedValue::Null {
         // `*n` (#6900): a left value that is there stays, whatever the right one is.
         Some(lt.clone())
+    } else if let (false, OwnedValue::Array(l), OwnedValue::Array(out), OwnedValue::Object(_)) =
+        (deep, lv, result, rv)
+    {
+        // #8629: a mapping appended to a sequence (`[9] + .`) is one more item of the left node. It
+        // is not the document, whose header (the `---` and the comments above it) stays with the
+        // document: yq prints the sequence with none.
+        if out.len() != l.len() + 1 {
+            return Some(rt.clone());
+        }
+        let mut appended = rt.clone();
+        *appended.meta_mut() = rt.meta().with_preamble(None);
+        let children = (0..l.len())
+            .map(|i| lt.at_index(i).clone())
+            .chain(core::iter::once(appended))
+            .collect();
+        Some(CommentTree::array(lt.meta().clone(), children))
     } else {
         // Replaced arrays take the RHS children, unlike recursive mapping
         // merges. Kind changes likewise have no left child provenance.
