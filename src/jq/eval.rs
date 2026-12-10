@@ -45414,7 +45414,7 @@ fn yq_del_pad_only(root: &OwnedValue, steps: &[DeleteStep]) -> YqDelSliceOutcome
     }
     let mut path: Vec<Expr> = head.iter().map(delete_step_expr).collect();
     path.push(Expr::Field(String::new()));
-    YqDelSliceOutcome::DropParent(Expr::Pipe(path))
+    YqDelSliceOutcome::DropParent(Expr::Pipe(path.into()))
 }
 
 /// Whether following `steps` from `root` extends a sequence: the first index past its end, or on a
