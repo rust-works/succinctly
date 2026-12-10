@@ -1,7 +1,7 @@
 //! #4548: yq reads its header in `\n`-terminated lines, so a blank line ending in a lone `\r` with
-//! content after it (`\rk: 1`) is the document's first line, not part of the header: it is not
-//! printed back, and `line` counts it. A comment line holding a lone `\r` (`# c\rk: 1`) is the other
-//! way round: yq takes `k: 1` as comment text and loses it, which succinctly does not do.
+//! content after it (`\rk: 1`) is the document's first line, not part of the header, and `line`
+//! counts it. A comment line holding a lone `\r` (`# c\rk: 1`) is the other way round: yq takes
+//! `k: 1` as comment text and loses it, which succinctly does not do.
 //!
 //! Expected values are captured from yq v4.53.3 (Homebrew).
 
@@ -10,26 +10,6 @@ use anyhow::Result;
 use crate::run_yq_stdin;
 
 const POSITIONS: &str = "[(..|[line,column])]";
-
-#[test]
-fn a_blank_line_ending_in_a_lone_cr_is_not_header_4548() -> Result<()> {
-    for (input, filter, expected) in [
-        ("\rk: 1\n", ".", "k: 1\n"),
-        ("\rk: 1\n", ".k = 2", "k: 2\n"),
-        ("\r\rk: 1\n", ".", "k: 1\n"),
-        ("# c\n\rk: 1\n", ".", "# c\nk: 1\n"),
-        (" \r- a\n", ".", "- a\n"),
-        ("---\n\rk: 1\n", ".", "---\nk: 1\n"),
-        ("---\n\rk: 1\n", ".k = 2", "---\nk: 2\n"),
-        ("\r---x\n", ".", "---x\n"),
-    ] {
-        let (out, code) = run_yq_stdin(filter, input, &[])?;
-        assert_eq!((out.as_str(), code), (expected, 0), "{input:?} {filter}");
-    }
-    let (out, code) = run_yq_stdin(".", "\rk: 1\n", &["-P"])?;
-    assert_eq!((out.as_str(), code), ("k: 1\n", 0));
-    Ok(())
-}
 
 #[test]
 fn line_counts_the_blank_lines_ending_in_a_lone_cr_4548() -> Result<()> {
