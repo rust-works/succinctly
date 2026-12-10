@@ -6607,7 +6607,7 @@ fn spec_merge_sources<W: AsRef<[u64]>>(
         MergeNode::Mapping => sources.push(Some(target)),
         MergeNode::Sequence(sequence) => {
             let mut rest = sequence;
-            while let Some((cursor, tail)) = rest.uncons_cursor() {
+            while let Some((cursor, tail)) = rest.uncons_resolved_cursor() {
                 sources.push(as_mapping(cursor));
                 rest = tail;
             }
@@ -6831,7 +6831,7 @@ fn merges_from_outside_result<W: AsRef<[u64]>>(
         let YamlValue::Sequence(mut items) = value.value() else {
             return false;
         };
-        while let Some((item, rest)) = items.uncons_cursor() {
+        while let Some((item, rest)) = items.uncons_resolved_cursor() {
             if outside(item) {
                 return true;
             }
@@ -6867,7 +6867,7 @@ fn merge_value_aliases_name_mappings<W: AsRef<[u64]>>(value: YamlCursor<'_, W>) 
     let MergeNode::Sequence(mut items) = classify_merge_node(value) else {
         return true;
     };
-    while let Some((item, rest)) = items.uncons_cursor() {
+    while let Some((item, rest)) = items.uncons_resolved_cursor() {
         if !names_mapping(item) {
             return false;
         }
@@ -6946,18 +6946,14 @@ fn for_each_merge_source<'a, W: AsRef<[u64]>>(
         MergeNode::Mapping => push(value_cursor, false),
         MergeNode::Sequence(elements) => {
             let mut rest = elements;
-            while let Some((cursor, tail)) = rest.uncons_cursor() {
+            // Resolved, so that a bare `-` item (the value on the next line) is its content:
+            // left on the wrapper, an alias there was no alias (#8626) and a mapping's
+            // `first_child()` was the mapping itself (#835).
+            while let Some((cursor, tail)) = rest.uncons_resolved_cursor() {
                 if let Some(target) = alias_to_mapping(cursor) {
                     push(target, true);
                 } else if !cursor.is_alias() && as_mapping(cursor) {
-                    // `cursor` may still be an unresolved bare-`-`
-                    // sequence-item wrapper (`uncons_cursor` leaves a
-                    // totally bare `-` item pointed at it); resolve before
-                    // pushing, or `merge_field_into`'s `source.first_child()`
-                    // reads the wrapper's one child - the mapping node
-                    // itself - instead of its first key, silently dropping
-                    // every field of this merge source (#835).
-                    push(cursor.resolve_bare_seq_item(), false);
+                    push(cursor, false);
                 }
                 rest = tail;
             }
