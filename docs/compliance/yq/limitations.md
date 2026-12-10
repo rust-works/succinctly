@@ -5445,14 +5445,14 @@ It then deletes the nodes from the back, each by the key it holds at that time.
 A deletion renumbers the nodes that stay, but a node already deleted keeps its old key, so naming one twice deletes whatever has moved into its place, and a key past the end deletes nothing.
 `yq_delete_index_sequence` does the same: `del(.[5], .[0])` is `[20,30,null,null]` in either order, `del(.[-1], .[5])` is `[10,20,null,null]` while `del(.[5], .[-1])` is `[10,20,30,null,null]`, and `del(.[0], .[0])` is `[30]` (`[10,20,30]` in each case).
 A string spelling an index (`.["5"]`) names the same node as the number.
-Distinct nodes are one pass over the grown array; a repeated one is replayed, bounded to 2^27 element-times-index steps, past which the repeat is deleted once.
+Distinct nodes are one pass over the grown array; a repeated one is replayed in `O((elements + mentions) log elements)` over a Fenwick tree of the live elements (#8632).
 `DeleteTrieNode::terminal_order` keeps the order and the repeats that the interned trie edges lose.
 Pinned by `tests/yq_cli/i4749.rs`; a one-off differential sweep of about 2,500 random batches (indices -8 to 12 on arrays of 0 to 5 elements, with string spellings, nested under a key or at the root) against yq v4.53.3 (not kept in the repo) found no difference in any batch both tools answer.
 Still open: a slice in the batch (`del(.[5], .[0:2])` is `[10,20,30,null,null,null]` in yq, where a slice has no parent and ends the deletion, so nothing before it in the batch is deleted).
 Still open: a negative index that is out of range of the array as it entered but in range once an earlier past-the-end index has grown it (`[10] | del(.[2], .[-2])` is `[10]` in yq).
 That one is the read side, not the delete: yq's `.[2], .[-2]` grows the array as it reads (#2435), and the read here does not, so the path resolves before `del()` sees it and raises `index [-2] out of range`.
 The same cause gives the size in the message of a negative index that is out of range in both (`[10,20,30] | del(.[5], .[-9])` says `array size is 6` in yq and `array size is 3` here).
-A repeated index on an array past 2^22 elements, or past 2^27 element-times-index steps, is deleted once where yq deletes again (the replay holds two words per element and memmoves per repeat).
+A repeated index on an array past 2^22 elements is deleted once where yq deletes again (the replay holds two words per element).
 A `null` or absent target is vivified for the batch as for a single index (`null | del(.[2], .[3])` is `[null,null]`).
 Paths that reach *through* one element under two spellings (`.[-3][0]`, `.["0"][1]`) are merged on it, since #8552, by counting each such index from the front as its path is read (`yq_del_front_counted_paths`).
 The paths are left as written, and two spellings stay two elements, where an index is out of range when read, where the batch holds a slice, and where a path pads while aliases are shared.
