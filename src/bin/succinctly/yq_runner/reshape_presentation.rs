@@ -2424,7 +2424,7 @@ fn merge_tree(
         // is not the document, whose header (the `---` and the comments above it) and head comment stay
         // with the document: yq prints the sequence with none.
         if out.len() != l.len() + 1 {
-            return Some(rt.clone());
+            return None;
         }
         let mut appended = rt.clone();
         *appended.meta_mut() = rt.meta().with_preamble(None).with_head_foot_of(

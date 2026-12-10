@@ -74,3 +74,19 @@ fn a_mapping_appended_to_a_sequence_leaves_the_header_behind_8629() -> Result<()
         &[("[9] + .", "- 9\n- b: 2\n  a: 1\n")],
     )
 }
+
+/// A mapping nested in the document is appended with its own comments inside it and none above it
+/// (the head comment `# hb` above `b` is the key's, which the copy does not bring).
+#[test]
+fn a_nested_mapping_appended_to_a_sequence_keeps_its_inner_comments_8629() -> Result<()> {
+    let doc = "a:\n  - 1\n# hb\nb:\n  # inner\n  x: 2 # lc\n  y: 3\n";
+    assert_rows(
+        doc,
+        &[],
+        &[
+            (".a + .b", "- 1\n- # inner\n  x: 2 # lc\n  y: 3\n"),
+            ("[9] + .b", "- 9\n- # inner\n  x: 2 # lc\n  y: 3\n"),
+        ],
+    )
+}
+

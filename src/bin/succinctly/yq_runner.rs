@@ -12717,14 +12717,16 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // comments, and each result is encoded with the tree it came with.
     // A plain read is not taken here: the encoder reads its comments off the cursor, which keeps a
     // detail the tree does not (the line break a blank line leaves under a head comment).
-    if let Some((inner, encoder)) = split_comment_encoder(expr).filter(|(inner, _)| {
+    if let Some((inner, encoder)) = split_comment_encoder(expr).filter(|(inner, encoder)| {
         pristine_override.is_none()
             && (is_alias_sensitive_assign(inner)
                 || reshape_presentation::needed(inner)
                 || reshape_presentation::navigation_construction(inner)
                 // #8629: a `reverse`, `unique` or `unique_by` of the document's own sequence keeps
-                // the header the encoder writes, as `sort` does.
-                || matches!(split_reorder_read(inner), Some((None, _))))
+                // the header `-o=props` writes, as `sort` does. The other encoders that write
+                // comments are not taken here: they read what they print off the cursor.
+                || (matches!(encoder, YqOutputEncoder::Props { .. })
+                    && matches!(split_reorder_read(inner), Some((None, _)))))
     }) {
         let results = evaluate_yaml_cursor_core(
             cursor,
