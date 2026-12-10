@@ -1838,6 +1838,34 @@ pub fn validate_cursor<S: EvalSemantics, C: DocumentCursor>(cursor: &C) -> Resul
     result
 }
 
+/// [`validate_cursor`] for a value about to be streamed rather than materialized (#8513). The
+/// streaming writers print a document of any depth, so on a thread with a registered stack
+/// ([`with_stack_budget`](super::with_stack_budget)) the walk goes past [`MAX_NESTING_DEPTH`]
+/// for as long as that stack has room; without one it stops there, as [`validate_cursor`] does.
+pub fn validate_streamed_cursor<S: EvalSemantics, C: DocumentCursor>(
+    cursor: &C,
+) -> Result<(), EvalError> {
+    let result = to_owned_cursor_at_depth::<S, _, CheckOnly>(
+        cursor,
+        None,
+        0,
+        0,
+        &streamed_depth_check,
+        &|_, _| None,
+        &[],
+    );
+    debug_assert_materialization_error(&result);
+    result
+}
+
+/// [`nesting_depth_check`], lifted while the registered stack has room.
+fn streamed_depth_check(depth: usize) -> Result<(), EvalError> {
+    if depth >= MAX_NESTING_DEPTH && super::eval::native_stack_has_room() {
+        return Ok(());
+    }
+    nesting_depth_check(depth)
+}
+
 /// An object under construction by a cursor-to-owned walk.
 ///
 /// A mode that keeps a repeated mapping key (`!S::COLLAPSE_DUPLICATE_KEYS`, yq) records the earlier

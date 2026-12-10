@@ -123374,6 +123374,12 @@ pub(crate) fn native_stack_exhausted() -> bool {
     origin != 0 && origin.abs_diff(stack_address()) > reach
 }
 
+/// Whether this thread registered a stack ([`with_stack_budget`]) and has less than half of it
+/// spent: the room a walk past the document nesting ceiling needs (#8513). Never under `no_std`.
+pub(crate) fn native_stack_has_room() -> bool {
+    native_stack::budget().0 != 0 && !native_stack_exhausted()
+}
+
 /// Whether the caller's frame lies below `limit`, the bound [`DefOutputWatch::admits`] gave its call
 /// (#7856): the address of a local, not a call, since it is asked for every output.
 #[inline(always)]
