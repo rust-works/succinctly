@@ -15111,17 +15111,21 @@ pub(crate) fn eval_owned_construct_answer<S: EvalSemantics>(
         (Err(ConstructStop::Raised(e)), None) => Some(ConstructAnswer::Raised(e)),
         (Err(ConstructStop::Raised(e)), Some(_)) if e.is_uncatchable_at_value_position() => None,
         (Err(ConstructStop::Raised(_)), Some(None)) => Some(ConstructAnswer::Empty),
-        // #8468: the handler as a construction's element is read ([`construct_element`]), so
-        // `catch error` raises the payload again and `catch empty` answers nothing.
+        // #8468, #8514: the handler runs over the scalar payload on the evaluator when self-contained,
+        // or through [`construct_each`] otherwise (`catch error` raises again, `catch empty` answers
+        // nothing, `catch ("h:" + .)` computes from the payload).
         (Err(ConstructStop::Raised(e)), Some(Some(handler))) => {
             let mut caught = Vec::new();
-            match construct_element::<S>(handler, &e.payload(), &mut caught) {
-                Ok(()) => match caught.pop() {
+            match construct_handler::<S>(handler, &e.payload(), &mut |value| {
+                caught.push(value);
+                if caught.len() > 1 {
+                    return Err(ConstructStop::Bridge);
+                }
+                Ok(Demand::Continue)
+            }) {
+                Ok(_) => match caught.pop() {
                     None => Some(ConstructAnswer::Empty),
-                    Some(one) if caught.is_empty() => {
-                        construct_may_leave(one).map(ConstructAnswer::Value)
-                    }
-                    Some(_) => None,
+                    Some(one) => construct_may_leave(one).map(ConstructAnswer::Value),
                 },
                 Err(ConstructStop::Raised(e)) if caught.is_empty() => {
                     Some(ConstructAnswer::Raised(e))
@@ -15220,6 +15224,7 @@ fn owned_stream_door<S: EvalSemantics>(
     }
     let shape = lone_door_shape(expr).unwrap_or(expr);
     if S::TAG != EvalTag::Jq
+        || matches!(shape, Expr::FuncDef { .. })
         || !(matches!(shape, Expr::Array(_)) || stream_stage(shape))
         || super::eval_generic::embed_table_active()
     {
@@ -15253,8 +15258,19 @@ fn construct_operand<S: EvalSemantics>(
     input: &OwnedValue,
 ) -> Result<OwnedValue, ConstructStop> {
     let bridge = |answer: Option<OwnedValue>| answer.ok_or(ConstructStop::Bridge);
-    match unwrap_paren(expr) {
+    match unwrap_paren_shared(expr) {
         Expr::Literal(lit) => Ok(literal_to_owned(lit)),
+        // #8514: scalar count/number builtins (`limit(nan; ...)`, `limit(-infinite; ...)`,
+        // `limit(length; path(..))`).
+        Expr::Builtin(Builtin::Nan) => Ok(OwnedValue::Float(f64::NAN)),
+        Expr::Builtin(Builtin::Infinite) => Ok(OwnedValue::Float(f64::INFINITY)),
+        Expr::Builtin(Builtin::Length) => bridge(
+            eval_owned_length(expr, input).or_else(|| eval_owned_string_door::<S>(expr, input)),
+        ),
+        Expr::Negate(inner) => {
+            let val = construct_operand::<S>(inner, input)?;
+            arith_negate::<S>(val).map_err(|_| ConstructStop::Bridge)
+        }
         Expr::Array(inner) => construct_array::<S>(inner, input, false),
         Expr::Object(entries) => construct_object::<S>(entries, input),
         // #8398: a slice of the input (`[.[0:2], .[0:1]]`, `{a: ., b: .[0:1]}`), read as the lone
@@ -15420,55 +15436,105 @@ enum Element<'e> {
     First(&'e Expr),
     /// `isempty(f)`.
     IsEmpty(&'e Expr),
+    /// `any(gen; cond)` (`true`) and `all(gen; cond)` (`false`) (#8514).
+    AnyAll(&'e Expr, &'e Expr, bool),
+    /// `left // right` (#8514).
+    Alternative(&'e Expr, &'e Expr),
     /// `try B catch H`, and `B?` (no handler), but not a slice under `?`, which is
     /// [`construct_operand`]'s ([`eval_owned_slice_door`]).
     Try(&'e Expr, Option<&'e Expr>),
+    /// `if C then T else E end` (#8514).
+    If(&'e Expr, &'e Expr, &'e Expr),
+    /// `source as $var | body` (#8514).
+    As(&'e Expr, &'e str, &'e Expr),
     /// `a, b, ...`.
     Comma(&'e [Expr]),
     /// `empty`.
     Empty,
-    /// `del(f)` of a path ending in `?`, which hands its input back where `f` names nothing
-    /// ([`del_of_no_path`]).
+    /// `del(f)` of a path ending in `?` (or `.[]`), which hands its input back where `f` names
+    /// nothing ([`del_of_no_path`]), raises where `f` raises before any path, or empties a
+    /// container on `.[]?`/`.[]` (#8468, #8514).
     Del(&'e Expr),
+    /// `path = value` for a non-static path (#8514).
+    Assign(&'e Expr, &'e Expr),
+    /// `path |= filter` for a non-static path whose target raises or names nothing (#8514).
+    Update(&'e Expr),
     /// `error` (raising its input) and `error(m)`.
     Error(Option<&'e Expr>),
     /// `label $name | body`.
     Label(&'e str, &'e Expr),
     /// `break $name`.
     Break(&'e str),
+    /// `def f(...): body; then` (#8514).
+    FuncDef(&'e Expr),
+    /// A call to a non-recursive `def` (#8514).
+    DefCall(&'e Expr),
     /// A pipe whose first stage is one of these shapes ([`stream_head`]), read stage by stage.
     Stages(&'e Expr),
-    /// `E as $x | ...`, a `?//` chain, `E // D`, `any(E; c)`, and a `reduce` or `foreach` of one
-    /// pattern over `E` from a literal: read only where `E` raises before its first output, when the
-    /// whole raises that error and runs nothing else.
+    /// A destructuring `?//` chain, and a `reduce` or `foreach` of one pattern over `E` from a
+    /// literal: read only where `E` raises before its first output, when the whole raises that
+    /// error and runs nothing else.
     RaisesFirst(&'e Expr),
     /// Any other operand: its one value, [`construct_operand`]'s.
     Operand(&'e Expr),
 }
 
+/// `expr` with parentheses and transparent [`Expr::Shared`] argument wrappers peeled off (#8514).
+fn unwrap_paren_shared(mut expr: &Expr) -> &Expr {
+    loop {
+        match expr {
+            Expr::Paren(inner) => expr = inner,
+            Expr::Shared(arg) => expr = arg.expr(),
+            _ => return expr,
+        }
+    }
+}
+
 /// [`Element`]'s reading of `operand`.
 fn element_shape(operand: &Expr) -> Element<'_> {
-    let operand = unwrap_paren(operand);
+    let operand = unwrap_paren_shared(operand);
     match operand {
         Expr::Builtin(Builtin::Path(path_expr)) => Element::Paths(path_expr),
         Expr::Limit { n, expr } => Element::Limit(n, expr),
         Expr::FirstExpr(f) => Element::First(f),
         Expr::Builtin(Builtin::IsEmpty(f)) => Element::IsEmpty(f),
+        Expr::Builtin(Builtin::AnyCond(gen, cond)) => Element::AnyAll(gen, cond, true),
+        Expr::Builtin(Builtin::AllCond(gen, cond)) => Element::AnyAll(gen, cond, false),
+        Expr::Alternative(left, right) => Element::Alternative(left, right),
         Expr::Try { expr: body, catch } if !construct_stage(operand) => {
             Element::Try(body, catch.as_deref())
         }
         Expr::Optional(body) if !construct_stage(operand) => Element::Try(body, None),
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => Element::If(cond, then_branch, else_branch),
+        Expr::As {
+            expr: source,
+            var,
+            body,
+        } => Element::As(source, var, body),
         Expr::Comma(operands) => Element::Comma(operands),
         Expr::Builtin(Builtin::Empty) => Element::Empty,
-        Expr::Builtin(Builtin::Del(target)) if del_may_name_nothing(target) => Element::Del(target),
+        Expr::Builtin(Builtin::Del(target))
+            if del_may_name_nothing(target) || matches!(unwrap_paren(target), Expr::Iterate) =>
+        {
+            Element::Del(target)
+        }
+        Expr::Assign { path, value } if !owned_assign_shape(operand) => {
+            Element::Assign(path, value)
+        }
+        Expr::Update { path, .. } if !owned_assign_shape(operand) => Element::Update(path),
         Expr::Error(message) => Element::Error(message.as_deref()),
         Expr::Label { name, body } => Element::Label(name, body),
         Expr::Break(name) => Element::Break(name),
+        Expr::FuncDef { .. } => Element::FuncDef(operand),
+        Expr::DefCall { def, .. } if !crate::jq::tail_call::def_may_recurse(def) => {
+            Element::DefCall(operand)
+        }
         Expr::Pipe(_) if stream_head(operand) => Element::Stages(operand),
-        Expr::As { expr: source, .. }
-        | Expr::AsPattern { expr: source, .. }
-        | Expr::Alternative(source, _)
-        | Expr::Builtin(Builtin::AnyCond(source, _)) => Element::RaisesFirst(source),
+        Expr::AsPattern { expr: source, .. } => Element::RaisesFirst(source),
         Expr::Reduce {
             input: source,
             patterns,
@@ -15542,41 +15608,115 @@ fn construct_each<S: EvalSemantics>(
             let empty = !construct_any::<S>(f, input)?;
             each(OwnedValue::Bool(empty))
         }
+        Element::AnyAll(gen, cond, is_any) => {
+            construct_any_all_cond::<S>(gen, cond, is_any, input, each)
+        }
+        Element::Alternative(left, right) => {
+            let mut had_truthy = false;
+            let demand = construct_each::<S>(left, input, &mut |value| {
+                if value.is_truthy() {
+                    had_truthy = true;
+                    each(value)
+                } else {
+                    Ok(Demand::Continue)
+                }
+            })?;
+            if had_truthy || demand == Demand::Stop {
+                Ok(demand)
+            } else {
+                construct_each::<S>(right, input, each)
+            }
+        }
         Element::Try(body, catch) => {
             match tunnel(each, |inner| construct_each::<S>(body, input, inner))? {
                 Err(ConstructStop::Raised(e)) if !e.is_uncatchable_at_value_position() => {
                     match catch {
-                        Some(handler) => construct_each::<S>(handler, &e.payload(), each),
+                        Some(handler) => construct_handler::<S>(handler, &e.payload(), each),
                         None => Ok(Demand::Continue),
                     }
                 }
-                // jq's `try` catches a `break` as its label's value (`{"__jq":0}`).
-                Err(ConstructStop::Break(_)) => Err(ConstructStop::Bridge),
+                // `B?` and `try B` suppress a `break` with no output (#8514); a `catch` handler
+                // declines so jq's `{"__jq":N}` label value stays the bridge's.
+                Err(ConstructStop::Break(_)) => match catch {
+                    None => Ok(Demand::Continue),
+                    Some(_) => Err(ConstructStop::Bridge),
+                },
                 read => read,
             }
         }
-        Element::Comma(operands) => {
-            // An operand no arm reads over any input is met once the ones before it have run out,
-            // so the comma gives up before running them: `(path(..), (.[0] + 1)) | f` walked every
-            // path before the decline (#8508's review), and the bridge walked them again.
-            if operands.iter().skip(1).any(declines_at_once) {
-                return Err(ConstructStop::Bridge);
+        Element::If(cond, then_branch, else_branch) => {
+            if let Some(verdict) = eval_owned_value_doors::<S>(cond, input) {
+                let branch = if verdict.is_truthy() {
+                    then_branch
+                } else {
+                    else_branch
+                };
+                return construct_each::<S>(branch, input, each);
             }
+            construct_each::<S>(cond, input, &mut |verdict| {
+                let branch = if verdict.is_truthy() {
+                    then_branch
+                } else {
+                    else_branch
+                };
+                construct_each::<S>(branch, input, each)
+            })
+        }
+        Element::As(source, var, body) => construct_each::<S>(source, input, &mut |val| {
+            let marker = LazyMarker::new(&val, Origin::Untracked, None);
+            let substituted = substitute_var_impl(body, var, &val, Some(&marker));
+            construct_each::<S>(&substituted, input, each)
+        }),
+        Element::Comma(operands) => {
+            // An operand no arm reads over any input is met once the ones before it have run out.
+            // Still run earlier operands when a later reachable one declines at once, stopping as
+            // soon as an output does not stop the consumer (`Demand::Continue`), so a raise, a
+            // `break`, or a consumer that stops (`first`, `limit(1; ...)`) before that operand is
+            // answered while `(path(..), (.[0] + 1)) | f` walks at most one path before declining
+            // (#8508, #8514).
+            let has_later_decline = operands
+                .iter()
+                .take_while(|op| !always_leaves(op))
+                .skip(1)
+                .any(declines_at_once);
             for operand in operands {
-                if let Demand::Stop = construct_each::<S>(operand, input, each)? {
+                let demand = if has_later_decline {
+                    construct_each::<S>(operand, input, &mut |value| match each(value)? {
+                        Demand::Stop => Ok(Demand::Stop),
+                        Demand::Continue => Err(ConstructStop::Bridge),
+                    })?
+                } else {
+                    construct_each::<S>(operand, input, each)?
+                };
+                if let Demand::Stop = demand {
                     return Ok(Demand::Stop);
                 }
             }
             Ok(Demand::Continue)
         }
         Element::Empty => Ok(Demand::Continue),
-        // `del(f)` of a `?` path that names nothing hands its input back ([`del_of_no_path`]), so
-        // `del(.[0].a?) | length` reads its rest over the input itself.
+        // `del(f)` of a `?` path (or `.[]`): empties a container on `.[]?`/`.[]`, hands its input
+        // back where `f` names nothing ([`del_of_no_path`]), or carries out an error `f` raises
+        // before its first path (#8468, #8514).
         Element::Del(target) => {
-            if !resolves_no_path::<S>(target, input) {
-                return Err(ConstructStop::Bridge);
+            if let Some(fixed) = fixed_path_del_shape(operand, input) {
+                return each(fixed.to_value(input));
             }
-            each(input.clone())
+            let mut paths = Vec::new();
+            match construct_paths::<S>(target, input, &mut paths, 1) {
+                Ok(()) if paths.is_empty() => each(input.clone()),
+                Err(ConstructStop::Raised(e)) if paths.is_empty() => Err(ConstructStop::Raised(e)),
+                _ => Err(ConstructStop::Bridge),
+            }
+        }
+        Element::Assign(path, value) => construct_assign::<S>(path, value, input, each),
+        Element::Update(path) => {
+            let mut paths = Vec::new();
+            match construct_paths::<S>(path, input, &mut paths, 1) {
+                Ok(()) if paths.is_empty() => each(input.clone()),
+                Err(ConstructStop::Raised(e)) if paths.is_empty() => Err(ConstructStop::Raised(e)),
+                _ => Err(ConstructStop::Bridge),
+            }
         }
         Element::Error(message) => Err(construct_error::<S>(message, input)),
         Element::Label(name, body) => {
@@ -15586,6 +15726,40 @@ fn construct_each<S: EvalSemantics>(
             }
         }
         Element::Break(name) => Err(ConstructStop::Break(name.to_string())),
+        Element::FuncDef(def_expr) => {
+            let Expr::FuncDef {
+                name,
+                params,
+                body,
+                then,
+                bound,
+            } = def_expr
+            else {
+                // patchcov: coverage tolerate-line reason="unreachable: element_shape only wraps Expr::FuncDef in Element::FuncDef"
+                return Err(ConstructStop::Bridge);
+            };
+            let installed = bind_def(name, params, body, then, bound);
+            construct_each::<S>(&installed, input, each)
+        }
+        Element::DefCall(call_expr) => {
+            let Expr::DefCall {
+                def,
+                args,
+                frames,
+                bound,
+            } = call_expr
+            else {
+                // patchcov: coverage tolerate-line reason="unreachable: element_shape only wraps Expr::DefCall in Element::DefCall"
+                return Err(ConstructStop::Bridge);
+            };
+            let Ok(body) = probe_def_call(def, args, *frames, bound) else {
+                return Err(ConstructStop::Bridge);
+            };
+            let Ok(_guard) = enter_def_call(def, *frames, bound) else {
+                return Err(ConstructStop::Bridge);
+            };
+            construct_each::<S>(&body, input, each)
+        }
         Element::Stages(pipe) => {
             let mut stages = Vec::new();
             path_stages(pipe, &mut stages);
@@ -15639,7 +15813,14 @@ fn declines_at_once(operand: &Expr) -> bool {
             | Expr::Try { .. }
             | Expr::Optional(_)
             | Expr::TrackedVar(_)
-            | Expr::Builtin(Builtin::GetPath(_) | Builtin::Path(_)) => false,
+            | Expr::Negate(_)
+            | Expr::Builtin(
+                Builtin::GetPath(_)
+                | Builtin::Path(_)
+                | Builtin::Nan
+                | Builtin::Infinite
+                | Builtin::Length,
+            ) => false,
             other => {
                 let mut stages = Vec::new();
                 path_stages(other, &mut stages);
@@ -15651,6 +15832,107 @@ fn declines_at_once(operand: &Expr) -> bool {
         },
         _ => false,
     }
+}
+
+/// Whether `operand` always leaves [`construct_each`] (via `break` or `error`) before control can
+/// reach a following comma operand (#8514).
+fn always_leaves(operand: &Expr) -> bool {
+    match element_shape(operand) {
+        Element::Break(_) | Element::Error(None) => true,
+        Element::Error(Some(msg)) => matches!(unwrap_paren(msg), Expr::Literal(_)),
+        Element::Comma(ops) => ops.iter().any(always_leaves),
+        _ => false,
+    }
+}
+
+/// `try` handler run over `payload` (#8514): when `payload` is a scalar (never a shared container
+/// tree) and `handler` is self-contained ([`alone_stage`]), run it directly on
+/// [`construct_on_evaluator`] so computed handlers (`"outer:" + .`, `error("h:" + .)`, `if`,
+/// `as $x | ...`) work without re-indexing the outer input.
+fn construct_handler<S: EvalSemantics>(
+    handler: &Expr,
+    payload: &OwnedValue,
+    each: &mut Each<'_>,
+) -> Result<Demand, ConstructStop> {
+    if !matches!(payload, OwnedValue::Array(_) | OwnedValue::Object(_)) && alone_stage(handler) {
+        construct_on_evaluator::<S>(handler, payload, each)
+    } else {
+        construct_each::<S>(handler, payload, each)
+    }
+}
+
+/// `any(gen; cond)` (`is_any = true`) and `all(gen; cond)` (`is_any = false`) over `input`,
+/// short-circuiting as soon as `cond` yields the deciding truth value (#8514).
+fn construct_any_all_cond<S: EvalSemantics>(
+    gen: &Expr,
+    cond: &Expr,
+    is_any: bool,
+    input: &OwnedValue,
+    each: &mut Each<'_>,
+) -> Result<Demand, ConstructStop> {
+    let mut found = false;
+    let eval_cond_alone = alone_stage(cond);
+    construct_each::<S>(gen, input, &mut |item| {
+        let mut check = |verdict: OwnedValue| {
+            if verdict.is_truthy() == is_any {
+                found = true;
+                Ok(Demand::Stop)
+            } else {
+                Ok(Demand::Continue)
+            }
+        };
+        if eval_cond_alone {
+            construct_on_evaluator::<S>(cond, &item, &mut check)?;
+        } else {
+            construct_each::<S>(cond, &item, &mut check)?;
+        }
+        Ok(if found {
+            Demand::Stop
+        } else {
+            Demand::Continue
+        })
+    })?;
+    let answer = if is_any { found } else { !found };
+    each(OwnedValue::Bool(answer))
+}
+
+/// `path = value` for a non-static path whose resolved components are strings or integers (#8514):
+/// evaluates `value` first and applies `setpath` for each resolved path of `path` on a clone of
+/// `input`, sharing unchanged subtrees. Any non-string/non-integer component (slice, float, null,
+/// subarray search) declines to the bridge.
+fn construct_assign<S: EvalSemantics>(
+    path: &Expr,
+    value: &Expr,
+    input: &OwnedValue,
+    each: &mut Each<'_>,
+) -> Result<Demand, ConstructStop> {
+    if !paths_may_resolve(path) {
+        return Err(ConstructStop::Bridge);
+    }
+    construct_each::<S>(value, input, &mut |val| {
+        let mut result = input.clone();
+        stream_paths::<S>(path, input, &mut |path_val| {
+            let OwnedValue::Array(components) = path_val else {
+                // patchcov: coverage tolerate-line reason="unreachable: path_over_owned only yields array paths"
+                return Err(ConstructStop::Bridge);
+            };
+            if !components.iter().all(|c| {
+                matches!(
+                    c,
+                    OwnedValue::String(_)
+                        | OwnedValue::Int(_)
+                        | OwnedValue::NumberLiteral(NumberRepr::Int(_), _)
+                )
+            }) {
+                return Err(ConstructStop::Bridge);
+            }
+            let prev = core::mem::replace(&mut result, OwnedValue::Null);
+            result = set_value_at_path_impl::<S, false>(prev, &components, val.clone())
+                .map_err(ConstructStop::Raised)?;
+            Ok(Demand::Continue)
+        })?;
+        each(result)
+    })
 }
 
 /// `limit(n; f)` as jq 1.7.1 defines it (#8468): `n` is read over the same input, and `f` is run
@@ -15731,10 +16013,24 @@ fn construct_error<S: EvalSemantics>(message: Option<&Expr>, input: &OwnedValue)
         None => input.clone(),
         Some(message) => {
             let mut first = None;
-            if let Err(stop) = construct_each::<S>(message, input, &mut |value| {
+            let mut take_first = |value: OwnedValue| {
                 first = Some(value);
                 Ok(Demand::Stop)
-            }) {
+            };
+            let res = if alone_stage(message)
+                && (!matches!(input, OwnedValue::Array(_) | OwnedValue::Object(_))
+                    || !crate::jq::walk::reads_ambient_value(message))
+            {
+                let eval_input = if crate::jq::walk::reads_ambient_value(message) {
+                    input
+                } else {
+                    NULL_VALUE
+                };
+                construct_on_evaluator::<S>(message, eval_input, &mut take_first)
+            } else {
+                construct_each::<S>(message, input, &mut take_first)
+            };
+            if let Err(stop) = res {
                 return stop;
             }
             match first {
@@ -15787,6 +16083,141 @@ fn stream_stage(stage: &Expr) -> bool {
 /// labels this door matches by name), runs there ([`construct_on_evaluator`]); its input is small
 /// here, a path or a value a door built, and the evaluator's own doors read a large one. Any other
 /// rest is read here, stage by stage.
+/// Whether `expr` references a variable not bound inside `expr` (#8514).
+fn has_free_var(expr: &Expr) -> bool {
+    if !holds_var(expr) {
+        return false;
+    }
+    fn walk_patterns(
+        patterns: &[Pattern],
+        bound: &mut Vec<String>,
+        check_body: impl FnOnce(&mut Vec<String>) -> bool,
+    ) -> bool {
+        if patterns
+            .iter()
+            .any(|p| crate::jq::walk::any_pattern_key(p, &mut |k| walk(k, bound)))
+        {
+            return true;
+        }
+        let start = bound.len();
+        for p in patterns {
+            collect_pattern_var_names(p, bound);
+        }
+        let found = check_body(bound);
+        bound.truncate(start);
+        found
+    }
+    fn walk(expr: &Expr, bound: &mut Vec<String>) -> bool {
+        use crate::jq::walk::{search_subexpr, Visit};
+        search_subexpr(expr, &mut |e| match e {
+            Expr::Var(name) => {
+                if bound.iter().any(|b| b == name) {
+                    Visit::Skip
+                } else {
+                    Visit::Found
+                }
+            }
+            Expr::As { expr, var, body } => {
+                if walk(expr, bound) {
+                    return Visit::Found;
+                }
+                bound.push(var.clone());
+                let found = walk(body, bound);
+                bound.pop();
+                if found {
+                    Visit::Found
+                } else {
+                    Visit::Skip
+                }
+            }
+            Expr::AsPattern {
+                expr,
+                patterns,
+                body,
+            } => {
+                let found = walk(expr, bound) || walk_patterns(patterns, bound, |b| walk(body, b));
+                if found {
+                    Visit::Found
+                } else {
+                    Visit::Skip
+                }
+            }
+            Expr::Reduce {
+                input,
+                patterns,
+                init,
+                update,
+            } => {
+                let found = walk(input, bound)
+                    || walk(init, bound)
+                    || walk_patterns(patterns, bound, |b| walk(update, b));
+                if found {
+                    Visit::Found
+                } else {
+                    Visit::Skip
+                }
+            }
+            Expr::Foreach {
+                input,
+                patterns,
+                init,
+                update,
+                extract,
+            } => {
+                let found = walk(input, bound)
+                    || walk(init, bound)
+                    || walk_patterns(patterns, bound, |b| {
+                        walk(update, b) || extract.as_deref().is_some_and(|ex| walk(ex, b))
+                    });
+                if found {
+                    Visit::Found
+                } else {
+                    Visit::Skip
+                }
+            }
+            _ => Visit::Descend,
+        })
+    }
+    walk(expr, &mut Vec::new())
+}
+
+/// Whether `expr` holds a `break $label` whose `label $label` lies outside `expr` (#8514).
+fn has_free_break(expr: &Expr) -> bool {
+    if !crate::jq::walk::any_subexpr(expr, &mut |e| matches!(e, Expr::Break(_))) {
+        return false;
+    }
+    fn walk(expr: &Expr, labels: &mut Vec<String>) -> bool {
+        use crate::jq::walk::{search_subexpr, Visit};
+        search_subexpr(expr, &mut |e| match e {
+            Expr::Break(name) => {
+                if labels.iter().any(|l| l == name) {
+                    Visit::Skip
+                } else {
+                    Visit::Found
+                }
+            }
+            Expr::Label { name, body } => {
+                labels.push(name.clone());
+                let found = walk(body, labels);
+                labels.pop();
+                if found {
+                    Visit::Found
+                } else {
+                    Visit::Skip
+                }
+            }
+            _ => Visit::Descend,
+        })
+    }
+    walk(expr, &mut Vec::new())
+}
+
+/// Whether `stage` can run on [`construct_on_evaluator`] without side effects or dependence on
+/// outer variables, markers, or `break` labels (#8468, #8514).
+fn alone_stage(stage: &Expr) -> bool {
+    has_no_effect(stage) && !has_free_var(stage) && !holds_marker(stage) && !has_free_break(stage)
+}
+
 fn construct_stages<S: EvalSemantics>(
     stages: &[&Expr],
     input: &OwnedValue,
@@ -15798,26 +16229,28 @@ fn construct_stages<S: EvalSemantics>(
     if rest.is_empty() {
         return construct_each::<S>(head, input, each);
     }
-    let alone = |stage: &&Expr| {
-        has_no_effect(stage)
-            && !holds_var(stage)
-            && !holds_marker(stage)
-            && !crate::jq::walk::any_subexpr(stage, &mut |e| {
-                matches!(e, Expr::Label { .. } | Expr::Break(_))
-            })
-    };
-    if !rest.iter().all(alone) {
+    let alone_len = rest.iter().take_while(|stage| alone_stage(stage)).count();
+    if alone_len == 0 {
         return construct_each::<S>(head, input, &mut |output| {
             construct_stages::<S>(rest, &output, each)
         });
     }
-    let rest: Expr = match rest {
+    let mid: Expr = match &rest[..alone_len] {
         [only] => (*only).clone(),
-        _ => Expr::Pipe(rest.iter().map(|stage| (*stage).clone()).collect()),
+        prefix => Expr::Pipe(prefix.iter().map(|stage| (*stage).clone()).collect()),
     };
-    construct_each::<S>(head, input, &mut |output| {
-        construct_on_evaluator::<S>(&rest, &output, each)
-    })
+    let tail = &rest[alone_len..];
+    if tail.is_empty() {
+        construct_each::<S>(head, input, &mut |output| {
+            construct_on_evaluator::<S>(&mid, &output, each)
+        })
+    } else {
+        construct_each::<S>(head, input, &mut |output| {
+            construct_on_evaluator::<S>(&mid, &output, &mut |mid_out| {
+                construct_stages::<S>(tail, &mid_out, each)
+            })
+        })
+    }
 }
 
 /// `rest` run on [`eval_each_owned`] over `value`, each output handed to `each`, and the run stopped
@@ -16068,6 +16501,32 @@ pub(crate) enum FixedPathDel {
     /// `del(.[]?)` over a value with nothing to iterate, `del(empty)`,
     /// `delpaths([])` and `setpath([]; .)`: the input itself.
     Input,
+    /// `del(.[]?)` and `del(.[])` over a non-empty array: `[]` (#8514).
+    EmptyArray,
+    /// `del(.[]?)` and `del(.[])` over a non-empty object: `{}` (#8514).
+    EmptyObject,
+}
+
+impl FixedPathDel {
+    /// Materialize this fixed delete result by cloning `input` when unchanged.
+    pub(crate) fn to_value(self, input: &OwnedValue) -> OwnedValue {
+        match self {
+            Self::Null => OwnedValue::Null,
+            Self::Input => input.clone(),
+            Self::EmptyArray => OwnedValue::array(),
+            Self::EmptyObject => OwnedValue::object(),
+        }
+    }
+
+    /// Materialize this fixed delete result by moving `input` when unchanged.
+    pub(crate) fn into_value(self, input: OwnedValue) -> OwnedValue {
+        match self {
+            Self::Null => OwnedValue::Null,
+            Self::Input => input,
+            Self::EmptyArray => OwnedValue::array(),
+            Self::EmptyObject => OwnedValue::object(),
+        }
+    }
 }
 
 /// `del(.)`, and `del(.[]?)` over a scalar or an empty container, decided
@@ -16164,13 +16623,25 @@ fn fixed_path_del_shape(expr: &Expr, input: &OwnedValue) -> Option<FixedPathDel>
         Expr::Identity => Some(FixedPathDel::Null),
         Expr::Builtin(Builtin::Empty) => Some(FixedPathDel::Input),
         Expr::Optional(inner) if matches!(unwrap_paren(inner), Expr::Iterate) => {
-            let nothing_to_iterate = match input {
-                OwnedValue::Array(items) => items.is_empty(),
-                OwnedValue::Object(fields) => fields.is_empty(),
-                _ => true,
-            };
-            nothing_to_iterate.then_some(FixedPathDel::Input)
+            Some(match input {
+                OwnedValue::Array(items) if !items.is_empty() => FixedPathDel::EmptyArray,
+                OwnedValue::Object(fields) if !fields.is_empty() => FixedPathDel::EmptyObject,
+                _ => FixedPathDel::Input,
+            })
         }
+        Expr::Iterate => match input {
+            OwnedValue::Array(items) => Some(if items.is_empty() {
+                FixedPathDel::Input
+            } else {
+                FixedPathDel::EmptyArray
+            }),
+            OwnedValue::Object(fields) => Some(if fields.is_empty() {
+                FixedPathDel::Input
+            } else {
+                FixedPathDel::EmptyObject
+            }),
+            _ => None,
+        },
         // #4295: `.k?` over a value `.k` cannot index (`null` indexes to `null`
         // and an object to its member, both a path): the error is swallowed
         // and no path remains.
@@ -18025,13 +18496,9 @@ fn eval_each_owned_past_front_doors_in<S: EvalSemantics>(
     {
         return flow;
     }
-    // #4283: see `eval_generic::eval_on_owned_over`.
+    // #4283, #8514: see `eval_generic::eval_on_owned_over`.
     if let Some(answer) = fixed_path_del::<S>(expr, input) {
-        let value = match answer {
-            FixedPathDel::Null => OwnedValue::Null,
-            FixedPathDel::Input => input.clone(),
-        };
-        return match sink(value) {
+        return match sink(answer.to_value(input)) {
             Demand::Continue => Flow::Exhausted,
             Demand::Stop => Flow::Stopped { pending: None },
         };
@@ -18109,6 +18576,19 @@ fn reindexed_or_shared<S: EvalSemantics>(
     input: &OwnedValue,
     optional: bool,
 ) -> ReindexOutcome {
+    // #8514: as `eval_generic::bridge_ambient_input` (#2173) does for a cursor, an expression that
+    // never reads `.` has no need for `input` to be serialized and re-indexed: a shared DAG or
+    // large container is replaced by `null`. Skip the AST walk for small scalars that already
+    // serialize in a few bytes.
+    let input = if !matches!(
+        input,
+        OwnedValue::Null | OwnedValue::Bool(_) | OwnedValue::Int(_) | OwnedValue::Float(_)
+    ) && !crate::jq::walk::reads_ambient_value(expr)
+    {
+        NULL_VALUE
+    } else {
+        input
+    };
     let mut shared = None;
     let written = {
         let budget = BRIDGE_TEXT_BUDGET_SET.load(core::sync::atomic::Ordering::Relaxed);
@@ -18210,6 +18690,34 @@ fn finish_owned_flow(flow: Flow, inner_escape: Option<Control>) -> Flow {
         Some(control) => Flow::Escaped(control),
         None => flow,
     }
+}
+
+/// Answer `with_entries(f)` over an owned array or object in jq mode without reindexing `input`
+/// (#8514): runs `to_entries` (sharing each value's `Rc`), evaluates `f` on each entry, and folds
+/// the results with `entries_to_object`. Declines scalars so the bridge keeps their errors.
+fn with_entries_owned<S: EvalSemantics>(
+    f: &Expr,
+    input: &OwnedValue,
+    sink: &mut dyn FnMut(OwnedValue) -> Demand,
+) -> Option<Flow> {
+    let Some(OwnedValue::Array(entries)) = owned_to_entries(input) else {
+        return None;
+    };
+    let f = demote_for_reentry(f, &RootWitness::Owned);
+    let mut transformed = Vec::new();
+    for entry in entries {
+        let flow = eval_each_owned::<S>(&f, &entry, false, Reentry::Proven, &mut |out| {
+            transformed.push(out);
+            Demand::Continue
+        });
+        if let Flow::Escaped(control) = flow {
+            return Some(Flow::Escaped(control));
+        }
+    }
+    Some(flow_from_owned_result(
+        entries_to_object::<S, _>(transformed).map(OwnedValue::Object),
+        sink,
+    ))
 }
 
 /// Answer `join(sep)` over an owned value in jq mode without reindexing (#8392), matching
@@ -18533,6 +19041,7 @@ fn eval_owned_direct_builtin_inner<S: EvalSemantics>(
             Builtin::Join(sep) => Some(join_owned::<S>(sep, input, reentry, sink)),
             Builtin::Implode => Some(flow_from_owned_result(implode_owned(input), sink)),
             Builtin::Transpose => Some(flow_from_owned_result(transpose_owned::<S>(input), sink)),
+            Builtin::WithEntries(f) => with_entries_owned::<S>(f, input, sink),
             Builtin::Utf8ByteLength if !matches!(input, OwnedValue::String(_)) => Some(
                 Flow::Escaped(Control::Error(EvalError::no_utf8_byte_length(input))),
             ),
@@ -96479,12 +96988,9 @@ fn eval_owned_input<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             None => owned_vec_to_result(values),
         };
     }
-    // #4283: see `eval_generic::eval_on_owned_over`.
+    // #4283, #8514: see `eval_generic::eval_on_owned_over`.
     if let Some(answer) = fixed_path_del::<S>(expr, input) {
-        return QueryResult::Owned(match answer {
-            FixedPathDel::Null => OwnedValue::Null,
-            FixedPathDel::Input => input.clone(),
-        });
+        return QueryResult::Owned(answer.to_value(input));
     }
     // #5549: see `eval_generic::eval_on_owned_over`. The state is copied only for a `del` or
     // `delpaths` the step can answer, and the copy shares `input`'s storage until the delete writes.
@@ -126875,9 +127381,16 @@ mod tests {
             run(r#"[range(40)] as $a | [range(40) as $i | $a | getpath([$i, "x"])?] | length"#);
         assert_eq!(answer, "0");
         assert!(reindexes < 10, "{reindexes} re-indexes");
-        // A handler the tree cannot answer declines to the bridge, once per read.
+        // #8514: a self-contained handler (`tostring`) over the scalar error payload is also
+        // answered in place with no re-index.
         let (answer, reindexes) = run(
             r#"[range(40)] as $a | [range(40) as $i | $a | try getpath([$i, "x"]) catch tostring] | length"#,
+        );
+        assert_eq!(answer, "40");
+        assert!(reindexes < 10, "{reindexes} re-indexes");
+        // A non-array path declines to the bridge, once per read, proving the counter is live.
+        let (answer, reindexes) = run(
+            r#"[range(40)] as $a | [range(40) as $i | $a | try getpath("x") catch tostring] | length"#,
         );
         assert_eq!(answer, "40");
         assert!(
@@ -141673,12 +142186,19 @@ mod tests {
             for (src, arm) in accepted {
                 let expr = parse(src).unwrap();
                 let fast = fixed_path_del::<JqSemantics>(&expr, value);
-                if arm == FixedPathDel::Input && iterable {
-                    assert_eq!(fast, None, "{src} on {value:?}");
-                    continue;
+                let expected_arm = if arm == FixedPathDel::Input && iterable {
+                    match value {
+                        OwnedValue::Array(_) => FixedPathDel::EmptyArray,
+                        OwnedValue::Object(_) => FixedPathDel::EmptyObject,
+                        _ => unreachable!(),
+                    }
+                } else {
+                    arm
+                };
+                assert_eq!(fast, Some(expected_arm), "jq mode: {src:?} on {value:?}");
+                if expected_arm == arm {
+                    answered[usize::from(arm == FixedPathDel::Input)] += 1;
                 }
-                assert_eq!(fast, Some(arm), "jq mode: {src:?} on {value:?}");
-                answered[usize::from(arm == FixedPathDel::Input)] += 1;
                 // Compared as printed: the bridge reparses a computed `Int` as
                 // a literal of the same spelling, which this route keeps
                 // computed, as jq does.
@@ -141686,10 +142206,7 @@ mod tests {
                     &expr, value, false,
                 ));
                 let bridge: Vec<String> = bridge.iter().map(OwnedValue::to_json).collect();
-                let expected = match arm {
-                    FixedPathDel::Null => "null".to_string(),
-                    FixedPathDel::Input => value.to_json(),
-                };
+                let expected = expected_arm.to_value(value).to_json();
                 assert_eq!(
                     (vec![expected], "ok"),
                     (bridge, ended.as_str()),
@@ -165280,7 +165797,6 @@ mod tests {
         ];
         values.extend(pure_value_matrix());
         for src in [
-            "length",
             ".[0] + 1",
             ".a | length",
             ".a.b | tostring",
@@ -165316,12 +165832,146 @@ mod tests {
             "[path(.[0].a)] | length",
             "first(path(..))",
             "(1, length)",
+            "length",
+            "nan",
+            "infinite",
+            "-nan",
+            "-infinite",
         ] {
             assert!(
                 !declines_at_once(&parse(src).unwrap()),
                 "{src} should not be claimed"
             );
         }
+    }
+
+    /// #8514: `has_free_var`, `has_free_break`, `always_leaves`, `FixedPathDel` for `.[]`, and
+    /// `with_entries_owned` scalar decline all agree on their edge cases.
+    #[test]
+    fn stream_door_helpers_cover_bindings_breaks_and_declines_8514() {
+        // `has_free_var`: bound variables across `as`, `as` patterns (with computed keys),
+        // `reduce`, and `foreach` (with and without extract), vs genuinely free variables.
+        for bound in [
+            "length",
+            ". as $x | $x + 1",
+            "[1, 2] as [$a, $b] | $a + $b",
+            "{\"k\": 1} as {(\"k\"): $v} | $v",
+            "reduce (1, 2) as $x (0; . + $x)",
+            "foreach (1, 2) as $x (0; . + $x)",
+            "foreach (1, 2) as $x (0; . + $x; . + $x)",
+        ] {
+            assert!(
+                !has_free_var(&parse(bound).unwrap()),
+                "{bound} should have no free var"
+            );
+        }
+        for free in [
+            "$x",
+            "$x as $y | $y",
+            "1 as $y | $x",
+            "$x as [$y] | $y",
+            "{\"k\": 1} as {($k): $v} | $v",
+            "[1] as [$y] | $x",
+            "reduce $x as $y (0; . + $y)",
+            "reduce (1, 2) as $y ($x; . + $y)",
+            "reduce (1, 2) as {($k): $v} (0; . + $v)",
+            "reduce (1, 2) as $y (0; . + $x)",
+            "foreach $x as $y (0; . + $y)",
+            "foreach (1, 2) as $y ($x; . + $y)",
+            "foreach (1, 2) as {($k): $v} (0; . + $v)",
+            "foreach (1, 2) as $y (0; . + $x)",
+            "foreach (1, 2) as $y (0; . + $y; $x)",
+        ] {
+            assert!(
+                has_free_var(&parse(free).unwrap()),
+                "{free} should have a free var"
+            );
+        }
+
+        // `has_free_break`: bound vs free `break $label`.
+        for closed in [
+            "length",
+            "label $a | 1, break $a",
+            "label $a | label $b | break $a",
+        ] {
+            assert!(
+                !has_free_break(&parse(closed).unwrap()),
+                "{closed} should have no free break"
+            );
+        }
+        for open in ["break $a", "label $b | break $a"] {
+            assert!(
+                has_free_break(&parse(open).unwrap()),
+                "{open} should have a free break"
+            );
+        }
+
+        // `always_leaves`: unconditional exits vs fall-throughs.
+        assert!(always_leaves(&parse("break $a").unwrap()));
+        assert!(always_leaves(&parse("error").unwrap()));
+        assert!(always_leaves(&parse("error(\"x\")").unwrap()));
+        assert!(always_leaves(&parse("1, break $a").unwrap()));
+        assert!(!always_leaves(&parse("1, 2").unwrap()));
+        assert!(!always_leaves(&parse("error(empty)").unwrap()));
+
+        // `FixedPathDel` on `del(.[])`: empty/non-empty arrays & objects, scalar decline, and
+        // `into_value`.
+        let del_iter = parse("del(.[])").unwrap();
+        assert_eq!(
+            fixed_path_del::<JqSemantics>(&del_iter, &OwnedValue::array()),
+            Some(FixedPathDel::Input)
+        );
+        assert_eq!(
+            fixed_path_del::<JqSemantics>(&del_iter, &OwnedValue::object()),
+            Some(FixedPathDel::Input)
+        );
+        let non_empty_arr = OwnedValue::array_from(vec![OwnedValue::Int(1)]);
+        let non_empty_obj = OwnedValue::object_from([("a".to_string(), OwnedValue::Int(1))]);
+        assert_eq!(
+            fixed_path_del::<JqSemantics>(&del_iter, &non_empty_arr),
+            Some(FixedPathDel::EmptyArray)
+        );
+        assert_eq!(
+            fixed_path_del::<JqSemantics>(&del_iter, &non_empty_obj),
+            Some(FixedPathDel::EmptyObject)
+        );
+        assert_eq!(
+            FixedPathDel::EmptyArray.into_value(non_empty_arr.clone()),
+            OwnedValue::array()
+        );
+        assert_eq!(
+            FixedPathDel::EmptyObject.into_value(non_empty_obj.clone()),
+            OwnedValue::object()
+        );
+        assert_eq!(
+            FixedPathDel::Null.into_value(non_empty_arr.clone()),
+            OwnedValue::Null
+        );
+        assert_eq!(
+            FixedPathDel::Input.into_value(non_empty_arr.clone()),
+            non_empty_arr
+        );
+        assert_eq!(
+            fixed_path_del::<JqSemantics>(&del_iter, &OwnedValue::Int(1)),
+            None
+        );
+
+        // `with_entries_owned` declines scalars cleanly.
+        assert!(with_entries_owned::<JqSemantics>(
+            &Expr::Identity,
+            &OwnedValue::Int(5),
+            &mut |_| Demand::Continue
+        )
+        .is_none());
+
+        // `construct_assign` declines unresolvable path expressions (e.g. `input`).
+        let assign_input = parse("(.[] | input) = 9").unwrap();
+        assert!(matches!(
+            construct_each::<JqSemantics>(&assign_input, &non_empty_arr, &mut |_| Ok(
+                Demand::Continue
+            )),
+            Err(ConstructStop::Bridge)
+        ));
     }
 
     /// #6620: [`eval_owned_container_key_door`] answers what the reindex bridge answers for `keys` and
@@ -166045,6 +166695,9 @@ mod tests {
             // #8468: a `try` whose body raises and whose handler the construct door reads.
             ("try error(\"x\") catch empty", 0),
             ("1, empty", 1),
+            // #8514: `if` and `//` whose branches/operands the stream door reads.
+            ("if length == 1 then .[0] else empty end", 1),
+            ("(.[0], .[1]) // empty", 1),
         ] {
             let got = run(src, &deep).unwrap_or_else(|| panic!("{src} took the bridge"));
             assert_eq!(got.len(), outputs, "{src}");
@@ -166053,9 +166706,8 @@ mod tests {
         // is computed still go to the bridge, which answers them as before.
         for src in [
             "if (length, 2) == 1 then . else empty end",
-            "if length == 1 then .[0] else empty end",
+            "if length == 1 then (.[0] + 1) else empty end",
             "error(.)?",
-            "(.[0], .[1]) // empty",
         ] {
             assert!(run(src, &deep).is_none(), "{src} should decline");
         }

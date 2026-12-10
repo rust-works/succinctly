@@ -7565,10 +7565,7 @@ fn eval_on_owned_over<S: EvalSemantics, V: DocumentValue>(
     // `eval_owned_reindex_free` below does). The shape is checked first, so
     // other stages skip that thread-local read.
     if let Some(answer) = crate::jq::eval::fixed_path_del::<S>(expr, &owned) {
-        return GenericResult::Owned(match answer {
-            crate::jq::eval::FixedPathDel::Null => OwnedValue::Null,
-            crate::jq::eval::FixedPathDel::Input => owned,
-        });
+        return GenericResult::Owned(answer.into_value(owned));
     }
 
     // #2889: `add`/`min`/`max` relocate one of their inputs rather than
@@ -74099,10 +74096,11 @@ mod tests {
         // The reindex count shows the bridge answered the loop's condition.
         for (query, want, bridged) in [
             (r#"null | until(has("a"); {a: 1}) | .a"#, vec!["1"], false),
+            // #8514: `any(gen; cond)` now answers over the owned tree without re-indexing per round.
             (
                 "{i:0, d:.} | until(any(.i; . >= 50); .i += 1) | .i",
                 vec!["50"],
-                true,
+                false,
             ),
             ("[] | until(has(1 - 1); . + [1]) | length", vec!["1"], false),
             (
