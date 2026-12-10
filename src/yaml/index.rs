@@ -19,11 +19,10 @@ use crate::util::broadword::select_in_word;
 use super::advance_positions::{build_cumulative_rank, OpenPositions};
 use super::end_positions::EndPositions;
 use super::error::YamlError;
-use super::parser::EmptyDocument;
 use super::light::YamlCursor;
 use super::parser::{
     build_semi_index, build_semi_index_json_strict, build_semi_index_yq,
-    build_semi_index_yq_no_head, NodeComments, SemiIndex,
+    build_semi_index_yq_no_head, EmptyDocument, NodeComments, SemiIndex,
 };
 use super::starts_seq_entry;
 
