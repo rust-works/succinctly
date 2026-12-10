@@ -332,7 +332,7 @@ pub fn find_block_scalar_end(input: &[u8], start: usize, min_indent: usize) -> O
 ///
 /// [`parse_anchor_name`] keeps a `:` that no blank follows, and so does a declaration (`&a:b`), so
 /// the longer name stands where `is_anchor` knows it. A `::` stays in the name too: yq refuses
-/// `[*x::2]`, and cutting there would read it.
+/// `[*x::2]`, and cutting there would read it. So does a leading `:`, which would leave no name.
 #[inline]
 pub fn parse_flow_alias_name(
     input: &[u8],
@@ -344,7 +344,9 @@ pub fn parse_flow_alias_name(
         return end;
     };
     match name.iter().position(|&b| b == b':') {
-        Some(colon) if name.get(colon + 1) != Some(&b':') && !is_anchor(name) => start + colon,
+        Some(colon) if colon > 0 && name.get(colon + 1) != Some(&b':') && !is_anchor(name) => {
+            start + colon
+        }
         _ => end,
     }
 }

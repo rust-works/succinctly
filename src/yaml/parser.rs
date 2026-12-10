@@ -10017,7 +10017,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             // Offset of the `*`, so the error points at the alias itself.
             let alias_start = self.pos;
             self.advance();
-            let name = self.parse_anchor_name()?;
+            let name = self.take_name(self.alias_name_end(self.pos))?;
             return Err(YamlError::PropertyOnAlias {
                 offset: alias_start,
                 name,

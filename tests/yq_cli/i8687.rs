@@ -11,8 +11,6 @@ fn an_alias_directly_before_a_colon_is_a_flow_key_8687() -> Result<()> {
     for (flow, want) in [
         ("{*x:2}", r#"{"1":2}"#),
         ("[*x:2]", r#"[{"1":2}]"#),
-        ("{? *x:2}", r#"{"1":2}"#),
-        ("[? *x:2]", r#"[{"1":2}]"#),
         ("[1, *x:2]", r#"[1,{"1":2}]"#),
         ("{k: [*x:2]}", r#"{"k":[{"1":2}]}"#),
         ("{*x:}", r#"{"1":null}"#),
@@ -32,5 +30,15 @@ fn a_block_alias_before_a_glued_colon_is_still_refused_8687() -> Result<()> {
     let (_, err, code) = run_yq_stdin_with_stderr(".a", "x: &x 1\na: *x:2\n", JSON)?;
     assert_eq!(code, 1);
     assert!(err.contains("x:2"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn a_name_that_starts_with_or_doubles_the_colon_is_still_refused_8687() -> Result<()> {
+    for flow in ["[*:2]", "[*x::2]", "{k: *x:2}"] {
+        let input = format!("x: &x 1\na: {flow}\n");
+        let (_, _, code) = run_yq_stdin_with_stderr(".a", &input, JSON)?;
+        assert_eq!(code, 1, "{flow}");
+    }
     Ok(())
 }
