@@ -107728,14 +107728,64 @@ fn highest_plain_index(keys: &[&OwnedValue]) -> Option<usize> {
     Some(highest)
 }
 
-/// Most deletions [`yq_delete_index_sequence`] replays one by one before it takes the set-deletion
-/// instead: elements times indices, a bound on the replay's memmoves. Past it, or past
-/// [`YQ_DELETE_REPLAY_LEN_LIMIT`], a repeated index is deleted once, which differs from yq.
-const YQ_DELETE_REPLAY_WORK_LIMIT: usize = 1 << 27;
-
 /// The longest array [`yq_delete_index_sequence`] replays a repeat on: the replay holds two
-/// `usize` per element (16 bytes), so this is 64 MiB of index vectors at most.
+/// `usize` per element (16 bytes), so this is 64 MiB of index vectors at most. Past it, a repeated
+/// index is deleted once, which differs from yq.
 const YQ_DELETE_REPLAY_LEN_LIMIT: usize = 1 << 22;
+
+/// Replay `nodes` (the elements a `del()` named, in evaluation order) from the back, each by the key
+/// it holds *then* (#4749), and leave in `keep` the elements that survive.
+///
+/// The elements still in the array are a Fenwick tree of 0/1 flags, so the key of a live element
+/// (how many live elements precede it) and the live element that holds a key are each one
+/// `O(log len)` walk: the replay is `O((len + nodes) log len)` where removing from a sorted vector
+/// per deletion cost `O(len)` a time, a quadratic memmove that a bound on `nodes * len` had to
+/// refuse past 2^27 (#8632: about 6,700 mentions of one slot over 20,000 elements).
+fn replay_repeated_deletions(nodes: &[usize], keep: &mut [bool]) {
+    let len = keep.len();
+    // `tree[i]` (1-based) sums the flags of the `i & -i` elements ending at element `i - 1`; every
+    // element starts alive.
+    let mut tree: Vec<usize> = (0..=len).map(|i| i & i.wrapping_neg()).collect();
+    let top = if len == 0 { 0 } else { 1usize << len.ilog2() };
+    let mut alive = len;
+    keep.fill(true);
+    // The key each deleted element held when it went.
+    let mut stale = vec![usize::MAX; len];
+    for &node in nodes.iter().rev() {
+        let key = if keep[node] {
+            // Live elements before `node`.
+            let (mut sum, mut i) = (0usize, node);
+            while i > 0 {
+                sum += tree[i];
+                i &= i - 1;
+            }
+            sum
+        } else {
+            stale[node]
+        };
+        if key >= alive {
+            continue;
+        }
+        // The element that holds `key` now: the largest prefix that sums to at most `key` ends just
+        // before it.
+        let (mut at, mut rest, mut step) = (0usize, key, top);
+        while step > 0 {
+            if at + step <= len && tree[at + step] <= rest {
+                at += step;
+                rest -= tree[at];
+            }
+            step >>= 1;
+        }
+        keep[at] = false;
+        stale[at] = key;
+        alive -= 1;
+        let mut i = at + 1;
+        while i <= len {
+            tree[i] -= 1;
+            i += i & i.wrapping_neg();
+        }
+    }
+}
 
 /// yq's `del()` of several plain indices of one array, as `deleteChildOperator` runs it (#4749).
 ///
@@ -107776,25 +107826,8 @@ fn yq_delete_index_sequence(
         repeated |= !keep[node];
         keep[node] = false;
     }
-    if repeated
-        && len <= YQ_DELETE_REPLAY_LEN_LIMIT
-        && nodes.len().saturating_mul(len) <= YQ_DELETE_REPLAY_WORK_LIMIT
-    {
-        // The ids of the elements still in the array, ascending, and the key each deleted one
-        // held when it went.
-        let mut alive: Vec<usize> = (0..len).collect();
-        let mut stale = vec![usize::MAX; len];
-        for &node in nodes.iter().rev() {
-            let key = alive.binary_search(&node).unwrap_or_else(|_| stale[node]);
-            if key < alive.len() {
-                let gone = alive.remove(key);
-                stale[gone] = key;
-            }
-        }
-        keep.fill(false);
-        for &id in &alive {
-            keep[id] = true;
-        }
+    if repeated && len <= YQ_DELETE_REPLAY_LEN_LIMIT {
+        replay_repeated_deletions(&nodes, &mut keep);
     }
     let mut position = 0usize;
     arr.retain(|_| {
@@ -176364,17 +176397,65 @@ mod tests {
         yq_delete_index_sequence(&mut arr.make_vec(), &[0, i64::MAX]).expect_err("absurd index");
     }
 
+    /// The replay as it was before #8632: a sorted vector of the live elements, one `remove` per
+    /// deletion.
+    fn naive_replay(len: usize, nodes: &[usize]) -> Vec<bool> {
+        let mut alive: Vec<usize> = (0..len).collect();
+        let mut stale = vec![usize::MAX; len];
+        for &node in nodes.iter().rev() {
+            let key = alive.binary_search(&node).unwrap_or_else(|_| stale[node]);
+            if key < alive.len() {
+                let gone = alive.remove(key);
+                stale[gone] = key;
+            }
+        }
+        let mut keep = vec![false; len];
+        for &id in &alive {
+            keep[id] = true;
+        }
+        keep
+    }
+
     #[test]
-    fn test_yq_delete_index_sequence_past_the_replay_bound_deletes_the_set_4749() {
-        // 7,000 steps over 20,000 elements is past `YQ_DELETE_REPLAY_WORK_LIMIT`, so the repeat
-        // is deleted once rather than replayed: bounded work instead of a quadratic memmove.
+    fn test_replay_repeated_deletions_agrees_with_the_sorted_vector_replay_8632() {
+        // A small deterministic generator: every length from 0 to 40, with mention lists that
+        // repeat slots often and reach past the end.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |bound: usize| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) as usize) % bound
+        };
+        for len in 0..=40usize {
+            for _ in 0..60 {
+                let count = 1 + next(30);
+                let nodes: Vec<usize> = (0..count).map(|_| next(len.max(1))).collect();
+                let mut keep = vec![true; len];
+                if len > 0 {
+                    replay_repeated_deletions(&nodes, &mut keep);
+                    assert_eq!(
+                        keep,
+                        naive_replay(len, &nodes),
+                        "len {len}, nodes {nodes:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_yq_delete_index_sequence_replays_thousands_of_repeats_8632() {
+        // 7,000 mentions of slot 0 and one of slot 1 over 20,000 elements: the first replay
+        // bound refused this (7,000 x 20,000 is past 2^27) and deleted the set, `.[0]` and `.[1]`.
+        // yq deletes last mention first at each node's key: slot 1, then 7,000 times whatever
+        // holds key 0, so the first 7,001 elements go.
         let mut steps: Vec<i64> = vec![0; 7_000];
         steps.push(1);
-        assert!(steps.len() * 20_000 > YQ_DELETE_REPLAY_WORK_LIMIT);
         let mut arr = crate::jq::ArrayVec::from(ints(0..20_000));
-        yq_delete_index_sequence(&mut arr.make_vec(), &steps).expect("set deletion");
-        assert_eq!(arr.len(), 19_998);
-        assert_eq!(arr[0], OwnedValue::Int(2));
+        yq_delete_index_sequence(&mut arr.make_vec(), &steps).expect("replay");
+        assert_eq!(arr.len(), 20_000 - 7_001);
+        assert_eq!(arr[0], OwnedValue::Int(7_001));
     }
 
     // #694: `collect_owned()`/`eval_owned_multi` silently dropped a
