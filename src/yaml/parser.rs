@@ -8655,15 +8655,6 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// Stops at `:`, `,`, `}`, `]`, or whitespace before those.
     /// Handles multiline keys (continues across newlines with proper indentation).
     fn parse_flow_unquoted_key(&mut self) -> Result<usize, YamlError> {
-        // #224 (was #369's reject-only gate): consume a tag at the start of a
-        // flow key. `parse_flow_key` is the only caller, from two call sites
-        // (the flow-mapping key and, since #409, the flow-sequence
-        // implicit-entry key); it already loops over `&`/`!` and lands here
-        // with `pos` at the key's first byte, so this is a no-op re-check in
-        // practice — kept so this function stays self-sufficient the way
-        // `parse_flow_scalar` and `parse_explicit_flow_unquoted_key` are.
-        self.record_flow_tag()?;
-
         let start = self.pos;
         if self.yq_mode {
             self.reject_unstartable_flow_plain_at(self.pos)?;
@@ -8780,19 +8771,6 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
 
     /// Parse a scalar value in flow context (string or unquoted).
     fn parse_flow_scalar(&mut self) -> Result<usize, YamlError> {
-        // #224 (was #369's reject-only gate): consume a tag at the start of a
-        // flow node, the way block context does. Without this the `_` arm
-        // below reads `!!str x` as plain scalar *content*, yielding the
-        // string "!!str x" instead of resolving the tag. `pos` is at a node
-        // start here — anchors, aliases and nested containers are all
-        // dispatched by the caller before this point, though not on every
-        // path (some callers, like the flow-sequence `[k: v]` shorthand's
-        // value, don't strip an anchor first) — so this stays self-sufficient
-        // rather than assuming the caller always did it, the same reason
-        // `record_key_tag` exists alongside `parse_node_properties`. A `!`
-        // inside content is never seen by this check.
-        self.record_flow_tag()?;
-
         let end = match self.peek() {
             Some(b'"') => {
                 self.parse_double_quoted()?;
@@ -9086,12 +9064,6 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// #402; `test_yaml_flow_explicit_key_colon_before_a_flow_indicator_is_content` is
     /// the only guard, since FRK4 is a parses-only corpus case.
     fn parse_explicit_flow_unquoted_key(&mut self) -> Result<usize, YamlError> {
-        // #224 (was #369's reject-only gate): the `? key : value` form in flow
-        // context is a fourth way to reach a plain scalar at node start. The
-        // callers of `parse_explicit_flow_key_node` have consumed the key's
-        // properties (#8666), so this is a re-check, as in `parse_flow_unquoted_key`.
-        self.record_flow_tag()?;
-
         let start = self.pos;
         if self.yq_mode {
             self.reject_unstartable_flow_plain_at(self.pos)?;
@@ -10257,25 +10229,6 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             if self.peek() == Some(b'-') && Self::is_ws_break_or_eoi(self.peek_at(1)) {
                 self.reject_misplaced_sequence_indicator()?;
             }
-        }
-        Ok(())
-    }
-
-    /// Consume a leading `!tag` when the enclosing node's BP is already open
-    /// (`bp_pos - 1`), recording it and skipping flow whitespace after. The
-    /// flow-context, value-or-key-agnostic twin of [`Self::record_key_tag`],
-    /// shared by [`Self::parse_flow_unquoted_key`], [`Self::parse_flow_scalar`],
-    /// and [`Self::parse_explicit_flow_unquoted_key`] — each of those
-    /// independently re-checks at its own entry so property consumption never
-    /// leaves a stale check behind, the same reason `check_unsupported` used
-    /// to be called at all three (#369).
-    fn record_flow_tag(&mut self) -> Result<(), YamlError> {
-        if self.peek() == Some(b'!') {
-            let start = self.pos;
-            let tag = self.parse_tag()?;
-            self.tags.insert(self.bp_pos - 1, tag);
-            self.note_property_start(self.bp_pos - 1, start);
-            self.skip_flow_whitespace();
         }
         Ok(())
     }
