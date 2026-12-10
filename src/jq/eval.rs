@@ -45190,12 +45190,9 @@ pub(crate) fn is_yq_scalar_slice_assign_path(path_expr: &Expr) -> bool {
 /// but not including, the trailing slice) to delete instead, when this rule
 /// applies — `None` when it doesn't: a bare slice (`del(.[0:1])`, handled
 /// separately by `builtin_del`'s own bare-root no-op gate, untouched by
-/// this), no trailing slice at all, or the prefix doesn't navigate to
-/// anything (a missing field/out-of-range index — `{"b":1} | del(.a[0:2])`
-/// stays a no-op, matching real yq, since `navigate_read_only` already
-/// returns `None` for an absent step and this function defers to
-/// `delete_at_path`'s own already-correct del()-through-absent handling
-/// rather than duplicating it here).
+/// this), or no trailing slice at all. A prefix the document does not hold is
+/// dropped like any other (#8471): `{"b":1} | del(.a[0:2])` stays a no-op
+/// because deleting a field that is not there does nothing.
 ///
 /// #1162 removed the earlier `is_yq_slice_empty_container_scalar` type gate
 /// here entirely: live-verifying every `OwnedValue` shape (scalar, array,
@@ -45265,9 +45262,8 @@ enum YqDelSliceOutcome {
 ///   `del(.a[1:3][0:2][0:1])`) and the residual prefix before that run is
 ///   itself slice-free and non-empty: [`YqDelSliceOutcome::DropParent`],
 ///   same target a single trailing slice already resolves to (#1162) --
-///   whatever the residual prefix navigates to (a `navigate_read_only`
-///   *existence* check only, not a type check, per #1162) is what gets
-///   dropped.
+///   whatever the residual prefix navigates to is what gets dropped, with
+///   no type check on it (#1162).
 /// - the residual prefix before the trailing run is empty (no leading
 ///   `Field`/`Index` at all, e.g. `del(.[1:3][0:1])` on the root value
 ///   itself) or itself contains another slice elsewhere
@@ -45277,11 +45273,10 @@ enum YqDelSliceOutcome {
 ///   `true` and the prefix is empty, the one case where an empty residual
 ///   prefix means "drop this element" instead (see the parameter's own doc
 ///   below).
-/// - the residual prefix is syntactically clean but doesn't actually exist
-///   in `root` (a missing field/out-of-range index):
-///   [`YqDelSliceOutcome::NotApplicable`], deferring to `delete_at_path`'s
-///   own already-correct del()-through-absent handling rather than
-///   duplicating it here.
+/// - a residual prefix of fields and indices is dropped whether or not `root`
+///   holds it (#8471): `del(.a[3][1:])` is `del(.a[3])`.
+/// - wherever the answer is a no-op, a walk that reaches past the end of a
+///   sequence ahead of the first slice still pads it ([`yq_del_pad_only`]).
 /// - no `Expr::Slice` anywhere in the path at all:
 ///   [`YqDelSliceOutcome::NotApplicable`] (an ordinary path, not this
 ///   rule's concern).
@@ -45351,7 +45346,7 @@ fn yq_del_slice_outcome(
         if let Some(e) = yq_del_walk_error(root, &steps) {
             return YqDelSliceOutcome::Error(e);
         }
-        return YqDelSliceOutcome::Noop;
+        return yq_del_pad_only(root, &steps);
     }
     let prefix = &steps[..cut];
     if prefix.iter().any(|s| s.component.is_slice()) {
@@ -45361,7 +45356,7 @@ fn yq_del_slice_outcome(
         // raises on the way there (`del(.a[0:2][].x[0:1])` over `a: [[1]]` fails on `.x`, #4542).
         return match yq_del_walk_error(root, &steps) {
             Some(e) => YqDelSliceOutcome::Error(e),
-            None => YqDelSliceOutcome::Noop,
+            None => yq_del_pad_only(root, &steps),
         };
     }
     if prefix.is_empty() {
@@ -45376,26 +45371,70 @@ fn yq_del_slice_outcome(
             YqDelSliceOutcome::Noop
         };
     }
-    // Existence only, not type — #1162 confirmed live that real yq's rule
-    // applies uniformly to every target type once the target actually
-    // exists; `navigate_read_only` returning `None` (missing field/index)
-    // is the only remaining reason to defer to `delete_at_path`'s own
-    // absent-path handling instead.
-    let prefix_components: Vec<Expr> = prefix.iter().map(|s| s.component.clone()).collect();
-    if !navigate_read_only(root, &prefix_components) {
+    // yq's `del(P[S:E])` is `del(P)` for every type of target (#1162), and whether or not `P` is
+    // there (#8471): its walk past the end of a sequence pads it and then deletes that slot. A
+    // prefix with anything but fields and indices (`.a[]`) is not one target, so it walks as
+    // written.
+    if !prefix
+        .iter()
+        .all(|s| matches!(s.component, Expr::Field(_) | Expr::Index { .. }))
+    {
         return YqDelSliceOutcome::NotApplicable;
     }
-    let wrap = |s: &DeleteStep| {
-        if s.optional {
-            Expr::Optional(Box::new(s.component.clone()))
-        } else {
-            s.component.clone()
-        }
-    };
     YqDelSliceOutcome::DropParent(match prefix {
-        [one] => wrap(one),
-        many => Expr::Pipe(many.iter().map(wrap).collect()),
+        [one] => delete_step_expr(one),
+        many => Expr::Pipe(many.iter().map(delete_step_expr).collect()),
     })
+}
+
+/// A [`DeleteStep`] spelled back as the path component it came from.
+fn delete_step_expr(step: &DeleteStep) -> Expr {
+    if step.optional {
+        Expr::Optional(Box::new(step.component.clone()))
+    } else {
+        step.component.clone()
+    }
+}
+
+/// The outcome for a path yq deletes nothing at, which its walk still pads (#8471): where the
+/// fields and indices ahead of the first slice index past the end of a sequence, or index a
+/// `null`, yq extends it with `null` up to that index. Spelled as a delete of a field below those
+/// steps, which pads the same way and finds nothing to remove there.
+fn yq_del_pad_only(root: &OwnedValue, steps: &[DeleteStep]) -> YqDelSliceOutcome {
+    let Some(first_slice) = steps.iter().position(|s| s.component.is_slice()) else {
+        return YqDelSliceOutcome::Noop;
+    };
+    let head = &steps[..first_slice];
+    if !yq_del_walk_pads(root, head) {
+        return YqDelSliceOutcome::Noop;
+    }
+    let mut path: Vec<Expr> = head.iter().map(delete_step_expr).collect();
+    path.push(Expr::Field(String::new()));
+    YqDelSliceOutcome::DropParent(Expr::Pipe(path.into()))
+}
+
+/// Whether following `steps` from `root` extends a sequence: the first index past its end, or on a
+/// `null`, with every step before it a node the document holds. Only there is everything below the
+/// pad a `null`, which is what lets [`yq_del_pad_only`] delete a field there safely.
+fn yq_del_walk_pads(root: &OwnedValue, steps: &[DeleteStep]) -> bool {
+    let mut current = root;
+    for step in steps {
+        current = match (&step.component, current) {
+            (Expr::Field(name), OwnedValue::Object(map)) => match map.get(name) {
+                Some(next) => next,
+                None => return false,
+            },
+            (Expr::Index { idx, .. }, OwnedValue::Array(arr)) => {
+                match resolve_read_index(&OwnedValue::Int(*idx), arr.len()) {
+                    Some(slot) => &arr[slot],
+                    None => return *idx >= 0,
+                }
+            }
+            (Expr::Index { idx, .. }, OwnedValue::Null) => return *idx >= 0,
+            _ => return false,
+        };
+    }
+    false
 }
 
 /// Whether `yq_del_slice_outcome`'s "trailing slice-run followed by more
@@ -45510,7 +45549,7 @@ fn yq_del_walk_error(current: &OwnedValue, steps: &[DeleteStep]) -> Option<EvalE
     }
 }
 
-/// Read-only navigation used by [`yq_del_slice_outcome`]'s prefix peek: does
+/// Read-only navigation for an update that skips absent paths: does
 /// every step of `steps` resolve, through `root`, to an existing value?
 /// Unlike [`set_path_steps`], never autovivifies (a peek must not create
 /// structure the caller's own real walker would otherwise leave untouched).
@@ -45521,8 +45560,8 @@ fn yq_del_walk_error(current: &OwnedValue, steps: &[DeleteStep]) -> Option<EvalE
 /// apart from a merely-absent step (autovivifies and keeps going) for its
 /// own pre-RHS-evaluation check. #1920 replaced that function -- and its
 /// own inner twin `assign_path_all_noop` -- with `PathAssignOutcome`/
-/// `yq_assign_classify`, leaving `yq_del_slice_outcome` as the only caller
-/// here. It never needed the distinction to begin with (`del()`'s own
+/// `yq_assign_classify`, leaving `del()`'s slice rule as the only caller,
+/// which no longer asks (#8471). That rule never needed the distinction (`del()`'s own
 /// scalar-root behavior is a separate, unscoped gap — #1411): it already
 /// folded `HitScalar` back into "this rule doesn't apply", same as it
 /// always treated a missing/absent step. A plain `bool` is enough now; the
@@ -45537,8 +45576,8 @@ fn yq_del_walk_error(current: &OwnedValue, steps: &[DeleteStep]) -> Option<EvalE
 /// mutates and autovivifies), so unifying them is a real redesign, not a
 /// mechanical extraction. If a future `Field`/`Index` arm gains a new
 /// container-mismatch case (or `OwnedValue` gains a variant) in one walker,
-/// mirror it here too — a drift would make `yq_del_slice_outcome` disagree
-/// with what the real write does.
+/// mirror it here too — a drift would make a skipped path disagree with
+/// what the real write does.
 fn navigate_read_only(root: &OwnedValue, steps: &[Expr]) -> bool {
     navigate_owned_value(root, steps).is_some()
 }
@@ -89330,11 +89369,22 @@ fn resolve_seq_stage<'a, S: EvalSemantics>(
             .get(stage_index)
             .is_some_and(Expr::is_yq_bound_slice_stage);
     if bound_stage && yq_delete_skips_bound_stage::<S>(input, &branch.path) {
-        // #8444: the slice path itself, and not the stages after it. yq's slice finds no node
-        // there, so every later stage runs on nothing and deletes nothing; the walk to the target
-        // still pads (`del(.[1].a[$i:][0])` over `[{a: [1, 2]}]` is `[{a: [1, 2]}, null]`).
+        // #8444: the slice path itself, and no stage after it is evaluated. yq's slice finds no
+        // node there, so every later stage runs on nothing and deletes nothing; the walk to the
+        // target still pads (`del(.[1].a[$i:][0])` over `[{a: [1, 2]}]` is `[{a: [1, 2]}, null]`).
         let optional = matches!(flat[stage_index], Expr::Optional(_));
-        if let Some(slice) = yq_absent_delete_slice::<S>(&branch.path, &branch.value, optional) {
+        if let Some(mut slice) = yq_absent_delete_slice::<S>(&branch.path, &branch.value, optional)
+        {
+            // #8471: a path that goes on past the slice deletes nothing, where one ending there
+            // deletes its target, so say which this is. A static tail is spelled out, for the
+            // error a field after a slice raises; any other is stood in for by an index.
+            if stage_index >= last_dynamic {
+                for component in &flat[stage_index + 1..] {
+                    slice.path = PathPrefix::extend(&slice.path, component.clone());
+                }
+            } else {
+                slice.path = PathPrefix::extend(&slice.path, Expr::index(0));
+            }
             if sink(slice) == Demand::Stop {
                 return ResolveFlow::Stopped;
             }
@@ -110195,12 +110245,10 @@ fn rewrite_yq_del_comma_leaves(
                                 new_branches.push(rewritten);
                             }
                         }
-                        // A `Noop`-classified branch is inert *regardless*
-                        // of what `root` actually contains: every `Noop`
-                        // return in `yq_del_slice_outcome` happens before
-                        // its own `navigate_read_only` call, so the
-                        // classification is pure syntax, decidable without
-                        // ever touching the document. Drop it from the
+                        // A `Noop`-classified branch deletes nothing and,
+                        // against this `root`, pads nothing either (a walk
+                        // that would pad answers `DropParent` instead,
+                        // #8471). Drop it from the
                         // comma group entirely here, rather than leaving
                         // its raw, still-slice-bearing branch in place --
                         // `resolve_dynamic_indexes`'s navigation has no

@@ -5788,13 +5788,14 @@ because the slice resolver, told it is resolving a `del()` target (`yq_delete_co
 path against the document (`names_document_node`) where a write would have created the key. That check reads
 `.field` and `.[n]` steps (through a `?`) only; a target path with any other step (a slice, a computed key) keeps the
 old answer, the count error.
-yq pads a sequence a `del()` target indexes past its end with `null` as a side effect, and since [#8444](https://github.com/rust-works/succinctly/issues/8444) this pads too (not always to the same length: the first residual below), for a computed bound as for a literal one and still without evaluating a bound: `{"a":[1]} | del(.a[3].b[(0,1):2])` prints `{"a":[1,null,null,null]}`, `.a[0].b` through an empty sequence or a `null` prints `[null]`, and `del(.[1].a[error("y"):])` over `[{"a":[1,2]}]` prints `[{"a":[1,2]},null]` in both.
+yq pads a sequence a `del()` target indexes past its end with `null` as a side effect, and since [#8444](https://github.com/rust-works/succinctly/issues/8444) this pads too, for a computed bound as for a literal one and still without evaluating a bound: `{"a":[1]} | del(.a[3].b[(0,1):2])` prints `{"a":[1,null,null,null]}`, `.a[0].b` through an empty sequence or a `null` prints `[null]`, and `del(.[1].a[error("y"):])` over `[{"a":[1,2]}]` prints `[{"a":[1,2]},null]` in both.
 The walk to the target pads an index into a `null` too, so `{"a":null} | del(.a[2][0].b[error("y"):])` is `{"a":[null,null,[null]]}` in both, where this raised `y`.
 A negative index before the start of a sequence raises `index [-5] out of range` in both.
-Three shapes still differ, all unfixed residuals.
-A slice straight after the index past the end ([#8471](https://github.com/rust-works/succinctly/issues/8471)) deletes the padded slot again in yq, as `del` of that index would, and keeps it here: `{"a":[1]} | del(.a[1][1:])` is `{"a":[1]}` in yq and `{"a":[1,null]}` here, `{"a":[]} | 1 as $i | del(.a[0][$i:])` is `{"a":[]}` in yq and `{"a":[null]}` here, and `del(.[0].a[5][1:])` pads `a` to five elements in yq and six here.
-With a second target in the same `del`, the kept slot holds an empty sequence here: `{"a":[1]} | del(.a[3][1:], .a[0])` is `{"a":[null,null]}` in yq and `{"a":[null,null,[]]}` here.
-A *literal*-bound slice followed by more path (`del(.[1].a[1:][0])`, `del(.[1].a[1:] | .x)`) does not pad here, where yq pads and deletes nothing; the computed-bound spelling pads, as in yq.
+A slice straight after such an index deletes the padded slot again, as `del` of that index does (`{"a":[1]} | del(.a[3][1:])` is `{"a":[1,null,null]}` in both), and a path that goes on past the slice pads and deletes nothing, since [#8471](https://github.com/rust-works/succinctly/issues/8471).
+A mapping reached by a numeric index is not padded or deleted through: `del(.a[1][1:])` leaves `a: {1: [1, 2, 3]}` alone as yq does, and leaves the string key `a: {"1": [1, 2, 3]}` alone too, where yq removes the member ([#4749](https://github.com/rust-works/succinctly/issues/4749)).
+A path that goes on past the slice does not pad where it reaches the sequence through a string index (`del(.a."3"[1:][0])`) or through a mapping member (`del(.a[1][3][1:][0])`).
+Two more shapes still differ, both unfixed residuals.
+A stage after the slice that produces no path (`del(.a[3][1:] | select(false))`, `1 as $i | del(.a[3][$i:][])`) leaves the sequence unpadded here, where yq pads it to the index + 1 ([#8675](https://github.com/rust-works/succinctly/issues/8675)).
 A stage after a computed slice of such a target that raises on no input (`1 as $i | del(.[1].a[$i:] | error("z"))`) raises `z` in yq, whose `error` runs on an empty context, and here pads without raising.
 
 The same three sites keep their *eager* shape in yq mode after
