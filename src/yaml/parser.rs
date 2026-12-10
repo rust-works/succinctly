@@ -4079,10 +4079,10 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         if !self.yq_mode || slurped {
             return Ok(());
         }
-        let message = match self.peek() {
-            Some(b'-' | b'?') if !Self::is_ws_break_or_eoi(self.peek_at(1)) => return Ok(()),
-            Some(b'-') => "block sequence entries are not allowed in this context",
-            Some(b'?') => "mapping keys are not allowed in this context",
+        let indicator = Self::is_ws_break_or_eoi(self.peek_at(1));
+        let context = match self.peek() {
+            Some(b'-') if indicator => "block sequence entries are not allowed in this context",
+            Some(b'?') if indicator => "mapping keys are not allowed in this context",
             Some(b'&' | b'!') if self.node_properties_prefix_mapping_entry() => {
                 "mapping values are not allowed in this context"
             }
@@ -4092,7 +4092,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             }
             _ => return Ok(()),
         };
-        Err(self.err_unexpected_char(self.pos, message))
+        Err(YamlError::CollectionOnMarkerLine {
+            offset: self.pos,
+            char: text::utf8::decode_char_at(self.input, self.pos),
+            context,
+        })
     }
 
     /// Whether `at` is on the first document's `---` line and that marker is indented (#8253). yq's

@@ -1154,7 +1154,7 @@ Below the first document's `--- |` it is refused too since [#8253](https://githu
 A `|` or `>` after node properties starts a block scalar, so `&a |a: 1` (which the join makes of `--- &a |` / `a: 1`) is refused at its header as in yq, where it was the mapping `{"": 1}` (#8253).
 A sequence item is still read so (`- &a |a: 1` is `[{"": 1}]` here, and refused in yq).
 A block mapping or sequence on the first `---` line of a stream that yq reads with no header slurp (after a byte-order mark, under `--header-preprocess=false`, or a later file of `--eval-all`) is refused as in yq since #8253: `<BOM>--- a: 1` is `mapping values are not allowed in this context`, and `<BOM>--- - x` and `<BOM>--- ? a` are refused too, where the slurp makes `--- a: 1` at the top of an input `{"a": 1}` in both.
-On a later document's marker line one is still read (`a` / `--- b: 1` is refused in yq).
+A later document's marker line is refused the same way since #8681 (`a` / `--- b: 1`), as is the leading one after a `%TAG` directive.
 A front matter after a byte-order mark or under `--header-preprocess=false` is checked against that reading with no header too, so `<BOM>--- a: 1` is refused there as in yq, and is otherwise read and printed as before.
 An indented `  --- >` opening such a front matter is still read as a marker here, where yq reads it as text (`"--- >"`), and so is a `---` line after two byte-order marks (`<BOM><BOM>--- - a` is `"--- - a"` in yq and `["a"]` here).
 A front matter refused by that check fails before its body is written, where yq writes the body first (`<BOM>--- |  ` / `- a` / `...` / `--- z` under `process`).

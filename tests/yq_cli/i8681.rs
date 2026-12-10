@@ -27,6 +27,10 @@ fn a_block_mapping_on_a_later_marker_line_is_refused() -> Result<()> {
         "[a]: 1",
         "{a: 1}: 2",
         "!t [a]: 1",
+        "-a: 1",
+        "?a: 1",
+        "-1: b",
+        "--- a: 1",
     ] {
         assert_refused(&format!("x\n--- {node}\n"), message)?;
     }
@@ -70,6 +74,28 @@ fn a_leading_marker_may_carry_a_collection() -> Result<()> {
     ] {
         let out = run_yq_stdin(".", input, &[])?;
         assert_eq!(out, (expected.to_string(), 0), "{input:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_decoded_string_is_refused_only_where_its_first_document_ends() -> Result<()> {
+    let args: &[&str] = &["-n", "-o=json", "-I=0"];
+    for text in [
+        "x\\n...\\n--- a: 1",
+        "x\\n...\\n# c\\n--- a: 1",
+        "x\\n--- y\\n--- a: 1",
+        "x\\n--- y\\n--- - a",
+        "x\\n---\\n--- a: 1",
+    ] {
+        let out = run_yq_stdin(&format!("\"{text}\" | from_yaml"), "", args)?;
+        assert_eq!(out, ("\"x\"\n".to_string(), 0), "{text}");
+    }
+    for text in ["x\\n--- a: 1", "x\\n--- - a"] {
+        let (out, err, code) =
+            run_yq_stdin_with_stderr(&format!("\"{text}\" | from_yaml"), "", args)?;
+        assert_eq!((out.as_str(), code), ("", 1), "{text}: {err}");
+        assert!(err.contains("not allowed in this context"), "{text}: {err}");
     }
     Ok(())
 }

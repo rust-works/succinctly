@@ -44,6 +44,18 @@ pub enum YamlError {
         char: char,
     },
 
+    /// A block collection on a `---` line yq refuses one on (#8681). Printed as
+    /// [`Self::UnexpectedCharacter`], and told apart from it by `from_yaml`, which reads the first
+    /// document alone as yq does.
+    CollectionOnMarkerLine {
+        /// Byte offset of the collection in input
+        offset: usize,
+        /// The collection's first character
+        char: char,
+        /// go-yaml's description of what is not allowed
+        context: &'static str,
+    },
+
     /// Unclosed quote in a string.
     UnclosedQuote {
         /// Byte offset where the quote started
@@ -171,6 +183,11 @@ impl fmt::Display for YamlError {
                 )
             }
             Self::UnexpectedCharacter {
+                offset,
+                char,
+                context,
+            }
+            | Self::CollectionOnMarkerLine {
                 offset,
                 char,
                 context,
@@ -313,6 +330,19 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "unexpected character '@' at offset 12: in mapping value"
+        );
+    }
+
+    #[test]
+    fn test_collection_on_marker_line_display_8681() {
+        let err = YamlError::CollectionOnMarkerLine {
+            offset: 6,
+            char: 'a',
+            context: "mapping values are not allowed in this context",
+        };
+        assert_eq!(
+            err.to_string(),
+            "unexpected character 'a' at offset 6: mapping values are not allowed in this context"
         );
     }
 
