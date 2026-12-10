@@ -476,7 +476,7 @@ sequence), which is written nowhere else, keeps its declaration. An alias inside
 A `<<` whose value contributes nothing to merge (a scalar, `null`, an alias to a sequence of scalars, a sequence with no mapping in it, an empty mapping) stays an entry of the rewritten mapping since [#6318](https://github.com/rust-works/succinctly/issues/6318).
 `- <<: *seq` over `seq: &seq [one, two]` was written `- {}`, losing the key and the alias; it is `- <<: *seq` now, where yq writes `- !!merge <<: *seq`, which reads back as the same merge scalar.
 The rendering that `tojson` and a nested value read lists such an entry too (`"<<": 5`), where yq's JSON encoder skips a scalar one and refuses an alias to a sequence (`can only use merge anchors with maps (!!map) or sequences (!!seq) of maps`).
-`.[]` and `-o json` skip it, as yq does.
+`.[]` skips it, as yq does, and so does `-o json` for one written in place; for an alias to a non-mapping `-o json` raises yq's error since [#8510](https://github.com/rust-works/succinctly/issues/8510).
 
 Related open items in the same family, still unresolved:
 [#1359](https://github.com/rust-works/succinctly/issues/1359) (a write that changes a node's
@@ -5672,9 +5672,12 @@ An alias in such a slice whose anchor lies before it is written as the node it n
 A merge whose anchor the slice holds stays `!!merge <<: *m`, as in yq, where the copy resolved it.
 An element that merges an anchor declared before the slice (`- <<: *b` / `  z: 3`) prints with the merge resolved, as block entries (`- x: 1` / `  y: 2` / `  z: 3`), where yq prints `!!merge <<: *b`.
 A `<<` whose alias names a node that is not a mapping (`<<: *o` over `o: &o 5`, `o: &o ~` or `o: &o [1, 2]`), or a `<<` sequence holding such an alias (`<<: [*m, *n]` over `m: &m {p: 1}` and `n: &n 5`), merges nothing here; `.a`, `.a[1]`, `.a[1:]` and `.a[1:][]` write that entry as the node it names (`!!merge <<: 5`, `!!merge <<: [{p: 1}, 5]`), where yq writes `!!merge <<: *o`, and where `.a`, `.a[1]` and `.a[1:][]` dropped it before #8444.
-Under `-o=json` the whole `<<` is left out (`{"z":3}`), which is what yq prints reading that YAML back (a `<<` written in place, which yq's JSON leaves out), while yq refuses the alias form with `can only use merge anchors with maps (!!map) or sequences (!!seq) of maps` ([#8510](https://github.com/rust-works/succinctly/issues/8510)).
-For `[*m, *n]` that is a change: `-o=json` merged `p: 1` and left out the `5` (`{"p":1,"z":3}`) before.
-`[.a[]]` still prints `[*m, *n]` in YAML with the merge resolved and the `5` left out (`- p: 1` / `  z: 3`, the owned writer), so its YAML read back is `{"p":1,"z":3}` where its `-o=json` is `{"z":3}` (#8510).
+Under `-o=json` a mapping written from the document with such a `<<` raises yq's `can only use merge anchors with maps (!!map) or sequences (!!seq) of maps` error, naming the same node ([#8510](https://github.com/rust-works/succinctly/issues/8510)); it left the whole `<<` out before.
+Streamed output stops at that mapping, with the text before it already written, where yq writes none of the document.
+yq does not refuse a mapping reached through an alias (`.a` over `b: &b {<<: *o}` / `a: *b` is `{"<<":5}` there); it is refused here too.
+A result the filter builds or copies (`.a, 7`, `{"r": .a}`, a write, `tojson`, `@json`, `to_entries`) still prints the `<<` as a key (`{"<<":5,"z":3}`), where yq raises the error.
+`-o=props` and the other encoders of owned values print the node the alias names, where yq's raise the same error.
+`[.a[]]` still prints `[*m, *n]` in YAML with the merge resolved and the `5` left out (`- p: 1` / `  z: 3`, the owned writer), while its `-o=json` raises the error (#8510).
 Under `-o=json` an integer past 64 bits in such a slice stops with yq's own `strconv.ParseInt` error, where the copy printed it as a float (`9223372036854776000.0`).
 Since [#8444](https://github.com/rust-works/succinctly/issues/8444), `.[]` over a slice (`.a[1:] | .[]`, `.a[1:][]`, `.[1:][]`, `.a[1:3] | .[]`, `.a | .[1:][]`, `.a[1:][] // 0`, `1 as $i | .a[$i:][]`) yields the element nodes themselves, as `.a | .[]` does, and prints them as `.a | .[]` prints its elements: with their line comments, tags, anchors, quoting and flow style, as in yq.
 Over `a: [1, "two", {k: v}, [3], 'four']`, `.a[1:] | .[]` prints `{k: v}` and `[3]`, where it printed a block mapping and a block sequence; over a sequence with `!custom {k: v}` and `~` elements it prints both as written, where it printed `k: v` and `null`.
@@ -9123,7 +9126,7 @@ The flag takes its value after `=` only, as yq's boolean flags do (`--yaml-fix-m
 
 - **A `<<` that names no mapping is ignored where yq fails.**
   Under the flag yq's JSON rendering and `explode` raise `can only use merge anchors with maps (!!map) or sequences (!!seq) of maps, but got sequence containing !!int` for `<<: 5`, `<<: null`, `<<: *seq_of_scalars` and a sequence holding a non-mapping, and print nothing of the document.
-  `succinctly yq` lists the mapping without that `<<` and with its other sources, as it does without the flag.
+  `succinctly yq` raises it where `-o=json` writes the mapping from the document ([#8510](https://github.com/rust-works/succinctly/issues/8510)); on the other routes it lists the mapping without that `<<` and with its other sources, as it does without the flag.
   Value reads and iteration agree with yq: they ignore such a `<<`, and a non-mapping element of a sequence ends the walk of the sources listed before it.
 - **The write routes and the builtins that rebuild a mapping keep the default expansion.**
   A write (`.t.k = 1`, `del(.t.k)`, `-P`, `-i`), `to_entries`, `with_entries`, `map_values`, `pick`, `sort_keys` and `*` over a mapping with a `<<` differ from yq under the flag as they do without it: yq keeps the `<<` entry as written and `succinctly yq` lists the expanded members.
