@@ -7218,7 +7218,7 @@ fn refuse_merge_source(tag: Option<String>) -> Result<(), StreamFailure> {
 /// inside a key node of its own (the parser opens the key's node, then the collection's), so that
 /// wrapper's fields are empty and its elements are one level too deep; a block one is the key
 /// node itself.
-fn complex_key_node<'a, W: AsRef<[u64]>>(key: YamlCursor<'a, W>) -> YamlCursor<'a, W> {
+fn complex_key_node<W: AsRef<[u64]>>(key: YamlCursor<'_, W>) -> YamlCursor<'_, W> {
     if key.is_container() {
         return key;
     }
