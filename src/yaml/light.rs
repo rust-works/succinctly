@@ -10049,9 +10049,11 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
             .map_or(0, |i| i + 1);
         // A tag or an anchor in front of the content (`!!str 5`, `&x {}`) is the node's, and leaves the header as it
         // is (#7099).
-        // A lone `\r` ahead of the content on its `\n` line is a blank line of the document's (#8617).
+        // A lone `\r` ahead of the content on its `\n` line is a blank line of the document's where the
+        // header ends before that line (#8617).
+        let cr_is_blank = self.header_end() <= line_start;
         if !before[line_start..]
-            .split(|&b| b == b' ' || b == b'\t' || b == b'\r')
+            .split(|&b| b == b' ' || b == b'\t' || (cr_is_blank && b == b'\r'))
             .all(|token| token.is_empty() || token.starts_with(b"!") || token.starts_with(b"&"))
         {
             return None;
