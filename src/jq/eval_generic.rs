@@ -7226,10 +7226,8 @@ fn yq_node_yaml_text<S: EvalSemantics, C: DocumentCursor>(
     }
     let cursor = cursor?;
     // An alias node is encoded as the reference it is (`*x`), whatever it points at.
-    if let Some(name) = cursor.alias() {
-        return Some(format!("*{name}"));
-    }
-    if !matches!(owned, OwnedValue::Array(_) | OwnedValue::Object(_)) {
+    let alias = cursor.alias();
+    if alias.is_none() && !matches!(owned, OwnedValue::Array(_) | OwnedValue::Object(_)) {
         return None;
     }
     let mut text = String::new();
@@ -7243,9 +7241,20 @@ fn yq_node_yaml_text<S: EvalSemantics, C: DocumentCursor>(
             text.push('\n');
         }
     }
-    cursor
-        .stream_yaml_as_document(&mut text, IndentSpec::spaces(indent), false)
-        .ok()?;
+    match alias {
+        // The reference keeps the alias node's own line comment (#8487).
+        Some(name) => {
+            text.push('*');
+            text.push_str(name);
+            if let Some(comment) = cursor.line_comment_raw() {
+                text.push(' ');
+                text.push_str(&comment);
+            }
+        }
+        None => cursor
+            .stream_yaml_as_document(&mut text, IndentSpec::spaces(indent), false)
+            .ok()?,
+    }
     if own_lines {
         for line in cursor.foot_comment_raw() {
             text.push('\n');
