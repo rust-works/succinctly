@@ -12666,10 +12666,10 @@ fn write_yq_header_spelling_markers<W: AsRef<[u64]>, Out: core::fmt::Write>(
     // any other line.
     let mut unterminated: Option<bool> = None;
     while pos < end {
-        let rest = &header[pos..];
         // #8634: yq cuts its header into `\n`-terminated lines and trims a marker line's blanks,
         // a lone `\r` among them: `\r---` and ` \r---` are the line `---`.
         if pos == 0 || header.as_bytes()[pos - 1] == b'\n' {
+            let rest = &header[pos..];
             let blanks = rest.len() - rest.trim_start_matches([' ', '\t', '\r']).len();
             // The marker follows the `\r` at once: a blank between them is left as it is.
             if blanks > 0
@@ -12677,9 +12677,9 @@ fn write_yq_header_spelling_markers<W: AsRef<[u64]>, Out: core::fmt::Write>(
                 && is_bare_marker_start(&rest[blanks..])
             {
                 pos += blanks;
-                continue;
             }
         }
+        let rest = &header[pos..];
         let line_end = rest.bytes().position(is_line_break).unwrap_or(rest.len());
         let brk = if line_end < rest.len() {
             line_break_len(rest.as_bytes(), line_end)
