@@ -4981,7 +4981,9 @@ Its datetime operators read that text with Go's `time.Parse` under the current l
 - `now` and `from_unix` are RFC 3339 text in the local zone, with no fraction, and `to_unix` reads under the layout.
 - The ordering comparisons read both sides under the `with_dtf` layout.
 
-The local zone is `TZ` or the system zone, as Go's `time.Local` is.
+The local zone is Go's `time.Local`: the system zone when `TZ` is unset, else the zone file `TZ` names, else UTC.
+A build without the zone database (Windows, or the library without `local-zone`) answers UTC for the local zone whatever `TZ` is.
+A POSIX string (`JST-9`, `XYZ+3`) names no file, so it is UTC in `succinctly yq` as in yq ([#7618](https://github.com/rust-works/succinctly/issues/7618)); `succinctly jq` reads it as libc does.
 Every row of the issue is pinned against yq v4.53.3 in `tests/yq_cli/i5863.rs`, among 104 rows captured under `TZ=UTC` and `TZ=Australia/Sydney`; the 9 that differ are the ones listed below.
 
 **Not reproduced:**

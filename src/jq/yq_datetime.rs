@@ -13,7 +13,8 @@
 //! and that rule is applied as it is. A *quoted* string spelled like a timestamp is therefore
 //! one here and not in yq, which `docs/compliance/yq/limitations.md` records.
 //!
-//! The local zone is [`super::local_zone`]'s, as `time.Local` is Go's.
+//! The local zone is [`super::local_zone::GoLocal`], which reads `TZ` as Go's `time.Local` does
+//! (#7618) and not as the libc reading behind jq's `localtime`.
 
 use alloc::borrow::Cow;
 use alloc::format;

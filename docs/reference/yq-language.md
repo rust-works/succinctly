@@ -621,7 +621,8 @@ TZ=UTC succinctly yq -n '0 | from_unix'
 # 1970-01-01T00:00:00Z
 ```
 
-The local zone is `TZ` or the system zone. A string counts as a timestamp when it reads as
+The local zone is the system zone, or the zone file `TZ` names; any other `TZ`, a POSIX string
+such as `JST-9` included, is UTC, as in yq (and Windows builds always answer UTC). A string counts as a timestamp when it reads as
 RFC 3339 or `2006-01-02`, quoted or not, where yq goes by the `!!timestamp` tag; see
 [docs/compliance/yq/limitations.md](../compliance/yq/limitations.md) for that and the
 other differences.
