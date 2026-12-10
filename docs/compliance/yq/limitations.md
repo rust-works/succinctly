@@ -9066,9 +9066,17 @@ Matching either needs a string that can hold bytes that are not UTF-8, or the su
 ## The argument-level flags of [#7025](https://github.com/rust-works/succinctly/issues/7025) answer as yq does, with these differences
 
 `--expression`, `--split-exp-file`, `-f`, `-v`/`--verbose`, `--security-disable-env-ops`, `--security-disable-file-ops`, `--string-interpolation`, `-c`/`--yaml-compact-seq-indent` and `--header-preprocess` are yq's, and `tests/yq_cli/i7025.rs`, `tests/yq_cli/i7025_string_interpolation.rs`, `tests/yq_cli/i7025_compact_seq_indent.rs` and `tests/yq_cli/i7025_header_preprocess.rs` and `tests/yq_cli/i7025_merge_anchor_to_spec.rs` pin the rows captured from yq v4.53.3.
-[#7025](https://github.com/rust-works/succinctly/issues/7025) stays open for `--debug-node-info`.
+`--debug-node-info` is yq's as well (`tests/yq_cli/i7025_debug_node_info.rs`), for a result that is a node of the document, with the differences listed below.
 `--security-enable-system-operator` and `system(command)` / `system(command; args)` are yq's too (`tests/yq_cli/i7025_system_operator.rs`, 60 rows), with the differences listed below.
 
+- **`--debug-node-info` describes a value the filter computes without a position, style, anchor, tag of its own or comment.**
+  yq's results are nodes that keep what they were copied from, so `[.a]`, `{"x": .a}`, `.a + 1` and `keys` have a `line` and `column` there, and `.a | tostring` keeps the style of the number it converted.
+  Only a node of the document has them here ([#7243](https://github.com/rust-works/succinctly/issues/7243)).
+  The comments, the tag and the position of a node are the ones `head_comment`, `tag`, `line` and `column` report, so where those differ from yq the description does too (a comment block split by a blank line, a comment after a sequence item's `-`, the column of an empty item, `1_000` tagged `!!str`, the key of a mapping key that is a collection).
+  An empty document has no position, where yq gives one to an empty document that follows another.
+- **`--debug-node-info` refuses a write (`=`, `|=`, `del`, `explode`, `sort_keys`, `eval`, ...), `-i`, `--split-exp`, `--slurp`, `-R` and input that is not YAML or JSON.**
+  yq describes the written nodes, which are not nodes here.
+  Under `-i` yq writes the description over the file, and under `--split-exp` it names the files from the node; refusing keeps the file ([ADR-0018](../../adrs/adr-0018.md)).
 - **`system(..)` runs a program only under `--security-enable-system-operator`; without it the operator is an error (`system operations are disabled, use --security-enable-system-operator to enable`), raised when it runs.**
   The node is the program's standard input, written by this build's YAML writer: a flow sequence under a key (`b: [x, y]`) is a block sequence on that input, where yq keeps the flow style.
   An empty or an over-long argument list is a parse error here with this build's wording (`system()` is `'system' expects 1 arg but received none` in yq; `system("a"; "b"; "c")` parses there as an operator whose argument list holds the rest).

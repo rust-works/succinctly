@@ -65,6 +65,7 @@ mod input_props;
 mod input_toml;
 mod input_xml;
 mod input_xml_tables;
+mod node_info;
 use go_yaml_color::YamlColorizer;
 use input_decode::{TranscodeOptions, TranscodedInput};
 use succinctly::text::stream_region::{current_region, StreamRegion};
@@ -12195,6 +12196,10 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
     strip_style: bool,
     sort_keys: bool,
 ) -> Result<Vec<ResultWithComments>> {
+    // #7025: `--debug-node-info` prints a description of each result's node instead of the node.
+    if node_info::enabled() {
+        return node_info::evaluate(cursor, expr, sink);
+    }
     if let Some(resolved) = resolve_metadata_write_targets(cursor, expr) {
         return evaluate_yaml_cursor_in_document(
             cursor,
@@ -14128,6 +14133,22 @@ fn write_pending_separator<W: Write>(
 }
 
 fn output_value<W: Write>(
+    writer: &mut W,
+    value: &OwnedValue,
+    comments: &CommentTree,
+    config: &OutputConfig,
+    separator: Option<DocSeparatorArgs<'_>>,
+) -> Result<()> {
+    write_result(writer, value, comments, config, separator)?;
+    // #7025: yq ends each `--debug-node-info` description with an empty line.
+    if node_info::enabled() {
+        writeln!(writer)?;
+    }
+    Ok(())
+}
+
+/// [`output_value`] without what follows every result.
+fn write_result<W: Write>(
     writer: &mut W,
     value: &OwnedValue,
     comments: &CommentTree,
@@ -16511,6 +16532,44 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         strict: args.xml_strict_mode,
     });
 
+    // #7025: yq's `--debug-node-info` takes the printer's place, so the flags that choose how a
+    // result is written (`-o`, `-I`, `-r`, `-0`, `-C`, `-P`, `-N`) have no effect.
+    // `eval-all` has a printer of its own and ignores it.
+    let describes_nodes = args.debug_node_info && !args.eval_all;
+    node_info::set_enabled(describes_nodes, args.pretty_print);
+    if describes_nodes {
+        args.output_format = OutputFormat::Yaml;
+        args.indent = 4;
+        args.tab = false;
+        args.unwrap_scalar = None;
+        args.raw_output = false;
+        args.nul_output = false;
+        args.ascii_output = false;
+        args.color_output = false;
+        args.monochrome_output = true;
+        args.sort_keys = false;
+        args.pretty_print = false;
+        args.yaml_compact_seq_indent = false;
+        args.no_doc = true;
+        // yq would write the description over the file under `-i` and name split files from it, so
+        // these are refused, with the routes that read their input as something other than nodes.
+        for (given, flag) in [
+            (args.inplace, "--inplace"),
+            (args.split_exp.is_some(), "--split-exp"),
+            (args.slurp, "--slurp"),
+            (args.raw_input, "--raw-input"),
+        ] {
+            if given {
+                anyhow::bail!("--debug-node-info cannot be used with {flag}");
+            }
+        }
+        // The other input formats are rewritten as YAML before they are read, so their nodes'
+        // positions and styles are not the input's.
+        if string_format.is_some() {
+            anyhow::bail!("--debug-node-info reads only YAML and JSON input");
+        }
+    }
+
     // `--unwrapScalar` as yq resolves it (#7093): its own value when given, else true for YAML and
     // properties output and false for every other. `raw_output` is the "given as true" the output
     // routes read; a `false` that names the default is the default, and the one that is not (YAML,
@@ -17354,6 +17413,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     // same filter streams it. The name says what the gate was written for; this is the second
     // flag that keeps a run off the streamers.
     let can_stream_pretty_or_colored = !args.pretty_print
+        && !node_info::enabled()
         && !args.yaml_compact_seq_indent
         && !WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst);
     // `--ascii-output` no longer appears here (#1700). It used to gate the
