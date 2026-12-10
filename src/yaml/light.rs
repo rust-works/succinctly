@@ -3139,6 +3139,15 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                             }
                         }
                     } else {
+                        // A complex key's own `<<` entries are refused here, where the encoder
+                        // reaches the key (#8646): the mapping's check above covers only a
+                        // mapping that merges, and the key itself is written as "".
+                        if field.key_cursor.is_container()
+                            && self.index.merge_rendering_aliases_only()
+                            && self.index.may_have_merge_keys(self.text)
+                        {
+                            reject_merge_in_complex_key(field.key_cursor)?;
+                        }
                         // Alias/complex key (#222): resolve alias-to-scalar,
                         // else "" — the entry is kept, never dropped
                         stream_json_string(out, &field.key().key_string())?;
@@ -7169,7 +7178,32 @@ fn reject_merge_alias_to_non_mapping<W: AsRef<[u64]>>(
     mapping: YamlCursor<'_, W>,
 ) -> Result<(), StreamFailure> {
     let mut walked = alloc::collections::BTreeSet::new();
-    match first_refused_merge_source(mapping, merge_anchor_to_spec(), &mut walked) {
+    refuse_merge_source(first_refused_merge_source(
+        mapping,
+        merge_anchor_to_spec(),
+        &mut walked,
+    ))
+}
+
+/// yq's JSON encoder refuses a bad `<<` inside a complex key (`? {<<: true} : 1`) as it does one
+/// in a value (#8646), though the key is written as `""`: the writer never streams the key's
+/// nodes, so their `<<` entries are looked at here, when the key is reached in document order.
+#[cold]
+#[inline(never)]
+fn reject_merge_in_complex_key<W: AsRef<[u64]>>(
+    key: YamlCursor<'_, W>,
+) -> Result<(), StreamFailure> {
+    let mut walked = alloc::collections::BTreeSet::new();
+    refuse_merge_source(refused_in_plain_node(
+        key,
+        merge_anchor_to_spec(),
+        &mut walked,
+    ))
+}
+
+/// The encoder's error for a refused `<<` source of tag `tag`.
+fn refuse_merge_source(tag: Option<String>) -> Result<(), StreamFailure> {
+    match tag {
         Some(tag) => Err(StreamFailure::Decode(EvalError::decode_failure(
             alloc::format!(
                 "can only use merge anchors with maps (!!map) or sequences (!!seq) of maps, \
@@ -7180,6 +7214,35 @@ fn reject_merge_alias_to_non_mapping<W: AsRef<[u64]>>(
     }
 }
 
+/// The tag refused inside a node the encoder writes as it is: an ordinary field's value, or a
+/// complex key. That is a mapping's own and nested `<<` entries, or those of a sequence's elements,
+/// in document order. An alias is not followed: yq's encoder writes what an alias names without
+/// merging it, so a bad `<<` only the alias reaches is not refused there (#8638), under either
+/// reading.
+fn refused_in_plain_node<W: AsRef<[u64]>>(
+    node: YamlCursor<'_, W>,
+    spec: bool,
+    walked: &mut alloc::collections::BTreeSet<usize>,
+) -> Option<String> {
+    if node.is_alias() {
+        return None;
+    }
+    match classify_merge_node(node) {
+        MergeNode::Mapping => first_refused_merge_source(node, spec, walked),
+        MergeNode::Sequence(mut items) => {
+            while let Some((item, rest)) = items.uncons_cursor() {
+                if let Some(tag) = refused_in_plain_node(item.resolve_bare_seq_item(), spec, walked)
+                {
+                    return Some(tag);
+                }
+                items = rest;
+            }
+            None
+        }
+        MergeNode::Other => None,
+    }
+}
+
 /// The tag [`reject_merge_alias_to_non_mapping`] reports for `mapping`, if its `<<` entries name a
 /// source that is not a mapping.
 ///
@@ -7187,6 +7250,9 @@ fn reject_merge_alias_to_non_mapping<W: AsRef<[u64]>>(
 /// order, because yq's encoder refuses a `<<` that holds a non-mapping at any depth of the merge
 /// chain (#8631). `walked` holds the mappings already visited, so a source reached twice (or one
 /// that merges itself) is looked at once.
+///
+/// Under either reading an ordinary field's complex key and value are walked first, where they come
+/// before the `<<` ([`refused_in_plain_node`]), as yq's encoder reaches them in document order.
 fn first_refused_merge_source<W: AsRef<[u64]>>(
     mapping: YamlCursor<'_, W>,
     spec: bool,
@@ -7206,32 +7272,6 @@ fn first_refused_merge_source<W: AsRef<[u64]>>(
             node = target;
         }
         Some(node)
-    }
-    /// The tag refused inside an ordinary field's value, under the spec flag: a mapping's own
-    /// and nested `<<` entries, or those of a sequence's elements, in document order. An alias is
-    /// not followed: yq's encoder writes what an alias names without merging it, so a bad `<<` only
-    /// the alias reaches is not refused there (#8638).
-    fn plain_value<W: AsRef<[u64]>>(
-        node: YamlCursor<'_, W>,
-        spec: bool,
-        walked: &mut alloc::collections::BTreeSet<usize>,
-    ) -> Option<String> {
-        if !spec || node.is_alias() {
-            return None;
-        }
-        match classify_merge_node(node) {
-            MergeNode::Mapping => first_refused_merge_source(node, spec, walked),
-            MergeNode::Sequence(mut items) => {
-                while let Some((item, rest)) = items.uncons_cursor() {
-                    if let Some(tag) = plain_value(item.resolve_bare_seq_item(), spec, walked) {
-                        return Some(tag);
-                    }
-                    items = rest;
-                }
-                None
-            }
-            MergeNode::Other => None,
-        }
     }
     let refused = |source: YamlCursor<'_, W>| -> Option<String> {
         let node = named(source)?;
@@ -7277,9 +7317,16 @@ fn first_refused_merge_source<W: AsRef<[u64]>>(
             is_merge_key_value(&key)
         };
         if !merges {
-            // yq's encoder reaches an ordinary field's value before a later `<<` of this mapping, so
-            // a refusal inside it is the one named (#8638). A complex key is not walked.
-            if let Some(tag) = plain_value(field.value_cursor(), spec, walked) {
+            // yq's encoder reaches an ordinary field's key and then its value before a later `<<`
+            // of this mapping, so a refusal inside either is the one named (#8638, #8646). Only a
+            // complex key holds nodes to walk.
+            let key_cursor = field.key_cursor;
+            if let Some(tag) = key_cursor
+                .is_container()
+                .then(|| refused_in_plain_node(key_cursor, spec, walked))
+                .flatten()
+                .or_else(|| refused_in_plain_node(field.value_cursor(), spec, walked))
+            {
                 return Some(tag);
             }
             continue;
