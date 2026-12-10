@@ -3142,11 +3142,11 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                         // A complex key's own `<<` entries are refused here, where the encoder
                         // reaches the key (#8646): the mapping's check above covers only a
                         // mapping that merges, and the key itself is written as "".
-                        if field.key_cursor.is_container()
-                            && self.index.merge_rendering_aliases_only()
+                        if self.index.merge_rendering_aliases_only()
                             && self.index.may_have_merge_keys(self.text)
+                            && matches!(field.key(), YamlValue::Mapping(_) | YamlValue::Sequence(_))
                         {
-                            reject_merge_in_complex_key(field.key_cursor)?;
+                            reject_merge_in_complex_key(complex_key_node(field.key_cursor))?;
                         }
                         // Alias/complex key (#222): resolve alias-to-scalar,
                         // else "" — the entry is kept, never dropped
@@ -7214,8 +7214,22 @@ fn refuse_merge_source(tag: Option<String>) -> Result<(), StreamFailure> {
     }
 }
 
+/// The node a complex key holds. A flow collection used as a key (`? {a: 1}`, `{[1]: 2}`) sits
+/// inside a key node of its own (the parser opens the key's node, then the collection's), so that
+/// wrapper's fields are empty and its elements are one level too deep; a block one is the key
+/// node itself.
+fn complex_key_node<'a, W: AsRef<[u64]>>(key: YamlCursor<'a, W>) -> YamlCursor<'a, W> {
+    if key.is_container() {
+        return key;
+    }
+    match key.first_child() {
+        Some(child) if child.is_container() && child.next_sibling().is_none() => child,
+        _ => key,
+    }
+}
+
 /// The tag refused inside a node the encoder writes as it is: an ordinary field's value, or a
-/// complex key. That is a mapping's own and nested `<<` entries, or those of a sequence's elements,
+/// complex key ([`complex_key_node`]). That is a mapping's own and nested `<<` entries, or those of a sequence's elements,
 /// in document order. An alias is not followed: yq's encoder writes what an alias names without
 /// merging it, so a bad `<<` only the alias reaches is not refused there (#8638), under either
 /// reading.
@@ -7319,11 +7333,11 @@ fn first_refused_merge_source<W: AsRef<[u64]>>(
         if !merges {
             // yq's encoder reaches an ordinary field's key and then its value before a later `<<`
             // of this mapping, so a refusal inside either is the one named (#8638, #8646). Only a
-            // complex key holds nodes to walk.
-            let key_cursor = field.key_cursor;
-            if let Some(tag) = key_cursor
-                .is_container()
-                .then(|| refused_in_plain_node(key_cursor, spec, walked))
+            // complex key holds nodes to walk; a flow one is a wrapper with no container bit, so
+            // it is told by its value.
+            let complex = matches!(key, YamlValue::Mapping(_) | YamlValue::Sequence(_));
+            if let Some(tag) = complex
+                .then(|| refused_in_plain_node(complex_key_node(field.key_cursor), spec, walked))
                 .flatten()
                 .or_else(|| refused_in_plain_node(field.value_cursor(), spec, walked))
             {
