@@ -423,6 +423,16 @@ $ printf 'a: &x 1\nb: *x\n' | succinctly yq '.b'
 1
 ```
 
+A scalar printed this way is the unwrapped text, as the anchor's own node is when it is the result:
+an explicit tag, quoting and a `|` block style are not written, so `y: *x` over `x: &x !!str 1`
+prints `1` and an alias to a block literal prints its lines.
+That is what yq prints for the resolved node (`yq '.y | explode(.)'`) and for the node itself
+(`yq '.x'`).
+[#8501](https://github.com/rust-works/succinctly/issues/8501) proposed writing the tag and the block
+style so the text would read back as the same value; it was not done, because it would match nothing
+yq prints and would make `.y` answer different text from `.x`.
+`-o=json` gives the value with its type.
+
 [#2486](https://github.com/rust-works/succinctly/issues/2486) extended the same fallback to
 every M2-streamable filter, not just identity (`--sort-keys '.outer'`, `--sort-keys '.[]'`,
 ...) — the fallback now evaluates the real filter expression instead of always assuming `.`,
