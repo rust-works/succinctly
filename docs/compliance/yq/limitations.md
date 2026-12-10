@@ -6067,6 +6067,7 @@ yq's `mapOperator` splats the node and runs `f` once over the whole list of memb
 A scalar, `null` and an empty mapping keep the `map` arm, and `succinctly jq` still runs the body per member.
 A body that reads its own path or key is branch-major too since [#8052](https://github.com/rust-works/succinctly/issues/8052) (`.c | map(path, key)` over `c: [1, 2, 3]` is every path, then every key), and a union-bodied `map` on the right of an assignment (`.c |= map(. + 1, . + 2)`, `.d |= map(key, .)`) or over a value the program computed first (`[.c[]] | map(., 0)`) agrees with yq as well.
 The plain pipe that writes such a `map` out behind a navigation still interleaves: `.c | [.[] | (path, key)]` is every path then every key in yq and path, key per member here, because the path-context walk answers it one position at a time.
+So does such a pipe after a head that can be absent (`[.b | (.x, .y) | (key, .)]`) or over a slice (`.a | [.[1:][] | (key, .)]`), which the context-list walk cannot yet place ([#8672](https://github.com/rust-works/succinctly/issues/8672)).
 An `as` body in such a `map` is a pipe of its own per member, so a literal after a stage that matched nothing is built once for each (`.b | map(. as $v | select(key == "x") | 3)` over `b: {x: 1, y: 2}` is `[3,3]` in both).
 In a write target (`del(.a | map(., 0))`) it is as it was: yq changes nothing there, and the call is refused here.
 
