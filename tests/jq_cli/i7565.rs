@@ -1149,10 +1149,10 @@ fn test_map_then_map_finishes_the_first_map_before_the_second_7565() -> Result<(
     Ok(())
 }
 
-/// The truncating consumer after the last `map` still skips that stage's later elements (the
-/// recorded `map(f) | first` divergence in `docs/compliance/jq/limitations.md`), but every earlier
-/// stage now runs on every element first: jq prints `f` three times and `g` three times, and this
-/// pins `f` three times and `g` once. Before #7565 it printed `f` and `g` once each.
+/// Since #8570, `map(f) | first` drains non-inert stages too, so `map(debug("f")) |
+/// map(debug("g")) | first` now prints `f` three times and `g` three times before `1`, matching
+/// jq 1.7.1. (#7565 made every earlier stage run on every element first; before #7565 it printed
+/// `f` and `g` once each, and between #7565 and #8570 it printed `f` three times and `g` once.)
 #[test]
 fn test_map_chain_truncating_consumer_skips_only_the_last_stage_7565() -> Result<()> {
     assert_eq!(
@@ -1161,7 +1161,7 @@ fn test_map_chain_truncating_consumer_skips_only_the_last_stage_7565() -> Result
             Some("[1,2,3]\n")
         )?,
         (
-            "[\"DEBUG:\",\"f\"]\n[\"DEBUG:\",\"f\"]\n[\"DEBUG:\",\"f\"]\n[\"DEBUG:\",\"g\"]\n1\n"
+            "[\"DEBUG:\",\"f\"]\n[\"DEBUG:\",\"f\"]\n[\"DEBUG:\",\"f\"]\n[\"DEBUG:\",\"g\"]\n[\"DEBUG:\",\"g\"]\n[\"DEBUG:\",\"g\"]\n1\n"
                 .to_string(),
             0
         )

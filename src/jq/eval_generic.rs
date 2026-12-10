@@ -6191,6 +6191,20 @@ impl<V: DocumentValue> LazySeq<V> {
                 .any(|instr| !super::eval::expr_is_inert(&instr.f, false))
     }
 
+    /// Whether stopping early on this chain would be observable (#8570): jq builds the whole
+    /// array before a consumer reads it, so pulling fewer than all elements is unobservable
+    /// only when every `map` stage on the chain passes
+    /// [`expr_is_inert`](super::eval::expr_is_inert) (the same test #7565 and #8582 use).
+    /// jq mode only: `succinctly yq` keeps the chain as it was.
+    fn skip_is_observable<S: EvalSemantics>(&self) -> bool {
+        S::TAG == EvalTag::Jq
+            && self
+                .instructions
+                .iter()
+                .flat_map(|rc| rc.iter())
+                .any(|instr| !super::eval::expr_is_inert(&instr.f, false))
+    }
+
     /// Builder-style wrapper around [`Self::push_map_in_place`], for the
     /// fresh-construction call sites that chain straight off `LazySeq::new`.
     fn push_map<S: EvalSemantics>(mut self, f: &Expr) -> Self {
@@ -7989,11 +8003,13 @@ fn projects_small(body: &Expr) -> bool {
 /// Whether the filter of a `path |= filter` is one [`update_on_cursor`] answers as the
 /// whole-document route does, and gains on (#6199).
 ///
-/// **Answers.** The generic evaluator runs a `map(f)` lazily and a truncating consumer of it
-/// (`first`, an index, a slice, `limit`) never runs the elements it did not need, where the
-/// whole-document route raises the error of one of them (the #725 divergence of plain filters). So
-/// a `map` is only taken as the whole filter, which the update reads to the end, and what takes
-/// the first of a generator takes it from navigation, which cannot raise on the way.
+/// **Answers.** Historically, the generic evaluator ran `map(f)` lazily and a truncating
+/// consumer of it (`first`, an index, a slice, `limit`) did not run elements it did not need,
+/// where the whole-document route raised a later element's error (the #725 divergence of plain
+/// filters, since retired for non-inert stages in jq mode by #8570). This guard conservatively
+/// keeps `map` as the whole filter, which the update reads to the end, and restricts
+/// first-of-generator filters to navigation, which cannot raise on the way (#8650 tracks
+/// relaxing now-redundant guards).
 ///
 /// **Gain.** A filter that keeps most of the target (`.`, `sort_by`, `reverse`, `map(select(..))`,
 /// `map(.age += 1)`) builds it again anyway and costs the check of the target on top: `sort_by`
@@ -19716,9 +19732,9 @@ fn fold_lazy_seq_stage<'e, S: EvalSemantics, V: DocumentValue>(
 ) -> GenericResult<V> {
     // #2575 Phase 2: when `seq` is a still-untouched `LazySource::Cursors`
     // with no `map` stage on top, indexing is exact -- there is no
-    // per-element stage to run, so no element can error and the
-    // #725/#2174 "a later element might have failed" boundary every other
-    // arm below has to respect does not apply here at all. `.[0]`/`first`
+    // per-element stage to run, so no element can error (the same invariant
+    // that since #8570 lets non-empty `map` chains stop early only when every
+    // stage is inert, retiring the former #725/#2174 skip). `.[0]`/`first`
     // already has its own fast path in the main match below (it works for
     // every `seq` shape via the `Iterator` protocol, not just this one);
     // this covers every other integer index and `last`, checked ahead of
@@ -19744,11 +19760,11 @@ fn fold_lazy_seq_stage<'e, S: EvalSemantics, V: DocumentValue>(
         // lazy on purpose: the `.` is a *materialization barrier* in both
         // orders. `[.[]] | map(f) | . | first` still reaches the `_` arm
         // (instructions present), and `[.[]] | . | map(f) | first` hands
-        // `map` an owned array, so both raise on a failing second element
-        // exactly as jq's eager `map` does, where a lazy sequence's `first`
-        // would not (#725/#2174's documented divergence, which must not
-        // spread to a new spelling -- review of #3177 caught the second
-        // order doing exactly that when the `.` passed the sequence on).
+        // `map` an owned array, so both raised on a failing second element
+        // exactly as jq's eager `map` does, where at the time a lazy
+        // sequence's `first` did not (the #725/#2174 divergence, since retired
+        // in jq mode by #8570; review of #3177 caught the second order doing
+        // that when the `.` passed the sequence on).
         if matches!(unwrap_paren(expr), Expr::Identity) {
             return match seq.materialize_atomic::<S>() {
                 Ok(owned) => GenericResult::Owned(owned),
@@ -20095,44 +20111,27 @@ fn fold_lazy_seq_stage<'e, S: EvalSemantics, V: DocumentValue>(
             }
         }
 
-        // Pull-one-and-stop: at most one element of `seq` is
-        // ever evaluated. Accepted, deliberate divergence
-        // from real jq's strict semantics: real jq's `map`
-        // eagerly builds the *whole* array before `first`/
-        // `.[0]` can observe it, so `map(f)|first` errors if
-        // *any* element of `f` fails, even ones past the
-        // first. This fast path only evaluates what's
-        // actually needed, so `[1,2,"x"]|map(.+1)|first`
-        // succeeds here (returns `2`) where real jq raises a
-        // type error -- the entire point of making `first`/
-        // `.[0]` lazy is to skip evaluating elements that
-        // don't affect the requested output, and an error on
-        // a skipped element is one such element. Pinned by
-        // `test_generic_lazy_seq_first_after_map_skips_later_error_725`.
-        // #1401: `key: None` rather than `..` on purpose -- this arm is
-        // deliberately restricted to the *integer* spelling of `.[0]`.
-        //
-        // The fold that merged `IndexNumber` into `Index` would otherwise
-        // silently widen it: pre-fold this read `Expr::Index(0)`, which a
-        // float-spelled `.[0.0]` could not match, so `.[0.0]` fell through
-        // to the eager evaluator and *did* raise the later element's error
-        // (matching jq 1.7.1). Taking this path instead would suppress it,
-        // spreading the deliberate-but-divergent #725 skip to one more
-        // spelling -- the wrong direction under ADR-0018, which permits a
-        // divergence only where matching jq is impossible.
-        //
-        // That leaves `.[0]` and `.[0.0]` genuinely disagreeing here, which
-        // is the drift class #1401/#1827 exist to surface rather than one
-        // this refactor should quietly resolve either way -- filed as #2174.
-        // The real fix is to stop diverging on #725, not to diverge twice.
-        Expr::Builtin(Builtin::First) | Expr::Index { idx: 0, key: None } => match seq.next() {
-            None => GenericResult::Owned(OwnedValue::Null),
-            Some(Ok(LazyElem::Cursor(c))) => GenericResult::OneCursor(c),
-            Some(Ok(LazyElem::Owned(o))) => GenericResult::Owned(o),
-            Some(Err(Control::Error(e))) => GenericResult::Error(e),
-            Some(Err(Control::Break(label))) => GenericResult::Break(label),
-            Some(Err(Control::Halt(code))) => GenericResult::Halt(code),
-        },
+        // #8570: in jq mode, pull one element only when every `map` stage on
+        // `seq` is inert (`expr_is_inert`, #7565's test); otherwise drain the
+        // whole sequence in O(1) memory, keeping only the first output so every
+        // later element's error, `debug`, `stderr`, `break` or `halt` runs
+        // before the answer leaves, as jq's eager `map` does. In yq mode (and
+        // for inert or stage-free jq chains) keep the O(1) pull-one fast path.
+        Expr::Builtin(Builtin::First) | Expr::Index { idx: 0, key: None } => {
+            let outcome = if seq.skip_is_observable::<S>() {
+                seq.try_fold(None, |first, item| item.map(|elem| first.or(Some(elem))))
+            } else {
+                seq.next().transpose()
+            };
+            match outcome {
+                Ok(None) => GenericResult::Owned(OwnedValue::Null),
+                Ok(Some(LazyElem::Cursor(c))) => GenericResult::OneCursor(c),
+                Ok(Some(LazyElem::Owned(o))) => GenericResult::Owned(o),
+                Err(Control::Error(e)) => GenericResult::Error(e),
+                Err(Control::Break(label)) => GenericResult::Break(label),
+                Err(Control::Halt(code)) => GenericResult::Halt(code),
+            }
+        }
 
         // `last`, nonzero `.[n]`, whole-value `select`,
         // comparisons, everything else: one atomic forward
@@ -20283,15 +20282,14 @@ fn each_lazy_index_range_iterate_sink<S: EvalSemantics, V: DocumentValue>(
 /// scalar resolve, not a cheap re-read), measurable as a ~5% regression on
 /// a query that walks every key and matches none. Carrying the value
 /// through instead removes that redundancy without changing output.
-/// **Deliberate divergence, sibling of `each_lazy_seq_iterate_sink`'s own
-/// (#725/#1565): a malformed key past whatever the consumer pulls is never
-/// detected *when the consumer stops early*.** #1629 taught the
-/// non-demand-aware `keys_unsorted` arms (`fold_lazy_keys_stage`) to raise
-/// on a #1194 malformed member by walking the whole object -- correct there
-/// because those arms already pay for a full walk regardless. This function
-/// exists specifically so `first(keys_unsorted[])`/`limit(n;
-/// keys_unsorted[])` do NOT pay for a full walk, so an unconditional
-/// whole-object check would defeat the point.
+/// **Deliberate divergence (#1770, ADR-0018's #2103 amendment): a malformed
+/// key past whatever the consumer pulls is never detected *when the consumer
+/// stops early*.** #1629 taught the non-demand-aware `keys_unsorted` arms
+/// (`fold_lazy_keys_stage`) to raise on a #1194 malformed member by walking
+/// the whole object -- correct there because those arms already pay for a full
+/// walk regardless. This function exists specifically so
+/// `first(keys_unsorted[])`/`limit(n; keys_unsorted[])` do NOT pay for a full
+/// walk, so an unconditional whole-object check would defeat the point.
 ///
 /// Two halves, and only one of them is a gap. **Per key**, for free:
 /// `DistinctKeyCursors::next` already decodes every key it yields (to hash
@@ -20302,10 +20300,8 @@ fn each_lazy_index_range_iterate_sink<S: EvalSemantics, V: DocumentValue>(
 /// for the whole walk, so asking costs it two bool reads, while a consumer
 /// that stopped early is never charged. What remains a gap is therefore
 /// exactly what #1770 scoped it to: a malformed key, or an unpaired tail,
-/// sitting *after* the last element a truncating consumer pulled -- the same
-/// way `each_lazy_seq_iterate_sink`'s doc comment above describes for a
-/// `map(f)` failure past what `first` needed. Pinned by the `..._1770`
-/// tests below; recorded in `docs/compliance/jq/limitations.md`.
+/// sitting *after* the last element a truncating consumer pulled. Pinned by
+/// the `..._1770` tests below; recorded in `docs/compliance/jq/limitations.md`.
 fn each_lazy_keys_iterate_sink<S: EvalSemantics, V: DocumentValue>(
     fields: &V::Fields,
     sorted: bool,
@@ -20378,62 +20374,21 @@ fn each_lazy_keys_iterate_sink<S: EvalSemantics, V: DocumentValue>(
     )
 }
 
-/// Demand-aware `Expr::Iterate` fan-out for a `LazySeq` (#1565): pulls
-/// directly from `seq`'s own `Iterator` impl one element at a time, unlike
-/// `fold_lazy_seq_stage`'s own `Expr::Iterate` arm, which drains it fully
-/// (running every buffered `map(f)` closure) before returning -- draining is
-/// exactly the O(n) cost `first(map(f) | .[] | g)` should not pay. `seq`
-/// yields `Result<LazyElem<V>, Control>`; only [`LazyElem::Cursor`]/
-/// [`LazyElem::Owned`] are real elements, an `Err` is a mid-`map` failure
-/// handled by [`drive_pipe_elements_generic`] itself.
-///
-/// **Deliberate divergence from real jq, and from the eager arm's own
-/// atomicity.** `fold_lazy_seq_stage`'s `Expr::Iterate` arm drains first, so
-/// a `map(f)` that fails on *any* element discards every element it already
-/// yielded -- matching real jq, where `map` builds the whole array before
-/// `.[]` can observe it. Pulling one at a time cannot preserve that: an
-/// element already handed to `sink` is already downstream. So
-/// `[1,"x",3] | first(map(.+1) | .[])` yields `2` here where jq errors.
-///
-/// This is the same trade #725 already made for `map(f) | first` (pinned by
-/// `test_generic_lazy_seq_first_after_map_skips_later_error_725`), widened
-/// from `first`/`.[0]` to `.[]`-under-demand: the point of a lazy `first` is
-/// to skip elements that cannot affect the requested output, and an element
-/// that errors is one such element.
-///
-/// **Since #2666 the trade applies only under a truncating consumer.** The
-/// body below reads `sink.budget()` and drains exactly that many elements
-/// before pushing the first -- all of them when the consumer is
-/// `Unbounded`, which is jq's atomicity at the O(n) buffer jq itself pays;
-/// one when it is `first`, which is bit-for-bit the #1565 pull. The
-/// paragraph this replaced said restoring atomicity "would mean draining
-/// the whole `seq` before emitting anything, which is exactly the O(n) cost
-/// #1565 exists to remove" -- true of an unconditional drain, and exactly
-/// what a *budgeted* one avoids. Pinned by
-/// `test_first_over_lazy_seq_iterate_skips_later_error_1565` and
-/// `test_map_iterate_atomicity_outside_truncators_2666`; recorded in
-/// `docs/compliance/jq/limitations.md` and ADR-0022.
+/// Demand-aware `Expr::Iterate` fan-out for a `LazySeq` (#1565, #2666, #8570):
+/// when every `map` stage on `seq` is inert (`expr_is_inert`, or in yq mode),
+/// pulls `sink.budget()` elements first and streams the tail on demand so an
+/// inert chain (`first(map(.) | .[])`, `first(map(tostring) | .[])`) stops
+/// early in O(1) work. When any stage is not inert in jq mode (`skip_is_observable`),
+/// drains the whole sequence (`usize::MAX`) before pushing anything downstream,
+/// matching jq 1.7.1's eager `[.[] | f]` atomicity for errors, `debug`,
+/// `stderr`, `input`, `break`, `halt` and `halt_error` (ADR-0022's #8570
+/// amendment).
 fn each_lazy_seq_iterate_sink<S: EvalSemantics, V: DocumentValue>(
     mut seq: LazySeq<V>,
     rest: &[Expr],
     optional: bool,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
-    // #2666: the validation window. Pull as many elements as the consumer
-    // will ever accept *before* pushing the first one, so a failure inside
-    // that window raises with nothing emitted -- the atomicity `map` has in
-    // jq, where the whole array is built before `.[]` can observe it.
-    //
-    // `Unbounded` (top level, `[..]`, `reduce`, `try`, `def` bodies, ..)
-    // pulls the whole `seq`: exactly `fold_lazy_seq_stage`'s `Expr::Iterate`
-    // arm's atomicity, at the O(n) buffer jq itself pays for the array.
-    // `AtMost(1)` (`first`, `.[0]`, `nth(0)`) pulls one element and pushes
-    // it -- bit-for-bit #1565's work, the 2M-element win untouched.
-    // `AtMost(n)` pulls `min(n, len)` first, so `limit(3; map(.+1) | .[])`
-    // on a 3-element array errors like jq, while `limit(1; ..)` still pulls
-    // one. Past the window the tail streams one element at a time exactly
-    // as before, so the remaining divergence is bounded to "an element past
-    // the window, when the consumer stopped before reaching it".
     // #5306: `group_by`'s groups cannot fail to be read, so there is nothing to validate ahead
     // of the first one: each goes on as the cursor sequence it is, undecoded.
     if let Some(groups) = seq.plain_groups() {
@@ -20448,9 +20403,18 @@ fn each_lazy_seq_iterate_sink<S: EvalSemantics, V: DocumentValue>(
             sink,
         );
     }
-    let window = match sink.budget() {
-        Budget::Unbounded => usize::MAX,
-        Budget::AtMost(n) => n,
+    // #2666 / #8570: when any `map` stage in jq mode is not inert, drain the
+    // whole sequence before pushing anything to `sink` (`usize::MAX`), matching
+    // jq's eager `map` atomicity. Inert chains (and yq mode) keep the sink's
+    // `Budget::AtMost(n)` validation window so inert truncating reads stay O(1)
+    // and keep the semi-index malformed-JSON skip (ADR-0018's #2103 amendment).
+    let window = if seq.skip_is_observable::<S>() {
+        usize::MAX
+    } else {
+        match sink.budget() {
+            Budget::Unbounded => usize::MAX,
+            Budget::AtMost(n) => n,
+        }
     };
     // No capacity pre-size: `LazySeq` has no `size_hint` (its source is an
     // iterator over an index it has not walked yet), so `lower` is always
@@ -20504,10 +20468,9 @@ fn each_lazy_seq_iterate_sink<S: EvalSemantics, V: DocumentValue>(
 /// only returning once finished, since that is the entire point), but the
 /// check itself is the same one definition either way.
 ///
-/// **Deliberate divergence**, the same shape [`each_lazy_seq_iterate_sink`]'s
-/// own doc comment already accepts for `LazySeq`: a malformed comma *after*
-/// whatever the consumer actually pulled is never detected, since the walk
-/// that would find it never runs past what was asked for. `first(.[])` on
+/// **Deliberate divergence (#1597, ADR-0018's #2103 amendment)**: a malformed
+/// comma *after* whatever the consumer actually pulled is never detected,
+/// since the walk that would find it never runs past what was asked for. `first(.[])` on
 /// `[1,,3]` still raises correctly (the fault is on the very first element
 /// examined); `first(.[])` on a well-formed `1` followed by a *later*
 /// malformed gap does not see it -- including the #2261 trailing-comma
@@ -39613,11 +39576,11 @@ fn group_iterate_chain(stage: &Expr) -> Option<&PipeStages> {
 /// than on the group decoded, which answers it alike unless:
 /// - a stage reads path context, whose answer a cursor sequence and the decoded array do not
 ///   give alike;
-/// - a `map(f)` stage is read by `first` or `.[0]` through nothing but further `map`s. Over a
-///   cursor sequence that `map` is lazy and the read pulls one element, skipping a later
-///   element's error (#725's divergence, recorded in the jq limitations page); over the decoded
-///   group it ran every element first and raised, as jq does, and the divergence must not
-///   spread to this spelling (ADR-0018).
+/// - a `map(f)` stage is read by `first` or `.[0]` through nothing but further `map`s. Before
+///   #8570 retired #725's skip for non-inert stages in jq mode, a lazy `map` over a cursor
+///   sequence pulled one element and skipped a later element's error, whereas over the decoded
+///   group it ran every element first and raised as jq does. This guard is now conservative and
+///   kept unchanged for now (#8650 tracks removing it).
 fn groups_take_rest(rest: &[Expr]) -> bool {
     let mut mapped = false;
     for stage in rest {
@@ -59983,27 +59946,26 @@ mod tests {
         );
     }
 
-    /// The window on `[1,2,"x"] | map(.+1) | .[]`, driven straight through
-    /// `each_lazy_seq_iterate_sink` with a sink of each budget. `AtMost(2)`
-    /// yields `2, 3` and never reaches the failing third element -- the new,
-    /// stated bound of the divergence. `AtMost(3)` and `Unbounded` pull the
-    /// failing element into the window and raise with nothing emitted.
+    /// The sink window on `each_lazy_seq_iterate_sink` (#2666, #8570):
+    /// - For non-inert `map(.+1)` over `[1,2,"x"]` in jq mode, #8570 drains
+    ///   all elements even under `AtMost(2)` so the failing third element
+    ///   raises with nothing emitted (matching jq 1.7.1).
+    /// - For inert `map(.)` over malformed JSON `[1,2,,4]`, `AtMost(2)`
+    ///   yields `1, 2` before reaching the malformed comma, while `AtMost(3)`
+    ///   and `Unbounded` pull the malformed element into the window and raise
+    ///   with nothing emitted (ADR-0022's #8570 amendment).
     #[test]
     fn lazy_seq_iterate_window_follows_the_sink_budget_2666() {
         use Budget::{AtMost, Unbounded};
-        let doc = br#"[1,2,"x"]"#;
-        let index = crate::json::JsonIndex::build(doc);
-        let root = index.root(doc);
-        let map_expr = super::super::parse("map(.+1)").expect("parses");
 
-        let run = |budget: Budget| -> (Vec<String>, Option<String>) {
+        let run = |doc: &[u8], filter: &str, budget: Budget| -> (Vec<String>, Option<String>) {
+            let index = crate::json::JsonIndex::build(doc);
+            let root = index.root(doc);
+            let map_expr = super::super::parse(filter).expect("parses");
             let seq = match eval_with_cursor(&map_expr, root) {
                 GenericResult::LazySeq(seq) => seq,
-                other => panic!("map(.+1) should be a LazySeq here, got {other:?}"), // patchcov: coverage tolerate-line reason="unreachable in a passing suite by design -- the fixture's map(.+1) is always a LazySeq; this arm is the test's own diagnostic (#2666)"
+                other => panic!("{filter} should be a LazySeq here, got {other:?}"), // patchcov: coverage tolerate-line reason="unreachable in a passing suite by design -- the fixture's map is always a LazySeq; this arm is the test's own diagnostic (#2666)"
             };
-            // A real truncating consumer stops once it has its `n`; a sink that
-            // kept answering `Continue` past its own budget would pull the tail
-            // and see the failing element regardless of the window.
             let take = match budget {
                 AtMost(n) => n,
                 Unbounded => usize::MAX,
@@ -60033,30 +59995,36 @@ mod tests {
             (got, err)
         };
 
-        let (got, err) = run(AtMost(2));
+        // Non-inert `map(.+1)`: jq mode drains all elements under every budget (#8570).
+        for budget in [AtMost(2), AtMost(3), Unbounded] {
+            let (got, err) = run(br#"[1,2,"x"]"#, "map(.+1)", budget);
+            assert!(
+                got.is_empty(),
+                "{budget:?}: nothing may be emitted, got {got:?}"
+            );
+            assert!(err.is_some(), "{budget:?}: must raise on element 2");
+        }
+
+        // Inert `map(.)` over malformed JSON `[1,2,,4]`: `Budget::AtMost` still governs the window.
+        let (got, err) = run(b"[1,2,,4]", "map(.)", AtMost(2));
         assert_eq!(
             got,
-            ["2", "3"],
-            "AtMost(2): the failing element is past the window"
+            ["1", "2"],
+            "AtMost(2): malformed comma is past the window"
         );
         assert!(err.is_none(), "AtMost(2): {err:?}");
 
-        let (got, err) = run(AtMost(3));
-        assert!(
-            got.is_empty(),
-            "AtMost(3): nothing may be emitted, got {got:?}"
-        );
-        assert!(
-            err.is_some(),
-            "AtMost(3): the failing element is inside the window"
-        );
-
-        let (got, err) = run(Unbounded);
-        assert!(
-            got.is_empty(),
-            "Unbounded: nothing may be emitted, got {got:?}"
-        );
-        assert!(err.is_some(), "Unbounded: atomic, like jq");
+        for budget in [AtMost(3), Unbounded] {
+            let (got, err) = run(b"[1,2,,4]", "map(.)", budget);
+            assert!(
+                got.is_empty(),
+                "{budget:?}: nothing may be emitted, got {got:?}"
+            );
+            assert!(
+                err.is_some(),
+                "{budget:?}: malformed comma is inside window"
+            );
+        }
     }
 
     /// #1909: [`reindex_bridge_is_identity`] claims to describe exactly when
@@ -63052,64 +63020,128 @@ mod tests {
 
     #[test]
     fn test_generic_lazy_seq_first_after_map_skips_later_error_725() {
-        // Accepted, deliberate divergence from real jq (see the
-        // `Expr::Builtin(Builtin::First) | Expr::index(0)` arm's own doc
-        // comment above `eval_single`'s `Pipe` fold): real jq's `map`
-        // eagerly builds the whole array first, so `map(f)|first` errors if
-        // *any* element fails, even ones past the first. `first`/`.[0]`'s
-        // pull-one-and-stop fast path only evaluates what's needed, so a
-        // failure on a later, un-pulled element is invisible here -- verified
-        // against real jq (`jq 1.7.1`): `[1,2,"x"]|map(.+1)|first` errors
-        // there (`string ("x") and number (1) cannot be added`) but succeeds
-        // below.
+        // Since #8570, jq mode drains `map(f) | first` and `map(f) | .[0]` in
+        // O(1) memory whenever any stage is not inert (`expr_is_inert`), so a
+        // later element's error surfaces just as in jq 1.7.1:
+        // `[1,2,"x"]|map(.+1)|first` raises `string ("x") and number (1) cannot
+        // be added`.
         let json = br#"[1,2,"x"]"#;
         let index = JsonIndex::build(json);
         let cursor = index.root(json);
         let value = cursor.value();
 
         let expr = crate::jq::parse("map(. + 1) | first").unwrap();
-        assert_eq!(
-            eval(&expr, value.clone())
-                .into_owned::<JqSemantics>()
-                .unwrap()
-                .unwrap(),
-            OwnedValue::Int(2)
+        let result = eval(&expr, value.clone());
+        assert!(result.is_error());
+        assert!(
+            result.error().unwrap().message.contains("cannot be added"),
+            "unexpected error: {:?}",
+            result.error()
         );
 
         let expr = crate::jq::parse("map(. + 1) | .[0]").unwrap();
+        let result = eval(&expr, value);
+        assert!(result.is_error());
+        assert!(
+            result.error().unwrap().message.contains("cannot be added"),
+            "unexpected error: {:?}",
+            result.error()
+        );
+
+        // An observable stage returning a cursor (`select(. > 0)`) still hands
+        // back `OneCursor` after draining in O(1) memory, and an empty result
+        // hands back `Null`.
+        let json = br"[1,2,3]";
+        let index = JsonIndex::build(json);
+        let value = index.root(json).value();
+        let expr = crate::jq::parse("map(select(. > 0)) | .[0]").unwrap();
+        let result = eval(&expr, value.clone());
+        assert!(matches!(result, GenericResult::OneCursor(_)));
+        assert_eq!(
+            result.into_owned::<JqSemantics>().unwrap().unwrap(),
+            OwnedValue::Int(1)
+        );
+        let expr = crate::jq::parse("map(select(. > 5)) | first").unwrap();
         assert_eq!(
             eval(&expr, value)
                 .into_owned::<JqSemantics>()
                 .unwrap()
                 .unwrap(),
-            OwnedValue::Int(2)
+            OwnedValue::Null
         );
     }
 
     #[test]
-    fn test_generic_first_pipe_iterate_after_lazy_stops_at_one_element_1565() {
-        // Durable, non-flaky proxy for #1565's perf claim: a later element
-        // that would *error* if evaluated proves it was never pulled, the
-        // same technique `test_generic_lazy_seq_first_after_map_skips_later_error_725`
-        // uses -- a wall-clock assertion would be flaky, this instead pins
-        // the *shape* of laziness. Covers all three lazy sources
-        // `fold_pipe_stages_sink` fans out over, plus the `keys` (sorted)
-        // case, which routes through owned strings instead of cursors.
-
-        // `LazySeq` (`map(f)`, #724/#725): `"x" + 1` on the second element
-        // would error if `first`'s `.[] | ...` tail ever pulled past the
-        // first mapped element.
-        let json = br#"[1, "x", "y"]"#;
+    fn test_lazy_seq_skip_guard_is_jq_only_8570() {
+        let json = br"[1, 2, 3]";
         let index = JsonIndex::build(json);
         let value = index.root(json).value();
-        let expr = crate::jq::parse("first(map(. + 1) | .[] | (. + 100))").unwrap();
+
+        // Inert stages: `skip_is_observable` stays false in both modes.
+        for filter in ["map(.)", "map(tostring)"] {
+            let expr = crate::jq::parse(filter).unwrap();
+            assert!(
+                matches!(
+                    eval(&expr, value.clone()),
+                    GenericResult::LazySeq(seq)
+                        if !seq.skip_is_observable::<JqSemantics>()
+                            && !seq.skip_is_observable::<YqSemantics>()
+                ),
+                "{filter}"
+            );
+        }
+
+        // Non-inert stages (may raise, effect, or break): fires in jq mode only.
+        for filter in [
+            "map(. + 1)",
+            "map(debug)",
+            "map(if . == 2 then break $l else . end)",
+            "map(if . == 3 then halt else . end)",
+        ] {
+            let expr = crate::jq::parse(filter).unwrap();
+            assert!(
+                matches!(
+                    eval(&expr, value.clone()),
+                    GenericResult::LazySeq(seq)
+                        if seq.skip_is_observable::<JqSemantics>()
+                            && !seq.skip_is_observable::<YqSemantics>()
+                ),
+                "{filter}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_generic_first_pipe_iterate_after_lazy_stops_at_one_element_1565() {
+        // Durable, non-flaky proxy for lazy `first(.. | .[])` stopping at one
+        // element: a later element that errors in the downstream tail proves
+        // the sink never pulled past element 0. Covers all three lazy sources
+        // `fold_pipe_stages_sink` fans out over, plus the `keys` (sorted) case.
+        //
+        // `LazySeq` (`map(f)`, #724/#725, #8570): inert `map` stages still
+        // stop at one element (downstream `error` on element 1 is never
+        // reached), while a non-inert `map(. + 1)` drains first and raises as
+        // jq 1.7.1 does.
+        let json = br"[1, 2, 3]";
+        let index = JsonIndex::build(json);
+        let value = index.root(json).value();
+        let expr = crate::jq::parse(
+            r#"first(map(.) | .[] | if . == 2 then error("touched") else . + 100 end)"#,
+        )
+        .unwrap();
         assert_eq!(
             eval(&expr, value)
                 .into_owned::<JqSemantics>()
                 .unwrap()
                 .unwrap(),
-            OwnedValue::Int(102)
+            OwnedValue::Int(101)
         );
+
+        let json = br#"[1, "x", "y"]"#;
+        let index = JsonIndex::build(json);
+        let value = index.root(json).value();
+        let expr = crate::jq::parse("first(map(. + 1) | .[] | (. + 100))").unwrap();
+        assert!(eval(&expr, value).is_error());
 
         // `LazyIndexRange` (an array's own `keys`/`keys_unsorted`, #684):
         // `error` on index `2` would fire if the iterate-after-`keys` tail
@@ -70382,20 +70414,10 @@ mod tests {
 
     #[test]
     fn test_generic_lazy_seq_computed_index_never_reaches_a_later_halt() {
-        // Same LazySeq-over-a-computed-index family as
-        // `test_generic_lazy_seq_computed_index_swallows_error_724` above,
-        // but for `halt`/`halt_error` (#791) instead of `error(...)`: `[0]`
-        // only needs the map's first element ("a"), so
-        // `materialize_lazy()`/`collect_owned()` never advance the
-        // underlying `LazySeq` far enough to touch the second element's
-        // `halt_error(7)` at all -- it isn't swallowed, it's simply never
-        // evaluated. Diverges from real jq, which builds the whole array
-        // eagerly before indexing and so *does* hit the halt: `jq -c
-        // '(keys_unsorted | map(if . == "b" then halt_error(7) else . end))
-        // [0]'` on `{"a":1,"b":2}` exits 7 with `b` on stderr (verified
-        // live). Confirmed live against this binary too: `succinctly jq -c`
-        // on the same query prints `"a"` and exits 0 -- documented here as
-        // an accepted laziness-driven divergence, not fixed.
+        // Since #8570, jq mode drains non-inert `map` stages under `[0]`, so
+        // `(keys_unsorted | map(if . == "b" then halt_error(7) else . end))[0]`
+        // on `{"a":1,"b":2}` now reaches element 1's `halt_error(7)` and
+        // returns `Halt(7)` — matching jq 1.7.1 (exits 7 with `b` on stderr).
         let json = br#"{"a":1,"b":2}"#;
         let index = JsonIndex::build(json);
         let value = index.root(json).value();
@@ -70406,12 +70428,8 @@ mod tests {
         .unwrap();
         let result = eval(&expr, value);
         assert!(
-            !matches!(result, GenericResult::Halt(_)),
-            "the halt is never reached, not swallowed after being reached: {result:?}"
-        );
-        assert_eq!(
-            result.collect_owned::<JqSemantics>().unwrap(),
-            vec![OwnedValue::String("a".to_string().into())]
+            matches!(result, GenericResult::Halt(7)),
+            "since #8570, jq mode drains non-inert map under [0]: {result:?}"
         );
     }
 
@@ -75424,9 +75442,10 @@ mod tests {
     }
 
     /// #7282 review: a `map(f)` read by `first` or `.[0]` keeps the decoded route, where `map`
-    /// runs every element and the second group element's error raises, as in jq 1.7.1; a lazy
-    /// `map` over the group's cursors would have pulled one element and skipped it (#725).
-    /// Other reads of a `map` still take the cursor route, and so do parenthesised spellings.
+    /// runs every element and the second group element's error raises, as in jq 1.7.1; before
+    /// #8570 retired #725's skip in jq mode, a lazy `map` over the group's cursors would have
+    /// pulled one element and skipped it. Other reads of a `map` still take the cursor route, and
+    /// so do parenthesised spellings.
     #[test]
     fn test_iterate_over_groups_keeps_map_first_atomic_7282() {
         let doc = r#"[{"a":1,"b":1},{"a":1,"b":"x"},{"a":2,"b":3}]"#;

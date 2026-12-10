@@ -4329,10 +4329,10 @@ is the revert that established what the other one costs.
    `eval_on_owned`'s round trip, so the fold sees the same array the wider spellings did. It
    materializes rather than passing the sequence on lazily, because the `.` is a
    materialization barrier in both orders: `[.[]] \| map(f) \| . \| first` *and* `[.[]] \| .
-   \| map(f) \| first` raise on a failing second element as jq's eager `map` does, where a
-   lazy sequence's `first` would not (#725's documented divergence, which must not spread to
-   a new spelling — the first cut of this fix passed the sequence on and did exactly that for
-   the second order). Materializing routed the one-element `(. \| .[0])` onto a gap the
+   \| map(f) \| first` raise on a failing second element as jq's eager `map` does, where at the
+   time a lazy sequence's `first` did not (the #725 divergence, since retired in jq mode by
+   #8570; at the time it could not be allowed to spread to a new spelling — the first cut of
+   this fix passed the sequence on and did exactly that for the second order). Materializing routed the one-element `(. \| .[0])` onto a gap the
    wider spellings already had: `embed_peel_step` matched a bare `Pipe` only, so a
    parenthesised stage on the owned route (`[.,.] \| (.[0]) \| path($x)`, `[.,.] \| (. \|
    max) \| path($x)`, `{k:.} \| (. \| .k) \| path($x)`) bridged and refused where jq answers
@@ -6311,10 +6311,11 @@ $ echo '{123: 1, "b": 2}' | sjq -c 'first(keys_unsorted[])'       # 123, exit 0 
 
 Found during #1629's own review. Unlike the early-exit arms above, this isn't obviously the same
 tradeoff: whether an early-exit *consumer* should pay to validate object shape it may never finish
-reading is a real, separate design question — the same one #725/#1565 already answered "no" to for
-a `map(f)` error under `first` (`docs/compliance/jq/limitations.md`, `each_lazy_seq_iterate_sink`'s
-own doc comment) — so resolving it here, one way or the other, is left to its own issue (#1770)
-rather than folded into #1629's own scope.
+reading is a real, separate design question — the same one #725/#1565 had originally answered "no"
+to for a `map(f)` error under `first` (#8570 has since retired that skip for non-inert `map`
+stages in jq mode while keeping ADR-0018's #2103 malformed-input skip for inert chains) — so
+resolving it here, one way or the other, was left to its own issue (#1770) rather than folded into
+#1629's own scope.
 
 `keys_unsorted | length` is not in this set at all — it reaches `effective_len`, which walks, and
 so has carried the check for free since #1628.
@@ -9848,124 +9849,9 @@ $ printf '1\n2\n' | jq -cn '[inputs]|length, input_line_number, (try input catch
 2  2  "e"  0                      # jq, and succinctly since #4303
 ```
 
-## A truncating consumer of `map(f)` skips the elements it never needed
-
-Real jq's `map(f)` is `[.[] | f]` — an array construction, and array construction is
-atomic: every element runs before anything downstream can observe the result, so a single
-failing element fails the whole expression even when the consumer only ever wanted the
-first output.
-
-`succinctly jq` evaluates `map(f)` as a lazy sequence (#724, #725) and pulls from it on
-demand, so a consumer that stops early never runs the elements past its stopping point —
-and an element that would have errored is one such element:
-
-```
-$ echo '[1,"x",3]' | jq          -c 'map(.+1) | first'          # error, exit 5
-$ echo '[1,"x",3]' | succinctly jq -c 'map(.+1) | first'        # 2, exit 0
-$ echo '[1,"x",3]' | jq          -c 'first(map(.+1) | .[])'     # error, exit 5
-$ echo '[1,"x",3]' | succinctly jq -c 'first(map(.+1) | .[])'   # 2, exit 0
-```
-
-Only the last `map` of a chain is skipped this way.
-A program the call machine takes (one that holds a recursive `def`, the default since #7977's step 6) runs `map(f)` as jq's array construction, so there the skipped element still raises, as in jq: over `[1,"x",3]`, `def f: if length > 0 then (map(.+1) | .[]), (.[1:] | f) else empty end; first(f)` is jq's `string ("x") and number (1) cannot be added`, exit 5, and `2` on the shipped evaluators.
-On a large document the machine runs a `map(f)` or `[...]` head (#8564), and the stages after a `sort_by(f)` (#8311), as the shipped evaluator's lazy sequence, and since [#8582](https://github.com/rust-works/succinctly/issues/8582) it lets that sequence stop early at `first` or `.[0]` only when every `map` stage before it is inert (it can neither raise nor have an effect, the test #7565 uses), so no element it skips could change the answer.
-Every other `map(f)` there runs `f` on every element before its consumer sees a result, as jq does: `map(f) | length`, `first`, `.[0]` and `last` keep only the count or the one result they return, and any other consumer, such as `.[k]` or `.[:k]`, gets the whole array.
-Since [#7565](https://github.com/rust-works/succinctly/issues/7565) a `map(g)` joins the chain of the `map(f)` before it only when `g`, or every stage already on the chain, can neither raise nor have an effect, so `map(f) | map(g) | first` runs `f` on every element, as jq does, and `g` on the first only.
-Before #7565 the stages ran element by element, which also let `g`'s error, `debug` line or `input` come before `f` had run on a later element, with no truncating consumer at all.
-
-Deliberate, and the whole point of the laziness: skipping elements that cannot affect the
-requested output is the optimization, and restoring jq's atomicity would mean draining the
-sequence before emitting anything — reinstating exactly the O(n) cost
-[#1565](https://github.com/rust-works/succinctly/issues/1565) removed (a 2M-element
-`first(map(.+1) | .[] | .+1)` went from ~1.8 s to ~0.04 s).
-
-**The bound is enforced, not accidental (#2666).** Before #2666 the bound was wherever the
-consumer happened to stop, and `map(f) | .[]` with *no* truncating consumer at all — bare, in
-a pipe, under `try`/`?`/`//`, in a `def` body, as a `foreach` source — leaked the prefix
-`2` to stdout before raising, because the iterate consumer streamed one element at a time
-regardless of who was downstream. It now asks: every sink carries a
-[`Budget`](../../../src/jq/eval_generic.rs) (`Unbounded` unless a truncating consumer says
-`AtMost(n)`), and `each_lazy_seq_iterate_sink` validates the first `n` elements of `map(f)`
-*before* the first output leaves — all of them when unbounded. So the divergence is bounded
-by:
-
-> **at least** the first `n` elements of `map(f)` are validated before the first output, where
-> `n` is the truncating consumer's count; an element past that window is run only if the
-> consumer's remaining stages pull it.
-
-"At least", not "exactly": a stage after `.[]` that *expands* an element (`(.,.)`) or that a
-`try`/`//`/`as` closure interposes resets the count upward, so more may be validated than the
-consumer strictly needed — the safe direction. `nth(k; ..)` and `.[k]` validate `k + 1`
-elements whatever bound the consumer behind them carries, because that is how many they must
-examine; `limit(n; ..)` composes with the consumer behind it (`first(limit(3; ..))` validates
-one).
-
-`limit(2; ..)` on `[1,2,"x"]` is the worked example of what still diverges — two elements
-are pulled, both good, the consumer stops, the third is never run — while `limit(2; ..)` on
-`[1,"x",3]` now errors like jq because the failing element is inside the window. Anything
-that has to see the whole array still errors, in both tools, and bare `map(f) | .[]` has
-moved into this block:
-
-```
-$ echo '[1,"x",3]' | succinctly jq -c 'map(.+1)'                    # error, exit 5
-$ echo '[1,"x",3]' | succinctly jq -c 'map(.+1) | .[]'              # error, exit 5, no output
-$ echo '[1,"x",3]' | succinctly jq -c 'try (map(.+1)|.[]) catch "c"' # "c"
-$ echo '[1,"x",3]' | succinctly jq -c 'map(.+1) | last'             # error, exit 5
-$ echo '[1,"x",3]' | succinctly jq -c '[map(.+1) | .[]]'            # error, exit 5
-$ echo '[1,"x",3]' | succinctly jq -c 'limit(3; map(.+1) | .[])'    # error, exit 5
-```
-
-Two shapes that used to diverge now match jq for free: `first(try (map(f)|.[]) catch c)`
-and `first((map(f)|.[]) // 0)`. A `try`/`//` interposes its own closure between `first` and
-the producer, and that closure carries the `Unbounded` default — so `map` is atomic inside
-it, and `try` sees an error and no output, as in jq. The cost is real and accepted under
-ADR-0018's decision order: those shapes, and `label $o | (map(f) | .[] | ., break $o)` (jq's
-own `first`, whose `break` no static budget can see), run in ~0.58 s on 2M elements against
-the flat `first(map(f) | .[])`'s 0.047 s — roughly jq's own 0.48 s, rather than the 11× lead
-the divergence used to buy them. A forwarding wrapper *is* applied at one place, for the
-opposite reason: the parenthesised `first((map(f) | .[]) | g)` is the same program as the flat
-spelling and must answer and run alike, which it now does. See
-[ADR-0022](../../adrs/adr-0022.md).
-
-Pinned by [`test_map_iterate_atomicity_outside_truncators_2666`](../../../tests/jq_cli_tests.rs)
-(every row above, both directions, one assertion each — the preserved rows carry the
-divergent literal on purpose so the boundary is pinned from both sides),
-[`test_generic_lazy_seq_first_after_map_skips_later_error_725`](../../../tests/jq_cli_tests.rs)
-(the `map(f) | first` / `map(f) | .[0]` spelling) and
-[`test_first_over_lazy_seq_iterate_skips_later_error_1565`](../../../tests/jq_cli_tests.rs)
-(the `first(map(f) | .[] | g)` spelling, plus the draining counter-cases above).
-
-**One more wrinkle: `.[0]` and `.[0.0]` don't agree.** `eval_generic.rs`'s lazy-sequence fold
-keys the skip-the-rest fast arm off the literal AST shape `Expr::Index { idx: 0, key: None }`
-(#1401), which only a bare integer-literal `.[0]` parses to -- `.[0.0]` folds to a different
-node and falls through to the eager evaluator instead, so it does *not* get the skip and
-raises exactly like real jq does for both spellings:
-
-```
-$ echo '[1,2,3]' | succinctly jq -c 'map(if . > 1 then error("boom") else . end) | .[0]'   # 1, exit 0
-$ echo '[1,2,3]' | succinctly jq -c 'map(if . > 1 then error("boom") else . end) | .[0.0]' # error, exit 5
-$ echo '[1,2,3]' | jq          -c 'map(if . > 1 then error("boom") else . end) | .[0]'     # error, exit 5 (both spellings)
-```
-
-`.[0]` and `.[0.0]` are equivalent everywhere else in this codebase -- that equivalence is
-the whole premise of #1088's spelling preservation, asserted for reading, `del`,
-`setpath`/`=`/`|=` and `getpath` by
-[`tests/jq_index_number_invariant_tests.rs`](../../../tests/jq_index_number_invariant_tests.rs)
--- this lazy-fold fast arm is the one place the spelling changes the answer. Pinned by
-[`test_lazy_seq_first_index_zero_vs_float_spelling_disagree_2174`](../../../tests/jq_cli_tests.rs).
-Left as-is
-rather than widened to also match `.[0.0]` ([#2174](https://github.com/rust-works/succinctly/issues/2174)):
-widening would make both spellings agree, but on the *divergent* side, spreading this
-limitation to a second spelling where ADR-0018 says matching jq is plainly possible instead
-(#1401's own comment on the fast arm records the same reasoning). `Expr::Index { idx: 0, key:
-None }`'s pinning is correct and does not need to change even if this limitation is ever
-lifted for `.[0]` itself -- only then would widening the arm become the right move, not
-before.
-
 ## A truncating consumer of `keys_unsorted[]` skips a malformed member it never needed
 
-Sibling of the `map(f)` divergence directly above, for the same underlying reason: a
-[#1194](https://github.com/rust-works/succinctly/issues/1194) malformed object member
+A [#1194](https://github.com/rust-works/succinctly/issues/1194) malformed object member
 (a non-string key, or an unpaired trailing member with no value) is detected by walking
 the object, and a demand-aware consumer that stops pulling early never walks past its own
 stopping point.
@@ -9994,18 +9880,21 @@ $ echo '{"a":1,"b"}'   | succinctly jq -c 'first(keys_unsorted[])'   # "a", exit
 $ echo '{"a":1,123:2}' | succinctly jq -c 'keys_unsorted[]'          # error, exit 5 (unaffected -- always exhausts)
 ```
 
-Deliberate, for the same reason the `map(f)` divergence above is: restoring the check here
-would mean walking past the point the demand-aware sink stopped, defeating the reason
-`each_lazy_keys_iterate_sink` (`src/jq/eval_generic.rs`) exists rather than routing through
-the already-checked, always-walks `fold_lazy_keys_stage`. Pinned by
-[`test_jq_keys_unsorted_demand_aware_raises_on_pulled_malformed_key_1770`](../../../tests/jq_cli_tests.rs)
+An inert `map` (one whose stages pass `expr_is_inert`, such as `map(.)` or `map(tostring)`)
+over `keys_unsorted` under `first`/`limit`/`nth` or `.[0]` shares the same skip (#8570;
+ADR-0018's #2103 amendment covers it).
+
+Deliberate: restoring the check here would mean walking past the point the demand-aware
+sink stopped, defeating the reason `each_lazy_keys_iterate_sink` (`src/jq/eval_generic.rs`)
+exists rather than routing through the already-checked, always-walks `fold_lazy_keys_stage`.
+Pinned by [`test_jq_keys_unsorted_demand_aware_raises_on_pulled_malformed_key_1770`](../../../tests/jq_cli_tests.rs)
 and
 [`test_jq_keys_unsorted_demand_aware_still_known_gap_past_what_it_pulled_1770`](../../../tests/jq_cli_tests.rs).
 
 ## A truncating consumer of a plain array `.[]` skips a malformed comma it never needed
 
-Sibling of the `map(f)`/`keys_unsorted[]` divergences above, for the same underlying
-reason. [#1597](https://github.com/rust-works/succinctly/issues/1597) gave `.[]` over a
+Sibling of the `keys_unsorted[]` divergence above, for the same underlying reason.
+[#1597](https://github.com/rust-works/succinctly/issues/1597) gave `.[]` over a
 real array its own demand-aware walk (`each_lazy_array_iterate_sink`,
 `src/jq/eval_generic.rs`) so `first(.[])`/`limit(n; .[])` stop pulling cursors after `n`
 elements instead of materializing every one first (a 2M-element array's `first(.[] | .)`
@@ -10019,6 +9908,11 @@ $ printf '[,1,3]' | succinctly jq -c 'first(.[])'   # error, exit 5 (malformed c
 $ printf '[1,,3]' | succinctly jq -c 'first(.[])'   # 1, exit 0    (malformed comma is past element 1)
 $ printf '[1,,3]' | succinctly jq -c '.[]'          # error, exit 5 (unaffected -- always exhausts)
 ```
+
+An inert `map` under `first`/`limit`/`nth` or `.[0]` shares the same skip (#8570): on
+`[1,2,,4]`, `first(map(.) | .[])`, `limit(1; map(.) | .[])`, `nth(0; map(.) | .[])` and
+`map(.) | .[0]` answer `1`, while `map(.) | .[]` exits 5 (covered by ADR-0018's #2103
+amendment).
 
 A bound *larger* than what the array can supply before the defect still reaches it, and
 still streams whatever was already confirmed good first — the same shape the
@@ -10034,7 +9928,7 @@ than one it stopped short of. The `keys_unsorted[]` entry's own `limit(2; ...)` 
 already established this exact shape for objects; this is its array counterpart, not a new
 kind of gap.
 
-Deliberate, for the same reason the two divergences above are: restoring the check here
+Deliberate, for the same reason the `keys_unsorted[]` divergence above is: restoring the check here
 would mean walking past the point the demand-aware sink stopped, defeating the reason
 `each_lazy_array_iterate_sink` exists rather than routing through the always-eager
 `collect_cursors_checked`. Objects are unaffected by this specific change — a plain `.[]`
@@ -13970,13 +13864,11 @@ where it was `Owned(Object)`; `into_owned` and `collect_owned` report a node's d
 `Err`.
 
 Three visible consequences, all the array's. `--preserve-input` keeps a repeated key inside a node
-the object holds (`{a: .dup}` prints `{"a":{"k":1,"k":2}}`, as `[.dup]` does). The lazy `map`
-trade (#725, `test_map_iterate_atomicity_outside_truncators_2666`) now reaches `.a` of an object
-that holds the document: `{a: .} | .a | first(map(f) | .[])`, `| limit(1; map(f) | .[])`, `|
-map(f) | .[0]`, `| map(f) | first` and `| nth(0; map(f) | .[])` yield the first element like the
-document's own spellings instead of raising on a later element, and `try (...) catch` around them
-no longer catches, because `.a` is a node, not an owned copy. (`{a: ., b: 1} | .a | ...` still
-raises: only an object that holds a node keeps `.a` one.) A `succinctly` extension that reads
+the object holds (`{a: .dup}` prints `{"a":{"k":1,"k":2}}`, as `[.dup]` does). An inert lazy `map`
+(`map(.)`, `map(tostring)`) over `.a` of an object that holds the document keeps its malformed-JSON
+skip under `first`/`limit`/`nth`/`[0]` like the document's own spellings (#8570 retired the error
+skip for non-inert `map` stages everywhere, so `{a: .} | .a | first(map(.+1) | .[])` and its
+siblings now raise as jq does). A `succinctly` extension that reads
 the node's position (`line`, `at_offset`) answers for the node, so `{a: .o} | .a | line` is the
 node's line where the owned copy had none. The nesting-depth ceiling is checked where a node is read, so `{k: .}` over a document nested past it answers where the owned object raised the depth error (jq, with no such limit, answers). yq mode keeps its owned routes.
 

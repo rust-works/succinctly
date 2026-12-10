@@ -44,9 +44,9 @@ fn run_over_file(program: &str, input: &str) -> Result<((String, String, i32), b
     Ok(((stdout, stderr, exit), taken))
 }
 
-/// `(program, input, stdout, stderr, exit, whether the shipped route agrees)`. The shipped route
-/// is the same program without the `def` (where the `def` is not called); its lazy `first`
-/// skips the elements after the first (#725, `docs/compliance/jq/limitations.md`).
+/// `(program, input, stdout, stderr, exit, whether the shipped route runs the row)`. The shipped
+/// route is the same program without `DEF`; only rows that call `d(...)` omit it (since #8570, the
+/// shipped route agrees on `map(. + 1) | .[0]` and `map(debug) | .[0]` too).
 const ROWS: &[(&str, &str, &str, &str, i32, bool)] = &[
     ("map(. + 1) | length", "[1,2,3]", "3\n", "", 0, true),
     (
@@ -81,7 +81,7 @@ const ROWS: &[(&str, &str, &str, &str, i32, bool)] = &[
         "",
         "jq: error (at <stdin>:0): string (\"x\") and number (1) cannot be added\n",
         5,
-        false,
+        true,
     ),
     ("map(. + 1) | first", "[]", "null\n", "", 0, true),
     ("map(. + 1) | .[-1]", "[1,2,3]", "4\n", "", 0, true),
@@ -123,7 +123,7 @@ const ROWS: &[(&str, &str, &str, &str, i32, bool)] = &[
         "1\n",
         "[\"DEBUG:\",1]\n[\"DEBUG:\",2]\n[\"DEBUG:\",3]\n",
         0,
-        false,
+        true,
     ),
     (
         "map(debug) | length",
@@ -159,7 +159,7 @@ const ROWS: &[(&str, &str, &str, &str, i32, bool)] = &[
         "\"x\"\n",
         "",
         0,
-        false,
+        true,
     ),
     ("map(. + 1) | length | . * 2", "[1,2,3]", "6\n", "", 0, true),
     ("map(d(1) + 1) | .[0]", "[1,2,3]", "2\n", "", 0, false),

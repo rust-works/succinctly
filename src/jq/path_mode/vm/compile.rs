@@ -4747,8 +4747,9 @@ impl<'e> Compiler<'_, 'e> {
     ///
     /// jq builds the array (`[.[] | f]`) and then reads it, so running `f` on every element in
     /// order and keeping a count, sum, single element, or bounded trailing ring answers what jq
-    /// answers, with every effect and error of `f` in jq's order: unlike the shipped route's lazy
-    /// `first` (#725), no element is skipped, and for `add` the first catchable `+` error is
+    /// answers, with every effect and error of `f` in jq's order: like jq (and unlike the shipped
+    /// route's former lazy `first` under #725, since retired by #8570), no element is skipped, and
+    /// for `add` the first catchable `+` error is
     /// deferred until the walk finishes so a later error, `break`, `halt` or effect in `f` takes
     /// precedence as in jq 1.7.1. Not where the register tracks a path or a `?//` pattern stores,
     /// not in `compile_for_value`, not in yq mode, and not in a program with an extension.
