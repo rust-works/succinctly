@@ -7687,8 +7687,13 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         self.peek() == Some(b'?') && Self::is_ws_break_or_eoi(self.peek_at(1))
     }
 
-    /// Parse the key node of an explicit flow entry, with the `? ` indicator already
-    /// consumed and the key's BP node already open.
+    /// Parse the key node of an explicit flow entry, with the `? ` indicator and the
+    /// key's properties already consumed and the key's BP node already open.
+    ///
+    /// The caller consumes the properties with [`Self::parse_flow_node_properties`]
+    /// *before* opening the node, as for a flow value (#8666). The node's text then
+    /// starts after them, so a comment or line break between a property and the key
+    /// (or the terminator of an empty key) is not read as the key's text.
     ///
     /// Records the key's own text end. Nested flow containers open and end BP nodes of
     /// their own, so none is recorded for them — doing so would clobber the innermost
@@ -7699,6 +7704,12 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// consuming it, folding the indicator and its space into the key text (#402).
     fn parse_explicit_flow_key_node(&mut self) -> Result<(), YamlError> {
         match self.peek() {
+            // An alias is the whole key (`{? *a : v}`), as on an implicit key; after a
+            // property it is refused (`PropertyOnAlias`), as yq refuses it.
+            Some(b'*') => {
+                let key_end = self.record_key_alias()?;
+                self.set_bp_text_end(key_end);
+            }
             Some(b'{') => {
                 self.parse_flow_mapping()?;
             }
@@ -7768,8 +7779,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         // Skip `?`
         self.advance();
         self.skip_flow_whitespace();
+        self.parse_flow_node_properties()?;
 
-        // Parse key - can be scalar, quoted, flow mapping, or flow sequence
+        // Parse key - can be scalar, quoted, alias, flow mapping, or flow sequence
         self.set_ib();
         self.write_bp_open();
         self.parse_explicit_flow_key_node()?;
@@ -8483,6 +8495,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             if explicit {
                 self.advance();
                 self.skip_flow_whitespace();
+                self.parse_flow_node_properties()?;
             } else if self.peek() == Some(b':')
                 && (first_entry || Self::is_ws_break_or_eoi(self.peek_at(1)))
             {
@@ -9074,10 +9087,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// the only guard, since FRK4 is a parses-only corpus case.
     fn parse_explicit_flow_unquoted_key(&mut self) -> Result<usize, YamlError> {
         // #224 (was #369's reject-only gate): the `? key : value` form in flow
-        // context is a fourth way to reach a plain scalar at node start.
-        // `parse_explicit_flow_key_node` dispatches here with nothing
-        // stripped first (it has no anchor/tag handling of its own), so this
-        // is where a leading tag genuinely gets consumed for this form.
+        // context is a fourth way to reach a plain scalar at node start. The
+        // callers of `parse_explicit_flow_key_node` have consumed the key's
+        // properties (#8666), so this is a re-check, as in `parse_flow_unquoted_key`.
         self.record_flow_tag()?;
 
         let start = self.pos;
