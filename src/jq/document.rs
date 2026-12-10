@@ -942,6 +942,13 @@ pub trait DocumentCursor: Sized + Copy + Clone {
         false
     }
 
+    /// A scalar node written as itself -- anchor, tag, quoting or block style and line comment, with
+    /// the document's header and head comments above a document's own content (#8662). `None` for a
+    /// format with no YAML writer, and for a scalar that does not decode.
+    fn yaml_scalar_node_text(&self, _indent: IndentSpec) -> Option<String> {
+        None
+    }
+
     /// Whether the document holds a comment anywhere -- a line, head or foot comment, or a
     /// header line yq reads as one -- so a writer that would look for comments node by node can
     /// skip the walk on a document without any (#6922). `false` for formats with no comments.

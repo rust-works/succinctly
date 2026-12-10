@@ -7267,11 +7267,16 @@ fn yq_node_yaml_text<S: EvalSemantics, C: DocumentCursor>(
                 text.push_str(&comment);
             }
         }
+        // #8662: a scalar is written as the value of a `key:` is.
+        None if !container => {
+            text.push_str(&cursor.yaml_scalar_node_text(IndentSpec::spaces(indent))?);
+        }
         None => cursor
             .stream_yaml_as_document(&mut text, IndentSpec::spaces(indent), false)
             .ok()?,
     }
-    if own_lines {
+    // A scalar document's own foot comment, which the container writer prints itself.
+    if own_lines || (alias.is_none() && !container) {
         for line in cursor.foot_comment_raw() {
             text.push('\n');
             text.push_str(&line);

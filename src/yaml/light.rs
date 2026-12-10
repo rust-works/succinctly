@@ -1558,7 +1558,6 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         // (`-p json`) never has a header: real yq only preprocesses one
         // for its YAML decoder.
         let is_document = self_.is_document_content();
-        let is_first_document = self_.bp_pos == FIRST_DOCUMENT_BP;
         // A scalar/null/alias root's head is only kept on the *first*
         // document -- the `--header-preprocess` header covers that case
         // regardless of kind. A later document's scalar root drops its
@@ -1588,16 +1587,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
             None
         };
         if is_document {
-            if is_first_document {
-                // #5416: yq keeps this header apart from the document, so a colorizer must too.
-                let _region = RegionGuard::enter(StreamRegion::LeadingContent);
-                write_yq_header(out, self_.text, self_.index)?;
-            }
-            // Behind a byte-order mark no header holds the first document's leading block, so a scalar
-            // root there drops its head as a later document's does (#7084).
-            if (is_first_document && !self_.index.after_bom()) || is_collection_root {
-                self_.write_head_comments_at(out, "", self_.bp_pos)?;
-            }
+            self_.write_document_head(out, is_collection_root)?;
         } else if is_collection_root {
             // #4256: a container that is a bare-dash item's value prints the comment after its
             // dash as a head line (`.a[1]` on `- # own` / `  c: 2` is `# own` / `c: 2` in yq);
@@ -1725,6 +1715,27 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
             } else if let Some((wrapper_bp, item_bp)) = item {
                 self_.write_item_foot_comments_at(out, "", wrapper_bp, item_bp)?;
             }
+        }
+        Ok(())
+    }
+
+    /// What stands above a document's own content: the header yq slurps off the first document,
+    /// then its leading comment block. Behind a byte-order mark no header holds the first
+    /// document's leading block, so a scalar root there drops its head as a later document's does
+    /// (#7084).
+    fn write_document_head<Out: core::fmt::Write>(
+        &self,
+        out: &mut Out,
+        is_collection_root: bool,
+    ) -> core::fmt::Result {
+        let is_first_document = self.bp_pos == FIRST_DOCUMENT_BP;
+        if is_first_document {
+            // #5416: yq keeps this header apart from the document, so a colorizer must too.
+            let _region = RegionGuard::enter(StreamRegion::LeadingContent);
+            write_yq_header(out, self.text, self.index)?;
+        }
+        if (is_first_document && !self.index.after_bom()) || is_collection_root {
+            self.write_head_comments_at(out, "", self.bp_pos)?;
         }
         Ok(())
     }
@@ -10048,6 +10059,32 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
         self.resolve_bare_seq_item()
             .sequence_item_wrapper()
             .is_some()
+    }
+
+    fn yaml_scalar_node_text(&self, indent: IndentSpec) -> Option<String> {
+        let node = self.resolve_bare_seq_item();
+        let mut head = String::new();
+        if node.is_document_content() {
+            node.write_document_head(&mut head, false).ok()?;
+        }
+        let child_indent: String = core::iter::repeat(indent.unit).take(indent.width).collect();
+        let mut value = String::new();
+        let comment_placed = write_deferred_value_with_header_comment(
+            &mut value,
+            &node,
+            &child_indent,
+            indent.width,
+            indent.unit,
+            false,
+        )
+        .ok()?;
+        // The writer leads with the space that follows a `key:`.
+        let value = value.strip_prefix(' ').unwrap_or(&value);
+        head.push_str(value);
+        if !comment_placed && !value.is_empty() {
+            write_line_comment(&mut head, node.line_comment_raw()).ok()?;
+        }
+        Some(head)
     }
 
     fn style_less(&self) -> bool {
