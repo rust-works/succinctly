@@ -1290,13 +1290,25 @@ fn seq_pin_with_7718_tail(
     if s.status != r182.status || r171.status != r182.status || wrong_value(s, r171, r182, shape) {
         return false;
     }
-    let channel_matches = |sc: &[u8], c171: &[u8], c182: &[u8]| -> bool {
-        let (sl, l171, l182) = (lines(sc), lines(c171), lines(c182));
+    fn split(b: &[u8]) -> Vec<&[u8]> {
+        b.split_inclusive(|&c| c == b'\n').collect()
+    }
+    let channel = |sc: &[u8], c171: &[u8], c182: &[u8]| -> Option<bool> {
+        let (sl, l171, l182) = (split(sc), split(c171), split(c182));
         let n = l171.len();
-        sl.len() == l182.len() && n <= sl.len() && sl[..n] == l171[..] && sl[n..] == l182[n..]
+        if sl.len() == l182.len() && n <= sl.len() && sl[..n] == l171[..] && sl[n..] == l182[n..] {
+            Some(n < l182.len())
+        } else {
+            None
+        }
     };
-    channel_matches(&s.stdout, &r171.stdout, &r182.stdout)
-        && channel_matches(&s.stderr, &r171.stderr, &r182.stderr)
+    match (
+        channel(&s.stdout, &r171.stdout, &r182.stdout),
+        channel(&s.stderr, &r171.stderr, &r182.stderr),
+    ) {
+        (Some(out_dropped), Some(err_dropped)) => out_dropped || err_dropped,
+        _ => false,
+    }
 }
 
 /// The recorded divergence a difference falls under, if any. Each is a deliberate, documented
@@ -2382,7 +2394,14 @@ mod tests {
             values_before_nul_in(&files, true).expect("the 1.7.1 reader"),
             Some(vec![b"\"\"".to_vec()])
         );
-        // 4,095-byte read boundary: enough bytes follow the NUL to fill the 4,095-byte read.
+        // 4,095-byte read boundary: 4,095 bytes fill the read (not `is_last`), whereas 4,094 bytes
+        // hit EOF inside the read (`is_last`, triggering `#2998`).
+        let mut short = b"\x1e\x1e\"\"\x00".to_vec();
+        short.resize(4094, b' ');
+        assert_eq!(
+            values_before_nul(&short, true).expect("the 1.7.1 reader"),
+            Some(Vec::new())
+        );
         let mut long = b"\x1e\x1e\"\"\x00".to_vec();
         long.resize(4095, b' ');
         assert_eq!(
@@ -2509,6 +2528,65 @@ mod tests {
         assert_eq!(
             classify(&stream, &extra, &r171, &r182, shape, &facts),
             Class::BugSplit
+        );
+
+        // Missing trailing newline on the split case is a bug, not recorded.
+        let no_nl = tb(&s.stdout[..s.stdout.len() - 1], b"", 0);
+        assert_eq!(
+            classify(&stream, &no_nl, &r171, &r182, shape, &facts),
+            Class::BugSplit
+        );
+
+        // Missing trailing newline or extra blank line when r171 == r182 (no actual `#2998` drop)
+        // must classify as `BugAgree`, never `Recorded`.
+        let agree = tb(b"\x1e[\"V\",0,\"a.json\",1]\n", b"", 0);
+        let agree_no_nl = tb(b"\x1e[\"V\",0,\"a.json\",1]", b"", 0);
+        let agree_blank = tb(b"\x1e[\"V\",0,\"a.json\",1]\n\n", b"", 0);
+        assert_eq!(
+            classify(&stream, &agree_no_nl, &agree, &agree, shape, &facts),
+            Class::BugAgree
+        );
+        assert_eq!(
+            classify(&stream, &agree_blank, &agree, &agree, shape, &facts),
+            Class::BugAgree
+        );
+
+        // Mismatched stderr line or exit status is still a bug.
+        let bad_err = tb(&s.stdout, b"jq: ignoring parse error: unexpected\n", 0);
+        assert_eq!(
+            classify(&stream, &bad_err, &r171, &r182, shape, &facts),
+            Class::BugSplit
+        );
+        let bad_status = tb(&s.stdout, b"", 5);
+        assert_eq!(
+            classify(&stream, &bad_status, &r171, &r182, shape, &facts),
+            Class::BugSplit
+        );
+
+        // NUL inside a string in abandoned text before the first RS + 4,095-byte read + `#2998`
+        // drop: `r171` truncates at the NUL (`Unfinished abandoned text at EOF`), so only the
+        // `nul_twin` fallback `(t171, t182)` carries the pinned 1.7.1 prefix and `#7718` tail.
+        let mut nul_stream = b" \"\x00\"\x1e0\n".to_vec();
+        nul_stream.extend(std::iter::repeat_n(b' ', 4093));
+        nul_stream.extend_from_slice(b"7 8\n\x1e\"ab ");
+        let r171_cut = tb(
+            b"\x1e[\"E\",\"Unfinished abandoned text at EOF at line 1, column 2\",\"a.json\",0]\n",
+            b"",
+            0,
+        );
+        let twin_facts = Facts {
+            nul_twin: Some((r171.clone(), r182.clone())),
+            last_read_holds_rs: last_read_holds_rs(&nul_stream),
+            ..Facts::default()
+        };
+        assert!(twin_facts.last_read_holds_rs);
+        assert_eq!(
+            recorded(&nul_stream, &s, &r171_cut, &r182, shape, &twin_facts),
+            Some("#7718 --seq reads past 1.7.1 drop")
+        );
+        assert_eq!(
+            classify(&nul_stream, &s, &r171_cut, &r182, shape, &twin_facts),
+            Class::Recorded
         );
     }
 }
