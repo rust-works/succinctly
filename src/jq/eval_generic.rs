@@ -54811,6 +54811,11 @@ fn eval_owned_identity_as<S: EvalSemantics, V: DocumentValue>(
     // yq's `as` runs its body once, with the variable unset, when the source
     // has no output (#4139); see `eval::yq_runs_as_body_without_source`.
     if S::TAG == EvalTag::Yq && bound_values.is_empty() && control.is_none() {
+        if let Some(flow) =
+            owned_identity_as_body_reemit::<S, V>(body, rest, value, id, optional, tail.reborrow())
+        {
+            return flow;
+        }
         return eval_owned_identity_spliced::<S, V>(
             body,
             rest,
@@ -54824,6 +54829,19 @@ fn eval_owned_identity_as<S: EvalSemantics, V: DocumentValue>(
         // `bind`, not the rewritten source: `is_identity_passthrough` is a
         // question about what the user wrote.
         let substituted = substitute_bound_var_from::<S>(bind, body, var, &bound, origin);
+        if let Some(flow) = owned_identity_as_body_reemit::<S, V>(
+            &substituted,
+            rest,
+            value,
+            id,
+            optional,
+            tail.reborrow(),
+        ) {
+            match flow {
+                Flow::Exhausted => continue,
+                other => return other,
+            }
+        }
         match eval_owned_identity_spliced::<S, V>(
             &substituted,
             rest,
@@ -56059,6 +56077,206 @@ fn owned_identity_after_prefetch(
     }
 }
 
+/// Whether a union stage of the yq-mode owned identity pipe `stages` follows another stage, nested
+/// pipes read flat (#8052). yq runs such a union over the whole list the stages before it made,
+/// each branch over every entry before the next (#2451 rule 1), where this route ran it per value:
+/// `map(key, .)` over `{x: 1, y: 2}` is `["x", "y", 1, 2]` in yq, and was `["x", 1, "y", 2]` here.
+/// A union at the head sees the one value the pipe was handed, which both orders agree on.
+/// Allocation-free, as it is asked at every stage of the route. Its caller leaves per value, as
+/// [`yq_owned_pipe_walks`] does (#8111), a pipe in which a stage may have an effect or calls a
+/// `def` ([`update_order_is_seen`]), or holds a generator a `limit` around it must be able to stop
+/// ([`yq_pipe_generates_unbounded`]): the list is materialized before the union runs.
+fn owned_identity_union_after_head(stages: &[Expr]) -> bool {
+    fn walk(stages: &[Expr], seen: &mut bool) -> bool {
+        for stage in stages {
+            match unwrap_paren(stage) {
+                Expr::Pipe(inner) => {
+                    if walk(inner, seen) {
+                        return true;
+                    }
+                }
+                Expr::Comma(_) if *seen => return true,
+                _ => *seen = true,
+            }
+        }
+        false
+    }
+    walk(stages, &mut false)
+}
+
+/// The flat `stages` run over a list of `(value, identity)` entries as yq runs a pipe over its
+/// context list (#8052): the stages before the first union over every entry, then each branch of
+/// the union over that whole list in turn, and the stages after it over the branches' results,
+/// concatenated. [`eval_yq_context_pipe`]'s union for this route, whose entries keep the position a
+/// path-context read answers from (`key`, `path`, `parent`), which that walk's entries cannot.
+///
+/// As there, the lists are materialized, and an escape while one is built ends the pipe with
+/// nothing of that list delivered. A pipe with no union runs per entry, the route's own rule.
+fn eval_owned_identity_over_list<S: EvalSemantics, V: DocumentValue>(
+    stages: &[Expr],
+    entries: &[(OwnedValue, OwnedIdentity<V>)],
+    optional: bool,
+    mut tail: OwnedIdentityTail<'_, V>,
+) -> Flow {
+    let union = stages
+        .iter()
+        .enumerate()
+        .find_map(|(at, stage)| match unwrap_paren(stage) {
+            Expr::Comma(branches) => Some((at, branches)),
+            _ => None,
+        });
+    let Some((at, branches)) = union else {
+        for (value, id) in entries {
+            match eval_owned_identity_stages::<S, V>(
+                stages,
+                Cow::Borrowed(value),
+                id.clone(),
+                optional,
+                tail.reborrow(),
+            ) {
+                Flow::Exhausted => {}
+                other => return other,
+            }
+        }
+        return Flow::Exhausted;
+    };
+    let before;
+    let context = if at == 0 {
+        entries
+    } else {
+        before = match collect_owned_identity_over_list::<S, V>(&stages[..at], entries, optional) {
+            Ok(before) => before,
+            Err(control) => return Flow::Escaped(control),
+        };
+        before.as_slice()
+    };
+    let mut united: Vec<(OwnedValue, OwnedIdentity<V>)> = Vec::new();
+    for branch in branches {
+        let mut flat: Vec<Expr> = Vec::new();
+        super::eval::yq_flatten_keeping_dotless(core::slice::from_ref(branch), &mut flat);
+        match collect_owned_identity_over_list::<S, V>(&flat, context, optional) {
+            Ok(outputs) if outputs.is_empty() => {
+                match owned_identity_branch_reemit::<S, V>(branch, context, optional) {
+                    Ok(reemitted) => united.extend(reemitted),
+                    Err(control) => return Flow::Escaped(control),
+                }
+            }
+            Ok(outputs) => united.extend(outputs),
+            Err(control) => return Flow::Escaped(control),
+        }
+    }
+    eval_owned_identity_over_list::<S, V>(&stages[at + 1..], &united, optional, tail)
+}
+
+/// What a union branch that answered nothing over a non-empty list emits by the pipe's
+/// empty-stage rule (#6943), as [`eval_yq_context_pipe`] asks it of each branch: a stage that
+/// builds a node of its own whose input was empty runs once (#8052). Over `{x: 1, y: 2}`,
+/// `map((select(key == "zz") | 1), key)` is `[1, "x", "y"]` in yq. Nothing for a branch with no
+/// such stage, or over an empty list, which has no rule of its own here.
+fn owned_identity_branch_reemit<S: EvalSemantics, V: DocumentValue>(
+    branch: &Expr,
+    context: &[(OwnedValue, OwnedIdentity<V>)],
+    optional: bool,
+) -> Result<Vec<(OwnedValue, OwnedIdentity<V>)>, Control> {
+    if context.is_empty() || !yq_pipe_may_reemit(branch) {
+        return Ok(Vec::new());
+    }
+    let reemitted = super::eval::yq_reemit_after_empty_stage(branch, &mut |prefix| {
+        for (value, id) in context {
+            if yq_positioned_prefix_yields::<S, V>(prefix, value, id.clone(), optional)? {
+                return Some(true);
+            }
+        }
+        Some(false)
+    });
+    let Some(reemitted) = reemitted else {
+        return Ok(Vec::new());
+    };
+    // The rewrite reads no input and no path context, so any node stands in for the position.
+    let mut outputs: Vec<(OwnedValue, OwnedIdentity<V>)> = Vec::new();
+    let flow = eval_each_owned::<S>(
+        &reemitted,
+        &OwnedValue::Null,
+        optional,
+        Reentry::REBUILT,
+        &mut |v| {
+            outputs.push((v, OwnedIdentity::unplaced()));
+            Demand::Continue
+        },
+    );
+    match flow {
+        Flow::Escaped(control) => Err(control),
+        Flow::Exhausted | Flow::Stopped { .. } => Ok(outputs),
+    }
+}
+
+/// [`eval_owned_identity_over_list`]'s outputs, or the control it escaped with.
+fn collect_owned_identity_over_list<S: EvalSemantics, V: DocumentValue>(
+    stages: &[Expr],
+    entries: &[(OwnedValue, OwnedIdentity<V>)],
+    optional: bool,
+) -> Result<Vec<(OwnedValue, OwnedIdentity<V>)>, Control> {
+    let mut outputs: Vec<(OwnedValue, OwnedIdentity<V>)> = Vec::new();
+    let flow = eval_owned_identity_over_list::<S, V>(
+        stages,
+        entries,
+        optional,
+        OwnedIdentityTail::Pairs(&mut |value, id| {
+            outputs.push((value.into_owned(), id));
+            Flow::Exhausted
+        }),
+    );
+    match flow {
+        Flow::Escaped(control) => Err(control),
+        Flow::Exhausted | Flow::Stopped { .. } => Ok(outputs),
+    }
+}
+
+/// The outputs of a yq-mode `as` body over one binding when the body's pipe re-emits after an
+/// empty stage (#8052), continued through `rest`; `None` when it does not, the common case.
+///
+/// yq runs the body once per binding as a pipe of its own (`variableLoopSingleChild`), over the one
+/// node the binding was made on, so the pipe's empty-stage rule (#6943,
+/// [`super::eval::yq_reemit_after_empty_stage`]) holds for it: over `{x: 1, y: 2}`,
+/// `.[] | . as $v | select(key == "x") | 3` is `3` for both members, since `3` is built once over
+/// the empty list the `select` left at `y`. This route splices the body into the pipe, which has
+/// no such rule, so the body is asked here, where the generic pipe asks its own.
+fn owned_identity_as_body_reemit<S: EvalSemantics, V: DocumentValue>(
+    body: &Expr,
+    rest: &[Expr],
+    value: &OwnedValue,
+    id: &OwnedIdentity<V>,
+    optional: bool,
+    tail: OwnedIdentityTail<'_, V>,
+) -> Option<Flow> {
+    if S::TAG != EvalTag::Yq || !yq_pipe_may_reemit(body) {
+        return None;
+    }
+    let reemitted = super::eval::yq_reemit_after_empty_stage(body, &mut |prefix| {
+        yq_positioned_prefix_yields::<S, V>(prefix, value, id.clone(), optional)
+    })?;
+    // The rewrite reads no input and no path context, so any node stands in for the position.
+    let mut outputs: Vec<OwnedValue> = Vec::new();
+    let flow = eval_each_owned::<S>(
+        &reemitted,
+        &OwnedValue::Null,
+        optional,
+        Reentry::REBUILT,
+        &mut |v| {
+            outputs.push(v);
+            Demand::Continue
+        },
+    );
+    let items = outputs.into_iter().map(|v| (v, OwnedIdentity::unplaced()));
+    Some(
+        match continue_owned_identity_items::<S, V>(rest, items, optional, tail) {
+            // Deliver what the rewrite made, then its escape (#2495).
+            Flow::Exhausted => flow,
+            other => other,
+        },
+    )
+}
+
 /// What yq's `style` getter answers for a node (#6881): the node's style, except that an explicit
 /// tag (other than the non-specific `!`) makes it `"tagged"` when nothing else styles the node and
 /// `"<unknown>"` when something does (quotes, a block scalar, a flow collection), because yq
@@ -56214,6 +56432,16 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
     mut tail: OwnedIdentityTail<'_, V>,
 ) -> Flow {
+    if S::TAG == EvalTag::Yq
+        && owned_identity_union_after_head(stages)
+        && !stages.iter().any(update_order_is_seen)
+        && !stages.iter().any(yq_pipe_generates_unbounded)
+    {
+        let mut flat: Vec<Expr> = Vec::new();
+        super::eval::yq_flatten_keeping_dotless(stages, &mut flat);
+        let entry = [(value.into_owned(), id)];
+        return eval_owned_identity_over_list::<S, V>(&flat, &entry, optional, tail);
+    }
     let Some((stage, rest)) = stages.split_first() else {
         return tail.emit(value, id);
     };
