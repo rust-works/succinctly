@@ -16265,8 +16265,8 @@ impl<V: DocumentValue> Iterator for BranchResults<V> {
 /// The streamers write each node as they read it, so a scalar that fails to decode (`"x\q"`), a
 /// complex key that collides with another after its display form, or a node past the depth limit
 /// would be found with the array already half written. The owned route this replaces found all
-/// three before it wrote a byte; [`validate_streamed_cursor`] is that walk, instantiated to build nothing, with the depth limit set
-/// where the streamers set it (#8513).
+/// three before it wrote a byte; [`validate_streamed_cursor`] is that walk, instantiated to build nothing, which goes past the
+/// evaluator's depth limit while the stack has room (#8513).
 /// Every element of an [`is_array_of_nodes`] array is a cursor of a `from_cursors` source, so
 /// gathering them copies pointers (the `select` ran while the array was built). Were that to fail,
 /// the streamer gathers the same elements the same way before it writes a byte, so the failure is

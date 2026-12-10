@@ -1839,9 +1839,10 @@ pub fn validate_cursor<S: EvalSemantics, C: DocumentCursor>(cursor: &C) -> Resul
 }
 
 /// [`validate_cursor`] for a value about to be streamed rather than materialized (#8513). The
-/// streaming writers print a document of any depth, so on a thread with a registered stack
+/// streaming writers have no depth limit, so on a thread with a registered stack
 /// ([`with_stack_budget`](super::with_stack_budget)) the walk goes past [`MAX_NESTING_DEPTH`]
-/// for as long as that stack has room; without one it stops there, as [`validate_cursor`] does.
+/// while it has used little of that stack, leaving the rest for the writers; without one it stops
+/// there, as [`validate_cursor`] does. A refusal past the ceiling still names the ceiling.
 pub fn validate_streamed_cursor<S: EvalSemantics, C: DocumentCursor>(
     cursor: &C,
 ) -> Result<(), EvalError> {
@@ -1858,7 +1859,7 @@ pub fn validate_streamed_cursor<S: EvalSemantics, C: DocumentCursor>(
     result
 }
 
-/// [`nesting_depth_check`], lifted while the registered stack has room.
+/// [`nesting_depth_check`], lifted while [`super::eval::native_stack_has_room`].
 fn streamed_depth_check(depth: usize) -> Result<(), EvalError> {
     if depth >= MAX_NESTING_DEPTH && super::eval::native_stack_has_room() {
         return Ok(());

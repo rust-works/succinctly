@@ -123374,10 +123374,14 @@ pub(crate) fn native_stack_exhausted() -> bool {
     origin != 0 && origin.abs_diff(stack_address()) > reach
 }
 
-/// Whether this thread registered a stack ([`with_stack_budget`]) and has less than half of it
-/// spent: the room a walk past the document nesting ceiling needs (#8513). Never under `no_std`.
+/// Whether this thread registered a stack ([`with_stack_budget`]) and has less than an eighth of
+/// it spent: the room a verdict walk past the document nesting ceiling needs (#8513). An eighth,
+/// not the half evaluation gets, because the writers that follow have no guard of their own and a
+/// level costs them up to ~2.6 times what it costs the walk (expanding a chain of aliases). Never
+/// under `no_std`.
 pub(crate) fn native_stack_has_room() -> bool {
-    native_stack::budget().0 != 0 && !native_stack_exhausted()
+    let (origin, reach) = native_stack::budget();
+    origin != 0 && origin.abs_diff(stack_address()) <= reach / 4
 }
 
 /// Whether the caller's frame lies below `limit`, the bound [`DefOutputWatch::admits`] gave its call

@@ -29,6 +29,21 @@ fn a_deep_element_of_a_slice_or_an_array_of_nodes_is_printed() -> Result<()> {
     Ok(())
 }
 
+/// A chain of `depth` aliases, each a sequence holding the one before: the writers expand it, at
+/// more stack per level than the check spends, so the check has to give up well before they would.
+#[test]
+fn an_alias_chain_too_deep_to_write_is_refused_not_overflowed() -> Result<()> {
+    let depth = 200_000;
+    let input: String = core::iter::once("- &a0 1\n".to_string())
+        .chain((1..depth).map(|i| format!("- &a{i} [*a{}]\n", i - 1)))
+        .collect();
+    for (filter, args) in [(".[-1:]", &[][..]), ("[.[-1]]", &["-o=json", "-I=0"][..])] {
+        let (out, code) = run_yq_stdin(filter, &input, args)?;
+        assert_eq!((out.as_str(), code), ("", 1), "{filter}");
+    }
+    Ok(())
+}
+
 #[test]
 fn a_deep_element_that_does_not_decode_is_still_refused_before_any_output() -> Result<()> {
     let input = format!("a:\n  - 0\n  - k:\n{}", nested(300, 6)).replace("k: 1\n", "k: \"x\\q\"\n");
