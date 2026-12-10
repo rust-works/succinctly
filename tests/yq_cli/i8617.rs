@@ -30,7 +30,12 @@ const ROWS: &[Row] = &[
     ("# c\n\n\rk: 1\n", &[], ".", "# c\n\nk: 1\n"),
     ("---\n\rk: 1\n", &[], ".", "---\nk: 1\n"),
     ("---\n# d\n\r{k: 1}\n", &[], ".", "---\n# d\n{k: 1}\n"),
-    ("%YAML 1.2\n---\n\rk: 1\n", &[], ".", "%YAML 1.2\n---\nk: 1\n"),
+    (
+        "%YAML 1.2\n---\n\rk: 1\n",
+        &[],
+        ".",
+        "%YAML 1.2\n---\nk: 1\n",
+    ),
     // A lone `\r` before a comment keeps the line in the header.
     ("\r# c\nk: 1\n", &[], ".", "\r# c\nk: 1\n"),
     // The head comment ends at the header: the `\r` lines under it add no line break.
