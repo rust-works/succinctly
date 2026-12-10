@@ -64,6 +64,24 @@ fn the_documents_are_printed_apart() -> Result<()> {
 }
 
 #[test]
+fn a_null_first_document_with_no_header_ends_its_line() -> Result<()> {
+    for (input, expected) in [
+        ("%TAG ! t:\n---\n", "\n"),
+        ("%TAG ! t:\n---\n---\n", "\n---\n\n"),
+        ("%TAG ! t:\n--- &a\n", "\n"),
+        ("&a\n", "\n"),
+        ("!!null\n", "\n"),
+        // With a header, the header's own line break is the only one.
+        ("---\n", "---\n"),
+        ("# c\n%TAG ! t:\n---\n", "# c\n"),
+    ] {
+        let out = run_yq_stdin(".", input, &[])?;
+        assert_eq!(out, (expected.to_string(), 0), "{input:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn markers_with_no_other_directive_stay_one_document() -> Result<()> {
     assert_documents("---\n---\nx\n", &["!!str"])?;
     assert_documents("%YAML 1.1\n---\n---\nx\n", &["!!str"])
