@@ -12329,6 +12329,30 @@ fn write_foot_comment_lines<Out: core::fmt::Write>(
     Ok(wrote)
 }
 
+/// Whether `rest`, at the start of a `\n`-terminated line, is a line yq reads as content though
+/// it opens with blank lines of its own ending in a lone `\r` (#4548). yq reads its header in
+/// `\n`-terminated lines, so in `\rk: 1` the header ends before the `\r` and that blank line is
+/// the document's first. A comment, a `%YAML..` directive or a `---` marker after the `\r` keeps
+/// the line in the header. Only `line` is numbered this way: the header that is printed back
+/// ([`yq_header_len`]) still takes the blank line.
+fn opens_content_after_lone_cr(rest: &[u8]) -> bool {
+    let Some(first) = rest
+        .iter()
+        .position(|&b| !matches!(b, b' ' | b'\t' | b'\r'))
+    else {
+        return false;
+    };
+    let text = &rest[first..];
+    let marker = text.starts_with(b"---")
+        && matches!(text.get(3), None | Some(b' ' | b'\t' | b'\r' | b'\n'));
+    // A `\r` of a `\r\n` is followed by the `\n` that `text` then starts with.
+    rest[..first].contains(&b'\r')
+        && !(text.starts_with(b"\n")
+            || text.starts_with(b"#")
+            || marker
+            || super::parser::starts_yq_yaml_directive(text))
+}
+
 /// How much of the front of `text` real yq leaves out when it numbers a node's `line` and
 /// `column` (#4363): `(lines, columns)`.
 ///
@@ -12348,6 +12372,9 @@ fn yq_position_preamble(text: &[u8]) -> (usize, usize) {
     let mut lines = 0;
     while pos < text.len() {
         let rest = &text[pos..];
+        if (pos == 0 || text[pos - 1] == b'\n') && opens_content_after_lone_cr(rest) {
+            return (lines, 0);
+        }
         let line_end = rest
             .iter()
             .position(|&b| is_line_break(b))
@@ -21624,6 +21651,11 @@ plain: hello
             );
             assert_eq!(yq_position_preamble(b"# c\n  \nk: 1\n"), (2, 0));
             assert_eq!(yq_position_preamble(b"# c\r\n---\r\nk: 1\r\n"), (2, 0));
+            // A blank line ending in a lone CR counts when content follows it (#4548).
+            assert_eq!(yq_position_preamble(b"\rk: 1\n"), (0, 0));
+            assert_eq!(yq_position_preamble(b"# c\n\r\rk: 1\n"), (1, 0));
+            assert_eq!(yq_position_preamble(b"\r# c\nk: 1\n"), (2, 0));
+            assert_eq!(yq_position_preamble(b"\r--- 5\n"), (1, 4));
             // Content on the marker line loses the marker and the blanks after it.
             assert_eq!(yq_position_preamble(b"--- 5\n"), (0, 4));
             assert_eq!(yq_position_preamble(b"---  [1]\n"), (0, 5));

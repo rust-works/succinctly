@@ -8271,11 +8271,22 @@ that is `--- 42` also loses the marker and the blanks after it from its columns 
 `[1,1]`). `yq-locate`, `at_offset` and the library's `YamlCursor::line` keep the editor line; only the
 `line`/`column` builtins renumber (`yq_position_preamble`).
 
-Still different (#4548): `--- # c` / `&b [1]` is `[0,0]` in yq (the comment on the marker line), `[2,1]` here; a
-second `---` straight after the first (`---` / `--- 5`) is `[1,1]` in yq and `[1,5]` here; and a document with
-lone-CR line breaks is `[0,0]` in yq. Only a `%YA..` directive is slurped, as in the printed header: `%TAG` is content.
+Still different ([#8615](https://github.com/rust-works/succinctly/issues/8615)): yq counts a `--- # c` line as header, so `.b` of `--- # c` / `a: 1` / `b: 2` is on line 1 there and 2 here (`a: 1` is glued onto the comment in both).
+A document left with nothing but header is `[0,0]` in yq (`--- # c` / `&b [1]`) and the end of the text here (`[1,15]`).
+A leading U+0085 break is counted by yq and not here.
+Only a `%YA..` directive is slurped, as in the printed header: `%TAG` is content.
 The renumbering lives in the `DocumentCursor` impl that only the `line`/`column` builtins call; `succinctly jq` never holds
 a `YamlCursor`.
+
+**A comment line holding a lone `\r` is not matched, on purpose (#4548).**
+yq reads its header in `\n`-terminated lines, so a header comment or `%YAML` line holding a lone `\r` takes everything up to the next `\n` as header text.
+For `# c\rk: 1\nm: 2` yq v4.53.3 reads `{"m":2}`: the `k: 1` line is gone, so `.k` is `[0,0]` and `.m` is on line 1.
+A file of such a line and no `\n` at all is `null` in yq.
+succinctly reads the lone `\r` as a line break, as YAML does, and keeps `k: 1` (positions `[1,1]`, `.k` `[1,4]`, `.m` `[2,4]`).
+Matching would discard the document's data, which ADR-0018 lets succinctly decline.
+A `---` line is different: `---\r# c` / `k: 1` loses `k: 1` here as it does in yq (the header's lost line break, #6276, above).
+A blank line ending in a lone `\r` with content after it (`\rk: 1`) is the document's first line in yq, and `line` counts it here too.
+It is still printed back as a header line here, where yq prints none ([#8617](https://github.com/rust-works/succinctly/issues/8617)).
 
 `column` counts characters, as yq does ([#4364](https://github.com/rust-works/succinctly/issues/4364)):
 `é: [1]` is `[1,4]`, where it used to read `[1,5]` (the byte column). A character is a Unicode scalar
