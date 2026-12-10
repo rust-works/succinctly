@@ -5561,6 +5561,13 @@ fn array_sources(
         if survivors.len() == r_items.len() {
             return survivors.into_iter().map(Some).collect();
         }
+        // Nothing survived, so every element now here was made after the `del`s (`del(.a[0],
+        // .a[1]) | .a[0] = 9`, #8601): none has a pristine counterpart to inherit a comment from.
+        // An append is the exception: it writes the quote style of the sequence's first element
+        // (#7070), which the positional fallback reads off the pristine slot.
+        if survivors.is_empty() && !targets.iter().any(|(.., appends)| *appends) {
+            return vec![None; r_items.len()];
+        }
     }
 
     (0..r_items.len()).map(Some).collect()
