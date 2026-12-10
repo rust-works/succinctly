@@ -158,6 +158,12 @@ fn shared_value_shapes_answer_at_depth_8514() -> Result<()> {
         ("def f: label $a | 1, break $a; [f, f]", "[1,1]\n", "", 0),
         ("[limit(1; def f: path(..); f)]", "[[]]\n", "", 0),
         ("def lim($n): limit($n; 1,2,3); [lim(2)]", "[1,2]\n", "", 0),
+        (
+            "def lim($n): limit($n; path(..)); [lim(length)]",
+            "[[],[0]]\n",
+            "",
+            0,
+        ),
         ("def g: first(path(..)); [g]", "[[]]\n", "", 0),
         // 7. `del` and assignment of a `?` path, and `with_entries`.
         (
@@ -349,6 +355,14 @@ fn shared_value_shapes_read_as_jq_8514() -> Result<()> {
             "",
             0,
         ),
+        (STR, "try [error(\"e:\" + .)] catch .", "\"e:abc\"\n", "", 0),
+        (
+            ARR,
+            "[label $a | try path(.[1].a) catch break $a]",
+            "[]\n",
+            "",
+            0,
+        ),
         // Family 4
         (ARR, "any(path(..); length > 2)", "true\n", "", 0),
         (ARR, "any(path(..); length > 99)", "false\n", "", 0),
@@ -439,6 +453,13 @@ fn shared_value_shapes_read_as_jq_8514() -> Result<()> {
             "",
             0,
         ),
+        (
+            ARR,
+            "[label $x | try (1, break $x) catch \"c\", 2]",
+            "[1,\"c\",2]\n",
+            "",
+            0,
+        ),
         // Family 6
         (ARR, "def f: error(\"x\"); try f catch .", "\"x\"\n", "", 0),
         (ARR, "[label $a | def f: break $a; 1, f, 2]", "[1]\n", "", 0),
@@ -464,6 +485,13 @@ fn shared_value_shapes_read_as_jq_8514() -> Result<()> {
             "",
             0,
         ),
+        (
+            ARR,
+            "def lim($n): limit($n; path(..)); [lim(length)]",
+            "[[],[0],[1]]\n",
+            "",
+            0,
+        ),
         (ARR, "def g: first(path(..)); [g]", "[[]]\n", "", 0),
         // Family 7
         (
@@ -474,6 +502,9 @@ fn shared_value_shapes_read_as_jq_8514() -> Result<()> {
             5,
         ),
         (ARR, "del(.[1].a?) | length", "3\n", "", 0),
+        (ARR, "del(.[2].a?)", "[1,[2,3],{}]\n", "", 0),
+        (ARR, "[del(.[2].a?)]", "[[1,[2,3],{}]]\n", "", 0),
+        (OBJ, "del(.a?)", "{\"b\":2}\n", "", 0),
         (ARR, "del(.[]?)", "[]\n", "", 0),
         (ARR, "del(.[])", "[]\n", "", 0),
         (ARR, "[del(.[]?)]", "[[]]\n", "", 0),

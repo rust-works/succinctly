@@ -15258,7 +15258,8 @@ fn construct_operand<S: EvalSemantics>(
     input: &OwnedValue,
 ) -> Result<OwnedValue, ConstructStop> {
     let bridge = |answer: Option<OwnedValue>| answer.ok_or(ConstructStop::Bridge);
-    match unwrap_paren_shared(expr) {
+    let expr = unwrap_paren_shared(expr);
+    match expr {
         Expr::Literal(lit) => Ok(literal_to_owned(lit)),
         // #8514: scalar count/number builtins (`limit(nan; ...)`, `limit(-infinite; ...)`,
         // `limit(length; path(..))`).
@@ -15466,9 +15467,20 @@ enum Element<'e> {
     /// `break $name`.
     Break(&'e str),
     /// `def f(...): body; then` (#8514).
-    FuncDef(&'e Expr),
+    FuncDef {
+        name: &'e str,
+        params: &'e [Param],
+        body: &'e Expr,
+        then: &'e Expr,
+        bound: &'e FuncDefBound,
+    },
     /// A call to a non-recursive `def` (#8514).
-    DefCall(&'e Expr),
+    DefCall {
+        def: &'e Rc<FuncDefData>,
+        args: &'e [Expr],
+        frames: u32,
+        bound: &'e BoundBody,
+    },
     /// A pipe whose first stage is one of these shapes ([`stream_head`]), read stage by stage.
     Stages(&'e Expr),
     /// A destructuring `?//` chain, and a `reduce` or `foreach` of one pattern over `E` from a
@@ -15529,10 +15541,30 @@ fn element_shape(operand: &Expr) -> Element<'_> {
         Expr::Error(message) => Element::Error(message.as_deref()),
         Expr::Label { name, body } => Element::Label(name, body),
         Expr::Break(name) => Element::Break(name),
-        Expr::FuncDef { .. } => Element::FuncDef(operand),
-        Expr::DefCall { def, .. } if !crate::jq::tail_call::def_may_recurse(def) => {
-            Element::DefCall(operand)
-        }
+        Expr::FuncDef {
+            name,
+            params,
+            body,
+            then,
+            bound,
+        } => Element::FuncDef {
+            name,
+            params,
+            body,
+            then,
+            bound,
+        },
+        Expr::DefCall {
+            def,
+            args,
+            frames,
+            bound,
+        } if !crate::jq::tail_call::def_may_recurse(def) => Element::DefCall {
+            def,
+            args,
+            frames: *frames,
+            bound,
+        },
         Expr::Pipe(_) if stream_head(operand) => Element::Stages(operand),
         Expr::AsPattern { expr: source, .. } => Element::RaisesFirst(source),
         Expr::Reduce {
@@ -15577,21 +15609,25 @@ fn construct_element<S: EvalSemantics>(
 /// end). Every path of a `path(f)` (`[path(f)]` collects them, as `[f]` does any generator's outputs,
 /// #8433), and the one value of any operand [`construct_operand`] answers.
 ///
-/// #8468 reads jq's control flow around those operands, each as jq 1.7.1 defines it, since any shape
-/// no arm reads sent the whole construction, or the lone stage ([`owned_stream_door`]), to the
-/// re-index bridge, which wrote a value whose subtrees share storage out at its full size:
+/// #8468 and #8514 read jq's control flow around those operands, each as jq 1.7.1 defines it,
+/// since any shape no arm reads sent the whole construction, or the lone stage
+/// ([`owned_stream_door`]), to the re-index bridge, which wrote a value whose subtrees share
+/// storage out at its full size:
 ///
-/// - `try B catch H` and `B?` around any operand read here, with a handler read here too
-///   (`catch error` raises the payload again), the outputs of `B` before its error kept; a `break`
-///   crossing one declines, since jq catches it as its label's value;
-/// - `limit(n; f)` with any count read here, each output of it taken in turn
-///   ([`classify_limit_n`]), and `first(f)` and `isempty(f)` of any operand read here;
-/// - a comma, `empty`, `error` and `error(m)` of a scalar, and `label $name` with the `break $name`
-///   inside it;
+/// - `try B catch H` and `B?` around any operand read here, with a self-contained handler over a
+///   scalar error payload run on the evaluator ([`construct_handler`]) and any other handler read
+///   here (`catch error` raises the payload again), the outputs of `B` before its error kept; `B?`
+///   and `try B` suppress a `break` with no output, while `try B catch H` declines a `break` so
+///   jq's `{"__jq":N}` label value stays the bridge's;
+/// - `limit(n; f)` with any count read here (including `nan`, `infinite`, `length`, and unary
+///   negation), each output of it taken in turn ([`classify_limit_n`]), and `first(f)`,
+///   `isempty(f)`, `any(gen; cond)`, `all(gen; cond)`, and `left // right`;
+/// - `if C then T else E end`, `E as $x | body`, nested `def` and non-recursive calls, a comma,
+///   `empty`, `error` and `error(m)`, `label $name` with the `break $name` inside it, `del(f)` of
+///   a `?` path or `.[]`, and non-static `=`/`|=`;
 /// - a pipe headed by one of those shapes ([`construct_stages`]);
-/// - `E as $x | ...` (and a destructuring `?//` chain), `E // D`, `any(E; c)`, and `reduce`/`foreach`
-///   over `E` from a literal, where `E` raises before its first output, so they raise its error and
-///   run nothing else.
+/// - a destructuring `?//` chain and `reduce`/`foreach` over `E` from a literal, where `E` raises
+///   before its first output, so they raise its error and run nothing else.
 ///
 /// An error or `break` that `each` raises is the consumer's, raised past every `try` and `label` the
 /// operand holds ([`tunnel`]), as jq raises an error of a later stage of a pipe.
@@ -15600,6 +15636,7 @@ fn construct_each<S: EvalSemantics>(
     input: &OwnedValue,
     each: &mut Each<'_>,
 ) -> Result<Demand, ConstructStop> {
+    let operand = unwrap_paren_shared(operand);
     match element_shape(operand) {
         Element::Paths(path_expr) => stream_paths::<S>(path_expr, input, each),
         Element::Limit(n, f) => construct_limit::<S>(n, f, input, each),
@@ -15726,36 +15763,27 @@ fn construct_each<S: EvalSemantics>(
             }
         }
         Element::Break(name) => Err(ConstructStop::Break(name.to_string())),
-        Element::FuncDef(def_expr) => {
-            let Expr::FuncDef {
-                name,
-                params,
-                body,
-                then,
-                bound,
-            } = def_expr
-            else {
-                // patchcov: coverage tolerate-line reason="unreachable: element_shape only wraps Expr::FuncDef in Element::FuncDef"
-                return Err(ConstructStop::Bridge);
-            };
+        Element::FuncDef {
+            name,
+            params,
+            body,
+            then,
+            bound,
+        } => {
             let installed = bind_def(name, params, body, then, bound);
             construct_each::<S>(&installed, input, each)
         }
-        Element::DefCall(call_expr) => {
-            let Expr::DefCall {
-                def,
-                args,
-                frames,
-                bound,
-            } = call_expr
-            else {
-                // patchcov: coverage tolerate-line reason="unreachable: element_shape only wraps Expr::DefCall in Element::DefCall"
+        Element::DefCall {
+            def,
+            args,
+            frames,
+            bound,
+        } => {
+            let Ok(body) = probe_def_call(def, args, frames, bound) else {
                 return Err(ConstructStop::Bridge);
             };
-            let Ok(body) = probe_def_call(def, args, *frames, bound) else {
-                return Err(ConstructStop::Bridge);
-            };
-            let Ok(_guard) = enter_def_call(def, *frames, bound) else {
+            let Ok(_guard) = enter_def_call(def, frames, bound) else {
+                // patchcov: coverage tolerate-line reason="defensive native-stack guard: enter_def_call only fails when native_stack_exhausted() fires, unreachable at normal stack depth for a non-recursive def (#8514)"
                 return Err(ConstructStop::Bridge);
             };
             construct_each::<S>(&body, input, each)
@@ -15797,8 +15825,8 @@ fn tunnel(
 
 /// Whether [`construct_each`] declines `operand` over every input before it runs any of it (#8508's
 /// review): an operand [`construct_operand`] reads only through [`construct_read`], whose first stage
-/// that is not a static step is no stage it reads either (`.[0] + 1`, `length`, `$__loc__`), or a
-/// `path(f)` [`stream_paths`] never resolves. Static steps never raise there, so nothing comes
+/// that is not a static step is no stage it reads either (`.[0] + 1`, `.a | length`, `$__loc__`),
+/// or a `path(f)` [`stream_paths`] never resolves. Static steps never raise there, so nothing comes
 /// before the decline. `false` is no promise: an operand may still decline over some input.
 /// `an_operand_that_declines_at_once_declines_on_every_input_8468` pins the claim.
 fn declines_at_once(operand: &Expr) -> bool {
@@ -16071,18 +16099,6 @@ fn stream_stage(stage: &Expr) -> bool {
         || !matches!(element_shape(stage), Element::Operand(_))
 }
 
-/// The outputs of a pipe of `stages` over `input`, each handed to `each` (#8468): each output of the
-/// first stage runs the rest, in order, as jq's backtracking does, so an error or `break` the rest
-/// raises ends the pipe before the first stage's next output, and a `path(f)` first stage is
-/// resolved one path at a time ([`stream_paths`]): a `break` after its first path reads no more of
-/// it.
-///
-/// A rest the evaluator can run over each output without telling apart running it from not running
-/// it, should the door decline later and the bridge run the whole stage again (no effect, no
-/// variable or marker, whose binding the evaluator would need, and no `label` or `break`, whose
-/// labels this door matches by name), runs there ([`construct_on_evaluator`]); its input is small
-/// here, a path or a value a door built, and the evaluator's own doors read a large one. Any other
-/// rest is read here, stage by stage.
 /// Whether `expr` references a variable not bound inside `expr` (#8514).
 fn has_free_var(expr: &Expr) -> bool {
     if !holds_var(expr) {
@@ -16218,6 +16234,16 @@ fn alone_stage(stage: &Expr) -> bool {
     has_no_effect(stage) && !has_free_var(stage) && !holds_marker(stage) && !has_free_break(stage)
 }
 
+/// The outputs of a pipe of `stages` over `input`, each handed to `each` (#8468, #8514): each
+/// output of the first stage runs the rest, in order, as jq's backtracking does, so an error or
+/// `break` the rest raises ends the pipe before the first stage's next output, and a `path(f)`
+/// first stage is resolved one path at a time ([`stream_paths`]): a `break` after its first path
+/// reads no more of it.
+///
+/// Any leading prefix of `rest` whose stages are self-contained ([`alone_stage`]: no effect, no
+/// free variable, no marker, and no free `break`) runs on [`construct_on_evaluator`] over each
+/// output of `head`, and any remaining tail continues stage by stage here so stages like `select`
+/// before a `break $label` run directly without bridging the outer input.
 fn construct_stages<S: EvalSemantics>(
     stages: &[&Expr],
     input: &OwnedValue,
@@ -16529,11 +16555,11 @@ impl FixedPathDel {
     }
 }
 
-/// `del(.)`, and `del(.[]?)` over a scalar or an empty container, decided
-/// without the reindex bridge (#4283): the two `del` targets whose path set
-/// does not depend on what `.` holds. `del(empty)`, `delpaths([])` and
-/// `setpath([]; .)` join the second kind (#4295): no path at all, so the input
-/// comes back as the very same `jv`.
+/// `del(.)`, `del(.[]?)`, and `del(.[])` over a container decided without the reindex bridge
+/// (#4283, #8514): `del(.)` is `null` on any input, `del(.[]?)` and `del(.[])` empty a non-empty
+/// array or object to `[]`/`{}` and hand back an empty container (and `del(.[]?)` hands back any
+/// scalar) unchanged. `del(empty)`, `delpaths([])` and `setpath([]; .)` join the `Input` kind
+/// (#4295): no path at all, so the input comes back as the very same `jv`.
 ///
 /// `[.[] | del(.[]?)]` sent every scalar member over the bridge -- its text
 /// written, a one-token index built over it and the scalar decoded back out by
@@ -16541,16 +16567,18 @@ impl FixedPathDel {
 /// `del(.)` is `null`. `path(.[]?)` yields nothing on a scalar or an empty
 /// container (jq 1.7.1: `[path(.[]?)]` is `[]` for a number, a string, a
 /// boolean, `null`, `[]` and `{}`), so `del(.[]?)` is `delpaths([])`, the
-/// input unchanged. A caller holding the input by value hands it back by move,
-/// literal spelling and all; one holding a borrow clones it.
+/// input unchanged; on a non-empty array or object it deletes every element or
+/// member, leaving `[]` or `{}`. A caller holding the input by value hands it
+/// back by move, literal spelling and all; one holding a borrow clones it.
 ///
 /// jq mode only: yq v4.53.3 prints nothing for `del(.)` and `[]` for
 /// `null | del(.[]?)`. Every other shape is `None`, left to the bridge with
-/// its diagnostics and identity rules. The `Null` answer is withheld while the
-/// #2889 embed table is active, as [`eval_owned_reindex_free`] is, so a node a
-/// binding tracks is never answered there. `Input` is not: it is the input's
-/// own handle, which is the identity jq's `delpaths` keeps, and the bridge
-/// would rebuild a scalar it cannot (#4295).
+/// its diagnostics and identity rules. `Null`, `EmptyArray`, and `EmptyObject`
+/// are withheld while the #2889 embed table is active, as
+/// [`eval_owned_reindex_free`] is, so a node a binding tracks is never answered
+/// there. `Input` is not: it is the input's own handle, which is the identity
+/// jq's `delpaths` keeps, and the bridge would rebuild a scalar it cannot
+/// (#4295).
 pub(crate) fn fixed_path_del<S: EvalSemantics>(
     expr: &Expr,
     input: &OwnedValue,
@@ -165968,6 +165996,48 @@ mod tests {
         let assign_input = parse("(.[] | input) = 9").unwrap();
         assert!(matches!(
             construct_each::<JqSemantics>(&assign_input, &non_empty_arr, &mut |_| Ok(
+                Demand::Continue
+            )),
+            Err(ConstructStop::Bridge)
+        ));
+
+        // `Expr::Shared` wrapping `length`, a slice, and `del(.[]?)` is peeled before downstream
+        // doors inspect the expression.
+        let shared_len = Expr::shared(parse("length").unwrap());
+        assert_eq!(
+            construct_operand::<JqSemantics>(&shared_len, &non_empty_arr).ok(),
+            Some(OwnedValue::Int(1))
+        );
+        let shared_slice = Expr::shared(parse(".[0:1]").unwrap());
+        assert_eq!(
+            construct_operand::<JqSemantics>(&shared_slice, &non_empty_arr).ok(),
+            Some(non_empty_arr.clone())
+        );
+        let shared_del = Expr::shared(parse("del(.[]?)").unwrap());
+        let mut del_out = Vec::new();
+        assert!(matches!(
+            construct_each::<JqSemantics>(&shared_del, &non_empty_arr, &mut |v| {
+                del_out.push(v);
+                Ok(Demand::Continue)
+            }),
+            Ok(Demand::Continue)
+        ));
+        assert_eq!(del_out, vec![OwnedValue::array()]);
+
+        // `Element::DefCall` declines cleanly when `probe_def_call` refuses at `MAX_EVAL_FRAMES`.
+        let def = Rc::new(FuncDefData::new(
+            "id".to_string(),
+            Vec::new(),
+            Expr::Identity,
+        ));
+        let maxed_call = Expr::DefCall {
+            def,
+            args: Vec::new(),
+            frames: MAX_EVAL_FRAMES,
+            bound: BoundBody::default(),
+        };
+        assert!(matches!(
+            construct_each::<JqSemantics>(&maxed_call, &non_empty_arr, &mut |_| Ok(
                 Demand::Continue
             )),
             Err(ConstructStop::Bridge)
