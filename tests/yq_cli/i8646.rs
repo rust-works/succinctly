@@ -11,8 +11,10 @@ use anyhow::Result;
 const SPEC: &[&str] = &["--yaml-fix-merge-anchor-to-spec", "-o=json", "-I=0"];
 const DEFAULT: &[&str] = &["-o=json", "-I=0"];
 
-/// Anchors the rows name: a scalar of each kind and a mapping.
-const ANCHORS: &str = "x: &s 1\nt: &t true\nf: &f 1.5\nm: &m {k: 1}\n";
+/// Anchors the rows name: a scalar of each kind, a mapping, and mappings that hold a bad `<<` in a
+/// member (`n2`), in their own `<<` (`n4`, `n6`) and in a complex key (`n5`).
+const ANCHORS: &str = "x: &s 1\nt: &t true\nf: &f 1.5\nm: &m {k: 1}\nn2: &n2 {j: {<<: *t}}\n\
+                       n4: &n4 {<<: {<<: *t}}\nn5: &n5 {? {<<: *s} : 1}\nn6: &n6 {<<: *n2}\n";
 
 enum Want {
     Written(&'static str),
@@ -104,12 +106,6 @@ fn a_bad_merge_key_in_a_complex_key_is_refused_under_the_spec_flag() -> Result<(
         ),
         (
             true,
-            "n: &n {? {<<: *f} : 1}\na: {<<: *n}\n",
-            ".a",
-            Refused("!!float"),
-        ),
-        (
-            true,
             "b: &b {<<: *f}\na: {? *b : 1, <<: *t}\n",
             ".a",
             Refused("!!bool"),
@@ -180,12 +176,6 @@ fn a_bad_merge_alias_in_a_complex_key_is_refused_under_the_default_reading() -> 
         (true, "a: {? {<<: [*f, *t]} : 1}\n", ".a", Refused("!!bool")),
         (
             true,
-            "n: &n {? {<<: *f} : 1}\na: {<<: *n}\n",
-            ".a",
-            Refused("!!float"),
-        ),
-        (
-            true,
             "b: &b {<<: *f}\na: {? *b : 1, <<: *t}\n",
             ".a",
             Refused("!!bool"),
@@ -214,6 +204,117 @@ fn an_ordinary_fields_refusal_comes_before_a_later_merge_key_under_the_default_r
         (true, "a: {y: *m, <<: *t}\n", ".a", Refused("!!bool")),
     ] {
         check(DEFAULT, anchors, document, filter, want)?;
+    }
+    Ok(())
+}
+
+/// yq writes an alias-named source's members, so a bad `<<` inside one is reached: under the
+/// default reading the source's own `<<` is a plain member (`n6`'s alias is not followed), and a
+/// `<<` sequence is folded last listed first.
+#[test]
+fn a_source_an_alias_names_is_walked_member_by_member() -> Result<()> {
+    for (args, anchors, document, filter, want) in [
+        (
+            SPEC,
+            true,
+            "n: &n {? {<<: *f} : 1}\na: {<<: *n}\n",
+            ".a",
+            Refused("!!float"),
+        ),
+        (
+            DEFAULT,
+            true,
+            "n: &n {? {<<: *f} : 1}\na: {<<: *n}\n",
+            ".a",
+            Refused("!!float"),
+        ),
+        (
+            DEFAULT,
+            true,
+            "a: {? {<<: *n2} : 1}\n",
+            ".a",
+            Refused("!!bool"),
+        ),
+        (
+            DEFAULT,
+            true,
+            "a: {? {<<: *n2} : 1, <<: *f}\n",
+            ".a",
+            Refused("!!bool"),
+        ),
+        (
+            DEFAULT,
+            true,
+            "a: {y: {<<: *n2}, <<: *f}\n",
+            ".a",
+            Refused("!!bool"),
+        ),
+        (
+            DEFAULT,
+            true,
+            "a: {<<: [*f, *n2]}\n",
+            ".a",
+            Refused("!!bool"),
+        ),
+        (
+            DEFAULT,
+            true,
+            "a: {<<: [*n2, *f]}\n",
+            ".a",
+            Refused("!!float"),
+        ),
+        (
+            DEFAULT,
+            true,
+            "a: {<<: [*n2, *f, *n2]}\n",
+            ".a",
+            Refused("!!bool"),
+        ),
+        (
+            DEFAULT,
+            true,
+            "a: {<<: [*f, *n5]}\n",
+            ".a",
+            Refused("!!int"),
+        ),
+        (
+            DEFAULT,
+            true,
+            "a: {y: {<<: *n4}, <<: *f}\n",
+            ".a",
+            Refused("!!bool"),
+        ),
+        (
+            DEFAULT,
+            true,
+            "a: {y: {<<: *n6}, <<: *f}\n",
+            ".a",
+            Refused("!!float"),
+        ),
+        (
+            DEFAULT,
+            true,
+            "a: {y: {<<: [*n2, *m]}, <<: *f}\n",
+            ".a",
+            Refused("!!bool"),
+        ),
+        (
+            DEFAULT,
+            true,
+            "a: {? {<<: *n5} : 1}\n",
+            ".a",
+            Refused("!!int"),
+        ),
+        (
+            SPEC,
+            true,
+            "a: {? {<<: *n2} : 1}\n",
+            ".a",
+            Refused("!!bool"),
+        ),
+        (SPEC, true, "a: {<<: [*f, *n2]}\n", ".a", Refused("!!float")),
+    ] {
+        check(args, anchors, document, filter, want)?;
     }
     Ok(())
 }
