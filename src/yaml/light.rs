@@ -6861,7 +6861,30 @@ fn merges_from_outside_result<W: AsRef<[u64]>>(
 fn reject_merge_alias_to_non_mapping<W: AsRef<[u64]>>(
     mapping: YamlCursor<'_, W>,
 ) -> Result<(), StreamFailure> {
-    let spec = merge_anchor_to_spec();
+    let mut walked = alloc::collections::BTreeSet::new();
+    match first_refused_merge_source(mapping, merge_anchor_to_spec(), &mut walked) {
+        Some(tag) => Err(StreamFailure::Decode(EvalError::decode_failure(
+            alloc::format!(
+                "can only use merge anchors with maps (!!map) or sequences (!!seq) of maps, \
+                 but got sequence containing {tag}"
+            ),
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// The tag [`reject_merge_alias_to_non_mapping`] reports for `mapping`, if its `<<` entries name a
+/// source that is not a mapping.
+///
+/// Under the spec flag a source that is a mapping is walked in turn, depth first and in listed
+/// order, because yq's encoder refuses a `<<` that holds a non-mapping at any depth of the merge
+/// chain (#8631). `walked` holds the mappings already visited, so a source reached twice (or one
+/// that merges itself) is looked at once.
+fn first_refused_merge_source<W: AsRef<[u64]>>(
+    mapping: YamlCursor<'_, W>,
+    spec: bool,
+    walked: &mut alloc::collections::BTreeSet<usize>,
+) -> Option<String> {
     /// The node `source` names, following aliases without `value()` of a mapping, which resolves
     /// its whole field list (#7224).
     fn named<W: AsRef<[u64]>>(mut node: YamlCursor<'_, W>) -> Option<YamlCursor<'_, W>> {
@@ -6881,13 +6904,31 @@ fn reject_merge_alias_to_non_mapping<W: AsRef<[u64]>>(
         let node = named(source)?;
         (!matches!(classify_merge_node(node), MergeNode::Mapping)).then(|| merge_source_tag(node))
     };
+    // Under the spec flag, the refusal inside a source that is a mapping: its own `<<` entries.
+    let descend = |source: YamlCursor<'_, W>,
+                   walked: &mut alloc::collections::BTreeSet<usize>|
+     -> Option<String> {
+        if !spec {
+            return None;
+        }
+        let node = named(source)?;
+        if !matches!(classify_merge_node(node), MergeNode::Mapping) || !walked.insert(node.bp_pos) {
+            return None;
+        }
+        first_refused_merge_source(node, spec, walked)
+    };
     // The refused one of a sequence's sources: under the default reading only an alias counts.
-    let among = |mut items: YamlElements<'_, W>| -> Option<String> {
+    let among = |mut items: YamlElements<'_, W>,
+                 walked: &mut alloc::collections::BTreeSet<usize>|
+     -> Option<String> {
         let mut tag = None;
         while let Some((item, rest)) = items.uncons_cursor() {
             let item = item.resolve_bare_seq_item();
             if spec {
-                tag = tag.or_else(|| refused(item));
+                // The first source in listed order, a mapping's own `<<` counting at its place.
+                if let Some(found) = refused(item).or_else(|| descend(item, walked)) {
+                    return Some(found);
+                }
             } else if item.is_alias() {
                 tag = refused(item).or(tag);
             }
@@ -6912,26 +6953,21 @@ fn reject_merge_alias_to_non_mapping<W: AsRef<[u64]>>(
         let value = field.value_cursor();
         let tag = if value.is_alias() {
             match named(value).map(classify_merge_node) {
-                Some(MergeNode::Sequence(items)) if spec => among(items),
-                _ => refused(value),
+                Some(MergeNode::Sequence(items)) if spec => among(items, walked),
+                _ => refused(value).or_else(|| descend(value, walked)),
             }
         } else {
             match classify_merge_node(value) {
-                MergeNode::Sequence(items) => among(items),
-                _ if spec => refused(value),
+                MergeNode::Sequence(items) => among(items, walked),
+                _ if spec => refused(value).or_else(|| descend(value, walked)),
                 _ => None,
             }
         };
-        if let Some(tag) = tag {
-            return Err(StreamFailure::Decode(EvalError::decode_failure(
-                alloc::format!(
-                    "can only use merge anchors with maps (!!map) or sequences (!!seq) of maps, \
-                     but got sequence containing {tag}"
-                ),
-            )));
+        if tag.is_some() {
+            return tag;
         }
     }
-    Ok(())
+    None
 }
 
 /// The tag yq gives a node that is not a mapping: the written one, else what go-yaml resolves.
