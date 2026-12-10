@@ -129,7 +129,9 @@ impl Source {
         let node = loaded.resolve(root, document, path)?;
         // The key of a member is the sibling before its value, in both indexed formats.
         let node = if at_key { node.prev_sibling()? } else { node };
-        Some((node.line(), node.column()))
+        // yq's numbering, which counts from the first content line (#8505): `node.line()` would
+        // be the inherent editor line.
+        Some((DocumentCursor::line(&node), DocumentCursor::column(&node)))
     }
 }
 
