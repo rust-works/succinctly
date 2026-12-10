@@ -987,6 +987,11 @@ jobs:
       - name: ci-release-downloads self-tests
         run: python3 scripts/test_ci_release_downloads.py -v
 
+      # #8651: scripts/ci-apt-install.sh retries a transient mirror or DNS failure, and no workflow
+      # calls `apt-get` outside it; a fake `apt-get` and `sudo`, no network.
+      - name: ci-apt-install self-tests
+        run: python3 scripts/test_ci_apt_install.py -v
+
       # #7552: the sweep cancel-stale-merge-groups.yml runs: a fake `gh`, no network. It pins that
       # only runs of a deleted queue branch are cancelled, and that the runs are listed before the refs.
       - name: cancel-stale-merge-group-runs self-tests
@@ -1030,7 +1035,7 @@ jobs:
           key: ${{ runner.os }}-${{ matrix.name }}-perf-guard-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Install valgrind
-        run: sudo apt-get update && sudo apt-get install -y valgrind
+        run: ./scripts/ci-apt-install.sh valgrind
 
       # #5704: the one place the toolchain key is computed; the upload name and the
       # lookup name below both read it, so they cannot drift apart. A hash, because

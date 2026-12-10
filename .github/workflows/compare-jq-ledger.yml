@@ -114,8 +114,7 @@ jobs:
       - name: Build the pinned references
         if: steps.jq-cache.outputs.cache-hit != 'true'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential
+          ./scripts/ci-apt-install.sh build-essential
           scripts/compare-jq-build.sh 1.7.1
           scripts/compare-jq-build.sh 1.8.2
 
