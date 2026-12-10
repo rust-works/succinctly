@@ -4820,8 +4820,16 @@ fn normalized_preamble(preamble: &str) -> String {
         .split_inclusive('\n')
         .map(|line| {
             let bare = line.trim_end_matches(['\n', '\r']);
-            // A `---` loses its trailing blanks and, indented in the head of the stream, its indent (#6859).
-            if bare.trim_matches([' ', '\t']) == "---" {
+            // A `---` loses its trailing blanks and, indented in the head of the stream, its indent (#6859):
+            // yq cuts the line at `\n` and trims it, so a lone `\r` right ahead of the marker goes too
+            // (#8634).
+            let led_by_cr = bare
+                .trim_end_matches([' ', '\t'])
+                .strip_suffix("---")
+                .is_some_and(|lead| {
+                    lead.ends_with('\r') && lead.trim_matches([' ', '\t', '\r']).is_empty()
+                });
+            if bare.trim_matches([' ', '\t']) == "---" || led_by_cr {
                 alloc::borrow::Cow::Owned(format!("---{}", &line[bare.len()..]))
             } else if bare.is_empty() && line == "\r\n" {
                 // #5053: a blank CRLF line is `# \r` in yq's output (the `\r` is comment text to go-yaml).

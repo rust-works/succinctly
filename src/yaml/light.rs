@@ -12613,8 +12613,8 @@ fn yq_header_len(text: &[u8]) -> (usize, bool) {
         let rest = &text[pos..];
         // #8617: yq reads its header in `\n`-terminated lines, so a blank line ending in a lone `\r`
         // with content after it is the document's, not the header's. A header with a lone `\r`
-        // ahead of a `---` is left whole: printing it differs from yq either way, and cutting it
-        // here would show that on routes which match yq today.
+        // ahead of a `---` is left whole: cutting it exposes how a `\r` inside a marker line is
+        // printed, which differs from yq on routes that match it today (#8634).
         if (pos == 0 || text[pos - 1] == b'\n')
             && opens_content_after_lone_cr(rest)
             && !text[..pos].windows(4).any(|w| w == b"\r---")
@@ -12704,6 +12704,20 @@ fn write_yq_header_with_markers<W: AsRef<[u64]>, Out: core::fmt::Write>(
     write_yq_header_spelling_markers(out, text, index, doc_markers, "---")
 }
 
+/// Whether `line` opens with a `---` marker that only blanks and at most one `\r` follow before
+/// its `\n` or the end of the text: a longer run of `\r` is read as breaks by the writer below,
+/// not as one line.
+fn is_bare_marker_start(line: &str) -> bool {
+    // A `\r` ends the marker line only before a `\n`: at the end of the text it is left alone.
+    let first = match line.split_once('\n') {
+        Some((first, _)) => first.strip_suffix('\r').unwrap_or(first),
+        None => line,
+    };
+    first
+        .strip_prefix("---")
+        .is_some_and(|after| after.trim_matches([' ', '\t']).is_empty())
+}
+
 /// [`write_yq_header_with_markers`] spelling a bare `---` line as `marker`: yq's own text for it is
 /// `$yqDocSeparator$`, which its XML encoder writes inside the leading comment (#7117).
 fn write_yq_header_spelling_markers<W: AsRef<[u64]>, Out: core::fmt::Write>(
@@ -12722,6 +12736,19 @@ fn write_yq_header_spelling_markers<W: AsRef<[u64]>, Out: core::fmt::Write>(
     // any other line.
     let mut unterminated: Option<bool> = None;
     while pos < end {
+        // #8634: yq cuts its header into `\n`-terminated lines and trims a marker line's blanks,
+        // a lone `\r` among them: `\r---` and ` \r---` are the line `---`.
+        if pos == 0 || header.as_bytes()[pos - 1] == b'\n' {
+            let rest = &header[pos..];
+            let blanks = rest.len() - rest.trim_start_matches([' ', '\t', '\r']).len();
+            // The marker follows the `\r` at once: a blank between them is left as it is.
+            if blanks > 0
+                && rest.as_bytes()[blanks - 1] == b'\r'
+                && is_bare_marker_start(&rest[blanks..])
+            {
+                pos += blanks;
+            }
+        }
         let rest = &header[pos..];
         let line_end = rest.bytes().position(is_line_break).unwrap_or(rest.len());
         let brk = if line_end < rest.len() {
