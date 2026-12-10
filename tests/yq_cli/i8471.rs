@@ -65,6 +65,11 @@ fn a_path_that_goes_on_past_the_slice_pads_and_deletes_nothing_8471() -> Result<
             r#"{"a":[null,null,null]}"#,
         ),
         ("del(.[1].a[1:][0])", "- a: [1]\n", r#"[{"a":[1]},null]"#),
+        (
+            "del(.a[3][1:][])",
+            "a: [1]\n",
+            r#"{"a":[1,null,null,null]}"#,
+        ),
         // Nothing is padded where the walk stays inside the document, or never reaches a sequence.
         ("del(.a[1:][0])", "a: [1]\n", r#"{"a":[1]}"#),
         ("del(.a[3][1:][0])", "b: 1\n", r#"{"b":1}"#),
