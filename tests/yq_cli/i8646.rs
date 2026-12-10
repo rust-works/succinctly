@@ -142,6 +142,12 @@ fn a_bad_merge_key_in_a_complex_key_is_refused_under_the_spec_flag() -> Result<(
             ".a",
             Refused("!!bool"),
         ),
+        (
+            false,
+            "a:\n  ? !!seq [{<<: true}]\n  : 1\n",
+            ".a",
+            Refused("!!bool"),
+        ),
     ] {
         check(SPEC, anchors, document, filter, want)?;
     }
@@ -399,6 +405,41 @@ fn a_complex_key_with_nothing_to_refuse_is_written_as_before() -> Result<()> {
             "a: {? {<<: *m} : {<<: *m}}\n",
             ".a",
             Written("{\"\":{\"k\":1}}"),
+        ),
+        (
+            SPEC,
+            true,
+            "b: &b {<<: *f}\na:\n  ? *b\n  : 1\n",
+            ".a",
+            Written("{\"\":1}"),
+        ),
+        (
+            DEFAULT,
+            true,
+            "b: &b {<<: *f}\na:\n  ? *b\n  : 1\n",
+            ".a",
+            Written("{\"\":1}"),
+        ),
+        (
+            SPEC,
+            true,
+            "b: &b [{<<: *f}]\na:\n  ? *b\n  : 1\n",
+            ".a",
+            Written("{\"\":1}"),
+        ),
+        (
+            DEFAULT,
+            true,
+            "b: &b [{<<: *f}]\na:\n  ? *b\n  : 1\n",
+            ".a",
+            Written("{\"\":1}"),
+        ),
+        (
+            DEFAULT,
+            false,
+            "a:\n  ? !!map {<<: true}\n  : 1\n",
+            ".a",
+            Written("{\"\":1}"),
         ),
     ] {
         check(args, anchors, document, filter, want)?;
