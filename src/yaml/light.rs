@@ -12637,12 +12637,14 @@ fn write_yq_header_with_markers<W: AsRef<[u64]>, Out: core::fmt::Write>(
 }
 
 /// Whether `line` opens with a `---` marker that only blanks and at most one `\r` follow before
-/// its `\n`: a longer run of `\r` is read as breaks by the writer below, not as one line.
+/// its `\n` or the end of the text: a longer run of `\r` is read as breaks by the writer below,
+/// not as one line.
 fn is_bare_marker_start(line: &str) -> bool {
-    let Some((first, _)) = line.split_once('\n') else {
-        return false;
+    // A `\r` ends the marker line only before a `\n`: at the end of the text it is left alone.
+    let first = match line.split_once('\n') {
+        Some((first, _)) => first.strip_suffix('\r').unwrap_or(first),
+        None => line,
     };
-    let first = first.strip_suffix('\r').unwrap_or(first);
     first
         .strip_prefix("---")
         .is_some_and(|after| after.trim_matches([' ', '\t']).is_empty())
