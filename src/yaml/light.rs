@@ -10285,7 +10285,9 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
                     Some(b'\r') => in_header && header_end < pos,
                     _ => false,
                 };
-            if at_column_zero
+            // #8635: the first document's leading block is slurped off as one header and printed verbatim, so
+            // the blank lines in it stay whether the content under it is indented or not.
+            if (at_column_zero || in_header)
                 && !lines.is_empty()
                 && !blank_line_before(self.text, first_start as usize)
             {
