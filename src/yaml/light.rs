@@ -861,6 +861,19 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
             Some(dash) if block_end <= dash => dash,
             _ => own,
         };
+        // #8617: a block in the header is followed by the header's lines only; a blank line ending
+        // in a lone `\r` under it is the document's.
+        let header_end = self.header_end();
+        let only_blanks_below_header = block_end < header_end
+            && self
+                .text
+                .get(header_end..pos)
+                .is_some_and(|below| below.iter().all(u8::is_ascii_whitespace));
+        let pos = if only_blanks_below_header {
+            header_end
+        } else {
+            pos
+        };
         block_end < pos
             && self.text[block_end..pos]
                 .iter()
@@ -10032,8 +10045,9 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
             .map_or(0, |i| i + 1);
         // A tag or an anchor in front of the content (`!!str 5`, `&x {}`) is the node's, and leaves the header as it
         // is (#7099).
+        // A lone `\r` ahead of the content on its `\n` line is a blank line of the document's (#8617).
         if !before[line_start..]
-            .split(|&b| b == b' ' || b == b'\t')
+            .split(|&b| b == b' ' || b == b'\t' || b == b'\r')
             .all(|token| token.is_empty() || token.starts_with(b"!") || token.starts_with(b"&"))
         {
             return None;
@@ -10193,7 +10207,14 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
         if let (Some(&(first_start, _)), Some(&(_, last_end)), Some(pos)) =
             (ranges.first(), ranges.last(), self.text_position())
         {
-            let at_column_zero = pos == 0 || self.text.get(pos - 1) == Some(&b'\n');
+            // #8617: a lone `\r` after the header ends a line of the document's, so the node behind it
+            // is at column 0 too. One the header itself ends with does not count.
+            let at_column_zero = pos == 0
+                || match self.text.get(pos - 1) {
+                    Some(b'\n') => true,
+                    Some(b'\r') => in_header && header_end < pos,
+                    _ => false,
+                };
             if at_column_zero
                 && !lines.is_empty()
                 && !blank_line_before(self.text, first_start as usize)
@@ -10206,7 +10227,10 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
                 {
                     0
                 } else {
-                    blank_lines_between(self.text, last_end as usize, pos)
+                    // #8617: a header block's blank lines stop where the header does: what follows is
+                    // the document's own blank line, which yq drops.
+                    let upto = if in_header { pos.min(header_end) } else { pos };
+                    blank_lines_between(self.text, last_end as usize, upto)
                 };
                 for _ in 0..blanks {
                     lines.push(String::new());
@@ -12386,8 +12410,8 @@ fn write_foot_comment_lines<Out: core::fmt::Write>(
 /// it opens with blank lines of its own ending in a lone `\r` (#4548). yq reads its header in
 /// `\n`-terminated lines, so in `\rk: 1` the header ends before the `\r` and that blank line is
 /// the document's first. A comment, a `%YAML..` directive or a `---` marker after the `\r` keeps
-/// the line in the header. Only `line` is numbered this way: the header that is printed back
-/// ([`yq_header_len`]) still takes the blank line.
+/// the line in the header. `line` is numbered this way, and the header that is printed back
+/// ([`yq_header_len`]) ends there too (#8617).
 fn opens_content_after_lone_cr(rest: &[u8]) -> bool {
     let Some(first) = rest
         .iter()
@@ -12519,6 +12543,11 @@ fn yq_header_len(text: &[u8]) -> (usize, bool) {
     // header than the first does. A marker with text after it ends it, after the marker itself.
     while pos < text.len() {
         let rest = &text[pos..];
+        // #8617: yq reads its header in `\n`-terminated lines, so a blank line ending in a lone `\r`
+        // with content after it is the document's, not the header's.
+        if (pos == 0 || text[pos - 1] == b'\n') && opens_content_after_lone_cr(rest) {
+            return (pos, false);
+        }
         // Whether this line is header-shaped decides in at most the length
         // of its leading indentation -- checked before ever looking for
         // where the line *ends*, so a document whose first real content

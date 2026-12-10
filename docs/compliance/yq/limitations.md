@@ -8202,7 +8202,7 @@ Still different:
 - Under `--unwrapScalar=false`, `-i` writes a document with no content without the empty line yq writes after its header (`-i` leaves `# h` as it was, where yq writes `# h` and an empty line).
   yq's `-i` over several files writes every result to the first, where `succinctly yq` writes each file back to itself, so the line would change files yq leaves alone ([#8201](https://github.com/rust-works/succinctly/issues/8201)).
 - Under `--unwrapScalar=false` a later file of one `---` document with a comment still takes the header route, which prints the lines under the marker as written, with no empty line of the document's own, and drops a comment beside the marker: yq prints the empty line first and every comment under it (`a: 1` / `---` / blank / `# c` for `--- # c`).
-- A later file's `---` document is not read this way when the file ends a line in a lone `\r` or a Unicode line break (U+0085, U+2028, U+2029), or holds a character yq's reader refuses: such a file is read as a first file would be, where yq reads what follows the break or fails.
+- A later file's `---` document is not read this way when the file ends a line of text in a lone `\r` or holds a Unicode line break (U+0085, U+2028, U+2029) or a character yq's reader refuses: such a file is read as a first file would be, where yq reads what follows the break or fails.
 - Under `-N`, the line a later `---` document now prints turns some runs that matched yq only because two differences cancelled into runs that differ.
   Such a run is short where another file prints a line fewer than in yq, which the lines once printed around a blank-lined later `---` made up for: a later file of `---` / `---` does.
   `yq ea -N 'select(di == 0)'` over `a: 1`, a file of `---` / `---` and a file of a blank line, `---` and a blank line prints two blank lines, in either order of the last two, and `succinctly yq` prints one.
@@ -8291,7 +8291,7 @@ succinctly reads the lone `\r` as a line break, as YAML does, and keeps `k: 1` (
 Matching would discard the document's data, which ADR-0018 lets succinctly decline.
 A `---` line is different: `---\r# c` / `k: 1` loses `k: 1` here as it does in yq (the header's lost line break, #6276, above).
 A blank line ending in a lone `\r` with content after it (`\rk: 1`) is the document's first line in yq, and `line` counts it here too.
-It is still printed back as a header line here, where yq prints none ([#8617](https://github.com/rust-works/succinctly/issues/8617)).
+The header printed back ends before it, as in yq ([#8617](https://github.com/rust-works/succinctly/issues/8617)).
 
 `column` counts characters, as yq does ([#4364](https://github.com/rust-works/succinctly/issues/4364)):
 `é: [1]` is `[1,4]`, where it used to read `[1,5]` (the byte column). A character is a Unicode scalar
