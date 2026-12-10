@@ -12544,13 +12544,8 @@ fn yq_header_len(text: &[u8]) -> (usize, bool) {
     while pos < text.len() {
         let rest = &text[pos..];
         // #8617: yq reads its header in `\n`-terminated lines, so a blank line ending in a lone `\r`
-        // with content after it is the document's, not the header's. A header with a lone `\r`
-        // ahead of a `---` is left whole: printing it differs from yq either way, and cutting it
-        // here would show that on routes which match yq today.
-        if (pos == 0 || text[pos - 1] == b'\n')
-            && opens_content_after_lone_cr(rest)
-            && !text[..pos].windows(4).any(|w| w == b"\r---")
-        {
+        // with content after it is the document's, not the header's.
+        if (pos == 0 || text[pos - 1] == b'\n') && opens_content_after_lone_cr(rest) {
             return (pos, false);
         }
         // Whether this line is header-shaped decides in at most the length
@@ -12636,6 +12631,13 @@ fn write_yq_header_with_markers<W: AsRef<[u64]>, Out: core::fmt::Write>(
     write_yq_header_spelling_markers(out, text, index, doc_markers, "---")
 }
 
+/// Whether `line` opens with a `---` marker that nothing but blanks follows on its `\n` line.
+fn is_bare_marker_start(line: &str) -> bool {
+    let line = line.split('\n').next().unwrap_or(line);
+    line.strip_prefix("---")
+        .is_some_and(|after| after.trim_matches([' ', '\t', '\r']).is_empty())
+}
+
 /// [`write_yq_header_with_markers`] spelling a bare `---` line as `marker`: yq's own text for it is
 /// `$yqDocSeparator$`, which its XML encoder writes inside the leading comment (#7117).
 fn write_yq_header_spelling_markers<W: AsRef<[u64]>, Out: core::fmt::Write>(
@@ -12655,6 +12657,15 @@ fn write_yq_header_spelling_markers<W: AsRef<[u64]>, Out: core::fmt::Write>(
     let mut unterminated: Option<bool> = None;
     while pos < end {
         let rest = &header[pos..];
+        // #8634: yq cuts its header into `\n`-terminated lines and trims a marker line's blanks,
+        // a lone `\r` among them: `\r---` and ` \r---` are the line `---`.
+        if pos == 0 || header.as_bytes()[pos - 1] == b'\n' {
+            let blanks = rest.len() - rest.trim_start_matches([' ', '\t', '\r']).len();
+            if rest.as_bytes()[..blanks].contains(&b'\r') && is_bare_marker_start(&rest[blanks..]) {
+                pos += blanks;
+                continue;
+            }
+        }
         let line_end = rest.bytes().position(is_line_break).unwrap_or(rest.len());
         let brk = if line_end < rest.len() {
             line_break_len(rest.as_bytes(), line_end)
