@@ -6,7 +6,7 @@
 
 use anyhow::Result;
 
-use crate::run_yq_stdin;
+use crate::{run_yq_stdin, run_yq_stdin_with_stderr};
 
 const DOC: &str = "b: {x: 1, y: 2}\nc: [10, 20, 30]\n";
 
@@ -45,6 +45,14 @@ const ROWS: &[(&str, &str)] = &[
         r#"[1,"x","y"]"#,
     ),
     (r#".b | map(select(key == "zz") | (1, key))"#, r"[1]"),
+    (
+        r#".b | map((select(key == "x") | select(. > 5) | 1), key)"#,
+        r#"[1,"x","y"]"#,
+    ),
+    (
+        r#".b | map((select(key == "x") | select(. > 5) | 1), (select(key == "q") | 2))"#,
+        r"[1,2]",
+    ),
     // An `as` body is a pipe of its own per binding: a literal after an emptied stage runs once.
     (r#".b | map(. as $v | select(key == "x") | 3)"#, r"[3,3]"),
     (r#".b | map(. as $v | select(key == "q") | 3)"#, r"[3,3]"),
@@ -53,6 +61,15 @@ const ROWS: &[(&str, &str)] = &[
         r"[3,3,4,4]",
     ),
     (r#"[.b[] | . as $v | select(key == "x") | 3]"#, r"[3,3]"),
+    (
+        r#".b | map((. as $v | select(key == "q") | 3) | tostring)"#,
+        r#"["3","3"]"#,
+    ),
+    // A source with no output runs the body once with the variable unset (#4139), as a pipe too.
+    (
+        r#".b | map(select(false) as $v | select(key == "q") | 3)"#,
+        r"[3,3]",
+    ),
     (
         r#".c | map(. as $v | select(key == 1) | "k")"#,
         r#"["k","k","k"]"#,
@@ -84,15 +101,35 @@ fn test_path_reading_map_body_runs_a_union_over_the_members_and_an_as_body_as_a_
     Ok(())
 }
 
-/// A branch that matched no member raises the `error` it builds over the empty list, as yq does
-/// (`Error: e`), where the branch used to answer nothing.
+/// (filter, yq's message) for a pipe that stops on an `error`: a branch that matched no member raises
+/// the `error` it builds over the empty list, where it used to answer nothing, and an `error` in an
+/// `as` body, after it, or in the stages before a union ends the run as yq's does.
+const ERRORS: &[(&str, &str)] = &[
+    (r#".b | map((select(key == "zz") | error("e")), key)"#, "e"),
+    (
+        r#".b | map((select(key == "q") | error("e")), (key, .))"#,
+        "e",
+    ),
+    (
+        r#".b | map(. as $v | select(key == "q") | error("e"))"#,
+        "e",
+    ),
+    (
+        r#".b | map((. as $v | select(key == "q") | 3) | error("e"))"#,
+        "e",
+    ),
+    (r".b | map(error(key) | (key, .))", "x"),
+];
+
 #[test]
-fn test_path_reading_map_branch_raises_its_error_over_the_empty_list_8052() -> Result<()> {
-    let (stdout, code) = run_yq_stdin(
-        r#".b | map((select(key == "zz") | error("e")), key)"#,
-        DOC,
-        &["-o=json", "-I0"],
-    )?;
-    assert_eq!((stdout.as_str(), code), ("", 1));
+fn test_path_reading_map_errors_stop_the_run_as_yqs_do_8052() -> Result<()> {
+    for (filter, message) in ERRORS {
+        let got = run_yq_stdin_with_stderr(filter, DOC, &["-o=json", "-I0"])?;
+        assert_eq!(
+            (got.0.as_str(), got.1.as_str(), got.2),
+            ("", format!("Error: {message}\n").as_str(), 1),
+            "{filter}"
+        );
+    }
     Ok(())
 }
