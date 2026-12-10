@@ -7631,16 +7631,8 @@ fn eval_on_owned_over<S: EvalSemantics, V: DocumentValue>(
             optional,
         ) {
             crate::jq::eval::TransposePipeStep::Declined(owned) => owned,
-            crate::jq::eval::TransposePipeStep::Finished(Flow::Exhausted) => {
-                return GenericResult::None;
-            }
-            crate::jq::eval::TransposePipeStep::Finished(Flow::Escaped(Control::Error(error))) => {
-                return GenericResult::Error(error);
-            }
-            // patchcov: coverage tolerate-line reason="unreachable: step_owned_transpose_pipe returns only Exhausted or Escaped(Error)"
-            crate::jq::eval::TransposePipeStep::Finished(_) => {
-                unreachable!("step_owned_transpose_pipe only returns Exhausted or Error")
-            }
+            crate::jq::eval::TransposePipeStep::Suppressed => return GenericResult::None,
+            crate::jq::eval::TransposePipeStep::Error(error) => return GenericResult::Error(error),
             crate::jq::eval::TransposePipeStep::Stepped { value, remaining } => {
                 if remaining.is_empty() {
                     return GenericResult::Owned(value);
@@ -20559,7 +20551,10 @@ fn continue_owned_pipe_generic<S: EvalSemantics, V: DocumentValue>(
     };
     let o = match crate::jq::eval::step_owned_transpose_pipe::<S>(rest.stages(), o, optional) {
         crate::jq::eval::TransposePipeStep::Declined(o) => o,
-        crate::jq::eval::TransposePipeStep::Finished(flow) => return flow,
+        crate::jq::eval::TransposePipeStep::Suppressed => return Flow::Exhausted,
+        crate::jq::eval::TransposePipeStep::Error(error) => {
+            return Flow::Escaped(Control::Error(error));
+        }
         crate::jq::eval::TransposePipeStep::Stepped { value, remaining } => {
             if remaining.is_empty() {
                 return push_one_generic(GenericItem::Owned(value), sink);
@@ -58212,9 +58207,8 @@ mod tests {
             let moves = crate::jq::eval::transpose_move_count::get() - moves_before;
             let reindexes = crate::jq::value::reindex_count::get() - reindexes_before;
             let res = match flow {
-                Flow::Exhausted | Flow::Stopped { .. } => Ok(out),
                 Flow::Escaped(Control::Error(e)) => Err(e.message),
-                Flow::Escaped(other) => Err(format!("{other:?}")),
+                _ => Ok(out),
             };
             (res, moves, reindexes)
         };

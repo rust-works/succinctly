@@ -211,7 +211,8 @@ fn moved_past_front_doors<S: EvalSemantics>(
     };
     let input = match step_owned_transpose_pipe::<S>(core::slice::from_ref(expr), input, optional) {
         TransposePipeStep::Declined(input) => input,
-        TransposePipeStep::Finished(flow) => return flow,
+        TransposePipeStep::Suppressed => return Flow::Exhausted,
+        TransposePipeStep::Error(error) => return Flow::Escaped(Control::Error(error)),
         TransposePipeStep::Stepped { value, remaining } => {
             if remaining.is_empty() {
                 return emit_one(value, sink);

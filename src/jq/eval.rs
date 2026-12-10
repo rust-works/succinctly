@@ -13775,7 +13775,8 @@ fn eval_each_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                                 sink(Item::Owned(o))
                             })
                         }
-                        TransposePipeStep::Finished(flow) => flow,
+                        TransposePipeStep::Suppressed => Flow::Exhausted,
+                        TransposePipeStep::Error(error) => Flow::Escaped(Control::Error(error)),
                         TransposePipeStep::Stepped { value, remaining } => {
                             if remaining.is_empty() {
                                 match sink(Item::Owned(value)) {
@@ -93605,9 +93606,9 @@ fn try_reduce_step_alternatives<S: EvalSemantics>(
                 if let [first, rest @ ..] = skip_identity_stages(stages) {
                     if matches!(unwrap_paren(first), Expr::Var(v) if v == var_name)
                         && peel_transpose_head(rest).is_some()
-                        && !rest
+                        && rest
                             .iter()
-                            .any(|stage| mentions_any_name(stage, all_var_names))
+                            .all(|stage| fold_operand_is_inert(stage, all_var_names))
                     {
                         if let Some(control) = budget.charge_step("reduce") {
                             return (acc_input, Some(control));
@@ -93634,24 +93635,22 @@ fn try_reduce_step_alternatives<S: EvalSemantics>(
                                 let state = last_val.unwrap_or(OwnedValue::Null);
                                 match flow {
                                     Flow::Exhausted => (state, None),
-                                    // patchcov: coverage tolerate-line reason="unreachable: sink above always returns Demand::Continue"
+                                    // patchcov: coverage tolerate reason="unreachable: sink above always returns Demand::Continue"
                                     Flow::Stopped { .. } => unreachable!(
                                         "on_update above always answers Demand::Continue"
                                     ),
+                                    // patchcov: coverage end
                                     Flow::Escaped(control) => (state, Some(control)),
                                 }
                             }
-                            TransposePipeStep::Finished(Flow::Exhausted) => {
-                                (OwnedValue::Null, None)
+                            TransposePipeStep::Suppressed => (OwnedValue::Null, None),
+                            TransposePipeStep::Error(error) => {
+                                (OwnedValue::Null, Some(Control::Error(error)))
                             }
-                            TransposePipeStep::Finished(Flow::Escaped(control)) => {
-                                (OwnedValue::Null, Some(control))
-                            }
-                            // patchcov: coverage tolerate-line reason="unreachable: peel_transpose_head matched rest above and step_owned_transpose_pipe never returns Stopped"
-                            TransposePipeStep::Declined(_)
-                            | TransposePipeStep::Finished(Flow::Stopped { .. }) => {
+                            // patchcov: coverage tolerate reason="unreachable: peel_transpose_head matched rest above"
+                            TransposePipeStep::Declined(_) => {
                                 unreachable!("peel_transpose_head matched rest above")
-                            }
+                            } // patchcov: coverage end
                         };
                     }
                 }
@@ -119642,8 +119641,10 @@ pub(crate) enum TransposePipeStep<'a> {
         value: OwnedValue,
         remaining: &'a [Expr],
     },
-    /// A `transpose` stage failed (or was suppressed by `?`).
-    Finished(Flow),
+    /// A `transpose` stage raised a catchable error that was suppressed by `?`.
+    Suppressed,
+    /// A `transpose` stage raised an unsuppressed error.
+    Error(EvalError),
 }
 
 /// If `stages` (after skipping leading `.` identity stages and unwrapping a single parenthesized
@@ -119673,6 +119674,12 @@ pub(crate) fn peel_transpose_head(mut stages: &[Expr]) -> Option<(bool, &[Expr])
 
 /// Consume `value` through one or more leading `transpose`/`transpose?` stages of `stages` via
 /// [`transpose_into_owned`] (#8569), leaving any remaining stages to run on the transposed result.
+///
+/// Safe even when `embed_table_active()` is true: `embed_table` holds an `OwnedValue` clone of
+/// every bound container so any bound outer array or row stays `is_shared()` (taking the
+/// non-mutating clone fallback), inner bound cells preserve their `Rc` storage identity across
+/// move or clone into the fresh column arrays (matching jq's `jv` semantics, `#2889`/`#3179`),
+/// and [`peel_transpose_head`] declines whenever any trailing stage reads path context.
 pub(crate) fn step_owned_transpose_pipe<S: EvalSemantics>(
     stages: &[Expr],
     value: OwnedValue,
@@ -119686,10 +119693,10 @@ pub(crate) fn step_owned_transpose_pipe<S: EvalSemantics>(
         current = match transpose_into_owned::<S>(current) {
             Ok(v) => v,
             Err(e) if suppresses(&e, optional || stage_opt) => {
-                return TransposePipeStep::Finished(Flow::Exhausted);
+                return TransposePipeStep::Suppressed;
             }
             Err(e) => {
-                return TransposePipeStep::Finished(Flow::Escaped(Control::Error(e)));
+                return TransposePipeStep::Error(e);
             }
         };
         match peel_transpose_head(rest) {
@@ -195996,6 +196003,11 @@ mod capacity_refusals_uncatchable_8370 {
         );
         assert!(matches!(flow, Some(Flow::Escaped(Control::Error(_)))));
     }
+}
+
+#[cfg(test)]
+mod owned_transpose_move_8569 {
+    use super::*;
 
     /// #8569: `transpose_into_owned`, `peel_transpose_head`, `step_owned_transpose_pipe`,
     /// `try_eval_owned_step`, `eval_owned_reindex_free`, `eval_each_pipe`, and
@@ -196122,17 +196134,17 @@ mod capacity_refusals_uncatchable_8370 {
         // Chained `transpose | transpose` moves twice in one `step_owned_transpose_pipe`.
         let chained = crate::jq::parse("transpose | transpose").unwrap();
         let before = transpose_move_count::get();
-        match step_owned_transpose_pipe::<JqSemantics>(
-            core::slice::from_ref(&chained),
-            matrix(),
-            false,
-        ) {
-            TransposePipeStep::Stepped { value, remaining } => {
-                assert_eq!(remaining, []);
-                assert_eq!(value.to_json(), "[[1,2],[3,4]]");
-            }
-            _ => panic!("expected Stepped"),
-        }
+        assert!(matches!(
+            step_owned_transpose_pipe::<JqSemantics>(
+                core::slice::from_ref(&chained),
+                matrix(),
+                false,
+            ),
+            TransposePipeStep::Stepped {
+                value,
+                remaining: [],
+            } if value.to_json() == "[[1,2],[3,4]]"
+        ));
         assert_eq!(transpose_move_count::get() - before, 2);
 
         // `transpose?` suppresses catchable error; non-optional raises.
@@ -196143,7 +196155,7 @@ mod capacity_refusals_uncatchable_8370 {
                 OwnedValue::array_from(vec![OwnedValue::Int(1)]),
                 false,
             ),
-            TransposePipeStep::Finished(Flow::Exhausted)
+            TransposePipeStep::Suppressed
         ));
         let plain_t = crate::jq::parse("transpose").unwrap();
         assert!(matches!(
@@ -196152,15 +196164,15 @@ mod capacity_refusals_uncatchable_8370 {
                 OwnedValue::array_from(vec![OwnedValue::Int(1)]),
                 false,
             ),
-            TransposePipeStep::Finished(Flow::Escaped(Control::Error(_)))
+            TransposePipeStep::Error(_)
         ));
 
         // (3) `try_eval_owned_step` moves uniquely owned `state` into `transpose_into_owned`.
         let before = transpose_move_count::get();
-        match try_eval_owned_step::<JqSemantics>(&plain_t, matrix()) {
-            OwnedStep::Handled(Ok(v)) => assert_eq!(v.to_json(), "[[1,3],[2,4]]"),
-            _ => panic!("expected Handled(Ok)"),
-        }
+        assert!(matches!(
+            try_eval_owned_step::<JqSemantics>(&plain_t, matrix()),
+            OwnedStep::Handled(Ok(v)) if v.to_json() == "[[1,3],[2,4]]"
+        ));
         assert_eq!(transpose_move_count::get() - before, 1);
 
         // (4) `eval_owned_reindex_free` moves `current` on `idx > 0 && Transpose` (ok & err).
@@ -196184,19 +196196,17 @@ mod capacity_refusals_uncatchable_8370 {
                 .is_err()
         );
 
-        // (5) `eval_each_pipe`'s `Item::Owned` arm (empty remaining, non-empty remaining,
-        // `Demand::Stop`, and error).
+        // (5) `eval_each_pipe`'s `Item::Owned` arm (empty remaining with Continue and Stop,
+        // non-empty remaining, suppressed `?`, and error).
         let index = crate::json::JsonIndex::build(b"null");
         let root = index.root(b"null");
         let run_eval_each = |filter: &str, stop_first: bool| -> (Vec<String>, bool) {
             let expr = crate::jq::parse(filter).unwrap();
             let mut out = Vec::new();
             let flow = eval_each::<_, JqSemantics>(&expr, root.value(), false, &mut |item| {
-                let owned = match item {
-                    Item::Owned(o) => o,
-                    Item::Borrowed(v) => to_owned::<JqSemantics, _>(&v).unwrap(),
-                };
-                out.push(owned.to_json());
+                if let Item::Owned(owned) = item {
+                    out.push(owned.to_json());
+                }
                 if stop_first {
                     Demand::Stop
                 } else {
@@ -196205,6 +196215,10 @@ mod capacity_refusals_uncatchable_8370 {
             });
             (out, matches!(flow, Flow::Escaped(_)))
         };
+        assert_eq!(
+            run_eval_each("[[1,2],[3,4]] | transpose", false),
+            (vec!["[[1,3],[2,4]]".into()], false)
+        );
         assert_eq!(
             run_eval_each("([[1,2],[3,4]], [[5,6],[7,8]]) | transpose", true),
             (vec!["[[1,3],[2,4]]".into()], false)
