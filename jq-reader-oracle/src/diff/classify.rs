@@ -503,7 +503,8 @@ pub fn wrong_value(s: &Transcript, r171: &Transcript, r182: &Transcript, shape: 
 }
 
 /// Does jq's parser take `token` (a run of literal bytes) as a value? Asked of jq 1.7.1's own reader,
-/// so a number, `true`, `nan` and the rest are whatever jq says they are.
+/// so a number, `true`, `nan` and the rest are whatever jq says they are. Prefixed with a space so
+/// a mid-stream UTF-8 BOM (`\xef\xbb\xbf1`) is not stripped as a stream-leading BOM (#7971).
 fn literal_ok(token: &[u8]) -> bool {
     use crate::reader::{Item, Opts, PortReader, Reader, Release, Source};
     let opts = Opts {
@@ -511,9 +512,12 @@ fn literal_ok(token: &[u8]) -> bool {
         raw: false,
         slurp: false,
     };
+    let mut data = Vec::with_capacity(token.len() + 1);
+    data.push(b' ');
+    data.extend_from_slice(token);
     let source = Source {
         name: "literal".into(),
-        data: Some(token.to_vec()),
+        data: Some(data),
     };
     let Ok(mut r) = PortReader::new(Release::V171, opts, vec![source]) else {
         return true;
@@ -761,6 +765,8 @@ pub fn values_before_nul_in(
     }
     let mut sources = Vec::new();
     let mut left = end;
+    let mut cut_idx = 0usize;
+    let mut cut_pos = 0usize;
     for (idx, &f) in files.iter().enumerate() {
         let take = left.min(f.len());
         sources.push(Source {
@@ -769,6 +775,8 @@ pub fn values_before_nul_in(
         });
         left -= take;
         if left == 0 {
+            cut_idx = idx;
+            cut_pos = take;
             break;
         }
     }
@@ -777,6 +785,28 @@ pub fn values_before_nul_in(
             name: "before-nul".into(),
             data: Some(Vec::new()),
         });
+    } else if seq {
+        // Under `--seq`, truncating `files` at `end` removes the bytes after the NUL (such as a
+        // trailing `\n` or later files), which can turn a non-final `fgets` read into jq 1.7.1's
+        // `is_last` read and trigger a spurious `#2998` drop on the prefix (#7971). When the read
+        // holding `end` was not `is_last` in `files`, terminate it with `\n` so jq 1.7.1 hits EOF
+        // on the empty read after it instead.
+        let f = files[cut_idx];
+        let line_start = f[..cut_pos]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |p| p + 1);
+        let chunk_len = cut_pos - line_start;
+        let chunk_limit = line_start + ((chunk_len.saturating_sub(1) / 4095) + 1) * 4095;
+        let read_was_not_last =
+            cut_idx + 1 < files.len() || f[cut_pos..].contains(&b'\n') || f.len() >= chunk_limit;
+        if read_was_not_last {
+            if let Some(Some(data)) = sources.last_mut().map(|s| &mut s.data) {
+                if !data.is_empty() && !data.ends_with(b"\n") {
+                    data.push(b'\n');
+                }
+            }
+        }
     }
     let opts = Opts {
         flags: if seq { PARSE_SEQ } else { 0 },
@@ -1248,6 +1278,27 @@ fn escape_echo(
     sl.len() >= owed && sl[..owed] == rl[..owed] && err_head
 }
 
+/// Under `--seq`, `s` keeps jq 1.7.1's exact lines (including its 4,095-byte read line numbers) up
+/// to where jq 1.7.1's `#2998` drop ended the stream, and then prints jq 1.8.2's exact `#7718`
+/// continuation past that drop (seed 1, case 77297; #7971).
+fn seq_pin_with_7718_tail(
+    s: &Transcript,
+    r171: &Transcript,
+    r182: &Transcript,
+    shape: Shape,
+) -> bool {
+    if s.status != r182.status || r171.status != r182.status || wrong_value(s, r171, r182, shape) {
+        return false;
+    }
+    let channel_matches = |sc: &[u8], c171: &[u8], c182: &[u8]| -> bool {
+        let (sl, l171, l182) = (lines(sc), lines(c171), lines(c182));
+        let n = l171.len();
+        sl.len() == l182.len() && n <= sl.len() && sl[..n] == l171[..] && sl[n..] == l182[n..]
+    };
+    channel_matches(&s.stdout, &r171.stdout, &r182.stdout)
+        && channel_matches(&s.stderr, &r171.stderr, &r182.stderr)
+}
+
 /// The recorded divergence a difference falls under, if any. Each is a deliberate, documented
 /// difference of the whole jq front end, not of the reader's edges:
 /// - `#5804`: jq words a text that opens with part of a BOM `Malformed BOM`; the primary input
@@ -1258,8 +1309,10 @@ fn escape_echo(
 /// - `#2103`: a fault inside a value is found when something reads it, and worded `Invalid JSON
 ///   text: ...` as a runtime error, where jq's parser reports it (ADR-0018's #2103 amendment,
 ///   limitations.md "A fault found by walking to it leaves the prefix on stdout").
+/// - `#7718`: under `--seq`, the reader keeps jq 1.7.1's exact output up to `#2998`'s drop
+///   (including 4,095-byte read line numbers) and continues with jq 1.8.2's `#7718` tail past it.
 ///
-/// The floor holds for all three: a value neither release prints is a bug.
+/// The floor holds for all of them: a value neither release prints is a bug.
 pub fn recorded(
     stream: &[u8],
     s: &Transcript,
@@ -1293,6 +1346,16 @@ pub fn recorded(
         && either(&|r| contains(&r.stderr, b"jq: parse error") && r.status == s.status)
     {
         return Some("#2103 fault found by the walk");
+    }
+    if shape.seq
+        && facts.last_read_holds_rs
+        && (seq_pin_with_7718_tail(s, r171, r182, shape)
+            || facts
+                .nul_twin
+                .as_ref()
+                .is_some_and(|(t171, t182)| seq_pin_with_7718_tail(s, t171, t182, shape)))
+    {
+        return Some("#7718 --seq reads past 1.7.1 drop");
     }
     None
 }
@@ -2230,6 +2293,222 @@ mod tests {
         assert_eq!(
             nul_twin(b"\xef [1\"a\x00\"]\n", true),
             Some(b"\xef [1\"a\x01\"]\n".to_vec())
+        );
+    }
+
+    /// #7971, seed 1 cases 74931, 94492, 56294 (`--seq` / `--seq -s`): a UTF-8 BOM `\xef\xbb\xbf`
+    /// appearing mid-stream (after `\x1e`) is part of an invalid literal `\xef\xbb\xbf1`, NOT a
+    /// stream-leading BOM. `literal_ok` must not strip it, so `"` is consumed by that literal's
+    /// fault and the following NUL is outside a string (twin `}`).
+    #[test]
+    fn literal_ok_does_not_strip_mid_stream_bom_7971() {
+        assert!(!literal_ok(b"\xef\xbb\xbf1"));
+        assert!(literal_ok(b"1"));
+
+        let stream = b"\x1e\xef\xbb\xbf1\"\x00\"\"";
+        assert_eq!(nuls_outside_in(&[stream], true), vec![(6, b'}')]);
+        assert_eq!(nul_outside_in(&[stream], true), Some((6, (1, 7))));
+        assert_eq!(
+            nul_twin(stream, true),
+            Some(b"\x1e\xef\xbb\xbf1\"}\"\"".to_vec())
+        );
+
+        let shape = Shape {
+            slurp: true,
+            seq: true,
+            ..Shape::default()
+        };
+        let r171 = tb(
+            b"\x1e[]\n",
+            b"jq: ignoring parse error: Invalid numeric literal at line 1, column 6 (need RS to resync)\n",
+            0,
+        );
+        let r182 = tb(
+            b"\x1e[]\n",
+            b"jq: ignoring parse error: Invalid numeric literal at line 1, column 6 (need RS to resync)\n\
+              jq: ignoring parse error: Invalid numeric literal at line 1, column 8 (need RS to resync)\n\
+              jq: ignoring parse error: Unfinished string at EOF at line 1, column 9\n",
+            0,
+        );
+        let twin = tb(
+            b"\x1e[\"\"]\n",
+            b"jq: ignoring parse error: Invalid numeric literal at line 1, column 6 (need RS to resync)\n\
+              jq: ignoring parse error: Unmatched '}' at line 1, column 7 (need RS to resync)\n",
+            0,
+        );
+        let s = tb(
+            b"\x1e[\"\"]\n",
+            b"jq: ignoring parse error: Invalid numeric literal at line 1, column 6 (need RS to resync)\n\
+              jq: ignoring parse error: Invalid character at line 1, column 7 (need RS to resync)\n",
+            0,
+        );
+        let facts = Facts {
+            before_fault: [Some(0), Some(0)],
+            before_nul: values_before_nul(stream, true).expect("the 1.7.1 reader"),
+            nul_twin: Some((twin.clone(), twin)),
+            twin_before_fault: [Some(0), Some(0)],
+            ..Facts::default()
+        };
+        assert_eq!(classify(stream, &s, &r171, &r182, shape, &facts), Class::E2);
+
+        // A value not printed by the twin is still a bug.
+        let bad = tb(b"\x1e[\"x\"]\n", &s.stderr, 0);
+        assert_eq!(
+            classify(stream, &bad, &r171, &r182, shape, &facts),
+            Class::BugSplit
+        );
+    }
+
+    /// #7971, seed 1 cases 96982, 103526; seed 2 case 76082; seed 3 cases 16815, 34112, 66378
+    /// (`--seq -n`): truncating a `--seq` stream at the NUL must not artificially turn a non-final
+    /// `fgets` read (one followed by `\n`, another file, or a full 4,095-byte read) into jq
+    /// 1.7.1's `is_last` read and trigger a spurious `#2998` drop on `values_before_nul_in`.
+    #[test]
+    fn values_before_nul_under_seq_keeps_non_last_read_7971() {
+        // Case 96982: `\n` follows the NUL, so the read holding `""` was not `is_last`.
+        let stream = b"\x1e\x1e\"\"\x009\n";
+        assert_eq!(
+            values_before_nul(stream, true).expect("the 1.7.1 reader"),
+            Some(vec![b"\"\"".to_vec()])
+        );
+        // Case 1810: no `\n` and short last file, so the read genuinely was `is_last` (#2998).
+        assert_eq!(
+            values_before_nul(b"\x1e\x1e\"\"\x007 ", true).expect("the 1.7.1 reader"),
+            Some(Vec::new())
+        );
+        // Multi-file seam: another file follows the file holding the NUL, so not `is_last`.
+        let files: [&[u8]; 2] = [b"\x1e\x1e\"\"\x00", b"9"];
+        assert_eq!(
+            values_before_nul_in(&files, true).expect("the 1.7.1 reader"),
+            Some(vec![b"\"\"".to_vec()])
+        );
+        // 4,095-byte read boundary: enough bytes follow the NUL to fill the 4,095-byte read.
+        let mut long = b"\x1e\x1e\"\"\x00".to_vec();
+        long.resize(4095, b' ');
+        assert_eq!(
+            values_before_nul(&long, true).expect("the 1.7.1 reader"),
+            Some(vec![b"\"\"".to_vec()])
+        );
+
+        let shape = Shape {
+            trace: true,
+            seq: true,
+            ..Shape::default()
+        };
+        let r = tb(
+            b"\x1e[\"V\",\"\",\"<stdin>\",1]\n\
+              \x1e[\"E\",\"Invalid numeric literal at line 2, column 0 (need RS to resync)\",\"<stdin>\",1]\n",
+            b"",
+            0,
+        );
+        let twin = tb(
+            b"\x1e[\"V\",\"\",\"<stdin>\",1]\n\
+              \x1e[\"E\",\"Unmatched '}' at line 1, column 5 (need RS to resync)\",\"<stdin>\",1]\n\
+              \x1e[\"V\",9,\"<stdin>\",1]\n",
+            b"",
+            0,
+        );
+        let s = tb(
+            b"\x1e[\"V\",\"\",\"<stdin>\",1]\n\
+              \x1e[\"E\",\"Invalid character at line 1, column 5 (need RS to resync)\",\"<stdin>\",1]\n\
+              \x1e[\"V\",9,\"<stdin>\",1]\n",
+            b"",
+            0,
+        );
+        let facts = Facts {
+            before_fault: [Some(1), Some(1)],
+            before_nul: values_before_nul(stream, true).expect("the 1.7.1 reader"),
+            nul_twin: Some((twin.clone(), twin)),
+            twin_before_fault: [Some(1), Some(1)],
+            ..Facts::default()
+        };
+        assert_eq!(classify(stream, &s, &r, &r, shape, &facts), Class::E2);
+    }
+
+    /// #7971, seed 1 case 77297 (`--seq -n`): jq 1.7.1's 4,095-byte read places `7` on line 1
+    /// (where jq 1.8.2's 4,091-byte read places it on line 2), and jq 1.7.1 drops the trailing
+    /// unfinished record via `#2998` (where `#7718` reads it as jq 1.8.2 does). Combining the
+    /// pinned 1.7.1 prefix with `#7718`'s exact tail is recorded, not `BUG(split)`.
+    #[test]
+    fn recorded_seq_pin_with_7718_tail_7971() {
+        let shape = Shape {
+            trace: true,
+            seq: true,
+            ..Shape::default()
+        };
+        let mut stream = b"\x1e0\n".to_vec();
+        stream.extend(std::iter::repeat_n(b' ', 4093));
+        stream.extend_from_slice(b"7 8\n\x1e\"ab ");
+        let r171 = tb(
+            b"\x1e[\"V\",0,\"a.json\",1]\n\
+              \x1e[\"V\",7,\"a.json\",1]\n\
+              \x1e[\"V\",8,\"a.json\",2]\n",
+            b"",
+            0,
+        );
+        let r182 = tb(
+            b"\x1e[\"V\",0,\"a.json\",1]\n\
+              \x1e[\"V\",7,\"a.json\",2]\n\
+              \x1e[\"V\",8,\"a.json\",2]\n\
+              \x1e[\"E\",\"Unfinished string at EOF at line 3, column 5\",\"a.json\",2]\n",
+            b"",
+            0,
+        );
+        let s = tb(
+            b"\x1e[\"V\",0,\"a.json\",1]\n\
+              \x1e[\"V\",7,\"a.json\",1]\n\
+              \x1e[\"V\",8,\"a.json\",2]\n\
+              \x1e[\"E\",\"Unfinished string at EOF at line 3, column 5\",\"a.json\",2]\n",
+            b"",
+            0,
+        );
+        let facts = Facts {
+            last_read_holds_rs: last_read_holds_rs(&stream),
+            ..Facts::default()
+        };
+        assert!(facts.last_read_holds_rs);
+        assert_eq!(
+            recorded(&stream, &s, &r171, &r182, shape, &facts),
+            Some("#7718 --seq reads past 1.7.1 drop")
+        );
+        assert_eq!(
+            classify(&stream, &s, &r171, &r182, shape, &facts),
+            Class::Recorded
+        );
+
+        // Without `#2998`'s ground (`last_read_holds_rs`), it is not accepted.
+        let no_rs = Facts {
+            last_read_holds_rs: false,
+            ..facts.clone()
+        };
+        assert_eq!(
+            classify(&stream, &s, &r171, &r182, shape, &no_rs),
+            Class::BugSplit
+        );
+
+        // A wrong line number before the drop (neither 1.7.1 nor 1.8.2) is still a bug.
+        let bad_line = tb(
+            b"\x1e[\"V\",0,\"a.json\",1]\n\
+              \x1e[\"V\",7,\"a.json\",9]\n\
+              \x1e[\"V\",8,\"a.json\",2]\n\
+              \x1e[\"E\",\"Unfinished string at EOF at line 3, column 5\",\"a.json\",2]\n",
+            b"",
+            0,
+        );
+        assert_eq!(
+            classify(&stream, &bad_line, &r171, &r182, shape, &facts),
+            Class::BugSplit
+        );
+
+        // An extra value after the drop that 1.8.2 does not print is still a bug.
+        let extra = tb(
+            &[&s.stdout[..], b"\x1e[\"V\",9,\"a.json\",2]\n"].concat(),
+            b"",
+            0,
+        );
+        assert_eq!(
+            classify(&stream, &extra, &r171, &r182, shape, &facts),
+            Class::BugSplit
         );
     }
 }
