@@ -1591,6 +1591,13 @@ fn build_yq_source(
     } else {
         YamlIndex::build_yq(bytes)
     }?;
+    if !had_bom
+        && transcoded_input().is_none()
+        && HEADER_PREPROCESS.load(std::sync::atomic::Ordering::Relaxed)
+        && !FRONT_MATTER_RUN.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        index.mark_slurped_header();
+    }
     // #7031: the text a `-p props` run reads records the quoting its transcode chose, where yq's
     // properties nodes have none.
     if transcoded_input() == Some(TranscodedInput::Props) {
@@ -16302,8 +16309,16 @@ fn unescape_lua_option(text: &str) -> String {
 /// one of its decoder's preferences.
 static HEADER_PREPROCESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
+/// Whether the run has `--front-matter`, whose text [`build_yq_source`] does not mark as having a
+/// preprocessed header: after a byte-order mark yq reads it with none (#8615).
+static FRONT_MATTER_RUN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     HEADER_PREPROCESS.store(args.header_preprocess, std::sync::atomic::Ordering::Relaxed);
+    FRONT_MATTER_RUN.store(
+        args.front_matter.is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     // #7025: yq's `--string-interpolation` is a process-wide setting of its lexer.
     succinctly::jq::set_yq_string_interpolation(args.string_interpolation);
     // #7025: yq's `--yaml-fix-merge-anchor-to-spec` is a process-wide setting of its traversal.

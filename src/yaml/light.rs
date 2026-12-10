@@ -3486,7 +3486,9 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         if line == 0 || self.index.synthesized_empty() {
             return 0;
         }
-        let (lines, _) = self.index.yq_preamble(|| yq_position_preamble(self.text));
+        let (lines, _) = self
+            .index
+            .yq_preamble(|| yq_position_preamble(self.text, self.index.slurped_header()));
         line.saturating_sub(lines).max(1)
     }
 
@@ -3497,7 +3499,9 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         if column == 0 || self.index.synthesized_empty() {
             return 0;
         }
-        let (lines, columns) = self.index.yq_preamble(|| yq_position_preamble(self.text));
+        let (lines, columns) = self
+            .index
+            .yq_preamble(|| yq_position_preamble(self.text, self.index.slurped_header()));
         if columns == 0 || self.line() != lines + 1 {
             return column;
         }
@@ -12363,13 +12367,19 @@ fn opens_content_after_lone_cr(rest: &[u8]) -> bool {
 /// content line that is itself `--- 42` loses the marker and the blanks after it too: `columns`
 /// is how many columns that is, applied to that one line only (`--- [1, 2]` has `[` at column 1).
 ///
+/// `slurped` is whether yq read this text with that preprocessing
+/// ([`YamlIndex::mark_slurped_header`]): only then is a `--- # c` line header too (#8615), holding
+/// by now the line that followed it (#6276).
+///
 /// A whitespace-only line counts as leading here (live-checked: `# c` / `  ` / `k: 1` numbers `k` from line 2),
 /// as it does in the header yq prints ([`yq_header_len`], #6401), and so is every bare `---` of a
-/// leading run (#6349). As there, only a `%YAML..` directive is slurped: `%TAG` is content. A `--- # c` line is left as content: yq's answer
-/// there is `[0,0]`, which nothing here reproduces.
-fn yq_position_preamble(text: &[u8]) -> (usize, usize) {
+/// leading run (#6349). As there, only a `%YAML..` directive is slurped: `%TAG` is content.
+fn yq_position_preamble(text: &[u8], slurped: bool) -> (usize, usize) {
     let mut pos = 0;
     let mut lines = 0;
+    // The lines above the first `--- # c` line, which stay the answer for a text with no content
+    // after it: yq puts that empty document at `[0,0]` (#8618), and this does not.
+    let mut commented_at = None;
     while pos < text.len() {
         let rest = &text[pos..];
         if (pos == 0 || text[pos - 1] == b'\n') && opens_content_after_lone_cr(rest) {
@@ -12385,9 +12395,23 @@ fn yq_position_preamble(text: &[u8]) -> (usize, usize) {
         let bare_marker = first.is_some_and(|i| {
             line[i..].starts_with(b"---") && line[i + 3..].iter().all(|&b| b == b' ' || b == b'\t')
         });
+        // `---#c` is a plain scalar, not a marker.
+        let commented_marker = slurped
+            && first.is_some_and(|i| {
+                line[i..]
+                    .strip_prefix(b"---")
+                    .filter(|after| matches!(after.first(), Some(b' ' | b'\t')))
+                    .and_then(|after| after.iter().find(|&&b| b != b' ' && b != b'\t'))
+                    == Some(&b'#')
+            });
         let leading = match first {
             None => true,
-            Some(i) => line[i] == b'#' || (i == 0 && line.starts_with(b"%YAML")) || bare_marker,
+            Some(i) => {
+                line[i] == b'#'
+                    || (i == 0 && line.starts_with(b"%YAML"))
+                    || bare_marker
+                    || commented_marker
+            }
         };
         if !leading {
             let columns = if line.starts_with(b"---") && matches!(line.get(3), Some(b' ' | b'\t')) {
@@ -12405,6 +12429,9 @@ fn yq_position_preamble(text: &[u8]) -> (usize, usize) {
             };
             return (lines, columns);
         }
+        if commented_marker {
+            commented_at.get_or_insert(lines);
+        }
         pos += line_end
             + if line_end < rest.len() {
                 line_break_len(rest, line_end)
@@ -12413,7 +12440,7 @@ fn yq_position_preamble(text: &[u8]) -> (usize, usize) {
             };
         lines += 1;
     }
-    (0, 0)
+    (commented_at.unwrap_or(0), 0)
 }
 
 /// The byte length of the leading *header* real yq's default
@@ -21636,40 +21663,51 @@ plain: hello
 
         #[test]
         fn yq_position_preamble_counts_the_lines_yq_slurps_4363() {
-            assert_eq!(yq_position_preamble(b"k: 1\n"), (0, 0));
-            assert_eq!(yq_position_preamble(b"# c\nk: 1\n"), (1, 0));
-            assert_eq!(yq_position_preamble(b"\n\nk: 1\n"), (2, 0));
-            assert_eq!(yq_position_preamble(b"  \n\t\nk: 1\n"), (2, 0));
-            assert_eq!(yq_position_preamble(b"  # indented\nk: 1\n"), (1, 0));
-            assert_eq!(yq_position_preamble(b"---\nk: 1\n"), (1, 0));
-            assert_eq!(yq_position_preamble(b"--- \nk: 1\n"), (1, 0));
-            assert_eq!(yq_position_preamble(b"%YAML 1.2\n---\nk: 1\n"), (2, 0));
+            assert_eq!(yq_position_preamble(b"k: 1\n", true), (0, 0));
+            assert_eq!(yq_position_preamble(b"# c\nk: 1\n", true), (1, 0));
+            assert_eq!(yq_position_preamble(b"\n\nk: 1\n", true), (2, 0));
+            assert_eq!(yq_position_preamble(b"  \n\t\nk: 1\n", true), (2, 0));
+            assert_eq!(yq_position_preamble(b"  # indented\nk: 1\n", true), (1, 0));
+            assert_eq!(yq_position_preamble(b"---\nk: 1\n", true), (1, 0));
+            assert_eq!(yq_position_preamble(b"--- \nk: 1\n", true), (1, 0));
+            assert_eq!(
+                yq_position_preamble(b"%YAML 1.2\n---\nk: 1\n", true),
+                (2, 0)
+            );
             // Only `%YAML..` is slurped; any other directive is content.
             assert_eq!(
-                yq_position_preamble(b"%TAG ! tag:e.com,2000:\n---\nk: 1\n"),
+                yq_position_preamble(b"%TAG ! tag:e.com,2000:\n---\nk: 1\n", true),
                 (0, 0)
             );
-            assert_eq!(yq_position_preamble(b"# c\n  \nk: 1\n"), (2, 0));
-            assert_eq!(yq_position_preamble(b"# c\r\n---\r\nk: 1\r\n"), (2, 0));
+            assert_eq!(yq_position_preamble(b"# c\n  \nk: 1\n", true), (2, 0));
+            assert_eq!(
+                yq_position_preamble(b"# c\r\n---\r\nk: 1\r\n", true),
+                (2, 0)
+            );
             // A blank line ending in a lone CR counts when content follows it (#4548).
-            assert_eq!(yq_position_preamble(b"\rk: 1\n"), (0, 0));
-            assert_eq!(yq_position_preamble(b"# c\n\r\rk: 1\n"), (1, 0));
-            assert_eq!(yq_position_preamble(b"\r# c\nk: 1\n"), (2, 0));
-            assert_eq!(yq_position_preamble(b"\r--- 5\n"), (1, 4));
+            assert_eq!(yq_position_preamble(b"\rk: 1\n", true), (0, 0));
+            assert_eq!(yq_position_preamble(b"# c\n\r\rk: 1\n", true), (1, 0));
+            assert_eq!(yq_position_preamble(b"\r# c\nk: 1\n", true), (2, 0));
+            assert_eq!(yq_position_preamble(b"\r--- 5\n", true), (1, 4));
             // Content on the marker line loses the marker and the blanks after it.
-            assert_eq!(yq_position_preamble(b"--- 5\n"), (0, 4));
-            assert_eq!(yq_position_preamble(b"---  [1]\n"), (0, 5));
-            assert_eq!(yq_position_preamble(b"# c\n--- a: 1\n"), (1, 4));
+            assert_eq!(yq_position_preamble(b"--- 5\n", true), (0, 4));
+            assert_eq!(yq_position_preamble(b"---  [1]\n", true), (0, 5));
+            assert_eq!(yq_position_preamble(b"# c\n--- a: 1\n", true), (1, 4));
             // A run of bare markers is all preamble (#6349): yq answers line 1 for `k`.
-            assert_eq!(yq_position_preamble(b"---\n---\nk: 1\n"), (2, 0));
-            assert_eq!(yq_position_preamble(b"---\n# c\n---\nk: 1\n"), (3, 0));
-            // `--- # c` keeps the marker as content (yq answers [0,0] there).
-            assert_eq!(yq_position_preamble(b"--- # c\nk: 1\n"), (0, 0));
+            assert_eq!(yq_position_preamble(b"---\n---\nk: 1\n", true), (2, 0));
+            assert_eq!(yq_position_preamble(b"---\n# c\n---\nk: 1\n", true), (3, 0));
+            // A comment on the marker line leaves it a header line (#8615).
+            assert_eq!(yq_position_preamble(b"--- # c\nk: 1\n", true), (1, 0));
+            // Only where yq preprocessed the header (#8615).
+            assert_eq!(yq_position_preamble(b"--- # c\nk: 1\n", false), (0, 0));
+            assert_eq!(yq_position_preamble(b"---\t#c\n# d\nk: 1\n", true), (2, 0));
+            assert_eq!(yq_position_preamble(b"---#c\n", true), (0, 0));
             // `---x` is a plain scalar, not a marker.
-            assert_eq!(yq_position_preamble(b"---x\n"), (0, 0));
+            assert_eq!(yq_position_preamble(b"---x\n", true), (0, 0));
             // Nothing but preamble: nothing to renumber.
-            assert_eq!(yq_position_preamble(b"# only\n"), (0, 0));
-            assert_eq!(yq_position_preamble(b""), (0, 0));
+            assert_eq!(yq_position_preamble(b"# only\n", true), (0, 0));
+            assert_eq!(yq_position_preamble(b"\n--- # c\n---\n", true), (1, 0));
+            assert_eq!(yq_position_preamble(b"", true), (0, 0));
         }
 
         #[test]
