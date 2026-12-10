@@ -36103,6 +36103,21 @@ fn decode_yaml_text<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             bytes = &bytes[..offset];
             crate::yaml::YamlIndex::build_yq(bytes)
         }
+        // A collection on a `---` line is only reached when that line is what ends the first
+        // document (#8681): `"x\n--- a: 1" | from_yaml` fails in yq, and `"x\n--- y\n--- a: 1"`
+        // and `"x\n...\n--- a: 1"` are `"x"`.
+        Err(e @ crate::yaml::YamlError::CollectionOnMarkerLine { offset, .. }) => {
+            let line = bytes[..offset]
+                .iter()
+                .rposition(|&b| matches!(b, b'\n' | b'\r'))
+                .map_or(0, |end| end + 1);
+            if first_document_ends_within(&bytes[..line]) {
+                bytes = &bytes[..line];
+                crate::yaml::YamlIndex::build_yq(bytes)
+            } else {
+                Err(e)
+            }
+        }
         built => built,
     };
     let index = match built {
@@ -36127,6 +36142,24 @@ fn decode_yaml_text<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Ok(v) => QueryResult::Owned(v),
         Err(e) => suppress_or_raise(e, optional),
     }
+}
+
+/// Whether the first document of `text` is over before `text` ends (#8681): another document
+/// follows it, or the last line that is not blank or a comment is a `...`.
+fn first_document_ends_within(text: &[u8]) -> bool {
+    let Ok(index) = crate::yaml::YamlIndex::build_yq(text) else {
+        return false;
+    };
+    index.document_starts().len() > 1
+        || text
+            .split(|&b| matches!(b, b'\n' | b'\r'))
+            .rev()
+            .find(|line| {
+                line.iter()
+                    .find(|&&b| !matches!(b, b' ' | b'\t'))
+                    .is_some_and(|&b| b != b'#')
+            })
+            .is_some_and(|line| line.starts_with(b"..."))
 }
 
 /// Whether `text` reads as one YAML document in yq mode (#8253): the text in front of a refusal that
