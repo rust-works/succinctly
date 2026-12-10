@@ -4065,15 +4065,18 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         self.parse_block_node(0)
     }
 
-    /// In yq mode, refuse a block mapping or sequence that starts on the first document's `---` line
-    /// of a stream yq reads with no header slurp ([`Self::yq_no_head`]: after a byte-order mark,
-    /// under `--header-preprocess=false`, a later file of `--eval-all`, or a front matter read so,
-    /// #8253). The slurp takes the
-    /// marker out of what go-yaml reads, so `--- a: 1` is `{"a": 1}` at the top of an input, but
-    /// without it go-yaml refuses a collection on a marker line, as it does `<BOM>--- a: 1`
-    /// (`mapping values are not allowed in this context`), `<BOM>--- - x` and `<BOM>--- ? a`.
+    /// In yq mode, refuse a block mapping or sequence that starts on a `---` line go-yaml reads. yq's
+    /// header slurp takes a leading marker out of what go-yaml reads, so `--- a: 1` is `{"a": 1}` at
+    /// the top of an input. go-yaml reads every other marker, and refuses a collection on its line:
+    /// `x` / `--- a: 1` (`mapping values are not allowed in this context`), `--- - x` and `--- ? a`
+    /// (#8681). The leading marker is one it reads too in a stream with no slurp
+    /// ([`Self::yq_no_head`]: after a byte-order mark, under `--header-preprocess=false`, a later
+    /// file of `--eval-all`, or a front matter read so, #8253), and after a directive other than
+    /// `%YAML`.
     fn refuse_block_collection_on_unslurped_marker_line(&mut self) -> Result<(), YamlError> {
-        if !(self.yq_mode && self.yq_no_head && self.documents_started == 1) {
+        let slurped =
+            self.documents_started == 1 && !self.yq_no_head && !self.saw_non_header_directive;
+        if !self.yq_mode || slurped {
             return Ok(());
         }
         let message = match self.peek() {
