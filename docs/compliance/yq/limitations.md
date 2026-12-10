@@ -8477,7 +8477,8 @@ So does metadata read in the right side of `|=` (`.[] |= (select(style == "doubl
 When the paths cannot be resolved on the cursor (the left side errors, or a path step is neither a string key nor an integer index) the write runs as written, which is the same silent no-op.
 A key that is not there after a selection is created, as in yq ([#8621](https://github.com/rust-works/succinctly/issues/8621)): the paths of the left side as far as its last selection are asked for, and the key and index steps after it are appended as written.
 Where the selected node itself is not there (`(.nokey | select(style == "")) = 9`), or one key of a comma after the selection is missing (`(select(line == 1) | (.hit, .m)) = 9`), the write is refused where yq creates the key, and a `del()` removes only the keys whose paths are known.
-A key missing after `..` or `.[]` in a document with merge keys refuses the write and the `del()` alike.
+A key missing after `..` or `.[]` and a selection that reads node metadata, in a document with merge keys, refuses the write and the `del()` alike.
+A selection that reads none (`select(kind == "map")`, #8623) writes as the same filter without it does, which expands a merge key where yq keeps it.
 A comma that names both the document and a missing node (`((., .nokey) | select(line == 1)) = 1`) is refused too, and its `del()` leaves the document, where yq writes or deletes the document; so is a comma with more than 32 ways through it that answers the root.
 `--eval-all` and `--slurp` evaluate through the owned-value route and are unchanged.
 A write that clears an anchor leaves yq's dangling `*name` alias behind, where succinctly expands it (the anchor soundness rule above), exactly as `.a anchor = ""` already does.
