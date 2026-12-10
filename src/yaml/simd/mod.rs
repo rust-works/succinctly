@@ -340,9 +340,7 @@ pub fn parse_flow_alias_name(
     is_anchor: impl FnOnce(&[u8]) -> bool,
 ) -> usize {
     let end = parse_anchor_name(input, start);
-    let Some(name) = input.get(start..end) else {
-        return end;
-    };
+    let name = input.get(start..end).unwrap_or_default();
     match name.iter().position(|&b| b == b':') {
         Some(colon) if colon > 0 && name.get(colon + 1) != Some(&b':') && !is_anchor(name) => {
             start + colon

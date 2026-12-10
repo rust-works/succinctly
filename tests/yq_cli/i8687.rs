@@ -42,3 +42,19 @@ fn a_name_that_starts_with_or_doubles_the_colon_is_still_refused_8687() -> Resul
     }
     Ok(())
 }
+
+#[test]
+fn the_strict_validator_reads_a_flow_key_alias_as_the_loader_does_8687() {
+    use succinctly::yaml::validate::Validator;
+
+    assert!(Validator::new(b"x: &x 1\na: {*x:2}\n").validate().is_ok());
+    // The name it reports is the one the loader looks up.
+    let refused = Validator::new(b"x: &x 1\na: [*nope:2]\n")
+        .validate()
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("nope") && !refused.contains("nope:"),
+        "{refused}"
+    );
+}
