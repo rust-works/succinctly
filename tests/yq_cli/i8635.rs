@@ -56,6 +56,19 @@ fn a_header_that_was_already_printed_as_written_still_is_8635() -> Result<()> {
         ("# c\n\n  # d\n  k: 1\n", "# c\n\n# d\nk: 1\nz: 2\n"),
         ("# c\n\nk: 1\n", "# c\n\nk: 1\nz: 2\n"),
         ("# c\n  k: 1\n", "# c\nk: 1\nz: 2\n"),
+        // A header of blanks first, CRLF breaks, a byte-order mark and a later document.
+        ("   \n# c\n\n  k: 1\n", "#    \n# c\n\nk: 1\nz: 2\n"),
+        ("# c\r\n\r\n  k: 1\r\n", "# c\r\n# \r\nk: 1\nz: 2\n"),
+        ("\u{feff}# c\n\n  k: 1\n", "# c\nk: 1\nz: 2\n"),
+        ("\u{feff}---\n# c\n\n  k: 1\n", "# c\nk: 1\nz: 2\n"),
+        (
+            "a: 1\n---\n# c\n\n  k: 1\n",
+            "a: 1\nz: 2\n# c\n---\nk: 1\nz: 2\n",
+        ),
+        (
+            "# c\n\n  k: 1\n---\n# d\n\n  m: 2\n",
+            "# c\n\nk: 1\nz: 2\n# d\n---\nm: 2\nz: 2\n",
+        ),
     ] {
         assert_write(".z = 2", input, expected)?;
     }
