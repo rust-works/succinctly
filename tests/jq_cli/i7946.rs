@@ -198,6 +198,23 @@ fn deep_dags_past_the_budget_run_shared_7946() -> Result<()> {
             0,
         ),
         (
+            "reduce range(28) as $i (0; . as $x | $x | [$x, $x]) | length",
+            "2\n",
+            "",
+            0,
+        ),
+        (
+            "reduce range(28) as $i (0; . as $x | $x | [$x, .]) | .[1] | length",
+            "2\n",
+            "",
+            0,
+        ),
+    ];
+    check(rows, "", None, true)?;
+    // #8514: plain `. as $x | [$x, ...]` fold steps are now answered directly off the owned tree
+    // by the stream door (`Element::As`) with no bridge or shared run.
+    let direct_fold_rows: &[Row] = &[
+        (
             "reduce range(28) as $i (0; . as $x | [$x, $x]) | length",
             "2\n",
             "",
@@ -210,7 +227,7 @@ fn deep_dags_past_the_budget_run_shared_7946() -> Result<()> {
             0,
         ),
     ];
-    check(rows, "", None, true)
+    check(direct_fold_rows, "", None, false)
 }
 
 /// #8433: the issue's binds whose body never reads `$x` are answered by the bind door, with no
@@ -385,7 +402,7 @@ fn the_bridge_keeps_what_the_shared_run_does_not_take_7946() -> Result<()> {
 fn fold_steps_reading_outer_names_7946() -> Result<()> {
     let rows: &[Row] = &[
         (
-            r#""v" as $v | reduce range(28) as $i ([0]; . as $x | [$x, $x, $v, $i]) | [.[2], .[3], (.[0] | length)]"#,
+            r#""v" as $v | reduce range(28) as $i ([0]; [., ., $v, $i] | .) | [.[2], .[3], (.[0] | length)]"#,
             "[\"v\",27,4]\n",
             "",
             0,
@@ -398,6 +415,14 @@ fn fold_steps_reading_outer_names_7946() -> Result<()> {
         ),
     ];
     check(rows, "", None, true)?;
+    // #8514: `. as $x | [$x, $x, $v, $i]` now answers directly off the owned tree without bridging.
+    let direct_rows: &[Row] = &[(
+        r#""v" as $v | reduce range(28) as $i ([0]; . as $x | [$x, $x, $v, $i]) | [.[2], .[3], (.[0] | length)]"#,
+        "[\"v\",27,4]\n",
+        "",
+        0,
+    )];
+    check(direct_rows, "", None, false)?;
     let inputs: &[Row] = &[
         (
             "reduce range(12) as $i ([0]; . as $x | [$x, $x, input]) | .[2]",
