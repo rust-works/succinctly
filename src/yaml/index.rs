@@ -79,6 +79,10 @@ pub struct YamlIndex<W = Vec<u64>> {
     /// `&anchor`/`!tag` token (#2712). Only `line`/`column` read it; every
     /// navigation and streaming path keeps using `open_positions` (the value).
     property_starts: BTreeMap<usize, usize>,
+    /// BP position of an empty document's null → `Some` byte offset of the token that ends the
+    /// document, or `None` for the one made up for a stream that holds none (#8618). Only
+    /// `succinctly yq`'s `line`/`column` read it; see [`Self::empty_document_end`].
+    empty_documents: BTreeMap<usize, Option<usize>>,
     /// Text offset of the `|`/`>` of every block scalar that holds NEL, LS or PS, sorted (#6369).
     /// go-yaml ends a line at those as at `\n`, so such a scalar is read line by line with them as
     /// breaks; every other block scalar is read as before, and almost every document lists none.
@@ -133,6 +137,9 @@ pub struct YamlIndex<W = Vec<u64>> {
     /// by [`Self::build_yq_after_bom`]: there is no header, so a first document with no content
     /// prints as a document of its own, not as the header's line break. Off by default.
     after_bom: bool,
+    /// Whether yq reads the text with no header for its `line`/`column`, set by
+    /// [`Self::mark_read_without_header`] (#8618). Off by default.
+    read_without_header: bool,
     /// Whether the text was read with yq's header preprocessing, set by
     /// [`Self::mark_slurped_header`]. Off by default.
     slurped_header: bool,
@@ -285,6 +292,7 @@ impl YamlIndex<Vec<u64>> {
             aliases: semi.aliases,
             tags: semi.tags,
             property_starts: semi.property_starts,
+            empty_documents: semi.empty_documents,
             unicode_block_scalars: semi.unicode_block_scalars,
             has_standalone_comments: semi
                 .comments
@@ -299,6 +307,7 @@ impl YamlIndex<Vec<u64>> {
             merge_rendering_aliases_only: false,
             synthesized_empty: false,
             after_bom: false,
+            read_without_header: false,
             slurped_header: false,
             yq_header: OnceCell::new(),
             text_is_ascii: OnceCell::new(),
@@ -366,6 +375,8 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
             // Like `comments`, a serialized index carries no property
             // offsets, so `line`/`column` fall back to the value's position.
             property_starts: BTreeMap::new(),
+            // Like the property offsets: `line`/`column` fall back to the null's own position.
+            empty_documents: BTreeMap::new(),
             // Like the property offsets, not serialized: a block scalar that holds NEL, LS or PS is
             // read as the byte reader reads it (#6369).
             unicode_block_scalars: Vec::new(),
@@ -382,6 +393,7 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
             merge_rendering_aliases_only: false,
             synthesized_empty: false,
             after_bom: false,
+            read_without_header: false,
             slurped_header: false,
             yq_header: OnceCell::new(),
             text_is_ascii: OnceCell::new(),
@@ -514,6 +526,24 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
     #[inline]
     pub fn after_bom(&self) -> bool {
         self.after_bom
+    }
+
+    /// Records that yq reads this text with no header to set aside, as it reads every file after
+    /// the first of an `--eval-all` run (#8154), for `line` and `column` alone (#8618): they count
+    /// every line of the text, as after a byte-order mark ([`Self::build_yq_after_bom`]), where the
+    /// parse and the printing stay [`Self::build_yq`]'s. Call once right after building, before any
+    /// cursor reads a position.
+    pub fn mark_read_without_header(&mut self) {
+        // A position read before this would have measured the preamble already.
+        let _ = self.yq_preamble.set((0, 0));
+        self.read_without_header = true;
+    }
+
+    /// Whether yq sets a header aside from the front of this text, which a `line` number depends
+    /// on: not after a byte-order mark, nor in a text [`Self::mark_read_without_header`] marks.
+    #[inline]
+    pub(crate) fn yq_reads_header(&self) -> bool {
+        !self.after_bom && !self.read_without_header
     }
 
     /// Whether [`Self::mark_synthesized_empty`] was called.
@@ -813,6 +843,15 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
     #[inline]
     pub fn property_start(&self, bp_pos: usize) -> Option<usize> {
         self.property_starts.get(&bp_pos).copied()
+    }
+
+    /// Where the empty document whose null is at `bp_pos` ends (#8618): `Some(Some(offset))` of
+    /// the token after it (the next `---`, a `...`, a directive, or the end of the text),
+    /// `Some(None)` for the null document of a stream that holds none, and `None` for any other
+    /// node. The null itself sits at the end of the text, which is no place yq numbers.
+    #[inline]
+    pub(crate) fn empty_document_end(&self, bp_pos: usize) -> Option<Option<usize>> {
+        self.empty_documents.get(&bp_pos).copied()
     }
 
     /// Whether the block scalar whose `|` or `>` is at text offset `header_pos` holds a NEL, LS or

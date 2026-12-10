@@ -280,6 +280,9 @@ pub struct SemiIndex {
     /// BP position of a property-bearing node → byte offset of its *first*
     /// `&anchor`/`!tag` token (#2712). See the `Parser` field of the same name.
     pub property_starts: BTreeMap<usize, usize>,
+    /// BP position of an empty document's null → where yq places it (#8618). See the `Parser`
+    /// field of the same name.
+    pub empty_documents: BTreeMap<usize, Option<usize>>,
     /// Head/line/foot comments, keyed by the BP position of the node they
     /// attach to. See [`NodeComments`].
     pub comments: BTreeMap<usize, NodeComments>,
@@ -389,6 +392,14 @@ struct Parser<'a, const HAS_CR: bool> {
     /// `tags`, first property wins (`&x !!str 5` and `!!str &x 5` both name
     /// the first token) — see [`Self::note_property_start`].
     property_starts: BTreeMap<usize, usize>,
+    /// bp_pos of the null [`Self::end_document`] gives an empty document → where yq's `line` and
+    /// `column` place it (#8618). go-yaml marks an empty document's scalar at the start of the token
+    /// after it, so this is `Some` byte offset of that token: the next `---`, a `...`, a directive, or
+    /// the end of the text. `None` is the document made up for a stream that holds none
+    /// ([`Self::make_up_document`]), which yq makes up too and numbers `[0,0]`. Like
+    /// `property_starts`, only `line`/`column` read it; the null itself is written at the end of the
+    /// text, where no node decodes from.
+    empty_documents: BTreeMap<usize, Option<usize>>,
     /// Text offset of the `|`/`>` of every block scalar that holds NEL, LS or PS, or that one of them
     /// ends the dedent line of (#6369): go-yaml reads those scalars line by line with the three as
     /// breaks, which the decoder does only for a scalar listed here. In source order.
@@ -802,6 +813,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             aliases: BTreeMap::new(),
             tags: BTreeMap::new(),
             property_starts: BTreeMap::new(),
+            empty_documents: BTreeMap::new(),
             unicode_block_scalars: Vec::new(),
             block_header_pos: 0,
             pending_property_bp: None,
@@ -4214,6 +4226,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         // written for this document: any container open, or scalar/anchor
         // write, would have advanced it already.
         if self.bp_pos == self.document_start_bp_pos {
+            // Every caller stands on the token that ends the document, or at the end of the text.
+            self.empty_documents.insert(self.bp_pos, Some(self.pos));
             self.write_bp_open_at(self.input.len());
             self.write_bp_close();
         }
@@ -10326,8 +10340,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             // metadata records the empty spelling (#3028) and
             // `output_value` skips the terminator for a header-only root
             // (#2875).
-            self.start_document();
-            self.end_document();
+            self.make_up_document();
         }
 
         // A standalone comment block still pending at EOF has no following
@@ -10390,6 +10403,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             aliases: core::mem::take(&mut self.aliases),
             tags: core::mem::take(&mut self.tags),
             property_starts: core::mem::take(&mut self.property_starts),
+            empty_documents: core::mem::take(&mut self.empty_documents),
             comments: core::mem::take(&mut self.comments),
             unicode_block_scalars: {
                 let mut listed = core::mem::take(&mut self.unicode_block_scalars);
@@ -10628,8 +10642,16 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// and directives are the head of, as a stream of only comments is (`parse`).
     fn yq_directive_only_stream(&mut self) {
         debug_assert!(!self.saw_non_header_directive);
+        self.make_up_document();
+    }
+
+    /// The null document a stream with none is read as (#2795, #6342). yq makes one up for it as
+    /// well, which no token marks, so its `line` and `column` are `[0,0]` (#8618).
+    fn make_up_document(&mut self) {
         self.start_document();
         self.end_document();
+        self.empty_documents
+            .insert(self.document_start_bp_pos, None);
     }
 
     /// Whether `input[..at]` ends in nothing but spaces and tabs back to the start of its line.
