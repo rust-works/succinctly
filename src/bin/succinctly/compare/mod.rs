@@ -43,11 +43,13 @@ use std::process::Command;
 
 pub const SCHEMA_VERSION: u32 = 1;
 
-/// Where `--ledger-only` looks for a reference jq when the pinned build is absent.
+/// Where `--ledger-only` and `--allow-system-jq` look for a reference jq when the pinned build is
+/// absent.
 const SYSTEM_JQ: &str = "/usr/bin/jq";
 
 /// Whether a reference reporting `reported` stands in for the pinned `jq-<pinned>`. Only
-/// `--ledger-only` (`loose`) accepts a vendor build of it: macOS ships `jq-1.7.1-apple`.
+/// `--ledger-only` and `--allow-system-jq` (`loose`) accept a vendor build of it: macOS ships
+/// `jq-1.7.1-apple`.
 fn reference_version_ok(reported: &str, pinned: &str, loose: bool) -> bool {
     let want = format!("jq-{pinned}");
     reported == want || (loose && reported.starts_with(&format!("{want}-")))
@@ -141,7 +143,8 @@ pub struct CompareJqArgs {
         long,
         conflicts_with_all = [
             "dimension", "quick", "full", "write_docs", "write_summary", "verify", "ledger_only",
-            "control", "query", "build_time", "cachegrind", "build_jq", "jq", "subject",
+            "allow_system_jq", "control", "query", "build_time", "cachegrind", "build_jq", "jq",
+            "subject",
         ]
     )]
     render_docs: bool,
@@ -158,12 +161,23 @@ pub struct CompareJqArgs {
     /// longer diverge (the stale half of the `Ledger drift` CI job, #5585). Needs no jq 1.8.2
     /// build and falls back to `/usr/bin/jq` when the pinned 1.7.1 is not built; skips
     /// `since-secondary` entries, entries for another OS and the perf/operational dimensions.
-    /// An unlisted divergence is not found this way: that half stays in CI
+    /// An unlisted divergence is not found this way: run `--quick --allow-system-jq --dimension ...`
+    /// (the `ledger-unlisted` pre-push gate, #7613) or CI's `Ledger drift` job for that half
     #[arg(
         long,
         conflicts_with_all = ["full", "verify", "write_docs", "write_summary", "control", "query"]
     )]
     ledger_only: bool,
+
+    /// Fall back to `/usr/bin/jq` when the pinned primary jq is not built, accepting a vendor
+    /// suffix on the pinned version (macOS: `jq-1.7.1-apple`), as `--ledger-only` already does
+    /// (#7613). Refused with `--write-docs`, `--write-summary` and `--verify` so a committed
+    /// report always measures against the pinned source build
+    #[arg(
+        long,
+        conflicts_with_all = ["write_docs", "write_summary", "verify"]
+    )]
+    allow_system_jq: bool,
 
     /// Compare against this jq binary instead of the manifest's build
     /// (its --version must still equal the primary reference)
@@ -403,7 +417,8 @@ pub fn run(args: CompareJqArgs) -> Result<i32> {
         .clone()
         .unwrap_or_else(|| Manifest::jq_path(&root, &primary));
     let pinned_jq = jq.clone();
-    if args.ledger_only
+    let allow_system_jq = args.ledger_only || args.allow_system_jq;
+    if allow_system_jq
         && args.jq.is_none()
         && !jq.exists()
         && std::path::Path::new(SYSTEM_JQ).exists()
@@ -424,16 +439,21 @@ pub fn run(args: CompareJqArgs) -> Result<i32> {
         .output()
         .with_context(|| format!("running {}", jq.display()))?;
     let version = String::from_utf8_lossy(&version.stdout).trim().to_string();
-    if !reference_version_ok(&version, &primary.version, args.ledger_only) {
+    if !reference_version_ok(&version, &primary.version, allow_system_jq) {
         bail!(
             "{} reports `{version}`, the manifest pins jq-{}",
             jq.display(),
             primary.version
         );
     }
-    if args.ledger_only && jq != pinned_jq {
+    if allow_system_jq && jq != pinned_jq {
+        let mode = if args.ledger_only {
+            "ledger-only"
+        } else {
+            "allow-system-jq"
+        };
         eprintln!(
-            "ledger-only: reference is {version} at {}, not the pinned build ({}); an entry that \
+            "{mode}: reference is {version} at {}, not the pinned build ({}); an entry that \
              depends on the libm or on a 1.7.1 patch level can disagree with CI",
             jq.display(),
             pinned_jq.display()
@@ -460,6 +480,12 @@ pub fn run(args: CompareJqArgs) -> Result<i32> {
             )
         });
     let mut env = env::Env::collect(&jq, sha256_hex(&std::fs::read(&jq)?), subject_build)?;
+    if allow_system_jq && jq != pinned_jq {
+        env.invalid_reasons.push(format!(
+            "reference is {version} at {}, not the pinned build",
+            jq.display()
+        ));
+    }
     let mut declared: Vec<String> = manifest
         .succinctly
         .features
@@ -1313,10 +1339,15 @@ fn render_docs(root: &std::path::Path) -> Result<()> {
 
 #[cfg(test)]
 mod ledger_only_tests {
-    use super::reference_version_ok;
+    use super::{reference_version_ok, CompareJqArgs};
+    use clap::Parser;
+
+    fn try_parse(flags: &[&str]) -> Result<CompareJqArgs, clap::Error> {
+        CompareJqArgs::try_parse_from(std::iter::once("jq").chain(flags.iter().copied()))
+    }
 
     #[test]
-    fn a_vendor_build_of_the_pinned_version_stands_in_only_for_ledger_only() {
+    fn a_vendor_build_of_the_pinned_version_stands_in_only_for_loose_mode() {
         assert!(reference_version_ok("jq-1.7.1", "1.7.1", false));
         assert!(reference_version_ok("jq-1.7.1", "1.7.1", true));
         assert!(reference_version_ok("jq-1.7.1-apple", "1.7.1", true));
@@ -1325,6 +1356,36 @@ mod ledger_only_tests {
         assert!(!reference_version_ok("jq-1.8.1", "1.7.1", true));
         assert!(!reference_version_ok("jq-1.7.10", "1.7.1", true));
         assert!(!reference_version_ok("jq-1.7", "1.7.1", true));
+    }
+
+    #[test]
+    fn allow_system_jq_parses_with_dimensions_and_conflicts_with_report_writes() {
+        let ok = try_parse(&[
+            "--quick",
+            "--allow-system-jq",
+            "--dimension",
+            "smoke",
+            "--dimension",
+            "features",
+            "--dimension",
+            "cli",
+            "--dimension",
+            "input",
+            "--dimension",
+            "differential",
+        ])
+        .unwrap();
+        assert!(ok.allow_system_jq);
+        assert!(ok.quick);
+        assert!(!ok.ledger_only);
+        for forbidden in [
+            &["--allow-system-jq", "--write-docs"][..],
+            &["--allow-system-jq", "--write-summary"],
+            &["--allow-system-jq", "--verify", "x.json"],
+            &["--allow-system-jq", "--render-docs"],
+        ] {
+            assert!(try_parse(forbidden).is_err(), "{forbidden:?}");
+        }
     }
 }
 

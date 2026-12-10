@@ -146,6 +146,23 @@ class GateTableTests(unittest.TestCase):
         gate = next(g for g in pre_push.GATES if g.name == "ledger-only")
         for path in gate.paths:
             self.assertIn(path, listed)
+        # #7613: every path of `ledger-unlisted` is a subset of the workflow's triggers, and every
+        # dimension it runs is one CI's `Compare` step runs.
+        unlisted = next(g for g in pre_push.GATES if g.name == "ledger-unlisted")
+        self.assertLess(unlisted.cost, gate.cost)
+        for path in unlisted.paths:
+            self.assertTrue(
+                any(pre_push.fnmatch.fnmatch(path, trigger) for trigger in listed),
+                f"{path} is not covered by compare-jq-ledger.yml triggers {listed}",
+            )
+        compare_cmd = next(
+            c for c in workflow_commands() if c.startswith("./target/release/succinctly dev compare jq --quick")
+        )
+        ci_dims = set(re.findall(r"--dimension\s+(\w+)", compare_cmd))
+        local_dims = set(re.findall(r"--dimension\s+(\w+)", unlisted.steps[1]))
+        self.assertTrue(local_dims, "ledger-unlisted must name dimensions")
+        self.assertLessEqual(local_dims, ci_dims)
+        self.assertIn("--allow-system-jq", unlisted.steps[1])
 
     def test_the_windows_check_is_what_the_release_builds_for_windows(self):
         # #7388: the check stands in for release.yml's `windows` leg, so its target, features and
@@ -209,8 +226,31 @@ class PlanTests(unittest.TestCase):
     def test_a_source_change_runs_fmt_and_the_ledger_gate(self):
         p = self.plan(["src/jq/eval.rs"])
         self.assertIsNone(p["fmt"])
+        self.assertIsNone(p["ledger-unlisted"])
         self.assertIsNone(p["ledger-only"])
         self.assertNotIn("clippy", p)
+
+    def test_the_unlisted_ledger_gate_targets_jq_json_and_comparison_paths_7613(self):
+        for path in (
+            "src/jq/eval.rs",
+            "src/json/validate.rs",
+            "src/bin/succinctly/jq_runner.rs",
+            "src/bin/succinctly/jq_runner/streaming.rs",
+            "src/bin/succinctly/jq_seq_reader.rs",
+            "comparison/jq/probes/cli.tsv",
+            "comparison/jq/divergences/cli/version.toml",
+        ):
+            self.assertIsNone(self.plan([path])["ledger-unlisted"], path)
+        for path in (
+            "src/yaml/parser.rs",
+            "src/bits/bitvec.rs",
+            "src/bin/succinctly/yq_runner.rs",
+            "docs/guides/x.md",
+        ):
+            self.assertIsNotNone(self.plan([path])["ledger-unlisted"], path)
+        # Cheaper than `ledger-only`, so a new divergence fails before the 58 s timeout probes run.
+        names = [g.name for g, _ in pre_push.plan(["src/jq/eval.rs"], "fast", "x86_64", set())]
+        self.assertLess(names.index("ledger-unlisted"), names.index("ledger-only"))
 
     def test_the_static_ledger_check_runs_even_when_the_ledger_file_did_not_change(self):
         # A branch that fixes a to-triage issue and forgets the entry touches only source.

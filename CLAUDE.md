@@ -75,8 +75,19 @@ A fix for a `to-triage` entry in `comparison/jq/divergences/` (one file per entr
 change, or CI's `Ledger drift` job fails on "listed but no longer diverging" (#5583 needed a third
 commit for it). `python3 scripts/ledger_refs.py check` names the entry in milliseconds; a branch
 that only mentions the issue says `[ledger keeps #N]` on its own line in a commit message.
-`succinctly dev compare jq --ledger-only` is the stale-entry half of that CI job in about a minute,
-against `/usr/bin/jq` when the pinned 1.7.1 is not built.
+For changes under `src/jq/`, `src/json/`, `src/bin/succinctly/jq_*` or `comparison/jq/`, `scripts/pre-push.sh` runs
+`ledger-unlisted` first (~15 s on Apple Silicon, #7613) to catch unlisted and stale divergences across the deterministic
+dimensions (`smoke`, `features`, `cli`, `input`, `differential`), and then `ledger-only` (~1 min) for stale entries in
+the remaining dimensions (`robustness`, `sweeps`); both fall back to `/usr/bin/jq` when the pinned 1.7.1 is not built.
+To run the full CI `Ledger drift` set locally (adding `fuzz` and `robustness`; pass `--allow-system-jq` without a pinned
+`target/compare/jq-1.7.1` build):
+
+```bash
+./target/release/succinctly dev compare jq --quick \
+  --dimension smoke --dimension features --dimension cli \
+  --dimension differential --dimension fuzz --dimension input --dimension robustness \
+  --out .ai/scratch/ledger-drift
+```
 
 ## AI Scratch Directory
 
