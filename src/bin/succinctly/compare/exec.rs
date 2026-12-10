@@ -9,7 +9,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const DEADLINE: Duration = Duration::from_secs(10);
+/// Default per-invocation deadline for probes.
+pub const DEADLINE: Duration = Duration::from_secs(10);
 
 /// The perf gate runs whole-corpus queries that legitimately take minutes in jq.
 pub const PERF_DEADLINE: Duration = Duration::from_secs(900);

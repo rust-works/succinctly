@@ -1,4 +1,4 @@
-# id	area	args (JSON array)	stdin (- | JSON string | @gen:kind:n)	wrap (- | head)
+# id	area	args (JSON array)	stdin (- | JSON string | @gen:kind:n)	wrap (- | head)	ref_deadline_s (optional: - | secs)
 deep-array-parse-100	nesting	["-c", "."]	@gen:nested-array:100	-
 deep-array-length	nesting	["-c", "[..]|length"]	@gen:nested-array:5000	-
 deep-array-paths	nesting	["-c", "[paths]|length"]	@gen:nested-array:5000	-
@@ -29,7 +29,7 @@ limit-zero-infinite	generators	["-n", "-c", "[limit(0; repeat(1))]"]	-	-
 limit-negative	generators	["-n", "-c", "[limit(-1; 1,2)]"]	-	-
 regex-catastrophic	regex	["-c", "test(\"(a*)*b\")"]	@gen:long-string:28	-
 regex-nested-quantifier	regex	["-c", "test(\"(a+)+$\")"]	@gen:long-string:28	-
-regex-many-matches	regex	["-c", "[match(\"a\";\"g\")]|length"]	@gen:long-string:100000	-
+regex-many-matches	regex	["-c", "[match(\"a\";\"g\")]|length"]	@gen:long-string:100000	-	30
 regex-gsub-large	regex	["-c", "gsub(\"a\";\"b\")|length"]	@gen:long-string:100000	-
 regex-huge-alternation	regex	["-c", "test(\"(\" + ([range(2000)|tostring]|join(\"|\")) + \")\")"]	"\"1999\""	-
 regex-bad-pattern	regex	["-c", "test(\"(\")"]	"\"a\""	-

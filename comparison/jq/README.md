@@ -34,7 +34,7 @@ reported as a correctness row and gets no timing; the command exits 1 on it.
 | `vendor/jq-1.7.1/`    | B: jq's own test files (MIT), sha256-pinned in the manifest |
 | `vendor/jq-1.8.2/`    | B2: jq 1.8.2's own test files, run against 1.8.2 alone and reported apart (informational, never a ledger entry) |
 | `queries/perf.tsv`    | D/E: id, flags, filter, shapes, max tier (`1mb`, `10mb`, `100mb`, or `1gb` for `--huge`); `@INPUT@` in the flags is the input file's name (`--slurpfile d @INPUT@`), `@files=N` passes it `N` times, `@stdin` pipes it on stdin (#6914) |
-| `probes/robust.tsv`   | F: nesting, recursion, generators, regex, big values, SIGPIPE, `ulimit -v` (`ulimit-v:<KiB>` wrap); `@gen:` builds large stdin |
+| `probes/robust.tsv`   | F: nesting, recursion, generators, regex, big values, SIGPIPE, `ulimit -v` (`ulimit-v:<KiB>` wrap), optional per-probe reference deadline in seconds (#8304); `@gen:` builds large stdin |
 | `divergences/`        | ledger of known differences, one file per entry (`<suite>/<probe>.toml`, see its README); the run fails on drift |
 
 The `env` column of `probes/cli.tsv` (and `syntax.tsv`) is a JSON object of variables set for both tools (`{"JQ_COLORS":"1;31"}`, `{"LC_ALL":"","LANG":"de_DE.UTF-8"}`). The base environment is `LC_ALL=C` with `JQ_COLORS`, `NO_COLOR` and every other locale variable removed, so a probe sees only what its row sets (#5552). A locale the host lacks makes both tools fall back to `C`, so the `de_DE`/`tr_TR` rows only mean something on a host that has them (macOS; the Linux runners carry `C.utf8` and `en_US`).
@@ -73,7 +73,7 @@ Until a platform has had such a run, its committed report has no 1 GB section.
 A row whose slowest tool runs over 15 ms is topped up to 21 repetitions (within 30 s of extra timed runs per row) and, once it has them, its
 ratios are of each tool's fastest run, marked † in the report, because run-to-run noise moves the median of a figure that
 long (#5581). A row with a CV above 5% is marked, and its ratio is not a finding on its own.
-Dimension F runs the resource-limit probes under a 10 s deadline and classes each outcome (ok, error, crash, timeout).
+Dimension F runs the resource-limit probes under a 10 s deadline for succinctly (and 10 s for jq unless `probes/robust.tsv` grants a longer per-probe reference deadline, #8304) and classes each outcome (ok, error, crash, timeout).
 A ledger entry of a robustness row can state the class it accepts for each tool (`subject_class`, `reference_class`, per OS where the platforms differ): a listed row whose tool ends in another class fails the run like an unlisted divergence, so a row that moves from an exit status to a signal under an unchanged entry is reported (#7891; `divergences/README.md`).
 Its `memory` probes cap the address space with `ulimit -v` (graceful error versus abort; early-exit `first`/`limit`/`isempty` on a generated array); macOS refuses `ulimit -v`, so there they run uncapped as a no-op and only Linux CI exercises the limit.
 A run lowers its own `RLIMIT_CORE` to 1 byte, soft and hard, before it starts anything, and every child inherits it: a probe that ends a tool on a signal (jq 1.7.1 on `strftime/1`, the `memory` rows) leaves no core dump, even where `core_pattern` pipes to a handler, which ignores a limit of 0 (#7891).
