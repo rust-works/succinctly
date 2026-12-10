@@ -44896,36 +44896,16 @@ fn test_first_over_lazy_prefix_applies_every_stage_1565() -> Result<()> {
     Ok(())
 }
 
-/// #1565 made `first(map(f) | .[] | g)` pull one element at a time, which
-/// necessarily gives up the atomicity `fold_lazy_seq_stage`'s eager
-/// `Expr::Iterate` arm has: an element already handed to the sink is already
-/// downstream, so a later element that would error can no longer retract it.
-///
-/// That is the same deliberate trade #725 already made for `map(f) | first`
-/// (see `docs/compliance/jq/limitations.md`), widened from `first`/`.[0]` to
-/// `.[]`-under-demand -- pinned here so the divergence stays a decision
-/// rather than drifting, together with the draining counter-cases that must
-/// keep matching jq exactly. All expectations captured from jq 1.7.1.
+/// #1565 / #8570: since #8570 retired ADR-0022's error skip on the sink path,
+/// non-inert `map(.+1)` drains before pushing under `first(...)` just as jq
+/// 1.7.1 does (exit 5, no output). All expectations captured from jq 1.7.1.
 #[test]
 fn test_first_over_lazy_seq_iterate_skips_later_error_1565() -> Result<()> {
-    // Diverges from jq: jq errors (exit 5) because `map` builds the whole
-    // array first; succinctly stops after the element `first` needed.
-    for (args, want_out) in [
-        (&["-c", "first(map(.+1) | .[])"][..], "2\n"),
-        (&["-c", "first(map(.+1) | .[] | . + 10)"][..], "12\n"),
-    ] {
-        let (stdout, stderr, code) = run_jq_full(args, Some(r#"[1,"x",3]"#))?;
-        assert_eq!(
-            (stdout.as_str(), code),
-            (want_out, 0),
-            "`{}` -- stderr: {stderr}",
-            args.join(" ")
-        );
-    }
-
-    // Matches jq: every one of these has to see the whole array, so the
-    // failing element is never skipped and the error still surfaces.
+    // Matches jq: since #8570, `first(map(.+1) | .[])` drains non-inert `map`
+    // stages before pushing, so the failing element raises just as in jq.
     for args in [
+        &["-c", "first(map(.+1) | .[])"][..],
+        &["-c", "first(map(.+1) | .[] | . + 10)"][..],
         &["-c", "map(.+1)"][..],
         &["-c", "map(.+1) | last"][..],
         &["-c", "[map(.+1) | .[]]"][..],
@@ -44947,26 +44927,24 @@ fn test_first_over_lazy_seq_iterate_skips_later_error_1565() -> Result<()> {
     Ok(())
 }
 
-/// #2174: `.[0]` and `.[0.0]` are equivalent everywhere else in this codebase
-/// (#1088's spelling preservation), but `eval_generic.rs`'s lazy-sequence
-/// fold keys its `#725` skip-the-rest fast arm off the literal AST shape
-/// `Expr::Index { idx: 0, key: None }` (#1401's own pinning comment), which
-/// only a bare integer-literal `.[0]` parses to -- `.[0.0]` falls through to
-/// the eager evaluator and raises exactly like real jq does for both
-/// spellings. Documented as an accepted, deliberate wrinkle on the already-
-/// accepted #725 divergence in `docs/compliance/jq/limitations.md`, pinned
-/// here so it stays a decision rather than drifting.
+/// #2174 / #8570: `.[0]` and `.[0.0]` now agree on `map(f) | .[0]` as they do
+/// everywhere else in this codebase (#1088): since #8570, jq mode drains any
+/// non-inert `map` chain under `first` / `.[0]`, so both spellings raise `boom`
+/// exactly as jq 1.7.1 does.
 #[test]
 fn test_lazy_seq_first_index_zero_vs_float_spelling_disagree_2174() -> Result<()> {
     let filter = r#"map(if . > 1 then error("boom") else . end)"#;
 
     let (stdout, stderr, code) =
         run_jq_full(&["-c", &format!("{filter} | .[0]")], Some("[1,2,3]"))?;
-    assert_eq!((stdout.as_str(), code), ("1\n", 0), "stderr: {stderr}");
+    assert_eq!(code, 5, "stdout: {stdout:?}, stderr: {stderr}");
+    assert_eq!(stdout, "");
+    assert!(stderr.contains("boom"), "stderr={stderr}");
 
     let (stdout, stderr, code) =
         run_jq_full(&["-c", &format!("{filter} | .[0.0]")], Some("[1,2,3]"))?;
-    assert_ne!(code, 0, "stdout: {stdout:?}");
+    assert_eq!(code, 5, "stdout: {stdout:?}, stderr: {stderr}");
+    assert_eq!(stdout, "");
     assert!(stderr.contains("boom"), "stderr={stderr}");
 
     Ok(())
@@ -102639,26 +102617,12 @@ fn range_max_iterations_rule_survives_the_native_arm_2698() -> Result<()> {
     Ok(())
 }
 
-/// #2666: `map(f) | .[]` is atomic outside a truncating consumer, exactly as
-/// in jq -- a failing element discards every element `map` already
-/// produced, because real jq builds the whole array before `.[]` can
-/// observe it. Before this, every spelling that reached
-/// `each_lazy_seq_iterate_sink` through the generic evaluator leaked the
-/// prefix `2` to stdout before raising.
-///
-/// The table is the whole of #2666's §0, in three blocks, and every row is
-/// one assertion on `(stdout, exit code)`. The **must-preserve** block carries
-/// the *divergent* literal on purpose: `first`/`limit(1)`/`.[0]`/`nth(0)`
-/// over a `LazySeq` pull one element and stop (#725, #1565), and that is
-/// the deliberate, recorded trade this fix keeps -- so the boundary is
-/// pinned in both directions, not just the direction that moved. Real jq
-/// 1.7.1 exits 5 with no output on every one of those.
-///
-/// Two rows the plan listed as must-preserve now match jq instead --
-/// `first(try (map(.+1)|.[]) catch "c")` and `first((map(.+1)|.[]) // 0)`
-/// -- because the atomic default applies inside `try`/`//` before any
-/// `forward` opt-in. That is fidelity gained for free, so they sit in the
-/// first block.
+/// #2666 / #8570: `map(f) | .[]` is atomic on every spelling, matching jq
+/// 1.7.1 — a failing element discards every element `map` already produced,
+/// because real jq builds the whole array before `.[]` can observe it.
+/// #2666 fixed the unbounded spellings and #8570 retired the remaining
+/// truncating-consumer error skips (`first`, `limit`, `nth`, `.[0]`), so
+/// every row of #2666's §0 table now matches jq 1.7.1.
 #[test]
 fn test_map_iterate_atomicity_outside_truncators_2666() -> Result<()> {
     let input = r#"[1,"x",3]"#;
@@ -102700,6 +102664,23 @@ fn test_map_iterate_atomicity_outside_truncators_2666() -> Result<()> {
         ("first(map(.+1) | .[] | select(.>2))", "", 5),
         ("first(map(.+1) | .[] , 9)", "", 5),
         ("{a: .} | .a | map(.+1) | .[]", "", 5),
+        // #8570: `map(f) | first`, `map(f) | .[0]`, and truncating `.[]`
+        // consumers (`first`, `limit`, `nth`) all drain non-inert `map` stages
+        // before emitting, matching jq 1.7.1.
+        ("map(.+1) | .[0]", "", 5),
+        ("{a: .} | .a | map(.+1) | .[0]", "", 5),
+        ("{a: .} | .a | map(.+1) | first", "", 5),
+        ("first(map(.+1) | .[])", "", 5),
+        ("limit(1; map(.+1) | .[])", "", 5),
+        ("nth(0; map(.+1)|.[])", "", 5),
+        ("{a: .} | .a | first(map(.+1) | .[])", "", 5),
+        ("{a: .} | .a | limit(1; map(.+1) | .[])", "", 5),
+        ("{a: .} | .a | nth(0; map(.+1)|.[])", "", 5),
+        (
+            r#"try ({a: .} | .a | first(map(.+1)|.[])) catch "c""#,
+            r#""c""#,
+            0,
+        ),
         // A literal member makes the object ineligible for holding nodes, so
         // it is built owned and `.a` is an owned copy: atomic, as jq is.
         ("{a: ., b: 1} | .a | first(map(.+1) | .[])", "", 5),
@@ -102710,34 +102691,6 @@ fn test_map_iterate_atomicity_outside_truncators_2666() -> Result<()> {
             (out.trim(), code),
             (*want_out, *want_code),
             "#2666: `{filter}` must match jq 1.7.1 -- stderr: {err:?}"
-        );
-    }
-
-    // Block 2 -- the deliberate divergence, pinned as such: one element is
-    // pulled and the consumer stops before the failing one is ever reached.
-    // jq: exit 5, no output, on every row.
-    let preserved: &[(&str, &str)] = &[
-        ("first(map(.+1) | .[])", "2"),
-        ("limit(1; map(.+1) | .[])", "2"),
-        ("map(.+1) | .[0]", "2"),
-        ("nth(0; map(.+1)|.[])", "2"),
-        // #4044: `{a: .}` holds the node it names, as `[.]` and an `as` bind
-        // always did, so `.a` is a document node and its `map` is lazy like
-        // the document's own. Before, the object decoded `.` and the owned
-        // value's `map` was atomic.
-        ("{a: .} | .a | first(map(.+1) | .[])", "2"),
-        ("{a: .} | .a | limit(1; map(.+1) | .[])", "2"),
-        ("{a: .} | .a | map(.+1) | .[0]", "2"),
-        ("{a: .} | .a | map(.+1) | first", "2"),
-        ("{a: .} | .a | nth(0; map(.+1)|.[])", "2"),
-        (r#"try ({a: .} | .a | first(map(.+1)|.[])) catch "c""#, "2"),
-    ];
-    for (filter, want_out) in preserved {
-        let (out, err, code) = run_jq_full(&["-c", filter], Some(input))?;
-        assert_eq!(
-            (out.trim(), code),
-            (*want_out, 0),
-            "#2666: `{filter}` is the #725/#1565 trade and must keep yielding -- stderr: {err:?}"
         );
     }
     Ok(())
@@ -102788,26 +102741,25 @@ fn test_map_iterate_atomicity_owned_and_generic_agree_2666() -> Result<()> {
 /// and answered `2` there.
 #[test]
 fn test_bounded_result_returning_twins_and_their_n_2666() -> Result<()> {
-    // (input, filter, stdout, exit) -- all captured against jq 1.7.1, which
-    // is atomic on every row (exit 5, no output); the rows that yield are
-    // the #725/#1565 divergence reached through the result-returning twins.
+    // (input, filter, stdout, exit) -- since #8570 retired ADR-0022's error
+    // skip, every non-inert `map(.+1)` row matches jq 1.7.1 (exit 5, no
+    // output), while inert `map(.)` over malformed JSON still respects
+    // `Budget::AtMost` on `limit_with_n_generic` and `nth_with_n_generic`.
     let rows: &[(&str, &str, &str, i32)] = &[
-        // limit_with_n_generic -- would error like jq with its bound removed.
-        (r#"[[1,"x"]]"#, "map(limit(1; map(.+1) | .[]))", "[2]", 0),
-        (r#"[1,"x"]"#, "[limit(1; map(.+1)|.[])] + [1]", "[2,1]", 0),
-        // nth_with_n_generic -- same.
-        (r#"[[1,"x"]]"#, "map(nth(0; map(.+1) | .[]))", "[2]", 0),
-        // nth's `n + 1`: an expanding rest is the only way to see it. Top-level
-        // `nth` takes the sink-driven `take_at_index_generic`; it is the
-        // `map(..)`-wrapped spelling that reaches `nth_with_n_generic`, so
-        // both are here.
+        (r#"[[1,"x"]]"#, "map(limit(1; map(.+1) | .[]))", "", 5),
+        (r#"[1,"x"]"#, "[limit(1; map(.+1)|.[])] + [1]", "", 5),
+        (r#"[[1,"x"]]"#, "map(nth(0; map(.+1) | .[]))", "", 5),
         (r#"[1,"x"]"#, "nth(1; map(.+1)|.[] | (.,.))", "", 5),
         (r#"[[1,"x"]]"#, "map(nth(1; map(.+1)|.[] | (.,.)))", "", 5),
-        // take_at_index's `skip + 1`, NOT min'd with the outer `first`.
         (r#"[1,"x"]"#, "first(nth(1; map(.+1) | .[] | (.,.)))", "", 5),
-        // limit DOES compose with an outer bound: first(limit(3; ..)) pulls 1.
-        (r#"[1,"x",3]"#, "first(limit(3; map(.+1)|.[]))", "2", 0),
+        (r#"[1,"x",3]"#, "first(limit(3; map(.+1)|.[]))", "", 5),
         (r#"[1,"x",3]"#, "[limit(3; map(.+1)|.[])]", "", 5),
+        // Inert `map(.)` still exercises `Budget::AtMost` on the twins.
+        ("[[1,2,,4]]", "map(limit(1; map(.) | .[]))", "[1]", 0),
+        ("[1,2,,4]", "[limit(1; map(.)|.[])] + [9]", "[1,9]", 0),
+        ("[[1,2,,4]]", "map(nth(0; map(.) | .[]))", "[1]", 0),
+        ("[1,2,,4]", "first(limit(3; map(.)|.[]))", "1", 0),
+        ("[1,2,,4]", "[limit(3; map(.)|.[])]", "", 5),
     ];
     for (input, filter, want_out, want_code) in rows {
         let (out, err, code) = run_jq_full(&["-c", filter], Some(input))?;
@@ -102820,14 +102772,9 @@ fn test_bounded_result_returning_twins_and_their_n_2666() -> Result<()> {
     Ok(())
 }
 
-/// #2666: `(a | b) | c` and `a | b | c` are the same jq program and must
-/// answer alike -- and run alike. The parenthesised spelling routes its
-/// inner pipe through `eval_each_pipe_generic`'s driver closure, which is a
-/// forwarder; #2815's first version left that closure on the `Unbounded`
-/// default, so `first((map(.+1) | .[]) | .+1)` drained 2M elements (13x
-/// slower than the flat spelling) and answered differently on a failing
-/// element. The driver now carries the outer budget via `forward`. Pinned
-/// here by the answer; the timing lives in the PR's A/B table.
+/// #2666 / #8570: `(a | b) | c` and `a | b | c` are the same jq program and
+/// must answer alike — on jq's error for non-inert `map(.+1)`, and on the
+/// inert lazy read over `[1,2,,4]` via `forward`.
 #[test]
 fn test_parenthesised_pipe_agrees_with_flat_pipe_under_first_2666() -> Result<()> {
     let input = r#"[1,"x",3]"#;
@@ -102838,8 +102785,16 @@ fn test_parenthesised_pipe_agrees_with_flat_pipe_under_first_2666() -> Result<()
         (parens.0.trim(), parens.2),
         "#2666: the two spellings of one program disagree -- flat: {flat:?}, parens: {parens:?}"
     );
-    // And they agree on the deliberately-divergent literal, not on an error:
-    assert_eq!((flat.0.trim(), flat.2), ("3", 0));
+    assert_eq!((flat.0.trim(), flat.2), ("", 5));
+
+    // Inert `map(.)`: `forward` keeps both spellings on the same `AtMost(1)` bound.
+    let flat_inert = run_jq_full(&["-c", "first(map(.) | .[] | .+1)"], Some("[1,2,,4]"))?;
+    let parens_inert = run_jq_full(&["-c", "first((map(.) | .[]) | .+1)"], Some("[1,2,,4]"))?;
+    assert_eq!((flat_inert.0.trim(), flat_inert.2), ("2", 0));
+    assert_eq!(
+        (flat_inert.0.trim(), flat_inert.2),
+        (parens_inert.0.trim(), parens_inert.2)
+    );
     Ok(())
 }
 

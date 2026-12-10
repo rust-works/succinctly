@@ -3,8 +3,8 @@
 //!
 //! Included by `tests/jq_recurse_alloc_3023.rs`, `tests/jq_swallowed_iterate_alloc_3689.rs`,
 //! `tests/jq_caught_iterate_alloc_3704.rs`, `tests/jq_path_consumer_alloc_3728.rs`,
-//! `tests/jq_reindexed_scalar_root_alloc_4154.rs`, `tests/jq_path_iterate_optional_alloc_4157.rs`
-//! and `tests/jq_del_scalar_clone_alloc_4218.rs` via `#[path = "common/counting_alloc.rs"] mod counting_alloc;`. Lives under
+//! `tests/jq_reindexed_scalar_root_alloc_4154.rs`, `tests/jq_path_iterate_optional_alloc_4157.rs`,
+//! `tests/jq_del_scalar_clone_alloc_4218.rs` and `tests/jq_map_first_memory_8570.rs` via `#[path = "common/counting_alloc.rs"] mod counting_alloc;`. Lives under
 //! `tests/common/` because cargo auto-discovers `tests/*.rs` as test binaries
 //! but not files in subdirectories.
 //!
@@ -31,15 +31,45 @@ thread_local! {
     // `None` while this thread is not counting. Const-initialized with no
     // destructor, so reading it from inside the allocator never allocates.
     static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
+    // `(live_bytes, peak_live_bytes)` while a peak-memory window is open (#8570).
+    static PEAK_BYTES: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
 }
 
 pub struct Counting;
 
-fn note_allocation() {
+fn note_allocation(size: usize) {
     // `try_with` so the allocator itself can never panic.
     let _ = ALLOCATIONS.try_with(|count| {
         if let Some(n) = count.get() {
             count.set(Some(n + 1));
+        }
+    });
+    let _ = PEAK_BYTES.try_with(|bytes| {
+        if let Some((live, peak)) = bytes.get() {
+            let live = live.saturating_add(size);
+            bytes.set(Some((live, peak.max(live))));
+        }
+    });
+}
+
+fn note_deallocation(size: usize) {
+    let _ = PEAK_BYTES.try_with(|bytes| {
+        if let Some((live, peak)) = bytes.get() {
+            bytes.set(Some((live.saturating_sub(size), peak)));
+        }
+    });
+}
+
+fn note_reallocation(old_size: usize, new_size: usize) {
+    let _ = ALLOCATIONS.try_with(|count| {
+        if let Some(n) = count.get() {
+            count.set(Some(n + 1));
+        }
+    });
+    let _ = PEAK_BYTES.try_with(|bytes| {
+        if let Some((live, peak)) = bytes.get() {
+            let live = live.saturating_sub(old_size).saturating_add(new_size);
+            bytes.set(Some((live, peak.max(live))));
         }
     });
 }
@@ -53,25 +83,26 @@ fn note_allocation() {
                       // nor touches the pointer.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        note_allocation();
+        note_allocation(layout.size());
         // SAFETY: `layout` is the caller's, passed straight to `System`.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        note_allocation();
+        note_allocation(layout.size());
         // SAFETY: `layout` is the caller's, passed straight to `System`.
         unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        note_allocation();
+        note_reallocation(layout.size(), new_size);
         // SAFETY: `ptr`, `layout` and `new_size` are the caller's, passed straight to
         // `System`, and `ptr` came from `System` through this allocator's `alloc`.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        note_deallocation(layout.size());
         // SAFETY: `ptr` and `layout` are the caller's, passed straight to `System`, and
         // `ptr` came from `System` through this allocator's `alloc`.
         unsafe { System.dealloc(ptr, layout) }
@@ -114,6 +145,28 @@ pub fn count_allocations<R>(run: impl FnOnce() -> R) -> (usize, R) {
     let window = Window::open();
     let result = run();
     (window.close(), result)
+}
+
+/// Peak live heap bytes allocated on this thread while `run` executes, and what `run` returned
+/// (#8570). Unlike [`count_allocations`], freeing a short-lived element lowers `live`, so an O(1)
+/// streaming fold over `N` elements keeps a constant peak while building an `N`-element array
+/// grows linearly with `N`.
+pub fn count_peak_live_bytes<R>(run: impl FnOnce() -> R) -> (usize, R) {
+    struct PeakWindow;
+    impl Drop for PeakWindow {
+        fn drop(&mut self) {
+            let _ = PEAK_BYTES.try_with(|bytes| bytes.set(None));
+        }
+    }
+    assert_installed();
+    PEAK_BYTES.with(|bytes| bytes.set(Some((0, 0))));
+    let window = PeakWindow;
+    let result = run();
+    let (_, peak) = PEAK_BYTES
+        .with(|bytes| bytes.replace(None))
+        .expect("the peak-bytes window was opened above");
+    drop(window);
+    (peak, result)
 }
 
 /// Panics unless [`Counting`] is this binary's `#[global_allocator]` and counting. A test

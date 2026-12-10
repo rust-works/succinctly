@@ -212,22 +212,20 @@ QUERIES = [
     # `QUERY_THRESHOLDS` entry: this is a new row with nothing accepted against
     # it yet.
     ("wide_to_entries", "wide", "2mb", "jq", "to_entries"),
-    # #2666: the two sides of the `map(f) | .[]` atomicity boundary, on the
-    # one fixture where `map` applies at the root (a top-level array of
-    # arrays). The first is #1565's win -- a truncating consumer over a
-    # `LazySeq` pulls one element and stops -- and is the row that must NOT
-    # move when #2666 lands. The second is the shape #2666 makes atomic: it
-    # goes from streaming to the O(n) buffer jq itself pays for the array
-    # `map` builds, so it is *expected* to move. Its `QUERY_THRESHOLDS`
-    # entry arrives with the fix PR, sized from that PR's own merge-base
-    # delta (`--baseline-binary`, #1582) -- the one measurement that can be
-    # attributed to the fix. It is deliberately absent here: an override
-    # committed before the fix is a permanent loosening on a row whose only
-    # job is to be watched, during a window in which nothing has moved.
-    # Neither row existed before, which is how #2042's +21-33% resolver
-    # regression passed at -0.0% (#2655) -- this guard cannot see a shape
-    # it does not run.
-    ("arrays_first_map_iterate", "arrays", "2mb", "jq", "first(map(length) | .[])"),
+    # #2666 / #8570: the `map(f)` atomicity boundary on the one fixture where
+    # `map` applies at the root (a top-level array of arrays).
+    # `arrays_first_map_iterate` (`first(map(length) | .[])`) was retired by
+    # #8570 when ADR-0022's error skip was retired for non-inert `map` stages
+    # (not repointed, so CI does not hide the increase behind a +0.0% delta).
+    # Replaced by two rows under new names:
+    # - `arrays_first_map_inert_iterate`: an inert `map` stage (`tostring`
+    #   passes `expr_is_inert`) under `first(.. | .[])`, which still stops
+    #   early under `Budget::AtMost(1)`.
+    # - `arrays_map_length_first`: a non-inert `map` stage (`length` can raise
+    #   on a boolean) under `.[0]`, which runs every element in O(1) memory.
+    # - `arrays_map_iterate`: bare `map(length) | .[]` (#2666's atomic row).
+    ("arrays_first_map_inert_iterate", "arrays", "2mb", "jq", "first(map(tostring) | .[])"),
+    ("arrays_map_length_first", "arrays", "2mb", "jq", "map(length) | .[0]"),
     ("arrays_map_iterate", "arrays", "2mb", "jq", "map(length) | .[]"),
     # #2655: path-mode rows. Every query above reads only -- none exercises
     # the write/path machinery at all, so a regression confined to it (like
@@ -727,10 +725,10 @@ QUERY_THRESHOLDS = {
     "doc_select_and_or": 2.0,
     "doc_and_def": 2.0,
     "wide_keys_unsorted": 10.0,
-    # #8350 (PR #8546): walking DocumentFields via `uncons_cursors` in `effective_value_cursors_checked`
-    # drops x86_64 instructions -6.4% on `nd_e_iterate` and -6.8% on `nd_iterate`.
-    "nd_e_iterate": 10.0,
-    "nd_iterate": 10.0,
+    # #8570 (PR #8648): `map(length) | .[0]` retires #725's lazy skip and runs every element in
+    # O(1) memory (+1000.7% cachegrind Ir on x86_64 CI, 36.8M -> 405.0M, against origin/main which
+    # still skips). One-off until main includes #8648.
+    "arrays_map_length_first": 1050.0,
 }
 
 # #7913: nine one-off entries above stayed for up to four weeks after `main` had their changes,
@@ -740,8 +738,7 @@ QUERY_THRESHOLDS = {
 # `ONE_OFF_GRACE_MERGES` merges past that pull request's merge, which leaves the pull request's
 # own runs, the merge queue behind it and the follow-up that removes the entry room to pass.
 ONE_OFF_UNTIL = {
-    "nd_e_iterate": 8546,
-    "nd_iterate": 8546,
+    "arrays_map_length_first": 8648,
 }
 PERMANENT_LOOSE = frozenset({"wide_keys_unsorted"})
 ONE_OFF_GRACE_MERGES = 50

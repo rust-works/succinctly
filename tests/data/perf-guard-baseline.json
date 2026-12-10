@@ -1,6 +1,5 @@
 {
   "ARM64-Linux": {
-    "arrays_first_map_iterate": 73311119,
     "arrays_identity": 502282699,
     "arrays_map_iterate": 792199387,
     "mid512_map_length_add": 315211460,
@@ -25,7 +24,6 @@
     "wide_to_entries": 1762255877
   },
   "x86_64": {
-    "arrays_first_map_iterate": 85436832,
     "arrays_identity": 567155935,
     "arrays_map_iterate": 857914226,
     "mid512_map_length_add": 391449567,
