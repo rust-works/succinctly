@@ -203,17 +203,11 @@ fn test_5003_b_json_output_is_unchanged() -> Result<()> {
 
 /// Shapes where this tool still differs from yq, pinned so a change is seen
 /// (`docs/compliance/yq/limitations.md`): a key listed twice is printed twice as in yq (#8262), but
-/// without the comments yq keeps on both; with a `---` marker over a comment line, a later
-/// entry's pick loses the comment that yq keeps under the marker.
+/// without the comments yq keeps on both.
 #[test]
 fn test_5003_c_recorded_differences() -> Result<()> {
     for (input, filter, want) in [
         ("a: 1 # x\nb: 2\n", "pick([\"a\", \"a\"])", "a: 1\na: 1\n"),
-        (
-            "---\n# h\na: 1\nb:\n  x: 1\n",
-            "pick([\"b\"])",
-            "---\nb:\n  x: 1\n",
-        ),
         (
             "x: &x {k: 1}\nc:\n  <<: *x\n  z: 2\n",
             "pick([\"c\"])",

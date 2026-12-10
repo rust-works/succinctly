@@ -1587,14 +1587,20 @@ fn trace_at_depth(
             let r = next(right, input)?;
             let result = evaluated(expr, value)?;
             let meta = if matches!(op, ArithOp::Add | ArithOp::Mul(_)) {
-                merge_tree(
+                let merged = merge_tree(
                     &l,
                     &r,
                     &result,
                     matches!(op, ArithOp::Mul(_)),
                     merge_flags(op),
                     depth + 1,
-                )?
+                )?;
+                // #7240: `{} * .` keeps the header of the side that has one, as the `--eval-all` merge does.
+                if matches!(op, ArithOp::Mul(_)) {
+                    merged_root(merged, l.1.meta(), r.1.meta())
+                } else {
+                    merged
+                }
             } else {
                 CommentTree::empty()
             };

@@ -64,20 +64,14 @@ const MARKED_ROWS: &[(&str, &str)] = &[
     (".b | omit([\"x\"])", "y: 2\n"),
     ("omit([\"b\"])", "---\n# head\na: 1\n"),
     (".b | omit([\"x\"]) | .z = 1", "y: 2\nz: 1\n"),
-];
-
-/// `(filter, yq's output, this tool's output)`: the head comment after `---` goes with the first
-/// key when that key is omitted (`pick` does the same), where yq keeps it with the document.
-const MARKED_DIVERGENT: &[(&str, &str, &str)] = &[
+    // #7240: the head comment after `---` stays with the document when the first key is omitted.
     (
         "omit([\"a\"])",
         "---\n# head\nb: # bc\n  x: 1 # xc\n  y: 2\n# foot\n",
-        "---\nb: # bc\n  x: 1 # xc\n  y: 2\n# foot\n",
     ),
     (
         "omit([\"a\"]) | .n = 1",
         "---\n# head\nb: # bc\n  x: 1 # xc\n  y: 2\n# foot\n\nn: 1\n",
-        "---\nb: # bc\n  x: 1 # xc\n  y: 2\n# foot\n\nn: 1\n",
     ),
 ];
 
@@ -86,14 +80,6 @@ fn test_omit_below_the_root_and_after_a_document_marker_6906() -> Result<()> {
     for (filter, want) in MARKED_ROWS {
         let (stdout, code) = run_yq_stdin(filter, MARKED, &[])?;
         assert_eq!((stdout.as_str(), code), (*want, 0), "{filter}");
-    }
-    for (filter, yq, ours) in MARKED_DIVERGENT {
-        let (stdout, code) = run_yq_stdin(filter, MARKED, &[])?;
-        assert_eq!((stdout.as_str(), code), (*ours, 0), "{filter}");
-        assert_ne!(
-            ours, yq,
-            "{filter} now matches yq: move the row to MARKED_ROWS"
-        );
     }
     Ok(())
 }

@@ -1740,7 +1740,7 @@ What is still different, each a place that has not been taught the entries (an e
   The entries operators over the whole document (`to_entries`, `from_entries`, `with_entries(f)`, and `to_entries | from_entries` with nothing between the two) give their result what yq reads before the document: the comments above it, an explicit `---` and the root's head comment (#7081), as yq's `CreateReplacementWithComments` does, where `keys`, `length`, `pick` and `[.]` build theirs without.
   The carry is for the document as the filter's first stage: a step into it (`.a | to_entries`), a `map` between the two operators and an alias-sensitive write are not it.
   What is carried is the comment block above the first `---` (or above the document where there is none), blank lines between them included: 2,485 random inputs of that shape, over five operators and five flag sets, print as yq prints them.
-  A comment after the `---` is the root's head comment in yq and the first entry's here, so it prints inside the first entry; one indented by blanks (`   # c`) is printed as written by yq and without the blanks here; and a root that is `{}` or `[]` loses the comments after its `---`.
+  The comments after the `---` are carried with it since [#7240](https://github.com/rust-works/succinctly/issues/7240).
   Still different, each a separate presentation rule: a source that starts with a byte-order mark (yq makes the comments the first node's, so they print inside the first entry, #7089), a `%YAML` directive before the `---`, `--eval-all` (which drops every comment, #4380), `-o=kyaml` (the section below), and the same result through a construction (`{"x": .} | .x`, `[., .] | .[0]`) or from a scalar document (`map_values`, `omit`, `@yaml`, `to_yaml`), where yq keeps the leading content too.
   Over several documents `to_entries | from_entries` prints the `---` between them, where yq prints the first and none after it (`to_entries` and `with_entries` agree).
   An anchor a `select` drops while an alias to it stays prints the alias in yq (`b: *x`, unreadable without its anchor) and the alias's value here, the soundness rule of ADR-0017.
@@ -8241,7 +8241,6 @@ written where it stands: `.`, `-P`, and a write that leaves the scalar alone or 
 A plain copy (`.b = .a`), `pick` and `omit` keep it since [#5257](https://github.com/rust-works/succinctly/issues/5257), [#5003](https://github.com/rust-works/succinctly/issues/5003) and [#6906](https://github.com/rust-works/succinctly/issues/6906): `omit(["a"])` prints the rest of the document with its comments, flow style and quoting, as `pick` does.
 A key of the wrong kind for the node (`omit(["a"])` over a sequence, `omit([0])` over a mapping with string keys) matches nothing and the node comes through whole, as in yq.
 Only an `omit` that runs on the document itself (the whole filter, or the first stage of its pipe) keeps the presentation: `.b | omit(["x"])` and a document over 1 MiB print the plain block YAML, as before.
-Still divergent: a head comment after a `---` marker goes with the first key when that key is omitted (`---` / `# head` / `a: 1` / `b: 2` with `omit(["a"])`), where yq keeps it with the document; `pick` does the same.
 Since [#8262](https://github.com/rust-works/succinctly/issues/8262) `omit` and `pick` match a mapping key as yq does, by its tag and its text: `1: a` / `2: b` with `omit([1])` is `2: b`, and `omit(["1"])` matches only a quoted or `!!str` key.
 Still divergent: a mapping rebuilt before the `omit` or `pick` runs (after a write, under `|=` or `--eval-all`) has lost its keys' quoting, so there a string still matches every key with its text and nothing else matches.
 Still divergent: a mapping that holds a `<<` key (quoted or not), an alias key, a collection key or a custom-tagged key whose text reads as more than a scalar (`!foo "a: b"`) keeps the string match.
@@ -8255,7 +8254,6 @@ Still different:
 
 - **A document that opens with `--- # comment`** and has an entry picked: yq prints the comment fused to the entry (`# firsta: 1 # one`), which it cannot read back.
   This build prints the entry alone.
-- **A document opened by `---` over a comment line** (`---` / `# h` / `a: 1` / `b: ...`) with a later entry picked: yq keeps `# h` under the marker, this build prints the marker alone.
 - **A picked alias whose anchor is not picked** (`pick(["d"])` over `c: &k {z: 1}` / `d: *k`) prints the resolved mapping here and `d: *k` in yq, which then cannot resolve the alias (the anchor soundness rule).
 - **A picked mapping that holds a merge key** (`c:` / `  <<: *x`) prints the merged members here and `!!merge <<: *x` in yq ([#4954](https://github.com/rust-works/succinctly/issues/4954)).
 - **A key listed twice** (`pick(["a", "a"])`) prints the entry twice, as yq does since [#8262](https://github.com/rust-works/succinctly/issues/8262), but without its comments, which yq keeps on both.

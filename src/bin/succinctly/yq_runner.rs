@@ -13164,9 +13164,12 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // whether or not the replay above could place the rest of its comments. Not after a byte-order
     // mark, where yq reads the comments above the first node as that node's (#6762, #7084): their
     // place in an entries result is the first entry's (#7089).
+    // #7240: so does a `sort`, `reverse` or `unique` of the document's own sequence, which yq reorders
+    // in place (the streaming route's `stream_reordered_sequence_head`).
     if need_comments
         && !cursor.index().after_bom()
-        && reshape_presentation::carries_document_leading(expr)
+        && (reshape_presentation::carries_document_leading(expr)
+            || matches!(split_reorder_read(expr), Some((None, _))))
     {
         if let Ok(results) = &mut docs {
             if results.len() == 1

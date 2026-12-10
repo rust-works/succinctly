@@ -71032,8 +71032,8 @@ mod tests {
         );
         assert_eq!(
             preamble_of(b"---\n# c\na: 1\n").as_deref(),
-            Some("---\n"),
-            "a comment after is the key's"
+            Some("---\n# c\n"),
+            "a comment after is the header's too (#7240)"
         );
         assert_eq!(preamble_of(b"a: 1\n"), None);
         assert_eq!(preamble_of(b"# only\na: 1\n"), None);

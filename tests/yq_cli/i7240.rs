@@ -16,42 +16,12 @@ type Row = (
 );
 
 const ROWS: &[Row] = &[
-    (
-        "---\n# c\na: 1\n",
-        &[],
-        "del(.a)",
-        "---\n# c\n{}\n",
-    ),
-    (
-        "---\n# c\na: 1\n",
-        &[],
-        ". = {}",
-        "---\n# c\n{}\n",
-    ),
-    (
-        "---\n# c\na: 1\nb: 2\n",
-        &[],
-        "del(.a)",
-        "---\n# c\nb: 2\n",
-    ),
-    (
-        "---\n# c\n- 1\n",
-        &[],
-        "del(.[0])",
-        "---\n# c\n[]\n",
-    ),
-    (
-        "---\n# c\n{a: 1}\n",
-        &[],
-        ".a = 3",
-        "---\n# c\n{a: 3}\n",
-    ),
-    (
-        "---\n# c\n[1]\n",
-        &["-P"],
-        ".",
-        "---\n# c\n- 1\n",
-    ),
+    ("---\n# c\na: 1\n", &[], "del(.a)", "---\n# c\n{}\n"),
+    ("---\n# c\na: 1\n", &[], ". = {}", "---\n# c\n{}\n"),
+    ("---\n# c\na: 1\nb: 2\n", &[], "del(.a)", "---\n# c\nb: 2\n"),
+    ("---\n# c\n- 1\n", &[], "del(.[0])", "---\n# c\n[]\n"),
+    ("---\n# c\n{a: 1}\n", &[], ".a = 3", "---\n# c\n{a: 3}\n"),
+    ("---\n# c\n[1]\n", &["-P"], ".", "---\n# c\n- 1\n"),
     (
         "---\n# c\na: 1\n",
         &[],
@@ -64,18 +34,8 @@ const ROWS: &[Row] = &[
         "sort_keys(.)",
         "---\n# c\na: 1\nb: 2\n",
     ),
-    (
-        "---\n# c\na: 1\n",
-        &[],
-        "{\"x\": .}",
-        "x:\n  a: 1\n",
-    ),
-    (
-        "---\n# c\na: 1\n",
-        &[],
-        "[.]",
-        "- a: 1\n",
-    ),
+    ("---\n# c\na: 1\n", &[], "{\"x\": .}", "x:\n  a: 1\n"),
+    ("---\n# c\na: 1\n", &[], "[.]", "- a: 1\n"),
     (
         "---\n  # ind\nk: v\n",
         &[],
@@ -94,18 +54,8 @@ const ROWS: &[Row] = &[
         ".k = 1",
         "# a\n---\n# c\n\n# d\nk: 1\n",
     ),
-    (
-        "---\n# c\n\nk: v\n",
-        &[],
-        "del(.k)",
-        "---\n# c\n\n{}\n",
-    ),
-    (
-        "---\n# c\na: 1\n",
-        &["-N"],
-        ".a = 2",
-        "# c\na: 2\n",
-    ),
+    ("---\n# c\n\nk: v\n", &[], "del(.k)", "---\n# c\n\n{}\n"),
+    ("---\n# c\na: 1\n", &["-N"], ".a = 2", "# c\na: 2\n"),
     (
         "---\n# c\na: 1\n",
         &[],
@@ -118,24 +68,9 @@ const ROWS: &[Row] = &[
         ". head_comment=\"n\"",
         "# n\na: 1\n",
     ),
-    (
-        "---\n# c\na: 1\n",
-        &[],
-        ". head_comment=\"\"",
-        "a: 1\n",
-    ),
-    (
-        "---\n# c\na: 1\n",
-        &[],
-        "... comments=\"\"",
-        "a: 1\n",
-    ),
-    (
-        "---\n# c\na: 1\n",
-        &[],
-        "head_comment",
-        "c\n",
-    ),
+    ("---\n# c\na: 1\n", &[], ". head_comment=\"\"", "a: 1\n"),
+    ("---\n# c\na: 1\n", &[], "... comments=\"\"", "a: 1\n"),
+    ("---\n# c\na: 1\n", &[], "head_comment", "c\n"),
     (
         "---\n# c\na: 1\n",
         &[],
@@ -159,6 +94,62 @@ const ROWS: &[Row] = &[
 #[test]
 fn the_comments_after_the_first_marker_stay_in_the_header_7240() -> Result<()> {
     for &(document, args, filter, expected) in ROWS {
+        let (output, code) = run_yq_stdin(filter, document, args)?;
+        assert_eq!(
+            (output.as_str(), code),
+            (expected, 0),
+            "{document:?} {args:?} {filter:?}"
+        );
+    }
+    Ok(())
+}
+
+/// The routes that rebuild the root keep the header too: a `*` takes it from the side that has one, and a `sort`,
+/// `reverse` or `unique` of the document's own sequence reorders it in place.
+const REBUILT_ROOT_ROWS: &[Row] = &[
+    ("---\n# c\nb: 2\n", &[], "{} * .", "---\n# c\nb: 2\n"),
+    (
+        "---\n# c\nb: 2\n",
+        &[],
+        "{\"z\": 1} * .",
+        "---\n# c\nz: 1\nb: 2\n",
+    ),
+    ("---\n# c\nb: 2\n", &[], "{} *n .", "---\n# c\nb: 2\n"),
+    (
+        "---\n# c\n- 2\n- 1\n",
+        &["-P"],
+        "reverse",
+        "---\n# c\n- 1\n- 2\n",
+    ),
+    (
+        "---\n# c\n- 2\n- 1\n",
+        &["-P"],
+        "sort",
+        "---\n# c\n- 1\n- 2\n",
+    ),
+    (
+        "---\n# c\n- 2\n- 1\n",
+        &["-P"],
+        "unique",
+        "---\n# c\n- 2\n- 1\n",
+    ),
+    (
+        "# h\n- 2\n- 1\n",
+        &["-P"],
+        ". | sort_by(.)",
+        "# h\n- 1\n- 2\n",
+    ),
+    (
+        "---\n# c\n- 2\n- 1\n",
+        &["-o=props"],
+        "sort",
+        "# c\n0 = 1\n1 = 2\n",
+    ),
+];
+
+#[test]
+fn a_rebuilt_root_keeps_the_header_7240() -> Result<()> {
+    for &(document, args, filter, expected) in REBUILT_ROOT_ROWS {
         let (output, code) = run_yq_stdin(filter, document, args)?;
         assert_eq!(
             (output.as_str(), code),
