@@ -6686,7 +6686,11 @@ its text (`numeric_display_string`, so `==` and `tostring` agree about a compute
   ([#4086](https://github.com/rust-works/succinctly/issues/4086)). A DOM write (`=`, `|=`,
   `del()`, `-P`, `-i`) prints back the text before the first document's content when it holds a
   `---` marker on a line of its own: the comments and blank lines above it, verbatim, the
-  marker (trailing blanks dropped), and the blank lines straight after. It used to be dropped,
+  marker (trailing blanks dropped), and the blank lines straight after.
+  Since [#7240](https://github.com/rust-works/succinctly/issues/7240) the comments after the marker, up to the content, are part of that text too, as in yq.
+  They belong to the document and to no node, so a write that removes or replaces the first node keeps them and a filter that moves it does not carry them along.
+  (After a `--- # x` line, the comment lines before the content are the first node's here, so `. head_comment = ""` keeps them where yq drops them.)
+  The marker used to be dropped,
   so editing a manifest or playbook that opens with `---` changed its first line. Only the first
   document of a file gets it (later ones keep the ordinary separator), `-N` drops the marker
   lines and keeps the comments, and a root a write replaces keeps it. Not matched: content on

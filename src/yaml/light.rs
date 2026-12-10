@@ -9462,7 +9462,6 @@ impl<W: AsRef<[u64]> + Clone> YamlCursor<'_, W> {
                         &self.text[..header_end],
                         self.index.synthesized_empty(),
                         true,
-                        HeadIndent::Kept,
                     )
                     .map(|lines| lines.into_iter().map(strip).collect())
                 } else {
@@ -9860,11 +9859,7 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
                 let header_end = self.header_end();
                 let header = &self.text[..header_end];
                 header_end > 0
-                    && header_is_rebuilt_from_text(
-                        header,
-                        self.index.synthesized_empty(),
-                        HeadIndent::of(header),
-                    )
+                    && header_is_rebuilt_from_text(header, self.index.synthesized_empty())
             })
     }
 
@@ -9895,7 +9890,7 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
         }
     }
 
-    fn document_preamble(&self, through_content: bool) -> Option<&str> {
+    fn document_preamble(&self) -> Option<&str> {
         // After a byte-order mark yq sets no header aside, so nothing in front of the first
         // document is printed back as one (#6762): its `---` is read, not echoed.
         if !self.is_document_content() || self.index.after_bom() {
@@ -9924,18 +9919,15 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
         // content's line there and cannot read its output back ([`yq_header_len`]). The preamble stops at the line
         // before, as it did before #7099, or the marker would glue onto the content here (`---a: 3`).
         let preamble = &preamble[..preamble.rfind('\n').map_or(0, |i| i + 1)];
-        // #7099: a `%YAML` directive is a line of yq's header, which it prints back as written.
-        let directive_seen = preamble
-            .split_inclusive('\n')
-            .any(|line| super::parser::starts_yq_yaml_directive(line.as_bytes()));
-        // Through the last `---` line (or `%YAML` line after one) and the blank lines straight after it; the
-        // comments after that belong to the first node, which prints its own head.
-        match header_head_start(preamble.as_bytes()) {
-            Some(end) => Some(&preamble[..if through_content { preamble.len() } else { end }]),
-            // #7099: a directive with no marker after it. The header's comments are the root's head, not the first
-            // node's, so the preamble is all of it.
-            None => directive_seen.then_some(preamble),
-        }
+        // #7240: a header with a `---` (or a `%YAML` directive, #7099) is the document's, all of it, the comments
+        // after the marker too: yq prints it back in front of the document whatever a write does to the first node,
+        // and gives none of it to that node. A header with neither is the root's head comment instead.
+        let directive_seen = || {
+            preamble
+                .split_inclusive('\n')
+                .any(|line| super::parser::starts_yq_yaml_directive(line.as_bytes()))
+        };
+        (header_has_marker(preamble.as_bytes()) || directive_seen()).then_some(preamble)
     }
 
     #[inline]
@@ -10041,10 +10033,19 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
             // #6401: a header line of only blanks has no range, so a header of nothing else is the first
             // document's all the same.
             || (header_end > 0 && self.is_first_document_content());
-        // #7099: what a header with a `---` holds in front of the first node's head is the preamble's, which the
-        // index may still hold as head lines (a `%YAML` line after the marker, or the comments before it).
+        // #7240: a header with a `---` is the preamble's, all of it, so no node's head holds a line of it, though the
+        // comment index puts the lines on the first node. The first document's own answer decides, so a header no
+        // preamble prints (content on the marker's line, a byte-order mark) stays with the nodes.
         let head_start = if in_header {
-            header_head_start(&self.text[..header_end]).unwrap_or(0)
+            self.index
+                .root(self.text)
+                .first_child()
+                .and_then(|first| {
+                    DocumentCursor::document_preamble(&first)
+                        .filter(|preamble| header_has_marker(preamble.as_bytes()))
+                        .map(str::len)
+                })
+                .unwrap_or(0)
         } else {
             0
         };
@@ -10054,7 +10055,6 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
                 &self.text[head_start..header_end],
                 self.index.synthesized_empty(),
                 false,
-                HeadIndent::of(&self.text[..header_end]),
             ) {
                 return lines;
             }
@@ -11991,40 +11991,16 @@ fn header_keeps_empty_lines(header: &[u8]) -> bool {
     empty
 }
 
-/// Whether a comment line indented by blanks is by itself a reason to rebuild a head from the header's text, which
-/// keeps the indent ([`header_head_lines`], #7099). An enum rather than a `bool`, beside `synthesized` and `force`, so
-/// the three cannot be transposed at a call site.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HeadIndent {
-    /// It is: the root's head in a header with no `---`, which prints only where yq prints its header.
-    Kept,
-    /// It is not, and the index's line, from its `#`, is kept: the first node's head after a `---` moves with the node
-    /// (`to_entries`, `sort_keys`, a construction), where a comment indented by a tab could not be read back.
-    Trimmed,
-}
-
-impl HeadIndent {
-    /// The rule for a first-document header: [`Self::Trimmed`] when it has a `---`, so the head is the first node's.
-    /// One answer for the head ([`header_head_lines`]) and for the gate that says the document has one.
-    fn of(header: &[u8]) -> Self {
-        if header_head_start(header).is_some() {
-            Self::Trimmed
-        } else {
-            Self::Kept
-        }
-    }
-}
-
 /// Whether the DOM route builds a first document's head from the header's text instead of the comment index
-/// ([`header_head_lines`]): a line of only blanks (#6401), a comment or `%YAML` line indented by blanks when `indent`
-/// keeps it, which yq prints as written where the index holds it from its `#` or `%` (#7099), a CRLF break (#5053), or
-/// blank lines the index cannot place (#5008) unless the document is the one the CLI makes up for an empty input,
-/// whose line break is not the input's. One definition for the head and for the gate that decides a document has a
-/// head at all.
-fn header_is_rebuilt_from_text(header: &[u8], synthesized: bool, indent: HeadIndent) -> bool {
-    header.split(|&b| is_line_break(b)).any(|line| {
-        is_blank_line(line) || (indent == HeadIndent::Kept && is_indented_comment_line(line))
-    }) || header.windows(2).any(|pair| pair == b"\r\n")
+/// ([`header_head_lines`]): a line of only blanks (#6401), a comment or `%YAML` line indented by blanks, which yq
+/// prints as written where the index holds it from its `#` or `%` (#7099), a CRLF break (#5053), or blank lines the
+/// index cannot place (#5008) unless the document is the one the CLI makes up for an empty input, whose line break is
+/// not the input's. One definition for the head and for the gate that decides a document has a head at all.
+fn header_is_rebuilt_from_text(header: &[u8], synthesized: bool) -> bool {
+    header
+        .split(|&b| is_line_break(b))
+        .any(|line| is_blank_line(line) || is_indented_comment_line(line))
+        || header.windows(2).any(|pair| pair == b"\r\n")
         || (!synthesized && header_keeps_empty_lines(header))
 }
 
@@ -12037,51 +12013,8 @@ fn is_indented_comment_line(line: &[u8]) -> bool {
     (indent > 0 && line.get(indent) == Some(&b'#')) || super::is_indented_yq_directive_line(line)
 }
 
-/// Whether `line`, without its line break, is a bare `---` marker: blanks around it at most (#6859).
-fn is_bare_marker_line(line: &[u8]) -> bool {
-    is_indented_bare_marker(line)
-        || (line.starts_with(b"---") && line[3..].iter().all(|&b| b == b' ' || b == b'\t'))
-}
-
-/// Where the first node's head starts in a first-document header (`header`: the text in front of its content), or
-/// `None` for a header with no `---` line: after the last line that is a marker or, after one, a `%YAML` directive (at
-/// any indent), and after the empty and blank lines straight after it. What is before is the document's preamble
-/// ([`YamlCursor::document_preamble`]), so no node's head may hold it: a head rebuilt from the whole header printed it
-/// twice, and a `%YAML` line in a head moved into the document with its node, which then could not be read back
-/// (#7099). The one split for the preamble and the head.
-fn header_head_start(header: &[u8]) -> Option<usize> {
-    // A header cut at a marker with a comment after it (`--- # m`) ends mid-line; the preamble stops at the line
-    // before ([`YamlCursor::document_preamble`]), and so does the split.
-    let header = &header[..header
-        .iter()
-        .rposition(|&b| is_line_break(b))
-        .map_or(0, |i| i + 1)];
-    let mut start: Option<usize> = None;
-    let mut pos = 0;
-    while pos < header.len() {
-        let rest = &header[pos..];
-        let line_end = rest
-            .iter()
-            .position(|&b| is_line_break(b))
-            .unwrap_or(rest.len());
-        // Every line has its break: the header was cut back to its last one above.
-        let next = pos + line_end + line_break_len(rest, line_end);
-        let line = &rest[..line_end];
-        let marker = is_bare_marker_line(line);
-        let directive = start.is_some()
-            && (super::parser::starts_yq_yaml_directive(line)
-                || super::is_indented_yq_directive_line(line));
-        // The empty and blank lines straight after a marker are the preamble's as well.
-        let blank = start == Some(pos) && (line.is_empty() || is_blank_line(line));
-        if marker || directive || blank {
-            start = Some(next);
-        }
-        pos = next;
-    }
-    start
-}
-
-/// Whether a first-document header holds a `---` line, which `head_comment` reads past (#6772).
+/// Whether a first-document header holds a `---` line, which `head_comment` reads past (#6772) and which makes the
+/// header the document's preamble (#7240).
 fn header_has_marker(header: &[u8]) -> bool {
     header
         .split(|&b| is_line_break(b))
@@ -12094,15 +12027,9 @@ fn header_has_marker(header: &[u8]) -> bool {
 /// go-yaml -- where one with a bare `\n` stays a blank line (#5053). A line of only blanks is `# ` plus the line
 /// (#6401), which the comment index does not hold, and so are blank lines a header starts with or repeats (#5008),
 /// unless `synthesized`: the empty document the CLI makes up has a line break that is not the input's. The `---` and
-/// `%` lines are the header's own, not comment lines. `force` rebuilds a header that needs no rebuilding, and `indent`
-/// says whether an indented comment line alone needs it.
-fn header_head_lines(
-    header: &[u8],
-    synthesized: bool,
-    force: bool,
-    indent: HeadIndent,
-) -> Option<Vec<String>> {
-    if !force && !header_is_rebuilt_from_text(header, synthesized, indent) {
+/// `%` lines are the header's own, not comment lines. `force` rebuilds a header that needs no rebuilding.
+fn header_head_lines(header: &[u8], synthesized: bool, force: bool) -> Option<Vec<String>> {
+    if !force && !header_is_rebuilt_from_text(header, synthesized) {
         return None;
     }
     let mut out = Vec::new();
@@ -21500,10 +21427,10 @@ plain: hello
             let yaml = b"---\na: 1\n";
             let header = YamlIndex::build_yq(yaml).unwrap();
             let first = header.root(yaml).first_child().expect("a document");
-            assert_eq!(first.document_preamble(true), Some("---\n"));
+            assert_eq!(first.document_preamble(), Some("---\n"));
             let bom = YamlIndex::build_yq_after_bom(yaml).unwrap();
             let first = bom.root(yaml).first_child().expect("a document");
-            assert_eq!(first.document_preamble(true), None);
+            assert_eq!(first.document_preamble(), None);
             assert_eq!(bom.yq_preamble(|| unreachable!("measured")), (0, 0));
 
             // The head comment is the block alone: with a header the blank line stays in it.
@@ -21585,15 +21512,15 @@ plain: hello
             assert!(!header_keeps_empty_lines(b"\n---\n"));
             assert!(!header_keeps_empty_lines(b"\n%YAML 1.2\n"));
             assert_eq!(
-                header_head_lines(b"\n\n# c\n", false, false, HeadIndent::Kept).unwrap(),
+                header_head_lines(b"\n\n# c\n", false, false).unwrap(),
                 ["", "", "# c"]
             );
             assert_eq!(
-                header_head_lines(b"# h\n\n\n# g\n", false, false, HeadIndent::Kept).unwrap(),
+                header_head_lines(b"# h\n\n\n# g\n", false, false).unwrap(),
                 ["# h", "", "", "# g"]
             );
             // The empty document the CLI makes up has a break that is not the input's.
-            assert!(header_head_lines(b"\n", true, false, HeadIndent::Kept).is_none());
+            assert!(header_head_lines(b"\n", true, false).is_none());
         }
 
         #[test]
@@ -21610,7 +21537,7 @@ plain: hello
             assert!(!is_blank_line(b""));
             assert!(!is_blank_line(b" #"));
             assert_eq!(
-                header_head_lines(b"# c\r\n \r\n\r\n", false, false, HeadIndent::Kept).unwrap(),
+                header_head_lines(b"# c\r\n \r\n\r\n", false, false).unwrap(),
                 ["# c\r", "#  \r", "# \r"]
             );
         }

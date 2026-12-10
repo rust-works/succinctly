@@ -10981,9 +10981,6 @@ fn apply_meta_assign_writes(
             }
         }
         if let MetaEffect::Clear { head, line, foot } = write.effect {
-            if head && write.path.is_empty() && !write.on_key {
-                clear_first_entry_head_after_marker(tree, node_value);
-            }
             apply_clear(write, &steps, tree, head, line, foot);
             continue;
         }
@@ -11057,12 +11054,6 @@ fn apply_meta_assign_writes(
         if let MetaEffect::SetRoot { head, foot, line } = &write.effect {
             // A scalar root prints no head or foot of its own through a write (yq: `42` stays `42`).
             if matches!(node_value, OwnedValue::Object(_) | OwnedValue::Array(_)) {
-                if head.is_some() {
-                    clear_first_entry_head_after_marker(tree, node_value);
-                }
-                let Some(node) = comment_tree_at_path_or_create_mut(tree, &steps) else {
-                    continue;
-                };
                 let meta = node.meta();
                 let new_head = head.clone().unwrap_or_else(|| meta.head_comment().to_vec());
                 let new_foot = foot.clone().unwrap_or_else(|| meta.foot_comment().to_vec());
@@ -11593,25 +11584,6 @@ fn apply_clear(
     let owns_lines = matches!(steps.last(), None | Some(TreeStep::Index(_)));
     if (head || foot) && owns_lines {
         clear_head_foot(node, head, foot);
-    }
-}
-
-/// #6903: the comments a first document writes after its `---` marker are its first entry's head in
-/// the comment tree, and yq's head comment of the root. A write to the root's head replaces them
-/// with the marker, so they go too; a document with no marker has nothing here.
-fn clear_first_entry_head_after_marker(tree: &mut CommentTree, root: &OwnedValue) {
-    if tree.meta().preamble().is_none() {
-        return;
-    }
-    let first = match root {
-        OwnedValue::Object(object) => object.keys().next().map(|key| TreeStep::Key(key.as_str())),
-        OwnedValue::Array(items) if !items.is_empty() => Some(TreeStep::Index(0)),
-        _ => None,
-    };
-    if let Some(first) = first {
-        if let Some(entry) = comment_tree_at_path_or_create_mut(tree, &[first]) {
-            clear_head_foot(entry, true, false);
-        }
     }
 }
 
@@ -14188,18 +14160,6 @@ fn output_value<W: Write>(
         } else {
             leading
         };
-        // After an explicit `---`, the comments and blank lines up to the content are part of the
-        // header too. They are kept on the first node (here, at the top of its text) unless the
-        // root has a head comment of its own.
-        let (leading, body) = if comments.meta().preamble().is_some()
-            && comments.meta().head_comment().is_empty()
-            && matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_))
-        {
-            let (header, rest) = split_leading_comment_lines(&body);
-            (format!("{leading}{header}"), rest.to_string())
-        } else {
-            (leading, body)
-        };
         // Every non-root node's own trailing comment is appended by its
         // *parent* during `emit_yaml_value`'s recursion (see its Array/Object
         // arms), but the root has no parent call site to do that for it —
@@ -15859,19 +15819,6 @@ fn yaml_quote_key(s: &str, style: &str, flow: bool, json_sourced: bool) -> Strin
     } else {
         s.to_string()
     }
-}
-
-/// `text` split after its leading comment and blank lines: the part yq reads as a header.
-fn split_leading_comment_lines(text: &str) -> (&str, &str) {
-    let mut end = 0;
-    for line in text.split_inclusive('\n') {
-        if line.trim().is_empty() || line.starts_with('#') {
-            end += line.len();
-        } else {
-            break;
-        }
-    }
-    text.split_at(end)
 }
 
 /// A document as yq's `-C` prints it (#5416): the comments and `---` lines kept from before it, in
