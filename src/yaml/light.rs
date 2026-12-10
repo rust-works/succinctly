@@ -6556,9 +6556,11 @@ fn merge_anchor_to_spec() -> bool {
     MERGE_ANCHOR_TO_SPEC.load(Ordering::Relaxed)
 }
 
-/// Whether a mapping key is a merge key under `--yaml-fix-merge-anchor-to-spec`: the text `<<` and
-/// not a quoted scalar. yq's default reading merges a quoted `"<<"` too; under the flag it tests the
-/// key's tag, and a quoted key is a string.
+/// Whether a mapping key is a merge key under `--yaml-fix-merge-anchor-to-spec`: the text `<<`, not
+/// a quoted scalar, and untagged or tagged `!!merge`. yq's default reading merges a quoted `"<<"`
+/// too; under the flag it tests the key's tag, so a quoted key is a string and so is one written
+/// `!!str <<` (#8638). A tag before a quoted key hides the quote from the position test, which is
+/// why `!!merge "<<"` is a merge key here and `!!str "<<"` is not.
 fn is_spec_merge_key<W: AsRef<[u64]>>(
     key_cursor: &YamlCursor<'_, W>,
     key_value: &YamlValue<'_, W>,
@@ -6568,6 +6570,9 @@ fn is_spec_merge_key<W: AsRef<[u64]>>(
             .text_position()
             .and_then(|at| key_cursor.text.get(at))
             .is_some_and(|byte| matches!(byte, b'"' | b'\''))
+        && key_cursor
+            .explicit_tag()
+            .map_or(true, |tag| reported_tag(tag) == "!!merge")
 }
 
 /// What a node is, decided without `value()` where the node is a container: `value()` of a
@@ -6917,6 +6922,32 @@ fn first_refused_merge_source<W: AsRef<[u64]>>(
         }
         Some(node)
     }
+    /// The tag refused inside an ordinary field's value, under the spec flag: a mapping's own
+    /// and nested `<<` entries, or those of a sequence's elements, in document order. An alias is
+    /// not followed: yq's encoder writes what an alias names without merging it, so a bad `<<` only
+    /// the alias reaches is not refused there (#8638).
+    fn plain_value<W: AsRef<[u64]>>(
+        node: YamlCursor<'_, W>,
+        spec: bool,
+        walked: &mut alloc::collections::BTreeSet<usize>,
+    ) -> Option<String> {
+        if !spec || node.is_alias() {
+            return None;
+        }
+        match classify_merge_node(node) {
+            MergeNode::Mapping => first_refused_merge_source(node, spec, walked),
+            MergeNode::Sequence(mut items) => {
+                while let Some((item, rest)) = items.uncons_cursor() {
+                    if let Some(tag) = plain_value(item.resolve_bare_seq_item(), spec, walked) {
+                        return Some(tag);
+                    }
+                    items = rest;
+                }
+                None
+            }
+            MergeNode::Other => None,
+        }
+    }
     let refused = |source: YamlCursor<'_, W>| -> Option<String> {
         let node = named(source)?;
         (!matches!(classify_merge_node(node), MergeNode::Mapping)).then(|| merge_source_tag(node))
@@ -6957,14 +6988,15 @@ fn first_refused_merge_source<W: AsRef<[u64]>>(
         let key = field.key();
         let merges = if spec {
             is_spec_merge_key(&field.key_cursor, &key)
-                && field
-                    .key_cursor
-                    .explicit_tag()
-                    .map_or(true, |tag| reported_tag(tag) == "!!merge")
         } else {
             is_merge_key_value(&key)
         };
         if !merges {
+            // yq's encoder reaches an ordinary field's value before a later `<<` of this mapping, so
+            // a refusal inside it is the one named (#8638). A complex key is not walked.
+            if let Some(tag) = plain_value(field.value_cursor(), spec, walked) {
+                return Some(tag);
+            }
             continue;
         }
         let value = field.value_cursor();
