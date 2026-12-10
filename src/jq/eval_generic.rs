@@ -6191,18 +6191,15 @@ impl<V: DocumentValue> LazySeq<V> {
                 .any(|instr| !super::eval::expr_is_inert(&instr.f, false))
     }
 
-    /// Whether stopping early on this chain would be observable (#8570): jq builds the whole
-    /// array before a consumer reads it, so pulling fewer than all elements is unobservable
-    /// only when every `map` stage on the chain passes
+    /// Whether stopping early on this chain would be observable (#8570, #8649): jq and yq both
+    /// build the whole array before a consumer reads it, so pulling fewer than all elements is
+    /// unobservable only when every `map` stage on the chain passes
     /// [`expr_is_inert`](super::eval::expr_is_inert) (the same test #7565 and #8582 use).
-    /// jq mode only: `succinctly yq` keeps the chain as it was.
-    fn skip_is_observable<S: EvalSemantics>(&self) -> bool {
-        S::TAG == EvalTag::Jq
-            && self
-                .instructions
-                .iter()
-                .flat_map(|rc| rc.iter())
-                .any(|instr| !super::eval::expr_is_inert(&instr.f, false))
+    fn skip_is_observable(&self) -> bool {
+        self.instructions
+            .iter()
+            .flat_map(|rc| rc.iter())
+            .any(|instr| !super::eval::expr_is_inert(&instr.f, false))
     }
 
     /// Builder-style wrapper around [`Self::push_map_in_place`], for the
@@ -8015,7 +8012,7 @@ fn projects_small(body: &Expr) -> bool {
 /// **Answers.** Historically, the generic evaluator ran `map(f)` lazily and a truncating
 /// consumer of it (`first`, an index, a slice, `limit`) did not run elements it did not need,
 /// where the whole-document route raised a later element's error (the #725 divergence of plain
-/// filters, since retired for non-inert stages in jq mode by #8570). This guard conservatively
+/// filters, since retired for non-inert stages by #8570 and #8649). This guard conservatively
 /// keeps `map` as the whole filter, which the update reads to the end, and restricts
 /// first-of-generator filters to navigation, which cannot raise on the way (#8650 tracks
 /// relaxing now-redundant guards).
@@ -19772,7 +19769,7 @@ fn fold_lazy_seq_stage<'e, S: EvalSemantics, V: DocumentValue>(
         // `map` an owned array, so both raised on a failing second element
         // exactly as jq's eager `map` does, where at the time a lazy
         // sequence's `first` did not (the #725/#2174 divergence, since retired
-        // in jq mode by #8570; review of #3177 caught the second order doing
+        // by #8570 and #8649; review of #3177 caught the second order doing
         // that when the `.` passed the sequence on).
         if matches!(unwrap_paren(expr), Expr::Identity) {
             return match seq.materialize_atomic::<S>() {
@@ -20120,14 +20117,14 @@ fn fold_lazy_seq_stage<'e, S: EvalSemantics, V: DocumentValue>(
             }
         }
 
-        // #8570: in jq mode, pull one element only when every `map` stage on
-        // `seq` is inert (`expr_is_inert`, #7565's test); otherwise drain the
-        // whole sequence in O(1) memory, keeping only the first output so every
-        // later element's error, `debug`, `stderr`, `break` or `halt` runs
-        // before the answer leaves, as jq's eager `map` does. In yq mode (and
-        // for inert or stage-free jq chains) keep the O(1) pull-one fast path.
+        // #8570, #8649: pull one element only when every `map` stage on `seq` is
+        // inert (`expr_is_inert`, #7565's test); otherwise drain the whole
+        // sequence in O(1) memory, keeping only the first output so every later
+        // element's error, `debug`, `stderr`, `break` or `halt` runs before the
+        // answer leaves, as jq's and yq's eager `map` does. Inert and stage-free
+        // chains keep the O(1) pull-one fast path.
         Expr::Builtin(Builtin::First) | Expr::Index { idx: 0, key: None } => {
-            let outcome = if seq.skip_is_observable::<S>() {
+            let outcome = if seq.skip_is_observable() {
                 seq.try_fold(None, |first, item| item.map(|elem| first.or(Some(elem))))
             } else {
                 seq.next().transpose()
@@ -20384,12 +20381,12 @@ fn each_lazy_keys_iterate_sink<S: EvalSemantics, V: DocumentValue>(
 }
 
 /// Demand-aware `Expr::Iterate` fan-out for a `LazySeq` (#1565, #2666, #8570):
-/// when every `map` stage on `seq` is inert (`expr_is_inert`, or in yq mode),
+/// when every `map` stage on `seq` is inert (`expr_is_inert`),
 /// pulls `sink.budget()` elements first and streams the tail on demand so an
 /// inert chain (`first(map(.) | .[])`, `first(map(tostring) | .[])`) stops
-/// early in O(1) work. When any stage is not inert in jq mode (`skip_is_observable`),
+/// early in O(1) work. When any stage is not inert (`skip_is_observable`),
 /// drains the whole sequence (`usize::MAX`) before pushing anything downstream,
-/// matching jq 1.7.1's eager `[.[] | f]` atomicity for errors, `debug`,
+/// matching jq 1.7.1's (and yq's, #8649) eager `[.[] | f]` atomicity for errors, `debug`,
 /// `stderr`, `input`, `break`, `halt` and `halt_error` (ADR-0022's #8570
 /// amendment).
 fn each_lazy_seq_iterate_sink<S: EvalSemantics, V: DocumentValue>(
@@ -20412,12 +20409,12 @@ fn each_lazy_seq_iterate_sink<S: EvalSemantics, V: DocumentValue>(
             sink,
         );
     }
-    // #2666 / #8570: when any `map` stage in jq mode is not inert, drain the
-    // whole sequence before pushing anything to `sink` (`usize::MAX`), matching
-    // jq's eager `map` atomicity. Inert chains (and yq mode) keep the sink's
+    // #2666 / #8570 / #8649: when any `map` stage is not inert, drain the whole
+    // sequence before pushing anything to `sink` (`usize::MAX`), matching the
+    // eager `map` atomicity of jq and yq. Inert chains keep the sink's
     // `Budget::AtMost(n)` validation window so inert truncating reads stay O(1)
     // and keep the semi-index malformed-JSON skip (ADR-0018's #2103 amendment).
-    let window = if seq.skip_is_observable::<S>() {
+    let window = if seq.skip_is_observable() {
         usize::MAX
     } else {
         match sink.budget() {
@@ -39586,7 +39583,7 @@ fn group_iterate_chain(stage: &Expr) -> Option<&PipeStages> {
 /// - a stage reads path context, whose answer a cursor sequence and the decoded array do not
 ///   give alike;
 /// - a `map(f)` stage is read by `first` or `.[0]` through nothing but further `map`s. Before
-///   #8570 retired #725's skip for non-inert stages in jq mode, a lazy `map` over a cursor
+///   #8570 and #8649 retired #725's skip for non-inert stages, a lazy `map` over a cursor
 ///   sequence pulled one element and skipped a later element's error, whereas over the decoded
 ///   group it ran every element first and raised as jq does. This guard is now conservative and
 ///   kept unchanged for now (#8650 tracks removing it).
@@ -63112,26 +63109,24 @@ mod tests {
     }
 
     #[test]
-    fn test_lazy_seq_skip_guard_is_jq_only_8570() {
+    fn test_lazy_seq_skip_guard_follows_the_stages_8570() {
         let json = br"[1, 2, 3]";
         let index = JsonIndex::build(json);
         let value = index.root(json).value();
 
-        // Inert stages: `skip_is_observable` stays false in both modes.
+        // Inert stages: `skip_is_observable` stays false.
         for filter in ["map(.)", "map(tostring)"] {
             let expr = crate::jq::parse(filter).unwrap();
             assert!(
                 matches!(
                     eval(&expr, value.clone()),
-                    GenericResult::LazySeq(seq)
-                        if !seq.skip_is_observable::<JqSemantics>()
-                            && !seq.skip_is_observable::<YqSemantics>()
+                    GenericResult::LazySeq(seq) if !seq.skip_is_observable()
                 ),
                 "{filter}"
             );
         }
 
-        // Non-inert stages (may raise, effect, or break): fires in jq mode only.
+        // Non-inert stages (may raise, effect, or break).
         for filter in [
             "map(. + 1)",
             "map(debug)",
@@ -63142,9 +63137,7 @@ mod tests {
             assert!(
                 matches!(
                     eval(&expr, value.clone()),
-                    GenericResult::LazySeq(seq)
-                        if seq.skip_is_observable::<JqSemantics>()
-                            && !seq.skip_is_observable::<YqSemantics>()
+                    GenericResult::LazySeq(seq) if seq.skip_is_observable()
                 ),
                 "{filter}"
             );
