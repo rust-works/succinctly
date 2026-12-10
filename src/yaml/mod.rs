@@ -101,6 +101,7 @@ pub(crate) fn is_seq_indicator_next(next: Option<u8>) -> bool {
 }
 
 pub(crate) use light::is_blank_line;
+pub(crate) use light::reported_tag;
 
 /// Whether a header line (without its line break) is a `%YAML` directive indented by blanks, which yq's header slurp
 /// keeps and go-yaml then reads as a comment: yq prints it as `# ` and the line (#6408). The one definition for the

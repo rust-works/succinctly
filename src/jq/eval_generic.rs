@@ -3426,21 +3426,7 @@ fn yq_node_tag<V: DocumentValue>(value: &V, cursor: Option<V::Cursor>) -> Option
             .explicit_tag()
             .filter(|tag| !crate::yaml::is_non_specific_tag(tag))
         {
-            // A verbatim tag is reported as what it spells, a core one in its `!!` form
-            // (`!<tag:yaml.org,2002:binary>` is `!!binary`, `!<!foo>` is `!foo`), as yq reports it
-            // (#5836).
-            return Some(
-                match tag
-                    .strip_prefix("!<")
-                    .and_then(|rest| rest.strip_suffix('>'))
-                {
-                    Some(spelled) => match spelled.strip_prefix("tag:yaml.org,2002:") {
-                        Some(core) => format!("!!{core}"),
-                        None => spelled.to_string(),
-                    },
-                    None => tag.to_string(),
-                },
-            );
+            return Some(crate::yaml::reported_tag(tag));
         }
         if let Some(tag) = plain_merge_tag(&c, value) {
             return Some(tag.to_string());

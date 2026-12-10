@@ -110,18 +110,29 @@ fn a_slice_yq_cannot_write_as_json_prints_nothing_8444() -> Result<()> {
     Ok(())
 }
 
+/// `-o=json` raises yq's error for `filter` over `doc`, naming `tag`. A streamed result may have
+/// written the elements before the refused one.
+fn assert_refused(filter: &str, doc: &str, tag: &str) -> Result<()> {
+    let (_, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &["-o=json", "-I=0"])?;
+    assert_eq!(code, 1, "{filter} -o=json");
+    let want = format!("of maps, but got sequence containing {tag}");
+    assert!(stderr.contains(&want), "{filter} -o=json: {stderr}");
+    Ok(())
+}
+
 /// A `<<` whose alias names a node that is not a mapping merges nothing (#8444, review of #8509).
 /// yq v4.53.3 prints the entry as written (`!!merge <<: *o`) and refuses `-o=json` with `can only
 /// use merge anchors with maps (!!map) or sequences (!!seq) of maps, but got sequence containing
-/// !!int` (`!!seq` for a sequence, #8510). The anchor lies outside each result, so the entry is
-/// written as the node `*o` names (rule 4(a), #8492), where it was dropped. yq reads that YAML back
-/// as a `<<` written in place, which its JSON leaves out (`{"z":3}`), and `-o=json` prints that.
+/// !!int` (`!!seq` for a sequence), as `-o=json` does here since #8510. The anchor lies outside
+/// each YAML result, so the entry is written as the node `*o` names (rule 4(a), #8492), where it was
+/// dropped. yq reads that YAML back as a `<<` written in place, which its JSON leaves out
+/// (`{"z":3}`).
 #[test]
 fn a_merge_of_a_node_that_is_not_a_mapping_keeps_its_entry_in_yaml_8444() -> Result<()> {
-    for (anchored, node) in [
-        ("5", "5"),
-        ("[1, 2]", "[1, 2]"),
-        ("[{p: 1}, 2]", "[{p: 1}, 2]"),
+    for (anchored, node, tag) in [
+        ("5", "5", "!!int"),
+        ("[1, 2]", "[1, 2]", "!!seq"),
+        ("[{p: 1}, 2]", "[{p: 1}, 2]", "!!seq"),
     ] {
         let doc = format!("o: &o {anchored}\na:\n  - 0\n  - <<: *o\n    z: 3\n");
         for (filter, out, value) in [
@@ -147,13 +158,7 @@ fn a_merge_of_a_node_that_is_not_a_mapping_keeps_its_entry_in_yaml_8444() -> Res
                 (out.as_str(), "", 0),
                 "{anchored} {filter}"
             );
-            let (stdout, stderr, code) =
-                run_yq_stdin_with_stderr(filter, &doc, &["-o=json", "-I=0"])?;
-            assert_eq!(
-                (stdout.as_str(), stderr.as_str(), code),
-                (value, "", 0),
-                "{anchored} {filter} -o=json"
-            );
+            assert_refused(filter, &doc, tag)?;
             // The YAML output read back prints the same JSON, as it does in yq.
             let (stdout, stderr, code) = run_yq_stdin_with_stderr(".", &out, &["-o=json", "-I=0"])?;
             assert_eq!(
@@ -168,9 +173,9 @@ fn a_merge_of_a_node_that_is_not_a_mapping_keeps_its_entry_in_yaml_8444() -> Res
 
 /// A `<<` sequence of aliases that names a mapping and a scalar (#8444, review of #8509). yq v4.53.3
 /// prints `!!merge <<: [*m, *n]` and refuses `-o=json` with `... but got sequence containing !!int`
-/// (#8510). The YAML writers keep the entry, written as the nodes the aliases name, and `-o=json`
-/// leaves the whole `<<` out (`{"z":3}`), as yq does reading that YAML back, where it merged `p: 1`
-/// and dropped the `5` before.
+/// as `-o=json` does here since #8510. The YAML writers keep the entry, written as the nodes the
+/// aliases name, and that YAML read back has the whole `<<` left out of its JSON (`{"z":3}`), as in
+/// yq.
 #[test]
 fn a_merge_sequence_naming_a_scalar_keeps_its_entry_in_yaml_8444() -> Result<()> {
     let doc = "m: &m {p: 1}\nn: &n 5\na:\n  - 0\n  - <<: [*m, *n]\n    z: 3\n";
@@ -193,12 +198,7 @@ fn a_merge_sequence_naming_a_scalar_keeps_its_entry_in_yaml_8444() -> Result<()>
             (out, "", 0),
             "{filter}"
         );
-        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &["-o=json", "-I=0"])?;
-        assert_eq!(
-            (stdout.as_str(), stderr.as_str(), code),
-            (value, "", 0),
-            "{filter} -o=json"
-        );
+        assert_refused(filter, doc, "!!int")?;
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(".", out, &["-o=json", "-I=0"])?;
         assert_eq!(
             (stdout.as_str(), stderr.as_str(), code),

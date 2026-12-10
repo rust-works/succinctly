@@ -2861,6 +2861,14 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                 }
             }
             YamlValue::Mapping(fields) => {
+                // The views of a merged mapping differ whenever one of its `<<` aliases names no
+                // mapping, so an ordinary merge is not looked at twice.
+                if matches!(fields.inner, FieldsInner::Merged { views_differ, .. }
+                    if views_differ || merge_anchor_to_spec())
+                    && self.index.merge_rendering_aliases_only()
+                {
+                    reject_merge_alias_to_non_mapping(*self)?;
+                }
                 // #4983: a mapping renders through yq's rendering expansion, not the iteration one.
                 let fields = fields.rendered_for_json();
                 if fields.is_empty() {
@@ -6835,6 +6843,120 @@ fn merges_from_outside_result<W: AsRef<[u64]>>(
         }
         false
     })
+}
+
+/// yq's JSON encoder refuses a mapping whose own `<<` holds an alias that names a node which is not
+/// a mapping (#8510), naming that node's tag: the first such `<<` entry, and of a `<<` sequence's
+/// aliases the last, as yq folds them. A `<<` of a merge source is written as it is.
+///
+/// Under `--yaml-fix-merge-anchor-to-spec` only an unquoted `<<` (untagged or `!!merge`) merges,
+/// every source that is not a mapping is refused, written in place or not, the first in listed
+/// order, and an alias to a sequence is walked like a sequence written there.
+#[cold]
+#[inline(never)]
+fn reject_merge_alias_to_non_mapping<W: AsRef<[u64]>>(
+    mapping: YamlCursor<'_, W>,
+) -> Result<(), StreamFailure> {
+    let spec = merge_anchor_to_spec();
+    /// The node `source` names, following aliases without `value()` of a mapping, which resolves
+    /// its whole field list (#7224).
+    fn named<W: AsRef<[u64]>>(mut node: YamlCursor<'_, W>) -> Option<YamlCursor<'_, W>> {
+        while node.is_alias() {
+            let YamlValue::Alias {
+                target: Some(target),
+                ..
+            } = node.value()
+            else {
+                return None; // patchcov: coverage tolerate-line reason="unreachable: an alias target is never None for a built index (#1374)"
+            };
+            node = target;
+        }
+        Some(node)
+    }
+    let refused = |source: YamlCursor<'_, W>| -> Option<String> {
+        let node = named(source)?;
+        (!matches!(classify_merge_node(node), MergeNode::Mapping)).then(|| merge_source_tag(node))
+    };
+    // The refused one of a sequence's sources: under the default reading only an alias counts.
+    let among = |mut items: YamlElements<'_, W>| -> Option<String> {
+        let mut tag = None;
+        while let Some((item, rest)) = items.uncons_cursor() {
+            let item = item.resolve_bare_seq_item();
+            if spec {
+                tag = tag.or_else(|| refused(item));
+            } else if item.is_alias() {
+                tag = refused(item).or(tag);
+            }
+            items = rest;
+        }
+        tag
+    };
+    for field in YamlFields::raw(mapping.resolve_bare_seq_item().first_child()) {
+        let key = field.key();
+        let merges = if spec {
+            is_spec_merge_key(&field.key_cursor, &key)
+                && field
+                    .key_cursor
+                    .explicit_tag()
+                    .map_or(true, |tag| reported_tag(tag) == "!!merge")
+        } else {
+            is_merge_key_value(&key)
+        };
+        if !merges {
+            continue;
+        }
+        let value = field.value_cursor();
+        let tag = if value.is_alias() {
+            match named(value).map(classify_merge_node) {
+                Some(MergeNode::Sequence(items)) if spec => among(items),
+                _ => refused(value),
+            }
+        } else {
+            match classify_merge_node(value) {
+                MergeNode::Sequence(items) => among(items),
+                _ if spec => refused(value),
+                _ => None,
+            }
+        };
+        if let Some(tag) = tag {
+            return Err(StreamFailure::Decode(EvalError::decode_failure(
+                alloc::format!(
+                    "can only use merge anchors with maps (!!map) or sequences (!!seq) of maps, \
+                     but got sequence containing {tag}"
+                ),
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The tag yq gives a node that is not a mapping: the written one, else what go-yaml resolves.
+fn merge_source_tag<W: AsRef<[u64]>>(node: YamlCursor<'_, W>) -> String {
+    if let Some(tag) = node.explicit_tag() {
+        return reported_tag(tag);
+    }
+    match node.value() {
+        YamlValue::String(s) if s.is_unquoted() => match s.as_str() {
+            Ok(text) => crate::yaml::go_yaml_resolved_tag(&text).into(),
+            Err(_) => "!!str".into(),
+        },
+        _ => node.tag().into(),
+    }
+}
+
+/// An explicit tag as yq reports it: a verbatim tag is what it spells, a core one in its `!!` form
+/// (`!<tag:yaml.org,2002:binary>` is `!!binary`, `!<!foo>` is `!foo`, #5836).
+pub(crate) fn reported_tag(tag: &str) -> String {
+    match tag
+        .strip_prefix("!<")
+        .and_then(|rest| rest.strip_suffix('>'))
+    {
+        Some(spelled) => match spelled.strip_prefix("tag:yaml.org,2002:") {
+            Some(core) => alloc::format!("!!{core}"),
+            None => spelled.into(),
+        },
+        None => tag.into(),
+    }
 }
 
 /// Whether every alias a `<<` field of the mapping holds (the value itself, or an element of a `<<`
