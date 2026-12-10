@@ -14,9 +14,10 @@
 //! and so does `succinctly yq`. Unix only: Windows has no SIGPIPE.
 
 #![cfg(unix)]
+#![allow(unsafe_code)] // STYLE-0004: `pre_exec` making the closed pipes, and ignoring SIGPIPE, in the child.
 
-use std::os::unix::process::ExitStatusExt;
-use std::process::{ChildStdin, Command, Stdio};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::process::{Command, Stdio};
 
 use anyhow::Result;
 
@@ -25,14 +26,6 @@ const SIGPIPE: i32 = 13;
 
 /// jq's report of the failed write, in jq 1.7.1 and 1.8.2 on both platforms.
 const BROKEN: &str = "jq: error: writing output failed: Broken pipe\n";
-
-/// The write end of a pipe whose reader has exited: a write to it fails `EPIPE` (or raises SIGPIPE).
-fn dead_pipe() -> Result<ChildStdin> {
-    let mut reader = Command::new("true").stdin(Stdio::piped()).spawn()?;
-    let write_end = reader.stdin.take().expect("piped");
-    reader.wait()?;
-    Ok(write_end)
-}
 
 /// Which of the run's output descriptors is a pipe with no reader.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -49,25 +42,63 @@ struct Run {
     stderr: String,
 }
 
-/// `program <args>`, started with SIGPIPE ignored when `ignored` (through `sh`'s `trap '' PIPE`,
-/// which `exec` keeps) and at its default otherwise (`std::process::Command` resets it in the child).
+/// `program <args>`, started with SIGPIPE ignored when `ignored` and at its default otherwise
+/// (`std::process::Command` resets it in the child before `pre_exec`), and `closed` a pipe whose
+/// reader is gone.
+///
+/// The pipes are made in the child, after `fork`: one made in the test process can have its read
+/// end inherited by a process another test thread forks before that process calls `exec` (or kept
+/// across `exec` on macOS, which has no `pipe2`), and a pipe with any reader still open does not
+/// fail a small write with `EPIPE` (#7943).
 fn run_program(program: &str, ignored: bool, closed: Closed, args: &[&str]) -> Result<Run> {
-    let mut command = if ignored {
-        let mut command = Command::new("sh");
-        command
-            .arg("-c")
-            .arg("trap '' PIPE; exec \"$0\" \"$@\"")
-            .arg(program);
-        command
-    } else {
-        Command::new(program)
+    let (close_stdout, close_stderr) = match closed {
+        Closed::Stdout => (true, false),
+        Closed::Stderr => (false, true),
+        Closed::Both => (true, true),
     };
-    command.args(args).stdin(Stdio::null());
-    if matches!(closed, Closed::Stdout | Closed::Both) {
-        command.stdout(Stdio::from(dead_pipe()?));
-    }
-    if matches!(closed, Closed::Stderr | Closed::Both) {
-        command.stderr(Stdio::from(dead_pipe()?));
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(if close_stdout {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
+        .stderr(if close_stderr {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        });
+    // SAFETY: runs in the forked child before `exec` and calls only async-signal-safe functions on
+    // descriptors and signal dispositions of its own; the pipes' write ends replace descriptors 1
+    // and 2, which `exec` keeps, as it keeps an ignored SIGPIPE disposition.
+    unsafe {
+        command.pre_exec(move || {
+            for (close, target) in [
+                (close_stdout, libc::STDOUT_FILENO),
+                (close_stderr, libc::STDERR_FILENO),
+            ] {
+                if !close {
+                    continue;
+                }
+                let mut fds = [0; 2];
+                if libc::pipe(fds.as_mut_ptr()) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                libc::close(fds[0]);
+                if libc::dup2(fds[1], target) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if fds[1] != target {
+                    libc::close(fds[1]);
+                }
+            }
+            if ignored && libc::signal(libc::SIGPIPE, libc::SIG_IGN) == libc::SIG_ERR {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
     }
     let output = command.output()?;
     Ok(Run {

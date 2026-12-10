@@ -13,8 +13,9 @@
 //! jq do (#5547), instead of panicking on `EPIPE`.
 
 #![cfg(unix)]
+#![allow(unsafe_code)] // STYLE-0004: `pre_exec` making the closed stdout pipe in the child before `exec`.
 
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Command, Stdio};
 
 use anyhow::Result;
@@ -146,19 +147,38 @@ fn the_same_reports_succeed_on_a_writable_stdout_7538() -> Result<()> {
 }
 
 /// A pipe whose reader has gone: the run dies of SIGPIPE (`| head`), with no panic and no report.
+///
+/// The pipe is made in the child, after `fork`, so another test thread's fork cannot inherit and
+/// hold the read end open (#7943).
 #[test]
 fn a_closed_stdout_pipe_ends_the_generators_quietly_7538() -> Result<()> {
     for args in [["json", "generate", "1mb"], ["dsv", "generate", "1mb"]] {
-        let mut reader = Command::new("true").stdin(Stdio::piped()).spawn()?;
-        let write_end = reader.stdin.take().expect("piped");
-        reader.wait()?;
-        let output = Command::new(env!("CARGO_BIN_EXE_succinctly"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_succinctly"));
+        command
             .args(args)
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
-            .stdout(Stdio::from(write_end))
-            .stderr(Stdio::piped())
-            .output()?;
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        // SAFETY: runs in the forked child before `exec` and calls only async-signal-safe functions
+        // on descriptors of its own; the pipe's write end replaces descriptor 1, which `exec` keeps.
+        unsafe {
+            command.pre_exec(|| {
+                let mut fds = [0; 2];
+                if libc::pipe(fds.as_mut_ptr()) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                libc::close(fds[0]);
+                if libc::dup2(fds[1], libc::STDOUT_FILENO) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if fds[1] != libc::STDOUT_FILENO {
+                    libc::close(fds[1]);
+                }
+                Ok(())
+            });
+        }
+        let output = command.output()?;
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
         assert!(stderr.is_empty(), "{args:?}: reported on stderr: {stderr}");

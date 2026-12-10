@@ -12,11 +12,37 @@
 //! which is where the panic showed on macOS too (`json validate` exited 101).
 
 #![cfg(unix)]
+#![allow(unsafe_code)] // STYLE-0004: `pre_exec` making the closed stderr pipe in the child before `exec`.
 
 use std::io::Write;
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
 use anyhow::Result;
+
+/// Replace `target` in the forked child with the write end of a pipe whose read end is already
+/// closed (#7943). Making the pipe in `pre_exec` avoids racing with other test threads' forks,
+/// which can otherwise inherit and briefly hold the read end open.
+fn attach_dead_pipe(command: &mut Command, target: libc::c_int) {
+    // SAFETY: runs in the forked child before `exec` and calls only async-signal-safe functions on
+    // descriptors of its own; the pipe's write end replaces `target`, which `exec` keeps.
+    unsafe {
+        command.pre_exec(move || {
+            let mut fds = [0; 2];
+            if libc::pipe(fds.as_mut_ptr()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            libc::close(fds[0]);
+            if libc::dup2(fds[1], target) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if fds[1] != target {
+                libc::close(fds[1]);
+            }
+            Ok(())
+        });
+    }
+}
 
 /// How descriptor 2 is set up for the run.
 #[derive(Clone, Copy, Debug)]
@@ -74,17 +100,9 @@ fn run(how: DeadStderr, args: &[&str], stdin: &str) -> Result<Run> {
         .env("LC_ALL", "C")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
-    match how {
-        DeadStderr::BrokenPipe => {
-            // A child that exits at once leaves its stdin's write end with no reader.
-            let mut reader = Command::new("true").stdin(Stdio::piped()).spawn()?;
-            let write_end = reader.stdin.take().expect("piped");
-            reader.wait()?;
-            command.stderr(Stdio::from(write_end));
-        }
-        _ => {
-            command.stderr(Stdio::null());
-        }
+    command.stderr(Stdio::null());
+    if matches!(how, DeadStderr::BrokenPipe) {
+        attach_dead_pipe(&mut command, libc::STDERR_FILENO);
     }
     let mut child = command.spawn()?;
     // The program may exit before reading its input; a write that finds the pipe closed is not a failure.
@@ -194,14 +212,14 @@ fn jq_exits_2_when_stdout_and_stderr_both_fail_7476() -> Result<()> {
 #[test]
 fn jq_dies_of_sigpipe_on_a_stderr_pipe_with_no_reader_7476() -> Result<()> {
     use std::os::unix::process::ExitStatusExt;
-    let mut reader = Command::new("true").stdin(Stdio::piped()).spawn()?;
-    let write_end = reader.stdin.take().expect("piped");
-    reader.wait()?;
-    let output = Command::new(env!("CARGO_BIN_EXE_succinctly"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_succinctly"));
+    command
         .args(["jq", "-n", "1,error(\"x\"),2"])
         .stdin(Stdio::null())
-        .stderr(Stdio::from(write_end))
-        .output()?;
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    attach_dead_pipe(&mut command, libc::STDERR_FILENO);
+    let output = command.output()?;
     let outcome = (
         output.status.signal(),
         output.status.code(),
