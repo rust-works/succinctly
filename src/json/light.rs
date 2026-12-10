@@ -5989,6 +5989,29 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentValue for StandardJson<'a, W> {
             _ => None,
         }
     }
+
+    /// The container's node while the list still stands at its first child (or the container
+    /// was empty), through `whole_container_cursor` (#8332).
+    #[inline]
+    fn own_cursor(&self) -> Option<JsonCursor<'a, W>> {
+        match self {
+            StandardJson::Object(fields) => fields.whole_container_cursor(),
+            StandardJson::Array(elements) => elements.whole_container_cursor(),
+            _ => None,
+        }
+    }
+
+    /// A scalar: its copy is the value (#8332).
+    #[inline]
+    fn machine_reads_copy(&self) -> bool {
+        matches!(
+            self,
+            StandardJson::Null
+                | StandardJson::Bool(_)
+                | StandardJson::Number(_)
+                | StandardJson::String(_)
+        )
+    }
 }
 
 /// `DocumentValue::number_literal` of a number that is not an RFC 8259 spelling read off a

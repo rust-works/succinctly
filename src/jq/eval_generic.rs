@@ -12095,7 +12095,8 @@ fn control_to_stream_outcome(
 /// Evaluate an expression against a document value.
 ///
 /// This is the main entry point for generic evaluation. It uses jq semantics;
-/// use [`eval_using`] to select yq semantics.
+/// use [`eval_using`] to select yq semantics. A recursive program runs on the call machine
+/// (#8332), as [`eval_using`]'s `# Recursion` describes.
 pub fn eval<V: DocumentValue>(expr: &Expr, value: V) -> GenericResult<V> {
     eval_using::<JqSemantics, V>(expr, value)
 }
@@ -12135,15 +12136,32 @@ pub fn eval<V: DocumentValue>(expr: &Expr, value: V) -> GenericResult<V> {
 /// at the cost of #1504's interleave -- a divergence, where the bridge would
 /// instead give a wrong answer or an error. See
 /// [`crate::jq::walk::uses_cursor_metadata_builtins`].
+///
+/// # Recursion
+///
+/// In jq mode a program the call machine takes (a recursive `def`, ADR-0032) runs on it here
+/// since #8332, as through [`eval_with_cursor_using`], so a recursion past the shipped evaluators'
+/// native-stack floor answers as jq does instead of being refused. Where the value is a whole
+/// container of a document ([`DocumentValue::own_cursor`]), the machine reads the document through
+/// its index from that node, and an output is borrowed (`OneCursor`, `ManyCursor`) only where the
+/// machine hands back a node unchanged ([`crate::jq::eval`](fn@crate::jq::eval)'s `# Recursion`).
+/// The representation therefore moves both ways from the shipped route's:
+/// - a node that passed through a constructor (`[f] | .[0]`), and every output of a run that
+///   reaches a path form the machine runs itself or reads its input as a whole value, come back
+///   owned where they came back borrowed;
+/// - a node the recursion hands back unchanged (`g(1)` over a sub-node, `{}` or `[]`) and a node
+///   bound to a variable (`g(1) as $x | $x`) come back borrowed where they came back owned.
+///
+/// A JSON scalar runs on the machine over its materialized copy, which is the scalar
+/// ([`DocumentValue::machine_reads_copy`]), as [`crate::jq::eval_owned_with_file_index`] runs it,
+/// and every output is owned, as before. Every other value runs as before #8332, without the
+/// machine: a list advanced by `uncons` (it names no node and does not materialize), a scalar that
+/// does not decode, and a YAML value, whose copy follows YAML's scalar rules where the shipped route
+/// reads its text (`0x1F | length` is 4 there and 31 over the copy). So does a program that reads
+/// one of succinctly's extensions: over a value, `path` and `parent` must not see the document
+/// around it. Unlike [`eval_with_cursor_using`], this entry does not apply jq's parse-depth limit
+/// (#8330): it is handed a value, not a text. yq mode is unchanged.
 pub fn eval_using<S: EvalSemantics, V: DocumentValue>(expr: &Expr, value: V) -> GenericResult<V> {
-    if S::TAG == EvalTag::Jq {
-        // A value carries no cursor, so the call machine could only run over its materialized
-        // copy, answering owned values (and decode errors) where the shipped route answers the
-        // value's nodes: this entry declines the machine, as before #8315.
-        return super::path_mode::with_nodes_only(|| {
-            with_anchor_scope::<S, _>(expr, || eval_using_unscoped::<S, V>(expr, value))
-        });
-    }
     with_anchor_scope::<S, _>(expr, || eval_using_unscoped::<S, V>(expr, value))
 }
 
@@ -12152,18 +12170,90 @@ fn eval_using_unscoped<S: EvalSemantics, V: DocumentValue>(
     expr: &Expr,
     value: V,
 ) -> GenericResult<V> {
-    // #5223: as [`eval_with_cursor_unscoped`].
+    // #5223: as [`eval_with_cursor_unscoped`]. Since #8332 a program the call machine takes runs
+    // on it here too, over the node the value is where it is one ([`value_entry_run`]); one that
+    // reads a succinctly extension keeps the shipped route ([`route_over_value`]).
+    //
+    // [`route_over_value`]: super::path_mode::route_over_value
     if S::TAG == EvalTag::Jq {
         let _handed = super::path_mode::handed_scope();
         match super::path_mode::route_over_value(expr) {
             Route::Interpreter => {
-                let owned = owned_or_err!(to_owned_with_cursor::<_, S>(&value, None));
-                return path_mode_collect::<V>(expr, owned);
+                return value_entry_run::<S, V>(
+                    value,
+                    |cursor| machine_over_collect::<S, V::Cursor>(expr, cursor),
+                    |owned| path_mode_collect::<V>(expr, owned),
+                    |value| value_entry_without_machine::<S, V>(expr, value),
+                );
             }
             Route::Refused(e) => return GenericResult::Error(e),
-            Route::Shipped => {}
+            // As before #8332, under `with_nodes_only`, which a route that is the shipped one with
+            // the machine on is without it too (an extension, or a construct only it runs).
+            Route::Shipped => {
+                return super::path_mode::with_nodes_only(|| {
+                    eval_value_shipped::<S, V>(expr, value)
+                });
+            }
         }
     }
+    eval_value_shipped::<S, V>(expr, value)
+}
+
+/// The jq-mode value entry as it ran before #8332, for a value the call machine does not run
+/// over ([`value_entry_run`]'s last case): the route decided again with the machine declined
+/// (`with_nodes_only`), the path-mode interpreter over the value's copy or the shipped route, so
+/// that such a value answers as it did.
+fn value_entry_without_machine<S: EvalSemantics, V: DocumentValue>(
+    expr: &Expr,
+    value: V,
+) -> GenericResult<V> {
+    super::path_mode::with_nodes_only(|| match super::path_mode::route_over_value(expr) {
+        Route::Interpreter => {
+            let owned = owned_or_err!(to_owned_with_cursor::<_, S>(&value, None));
+            path_mode_collect::<V>(expr, owned)
+        }
+        Route::Refused(e) => GenericResult::Error(e),
+        Route::Shipped => eval_value_shipped::<S, V>(expr, value),
+    })
+}
+
+/// How the value entry ([`eval_using`]) and its [`crate::jq::Prepared`] twin run a program the
+/// router gives the path-mode interpreter, on the call machine or not (#8332):
+/// - over the node of the document the value is ([`DocumentValue::own_cursor`]), read through the
+///   document's index, as [`eval_with_cursor_using`] runs it, so that a node the run hands back
+///   unchanged comes back borrowed;
+/// - a value whose copy is the value ([`DocumentValue::machine_reads_copy`], a JSON scalar that
+///   decodes), which names no node, over that copy, as [`crate::jq::eval_owned_with_file_index`]
+///   runs it, every output owned;
+/// - every other value (a list advanced by `uncons`, which does not materialize, and a YAML value
+///   in jq mode, whose copy follows YAML's scalar rules where the shipped route reads its text)
+///   as before #8332, without the machine (`as_before`), so that it answers as it did.
+fn value_entry_run<S: EvalSemantics, V: DocumentValue>(
+    value: V,
+    over_node: impl FnOnce(V::Cursor) -> GenericResult<V>,
+    over_copy: impl FnOnce(OwnedValue) -> GenericResult<V>,
+    as_before: impl FnOnce(V) -> GenericResult<V>,
+) -> GenericResult<V> {
+    if let Some(cursor) = value.own_cursor() {
+        return over_node(cursor);
+    }
+    if !value.machine_reads_copy() {
+        return as_before(value);
+    }
+    match to_owned_with_cursor::<_, S>(&value, None) {
+        Ok(owned) => over_copy(owned),
+        // A scalar that does not decode (a lone surrogate escape) answers as before: the shipped
+        // route reads it only where a program decodes it.
+        Err(_) => as_before(value),
+    }
+}
+
+/// The value entry's shipped route ([`eval_using`]): the input-queue bridge (#1504), else the
+/// eager evaluator over the value.
+fn eval_value_shipped<S: EvalSemantics, V: DocumentValue>(
+    expr: &Expr,
+    value: V,
+) -> GenericResult<V> {
     if takes_input_queue_bridge(expr) {
         let owned = owned_or_err!(to_owned_with_cursor::<_, S>(&value, None));
         // #2642: the cursor is `None` here -- `Owned` demotes any `Snapshot`
@@ -12202,38 +12292,55 @@ fn path_mode_collect_prepared<V: DocumentValue>(
     }
 }
 
-/// [`eval_using`] for a [`crate::jq::Prepared`] handle (#8322): declines the call machine just as
-/// [`eval_using`] does (`with_nodes_only`), using the pre-decided non-machine fallback route.
+/// [`eval_using`] for a [`crate::jq::Prepared`] handle (#8322): the pre-decided route over a value
+/// ([`PreparedRoute::dispatch_over_value`](super::path_mode::PreparedRoute::dispatch_over_value)),
+/// run as [`eval_using`] runs the route it decides ([`value_entry_run`], #8332).
 pub(crate) fn eval_prepared_value_using<S: EvalSemantics, V: DocumentValue>(
     expr: &Expr,
     route: &super::path_mode::PreparedRoute,
     reads_var_in_path: bool,
     value: V,
 ) -> GenericResult<V> {
-    let run = || {
-        with_anchor_scope_known::<S, _>(reads_var_in_path, || {
-            if S::TAG == EvalTag::Jq {
-                match route.fallback() {
-                    Route::Interpreter => {
-                        let owned = owned_or_err!(to_owned_with_cursor::<_, S>(&value, None));
-                        return path_mode_collect_prepared::<V>(expr, None, owned);
-                    }
-                    Route::Refused(e) => return GenericResult::Error(e.clone()),
-                    Route::Shipped => {}
+    with_anchor_scope_known::<S, _>(reads_var_in_path, || {
+        if S::TAG == EvalTag::Jq {
+            let machine = match route.dispatch_over_value() {
+                super::path_mode::PreparedDispatch::Machine(code) => Some(code),
+                super::path_mode::PreparedDispatch::Interpreter => None,
+                super::path_mode::PreparedDispatch::Refused(e) => {
+                    return GenericResult::Error(e.clone());
                 }
-            }
-            if takes_input_queue_bridge(expr) {
-                let owned = owned_or_err!(to_owned_with_cursor::<_, S>(&value, None));
-                return eval_each_owned_collect::<S, V>(expr, &owned, false, Reentry::REBUILT);
-            }
-            eval_single::<S, V>(expr, value, false, None)
-        })
-    };
-    if S::TAG == EvalTag::Jq {
-        super::path_mode::with_nodes_only(run)
-    } else {
-        run()
-    }
+                super::path_mode::PreparedDispatch::Shipped => {
+                    return prepared_value_without_machine::<S, V>(expr, route, value);
+                }
+            };
+            return value_entry_run::<S, V>(
+                value,
+                |cursor| machine_over_collect_prepared::<S, V::Cursor>(expr, machine, cursor),
+                |owned| path_mode_collect_prepared::<V>(expr, machine, owned),
+                |value| prepared_value_without_machine::<S, V>(expr, route, value),
+            );
+        }
+        eval_value_shipped::<S, V>(expr, value)
+    })
+}
+
+/// [`value_entry_without_machine`] for a [`crate::jq::Prepared`] handle: its route without the
+/// machine ([`PreparedRoute::dispatch_fallback`](super::path_mode::PreparedRoute::dispatch_fallback)),
+/// under `with_nodes_only`, as the twin ran every program before #8332.
+fn prepared_value_without_machine<S: EvalSemantics, V: DocumentValue>(
+    expr: &Expr,
+    route: &super::path_mode::PreparedRoute,
+    value: V,
+) -> GenericResult<V> {
+    super::path_mode::with_nodes_only(|| match route.dispatch_fallback() {
+        super::path_mode::PreparedDispatch::Refused(e) => GenericResult::Error(e.clone()),
+        super::path_mode::PreparedDispatch::Shipped => eval_value_shipped::<S, V>(expr, value),
+        // `Interpreter`: the fallback is never the machine.
+        _ => {
+            let owned = owned_or_err!(to_owned_with_cursor::<_, S>(&value, None));
+            path_mode_collect_prepared::<V>(expr, None, owned)
+        }
+    })
 }
 
 /// Whether `expr` should be handed to `eval.rs`'s demand-driven evaluator
@@ -16200,23 +16307,18 @@ fn eval_comma_generic<S: EvalSemantics, V: DocumentValue>(
     }
 }
 
-/// [`eval_with_cursor_prechecked`] for a [`crate::jq::Prepared`] handle (#8322): uses the
-/// pre-decided `route` (or its non-machine fallback when `allow_machine` is `false`, as for
-/// `eval_lenient`) without re-walking `expr` or re-compiling the call machine.
+/// [`eval_with_cursor_prechecked`] for a [`crate::jq::Prepared`] handle (#8322): runs `dispatch`,
+/// decided from the handle's pre-decided route (`dispatch_document`, or for `eval_lenient`
+/// `dispatch_lenient` and `dispatch_fallback`, #8332), without re-walking `expr` or re-compiling
+/// the call machine. Consulted in jq mode only.
 pub(crate) fn eval_prepared_with_cursor_prechecked<S: EvalSemantics, C: DocumentCursor>(
     expr: &Expr,
-    route: &super::path_mode::PreparedRoute,
+    dispatch: super::path_mode::PreparedDispatch<'_>,
     reads_var_in_path: bool,
-    allow_machine: bool,
     cursor: C,
 ) -> GenericResult<C::Value> {
     with_anchor_scope_known::<S, _>(reads_var_in_path, || {
         if S::TAG == EvalTag::Jq {
-            let dispatch = if allow_machine {
-                route.dispatch_document()
-            } else {
-                route.dispatch_fallback()
-            };
             match dispatch {
                 super::path_mode::PreparedDispatch::Machine(code) => {
                     return machine_over_collect_prepared::<S, C>(expr, Some(code), cursor);

@@ -318,10 +318,11 @@ fn through_every_entry(program: &str, json: &[u8]) -> [Answer; 5] {
 /// borrowed, through every entry, with the machine on and off: the machine reads a document of
 /// any size through its index for a call that pins no route, and never switches to the
 /// materialized document, so a node it answers stays a node. `eval_lenient`, whose result can only
-/// borrow, lost every such output when the machine materialized the document; it now declines the
-/// machine, and answers as before. A program that reaches a path form the machine runs itself
-/// still materializes the document: there the other entries answer owned values on the machine
-/// (`eval`'s documented exception). Every answer is jq 1.7.1's.
+/// borrow, lost every such output when the machine materialized the document; since #8332 it runs
+/// the program again without the machine where the machine answers one owned, and answers as
+/// before. A program that reaches a path form the machine runs itself still materializes the
+/// document: there the other entries, the value entry included since #8332, answer owned values on
+/// the machine (`eval`'s documented exception). Every answer is jq 1.7.1's.
 /// `std` only: without thread-locals `eval_full` cannot tell the machine took the program, and
 /// `eval_lenient` cannot decline it (ADR-0032's #8315 amendment).
 #[cfg(feature = "std")]
@@ -375,8 +376,9 @@ fn a_recursive_program_answers_the_documents_nodes_through_every_entry_8315() {
             assert_eq!(out_on, &want, "{entry}, machine on: {program}");
             // On, an entry hands back borrowed whatever it handed back borrowed off (and may hand
             // back borrowed what the shipped route built anew: `eval_full`'s `f(2)`); but for the
-            // path-form program, which the machine answers owned through all but `eval_lenient`.
-            if borrowed_on || *entry == "eval_lenient" || *entry == "eval_generic::eval" {
+            // path-form program, which the machine answers owned through all but `eval_lenient`
+            // (the value entry runs on the machine too since #8332).
+            if borrowed_on || *entry == "eval_lenient" {
                 assert!(
                     !borrowed_off || *borrowed_on_entry,
                     "{entry}, borrowed off and owned on: {program}"
@@ -423,8 +425,8 @@ fn a_call_that_fails_keeps_nothing_8315() {
 /// The machine answers as the shipped route does where the shipped route reads the document
 /// lazily, through every entry: a document that holds a lone surrogate where the program does not
 /// read, and a run whose memo would have materialized the document's root after it registered
-/// more than 64 subtrees. The value entry, which has no cursor to read through, declines the
-/// machine. Outputs and errors are the shipped route's, and a node it answers borrowed comes back
+/// more than 64 subtrees. The value entry reads through the node its value is since #8332.
+/// Outputs and errors are the shipped route's, and a node it answers borrowed comes back
 /// borrowed. A document nested past the materializer's 256 is
 /// [`the_machine_reads_a_deep_document_lazily_through_the_prechecked_entries_8315`]'s.
 #[cfg(feature = "std")]
@@ -503,13 +505,13 @@ fn the_machine_reads_a_deep_document_lazily_through_the_prechecked_entries_8315(
     }
 }
 
-/// `eval_lenient` declines the machine for every program, one the router sends to the
+/// `eval_lenient` runs a program the machine takes on it since #8332, one the router sends to the
 /// interpreter for a dynamic path included: on a thread with a stack budget, a recursion 100,000
-/// deep that the shipped route refuses is refused there too, and `eval_lenient` answers nothing
-/// with the machine on as with it off.
+/// deep that the shipped route refuses answers jq's `true` with the machine on, and nothing (the
+/// refusal) with it off, as it answered with the machine on from #8315 to #8332.
 #[cfg(feature = "std")]
 #[test]
-fn eval_lenient_declines_the_machine_for_every_program_8315() {
+fn eval_lenient_runs_a_deep_recursion_on_the_machine_8332() {
     let _switch = switch();
     const STACK: usize = 64 * 1024 * 1024;
     let answers = std::thread::Builder::new()
@@ -533,7 +535,7 @@ fn eval_lenient_declines_the_machine_for_every_program_8315() {
         .expect("spawns")
         .join()
         .expect("answers");
-    assert_eq!(answers, [0, 0]);
+    assert_eq!(answers, [0, 1]);
 }
 
 /// The machine's events while [`GIVEN_BACK`]'s test observes them: how many documents it gave back.
@@ -552,8 +554,9 @@ fn note_given_back(event: succinctly::jq::path_mode::CallMachineEvent) {
 /// machine off, the shipped route, which is the reference for succinctly's own builtins (ADR-0018
 /// rule 5). The expected answers were captured from `succinctly jq` with `SUCCINCTLY_CALL_MACHINE=0`
 /// (`tests/jq_cli/i8314.rs`). Two programs the machine gives back to the shipped route over an
-/// unpinned run are given back (the observer counts them), and `eval_lenient` and the value entry,
-/// which decline the machine for every program, answer as with it off.
+/// unpinned run are given back (the observer counts them), `eval_lenient` among them since #8332,
+/// and the value entry, which keeps the shipped route for an extension program, answers as with it
+/// off.
 #[cfg(feature = "std")]
 #[test]
 fn an_extension_program_answers_as_the_shipped_route_through_every_entry_8315() {
@@ -654,13 +657,39 @@ fn extension_rows() {
                     assert_eq!(off.0.join("\n"), *stub, "{entry} off: {program}");
                     assert_eq!(on.0.join("\n"), *want, "{entry} on: {program}");
                 }
+                // #8332: `eval_lenient` runs the machine first, which can answer borrowed an
+                // extension's value the shipped route answers owned (`key`'s string), and so keep
+                // what the shipped route's answer lost: then it is `eval`'s whole answer.
+                _ if *entry == "eval_lenient" && on.0 != off.0 => {
+                    assert!(off.0.is_empty(), "{entry} off: {program}");
+                    assert_eq!(on.0.join("\n"), *want, "{entry} on: {program}");
+                    LENIENT_KEPT.with(|kept| kept.borrow_mut().push(program.clone()));
+                }
                 _ => assert_eq!(on.0, off.0, "{entry}: {program}"),
             }
         }
-        // `eval`, `eval_with_cursor` and `eval_full` each give the document back once.
-        assert_eq!(back, if *given_back { 3 } else { 0 }, "{program}");
+        // `eval`, `eval_with_cursor`, `eval_full` and `eval_lenient` each give the document back
+        // once (#8332: `eval_lenient`'s second run, on the route without the machine, gives back
+        // nothing).
+        assert_eq!(back, if *given_back { 4 } else { 0 }, "{program}");
     }
     succinctly::jq::path_mode::observe_call_machine(None);
+    let kept = LENIENT_KEPT.with(std::cell::RefCell::take);
+    assert_eq!(
+        kept,
+        KEPT_BY_LENIENT.map(|tail| format!("{r}{tail}")),
+        "{kept:#?}"
+    );
+}
+
+/// The rows of [`extension_rows`] whose answer `eval_lenient` keeps with the machine on and lost
+/// with it off (#8332), after the `def r(n)` they start with.
+#[cfg(feature = "std")]
+const KEPT_BY_LENIENT: [&str; 1] = [".a.b | r(2) | key"];
+
+#[cfg(feature = "std")]
+std::thread_local! {
+    static LENIENT_KEPT: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// An extension read at the base of a recursion 100,000 deep answers on the machine through the

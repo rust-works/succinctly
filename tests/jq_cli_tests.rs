@@ -662,8 +662,8 @@ fn run_jq_full(args: &[&str], input: Option<&str>) -> Result<(String, String, i3
 /// how they refuse, for a program with a recursive `def` that the call machine takes by default.
 ///
 /// The shipped evaluators still run such a program in yq mode, through the library's
-/// `jq::set_call_machine(false)`, `eval_lenient` and value entry, and where the machine declines or
-/// gives back a program that reads one of succinctly's extensions (ADR-0032). `succinctly jq`
+/// `jq::set_call_machine(false)` and `eval_lenient`'s second run (#8332), and where the machine
+/// declines or gives back a program that reads one of succinctly's extensions (ADR-0032). `succinctly jq`
 /// turned the machine off for `SUCCINCTLY_CALL_MACHINE=0` until #7977 step 11 retired that switch
 /// in jq mode, so these pins run the shipped evaluators through the library instead: this test
 /// binary runs itself again as a child process ([`shipped_evaluator_child`]), which turns the

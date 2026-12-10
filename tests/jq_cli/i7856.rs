@@ -95,8 +95,8 @@ fn the_issues_neighbours_still_answer_7856() -> Result<()> {
 }
 
 /// The issue's program on the shipped evaluators (`run_jq_shipped`, the machine off), which still
-/// run it in yq mode, through the library's `set_call_machine(false)`, `eval_lenient` and value
-/// entry, and for an extension program the machine declines or gives back: #7856's output check,
+/// run it in yq mode, through the library's `set_call_machine(false)` and `eval_lenient`'s second
+/// run (#8332), and for an extension program the machine declines or gives back: #7856's output check,
 /// kept by #7977 step 11, refuses the climb at some depth, and every depth short of it answers
 /// jq's `2`; no run ends on a signal (`run_jq_shipped` answers -1 for one).
 #[test]

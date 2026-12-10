@@ -2737,6 +2737,13 @@ impl Compiled {
         self.code.extensions
     }
 
+    /// Whether the program reaches a builtin with an effect a second run would repeat
+    /// ([`Code::effects`]: `input`, `debug`, `stderr`, `halt`, ...): `eval_lenient`, which can run
+    /// a program again on the shipped route, keeps such a program there from the start (#8332).
+    pub(super) fn effects(&self) -> bool {
+        self.code.effects
+    }
+
     /// Whether the program can run over a document read through its index ([`run_over`], #7977
     /// step 9): whether it reaches no path form the machine runs ([`Code::paths`]). A path form can
     /// ask a value's identity (`jv_identical`), which a node read twice, or a node and the value

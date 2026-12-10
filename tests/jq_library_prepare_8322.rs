@@ -13,13 +13,11 @@ use succinctly::jq::eval_generic::{
     eval_each_with_cursor_using, eval_with_cursor_prechecked, eval_with_cursor_using, GenericResult,
 };
 use succinctly::jq::{
-    eval, eval_owned_with_file_index, parse, parse_plain, prepare, set_call_machine,
+    eval, eval_lenient, eval_owned_with_file_index, parse, parse_plain, prepare, set_call_machine,
     substitute_named_args, Control, JqSemantics, OwnedValue, QueryResult,
 };
 #[cfg(feature = "std")]
-use succinctly::jq::{
-    eval_full, eval_full_prechecked, eval_lenient, parse_with_mode, ParserMode, YqSemantics,
-};
+use succinctly::jq::{eval_full, eval_full_prechecked, parse_with_mode, ParserMode, YqSemantics};
 use succinctly::json::{JsonIndex, StandardJson};
 
 static SWITCH: Mutex<()> = Mutex::new(());
@@ -324,27 +322,19 @@ fn prepared_parity_rows() {
             "eval_full (no_std): {program}"
         );
 
-        // 5. eval_lenient
-        // Under `no_std`, free `eval_lenient` lacks the `with_nodes_only` thread-local;
-        // `Prepared::eval_lenient` declines the call machine via its per-handle fallback route.
+        // 5. eval_lenient: since #8332 the free entry decides a route for the call and runs it as
+        // the handle does, under `no_std` too.
         let prep_lenient: Vec<String> = prepared
             .eval_lenient::<Vec<u64>, JqSemantics>(doc_index.root(doc_json))
             .iter()
             .map(|v| owned(v).to_json())
             .collect();
-        #[cfg(feature = "std")]
-        {
-            let free_lenient: Vec<String> =
-                eval_lenient::<Vec<u64>, JqSemantics>(&expr, doc_index.root(doc_json))
-                    .iter()
-                    .map(|v| owned(v).to_json())
-                    .collect();
-            assert_eq!(prep_lenient, free_lenient, "eval_lenient: {program}");
-        }
-        #[cfg(not(feature = "std"))]
-        {
-            let _ = prep_lenient;
-        }
+        let free_lenient: Vec<String> =
+            eval_lenient::<Vec<u64>, JqSemantics>(&expr, doc_index.root(doc_json))
+                .iter()
+                .map(|v| owned(v).to_json())
+                .collect();
+        assert_eq!(prep_lenient, free_lenient, "eval_lenient: {program}");
 
         // 6. eval_owned_with_file_index
         assert_eq!(
@@ -668,10 +658,11 @@ fn prepared_enforces_parse_depth_and_supports_prechecked_8322() {
 }
 
 /// #8315: a `Prepared` handle respects the thread's registered stack budget (`with_stack_budget`),
-/// and `Prepared::eval_lenient` declines the call machine even for dynamic-path programs.
+/// and (#8332) `Prepared::eval_lenient` runs a program the machine takes on it, a dynamic-path
+/// program included: a recursion 100,000 deep answers jq's `true`.
 #[cfg(feature = "std")]
 #[test]
-fn prepared_respects_stack_budget_and_eval_lenient_decline_8322() {
+fn prepared_respects_stack_budget_and_eval_lenient_takes_the_machine_8322() {
     let _switch = switch();
     let _guard = MachineGuard;
     set_call_machine(true);
@@ -708,7 +699,7 @@ fn prepared_respects_stack_budget_and_eval_lenient_decline_8322() {
         message.ends_with("exceeded maximum recursion depth"),
         "{message}"
     );
-    assert_eq!(lenient_count, 0);
+    assert_eq!(lenient_count, 1);
 }
 
 /// `set_call_machine(false)` interaction:
