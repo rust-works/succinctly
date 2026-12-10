@@ -43,6 +43,12 @@ fn a_collection_item_keeps_its_comments_as_its_own_result_8498() -> Result<()> {
             "- 1\n- # dash\n  k: 1\n# between\n- # dash2\n  j: 2\n",
             "# between\n# dash2\nj: 2\n",
         ),
+        // A block item's anchor line goes above them both.
+        (
+            ".[1]",
+            "- 1\n# h\n- # d\n  &y\n  k: 1\n",
+            "&y\n# h\n# d\nk: 1\n",
+        ),
     ] {
         assert_yq(filter, input, &[], expected)?;
     }

@@ -1599,16 +1599,16 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                 self_.write_head_comments_at(out, "", self_.bp_pos)?;
             }
         } else if is_collection_root {
-            if let Some((wrapper_bp, item_bp)) = item {
-                self_.write_item_head_comments_at(out, "", wrapper_bp, item_bp)?;
-            }
             // #4256: a container that is a bare-dash item's value prints the comment after its
             // dash as a head line (`.a[1]` on `- # own` / `  c: 2` is `# own` / `c: 2` in yq);
             // a scalar item's comment is dropped, as yq drops it.
             dash_comment = self_.dash_wrapper_comment();
-            // yq puts a block container's anchor/tag line *above* that comment, and a flow
-            // container's comment above its `&x [..]` line.
+            // yq puts a block container's anchor/tag line *above* those comments, and a flow
+            // container's comments above its `&x [..]` line.
             if !self_.anchor_or_tag_on_own_line() {
+                if let Some((wrapper_bp, item_bp)) = item {
+                    self_.write_item_head_comments_at(out, "", wrapper_bp, item_bp)?;
+                }
                 if let Some(comment) = dash_comment.take() {
                     out.write_str(&comment)?;
                     out.write_char('\n')?;
@@ -1628,6 +1628,11 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         // this on the pre-resolution cursor is always a no-op when `self_`
         // is an alias, exactly as needed.
         self_.write_leading_anchor(out)?;
+        if let Some((wrapper_bp, item_bp)) = item {
+            if self_.anchor_or_tag_on_own_line() {
+                self_.write_item_head_comments_at(out, "", wrapper_bp, item_bp)?;
+            }
+        }
         if let Some(comment) = dash_comment {
             out.write_str(&comment)?;
             out.write_char('\n')?;

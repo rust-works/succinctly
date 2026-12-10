@@ -58,13 +58,13 @@ fn iterating_a_slice_prints_each_element_node_as_yq_does_8444() -> Result<()> {
 /// `&one`, and `succinctly yq` never writes an alias it could not read back (rule 4(a) in
 /// `docs/compliance/yq/limitations.md`). A merge of an anchor outside the element is written
 /// resolved, where yq prints `!!merge <<: *b` (#8492). The elements print as `.a | .[]` prints
-/// them, which drops a mapping element's head comment (`# head of 1`) that yq keeps (#8498), and
-/// an anchor on a scalar element (`&e6`). Everything else in the rows is yq's output.
+/// them, with a mapping element's head comment (`# head of 1`, #8498), which drops an anchor on a
+/// scalar element (`&e6`). Everything else in the rows is yq's output.
 #[test]
 fn an_alias_element_of_an_iterated_slice_prints_its_value_8444() -> Result<()> {
     for (doc, filter, out) in [
-        (RICH, ".a[1:] | .[]", "id: &one 1 # c1\nb: 'x1'\n{id: 2, b: x2} # c2\n1\n[5, 6] # c4\n7\nliteral\nblock\n\nquoted\n"),
-        (RICH, ".a[1:3] | .[]", "id: &one 1 # c1\nb: 'x1'\n{id: 2, b: x2} # c2\n"),
+        (RICH, ".a[1:] | .[]", "# head of 1\nid: &one 1 # c1\nb: 'x1'\n{id: 2, b: x2} # c2\n1\n[5, 6] # c4\n7\nliteral\nblock\n\nquoted\n"),
+        (RICH, ".a[1:3] | .[]", "# head of 1\nid: &one 1 # c1\nb: 'x1'\n{id: 2, b: x2} # c2\n"),
         (ANCHORS, ".a[1:] | .[]", "{x: 1, y: 2}\nx: 1\ny: 2\nz: 3\n{p: 0}\n&e4 [1, 2]\n[1, 2]\nscalar\nscalar\n"),
     ] {
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
