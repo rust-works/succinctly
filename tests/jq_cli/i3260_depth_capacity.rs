@@ -63,8 +63,8 @@
 //! library, where it ran `succinctly jq` with `SUCCINCTLY_CALL_MACHINE=0` before). Since #7977's
 //! step 6 the machine takes these shapes by default and keeps their calls off the native stack, so
 //! it has no such depth; the shipped evaluators' frames still bound yq mode, the library's
-//! `set_call_machine(false)`, `eval_lenient` and value entry, and the jq programs the machine
-//! declines or gives back.
+//! `set_call_machine(false)` and `eval_lenient`'s second run (#8332), and the jq programs the
+//! machine declines or gives back.
 //!
 //! A raised floor is fine when a change shrinks a frame for good. A lowered one needs the
 //! capacities re-measured on every build kind in the table, and the reason in the commit.

@@ -1550,6 +1550,10 @@ struct Vm<'c, 'e, V: MValue = OwnedValue> {
     /// ([`compile::Code::keeps_nodes`], yq mode), to give the document back to the shipped route
     /// ([`Vm::node_owned`]).
     restart: Cell<bool>,
+    /// Whether the run copied a node of its document into a value that can reach an output
+    /// ([`Vm::node_owned`] other than to read the node, [`super::note_copied`], #8332): handed to
+    /// the thread when the run ends ([`run_over`]).
+    copied: Cell<bool>,
     /// The elements' address and the length of the array charged last, so that one array a fork
     /// point keeps on the data stack and a collector takes again and again is charged once.
     last_charged: (usize, usize),
@@ -1583,6 +1587,14 @@ struct Vm<'c, 'e, V: MValue = OwnedValue> {
     /// differential test that doing so changes no answer.
     #[cfg(test)]
     skips: bool,
+}
+
+/// Whether `v` is a number, of whichever representation.
+fn is_number(v: &OwnedValue) -> bool {
+    matches!(
+        v,
+        OwnedValue::Int(_) | OwnedValue::Float(_) | OwnedValue::NumberLiteral(..)
+    )
 }
 
 /// Make room for one more element in `v` by doubling its charged capacity `cap`, or say it
@@ -2737,6 +2749,13 @@ impl Compiled {
         self.code.extensions
     }
 
+    /// Whether the program reaches a builtin with an effect a second run would repeat
+    /// ([`Code::effects`]: `input`, `debug`, `stderr`, `halt`, ...): `eval_lenient`, which can run
+    /// a program again on the shipped route, keeps such a program there from the start (#8332).
+    pub(super) fn effects(&self) -> bool {
+        self.code.effects
+    }
+
     /// Whether the program can run over a document read through its index ([`run_over`], #7977
     /// step 9): whether it reaches no path form the machine runs ([`Code::paths`]). A path form can
     /// ask a value's identity (`jv_identical`), which a node read twice, or a node and the value
@@ -2829,6 +2848,9 @@ pub(super) fn run_over<'e>(
     let mut vm = Vm::with_spare(it, &program.code, limits, spare, Some(doc));
     let result = vm.exec(DocVal::Node(doc.root()), on_value);
     *restart = vm.restart.get();
+    if vm.copied.get() {
+        super::note_copied();
+    }
     program.doc_spare.set(vm.into_spare());
     result
 }
@@ -2919,6 +2941,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             charges: Vec::new(),
             emitted: false,
             restart: Cell::new(false),
+            copied: Cell::new(false),
             last_charged: (0, 0),
             last_sample: (0, 0),
             walk: WalkCharge::default(),
@@ -3387,7 +3410,26 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         };
         // Its identities are not promoted: a run over a document runs no path form, the one reader
         // of them, and promoting them would write, and so copy, the shared value.
+        self.copied.set(true);
         doc.owned(node).map_err(|e| self.doc_raise(e))
+    }
+
+    /// [`Self::promote`] of a value the caller only reads (#8332): a comparison's operand, or an
+    /// operand of arithmetic whose answer is a new number. Its node is not noted as copied
+    /// ([`Self::copied`]), as nothing of it reaches an output.
+    #[inline]
+    fn promote_read(&self, v: V) -> Result<OwnedValue, Raise> {
+        let was = self.copied.get();
+        let owned = self.promote(v);
+        self.copied.set(was);
+        owned
+    }
+
+    /// [`Self::pop_owned`] of a value the caller only reads ([`Self::promote_read`]).
+    #[inline]
+    fn pop_read(&mut self) -> Result<OwnedValue, Raise> {
+        let v = self.data.pop();
+        self.promote_read(v)
     }
 
     /// The raise of `e`, an error a read of the document raised (#8314): in a program that reads
@@ -3429,7 +3471,13 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         match self.doc {
             // A scalar decoded, not promoted: a jump keeps nothing of what it tests (#8288).
             Some(doc) if !doc.whole() => doc.truthy(node).map_err(|e| self.doc_raise(e)),
-            _ => Ok(truthy(&self.node_owned(node)?)),
+            _ => {
+                let was = self.copied.get();
+                let owned = self.node_owned(node);
+                // Read for its truthiness only ([`Self::promote_read`]).
+                self.copied.set(was);
+                Ok(truthy(&owned?))
+            }
         }
     }
 
@@ -4424,8 +4472,13 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
     #[inline(never)]
     fn step_bin_slow(&mut self, op: ArithOp, left: V) -> Result<(), Raise> {
         let code = self.code;
+        let was = self.copied.get();
         let left = self.promote(left)?;
         let right = self.pop_owned()?;
+        if is_number(&left) && is_number(&right) {
+            // Their answer is a new number ([`Self::promote_read`]).
+            self.copied.set(was);
+        }
         let val = if code.mode == EvalTag::Jq && op == ArithOp::Add && !code.identities {
             match (left, right) {
                 (OwnedValue::String(mut lhs), OwnedValue::String(rhs)) => {
@@ -4541,16 +4594,21 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
 
     #[inline(never)]
     fn step_cmp_slow(&mut self, op: CompareOp, l: V) -> Result<(), Raise> {
-        let l = self.promote(l)?;
-        let r = self.pop_owned()?;
+        let l = self.promote_read(l)?;
+        let r = self.pop_read()?;
         self.push_owned(OwnedValue::Bool(compare_in(self.code.mode, op, &l, &r)))
     }
 
     #[inline(never)]
     fn step_bin_k_slow(&mut self, op: ArithOp, k: u32) -> Result<(), Raise> {
         let code = self.code;
+        let was = self.copied.get();
         let l = self.pop_owned()?;
         let r = &code.consts[k as usize];
+        if is_number(&l) && is_number(r) {
+            // Their answer is a new number ([`Self::promote_read`]).
+            self.copied.set(was);
+        }
         let v = if code.mode == EvalTag::Jq && adds_owned(op, &l) {
             add_owned(l, r)
         } else {
@@ -4564,7 +4622,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
     #[inline(never)]
     fn step_cmp_k_slow(&mut self, op: CompareOp, k: u32) -> Result<(), Raise> {
         let code = self.code;
-        let l = self.pop_owned()?;
+        let l = self.pop_read()?;
         let r = &code.consts[k as usize];
         self.push_owned(OwnedValue::Bool(compare_in(code.mode, op, &l, r)))
     }
@@ -5288,8 +5346,22 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             self.restart.set(true);
             return Err(Raise::Stop);
         }
+        self.note_built(&out);
         let end = end.map(|end| self.doc_control(end));
         self.answer(V::from_docs(out), end, pc)
+    }
+
+    /// Note a container a leaf built over a node as a copy of the node's ([`Self::copied`], #8332):
+    /// it may hold the node's members, which the run can hand on from it as owned values.
+    fn note_built(&self, out: &[DocVal]) {
+        if out.iter().any(|v| {
+            matches!(
+                v,
+                DocVal::Owned(OwnedValue::Array(_) | OwnedValue::Object(_))
+            )
+        }) {
+            self.copied.set(true);
+        }
     }
 
     /// A leaf that reads one of succinctly's extensions ([`compile::LeafCode::ext`], #8314): the
@@ -5341,6 +5413,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             doc.eval(body, node, &mut out)
         };
         self.check_clock()?;
+        self.note_built(&out);
         let end = end.map(|end| self.doc_control(end));
         self.answer(V::from_docs(out), end, pc)
     }

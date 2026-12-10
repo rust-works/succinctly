@@ -52,9 +52,15 @@ use super::value::OwnedValue;
 ///   the non-machine route. If the machine was already off when [`prepare`] was called, the
 ///   handle stays on the non-machine route (call [`prepare`] again after re-enabling the machine
 ///   to compile for it).
-/// - **Declining entries (#8315):** [`Prepared::eval_lenient`] and
-///   [`Prepared::eval_value`] / [`Prepared::eval_value_using`] decline the call machine just like
-///   [`crate::jq::eval_lenient`] and [`crate::jq::eval_generic::eval`].
+/// - **Lenient and value entries (#8332):** [`Prepared::eval_lenient`] and
+///   [`Prepared::eval_value`] / [`Prepared::eval_value_using`] take the call machine as
+///   [`crate::jq::eval_lenient`] and [`crate::jq::eval_generic::eval`] do: lenient runs a program
+///   again without the machine where the machine answered an owned value its result cannot carry
+///   after copying a node of the document into a value, and from the start for a program with an
+///   effect; the value entry runs the machine over the
+///   node its value is, or over the copy of a JSON scalar, and runs every other value (a list
+///   advanced by `uncons`, a YAML value) and a program that reads one of succinctly's extensions as
+///   before, without the machine. In yq mode neither consults the machine.
 /// - **Per-call label numbering (#8320):** each evaluation starts its label counter (`{"__jq": 0}`)
 ///   at zero; repeated calls on the same handle never leak label numbers across calls.
 ///
@@ -134,14 +140,20 @@ impl<'expr> Prepared<'expr> {
         &self,
         cursor: JsonCursor<'doc, W>,
     ) -> QueryResult<'doc, W> {
-        eval_prepared_document::<W, S>(self.expr, &self.route, self.reads_var_in_path, true, cursor)
+        eval_prepared_document::<W, S>(
+            self.expr,
+            self.route.dispatch_document(),
+            self.reads_var_in_path,
+            cursor,
+        )
     }
 
     /// Evaluate this prepared program leniently against a JSON `cursor`, returning only borrowed
     /// document values (plus `null` and booleans).
     ///
-    /// Matches [`crate::jq::eval_lenient`], declining the call machine so document nodes never
-    /// become owned values.
+    /// Matches [`crate::jq::eval_lenient`]: the call machine first, and the route without it where
+    /// the machine answered an owned value other than `null` or a boolean after copying a node of
+    /// the document (#8332).
     pub fn eval_lenient<'doc, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         &self,
         cursor: JsonCursor<'doc, W>,
@@ -208,9 +220,8 @@ impl<'expr> Prepared<'expr> {
     ) -> GenericResult<C::Value> {
         eval_prepared_with_cursor_prechecked::<S, C>(
             self.expr,
-            &self.route,
+            self.route.dispatch_document(),
             self.reads_var_in_path,
-            true,
             cursor,
         )
     }
@@ -261,15 +272,15 @@ impl<'expr> Prepared<'expr> {
     /// Evaluate this prepared program against any [`DocumentValue`] (without a cursor) using jq
     /// semantics.
     ///
-    /// Matches [`crate::jq::eval_generic::eval`], declining the call machine because a bare value
-    /// has no document index to read through.
+    /// Matches [`crate::jq::eval_generic::eval`]: the call machine over the node the value is, or
+    /// over the copy of a JSON scalar (#8332).
     pub fn eval_value<V: DocumentValue>(&self, value: V) -> GenericResult<V> {
         self.eval_value_using::<JqSemantics, V>(value)
     }
 
     /// Evaluate this prepared program against any [`DocumentValue`] with explicit semantics `S`.
     ///
-    /// Matches [`crate::jq::eval_generic::eval_using`], declining the call machine in jq mode.
+    /// Matches [`crate::jq::eval_generic::eval_using`].
     pub fn eval_value_using<S: EvalSemantics, V: DocumentValue>(
         &self,
         value: V,

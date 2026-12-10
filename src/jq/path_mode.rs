@@ -1719,9 +1719,9 @@ fn holds_extension(program: &Expr) -> bool {
 /// Holds both:
 /// - `machine`: the call machine's compiled code when the machine was on at prepare time and took
 ///   the program;
-/// - `fallback`: the route without the call machine, used by entries that decline the machine
-///   (`eval_lenient`, `eval_value`) and whenever [`set_call_machine`] is turned off after
-///   preparing.
+/// - `fallback`: the route without the call machine, used whenever [`set_call_machine`] is turned
+///   off after preparing, and by `eval_lenient` for a program with an effect or a second run
+///   (#8332).
 #[derive(Clone)]
 pub(crate) struct PreparedRoute {
     machine: Option<Rc<vm::Compiled>>,
@@ -1733,6 +1733,7 @@ pub(crate) struct PreparedRoute {
 pub(crate) struct PreparedMachine<'a>(&'a Rc<vm::Compiled>);
 
 /// How a prepared jq-mode evaluation dispatches a program ([`PreparedRoute`]).
+#[derive(Clone, Copy)]
 pub(crate) enum PreparedDispatch<'a> {
     /// Run on the call machine with pre-compiled code.
     Machine(PreparedMachine<'a>),
@@ -1779,8 +1780,21 @@ impl PreparedRoute {
         self.dispatch_fallback()
     }
 
-    /// How an entry that declines the call machine (`eval_lenient`, `eval_value`) runs this
-    /// prepared program.
+    /// How `eval_lenient` runs this prepared program first (#8332): on the call machine where it
+    /// took the program, as [`Self::dispatch_document`], unless a run of it has an effect a second
+    /// run would repeat (`vm::Compiled::effects`): `eval_lenient` runs a program again on
+    /// [`Self::dispatch_fallback`] where the machine answered an owned value its result cannot
+    /// carry, so such a program takes that route from the start.
+    #[inline]
+    pub(crate) fn dispatch_lenient(&self) -> PreparedDispatch<'_> {
+        match self.active_machine() {
+            Some(code) if !code.effects() => PreparedDispatch::Machine(PreparedMachine(code)),
+            _ => self.dispatch_fallback(),
+        }
+    }
+
+    /// The route without the call machine: a prepared program after [`set_call_machine`] turned
+    /// it off, and `eval_lenient`'s second run (#8332).
     #[inline]
     pub(crate) fn dispatch_fallback(&self) -> PreparedDispatch<'_> {
         match &self.fallback {
@@ -1788,12 +1802,6 @@ impl PreparedRoute {
             Route::Shipped => PreparedDispatch::Shipped,
             Route::Refused(e) => PreparedDispatch::Refused(e),
         }
-    }
-
-    /// The route without the call machine.
-    #[inline]
-    pub(crate) fn fallback(&self) -> &Route {
-        &self.fallback
     }
 
     /// Short description of the prepared route for [`core::fmt::Debug`].
@@ -1919,9 +1927,8 @@ fn route_walked(
     // ([`run_program_over`]), and on the shipped route where an entry hands it a value
     // ([`route_over_value`]).
     if vm::switched_on() {
-        // An entry whose result cannot hold an owned value (`eval_lenient`), or that has a value
-        // rather than a document (the value entry), declines the machine, whose run can answer
-        // the document's nodes as owned values (#8315): without compiling the program.
+        // `eval_lenient`'s second run, after the machine answered a value its result cannot hold,
+        // declines the machine (#8315, #8332): without compiling the program.
         if unpinned && nodes_only() {
             vm::note(CallMachineEvent::Declined);
         } else {
@@ -2158,12 +2165,14 @@ fn nodes_only() -> bool {
     }
 }
 
-/// Run `f` with the call machine declining every program on this thread (#8315), for an entry whose
-/// result can only borrow from the document (`eval_lenient`) or that has a value rather than a
-/// document to read (`eval_generic::eval`). A run of the machine can answer a node of the document
-/// as an owned value (one through a constructor or a variable, every output of a run that reaches
-/// a path form the machine runs itself or reads its input as a whole value), and such an entry
-/// would lose it; the shipped route answers it borrowed.
+/// Run `f` with the call machine declining every program on this thread (#8315): since #8332 only
+/// `eval_lenient`'s run on the route without the machine, whose result can only borrow from the
+/// document. A run of the machine can answer a node of the document as an owned value (one through
+/// a constructor or a variable, every output of a run that reaches a path form the machine runs
+/// itself or reads its input as a whole value), which that result would lose, where the shipped
+/// route answers it borrowed; the run also keeps the machine from a part of a shipped run that the
+/// re-index bridge would hand it ([`shared_value_code`]), as every `eval_lenient` run did from
+/// #8315 to #8332.
 pub(crate) fn with_nodes_only<R>(f: impl FnOnce() -> R) -> R {
     #[cfg(feature = "std")]
     {
@@ -2178,6 +2187,52 @@ pub(crate) fn with_nodes_only<R>(f: impl FnOnce() -> R) -> R {
     }
     #[cfg(not(feature = "std"))]
     f()
+}
+
+#[cfg(feature = "std")]
+std::thread_local! {
+    /// Whether a run of the call machine on this thread copied a node of its document into a value
+    /// that can reach an output, since [`copies_nodes`] last cleared it ([`note_copied`]).
+    static COPIED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Note that a run of the call machine over a document copied one of its nodes into a value that
+/// can reach an output (#8332): it promoted the node to an owned value other than to read it (a
+/// comparison, truthiness, arithmetic on two numbers), it materialized the document, a leaf answered
+/// a borrowed value or a container it built as an owned one, or a result mixed nodes with owned
+/// values and so holds the nodes as owned. Where none of these happened, every output the run
+/// answered owned is one the shipped route answers owned too.
+#[inline]
+pub(crate) fn note_copied() {
+    #[cfg(feature = "std")]
+    COPIED.with(|c| c.set(true));
+}
+
+/// Run `f`, and say whether a run of the call machine inside it copied a node of its document into
+/// a value that can reach an output ([`note_copied`], #8332): `eval_lenient` runs a program again
+/// without the machine only where one did. Without `std` there is no thread to note it on, and the
+/// answer is always `true`, so every such program is run again, as it was before the flag.
+pub(crate) fn copies_nodes<R>(f: impl FnOnce() -> R) -> (R, bool) {
+    #[cfg(feature = "std")]
+    {
+        // An enclosing call's note survives this one's, which starts clear, also when `f` unwinds.
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let outer = self.0;
+                COPIED.with(|c| c.set(outer || c.get()));
+            }
+        }
+        let restore = Restore(COPIED.with(|c| c.replace(false)));
+        let result = f();
+        let copied = COPIED.with(Cell::get);
+        drop(restore);
+        (result, copied)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        (f(), true)
+    }
 }
 
 /// Empty [`JUST_DECIDED`] if it holds code, as every unpinned [`route`] does first.
@@ -2385,6 +2440,9 @@ pub enum CallMachineEvent {
     /// its parts (#7946): once at 256 KiB with a capped walk, and again at 16 MiB for a value the
     /// capped walk could not settle.
     BridgeAsked,
+    /// `eval_lenient` runs a program again without the machine, the machine's run having answered
+    /// an owned value its result cannot carry after copying a node of the document (#8332).
+    LenientRerun,
 }
 
 /// While the call machine is on, have `observer` told of each routing decision and each
@@ -3517,6 +3575,11 @@ pub(crate) fn note_switched() {
     vm::note(CallMachineEvent::Switched);
 }
 
+/// Note `eval_lenient`'s second run ([`CallMachineEvent::LenientRerun`]).
+pub(crate) fn note_lenient_rerun() {
+    vm::note(CallMachineEvent::LenientRerun);
+}
+
 /// The reads a run over a document of `nodes` nodes makes through its index before it
 /// materializes the root ([`READ_PERMILLE`]).
 ///
@@ -3747,7 +3810,9 @@ fn run_program_over_with(
             return control;
         }
         // The run read past its share of the document before its first output, with no effect:
-        // it is run again over the document it materialized, as the materializing machine runs.
+        // it is run again over the document it materialized, as the materializing machine runs,
+        // every node it answers then answered owned.
+        note_copied();
         let input = match doc.take_root() {
             Ok(input) => input,
             // patchcov: coverage tolerate-line reason="unreachable: the run restarts only once the root materialized"
@@ -3775,6 +3840,8 @@ fn run_program_over_with(
     }
     // One that cannot be decoded (a lone surrogate, or nesting past the materializer's 256
     // levels) raises the decode error, as jq rejects that document when it parses it (#5233).
+    // Every node this run answers, it answers owned.
+    note_copied();
     let input = match doc.owned(doc.root()) {
         Ok(input) => input,
         Err(e) => return Some(Control::Error(e)),

@@ -1841,6 +1841,35 @@ pub trait DocumentValue: Sized + Clone {
     /// Get error message if this is an error.
     fn error_message(&self) -> Option<&'static str>;
 
+    /// The node of the document this value is, when it is a whole container a cursor can still
+    /// name (#8332): the value entry ([`crate::jq::eval_generic::eval`]) then runs a program the
+    /// call machine takes over that node, read through the document's index, as
+    /// [`crate::jq::eval_generic::eval_with_cursor`] does.
+    ///
+    /// `None` by default, and for a scalar or a list advanced past its first member or element
+    /// (a suffix of its container, not the container): the value entry then runs the program over
+    /// the value's materialized copy where [`Self::machine_reads_copy`] says the copy is the value,
+    /// and on the shipped route otherwise. An under-report costs the machine, never a wrong answer.
+    #[inline]
+    fn own_cursor(&self) -> Option<Self::Cursor> {
+        None
+    }
+
+    /// Whether a program reads this value's materialized copy (`to_owned`) as the shipped
+    /// evaluators read the value itself, so that the value entry may run a program the call
+    /// machine takes over the copy when the value names no node ([`Self::own_cursor`], #8332).
+    ///
+    /// `false` by default, and for every container: a list advanced past its first member does
+    /// not materialize (its first member is read as its container's first, behind a `,`, and
+    /// refused as malformed JSON). JSON answers `true` for a scalar. A YAML scalar answers `false`:
+    /// in jq mode its copy follows YAML's own scalar rules (`0x1F` copies as the number 31, `.nan`
+    /// as `null`) where the shipped route reads the text it holds (`0x1F | length` is 4), so it
+    /// keeps the shipped route and its answers.
+    #[inline]
+    fn machine_reads_copy(&self) -> bool {
+        false
+    }
+
     // ========== Helper type-checking methods ==========
 
     /// Check if this value is a boolean.

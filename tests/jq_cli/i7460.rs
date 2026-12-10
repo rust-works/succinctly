@@ -87,8 +87,8 @@ fn a_million_deep_recursion_answers_on_the_machine_and_is_refused_on_the_shipped
 }
 
 /// The rows on the shipped evaluators (`run_jq_shipped`, the machine off), which still run them in
-/// yq mode, through the library's `set_call_machine(false)`, `eval_lenient` and value entry, and
-/// for an extension program the machine declines or gives back: #7460's settle rule, kept by
+/// yq mode, through the library's `set_call_machine(false)` and `eval_lenient`'s second run
+/// (#8332), and for an extension program the machine declines or gives back: #7460's settle rule, kept by
 /// #7977 step 11, holds them at their depth, where without it the two-call pipes are refused at
 /// depth 13 and the memoised Q at 800. jq 1.7.1 answers each (`/usr/bin/jq -nc`).
 #[test]

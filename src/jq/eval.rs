@@ -4372,11 +4372,8 @@ fn to_owned_lossy_at_depth<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
 fn standard_json_node_cursor<'a, W: Clone + AsRef<[u64]>>(
     value: &StandardJson<'a, W>,
 ) -> Option<JsonCursor<'a, W>> {
-    match value {
-        StandardJson::Object(fields) => fields.whole_container_cursor(),
-        StandardJson::Array(elements) => elements.whole_container_cursor(),
-        _ => None,
-    }
+    // The value entry's question too (#8332): one answer.
+    super::document::DocumentValue::own_cursor(value)
 }
 
 /// The `Rc` an in-scope `as` binding already holds for the node `value`
@@ -45887,10 +45884,16 @@ fn count_elements<W: Clone + AsRef<[u64]>>(
 /// `Owned(null)` from [`eval_full`]. A caller that needs a borrowed node for each answer either
 /// turns the machine off or uses [`eval_lenient`].
 ///
-/// [`eval_lenient`], whose result can only borrow, declines the machine, and so does
-/// [`eval_generic::eval`](super::eval_generic::eval), which has a value rather than a document to
-/// read: both run a program as before #8315, a dynamic path target or a label on the path-mode
-/// interpreter and every other program on the shipped route.
+/// Since #8332 [`eval_lenient`] and [`eval_generic::eval`](super::eval_generic::eval) run a
+/// program the machine takes on it too. [`eval_lenient`], whose result can only borrow, runs such
+/// a program again without the machine where the machine answers an owned value other than `null`
+/// or a boolean, and runs one with an effect (`debug`, `input`, ...) without it from the start.
+/// The value entry runs the machine over the node of the document its value is, under this
+/// contract, so its representation moves both ways (owned through a constructor, borrowed for a
+/// node a recursion or a variable hands back unchanged), and over the copy of a JSON scalar, whose
+/// every output is owned as before; every other value (a list advanced by `uncons`, a YAML value)
+/// and a program that reads one of succinctly's extensions run as before there, without the
+/// machine. yq mode decides nothing about the machine in either entry.
 ///
 /// [`set_call_machine`]: super::set_call_machine
 ///
@@ -46208,12 +46211,12 @@ fn path_mode_query_prepared<'a, W: Clone + AsRef<[u64]>>(
     }
 }
 
-/// [`eval`] for a [`crate::jq::Prepared`] handle (#8322).
+/// [`eval`] for a [`crate::jq::Prepared`] handle (#8322), running `dispatch`, decided from the
+/// handle's route.
 pub(crate) fn eval_prepared_document<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     expr: &Expr,
-    route: &super::path_mode::PreparedRoute,
+    dispatch: super::path_mode::PreparedDispatch<'_>,
     reads_var_in_path: bool,
-    allow_machine: bool,
     cursor: JsonCursor<'a, W>,
 ) -> QueryResult<'a, W> {
     if let Some(fault) = super::eval_generic::jq_document_depth_fault::<S, _>(&cursor) {
@@ -46226,9 +46229,8 @@ pub(crate) fn eval_prepared_document<'a, W: Clone + AsRef<[u64]>, S: EvalSemanti
         match generic_to_query_result::<_, S>(
             super::eval_generic::eval_prepared_with_cursor_prechecked::<S, _>(
                 expr,
-                route,
+                dispatch,
                 reads_var_in_path,
-                allow_machine,
                 cursor,
             ),
         ) {
@@ -46293,15 +46295,38 @@ fn eval_prepared_full_routed<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     eval_full_unrouted::<W, S>(expr, cursor)
 }
 
-/// [`eval_lenient`] for a [`crate::jq::Prepared`] handle (#8322).
+/// [`eval_lenient`] for a [`crate::jq::Prepared`] handle (#8322), and [`eval_lenient`] itself,
+/// over a route it decides for the call (#8332): one definition of its two decisions.
+///
+/// - A program the call machine took runs there first, unless a second run would repeat one of
+///   its effects ([`PreparedRoute::dispatch_lenient`](super::path_mode::PreparedRoute::dispatch_lenient)).
+/// - Where that run answers an owned value this result cannot carry (anything but `null` and a
+///   boolean, [`lenient_drops`]) and copied a node of the document into a value on the way
+///   ([`super::path_mode::note_copied`]), the program runs again on the route without the machine,
+///   as every program ran here before #8332 (`with_nodes_only`), and that run is the answer: the
+///   shipped route may hand back borrowed a node the machine answered owned (`[f] | .[0]`). A run
+///   that copied no node answers owned only what the shipped route answers owned, and stands.
 pub(crate) fn eval_prepared_lenient<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     expr: &Expr,
     route: &super::path_mode::PreparedRoute,
     reads_var_in_path: bool,
     cursor: JsonCursor<'a, W>,
 ) -> Vec<StandardJson<'a, W>> {
+    // yq mode decides nothing about the machine here and runs once, as before #8332: its entries
+    // read no jq-mode dispatch, so a first run would be the shipped one, run twice.
+    let first = route.dispatch_lenient();
+    if S::TAG == EvalTag::Jq && matches!(first, super::path_mode::PreparedDispatch::Machine(_)) {
+        let (result, copied) = super::path_mode::copies_nodes(|| {
+            eval_prepared_document::<W, S>(expr, first, reads_var_in_path, cursor)
+        });
+        // An owned output of a run that copied no node is one the shipped route answers owned too.
+        if !copied || !lenient_drops(&result) {
+            return query_result_to_lenient(result);
+        }
+        super::path_mode::note_lenient_rerun();
+    }
     query_result_to_lenient(super::path_mode::with_nodes_only(|| {
-        eval_prepared_document::<W, S>(expr, route, reads_var_in_path, false, cursor)
+        eval_prepared_document::<W, S>(expr, route.dispatch_fallback(), reads_var_in_path, cursor)
     }))
 }
 
@@ -46377,38 +46402,79 @@ fn generic_to_query_result<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 ///
 /// A document [`eval`] refuses for jq's parse-depth limit (#8330) answers an empty list here,
 /// as every error does.
+///
+/// # Recursion
+///
+/// Since #8332 a program the call machine takes (a recursive `def`, ADR-0032) runs on it here
+/// first, as through [`eval`], so a recursion past the shipped evaluators' native-stack floor
+/// answers as jq does instead of being refused. The machine can answer a node of the document as
+/// an owned value ([`eval`]'s `# Recursion`: one that passed through a constructor or a variable,
+/// `[f] | .[0]`), which this result cannot carry; where its run answers an owned value other than
+/// `null` or a boolean, having copied a node of the document into a value on the way (promoted it
+/// other than to compare it or to add it to a number, materialized the document, or taken a
+/// container a leaf built over it), the program runs again on the route without the machine, as
+/// every program ran here from #8315 to #8332, and that run's answer is returned. A run that
+/// copied no node answers owned only values the shipped route answers owned too, so its answer
+/// stands. A program with an effect a
+/// second run would repeat (`debug`, `stderr`, `input`, `halt`, ...) runs on that route from the
+/// start, so its effect happens once. A program the machine does not take runs as before, and so
+/// does every program in yq mode, once, without the machine.
 pub fn eval_lenient<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     expr: &Expr,
     cursor: JsonCursor<'a, W>,
 ) -> Vec<StandardJson<'a, W>> {
-    // The call machine declines a program whose run would answer the document's nodes as owned
-    // values, which this result cannot carry (#8315).
-    query_result_to_lenient(super::path_mode::with_nodes_only(|| {
-        eval::<W, S>(expr, cursor)
-    }))
+    // yq mode runs once on the shipped route, as before #8332, with no jq-mode route to decide.
+    if S::TAG != EvalTag::Jq {
+        return query_result_to_lenient(super::path_mode::with_nodes_only(|| {
+            eval::<W, S>(expr, cursor)
+        }));
+    }
+    // The route decided for this call alone, as a `Prepared` handle decides it once: one
+    // definition of lenient's two decisions for both entries (#8332).
+    let route = super::path_mode::prepare_route(expr);
+    eval_prepared_lenient::<W, S>(
+        expr,
+        &route,
+        super::eval_generic::expr_reads_variable_in_path_position(expr),
+        cursor,
+    )
+}
+
+/// The borrowed form of an owned output, for [`eval_lenient`]: `null` and booleans, which have no
+/// text to borrow; `None` for every other value.
+fn lenient_owned<'v, V: Clone + AsRef<[u64]>>(v: &OwnedValue) -> Option<StandardJson<'v, V>> {
+    match v {
+        OwnedValue::Null => Some(StandardJson::Null),
+        OwnedValue::Bool(b) => Some(StandardJson::Bool(*b)),
+        _ => None,
+    }
+}
+
+/// Whether [`query_result_to_lenient`] drops an output of `result` for being owned (#8332): an
+/// owned value other than `null` and a boolean. An error, a halt and a partial result drop every
+/// output whatever they are, so they do not count.
+fn lenient_drops<W: Clone + AsRef<[u64]>>(result: &QueryResult<'_, W>) -> bool {
+    match result {
+        QueryResult::Owned(v) => lenient_owned::<W>(v).is_none(),
+        QueryResult::ManyOwned(vs) => vs.iter().any(|v| lenient_owned::<W>(v).is_none()),
+        _ => false,
+    }
 }
 
 fn query_result_to_lenient<W: Clone + AsRef<[u64]>>(
     result: QueryResult<'_, W>,
 ) -> Vec<StandardJson<'_, W>> {
-    fn borrowed<'v, V: Clone + AsRef<[u64]>>(v: &OwnedValue) -> Option<StandardJson<'v, V>> {
-        match v {
-            OwnedValue::Null => Some(StandardJson::Null),
-            OwnedValue::Bool(b) => Some(StandardJson::Bool(*b)),
-            _ => None,
-        }
-    }
     match result {
         QueryResult::One(v) => vec![v],
         QueryResult::OneCursor(c) => vec![c.value()],
         QueryResult::Many(vs) => vs,
         QueryResult::None => Vec::new(),
         QueryResult::Error(_) => Vec::new(),
-        QueryResult::Owned(v) => borrowed(&v).into_iter().collect(),
+        QueryResult::Owned(v) => lenient_owned(&v).into_iter().collect(),
         // All or nothing: a partial list would pass for the whole answer.
         QueryResult::ManyOwned(vs) => vs
             .iter()
-            .map(borrowed)
+            .map(lenient_owned)
             .collect::<Option<Vec<_>>>()
             .unwrap_or_default(),
         QueryResult::Break(_) => Vec::new(), // Break without matching label
