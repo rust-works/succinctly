@@ -327,6 +327,28 @@ pub fn find_block_scalar_end(input: &[u8], start: usize, min_indent: usize) -> O
 // P4 Optimizations - Anchor/Alias Name Parsing
 // ============================================================================
 
+/// Where the *alias* name at `start` ends inside a flow collection (#8687). go-yaml ends it at a
+/// `:`, so `{*x:2}` is the pair `*x` : `2`.
+///
+/// [`parse_anchor_name`] keeps a `:` that no blank follows, and so does a declaration (`&a:b`), so
+/// the longer name stands where `is_anchor` knows it. A `::` stays in the name too: yq refuses
+/// `[*x::2]`, and cutting there would read it.
+#[inline]
+pub fn parse_flow_alias_name(
+    input: &[u8],
+    start: usize,
+    is_anchor: impl FnOnce(&[u8]) -> bool,
+) -> usize {
+    let end = parse_anchor_name(input, start);
+    let Some(name) = input.get(start..end) else {
+        return end;
+    };
+    match name.iter().position(|&b| b == b':') {
+        Some(colon) if name.get(colon + 1) != Some(&b':') && !is_anchor(name) => start + colon,
+        _ => end,
+    }
+}
+
 /// Parse anchor/alias name using SIMD to find terminator characters.
 ///
 /// Searches for YAML anchor name terminators:
