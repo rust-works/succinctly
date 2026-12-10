@@ -460,6 +460,22 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         self.index.yq_header(|| yq_header_len(self.text)).0
     }
 
+    /// Where the blank lines under a comment block ending at `block_end` are counted to, for a
+    /// node at `pos`. Where the header ends at a blank line ending in a lone `\r`, a block in it is
+    /// followed by the header's lines only: that line and what follows are the document's, whose
+    /// blank lines yq drops (#8617).
+    fn blank_lines_end(&self, block_end: usize, pos: usize) -> usize {
+        let header_end = self.header_end();
+        let cut_at_lone_cr = block_end < header_end
+            && header_end < pos
+            && opens_content_after_lone_cr(&self.text[header_end..]);
+        if cut_at_lone_cr {
+            header_end
+        } else {
+            pos
+        }
+    }
+
     /// Whether this cursor is a document's content node -- a direct child
     /// of the virtual root sequence (#2795). The node the parser keys a
     /// document's own head/foot comments on.
@@ -861,19 +877,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
             Some(dash) if block_end <= dash => dash,
             _ => own,
         };
-        // #8617: a block in the header is followed by the header's lines only; a blank line ending
-        // in a lone `\r` under it is the document's.
-        let header_end = self.header_end();
-        let only_blanks_below_header = block_end < header_end
-            && self
-                .text
-                .get(header_end..pos)
-                .is_some_and(|below| below.iter().all(u8::is_ascii_whitespace));
-        let pos = if only_blanks_below_header {
-            header_end
-        } else {
-            pos
-        };
+        let pos = self.blank_lines_end(block_end, pos);
         block_end < pos
             && self.text[block_end..pos]
                 .iter()
@@ -10227,10 +10231,8 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
                 {
                     0
                 } else {
-                    // #8617: a header block's blank lines stop where the header does: what follows is
-                    // the document's own blank line, which yq drops.
-                    let upto = if in_header { pos.min(header_end) } else { pos };
-                    blank_lines_between(self.text, last_end as usize, upto)
+                    let end = self.blank_lines_end(last_end as usize, pos);
+                    blank_lines_between(self.text, last_end as usize, end)
                 };
                 for _ in 0..blanks {
                     lines.push(String::new());
@@ -12544,8 +12546,13 @@ fn yq_header_len(text: &[u8]) -> (usize, bool) {
     while pos < text.len() {
         let rest = &text[pos..];
         // #8617: yq reads its header in `\n`-terminated lines, so a blank line ending in a lone `\r`
-        // with content after it is the document's, not the header's.
-        if (pos == 0 || text[pos - 1] == b'\n') && opens_content_after_lone_cr(rest) {
+        // with content after it is the document's, not the header's. A header with a lone `\r`
+        // ahead of a `---` is left whole: printing it differs from yq either way, and cutting it
+        // here would show that on routes which match yq today.
+        if (pos == 0 || text[pos - 1] == b'\n')
+            && opens_content_after_lone_cr(rest)
+            && !text[..pos].windows(4).any(|w| w == b"\r---")
+        {
             return (pos, false);
         }
         // Whether this line is header-shaped decides in at most the length

@@ -45,6 +45,8 @@ const ROWS: &[Row] = &[
     ("# c\n\n\rk: 1\n", &[], "head_comment", "c\n\n"),
     ("---\n# c\n\rk: 1\n", &[], "head_comment", "c\n"),
     ("# c\n\r\n!!map\nk: 1\n", &[], "head_comment", "c\n\r\n"),
+    // A tag line under the `\r` is the document's too, and adds no blank line to the header.
+    ("# c\n\r!!map\nk: 1\n", &[], ".k = 2", "# c\n!!map\nk: 2\n"),
 ];
 
 #[test]
@@ -56,6 +58,33 @@ fn a_lone_cr_blank_line_ahead_of_the_content_is_not_header() -> Result<()> {
             (expected, 0),
             "{document:?} {args:?} {filter}"
         );
+    }
+    Ok(())
+}
+
+/// A lone `\r` ahead of the `---` marker leaves the header as it was: these runs matched yq before.
+#[test]
+fn a_lone_cr_ahead_of_the_marker_is_left_alone() -> Result<()> {
+    let mut first = NamedTempFile::new()?;
+    first.write_all(b"# top\na: 1\n")?;
+    let mut later = NamedTempFile::new()?;
+    later.write_all(b"\r---\n\rk: 1\n")?;
+    for (filter, args, paths, expected) in [
+        (
+            ".k = 2",
+            &[][..],
+            [first.path(), later.path()],
+            "# top\na: 1\nk: 2\n---\nk: 2\n",
+        ),
+        (
+            ".",
+            &["ea", "-N"][..],
+            [later.path(), first.path()],
+            "k: 1\n# top\na: 1\n",
+        ),
+    ] {
+        let (output, _, code) = run_yq_files(filter, &paths, args)?;
+        assert_eq!((output.as_str(), code), (expected, 0), "{args:?} {filter}");
     }
     Ok(())
 }

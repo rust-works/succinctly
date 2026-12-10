@@ -1349,9 +1349,9 @@ fn holds_one_bare_marker_document(text: &[u8]) -> bool {
 /// prints them after the document's empty line, neither of which the no-header reading does. A `%`
 /// line after the first marker keeps the route the file had.
 ///
-/// So do a `...` line ahead of the content, a tab outside the marker lines, a lone `\r` after a
-/// line's text, a Unicode line break or byte-order mark, a text that is not UTF-8, and a character yq's reader refuses,
-/// which were not captured. So do an indented `---` line, which yq reads as content of its own, and
+/// So do a `...` line ahead of the content, a tab outside the marker lines, a lone `\r` after
+/// anything but spaces on its line, a Unicode line break or byte-order mark, a text that is not
+/// UTF-8, and a character yq's reader refuses, which were not captured. So do an indented `---` line, which yq reads as content of its own, and
 /// a first sequence item with a comment after its `- ` (the no-header reading puts that comment above
 /// the ones over the sequence). A text with no content passes only as
 /// [`holds_one_bare_marker_document`] (#8154).
