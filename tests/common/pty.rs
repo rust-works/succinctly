@@ -65,9 +65,18 @@ impl Pty {
             );
         }
         let mut name = [0u8; 256];
-        // SAFETY: `name` is valid for writes of its length.
-        let named =
-            unsafe { libc::ttyname_r(slave.as_raw_fd(), name.as_mut_ptr().cast(), name.len()) };
+        // macOS's lookup of the name now and then fails with `ERANGE` while other tests open and
+        // close terminals, though the buffer is far longer than any name (#8620): ask again.
+        let mut named = 0;
+        for _ in 0..100 {
+            // SAFETY: `name` is valid for writes of its length.
+            named =
+                unsafe { libc::ttyname_r(slave.as_raw_fd(), name.as_mut_ptr().cast(), name.len()) };
+            if named == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert_eq!(named, 0, "ttyname_r");
         let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
         let path = PathBuf::from(String::from_utf8_lossy(&name[..end]).into_owned());
