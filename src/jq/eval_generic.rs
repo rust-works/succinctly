@@ -41743,6 +41743,10 @@ fn path_context_is_navigational_at(expr: &Expr, unfolded: u8) -> bool {
             else_branch,
         } => path_context_component_walkable(cond) && nav(then_branch) && nav(else_branch),
         Expr::Label { body, .. } => nav(body),
+        // #8623: `select(cond)` hands its own node on for each truthy output of `cond` (once, if
+        // any is, in yq), so the position it leaves is the one it was given: `select(true) | .hit |
+        // path` is `["hit"]`, where the stage that cut the walk answered `[]`.
+        Expr::Builtin(Builtin::Select(cond)) => path_context_component_walkable(cond),
         Expr::Break(_) | Expr::Builtin(Builtin::Empty | Builtin::Halt | Builtin::HaltError) => true,
         Expr::Builtin(Builtin::HaltErrorCode(code)) => path_context_component_walkable(code),
         Expr::Error(msg) => msg.as_deref().map_or(true, path_context_component_walkable),
@@ -42447,6 +42451,25 @@ fn path_context_step_generic<S: EvalSemantics, V: DocumentValue>(
                     Ok(()) => Demand::Continue,
                     Err(control) => walk_error.stop(control),
                 }
+            });
+            path_context_count_walk_result::<S, V>(walk_error, flow, cond, out, produced_from)
+        }
+        // #8623: `select(cond)` keeps `pos` for each truthy output of `cond`, `cond` pulled one
+        // value at a time as `if`'s is; under `S::SELECT_EMITS_ONCE_IF_ANY_TRUTHY` (yq, #1613)
+        // once, however many are truthy, with `cond` still walked to the end.
+        Expr::Builtin(Builtin::Select(cond)) => {
+            let produced_from = out.len();
+            let walk_error = StashedEscape::new();
+            let mut truthy = 0usize;
+            let flow = path_context_component_flow::<S, V>(cond, pos, &mut |c| {
+                walk_error.begin();
+                if c.is_truthy() {
+                    if !S::SELECT_EMITS_ONCE_IF_ANY_TRUTHY || truthy == 0 {
+                        out.push(pos.clone());
+                    }
+                    truthy += 1;
+                }
+                Demand::Continue
             });
             path_context_count_walk_result::<S, V>(walk_error, flow, cond, out, produced_from)
         }
