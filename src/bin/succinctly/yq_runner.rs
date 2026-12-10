@@ -5344,6 +5344,82 @@ fn expand_repeated_dels(out: Vec<WriteTarget>) -> Vec<WriteTarget> {
     resolved
 }
 
+/// `targets` with every path that goes *through* an alias position (`.other.p[0]` where `other` is
+/// `*b`) moved onto the anchor's node (`.base.p[0]`), as the evaluator writes it (#1351, #8548).
+/// A path that ends at the alias stays: it rebinds the position and leaves the anchor alone.
+///
+/// Left as written where an earlier stage's `del` renumbered a sequence the alias position lies
+/// in: the positions in `groups` are those of the pristine document, and the slot no longer
+/// holds what it did.
+fn redirect_targets_through_aliases(
+    mut targets: Vec<WriteTarget>,
+    groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
+) -> Vec<WriteTarget> {
+    if groups.is_empty() {
+        return targets;
+    }
+    let as_value = |step: &PathStep| match step {
+        PathStep::Key(name) => Some(OwnedValue::String(name.clone().into())),
+        PathStep::Index(slot) => Some(OwnedValue::Int(*slot)),
+        _ => None,
+    };
+    let as_step = |value: &OwnedValue| match value {
+        OwnedValue::String(name) => Some(PathStep::Key(name.to_string())),
+        OwnedValue::Int(slot) => Some(PathStep::Index(*slot)),
+        _ => None,
+    };
+    let renumberers: Vec<(usize, Vec<PathStep>)> = targets
+        .iter()
+        .filter(|d| renumbers_array(d))
+        .map(|d| (d.stage, d.path[..d.path.len() - 1].to_vec()))
+        .collect();
+    let hops: usize = groups
+        .iter()
+        .map(|(_, aliases)| aliases.len())
+        .sum::<usize>()
+        + 1;
+    for target in &mut targets {
+        'hops: for _ in 0..hops {
+            let Some(values) = target
+                .path
+                .iter()
+                .map(as_value)
+                .collect::<Option<Vec<OwnedValue>>>()
+            else {
+                break;
+            };
+            for cut in 1..values.len() {
+                let Some((anchor, _)) = groups
+                    .iter()
+                    .find(|(_, aliases)| aliases.iter().any(|a| a[..] == values[..cut]))
+                else {
+                    continue;
+                };
+                let moved = renumberers.iter().any(|(stage, array)| {
+                    *stage < target.stage
+                        && target.path.len() >= array.len()
+                        && target.path[..array.len().min(cut)] == array[..array.len().min(cut)]
+                        && array.len() <= cut
+                });
+                if moved {
+                    break 'hops;
+                }
+                let Some(head) = anchor
+                    .iter()
+                    .map(as_step)
+                    .collect::<Option<Vec<PathStep>>>()
+                else {
+                    break 'hops;
+                };
+                target.path.splice(..cut, head);
+                continue 'hops;
+            }
+            break;
+        }
+    }
+    targets
+}
+
 /// A write path, relative to the node currently being reconciled, paired
 /// with what the write did there and whether its value was constructed
 /// outright (#870).
@@ -12688,6 +12764,12 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
             })
         })
         .unwrap_or_default();
+    // #8548: the evaluator writes a path that goes through an alias into the anchor's node, so the
+    // reconcile has to look for the write there too.
+    let write_targets = match &alias_sync_ctx {
+        Some((_, groups, _)) => redirect_targets_through_aliases(write_targets, groups),
+        None => write_targets,
+    };
     // #4856: a query that is itself a `,` is answered branch by branch (see
     // `top_level_comma_branches`), so a node among computed values keeps its presentation.
     let comma_branches = top_level_comma_branches(expr);
