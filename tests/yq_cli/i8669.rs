@@ -83,7 +83,7 @@ fn an_alias_to_a_node_already_printed_is_merged_8669() -> Result<()> {
             &format!(r#"{{"y":{{"<<":{{"k":1}}}}}} {merged}"#),
         )?;
         // A constructed array holds copies, so its elements do not see one another.
-        for filter in ["[.s, .a]", "[.[]]"] {
+        for filter in ["map(.)", "[.[]]"] {
             written(
                 args,
                 filter,
@@ -115,4 +115,22 @@ fn what_a_merged_source_holds_is_merged_8669() -> Result<()> {
         written(args, "[.a]", doc, &format!("[{want}]"))?;
     }
     Ok(())
+}
+
+#[test]
+fn only_what_has_been_written_is_merged_8669() -> Result<()> {
+    // The merge comes after `*j` in the mapping, so `j` is not yet exploded there.
+    written(
+        BOTH[0],
+        ".a",
+        "s: &s {j: &j {<<: {k: 1}}}\na: {i: *j, <<: *s}\n",
+        r#"{"i":{"<<":{"k":1}},"j":{}}"#,
+    )?;
+    // `t` follows the merged source in the document, and is no part of it.
+    written(
+        BOTH[0],
+        ".a",
+        "s: &s {k: 1}\no: &o 5\nt: &t {<<: *o}\na: {m: {<<: *s}, y: *t}\n",
+        r#"{"m":{"k":1},"y":{"<<":5}}"#,
+    )
 }
