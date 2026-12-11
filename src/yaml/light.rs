@@ -1989,6 +1989,9 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
             && is_collection_root
             && dash_comment.is_none()
             && resolved.style() == "flow"
+            && self_.alias().is_none()
+            && self_.anchor().is_none()
+            && self_.explicit_tag_at(None).is_none()
         {
             for line in resolved.deferred_head_comment_lines() {
                 out.write_str(&line)?;

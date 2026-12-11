@@ -16,3 +16,14 @@ fn a_flow_value_prints_the_comment_above_it_when_it_is_the_result_8783() -> Resu
     assert_eq!(yq(".a", "a:\n  # h\n  {b: 1}\n")?, "# h\n{b: 1}\n");
     Ok(())
 }
+
+#[test]
+fn an_anchored_or_tagged_flow_value_keeps_its_comment_once_8783() -> Result<()> {
+    // The comment above an anchored or tagged flow collection is not moved by this fix; `to_yaml`
+    // still prints it once, above the anchor, as yq does.
+    for doc in ["a:\n  # h\n  &x [1]\n", "a:\n  # h\n  !!seq [1]\n"] {
+        let out = yq(".a | to_yaml", doc)?;
+        assert_eq!(out.matches("# h").count(), 1, "{doc:?}: {out:?}");
+    }
+    Ok(())
+}
