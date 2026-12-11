@@ -63,14 +63,8 @@ fn a_list_out_of_document_order_keeps_only_aliases_it_can_bind_8765() -> anyhow:
         // The anchors' names differ, so an alias whose anchor was already written stays one.
         (
             "map(.[]?)",
-            "- &o {p: &m 1, q: *m}
-- *o
-",
-            "- &m 1
-- *m
-- &m 1
-- *m
-",
+            "- &o {p: &m 1, q: *m}\n- *o\n",
+            "- &m 1\n- *m\n- &m 1\n- *m\n",
         ),
         // Two anchors share a name: `*n` here could bind to the other one, so it is expanded.
         (
