@@ -68,6 +68,16 @@ fn flow_mapping_writes_a_collection_key_8684() -> Result<()> {
     )
 }
 
+// `-S` sorts a mapping used as a key in a flow mapping, as it does in a block one.
+#[test]
+fn sorted_output_sorts_a_flow_collection_key_8684() -> Result<()> {
+    assert_rows(
+        ".",
+        &["-S"],
+        &[("{? {b: 1, a: 2} : v}\n", "{? {a: 2, b: 1} : v}\n")],
+    )
+}
+
 // A merged collection key and an own alias to its anchor are one key, however the collection
 // key was written, and so are an equal flow and block sequence.
 #[test]

@@ -2134,7 +2134,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                         let mut entries = Vec::with_capacity(items.len());
                         for field in &items {
                             let mut text = String::new();
-                            write_yaml_field_key(&mut text, *field, true)?;
+                            write_yaml_field_key(&mut text, *field, true, sort_keys)?;
                             text.push_str(": ");
                             write_yaml_child_inline(
                                 &mut text,
@@ -2160,7 +2160,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                         if i != 0 {
                             out.write_str(", ")?;
                         }
-                        write_yaml_field_key(out, field, true)?;
+                        write_yaml_field_key(out, field, true, sort_keys)?;
                         out.write_str(": ")?;
                         write_yaml_child_inline(
                             out,
@@ -6344,11 +6344,10 @@ const COMPLEX_KEY_CONTENT_MAX_NODES: usize = 64;
 /// because two different keys that render alike would be equated -- the silent
 /// drop this exists to prevent.
 ///
-/// A **mapping** used as a key, at any depth, is never rendered. Its cursor is
-/// a wrapper whose own fields are empty (`write_json_to` renders every such
-/// wrapper as `{}`), so there is nothing reliable to tell two of them apart
-/// by, and one nested in a sequence key must not be compared by content when
-/// the same mapping at the root is not.
+/// A **mapping** used as a key, at any depth, is never rendered: comparing two
+/// would mean matching their fields whatever the order, over keys that may be
+/// spelled `""` themselves. One nested in a sequence key must not be compared
+/// by content when the same mapping at the root is not.
 ///
 /// Rendered from the collection itself, not from the node a flow collection key
 /// stands inside: an alias key names the collection (#8684).
@@ -11518,6 +11517,7 @@ fn write_yaml_field_key<W: AsRef<[u64]>, Out: core::fmt::Write>(
     out: &mut Out,
     field: YamlField<'_, W>,
     flow: bool,
+    sort_keys: bool,
 ) -> StreamResult {
     // #8684: a collection key in a flow mapping is `? [a] : v`, or `&k []: v` when it is empty, as
     // in yq. Its text is empty, which would be written as `""`, and an alias to its anchor would
@@ -11534,7 +11534,7 @@ fn write_yaml_field_key<W: AsRef<[u64]>, Out: core::fmt::Write>(
                 out.write_str(&properties)?;
                 out.write_char(' ')?;
             }
-            collection.stream_yaml_value(out, "", 0, ' ', false, false)?;
+            collection.stream_yaml_value(out, "", 0, ' ', sort_keys, false)?;
             if !empty {
                 out.write_char(' ')?;
             }
@@ -11733,7 +11733,7 @@ fn write_yaml_block_field_key<W: AsRef<[u64]>, Out: core::fmt::Write>(
             }
         }
     }
-    write_yaml_field_key(out, field, false)?;
+    write_yaml_field_key(out, field, false, false)?;
     Ok(false)
 }
 
@@ -11830,7 +11830,7 @@ fn write_yaml_block_field_key_checked<W: AsRef<[u64]>, Out: core::fmt::Write>(
                     .is_ok_and(|decoded| decoded.contains(['\u{2028}', '\u{2029}']))
             {
                 out.write_str("? ")?;
-                write_yaml_field_key(out, field, false)?;
+                write_yaml_field_key(out, field, false, false)?;
                 out.write_char('\n')?;
                 out.write_str(indent)?;
                 return Ok(true);
@@ -11851,7 +11851,7 @@ fn write_yaml_block_field_key_checked<W: AsRef<[u64]>, Out: core::fmt::Write>(
                     .is_ok_and(|decoded| !go_yaml_key_is_simple(&decoded))
             {
                 out.write_str("? ")?;
-                write_yaml_field_key(out, field, false)?;
+                write_yaml_field_key(out, field, false, false)?;
                 out.write_char('\n')?;
                 out.write_str(indent)?;
                 return Ok(true);
