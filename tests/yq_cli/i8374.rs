@@ -1,0 +1,35 @@
+//! `path(.[$k])` over a sequence, for a key that reads no input, is walked like the literal index
+//! `path(.[k])` (#8374): it no longer copies the whole document, which cost 0.94 s for 40 calls over
+//! a 2.2M-item sequence where `.[$k]` cost 0.29 s. What it answers stays as it was, including where
+//! the computed key answers otherwise than the literal one (a mapping's `"k"` key, a negative key
+//! reported as written). `path(f)` is a jq builtin, so these run under `--jq-extensions`.
+
+use crate::run_yq_stdin;
+use anyhow::Result;
+
+const DOC: &str = "a: [x, y, z]\nm: {\"1\": one}\nn: 01\nb:\n  c: [p, q]\n";
+
+#[test]
+fn path_of_a_computed_index_answers_as_before() -> Result<()> {
+    for (filter, want) in [
+        (
+            "[range(0;3) as $j | path(.a[$j])]",
+            r#"[["a",0],["a",1],["a",2]]"#,
+        ),
+        ("path(.a[1+1])", r#"["a",2]"#),
+        ("5 as $k | path(.a[$k])", r#"["a",5]"#),
+        ("1 as $k | path(.b.c[$k])", r#"["b","c",1]"#),
+        ("(0 - 1) as $k | path(.a[$k])", r#"["a",-1]"#),
+        // Over a mapping the key is the key "1".
+        ("1 as $k | path(.m[$k])", r#"["m","1"]"#),
+        ("1 as $k | path(.b[$k])", r#"["b","1"]"#),
+        ("1 as $k | path(.missing[$k])", r#"["missing",1]"#),
+        // A key read from the document, and a float key, keep their own route.
+        (".n as $k | path(.a[$k])", r#"["a",1]"#),
+        ("1.0 as $k | path(.a[$k])", r#"["a",1.0]"#),
+    ] {
+        let (out, code) = run_yq_stdin(filter, DOC, &["--jq-extensions", "-o=json", "-I=0"])?;
+        assert_eq!((out.trim_end(), code), (want, 0), "{filter}");
+    }
+    Ok(())
+}

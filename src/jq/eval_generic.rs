@@ -24334,6 +24334,13 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
         Expr::Builtin(Builtin::Path(path_expr))
             if !(cursor.is_some() && path_expr_is_cursor_navigable::<S>(path_expr)) =>
         {
+            // #8374: as the eager arm walks it. A computed key reaches this arm wherever its
+            // variable is bound (`range(..) as $j | path(.[$j])`).
+            if let Some(walked) = cursor.and_then(|root| {
+                path_of_computed_index::<S, V>(path_expr, &value, root)
+            }) {
+                return drain_result_generic(walked, sink);
+            }
             // #2642: demote any marker not proven to be `cursor`'s own node
             // before resolving, exactly as the eager arm does.
             let root = RootWitness::of(cursor.as_ref());
@@ -39929,6 +39936,91 @@ fn path_expr_observes_no_identity(expr: &Expr) -> bool {
     }
 }
 
+/// `path(T[K])` in yq mode for a key `K` that reads no input
+/// ([`is_input_free`](super::path_mode::is_input_free)) and yields one non-negative integer, over a
+/// target `T` of one node's navigation that lands on a sequence: walked as the literal index
+/// `path(T[k])` is, without the copy of the whole document the materializing route builds (#8374).
+///
+/// `None` leaves it to that route, whose answer differs from the literal index's elsewhere: over a
+/// mapping a computed integer key names the key `"k"`, and a negative one is reported as written
+/// where the literal one counts from the end. So does any other key value (a string, a float, a
+/// literal spelled otherwise, `null`), a key that fails or yields other than one value, a target
+/// that fails or lands on anything but a sequence, and jq mode, whose `path` runs on the call
+/// machine. Nothing visible happens before a decline: the key and the navigation have no effect,
+/// so the route that declines to evaluates them again.
+fn path_of_computed_index<S: EvalSemantics, V: DocumentValue>(
+    path_expr: &Expr,
+    value: &V,
+    root: V::Cursor,
+) -> Option<GenericResult<V>> {
+    /// A target that navigates to one node at most: the steps the cursor walk takes one at a time.
+    fn one_node(expr: &Expr) -> bool {
+        match expr {
+            Expr::Identity | Expr::Field(_) | Expr::Index { .. } => true,
+            Expr::Paren(inner) => one_node(inner),
+            Expr::Pipe(stages) => stages.iter().all(one_node),
+            _ => false,
+        }
+    }
+    fn parts(expr: &Expr) -> Option<(&Expr, &Expr)> {
+        match expr {
+            Expr::Paren(inner) => parts(inner),
+            Expr::IndexExpr { target, key }
+                if one_node(target) && super::path_mode::is_input_free(key) =>
+            {
+                Some((target, key))
+            }
+            _ => None,
+        }
+    }
+    if S::TAG != EvalTag::Yq {
+        return None;
+    }
+    let (target, key) = parts(path_expr)?;
+    let key = match eval_single::<S, V>(key, value.clone(), false, Some(root)) {
+        GenericResult::Owned(key) => key,
+        GenericResult::One(v) => to_owned::<S, _>(&v).ok()?,
+        _ => return None,
+    };
+    // A literal (`1 as $k`) keeps its spelling, which a path reports: only one spelled as the
+    // integer is that integer.
+    let idx = match key {
+        OwnedValue::Int(idx) => idx,
+        OwnedValue::NumberLiteral(NumberRepr::Int(idx), spelling)
+            if *spelling == *alloc::format!("{idx}") =>
+        {
+            idx
+        }
+        _ => return None,
+    };
+    if idx < 0 {
+        return None;
+    }
+    let mut heads = Vec::new();
+    path_step_generic::<S, V, _>(
+        target,
+        &PathNode::At(root),
+        &PathTrail::root(),
+        S::COLLAPSE_DUPLICATE_KEYS,
+        &mut heads,
+    )
+    .ok()?;
+    let [(trail, node)] = heads.as_slice() else {
+        return None;
+    };
+    let PathNode::At(sequence) = node else {
+        return None;
+    };
+    sequence.value().as_array()?;
+    let mut out = Vec::new();
+    Some(
+        match path_walk_generic::<S, V>(&Expr::Index { idx, key: None }, node, trail, &mut out) {
+            Ok(()) => owned_vec_to_generic_result(out),
+            Err(e) => partial_generic(out, Control::Error(e)),
+        },
+    )
+}
+
 /// Whether `path(expr)` can be resolved by walking cursors instead of
 /// materializing the whole document (#2061).
 ///
@@ -51302,6 +51394,14 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
             // whole document and therefore still raises on it -- that
             // boundary is recorded with the rest of the decision in
             // `docs/compliance/jq/limitations.md`.
+            // #8374: `path(.[$k])` over a live node is walked like `path(.[k])`, where it
+            // materialized the whole document once per run (0.94 s for 40 calls over a 2.2M-item
+            // sequence, against 0.29 s for `.[$k]`).
+            if let Some(walked) = cursor.and_then(|root| {
+                path_of_computed_index::<S, V>(path_expr, &value, root)
+            }) {
+                return walked;
+            }
             if let Some(root) = cursor.filter(|_| path_expr_is_cursor_navigable::<S>(path_expr)) {
                 let mut out = Vec::new();
                 return match path_walk_generic::<S, V>(
@@ -81277,6 +81377,29 @@ mod tests {
         assert!(control.is_none(), "{control:?}");
         assert_eq!(out, [OwnedValue::Int(6)]);
         assert_eq!(slot_memo::root_built() - before, 2);
+    }
+
+    /// #8374: in yq mode `path(.a[$k])` for a key that reads no input is walked over a sequence
+    /// like `path(.a[k])`, building no owned copy of the document. A key the walk declines (over a
+    /// mapping, negative, a float) still builds one, as before.
+    #[cfg(feature = "std")]
+    #[test]
+    fn path_of_an_input_free_index_builds_no_copy_8374() {
+        use crate::jq::YqSemantics;
+        let doc = br#"{"a":[10,20,30],"m":{"1":2}}"#;
+        for (filter, want, copies) in [
+            ("[range(3) as $i | path(.a[$i])] | length", OwnedValue::Int(3), 0),
+            ("[1 as $k | path(.a[$k + 1])] | length", OwnedValue::Int(1), 0),
+            ("[1 as $k | path(.m[$k])] | length", OwnedValue::Int(1), 1),
+            ("[(0 - 1) as $k | path(.a[$k])] | length", OwnedValue::Int(1), 1),
+            ("[1.5 as $k | path(.a[$k])] | length", OwnedValue::Int(1), 1),
+        ] {
+            let before = slot_memo::root_built();
+            let (out, control) = drive_each_sink::<YqSemantics>(doc, filter);
+            assert!(control.is_none(), "{filter}: {control:?}");
+            assert_eq!(out, [want], "{filter}");
+            assert_eq!(slot_memo::root_built() - before, copies, "{filter}");
+        }
     }
 
     /// #5421: the generic route the CLI takes copies the rest of a pipe holding
