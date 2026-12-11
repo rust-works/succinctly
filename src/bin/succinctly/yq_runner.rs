@@ -16171,7 +16171,9 @@ fn emit_yaml_value_at_depth(
                                 &val_indent,
                                 false,
                                 depth + 1,
-                                if flow_collection || matches!(v, OwnedValue::String(_)) {
+                                if flow_collection
+                                    || !matches!(v, OwnedValue::Array(_) | OwnedValue::Object(_))
+                                {
                                     indent
                                 } else {
                                     &val_indent
@@ -16411,7 +16413,7 @@ fn emit_yaml_value_at_depth(
                                 false,
                                 depth + 1,
                                 if field_comments.style() == "flow"
-                                    || matches!(v, OwnedValue::String(_))
+                                    || !matches!(v, OwnedValue::Array(_) | OwnedValue::Object(_))
                                 {
                                     indent
                                 } else {
