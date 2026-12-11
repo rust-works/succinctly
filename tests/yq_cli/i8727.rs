@@ -68,6 +68,42 @@ fn a_tagged_key_still_reads_as_its_text_8727() -> Result<()> {
 }
 
 #[test]
+fn a_tagged_key_in_a_built_array_reads_as_its_text_8727() -> Result<()> {
+    assert_rows(
+        ".a | [.[] | key]",
+        &["-o=json", "-I=0"],
+        &[
+            ("a: {!!str k: 1}\n", "[\"k\"]\n"),
+            ("a:\n  !t k: 1\n", "[\"k\"]\n"),
+        ],
+    )
+}
+
+#[test]
+fn a_tagged_key_beside_another_result_reads_as_its_text_8727() -> Result<()> {
+    assert_rows(
+        "[.[] | (key, 1)]",
+        &["-o=json", "-I=0"],
+        &[
+            ("!!str k: 1\n", "[\"k\",1]\n"),
+            ("!t k: 1\n", "[\"k\",1]\n"),
+        ],
+    )
+}
+
+#[test]
+fn a_tagged_key_among_index_keys_reads_as_its_text_8727() -> Result<()> {
+    assert_rows(
+        "[.. | key]",
+        &["-o=json", "-I=0"],
+        &[
+            ("a: [1]\n!!str k: 2\n", "[\"a\",0,\"k\"]\n"),
+            ("a: [1]\n!t k: 2\n", "[\"a\",0,\"k\"]\n"),
+        ],
+    )
+}
+
+#[test]
 fn key_after_navigation_reads_the_tagged_node_8727() -> Result<()> {
     assert_rows(
         ".a.k | key | [line, column]",
