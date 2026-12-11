@@ -3803,19 +3803,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         false
     }
 
-    /// Check whether the node property/properties (`&anchor`, `!tag`, or both,
-    /// in either order) at the current position prefix a mapping entry rather
-    /// than the node itself, as in `&a k: v` or `!!str k: v`. In that shape
-    /// the property binds to the *key*, so the caller must leave it for the
-    /// mapping parser instead of consuming it (see `parse_mapping_entry`,
-    /// which records the key's own BP position) — generalizes what was
-    /// `anchor_prefixes_mapping_entry` (anchor-only) before #224 gave tags
-    /// the same "prefixes a key" ambiguity anchors already had.
-    ///
-    /// Assumes `self.peek()` is `Some(b'&')` or `Some(b'!')`. Restores
-    /// `self.pos` before returning.
-    fn node_properties_prefix_mapping_entry(&mut self) -> bool {
-        let saved_pos = self.pos;
+    /// Move past the node properties (`&anchor`, `!tag`, in either order) at the cursor and the
+    /// blanks after each, for a lookahead: nothing is recorded and nothing is refused.
+    fn skip_properties_lookahead(&mut self) {
         loop {
             match self.peek() {
                 Some(b'&') => {
@@ -3837,6 +3827,42 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 _ => break,
             }
         }
+    }
+
+    /// Whether the properties at the cursor, after an explicit `?` or `:`, are those of the first
+    /// key of a compact mapping (`? &k a: v`, `: !!str [1]: v`). They then bind to that key, as
+    /// after a `- `, and the mapping's column is theirs (#8696). Not before a `-`, `?`, `|` or `>`,
+    /// which open a node of their own whatever stands later on the line.
+    fn properties_prefix_compact_mapping(&mut self) -> bool {
+        if !matches!(self.peek(), Some(b'&' | b'!')) || !self.node_properties_prefix_mapping_entry()
+        {
+            return false;
+        }
+        let saved_pos = self.pos;
+        self.skip_properties_lookahead();
+        let other_node = match self.peek() {
+            Some(b'-' | b'?') => Self::is_ws_break_or_eoi(self.peek_at(1)),
+            Some(b'|' | b'>') => true,
+            _ => false,
+        };
+        self.pos = saved_pos;
+        !other_node
+    }
+
+    /// Check whether the node property/properties (`&anchor`, `!tag`, or both,
+    /// in either order) at the current position prefix a mapping entry rather
+    /// than the node itself, as in `&a k: v` or `!!str k: v`. In that shape
+    /// the property binds to the *key*, so the caller must leave it for the
+    /// mapping parser instead of consuming it (see `parse_mapping_entry`,
+    /// which records the key's own BP position) — generalizes what was
+    /// `anchor_prefixes_mapping_entry` (anchor-only) before #224 gave tags
+    /// the same "prefixes a key" ambiguity anchors already had.
+    ///
+    /// Assumes `self.peek()` is `Some(b'&')` or `Some(b'!')`. Restores
+    /// `self.pos` before returning.
+    fn node_properties_prefix_mapping_entry(&mut self) -> bool {
+        let saved_pos = self.pos;
+        self.skip_properties_lookahead();
         // `looks_like_mapping_entry` does not stop at `#`, so a trailing comment
         // containing `: ` would otherwise read as a mapping entry.
         // A flow collection keying the entry (`&k [a, b]: v`) counts too (#1188).
@@ -6555,8 +6581,10 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         // can stand in front of it (`? !!str : x` is an empty key yq reads).
         let mut bare_colon_key = self.at_bare_colon();
 
-        // Check for a property before the key
-        let mut key_has_properties = self.parse_node_properties()?;
+        // Check for a property before the key. Those of a compact mapping's first key are left
+        // for that mapping (#8696).
+        let mut key_is_compact_mapping = self.properties_prefix_compact_mapping();
+        let mut key_has_properties = !key_is_compact_mapping && self.parse_node_properties()?;
 
         // Standalone comments attach to the key node (#798), which every
         // arm below opens at `self.bp_pos` -- inline, on a later line, or
@@ -6664,7 +6692,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             // Node properties on the content line belong to the key, as on the `?` line. When
             // they stand alone on it the key content is a further line down, which the main loop
             // reads as it always has.
-            if matches!(self.peek(), Some(b'&' | b'!')) {
+            key_is_compact_mapping = self.properties_prefix_compact_mapping();
+            if !key_is_compact_mapping && matches!(self.peek(), Some(b'&' | b'!')) {
                 let properties_start = self.pos;
                 key_has_properties = self.parse_node_properties()? || key_has_properties;
                 if self.at_line_end() {
@@ -6679,6 +6708,10 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
 
         // Parse the key value inline
         match self.peek() {
+            // `? &k a: v`: the compact mapping arm below, with the properties still ahead.
+            _ if key_is_compact_mapping => {
+                self.parse_compact_mapping_entry(self.current_column())?;
+            }
             // Tab included: every sibling `-` check in this file uses the same
             // 4-way terminator set (kept in sync with `super::is_seq_indicator_next`
             // by `is_ws_break_or_eoi_agrees_with_is_seq_indicator_next`), but this
@@ -7127,6 +7160,12 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
 
         // Skip whitespace after `:`
         self.skip_inline_whitespace();
+
+        // `: &k a: v`: the node is a compact mapping and the properties are its first key's.
+        if self.properties_prefix_compact_mapping() {
+            self.parse_compact_mapping_entry(self.current_column())?;
+            return Ok(());
+        }
 
         // Check for a property (anchor and/or tag)
         let had_property = self.parse_node_properties()?;
