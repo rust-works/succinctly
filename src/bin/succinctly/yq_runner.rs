@@ -16707,7 +16707,6 @@ fn emit_tagged_scalar(
         let text = if let (OwnedValue::String(s), "" | "tagged") = (value, comments.style()) {
             tagged_string_text(
                 s,
-                config,
                 indent,
                 block_digit(config, indent, owner_indent),
                 in_flow,
@@ -16725,7 +16724,6 @@ fn emit_tagged_scalar(
             // taken a plain node's place, or flow context.
             tagged_string_text(
                 spelling,
-                config,
                 indent,
                 block_digit(config, indent, owner_indent),
                 in_flow,
@@ -16817,7 +16815,6 @@ fn emit_tagged_scalar(
                 "!!str",
                 tagged_string_text(
                     s,
-                    config,
                     indent,
                     block_digit(config, indent, owner_indent),
                     in_flow,
@@ -16899,13 +16896,7 @@ fn block_digit(config: &OutputConfig, indent: &str, owner_indent: &str) -> usize
 /// quoted for reading back as another type, a block scalar when it has a line break,
 /// and `''` rather than nothing for the empty string inside a flow collection, where
 /// a tag alone would run into the delimiter.
-fn tagged_string_text(
-    s: &str,
-    config: &OutputConfig,
-    indent: &str,
-    digit: usize,
-    in_flow: bool,
-) -> Option<String> {
+fn tagged_string_text(s: &str, indent: &str, digit: usize, in_flow: bool) -> Option<String> {
     let text = if s.contains(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}']) {
         if in_flow {
             go_yaml_double_quoted_scalar(s)

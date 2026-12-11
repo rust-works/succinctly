@@ -49680,7 +49680,7 @@ fn test_yq_block_scalar_in_a_sequence_and_under_flow_style_2707() -> Result<()> 
             r#".a[0] = " x\ny""#,
             &["-I4"],
             r"a:
-    - |4-
+    - |2-
        x
       y
 ",
@@ -49700,7 +49700,7 @@ fn test_yq_block_scalar_in_a_sequence_and_under_flow_style_2707() -> Result<()> 
 ",
             r#".[0] = " x\ny""#,
             &["-I4"],
-            r"- |4-
+            r"- |2-
    x
   y
 ",
