@@ -120,6 +120,9 @@ acceptance criteria; it rejects 53 of them today and the default loader rejects 
 (each `lax:*` line removed from the manifest is a case now rejected; `4JVG`, two anchors on one scalar across lines, left it with #4851), with the 21 harder cases still
 tracked in #223 (`U99R`, a flow indicator right after a tag, left the manifest with #6293).
 
+The loader also reads one escape the spec does not define: `\'` in a double-quoted scalar is `'`, as go-yaml (and so `yq`) reads it ([#8759](https://github.com/rust-works/succinctly/issues/8759)).
+The validator still rejects it (`HRE5`), and JSON read as JSON refuses it, as `yq -p=json` does.
+
 ### What "accepted" means: the text is kept, not dropped
 
 For an accepted-but-invalid document the loader's job is to produce *some* value without

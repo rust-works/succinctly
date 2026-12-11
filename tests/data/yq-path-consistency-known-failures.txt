@@ -12,8 +12,8 @@
 # Currently empty — every corpus case agrees across both paths.
 #
 # The one category this file ever held, `invalid-escape` (cases 55WF and HRE5),
-# was retired by #1247: a double-quoted string with an escape yq rejects (\.,
-# \') used to leave the streaming transcoder mid-string with no way to roll
+# was retired by #1247: a double-quoted string with an escape that failed to
+# decode (\., and \' until #8759 read it as yq does) used to leave the streaming transcoder mid-string with no way to roll
 # back, so it emitted malformed JSON where the OwnedValue path emitted a clean
 # null. The transcoders now roll back to their entry position on failure --
 # `write_yaml_string_to_json` rewinds its own `&mut String`, and the streaming
