@@ -7487,7 +7487,7 @@ fn enforce_anchor_soundness_from(
     };
     for steps in &unresolvable {
         if let Some(node) = comment_tree_at_path_mut(comments, steps) {
-            node.meta_mut().anchor = None;
+            node.meta_mut().drop_alias();
         }
     }
     for (steps, key) in &unresolvable_keys {
@@ -14631,7 +14631,10 @@ fn strip_presentation_style_at_depth(
                 OwnedValue::Array(items) if items.is_empty() && tree.style() == "flow" => "flow",
                 _ => "",
             };
-            CommentTree::leaf(strip_core_tag(meta.with_style(style), None))
+            CommentTree::leaf(strip_core_tag(
+                meta.with_style(style).forgetting_alias_flow(),
+                None,
+            ))
         }
         CommentTree::Array(meta, items) => {
             let elements = match value {
@@ -14646,7 +14649,10 @@ fn strip_presentation_style_at_depth(
                 ""
             };
             CommentTree::array(
-                strip_core_tag(meta.with_style(style), Some("!!seq")),
+                strip_core_tag(
+                    meta.with_style(style).forgetting_alias_flow(),
+                    Some("!!seq"),
+                ),
                 items
                     .iter()
                     .enumerate()
@@ -14668,7 +14674,10 @@ fn strip_presentation_style_at_depth(
                 ""
             };
             CommentTree::object(
-                strip_core_tag(meta.with_style(style), Some("!!map")),
+                strip_core_tag(
+                    meta.with_style(style).forgetting_alias_flow(),
+                    Some("!!map"),
+                ),
                 fields
                     .iter()
                     .map(|(k, v)| {

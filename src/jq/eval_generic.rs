@@ -3636,9 +3636,24 @@ struct HeadFootComment {
     /// prints them apart from the document when it colors, and any other head comment as part
     /// of the document's text (#5416).
     head_is_header: bool,
+    /// On an `*alias` node whose target is a flow collection: the target's line comment (#8521).
+    /// The alias is written as `*name` and says none of this, but an alias the output cannot
+    /// resolve is dropped for the value it stood for, which prints as the target is spelled.
+    /// Same box, same reason as `tag`.
+    alias_flow: Option<Option<String>>,
 }
 
 impl HeadFootComment {
+    /// Whether the box holds nothing: what it was built for is gone.
+    fn is_unset(&self) -> bool {
+        self.head.is_empty()
+            && self.foot.is_empty()
+            && self.tag.is_none()
+            && self.spelling.is_none()
+            && self.preamble.is_none()
+            && self.alias_flow.is_none()
+    }
+
     /// `None` when there is no head, foot, tag, spelling or preamble, else boxed -- the one place
     /// this "only allocate when there's something to say" rule is defined, shared by every
     /// [`NodeMeta`] construction site that can produce head/foot/tag data (#2795 PR B, #4078,
@@ -3667,6 +3682,7 @@ impl HeadFootComment {
                 spelling,
                 preamble,
                 head_is_header,
+                alias_flow: None,
             }))
         }
     }
@@ -3682,6 +3698,55 @@ impl NodeMeta {
             style: "",
             anchor: None,
             head_foot_comment: None,
+        }
+    }
+
+    /// Note, on an `*alias` node, that its target is a flow collection with this line comment
+    /// (#8521): what [`Self::drop_alias`] writes in when the alias goes.
+    fn note_alias_target_flow(&mut self, comment: Option<String>) {
+        let hf = self.head_foot_comment.get_or_insert_with(Default::default);
+        hf.alias_flow = Some(comment);
+    }
+
+    /// This node without the note [`Self::note_alias_target_flow`] left (#8521): `-P` writes no
+    /// flow style, so an alias it drops is written as a block collection, as before the note.
+    #[must_use]
+    pub fn forgetting_alias_flow(mut self) -> Self {
+        if let Some(hf) = self.head_foot_comment.as_mut() {
+            hf.alias_flow = None;
+            if hf.is_unset() {
+                self.head_foot_comment = None;
+            }
+        }
+        self
+    }
+
+    /// Drop the `*alias` mark of this node, leaving the value it stood for to be written (#8521).
+    /// The value reads as its target does, so a flow collection is written in flow style with the
+    /// target's line comment, as a cursor read of the alias writes it. A mark that is no alias, or
+    /// whose target was no flow collection, is only cleared.
+    pub fn drop_alias(&mut self) {
+        let alias = matches!(self.anchor, Some(AnchorMark::Aliases(_)));
+        self.anchor = None;
+        if !alias {
+            return;
+        }
+        let flow = self
+            .head_foot_comment
+            .as_mut()
+            .and_then(|hf| hf.alias_flow.take());
+        if let Some(comment) = flow {
+            self.style = "flow";
+            if comment.is_some() {
+                self.comment = comment;
+            }
+            if self
+                .head_foot_comment
+                .as_ref()
+                .is_some_and(|hf| hf.is_unset())
+            {
+                self.head_foot_comment = None;
+            }
         }
     }
 
@@ -5081,7 +5146,7 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
     // #5416: the first document's head comments are the header yq reads before the document.
     let head_is_header =
         !own_head.is_empty() && cursor.is_some_and(DocumentCursor::is_first_document_content);
-    let own_meta = NodeMeta {
+    let mut own_meta = NodeMeta {
         comment: own_comment,
         style: own_style,
         anchor: own_anchor,
@@ -5106,6 +5171,14 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
             head_is_header,
         ),
     };
+    // #8521: an alias the output cannot resolve is written as its target is spelled.
+    if matches!(own_meta.anchor, Some(AnchorMark::Aliases(_))) {
+        if let Some(target) = cursor.and_then(DocumentCursor::alias_target_cursor) {
+            if kept_style(&target, VALUE_STYLE_STRING) == "flow" {
+                own_meta.note_alias_target_flow(target.line_comment_raw());
+            }
+        }
+    }
     if let Some(fields) = value.as_object_rendered() {
         let mut map = ObjectBuilder::new();
         let mut comment_map = IndexMap::new();
