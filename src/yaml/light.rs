@@ -4010,7 +4010,11 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
             }
             break;
         }
-        head_comment_lines_with_blanks(self.text, &ranges[..end], self.index.after_bom())
+        let mut lines =
+            head_comment_lines_with_blanks(self.text, &ranges[..end], self.index.after_bom());
+        // A block of blank lines is one blank (#8788): `null` / blank / `# f` / blank / `# g`.
+        lines.dedup_by(|next, prev| next.is_empty() && prev.is_empty());
+        lines
     }
 
     /// Shared decode for [`Self::head_comment_raw`]/[`Self::foot_comment_raw`].
