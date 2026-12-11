@@ -3576,8 +3576,8 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
     /// writers print them, on what follows the value, so they are read from the text.
     ///
     /// For a scalar or alias these are its whole head. For a flow collection they are the ones its
-    /// writer does not print itself: not the comment on the dash, nor a line the node or its dash
-    /// holds. A line the node holds as its foot is left out of both.
+    /// writer does not print itself: not the comment on the dash, nor a line the node, its dash or
+    /// its first entry holds. A line the node holds as its foot is left out of both.
     ///
     /// Empty for a document's content (whose head the index has), for a block collection (whose
     /// first entry holds such lines), for the pair of a flow sequence (`[k: v]`, likewise) and for
@@ -3614,14 +3614,15 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         if !properties_only(&text[start..pos]) {
             return Vec::new();
         }
-        // A collection's writer prints what its item's bare `-` holds as well (#8498, #4256).
+        // A collection's writer prints what its item's bare `-` holds as well (#8498, #4256),
+        // and a flow collection's what its first entry holds, inside it.
         let wrapper = node.sequence_item_wrapper().filter(|_| collection);
         let holds =
             |ranges: &[(u32, u32)], at: usize| ranges.iter().any(|&(from, _)| from as usize == at);
         let printed_elsewhere = |at: usize| {
             holds(node.index.get_foot_comments(node.bp_pos), at)
                 || collection
-                    && [Some(node), wrapper]
+                    && [Some(node), wrapper, node.first_child()]
                         .into_iter()
                         .flatten()
                         .any(|holder| holds(holder.index.get_head_comments(holder.bp_pos), at))

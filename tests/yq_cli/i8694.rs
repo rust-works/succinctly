@@ -73,6 +73,9 @@ fn a_line_printed_elsewhere_is_not_repeated_8694() -> Result<()> {
             ".[1]",
             "\"# i\\nx\\n# h\\n\"\n",
         ),
+        // The first entry of this one holds the line, and prints it inside, once (yq writes it
+        // above the collection).
+        ("{a:\n  # h\n  [1]}\n", ".a", "\"[\\n  # h\\n  1]\\n\"\n"),
         // The pair of a flow sequence keeps its comment inside.
         (
             "[\n  # h\n  k: v]\n",
