@@ -161,8 +161,9 @@ fn test_eval_all_over_whitespace_only_json_5478() -> Result<()> {
         &["--eval-all", "-p=json", "-o=json"],
     )?;
     assert_eq!((stdout.as_str(), code), ("null\n", 0), "{stderr}");
+    // #5721: YAML output spells the empty document as yq does, a blank line.
     let (stdout, stderr, code) = run_yq_files(".", &[blank.as_path()], &["--eval-all", "-p=json"])?;
-    assert_eq!((stdout.as_str(), code), ("null\n", 0), "{stderr}");
+    assert_eq!((stdout.as_str(), code), ("\n", 0), "{stderr}");
     Ok(())
 }
 
