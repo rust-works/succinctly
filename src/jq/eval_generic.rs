@@ -27,6 +27,7 @@
 
 use alloc::borrow::{Cow, ToOwned};
 use alloc::boxed::Box;
+use alloc::collections::btree_map::{BTreeMap, Entry};
 #[cfg(not(test))]
 use alloc::format;
 #[cfg(not(test))]
@@ -1838,26 +1839,38 @@ pub fn validate_cursor<S: EvalSemantics, C: DocumentCursor>(cursor: &C) -> Resul
     result
 }
 
-/// [`validate_cursor`] for a value about to be streamed rather than materialized (#8513).
+/// [`validate_cursor`] for values about to be streamed rather than materialized (#8513): each of
+/// `cursors` in turn, to the first failure.
 ///
 /// The streaming writers have no depth limit, so on a thread with a registered stack
 /// ([`with_stack_budget`](super::with_stack_budget)) the walk goes past [`MAX_NESTING_DEPTH`]
 /// while it has used little of that stack, leaving the rest for the writers; without one it stops
 /// there, as [`validate_cursor`] does. A refusal past the ceiling still names the ceiling.
-pub fn validate_streamed_cursor<S: EvalSemantics, C: DocumentCursor>(
-    cursor: &C,
+///
+/// An alias's target is not walked again for another alias, in this cursor or a later one, unless
+/// that alias is deeper (#8775): over `aN: &aN [*a(N-1), *a(N-1)]` the walk doubled with each line.
+pub fn validate_streamed_cursors<'c, S: EvalSemantics, C: DocumentCursor + 'c>(
+    cursors: impl IntoIterator<Item = &'c C>,
 ) -> Result<(), EvalError> {
-    let result = to_owned_cursor_at_depth::<S, _, CheckOnly>(
-        cursor,
-        None,
-        0,
-        0,
-        &streamed_depth_check,
-        &|_, _| None,
-        &[],
-    );
-    debug_assert_materialization_error(&result);
-    result
+    let checked = CheckedAliases::default();
+    for cursor in cursors {
+        if checked.standing(cursor, 0) == HoleStanding::Target {
+            continue;
+        }
+        let result = to_owned_cursor_at_depth_holed::<S, _, CheckOnly, CheckedAliases>(
+            cursor,
+            None,
+            0,
+            0,
+            &streamed_depth_check,
+            &|_, _| None,
+            &[],
+            &checked,
+        );
+        debug_assert_materialization_error(&result);
+        result?;
+    }
+    Ok(())
 }
 
 /// [`nesting_depth_check`], lifted while [`super::eval::native_stack_has_room`].
@@ -2107,7 +2120,8 @@ enum HoleStanding {
 /// its instantiation holds none of the hole's code.
 trait WalkHole<C: DocumentCursor> {
     const ACTIVE: bool;
-    fn standing(&self, child: &C) -> HoleStanding;
+    /// `depth` is the child's own.
+    fn standing(&self, child: &C, depth: usize) -> HoleStanding;
 }
 
 /// The walk of a document with nothing left out.
@@ -2116,7 +2130,7 @@ struct NoHole;
 impl<C: DocumentCursor> WalkHole<C> for NoHole {
     const ACTIVE: bool = false;
     #[inline(always)]
-    fn standing(&self, _: &C) -> HoleStanding {
+    fn standing(&self, _: &C, _: usize) -> HoleStanding {
         HoleStanding::Elsewhere
     }
 }
@@ -2129,13 +2143,44 @@ struct AroundTarget<'a, C> {
 
 impl<C: DocumentCursor> WalkHole<C> for AroundTarget<'_, C> {
     const ACTIVE: bool = true;
-    fn standing(&self, child: &C) -> HoleStanding {
+    fn standing(&self, child: &C, _: usize) -> HoleStanding {
         if child.same_node(self.target) {
             HoleStanding::Target
         } else if self.above.contains(&child.node_id()) {
             HoleStanding::OnPath
         } else {
             HoleStanding::Elsewhere
+        }
+    }
+}
+
+/// The holes of a validating walk (#8775): an alias whose target has been walked already, at the
+/// alias's depth or deeper, has nothing left to fail. A deeper alias walks it again, since it could
+/// reach the depth limit from there.
+#[derive(Default)]
+struct CheckedAliases {
+    /// By target node: the greatest depth it has been walked from.
+    deepest: core::cell::RefCell<BTreeMap<usize, usize>>,
+}
+
+impl<C: DocumentCursor> WalkHole<C> for CheckedAliases {
+    const ACTIVE: bool = true;
+    fn standing(&self, child: &C, depth: usize) -> HoleStanding {
+        let Some(target) = child.alias_target_cursor() else {
+            return HoleStanding::OnPath;
+        };
+        // Recorded before the walk: one that fails ends the whole validation, and an alias inside
+        // its own target is deeper, so it is walked on to the depth limit as before.
+        match self.deepest.borrow_mut().entry(target.node_id()) {
+            Entry::Occupied(seen) if *seen.get() >= depth => HoleStanding::Target,
+            Entry::Occupied(mut seen) => {
+                seen.insert(depth);
+                HoleStanding::OnPath
+            }
+            Entry::Vacant(unseen) => {
+                unseen.insert(depth);
+                HoleStanding::OnPath
+            }
         }
     }
 }
@@ -2406,10 +2451,10 @@ fn to_owned_cursor_at_depth_holed<
                 )?;
                 String::new()
             };
-            let standing = hole.standing(&value_cursor);
-            if H::ACTIVE {
-                // A hole is a `null` in a walk that keeps its members, whose keys this reads.
-                debug_assert!(B::KEEPS_MEMBERS);
+            let standing = hole.standing(&value_cursor, depth + 1);
+            // A hole is a `null` in a walk that keeps its members, whose keys this reads. A
+            // validating walk (`CheckedAliases`) keeps none and only skips.
+            if H::ACTIVE && B::KEEPS_MEMBERS {
                 // A key repeated beside the way to the hole is a member that is not the hole: the
                 // lookup that found it and this walk disagree about which one it is, and the
                 // caller leaves such a document to the whole-document route.
@@ -2501,7 +2546,7 @@ fn to_owned_cursor_at_depth_holed<
             let capacity = if sized { siblings.capacity() } else { 0 };
             let child = walk_member::<S, _, B, H>(
                 hole,
-                hole.standing(&elem_cursor),
+                hole.standing(&elem_cursor, depth + 1),
                 &elem_cursor,
                 C::REUSE_FIELD_VALUE.then(|| elem_cursor.value()),
                 capacity,
