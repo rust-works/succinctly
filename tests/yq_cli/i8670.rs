@@ -70,10 +70,10 @@ fn a_refusal_at_the_bottom_of_a_merged_chain_is_still_named() -> Result<()> {
     Ok(())
 }
 
-/// A source walked for one mapping is not walked again for the next, and the refusal of a later
-/// sibling is still reached.
+/// A source merged at several depths, written in one result or in two, and a later sibling's
+/// refusal still reached after the source was walked.
 #[test]
-fn a_source_merged_at_several_depths_is_checked_once_under_the_spec_flag() -> Result<()> {
+fn a_source_merged_at_several_depths_is_written_and_a_later_refusal_named() -> Result<()> {
     written(SPEC, SHARED, ".a.c", r#"{"q":1,"d":{"q":1,"r":2}}"#)?;
     written(
         SPEC,
@@ -81,9 +81,22 @@ fn a_source_merged_at_several_depths_is_checked_once_under_the_spec_flag() -> Re
         ".a.b, .a.c",
         "{\"q\":1,\"r\":2}\n{\"q\":1,\"d\":{\"q\":1,\"r\":2}}",
     )?;
-    refused(SPEC, SHARED, ".a", "!!int")?;
-    refused(SPEC, SHARED, ".a.e", "!!int")?;
-    refused(DEFAULT, SHARED, ".a", "!!int")?;
-    refused(DEFAULT, SHARED, ".a.e", "!!int")?;
+    // The default reading writes a source's own `<<` as a member.
+    written(
+        DEFAULT,
+        SHARED,
+        ".a.c",
+        r#"{"q":1,"d":{"<<":{"q":1},"r":2,"q":1}}"#,
+    )?;
+    written(
+        DEFAULT,
+        SHARED,
+        ".a.b, .a.c",
+        "{\"<<\":{\"q\":1},\"r\":2}\n{\"q\":1,\"d\":{\"<<\":{\"q\":1},\"r\":2,\"q\":1}}",
+    )?;
+    for args in [SPEC, DEFAULT] {
+        refused(args, SHARED, ".a", "!!int")?;
+        refused(args, SHARED, ".a.e", "!!int")?;
+    }
     Ok(())
 }

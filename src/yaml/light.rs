@@ -304,7 +304,8 @@ struct JsonWalk {
 struct MergeWalk {
     /// The merge sources walked ([`first_refused_merge_source`]'s `descend`).
     sources: alloc::collections::BTreeSet<usize>,
-    /// The mappings whose walk ([`first_refused_merge_source`]) found nothing. Kept apart from
+    /// The mappings with a `<<` whose walk ([`first_refused_merge_source`]) found nothing: the
+    /// ones the writer checks, so the set grows with the merges, not the mappings. Kept apart from
     /// `sources`: under the default reading a source's own `<<` is an ordinary member, so a source
     /// is walked otherwise than a mapping written in place.
     cleared: alloc::collections::BTreeSet<usize>,
@@ -7288,15 +7289,16 @@ fn refused_in_plain_field<W: AsRef<[u64]>>(
 ///
 /// Under the spec flag a source that is a mapping is walked in turn, depth first and in listed
 /// order, because yq's encoder refuses a `<<` that holds a non-mapping at any depth of the merge
-/// chain (#8631). `walked` holds the mappings already visited, so a source reached twice (or one
-/// that merges itself) is looked at once.
+/// chain (#8631). `walked` lives for the whole result ([`MergeWalk`]): it holds the sources already
+/// visited, so a source reached twice (or one that merges itself) is looked at once, and the
+/// mappings with a `<<` already cleared.
 ///
 /// Under either reading an ordinary field's complex key and value are walked first, where they come
 /// before the `<<` ([`refused_in_plain_node`]), as yq's encoder reaches them in document order.
 ///
-/// A mapping whose walk found nothing is not walked again in the same result (#8670): the writer
-/// checks every merged mapping it reaches, and the walk of an outer one has covered the inner ones
-/// already, so a chain of nested merged mappings would otherwise cost the square of its depth. Only
+/// A mapping with a `<<` whose walk found nothing is not walked again in the same result (#8670):
+/// the writer checks every merged mapping it reaches, and the walk of an outer one has covered the
+/// inner ones already, so a chain of nested merged mappings would otherwise cost the square of its depth. Only
 /// what a walk skipped as visited can hide a refusal from it, and that node's own walk, still
 /// running or ended, either names the refusal, ending the result, or finds none.
 fn first_refused_merge_source<W: AsRef<[u64]>>(
@@ -7368,6 +7370,7 @@ fn first_refused_merge_source<W: AsRef<[u64]>>(
             .rev()
             .find_map(|item| refused(item).or_else(|| descend(item, walked)))
     };
+    let mut merged = false;
     for field in YamlFields::raw(mapping.first_child()) {
         let key = field.key();
         let merges = if spec {
@@ -7375,6 +7378,7 @@ fn first_refused_merge_source<W: AsRef<[u64]>>(
         } else {
             is_merge_key_value(&key)
         };
+        merged |= merges;
         if !merges {
             // yq's encoder reaches an ordinary field's key and then its value before a later `<<`
             // of this mapping, so a refusal inside either is the one named (#8638, #8646).
@@ -7400,7 +7404,10 @@ fn first_refused_merge_source<W: AsRef<[u64]>>(
             return tag;
         }
     }
-    walked.cleared.insert(at);
+    // Only a mapping with a `<<` is checked by the writer, so only one is worth recording.
+    if merged {
+        walked.cleared.insert(at);
+    }
     None
 }
 
@@ -22692,7 +22699,7 @@ plain: hello
     /// walks cost the chain's size, not the square of its depth (#8670).
     #[test]
     fn merge_source_walks_of_a_nested_chain_are_linear_8670() {
-        for depth in [10, 40] {
+        for (spec, depth) in [(true, 10), (true, 40), (false, 10), (false, 40)] {
             let yaml = merge_chain_8670(depth, "end: 1");
             let index = YamlIndex::build(yaml.as_bytes()).unwrap();
             let doc = index.root(yaml.as_bytes()).first_child().unwrap();
@@ -22700,12 +22707,20 @@ plain: hello
             merge_walk_count::take();
             let mut mapping = field_8670(doc, "a");
             for _ in 0..depth {
-                assert_eq!(first_refused_merge_source(mapping, true, &mut walked), None);
+                assert_eq!(first_refused_merge_source(mapping, spec, &mut walked), None);
                 mapping = field_8670(mapping, "n");
             }
             // Each level's mapping, its key's mapping and the `{z: 3}` in it, the last level's
-            // `{end: 1}`, and `m` once. Walking each level afresh would cost the square of `depth`.
-            assert_eq!(merge_walk_count::take(), 3 * depth + 2, "depth {depth}");
+            // `{end: 1}`, and under the spec flag `m` once (the default reading walks a source's
+            // members, not the source). Walking each level afresh would cost the square of `depth`.
+            let sources = usize::from(spec);
+            assert_eq!(
+                merge_walk_count::take(),
+                3 * depth + 1 + sources,
+                "spec {spec} depth {depth}"
+            );
+            // Only the chain's levels merge, so only they are recorded.
+            assert_eq!(walked.cleared.len(), depth, "spec {spec} depth {depth}");
         }
     }
 
