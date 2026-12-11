@@ -19297,7 +19297,7 @@ fn stages_hold_retrying_bind(stages: &[Expr]) -> bool {
 /// reading only what they answer from (#725, #1629, #2168, #2666, #3856, #5654, #7565). yq mode
 /// keeps the fold, whose answer it has always had.
 fn stage_streams_past_lazy<S: EvalSemantics>(stage: &Expr) -> bool {
-    S::TAG == EvalTag::Jq && !answers_once(stage, true)
+    S::TAG == EvalTag::Jq && !answers_once(stage)
 }
 
 /// What a lazy stage's fold leaves to [`fold_pipe_stages_sink`] to run streaming (#8305), so a
@@ -19349,7 +19349,7 @@ fn rest_streams<S: EvalSemantics>(rest: RestTail<'_>) -> bool {
         Some(owner) if owner.len() == rest.stages().len() + 1 => owner.rest_streams_or_init(|s| {
             s[1..]
                 .iter()
-                .any(|stage| !crate::jq::tail_call::answers_once(stage, true))
+                .any(|stage| !crate::jq::tail_call::answers_once(stage))
         }),
         _ => rest.stages().iter().any(stage_streams_past_lazy::<S>),
     }
@@ -19367,7 +19367,7 @@ fn rest_streams_before_last<S: EvalSemantics>(rest: RestTail<'_>) -> bool {
             .rest_streams_before_last_or_init(|s| {
                 s[1..s.len() - 1]
                     .iter()
-                    .any(|stage| !crate::jq::tail_call::answers_once(stage, true))
+                    .any(|stage| !crate::jq::tail_call::answers_once(stage))
             }),
         _ => {
             let stages = rest.stages();
@@ -28616,12 +28616,8 @@ fn each_object_entries_generic<S: EvalSemantics, V: DocumentValue>(
         ),
         ObjectKey::Expr(key_expr) => {
             let escape = StashedEscape::new();
-            let flow = each_generic_settling::<S, V>(
-                key_expr,
-                value.clone(),
-                optional,
-                cursor,
-                &mut |item| {
+            let flow =
+                eval_each_generic::<S, V>(key_expr, value.clone(), optional, cursor, &mut |item| {
                     // #3293: a re-invocation after a stop is a `?//` retry
                     // inside `key_expr`; it supersedes whatever the
                     // retried-past call decided.
@@ -28644,8 +28640,7 @@ fn each_object_entries_generic<S: EvalSemantics, V: DocumentValue>(
                         Flow::Stopped { .. } => Demand::Stop,
                         Flow::Escaped(control) => escape.stop(control),
                     }
-                },
-            );
+                });
             escape.resume(flow, crate::jq::eval::direct_pattern_retry(key_expr))
         }
     }
@@ -28679,7 +28674,7 @@ fn each_object_value_generic<S: EvalSemantics, V: DocumentValue>(
 ) -> Flow {
     let escape = StashedEscape::new();
     let flow =
-        each_generic_settling::<S, V>(value_expr, value.clone(), optional, cursor, &mut |item| {
+        eval_each_generic::<S, V>(value_expr, value.clone(), optional, cursor, &mut |item| {
             // #3293: a re-invocation after a stop is a `?//` retry inside
             // `value_expr`; it supersedes whatever the retried-past call
             // decided.
@@ -29308,19 +29303,7 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
                 }
             }
         });
-        // #7460: `eval_each_pipe`'s rule, for a call that settles.
-        if S::TAG == EvalTag::Jq && tail.first_call_head_settles(true) {
-            settle_then_replay(
-                |collect| {
-                    eval_each_generic::<S, V>(first, value, optional, cursor, &mut |item| {
-                        collect(item)
-                    })
-                },
-                |item| driver.push(item),
-            )
-        } else {
-            eval_each_generic::<S, V>(first, value, optional, cursor, &mut driver)
-        }
+        eval_each_generic::<S, V>(first, value, optional, cursor, &mut driver)
     };
 
     crate::jq::eval::pipe_terminal_after_retry(
@@ -32570,9 +32553,8 @@ fn binary_fanout_each_generic<V: DocumentValue, S: EvalSemantics>(
     sink: &mut dyn Sink<V>,
 ) -> Flow {
     // #3296: decided once per operator, as in `eval::binary_fanout_each`;
-    // #4132 measured it, see docs/optimizations/jq-settled-operands.md. #7713: and calls that
-    // answer once, as there.
-    if crate::jq::eval::operands_settle::<S>(left, right) {
+    // #4132 measured it, see docs/optimizations/jq-settled-operands.md.
+    if settles_both(left, right) {
         binary_fanout_each_generic_with::<V, S>(
             settled_operand_strategy_generic(each_operand),
             left,
@@ -33884,7 +33866,7 @@ fn each_string_parts_generic<S: EvalSemantics, V: DocumentValue>(
         StringPart::Expr(expr) => {
             let escape = StashedEscape::new();
             let flow =
-                each_generic_settling::<S, V>(expr, value.clone(), optional, cursor, &mut |item| {
+                eval_each_generic::<S, V>(expr, value.clone(), optional, cursor, &mut |item| {
                     // #3293: a re-invocation after a stop is a `?//` retry inside
                     // the driven operand; it supersedes whatever the retried-past
                     // call decided.
@@ -34247,32 +34229,6 @@ fn stream_owned_outputs_generic<S: EvalSemantics, V: DocumentValue>(
     (out, control)
 }
 
-/// [`eval_each_generic`], run to its value first when `expr` calls a def and answers once, jq mode
-/// only (#7787): `eval::eval_each_settling`'s rule, for an object's key or value and a string
-/// interpolation's part.
-///
-/// Inline, with only the shape test (`tail_call::may_hold_call`) in front of the plain evaluation:
-/// a part that holds no call on its spine (`.name`, `.age`) costs one test, and the rest of the
-/// question is asked out of line (`eval::part_answers_once`). A part that does not settle is
-/// evaluated from this inline frame, with no frame of the question's under it (#7846).
-#[inline(always)]
-fn each_generic_settling<S: EvalSemantics, V: DocumentValue>(
-    expr: &Expr,
-    value: V,
-    optional: bool,
-    cursor: Option<V::Cursor>,
-    sink: &mut dyn Sink<V>,
-) -> Flow {
-    use crate::jq::tail_call::{may_hold_call, SPINE_DEPTH};
-    if S::TAG == EvalTag::Jq
-        && may_hold_call(expr, SPINE_DEPTH)
-        && crate::jq::eval::part_answers_once(expr)
-    {
-        return each_generic_settled::<S, V>(expr, value, optional, cursor, sink);
-    }
-    eval_each_generic::<S, V>(expr, value, optional, cursor, sink)
-}
-
 /// The generic evaluator's twin of `eval::each_lazy_arg` (#7870): an argument that is not eager is
 /// read lazily, or ahead when it is pure and probed, out of `eval_each_generic`'s frame.
 #[inline(never)]
@@ -34315,57 +34271,6 @@ fn each_probed_arg_generic<S: EvalSemantics, V: DocumentValue>(
     }
 }
 
-/// [`each_generic_settling`] for a part that answers once: run to its value, then replayed.
-#[inline(never)]
-fn each_generic_settled<S: EvalSemantics, V: DocumentValue>(
-    expr: &Expr,
-    value: V,
-    optional: bool,
-    cursor: Option<V::Cursor>,
-    sink: &mut dyn Sink<V>,
-) -> Flow {
-    settle_then_replay(
-        |collect| {
-            eval_each_generic::<S, V>(expr, value, optional, cursor, &mut |item| collect(item))
-        },
-        |item| sink.push(item),
-    )
-}
-
-/// `eval::settling_part_tests_7846`'s stack test for the generic evaluator's settling part.
-#[cfg(test)]
-mod settling_part_tests_7846 {
-    use super::*;
-    use crate::jq::eval::settling_part_tests_7846::{bound, STREAMED};
-
-    /// An address in the caller's native stack frame.
-    #[inline(never)]
-    fn stack_address() -> usize {
-        let marker = 0u8;
-        core::hint::black_box(core::ptr::addr_of!(marker)) as usize
-    }
-
-    #[test]
-    fn a_streamed_part_reaches_its_consumer_as_deep_as_the_plain_evaluation_7846() {
-        let part = bound(STREAMED);
-        let doc = b"true";
-        let index = crate::json::JsonIndex::build(doc);
-        let mut seen: Vec<usize> = Vec::new();
-        let mut probe = |_: GenericItem<crate::json::StandardJson<'_, Vec<u64>>>| {
-            seen.push(stack_address());
-            Demand::Continue
-        };
-        let value = index.root(doc).value();
-        let plain =
-            eval_each_generic::<JqSemantics, _>(&part, value.clone(), false, None, &mut probe);
-        let settling =
-            each_generic_settling::<JqSemantics, _>(&part, value, false, None, &mut probe);
-        assert!(matches!(plain, Flow::Exhausted) && matches!(settling, Flow::Exhausted));
-        assert_eq!(seen.len(), 4, "two outputs each");
-        assert_eq!(seen[..2], seen[2..], "the settling route adds no frame");
-    }
-}
-
 /// `eval_each_generic`, except that an `expr` which
 /// `eval::settles_before_consumer` is evaluated to completion before its
 /// output reaches `sink` (#3296) -- so a bound source's consumer, often the
@@ -34378,9 +34283,10 @@ fn settled_each_generic<S: EvalSemantics, V: DocumentValue>(
     cursor: Option<V::Cursor>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
-    // #7460: or a call whose body answers once, as `eval::fanout_arg_each_inner` settles it.
+    // #7460: or a call to a def that may recurse and answers once, as `eval::fanout_arg_each_inner`
+    // settles it.
     if !(settles_before_consumer(expr)
-        || (S::TAG == EvalTag::Jq && crate::jq::tail_call::call_head_settles(expr, true)))
+        || (S::TAG == EvalTag::Jq && crate::jq::tail_call::recursive_call_answers_once(expr)))
     {
         return eval_each_generic::<S, V>(expr, value, optional, cursor, sink);
     }
@@ -69565,7 +69471,6 @@ mod tests {
                         stages.rest_streams_before_last_or_init(|_| unreachable!("cached true"))
                     );
                     assert!(!stages.needs_path_context_or_init(|_| unreachable!("cached false")));
-                    assert!(!stages.holds_call_on_spine_or_init(|_| unreachable!("cached false")));
                 }
             }
             false

@@ -1897,19 +1897,10 @@ impl FuncDefData {
     }
 
     /// Whether this definition's body settles when its own recursive calls and bare parameters are
-    /// taken to, computing it with `classify` on the first call, for jq (`jq`) or yq mode (#7460):
-    /// the half of `tail_call::call_head_settles` that is a property of the definition.
-    pub(crate) fn call_settles_or_init(
-        &self,
-        jq: bool,
-        classify: impl FnOnce(&Expr) -> bool,
-    ) -> bool {
-        let slot = if jq {
-            &self.tail.call_jq
-        } else {
-            &self.tail.call_yq
-        };
-        memo(slot, || classify(&self.body))
+    /// taken to, computing it with `classify` on the first call (#7460): the half of
+    /// `tail_call::answers_once` that is a property of the definition, asked only in jq mode.
+    pub(crate) fn call_settles_or_init(&self, classify: impl FnOnce(&Expr) -> bool) -> bool {
+        memo(&self.tail.call_jq, || classify(&self.body))
     }
 
     /// Whether `body` reads any of the parameters by its bare name, computing it with `classify` on
@@ -1963,9 +1954,8 @@ struct TailMemo {
     settles_jq: core::cell::Cell<Option<bool>>,
     settles_yq: core::cell::Cell<Option<bool>>,
     /// Whether the body settles with the definition's own calls and bare parameters taken to
-    /// (`tail_call::call_head_settles`, #7460), in jq and yq mode.
+    /// (`tail_call::answers_once`, #7460), which only jq mode asks.
     call_jq: core::cell::Cell<Option<bool>>,
-    call_yq: core::cell::Cell<Option<bool>>,
     /// Whether a call to the definition may recurse (`tail_call::def_may_recurse`, #7787).
     may_recurse: core::cell::Cell<Option<bool>>,
     /// Whether the body reads a parameter by its bare name (`eval::bind_def_call_body`, #7699).
@@ -2125,9 +2115,8 @@ impl PipeFlags {
     const HOLDS_BIND: u32 = 4;
     const HOLDS_VAR: u32 = 5;
     const HOLDS_RETRYING_PATTERN_BIND: u32 = 6;
-    const HOLDS_CALL_ON_SPINE: u32 = 7;
-    const REST_STREAMS_BEFORE_LAST: u32 = 8;
-    const REST_STREAMS: u32 = 9;
+    const REST_STREAMS_BEFORE_LAST: u32 = 7;
+    const REST_STREAMS: u32 = 8;
 
     /// Known-bit mask of every flag whose settled `false` holds for any contiguous sub-slice
     /// (and for [`PipeStages::split_state_tail`]'s `[Shared(prefix), ...]` split).
@@ -2138,7 +2127,6 @@ impl PipeFlags {
         | Self::known_bit(Self::HOLDS_BIND)
         | Self::known_bit(Self::HOLDS_VAR)
         | Self::known_bit(Self::HOLDS_RETRYING_PATTERN_BIND)
-        | Self::known_bit(Self::HOLDS_CALL_ON_SPINE)
         | Self::known_bit(Self::REST_STREAMS_BEFORE_LAST)
         | Self::known_bit(Self::REST_STREAMS);
 
@@ -3138,16 +3126,6 @@ impl PipeStages {
     ) -> bool {
         self.flags
             .get_or_init(PipeFlags::HOLDS_RETRYING_PATTERN_BIND, || classify(self))
-    }
-
-    /// Whether any stage holds a call on its spine (`tail_call::may_hold_call`),
-    /// computing it with `classify` on the first call (#8394).
-    pub(crate) fn holds_call_on_spine_or_init(
-        &self,
-        classify: impl FnOnce(&[Expr]) -> bool,
-    ) -> bool {
-        self.flags
-            .get_or_init(PipeFlags::HOLDS_CALL_ON_SPINE, || classify(self))
     }
 
     /// Whether any stage strictly between the head and the last (`stages[1..len - 1]`)
@@ -7018,7 +6996,7 @@ mod tests {
         // Settling each new flag to `true` must not leak into any other slot.
         assert!(pipe.holds_retrying_pattern_bind_or_init(|_| true));
         assert!(pipe.holds_retrying_pattern_bind_or_init(|_| unreachable!("memoized")));
-        assert!(!pipe.holds_call_on_spine_or_init(|_| false));
+        assert!(!pipe.holds_var_or_init(|_| false));
         assert!(!pipe.rest_streams_before_last_or_init(|_| false));
         assert!(pipe.rest_streams_or_init(|_| true));
         assert!(pipe.rest_streams_or_init(|_| unreachable!("memoized")));
@@ -7027,7 +7005,7 @@ mod tests {
         assert!(pipe.holds_bind_or_init(|_| true));
         // A tail copy inherits settled `false`s and leaves `true`s unset.
         let copy = pipe.tail_copy(1, |_| 0, |_| 0);
-        assert!(!copy.holds_call_on_spine_or_init(|_| unreachable!("inherited false")));
+        assert!(!copy.holds_var_or_init(|_| unreachable!("inherited false")));
         assert!(!copy.rest_streams_before_last_or_init(|_| unreachable!("inherited false")));
         assert!(!copy.needs_path_context_or_init(|_| unreachable!("inherited false")));
         assert!(
@@ -7041,7 +7019,7 @@ mod tests {
         // Clone and `make_mut` start fresh.
         let cloned = pipe.clone();
         assert!(!cloned.holds_retrying_pattern_bind_or_init(|_| false));
-        assert!(cloned.holds_call_on_spine_or_init(|_| true));
+        assert!(cloned.holds_var_or_init(|_| true));
         pipe.make_mut().push(Expr::Identity);
         assert!(!pipe.holds_retrying_pattern_bind_or_init(|_| false));
         assert!(pipe.rest_streams_before_last_or_init(|_| true));

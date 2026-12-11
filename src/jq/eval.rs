@@ -3937,9 +3937,6 @@ pub(crate) struct BinaryFanoutRules {
     /// `compareOperator` does not clone its context read-only, and
     /// `(.zzz | key) == "zzz"` is `true` there, not `false` (v4.53.3).
     pub(crate) read_only: bool,
-    /// Whether this is jq mode (#7787): an `and`/`or` settles two operands that call a def and
-    /// answer once (`operands_settle`) only there, as arithmetic does.
-    pub(crate) jq: bool,
 }
 
 impl BinaryFanoutRules {
@@ -3963,7 +3960,6 @@ pub(crate) fn binary_fanout_rules<S: EvalSemantics>(op: EmptyOperandOp) -> Binar
         left_major: S::BINARY_FANOUT_IS_LEFT_MAJOR,
         read_only: S::READ_ONLY_ABSENT_KEY_IS_EMPTY
             && matches!(op, EmptyOperandOp::Arith(_) | EmptyOperandOp::Boolean),
-        jq: S::TAG == EvalTag::Jq,
     }
 }
 
@@ -5800,16 +5796,6 @@ pub(crate) fn pipe_holds_bind(stages: &PipeStages) -> bool {
 pub(crate) fn pipe_holds_retrying_pattern_bind(stages: &PipeStages) -> bool {
     stages.holds_retrying_pattern_bind_or_init(|stages| {
         stages.iter().any(contains_retrying_pattern_bind)
-    })
-}
-
-/// Whether any stage of a pipe holds a call on its spine (`tail_call::may_hold_call`),
-/// remembered on the pipe (#8394).
-pub(crate) fn pipe_holds_call_on_spine(stages: &PipeStages) -> bool {
-    stages.holds_call_on_spine_or_init(|stages| {
-        stages
-            .iter()
-            .any(|s| crate::jq::tail_call::may_hold_call(s, crate::jq::tail_call::SPINE_DEPTH))
     })
 }
 
@@ -12553,10 +12539,10 @@ where
     // recursion, as in `f(n - 1) as $a | f(n - 2) as $b | $a + $b` -- does
     // not run on top of the source's own frames. See
     // `settles_before_consumer`.
-    // #7460: so is a call whose body answers once (`tail_call::call_head_settles`), which reaches
-    // the shapes a recursion threads its state through (`Q(n - 1) as $q1 | ...`).
+    // #7460: so is a call to a def that may recurse and answers once, the shape a recursion
+    // threads its state through (`Q(n - 1) as $q1 | ...`), in jq mode.
     let flow = if settles_before_consumer(arg_expr)
-        || (S::TAG == EvalTag::Jq && super::tail_call::call_head_settles(arg_expr, true))
+        || (S::TAG == EvalTag::Jq && super::tail_call::recursive_call_answers_once(arg_expr))
     {
         settle_then_replay(
             |collect| eval_each::<W, S>(arg_expr, value, optional, collect),
@@ -13316,123 +13302,6 @@ fn each_probed_arg<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
 }
 
-/// [`eval_each`], run to its value first when `expr` calls a def and answers once (#7787): an
-/// object's key or value and a string interpolation's part drive the rest of the construction from
-/// their output sink, so an unsettled call there held its native frames while the next part ran
-/// (`{a: t, b: t}`, `"\(t)\(t)"`).
-///
-/// The question is answered before the evaluation, out of line ([`part_answers_once`]), and a part
-/// that does not settle is evaluated from this inline frame (#7846). Asked around the evaluation, in
-/// a frame of its own, it put that frame under every streamed part: a part that streams is what
-/// holds the recursion's native frames while the rest of the construction runs, so a tree recursion
-/// over a leaf with two outputs (`(foreach (1, 2) as $x (0; . + $x))`) was refused a level earlier
-/// than before #7787, where jq answers.
-#[inline(always)]
-fn eval_each_settling<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
-    expr: &Expr,
-    value: StandardJson<'a, W>,
-    optional: bool,
-    sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
-) -> Flow {
-    use super::tail_call::{may_hold_call, SPINE_DEPTH};
-    if S::TAG == EvalTag::Jq && may_hold_call(expr, SPINE_DEPTH) && part_answers_once(expr) {
-        return eval_each_settled::<W, S>(expr, value, optional, sink);
-    }
-    eval_each::<W, S>(expr, value, optional, sink)
-}
-
-/// Whether a part that holds a call on its spine answers once (`tail_call::answers_once`, jq
-/// mode): out of line, so its walk takes no room in the frame of the construction that asks it, and
-/// that frame is gone before the part runs (#7846). Asked by both evaluators' settling parts.
-#[inline(never)]
-pub(crate) fn part_answers_once(expr: &Expr) -> bool {
-    super::tail_call::answers_once(expr, true)
-}
-
-/// [`eval_each_settling`] for a part that answers once: run to its value, then replayed.
-#[inline(never)]
-fn eval_each_settled<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
-    expr: &Expr,
-    value: StandardJson<'a, W>,
-    optional: bool,
-    sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
-) -> Flow {
-    settle_then_replay(
-        |collect| eval_each::<W, S>(expr, value, optional, collect),
-        sink,
-    )
-}
-
-/// The parts the settle question is asked of (#7846), shared with `eval_generic`'s twin test.
-#[cfg(test)]
-pub(crate) mod settling_part_tests_7846 {
-    use super::*;
-    use crate::jq::tail_call::{may_hold_call, SPINE_DEPTH};
-
-    /// `src`'s last expression with every def it declares bound into it, as the evaluator binds
-    /// them: a call to a recursive def is an `Expr::DefCall` whose body still calls it by name.
-    pub(crate) fn bound(src: &str) -> Expr {
-        let mut program = crate::jq::parse(src).expect("parses");
-        let mut defs: Vec<Rc<FuncDefData>> = Vec::new();
-        while let Expr::FuncDef {
-            name,
-            params,
-            body,
-            then,
-            ..
-        } = program
-        {
-            let body = defs
-                .iter()
-                .fold(*body, |e, d| install_def_calls(&e, d, 0, false));
-            defs.push(Rc::new(FuncDefData::new(name, params, body)));
-            program = *then;
-        }
-        defs.iter()
-            .fold(program, |e, d| install_def_calls(&e, d, 0, false))
-    }
-
-    /// A call to a recursive def whose leaf yields two outputs: on the spine, and streaming.
-    pub(crate) const STREAMED: &str =
-        "def t: if . then (foreach (1, 2) as $x (0; . + $x)) else t end; t";
-    /// The same with a leaf that yields one: settled.
-    pub(crate) const SETTLED: &str = "def t: if . then 1 else t end; t";
-
-    #[test]
-    fn the_question_is_unchanged_by_where_it_is_asked_7846() {
-        let streamed = bound(STREAMED);
-        assert!(may_hold_call(&streamed, SPINE_DEPTH));
-        assert!(!part_answers_once(&streamed));
-        let settled = bound(SETTLED);
-        assert!(may_hold_call(&settled, SPINE_DEPTH));
-        assert!(part_answers_once(&settled));
-    }
-
-    /// A part that streams reaches its consumer at the stack depth the plain evaluation reaches it
-    /// at: the settle question leaves no frame under it. With one (#7787's out-of-line wrapper
-    /// around the evaluation), every suspended level of a tree recursion through a string
-    /// interpolation or an object paid for it, and `"\(f($n - 1))\(f($n - 1))"` over a two-output
-    /// leaf was refused at depth 12, where jq answers.
-    #[test]
-    fn a_streamed_part_reaches_its_consumer_as_deep_as_the_plain_evaluation_7846() {
-        let part = bound(STREAMED);
-        let doc = b"true";
-        let index = crate::json::JsonIndex::build(doc);
-        let cursor = index.root(doc);
-        let mut seen: Vec<usize> = Vec::new();
-        let mut probe = |_: Item<'_, Vec<u64>>| {
-            seen.push(stack_address());
-            Demand::Continue
-        };
-        let plain = eval_each::<Vec<u64>, JqSemantics>(&part, cursor.value(), false, &mut probe);
-        let settling =
-            eval_each_settling::<Vec<u64>, JqSemantics>(&part, cursor.value(), false, &mut probe);
-        assert!(matches!(plain, Flow::Exhausted) && matches!(settling, Flow::Exhausted));
-        assert_eq!(seen.len(), 4, "two outputs each");
-        assert_eq!(seen[..2], seen[2..], "the settling route adds no frame");
-    }
-}
-
 /// Demand-forwarding twin of [`build_string_parts`] (#2180 WP2b), jq mode
 /// only -- yq mode's own string interpolation isn't a fan-out generator at
 /// all (see [`eval_string_interpolation`]'s own doc comment), so it never
@@ -13471,7 +13340,7 @@ fn each_string_parts<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         }
         StringPart::Expr(expr) => {
             let escape = StashedEscape::new();
-            let flow = eval_each_settling::<W, S>(expr, value.clone(), optional, &mut |item| {
+            let flow = eval_each::<W, S>(expr, value.clone(), optional, &mut |item| {
                 // #3293: a re-invocation after a stop is a `?//` retry inside the
                 // driven operand; it supersedes whatever the retried-past call decided.
                 escape.begin();
@@ -13560,7 +13429,7 @@ fn each_object_entries<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         ObjectKey::Bare => unreachable!("a bare entry is collected, not streamed"), // patchcov: coverage tolerate-line reason="unreachable: the Expr::Object arm of eval_each sends a construction holding a bare entry down yq_object_route's Union route, so a bare entry never reaches the streaming fan-out (#2783)"
         ObjectKey::Expr(key_expr) => {
             let escape = StashedEscape::new();
-            let flow = eval_each_settling::<W, S>(key_expr, value.clone(), optional, &mut |item| {
+            let flow = eval_each::<W, S>(key_expr, value.clone(), optional, &mut |item| {
                 // #3293: a re-invocation after a stop is a `?//` retry inside the
                 // driven operand; it supersedes whatever the retried-past call decided.
                 escape.begin();
@@ -13614,7 +13483,7 @@ fn each_object_value<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
 ) -> Flow {
     let escape = StashedEscape::new();
-    let flow = eval_each_settling::<W, S>(value_expr, value.clone(), optional, &mut |item| {
+    let flow = eval_each::<W, S>(value_expr, value.clone(), optional, &mut |item| {
         // #3293: a re-invocation after a stop is a `?//` retry inside the
         // driven operand; it supersedes whatever the retried-past call decided.
         escape.begin();
@@ -14031,16 +13900,7 @@ fn eval_each_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 }
             }
         };
-        // #7460: a call that settles runs to its one value before the rest of the pipe runs on it,
-        // so a recursion piping one call into the next holds its depth on the stack, not its calls.
-        if S::TAG == EvalTag::Jq && super::tail_call::call_head_settles(first, true) {
-            settle_then_replay(
-                |collect| eval_each::<W, S>(first, value, optional, collect),
-                &mut driver,
-            )
-        } else {
-            eval_each::<W, S>(first, value, optional, &mut driver)
-        }
+        eval_each::<W, S>(first, value, optional, &mut driver)
     };
 
     pipe_terminal_after_retry(
@@ -23045,7 +22905,7 @@ fn binary_fanout_each<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // 2-term one, and settling operands that call no `def` loses. Kept as is;
     // the numbers and the evidence are in
     // docs/optimizations/jq-settled-operands.md.
-    if operands_settle::<S>(left, right) {
+    if settles_both(left, right) {
         binary_fanout_each_with::<W, S>(
             settled_operand_strategy(each_operand),
             left,
@@ -23620,10 +23480,7 @@ pub(crate) fn boolean_fanout_each(
     sink: &mut dyn FnMut(bool) -> Demand,
 ) -> Flow {
     // #3296: decided once per operator, as in `binary_fanout_each`.
-    // #7787: an `and`/`or` whose two operands each hold a call that may recurse (`t and t`) settles
-    // them, as arithmetic does; the right one is asked first, so `old and .active` asks only that
-    // `.active` is no call.
-    if settles_both(left, right) || (rules.jq && operands_both_hold_calls(left, right)) {
+    if settles_both(left, right) {
         boolean_fanout_each_with(
             settled_operand_strategy(each_operand),
             left,
@@ -41865,24 +41722,6 @@ impl<'p> RestTail<'p> {
                 .first()
                 .is_some_and(contains_retrying_pattern_bind),
         }
-    }
-
-    /// Whether the first stage of this tail is a call head that settles
-    /// (`tail_call::call_head_settles`), using the owner's cached spine-call memo
-    /// when available (#8394).
-    #[inline]
-    pub(crate) fn first_call_head_settles(self, jq: bool) -> bool {
-        self.stages.first().is_some_and(|first| {
-            if !crate::jq::tail_call::could_hold_call(first) {
-                return false;
-            }
-            if let Some(owner) = self.owner {
-                if !pipe_holds_call_on_spine(owner) {
-                    return false;
-                }
-            }
-            crate::jq::tail_call::call_head_settles(first, jq)
-        })
     }
 
     /// The tail after its first stage.
@@ -124913,57 +124752,6 @@ pub(crate) fn settles_before_consumer(expr: &Expr) -> bool {
 /// question costs, never its answer.
 pub(crate) fn settles_both(left: &Expr, right: &Expr) -> bool {
     settles_both_with(left, right, settle_probe, settles_before_consumer)
-}
-
-/// Whether a binary operator in mode `S` settles its operands before their consumer (#3296):
-/// [`settles_both`], or, in jq mode, both operands are calls that answer at most once by
-/// [`call_head_settles`](super::tail_call::call_head_settles), which also reads a call whose
-/// definition's body uses `try`, `label`, `reduce`, an object, a builtin that answers once or
-/// another def (#7713). A tree recursion over such a body (`count` adding the counts of `.[0]`
-/// and `.[1]`) ran each call inside the other operand's output sink, so every call ever made
-/// held its native frames and depth 13 (8,192 leaves) was refused.
-pub(crate) fn operands_settle<S: EvalSemantics>(left: &Expr, right: &Expr) -> bool {
-    settles_both(left, right) || (S::TAG == EvalTag::Jq && operand_pair_settles(left, right))
-}
-
-/// The jq-mode half of [`operands_settle`] (#7787): one operand calls a def and answers once
-/// (`call_head_settles`), and the other answers once (`tail_call::answers_once`), whichever side
-/// the call is on. With an unsettled call operand the other operand, and everything after the
-/// operator, ran inside the call's output sink: `t + (t // 0)`, `first(t) + first(t)`,
-/// `getpath(["a"]) + t`.
-#[inline(always)]
-pub(crate) fn operand_pair_settles(left: &Expr, right: &Expr) -> bool {
-    use super::tail_call::{may_hold_call, SPINE_DEPTH};
-    // The shape test first, on both sides and inline: an operator whose operands hold no call on
-    // their spine (`.age > 30`, `$n - 1`) answers here, without a call.
-    let (left_calls, right_calls) = (
-        may_hold_call(left, SPINE_DEPTH),
-        may_hold_call(right, SPINE_DEPTH),
-    );
-    (left_calls || right_calls) && operand_pair_answers_once(left, right, left_calls, right_calls)
-}
-
-/// Whether both operands hold a call that may recurse on their spine and answer once (#7787): the
-/// `and`/`or` half of [`operand_pair_settles`].
-#[inline(always)]
-fn operands_both_hold_calls(left: &Expr, right: &Expr) -> bool {
-    use super::tail_call::{may_hold_call, SPINE_DEPTH};
-    may_hold_call(right, SPINE_DEPTH)
-        && may_hold_call(left, SPINE_DEPTH)
-        && operand_pair_answers_once(left, right, true, true)
-}
-
-/// [`operand_pair_settles`] past its shape test: the operand that holds a call and the other one
-/// both answer once.
-#[inline(never)]
-fn operand_pair_answers_once(
-    left: &Expr,
-    right: &Expr,
-    left_calls: bool,
-    right_calls: bool,
-) -> bool {
-    use super::tail_call::answers_once;
-    (left_calls || right_calls) && answers_once(left, true) && answers_once(right, true)
 }
 
 /// How many nodes the probe in [`settles_both`] spends on an operand before

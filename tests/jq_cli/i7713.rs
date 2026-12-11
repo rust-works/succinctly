@@ -191,14 +191,11 @@ fn a_recursion_through_two_modules_answers_7713() -> Result<()> {
     Ok(())
 }
 
-/// The leaves and the binary tree at depth 16 (65,536 leaves) on the shipped evaluators
-/// (`run_jq_shipped`, the machine off), which still run them in yq mode, through the library's
-/// `set_call_machine(false)`, `eval_lenient` and value entry, and for an extension program the
-/// machine declines or gives back: #7713's settle rule, kept by #7977 step 11, holds them at their
-/// depth, where without it each `+` row and the tree are refused at depth 13. jq 1.7.1 answers each
-/// (`/usr/bin/jq -nc`).
+/// The leaves and the binary tree at depth 16 (65,536 leaves) on the call machine, which runs them
+/// by default; the shipped evaluators held them there until #8332 deleted their jq-only settle
+/// rule. jq 1.7.1 answers each (`/usr/bin/jq -nc`).
 #[test]
-fn a_tree_recursion_over_any_leaf_answers_on_the_shipped_evaluators_7713() -> Result<()> {
+fn a_tree_recursion_over_any_leaf_answers_at_depth_16_on_the_machine_7713() -> Result<()> {
     for leaf in LEAVES {
         let plus = match *leaf {
             "tostring" => format!("\"{}\"\n", "0".repeat(65536)),
@@ -212,20 +209,53 @@ fn a_tree_recursion_over_any_leaf_answers_on_the_shipped_evaluators_7713() -> Re
             let program = format!(
                 "def own: {leaf}; def t($n): if $n == 0 then own else {comb} end; 0 | t(16)"
             );
-            let (out, err, code) = run_jq_shipped(&["-nc", &program], None)?;
+            let (out, err, code) = run_jq_full(&["-nc", &program], None)?;
             assert_eq!((out.as_str(), code), (want.as_str(), 0), "{program}: {err}");
         }
     }
-    let mut tree = "1".to_string();
-    for _ in 0..16 {
-        tree = format!("[{tree},{tree}]");
-    }
-    for program in [
-        "def count: if type == \"array\" then (.[0] | count) + (.[1] | count) else 1 end; count",
-        "def sum: if type == \"array\" then (.[0] | sum) + (.[1] | sum) else . end; sum",
-    ] {
-        let (out, err, code) = run_jq_shipped(&["-c", program], Some(&tree))?;
+    let tree = binary_tree(16);
+    for program in [COUNT, SUM] {
+        let (out, err, code) = run_jq_full(&["-c", program], Some(&tree))?;
         assert_eq!((out.as_str(), code), ("65536\n", 0), "{program}: {err}");
     }
+    Ok(())
+}
+
+/// `1` nested in pairs `n` deep: a binary tree of `2^n` leaves.
+fn binary_tree(n: u32) -> String {
+    let mut tree = "1".to_string();
+    for _ in 0..n {
+        tree = format!("[{tree},{tree}]");
+    }
+    tree
+}
+
+const COUNT: &str =
+    "def count: if type == \"array\" then (.[0] | count) + (.[1] | count) else 1 end; count";
+const SUM: &str = "def sum: if type == \"array\" then (.[0] | sum) + (.[1] | sum) else . end; sum";
+
+/// The shipped evaluators' floor since #8332 (`run_jq_shipped`, the machine off), which still run
+/// these programs in yq mode, through the library's `set_call_machine(false)`, and for an
+/// extension program the machine declines or gives back: without the jq-only settle rule a `+`
+/// over a leaf the shared rule does not settle (`try 1`) and the binary tree answer at depth 12
+/// (4,096 leaves) and are refused at 13, on every build and chip measured. Pinned on purpose: a
+/// change to the floor is a change to ADR-0032's #8332 amendment. jq 1.7.1 answers each
+/// (`/usr/bin/jq -nc`).
+#[test]
+fn a_tree_recursion_answers_to_depth_12_on_the_shipped_evaluators_8332() -> Result<()> {
+    let refused = |err: &str| err.trim_end().ends_with("exceeded maximum recursion depth");
+    let plus = |n: u32| {
+        format!("def own: try 1; def t($n): if $n == 0 then own else t($n - 1) + t($n - 1) end; 0 | t({n})")
+    };
+    let (out, err, code) = run_jq_shipped(&["-nc", &plus(12)], None)?;
+    assert_eq!((out.as_str(), code), ("4096\n", 0), "{err}");
+    let (out, err, code) = run_jq_shipped(&["-c", COUNT], Some(&binary_tree(12)))?;
+    assert_eq!((out.as_str(), code), ("4096\n", 0), "{err}");
+    let (out, err, code) = run_jq_shipped(&["-nc", &plus(13)], None)?;
+    assert_eq!((out.as_str(), code), ("", 5));
+    assert!(refused(&err), "{err}");
+    let (out, err, code) = run_jq_shipped(&["-c", COUNT], Some(&binary_tree(13)))?;
+    assert_eq!((out.as_str(), code), ("", 5));
+    assert!(refused(&err), "{err}");
     Ok(())
 }

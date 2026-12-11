@@ -853,7 +853,6 @@ succinctly::jq::array_index::memo::note_wide::<succinctly::json::light::JsonElem
 succinctly::jq::array_index::memo::register
 <succinctly::jq::eval_generic::LazySeq<succinctly::json::light::StandardJson>>::push_map_in_place
 <core::cell::once::OnceCell<alloc::vec::Vec<(usize, core::option::Option<succinctly::jq::value::OwnedValue>)>>>::try_init::<<core::cell::once::OnceCell<alloc::vec::Vec<(usize, core::option::Option<succinctly::jq::value::OwnedValue>)>>>::get_or_init<succinctly::jq::value::bridge_provenance::shared_for<succinctly::jq::eval::bridge_shared_for_value<succinctly::jq::eval::JqSemantics, alloc::vec::Vec<u64>>::{closure#0}>::{closure#0}::{closure#1}>::{closure#0}, !>
-succinctly::jq::tail_call::may_hold_call_on_spine
 succinctly::cli::jq_runner::window::plain_seq_ends_in
 succinctly::jq::array_index::len_checked_memoized::<succinctly::json::light::JsonElements>
 core::ptr::drop_glue::<alloc::vec::Vec<succinctly::jq::eval_generic::Instruction>>
@@ -1423,7 +1422,6 @@ succinctly::jq::eval_generic::eval_single::<succinctly::jq::eval::JqSemantics, s
 <succinctly::jq::parser::Parser>::parse_shadowable_special_form::<<succinctly::jq::parser::Parser>::parse_limit_expr>
 <succinctly::cli::jq_runner::InputLocations>::resolve
 succinctly::cli::front_matter::stream_bom_cuts::<core::iter::adapters::map::Map<core::slice::iter::Iter<alloc::vec::Vec<u8>>, <alloc::vec::Vec<u8>>::as_slice>>
-succinctly::jq::tail_call::may_hold_call_in_wrapper
 <clap_builder::builder::value_parser::MapValueParser<clap_builder::builder::value_parser::OsStringValueParser, succinctly::cli::jq_text::{closure#0}> as clap_builder::builder::value_parser::AnyValueParser>::type_id
 succinctly::jq::eval::trailing_identity_optional
 core::ptr::drop_glue::<succinctly::cli::jq_stream_errors::Reader<alloc::boxed::Box<dyn succinctly::cli::jq_stream_errors::StreamSource>>>
