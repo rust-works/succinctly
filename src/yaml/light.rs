@@ -7333,10 +7333,11 @@ fn first_refused_merge_source<W: AsRef<[u64]>>(
     // The refusal inside a source that is a mapping. Under the spec flag, its own `<<` entries
     // and fields. Under the default reading yq writes the source's members as they are, its own
     // `<<` an ordinary member, so only what is inside them is refused (#8646).
-    let descend = |source: YamlCursor<'_, W>, walked: &mut MergeWalk|
-     -> Option<String> {
+    let descend = |source: YamlCursor<'_, W>, walked: &mut MergeWalk| -> Option<String> {
         let node = named(source)?;
-        if !matches!(classify_merge_node(node), MergeNode::Mapping) || !walked.sources.insert(node.bp_pos) {
+        if !matches!(classify_merge_node(node), MergeNode::Mapping)
+            || !walked.sources.insert(node.bp_pos)
+        {
             return None;
         }
         if spec {
@@ -7348,8 +7349,7 @@ fn first_refused_merge_source<W: AsRef<[u64]>>(
     // The refused one of a sequence's sources. Under the default reading only an alias counts,
     // and yq folds them last listed first, so the last one that is refused, or that holds a
     // refusal, is named.
-    let among = |mut items: YamlElements<'_, W>, walked: &mut MergeWalk|
-     -> Option<String> {
+    let among = |mut items: YamlElements<'_, W>, walked: &mut MergeWalk| -> Option<String> {
         let mut aliases = Vec::new();
         while let Some((item, rest)) = items.uncons_cursor() {
             let item = item.resolve_bare_seq_item();
@@ -22663,10 +22663,12 @@ plain: hello
 
     /// The mapping `name` holds in `mapping`.
     fn field_8670<'a>(mapping: YamlCursor<'a, Vec<u64>>, name: &str) -> YamlCursor<'a, Vec<u64>> {
-        YamlFields::raw(mapping.first_child())
-            .find(|field| field.key().key_string() == name)
-            .unwrap_or_else(|| panic!("no field {name}"))
-            .value_cursor()
+        for field in YamlFields::raw(mapping.first_child()) {
+            if field.key().key_string() == name {
+                return field.value_cursor();
+            }
+        }
+        panic!("no field {name}")
     }
 
     /// A chain of `depth` nested mappings under `a`, each merging `m` and holding one complex key
