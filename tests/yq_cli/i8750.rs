@@ -103,3 +103,28 @@ fn a_tagged_or_styled_blank_first_block_reads_back_8750() -> Result<()> {
     }
     Ok(())
 }
+
+/// A string read from JSON is written as a block by the encoder's rules (#3587), and its digit
+/// counts from its owner too.
+#[test]
+fn a_json_sourced_blank_first_block_reads_back_at_every_indent_8750() -> Result<()> {
+    let json = ["-o=json", "-I=0"];
+    for doc in [
+        r#"[{"k":" x\ny"}]"#,
+        r#"[" x\ny"]"#,
+        r#"[[" x\ny"]]"#,
+        r#"{"a":[{"k":"\tx\ny"}]}"#,
+        r#"{"a":{"b":" x\ny"}}"#,
+    ] {
+        let value = run(".", doc, &["-p", "json", "-o=json", "-I=0"])?;
+        for step in 2..=9 {
+            let written = run(".", doc, &["-p", "json", &format!("-I{step}")])?;
+            assert_eq!(
+                run(".", &written, &json)?,
+                value,
+                "-I{step} over {doc} wrote {written:?}"
+            );
+        }
+    }
+    Ok(())
+}

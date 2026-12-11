@@ -2426,8 +2426,10 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                 //
                 // #3587: block context (a bare scalar root has none), where a JSON string
                 // holding a line break can be a literal block.
-                let block =
-                    (indent_spaces != 0 && !indent.is_empty()).then_some((indent, indent_spaces));
+                // #8750: the step is the indentation indicator of a block here, so it is the
+                // column of the content less that of its owner, as for a source block scalar.
+                let block = (indent_spaces != 0 && !indent.is_empty())
+                    .then_some((indent, block_digit.unwrap_or(indent_spaces)));
                 // #6737: a comment after a plain scalar the source folded across lines is written
                 // after the value (and a comment on its key's line moves there), which a literal
                 // block would take as a line of its own text. A document with trailing comments keeps the
