@@ -11,8 +11,8 @@ use crate::run_yq_stdin;
 /// A merge of a source that itself merges.
 const CHAIN: &str =
     "base: &base {p: 1, q: 2}\nmid: &mid\n  <<: *base\n  r: 3\na:\n  - <<: *mid\n    z: 3\n";
-/// The same through two sources, with an own key on each side of the source's `<<` and one after
-/// the outer `<<`: the members replace `p: 9`, the earlier-listed source wins, and `q: 8` stays.
+/// The same through two sources, with own keys beside the source's `<<` and the outer one: `p: 9`
+/// and `q: 8` are listed, so the members fill in `s` alone.
 const SOURCES: &str = "b1: &b1 {p: 1, q: 2}\nb2: &b2 {s: 4, p: 5}\nmid: &mid\n  p: 9\n  <<: [*b1, *b2]\n  r: 3\na:\n  <<: *mid\n  z: 3\n  q: 8\n";
 /// Three links, and a source named twice at each.
 const DEEP: &str = "x0: &x0 {k0: 0}\nx1: &x1 {<<: [*x0, *x0], k1: 1}\nx2: &x2 {<<: [*x1, *x1], k2: 2}\na: {<<: *x2}\n";
@@ -63,13 +63,47 @@ fn deleting_a_merge_source_writes_its_members_8502() -> Result<()> {
 
 #[test]
 fn a_sequence_of_sources_resolves_alike_on_both_routes_8502() -> Result<()> {
-    let want = "p: 1\ns: 4\nr: 3\nz: 3\nq: 8\n";
+    let want = "p: 9\ns: 4\nr: 3\nz: 3\nq: 8\n";
     assert_eq!(yq(SOURCES, ".a", &[])?, want);
     assert_eq!(yq(SOURCES, ".a | .", &[])?, want);
-    let want = "- p: 1\n  s: 4\n  r: 3\n  z: 3\n  q: 8\n";
+    let want = "- p: 9\n  s: 4\n  r: 3\n  z: 3\n  q: 8\n";
     assert_eq!(yq(SOURCES, "[.a]", &[])?, want);
     assert_eq!(yq(DEEP, ".a", &[])?, "{k0: 0, k1: 1, k2: 2}\n");
     assert_eq!(yq(DEEP, ".a", &["-P"])?, "k0: 0\nk1: 1\nk2: 2\n");
+    Ok(())
+}
+
+#[test]
+fn a_key_listed_beside_the_merge_keeps_its_value_8502() -> Result<()> {
+    // A source overrides what it merges, and a mapping overrides what it merges from several
+    // sources: neither may lose to the source's own `<<`.
+    let source_override = "m0: &m0 {q: 7, n: 1}\nm1: &m1 {<<: *m0, q: 8}\na:\n  q: 1\n  <<: *m1\n";
+    let own_override =
+        "m0: &m0 {p: 1}\nm1: &m1 {<<: *m0}\nm2: &m2 {p: 2}\na:\n  <<: [*m1, *m2]\n  p: 7\n";
+    for filter in [".a", ".a | ."] {
+        assert_eq!(
+            yq(source_override, filter, &[])?,
+            "q: 8\nn: 1\n",
+            "{filter}"
+        );
+        assert_eq!(yq(own_override, filter, &[])?, "p: 7\n", "{filter}");
+    }
+    let sources = "b1: &b1 {x: 1}\nb2: &b2 {x: 2, y: 2}\nm: &m {<<: [*b1, *b2]}\na: {<<: *m}\n";
+    for filter in [".a", ".a | ."] {
+        let out = yq(sources, filter, &["-o=json", "-I=0"])?;
+        assert_eq!(out, "{\"<<\":[{\"x\":1},{\"x\":2,\"y\":2}]}\n", "{filter}");
+        let back = yq(&yq(sources, filter, &[])?, ".x * 10 + .y", &[])?;
+        assert_eq!(back, "12\n", "{filter}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_merge_with_one_source_still_an_alias_is_left_to_it_8502() -> Result<()> {
+    // `*b1` still merges, and by yq's rules replaces the `x: 0` written before it.
+    let input = "b1: &b1 {x: 1}\nb2: &b2 {s: 4}\nm: &m {x: 0, <<: [*b1, *b2]}\na: {<<: *m}\n";
+    let out = yq(input, "[.b1, .a]", &[])?;
+    assert_eq!(out, "- &b1 {x: 1}\n- {x: 0, <<: [*b1, {s: 4}]}\n");
     Ok(())
 }
 

@@ -6308,10 +6308,10 @@ impl<'a, W: AsRef<[u64]>> YamlFields<'a, W> {
     ///
     /// Such an entry is a merged source's own `<<`, which the rendering copies in as data. A YAML
     /// writer cannot keep it: its alias names a node outside the result, and the node written in
-    /// its place (`<<: {x: 1}`) merges nothing when read back. Resolved by the rule the rest of
-    /// the rendering follows: a sequence of sources is folded in reverse, a member replaces an own
-    /// key written before the `<<`, and an own key written after it replaces the member. The DOM
-    /// writer's `splice_unresolved_merges` is the same rule over an owned value.
+    /// its place (`<<: {x: 1}`) merges nothing when read back. Its members are added under the
+    /// keys the list does not already hold, so every other key reads as before; of a sequence of
+    /// sources the earlier-listed wins. The DOM writer's `splice_unresolved_merges` is the same
+    /// rule over an owned value.
     fn with_source_merges_resolved(self) -> Self {
         // `--yaml-fix-merge-anchor-to-spec` resolves a source's `<<` already.
         if merge_anchor_to_spec() {
@@ -6880,21 +6880,24 @@ fn resolve_source_merges<'a, W: AsRef<[u64]>>(
     {
         return None;
     }
+    // The keys the list holds beside the `<<` keep their values. Their position says nothing about
+    // which side of the source's `<<` they were written on: the rendering has folded them.
+    let listed: BTreeSet<String> = fields
+        .iter()
+        .filter(|(key, value)| !is_resolvable_merge(*key, *value))
+        .filter_map(|(key, _)| {
+            let key_value = key.value();
+            let (name, is_fallback) = key_value.key_string_kind();
+            (!is_fallback).then(|| name.into_owned())
+        })
+        .collect();
     let mut entries = Vec::with_capacity(fields.len());
     let mut positions = KeyPositions::default();
-    for (i, (key, value)) in fields.iter().copied().enumerate() {
+    for (key, value) in fields.iter().copied() {
         if !is_resolvable_merge(key, value) {
             upsert_field(&mut entries, &mut positions, key, value, &key.value());
             continue;
         }
-        let own_after: BTreeSet<String> = fields[i + 1..]
-            .iter()
-            .filter_map(|(key, _)| {
-                let key_value = key.value();
-                let (name, is_fallback) = key_value.key_string_kind();
-                (!is_fallback).then(|| name.into_owned())
-            })
-            .collect();
         for source in merge_sources(value).into_iter().rev() {
             let members = match resolved.get(&source.bp_pos) {
                 Some(members) => members.clone(),
@@ -6911,7 +6914,7 @@ fn resolve_source_merges<'a, W: AsRef<[u64]>>(
             for (key, value) in members.iter().copied() {
                 let key_value = key.value();
                 let (name, is_fallback) = key_value.key_string_kind();
-                if !is_fallback && own_after.contains(name.as_ref()) {
+                if !is_fallback && listed.contains(name.as_ref()) {
                     continue;
                 }
                 upsert_field(&mut entries, &mut positions, key, value, &key_value);

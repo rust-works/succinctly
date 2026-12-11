@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use indexmap::IndexMap;
 use std::cell::Cell;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::io::{BufWriter, IsTerminal, Read, Write};
 use std::path::Path;
@@ -7341,9 +7341,10 @@ fn enforce_anchor_soundness_printed(
 ///
 /// Such an entry is a merged source's own `<<`, copied into the mapping as data. Written as the
 /// node its alias named (`<<: {p: 1}`) it merges nothing when read back, by yq or here, so every
-/// member would be gone from the text. A sequence of sources is folded in reverse, a member
-/// replaces an own key written before the `<<`, and an own key written after it replaces the
-/// member: the same rule as `YamlFields::with_source_merges_resolved` on the streamed route.
+/// member would be gone from the text. Its members are added under the keys the mapping does not
+/// already hold, so every other key reads as before, and of a sequence of sources the
+/// earlier-listed wins: the same rule as `YamlFields::with_source_merges_resolved` on the streamed
+/// route.
 ///
 /// `merges` is ordered deepest first, so a source's own `<<` is resolved before the mapping that
 /// copies it, and no earlier splice moves a later path.
@@ -7370,7 +7371,8 @@ fn splice_unresolved_merges(
 }
 
 /// [`splice_unresolved_merges`] for one mapping and its presentation. A mapping with repeated keys,
-/// or a `<<` that is not a mapping or a sequence of them, is left as it is.
+/// a `<<` that is not a mapping or a sequence of them, and one with a source still written `*name`
+/// are left as they are: that source merges, and by yq's rules replaces keys written before it.
 fn splice_merge(map: &mut ObjectMap, tree: &mut CommentTree) {
     if map.has_shadows() {
         return;
@@ -7383,6 +7385,13 @@ fn splice_merge(map: &mut ObjectMap, tree: &mut CommentTree) {
     };
     let meta = (**meta).clone();
     let merge_tree = tree.field("<<");
+    let aliased = |tree: &CommentTree| tree.alias_name().is_some();
+    if aliased(merge_tree)
+        || matches!(&merge, OwnedValue::Array(items)
+            if (0..items.len()).any(|i| aliased(merge_tree.at_index(i))))
+    {
+        return;
+    }
     let sources: Vec<(&ObjectMap, &CommentTree)> = match &merge {
         OwnedValue::Object(source) => vec![(source, merge_tree)],
         OwnedValue::Array(items) => {
@@ -7402,8 +7411,6 @@ fn splice_merge(map: &mut ObjectMap, tree: &mut CommentTree) {
         }
         _ => return,
     };
-    let own_after: HashSet<&String> = map.keys().skip_while(|k| *k != "<<").skip(1).collect();
-
     let mut spliced = ObjectMap::with_capacity(map.len());
     let mut spliced_fields = IndexMap::new();
     let mut spliced_keys = IndexMap::new();
@@ -7424,7 +7431,8 @@ fn splice_merge(map: &mut ObjectMap, tree: &mut CommentTree) {
         }
         for (source, source_tree) in &sources {
             for (key, value) in source.iter() {
-                if !own_after.contains(key) {
+                // A key the mapping holds beside the `<<` keeps its value.
+                if key == "<<" || !map.contains_key(key) {
                     put(key, value, source_tree);
                 }
             }
