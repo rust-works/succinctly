@@ -1,7 +1,6 @@
 //! A write left a folded scalar reading back as another string: an extra newline before a
 //! more-indented line (#8745). yq v4.53.3 does the same, which is not followed (ADR-0018); where
-//! yq's own output reads back unchanged these are its bytes. A kept (`>+`) run still gains go-yaml's
-//! line (#8749).
+//! yq's own output reads back unchanged these are its bytes.
 
 use crate::run_yq_stdin;
 use anyhow::Result;
