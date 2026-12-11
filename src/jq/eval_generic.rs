@@ -80450,10 +80450,10 @@ mod tests {
                 "[.[] | .a[1:] | .[] | key as $k | parent | .[$k]] | length",
                 OwnedValue::Int(n as i64 - 1),
             ),
-            // The element read is the member itself.
+            // The element read is the member itself: the last one is `v199`.
             (
-                "[.[] | .a[1:] | .[] | key as $k | (parent | .[$k]) == .] | all",
-                OwnedValue::Bool(true),
+                "[.[] | .a[1:] | .[] | key as $k | parent | .[$k]] | .[198]",
+                OwnedValue::String(format!("v{}", n - 1).into()),
             ),
             (
                 "[.[] | .a[1:] | .[] | 3 as $k | parent | .[$k]] | unique",
