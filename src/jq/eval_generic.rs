@@ -7325,12 +7325,16 @@ fn yq_node_yaml_text<S: EvalSemantics, C: DocumentCursor>(
     // (#8498), so an alias's, a scalar's (#8662) and a node's outside a sequence are written here.
     let own_lines = !cursor.is_document_content()
         && (alias.is_some() || !container || !cursor.is_sequence_item_with_comments());
-    if own_lines {
+    // #8694: the lines between a value and the key or dash above it. A scalar's or an alias's are
+    // its whole head; a flow collection's are what its writer leaves out.
+    let above = cursor.head_comment_above_deferred_value();
+    if own_lines && (above.is_empty() || alias.is_none() && container) {
         for line in cursor.head_comment_raw() {
             text.push_str(&line);
             text.push('\n');
         }
     }
+    let node_start = text.len();
     match alias {
         // The reference keeps the alias node's own line comment (#8487).
         Some(name) => {
@@ -7348,6 +7352,17 @@ fn yq_node_yaml_text<S: EvalSemantics, C: DocumentCursor>(
         None => cursor
             .stream_yaml_as_document(&mut text, IndentSpec::spaces(indent), false)
             .ok()?,
+    }
+    // After the comment on the dash where the writer above printed one (a flow collection's, #4256).
+    if !above.is_empty() {
+        let at = text[node_start..]
+            .split_inclusive('\n')
+            .take_while(|line| line.starts_with('#'))
+            .map(str::len)
+            .sum::<usize>();
+        let mut lines = above.join("\n");
+        lines.push('\n');
+        text.insert_str(node_start + at, &lines);
     }
     // A scalar document's own foot comment, which the container writer prints itself.
     if own_lines || (alias.is_none() && !container) {
