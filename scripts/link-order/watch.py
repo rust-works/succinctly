@@ -17,6 +17,7 @@ regeneration listed), opens one tracking issue or rewrites the body of the open 
 Editing the body, not commenting, keeps a daily job from adding a comment a day.
 scheduled.yml runs it.
 """
+import json
 import os
 import re
 import sys
@@ -88,6 +89,14 @@ def body(run, counts, threshold):
     )
 
 
+def open_issue_numbers(run=gh):
+    """The open issues titled TITLE, newest first. The search has to quote the title: bare, its
+    punctuation reads as search syntax and matches nothing, so every run opened another (#8737)."""
+    opened = json.loads(run("issue", "list", "--repo", REPO, "--state", "open", "--search",
+                            f'in:title "{TITLE}"', "--json", "number,title"))
+    return sorted((i["number"] for i in opened if i["title"] == TITLE), reverse=True)
+
+
 def decide(share, threshold, open_numbers):
     """'create', 'edit' or None."""
     if share <= threshold:
@@ -110,10 +119,7 @@ def main(argv):
             f.write(text + "\n")
     if not issue:
         return 0
-    import json
-    opened = json.loads(gh("issue", "list", "--repo", REPO, "--state", "open", "--search", f"in:title {TITLE}",
-                           "--json", "number,title"))
-    numbers = [i["number"] for i in opened if i["title"] == TITLE]
+    numbers = open_issue_numbers()
     action = decide(counts[3], threshold, numbers)
     if action == "create":
         gh("issue", "create", "--repo", REPO, "--title", TITLE, "--body", text)
