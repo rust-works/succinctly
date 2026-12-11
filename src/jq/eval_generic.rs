@@ -53645,7 +53645,10 @@ type ResolvedComputedSliceTarget<V> =
 /// writes the whole array out and indexes it to read one element. Over a slice's `parent`, read
 /// once per member (`.a[1:] | .[] | key as $k | parent | .[$k]`), that is quadratic in the
 /// slice's length. A negative key keeps the computed form: yq raises for one that is still
-/// negative after resolving against the length, and that rule is the evaluator's to apply.
+/// negative after resolving against the length, and that rule is the evaluator's to apply. So does
+/// a key spelled otherwise (`0x1`, `+1`, `01` read from the document), whose spelling the literal
+/// `.[n]` cannot carry, and any target but `.` (`parent | .x[$k]`, `$p[$k]`), whose value the
+/// evaluator reads again per key.
 fn owned_identity_index_read<S: EvalSemantics>(
     target: &Expr,
     target_value: &OwnedValue,
@@ -53658,7 +53661,7 @@ fn owned_identity_index_read<S: EvalSemantics>(
         let idx = match k {
             OwnedValue::Int(idx) => Some(*idx),
             OwnedValue::NumberLiteral(NumberRepr::Int(idx), spelling)
-                if spelling.as_bytes() == idx.to_string().as_bytes() =>
+                if is_plain_decimal(spelling.as_bytes()) =>
             {
                 Some(*idx)
             }
@@ -53667,6 +53670,11 @@ fn owned_identity_index_read<S: EvalSemantics>(
         if let Some(idx) = idx.filter(|idx| *idx >= 0) {
             return Expr::Index { idx, key: None };
         }
+    }
+    /// Digits with no leading zero, as a non-negative `i64` prints: the spelling of an integer
+    /// `NumberLiteral` that `.[n]` stands for, checked without formatting `n` per key.
+    fn is_plain_decimal(text: &[u8]) -> bool {
+        matches!(text, [b'0'] | [b'1'..=b'9', ..]) && text.iter().all(u8::is_ascii_digit)
     }
     Expr::IndexExpr {
         target: Box::new(target.clone()),
